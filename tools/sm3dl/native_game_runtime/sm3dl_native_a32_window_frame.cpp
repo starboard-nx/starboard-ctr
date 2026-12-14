@@ -1073,9 +1073,12 @@ bool NativeA32WindowSession::RunFrame() {
     std::vector<Sm3dlNativeGame::CtrButtonHint> Hints;
   };
   static CachedStaticButtonHints cachedStaticButtonHints;
+  const bool popupTabCenteredNow =
+      titleProfile.BottomScreenCenteredOverlay &&
+      bottomScreenOverlayTabs.ActiveTab != 0U;
   const bool centeredOverlayVisibleNow =
       titleProfile.BottomScreenPictureInPicture &&
-      useCenteredOverlayLayout &&
+      (useCenteredOverlayLayout || popupTabCenteredNow) &&
       bottomScreenPictureInPictureVisible;
   const bool otherGuiNeeded =
       !preparationScreen.Done() ||
@@ -1343,7 +1346,10 @@ bool NativeA32WindowSession::RunFrame() {
       titleProfile.BottomScreenPictureInPicture &&
       bottomScreenPictureInPictureVisible;
   const bool lowerScreenCenteredOverlay =
-      lowerScreenPictureInPicture && useCenteredOverlayLayout;
+      lowerScreenPictureInPicture &&
+      (useCenteredOverlayLayout ||
+       (titleProfile.BottomScreenCenteredOverlay &&
+        bottomScreenOverlayTabs.ActiveTab != 0U));
   // One screen: the whole upper image takes touches for the lower screen.
   const bool singleScreenTouch = static_cast<bool>(singleScreenTouchMapper);
   Sm3dlNativeGame::SettingsMenuRuntime::BeginHostFrame(runFrameCount);
@@ -1382,13 +1388,17 @@ bool NativeA32WindowSession::RunFrame() {
         titleProfile.OverlayZrTab,
         bottomScreenPictureInPictureVisible,
         bottomScreenCursorActive,
-        bottomScreenManualToggled);
+        bottomScreenManualToggled,
+        !useCenteredOverlayLayout);
     bottomScreenOverlayBackWasDown = backDown;
     bottomScreenOverlayZlWasDown = zlDown;
     bottomScreenOverlayZrWasDown = zrDown;
     bottomScreenOverlayBWasDown = bDown;
 
-    if (bottomScreenPictureInPictureVisible) {
+    const bool centeredOverlayInteractive =
+        bottomScreenPictureInPictureVisible &&
+        (useCenteredOverlayLayout || bottomScreenOverlayTabs.ActiveTab != 0U);
+    if (centeredOverlayInteractive) {
       // Real handheld touch/mouse immediately supersedes the virtual cursor.
       if (physicalInputFrame.Hid.TouchPressed) {
         bottomScreenCursorActive = false;
@@ -1423,6 +1433,8 @@ bool NativeA32WindowSession::RunFrame() {
         }
       }
       // Consume Minus/Select when overlay toggle is owned by BottomScreenCenteredOverlay.
+    } else {
+      bottomScreenCursorActive = false;
     }
     physicalInputFrame.Hid.Buttons &=
         ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Select);
@@ -4924,8 +4936,12 @@ void NativeA32WindowSession::PresentVisualFrame(
         auto bottomTransfer = selectedBottom->second;
         Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(
             bottomTransfer, matchedBottomAddress, 240U, 320U);
+        const bool presentCenteredOverlay =
+            titleProfile.BottomScreenCenteredOverlay &&
+            (Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle() == 0 ||
+             bottomScreenOverlayTabs.ActiveTab != 0U);
         renderStream.Submit(
-            [&, bottomSelection = std::move(bottomTransfer)]() mutable {
+            [&, presentCenteredOverlay, bottomSelection = std::move(bottomTransfer)]() mutable {
               // The executed visual sample is a guest frame behind the
               // latest transfer: show what it executed into this output.
               const auto executed =
@@ -4939,8 +4955,7 @@ void NativeA32WindowSession::PresentVisualFrame(
               if (!picaPresentationScheduler.PresentExisting(
                       api, bottomSelection,
                       presentationRenderTargetNamespace, &renderError,
-                      (titleProfile.BottomScreenCenteredOverlay &&
-                       Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle() == 0)
+                      presentCenteredOverlay
                           ? Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay
                           : Sm3dl::Renderer::PicaPresentationMode::PictureInPicture)) {
                 throw std::runtime_error(

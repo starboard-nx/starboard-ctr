@@ -1513,6 +1513,37 @@ int main(int argc, char** argv) {
         pressed = false;
         ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
         Require(pressed && tx == 160U && ty == 224U, "Minus from active tab emits close tap");
+
+        // Corner-minimap mode (keepBaseVisible = true): ZL/ZR pop up centered tab
+        // and closing via B, same-tab toggle, or Minus restores corner minimap visibility.
+        ctrl.Reset();
+        visible = true;
+        ctrl.ApplyRisingEdges(false, true, false, false, zlTab, zrTab, visible, cursor, manual, true);
+        Require(visible && ctrl.ActiveTab == 1U, "Corner mode: ZL pops tab 1");
+        ctrl.ApplyRisingEdges(false, false, true, false, zlTab, zrTab, visible, cursor, manual, true);
+        Require(visible && ctrl.ActiveTab == 2U, "Corner mode: ZR switches to tab 2");
+        ctrl.PendingTapRefreshes = 0U;
+        ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual, true);
+        Require(visible && ctrl.ActiveTab == 0U, "Corner mode: B closes tab and keeps corner minimap visible");
+
+        ctrl.ApplyRisingEdges(false, true, false, false, zlTab, zrTab, visible, cursor, manual, true);
+        ctrl.PendingTapRefreshes = 0U;
+        ctrl.ApplyRisingEdges(true, false, false, false, zlTab, zrTab, visible, cursor, manual, true);
+        Require(visible && ctrl.ActiveTab == 0U, "Corner mode: Minus closes active tab back to corner minimap");
+        pressed = false;
+        ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+        Require(pressed && tx == 160U && ty == 224U, "Corner mode: Minus emits close tap");
+
+        // If the corner minimap was hidden with Minus, closing a tab returns to hidden.
+        ctrl.Reset();
+        visible = true;
+        ctrl.ApplyRisingEdges(true, false, false, false, zlTab, zrTab, visible, cursor, manual, true);
+        Require(!visible && ctrl.ActiveTab == 0U, "Corner mode: Minus hides corner minimap");
+        ctrl.ApplyRisingEdges(false, true, false, false, zlTab, zrTab, visible, cursor, manual, true);
+        Require(visible && ctrl.ActiveTab == 1U, "Corner mode: ZL opens tab while minimap hidden");
+        ctrl.PendingTapRefreshes = 0U;
+        ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual, true);
+        Require(!visible && ctrl.ActiveTab == 0U, "Corner mode: B restores hidden state when minimap was off");
     }
 
     std::error_code ignored;

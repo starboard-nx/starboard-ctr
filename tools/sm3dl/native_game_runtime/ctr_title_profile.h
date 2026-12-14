@@ -167,6 +167,7 @@ struct CtrCenteredOverlayTabController {
     static constexpr uint8_t kTabSwitchWaitRefreshes = 20U;
 
     uint8_t ActiveTab = 0U; // 0 = base lower screen, 1 = ZL tab, 2 = ZR tab
+    bool RestoreVisibleAfterTab = false;
     uint16_t PendingTapX = 0U;
     uint16_t PendingTapY = 0U;
     uint8_t PendingTapRefreshes = 0U;
@@ -177,6 +178,7 @@ struct CtrCenteredOverlayTabController {
 
     constexpr void Reset() noexcept {
         ActiveTab = 0U;
+        RestoreVisibleAfterTab = false;
         PendingTapRefreshes = 0U;
         ChainedWaitRefreshes = 0U;
         ChainedTapRefreshes = 0U;
@@ -210,10 +212,12 @@ struct CtrCenteredOverlayTabController {
     constexpr void ApplyRisingEdges(bool backEdge, bool zlEdge, bool zrEdge, bool bEdge,
                                     const CtrTitleProfile::OverlayTabShortcut& zlTab,
                                     const CtrTitleProfile::OverlayTabShortcut& zrTab,
-                                    bool& visible, bool& cursorActive, bool& manualToggled) noexcept {
+                                    bool& visible, bool& cursorActive, bool& manualToggled,
+                                    bool keepBaseVisible = false) noexcept {
         if (backEdge) {
             manualToggled = true;
             if (visible) {
+                const bool closingTab = ActiveTab != 0U;
                 if (ActiveTab == 1U && zlTab.HasCloseTouch()) {
                     QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
                 } else if (ActiveTab == 2U && zrTab.HasCloseTouch()) {
@@ -222,12 +226,14 @@ struct CtrCenteredOverlayTabController {
                     ChainedWaitRefreshes = 0U;
                     ChainedTapRefreshes = 0U;
                 }
-                visible = false;
+                visible = (closingTab && keepBaseVisible) ? RestoreVisibleAfterTab : false;
                 ActiveTab = 0U;
+                RestoreVisibleAfterTab = false;
                 cursorActive = false;
             } else {
                 visible = true;
                 ActiveTab = 0U;
+                RestoreVisibleAfterTab = false;
                 cursorActive = false;
             }
             return;
@@ -238,13 +244,17 @@ struct CtrCenteredOverlayTabController {
                 if (zlTab.HasCloseTouch()) {
                     QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
                 }
-                visible = false;
+                visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
                 ActiveTab = 0U;
+                RestoreVisibleAfterTab = false;
                 cursorActive = false;
             } else if (visible && ActiveTab == 2U && zrTab.HasCloseTouch()) {
                 ActiveTab = 1U;
                 QueueCloseThenOpen(zrTab.CloseTouchX, zrTab.CloseTouchY, zlTab.TouchX, zlTab.TouchY);
             } else {
+                if (ActiveTab == 0U) {
+                    RestoreVisibleAfterTab = keepBaseVisible && visible;
+                }
                 visible = true;
                 ActiveTab = 1U;
                 QueueTap(zlTab.TouchX, zlTab.TouchY);
@@ -257,13 +267,17 @@ struct CtrCenteredOverlayTabController {
                 if (zrTab.HasCloseTouch()) {
                     QueueTap(zrTab.CloseTouchX, zrTab.CloseTouchY);
                 }
-                visible = false;
+                visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
                 ActiveTab = 0U;
+                RestoreVisibleAfterTab = false;
                 cursorActive = false;
             } else if (visible && ActiveTab == 1U && zlTab.HasCloseTouch()) {
                 ActiveTab = 2U;
                 QueueCloseThenOpen(zlTab.CloseTouchX, zlTab.CloseTouchY, zrTab.TouchX, zrTab.TouchY);
             } else {
+                if (ActiveTab == 0U) {
+                    RestoreVisibleAfterTab = keepBaseVisible && visible;
+                }
                 visible = true;
                 ActiveTab = 2U;
                 QueueTap(zrTab.TouchX, zrTab.TouchY);
@@ -272,8 +286,9 @@ struct CtrCenteredOverlayTabController {
         }
         if (visible && bEdge && ClosesOnB(zlTab, zrTab)) {
             manualToggled = true;
-            visible = false;
+            visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
             ActiveTab = 0U;
+            RestoreVisibleAfterTab = false;
             cursorActive = false;
             ChainedWaitRefreshes = 0U;
             ChainedTapRefreshes = 0U;
