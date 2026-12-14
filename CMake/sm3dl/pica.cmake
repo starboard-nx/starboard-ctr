@@ -87,6 +87,11 @@ add_executable(sm3dl_pica_vertex_program_cpu_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(sm3dl_pica_vertex_program_cpu_tests PRIVATE
     tools/sm3dl/native_pica_frontend)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND NOT MSVC)
+    # Match Darwin's IEEE-754 rounding so bit-exact fast-vs-reference output
+    # checks do not diverge from AArch64 GCC FMA contraction.
+    target_compile_options(sm3dl_pica_vertex_program_cpu_tests PRIVATE -ffp-contract=off)
+endif()
 sm3dl_target_defaults(sm3dl_pica_vertex_program_cpu_tests FOLDER Tests)
 
 add_executable(sm3dl_pica_vertex_program_cpu_bench EXCLUDE_FROM_ALL
