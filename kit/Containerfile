@@ -4,7 +4,7 @@ ARG BASE_IMAGE=docker.io/devkitpro/devkita64@sha256:82575ea78651b530b2e232bb3799
 FROM ${BASE_IMAGE}
 RUN dkp-pacman -Syu --noconfirm && dkp-pacman -Scc --noconfirm
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl python3 python3-pil python3-pip ninja-build git xxd file \
+      ca-certificates curl python3 python3-pil python3-pip ninja-build ccache git xxd file \
       bison flex meson python3-mako zstd \
     && rm -rf /var/lib/apt/lists/*
 # The disassembler the function finder uses, at the version the port's own builds use (a

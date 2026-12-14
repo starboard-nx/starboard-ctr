@@ -49,17 +49,23 @@ target_sources(three_ds_recomp_runtime PRIVATE ${Source_Files__Graphic})
 
 #=================== Reusable renderer extension core ===================
 
-set(Source_Files__RendererExtensions
-    renderer/cache_file.cpp
-    renderer/gtao_shader.cpp
-    renderer/spirv_cache.cpp
-    renderer/pipeline_preparation_job.cpp
-    renderer/extension_resource_allocation.cpp
-    renderer/extension_resource_binding.cpp
-    renderer/extension_resource_graph.cpp
-    renderer/extension_scene_publication.cpp
-    renderer/extension_schedule.cpp
-)
+if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND NOT THREE_DS_RECOMP_ENABLE_VULKAN)
+    set(Source_Files__RendererExtensions
+        renderer/cache_file.cpp
+    )
+else()
+    set(Source_Files__RendererExtensions
+        renderer/cache_file.cpp
+        renderer/gtao_shader.cpp
+        renderer/spirv_cache.cpp
+        renderer/pipeline_preparation_job.cpp
+        renderer/extension_resource_allocation.cpp
+        renderer/extension_resource_binding.cpp
+        renderer/extension_resource_graph.cpp
+        renderer/extension_scene_publication.cpp
+        renderer/extension_schedule.cpp
+    )
+endif()
 add_library(renderer_extension_core STATIC
     ${Source_Files__RendererExtensions})
 add_library(ThreeDsRecomp::RendererExtensionCore ALIAS
@@ -74,26 +80,36 @@ source_group("renderer" FILES ${Source_Files__RendererExtensions})
 
 #=================== Reusable 3DS/PICA renderer core ===================
 
-set(Source_Files__Renderer3dsPica
-    renderer3ds/pica_composition_schedule.cpp
-    renderer3ds/pica_display_composition.cpp
-    renderer3ds/pica_extension_schedule.cpp
-    renderer3ds/pica_geometry_provider_authorization.cpp
-    renderer3ds/pica_gl_shader_dialect.cpp
-    renderer3ds/pica_scene_capabilities.cpp
-    renderer3ds/pica_semantic_scene_view.cpp
-    renderer3ds/pica_vertex_surface.cpp
-    renderer3ds/pica_surface_lighting.cpp
-    renderer3ds/pica_surface_emission.cpp
-    renderer3ds/pica_pbr_shading.cpp
-    renderer3ds/pica_pbr_seams.cpp
-    renderer3ds/pica_pbr_seam_shader.cpp
-    renderer3ds/room_shadow_shell.cpp
-    renderer3ds/virtual_shadow_map.cpp
-    renderer3ds/point_shadow_map.cpp
-    renderer3ds/pica_shadow_geometry.cpp
-    renderer3ds/pica_gi_geometry.cpp
-)
+if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND NOT THREE_DS_RECOMP_ENABLE_VULKAN)
+    set(Source_Files__Renderer3dsPica
+        renderer3ds/pica_composition_schedule.cpp
+        renderer3ds/pica_gl_shader_dialect.cpp
+        renderer3ds/pica_surface_emission.cpp
+        renderer3ds/room_shadow_shell.cpp
+        renderer3ds/virtual_shadow_map.cpp
+    )
+else()
+    set(Source_Files__Renderer3dsPica
+        renderer3ds/pica_composition_schedule.cpp
+        renderer3ds/pica_display_composition.cpp
+        renderer3ds/pica_extension_schedule.cpp
+        renderer3ds/pica_geometry_provider_authorization.cpp
+        renderer3ds/pica_gl_shader_dialect.cpp
+        renderer3ds/pica_scene_capabilities.cpp
+        renderer3ds/pica_semantic_scene_view.cpp
+        renderer3ds/pica_vertex_surface.cpp
+        renderer3ds/pica_surface_lighting.cpp
+        renderer3ds/pica_surface_emission.cpp
+        renderer3ds/pica_pbr_shading.cpp
+        renderer3ds/pica_pbr_seams.cpp
+        renderer3ds/pica_pbr_seam_shader.cpp
+        renderer3ds/room_shadow_shell.cpp
+        renderer3ds/virtual_shadow_map.cpp
+        renderer3ds/point_shadow_map.cpp
+        renderer3ds/pica_shadow_geometry.cpp
+        renderer3ds/pica_gi_geometry.cpp
+    )
+endif()
 add_library(renderer_3ds_pica_core STATIC
     ${Source_Files__Renderer3dsPica})
 add_library(ThreeDsRecomp::Renderer3dsPicaCore ALIAS
@@ -161,24 +177,87 @@ endif()
 
 #=================== SM3DL renderer modules ===================
 
-file(GLOB Source_Files__Sm3dlnderer CONFIGURE_DEPENDS
-    RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} "sm3dl/*.cpp")
-list(FILTER Source_Files__Sm3dlnderer EXCLUDE REGEX
-    "^sm3dl/(pica_texture_decode|pica_fragment_lighting)\\.cpp$")
-# SPIR-V pack sources are added with their packs (src/CMakeLists.txt).
-list(FILTER Source_Files__Sm3dlnderer EXCLUDE REGEX "^sm3dl/.*_binaries\\.cpp$")
-if(NOT THREE_DS_RECOMP_ENABLE_VULKAN)
-    # This translation unit is Vulkan-only and deliberately has no stub
-    # implementation.  Keep Vulkan headers out of OpenGL-only ports such as
-    # Nintendo Switch.
-    list(REMOVE_ITEM Source_Files__Sm3dlnderer
-        "sm3dl/pica_nri_pipeline_state.cpp"
-        "sm3dl/pica_pipeline_preparation.cpp"
-        "sm3dl/pica_builtin_fragment_families.cpp"
-        "sm3dl/pica_guide_sampling_barriers.cpp"
-        "sm3dl/dlss_module_loader.cpp"
-        "sm3dl/nri_ngx_vulkan_requirements.cpp"
-        "sm3dl/immerse_module_loader.cpp")
+if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND NOT THREE_DS_RECOMP_ENABLE_VULKAN)
+    # On Switch (deko3d/GL, Vulkan disabled), only compile modules referenced by
+    # the Switch runtime rather than desktop Vulkan/NRI/D3D12/GI/post passes.
+    set(Source_Files__Sm3dlnderer
+        "sm3dl/azahar_pbr_materials.cpp"
+        "sm3dl/azahar_texture_pack.cpp"
+        "sm3dl/azahar_texture_pack_panel.cpp"
+        "sm3dl/directional_shadows.cpp"
+        "sm3dl/graphics_capabilities.cpp"
+        "sm3dl/graphics_preset_library.cpp"
+        "sm3dl/graphics_settings.cpp"
+        "sm3dl/graphics_settings_antialiasing_panel.cpp"
+        "sm3dl/graphics_settings_display_panel.cpp"
+        "sm3dl/graphics_settings_lighting_panel.cpp"
+        "sm3dl/graphics_settings_persistence.cpp"
+        "sm3dl/graphics_settings_reflection_panel.cpp"
+        "sm3dl/graphics_settings_runtime.cpp"
+        "sm3dl/graphics_settings_shadows_panel.cpp"
+        "sm3dl/graphics_settings_toon_panel.cpp"
+        "sm3dl/graphics_settings_window.cpp"
+        "sm3dl/grass_async_placement_builder.cpp"
+        "sm3dl/grass_draw_memo.cpp"
+        "sm3dl/grass_geometry_registry.cpp"
+        "sm3dl/grass_interaction_bridge.cpp"
+        "sm3dl/grass_overlay_mask.cpp"
+        "sm3dl/grass_persistent_placement_cache.cpp"
+        "sm3dl/grass_placement_cache.cpp"
+        "sm3dl/grass_primitive_topology.cpp"
+        "sm3dl/grass_render_telemetry.cpp"
+        "sm3dl/grass_scene_bridge.cpp"
+        "sm3dl/grass_settings_panel.cpp"
+        "sm3dl/grass_shading_environment.cpp"
+        "sm3dl/grass_surface_extractor.cpp"
+        "sm3dl/grass_texture_rule_editor.cpp"
+        "sm3dl/grass_texture_source_cache.cpp"
+        "sm3dl/grass_texture_twins.cpp"
+        "sm3dl/grass_visibility.cpp"
+        "sm3dl/grass_world_placement_cache.cpp"
+        "sm3dl/mxao_settings_panel.cpp"
+        "sm3dl/pbr_material_editor.cpp"
+        "sm3dl/pbr_material_editor_panel.cpp"
+        "sm3dl/pica_geometry_registry.cpp"
+        "sm3dl/pica_grass_source.cpp"
+        "sm3dl/pica_grass_texture_coordinates.cpp"
+        "sm3dl/pica_nri_vertex_input.cpp"
+        "sm3dl/pica_scene_semantics.cpp"
+        "sm3dl/pica_shadow2d.cpp"
+        "sm3dl/pica_toon_telemetry.cpp"
+        "sm3dl/presentation_settings_transaction.cpp"
+        "sm3dl/reflection_material_editor.cpp"
+        "sm3dl/reflection_material_profile.cpp"
+        "sm3dl/smaa_lookup_data.cpp"
+        "sm3dl/spatial_aa.cpp"
+        "sm3dl/texture_assignment_model.cpp"
+        "sm3dl/texture_catalog_runtime.cpp"
+        "sm3dl/texture_catalog_selection.cpp"
+        "sm3dl/texture_catalog_viewer.cpp"
+        "sm3dl/texture_preview_artifact.cpp"
+        "sm3dl/upscaler_contract.cpp"
+        "sm3dl/world_debug_lines.cpp"
+    )
+else()
+    file(GLOB Source_Files__Sm3dlnderer CONFIGURE_DEPENDS
+        RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} "sm3dl/*.cpp")
+    list(FILTER Source_Files__Sm3dlnderer EXCLUDE REGEX
+        "^sm3dl/(pica_texture_decode|pica_fragment_lighting)\\.cpp$")
+    # SPIR-V pack sources are added with their packs (src/CMakeLists.txt).
+    list(FILTER Source_Files__Sm3dlnderer EXCLUDE REGEX "^sm3dl/.*_binaries\\.cpp$")
+    if(NOT THREE_DS_RECOMP_ENABLE_VULKAN)
+        # This translation unit is Vulkan-only and deliberately has no stub
+        # implementation.  Keep Vulkan headers out of OpenGL-only ports such as
+        # Nintendo Switch.
+        list(REMOVE_ITEM Source_Files__Sm3dlnderer
+            "sm3dl/pica_nri_pipeline_state.cpp"
+            "sm3dl/pica_pipeline_preparation.cpp"
+            "sm3dl/pica_builtin_fragment_families.cpp"
+            "sm3dl/pica_guide_sampling_barriers.cpp"
+            "sm3dl/dlss_module_loader.cpp"
+            "sm3dl/nri_ngx_vulkan_requirements.cpp"
+            "sm3dl/immerse_module_loader.cpp")
+    endif()
 endif()
 source_group("sm3dl" FILES ${Source_Files__Sm3dlnderer})
 target_sources(three_ds_recomp_runtime PRIVATE ${Source_Files__Sm3dlnderer})
