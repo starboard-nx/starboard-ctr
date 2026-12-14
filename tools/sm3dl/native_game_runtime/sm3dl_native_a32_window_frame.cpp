@@ -689,7 +689,42 @@ bool RightEyeSkipConfigured() {
   }();
   return configured;
 }
+bool WidescreenFrustumConfigured() {
+  static const bool configured = [] {
+#if defined(__SWITCH__)
+    std::ifstream file(
+        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("widescreen_frustum"));
+    char first = '1';
+    if (!file) return true;
+    if (!file.get(first)) return true;
+    return first != '0';
+#else
+    const char *value = std::getenv("SM3DL_WIDESCREEN_FRUSTUM");
+    return value == nullptr || value[0] != '0';
+#endif
+  }();
+  return configured;
+}
 }  // namespace
+
+void NativeA32WindowSession::UpdateWidescreenFrustum(
+    Sm3dlNativeGame::NativeA32Memory &memory) {
+  if (!StarboardCtr::GetTitleHooks().EnableWidescreenFrustum) {
+    return;
+  }
+  const bool wasPatched = widescreenFrustum.GetStats().Patched;
+  const float wideFactor =
+      (WidescreenFrustumConfigured() && singleScreenComposerStorage.has_value())
+          ? singleScreenComposerStorage->WidescreenFactor()
+          : 1.0F;
+  widescreenFrustum.Update(memory, wideFactor);
+  const auto &stats = widescreenFrustum.GetStats();
+  if (stats.Patched && !wasPatched) {
+    std::fprintf(stderr,
+                 "SM3DL_WIDESCREEN_FRUSTUM active=1 factor=%.4f execute=0x%08X vtable=0x%08X\n",
+                 static_cast<double>(stats.WideFactor), stats.ExecutePc, stats.VtableSlot);
+  }
+}
 
 void NativeA32WindowSession::UpdateRightEyeSkip(Sm3dlNativeGame::NativeA32Memory &memory, uint64_t frame) {
   if (!StarboardCtr::GetTitleHooks().EnableRightEyeSkip) {
@@ -1443,7 +1478,10 @@ bool NativeA32WindowSession::RunFrame() {
     // while config/skip_right_eye (desktop SM3DL_SKIP_RIGHT_EYE=1) asks
     // for it, turned around by the comparison cycle's "righteye", and left on
     // while the title demo's sway takes the right eye's camera.
-    if (advanceGuest) UpdateRightEyeSkip(process.Memory(), frameCount);
+    if (advanceGuest) {
+      UpdateRightEyeSkip(process.Memory(), frameCount);
+      UpdateWidescreenFrustum(process.Memory());
+    }
 #if !defined(__SWITCH__)
     // Desktop investigation aids (guest memory by value):
     // SM3DL_GUEST_FLOAT_SCAN="<float>:<guest frame>" prints the guest
@@ -1804,8 +1842,11 @@ bool NativeA32WindowSession::RunFrame() {
                << " gx_hold_early=" << (gx.EarlyReleases - windowGx.EarlyReleases);
           {
             const auto &eye = rightEyeSkip.GetStats();
+            const auto &wf = widescreenFrustum.GetStats();
             perf << " right_eye_skip=" << (eye.Skipping ? 1 : 0) << " right_eye_writes=" << eye.Writes
-                 << " right_eye_scans=" << eye.Scans;
+                 << " right_eye_scans=" << eye.Scans
+                 << " frustum_wide=" << (wf.Patched ? 1 : 0)
+                 << " frustum_calls=" << wf.HookCalls;
           }
           windowGx = gx;
           // Reads that fetched a deferred range (the event the hold guards

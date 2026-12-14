@@ -33,6 +33,7 @@
 #include "sm3dl_native_a32_ctr_host.h"
 #include "sm3dl_native_a32_guest_state_dump.h"
 #include "ctr_right_eye_skip.h"
+#include "ctr_widescreen_frustum.h"
 #include "ctr_title_profile.h"
 #include "sm3dl_native_a32_dsp_hle.h"
 #include "sm3dl_host_audio_resampler.h"
@@ -372,6 +373,9 @@ private:
   // The game's right-eye draw list (ctr_right_eye_skip.h), once per game refresh.
   Sm3dlNativeGame::CtrRightEyeSkip rightEyeSkip;
   void UpdateRightEyeSkip(Sm3dlNativeGame::NativeA32Memory &memory, uint64_t frame);
+  // 16:9 CPU frustum culling hook (ctr_widescreen_frustum.h).
+  Sm3dlNativeGame::CtrWidescreenFrustum widescreenFrustum;
+  void UpdateWidescreenFrustum(Sm3dlNativeGame::NativeA32Memory &memory);
   Sm3dlNativeGame::Sm3dlNativePicaFrontend picaFrontend;
   Sm3dlNativeGame::Sm3dlNativePicaCompositionTracker picaCompositionTracker;
   Sm3dlNativeGame::Sm3dlPicaCompositionDomain picaCompositionDomain{};

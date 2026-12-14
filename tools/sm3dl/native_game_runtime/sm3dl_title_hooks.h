@@ -33,6 +33,7 @@ namespace Sm3dlNativeGame {
     hooks.Identity.SmallFontName = "MessageFont14.bcfnt";
     hooks.SelectProfile = &SelectCtrTitleProfile;
     hooks.EnableRightEyeSkip = true;
+    hooks.EnableWidescreenFrustum = true;
     hooks.UseNw4cViewMatrixUniforms = true;
     return hooks;
 }

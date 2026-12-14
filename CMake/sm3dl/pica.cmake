@@ -329,6 +329,12 @@ add_executable(ctr_right_eye_skip_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_right_eye_skip_tests.cpp)
 sm3dl_target_defaults(ctr_right_eye_skip_tests FOLDER Tests)
 
+# The 16:9 widescreen CPU frustum hook (ctr_widescreen_frustum.h).
+add_executable(ctr_widescreen_frustum_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/ctr_widescreen_frustum_tests.cpp)
+target_compile_features(ctr_widescreen_frustum_tests PRIVATE cxx_std_20)
+sm3dl_target_defaults(ctr_widescreen_frustum_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
 add_executable(sm3dl_debug_menu_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_debug_menu_tests.cpp)
 target_link_libraries(sm3dl_debug_menu_tests PRIVATE sm3dl_renderer_contracts)

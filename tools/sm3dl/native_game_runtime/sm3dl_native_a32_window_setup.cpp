@@ -692,6 +692,8 @@ void NativeA32WindowSession::Setup() {
   }
 #endif
   nativeCandidateDispatch.LibraryNatives = std::move(libraryNatives);
+  nativeCandidateDispatch.WidescreenFrustum =
+      titleHooks.EnableWidescreenFrustum ? &widescreenFrustum : nullptr;
   nativeCandidateDispatch.PicaCompositionDomain = &picaCompositionDomain;
   process.SetTimingEnabled(launch.ProfileA32Runtime);
   // Guest time per guest thread in logs/perf.txt (config/gpu_timing or
@@ -714,7 +716,8 @@ void NativeA32WindowSession::Setup() {
   // compiler runtime code found by their bytes (ctr_library_natives.h), not
   // gameplay substitutes; without them the plugin build stopped at
   // MissingBlock 0x003A0D38 (laptop, 2026-12-07).
-  if (!nativeCandidateDispatch.LibraryNatives.empty()) {
+  if (!nativeCandidateDispatch.LibraryNatives.empty() ||
+      nativeCandidateDispatch.WidescreenFrustum != nullptr) {
     process.SetNativeBlockCallback(&ExecuteLibraryNative,
                                    &nativeCandidateDispatch);
   }
@@ -821,6 +824,7 @@ void NativeA32WindowSession::Setup() {
         }
         std::fprintf(stderr, "SM3DL_WIDESCREEN factor=%.4f\n", static_cast<double>(wideFactor));
       }
+      UpdateWidescreenFrustum(process.Memory());
       picaFrontend.SetPacketSink(&composer);
 #if !defined(__SWITCH__)
       // Desktop diagnostics: SM3DL_3D_SLIDER=0..1 sets the 3D slider the

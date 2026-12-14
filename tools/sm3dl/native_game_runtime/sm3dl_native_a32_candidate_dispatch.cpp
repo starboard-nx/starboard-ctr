@@ -8,9 +8,22 @@ bool ExecuteLibraryNative(uint32_t pc, sm3dl::recomp::a32::GuestState &state,
                           sm3dl::recomp::a32::ExecutionResult *result,
                           uint32_t blockBudget, uint32_t *blocksConsumed,
                           void *user) {
-  static_cast<void>(memory);
   static_cast<void>(blockBudget);
-  const auto &dispatch = *static_cast<const NativeCandidateDispatchState *>(user);
+  auto &dispatch = *static_cast<NativeCandidateDispatchState *>(user);
+  if (dispatch.WidescreenFrustum != nullptr &&
+      dispatch.WidescreenFrustum->HandlesPc(pc)) {
+    uint32_t next = 0U;
+    if (dispatch.WidescreenFrustum->ExecuteHook(pc, state, memory, &next)) {
+      if (result != nullptr) {
+        *result = {sm3dl::recomp::a32::ExitKind::Branch, next,
+                   sm3dl::recomp::a32::FallbackReason::None, pc};
+      }
+      if (blocksConsumed != nullptr) {
+        *blocksConsumed = 1U;
+      }
+      return true;
+    }
+  }
   if (dispatch.LibraryNatives.empty()) {
     return false;
   }

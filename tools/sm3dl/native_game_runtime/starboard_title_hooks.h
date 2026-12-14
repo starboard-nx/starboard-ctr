@@ -135,6 +135,7 @@ struct TitleHooks {
         &Sm3dlNativeGame::SelectCtrTitleProfile;
     void (*InstallGraphicsDefaults)() = nullptr;
     bool EnableRightEyeSkip = true;
+    bool EnableWidescreenFrustum = false;
     bool UseNw4cViewMatrixUniforms = true;
 };
 
