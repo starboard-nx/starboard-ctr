@@ -392,6 +392,14 @@ void NativeA32WindowSession::Finish() {
   // shader-source cache with no build still running. A run that closed
   // itself first completes what it submitted (nothing is released yet).
   if (scriptedExit.load() && !renderStream.ShutdownRequested()) renderStream.Drain();
+  if (cpuTopTextureId != 0U && !renderStream.ShutdownRequested()) {
+    renderStream.Run([&] {
+      if (cpuTopTextureId != 0U) {
+        api.DeleteTexture(cpuTopTextureId);
+        cpuTopTextureId = 0U;
+      }
+    });
+  }
   StopRendering();
   CpuProbe::Thread.Active = false;
   // The audio worker stops before anything below can tear the device down.

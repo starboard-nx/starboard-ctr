@@ -6,7 +6,9 @@
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_a32_window_session.h"
 #include "sm3dl_native_deferred_read_stats.h"
+#include "sm3dl_native_pica_cpu_framebuffer.h"
 #include "sm3dl_native_pica_framebuffer_transfer.h"
+#include "fast/renderer/compatibility_combiner.h"
 #include "sm3dl_native_input_frame_delay.h"
 #include "sm3dl_whole_aot_gcov.h"
 #include <fstream>
@@ -4240,6 +4242,19 @@ void NativeA32WindowSession::PresentVisualFrame(
           : std::nullopt,
       traceSelectedTopTransfer);
   if (!lcdForceBlack) {
+    const auto bottomFramebuffer = hostServices.BottomFramebuffer();
+    const auto findBottomTransfer = [&] {
+      auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
+          displayTransfersByOutput, bottomFramebuffer->AddressLeft);
+      if (selected == displayTransfersByOutput.end() &&
+          bottomFramebuffer->AddressRight != 0U &&
+          bottomFramebuffer->AddressRight !=
+              bottomFramebuffer->AddressLeft) {
+        selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
+            displayTransfersByOutput, bottomFramebuffer->AddressRight);
+      }
+      return selected;
+    };
     if (topFramebuffer.has_value()) {
       auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
           displayTransfersByOutput, topFramebuffer->AddressLeft);
@@ -4672,22 +4687,241 @@ void NativeA32WindowSession::PresentVisualFrame(
           interpolationPerf.Unmatched = visualUnmatchedTotals;
         }
         });
+      } else {
+        // CPU-written top framebuffer (no matching PICA display transfer):
+        // 1) Drain pending GPU work anchored by the lower screen's transfer
+        //    (or the newest transfer once pending draws accumulate) so lower-
+        //    screen GPU rendering stays live and batches never pile up.
+        std::optional<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission>
+            drainAnchor;
+        if (bottomFramebuffer.has_value()) {
+          const auto selectedBottom = findBottomTransfer();
+          if (selectedBottom != displayTransfersByOutput.end()) {
+            drainAnchor = selectedBottom->second;
+          }
+        }
+        if (!drainAnchor.has_value() &&
+            picaPresentationScheduler.PendingDrawCount() >= 256U &&
+            !displayTransfersByOutput.empty()) {
+          const auto newest = std::max_element(
+              displayTransfersByOutput.begin(), displayTransfersByOutput.end(),
+              [](const auto &lhs, const auto &rhs) {
+                return lhs.second.CompletionId < rhs.second.CompletionId;
+              });
+          if (newest != displayTransfersByOutput.end()) {
+            drainAnchor = newest->second;
+          }
+        }
+        std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>
+            drainedCompletedFrame;
+        std::shared_ptr<std::vector<Sm3dlNativeGame::Sm3dlPicaVisualFrame>>
+            drainedSupersededFrames;
+        if (drainAnchor.has_value() &&
+            (drainAnchor->CompletionId !=
+                 lastDrainedFallbackTransferCompletionId ||
+             picaPresentationScheduler.PendingDrawCount() != 0U)) {
+          lastDrainedFallbackTransferCompletionId = drainAnchor->CompletionId;
+          auto finishedFrames = picaPresentationScheduler.FinishFrames(
+              *drainAnchor, fallbackDisplayOutputs,
+              std::span<const Sm3dlNativeGame::Sm3dlPicaViewportState>());
+          if (std::find(fallbackDisplayOutputs.begin(),
+                        fallbackDisplayOutputs.end(),
+                        drainAnchor->OutputPhysicalAddress) ==
+              fallbackDisplayOutputs.end()) {
+            if (fallbackDisplayOutputs.size() == 4U) {
+              fallbackDisplayOutputs.erase(fallbackDisplayOutputs.begin());
+            }
+            fallbackDisplayOutputs.push_back(
+                drainAnchor->OutputPhysicalAddress);
+          }
+          if (!finishedFrames.empty()) {
+            drainedCompletedFrame =
+                std::make_shared<Sm3dlNativeGame::Sm3dlPicaVisualFrame>(
+                    std::move(finishedFrames.back()));
+            finishedFrames.pop_back();
+            if (!finishedFrames.empty()) {
+              drainedSupersededFrames = std::make_shared<
+                  std::vector<Sm3dlNativeGame::Sm3dlPicaVisualFrame>>(
+                  std::move(finishedFrames));
+            }
+          }
+        }
+
+        // 2) Capture CPU-written top framebuffer bytes (400x240 column-major)
+        //    and re-decode only when its content changes.
+        constexpr uint32_t kCpuTopWidth = 400U;
+        constexpr uint32_t kCpuTopHeight = 240U;
+        uint64_t cpuFingerprint = 0U;
+        bool cpuHasPixels = false;
+        const bool cpuReadable = Sm3dlNativeGame::Sm3dlReadCpuFramebufferRaw(
+            processStorage->Memory(), topFramebuffer->AddressLeft,
+            topFramebuffer->AddressRight, topFramebuffer->Stride,
+            topFramebuffer->Format, kCpuTopWidth, kCpuTopHeight,
+            cpuTopRawScratch, &cpuFingerprint, &cpuHasPixels);
+        std::shared_ptr<std::vector<uint8_t>> cpuRgbaUpload;
+        if (cpuReadable) {
+          const uint32_t pixelFormat = topFramebuffer->Format & 7U;
+          if (!cpuTopHasCachedTexture ||
+              cpuFingerprint != cpuTopLastFingerprint ||
+              topFramebuffer->Stride != cpuTopLastStride ||
+              pixelFormat != cpuTopLastFormat) {
+            auto decoded = std::make_shared<std::vector<uint8_t>>();
+            if (Sm3dlNativeGame::Sm3dlDecodeCpuFramebufferRawToRgba8(
+                    cpuTopRawScratch, kCpuTopWidth, kCpuTopHeight,
+                    topFramebuffer->Stride, pixelFormat, *decoded)) {
+              cpuTopLastFingerprint = cpuFingerprint;
+              cpuTopLastStride = topFramebuffer->Stride;
+              cpuTopLastFormat = pixelFormat;
+              cpuTopHasCachedTexture = true;
+              cpuRgbaUpload = std::move(decoded);
+            }
+          }
+        }
+
+        if (drainedCompletedFrame != nullptr ||
+            (cpuReadable && cpuTopHasCachedTexture)) {
+          const uint32_t winWidth = guestFrameBeginWidth;
+          const uint32_t winHeight = guestFrameBeginHeight;
+          const bool drawCpuTop = cpuReadable && cpuTopHasCachedTexture;
+          renderStream.Submit(
+              [&, drainedCompletedFrame, drainedSupersededFrames,
+               cpuRgbaUpload, drawCpuTop, winWidth, winHeight,
+               presentationElapsedSeconds,
+               guestReferences = CollectGuestCopyReferences()] {
+                if (rendererFrameSkipped) return;
+                guestCopyReferences = guestReferences;
+                if (drainedCompletedFrame != nullptr) {
+                  if (drainedSupersededFrames != nullptr && !skipNativeReplay) {
+                    for (auto &superseded : *drainedSupersededFrames) {
+                      if (!Sm3dlNativeGame::ResolveSm3dlPicaDeferredVisualFrame(
+                              superseded, &renderError)) {
+                        throw std::runtime_error(renderError);
+                      }
+                      auto &sample = visualFrameStepViewScratch;
+                      (void)Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                          superseded, sample, true);
+                      const auto temporal =
+                          Fast::Sm3dl::BuildNativeFrameTemporalSample(
+                              frameCompositionPolicy,
+                              Fast::Sm3dl::NativeFrameTemporalSampleKind::
+                                  Authoritative,
+                              superseded.Sequence, superseded.Sequence,
+                              visualContinuityEpoch, 1.0F,
+                              static_cast<float>(presentationElapsedSeconds));
+                      ExecuteVisualSample(
+                          sample,
+                          Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::
+                              NativeFrame,
+                          false, temporal,
+                          kNativeDependencyRenderTargetNamespace);
+                    }
+                  }
+                  if (!Sm3dlNativeGame::ResolveSm3dlPicaDeferredVisualFrame(
+                          *drainedCompletedFrame, &renderError)) {
+                    throw std::runtime_error(renderError);
+                  }
+                  auto &sample = visualFrameStepViewScratch;
+                  if (!skipNativeReplay) {
+                    (void)Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                        *drainedCompletedFrame, sample, true);
+                    const auto nativeTemporal =
+                        Fast::Sm3dl::BuildNativeFrameTemporalSample(
+                            frameCompositionPolicy,
+                            Fast::Sm3dl::NativeFrameTemporalSampleKind::
+                                Authoritative,
+                            drainedCompletedFrame->Sequence,
+                            drainedCompletedFrame->Sequence,
+                            visualContinuityEpoch, 1.0F,
+                            static_cast<float>(presentationElapsedSeconds));
+                    ExecuteVisualSample(
+                        sample,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::
+                            NativeFrame,
+                        false, nativeTemporal,
+                        kNativeDependencyRenderTargetNamespace);
+                  }
+                  if (Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                          *drainedCompletedFrame, sample)) {
+                    const auto visualTemporal =
+                        Fast::Sm3dl::BuildNativeFrameTemporalSample(
+                            frameCompositionPolicy,
+                            Fast::Sm3dl::NativeFrameTemporalSampleKind::
+                                Authoritative,
+                            drainedCompletedFrame->Sequence,
+                            drainedCompletedFrame->Sequence,
+                            visualContinuityEpoch, 1.0F,
+                            static_cast<float>(presentationElapsedSeconds));
+                    ExecuteVisualSample(
+                        sample,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::
+                            CurrentFrame,
+                        false, visualTemporal,
+                        presentationRenderTargetNamespace);
+                  }
+                }
+
+                if (drawCpuTop && winWidth != 0U && winHeight != 0U) {
+                  if (cpuTopShader == nullptr) {
+                    constexpr uint64_t kHalf =
+                        static_cast<uint64_t>(SHADER_TEXEL0) |
+                        (static_cast<uint64_t>(SHADER_INPUT_1) << 8U);
+                    constexpr uint64_t kShaderId0 = kHalf | (kHalf << 16U);
+                    constexpr uint64_t kShaderId1 =
+                        SHADER_OPT(ALPHA) |
+                        Fast::ShaderIdMask(Fast::SHADER_ID_DEFAULT);
+                    cpuTopShader = api.LookupShader(kShaderId0, kShaderId1);
+                    if (cpuTopShader == nullptr) {
+                      cpuTopShader =
+                          api.CreateAndLoadNewShader(kShaderId0, kShaderId1);
+                    }
+                  }
+                  if (cpuTopTextureId == 0U) {
+                    cpuTopTextureId = api.NewTexture();
+                  }
+                  if (cpuTopTextureId != 0U && cpuRgbaUpload != nullptr) {
+                    api.SelectTexture(0, cpuTopTextureId);
+                    api.UploadTexture(cpuRgbaUpload->data(), kCpuTopWidth,
+                                      kCpuTopHeight);
+                    api.SetSamplerParameters(0, true, 2U, 2U);
+                  }
+                  if (cpuTopTextureId != 0U) {
+                    static constexpr float kIdentity[16] = {
+                        1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F,
+                        0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+                    const auto vp =
+                        Sm3dlNativeGame::Sm3dlPlanCpuFramebufferViewport(
+                            winWidth, winHeight, kCpuTopWidth, kCpuTopHeight);
+                    api.StartDrawToFramebuffer(0, 1.0F);
+                    if (cpuTopShader != nullptr) {
+                      api.LoadShader(cpuTopShader);
+                    }
+                    api.SelectTexture(0, cpuTopTextureId);
+                    api.SetSamplerParameters(0, true, 2U, 2U);
+                    api.SetDepthTestAndMask(false, false);
+                    api.SetUseAlpha(false);
+                    api.SetSm3dlNativeTransform(kIdentity);
+                    api.SetViewport(vp.X, vp.Y, vp.Width, vp.Height);
+                    api.SetScissor(0, 0, static_cast<int>(winWidth),
+                                   static_cast<int>(winHeight));
+                    float quad[60] = {
+                        // x,     y,     z,    w,    u,    v,    r,    g,    b,    a
+                        -1.0F,  1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F,
+                        -1.0F, -1.0F, 0.0F, 1.0F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F,
+                         1.0F, -1.0F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F,
+                        -1.0F,  1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F,
+                         1.0F, -1.0F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F,
+                         1.0F,  1.0F, 0.0F, 1.0F, 1.0F, 0.0F, 1.0F, 1.0F, 1.0F, 1.0F,
+                    };
+                    api.DrawTriangles(quad, 60U, 2U);
+                    api.SetViewport(0, 0, static_cast<int>(winWidth),
+                                    static_cast<int>(winHeight));
+                  }
+                }
+              });
+        }
       }
     }
 
-    const auto bottomFramebuffer = hostServices.BottomFramebuffer();
-    const auto findBottomTransfer = [&] {
-      auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
-          displayTransfersByOutput, bottomFramebuffer->AddressLeft);
-      if (selected == displayTransfersByOutput.end() &&
-          bottomFramebuffer->AddressRight != 0U &&
-          bottomFramebuffer->AddressRight !=
-              bottomFramebuffer->AddressLeft) {
-        selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
-            displayTransfersByOutput, bottomFramebuffer->AddressRight);
-      }
-      return selected;
-    };
     // A generic title's lower screen goes over the top one, in a corner
     // (ctr_title_profile.h).
     if (titleProfile.BottomScreenPictureInPicture &&

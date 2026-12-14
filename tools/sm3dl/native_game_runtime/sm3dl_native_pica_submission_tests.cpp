@@ -1,4 +1,5 @@
 #include "sm3dl_native_pica_submission.h"
+#include "sm3dl_native_pica_cpu_framebuffer.h"
 #include "sm3dl_native_pica_framebuffer_transfer.h"
 #include "sm3dl_native_a32_memory.h"
 #include "fast/backends/pica_ab_cycle.h"
@@ -117,9 +118,86 @@ void TestFramebufferTransfer() {
             "a 2:1 scaled transfer's output size is wrong");
 }
 
+void TestCpuFramebufferDecodeAndPlacement() {
+    using namespace Sm3dlNativeGame;
+    // Aspect-fit viewport placement (5:3 top screen in 16:9 / tall windows).
+    const auto vp1080 = Sm3dlPlanCpuFramebufferViewport(1920U, 1080U, 400U, 240U);
+    Require(vp1080.X == 60 && vp1080.Y == 0 && vp1080.Width == 1800 && vp1080.Height == 1080,
+            "1080p aspect-fit viewport mismatch");
+    const auto vp720 = Sm3dlPlanCpuFramebufferViewport(1280U, 720U, 400U, 240U);
+    Require(vp720.X == 40 && vp720.Y == 0 && vp720.Width == 1200 && vp720.Height == 720,
+            "720p aspect-fit viewport mismatch");
+    const auto vpTall = Sm3dlPlanCpuFramebufferViewport(400U, 400U, 400U, 240U);
+    Require(vpTall.X == 0 && vpTall.Y == 80 && vpTall.Width == 400 && vpTall.Height == 240,
+            "tall-window letterbox viewport mismatch");
+
+    // 2x2 column-major RGB565 with padded stride (8 bytes per column, 2 pixels = 4 bytes).
+    // Column 0: y=0 (bottom-left) = red (0xF800), y=1 (top-left) = green (0x07E0)
+    // Column 1: y=0 (bottom-right) = blue (0x001F), y=1 (top-right) = white (0xFFFF)
+    NativeA32Memory mem;
+    std::string err;
+    Require(mem.MapRegion({"linear", 0x14000000U, 0x1000U, true, false, {}}, &err), err);
+    const std::array<uint8_t, 12> rgb565Bytes{
+        0x00, 0xF8, 0xE0, 0x07, 0xAA, 0xAA, 0xAA, 0xAA, // col 0 + 4B padding
+        0x1F, 0x00, 0xFF, 0xFF                          // col 1
+    };
+    Require(mem.WriteBytes(0x14000100U, rgb565Bytes), "cannot write rgb565 test fb");
+    uint32_t addrLeft = 0x14000100U;
+    uint32_t addrRight = 0x14000100U;
+    const uint32_t stride = 8U;
+    const uint32_t format = 0x122U; // RGB565 with upper flags set
+    std::vector<uint8_t> raw;
+    uint64_t fp1 = 0U;
+    bool nonZero = false;
+    Require(Sm3dlReadCpuFramebufferRaw(mem, addrLeft, addrRight, stride, format, 2U, 2U, raw, &fp1, &nonZero) && nonZero,
+            "RGB565 CPU framebuffer read failed");
+    std::vector<uint8_t> rgba;
+    Require(Sm3dlDecodeCpuFramebufferRawToRgba8(raw, 2U, 2U, stride, format, rgba) &&
+                rgba.size() == 16U,
+            "RGB565 CPU framebuffer decode failed");
+    // Row 0 (top): (0,0)=green, (1,0)=white
+    Require(rgba[0] == 0U && rgba[1] == 255U && rgba[2] == 0U && rgba[3] == 255U,
+            "top-left RGB565 pixel mismatch");
+    Require(rgba[4] == 255U && rgba[5] == 255U && rgba[6] == 255U && rgba[7] == 255U,
+            "top-right RGB565 pixel mismatch");
+    // Row 1 (bottom): (0,1)=red, (1,1)=blue
+    Require(rgba[8] == 255U && rgba[9] == 0U && rgba[10] == 0U && rgba[11] == 255U,
+            "bottom-left RGB565 pixel mismatch");
+    Require(rgba[12] == 0U && rgba[13] == 0U && rgba[14] == 255U && rgba[15] == 255U,
+            "bottom-right RGB565 pixel mismatch");
+
+    // AddressLeft unmapped falls back to AddressRight; both unmapped returns false.
+    addrLeft = 0x19000000U;
+    uint64_t fp2 = 0U;
+    Require(Sm3dlReadCpuFramebufferRaw(mem, addrLeft, addrRight, stride, format, 2U, 2U, raw, &fp2) && fp2 == fp1,
+            "AddressRight fallback failed");
+    addrRight = 0x19000000U;
+    Require(!Sm3dlReadCpuFramebufferRaw(mem, addrLeft, addrRight, stride, format, 2U, 2U, raw),
+            "unmapped CPU framebuffer should fail cleanly");
+
+    // Verify RGBA8 (0), BGR8 (1), RGB5A1 (3), RGBA4 (4) single-pixel decodes.
+    const std::array<uint8_t, 4> rgba8Src{0x00, 0x33, 0x66, 0x99}; // A,B,G,R
+    Require(Sm3dlDecodeCpuFramebufferRawToRgba8(rgba8Src, 1U, 1U, 4U, 0U, rgba) &&
+                rgba[0] == 0x99U && rgba[1] == 0x66U && rgba[2] == 0x33U && rgba[3] == 0xFFU,
+            "RGBA8 CPU framebuffer decode mismatch");
+    const std::array<uint8_t, 3> bgr8Src{0x11, 0x22, 0x33}; // B,G,R
+    Require(Sm3dlDecodeCpuFramebufferRawToRgba8(bgr8Src, 1U, 1U, 3U, 1U, rgba) &&
+                rgba[0] == 0x33U && rgba[1] == 0x22U && rgba[2] == 0x11U && rgba[3] == 0xFFU,
+            "BGR8 CPU framebuffer decode mismatch");
+    const std::array<uint8_t, 2> rgb5a1Src{0x00, 0xF8}; // R=31,G=0,B=0,A=0 -> opaque red
+    Require(Sm3dlDecodeCpuFramebufferRawToRgba8(rgb5a1Src, 1U, 1U, 2U, 3U, rgba) &&
+                rgba[0] == 0xFFU && rgba[1] == 0x00U && rgba[2] == 0x00U && rgba[3] == 0xFFU,
+            "RGB5A1 CPU framebuffer decode mismatch");
+    const std::array<uint8_t, 2> rgba4Src{0xF0, 0x0F}; // R=0,G=15,B=15,A=0 -> opaque cyan
+    Require(Sm3dlDecodeCpuFramebufferRawToRgba8(rgba4Src, 1U, 1U, 2U, 4U, rgba) &&
+                rgba[0] == 0x00U && rgba[1] == 0xFFU && rgba[2] == 0xFFU && rgba[3] == 0xFFU,
+            "RGBA4 CPU framebuffer decode mismatch");
+}
+
 int main() {
     TestMovedScissor();
     TestFramebufferTransfer();
+    TestCpuFramebufferDecodeAndPlacement();
     Sm3dlNativeGame::NativeA32Memory memory;
     std::string error;
     Require(memory.MapRegion({"linear", 0x14000000U, 0x2000U, true, false, {}},

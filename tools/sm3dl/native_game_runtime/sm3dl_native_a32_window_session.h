@@ -548,12 +548,23 @@ private:
   // precompiled title module really are counted instead of assumed.
   bool watchReportRequested = false;
   uint64_t lastSelectedTopTransferCompletionId = 0;
+  uint64_t lastDrainedFallbackTransferCompletionId = 0;
   NativeA32PicaSubmissionStats picaStats;
   NativeA32VisualStats visualStats;
   Sm3dlNativeGame::Sm3dlPicaVisualInterpolationTiming visualInterpolationTiming;
   // Output addresses of selected top-screen transfers (the display
   // framebuffers): an earlier snapshot into one ends a superseded guest frame.
   std::vector<uint32_t> topDisplayOutputs;
+  std::vector<uint32_t> fallbackDisplayOutputs;
+  // CPU-written top-screen framebuffer cache (used when the active GSP top
+  // framebuffer has no matching PICA display transfer).
+  std::vector<uint8_t> cpuTopRawScratch;
+  uint64_t cpuTopLastFingerprint = 0;
+  uint32_t cpuTopLastStride = 0;
+  uint32_t cpuTopLastFormat = 0xFFFFFFFFU;
+  bool cpuTopHasCachedTexture = false;
+  uint32_t cpuTopTextureId = 0;
+  Fast::ShaderProgram* cpuTopShader = nullptr;
   uint64_t vblankCount = 0;
   std::unique_ptr<Sm3dlNativeGame::GuestStateDumper> guestStateDumper;
   NativeA32DspMixStats dspStats;
