@@ -78,7 +78,8 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
     for (const auto& object :
          {mAptLock, mAptNotificationEvent, mAptParameterEvent, mGpuRightOwner,
           mGspInterruptEvent, mGspSharedMemory, mDspSemaphoreEvent,
-          mHidSharedMemory, mY2rCompletionEvent}) {
+          mHidSharedMemory, mIrRstSharedMemory, mIrRstEvent,
+          mY2rCompletionEvent}) {
         registerObject(object);
     }
     if (mAptParameter) {
@@ -230,7 +231,7 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
         hidEvents.push_back(objectId(object));
     }
 
-    return {
+    nlohmann::json encoded{
         {"format", "sm3dl_native_a32_ctr_host_state_v1"},
         {"kernel_objects", std::move(encodedObjects)},
         {"handles", std::move(handles)},
@@ -358,6 +359,24 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
         {"ndm_scheduler_suspended", mNdmSchedulerSuspended},
         {"ndm_scheduler_runs_in_background", mNdmSchedulerRunsInBackground},
     };
+    if (mIrRstSharedMemory || mIrRstEvent || mIrRstEnabled ||
+        mHidRuntimeProfile.IrRstSamplesWritten != 0U) {
+        encoded["ir_rst"] = {
+            {"shared_memory", objectId(mIrRstSharedMemory)},
+            {"event", objectId(mIrRstEvent)},
+            {"enabled", mIrRstEnabled},
+            {"raw_c_stick", mIrRstRawCStick},
+            {"update_period_ms", mIrRstUpdatePeriodMs},
+            {"schedule_initialized", mIrRstScheduleInitialized},
+            {"next_tick", mNextIrRstTick},
+            {"next_index", mNextIrRstIndex},
+            {"samples_written", mHidRuntimeProfile.IrRstSamplesWritten},
+            {"last_buttons", mHidRuntimeProfile.LastIrRstButtons},
+            {"last_c_stick_x", mHidRuntimeProfile.LastCStickX},
+            {"last_c_stick_y", mHidRuntimeProfile.LastCStickY},
+        };
+    }
+    return encoded;
 }
 
 bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
@@ -896,6 +915,29 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
             state.at("hid_accelerometer_enable_count").get<uint32_t>();
         staged.mHidGyroscopeEnableCount =
             state.at("hid_gyroscope_enable_count").get<uint32_t>();
+        if (state.contains("ir_rst")) {
+            const auto& irRst = state.at("ir_rst");
+            staged.mIrRstSharedMemory = object(irRst.value("shared_memory", 0U));
+            staged.mIrRstEvent = object(irRst.value("event", 0U));
+            staged.mIrRstEnabled = irRst.value("enabled", false);
+            staged.mIrRstRawCStick = irRst.value("raw_c_stick", false);
+            staged.mIrRstUpdatePeriodMs = std::clamp(
+                irRst.value("update_period_ms", kIrRstDefaultUpdatePeriodMs),
+                1U, kIrRstMaxUpdatePeriodMs);
+            staged.mIrRstScheduleInitialized =
+                irRst.value("schedule_initialized", false);
+            staged.mNextIrRstTick = irRst.value("next_tick", 0ULL);
+            staged.mNextIrRstIndex = irRst.value("next_index", 0U) % 8U;
+            staged.mHidRuntimeProfile.IrRstSamplesWritten =
+                irRst.value("samples_written", 0ULL);
+            staged.mHidRuntimeProfile.LastIrRstButtons =
+                irRst.value("last_buttons", 0U);
+            staged.mHidRuntimeProfile.LastCStickX =
+                irRst.value("last_c_stick_x", int16_t{0});
+            staged.mHidRuntimeProfile.LastCStickY =
+                irRst.value("last_c_stick_y", int16_t{0});
+            staged.mHidRuntimeProfile.NextIrRstIndex = staged.mNextIrRstIndex;
+        }
         staged.mNdmSchedulerSuspended =
             state.at("ndm_scheduler_suspended").get<bool>();
         staged.mNdmSchedulerRunsInBackground =

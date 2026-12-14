@@ -1,4 +1,4 @@
-// CTR host services: the hid:USER session and the HID shared-memory samples.
+// CTR host services: hid:USER, ir:rst, and HID/ExtraPad shared-memory samples.
 #include "sm3dl_native_a32_ctr_host_internal.h"
 
 namespace Sm3dlNativeGame {
@@ -129,6 +129,76 @@ NativeA32HostResult NativeA32CtrHostServices::HandleHidRequest(
             memory.WriteBytes(commandBuffer + 8U, calibration)) {
             state.r[0] = kResultSuccess;
             event.Name += ":GetGyroscopeLowCalibrateParam";
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+    }
+    mSvcEvents.push_back(std::move(event));
+    return {NativeA32HostAction::Wait};
+}
+
+// SendSyncRequest on a client session of ir:rst (New 3DS C-Stick and ZL/ZR).
+NativeA32HostResult NativeA32CtrHostServices::HandleIrRstRequest(
+    sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
+    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
+    static_cast<void>(context);
+    static_cast<void>(sessionType);
+    if (event.Detail == kIrRstGetHandlesRequest) {
+        if (!mIrRstSharedMemory) {
+            mIrRstSharedMemory = std::make_shared<KernelObject>();
+            mIrRstSharedMemory->Type = "shared_memory:ir_rst";
+            mIrRstSharedMemory->FileSize = 0x1000U;
+            mIrRstEvent = std::make_shared<KernelObject>();
+            mIrRstEvent->Type = "event:ir_rst";
+            mIrRstEvent->ResetType = 0U;
+        }
+        const uint32_t sharedMemoryHandle = CreateHandle(mIrRstSharedMemory);
+        const uint32_t eventHandle = CreateHandle(mIrRstEvent);
+        if (memory.Write32(commandBuffer, kIrRstGetHandlesResponse) &&
+            memory.Write32(commandBuffer + 4U, kResultSuccess) &&
+            memory.Write32(commandBuffer + 8U, kTwoMoveHandlesDescriptor) &&
+            memory.Write32(commandBuffer + 12U, sharedMemoryHandle) &&
+            memory.Write32(commandBuffer + 16U, eventHandle)) {
+            state.r[0] = kResultSuccess;
+            event.Name += ":GetHandles";
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+        CloseHandle(sharedMemoryHandle);
+        CloseHandle(eventHandle);
+    }
+    if (event.Detail == kIrRstInitializeRequest) {
+        uint32_t periodMs = 0U;
+        uint32_t rawCStick = 0U;
+        if (memory.Read32(commandBuffer + 4U, &periodMs) &&
+            memory.Read32(commandBuffer + 8U, &rawCStick) &&
+            memory.Write32(commandBuffer, kIrRstInitializeResponse) &&
+            memory.Write32(commandBuffer + 4U, kResultSuccess)) {
+            mIrRstUpdatePeriodMs = std::clamp(
+                periodMs == 0U ? kIrRstDefaultUpdatePeriodMs : periodMs, 1U,
+                kIrRstMaxUpdatePeriodMs);
+            mIrRstRawCStick = (rawCStick & 0xFFU) != 0U;
+            mIrRstEnabled = true;
+            mNextIrRstIndex = 0U;
+            mIrRstScheduleInitialized = false;
+            state.r[0] = kResultSuccess;
+            event.Name += ":Initialize";
+            event.Detail = mIrRstUpdatePeriodMs;
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+    }
+    if (event.Detail == kIrRstShutdownRequest) {
+        if (memory.Write32(commandBuffer, kIrRstShutdownResponse) &&
+            memory.Write32(commandBuffer + 4U, kResultSuccess)) {
+            mIrRstEnabled = false;
+            mIrRstScheduleInitialized = false;
+            state.r[0] = kResultSuccess;
+            event.Name += ":Shutdown";
             event.Handled = true;
             mSvcEvents.push_back(std::move(event));
             return {NativeA32HostAction::Resume};
@@ -318,84 +388,185 @@ bool NativeA32CtrHostServices::WriteHidGyroscopeSample(
     return true;
 }
 
+bool NativeA32CtrHostServices::WriteIrRstSample(
+    NativeA32Memory& memory,
+    const ThreeDsRecomp::Input::ExtraHidState& extraState,
+    uint64_t sampleTick) {
+    if (!mIrRstSharedMemory || !mIrRstSharedMemory->MappedAddress.has_value()) {
+        return false;
+    }
+    const uint32_t base = *mIrRstSharedMemory->MappedAddress;
+    const uint32_t index = mNextIrRstIndex;
+    const uint32_t previousIndex = (index + 7U) % 8U;
+    const uint32_t entry =
+        base + kIrRstEntriesOffset + index * kIrRstEntrySize;
+    const uint32_t previousEntry =
+        base + kIrRstEntriesOffset + previousIndex * kIrRstEntrySize;
+    uint32_t previousButtons = 0;
+    if (!memory.Read32(previousEntry, &previousButtons)) {
+        return false;
+    }
+    uint32_t buttons =
+        extraState.Buttons & ThreeDsRecomp::Input::kExtraHidButtonMask;
+    if (!mIrRstRawCStick) {
+        buttons = ApplyCStickDirections(buttons, extraState.CStickX,
+                                        extraState.CStickY);
+    }
+    const uint32_t changed = buttons ^ previousButtons;
+    const uint32_t additions = changed & buttons;
+    const uint32_t removals = changed & previousButtons;
+
+    bool written =
+        memory.WriteHost<uint32_t>(base + kIrRstIndexOffset, index) &&
+        memory.WriteHost<uint32_t>(entry, buttons) &&
+        memory.WriteHost<uint32_t>(entry + 4U, additions) &&
+        memory.WriteHost<uint32_t>(entry + 8U, removals) &&
+        memory.WriteHost<uint16_t>(
+            entry + 12U, static_cast<uint16_t>(extraState.CStickX)) &&
+        memory.WriteHost<uint16_t>(
+            entry + 14U, static_cast<uint16_t>(extraState.CStickY));
+    if (index == 0U) {
+        uint64_t previousResetTick = 0;
+        const uint64_t resetTick = std::max<uint64_t>(sampleTick, 1ULL);
+        written = written &&
+                  memory.Read64(base + kIrRstIndexResetTicksOffset,
+                                &previousResetTick, nullptr) &&
+                  memory.WriteHost<uint64_t>(
+                      base + kIrRstIndexResetTicksPreviousOffset,
+                      previousResetTick) &&
+                  memory.WriteHost<uint64_t>(
+                      base + kIrRstIndexResetTicksOffset, resetTick);
+    }
+    if (!written) {
+        return false;
+    }
+
+    mNextIrRstIndex = (index + 1U) % 8U;
+    ++mHidRuntimeProfile.IrRstSamplesWritten;
+    mHidRuntimeProfile.LastIrRstButtons = buttons;
+    mHidRuntimeProfile.LastCStickX = extraState.CStickX;
+    mHidRuntimeProfile.LastCStickY = extraState.CStickY;
+    mHidRuntimeProfile.NextIrRstIndex = mNextIrRstIndex;
+    return true;
+}
+
 NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
-    NativeA32Memory& memory, const NativeA32HidState& state) {
+    NativeA32Memory& memory, const NativeA32HidState& state,
+    const ThreeDsRecomp::Input::ExtraHidState& extraState) {
     mHidRuntimeProfile.SharedMemoryMapped =
         mHidSharedMemory && mHidSharedMemory->MappedAddress.has_value();
-    if (!mHidRuntimeProfile.SharedMemoryMapped || !mHidEvents[0] ||
-        !mHidEvents[1]) {
+    const bool hidReady = mHidRuntimeProfile.SharedMemoryMapped &&
+                          mHidEvents[0] && mHidEvents[1];
+    const bool irRstReady = mIrRstEnabled && mIrRstSharedMemory &&
+                            mIrRstSharedMemory->MappedAddress.has_value() &&
+                            mIrRstEvent;
+    if (!hidReady && !irRstReady) {
+        if (!irRstReady) {
+            mIrRstScheduleInitialized = false;
+        }
         return {};
-    }
-    if (!mHidScheduleInitialized) {
-        mNextHidPadTick = mSystemTicks;
-        mHidScheduleInitialized = true;
     }
 
     NativeA32CtrHidUpdateResult result;
     result.Status = NativeA32CtrHidUpdateStatus::Idle;
-    while (mNextHidPadTick <= mSystemTicks) {
-        if (!WriteHidSample(memory, state, mNextHidPadTick)) {
-            result.Status = NativeA32CtrHidUpdateStatus::Failed;
-            return result;
+    if (hidReady) {
+        if (!mHidScheduleInitialized) {
+            mNextHidPadTick = mSystemTicks;
+            mHidScheduleInitialized = true;
         }
-        ++result.SamplesWritten;
-        if (mNextHidPadTick >
-            std::numeric_limits<uint64_t>::max() - HidPadUpdateTicks) {
-            mNextHidPadTick = std::numeric_limits<uint64_t>::max();
-            break;
-        }
-        mNextHidPadTick += HidPadUpdateTicks;
-    }
-    if (HidAccelerometerEnabled()) {
-        if (!mHidAccelerometerScheduleInitialized) {
-            mNextHidAccelerometerTick = mSystemTicks;
-            mHidAccelerometerScheduleInitialized = true;
-        }
-        while (mNextHidAccelerometerTick <= mSystemTicks) {
-            if (!WriteHidAccelerometerSample(memory, state,
-                                             mNextHidAccelerometerTick)) {
+        while (mNextHidPadTick <= mSystemTicks) {
+            if (!WriteHidSample(memory, state, mNextHidPadTick)) {
                 result.Status = NativeA32CtrHidUpdateStatus::Failed;
                 return result;
             }
-            ++result.AccelerometerSamplesWritten;
-            if (mNextHidAccelerometerTick >
-                std::numeric_limits<uint64_t>::max() -
-                    HidAccelerometerUpdateTicks) {
-                mNextHidAccelerometerTick =
-                    std::numeric_limits<uint64_t>::max();
+            ++result.SamplesWritten;
+            if (mNextHidPadTick >
+                std::numeric_limits<uint64_t>::max() - HidPadUpdateTicks) {
+                mNextHidPadTick = std::numeric_limits<uint64_t>::max();
                 break;
             }
-            mNextHidAccelerometerTick += HidAccelerometerUpdateTicks;
+            mNextHidPadTick += HidPadUpdateTicks;
         }
-    } else {
-        mHidAccelerometerScheduleInitialized = false;
+        if (HidAccelerometerEnabled()) {
+            if (!mHidAccelerometerScheduleInitialized) {
+                mNextHidAccelerometerTick = mSystemTicks;
+                mHidAccelerometerScheduleInitialized = true;
+            }
+            while (mNextHidAccelerometerTick <= mSystemTicks) {
+                if (!WriteHidAccelerometerSample(memory, state,
+                                                 mNextHidAccelerometerTick)) {
+                    result.Status = NativeA32CtrHidUpdateStatus::Failed;
+                    return result;
+                }
+                ++result.AccelerometerSamplesWritten;
+                if (mNextHidAccelerometerTick >
+                    std::numeric_limits<uint64_t>::max() -
+                        HidAccelerometerUpdateTicks) {
+                    mNextHidAccelerometerTick =
+                        std::numeric_limits<uint64_t>::max();
+                    break;
+                }
+                mNextHidAccelerometerTick += HidAccelerometerUpdateTicks;
+            }
+        } else {
+            mHidAccelerometerScheduleInitialized = false;
+        }
+        if (HidGyroscopeEnabled()) {
+            if (!mHidGyroscopeScheduleInitialized) {
+                mNextHidGyroscopeTick = mSystemTicks;
+                mHidGyroscopeScheduleInitialized = true;
+            }
+            while (mNextHidGyroscopeTick <= mSystemTicks) {
+                if (!WriteHidGyroscopeSample(memory, state,
+                                             mNextHidGyroscopeTick)) {
+                    result.Status = NativeA32CtrHidUpdateStatus::Failed;
+                    return result;
+                }
+                ++result.GyroscopeSamplesWritten;
+                if (mNextHidGyroscopeTick >
+                    std::numeric_limits<uint64_t>::max() -
+                        HidGyroscopeUpdateTicks) {
+                    mNextHidGyroscopeTick =
+                        std::numeric_limits<uint64_t>::max();
+                    break;
+                }
+                mNextHidGyroscopeTick += HidGyroscopeUpdateTicks;
+            }
+        } else {
+            mHidGyroscopeScheduleInitialized = false;
+        }
     }
-    if (HidGyroscopeEnabled()) {
-        if (!mHidGyroscopeScheduleInitialized) {
-            mNextHidGyroscopeTick = mSystemTicks;
-            mHidGyroscopeScheduleInitialized = true;
+    if (irRstReady) {
+        const uint64_t irRstUpdateTicks = std::max<uint64_t>(
+            1ULL, (kCtrArm11TicksPerSecond *
+                   static_cast<uint64_t>(mIrRstUpdatePeriodMs)) /
+                      1000ULL);
+        if (!mIrRstScheduleInitialized) {
+            mNextIrRstTick = mSystemTicks;
+            mIrRstScheduleInitialized = true;
         }
-        while (mNextHidGyroscopeTick <= mSystemTicks) {
-            if (!WriteHidGyroscopeSample(memory, state,
-                                         mNextHidGyroscopeTick)) {
+        while (mNextIrRstTick <= mSystemTicks) {
+            if (!WriteIrRstSample(memory, extraState, mNextIrRstTick)) {
                 result.Status = NativeA32CtrHidUpdateStatus::Failed;
                 return result;
             }
-            ++result.GyroscopeSamplesWritten;
-            if (mNextHidGyroscopeTick > std::numeric_limits<uint64_t>::max() -
-                                            HidGyroscopeUpdateTicks) {
-                mNextHidGyroscopeTick = std::numeric_limits<uint64_t>::max();
+            ++result.IrRstSamplesWritten;
+            if (mNextIrRstTick >
+                std::numeric_limits<uint64_t>::max() - irRstUpdateTicks) {
+                mNextIrRstTick = std::numeric_limits<uint64_t>::max();
                 break;
             }
-            mNextHidGyroscopeTick += HidGyroscopeUpdateTicks;
+            mNextIrRstTick += irRstUpdateTicks;
         }
     } else {
-        mHidGyroscopeScheduleInitialized = false;
+        mIrRstScheduleInitialized = false;
     }
     const bool padUpdated = result.SamplesWritten != 0U;
     const bool accelerometerUpdated = result.AccelerometerSamplesWritten != 0U;
     const bool gyroscopeUpdated = result.GyroscopeSamplesWritten != 0U;
-    if (!padUpdated && !accelerometerUpdated && !gyroscopeUpdated) {
+    const bool irRstUpdated = result.IrRstSamplesWritten != 0U;
+    if (!padUpdated && !accelerometerUpdated && !gyroscopeUpdated &&
+        !irRstUpdated) {
         return result;
     }
     if (padUpdated) {
@@ -407,6 +578,9 @@ NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
     }
     if (gyroscopeUpdated && mHidEvents[3]) {
         mHidEvents[3]->AvailableCount = 1;
+    }
+    if (irRstUpdated && mIrRstEvent) {
+        mIrRstEvent->AvailableCount = 1;
     }
     WakeSynchronizationWaiters();
     ++mHidRuntimeProfile.EventBatchesSignaled;

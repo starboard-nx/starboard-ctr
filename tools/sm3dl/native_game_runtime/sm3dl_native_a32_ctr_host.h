@@ -172,6 +172,7 @@ struct NativeA32CtrHidUpdateResult {
     uint32_t SamplesWritten = 0;
     uint32_t AccelerometerSamplesWritten = 0;
     uint32_t GyroscopeSamplesWritten = 0;
+    uint32_t IrRstSamplesWritten = 0;
     bool EventsSignaled = false;
 };
 
@@ -181,17 +182,22 @@ struct NativeA32CtrHidRuntimeProfile {
     uint64_t EventBatchesSignaled = 0;
     uint64_t AccelerometerSamplesWritten = 0;
     uint64_t GyroscopeSamplesWritten = 0;
+    uint64_t IrRstSamplesWritten = 0;
     uint64_t LastSampleTick = 0;
     uint32_t LastButtons = 0;
     uint32_t LastAdditions = 0;
     uint32_t LastRemovals = 0;
     int16_t LastCirclePadX = 0;
     int16_t LastCirclePadY = 0;
+    uint32_t LastIrRstButtons = 0;
+    int16_t LastCStickX = 0;
+    int16_t LastCStickY = 0;
     std::array<int16_t, 3> LastAccelerometer{};
     std::array<int16_t, 3> LastGyroscope{};
     uint32_t NextPadIndex = 0;
     uint32_t NextAccelerometerIndex = 0;
     uint32_t NextGyroscopeIndex = 0;
+    uint32_t NextIrRstIndex = 0;
 };
 
 enum class NativeA32CtrFilesystemRoot : uint8_t {
@@ -361,7 +367,8 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool SignalDspAudioFrame();
     NativeA32CtrHidUpdateResult
     AdvanceHidToCurrentTick(NativeA32Memory& memory,
-                            const NativeA32HidState& state);
+                            const NativeA32HidState& state,
+                            const ThreeDsRecomp::Input::ExtraHidState& extraState = {});
     NativeA32CtrHidRuntimeProfile HidRuntimeProfile() const noexcept;
     uint64_t SystemTicks() const;
     // The CTR RTC (ms since 1900-01-01, local) at the current system tick.
@@ -397,6 +404,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool LcdForceBlack() const;
     bool HidAccelerometerEnabled() const;
     bool HidGyroscopeEnabled() const;
+    bool IrRstEnabled() const noexcept { return mIrRstEnabled; }
     bool NdmSchedulerSuspended() const;
     bool NdmSchedulerRunsInBackground() const;
     NativeA32CtrRuntimeProfile RuntimeProfile() const noexcept;
@@ -624,6 +632,10 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
         NativeA32HostContext& context, const std::optional<std::string>& sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
+    NativeA32HostResult HandleIrRstRequest(
+        sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
+        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleY2rRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
         NativeA32HostContext& context, const std::optional<std::string>& sessionType,
@@ -686,6 +698,9 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool WriteHidGyroscopeSample(NativeA32Memory& memory,
                                  const NativeA32HidState& state,
                                  uint64_t sampleTick);
+    bool WriteIrRstSample(NativeA32Memory& memory,
+                          const ThreeDsRecomp::Input::ExtraHidState& extraState,
+                          uint64_t sampleTick);
 
     detail::NativeA32CtrSvcEventHistory mSvcEvents;
     NativeA32HostResult HandleSvcDispatch(uint32_t immediate, sm3dl::recomp::a32::GuestState& state,
@@ -791,17 +806,25 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     std::array<std::vector<uint8_t>, 8> mDspPipeOutput;
     std::shared_ptr<KernelObject> mHidSharedMemory;
     std::array<std::shared_ptr<KernelObject>, 5> mHidEvents{};
+    std::shared_ptr<KernelObject> mIrRstSharedMemory;
+    std::shared_ptr<KernelObject> mIrRstEvent;
     NativeA32CtrHidRuntimeProfile mHidRuntimeProfile;
     uint64_t mNextHidPadTick = 0;
     uint64_t mNextHidAccelerometerTick = 0;
     uint64_t mNextHidGyroscopeTick = 0;
+    uint64_t mNextIrRstTick = 0;
     uint32_t mNextHidPadIndex = 0;
     uint32_t mNextHidTouchIndex = 0;
     uint32_t mNextHidAccelerometerIndex = 0;
     uint32_t mNextHidGyroscopeIndex = 0;
+    uint32_t mNextIrRstIndex = 0;
+    uint32_t mIrRstUpdatePeriodMs = 10U;
     bool mHidScheduleInitialized = false;
     bool mHidAccelerometerScheduleInitialized = false;
     bool mHidGyroscopeScheduleInitialized = false;
+    bool mIrRstEnabled = false;
+    bool mIrRstRawCStick = false;
+    bool mIrRstScheduleInitialized = false;
     uint32_t mHidAccelerometerEnableCount = 0;
     uint32_t mHidGyroscopeEnableCount = 0;
     bool mNdmSchedulerSuspended = false;

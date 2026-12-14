@@ -1428,6 +1428,7 @@ bool NativeA32WindowSession::RunFrame() {
           bottomScreenCursorActive = false;
         }
         if (bottomScreenCursorActive) {
+          physicalInputFrame.CStick = {};
           const uint32_t aMask =
               Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::A);
           const bool clickHeld = ((padBtns & kPadR3Bit) != 0U) ||
@@ -1446,6 +1447,14 @@ bool NativeA32WindowSession::RunFrame() {
     }
     physicalInputFrame.Hid.Buttons &=
         ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Select);
+    if (titleProfile.OverlayZlTab.Enabled()) {
+      physicalInputFrame.Hid.Buttons &=
+          ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Zl);
+    }
+    if (titleProfile.OverlayZrTab.Enabled()) {
+      physicalInputFrame.Hid.Buttons &=
+          ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Zr);
+    }
     bottomScreenOverlayTabs.ApplySyntheticTouch(
         guestRefreshesDue != 0U,
         physicalInputFrame.Hid.TouchPressed,
@@ -3121,8 +3130,10 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
         std::max(maximumVblankDeadlineOvershootTicks,
                  clockResolution.OvershootTicks);
   }
+  const auto extraHid = ThreeDsRecomp::Input::ProjectExtraHid(
+      inputFrame, ThreeDsRecomp::Input::HardwareProfile::New3ds);
   const auto hidUpdate = hostServices.AdvanceHidToCurrentTick(
-      process.Memory(), inputFrame.Hid);
+      process.Memory(), inputFrame.Hid, extraHid);
   if (hidUpdate.Status ==
       Sm3dlNativeGame::NativeA32CtrHidUpdateStatus::Failed) {
     throw std::runtime_error(

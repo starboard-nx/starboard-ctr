@@ -1801,6 +1801,10 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             return HandleHidRequest(state, memory, context, sessionType,
                                     commandBuffer, std::move(event));
         }
+        if (*sessionType == "client_session:ir:rst") {
+            return HandleIrRstRequest(state, memory, context, sessionType,
+                                      commandBuffer, std::move(event));
+        }
         if (*sessionType == "client_session:y2r:u") {
             return HandleY2rRequest(state, memory, context, sessionType,
                                     commandBuffer, std::move(event));
@@ -1898,7 +1902,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
                 if (isAptAlias || serviceName == "fs:USER" ||
                     serviceName == "gsp::Gpu" || serviceName == "dsp::DSP" ||
                     serviceName == "cfg:u" || serviceName == "hid:USER" ||
-                    serviceName == "ndm:u" || serviceName == "y2r:u" ||
+                    serviceName == "ir:rst" || serviceName == "ndm:u" || serviceName == "y2r:u" ||
                     serviceName == "frd:u" || serviceName == "frd:a" ||
                     serviceName == "ptm:u") {
                     const uint32_t session = CreateHandle(

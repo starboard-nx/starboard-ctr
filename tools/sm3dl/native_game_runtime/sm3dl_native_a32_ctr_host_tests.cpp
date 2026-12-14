@@ -5109,6 +5109,152 @@ int main() {
     Require(reenabledUpdate.GyroscopeSamplesWritten == 1U,
             "re-enabled HID gyroscope burst catch-up samples instead of resetting schedule");
 
+    // ir:rst (New 3DS C-Stick and ZL/ZR): GetHandles, MapMemoryBlock, Initialize,
+    // ring sample updates with ZL/ZR + C-Stick digital bits and delta transitions,
+    // index wrap-around timestamp update, Shutdown, and clean re-Initialize.
+    // "ir:rst" = 'i','r',':','r' (0x723A7269), 's','t',0,0 (0x00007473), len=6.
+    Require(memory.Write32(0x1FF82080, 0x00050100) &&
+                memory.Write32(0x1FF82084, 0x723A7269) &&
+                memory.Write32(0x1FF82088, 0x00007473) &&
+                memory.Write32(0x1FF8208C, 6),
+            "cannot write srv:GetServiceHandle ir:rst request");
+    state.r[0] = srvSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                NativeA32HostAction::Resume,
+            "srv:GetServiceHandle did not open ir:rst");
+    uint32_t irRstSession = 0;
+    Require(memory.Read32(0x1FF8208C, &irRstSession) && irRstSession != 0,
+            "srv:GetServiceHandle ir:rst response has no session");
+    Require(memory.Write32(0x1FF82080, 0x00010000),
+            "cannot write IRRST:GetHandles request");
+    state.r[0] = irRstSession;
+    uint32_t irRstDesc = 0;
+    uint32_t irRstSharedMemory = 0;
+    uint32_t irRstEvent = 0;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                memory.Read32(0x1FF82080, &response) &&
+                response == 0x00010043 &&
+                memory.Read32(0x1FF82088, &irRstDesc) &&
+                irRstDesc == 0x04000010 &&
+                memory.Read32(0x1FF8208C, &irRstSharedMemory) &&
+                memory.Read32(0x1FF82090, &irRstEvent) &&
+                irRstSharedMemory != 0 && irRstEvent != 0,
+            "IRRST:GetHandles response is wrong");
+    state.r[0] = irRstSharedMemory;
+    state.r[1] = 0x10022000;
+    state.r[2] = 1;
+    state.r[3] = 0x10000000;
+    Require(host.HandleSvc(0x1F, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                state.r[0] == 0,
+            "MapMemoryBlock did not map ir:rst shared memory");
+    Require(memory.Write32(0x1FF82080, 0x00020080) &&
+                memory.Write32(0x1FF82084, 10) &&
+                memory.Write32(0x1FF82088, 0),
+            "cannot write IRRST:Initialize request");
+    state.r[0] = irRstSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                memory.Read32(0x1FF82080, &response) &&
+                response == 0x00020040 && host.IrRstEnabled(),
+            "IRRST:Initialize failed");
+    ThreeDsRecomp::Input::ExtraHidState extraState;
+    extraState.Buttons =
+        NativeA32HidButtonMask(NativeA32HidButton::Zl) |
+        NativeA32HidButtonMask(NativeA32HidButton::A); // non-extra bit must be masked out
+    extraState.CStickX = 120;
+    extraState.CStickY = -10;
+    const auto irRstFirst =
+        host.AdvanceHidToCurrentTick(memory, motionState, extraState);
+    uint32_t irRstIndex = 0;
+    uint32_t irRstButtons = 0;
+    uint32_t irRstAdditions = 0;
+    uint32_t irRstRemovals = 0;
+    uint16_t irRstXRaw = 0;
+    uint16_t irRstYRaw = 0;
+    uint64_t irRstTick0 = 0;
+    uint64_t irRstTick1 = 0;
+    constexpr uint32_t kExpectedIrRstFirst =
+        (1U << 14U) | (1U << 24U); // ZL + c_stick_right
+    Require(irRstFirst.IrRstSamplesWritten == 1U && irRstFirst.EventsSignaled &&
+                memory.Read32(0x10022010, &irRstIndex) && irRstIndex == 0U &&
+                memory.Read32(0x10022018, &irRstButtons) &&
+                irRstButtons == kExpectedIrRstFirst &&
+                memory.Read32(0x1002201C, &irRstAdditions) &&
+                irRstAdditions == kExpectedIrRstFirst &&
+                memory.Read32(0x10022020, &irRstRemovals) &&
+                irRstRemovals == 0U &&
+                memory.Read16(0x10022024, &irRstXRaw) &&
+                static_cast<int16_t>(irRstXRaw) == 120 &&
+                memory.Read16(0x10022026, &irRstYRaw) &&
+                static_cast<int16_t>(irRstYRaw) == -10 &&
+                memory.Read64(0x10022000, &irRstTick0, nullptr) &&
+                memory.Read64(0x10022008, &irRstTick1, nullptr) &&
+                irRstTick0 != irRstTick1,
+            "ir:rst first sample fields or reset timestamp are wrong");
+    // Wait on ir:rst event succeeds because the update signaled it.
+    state.r[0] = irRstEvent;
+    state.r[1] = 0;
+    state.r[2] = 0;
+    Require(host.HandleSvc(0x24, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                state.r[0] == 0,
+            "ir:rst update event was not signaled");
+    // Advance 10 ms and switch from ZL+Right to ZR+Up to verify deltas and index advance.
+    host.AdvanceSystemTicks(268111856ULL / 100ULL);
+    extraState.Buttons = NativeA32HidButtonMask(NativeA32HidButton::Zr);
+    extraState.CStickX = 0;
+    extraState.CStickY = 140;
+    const auto irRstSecond =
+        host.AdvanceHidToCurrentTick(memory, motionState, extraState);
+    constexpr uint32_t kExpectedIrRstSecond =
+        (1U << 15U) | (1U << 26U); // ZR + c_stick_up
+    Require(irRstSecond.IrRstSamplesWritten == 1U &&
+                memory.Read32(0x10022010, &irRstIndex) && irRstIndex == 1U &&
+                memory.Read32(0x10022028, &irRstButtons) &&
+                irRstButtons == kExpectedIrRstSecond &&
+                memory.Read32(0x1002202C, &irRstAdditions) &&
+                irRstAdditions == kExpectedIrRstSecond &&
+                memory.Read32(0x10022030, &irRstRemovals) &&
+                irRstRemovals == kExpectedIrRstFirst,
+            "ir:rst second sample deltas or index advance are wrong");
+    // Shutdown stops updates and resets schedule so a later Initialize does not burst.
+    Require(memory.Write32(0x1FF82080, 0x00030000),
+            "cannot write IRRST:Shutdown request");
+    state.r[0] = irRstSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                memory.Read32(0x1FF82080, &response) &&
+                response == 0x00030040 && !host.IrRstEnabled(),
+            "IRRST:Shutdown failed");
+    host.AdvanceSystemTicks(268111856ULL * 2ULL);
+    const auto irRstStopped =
+        host.AdvanceHidToCurrentTick(memory, motionState, extraState);
+    Require(irRstStopped.IrRstSamplesWritten == 0U,
+            "ir:rst still wrote samples after Shutdown");
+    Require(memory.Write32(0x1FF82080, 0x00020080) &&
+                memory.Write32(0x1FF82084, 10) &&
+                memory.Write32(0x1FF82088, 0),
+            "cannot write IRRST:Initialize re-enable request");
+    state.r[0] = irRstSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                host.IrRstEnabled(),
+            "IRRST:Initialize re-enable failed");
+    const auto irRstReenabled =
+        host.AdvanceHidToCurrentTick(memory, motionState, extraState);
+    Require(irRstReenabled.IrRstSamplesWritten == 1U,
+            "re-enabled ir:rst burst catch-up samples instead of resetting schedule");
+    // Shut down ir:rst again so the remainder of the test runs with standard HID only.
+    Require(memory.Write32(0x1FF82080, 0x00030000),
+            "cannot write final IRRST:Shutdown request");
+    state.r[0] = irRstSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                !host.IrRstEnabled(),
+            "final IRRST:Shutdown failed");
+
     Require(memory.Write32(0x1FF82080, 0x00050100) &&
                 memory.Write32(0x1FF82084, 0x3A6D646E) &&
                 memory.Write32(0x1FF82088, 0x00000075) &&

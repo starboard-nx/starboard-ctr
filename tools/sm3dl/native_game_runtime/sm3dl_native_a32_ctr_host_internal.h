@@ -410,6 +410,7 @@ constexpr std::array<uint16_t, 15> kDspHleAudioStructAddresses{
 constexpr uint32_t kCopyHandleDescriptor = 0x00000000U;
 constexpr uint32_t kTwoCopyHandlesDescriptor = 0x04000000U;
 constexpr uint32_t kMoveHandleDescriptor = 0x10U;
+constexpr uint32_t kTwoMoveHandlesDescriptor = 0x04000010U;
 // err:f ThrowFatalError: header + the 0x80-byte ERRF_FatalErrInfo.
 constexpr uint32_t kErrfThrowFatalErrorRequest = 0x00010800U;
 constexpr uint32_t kCallingPidDescriptor = 0x20U;
@@ -502,6 +503,24 @@ constexpr uint32_t kHidCircleRight = 1U << 28U;
 constexpr uint32_t kHidCircleLeft = 1U << 29U;
 constexpr uint32_t kHidCircleUp = 1U << 30U;
 constexpr uint32_t kHidCircleDown = 1U << 31U;
+// ir:rst (New 3DS C-Stick + ZL/ZR, Azahar service/ir/ir_rst.{h,cpp}).
+constexpr uint32_t kIrRstGetHandlesRequest = 0x00010000U;
+constexpr uint32_t kIrRstGetHandlesResponse = 0x00010043U;
+constexpr uint32_t kIrRstInitializeRequest = 0x00020080U;
+constexpr uint32_t kIrRstInitializeResponse = 0x00020040U;
+constexpr uint32_t kIrRstShutdownRequest = 0x00030000U;
+constexpr uint32_t kIrRstShutdownResponse = 0x00030040U;
+constexpr uint32_t kIrRstIndexResetTicksOffset = 0x00U;
+constexpr uint32_t kIrRstIndexResetTicksPreviousOffset = 0x08U;
+constexpr uint32_t kIrRstIndexOffset = 0x10U;
+constexpr uint32_t kIrRstEntriesOffset = 0x18U;
+constexpr uint32_t kIrRstEntrySize = 0x10U;
+constexpr uint32_t kIrRstCStickRight = 1U << 24U;
+constexpr uint32_t kIrRstCStickLeft = 1U << 25U;
+constexpr uint32_t kIrRstCStickUp = 1U << 26U;
+constexpr uint32_t kIrRstCStickDown = 1U << 27U;
+constexpr uint32_t kIrRstDefaultUpdatePeriodMs = 10U;
+constexpr uint32_t kIrRstMaxUpdatePeriodMs = 1000U;
 constexpr uint32_t kNdmSuspendSchedulerRequest = 0x00080040U;
 constexpr uint32_t kNdmSuspendSchedulerResponse = 0x00080040U;
 constexpr uint32_t kNdmResumeSchedulerRequest = 0x00090000U;
@@ -512,7 +531,9 @@ constexpr uint32_t kNdmSuspendDaemonsRequest = 0x00060040U;
 constexpr uint32_t kNdmResumeDaemonsRequest = 0x00070040U;
 constexpr uint32_t kNdmOverrideDefaultDaemonsRequest = 0x00140040U;
 
-uint32_t ApplyCirclePadDirections(uint32_t buttons, int16_t x, int16_t y) {
+uint32_t ApplyStickDirections(uint32_t buttons, int16_t x, int16_t y,
+                              uint32_t rightBit, uint32_t leftBit,
+                              uint32_t upBit, uint32_t downBit) {
     constexpr int32_t kDirectionThresholdSquared = 40 * 40;
     constexpr float kTan30 = 0.577350269F;
     constexpr float kTan60 = 1.0F / kTan30;
@@ -525,12 +546,23 @@ uint32_t ApplyCirclePadDirections(uint32_t buttons, int16_t x, int16_t y) {
         x == 0 ? std::numeric_limits<float>::infinity()
                : std::abs(static_cast<float>(y) / static_cast<float>(x));
     if (x != 0 && slope < kTan60) {
-        buttons |= x > 0 ? kHidCircleRight : kHidCircleLeft;
+        buttons |= x > 0 ? rightBit : leftBit;
     }
     if (x == 0 || slope > kTan30) {
-        buttons |= y > 0 ? kHidCircleUp : kHidCircleDown;
+        buttons |= y > 0 ? upBit : downBit;
     }
     return buttons;
+}
+
+uint32_t ApplyCirclePadDirections(uint32_t buttons, int16_t x, int16_t y) {
+    return ApplyStickDirections(buttons, x, y, kHidCircleRight, kHidCircleLeft,
+                                kHidCircleUp, kHidCircleDown);
+}
+
+uint32_t ApplyCStickDirections(uint32_t buttons, int16_t x, int16_t y) {
+    return ApplyStickDirections(buttons, x, y, kIrRstCStickRight,
+                                kIrRstCStickLeft, kIrRstCStickUp,
+                                kIrRstCStickDown);
 }
 
 int16_t QuantizeHidSensor(float value, float scale) {
