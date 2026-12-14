@@ -56,9 +56,20 @@ if(NOT SM3DL_SWITCH_UPDATE_MANIFEST_URL)
     set(SM3DL_SWITCH_UPDATE_MANIFEST_URL "${STARBOARD_SWITCH_UPDATE_MANIFEST_URL}" CACHE STRING "" FORCE)
 endif()
 
-# Make STARBOARD_SWITCH_ROOT_DIR available even to early [[gnu::constructor]]
-# units (guard_alloc, gcov) that run before main() registers TitleHooks.
-add_compile_definitions("STARBOARD_SWITCH_ROOT_DIR=\"${STARBOARD_SWITCH_ROOT_DIR}\"")
+# Scope STARBOARD_SWITCH_ROOT_DIR to the few translation units that read it
+# (early [[gnu::constructor]] / pre-hook config readers and the startup
+# mismatch check) instead of passing it globally to every runtime and
+# third-party file. Keeping shared libraries title-agnostic lets ccache share
+# nearly all compiled Switch objects across per-game port repos.
+set_property(SOURCE
+    tools/sm3dl/native_game_runtime/sm3dl_native_game.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_switch_guard_alloc.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_frame.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_pica_vulkan_plan.cpp
+    tools/sm3dl/native_pica_frontend/sm3dl_native_pica_fragment_shader_gen.cpp
+    tools/sm3dl/third_party/azahar_audio/audio_core/interpolate.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS
+        "STARBOARD_SWITCH_ROOT_DIR=\"${STARBOARD_SWITCH_ROOT_DIR}\"")
 
 # Allow starboard-kit-tools discovery from an external starboard-recomp checkout.
 if(EXISTS "${STARBOARD_RECOMP_DIR}/target/release/starboard-kit-tools" AND NOT SM3DL_KIT_TOOLS_BIN)
