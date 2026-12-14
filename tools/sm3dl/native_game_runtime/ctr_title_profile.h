@@ -80,7 +80,18 @@ struct CtrTitleProfile {
         uint16_t TouchX = 0U;
         uint16_t TouchY = 0U;
         const char* Label = nullptr;
+        // Optional touch coordinate that closes the tab back to the default
+        // lower screen when toggled off via ZL, ZR, or Minus.
+        uint16_t CloseTouchX = 0U;
+        uint16_t CloseTouchY = 0U;
+        // When true, a native B button press while this tab is active also
+        // dismisses the centered overlay so the game's B-to-close returns
+        // straight to full-screen play in one press.
+        bool CloseOverlayOnB = false;
         [[nodiscard]] constexpr bool Enabled() const noexcept { return TouchX != 0U || TouchY != 0U; }
+        [[nodiscard]] constexpr bool HasCloseTouch() const noexcept {
+            return CloseTouchX != 0U || CloseTouchY != 0U;
+        }
     };
     OverlayTabShortcut OverlayZlTab{};
     OverlayTabShortcut OverlayZrTab{};
@@ -148,5 +159,157 @@ inline CtrTitleProfile GenericTitleProfile(std::optional<uint64_t> titleId = std
 inline CtrTitleProfile SelectCtrTitleProfile(std::optional<uint64_t> titleId) {
     return GenericTitleProfile(titleId);
 }
+
+// State machine for BottomScreenCenteredOverlay tab shortcuts (Minus / ZL / ZR / B).
+// Kept pure and header-only so host unit tests exercise every transition.
+struct CtrCenteredOverlayTabController {
+    static constexpr uint8_t kTapHoldRefreshes = 4U;
+    static constexpr uint8_t kTabSwitchWaitRefreshes = 20U;
+
+    uint8_t ActiveTab = 0U; // 0 = base lower screen, 1 = ZL tab, 2 = ZR tab
+    uint16_t PendingTapX = 0U;
+    uint16_t PendingTapY = 0U;
+    uint8_t PendingTapRefreshes = 0U;
+    uint8_t ChainedWaitRefreshes = 0U;
+    uint16_t ChainedTapX = 0U;
+    uint16_t ChainedTapY = 0U;
+    uint8_t ChainedTapRefreshes = 0U;
+
+    constexpr void Reset() noexcept {
+        ActiveTab = 0U;
+        PendingTapRefreshes = 0U;
+        ChainedWaitRefreshes = 0U;
+        ChainedTapRefreshes = 0U;
+    }
+
+    [[nodiscard]] constexpr bool ClosesOnB(
+        const CtrTitleProfile::OverlayTabShortcut& zlTab,
+        const CtrTitleProfile::OverlayTabShortcut& zrTab) const noexcept {
+        return (ActiveTab == 1U && zlTab.CloseOverlayOnB) ||
+               (ActiveTab == 2U && zrTab.CloseOverlayOnB);
+    }
+
+    constexpr void QueueTap(uint16_t x, uint16_t y, uint8_t refreshes = kTapHoldRefreshes) noexcept {
+        PendingTapX = x;
+        PendingTapY = y;
+        PendingTapRefreshes = refreshes;
+        ChainedWaitRefreshes = 0U;
+        ChainedTapRefreshes = 0U;
+    }
+
+    constexpr void QueueCloseThenOpen(uint16_t closeX, uint16_t closeY, uint16_t openX, uint16_t openY) noexcept {
+        PendingTapX = closeX;
+        PendingTapY = closeY;
+        PendingTapRefreshes = kTapHoldRefreshes;
+        ChainedWaitRefreshes = kTabSwitchWaitRefreshes;
+        ChainedTapX = openX;
+        ChainedTapY = openY;
+        ChainedTapRefreshes = kTapHoldRefreshes;
+    }
+
+    constexpr void ApplyRisingEdges(bool backEdge, bool zlEdge, bool zrEdge, bool bEdge,
+                                    const CtrTitleProfile::OverlayTabShortcut& zlTab,
+                                    const CtrTitleProfile::OverlayTabShortcut& zrTab,
+                                    bool& visible, bool& cursorActive, bool& manualToggled) noexcept {
+        if (backEdge) {
+            manualToggled = true;
+            if (visible) {
+                if (ActiveTab == 1U && zlTab.HasCloseTouch()) {
+                    QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
+                } else if (ActiveTab == 2U && zrTab.HasCloseTouch()) {
+                    QueueTap(zrTab.CloseTouchX, zrTab.CloseTouchY);
+                } else {
+                    ChainedWaitRefreshes = 0U;
+                    ChainedTapRefreshes = 0U;
+                }
+                visible = false;
+                ActiveTab = 0U;
+                cursorActive = false;
+            } else {
+                visible = true;
+                ActiveTab = 0U;
+                cursorActive = false;
+            }
+            return;
+        }
+        if (zlTab.Enabled() && zlEdge) {
+            manualToggled = true;
+            if (visible && ActiveTab == 1U) {
+                if (zlTab.HasCloseTouch()) {
+                    QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
+                }
+                visible = false;
+                ActiveTab = 0U;
+                cursorActive = false;
+            } else if (visible && ActiveTab == 2U && zrTab.HasCloseTouch()) {
+                ActiveTab = 1U;
+                QueueCloseThenOpen(zrTab.CloseTouchX, zrTab.CloseTouchY, zlTab.TouchX, zlTab.TouchY);
+            } else {
+                visible = true;
+                ActiveTab = 1U;
+                QueueTap(zlTab.TouchX, zlTab.TouchY);
+            }
+            return;
+        }
+        if (zrTab.Enabled() && zrEdge) {
+            manualToggled = true;
+            if (visible && ActiveTab == 2U) {
+                if (zrTab.HasCloseTouch()) {
+                    QueueTap(zrTab.CloseTouchX, zrTab.CloseTouchY);
+                }
+                visible = false;
+                ActiveTab = 0U;
+                cursorActive = false;
+            } else if (visible && ActiveTab == 1U && zlTab.HasCloseTouch()) {
+                ActiveTab = 2U;
+                QueueCloseThenOpen(zlTab.CloseTouchX, zlTab.CloseTouchY, zrTab.TouchX, zrTab.TouchY);
+            } else {
+                visible = true;
+                ActiveTab = 2U;
+                QueueTap(zrTab.TouchX, zrTab.TouchY);
+            }
+            return;
+        }
+        if (visible && bEdge && ClosesOnB(zlTab, zrTab)) {
+            manualToggled = true;
+            visible = false;
+            ActiveTab = 0U;
+            cursorActive = false;
+            ChainedWaitRefreshes = 0U;
+            ChainedTapRefreshes = 0U;
+        }
+    }
+
+    constexpr void ApplySyntheticTouch(bool guestRefreshDue, bool& touchPressed, uint16_t& touchX,
+                                       uint16_t& touchY) noexcept {
+        if (PendingTapRefreshes > 0U) {
+            if (!touchPressed) {
+                touchPressed = true;
+                touchX = PendingTapX;
+                touchY = PendingTapY;
+                if (guestRefreshDue) {
+                    --PendingTapRefreshes;
+                }
+            }
+            return;
+        }
+        if (guestRefreshDue) {
+            if (ChainedWaitRefreshes > 0U) {
+                --ChainedWaitRefreshes;
+            } else if (ChainedTapRefreshes > 0U) {
+                PendingTapX = ChainedTapX;
+                PendingTapY = ChainedTapY;
+                PendingTapRefreshes = ChainedTapRefreshes;
+                ChainedTapRefreshes = 0U;
+                if (!touchPressed) {
+                    touchPressed = true;
+                    touchX = PendingTapX;
+                    touchY = PendingTapY;
+                    --PendingTapRefreshes;
+                }
+            }
+        }
+    }
+};
 
 } // namespace Sm3dlNativeGame

@@ -822,14 +822,12 @@ private:
   bool bottomScreenOverlayBackWasDown = false;
   bool bottomScreenOverlayZlWasDown = false;
   bool bottomScreenOverlayZrWasDown = false;
+  bool bottomScreenOverlayBWasDown = false;
   bool bottomScreenAutoHiddenAfterBoot = false;
   bool bottomScreenBootMenuOpened = false;
   bool bottomScreenManualToggled = false;
   int bottomScreenStyleLast = -1;
-  uint8_t bottomScreenActiveTab = 0U;
-  uint16_t bottomScreenPendingTapX = 0U;
-  uint16_t bottomScreenPendingTapY = 0U;
-  uint8_t bottomScreenPendingTapRefreshes = 0U;
+  Sm3dlNativeGame::CtrCenteredOverlayTabController bottomScreenOverlayTabs{};
   bool bottomScreenCursorActive = false;
   float bottomScreenCursorX = 160.0F;
   float bottomScreenCursorY = 120.0F;

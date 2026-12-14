@@ -1439,6 +1439,81 @@ int main(int argc, char** argv) {
 
     TestSingleScreenInput();
     TestForegroundSpinSlices();
+    {
+        // Centered-overlay tab controller: open, toggle-close with CloseTouch,
+        // B-button dismiss, Minus dismiss, and direct ZL <-> ZR tab switch.
+        const CtrTitleProfile::OverlayTabShortcut zlTab{80U, 224U, "Tab1", 160U, 224U, true};
+        const CtrTitleProfile::OverlayTabShortcut zrTab{240U, 224U, "Tab2", 160U, 224U, true};
+        CtrCenteredOverlayTabController ctrl{};
+        bool visible = false;
+        bool cursor = false;
+        bool manual = false;
+
+        // ZL opens Tab 1 and queues open tap (80, 224).
+        ctrl.ApplyRisingEdges(false, true, false, false, zlTab, zrTab, visible, cursor, manual);
+        Require(visible && ctrl.ActiveTab == 1U && ctrl.ClosesOnB(zlTab, zrTab),
+                "ZL opens centered overlay on tab 1");
+        bool pressed = false;
+        uint16_t tx = 0U, ty = 0U;
+        ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+        Require(pressed && tx == 80U && ty == 224U, "ZL emits open tap");
+        for (int i = 0; i < 4; ++i) {
+            pressed = false;
+            ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+        }
+        Require(!pressed, "ZL open tap completes after hold refreshes");
+
+        // Pressing ZL again hides overlay AND queues close tap (160, 224).
+        ctrl.ApplyRisingEdges(false, true, false, false, zlTab, zrTab, visible, cursor, manual);
+        Require(!visible && ctrl.ActiveTab == 0U, "ZL toggle closes overlay");
+        pressed = false;
+        ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+        Require(pressed && tx == 160U && ty == 224U, "ZL toggle emits close tap");
+
+        // Open Tab 1 again, then switch directly to Tab 2 via ZR: closes then opens.
+        ctrl.Reset();
+        ctrl.ApplyRisingEdges(false, true, false, false, zlTab, zrTab, visible, cursor, manual);
+        ctrl.ApplyRisingEdges(false, false, true, false, zlTab, zrTab, visible, cursor, manual);
+        Require(visible && ctrl.ActiveTab == 2U, "ZR from Tab 1 switches to Tab 2");
+        pressed = false;
+        ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+        Require(pressed && tx == 160U && ty == 224U, "Tab switch first emits close tap");
+        for (int i = 0; i < CtrCenteredOverlayTabController::kTapHoldRefreshes - 1; ++i) {
+            pressed = false;
+            ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+            Require(pressed && tx == 160U && ty == 224U, "Close tap holds full duration");
+        }
+        for (int i = 0; i < CtrCenteredOverlayTabController::kTabSwitchWaitRefreshes; ++i) {
+            pressed = false;
+            ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+            Require(!pressed, "Gap wait between close tap and open tap emits no touch");
+        }
+        pressed = false;
+        ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+        Require(pressed && tx == 240U && ty == 224U, "Chained open tap fires after gap");
+
+        // Pressing B while Tab 2 is active dismisses overlay without synthetic tap.
+        ctrl.PendingTapRefreshes = 0U;
+        ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual);
+        Require(!visible && ctrl.ActiveTab == 0U && ctrl.PendingTapRefreshes == 0U,
+                "B dismisses overlay when CloseOverlayOnB is enabled");
+
+        // Pressing Minus opens base screen (ActiveTab == 0); B must NOT close base screen.
+        ctrl.ApplyRisingEdges(true, false, false, false, zlTab, zrTab, visible, cursor, manual);
+        Require(visible && ctrl.ActiveTab == 0U && !ctrl.ClosesOnB(zlTab, zrTab),
+                "Minus opens base lower screen");
+        ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual);
+        Require(visible, "B does not dismiss base lower screen");
+
+        // Pressing Minus while Tab 2 is active closes overlay and emits close tap.
+        ctrl.ApplyRisingEdges(false, false, true, false, zlTab, zrTab, visible, cursor, manual);
+        ctrl.PendingTapRefreshes = 0U;
+        ctrl.ApplyRisingEdges(true, false, false, false, zlTab, zrTab, visible, cursor, manual);
+        Require(!visible && ctrl.ActiveTab == 0U, "Minus closes active tab overlay");
+        pressed = false;
+        ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+        Require(pressed && tx == 160U && ty == 224U, "Minus from active tab emits close tap");
+    }
 
     std::error_code ignored;
     std::filesystem::remove(path, ignored);

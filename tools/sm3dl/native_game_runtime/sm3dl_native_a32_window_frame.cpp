@@ -1027,7 +1027,7 @@ bool NativeA32WindowSession::RunFrame() {
       bottomScreenPictureInPictureVisible =
           (bottomScreenStyleNow != 0) ||
           (bottomScreenBootMenuOpened && !bottomScreenAutoHiddenAfterBoot);
-      bottomScreenActiveTab = 0U;
+      bottomScreenOverlayTabs.Reset();
       bottomScreenCursorActive = false;
       bottomScreenStyleLast = bottomScreenStyleNow;
     }
@@ -1039,7 +1039,7 @@ bool NativeA32WindowSession::RunFrame() {
       bottomScreenBootMenuOpened = true;
       if (useCenteredOverlayLayout && !bottomScreenManualToggled) {
         bottomScreenPictureInPictureVisible = true;
-        bottomScreenActiveTab = 0U;
+        bottomScreenOverlayTabs.Reset();
         bottomScreenCursorActive = false;
       }
     }
@@ -1053,7 +1053,7 @@ bool NativeA32WindowSession::RunFrame() {
       // Only auto-hide in centered overlay mode; persistent corner mode stays visible.
       if (useCenteredOverlayLayout) {
         bottomScreenPictureInPictureVisible = false;
-        bottomScreenActiveTab = 0U;
+        bottomScreenOverlayTabs.Reset();
         bottomScreenCursorActive = false;
       }
     }
@@ -1229,7 +1229,10 @@ bool NativeA32WindowSession::RunFrame() {
         ovList->AddCircleFilled(ImVec2(cx, cy), std::max(2.5F, r * 0.25F),
                                 IM_COL32(255, 248, 200, 255), 12);
       }
-      std::string hintBuf = "[-] Close";
+      std::string hintBuf =
+          bottomScreenOverlayTabs.ClosesOnB(titleProfile.OverlayZlTab, titleProfile.OverlayZrTab)
+              ? "[B]/[-] Close"
+              : "[-] Close";
       if (titleProfile.OverlayZlTab.Enabled()) {
         hintBuf += "   ZL: ";
         hintBuf += (titleProfile.OverlayZlTab.Label != nullptr && titleProfile.OverlayZlTab.Label[0] != '\0')
@@ -1326,7 +1329,7 @@ bool NativeA32WindowSession::RunFrame() {
   if (pictureInPictureKeyDown && !bottomScreenPictureInPictureKeyWasDown) {
     bottomScreenPictureInPictureVisible = !bottomScreenPictureInPictureVisible;
     bottomScreenManualToggled = true;
-    bottomScreenActiveTab = 0U;
+    bottomScreenOverlayTabs.Reset();
     bottomScreenCursorActive = false;
   }
   bottomScreenPictureInPictureKeyWasDown = pictureInPictureKeyDown;
@@ -1368,43 +1371,22 @@ bool NativeA32WindowSession::RunFrame() {
     const bool backDown = (padBtns & kPadBackBit) != 0U;
     const bool zlDown = (padBtns & kPadZlBit) != 0U;
     const bool zrDown = (padBtns & kPadZrBit) != 0U;
-    if (backDown && !bottomScreenOverlayBackWasDown) {
-      bottomScreenPictureInPictureVisible = !bottomScreenPictureInPictureVisible;
-      bottomScreenManualToggled = true;
-      bottomScreenActiveTab = 0U;
-      bottomScreenCursorActive = false;
-    }
-    if (titleProfile.OverlayZlTab.Enabled() && zlDown && !bottomScreenOverlayZlWasDown) {
-      bottomScreenManualToggled = true;
-      if (bottomScreenPictureInPictureVisible && bottomScreenActiveTab == 1U) {
-        bottomScreenPictureInPictureVisible = false;
-        bottomScreenActiveTab = 0U;
-        bottomScreenCursorActive = false;
-      } else {
-        bottomScreenPictureInPictureVisible = true;
-        bottomScreenActiveTab = 1U;
-        bottomScreenPendingTapX = titleProfile.OverlayZlTab.TouchX;
-        bottomScreenPendingTapY = titleProfile.OverlayZlTab.TouchY;
-        bottomScreenPendingTapRefreshes = 4U;
-      }
-    }
-    if (titleProfile.OverlayZrTab.Enabled() && zrDown && !bottomScreenOverlayZrWasDown) {
-      bottomScreenManualToggled = true;
-      if (bottomScreenPictureInPictureVisible && bottomScreenActiveTab == 2U) {
-        bottomScreenPictureInPictureVisible = false;
-        bottomScreenActiveTab = 0U;
-        bottomScreenCursorActive = false;
-      } else {
-        bottomScreenPictureInPictureVisible = true;
-        bottomScreenActiveTab = 2U;
-        bottomScreenPendingTapX = titleProfile.OverlayZrTab.TouchX;
-        bottomScreenPendingTapY = titleProfile.OverlayZrTab.TouchY;
-        bottomScreenPendingTapRefreshes = 4U;
-      }
-    }
+    const bool bDown = (physicalInputFrame.Hid.Buttons &
+                        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B)) != 0U;
+    bottomScreenOverlayTabs.ApplyRisingEdges(
+        backDown && !bottomScreenOverlayBackWasDown,
+        zlDown && !bottomScreenOverlayZlWasDown,
+        zrDown && !bottomScreenOverlayZrWasDown,
+        bDown && !bottomScreenOverlayBWasDown,
+        titleProfile.OverlayZlTab,
+        titleProfile.OverlayZrTab,
+        bottomScreenPictureInPictureVisible,
+        bottomScreenCursorActive,
+        bottomScreenManualToggled);
     bottomScreenOverlayBackWasDown = backDown;
     bottomScreenOverlayZlWasDown = zlDown;
     bottomScreenOverlayZrWasDown = zrDown;
+    bottomScreenOverlayBWasDown = bDown;
 
     if (bottomScreenPictureInPictureVisible) {
       // Real handheld touch/mouse immediately supersedes the virtual cursor.
@@ -1444,14 +1426,11 @@ bool NativeA32WindowSession::RunFrame() {
     }
     physicalInputFrame.Hid.Buttons &=
         ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Select);
-    if (bottomScreenPendingTapRefreshes > 0U && !physicalInputFrame.Hid.TouchPressed) {
-      physicalInputFrame.Hid.TouchPressed = true;
-      physicalInputFrame.Hid.TouchX = bottomScreenPendingTapX;
-      physicalInputFrame.Hid.TouchY = bottomScreenPendingTapY;
-      if (guestRefreshesDue != 0U) {
-        --bottomScreenPendingTapRefreshes;
-      }
-    }
+    bottomScreenOverlayTabs.ApplySyntheticTouch(
+        guestRefreshesDue != 0U,
+        physicalInputFrame.Hid.TouchPressed,
+        physicalInputFrame.Hid.TouchX,
+        physicalInputFrame.Hid.TouchY);
   }
   // Each change made in the settings menu goes into logs/perf.txt, so a log
   // shows which settings a stretch of play had.
