@@ -69,6 +69,7 @@
 #include "sm3dl_native_pica_semantic_trace.h"
 #include "sm3dl_native_pica_submission.h"
 #include "ctr_single_screen.h"
+#include "ctr_widescreen_filter.h"
 #include "sm3dl_native_pica_visual_frame.h"
 #include "sm3dl_native_pica_visual_savestate.h"
 #include "sm3dl_native_pica_vulkan_bridge.h"
@@ -427,6 +428,7 @@ private:
   std::vector<Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryRegion> picaMemoryRegions{};
   std::optional<Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView> picaMemoryViewStorage;
   std::optional<Sm3dlNativeGame::CtrSingleScreenComposer> singleScreenComposerStorage;
+  std::optional<Sm3dlNativeGame::CtrWidescreenFilter> widescreenFilterStorage;
   // Empty unless single-screen presentation is on.
   Sm3dlNativeGame::NativeA32SingleScreenTouchMapper singleScreenTouchMapper;
   Sm3dlNativeGame::CtrTouchShortcutState reserveItemShortcutState;
@@ -803,9 +805,21 @@ private:
       drainedMemoryFills;
   bool quickSaveKeyWasDown = false;
   bool quickLoadKeyWasDown = false;
-  // F7 hides/shows a generic title's lower-screen picture-in-picture.
+  // F7 / Minus hides/shows a generic title's lower-screen overlay or PiP.
   bool bottomScreenPictureInPictureVisible = true;
   bool bottomScreenPictureInPictureKeyWasDown = false;
+  bool bottomScreenOverlayBackWasDown = false;
+  bool bottomScreenOverlayZlWasDown = false;
+  bool bottomScreenOverlayZrWasDown = false;
+  bool bottomScreenAutoHiddenAfterBoot = false;
+  int bottomScreenStyleLast = -1;
+  uint8_t bottomScreenActiveTab = 0U;
+  uint16_t bottomScreenPendingTapX = 0U;
+  uint16_t bottomScreenPendingTapY = 0U;
+  uint8_t bottomScreenPendingTapRefreshes = 0U;
+  bool bottomScreenCursorActive = false;
+  float bottomScreenCursorX = 160.0F;
+  float bottomScreenCursorY = 120.0F;
   bool automatedStateSaved = false;
   bool automatedStateSaveFailed = false;
   // The settings block of the --load-state file, for --convert-state.

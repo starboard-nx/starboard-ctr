@@ -69,6 +69,7 @@ struct PicaTarget {
 struct PicaDisplayCopy {
     uint64_t Target = 0;
     uint64_t Version = 0;
+    uint32_t SourceY = 0;
     uint32_t Width = 0;
     uint32_t Height = 0;
     bool Linear = false;
@@ -88,6 +89,7 @@ struct PicaDisplay {
     uint32_t AllocHeight = 0;
     uint32_t ContentWidth = 0;
     uint32_t ContentHeight = 0;
+    uint64_t LastCompletionId = 0;
     PicaDisplayCopy LastCopy;
 };
 

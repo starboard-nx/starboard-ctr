@@ -10,8 +10,10 @@
 #include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/gfx_deko3d_ui_plan.h"
+#include "sm3dl/renderer/ui_presentation_layout.h"
 
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -761,6 +763,28 @@ void TestTransferAndScanout() {
   // Widened (16:9): covers the window without a 1-pixel bar.
   const auto wide = PlanPicaScanout(240, 400, 853, 2.0F, 1280, 720);
   Require(wide.CoversWindow && wide.Viewport.Width == 1280, "16:9 covers the window");
+  // Sub-rectangle lower-screen transfer out of a shared 240x400 target
+  // (InputLineOffset=80, InputHeight=400, OutputHeight=320): reads 320 rows, never direct-scans out.
+  {
+    Fast::Renderer3ds::PicaDisplayTransferView sub = transfer;
+    sub.InputLineOffset = 80;
+    sub.InputWidth = 240;
+    sub.InputHeight = 400;
+    sub.OutputWidth = 240;
+    sub.OutputHeight = 320;
+    const auto sub53 = PlanPicaTransfer(sub, 240, 400, 4.5F, 4.5F, 1080, 1800);
+    Require(sub53.Valid && sub53.SourceY == 0U && sub53.SourceHeight == 1440U &&
+                sub53.OutputWidth == 240U && sub53.OutputHeight == 320U &&
+                sub53.AllocHeight == 1440U,
+            "sub-rect transfer (5:3 shared target) extracts exact 240x320 bottom screen");
+    Require(!CanDirectScanoutPicaTransfer(true, true, sub53, 1080, 1800),
+            "sub-rect transfer must copy into display image instead of direct scanout");
+    const auto sub169 = PlanPicaTransfer(sub, 240, 400, 4.5F, 4.8F, 1080, 1920);
+    Require(sub169.Valid && sub169.SourceY == 0U && sub169.SourceHeight == 1536U &&
+                sub169.OutputWidth == 240U && sub169.OutputHeight == 320U &&
+                sub169.AllocHeight == 1536U,
+            "sub-rect transfer (16:9 widened target) preserves full 320 rows proportionally");
+  }
 }
 
 void TestLogSchedule() {
@@ -830,6 +854,20 @@ void TestUiPlan() {
   // p6 on the console: NDC -1 landed on the last row (UI upside down, scene rotated 180°).
   // p6b (negative height) gave a black screen: the flip is the NegativeY swizzle.
   Require(ClipYSwizzleNegates(true) && !ClipYSwizzleNegates(false), "NegativeY swizzle only with deko3d_flip_y");
+  // Centered lower-screen overlay layout (76% height, 4:3 centered, 1:1 touch mapping).
+  {
+    const auto ov = Sm3dl::Renderer::PlaceUiCenteredOverlay(1920U, 1080U, 320.0F, 240.0F);
+    Require(ov.Valid() && std::abs(ov.Height - 1080.0F * 0.76F) < 0.01F &&
+                std::abs(ov.Width - ov.Height * (320.0F / 240.0F)) < 0.01F &&
+                std::abs(ov.X - (1920.0F - ov.Width) * 0.5F) < 0.01F &&
+                std::abs(ov.Y - (1080.0F - ov.Height) * 0.5F) < 0.01F,
+            "PlaceUiCenteredOverlay centers a 76%-height 4:3 rect");
+    const auto centerPt = Sm3dl::Renderer::MapUiCenteredOverlayPoint(1920U, 1080U, 320.0F, 240.0F, 960.0F, 540.0F);
+    Require(centerPt.Inside && std::abs(centerPt.X - 160.0F) < 0.01F && std::abs(centerPt.Y - 120.0F) < 0.01F,
+            "MapUiCenteredOverlayPoint maps center to (160, 120)");
+    const auto outsidePt = Sm3dl::Renderer::MapUiCenteredOverlayPoint(1920U, 1080U, 320.0F, 240.0F, 10.0F, 10.0F);
+    Require(!outsidePt.Inside, "MapUiCenteredOverlayPoint rejects points outside the overlay");
+  }
 }
 
 // config/deko3d_early_submit: the setting, the turn by the comparison cycle,

@@ -130,6 +130,78 @@ void RunSyntheticTests() {
     Require(!Sm3dlNativeGame::ShaderPrecompileStampMatchesCompiler(v1Fast, "", true),
             "empty compiler identity must not match");
 
+    // 4. BCH material TEV extraction from standalone .bch and SARC-wrapped .szs.
+    {
+        auto pushLe16 = [](std::vector<uint8_t>& buf, uint16_t v) {
+            buf.push_back(static_cast<uint8_t>(v & 0xFFU));
+            buf.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+        };
+        auto pushLe32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFU));
+        };
+        // Minimal valid BCH with a single TEV stage 0 material command sublist ending in 0x23D.
+        std::vector<uint8_t> bch;
+        bch.insert(bch.end(), {'B', 'C', 'H', '\0', 0x21, 0x21, 0xE1, 0xA2});
+        // mainOff, strOff, gpuOff (0x38), rawOff, rawExtOff, relocOff
+        pushLe32(bch, 0x38U);
+        pushLe32(bch, 0x38U);
+        pushLe32(bch, 0x38U);
+        pushLe32(bch, 0x78U);
+        pushLe32(bch, 0x78U);
+        pushLe32(bch, 0x78U);
+        // mainLen, strLen, gpuLen (64 bytes = 16 words), rawLen, rawExtLen, relocLen
+        pushLe32(bch, 0U);
+        pushLe32(bch, 0U);
+        pushLe32(bch, 64U);
+        pushLe32(bch, 0U);
+        pushLe32(bch, 0U);
+        pushLe32(bch, 0U);
+        // PICA GPU commands: reg 0x0C0 (tex0 * primary), 0x0C2 (modulate), 0x0E0, 0x23D end
+        pushLe32(bch, 0x00000030U); pushLe32(bch, 0x000F00C0U);
+        pushLe32(bch, 0x00000000U); pushLe32(bch, 0x000F00C1U);
+        pushLe32(bch, 0x00010001U); pushLe32(bch, 0x000F00C2U);
+        pushLe32(bch, 0x00000000U); pushLe32(bch, 0x000F00C4U);
+        pushLe32(bch, 0x00000000U); pushLe32(bch, 0x000F00E0U);
+        pushLe32(bch, 0x00000001U); pushLe32(bch, 0x000F023DU);
+        pushLe32(bch, 0x00000000U); pushLe32(bch, 0x00000000U);
+        pushLe32(bch, 0x00000000U); pushLe32(bch, 0x00000000U);
+
+        // Wrap BCH inside a minimal hash-only little-endian SARC saved as test.szs.
+        std::vector<uint8_t> sarc;
+        sarc.insert(sarc.end(), {'S', 'A', 'R', 'C'});
+        pushLe16(sarc, 0x14U); pushLe16(sarc, 0xFEFFU);
+        const uint32_t dataOff = 0x40U;
+        pushLe32(sarc, static_cast<uint32_t>(dataOff + bch.size()));
+        pushLe32(sarc, dataOff);
+        pushLe32(sarc, 0x01000000U);
+        // SFAT (12 byte header + 1 node of 16 bytes = 28 bytes -> offset 0x30)
+        sarc.insert(sarc.end(), {'S', 'F', 'A', 'T'});
+        pushLe16(sarc, 0x0CU); pushLe16(sarc, 1U); pushLe32(sarc, 0x65U);
+        pushLe32(sarc, 0x12345678U); pushLe32(sarc, 0U); pushLe32(sarc, 0U); pushLe32(sarc, static_cast<uint32_t>(bch.size()));
+        // SFNT (8 bytes -> 0x38) + 8 pad -> 0x40
+        sarc.insert(sarc.end(), {'S', 'F', 'N', 'T'});
+        pushLe16(sarc, 0x08U); pushLe16(sarc, 0U);
+        while (sarc.size() < dataOff) sarc.push_back(0U);
+        sarc.insert(sarc.end(), bch.begin(), bch.end());
+
+        const std::filesystem::path romDir = tmpDir / "bch_romfs";
+        std::filesystem::create_directories(romDir, ec);
+        {
+            std::ofstream out(romDir / "test.szs", std::ios::binary);
+            out.write(reinterpret_cast<const char*>(sarc.data()), static_cast<std::streamsize>(sarc.size()));
+        }
+        {
+            std::ofstream out(romDir / "direct.bch", std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bch.data()), static_cast<std::streamsize>(bch.size()));
+        }
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> bchJobs;
+        Sm3dlNativeGame::StaticPrecompileExtractionStats bchStats;
+        Require(Sm3dlNativeGame::ExtractStaticSm3dlShaders(romDir, {}, bchJobs, &bchStats, &err),
+                "ExtractStaticSm3dlShaders must extract shaders from BCH and SARC-wrapped BCH");
+        Require(bchStats.MaterialsScanned == 2U, "expected 2 BCH materials scanned (SARC + standalone)");
+        Require(bchStats.UniqueFragmentJobs >= 1U, "expected fragment shader job from BCH");
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
 }
 

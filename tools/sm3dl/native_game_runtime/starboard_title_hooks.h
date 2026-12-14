@@ -129,13 +129,45 @@ struct TitleIdentity {
     }
 };
 
+[[nodiscard]] constexpr uint32_t PackRgba32(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255U) noexcept {
+    return static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8U) | (static_cast<uint32_t>(b) << 16U) |
+           (static_cast<uint32_t>(a) << 24U);
+}
+
+struct SettingsMenuTheme {
+    // Packed RGBA8888 (R in low byte, A in high byte — matches IM_COL32).
+    // Defaults match SM3DL's yellow card menus with MarioFont32 glyphs.
+    uint32_t Dim = PackRgba32(0, 0, 0, 110);
+    uint32_t Shadow = PackRgba32(60, 30, 0, 90);
+    uint32_t Rim = PackRgba32(255, 255, 255, 255);
+    uint32_t Panel = PackRgba32(255, 206, 28, 250);
+    uint32_t PanelLight = PackRgba32(255, 222, 92, 250);
+    uint32_t Button = PackRgba32(255, 238, 128, 255);
+    uint32_t ButtonSelected = PackRgba32(255, 255, 255, 255);
+    uint32_t SelectRim = PackRgba32(236, 112, 0, 255);
+    uint32_t TitleText = PackRgba32(255, 255, 255, 255);
+    uint32_t Text = PackRgba32(128, 60, 0, 255);
+    uint32_t SelectedText = PackRgba32(128, 60, 0, 255);
+    uint32_t NoteText = PackRgba32(128, 60, 0, 255);
+    uint32_t AccentOn = PackRgba32(52, 176, 52, 255);
+    uint32_t AccentOff = PackRgba32(150, 146, 136, 255);
+    uint32_t AccentOther = PackRgba32(40, 120, 232, 255);
+    // True only when TitleFontName is MarioFont32 (']' arrow and '$' A-button).
+    bool UseMarioFontIcons = true;
+    // Double-draw thin game message fonts (like SM3DL MessageFont18) for legibility.
+    bool BoldGameBodyFont = true;
+    bool TitleDropShadow = false;
+};
+
 struct TitleHooks {
     TitleIdentity Identity{};
+    SettingsMenuTheme MenuTheme{};
     Sm3dlNativeGame::CtrTitleProfile (*SelectProfile)(std::optional<uint64_t>) =
         &Sm3dlNativeGame::SelectCtrTitleProfile;
     void (*InstallGraphicsDefaults)() = nullptr;
     bool EnableRightEyeSkip = true;
     bool EnableWidescreenFrustum = false;
+    bool Native60Hz = false;
     bool UseNw4cViewMatrixUniforms = true;
 };
 

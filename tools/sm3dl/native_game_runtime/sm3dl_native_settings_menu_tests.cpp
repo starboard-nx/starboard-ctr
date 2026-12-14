@@ -2,6 +2,7 @@
 // (sm3dl_native_settings_menu.h): opening with the held combination, moving,
 // changing a value, the comparison-cycle bits and the file action, closing.
 #include "sm3dl_native_settings_menu.h"
+#include "starboard_title_hooks.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -252,6 +253,29 @@ int main() {
         Step(hidden, up);
         Step(hidden, none);
         Require(hidden.Selected() == 3U, "up wraps past hidden rows");
+    }
+
+    // Custom title hooks identity and SettingsMenuTheme defaults.
+    {
+        const auto savedHooks = StarboardCtr::GetTitleHooks();
+        Require(savedHooks.Identity.UiProfile == "sm3dl", "default hook ui profile is sm3dl");
+        Require(savedHooks.MenuTheme.UseMarioFontIcons, "default theme uses MarioFont32 icons");
+        Require(savedHooks.MenuTheme.BoldGameBodyFont, "default theme bolds thin game message font");
+
+        auto custom = savedHooks;
+        custom.Identity.Slug = "custom_title";
+        custom.Identity.UiProfile = "custom_title";
+        custom.Native60Hz = true;
+        custom.MenuTheme.UseMarioFontIcons = false;
+        custom.MenuTheme.BoldGameBodyFont = false;
+        custom.MenuTheme.Panel = StarboardCtr::PackRgba32(22, 54, 34, 246);
+        StarboardCtr::SetTitleHooks(custom);
+        Require(StarboardCtr::GetTitleHooks().Identity.UiProfile == "custom_title", "custom ui profile stored");
+        Require(StarboardCtr::GetTitleHooks().Native60Hz, "custom Native60Hz stored");
+        Require(!StarboardCtr::GetTitleHooks().MenuTheme.UseMarioFontIcons, "custom icon flag stored");
+        Require(StarboardCtr::GetTitleHooks().MenuTheme.Panel == StarboardCtr::PackRgba32(22, 54, 34, 246),
+                "custom menu theme color round-trips");
+        StarboardCtr::SetTitleHooks(savedHooks);
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

@@ -169,6 +169,9 @@ enum class PicaPresentationMode : uint8_t {
     // Over the presented frame in a corner of the window (a generic title's
     // 3DS lower screen; PlaceUiPictureInPicture). Never the last presentation.
     PictureInPicture,
+    // Over the presented frame centered at ~76% height (PlaceUiCenteredOverlay)
+    // for interactive maps, items, gear, and menus.
+    CenteredOverlay,
 };
 
 struct PicaDisplayTransferView {

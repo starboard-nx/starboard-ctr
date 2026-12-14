@@ -263,6 +263,19 @@ void TestBottomScreenPictureInPictureLayout() {
             "a narrow window must keep the whole picture inside at its proportions");
     Require(!PlaceUiPictureInPicture(0U, 720U, 320.0F, 240.0F).Valid(),
             "an empty target has no picture-in-picture");
+    using Sm3dl::Renderer::MapUiCenteredOverlayPoint;
+    using Sm3dl::Renderer::PlaceUiCenteredOverlay;
+    const auto ov1080 = PlaceUiCenteredOverlay(1920U, 1080U, 320.0F, 240.0F);
+    Require(ov1080.Valid() && near(ov1080.Height, 1080.0F * 0.76F) &&
+                near(ov1080.Width / ov1080.Height, 320.0F / 240.0F) &&
+                near(ov1080.X + ov1080.Width * 0.5F, 960.0F) &&
+                near(ov1080.Y + ov1080.Height * 0.5F, 540.0F),
+            "centered overlay must be 76% height at 4:3 centered on 1080p");
+    const auto centerTap = MapUiCenteredOverlayPoint(1920U, 1080U, 320.0F, 240.0F, 960.0F, 540.0F);
+    Require(centerTap.Inside && near(centerTap.X, 160.0F) && near(centerTap.Y, 120.0F),
+            "center of centered overlay must map to (160, 120)");
+    const auto missTap = MapUiCenteredOverlayPoint(1920U, 1080U, 320.0F, 240.0F, 10.0F, 10.0F);
+    Require(!missTap.Inside, "corner outside centered overlay must not map inside");
 }
 
 int main() {

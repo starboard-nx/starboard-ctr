@@ -440,6 +440,7 @@ struct PicaTransferPlan {
     uint32_t OutputWidth = 0;  // native, in source pixels' terms
     uint32_t OutputHeight = 0;
     bool Linear = false;       // 2:1 box filter (scaling 1 or 2)
+    uint32_t SourceY = 0;      // host Y offset into the source target
     uint32_t SourceWidth = 0;  // host pixels read from the target
     uint32_t SourceHeight = 0;
     uint32_t AllocWidth = 0;   // display image
@@ -472,28 +473,42 @@ struct PicaTransferPlan {
     if ((transfer.Flags & 8U) != 0U || scaling > 2U) {
         return fail("PICA display transfer mode is unsupported");
     }
-    // An input larger than the target drawn at its address (Tomodachi Life
-    // sends its 480x400 upper transfer from the address of its 240x320 lower
-    // target before it draws the upper screen) copies the target, scaled as
-    // the whole input would be; the hardware copies memory, and the rest of
-    // the display image is left as it is.
+    const auto scaledY = [&](uint32_t native) {
+        return static_cast<uint32_t>(std::lround(static_cast<float>(native) * scaleY));
+    };
+    // Sub-rectangle source (e.g. a 240x320 bottom screen drawn inside a 240x400
+    // render target at InputLineOffset = 80): read only those rows and keep the
+    // output extent in native sub-rectangle pixels. Full-target or oversized
+    // inputs (Tomodachi Life 480x400 from a 240x320 target) keep the original
+    // ratio scaling against sourceNativeHeight.
+    uint32_t effectiveSourceHeight = sourceNativeHeight;
+    uint32_t effectiveInputHeight = transfer.InputHeight;
+    if (transfer.InputLineOffset != 0U || transfer.InputHeight < sourceNativeHeight) {
+        if (transfer.InputLineOffset >= sourceNativeHeight) {
+            return fail("PICA display transfer starts past its target");
+        }
+        const uint32_t subRows = std::min<uint32_t>(transfer.InputHeight, sourceNativeHeight - transfer.InputLineOffset);
+        const uint32_t firstRow = sourceNativeHeight - transfer.InputLineOffset - subRows;
+        plan.SourceY = std::min<uint32_t>(scaledY(firstRow), targetHeight);
+        effectiveSourceHeight = subRows;
+        if (transfer.InputLineOffset != 0U) {
+            effectiveInputHeight = subRows;
+        }
+    }
     plan.OutputWidth = std::max<uint32_t>(
         1U, static_cast<uint32_t>((static_cast<uint64_t>(transfer.OutputWidth) * sourceNativeWidth +
                                    transfer.InputWidth / 2U) /
                                   transfer.InputWidth));
     plan.OutputHeight = std::max<uint32_t>(
-        1U, static_cast<uint32_t>((static_cast<uint64_t>(transfer.OutputHeight) * sourceNativeHeight +
-                                   transfer.InputHeight / 2U) /
-                                  transfer.InputHeight));
+        1U, static_cast<uint32_t>((static_cast<uint64_t>(transfer.OutputHeight) * effectiveSourceHeight +
+                                   effectiveInputHeight / 2U) /
+                                  effectiveInputHeight));
     const uint32_t horizontalSamples = scaling != 0U ? 2U : 1U;
     const uint32_t verticalSamples = scaling == 2U ? 2U : 1U;
     if (static_cast<uint64_t>(plan.OutputWidth) * horizontalSamples > sourceNativeWidth ||
-        static_cast<uint64_t>(plan.OutputHeight) * verticalSamples > sourceNativeHeight) {
+        static_cast<uint64_t>(plan.OutputHeight) * verticalSamples > effectiveSourceHeight) {
         return fail("PICA display transfer samples out of bounds");
     }
-    const auto scaledY = [&](uint32_t native) {
-        return static_cast<uint32_t>(std::lround(static_cast<float>(native) * scaleY));
-    };
     plan.Linear = scaling != 0U;
     // Dynamic resolution (gl_pica_dynamic_scale.h): the source may be drawn
     // below its allocation scale. The display image keeps the allocation's
@@ -511,11 +526,12 @@ struct PicaTransferPlan {
     plan.ContentWidth = std::min(plan.AllocWidth, ScaledExtent(plan.OutputWidth, scale));
     plan.ContentHeight = std::min(plan.AllocHeight, std::max<uint32_t>(1U, scaledY(plan.OutputHeight)));
     plan.SourceWidth = std::min<uint32_t>(ScaledExtent(plan.OutputWidth * horizontalSamples, scale), targetWidth);
-    plan.SourceHeight = std::min<uint32_t>(scaledY(plan.OutputHeight * verticalSamples), targetHeight);
+    const uint32_t availHeight = targetHeight > plan.SourceY ? targetHeight - plan.SourceY : 0U;
+    plan.SourceHeight = std::min<uint32_t>(scaledY(plan.OutputHeight * verticalSamples), availHeight);
     const bool inputLinear = (transfer.Flags & (1U << 1U)) != 0U;
     const bool dontSwizzle = (transfer.Flags & (1U << 5U)) != 0U;
     plan.Flip = (!inputLinear != (inputLinear != dontSwizzle)) ^ ((transfer.Flags & 1U) != 0U);
-    plan.Valid = true;
+    plan.Valid = plan.SourceWidth > 0U && plan.SourceHeight > 0U;
     return plan;
 }
 
@@ -560,7 +576,7 @@ struct PicaScanoutPlacement {
 [[nodiscard]] constexpr bool CanDirectScanoutPicaTransfer(
     bool directScanoutEnabled, bool hasValidSlot, const PicaTransferPlan& plan,
     uint32_t sourceAllocWidth, uint32_t sourceAllocHeight) noexcept {
-    return directScanoutEnabled && hasValidSlot && plan.Valid && !plan.Linear &&
+    return directScanoutEnabled && hasValidSlot && plan.Valid && !plan.Linear && plan.SourceY == 0U &&
            plan.ContentWidth > 0U && plan.ContentHeight > 0U &&
            plan.SourceWidth == plan.ContentWidth && plan.SourceHeight == plan.ContentHeight &&
            plan.ContentWidth <= plan.AllocWidth && plan.ContentHeight <= plan.AllocHeight &&

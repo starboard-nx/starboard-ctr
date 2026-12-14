@@ -841,6 +841,19 @@ void NativeA32WindowSession::Setup() {
       titleProfile.BottomScreenPictureInPicture = false;
       titleProfile.SubRectDisplayTransfers = false;
       std::fprintf(stderr, "SM3DL_SINGLE_SCREEN enabled=1 drop_right_eye=%d\n", dropRightEye ? 1 : 0);
+    } else if (titleProfile.WidescreenUpperScreen && launch.Host.Renderer == "opengl" &&
+               Fast::Sm3dl::GlWidescreenEnabled()) {
+#if defined(__SWITCH__)
+      const float wideFactor = Fast::Sm3dl::GlWidescreenFactor(16U, 9U);
+#else
+      const float wideFactor = Fast::Sm3dl::GlWidescreenFactor(launch.Host.Width, launch.Host.Height);
+#endif
+      if (wideFactor > 1.0F) {
+        Fast::Sm3dl::SetNativeTopScreenTargetWidth(240U);
+        auto& filter = widescreenFilterStorage.emplace(submissionQueue, picaMemoryView, wideFactor);
+        picaFrontend.SetPacketSink(&filter);
+        std::fprintf(stderr, "SM3DL_WIDESCREEN_FILTER factor=%.4f\n", static_cast<double>(wideFactor));
+      }
     }
   }
   // CMDBUF_JUMP0/1: lists that call subroutines by physical address (SM3DL).
@@ -858,7 +871,8 @@ void NativeA32WindowSession::Setup() {
     // presents). SM3DL_SUBRECT_TRANSFERS=0/1 overrides for experiments.
     bool subRectTransfers = titleProfile.SubRectDisplayTransfers &&
                             (launch.Host.Renderer == "vulkan" ||
-                             launch.Host.Renderer == "nri");
+                             launch.Host.Renderer == "nri" ||
+                             Fast::Deko3dRendererSelected());
     if (const char* overrideValue = std::getenv("SM3DL_SUBRECT_TRANSFERS"))
       subRectTransfers = overrideValue[0] == '1';
     submissionQueue.SetSubRectDisplayTransfers(subRectTransfers);

@@ -12,6 +12,8 @@ const std::string& SwitchTitlePluginLoadError() noexcept;
 // empty before it loads. Atmosphere crash reports give absolute addresses:
 // address - base is the offset in the plugin file's mapped image.
 const std::string& SwitchTitlePluginMapping() noexcept;
+// Number of AOT functions exported by the loaded title plugin (0 before load).
+size_t SwitchTitlePluginFunctionCount() noexcept;
 // Stops any plugin sampler thread and unmaps the Switch title plugin's code
 // memory before returning to nx-hbloader (required so envSetNextLoad's
 // svcSetHeapSize(0) succeeds instead of failing with 0xD401). Safe to call

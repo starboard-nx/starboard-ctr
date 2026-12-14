@@ -95,6 +95,9 @@ enum class NativeA32TouchPresentation : uint8_t {
     // The 320x240 lower screen as a picture-in-picture in the window's corner
     // (PlaceUiPictureInPicture; a generic title's lower screen).
     LowerScreenPictureInPicture,
+    // The 320x240 lower screen as a large centered overlay
+    // (PlaceUiCenteredOverlay; Map / Items / Gear / File Select).
+    LowerScreenCenteredOverlay,
 };
 
 enum class NativeA32TopScreenPage : uint8_t {

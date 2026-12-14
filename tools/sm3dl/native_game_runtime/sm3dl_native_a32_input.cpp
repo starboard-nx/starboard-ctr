@@ -355,7 +355,11 @@ NativeA32TouchMapping MapHostPointerToNativeA32Touch(
             ? static_cast<float>(NativeA32TopScreenHeight)
             : static_cast<float>(NativeA32TouchHeight);
     const auto logical =
-        presentation == NativeA32TouchPresentation::LowerScreenPictureInPicture
+        presentation == NativeA32TouchPresentation::LowerScreenCenteredOverlay
+            ? Sm3dl::Renderer::MapUiCenteredOverlayPoint(
+                  hostWidth, hostHeight, presentationWidth, presentationHeight,
+                  static_cast<float>(pointerX), static_cast<float>(pointerY))
+        : presentation == NativeA32TouchPresentation::LowerScreenPictureInPicture
             ? Sm3dl::Renderer::MapUiPictureInPicturePoint(
                   hostWidth, hostHeight, presentationWidth, presentationHeight,
                   static_cast<float>(pointerX), static_cast<float>(pointerY))

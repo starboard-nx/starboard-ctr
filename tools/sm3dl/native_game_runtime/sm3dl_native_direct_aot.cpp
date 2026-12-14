@@ -857,6 +857,13 @@ const std::string& SwitchTitlePluginMapping() noexcept {
   return gSwitchPluginMapping;
 }
 
+size_t SwitchTitlePluginFunctionCount() noexcept {
+  if (const auto* program = WholeAotProgram()) {
+    return program->EntryPointCount;
+  }
+  return 0U;
+}
+
 void UnloadTitlePlugin() noexcept {
   RustSampler().StopAndJoin();
   gActiveRustAotPlugin = nullptr;

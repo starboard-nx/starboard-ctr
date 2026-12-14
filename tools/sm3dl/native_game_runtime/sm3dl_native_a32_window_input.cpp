@@ -140,7 +140,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
                    bool widescreenMenuCorners,
                    bool lowerScreenPictureInPicture,
                    const Sm3dlNativeGame::NativeA32SingleScreenTouchMapper
-                       *singleScreenTouch) {
+                       *singleScreenTouch,
+                   bool lowerScreenCenteredOverlay) {
   using namespace Sm3dlNativeGame;
   // The controller state SDL hands out is the one of its last update. That
   // update used to happen only when the render thread pumped the window's
@@ -544,7 +545,10 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
             : Sm3dlNativeGame::MapHostPointerToNativeA32Touch(
         pointer.x, pointer.y, window.GetWidth(), window.GetHeight(),
         pointerPressed,
-        lowerScreenPictureInPicture
+        lowerScreenCenteredOverlay
+            ? Sm3dlNativeGame::NativeA32TouchPresentation::
+                  LowerScreenCenteredOverlay
+        : lowerScreenPictureInPicture
             ? Sm3dlNativeGame::NativeA32TouchPresentation::
                   LowerScreenPictureInPicture
             : Sm3dlNativeGame::NativeA32TouchPresentation::

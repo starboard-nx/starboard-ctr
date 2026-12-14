@@ -245,9 +245,26 @@ std::optional<std::vector<uint8_t>> FindCtrSarcFile(std::span<const uint8_t> d, 
     const size_t count = u16(sfat + 6);
     const size_t nodes = sfat + 12;
     const size_t names = nodes + count * 16U + 8U;
+    const bool wantLargestFont = (name == "@largest-font");
+    size_t bestStart = 0U;
+    size_t bestStop = 0U;
     for (size_t k = 0; k < count; ++k) {
         const size_t node = nodes + k * 16U;
         if (!Has(d, node, 16)) return std::nullopt;
+        const size_t start = dataOffset + u32(node + 8);
+        const size_t stop = dataOffset + u32(node + 12);
+        if (wantLargestFont) {
+            if (stop < start || !Has(d, start, stop - start) || (stop - start) < 0x14U) continue;
+            if (std::memcmp(d.data() + start, "CFNT", 4) != 0 &&
+                std::memcmp(d.data() + start, "FFNT", 4) != 0) {
+                continue;
+            }
+            if (stop - start > bestStop - bestStart) {
+                bestStart = start;
+                bestStop = stop;
+            }
+            continue;
+        }
         const uint32_t attributes = u32(node + 4);
         if ((attributes & 0x01000000U) == 0U) continue;
         const size_t at = names + static_cast<size_t>(attributes & 0xFFFFU) * 4U;
@@ -256,18 +273,22 @@ std::optional<std::vector<uint8_t>> FindCtrSarcFile(std::span<const uint8_t> d, 
         const std::string_view entry(reinterpret_cast<const char*>(d.data() + at),
                                      static_cast<size_t>(end - (d.begin() + static_cast<std::ptrdiff_t>(at))));
         if (entry != name) continue;
-        const size_t start = dataOffset + u32(node + 8);
-        const size_t stop = dataOffset + u32(node + 12);
         if (stop < start || !Has(d, start, stop - start)) return std::nullopt;
         return std::vector<uint8_t>(d.begin() + static_cast<std::ptrdiff_t>(start),
                                     d.begin() + static_cast<std::ptrdiff_t>(stop));
+    }
+    if (wantLargestFont && bestStop > bestStart) {
+        return std::vector<uint8_t>(d.begin() + static_cast<std::ptrdiff_t>(bestStart),
+                                    d.begin() + static_cast<std::ptrdiff_t>(bestStop));
     }
     return std::nullopt;
 }
 
 std::optional<CtrFont> ParseCtrFont(std::span<const uint8_t> d, std::string* error) {
-    if (!Has(d, 0, 0x14) || std::memcmp(d.data(), "CFNT", 4) != 0) {
-        SetError(error, "not a BCFNT file");
+    const bool isCfnt = Has(d, 0, 0x14) && std::memcmp(d.data(), "CFNT", 4) == 0;
+    const bool isFfnt = Has(d, 0, 0x14) && std::memcmp(d.data(), "FFNT", 4) == 0;
+    if (!isCfnt && !isFfnt) {
+        SetError(error, "not a BCFNT/BFFNT file");
         return std::nullopt;
     }
     const size_t finf = Le16(d, 6);
@@ -276,12 +297,29 @@ std::optional<CtrFont> ParseCtrFont(std::span<const uint8_t> d, std::string* err
         return std::nullopt;
     }
     CtrFont font;
-    font.LineFeed = d[finf + 9];
-    const uint32_t glyphBlock = Le32(d, finf + 16);
-    const uint32_t widthBlock = Le32(d, finf + 20);
-    const uint32_t mapBlock = Le32(d, finf + 24);
-    font.Ascent = d[finf + 30];
+    uint32_t glyphBlock = 0U;
+    uint32_t widthBlock = 0U;
+    uint32_t mapBlock = 0U;
+    if (isFfnt) {
+        // NW4F BFFNT v4 (little-endian on 3DS): FINF has u16 lineFeed at +12,
+        // u8 ascent at +11, and TGLP/CWDH/CMAP offsets at +20/+24/+28.
+        font.Ascent = d[finf + 11];
+        font.LineFeed = Le16(d, finf + 12);
+        glyphBlock = Le32(d, finf + 20);
+        widthBlock = Le32(d, finf + 24);
+        mapBlock = Le32(d, finf + 28);
+    } else {
+        font.LineFeed = d[finf + 9];
+        glyphBlock = Le32(d, finf + 16);
+        widthBlock = Le32(d, finf + 20);
+        mapBlock = Le32(d, finf + 24);
+        font.Ascent = d[finf + 30];
+    }
     // The pointers in FINF point 8 bytes into a block (past magic and size).
+    if (glyphBlock < 8U) {
+        SetError(error, "invalid TGLP block offset");
+        return std::nullopt;
+    }
     const size_t tglp = glyphBlock - 8U;
     if (!Has(d, tglp, 0x20) || std::memcmp(d.data() + tglp, "TGLP", 4) != 0) {
         SetError(error, "no TGLP block");
@@ -290,10 +328,20 @@ std::optional<CtrFont> ParseCtrFont(std::span<const uint8_t> d, std::string* err
     const uint32_t cellWidth = d[tglp + 8];
     const uint32_t cellHeight = d[tglp + 9];
     font.CellHeight = cellHeight;
-    font.Baseline = d[tglp + 10];
-    const uint32_t sheetBytes = Le32(d, tglp + 12);
-    const uint32_t sheetCount = Le16(d, tglp + 16);
-    const uint32_t format = Le16(d, tglp + 18);
+    uint32_t sheetBytes = 0U;
+    uint32_t sheetCount = 0U;
+    uint32_t format = 0U;
+    if (isFfnt) {
+        sheetCount = d[tglp + 10];
+        sheetBytes = Le32(d, tglp + 12);
+        font.Baseline = Le16(d, tglp + 16);
+        format = Le16(d, tglp + 18);
+    } else {
+        font.Baseline = d[tglp + 10];
+        sheetBytes = Le32(d, tglp + 12);
+        sheetCount = Le16(d, tglp + 16);
+        format = Le16(d, tglp + 18);
+    }
     const uint32_t columns = Le16(d, tglp + 20);
     const uint32_t rows = Le16(d, tglp + 22);
     const uint32_t sheetWidth = Le16(d, tglp + 24);

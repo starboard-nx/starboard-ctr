@@ -31,6 +31,7 @@
 #include "fast/backends/gl_frame_profiler.h"
 #include "fast/backends/gl_pica_dynamic_scale.h"
 #include "fast/backends/gfx_deko3d.h"
+#include "sm3dl/renderer/ui_presentation_layout.h"
 #if defined(__SWITCH__)
 namespace Fast {
 // gfx_opengl.h (its GL headers stay out).
@@ -1016,10 +1017,18 @@ bool NativeA32WindowSession::RunFrame() {
     std::vector<Sm3dlNativeGame::CtrButtonHint> Hints;
   };
   static CachedStaticButtonHints cachedStaticButtonHints;
+  const bool useCenteredOverlayLayout =
+      titleProfile.BottomScreenCenteredOverlay &&
+      Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle() == 0;
+  const bool centeredOverlayVisibleNow =
+      titleProfile.BottomScreenPictureInPicture &&
+      useCenteredOverlayLayout &&
+      bottomScreenPictureInPictureVisible;
   const bool otherGuiNeeded =
       !preparationScreen.Done() ||
       width != lastGuiWidth || height != lastGuiHeight ||
       fpsCounterOn || abCycleVisible || settingsMenuOpen || gpuTimeOn ||
+      centeredOverlayVisibleNow ||
       Sm3dlNativeGame::SettingsMenuRuntime::HasActiveNotification() ||
       Fast::Sm3dl::DebugMenuOpen() ||
       gui->GetMenuOrMenubarVisible() ||
@@ -1144,6 +1153,60 @@ bool NativeA32WindowSession::RunFrame() {
     Sm3dlNativeGame::SettingsMenuRuntime::DrawButtonHints(
         width, height, 400.0F * composer.WidescreenFactor(), buttonHints, composer.HintStrength());
   }
+  if (guiFrameActive && centeredOverlayVisibleNow && !settingsMenuOpen) {
+    const auto overlayRect = ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
+        width, height, 320.0F, 240.0F);
+    if (overlayRect.Valid()) {
+      auto *ovList = ImGui::GetForegroundDrawList();
+      const ImVec2 pMin(overlayRect.X, overlayRect.Y);
+      const ImVec2 pMax(overlayRect.X + overlayRect.Width,
+                        overlayRect.Y + overlayRect.Height);
+      ovList->AddRect(ImVec2(pMin.x - 3.0F, pMin.y - 3.0F),
+                      ImVec2(pMax.x + 3.0F, pMax.y + 3.0F),
+                      IM_COL32(20, 16, 12, 220), 6.0F, 0, 5.0F);
+      ovList->AddRect(ImVec2(pMin.x - 1.5F, pMin.y - 1.5F),
+                      ImVec2(pMax.x + 1.5F, pMax.y + 1.5F),
+                      IM_COL32(232, 200, 120, 235), 4.0F, 0, 2.5F);
+      if (bottomScreenCursorActive) {
+        const float cx = overlayRect.X + (bottomScreenCursorX / 320.0F) * overlayRect.Width;
+        const float cy = overlayRect.Y + (bottomScreenCursorY / 240.0F) * overlayRect.Height;
+        const float r = std::max(8.0F, overlayRect.Height * 0.018F);
+        ovList->AddCircle(ImVec2(cx, cy), r + 1.5F, IM_COL32(15, 12, 8, 220), 24, 3.5F);
+        ovList->AddCircle(ImVec2(cx, cy), r, IM_COL32(255, 224, 110, 255), 24, 2.2F);
+        ovList->AddCircleFilled(ImVec2(cx, cy), std::max(2.5F, r * 0.25F),
+                                IM_COL32(255, 248, 200, 255), 12);
+      }
+      std::string hintBuf = "[-] Close";
+      if (titleProfile.OverlayZlTab.Enabled()) {
+        hintBuf += "   ZL: ";
+        hintBuf += (titleProfile.OverlayZlTab.Label != nullptr && titleProfile.OverlayZlTab.Label[0] != '\0')
+                       ? titleProfile.OverlayZlTab.Label
+                       : "Tab 1";
+      }
+      if (titleProfile.OverlayZrTab.Enabled()) {
+        hintBuf += "   ZR: ";
+        hintBuf += (titleProfile.OverlayZrTab.Label != nullptr && titleProfile.OverlayZrTab.Label[0] != '\0')
+                       ? titleProfile.OverlayZrTab.Label
+                       : "Tab 2";
+      }
+      hintBuf += "   R-Stick + A: Touch/Drag";
+      const char *hintText = hintBuf.c_str();
+      const float hintSize = std::max(14.0F, std::round(static_cast<float>(height) * 0.021F));
+      ImFont *hintFont = ImGui::GetFont();
+      const ImVec2 ts = hintFont != nullptr
+                            ? hintFont->CalcTextSizeA(hintSize, FLT_MAX, 0.0F, hintText)
+                            : ImVec2(hintSize * 20.0F, hintSize);
+      const float padX = hintSize * 0.7F;
+      const float padY = hintSize * 0.32F;
+      const float hx = (static_cast<float>(width) - ts.x) * 0.5F;
+      const float hy = std::min(pMax.y + std::max(10.0F, static_cast<float>(height) * 0.018F),
+                                static_cast<float>(height) - ts.y - padY * 2.0F - 4.0F);
+      ovList->AddRectFilled(ImVec2(hx - padX, hy - padY),
+                            ImVec2(hx + ts.x + padX, hy + ts.y + padY),
+                            IM_COL32(14, 14, 18, 200), hintSize * 0.4F);
+      ovList->AddText(hintFont, hintSize, ImVec2(hx, hy), IM_COL32(242, 238, 224, 245), hintText);
+    }
+  }
   if (guiFrameActive) {
     Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height);
   }
@@ -1207,18 +1270,51 @@ bool NativeA32WindowSession::RunFrame() {
   quickLoadKeyWasDown = quickLoadKeyDown;
   const bool pictureInPictureKeyDown =
       window.IsKeyDown(Ship::KbScancode::LUS_KB_F7);
-  if (pictureInPictureKeyDown && !bottomScreenPictureInPictureKeyWasDown)
+  if (pictureInPictureKeyDown && !bottomScreenPictureInPictureKeyWasDown) {
     bottomScreenPictureInPictureVisible = !bottomScreenPictureInPictureVisible;
+    bottomScreenActiveTab = 0U;
+    bottomScreenCursorActive = false;
+  }
   bottomScreenPictureInPictureKeyWasDown = pictureInPictureKeyDown;
+  const int bottomScreenStyleNow =
+      Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle();
+  if (titleProfile.BottomScreenPictureInPicture &&
+      titleProfile.BottomScreenCenteredOverlay) {
+    if (bottomScreenStyleLast >= 0 && bottomScreenStyleNow != bottomScreenStyleLast) {
+      // Switching to corner mode in Settings reveals the corner PiP right away;
+      // switching back to overlay mode after boot hides it until Minus/ZL/ZR.
+      bottomScreenPictureInPictureVisible =
+          (bottomScreenStyleNow != 0) || !bottomScreenAutoHiddenAfterBoot;
+      bottomScreenActiveTab = 0U;
+      bottomScreenCursorActive = false;
+    }
+    bottomScreenStyleLast = bottomScreenStyleNow;
+  }
+  if (titleProfile.BottomScreenPictureInPicture &&
+      titleProfile.BottomScreenAutoHideAfterBoot &&
+      !bottomScreenAutoHiddenAfterBoot &&
+      widescreenFilterStorage.has_value() &&
+      widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
+      widescreenFilterStorage->EmptyLowerTransferStreak() >= 15U) {
+    bottomScreenAutoHiddenAfterBoot = true;
+    // Only auto-hide in centered overlay mode; persistent corner mode stays visible.
+    if (useCenteredOverlayLayout) {
+      bottomScreenPictureInPictureVisible = false;
+      bottomScreenActiveTab = 0U;
+      bottomScreenCursorActive = false;
+    }
+  }
   picaCompositionDomain =
       Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Unknown;
   Sm3dlNativeGame::NativeAimProfileTransform aimProfileTransform;
   const bool hostGuiVisible =
       gui->GetMenuOrMenubarVisible() || gui->GetAnyGuiWindowVisible();
-  // A click on a generic title's lower-screen picture-in-picture is its touch.
+  // A click/touch on a generic title's lower-screen overlay or PiP is its touch.
   const bool lowerScreenPictureInPicture =
       titleProfile.BottomScreenPictureInPicture &&
       bottomScreenPictureInPictureVisible;
+  const bool lowerScreenCenteredOverlay =
+      lowerScreenPictureInPicture && useCenteredOverlayLayout;
   // One screen: the whole upper image takes touches for the lower screen.
   const bool singleScreenTouch = static_cast<bool>(singleScreenTouchMapper);
   Sm3dlNativeGame::SettingsMenuRuntime::BeginHostFrame(runFrameCount);
@@ -1232,7 +1328,102 @@ bool NativeA32WindowSession::RunFrame() {
                          nativeControlPollingState,
                          WidescreenMenuCornersActive(),
                          lowerScreenPictureInPicture,
-                         singleScreenTouch ? &singleScreenTouchMapper : nullptr);
+                         singleScreenTouch ? &singleScreenTouchMapper : nullptr,
+                         lowerScreenCenteredOverlay);
+  if (titleProfile.BottomScreenPictureInPicture &&
+      titleProfile.BottomScreenCenteredOverlay &&
+      !hostGuiVisible &&
+      !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput()) {
+    constexpr uint32_t kPadBackBit = 1U << 4U;
+    constexpr uint32_t kPadR3Bit = 1U << 8U;
+    constexpr uint32_t kPadZlBit = 1U << 30U;
+    constexpr uint32_t kPadZrBit = 1U << 31U;
+    const uint32_t padBtns = nativeControlPollingState.PreviousControllerButtons;
+    const bool backDown = (padBtns & kPadBackBit) != 0U;
+    const bool zlDown = (padBtns & kPadZlBit) != 0U;
+    const bool zrDown = (padBtns & kPadZrBit) != 0U;
+    if (backDown && !bottomScreenOverlayBackWasDown) {
+      bottomScreenPictureInPictureVisible = !bottomScreenPictureInPictureVisible;
+      bottomScreenActiveTab = 0U;
+      bottomScreenCursorActive = false;
+    }
+    if (titleProfile.OverlayZlTab.Enabled() && zlDown && !bottomScreenOverlayZlWasDown) {
+      if (bottomScreenPictureInPictureVisible && bottomScreenActiveTab == 1U) {
+        bottomScreenPictureInPictureVisible = false;
+        bottomScreenActiveTab = 0U;
+        bottomScreenCursorActive = false;
+      } else {
+        bottomScreenPictureInPictureVisible = true;
+        bottomScreenActiveTab = 1U;
+        bottomScreenPendingTapX = titleProfile.OverlayZlTab.TouchX;
+        bottomScreenPendingTapY = titleProfile.OverlayZlTab.TouchY;
+        bottomScreenPendingTapRefreshes = 4U;
+      }
+    }
+    if (titleProfile.OverlayZrTab.Enabled() && zrDown && !bottomScreenOverlayZrWasDown) {
+      if (bottomScreenPictureInPictureVisible && bottomScreenActiveTab == 2U) {
+        bottomScreenPictureInPictureVisible = false;
+        bottomScreenActiveTab = 0U;
+        bottomScreenCursorActive = false;
+      } else {
+        bottomScreenPictureInPictureVisible = true;
+        bottomScreenActiveTab = 2U;
+        bottomScreenPendingTapX = titleProfile.OverlayZrTab.TouchX;
+        bottomScreenPendingTapY = titleProfile.OverlayZrTab.TouchY;
+        bottomScreenPendingTapRefreshes = 4U;
+      }
+    }
+    bottomScreenOverlayBackWasDown = backDown;
+    bottomScreenOverlayZlWasDown = zlDown;
+    bottomScreenOverlayZrWasDown = zrDown;
+
+    if (bottomScreenPictureInPictureVisible) {
+      // Real handheld touch/mouse immediately supersedes the virtual cursor.
+      if (physicalInputFrame.Hid.TouchPressed) {
+        bottomScreenCursorActive = false;
+      } else {
+        const float rx = nativeControlPollingState.DevPadRightStick[0];
+        const float ry = nativeControlPollingState.DevPadRightStick[1];
+        if (std::fabs(rx) > 0.01F || std::fabs(ry) > 0.01F) {
+          bottomScreenCursorActive = true;
+          const float dt = static_cast<float>(std::clamp(presentationElapsedSeconds, 0.0, 0.05));
+          constexpr float kCursorSpeedPxPerSec = 280.0F;
+          bottomScreenCursorX = std::clamp(bottomScreenCursorX + rx * kCursorSpeedPxPerSec * dt, 0.0F, 319.0F);
+          bottomScreenCursorY = std::clamp(bottomScreenCursorY - ry * kCursorSpeedPxPerSec * dt, 0.0F, 239.0F);
+        }
+        // D-pad or Left Stick returns control to native button navigation (e.g. File Select).
+        const float lx = nativeControlPollingState.DevPadLeftStick[0];
+        const float ly = nativeControlPollingState.DevPadLeftStick[1];
+        constexpr uint32_t kDpadBits = (1U << 11U) | (1U << 12U) | (1U << 13U) | (1U << 14U);
+        if ((padBtns & kDpadBits) != 0U || std::fabs(lx) > 0.35F || std::fabs(ly) > 0.35F) {
+          bottomScreenCursorActive = false;
+        }
+        if (bottomScreenCursorActive) {
+          const uint32_t aMask =
+              Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::A);
+          const bool clickHeld = ((padBtns & kPadR3Bit) != 0U) ||
+                                 ((physicalInputFrame.Hid.Buttons & aMask) != 0U);
+          if (clickHeld) {
+            physicalInputFrame.Hid.TouchPressed = true;
+            physicalInputFrame.Hid.TouchX = static_cast<uint16_t>(std::lround(bottomScreenCursorX));
+            physicalInputFrame.Hid.TouchY = static_cast<uint16_t>(std::lround(bottomScreenCursorY));
+            physicalInputFrame.Hid.Buttons &= ~aMask;
+          }
+        }
+      }
+      // Consume Minus/Select when overlay toggle is owned by BottomScreenCenteredOverlay.
+    }
+    physicalInputFrame.Hid.Buttons &=
+        ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Select);
+    if (bottomScreenPendingTapRefreshes > 0U && !physicalInputFrame.Hid.TouchPressed) {
+      physicalInputFrame.Hid.TouchPressed = true;
+      physicalInputFrame.Hid.TouchX = bottomScreenPendingTapX;
+      physicalInputFrame.Hid.TouchY = bottomScreenPendingTapY;
+      if (guestRefreshesDue != 0U) {
+        --bottomScreenPendingTapRefreshes;
+      }
+    }
+  }
   // Each change made in the settings menu goes into logs/perf.txt, so a log
   // shows which settings a stretch of play had.
   for (const auto &menuLine : Sm3dlNativeGame::SettingsMenuRuntime::TakeLogLines()) {
@@ -4494,8 +4685,10 @@ void NativeA32WindowSession::PresentVisualFrame(
               if (!picaPresentationScheduler.PresentExisting(
                       api, bottomSelection,
                       presentationRenderTargetNamespace, &renderError,
-                      Sm3dl::Renderer::PicaPresentationMode::
-                          PictureInPicture)) {
+                      (titleProfile.BottomScreenCenteredOverlay &&
+                       Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle() == 0)
+                          ? Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay
+                          : Sm3dl::Renderer::PicaPresentationMode::PictureInPicture)) {
                 throw std::runtime_error(
                     "lower-screen picture-in-picture presentation "
                     "failed: " + renderError);

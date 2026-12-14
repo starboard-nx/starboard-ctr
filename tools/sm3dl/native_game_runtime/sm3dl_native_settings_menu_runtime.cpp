@@ -129,6 +129,7 @@ struct State {
     bool FpsCounter = false;
     bool GpuTime = false;
     bool ButtonHints = true;
+    int BottomScreenStyle = 0; // 0 = centered overlay, 1 = corner PiP
     bool PauseGame = true;
     double GpuMs = 0.0;
     std::chrono::steady_clock::time_point LastSample{};
@@ -218,6 +219,22 @@ std::vector<Row> MakeRows() {
         const auto text = ReadSetting("button_hints", "SM3DL_BUTTON_HINTS");
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("button_hints", "Button hints", Applies::Now, on, 0U, std::string("0")));
+    }
+    {
+        // Bottom screen layout for dual-screen titles with CenteredOverlay:
+        // "overlay" (default, removes file) or "corner" (writes "corner").
+        Row row;
+        row.Key = row.File = "bottom_screen_style";
+        row.Label = "Bottom screen";
+        row.When = Applies::Now;
+        row.Values = {{"overlay", std::nullopt, 0U}, {"corner", std::string("corner"), 0U}};
+        const auto text = ReadSetting("bottom_screen_style", "SM3DL_BOTTOM_SCREEN_STYLE");
+        int value = 0;
+        if (text.has_value() && !text->empty() && ((*text)[0] == 'c' || (*text)[0] == 'C' || (*text)[0] == '1')) {
+            value = 1;
+        }
+        row.Configured = row.Current = value;
+        rows.push_back(std::move(row));
     }
     {
         // The fast pack is read when the file says so; the other pack is
@@ -450,19 +467,27 @@ std::vector<Row> MakeRows() {
 #endif
     // The menu a player sees: concise, plain-English toggles in this order.
     // Every other row stays hidden unless config/settings_menu_all is present.
+    const bool native60 = StarboardCtr::GetTitleHooks().Native60Hz;
+    std::vector<std::string_view> mainKeys;
+    if (native60) {
+        mainKeys = {"fps_counter", "bottom_screen_style", "audio_target_frames"
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-    static constexpr std::array<std::string_view, 7> kMain{
-        "fps_counter", "fps60", "dynamic_resolution",
-        "fps60_lead",  "audio_target_frames", "auto_update_check", "check_updates"};
-#else
-    static constexpr std::array<std::string_view, 5> kMain{
-        "fps_counter", "fps60", "dynamic_resolution", "fps60_lead", "audio_target_frames"};
+                    , "auto_update_check", "check_updates"
 #endif
+        };
+    } else {
+        mainKeys = {"fps_counter", "fps60", "dynamic_resolution",
+                    "fps60_lead",  "audio_target_frames"
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+                    , "auto_update_check", "check_updates"
+#endif
+        };
+    }
     const bool listAll = ReadSetting("settings_menu_all", "SM3DL_SETTINGS_MENU_ALL").has_value();
     std::vector<Row> ordered;
     ordered.reserve(rows.size());
     std::vector<bool> taken(rows.size(), false);
-    for (const auto key : kMain) {
+    for (const auto key : mainKeys) {
         for (size_t index = 0; index < rows.size(); ++index) {
             if (taken[index] || rows[index].Key != key) continue;
             taken[index] = true;
@@ -827,6 +852,7 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "fps_counter") state.FpsCounter = row.Current == 1;
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
+    if (row.Key == "bottom_screen_style") state.BottomScreenStyle = row.Current;
     if (row.Key == "interp_weak_pairs") SetSm3dlPicaVisualWeakPairPolicy(row.Current);
     if (row.Key == "depth_prepass") SetSm3dlPicaDepthPrepassMenuValue(row.Current);
     if (row.Key == "audio_target_frames") {
@@ -872,28 +898,42 @@ void DrawBodyText(ImDrawList* list, const GameFonts& fonts, float size, ImVec2 p
                   const char* text) {
     if (fonts.Body != nullptr) {
         DrawText(list, fonts.Body, size, position, colour, text);
-    } else {
+    } else if (StarboardCtr::GetTitleHooks().MenuTheme.BoldGameBodyFont) {
         DrawBoldText(list, fonts.Text, size, position, colour, text);
+    } else {
+        DrawText(list, fonts.Text, size, position, colour, text);
     }
 }
 
-// The game's menus: yellow panels with a white rim, white rounded buttons
-// with dark brown text, the big outlined letters for titles.
-constexpr ImU32 kDim = IM_COL32(0, 0, 0, 110);
-constexpr ImU32 kShadow = IM_COL32(60, 30, 0, 90);
-constexpr ImU32 kRim = IM_COL32(255, 255, 255, 255);
-constexpr ImU32 kPanel = IM_COL32(255, 206, 28, 250);
-constexpr ImU32 kPanelLight = IM_COL32(255, 222, 92, 250);
-constexpr ImU32 kButton = IM_COL32(255, 238, 128, 255); // the "Best Time" bar of the level cards
-constexpr ImU32 kButtonSelected = IM_COL32(255, 255, 255, 255);
-constexpr ImU32 kSelectRim = IM_COL32(236, 112, 0, 255);
-constexpr ImU32 kText = IM_COL32(128, 60, 0, 255);
-constexpr ImU32 kOn = IM_COL32(52, 176, 52, 255);
-constexpr ImU32 kOff = IM_COL32(150, 146, 136, 255);
-constexpr ImU32 kOther = IM_COL32(40, 120, 232, 255);
+void DrawButtonBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, float iconSize, const char* label) {
+    list->AddCircleFilled(centre, iconSize * 0.46F, IM_COL32(24, 24, 24, 255), 32);
+    list->AddCircleFilled(centre, iconSize * 0.40F, IM_COL32(255, 255, 255, 255), 32);
+    const float glyphSize = iconSize * 0.62F;
+    const float glyphWidth = TextWidth(BodyFont(fonts), glyphSize, label);
+    DrawText(list, BodyFont(fonts), glyphSize,
+             ImVec2(centre.x - glyphWidth * 0.5F, centre.y - glyphSize * 0.52F), IM_COL32(24, 24, 24, 255), label);
+}
+
 constexpr ImU32 kWhite = IM_COL32(255, 255, 255, 255);
 
 void DrawMenu(State& state, float width, float height) {
+    const auto& theme = StarboardCtr::GetTitleHooks().MenuTheme;
+    const ImU32 kDim = theme.Dim;
+    const ImU32 kShadow = theme.Shadow;
+    const ImU32 kRim = theme.Rim;
+    const ImU32 kPanel = theme.Panel;
+    const ImU32 kPanelLight = theme.PanelLight;
+    const ImU32 kButton = theme.Button;
+    const ImU32 kButtonSelected = theme.ButtonSelected;
+    const ImU32 kSelectRim = theme.SelectRim;
+    const ImU32 kTitleText = theme.TitleText;
+    const ImU32 kText = theme.Text;
+    const ImU32 kSelectedText = theme.SelectedText;
+    const ImU32 kNoteText = theme.NoteText;
+    const ImU32 kOn = theme.AccentOn;
+    const ImU32 kOff = theme.AccentOff;
+    const ImU32 kOther = theme.AccentOther;
+
     ImDrawList* list = ImGui::GetForegroundDrawList();
     const auto& rows = state.TheMenu.Rows();
     const GameFonts& fonts = state.Fonts;
@@ -933,9 +973,13 @@ void DrawMenu(State& state, float width, float height) {
 
     const char* title = "SETTINGS";
     const float titleWidth = TextWidth(fonts.Title, titleSize, title);
-    DrawText(list, fonts.Title, titleSize,
-             ImVec2(std::round((width - titleWidth) * 0.5F), panelMin.y + titleSize * 0.25F),
-             fonts.Title != nullptr ? kWhite : kText, title);
+    const ImVec2 titlePos(std::round((width - titleWidth) * 0.5F), panelMin.y + titleSize * 0.25F);
+    if (theme.TitleDropShadow) {
+        const float drop = std::max(2.0F, std::round(titleSize * 0.05F));
+        DrawText(list, fonts.Title, titleSize, ImVec2(titlePos.x + drop, titlePos.y + drop), IM_COL32(0, 0, 0, 170),
+                 title);
+    }
+    DrawText(list, fonts.Title, titleSize, titlePos, fonts.Title != nullptr ? kTitleText : kText, title);
 
     // The widest value decides the chips' width, so they line up.
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -981,19 +1025,28 @@ void DrawMenu(State& state, float width, float height) {
                                 kSelectRim, rowHeight * 0.5F + grow);
             list->AddRectFilled(ImVec2(rowMin.x + grow, rowMin.y + grow), ImVec2(rowMax.x - grow, rowMax.y - grow),
                                 kButtonSelected, rowHeight * 0.5F - grow);
-            // The game's arrow sign (MarioFont32 ']') points at the row.
-            const float arrowSize = rowHeight * 1.05F;
-            const float arrowWidth = TextWidth(fonts.Title, arrowSize, "]");
-            if (fonts.Title != nullptr) {
+            if (theme.UseMarioFontIcons && fonts.Title != nullptr) {
+                // The game's arrow sign (MarioFont32 ']') points at the row.
+                const float arrowSize = rowHeight * 1.05F;
+                const float arrowWidth = TextWidth(fonts.Title, arrowSize, "]");
                 DrawText(list, fonts.Title, arrowSize,
                          ImVec2(rowMin.x - arrowWidth - rowHeight * 0.05F, y - (arrowSize - rowHeight) * 0.6F),
                          kWhite, "]");
+            } else {
+                // Clean geometric triangle pointer for titles without MarioFont32 glyphs.
+                const float triH = rowHeight * 0.44F;
+                const float triW = triH * 0.85F;
+                const float tipX = rowMin.x - rowHeight * 0.16F;
+                const float midY = y + rowHeight * 0.5F;
+                list->AddTriangleFilled(ImVec2(tipX - triW, midY - triH * 0.5F),
+                                        ImVec2(tipX - triW, midY + triH * 0.5F), ImVec2(tipX, midY), kSelectRim);
             }
         } else {
             list->AddRectFilled(rowMin, rowMax, kButton, rowHeight * 0.5F);
         }
         const float textY = y + (rowHeight - textSize) * 0.5F;
-        DrawBodyText(list, fonts, textSize, ImVec2(rowMin.x + rowHeight * 0.5F, textY), kText, row.Label.c_str());
+        DrawBodyText(list, fonts, textSize, ImVec2(rowMin.x + rowHeight * 0.5F, textY),
+                     selected ? kSelectedText : kText, row.Label.c_str());
         // Value chip at the right end of the row.
         const Value& value = row.Values[static_cast<size_t>(row.Current)];
         const char* chipText = value.Name.c_str();
@@ -1060,12 +1113,12 @@ void DrawMenu(State& state, float width, float height) {
                 rawNoteWidth > maxNoteWidth ? std::max(10.0F, noteSize * (maxNoteWidth / rawNoteWidth)) : noteSize;
             const float noteWidth = TextWidth(BodyFont(fonts), fittedNoteSize, note);
             DrawBodyText(list, fonts, fittedNoteSize,
-                         ImVec2(std::round((width - noteWidth) * 0.5F), y + (noteBand - fittedNoteSize) * 0.5F), kText,
-                         note);
+                         ImVec2(std::round((width - noteWidth) * 0.5F), y + (noteBand - fittedNoteSize) * 0.5F),
+                         kNoteText, note);
         }
     }
 
-    // Footer: the game's A sign, then B drawn the same way.
+    // Footer: A and B button prompts.
     const float iconSize = rowHeight * 1.0F;
     const float footerY = panelMax.y - footerBand + (footerBand - iconSize) * 0.5F;
     const char* change = "Change";
@@ -1091,28 +1144,23 @@ void DrawMenu(State& state, float width, float height) {
     }
 #endif
     const float spacing = rowHeight * 0.3F;
-    const float aWidth = fonts.Title != nullptr ? TextWidth(fonts.Title, iconSize, "$") : iconSize;
+    const bool useMarioA = theme.UseMarioFontIcons && fonts.Title != nullptr;
+    const float aWidth = useMarioA ? TextWidth(fonts.Title, iconSize, "$") : iconSize;
     const float footerWidth = aWidth + spacing + TextWidth(BodyFont(fonts), textSize, change) + rowHeight * 1.2F +
                               iconSize + spacing + TextWidth(BodyFont(fonts), textSize, close);
     float x = std::round((width - footerWidth) * 0.5F);
     const float footerTextY = footerY + (iconSize - textSize) * 0.5F;
-    if (fonts.Title != nullptr) {
+    if (useMarioA) {
         DrawText(list, fonts.Title, iconSize, ImVec2(x, footerY), kWhite, "$");
     } else {
-        DrawText(list, nullptr, textSize, ImVec2(x, footerTextY), kText, "A");
+        DrawButtonBadge(list, fonts, ImVec2(x + iconSize * 0.5F, footerY + iconSize * 0.5F), iconSize, "A");
     }
     x += aWidth + spacing;
-    DrawText(list, BodyFont(fonts), textSize, ImVec2(x, footerTextY), kText, change);
+    DrawText(list, BodyFont(fonts), textSize, ImVec2(x, footerTextY), kNoteText, change);
     x += TextWidth(BodyFont(fonts), textSize, change) + rowHeight * 1.2F;
-    const ImVec2 bCentre(x + iconSize * 0.5F, footerY + iconSize * 0.5F);
-    list->AddCircleFilled(bCentre, iconSize * 0.46F, IM_COL32(24, 24, 24, 255), 32);
-    list->AddCircleFilled(bCentre, iconSize * 0.40F, kWhite, 32);
-    const float bSize = iconSize * 0.62F;
-    const float bWidth = TextWidth(BodyFont(fonts), bSize, "B");
-    DrawText(list, BodyFont(fonts), bSize, ImVec2(bCentre.x - bWidth * 0.5F, bCentre.y - bSize * 0.52F),
-             IM_COL32(24, 24, 24, 255), "B");
+    DrawButtonBadge(list, fonts, ImVec2(x + iconSize * 0.5F, footerY + iconSize * 0.5F), iconSize, "B");
     x += iconSize + spacing;
-    DrawText(list, BodyFont(fonts), textSize, ImVec2(x, footerTextY), kText, close);
+    DrawText(list, BodyFont(fonts), textSize, ImVec2(x, footerTextY), kNoteText, close);
 }
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -1185,6 +1233,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     state.TheMenu = Menu(MakeRows());
     if (const Row* row = state.TheMenu.Find("fps_counter")) state.FpsCounter = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("gpu_time_overlay")) state.GpuTime = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("bottom_screen_style")) state.BottomScreenStyle = row->Current;
     // Without this a saved "off" showed as off in the menu while the hints
     // were drawn until the row was turned twice.
     if (const Row* row = state.TheMenu.Find("button_hints")) state.ButtonHints = row->Current == 1;
@@ -1547,6 +1596,7 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
 
 bool FpsCounterOn() { return Get().FpsCounter; }
 bool GpuTimeOn() { return Get().GpuTime; }
+int BottomScreenStyle() { return Get().BottomScreenStyle; }
 bool ButtonHintsOn() {
     const State& state = Get();
     return state.Initialised && state.ButtonHints;

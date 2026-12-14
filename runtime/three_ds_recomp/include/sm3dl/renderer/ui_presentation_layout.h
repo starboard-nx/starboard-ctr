@@ -86,6 +86,33 @@ struct UiPresentationPoint {
     };
 }
 
+// A second screen shown as a large centered overlay over the main one:
+// 76% of the target height at native proportions, centered in the window
+// (for interactive lower-screen maps, inventories, and file-select menus).
+[[nodiscard]] inline UiPresentationRect PlaceUiCenteredOverlay(
+    std::uint32_t targetWidth, std::uint32_t targetHeight, float logicalWidth,
+    float logicalHeight) noexcept {
+    if (targetWidth == 0U || targetHeight == 0U ||
+        !(logicalWidth > 0.0F) || !(logicalHeight > 0.0F)) {
+        return {};
+    }
+    const float width = static_cast<float>(targetWidth);
+    const float height = static_cast<float>(targetHeight);
+    const float margin = height * 0.04F;
+    float presentHeight = height * 0.76F;
+    float presentWidth = presentHeight * logicalWidth / logicalHeight;
+    if (presentWidth > width - 2.0F * margin) {
+        presentWidth = std::max(width - 2.0F * margin, 1.0F);
+        presentHeight = presentWidth * logicalHeight / logicalWidth;
+    }
+    return {
+        (width - presentWidth) * 0.5F,
+        (height - presentHeight) * 0.5F,
+        presentWidth,
+        presentHeight,
+    };
+}
+
 [[nodiscard]] inline UiPresentationRect FillUiPresentation(
     std::uint32_t targetWidth, std::uint32_t targetHeight, float logicalWidth,
     float logicalHeight) noexcept {
@@ -160,6 +187,27 @@ struct UiPresentationPoint {
     const UiPresentationRect placed =
         PlaceUiPictureInPicture(targetWidth, targetHeight, logicalWidth,
                                 logicalHeight);
+    if (!placed.Valid() || !std::isfinite(targetX) ||
+        !std::isfinite(targetY) || targetX < placed.X ||
+        targetY < placed.Y || targetX >= placed.X + placed.Width ||
+        targetY >= placed.Y + placed.Height) {
+        return {};
+    }
+    return {
+        (targetX - placed.X) * logicalWidth / placed.Width,
+        (targetY - placed.Y) * logicalHeight / placed.Height,
+        true,
+    };
+}
+
+// A window point inside the lower-screen centered overlay
+// (PlaceUiCenteredOverlay), in that screen's logical coordinates.
+[[nodiscard]] inline UiPresentationPoint MapUiCenteredOverlayPoint(
+    std::uint32_t targetWidth, std::uint32_t targetHeight, float logicalWidth,
+    float logicalHeight, float targetX, float targetY) noexcept {
+    const UiPresentationRect placed =
+        PlaceUiCenteredOverlay(targetWidth, targetHeight, logicalWidth,
+                               logicalHeight);
     if (!placed.Valid() || !std::isfinite(targetX) ||
         !std::isfinite(targetY) || targetX < placed.X ||
         targetY < placed.Y || targetX >= placed.X + placed.Width ||

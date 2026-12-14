@@ -457,10 +457,13 @@ bool GfxRenderingAPIVulkan::ExecuteNativePicaDisplayGraph(
         const bool pictureInPicture = !copyBoundary &&
             transfer.PresentationMode ==
                 GfxNativePicaPresentationMode::PictureInPicture;
+        const bool centeredOverlay = !copyBoundary &&
+            transfer.PresentationMode ==
+                GfxNativePicaPresentationMode::CenteredOverlay;
         const bool alphaOverlay = !copyBoundary &&
             (transfer.PresentationMode ==
                  GfxNativePicaPresentationMode::AlphaOverlay ||
-             pictureInPicture);
+             pictureInPicture || centeredOverlay);
         const auto environmentEnabled = [](const char* name) {
             const char* value = std::getenv(name);
             return value != nullptr && std::string_view(value) == "1";
@@ -3792,7 +3795,12 @@ bool GfxRenderingAPIVulkan::ExecuteNativePicaDisplayGraph(
                                static_cast<uint32_t>(descriptorWrites.size()),
                                descriptorWrites.data(), 0, nullptr);
 
-        const auto presentation = pictureInPicture
+        const auto presentation = centeredOverlay
+            ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
+                  mSwapchainExtent.width, mSwapchainExtent.height,
+                  static_cast<float>(display.Height),
+                  static_cast<float>(display.Width))
+            : pictureInPicture
             ? ::Sm3dl::Renderer::PlaceUiPictureInPicture(
                   mSwapchainExtent.width, mSwapchainExtent.height,
                   static_cast<float>(display.Height),

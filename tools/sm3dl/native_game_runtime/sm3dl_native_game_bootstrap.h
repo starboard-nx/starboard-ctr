@@ -10,16 +10,21 @@
 #include "sm3dl_demo_host_types.h"
 #include "sm3dl_native_control_config.h"
 #include "sm3dl_native_frame_rate.h"
+#include "starboard_title_hooks.h"
 
 namespace Sm3dlNativeGame {
 enum class Sm3dlUiProfile : uint8_t {
     Sm3dl = 0,
 };
 inline const char* Sm3dlUiProfileName(Sm3dlUiProfile) noexcept {
-    return "sm3dl";
+    const auto profile = StarboardCtr::GetTitleHooks().Identity.UiProfile;
+    return profile.empty() ? "sm3dl" : profile.data();
 }
 inline bool ParseSm3dlUiProfile(const std::string& text, Sm3dlUiProfile* out) noexcept {
-    if (text == "sm3dl" || text == "native" || text == "default") {
+    const auto& id = StarboardCtr::GetTitleHooks().Identity;
+    if (text == "sm3dl" || text == "native" || text == "default" ||
+        (!id.UiProfile.empty() && text == id.UiProfile) ||
+        (!id.Slug.empty() && text == id.Slug)) {
         if (out != nullptr) *out = Sm3dlUiProfile::Sm3dl;
         return true;
     }

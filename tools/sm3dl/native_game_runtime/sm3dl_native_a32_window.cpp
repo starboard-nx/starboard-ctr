@@ -7,6 +7,7 @@
 #include "sm3dl_native_settings_menu_runtime.h"
 #include "sm3dl_switch_guard_alloc.h"
 #include "sm3dl_switch_loading_screen.h"
+#include "sm3dl_title_plugin_loader.h"
 #include "starboard_title_hooks.h"
 #include "fast/backends/gfx_deko3d.h"
 
@@ -76,7 +77,13 @@ void WriteSwitchBootStage(const char* stage) {
     stream << "plugin=" << pluginText.Data() << '\n';
   }
   stream << "timeline_ms=" << gSwitchBootTimeline << '\n'
-         << "whole_aot_functions=12419\n"
+         << "whole_aot_functions="
+#if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
+         << Sm3dlNativeGame::SwitchTitlePluginFunctionCount()
+#else
+         << 12419
+#endif
+         << '\n'
          << "host_boundaries=3\n"
          << "residual_a32=0\n"
          << "block_hook_count=" << gSwitchBlockHookCount << '\n'

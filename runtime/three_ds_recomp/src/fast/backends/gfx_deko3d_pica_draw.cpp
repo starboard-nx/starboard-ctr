@@ -15,6 +15,7 @@
 #if defined(__SWITCH__)
 #include "fast/sm3dl/gl_widescreen_menu_policy.h"
 #include "fast/sm3dl/gl_widescreen_policy.h"
+#include "sm3dl/renderer/ui_presentation_layout.h"
 #include "fast/sm3dl/pica_uniform_layout.h"
 #include "fast/renderer3ds/pica_draw_coverage.h"
 #include "fast/backends/gfx_deko3d_shader_pack.h"
@@ -1296,16 +1297,20 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         }
         return reject("deko3d display image memory");
     }
-    const PicaDisplayCopy copy{source->Id, source->Version, plan.SourceWidth, plan.SourceHeight, plan.Linear};
+    const PicaDisplayCopy copy{source->Id, source->Version, plan.SourceY, plan.SourceWidth, plan.SourceHeight, plan.Linear};
     DkCmdBuf cmd = mDevice.Cmd();
-    if (mPicaLean && display->LastCopy.Valid() && display->LastCopy == copy) {
-        // A presentation re-submits the transfer its sample already ran.
+    const bool reuseCapturedCompletion =
+        transfer.Present && transfer.CompletionId != 0U && display->LastCompletionId == transfer.CompletionId;
+    if (reuseCapturedCompletion || (mPicaLean && display->LastCopy.Valid() && display->LastCopy == copy)) {
+        // PresentExisting re-presents the exact snapshot captured when this
+        // transfer originally ran (before later draws overwrote the shared
+        // VRAM source target), or a repeated identical transfer.
         ++mCounters.PicaTransfersRepeated;
     } else {
         if (mBlitBarrier) {
             dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
         }
-        const DkImageRect sourceRect = {0, 0, 0, plan.SourceWidth, plan.SourceHeight, 1};
+        const DkImageRect sourceRect = {0, plan.SourceY, 0, plan.SourceWidth, plan.SourceHeight, 1};
         const DkImageRect destRect = {0, 0, 0, plan.ContentWidth, plan.ContentHeight, 1};
         dkCmdBufBlitImage(cmd, &source->ColorView, &sourceRect, &display->View, &destRect,
                           plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
@@ -1333,6 +1338,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         }
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
         display->LastCopy = copy;
+        display->LastCompletionId = transfer.CompletionId;
         mDevice.Checkpoint("transfer", plan.SourceWidth, plan.SourceHeight);
         ++mCounters.PicaTransfers;
     }
@@ -1361,12 +1367,30 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     DkCmdBuf cmd = mDevice.Cmd();
     const uint32_t windowWidth = mDevice.Width();
     const uint32_t windowHeight = mDevice.Height();
-    const PicaScanoutPlacement placement =
-        PlanPicaScanout(plan.OutputWidth, plan.OutputHeight, display.AllocHeight, allocScale, windowWidth, windowHeight);
     const bool overlay = transfer.PresentationMode == GfxNativePicaPresentationMode::AlphaOverlay;
+    const bool pip = transfer.PresentationMode == GfxNativePicaPresentationMode::PictureInPicture;
+    const bool centeredOverlay = transfer.PresentationMode == GfxNativePicaPresentationMode::CenteredOverlay;
+    PicaScanoutPlacement placement =
+        PlanPicaScanout(plan.OutputWidth, plan.OutputHeight, display.AllocHeight, allocScale, windowWidth, windowHeight);
+    if (pip || centeredOverlay) {
+        const auto overlayRect = centeredOverlay
+            ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
+                  windowWidth, windowHeight, static_cast<float>(plan.OutputHeight),
+                  static_cast<float>(plan.OutputWidth))
+            : ::Sm3dl::Renderer::PlaceUiPictureInPicture(
+                  windowWidth, windowHeight, static_cast<float>(plan.OutputHeight),
+                  static_cast<float>(plan.OutputWidth));
+        if (overlayRect.Valid()) {
+            placement.Viewport = {static_cast<int32_t>(std::lround(overlayRect.X)),
+                                  static_cast<int32_t>(std::lround(overlayRect.Y)),
+                                  std::max(1, static_cast<int32_t>(std::lround(overlayRect.Width))),
+                                  std::max(1, static_cast<int32_t>(std::lround(overlayRect.Height)))};
+            placement.CoversWindow = false;
+        }
+    }
     const DkScissor whole = {0, 0, windowWidth, windowHeight};
     dkCmdBufSetScissors(cmd, 0, &whole, 1);
-    if (!overlay && !(mPicaLean && placement.CoversWindow)) {
+    if (!overlay && !pip && !centeredOverlay && !(mPicaLean && placement.CoversWindow)) {
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, mClearColor[0], mClearColor[1], mClearColor[2],
                                 mClearColor[3]);
     }

@@ -364,13 +364,51 @@ bool EndsWithAsciiInsensitiveUtf16Le(std::span<const uint8_t> nameBytes,
     return true;
 }
 
+bool ParseSarcBlobs(std::span<const uint8_t> data, std::vector<std::span<const uint8_t>>& outBlobs) {
+    outBlobs.clear();
+    if (data.size() < 0x14U || std::memcmp(data.data(), "SARC", 4U) != 0) return false;
+    const bool little = data[6U] == 0xFFU && data[7U] == 0xFEU;
+    const bool big = data[6U] == 0xFEU && data[7U] == 0xFFU;
+    if (!little && !big) return false;
+    const auto u16 = [&](size_t at) -> uint16_t {
+        if (little) return ReadLe16(data, at);
+        return static_cast<uint16_t>((static_cast<uint16_t>(data[at]) << 8U) | data[at + 1U]);
+    };
+    const auto u32 = [&](size_t at) -> uint32_t {
+        if (little) return ReadLe32(data, at);
+        return (static_cast<uint32_t>(data[at]) << 24U) | (static_cast<uint32_t>(data[at + 1U]) << 16U) |
+               (static_cast<uint32_t>(data[at + 2U]) << 8U) | static_cast<uint32_t>(data[at + 3U]);
+    };
+    const size_t headerLen = u16(4U);
+    const size_t dataBase = u32(12U);
+    if (!CheckRange(data.size(), headerLen, 12U) || std::memcmp(data.data() + headerLen, "SFAT", 4U) != 0) {
+        return false;
+    }
+    const size_t sfatHeaderLen = u16(headerLen + 4U);
+    const size_t nodeCount = u16(headerLen + 6U);
+    if (sfatHeaderLen < 12U || !CheckRange(data.size(), headerLen + sfatHeaderLen, nodeCount * 16U)) {
+        return false;
+    }
+    outBlobs.reserve(nodeCount);
+    for (size_t i = 0U; i < nodeCount; ++i) {
+        const size_t node = headerLen + sfatHeaderLen + i * 16U;
+        const uint32_t start = u32(node + 8U);
+        const uint32_t end = u32(node + 12U);
+        if (end < start || !CheckRange(data.size(), dataBase + start, end - start)) continue;
+        outBlobs.push_back(data.subspan(dataBase + start, end - start));
+    }
+    return true;
+}
+
 bool HasPrecompileExtUtf16Le(std::span<const uint8_t> nameBytes) noexcept {
     return EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".szs") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bsm") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".shbin") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bcsdr") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bcres") ||
-           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bcmdl");
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bcmdl") ||
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bch") ||
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".arc");
 }
 
 bool HasPrecompileExtPath(const std::filesystem::path& path) {
@@ -379,7 +417,8 @@ bool HasPrecompileExtPath(const std::filesystem::path& path) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
     }
     return ext == ".szs" || ext == ".bsm" || ext == ".shbin" ||
-           ext == ".bcsdr" || ext == ".bcres" || ext == ".bcmdl";
+           ext == ".bcsdr" || ext == ".bcres" || ext == ".bcmdl" ||
+           ext == ".bch" || ext == ".arc";
 }
 
 struct RomfsSzsExtent {
@@ -525,6 +564,373 @@ class UniqueRegCollector {
     std::vector<RegBucket> mItems;
     std::unordered_map<uint64_t, std::vector<size_t>> mBuckets;
 };
+
+bool ExtractBchMaterialRegs(std::span<const uint8_t> blob,
+                            UniqueRegCollector& fragRegs,
+                            std::unordered_set<uint64_t>& seenInArchive,
+                            StaticPrecompileExtractionStats& stats) {
+    // Nintendo H3D/BCH binary container (magic "BCH\0", header >= 0x38 bytes).
+    if (blob.size() < 0x38U || std::memcmp(blob.data(), "BCH\0", 4U) != 0) return false;
+    const uint32_t mainOff = ReadLe32(blob, 0x08U);
+    const uint32_t gpuOff = ReadLe32(blob, 0x10U);
+    const uint32_t mainLen = ReadLe32(blob, 0x20U);
+    const uint32_t gpuLen = ReadLe32(blob, 0x28U);
+    if (gpuLen < 8U || (gpuLen & 3U) != 0U || !CheckRange(blob.size(), gpuOff, gpuLen)) return false;
+
+    bool extractedAny = false;
+
+    struct BchLightOverride {
+        bool HasMetadata = false;
+        bool LightEnabled = false;
+        uint32_t Reg1C3 = 0U;
+        uint32_t Reg1C4 = 0xFFFFFFFFU;
+        uint32_t Reg1D0 = 0U;
+        uint32_t Reg1D1 = 0U;
+        uint32_t Reg1D2 = 0U;
+        uint32_t ExtraTexMask = 0U;
+    };
+
+    auto applyMaskedWrite = [](RegMap& map, uint32_t reg, uint32_t val, uint32_t byteMask) {
+        uint32_t mask = 0U;
+        if ((byteMask & 1U) != 0U) mask |= 0x000000FFU;
+        if ((byteMask & 2U) != 0U) mask |= 0x0000FF00U;
+        if ((byteMask & 4U) != 0U) mask |= 0x00FF0000U;
+        if ((byteMask & 8U) != 0U) mask |= 0xFF000000U;
+        if (mask == 0U) return;
+        for (auto& [k, v] : map) {
+            if (k == reg) {
+                v = (v & ~mask) | (val & mask);
+                return;
+            }
+        }
+        map.emplace_back(reg, val & mask);
+    };
+
+    auto emitMaterial = [&](const RegMap& cur, const BchLightOverride& lightMeta) {
+        uint32_t texMask = lightMeta.ExtraTexMask;
+        bool usesLight = false;
+        for (const auto& [reg, val] : cur) {
+            if (reg == 0x080U) {
+                texMask |= val;
+                continue;
+            }
+            for (uint32_t base : kStageBases) {
+                if (reg == base) {
+                    for (unsigned shift : {0U, 4U, 8U, 16U, 20U, 24U}) {
+                        const uint32_t src = (val >> shift) & 0xFU;
+                        if (src == 1U || src == 2U) usesLight = true;
+                        else if (src == 3U) texMask |= 1U;
+                        else if (src == 4U) texMask |= 2U;
+                        else if (src == 5U) texMask |= 4U;
+                        else if (src == 6U) texMask |= (1U << 10U);
+                    }
+                    break;
+                }
+            }
+        }
+        RegMap regs = MakeBlankTev(texMask);
+        bool hasExplicitLightRegs = false;
+        for (const auto& [reg, val] : cur) {
+            if (reg == 0x0E0U) {
+                SetReg(regs, 0x0E0U, val & 0xFF07U);
+            } else if (reg == 0x104U) {
+                if ((val & 1U) != 0U) SetReg(regs, 0x104U, val & 0xFF71U);
+            } else if (reg == 0x080U) {
+                SetReg(regs, 0x080U, val | texMask);
+            } else if (reg == 0x08FU || reg == 0x149U || (reg >= 0x1C2U && reg <= 0x1C4U) ||
+                       (reg >= 0x1D0U && reg <= 0x1D2U)) {
+                hasExplicitLightRegs = true;
+                SetReg(regs, reg, val);
+            } else {
+                for (uint32_t base : kStageBases) {
+                    if (reg == base || reg == base + 1U || reg == base + 2U || reg == base + 4U) {
+                        SetReg(regs, reg, val);
+                        break;
+                    }
+                }
+            }
+        }
+        if (usesLight && !hasExplicitLightRegs) {
+            if (lightMeta.HasMetadata) {
+                if (lightMeta.LightEnabled) {
+                    SetReg(regs, 0x08FU, 1U);
+                    SetReg(regs, 0x149U, 1U);
+                    SetReg(regs, 0x1C2U, 0U);
+                    SetReg(regs, 0x1C3U, lightMeta.Reg1C3);
+                    SetReg(regs, 0x1C4U, lightMeta.Reg1C4);
+                    SetReg(regs, 0x1D0U, lightMeta.Reg1D0);
+                    SetReg(regs, 0x1D1U, lightMeta.Reg1D1);
+                    SetReg(regs, 0x1D2U, lightMeta.Reg1D2);
+                }
+            } else {
+                SetReg(regs, 0x08FU, 1U);
+                SetReg(regs, 0x149U, 1U);
+                SetReg(regs, 0x1C2U, 0U);
+                SetReg(regs, 0x1C3U, 0U);
+                SetReg(regs, 0x1C4U, 0xFF7EFFFFU);
+                SetReg(regs, 0x1D0U, 0U);
+                SetReg(regs, 0x1D1U, 0U);
+                SetReg(regs, 0x1D2U, 0U);
+            }
+        }
+        SortRegs(regs);
+        ++stats.MaterialsScanned;
+        extractedAny = true;
+        const uint64_t archiveHash = HashRegMap(regs);
+        const uint32_t weight = seenInArchive.insert(archiveHash).second ? 1U : 0U;
+        fragRegs.Add(regs, weight > 0U ? weight + 1U : 0U);
+        // Also emit a unit-LUT-scale (0x1D2=0) variant for lit materials when
+        // runtime lighting overrides material scales, and a stage-3 constant-alpha
+        // fade variant (used by H3D runtime opacity fades). Keep the material's
+        // own 0x0E0 fog bits rather than blindly duplicating every BCH shader with
+        // fog enabled (cuts first-launch BCH precompile time roughly in half).
+        auto addScaleVariant = [&](const RegMap& baseRegs) {
+            if (usesLight && lightMeta.HasMetadata && lightMeta.LightEnabled && lightMeta.Reg1D2 != 0U) {
+                RegMap unitScaleRegs = baseRegs;
+                SetReg(unitScaleRegs, 0x1D2U, 0U);
+                SortRegs(unitScaleRegs);
+                fragRegs.Add(std::move(unitScaleRegs), weight);
+            }
+        };
+        addScaleVariant(regs);
+        if (usesLight) {
+            uint32_t d8Val = 0U;
+            uint32_t dAVal = 0U;
+            for (const auto& [k, v] : regs) {
+                if (k == 0x0D8U) d8Val = v;
+                else if (k == 0x0DAU) dAVal = v;
+            }
+            if (((d8Val >> 16U) & 0xFU) == 0xFU && ((dAVal >> 16U) & 0xFU) == 0U) {
+                RegMap fadeAlphaRegs = regs;
+                SetReg(fadeAlphaRegs, 0x0D8U, (d8Val & ~0x000F0000U) | 0x000E0000U);
+                SortRegs(fadeAlphaRegs);
+                fragRegs.Add(fadeAlphaRegs, weight);
+                addScaleVariant(fadeAlphaRegs);
+            }
+        }
+    };
+
+    auto scanGpuSlice = [&](size_t sliceByteOff, size_t sliceWordCount, const BchLightOverride& lightMeta) -> bool {
+        if (sliceWordCount < 2U || !CheckRange(blob.size(), sliceByteOff, sliceWordCount * 4U)) return false;
+        RegMap cur;
+        cur.reserve(32U);
+        bool hasTev0 = false;
+        bool sliceAny = false;
+        size_t idx = 0U;
+        while (idx + 1U < sliceWordCount) {
+            const uint32_t param = ReadLe32(blob, sliceByteOff + idx * 4U);
+            const uint32_t hdr = ReadLe32(blob, sliceByteOff + (idx + 1U) * 4U);
+            idx += 2U;
+            if (hdr == 0U && param == 0U) continue;
+            const uint32_t baseReg = hdr & 0xFFFFU;
+            const uint32_t byteMask = (hdr >> 16U) & 0xFU;
+            const uint32_t extra = (hdr >> 20U) & 0x7FFU;
+            const bool consec = ((hdr >> 31U) & 1U) != 0U;
+            for (uint32_t k = 0U; k <= extra; ++k) {
+                uint32_t val = param;
+                if (k > 0U) {
+                    if (idx >= sliceWordCount) break;
+                    val = ReadLe32(blob, sliceByteOff + idx * 4U);
+                    ++idx;
+                }
+                const uint32_t reg = baseReg + (consec ? k : 0U);
+                if (reg == 0x23DU) {
+                    if (hasTev0) {
+                        emitMaterial(cur, lightMeta);
+                        sliceAny = true;
+                    }
+                    cur.clear();
+                    hasTev0 = false;
+                } else if (reg == 0x080U || reg == 0x08FU || (reg >= 0x0C0U && reg <= 0x0FFU) ||
+                           reg == 0x104U || reg == 0x149U || (reg >= 0x1C2U && reg <= 0x1C4U) ||
+                           (reg >= 0x1D0U && reg <= 0x1D2U)) {
+                    if (reg == 0x0C0U) hasTev0 = true;
+                    applyMaskedWrite(cur, reg, val, byteMask);
+                }
+            }
+            if ((extra & 1U) != 0U && idx < sliceWordCount) {
+                ++idx;
+            }
+        }
+        if (hasTev0) {
+            emitMaterial(cur, lightMeta);
+            sliceAny = true;
+        }
+        return sliceAny;
+    };
+
+    // Primary path: pair each H3DMaterialParams struct in mainHeader (identified by its
+    // embedded PICA 0x1D0/0x1D1/0x1D2 LUT command triplet) with its exact GPU command slice.
+    bool foundStructuredParams = false;
+    if (mainLen >= 0xD4U && CheckRange(blob.size(), mainOff, mainLen)) {
+        const size_t scanLimit = static_cast<size_t>(mainLen) - 0xD4U;
+        for (size_t pos = 0U; pos <= scanLimit; pos += 4U) {
+            const size_t base = static_cast<size_t>(mainOff) + pos;
+            if (ReadLe32(blob, base + 0xACU) != 0x000F01D0U ||
+                ReadLe32(blob, base + 0xB4U) != 0x000F01D1U ||
+                ReadLe32(blob, base + 0xBCU) != 0x000F01D2U) {
+                continue;
+            }
+            const uint32_t matGpuByteOff = ReadLe32(blob, base + 0xC8U);
+            const uint32_t matGpuWords = ReadLe32(blob, base + 0xCCU);
+            if (matGpuWords < 2U || matGpuWords > (gpuLen / 4U) ||
+                matGpuByteOff > gpuLen || static_cast<uint64_t>(matGpuWords) * 4U > gpuLen - matGpuByteOff) {
+                continue;
+            }
+            const uint32_t matFlags = ReadLe32(blob, base + 0x04U);
+            const uint32_t fragCtrl = ReadLe32(blob, base + 0xA4U);
+            const uint32_t lutFlags = fragCtrl & 0xFFU;
+            const uint32_t fresnelSel = (fragCtrl >> 8U) & 3U;
+            const uint32_t bumpTex = (fragCtrl >> 16U) & 3U;
+            const uint32_t bumpMode = (fragCtrl >> 24U) & 3U;
+
+            const uint32_t envCfg = (matFlags >> 28U) & 0xFU;
+            BchLightOverride meta;
+            meta.HasMetadata = true;
+            meta.LightEnabled = (matFlags & 1U) != 0U;
+            meta.Reg1C3 = (fresnelSel << 2U) | (envCfg << 4U) | (bumpTex << 22U) | (bumpMode << 28U);
+            if ((matFlags & (1U << 17U)) != 0U) meta.Reg1C3 |= (1U << 27U);
+            if (bumpMode != 0U && (matFlags & (1U << 16U)) == 0U) meta.Reg1C3 |= (1U << 30U);
+            meta.Reg1C4 = 0xFFFFFFFFU;
+            if ((lutFlags & 0x01U) != 0U) meta.Reg1C4 &= ~(1U << 16U); // D0
+            if ((lutFlags & 0x02U) != 0U) meta.Reg1C4 &= ~(1U << 17U); // D1
+            if (fresnelSel != 0U) meta.Reg1C4 &= ~(1U << 19U);         // FR
+            if ((lutFlags & 0x40U) != 0U) meta.Reg1C4 &= ~(1U << 20U); // RB
+            if ((lutFlags & 0x20U) != 0U) meta.Reg1C4 &= ~(1U << 21U); // RG
+            if ((lutFlags & 0x10U) != 0U) meta.Reg1C4 &= ~(1U << 22U); // RR
+            meta.Reg1D0 = ReadLe32(blob, base + 0xA8U);
+            meta.Reg1D1 = ReadLe32(blob, base + 0xB0U);
+            meta.Reg1D2 = ReadLe32(blob, base + 0xB8U);
+            if (bumpMode != 0U && bumpTex < 3U) {
+                meta.ExtraTexMask = 1U << bumpTex;
+            }
+            if (scanGpuSlice(static_cast<size_t>(gpuOff) + matGpuByteOff, matGpuWords, meta)) {
+                foundStructuredParams = true;
+            }
+        }
+    }
+
+    // Fallback for BCH variants without structured H3DMaterialParams: scan gpuCommands sequentially.
+    if (!foundStructuredParams) {
+        BchLightOverride fallbackMeta;
+        (void)scanGpuSlice(gpuOff, gpuLen / 4U, fallbackMeta);
+    }
+    return extractedAny;
+}
+
+void CollectNw4fFlytFragmentRegs(UniqueRegCollector& collector) {
+    // Standard NW4F (CTR BFLYT) layout TEV combiners used across 3DS UI layouts:
+    // stages 0..1 combine tex0/tex1/const0/const1 -> saved to combiner_buffer ->
+    // stage 3 loads const3 -> stage 4 interpolates mix(const4, prev, buffer) ->
+    // stage 5 modulates by vertex primary_color.
+    auto makeFlytTail = [](uint32_t texMask, uint32_t bufMask) {
+        RegMap r = MakeBlankTev(texMask);
+        SetReg(r, 0x0E0U, bufMask);
+        SetReg(r, 0x0D8U, 0x0EFE0EFEU); // stage 3: const3
+        SetReg(r, 0x0F0U, 0x0DEF0DEFU); // stage 4: mix(const4, prev, buffer)
+        SetReg(r, 0x0F2U, 0x00040004U); // INTERPOLATE (op=4)
+        SetReg(r, 0x0F8U, 0x0FF00FF0U); // stage 5: primary * prev
+        SetReg(r, 0x0FAU, 0x00010001U); // MODULATE (op=1)
+        return r;
+    };
+    std::vector<RegMap> templates;
+    // 1-texture & 2-texture color/alpha combinations seen in NW4F BFLYT panes & fonts.
+    {
+        // const0.rgb, tex0.a -> const1.rgb * prev, tex1.a * prev
+        RegMap r = makeFlytTail(0x3U, 0x2200U);
+        SetReg(r, 0x0C0U, 0x0FF30FFEU);
+        SetReg(r, 0x0C8U, 0x0FF40FFEU);
+        SetReg(r, 0x0CAU, 0x00010001U);
+        templates.push_back(std::move(r));
+    }
+    {
+        // tex0.rgb, tex0.a -> const1.rgb * prev, tex1.a * prev
+        RegMap r = makeFlytTail(0x3U, 0x2200U);
+        SetReg(r, 0x0C0U, 0x0FF30FF3U);
+        SetReg(r, 0x0C8U, 0x0FF40FFEU);
+        SetReg(r, 0x0CAU, 0x00010001U);
+        templates.push_back(std::move(r));
+    }
+    {
+        // tex0.rgb, tex0.a -> tex1.rgb * prev, tex1.a * prev
+        RegMap r = makeFlytTail(0x3U, 0x2200U);
+        SetReg(r, 0x0C0U, 0x0FF30FF3U);
+        SetReg(r, 0x0C8U, 0x0FF40FF4U);
+        SetReg(r, 0x0CAU, 0x00010001U);
+        templates.push_back(std::move(r));
+    }
+    {
+        // const0.rgb, tex0.a -> mix(prev, const1, tex1.aaa), tex1.a * prev
+        RegMap r = makeFlytTail(0x3U, 0x2200U);
+        SetReg(r, 0x0C0U, 0x0FF30FFEU);
+        SetReg(r, 0x0C8U, 0x0FF404FEU);
+        SetReg(r, 0x0C9U, 0x00000200U); // src2 rgb = tex1.aaa
+        SetReg(r, 0x0CAU, 0x00010004U); // rgb INTERPOLATE, alpha MODULATE
+        templates.push_back(std::move(r));
+    }
+    {
+        // tex0 premultiplied + tex1 premultiplied add (Lyt glow/outline overlays, alpha add & modulate)
+        for (uint32_t cAU : {0x00020008U, 0x00010008U}) {
+            RegMap r = makeFlytTail(0x3U, 0x2200U);
+            SetReg(r, 0x0C0U, 0x0FF30F33U);
+            SetReg(r, 0x0C1U, 0x00000020U); // src1 rgb = tex0.aaa
+            SetReg(r, 0x0C2U, 0x00000001U); // rgb modulate, alpha replace
+            SetReg(r, 0x0C8U, 0x0FF40F44U);
+            SetReg(r, 0x0C9U, 0x00000020U); // src1 rgb = tex1.aaa
+            SetReg(r, 0x0CAU, cAU);
+            templates.push_back(std::move(r));
+        }
+    }
+    {
+        // Signed-add font/shadow contrast at stage 0: (tex0.aaa + const0 - 0.5) * 2
+        RegMap r = makeFlytTail(0x1U, 0x1100U);
+        SetReg(r, 0x0C0U, 0x0FF30FE3U);
+        SetReg(r, 0x0C1U, 0x00000002U); // src0 rgb = tex0.aaa
+        SetReg(r, 0x0C2U, 0x00000003U); // rgb ADD_SIGNED (3), alpha REPLACE
+        SetReg(r, 0x0C4U, 0x00010001U); // scale 2x
+        templates.push_back(std::move(r));
+    }
+    {
+        // Signed-add font/shadow contrast at stage 1: (tex0.aaa + const1 - 0.5) * 2
+        RegMap r = makeFlytTail(0x1U, 0x2200U);
+        SetReg(r, 0x0C8U, 0x0FE30FE3U);
+        SetReg(r, 0x0C9U, 0x00000002U); // src0 rgb = tex0.aaa
+        SetReg(r, 0x0CAU, 0x00030003U); // rgb+alpha ADD_SIGNED (3)
+        SetReg(r, 0x0CCU, 0x00010001U); // scale 2x
+        templates.push_back(std::move(r));
+    }
+    {
+        // Single-texture / solid pane (stage 0 -> buffer -> mix -> * primary)
+        for (uint32_t c0 : {0x0FF30FF3U, 0x0FF30FFEU, 0x0FFE0FFEU}) {
+            RegMap r = makeFlytTail(c0 == 0x0FFE0FFEU ? 0x0U : 0x1U, 0x1100U);
+            SetReg(r, 0x0C0U, c0);
+            templates.push_back(std::move(r));
+        }
+    }
+    {
+        // NW4F font/shadow mask: const0.rgb, const0.a * tex0.r -> prev.a * primary.a
+        RegMap r = MakeBlankTev(0x1U);
+        SetReg(r, 0x0C0U, 0x0F3E0FFEU);
+        SetReg(r, 0x0C1U, 0x00020000U); // src1 alpha = tex0.r (operand 2)
+        SetReg(r, 0x0C2U, 0x00010000U); // rgb REPLACE, alpha MODULATE
+        SetReg(r, 0x0C8U, 0x0F0F0FFFU);
+        SetReg(r, 0x0CAU, 0x00010000U); // alpha MODULATE
+        templates.push_back(std::move(r));
+    }
+    {
+        // Direct primary_fragment_color.rgb + vertex alpha (unlit flat tint)
+        RegMap r = MakeBlankTev(0x0U);
+        SetReg(r, 0x0C0U, 0x0FF00FF1U);
+        templates.push_back(std::move(r));
+    }
+    for (const auto& tmpl : templates) {
+        for (uint32_t atVal : {0U, 0x51U, 0x61U, 0x71U}) {
+            RegMap r = tmpl;
+            if (atVal != 0U) SetReg(r, 0x104U, atVal);
+            collector.Add(std::move(r), 8U);
+        }
+    }
+}
 
 void CollectCodeBinFragmentRegs(std::span<const uint8_t> codeBytes,
                                 UniqueRegCollector& collector,
@@ -820,14 +1226,16 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
     }
 
     // 2. Scan romfs.bin (IVFC) or extracted directory for .szs archives.
+    bool sawFlyt = false;
     auto processSzs = [&](std::span<const uint8_t> rawSzs) {
         ++stats.SzsArchivesScanned;
         const std::vector<uint8_t> dec = DecompressYaz0IfNeeded(rawSzs);
         if (dec.empty()) return;
         EmitVertexJobsFromBytes(dec, seenVertexKeys, outJobs, stats);
         std::vector<std::span<const uint8_t>> blobs;
-        if (!ParseNarcBlobs(dec, blobs)) {
-            if (dec.size() >= 0x14U && std::memcmp(dec.data(), "CGFX", 4U) == 0) {
+        if (!ParseNarcBlobs(dec, blobs) && !ParseSarcBlobs(dec, blobs)) {
+            if ((dec.size() >= 0x14U && std::memcmp(dec.data(), "CGFX", 4U) == 0) ||
+                (dec.size() >= 0x38U && std::memcmp(dec.data(), "BCH\0", 4U) == 0)) {
                 blobs.push_back(dec);
             } else {
                 return;
@@ -836,6 +1244,15 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
 
         std::unordered_set<uint64_t> seenInArchive;
         for (const auto& blob : blobs) {
+            if (blob.size() >= 0x18U && std::memcmp(blob.data(), "FLYT", 4U) == 0) {
+                sawFlyt = true;
+                continue;
+            }
+            if (blob.size() >= 0x38U && std::memcmp(blob.data(), "BCH\0", 4U) == 0) {
+                ++stats.CgfxFilesScanned;
+                (void)ExtractBchMaterialRegs(blob, fragRegs, seenInArchive, stats);
+                continue;
+            }
             if (blob.size() < 0x14U || std::memcmp(blob.data(), "CGFX", 4U) != 0) continue;
             ++stats.CgfxFilesScanned;
             const size_t dataOff = ReadLe16(blob, 6U);
@@ -924,6 +1341,10 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
     } else {
         if (error != nullptr) *error = "romfs path not found: " + romfsPath.string();
         return false;
+    }
+
+    if (sawFlyt) {
+        CollectNw4fFlytFragmentRegs(fragRegs);
     }
 
     // 3. Translate every unique register set into GLSL 4.3 and deduplicate by ShaderTextKey.

@@ -62,6 +62,8 @@ void NoteButtonHintButtons(uint32_t heldKinds);
 [[nodiscard]] bool FpsCounterOn();
 [[nodiscard]] bool GpuTimeOn();
 [[nodiscard]] bool ButtonHintsOn();
+// 0 = centered overlay (default), 1 = compact corner PiP (non-SingleScreen titles).
+[[nodiscard]] int BottomScreenStyle();
 [[nodiscard]] bool ButtonHintsAnimating();
 // True while a transient corner notification (such as a launch update toast)
 // is visible so the frame loop keeps ImGui active while it animates.

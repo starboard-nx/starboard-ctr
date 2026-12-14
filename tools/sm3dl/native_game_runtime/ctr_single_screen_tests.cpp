@@ -11,6 +11,7 @@
 // No game data.
 
 #include "ctr_single_screen.h"
+#include "ctr_widescreen_filter.h"
 
 #include "ctr_title_profile.h"
 #include "pica_vertex_program_cpu.h"
@@ -3632,6 +3633,133 @@ void TestTitleParallaxConfigAndModes() {
             "sway at quarter period (2s/8s) must peak at 0.85");
 }
 
+void TestCtrWidescreenFilter() {
+    gSection = "ctr-widescreen-filter";
+    NativeA32Memory memory;
+    std::string mapErr;
+    Require(memory.MapRegion({"linear", kGuestBase, kMemorySize, true, false, {}}, &mapErr), mapErr);
+    Sm3dlPicaPhysicalMemoryView mem(memory, std::vector<Sm3dlPicaPhysicalMemoryRegion>{{kPhysicalBase, kGuestBase, kMemorySize}});
+    Sm3dlNativePicaSubmissionQueue queue(mem);
+    constexpr float kWide = 16.0F / 15.0F;
+    CtrWidescreenFilter filter(queue, mem, kWide);
+
+    // Build a minimal PICA vertex program: o0 = dp4(c86..c89, v0), end.
+    Sm3dlPicaShaderState shader;
+    shader.Swizzles[0] = Asm::Descriptor("x");
+    shader.Swizzles[1] = Asm::Descriptor("y");
+    shader.Swizzles[2] = Asm::Descriptor("z");
+    shader.Swizzles[3] = Asm::Descriptor("w");
+    shader.SwizzleWordCount = 4U;
+    shader.Program[0] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(86U), Asm::V(0), 0);
+    shader.Program[1] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(87U), Asm::V(0), 1);
+    shader.Program[2] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(88U), Asm::V(0), 2);
+    shader.Program[3] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(89U), Asm::V(0), 3);
+    shader.Program[4] = Asm::F2(Asm::END, 0, 0);
+    shader.ProgramWordCount = 5U;
+
+    auto encodeF24 = [](float v) -> uint32_t {
+        const uint32_t bits = std::bit_cast<uint32_t>(v);
+        if ((bits & 0x7FFFFFFFU) == 0U) return 0U;
+        return ((bits >> 8U) & 0x800000U) | (((bits & 0x7FFFFFFFU) - 0x20000000U) >> 7U);
+    };
+
+    auto makePacket = [&](float x0, float y0, float x1, float y1, bool perspective, uint32_t vpHeight,
+                          bool textured) {
+        const float verts[12] = {
+            x0, y0, 0.0F, 1.0F,
+            x1, y0, 0.0F, 1.0F,
+            x1, y1, 0.0F, 1.0F,
+        };
+        Require(memory.WriteBytes(
+                    kGuestBase + kVertexOffset,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts))),
+                "write test verts");
+        Sm3dlPicaDrawPacket pkt;
+        pkt.VertexShader = shader;
+        pkt.VertexShader.FloatUniforms[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+        pkt.VertexShader.FloatUniforms[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+        pkt.VertexShader.FloatUniforms[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+        pkt.VertexShader.FloatUniforms[89] = perspective ? std::array<float, 4>{0.0F, 0.0F, -1.0F, 0.0F}
+                                                         : std::array<float, 4>{0.0F, 0.0F, 0.0F, 1.0F};
+        pkt.Registers[0x11CU] = (kPhysicalBase + kDepthOffset) / 8U;
+        pkt.Registers[0x11DU] = (kPhysicalBase + kColorOffset) / 8U;
+        pkt.Registers[0x11EU] = 240U | (399U << 12U) | (1U << 24U); // 240x400 target
+        pkt.Registers[0x041U] = encodeF24(120.0F);
+        pkt.Registers[0x043U] = encodeF24(static_cast<float>(vpHeight) * 0.5F);
+        pkt.Registers[0x2BDU] = 1U; // output reg 0 enabled
+        pkt.Registers[0x050U] = 0x03020100U; // o0 = position.xyzw
+        pkt.Registers[0x080U] = textured ? 1U : 0U;
+        // 1 vertex attribute (v0 = float4 at physical kPhysicalBase + kVertexOffset)
+        pkt.Registers[0x200U] = (kPhysicalBase / 16U) << 1U;
+        pkt.Registers[0x201U] = 0x0000000FU; // 4 floats for attr 0
+        pkt.Registers[0x202U] = 0U;
+        pkt.Registers[0x203U] = kVertexOffset;
+        pkt.Registers[0x204U] = 0U;
+        pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U); // stride 16, 1 component
+        pkt.Registers[0x228U] = 3U; // 3 vertices
+        pkt.Registers[0x22AU] = 0U;
+        pkt.Registers[0x2B9U] = 0U;
+        pkt.Registers[0x2BAU] = 0U;
+        pkt.Registers[0x2BBU] = 0U;
+        return pkt;
+    };
+
+    // 1. Upper 3D perspective draw: must widen row 87 by 1/kWide and use placement 1.
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "3d draw");
+    // 2. Full-width 2D fade/wipe (NDC y in [-1, 1] -> presented [0, 400]): placement 1 stretch.
+    Require(filter.SubmitDrawPacket(makePacket(-1.0F, -1.0F, 1.0F, 1.0F, false, 400U, false)), "fade draw");
+    // 3. Left-corner HUD (presented [16, 100] -> NDC y in [0.5, 0.92]): placement 2, shift +1.
+    Require(filter.SubmitDrawPacket(makePacket(-0.8F, 0.5F, -0.5F, 0.92F, false, 400U, true)), "left hud");
+    // 4. Right-corner HUD (presented [300, 384] -> NDC y in [-0.92, -0.5]): placement 2, shift -1.
+    Require(filter.SubmitDrawPacket(makePacket(-0.8F, -0.92F, -0.5F, -0.5F, false, 400U, true)), "right hud");
+    // 5. Centered dialogue box (presented [60, 340] -> NDC y in [-0.7, 0.7]): placement 2, shift 0.
+    Require(filter.SubmitDrawPacket(makePacket(-0.8F, -0.7F, -0.2F, 0.7F, false, 400U, true)), "center box");
+    // 6. Lower-screen textured draw into shared 240x400 target (vpHeight = 320).
+    Require(filter.SubmitDrawPacket(makePacket(-1.0F, -1.0F, 1.0F, 1.0F, false, 320U, true)), "lower draw");
+
+    const auto& st = filter.Stats();
+    Require(st.UpperPerspectiveDraws == 1U, "expected 1 upper perspective draw");
+    Require(st.UpperOrthoStretchedDraws == 1U, "expected 1 stretched full-width ortho draw");
+    Require(st.UpperOrthoLeftDraws == 1U, "expected 1 left-corner HUD draw");
+    Require(st.UpperOrthoRightDraws == 1U, "expected 1 right-corner HUD draw");
+    Require(st.UpperOrthoCenteredDraws == 1U, "expected 1 centered ortho draw");
+    Require(st.LowerSharedTargetDraws == 1U, "expected 1 lower shared-target draw");
+
+    // Verify lower-screen content & empty streak tracking across transfers.
+    Sm3dlPicaDisplayTransfer lowerXfer{};
+    lowerXfer.InputAddress = kPhysicalBase + kLowerTransferInputOffset;
+    lowerXfer.OutputAddress = kPhysicalBase + kLowerFramebufferOffset;
+    lowerXfer.InputSize = kLowerTransferSize;
+    lowerXfer.OutputSize = kLowerTransferSize;
+    bool deferred = false;
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "non-empty lower transfer");
+    Require(filter.SawNonEmptyLowerTransfer() && filter.LowerScreenHasContent() &&
+                filter.EmptyLowerTransferStreak() == 0U,
+            "non-empty lower transfer must mark content present");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "empty lower transfer 1");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "empty lower transfer 2");
+    Require(!filter.LowerScreenHasContent() && filter.EmptyLowerTransferStreak() == 2U,
+            "consecutive empty lower transfers must increment empty streak");
+
+    // Inspect queued draw packets to confirm exact widescreen placement, shift, and row scaling!
+    const auto batch = queue.TakePendingBatch();
+    Require(batch.Draws.size() == 6U, "expected 6 queued draw packets");
+    Require(batch.Draws[0].State.Viewport.WidePlacement == 1U &&
+                std::fabs(batch.Draws[0].Packet.VertexShader.FloatUniforms[87][1] - (1.0F / kWide)) < 1e-4F,
+            "3D perspective draw must widen row FirstRow+1 by 1/kWide");
+    Require(batch.Draws[1].State.Viewport.WidePlacement == 1U, "full-width fade must use WidePlacement 1");
+    Require(batch.Draws[2].State.Viewport.WidePlacement == 2U &&
+                Near(batch.Draws[2].State.Viewport.WideCanvasShift, 1.0F, 1e-3F),
+            "left-corner HUD must anchor to +1.0");
+    Require(batch.Draws[3].State.Viewport.WidePlacement == 2U &&
+                Near(batch.Draws[3].State.Viewport.WideCanvasShift, -1.0F, 1e-3F),
+            "right-corner HUD must anchor to -1.0");
+    Require(batch.Draws[4].State.Viewport.WidePlacement == 2U &&
+                Near(batch.Draws[4].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
+            "centered dialogue box must anchor to 0.0");
+    Require(batch.Draws[5].State.Viewport.WidePlacement == 1U, "shared-target lower draw must scale proportionally");
+}
+
 } // namespace
 
 int main() {
@@ -3668,6 +3796,7 @@ int main() {
     TestUpperTransfersWithoutFills();
     TestLowerPassSpecialCases();
     TestTitleParallaxConfigAndModes();
+    TestCtrWidescreenFilter();
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;
 }

@@ -60,6 +60,25 @@ struct CtrTitleProfile {
     bool TopScreenUi = false;
     // Lower screen as picture-in-picture when single-screen mode is disabled.
     bool BottomScreenPictureInPicture = true;
+    // Widen the 5:3 (240x400) upper screen to 16:9 via CtrWidescreenFilter when
+    // SingleScreen is false (title keeps its own separate lower screen pass).
+    bool WidescreenUpperScreen = false;
+    // Present the toggled lower screen as a large centered overlay (~76% height)
+    // rather than a corner PiP, toggled with Minus (-) and quick-tab triggers.
+    bool BottomScreenCenteredOverlay = false;
+    // Start with the bottom-screen overlay open (e.g. for File Select), then
+    // auto-hide it once the title clears the lower screen entering gameplay.
+    bool BottomScreenAutoHideAfterBoot = false;
+    // Optional quick-open bottom-screen tab shortcuts (320x240 touch coordinates)
+    // triggered by ZL and ZR when BottomScreenCenteredOverlay is enabled.
+    struct OverlayTabShortcut {
+        uint16_t TouchX = 0U;
+        uint16_t TouchY = 0U;
+        const char* Label = nullptr;
+        [[nodiscard]] constexpr bool Enabled() const noexcept { return TouchX != 0U || TouchY != 0U; }
+    };
+    OverlayTabShortcut OverlayZlTab{};
+    OverlayTabShortcut OverlayZrTab{};
     // Sub-rectangle display transfers run on GPU (SM3DL draws its bottom screen
     // into the lower lines of the upper render target).
     bool SubRectDisplayTransfers = true;
