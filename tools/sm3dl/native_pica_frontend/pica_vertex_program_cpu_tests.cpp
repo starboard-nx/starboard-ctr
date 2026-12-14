@@ -2142,6 +2142,84 @@ void TestLoopUnrollingDeadBranchSlicingAndAffine() {
     }
 }
 
+void TestGeometryEmitAndSetEmit() {
+    gSection = "geometry emit and setemit";
+    constexpr uint32_t kOpEmit = 0x2AU;
+    constexpr uint32_t kOpSetEmit = 0x2BU;
+    const auto setEmit = [](uint32_t vtxId, bool primEmit, bool winding) -> uint32_t {
+        return (kOpSetEmit << 26U) | ((vtxId & 3U) << 24U) | (primEmit ? (1U << 23U) : 0U) |
+               (winding ? (1U << 22U) : 0U);
+    };
+    const auto emit = []() -> uint32_t { return kOpEmit << 26U; };
+
+    Shader gs;
+    const uint32_t all = gs.Desc("xyzw");
+    gs.Floats[0] = {1.0F, 0.0F, 0.0F, 1.0F};
+    gs.Floats[1] = {0.0F, 1.0F, 0.0F, 1.0F};
+    gs.Floats[2] = {-1.0F, 0.0F, 0.0F, 1.0F};
+    gs.Floats[3] = {0.0F, -1.0F, 0.0F, 1.0F};
+    gs.Inputs[0] = {0.25F, 0.5F, 0.75F, 1.0F};
+    gs.Code = {
+        F1(MOV, O(0), C(0), 0, all),
+        F1(MOV, O(1), V(0), 0, all),
+        setEmit(0U, false, false),
+        emit(),
+        F1(MOV, O(0), C(1), 0, all),
+        setEmit(1U, false, false),
+        emit(),
+        F1(MOV, O(0), C(2), 0, all),
+        setEmit(2U, true, false),
+        emit(),
+        F1(MOV, O(0), C(3), 0, all),
+        setEmit(0U, true, true),
+        emit(),
+        F2(END, 0, 0),
+    };
+
+    // Vertex-only evaluator must reject EMIT / SETEMIT cleanly.
+    Require(!gs.Run().Completed, "vertex evaluator must reject geometry emit ops");
+
+    struct CapturedEmit {
+        uint8_t VertexId;
+        bool PrimEmit;
+        bool Winding;
+        Vec4 Pos;
+        Vec4 Color;
+    };
+    std::vector<CapturedEmit> captured;
+    Sm3dlNativeGame::PicaGeometryEmitState emitState{};
+    PicaVertexProgramCpuInput inp;
+    inp.Program = gs.Code;
+    inp.Swizzles = gs.Descriptors;
+    inp.FloatUniforms = &gs.Floats;
+    inp.IntegerUniforms = &gs.Integers;
+    inp.BooleanUniforms = &gs.Booleans;
+    inp.EntryPoint = 0U;
+
+    const bool ok = Sm3dlNativeGame::EvaluatePicaGeometryProgramOnCpu(
+        inp, gs.Inputs, emitState,
+        [&](const std::array<Vec4, 16>& outputs, const Sm3dlNativeGame::PicaGeometryEmitState& st) {
+            captured.push_back({st.VertexId, st.PrimEmit, st.Winding, outputs[0], outputs[1]});
+        });
+    Require(ok && captured.size() == 4U, "geometry program did not emit 4 vertices");
+    Require(captured[0].VertexId == 0U && !captured[0].PrimEmit && !captured[0].Winding,
+            "emit 0 state mismatch");
+    RequireVector(captured[0].Pos, gs.Floats[0], "emit 0 pos");
+    RequireVector(captured[0].Color, gs.Inputs[0], "emit 0 color");
+    Require(captured[1].VertexId == 1U && !captured[1].PrimEmit && !captured[1].Winding,
+            "emit 1 state mismatch");
+    RequireVector(captured[1].Pos, gs.Floats[1], "emit 1 pos");
+    Require(captured[2].VertexId == 2U && captured[2].PrimEmit && !captured[2].Winding,
+            "emit 2 state mismatch");
+    RequireVector(captured[2].Pos, gs.Floats[2], "emit 2 pos");
+    Require(captured[3].VertexId == 0U && captured[3].PrimEmit && captured[3].Winding,
+            "emit 3 state mismatch");
+    RequireVector(captured[3].Pos, gs.Floats[3], "emit 3 pos");
+    // Emit state persists across invocations within a draw.
+    Require(emitState.VertexId == 0U && emitState.PrimEmit && emitState.Winding,
+            "emit state did not persist after invocation");
+}
+
 int main() {
     TestEncoders();
     TestBinaryArithmetic();
@@ -2163,6 +2241,7 @@ int main() {
     TestProgramIdentityCache();
     TestStaticFlatteningAndOutputSlice();
     TestLoopUnrollingDeadBranchSlicingAndAffine();
+    TestGeometryEmitAndSetEmit();
     std::cout << "sm3dl_pica_vertex_program_cpu_tests: ok\n";
     return 0;
 }

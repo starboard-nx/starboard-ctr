@@ -826,6 +826,328 @@ void TestGenericNw4cPeriodicTextureScroll() {
     }
 }
 
+void TestGeometryShaderLowering() {
+    // Generic PICA200 geometry shader CPU lowering tests covering Point mode
+    // (1-vertex -> 2-triangle quad expansion with winding flip), FixedPrimitive,
+    // VariablePrimitive, zero-emission degenerate fallback, and passthrough VS caching.
+    constexpr uint32_t kOpAdd = 0x00U;
+    constexpr uint32_t kOpMov = 0x13U;
+    constexpr uint32_t kOpEnd = 0x22U;
+    constexpr uint32_t kOpEmit = 0x2AU;
+    constexpr uint32_t kOpSetEmit = 0x2BU;
+    const auto f1 = [](uint32_t op, uint32_t dst, uint32_t src1, uint32_t src2, uint32_t desc) {
+        return (op << 26U) | ((dst & 0x1FU) << 21U) | ((src1 & 0x7FU) << 12U) |
+               ((src2 & 0x1FU) << 7U) | (desc & 0x7FU);
+    };
+    const auto setEmit = [](uint32_t vtxId, bool primEmit, bool winding) {
+        return (kOpSetEmit << 26U) | ((vtxId & 3U) << 24U) | (primEmit ? (1U << 23U) : 0U) |
+               (winding ? (1U << 22U) : 0U);
+    };
+    const auto swizAll = []() {
+        return 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+    };
+    const auto readVec4 = [](std::span<const uint8_t> bytes, size_t byteOffset) {
+        std::array<float, 4> v{};
+        std::memcpy(v.data(), bytes.data() + byteOffset, sizeof(v));
+        return v;
+    };
+    const auto vecNear = [](const std::array<float, 4>& a, const std::array<float, 4>& b) {
+        for (size_t i = 0U; i < 4U; ++i) {
+            if (std::abs(a[i] - b[i]) > 1e-5F) return false;
+        }
+        return true;
+    };
+
+    // 1. Point mode: VS copies v0 -> o0, v1 -> o1; GS expands 1 point into 2 triangles
+    //    (second triangle has inverted winding: emits v1, v0, v2).
+    {
+        Sm3dlNativeGame::Sm3dlPicaDrawSubmission sub;
+        sub.Id = 700U;
+        sub.Packet.Registers[0x04FU] = 2U;          // OutmapTotal = 2
+        sub.Packet.Registers[0x050U] = 0x03020100U; // o0 -> Position (0..3)
+        sub.Packet.Registers[0x051U] = 0x0B0A0908U; // o1 -> Color (8..11)
+        sub.Packet.Registers[0x229U] = 2U;          // UseGeometryShader = true
+        sub.Packet.Registers[0x251U] = 1U;          // VsOutputCount = 2
+        sub.Packet.Registers[0x252U] = 0U;          // Mode = Point
+        sub.Packet.Registers[0x289U] = 1U;          // GsInputAttrCount = 2
+        sub.Packet.Registers[0x28AU] = 0U;          // GsMainOffset = 0
+        sub.Packet.Registers[0x28BU] = 0x76543210U; // Identity permutation
+        sub.Packet.Registers[0x28CU] = 0xFEDCBA98U;
+        sub.Packet.Registers[0x28DU] = 0x3U;        // GsOutputMask = o0, o1
+        sub.Packet.Registers[0x2BDU] = 0x3U;        // VsOutputMask = o0, o1
+
+        sub.Packet.VertexShader.Swizzles[0] = swizAll();
+        sub.Packet.VertexShader.SwizzleWordCount = 1U;
+        sub.Packet.VertexShader.Program[0] = f1(kOpMov, 0U, 0U, 0U, 0U); // o0 = v0
+        sub.Packet.VertexShader.Program[1] = f1(kOpMov, 1U, 1U, 0U, 0U); // o1 = v1
+        sub.Packet.VertexShader.Program[2] = kOpEnd << 26U;
+        sub.Packet.VertexShader.ProgramWordCount = 3U;
+
+        auto& gs = sub.Packet.MutableGeometryShader();
+        gs.Swizzles[0] = swizAll();
+        gs.SwizzleWordCount = 1U;
+        gs.FloatUniforms[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+        gs.FloatUniforms[1] = {1.0F, 0.0F, 0.0F, 0.0F};
+        gs.FloatUniforms[2] = {0.0F, 1.0F, 0.0F, 0.0F};
+        gs.FloatUniforms[3] = {1.0F, 1.0F, 0.0F, 0.0F};
+        // o1 = v1 (color); emit 4 corners using c0..c3 + v0 into slots 0, 1, 2 (tri 0), 0 (tri 1 flipped).
+        gs.Program[0] = f1(kOpMov, 1U, 1U, 0U, 0U);
+        gs.Program[1] = f1(kOpAdd, 0U, 32U + 0U, 0U, 0U);
+        gs.Program[2] = setEmit(0U, false, false);
+        gs.Program[3] = kOpEmit << 26U;
+        gs.Program[4] = f1(kOpAdd, 0U, 32U + 1U, 0U, 0U);
+        gs.Program[5] = setEmit(1U, false, false);
+        gs.Program[6] = kOpEmit << 26U;
+        gs.Program[7] = f1(kOpAdd, 0U, 32U + 2U, 0U, 0U);
+        gs.Program[8] = setEmit(2U, true, false);
+        gs.Program[9] = kOpEmit << 26U;
+        gs.Program[10] = f1(kOpAdd, 0U, 32U + 3U, 0U, 0U);
+        gs.Program[11] = setEmit(0U, true, true);
+        gs.Program[12] = kOpEmit << 26U;
+        gs.Program[13] = kOpEnd << 26U;
+        gs.ProgramWordCount = 14U;
+
+        auto& st = sub.State;
+        st.Topology = Sm3dlNativeGame::Sm3dlPicaPrimitiveTopology::GeometryShader;
+        st.ShaderInterface.GeometryShaderEnabled = true;
+        st.ShaderInterface.OutputMask = 0x3U;
+        st.ShaderInterface.InputRegisterByAttribute[0] = 0U;
+        st.ShaderInterface.InputRegisterByAttribute[1] = 1U;
+        st.VertexInput.Indexed = false;
+        st.VertexInput.VertexCount = 1U;
+        st.VertexInput.AttributeCount = 2U;
+        st.VertexInput.Attributes[0] = {Sm3dlNativeGame::Sm3dlPicaVertexFormat::Float, 4U, false};
+        st.VertexInput.Attributes[1] = {Sm3dlNativeGame::Sm3dlPicaVertexFormat::Float, 4U, false};
+        st.VertexInput.Loaders[0].ByteStride = 32U;
+        st.VertexInput.Loaders[0].ComponentCount = 2U;
+        st.VertexInput.Loaders[0].Components[0] = 0U;
+        st.VertexInput.Loaders[0].Components[1] = 1U;
+
+        Sm3dlNativeGame::Sm3dlPicaResourceSnapshot vtx;
+        vtx.Kind = Sm3dlNativeGame::Sm3dlPicaResourceKind::VertexLoader;
+        vtx.Slot = 0U;
+        vtx.Bytes.resize(32U);
+        const std::array<float, 4> basePos{2.0F, 3.0F, 0.5F, 1.0F};
+        const std::array<float, 4> color{0.25F, 0.5F, 0.75F, 1.0F};
+        std::memcpy(vtx.Bytes.data(), basePos.data(), 16U);
+        std::memcpy(vtx.Bytes.data() + 16U, color.data(), 16U);
+        sub.Resources.push_back(vtx);
+
+        Sm3dlNativeGame::Sm3dlPicaVulkanShaderSourceCache cache;
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan gsPlan;
+        std::string err;
+        Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlan(sub, gsPlan, &err, &cache),
+                "Point-mode GS draw plan failed: " + err);
+        Require(gsPlan.State.Topology == Sm3dlNativeGame::Sm3dlPicaPrimitiveTopology::TriangleList &&
+                    !gsPlan.State.ShaderInterface.GeometryShaderEnabled && !gsPlan.Indexed &&
+                    gsPlan.VertexCount == 6U && !gsPlan.GeometryIdentityAvailable &&
+                    gsPlan.VertexBindings.size() == 2U && gsPlan.VertexBindings[0].ByteStride == 32U &&
+                    gsPlan.VertexBindings[0].Bytes.size() == 6U * 32U &&
+                    cache.VertexMisses == 1U && cache.VertexHits == 0U &&
+                    gsPlan.ResolvedVertexShaderSource().find("pica_input0.x") != std::string_view::npos &&
+                    gsPlan.ResolvedVertexShaderSource().find("pica_input1.x") != std::string_view::npos,
+                "Point-mode GS draw plan layout or passthrough VS mismatch");
+
+        const auto emitted = std::span<const uint8_t>(gsPlan.VertexBindings[0].Bytes);
+        // Triangle 0 (winding = false): slots 0, 1, 2 -> base+c0, base+c1, base+c2
+        Require(vecNear(readVec4(emitted, 0U * 32U), {2.0F, 3.0F, 0.5F, 1.0F}) &&
+                    vecNear(readVec4(emitted, 1U * 32U), {3.0F, 3.0F, 0.5F, 1.0F}) &&
+                    vecNear(readVec4(emitted, 2U * 32U), {2.0F, 4.0F, 0.5F, 1.0F}) &&
+                    vecNear(readVec4(emitted, 0U * 32U + 16U), color),
+                "Point-mode GS triangle 0 vertices mismatch");
+        // Triangle 1 (winding = true): slots 1, 0, 2 -> base+c1, base+c3, base+c2
+        Require(vecNear(readVec4(emitted, 3U * 32U), {3.0F, 3.0F, 0.5F, 1.0F}) &&
+                    vecNear(readVec4(emitted, 4U * 32U), {3.0F, 4.0F, 0.5F, 1.0F}) &&
+                    vecNear(readVec4(emitted, 5U * 32U), {2.0F, 4.0F, 0.5F, 1.0F}) &&
+                    vecNear(readVec4(emitted, 4U * 32U + 16U), color),
+                "Point-mode GS triangle 1 flipped winding mismatch");
+
+        // Second identical draw hits the passthrough VS cache.
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan gsPlan2;
+        Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlan(sub, gsPlan2, &err, &cache) &&
+                    cache.VertexHits == 1U && cache.VertexMisses == 1U &&
+                    gsPlan2.VertexShader.StateKey == gsPlan.VertexShader.StateKey,
+                "Point-mode GS passthrough VS did not hit shader cache");
+
+        // Preparation-only plan succeeds without resource snapshots and shares vertex layout.
+        auto prepSub = sub;
+        prepSub.Resources.clear();
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan prepPlan;
+        Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanPipelinePlan(prepSub, prepPlan, &err, &cache) &&
+                    prepPlan.VertexBindings.size() == 2U && prepPlan.VertexBindings[0].ByteStride == 32U &&
+                    prepPlan.VertexBindings[0].Bytes.empty() &&
+                    prepPlan.ResolvedVertexShaderSource() == gsPlan.ResolvedVertexShaderSource(),
+                "GS preparation-only plan failed or diverged");
+
+        // 2. Zero-emission GS falls back to one degenerate zero-w triangle.
+        auto emptySub = sub;
+        auto& emptyGs = emptySub.Packet.MutableGeometryShader();
+        emptyGs.Program[0] = kOpEnd << 26U;
+        emptyGs.ProgramWordCount = 1U;
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan emptyPlan;
+        Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlan(emptySub, emptyPlan, &err, &cache) &&
+                    emptyPlan.VertexCount == 3U && emptyPlan.VertexBindings[0].Bytes.size() == 3U * 32U &&
+                    std::all_of(emptyPlan.VertexBindings[0].Bytes.begin(),
+                                emptyPlan.VertexBindings[0].Bytes.end(),
+                                [](uint8_t b) { return b == 0U; }),
+                "Zero-emission GS did not produce a degenerate zero-w triangle");
+    }
+
+    // 3. FixedPrimitive mode: buffers 3 VS outputs into c[4..6] and emits 1 triangle.
+    {
+        Sm3dlNativeGame::Sm3dlPicaDrawSubmission sub;
+        sub.Id = 701U;
+        sub.Packet.Registers[0x04FU] = 1U;
+        sub.Packet.Registers[0x050U] = 0x03020100U;
+        sub.Packet.Registers[0x229U] = 2U;
+        sub.Packet.Registers[0x251U] = 0U; // VsOutputCount = 1
+        // Mode = 2 (FixedPrimitive), FixedVertexCount = 3 (bits 8..11 = 2), StartIndex = 4 (bits 16..23 = 4)
+        sub.Packet.Registers[0x252U] = 2U | (2U << 8U) | (4U << 16U);
+        sub.Packet.Registers[0x28AU] = 0U;
+        sub.Packet.Registers[0x28DU] = 1U;
+        sub.Packet.Registers[0x2BDU] = 1U;
+
+        sub.Packet.VertexShader.Swizzles[0] = swizAll();
+        sub.Packet.VertexShader.SwizzleWordCount = 1U;
+        sub.Packet.VertexShader.Program[0] = f1(kOpMov, 0U, 0U, 0U, 0U);
+        sub.Packet.VertexShader.Program[1] = kOpEnd << 26U;
+        sub.Packet.VertexShader.ProgramWordCount = 2U;
+
+        auto& gs = sub.Packet.MutableGeometryShader();
+        gs.Swizzles[0] = swizAll();
+        gs.SwizzleWordCount = 1U;
+        gs.Program[0] = f1(kOpMov, 0U, 32U + 4U, 0U, 0U);
+        gs.Program[1] = setEmit(0U, false, false);
+        gs.Program[2] = kOpEmit << 26U;
+        gs.Program[3] = f1(kOpMov, 0U, 32U + 5U, 0U, 0U);
+        gs.Program[4] = setEmit(1U, false, false);
+        gs.Program[5] = kOpEmit << 26U;
+        gs.Program[6] = f1(kOpMov, 0U, 32U + 6U, 0U, 0U);
+        gs.Program[7] = setEmit(2U, true, false);
+        gs.Program[8] = kOpEmit << 26U;
+        gs.Program[9] = kOpEnd << 26U;
+        gs.ProgramWordCount = 10U;
+
+        auto& st = sub.State;
+        st.Topology = Sm3dlNativeGame::Sm3dlPicaPrimitiveTopology::GeometryShader;
+        st.ShaderInterface.GeometryShaderEnabled = true;
+        st.ShaderInterface.OutputMask = 1U;
+        st.ShaderInterface.InputRegisterByAttribute[0] = 0U;
+        st.VertexInput.Indexed = false;
+        st.VertexInput.VertexCount = 3U;
+        st.VertexInput.AttributeCount = 1U;
+        st.VertexInput.Attributes[0] = {Sm3dlNativeGame::Sm3dlPicaVertexFormat::Float, 4U, false};
+        st.VertexInput.Loaders[0].ByteStride = 16U;
+        st.VertexInput.Loaders[0].ComponentCount = 1U;
+        st.VertexInput.Loaders[0].Components[0] = 0U;
+
+        const std::array<std::array<float, 4>, 3> verts{{
+            {-0.5F, -0.5F, 0.0F, 1.0F},
+            {0.5F, -0.5F, 0.0F, 1.0F},
+            {0.0F, 0.5F, 0.0F, 1.0F},
+        }};
+        Sm3dlNativeGame::Sm3dlPicaResourceSnapshot vtx;
+        vtx.Kind = Sm3dlNativeGame::Sm3dlPicaResourceKind::VertexLoader;
+        vtx.Slot = 0U;
+        vtx.Bytes.resize(sizeof(verts));
+        std::memcpy(vtx.Bytes.data(), verts.data(), sizeof(verts));
+        sub.Resources.push_back(vtx);
+
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan fixedPlan;
+        std::string err;
+        Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlan(sub, fixedPlan, &err),
+                "FixedPrimitive GS draw plan failed: " + err);
+        Require(fixedPlan.VertexCount == 3U && fixedPlan.VertexBindings[0].Bytes.size() == 48U,
+                "FixedPrimitive GS emitted wrong vertex count");
+        const auto emitted = std::span<const uint8_t>(fixedPlan.VertexBindings[0].Bytes);
+        Require(vecNear(readVec4(emitted, 0U), verts[0]) &&
+                    vecNear(readVec4(emitted, 16U), verts[1]) &&
+                    vecNear(readVec4(emitted, 32U), verts[2]),
+                "FixedPrimitive GS emitted wrong vertex values");
+    }
+
+    // 4. VariablePrimitive mode: index stream gives vertex count (2) then indices 0, 1;
+    //    c0 receives count, c1 receives main vertex 0, c2 receives extra vertex 1.
+    {
+        Sm3dlNativeGame::Sm3dlPicaDrawSubmission sub;
+        sub.Id = 702U;
+        sub.Packet.Indexed = true;
+        sub.Packet.Registers[0x04FU] = 1U;
+        sub.Packet.Registers[0x050U] = 0x03020100U;
+        sub.Packet.Registers[0x229U] = (1U << 31U) | 2U;
+        sub.Packet.Registers[0x251U] = 0U; // VsOutputCount = 1
+        sub.Packet.Registers[0x252U] = 1U; // Mode = VariablePrimitive
+        sub.Packet.Registers[0x254U] = 0U; // VariableMainVertexCount = 1
+        sub.Packet.Registers[0x28AU] = 0U;
+        sub.Packet.Registers[0x28DU] = 1U;
+        sub.Packet.Registers[0x2BDU] = 1U;
+
+        sub.Packet.VertexShader.Swizzles[0] = swizAll();
+        sub.Packet.VertexShader.SwizzleWordCount = 1U;
+        sub.Packet.VertexShader.Program[0] = f1(kOpMov, 0U, 0U, 0U, 0U);
+        sub.Packet.VertexShader.Program[1] = kOpEnd << 26U;
+        sub.Packet.VertexShader.ProgramWordCount = 2U;
+
+        auto& gs = sub.Packet.MutableGeometryShader();
+        gs.Swizzles[0] = swizAll();
+        gs.SwizzleWordCount = 1U;
+        // Emit (c0, c1, c2) -> (count, v0, v1)
+        gs.Program[0] = f1(kOpMov, 0U, 32U + 0U, 0U, 0U);
+        gs.Program[1] = setEmit(0U, false, false);
+        gs.Program[2] = kOpEmit << 26U;
+        gs.Program[3] = f1(kOpMov, 0U, 32U + 1U, 0U, 0U);
+        gs.Program[4] = setEmit(1U, false, false);
+        gs.Program[5] = kOpEmit << 26U;
+        gs.Program[6] = f1(kOpMov, 0U, 32U + 2U, 0U, 0U);
+        gs.Program[7] = setEmit(2U, true, false);
+        gs.Program[8] = kOpEmit << 26U;
+        gs.Program[9] = kOpEnd << 26U;
+        gs.ProgramWordCount = 10U;
+
+        auto& st = sub.State;
+        st.Topology = Sm3dlNativeGame::Sm3dlPicaPrimitiveTopology::GeometryShader;
+        st.ShaderInterface.GeometryShaderEnabled = true;
+        st.ShaderInterface.OutputMask = 1U;
+        st.ShaderInterface.InputRegisterByAttribute[0] = 0U;
+        st.VertexInput.Indexed = true;
+        st.VertexInput.IndicesAre16Bit = false;
+        st.VertexInput.VertexCount = 3U; // [count=2, idx=0, idx=1]
+        st.VertexInput.AttributeCount = 1U;
+        st.VertexInput.Attributes[0] = {Sm3dlNativeGame::Sm3dlPicaVertexFormat::Float, 4U, false};
+        st.VertexInput.Loaders[0].ByteStride = 16U;
+        st.VertexInput.Loaders[0].ComponentCount = 1U;
+        st.VertexInput.Loaders[0].Components[0] = 0U;
+
+        Sm3dlNativeGame::Sm3dlPicaResourceSnapshot idx;
+        idx.Kind = Sm3dlNativeGame::Sm3dlPicaResourceKind::IndexBuffer;
+        idx.Bytes = {2U, 0U, 1U};
+        sub.Resources.push_back(idx);
+
+        const std::array<std::array<float, 4>, 2> verts{{
+            {1.0F, 2.0F, 3.0F, 1.0F},
+            {4.0F, 5.0F, 6.0F, 1.0F},
+        }};
+        Sm3dlNativeGame::Sm3dlPicaResourceSnapshot vtx;
+        vtx.Kind = Sm3dlNativeGame::Sm3dlPicaResourceKind::VertexLoader;
+        vtx.Slot = 0U;
+        vtx.Bytes.resize(sizeof(verts));
+        std::memcpy(vtx.Bytes.data(), verts.data(), sizeof(verts));
+        sub.Resources.push_back(vtx);
+
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan varPlan;
+        std::string err;
+        Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlan(sub, varPlan, &err),
+                "VariablePrimitive GS draw plan failed: " + err);
+        Require(varPlan.VertexCount == 3U && varPlan.VertexBindings[0].Bytes.size() == 48U,
+                "VariablePrimitive GS emitted wrong vertex count");
+        const auto emitted = std::span<const uint8_t>(varPlan.VertexBindings[0].Bytes);
+        Require(vecNear(readVec4(emitted, 0U), {2.0F, 2.0F, 2.0F, 2.0F}) &&
+                    vecNear(readVec4(emitted, 16U), verts[0]) &&
+                    vecNear(readVec4(emitted, 32U), verts[1]),
+                "VariablePrimitive GS emitted wrong vertex values");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -834,6 +1156,7 @@ int main() {
     // pairs rule (repeated draws paired by order no longer blend), both read once on first use.
     setenv("SM3DL_FPS60_LEAD", "0", 1);
     setenv("SM3DL_INTERP_WEAK_PAIRS", "0", 1);
+    TestGeometryShaderLowering();
     TestPeriodicTextureInterpolationContract();
     TestPeriodicTextureTranslationSampling();
     TestGenericNw4cPeriodicTextureScroll();

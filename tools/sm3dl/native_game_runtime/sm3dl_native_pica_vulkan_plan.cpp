@@ -1,6 +1,7 @@
 #include "sm3dl_native_pica_vulkan_plan.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "sm3dl_cpu_phase_probe.h"
+#include "sm3dl_native_pica_geometry_shader.h"
 #include "sm3dl_native_pica_tev_expressions.h"
 #include "fast/sm3dl/pica_fragment_lighting.h"
 
@@ -787,9 +788,12 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             }
         }
     } failureGuard{plan};
-    if (submission.State.ShaderInterface.GeometryShaderEnabled) {
-        SetError(error, "native PICA Vulkan draw uses a geometry shader");
-        return false;
+    const bool geometryShaderEnabled =
+        submission.State.ShaderInterface.GeometryShaderEnabled;
+    Sm3dlPicaGeometryPipelineConfig gsConfig{};
+    if (geometryShaderEnabled) {
+        gsConfig = DecodeSm3dlPicaGeometryPipelineConfig(
+            submission.Packet.Registers);
     }
     const bool minimalPlan =
         shaderCache != nullptr && shaderCache->MinimalPlan;
@@ -848,6 +852,55 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         shaderCache != nullptr &&
         shaderCache->TevMode == Sm3dlPicaTevMode::Parametric;
     Sm3dlPicaVulkanCachedVertexStructuralState* vertexEntry = nullptr;
+    if (geometryShaderEnabled) {
+        vertexShaderKey = ComputeSm3dlPicaGeometryPassthroughVertexKey(gsConfig);
+        canonicalVertexProgramId = vertexShaderKey;
+        const auto cachedVertex =
+            shaderCache != nullptr
+                ? shaderCache->VertexSources.find(vertexShaderKey)
+                : decltype(shaderCache->VertexSources.find(vertexShaderKey)){};
+        if (shaderCache != nullptr &&
+            cachedVertex != shaderCache->VertexSources.end()) {
+            plan.VertexShader.StateKey = vertexShaderKey;
+            AssignSharedPtr(plan.SharedVertexShaderSource,
+                            cachedVertex->second.Source);
+            plan.VertexShader.SourceIdentity = cachedVertex->second.Identity;
+            const auto cachedTemporal =
+                shaderCache->VertexTemporalPrograms.find(vertexShaderKey);
+            if (cachedTemporal != shaderCache->VertexTemporalPrograms.end()) {
+                AssignSharedPtr(plan.VertexShader.TemporalProgram,
+                                cachedTemporal->second);
+            } else if (plan.VertexShader.TemporalProgram != nullptr) {
+                plan.VertexShader.TemporalProgram.reset();
+            }
+            plan.VertexShader.Uniforms = {};
+            plan.VertexShader.Uniforms.FlipViewport =
+                submission.State.Framebuffer.Flipped ? 1 : 0;
+            plan.VertexFloatUniformNonZeroPageMask = 0U;
+            ++shaderCache->VertexHits;
+        } else {
+            GenerateSm3dlPicaGeometryPassthroughVertexShader(
+                gsConfig, submission.State.Framebuffer.Flipped,
+                plan.VertexShader);
+            plan.VertexFloatUniformNonZeroPageMask = 0U;
+            if (shaderCache != nullptr) {
+                plan.SharedVertexShaderSource =
+                    std::make_shared<const std::string>(
+                        std::move(plan.VertexShader.Source));
+                shaderCache->VertexSources.emplace(
+                    plan.VertexShader.StateKey,
+                    Sm3dlPicaVulkanCachedShaderSource{
+                        plan.SharedVertexShaderSource,
+                        plan.VertexShader.SourceIdentity});
+                shaderCache->VertexTemporalPrograms.emplace(
+                    plan.VertexShader.StateKey,
+                    plan.VertexShader.TemporalProgram);
+                ++shaderCache->VertexMisses;
+            } else if (plan.SharedVertexShaderSource != nullptr) {
+                plan.SharedVertexShaderSource.reset();
+            }
+        }
+    } else {
     if (shaderCache != nullptr) {
         const auto& geomShader = packet.GeometryShaderView();
         const uint64_t vpMutId = packet.VertexShader.Program.MutationIdentity();
@@ -1072,6 +1125,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             }
         }
     }
+    } // !geometryShaderEnabled
 
     auto buildFragmentStructuralKey =
         [&](Sm3dlPicaVulkanFragmentStructuralStateKey& key,
@@ -1506,6 +1560,10 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         plan.Composition = submission.Packet.Composition;
         plan.State = submission.State;
     }
+    if (geometryShaderEnabled) {
+        plan.State.Topology = Sm3dlPicaPrimitiveTopology::TriangleList;
+        plan.State.ShaderInterface.GeometryShaderEnabled = false;
+    }
     const bool subLightDefault = submission.Packet.LightBinding.IsDefault();
     if (!subLightDefault) {
         if constexpr (ConsumeResources) {
@@ -1581,6 +1639,94 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             }
         }
     }
+    if (geometryShaderEnabled) {
+        plan.Indexed = false;
+        plan.IndicesAre16Bit = false;
+        plan.BaseVertex = 0;
+        plan.IndexPhysicalAddress = 0U;
+        plan.IndexContentVersion = 0U;
+        plan.IndexContentVersionAvailable = false;
+        if (plan.SharedIndexBytes != nullptr) {
+            plan.SharedIndexBytes.reset();
+        }
+        uint32_t compactOutCount = gsConfig.CompactGsOutputCount();
+        std::vector<uint8_t> emittedBytes;
+        uint32_t emittedVertexCount = 3U;
+        if constexpr (!PreparationOnly) {
+            std::span<const uint8_t> idxBytes;
+            if (submission.State.VertexInput.Indexed) {
+                if (indexResource == nullptr) {
+                    SetError(error, "native PICA geometry draw has no index snapshot");
+                    return false;
+                }
+                idxBytes = indexResource->ResolvedBytes();
+            }
+            std::array<Sm3dlPicaGeometryLoaderSlice, 12> loaderSlices{};
+            for (uint32_t loaderBits = activeLoaderMask; loaderBits != 0U;
+                 loaderBits &= loaderBits - 1U) {
+                const size_t loaderIndex =
+                    static_cast<size_t>(std::countr_zero(loaderBits));
+                auto* resource = loaderResources[loaderIndex];
+                if (resource == nullptr) {
+                    SetError(error, "native PICA geometry draw has no vertex snapshot");
+                    return false;
+                }
+                loaderSlices[loaderIndex] = {
+                    resource->ResolvedBytes(), resource->FirstElement};
+            }
+            if (!ExecuteSm3dlPicaGeometryPipelineOnCpu(
+                    submission.Packet, submission.State, gsConfig, idxBytes,
+                    loaderSlices, emittedBytes, emittedVertexCount,
+                    compactOutCount, error)) {
+                return false;
+            }
+        }
+        plan.VertexCount = emittedVertexCount;
+        auto& emittedBinding = plan.VertexBindings.emplace_back();
+        emittedBinding.Binding = 0U;
+        emittedBinding.ByteStride =
+            static_cast<uint16_t>(compactOutCount * 16U);
+        emittedBinding.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+        if constexpr (!PreparationOnly) {
+            emittedBinding.ContentVersion = 0U;
+            emittedBinding.ContentVersionAvailable = false;
+            emittedBinding.Bytes = std::move(emittedBytes);
+        }
+        auto& defaultBinding = plan.VertexBindings.emplace_back();
+        defaultBinding.Binding = 1U;
+        defaultBinding.ByteStride = 16U;
+        defaultBinding.InputRate = Sm3dlPicaVertexInputRate::PerInstance;
+        defaultBinding.ContentVersion = DefaultFixedBindingHash();
+        defaultBinding.ContentVersionAvailable = true;
+        if (shaderCache != nullptr) {
+            defaultBinding.SharedBytes = kDefaultFixedBindingShared;
+        } else {
+            defaultBinding.Bytes.assign(
+                kDefaultFixedBindingShared->begin(),
+                kDefaultFixedBindingShared->end());
+        }
+        plan.VertexAttributes.SetSizeUninitialized(16U);
+        for (uint8_t loc = 0U; loc < 16U; ++loc) {
+            if (loc < compactOutCount) {
+                plan.VertexAttributes[loc] = Sm3dlPicaVulkanVertexAttribute{
+                    loc, 0U, Sm3dlPicaVertexFormat::Float, 4U,
+                    static_cast<uint16_t>(loc * 16U)};
+            } else {
+                plan.VertexAttributes[loc] = Sm3dlPicaVulkanVertexAttribute{
+                    loc, 1U, Sm3dlPicaVertexFormat::Float, 4U, 0U};
+            }
+        }
+        // Emitted geometry buffers are dynamically produced on CPU per draw;
+        // mark them non-persistent so backends stream them without thrashing
+        // the static geometry slab cache.
+        plan.GeometryIdentity = 0U;
+        plan.GeometryContentVersion = 0U;
+        plan.GeometryIdentityAvailable = false;
+        if constexpr (PreparationOnly) {
+            failureGuard.Succeeded = true;
+            return true;
+        }
+    } else {
     if (plan.Indexed && !PreparationOnly) {
         auto* indices = indexResource;
         if (indices == nullptr) {
@@ -1815,6 +1961,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         return true;
     }
     FinalizeGeometryContract(plan, submission.State.Topology, l1, useNewCaches);
+    } // !geometryShaderEnabled
 
     for (uint32_t texBits = enabledTextureMask; texBits != 0U;
          texBits &= texBits - 1U) {

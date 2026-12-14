@@ -83,6 +83,12 @@ struct PicaVertexProgramCpuResult {
     bool Completed = false;
 };
 
+struct PicaGeometryEmitState {
+    uint8_t VertexId = 0;
+    bool PrimEmit = false;
+    bool Winding = false;
+};
+
 namespace PicaVertexProgramCpuDetail {
 
 using Vector = std::array<float, 4>;
@@ -223,6 +229,8 @@ enum class DecodedOp : uint8_t {
     Loop,
     Jmpc,
     Jmpu,
+    Emit,
+    SetEmit,
     Invalid,
 };
 
@@ -462,6 +470,18 @@ inline void DecodeProgramInto(std::span<const uint32_t> code, std::span<const ui
                 hasBranches = true;
                 hasDynamicBranches = true;
                 usedLoopIntMask |= static_cast<uint8_t>(1U << inst.UniformId);
+                break;
+            case 0x2A:
+                inst.Op = DecodedOp::Emit;
+                hasBranches = true;
+                hasDynamicBranches = true;
+                break;
+            case 0x2B:
+                inst.Op = DecodedOp::SetEmit;
+                inst.Dst = static_cast<uint8_t>((word >> 24U) & 3U);
+                inst.WriteMask = static_cast<uint8_t>((word >> 22U) & 3U);
+                hasBranches = true;
+                hasDynamicBranches = true;
                 break;
             case 0x2C:
                 inst.Op = DecodedOp::Jmpc;
@@ -2091,9 +2111,11 @@ struct FastContext {
         return RunStraightLineSlice(prog.Insts.data() + entryPoint, limit - entryPoint);
     }
 
-    template <bool SingleOutput>
+    template <bool SingleOutput, typename EmitFn = std::nullptr_t>
     [[nodiscard]] bool RunGeneralImpl(const DecodedProgram& prog, uint32_t entryPoint,
-                                      uint8_t targetOutReg) noexcept {
+                                      uint8_t targetOutReg,
+                                      PicaGeometryEmitState* emitState = nullptr,
+                                      EmitFn&& onEmit = nullptr) noexcept {
         RingStack<CallEntry, 4> calls;
         RingStack<IfEntry, 8> ifs;
         RingStack<LoopEntry, 4> loops;
@@ -2214,6 +2236,22 @@ struct FastContext {
             case DecodedOp::Jmpu:
                 if (BooleanUniforms[inst.UniformId] == (inst.WriteMask != 0U)) target = inst.Target;
                 break;
+            case DecodedOp::SetEmit:
+                if constexpr (!std::is_same_v<std::decay_t<EmitFn>, std::nullptr_t>) {
+                    emitState->VertexId = inst.Dst;
+                    emitState->Winding = (inst.WriteMask & 1U) != 0U;
+                    emitState->PrimEmit = (inst.WriteMask & 2U) != 0U;
+                    break;
+                } else {
+                    return false;
+                }
+            case DecodedOp::Emit:
+                if constexpr (!std::is_same_v<std::decay_t<EmitFn>, std::nullptr_t>) {
+                    onEmit(Outputs, *emitState);
+                    break;
+                } else {
+                    return false;
+                }
             default:
                 return false;
             }
@@ -2265,6 +2303,12 @@ struct FastContext {
     [[nodiscard]] bool RunGeneralForOutput(const DecodedProgram& prog, uint32_t entryPoint,
                                            uint8_t targetOutReg) noexcept {
         return RunGeneralImpl<true>(prog, entryPoint, targetOutReg);
+    }
+
+    template <typename EmitFn>
+    [[nodiscard]] bool RunGeometryGeneral(const DecodedProgram& prog, uint32_t entryPoint,
+                                          PicaGeometryEmitState& emitState, EmitFn&& onEmit) noexcept {
+        return RunGeneralImpl<false>(prog, entryPoint, 0U, &emitState, std::forward<EmitFn>(onEmit));
     }
 };
 
@@ -2874,6 +2918,29 @@ inline bool EvaluateWithTaintStraightLine(const PicaVertexProgramCpuInput& input
         (*input.FloatUniformReads)[1] |= ctx.Read1;
     }
     return result;
+}
+
+// Executes a PICA200 geometry program on the CPU, invoking `onEmit(outputs, emitState)`
+// on each EMIT instruction. `emitState` persists across invocations within a draw.
+template <typename EmitFn>
+[[nodiscard]] inline bool EvaluatePicaGeometryProgramOnCpu(
+    const PicaVertexProgramCpuInput& input,
+    const std::array<std::array<float, 4>, 16>& inputs,
+    PicaGeometryEmitState& emitState,
+    EmitFn&& onEmit) {
+    if (input.FloatUniforms == nullptr || input.IntegerUniforms == nullptr ||
+        input.BooleanUniforms == nullptr || input.Program.empty()) {
+        return false;
+    }
+    const auto& prog = PicaVertexProgramCpuDetail::GetDecodedProgram(
+        input.Program, input.Swizzles, input.ProgramIdentity, input.SwizzleIdentity);
+    std::array<std::array<float, 4>, 16> outputs{};
+    const uint16_t tempMask =
+        PicaVertexProgramCpuDetail::FastContext<false>::TempMaskFromCount(prog.TempInitCount);
+    PicaVertexProgramCpuDetail::FastContext<false> ctx(
+        inputs, *input.FloatUniforms, *input.IntegerUniforms, *input.BooleanUniforms,
+        outputs, tempMask);
+    return ctx.RunGeometryGeneral(prog, input.EntryPoint, emitState, std::forward<EmitFn>(onEmit));
 }
 
 // Draw-scoped single-output evaluator: resolves DecodedProgram, FlatVariant
