@@ -278,6 +278,70 @@ int main() {
         StarboardCtr::SetTitleHooks(savedHooks);
     }
 
+    // Left/Right stepping on multi-value rows clamps at bounds, repeats when held,
+    // and ignores single-value action rows (such as Update game).
+    {
+        std::vector<Row> rows;
+        rows.push_back(Row{"audio_volume", "Volume", "audio_volume", Applies::Now,
+                           {{"off", std::string("0"), 0},
+                            {"50%", std::string("50"), 0},
+                            {"100%", std::nullopt, 0}},
+                           2, 2});
+        rows.push_back(Row{"check_updates", "Update game", "", Applies::Now,
+                           {{"update", std::nullopt, 0}}, 0, 0});
+        Menu lr(std::move(rows));
+        Buttons open;
+        open.Key = true;
+        Step(lr, open);
+        Step(lr, none);
+
+        Buttons left;
+        left.Left = true;
+        Buttons right;
+        right.Right = true;
+        std::optional<Change> ch;
+
+        // Right at max bound is a no-op (clamps, does not wrap to off).
+        Step(lr, right, &ch);
+        Require(!ch.has_value() && lr.Rows()[0].Current == 2, "Right clamps at max value");
+        Step(lr, none);
+
+        // Left steps down one value at a time and clamps at 0.
+        Step(lr, left, &ch);
+        Require(ch.has_value() && ch->Value == 1 && lr.Rows()[0].Current == 1, "Left steps down from 100% to 50%");
+        Step(lr, none);
+        Step(lr, left, &ch);
+        Require(ch.has_value() && ch->Value == 0 && lr.Rows()[0].Current == 0, "Left steps down from 50% to off");
+        Step(lr, none);
+        Step(lr, left, &ch);
+        Require(!ch.has_value() && lr.Rows()[0].Current == 0, "Left clamps at min value");
+        Step(lr, none);
+
+        // Holding Right auto-repeats back up to max.
+        int changes = 0;
+        for (int i = 0; i < 20; ++i) {
+            Step(lr, right, &ch);
+            if (ch.has_value()) ++changes;
+        }
+        Require(changes == 2 && lr.Rows()[0].Current == 2, "Holding Right repeats up to max and stops");
+        Step(lr, none);
+
+        // Single-value action row ignores Left/Right, still fires on A.
+        Step(lr, down);
+        Step(lr, none);
+        Require(lr.Selected() == 1U, "moved to single-value action row");
+        Step(lr, left, &ch);
+        Require(!ch.has_value(), "Left ignored on single-value action row");
+        Step(lr, none);
+        Step(lr, right, &ch);
+        Require(!ch.has_value(), "Right ignored on single-value action row");
+        Step(lr, none);
+        Buttons pressA;
+        pressA.A = true;
+        Step(lr, pressA, &ch);
+        Require(ch.has_value() && ch->RowIndex == 1U, "A still activates single-value action row");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -55,6 +55,8 @@ struct Buttons {
     bool R3 = false;
     bool Up = false;
     bool Down = false;
+    bool Left = false;
+    bool Right = false;
     bool A = false;
     bool B = false;
     bool Key = false; // desktop key that opens and closes at once
@@ -99,9 +101,13 @@ class Menu {
                 mMoveDirection = buttons.Up == buttons.Down ? 0 : (buttons.Up ? -1 : 1);
                 mMoveSeconds = 0.0;
                 mMoveRepeats = 0;
+                mAdjustDirection = buttons.Left == buttons.Right ? 0 : (buttons.Left ? -1 : 1);
+                mAdjustSeconds = 0.0;
+                mAdjustRepeats = 0;
             } else {
                 mReleaseWait = buttons.A || buttons.B || (buttons.L3 && buttons.R3);
                 mMoveDirection = 0;
+                mAdjustDirection = 0;
             }
             mPrevious = buttons;
             return change;
@@ -129,10 +135,38 @@ class Menu {
                 }
             }
             mMoveDirection = direction;
+            const int adjustDir = buttons.Left == buttons.Right ? 0 : (buttons.Left ? -1 : 1);
+            bool adjust = false;
+            if (direction != 0 || adjustDir == 0 || adjustDir != mAdjustDirection) {
+                mAdjustSeconds = 0.0;
+                mAdjustRepeats = 0;
+                adjust = direction == 0 && adjustDir != 0;
+            } else {
+                mAdjustSeconds += seconds;
+                const double due = kRepeatDelay + kRepeatPeriod * mAdjustRepeats;
+                if (mAdjustSeconds >= due - 1.0e-6) {
+                    ++mAdjustRepeats;
+                    adjust = true;
+                }
+            }
+            mAdjustDirection = direction == 0 ? adjustDir : 0;
             if (move) {
                 mSelected = Step(mSelected, direction);
             } else if (direction != 0) {
-                // A direction is held: A and B wait.
+                // A direction is held: Left/Right, A and B wait.
+            } else if (adjust) {
+                Row& row = mRows[mSelected];
+                if (row.Values.size() > 1U) {
+                    const int maxIndex = static_cast<int>(row.Values.size()) - 1;
+                    const int next = row.Current + adjustDir < 0
+                                         ? 0
+                                         : (row.Current + adjustDir > maxIndex ? maxIndex : row.Current + adjustDir);
+                    if (next != row.Current) {
+                        row.Current = next;
+                        mTouched |= RowBits(row);
+                        change = Change{mSelected, row.Current};
+                    }
+                }
             } else if (buttons.A && !mPrevious.A) {
                 Row& row = mRows[mSelected];
                 if (!row.Values.empty()) {
@@ -146,6 +180,7 @@ class Menu {
             }
         } else {
             mMoveDirection = 0;
+            mAdjustDirection = 0;
         }
         mPrevious = buttons;
         return change;
@@ -238,6 +273,9 @@ class Menu {
     int mMoveDirection = 0;
     double mMoveSeconds = 0.0;
     int mMoveRepeats = 0;
+    int mAdjustDirection = 0;
+    double mAdjustSeconds = 0.0;
+    int mAdjustRepeats = 0;
 };
 
 } // namespace Sm3dlNativeGame::SettingsMenu

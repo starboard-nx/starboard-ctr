@@ -268,26 +268,36 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       menuButtons.R3 = held(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
       menuButtons.Up = held(SDL_CONTROLLER_BUTTON_DPAD_UP);
       menuButtons.Down = held(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+      menuButtons.Left = held(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+      menuButtons.Right = held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
       menuButtons.A = held(SDL_CONTROLLER_BUTTON_A);
       menuButtons.B = held(SDL_CONTROLLER_BUTTON_B);
-      // The left stick moves the selection too (the owner's report of
-      // 2026-12-01): past half of its travel, released under 30%.
-      static int stickDirection = 0;
-      const int axis = rawLeftY;
+      // The left stick moves the selection (Y) and steps multi-value rows (X):
+      // past half of its travel, released under 30%.
+      static int stickDirectionY = 0;
+      static int stickDirectionX = 0;
       const int engage = 32767 / 2;
       const int release = 32767 * 3 / 10;
-      if (axis <= -engage) stickDirection = -1;
-      else if (axis >= engage) stickDirection = 1;
-      else if (std::abs(axis) < release) stickDirection = 0;
-      else if ((stickDirection < 0) != (axis < 0)) stickDirection = 0;
-      menuButtons.Up = menuButtons.Up || stickDirection < 0;
-      menuButtons.Down = menuButtons.Down || stickDirection > 0;
+      const auto updateAxis = [engage, release](int axis, int& dir) noexcept {
+        if (axis <= -engage) dir = -1;
+        else if (axis >= engage) dir = 1;
+        else if (std::abs(axis) < release) dir = 0;
+        else if ((dir < 0) != (axis < 0)) dir = 0;
+      };
+      updateAxis(rawLeftY, stickDirectionY);
+      updateAxis(rawLeftX, stickDirectionX);
+      menuButtons.Up = menuButtons.Up || stickDirectionY < 0;
+      menuButtons.Down = menuButtons.Down || stickDirectionY > 0;
+      menuButtons.Left = menuButtons.Left || stickDirectionX < 0;
+      menuButtons.Right = menuButtons.Right || stickDirectionX > 0;
     }
 #if !defined(__SWITCH__)
     menuButtons.Key = window.IsKeyDown(Ship::KbScancode::LUS_KB_F3);
     if (Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput()) {
       menuButtons.Up = menuButtons.Up || window.IsKeyDown(Ship::KbScancode::LUS_KB_ARROWKEY_UP);
       menuButtons.Down = menuButtons.Down || window.IsKeyDown(Ship::KbScancode::LUS_KB_ARROWKEY_DOWN);
+      menuButtons.Left = menuButtons.Left || window.IsKeyDown(Ship::KbScancode::LUS_KB_ARROWKEY_LEFT);
+      menuButtons.Right = menuButtons.Right || window.IsKeyDown(Ship::KbScancode::LUS_KB_ARROWKEY_RIGHT);
       menuButtons.A = menuButtons.A || window.IsKeyDown(Ship::KbScancode::LUS_KB_ENTER);
       menuButtons.B = menuButtons.B || window.IsKeyDown(Ship::KbScancode::LUS_KB_BACKSPACE);
     }
