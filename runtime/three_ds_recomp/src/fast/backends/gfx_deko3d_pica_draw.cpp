@@ -1393,16 +1393,29 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const bool overlay = transfer.PresentationMode == GfxNativePicaPresentationMode::AlphaOverlay;
     const bool pip = transfer.PresentationMode == GfxNativePicaPresentationMode::PictureInPicture;
     const bool centeredOverlay = transfer.PresentationMode == GfxNativePicaPresentationMode::CenteredOverlay;
+    const bool hasCrop =
+        transfer.ScanoutCropWidth > 0U && transfer.ScanoutCropHeight > 0U &&
+        static_cast<uint32_t>(transfer.ScanoutCropX) + transfer.ScanoutCropWidth <= plan.OutputWidth &&
+        static_cast<uint32_t>(transfer.ScanoutCropY) + transfer.ScanoutCropHeight <= plan.OutputHeight;
+    const uint32_t scanoutWidth = hasCrop ? transfer.ScanoutCropWidth : plan.OutputWidth;
+    const uint32_t scanoutHeight = hasCrop ? transfer.ScanoutCropHeight : plan.OutputHeight;
+    const uint32_t scanoutAllocHeight =
+        hasCrop && plan.OutputHeight != 0U
+            ? std::max<uint32_t>(
+                  1U, static_cast<uint32_t>(std::llround(
+                          static_cast<double>(display.AllocHeight) * static_cast<double>(scanoutHeight) /
+                          static_cast<double>(plan.OutputHeight))))
+            : display.AllocHeight;
     PicaScanoutPlacement placement =
-        PlanPicaScanout(plan.OutputWidth, plan.OutputHeight, display.AllocHeight, allocScale, windowWidth, windowHeight);
+        PlanPicaScanout(scanoutWidth, scanoutHeight, scanoutAllocHeight, allocScale, windowWidth, windowHeight);
     if (pip || centeredOverlay) {
         const auto overlayRect = centeredOverlay
             ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
-                  windowWidth, windowHeight, static_cast<float>(plan.OutputHeight),
-                  static_cast<float>(plan.OutputWidth))
+                  windowWidth, windowHeight, static_cast<float>(scanoutHeight),
+                  static_cast<float>(scanoutWidth))
             : ::Sm3dl::Renderer::PlaceUiPictureInPicture(
-                  windowWidth, windowHeight, static_cast<float>(plan.OutputHeight),
-                  static_cast<float>(plan.OutputWidth));
+                  windowWidth, windowHeight, static_cast<float>(scanoutHeight),
+                  static_cast<float>(scanoutWidth));
         if (overlayRect.Valid()) {
             placement.Viewport = {static_cast<int32_t>(std::lround(overlayRect.X)),
                                   static_cast<int32_t>(std::lround(overlayRect.Y)),
@@ -1453,7 +1466,9 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
         return;
     }
     const PicaScanoutUvParams uvParams = PlanPicaScanoutUv(
-        plan.Flip, display.ContentWidth, display.ContentHeight, display.AllocWidth, display.AllocHeight);
+        plan.Flip, display.ContentWidth, display.ContentHeight, display.AllocWidth, display.AllocHeight,
+        plan.OutputWidth, plan.OutputHeight, transfer.ScanoutCropX, transfer.ScanoutCropY,
+        transfer.ScanoutCropWidth, transfer.ScanoutCropHeight);
     std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
     const DkShader* shaders[] = {mScanoutVertex, mScanoutFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);

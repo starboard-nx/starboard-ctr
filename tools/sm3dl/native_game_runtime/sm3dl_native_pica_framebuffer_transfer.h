@@ -11,10 +11,90 @@
 
 #include "sm3dl_native_pica_submission.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 
 namespace Sm3dlNativeGame {
+
+// Visible LCD sub-rectangle (in post-scaling display transfer output pixels,
+// portrait layout) for a GSP framebuffer located inside a padded display
+// transfer output. All zeros mean the transfer already matches the screen and
+// needs no scanout crop.
+struct Sm3dlFramebufferScanoutCrop {
+    uint16_t X = 0;
+    uint16_t Y = 0;
+    uint16_t Width = 0;
+    uint16_t Height = 0;
+
+    [[nodiscard]] constexpr bool Active() const noexcept {
+        return Width != 0U && Height != 0U;
+    }
+
+    constexpr bool operator==(const Sm3dlFramebufferScanoutCrop&) const noexcept = default;
+};
+
+// Computes the LCD crop rectangle when a display transfer writes a padded
+// buffer (for example 256x416 or 256x320) or when the GSP framebuffer begins
+// at a non-zero column offset inside the transfer's output.
+[[nodiscard]] constexpr Sm3dlFramebufferScanoutCrop ComputeSm3dlFramebufferScanoutCrop(
+    const Sm3dlPicaDisplayTransfer& transfer, uint32_t framebufferAddress,
+    uint16_t lcdPortraitWidth, uint16_t lcdPortraitHeight) noexcept {
+    if (transfer.TextureCopyBytes != 0U || lcdPortraitWidth == 0U || lcdPortraitHeight == 0U) {
+        return {};
+    }
+    uint32_t outWidth = transfer.OutputSize & 0xFFFFU;
+    uint32_t outHeight = transfer.OutputSize >> 16U;
+    const uint32_t scaling = (transfer.Flags >> 24U) & 3U;
+    if (scaling != 0U) outWidth /= 2U;
+    if (scaling == 2U) outHeight /= 2U;
+    constexpr std::array<uint32_t, 8> kPixelBytes{4U, 3U, 2U, 2U, 2U, 0U, 0U, 0U};
+    const uint32_t pixelBytes = kPixelBytes[(transfer.Flags >> 12U) & 7U];
+    if (outWidth == 0U || outHeight == 0U || pixelBytes == 0U ||
+        framebufferAddress < transfer.OutputAddress) {
+        return {};
+    }
+    const uint64_t byteOffset = static_cast<uint64_t>(framebufferAddress - transfer.OutputAddress);
+    const uint64_t colStride = static_cast<uint64_t>(outWidth) * pixelBytes;
+    if (byteOffset >= colStride * outHeight) {
+        return {};
+    }
+    const uint64_t startCol = byteOffset / colStride;
+    const uint64_t remBytes = byteOffset % colStride;
+    if ((remBytes % pixelBytes) != 0U) {
+        return {};
+    }
+    const uint64_t startPixel = remBytes / pixelBytes;
+    if (startPixel >= outWidth || startCol >= outHeight) {
+        return {};
+    }
+    const uint32_t remainingWidth = outWidth - static_cast<uint32_t>(startPixel);
+    const uint32_t remainingHeight = outHeight - static_cast<uint32_t>(startCol);
+    // Preserve 800-column double-horizontal (wide) mode on the top LCD.
+    const uint32_t effectiveLcdHeight =
+        remainingHeight >= static_cast<uint32_t>(lcdPortraitHeight) * 2U
+            ? static_cast<uint32_t>(lcdPortraitHeight) * 2U
+            : static_cast<uint32_t>(lcdPortraitHeight);
+    const uint32_t cropWidth = std::min<uint32_t>(remainingWidth, lcdPortraitWidth);
+    const uint32_t cropHeight = std::min<uint32_t>(remainingHeight, effectiveLcdHeight);
+    if (startPixel == 0U && startCol == 0U && cropWidth == outWidth && cropHeight == outHeight) {
+        return {};
+    }
+    return {static_cast<uint16_t>(startPixel), static_cast<uint16_t>(startCol),
+            static_cast<uint16_t>(cropWidth), static_cast<uint16_t>(cropHeight)};
+}
+
+inline void ApplySm3dlFramebufferScanoutCrop(Sm3dlPicaDisplayTransferSubmission& submission,
+                                            uint32_t framebufferAddress,
+                                            uint16_t lcdPortraitWidth,
+                                            uint16_t lcdPortraitHeight) noexcept {
+    const auto crop = ComputeSm3dlFramebufferScanoutCrop(
+        submission.Transfer, framebufferAddress, lcdPortraitWidth, lcdPortraitHeight);
+    submission.ScanoutCropX = crop.X;
+    submission.ScanoutCropY = crop.Y;
+    submission.ScanoutCropWidth = crop.Width;
+    submission.ScanoutCropHeight = crop.Height;
+}
 
 // Bytes a display transfer writes: the output extent (halved by the 2:1
 // scaling modes, flags bits 24-25) times the output format's pixel size

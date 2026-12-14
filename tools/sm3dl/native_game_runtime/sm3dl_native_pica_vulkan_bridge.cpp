@@ -1019,6 +1019,10 @@ bool SubmitSm3dlPicaVulkanDisplayTransfer(
     view.InputPhysicalAddress = submission.InputPhysicalAddress;
     view.OutputPhysicalAddress = submission.OutputPhysicalAddress;
     view.InputLineOffset = submission.InputLineOffset;
+    view.ScanoutCropX = submission.ScanoutCropX;
+    view.ScanoutCropY = submission.ScanoutCropY;
+    view.ScanoutCropWidth = submission.ScanoutCropWidth;
+    view.ScanoutCropHeight = submission.ScanoutCropHeight;
     view.InputWidth = static_cast<uint16_t>(transfer.InputSize & 0xFFFFU);
     view.InputHeight = static_cast<uint16_t>(transfer.InputSize >> 16U);
     const uint16_t declaredOutputWidth =

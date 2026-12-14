@@ -673,29 +673,80 @@ struct PicaScanoutUvParams {
     float Reserved = 0.0F;
     float ScaleU = 1.0F;
     float ScaleV = 1.0F;
+    float OffsetU = 0.0F;
+    float OffsetV = 0.0F;
+    float MinU = 0.0F;
+    float MinV = 0.0F;
     float MaxU = 1.0F;
     float MaxV = 1.0F;
     float Pad0 = 0.0F;
     float Pad1 = 0.0F;
 };
-static_assert(sizeof(PicaScanoutUvParams) == 32);
+static_assert(sizeof(PicaScanoutUvParams) == 48);
 
 // Uniform payload for tools/sm3dl/deko3d_scanout/scanout_fsh.glsl: scales [0,1]
-// into the rendered sub-rectangle and clamps at the center of texel
-// (ContentWidth - 1, ContentHeight - 1) so bilinear filtering never samples
-// stale texels past ContentWidth/ContentHeight when Content < Alloc.
+// into the rendered sub-rectangle (and optional LCD crop inside a padded
+// display transfer) and clamps at the centers of the outer valid texels so
+// bilinear filtering never samples padding or stale texels outside Content.
 [[nodiscard]] constexpr PicaScanoutUvParams PlanPicaScanoutUv(
     bool flip, uint32_t contentWidth, uint32_t contentHeight,
-    uint32_t allocWidth, uint32_t allocHeight) noexcept {
+    uint32_t allocWidth, uint32_t allocHeight,
+    uint32_t outputWidth = 0U, uint32_t outputHeight = 0U,
+    uint32_t cropX = 0U, uint32_t cropY = 0U,
+    uint32_t cropWidth = 0U, uint32_t cropHeight = 0U) noexcept {
     PicaScanoutUvParams out;
     out.Flip = flip ? 1.0F : 0.0F;
     if (allocWidth != 0U && allocHeight != 0U) {
         const uint32_t cw = std::clamp<uint32_t>(contentWidth, 1U, allocWidth);
         const uint32_t ch = std::clamp<uint32_t>(contentHeight, 1U, allocHeight);
-        out.ScaleU = static_cast<float>(cw) / static_cast<float>(allocWidth);
-        out.ScaleV = static_cast<float>(ch) / static_cast<float>(allocHeight);
-        out.MaxU = (static_cast<float>(cw) - 0.5F) / static_cast<float>(allocWidth);
-        out.MaxV = (static_cast<float>(ch) - 0.5F) / static_cast<float>(allocHeight);
+        const float allocW = static_cast<float>(allocWidth);
+        const float allocH = static_cast<float>(allocHeight);
+        const float contentW = static_cast<float>(cw);
+        const float contentH = static_cast<float>(ch);
+        const bool hasCrop = outputWidth != 0U && outputHeight != 0U &&
+                             cropWidth != 0U && cropHeight != 0U &&
+                             cropX + cropWidth <= outputWidth &&
+                             cropY + cropHeight <= outputHeight &&
+                             (cropX != 0U || cropY != 0U ||
+                              cropWidth != outputWidth || cropHeight != outputHeight);
+        if (hasCrop) {
+            const uint32_t vFirst = flip ? (outputHeight - cropY - cropHeight) : cropY;
+            const float startTexelU =
+                (static_cast<float>(cropX) / static_cast<float>(outputWidth)) * contentW;
+            const float endTexelU =
+                (static_cast<float>(cropX + cropWidth) / static_cast<float>(outputWidth)) * contentW;
+            const float startTexelV =
+                (static_cast<float>(vFirst) / static_cast<float>(outputHeight)) * contentH;
+            const float endTexelV =
+                (static_cast<float>(vFirst + cropHeight) / static_cast<float>(outputHeight)) * contentH;
+            out.OffsetU = startTexelU / allocW;
+            out.OffsetV = startTexelV / allocH;
+            out.ScaleU = (endTexelU - startTexelU) / allocW;
+            out.ScaleV = (endTexelV - startTexelV) / allocH;
+            out.MinU = (startTexelU + 0.5F) / allocW;
+            out.MinV = (startTexelV + 0.5F) / allocH;
+            out.MaxU = (endTexelU - 0.5F) / allocW;
+            out.MaxV = (endTexelV - 0.5F) / allocH;
+        } else {
+            out.OffsetU = 0.0F;
+            out.OffsetV = 0.0F;
+            out.ScaleU = contentW / allocW;
+            out.ScaleV = contentH / allocH;
+            out.MinU = 0.5F / allocW;
+            out.MinV = 0.5F / allocH;
+            out.MaxU = (contentW - 0.5F) / allocW;
+            out.MaxV = (contentH - 0.5F) / allocH;
+        }
+        if (out.MinU > out.MaxU) {
+            const float midU = out.OffsetU + 0.5F * out.ScaleU;
+            out.MinU = midU;
+            out.MaxU = midU;
+        }
+        if (out.MinV > out.MaxV) {
+            const float midV = out.OffsetV + 0.5F * out.ScaleV;
+            out.MinV = midV;
+            out.MaxV = midV;
+        }
     }
     return out;
 }

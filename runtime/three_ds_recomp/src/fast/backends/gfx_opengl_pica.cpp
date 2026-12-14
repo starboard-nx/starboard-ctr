@@ -1664,7 +1664,13 @@ struct GfxRenderingAPIOGL::NativePicaState {
     // Part of the scanout image the plain scanout samples (dynamic
     // resolution: its content sub-rectangle); last value uploaded.
     GLint ScanoutUvScaleLocation = -1;
+    GLint ScanoutUvOffsetLocation = -1;
+    GLint ScanoutUvMinLocation = -1;
+    GLint ScanoutUvMaxLocation = -1;
     std::array<float, 2> ScanoutUvScale{1.0F, 1.0F};
+    std::array<float, 2> ScanoutUvOffset{0.0F, 0.0F};
+    std::array<float, 2> ScanoutUvMin{0.0F, 0.0F};
+    std::array<float, 2> ScanoutUvMax{1.0F, 1.0F};
     uint16_t EnabledAttributeMask = 0U;
     std::array<uint8_t, 16> AttributeDivisors{};
     std::array<PicaGlAttributeState, 16> AttributeStates{};
@@ -2075,22 +2081,80 @@ void DrawPicaGlEasu(PicaGlPostProgram& program, GLuint source,
     DrawPicaGlPostTriangle(source);
 }
 
-// The plain scanout program is bound: sample the content sub-rectangle of a
-// width x height image.
+// The plain scanout program is bound: sample the content sub-rectangle (and
+// optional LCD crop inside a padded transfer) of a width x height image.
 void SetPicaGlScanoutContent(GfxRenderingAPIOGL::NativePicaState& state,
-                             uint32_t contentWidth, uint32_t contentHeight,
-                             uint32_t width, uint32_t height) {
-    const std::array<float, 2> scale{
-        width != 0U && contentWidth != 0U
-            ? static_cast<float>(contentWidth) / static_cast<float>(width)
-            : 1.0F,
-        height != 0U && contentHeight != 0U
-            ? static_cast<float>(contentHeight) / static_cast<float>(height)
-            : 1.0F,
-    };
+                             bool flip, uint32_t contentWidth,
+                             uint32_t contentHeight, uint32_t width,
+                             uint32_t height, uint32_t outputWidth = 0U,
+                             uint32_t outputHeight = 0U, uint32_t cropX = 0U,
+                             uint32_t cropY = 0U, uint32_t cropWidth = 0U,
+                             uint32_t cropHeight = 0U) {
+    const uint32_t cw =
+        width != 0U && contentWidth != 0U ? std::min(contentWidth, width) : width;
+    const uint32_t ch =
+        height != 0U && contentHeight != 0U ? std::min(contentHeight, height) : height;
+    std::array<float, 2> scale{1.0F, 1.0F};
+    std::array<float, 2> offset{0.0F, 0.0F};
+    std::array<float, 2> minUv{0.0F, 0.0F};
+    std::array<float, 2> maxUv{1.0F, 1.0F};
+    if (width != 0U && height != 0U) {
+        const float allocW = static_cast<float>(width);
+        const float allocH = static_cast<float>(height);
+        const float contentW = static_cast<float>(std::max<uint32_t>(1U, cw));
+        const float contentH = static_cast<float>(std::max<uint32_t>(1U, ch));
+        const bool hasCrop =
+            outputWidth != 0U && outputHeight != 0U && cropWidth != 0U &&
+            cropHeight != 0U && cropX + cropWidth <= outputWidth &&
+            cropY + cropHeight <= outputHeight &&
+            (cropX != 0U || cropY != 0U || cropWidth != outputWidth ||
+             cropHeight != outputHeight);
+        if (hasCrop) {
+            const uint32_t vFirst =
+                flip ? (outputHeight - cropY - cropHeight) : cropY;
+            const float startU =
+                (static_cast<float>(cropX) / static_cast<float>(outputWidth)) *
+                contentW;
+            const float endU = (static_cast<float>(cropX + cropWidth) /
+                                static_cast<float>(outputWidth)) *
+                               contentW;
+            const float startV =
+                (static_cast<float>(vFirst) / static_cast<float>(outputHeight)) *
+                contentH;
+            const float endV = (static_cast<float>(vFirst + cropHeight) /
+                                static_cast<float>(outputHeight)) *
+                               contentH;
+            offset = {startU / allocW, startV / allocH};
+            scale = {(endU - startU) / allocW, (endV - startV) / allocH};
+            minUv = {(startU + 0.5F) / allocW, (startV + 0.5F) / allocH};
+            maxUv = {(endU - 0.5F) / allocW, (endV - 0.5F) / allocH};
+        } else {
+            scale = {contentW / allocW, contentH / allocH};
+            minUv = {0.5F / allocW, 0.5F / allocH};
+            maxUv = {(contentW - 0.5F) / allocW, (contentH - 0.5F) / allocH};
+        }
+        if (minUv[0] > maxUv[0]) {
+            minUv[0] = maxUv[0] = offset[0] + 0.5F * scale[0];
+        }
+        if (minUv[1] > maxUv[1]) {
+            minUv[1] = maxUv[1] = offset[1] + 0.5F * scale[1];
+        }
+    }
     if (state.ScanoutUvScaleLocation >= 0 && scale != state.ScanoutUvScale) {
         glUniform2f(state.ScanoutUvScaleLocation, scale[0], scale[1]);
         state.ScanoutUvScale = scale;
+    }
+    if (state.ScanoutUvOffsetLocation >= 0 && offset != state.ScanoutUvOffset) {
+        glUniform2f(state.ScanoutUvOffsetLocation, offset[0], offset[1]);
+        state.ScanoutUvOffset = offset;
+    }
+    if (state.ScanoutUvMinLocation >= 0 && minUv != state.ScanoutUvMin) {
+        glUniform2f(state.ScanoutUvMinLocation, minUv[0], minUv[1]);
+        state.ScanoutUvMin = minUv;
+    }
+    if (state.ScanoutUvMaxLocation >= 0 && maxUv != state.ScanoutUvMax) {
+        glUniform2f(state.ScanoutUvMaxLocation, maxUv[0], maxUv[1]);
+        state.ScanoutUvMax = maxUv;
     }
 }
 
@@ -2285,7 +2349,7 @@ void PresentPicaGlPost(GfxRenderingAPIOGL::NativePicaState& state,
     if (state.ScanoutFlipLocation >= 0) {
         glUniform1i(state.ScanoutFlipLocation, flip ? 1 : 0);
     }
-    SetPicaGlScanoutContent(state, currentWidth, currentHeight,
+    SetPicaGlScanoutContent(state, flip, currentWidth, currentHeight,
                             currentTextureWidth, currentTextureHeight);
     DrawPicaGlPostTriangle(current);
 }
@@ -2404,8 +2468,11 @@ void main() {
     static constexpr std::string_view kScanoutFragment = R"glsl(#version 430
 layout(binding=0) uniform sampler2D pica_scanout;
 uniform int pica_flip_y;
-// Content sub-rectangle of the image (dynamic resolution; 1,1 otherwise).
+// Content sub-rectangle and optional LCD crop of the image.
 uniform vec2 pica_uv_scale;
+uniform vec2 pica_uv_offset;
+uniform vec2 pica_uv_min;
+uniform vec2 pica_uv_max;
 in vec2 pica_uv;
 layout(location=0) out vec4 pica_color;
 void main() {
@@ -2414,7 +2481,7 @@ void main() {
     // origin before applying the same portrait-to-landscape transform.
     vec2 uv = vec2(pica_uv.y, pica_uv.x);
     if (pica_flip_y != 0) uv.y = 1.0 - uv.y;
-    pica_color = texture(pica_scanout, uv * pica_uv_scale);
+    pica_color = texture(pica_scanout, clamp(uv * pica_uv_scale + pica_uv_offset, pica_uv_min, pica_uv_max));
 }
 )glsl";
     const GLuint vertex = CompilePicaGlShader(GL_VERTEX_SHADER, kScanoutVertex);
@@ -2440,10 +2507,28 @@ void main() {
             glGetUniformLocation(state.ScanoutProgram, "pica_flip_y");
         state.ScanoutUvScaleLocation =
             glGetUniformLocation(state.ScanoutProgram, "pica_uv_scale");
+        state.ScanoutUvOffsetLocation =
+            glGetUniformLocation(state.ScanoutProgram, "pica_uv_offset");
+        state.ScanoutUvMinLocation =
+            glGetUniformLocation(state.ScanoutProgram, "pica_uv_min");
+        state.ScanoutUvMaxLocation =
+            glGetUniformLocation(state.ScanoutProgram, "pica_uv_max");
         if (state.ScanoutUvScaleLocation >= 0) {
             glUniform2f(state.ScanoutUvScaleLocation, 1.0F, 1.0F);
         }
+        if (state.ScanoutUvOffsetLocation >= 0) {
+            glUniform2f(state.ScanoutUvOffsetLocation, 0.0F, 0.0F);
+        }
+        if (state.ScanoutUvMinLocation >= 0) {
+            glUniform2f(state.ScanoutUvMinLocation, 0.0F, 0.0F);
+        }
+        if (state.ScanoutUvMaxLocation >= 0) {
+            glUniform2f(state.ScanoutUvMaxLocation, 1.0F, 1.0F);
+        }
         state.ScanoutUvScale = {1.0F, 1.0F};
+        state.ScanoutUvOffset = {0.0F, 0.0F};
+        state.ScanoutUvMin = {0.0F, 0.0F};
+        state.ScanoutUvMax = {1.0F, 1.0F};
     } catch (...) {
         glDeleteShader(fragment);
         glDeleteShader(vertex);
@@ -5688,11 +5773,32 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
             // factor its target was widened (16:9 on the Switch: no bars).
             // (The allocation's scale: a dynamic scale changes the content,
             // never the presented shape.)
-            const float presentedWidth = static_cast<float>(outputHeight) *
-                static_cast<float>(display.AllocHeight) /
-                (static_cast<float>(outputHeight) *
+            const bool hasCrop =
+                transfer.ScanoutCropWidth > 0U &&
+                transfer.ScanoutCropHeight > 0U &&
+                static_cast<uint32_t>(transfer.ScanoutCropX) +
+                        transfer.ScanoutCropWidth <=
+                    outputWidth &&
+                static_cast<uint32_t>(transfer.ScanoutCropY) +
+                        transfer.ScanoutCropHeight <=
+                    outputHeight;
+            const uint32_t scanoutWidth =
+                hasCrop ? transfer.ScanoutCropWidth : outputWidth;
+            const uint32_t scanoutHeight =
+                hasCrop ? transfer.ScanoutCropHeight : outputHeight;
+            const uint32_t scanoutAllocHeight =
+                hasCrop && outputHeight != 0U
+                    ? std::max<uint32_t>(
+                          1U, static_cast<uint32_t>(std::llround(
+                                  static_cast<double>(display.AllocHeight) *
+                                  static_cast<double>(scanoutHeight) /
+                                  static_cast<double>(outputHeight))))
+                    : display.AllocHeight;
+            const float presentedWidth = static_cast<float>(scanoutHeight) *
+                static_cast<float>(scanoutAllocHeight) /
+                (static_cast<float>(scanoutHeight) *
                  static_cast<float>(sourceTarget.AllocScale));
-            const float presentedHeight = static_cast<float>(outputWidth);
+            const float presentedHeight = static_cast<float>(scanoutWidth);
             const float scale = std::min(
                 static_cast<float>(windowWidth) / presentedWidth,
                 static_cast<float>(windowHeight) / presentedHeight);
@@ -5753,7 +5859,8 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                  ((transfer.Flags & 1U) != 0U));
             // Opaque (top-screen) presentations may run the optional
             // AA/FSR/sharpen chain; alpha overlays never do, as on PC.
-            if (transfer.PresentationMode !=
+            if (!hasCrop &&
+                transfer.PresentationMode !=
                     GfxNativePicaPresentationMode::AlphaOverlay &&
                 mNativePica->Post.Config.ScanoutEffects()) {
                 PresentPicaGlPost(*mNativePica, display, flip, viewportX,
@@ -5764,10 +5871,12 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                     glUniform1i(mNativePica->ScanoutFlipLocation,
                                 flip ? 1 : 0);
                 }
-                SetPicaGlScanoutContent(*mNativePica, display.ContentWidth,
-                                        display.ContentHeight,
-                                        display.AllocWidth,
-                                        display.AllocHeight);
+                SetPicaGlScanoutContent(
+                    *mNativePica, flip, display.ContentWidth,
+                    display.ContentHeight, display.AllocWidth,
+                    display.AllocHeight, outputWidth, outputHeight,
+                    transfer.ScanoutCropX, transfer.ScanoutCropY,
+                    transfer.ScanoutCropWidth, transfer.ScanoutCropHeight);
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, display.Color);
                 glDrawArrays(GL_TRIANGLES, 0, 3);

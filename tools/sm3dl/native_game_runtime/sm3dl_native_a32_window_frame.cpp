@@ -4243,31 +4243,41 @@ void NativeA32WindowSession::PresentVisualFrame(
       traceSelectedTopTransfer);
   if (!lcdForceBlack) {
     const auto bottomFramebuffer = hostServices.BottomFramebuffer();
-    const auto findBottomTransfer = [&] {
+    const auto findBottomTransfer = [&](uint32_t *matchedAddress = nullptr) {
       auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
           displayTransfersByOutput, bottomFramebuffer->AddressLeft);
+      uint32_t address = bottomFramebuffer->AddressLeft;
       if (selected == displayTransfersByOutput.end() &&
           bottomFramebuffer->AddressRight != 0U &&
           bottomFramebuffer->AddressRight !=
               bottomFramebuffer->AddressLeft) {
         selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
             displayTransfersByOutput, bottomFramebuffer->AddressRight);
+        address = bottomFramebuffer->AddressRight;
+      }
+      if (matchedAddress != nullptr &&
+          selected != displayTransfersByOutput.end()) {
+        *matchedAddress = address;
       }
       return selected;
     };
     if (topFramebuffer.has_value()) {
       auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
           displayTransfersByOutput, topFramebuffer->AddressLeft);
+      uint32_t matchedTopAddress = topFramebuffer->AddressLeft;
       if (selected == displayTransfersByOutput.end() &&
           topFramebuffer->AddressRight != topFramebuffer->AddressLeft) {
         selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
             displayTransfersByOutput, topFramebuffer->AddressRight);
+        matchedTopAddress = topFramebuffer->AddressRight;
       }
       if (selected != displayTransfersByOutput.end()) {
         // Guest side: transfer selection, frame completion and the
         // guest-memory reads the renderer needs. The rest runs as one
         // render command, in renderer order.
-        const auto topSelection = selected->second;
+        auto topSelection = selected->second;
+        Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(
+            topSelection, matchedTopAddress, 240U, 400U);
         std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>
             completedFrame;
         // Guest frames completed before the selected one while the host
@@ -4927,12 +4937,16 @@ void NativeA32WindowSession::PresentVisualFrame(
     if (titleProfile.BottomScreenPictureInPicture &&
         bottomScreenPictureInPictureVisible &&
         bottomFramebuffer.has_value()) {
-      const auto selectedBottom = findBottomTransfer();
+      uint32_t matchedBottomAddress = 0U;
+      const auto selectedBottom = findBottomTransfer(&matchedBottomAddress);
       picaStats.BottomScreenTransferHitCount +=
           selectedBottom != displayTransfersByOutput.end() ? 1U : 0U;
       if (selectedBottom != displayTransfersByOutput.end()) {
+        auto bottomTransfer = selectedBottom->second;
+        Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(
+            bottomTransfer, matchedBottomAddress, 240U, 320U);
         renderStream.Submit(
-            [&, bottomSelection = selectedBottom->second]() mutable {
+            [&, bottomSelection = std::move(bottomTransfer)]() mutable {
               // The executed visual sample is a guest frame behind the
               // latest transfer: show what it executed into this output.
               const auto executed =

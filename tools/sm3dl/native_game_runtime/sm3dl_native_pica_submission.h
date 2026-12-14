@@ -489,6 +489,12 @@ struct Sm3dlPicaDisplayTransferSubmission {
     // Native lines from the start of the render target at
     // InputPhysicalAddress to the transfer's source (SetSubRectDisplayTransfers).
     uint16_t InputLineOffset = 0;
+    // Visible LCD sub-rectangle inside a padded display transfer output
+    // (portrait coordinates, post-scaling). All zeros mean the full transfer.
+    uint16_t ScanoutCropX = 0;
+    uint16_t ScanoutCropY = 0;
+    uint16_t ScanoutCropWidth = 0;
+    uint16_t ScanoutCropHeight = 0;
 };
 
 struct Sm3dlPicaMemoryFillSubmission {

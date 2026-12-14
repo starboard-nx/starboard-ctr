@@ -752,9 +752,28 @@ void TestTransferAndScanout() {
   Require(!CanDirectScanoutPicaTransfer(true, true, plan, 480, 800),
           "DRS: a different allocation rejects direct scanout");
   const auto drsUv = PlanPicaScanoutUv(true, plan.ContentWidth, plan.ContentHeight, plan.AllocWidth, plan.AllocHeight);
-  Require(drsUv.Flip == 1.0F && drsUv.ScaleU == 480.0F / 720.0F && drsUv.ScaleV == 800.0F / 1200.0F &&
+  Require(drsUv.Flip == 1.0F && drsUv.OffsetU == 0.0F && drsUv.OffsetV == 0.0F &&
+              drsUv.ScaleU == 480.0F / 720.0F && drsUv.ScaleV == 800.0F / 1200.0F &&
+              drsUv.MinU == 0.5F / 720.0F && drsUv.MinV == 0.5F / 1200.0F &&
               drsUv.MaxU == 479.5F / 720.0F && drsUv.MaxV == 799.5F / 1200.0F,
           "DRS: UV limited to the center of the last valid texel");
+  // Padded 256x416 transfer cropped to (0, 16, 240, 400) at 4x scale (1024x1664).
+  const auto croppedFlipUv = PlanPicaScanoutUv(true, 1024, 1664, 1024, 1664, 256, 416, 0, 16, 240, 400);
+  Require(croppedFlipUv.Flip == 1.0F && croppedFlipUv.OffsetU == 0.0F && croppedFlipUv.OffsetV == 0.0F &&
+              croppedFlipUv.ScaleU == 960.0F / 1024.0F && croppedFlipUv.ScaleV == 1600.0F / 1664.0F &&
+              croppedFlipUv.MinU == 0.5F / 1024.0F && croppedFlipUv.MaxU == 959.5F / 1024.0F &&
+              croppedFlipUv.MinV == 0.5F / 1664.0F && croppedFlipUv.MaxV == 1599.5F / 1664.0F,
+          "flipped cropped scanout maps [0,1] into texels [0..959] x [0..1599]");
+  const auto croppedUnflippedUv = PlanPicaScanoutUv(false, 1024, 1664, 1024, 1664, 256, 416, 0, 16, 240, 400);
+  Require(croppedUnflippedUv.Flip == 0.0F && croppedUnflippedUv.OffsetU == 0.0F &&
+              croppedUnflippedUv.OffsetV == 64.0F / 1664.0F &&
+              croppedUnflippedUv.ScaleU == 960.0F / 1024.0F && croppedUnflippedUv.ScaleV == 1600.0F / 1664.0F &&
+              croppedUnflippedUv.MinV == 64.5F / 1664.0F && croppedUnflippedUv.MaxV == 1663.5F / 1664.0F,
+          "unflipped cropped scanout offsets V by cropY and clamps inside valid texels");
+  const auto croppedDrsUv = PlanPicaScanoutUv(true, 512, 832, 1024, 1664, 256, 416, 0, 16, 240, 400);
+  Require(croppedDrsUv.ScaleU == 480.0F / 1024.0F && croppedDrsUv.ScaleV == 800.0F / 1664.0F &&
+              croppedDrsUv.MaxU == 479.5F / 1024.0F && croppedDrsUv.MaxV == 799.5F / 1664.0F,
+          "cropped scanout composes cleanly with dynamic resolution content sub-rectangles");
   transfer.Flags = 1U << 24U;
   transfer.OutputWidth = 120;
   const auto linearPlan = PlanPicaTransfer(transfer, 240, 400, 2.0F, 2.0F, 480, 800);

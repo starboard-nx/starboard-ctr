@@ -116,6 +116,25 @@ void TestFramebufferTransfer() {
                 Sm3dlPicaDisplayTransferCovers(scaled.Transfer, 0x14370000U + 240U * 400U * 3U - 1U) &&
                 !Sm3dlPicaDisplayTransferCovers(scaled.Transfer, 0x14370000U + 240U * 400U * 3U),
             "a 2:1 scaled transfer's output size is wrong");
+    // Scanout crop for padded transfer outputs and offset framebuffers.
+    const auto exactTop = transfer(0x1F200000U, 0x019000F0U, 0x00002200U);
+    Require(!ComputeSm3dlFramebufferScanoutCrop(exactTop.Transfer, 0x1F200000U, 240U, 400U).Active(),
+            "an exact 240x400 transfer needs no scanout crop");
+    const auto paddedTopCrop =
+        ComputeSm3dlFramebufferScanoutCrop(transfers[0x1F000000U].Transfer, 0x1F002000U, 240U, 400U);
+    Require(paddedTopCrop == Sm3dlFramebufferScanoutCrop{0U, 16U, 240U, 400U},
+            "padded 256x416 top framebuffer at +16 columns must crop to (0, 16, 240, 400)");
+    const auto paddedBottomCrop =
+        ComputeSm3dlFramebufferScanoutCrop(transfers[0x1F068000U].Transfer, 0x1F068000U, 240U, 320U);
+    Require(paddedBottomCrop == Sm3dlFramebufferScanoutCrop{0U, 0U, 240U, 320U},
+            "padded 256x320 bottom framebuffer must crop to (0, 0, 240, 320)");
+    Require(!ComputeSm3dlFramebufferScanoutCrop(scaled.Transfer, 0x14370000U, 240U, 400U).Active(),
+            "a 2:1 scaled 480x400->240x400 transfer needs no scanout crop");
+    const auto wideTop = transfer(0x1F300000U, 0x032000F0U, 0x00002200U);
+    Require(!ComputeSm3dlFramebufferScanoutCrop(wideTop.Transfer, 0x1F300000U, 240U, 400U).Active(),
+            "an 800-column wide-mode transfer must not be cropped to 400");
+    Require(!ComputeSm3dlFramebufferScanoutCrop(transfers[0x1F100000U].Transfer, 0x1F100000U, 240U, 400U).Active(),
+            "a TextureCopy produces no scanout crop");
 }
 
 void TestCpuFramebufferDecodeAndPlacement() {
