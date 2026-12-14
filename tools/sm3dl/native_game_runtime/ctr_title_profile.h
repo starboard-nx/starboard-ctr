@@ -69,6 +69,11 @@ struct CtrTitleProfile {
     // Start with the bottom-screen overlay open (e.g. for File Select), then
     // auto-hide it once the title clears the lower screen entering gameplay.
     bool BottomScreenAutoHideAfterBoot = false;
+    // Minimum textured lower-screen draws in a transfer before auto-opening
+    // the centered boot overlay (0 opens immediately at boot). Titles with a
+    // full-screen 3D title logo above a minimal bottom prompt can set a
+    // threshold so the title logo plays unobstructed before File Select opens.
+    uint32_t BottomScreenOverlayMinBootDraws = 0U;
     // Optional quick-open bottom-screen tab shortcuts (320x240 touch coordinates)
     // triggered by ZL and ZR when BottomScreenCenteredOverlay is enabled.
     struct OverlayTabShortcut {

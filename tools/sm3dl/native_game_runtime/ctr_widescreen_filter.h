@@ -67,6 +67,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool SawNonEmptyLowerTransfer() const noexcept {
         return mSawNonEmptyLowerTransfer.load(std::memory_order_relaxed);
     }
+    // Number of textured draws submitted to the lower screen before the most
+    // recent lower-screen display transfer (used to distinguish a minimal
+    // title prompt from a full interactive menu such as File Select).
+    [[nodiscard]] uint32_t LastLowerTexturedDraws() const noexcept {
+        return mLastLowerTexturedDraws.load(std::memory_order_relaxed);
+    }
 
     bool SubmitHardwareRegisterWrite(const Sm3dlPicaHardwareRegisterWrite& write,
                                      std::string* error = nullptr) override {
@@ -103,7 +109,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const uint32_t outHeight = transfer.OutputSize >> 16U;
         const bool isLowerTransfer = (outHeight > 0U && outHeight <= 320U);
         if (isLowerTransfer) {
-            const bool hasContent = mCurrentLowerTexturedDraws > 0U;
+            const uint32_t draws = mCurrentLowerTexturedDraws;
+            mLastLowerTexturedDraws.store(draws, std::memory_order_relaxed);
+            const bool hasContent = draws > 0U;
             mLowerHasContent.store(hasContent, std::memory_order_relaxed);
             if (hasContent) {
                 mSawNonEmptyLowerTransfer.store(true, std::memory_order_relaxed);
@@ -442,6 +450,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::array<uint32_t, 0x300> mScratchRegisters{};
     std::array<std::array<float, 4>, 96> mScratchFloatUniforms{};
     uint32_t mCurrentLowerTexturedDraws = 0U;
+    std::atomic<uint32_t> mLastLowerTexturedDraws{0U};
     std::atomic<bool> mLowerHasContent{false};
     std::atomic<bool> mSawNonEmptyLowerTransfer{false};
     std::atomic<uint32_t> mEmptyLowerTransferStreak{0U};

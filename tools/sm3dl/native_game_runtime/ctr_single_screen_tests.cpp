@@ -3734,16 +3734,26 @@ void TestCtrWidescreenFilter() {
     bool deferred = false;
     Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "non-empty lower transfer");
     Require(filter.SawNonEmptyLowerTransfer() && filter.LowerScreenHasContent() &&
+                filter.EmptyLowerTransferStreak() == 0U &&
+                filter.LastLowerTexturedDraws() == 1U,
+            "non-empty lower transfer must mark content present and report draw count");
+    // Multi-draw menu frame (e.g. File Select): 3 textured lower draws -> LastLowerTexturedDraws() == 3.
+    Require(filter.SubmitDrawPacket(makePacket(-1.0F, -1.0F, 1.0F, 1.0F, false, 320U, true)), "menu draw 1");
+    Require(filter.SubmitDrawPacket(makePacket(-1.0F, -1.0F, 1.0F, 1.0F, false, 320U, true)), "menu draw 2");
+    Require(filter.SubmitDrawPacket(makePacket(-1.0F, -1.0F, 1.0F, 1.0F, false, 320U, true)), "menu draw 3");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "menu lower transfer");
+    Require(filter.LowerScreenHasContent() && filter.LastLowerTexturedDraws() == 3U &&
                 filter.EmptyLowerTransferStreak() == 0U,
-            "non-empty lower transfer must mark content present");
+            "multi-draw lower transfer must report exact textured draw count");
     Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "empty lower transfer 1");
     Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "empty lower transfer 2");
-    Require(!filter.LowerScreenHasContent() && filter.EmptyLowerTransferStreak() == 2U,
-            "consecutive empty lower transfers must increment empty streak");
+    Require(!filter.LowerScreenHasContent() && filter.LastLowerTexturedDraws() == 0U &&
+                filter.EmptyLowerTransferStreak() == 2U,
+            "consecutive empty lower transfers must reset draw count and increment empty streak");
 
     // Inspect queued draw packets to confirm exact widescreen placement, shift, and row scaling!
     const auto batch = queue.TakePendingBatch();
-    Require(batch.Draws.size() == 6U, "expected 6 queued draw packets");
+    Require(batch.Draws.size() == 9U, "expected 9 queued draw packets");
     Require(batch.Draws[0].State.Viewport.WidePlacement == 1U &&
                 std::fabs(batch.Draws[0].Packet.VertexShader.FloatUniforms[87][1] - (1.0F / kWide)) < 1e-4F,
             "3D perspective draw must widen row FirstRow+1 by 1/kWide");

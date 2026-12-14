@@ -812,6 +812,8 @@ private:
   bool bottomScreenOverlayZlWasDown = false;
   bool bottomScreenOverlayZrWasDown = false;
   bool bottomScreenAutoHiddenAfterBoot = false;
+  bool bottomScreenBootMenuOpened = false;
+  bool bottomScreenManualToggled = false;
   int bottomScreenStyleLast = -1;
   uint8_t bottomScreenActiveTab = 0U;
   uint16_t bottomScreenPendingTapX = 0U;

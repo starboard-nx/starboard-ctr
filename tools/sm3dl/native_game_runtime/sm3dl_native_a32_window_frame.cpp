@@ -1002,6 +1002,60 @@ bool NativeA32WindowSession::RunFrame() {
         buttonHintWideFactor);
     hasVisibleButtonHints = !buttonHints.empty();
   }
+  const int bottomScreenStyleNow =
+      Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle();
+  const bool useCenteredOverlayLayout =
+      titleProfile.BottomScreenCenteredOverlay &&
+      bottomScreenStyleNow == 0;
+  if (titleProfile.BottomScreenPictureInPicture) {
+    if (bottomScreenStyleLast < 0) {
+      bottomScreenStyleLast = bottomScreenStyleNow;
+      if (titleProfile.BottomScreenCenteredOverlay &&
+          titleProfile.BottomScreenOverlayMinBootDraws > 0U &&
+          widescreenFilterStorage.has_value()) {
+        bottomScreenBootMenuOpened = false;
+        bottomScreenPictureInPictureVisible = !useCenteredOverlayLayout;
+      } else {
+        bottomScreenBootMenuOpened = true;
+      }
+    } else if (titleProfile.BottomScreenCenteredOverlay &&
+               bottomScreenStyleNow != bottomScreenStyleLast) {
+      // Switching to corner mode in Settings reveals the corner PiP right away;
+      // switching back to overlay mode restores boot-menu visibility if active.
+      bottomScreenPictureInPictureVisible =
+          (bottomScreenStyleNow != 0) ||
+          (bottomScreenBootMenuOpened && !bottomScreenAutoHiddenAfterBoot);
+      bottomScreenActiveTab = 0U;
+      bottomScreenCursorActive = false;
+      bottomScreenStyleLast = bottomScreenStyleNow;
+    }
+    if (titleProfile.BottomScreenOverlayMinBootDraws > 0U &&
+        !bottomScreenBootMenuOpened &&
+        widescreenFilterStorage.has_value() &&
+        widescreenFilterStorage->LastLowerTexturedDraws() >=
+            titleProfile.BottomScreenOverlayMinBootDraws) {
+      bottomScreenBootMenuOpened = true;
+      if (useCenteredOverlayLayout && !bottomScreenManualToggled) {
+        bottomScreenPictureInPictureVisible = true;
+        bottomScreenActiveTab = 0U;
+        bottomScreenCursorActive = false;
+      }
+    }
+    if (titleProfile.BottomScreenAutoHideAfterBoot &&
+        bottomScreenBootMenuOpened &&
+        !bottomScreenAutoHiddenAfterBoot &&
+        widescreenFilterStorage.has_value() &&
+        widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
+        widescreenFilterStorage->EmptyLowerTransferStreak() >= 15U) {
+      bottomScreenAutoHiddenAfterBoot = true;
+      // Only auto-hide in centered overlay mode; persistent corner mode stays visible.
+      if (useCenteredOverlayLayout) {
+        bottomScreenPictureInPictureVisible = false;
+        bottomScreenActiveTab = 0U;
+        bottomScreenCursorActive = false;
+      }
+    }
+  }
 #if defined(__SWITCH__)
   // Skip building/rendering ImGui on Switch gameplay frames that either draw
   // no overlays at all or draw only unchanged static button hints (replaying
@@ -1017,9 +1071,6 @@ bool NativeA32WindowSession::RunFrame() {
     std::vector<Sm3dlNativeGame::CtrButtonHint> Hints;
   };
   static CachedStaticButtonHints cachedStaticButtonHints;
-  const bool useCenteredOverlayLayout =
-      titleProfile.BottomScreenCenteredOverlay &&
-      Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle() == 0;
   const bool centeredOverlayVisibleNow =
       titleProfile.BottomScreenPictureInPicture &&
       useCenteredOverlayLayout &&
@@ -1272,38 +1323,11 @@ bool NativeA32WindowSession::RunFrame() {
       window.IsKeyDown(Ship::KbScancode::LUS_KB_F7);
   if (pictureInPictureKeyDown && !bottomScreenPictureInPictureKeyWasDown) {
     bottomScreenPictureInPictureVisible = !bottomScreenPictureInPictureVisible;
+    bottomScreenManualToggled = true;
     bottomScreenActiveTab = 0U;
     bottomScreenCursorActive = false;
   }
   bottomScreenPictureInPictureKeyWasDown = pictureInPictureKeyDown;
-  const int bottomScreenStyleNow =
-      Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle();
-  if (titleProfile.BottomScreenPictureInPicture &&
-      titleProfile.BottomScreenCenteredOverlay) {
-    if (bottomScreenStyleLast >= 0 && bottomScreenStyleNow != bottomScreenStyleLast) {
-      // Switching to corner mode in Settings reveals the corner PiP right away;
-      // switching back to overlay mode after boot hides it until Minus/ZL/ZR.
-      bottomScreenPictureInPictureVisible =
-          (bottomScreenStyleNow != 0) || !bottomScreenAutoHiddenAfterBoot;
-      bottomScreenActiveTab = 0U;
-      bottomScreenCursorActive = false;
-    }
-    bottomScreenStyleLast = bottomScreenStyleNow;
-  }
-  if (titleProfile.BottomScreenPictureInPicture &&
-      titleProfile.BottomScreenAutoHideAfterBoot &&
-      !bottomScreenAutoHiddenAfterBoot &&
-      widescreenFilterStorage.has_value() &&
-      widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
-      widescreenFilterStorage->EmptyLowerTransferStreak() >= 15U) {
-    bottomScreenAutoHiddenAfterBoot = true;
-    // Only auto-hide in centered overlay mode; persistent corner mode stays visible.
-    if (useCenteredOverlayLayout) {
-      bottomScreenPictureInPictureVisible = false;
-      bottomScreenActiveTab = 0U;
-      bottomScreenCursorActive = false;
-    }
-  }
   picaCompositionDomain =
       Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Unknown;
   Sm3dlNativeGame::NativeAimProfileTransform aimProfileTransform;
@@ -1344,10 +1368,12 @@ bool NativeA32WindowSession::RunFrame() {
     const bool zrDown = (padBtns & kPadZrBit) != 0U;
     if (backDown && !bottomScreenOverlayBackWasDown) {
       bottomScreenPictureInPictureVisible = !bottomScreenPictureInPictureVisible;
+      bottomScreenManualToggled = true;
       bottomScreenActiveTab = 0U;
       bottomScreenCursorActive = false;
     }
     if (titleProfile.OverlayZlTab.Enabled() && zlDown && !bottomScreenOverlayZlWasDown) {
+      bottomScreenManualToggled = true;
       if (bottomScreenPictureInPictureVisible && bottomScreenActiveTab == 1U) {
         bottomScreenPictureInPictureVisible = false;
         bottomScreenActiveTab = 0U;
@@ -1361,6 +1387,7 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
     if (titleProfile.OverlayZrTab.Enabled() && zrDown && !bottomScreenOverlayZrWasDown) {
+      bottomScreenManualToggled = true;
       if (bottomScreenPictureInPictureVisible && bottomScreenActiveTab == 2U) {
         bottomScreenPictureInPictureVisible = false;
         bottomScreenActiveTab = 0U;
