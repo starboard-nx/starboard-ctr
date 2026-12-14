@@ -586,12 +586,26 @@ CtrFontGlyph Scaled(const CtrFontGlyph& glyph, float scale) {
     return out;
 }
 
-ImFont* AddGameFont(const CtrFont& font, const CtrFont* fill, const char* name, std::vector<PendingGlyph>& pending) {
+ImFont* AddGameFont(const CtrFont& font, const CtrFont* fill, const char* name, std::vector<PendingGlyph>& pending,
+                    std::vector<std::vector<ImWchar>>& fallbackRanges) {
     ImGuiIO& io = ImGui::GetIO();
-    static const ImWchar kSpaceOnly[] = {0x20, 0x20, 0};
+    // Keep space plus any printable ASCII codepoints missing from both the
+    // game font and its fill font (for example '%' in stripped BCFNTs) so
+    // labels never degrade to '?' when the console system font is unavailable.
+    std::vector<ImWchar> ranges;
+    ranges.push_back(0x20);
+    ranges.push_back(0x20);
+    for (uint32_t code = 0x21; code < 0x7F; ++code) {
+        if (font.Find(code) != nullptr) continue;
+        if (fill != nullptr && fill->CellHeight != 0U && fill->Find(code) != nullptr) continue;
+        ranges.push_back(static_cast<ImWchar>(code));
+        ranges.push_back(static_cast<ImWchar>(code));
+    }
+    ranges.push_back(0);
+    fallbackRanges.push_back(std::move(ranges));
     ImFontConfig config;
     config.SizePixels = static_cast<float>(font.CellHeight);
-    config.GlyphRanges = kSpaceOnly;
+    config.GlyphRanges = fallbackRanges.back().data();
     config.OversampleH = config.OversampleV = 1;
     std::snprintf(config.Name, sizeof(config.Name), "%s", name);
     ImFont* imFont = io.Fonts->AddFontDefault(&config);
@@ -752,9 +766,11 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
         return;
     }
     std::vector<PendingGlyph> pending;
+    std::vector<std::vector<ImWchar>> fallbackRanges;
+    fallbackRanges.reserve(2U);
     auto& fonts = Get().Fonts;
-    fonts.Title = AddGameFont(*title, nullptr, "MarioFont32", pending);
-    fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr, "MessageFont18", pending);
+    fonts.Title = AddGameFont(*title, nullptr, "MarioFont32", pending, fallbackRanges);
+    fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr, "MessageFont18", pending, fallbackRanges);
     fonts.Body = AddSystemBodyFont();
     if (!io.Fonts->Build()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font atlas build failed\n");
