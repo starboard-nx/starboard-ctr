@@ -184,6 +184,7 @@ struct DisplayCopyIdentity {
     int32_t SourceWidth = 0;
     int32_t SourceHeight = 0;
     uint32_t Filter = 0U;
+    int32_t SourceY = 0;
 
     [[nodiscard]] bool Valid() const noexcept { return SourceTarget != 0U; }
     bool operator==(const DisplayCopyIdentity&) const = default;

@@ -5533,20 +5533,35 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
         PicaGlFragmentCount::Transfer(source->second.Width, source->second.Height);
 #endif
 
+        uint32_t effectiveSourceHeight = source->first.Height;
+        uint32_t effectiveInputHeight = transfer.InputHeight;
+        const bool subRect =
+            transfer.InputLineOffset != 0U || transfer.InputHeight < source->first.Height;
+        if (subRect) {
+            if (transfer.InputLineOffset >= source->first.Height) {
+                throw std::runtime_error("PICA display transfer starts past its target");
+            }
+            const uint32_t subRows = std::min<uint32_t>(
+                transfer.InputHeight, source->first.Height - transfer.InputLineOffset);
+            effectiveSourceHeight = subRows;
+            if (transfer.InputLineOffset != 0U) {
+                effectiveInputHeight = subRows;
+            }
+        }
         const uint32_t outputWidth = std::max<uint32_t>(1U,
             (static_cast<uint64_t>(transfer.OutputWidth) *
                  source->first.Width + transfer.InputWidth / 2U) /
                 transfer.InputWidth);
         const uint32_t outputHeight = std::max<uint32_t>(1U,
             (static_cast<uint64_t>(transfer.OutputHeight) *
-                 source->first.Height + transfer.InputHeight / 2U) /
-                transfer.InputHeight);
+                 effectiveSourceHeight + effectiveInputHeight / 2U) /
+                effectiveInputHeight);
         const uint32_t horizontalSamples = scaling != 0U ? 2U : 1U;
         const uint32_t verticalSamples = scaling == 2U ? 2U : 1U;
         if (static_cast<uint64_t>(outputWidth) * horizontalSamples >
                 source->first.Width ||
             static_cast<uint64_t>(outputHeight) * verticalSamples >
-                source->first.Height) {
+                effectiveSourceHeight) {
             throw std::runtime_error("PICA display transfer samples out of bounds");
         }
         // Both images hold ResolutionScale host pixels per native pixel (a
@@ -5567,6 +5582,15 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
             return static_cast<uint32_t>(std::lround(
                 static_cast<float>(native) * sourceScaleY));
         };
+        uint32_t sourceY = 0U;
+        if (subRect) {
+            const uint32_t readRows = outputHeight * verticalSamples;
+            const uint32_t firstRow =
+                source->first.Height - transfer.InputLineOffset - readRows;
+            sourceY = std::min<uint32_t>(scaledY(firstRow), source->second.Height);
+        }
+        const uint32_t availHeight =
+            source->second.Height > sourceY ? source->second.Height - sourceY : 0U;
         const uint32_t displayAllocWidth =
             PicaGlScale::ScaledExtent(outputWidth, sourceTarget.AllocScale);
         const uint32_t displayAllocHeight = std::max<uint32_t>(
@@ -5591,9 +5615,10 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                 source->second.Width)),
             static_cast<int32_t>(std::min<uint32_t>(
                 scaledY(outputHeight * verticalSamples),
-                source->second.Height)),
+                availHeight)),
             scaling == 0U ? static_cast<uint32_t>(GL_NEAREST)
                           : static_cast<uint32_t>(GL_LINEAR),
+            static_cast<int32_t>(sourceY),
         };
         // Lean: a presentation re-submits the transfer its sample already
         // executed (and a reused snapshot one whose source may be unchanged);
@@ -5604,7 +5629,7 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, display.Framebuffer);
             glDisable(GL_SCISSOR_TEST);
             glBlitFramebuffer(
-                0, 0, copy.SourceWidth, copy.SourceHeight,
+                0, copy.SourceY, copy.SourceWidth, copy.SourceY + copy.SourceHeight,
                 0, 0, static_cast<GLint>(contentWidth),
                 static_cast<GLint>(contentHeight),
                 GL_COLOR_BUFFER_BIT, static_cast<GLenum>(copy.Filter));

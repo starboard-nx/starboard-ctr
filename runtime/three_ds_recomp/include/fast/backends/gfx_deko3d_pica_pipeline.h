@@ -557,20 +557,19 @@ struct PicaTransferPlan {
     const auto scaledY = [&](uint32_t native) {
         return static_cast<uint32_t>(std::lround(static_cast<float>(native) * scaleY));
     };
-    // Sub-rectangle source (e.g. a 240x320 bottom screen drawn inside a 240x400
-    // render target at InputLineOffset = 80): read only those rows and keep the
-    // output extent in native sub-rectangle pixels. Full-target or oversized
-    // inputs (Tomodachi Life 480x400 from a 240x320 target) keep the original
-    // ratio scaling against sourceNativeHeight.
+    // Sub-rectangle source (e.g. a 240x320 bottom screen drawn inside a larger
+    // shared render target at InputLineOffset = 80 or 112): memory row y maps
+    // to attachment row (sourceNativeHeight - 1 - y), so reading readRows
+    // consecutive memory rows starting at InputLineOffset reads attachment rows
+    // [sourceNativeHeight - InputLineOffset - readRows, sourceNativeHeight - InputLineOffset).
     uint32_t effectiveSourceHeight = sourceNativeHeight;
     uint32_t effectiveInputHeight = transfer.InputHeight;
-    if (transfer.InputLineOffset != 0U || transfer.InputHeight < sourceNativeHeight) {
+    const bool subRect = transfer.InputLineOffset != 0U || transfer.InputHeight < sourceNativeHeight;
+    if (subRect) {
         if (transfer.InputLineOffset >= sourceNativeHeight) {
             return fail("PICA display transfer starts past its target");
         }
         const uint32_t subRows = std::min<uint32_t>(transfer.InputHeight, sourceNativeHeight - transfer.InputLineOffset);
-        const uint32_t firstRow = sourceNativeHeight - transfer.InputLineOffset - subRows;
-        plan.SourceY = std::min<uint32_t>(scaledY(firstRow), targetHeight);
         effectiveSourceHeight = subRows;
         if (transfer.InputLineOffset != 0U) {
             effectiveInputHeight = subRows;
@@ -589,6 +588,11 @@ struct PicaTransferPlan {
     if (static_cast<uint64_t>(plan.OutputWidth) * horizontalSamples > sourceNativeWidth ||
         static_cast<uint64_t>(plan.OutputHeight) * verticalSamples > effectiveSourceHeight) {
         return fail("PICA display transfer samples out of bounds");
+    }
+    if (subRect) {
+        const uint32_t readRows = plan.OutputHeight * verticalSamples;
+        const uint32_t firstRow = sourceNativeHeight - transfer.InputLineOffset - readRows;
+        plan.SourceY = std::min<uint32_t>(scaledY(firstRow), targetHeight);
     }
     plan.Linear = scaling != 0U;
     // Dynamic resolution (gl_pica_dynamic_scale.h): the source may be drawn

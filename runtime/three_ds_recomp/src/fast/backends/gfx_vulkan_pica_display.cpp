@@ -114,7 +114,6 @@ bool GfxRenderingAPIVulkan::SubmitPicaDisplayTransfer(
                 return static_cast<uint32_t>(
                     uint64_t{nativeRows} * source->Height / source->Key.Height);
             };
-            const uint32_t sourceFirstRow = hostRows(sourceRows->First);
             std::string transferPlanError;
             const auto transferPlan =
                 Sm3dl::BuildPicaDisplayTransferPlan({
@@ -135,6 +134,17 @@ bool GfxRenderingAPIVulkan::SubmitPicaDisplayTransfer(
                 throw std::runtime_error(
                     "native PICA display transfer plan failed: " +
                     transferPlanError);
+            }
+            // Memory line y maps to attachment row (targetHeight - 1 - y), so
+            // reading BlitSourceHeight rows starting at InputLineOffset lands
+            // at [endRow - BlitSourceHeight, endRow) where endRow is
+            // targetHeight - InputLineOffset.
+            uint32_t sourceFirstRow = 0U;
+            if (transfer.InputLineOffset != 0U) {
+                const uint32_t endRow =
+                    hostRows(source->Key.Height - transfer.InputLineOffset);
+                const uint32_t blitH = transferPlan->BlitSourceHeight();
+                sourceFirstRow = endRow > blitH ? endRow - blitH : 0U;
             }
             if (transfer.InputLineOffset == 0U &&
                 source->Key.Width == Sm3dl::kNativeTopScreenPhysicalWidth &&

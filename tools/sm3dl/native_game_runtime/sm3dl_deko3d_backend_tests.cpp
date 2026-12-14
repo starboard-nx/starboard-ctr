@@ -792,6 +792,31 @@ void TestTransferAndScanout() {
                 sub169.OutputWidth == 240U && sub169.OutputHeight == 320U &&
                 sub169.AllocHeight == 1536U,
             "sub-rect transfer (16:9 widened target) preserves full 320 rows proportionally");
+    // Padded 256x512 shared target with InputLineOffset=112:
+    // top 240x400 reads rows [0, 400), bottom 240x320 reads rows [80, 400).
+    Fast::Renderer3ds::PicaDisplayTransferView padded = transfer;
+    padded.InputLineOffset = 112;
+    padded.InputWidth = 256;
+    padded.InputHeight = 512;
+    padded.OutputWidth = 240;
+    padded.OutputHeight = 400;
+    const auto paddedTop = PlanPicaTransfer(padded, 256, 512, 3.0F, 3.0F, 768, 1536);
+    Require(paddedTop.Valid && paddedTop.SourceY == 0U && paddedTop.SourceHeight == 1200U &&
+                paddedTop.OutputWidth == 240U && paddedTop.OutputHeight == 400U,
+            "padded 256x512+112 top 240x400 transfer reads [0, 400)");
+    padded.OutputHeight = 320;
+    const auto paddedBottom = PlanPicaTransfer(padded, 256, 512, 3.0F, 3.0F, 768, 1536);
+    Require(paddedBottom.Valid && paddedBottom.SourceY == 240U && paddedBottom.SourceHeight == 960U &&
+                paddedBottom.OutputWidth == 240U && paddedBottom.OutputHeight == 320U,
+            "padded 256x512+112 bottom 240x320 transfer reads [80, 400)");
+    padded.Flags = 2U << 24U; // 2:1 horizontal + vertical box filter (readRows = 160 * 2 = 320)
+    padded.OutputWidth = 120;
+    padded.OutputHeight = 160;
+    const auto paddedScaled = PlanPicaTransfer(padded, 256, 512, 3.0F, 3.0F, 768, 1536);
+    Require(paddedScaled.Valid && paddedScaled.Linear && paddedScaled.SourceY == 240U &&
+                paddedScaled.SourceHeight == 960U && paddedScaled.OutputHeight == 160U &&
+                paddedScaled.AllocHeight == 480U,
+            "padded 256x512+112 2:1 vertical scaled transfer reads [80, 400)");
   }
   // Shared colour VRAM target ranking: exact match > containing target > fallback.
   {
