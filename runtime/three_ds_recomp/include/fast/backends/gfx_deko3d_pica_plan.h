@@ -35,20 +35,31 @@ namespace Fast::Deko3d {
 
 enum class PicaWrap : uint8_t {
     ClampToEdge,
+    ClampToBorder,
     Repeat,
     MirroredRepeat,
-    Unsupported, // clamp-to-border, asymmetric and invalid modes (GL throws)
+    Unsupported, // asymmetric and invalid modes (GL throws)
 };
 
 [[nodiscard]] constexpr PicaWrap MapPicaWrap(uint8_t wrap) noexcept {
     switch (wrap) {
         case 0U: return PicaWrap::ClampToEdge;
+        case 1U: return PicaWrap::ClampToBorder;
         case 2U:
         case 6U:
         case 7U: return PicaWrap::Repeat;
         case 3U: return PicaWrap::MirroredRepeat;
         default: return PicaWrap::Unsupported;
     }
+}
+
+[[nodiscard]] constexpr std::array<float, 4> DecodePicaBorderColor(uint32_t packed) noexcept {
+    return {
+        static_cast<float>(packed & 0xFFU) / 255.0F,
+        static_cast<float>((packed >> 8U) & 0xFFU) / 255.0F,
+        static_cast<float>((packed >> 16U) & 0xFFU) / 255.0F,
+        static_cast<float>((packed >> 24U) & 0xFFU) / 255.0F,
+    };
 }
 
 enum class PicaMipFilter : uint8_t { None, Nearest, Linear };
@@ -62,6 +73,7 @@ struct PicaSamplerKey {
     int16_t LodBiasRaw = 0; // 1/256 units, as the GL backend's GL_TEXTURE_LOD_BIAS
     uint8_t MinLevel = 0;   // GL_TEXTURE_BASE_LEVEL
     uint8_t MaxLevel = 0;   // GL_TEXTURE_MAX_LEVEL (clamped to the uploaded chain)
+    uint32_t BorderColor = 0; // packed RGBA8 when WrapS/WrapT == ClampToBorder, else 0
 
     bool operator==(const PicaSamplerKey&) const = default;
 };
@@ -70,9 +82,10 @@ struct PicaSamplerKeyHash {
     size_t operator()(const PicaSamplerKey& key) const noexcept {
         uint64_t value = static_cast<uint64_t>(key.MinLinear) | (static_cast<uint64_t>(key.MagLinear) << 1U) |
                          (static_cast<uint64_t>(key.Mip) << 2U) | (static_cast<uint64_t>(key.WrapS) << 4U) |
-                         (static_cast<uint64_t>(key.WrapT) << 6U) |
-                         (static_cast<uint64_t>(static_cast<uint16_t>(key.LodBiasRaw)) << 8U) |
-                         (static_cast<uint64_t>(key.MinLevel) << 24U) | (static_cast<uint64_t>(key.MaxLevel) << 32U);
+                         (static_cast<uint64_t>(key.WrapT) << 7U) |
+                         (static_cast<uint64_t>(static_cast<uint16_t>(key.LodBiasRaw)) << 10U) |
+                         (static_cast<uint64_t>(key.MinLevel) << 26U) | (static_cast<uint64_t>(key.MaxLevel) << 34U);
+        value ^= static_cast<uint64_t>(key.BorderColor) + 0x9E3779B97F4A7C15ULL + (value << 6U) + (value >> 2U);
         value *= 0x9E3779B97F4A7C15ULL;
         return static_cast<size_t>(value ^ (value >> 32U));
     }
@@ -92,6 +105,9 @@ struct PicaSamplerKeyHash {
     const uint32_t top = mipLevels == 0U ? 0U : mipLevels - 1U;
     key.MaxLevel = static_cast<uint8_t>(std::min<uint32_t>(texture.MaxMipLevel, top));
     key.MinLevel = static_cast<uint8_t>(std::min<uint32_t>(texture.MinMipLevel, key.MaxLevel));
+    key.BorderColor = (key.WrapS == PicaWrap::ClampToBorder || key.WrapT == PicaWrap::ClampToBorder)
+                          ? texture.BorderColor
+                          : 0U;
     return key;
 }
 
@@ -128,6 +144,7 @@ struct PicaTextureKey {
     int16_t LodBiasRaw = 0;
     uint8_t MinMipLevel = 0;
     uint8_t MaxMipLevel = 0;
+    uint32_t BorderColor = 0;
 
     constexpr bool operator==(const PicaTextureKey& other) const noexcept {
         if (ContentHash != other.ContentHash) {
@@ -139,18 +156,21 @@ struct PicaTextureKey {
                           offsetof(PicaTextureKey, Format) == 16U &&
                           offsetof(PicaTextureKey, WrapT) == 19U &&
                           offsetof(PicaTextureKey, LodBiasRaw) == 24U &&
-                          offsetof(PicaTextureKey, MaxMipLevel) == 27U);
-            uint64_t a1 = 0U, b1 = 0U;
-            uint32_t a2 = 0U, b2 = 0U, a3 = 0U, b3 = 0U;
+                          offsetof(PicaTextureKey, MaxMipLevel) == 27U &&
+                          offsetof(PicaTextureKey, BorderColor) == 28U &&
+                          sizeof(PicaTextureKey) == 32U);
+            uint64_t a1 = 0U, b1 = 0U, a3 = 0U, b3 = 0U;
+            uint32_t a2 = 0U, b2 = 0U;
             std::memcpy(&a1, reinterpret_cast<const char*>(this) + 8U, 8U);
             std::memcpy(&b1, reinterpret_cast<const char*>(&other) + 8U, 8U);
             std::memcpy(&a2, reinterpret_cast<const char*>(this) + 16U, 4U);
             std::memcpy(&b2, reinterpret_cast<const char*>(&other) + 16U, 4U);
-            std::memcpy(&a3, reinterpret_cast<const char*>(this) + 24U, 4U);
-            std::memcpy(&b3, reinterpret_cast<const char*>(&other) + 24U, 4U);
+            std::memcpy(&a3, reinterpret_cast<const char*>(this) + 24U, 8U);
+            std::memcpy(&b3, reinterpret_cast<const char*>(&other) + 24U, 8U);
             const uint64_t diff =
                 (a1 ^ b1) |
-                static_cast<uint64_t>((a2 ^ b2) | (a3 ^ b3)) |
+                (a3 ^ b3) |
+                static_cast<uint64_t>(a2 ^ b2) |
                 static_cast<uint64_t>(
                     (static_cast<uint32_t>(MinLinear) ^ static_cast<uint32_t>(other.MinLinear)) |
                     (static_cast<uint32_t>(MagLinear) ^ static_cast<uint32_t>(other.MagLinear)) |
@@ -171,7 +191,8 @@ struct PicaTextureKey {
             (static_cast<uint32_t>(static_cast<uint16_t>(LodBiasRaw)) ^
              static_cast<uint32_t>(static_cast<uint16_t>(other.LodBiasRaw))) |
             (static_cast<uint32_t>(MinMipLevel) ^ static_cast<uint32_t>(other.MinMipLevel)) |
-            (static_cast<uint32_t>(MaxMipLevel) ^ static_cast<uint32_t>(other.MaxMipLevel));
+            (static_cast<uint32_t>(MaxMipLevel) ^ static_cast<uint32_t>(other.MaxMipLevel)) |
+            (BorderColor ^ other.BorderColor);
         return diff == 0U;
     }
 };
@@ -188,7 +209,8 @@ struct PicaTextureKeyHash {
             (static_cast<uint64_t>(key.WrapS) << 8U) | key.WrapT);
         mix((static_cast<uint64_t>(key.MinLinear) << 2U) | (static_cast<uint64_t>(key.MagLinear) << 1U) |
             static_cast<uint64_t>(key.MipLinear));
-        mix((static_cast<uint64_t>(static_cast<uint16_t>(key.LodBiasRaw)) << 16U) |
+        mix((static_cast<uint64_t>(key.BorderColor) << 32U) |
+            (static_cast<uint64_t>(static_cast<uint16_t>(key.LodBiasRaw)) << 16U) |
             (static_cast<uint64_t>(key.MinMipLevel) << 8U) | key.MaxMipLevel);
         return static_cast<size_t>(value);
     }
@@ -196,10 +218,12 @@ struct PicaTextureKeyHash {
 
 [[nodiscard]] constexpr PicaTextureKey MakePicaTextureKey(const Renderer3ds::PicaTextureView& texture,
                                                           uint64_t contentHash) noexcept {
+    const uint32_t borderColor =
+        (texture.NativeWrapS == 1U || texture.NativeWrapT == 1U) ? texture.BorderColor : 0U;
     return {contentHash,         texture.PhysicalAddress, texture.Width,     texture.Height,
             texture.NativeFormat, texture.NativeType,     texture.NativeWrapS, texture.NativeWrapT,
             texture.MinLinear,   texture.MagLinear,       texture.MipLinear, texture.LodBiasRaw,
-            texture.MinMipLevel, texture.MaxMipLevel};
+            texture.MinMipLevel, texture.MaxMipLevel,     borderColor};
 }
 
 // Identity of a GPU DkImage + DkImageView in deko3d. Unlike OpenGL, deko3d

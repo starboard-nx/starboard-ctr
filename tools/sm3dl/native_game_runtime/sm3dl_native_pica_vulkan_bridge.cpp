@@ -630,7 +630,8 @@ bool WithSm3dlPicaVulkanDrawView(
                 texture.NativeContentHashAvailable,
                 texture.NativeBaseLevelContentHash,
                 texture.NativeBaseLevelContentHashAvailable,
-                texture.CopyReferences};
+                texture.CopyReferences,
+                texture.State.BorderColor};
         }
     }
 

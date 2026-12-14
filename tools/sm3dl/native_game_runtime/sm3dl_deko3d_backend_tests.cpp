@@ -353,11 +353,18 @@ void TestStageCacheResolvesOnce() {
 void TestSamplerAndTextureKeys() {
   using namespace Fast::Deko3d;
   Require(MapPicaWrap(0) == PicaWrap::ClampToEdge, "wrap 0 = clamp to edge");
+  Require(MapPicaWrap(1) == PicaWrap::ClampToBorder, "wrap 1 = clamp to border");
   Require(MapPicaWrap(2) == PicaWrap::Repeat && MapPicaWrap(6) == PicaWrap::Repeat &&
               MapPicaWrap(7) == PicaWrap::Repeat, "wrap 2/6/7 = repeat");
   Require(MapPicaWrap(3) == PicaWrap::MirroredRepeat, "wrap 3 = mirrored");
-  Require(MapPicaWrap(1) == PicaWrap::Unsupported && MapPicaWrap(4) == PicaWrap::Unsupported &&
-              MapPicaWrap(9) == PicaWrap::Unsupported, "border/asymmetric/invalid = unsupported");
+  Require(MapPicaWrap(4) == PicaWrap::Unsupported && MapPicaWrap(5) == PicaWrap::Unsupported &&
+              MapPicaWrap(9) == PicaWrap::Unsupported, "asymmetric/invalid = unsupported");
+  {
+    const auto border = DecodePicaBorderColor(0x804020FFU);
+    Require(border[0] == 1.0F && border[1] == 32.0F / 255.0F &&
+                border[2] == 64.0F / 255.0F && border[3] == 128.0F / 255.0F,
+            "DecodePicaBorderColor unpacks RGBA8 with R in bits 0..7 and A in bits 24..31");
+  }
   Fast::Renderer3ds::PicaTextureView view;
   view.Width = 128;
   view.Height = 64;
@@ -412,7 +419,41 @@ void TestSamplerAndTextureKeys() {
            "PicaTextureKey LodBiasRaw mismatch");
     mutate([](PicaTextureKey& k) { k.MinMipLevel ^= 1U; }, "PicaTextureKey MinMipLevel mismatch");
     mutate([](PicaTextureKey& k) { k.MaxMipLevel ^= 1U; }, "PicaTextureKey MaxMipLevel mismatch");
+    mutate([](PicaTextureKey& k) { k.BorderColor ^= 0x01020304U; }, "PicaTextureKey BorderColor mismatch");
     Require(textureKey == MakePicaTextureKey(view, 0x1234), "PicaTextureKey exact match");
+  }
+  {
+    // BorderColor is normalized to 0 when neither axis uses ClampToBorder,
+    // and preserved in both sampler and texture keys when either axis does.
+    auto nonBorder = view;
+    nonBorder.BorderColor = 0x11223344U;
+    Require(MakePicaSamplerKey(nonBorder, 4) == key && MakePicaSamplerKey(nonBorder, 4).BorderColor == 0U,
+            "non-border wrap ignores BorderColor in PicaSamplerKey");
+    Require(MakePicaTextureKey(nonBorder, 0x1234) == textureKey &&
+                MakePicaTextureKey(nonBorder, 0x1234).BorderColor == 0U,
+            "non-border wrap ignores BorderColor in PicaTextureKey");
+    auto borderA = view;
+    borderA.NativeWrapS = 1U;
+    borderA.BorderColor = 0xFF0000FFU;
+    auto borderB = borderA;
+    borderB.BorderColor = 0x00FF00FFU;
+    const auto sampA = MakePicaSamplerKey(borderA, 4);
+    const auto sampB = MakePicaSamplerKey(borderB, 4);
+    Require(sampA.WrapS == PicaWrap::ClampToBorder && sampA.BorderColor == 0xFF0000FFU &&
+                !(sampA == sampB) && samplerHash(sampA) != samplerHash(sampB),
+            "ClampToBorder keeps distinct BorderColor in PicaSamplerKey");
+    const auto texA = MakePicaTextureKey(borderA, 0x1234);
+    const auto texB = MakePicaTextureKey(borderB, 0x1234);
+    Require(texA.BorderColor == 0xFF0000FFU && !(texA == texB),
+            "ClampToBorder keeps distinct BorderColor in PicaTextureKey");
+    // Ensure 3-bit WrapS/WrapT packing in PicaSamplerKeyHash keeps Unsupported distinct from ClampToEdge.
+    auto unsup = view;
+    unsup.NativeWrapS = 4U;
+    auto edge = view;
+    edge.NativeWrapS = 0U;
+    Require(!(MakePicaSamplerKey(unsup, 4) == MakePicaSamplerKey(edge, 4)) &&
+                samplerHash(MakePicaSamplerKey(unsup, 4)) != samplerHash(MakePicaSamplerKey(edge, 4)),
+            "3-bit PicaWrap encoding keeps Unsupported distinct from ClampToEdge in hash");
   }
   PicaTextureKeyHash textureHash;
   Require(textureHash(textureKey) == textureHash(MakePicaTextureKey(view, 0x1234)), "stable texture hash");

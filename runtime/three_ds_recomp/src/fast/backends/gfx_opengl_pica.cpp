@@ -301,16 +301,18 @@ struct PicaGlTextureKey {
     int16_t LodBiasRaw = 0;
     uint8_t MinMipLevel = 0U;
     uint8_t MaxMipLevel = 0U;
+    uint32_t BorderColor = 0U;
 
     bool operator<(const PicaGlTextureKey& other) const noexcept {
         return std::tie(ContentHash, PhysicalAddress, Width, Height, Format,
                         Type, WrapS, WrapT, MinLinear, MagLinear, MipLinear,
-                        LodBiasRaw, MinMipLevel, MaxMipLevel) <
+                        LodBiasRaw, MinMipLevel, MaxMipLevel, BorderColor) <
                std::tie(other.ContentHash, other.PhysicalAddress,
                         other.Width, other.Height, other.Format, other.Type,
                         other.WrapS, other.WrapT, other.MinLinear,
                         other.MagLinear, other.MipLinear, other.LodBiasRaw,
-                        other.MinMipLevel, other.MaxMipLevel);
+                        other.MinMipLevel, other.MaxMipLevel,
+                        other.BorderColor);
     }
 };
 
@@ -697,6 +699,7 @@ struct PicaGlCopySurface {
     uint8_t LastWrapT = 0xFFU;
     uint8_t LastMinLinear = 0xFFU;
     uint8_t LastMagLinear = 0xFFU;
+    uint32_t LastBorderColor = 0U;
 };
 
 struct PicaGlDirectRttSnapshot {
@@ -711,6 +714,7 @@ struct PicaGlDirectRttSnapshot {
     uint8_t LastWrapT = 0xFFU;
     uint8_t LastMinLinear = 0xFFU;
     uint8_t LastMagLinear = 0xFFU;
+    uint32_t LastBorderColor = 0U;
 };
 
 struct PicaGlDisplay {
@@ -1461,18 +1465,46 @@ GLenum ToPicaGlVertexType(GfxNativePicaVertexFormat format) {
 GLenum ToPicaGlWrap(uint8_t wrap) {
     switch (wrap) {
         case 0U: return GL_CLAMP_TO_EDGE;
+        case 1U: return GL_CLAMP_TO_BORDER;
         case 2U:
         case 6U:
         case 7U: return GL_REPEAT;
         case 3U: return GL_MIRRORED_REPEAT;
-        case 1U:
-            throw std::runtime_error(
-                "PICA clamp-to-border requires border color state");
         case 4U:
         case 5U:
             throw std::runtime_error("PICA asymmetric wrap is unsupported");
         default:
             throw std::runtime_error("invalid PICA texture wrap mode");
+    }
+}
+
+uint32_t EffectivePicaBorderColor(const GfxNativePicaTextureView& texture) noexcept {
+    return (texture.NativeWrapS == 1U || texture.NativeWrapT == 1U)
+               ? texture.BorderColor
+               : 0U;
+}
+
+std::array<GLfloat, 4> DecodePicaGlBorderColor(uint32_t packed) noexcept {
+    return {
+        static_cast<GLfloat>(packed & 0xFFU) / 255.0F,
+        static_cast<GLfloat>((packed >> 8U) & 0xFFU) / 255.0F,
+        static_cast<GLfloat>((packed >> 16U) & 0xFFU) / 255.0F,
+        static_cast<GLfloat>((packed >> 24U) & 0xFFU) / 255.0F,
+    };
+}
+
+void ApplyPicaGlBorderColor(const GfxNativePicaTextureView& texture) {
+    if (texture.NativeWrapS == 1U || texture.NativeWrapT == 1U) {
+        const auto border = DecodePicaGlBorderColor(texture.BorderColor);
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border.data());
+    }
+}
+
+void ApplyPicaGlSamplerBorderColor(GLuint sampler,
+                                   const GfxNativePicaTextureView& texture) {
+    if (texture.NativeWrapS == 1U || texture.NativeWrapT == 1U) {
+        const auto border = DecodePicaGlBorderColor(texture.BorderColor);
+        glSamplerParameterfv(sampler, GL_TEXTURE_BORDER_COLOR, border.data());
     }
 }
 
@@ -3265,7 +3297,7 @@ PicaGlTexture& GetPicaGlTexture(
         texture.NativeFormat, texture.NativeType, texture.NativeWrapS,
         texture.NativeWrapT, texture.MinLinear, texture.MagLinear,
         texture.MipLinear, texture.LodBiasRaw, texture.MinMipLevel,
-        texture.MaxMipLevel,
+        texture.MaxMipLevel, EffectivePicaBorderColor(texture),
     };
     auto [found, inserted] = state.Textures.try_emplace(key);
     if (perfOn) {
@@ -3418,6 +3450,7 @@ PicaGlTexture& GetPicaGlTexture(
                         ToPicaGlWrap(texture.NativeWrapS));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
                         ToPicaGlWrap(texture.NativeWrapT));
+        ApplyPicaGlBorderColor(texture);
         if (TakePicaGlOutOfMemory()) {
             throw PicaGlOutOfMemory("PICA texture allocation ran out of memory");
         }
@@ -3526,10 +3559,12 @@ GLuint ResolvePicaGlCopyTexture(
         surface.Meta.LastUsedFrame = state.Frame;
         const uint8_t minLinear = texture.MinLinear ? 1U : 0U;
         const uint8_t magLinear = texture.MagLinear ? 1U : 0U;
+        const uint32_t borderColor = EffectivePicaBorderColor(texture);
         if (surface.LastWrapS != texture.NativeWrapS ||
             surface.LastWrapT != texture.NativeWrapT ||
             surface.LastMinLinear != minLinear ||
-            surface.LastMagLinear != magLinear) {
+            surface.LastMagLinear != magLinear ||
+            surface.LastBorderColor != borderColor) {
             glBindTexture(GL_TEXTURE_2D, surface.Texture);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                             texture.MinLinear ? GL_LINEAR : GL_NEAREST);
@@ -3539,10 +3574,12 @@ GLuint ResolvePicaGlCopyTexture(
                             ToPicaGlWrap(texture.NativeWrapS));
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
                             ToPicaGlWrap(texture.NativeWrapT));
+            ApplyPicaGlBorderColor(texture);
             surface.LastWrapS = texture.NativeWrapS;
             surface.LastWrapT = texture.NativeWrapT;
             surface.LastMinLinear = minLinear;
             surface.LastMagLinear = magLinear;
+            surface.LastBorderColor = borderColor;
         }
         return surface.Texture;
     }
@@ -3562,6 +3599,7 @@ GLuint ResolvePicaGlCopyTexture(
         texture.LodBiasRaw,
         texture.MinMipLevel,
         texture.MaxMipLevel,
+        EffectivePicaBorderColor(texture),
     };
     for (const auto& group : resolution.Groups) {
         if (const auto hit = state.CopySurfaces.find(group.SurfaceIdentity);
@@ -3602,6 +3640,7 @@ GLuint ResolvePicaGlCopyTexture(
                         ToPicaGlWrap(texture.NativeWrapS));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
                         ToPicaGlWrap(texture.NativeWrapT));
+        ApplyPicaGlBorderColor(texture);
         if (!PicaRawCopy::TextureFormatCarriesAlpha(texture.NativeFormat)) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
         }
@@ -3904,6 +3943,7 @@ GLuint ResolvePicaGlDirectTargetTexture(
         snapshot.LastWrapT = 0xFFU;
         snapshot.LastMinLinear = 0xFFU;
         snapshot.LastMagLinear = 0xFFU;
+        snapshot.LastBorderColor = 0U;
     }
     if (snapshot.TargetId != best->Id ||
         snapshot.WriteSerial != best->WriteSerial) {
@@ -3923,10 +3963,12 @@ GLuint ResolvePicaGlDirectTargetTexture(
     }
     const uint8_t minLinear = texture.MinLinear ? 1U : 0U;
     const uint8_t magLinear = texture.MagLinear ? 1U : 0U;
+    const uint32_t borderColor = EffectivePicaBorderColor(texture);
     if (snapshot.LastWrapS != texture.NativeWrapS ||
         snapshot.LastWrapT != texture.NativeWrapT ||
         snapshot.LastMinLinear != minLinear ||
-        snapshot.LastMagLinear != magLinear) {
+        snapshot.LastMagLinear != magLinear ||
+        snapshot.LastBorderColor != borderColor) {
         glBindTexture(GL_TEXTURE_2D, snapshot.Texture);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                         texture.MinLinear ? GL_LINEAR : GL_NEAREST);
@@ -3936,10 +3978,12 @@ GLuint ResolvePicaGlDirectTargetTexture(
                         ToPicaGlWrap(texture.NativeWrapS));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
                         ToPicaGlWrap(texture.NativeWrapT));
+        ApplyPicaGlBorderColor(texture);
         snapshot.LastWrapS = texture.NativeWrapS;
         snapshot.LastWrapT = texture.NativeWrapT;
         snapshot.LastMinLinear = minLinear;
         snapshot.LastMagLinear = magLinear;
+        snapshot.LastBorderColor = borderColor;
     }
     snapshot.LastUsedFrame = state.Frame;
     return snapshot.Texture;
@@ -5138,6 +5182,7 @@ bool GfxRenderingAPIOGL::SubmitPicaDraw(
                                     ToPicaGlWrap(texture.NativeWrapS));
                 glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T,
                                     ToPicaGlWrap(texture.NativeWrapT));
+                ApplyPicaGlSamplerBorderColor(sampler, texture);
                 glBindSampler(texture.Slot + 1U, sampler);
                 menuNearestUnits |= 1U << texture.Slot;
             }

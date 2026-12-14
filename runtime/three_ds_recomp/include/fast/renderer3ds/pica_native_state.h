@@ -194,6 +194,10 @@ struct PicaTextureView {
     // texture's physical byte range, so the union is exactly what the producer
     // covers and a partially covered texture stays CPU-owned.
     std::span<const PicaTextureCopyReference> CopyReferences;
+    // Packed RGBA8 border color from GPUREG_TEXUNIT{0,1,2}_BORDER_COLOR
+    // (R in bits 0..7, G in 8..15, B in 16..23, A in 24..31); used when
+    // NativeWrapS or NativeWrapT selects ClampToBorder (1).
+    uint32_t BorderColor = 0;
 };
 
 // Whether a native texture format stores alpha per texel. RGB8, RGB565,

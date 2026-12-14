@@ -180,6 +180,9 @@ inline void PopulateTextureFromPage4(const uint32_t* page4,
     result.LodBiasRaw = DecodeSigned13(lod);
     result.MaxMipLevel = static_cast<uint8_t>((lod >> 16U) & 0xFU);
     result.MinMipLevel = static_cast<uint8_t>((lod >> 24U) & 0xFU);
+    // GPUREG_TEXUNIT{0,1,2}_BORDER_COLOR (0x081, 0x091, 0x099): RGBA8 packed
+    // with R in [0..7], G in [8..15], B in [16..23], A in [24..31].
+    result.BorderColor = page4[base + 0U];
 }
 
 } // namespace

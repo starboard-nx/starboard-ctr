@@ -46,6 +46,7 @@ uint64_t HashBytes(std::span<const uint8_t> bytes) {
 
 DkWrapMode ToDkWrap(PicaWrap wrap) {
     switch (wrap) {
+        case PicaWrap::ClampToBorder: return DkWrapMode_ClampToBorder;
         case PicaWrap::Repeat: return DkWrapMode_Repeat;
         case PicaWrap::MirroredRepeat: return DkWrapMode_MirroredRepeat;
         case PicaWrap::ClampToEdge:
@@ -350,6 +351,12 @@ uint32_t PicaResources::SamplerSlot(const PicaSamplerKey& key) {
     sampler.wrapMode[0] = ToDkWrap(key.WrapS);
     sampler.wrapMode[1] = ToDkWrap(key.WrapT);
     sampler.wrapMode[2] = DkWrapMode_ClampToEdge;
+    if (key.WrapS == PicaWrap::ClampToBorder || key.WrapT == PicaWrap::ClampToBorder) {
+        const auto border = DecodePicaBorderColor(key.BorderColor);
+        for (size_t i = 0U; i < 4U; ++i) {
+            sampler.borderColor[i].value_f = border[i];
+        }
+    }
     if (mAnisotropic && key.MinLinear && key.MagLinear && key.Mip == PicaMipFilter::Linear) {
         sampler.maxAnisotropy = 4.0F;
     }

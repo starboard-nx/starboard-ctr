@@ -624,9 +624,12 @@ int main(int argc, char** argv) {
     capturedDraw.Registers[0x041] = 0x0045E000U;
     capturedDraw.Registers[0x043] = 0x00469000U;
     capturedDraw.Registers[0x080] = 1U;
+    capturedDraw.Registers[0x081] = 0xAA553311U;
+    capturedDraw.Registers[0x091] = 0x12345678U;
+    capturedDraw.Registers[0x099] = 0xDEADBEEFU;
     capturedDraw.Registers[0x082] = (64U << 16U) | 64U;
     capturedDraw.Registers[0x083] =
-        (1U << 1U) | (1U << 2U) | (1U << 24U);
+        (1U << 1U) | (1U << 2U) | (1U << 8U) | (1U << 12U) | (1U << 24U);
     capturedDraw.Registers[0x084] =
         0x1F00U | (3U << 16U) | (1U << 24U);
     capturedDraw.Registers[0x085] = 0x04000140U;
@@ -691,6 +694,11 @@ int main(int argc, char** argv) {
                 decodedDraw.Scissor.Mode ==
                     Sm3dlNativeGame::Sm3dlPicaScissorMode::Disabled &&
                 decodedDraw.Textures[0].Enabled &&
+                decodedDraw.Textures[0].WrapS == 1U &&
+                decodedDraw.Textures[0].WrapT == 1U &&
+                decodedDraw.Textures[0].BorderColor == 0xAA553311U &&
+                decodedDraw.Textures[1].BorderColor == 0x12345678U &&
+                decodedDraw.Textures[2].BorderColor == 0xDEADBEEFU &&
                 decodedDraw.Textures[0].MipLinear &&
                 decodedDraw.Textures[0].LodBiasRaw == -256 &&
                 decodedDraw.Textures[0].MinMipLevel == 1U &&

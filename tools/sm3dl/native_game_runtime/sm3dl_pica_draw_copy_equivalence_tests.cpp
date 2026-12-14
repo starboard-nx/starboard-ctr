@@ -447,7 +447,8 @@ bool SameTextureState(const Sm3dlPicaTextureState& a,
            a.WrapS == b.WrapS && a.WrapT == b.WrapT &&
            a.MinLinear == b.MinLinear && a.MagLinear == b.MagLinear &&
            a.MipLinear == b.MipLinear && a.LodBiasRaw == b.LodBiasRaw &&
-           a.MinMipLevel == b.MinMipLevel && a.MaxMipLevel == b.MaxMipLevel;
+           a.MinMipLevel == b.MinMipLevel && a.MaxMipLevel == b.MaxMipLevel &&
+           a.BorderColor == b.BorderColor;
 }
 
 bool SameDrawState(const Sm3dlPicaDecodedDrawState& a,

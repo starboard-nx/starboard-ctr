@@ -177,7 +177,8 @@ struct Sm3dlPicaTextureState {
           MipLinear(false),
           LodBiasRaw(0),
           MinMipLevel(0),
-          MaxMipLevel(0) {}
+          MaxMipLevel(0),
+          BorderColor(0) {}
     explicit Sm3dlPicaTextureState(Sm3dlPicaUninitializedTag) noexcept {}
 
     bool Enabled;
@@ -194,6 +195,7 @@ struct Sm3dlPicaTextureState {
     int16_t LodBiasRaw;
     uint8_t MinMipLevel;
     uint8_t MaxMipLevel;
+    uint32_t BorderColor;
 };
 
 uint8_t Sm3dlPicaTextureMipLevelCount(
