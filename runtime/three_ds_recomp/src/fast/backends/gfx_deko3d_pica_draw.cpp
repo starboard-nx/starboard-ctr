@@ -1157,7 +1157,10 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
     std::string why;
     if (!mTargets.PlanRawCopy(transfer, sourceKey, sourceTarget, plan, alreadyHandled, needsGuestComplete, &why)) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
-            Deko3d::Log("raw copy rejected: %s", why.c_str());
+            Deko3d::Log("raw copy rejected: %s (ns %llu, %08x -> %08x, bytes %u, in %ux%u, out %ux%u)", why.c_str(),
+                        static_cast<unsigned long long>(transfer.RenderTargetNamespace), transfer.InputPhysicalAddress,
+                        transfer.OutputPhysicalAddress, transfer.TextureCopyBytes, transfer.InputWidth,
+                        transfer.InputHeight, transfer.OutputWidth, transfer.OutputHeight);
         }
         if (error != nullptr) {
             *error = why;
@@ -1198,9 +1201,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     if (transfer.TextureCopyBytes != 0U) {
         return SubmitPicaRawTextureCopy(transfer, error);
     }
-    const auto reject = [&](const char* why) {
+    const auto reject = [&](const char* why, const PicaTargetKey* srcKey = nullptr) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
-            Deko3d::Log("transfer rejected: %s", why);
+            Deko3d::Log("transfer rejected: %s (ns %llu, %08x %ux%u+%u -> %08x %ux%u, flags %08x, src %ux%u)", why,
+                        static_cast<unsigned long long>(transfer.RenderTargetNamespace), transfer.InputPhysicalAddress,
+                        transfer.InputWidth, transfer.InputHeight, transfer.InputLineOffset,
+                        transfer.OutputPhysicalAddress, transfer.OutputWidth, transfer.OutputHeight, transfer.Flags,
+                        srcKey != nullptr ? srcKey->Width : 0U, srcKey != nullptr ? srcKey->Height : 0U);
         }
         if (error != nullptr) {
             *error = why;
@@ -1222,7 +1229,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         return true;
     }
     EnsureFrame();
-    const auto [key, source] = mTargets.FindColor(transfer.RenderTargetNamespace, transfer.InputPhysicalAddress);
+    const auto [key, source] =
+        mTargets.FindColor(transfer.RenderTargetNamespace, transfer.InputPhysicalAddress, transfer.InputWidth,
+                           transfer.InputHeight, transfer.InputLineOffset, transfer.OutputHeight);
     if (source == nullptr) {
         if (transfer.Present) {
             BindWindowTarget(); // the window still shows the clear
@@ -1237,7 +1246,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         if (transfer.Present) {
             BindWindowTarget();
         }
-        return reject(plan.Error);
+        return reject(plan.Error, key);
     }
     // The display image is only ever read by the scanout of this call or of
     // a later call with the same copy identity, so it always equals the

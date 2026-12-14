@@ -785,6 +785,25 @@ void TestTransferAndScanout() {
                 sub169.AllocHeight == 1536U,
             "sub-rect transfer (16:9 widened target) preserves full 320 rows proportionally");
   }
+  // Shared colour VRAM target ranking: exact match > containing target > fallback.
+  {
+    // Top 480x400 and bottom 240x320 sharing one colour address:
+    Require(PicaTransferTargetMatchTier(480, 400, 480, 400, 0, 400) == 2U, "exact 480x400 transfer matches tier 2");
+    Require(PicaTransferTargetMatchTier(240, 320, 480, 400, 0, 400) == 0U, "smaller target is tier 0 for 480x400");
+    Require(PicaTransferTargetMatchTier(240, 320, 240, 320, 0, 320) == 2U, "exact 240x320 transfer matches tier 2");
+    Require(PicaTransferTargetMatchTier(480, 400, 240, 320, 0, 320) == 1U,
+            "larger target is tier 1 (containing) for 240x320");
+    // Padded 256x512 top target vs 240x320 bottom target at the same address:
+    Require(PicaTransferTargetMatchTier(256, 512, 256, 512, 0, 400) == 2U, "exact 256x512 transfer matches tier 2");
+    Require(PicaTransferTargetMatchTier(240, 320, 256, 512, 0, 400) == 0U, "240x320 is tier 0 for 256x512");
+    // Offset sub-rectangle transfer (offset 80, output height 320):
+    Require(PicaTransferTargetMatchTier(240, 400, 240, 400, 80, 320) == 2U,
+            "240x400 target covers offset 80 + 320 rows at tier 2");
+    Require(PicaTransferTargetMatchTier(240, 320, 240, 400, 80, 320) == 1U,
+            "240x320 target is only tier 1 for offset 80 + 320");
+    Require(PicaTransferTargetMatchTier(240, 80, 240, 400, 80, 320) == 0U,
+            "target shorter than InputLineOffset is tier 0");
+  }
 }
 
 void TestLogSchedule() {

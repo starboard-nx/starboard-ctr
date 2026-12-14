@@ -413,9 +413,13 @@ PicaTarget* PicaTargets::Get(const PicaTargetKey& key, bool* created) {
     return &stored;
 }
 
-std::pair<const PicaTargetKey*, PicaTarget*> PicaTargets::FindColor(uint64_t targetNamespace, uint32_t colorAddress) {
+std::pair<const PicaTargetKey*, PicaTarget*> PicaTargets::FindColor(uint64_t targetNamespace, uint32_t colorAddress,
+                                                                    uint32_t inputWidth, uint32_t inputHeight,
+                                                                    uint32_t inputLineOffset, uint32_t outputHeight) {
     const PicaTargetKey* bestKey = nullptr;
     PicaTarget* best = nullptr;
+    uint32_t bestTier = 0U;
+    const bool matchDimensions = inputWidth != 0U && inputHeight != 0U;
     const auto order = [](const PicaTargetKey& key) {
         return std::tie(key.Namespace, key.ColorAddress, key.DepthAddress, key.Width, key.Height, key.ColorFormat,
                         key.DepthFormat);
@@ -424,9 +428,19 @@ std::pair<const PicaTargetKey*, PicaTarget*> PicaTargets::FindColor(uint64_t tar
         if (key.Namespace != targetNamespace || key.ColorAddress != colorAddress) {
             continue;
         }
-        if (bestKey == nullptr || order(key) < order(*bestKey)) {
+        const uint32_t tier = matchDimensions
+                                  ? PicaTransferTargetMatchTier(key.Width, key.Height, inputWidth, inputHeight,
+                                                                inputLineOffset, outputHeight)
+                                  : 0U;
+        const bool better =
+            bestKey == nullptr || tier > bestTier ||
+            (tier == bestTier &&
+             (target.WriteSerial > best->WriteSerial ||
+              (target.WriteSerial == best->WriteSerial && order(key) < order(*bestKey))));
+        if (better) {
             bestKey = &key;
             best = &target;
+            bestTier = tier;
         }
     }
     if (best != nullptr) {

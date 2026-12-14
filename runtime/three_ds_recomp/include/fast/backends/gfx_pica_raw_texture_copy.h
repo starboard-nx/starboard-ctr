@@ -131,6 +131,48 @@ inline bool WalkRawCopySpans(const Renderer3ds::PicaDisplayTransferView& transfe
     return !spans.empty();
 }
 
+// On a 3DS tiled colour target (8x8 Morton tiles), each 8x8 tile occupies
+// 64 * bpp contiguous bytes. Any coalesced span aligned to whole 8x8 tiles
+// (including sub-row rectangles out of wider power-of-two padded targets)
+// maps cleanly onto tiled blit regions via BuildPicaTiledTextureCopyRegions.
+[[nodiscard]] inline bool CoversWholeSourceTiles(std::span<const Renderer3ds::PicaRawCopySpan> spans,
+                                                 uint32_t sourceAddress, uint32_t sourceWidth, uint32_t sourceHeight,
+                                                 uint8_t sourceColorFormat) noexcept {
+    if (spans.empty() || sourceWidth == 0U || sourceHeight == 0U || sourceWidth % 8U != 0U ||
+        sourceHeight % 8U != 0U || sourceColorFormat > 4U) {
+        return false;
+    }
+    const uint64_t bpp = ColorBytesPerPixel(sourceColorFormat);
+    const uint64_t tileBytes = uint64_t{64U} * bpp;
+    const uint64_t sourceEnd = uint64_t{sourceAddress} + uint64_t{sourceWidth} * sourceHeight * bpp;
+    if (tileBytes == 0U || sourceEnd > (uint64_t{1} << 32U)) {
+        return false;
+    }
+    uint64_t runStart = spans.front().SourceAddress;
+    uint64_t runEnd = runStart;
+    for (const auto& span : spans) {
+        if (span.ByteCount == 0U || span.SourceAddress < sourceAddress) {
+            return false;
+        }
+        const uint64_t spanStart = span.SourceAddress;
+        const uint64_t spanEnd = spanStart + span.ByteCount;
+        if (spanEnd > sourceEnd || spanStart < runEnd) {
+            return false;
+        }
+        if (spanStart == runEnd) {
+            runEnd = spanEnd;
+            continue;
+        }
+        if ((runStart - sourceAddress) % tileBytes != 0U || (runEnd - runStart) % tileBytes != 0U) {
+            return false;
+        }
+        runStart = spanStart;
+        runEnd = spanEnd;
+    }
+    return runEnd > runStart && (runStart - sourceAddress) % tileBytes == 0U &&
+           (runEnd - runStart) % tileBytes == 0U;
+}
+
 // On a 3DS tiled colour target (8x8 Morton tiles), 8 native rows across the
 // target's full width form one contiguous tile-row of Width * 8 * bpp bytes.
 // Adjacent source spans are coalesced first so a strided destination
@@ -264,8 +306,8 @@ inline bool PlanRawTextureCopy(const Renderer3ds::PicaDisplayTransferView& trans
         }
     }
 
-    if (!CoversWholeSourceRows(out.Spans, source->ColorAddress, source->Width, source->Height, source->ColorFormat)) {
-        return fail("raw PICA copy does not cover whole rows of its source target");
+    if (!CoversWholeSourceTiles(out.Spans, source->ColorAddress, source->Width, source->Height, source->ColorFormat)) {
+        return fail("raw PICA copy does not cover whole 8x8 tiles of its source target");
     }
 
     out.SourceTargetIndex = source->Index;

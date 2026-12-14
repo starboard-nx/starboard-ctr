@@ -124,9 +124,13 @@ class PicaTargets {
         ++target.Version;
         target.WriteSerial = mNextWriteSerial++;
     }
-    // The target a transfer or clear names: the smallest key (GL's std::map
-    // order) of the namespace with that colour address.
-    std::pair<const PicaTargetKey*, PicaTarget*> FindColor(uint64_t targetNamespace, uint32_t colorAddress);
+    // The target a display transfer reads: among targets at (namespace, colour
+    // address), prefers exact native dimension matches, then containing targets,
+    // then the most recently written target (with deterministic key tie-break).
+    std::pair<const PicaTargetKey*, PicaTarget*> FindColor(uint64_t targetNamespace, uint32_t colorAddress,
+                                                           uint32_t inputWidth = 0U, uint32_t inputHeight = 0U,
+                                                           uint32_t inputLineOffset = 0U,
+                                                           uint32_t outputHeight = 0U);
     template <typename F> void ForEach(F&& visit) {
         for (auto& [key, target] : mTargets) {
             visit(key, target);

@@ -434,6 +434,35 @@ struct PicaFillCoverage {
 
 // ---- display transfer -------------------------------------------------------
 
+// Ranks render targets sharing a colour VRAM address with a display transfer:
+//   2 = exact native dimension match (or exact width covering offset + output)
+//   1 = containing target (sub-rectangle transfer inside a larger target)
+//   0 = fallback (mismatched dimensions before the matching target exists)
+[[nodiscard]] constexpr uint32_t PicaTransferTargetMatchTier(
+    uint32_t targetWidth, uint32_t targetHeight, uint32_t inputWidth, uint32_t inputHeight,
+    uint32_t inputLineOffset, uint32_t outputHeight) noexcept {
+    if (inputLineOffset == 0U) {
+        if (targetWidth == inputWidth && targetHeight == inputHeight) {
+            return 2U;
+        }
+        if (targetWidth >= inputWidth && targetHeight >= inputHeight) {
+            return 1U;
+        }
+        return 0U;
+    }
+    if (targetHeight <= inputLineOffset) {
+        return 0U;
+    }
+    const uint32_t neededHeight = inputLineOffset + std::max(outputHeight, uint32_t{1U});
+    if (targetWidth == inputWidth && targetHeight >= neededHeight) {
+        return 2U;
+    }
+    if (targetWidth >= inputWidth) {
+        return 1U;
+    }
+    return 0U;
+}
+
 struct PicaTransferPlan {
     bool Valid = false;
     const char* Error = nullptr;

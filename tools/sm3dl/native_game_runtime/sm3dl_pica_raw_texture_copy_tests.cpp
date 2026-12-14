@@ -114,12 +114,21 @@ void TestSpanWalkAndWholeRowCoverage() {
     partialRow.TextureCopyBytes = 4096U * 16U;
     Require(WalkRawCopySpans(partialRow, spans, inputEnd, outputEnd, &error), "partial-row spans walk");
     Require(!CoversWholeSourceRows(spans, 0x18000080U, 240U, 400U, 0U), "partial-row copy rejected as whole-row");
+    Require(CoversWholeSourceTiles(spans, 0x18000080U, 240U, 400U, 0U),
+            "partial-row 8x8 tile-aligned copy accepted by CoversWholeSourceTiles");
 
-    // Single 8x8 tile (256 bytes) and unaligned start.
+    // Single 8x8 tile (256 bytes), unaligned tile start, and split-tile byte count.
     const std::vector<PicaRawCopySpan> oneTile{{0x18000080U, 0x18300000U, 256U}};
     Require(!CoversWholeSourceRows(oneTile, 0x18000080U, 240U, 400U, 0U), "single tile is not a whole row");
+    Require(CoversWholeSourceTiles(oneTile, 0x18000080U, 240U, 400U, 0U), "single 8x8 tile covers whole tiles");
     const std::vector<PicaRawCopySpan> unaligned{{0x18000080U + 256U, 0x18300000U, 7680U}};
     Require(!CoversWholeSourceRows(unaligned, 0x18000080U, 240U, 400U, 0U), "unaligned start rejected");
+    Require(CoversWholeSourceTiles(unaligned, 0x18000080U, 240U, 400U, 0U),
+            "tile-aligned offset accepted as whole tiles");
+    const std::vector<PicaRawCopySpan> splitTile{{0x18000080U + 64U, 0x18300000U, 256U}};
+    Require(!CoversWholeSourceTiles(splitTile, 0x18000080U, 240U, 400U, 0U), "split-tile offset rejected");
+    const std::vector<PicaRawCopySpan> partialTile{{0x18000080U, 0x18300000U, 128U}};
+    Require(!CoversWholeSourceTiles(partialTile, 0x18000080U, 240U, 400U, 0U), "sub-tile byte count rejected");
 
     // Invalid transfer parameters.
     PicaDisplayTransferView bad = linear;
@@ -193,6 +202,24 @@ void TestTargetSelection() {
     Require(!PlanRawTextureCopy(aliasCopy, targets, false, plan, &error) &&
                 error.find("aliases") != std::string::npos,
             "destination overlapping active attachment rejected");
+
+    // Sub-row tile-aligned copy out of a wider padded target (240x400 out of 512x400).
+    PicaDisplayTransferView subRow{};
+    subRow.CompletionId = 21U;
+    subRow.RenderTargetNamespace = 2U;
+    subRow.InputPhysicalAddress = 0x1829BFC0U;
+    subRow.OutputPhysicalAddress = 0x18600000U;
+    subRow.InputWidth = (240U * 8U * 4U) / 16U;
+    subRow.InputHeight = ((512U - 240U) * 8U * 4U) / 16U;
+    subRow.OutputWidth = (240U * 8U * 4U) / 16U;
+    subRow.OutputHeight = (16U * 8U * 4U) / 16U;
+    subRow.TextureCopyBytes = 240U * 400U * 4U;
+    const std::vector<TargetCandidate> wideTargets{
+        {0U, 2U, 0x1829BFC0U, 512U, 400U, 0U, 7U},
+    };
+    Require(PlanRawTextureCopy(subRow, wideTargets, false, plan, &error) && plan.SourceTargetIndex == 0U &&
+                plan.Spans.size() == 50U,
+            "sub-row tile-aligned copy from wider padded target plans cleanly");
 }
 
 void TestConsumerResolutionAndScaling() {
@@ -507,6 +534,98 @@ void TestRowOrientationAgainstNativeOracle() {
         }
     }
     Require(derived == oracleDecoded, "flipped capture + unflipped region blit matches native encode + decode pixel-for-pixel");
+
+    // Sub-row oracle: copy a 16x24 tile-aligned sub-rectangle out of a 32x24 source target.
+    {
+        constexpr uint32_t kWideSrcW = 32U;
+        std::vector<uint8_t> wideAttachment(kWideSrcW * kSrcH * 4U);
+        for (uint32_t wy = 0U; wy < kSrcH; ++wy) {
+            for (uint32_t wx = 0U; wx < kWideSrcW; ++wx) {
+                auto* px = wideAttachment.data() + (wy * kWideSrcW + wx) * 4U;
+                px[0] = static_cast<uint8_t>(wx * 7U + 5U);
+                px[1] = static_cast<uint8_t>(wy * 13U + 11U);
+                px[2] = static_cast<uint8_t>((wx + wy) * 3U);
+                px[3] = 255U;
+            }
+        }
+        const std::vector<uint8_t> wideNativeSrc =
+            Fast::Renderer3ds::EncodePicaFramebuffer(wideAttachment, kWideSrcW, kSrcH, kWideSrcW, kSrcH, 0U);
+        PicaDisplayTransferView subCopy{};
+        subCopy.CompletionId = 2U;
+        subCopy.RenderTargetNamespace = 2U;
+        subCopy.AfterDrawSubmissionId = 2U;
+        subCopy.InputPhysicalAddress = 0x18000000U;
+        subCopy.OutputPhysicalAddress = 0x18100000U;
+        subCopy.InputWidth = (kSrcW * 8U * 4U) / 16U;
+        subCopy.InputHeight = ((kWideSrcW - kSrcW) * 8U * 4U) / 16U;
+        subCopy.OutputWidth = (kSrcW * 8U * 4U) / 16U;
+        subCopy.OutputHeight = ((kDstW - kSrcW) * 8U * 4U) / 16U;
+        subCopy.TextureCopyBytes = kSrcW * kSrcH * 4U;
+
+        const std::vector<TargetCandidate> wideCandidate{{0U, 2U, 0x18000000U, kWideSrcW, kSrcH, 0U, 1U}};
+        RawCopyPlan subPlan;
+        std::string planErr;
+        Require(PlanRawTextureCopy(subCopy, wideCandidate, false, subPlan, &planErr),
+                "sub-row oracle copy plans cleanly");
+        std::vector<uint8_t> subNativeDst(kDstW * kDstH * 4U, 0U);
+        for (const auto& span : subPlan.Spans) {
+            std::memcpy(subNativeDst.data() + (span.DestinationAddress - subCopy.OutputPhysicalAddress),
+                        wideNativeSrc.data() + (span.SourceAddress - subCopy.InputPhysicalAddress), span.ByteCount);
+        }
+        std::vector<uint8_t> subOracleDecoded;
+        Require(Sm3dl::Renderer::DecodePicaTextureRgba8(0U, kDstW, kDstH, subNativeDst, subOracleDecoded, &decodeError),
+                "sub-row oracle texture decodes");
+
+        std::vector<uint8_t> wideCopySurface(kWideSrcW * kSrcH * 4U);
+        for (uint32_t y = 0U; y < kSrcH; ++y) {
+            std::memcpy(wideCopySurface.data() + y * kWideSrcW * 4U,
+                        wideAttachment.data() + (kSrcH - 1U - y) * kWideSrcW * 4U, kWideSrcW * 4U);
+        }
+        CopySurfaceMeta subMeta;
+        subMeta.Identity = 2U;
+        subMeta.Namespace = 2U;
+        subMeta.CompletionId = 2U;
+        subMeta.AfterDrawSubmissionId = 2U;
+        subMeta.SourceAddress = subCopy.InputPhysicalAddress;
+        subMeta.SourceWidth = kWideSrcW;
+        subMeta.SourceHeight = kSrcH;
+        subMeta.SourceFormat = 0U;
+        subMeta.ImageWidth = kWideSrcW;
+        subMeta.ImageHeight = kSrcH;
+        subMeta.Spans = subPlan.Spans;
+
+        std::vector<PicaTextureCopyReference> subRefs;
+        for (const auto& span : subPlan.Spans) {
+            subRefs.push_back({2U, 2U, span.DestinationAddress, span.ByteCount});
+        }
+        PicaTextureView subView{};
+        subView.PhysicalAddress = subCopy.OutputPhysicalAddress;
+        subView.Width = kDstW;
+        subView.Height = kDstH;
+        subView.NativeFormat = 0U;
+        subView.CopyReferences = subRefs;
+
+        CopyConsumerResolution subRes;
+        Require(ResolveCopyConsumer(
+                    subView, 2U, 1U, [&](const ProducerKey&) { return &subMeta; }, subRes),
+                "sub-row GPU copy consumer resolves");
+        Require(subRes.Groups.size() == 1U && subRes.Groups[0].Regions.size() == 1U &&
+                    subRes.Groups[0].Regions[0].Width == kSrcW && subRes.Groups[0].Regions[0].Height == kSrcH,
+                "sub-row tiles coalesce into exact 16x24 region");
+        std::vector<uint8_t> subDerived(kDstW * kDstH * 4U, 0U);
+        for (const auto& region : subRes.Groups[0].Regions) {
+            const ScaledBlitRect rect =
+                ScaleCopyRegion(region, subMeta, subView.Width, subView.Height, subRes.ImageWidth, subRes.ImageHeight);
+            const uint32_t w = rect.DestinationX1 - rect.DestinationX0;
+            const uint32_t h = rect.DestinationY1 - rect.DestinationY0;
+            for (uint32_t ry = 0U; ry < h; ++ry) {
+                std::memcpy(subDerived.data() + ((rect.DestinationY0 + ry) * kDstW + rect.DestinationX0) * 4U,
+                            wideCopySurface.data() + ((rect.SourceY0 + ry) * kWideSrcW + rect.SourceX0) * 4U, w * 4U);
+            }
+        }
+        Require(subDerived == subOracleDecoded,
+                "sub-row flipped capture + region blit matches native encode + decode pixel-for-pixel");
+    }
 }
 
 void TestPinAndRetireRules() {

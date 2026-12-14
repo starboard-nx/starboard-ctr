@@ -5357,13 +5357,22 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
             throw std::runtime_error("PICA display transfer mode is unsupported");
         }
         GlPerf::Mark(GlPerf::Stage::Transfer);
-        const auto source = std::find_if(
-            mNativePica->Targets.begin(), mNativePica->Targets.end(),
-            [&](const auto& entry) {
-                return entry.first.Namespace == transfer.RenderTargetNamespace &&
-                       entry.first.ColorAddress ==
-                           transfer.InputPhysicalAddress;
-            });
+        auto source = mNativePica->Targets.end();
+        uint32_t bestTier = 0U;
+        for (auto it = mNativePica->Targets.begin(); it != mNativePica->Targets.end(); ++it) {
+            if (it->first.Namespace != transfer.RenderTargetNamespace ||
+                it->first.ColorAddress != transfer.InputPhysicalAddress) {
+                continue;
+            }
+            const uint32_t tier = Fast::Deko3d::PicaTransferTargetMatchTier(
+                it->first.Width, it->first.Height, transfer.InputWidth, transfer.InputHeight,
+                transfer.InputLineOffset, transfer.OutputHeight);
+            if (source == mNativePica->Targets.end() || tier > bestTier ||
+                (tier == bestTier && it->second.WriteSerial > source->second.WriteSerial)) {
+                source = it;
+                bestTier = tier;
+            }
+        }
         if (source == mNativePica->Targets.end()) {
             throw std::runtime_error("PICA display transfer source is missing");
         }
