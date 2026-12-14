@@ -1088,6 +1088,161 @@ int main() {
                   "B37 ab_cycle: clearing cycle bit returns rigid blend to on");
         }
 
+        // 3f. Constant-indexed single-bone draw sharing a MOVA vertex shader:
+        //     when the MOVA bone index comes solely from a PerInstance (fixed)
+        //     attribute, only the actually-read 3-row slot (c25..c27) is SLERPed,
+        //     never scanning stale leftover palette registers in c28..c85.
+        //     Covers both standard anisotropic scale (120, 300, 120) and tall
+        //     cylinders (120, 500, 120) exceeding the 4x rigid scale ratio.
+        for (int scaleCase = 0; scaleCase < 2; ++scaleCase) {
+            const float sy = scaleCase == 0 ? 300.0F : 500.0F;
+            const float turnDeg = scaleCase == 0 ? 155.0F : 168.0F;
+            const auto mkSwiz = [](uint32_t mask) -> uint32_t {
+                // Identity swizzle (xyzw) for src1 and src2 with write mask.
+                constexpr uint32_t kId = (0U << 6U) | (1U << 4U) | (2U << 2U) | 3U;
+                return (mask & 0xFU) | (kId << 5U) | (kId << 14U);
+            };
+            auto fixedIndexProg = Program(true, true);
+            fixedIndexProg->AffineLayout = {};
+            fixedIndexProg->ProgramWords = std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                // MUL r1, c93, v7  (desc 0: full xyzw)
+                (0x08U << 26U) | (17U << 21U) | ((0x20U + 93U) << 12U) | (7U << 7U) | 0U,
+                // MOVA a0.x, r1    (desc 1: x mask)
+                (0x12U << 26U) | (17U << 12U) | 1U,
+                // DP4 r7.x/y/z, c25[a0.x]..c27[a0.x], v0
+                (0x02U << 26U) | (23U << 21U) | (1U << 19U) | ((0x20U + 25U) << 12U) | (0U << 7U) | 1U,
+                (0x02U << 26U) | (23U << 21U) | (1U << 19U) | ((0x20U + 26U) << 12U) | (0U << 7U) | 2U,
+                (0x02U << 26U) | (23U << 21U) | (1U << 19U) | ((0x20U + 27U) << 12U) | (0U << 7U) | 3U,
+                // DP4 o0.x, c86, r7
+                (0x02U << 26U) | (0U << 21U) | ((0x20U + 86U) << 12U) | (23U << 7U) | 1U,
+                // END
+                0x22U << 26U,
+            });
+            fixedIndexProg->SwizzleWords = std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                mkSwiz(0xFU), mkSwiz(0x8U), mkSwiz(0x4U), mkSwiz(0x2U),
+            });
+            const Kind fixedIndexKind{"fixed-mova single bone", fixedIndexProg, 9U + static_cast<uint64_t>(scaleCase), false};
+
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 140U + static_cast<uint64_t>(scaleCase * 2);
+            f1.Sequence = f0.Sequence + 1U;
+            auto d0 = Draw(1U, 210U + static_cast<uint64_t>(scaleCase), fixedIndexKind, 0.0F, 1.0F, 0.0F);
+            auto d1 = Draw(2U, 210U + static_cast<uint64_t>(scaleCase), fixedIndexKind, 0.0F, 1.0F, 0.0F);
+            for (size_t r = 0; r < 0x56U; ++r) {
+                d0.VertexShader.Uniforms.Floats[r] = {};
+                d1.VertexShader.Uniforms.Floats[r] = {};
+            }
+            d0.VertexShader.Uniforms.Floats[93] = {3.0F, 3.0F, 3.0F, 3.0F};
+            d1.VertexShader.Uniforms.Floats[93] = {3.0F, 3.0F, 3.0F, 3.0F};
+
+            // Attach PerVertex v0 (position) and PerInstance fixed v7 = {0,0,0,0} (bone index 0).
+            const auto attachAttrs = [](Sm3dlPicaVulkanDrawPlan& plan) {
+                Sm3dlPicaVulkanVertexBinding vtxBind;
+                vtxBind.Binding = 0U;
+                vtxBind.ByteStride = 12U;
+                vtxBind.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                vtxBind.Bytes.assign(36U, 0U);
+                Sm3dlPicaVulkanVertexBinding instBind;
+                instBind.Binding = 1U;
+                instBind.ByteStride = 16U;
+                instBind.InputRate = Sm3dlPicaVertexInputRate::PerInstance;
+                instBind.Bytes.assign(16U, 0U);
+                plan.VertexBindings.push_back(std::move(vtxBind));
+                plan.VertexBindings.push_back(std::move(instBind));
+                plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+                plan.VertexAttributes.push_back({7U, 1U, Sm3dlPicaVertexFormat::Float, 4U, 0U});
+            };
+            attachAttrs(d0);
+            attachAttrs(d1);
+
+            // Active bone 0 at c25..c27: rotating Y-axis cylinder volume.
+            putMatrix(d0, 25U, makeTrs({0.0F, 1.0F, 0.0F}, -17.0F, {120.0F, sy, 120.0F}, {298.0F, 10.0F, -231.0F}));
+            putMatrix(d1, 25U, makeTrs({0.0F, 1.0F, 0.0F}, -17.0F + turnDeg, {120.0F, sy, 120.0F}, {300.0F, 14.0F, -233.0F}));
+            // Stale leftover changed bone at c28..c30 from an unrelated earlier draw.
+            putMatrix(d0, 28U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {548.0F, 9.0F, 66.0F}));
+            putMatrix(d1, 28U, makeTrs({0.0F, 1.0F, 0.0F}, 150.0F, {1.0F, 1.0F, 1.0F}, {560.0F, 9.0F, 68.0F}));
+            // Stale leftover singular garbage right at c31..c33 (previously caused atomic rollback!).
+            d0.VertexShader.Uniforms.Floats[31] = {0.834F, -0.515F, -0.199F, 552.853F};
+            d1.VertexShader.Uniforms.Floats[31] = {0.557F, -0.823F, -0.111F, 578.506F};
+            d0.VertexShader.Uniforms.Floats[32] = {-152.0F, 0.0F, 0.0F, 1.0F};
+            d1.VertexShader.Uniforms.Floats[32] = {-152.0F, 0.0F, 0.0F, 1.0F};
+            d0.VertexShader.Uniforms.Floats[33] = {99.0F, 0.0F, -1.0F, 0.0F};
+            d1.VertexShader.Uniforms.Floats[33] = {99.0F, 0.0F, -1.0F, 0.0F};
+
+            f0.Draws.push_back(std::move(d0));
+            f1.Draws.push_back(std::move(d1));
+
+            Sm3dlPicaVisualTransitionStats statsOn;
+            Sm3dlPicaVisualFrameViewSample sampleOn;
+            SetSm3dlPicaVisualRigidMatrixBlendOverride(1);
+            Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, statsOn, sampleOn) &&
+                      sampleOn.Draws.size() == 1U,
+                  "B37 fixed-mova: single-bone draw with stale c28..c33 samples");
+            const auto& uOn = sampleOn.Draws[0].VertexUniforms->Floats;
+            Check(checkOrthogonalAndLength(uOn, 25U, {120.0F, sy, 120.0F}, false) &&
+                      Near(uOn[25][3], 299.0F) && Near(uOn[26][3], 12.0F) && Near(uOn[27][3], -232.0F),
+                  scaleCase == 0
+                      ? "B37 fixed-mova: 155-deg (120,300,120) volume SLERPs without radius collapse despite stale c28..c33"
+                      : "B37 fixed-mova: 168-deg tall (120,500,120) volume SLERPs without radius collapse despite stale c28..c33");
+            // Stale unused c28..c30 must stay linearly blended (radius collapses to cos(75 deg) ~= 0.259).
+            const float staleCol0Len =
+                std::sqrt(uOn[28][0] * uOn[28][0] + uOn[29][0] * uOn[29][0] + uOn[30][0] * uOn[30][0]);
+            Check(staleCol0Len < 0.35F,
+                  "B37 fixed-mova: unread stale registers c28..c30 are not touched");
+        }
+
+        // 3g. Multi-bone palette gap checkpointing: if an unchanged non-matrix gap
+        //     (c31..c33) is followed by a changed stale triple that passes polar
+        //     decomposition (c34..c36) and then a failing stale triple (c37..c39),
+        //     only the incomplete post-gap tail is dropped; valid pre-gap bones
+        //     (c25..c27) must remain SLERPed instead of rolling back to linear.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 146U;
+            f1.Sequence = 147U;
+            auto d0 = Draw(1U, 212U, skinned, 0.0F, 1.0F, 0.0F);
+            auto d1 = Draw(2U, 212U, skinned, 0.0F, 1.0F, 0.0F);
+            for (size_t r = 0; r < 0x56U; ++r) {
+                d0.VertexShader.Uniforms.Floats[r] = {};
+                d1.VertexShader.Uniforms.Floats[r] = {};
+            }
+            // Active bone 0 at c25..c27: 155-degree Y turn.
+            putMatrix(d0, 25U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {10.0F, 20.0F, 30.0F}));
+            putMatrix(d1, 25U, makeTrs({0.0F, 1.0F, 0.0F}, 155.0F, {1.0F, 1.0F, 1.0F}, {12.0F, 20.0F, 32.0F}));
+            // Unchanged valid bone 1 at c28..c30.
+            putMatrix(d0, 28U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}));
+            putMatrix(d1, 28U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}));
+            // Unchanged non-transform gap at c31..c33 (det == 0).
+            d0.VertexShader.Uniforms.Floats[31] = {0.0F, 0.0F, 1.0F, 0.0F};
+            d1.VertexShader.Uniforms.Floats[31] = {0.0F, 0.0F, 1.0F, 0.0F};
+            d0.VertexShader.Uniforms.Floats[32] = {-152.0F, 0.0F, 0.0F, 1.0F};
+            d1.VertexShader.Uniforms.Floats[32] = {-152.0F, 0.0F, 0.0F, 1.0F};
+            d0.VertexShader.Uniforms.Floats[33] = {99.0F, 0.0F, -1.0F, 0.0F};
+            d1.VertexShader.Uniforms.Floats[33] = {99.0F, 0.0F, -1.0F, 0.0F};
+            // Post-gap changed stale triple at c34..c36 that passes rigid/polar.
+            putMatrix(d0, 34U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}));
+            putMatrix(d1, 34U, makeTrs({0.0F, 1.0F, 0.0F}, 150.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}));
+            // Post-gap failing stale triple at c37..c39 (singular det == 0).
+            d0.VertexShader.Uniforms.Floats[37] = {1.0F, 0.0F, 0.0F, 0.0F};
+            d1.VertexShader.Uniforms.Floats[37] = {3.0F, 0.0F, 0.0F, 0.0F};
+            f0.Draws.push_back(std::move(d0));
+            f1.Draws.push_back(std::move(d1));
+
+            Sm3dlPicaVisualTransitionStats statsOn;
+            Sm3dlPicaVisualFrameViewSample sampleOn;
+            SetSm3dlPicaVisualRigidMatrixBlendOverride(1);
+            Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, statsOn, sampleOn) &&
+                      sampleOn.Draws.size() == 1U,
+                  "B37 gap checkpoint: palette with post-gap accidental matrix + failure samples");
+            const auto& uOn = sampleOn.Draws[0].VertexUniforms->Floats;
+            Check(checkOrthogonalAndLength(uOn, 25U, {1.0F, 1.0F, 1.0F}, false),
+                  "B37 gap checkpoint: pre-gap bone c25..c27 remains SLERPed");
+            const float postGapLen =
+                std::sqrt(uOn[34][0] * uOn[34][0] + uOn[35][0] * uOn[35][0] + uOn[36][0] * uOn[36][0]);
+            Check(postGapLen < 0.35F,
+                  "B37 gap checkpoint: incomplete post-gap tail c34..c36 is rolled back to linear");
+        }
+
         // 4. Lead mode (alpha = 1.5) extrapolates a turning model-view matrix rigidly.
         {
             Sm3dlPicaVisualFrame f0, f1;
