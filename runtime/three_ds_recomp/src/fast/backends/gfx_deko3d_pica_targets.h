@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -31,9 +32,7 @@ namespace Fast::Deko3d {
 struct PicaTarget {
     DkMemBlock Memory = nullptr;
     DkImage Color{};
-    DkImage DepthStencil{};
     DkImageView ColorView{};
-    DkImageView DepthView{};
     // Drawn extent; below Alloc while dynamic resolution lowers the scale
     // (the bottom-left sub-rectangle of the same images).
     PicaTargetExtent Extent;
@@ -47,9 +46,9 @@ struct PicaTarget {
     uint64_t Id = 0;
     uint64_t Version = 0;
     uint64_t WriteSerial = 0;
-    // Highest PendingPicaFill serial already observed by this target.
+    // Highest PendingPicaFill serial already observed by this colour surface.
     uint64_t AppliedFillSerial = 0;
-    // Size of Memory (colour + depth/stencil): the live-memory figure.
+    // Size of Memory (colour): the live-memory figure.
     uint64_t Bytes = 0;
     // The last frame a draw, transfer or copy used it (RenderTargetPolicy).
     uint64_t LastUsedFrame = 0;
@@ -57,6 +56,19 @@ struct PicaTarget {
     // (kMaxImages: none); the Version the GPU was last told to sample.
     uint32_t ColorSlot = PicaResources::kMaxImages;
     uint64_t SampledVersion = ~0ULL;
+    // Last paired depth surface key (used by ClearPicaRenderTarget).
+    std::optional<PicaDepthTargetKey> LastDepthKey;
+};
+
+struct PicaDepthTarget {
+    DkMemBlock Memory = nullptr;
+    DkImage DepthStencil{};
+    DkImageView DepthView{};
+    PicaTargetExtent Alloc;
+    // Highest PendingPicaFill serial already observed by this depth surface.
+    uint64_t AppliedFillSerial = 0;
+    uint64_t Bytes = 0;
+    uint64_t LastUsedFrame = 0;
     // The depth/stencil clear nothing has drawn over yet: the game sends the
     // same depth fill twice in a row before its 2D pass, and the second one
     // clears what is already clear.
@@ -118,10 +130,11 @@ class PicaTargets {
     // After Device::BeginFrame: destroys what the frames in flight released.
     void BeginFrame(uint64_t frame);
 
-    // The target of a key, created (and cleared like GL: colour 0, depth 1,
-    // stencil 0) on first use; nullptr when the memory ran out. *created is
-    // set for a new target (its clear is recorded, the target is bound).
-    PicaTarget* Get(const PicaTargetKey& key, bool* created);
+    // The colour/depth surfaces of a key, created (and cleared like GL: colour
+    // 0, depth 1, stencil 0) on first use; nullptr when the memory ran out.
+    PicaTarget* Get(const PicaColorTargetKey& key, bool* created);
+    PicaDepthTarget* GetDepth(const PicaDepthTargetKey& key, bool* created);
+    PicaDepthTarget* FindDepth(const PicaDepthTargetKey& key);
     void BumpTargetWrite(PicaTarget& target) noexcept {
         ++target.Version;
         target.WriteSerial = mNextWriteSerial++;
@@ -129,13 +142,18 @@ class PicaTargets {
     // The target a display transfer reads: among targets at (namespace, colour
     // address), prefers exact native dimension matches, then containing targets,
     // then the most recently written target (with deterministic key tie-break).
-    std::pair<const PicaTargetKey*, PicaTarget*> FindColor(uint64_t targetNamespace, uint32_t colorAddress,
-                                                           uint32_t inputWidth = 0U, uint32_t inputHeight = 0U,
-                                                           uint32_t inputLineOffset = 0U,
-                                                           uint32_t outputHeight = 0U);
+    std::pair<const PicaColorTargetKey*, PicaTarget*> FindColor(uint64_t targetNamespace, uint32_t colorAddress,
+                                                                uint32_t inputWidth = 0U, uint32_t inputHeight = 0U,
+                                                                uint32_t inputLineOffset = 0U,
+                                                                uint32_t outputHeight = 0U);
     template <typename F> void ForEach(F&& visit) {
         for (auto& [key, target] : mTargets) {
             visit(key, target);
+        }
+    }
+    template <typename F> void ForEachDepth(F&& visit) {
+        for (auto& [key, depth] : mDepthTargets) {
+            visit(key, depth);
         }
     }
 
@@ -143,8 +161,8 @@ class PicaTargets {
     // (GL: ApplyPicaGlTargetScaleAtDraw): moves the drawn extent to the
     // requested scale and clears the colour (what the frame leaves undrawn is
     // black, not pixels at the other scale). True when the extent changed.
-    bool ApplyDynamicScale(const PicaTargetKey& key, PicaTarget& target);
-    void ApplyDynamicScaleAtColorClear(const PicaTargetKey& key, PicaTarget& target);
+    bool ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& target);
+    void ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, PicaTarget& target);
     [[nodiscard]] float NamespaceScale(uint64_t targetNamespace) const noexcept;
     bool SetNamespaceScale(uint64_t targetNamespace, float scale);
     void ReconfigureScale(float scale, float widescreenFactor);
@@ -159,10 +177,10 @@ class PicaTargets {
                             uint32_t allocWidth, uint32_t allocHeight);
 
     void SetPinnedCopies(std::span<const Renderer3ds::PicaTextureCopyReference> copies);
-    bool PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaTargetKey*& sourceKey,
+    bool PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey*& sourceKey,
                      PicaTarget*& sourceTarget, PicaRawCopy::RawCopyPlan& plan, bool& alreadyHandled,
                      bool& needsGuestComplete, std::string* error);
-    bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaTargetKey& sourceKey,
+    bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey& sourceKey,
                         const PicaTarget& sourceTarget, PicaRawCopy::RawCopyPlan&& plan, std::string* error);
     DkResHandle ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
                                    bool* targetRebound);
@@ -214,12 +232,15 @@ class PicaTargets {
         uint64_t LastUsedFrame = 0;
     };
     void DestroyTarget(PicaTarget& target) noexcept;
+    void DestroyDepthTarget(PicaDepthTarget& depth) noexcept;
     void RebuildColorAddressFilter() noexcept;
     void EvictIdleTargets();
     void RetireCopySurface(uint64_t identity);
     void InvalidateTargetL1() noexcept {
         mLastTargetValid = false;
         mLastTarget = nullptr;
+        mLastDepthValid = false;
+        mLastDepth = nullptr;
     }
 
     Device* mDevice = nullptr;
@@ -229,7 +250,8 @@ class PicaTargets {
     int mCompressionFile = -1;           // the file: 0 or 1; -1 without it (the mode decides)
     bool mBlitBarrier = false;
     bool mTargetCap = true; // config/deko3d_target_cap containing 0: off
-    std::vector<PicaTargetKey> mTargetEvictions;
+    std::vector<PicaColorTargetKey> mTargetEvictions;
+    std::vector<PicaDepthTargetKey> mDepthEvictions;
     float mScale = 1.0F;
     float mWidescreenFactor = 1.0F;
     std::unordered_map<uint64_t, float> mNamespaceScales;
@@ -237,16 +259,20 @@ class PicaTargets {
     uint64_t mNextWriteSerial = 1;
     uint64_t mNextCopyIdentity = 1;
     uint64_t mFrame = 0;
-    std::unordered_map<PicaTargetKey, PicaTarget, PicaTargetKeyHash> mTargets;
+    std::unordered_map<PicaColorTargetKey, PicaTarget, PicaColorTargetKeyHash> mTargets;
+    std::unordered_map<PicaDepthTargetKey, PicaDepthTarget, PicaDepthTargetKeyHash> mDepthTargets;
     bool mLastTargetValid = false;
-    PicaTargetKey mLastTargetKey{};
+    PicaColorTargetKey mLastTargetKey{};
     PicaTarget* mLastTarget = nullptr;
+    bool mLastDepthValid = false;
+    PicaDepthTargetKey mLastDepthKey{};
+    PicaDepthTarget* mLastDepth = nullptr;
     std::map<std::pair<uint64_t, uint32_t>, PicaDisplay> mDisplays;
     std::map<uint64_t, PicaCopySurface> mCopySurfaces;
     std::map<PicaRawCopy::ProducerKey, uint64_t> mCopyProducers;
     std::map<std::pair<uint64_t, uint32_t>, std::pair<uint64_t, bool>> mHandledRawCopies;
     std::map<uint64_t, PicaDerivedCopy> mDerivedCopies;
-    std::unordered_map<PicaTargetKey, PicaDirectRttSnapshot, PicaTargetKeyHash> mDirectRttSnapshots;
+    std::unordered_map<PicaColorTargetKey, PicaDirectRttSnapshot, PicaColorTargetKeyHash> mDirectRttSnapshots;
     uint64_t mColorAddressFilter = 0U;
     Renderer3ds::PicaTextureCopyPins mCopyPins;
     std::vector<Retired> mRetired;

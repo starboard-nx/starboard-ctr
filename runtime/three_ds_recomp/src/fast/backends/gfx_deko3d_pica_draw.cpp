@@ -315,13 +315,33 @@ void GfxRenderingAPIDeko3d::InitPica() {
                 mCullInvert ? 1 : 0, mFlipY ? 1 : 0, mPicaLean ? 1 : 0);
 }
 
-void GfxRenderingAPIDeko3d::BindPicaTarget(PicaTarget& target) {
+void GfxRenderingAPIDeko3d::BindPicaTarget(PicaTarget& target, PicaDepthTarget* depth) {
+    if (depth != nullptr) {
+        if (mBoundTarget == &target && mBoundDepth == depth) {
+            return;
+        }
+        const DkImageView* colors[] = {&target.ColorView};
+        dkCmdBufBindRenderTargets(mDevice.Cmd(), colors, 1, &depth->DepthView);
+        mBoundTarget = &target;
+        mBoundDepth = depth;
+        return;
+    }
     if (mBoundTarget == &target) {
         return;
     }
     const DkImageView* colors[] = {&target.ColorView};
-    dkCmdBufBindRenderTargets(mDevice.Cmd(), colors, 1, &target.DepthView);
+    dkCmdBufBindRenderTargets(mDevice.Cmd(), colors, 1, nullptr);
     mBoundTarget = &target;
+    mBoundDepth = nullptr;
+}
+
+void GfxRenderingAPIDeko3d::BindPicaDepthOnly(PicaDepthTarget& depth) {
+    if (mBoundDepth == &depth) {
+        return;
+    }
+    dkCmdBufBindRenderTargets(mDevice.Cmd(), nullptr, 0, &depth.DepthView);
+    mBoundTarget = nullptr;
+    mBoundDepth = &depth;
 }
 
 void GfxRenderingAPIDeko3d::FlushPicaInvalidations() {
@@ -392,50 +412,57 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
     mDevice.SubmitScenePart(mDrawRunStencil ? Deko3d::Device::GpuMark::Stencil : Deko3d::Device::GpuMark::Draws);
 }
 
-void GfxRenderingAPIDeko3d::ApplyPicaFill(const GfxNativePicaMemoryFillView& fill, const PicaTargetKey& key,
-                                          PicaTarget& target, PicaFillCoverage coverage) {
-    if (coverage.Color) {
-        mTargets.ApplyDynamicScaleAtColorClear(key, target);
-    }
-    BindPicaTarget(target);
+void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView& fill, const PicaColorTargetKey& key,
+                                               PicaTarget& target) {
+    mTargets.ApplyDynamicScaleAtColorClear(key, target);
+    BindPicaTarget(target, nullptr);
     DkCmdBuf cmd = mDevice.Cmd();
     MarkDrawRun();
     const DkScissor scissor = {0, 0, target.Extent.Width, target.Extent.Height};
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     mDrawState.ScissorValid = false;
-    if (coverage.Color) {
-        const auto color = DecodePicaClearColor(fill, key.ColorFormat);
-        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, color[0], color[1], color[2], color[3]);
-        mTargets.BumpTargetWrite(target);
-    }
-    if (coverage.Depth) {
-        const auto [depth, stencil] = DecodePicaClearDepthStencil(fill, key.DepthFormat);
-        const uint8_t stencilMask = PicaDepthFillClearsStencil(key.DepthFormat) ? 0xFF : 0x00;
-        // Exactly the previous clear and no draw into the target since: the
-        // buffer already holds these values.
-        const bool repeated = mDepthFillDedupe && target.DepthClearValid &&
-                              std::memcmp(&target.DepthClearDepth, &depth, sizeof(depth)) == 0 &&
-                              target.DepthClearStencilMask == stencilMask && target.DepthClearStencil == stencil &&
-                              target.DepthClearWidth == target.Extent.Width &&
-                              target.DepthClearHeight == target.Extent.Height;
-        if (repeated) {
-            ++mCounters.PicaDepthFillsRepeated;
-        } else {
-            dkCmdBufClearDepthStencil(cmd, true, depth, stencilMask, stencil);
-            target.DepthClearValid = true;
-            target.DepthClearDepth = depth;
-            target.DepthClearStencilMask = stencilMask;
-            target.DepthClearStencil = stencil;
-            target.DepthClearWidth = target.Extent.Width;
-            target.DepthClearHeight = target.Extent.Height;
-        }
-    }
+    const auto color = DecodePicaClearColor(fill, key.ColorFormat);
+    dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, color[0], color[1], color[2], color[3]);
+    mTargets.BumpTargetWrite(target);
     ++mCounters.PicaFills;
     mDevice.Mark(Deko3d::Device::GpuMark::Fill);
     mDevice.Checkpoint("fill", fill.StartPhysicalAddress, fill.EndPhysicalAddress);
 }
 
-bool GfxRenderingAPIDeko3d::ApplyPendingPicaFills(const PicaTargetKey& key, PicaTarget& target) {
+void GfxRenderingAPIDeko3d::ApplyPicaDepthFill(const GfxNativePicaMemoryFillView& fill, const PicaDepthTargetKey& key,
+                                               PicaDepthTarget& depth) {
+    const auto [depthValue, stencil] = DecodePicaClearDepthStencil(fill, key.DepthFormat);
+    const uint8_t stencilMask = PicaDepthFillClearsStencil(key.DepthFormat) ? 0xFF : 0x00;
+    // Exactly the previous clear and no draw into the depth surface since: the
+    // buffer already holds these values.
+    const bool repeated = mDepthFillDedupe && depth.DepthClearValid &&
+                          std::memcmp(&depth.DepthClearDepth, &depthValue, sizeof(depthValue)) == 0 &&
+                          depth.DepthClearStencilMask == stencilMask && depth.DepthClearStencil == stencil &&
+                          depth.DepthClearWidth == depth.Alloc.Width && depth.DepthClearHeight == depth.Alloc.Height;
+    if (repeated) {
+        ++mCounters.PicaDepthFillsRepeated;
+        ++mCounters.PicaFills;
+        return;
+    }
+    BindPicaDepthOnly(depth);
+    DkCmdBuf cmd = mDevice.Cmd();
+    MarkDrawRun();
+    const DkScissor scissor = {0, 0, depth.Alloc.Width, depth.Alloc.Height};
+    dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+    mDrawState.ScissorValid = false;
+    dkCmdBufClearDepthStencil(cmd, true, depthValue, stencilMask, stencil);
+    depth.DepthClearValid = true;
+    depth.DepthClearDepth = depthValue;
+    depth.DepthClearStencilMask = stencilMask;
+    depth.DepthClearStencil = stencil;
+    depth.DepthClearWidth = depth.Alloc.Width;
+    depth.DepthClearHeight = depth.Alloc.Height;
+    ++mCounters.PicaFills;
+    mDevice.Mark(Deko3d::Device::GpuMark::Fill);
+    mDevice.Checkpoint("fill.depth", fill.StartPhysicalAddress, fill.EndPhysicalAddress);
+}
+
+bool GfxRenderingAPIDeko3d::ApplyPendingPicaColorFills(const PicaColorTargetKey& key, PicaTarget& target) {
     if (target.AppliedFillSerial >= mNextFillSerial || mPendingFills.empty()) {
         return false;
     }
@@ -447,14 +474,35 @@ bool GfxRenderingAPIDeko3d::ApplyPendingPicaFills(const PicaTargetKey& key, Pica
         if (pending.Fill.RenderTargetNamespace != key.Namespace) {
             continue;
         }
-        const PicaFillCoverage coverage = PicaFillCovers(pending.Fill, key);
-        if (!coverage.Color && !coverage.Depth) {
+        if (!PicaFillCoversColor(pending.Fill, key)) {
             continue;
         }
-        ApplyPicaFill(pending.Fill, key, target, coverage);
+        ApplyPicaColorFill(pending.Fill, key, target);
         applied = true;
     }
     target.AppliedFillSerial = mNextFillSerial;
+    return applied;
+}
+
+bool GfxRenderingAPIDeko3d::ApplyPendingPicaDepthFills(const PicaDepthTargetKey& key, PicaDepthTarget& depth) {
+    if (depth.AppliedFillSerial >= mNextFillSerial || mPendingFills.empty()) {
+        return false;
+    }
+    bool applied = false;
+    for (const Deko3d::PendingPicaFill& pending : mPendingFills) {
+        if (pending.Serial <= depth.AppliedFillSerial) {
+            continue;
+        }
+        if (pending.Fill.RenderTargetNamespace != key.Namespace) {
+            continue;
+        }
+        if (!PicaFillCoversDepth(pending.Fill, key)) {
+            continue;
+        }
+        ApplyPicaDepthFill(pending.Fill, key, depth);
+        applied = true;
+    }
+    depth.AppliedFillSerial = mNextFillSerial;
     return applied;
 }
 
@@ -575,24 +623,42 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         Deko3d::GrassObserveDraw(draw, mDevice.Frame()); // config/grass
     }
 
-    const PicaTargetKey key = MakePicaTargetKey(draw);
-    bool created = false;
-    PicaTarget* target = mTargets.Get(key, &created);
-    if (created) {
+    const PicaColorTargetKey colorKey = MakePicaColorTargetKey(draw);
+    const PicaDepthTargetKey depthKey = MakePicaDepthTargetKey(draw);
+    bool colorCreated = false;
+    PicaTarget* target = mTargets.Get(colorKey, &colorCreated);
+    if (colorCreated) {
         mBoundTarget = target;
+        mBoundDepth = nullptr;
         mDrawState.ScissorValid = false;
     }
     if (target == nullptr) {
         ++mCounters.PicaDrawsSkipped;
         return true;
     }
+    bool depthCreated = false;
+    PicaDepthTarget* depth = mTargets.GetDepth(depthKey, &depthCreated);
+    if (depthCreated) {
+        mBoundTarget = nullptr;
+        mBoundDepth = depth;
+        mDrawState.ScissorValid = false;
+    }
+    if (depth == nullptr) {
+        ++mCounters.PicaDrawsSkipped;
+        return true;
+    }
+    target->LastDepthKey = depthKey;
     if (target->DynamicEligible && target->ScaleSerial != PicaGlDynamicScale::gState.FrameSerial &&
-        mTargets.ApplyDynamicScale(key, *target)) {
+        mTargets.ApplyDynamicScale(colorKey, *target)) {
         mBoundTarget = target; // bound by the logical clear
+        mBoundDepth = nullptr;
         mDrawState.ScissorValid = false;
     }
     if (target->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
-        ApplyPendingPicaFills(key, *target);
+        ApplyPendingPicaColorFills(colorKey, *target);
+    }
+    if (depth->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
+        ApplyPendingPicaDepthFills(depthKey, *depth);
     }
     if (draw.FragmentOperationMode == 3U) {
         // Shadow2D producer: writes an R32UI image through image stores,
@@ -684,6 +750,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     if (targetRebound) {
         mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
         mDrawState.ScissorValid = false;
     }
     if (!mResources.Prepare(draw, mDrawResources, &mDrawPrepareError, hasCopiedTextures ? &copiedTextures : nullptr,
@@ -695,7 +762,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
-    if (RecordPicaDraw(draw, program, key, *target, anyCopyReference)) {
+    if (RecordPicaDraw(draw, program, *target, *depth, anyCopyReference)) {
         ++mCounters.PicaDrawsIssued;
     }
     mDevice.Checkpoint("draw", mCalls.Draws, draw.VertexCount);
@@ -707,7 +774,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
 }
 
 bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
-                                           const PicaTargetKey& key, PicaTarget& target, bool anyCopyReference) {
+                                           PicaTarget& target, PicaDepthTarget& depth, bool anyCopyReference) {
     // GPU lean of the GL backend: fold identity (One, Zero) and no-op
     // ((Zero, One) / LogicOp::NoOp) output-merger states before issuing commands.
     const PicaOutputMergerPlan merger = PlanPicaOutputMerger(draw.Blend, draw.LogicOperation, draw.ColorWriteMask);
@@ -877,8 +944,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     DkCmdBuf cmd = mDevice.Cmd();
     FlushPicaInvalidations();
     mDevice.Checkpoint("draw.barrier");
-    BindPicaTarget(target);
-    target.DepthClearValid = false;
+    BindPicaTarget(target, &depth);
+    depth.DepthClearValid = false;
     if (merger.ColorMask != 0U) {
         mTargets.BumpTargetWrite(target);
     }
@@ -1146,7 +1213,6 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     } else {
         dkCmdBufDraw(cmd, primitive, draw.VertexCount, 1, 0, 0);
     }
-    (void)key;
     return true;
 }
 
@@ -1163,7 +1229,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
         return true;
     }
     EnsureFrame();
-    const PicaTargetKey* sourceKey = nullptr;
+    const PicaColorTargetKey* sourceKey = nullptr;
     PicaTarget* sourceTarget = nullptr;
     PicaRawCopy::RawCopyPlan plan;
     bool alreadyHandled = false;
@@ -1190,7 +1256,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
         }
         return true;
     }
-    ApplyPendingPicaFills(*sourceKey, *sourceTarget);
+    ApplyPendingPicaColorFills(*sourceKey, *sourceTarget);
     if (!mTargets.CaptureRawCopy(transfer, *sourceKey, *sourceTarget, std::move(plan), &why)) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
             Deko3d::Log("raw copy failed: %s", why.c_str());
@@ -1215,7 +1281,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     if (transfer.TextureCopyBytes != 0U) {
         return SubmitPicaRawTextureCopy(transfer, error);
     }
-    const auto reject = [&](const char* why, const PicaTargetKey* srcKey = nullptr) {
+    const auto reject = [&](const char* why, const PicaColorTargetKey* srcKey = nullptr) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
             Deko3d::Log("transfer rejected: %s (ns %llu, %08x %ux%u+%u -> %08x %ux%u, flags %08x, src %ux%u)", why,
                         static_cast<unsigned long long>(transfer.RenderTargetNamespace), transfer.InputPhysicalAddress,
@@ -1499,21 +1565,24 @@ bool GfxRenderingAPIDeko3d::ClearPicaRenderTarget(uint64_t renderTargetNamespace
         return true;
     }
     EnsureFrame();
-    mTargets.ForEach([&](const PicaTargetKey& key, PicaTarget& target) {
+    mTargets.ForEach([&](const PicaColorTargetKey& key, PicaTarget& target) {
         if (key.Namespace != renderTargetNamespace || key.ColorAddress != colorPhysicalAddress) {
             return;
         }
-        BindPicaTarget(target);
+        PicaDepthTarget* depth = target.LastDepthKey.has_value() ? mTargets.FindDepth(*target.LastDepthKey) : nullptr;
+        BindPicaTarget(target, depth);
         DkCmdBuf cmd = mDevice.Cmd();
         const DkScissor scissor = {0, 0, target.Extent.Width, target.Extent.Height};
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         mDrawState.ScissorValid = false;
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
-        dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFF, 0);
-        target.DepthClearValid = false;
+        if (depth != nullptr) {
+            dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFF, 0);
+            depth->DepthClearValid = false;
+        }
         mTargets.BumpTargetWrite(target);
         ++mCounters.PicaClears;
-        mDevice.Checkpoint("clear", key.ColorAddress, key.DepthAddress);
+        mDevice.Checkpoint("clear", key.ColorAddress, target.LastDepthKey ? target.LastDepthKey->DepthAddress : 0U);
     });
     return true;
 }
@@ -1536,7 +1605,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaMemoryFill(const GfxNativePicaMemoryFillVi
     }
     EnsureFrame();
     Deko3d::UpsertPendingPicaFill(mPendingFills, mNextFillSerial, fill);
-    mTargets.ForEach([&](const PicaTargetKey& key, PicaTarget& target) { ApplyPendingPicaFills(key, target); });
+    mTargets.ForEach([&](const PicaColorTargetKey& key, PicaTarget& target) { ApplyPendingPicaColorFills(key, target); });
+    mTargets.ForEachDepth(
+        [&](const PicaDepthTargetKey& key, PicaDepthTarget& depth) { ApplyPendingPicaDepthFills(key, depth); });
     return true;
 }
 
@@ -1562,6 +1633,7 @@ bool GfxRenderingAPIDeko3d::ResetPicaState(std::string*) {
     mPendingFills.clear();
     mNextFillSerial = 0U;
     mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
     mDrawState.Reset();
     return true;
 }
@@ -1576,6 +1648,7 @@ bool GfxRenderingAPIDeko3d::SetPicaNamespaceResolutionScale(uint64_t targetNames
     }
     EnsureFrame();
     mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
     return mTargets.SetNamespaceScale(targetNamespace, scale);
 }
 

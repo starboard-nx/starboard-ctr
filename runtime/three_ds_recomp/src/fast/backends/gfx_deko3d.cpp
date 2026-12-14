@@ -152,6 +152,7 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         mPendingFills.clear();
         mNextFillSerial = 0U;
         mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
         mResources.Shutdown();
         mResourcesFrame = ~0ULL;
         mShaders.Shutdown();
@@ -207,6 +208,7 @@ void GfxRenderingAPIDeko3d::OnResize() {
         mPendingFills.clear();
         mNextFillSerial = 0U;
         mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
         mDrawState.Reset();
         mResourcesFrame = ~0ULL;
     }
@@ -248,6 +250,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         CollectUiRetired();
         // A new command list: nothing is known to be bound.
         mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
         mDrawState.Reset();
     }
 }
@@ -271,6 +274,7 @@ void GfxRenderingAPIDeko3d::BindWindowTarget() {
         mDrawState.ViewportValid = false;
         mDrawState.ScissorValid = false;
         mBoundTarget = &mDevice;
+        mBoundDepth = nullptr;
     }
     if (mWindowClearPending) {
         mWindowClearPending = false;
@@ -320,6 +324,7 @@ void GfxRenderingAPIDeko3d::FinishRender() {
     mDevice.EndFrame(GetWindowAcquireHook());
     mWindowBound = false;
     mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
     if (Deko3dPicaLogDue(mDevice.Frame())) {
         LogPicaProgramCounters("frame");
     }

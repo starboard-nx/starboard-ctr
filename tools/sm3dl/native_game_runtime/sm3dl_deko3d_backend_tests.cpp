@@ -669,6 +669,40 @@ void TestTargetsAndRects() {
   Require(a == b && PicaTargetKeyHash{}(a) == PicaTargetKeyHash{}(b), "equal key");
   b.DepthFormat = 2;
   Require(!(a == b), "depth format makes a difference");
+  // Independent colour/depth target keys: switching DepthAddress while keeping
+  // ColorAddress shares the colour surface; switching ColorAddress while keeping
+  // DepthAddress shares the depth surface; DepthAddress == 0 keeps a private
+  // depth surface per ColorAddress.
+  Fast::Renderer3ds::PicaDrawView sceneDraw{};
+  sceneDraw.RenderTargetNamespace = 2;
+  sceneDraw.FramebufferColorPhysicalAddress = 0x18080000;
+  sceneDraw.FramebufferDepthPhysicalAddress = 0x18380000;
+  sceneDraw.FramebufferWidth = 256;
+  sceneDraw.FramebufferHeight = 512;
+  sceneDraw.FramebufferColorFormat = 0;
+  sceneDraw.FramebufferDepthFormat = 3;
+  Fast::Renderer3ds::PicaDrawView hudDraw = sceneDraw;
+  hudDraw.FramebufferDepthPhysicalAddress = 0x18300000;
+  Require(MakePicaColorTargetKey(sceneDraw) == MakePicaColorTargetKey(hudDraw) &&
+              PicaColorTargetKeyHash{}(MakePicaColorTargetKey(sceneDraw)) ==
+                  PicaColorTargetKeyHash{}(MakePicaColorTargetKey(hudDraw)),
+          "colour key is independent of depth address");
+  Require(!(MakePicaDepthTargetKey(sceneDraw) == MakePicaDepthTargetKey(hudDraw)),
+          "distinct depth addresses produce distinct depth keys");
+  Fast::Renderer3ds::PicaDrawView sharedDepthDraw = sceneDraw;
+  sharedDepthDraw.FramebufferColorPhysicalAddress = 0x18180000;
+  Require(!(MakePicaColorTargetKey(sceneDraw) == MakePicaColorTargetKey(sharedDepthDraw)),
+          "distinct colour addresses produce distinct colour keys");
+  Require(MakePicaDepthTargetKey(sceneDraw) == MakePicaDepthTargetKey(sharedDepthDraw) &&
+              PicaDepthTargetKeyHash{}(MakePicaDepthTargetKey(sceneDraw)) ==
+                  PicaDepthTargetKeyHash{}(MakePicaDepthTargetKey(sharedDepthDraw)),
+          "depth key is independent of colour address when DepthAddress != 0");
+  Fast::Renderer3ds::PicaDrawView noDepthA = sceneDraw;
+  noDepthA.FramebufferDepthPhysicalAddress = 0;
+  Fast::Renderer3ds::PicaDrawView noDepthB = sharedDepthDraw;
+  noDepthB.FramebufferDepthPhysicalAddress = 0;
+  Require(!(MakePicaDepthTargetKey(noDepthA) == MakePicaDepthTargetKey(noDepthB)),
+          "DepthAddress == 0 isolates depth surfaces by FallbackColorAddress");
 }
 
 void TestFills() {
@@ -692,6 +726,17 @@ void TestFills() {
   depth.Control = 1U | (1U << 9U);
   const auto [d, s] = DecodePicaClearDepthStencil(depth, 3);
   Require(d == 1.0F && s == 0, "D24S8 1.0 / stencil 0");
+  const PicaColorTargetKey colorKey{1, 0x1000, 240, 400, 0};
+  const PicaDepthTargetKey depthKey{1, 0x100000, 0, 240, 400, 3};
+  const PicaDepthTargetKey zeroDepthKey{1, 0, 0x1000, 240, 400, 3};
+  Require(PicaFillCoversColor(fill, colorKey), "decoupled colour fill check covers matching colour surface");
+  Require(!PicaFillCoversDepth(fill, depthKey), "colour fill does not cover disjoint depth surface");
+  Require(!PicaFillCoversDepth(fill, zeroDepthKey), "DepthAddress == 0 is never covered by a memory fill");
+  depth.RenderTargetNamespace = 1;
+  depth.StartPhysicalAddress = 0x100000;
+  depth.EndPhysicalAddress = 0x100000 + 240 * 400 * 4;
+  Require(PicaFillCoversDepth(depth, depthKey), "decoupled depth fill check covers matching depth surface");
+  Require(!PicaFillCoversColor(depth, colorKey), "depth fill does not cover disjoint colour surface");
 }
 
 void TestTransferAndScanout() {

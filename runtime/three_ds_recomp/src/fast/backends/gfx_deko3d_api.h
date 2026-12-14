@@ -211,14 +211,18 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // Package 5 (gfx_deko3d_pica_draw.cpp).
     void InitPica();
     bool SubmitPicaRawTextureCopy(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
-    void BindPicaTarget(Deko3d::PicaTarget& target);
-    bool ApplyPendingPicaFills(const Deko3d::PicaTargetKey& key, Deko3d::PicaTarget& target);
-    void ApplyPicaFill(const GfxNativePicaMemoryFillView& fill, const Deko3d::PicaTargetKey& key,
-                       Deko3d::PicaTarget& target, Deko3d::PicaFillCoverage coverage);
+    void BindPicaTarget(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth);
+    void BindPicaDepthOnly(Deko3d::PicaDepthTarget& depth);
+    bool ApplyPendingPicaColorFills(const Deko3d::PicaColorTargetKey& key, Deko3d::PicaTarget& target);
+    bool ApplyPendingPicaDepthFills(const Deko3d::PicaDepthTargetKey& key, Deko3d::PicaDepthTarget& depth);
+    void ApplyPicaColorFill(const GfxNativePicaMemoryFillView& fill, const Deko3d::PicaColorTargetKey& key,
+                            Deko3d::PicaTarget& target);
+    void ApplyPicaDepthFill(const GfxNativePicaMemoryFillView& fill, const Deko3d::PicaDepthTargetKey& key,
+                            Deko3d::PicaDepthTarget& depth);
     // Barriers before the next draw: uploads/descriptors/shader code.
     void FlushPicaInvalidations();
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
-                        const Deko3d::PicaTargetKey& key, Deko3d::PicaTarget& target, bool anyCopyReference);
+                        Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference);
     void DrawPicaScanout(const GfxNativePicaDisplayTransferView& transfer, const Deko3d::PicaDisplay& display,
                          const Deko3d::PicaTransferPlan& plan, float allocScale);
     // Opens the device frame (if needed) and starts the resources' frame
@@ -259,9 +263,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     Deko3d::PicaTargets mTargets;
     std::vector<Deko3d::PendingPicaFill> mPendingFills;
     uint64_t mNextFillSerial = 0U;
-    // What dkCmdBufBindRenderTargets holds: a PICA target, the window, or
-    // nothing known (frame start, after a target was created).
+    // What dkCmdBufBindRenderTargets holds: a PICA colour/depth pair, the
+    // window, or nothing known (frame start, after a target was created).
     const void* mBoundTarget = nullptr;
+    const void* mBoundDepth = nullptr;
     const DkShader* mScanoutVertex = nullptr;
     const DkShader* mScanoutFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass

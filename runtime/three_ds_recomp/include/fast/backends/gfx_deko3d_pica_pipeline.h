@@ -259,6 +259,71 @@ struct PicaTargetKeyHash {
             draw.FramebufferDepthFormat};
 }
 
+// Independent PICA200 colour and depth/stencil surface keys. On real hardware,
+// colour and depth buffers occupy separate VRAM allocations: a post-process or
+// HUD pass that switches DepthAddress while keeping ColorAddress must draw onto
+// the same colour image, and passes that share DepthAddress across different
+// colour targets must share the same depth/stencil image.
+struct PicaColorTargetKey {
+    uint64_t Namespace = 0;
+    uint32_t ColorAddress = 0;
+    uint16_t Width = 0;
+    uint16_t Height = 0;
+    uint8_t ColorFormat = 0;
+
+    bool operator==(const PicaColorTargetKey&) const = default;
+};
+
+struct PicaColorTargetKeyHash {
+    size_t operator()(const PicaColorTargetKey& key) const noexcept {
+        uint64_t value = key.Namespace * 0x9E3779B97F4A7C15ULL;
+        value ^= static_cast<uint64_t>(key.ColorAddress);
+        value *= 0xBF58476D1CE4E5B9ULL;
+        value ^= (static_cast<uint64_t>(key.Width) << 24U) | (static_cast<uint64_t>(key.Height) << 8U) |
+                 key.ColorFormat;
+        value *= 0x94D049BB133111EBULL;
+        return static_cast<size_t>(value ^ (value >> 31U));
+    }
+};
+
+struct PicaDepthTargetKey {
+    uint64_t Namespace = 0;
+    uint32_t DepthAddress = 0;
+    // When DepthAddress is 0 (no guest depth address), keep a private depth
+    // surface per ColorAddress so unrelated colour targets do not alias.
+    uint32_t FallbackColorAddress = 0;
+    uint16_t Width = 0;
+    uint16_t Height = 0;
+    uint8_t DepthFormat = 0;
+
+    bool operator==(const PicaDepthTargetKey&) const = default;
+};
+
+struct PicaDepthTargetKeyHash {
+    size_t operator()(const PicaDepthTargetKey& key) const noexcept {
+        uint64_t value = key.Namespace * 0x9E3779B97F4A7C15ULL;
+        value ^= (static_cast<uint64_t>(key.DepthAddress) << 32U) | key.FallbackColorAddress;
+        value *= 0xBF58476D1CE4E5B9ULL;
+        value ^= (static_cast<uint64_t>(key.Width) << 24U) | (static_cast<uint64_t>(key.Height) << 8U) |
+                 key.DepthFormat;
+        value *= 0x94D049BB133111EBULL;
+        return static_cast<size_t>(value ^ (value >> 31U));
+    }
+};
+
+[[nodiscard]] constexpr PicaColorTargetKey MakePicaColorTargetKey(const Renderer3ds::PicaDrawView& draw) noexcept {
+    return {draw.RenderTargetNamespace, draw.FramebufferColorPhysicalAddress,
+            static_cast<uint16_t>(draw.FramebufferWidth), static_cast<uint16_t>(draw.FramebufferHeight),
+            draw.FramebufferColorFormat};
+}
+
+[[nodiscard]] constexpr PicaDepthTargetKey MakePicaDepthTargetKey(const Renderer3ds::PicaDrawView& draw) noexcept {
+    return {draw.RenderTargetNamespace, draw.FramebufferDepthPhysicalAddress,
+            draw.FramebufferDepthPhysicalAddress == 0U ? draw.FramebufferColorPhysicalAddress : 0U,
+            static_cast<uint16_t>(draw.FramebufferWidth), static_cast<uint16_t>(draw.FramebufferHeight),
+            draw.FramebufferDepthFormat};
+}
+
 // PicaGlScale::ScaledEdge / ScaledExtent (gfx_opengl_pica_scale.h).
 [[nodiscard]] inline int32_t ScaledEdge(int64_t native, float scale) noexcept {
     return static_cast<int32_t>(std::llround(static_cast<double>(native) * static_cast<double>(scale)));
@@ -385,6 +450,23 @@ struct PicaFillCoverage {
     coverage.Depth = key.DepthAddress != 0U && fill.StartPhysicalAddress <= key.DepthAddress &&
                      fill.EndPhysicalAddress >= depthEnd;
     return coverage;
+}
+
+[[nodiscard]] constexpr bool PicaFillCoversColor(const Renderer3ds::PicaMemoryFillView& fill,
+                                                 const PicaColorTargetKey& key) noexcept {
+    const uint64_t pixels = static_cast<uint64_t>(key.Width) * key.Height;
+    const uint64_t colorEnd = static_cast<uint64_t>(key.ColorAddress) + pixels * PicaColorBytesPerPixel(key.ColorFormat);
+    return fill.StartPhysicalAddress <= key.ColorAddress && fill.EndPhysicalAddress >= colorEnd;
+}
+
+[[nodiscard]] constexpr bool PicaFillCoversDepth(const Renderer3ds::PicaMemoryFillView& fill,
+                                                 const PicaDepthTargetKey& key) noexcept {
+    if (key.DepthAddress == 0U) {
+        return false;
+    }
+    const uint64_t pixels = static_cast<uint64_t>(key.Width) * key.Height;
+    const uint64_t depthEnd = static_cast<uint64_t>(key.DepthAddress) + pixels * PicaDepthBytesPerPixel(key.DepthFormat);
+    return fill.StartPhysicalAddress <= key.DepthAddress && fill.EndPhysicalAddress >= depthEnd;
 }
 
 [[nodiscard]] inline float PicaUnorm(uint32_t value, uint32_t maximum) noexcept {
