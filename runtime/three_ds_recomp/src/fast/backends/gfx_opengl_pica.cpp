@@ -666,6 +666,7 @@ struct PicaGlTarget {
     uint64_t Id = 0U;
     uint64_t Version = 0U;
     uint64_t WriteSerial = 0U;
+    uint64_t AppliedFillSerial = 0U;
     // Lean mode: the Shadow2D image is cleared only when a shadow producer
     // draws into it or a consumer samples it. Its contents are visible to no
     // one else (only producer programs declare the image), so a deferred
@@ -692,6 +693,20 @@ struct PicaGlCopySurface {
     GLuint Framebuffer = 0U;
     GLuint Texture = 0U;
     PicaRawCopy::CopySurfaceMeta Meta;
+    uint8_t LastWrapS = 0xFFU;
+    uint8_t LastWrapT = 0xFFU;
+    uint8_t LastMinLinear = 0xFFU;
+    uint8_t LastMagLinear = 0xFFU;
+};
+
+struct PicaGlDirectRttSnapshot {
+    GLuint Framebuffer = 0U;
+    GLuint Texture = 0U;
+    uint32_t Width = 0U;
+    uint32_t Height = 0U;
+    uint64_t TargetId = 0U;
+    uint64_t WriteSerial = 0U;
+    uint64_t LastUsedFrame = 0U;
     uint8_t LastWrapS = 0xFFU;
     uint8_t LastWrapT = 0xFFU;
     uint8_t LastMinLinear = 0xFFU;
@@ -1619,6 +1634,7 @@ struct GfxRenderingAPIOGL::NativePicaState {
     std::map<PicaGlTargetKey, PicaGlTarget> Targets;
     std::map<PicaGlTextureKey, PicaGlTexture> Textures;
     std::map<uint64_t, PicaGlCopySurface> CopySurfaces;
+    std::map<PicaGlTargetKey, PicaGlDirectRttSnapshot> DirectRttSnapshots;
     std::map<PicaRawCopy::ProducerKey, uint64_t> CopyProducers;
     std::map<std::pair<uint64_t, uint32_t>, std::pair<uint64_t, bool>>
         HandledRawCopies;
@@ -1629,7 +1645,8 @@ struct GfxRenderingAPIOGL::NativePicaState {
     GLuint CopyScratchBaseTexture = 0U;
     std::map<uint64_t, PicaGlTexture> LightingLuts;
     std::map<std::pair<uint64_t, uint32_t>, PicaGlDisplay> Displays;
-    std::vector<GfxNativePicaMemoryFillView> PendingFills;
+    std::vector<Deko3d::PendingPicaFill> PendingFills;
+    uint64_t NextFillSerial = 0U;
     std::optional<GfxNativePicaDisplayTransferView> LastPresented;
     Sm3dl::PicaGeometryRegistry GeometryRegistry;
     std::unordered_map<uint64_t, PicaGlGeometryBuffer> GeometryBuffers;
@@ -2464,6 +2481,10 @@ void GfxRenderingAPIOGL::ShutdownNativePica() noexcept {
     for (auto& [identity, surface] : state.CopySurfaces) {
         glDeleteFramebuffers(1, &surface.Framebuffer);
         glDeleteTextures(1, &surface.Texture);
+    }
+    for (auto& [key, snapshot] : state.DirectRttSnapshots) {
+        glDeleteFramebuffers(1, &snapshot.Framebuffer);
+        glDeleteTextures(1, &snapshot.Texture);
     }
     glDeleteFramebuffers(1, &state.CopyScratchFramebuffer);
     glDeleteFramebuffers(1, &state.CopyScratchBaseFramebuffer);
@@ -3704,33 +3725,139 @@ void ApplyPicaFill(const GfxNativePicaMemoryFillView& fill,
     glClear(mask);
 }
 
-void ApplyPendingPicaFills(GfxRenderingAPIOGL::NativePicaState& state,
+bool ApplyPendingPicaFills(GfxRenderingAPIOGL::NativePicaState& state,
                            const PicaGlTargetKey& key,
                            PicaGlTarget& target) {
-    auto fill = state.PendingFills.begin();
-    while (fill != state.PendingFills.end()) {
-        if (fill->RenderTargetNamespace != key.Namespace) {
-            ++fill;
-            continue;
-        }
-        const uint64_t pixels = static_cast<uint64_t>(key.Width) * key.Height;
-        const uint64_t colorEnd = static_cast<uint64_t>(key.ColorAddress) +
-                                  pixels * PicaColorBytesPerPixel(key.ColorFormat);
-        const uint64_t depthEnd = static_cast<uint64_t>(key.DepthAddress) +
-                                  pixels * PicaDepthBytesPerPixel(key.DepthFormat);
-        const bool covers =
-            (fill->StartPhysicalAddress <= key.ColorAddress &&
-             fill->EndPhysicalAddress >= colorEnd) ||
-            (key.DepthAddress != 0U &&
-             fill->StartPhysicalAddress <= key.DepthAddress &&
-             fill->EndPhysicalAddress >= depthEnd);
-        if (!covers) {
-            ++fill;
-            continue;
-        }
-        ApplyPicaFill(*fill, key, target, state.Lean, state.GpuLean);
-        fill = state.PendingFills.erase(fill);
+    if (target.AppliedFillSerial >= state.NextFillSerial ||
+        state.PendingFills.empty()) {
+        return false;
     }
+    bool applied = false;
+    const uint64_t pixels = static_cast<uint64_t>(key.Width) * key.Height;
+    const uint64_t colorEnd = static_cast<uint64_t>(key.ColorAddress) +
+                              pixels * PicaColorBytesPerPixel(key.ColorFormat);
+    const uint64_t depthEnd = static_cast<uint64_t>(key.DepthAddress) +
+                              pixels * PicaDepthBytesPerPixel(key.DepthFormat);
+    for (const Deko3d::PendingPicaFill& pending : state.PendingFills) {
+        if (pending.Serial <= target.AppliedFillSerial ||
+            pending.Fill.RenderTargetNamespace != key.Namespace) {
+            continue;
+        }
+        const bool covers =
+            (pending.Fill.StartPhysicalAddress <= key.ColorAddress &&
+             pending.Fill.EndPhysicalAddress >= colorEnd) ||
+            (key.DepthAddress != 0U &&
+             pending.Fill.StartPhysicalAddress <= key.DepthAddress &&
+             pending.Fill.EndPhysicalAddress >= depthEnd);
+        if (!covers) {
+            continue;
+        }
+        ApplyPicaFill(pending.Fill, key, target, state.Lean, state.GpuLean);
+        applied = true;
+    }
+    target.AppliedFillSerial = state.NextFillSerial;
+    return applied;
+}
+
+GLuint ResolvePicaGlDirectTargetTexture(
+    GfxRenderingAPIOGL::NativePicaState& state,
+    const Renderer3ds::PicaTextureView& texture,
+    uint64_t renderTargetNamespace, bool* rebindTarget) {
+    const PicaGlTargetKey* bestKey = nullptr;
+    PicaGlTarget* best = nullptr;
+    for (auto& [key, target] : state.Targets) {
+        if (!Deko3d::PicaDirectRttTargetMatches(
+                key.Namespace, key.ColorAddress, key.Width, key.Height,
+                key.ColorFormat, target.WriteSerial, renderTargetNamespace,
+                texture.PhysicalAddress, texture.Width, texture.Height,
+                texture.NativeFormat)) {
+            continue;
+        }
+        if (bestKey == nullptr || target.WriteSerial > best->WriteSerial ||
+            (target.WriteSerial == best->WriteSerial && key < *bestKey)) {
+            bestKey = &key;
+            best = &target;
+        }
+    }
+    if (best == nullptr || best->Width == 0U || best->Height == 0U ||
+        best->Framebuffer == 0U) {
+        return 0U;
+    }
+    auto& snapshot = state.DirectRttSnapshots[*bestKey];
+    if (snapshot.Texture == 0U || snapshot.Width != best->Width ||
+        snapshot.Height != best->Height) {
+        if (snapshot.Framebuffer != 0U) {
+            glDeleteFramebuffers(1, &snapshot.Framebuffer);
+            snapshot.Framebuffer = 0U;
+        }
+        if (snapshot.Texture != 0U) {
+            ForgetPicaGlBoundTexture(state, snapshot.Texture);
+            glDeleteTextures(1, &snapshot.Texture);
+            snapshot.Texture = 0U;
+        }
+        glGenTextures(1, &snapshot.Texture);
+        glBindTexture(GL_TEXTURE_2D, snapshot.Texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
+                     static_cast<GLsizei>(best->Width),
+                     static_cast<GLsizei>(best->Height), 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        if (!PicaRawCopy::FramebufferFormatCarriesAlpha(bestKey->ColorFormat)) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+        }
+        glGenFramebuffers(1, &snapshot.Framebuffer);
+        *rebindTarget = true;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, snapshot.Framebuffer);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, snapshot.Texture, 0);
+        snapshot.Width = best->Width;
+        snapshot.Height = best->Height;
+        snapshot.TargetId = 0U;
+        snapshot.WriteSerial = 0U;
+        snapshot.LastWrapS = 0xFFU;
+        snapshot.LastWrapT = 0xFFU;
+        snapshot.LastMinLinear = 0xFFU;
+        snapshot.LastMagLinear = 0xFFU;
+    }
+    if (snapshot.TargetId != best->Id ||
+        snapshot.WriteSerial != best->WriteSerial) {
+        *rebindTarget = true;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, best->Framebuffer);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, snapshot.Framebuffer);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlitFramebuffer(0, static_cast<GLint>(best->Height),
+                          static_cast<GLint>(best->Width), 0, 0, 0,
+                          static_cast<GLint>(snapshot.Width),
+                          static_cast<GLint>(snapshot.Height),
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        snapshot.TargetId = best->Id;
+        snapshot.WriteSerial = best->WriteSerial;
+    }
+    const uint8_t minLinear = texture.MinLinear ? 1U : 0U;
+    const uint8_t magLinear = texture.MagLinear ? 1U : 0U;
+    if (snapshot.LastWrapS != texture.NativeWrapS ||
+        snapshot.LastWrapT != texture.NativeWrapT ||
+        snapshot.LastMinLinear != minLinear ||
+        snapshot.LastMagLinear != magLinear) {
+        glBindTexture(GL_TEXTURE_2D, snapshot.Texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                        texture.MinLinear ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+                        texture.MagLinear ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                        ToPicaGlWrap(texture.NativeWrapS));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                        ToPicaGlWrap(texture.NativeWrapT));
+        snapshot.LastWrapS = texture.NativeWrapS;
+        snapshot.LastWrapT = texture.NativeWrapT;
+        snapshot.LastMinLinear = minLinear;
+        snapshot.LastMagLinear = magLinear;
+    }
+    snapshot.LastUsedFrame = state.Frame;
+    return snapshot.Texture;
 }
 
 PicaGlDisplay& GetPicaGlDisplay(
@@ -3842,6 +3969,21 @@ void BeginPicaGlFrame(GfxRenderingAPIOGL::NativePicaState& state,
     state.Frame = frame;
     if (frame >= 2U) {
         RetirePicaGlCopySurfaces(state, frame - 2U);
+    }
+    for (auto snap = state.DirectRttSnapshots.begin();
+         snap != state.DirectRttSnapshots.end();) {
+        if (snap->second.LastUsedFrame + 120U < frame) {
+            if (snap->second.Texture != 0U) {
+                ForgetPicaGlBoundTexture(state, snap->second.Texture);
+                glDeleteTextures(1, &snap->second.Texture);
+            }
+            if (snap->second.Framebuffer != 0U) {
+                glDeleteFramebuffers(1, &snap->second.Framebuffer);
+            }
+            snap = state.DirectRttSnapshots.erase(snap);
+        } else {
+            ++snap;
+        }
     }
 #if defined(__SWITCH__)
     // An allocation of the last frame failed (GL thread: seen at the swap).
@@ -4101,7 +4243,6 @@ bool GfxRenderingAPIOGL::SubmitPicaDraw(
             mNativePica->Stats ? PicaGlNowNanoseconds() : 0U;
         const size_t programsBefore = mNativePica->Programs.size();
         const size_t targetsBefore = mNativePica->Targets.size();
-        const size_t fillsBefore = mNativePica->PendingFills.size();
 
         auto& program = GetPicaGlProgram(*mNativePica, draw);
         if (mNativePica->Programs.size() != programsBefore) {
@@ -4118,9 +4259,9 @@ bool GfxRenderingAPIOGL::SubmitPicaDraw(
             draw.FramebufferColorFormat,
             draw.FramebufferDepthFormat,
         };
-        ApplyPendingPicaFills(*mNativePica, targetKey, target);
-        if (mNativePica->Targets.size() != targetsBefore ||
-            mNativePica->PendingFills.size() != fillsBefore) {
+        const bool fillsApplied =
+            ApplyPendingPicaFills(*mNativePica, targetKey, target);
+        if (mNativePica->Targets.size() != targetsBefore || fillsApplied) {
             gl.ForgetClearState();
         }
         if (draw.FragmentOperationMode == 3U) {
@@ -4482,6 +4623,13 @@ bool GfxRenderingAPIOGL::SubmitPicaDraw(
             if (handle == 0U && texture.NativeType == 0U &&
                 !texture.CopyReferences.empty()) {
                 handle = ResolvePicaGlCopyTexture(
+                    *mNativePica, texture, draw.RenderTargetNamespace,
+                    &rebindTarget);
+            }
+            if (handle == 0U && texture.NativeType == 0U &&
+                texture.CopyReferences.empty() &&
+                texture.PhysicalAddress != 0U) {
+                handle = ResolvePicaGlDirectTargetTexture(
                     *mNativePica, texture, draw.RenderTargetNamespace,
                     &rebindTarget);
             }
@@ -5671,19 +5819,8 @@ bool GfxRenderingAPIOGL::SubmitPicaMemoryFill(
     PicaGlFragmentCount::SeqFill(fill.RenderTargetNamespace, fill.StartPhysicalAddress, fill.EndPhysicalAddress,
                                  fill.Value, fill.Control);
 #endif
-    const auto previous = std::find_if(
-        mNativePica->PendingFills.begin(),
-        mNativePica->PendingFills.end(),
-        [&](const auto& pending) {
-            return pending.RenderTargetNamespace == fill.RenderTargetNamespace &&
-                   pending.StartPhysicalAddress == fill.StartPhysicalAddress &&
-                   pending.EndPhysicalAddress == fill.EndPhysicalAddress;
-        });
-    if (previous != mNativePica->PendingFills.end()) {
-        *previous = fill;
-    } else {
-        mNativePica->PendingFills.push_back(fill);
-    }
+    Deko3d::UpsertPendingPicaFill(mNativePica->PendingFills,
+                                  mNativePica->NextFillSerial, fill);
     for (auto& [key, target] : mNativePica->Targets) {
         ApplyPendingPicaFills(*mNativePica, key, target);
     }

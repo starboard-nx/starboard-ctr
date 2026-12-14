@@ -6,6 +6,7 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #endif
 
+#include "fast/backends/gfx_deko3d_pica_pipeline.h"
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/renderer/spirv_cache.h"
 #include "fast/renderer3ds/pica_shader_module_identity.h"
@@ -700,6 +701,7 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI,
         // has happened since, and any draw, clear or fill of this target bumps
         // the first.
         uint64_t ContentWriteSerial = 0;
+        uint64_t AppliedFillSerial = 0;
         uint64_t SceneEffectsResolvedSerial = 0;
         // The content serial whose scene, before native UI, the boundary
         // before UI kept for an upscaler; native UI writes carry it like the
@@ -1634,7 +1636,8 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI,
     Sm3dl::PicaAttachmentRequirements mActiveNativePicaAttachments;
     std::optional<GfxNativePicaDisplayTransferView>
         mLastPresentedNativePicaDisplayTransfer;
-    std::vector<GfxNativePicaMemoryFillView> mPendingNativePicaMemoryFills;
+    std::vector<Deko3d::PendingPicaFill> mPendingNativePicaMemoryFills;
+    uint64_t mNextNativePicaFillSerial = 0U;
     bool mPicaMemoryFillSmokeInjected = false;
     std::vector<uint64_t> mCompletedNativePicaIds;
     VkDeviceSize mStorageBufferAlignment = 16;

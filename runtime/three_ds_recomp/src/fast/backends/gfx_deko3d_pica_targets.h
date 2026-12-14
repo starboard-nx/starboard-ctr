@@ -47,6 +47,8 @@ struct PicaTarget {
     uint64_t Id = 0;
     uint64_t Version = 0;
     uint64_t WriteSerial = 0;
+    // Highest PendingPicaFill serial already observed by this target.
+    uint64_t AppliedFillSerial = 0;
     // Size of Memory (colour + depth/stencil): the live-memory figure.
     uint64_t Bytes = 0;
     // The last frame a draw, transfer or copy used it (RenderTargetPolicy).
@@ -164,6 +166,14 @@ class PicaTargets {
                         const PicaTarget& sourceTarget, PicaRawCopy::RawCopyPlan&& plan, std::string* error);
     DkResHandle ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
                                    bool* targetRebound);
+    [[nodiscard]] bool MayHaveColorAddress(uint32_t colorAddress) const noexcept {
+        if (colorAddress == 0U || mColorAddressFilter == 0U) {
+            return false;
+        }
+        const uint64_t mask = PicaColorAddressBloomMask(colorAddress);
+        return (mColorAddressFilter & mask) == mask;
+    }
+    DkResHandle ResolveDirectTargetTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace);
 
     [[nodiscard]] float Scale() const noexcept { return mScale; }
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWidescreenFactor; }
@@ -192,7 +202,19 @@ class PicaTargets {
         uint64_t LastUsedFrame = 0;
         std::vector<uint64_t> ProducerIdentities;
     };
+    struct PicaDirectRttSnapshot {
+        PicaResources::ImageSlabBlock Allocation;
+        DkImage Image{};
+        DkImageView View{};
+        uint32_t ImageSlot = PicaResources::kMaxImages;
+        uint32_t Width = 0;
+        uint32_t Height = 0;
+        uint64_t TargetId = 0;
+        uint64_t WriteSerial = 0;
+        uint64_t LastUsedFrame = 0;
+    };
     void DestroyTarget(PicaTarget& target) noexcept;
+    void RebuildColorAddressFilter() noexcept;
     void EvictIdleTargets();
     void RetireCopySurface(uint64_t identity);
     void InvalidateTargetL1() noexcept {
@@ -224,6 +246,8 @@ class PicaTargets {
     std::map<PicaRawCopy::ProducerKey, uint64_t> mCopyProducers;
     std::map<std::pair<uint64_t, uint32_t>, std::pair<uint64_t, bool>> mHandledRawCopies;
     std::map<uint64_t, PicaDerivedCopy> mDerivedCopies;
+    std::unordered_map<PicaTargetKey, PicaDirectRttSnapshot, PicaTargetKeyHash> mDirectRttSnapshots;
+    uint64_t mColorAddressFilter = 0U;
     Renderer3ds::PicaTextureCopyPins mCopyPins;
     std::vector<Retired> mRetired;
     PicaTargetStats mStats{};

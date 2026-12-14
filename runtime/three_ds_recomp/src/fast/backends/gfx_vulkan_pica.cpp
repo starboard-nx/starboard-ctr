@@ -1718,27 +1718,31 @@ void GfxRenderingAPIVulkan::ApplyPendingNativePicaMemoryFills(NativePicaRenderTa
                 target.Key.ColorPhysicalAddress,
                 target.Key.DepthPhysicalAddress, colorEnd, depthEnd,
                 smokeFill)) {
-            mPendingNativePicaMemoryFills.push_back(smokeFill);
+            Deko3d::UpsertPendingPicaFill(mPendingNativePicaMemoryFills,
+                                          mNextNativePicaFillSerial, smokeFill);
             mPicaMemoryFillSmokeInjected = true;
             mDiagnostics.RecordMemoryFill();
         }
     }
-    if (mPendingNativePicaMemoryFills.empty()) {
+    if (target.AppliedFillSerial >= mNextNativePicaFillSerial ||
+        mPendingNativePicaMemoryFills.empty()) {
         return;
     }
 
-    auto fill = mPendingNativePicaMemoryFills.begin();
-    while (fill != mPendingNativePicaMemoryFills.end()) {
+    for (const Deko3d::PendingPicaFill& pending : mPendingNativePicaMemoryFills) {
+        if (pending.Serial <= target.AppliedFillSerial) {
+            continue;
+        }
+        const GfxNativePicaMemoryFillView* fill = &pending.Fill;
         if (fill->RenderTargetNamespace != target.Key.RenderTargetNamespace) {
-            ++fill;
             continue;
         }
         const bool coversColor =
             fill->StartPhysicalAddress <= target.Key.ColorPhysicalAddress && fill->EndPhysicalAddress >= colorEnd;
         const bool coversDepth =
+            target.Key.DepthPhysicalAddress != 0U &&
             fill->StartPhysicalAddress <= target.Key.DepthPhysicalAddress && fill->EndPhysicalAddress >= depthEnd;
         if (!coversColor && !coversDepth) {
-            ++fill;
             continue;
         }
         bool nriShadowClear = false;
@@ -1862,8 +1866,8 @@ void GfxRenderingAPIVulkan::ApplyPendingNativePicaMemoryFills(NativePicaRenderTa
             // effects any more, so the provenance serial moves on.
             target.ContentWriteSerial = ++mGpuTextureCopyWriteSerial;
         }
-        fill = mPendingNativePicaMemoryFills.erase(fill);
     }
+    target.AppliedFillSerial = mNextNativePicaFillSerial;
 }
 
 void GfxRenderingAPIVulkan::PaintNativePicaPictureBars(

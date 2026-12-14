@@ -4309,20 +4309,8 @@ bool GfxRenderingAPIVulkan::SubmitPicaMemoryFill(
             (fill.Control & 1U) == 0U) {
             throw std::runtime_error("native PICA memory fill is incomplete");
         }
-        const auto previous = std::find_if(
-            mPendingNativePicaMemoryFills.begin(),
-            mPendingNativePicaMemoryFills.end(),
-            [&](const auto& pending) {
-                return pending.StartPhysicalAddress == fill.StartPhysicalAddress &&
-                       pending.EndPhysicalAddress == fill.EndPhysicalAddress &&
-                       pending.RenderTargetNamespace ==
-                           fill.RenderTargetNamespace;
-            });
-        if (previous != mPendingNativePicaMemoryFills.end()) {
-            *previous = fill;
-        } else {
-            mPendingNativePicaMemoryFills.push_back(fill);
-        }
+        Deko3d::UpsertPendingPicaFill(mPendingNativePicaMemoryFills,
+                                      mNextNativePicaFillSerial, fill);
         for (auto& [key, target] : mNativePicaRenderTargets) {
             ApplyPendingNativePicaMemoryFills(target);
         }

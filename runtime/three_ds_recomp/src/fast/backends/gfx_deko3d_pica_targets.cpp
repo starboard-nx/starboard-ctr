@@ -132,6 +132,17 @@ bool PicaTargets::SetNamespaceScale(uint64_t targetNamespace, float scale) {
             ++it;
         }
     }
+    for (auto it = mDirectRttSnapshots.begin(); it != mDirectRttSnapshots.end();) {
+        if (it->first.Namespace == targetNamespace) {
+            if (it->second.Allocation.Valid()) {
+                mRetired.push_back({it->second.Allocation, it->second.ImageSlot, mFrame});
+            }
+            it = mDirectRttSnapshots.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    RebuildColorAddressFilter();
     for (auto it = mDisplays.begin(); it != mDisplays.end();) {
         if (it->first.first == targetNamespace) {
             if (it->second.Allocation.Valid()) {
@@ -170,6 +181,16 @@ void PicaTargets::DestroyTarget(PicaTarget& target) noexcept {
         mResources->FreeImageSlot(target.ColorSlot);
     }
     target.ColorSlot = PicaResources::kMaxImages;
+}
+
+void PicaTargets::RebuildColorAddressFilter() noexcept {
+    uint64_t mask = 0U;
+    for (const auto& [key, target] : mTargets) {
+        if (key.ColorAddress != 0U) {
+            mask |= PicaColorAddressBloomMask(key.ColorAddress);
+        }
+    }
+    mColorAddressFilter = mask;
 }
 
 void PicaTargets::RetireCopySurface(uint64_t identity) {
@@ -228,6 +249,14 @@ void PicaTargets::Reset() noexcept {
         }
     }
     mDerivedCopies.clear();
+    for (auto& [key, snapshot] : mDirectRttSnapshots) {
+        if (mResources != nullptr) {
+            mResources->FreeImageBlock(snapshot.Allocation);
+            mResources->FreeImageSlot(snapshot.ImageSlot);
+        }
+    }
+    mDirectRttSnapshots.clear();
+    mColorAddressFilter = 0U;
     for (const Retired& retired : mRetired) {
         if (mResources != nullptr) {
             mResources->FreeImageBlock(retired.Allocation);
@@ -264,6 +293,14 @@ void PicaTargets::BeginFrame(uint64_t frame) {
             ++derived;
         }
     }
+    for (auto snap = mDirectRttSnapshots.begin(); snap != mDirectRttSnapshots.end();) {
+        if (snap->second.LastUsedFrame + 120U < frame) {
+            mRetired.push_back({snap->second.Allocation, snap->second.ImageSlot, snap->second.LastUsedFrame});
+            snap = mDirectRttSnapshots.erase(snap);
+        } else {
+            ++snap;
+        }
+    }
     // BeginFrame waited for the slot of frame - kFramesInFlight: anything
     // retired at or before it is no longer read.
     auto keep = mRetired.begin();
@@ -297,6 +334,7 @@ void PicaTargets::BeginFrame(uint64_t frame) {
                 ++it;
             }
         }
+        RebuildColorAddressFilter();
         Log("targets: fb compression %s (top-screen targets made again)", wantCompression ? "on" : "off");
     }
 }
@@ -327,6 +365,7 @@ void PicaTargets::EvictIdleTargets() {
         mTargets.erase(found);
         ++mStats.TargetsEvicted;
     }
+    RebuildColorAddressFilter();
     Log("targets: idle cap released %zu targets (%llu MiB), %zu live (%llu MiB)", mTargetEvictions.size(),
         static_cast<unsigned long long>(freedBytes >> 20), mTargets.size(),
         static_cast<unsigned long long>(mStats.LiveTargetBytes >> 20));
@@ -378,6 +417,9 @@ PicaTarget* PicaTargets::Get(const PicaTargetKey& key, bool* created) {
     mStats.PeakLiveTargetBytes = std::max(mStats.PeakLiveTargetBytes, mStats.LiveTargetBytes);
     ++mStats.TargetsCreated;
     auto& stored = mTargets.emplace(key, target).first->second;
+    if (key.ColorAddress != 0U) {
+        mColorAddressFilter |= PicaColorAddressBloomMask(key.ColorAddress);
+    }
     // Images and views only after the copy into the map: a DkImageView keeps a
     // pointer to its DkImage, and views built on the local pointed at the stack
     // (p5/p5b: Data Abort in dkCmdBufBindRenderTargets on the first draw).
@@ -847,6 +889,83 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
     mDevice->Checkpoint("derivedcopy", resolution.ImageWidth, resolution.ImageHeight);
     ++mStats.RawCopiesDerived;
     return dkMakeTextureHandle(stored.ImageSlot, samplerSlot);
+}
+
+DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureView& texture,
+                                                    uint64_t renderTargetNamespace) {
+    const PicaTargetKey* bestKey = nullptr;
+    PicaTarget* best = nullptr;
+    const auto order = [](const PicaTargetKey& key) {
+        return std::tie(key.Namespace, key.ColorAddress, key.DepthAddress, key.Width, key.Height, key.ColorFormat,
+                        key.DepthFormat);
+    };
+    for (auto& [key, target] : mTargets) {
+        if (!PicaDirectRttTargetMatches(key.Namespace, key.ColorAddress, key.Width, key.Height, key.ColorFormat,
+                                        target.WriteSerial, renderTargetNamespace, texture.PhysicalAddress,
+                                        texture.Width, texture.Height, texture.NativeFormat)) {
+            continue;
+        }
+        if (bestKey == nullptr || target.WriteSerial > best->WriteSerial ||
+            (target.WriteSerial == best->WriteSerial && order(key) < order(*bestKey))) {
+            bestKey = &key;
+            best = &target;
+        }
+    }
+    if (best == nullptr || best->Extent.Width == 0U || best->Extent.Height == 0U || best->Memory == nullptr) {
+        return 0U;
+    }
+    best->LastUsedFrame = mFrame;
+    const uint32_t width = best->Extent.Width;
+    const uint32_t height = best->Extent.Height;
+    auto& snapshot = mDirectRttSnapshots[*bestKey];
+    const bool needsAlloc = !snapshot.Allocation.Valid() || snapshot.ImageSlot >= PicaResources::kMaxImages ||
+                            snapshot.Width != width || snapshot.Height != height;
+    if (needsAlloc) {
+        if (snapshot.Allocation.Valid()) {
+            mRetired.push_back({snapshot.Allocation, snapshot.ImageSlot, mFrame});
+            snapshot.Allocation = {};
+            snapshot.ImageSlot = PicaResources::kMaxImages;
+        }
+        const DkImageLayout layout =
+            MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags, width, height);
+        const uint64_t bytes = dkImageLayoutGetSize(&layout);
+        const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
+        const uint32_t slot = mResources->AllocateImageSlot();
+        PicaResources::ImageSlabBlock alloc;
+        if (slot >= PicaResources::kMaxImages || bytes > 0x7FFFFFFFULL ||
+            !(alloc = mResources->AllocateImageBlock(static_cast<uint32_t>(bytes), alignment, "direct rtt")).Valid()) {
+            if (slot < PicaResources::kMaxImages) {
+                mResources->FreeImageSlot(slot);
+            }
+            ++mStats.Failures;
+            return 0U;
+        }
+        snapshot.Allocation = alloc;
+        snapshot.ImageSlot = slot;
+        snapshot.Width = width;
+        snapshot.Height = height;
+        snapshot.TargetId = 0U;
+        snapshot.WriteSerial = 0U;
+        dkImageInitialize(&snapshot.Image, &layout, snapshot.Allocation.Memory, snapshot.Allocation.Offset());
+        dkImageViewDefaults(&snapshot.View, &snapshot.Image);
+        mResources->WriteImageDescriptor(slot, snapshot.Image,
+                                         !PicaRawCopy::FramebufferFormatCarriesAlpha(bestKey->ColorFormat));
+    }
+    if (snapshot.TargetId != best->Id || snapshot.WriteSerial != best->WriteSerial) {
+        DkCmdBuf cmd = mDevice->Cmd();
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
+        const DkImageRect srcRect = {0U, 0U, 0U, width, height, 1U};
+        const DkImageRect dstRect = {0U, 0U, 0U, width, height, 1U};
+        dkCmdBufBlitImage(cmd, &best->ColorView, &srcRect, &snapshot.View, &dstRect,
+                          DkBlitFlag_FlipY | DkBlitFlag_FilterNearest, 0);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+        mDevice->Checkpoint("directrtt", width, height);
+        snapshot.TargetId = best->Id;
+        snapshot.WriteSerial = best->WriteSerial;
+    }
+    snapshot.LastUsedFrame = mFrame;
+    const uint32_t samplerSlot = mResources->SamplerSlot(MakePicaSamplerKey(texture, 1U));
+    return dkMakeTextureHandle(snapshot.ImageSlot, samplerSlot);
 }
 
 } // namespace Fast::Deko3d

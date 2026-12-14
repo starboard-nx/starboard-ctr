@@ -1346,6 +1346,7 @@ bool GfxRenderingAPIVulkan::ResetPicaState(
         mInvalidatedNativePicaRenderTargetAddresses.clear();
         mLastPresentedNativePicaDisplayTransfer.reset();
         mPendingNativePicaMemoryFills.clear();
+        mNextNativePicaFillSerial = 0U;
         mPicaMemoryFillSmokeInjected = false;
         mCompletedNativePicaIds.clear();
         for (auto& frame : mFrameResources) {

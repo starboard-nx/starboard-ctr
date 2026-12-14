@@ -212,7 +212,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void InitPica();
     bool SubmitPicaRawTextureCopy(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     void BindPicaTarget(Deko3d::PicaTarget& target);
-    void ApplyPendingPicaFills(const Deko3d::PicaTargetKey& key, Deko3d::PicaTarget& target);
+    bool ApplyPendingPicaFills(const Deko3d::PicaTargetKey& key, Deko3d::PicaTarget& target);
     void ApplyPicaFill(const GfxNativePicaMemoryFillView& fill, const Deko3d::PicaTargetKey& key,
                        Deko3d::PicaTarget& target, Deko3d::PicaFillCoverage coverage);
     // Barriers before the next draw: uploads/descriptors/shader code.
@@ -257,7 +257,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     uint64_t mResourcesFrame = ~0ULL;
     Deko3d::PicaDrawResources mDrawResources;
     Deko3d::PicaTargets mTargets;
-    std::vector<GfxNativePicaMemoryFillView> mPendingFills;
+    std::vector<Deko3d::PendingPicaFill> mPendingFills;
+    uint64_t mNextFillSerial = 0U;
     // What dkCmdBufBindRenderTargets holds: a PICA target, the window, or
     // nothing known (frame start, after a target was created).
     const void* mBoundTarget = nullptr;

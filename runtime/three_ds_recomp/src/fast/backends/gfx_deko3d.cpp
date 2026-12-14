@@ -150,6 +150,7 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         mLastProjectionValid = false;
         mTargets.Shutdown();
         mPendingFills.clear();
+        mNextFillSerial = 0U;
         mBoundTarget = nullptr;
         mResources.Shutdown();
         mResourcesFrame = ~0ULL;
@@ -204,6 +205,7 @@ void GfxRenderingAPIDeko3d::OnResize() {
                     static_cast<unsigned long long>(mDevice.Frame()), docked ? "docked" : "handheld", width, height,
                     static_cast<double>(newScale), static_cast<double>(widescreen));
         mPendingFills.clear();
+        mNextFillSerial = 0U;
         mBoundTarget = nullptr;
         mDrawState.Reset();
         mResourcesFrame = ~0ULL;

@@ -804,6 +804,70 @@ void TestTransferAndScanout() {
     Require(PicaTransferTargetMatchTier(240, 80, 240, 400, 80, 320) == 0U,
             "target shorter than InputLineOffset is tier 0");
   }
+  // Shared-VRAM pending memory fills: serial-tracked so multiple targets sharing
+  // a depth or colour range all observe every fill without one consuming it first.
+  {
+    std::vector<PendingPicaFill> pending;
+    uint64_t nextSerial = 0U;
+    PicaTargetKey mainTarget{2U, 0x18119400U, 0x18370800U, 256U, 1024U, 0U, 3U};
+    PicaTargetKey auxTarget{2U, 0x18299400U, 0x18370800U, 128U, 512U, 0U, 3U};
+    uint64_t mainAppliedSerial = 0U;
+    uint64_t auxAppliedSerial = 0U;
+    int mainDepthClears = 0;
+    int auxDepthClears = 0;
+    const auto applyTo = [&](const PicaTargetKey& key, uint64_t& appliedSerial, int& depthClears) {
+      if (appliedSerial >= nextSerial) return;
+      for (const PendingPicaFill& entry : pending) {
+        if (entry.Serial <= appliedSerial || entry.Fill.RenderTargetNamespace != key.Namespace) continue;
+        const PicaFillCoverage cov = PicaFillCovers(entry.Fill, key);
+        if (cov.Depth) ++depthClears;
+      }
+      appliedSerial = nextSerial;
+    };
+    Fast::Renderer3ds::PicaMemoryFillView depthFill{};
+    depthFill.RenderTargetNamespace = 2U;
+    depthFill.StartPhysicalAddress = 0x18370800U;
+    depthFill.EndPhysicalAddress = 0x18470800U;
+    depthFill.Control = 0x0201U;
+    depthFill.Value = 0U;
+    const uint64_t s1 = UpsertPendingPicaFill(pending, nextSerial, depthFill);
+    Require(s1 == 1U && pending.size() == 1U, "first depth fill gets serial 1");
+    // Aux target sees fill first, main target must still observe the same fill.
+    applyTo(auxTarget, auxAppliedSerial, auxDepthClears);
+    applyTo(mainTarget, mainAppliedSerial, mainDepthClears);
+    Require(auxDepthClears == 1 && mainDepthClears == 1,
+            "both targets sharing depth VRAM receive the depth fill");
+    // Re-running without a new fill must be a no-op.
+    applyTo(auxTarget, auxAppliedSerial, auxDepthClears);
+    applyTo(mainTarget, mainAppliedSerial, mainDepthClears);
+    Require(auxDepthClears == 1 && mainDepthClears == 1, "observed fills are not re-applied");
+    // Upserting the same range advances the serial without duplicating entries,
+    // and both existing targets receive the new frame's clear.
+    const uint64_t s2 = UpsertPendingPicaFill(pending, nextSerial, depthFill);
+    Require(s2 == 2U && pending.size() == 1U, "same range fill replaces in place with higher serial");
+    applyTo(auxTarget, auxAppliedSerial, auxDepthClears);
+    applyTo(mainTarget, mainAppliedSerial, mainDepthClears);
+    Require(auxDepthClears == 2 && mainDepthClears == 2,
+            "subsequent frame depth fill clears both shared-depth targets");
+  }
+  // Direct render-to-texture matching and Bloom filter.
+  {
+    const uint64_t bloom = PicaColorAddressBloomMask(0x18119400U) | PicaColorAddressBloomMask(0x18299400U);
+    Require((bloom & PicaColorAddressBloomMask(0x18119400U)) == PicaColorAddressBloomMask(0x18119400U),
+            "bloom mask contains active target colour address");
+    Require(PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 1024U, 0U, 1U, 2U, 0x18119400U, 256U, 1024U, 0U),
+            "direct RTT matches live RGBA8 target with identical extent");
+    Require(!PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 1024U, 0U, 0U, 2U, 0x18119400U, 256U, 1024U, 0U),
+            "direct RTT rejects unwritten target (WriteSerial == 0)");
+    Require(!PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 1024U, 0U, 1U, 2U, 0x18119400U, 128U, 512U, 0U),
+            "direct RTT rejects mismatched dimensions");
+    Require(!PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 1024U, 0U, 1U, 2U, 0x18119400U, 256U, 1024U, 1U),
+            "direct RTT rejects incompatible pixel format");
+    Require(PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 512U, 2U, 5U, 2U, 0x18119400U, 256U, 512U, 3U),
+            "direct RTT honors PICA RGB565/RGBA5551 framebuffer-to-texture format mapping");
+    Require(!PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 1024U, 0U, 1U, 3U, 0x18119400U, 256U, 1024U, 0U),
+            "direct RTT isolates namespaces");
+  }
 }
 
 void TestLogSchedule() {

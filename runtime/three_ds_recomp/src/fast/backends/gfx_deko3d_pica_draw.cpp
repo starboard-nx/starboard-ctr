@@ -435,21 +435,27 @@ void GfxRenderingAPIDeko3d::ApplyPicaFill(const GfxNativePicaMemoryFillView& fil
     mDevice.Checkpoint("fill", fill.StartPhysicalAddress, fill.EndPhysicalAddress);
 }
 
-void GfxRenderingAPIDeko3d::ApplyPendingPicaFills(const PicaTargetKey& key, PicaTarget& target) {
-    auto fill = mPendingFills.begin();
-    while (fill != mPendingFills.end()) {
-        if (fill->RenderTargetNamespace != key.Namespace) {
-            ++fill;
-            continue;
-        }
-        const PicaFillCoverage coverage = PicaFillCovers(*fill, key);
-        if (!coverage.Color && !coverage.Depth) {
-            ++fill;
-            continue;
-        }
-        ApplyPicaFill(*fill, key, target, coverage);
-        fill = mPendingFills.erase(fill);
+bool GfxRenderingAPIDeko3d::ApplyPendingPicaFills(const PicaTargetKey& key, PicaTarget& target) {
+    if (target.AppliedFillSerial >= mNextFillSerial || mPendingFills.empty()) {
+        return false;
     }
+    bool applied = false;
+    for (const Deko3d::PendingPicaFill& pending : mPendingFills) {
+        if (pending.Serial <= target.AppliedFillSerial) {
+            continue;
+        }
+        if (pending.Fill.RenderTargetNamespace != key.Namespace) {
+            continue;
+        }
+        const PicaFillCoverage coverage = PicaFillCovers(pending.Fill, key);
+        if (!coverage.Color && !coverage.Depth) {
+            continue;
+        }
+        ApplyPicaFill(pending.Fill, key, target, coverage);
+        applied = true;
+    }
+    target.AppliedFillSerial = mNextFillSerial;
+    return applied;
 }
 
 namespace {
@@ -585,7 +591,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         mBoundTarget = target; // bound by the logical clear
         mDrawState.ScissorValid = false;
     }
-    if (!mPendingFills.empty()) [[unlikely]] {
+    if (target->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
         ApplyPendingPicaFills(key, *target);
     }
     if (draw.FragmentOperationMode == 3U) {
@@ -665,6 +671,14 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
                     copiedTextures[texture.Slot] = resolved;
                     hasCopiedTextures = true;
                 }
+            }
+        } else if (texture.Slot < copiedTextures.size() && ClassifyPicaTexture(texture) == PicaTextureUse::Color &&
+                   mTargets.MayHaveColorAddress(texture.PhysicalAddress)) {
+            const DkResHandle resolved = mTargets.ResolveDirectTargetTexture(texture, draw.RenderTargetNamespace);
+            if (resolved != 0U) {
+                copiedTextures[texture.Slot] = resolved;
+                hasCopiedTextures = true;
+                anyCopyReference = true;
             }
         }
     }
@@ -1506,16 +1520,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaMemoryFill(const GfxNativePicaMemoryFillVi
         return true;
     }
     EnsureFrame();
-    const auto previous = std::find_if(mPendingFills.begin(), mPendingFills.end(), [&](const auto& pending) {
-        return pending.RenderTargetNamespace == fill.RenderTargetNamespace &&
-               pending.StartPhysicalAddress == fill.StartPhysicalAddress &&
-               pending.EndPhysicalAddress == fill.EndPhysicalAddress;
-    });
-    if (previous != mPendingFills.end()) {
-        *previous = fill;
-    } else {
-        mPendingFills.push_back(fill);
-    }
+    Deko3d::UpsertPendingPicaFill(mPendingFills, mNextFillSerial, fill);
     mTargets.ForEach([&](const PicaTargetKey& key, PicaTarget& target) { ApplyPendingPicaFills(key, target); });
     return true;
 }
@@ -1540,6 +1545,7 @@ bool GfxRenderingAPIDeko3d::ResetPicaState(std::string*) {
     mResources.ClearExternalUniformPointers();
     mResources.ClearGeometryCache();
     mPendingFills.clear();
+    mNextFillSerial = 0U;
     mBoundTarget = nullptr;
     mDrawState.Reset();
     return true;

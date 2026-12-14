@@ -12,6 +12,7 @@
 // returned here are the deko3d ones (DkCompareOp, DkStencilOp, DkLogicOp,
 // DkBlendOp, DkBlendFactor, DkPrimitive); gfx_deko3d.cpp static_asserts them.
 
+#include "fast/backends/gfx_pica_raw_texture_copy.h"
 #include "fast/renderer3ds/pica_native_state.h"
 #include "fast/renderer3ds/pica_render_backend.h"
 
@@ -21,6 +22,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <utility>
+#include <vector>
 
 namespace Fast::Deko3d {
 
@@ -430,6 +432,56 @@ struct PicaFillCoverage {
 [[nodiscard]] constexpr bool PicaDepthFillClearsStencil(uint8_t depthFormat) noexcept {
     (void)depthFormat;
     return true;
+}
+
+// A pending PICA memory fill tagged with a monotonic submission serial so that
+// multiple render targets sharing colour or depth VRAM all observe every fill
+// in submission order without one target erasing the fill before another sees
+// it, while existing targets never re-apply fills they already observed.
+struct PendingPicaFill {
+    Renderer3ds::PicaMemoryFillView Fill{};
+    uint64_t Serial = 0U;
+};
+
+inline uint64_t UpsertPendingPicaFill(std::vector<PendingPicaFill>& pending, uint64_t& nextSerial,
+                                      const Renderer3ds::PicaMemoryFillView& fill) {
+    const uint64_t serial = ++nextSerial;
+    const auto previous = std::find_if(pending.begin(), pending.end(), [&](const PendingPicaFill& entry) {
+        return entry.Fill.RenderTargetNamespace == fill.RenderTargetNamespace &&
+               entry.Fill.StartPhysicalAddress == fill.StartPhysicalAddress &&
+               entry.Fill.EndPhysicalAddress == fill.EndPhysicalAddress;
+    });
+    if (previous != pending.end()) {
+        pending.erase(previous);
+    }
+    pending.push_back({fill, serial});
+    return serial;
+}
+
+// Fast 2-bit 64-bit Bloom mask for active render-target colour addresses so
+// normal CPU texture lookups reject non-RTT addresses in a single bitwise test.
+[[nodiscard]] constexpr uint64_t PicaColorAddressBloomMask(uint32_t address) noexcept {
+    const uint64_t h1 = (static_cast<uint64_t>(address) * 0x9E3779B97F4A7C15ULL) >> 58U;
+    const uint64_t h2 = (static_cast<uint64_t>(address) * 0xBF58476D1CE4E5B9ULL) >> 58U;
+    return (uint64_t{1} << h1) | (uint64_t{1} << h2);
+}
+
+// True when a live GPU render target matches a direct 2D texture sample (a
+// draw reading a rendered framebuffer without an intervening TextureCopy).
+[[nodiscard]] constexpr bool PicaDirectRttTargetMatches(
+    uint64_t targetNamespace, uint32_t targetColorAddress, uint16_t targetWidth, uint16_t targetHeight,
+    uint8_t targetColorFormat, uint64_t targetWriteSerial, uint64_t drawNamespace, uint32_t texturePhysicalAddress,
+    uint32_t textureWidth, uint32_t textureHeight, uint8_t textureFormat) noexcept {
+    if (targetWriteSerial == 0U || texturePhysicalAddress == 0U) {
+        return false;
+    }
+    if (targetNamespace != drawNamespace || targetColorAddress != texturePhysicalAddress) {
+        return false;
+    }
+    if (targetWidth != textureWidth || targetHeight != textureHeight) {
+        return false;
+    }
+    return PicaRawCopy::FramebufferFormatMatchesTextureFormat(targetColorFormat, textureFormat);
 }
 
 // ---- display transfer -------------------------------------------------------
