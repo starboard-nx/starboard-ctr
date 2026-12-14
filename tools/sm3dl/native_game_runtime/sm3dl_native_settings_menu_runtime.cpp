@@ -384,6 +384,34 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("deko3d_early_submit", "Send work to the GPU sooner", Applies::Now, on, Ab::kEarlySubmit));
     }
     {
+        // config/audio_volume: master output volume (0..100 in 10% steps;
+        // 100% is the default with no file).
+        Row row;
+        row.Key = row.File = "audio_volume";
+        row.Label = "Volume";
+        row.When = Applies::Now;
+        row.Values = {
+            {"off", std::string("0"), 0U},   {"10%", std::string("10"), 0U},
+            {"20%", std::string("20"), 0U},  {"30%", std::string("30"), 0U},
+            {"40%", std::string("40"), 0U},  {"50%", std::string("50"), 0U},
+            {"60%", std::string("60"), 0U},  {"70%", std::string("70"), 0U},
+            {"80%", std::string("80"), 0U},  {"90%", std::string("90"), 0U},
+            {"100%", std::nullopt, 0U},
+        };
+        const auto text = ReadSetting("audio_volume", "SM3DL_AUDIO_VOLUME");
+        int value = 10;
+        if (text.has_value() && !text->empty()) {
+            char* end = nullptr;
+            const long parsed = std::strtol(text->c_str(), &end, 10);
+            if (end != text->c_str()) {
+                const long clamped = std::clamp<long>(parsed, 0L, 100L);
+                value = static_cast<int>((clamped + 5L) / 10L);
+            }
+        }
+        row.Configured = row.Current = value;
+        rows.push_back(std::move(row));
+    }
+    {
         // config/audio_target_frames: frames the sound queue is held at
         // (48 kHz). Shorter (2048 frames = ~42.7 ms) is the default on Switch;
         // normal (4800 frames = 100 ms) adds extra headroom for slow cards.
@@ -470,14 +498,14 @@ std::vector<Row> MakeRows() {
     const bool native60 = StarboardCtr::GetTitleHooks().Native60Hz;
     std::vector<std::string_view> mainKeys;
     if (native60) {
-        mainKeys = {"fps_counter", "bottom_screen_style", "audio_target_frames"
+        mainKeys = {"fps_counter", "bottom_screen_style", "audio_volume", "audio_target_frames"
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
                     , "auto_update_check", "check_updates"
 #endif
         };
     } else {
         mainKeys = {"fps_counter", "fps60", "dynamic_resolution",
-                    "fps60_lead",  "audio_target_frames"
+                    "fps60_lead",  "audio_volume", "audio_target_frames"
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
                     , "auto_update_check", "check_updates"
 #endif
@@ -855,6 +883,9 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "bottom_screen_style") state.BottomScreenStyle = row.Current;
     if (row.Key == "interp_weak_pairs") SetSm3dlPicaVisualWeakPairPolicy(row.Current);
     if (row.Key == "depth_prepass") SetSm3dlPicaDepthPrepassMenuValue(row.Current);
+    if (row.Key == "audio_volume") {
+        SetHostAudioVolumePercent(row.Current * 10);
+    }
     if (row.Key == "audio_target_frames") {
         SetHostAudioTargetFramesOverride(row.Current == 0   ? 4800
                                          : row.Current == 1 ? 2048
@@ -1234,6 +1265,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     if (const Row* row = state.TheMenu.Find("fps_counter")) state.FpsCounter = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("gpu_time_overlay")) state.GpuTime = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("bottom_screen_style")) state.BottomScreenStyle = row->Current;
+    if (const Row* row = state.TheMenu.Find("audio_volume")) {
+        SetHostAudioVolumePercent(row->Current * 10);
+    }
     // Without this a saved "off" showed as off in the menu while the hints
     // were drawn until the row was turned twice.
     if (const Row* row = state.TheMenu.Find("button_hints")) state.ButtonHints = row->Current == 1;

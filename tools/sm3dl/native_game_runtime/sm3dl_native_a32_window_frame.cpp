@@ -3262,6 +3262,15 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
       outputSamples = &hostAudioResampled;
     }
     if (!outputSamples->empty()) {
+      const int32_t volumePct = Sm3dlNativeGame::HostAudioVolumePercent();
+      if (volumePct < 100) {
+        if (outputSamples != &hostAudioResampled) {
+          hostAudioResampled.assign(outputSamples->begin(), outputSamples->end());
+          outputSamples = &hostAudioResampled;
+        }
+        Sm3dlNativeGame::ScaleHostAudioSamples(
+            hostAudioResampled.data(), hostAudioResampled.size(), volumePct);
+      }
       audioPlayer->Play(
           reinterpret_cast<const uint8_t *>(outputSamples->data()),
           outputSamples->size() * sizeof(int16_t));

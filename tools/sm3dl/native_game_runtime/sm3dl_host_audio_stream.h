@@ -223,4 +223,11 @@ void SetHostAudioTargetFramesOverride(int32_t frames) noexcept;
 void SetHostAudioDefaultTargetFrames(int32_t frames) noexcept;
 [[nodiscard]] int32_t HostAudioDefaultTargetFrames() noexcept;
 
+// Master output volume percentage (0..100, default 100), updated live from the
+// in-game settings menu ("Volume", config/audio_volume) and read on the audio
+// worker or main thread.
+void SetHostAudioVolumePercent(int32_t percent) noexcept;
+[[nodiscard]] int32_t HostAudioVolumePercent() noexcept;
+void ScaleHostAudioSamples(int16_t* samples, size_t count, int32_t volumePercent) noexcept;
+
 } // namespace Sm3dlNativeGame

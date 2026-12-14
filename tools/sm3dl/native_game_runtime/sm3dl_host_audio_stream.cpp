@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <sstream>
 
 #if defined(__SWITCH__)
@@ -18,6 +19,7 @@ namespace {
 
 std::atomic<int32_t> gTargetFramesOverride{0};
 std::atomic<int32_t> gDefaultTargetFrames{0};
+std::atomic<int32_t> gVolumePercent{100};
 
 int16_t RoundToS16(float value) {
     const long rounded = std::lrintf(value);
@@ -526,7 +528,7 @@ void HostAudioStream::Pump() {
     mStretched.clear();
     mStretcher.Process(mWork, ratio, concealFrames, mStretched);
     if (!mStretched.empty()) {
-        const std::vector<int16_t>* output = &mStretched;
+        std::vector<int16_t>* output = &mStretched;
         if (mResampler.has_value()) {
             if (!mWork.empty()) {
                 // Same queue-holding trim as the inline path: at most 0.5%,
@@ -543,6 +545,7 @@ void HostAudioStream::Pump() {
             output = &mResampled;
         }
         if (!output->empty() && mSink.Play) {
+            ScaleHostAudioSamples(output->data(), output->size(), HostAudioVolumePercent());
             mSink.Play(output->data(), output->size());
         }
     }
@@ -675,6 +678,28 @@ void SetHostAudioDefaultTargetFrames(int32_t frames) noexcept {
 
 int32_t HostAudioDefaultTargetFrames() noexcept {
     return gDefaultTargetFrames.load(std::memory_order_relaxed);
+}
+
+void SetHostAudioVolumePercent(int32_t percent) noexcept {
+    gVolumePercent.store(std::clamp<int32_t>(percent, 0, 100), std::memory_order_relaxed);
+}
+
+int32_t HostAudioVolumePercent() noexcept {
+    return gVolumePercent.load(std::memory_order_relaxed);
+}
+
+void ScaleHostAudioSamples(int16_t* samples, size_t count, int32_t volumePercent) noexcept {
+    if (samples == nullptr || count == 0U || volumePercent >= 100) {
+        return;
+    }
+    if (volumePercent <= 0) {
+        std::memset(samples, 0, count * sizeof(int16_t));
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t scaled = static_cast<int32_t>(samples[i]) * volumePercent;
+        samples[i] = static_cast<int16_t>((scaled + (scaled >= 0 ? 50 : -50)) / 100);
+    }
 }
 
 } // namespace Sm3dlNativeGame
