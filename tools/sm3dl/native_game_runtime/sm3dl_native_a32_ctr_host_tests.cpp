@@ -2684,6 +2684,77 @@ void TestFsCreateDirectory() {
     std::filesystem::remove_all(directory, ignored);
 }
 
+void TestFsGetFreeBytes() {
+    const auto directory = std::filesystem::temp_directory_path() / "sm3dl_native_a32_ctr_host_test_free_bytes";
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    const auto save = directory / "save";
+    std::filesystem::create_directories(save);
+
+    NativeA32CtrHostConfig config = MakeConfig();
+    config.SaveDataDirectory = save;
+    NativeA32CtrHostServices host(std::move(config));
+    const sm3dl::recomp::a32::Registry registry{};
+    NativeA32Process process(registry, host);
+    MakeGuestThreads(process);
+    GuestThreads guest{host, process};
+    auto& memory = process.Memory();
+    const uint32_t srv = OpenSrv(guest);
+    uint32_t fs = 0;
+    Require(GetServiceHandle(guest, srv, "fs:USER", &fs) == NativeA32HostAction::Resume && fs != 0,
+            "fs:USER was not opened");
+    constexpr uint32_t command = 0x1FF82080, pathAddress = 0x0FF00200;
+    const auto call = [&](std::vector<uint32_t> words) {
+        for (size_t i = 0; i < words.size(); ++i) {
+            Require(memory.Write32(command + static_cast<uint32_t>(i * 4U), words[i]),
+                    "cannot write FS command");
+        }
+        guest.State(0).r[0] = fs;
+        Require(guest.Svc(0, 0x32) == NativeA32HostAction::Resume, "an FS request did not resume");
+    };
+    const auto word = [&](uint32_t index) {
+        uint32_t value = 0;
+        Require(memory.Read32(command + index * 4U, &value), "cannot read FS reply");
+        return value;
+    };
+    const auto getFreeBytes = [&](uint32_t handleLo, uint32_t handleHi, uint64_t& outBytes) {
+        call({0x08120080U, handleLo, handleHi});
+        Require(word(0) == 0x081200C0U, "GetFreeBytes reply header");
+        outBytes = static_cast<uint64_t>(word(2)) | (static_cast<uint64_t>(word(3)) << 32U);
+        return word(1);
+    };
+
+    call({0x08010002U, 0x20U, 0U});
+    Require(memory.Write32(pathAddress, 0), "cannot write empty path");
+
+    // 1. SaveData (archive 4): 32 MiB
+    call({0x080C00C2U, 4U, 1U, 1U, (1U << 14U) | 2U, pathAddress});
+    Require(word(1) == 0U, "OpenArchive(SaveData) failed");
+    uint64_t freeBytes = 0;
+    Require(getFreeBytes(word(2), word(3), freeBytes) == 0U &&
+                freeBytes == 32ULL * 1024ULL * 1024ULL,
+            "GetFreeBytes(SaveData) did not return 32 MiB");
+
+    // 2. SDMC (archive 9): 1 GiB
+    call({0x080C00C2U, 9U, 1U, 1U, (1U << 14U) | 2U, pathAddress});
+    Require(word(1) == 0U, "OpenArchive(SDMC) failed");
+    Require(getFreeBytes(word(2), word(3), freeBytes) == 0U &&
+                freeBytes == 1024ULL * 1024ULL * 1024ULL,
+            "GetFreeBytes(SDMC) did not return 1 GiB");
+
+    // 3. SelfNCCH / RomFS (archive 3): 0 bytes
+    call({0x080C00C2U, 3U, 1U, 1U, (1U << 14U) | 2U, pathAddress});
+    Require(word(1) == 0U, "OpenArchive(SelfNCCH) failed");
+    Require(getFreeBytes(word(2), word(3), freeBytes) == 0U && freeBytes == 0U,
+            "GetFreeBytes(SelfNCCH) did not return 0");
+
+    // 4. Invalid archive handle -> kFsInvalidArchiveHandle (0xC8804465) and 0 bytes
+    Require(getFreeBytes(0x12345678U, 0x9ABCDEF0U, freeBytes) == 0xC8804465U && freeBytes == 0U,
+            "GetFreeBytes(invalid) did not return InvalidArchiveHandle");
+
+    std::filesystem::remove_all(directory, ignored);
+}
+
 // fs:USER OpenArchive OtherSaveDataPermitted (0x567890B4) and
 // OtherSaveDataGeneral (0x567890B2), as Azahar: the running title's own save
 // on the SD is its SaveData archive; Tomodachi Life opens these at boot.
@@ -3692,6 +3763,7 @@ int main() {
     TestAptSoftwareKeyboard();
     TestFsOpenDirectory();
     TestFsCreateDirectory();
+    TestFsGetFreeBytes();
     TestFsOtherSaveData();
     TestFsDeleteDirectoryRenameAndExtData();
     TestDeferredDeviceMemory();

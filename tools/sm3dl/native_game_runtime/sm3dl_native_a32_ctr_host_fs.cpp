@@ -707,6 +707,43 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
         mSvcEvents.push_back(std::move(event));
         return {NativeA32HostAction::Resume};
     }
+    if (event.Detail == kFsGetFreeBytesRequest) {
+        uint64_t archiveHandle = 0;
+        uint32_t faultAddress = 0;
+        if (memory.Read64(commandBuffer + 4U, &archiveHandle, &faultAddress) &&
+            memory.IsWritable(commandBuffer, 16U)) {
+            const auto archive = std::find_if(
+                mArchives.begin(), mArchives.end(),
+                [archiveHandle](const ArchiveRecord& record) {
+                    return record.Handle == archiveHandle;
+                });
+            const uint32_t result = archive == mArchives.end()
+                                        ? kFsInvalidArchiveHandle
+                                        : kResultSuccess;
+            uint64_t freeBytes = 0U;
+            if (result == kResultSuccess) {
+                // Match Azahar's virtual archive free space: 0 for read-only
+                // RomFS/SelfNCCH, 32 MiB for SaveData, 1 GiB for SD/extdata.
+                if (archive->Id == 3U || archive->Id == 0x2345678AU) {
+                    freeBytes = 0U;
+                } else if (archive->Id == 4U) {
+                    freeBytes = 32ULL * 1024ULL * 1024ULL;
+                } else {
+                    freeBytes = 1024ULL * 1024ULL * 1024ULL;
+                }
+            }
+            if (memory.Write32(commandBuffer, kFsGetFreeBytesResponse) &&
+                memory.Write32(commandBuffer + 4U, result) &&
+                memory.Write64(commandBuffer + 8U, freeBytes, &faultAddress)) {
+                state.r[0] = kResultSuccess;
+                event.Name += ":GetFreeBytes";
+                event.Detail = result;
+                event.Handled = true;
+                mSvcEvents.push_back(std::move(event));
+                return {NativeA32HostAction::Resume};
+            }
+        }
+    }
     if ((event.Detail == kFsIsSdmcDetectedRequest || event.Detail == kFsIsSdmcWritableRequest) &&
         memory.IsWritable(commandBuffer, 12U)) {
         const bool detected = event.Detail == kFsIsSdmcDetectedRequest;

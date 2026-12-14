@@ -222,6 +222,8 @@ constexpr uint32_t kFsRenameFileResponse = 0x08050040U;
 // clusters. IsSdmcDetected / IsSdmcWritable: a bool after the result.
 constexpr uint32_t kFsGetArchiveResourceRequest = 0x08490040U;
 constexpr uint32_t kFsGetArchiveResourceResponse = 0x08490140U;
+constexpr uint32_t kFsGetFreeBytesRequest = 0x08120080U;
+constexpr uint32_t kFsGetFreeBytesResponse = 0x081200C0U;
 constexpr uint32_t kFsIsSdmcDetectedRequest = 0x08170000U;
 constexpr uint32_t kFsIsSdmcDetectedResponse = 0x08170080U;
 constexpr uint32_t kFsIsSdmcWritableRequest = 0x08180000U;
