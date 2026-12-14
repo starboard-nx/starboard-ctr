@@ -439,6 +439,14 @@ void TestSamplerAndTextureKeys() {
   view.Slot = 0;
   view.NativeType = 3;
   Require(ClassifyPicaTexture(view) == PicaTextureUse::Color, "type 3 in slot 0 = color");
+  for (uint8_t disabledType : {uint8_t{5}, uint8_t{6}, uint8_t{7}}) {
+    view.Slot = 0;
+    view.NativeType = disabledType;
+    Require(ClassifyPicaTexture(view) == PicaTextureUse::Disabled, "types 5..7 in slot 0 = disabled");
+  }
+  view.Slot = 1;
+  view.NativeType = 5;
+  Require(ClassifyPicaTexture(view) == PicaTextureUse::Unsupported, "type 5 outside slot 0 = rejected");
 }
 
 void TestMipPlanAndSlots() {

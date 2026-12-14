@@ -55,7 +55,7 @@ std::string DescribeUnsupportedTev(
                      state.Textures[0].Type != 0U &&
                      state.Textures[0].Type != 2U &&
                      state.Textures[0].Type != 3U &&
-                     state.Textures[0].Type != 5U)) {
+                     state.Textures[0].Type < 5U)) {
                     std::ostringstream detail;
                     detail << "PICA TEV stage " << stage << ' ' << channel
                            << " input " << input << " source 0x" << std::hex
@@ -271,7 +271,7 @@ std::string TextureSampleExpression(
     if (texture == 0U && state.Textures[texture].Type == 2U) {
         return "pica_sample_shadow2d(pica_texcoord0, pica_texcoord0_w)";
     }
-    if (texture == 0U && state.Textures[texture].Type == 5U) {
+    if (texture == 0U && state.Textures[texture].Type >= 5U) {
         return "vec4(0.0)";
     }
     if (texture == 0U && state.Textures[texture].Type != 0U) {
@@ -305,7 +305,7 @@ std::string SourceExpression(uint8_t source, size_t stage,
                 return "vec4(0.0)";
             }
             if (!state.Textures[texture].Enabled ||
-                (texture == 0U && state.Textures[0].Type == 5U)) {
+                (texture == 0U && state.Textures[0].Type >= 5U)) {
                 return "vec4(0.0)";
             }
             if (texture == 0U && state.Textures[0].Type != 0U &&
@@ -393,7 +393,7 @@ uint8_t SampledTextureMask(
         }
         const size_t texture = sources[input] - 0x3U;
         if (!state.Textures[texture].Enabled ||
-            (texture == 0U && state.Textures[texture].Type == 5U)) {
+            (texture == 0U && state.Textures[texture].Type >= 5U)) {
             continue;
         }
         result |= static_cast<uint8_t>(1U << texture);
@@ -1158,7 +1158,7 @@ bool GenerateSm3dlPicaFragmentShader(
             lighting.ShadowTextureUnit < hooks.TextureSamples.size() &&
             state.Textures[lighting.ShadowTextureUnit].Enabled &&
             !(lighting.ShadowTextureUnit == 0U &&
-              state.Textures[0].Type == 5U)) {
+              state.Textures[0].Type >= 5U)) {
             hooks.SampledTextureMask |= static_cast<uint8_t>(
                 1U << lighting.ShadowTextureUnit);
         }
@@ -1210,7 +1210,7 @@ bool GenerateSm3dlPicaFragmentShader(
         for (size_t unit = 0; unit < 3U; ++unit) {
             if ((liveTevTexMask & (1U << unit)) == 0U ||
                 !state.Textures[unit].Enabled ||
-                (unit == 0U && state.Textures[0].Type == 5U)) {
+                (unit == 0U && state.Textures[0].Type >= 5U)) {
                 continue;
             }
             bool sampleOk = true;

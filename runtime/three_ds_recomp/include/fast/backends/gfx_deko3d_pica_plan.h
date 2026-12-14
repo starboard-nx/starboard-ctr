@@ -257,6 +257,7 @@ struct PicaImageKeyHash {
 enum class PicaTextureUse : uint8_t {
     Color,       // RGBA8 image from the decoded mips
     Shadow2D,    // integer Shadow2D image: not in the first version (fallback)
+    Disabled,    // PICA200 unit-0 disabled type (5..7): shader returns vec4(0.0)
     Unsupported, // a type the GL backend rejects too
 };
 
@@ -264,8 +265,16 @@ enum class PicaTextureUse : uint8_t {
     if (texture.NativeType == 0U) {
         return PicaTextureUse::Color;
     }
-    if (texture.Slot == 0U && (texture.NativeType == 2U || texture.NativeType == 3U)) {
-        return texture.NativeType == 2U ? PicaTextureUse::Shadow2D : PicaTextureUse::Color;
+    if (texture.Slot == 0U) {
+        if (texture.NativeType == 2U) {
+            return PicaTextureUse::Shadow2D;
+        }
+        if (texture.NativeType == 3U) {
+            return PicaTextureUse::Color;
+        }
+        if (texture.NativeType >= 5U) {
+            return PicaTextureUse::Disabled;
+        }
     }
     return PicaTextureUse::Unsupported;
 }

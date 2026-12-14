@@ -1124,6 +1124,9 @@ bool GfxRenderingAPIVulkan::SubmitPicaDraw(
             if (texture.Slot >= textures.size()) {
                 throw std::runtime_error("native PICA texture slot is invalid");
             }
+            if (texture.Slot == 0U && texture.NativeType >= 5U) {
+                continue;
+            }
             if (texture.NativeType != 0U &&
                 !(texture.Slot == 0U &&
                   (texture.NativeType == 2U || texture.NativeType == 3U))) {

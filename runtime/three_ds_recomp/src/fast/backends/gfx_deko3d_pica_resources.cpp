@@ -1241,6 +1241,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             }
             switch (ClassifyPicaTexture(texture)) {
                 case PicaTextureUse::Unsupported: return fail("PICA texture type is unsupported");
+                case PicaTextureUse::Disabled: break;
                 case PicaTextureUse::Shadow2D:
                     ++mStats.ShadowFallbacks;
                     out.Textures[texture.Slot] = dkMakeTextureHandle(kFallbackIntegerImage, kNearestSampler);

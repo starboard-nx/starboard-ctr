@@ -172,7 +172,11 @@ inline void PopulateTextureFromPage4(const uint32_t* page4,
     result.MipLinear = (configuration & (1U << 24U)) != 0U;
     result.WrapT = static_cast<uint8_t>((configuration >> 8U) & 7U);
     result.WrapS = static_cast<uint8_t>((configuration >> 12U) & 7U);
-    result.Type = static_cast<uint8_t>((configuration >> 28U) & 7U);
+    // On PICA200, only texture unit 0 (0x083) carries a 3-bit texture type in
+    // bits 28..30; units 1 (0x093) and 2 (0x09B) only sample 2D textures.
+    result.Type = textureIndex == 0U
+                      ? static_cast<uint8_t>((configuration >> 28U) & 7U)
+                      : 0U;
     result.LodBiasRaw = DecodeSigned13(lod);
     result.MaxMipLevel = static_cast<uint8_t>((lod >> 16U) & 0xFU);
     result.MinMipLevel = static_cast<uint8_t>((lod >> 24U) & 0xFU);
