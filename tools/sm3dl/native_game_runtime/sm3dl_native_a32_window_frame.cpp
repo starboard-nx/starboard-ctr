@@ -1235,23 +1235,28 @@ bool NativeA32WindowSession::RunFrame() {
         ovList->AddCircleFilled(ImVec2(cx, cy), std::max(2.5F, r * 0.25F),
                                 IM_COL32(255, 248, 200, 255), 12);
       }
-      std::string hintBuf =
-          bottomScreenOverlayTabs.ClosesOnB(titleProfile.OverlayZlTab, titleProfile.OverlayZrTab)
-              ? "[B]/[-] Close"
-              : "[-] Close";
-      if (titleProfile.OverlayZlTab.Enabled()) {
-        hintBuf += "   ZL: ";
-        hintBuf += (titleProfile.OverlayZlTab.Label != nullptr && titleProfile.OverlayZlTab.Label[0] != '\0')
-                       ? titleProfile.OverlayZlTab.Label
-                       : "Tab 1";
+      std::string hintBuf;
+      if (bootOverlayPhaseActive) {
+        hintBuf = "D-Pad / A: Select   R-Stick + A: Touch";
+      } else {
+        hintBuf =
+            bottomScreenOverlayTabs.ClosesOnB(titleProfile.OverlayZlTab, titleProfile.OverlayZrTab)
+                ? "[B]/[-] Close"
+                : "[-] Close";
+        if (titleProfile.OverlayZlTab.Enabled()) {
+          hintBuf += "   ZL: ";
+          hintBuf += (titleProfile.OverlayZlTab.Label != nullptr && titleProfile.OverlayZlTab.Label[0] != '\0')
+                         ? titleProfile.OverlayZlTab.Label
+                         : "Tab 1";
+        }
+        if (titleProfile.OverlayZrTab.Enabled()) {
+          hintBuf += "   ZR: ";
+          hintBuf += (titleProfile.OverlayZrTab.Label != nullptr && titleProfile.OverlayZrTab.Label[0] != '\0')
+                         ? titleProfile.OverlayZrTab.Label
+                         : "Tab 2";
+        }
+        hintBuf += "   R-Stick + A: Touch/Drag";
       }
-      if (titleProfile.OverlayZrTab.Enabled()) {
-        hintBuf += "   ZR: ";
-        hintBuf += (titleProfile.OverlayZrTab.Label != nullptr && titleProfile.OverlayZrTab.Label[0] != '\0')
-                       ? titleProfile.OverlayZrTab.Label
-                       : "Tab 2";
-      }
-      hintBuf += "   R-Stick + A: Touch/Drag";
       const char *hintText = hintBuf.c_str();
       const float hintSize = std::max(14.0F, std::round(static_cast<float>(height) * 0.021F));
       ImFont *hintFont = ImGui::GetFont();

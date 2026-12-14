@@ -428,12 +428,22 @@ else
     -DSM3DL_WHOLE_AOT_COLD_SHARD_START="${WHOLE_AOT_COLD_SHARD_START:-}"
     -DSM3DL_SWITCH_HEAP_MB=0
     -DSM3DL_SWITCH_NRO_NAME="$(cat "$W/game/title.txt")"
-    -DSM3DL_SWITCH_NRO_AUTHOR="built with the sm3dl kit"
+    -DSM3DL_SWITCH_NRO_AUTHOR="built with Starboard"
     -DSM3DL_SWITCH_NRO_ICON="$W/game/icon.jpg"
     -DSM3DL_SWITCH_NRO_VERSION="$VERSION"
     -DSM3DL_KIT_RUST_TOOLS="$( [ "${KIT_RUST_TOOLS:-1}" != "0" ] && echo ON || echo OFF )"
     -DSM3DL_KIT_TOOLS_BIN="$KIT_TOOLS"
   )
+  if [ "${KIT_USE_CCACHE:-1}" != "0" ] && command -v ccache >/dev/null 2>&1; then
+    export CCACHE_DIR="${CCACHE_DIR:-$W/ccache}"
+    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
+    export CCACHE_NOHASHDIR=1
+    mkdir -p "$CCACHE_DIR"
+    COMMON_CMAKE+=(
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache
+      -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+    )
+  fi
 
   if [ -n "$PREBUILT" ]; then
     cmake -S "$REPO" -B "$W/build" -G Ninja \
