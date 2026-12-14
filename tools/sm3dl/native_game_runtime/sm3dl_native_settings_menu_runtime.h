@@ -62,6 +62,8 @@ void NoteButtonHintButtons(uint32_t heldKinds);
 [[nodiscard]] bool FpsCounterOn();
 [[nodiscard]] bool GpuTimeOn();
 [[nodiscard]] bool ButtonHintsOn();
+// Live motion-sensor switch (row "Motion controls", config/motion_controls, on by default).
+[[nodiscard]] bool MotionControlsOn();
 // 0 = centered overlay (default), 1 = compact corner PiP (non-SingleScreen titles).
 [[nodiscard]] int BottomScreenStyle();
 [[nodiscard]] bool ButtonHintsAnimating();

@@ -259,6 +259,46 @@ int main() try {
         const float nan = std::numeric_limits<float>::quiet_NaN();
         const auto invalid = ConvertSdlMotion({nan, 0, 0}, true, {0, 0, 0}, false);
         Require(!invalid.AccelerometerValid && !invalid.GyroscopeValid, "invalid sensor accepted");
+        {
+            // Switch six-axis conversion: flat table (0, 0, -1) -> 3DS neutral (0, -1, 0),
+            // upright (0, -1, 0) -> (0, 0, -1), and exact equivalence with SDL2->Horizon->3DS.
+            const auto flat = ConvertSwitchSixAxisMotion({0.0F, 0.0F, -1.0F}, {0.25F, -0.5F, 0.125F}, true, 15000U);
+            Require(flat.AccelerometerValid && flat.GyroscopeValid &&
+                    flat.Accelerometer == std::array<float, 3>{0.0F, -1.0F, 0.0F} &&
+                    std::abs(flat.GyroscopeDegreesPerSecond[0] + 90.0F) < 0.001F &&
+                    std::abs(flat.GyroscopeDegreesPerSecond[1] - 45.0F) < 0.001F &&
+                    std::abs(flat.GyroscopeDegreesPerSecond[2] + 180.0F) < 0.001F &&
+                    flat.AccelerometerTimestampMicroseconds == 15000U &&
+                    flat.GyroscopeTimestampMicroseconds == 15000U,
+                    "Switch six-axis flat pose or angular velocity conversion mismatch");
+            const auto upright = ConvertSwitchSixAxisMotion({0.0F, -1.0F, 0.0F}, {0.0F, 0.0F, 0.0F}, true, 20000U);
+            Require(upright.AccelerometerValid && upright.GyroscopeValid &&
+                    upright.Accelerometer == std::array<float, 3>{0.0F, 0.0F, -1.0F} &&
+                    upright.GyroscopeDegreesPerSecond == std::array<float, 3>{0.0F, 0.0F, 0.0F},
+                    "Switch six-axis upright resting pose mismatch");
+            // Round-trip check against SDL2 -> Horizon -> 3DS (matches ConvertSdlMotion).
+            constexpr float g = 9.80665F;
+            constexpr float twoPi = 6.2831853071795864769F;
+            const std::array<float, 3> sdlAccel{0.3F * g, 0.8F * g, -0.5F * g};
+            const std::array<float, 3> sdlGyro{1.2F, -0.7F, 2.1F};
+            const auto fromSdl = ConvertSdlMotion(sdlAccel, true, sdlGyro, true);
+            const auto fromSwitch = ConvertSwitchSixAxisMotion(
+                {-sdlAccel[0] / g, sdlAccel[2] / g, -sdlAccel[1] / g},
+                {sdlGyro[0] / twoPi, -sdlGyro[2] / twoPi, sdlGyro[1] / twoPi},
+                true, 25000U);
+            Require(fromSwitch.AccelerometerValid && fromSwitch.GyroscopeValid &&
+                    NearVector(fromSwitch.Accelerometer, fromSdl.Accelerometer, 1.0e-4F) &&
+                    NearVector(fromSwitch.GyroscopeDegreesPerSecond, fromSdl.GyroscopeDegreesPerSecond, 1.0e-3F),
+                    "Switch six-axis conversion must match SDL2 -> Horizon -> 3DS round-trip");
+            // Disconnected, all-zero (non-IMU / emulator without motion), and NaN inputs stay invalid.
+            const auto disconnected = ConvertSwitchSixAxisMotion({0.0F, 0.0F, -1.0F}, {0.1F, 0.0F, 0.0F}, false);
+            const auto zeroed = ConvertSwitchSixAxisMotion({0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F}, true);
+            const auto nonFinite = ConvertSwitchSixAxisMotion({nan, 0.0F, -1.0F}, {0.0F, nan, 0.0F}, true);
+            Require(!disconnected.AccelerometerValid && !disconnected.GyroscopeValid &&
+                    !zeroed.AccelerometerValid && !zeroed.GyroscopeValid &&
+                    !nonFinite.AccelerometerValid && !nonFinite.GyroscopeValid,
+                    "Switch six-axis must reject disconnected, zeroed, and non-finite samples");
+        }
         MappingConfig gyroConfig;
         gyroConfig.CStickSource = MotionSource::ControllerGyroscope;
         gyroConfig.NativeMotionSource = MotionSource::ControllerMotion;

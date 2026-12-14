@@ -6,10 +6,8 @@
 #include "starboard_title_hooks.h"
 #if defined(__SWITCH__)
 #include "fast/sm3dl/debug_menu.h"
-#endif
-
-#if defined(__SWITCH__)
 #include <mutex>
+#include <switch.h>
 #endif
 
 namespace Sm3dlA32Window {
@@ -85,6 +83,105 @@ SwitchTouchSample SampleSwitchTouch(bool guestRefreshWillConsume) {
     touch.PendingPress = false;
   }
   return sample;
+}
+
+// Switch SDL2 links the dummy sensor driver, so six-axis IMU readings come
+// directly from Horizon's HID service across handheld, Pro Controller, and
+// detached Joy-Con pairs. Handles start lazily on first enabled poll and stop
+// cleanly when toggled off or on session shutdown.
+struct SwitchSixAxisReader {
+  std::mutex Mutex;
+  bool Started = false;
+  std::array<HidSixAxisSensorHandle, 4> Handles{};
+  std::array<bool, 4> HandleReady{};
+
+  void StartLocked() noexcept {
+    if (Started) return;
+    HandleReady = {};
+    if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
+            &Handles[0], 1, HidNpadIdType_Handheld,
+            HidNpadStyleTag_NpadHandheld))) {
+      HandleReady[0] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[0]));
+    }
+    if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
+            &Handles[1], 1, HidNpadIdType_No1,
+            HidNpadStyleTag_NpadFullKey))) {
+      HandleReady[1] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[1]));
+    }
+    if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
+            &Handles[2], 2, HidNpadIdType_No1,
+            HidNpadStyleTag_NpadJoyDual))) {
+      HandleReady[2] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[2]));
+      HandleReady[3] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[3]));
+    }
+    Started = true;
+  }
+
+  void StopLocked() noexcept {
+    if (!Started) return;
+    for (size_t i = 0; i < Handles.size(); ++i) {
+      if (HandleReady[i]) {
+        hidStopSixAxisSensor(Handles[i]);
+        HandleReady[i] = false;
+      }
+    }
+    Started = false;
+  }
+
+  ThreeDsRecomp::Input::MotionObservation Sample(bool enabled) noexcept {
+    std::lock_guard lock(Mutex);
+    if (!enabled) {
+      StopLocked();
+      return {};
+    }
+    StartLocked();
+    const auto readHandle = [&](size_t index) noexcept
+        -> ThreeDsRecomp::Input::MotionObservation {
+      if (!HandleReady[index]) return {};
+      HidSixAxisSensorState state{};
+      const size_t count = hidGetSixAxisSensorStates(Handles[index], &state, 1);
+      if (count == 0U) return {};
+      const bool connected =
+          (state.attributes & HidSixAxisSensorAttribute_IsConnected) != 0U;
+      // Horizon samples six-axis sensors at 200 Hz (5000 us per tick).
+      const uint64_t timestampUs =
+          state.sampling_number != 0U ? state.sampling_number * 5000ULL : 0ULL;
+      return ThreeDsRecomp::Input::ConvertSwitchSixAxisMotion(
+          {state.acceleration.x, state.acceleration.y, state.acceleration.z},
+          {state.angular_velocity.x, state.angular_velocity.y,
+           state.angular_velocity.z},
+          connected, timestampUs);
+    };
+    const auto valid = [](const ThreeDsRecomp::Input::MotionObservation &obs) noexcept {
+      return obs.GyroscopeValid || obs.AccelerometerValid;
+    };
+    // Prefer Player 1 external controller when paired (covers docked and
+    // tabletop play while Joy-Cons remain attached), then handheld rails.
+    const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
+    if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U) {
+      if (auto obs = readHandle(1); valid(obs)) return obs;
+    }
+    if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U) {
+      // Prefer the right Joy-Con for split-hand aiming, falling back to left.
+      if (auto obs = readHandle(3); valid(obs)) return obs;
+      if (auto obs = readHandle(2); valid(obs)) return obs;
+    }
+    const u32 handheldStyle = hidGetNpadStyleSet(HidNpadIdType_Handheld);
+    if ((handheldStyle & HidNpadStyleTag_NpadHandheld) != 0U) {
+      if (auto obs = readHandle(0); valid(obs)) return obs;
+    }
+    return {};
+  }
+
+  void Shutdown() noexcept {
+    std::lock_guard lock(Mutex);
+    StopLocked();
+  }
+};
+
+SwitchSixAxisReader &SwitchSixAxis() {
+  static SwitchSixAxisReader reader;
+  return reader;
 }
 
 } // namespace
@@ -437,6 +534,25 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
         config.ControllerEnabled ? selectedPad : nullptr, host, !hostGuiVisible,
         wantTouchpad ? config.ControllerTouchpadIndex : -1, triggerThreshold);
   }
+  const bool motionControlsOn =
+      Sm3dlNativeGame::SettingsMenuRuntime::MotionControlsOn();
+  if (pollingState.PreviousMotionControlsOn != motionControlsOn) {
+    pollingState.VirtualMotion.ResetController();
+    pollingState.PreviousMotionControlsOn = motionControlsOn;
+  }
+  if (!motionControlsOn || !config.ControllerEnabled) {
+    host.ControllerMotion = {};
+#if defined(__SWITCH__)
+    static_cast<void>(SwitchSixAxis().Sample(false));
+#endif
+  } else {
+#if defined(__SWITCH__)
+    if (!host.ControllerMotion.GyroscopeValid &&
+        !host.ControllerMotion.AccelerometerValid) {
+      host.ControllerMotion = SwitchSixAxis().Sample(true);
+    }
+#endif
+  }
   if (hostGuiVisible || controls.IsCalibrationActiveFast()) {
     controls.ObserveMotion(host.ControllerMotion);
   }
@@ -611,6 +727,12 @@ Sm3dlNativeGame::NativeA32InputFrame ResolveNativeA32GuestInput(
         *touchShortcutState);
   }
   return resolved;
+}
+
+void ShutdownNativeA32WindowInput() noexcept {
+#if defined(__SWITCH__)
+  SwitchSixAxis().Shutdown();
+#endif
 }
 
 } // namespace Sm3dlA32Window

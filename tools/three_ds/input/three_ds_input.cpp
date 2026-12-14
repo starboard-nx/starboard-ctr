@@ -79,6 +79,63 @@ MotionObservation ConvertSdlMotion(const std::array<float, 3>& accel, bool accel
     return result;
 }
 
+MotionObservation ConvertSwitchSixAxisMotion(
+    const std::array<float, 3>& accelerationG,
+    const std::array<float, 3>& angularVelocityTurnsPerSec,
+    bool connected,
+    std::uint64_t timestampMicroseconds) noexcept {
+    MotionObservation result;
+    if (!connected) {
+        return result;
+    }
+    constexpr float kDegreesPerTurn = 360.0F;
+    constexpr float kMinAccelMagnitudeSquared = 1.0e-4F;
+    constexpr float kMinGyroMagnitudeSquared = 1.0e-8F;
+    const bool accelFinite = FiniteVector(accelerationG);
+    const bool gyroFinite = FiniteVector(angularVelocityTurnsPerSec);
+    const float accelMagSq = accelFinite
+        ? (accelerationG[0] * accelerationG[0] +
+           accelerationG[1] * accelerationG[1] +
+           accelerationG[2] * accelerationG[2])
+        : 0.0F;
+    const float gyroMagSq = gyroFinite
+        ? (angularVelocityTurnsPerSec[0] * angularVelocityTurnsPerSec[0] +
+           angularVelocityTurnsPerSec[1] * angularVelocityTurnsPerSec[1] +
+           angularVelocityTurnsPerSec[2] * angularVelocityTurnsPerSec[2])
+        : 0.0F;
+    if (accelMagSq < kMinAccelMagnitudeSquared &&
+        gyroMagSq < kMinGyroMagnitudeSquared) {
+        return result;
+    }
+    // Proper SO(3) rotation (det = +1) mapping Switch Horizon axes
+    // (+X right, +Y top edge, +Z out of screen; gravity-down acceleration and
+    // right-handed angular velocity in turns/sec) into 3DS HID coordinates:
+    //   3DS X = -Switch X, 3DS Y = +Switch Z, 3DS Z = +Switch Y.
+    if (accelFinite && accelMagSq >= kMinAccelMagnitudeSquared) {
+        result.Accelerometer = {
+            -accelerationG[0],
+            accelerationG[2],
+            accelerationG[1],
+        };
+        result.AccelerometerValid = FiniteVector(result.Accelerometer);
+        if (result.AccelerometerValid) {
+            result.AccelerometerTimestampMicroseconds = timestampMicroseconds;
+        }
+    }
+    if (gyroFinite) {
+        result.GyroscopeDegreesPerSecond = {
+            -angularVelocityTurnsPerSec[0] * kDegreesPerTurn,
+            angularVelocityTurnsPerSec[2] * kDegreesPerTurn,
+            angularVelocityTurnsPerSec[1] * kDegreesPerTurn,
+        };
+        result.GyroscopeValid = FiniteVector(result.GyroscopeDegreesPerSecond);
+        if (result.GyroscopeValid) {
+            result.GyroscopeTimestampMicroseconds = timestampMicroseconds;
+        }
+    }
+    return result;
+}
+
 void MotionCalibrationAccumulator::Reset() noexcept { *this = {}; }
 
 bool MotionCalibrationAccumulator::Observe(const MotionObservation& observation) noexcept {

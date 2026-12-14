@@ -359,6 +359,7 @@ struct NativeControlPollingState {
   uint64_t MouseMovementPolls = 0;
   Sm3dlNativeGame::NativeRightStickProfileState RightStickProfile;
   ThreeDsRecomp::Input::VirtualMotionState VirtualMotion;
+  bool PreviousMotionControlsOn = true;
   uint32_t PreviousControllerButtons = 0;
   uint32_t PendingControllerButtons = 0;
 #if defined(__SWITCH__)
@@ -400,6 +401,8 @@ bool ExecuteLibraryNative(uint32_t pc, sm3dl::recomp::a32::GuestState &state,
 void ApplyNativeWidescreenProjectionPolicy(
     uint32_t pc, sm3dl::recomp::a32::GuestState &state,
     sm3dl::recomp::a32::MemoryBus &memory, void *user);
+
+void ShutdownNativeA32WindowInput() noexcept;
 
 Sm3dlNativeGame::NativeA32InputFrame
 PollNativeA32Input(Fast::Fast3dWindow &window,

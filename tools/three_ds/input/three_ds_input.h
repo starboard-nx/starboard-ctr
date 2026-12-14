@@ -355,6 +355,16 @@ struct MotionObservation {
     const std::array<float, 3>& accelerationMetersPerSecondSquared, bool accelerationValid,
     const std::array<float, 3>& gyroscopeRadiansPerSecond, bool gyroscopeValid) noexcept;
 
+// Nintendo Switch Horizon HID six-axis state (acceleration in G, angular
+// velocity in revolutions/sec) -> native 3DS orientation and units.
+// Returns invalid components when disconnected, non-finite, or zeroed (such as
+// non-IMU controllers or emulators with motion disabled).
+[[nodiscard]] MotionObservation ConvertSwitchSixAxisMotion(
+    const std::array<float, 3>& accelerationG,
+    const std::array<float, 3>& angularVelocityTurnsPerSec,
+    bool connected,
+    std::uint64_t timestampMicroseconds = 0U) noexcept;
+
 class MotionCalibrationAccumulator {
 public:
     void Reset() noexcept;

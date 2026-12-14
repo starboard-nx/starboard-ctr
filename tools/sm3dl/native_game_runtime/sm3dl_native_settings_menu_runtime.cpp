@@ -129,6 +129,7 @@ struct State {
     bool FpsCounter = false;
     bool GpuTime = false;
     bool ButtonHints = true;
+    bool MotionControls = true;
     int BottomScreenStyle = 0; // 0 = centered overlay, 1 = corner PiP
     bool PauseGame = true;
     double GpuMs = 0.0;
@@ -219,6 +220,12 @@ std::vector<Row> MakeRows() {
         const auto text = ReadSetting("button_hints", "SM3DL_BUTTON_HINTS");
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("button_hints", "Button hints", Applies::Now, on, 0U, std::string("0")));
+    }
+    {
+        // On by default: no file = on, 0 = off.
+        const auto text = ReadSetting("motion_controls", "SM3DL_MOTION_CONTROLS");
+        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
+        rows.push_back(OnOff("motion_controls", "Motion controls", Applies::Now, on, 0U, std::string("0")));
     }
     {
         // Bottom screen layout for dual-screen titles with CenteredOverlay:
@@ -498,14 +505,15 @@ std::vector<Row> MakeRows() {
     const bool native60 = StarboardCtr::GetTitleHooks().Native60Hz;
     std::vector<std::string_view> mainKeys;
     if (native60) {
-        mainKeys = {"fps_counter", "bottom_screen_style", "audio_volume", "audio_target_frames"
+        mainKeys = {"fps_counter", "bottom_screen_style", "motion_controls",
+                    "audio_volume", "audio_target_frames"
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
                     , "auto_update_check", "check_updates"
 #endif
         };
     } else {
         mainKeys = {"fps_counter", "fps60", "dynamic_resolution",
-                    "fps60_lead",  "audio_volume", "audio_target_frames"
+                    "fps60_lead",  "motion_controls", "audio_volume", "audio_target_frames"
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
                     , "auto_update_check", "check_updates"
 #endif
@@ -880,6 +888,7 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "fps_counter") state.FpsCounter = row.Current == 1;
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
+    if (row.Key == "motion_controls") state.MotionControls = row.Current == 1;
     if (row.Key == "bottom_screen_style") state.BottomScreenStyle = row.Current;
     if (row.Key == "interp_weak_pairs") SetSm3dlPicaVisualWeakPairPolicy(row.Current);
     if (row.Key == "depth_prepass") SetSm3dlPicaDepthPrepassMenuValue(row.Current);
@@ -1264,6 +1273,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     state.TheMenu = Menu(MakeRows());
     if (const Row* row = state.TheMenu.Find("fps_counter")) state.FpsCounter = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("gpu_time_overlay")) state.GpuTime = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("motion_controls")) state.MotionControls = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("bottom_screen_style")) state.BottomScreenStyle = row->Current;
     if (const Row* row = state.TheMenu.Find("audio_volume")) {
         SetHostAudioVolumePercent(row->Current * 10);
@@ -1630,6 +1640,7 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
 
 bool FpsCounterOn() { return Get().FpsCounter; }
 bool GpuTimeOn() { return Get().GpuTime; }
+bool MotionControlsOn() { return Get().MotionControls; }
 int BottomScreenStyle() { return Get().BottomScreenStyle; }
 bool ButtonHintsOn() {
     const State& state = Get();

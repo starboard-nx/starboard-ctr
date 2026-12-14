@@ -335,6 +335,7 @@ void NativeA32WindowSession::Run() {
 }
 
 NativeA32WindowSession::~NativeA32WindowSession() {
+  Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
 #if defined(__SWITCH__)
   // A run that left by an exception never reached Finish.
@@ -369,6 +370,7 @@ void NativeA32WindowSession::StopRendering() noexcept {
 }
 
 void NativeA32WindowSession::Finish() {
+  Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
 #if defined(__SWITCH__)
   // Before anything the watchdog's extra section reads goes away.
