@@ -327,4 +327,24 @@ struct CtrCenteredOverlayTabController {
     }
 };
 
+// Pre-gameplay boot/file-select phase for dual-screen titles using
+// BottomScreenCenteredOverlay + BottomScreenAutoHideAfterBoot. Both "overlay"
+// and "corner" bottom-screen modes stay hidden during the title logo and
+// present File Select centered; once gameplay starts, corner mode transitions
+// straight to its persistent corner minimap.
+[[nodiscard]] constexpr bool CtrBootOverlayPhaseActive(
+    const CtrTitleProfile& profile, bool autoHiddenAfterBoot) noexcept {
+    return profile.BottomScreenCenteredOverlay &&
+           profile.BottomScreenAutoHideAfterBoot &&
+           !autoHiddenAfterBoot;
+}
+
+[[nodiscard]] constexpr bool CtrUseCenteredOverlayLayout(
+    const CtrTitleProfile& profile, int bottomScreenStyle,
+    bool autoHiddenAfterBoot) noexcept {
+    return profile.BottomScreenCenteredOverlay &&
+           (bottomScreenStyle == 0 ||
+            CtrBootOverlayPhaseActive(profile, autoHiddenAfterBoot));
+}
+
 } // namespace Sm3dlNativeGame

@@ -1544,6 +1544,21 @@ int main(int argc, char** argv) {
         ctrl.PendingTapRefreshes = 0U;
         ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual, true);
         Require(!visible && ctrl.ActiveTab == 0U, "Corner mode: B restores hidden state when minimap was off");
+
+        // Pre-gameplay boot/file-select phase keeps centered overlay active even in corner mode,
+        // then hands off to persistent corner PiP once gameplay begins.
+        CtrTitleProfile dual;
+        dual.BottomScreenPictureInPicture = true;
+        dual.BottomScreenCenteredOverlay = true;
+        dual.BottomScreenAutoHideAfterBoot = true;
+        Require(CtrBootOverlayPhaseActive(dual, false) &&
+                CtrUseCenteredOverlayLayout(dual, 0, false) &&
+                CtrUseCenteredOverlayLayout(dual, 1, false),
+                "Boot phase must use centered overlay in both overlay and corner styles");
+        Require(!CtrBootOverlayPhaseActive(dual, true) &&
+                CtrUseCenteredOverlayLayout(dual, 0, true) &&
+                !CtrUseCenteredOverlayLayout(dual, 1, true),
+                "Gameplay phase must use centered overlay for style 0 and corner PiP for style 1");
     }
 
     std::error_code ignored;

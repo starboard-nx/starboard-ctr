@@ -1006,9 +1006,12 @@ bool NativeA32WindowSession::RunFrame() {
   }
   const int bottomScreenStyleNow =
       Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle();
+  const bool bootOverlayPhaseActive =
+      Sm3dlNativeGame::CtrBootOverlayPhaseActive(
+          titleProfile, bottomScreenAutoHiddenAfterBoot);
   const bool useCenteredOverlayLayout =
-      titleProfile.BottomScreenCenteredOverlay &&
-      bottomScreenStyleNow == 0;
+      Sm3dlNativeGame::CtrUseCenteredOverlayLayout(
+          titleProfile, bottomScreenStyleNow, bottomScreenAutoHiddenAfterBoot);
   if (titleProfile.BottomScreenPictureInPicture) {
     if (bottomScreenStyleLast < 0) {
       bottomScreenStyleLast = bottomScreenStyleNow;
@@ -1022,10 +1025,11 @@ bool NativeA32WindowSession::RunFrame() {
       }
     } else if (titleProfile.BottomScreenCenteredOverlay &&
                bottomScreenStyleNow != bottomScreenStyleLast) {
-      // Switching to corner mode in Settings reveals the corner PiP right away;
-      // switching back to overlay mode restores boot-menu visibility if active.
+      // Switching to corner mode in Settings reveals the corner PiP right away
+      // once gameplay has started; during the boot File Select phase keep the
+      // centered boot menu until gameplay begins.
       bottomScreenPictureInPictureVisible =
-          (bottomScreenStyleNow != 0) ||
+          (!bootOverlayPhaseActive && bottomScreenStyleNow != 0) ||
           (bottomScreenBootMenuOpened && !bottomScreenAutoHiddenAfterBoot);
       bottomScreenOverlayTabs.Reset();
       bottomScreenCursorActive = false;
@@ -1050,12 +1054,11 @@ bool NativeA32WindowSession::RunFrame() {
         widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
         widescreenFilterStorage->EmptyLowerTransferStreak() >= 15U) {
       bottomScreenAutoHiddenAfterBoot = true;
-      // Only auto-hide in centered overlay mode; persistent corner mode stays visible.
-      if (useCenteredOverlayLayout) {
-        bottomScreenPictureInPictureVisible = false;
-        bottomScreenOverlayTabs.Reset();
-        bottomScreenCursorActive = false;
-      }
+      // In overlay mode auto-hide entering gameplay; in corner mode keep the
+      // lower screen visible so it transitions straight into the corner PiP.
+      bottomScreenPictureInPictureVisible = (bottomScreenStyleNow != 0);
+      bottomScreenOverlayTabs.Reset();
+      bottomScreenCursorActive = false;
     }
   }
 #if defined(__SWITCH__)
@@ -4946,8 +4949,11 @@ void NativeA32WindowSession::PresentVisualFrame(
         Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(
             bottomTransfer, matchedBottomAddress, 240U, 320U);
         const bool presentCenteredOverlay =
-            titleProfile.BottomScreenCenteredOverlay &&
-            (Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle() == 0 ||
+            Sm3dlNativeGame::CtrUseCenteredOverlayLayout(
+                titleProfile,
+                Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle(),
+                bottomScreenAutoHiddenAfterBoot) ||
+            (titleProfile.BottomScreenCenteredOverlay &&
              bottomScreenOverlayTabs.ActiveTab != 0U);
         renderStream.Submit(
             [&, presentCenteredOverlay, bottomSelection = std::move(bottomTransfer)]() mutable {
