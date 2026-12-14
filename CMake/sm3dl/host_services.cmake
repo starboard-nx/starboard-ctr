@@ -276,6 +276,19 @@ if (SM3DL_WHOLE_AOT_PRODUCT_MODE)
 endif()
 sm3dl_target_defaults(sm3dl_native_a32_process_tests FOLDER Tests)
 
+add_executable(sm3dl_whole_aot_asm_helpers_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/sm3dl_whole_aot_asm_helpers.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_whole_aot_asm_helpers_tests.cpp
+)
+target_include_directories(sm3dl_whole_aot_asm_helpers_tests PRIVATE
+    tools/sm3dl/native_game_runtime
+    tools/sm3dl/native_a32_runtime
+)
+target_link_libraries(sm3dl_whole_aot_asm_helpers_tests PRIVATE
+    sm3dl_native_a32_process_core
+)
+sm3dl_target_defaults(sm3dl_whole_aot_asm_helpers_tests FOLDER Tests)
+
 # Exercise DispatchWholeAotProduct (SM3DL_WHOLE_AOT_PRODUCT_MODE=1) meeting
 # external functions that are RVCT library natives (__aeabi_f2ulz / __aeabi_f2lz)
 # vs unrecognised externals that must stop at MissingBlock ("WAOT").

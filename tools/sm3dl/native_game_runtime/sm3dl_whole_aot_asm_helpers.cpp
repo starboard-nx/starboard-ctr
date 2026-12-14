@@ -852,9 +852,15 @@ Sm3dlWholeAotFlow sm3dl_asm_exec_misc(uint32_t raw,
     }
     if ((raw & 0x0FB0FFF0U) == 0x0120F000U) {
         const uint32_t rm = raw & 0xFU;
+        const uint32_t mask = (raw >> 16U) & 0xFU;
         const uint32_t value = ReadCoreReg(*state, rm, pc);
-        state->SetPreservedCpsrBits(0xFF000000U, value);
-        state->Flags.AssignPackedNzcv(value);
+        if ((mask & 8U) != 0U) {
+            state->SetPreservedCpsrBits(0xFF000000U, value);
+            state->Flags.AssignPackedNzcv(value);
+        }
+        if ((mask & 4U) != 0U) {
+            state->SetPreservedCpsrBits(0x000F0000U, value);
+        }
         return FlowOk();
     }
 
@@ -906,6 +912,49 @@ Sm3dlWholeAotFlow sm3dl_asm_exec_misc(uint32_t raw,
         return FlowOk();
     }
 
+    // Most-significant-word signed multiply (SMMUL / SMMLA / SMMLS)
+    if ((raw & 0x0FF000D0U) == 0x07500010U || (raw & 0x0FF000D0U) == 0x075000D0U) {
+        const uint32_t rd = (raw >> 16U) & 0xFU;
+        const uint32_t ra = (raw >> 12U) & 0xFU;
+        const uint32_t rm = (raw >> 8U) & 0xFU;
+        const uint32_t rn = raw & 0xFU;
+        const bool sub = (raw & 0xC0U) == 0xC0U;
+        if (sub && ra == 15U) {
+            return {Sm3dlWholeAotFlowKind::Unsupported, pc, raw};
+        }
+        const bool round = (raw & (1U << 5U)) != 0U;
+        const int64_t prod =
+            static_cast<int64_t>(static_cast<int32_t>(state->R[rn])) *
+            static_cast<int64_t>(static_cast<int32_t>(state->R[rm]));
+        const int64_t acc =
+            (ra != 15U) ? (static_cast<int64_t>(static_cast<int32_t>(state->R[ra])) << 32U) : 0;
+        int64_t total = sub ? (acc - prod) : (acc + prod);
+        if (round) {
+            total += INT64_C(0x80000000);
+        }
+        state->R[rd] = static_cast<uint32_t>(static_cast<uint64_t>(total) >> 32U);
+        return FlowOk();
+    }
+
+    // Unsigned sum of absolute differences (USAD8 / USADA8)
+    if ((raw & 0x0FF000F0U) == 0x07800010U) {
+        const uint32_t rd = (raw >> 16U) & 0xFU;
+        const uint32_t ra = (raw >> 12U) & 0xFU;
+        const uint32_t rm = (raw >> 8U) & 0xFU;
+        const uint32_t rn = raw & 0xFU;
+        const uint32_t left = state->R[rn];
+        const uint32_t right = state->R[rm];
+        uint32_t sum = (ra != 15U) ? state->R[ra] : 0U;
+        for (uint32_t lane = 0U; lane < 4U; ++lane) {
+            const uint32_t shift = lane * 8U;
+            const uint32_t a = (left >> shift) & 0xFFU;
+            const uint32_t b = (right >> shift) & 0xFFU;
+            sum += (a >= b) ? (a - b) : (b - a);
+        }
+        state->R[rd] = sum;
+        return FlowOk();
+    }
+
     // Saturating arithmetic (QADD / QSUB / QDADD / QDSUB)
     const uint32_t satForm = raw & 0x0FF000F0U;
     if (satForm == 0x01000050U || satForm == 0x01200050U ||
@@ -923,6 +972,29 @@ Sm3dlWholeAotFlow sm3dl_asm_exec_misc(uint32_t raw,
         }
         state->R[rd] = Sm3dlAotSaturateSigned32(sub ? (left - right) : (left + right), saturated);
         state->SetSaturationFlag(saturated);
+        return FlowOk();
+    }
+
+    // Signed word-by-halfword multiply (SMLAWB / SMLAWT / SMULWB / SMULWT)
+    if ((raw & 0x0C000000U) == 0U && (raw & 0x0FF00090U) == 0x01200080U) {
+        const uint32_t rd = (raw >> 16U) & 0xFU;
+        const uint32_t ra = (raw >> 12U) & 0xFU;
+        const uint32_t rm = (raw >> 8U) & 0xFU;
+        const uint32_t rn = raw & 0xFU;
+        const bool isMulOnly = (raw & (1U << 5U)) != 0U;
+        const uint32_t rightShift = (raw & (1U << 6U)) != 0U ? 16U : 0U;
+        const int64_t product =
+            (static_cast<int64_t>(static_cast<int32_t>(state->R[rn])) *
+             static_cast<int64_t>(static_cast<int16_t>(state->R[rm] >> rightShift))) >>
+            16;
+        if (isMulOnly) {
+            state->R[rd] = static_cast<uint32_t>(product);
+        } else {
+            const int64_t value = product + static_cast<int32_t>(state->R[ra]);
+            const bool saturated = value < -INT64_C(2147483648) || value > INT64_C(2147483647);
+            state->R[rd] = static_cast<uint32_t>(value);
+            state->SetSaturationFlag(saturated);
+        }
         return FlowOk();
     }
 
@@ -976,6 +1048,19 @@ Sm3dlWholeAotFlow sm3dl_asm_exec_misc(uint32_t raw,
             const uint32_t v = state->R[rm];
             const uint16_t swapped = static_cast<uint16_t>(((v & 0x00FFU) << 8U) | ((v & 0xFF00U) >> 8U));
             state->R[rd] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(swapped)));
+            return FlowOk();
+        }
+        if ((raw & 0x0FF00FF0U) == 0x06800FB0U) { // SEL
+            const uint32_t rn = (raw >> 16U) & 0xFU;
+            const uint32_t ge = (state->PreservedCpsr() >> 16U) & 0xFU;
+            const uint32_t left = state->R[rn];
+            const uint32_t right = state->R[rm];
+            uint32_t value = 0U;
+            for (uint32_t lane = 0U; lane < 4U; ++lane) {
+                const uint32_t mask = 0xFFU << (lane * 8U);
+                value |= (((ge >> lane) & 1U) != 0U ? left : right) & mask;
+            }
+            state->R[rd] = value;
             return FlowOk();
         }
         const uint32_t pack = raw & 0x0FF00070U;
