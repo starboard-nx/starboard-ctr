@@ -28,11 +28,11 @@ namespace Fast::PicaRawCopy {
     return framebufferFormat == 0U ? 4U : (framebufferFormat == 1U ? 3U : 2U);
 }
 
-// Framebuffer formats 2 and 3 swap RGB565 and RGBA5551 relative to PICA
-// texture formats; their byte size is 2 bytes per pixel in both encodings.
+// GPUREG_COLORBUFFER_FORMAT (0x117 bits 16..18) uses the same 0..4 encoding as
+// PICA texture formats: 0 RGBA8, 1 RGB8, 2 RGBA5551, 3 RGB565, 4 RGBA4444.
+// (Only GSP DisplayTransfer / LCD formats swap 2 and 3.)
 [[nodiscard]] constexpr uint8_t TextureFormatFromFramebufferFormat(uint8_t framebufferFormat) noexcept {
-    constexpr std::array<uint8_t, 5> kFormats{0U, 1U, 3U, 2U, 4U};
-    return framebufferFormat < kFormats.size() ? kFormats[framebufferFormat] : 0xFFU;
+    return framebufferFormat <= 4U ? framebufferFormat : 0xFFU;
 }
 
 [[nodiscard]] constexpr bool FramebufferFormatMatchesTextureFormat(uint8_t framebufferFormat,
@@ -41,7 +41,7 @@ namespace Fast::PicaRawCopy {
 }
 
 [[nodiscard]] constexpr bool FramebufferFormatCarriesAlpha(uint8_t framebufferFormat) noexcept {
-    return framebufferFormat == 0U || framebufferFormat == 3U || framebufferFormat == 4U;
+    return framebufferFormat == 0U || framebufferFormat == 2U || framebufferFormat == 4U;
 }
 
 [[nodiscard]] constexpr bool TextureFormatCarriesAlpha(uint8_t textureFormat) noexcept {

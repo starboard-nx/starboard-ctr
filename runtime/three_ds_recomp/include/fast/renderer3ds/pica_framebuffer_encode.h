@@ -48,8 +48,9 @@ inline std::vector<uint8_t> EncodePicaFramebuffer(
             if (format == 0) { out[0] = c[3]; out[1] = c[2]; out[2] = c[1]; out[3] = c[0]; }
             else if (format == 1) { out[0] = c[2]; out[1] = c[1]; out[2] = c[0]; }
             else {
-                const uint16_t packed = format == 2 ? ((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3) :
-                    format == 3 ? ((c[0] >> 3) << 11) | ((c[1] >> 3) << 6) | ((c[2] >> 3) << 1) | (c[3] >> 7) :
+                // GPUREG_COLORBUFFER_FORMAT (0x117 bits 16..18): 2 RGB5A1, 3 RGB565, 4 RGBA4.
+                const uint16_t packed = format == 2 ? ((c[0] >> 3) << 11) | ((c[1] >> 3) << 6) | ((c[2] >> 3) << 1) | (c[3] >> 7) :
+                    format == 3 ? ((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3) :
                     ((c[0] >> 4) << 12) | ((c[1] >> 4) << 8) | ((c[2] >> 4) << 4) | (c[3] >> 4);
                 out[0] = static_cast<uint8_t>(packed); out[1] = static_cast<uint8_t>(packed >> 8);
             }
@@ -91,10 +92,10 @@ inline std::vector<uint8_t> DecodePicaFramebuffer(
             else {
                 const uint32_t p = in[0] | (uint32_t{in[1]} << 8);
                 if (format == 2) {
-                    c[0] = expand(p >> 11, 5); c[1] = expand((p >> 5) & 63, 6); c[2] = expand(p & 31, 5); c[3] = 255;
-                } else if (format == 3) {
                     c[0] = expand(p >> 11, 5); c[1] = expand((p >> 6) & 31, 5); c[2] = expand((p >> 1) & 31, 5);
                     c[3] = (p & 1) != 0 ? 255 : 0;
+                } else if (format == 3) {
+                    c[0] = expand(p >> 11, 5); c[1] = expand((p >> 5) & 63, 6); c[2] = expand(p & 31, 5); c[3] = 255;
                 } else {
                     c[0] = expand(p >> 12, 4); c[1] = expand((p >> 8) & 15, 4); c[2] = expand((p >> 4) & 15, 4);
                     c[3] = expand(p & 15, 4);

@@ -45,21 +45,54 @@ void TestConfigAndFormats() {
     Require(!ParseGpuRawCopiesConfig("0"), "0 disables gpu_raw_copies");
     Require(!ParseGpuRawCopiesConfig("  0\r\n"), "leading whitespace before 0 disables gpu_raw_copies");
 
-    // Framebuffer 0 RGBA8 -> texture 0, 1 RGB8 -> 1, 2 RGB565 -> 3, 3 RGBA5551 -> 2, 4 RGBA4444 -> 4.
+    // GPUREG_COLORBUFFER_FORMAT (0x117 bits 16..18) matches PICA texture formats 0..4 directly:
+    // 0 RGBA8, 1 RGB8, 2 RGBA5551, 3 RGB565, 4 RGBA4444.
     Require(FramebufferFormatMatchesTextureFormat(0U, 0U), "RGBA8 matches");
     Require(FramebufferFormatMatchesTextureFormat(1U, 1U), "RGB8 matches");
-    Require(FramebufferFormatMatchesTextureFormat(2U, 3U), "framebuffer RGB565 matches texture RGB565 (3)");
-    Require(FramebufferFormatMatchesTextureFormat(3U, 2U), "framebuffer RGBA5551 matches texture RGBA5551 (2)");
+    Require(FramebufferFormatMatchesTextureFormat(2U, 2U), "framebuffer RGBA5551 (2) matches texture RGBA5551 (2)");
+    Require(FramebufferFormatMatchesTextureFormat(3U, 3U), "framebuffer RGB565 (3) matches texture RGB565 (3)");
     Require(FramebufferFormatMatchesTextureFormat(4U, 4U), "RGBA4444 matches");
-    Require(!FramebufferFormatMatchesTextureFormat(2U, 2U), "swapped 16-bit formats do not cross-match");
+    Require(!FramebufferFormatMatchesTextureFormat(2U, 3U), "RGB5A1 and RGB565 do not cross-match");
+    Require(!FramebufferFormatMatchesTextureFormat(3U, 2U), "RGB565 and RGB5A1 do not cross-match");
     Require(!FramebufferFormatMatchesTextureFormat(0U, 12U), "ETC1 never matches a framebuffer format");
     Require(FramebufferFormatCarriesAlpha(0U) && !FramebufferFormatCarriesAlpha(1U) &&
-                !FramebufferFormatCarriesAlpha(2U) && FramebufferFormatCarriesAlpha(3U) &&
+                FramebufferFormatCarriesAlpha(2U) && !FramebufferFormatCarriesAlpha(3U) &&
                 FramebufferFormatCarriesAlpha(4U),
             "framebuffer alpha formats");
     Require(TextureFormatCarriesAlpha(0U) && !TextureFormatCarriesAlpha(1U) && TextureFormatCarriesAlpha(2U) &&
                 !TextureFormatCarriesAlpha(3U) && TextureFormatCarriesAlpha(4U),
             "texture alpha formats");
+
+    // Verify 16-bit framebuffer encode matches PICA texture decode for both RGB5A1 (2) and RGB565 (3).
+    {
+        std::vector<uint8_t> rgba(8U * 8U * 4U);
+        for (size_t i = 0U; i < 64U; ++i) {
+            rgba[i * 4U + 0U] = static_cast<uint8_t>((i * 4U) & 0xF8U);
+            rgba[i * 4U + 1U] = static_cast<uint8_t>(((i * 7U) + 12U) & 0xFCU);
+            rgba[i * 4U + 2U] = static_cast<uint8_t>(((i * 11U) + 24U) & 0xF8U);
+            rgba[i * 4U + 3U] = (i & 1U) != 0U ? 255U : 0U;
+        }
+        for (const uint8_t fmt : {uint8_t{2U}, uint8_t{3U}}) {
+            const auto encoded = Fast::Renderer3ds::EncodePicaFramebuffer(rgba, 8U, 8U, 8U, 8U, fmt);
+            std::vector<uint8_t> decodedTex;
+            std::string decErr;
+            Require(Sm3dl::Renderer::DecodePicaTextureRgba8(fmt, 8U, 8U, encoded, decodedTex, &decErr),
+                    "DecodePicaTextureRgba8 failed for 16-bit format");
+            const auto decodedFb = Fast::Renderer3ds::DecodePicaFramebuffer(encoded, 8U, 8U, fmt);
+            // EncodePicaFramebuffer flips rows vertically (memory row y = attachment row 7 - y).
+            for (uint32_t y = 0U; y < 8U; ++y) {
+                for (uint32_t x = 0U; x < 8U; ++x) {
+                    const size_t texOff = (static_cast<size_t>(y) * 8U + x) * 4U;
+                    const size_t fbOff = (static_cast<size_t>(7U - y) * 8U + x) * 4U;
+                    Require(decodedTex[texOff + 0U] == decodedFb[fbOff + 0U] &&
+                                decodedTex[texOff + 1U] == decodedFb[fbOff + 1U] &&
+                                decodedTex[texOff + 2U] == decodedFb[fbOff + 2U] &&
+                                decodedTex[texOff + 3U] == decodedFb[fbOff + 3U],
+                            "16-bit framebuffer encode does not match PICA texture decode");
+                }
+            }
+        }
+    }
 }
 
 void TestSpanWalkAndWholeRowCoverage() {

@@ -18,15 +18,10 @@ void RequireCopyVk(VkResult result, const char* operation) {
     if (result != VK_SUCCESS) throw std::runtime_error(operation);
 }
 
-// A framebuffer encode format and a texture format that describe the same
-// packed native bytes. Formats 2 and 3 swap meaning between the two sides
-// (RGB565 and RGBA5551); the byte layouts are identical, which is what a
-// byte-exact surface copy needs.
+// GPUREG_COLORBUFFER_FORMAT (0x117 bits 16..18) matches PICA texture formats
+// 0..4 directly: 0 RGBA8, 1 RGB8, 2 RGBA5551, 3 RGB565, 4 RGBA4444.
 uint8_t PicaTextureFormatFromFramebufferFormat(uint8_t framebufferFormat) {
-    static constexpr std::array<uint8_t, 5> kTextureFormat{0U, 1U, 3U, 2U, 4U};
-    return framebufferFormat < kTextureFormat.size()
-               ? kTextureFormat[framebufferFormat]
-               : 0xFFU;
+    return framebufferFormat <= 4U ? framebufferFormat : 0xFFU;
 }
 
 bool PicaFramebufferFormatMatchesTextureFormat(uint8_t framebufferFormat,

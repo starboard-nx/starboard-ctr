@@ -60,10 +60,10 @@ uint packedTexelByte(uint x, uint y, uint byteInTexel) {
     }
     uint packed = 0u;
     if (format == 2u) {
-        packed = ((c.r >> 3u) << 11u) | ((c.g >> 2u) << 5u) | (c.b >> 3u);
-    } else if (format == 3u) {
         packed = ((c.r >> 3u) << 11u) | ((c.g >> 3u) << 6u) |
                  ((c.b >> 3u) << 1u) | (c.a >> 7u);
+    } else if (format == 3u) {
+        packed = ((c.r >> 3u) << 11u) | ((c.g >> 2u) << 5u) | (c.b >> 3u);
     } else {
         packed = ((c.r >> 4u) << 12u) | ((c.g >> 4u) << 8u) |
                  ((c.b >> 4u) << 4u) | (c.a >> 4u);

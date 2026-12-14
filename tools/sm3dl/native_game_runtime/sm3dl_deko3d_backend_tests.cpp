@@ -896,8 +896,12 @@ void TestTransferAndScanout() {
             "direct RTT rejects mismatched dimensions");
     Require(!PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 1024U, 0U, 1U, 2U, 0x18119400U, 256U, 1024U, 1U),
             "direct RTT rejects incompatible pixel format");
-    Require(PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 512U, 2U, 5U, 2U, 0x18119400U, 256U, 512U, 3U),
-            "direct RTT honors PICA RGB565/RGBA5551 framebuffer-to-texture format mapping");
+    Require(PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 512U, 3U, 5U, 2U, 0x18119400U, 256U, 512U, 3U),
+            "direct RTT matches RGB565 color buffer (3) with RGB565 texture (3)");
+    Require(PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 512U, 2U, 5U, 2U, 0x18119400U, 256U, 512U, 2U),
+            "direct RTT matches RGB5A1 color buffer (2) with RGB5A1 texture (2)");
+    Require(!PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 512U, 2U, 5U, 2U, 0x18119400U, 256U, 512U, 3U),
+            "direct RTT rejects mismatched 16-bit color/texture formats");
     Require(!PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 1024U, 0U, 1U, 3U, 0x18119400U, 256U, 1024U, 0U),
             "direct RTT isolates namespaces");
   }
