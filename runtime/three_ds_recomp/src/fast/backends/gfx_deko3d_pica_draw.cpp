@@ -1413,7 +1413,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     if (action == PicaDirectSnapshotAction::ScanoutLiveTarget) {
         if (!transfer.Present) {
-            if (transfer.CompletionId != 0U) {
+            if (transfer.CompletionId != 0U &&
+                ShouldArmDirectSnapshot(mTargets.ColorAddressShared(key->Namespace, key->ColorAddress),
+                                        transfer.PresentationMode)) {
                 if (source->PendingDirectSnapshot.has_value() &&
                     source->PendingDirectSnapshot->OutputAddress != transfer.OutputPhysicalAddress) {
                     PreservePicaDirectSnapshot(*source);

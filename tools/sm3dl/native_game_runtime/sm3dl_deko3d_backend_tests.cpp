@@ -876,6 +876,10 @@ void TestTransferAndScanout() {
           "zero CompletionId never aliases an older captured display image");
   Require(PlanPicaDirectSnapshot(false, true, 42, false, 0) == PicaDirectSnapshotAction::CopyToDisplay,
           "non-direct transfers use the display copy path");
+  Require(!ShouldArmDirectSnapshot(false, Fast::Renderer3ds::PicaPresentationMode::Replace),
+          "exclusive primary screen does not arm CoW display snapshot on unpresented transfers");
+  Require(ShouldArmDirectSnapshot(true, Fast::Renderer3ds::PicaPresentationMode::Replace),
+          "shared colour VRAM arms CoW display snapshot before present");
   Require(!ShouldKeepDirectSnapshotAfterPresent(false, Fast::Renderer3ds::PicaPresentationMode::Replace),
           "exclusive primary screen clears direct snapshot guard on present");
   Require(ShouldKeepDirectSnapshotAfterPresent(true, Fast::Renderer3ds::PicaPresentationMode::Replace),

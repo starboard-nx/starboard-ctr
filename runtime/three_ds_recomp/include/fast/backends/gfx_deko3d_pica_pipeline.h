@@ -775,12 +775,18 @@ enum class PicaDirectSnapshotAction : uint8_t {
 }
 
 // Non-primary presentations (PiP / overlay) and targets sharing a colour VRAM
-// address may be re-presented via PresentExisting on later frames after the
-// other screen clears the shared VRAM address; keep their copy-on-write guard
-// armed after Present so the first subsequent mutation snapshots them cleanly.
-[[nodiscard]] constexpr bool ShouldKeepDirectSnapshotAfterPresent(
+// address may be overwritten before or between PresentExisting calls (e.g.
+// when another screen clears a shared VRAM address). Arm the copy-on-write
+// snapshot guard only in those cases so exclusive primary targets never
+// allocate unused full-screen display images for unpresented frames.
+[[nodiscard]] constexpr bool ShouldArmDirectSnapshot(
     bool colorAddressShared, Renderer3ds::PicaPresentationMode mode) noexcept {
     return colorAddressShared || mode != Renderer3ds::PicaPresentationMode::Replace;
+}
+
+[[nodiscard]] constexpr bool ShouldKeepDirectSnapshotAfterPresent(
+    bool colorAddressShared, Renderer3ds::PicaPresentationMode mode) noexcept {
+    return ShouldArmDirectSnapshot(colorAddressShared, mode);
 }
 
 struct PicaScanoutUvParams {
