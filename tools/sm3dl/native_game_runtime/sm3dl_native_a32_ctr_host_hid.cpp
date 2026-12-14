@@ -66,38 +66,38 @@ NativeA32HostResult NativeA32CtrHostServices::HandleHidRequest(
             (enableAccelerometer || disableAccelerometer)
                 ? &mHidAccelerometerEnableCount
                 : &mHidGyroscopeEnableCount;
-        if ((enableAccelerometer || enableGyroscope) ||
-            *enableCount != 0U) {
-            if (enableAccelerometer || enableGyroscope) {
-                ++*enableCount;
-            } else {
-                --*enableCount;
-            }
-            const uint32_t response =
-                enableAccelerometer ? kHidEnableAccelerometerResponse
-                : disableAccelerometer
-                    ? kHidDisableAccelerometerResponse
-                : enableGyroscope ? kHidEnableGyroscopeResponse
-                                  : kHidDisableGyroscopeResponse;
-            if (memory.Write32(commandBuffer, response) &&
-                memory.Write32(commandBuffer + 4U, kResultSuccess)) {
-                state.r[0] = kResultSuccess;
-                event.Name +=
-                    enableAccelerometer    ? ":EnableAccelerometer"
-                    : disableAccelerometer ? ":DisableAccelerometer"
-                    : enableGyroscope      ? ":EnableGyroscopeLow"
-                                           : ":DisableGyroscopeLow";
-                event.Detail = *enableCount;
-                event.Handled = true;
-                mSvcEvents.push_back(std::move(event));
-                return {NativeA32HostAction::Resume};
-            }
-            if (enableAccelerometer || enableGyroscope) {
-                --*enableCount;
-            } else {
-                ++*enableCount;
-            }
+        const uint32_t previousCount = *enableCount;
+        if (enableAccelerometer || enableGyroscope) {
+            ++*enableCount;
+        } else if (*enableCount != 0U) {
+            --*enableCount;
         }
+        const uint32_t response =
+            enableAccelerometer ? kHidEnableAccelerometerResponse
+            : disableAccelerometer
+                ? kHidDisableAccelerometerResponse
+            : enableGyroscope ? kHidEnableGyroscopeResponse
+                              : kHidDisableGyroscopeResponse;
+        if (memory.Write32(commandBuffer, response) &&
+            memory.Write32(commandBuffer + 4U, kResultSuccess)) {
+            if (disableAccelerometer && *enableCount == 0U) {
+                mHidAccelerometerScheduleInitialized = false;
+            }
+            if (disableGyroscope && *enableCount == 0U) {
+                mHidGyroscopeScheduleInitialized = false;
+            }
+            state.r[0] = kResultSuccess;
+            event.Name +=
+                enableAccelerometer    ? ":EnableAccelerometer"
+                : disableAccelerometer ? ":DisableAccelerometer"
+                : enableGyroscope      ? ":EnableGyroscopeLow"
+                                       : ":DisableGyroscopeLow";
+            event.Detail = *enableCount;
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+        *enableCount = previousCount;
     }
     if (event.Detail == kHidGetGyroscopeCoefficientRequest) {
         uint32_t coefficient = 0;
@@ -389,6 +389,8 @@ NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
             }
             mNextHidGyroscopeTick += HidGyroscopeUpdateTicks;
         }
+    } else {
+        mHidGyroscopeScheduleInitialized = false;
     }
     const bool padUpdated = result.SamplesWritten != 0U;
     const bool accelerometerUpdated = result.AccelerometerSamplesWritten != 0U;

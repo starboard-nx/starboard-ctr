@@ -5077,6 +5077,37 @@ int main() {
                 memory.Read16(0x1FF8208A, &gyroPositiveUnit) &&
                 gyroPositiveUnit == 6700,
             "HID gyro calibration response is wrong");
+    // Disabling gyroscope resets its tick schedule so re-enabling it later
+    // writes a single fresh sample rather than catching up missed intervals;
+    // redundant DisableGyroscopeLow at count 0 succeeds cleanly without stall.
+    Require(memory.Write32(0x1FF82080, 0x00140000),
+            "cannot write HID:DisableGyroscopeLow request");
+    state.r[0] = hidSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                !host.HidGyroscopeEnabled(),
+            "HID gyroscope was not disabled");
+    Require(memory.Write32(0x1FF82080, 0x00140000),
+            "cannot write redundant HID:DisableGyroscopeLow request");
+    state.r[0] = hidSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                !host.HidGyroscopeEnabled(),
+            "redundant HID:DisableGyroscopeLow stalled or underflowed");
+    host.AdvanceSystemTicks(NativeA32CtrHostServices::HidGyroscopeUpdateTicks * 500U);
+    const auto whileDisabled = host.AdvanceHidToCurrentTick(memory, motionState);
+    Require(whileDisabled.GyroscopeSamplesWritten == 0U,
+            "disabled HID gyroscope still wrote samples");
+    Require(memory.Write32(0x1FF82080, 0x00130000),
+            "cannot write HID:EnableGyroscopeLow re-enable request");
+    state.r[0] = hidSession;
+    Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                    NativeA32HostAction::Resume &&
+                host.HidGyroscopeEnabled(),
+            "HID gyroscope was not re-enabled");
+    const auto reenabledUpdate = host.AdvanceHidToCurrentTick(memory, motionState);
+    Require(reenabledUpdate.GyroscopeSamplesWritten == 1U,
+            "re-enabled HID gyroscope burst catch-up samples instead of resetting schedule");
 
     Require(memory.Write32(0x1FF82080, 0x00050100) &&
                 memory.Write32(0x1FF82084, 0x3A6D646E) &&
