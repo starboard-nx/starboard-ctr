@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -375,6 +376,90 @@ int main() {
     if (!exactVfpBoundaries) {
         std::cerr << "exact binary32 environment or boundary test failed\n";
         return 1;
+    }
+
+    // Binary64 VFP completeness: VNMLS.F64, VNMLA.F64, VNMUL.F64, VABS.F64, VCVT.F64.U32.
+    {
+        auto setD = [](GuestState& st, std::size_t d, double val) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &val, sizeof(bits));
+            st.vfp[d * 2U] = static_cast<std::uint32_t>(bits);
+            st.vfp[d * 2U + 1U] = static_cast<std::uint32_t>(bits >> 32U);
+        };
+        auto getD = [](const GuestState& st, std::size_t d) {
+            const std::uint64_t bits =
+                static_cast<std::uint64_t>(st.vfp[d * 2U]) |
+                (static_cast<std::uint64_t>(st.vfp[d * 2U + 1U]) << 32U);
+            double val = 0.0;
+            std::memcpy(&val, &bits, sizeof(val));
+            return val;
+        };
+        auto getDBits = [](const GuestState& st, std::size_t d) {
+            return static_cast<std::uint64_t>(st.vfp[d * 2U]) |
+                   (static_cast<std::uint64_t>(st.vfp[d * 2U + 1U]) << 32U);
+        };
+        auto runF64 = [](GuestState& st, std::uint32_t raw) {
+            return ExecuteVfpScalar(raw, 0x00100000U, st);
+        };
+
+        GuestState st{};
+        // VNMLS.F64 d0, d1, d2 => -(d0) + (d1 * d2) = -1.5 + (2.0 * 3.5) = 5.5
+        setD(st, 0, 1.5);
+        setD(st, 1, 2.0);
+        setD(st, 2, 3.5);
+        const auto rVnmls = runF64(st, 0xEE110B02U);
+        if (rVnmls.kind != ExitKind::Fallthrough || getD(st, 0) != 5.5) {
+            std::cerr << "VNMLS.F64 test failed\n";
+            return 1;
+        }
+        // VNMLA.F64 d0, d1, d2 => -(d0) - (d1 * d2) = -1.5 - (2.0 * 3.5) = -8.5
+        setD(st, 0, 1.5);
+        const auto rVnmla = runF64(st, 0xEE110B42U);
+        if (rVnmla.kind != ExitKind::Fallthrough || getD(st, 0) != -8.5) {
+            std::cerr << "VNMLA.F64 test failed\n";
+            return 1;
+        }
+        // VNMUL.F64 d0, d1, d2 => -(d1 * d2) = -7.0
+        const auto rVnmul = runF64(st, 0xEE210B42U);
+        if (rVnmul.kind != ExitKind::Fallthrough || getD(st, 0) != -7.0) {
+            std::cerr << "VNMUL.F64 test failed\n";
+            return 1;
+        }
+        // VABS.F64 d0, d1: clears sign bit even on -0.0
+        st.vfp[2] = 0U;
+        st.vfp[3] = 0x80000000U;
+        const auto rVabsZero = runF64(st, 0xEEB00BC1U);
+        if (rVabsZero.kind != ExitKind::Fallthrough || getDBits(st, 0) != 0ULL) {
+            std::cerr << "VABS.F64 -0.0 test failed\n";
+            return 1;
+        }
+        setD(st, 1, -42.25);
+        const auto rVabs = runF64(st, 0xEEB00BC1U);
+        if (rVabs.kind != ExitKind::Fallthrough || getD(st, 0) != 42.25) {
+            std::cerr << "VABS.F64 test failed\n";
+            return 1;
+        }
+        // VCVT.F64.U32 d0, s1 (m=0, M=1 -> s1): 0xFFFFFFFFU -> 4294967295.0 (exact in binary64, 0 flags)
+        st.fpscr = 0U;
+        st.vfp[1] = 0xFFFFFFFFU;
+        const auto rU32 = runF64(st, 0xEEB80B60U);
+        if (rU32.kind != ExitKind::Fallthrough || getD(st, 0) != 4294967295.0 || (st.fpscr & 0x9FU) != 0U) {
+            std::cerr << "VCVT.F64.U32 max test failed\n";
+            return 1;
+        }
+        st.vfp[1] = 0U;
+        const auto rU32Zero = runF64(st, 0xEEB80B60U);
+        if (rU32Zero.kind != ExitKind::Fallthrough || getDBits(st, 0) != 0ULL) {
+            std::cerr << "VCVT.F64.U32 zero test failed\n";
+            return 1;
+        }
+        // High double registers (D16+, bit 22/7/5 set) remain unsupported in VFPv2.
+        if (runF64(st, 0xEE510B02U).kind != ExitKind::Unsupported ||
+            runF64(st, 0xEEF00BC1U).kind != ExitKind::Unsupported ||
+            runF64(st, 0xEEF80B60U).kind != ExitKind::Unsupported) {
+            std::cerr << "VFPv2 D16+ rejection test failed\n";
+            return 1;
+        }
     }
     std::cout << "pinned A32 runtime smoke test passed\n";
     return 0;

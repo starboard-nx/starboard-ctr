@@ -574,6 +574,10 @@ constexpr Result64 Invalid64(std::uint32_t flags = 0U) noexcept {
     return {kDefaultNan64, flags | kFpscrIoc};
 }
 
+constexpr Result64 F64Abs(std::uint64_t bits) noexcept {
+    return {bits & ~kSignBit64, 0U};
+}
+
 constexpr Result64 F64Neg(std::uint64_t bits) noexcept {
     return {bits ^ kSignBit64, 0U};
 }
@@ -854,6 +858,45 @@ Result64 F64Mls(
         F64Add(accumulator, F64Neg(product.value).value, control));
 }
 
+Result64 F64Nmla(
+    std::uint64_t accumulator,
+    std::uint64_t left,
+    std::uint64_t right,
+    const Control& control) noexcept {
+    const Result64 product = F64Mul(left, right, control);
+    return Combine(
+        product,
+        F64Add(
+            F64Neg(accumulator).value,
+            F64Neg(product.value).value,
+            control));
+}
+
+Result64 F64Nmls(
+    std::uint64_t accumulator,
+    std::uint64_t left,
+    std::uint64_t right,
+    const Control& control) noexcept {
+    const Result64 product = F64Mul(left, right, control);
+    return Combine(
+        product,
+        F64Add(F64Neg(accumulator).value, product.value, control));
+}
+
+Result64 F64Nmul(
+    std::uint64_t left,
+    std::uint64_t right,
+    const Control& control) noexcept {
+    const Result64 product = F64Mul(left, right, control);
+    return {F64Neg(product.value).value, product.flags};
+}
+
+Result64 F64FromUnsigned(std::uint32_t value, const Control& control) noexcept {
+    return RoundFinite(
+        {0U, static_cast<std::uint64_t>(value)}, {0U, 1U}, 0, false, control,
+        kBinary64);
+}
+
 Result64 F64FromSigned(std::uint32_t value, const Control& control) noexcept {
     const std::int64_t signed_value = static_cast<std::int32_t>(value);
     const bool sign = signed_value < 0;
@@ -1112,7 +1155,10 @@ bool VfpBinary64Supported(std::uint32_t raw) noexcept {
     switch (raw & kTernaryMask) {
     case 0x0E000B00U:
     case 0x0E000B40U:
+    case 0x0E100B00U:
+    case 0x0E100B40U:
     case 0x0E200B00U:
+    case 0x0E200B40U:
     case 0x0E300B00U:
     case 0x0E300B40U:
     case 0x0E800B00U:
@@ -1121,11 +1167,13 @@ bool VfpBinary64Supported(std::uint32_t raw) noexcept {
         break;
     }
     switch (raw & kUnaryMask) {
+    case 0x0EB00BC0U:
     case 0x0EB10B40U:
     case 0x0EB10BC0U:
     case 0x0EB40B40U:
     case 0x0EB40BC0U:
         return HasUnaryDoubleRegisters(raw);
+    case 0x0EB80B40U:
     case 0x0EB80BC0U:
     case 0x0EB70AC0U:
         return (raw & kDoubleDestinationBit) == 0U;
@@ -1168,8 +1216,25 @@ ExecutionResult ExecuteVfpBinary64(
             ReadDouble(state, right),
             control);
         break;
+    case 0x0E100B00U:
+        result = F64Nmls(
+            ReadDouble(state, destination),
+            ReadDouble(state, left),
+            ReadDouble(state, right),
+            control);
+        break;
+    case 0x0E100B40U:
+        result = F64Nmla(
+            ReadDouble(state, destination),
+            ReadDouble(state, left),
+            ReadDouble(state, right),
+            control);
+        break;
     case 0x0E200B00U:
         result = F64Mul(ReadDouble(state, left), ReadDouble(state, right), control);
+        break;
+    case 0x0E200B40U:
+        result = F64Nmul(ReadDouble(state, left), ReadDouble(state, right), control);
         break;
     case 0x0E300B00U:
         result = F64Add(ReadDouble(state, left), ReadDouble(state, right), control);
@@ -1183,11 +1248,17 @@ ExecutionResult ExecuteVfpBinary64(
     default: {
         const std::uint32_t unary = raw & kUnaryMask;
         switch (unary) {
+        case 0x0EB00BC0U:
+            result = F64Abs(ReadDouble(state, right));
+            break;
         case 0x0EB10B40U:
             result = F64Neg(ReadDouble(state, right));
             break;
         case 0x0EB10BC0U:
             result = F64Sqrt(ReadDouble(state, right), control);
+            break;
+        case 0x0EB80B40U:
+            result = F64FromUnsigned(state.vfp[RightLane(raw)], control);
             break;
         case 0x0EB80BC0U:
             result = F64FromSigned(state.vfp[RightLane(raw)], control);
