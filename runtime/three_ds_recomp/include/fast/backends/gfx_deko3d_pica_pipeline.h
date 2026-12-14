@@ -750,6 +750,39 @@ struct PicaScanoutPlacement {
            plan.AllocWidth == sourceAllocWidth && plan.AllocHeight == sourceAllocHeight;
 }
 
+// How SubmitPicaDisplayTransfer handles a transfer when direct scanout is
+// eligible: if a copy-on-write snapshot already captured this exact
+// CompletionId before the live colour target was overwritten (e.g. a shared
+// colour VRAM clear or redraw), reuse that captured display image instead of
+// scanning out the overwritten live target.
+enum class PicaDirectSnapshotAction : uint8_t {
+    ScanoutLiveTarget = 0,
+    ReuseCapturedDisplay = 1,
+    CopyToDisplay = 2,
+};
+
+[[nodiscard]] constexpr PicaDirectSnapshotAction PlanPicaDirectSnapshot(
+    bool canDirectScanout, bool present, uint64_t transferCompletionId,
+    bool hasCapturedDisplay, uint64_t capturedDisplayCompletionId) noexcept {
+    if (present && transferCompletionId != 0U && hasCapturedDisplay &&
+        capturedDisplayCompletionId == transferCompletionId) {
+        return PicaDirectSnapshotAction::ReuseCapturedDisplay;
+    }
+    if (canDirectScanout) {
+        return PicaDirectSnapshotAction::ScanoutLiveTarget;
+    }
+    return PicaDirectSnapshotAction::CopyToDisplay;
+}
+
+// Non-primary presentations (PiP / overlay) and targets sharing a colour VRAM
+// address may be re-presented via PresentExisting on later frames after the
+// other screen clears the shared VRAM address; keep their copy-on-write guard
+// armed after Present so the first subsequent mutation snapshots them cleanly.
+[[nodiscard]] constexpr bool ShouldKeepDirectSnapshotAfterPresent(
+    bool colorAddressShared, Renderer3ds::PicaPresentationMode mode) noexcept {
+    return colorAddressShared || mode != Renderer3ds::PicaPresentationMode::Replace;
+}
+
 struct PicaScanoutUvParams {
     float Flip = 0.0F;
     float Reserved = 0.0F;

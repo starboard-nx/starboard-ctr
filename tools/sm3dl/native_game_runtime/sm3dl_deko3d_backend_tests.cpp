@@ -824,6 +824,23 @@ void TestTransferAndScanout() {
   const auto linearPlan = PlanPicaTransfer(transfer, 240, 400, 2.0F, 2.0F, 480, 800);
   Require(!CanDirectScanoutPicaTransfer(true, true, linearPlan, 240, 800),
           "2:1 linear requires a downsample copy");
+  // Copy-on-write direct-scanout snapshot policy:
+  Require(PlanPicaDirectSnapshot(true, false, 42, false, 0) == PicaDirectSnapshotAction::ScanoutLiveTarget,
+          "deferred direct transfer arms guard without immediate copy");
+  Require(PlanPicaDirectSnapshot(true, true, 42, true, 42) == PicaDirectSnapshotAction::ReuseCapturedDisplay,
+          "captured CoW display image matching CompletionId wins over overwritten live target");
+  Require(PlanPicaDirectSnapshot(true, true, 43, true, 42) == PicaDirectSnapshotAction::ScanoutLiveTarget,
+          "stale captured display image with older CompletionId does not mask newer live target");
+  Require(PlanPicaDirectSnapshot(true, true, 0, true, 0) == PicaDirectSnapshotAction::ScanoutLiveTarget,
+          "zero CompletionId never aliases an older captured display image");
+  Require(PlanPicaDirectSnapshot(false, true, 42, false, 0) == PicaDirectSnapshotAction::CopyToDisplay,
+          "non-direct transfers use the display copy path");
+  Require(!ShouldKeepDirectSnapshotAfterPresent(false, Fast::Renderer3ds::PicaPresentationMode::Replace),
+          "exclusive primary screen clears direct snapshot guard on present");
+  Require(ShouldKeepDirectSnapshotAfterPresent(true, Fast::Renderer3ds::PicaPresentationMode::Replace),
+          "shared colour VRAM keeps direct snapshot guard armed across frames");
+  Require(ShouldKeepDirectSnapshotAfterPresent(false, Fast::Renderer3ds::PicaPresentationMode::PictureInPicture),
+          "PiP secondary screen keeps direct snapshot guard armed across frames");
   transfer.Flags = 0;
   transfer.OutputWidth = 240;
   plan = PlanPicaTransfer(transfer, 240, 400, 3.0F, 3.0F, 720, 1200);

@@ -219,6 +219,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                             Deko3d::PicaTarget& target);
     void ApplyPicaDepthFill(const GfxNativePicaMemoryFillView& fill, const Deko3d::PicaDepthTargetKey& key,
                             Deko3d::PicaDepthTarget& depth);
+    void PreservePicaDirectSnapshot(Deko3d::PicaTarget& target);
     // Barriers before the next draw: uploads/descriptors/shader code.
     void FlushPicaInvalidations();
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,

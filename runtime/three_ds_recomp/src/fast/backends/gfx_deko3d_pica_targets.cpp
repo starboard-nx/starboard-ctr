@@ -712,6 +712,30 @@ PicaDisplay* PicaTargets::GetDisplay(uint64_t targetNamespace, uint32_t outputAd
     return &display;
 }
 
+PicaDisplay* PicaTargets::FindDisplay(uint64_t targetNamespace, uint32_t outputAddress) noexcept {
+    const auto found = mDisplays.find({targetNamespace, outputAddress});
+    if (found == mDisplays.end() || !found->second.Allocation.Valid()) {
+        return nullptr;
+    }
+    return &found->second;
+}
+
+bool PicaTargets::ColorAddressShared(uint64_t targetNamespace, uint32_t colorAddress) const noexcept {
+    if (colorAddress == 0U) {
+        return false;
+    }
+    uint32_t matches = 0U;
+    for (const auto& [key, target] : mTargets) {
+        (void)target;
+        if (key.Namespace == targetNamespace && key.ColorAddress == colorAddress) {
+            if (++matches > 1U) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void PicaTargets::SetPinnedCopies(std::span<const Renderer3ds::PicaTextureCopyReference> copies) {
     mCopyPins.Declare(copies);
 }

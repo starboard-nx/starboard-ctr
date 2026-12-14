@@ -29,6 +29,14 @@
 
 namespace Fast::Deko3d {
 
+struct PicaPendingDirectSnapshot {
+    uint64_t TargetNamespace = 0;
+    uint32_t OutputAddress = 0;
+    uint64_t CompletionId = 0;
+    uint64_t CapturedVersion = 0;
+    PicaTransferPlan Plan{};
+};
+
 struct PicaTarget {
     DkMemBlock Memory = nullptr;
     DkImage Color{};
@@ -58,6 +66,10 @@ struct PicaTarget {
     uint64_t SampledVersion = ~0ULL;
     // Last paired depth surface key (used by ClearPicaRenderTarget).
     std::optional<PicaDepthTargetKey> LastDepthKey;
+    // Copy-on-write guard for direct-scanout display transfers: armed when a
+    // transfer is deferred without copying into PicaDisplay, and materialized
+    // into PicaDisplay before the next colour fill/clear/draw overwrites Color.
+    std::optional<PicaPendingDirectSnapshot> PendingDirectSnapshot;
 };
 
 struct PicaDepthTarget {
@@ -175,6 +187,8 @@ class PicaTargets {
 
     PicaDisplay* GetDisplay(uint64_t targetNamespace, uint32_t outputAddress, uint32_t width, uint32_t height,
                             uint32_t allocWidth, uint32_t allocHeight);
+    PicaDisplay* FindDisplay(uint64_t targetNamespace, uint32_t outputAddress) noexcept;
+    [[nodiscard]] bool ColorAddressShared(uint64_t targetNamespace, uint32_t colorAddress) const noexcept;
 
     void SetPinnedCopies(std::span<const Renderer3ds::PicaTextureCopyReference> copies);
     bool PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey*& sourceKey,

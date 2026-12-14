@@ -412,8 +412,60 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
     mDevice.SubmitScenePart(mDrawRunStencil ? Deko3d::Device::GpuMark::Stencil : Deko3d::Device::GpuMark::Draws);
 }
 
+void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
+    if (!target.PendingDirectSnapshot.has_value()) {
+        return;
+    }
+    const PicaPendingDirectSnapshot snap = *target.PendingDirectSnapshot;
+    target.PendingDirectSnapshot.reset();
+    if (snap.CompletionId == 0U || snap.CapturedVersion != target.Version || !snap.Plan.Valid) {
+        return;
+    }
+    PicaDisplay* display = mTargets.GetDisplay(snap.TargetNamespace, snap.OutputAddress, snap.Plan.OutputWidth,
+                                               snap.Plan.OutputHeight, snap.Plan.AllocWidth, snap.Plan.AllocHeight);
+    if (display == nullptr || display->LastCompletionId == snap.CompletionId) {
+        return;
+    }
+    DkCmdBuf cmd = mDevice.Cmd();
+    MarkDrawRun();
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
+    const DkImageRect sourceRect = {0, snap.Plan.SourceY, 0, snap.Plan.SourceWidth, snap.Plan.SourceHeight, 1};
+    const DkImageRect destRect = {0, 0, 0, snap.Plan.ContentWidth, snap.Plan.ContentHeight, 1};
+    dkCmdBufBlitImage(cmd, &target.ColorView, &sourceRect, &display->View, &destRect,
+                      snap.Plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
+    if (snap.Plan.ContentWidth < snap.Plan.AllocWidth || snap.Plan.ContentHeight < snap.Plan.AllocHeight) {
+        const uint32_t cw = snap.Plan.ContentWidth;
+        const uint32_t ch = snap.Plan.ContentHeight;
+        const uint32_t bandX = std::min<uint32_t>(2U, snap.Plan.AllocWidth - cw);
+        const uint32_t bandY = std::min<uint32_t>(2U, snap.Plan.AllocHeight - ch);
+        if (bandX > 0U) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+            const DkImageRect from = {cw - 1U, 0, 0, 1, ch, 1};
+            const DkImageRect to = {cw, 0, 0, bandX, ch, 1};
+            dkCmdBufBlitImage(cmd, &display->View, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
+        }
+        if (bandY > 0U) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+            const DkImageRect from = {0, ch - 1U, 0, cw + bandX, 1, 1};
+            const DkImageRect to = {0, ch, 0, cw + bandX, bandY, 1};
+            dkCmdBufBlitImage(cmd, &display->View, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
+        }
+    }
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    display->LastCopy = {target.Id, target.Version, snap.Plan.SourceY, snap.Plan.SourceWidth, snap.Plan.SourceHeight,
+                         snap.Plan.Linear};
+    display->LastCompletionId = snap.CompletionId;
+    display->ContentWidth = snap.Plan.ContentWidth;
+    display->ContentHeight = snap.Plan.ContentHeight;
+    ++mCounters.PicaTransfers;
+    mDevice.Checkpoint("transfer.cow", snap.Plan.SourceWidth, snap.Plan.SourceHeight);
+}
+
 void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView& fill, const PicaColorTargetKey& key,
                                                PicaTarget& target) {
+    if (target.PendingDirectSnapshot.has_value()) [[unlikely]] {
+        PreservePicaDirectSnapshot(target);
+    }
     mTargets.ApplyDynamicScaleAtColorClear(key, target);
     BindPicaTarget(target, nullptr);
     DkCmdBuf cmd = mDevice.Cmd();
@@ -648,11 +700,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         return true;
     }
     target->LastDepthKey = depthKey;
-    if (target->DynamicEligible && target->ScaleSerial != PicaGlDynamicScale::gState.FrameSerial &&
-        mTargets.ApplyDynamicScale(colorKey, *target)) {
-        mBoundTarget = target; // bound by the logical clear
-        mBoundDepth = nullptr;
-        mDrawState.ScissorValid = false;
+    if (target->DynamicEligible && target->ScaleSerial != PicaGlDynamicScale::gState.FrameSerial) {
+        if (target->PendingDirectSnapshot.has_value()) [[unlikely]] {
+            PreservePicaDirectSnapshot(*target);
+        }
+        if (mTargets.ApplyDynamicScale(colorKey, *target)) {
+            mBoundTarget = target; // bound by the logical clear
+            mBoundDepth = nullptr;
+            mDrawState.ScissorValid = false;
+        }
     }
     if (target->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
         ApplyPendingPicaColorFills(colorKey, *target);
@@ -941,6 +997,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         return false;
     }
 
+    if (merger.ColorMask != 0U && target.PendingDirectSnapshot.has_value()) [[unlikely]] {
+        PreservePicaDirectSnapshot(target);
+    }
     DkCmdBuf cmd = mDevice.Cmd();
     FlushPicaInvalidations();
     mDevice.Checkpoint("draw.barrier");
@@ -1328,53 +1387,96 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         }
         return reject(plan.Error, key);
     }
-    // The display image is only ever read by the scanout of this call or of
-    // a later call with the same copy identity, so it always equals the
-    // target's colour at that moment. When the copy is 1:1 (either the whole
-    // target or a dynamic-resolution sub-rectangle clamped in the scanout
-    // shader), the scanout samples the target itself and the copy (plus any
-    // dynamic-resolution border-replication blits) is not made.
-    // config/deko3d_direct_scanout "0" restores it.
-    if (CanDirectScanoutPicaTransfer(mDirectScanout, source->ColorSlot < PicaResources::kMaxImages, plan,
-                                     source->Alloc.Width, source->Alloc.Height)) {
-        if (transfer.Present) {
-            if (source->SampledVersion != source->Version) {
-                ++mCounters.PicaTransfersDirect;
-            } else {
-                ++mCounters.PicaTransfersRepeated;
-            }
-        }
-        if (transfer.Present && source->DynamicEligible) {
+    // Direct scanout samples the target itself without copying into a
+    // PicaDisplay image, arming a copy-on-write guard so any later fill/clear
+    // or draw (e.g. a shared colour VRAM clear) snapshots the target first.
+    // When that snapshot already captured this exact CompletionId, reuse it.
+    // config/deko3d_direct_scanout "0" forces copies on every transfer.
+    const bool canDirect = CanDirectScanoutPicaTransfer(
+        mDirectScanout, source->ColorSlot < PicaResources::kMaxImages, plan,
+        source->Alloc.Width, source->Alloc.Height);
+    PicaDisplay* capturedDisplay = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
+    const PicaDirectSnapshotAction action = PlanPicaDirectSnapshot(
+        canDirect, transfer.Present, transfer.CompletionId,
+        capturedDisplay != nullptr, capturedDisplay != nullptr ? capturedDisplay->LastCompletionId : 0U);
+    if (action == PicaDirectSnapshotAction::ReuseCapturedDisplay) {
+        ++mCounters.PicaTransfersRepeated;
+        if (source->DynamicEligible) {
             auto& dynamic = PicaGlDynamicScale::gState;
             dynamic.PresentedFrames.fetch_add(1U, std::memory_order_relaxed);
             dynamic.PresentedScaleMilli.fetch_add(
                 static_cast<uint64_t>(std::lround(source->Extent.Scale * 1000.0F)), std::memory_order_relaxed);
         }
-        if (transfer.Present) {
-            if (source->SampledVersion != source->Version) {
-                // Rendering into the image ends before it is sampled (the
-                // barrier the copy path issues after its blit).
-                MarkDrawRun();
-                // The comparison cycle turns full <-> fragments.
-                const DkBarrier scanoutBarrier =
-                    !PicaAbCycle::Toggled(PicaAbCycle::kBarrier)
-                        ? mScanoutBarrier
-                        : (mScanoutBarrier == DkBarrier_Full ? DkBarrier_Fragments : DkBarrier_Full);
-                dkCmdBufBarrier(mDevice.Cmd(), scanoutBarrier, DkInvalidateFlags_Image);
-                mDevice.Mark(Deko3d::Device::GpuMark::Barrier);
-                source->SampledVersion = source->Version;
+        DrawPicaScanout(transfer, *capturedDisplay, plan, source->Alloc.Scale);
+        mDevice.Checkpoint("scanout", transfer.OutputPhysicalAddress, 0);
+        return true;
+    }
+    if (action == PicaDirectSnapshotAction::ScanoutLiveTarget) {
+        if (!transfer.Present) {
+            if (transfer.CompletionId != 0U) {
+                if (source->PendingDirectSnapshot.has_value() &&
+                    source->PendingDirectSnapshot->OutputAddress != transfer.OutputPhysicalAddress) {
+                    PreservePicaDirectSnapshot(*source);
+                }
+                source->PendingDirectSnapshot = PicaPendingDirectSnapshot{
+                    transfer.RenderTargetNamespace,
+                    transfer.OutputPhysicalAddress,
+                    transfer.CompletionId,
+                    source->Version,
+                    plan,
+                };
             }
-            PicaDisplay view;
-            view.ImageSlot = source->ColorSlot;
-            view.Width = plan.OutputWidth;
-            view.Height = plan.OutputHeight;
-            view.AllocWidth = plan.AllocWidth;
-            view.AllocHeight = plan.AllocHeight;
-            view.ContentWidth = plan.ContentWidth;
-            view.ContentHeight = plan.ContentHeight;
-            DrawPicaScanout(transfer, view, plan, source->Alloc.Scale);
-            mDevice.Checkpoint("scanout", transfer.OutputPhysicalAddress, 1);
+            return true;
         }
+        if (source->SampledVersion != source->Version) {
+            ++mCounters.PicaTransfersDirect;
+        } else {
+            ++mCounters.PicaTransfersRepeated;
+        }
+        if (source->DynamicEligible) {
+            auto& dynamic = PicaGlDynamicScale::gState;
+            dynamic.PresentedFrames.fetch_add(1U, std::memory_order_relaxed);
+            dynamic.PresentedScaleMilli.fetch_add(
+                static_cast<uint64_t>(std::lround(source->Extent.Scale * 1000.0F)), std::memory_order_relaxed);
+        }
+        if (source->SampledVersion != source->Version) {
+            // Rendering into the image ends before it is sampled (the
+            // barrier the copy path issues after its blit).
+            MarkDrawRun();
+            // The comparison cycle turns full <-> fragments.
+            const DkBarrier scanoutBarrier =
+                !PicaAbCycle::Toggled(PicaAbCycle::kBarrier)
+                    ? mScanoutBarrier
+                    : (mScanoutBarrier == DkBarrier_Full ? DkBarrier_Fragments : DkBarrier_Full);
+            dkCmdBufBarrier(mDevice.Cmd(), scanoutBarrier, DkInvalidateFlags_Image);
+            mDevice.Mark(Deko3d::Device::GpuMark::Barrier);
+            source->SampledVersion = source->Version;
+        }
+        PicaDisplay view;
+        view.ImageSlot = source->ColorSlot;
+        view.Width = plan.OutputWidth;
+        view.Height = plan.OutputHeight;
+        view.AllocWidth = plan.AllocWidth;
+        view.AllocHeight = plan.AllocHeight;
+        view.ContentWidth = plan.ContentWidth;
+        view.ContentHeight = plan.ContentHeight;
+        DrawPicaScanout(transfer, view, plan, source->Alloc.Scale);
+        if (ShouldKeepDirectSnapshotAfterPresent(
+                mTargets.ColorAddressShared(key->Namespace, key->ColorAddress), transfer.PresentationMode) &&
+            transfer.CompletionId != 0U) {
+            source->PendingDirectSnapshot = PicaPendingDirectSnapshot{
+                transfer.RenderTargetNamespace,
+                transfer.OutputPhysicalAddress,
+                transfer.CompletionId,
+                source->Version,
+                plan,
+            };
+        } else if (source->PendingDirectSnapshot.has_value() &&
+                   source->PendingDirectSnapshot->OutputAddress == transfer.OutputPhysicalAddress &&
+                   source->PendingDirectSnapshot->CompletionId == transfer.CompletionId) {
+            source->PendingDirectSnapshot.reset();
+        }
+        mDevice.Checkpoint("scanout", transfer.OutputPhysicalAddress, 1);
         return true;
     }
     PicaDisplay* display = mTargets.GetDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress,
@@ -1568,6 +1670,9 @@ bool GfxRenderingAPIDeko3d::ClearPicaRenderTarget(uint64_t renderTargetNamespace
     mTargets.ForEach([&](const PicaColorTargetKey& key, PicaTarget& target) {
         if (key.Namespace != renderTargetNamespace || key.ColorAddress != colorPhysicalAddress) {
             return;
+        }
+        if (target.PendingDirectSnapshot.has_value()) [[unlikely]] {
+            PreservePicaDirectSnapshot(target);
         }
         PicaDepthTarget* depth = target.LastDepthKey.has_value() ? mTargets.FindDepth(*target.LastDepthKey) : nullptr;
         BindPicaTarget(target, depth);
