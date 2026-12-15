@@ -45,11 +45,19 @@ std::vector<uint8_t> BuildFakeNro(size_t size, uint8_t fill) {
 int main() {
     try {
         // 1. Semver parsing & ordering.
-        SwitchSemver v1{}, v2{}, vPre{};
+        SwitchSemver v1{}, v2{}, vPre{}, vRc2{}, vRc10{}, vRcBare{}, vNumPre{};
         Require(ParseSwitchSemver("v0.2.0", v1), "parse v0.2.0");
         Require(ParseSwitchSemver("0.2.1", v2), "parse 0.2.1");
         Require(ParseSwitchSemver("0.2.0-beta.1", vPre), "parse prerelease");
+        Require(ParseSwitchSemver("0.2.0-rc.2", vRc2), "parse rc.2");
+        Require(ParseSwitchSemver("0.2.0-rc.10", vRc10), "parse rc.10");
+        Require(ParseSwitchSemver("0.2.0-rc", vRcBare), "parse rc");
+        Require(ParseSwitchSemver("0.2.0-1", vNumPre), "parse numeric prerelease");
         Require(CompareSwitchSemver(vPre, v1) < 0, "prerelease < stable");
+        Require(CompareSwitchSemver(vRc2, vRc10) < 0, "numeric prerelease 2 < 10");
+        Require(CompareSwitchSemver(vRc10, vRc2) > 0, "numeric prerelease 10 > 2");
+        Require(CompareSwitchSemver(vRcBare, vRc2) < 0, "fewer prerelease fields < more fields");
+        Require(CompareSwitchSemver(vNumPre, vPre) < 0, "numeric prerelease < alphanumeric");
         Require(CompareSwitchSemver(v1, v2) < 0, "0.2.0 < 0.2.1");
         Require(CompareSwitchSemver(v2, v2) == 0, "equal semver");
         SwitchSemver bad{};
@@ -68,6 +76,9 @@ int main() {
                 "reject non-GitHub host");
         Require(!ValidateSwitchReleaseUrl("https://github.com/starboard-nx/../sm3dl.nro"),
                 "reject path traversal");
+        Require(ValidateSwitchReleaseUrl(
+                    "https://objects.githubusercontent.com/github-production-release-asset/123/sm3dl.nro?token=a..b"),
+                "allow dots inside signed redirect query strings");
         Require(!ValidateSwitchReleaseUrl("https://github.com/starboard-nx/sm3dl.nro\n"),
                 "reject control characters");
         Require(!ValidateSwitchReleaseUrl("https://github.com/starboard-nx\\sm3dl.nro"),
@@ -121,14 +132,14 @@ int main() {
         Require(SwitchReleaseNroMatchesTitle(
                     "https://release-assets.githubusercontent.com/x/sm3dl.nro?sig=a%2Fb&jwt=c.d", "sm3dl.nro"),
                 "query after the NRO name is ignored");
-        Require(!SwitchReleaseNroMatchesTitle("https://github.com/a/albw-switch/releases/download/v1/albw.nro",
+        Require(!SwitchReleaseNroMatchesTitle("https://github.com/a/other-switch/releases/download/v1/other.nro",
                                               "sm3dl.nro"),
                 "another game's NRO does not match");
         Require(!SwitchReleaseNroMatchesTitle("https://github.com/a/b/releases/download/v1/xsm3dl.nro", "sm3dl.nro"),
                 "a longer name does not match");
         Require(!SwitchReleaseNroMatchesTitle(manifest.NroUrl, ""), "an empty title NRO name never matches");
         SwitchReleaseManifest otherGame = manifest;
-        otherGame.NroUrl = "https://github.com/starboard-nx/albw-switch/releases/download/v0.3.0/albw.nro";
+        otherGame.NroUrl = "https://github.com/starboard-nx/other-switch/releases/download/v0.3.0/other.nro";
         const auto evalOther = EvaluateSwitchUpdate({"0.2.0", 2U, 3U}, otherGame);
         Require(evalOther.Status == SwitchUpdateStatus::Invalid &&
                     evalOther.Message.find("not for this game") != std::string::npos &&
@@ -247,6 +258,11 @@ int main() {
         Require(ResolveSwitchSelfNroPath("/switch/sm3dl/sm3dl.NRO") ==
                     "sdmc:/switch/sm3dl/sm3dl.NRO",
                 "prepend sdmc: to absolute /switch/*.NRO path");
+        Require(ResolveSwitchSelfNroPath("sdmc://switch/sm3dl/sm3dl.nro") ==
+                    "sdmc:/switch/sm3dl/sm3dl.nro",
+                "normalize duplicate slashes in sdmc:// path");
+        Require(ResolveSwitchSelfNroPath("sdmc:/.nro") == "sdmc:/switch/sm3dl/sm3dl.nro",
+                "reject degenerate .nro path without filename");
         Require(ResolveSwitchSelfNroPath("") == "sdmc:/switch/sm3dl/sm3dl.nro",
                 "empty argv0 falls back to default");
         Require(ResolveSwitchSelfNroPath("sm3dl.nro") == "sdmc:/switch/sm3dl/sm3dl.nro",
@@ -354,6 +370,8 @@ int main() {
                         manualSnap.ChipText == "updated" &&
                         manualSnap.NoteText.find("Homebrew Menu") != std::string::npos,
                     "OnReloadUnavailable shows Homebrew Menu manual relaunch note");
+            Require(ui.Activate() == SwitchUpdaterUiAction::None,
+                    "Activate after OnReloadUnavailable does not re-trigger RestartApp");
             // When launched via a HOME Menu forwarder, avoid naming Homebrew Menu.
             ui.SetLaunchedViaForwarder(true);
             const auto fwdSnap = ui.Snapshot();

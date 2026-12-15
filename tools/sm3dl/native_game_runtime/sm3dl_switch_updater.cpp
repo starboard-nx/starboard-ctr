@@ -162,6 +162,45 @@ bool ParseSwitchSemver(std::string_view text, SwitchSemver& out) noexcept {
     return true;
 }
 
+int ComparePreReleaseStrings(std::string_view a, std::string_view b) noexcept {
+    // SemVer 2.0.0 section 11.4: compare dot-separated identifiers left-to-right.
+    // Numeric-only identifiers compare numerically and have lower precedence
+    // than non-numeric identifiers; fewer fields have lower precedence when
+    // all preceding fields are equal.
+    size_t posA = 0U;
+    size_t posB = 0U;
+    while (posA < a.size() && posB < b.size()) {
+        const size_t dotA = a.find('.', posA);
+        const size_t dotB = b.find('.', posB);
+        const std::string_view idA =
+            dotA == std::string_view::npos ? a.substr(posA) : a.substr(posA, dotA - posA);
+        const std::string_view idB =
+            dotB == std::string_view::npos ? b.substr(posB) : b.substr(posB, dotB - posB);
+        if (idA != idB) {
+            uint32_t numA = 0U;
+            uint32_t numB = 0U;
+            const bool isNumA = ParseUint32Strict(idA, numA);
+            const bool isNumB = ParseUint32Strict(idB, numB);
+            if (isNumA && isNumB) {
+                return numA < numB ? -1 : 1;
+            }
+            if (isNumA != isNumB) {
+                return isNumA ? -1 : 1;
+            }
+            return idA < idB ? -1 : 1;
+        }
+        posA = dotA == std::string_view::npos ? a.size() : dotA + 1U;
+        posB = dotB == std::string_view::npos ? b.size() : dotB + 1U;
+    }
+    if (posA < a.size()) {
+        return 1;
+    }
+    if (posB < b.size()) {
+        return -1;
+    }
+    return 0;
+}
+
 int CompareSwitchSemver(const SwitchSemver& a, const SwitchSemver& b) noexcept {
     if (a.Major != b.Major) {
         return a.Major < b.Major ? -1 : 1;
@@ -180,7 +219,7 @@ int CompareSwitchSemver(const SwitchSemver& a, const SwitchSemver& b) noexcept {
     if (a.PreRelease == b.PreRelease) {
         return 0;
     }
-    return a.PreRelease < b.PreRelease ? -1 : 1;
+    return ComparePreReleaseStrings(a.PreRelease, b.PreRelease);
 }
 
 bool ValidateSwitchReleaseUrl(std::string_view url) noexcept {
@@ -214,7 +253,12 @@ bool ValidateSwitchReleaseUrl(std::string_view url) noexcept {
             return false;
         }
     }
-    if (url.find("..") != std::string_view::npos) {
+    // Reject path traversal in the URL path while permitting dots inside
+    // signed redirect query strings (e.g. JWT / SAS tokens).
+    const size_t queryOrFrag = url.find_first_of("?#");
+    const std::string_view pathPart =
+        queryOrFrag == std::string_view::npos ? url : url.substr(0U, queryOrFrag);
+    if (pathPart.find("..") != std::string_view::npos) {
         return false;
     }
     return true;
@@ -721,10 +765,11 @@ bool FinalizeStagedNroFile(const std::filesystem::path& stagedPartPath,
     }
 
     const std::filesystem::path bakPath = targetNroPath.string() + ".bak";
-    std::filesystem::remove(bakPath, ec);
     ec.clear();
     const bool hadExisting = std::filesystem::exists(targetNroPath, ec);
     if (hadExisting) {
+        std::filesystem::remove(bakPath, ec);
+        ec.clear();
         std::filesystem::rename(targetNroPath, bakPath, ec);
         if (ec) {
             std::filesystem::remove(stagedPartPath, ec);
@@ -743,9 +788,8 @@ bool FinalizeStagedNroFile(const std::filesystem::path& stagedPartPath,
         return SetError(error, "failed moving staged NRO into place (rolled back): " + swapErr);
     }
 
-    if (hadExisting) {
-        std::filesystem::remove(bakPath, ec);
-    }
+    // Remove backup only after the verified replacement is safely in place.
+    std::filesystem::remove(bakPath, ec);
     if (const auto parent = targetNroPath.parent_path(); !parent.empty()) {
         const std::string versionText = FormatManifestVersionText(manifest);
         if (!versionText.empty()) {
@@ -884,11 +928,25 @@ std::string ResolveSwitchSelfNroPath(std::string_view argv0) {
             return defaultNroPath;
         }
     }
-    if (argv0.starts_with("sdmc:/") && argv0.size() > 10U) {
-        return std::string(argv0);
+    if (argv0.starts_with("sdmc:/")) {
+        std::string_view tail = argv0.substr(6U);
+        while (!tail.empty() && tail.front() == '/') {
+            tail.remove_prefix(1U);
+        }
+        if (tail.size() > 4U) {
+            return std::string("sdmc:/") + std::string(tail);
+        }
+        return defaultNroPath;
     }
-    if (argv0.starts_with("/") && argv0.size() > 5U) {
-        return std::string("sdmc:") + std::string(argv0);
+    if (argv0.starts_with("/")) {
+        std::string_view tail = argv0;
+        while (!tail.empty() && tail.front() == '/') {
+            tail.remove_prefix(1U);
+        }
+        if (tail.size() > 4U) {
+            return std::string("sdmc:/") + std::string(tail);
+        }
+        return defaultNroPath;
     }
     return defaultNroPath;
 }
@@ -1065,6 +1123,9 @@ SwitchUpdaterUiAction SwitchUpdaterUiController::Activate(
         return SwitchUpdaterUiAction::None;
     }
     if (mPhase == SwitchUpdaterUiPhase::InstalledReadyToRestart) {
+        if (mManualRelaunchNote) {
+            return SwitchUpdaterUiAction::None;
+        }
         mAutoRestartPending = false;
         return SwitchUpdaterUiAction::RestartApp;
     }
@@ -1561,7 +1622,7 @@ void ConfigureGitHubCurl(CURL* curl,
                          const std::atomic<bool>* cancelFlag,
                          long connectTimeoutSeconds = 15L) noexcept {
     curl_easy_setopt(curl, CURLOPT_URL, urlStr.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "sm3dl-switch-updater/1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "starboard-switch-updater/1");
     // Keep libcurl's socket recv buffer at 16 KiB: larger values (e.g. 64 KiB)
     // exceed bsd:u's recv IPC/buffer limits and cause spurious CURLE_GOT_NOTHING
     // (curl=52). Disk writes are still coalesced in 64 KiB chunks via WriteBuf.
@@ -1864,6 +1925,8 @@ bool DownloadAndInstallSwitchUpdateHttps(const SwitchReleaseManifest& manifest,
         return false;
     }
     const std::filesystem::path partPath = targetNroPath.string() + ".part";
+    std::error_code rmEc;
+    std::filesystem::remove(partPath, rmEc);
     if (!DownloadGitHubHttpsToFile(manifest.NroUrl, manifest.NroSize, partPath,
                                    progress, progressUserData, cancelFlag, error)) {
         return false;
