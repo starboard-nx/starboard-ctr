@@ -682,9 +682,16 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     float mLowerFadeApplied = 0.0F;
     CtrSingleScreenScene mLowerFadeScene = CtrSingleScreenScene::Unknown;
     // The layer's place in the pass (index in mElements): pieces after it
-    // are not faded.
+    // are not faded when a dimming layer sits under a menu, unless the fade
+    // layer sat after all non-backdrop pieces of the pass (or is FileSelect's
+    // white fade-in layer, which is drawn before the back button and cursor
+    // corner brackets).
     size_t mLowerFadeMeasuredIndex = 0;
     size_t mLowerFadeAppliedIndex = 0;
+    bool mLowerFadeMeasuredAtEnd = false;
+    bool mLowerFadeAppliedAtEnd = false;
+    bool mLowerFadeMeasuredWhite = false;
+    bool mLowerFadeAppliedWhite = false;
     // Some piece (not a backdrop) came before in this frame, placed or not.
     bool mPieceThisFrame = false;
     // What the lower pass has drawn so far in this frame (HandleLowerDraw).
@@ -731,6 +738,13 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mMapFadeThisFrame = false;  // this frame's lower pass began with the copy
     bool mMapFadeOtherPiece = false; // and then drew something else than the layer
     float mMapFadeAlpha = 0.0F;      // the layer's alpha in this frame
+    // World map reveal wipe: on the first frames of a newly loaded world, the
+    // lower screen draws its pieces and then the 8x64 vertical white gradient
+    // layer over them while the upper screen uncovers from the top. Hold the
+    // relocated map pieces while that wipe layer is present so they do not
+    // appear over the still-white portion of the screen.
+    bool mMapRevealLayerMeasured = false;
+    bool mMapRevealLayerApplied = false;
     // Map frames in a row before this one (0 in the first): the pieces of a
     // map that has just appeared come in over kMapAppearFrames game steps.
     static constexpr uint32_t kMapAppearFrames = 10U;

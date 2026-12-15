@@ -999,8 +999,19 @@ bool CheckSwitchUpdateFreeSpace(const std::filesystem::path& targetNroPath,
 }
 
 bool DetectSwitchForwarderLaunch() noexcept {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER_CURL)
     static const bool detected = []() noexcept -> bool {
+        // Standalone .nro launches (such as emulators or direct loaders) have
+        // no installed title RomFS; calling romfsMountFromCurrentProcess()
+        // without an active hbl/forwarder application process can fault in
+        // emulators and adds unnecessary FS IPC during boot.
+        if (!envHasNextLoad() || appletGetAppletType() != AppletType_Application) {
+            return false;
+        }
+        u64 programId = 0;
+        if (R_FAILED(svcGetInfo(&programId, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) || programId == 0) {
+            return false;
+        }
         if (R_FAILED(romfsMountFromCurrentProcess("fwdchk"))) {
             return false;
         }

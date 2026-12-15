@@ -846,8 +846,9 @@ void TestCutsceneBars() {
     // 12-vertex draw with the bounds of the whole screen.
     Require(IsCtrUpperScreenCutsceneFrame(CtrLowerScreenRect{0.0F, 0.0F, 400.0F, 240.0F}, 12U) &&
                 IsCtrUpperScreenCutsceneFrame(CtrLowerScreenRect{0.0F, -12.0F, 400.0F, 252.0F}, 12U) &&
+                IsCtrUpperScreenCutsceneFrame(CtrLowerScreenRect{0.0F, -19.0F, 400.0F, 259.0F}, 12U) &&
                 IsCtrUpperScreenCutsceneFrame(CtrLowerScreenRect{-8.0F, 0.0F, 408.0F, 240.0F}, 12U),
-            "the cutscene frame is not recognized (also while it slides in)");
+            "the cutscene frame is not recognized (also while retracting to the final visible line)");
     // A full-screen layer of one quad (a fade); the bars not yet on the
     // screen; one bar alone; the map's white strip; the world label.
     Require(!IsCtrUpperScreenCutsceneFrame(CtrLowerScreenRect{0.0F, 0.0F, 400.0F, 240.0F}, 6U) &&

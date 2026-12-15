@@ -1159,6 +1159,14 @@ void CtrSingleScreenComposer::ResetPrediction() {
         mLastPlaced.clear();
     }
     mMapSettled.store(false, std::memory_order_relaxed);
+    mMapRevealLayerMeasured = false;
+    mMapRevealLayerApplied = false;
+    mLowerFadeMeasured = 0.0F;
+    mLowerFadeApplied = 0.0F;
+    mLowerFadeMeasuredAtEnd = false;
+    mLowerFadeAppliedAtEnd = false;
+    mLowerFadeMeasuredWhite = false;
+    mLowerFadeAppliedWhite = false;
     ++mStats.Resets;
 }
 
@@ -2989,15 +2997,23 @@ float CtrSingleScreenComposer::LowerFadeFor(const CtrLowerScreenElement& element
     };
     float fade = 0.0F;
     // Only pieces drawn before the layer in the pass (a darkening layer under
-    // a menu leaves the menu as it is).
-    if (mLowerFadeApplied > 0.001F && sameScene(mLowerFadeScene) && mElements.size() <= mLowerFadeAppliedIndex) {
+    // a menu leaves the menu as it is), except when the fade layer covered all
+    // pieces at the end of the previous pass (so newly appearing pieces as a
+    // menu populates still inherit the fade) or FileSelect's white fade layer
+    // (which is drawn before the back button and cursor corner brackets).
+    const bool coversElement = mLowerFadeAppliedAtEnd || mElements.size() <= mLowerFadeAppliedIndex ||
+                               (mScene == CtrSingleScreenScene::FileSelect && mLowerFadeAppliedWhite);
+    if (mLowerFadeApplied > 0.001F && sameScene(mLowerFadeScene) && coversElement) {
         fade = mLowerFadeApplied;
     }
+    // While the new world map's 8x64 vertical white wipe layer is still active
+    // on the lower screen, keep relocated map pieces hidden so they do not
+    // appear on top of the white wipe covering the lower portion of the screen.
+    if (mScene == CtrSingleScreenScene::Map && mMapRevealLayerApplied && MapFadeEnabled()) {
+        return 1.0F;
+    }
     // A map that has just appeared: its pieces come in over kMapAppearFrames
-    // game steps. The lower screen's own reveal there is the 8x64 layer's
-    // gradient moving down the screen after the upper screen's (no alpha to
-    // read), and the pieces stood at full strength over a picture that was
-    // still white (the owner's video of 2026-12-01 23:21:58).
+    // game steps once the vertical white reveal wipe finishes.
     if (mScene == CtrSingleScreenScene::Map && mMapFrames < kMapAppearFrames && MapFadeEnabled()) {
         fade = std::max(fade, 1.0F - static_cast<float>(mMapFrames + 1U) / static_cast<float>(kMapAppearFrames + 1U));
     }
@@ -4344,10 +4360,24 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     // layer already at 1, and the first "course" frame would draw the pieces
     // at full strength for one picture).
     if (placement.Hidden && mPieceThisFrame && IsCtrLowerScreenFadeLayer(element)) {
-        mLowerFadeMeasured = std::clamp(element.Color[3], 0.0F, 1.0F);
-        mLowerFadeMeasuredIndex = mElements.size() - 1U;
+        const float alpha = std::clamp(element.Color[3], 0.0F, 1.0F);
+        // Ignore inactive (alpha 0) layers when a stronger fade layer was
+        // already seen in this pass (FileSelect keeps an alpha-0 8x8 layer
+        // before its back button and cursor brackets).
+        if (alpha > 0.001F && alpha >= mLowerFadeMeasured) {
+            mLowerFadeMeasured = alpha;
+            mLowerFadeMeasuredIndex = mElements.size() - 1U;
+            mLowerFadeMeasuredAtEnd = true;
+            mLowerFadeMeasuredWhite = element.Color[0] > 0.98F && element.Color[1] > 0.98F && element.Color[2] > 0.98F;
+        }
+    } else if (placement.Hidden && mPieceThisFrame && !mMapFadeThisFrame && IsMapFadeLayer(element) &&
+               element.Color[3] > 0.01F) {
+        mMapRevealLayerMeasured = true;
     }
-    if (!IsCtrLowerScreenBackdrop(element)) mPieceThisFrame = true;
+    if (!IsCtrLowerScreenBackdrop(element)) {
+        mPieceThisFrame = true;
+        if (mLowerFadeMeasured > 0.001F) mLowerFadeMeasuredAtEnd = false;
+    }
     if (!element.BoundsKnown) ++mStats.UnknownBoundsDraws;
     if (mCutsceneBarsThisFrame && CtrSingleScreenSceneHidesUnderCutsceneBars(mScene)) placement.Hidden = true;
     if (placement.Hidden) {
@@ -4376,8 +4406,10 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     if (fade > 0.001F) {
         fadeComponents = AlphaColorComponents(draw, state);
         // A piece whose alpha cannot be scaled (the item ring: its texture
-        // gives the alpha) appears at the layer's half-way point.
-        if (!fadeComponents && fade > 0.5F) {
+        // gives the alpha, or cursor corner brackets with fixed vertex alpha)
+        // stays hidden until the fade has nearly cleared rather than popping
+        // in at full opacity over a half-white screen.
+        if (!fadeComponents && fade > 0.15F) {
             ++mStats.HiddenDraws;
             return true;
         }
@@ -4512,8 +4544,9 @@ bool CtrSingleScreenComposer::HandleUpperSizedLowerDraw(const DrawView& draw, Su
                                                         std::string* error) {
     const CtrSingleScreenPlacement* placement = CtrSingleScreenReserveItemPlacement(mScene);
     if (mScene == CtrSingleScreenScene::Course && LowerFadeEnabled() &&
-        (mLowerFadeScene == mScene || mLowerFadeScene == CtrSingleScreenScene::Unknown) && mLowerFadeApplied > 0.5F) {
-        // The stored item's model under a fade layer more than half way.
+        (mLowerFadeScene == mScene || mLowerFadeScene == CtrSingleScreenScene::Unknown) && mLowerFadeApplied > 0.15F) {
+        // The stored item's model under a fade layer, matching the ring's
+        // non-scalable fade cutoff so both appear together.
         ++mStats.HiddenDraws;
         return true;
     }
@@ -4765,34 +4798,46 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
                 std::fprintf(stderr, "    patch (%.1f,%.1f)-(%.1f,%.1f)\n", patch.Left, patch.Top, patch.Right, patch.Bottom);
             }
         }
+        const bool cutsceneHidden = mCutsceneBarsThisFrame && CtrSingleScreenSceneHidesUnderCutsceneBars(mScene);
+        const bool mapRevealWipe = mScene == CtrSingleScreenScene::Map && mMapRevealLayerMeasured && MapFadeEnabled();
         mMapFadeHints.store(mapFade, std::memory_order_relaxed);
         float strength = mapFade ? 1.0F - mMapFadeAlpha : 1.0F - std::clamp(mLowerFadeMeasured, 0.0F, 1.0F);
-        if (mScene == CtrSingleScreenScene::Map && mMapFrames < kMapAppearFrames && MapFadeEnabled()) {
+        if (mapRevealWipe || cutsceneHidden) {
+            strength = 0.0F;
+        } else if (mScene == CtrSingleScreenScene::Map && mMapFrames < kMapAppearFrames && MapFadeEnabled()) {
             strength *= static_cast<float>(mMapFrames + 1U) / static_cast<float>(kMapAppearFrames + 1U);
         }
         mHintStrength.store(strength, std::memory_order_relaxed);
         // The map's own pause menu keeps the world list and the level track
         // on screen: it does not restart their ramp (closing it made them
-        // drop to a tenth and come back over ten steps). A message window or
-        // a dialog hides them, so the ramp after one is wanted.
-        if (mScene == CtrSingleScreenScene::Map) {
+        // drop to a tenth and come back over ten steps). A message window,
+        // dialog, cutscene bars, or the world-change vertical white reveal
+        // wipe hides them, so the ramp starts cleanly once they finish.
+        if (mScene == CtrSingleScreenScene::Map && !cutsceneHidden && !mapRevealWipe && !mMapRevealLayerApplied) {
             mMapFrames = std::min<uint32_t>(mMapFrames + 1U, 1000U);
         } else if (mScene != CtrSingleScreenScene::MapPause) {
             mMapFrames = 0U;
         }
-        mMapSettled.store(mScene == CtrSingleScreenScene::Map && !mapFade && !mMapFadeThisFrame &&
-                              (mMapFrames > kMapAppearFrames || !MapFadeEnabled()),
+        mMapSettled.store(mScene == CtrSingleScreenScene::Map && !mapFade && !mMapFadeThisFrame && !mapRevealWipe &&
+                              !cutsceneHidden && (mMapFrames > kMapAppearFrames || !MapFadeEnabled()),
                           std::memory_order_relaxed);
         mLastPiecesPlaced.store(mapFade || !mPlaced.empty(), std::memory_order_relaxed);
         mMapFadeThisFrame = false;
         mMapFadeOtherPiece = false;
         mMapFadeAlpha = 0.0F;
+        mMapRevealLayerApplied = mMapRevealLayerMeasured;
+        mMapRevealLayerMeasured = false;
     }
+    const CtrSingleScreenScene shown = ClassifyCtrSingleScreenScene(mElements);
     mLowerFadeApplied = mLowerFadeMeasured;
     mLowerFadeAppliedIndex = mLowerFadeMeasuredIndex;
-    mLowerFadeScene = mScene;
+    mLowerFadeAppliedAtEnd = mLowerFadeMeasuredAtEnd;
+    mLowerFadeAppliedWhite = mLowerFadeMeasuredWhite;
+    mLowerFadeScene = mForcedScene.value_or(shown);
     mLowerFadeMeasured = 0.0F;
     mLowerFadeMeasuredIndex = 0U;
+    mLowerFadeMeasuredAtEnd = false;
+    mLowerFadeMeasuredWhite = false;
     mPieceThisFrame = false;
     if (mCutsceneBarsThisFrame && CtrSingleScreenSceneHidesUnderCutsceneBars(mScene)) ++mStats.CutsceneBarFrames;
     // Published before it is cleared: the button hints wait while a cutscene's
@@ -4821,7 +4866,6 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         }
     }
     mUpperPlaced.clear();
-    const CtrSingleScreenScene shown = ClassifyCtrSingleScreenScene(mElements);
     if (mDebug && (mStats.Frames % kDebugReportInterval) == 1U) {
         const std::string_view sceneName = CtrSingleScreenSceneName(mScene);
         const std::string_view shownName = CtrSingleScreenSceneName(shown);

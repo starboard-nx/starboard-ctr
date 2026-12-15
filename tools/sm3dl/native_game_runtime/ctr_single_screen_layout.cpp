@@ -1025,11 +1025,11 @@ CtrScreenPoint CtrMapCharacterButtonTouchPoint() noexcept { return kMapCharacter
 bool IsCtrUpperScreenCutsceneFrame(const CtrLowerScreenRect& upperBounds, uint32_t vertexCount) noexcept {
     // CinemaFrame: top bar (0, 0)-(400, 20) and bottom bar (0, 220)-(400, 240),
     // drawn together (two quads, 12 vertices). They slide in from above and
-    // from below, and count from the moment a few of their lines are on the
-    // screen.
+    // from below, and stay active until the bars fully clear the screen so
+    // relocated map HUD pieces do not pop in over retracting black bars.
     constexpr uint32_t kTwoQuads = 12U;
     constexpr float kBarHeight = 20.0F;
-    constexpr float kMinimumVisibleLines = 4.0F;
+    constexpr float kMinimumVisibleLines = 0.5F;
     constexpr float kHidden = kBarHeight - kMinimumVisibleLines;
     return vertexCount == kTwoQuads && upperBounds.Valid() && upperBounds.Left <= 2.0F &&
            upperBounds.Right >= kCtrUpperScreenWidth - 2.0F && upperBounds.Top <= 2.0F && upperBounds.Top >= -kHidden &&

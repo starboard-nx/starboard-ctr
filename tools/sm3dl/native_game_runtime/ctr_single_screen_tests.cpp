@@ -3770,6 +3770,108 @@ void TestCtrWidescreenFilter() {
     Require(batch.Draws[5].State.Viewport.WidePlacement == 1U, "shared-target lower draw must scale proportionally");
 }
 
+void TestMapRevealWipeAndFileSelectFade() {
+    gSection = "map reveal 8x64 wipe and file select white fade";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    // 1. World map reveal wipe: while the 8x64 vertical white wipe layer is
+    // present on the lower pass of a new world, relocated map pieces and hints
+    // must stay hidden (not drawn on top of the white wipe), and once the
+    // layer disappears the 10-step appear ramp starts cleanly from step 0.
+    FrameSpec menu;
+    menu.LowerSprites = kMenuSprites;
+    FeedFrame(stream, menu, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedFrame(stream, menu, 1U);
+    (void)fixture.Queue->TakePendingBatch();
+
+    const std::vector<Sm3dlPicaDrawPacket> mapLower{
+        MakeDraw(Backdrop, Pass::Lower),
+        MakeDraw(MapPanel, Pass::Lower),
+        MakeColoredDraw(MapTab, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+        MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+    };
+    std::vector<Sm3dlPicaDrawPacket> mapWithWipe = mapLower;
+    mapWithWipe.push_back(MakeColoredDraw(Backdrop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}, 8U, 64U));
+
+    // Frame 2 transitions into Map with the 8x64 wipe present.
+    FeedCustomLowerFrame(stream, mapWithWipe, 2U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Map, "map pass with wipe was not classified as Map");
+
+    // Frames 3..5: while the 8x64 wipe stays present, both map pieces stay
+    // hidden (only the 2 upper draws are queued) and HintStrength stays 0.
+    for (unsigned frame = 3U; frame <= 5U; ++frame) {
+        FeedCustomLowerFrame(stream, mapWithWipe, frame);
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 2U, "map pieces leaked over the 8x64 vertical white reveal wipe");
+        Require(Near(composer.HintStrength(), 0.0F, 1.0e-4F) && !composer.MapSettled(),
+                "hints or MapSettled activated during the 8x64 reveal wipe");
+    }
+
+    // Frame 6: wipe disappears (applied flag still holds this frame clean).
+    FeedCustomLowerFrame(stream, mapLower, 6U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 2U, "map pieces popped early on the wipe's exit frame");
+    }
+    // Frame 7: appear ramp starts smoothly at step 0 (1/11).
+    FeedCustomLowerFrame(stream, mapLower, 7U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 4U && Near(composer.HintStrength(), 1.0F / 11.0F, 1.0e-4F) &&
+                    Near(batch.Draws[2].Packet.VertexShader.FloatUniforms[3][3], 1.0F / 11.0F, 1.0e-4F),
+                "map appear ramp did not start cleanly at 1/11 after reveal wipe cleared");
+    }
+
+    // 2. FileSelect white fade layer drawn before the back button and cursor
+    // corner brackets: both pre-layer rows and post-layer back/cursor pieces
+    // must inherit the white fade, and non-alpha-scalable pieces must stay
+    // hidden while fade > 0.15 instead of snapping in at fade = 0.45.
+    const auto makeFileSelectFrame = [&](float whiteFadeAlpha, bool includeUnfadedBracket) {
+        std::vector<Sm3dlPicaDrawPacket> draws{
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeColoredDraw(FileRowA, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+            MakeColoredDraw(FileRowB, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+            MakeColoredDraw(FileRowC, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+            MakeColoredDraw(Backdrop, Pass::Lower, {1.0F, 1.0F, 1.0F, whiteFadeAlpha}, 8U, 8U),
+            MakeColoredDraw(FileBackButton, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+        };
+        if (includeUnfadedBracket) {
+            // MakeDraw emits no vertex alpha semantic -> AlphaColorComponents returns nullopt.
+            draws.push_back(MakeDraw(FileRowC, Pass::Lower));
+        }
+        return draws;
+    };
+    FeedCustomLowerFrame(stream, makeFileSelectFrame(0.45F, true), 8U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::FileSelect, "file select frame was not classified");
+
+    // Frame 9 (applied white fade = 0.45): FileRowA/B/C and post-layer
+    // FileBackButton all scale to 0.55; non-scalable bracket stays hidden.
+    FeedCustomLowerFrame(stream, makeFileSelectFrame(0.45F, true), 9U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        // 2 upper draws + FileRowA + FileRowB + FileRowC + FileBackButton = 6 (bracket hidden).
+        Require(batch.Draws.size() == 6U,
+                "non-scalable FileSelect bracket popped in at fade=0.45 or post-layer back button was dropped");
+        Require(Near(batch.Draws[2].Packet.VertexShader.FloatUniforms[3][3], 0.55F, 1.0e-4F) &&
+                    Near(batch.Draws[5].Packet.VertexShader.FloatUniforms[3][3], 0.55F, 1.0e-4F),
+                "FileSelect post-layer back button did not inherit the white fade alpha");
+    }
+
+    // Frame 10 -> 11 (applied white fade = 0.10 <= 0.15): non-scalable bracket now appears.
+    FeedCustomLowerFrame(stream, makeFileSelectFrame(0.10F, true), 10U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedCustomLowerFrame(stream, makeFileSelectFrame(0.10F, true), 11U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 7U, "non-scalable FileSelect piece stayed hidden after fade dropped to 0.10");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3791,6 +3893,7 @@ int main() {
     TestFarOutsideUpperDraws();
     TestMapFadePatchesAndWorldWipe();
     TestMapAppearRamp();
+    TestMapRevealWipeAndFileSelectFade();
     TestMapStoredItemUpperRule();
     TestFadeMemoSwitch();
     TestBatchedVertexFetchAndCompactMemos();
