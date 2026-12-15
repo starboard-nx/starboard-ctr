@@ -80,6 +80,16 @@ bool AppendPartialPrecompileLog(const std::filesystem::path& partPath,
                                                         std::string_view uamIdentity,
                                                         bool fastMath);
 
+// Estimates remaining precompile seconds accounting for vertex stages being
+// substantially heavier than fragment stages (~4x on Switch A57) so the initial
+// ETA does not overestimate by 4x while compiling the opening vertex batch.
+[[nodiscard]] double EstimatePrecompileRemainingSeconds(size_t doneVert,
+                                                        size_t remVert,
+                                                        double vertElapsedSec,
+                                                        size_t doneFrag,
+                                                        size_t remFrag,
+                                                        double fragElapsedSec) noexcept;
+
 // Switch startup entry point: if the target DKP1 shader pack (deko3d-fast.pack
 // or deko3d.pack) is missing or stale relative to precompile.stamp, scans the
 // user's local romfs.bin + code.bin, compiles missing shaders on a 4 MiB stack

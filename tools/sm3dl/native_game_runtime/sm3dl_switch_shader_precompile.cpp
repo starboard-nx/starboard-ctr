@@ -1562,6 +1562,35 @@ bool ShaderPrecompileStampMatchesCompiler(std::string_view stamp,
            stamp.find(wantFast) != std::string_view::npos;
 }
 
+double EstimatePrecompileRemainingSeconds(size_t doneVert,
+                                          size_t remVert,
+                                          double vertElapsedSec,
+                                          size_t doneFrag,
+                                          size_t remFrag,
+                                          double fragElapsedSec) noexcept {
+    constexpr double kVertToFragCostRatio = 4.0;
+    if (remVert == 0U && remFrag == 0U) {
+        return 0.0;
+    }
+    const bool haveVert = doneVert > 0U && vertElapsedSec > 0.0;
+    const bool haveFrag = doneFrag > 0U && fragElapsedSec > 0.0;
+    double avgVert = 0.0;
+    double avgFrag = 0.0;
+    if (haveVert && haveFrag) {
+        avgVert = vertElapsedSec / static_cast<double>(doneVert);
+        avgFrag = fragElapsedSec / static_cast<double>(doneFrag);
+    } else if (haveVert) {
+        avgVert = vertElapsedSec / static_cast<double>(doneVert);
+        avgFrag = avgVert / kVertToFragCostRatio;
+    } else if (haveFrag) {
+        avgFrag = fragElapsedSec / static_cast<double>(doneFrag);
+        avgVert = avgFrag * kVertToFragCostRatio;
+    } else {
+        return 0.0;
+    }
+    return static_cast<double>(remVert) * avgVert + static_cast<double>(remFrag) * avgFrag;
+}
+
 bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDir,
                                        const std::filesystem::path& romfsPath,
                                        const std::filesystem::path& codeBinPath) {
@@ -1763,11 +1792,25 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             batch.reserve(64U);
             const size_t total = std::max<size_t>(1U, c->TotalJobs);
             const size_t pendingTotal = c->Pending->size();
+            size_t pendingVert = 0U;
+            size_t pendingFrag = 0U;
+            for (const StaticPrecompileShaderJob* j : *c->Pending) {
+                if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+                    ++pendingVert;
+                } else {
+                    ++pendingFrag;
+                }
+            }
+            size_t doneVert = 0U;
+            size_t doneFrag = 0U;
+            double vertElapsedSec = 0.0;
+            double fragElapsedSec = 0.0;
             const auto compileStart = std::chrono::steady_clock::now();
             auto lastUiUpdate = compileStart - std::chrono::milliseconds(200);
             for (size_t i = 0U; i < pendingTotal; ++i) {
                 if (c->Cancel.load(std::memory_order_acquire)) break;
                 const StaticPrecompileShaderJob* job = (*c->Pending)[i];
+                const auto stageStart = std::chrono::steady_clock::now();
                 std::vector<uint8_t> dksh;
                 if (Fast::Deko3d::CompileGlslStageToDksh(job->Stage, job->Glsl, dksh)) {
                     const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(dksh);
@@ -1781,11 +1824,19 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                 } else {
                     c->CompiledFailed.fetch_add(1U, std::memory_order_relaxed);
                 }
+                const auto now = std::chrono::steady_clock::now();
+                const double stageSec = std::chrono::duration<double>(now - stageStart).count();
+                if (job->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+                    ++doneVert;
+                    vertElapsedSec += stageSec;
+                } else {
+                    ++doneFrag;
+                    fragElapsedSec += stageSec;
+                }
                 if (batch.size() >= 64U) {
                     (void)AppendPartialPrecompileLog(*c->PartPath, batch);
                     batch.clear();
                 }
-                const auto now = std::chrono::steady_clock::now();
                 const bool isLast = (i + 1U == pendingTotal);
                 if (isLast || (now - lastUiUpdate) >= std::chrono::milliseconds(100)) {
                     lastUiUpdate = now;
@@ -1796,9 +1847,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                     char detail[112];
                     const double elapsed = std::chrono::duration<double>(now - compileStart).count();
                     const size_t remaining = pendingTotal - (i + 1U);
-                    if (i + 1U >= 24U && remaining > 0U && elapsed >= 0.5) {
-                        const double remSec =
-                            (elapsed / static_cast<double>(i + 1U)) * static_cast<double>(remaining);
+                    if (i + 1U >= 12U && remaining > 0U && elapsed >= 0.5) {
+                        const double remSec = EstimatePrecompileRemainingSeconds(
+                            doneVert, pendingVert - doneVert, vertElapsedSec,
+                            doneFrag, pendingFrag - doneFrag, fragElapsedSec);
                         const unsigned eta = static_cast<unsigned>(std::max(1.0, std::ceil(remSec)));
                         std::snprintf(detail, sizeof(detail),
                                       "First-time setup: %u%% (%zu / %zu) - ~%us left",

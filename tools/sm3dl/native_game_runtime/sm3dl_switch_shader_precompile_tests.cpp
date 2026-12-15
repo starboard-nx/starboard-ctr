@@ -202,6 +202,22 @@ void RunSyntheticTests() {
         Require(bchStats.UniqueFragmentJobs >= 1U, "expected fragment shader job from BCH");
     }
 
+    // 5. Stage-weighted ETA avoids 4x inflation during the opening vertex batch.
+    {
+        const double etaDuringVert = Sm3dlNativeGame::EstimatePrecompileRemainingSeconds(
+            24U, 27U, 13.2, 0U, 1566U, 0.0);
+        // 27 * 0.55 + 1566 * (0.55 / 4.0) = 14.85 + 215.325 = 230.175s (vs ~876s unweighted).
+        Require(etaDuringVert > 220.0 && etaDuringVert < 240.0,
+                "vertex-only ETA must scale fragment remainder rather than using raw vertex rate");
+        const double etaWithBoth = Sm3dlNativeGame::EstimatePrecompileRemainingSeconds(
+            51U, 0U, 28.05, 100U, 1466U, 13.0);
+        // 1466 * 0.13 = 190.58s
+        Require(etaWithBoth > 188.0 && etaWithBoth < 193.0,
+                "measured fragment rate must drive fragment remainder directly");
+        Require(Sm3dlNativeGame::EstimatePrecompileRemainingSeconds(51U, 0U, 28.0, 1566U, 0U, 200.0) == 0.0,
+                "zero remaining work must report 0s ETA");
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
 }
 
