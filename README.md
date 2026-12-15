@@ -14,9 +14,9 @@ Shared Nintendo 3DS runtime for native Nintendo Switch ports in [Starboard](http
 | --- | --- |
 | **CPU &amp; Memory** | Guest memory mapping, floating-point helpers, and native code bridge |
 | **3DS Services** | Kernel, threads, filesystem, savedata, HID/motion, GSP, and Y2R |
-| **Graphics** | PICA200 renderer for [`deko3d`](https://github.com/devkitPro/deko3d), shader cache, 60 fps interpolation, and single-screen layout |
+| **Graphics** | PICA200 renderer for [`deko3d`](https://github.com/devkitPro/deko3d), host shader precompiler, 2D UI upscaling, 60 fps interpolation, and single-screen layout |
 | **Audio** | 48 kHz DSP audio mixing and Switch output |
-| **Switch Frontend** | Title module loader, in-game settings menu, and self-updater |
+| **Switch Frontend** | Title module loader, official `FastLoad` startup, in-game settings menu, and self-updater |
 
 ## Using in a Port
 

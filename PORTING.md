@@ -9,8 +9,8 @@ Bring a new Nintendo 3DS title to native Nintendo Switch in **4 steps** with zer
 | Layer | Repository | Responsibility |
 | --- | --- | --- |
 | **Game Repo** | `starboard-nx/<game>-switch` | `kit/starboard-game.json`, `src/<game>_title_hooks.h`, 25-line `CMakeLists.txt`, icon |
-| **3DS Runtime** | [`starboard-nx/starboard-ctr`](https://github.com/starboard-nx/starboard-ctr) | CTR HLE (`APT`, `FS`, `GSP`, `DSP`, `HID`, `CFG`, `NDM`, `Y2R`), PICA200→[`deko3d`](https://github.com/devkitPro/deko3d), [`uam`](https://github.com/devkitPro/uam), plugin loader, OTA updater |
-| **AOT Compiler** | [`starboard-nx/starboard-recomp`](https://github.com/starboard-nx/starboard-recomp) | `std`-only Rust ARM32→AArch64 static compiler, `ET_DYN` `.so` linker, zero-dep `<game>-switch-setup` CLI |
+| **3DS Runtime** | [`starboard-nx/starboard-ctr`](https://github.com/starboard-nx/starboard-ctr) | CTR HLE (`APT`, `FS`, `GSP`, `DSP`, `HID`, `CFG`, `NDM`, `Y2R`), PICA200 to [`deko3d`](https://github.com/devkitPro/deko3d), [`uam`](https://github.com/devkitPro/uam) host/console shader compiler, 2D UI upscaling, `FastLoad` startup, plugin loader, OTA updater |
+| **AOT Compiler** | [`starboard-nx/starboard-recomp`](https://github.com/starboard-nx/starboard-recomp) | `std`-only Rust ARM32 to AArch64 static compiler, `ET_DYN` `.so` linker, zero-dep `<game>-switch-setup` CLI with multi-core shader pack orchestration |
 
 ---
 
@@ -42,13 +42,13 @@ Required files:
 ```json
 {
   "schema_version": 1,
-  "slug": "albw",
-  "display_name": "A Link Between Worlds",
-  "sd_dir": "switch/albw",
-  "nro_name": "albw.nro",
-  "plugin_name": "albw_title_aot.so",
-  "process_manifest_name": "albw_native_process_manifest.json",
-  "updater_manifest_url": "https://github.com/starboard-nx/albw-switch/releases/latest/download/albw-switch-release.json",
+  "slug": "mygame",
+  "display_name": "My 3DS Game",
+  "sd_dir": "switch/mygame",
+  "nro_name": "mygame.nro",
+  "plugin_name": "mygame_title_aot.so",
+  "process_manifest_name": "mygame_native_process_manifest.json",
+  "updater_manifest_url": "https://github.com/starboard-nx/mygame-switch/releases/latest/download/mygame-switch-release.json",
   "supported_versions": [
     {
       "name": "Region / Version",
@@ -75,10 +75,10 @@ Required files:
 
 ## Step 3: Wire `TitleHooks` & `CMakeLists.txt`
 
-Start Day 1 with `SingleScreen = false` (`BottomScreenPictureInPicture = true`) and `EnableRightEyeSkip = false` so the title boots immediately with the full lower screen visible. Set every `Identity` field: any field left out keeps the Super Mario 3D Land value.
+Start Day 1 with `SingleScreen = false` (`BottomScreenPictureInPicture = true`) and `EnableRightEyeSkip = false` so the title boots immediately with the full lower screen visible. Set every `Identity` field: any field left out keeps the default value.
 
 ```cpp
-// src/albw_title_hooks.h
+// src/mygame_title_hooks.h
 #pragma once
 #include "ctr_title_profile.h"
 #include "starboard_title_hooks.h"
@@ -86,7 +86,7 @@ Start Day 1 with `SingleScreen = false` (`BottomScreenPictureInPicture = true`) 
 namespace StarboardTitle {
 inline Sm3dlNativeGame::CtrTitleProfile SelectProfile(std::optional<uint64_t> titleId) {
     auto p = Sm3dlNativeGame::GenericTitleProfile(titleId);
-    p.Name = "albw";
+    p.Name = "mygame";
     p.SingleScreen = false;                 // Start in PiP; add HUD rules once playable
     p.BottomScreenPictureInPicture = true;
     p.ReserveItemShortcut = {};
@@ -99,27 +99,27 @@ inline Sm3dlNativeGame::CtrTitleProfile SelectProfile(std::optional<uint64_t> ti
 
 inline void RegisterTitleHooks() noexcept {
     StarboardCtr::TitleHooks h{};
-    h.Identity.Slug = "albw";
-    h.Identity.DisplayName = "A Link Between Worlds";
-    h.Identity.AppId = "albw_native_game";
-    h.Identity.ConfigFilename = "albw_native_game.json";
-    h.Identity.ControlsConfigFilename = "albw_controls.json";
-    h.Identity.UiProfile = "albw";
-    h.Identity.SwitchRootDir = "sdmc:/switch/albw";
-    h.Identity.NroFilename = "albw.nro";        // the updater only installs a release NRO of this name
-    h.Identity.PluginFilename = "albw_title_aot.so";
-    h.Identity.WindowsPluginFilename = "albw_title_aot.dll";
-    h.Identity.ProcessManifestFilename = "albw_native_process_manifest.json";
+    h.Identity.Slug = "mygame";
+    h.Identity.DisplayName = "My 3DS Game";
+    h.Identity.AppId = "mygame_native_game";
+    h.Identity.ConfigFilename = "mygame_native_game.json";
+    h.Identity.ControlsConfigFilename = "mygame_controls.json";
+    h.Identity.UiProfile = "mygame";
+    h.Identity.SwitchRootDir = "sdmc:/switch/mygame";
+    h.Identity.NroFilename = "mygame.nro";      // the updater only installs a release NRO of this name
+    h.Identity.PluginFilename = "mygame_title_aot.so";
+    h.Identity.WindowsPluginFilename = "mygame_title_aot.dll";
+    h.Identity.ProcessManifestFilename = "mygame_native_process_manifest.json";
     h.Identity.DefaultUpdaterManifestUrl =
-        "https://github.com/starboard-nx/albw-switch/releases/latest/download/albw-switch-release.json";
-    h.Identity.PcSetupToolName = "albw-switch-setup";
+        "https://github.com/starboard-nx/mygame-switch/releases/latest/download/mygame-switch-release.json";
+    h.Identity.PcSetupToolName = "mygame-switch-setup";
     // Settings menu fonts from the game's RomFS; empty = the built-in font.
     h.Identity.GameFontArchive = "";
     h.Identity.TitleFontName = "";
     h.Identity.TextFontName = "";
     h.Identity.SmallFontName = "";
     h.SelectProfile = &SelectProfile;
-    h.InstallGraphicsDefaults = +[] {};       // without it the SM3DL grass rules are installed
+    h.InstallGraphicsDefaults = +[] {};       // without it the default title grass rules are installed
     h.EnableRightEyeSkip = false;
     h.UseNw4cViewMatrixUniforms = false;      // true only once the camera rows (c86-c92) are confirmed
     StarboardCtr::SetTitleHooks(h);
@@ -127,21 +127,21 @@ inline void RegisterTitleHooks() noexcept {
 } // namespace StarboardTitle
 ```
 
-In `CMakeLists.txt`, pin the title before `add_subdirectory`: the runtime compiles the SD root, the Homebrew Menu name and the update URL from these (without them they stay `sm3dl`, and the log says `STARBOARD_TITLE_IDENTITY mismatch`):
+In `CMakeLists.txt`, pin the title before `add_subdirectory`: the runtime compiles the SD root, the Homebrew Menu name, and the update URL from these (without them the log reports `STARBOARD_TITLE_IDENTITY mismatch`):
 
 ```cmake
-set(STARBOARD_TITLE_NAME "A Link Between Worlds" CACHE STRING "" FORCE)
-set(STARBOARD_TITLE_SLUG "albw" CACHE STRING "" FORCE)
-set(STARBOARD_SWITCH_ROOT_DIR "sdmc:/switch/albw" CACHE STRING "" FORCE)
+set(STARBOARD_TITLE_NAME "My 3DS Game" CACHE STRING "" FORCE)
+set(STARBOARD_TITLE_SLUG "mygame" CACHE STRING "" FORCE)
+set(STARBOARD_SWITCH_ROOT_DIR "sdmc:/switch/mygame" CACHE STRING "" FORCE)
 set(STARBOARD_SWITCH_NRO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/res/switch/icon.jpg" CACHE FILEPATH "" FORCE)
 set(STARBOARD_SWITCH_UPDATE_MANIFEST_URL
-    "https://github.com/starboard-nx/albw-switch/releases/latest/download/albw-switch-release.json"
+    "https://github.com/starboard-nx/mygame-switch/releases/latest/download/mygame-switch-release.json"
     CACHE STRING "" FORCE)
 
 add_subdirectory(deps/starboard-ctr "${CMAKE_BINARY_DIR}/starboard-ctr")
 starboard_ctr_add_title_sources(
     INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    HOOKS_HEADER "albw_title_hooks.h"
+    HOOKS_HEADER "mygame_title_hooks.h"
     HOOKS_REGISTER "StarboardTitle::RegisterTitleHooks"
 )
 ```
@@ -159,8 +159,16 @@ ninja -C build-switch sm3dl_native_game_nro
 STARBOARD_GAME_CONFIG=$PWD/kit/starboard-game.json \
   cargo build --release --manifest-path deps/starboard-recomp/Cargo.toml --bin sm3dl-switch-setup
 
-# 3. Generate SD card tree from a decrypted user dump
-./deps/starboard-recomp/target/release/sm3dl-switch-setup /path/to/game.cci --nro ./albw.nro --out ./sd
+# 3. Optional: build companion host shader precompiler (tools/starboard-shader-pack)
+#    Placed beside the setup CLI, it precompiles Switch shaders across all host cores in seconds.
+bash deps/starboard-ctr/tools/sm3dl/uam/fetch-uam.sh /tmp/uam-src
+bash deps/starboard-ctr/tools/sm3dl/uam/build-uam-host.sh /tmp/uam-src /tmp/uam-build /tmp/uam-out
+cmake -S deps/starboard-ctr/tools/sm3dl/shader_pack_cli -B /tmp/shader-pack -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DSM3DL_HOST_UAM_DIR=/tmp/uam-out
+cmake --build /tmp/shader-pack
+
+# 4. Generate SD card tree from a decrypted user dump
+./deps/starboard-recomp/target/release/sm3dl-switch-setup /path/to/game.cci --nro ./mygame.nro --out ./sd
 ```
 
 | Bring-Up Milestone | What to Check |
@@ -173,12 +181,13 @@ STARBOARD_GAME_CONFIG=$PWD/kit/starboard-game.json \
 
 ---
 
-## Known Readiness Notes (Next Titles, e.g. ALBW)
+## Platform Readiness Notes
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| **ARM32 + VFPv2 AOT** | Ready | Full whole-function translator, `ABI 2/3` plugin loader, `0` residual A32 on SM3DL |
-| **Thumb (ARMv6K Thumb-1)** | Ready (interpreted) | The translator decodes ARM32 only; Thumb code runs in the runtime's Thumb interpreter (`ctr_thumb_interpreter.cpp`): an odd guest PC enters it, and it returns to translated code at the next switch to ARM state (or for an SVC, a fault or the end of its instruction budget). Discovery follows Thumb `BL`/`BLX` pairs and Thumb literal-pool pointers to find the ARM functions only Thumb code calls. `starboard-ctr-discover` prints a `Thumb interworking:` line (`BLX <imm>` call sites and data pointers to Thumb functions): a large count means much interpreted code (A Link Between Worlds: 144 small routines, about 1,500 instructions) |
-| **CTR Services** | Core ready | `APT:U/A/S`, `fs:USER`, `gsp::Gpu`, `dsp::DSP`, `cfg:u`, `hid:USER`, `ndm:u`, `y2r:u` implemented; unknown services (`cecd:u`, `ptm:u`, `boss:U`, `frd:u`, `ac:u`) auto-stub with full IPC logging |
-| **Library Applets** | Core ready | The Mii selector (`0x402`/`0x202`) and the software keyboard (`0x401`/`0x201`) run in HLE and close at once, as [Azahar](https://github.com/azahar-emu/azahar)'s default frontend does: the keyboard returns the console username (`Player`, also the `cfg:u` username block) with the right-most button. Other applets answer `NotSupported` |
-| **60 fps Native Games** | Ready | Titles running natively at 60 Hz (like ALBW) can disable frame interpolation (`config/fps60` = `0`) and run 1:1 native 60 fps |
+| **ARM32 + VFPv2 AOT** | Ready | Full whole-function translator, `ABI 2/3` plugin loader, `0` residual A32 on shipped titles |
+| **Thumb (ARMv6K Thumb-1)** | Ready (interpreted) | The translator decodes ARM32 only; Thumb code runs in the runtime's Thumb interpreter (`ctr_thumb_interpreter.cpp`): an odd guest PC enters it, and it returns to translated code at the next switch to ARM state (or for an SVC, a fault, or the end of its instruction budget). Discovery follows Thumb `BL`/`BLX` pairs and Thumb literal-pool pointers to find ARM functions called only from Thumb code. `starboard-ctr-discover` prints a `Thumb interworking:` summary |
+| **PC Shader Precompilation** | Ready | `tools/sm3dl/shader_pack_cli` builds a self-contained `starboard-shader-pack` binary for Windows, macOS, and Linux sharing the exact UAM identity as the Switch NRO, cutting first-launch shader compilation from minutes on console to a few seconds on PC |
+| **CTR Services** | Core ready | `APT:U/A/S`, `fs:USER`, `gsp::Gpu`, `dsp::DSP`, `cfg:u`, `hid:USER`, `ndm:u`, `y2r:u`, `ir:rst` implemented; unknown services (`cecd:u`, `ptm:u`, `boss:U`, `frd:u`, `ac:u`) auto-stub with full IPC logging |
+| **Library Applets** | Core ready | The Mii selector (`0x402`/`0x202`) and software keyboard (`0x401`/`0x201`) run in HLE and close cleanly, matching [Azahar](https://github.com/azahar-emu/azahar)'s default frontend (`cfg:u` username block). Other applets return `NotSupported` |
+| **60 fps Native Games** | Ready | Titles running natively at 60 Hz can disable frame interpolation (`config/fps60` = `0`) and run 1:1 native 60 fps |
