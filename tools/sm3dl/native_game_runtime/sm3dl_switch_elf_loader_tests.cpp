@@ -346,6 +346,56 @@ int main(int argc, char** argv) {
             Require(MaterializeAArch64ElfFromStream(stream, tlsElf.size(), streamLayout, streamImg, &error),
                     "stream materialize: " + error);
             Require(spanImg == streamImg, "stream materialized image must match span byte-for-byte");
+            // Verify every inter-segment gap, BSS byte, and trailing page pad is zeroed cleanly.
+            for (size_t off = 0x0E00U; off < 0x1000U; ++off) {
+                Require(streamImg[off] == 0U && spanImg[off] == 0U, "inter-segment gap must be zero");
+            }
+            for (size_t off = 0x1400U; off < 0x2000U; ++off) {
+                Require(streamImg[off] == 0U && spanImg[off] == 0U, "BSS and trailing page pad must be zero");
+            }
+
+            // Bulk header parsing must avoid per-entry seeks/reads over storage.
+            struct CountingBuf final : public std::streambuf {
+                const std::vector<uint8_t>& Data;
+                size_t Pos = 0U;
+                size_t SeekCount = 0U;
+                size_t ReadCount = 0U;
+                explicit CountingBuf(const std::vector<uint8_t>& d) : Data(d) {}
+                pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode) override {
+                    ++SeekCount;
+                    off_type base = dir == std::ios_base::beg ? 0
+                                    : dir == std::ios_base::cur ? static_cast<off_type>(Pos)
+                                                                : static_cast<off_type>(Data.size());
+                    const off_type next = base + off;
+                    if (next < 0 || static_cast<size_t>(next) > Data.size()) {
+                        return pos_type(off_type(-1));
+                    }
+                    Pos = static_cast<size_t>(next);
+                    return pos_type(next);
+                }
+                pos_type seekpos(pos_type sp, std::ios_base::openmode m) override {
+                    return seekoff(off_type(sp), std::ios_base::beg, m);
+                }
+                std::streamsize xsgetn(char* s, std::streamsize n) override {
+                    ++ReadCount;
+                    const size_t avail = Data.size() - Pos;
+                    const size_t take = std::min(avail, static_cast<size_t>(n));
+                    if (take != 0U) {
+                        std::memcpy(s, Data.data() + Pos, take);
+                        Pos += take;
+                    }
+                    return static_cast<std::streamsize>(take);
+                }
+            };
+            CountingBuf countBuf(tlsElf);
+            std::istream countStream(&countBuf);
+            SwitchElfLayout countedLayout{};
+            Require(ParseAArch64SharedElfStream(countStream, tlsElf.size(), countedLayout, &error),
+                    "counted bulk stream parse: " + error);
+            Require(countBuf.ReadCount <= 6U && countBuf.SeekCount <= 6U,
+                    "bulk table parsing should use <= 6 stream reads/seeks (got reads=" +
+                        std::to_string(countBuf.ReadCount) + " seeks=" +
+                        std::to_string(countBuf.SeekCount) + ")");
 
             // Truncated stream (actual stream shorter than declared fileSize) fails cleanly.
             std::vector<uint8_t> shortBytes(tlsElf.begin(), tlsElf.begin() + 0x1100);

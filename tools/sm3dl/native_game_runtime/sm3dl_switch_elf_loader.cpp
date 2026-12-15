@@ -398,6 +398,15 @@ bool ParseAArch64SharedElfImpl(uint64_t fileSize,
         return SetError(error, "ELF program header table exceeds file size");
     }
 
+    constexpr uint64_t kMaxBulkTableBytes = 256ULL * 1024ULL;
+    std::vector<uint8_t> phBuf;
+    if (phTableSize <= kMaxBulkTableBytes) {
+        phBuf.resize(static_cast<size_t>(phTableSize));
+        if (!readAt(ehdr.e_phoff, phBuf.data(), phBuf.size())) {
+            return SetError(error, "failed to read ELF program header table");
+        }
+    }
+
     bool hasDynamic = false;
     uint64_t dynOffset = 0U;
     uint64_t dynFileSize = 0U;
@@ -405,7 +414,10 @@ bool ParseAArch64SharedElfImpl(uint64_t fileSize,
 
     for (uint16_t i = 0U; i < ehdr.e_phnum; ++i) {
         Elf64Phdr phdr{};
-        if (!readStruct(ehdr.e_phoff + static_cast<uint64_t>(i) * ehdr.e_phentsize, phdr)) {
+        const uint64_t relOff = static_cast<uint64_t>(i) * ehdr.e_phentsize;
+        if (!phBuf.empty()) {
+            std::memcpy(&phdr, phBuf.data() + relOff, sizeof(phdr));
+        } else if (!readStruct(ehdr.e_phoff + relOff, phdr)) {
             return SetError(error, "failed to read ELF program header");
         }
         if (phdr.p_type == kPtDynamic) {
@@ -512,10 +524,20 @@ bool ParseAArch64SharedElfImpl(uint64_t fileSize,
         if (!CheckSpanInRange(dynOffset, dynFileSize, fileSize) || (dynFileSize % sizeof(Elf64Dyn)) != 0U) {
             return SetError(error, "ELF PT_DYNAMIC segment is invalid");
         }
+        std::vector<uint8_t> dynBuf;
+        if (dynFileSize > 0U && dynFileSize <= kMaxBulkTableBytes) {
+            dynBuf.resize(static_cast<size_t>(dynFileSize));
+            if (!readAt(dynOffset, dynBuf.data(), dynBuf.size())) {
+                return SetError(error, "failed to read ELF PT_DYNAMIC table");
+            }
+        }
         const uint64_t dynCount = dynFileSize / sizeof(Elf64Dyn);
         for (uint64_t i = 0U; i < dynCount; ++i) {
             Elf64Dyn dyn{};
-            if (!readStruct(dynOffset + i * sizeof(Elf64Dyn), dyn)) {
+            const uint64_t relOff = i * sizeof(Elf64Dyn);
+            if (!dynBuf.empty()) {
+                std::memcpy(&dyn, dynBuf.data() + relOff, sizeof(dyn));
+            } else if (!readStruct(dynOffset + relOff, dyn)) {
                 return SetError(error, "failed to read ELF PT_DYNAMIC entry");
             }
             if (dyn.d_tag == static_cast<int64_t>(kDtNull)) {
@@ -545,11 +567,26 @@ bool ParseAArch64SharedElfImpl(uint64_t fileSize,
     if (ehdr.e_shoff != 0U && ehdr.e_shnum != 0U && ehdr.e_shentsize >= sizeof(Elf64Shdr)) {
         const uint64_t shTableSize = static_cast<uint64_t>(ehdr.e_shnum) * ehdr.e_shentsize;
         if (CheckSpanInRange(ehdr.e_shoff, shTableSize, fileSize)) {
+            std::vector<uint8_t> shBuf;
+            if (shTableSize <= kMaxBulkTableBytes) {
+                shBuf.resize(static_cast<size_t>(shTableSize));
+                if (!readAt(ehdr.e_shoff, shBuf.data(), shBuf.size())) {
+                    shBuf.clear();
+                }
+            }
+            auto readShdr = [&](uint16_t idx, Elf64Shdr& dst) -> bool {
+                const uint64_t relOff = static_cast<uint64_t>(idx) * ehdr.e_shentsize;
+                if (!shBuf.empty()) {
+                    std::memcpy(&dst, shBuf.data() + relOff, sizeof(dst));
+                    return true;
+                }
+                return readStruct(ehdr.e_shoff + relOff, dst);
+            };
             constexpr uint64_t kMaxShStrTabBytes = 4ULL * 1024ULL * 1024ULL;
             std::vector<uint8_t> shStrBuf;
             if (ehdr.e_shstrndx < ehdr.e_shnum) {
                 Elf64Shdr shstr{};
-                if (readStruct(ehdr.e_shoff + static_cast<uint64_t>(ehdr.e_shstrndx) * ehdr.e_shentsize, shstr) &&
+                if (readShdr(ehdr.e_shstrndx, shstr) &&
                     shstr.sh_size > 0U && shstr.sh_size <= kMaxShStrTabBytes &&
                     CheckSpanInRange(shstr.sh_offset, shstr.sh_size, fileSize)) {
                     shStrBuf.resize(static_cast<size_t>(shstr.sh_size));
@@ -561,7 +598,7 @@ bool ParseAArch64SharedElfImpl(uint64_t fileSize,
             const std::span<const uint8_t> shStrTab(shStrBuf);
             for (uint16_t i = 0U; i < ehdr.e_shnum; ++i) {
                 Elf64Shdr shdr{};
-                if (!readStruct(ehdr.e_shoff + static_cast<uint64_t>(i) * ehdr.e_shentsize, shdr)) {
+                if (!readShdr(i, shdr)) {
                     break;
                 }
                 if (shdr.sh_type == kShtDynSym && shdr.sh_entsize >= sizeof(Elf64Sym)) {
@@ -624,6 +661,43 @@ bool ParseAArch64SharedElfStream(std::istream& stream,
         out, error);
 }
 
+// Zeroes all bytes in [0, layout.TotalMemorySize) that will NOT be overwritten
+// by segment FileSize copies/reads, avoiding a redundant full-image memset of
+// multi-dozen-MiB executable segments before streaming them from storage.
+void ZeroMaterializeGaps(std::span<uint8_t> destImage, const SwitchElfLayout& layout) noexcept {
+    bool sortedDisjoint = true;
+    uint64_t prevEnd = 0U;
+    for (const SwitchElfSegment& seg : layout.Segments) {
+        if (seg.FileSize > seg.MemorySize || seg.VirtualAddress < prevEnd ||
+            seg.VirtualAddress + seg.MemorySize > layout.TotalMemorySize) {
+            sortedDisjoint = false;
+            break;
+        }
+        prevEnd = seg.VirtualAddress + seg.MemorySize;
+    }
+    if (!sortedDisjoint) {
+        std::memset(destImage.data(), 0, static_cast<size_t>(layout.TotalMemorySize));
+        return;
+    }
+    uint64_t cursor = 0U;
+    for (const SwitchElfSegment& seg : layout.Segments) {
+        if (seg.VirtualAddress > cursor) {
+            std::memset(destImage.data() + cursor, 0,
+                        static_cast<size_t>(seg.VirtualAddress - cursor));
+        }
+        const uint64_t fileEnd = seg.VirtualAddress + seg.FileSize;
+        const uint64_t memEnd = seg.VirtualAddress + seg.MemorySize;
+        if (memEnd > fileEnd) {
+            std::memset(destImage.data() + fileEnd, 0, static_cast<size_t>(memEnd - fileEnd));
+        }
+        cursor = memEnd;
+    }
+    if (layout.TotalMemorySize > cursor) {
+        std::memset(destImage.data() + cursor, 0,
+                    static_cast<size_t>(layout.TotalMemorySize - cursor));
+    }
+}
+
 bool MaterializeAArch64ElfImage(std::span<const uint8_t> fileImage,
                                 const SwitchElfLayout& layout,
                                 std::span<uint8_t> destImage,
@@ -631,12 +705,15 @@ bool MaterializeAArch64ElfImage(std::span<const uint8_t> fileImage,
     if (layout.TotalMemorySize == 0U || destImage.size() < layout.TotalMemorySize) {
         return SetError(error, "destination buffer is smaller than ELF image size");
     }
-    std::memset(destImage.data(), 0, static_cast<size_t>(layout.TotalMemorySize));
     for (const SwitchElfSegment& seg : layout.Segments) {
-        if (!CheckSpanInRange(seg.FileOffset, seg.FileSize, fileImage.size()) ||
+        if (seg.FileSize > seg.MemorySize ||
+            !CheckSpanInRange(seg.FileOffset, seg.FileSize, fileImage.size()) ||
             !CheckSpanInRange(seg.VirtualAddress, seg.MemorySize, layout.TotalMemorySize)) {
             return SetError(error, "ELF segment bounds check failed during materialization");
         }
+    }
+    ZeroMaterializeGaps(destImage, layout);
+    for (const SwitchElfSegment& seg : layout.Segments) {
         if (seg.FileSize != 0U) {
             std::memcpy(destImage.data() + seg.VirtualAddress,
                         fileImage.data() + seg.FileOffset,
@@ -657,12 +734,15 @@ bool MaterializeAArch64ElfFromStream(std::istream& stream,
     if (fileSize > kMaxModuleBytes) {
         return SetError(error, "ELF stream exceeds maximum module size");
     }
-    std::memset(destImage.data(), 0, static_cast<size_t>(layout.TotalMemorySize));
     for (const SwitchElfSegment& seg : layout.Segments) {
-        if (!CheckSpanInRange(seg.FileOffset, seg.FileSize, fileSize) ||
+        if (seg.FileSize > seg.MemorySize ||
+            !CheckSpanInRange(seg.FileOffset, seg.FileSize, fileSize) ||
             !CheckSpanInRange(seg.VirtualAddress, seg.MemorySize, layout.TotalMemorySize)) {
             return SetError(error, "ELF segment bounds check failed during materialization");
         }
+    }
+    ZeroMaterializeGaps(destImage, layout);
+    for (const SwitchElfSegment& seg : layout.Segments) {
         if (seg.FileSize != 0U) {
             if (!StreamReadExactAt(stream, fileSize, seg.FileOffset,
                                    destImage.data() + seg.VirtualAddress,
@@ -1044,7 +1124,7 @@ bool SwitchElfModule::LoadFromFile(const char* path,
     if (path == nullptr || path[0] == '\0') {
         return SetError(error, "empty module path");
     }
-    std::vector<char> readBuf(64U * 1024U);
+    std::vector<char> readBuf(512U * 1024U);
     std::ifstream file;
     file.rdbuf()->pubsetbuf(readBuf.data(), static_cast<std::streamsize>(readBuf.size()));
     file.open(path, std::ios::binary | std::ios::ate);
