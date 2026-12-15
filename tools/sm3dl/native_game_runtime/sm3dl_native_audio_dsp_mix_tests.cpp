@@ -597,7 +597,8 @@ int main(int argc, char** argv) {
     // for GCC with the reference flags: devkitA64 and the x86-64 build of
     // run_audio_dsp_mix_tests_host.sh. Other compilers, and the CMake host builds (Debug -O1,
     // Release -O2), only print their digests.
-#if defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__)
+#if defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__) && \
+    (defined(__SWITCH__) || defined(SM3DL_QEMU_AARCH64_TEST))
     const int column = 1;
 #elif defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && \
     defined(SM3DL_DSP_MIX_HOST_REFERENCE)
