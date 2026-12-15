@@ -937,6 +937,23 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
         mSvcEvents.push_back(std::move(event));
         return {NativeA32HostAction::Resume};
     }
+    if (event.Detail == kGspSetAxiConfigQoSModeRequest ||
+        event.Detail == kGspSetLedForceOffRequest) {
+        uint32_t value = 0;
+        const bool qos = event.Detail == kGspSetAxiConfigQoSModeRequest;
+        if (memory.Read32(commandBuffer + 4U, &value) &&
+            memory.Write32(commandBuffer,
+                           qos ? kGspSetAxiConfigQoSModeResponse
+                               : kGspSetLedForceOffResponse) &&
+            memory.Write32(commandBuffer + 4U, kResultSuccess)) {
+            state.r[0] = kResultSuccess;
+            event.Name += qos ? ":SetAxiConfigQoSMode" : ":SetLedForceOff";
+            event.Detail = value;
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+    }
     if (event.Detail == kGspRegisterInterruptRelayQueueRequest &&
         session != nullptr) {
         uint32_t flags = 0;

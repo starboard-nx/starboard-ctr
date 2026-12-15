@@ -1670,6 +1670,12 @@ void TestGspLibraryAppletCommands() {
     Require(call(gsp, {0x001A0000U}) == NativeA32HostAction::Resume && word(0) == 0x001A0040U &&
                 word(1) == 0U,
             "RestoreVramSysArea failed");
+    Require(call(gsp, {0x00100040U, 0x203U}) == NativeA32HostAction::Resume &&
+                word(0) == 0x00100040U && word(1) == 0U,
+            "SetAxiConfigQoSMode failed");
+    Require(call(gsp, {0x001C0040U, 1U}) == NativeA32HostAction::Resume &&
+                word(0) == 0x001C0040U && word(1) == 0U,
+            "SetLedForceOff failed");
     Require(acquire(gsp), "AcquireRight after the applet failed");
 }
 
@@ -3524,6 +3530,15 @@ void TestFrdUser() {
     Require(call({0x00110080U, 0U, 4U}) == NativeA32HostAction::Resume && word(0) == 0x00110082U &&
                 word(1) == 0U && word(2) == 0U && word(3) == ((0x40U << 14U) | 2U),
             "GetFriendKeyList is not an empty list");
+    Require(call({0x001D0002U, (0x100U << 14U) | 8U, receive}) == NativeA32HostAction::Resume &&
+                word(0) == 0x001D0040U && word(1) == 0U,
+            "UpdateGameModeDescription failed");
+    Require(call({0x00200002U, 0U, 0U}) == NativeA32HostAction::Resume &&
+                word(0) == 0x00200040U && word(1) == 0U,
+            "AttachToEventNotification failed");
+    Require(call({0x00210040U, 0xFFU}) == NativeA32HostAction::Resume &&
+                word(0) == 0x00210040U && word(1) == 0U,
+            "SetNotificationMask failed");
     Require(call({0x00320042U, 0x70000C8U, 0x20U, 0U}) == NativeA32HostAction::Resume &&
                 word(0) == 0x00320040U && word(1) == 0U,
             "SetClientSdkVersion failed");

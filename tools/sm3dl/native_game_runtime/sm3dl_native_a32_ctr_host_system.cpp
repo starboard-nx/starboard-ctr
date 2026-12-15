@@ -170,6 +170,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFrdRequest(
         staticSize = count * kFrdFriendKeySize;
         break;
     }
+    case kFrdUpdateGameModeDescriptionRequest: name = "UpdateGameModeDescription"; break;
+    case kFrdAttachToEventNotificationRequest: name = "AttachToEventNotification"; break;
+    case kFrdSetNotificationMaskRequest: name = "SetNotificationMask"; break;
     case kFrdGetLastResponseResultRequest: name = "GetLastResponseResult"; break;
     case kFrdSetClientSdkVersionRequest: name = "SetClientSdkVersion"; break;
     default: break;
