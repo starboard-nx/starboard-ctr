@@ -365,6 +365,26 @@ struct MotionObservation {
     bool connected,
     std::uint64_t timestampMicroseconds = 0U) noexcept;
 
+// Raw Horizon 200 Hz six-axis FIFO entry (returned newest-first by
+// hidGetSixAxisSensorStates).
+struct SwitchSixAxisRawSample {
+    std::uint64_t SamplingNumber = 0U;
+    std::uint64_t DeltaTimeNanoseconds = 0U;
+    std::array<float, 3> AccelerationG{};
+    std::array<float, 3> AngularVelocityTurnsPerSec{};
+    bool Connected = false;
+};
+
+// Aggregates all new connected 200 Hz Switch six-axis samples strictly newer
+// than lastSamplingNumber using delta_time-weighted averaging so 30 Hz guest
+// polls capture the full angular integral instead of aliasing to 1 of ~7 raw
+// samples. Advances lastSamplingNumber only when advanceSamplingNumber is true
+// (i.e. on the host frame that feeds a guest refresh).
+[[nodiscard]] MotionObservation AggregateSwitchSixAxisSamples(
+    std::span<const SwitchSixAxisRawSample> newestFirst,
+    std::uint64_t& lastSamplingNumber,
+    bool advanceSamplingNumber = true) noexcept;
+
 class MotionCalibrationAccumulator {
 public:
     void Reset() noexcept;

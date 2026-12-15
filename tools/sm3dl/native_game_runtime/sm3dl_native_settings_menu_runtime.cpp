@@ -1222,7 +1222,7 @@ void DrawMenu(State& state, float width, float height) {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 constexpr float kUpdateToastDurationSeconds = 7.0F;
 
-void DrawUpdateToast(State& state, float width, float height) {
+void DrawUpdateToast(State& state, float width, float height, float bottomHudLift) {
     if (state.TheMenu.Open()) return;
     std::string text;
     std::optional<std::chrono::steady_clock::time_point> started;
@@ -1261,7 +1261,7 @@ void DrawUpdateToast(State& state, float width, float height) {
     const float gap = std::round(height * 0.010F);
     const float hudFont = std::max(15.0F, std::round(height / 36.0F));
     const float hudPillH = hudFont + std::round(hudFont * 0.28F) * 2.0F;
-    float bottomStack = 0.0F;
+    float bottomStack = bottomHudLift;
     if (state.FpsCounter) bottomStack += hudPillH + gap;
     if (state.GpuTime) bottomStack += hudPillH + gap;
     const ImVec2 pMin(margin, std::round(height - margin - bottomStack - pillH));
@@ -1512,7 +1512,7 @@ bool HoldsGame() {
     return state.Initialised && state.PauseGame && state.TheMenu.Open();
 }
 
-void Draw(uint32_t width, uint32_t height) {
+void Draw(uint32_t width, uint32_t height, float bottomHudLift) {
     State& state = Get();
     if (!state.Initialised) return;
     const float w = static_cast<float>(width);
@@ -1530,7 +1530,7 @@ void Draw(uint32_t width, uint32_t height) {
         ImFont* font = ImGui::GetFont();
         const ImVec2 textSz =
             font != nullptr ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, text) : ImVec2(fontSize * 6.0F, fontSize);
-        const float stackY = state.FpsCounter ? (pillH + gap) : 0.0F;
+        const float stackY = bottomHudLift + (state.FpsCounter ? (pillH + gap) : 0.0F);
         const ImVec2 pMin(margin, std::round(h - margin - stackY - pillH));
         const ImVec2 pMax(pMin.x + textSz.x + padX * 2.0F, pMin.y + pillH);
         const float radius = pillH * 0.35F;
@@ -1546,7 +1546,7 @@ void Draw(uint32_t width, uint32_t height) {
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     else {
-        DrawUpdateToast(state, w, h);
+        DrawUpdateToast(state, w, h, bottomHudLift);
     }
 #endif
 }

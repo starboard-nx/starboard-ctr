@@ -116,6 +116,9 @@ class SwitchUpdaterUiController {
     [[nodiscard]] bool ConsumeAutoRestart();
     void OnReloadUnavailable(std::string_view detail = {});
 
+    void SetLaunchedViaForwarder(bool viaForwarder);
+    [[nodiscard]] bool LaunchedViaForwarder() const;
+
     [[nodiscard]] SwitchUpdaterUiSnapshot Snapshot() const;
 
   private:
@@ -123,6 +126,7 @@ class SwitchUpdaterUiController {
     SwitchInstalledVersion mInstalled;
     std::string mManifestUrl;
     bool mOneTapAutoInstall = true;
+    bool mLaunchedViaForwarder = false;
     SwitchUpdaterUiPhase mPhase = SwitchUpdaterUiPhase::Idle;
     SwitchReleaseManifest mPendingManifest;
     bool mHasPendingManifest = false;
@@ -134,6 +138,11 @@ class SwitchUpdaterUiController {
     uint8_t mProgressPercent = 0U;
     std::string mErrorMessage;
 };
+
+// Returns true on Nintendo Switch when the current process was launched from
+// an installed HOME Menu NRO forwarder (detected via /nextNroPath inside the
+// forwarder's RomFS). Always returns false on non-Switch hosts.
+[[nodiscard]] bool DetectSwitchForwarderLaunch() noexcept;
 
 // Parses a semantic version string such as "0.2.1", "v1.0.0", or "0.2.0-rc1".
 [[nodiscard]] bool ParseSwitchSemver(std::string_view text, SwitchSemver& out) noexcept;

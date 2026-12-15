@@ -14,6 +14,15 @@ class FpsCounter {
 public:
   explicit FpsCounter(double windowSeconds = 0.5) : mWindowSeconds(windowSeconds) {}
 
+  // Clears the running window (e.g. while the startup preparation screen is
+  // visible so cold-boot frames never pollute the live FPS readout).
+  void Reset() noexcept {
+    mLastSeconds = -1.0;
+    mWindowStartSeconds = 0.0;
+    mWorstMs = 0.0;
+    mFrames = 0U;
+  }
+
   // A frame presented at `nowSeconds` (monotonic clock).
   // Returns true when a window closed and the text changed.
   bool Observe(double nowSeconds) {
@@ -21,7 +30,16 @@ public:
       mLastSeconds = mWindowStartSeconds = nowSeconds;
       return false;
     }
-    mWorstMs = std::max(mWorstMs, (nowSeconds - mLastSeconds) * 1000.0);
+    const double dt = nowSeconds - mLastSeconds;
+    // Ignore discontinuous gaps (e.g. cold boot or Switch sleep/wake > 1 s) by
+    // re-anchoring the window instead of displaying a multi-second spike.
+    if (dt <= 0.0 || dt > 1.0) {
+      mLastSeconds = mWindowStartSeconds = nowSeconds;
+      mWorstMs = 0.0;
+      mFrames = 0U;
+      return false;
+    }
+    mWorstMs = std::max(mWorstMs, dt * 1000.0);
     mLastSeconds = nowSeconds;
     ++mFrames;
     const double elapsed = nowSeconds - mWindowStartSeconds;

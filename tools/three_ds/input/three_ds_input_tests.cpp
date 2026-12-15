@@ -298,6 +298,34 @@ int main() try {
                     !zeroed.AccelerometerValid && !zeroed.GyroscopeValid &&
                     !nonFinite.AccelerometerValid && !nonFinite.GyroscopeValid,
                     "Switch six-axis must reject disconnected, zeroed, and non-finite samples");
+
+            // Multi-sample 200 Hz aggregation (newest-first LIFO): averages all new connected
+            // samples weighted by delta_time, and only advances lastSamplingNumber when consumed.
+            const std::array<SwitchSixAxisRawSample, 4> fifo{{
+                {104U, 5'000'000U, {0.0F, 0.0F, -1.0F}, {0.30F, 0.0F, 0.10F}, true},
+                {103U, 5'000'000U, {0.0F, 0.0F, -1.0F}, {0.10F, 0.0F, 0.30F}, true},
+                {102U, 5'000'000U, {0.0F, 0.0F, -1.0F}, {9.00F, 0.0F, 0.00F}, false}, // disconnected
+                {101U, 5'000'000U, {0.0F, 0.0F, -1.0F}, {5.00F, 0.0F, 5.00F}, true},  // already consumed
+            }};
+            std::uint64_t lastSample = 101U;
+            // Non-consuming 60 Hz poll must peek without advancing lastSample.
+            const auto peeked = AggregateSwitchSixAxisSamples(fifo, lastSample, false);
+            Require(lastSample == 101U && peeked.GyroscopeValid &&
+                    std::abs(peeked.GyroscopeDegreesPerSecond[0] + 72.0F) < 0.01F &&
+                    std::abs(peeked.GyroscopeDegreesPerSecond[1] - 72.0F) < 0.01F,
+                    "non-consuming 200 Hz aggregation must average new samples without advancing");
+            // Consuming 30 Hz guest poll integrates all new samples and advances lastSample to 104.
+            const auto consumed = AggregateSwitchSixAxisSamples(fifo, lastSample, true);
+            Require(lastSample == 104U && consumed.GyroscopeValid &&
+                    std::abs(consumed.GyroscopeDegreesPerSecond[0] + 72.0F) < 0.01F &&
+                    std::abs(consumed.GyroscopeDegreesPerSecond[1] - 72.0F) < 0.01F &&
+                    consumed.GyroscopeTimestampMicroseconds == 104ULL * 5000ULL,
+                    "consuming 200 Hz aggregation must average new samples and advance cursor");
+            // Subsequent poll with no new sampling_number falls back cleanly to latest connected.
+            const auto fallback = AggregateSwitchSixAxisSamples(fifo, lastSample, true);
+            Require(lastSample == 104U && fallback.GyroscopeValid &&
+                    std::abs(fallback.GyroscopeDegreesPerSecond[0] + 108.0F) < 0.01F,
+                    "fallback when no new sample arrived must use newest connected sample");
         }
         MappingConfig gyroConfig;
         gyroConfig.CStickSource = MotionSource::ControllerGyroscope;

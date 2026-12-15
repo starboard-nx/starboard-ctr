@@ -1137,29 +1137,43 @@ bool NativeA32WindowSession::RunFrame() {
   gui->StartDraw();
 #endif
   hostStartSteps.Mark("gui_start_draw");
+  // On the World Map, lift bottom-left overlay pills (FPS, GPU, A/B, update
+  // toast) cleanly above the bottom World Select bar so they never overlap the
+  // L / W1-W8 icons.
+  const bool bottomWorldBarVisible =
+      singleScreenComposerStorage.has_value() &&
+      (singleScreenComposerStorage->Stats().Scene == Sm3dlNativeGame::CtrSingleScreenScene::Map ||
+       singleScreenComposerStorage->Stats().Scene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause);
+  const float bottomHudLift =
+      bottomWorldBarVisible ? std::round(static_cast<float>(height) * 0.098F) : 0.0F;
   // config/fps_counter: FPS of the presented frames (with the fps60
   // interpolated ones) and the worst interval of the last half window, in the
   // corner of the screen.
-  // The settings menu turns it on and off (its row "Show pictures per
-  // second"); at start it is what the file says.
   if (guiFrameActive && fpsCounterOn) {
     static Sm3dlNativeGame::FpsCounter fpsCounter;
-    const double fpsCounterNow = std::chrono::duration<double>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count();
-    {
-      // A pair pass presented a second picture from the render thread, one
-      // display period after the first.
-      static uint64_t countedPairPictures = 0U;
-      const uint64_t pairPictures =
-          pairPresentedPictures.load(std::memory_order_relaxed);
-      if (pairPictures != countedPairPictures) {
-        countedPairPictures = pairPictures;
-        fpsCounter.Observe(fpsCounterNow - 1.0 / 60.0);
+    if (!preparationScreen.Done()) {
+      // Keep the cold-boot / preparation screen frames out of the live FPS
+      // counter so frame 1 does not show a multi-hundred-millisecond spike.
+      fpsCounter.Reset();
+    } else {
+      const double fpsCounterNow = std::chrono::duration<double>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count();
+      {
+        // A pair pass presented a second picture from the render thread, one
+        // display period after the first.
+        static uint64_t countedPairPictures = 0U;
+        const uint64_t pairPictures =
+            pairPresentedPictures.load(std::memory_order_relaxed);
+        if (pairPictures != countedPairPictures) {
+          countedPairPictures = pairPictures;
+          fpsCounter.Observe(fpsCounterNow - 1.0 / 60.0);
+        }
       }
+      fpsCounter.Observe(fpsCounterNow);
     }
-    fpsCounter.Observe(fpsCounterNow);
-    // Bottom-left pill: stays completely clear of the top-left Coin/World HUD.
+    // Bottom-left pill: stays completely clear of the top-left Coin/World HUD
+    // and lifts above the bottom World Select strip on the World Map.
     const float fontSize = std::max(15.0F, std::round(static_cast<float>(height) / 36.0F));
     const float padX = std::round(fontSize * 0.55F);
     const float padY = std::round(fontSize * 0.28F);
@@ -1169,7 +1183,7 @@ bool NativeA32WindowSession::RunFrame() {
                               ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, fpsCounter.Text())
                               : ImVec2(fontSize * 9.0F, fontSize);
     const float pillH = fontSize + padY * 2.0F;
-    const ImVec2 pMin(margin, std::round(static_cast<float>(height) - margin - pillH));
+    const ImVec2 pMin(margin, std::round(static_cast<float>(height) - margin - bottomHudLift - pillH));
     const ImVec2 pMax(pMin.x + textSz.x + padX * 2.0F, pMin.y + pillH);
     const float radius = pillH * 0.35F;
     auto *drawList = ImGui::GetForegroundDrawList();
@@ -1193,7 +1207,7 @@ bool NativeA32WindowSession::RunFrame() {
                                   std::round(static_cast<float>(height) * 0.036F))
                                : 0.0F;
     const ImVec2 abPosition(abFont * 0.5F,
-                            static_cast<float>(height) - abFont * 1.5F - fpsStack);
+                            static_cast<float>(height) - abFont * 1.5F - bottomHudLift - fpsStack);
     auto *abList = ImGui::GetForegroundDrawList();
     abList->AddText(ImGui::GetFont(), abFont, ImVec2(abPosition.x + 2.0F, abPosition.y + 2.0F),
                     IM_COL32(0, 0, 0, 200), abLabel);
@@ -1276,7 +1290,7 @@ bool NativeA32WindowSession::RunFrame() {
     }
   }
   if (guiFrameActive) {
-    Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height);
+    Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift);
   }
   renderStream.Submit([&] {
     window.StartFrame();
@@ -1362,6 +1376,10 @@ bool NativeA32WindowSession::RunFrame() {
   // One screen: the whole upper image takes touches for the lower screen.
   const bool singleScreenTouch = static_cast<bool>(singleScreenTouchMapper);
   Sm3dlNativeGame::SettingsMenuRuntime::BeginHostFrame(runFrameCount);
+  const bool guestMotionActive =
+      hostServicesStorage &&
+      (hostServicesStorage->HidGyroscopeEnabled() ||
+       hostServicesStorage->HidAccelerometerEnabled());
   auto physicalInputFrame =
       PollNativeA32Input(window,
                          lowerScreenPictureInPicture || singleScreenTouch,
@@ -1373,7 +1391,8 @@ bool NativeA32WindowSession::RunFrame() {
                          WidescreenMenuCornersActive(),
                          lowerScreenPictureInPicture,
                          singleScreenTouch ? &singleScreenTouchMapper : nullptr,
-                         lowerScreenCenteredOverlay);
+                         lowerScreenCenteredOverlay,
+                         guestMotionActive);
   if (titleProfile.BottomScreenPictureInPicture &&
       titleProfile.BottomScreenCenteredOverlay &&
       !hostGuiVisible &&

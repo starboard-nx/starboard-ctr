@@ -136,6 +136,77 @@ MotionObservation ConvertSwitchSixAxisMotion(
     return result;
 }
 
+MotionObservation AggregateSwitchSixAxisSamples(
+    std::span<const SwitchSixAxisRawSample> newestFirst,
+    std::uint64_t& lastSamplingNumber,
+    bool advanceSamplingNumber) noexcept {
+    if (newestFirst.empty()) {
+        return {};
+    }
+
+    constexpr double kDefaultStepNs = 5'000'000.0; // 200 Hz nominal
+    constexpr double kMinStepNs = 1'000'000.0;
+    constexpr double kMaxStepNs = 50'000'000.0;
+
+    std::array<double, 3> accelSum{0.0, 0.0, 0.0};
+    std::array<double, 3> gyroSum{0.0, 0.0, 0.0};
+    double weightSum = 0.0;
+    std::uint64_t newestSampleNumber = lastSamplingNumber;
+    const SwitchSixAxisRawSample* latestConnected = nullptr;
+
+    for (const auto& s : newestFirst) {
+        if (!s.Connected) {
+            continue;
+        }
+        if (latestConnected == nullptr) {
+            latestConnected = &s;
+        }
+        if (s.SamplingNumber != 0U && s.SamplingNumber <= lastSamplingNumber) {
+            continue;
+        }
+        const double w = s.DeltaTimeNanoseconds > 0U
+            ? std::clamp(static_cast<double>(s.DeltaTimeNanoseconds), kMinStepNs, kMaxStepNs)
+            : kDefaultStepNs;
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+            accelSum[axis] += static_cast<double>(s.AccelerationG[axis]) * w;
+            gyroSum[axis] += static_cast<double>(s.AngularVelocityTurnsPerSec[axis]) * w;
+        }
+        weightSum += w;
+        if (s.SamplingNumber > newestSampleNumber) {
+            newestSampleNumber = s.SamplingNumber;
+        }
+    }
+
+    if (weightSum > 0.0) {
+        if (advanceSamplingNumber && newestSampleNumber > lastSamplingNumber) {
+            lastSamplingNumber = newestSampleNumber;
+        }
+        const std::array<float, 3> avgAccel{
+            static_cast<float>(accelSum[0] / weightSum),
+            static_cast<float>(accelSum[1] / weightSum),
+            static_cast<float>(accelSum[2] / weightSum),
+        };
+        const std::array<float, 3> avgGyro{
+            static_cast<float>(gyroSum[0] / weightSum),
+            static_cast<float>(gyroSum[1] / weightSum),
+            static_cast<float>(gyroSum[2] / weightSum),
+        };
+        const std::uint64_t timestampUs = newestSampleNumber != 0U ? newestSampleNumber * 5000ULL : 0ULL;
+        return ConvertSwitchSixAxisMotion(avgAccel, avgGyro, true, timestampUs);
+    }
+
+    if (latestConnected != nullptr) {
+        const std::uint64_t timestampUs =
+            latestConnected->SamplingNumber != 0U ? latestConnected->SamplingNumber * 5000ULL : 0ULL;
+        return ConvertSwitchSixAxisMotion(
+            latestConnected->AccelerationG,
+            latestConnected->AngularVelocityTurnsPerSec,
+            true,
+            timestampUs);
+    }
+    return {};
+}
+
 void MotionCalibrationAccumulator::Reset() noexcept { *this = {}; }
 
 bool MotionCalibrationAccumulator::Observe(const MotionObservation& observation) noexcept {

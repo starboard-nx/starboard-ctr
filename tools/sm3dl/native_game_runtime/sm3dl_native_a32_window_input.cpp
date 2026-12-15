@@ -94,10 +94,14 @@ struct SwitchSixAxisReader {
   bool Started = false;
   std::array<HidSixAxisSensorHandle, 4> Handles{};
   std::array<bool, 4> HandleReady{};
+  std::array<uint64_t, 4> LastSamplingNumber{};
+  int ActiveHandleIndex = -1;
 
   void StartLocked() noexcept {
     if (Started) return;
     HandleReady = {};
+    LastSamplingNumber = {};
+    ActiveHandleIndex = -1;
     if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
             &Handles[0], 1, HidNpadIdType_Handheld,
             HidNpadStyleTag_NpadHandheld))) {
@@ -125,10 +129,12 @@ struct SwitchSixAxisReader {
         HandleReady[i] = false;
       }
     }
+    LastSamplingNumber = {};
+    ActiveHandleIndex = -1;
     Started = false;
   }
 
-  ThreeDsRecomp::Input::MotionObservation Sample(bool enabled) noexcept {
+  ThreeDsRecomp::Input::MotionObservation Sample(bool enabled, bool consumeSamples) noexcept {
     std::lock_guard lock(Mutex);
     if (!enabled) {
       StopLocked();
@@ -138,19 +144,32 @@ struct SwitchSixAxisReader {
     const auto readHandle = [&](size_t index) noexcept
         -> ThreeDsRecomp::Input::MotionObservation {
       if (!HandleReady[index]) return {};
-      HidSixAxisSensorState state{};
-      const size_t count = hidGetSixAxisSensorStates(Handles[index], &state, 1);
+      std::array<HidSixAxisSensorState, 16> states{};
+      const size_t count = hidGetSixAxisSensorStates(Handles[index], states.data(), states.size());
       if (count == 0U) return {};
-      const bool connected =
-          (state.attributes & HidSixAxisSensorAttribute_IsConnected) != 0U;
-      // Horizon samples six-axis sensors at 200 Hz (5000 us per tick).
-      const uint64_t timestampUs =
-          state.sampling_number != 0U ? state.sampling_number * 5000ULL : 0ULL;
-      return ThreeDsRecomp::Input::ConvertSwitchSixAxisMotion(
-          {state.acceleration.x, state.acceleration.y, state.acceleration.z},
-          {state.angular_velocity.x, state.angular_velocity.y,
-           state.angular_velocity.z},
-          connected, timestampUs);
+      if (ActiveHandleIndex != static_cast<int>(index)) {
+        ActiveHandleIndex = static_cast<int>(index);
+        // Seed at the newest sample on handle switch so we don't integrate
+        // stale history from before this controller became active.
+        LastSamplingNumber[index] = states[0].sampling_number > 0U
+                                        ? states[0].sampling_number - 1U
+                                        : 0U;
+      }
+      std::array<ThreeDsRecomp::Input::SwitchSixAxisRawSample, 16> raw{};
+      const size_t n = std::min(count, raw.size());
+      for (size_t i = 0; i < n; ++i) {
+        const auto &st = states[i];
+        raw[i].SamplingNumber = st.sampling_number;
+        raw[i].DeltaTimeNanoseconds = st.delta_time;
+        raw[i].AccelerationG = {st.acceleration.x, st.acceleration.y, st.acceleration.z};
+        raw[i].AngularVelocityTurnsPerSec = {
+            st.angular_velocity.x, st.angular_velocity.y, st.angular_velocity.z};
+        raw[i].Connected =
+            (st.attributes & HidSixAxisSensorAttribute_IsConnected) != 0U;
+      }
+      return ThreeDsRecomp::Input::AggregateSwitchSixAxisSamples(
+          std::span<const ThreeDsRecomp::Input::SwitchSixAxisRawSample>(raw.data(), n),
+          LastSamplingNumber[index], consumeSamples);
     };
     const auto valid = [](const ThreeDsRecomp::Input::MotionObservation &obs) noexcept {
       return obs.GyroscopeValid || obs.AccelerometerValid;
@@ -238,7 +257,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
                    bool lowerScreenPictureInPicture,
                    const Sm3dlNativeGame::NativeA32SingleScreenTouchMapper
                        *singleScreenTouch,
-                   bool lowerScreenCenteredOverlay) {
+                   bool lowerScreenCenteredOverlay,
+                   bool guestMotionActive) {
   using namespace Sm3dlNativeGame;
   // The controller state SDL hands out is the one of its last update. That
   // update used to happen only when the render thread pumped the window's
@@ -537,19 +557,26 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   const bool motionControlsOn =
       Sm3dlNativeGame::SettingsMenuRuntime::MotionControlsOn();
   if (pollingState.PreviousMotionControlsOn != motionControlsOn) {
-    pollingState.VirtualMotion.ResetController();
+    pollingState.VirtualMotion = {};
     pollingState.PreviousMotionControlsOn = motionControlsOn;
+  }
+  // Keep VirtualMotion.Composition at identity whenever the guest is not
+  // reading HID gyroscope/accelerometer so Right Stick camera inputs during
+  // regular gameplay never twist or invert physical gyro upon entering
+  // binoculars or cannons.
+  if (!guestMotionActive) {
+    pollingState.VirtualMotion = {};
   }
   if (!motionControlsOn || !config.ControllerEnabled) {
     host.ControllerMotion = {};
 #if defined(__SWITCH__)
-    static_cast<void>(SwitchSixAxis().Sample(false));
+    static_cast<void>(SwitchSixAxis().Sample(false, false));
 #endif
   } else {
 #if defined(__SWITCH__)
     if (!host.ControllerMotion.GyroscopeValid &&
         !host.ControllerMotion.AccelerometerValid) {
-      host.ControllerMotion = SwitchSixAxis().Sample(true);
+      host.ControllerMotion = SwitchSixAxis().Sample(true, guestRefreshWillConsume);
     }
 #endif
   }
@@ -627,7 +654,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   auto frame = MapNativeControlInput(config, host, aimTransform,
                                      &pollingState.RightStickProfile,
                                      guestRefreshWillConsume,
-                                     &pollingState.VirtualMotion);
+                                     guestMotionActive ? &pollingState.VirtualMotion : nullptr);
 #if defined(__SWITCH__)
   // Sampled every poll so a press latched outside a touch-enabled page is
   // consumed (and so never replayed when one opens).

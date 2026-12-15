@@ -353,7 +353,13 @@ int main() {
             Require(manualSnap.Phase == SwitchUpdaterUiPhase::InstalledReadyToRestart &&
                         manualSnap.ChipText == "updated" &&
                         manualSnap.NoteText.find("Homebrew Menu") != std::string::npos,
-                    "OnReloadUnavailable shows manual relaunch note");
+                    "OnReloadUnavailable shows Homebrew Menu manual relaunch note");
+            // When launched via a HOME Menu forwarder, avoid naming Homebrew Menu.
+            ui.SetLaunchedViaForwarder(true);
+            const auto fwdSnap = ui.Snapshot();
+            Require(fwdSnap.NoteText.find("reopen the game") != std::string::npos &&
+                        fwdSnap.NoteText.find("Homebrew Menu") == std::string::npos,
+                    "forwarder launch shows game-generic manual relaunch note");
         }
         {
             // Default one-tap mode: single Activate -> Check -> TryStartPendingDownload -> Install -> Auto-relaunch.

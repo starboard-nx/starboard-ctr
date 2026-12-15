@@ -51,6 +51,21 @@ int main() {
     for (int frame = 0; frame < 60; ++frame) { now += 1.0 / 60.0; counter.Observe(now); }
     Require(Near(counter.WorstFrameMs(), 16.67, 0.01), "worst frame resets every window");
   }
+  {
+    // Cold boot or sleep/wake gaps (> 1 s) re-anchor instead of showing a huge spike.
+    FpsCounter counter;
+    double now = 10.0;
+    counter.Observe(now);
+    now += 3.5;
+    Require(!counter.Observe(now), "sleep gap must re-anchor without closing a window");
+    for (int frame = 0; frame < 35; ++frame) { now += 1.0 / 60.0; counter.Observe(now); }
+    Require(Near(counter.Fps(), 60.0, 0.2) && Near(counter.WorstFrameMs(), 16.67, 0.05),
+            "post-sleep window must report clean 60 FPS");
+    counter.Reset();
+    counter.Observe(now);
+    for (int frame = 0; frame < 35; ++frame) { now += 1.0 / 60.0; counter.Observe(now); }
+    Require(Near(counter.WorstFrameMs(), 16.67, 0.05), "Reset re-anchors cleanly");
+  }
   std::puts("fps counter: PASS");
   return 0;
 }

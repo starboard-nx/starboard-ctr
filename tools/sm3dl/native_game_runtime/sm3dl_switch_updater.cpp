@@ -998,12 +998,43 @@ bool CheckSwitchUpdateFreeSpace(const std::filesystem::path& targetNroPath,
     return HasSufficientUpdateSpace(static_cast<uint64_t>(info.available), requiredNroSize, error);
 }
 
+bool DetectSwitchForwarderLaunch() noexcept {
+#if defined(__SWITCH__)
+    static const bool detected = []() noexcept -> bool {
+        if (R_FAILED(romfsMountFromCurrentProcess("fwdchk"))) {
+            return false;
+        }
+        bool found = false;
+        if (std::FILE* f = std::fopen("fwdchk:/nextNroPath", "rb")) {
+            found = true;
+            std::fclose(f);
+        }
+        romfsUnmount("fwdchk");
+        return found;
+    }();
+    return detected;
+#else
+    return false;
+#endif
+}
+
 SwitchUpdaterUiController::SwitchUpdaterUiController(SwitchInstalledVersion installed,
                                                      std::string manifestUrl,
                                                      bool oneTapAutoInstall)
     : mInstalled(std::move(installed)),
       mManifestUrl(std::move(manifestUrl)),
-      mOneTapAutoInstall(oneTapAutoInstall) {}
+      mOneTapAutoInstall(oneTapAutoInstall),
+      mLaunchedViaForwarder(DetectSwitchForwarderLaunch()) {}
+
+void SwitchUpdaterUiController::SetLaunchedViaForwarder(bool viaForwarder) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mLaunchedViaForwarder = viaForwarder;
+}
+
+bool SwitchUpdaterUiController::LaunchedViaForwarder() const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mLaunchedViaForwarder;
+}
 
 void SwitchUpdaterUiController::SetManifestUrl(std::string manifestUrl) {
     std::lock_guard<std::mutex> lock(mMutex);
@@ -1289,7 +1320,9 @@ SwitchUpdaterUiSnapshot SwitchUpdaterUiController::Snapshot() const {
         if (mManualRelaunchNote) {
             snap.ChipText = "updated";
             snap.NoteText = "Updated to " + mInstalled.Version +
-                            " - close and reopen from Homebrew Menu";
+                            (mLaunchedViaForwarder
+                                 ? " - close and reopen the game"
+                                 : " - close and reopen from Homebrew Menu");
         } else if (mAutoRestartPending) {
             snap.ChipText = "relaunching";
             snap.NoteText = "Updated to " + mInstalled.Version + " - relaunching game...";
