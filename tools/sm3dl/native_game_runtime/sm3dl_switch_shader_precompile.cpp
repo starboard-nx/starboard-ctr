@@ -13,11 +13,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -309,11 +311,17 @@ bool ExtractCgfxMaterial(std::span<const uint8_t> d, size_t mtob, const LutAbsMa
 
 bool ContainsAscii4(std::span<const uint8_t> data, const char tag[4]) noexcept {
     if (data.size() < 4U) return false;
-    const uint8_t first = static_cast<uint8_t>(tag[0]);
-    for (size_t i = 0U; i + 4U <= data.size(); ++i) {
-        if (data[i] == first && std::memcmp(data.data() + i, tag, 4U) == 0) {
+    const uint8_t* p = data.data();
+    const uint8_t* const limit = p + (data.size() - 3U);
+    const int first = static_cast<unsigned char>(tag[0]);
+    while (p < limit) {
+        const void* hit = std::memchr(p, first, static_cast<size_t>(limit - p));
+        if (hit == nullptr) return false;
+        p = static_cast<const uint8_t*>(hit);
+        if (std::memcmp(p, tag, 4U) == 0) {
             return true;
         }
+        ++p;
     }
     return false;
 }
@@ -403,6 +411,7 @@ bool ParseSarcBlobs(std::span<const uint8_t> data, std::vector<std::span<const u
 
 bool HasPrecompileExtUtf16Le(std::span<const uint8_t> nameBytes) noexcept {
     return EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".szs") ||
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".sarc") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bsm") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".shbin") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bcsdr") ||
@@ -417,7 +426,7 @@ bool HasPrecompileExtPath(const std::filesystem::path& path) {
     for (char& c : ext) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
     }
-    return ext == ".szs" || ext == ".bsm" || ext == ".shbin" ||
+    return ext == ".szs" || ext == ".sarc" || ext == ".bsm" || ext == ".shbin" ||
            ext == ".bcsdr" || ext == ".bcres" || ext == ".bcmdl" ||
            ext == ".bch" || ext == ".arc";
 }
@@ -1203,6 +1212,130 @@ bool AtomicRenameOverwrite(const std::filesystem::path& src, const std::filesyst
     return true;
 }
 
+unsigned ExtractWorkerCount(size_t itemCount) noexcept {
+#if defined(__SWITCH__)
+    (void)itemCount;
+    return 1U;
+#else
+    if (itemCount < 8U) return 1U;
+    if (const char* env = std::getenv("SM3DL_SHADER_EXTRACT_JOBS")) {
+        const long parsed = std::strtol(env, nullptr, 10);
+        if (parsed >= 1L) {
+            const size_t capped = std::min<size_t>(static_cast<size_t>(parsed), std::min<size_t>(itemCount, 16U));
+            return static_cast<unsigned>(std::max<size_t>(1U, capped));
+        }
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned want = hw > 0U ? std::min(hw, 16U) : 1U;
+    return static_cast<unsigned>(std::min<size_t>(want, itemCount));
+#endif
+}
+
+struct ArchiveWorkerAccum {
+    std::unordered_set<uint64_t> SeenVertexKeys;
+    std::vector<StaticPrecompileShaderJob> VertexJobs;
+    UniqueRegCollector FragRegs;
+    StaticPrecompileExtractionStats Stats;
+    bool SawFlyt = false;
+};
+
+void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& acc) {
+    ++acc.Stats.SzsArchivesScanned;
+    const std::vector<uint8_t> dec = DecompressYaz0IfNeeded(rawSzs);
+    if (dec.empty()) return;
+    EmitVertexJobsFromBytes(dec, acc.SeenVertexKeys, acc.VertexJobs, acc.Stats);
+    std::vector<std::span<const uint8_t>> blobs;
+    if (!ParseNarcBlobs(dec, blobs) && !ParseSarcBlobs(dec, blobs)) {
+        if ((dec.size() >= 0x14U && std::memcmp(dec.data(), "CGFX", 4U) == 0) ||
+            (dec.size() >= 0x38U && std::memcmp(dec.data(), "BCH\0", 4U) == 0)) {
+            blobs.push_back(dec);
+        } else {
+            return;
+        }
+    }
+
+    std::unordered_set<uint64_t> seenInArchive;
+    for (const auto& blob : blobs) {
+        if (blob.size() >= 0x18U && std::memcmp(blob.data(), "FLYT", 4U) == 0) {
+            acc.SawFlyt = true;
+            continue;
+        }
+        if (blob.size() >= 0x38U && std::memcmp(blob.data(), "BCH\0", 4U) == 0) {
+            ++acc.Stats.CgfxFilesScanned;
+            (void)ExtractBchMaterialRegs(blob, acc.FragRegs, seenInArchive, acc.Stats);
+            continue;
+        }
+        if (blob.size() < 0x14U || std::memcmp(blob.data(), "CGFX", 4U) != 0) continue;
+        ++acc.Stats.CgfxFilesScanned;
+        const size_t dataOff = ReadLe16(blob, 6U);
+        if (!CheckRange(blob.size(), dataOff, 0x10U) ||
+            std::memcmp(blob.data() + dataOff, "DATA", 4U) != 0) {
+            continue;
+        }
+        if (ReadLe32(blob, dataOff + 8U) == 0U) continue;
+        const size_t modelsDict = ReadRelPtr(blob, dataOff + 0x0CU);
+        if (modelsDict == 0U) continue;
+        const LutAbsMap lutAbs = ParseCgfxLutsAbs(blob);
+        std::vector<DictEntry> models;
+        if (!ParseCgfxDict(blob, modelsDict, models)) continue;
+        std::vector<DictEntry> materials;
+        for (const auto& model : models) {
+            if (model.DataOffset == 0U ||
+                !CheckRange(blob.size(), model.DataOffset, kCmdlMaterialsOffset + 8U) ||
+                std::memcmp(blob.data() + model.DataOffset + 4U, "CMDL", 4U) != 0) {
+                continue;
+            }
+            ++acc.Stats.ModelsScanned;
+            const uint32_t matCount = ReadLe32(blob, model.DataOffset + kCmdlMaterialsOffset);
+            if (matCount == 0U) continue;
+            const size_t matDict = ReadRelPtr(blob, model.DataOffset + kCmdlMaterialsOffset + 4U);
+            if (matDict == 0U || !ParseCgfxDict(blob, matDict, materials)) continue;
+            for (const auto& mat : materials) {
+                RegMap regs;
+                bool isLit = false;
+                if (!ExtractCgfxMaterial(blob, mat.DataOffset, lutAbs, regs, isLit)) continue;
+                ++acc.Stats.MaterialsScanned;
+                const uint64_t archiveHash = HashRegMap(regs);
+                const uint32_t weight = seenInArchive.insert(archiveHash).second ? 1U : 0U;
+                RegMap fogRegs = regs;
+                for (auto& [k, v] : fogRegs) {
+                    if (k == 0x0E0U) {
+                        v = (v & ~7U) | 5U;
+                        break;
+                    }
+                }
+                acc.FragRegs.Add(std::move(fogRegs), weight > 0U ? weight + 1U : 0U);
+                acc.FragRegs.Add(std::move(regs), weight);
+            }
+        }
+    }
+}
+
+void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
+                       std::unordered_set<uint64_t>& seenVertexKeys,
+                       std::vector<StaticPrecompileShaderJob>& outJobs,
+                       UniqueRegCollector& fragRegs,
+                       StaticPrecompileExtractionStats& stats,
+                       bool& sawFlyt) {
+    for (auto& acc : accums) {
+        stats.SzsArchivesScanned += acc.Stats.SzsArchivesScanned;
+        stats.CgfxFilesScanned += acc.Stats.CgfxFilesScanned;
+        stats.ModelsScanned += acc.Stats.ModelsScanned;
+        stats.MaterialsScanned += acc.Stats.MaterialsScanned;
+        stats.GenerationFailures += acc.Stats.GenerationFailures;
+        sawFlyt = sawFlyt || acc.SawFlyt;
+        for (auto& vj : acc.VertexJobs) {
+            if (seenVertexKeys.insert(vj.Key).second) {
+                outJobs.push_back(std::move(vj));
+                ++stats.UniqueVertexJobs;
+            }
+        }
+        for (const auto& item : acc.FragRegs.Items()) {
+            fragRegs.Add(item.Regs, item.Weight);
+        }
+    }
+}
+
 } // namespace
 
 bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
@@ -1226,80 +1359,8 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         CollectCodeBinFragmentRegs(codeBytes, fragRegs, stats.FoundCodeBinEftTable);
     }
 
-    // 2. Scan romfs.bin (IVFC) or extracted directory for .szs archives.
+    // 2. Scan romfs.bin (IVFC) or extracted directory for shader/material archives.
     bool sawFlyt = false;
-    auto processSzs = [&](std::span<const uint8_t> rawSzs) {
-        ++stats.SzsArchivesScanned;
-        const std::vector<uint8_t> dec = DecompressYaz0IfNeeded(rawSzs);
-        if (dec.empty()) return;
-        EmitVertexJobsFromBytes(dec, seenVertexKeys, outJobs, stats);
-        std::vector<std::span<const uint8_t>> blobs;
-        if (!ParseNarcBlobs(dec, blobs) && !ParseSarcBlobs(dec, blobs)) {
-            if ((dec.size() >= 0x14U && std::memcmp(dec.data(), "CGFX", 4U) == 0) ||
-                (dec.size() >= 0x38U && std::memcmp(dec.data(), "BCH\0", 4U) == 0)) {
-                blobs.push_back(dec);
-            } else {
-                return;
-            }
-        }
-
-        std::unordered_set<uint64_t> seenInArchive;
-        for (const auto& blob : blobs) {
-            if (blob.size() >= 0x18U && std::memcmp(blob.data(), "FLYT", 4U) == 0) {
-                sawFlyt = true;
-                continue;
-            }
-            if (blob.size() >= 0x38U && std::memcmp(blob.data(), "BCH\0", 4U) == 0) {
-                ++stats.CgfxFilesScanned;
-                (void)ExtractBchMaterialRegs(blob, fragRegs, seenInArchive, stats);
-                continue;
-            }
-            if (blob.size() < 0x14U || std::memcmp(blob.data(), "CGFX", 4U) != 0) continue;
-            ++stats.CgfxFilesScanned;
-            const size_t dataOff = ReadLe16(blob, 6U);
-            if (!CheckRange(blob.size(), dataOff, 0x10U) ||
-                std::memcmp(blob.data() + dataOff, "DATA", 4U) != 0) {
-                continue;
-            }
-            if (ReadLe32(blob, dataOff + 8U) == 0U) continue;
-            const size_t modelsDict = ReadRelPtr(blob, dataOff + 0x0CU);
-            if (modelsDict == 0U) continue;
-            const LutAbsMap lutAbs = ParseCgfxLutsAbs(blob);
-            std::vector<DictEntry> models;
-            if (!ParseCgfxDict(blob, modelsDict, models)) continue;
-            std::vector<DictEntry> materials;
-            for (const auto& model : models) {
-                if (model.DataOffset == 0U ||
-                    !CheckRange(blob.size(), model.DataOffset, kCmdlMaterialsOffset + 8U) ||
-                    std::memcmp(blob.data() + model.DataOffset + 4U, "CMDL", 4U) != 0) {
-                    continue;
-                }
-                ++stats.ModelsScanned;
-                const uint32_t matCount = ReadLe32(blob, model.DataOffset + kCmdlMaterialsOffset);
-                if (matCount == 0U) continue;
-                const size_t matDict = ReadRelPtr(blob, model.DataOffset + kCmdlMaterialsOffset + 4U);
-                if (matDict == 0U || !ParseCgfxDict(blob, matDict, materials)) continue;
-                for (const auto& mat : materials) {
-                    RegMap regs;
-                    bool isLit = false;
-                    if (!ExtractCgfxMaterial(blob, mat.DataOffset, lutAbs, regs, isLit)) continue;
-                    ++stats.MaterialsScanned;
-                    const uint64_t archiveHash = HashRegMap(regs);
-                    const uint32_t weight = seenInArchive.insert(archiveHash).second ? 1U : 0U;
-                    RegMap fogRegs = regs;
-                    for (auto& [k, v] : fogRegs) {
-                        if (k == 0x0E0U) {
-                            v = (v & ~7U) | 5U;
-                            break;
-                        }
-                    }
-                    fragRegs.Add(std::move(fogRegs), weight > 0U ? weight + 1U : 0U);
-                    fragRegs.Add(std::move(regs), weight);
-                }
-            }
-        }
-    };
-
     std::error_code ec;
     if (std::filesystem::is_regular_file(romfsPath, ec)) {
         std::vector<char> ioBuf(256U << 10);
@@ -1315,15 +1376,55 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             if (error != nullptr) *error = "invalid IVFC romfs.bin header: " + romfsPath.string();
             return false;
         }
-        std::vector<uint8_t> buf;
-        for (const auto& ext : extents) {
-            if (ext.Size == 0U || ext.Size > (32ULL << 20)) continue;
-            buf.resize(static_cast<size_t>(ext.Size));
-            img.seekg(static_cast<std::streamoff>(ext.FileOffset));
-            if (!img.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(ext.Size))) {
-                continue;
+        const unsigned workers = ExtractWorkerCount(extents.size());
+        if (workers <= 1U) {
+            ArchiveWorkerAccum acc;
+            std::vector<uint8_t> buf;
+            for (const auto& ext : extents) {
+                if (ext.Size == 0U || ext.Size > (32ULL << 20)) continue;
+                buf.resize(static_cast<size_t>(ext.Size));
+                img.seekg(static_cast<std::streamoff>(ext.FileOffset));
+                if (!img.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(ext.Size))) {
+                    continue;
+                }
+                ProcessArchiveBuffer(buf, acc);
             }
-            processSzs(buf);
+            std::vector<ArchiveWorkerAccum> one;
+            one.push_back(std::move(acc));
+            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt);
+        } else {
+            img.close();
+            std::vector<ArchiveWorkerAccum> accums(workers);
+            std::atomic<size_t> nextIdx{0U};
+            std::vector<std::thread> threads;
+            threads.reserve(workers);
+            for (unsigned w = 0U; w < workers; ++w) {
+                threads.emplace_back([&, w]() {
+                    std::vector<char> localIoBuf(64U << 10);
+                    std::ifstream localImg;
+                    localImg.rdbuf()->pubsetbuf(localIoBuf.data(), static_cast<std::streamsize>(localIoBuf.size()));
+                    localImg.open(romfsPath, std::ios::binary);
+                    if (!localImg) return;
+                    std::vector<uint8_t> buf;
+                    auto& acc = accums[w];
+                    for (;;) {
+                        const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
+                        if (i >= extents.size()) break;
+                        const auto& ext = extents[i];
+                        if (ext.Size == 0U || ext.Size > (32ULL << 20)) continue;
+                        buf.resize(static_cast<size_t>(ext.Size));
+                        localImg.seekg(static_cast<std::streamoff>(ext.FileOffset));
+                        if (!localImg.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(ext.Size))) {
+                            continue;
+                        }
+                        ProcessArchiveBuffer(buf, acc);
+                    }
+                });
+            }
+            for (auto& t : threads) {
+                t.join();
+            }
+            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt);
         }
     } else if (std::filesystem::is_directory(romfsPath, ec)) {
         std::vector<std::filesystem::path> szsFiles;
@@ -1333,11 +1434,40 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             }
         }
         std::sort(szsFiles.begin(), szsFiles.end());
-        std::vector<uint8_t> buf;
-        for (const auto& path : szsFiles) {
-            if (ReadFileBytes(path, buf)) {
-                processSzs(buf);
+        const unsigned workers = ExtractWorkerCount(szsFiles.size());
+        if (workers <= 1U) {
+            ArchiveWorkerAccum acc;
+            std::vector<uint8_t> buf;
+            for (const auto& path : szsFiles) {
+                if (ReadFileBytes(path, buf)) {
+                    ProcessArchiveBuffer(buf, acc);
+                }
             }
+            std::vector<ArchiveWorkerAccum> one;
+            one.push_back(std::move(acc));
+            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt);
+        } else {
+            std::vector<ArchiveWorkerAccum> accums(workers);
+            std::atomic<size_t> nextIdx{0U};
+            std::vector<std::thread> threads;
+            threads.reserve(workers);
+            for (unsigned w = 0U; w < workers; ++w) {
+                threads.emplace_back([&, w]() {
+                    std::vector<uint8_t> buf;
+                    auto& acc = accums[w];
+                    for (;;) {
+                        const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
+                        if (i >= szsFiles.size()) break;
+                        if (ReadFileBytes(szsFiles[i], buf)) {
+                            ProcessArchiveBuffer(buf, acc);
+                        }
+                    }
+                });
+            }
+            for (auto& t : threads) {
+                t.join();
+            }
+            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt);
         }
     } else {
         if (error != nullptr) *error = "romfs path not found: " + romfsPath.string();
@@ -1349,9 +1479,16 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
     }
 
     // 3. Translate every unique register set into GLSL 4.3 and deduplicate by ShaderTextKey.
-    std::unordered_map<uint64_t, size_t> fragKeyToIndex;
-    fragKeyToIndex.reserve(fragRegs.Items().size());
-    for (const auto& bucket : fragRegs.Items()) {
+    const auto& items = fragRegs.Items();
+    struct TranslatedFrag {
+        bool Ok = false;
+        uint64_t Key = 0U;
+        uint32_t Weight = 0U;
+        std::string Source;
+    };
+    std::vector<TranslatedFrag> translatedFrags(items.size());
+    const auto translateOne = [&](size_t idx) {
+        const auto& bucket = items[idx];
         auto packet = BaseFragmentPacket();
         for (const auto& [reg, val] : bucket.Regs) {
             if (reg < packet.Registers.size()) {
@@ -1370,16 +1507,51 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         if (!GenerateSm3dlPicaFragmentShader(packet, state, generated, &genErr,
                                              Sm3dlPicaShaderBuildPurpose::OfflineSource) ||
             !Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(generated.Source, translated, &genErr)) {
+            return;
+        }
+        auto& dst = translatedFrags[idx];
+        dst.Ok = true;
+        dst.Key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, translated);
+        dst.Weight = bucket.Weight;
+        dst.Source = std::move(translated);
+    };
+
+    const unsigned genWorkers = ExtractWorkerCount(items.size());
+    if (genWorkers <= 1U) {
+        for (size_t i = 0U; i < items.size(); ++i) {
+            translateOne(i);
+        }
+    } else {
+        std::atomic<size_t> nextIdx{0U};
+        std::vector<std::thread> threads;
+        threads.reserve(genWorkers);
+        for (unsigned w = 0U; w < genWorkers; ++w) {
+            threads.emplace_back([&]() {
+                for (;;) {
+                    const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
+                    if (i >= items.size()) break;
+                    translateOne(i);
+                }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+    }
+
+    std::unordered_map<uint64_t, size_t> fragKeyToIndex;
+    fragKeyToIndex.reserve(items.size());
+    for (auto& item : translatedFrags) {
+        if (!item.Ok) {
             ++stats.GenerationFailures;
             continue;
         }
-        const uint64_t key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, translated);
-        const auto existing = fragKeyToIndex.find(key);
+        const auto existing = fragKeyToIndex.find(item.Key);
         if (existing != fragKeyToIndex.end()) {
-            outJobs[existing->second].PriorityWeight += bucket.Weight;
+            outJobs[existing->second].PriorityWeight += item.Weight;
         } else {
-            fragKeyToIndex.emplace(key, outJobs.size());
-            outJobs.push_back({Fast::Deko3d::ShaderStage::Fragment, key, bucket.Weight, std::move(translated)});
+            fragKeyToIndex.emplace(item.Key, outJobs.size());
+            outJobs.push_back({Fast::Deko3d::ShaderStage::Fragment, item.Key, item.Weight, std::move(item.Source)});
             ++stats.UniqueFragmentJobs;
         }
     }
