@@ -117,8 +117,12 @@ int main() {
 
         const float widenedRight = std::bit_cast<float>(
             mem.Words[kTopDisplay + CtrWidescreenFrustum::kTopDisplayRightOffset]);
-        Require(std::fabs(widenedRight - 400.0F * factor) < 1.0e-3F,
-                "TopDisplay.right widened to 426.67 while inside ClippingDirector::execute");
+        const float expectedRight =
+            400.0F * factor * CtrWidescreenFrustum::kShadowOverscanFactor;
+        Require(std::fabs(widenedRight - expectedRight) < 1.0e-3F,
+                "TopDisplay.right widened by wideFactor * kShadowOverscanFactor inside ClippingDirector::execute");
+        Require(widenedRight > 400.0F * factor,
+                "TopDisplay.right includes horizontal shadow overscan beyond exact 16:9");
 
         // Post-hook execution (simulates ClippingDirector::execute returning via lr).
         state.r[15] = CtrWidescreenFrustum::kPostHookPc;

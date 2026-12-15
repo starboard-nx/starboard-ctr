@@ -15,11 +15,12 @@
 // by the runtime:
 //   1. kPreHookPc saves {lr, topDisplay, savedRightBits, magic} on the guest
 //      stack (16-byte aligned), widens TopDisplay.right from 400.0 to
-//      400.0 * wideFactor, sets lr = kPostHookPc, and branches to the real
-//      ClippingDirector::execute() in the title AOT module.
+//      400.0 * wideFactor * kShadowOverscanFactor, sets lr = kPostHookPc, and
+//      branches to the real ClippingDirector::execute() in the title AOT module.
 //   2. ClippingDirector::execute() runs natively with getTopScreenAspect()
-//      returning the widened 16:9 aspect, so al::ViewVolume computes exact
-//      16:9 frustum planes for all actors and shadow volumes.
+//      returning the widened 16:9 aspect (plus a small horizontal overscan
+//      margin so vertical drop shadows cast by elevated actors like swinging
+//      spiky balls never pop out while still visible at the screen edge).
 //   3. kPostHookPc restores the exact original TopDisplay.right bits, pops the
 //      16-byte frame, and returns to the saved lr.
 //
@@ -43,6 +44,15 @@ class CtrWidescreenFrustum {
     static constexpr uint32_t kPostHookPc = 0xFFFF0104U;
     static constexpr uint32_t kFrameMagic = 0x53424652U; // "SBFR"
     static constexpr uint32_t kFrameBytes = 16U;
+
+    // Extra horizontal half-width margin applied on top of `wideFactor` inside
+    // ClippingDirector::execute(). Elevated actors (such as swinging spiky
+    // balls) cast cylindrical drop shadows onto the floor that project ~3.5%
+    // further inward horizontally than the actor's own clipping sphere under
+    // downward-pitched cameras; without this margin LiveActor::startClipped()
+    // calls hideShadow() while the shadow is still touching the screen edge.
+    // 1.12x gives +6% screen-width headroom on each side beyond the 16:9 edge.
+    static constexpr float kShadowOverscanFactor = 1.12F;
 
     // Offsets inside the TopDisplay object (*TopDisplayGlobalPtr):
     //   +0x1C = viewport rect base
@@ -152,7 +162,7 @@ class CtrWidescreenFrustum {
     template <typename Memory>
     void Update(Memory& memory, float wideFactor) {
         const bool wantActive = std::isfinite(wideFactor) && wideFactor > 1.0F && wideFactor <= 2.5F;
-        mStats.WideFactor = wantActive ? wideFactor : 1.0F;
+        mStats.WideFactor = wantActive ? (wideFactor * kShadowOverscanFactor) : 1.0F;
 
         if (!mStats.SignatureChecked) {
             mStats.SignatureChecked = true;
