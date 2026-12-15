@@ -199,7 +199,20 @@ void RunSyntheticTests() {
         Require(Sm3dlNativeGame::ExtractStaticSm3dlShaders(romDir, {}, bchJobs, &bchStats, &err),
                 "ExtractStaticSm3dlShaders must extract shaders from BCH and SARC-wrapped BCH");
         Require(bchStats.MaterialsScanned == 2U, "expected 2 BCH materials scanned (SARC + standalone)");
-        Require(bchStats.UniqueFragmentJobs >= 1U, "expected fragment shader job from BCH");
+        Require(bchStats.UniqueFragmentJobs >= 2U,
+                "expected both raster-depth and explicit-depth fragment shader jobs from BCH");
+        bool sawRaster = false;
+        bool sawExplicit = false;
+        for (const auto& j : bchJobs) {
+            if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
+            if (j.Glsl.find("gl_FragDepth = pica_depth;") != std::string::npos) {
+                sawExplicit = true;
+            } else {
+                sawRaster = true;
+            }
+        }
+        Require(sawRaster && sawExplicit,
+                "BCH extraction must emit both fixed-function raster depth and explicit gl_FragDepth variants");
     }
 
     // 5. Stage-weighted ETA avoids 4x inflation during the opening vertex batch.

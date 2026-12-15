@@ -1237,6 +1237,7 @@ struct ArchiveWorkerAccum {
     UniqueRegCollector FragRegs;
     StaticPrecompileExtractionStats Stats;
     bool SawFlyt = false;
+    bool SawBch = false;
 };
 
 void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& acc) {
@@ -1261,6 +1262,7 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
             continue;
         }
         if (blob.size() >= 0x38U && std::memcmp(blob.data(), "BCH\0", 4U) == 0) {
+            acc.SawBch = true;
             ++acc.Stats.CgfxFilesScanned;
             (void)ExtractBchMaterialRegs(blob, acc.FragRegs, seenInArchive, acc.Stats);
             continue;
@@ -1316,7 +1318,8 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
                        std::vector<StaticPrecompileShaderJob>& outJobs,
                        UniqueRegCollector& fragRegs,
                        StaticPrecompileExtractionStats& stats,
-                       bool& sawFlyt) {
+                       bool& sawFlyt,
+                       bool& sawBch) {
     for (auto& acc : accums) {
         stats.SzsArchivesScanned += acc.Stats.SzsArchivesScanned;
         stats.CgfxFilesScanned += acc.Stats.CgfxFilesScanned;
@@ -1324,6 +1327,7 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
         stats.MaterialsScanned += acc.Stats.MaterialsScanned;
         stats.GenerationFailures += acc.Stats.GenerationFailures;
         sawFlyt = sawFlyt || acc.SawFlyt;
+        sawBch = sawBch || acc.SawBch;
         for (auto& vj : acc.VertexJobs) {
             if (seenVertexKeys.insert(vj.Key).second) {
                 outJobs.push_back(std::move(vj));
@@ -1361,6 +1365,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
 
     // 2. Scan romfs.bin (IVFC) or extracted directory for shader/material archives.
     bool sawFlyt = false;
+    bool sawBch = false;
     std::error_code ec;
     if (std::filesystem::is_regular_file(romfsPath, ec)) {
         std::vector<char> ioBuf(256U << 10);
@@ -1391,7 +1396,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             }
             std::vector<ArchiveWorkerAccum> one;
             one.push_back(std::move(acc));
-            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt);
+            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch);
         } else {
             img.close();
             std::vector<ArchiveWorkerAccum> accums(workers);
@@ -1424,7 +1429,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             for (auto& t : threads) {
                 t.join();
             }
-            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt);
+            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch);
         }
     } else if (std::filesystem::is_directory(romfsPath, ec)) {
         std::vector<std::filesystem::path> szsFiles;
@@ -1445,7 +1450,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             }
             std::vector<ArchiveWorkerAccum> one;
             one.push_back(std::move(acc));
-            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt);
+            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch);
         } else {
             std::vector<ArchiveWorkerAccum> accums(workers);
             std::atomic<size_t> nextIdx{0U};
@@ -1467,7 +1472,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             for (auto& t : threads) {
                 t.join();
             }
-            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt);
+            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch);
         }
     } else {
         if (error != nullptr) *error = "romfs path not found: " + romfsPath.string();
@@ -1479,12 +1484,22 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
     }
 
     // 3. Translate every unique register set into GLSL 4.3 and deduplicate by ShaderTextKey.
+    // H3D/BCH and NW4F/FLYT titles commonly draw materials and 2D overlays with
+    // non-default viewport depth offsets/ranges (e.g. polygon offset, decals, or
+    // 2D UI draws with ZBuffering disabled), which triggers the explicit
+    // `gl_FragDepth` specialized shader form in addition to fixed-function
+    // raster depth. Emit both depth variants when BCH/FLYT content is present
+    // while keeping pure CGFX/NW4C packs unchanged.
+    const bool emitExplicitDepth = sawBch || sawFlyt;
     const auto& items = fragRegs.Items();
     struct TranslatedFrag {
         bool Ok = false;
         uint64_t Key = 0U;
         uint32_t Weight = 0U;
         std::string Source;
+        bool ExplicitOk = false;
+        uint64_t ExplicitKey = 0U;
+        std::string ExplicitSource;
     };
     std::vector<TranslatedFrag> translatedFrags(items.size());
     const auto translateOne = [&](size_t idx) {
@@ -1514,6 +1529,21 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         dst.Key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, translated);
         dst.Weight = bucket.Weight;
         dst.Source = std::move(translated);
+
+        if (emitExplicitDepth) {
+            auto explicitState = state;
+            explicitState.Viewport.NearPlane = 1.0F;
+            Sm3dlPicaGeneratedFragmentShader explicitGen;
+            std::string explicitTranslated;
+            if (GenerateSm3dlPicaFragmentShader(packet, explicitState, explicitGen, &genErr,
+                                                Sm3dlPicaShaderBuildPurpose::OfflineSource) &&
+                Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(explicitGen.Source, explicitTranslated, &genErr)) {
+                dst.ExplicitOk = true;
+                dst.ExplicitKey =
+                    Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, explicitTranslated);
+                dst.ExplicitSource = std::move(explicitTranslated);
+            }
+        }
     };
 
     const unsigned genWorkers = ExtractWorkerCount(items.size());
@@ -1540,19 +1570,26 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
     }
 
     std::unordered_map<uint64_t, size_t> fragKeyToIndex;
-    fragKeyToIndex.reserve(items.size());
+    fragKeyToIndex.reserve(emitExplicitDepth ? items.size() * 2U : items.size());
+    auto pushFragJob = [&](uint64_t key, uint32_t weight, std::string&& source) {
+        const auto existing = fragKeyToIndex.find(key);
+        if (existing != fragKeyToIndex.end()) {
+            outJobs[existing->second].PriorityWeight += weight;
+        } else {
+            fragKeyToIndex.emplace(key, outJobs.size());
+            outJobs.push_back({Fast::Deko3d::ShaderStage::Fragment, key, weight, std::move(source)});
+            ++stats.UniqueFragmentJobs;
+        }
+    };
     for (auto& item : translatedFrags) {
         if (!item.Ok) {
             ++stats.GenerationFailures;
             continue;
         }
-        const auto existing = fragKeyToIndex.find(item.Key);
-        if (existing != fragKeyToIndex.end()) {
-            outJobs[existing->second].PriorityWeight += item.Weight;
-        } else {
-            fragKeyToIndex.emplace(item.Key, outJobs.size());
-            outJobs.push_back({Fast::Deko3d::ShaderStage::Fragment, item.Key, item.Weight, std::move(item.Source)});
-            ++stats.UniqueFragmentJobs;
+        pushFragJob(item.Key, item.Weight, std::move(item.Source));
+        if (item.ExplicitOk) {
+            const uint32_t explicitWeight = item.Weight > 1U ? (item.Weight / 2U) : item.Weight;
+            pushFragJob(item.ExplicitKey, explicitWeight, std::move(item.ExplicitSource));
         }
     }
 
