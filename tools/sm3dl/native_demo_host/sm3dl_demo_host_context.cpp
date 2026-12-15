@@ -198,9 +198,15 @@ void InitContextForDemo(const Args& args) {
     RecordSwitchHostInitStage("host_window");
     // Video initialization does not initialize SDL's joystick/controller API.
     // The device manager owns that subsystem independently of legacy osContInit.
+    // On Switch, ConnectedPhysicalDeviceManager registers the exact label-order
+    // Switch controller mapping directly without needing gamecontrollerdb.txt.
+#if defined(__SWITCH__)
+    const std::string controllerDatabase;
+#else
     const auto controllerDatabase = std::filesystem::is_directory(args.ResourceRoot)
         ? (args.ResourceRoot / "gamecontrollerdb.txt").string()
         : Ship::Context::LocateFileAcrossAppDirs("gamecontrollerdb.txt");
+#endif
     if (!context->GetControlDeck()->GetConnectedPhysicalDeviceManager()->Initialize(controllerDatabase)) {
         throw std::runtime_error("failed to initialize SDL controller input");
     }

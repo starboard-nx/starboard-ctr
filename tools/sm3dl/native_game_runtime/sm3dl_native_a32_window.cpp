@@ -6,6 +6,7 @@
 #include "sm3dl_hang_guest_threads.h"
 #include "sm3dl_native_settings_menu_runtime.h"
 #include "sm3dl_switch_guard_alloc.h"
+#include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
 #include "sm3dl_title_plugin_loader.h"
 #include "starboard_title_hooks.h"
@@ -339,6 +340,11 @@ NativeA32WindowSession::~NativeA32WindowSession() {
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
 #if defined(__SWITCH__)
   // A run that left by an exception never reached Finish.
+  if (loadCpuBoostApplied) {
+    Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
+    loadCpuBoostApplied = false;
+  }
+  Sm3dlNativeGame::EndSwitchBootFastLoad();
   Sm3dlNativeGame::HangWatch::Stop();
 #endif
   StopRendering();
@@ -373,6 +379,11 @@ void NativeA32WindowSession::Finish() {
   Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
 #if defined(__SWITCH__)
+  if (loadCpuBoostApplied) {
+    Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
+    loadCpuBoostApplied = false;
+  }
+  Sm3dlNativeGame::EndSwitchBootFastLoad();
   // Before anything the watchdog's extra section reads goes away.
   Sm3dlNativeGame::HangWatch::Stop();
 #endif

@@ -6,6 +6,7 @@
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_guest_overrides.h"
 #include "sm3dl_switch_threads.h"
+#include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
 #include <cmath>
 #if defined(__SWITCH__)
@@ -986,16 +987,13 @@ void NativeA32WindowSession::Setup() {
     }
 #if defined(__SWITCH__)
     {
-      // config/cpu_boost_load (a file; "0" inside turns it off): the
-      // system's fast-load mode during loads. Opt-in: it cannot be tried in
-      // an emulator, and it lowers the GPU clock while it is on.
-      bool cpuBoostLoad = false;
-      std::ifstream cpuBoostConfig(titleHooks.Identity.SwitchConfigPath("cpu_boost_load"));
-      if (cpuBoostConfig) {
-        std::string text;
-        std::getline(cpuBoostConfig, text);
-        cpuBoostLoad = text.empty() || text[0] != '0';
-      }
+      // config/cpu_boost_load: official Horizon FastLoad (1785 MHz CPU) during
+      // non-3D area loading screens. Enabled by default unless set to "0" (and
+      // disabled for repeatable B57 benchmarks).
+      const bool cpuBoostLoad =
+          !throughputRepeatable &&
+          Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(
+              titleHooks.Identity.SwitchConfigPath("cpu_boost_load"));
       loadCpuBoost.SetEnabled(cpuBoostLoad && loadBoost.Enabled());
       std::fprintf(stderr, "SM3DL_CPU_BOOST_LOAD enabled=%d\n", loadCpuBoost.Enabled() ? 1 : 0);
     }
@@ -1297,7 +1295,7 @@ void NativeA32WindowSession::Setup() {
 #if defined(__SWITCH__)
   WriteSwitchBootStage("audio_runtime_initialized");
 #endif
-  drawStartupLoadingFrame("audio_runtime_initialized");
+  Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("audio_runtime_initialized");
   phaseStart = FastClockNow();
   auto &presentationScheduler = presentationSchedulerStorage.emplace(
       frameRateContract.SimulationRateHz,
@@ -1385,7 +1383,7 @@ void NativeA32WindowSession::Setup() {
       const auto waitStart = std::chrono::steady_clock::now();
       for (;;) {
         const auto sliceDeadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(33);
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
         processResult = RunUntilGuestWait(process, launch.WholeAotBlockBudget,
                                           nullptr, &sliceDeadline);
         if (processResult.Kind != Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded ||
@@ -1401,7 +1399,6 @@ void NativeA32WindowSession::Setup() {
                       waitSeconds);
         drawStartupLoadingFrame(nullptr, detailText, subFraction);
       }
-      drawStartupLoadingFrame("initial_guest_wait", "Waiting for the first frame");
     } else {
       processResult =
           RunUntilGuestWait(process, launch.WholeAotBlockBudget);
@@ -1412,6 +1409,11 @@ void NativeA32WindowSession::Setup() {
     phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
     RequireRunnableGuest(processResult);
   }
+#if defined(__SWITCH__)
+  // Drop startup FastLoad before entering the 3D render loop so GPU runs at
+  // full clock from the very first gameplay frame.
+  Sm3dlNativeGame::EndSwitchBootFastLoad();
+#endif
   timing = WindowDemoTimingState{};  // its default members read the clock here
   presentationPacingPolicy =
       Fast::Sm3dl::ResolvePresentationPacingPolicy(EffectiveFrameRateMode());

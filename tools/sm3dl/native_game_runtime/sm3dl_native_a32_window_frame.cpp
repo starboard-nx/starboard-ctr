@@ -18,6 +18,7 @@
 #include "sm3dl_native_room_shadow_shell.h"
 #include "sm3dl_switch_threads.h"
 #include "sm3dl_switch_clocks.h"
+#include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_heap_bin_check.h"
 #include "sm3dl_switch_guard_alloc.h"
@@ -950,7 +951,7 @@ bool NativeA32WindowSession::RunFrame() {
 #if defined(__SWITCH__)
       if (loadCpuBoostApplied) {
         (void)loadCpuBoost.Observe(false);
-        appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+        Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
         loadCpuBoostApplied = false;
         ++loadCpuBoostSwitches;
       }
@@ -4012,11 +4013,16 @@ void NativeA32WindowSession::RunGuestRefresh(
       processResult.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
           process.OnlyBackgroundThreadsReady());
 #if defined(__SWITCH__)
-  // config/cpu_boost_load: fast load while the loader threads have work.
-  if (const bool wanted = loadCpuBoost.Observe(refreshBoosted);
+  // config/cpu_boost_load: official FastLoad during non-3D area loads (pure
+  // loading screens have <= 8 tiny 2D draws; never lower GPU clock on 3D scenes).
+  const bool pureLoadingRefresh = refreshBoosted && refreshTraceDraws <= 8U;
+  if (const bool wanted = loadCpuBoost.Observe(pureLoadingRefresh);
       wanted != loadCpuBoostApplied) {
-    appletSetCpuBoostMode(wanted ? ApmCpuBoostMode_FastLoad
-                                 : ApmCpuBoostMode_Normal);
+    if (wanted) {
+      Sm3dlNativeGame::AcquireSwitchFastLoadBoost();
+    } else {
+      Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
+    }
     loadCpuBoostApplied = wanted;
     ++loadCpuBoostSwitches;
   }

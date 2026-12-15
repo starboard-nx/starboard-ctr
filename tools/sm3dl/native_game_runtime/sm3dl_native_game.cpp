@@ -28,6 +28,7 @@
 #include "sm3dl_native_game_launch_profile.h"
 #include "sm3dl_product_info.h"
 #include "sm3dl_native_a32_window.h"
+#include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
 #include "sm3dl_title_hooks.h"
 #if defined(STARBOARD_CUSTOM_TITLE_HOOKS_HEADER)
@@ -360,6 +361,13 @@ int main(int argc, char** argv) {
             return 0;
         }
         Sm3dlNativeGame::SwitchLoadingScreen::Instance().Start();
+        // Engage official Horizon FastLoad (1785 MHz CPU) through startup and
+        // initial guest boot; NativeA32WindowSession::Setup() releases it
+        // right before the first rendered frame so 3D gameplay always runs at
+        // full GPU clock. config/cpu_boost_load containing '0' disables it.
+        const bool switchBootFastLoad =
+            Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(titleId.SwitchConfigPath("cpu_boost_load"));
+        Sm3dlNativeGame::ScopedSwitchBootFastLoad bootFastLoadGuard(switchBootFastLoad);
         // config/exception_selftest (B46, off by default): throw and catch
         // once on the main thread and once on a worker thread and log one line
         // to stderr so the Switch build's unwinding can be verified on demand.

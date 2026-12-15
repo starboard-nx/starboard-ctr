@@ -19,8 +19,15 @@ class NativePreparationScreen {
     enum class Phase : uint8_t { Programs, FirstFrames, Done };
 
     // A frame within budget, and how many in a row end the first frames.
+    // On Switch with deko3d + precompiled shader packs there is no desktop
+    // pipeline/upscaler warm-up, so 2 steady frames avoid holding the loading
+    // screen unnecessarily (~400-500 ms faster launch).
     static constexpr double kSteadyFrameMilliseconds = 100.0;
+#if defined(__SWITCH__)
+    static constexpr uint32_t kSteadyFrames = 2U;
+#else
     static constexpr uint32_t kSteadyFrames = 10U;
+#endif
     // The first frames never hold the screen longer than this.
     static constexpr double kFirstFramesLimitSeconds = 30.0;
 

@@ -1,6 +1,10 @@
 #include "sm3dl_native_load_boost.h"
+#include "sm3dl_native_load_cpu_boost.h"
+#include "sm3dl_switch_cpu_boost.h"
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 
 namespace {
@@ -107,6 +111,41 @@ int main() {
     Require(ParseLoadBoostMilliseconds("0", -1.0) == 0.0 && ParseLoadBoostMilliseconds("3\n", -1.0) == 3.0 &&
                 ParseLoadBoostMilliseconds("bad", -1.0) == -1.0,
             "optional config sentinel parsing failed");
+    // Ref-counted Switch FastLoad tracker: nested scopes only toggle at 0 <-> 1.
+    {
+        Sm3dlNativeGame::SwitchFastLoadBoostTracker tracker;
+        Require(!tracker.Active() && tracker.Count() == 0U, "tracker must start inactive");
+        Require(tracker.Acquire(), "0->1 acquire must activate");
+        Require(!tracker.Acquire(), "1->2 nested acquire must not re-activate");
+        Require(tracker.Count() == 2U && tracker.Active(), "nested count mismatch");
+        Require(!tracker.Release(), "2->1 release must keep boost active");
+        Require(tracker.Active(), "tracker deactivated prematurely");
+        Require(tracker.Release(), "1->0 release must deactivate");
+        Require(!tracker.Active() && !tracker.Release(), "0->0 release must be a no-op");
+
+        // Config file parsing defaults to ON unless file starts with '0'.
+        const auto tmpDir = std::filesystem::temp_directory_path() / "sm3dl_cpu_boost_cfg_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir, ec);
+        const auto cfgPath = tmpDir / "cpu_boost_load";
+        Require(Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(cfgPath), "missing config must default ON");
+        { std::ofstream f(cfgPath); f << "0\n"; }
+        Require(!Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(cfgPath), "config '0' must disable");
+        { std::ofstream f(cfgPath); f << "1\n"; }
+        Require(Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(cfgPath), "config '1' must enable");
+        std::filesystem::remove_all(tmpDir, ec);
+
+        // NativeLoadCpuBoost hysteresis: on after kOnAfterRefreshes, off on first non-load refresh.
+        Sm3dlNativeGame::NativeLoadCpuBoost cpuBoost;
+        cpuBoost.SetEnabled(true);
+        for (uint32_t i = 0; i + 1U < Sm3dlNativeGame::NativeLoadCpuBoost::kOnAfterRefreshes; ++i) {
+            Require(!cpuBoost.Observe(true), "cpu boost turned on too early");
+        }
+        Require(cpuBoost.Observe(true), "cpu boost did not activate at threshold");
+        Require(!cpuBoost.Observe(false), "cpu boost did not turn off immediately on gameplay refresh");
+    }
+
     std::cout << "sm3dl_native_load_boost_tests: ok\n";
     return 0;
 }

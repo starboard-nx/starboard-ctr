@@ -5,6 +5,7 @@
 #include "pica_dvlb_extract.h"
 #include "sm3dl_native_pica_fragment_shader_gen.h"
 #include "sm3dl_native_pica_shader_gen.h"
+#include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
 
 #include <algorithm>
@@ -1670,10 +1671,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         }
     }
 
-    struct ScopedFastLoadBoost {
-        ScopedFastLoadBoost() noexcept { appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad); }
-        ~ScopedFastLoadBoost() noexcept { appletSetCpuBoostMode(ApmCpuBoostMode_Normal); }
-    } boostGuard;
+    const ScopedSwitchFastLoadBoost boostGuard(true);
 
     const auto totalStart = std::chrono::steady_clock::now();
     SwitchLoadingScreen::Instance().SetStage("preparing_shaders", "First-time setup: scanning game data...");
