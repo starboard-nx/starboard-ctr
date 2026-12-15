@@ -359,10 +359,12 @@ NativeA32TouchMapping MapHostPointerToNativeA32Touch(
             ? Sm3dl::Renderer::MapUiCenteredOverlayPoint(
                   hostWidth, hostHeight, presentationWidth, presentationHeight,
                   static_cast<float>(pointerX), static_cast<float>(pointerY))
-        : presentation == NativeA32TouchPresentation::LowerScreenPictureInPicture
+        : presentation == NativeA32TouchPresentation::LowerScreenPictureInPicture ||
+          presentation == NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight
             ? Sm3dl::Renderer::MapUiPictureInPicturePoint(
                   hostWidth, hostHeight, presentationWidth, presentationHeight,
-                  static_cast<float>(pointerX), static_cast<float>(pointerY))
+                  static_cast<float>(pointerX), static_cast<float>(pointerY),
+                  presentation == NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight)
             : Sm3dl::Renderer::MapUiPresentationPoint(
                   hostWidth, hostHeight, presentationWidth, presentationHeight,
                   static_cast<float>(pointerX), static_cast<float>(pointerY));

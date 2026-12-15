@@ -1229,7 +1229,8 @@ void DrawMenu(State& state, float width, float height) {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 constexpr float kUpdateToastDurationSeconds = 7.0F;
 
-void DrawUpdateToast(State& state, float width, float height, float bottomHudLift) {
+void DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
+                     bool overlayTopLeft) {
     if (state.TheMenu.Open()) return;
     std::string text;
     std::optional<std::chrono::steady_clock::time_point> started;
@@ -1268,10 +1269,13 @@ void DrawUpdateToast(State& state, float width, float height, float bottomHudLif
     const float gap = std::round(height * 0.010F);
     const float hudFont = std::max(15.0F, std::round(height / 36.0F));
     const float hudPillH = hudFont + std::round(hudFont * 0.28F) * 2.0F;
-    float bottomStack = bottomHudLift;
-    if (state.FpsCounter) bottomStack += hudPillH + gap;
-    if (state.GpuTime) bottomStack += hudPillH + gap;
-    const ImVec2 pMin(margin, std::round(height - margin - bottomStack - pillH));
+    float stack = overlayTopLeft ? 0.0F : bottomHudLift;
+    if (state.FpsCounter) stack += hudPillH + gap;
+    if (state.GpuTime) stack += hudPillH + gap;
+    const float pMinY = overlayTopLeft
+        ? std::round(margin + stack)
+        : std::round(height - margin - stack - pillH);
+    const ImVec2 pMin(margin, pMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
     const float radius = pillH * 0.5F;
     ImDrawList* list = ImGui::GetForegroundDrawList();
@@ -1519,13 +1523,14 @@ bool HoldsGame() {
     return state.Initialised && state.PauseGame && state.TheMenu.Open();
 }
 
-void Draw(uint32_t width, uint32_t height, float bottomHudLift) {
+void Draw(uint32_t width, uint32_t height, float bottomHudLift,
+          bool overlayTopLeft) {
     State& state = Get();
     if (!state.Initialised) return;
     const float w = static_cast<float>(width);
     const float h = static_cast<float>(height);
     if (state.GpuTime) {
-        // Bottom-left pill, stacked cleanly above the FPS pill when both are enabled.
+        // Corner pill stacked cleanly alongside the FPS pill when both are enabled.
         const float fontSize = std::max(15.0F, std::round(h / 36.0F));
         const float padX = std::round(fontSize * 0.55F);
         const float padY = std::round(fontSize * 0.28F);
@@ -1537,8 +1542,12 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift) {
         ImFont* font = ImGui::GetFont();
         const ImVec2 textSz =
             font != nullptr ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, text) : ImVec2(fontSize * 6.0F, fontSize);
-        const float stackY = bottomHudLift + (state.FpsCounter ? (pillH + gap) : 0.0F);
-        const ImVec2 pMin(margin, std::round(h - margin - stackY - pillH));
+        const float stackY =
+            (overlayTopLeft ? 0.0F : bottomHudLift) + (state.FpsCounter ? (pillH + gap) : 0.0F);
+        const float pMinY = overlayTopLeft
+            ? std::round(margin + stackY)
+            : std::round(h - margin - stackY - pillH);
+        const ImVec2 pMin(margin, pMinY);
         const ImVec2 pMax(pMin.x + textSz.x + padX * 2.0F, pMin.y + pillH);
         const float radius = pillH * 0.35F;
         ImDrawList* list = ImGui::GetForegroundDrawList();
@@ -1553,7 +1562,7 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift) {
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     else {
-        DrawUpdateToast(state, w, h, bottomHudLift);
+        DrawUpdateToast(state, w, h, bottomHudLift, overlayTopLeft);
     }
 #endif
 }

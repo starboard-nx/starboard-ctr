@@ -419,7 +419,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
                    const Sm3dlNativeGame::NativeA32SingleScreenTouchMapper
                        *singleScreenTouch = nullptr,
                    bool lowerScreenCenteredOverlay = false,
-                   bool guestMotionActive = true);
+                   bool guestMotionActive = true,
+                   bool lowerScreenPictureInPictureTopRight = false);
 
 Sm3dlNativeGame::NativeA32InputFrame ResolveNativeA32GuestInput(
     const Sm3dlNativeGame::NativeA32InputFrame &physical,

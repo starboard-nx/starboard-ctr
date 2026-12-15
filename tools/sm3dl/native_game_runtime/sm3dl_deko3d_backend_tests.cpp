@@ -886,6 +886,12 @@ void TestTransferAndScanout() {
           "shared colour VRAM keeps direct snapshot guard armed across frames");
   Require(ShouldKeepDirectSnapshotAfterPresent(false, Fast::Renderer3ds::PicaPresentationMode::PictureInPicture),
           "PiP secondary screen keeps direct snapshot guard armed across frames");
+  Require(ShouldKeepDirectSnapshotAfterPresent(
+              false, Fast::Renderer3ds::PicaPresentationMode::PictureInPictureTopRight),
+          "top-right PiP secondary screen keeps direct snapshot guard armed across frames");
+  Require(ShouldArmDirectSnapshot(
+              false, Fast::Renderer3ds::PicaPresentationMode::PictureInPictureTopRight),
+          "top-right PiP secondary screen arms CoW display snapshot");
   transfer.Flags = 0;
   transfer.OutputWidth = 240;
   plan = PlanPicaTransfer(transfer, 240, 400, 3.0F, 3.0F, 720, 1200);
@@ -1113,6 +1119,21 @@ void TestUiPlan() {
             "MapUiCenteredOverlayPoint maps center to (160, 120)");
     const auto outsidePt = Sm3dl::Renderer::MapUiCenteredOverlayPoint(1920U, 1080U, 320.0F, 240.0F, 10.0F, 10.0F);
     Require(!outsidePt.Inside, "MapUiCenteredOverlayPoint rejects points outside the overlay");
+    const auto pipBottom = Sm3dl::Renderer::PlaceUiPictureInPicture(1280U, 720U, 320.0F, 240.0F, false);
+    const auto pipTop = Sm3dl::Renderer::PlaceUiPictureInPicture(1280U, 720U, 320.0F, 240.0F, true);
+    Require(pipBottom.Valid() && pipTop.Valid() &&
+                std::abs(pipTop.Width - pipBottom.Width) < 0.01F &&
+                std::abs(pipTop.Height - pipBottom.Height) < 0.01F &&
+                std::abs(pipTop.X - pipBottom.X) < 0.01F &&
+                std::abs(pipTop.Y - 720.0F * 0.02F) < 0.01F,
+            "PlaceUiPictureInPicture topRight mirrors vertically to the top-right margin");
+    const auto pipTopHit =
+        Sm3dl::Renderer::MapUiPictureInPicturePoint(1280U, 720U, 320.0F, 240.0F, 1106.0F, 134.4F, true);
+    Require(pipTopHit.Inside && std::abs(pipTopHit.Y - 120.0F) < 0.1F,
+            "MapUiPictureInPicturePoint topRight maps top-right center");
+    const auto pipTopMiss =
+        Sm3dl::Renderer::MapUiPictureInPicturePoint(1280U, 720U, 320.0F, 240.0F, 1106.0F, 586.0F, true);
+    Require(!pipTopMiss.Inside, "MapUiPictureInPicturePoint topRight rejects bottom-right corner");
   }
 }
 

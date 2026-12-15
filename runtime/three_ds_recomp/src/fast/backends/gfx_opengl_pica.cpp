@@ -35,6 +35,7 @@
 #include "fast/renderer3ds/pica_composition_schedule.h"
 #include "fast/renderer3ds/pica_gl_shader_dialect.h"
 #include "sm3dl/renderer/pica_texture_decode.h"
+#include "sm3dl/renderer/ui_presentation_layout.h"
 #include "fast/sm3dl/pica_texture_predecode.h"
 #include "fast/sm3dl/pica_etc1_transcode.h"
 
@@ -5858,8 +5859,43 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
             if (std::abs(viewportHeight - windowHeight) <= 2) {
                 viewportHeight = windowHeight;
             }
-            const int viewportX = (windowWidth - viewportWidth) / 2;
-            const int viewportY = (windowHeight - viewportHeight) / 2;
+            int viewportX = (windowWidth - viewportWidth) / 2;
+            int viewportY = (windowHeight - viewportHeight) / 2;
+            const bool pipTopRight =
+                transfer.PresentationMode ==
+                GfxNativePicaPresentationMode::PictureInPictureTopRight;
+            const bool pip =
+                transfer.PresentationMode ==
+                    GfxNativePicaPresentationMode::PictureInPicture ||
+                pipTopRight;
+            const bool centeredOverlay =
+                transfer.PresentationMode ==
+                GfxNativePicaPresentationMode::CenteredOverlay;
+            if (pip || centeredOverlay) {
+                const auto overlayRect = centeredOverlay
+                    ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
+                          static_cast<uint32_t>(windowWidth),
+                          static_cast<uint32_t>(windowHeight),
+                          static_cast<float>(scanoutHeight),
+                          static_cast<float>(scanoutWidth))
+                    : ::Sm3dl::Renderer::PlaceUiPictureInPicture(
+                          static_cast<uint32_t>(windowWidth),
+                          static_cast<uint32_t>(windowHeight),
+                          static_cast<float>(scanoutHeight),
+                          static_cast<float>(scanoutWidth), pipTopRight);
+                if (overlayRect.Valid()) {
+                    viewportX = static_cast<int>(std::lround(overlayRect.X));
+                    viewportWidth = std::max(
+                        1, static_cast<int>(std::lround(overlayRect.Width)));
+                    viewportHeight = std::max(
+                        1, static_cast<int>(std::lround(overlayRect.Height)));
+                    // OpenGL viewport Y starts at the bottom edge of the window.
+                    viewportY = std::max(
+                        0, windowHeight -
+                               static_cast<int>(std::lround(overlayRect.Y)) -
+                               viewportHeight);
+                }
+            }
 
             GlPerf::Mark(GlPerf::Stage::Scanout);
             FlushDeferredWindowClear();
@@ -5880,8 +5916,11 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                 glDisable(GL_BLEND);
                 // Lean: the scanout below overwrites every pixel of a
                 // viewport that is the whole window (widescreen 16:9), so
-                // clearing it first is dead work.
-                if (!(mNativePica->Lean &&
+                // clearing it first is dead work. PiP and centered overlays
+                // draw over the already-presented primary screen and must not
+                // clear it either.
+                if (!pip && !centeredOverlay &&
+                    !(mNativePica->Lean &&
                       PicaGlScale::ScanoutCoversWindow(
                           viewportX, viewportY, viewportWidth,
                           viewportHeight, windowWidth, windowHeight))) {
@@ -5903,8 +5942,8 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                   (transferInputLinear != dontSwizzle)) ^
                  ((transfer.Flags & 1U) != 0U));
             // Opaque (top-screen) presentations may run the optional
-            // AA/FSR/sharpen chain; alpha overlays never do, as on PC.
-            if (!hasCrop &&
+            // AA/FSR/sharpen chain; overlays and secondary screens never do.
+            if (!hasCrop && !pip && !centeredOverlay &&
                 transfer.PresentationMode !=
                     GfxNativePicaPresentationMode::AlphaOverlay &&
                 mNativePica->Post.Config.ScanoutEffects()) {

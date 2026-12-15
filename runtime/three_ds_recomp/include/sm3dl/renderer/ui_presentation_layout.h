@@ -60,11 +60,12 @@ struct UiPresentationPoint {
 }
 
 // A second screen shown as picture-in-picture over the main one: a third of
-// the target height at native proportions, bottom-right, with a margin of 2%
-// of the height (the 3DS lower screen in non-SM3DL titles).
+// the target height at native proportions, in the bottom-right (or top-right
+// when topRight is true), with a margin of 2% of the height (the 3DS lower
+// screen in dual-screen titles).
 [[nodiscard]] inline UiPresentationRect PlaceUiPictureInPicture(
     std::uint32_t targetWidth, std::uint32_t targetHeight, float logicalWidth,
-    float logicalHeight) noexcept {
+    float logicalHeight, bool topRight = false) noexcept {
     if (targetWidth == 0U || targetHeight == 0U ||
         !(logicalWidth > 0.0F) || !(logicalHeight > 0.0F)) {
         return {};
@@ -80,7 +81,7 @@ struct UiPresentationPoint {
     }
     return {
         std::max(width - margin - presentWidth, 0.0F),
-        std::max(height - margin - presentHeight, 0.0F),
+        topRight ? margin : std::max(height - margin - presentHeight, 0.0F),
         presentWidth,
         presentHeight,
     };
@@ -183,10 +184,11 @@ struct UiPresentationPoint {
 // (PlaceUiPictureInPicture), in that screen's logical coordinates.
 [[nodiscard]] inline UiPresentationPoint MapUiPictureInPicturePoint(
     std::uint32_t targetWidth, std::uint32_t targetHeight, float logicalWidth,
-    float logicalHeight, float targetX, float targetY) noexcept {
+    float logicalHeight, float targetX, float targetY,
+    bool topRight = false) noexcept {
     const UiPresentationRect placed =
         PlaceUiPictureInPicture(targetWidth, targetHeight, logicalWidth,
-                                logicalHeight);
+                                logicalHeight, topRight);
     if (!placed.Valid() || !std::isfinite(targetX) ||
         !std::isfinite(targetY) || targetX < placed.X ||
         targetY < placed.Y || targetX >= placed.X + placed.Width ||

@@ -66,6 +66,12 @@ struct CtrTitleProfile {
     // Present the toggled lower screen as a large centered overlay (~76% height)
     // rather than a corner PiP, toggled with Minus (-) and quick-tab triggers.
     bool BottomScreenCenteredOverlay = false;
+    // Place the compact corner picture-in-picture in the top-right corner
+    // instead of bottom-right (keeps bottom-of-screen dialogue boxes clear).
+    bool BottomScreenCornerTopRight = false;
+    // Place the FPS, GPU time, and update toast corner pills in the top-left
+    // corner instead of bottom-left (keeps bottom-left HUD elements clear).
+    bool FpsCounterTopLeft = false;
     // Start with the bottom-screen overlay open (e.g. for File Select), then
     // auto-hide it once the title clears the lower screen entering gameplay.
     bool BottomScreenAutoHideAfterBoot = false;

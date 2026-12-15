@@ -92,9 +92,12 @@ using NativeA32TouchMapping = ThreeDsRecomp::Input::TouchMapping;
 enum class NativeA32TouchPresentation : uint8_t {
     NativeLowerScreen320x240,
     TopScreen400x240,
-    // The 320x240 lower screen as a picture-in-picture in the window's corner
-    // (PlaceUiPictureInPicture; a generic title's lower screen).
+    // The 320x240 lower screen as a picture-in-picture in the window's
+    // bottom-right corner (PlaceUiPictureInPicture).
     LowerScreenPictureInPicture,
+    // The 320x240 lower screen as a picture-in-picture in the window's
+    // top-right corner (PlaceUiPictureInPicture with topRight = true).
+    LowerScreenPictureInPictureTopRight,
     // The 320x240 lower screen as a large centered overlay
     // (PlaceUiCenteredOverlay; Map / Items / Gear / File Select).
     LowerScreenCenteredOverlay,

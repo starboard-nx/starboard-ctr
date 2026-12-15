@@ -1172,8 +1172,9 @@ bool NativeA32WindowSession::RunFrame() {
       }
       fpsCounter.Observe(fpsCounterNow);
     }
-    // Bottom-left pill: stays completely clear of the top-left Coin/World HUD
-    // and lifts above the bottom World Select strip on the World Map.
+    // Corner pill: bottom-left by default (clear of top-left HUD, lifted above
+    // the World Select strip on the World Map), or top-left when configured by
+    // the title profile (e.g. titles whose hearts/status sit in bottom-left).
     const float fontSize = std::max(15.0F, std::round(static_cast<float>(height) / 36.0F));
     const float padX = std::round(fontSize * 0.55F);
     const float padY = std::round(fontSize * 0.28F);
@@ -1183,7 +1184,10 @@ bool NativeA32WindowSession::RunFrame() {
                               ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, fpsCounter.Text())
                               : ImVec2(fontSize * 9.0F, fontSize);
     const float pillH = fontSize + padY * 2.0F;
-    const ImVec2 pMin(margin, std::round(static_cast<float>(height) - margin - bottomHudLift - pillH));
+    const float fpsMinY = titleProfile.FpsCounterTopLeft
+                              ? margin
+                              : std::round(static_cast<float>(height) - margin - bottomHudLift - pillH);
+    const ImVec2 pMin(margin, fpsMinY);
     const ImVec2 pMax(pMin.x + textSz.x + padX * 2.0F, pMin.y + pillH);
     const float radius = pillH * 0.35F;
     auto *drawList = ImGui::GetForegroundDrawList();
@@ -1200,14 +1204,17 @@ bool NativeA32WindowSession::RunFrame() {
     char abLabel[48];
     std::snprintf(abLabel, sizeof(abLabel), "test %u %s", abIndex,
                   Fast::PicaAbCycle::NameOfIndex(Fast::PicaAbCycle::GetConfig(), abIndex));
-    // Bottom-left corner: stack above the FPS pill if it is visible.
+    // Corner label: stack alongside the FPS pill if it is visible.
     const float abFont = std::max(16.0F, static_cast<float>(height) / 20.0F);
+    const float abMargin = std::round(static_cast<float>(height) * 0.024F);
     const float fpsStack = fpsCounterOn
                                ? (std::max(15.0F, std::round(static_cast<float>(height) / 36.0F)) * 1.56F +
                                   std::round(static_cast<float>(height) * 0.036F))
                                : 0.0F;
-    const ImVec2 abPosition(abFont * 0.5F,
-                            static_cast<float>(height) - abFont * 1.5F - bottomHudLift - fpsStack);
+    const float abY = titleProfile.FpsCounterTopLeft
+                          ? (abMargin + fpsStack)
+                          : (static_cast<float>(height) - abFont * 1.5F - bottomHudLift - fpsStack);
+    const ImVec2 abPosition(abFont * 0.5F, abY);
     auto *abList = ImGui::GetForegroundDrawList();
     abList->AddText(ImGui::GetFont(), abFont, ImVec2(abPosition.x + 2.0F, abPosition.y + 2.0F),
                     IM_COL32(0, 0, 0, 200), abLabel);
@@ -1290,7 +1297,8 @@ bool NativeA32WindowSession::RunFrame() {
     }
   }
   if (guiFrameActive) {
-    Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift);
+    Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
+                                               titleProfile.FpsCounterTopLeft);
   }
   renderStream.Submit([&] {
     window.StartFrame();
@@ -1392,7 +1400,8 @@ bool NativeA32WindowSession::RunFrame() {
                          lowerScreenPictureInPicture,
                          singleScreenTouch ? &singleScreenTouchMapper : nullptr,
                          lowerScreenCenteredOverlay,
-                         guestMotionActive);
+                         guestMotionActive,
+                         titleProfile.BottomScreenCornerTopRight);
   if (titleProfile.BottomScreenPictureInPicture &&
       titleProfile.BottomScreenCenteredOverlay &&
       !hostGuiVisible &&
@@ -5013,6 +5022,8 @@ void NativeA32WindowSession::PresentVisualFrame(
                       presentationRenderTargetNamespace, &renderError,
                       presentCenteredOverlay
                           ? Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay
+                      : titleProfile.BottomScreenCornerTopRight
+                          ? Sm3dl::Renderer::PicaPresentationMode::PictureInPictureTopRight
                           : Sm3dl::Renderer::PicaPresentationMode::PictureInPicture)) {
                 throw std::runtime_error(
                     "lower-screen picture-in-picture presentation "

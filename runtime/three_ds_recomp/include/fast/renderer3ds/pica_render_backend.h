@@ -166,12 +166,17 @@ BuildPicaCompositionDrawReference(const PicaDrawView& draw) noexcept {
 enum class PicaPresentationMode : uint8_t {
     Replace,
     AlphaOverlay,
-    // Over the presented frame in a corner of the window (a generic title's
-    // 3DS lower screen; PlaceUiPictureInPicture). Never the last presentation.
+    // Over the presented frame in the bottom-right corner of the window
+    // (a dual-screen title's 3DS lower screen; PlaceUiPictureInPicture). Never
+    // the last presentation.
     PictureInPicture,
     // Over the presented frame centered at ~76% height (PlaceUiCenteredOverlay)
     // for interactive maps, items, gear, and menus.
     CenteredOverlay,
+    // Over the presented frame in the top-right corner of the window
+    // (PlaceUiPictureInPicture with topRight = true) so bottom dialogue boxes
+    // stay unobstructed. Never the last presentation.
+    PictureInPictureTopRight,
 };
 
 struct PicaDisplayTransferView {

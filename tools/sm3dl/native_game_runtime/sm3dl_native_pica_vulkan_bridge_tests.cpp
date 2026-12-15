@@ -257,6 +257,18 @@ void TestBottomScreenPictureInPictureLayout() {
             "the picture-in-picture must be a third of the window height at 4:3");
     Require(near(wide.X, 1280.0F - 320.0F - 14.4F) && near(wide.Y, 720.0F - 240.0F - 14.4F),
             "the picture-in-picture must sit bottom-right with a 2% margin");
+    const auto topRight = PlaceUiPictureInPicture(1280U, 720U, 320.0F, 240.0F, true);
+    Require(near(topRight.Width, 320.0F) && near(topRight.Height, 240.0F) &&
+                near(topRight.X, 1280.0F - 320.0F - 14.4F) && near(topRight.Y, 14.4F),
+            "top-right picture-in-picture must keep size and sit top-right with a 2% margin");
+    const auto topRightHit =
+        Sm3dl::Renderer::MapUiPictureInPicturePoint(1280U, 720U, 320.0F, 240.0F, 1106.0F, 134.4F, true);
+    Require(topRightHit.Inside && near(topRightHit.X, 160.4F) && near(topRightHit.Y, 120.0F),
+            "top-right picture-in-picture point mapping must match placed rect");
+    const auto bottomRightMiss =
+        Sm3dl::Renderer::MapUiPictureInPicturePoint(1280U, 720U, 320.0F, 240.0F, 1106.0F, 586.0F, true);
+    Require(!bottomRightMiss.Inside,
+            "bottom-right point must not hit top-right picture-in-picture");
     const auto narrow = PlaceUiPictureInPicture(300U, 900U, 320.0F, 240.0F);
     Require(narrow.Valid() && narrow.X >= 0.0F && narrow.X + narrow.Width <= 300.0F &&
                 near(narrow.Width / narrow.Height, 320.0F / 240.0F),

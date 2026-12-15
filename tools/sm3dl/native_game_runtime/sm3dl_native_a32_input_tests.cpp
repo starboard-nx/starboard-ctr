@@ -894,6 +894,22 @@ int main(int argc, char** argv) {
                      NativeA32TouchPresentation::LowerScreenPictureInPicture),
                  false, false, 0, 0,
                  "a click on the top screen became a lower-screen touch");
+    // Top-right corner PiP sits at (945.6, 14.4) with size 320x240 in 720p.
+    RequireTouch(MapHostPointerToNativeA32Touch(
+                     1106, 135, 1280, 720, true,
+                     NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight),
+                 true, true, 160, 120,
+                 "the top-right picture-in-picture center did not map to native touch");
+    RequireTouch(MapHostPointerToNativeA32Touch(
+                     946, 15, 1280, 720, true,
+                     NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight),
+                 true, true, 0, 0,
+                 "the top-right picture-in-picture origin did not map to native touch");
+    RequireTouch(MapHostPointerToNativeA32Touch(
+                     1106, 586, 1280, 720, true,
+                     NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight),
+                 false, false, 0, 0,
+                 "bottom-right click should not hit top-right picture-in-picture");
     RequireTouch(MapHostPointerToNativeA32Touch(159, 360, 1280, 720, true),
                  false, false, 0, 0,
                  "left pillarbox accepted a native touch");

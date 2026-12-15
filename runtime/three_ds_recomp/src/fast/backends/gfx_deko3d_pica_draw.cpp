@@ -1561,7 +1561,10 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const uint32_t windowWidth = mDevice.Width();
     const uint32_t windowHeight = mDevice.Height();
     const bool overlay = transfer.PresentationMode == GfxNativePicaPresentationMode::AlphaOverlay;
-    const bool pip = transfer.PresentationMode == GfxNativePicaPresentationMode::PictureInPicture;
+    const bool pipTopRight =
+        transfer.PresentationMode == GfxNativePicaPresentationMode::PictureInPictureTopRight;
+    const bool pip =
+        transfer.PresentationMode == GfxNativePicaPresentationMode::PictureInPicture || pipTopRight;
     const bool centeredOverlay = transfer.PresentationMode == GfxNativePicaPresentationMode::CenteredOverlay;
     const bool hasCrop =
         transfer.ScanoutCropWidth > 0U && transfer.ScanoutCropHeight > 0U &&
@@ -1585,7 +1588,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
                   static_cast<float>(scanoutWidth))
             : ::Sm3dl::Renderer::PlaceUiPictureInPicture(
                   windowWidth, windowHeight, static_cast<float>(scanoutHeight),
-                  static_cast<float>(scanoutWidth));
+                  static_cast<float>(scanoutWidth), pipTopRight);
         if (overlayRect.Valid()) {
             placement.Viewport = {static_cast<int32_t>(std::lround(overlayRect.X)),
                                   static_cast<int32_t>(std::lround(overlayRect.Y)),

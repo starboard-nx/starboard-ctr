@@ -463,10 +463,14 @@ bool GfxRenderingAPIVulkan::ExecuteNativePicaDisplayGraph(
             descriptor = AllocateNativePicaScanoutDescriptorSet();
         }
         // Picture-in-picture loads the presented frame like an overlay and
-        // draws in a corner of it (a generic title's lower screen).
-        const bool pictureInPicture = !copyBoundary &&
+        // draws in a corner of it (a dual-screen title's lower screen).
+        const bool pictureInPictureTopRight = !copyBoundary &&
             transfer.PresentationMode ==
-                GfxNativePicaPresentationMode::PictureInPicture;
+                GfxNativePicaPresentationMode::PictureInPictureTopRight;
+        const bool pictureInPicture = !copyBoundary &&
+            (transfer.PresentationMode ==
+                 GfxNativePicaPresentationMode::PictureInPicture ||
+             pictureInPictureTopRight);
         const bool centeredOverlay = !copyBoundary &&
             transfer.PresentationMode ==
                 GfxNativePicaPresentationMode::CenteredOverlay;
@@ -3814,7 +3818,7 @@ bool GfxRenderingAPIVulkan::ExecuteNativePicaDisplayGraph(
             ? ::Sm3dl::Renderer::PlaceUiPictureInPicture(
                   mSwapchainExtent.width, mSwapchainExtent.height,
                   static_cast<float>(display.Height),
-                  static_cast<float>(display.Width))
+                  static_cast<float>(display.Width), pictureInPictureTopRight)
             : FitNativePicaPresentation(
                   mSwapchainExtent.width, mSwapchainExtent.height,
                   static_cast<float>(display.Height),

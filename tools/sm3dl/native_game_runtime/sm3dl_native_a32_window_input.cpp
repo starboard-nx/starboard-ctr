@@ -258,7 +258,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
                    const Sm3dlNativeGame::NativeA32SingleScreenTouchMapper
                        *singleScreenTouch,
                    bool lowerScreenCenteredOverlay,
-                   bool guestMotionActive) {
+                   bool guestMotionActive,
+                   bool lowerScreenPictureInPictureTopRight) {
   using namespace Sm3dlNativeGame;
   // The controller state SDL hands out is the one of its last update. That
   // update used to happen only when the render thread pumped the window's
@@ -702,8 +703,11 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
             ? Sm3dlNativeGame::NativeA32TouchPresentation::
                   LowerScreenCenteredOverlay
         : lowerScreenPictureInPicture
-            ? Sm3dlNativeGame::NativeA32TouchPresentation::
-                  LowerScreenPictureInPicture
+            ? (lowerScreenPictureInPictureTopRight
+                   ? Sm3dlNativeGame::NativeA32TouchPresentation::
+                         LowerScreenPictureInPictureTopRight
+                   : Sm3dlNativeGame::NativeA32TouchPresentation::
+                         LowerScreenPictureInPicture)
             : Sm3dlNativeGame::NativeA32TouchPresentation::
                   NativeLowerScreen320x240);
     frame.Hid.TouchX = touch.X;

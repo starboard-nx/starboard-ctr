@@ -40,9 +40,11 @@ bool Sample(SettingsMenu::Buttons buttons);
 // with 0. The state of the last sample: the frame loop asks before its poll.
 [[nodiscard]] bool HoldsGame();
 
-// Draws the menu (and the GPU time line) into ImGui's foreground list.
-// bottomHudLift shifts bottom-left overlays upward to clear bottom HUD bars.
-void Draw(uint32_t width, uint32_t height, float bottomHudLift = 0.0F);
+// Draws the menu (and the GPU time / update toast pills) into ImGui's
+// foreground list. bottomHudLift shifts bottom-left overlays upward to clear
+// bottom HUD bars; overlayTopLeft anchors corner pills at the top-left instead.
+void Draw(uint32_t width, uint32_t height, float bottomHudLift = 0.0F,
+          bool overlayTopLeft = false);
 
 // Button hints (CtrSingleScreenButtonHints) over the presented picture
 // (presentedWidth: its width in upper-screen pixels, 400 times the
