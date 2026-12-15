@@ -852,8 +852,26 @@ void NativeA32WindowSession::Setup() {
       if (wideFactor > 1.0F) {
         Fast::Sm3dl::SetNativeTopScreenTargetWidth(240U);
         auto& filter = widescreenFilterStorage.emplace(submissionQueue, picaMemoryView, wideFactor);
+        if (titleProfile.HasLowerHudRegions()) {
+          filter.SetLowerHudRegions(titleProfile.LowerHudRegions.data(),
+                                    titleProfile.LowerHudRegionCount,
+                                    titleProfile.LowerHudMinLowerDraws);
+        }
+        bool hudDebug = false;
+#if defined(__SWITCH__)
+        hudDebug = static_cast<bool>(std::ifstream(titleHooks.Identity.SwitchConfigPath("widescreen_hud_debug")));
+#else
+        if (const char* value = std::getenv("SM3DL_WIDESCREEN_HUD_DEBUG")) {
+          hudDebug = value[0] != '\0' && value[0] != '0';
+        }
+#endif
+        if (hudDebug) {
+          filter.SetDebugLog(true);
+        }
         picaFrontend.SetPacketSink(&filter);
-        std::fprintf(stderr, "SM3DL_WIDESCREEN_FILTER factor=%.4f\n", static_cast<double>(wideFactor));
+        std::fprintf(stderr, "SM3DL_WIDESCREEN_FILTER factor=%.4f lower_hud_regions=%u\n",
+                     static_cast<double>(wideFactor),
+                     static_cast<unsigned>(titleProfile.LowerHudRegionCount));
       }
     }
   }

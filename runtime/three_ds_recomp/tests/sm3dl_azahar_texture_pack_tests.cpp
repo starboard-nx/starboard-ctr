@@ -394,4 +394,50 @@ TEST_F(Sm3dlAzaharTexturePackTest, RejectsEscapingMaterialPathsAndNormalAlbedoCo
     EXPECT_EQ(runtime.Snapshot().LoadedMaterials, 0U);
 }
 
+TEST_F(AzaharTexturePackTest, FindsNestedPackJsonSkipsDotfilesAndReleasesCpuCache) {
+    using namespace Sm3dl::Renderer;
+    const auto dump = Root / "dump";
+    const auto packRoot = Root / "textures";
+    const auto nested = packRoot / "0004000000012300";
+    const auto macosx = packRoot / "__MACOSX";
+    std::filesystem::create_directories(nested);
+    std::filesystem::create_directories(macosx);
+
+    const std::vector<uint8_t> native(8U * 8U * 4U, 0x33U);
+    const uint64_t hash = ComputeAzaharTextureHash(8, 8, 0, 0, native, true);
+    const std::string pngName = MakeAzaharTextureFilename(8, 8, hash, 0, 0);
+
+    // Dump a valid PNG via the runtime, then move it + pack.json into a nested
+    // title-ID folder alongside AppleDouble and __MACOSX junk files.
+    {
+        AzaharTexturePackRuntime dumper;
+        dumper.Configure({.DumpTextures = true, .UserDirectory = Root, .DumpDirectory = dump});
+        dumper.WaitForPendingLoads();
+        (void)dumper.ResolveAndMaybeDump({8, 8, 0, 0, native, native});
+        dumper.WaitForPendingDumps();
+    }
+    std::filesystem::copy_file(dump / "pack.json", nested / "pack.json");
+    std::filesystem::copy_file(dump / pngName, nested / pngName);
+    { std::ofstream appleDouble(nested / ("._" + pngName)); appleDouble << "not a png"; }
+    { std::ofstream macJunk(macosx / pngName); macJunk << "not a png"; }
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = packRoot});
+    runtime.WaitForPendingLoads();
+    const auto status = runtime.Snapshot();
+    EXPECT_TRUE(status.PackConfigurationFound);
+    EXPECT_TRUE(status.PackUsesNewHash);
+    EXPECT_EQ(status.IndexedTextures, 1U);
+
+    (void)runtime.ResolveOrQueue({8, 8, 0, 0, native, native});
+    runtime.WaitForPendingLoads();
+    const auto polled = runtime.PollQueued(hash);
+    EXPECT_EQ(polled.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(polled.Replacement, nullptr);
+    EXPECT_EQ(runtime.Snapshot().LoadedTextures, 1U);
+
+    runtime.ReleaseCachedReplacement(hash);
+    EXPECT_EQ(runtime.Snapshot().LoadedTextures, 0U);
+}
+
 } // namespace

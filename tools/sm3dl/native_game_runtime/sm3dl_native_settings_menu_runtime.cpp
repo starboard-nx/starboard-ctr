@@ -236,16 +236,33 @@ std::vector<Row> MakeRows() {
     }
     {
         // Bottom screen layout for dual-screen titles with CenteredOverlay:
-        // "overlay" (default, removes file) or "corner" (writes "corner").
+        // - Titles with native LowerHudRegions: "HUD overlay" ("on" default / "off" clean 16:9).
+        // - Other dual-screen titles: "Bottom screen" ("overlay" default / "corner" PiP).
+        const auto& hooks = StarboardCtr::GetTitleHooks();
+        const bool nativeHud =
+            hooks.SelectProfile != nullptr && hooks.SelectProfile(std::nullopt).HasLowerHudRegions();
         Row row;
         row.Key = row.File = "bottom_screen_style";
-        row.Label = "Bottom screen";
+        row.Label = nativeHud ? "HUD overlay" : "Bottom screen";
         row.When = Applies::Now;
-        row.Values = {{"overlay", std::nullopt, 0U}, {"corner", std::string("corner"), 0U}};
+        if (nativeHud) {
+            row.Values = {{"on", std::nullopt, 0U}, {"off", std::string("off"), 0U}};
+        } else {
+            row.Values = {{"overlay", std::nullopt, 0U}, {"corner", std::string("corner"), 0U}};
+        }
         const auto text = ReadSetting("bottom_screen_style", "SM3DL_BOTTOM_SCREEN_STYLE");
         int value = 0;
-        if (text.has_value() && !text->empty() && ((*text)[0] == 'c' || (*text)[0] == 'C' || (*text)[0] == '1')) {
-            value = 1;
+        if (text.has_value() && !text->empty()) {
+            const char c = (*text)[0];
+            if (nativeHud) {
+                if ((c == 'o' || c == 'O') && text->size() >= 2U && ((*text)[1] == 'f' || (*text)[1] == 'F')) {
+                    value = 1;
+                } else if (c == '1' || c == 'h' || c == 'H' || c == 'c' || c == 'C') {
+                    value = 1;
+                }
+            } else if (c == 'c' || c == 'C' || c == '1') {
+                value = 1;
+            }
         }
         row.Configured = row.Current = value;
         rows.push_back(std::move(row));

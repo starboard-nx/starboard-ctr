@@ -4,6 +4,7 @@
 // Configures title-specific input shortcuts, single-screen layout, GSP frame
 // boundary detection, and host service policies.
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -101,6 +102,56 @@ struct CtrTitleProfile {
     };
     OverlayTabShortcut OverlayZlTab{};
     OverlayTabShortcut OverlayZrTab{};
+    // When true and BottomScreenCenteredOverlay is active, pressing Start (+)
+    // during gameplay passes Start to the title AND opens/closes the centered
+    // overlay (for titles whose native Start button opens a lower-screen menu
+    // dismissed by B or Start).
+    bool OverlayStartOpensModal = false;
+    // Lower-screen HUD widget region lifted directly onto the upper screen
+    // when the full bottom-screen modal overlay is hidden.
+    struct LowerHudRegion {
+        // Source bounds in lower-screen pixels (320x240, origin top-left).
+        float SrcLeft = 0.0F;
+        float SrcTop = 0.0F;
+        float SrcRight = 0.0F;
+        float SrcBottom = 0.0F;
+        // Maximum draw dimensions (lower-screen pixels) eligible for lifting;
+        // excludes full-screen backdrops, dim overlays, and wide panels.
+        float MaxDrawWidth = 120.0F;
+        float MaxDrawHeight = 120.0F;
+        // Minimum draw dimensions (lower-screen pixels), 0 = no minimum.
+        float MinDrawWidth = 0.0F;
+        float MinDrawHeight = 0.0F;
+        // Lower-screen anchor (AnchorX, AnchorY) lands on upper-screen
+        // (TargetX, TargetY) at Scale, anchored to WideSide (-1 = left,
+        // 0 = center, +1 = right edge of 16:9).
+        float AnchorX = 0.0F;
+        float AnchorY = 0.0F;
+        float TargetX = 0.0F;
+        float TargetY = 0.0F;
+        float Scale = 1.0F;
+        float WideSide = 1.0F;
+        // Optional scissor clip in lower-screen pixels applied before relocation
+        // (0 = no extra clip beyond the draw's own bounds).
+        bool ClipToSourceRegion = false;
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
+        }
+    };
+    static constexpr size_t kMaxLowerHudRegions = 8U;
+    std::array<LowerHudRegion, kMaxLowerHudRegions> LowerHudRegions{};
+    uint8_t LowerHudRegionCount = 0U;
+    // Minimum textured lower-screen draws required on a frame before lifting
+    // HUD regions (avoids lifting stray splash/transition draws).
+    uint32_t LowerHudMinLowerDraws = 0U;
+    [[nodiscard]] constexpr bool HasLowerHudRegions() const noexcept {
+        return LowerHudRegionCount > 0U;
+    }
+    constexpr void AddLowerHudRegion(const LowerHudRegion& region) noexcept {
+        if (LowerHudRegionCount < kMaxLowerHudRegions && region.Valid()) {
+            LowerHudRegions[LowerHudRegionCount++] = region;
+        }
+    }
     // Sub-rectangle display transfers run on GPU (SM3DL draws its bottom screen
     // into the lower lines of the upper render target).
     bool SubRectDisplayTransfers = true;
@@ -172,7 +223,7 @@ struct CtrCenteredOverlayTabController {
     static constexpr uint8_t kTapHoldRefreshes = 4U;
     static constexpr uint8_t kTabSwitchWaitRefreshes = 20U;
 
-    uint8_t ActiveTab = 0U; // 0 = base lower screen, 1 = ZL tab, 2 = ZR tab
+    uint8_t ActiveTab = 0U; // 0 = base lower screen, 1 = ZL tab, 2 = ZR tab, 3 = native Start modal
     bool RestoreVisibleAfterTab = false;
     uint16_t PendingTapX = 0U;
     uint16_t PendingTapY = 0U;
@@ -194,7 +245,8 @@ struct CtrCenteredOverlayTabController {
         const CtrTitleProfile::OverlayTabShortcut& zlTab,
         const CtrTitleProfile::OverlayTabShortcut& zrTab) const noexcept {
         return (ActiveTab == 1U && zlTab.CloseOverlayOnB) ||
-               (ActiveTab == 2U && zrTab.CloseOverlayOnB);
+               (ActiveTab == 2U && zrTab.CloseOverlayOnB) ||
+               (ActiveTab == 3U);
     }
 
     constexpr void QueueTap(uint16_t x, uint16_t y, uint8_t refreshes = kTapHoldRefreshes) noexcept {
@@ -219,7 +271,32 @@ struct CtrCenteredOverlayTabController {
                                     const CtrTitleProfile::OverlayTabShortcut& zlTab,
                                     const CtrTitleProfile::OverlayTabShortcut& zrTab,
                                     bool& visible, bool& cursorActive, bool& manualToggled,
-                                    bool keepBaseVisible = false) noexcept {
+                                    bool keepBaseVisible = false,
+                                    bool startOpensModal = false, bool startEdge = false,
+                                    bool closeBaseOnB = false, bool* outConsumeB = nullptr) noexcept {
+        if (outConsumeB != nullptr) {
+            *outConsumeB = false;
+        }
+        if (startOpensModal && startEdge) {
+            manualToggled = true;
+            if (visible && ActiveTab == 3U) {
+                visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
+                ActiveTab = 0U;
+                RestoreVisibleAfterTab = false;
+                cursorActive = false;
+            } else {
+                if (ActiveTab == 0U) {
+                    RestoreVisibleAfterTab = keepBaseVisible && visible;
+                }
+                visible = true;
+                ActiveTab = 3U;
+                PendingTapRefreshes = 0U;
+                ChainedWaitRefreshes = 0U;
+                ChainedTapRefreshes = 0U;
+                cursorActive = false;
+            }
+            return;
+        }
         if (backEdge) {
             manualToggled = true;
             if (visible) {
@@ -228,6 +305,8 @@ struct CtrCenteredOverlayTabController {
                     QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
                 } else if (ActiveTab == 2U && zrTab.HasCloseTouch()) {
                     QueueTap(zrTab.CloseTouchX, zrTab.CloseTouchY);
+                } else if (ActiveTab == 3U && zlTab.HasCloseTouch()) {
+                    QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
                 } else {
                     ChainedWaitRefreshes = 0U;
                     ChainedTapRefreshes = 0U;
@@ -246,7 +325,7 @@ struct CtrCenteredOverlayTabController {
         }
         if (zlTab.Enabled() && zlEdge) {
             manualToggled = true;
-            if (visible && ActiveTab == 1U) {
+            if (visible && (ActiveTab == 1U || ActiveTab == 3U)) {
                 if (zlTab.HasCloseTouch()) {
                     QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
                 }
@@ -277,7 +356,7 @@ struct CtrCenteredOverlayTabController {
                 ActiveTab = 0U;
                 RestoreVisibleAfterTab = false;
                 cursorActive = false;
-            } else if (visible && ActiveTab == 1U && zlTab.HasCloseTouch()) {
+            } else if (visible && (ActiveTab == 1U || ActiveTab == 3U) && zlTab.HasCloseTouch()) {
                 ActiveTab = 2U;
                 QueueCloseThenOpen(zlTab.CloseTouchX, zlTab.CloseTouchY, zrTab.TouchX, zrTab.TouchY);
             } else {
@@ -298,6 +377,15 @@ struct CtrCenteredOverlayTabController {
             cursorActive = false;
             ChainedWaitRefreshes = 0U;
             ChainedTapRefreshes = 0U;
+            return;
+        }
+        if (visible && bEdge && closeBaseOnB && ActiveTab == 0U && !keepBaseVisible) {
+            manualToggled = true;
+            visible = false;
+            cursorActive = false;
+            if (outConsumeB != nullptr) {
+                *outConsumeB = true;
+            }
         }
     }
 
@@ -349,7 +437,8 @@ struct CtrCenteredOverlayTabController {
     const CtrTitleProfile& profile, int bottomScreenStyle,
     bool autoHiddenAfterBoot) noexcept {
     return profile.BottomScreenCenteredOverlay &&
-           (bottomScreenStyle == 0 ||
+           (profile.HasLowerHudRegions() ||
+            bottomScreenStyle == 0 ||
             CtrBootOverlayPhaseActive(profile, autoHiddenAfterBoot));
 }
 

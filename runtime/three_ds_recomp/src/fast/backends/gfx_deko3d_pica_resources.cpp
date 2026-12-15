@@ -170,9 +170,6 @@ bool PicaResources::Init(Device& device) {
         return false;
     }
 
-    std::ifstream budget(SwitchPath("config/gl_texture_budget_mb"));
-    const std::string text((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
-    mBudgetBytes = PicaGlResidency::ParseBudgetBytes(text, PicaGlResidency::Policy{}.BudgetBytes);
     {
         bool enablePack = false;
         std::filesystem::path packDir;
@@ -201,7 +198,7 @@ bool PicaResources::Init(Device& device) {
             if (std::filesystem::is_directory(defaultDir, ec) && !ec) {
                 for (std::filesystem::directory_iterator it(defaultDir, ec), end; !ec && it != end; it.increment(ec)) {
                     const std::string name = it->path().filename().string();
-                    if (!name.empty() && name[0] != '.') {
+                    if (!name.empty() && name[0] != '.' && name != "__MACOSX") {
                         enablePack = true;
                         packDir = defaultDir;
                         autoDetected = true;
@@ -220,6 +217,10 @@ bool PicaResources::Init(Device& device) {
                 configuration.LoadDirectory.string().c_str());
         }
     }
+    std::ifstream budget(SwitchPath("config/gl_texture_budget_mb"));
+    const std::string text((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
+    const uint64_t defaultBudgetBytes = mTexturePack ? (256ULL << 20) : PicaGlResidency::Policy{}.BudgetBytes;
+    mBudgetBytes = PicaGlResidency::ParseBudgetBytes(text, defaultBudgetBytes);
     if (std::ifstream trim(SwitchPath("config/gl_uniform_trim")); trim) {
         std::string line;
         if (std::getline(trim, line) && !line.empty() && line[0] == '0') {
@@ -973,6 +974,7 @@ DkResHandle PicaResources::UploadReplacement(const Renderer3ds::PicaTextureView&
     ++mStats.TextureReplacements;
     const auto inserted = mTextures.emplace(key, texture).first;
     InvalidateTextureL1();
+    ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().ReleaseCachedReplacement(replacement.NativeHash);
     return dkMakeTextureHandle(inserted->second.ImageSlot, samplerSlot);
 }
 

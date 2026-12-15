@@ -262,6 +262,51 @@ struct PackState {
     std::unordered_map<std::string, std::vector<uint64_t>> MappedHashes;
 };
 
+std::filesystem::path FindPackJsonPath(const std::filesystem::path& loadDirectory) {
+    const auto rootPack = loadDirectory / "pack.json";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(rootPack, ec) && !ec) {
+        return rootPack;
+    }
+    if (!std::filesystem::is_directory(loadDirectory, ec) || ec) {
+        return rootPack;
+    }
+    // Many Citra/Azahar HD texture packs are unpacked with their Title ID
+    // directory intact (e.g. textures/0004000000054000/pack.json or
+    // textures/user/load/textures/<TitleID>/pack.json). Locate the shallowest
+    // nested pack.json (up to depth 4) so dropping the pack folder directly
+    // into textures/ preserves options like use_new_hash and flip_png_files.
+    std::vector<std::pair<int, std::filesystem::path>> candidates;
+    std::error_code scanEc;
+    for (std::filesystem::recursive_directory_iterator
+             it(loadDirectory, std::filesystem::directory_options::skip_permission_denied, scanEc),
+         end;
+         it != end && !scanEc; it.increment(scanEc)) {
+        const std::string name = it->path().filename().string();
+        if (name.empty() || name[0] == '.' || name == "__MACOSX") {
+            if (it->is_directory(ec)) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        const int depth = it.depth();
+        if (it->is_directory(ec)) {
+            if (depth >= 4) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (it->is_regular_file(ec) && Lowercase(name) == "pack.json") {
+            candidates.emplace_back(depth, it->path());
+        }
+    }
+    if (!candidates.empty()) {
+        std::sort(candidates.begin(), candidates.end());
+        return candidates.front().second;
+    }
+    return rootPack;
+}
+
 PackState ReadPackState(const std::filesystem::path& packPath, std::string* error) {
     PackState state;
     std::error_code existsError;
@@ -390,6 +435,13 @@ std::unordered_map<uint64_t, IndexedTexture> IndexTexturePack(const std::filesys
              iterator(loadDirectory, std::filesystem::directory_options::skip_permission_denied, scanError),
          end;
          iterator != end && !scanError; iterator.increment(scanError)) {
+        const std::string entryName = iterator->path().filename().string();
+        if (entryName.empty() || entryName[0] == '.' || entryName == "__MACOSX") {
+            if (iterator->is_directory(directoryError)) {
+                iterator.disable_recursion_pending();
+            }
+            continue;
+        }
         if (iterator->is_regular_file()) {
             files.push_back(iterator->path());
         }
@@ -400,6 +452,10 @@ std::unordered_map<uint64_t, IndexedTexture> IndexTexturePack(const std::filesys
     std::sort(files.begin(), files.end());
     materials = IndexAzaharPbrMaterials(loadDirectory, files, pack.MappedHashes);
     for (const auto& path : files) {
+        const std::string filename = Lowercase(path.filename().string());
+        if (filename.empty() || filename[0] == '.') {
+            continue;
+        }
         const std::string extension = Lowercase(path.extension().string());
         if (extension != ".png" && extension != ".dds" && extension != ".ktx") {
             continue;
@@ -409,7 +465,6 @@ std::unordered_map<uint64_t, IndexedTexture> IndexTexturePack(const std::filesys
         }
 
         std::vector<uint64_t> hashes;
-        const std::string filename = Lowercase(path.filename().string());
         if (const auto mapped = pack.MappedHashes.find(filename); mapped != pack.MappedHashes.end()) {
             hashes = mapped->second;
         }
@@ -454,6 +509,45 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     }
     auto pixels = std::make_shared<std::vector<uint8_t>>(decoded, decoded + static_cast<size_t>(byteCount));
     stbi_image_free(decoded);
+
+#if defined(__SWITCH__)
+    // Cap oversized HD pack PNGs (e.g. 4096x8192 = 128 MiB font atlases or
+    // 4096x4096 = 64 MiB textures) on Switch so a single texture cannot blow up
+    // staging blocks or exhaust VRAM budget while keeping sharp 1080p detail.
+    constexpr uint32_t kSwitchMaxDim = 2048U;
+    constexpr uint64_t kSwitchMaxBytes = 8ULL << 20;
+    uint32_t curW = static_cast<uint32_t>(width);
+    uint32_t curH = static_cast<uint32_t>(height);
+    while ((curW > kSwitchMaxDim || curH > kSwitchMaxDim ||
+            static_cast<uint64_t>(curW) * curH * 4ULL > kSwitchMaxBytes) &&
+           curW >= 2U && curH >= 2U) {
+        const uint32_t nextW = curW >> 1U;
+        const uint32_t nextH = curH >> 1U;
+        std::vector<uint8_t> down(static_cast<size_t>(nextW) * nextH * 4U);
+        const uint8_t* src = pixels->data();
+        for (uint32_t y = 0U; y < nextH; ++y) {
+            const uint8_t* row0 = src + static_cast<size_t>(y * 2U) * curW * 4U;
+            const uint8_t* row1 = src + static_cast<size_t>(y * 2U + 1U) * curW * 4U;
+            uint8_t* dst = down.data() + static_cast<size_t>(y) * nextW * 4U;
+            for (uint32_t x = 0U; x < nextW; ++x) {
+                const uint8_t* p00 = row0 + static_cast<size_t>(x * 2U) * 4U;
+                const uint8_t* p10 = p00 + 4U;
+                const uint8_t* p01 = row1 + static_cast<size_t>(x * 2U) * 4U;
+                const uint8_t* p11 = p01 + 4U;
+                uint8_t* out = dst + static_cast<size_t>(x) * 4U;
+                for (uint32_t c = 0U; c < 4U; ++c) {
+                    out[c] = static_cast<uint8_t>(
+                        (static_cast<uint32_t>(p00[c]) + p10[c] + p01[c] + p11[c] + 2U) >> 2U);
+                }
+            }
+        }
+        *pixels = std::move(down);
+        curW = nextW;
+        curH = nextH;
+    }
+    width = static_cast<int>(curW);
+    height = static_cast<int>(curH);
+#endif
 
     // Azahar flips PNGs into its bottom-left OpenGL staging layout. The
     // native NRI/Vulkan decoder already matches the on-disk dump layout,
@@ -633,6 +727,11 @@ class AzaharTexturePackRuntime::Impl {
         return PollLocked(hash);
     }
 
+    void ReleaseCachedReplacement(uint64_t hash) {
+        std::scoped_lock lock(mMutex);
+        mReplacementCache.erase(hash);
+    }
+
     AzaharMaterialResolveResult ResolveMaterialOrQueue(uint64_t hash, uint64_t expectedGeneration) {
         std::scoped_lock lock(mMutex);
         if (!mConfiguration.LoadCustomTextures || expectedGeneration != mGeneration) return {};
@@ -775,7 +874,7 @@ class AzaharTexturePackRuntime::Impl {
         std::unordered_map<uint64_t, IndexedTexture> index;
         std::unordered_map<uint64_t, IndexedAzaharPbrMaterial> materials;
         try {
-            pack = ReadPackState(loadDirectory / "pack.json", &error);
+            pack = ReadPackState(FindPackJsonPath(loadDirectory), &error);
             if (!error.empty()) throw std::runtime_error(error);
             index = IndexTexturePack(loadDirectory, pack, unsupported, materials, &error);
             if (!error.empty()) throw std::runtime_error(error);
@@ -1022,6 +1121,10 @@ AzaharTextureResolveResult
 AzaharTexturePackRuntime::PollQueued(
     uint64_t nativeHash) const {
     return mImpl->PollQueued(nativeHash);
+}
+
+void AzaharTexturePackRuntime::ReleaseCachedReplacement(uint64_t nativeHash) {
+    mImpl->ReleaseCachedReplacement(nativeHash);
 }
 
 AzaharMaterialResolveResult AzaharTexturePackRuntime::ResolveMaterialOrQueue(

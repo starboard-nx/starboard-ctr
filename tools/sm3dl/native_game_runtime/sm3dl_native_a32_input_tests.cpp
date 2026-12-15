@@ -1575,6 +1575,26 @@ int main(int argc, char** argv) {
                 CtrUseCenteredOverlayLayout(dual, 0, true) &&
                 !CtrUseCenteredOverlayLayout(dual, 1, true),
                 "Gameplay phase must use centered overlay for style 0 and corner PiP for style 1");
+
+        // Native single-screen HUD extraction (HasLowerHudRegions) always uses
+        // centered modals regardless of style (no corner PiP), and closeBaseOnB
+        // dismisses the base Map modal on B while consuming B.
+        dual.AddLowerHudRegion({250.0F, 0.0F, 320.0F, 32.0F, 72.0F, 36.0F, 0.0F, 0.0F,
+                                320.0F, 2.0F, 394.0F, 6.0F, 1.0F, 1.0F, false});
+        Require(dual.HasLowerHudRegions() &&
+                CtrUseCenteredOverlayLayout(dual, 0, true) &&
+                CtrUseCenteredOverlayLayout(dual, 1, true),
+                "HasLowerHudRegions must keep centered overlay layout for all styles");
+        ctrl.Reset();
+        visible = false;
+        ctrl.ApplyRisingEdges(true, false, false, false, zlTab, zrTab, visible, cursor, manual,
+                              false, false, false, true, nullptr);
+        Require(visible && ctrl.ActiveTab == 0U, "Minus opens base modal");
+        bool consumedB = false;
+        ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual,
+                              false, false, false, true, &consumedB);
+        Require(consumedB && !visible && ctrl.ActiveTab == 0U,
+                "closeBaseOnB must dismiss base modal and report B consumed");
     }
 
     std::error_code ignored;

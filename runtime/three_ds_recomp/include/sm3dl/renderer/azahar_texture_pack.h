@@ -167,6 +167,9 @@ class AzaharTexturePackRuntime final {
     ResolveOrQueue(const AzaharTextureRequest& request);
     [[nodiscard]] AzaharTextureResolveResult
     PollQueued(uint64_t nativeHash) const;
+    // Releases the CPU RGBA8 copy once the GPU backend has uploaded it so
+    // memory-constrained targets (Switch) do not hold both CPU and GPU copies.
+    void ReleaseCachedReplacement(uint64_t nativeHash);
     [[nodiscard]] AzaharMaterialResolveResult
     ResolveMaterialOrQueue(uint64_t nativeHash, uint64_t expectedGeneration);
     void ReportMaterialUploadFailure(uint64_t nativeHash, uint64_t generation, std::string error);

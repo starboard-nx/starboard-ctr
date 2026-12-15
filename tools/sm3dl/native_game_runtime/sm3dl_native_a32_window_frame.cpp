@@ -1026,14 +1026,17 @@ bool NativeA32WindowSession::RunFrame() {
       }
     } else if (titleProfile.BottomScreenCenteredOverlay &&
                bottomScreenStyleNow != bottomScreenStyleLast) {
-      // Switching to corner mode in Settings reveals the corner PiP right away
-      // once gameplay has started; during the boot File Select phase keep the
-      // centered boot menu until gameplay begins.
-      bottomScreenPictureInPictureVisible =
-          (!bootOverlayPhaseActive && bottomScreenStyleNow != 0) ||
-          (bottomScreenBootMenuOpened && !bottomScreenAutoHiddenAfterBoot);
-      bottomScreenOverlayTabs.Reset();
-      bottomScreenCursorActive = false;
+      // Titles with lifted LowerHudRegions always use centered modals; the
+      // toggle only controls whether floating HUD widgets are lifted onto the
+      // upper screen during play. Other dual-screen titles switch between
+      // centered overlay (0) and corner PiP (1).
+      if (!titleProfile.HasLowerHudRegions()) {
+        bottomScreenPictureInPictureVisible =
+            (!bootOverlayPhaseActive && bottomScreenStyleNow != 0) ||
+            (bottomScreenBootMenuOpened && !bottomScreenAutoHiddenAfterBoot);
+        bottomScreenOverlayTabs.Reset();
+        bottomScreenCursorActive = false;
+      }
       bottomScreenStyleLast = bottomScreenStyleNow;
     }
     if (titleProfile.BottomScreenOverlayMinBootDraws > 0U &&
@@ -1055,11 +1058,20 @@ bool NativeA32WindowSession::RunFrame() {
         widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
         widescreenFilterStorage->EmptyLowerTransferStreak() >= 15U) {
       bottomScreenAutoHiddenAfterBoot = true;
-      // In overlay mode auto-hide entering gameplay; in corner mode keep the
-      // lower screen visible so it transitions straight into the corner PiP.
-      bottomScreenPictureInPictureVisible = (bottomScreenStyleNow != 0);
+      // Titles with LowerHudRegions (and overlay mode on dual-screen titles)
+      // hide the modal entering gameplay; corner PiP mode keeps PiP visible.
+      bottomScreenPictureInPictureVisible =
+          !titleProfile.HasLowerHudRegions() && (bottomScreenStyleNow != 0);
       bottomScreenOverlayTabs.Reset();
       bottomScreenCursorActive = false;
+    }
+    if (widescreenFilterStorage.has_value()) {
+      const bool composeLowerHud =
+          titleProfile.HasLowerHudRegions() &&
+          (!titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot) &&
+          !bottomScreenPictureInPictureVisible &&
+          bottomScreenStyleNow == 0;
+      widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
     }
   }
 #if defined(__SWITCH__)
@@ -1416,6 +1428,11 @@ bool NativeA32WindowSession::RunFrame() {
     const bool zrDown = (padBtns & kPadZrBit) != 0U;
     const bool bDown = (physicalInputFrame.Hid.Buttons &
                         Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B)) != 0U;
+    const bool startDown = (physicalInputFrame.Hid.Buttons &
+                            Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Start)) != 0U;
+    const bool inGameplayModalMode =
+        !titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot;
+    bool consumeB = false;
     bottomScreenOverlayTabs.ApplyRisingEdges(
         backDown && !bottomScreenOverlayBackWasDown,
         zlDown && !bottomScreenOverlayZlWasDown,
@@ -1426,11 +1443,20 @@ bool NativeA32WindowSession::RunFrame() {
         bottomScreenPictureInPictureVisible,
         bottomScreenCursorActive,
         bottomScreenManualToggled,
-        !useCenteredOverlayLayout);
+        !useCenteredOverlayLayout,
+        titleProfile.OverlayStartOpensModal && inGameplayModalMode,
+        startDown && !bottomScreenOverlayStartWasDown,
+        titleProfile.HasLowerHudRegions() && inGameplayModalMode,
+        &consumeB);
+    if (consumeB) {
+      physicalInputFrame.Hid.Buttons &=
+          ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B);
+    }
     bottomScreenOverlayBackWasDown = backDown;
     bottomScreenOverlayZlWasDown = zlDown;
     bottomScreenOverlayZrWasDown = zrDown;
     bottomScreenOverlayBWasDown = bDown;
+    bottomScreenOverlayStartWasDown = startDown;
 
     const bool centeredOverlayInteractive =
         bottomScreenPictureInPictureVisible &&

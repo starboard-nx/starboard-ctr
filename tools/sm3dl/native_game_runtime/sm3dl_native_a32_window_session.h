@@ -823,6 +823,7 @@ private:
   bool bottomScreenOverlayZlWasDown = false;
   bool bottomScreenOverlayZrWasDown = false;
   bool bottomScreenOverlayBWasDown = false;
+  bool bottomScreenOverlayStartWasDown = false;
   bool bottomScreenAutoHiddenAfterBoot = false;
   bool bottomScreenBootMenuOpened = false;
   bool bottomScreenManualToggled = false;

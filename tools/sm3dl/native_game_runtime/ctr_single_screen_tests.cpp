@@ -3614,7 +3614,7 @@ void TestTitleParallaxConfigAndModes() {
 
     NativeA32Memory memory;
     Sm3dlPicaPhysicalMemoryView mem(memory, {});
-    Sm3dlNativePicaSubmissionQueue queue(mem);
+    Sm3dlNativePicaSubmissionQueue queue(mem, true);
     CtrSingleScreenComposer composer(queue, mem);
     Require(!composer.TitleParallaxEnabled() && !composer.TitleParallaxActive(),
             "composer must default to parallax Off");
@@ -3639,7 +3639,7 @@ void TestCtrWidescreenFilter() {
     std::string mapErr;
     Require(memory.MapRegion({"linear", kGuestBase, kMemorySize, true, false, {}}, &mapErr), mapErr);
     Sm3dlPicaPhysicalMemoryView mem(memory, std::vector<Sm3dlPicaPhysicalMemoryRegion>{{kPhysicalBase, kGuestBase, kMemorySize}});
-    Sm3dlNativePicaSubmissionQueue queue(mem);
+    Sm3dlNativePicaSubmissionQueue queue(mem, true);
     constexpr float kWide = 16.0F / 15.0F;
     CtrWidescreenFilter filter(queue, mem, kWide);
 
@@ -3768,6 +3768,121 @@ void TestCtrWidescreenFilter() {
                 Near(batch.Draws[4].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
             "centered dialogue box must anchor to 0.0");
     Require(batch.Draws[5].State.Viewport.WidePlacement == 1U, "shared-target lower draw must scale proportionally");
+
+    // 6b. Depthless stereo-perspective 2D UI overlays (e.g. NW4F/FLYT with
+    // depth_test=0, depth_write=1 leftover, color_write=RGBA -> 0x1F40):
+    // full-width dim scrim must stretch edge-to-edge without 1/kWide shrink,
+    // and left-corner HUD badge must anchor to +1.0.
+    {
+        auto scrimPkt = makePacket(-1.0F, -1.0F, 1.0F, 1.0F, true, 400U, true);
+        scrimPkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+        scrimPkt.Registers[0x107U] = 0x1F40U;
+        Require(filter.SubmitDrawPacket(scrimPkt), "stereo 2D scrim");
+        auto heartPkt = makePacket(-0.8F, 0.5F, -0.5F, 0.92F, true, 400U, true);
+        heartPkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+        heartPkt.Registers[0x107U] = 0x1F40U;
+        Require(filter.SubmitDrawPacket(heartPkt), "stereo 2D left HUD");
+        const auto uiBatch = queue.TakePendingBatch();
+        Require(uiBatch.Draws.size() == 2U, "expected 2 stereo 2D UI draws");
+        Require(uiBatch.Draws[0].State.Viewport.WidePlacement == 1U &&
+                    Near(uiBatch.Draws[0].Packet.VertexShader.FloatUniforms[87][1], 1.0F, 1e-4F),
+                "depthless stereo full-width scrim must stretch edge-to-edge without 1/kWide shrink");
+        Require(uiBatch.Draws[1].State.Viewport.WidePlacement == 2U &&
+                    Near(uiBatch.Draws[1].State.Viewport.WideCanvasShift, 1.0F, 1e-3F) &&
+                    Near(uiBatch.Draws[1].Packet.VertexShader.FloatUniforms[87][1], 1.0F, 1e-4F),
+                "depthless stereo corner HUD must anchor to +1.0 without 1/kWide shrink");
+    }
+
+    // 7. Lower-screen HUD composition with 2 upper passes (stereo left+right)
+    // sharing the same physical color target as the lower pass:
+    // - Frame 1 learns mUpperTransfersPerFrame = 2 and mSawLowerPassToSameTarget = true.
+    // - Frame 2 withholds the left-eye upper transfer, skips the right-eye pass,
+    //   lifts matching lower HUD draws onto the left-eye target, drops non-HUD
+    //   lower draws, and releases the composed upper transfer on lower transfer.
+    CtrTitleProfile::LowerHudRegion hudRegion{
+        252.0F, 0.0F, 320.0F, 34.0F, 72.0F, 36.0F, 0.0F, 0.0F,
+        320.0F, 2.0F, 394.0F, 6.0F, 1.0F, 1.0F, false};
+    filter.SetLowerHudRegions(&hudRegion, 1U, 2U);
+    filter.SetLowerHudComposeEnabled(true);
+
+    Sm3dlPicaDisplayTransfer upperXfer{};
+    upperXfer.InputAddress = kGuestBase + kColorOffset;
+    upperXfer.OutputAddress = kGuestBase + kLeftFramebufferOffsets[0];
+    upperXfer.InputSize = kUpperTransferSize;
+    upperXfer.OutputSize = kUpperTransferSize;
+    lowerXfer.InputAddress = kGuestBase + kColorOffset;
+    lowerXfer.OutputAddress = kGuestBase + kLowerFramebufferOffset;
+
+    Sm3dlPicaMemoryFillCommand colorClear{};
+    colorClear.Fills[0].StartAddress = kGuestBase + kColorOffset;
+    colorClear.Fills[0].EndAddress = kGuestBase + kColorOffset + 240U * 400U * 4U;
+    colorClear.Fills[0].Value = 0U;
+    colorClear.Fills[0].Control = 1U;
+
+    // Helper: lower NDC for presented [left..right, top..bottom] on 320x240 lower screen:
+    // top = 240 - (maxX + 1)*120 => maxX = (240 - top)/120 - 1; minX = (240 - bottom)/120 - 1
+    // left = 320 - (maxY + 1)*160 => maxY = (320 - left)/160 - 1; minY = (320 - right)/160 - 1
+    auto makeLowerRect = [&](float left, float top, float right, float bottom) {
+        const float minX = (240.0F - bottom) / 120.0F - 1.0F;
+        const float maxX = (240.0F - top) / 120.0F - 1.0F;
+        const float minY = (320.0F - right) / 160.0F - 1.0F;
+        const float maxY = (320.0F - left) / 160.0F - 1.0F;
+        return makePacket(minX, minY, maxX, maxY, false, 320U, true);
+    };
+
+    // Frame A (calibration): left upper + right upper + lower pass with 2 draws.
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "cal left");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "cal left xfer");
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "cal right");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "cal right xfer");
+    Require(filter.SubmitMemoryFill(colorClear, &deferred), "cal lower clear");
+    Require(filter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "cal lower hud");
+    Require(filter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 220.0F, 180.0F)), "cal lower map");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "cal lower xfer");
+    (void)queue.TakePendingBatch();
+
+    // Frame B (active composition): left upper withheld, right eye dropped,
+    // lower clear discarded, HUD lifted, map dropped, composed upper released.
+    const auto beforeStats = filter.Stats();
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "comp left");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "comp left xfer withheld");
+    Require(filter.SubmitMemoryFill(colorClear, &deferred), "comp right clear held");
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "comp right dropped");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "comp right xfer dropped");
+    Require(filter.SubmitMemoryFill(colorClear, &deferred), "comp lower clear held");
+    Require(filter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "comp lower hud lifted");
+    Require(filter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 220.0F, 180.0F)), "comp lower map dropped");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "comp lower xfer releases upper");
+
+    const auto afterStats = filter.Stats();
+    const auto compBatch = queue.TakePendingBatch();
+    Require(afterStats.ComposedLowerHudFrames == beforeStats.ComposedLowerHudFrames + 1U,
+            "expected 1 composed lower HUD frame");
+    Require(afterStats.DroppedRightEyeDraws == beforeStats.DroppedRightEyeDraws + 1U,
+            "expected 1 dropped right-eye draw");
+    Require(afterStats.LiftedLowerHudDraws == beforeStats.LiftedLowerHudDraws + 1U,
+            "expected 1 lifted lower HUD draw");
+    Require(afterStats.DroppedLowerHudDraws == beforeStats.DroppedLowerHudDraws + 1U,
+            "expected 1 dropped non-HUD lower draw");
+    Require(compBatch.Draws.size() == 2U, "expected only left-eye 3D + lifted HUD draw in composed batch");
+    Require(compBatch.Draws[1].State.Viewport.WidePlacement == 2U &&
+                Near(compBatch.Draws[1].State.Viewport.WideCanvasShift, -1.0F, 1e-3F),
+            "lifted HUD draw must anchor to right edge (-1.0)");
+    Require(compBatch.DisplayTransfers.size() == 1U &&
+                compBatch.DisplayTransfers[0].Transfer.OutputSize == kUpperTransferSize,
+            "composed frame must release only the withheld upper transfer");
+
+    // Frame C (modal open -> compose disabled): lower draws pass through un-dropped.
+    filter.SetLowerHudComposeEnabled(false);
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "modal left");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "modal left xfer");
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "modal right");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "modal right xfer");
+    Require(filter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 220.0F, 180.0F)), "modal map visible");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "modal lower xfer");
+    const auto modalBatch = queue.TakePendingBatch();
+    Require(modalBatch.Draws.size() == 3U && modalBatch.DisplayTransfers.size() == 3U,
+            "disabled HUD composition must forward full upper and lower passes for modals");
 }
 
 void TestMapRevealWipeAndFileSelectFade() {

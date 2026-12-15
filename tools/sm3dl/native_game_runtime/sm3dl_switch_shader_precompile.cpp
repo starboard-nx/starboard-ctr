@@ -1078,6 +1078,15 @@ void CollectNw4fFlytFragmentRegs(UniqueRegCollector& collector) {
         templates.push_back(std::move(r));
     }
     {
+        // tex0.rgb, tex0.a -> mix(prev, const1, tex1.aaa), tex1.a * prev
+        RegMap r = makeFlytTail(0x3U, 0x2200U);
+        SetReg(r, 0x0C0U, 0x0FF30FF3U);
+        SetReg(r, 0x0C8U, 0x0FF404FEU);
+        SetReg(r, 0x0C9U, 0x00000200U); // src2 rgb = tex1.aaa
+        SetReg(r, 0x0CAU, 0x00010004U); // rgb INTERPOLATE, alpha MODULATE
+        templates.push_back(std::move(r));
+    }
+    {
         // tex0.rgb, tex0.a -> mix(prev, tex1.rgb, tex1.aaa), tex1.a * prev
         RegMap r = makeFlytTail(0x3U, 0x2200U);
         SetReg(r, 0x0C0U, 0x0FF30FF3U);
