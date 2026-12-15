@@ -401,9 +401,11 @@ int main() {
     for (const auto* run : {&withWorker, &renderOnly}) {
         Require(total(*run) <= total(serial) + 512.0,
                 "deferred planning allocates per draw beyond the serial build");
-        // Batches are recycled: a handful ever allocated, none left alive.
+        // Batches are recycled: bounded by kPooledBatches (8), none left alive or queued.
         Require(run->Stats.AllocatedBatches <= 8U && run->Stats.LiveBatches == 0U &&
-                    run->Stats.PooledBatches <= 4U && run->Stats.QueuedBatches == 0U,
+                    run->Stats.PooledBatches <= 8U &&
+                    run->Stats.PooledBatches <= run->Stats.AllocatedBatches &&
+                    run->Stats.QueuedBatches == 0U,
                 "deferred batches are not recycled");
         Require(run->Stats.DeferredDraws == kFrames * kDrawsPerFrame &&
                     run->Stats.WorkerBuilds + run->Stats.ConsumerBuilds ==
