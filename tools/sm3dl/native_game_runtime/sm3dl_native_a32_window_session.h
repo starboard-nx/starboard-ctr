@@ -829,6 +829,11 @@ private:
   bool bottomScreenManualToggled = false;
   int bottomScreenStyleLast = -1;
   Sm3dlNativeGame::CtrCenteredOverlayTabController bottomScreenOverlayTabs{};
+  bool bottomScreenOverlayInputActive = false;
+  bool bottomScreenOverlayConsumeB = false;
+  bool bottomScreenOverlaySyntheticTouch = false;
+  uint16_t bottomScreenOverlaySyntheticTouchX = 0U;
+  uint16_t bottomScreenOverlaySyntheticTouchY = 0U;
   bool bottomScreenCursorActive = false;
   float bottomScreenCursorX = 160.0F;
   float bottomScreenCursorY = 120.0F;

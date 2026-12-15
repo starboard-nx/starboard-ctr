@@ -221,7 +221,7 @@ inline CtrTitleProfile SelectCtrTitleProfile(std::optional<uint64_t> titleId) {
 // Kept pure and header-only so host unit tests exercise every transition.
 struct CtrCenteredOverlayTabController {
     static constexpr uint8_t kTapHoldRefreshes = 4U;
-    static constexpr uint8_t kTabSwitchWaitRefreshes = 20U;
+    static constexpr uint8_t kTabSwitchWaitRefreshes = 45U;
 
     uint8_t ActiveTab = 0U; // 0 = base lower screen, 1 = ZL tab, 2 = ZR tab, 3 = native Start modal
     bool RestoreVisibleAfterTab = false;

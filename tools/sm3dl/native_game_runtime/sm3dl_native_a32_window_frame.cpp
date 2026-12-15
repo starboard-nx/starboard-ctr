@@ -1273,10 +1273,10 @@ bool NativeA32WindowSession::RunFrame() {
       if (bootOverlayPhaseActive) {
         hintBuf = "D-Pad / A: Select   R-Stick + A: Touch";
       } else {
-        hintBuf =
-            bottomScreenOverlayTabs.ClosesOnB(titleProfile.OverlayZlTab, titleProfile.OverlayZrTab)
-                ? "[B]/[-] Close"
-                : "[-] Close";
+        const bool closesOnB =
+            bottomScreenOverlayTabs.ClosesOnB(titleProfile.OverlayZlTab, titleProfile.OverlayZrTab) ||
+            titleProfile.HasLowerHudRegions();
+        hintBuf = closesOnB ? "[B]/[-] Close" : "[-] Close";
         if (titleProfile.OverlayZlTab.Enabled()) {
           hintBuf += "   ZL: ";
           hintBuf += (titleProfile.OverlayZlTab.Label != nullptr && titleProfile.OverlayZlTab.Label[0] != '\0')
@@ -1414,22 +1414,41 @@ bool NativeA32WindowSession::RunFrame() {
                          lowerScreenCenteredOverlay,
                          guestMotionActive,
                          titleProfile.BottomScreenCornerTopRight);
+  bottomScreenOverlayInputActive = false;
+  bottomScreenOverlayConsumeB = false;
+  bottomScreenOverlaySyntheticTouch = false;
   if (titleProfile.BottomScreenPictureInPicture &&
       titleProfile.BottomScreenCenteredOverlay &&
       !hostGuiVisible &&
       !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput()) {
+    bottomScreenOverlayInputActive = true;
     constexpr uint32_t kPadBackBit = 1U << 4U;
     constexpr uint32_t kPadR3Bit = 1U << 8U;
     constexpr uint32_t kPadZlBit = 1U << 30U;
     constexpr uint32_t kPadZrBit = 1U << 31U;
     const uint32_t padBtns = nativeControlPollingState.PreviousControllerButtons;
-    const bool backDown = (padBtns & kPadBackBit) != 0U;
-    const bool zlDown = (padBtns & kPadZlBit) != 0U;
-    const bool zrDown = (padBtns & kPadZrBit) != 0U;
-    const bool bDown = (physicalInputFrame.Hid.Buttons &
-                        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B)) != 0U;
-    const bool startDown = (physicalInputFrame.Hid.Buttons &
-                            Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Start)) != 0U;
+    const uint32_t effectiveHidButtons =
+        inputTimeline.Enabled()
+            ? inputTimeline.Sample(frameCount, runFrameCount).Hid.Buttons
+            : physicalInputFrame.Hid.Buttons;
+    const uint32_t selectMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Select);
+    const uint32_t zlMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Zl);
+    const uint32_t zrMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Zr);
+    const uint32_t bMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B);
+    const uint32_t startMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Start);
+    const bool backDown =
+        ((padBtns & kPadBackBit) != 0U) || ((effectiveHidButtons & selectMask) != 0U);
+    const bool zlDown =
+        ((padBtns & kPadZlBit) != 0U) || ((effectiveHidButtons & zlMask) != 0U);
+    const bool zrDown =
+        ((padBtns & kPadZrBit) != 0U) || ((effectiveHidButtons & zrMask) != 0U);
+    const bool bDown = (effectiveHidButtons & bMask) != 0U;
+    const bool startDown = (effectiveHidButtons & startMask) != 0U;
     const bool inGameplayModalMode =
         !titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot;
     bool consumeB = false;
@@ -1448,9 +1467,9 @@ bool NativeA32WindowSession::RunFrame() {
         startDown && !bottomScreenOverlayStartWasDown,
         titleProfile.HasLowerHudRegions() && inGameplayModalMode,
         &consumeB);
+    bottomScreenOverlayConsumeB = consumeB;
     if (consumeB) {
-      physicalInputFrame.Hid.Buttons &=
-          ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B);
+      physicalInputFrame.Hid.Buttons &= ~bMask;
     }
     bottomScreenOverlayBackWasDown = backDown;
     bottomScreenOverlayZlWasDown = zlDown;
@@ -1510,11 +1529,17 @@ bool NativeA32WindowSession::RunFrame() {
       physicalInputFrame.Hid.Buttons &=
           ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Zr);
     }
+    const bool hadPhysicalTouch = physicalInputFrame.Hid.TouchPressed;
     bottomScreenOverlayTabs.ApplySyntheticTouch(
         guestRefreshesDue != 0U,
         physicalInputFrame.Hid.TouchPressed,
         physicalInputFrame.Hid.TouchX,
         physicalInputFrame.Hid.TouchY);
+    if (!hadPhysicalTouch && physicalInputFrame.Hid.TouchPressed) {
+      bottomScreenOverlaySyntheticTouch = true;
+      bottomScreenOverlaySyntheticTouchX = physicalInputFrame.Hid.TouchX;
+      bottomScreenOverlaySyntheticTouchY = physicalInputFrame.Hid.TouchY;
+    }
   }
   // Each change made in the settings menu goes into logs/perf.txt, so a log
   // shows which settings a stretch of play had.
@@ -2993,6 +3018,27 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
            singleScreenComposerStorage->Scene() ==
                Sm3dlNativeGame::CtrSingleScreenScene::Map),
       &reserveItemShortcutState);
+  if (inputTimeline.Enabled() && bottomScreenOverlayInputActive) {
+    inputFrame.Hid.Buttons &=
+        ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Select);
+    if (titleProfile.OverlayZlTab.Enabled()) {
+      inputFrame.Hid.Buttons &=
+          ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Zl);
+    }
+    if (titleProfile.OverlayZrTab.Enabled()) {
+      inputFrame.Hid.Buttons &=
+          ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Zr);
+    }
+    if (bottomScreenOverlayConsumeB) {
+      inputFrame.Hid.Buttons &=
+          ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B);
+    }
+    if (bottomScreenOverlaySyntheticTouch && !inputFrame.Hid.TouchPressed) {
+      inputFrame.Hid.TouchPressed = true;
+      inputFrame.Hid.TouchX = bottomScreenOverlaySyntheticTouchX;
+      inputFrame.Hid.TouchY = bottomScreenOverlaySyntheticTouchY;
+    }
+  }
   // ZL/ZR also crouch on titles that do not read them (ctr_title_profile.h).
   // Switch: config/zlzr_as_lr containing 0 turns it off; desktop:
   // SM3DL_ZLZR_AS_LR=0.
