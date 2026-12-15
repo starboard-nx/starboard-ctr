@@ -761,14 +761,41 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
             }
             // 3. Two point lights with distance attenuation (L0, L1: PT+ATT).
             if (hasMultiLight) {
-                RegMap pt2 = regs;
-                SetReg(pt2, 0x149U, 0U);
-                SetReg(pt2, 0x159U, 0U);
-                SetReg(pt2, 0x1C2U, 1U);
-                SetReg(pt2, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U)));
-                SetReg(pt2, 0x1D9U, 0x76543210U);
-                SortRegs(pt2);
-                fragRegs.Add(std::move(pt2), altWeight, false);
+                {
+                    RegMap pt2 = regs;
+                    SetReg(pt2, 0x149U, 0U);
+                    SetReg(pt2, 0x159U, 0U);
+                    SetReg(pt2, 0x1C2U, 1U);
+                    SetReg(pt2, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U)));
+                    SetReg(pt2, 0x1D9U, 0x76543210U);
+                    SortRegs(pt2);
+                    emitWithScale(pt2, altWeight, false, false);
+                }
+                // 4. Two point lights (L0, L1: PT+ATT) + directional light (L2: DIR).
+                {
+                    RegMap pt2Dir = regs;
+                    SetReg(pt2Dir, 0x149U, 0U);
+                    SetReg(pt2Dir, 0x159U, 0U);
+                    SetReg(pt2Dir, 0x169U, 1U);
+                    SetReg(pt2Dir, 0x1C2U, 2U);
+                    SetReg(pt2Dir, 0x1C4U,
+                           (reg1C4 & ~((1U << 24U) | (1U << 25U))) | (1U << 26U));
+                    SetReg(pt2Dir, 0x1D9U, 0x76543210U);
+                    SortRegs(pt2Dir);
+                    emitWithScale(pt2Dir, altWeight, false, false);
+                }
+                // 5. Three point lights with distance attenuation (L0, L1, L2: PT+ATT).
+                {
+                    RegMap pt3 = regs;
+                    SetReg(pt3, 0x149U, 0U);
+                    SetReg(pt3, 0x159U, 0U);
+                    SetReg(pt3, 0x169U, 0U);
+                    SetReg(pt3, 0x1C2U, 2U);
+                    SetReg(pt3, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U) | (1U << 26U)));
+                    SetReg(pt3, 0x1D9U, 0x76543210U);
+                    SortRegs(pt3);
+                    emitWithScale(pt3, altWeight, false, false);
+                }
             }
         }
     }

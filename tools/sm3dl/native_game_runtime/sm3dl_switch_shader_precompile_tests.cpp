@@ -375,6 +375,8 @@ void RunSyntheticTests() {
         Require(advStats.UniqueVertexJobs >= 1U, "SPBD pre-baked VSH command list must emit vertex shader job");
         bool sawBumpTex0UnsignedD0 = false;
         bool sawPtAndDir = false;
+        bool sawPt2AndDir = false;
+        bool sawPt3 = false;
         bool sawSpbdAlphaTest = false;
         for (const auto& j : advJobs) {
             if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
@@ -384,6 +386,17 @@ void RunSyntheticTests() {
                 if (j.Glsl.find("lighting_position[0].xyz + pica_view") != std::string::npos &&
                     j.Glsl.find("lighting_position[1].xyz;") != std::string::npos) {
                     sawPtAndDir = true;
+                }
+                if (j.Glsl.find("lighting_position[0].xyz + pica_view") != std::string::npos &&
+                    j.Glsl.find("lighting_position[1].xyz + pica_view") != std::string::npos &&
+                    j.Glsl.find("lighting_position[2].xyz;") != std::string::npos) {
+                    sawPt2AndDir = true;
+                }
+                if (j.Glsl.find("lighting_position[0].xyz + pica_view") != std::string::npos &&
+                    j.Glsl.find("lighting_position[1].xyz + pica_view") != std::string::npos &&
+                    j.Glsl.find("lighting_position[2].xyz + pica_view") != std::string::npos &&
+                    j.Glsl.find("pica_lighting_lut_unsigned(18,") != std::string::npos) {
+                    sawPt3 = true;
                 }
             }
             if (j.Glsl.find("pica_tex_sample0.r") != std::string::npos &&
@@ -395,6 +408,10 @@ void RunSyntheticTests() {
                 "BCH must decode bumpMode(+0xA6)/bumpTex(+0xA7) on tex0 and apply cross-file H3DLUT IsAbsolute");
         Require(sawPtAndDir,
                 "BCH with LightSet point lights must emit attenuated point + directional 2-light shader variant");
+        Require(sawPt2AndDir,
+                "BCH with multi-light LightSets must emit 2 attenuated point + directional 3-light shader variant");
+        Require(sawPt3,
+                "BCH with multi-light LightSets must emit 3 attenuated point-light shader variant");
         Require(sawSpbdAlphaTest,
                 "SPBD TEV + MATC extraction must emit particle fragment shader with alpha test");
     }
