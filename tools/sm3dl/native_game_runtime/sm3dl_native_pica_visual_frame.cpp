@@ -2734,7 +2734,10 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
             totals[reading] += std::min(best, 1.0e6F);
         }
     }
-    const auto& cost = scratch.Cost[totals[1] < totals[0] ? 1U : 0U];
+    const size_t bestReading = totals[1] < totals[0] ? 1U : 0U;
+    const auto& cost = scratch.Cost[bestReading];
+    const auto& currentPlaces = scratch.Current[bestReading];
+    const auto& previousPlaces = scratch.Previous[bestReading];
     auto& closest = scratch.Closest;
     closest.resize(currentCount);
     for (size_t c = 0; c < currentCount; ++c) {
@@ -2751,6 +2754,11 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
             return false;
         }
     }
+    const auto candidateOrder = [](const PlacePairingScratch::Candidate& x, const PlacePairingScratch::Candidate& y) {
+        if (x.Cost != y.Cost) return x.Cost < y.Cost;
+        if (x.Current != y.Current) return x.Current < y.Current;
+        return x.Previous < y.Previous;
+    };
     auto& candidates = scratch.Candidates;
     candidates.clear();
     for (size_t c = 0; c < currentCount; ++c)
@@ -2759,25 +2767,102 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
                 candidates.push_back({cost[c * previousCount + p], static_cast<uint32_t>(c), static_cast<uint32_t>(p)});
     // Closest first; equal costs by index, so two groups with the same rows
     // (the two passes of the shadow volumes) get the same pairs.
-    std::sort(candidates.begin(), candidates.end(),
-              [](const PlacePairingScratch::Candidate& x, const PlacePairingScratch::Candidate& y) {
-                  if (x.Cost != y.Cost) return x.Cost < y.Cost;
-                  if (x.Current != y.Current) return x.Current < y.Current;
-                  return x.Previous < y.Previous;
-              });
+    std::sort(candidates.begin(), candidates.end(), candidateOrder);
     scratch.CurrentTaken.assign(currentCount, 0U);
     scratch.PreviousTaken.assign(previousCount, 0U);
-    for (const auto& candidate : candidates) {
-        if (scratch.CurrentTaken[candidate.Current] || scratch.PreviousTaken[candidate.Previous]) continue;
-        const size_t previousIndex = previousIndices[candidate.Previous].second;
-        const size_t currentIndex = currentIndices[candidate.Current].second;
-        if (!HaveMatchingStructuralLayout(previousDraws[previousIndex], currentDraws[currentIndex])) continue;
-        scratch.CurrentTaken[candidate.Current] = 1U;
-        scratch.PreviousTaken[candidate.Previous] = 1U;
-        previousByCurrent[currentIndex] = VisualDrawMatch{previousIndex, kind};
-        ++matches;
-        ++gPlacePairingStats.Pairs;
-        if (candidate.Current != candidate.Previous) ++gPlacePairingStats.Reordered;
+    const auto pairSortedCandidates = [&]() {
+        for (const auto& candidate : candidates) {
+            if (scratch.CurrentTaken[candidate.Current] || scratch.PreviousTaken[candidate.Previous]) continue;
+            const size_t previousIndex = previousIndices[candidate.Previous].second;
+            const size_t currentIndex = currentIndices[candidate.Current].second;
+            if (!HaveMatchingStructuralLayout(previousDraws[previousIndex], currentDraws[currentIndex])) continue;
+            scratch.CurrentTaken[candidate.Current] = 1U;
+            scratch.PreviousTaken[candidate.Previous] = 1U;
+            previousByCurrent[currentIndex] = VisualDrawMatch{previousIndex, kind};
+            ++matches;
+            ++gPlacePairingStats.Pairs;
+            if (candidate.Current != candidate.Previous) ++gPlacePairingStats.Reordered;
+        }
+    };
+    pairSortedCandidates();
+
+    // Pass 2 (clear-winner outlier pairing): when a group is dominated by
+    // stationary copies (e.g. static coins in a course while one or two coins
+    // pop out of flowers and spin rapidly), the median clamps `threshold` down
+    // to kPlaceMinThreshold (24). Pair remaining unambiguous fast-moving draws
+    // whose translation stays strictly under one block (<90 for models, <60 for
+    // stencil volumes) and that are mutually clearest among the remaining free
+    // draws in the group.
+    bool hasFreeCurrent = false;
+    for (size_t c = 0; c < currentCount; ++c) {
+        if (!scratch.CurrentTaken[c]) {
+            hasFreeCurrent = true;
+            break;
+        }
+    }
+    bool hasFreePrevious = false;
+    if (hasFreeCurrent) {
+        for (size_t p = 0; p < previousCount; ++p) {
+            if (!scratch.PreviousTaken[p]) {
+                hasFreePrevious = true;
+                break;
+            }
+        }
+    }
+    if (hasFreeCurrent && hasFreePrevious) {
+        const bool isStencil = StencilDraw(lead);
+        const float outlierMaxCost = isStencil ? 90.0F : 160.0F;
+        const float outlierMaxDistSq = isStencil ? (60.0F * 60.0F) : (90.0F * 90.0F);
+        constexpr float kOutlierClearRatio = 0.65F;
+        candidates.clear();
+        for (size_t c = 0; c < currentCount; ++c) {
+            if (scratch.CurrentTaken[c]) continue;
+            float bestCost = std::numeric_limits<float>::max();
+            float secondCost = std::numeric_limits<float>::max();
+            size_t bestP = previousCount;
+            for (size_t p = 0; p < previousCount; ++p) {
+                if (scratch.PreviousTaken[p]) continue;
+                const float value = cost[c * previousCount + p];
+                if (value < bestCost) {
+                    secondCost = bestCost;
+                    bestCost = value;
+                    bestP = p;
+                } else if (value < secondCost) {
+                    secondCost = value;
+                }
+            }
+            if (bestP == previousCount || bestCost > outlierMaxCost) continue;
+            if (secondCost < std::numeric_limits<float>::max() && bestCost > kOutlierClearRatio * secondCost) continue;
+            float distSq = 0.0F;
+            for (size_t k = 0; k < 3U; ++k) {
+                const float d = currentPlaces[c].Translation[k] - previousPlaces[bestP].Translation[k];
+                distSq += d * d;
+            }
+            if (distSq > outlierMaxDistSq) continue;
+            float revBestCost = std::numeric_limits<float>::max();
+            float revSecondCost = std::numeric_limits<float>::max();
+            size_t revBestC = currentCount;
+            for (size_t c2 = 0; c2 < currentCount; ++c2) {
+                if (scratch.CurrentTaken[c2]) continue;
+                const float value = cost[c2 * previousCount + bestP];
+                if (value < revBestCost) {
+                    revSecondCost = revBestCost;
+                    revBestCost = value;
+                    revBestC = c2;
+                } else if (value < revSecondCost) {
+                    revSecondCost = value;
+                }
+            }
+            if (revBestC != c) continue;
+            if (revSecondCost < std::numeric_limits<float>::max() && bestCost > kOutlierClearRatio * revSecondCost) {
+                continue;
+            }
+            candidates.push_back({bestCost, static_cast<uint32_t>(c), static_cast<uint32_t>(bestP)});
+        }
+        if (!candidates.empty()) {
+            std::sort(candidates.begin(), candidates.end(), candidateOrder);
+            pairSortedCandidates();
+        }
     }
     // Every draw of the group is settled here: the unpaired ones are kept
     // from the later passes, which would pair them by order again.

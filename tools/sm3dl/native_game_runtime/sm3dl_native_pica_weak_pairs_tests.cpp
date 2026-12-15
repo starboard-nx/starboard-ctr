@@ -376,6 +376,104 @@ int main() {
                   Near(movedRow(3), 145.0F),
               "a row of equal models that moved together keeps its order");
 
+        // Outlier pass in PairGroupByPlace: a group dominated by stationary
+        // coins (median cost near 0, threshold clamped to 24) still pairs a
+        // fast-bouncing spinning coin (translation 45, 45 deg spin -> cost ~89)
+        // as StrictOrdinal so it interpolates at 60 FPS, while refusing to
+        // cross-pair a collected coin and a newly spawned coin 100 units away
+        // or two shadow volumes 84 units apart.
+        {
+            const auto coinAt = [&](uint64_t submission, float x, float y, float angleRad) {
+                Sm3dlPicaVulkanDrawPlan plan = placed(model, submission, x, 0.0F);
+                const float c = std::cos(angleRad);
+                const float s = std::sin(angleRad);
+                auto& u = plan.VertexShader.Uniforms;
+                u.Floats[3] = {c, 0.0F, s, x};
+                u.Floats[4] = {0.0F, 1.0F, 0.0F, y};
+                u.Floats[5] = {-s, 0.0F, c, 0.0F};
+                return plan;
+            };
+            Sm3dlPicaVisualFrame coinsBefore;
+            Sm3dlPicaVisualFrame coinsAfter;
+            coinsBefore.Sequence = 1U;
+            coinsAfter.Sequence = 2U;
+            for (int i = 0; i < 6; ++i) {
+                const float x = 100.0F * static_cast<float>(i + 1);
+                coinsBefore.Draws.push_back(coinAt(static_cast<uint64_t>(i + 1), x, 0.0F, 0.0F));
+                coinsAfter.Draws.push_back(coinAt(static_cast<uint64_t>(i + 101), x, 0.0F, 0.05F));
+            }
+            // Fast bouncing & spinning coin popping out of flowers: moves +15x, +42y, spins 45 deg.
+            coinsBefore.Draws.push_back(coinAt(7U, 50.0F, 20.0F, 0.0F));
+            coinsAfter.Draws.push_back(coinAt(107U, 65.0F, 62.0F, 0.785398F));
+            Sm3dlPicaVisualTransitionStats coinStats;
+            Sm3dlPicaVisualFrameViewSample coinSample;
+            const bool sampledCoins =
+                AnalyzeAndSampleSm3dlPicaVisualFrameView(coinsBefore, coinsAfter, 0.5F, coinStats, coinSample) &&
+                coinSample.Draws.size() == 7U;
+            const auto coinPos = [&](size_t index, size_t row) {
+                const auto& view = coinSample.Draws[index];
+                const auto& floats =
+                    view.VertexUniforms ? view.VertexUniforms->Floats : view.BasePlan->VertexShader.Uniforms.Floats;
+                return floats[row][3];
+            };
+            Check(sampledCoins && coinStats.StrictOrdinalMatchedDraws == 7U &&
+                      Near(coinPos(6, 3), 57.5F) && Near(coinPos(6, 4), 41.0F),
+                  "a fast-bouncing spinning coin among stationary coins pairs as StrictOrdinal and blends smoothly");
+
+            // Adjacent 1-block (100-unit) collected/spawned coin must NOT cross-pair.
+            Sm3dlPicaVisualFrame swapCoinsBefore;
+            Sm3dlPicaVisualFrame swapCoinsAfter;
+            swapCoinsBefore.Sequence = 1U;
+            swapCoinsAfter.Sequence = 2U;
+            for (int i = 0; i < 4; ++i) {
+                const float x = 500.0F + 100.0F * static_cast<float>(i);
+                swapCoinsBefore.Draws.push_back(coinAt(static_cast<uint64_t>(i + 1), x, 0.0F, 0.0F));
+                swapCoinsAfter.Draws.push_back(coinAt(static_cast<uint64_t>(i + 101), x, 0.0F, 0.0F));
+            }
+            swapCoinsBefore.Draws.push_back(coinAt(5U, 100.0F, 0.0F, 0.0F));
+            swapCoinsAfter.Draws.push_back(coinAt(105U, 200.0F, 0.0F, 0.0F));
+            Sm3dlPicaVisualTransitionStats swapCoinStats;
+            Sm3dlPicaVisualFrameViewSample swapCoinSample;
+            const bool sampledSwapCoins =
+                AnalyzeAndSampleSm3dlPicaVisualFrameView(swapCoinsBefore, swapCoinsAfter, 0.5F, swapCoinStats,
+                                                         swapCoinSample) &&
+                swapCoinSample.Draws.size() == 5U;
+            const auto swapCoinX = [&](size_t index) {
+                const auto& view = swapCoinSample.Draws[index];
+                const auto& floats =
+                    view.VertexUniforms ? view.VertexUniforms->Floats : view.BasePlan->VertexShader.Uniforms.Floats;
+                return floats[3][3];
+            };
+            Check(sampledSwapCoins && Near(swapCoinX(4), 200.0F),
+                  "a newly spawned coin 100 units from a collected coin is not cross-paired");
+
+            // Adjacent shadow volumes 84 units apart (title-screen spacing) must NOT cross-pair.
+            Sm3dlPicaVisualFrame stencilSwapBefore;
+            Sm3dlPicaVisualFrame stencilSwapAfter;
+            stencilSwapBefore.Sequence = 1U;
+            stencilSwapAfter.Sequence = 2U;
+            for (const float x : {500.0F, 600.0F, 700.0F}) {
+                stencilSwapBefore.Draws.push_back(volume(stencilSwapBefore.Draws.size() + 1U, x, 0.0F));
+                stencilSwapAfter.Draws.push_back(volume(stencilSwapAfter.Draws.size() + 101U, x, 0.0F));
+            }
+            stencilSwapBefore.Draws.push_back(volume(4U, 100.0F, 0.0F));
+            stencilSwapAfter.Draws.push_back(volume(104U, 184.0F, 0.0F));
+            Sm3dlPicaVisualTransitionStats stencilSwapStats;
+            Sm3dlPicaVisualFrameViewSample stencilSwapSample;
+            const bool sampledStencilSwap =
+                AnalyzeAndSampleSm3dlPicaVisualFrameView(stencilSwapBefore, stencilSwapAfter, 0.5F, stencilSwapStats,
+                                                         stencilSwapSample) &&
+                stencilSwapSample.Draws.size() == 4U;
+            const auto stencilSwapX = [&](size_t index) {
+                const auto& view = stencilSwapSample.Draws[index];
+                const auto& floats =
+                    view.VertexUniforms ? view.VertexUniforms->Floats : view.BasePlan->VertexShader.Uniforms.Floats;
+                return floats[3][3];
+            };
+            Check(sampledStencilSwap && Near(stencilSwapX(3), 184.0F),
+                  "shadow volumes 84 units apart do not cross-pair when one leaves and another enters");
+        }
+
         // config/interp_place_jump, first rule: equal models whose differing
         // rows are several matrices in a row (a world matrix in c25-c27 and a
         // palette matrix behind it: the moles of World 5-4). Their order
