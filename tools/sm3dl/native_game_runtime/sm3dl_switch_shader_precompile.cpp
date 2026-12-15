@@ -1078,6 +1078,15 @@ void CollectNw4fFlytFragmentRegs(UniqueRegCollector& collector) {
         templates.push_back(std::move(r));
     }
     {
+        // tex0.rgb, tex0.a -> mix(prev, tex1.rgb, tex1.aaa), tex1.a * prev
+        RegMap r = makeFlytTail(0x3U, 0x2200U);
+        SetReg(r, 0x0C0U, 0x0FF30FF3U);
+        SetReg(r, 0x0C8U, 0x0FF404F4U);
+        SetReg(r, 0x0C9U, 0x00000200U); // src2 rgb = tex1.aaa
+        SetReg(r, 0x0CAU, 0x00010004U); // rgb INTERPOLATE, alpha MODULATE
+        templates.push_back(std::move(r));
+    }
+    {
         // tex0 premultiplied + tex1 premultiplied add (Lyt glow/outline overlays, alpha add & modulate)
         for (uint32_t cAU : {0x00020008U, 0x00010008U}) {
             RegMap r = makeFlytTail(0x3U, 0x2200U);
@@ -1131,6 +1140,16 @@ void CollectNw4fFlytFragmentRegs(UniqueRegCollector& collector) {
         RegMap r = MakeBlankTev(0x0U);
         SetReg(r, 0x0C0U, 0x0FF00FF1U);
         templates.push_back(std::move(r));
+    }
+    {
+        // Simple 1-stage 2D quad modulation: primary * tex0 and tex0 * primary
+        // (screen captures, dimmed/blurred overlays, untinted UI sprites).
+        for (uint32_t c0 : {0x0F300F30U, 0x0F030F03U}) {
+            RegMap r = MakeBlankTev(0x1U);
+            SetReg(r, 0x0C0U, c0);
+            SetReg(r, 0x0C2U, 0x00010001U);
+            templates.push_back(std::move(r));
+        }
     }
     for (const auto& tmpl : templates) {
         for (uint32_t atVal : {0U, 0x51U, 0x61U, 0x71U}) {
