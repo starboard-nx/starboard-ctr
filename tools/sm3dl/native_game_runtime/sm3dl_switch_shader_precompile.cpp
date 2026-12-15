@@ -549,22 +549,24 @@ Sm3dlPicaDecodedDrawState BaseFragmentState() {
 struct RegBucket {
     RegMap Regs;
     uint32_t Weight = 0U;
+    bool EmitExplicitDepth = true;
 };
 
 class UniqueRegCollector {
   public:
-    void Add(RegMap regs, uint32_t weight) {
+    void Add(RegMap regs, uint32_t weight, bool emitExplicitDepth = true) {
         SortRegs(regs);
         const uint64_t h = HashRegMap(regs);
         auto& bucket = mBuckets[h];
         for (size_t idx : bucket) {
             if (mItems[idx].Regs == regs) {
                 mItems[idx].Weight += weight;
+                mItems[idx].EmitExplicitDepth = mItems[idx].EmitExplicitDepth || emitExplicitDepth;
                 return;
             }
         }
         const size_t next = mItems.size();
-        mItems.push_back({std::move(regs), weight});
+        mItems.push_back({std::move(regs), weight, emitExplicitDepth});
         bucket.push_back(next);
     }
 
@@ -575,15 +577,218 @@ class UniqueRegCollector {
     std::unordered_map<uint64_t, std::vector<size_t>> mBuckets;
 };
 
+struct DeferredBchMaterial {
+    RegMap Regs;
+    uint32_t Weight = 0U;
+    bool UsesLight = false;
+    bool HasMetadata = false;
+    bool LightEnabled = false;
+    uint32_t Reg1D2 = 0U;
+    std::array<std::pair<std::string, std::string>, 6> LutRefs{};
+};
+
+std::string ReadBchStringAt(std::span<const uint8_t> blob, size_t strOff, size_t strLen, uint32_t relOff) {
+    if (strLen == 0U || relOff >= strLen || !CheckRange(blob.size(), strOff, strLen)) {
+        return {};
+    }
+    const size_t start = strOff + relOff;
+    const size_t limit = std::min(strOff + strLen, start + 256U);
+    size_t end = start;
+    while (end < limit && blob[end] != 0U) {
+        ++end;
+    }
+    return std::string(reinterpret_cast<const char*>(blob.data() + start), end - start);
+}
+
+void ParseBchLutsAndLights(std::span<const uint8_t> blob,
+                           LutAbsMap& outLutAbs,
+                           bool& outHasPointLight,
+                           bool& outHasMultiLight) {
+    if (blob.size() < 0x38U || std::memcmp(blob.data(), "BCH\0", 4U) != 0) return;
+    const uint32_t mainOff = ReadLe32(blob, 0x08U);
+    const uint32_t strOff = ReadLe32(blob, 0x0CU);
+    const uint32_t mainLen = ReadLe32(blob, 0x20U);
+    const uint32_t strLen = ReadLe32(blob, 0x24U);
+    if (mainLen < 0x48U || !CheckRange(blob.size(), mainOff, mainLen)) return;
+
+    // BCH ContentHeader entry [4] = H3DLUT table (ptr, count, patriciaPtr).
+    const uint32_t lutTblPtr = ReadLe32(blob, static_cast<size_t>(mainOff) + 48U);
+    const uint32_t lutTblCnt = ReadLe32(blob, static_cast<size_t>(mainOff) + 52U);
+    if (lutTblCnt > 0U && lutTblCnt <= 64U && strLen > 0U && CheckRange(blob.size(), strOff, strLen) &&
+        CheckRange(mainLen, lutTblPtr, static_cast<size_t>(lutTblCnt) * 4U)) {
+        for (uint32_t i = 0U; i < lutTblCnt; ++i) {
+            const uint32_t lutRel = ReadLe32(blob, static_cast<size_t>(mainOff) + lutTblPtr + i * 4U);
+            if (!CheckRange(mainLen, lutRel, 16U)) continue;
+            const size_t lutBase = static_cast<size_t>(mainOff) + lutRel;
+            const uint32_t samplersPtr = ReadLe32(blob, lutBase + 0U);
+            const uint32_t samplersCnt = ReadLe32(blob, lutBase + 4U);
+            const uint32_t tableNameOff = ReadLe32(blob, lutBase + 12U);
+            const std::string resolvedTableName = ReadBchStringAt(blob, strOff, strLen, tableNameOff);
+            if (resolvedTableName.empty() || samplersCnt == 0U || samplersCnt > 512U ||
+                !CheckRange(mainLen, samplersPtr, static_cast<size_t>(samplersCnt) * 16U)) {
+                continue;
+            }
+            for (uint32_t s = 0U; s < samplersCnt; ++s) {
+                const size_t sBase = static_cast<size_t>(mainOff) + samplersPtr + static_cast<size_t>(s) * 16U;
+                const uint32_t flags = ReadLe32(blob, sBase + 0U);
+                const uint32_t samplerNameOff = ReadLe32(blob, sBase + 12U);
+                const std::string samplerName = ReadBchStringAt(blob, strOff, strLen, samplerNameOff);
+                if (!samplerName.empty()) {
+                    outLutAbs[{resolvedTableName, samplerName}] = (flags & 1U) != 0U;
+                }
+            }
+        }
+    }
+
+    // BCH ContentHeader entry [5] = H3DLight table (ptr, count, patriciaPtr).
+    const uint32_t lightTblPtr = ReadLe32(blob, static_cast<size_t>(mainOff) + 60U);
+    const uint32_t lightTblCnt = ReadLe32(blob, static_cast<size_t>(mainOff) + 64U);
+    if (lightTblCnt > 0U && lightTblCnt <= 64U &&
+        CheckRange(mainLen, lightTblPtr, static_cast<size_t>(lightTblCnt) * 4U)) {
+        if (lightTblCnt >= 2U) {
+            outHasMultiLight = true;
+        }
+        for (uint32_t i = 0U; i < lightTblCnt; ++i) {
+            const uint32_t lightRel = ReadLe32(blob, static_cast<size_t>(mainOff) + lightTblPtr + i * 4U);
+            if (!CheckRange(mainLen, lightRel, 0x30U)) continue;
+            const uint32_t lightHeader = ReadLe32(blob, static_cast<size_t>(mainOff) + lightRel + 0x28U);
+            const uint32_t lightFlags = lightHeader & 0xFFU;
+            const uint32_t lightType = (lightHeader >> 16U) & 0xFFU;
+            // H3DLight: type 2 = FragmentPoint, flags bit 3 = DistanceAttenuation.
+            if (lightType == 2U || (lightFlags & 0x08U) != 0U) {
+                outHasPointLight = true;
+            }
+        }
+    }
+}
+
+void FinalizeBchMaterial(const DeferredBchMaterial& mat,
+                         const LutAbsMap& lutAbs,
+                         bool hasPointLight,
+                         bool hasMultiLight,
+                         UniqueRegCollector& fragRegs) {
+    RegMap regs = mat.Regs;
+    if (mat.UsesLight && mat.HasMetadata && mat.LightEnabled && !lutAbs.empty()) {
+        static constexpr std::array<uint32_t, 6> kBchLutPicaSlots = {0U, 1U, 3U, 4U, 5U, 6U};
+        uint32_t reg1D0 = 0U;
+        for (const auto& [k, v] : regs) {
+            if (k == 0x1D0U) {
+                reg1D0 = v;
+                break;
+            }
+        }
+        bool changed = false;
+        for (size_t i = 0U; i < kBchLutPicaSlots.size(); ++i) {
+            if (mat.LutRefs[i].first.empty() || mat.LutRefs[i].second.empty()) continue;
+            const auto found = lutAbs.find(mat.LutRefs[i]);
+            if (found != lutAbs.end() && found->second) {
+                const uint32_t absBit = 1U << (kBchLutPicaSlots[i] * 4U + 1U);
+                if ((reg1D0 & absBit) != 0U) {
+                    reg1D0 &= ~absBit;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            SetReg(regs, 0x1D0U, reg1D0);
+            SortRegs(regs);
+        }
+    }
+
+    auto emitWithScale = [&](const RegMap& baseRegs, uint32_t w, bool includeFade, bool emitDepth) {
+        fragRegs.Add(baseRegs, w, emitDepth);
+        auto addScaleVariant = [&](const RegMap& r) {
+            if (mat.UsesLight && mat.HasMetadata && mat.LightEnabled && mat.Reg1D2 != 0U) {
+                RegMap unitScaleRegs = r;
+                SetReg(unitScaleRegs, 0x1D2U, 0U);
+                SortRegs(unitScaleRegs);
+                fragRegs.Add(std::move(unitScaleRegs), w > 1U ? w - 1U : w, emitDepth);
+            }
+        };
+        addScaleVariant(baseRegs);
+        if (includeFade && mat.UsesLight) {
+            uint32_t d8Val = 0U;
+            uint32_t dAVal = 0U;
+            for (const auto& [k, v] : baseRegs) {
+                if (k == 0x0D8U) d8Val = v;
+                else if (k == 0x0DAU) dAVal = v;
+            }
+            if (((d8Val >> 16U) & 0xFU) == 0xFU && ((dAVal >> 16U) & 0xFU) == 0U) {
+                RegMap fadeAlphaRegs = baseRegs;
+                SetReg(fadeAlphaRegs, 0x0D8U, (d8Val & ~0x000F0000U) | 0x000E0000U);
+                SortRegs(fadeAlphaRegs);
+                fragRegs.Add(fadeAlphaRegs, w > 1U ? w - 1U : w, emitDepth);
+                addScaleVariant(fadeAlphaRegs);
+            }
+        }
+    };
+
+    const uint32_t primaryWeight = mat.Weight > 0U ? mat.Weight + 1U : 0U;
+    emitWithScale(regs, primaryWeight, true, true);
+
+    // When BCH LightSet assets in the title declare attenuated point lights
+    // alongside directional scene lights, emit the matching runtime light-slot
+    // combinations (1 point+atten, point+atten + directional, and 2 point+atten).
+    if (mat.UsesLight && hasPointLight) {
+        uint32_t reg1C4 = 0xFFFFFFFFU;
+        bool lightOn = false;
+        for (const auto& [k, v] : regs) {
+            if (k == 0x1C4U) reg1C4 = v;
+            else if (k == 0x08FU && (v & 1U) != 0U) lightOn = true;
+        }
+        if (lightOn) {
+            const uint32_t altWeight = mat.Weight > 0U ? mat.Weight : 0U;
+            // 1. Single point light with distance attenuation (L0: PT+ATT).
+            {
+                RegMap pt1 = regs;
+                SetReg(pt1, 0x149U, 0U);
+                SetReg(pt1, 0x1C2U, 0U);
+                SetReg(pt1, 0x1C4U, reg1C4 & ~(1U << 24U));
+                SetReg(pt1, 0x1D9U, 0x76543210U);
+                SortRegs(pt1);
+                emitWithScale(pt1, altWeight, false, false);
+            }
+            // 2. Point light (L0: PT+ATT) + directional light (L1: DIR).
+            {
+                RegMap ptDir = regs;
+                SetReg(ptDir, 0x149U, 0U);
+                SetReg(ptDir, 0x159U, 1U);
+                SetReg(ptDir, 0x1C2U, 1U);
+                SetReg(ptDir, 0x1C4U, (reg1C4 & ~(1U << 24U)) | (1U << 25U));
+                SetReg(ptDir, 0x1D9U, 0x76543210U);
+                SortRegs(ptDir);
+                emitWithScale(ptDir, altWeight, false, true);
+            }
+            // 3. Two point lights with distance attenuation (L0, L1: PT+ATT).
+            if (hasMultiLight) {
+                RegMap pt2 = regs;
+                SetReg(pt2, 0x149U, 0U);
+                SetReg(pt2, 0x159U, 0U);
+                SetReg(pt2, 0x1C2U, 1U);
+                SetReg(pt2, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U)));
+                SetReg(pt2, 0x1D9U, 0x76543210U);
+                SortRegs(pt2);
+                fragRegs.Add(std::move(pt2), altWeight, false);
+            }
+        }
+    }
+}
+
 bool ExtractBchMaterialRegs(std::span<const uint8_t> blob,
-                            UniqueRegCollector& fragRegs,
+                            std::vector<DeferredBchMaterial>& outMaterials,
+                            LutAbsMap& outLutAbs,
+                            bool& outHasPointLight,
+                            bool& outHasMultiLight,
                             std::unordered_set<uint64_t>& seenInArchive,
                             StaticPrecompileExtractionStats& stats) {
     // Nintendo H3D/BCH binary container (magic "BCH\0", header >= 0x38 bytes).
     if (blob.size() < 0x38U || std::memcmp(blob.data(), "BCH\0", 4U) != 0) return false;
+    ParseBchLutsAndLights(blob, outLutAbs, outHasPointLight, outHasMultiLight);
     const uint32_t mainOff = ReadLe32(blob, 0x08U);
+    const uint32_t strOff = ReadLe32(blob, 0x0CU);
     const uint32_t gpuOff = ReadLe32(blob, 0x10U);
     const uint32_t mainLen = ReadLe32(blob, 0x20U);
+    const uint32_t strLen = ReadLe32(blob, 0x24U);
     const uint32_t gpuLen = ReadLe32(blob, 0x28U);
     if (gpuLen < 8U || (gpuLen & 3U) != 0U || !CheckRange(blob.size(), gpuOff, gpuLen)) return false;
 
@@ -598,6 +803,7 @@ bool ExtractBchMaterialRegs(std::span<const uint8_t> blob,
         uint32_t Reg1D1 = 0U;
         uint32_t Reg1D2 = 0U;
         uint32_t ExtraTexMask = 0U;
+        std::array<std::pair<std::string, std::string>, 6> LutRefs{};
     };
 
     auto applyMaskedWrite = [](RegMap& map, uint32_t reg, uint32_t val, uint32_t byteMask) {
@@ -688,36 +894,15 @@ bool ExtractBchMaterialRegs(std::span<const uint8_t> blob,
         extractedAny = true;
         const uint64_t archiveHash = HashRegMap(regs);
         const uint32_t weight = seenInArchive.insert(archiveHash).second ? 1U : 0U;
-        fragRegs.Add(regs, weight > 0U ? weight + 1U : 0U);
-        // Also emit a unit-LUT-scale (0x1D2=0) variant for lit materials when
-        // runtime lighting overrides material scales, and a stage-3 constant-alpha
-        // fade variant (used by H3D runtime opacity fades). Keep the material's
-        // own 0x0E0 fog bits rather than blindly duplicating every BCH shader with
-        // fog enabled (cuts first-launch BCH precompile time roughly in half).
-        auto addScaleVariant = [&](const RegMap& baseRegs) {
-            if (usesLight && lightMeta.HasMetadata && lightMeta.LightEnabled && lightMeta.Reg1D2 != 0U) {
-                RegMap unitScaleRegs = baseRegs;
-                SetReg(unitScaleRegs, 0x1D2U, 0U);
-                SortRegs(unitScaleRegs);
-                fragRegs.Add(std::move(unitScaleRegs), weight);
-            }
-        };
-        addScaleVariant(regs);
-        if (usesLight) {
-            uint32_t d8Val = 0U;
-            uint32_t dAVal = 0U;
-            for (const auto& [k, v] : regs) {
-                if (k == 0x0D8U) d8Val = v;
-                else if (k == 0x0DAU) dAVal = v;
-            }
-            if (((d8Val >> 16U) & 0xFU) == 0xFU && ((dAVal >> 16U) & 0xFU) == 0U) {
-                RegMap fadeAlphaRegs = regs;
-                SetReg(fadeAlphaRegs, 0x0D8U, (d8Val & ~0x000F0000U) | 0x000E0000U);
-                SortRegs(fadeAlphaRegs);
-                fragRegs.Add(fadeAlphaRegs, weight);
-                addScaleVariant(fadeAlphaRegs);
-            }
-        }
+        DeferredBchMaterial deferred;
+        deferred.Regs = std::move(regs);
+        deferred.Weight = weight;
+        deferred.UsesLight = usesLight;
+        deferred.HasMetadata = lightMeta.HasMetadata;
+        deferred.LightEnabled = lightMeta.LightEnabled;
+        deferred.Reg1D2 = lightMeta.Reg1D2;
+        deferred.LutRefs = lightMeta.LutRefs;
+        outMaterials.push_back(std::move(deferred));
     };
 
     auto scanGpuSlice = [&](size_t sliceByteOff, size_t sliceWordCount, const BchLightOverride& lightMeta) -> bool {
@@ -791,8 +976,10 @@ bool ExtractBchMaterialRegs(std::span<const uint8_t> blob,
             const uint32_t fragCtrl = ReadLe32(blob, base + 0xA4U);
             const uint32_t lutFlags = fragCtrl & 0xFFU;
             const uint32_t fresnelSel = (fragCtrl >> 8U) & 3U;
-            const uint32_t bumpTex = (fragCtrl >> 16U) & 3U;
-            const uint32_t bumpMode = (fragCtrl >> 24U) & 3U;
+            // H3DMaterialParams: +0xA6 = BumpMode (0=None, 1=AsBump, 2=AsTangent),
+            // +0xA7 = BumpTexture (0..2).
+            const uint32_t bumpMode = (fragCtrl >> 16U) & 3U;
+            const uint32_t bumpTex = (fragCtrl >> 24U) & 3U;
 
             const uint32_t envCfg = (matFlags >> 28U) & 0xFU;
             BchLightOverride meta;
@@ -813,6 +1000,18 @@ bool ExtractBchMaterialRegs(std::span<const uint8_t> blob,
             meta.Reg1D2 = ReadLe32(blob, base + 0xB8U);
             if (bumpMode != 0U && bumpTex < 3U) {
                 meta.ExtraTexMask = 1U << bumpTex;
+            }
+            if (strLen > 0U && CheckRange(blob.size(), base, 0x104U)) {
+                for (size_t slot = 0U; slot < 6U; ++slot) {
+                    const uint32_t tblOff = ReadLe32(blob, base + 0xD4U + slot * 4U);
+                    const uint32_t smpOff = ReadLe32(blob, base + 0xECU + slot * 4U);
+                    if (tblOff < strLen && smpOff < strLen) {
+                        meta.LutRefs[slot] = {
+                            ReadBchStringAt(blob, strOff, strLen, tblOff),
+                            ReadBchStringAt(blob, strOff, strLen, smpOff),
+                        };
+                    }
+                }
             }
             if (scanGpuSlice(static_cast<size_t>(gpuOff) + matGpuByteOff, matGpuWords, meta)) {
                 foundStructuredParams = true;
@@ -1231,13 +1430,214 @@ unsigned ExtractWorkerCount(size_t itemCount) noexcept {
 #endif
 }
 
+// Extracts pre-baked PICA200 vertex shader command lists (0x000F02CB -> 0x02CC/0x02D6/
+// 0x02BA/0x02BD/0x004F..0x0056) and particle fragment TEV + MATC blocks (0x804F00C0..
+// 0x000200E0 + "MATC") from Nintendo 3DS SPBD (nw::eft / VFX) effect databases.
+void ExtractSpbdShaders(std::span<const uint8_t> blob,
+                        std::unordered_set<uint64_t>& seenVertexKeys,
+                        std::vector<StaticPrecompileShaderJob>& outVertexJobs,
+                        UniqueRegCollector& fragRegs,
+                        StaticPrecompileExtractionStats& stats) {
+    if (blob.size() < 0x40U || std::memcmp(blob.data(), "SPBD", 4U) != 0) return;
+
+    // 1. Pre-baked PICA200 vertex shader command lists starting with (param=0, hdr=0x000F02CB).
+    for (size_t off = 4U; off + 32U <= blob.size(); off += 4U) {
+        if (ReadLe32(blob, off) != 0x000F02CBU || ReadLe32(blob, off - 4U) != 0U) {
+            continue;
+        }
+        Sm3dlPicaDrawPacket packet{};
+        Sm3dlPicaDecodedDrawState state{};
+        packet.VertexShader.ProgramWordCount = 0U;
+        packet.VertexShader.SwizzleWordCount = 0U;
+        uint32_t codeCursor = 0U;
+        uint32_t swizCursor = 0U;
+        uint16_t mainOffset = 0U;
+        uint16_t outMask = 0U;
+        bool sawEntrypoint = false;
+        bool sawOutMap = false;
+
+        size_t pos = off + 4U;
+        size_t cmds = 0U;
+        while (pos + 8U <= blob.size() && cmds < 128U) {
+            const uint32_t param = ReadLe32(blob, pos);
+            const uint32_t hdr = ReadLe32(blob, pos + 4U);
+            if (param == 0xEAD0FEADU || hdr == 0xEAD0FEADU || (param == 0U && hdr == 0U)) {
+                break;
+            }
+            const uint32_t baseReg = hdr & 0xFFFFU;
+            const uint32_t extra = (hdr >> 20U) & 0x7FFU;
+            const bool consec = ((hdr >> 31U) & 1U) != 0U;
+            if (baseReg > 0x02FFU || extra > 512U) break;
+            const size_t totalBytes = 8U + static_cast<size_t>(extra + (extra & 1U)) * 4U;
+            if (!CheckRange(blob.size(), pos, totalBytes)) break;
+
+            for (uint32_t k = 0U; k <= extra; ++k) {
+                const uint32_t val = (k == 0U) ? param : ReadLe32(blob, pos + 8U + static_cast<size_t>(k - 1U) * 4U);
+                const uint32_t reg = baseReg + (consec ? k : 0U);
+                if (reg == 0x02CBU) {
+                    codeCursor = val;
+                } else if (reg == 0x02CCU) {
+                    if (codeCursor < Sm3dlPicaShaderState::MaximumProgramWords) {
+                        packet.VertexShader.Program[codeCursor++] = val;
+                        if (codeCursor > packet.VertexShader.ProgramWordCount) {
+                            packet.VertexShader.ProgramWordCount = codeCursor;
+                        }
+                    }
+                } else if (reg == 0x02D5U) {
+                    swizCursor = val;
+                } else if (reg == 0x02D6U) {
+                    if (swizCursor < Sm3dlPicaShaderState::MaximumSwizzleWords) {
+                        packet.VertexShader.Swizzles[swizCursor++] = val;
+                        if (swizCursor > packet.VertexShader.SwizzleWordCount) {
+                            packet.VertexShader.SwizzleWordCount = swizCursor;
+                        }
+                    }
+                } else if (reg == 0x02BAU) {
+                    mainOffset = static_cast<uint16_t>(val & 0xFFFFU);
+                    sawEntrypoint = true;
+                } else if (reg == 0x02BDU) {
+                    outMask = static_cast<uint16_t>(val & 0xFFFFU);
+                } else if (reg == 0x004FU) {
+                    packet.Registers[0x004FU] = val;
+                    sawOutMap = true;
+                } else if (reg >= 0x0050U && reg <= 0x0056U) {
+                    packet.Registers[reg] = val;
+                } else if (reg == 0x023DU) {
+                    cmds = 128U;
+                    break;
+                }
+            }
+            pos += totalBytes;
+            ++cmds;
+        }
+
+        if (packet.VertexShader.ProgramWordCount == 0U || !sawEntrypoint || !sawOutMap ||
+            mainOffset >= packet.VertexShader.ProgramWordCount || outMask == 0U) {
+            continue;
+        }
+        state.ShaderInterface.GeometryShaderEnabled = false;
+        state.ShaderInterface.VertexMainOffset = mainOffset;
+        state.ShaderInterface.OutputMask = outMask;
+        packet.Registers[0x02BAU] = mainOffset;
+        packet.Registers[0x02BDU] = outMask;
+        packet.Registers[0x0280U] = 0U;
+
+        Sm3dlPicaGeneratedVertexShader generated;
+        std::string err;
+        if (!GenerateSm3dlPicaVertexShader(packet, state, generated, &err)) {
+            continue;
+        }
+        std::string translated;
+        if (!Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(generated.Source, translated, &err)) {
+            ++stats.GenerationFailures;
+            continue;
+        }
+        const uint64_t key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Vertex, translated);
+        if (seenVertexKeys.insert(key).second) {
+            outVertexJobs.push_back({Fast::Deko3d::ShaderStage::Vertex, key, 1000000U, std::move(translated)});
+            ++stats.UniqueVertexJobs;
+        }
+    }
+
+    // 2. Pre-baked particle fragment TEV + MATC blocks starting with 0x804F00C0.
+    for (size_t off = 4U; off + 64U <= blob.size(); off += 4U) {
+        if (ReadLe32(blob, off) != 0x804F00C0U) continue;
+        size_t pos = off - 4U;
+        RegMap cur;
+        cur.reserve(32U);
+        bool sawStage5 = false;
+        for (size_t cmds = 0U; cmds < 16U && pos + 8U <= blob.size(); ++cmds) {
+            const uint32_t param = ReadLe32(blob, pos);
+            const uint32_t hdr = ReadLe32(blob, pos + 4U);
+            if (param == 0x4354414DU) { // "MATC"
+                break;
+            }
+            const uint32_t baseReg = hdr & 0xFFFFU;
+            const uint32_t extra = (hdr >> 20U) & 0x7FFU;
+            const bool consec = ((hdr >> 31U) & 1U) != 0U;
+            if (baseReg > 0x02FFU || extra > 16U) break;
+            const size_t totalBytes = 8U + static_cast<size_t>(extra + (extra & 1U)) * 4U;
+            if (!CheckRange(blob.size(), pos, totalBytes)) break;
+            for (uint32_t k = 0U; k <= extra; ++k) {
+                const uint32_t val = (k == 0U) ? param : ReadLe32(blob, pos + 8U + static_cast<size_t>(k - 1U) * 4U);
+                const uint32_t reg = baseReg + (consec ? k : 0U);
+                if (reg == 0x00E0U) {
+                    SetReg(cur, 0x00E0U, val & 0xFF07U);
+                } else {
+                    for (uint32_t base : kStageBases) {
+                        if (reg == base || reg == base + 1U || reg == base + 2U || reg == base + 4U) {
+                            if (base == 0x0F8U) sawStage5 = true;
+                            SetReg(cur, reg, val);
+                            break;
+                        }
+                    }
+                }
+            }
+            pos += totalBytes;
+        }
+        if (!sawStage5) continue;
+
+        uint32_t alphaTest = 0U;
+        uint32_t texMask = 0U;
+        if (CheckRange(blob.size(), pos, 8U) && ReadLe32(blob, pos) == 0x4354414DU) {
+            const uint32_t matcWords = ReadLe32(blob, pos + 4U);
+            if (matcWords >= 2U && matcWords <= 256U &&
+                CheckRange(blob.size(), pos + 8U, static_cast<size_t>(matcWords) * 4U)) {
+                size_t mp = pos + 8U;
+                const size_t mEnd = mp + static_cast<size_t>(matcWords) * 4U;
+                while (mp + 8U <= mEnd) {
+                    const uint32_t p = ReadLe32(blob, mp);
+                    const uint32_t h = ReadLe32(blob, mp + 4U);
+                    const uint32_t br = h & 0xFFFFU;
+                    const uint32_t ex = (h >> 20U) & 0x7FFU;
+                    if (br > 0x02FFU || ex > 32U) break;
+                    const size_t step = 8U + static_cast<size_t>(ex + (ex & 1U)) * 4U;
+                    if (mp + step > mEnd) break;
+                    if (br == 0x0104U && (p & 1U) != 0U) {
+                        alphaTest = p & 0xFF71U;
+                    } else if (br == 0x0080U) {
+                        texMask |= p;
+                    }
+                    mp += step;
+                }
+            }
+        }
+        for (const auto& [reg, val] : cur) {
+            for (uint32_t base : kStageBases) {
+                if (reg == base) {
+                    for (unsigned shift : {0U, 4U, 8U, 16U, 20U, 24U}) {
+                        const uint32_t src = (val >> shift) & 0xFU;
+                        if (src == 3U) texMask |= 1U;
+                        else if (src == 4U) texMask |= 2U;
+                        else if (src == 5U) texMask |= 4U;
+                    }
+                    break;
+                }
+            }
+        }
+        RegMap regs = MakeBlankTev(texMask);
+        for (const auto& [reg, val] : cur) {
+            SetReg(regs, reg, val);
+        }
+        if (alphaTest != 0U) {
+            SetReg(regs, 0x0104U, alphaTest);
+        }
+        SortRegs(regs);
+        fragRegs.Add(std::move(regs), 4U, false);
+    }
+}
+
 struct ArchiveWorkerAccum {
     std::unordered_set<uint64_t> SeenVertexKeys;
     std::vector<StaticPrecompileShaderJob> VertexJobs;
     UniqueRegCollector FragRegs;
+    std::vector<DeferredBchMaterial> DeferredBchMaterials;
+    LutAbsMap BchLutAbs;
     StaticPrecompileExtractionStats Stats;
     bool SawFlyt = false;
     bool SawBch = false;
+    bool SawBchPointLight = false;
+    bool SawBchMultiLight = false;
 };
 
 void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& acc) {
@@ -1248,7 +1648,8 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
     std::vector<std::span<const uint8_t>> blobs;
     if (!ParseNarcBlobs(dec, blobs) && !ParseSarcBlobs(dec, blobs)) {
         if ((dec.size() >= 0x14U && std::memcmp(dec.data(), "CGFX", 4U) == 0) ||
-            (dec.size() >= 0x38U && std::memcmp(dec.data(), "BCH\0", 4U) == 0)) {
+            (dec.size() >= 0x38U && std::memcmp(dec.data(), "BCH\0", 4U) == 0) ||
+            (dec.size() >= 0x40U && std::memcmp(dec.data(), "SPBD", 4U) == 0)) {
             blobs.push_back(dec);
         } else {
             return;
@@ -1261,10 +1662,16 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
             acc.SawFlyt = true;
             continue;
         }
+        if (blob.size() >= 0x40U && std::memcmp(blob.data(), "SPBD", 4U) == 0) {
+            ExtractSpbdShaders(blob, acc.SeenVertexKeys, acc.VertexJobs, acc.FragRegs, acc.Stats);
+            continue;
+        }
         if (blob.size() >= 0x38U && std::memcmp(blob.data(), "BCH\0", 4U) == 0) {
             acc.SawBch = true;
             ++acc.Stats.CgfxFilesScanned;
-            (void)ExtractBchMaterialRegs(blob, acc.FragRegs, seenInArchive, acc.Stats);
+            (void)ExtractBchMaterialRegs(blob, acc.DeferredBchMaterials, acc.BchLutAbs,
+                                         acc.SawBchPointLight, acc.SawBchMultiLight,
+                                         seenInArchive, acc.Stats);
             continue;
         }
         if (blob.size() < 0x14U || std::memcmp(blob.data(), "CGFX", 4U) != 0) continue;
@@ -1320,6 +1727,9 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
                        StaticPrecompileExtractionStats& stats,
                        bool& sawFlyt,
                        bool& sawBch) {
+    LutAbsMap mergedBchLuts;
+    bool sawBchPointLight = false;
+    bool sawBchMultiLight = false;
     for (auto& acc : accums) {
         stats.SzsArchivesScanned += acc.Stats.SzsArchivesScanned;
         stats.CgfxFilesScanned += acc.Stats.CgfxFilesScanned;
@@ -1328,6 +1738,11 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
         stats.GenerationFailures += acc.Stats.GenerationFailures;
         sawFlyt = sawFlyt || acc.SawFlyt;
         sawBch = sawBch || acc.SawBch;
+        sawBchPointLight = sawBchPointLight || acc.SawBchPointLight;
+        sawBchMultiLight = sawBchMultiLight || acc.SawBchMultiLight;
+        for (const auto& kv : acc.BchLutAbs) {
+            mergedBchLuts[kv.first] = kv.second;
+        }
         for (auto& vj : acc.VertexJobs) {
             if (seenVertexKeys.insert(vj.Key).second) {
                 outJobs.push_back(std::move(vj));
@@ -1335,7 +1750,12 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
             }
         }
         for (const auto& item : acc.FragRegs.Items()) {
-            fragRegs.Add(item.Regs, item.Weight);
+            fragRegs.Add(item.Regs, item.Weight, item.EmitExplicitDepth);
+        }
+    }
+    for (const auto& acc : accums) {
+        for (const auto& mat : acc.DeferredBchMaterials) {
+            FinalizeBchMaterial(mat, mergedBchLuts, sawBchPointLight, sawBchMultiLight, fragRegs);
         }
     }
 }
@@ -1530,7 +1950,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         dst.Weight = bucket.Weight;
         dst.Source = std::move(translated);
 
-        if (emitExplicitDepth) {
+        if (emitExplicitDepth && bucket.EmitExplicitDepth) {
             auto explicitState = state;
             explicitState.Viewport.NearPlane = 1.0F;
             Sm3dlPicaGeneratedFragmentShader explicitGen;

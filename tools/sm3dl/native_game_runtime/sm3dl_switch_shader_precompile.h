@@ -12,7 +12,7 @@
 
 namespace Sm3dlNativeGame {
 
-inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 3U;
+inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 4U;
 
 struct StaticPrecompileShaderJob {
     Fast::Deko3d::ShaderStage Stage = Fast::Deko3d::ShaderStage::Fragment;

@@ -215,6 +215,188 @@ void RunSyntheticTests() {
                 "BCH extraction must emit both fixed-function raster depth and explicit gl_FragDepth variants");
     }
 
+    // 4b. BCH H3DMaterialParams bumpMode (+0xA6) vs bumpTex (+0xA7), cross-file H3DLUT IsAbsolute,
+    // H3DLight point+multi-light expansion, and SPBD pre-baked PICA200 vertex+fragment command lists.
+    {
+        auto pushLe16 = [](std::vector<uint8_t>& buf, uint16_t v) {
+            buf.push_back(static_cast<uint8_t>(v & 0xFFU));
+            buf.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+        };
+        auto pushLe32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFU));
+        };
+        auto makeBchFile = [&](const std::vector<uint8_t>& mainSec,
+                               const std::vector<uint8_t>& strSec,
+                               const std::vector<uint8_t>& gpuSec) {
+            std::vector<uint8_t> bch;
+            bch.insert(bch.end(), {'B', 'C', 'H', '\0', 0x21, 0x21, 0xE1, 0xA2});
+            const uint32_t mainOff = 0x38U;
+            const uint32_t strOff = mainOff + static_cast<uint32_t>(mainSec.size());
+            const uint32_t gpuOff = strOff + static_cast<uint32_t>(strSec.size());
+            const uint32_t endOff = gpuOff + static_cast<uint32_t>(gpuSec.size());
+            pushLe32(bch, mainOff); pushLe32(bch, strOff); pushLe32(bch, gpuOff);
+            pushLe32(bch, endOff);  pushLe32(bch, endOff); pushLe32(bch, endOff);
+            pushLe32(bch, static_cast<uint32_t>(mainSec.size()));
+            pushLe32(bch, static_cast<uint32_t>(strSec.size()));
+            pushLe32(bch, static_cast<uint32_t>(gpuSec.size()));
+            pushLe32(bch, 0U); pushLe32(bch, 0U); pushLe32(bch, 0U);
+            bch.insert(bch.end(), mainSec.begin(), mainSec.end());
+            bch.insert(bch.end(), strSec.begin(), strSec.end());
+            bch.insert(bch.end(), gpuSec.begin(), gpuSec.end());
+            return bch;
+        };
+
+        // (a) Separate LUT + LightSet BCH (gpuLen == 0) declaring unsigned D0 LUT "LutTbl"/"SpecAbs"
+        //     and 2 lights including an attenuated point light.
+        std::vector<uint8_t> lutStr;
+        const char lutStrings[] = "LutTbl\0SpecAbs\0";
+        lutStr.insert(lutStr.end(), lutStrings, lutStrings + sizeof(lutStrings));
+        while ((lutStr.size() & 3U) != 0U) lutStr.push_back(0U);
+
+        std::vector<uint8_t> lutMain(0x140U, 0U);
+        auto writeU32At = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+            std::memcpy(buf.data() + off, &v, 4U);
+        };
+        // ContentHeader [4] LUTs: ptr=0x50, cnt=1
+        writeU32At(lutMain, 48U, 0x50U);
+        writeU32At(lutMain, 52U, 1U);
+        // ContentHeader [5] Lights: ptr=0x80, cnt=2
+        writeU32At(lutMain, 60U, 0x80U);
+        writeU32At(lutMain, 64U, 2U);
+        // LUT ptr table @ 0x50 -> H3DLUT @ 0x54
+        writeU32At(lutMain, 0x50U, 0x54U);
+        writeU32At(lutMain, 0x54U, 0x64U); // samplersPtr
+        writeU32At(lutMain, 0x58U, 1U);    // samplersCnt
+        writeU32At(lutMain, 0x60U, 0U);    // tableNameOff = "LutTbl"
+        // Sampler[0] @ 0x64: flags=1 (IsAbsolute=true), nameOff=7 ("SpecAbs")
+        writeU32At(lutMain, 0x64U, 1U);
+        writeU32At(lutMain, 0x70U, 7U);
+        // Lights ptr table @ 0x80 -> light0 @ 0x90 (Point+Atten), light1 @ 0xD0 (Directional)
+        writeU32At(lutMain, 0x80U, 0x90U);
+        writeU32At(lutMain, 0x84U, 0xD0U);
+        writeU32At(lutMain, 0x90U + 0x28U, 0x0002010AU); // type=2 (Point), flags=0x0A (DistAtten)
+        writeU32At(lutMain, 0xD0U + 0x28U, 0x00000102U); // type=0 (Directional)
+
+        // (b) Model BCH with structured H3DMaterialParams:
+        //     bumpMode=1 (+0xA6), bumpTex=0 (+0xA7), lutFlags=D0(0x01), fresnel=0,
+        //     referencing ("LutTbl", "SpecAbs") on D0 slot (+0xD4 / +0xEC).
+        std::vector<uint8_t> matGpu;
+        // Stage 0: primary_fragment_color (src=1) * tex1 (src=4) -> lit material using tex1 while tex0 is bump
+        pushLe32(matGpu, 0x00000041U); pushLe32(matGpu, 0x000F00C0U);
+        pushLe32(matGpu, 0x00000000U); pushLe32(matGpu, 0x000F00C1U);
+        pushLe32(matGpu, 0x00010001U); pushLe32(matGpu, 0x000F00C2U);
+        pushLe32(matGpu, 0x00000000U); pushLe32(matGpu, 0x000F00C4U);
+        pushLe32(matGpu, 0x00000000U); pushLe32(matGpu, 0x000F00E0U);
+        pushLe32(matGpu, 0x00000001U); pushLe32(matGpu, 0x000F023DU);
+
+        std::vector<uint8_t> matMain(0x160U, 0U);
+        const size_t mp = 0x50U;
+        writeU32At(matMain, mp + 0x04U, 0x00010001U); // LightEnabled=1, bumpRenorm=1
+        writeU32At(matMain, mp + 0xA4U, 0x00010001U); // lutFlags=D0(1), fresnel=0, bumpMode=1 (+A6), bumpTex=0 (+A7)
+        writeU32At(matMain, mp + 0xA8U, 0x02222222U); // placeholder all-signed 0x1D0
+        writeU32At(matMain, mp + 0xACU, 0x000F01D0U);
+        writeU32At(matMain, mp + 0xB0U, 0x00000000U);
+        writeU32At(matMain, mp + 0xB4U, 0x000F01D1U);
+        writeU32At(matMain, mp + 0xB8U, 0x00000000U);
+        writeU32At(matMain, mp + 0xBCU, 0x000F01D2U);
+        writeU32At(matMain, mp + 0xC8U, 0U);
+        writeU32At(matMain, mp + 0xCCU, static_cast<uint32_t>(matGpu.size() / 4U));
+        writeU32At(matMain, mp + 0xD4U, 0U); // D0 table = "LutTbl" (offset 0)
+        writeU32At(matMain, mp + 0xECU, 7U); // D0 sampler = "SpecAbs" (offset 7)
+
+        // (c) Minimal SPBD blob inside a SARC containing a pre-baked PICA200 VSH (0x000F02CB)
+        //     and a 6-stage particle TEV + MATC alpha-test block.
+        std::vector<uint8_t> spbd(0x40U, 0U);
+        std::memcpy(spbd.data(), "SPBD", 4U);
+        // Pre-baked VSH: 1-instruction `end` (0x88000000) with output0 = position
+        pushLe32(spbd, 0U);           pushLe32(spbd, 0x000F02CBU);
+        pushLe32(spbd, 0x88000000U);  pushLe32(spbd, 0x000F02CCU);
+        pushLe32(spbd, 0U);           pushLe32(spbd, 0x000F02D5U);
+        pushLe32(spbd, 0U);           pushLe32(spbd, 0x000F02D6U);
+        pushLe32(spbd, 0x7FFF0000U);  pushLe32(spbd, 0x000F02BAU);
+        pushLe32(spbd, 0x00000001U);  pushLe32(spbd, 0x000F02BDU);
+        pushLe32(spbd, 0x00000001U);  pushLe32(spbd, 0x000F004FU);
+        pushLe32(spbd, 0x03020100U);  pushLe32(spbd, 0x000F0050U);
+        pushLe32(spbd, 0xEAD0FEADU);  pushLe32(spbd, 0xEAD0FEADU);
+        // Pre-baked particle TEV (stages 0..5) + MATC alpha-test (> ref)
+        const uint32_t stageRegs[6] = {0x0C0U, 0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+        for (size_t s = 0U; s < 6U; ++s) {
+            pushLe32(spbd, s == 0U ? 0x0EE30EE3U : 0x0FFF0FFFU);
+            pushLe32(spbd, 0x804F0000U | stageRegs[s]);
+            pushLe32(spbd, s == 0U ? 0x00002000U : 0U); // tex0.r alpha on stage 0
+            pushLe32(spbd, 0U);
+            pushLe32(spbd, 0U);
+            pushLe32(spbd, 0U);
+        }
+        pushLe32(spbd, 0U); pushLe32(spbd, 0x000200E0U);
+        spbd.insert(spbd.end(), {'M', 'A', 'T', 'C'});
+        pushLe32(spbd, 2U); // 2 words in MATC
+        pushLe32(spbd, 0x00008061U); pushLe32(spbd, 0x00030104U);
+
+        std::vector<uint8_t> spbdSarc;
+        spbdSarc.insert(spbdSarc.end(), {'S', 'A', 'R', 'C'});
+        pushLe16(spbdSarc, 0x14U); pushLe16(spbdSarc, 0xFEFFU);
+        const uint32_t spbdDataOff = 0x40U;
+        pushLe32(spbdSarc, static_cast<uint32_t>(spbdDataOff + spbd.size()));
+        pushLe32(spbdSarc, spbdDataOff);
+        pushLe32(spbdSarc, 0x01000000U);
+        spbdSarc.insert(spbdSarc.end(), {'S', 'F', 'A', 'T'});
+        pushLe16(spbdSarc, 0x0CU); pushLe16(spbdSarc, 1U); pushLe32(spbdSarc, 0x65U);
+        pushLe32(spbdSarc, 0xAABBCCDDU); pushLe32(spbdSarc, 0U); pushLe32(spbdSarc, 0U);
+        pushLe32(spbdSarc, static_cast<uint32_t>(spbd.size()));
+        spbdSarc.insert(spbdSarc.end(), {'S', 'F', 'N', 'T'});
+        pushLe16(spbdSarc, 0x08U); pushLe16(spbdSarc, 0U);
+        while (spbdSarc.size() < spbdDataOff) spbdSarc.push_back(0U);
+        spbdSarc.insert(spbdSarc.end(), spbd.begin(), spbd.end());
+
+        const std::filesystem::path advDir = tmpDir / "bch_spbd_romfs";
+        std::filesystem::create_directories(advDir, ec);
+        const auto lutBch = makeBchFile(lutMain, lutStr, {});
+        const auto matBch = makeBchFile(matMain, lutStr, matGpu);
+        {
+            std::ofstream out(advDir / "lut_and_lights.bch", std::ios::binary);
+            out.write(reinterpret_cast<const char*>(lutBch.data()), static_cast<std::streamsize>(lutBch.size()));
+        }
+        {
+            std::ofstream out(advDir / "model.bch", std::ios::binary);
+            out.write(reinterpret_cast<const char*>(matBch.data()), static_cast<std::streamsize>(matBch.size()));
+        }
+        {
+            std::ofstream out(advDir / "effects.szs", std::ios::binary);
+            out.write(reinterpret_cast<const char*>(spbdSarc.data()), static_cast<std::streamsize>(spbdSarc.size()));
+        }
+
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> advJobs;
+        Sm3dlNativeGame::StaticPrecompileExtractionStats advStats;
+        Require(Sm3dlNativeGame::ExtractStaticSm3dlShaders(advDir, {}, advJobs, &advStats, &err),
+                "ExtractStaticSm3dlShaders failed on BCH LUT/light + SPBD fixture");
+        Require(advStats.UniqueVertexJobs >= 1U, "SPBD pre-baked VSH command list must emit vertex shader job");
+        bool sawBumpTex0UnsignedD0 = false;
+        bool sawPtAndDir = false;
+        bool sawSpbdAlphaTest = false;
+        for (const auto& j : advJobs) {
+            if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
+            if (j.Glsl.find("pica_bump_sample = pica_sample_texture0(") != std::string::npos &&
+                j.Glsl.find("pica_lighting_lut_unsigned(0,") != std::string::npos) {
+                sawBumpTex0UnsignedD0 = true;
+                if (j.Glsl.find("lighting_position[0].xyz + pica_view") != std::string::npos &&
+                    j.Glsl.find("lighting_position[1].xyz;") != std::string::npos) {
+                    sawPtAndDir = true;
+                }
+            }
+            if (j.Glsl.find("pica_tex_sample0.r") != std::string::npos &&
+                j.Glsl.find("alpha_reference) discard;") != std::string::npos) {
+                sawSpbdAlphaTest = true;
+            }
+        }
+        Require(sawBumpTex0UnsignedD0,
+                "BCH must decode bumpMode(+0xA6)/bumpTex(+0xA7) on tex0 and apply cross-file H3DLUT IsAbsolute");
+        Require(sawPtAndDir,
+                "BCH with LightSet point lights must emit attenuated point + directional 2-light shader variant");
+        Require(sawSpbdAlphaTest,
+                "SPBD TEV + MATC extraction must emit particle fragment shader with alpha test");
+    }
+
     // 5. Stage-weighted ETA avoids 4x inflation during the opening vertex batch.
     {
         const double etaDuringVert = Sm3dlNativeGame::EstimatePrecompileRemainingSeconds(
