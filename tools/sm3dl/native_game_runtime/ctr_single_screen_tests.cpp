@@ -3771,26 +3771,36 @@ void TestCtrWidescreenFilter() {
 
     // 6b. Depthless stereo-perspective 2D UI overlays (e.g. NW4F/FLYT with
     // depth_test=0, depth_write=1 leftover, color_write=RGBA -> 0x1F40):
-    // full-width dim scrim must stretch edge-to-edge without 1/kWide shrink,
-    // and left-corner HUD badge must anchor to +1.0.
+    // full-screen dim scrims stretch edge-to-edge without 1/kWide shrink,
+    // while partial-height dialogue boxes (even full-width) and small glyphs
+    // stay uniformly centered via 1/kWide so 9-slice panels and punctuation
+    // never split apart or overlap.
     {
         auto scrimPkt = makePacket(-1.0F, -1.0F, 1.0F, 1.0F, true, 400U, true);
         scrimPkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
         scrimPkt.Registers[0x107U] = 0x1F40U;
-        Require(filter.SubmitDrawPacket(scrimPkt), "stereo 2D scrim");
-        auto heartPkt = makePacket(-0.8F, 0.5F, -0.5F, 0.92F, true, 400U, true);
-        heartPkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
-        heartPkt.Registers[0x107U] = 0x1F40U;
-        Require(filter.SubmitDrawPacket(heartPkt), "stereo 2D left HUD");
+        Require(filter.SubmitDrawPacket(scrimPkt), "stereo 2D full-screen scrim");
+        // Full-width bottom dialogue box (top ~ 156, bottom ~ 238 -> NDC x in [-0.98, -0.30]).
+        auto dialogBoxPkt = makePacket(-0.98F, -0.99F, -0.30F, 0.99F, true, 400U, true);
+        dialogBoxPkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+        dialogBoxPkt.Registers[0x107U] = 0x1F40U;
+        Require(filter.SubmitDrawPacket(dialogBoxPkt), "stereo 2D dialogue box");
+        // Small glyph/ornament on the left half of the dialogue box.
+        auto glyphPkt = makePacket(-0.8F, 0.5F, -0.5F, 0.92F, true, 400U, true);
+        glyphPkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+        glyphPkt.Registers[0x107U] = 0x1F40U;
+        Require(filter.SubmitDrawPacket(glyphPkt), "stereo 2D dialogue glyph");
         const auto uiBatch = queue.TakePendingBatch();
-        Require(uiBatch.Draws.size() == 2U, "expected 2 stereo 2D UI draws");
+        Require(uiBatch.Draws.size() == 3U, "expected 3 stereo 2D UI draws");
         Require(uiBatch.Draws[0].State.Viewport.WidePlacement == 1U &&
                     Near(uiBatch.Draws[0].Packet.VertexShader.FloatUniforms[87][1], 1.0F, 1e-4F),
-                "depthless stereo full-width scrim must stretch edge-to-edge without 1/kWide shrink");
-        Require(uiBatch.Draws[1].State.Viewport.WidePlacement == 2U &&
-                    Near(uiBatch.Draws[1].State.Viewport.WideCanvasShift, 1.0F, 1e-3F) &&
-                    Near(uiBatch.Draws[1].Packet.VertexShader.FloatUniforms[87][1], 1.0F, 1e-4F),
-                "depthless stereo corner HUD must anchor to +1.0 without 1/kWide shrink");
+                "depthless stereo full-screen scrim must stretch edge-to-edge without 1/kWide shrink");
+        Require(uiBatch.Draws[1].State.Viewport.WidePlacement == 1U &&
+                    Near(uiBatch.Draws[1].Packet.VertexShader.FloatUniforms[87][1], 1.0F / kWide, 1e-4F),
+                "depthless stereo partial-height dialogue box must stay uniformly centered via 1/kWide");
+        Require(uiBatch.Draws[2].State.Viewport.WidePlacement == 1U &&
+                    Near(uiBatch.Draws[2].Packet.VertexShader.FloatUniforms[87][1], 1.0F / kWide, 1e-4F),
+                "depthless stereo small sub-quad/glyph must stay uniformly centered via 1/kWide");
     }
 
     // 7. Lower-screen HUD composition with 2 upper passes (stereo left+right)

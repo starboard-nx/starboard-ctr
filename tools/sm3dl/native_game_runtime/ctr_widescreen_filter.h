@@ -535,16 +535,17 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return true;
     }
 
-    // Measures presented horizontal bounds [outLeft, outRight] in native 0..400
-    // upper-screen pixels for a 2D orthographic draw.
-    bool MeasureOrthoHorizontalBounds(const std::array<uint32_t, 0x300>& registers,
-                                      const Sm3dlPicaShaderState& shader,
-                                      const std::array<std::array<float, 4>, 96>& floatUniforms,
-                                      const std::array<std::array<float, 4>, 16>& defaultAttrs,
-                                      bool indexed,
-                                      const Sm3dlPicaRegisterFile* pagedRegisters,
-                                      const PositionRegInfo& posInfo,
-                                      float& outLeft, float& outRight) {
+    // Measures presented screen bounds [outLeft, outRight] in 0..400 and
+    // [outTop, outBottom] in 0..240 upper-screen pixels for a 2D draw.
+    bool MeasureOrthoScreenBounds(const std::array<uint32_t, 0x300>& registers,
+                                  const Sm3dlPicaShaderState& shader,
+                                  const std::array<std::array<float, 4>, 96>& floatUniforms,
+                                  const std::array<std::array<float, 4>, 16>& defaultAttrs,
+                                  bool indexed,
+                                  const Sm3dlPicaRegisterFile* pagedRegisters,
+                                  const PositionRegInfo& posInfo,
+                                  float& outLeft, float& outRight,
+                                  float& outTop, float& outBottom) {
         float minX = 0.0F, maxX = 0.0F, minY = 0.0F, maxY = 0.0F;
         if (!MeasureDrawNdcBounds(registers, shader, floatUniforms, defaultAttrs, indexed,
                                   pagedRegisters, posInfo, minX, maxX, minY, maxY)) {
@@ -552,6 +553,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         }
         outLeft = (1.0F - maxY) * 200.0F;
         outRight = (1.0F - minY) * 200.0F;
+        outTop = (1.0F - maxX) * 120.0F;
+        outBottom = (1.0F - minX) * 120.0F;
         return true;
     }
 
@@ -748,17 +751,30 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const auto& wRow = floatUniforms[rows.FirstRow + 3U];
         const bool isPerspective =
             (wRow[0] != 0.0F) || (wRow[1] != 0.0F) || (wRow[2] != 0.0F);
-        // Many 3DS titles (notably NW4F/FLYT) draw 2D UI/HUD layers, fades, and
-        // dim scrims through a perspective projection matrix (for stereo 3D UI
-        // depth) with depth test disabled (bit 0 = 0, which on PICA200 also
-        // disables depth writes regardless of bit 12) and color write enabled
-        // (bits 8..11 != 0). Route those through 2D overlay classification so
-        // full-width dim scrims/fades stretch edge-to-edge 16:9 and corner HUD
-        // badges anchor cleanly to the 16:9 sides.
+        // Many 3DS titles (notably NW4F/FLYT) draw full-screen fades, wipes,
+        // and pause dim scrims through a perspective projection matrix (for
+        // stereo 3D UI depth) with depth test disabled (bit 0 = 0, which on
+        // PICA200 also disables depth writes regardless of bit 12) and color
+        // write enabled (bits 8..11 != 0). Stretch ONLY full-screen quads
+        // (both width and height spanning the entire 400x240 target) edge to
+        // edge in 16:9; non-full-screen stereo UI layers (multi-part 9-slice
+        // dialogue boxes, per-glyph text draws, and menus) stay uniformly
+        // centered via 1/mWideFactor so sub-quads never split apart or overlap.
         const uint32_t depthColorMask = registers[0x107U];
         const bool isDepthlessColorOverlay =
             ((depthColorMask & 0x0001U) == 0U) && ((depthColorMask & 0x0F00U) != 0U);
-        if (isPerspective && !isDepthlessColorOverlay) {
+        if (isPerspective) {
+            if (isDepthlessColorOverlay) {
+                float left = 0.0F, right = 400.0F, top = 0.0F, bottom = 240.0F;
+                if (MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
+                                             indexed, pagedRegisters, posInfo,
+                                             left, right, top, bottom) &&
+                    left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
+                    mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                    ++mStats.UpperOrthoStretchedDraws;
+                    return true;
+                }
+            }
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
             mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
                                                  1.0F / mWideFactor);
@@ -766,15 +782,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             return true;
         }
 
-        // 2D orthographic or depthless-UI upper-screen draw: full-width
-        // fades/wipes/dim scrims stretch edge-to-edge; corner HUD elements
-        // anchor to 16:9 sides; dialogue boxes and centered UI keep native 1:1
-        // proportions centered.
-        float left = 0.0F;
-        float right = 400.0F;
-        if (MeasureOrthoHorizontalBounds(registers, shader, floatUniforms, defaultAttrs,
-                                         indexed, pagedRegisters, posInfo, left, right)) {
-            if (left <= 6.0F && right >= 394.0F) {
+        // 2D orthographic upper-screen draw: full-screen fades/wipes stretch
+        // edge-to-edge; corner HUD elements anchor to 16:9 sides; dialogue
+        // boxes and centered UI keep native 1:1 proportions centered.
+        float left = 0.0F, right = 400.0F, top = 0.0F, bottom = 240.0F;
+        if (MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
+                                     indexed, pagedRegisters, posInfo,
+                                     left, right, top, bottom)) {
+            if (left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
                 mQueue.SetNextDrawWidescreen(1U, 0.0F);
                 ++mStats.UpperOrthoStretchedDraws;
             } else if (right <= 170.0F && left >= -20.0F) {
@@ -789,11 +804,6 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mQueue.SetNextDrawWidescreen(2U, 0.0F);
                 ++mStats.UpperOrthoCenteredDraws;
             }
-        } else if (isPerspective) {
-            mQueue.SetNextDrawWidescreen(1U, 0.0F);
-            mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
-                                                 1.0F / mWideFactor);
-            ++mStats.UpperPerspectiveDraws;
         } else {
             mQueue.SetNextDrawWidescreen(2U, 0.0F);
             ++mStats.UpperOrthoCenteredDraws;

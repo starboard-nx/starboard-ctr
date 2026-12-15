@@ -2041,6 +2041,30 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         }
     }
 
+    // 4. Always emit the 12 parametric (uber) fallback fragment programs used
+    // by deko3d whenever a specialized stage is absent at runtime, so fast-pack
+    // runs never drop draws even on late-game or procedural TEV combinations.
+    for (unsigned index = 0U; index < 12U; ++index) {
+        const bool lighting = index >= 8U || (index & 1U) != 0U;
+        const bool integerTex0 = index >= 8U ? ((index - 8U) & 1U) != 0U : (index & 2U) != 0U;
+        const bool procTex = index >= 8U ? ((index - 8U) & 2U) != 0U : (index & 4U) != 0U;
+        const bool usesLuts = index < 8U;
+        Sm3dlPicaGeneratedFragmentShader generated;
+        std::string uberErr;
+        if (!GenerateSm3dlPicaParametricBaseFragmentShader(
+                lighting, integerTex0, generated, &uberErr, procTex, usesLuts)) {
+            ++stats.GenerationFailures;
+            continue;
+        }
+        std::string translated;
+        if (!Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(generated.Source, translated, &uberErr)) {
+            ++stats.GenerationFailures;
+            continue;
+        }
+        const uint64_t key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, translated);
+        pushFragJob(key, 1000000U, std::move(translated));
+    }
+
     // Deterministic order: Vertex shaders first, then higher-priority fragments first.
     std::sort(outJobs.begin(), outJobs.end(), [](const StaticPrecompileShaderJob& a, const StaticPrecompileShaderJob& b) {
         if (a.Stage != b.Stage) {

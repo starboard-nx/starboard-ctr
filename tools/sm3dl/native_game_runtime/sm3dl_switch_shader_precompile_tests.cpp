@@ -1,6 +1,8 @@
 #include "sm3dl_switch_shader_precompile.h"
 
 #include "fast/backends/gfx_deko3d_shader_pack.h"
+#include "fast/renderer3ds/pica_gl_shader_dialect.h"
+#include "sm3dl_native_pica_fragment_shader_gen.h"
 
 #include <cstdio>
 #include <cstring>
@@ -411,6 +413,51 @@ void RunSyntheticTests() {
                 "measured fragment rate must drive fragment remainder directly");
         Require(Sm3dlNativeGame::EstimatePrecompileRemainingSeconds(51U, 0U, 28.0, 1566U, 0U, 200.0) == 0.0,
                 "zero remaining work must report 0s ETA");
+    }
+
+    // 6. Static extraction always includes all 12 parametric (uber) fallback
+    // fragment shaders so offline fast packs never drop draws on cache miss.
+    {
+        const std::filesystem::path emptyRomfs = tmpDir / "empty_romfs";
+        const std::filesystem::path emptyCode = tmpDir / "empty_code.bin";
+        std::filesystem::create_directories(emptyRomfs, ec);
+        {
+            std::ofstream out(emptyCode, std::ios::binary | std::ios::trunc);
+            out.write("0000", 4);
+        }
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobs;
+        Sm3dlNativeGame::StaticPrecompileExtractionStats stats;
+        std::string extErr;
+        Require(Sm3dlNativeGame::ExtractStaticSm3dlShaders(emptyRomfs, emptyCode, jobs, &stats, &extErr),
+                ("ExtractStaticSm3dlShaders failed on empty romfs: " + extErr).c_str());
+        Require(stats.GenerationFailures == 0U, "expected zero generation failures on empty romfs");
+        std::unordered_set<uint64_t> jobKeys;
+        size_t uberJobs = 0U;
+        for (const auto& j : jobs) {
+            if (j.Stage == Fast::Deko3d::ShaderStage::Fragment) {
+                jobKeys.insert(j.Key);
+                if (j.PriorityWeight >= 1000000U) {
+                    ++uberJobs;
+                }
+            }
+        }
+        Require(uberJobs == 12U, "expected all 12 parametric uber fragment shaders to be emitted");
+        for (unsigned index = 0U; index < 12U; ++index) {
+            const bool lighting = index >= 8U || (index & 1U) != 0U;
+            const bool integerTex0 = index >= 8U ? ((index - 8U) & 1U) != 0U : (index & 2U) != 0U;
+            const bool procTex = index >= 8U ? ((index - 8U) & 2U) != 0U : (index & 4U) != 0U;
+            const bool usesLuts = index < 8U;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader generated;
+            std::string uberErr;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaParametricBaseFragmentShader(
+                        lighting, integerTex0, generated, &uberErr, procTex, usesLuts),
+                    "GenerateSm3dlPicaParametricBaseFragmentShader failed");
+            std::string translated;
+            Require(Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(generated.Source, translated, &uberErr),
+                    "TranslatePicaShaderToOpenGl43 failed for parametric uber shader");
+            const uint64_t key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, translated);
+            Require(jobKeys.count(key) == 1U, "missing parametric uber shader key in extracted job list");
+        }
     }
 
     std::filesystem::remove_all(tmpDir, ec);
