@@ -8,8 +8,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cctype>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -486,8 +490,57 @@ std::unordered_map<uint64_t, IndexedTexture> IndexTexturePack(const std::filesys
     return index;
 }
 
+void DownscaleRgba8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept {
+    const uint32_t dstW = std::max<uint32_t>(1U, srcW >> 1U);
+    const uint32_t dstH = std::max<uint32_t>(1U, srcH >> 1U);
+    const size_t srcRowBytes = static_cast<size_t>(srcW) * 4U;
+    const size_t dstRowBytes = static_cast<size_t>(dstW) * 4U;
+    for (uint32_t y = 0U; y < dstH; ++y) {
+        const uint32_t sy0 = std::min(y * 2U, srcH - 1U);
+        const uint32_t sy1 = std::min(y * 2U + 1U, srcH - 1U);
+        const uint8_t* row0 = src + static_cast<size_t>(sy0) * srcRowBytes;
+        const uint8_t* row1 = src + static_cast<size_t>(sy1) * srcRowBytes;
+        uint8_t* dstRow = dst + static_cast<size_t>(y) * dstRowBytes;
+        uint32_t x = 0U;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (srcW >= 2U) {
+            const uint32_t simdEnd = dstW & ~3U;
+            for (; x < simdEnd; x += 4U) {
+                const uint32x4x2_t r0 = vld2q_u32(reinterpret_cast<const uint32_t*>(row0 + static_cast<size_t>(x) * 8U));
+                const uint32x4x2_t r1 = vld2q_u32(reinterpret_cast<const uint32_t*>(row1 + static_cast<size_t>(x) * 8U));
+                const uint8x16_t a0 = vreinterpretq_u8_u32(r0.val[0]);
+                const uint8x16_t a1 = vreinterpretq_u8_u32(r0.val[1]);
+                const uint8x16_t b0 = vreinterpretq_u8_u32(r1.val[0]);
+                const uint8x16_t b1 = vreinterpretq_u8_u32(r1.val[1]);
+                const uint16x8_t sumLo = vaddq_u16(
+                    vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)),
+                    vaddl_u8(vget_low_u8(b0), vget_low_u8(b1)));
+                const uint16x8_t sumHi = vaddq_u16(
+                    vaddl_high_u8(a0, a1),
+                    vaddl_high_u8(b0, b1));
+                const uint8x16_t avg = vcombine_u8(vrshrn_n_u16(sumLo, 2), vrshrn_n_u16(sumHi, 2));
+                vst1q_u8(dstRow + static_cast<size_t>(x) * 4U, avg);
+            }
+        }
+#endif
+        for (; x < dstW; ++x) {
+            const uint32_t sx0 = std::min(x * 2U, srcW - 1U);
+            const uint32_t sx1 = std::min(x * 2U + 1U, srcW - 1U);
+            const uint8_t* p00 = row0 + static_cast<size_t>(sx0) * 4U;
+            const uint8_t* p10 = row0 + static_cast<size_t>(sx1) * 4U;
+            const uint8_t* p01 = row1 + static_cast<size_t>(sx0) * 4U;
+            const uint8_t* p11 = row1 + static_cast<size_t>(sx1) * 4U;
+            uint8_t* out = dstRow + static_cast<size_t>(x) * 4U;
+            for (uint32_t c = 0U; c < 4U; ++c) {
+                out[c] = static_cast<uint8_t>(
+                    (static_cast<uint32_t>(p00[c]) + p10[c] + p01[c] + p11[c] + 2U) >> 2U);
+            }
+        }
+    }
+}
+
 std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
-    const IndexedTexture& indexed, uint64_t hash, uint64_t generation) {
+    const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false) {
     const auto input = ReadBinaryFile(indexed.Path);
     int width = 0;
     int height = 0;
@@ -507,62 +560,89 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         stbi_image_free(decoded);
         throw std::runtime_error("custom texture dimensions are too large");
     }
-    auto pixels = std::make_shared<std::vector<uint8_t>>(decoded, decoded + static_cast<size_t>(byteCount));
-    stbi_image_free(decoded);
+    std::shared_ptr<std::vector<uint8_t>> pixels;
+    uint32_t curW = static_cast<uint32_t>(width);
+    uint32_t curH = static_cast<uint32_t>(height);
 
 #if defined(__SWITCH__)
     // Cap oversized HD pack PNGs (e.g. 4096x8192 = 128 MiB font atlases or
     // 4096x4096 = 64 MiB textures) on Switch so a single texture cannot blow up
     // staging blocks or exhaust VRAM budget while keeping sharp 1080p detail.
+    // Perform the first 2x reduction directly from stbi's buffer to avoid
+    // duplicating huge decoded images in RAM.
     constexpr uint32_t kSwitchMaxDim = 2048U;
     constexpr uint64_t kSwitchMaxBytes = 8ULL << 20;
-    uint32_t curW = static_cast<uint32_t>(width);
-    uint32_t curH = static_cast<uint32_t>(height);
-    while ((curW > kSwitchMaxDim || curH > kSwitchMaxDim ||
-            static_cast<uint64_t>(curW) * curH * 4ULL > kSwitchMaxBytes) &&
-           curW >= 2U && curH >= 2U) {
+    if ((curW > kSwitchMaxDim || curH > kSwitchMaxDim ||
+         static_cast<uint64_t>(curW) * curH * 4ULL > kSwitchMaxBytes) &&
+        curW >= 2U && curH >= 2U) {
         const uint32_t nextW = curW >> 1U;
         const uint32_t nextH = curH >> 1U;
-        std::vector<uint8_t> down(static_cast<size_t>(nextW) * nextH * 4U);
-        const uint8_t* src = pixels->data();
-        for (uint32_t y = 0U; y < nextH; ++y) {
-            const uint8_t* row0 = src + static_cast<size_t>(y * 2U) * curW * 4U;
-            const uint8_t* row1 = src + static_cast<size_t>(y * 2U + 1U) * curW * 4U;
-            uint8_t* dst = down.data() + static_cast<size_t>(y) * nextW * 4U;
-            for (uint32_t x = 0U; x < nextW; ++x) {
-                const uint8_t* p00 = row0 + static_cast<size_t>(x * 2U) * 4U;
-                const uint8_t* p10 = p00 + 4U;
-                const uint8_t* p01 = row1 + static_cast<size_t>(x * 2U) * 4U;
-                const uint8_t* p11 = p01 + 4U;
-                uint8_t* out = dst + static_cast<size_t>(x) * 4U;
-                for (uint32_t c = 0U; c < 4U; ++c) {
-                    out[c] = static_cast<uint8_t>(
-                        (static_cast<uint32_t>(p00[c]) + p10[c] + p01[c] + p11[c] + 2U) >> 2U);
-                }
-            }
-        }
-        *pixels = std::move(down);
+        pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(nextW) * nextH * 4U);
+        DownscaleRgba8Half(decoded, curW, curH, pixels->data());
+        stbi_image_free(decoded);
+        decoded = nullptr;
         curW = nextW;
         curH = nextH;
+        while ((curW > kSwitchMaxDim || curH > kSwitchMaxDim ||
+                static_cast<uint64_t>(curW) * curH * 4ULL > kSwitchMaxBytes) &&
+               curW >= 2U && curH >= 2U) {
+            const uint32_t w2 = curW >> 1U;
+            const uint32_t h2 = curH >> 1U;
+            std::vector<uint8_t> down(static_cast<size_t>(w2) * h2 * 4U);
+            DownscaleRgba8Half(pixels->data(), curW, curH, down.data());
+            *pixels = std::move(down);
+            curW = w2;
+            curH = h2;
+        }
+    }
+#endif
+    if (decoded != nullptr) {
+        pixels = std::make_shared<std::vector<uint8_t>>(decoded, decoded + static_cast<size_t>(byteCount));
+        stbi_image_free(decoded);
+        decoded = nullptr;
     }
     width = static_cast<int>(curW);
     height = static_cast<int>(curH);
-#endif
 
     // Azahar flips PNGs into its bottom-left OpenGL staging layout. The
     // native NRI/Vulkan decoder already matches the on-disk dump layout,
     // so only packs that explicitly disable Azahar's flip need conversion.
     if (!indexed.FlipPngFiles) {
-        FlipRows(*pixels, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 4U);
+        FlipRows(*pixels, curW, curH, 4U);
+    }
+
+    std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
+    if (generateMipmaps && (curW > 1U || curH > 1U)) {
+        constexpr uint32_t kMaxReplacementMipLevels = 12U;
+        extraMips = std::make_shared<std::vector<std::vector<uint8_t>>>();
+        const uint8_t* prevData = pixels->data();
+        uint32_t prevW = curW;
+        uint32_t prevH = curH;
+        while ((prevW > 1U || prevH > 1U) && (1U + extraMips->size()) < kMaxReplacementMipLevels) {
+            const uint32_t nextW = std::max<uint32_t>(1U, prevW >> 1U);
+            const uint32_t nextH = std::max<uint32_t>(1U, prevH >> 1U);
+            std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * 4U);
+            DownscaleRgba8Half(prevData, prevW, prevH, mip.data());
+            extraMips->push_back(std::move(mip));
+            prevData = extraMips->back().data();
+            prevW = nextW;
+            prevH = nextH;
+        }
     }
 
     auto replacement = std::make_shared<AzaharTextureReplacement>();
-    replacement->Width = static_cast<uint32_t>(width);
-    replacement->Height = static_cast<uint32_t>(height);
+    replacement->Width = curW;
+    replacement->Height = curH;
     replacement->NativeHash = hash;
+#if defined(__SWITCH__)
+    // Switch deko3d never inspects PixelContentHash; skip hashing up to 8 MiB per texture.
+    replacement->PixelContentHash = 0U;
+#else
     replacement->PixelContentHash = AzaharCityHash64(*pixels);
+#endif
     replacement->Generation = generation;
     replacement->Rgba8 = std::move(pixels);
+    replacement->ExtraMipsRgba8 = std::move(extraMips);
     replacement->SourcePath = indexed.Path;
     return replacement;
 }
@@ -578,6 +658,7 @@ struct DumpJob {
 struct LoadJob {
     uint64_t Hash = 0;
     uint64_t Generation = 0;
+    bool GenerateMipmaps = false;
     IndexedTexture Texture;
     std::optional<IndexedAzaharPbrMaterial> Material;
     AzaharMaterialIdentity Identity;
@@ -640,6 +721,8 @@ class AzaharTexturePackRuntime::Impl {
         mPreview.reset();
         mPreviewSeamStatus.clear();
         mIndexReady = false;
+        mIndexReadyAtomic.store(false, std::memory_order_release);
+        mHasIndexedTexturesAtomic.store(false, std::memory_order_release);
         mIndex.clear();
         mMaterialIndex.clear();
         mReplacementCache.clear();
@@ -714,6 +797,7 @@ class AzaharTexturePackRuntime::Impl {
             LoadJob job;
             job.Hash = hash;
             job.Generation = mGeneration;
+            job.GenerateMipmaps = mConfiguration.GenerateMipmaps;
             job.Texture = indexed->second;
             mLoadJobs.push_back(std::move(job));
             ++mPendingLoads;
@@ -799,6 +883,15 @@ class AzaharTexturePackRuntime::Impl {
     uint64_t Generation() const {
         std::scoped_lock lock(mMutex);
         return mGeneration;
+    }
+    bool IsIndexReady() const noexcept {
+        return mIndexReadyAtomic.load(std::memory_order_acquire);
+    }
+    bool PackUsesNewHash() const noexcept {
+        return mUseNewHashAtomic.load(std::memory_order_acquire);
+    }
+    bool HasIndexedTextures() const noexcept {
+        return mHasIndexedTexturesAtomic.load(std::memory_order_acquire);
     }
     std::vector<AzaharMaterialCatalogEntry> MaterialCatalog() const {
         std::scoped_lock lock(mMutex);
@@ -901,6 +994,9 @@ class AzaharTexturePackRuntime::Impl {
                 mDumpUsesNewHash = dumpModern;
                 mUnsupportedFiles = unsupported;
                 mIndexReady = true;
+                mUseNewHashAtomic.store(mPack.UseNewHash, std::memory_order_release);
+                mHasIndexedTexturesAtomic.store(!mIndex.empty(), std::memory_order_release);
+                mIndexReadyAtomic.store(true, std::memory_order_release);
                 ++mGeneration;
                 mPreviewSeamStatus.clear();
                 ++mMaterialRevision;
@@ -985,7 +1081,7 @@ class AzaharTexturePackRuntime::Impl {
                 }
                 material = std::move(decoded);
             } else {
-                replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation);
+                replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps);
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);
@@ -1021,7 +1117,14 @@ class AzaharTexturePackRuntime::Impl {
                 mWorkAvailable.wait(lock, [&] {
                     return mStopping || mRebuildRequested || !mLoadJobs.empty() || !mDumpJobs.empty();
                 });
-                if (mRebuildRequested) {
+                if (mStopping) {
+                    if (!mDumpJobs.empty()) {
+                        dump = std::move(mDumpJobs.front());
+                        mDumpJobs.pop_front();
+                    } else {
+                        return;
+                    }
+                } else if (mRebuildRequested) {
                     rebuild = mRebuildSerial;
                     configuration = mConfiguration;
                     loadDirectory = mLoadDirectory;
@@ -1040,7 +1143,9 @@ class AzaharTexturePackRuntime::Impl {
                 } else if (!mDumpJobs.empty()) {
                     dump = std::move(mDumpJobs.front());
                     mDumpJobs.pop_front();
-                } else if (mStopping) return;
+                } else {
+                    continue;
+                }
             }
             if (rebuild != 0) { Rebuild(configuration, rebuild, loadDirectory, dumpDirectory); continue; }
             if (loading) { Load(load); continue; }
@@ -1068,6 +1173,9 @@ class AzaharTexturePackRuntime::Impl {
     std::thread mWorker;
     bool mStopping = false, mConfigured = false, mIndexReady = false;
     bool mRebuildRequested = false, mBuilding = false;
+    std::atomic<bool> mIndexReadyAtomic{false};
+    std::atomic<bool> mUseNewHashAtomic{true};
+    std::atomic<bool> mHasIndexedTexturesAtomic{false};
     uint64_t mGeneration = 1U, mRebuildSerial = 0U;
     uint64_t mMaterialRevision = 1U;
     std::optional<AzaharMaterialParameterPreview> mPreview;
@@ -1143,6 +1251,18 @@ AzaharTexturePackStatus AzaharTexturePackRuntime::Snapshot() const {
 
 uint64_t AzaharTexturePackRuntime::Generation() const {
     return mImpl->Generation();
+}
+
+bool AzaharTexturePackRuntime::IsIndexReady() const noexcept {
+    return mImpl->IsIndexReady();
+}
+
+bool AzaharTexturePackRuntime::PackUsesNewHash() const noexcept {
+    return mImpl->PackUsesNewHash();
+}
+
+bool AzaharTexturePackRuntime::HasIndexedTextures() const noexcept {
+    return mImpl->HasIndexedTextures();
 }
 
 void AzaharTexturePackRuntime::WaitForPendingDumps() {

@@ -91,6 +91,8 @@ struct PicaSamplerKeyHash {
     }
 };
 
+constexpr uint32_t kMaxPicaMipLevels = 16U;
+
 // mipLevels: levels actually uploaded (PicaTextureMipCount).
 [[nodiscard]] constexpr PicaSamplerKey MakePicaSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                           uint32_t mipLevels) noexcept {
@@ -111,16 +113,27 @@ struct PicaSamplerKeyHash {
     return key;
 }
 
-// Custom texture-pack replacements upload a single level; upscaled HD sheets
-// (such as 4x UI icons/fonts drawn at 3x handheld or 4.5x docked) promote
-// Nearest to Linear so non-integer scaling does not skip texels.
+// Custom texture-pack replacements upload either a single level or a full
+// pre-generated mip chain. Upscaled HD sheets promote Nearest to Linear so
+// non-integer scaling does not skip texels, and multi-level replacements
+// enable linear mip filtering with non-positive LOD bias for sharp 3D sampling.
 [[nodiscard]] constexpr PicaSamplerKey MakePicaReplacementSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                                      uint32_t replacementWidth,
-                                                                     uint32_t replacementHeight) noexcept {
-    PicaSamplerKey key = MakePicaSamplerKey(texture, 1U);
+                                                                     uint32_t replacementHeight,
+                                                                     uint32_t replacementMipLevels = 1U) noexcept {
+    const uint32_t mipLevels = std::clamp<uint32_t>(replacementMipLevels, 1U, kMaxPicaMipLevels);
+    PicaSamplerKey key = MakePicaSamplerKey(texture, mipLevels);
     if (replacementWidth > texture.Width || replacementHeight > texture.Height) {
         key.MinLinear = true;
         key.MagLinear = true;
+    }
+    if (mipLevels > 1U) {
+        key.Mip = PicaMipFilter::Linear;
+        key.MinLevel = 0U;
+        key.MaxLevel = static_cast<uint8_t>(mipLevels - 1U);
+        if (key.LodBiasRaw > 0) {
+            key.LodBiasRaw = 0;
+        }
     }
     return key;
 }
@@ -316,8 +329,6 @@ enum class PicaTextureUse : uint8_t {
     }
     return PicaTextureUse::Unsupported;
 }
-
-constexpr uint32_t kMaxPicaMipLevels = 16U;
 
 // The block height (in GOBs of 8 rows, as a power of two: DkTileSize) of a
 // 2D block-linear image of `height` rows that deko3d's own size computation

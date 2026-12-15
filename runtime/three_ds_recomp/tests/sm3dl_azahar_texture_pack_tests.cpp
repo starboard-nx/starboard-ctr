@@ -394,7 +394,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, RejectsEscapingMaterialPathsAndNormalAlbedoCo
     EXPECT_EQ(runtime.Snapshot().LoadedMaterials, 0U);
 }
 
-TEST_F(AzaharTexturePackTest, FindsNestedPackJsonSkipsDotfilesAndReleasesCpuCache) {
+TEST_F(Sm3dlAzaharTexturePackTest, FindsNestedPackJsonSkipsDotfilesAndReleasesCpuCache) {
     using namespace Sm3dl::Renderer;
     const auto dump = Root / "dump";
     const auto packRoot = Root / "textures";
@@ -404,7 +404,7 @@ TEST_F(AzaharTexturePackTest, FindsNestedPackJsonSkipsDotfilesAndReleasesCpuCach
     std::filesystem::create_directories(macosx);
 
     const std::vector<uint8_t> native(8U * 8U * 4U, 0x33U);
-    const uint64_t hash = ComputeAzaharTextureHash(8, 8, 0, 0, native, true);
+    const uint64_t hash = ComputeAzaharTextureHash({8, 8, 0, 0, native, {}}, true);
     const std::string pngName = MakeAzaharTextureFilename(8, 8, hash, 0, 0);
 
     // Dump a valid PNG via the runtime, then move it + pack.json into a nested
@@ -424,20 +424,92 @@ TEST_F(AzaharTexturePackTest, FindsNestedPackJsonSkipsDotfilesAndReleasesCpuCach
     AzaharTexturePackRuntime runtime;
     runtime.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = packRoot});
     runtime.WaitForPendingLoads();
+    EXPECT_TRUE(runtime.IsIndexReady());
+    EXPECT_TRUE(runtime.PackUsesNewHash());
+    EXPECT_TRUE(runtime.HasIndexedTextures());
     const auto status = runtime.Snapshot();
     EXPECT_TRUE(status.PackConfigurationFound);
     EXPECT_TRUE(status.PackUsesNewHash);
     EXPECT_EQ(status.IndexedTextures, 1U);
 
-    (void)runtime.ResolveOrQueue({8, 8, 0, 0, native, native});
+    // Modern packs resolve with empty NativeRgba8 (no CPU decode required).
+    (void)runtime.ResolveOrQueue({8, 8, 0, 0, native, {}});
     runtime.WaitForPendingLoads();
     const auto polled = runtime.PollQueued(hash);
     EXPECT_EQ(polled.State, AzaharTextureResolveState::Ready);
     ASSERT_NE(polled.Replacement, nullptr);
+    EXPECT_EQ(polled.Replacement->MipLevelCount(), 1U);
     EXPECT_EQ(runtime.Snapshot().LoadedTextures, 1U);
 
     runtime.ReleaseCachedReplacement(hash);
     EXPECT_EQ(runtime.Snapshot().LoadedTextures, 0U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, GeneratesReplacementMipmapsForSquareAndRectangularTextures) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "mip_pack";
+    std::filesystem::create_directories(packDir);
+    const std::vector<uint8_t> native(16U * 8U * 4U, 0x5AU);
+    const uint64_t hash = AzaharCityHash64(native);
+
+    // 16x8 image with a 2x2 checkerboard (0, 200, 100, 100) per block so every
+    // box-filtered mip pixel should equal (0 + 200 + 100 + 100 + 2) >> 2 = 100.
+    std::vector<uint8_t> rgba(16U * 8U * 4U, 0U);
+    for (uint32_t y = 0U; y < 8U; ++y) {
+        for (uint32_t x = 0U; x < 16U; ++x) {
+            const size_t off = (static_cast<size_t>(y) * 16U + x) * 4U;
+            const uint8_t v = ((x & 1U) == 0U && (y & 1U) == 0U) ? 0U
+                              : ((x & 1U) == 1U && (y & 1U) == 0U) ? 200U
+                                                                   : 100U;
+            rgba[off + 0U] = v;
+            rgba[off + 1U] = 80U;
+            rgba[off + 2U] = 160U;
+            rgba[off + 3U] = 255U;
+        }
+    }
+    const std::string pngName = MakeAzaharTextureFilename(16U, 8U, hash, 0U, 0U);
+    WriteAzaharTexturePng(packDir / pngName, 16U, 8U, rgba);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    runtime.WaitForPendingLoads();
+    ASSERT_TRUE(runtime.IsIndexReady());
+    ASSERT_TRUE(runtime.PackUsesNewHash());
+    ASSERT_TRUE(runtime.HasIndexedTextures());
+
+    (void)runtime.ResolveOrQueue({16U, 8U, 0U, 0U, native, {}});
+    runtime.WaitForPendingLoads();
+    const auto polled = runtime.PollQueued(hash);
+    ASSERT_EQ(polled.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(polled.Replacement, nullptr);
+    // 16x8 -> 8x4 -> 4x2 -> 2x1 -> 1x1 (5 levels total: mip 0 + 4 extra mips).
+    ASSERT_EQ(polled.Replacement->MipLevelCount(), 5U);
+    ASSERT_NE(polled.Replacement->ExtraMipsRgba8, nullptr);
+    const auto& extras = *polled.Replacement->ExtraMipsRgba8;
+    ASSERT_EQ(extras.size(), 4U);
+    EXPECT_EQ(extras[0].size(), 8U * 4U * 4U);
+    EXPECT_EQ(extras[1].size(), 4U * 2U * 4U);
+    EXPECT_EQ(extras[2].size(), 2U * 1U * 4U);
+    EXPECT_EQ(extras[3].size(), 1U * 1U * 4U);
+    for (size_t i = 0U; i < extras[0].size(); i += 4U) {
+        EXPECT_EQ(extras[0][i + 0U], 100U);
+        EXPECT_EQ(extras[0][i + 1U], 80U);
+        EXPECT_EQ(extras[0][i + 2U], 160U);
+        EXPECT_EQ(extras[0][i + 3U], 255U);
+    }
+    EXPECT_EQ(extras[3][0], 100U);
+    EXPECT_EQ(extras[3][1], 80U);
+    EXPECT_EQ(extras[3][2], 160U);
+    EXPECT_EQ(extras[3][3], 255U);
 }
 
 } // namespace

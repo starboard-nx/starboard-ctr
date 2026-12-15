@@ -392,6 +392,12 @@ void TestSamplerAndTextureKeys() {
   const auto hdPack = MakePicaReplacementSamplerKey(nearestUi, 512, 256);
   Require(hdPack.MinLinear && hdPack.MagLinear && hdPack.Mip == PicaMipFilter::None,
           "HD replacement promotes Nearest to Linear");
+  auto blurred = nearestUi;
+  blurred.LodBiasRaw = 256;
+  const auto hdPackMips = MakePicaReplacementSamplerKey(blurred, 512, 256, 6);
+  Require(hdPackMips.MinLinear && hdPackMips.MagLinear && hdPackMips.Mip == PicaMipFilter::Linear &&
+              hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0,
+          "HD replacement with mip chain enables linear mip filtering and clamps positive LOD bias");
   PicaSamplerKeyHash samplerHash;
   Require(samplerHash(key) == samplerHash(MakePicaSamplerKey(view, 4)), "stable hash");
   const auto textureKey = MakePicaTextureKey(view, 0x1234);

@@ -303,10 +303,12 @@ class PicaResources {
         uint32_t SamplerSlot = 0;
         uint32_t ReplacementWidth = 0;
         uint32_t ReplacementHeight = 0;
+        uint8_t ReplacementLevels = 1;
         uint64_t Bytes = 0;
         uint64_t LastUsedFrame = 0;
         uint64_t PackHash = 0;          // texture pack identity while its image is still being decoded
         bool PackPending = false;
+        bool PackNeedsResolve = false;  // texture arrived before pack index finished scanning
         PicaSamplerKey LastSamplerKey{};
         uint32_t LastSamplerSlot = 0;
         bool LastSamplerValid = false;
@@ -470,7 +472,7 @@ class PicaResources {
     DkResHandle UploadEtc2(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                            const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut = nullptr);
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
-                                  const ::Sm3dl::Renderer::AzaharTextureReplacement& replacement);
+                                  const ::Sm3dl::Renderer::AzaharTextureReplacement& replacement, bool is2dUi);
     DkResHandle UploadUpscaled(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                std::span<const uint8_t> baseRgba8, uint32_t scale, Texture** storedOut = nullptr);
     void Evict();

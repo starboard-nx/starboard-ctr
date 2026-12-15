@@ -30,8 +30,10 @@ namespace Fast::Deko3d {
 namespace {
 constexpr uint32_t kDescriptorBytes = 32U;
 constexpr uint32_t kStagingAlignment = 256U;
-// Pack images are big (4x a native one); more than this per frame waits for the next frames.
-constexpr uint64_t kReplacementBytesPerFrame = 16ULL << 20;
+// Pack images are big (4x a native one); pace uploads at 4 MiB/frame so area
+// transitions never blow the 16.6 ms Switch frame budget (at least one texture
+// still uploads when mReplacementBytesThisFrame == 0).
+constexpr uint64_t kReplacementBytesPerFrame = 4ULL << 20;
 constexpr uint64_t kUpscaleBytesPerFrame = 2ULL << 20;
 
 [[nodiscard]] bool UiUpscaleActive() {
@@ -210,6 +212,7 @@ bool PicaResources::Init(Device& device) {
         if (enablePack) {
             ::Sm3dl::Renderer::AzaharTexturePackConfiguration configuration;
             configuration.LoadCustomTextures = true;
+            configuration.GenerateMipmaps = true;
             configuration.LoadDirectory = std::move(packDir);
             ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().Configure(configuration);
             mTexturePack = true;
@@ -624,7 +627,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (const auto found = mTextures.find(replacementKey); found != mTextures.end()) {
             found->second.LastUsedFrame = mFrame;
             const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
-                view, found->second.ReplacementWidth, found->second.ReplacementHeight);
+                view, found->second.ReplacementWidth, found->second.ReplacementHeight, found->second.ReplacementLevels);
             uint32_t samplerSlot = 0U;
             if (found->second.LastSamplerValid && found->second.LastSamplerKey == replSamplerKey) {
                 samplerSlot = found->second.LastSamplerSlot;
@@ -663,16 +666,72 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         Texture& native = found->second;
         native.LastUsedFrame = mFrame;
         if (native.PackPending) {
-            // The pack worker was still decoding the image when the native texture was made.
-            const auto polled = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PollQueued(native.PackHash);
-            if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && polled.Replacement != nullptr) {
-                const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
-                if (const DkResHandle handle = UploadReplacement(view, replacementKey, *polled.Replacement)) {
-                    native.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
-                    return handle;
+            auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+            if (native.PackNeedsResolve) {
+                if (packRuntime.IsIndexReady()) {
+                    if (!packRuntime.HasIndexedTextures()) {
+                        native.PackNeedsResolve = false;
+                        native.PackPending = false;
+                    } else {
+                        const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
+                        if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
+                            ::Sm3dl::Renderer::AzaharTextureResolveResult resolved;
+                            if (packRuntime.PackUsesNewHash()) {
+                                resolved = packRuntime.ResolveOrQueue({
+                                    .Width = static_cast<uint16_t>(view.Width),
+                                    .Height = static_cast<uint16_t>(view.Height),
+                                    .NativeFormat = view.NativeFormat,
+                                    .MipLevel = 0U,
+                                    .NativeBytes = view.NativeBytes.first(baseBytes),
+                                    .NativeRgba8 = {},
+                                });
+                            } else {
+                                auto baseDecoded = Sm3dl::DecodePicaTextureMips(
+                                    view.NativeFormat, view.Width, view.Height, 0U, view.NativeBytes);
+                                if (baseDecoded != nullptr && !baseDecoded->Mips.empty()) {
+                                    resolved = packRuntime.ResolveOrQueue({
+                                        .Width = static_cast<uint16_t>(view.Width),
+                                        .Height = static_cast<uint16_t>(view.Height),
+                                        .NativeFormat = view.NativeFormat,
+                                        .MipLevel = 0U,
+                                        .NativeBytes = view.NativeBytes.first(baseBytes),
+                                        .NativeRgba8 = std::span<const uint8_t>(baseDecoded->Mips[0]),
+                                    });
+                                }
+                            }
+                            native.PackNeedsResolve = false;
+                            native.PackHash = resolved.NativeHash;
+                            if (resolved.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
+                                resolved.Replacement != nullptr) {
+                                const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+                                if (const DkResHandle handle =
+                                        UploadReplacement(view, replacementKey, *resolved.Replacement, allowUiUpscale)) {
+                                    native.PackPending = false;
+                                    return handle;
+                                }
+                            } else if (resolved.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
+                                native.PackPending = false;
+                            }
+                        } else {
+                            native.PackNeedsResolve = false;
+                            native.PackPending = false;
+                        }
+                    }
                 }
-            } else if (polled.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
-                native.PackPending = false;
+            } else {
+                // The pack worker was still decoding the image when the native texture was made.
+                const auto polled = packRuntime.PollQueued(native.PackHash);
+                if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
+                    polled.Replacement != nullptr) {
+                    const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+                    if (const DkResHandle handle =
+                            UploadReplacement(view, replacementKey, *polled.Replacement, allowUiUpscale)) {
+                        native.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
+                        return handle;
+                    }
+                } else if (polled.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
+                    native.PackPending = false;
+                }
             }
         }
         // If UI upscaling was turned on live (or deferred by the per-frame budget)
@@ -735,14 +794,61 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         ++mStats.TextureFailures;
         return rememberFallback();
     }
-    // config/gl_etc2 without a texture pack: transcode directly to ETC2 before
-    // decoding RGBA8 on the CPU; refused textures fall through to RGBA8 below.
-    if (!mTexturePack && !wantUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
+    // Modern packs (use_new_hash=true) hash only the raw native PICA bytes, so
+    // check them before decoding native mips on the CPU. That lets ready pack
+    // hits skip native decoding completely and lets misses/pending ETC1
+    // textures take the fast hardware ETC2 upload path.
+    ::Sm3dl::Renderer::AzaharTextureResolveResult pack;
+    bool packChecked = false;
+    bool packNeedsResolve = false;
+    if (mTexturePack && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
+        auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+        if (!packRuntime.IsIndexReady()) {
+            pack.State = ::Sm3dl::Renderer::AzaharTextureResolveState::Pending;
+            packChecked = true;
+            packNeedsResolve = true;
+        } else if (!packRuntime.HasIndexedTextures()) {
+            pack.State = ::Sm3dl::Renderer::AzaharTextureResolveState::Missing;
+            packChecked = true;
+        } else if (packRuntime.PackUsesNewHash()) {
+            const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
+            if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
+                pack = packRuntime.ResolveOrQueue({
+                    .Width = static_cast<uint16_t>(view.Width),
+                    .Height = static_cast<uint16_t>(view.Height),
+                    .NativeFormat = view.NativeFormat,
+                    .MipLevel = 0U,
+                    .NativeBytes = view.NativeBytes.first(baseBytes),
+                    .NativeRgba8 = {},
+                });
+                packChecked = true;
+                if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
+                    const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+                    if (const DkResHandle handle =
+                            UploadReplacement(view, replacementKey, *pack.Replacement, allowUiUpscale)) {
+                        return handle;
+                    }
+                }
+            }
+        }
+    }
+    const bool preDecodePackPending =
+        packNeedsResolve || pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
+        pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready;
+    // config/gl_etc2 without a legacy-hash pack check pending: transcode
+    // directly to ETC2 before decoding RGBA8 on the CPU; refused textures fall
+    // through to RGBA8 below.
+    if ((!mTexturePack || packChecked) && !wantUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
         Sm3dl::PicaEtc2UploadEnabled()) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
             if (stored != nullptr) {
-                InsertTextureL1(l1Slot, contentHash, key, handle, stored);
+                stored->PackHash = pack.NativeHash;
+                stored->PackPending = preDecodePackPending;
+                stored->PackNeedsResolve = packNeedsResolve;
+                if (!stored->PackPending) {
+                    InsertTextureL1(l1Slot, contentHash, key, handle, stored);
+                }
             }
             return handle;
         }
@@ -762,8 +868,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
         return rememberFallback();
     }
-    ::Sm3dl::Renderer::AzaharTextureResolveResult pack;
-    if (mTexturePack && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
+    if (mTexturePack && !packChecked && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
         if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
             pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().ResolveOrQueue({
@@ -774,18 +879,24 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 .NativeBytes = view.NativeBytes.first(baseBytes),
                 .NativeRgba8 = std::span<const uint8_t>(decoded->Mips[0]),
             });
+            if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending && !pack.NativeHashAvailable) {
+                packNeedsResolve = true;
+            }
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
-                if (const DkResHandle handle = UploadReplacement(view, replacementKey, *pack.Replacement)) {
+                if (const DkResHandle handle =
+                        UploadReplacement(view, replacementKey, *pack.Replacement, allowUiUpscale)) {
                     return handle;
                 }
             }
         }
     }
+    const bool finalPackPending =
+        packNeedsResolve || pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
+        pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready;
     // Built-in 2D UI & artwork upscaler: runs only when no user HD texture pack
     // supplies a ready or pending replacement for this texture.
-    if (wantUpscale && pack.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending &&
-        pack.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Ready) {
+    if (wantUpscale && !finalPackPending) {
         Texture* stored = nullptr;
         if (const DkResHandle handle =
                 UploadUpscaled(view, upscaledKey, decoded->Mips[0], upscaleFactor, &stored)) {
@@ -795,10 +906,10 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             return handle;
         }
     }
-    // config/gl_etc2 with a texture pack: after the texture pack had its look
-    // (its hash needs the decoded pixels), ETC1 goes to the GPU as ETC2.
-    if (mTexturePack && !wantUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
-        Sm3dl::PicaEtc2UploadEnabled() && pack.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
+    // config/gl_etc2 with a legacy-hash pack: after the texture pack had its
+    // look (its legacy hash needs the decoded pixels), ETC1 goes as ETC2.
+    if (mTexturePack && !packChecked && !wantUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
+        Sm3dl::PicaEtc2UploadEnabled() && !finalPackPending) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
             if (stored != nullptr) {
@@ -814,8 +925,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     Texture texture;
     texture.PackHash = pack.NativeHash;
-    texture.PackPending = pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
-                          pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready;
+    texture.PackPending = finalPackPending;
+    texture.PackNeedsResolve = packNeedsResolve;
     if (!CreateImage(texture, DkImageFormat_RGBA8_Unorm, view.Width, view.Height, levels)) {
         if (mStats.TextureFailures++ < 10U) {
             Log("resources: no memory/slot for a %ux%u texture (%llu MiB live)", view.Width, view.Height,
@@ -933,44 +1044,86 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
 }
 
 DkResHandle PicaResources::UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
-                                             const ::Sm3dl::Renderer::AzaharTextureReplacement& replacement) {
+                                             const ::Sm3dl::Renderer::AzaharTextureReplacement& replacement,
+                                             bool is2dUi) {
     const auto& rgba = replacement.Rgba8;
-    const uint64_t bytes = static_cast<uint64_t>(replacement.Width) * replacement.Height * 4U;
-    if (rgba == nullptr || rgba->size() < bytes || bytes > UINT32_MAX) {
+    const uint64_t baseBytes = static_cast<uint64_t>(replacement.Width) * replacement.Height * 4U;
+    if (rgba == nullptr || rgba->size() < baseBytes || baseBytes > UINT32_MAX) {
         return 0U;
     }
-    if (mReplacementBytesThisFrame != 0U && mReplacementBytesThisFrame + bytes > kReplacementBytesPerFrame) {
+    // Upload the full worker-generated mipmap chain for 3D textures to improve
+    // Tegra X1 texture cache hit rates and eliminate distance shimmer. For 2D
+    // UI atlases, cap at 2 levels (and 1 level for 8 MiB font sheets) so
+    // handheld downscaling stays smooth without sprite-sheet gutter bleed.
+    const uint32_t availableLevels = std::min<uint32_t>(replacement.MipLevelCount(), kMaxPicaMipLevels);
+    uint32_t levels = availableLevels;
+    if (is2dUi) {
+        levels = baseBytes <= (4ULL << 20) ? std::min<uint32_t>(availableLevels, 2U) : 1U;
+    }
+    std::array<PicaMipPlan, kMaxPicaMipLevels> mips{};
+    uint32_t stagingBytes = PlanPicaRgba8Mips(replacement.Width, replacement.Height, levels, kStagingAlignment, mips);
+    if (stagingBytes == 0U) {
+        return 0U;
+    }
+    if (levels > 1U) {
+        const auto& extraMips = replacement.ExtraMipsRgba8;
+        if (extraMips == nullptr || extraMips->size() < static_cast<size_t>(levels - 1U)) {
+            levels = 1U;
+            stagingBytes = PlanPicaRgba8Mips(replacement.Width, replacement.Height, 1U, kStagingAlignment, mips);
+        } else {
+            for (uint32_t level = 1U; level < levels; ++level) {
+                if ((*extraMips)[level - 1U].size() < mips[level].Bytes) {
+                    levels = level;
+                    stagingBytes =
+                        PlanPicaRgba8Mips(replacement.Width, replacement.Height, levels, kStagingAlignment, mips);
+                    break;
+                }
+            }
+        }
+    }
+    if (mReplacementBytesThisFrame != 0U && mReplacementBytesThisFrame + stagingBytes > kReplacementBytesPerFrame) {
         return 0U; // the native texture is drawn this frame; the next frames upload it
     }
-    const StreamSpan staging = mDevice->Stream(static_cast<uint32_t>(bytes), kStagingAlignment);
+    const StreamSpan staging = mDevice->Stream(stagingBytes, kStagingAlignment);
     if (staging.Cpu == nullptr) {
         ++mStats.StreamFailures;
         return 0U;
     }
     Texture texture;
-    // One level: the pack image replaces the whole native mip chain (as in the Vulkan backend).
-    if (!CreateImage(texture, DkImageFormat_RGBA8_Unorm, replacement.Width, replacement.Height, 1U)) {
+    if (!CreateImage(texture, DkImageFormat_RGBA8_Unorm, replacement.Width, replacement.Height, levels)) {
         return 0U;
     }
-    std::memcpy(staging.Cpu, rgba->data(), bytes);
-    UploadLevel(texture, 0U, replacement.Width, replacement.Height, staging.Gpu);
-    const uint32_t samplerSlot =
-        SamplerSlot(MakePicaReplacementSamplerKey(view, replacement.Width, replacement.Height));
+    std::memcpy(static_cast<uint8_t*>(staging.Cpu) + mips[0].Offset, rgba->data(), mips[0].Bytes);
+    UploadLevel(texture, 0U, mips[0].Width, mips[0].Height, staging.Gpu + mips[0].Offset);
+    for (uint32_t level = 1U; level < levels; ++level) {
+        const auto& mipData = (*replacement.ExtraMipsRgba8)[level - 1U];
+        std::memcpy(static_cast<uint8_t*>(staging.Cpu) + mips[level].Offset, mipData.data(), mips[level].Bytes);
+        UploadLevel(texture, level, mips[level].Width, mips[level].Height, staging.Gpu + mips[level].Offset);
+    }
+    const PicaSamplerKey replSamplerKey =
+        MakePicaReplacementSamplerKey(view, replacement.Width, replacement.Height, levels);
+    const uint32_t samplerSlot = SamplerSlot(replSamplerKey);
     texture.SamplerSlot = samplerSlot;
+    texture.LastSamplerKey = replSamplerKey;
+    texture.LastSamplerSlot = samplerSlot;
+    texture.LastSamplerValid = true;
     texture.ReplacementWidth = replacement.Width;
     texture.ReplacementHeight = replacement.Height;
+    texture.ReplacementLevels = static_cast<uint8_t>(levels);
     DkImageView imageView;
     dkImageViewDefaults(&imageView, &texture.Image);
+    imageView.mipLevelOffset = 0U;
+    imageView.mipLevelCount = static_cast<uint8_t>(levels);
     DkImageDescriptor descriptor;
     dkImageDescriptorInitialize(&descriptor, &imageView, false, false);
     std::memcpy(&mImageDescriptors[texture.ImageSlot], &descriptor, sizeof(descriptor));
     mDescriptorWritten = true;
     texture.LastUsedFrame = mFrame;
     mTextureBytes += texture.Bytes;
-    mReplacementBytesThisFrame += bytes;
+    mReplacementBytesThisFrame += stagingBytes;
     mStats.TextureBytes = mTextureBytes;
-    mStats.TextureUploadBytes += bytes;
-    mStats.TextureReplacementBytes += bytes;
+    mStats.TextureUploadBytes += stagingBytes;
+    mStats.TextureReplacementBytes += stagingBytes;
     ++mStats.TextureReplacements;
     const auto inserted = mTextures.emplace(key, texture).first;
     InvalidateTextureL1();

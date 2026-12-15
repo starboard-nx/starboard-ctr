@@ -19,6 +19,7 @@ inline constexpr uint64_t kSm3dlEuropeanTitleId = 0x0004000000033600ULL;
 struct AzaharTexturePackConfiguration {
     bool DumpTextures = false;
     bool LoadCustomTextures = false;
+    bool GenerateMipmaps = false;
     uint64_t TitleId = kSm3dlEuropeanTitleId;
     std::filesystem::path UserDirectory;
     std::filesystem::path LoadDirectory;
@@ -43,7 +44,13 @@ struct AzaharTextureReplacement {
     uint64_t PixelContentHash = 0;
     uint64_t Generation = 0;
     std::shared_ptr<const std::vector<uint8_t>> Rgba8;
+    // Optional pre-generated mip levels 1..N-1 (level 0 is Rgba8).
+    std::shared_ptr<const std::vector<std::vector<uint8_t>>> ExtraMipsRgba8;
     std::filesystem::path SourcePath;
+
+    [[nodiscard]] uint32_t MipLevelCount() const noexcept {
+        return 1U + (ExtraMipsRgba8 != nullptr ? static_cast<uint32_t>(ExtraMipsRgba8->size()) : 0U);
+    }
 };
 
 enum class AzaharTextureResolveState : uint8_t {
@@ -175,6 +182,10 @@ class AzaharTexturePackRuntime final {
     void ReportMaterialUploadFailure(uint64_t nativeHash, uint64_t generation, std::string error);
     [[nodiscard]] AzaharTexturePackStatus Snapshot() const;
     [[nodiscard]] uint64_t Generation() const;
+    // Lock-free fast-path queries for renderer hot paths.
+    [[nodiscard]] bool IsIndexReady() const noexcept;
+    [[nodiscard]] bool PackUsesNewHash() const noexcept;
+    [[nodiscard]] bool HasIndexedTextures() const noexcept;
     [[nodiscard]] std::vector<AzaharMaterialCatalogEntry> MaterialCatalog() const;
     // Image imports share the existing pack worker; no file decoding in UI/frame code.
     [[nodiscard]] std::future<AzaharImageLoadResult> LoadEditorImage(std::filesystem::path path);
