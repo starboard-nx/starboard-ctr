@@ -13,13 +13,15 @@
 //   --uam-worker
 //       Persistent binary stdin/stdout worker process (one process per core,
 //       required because UAM/Mesa holds process-global compiler state).
-//   --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0]
-//       Single-process convenience build for CLI usage and automated tests.
+//   --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0] [--jobs <N>]
+//       Convenience build for CLI usage and automated tests (parallelizes across
+//       worker processes on POSIX unless --jobs 1 is specified).
 
 #include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "sm3dl_switch_shader_precompile.h"
 #include "uam_api.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +30,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -35,6 +38,7 @@
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -284,11 +288,12 @@ int RunExtract(const std::filesystem::path& romfsPath,
     return 0;
 }
 
-int RunBuildSingleProcess(const std::filesystem::path& romfsPath,
-                          const std::filesystem::path& codePath,
-                          const std::filesystem::path& outPackPath,
-                          const std::filesystem::path& outStampPath,
-                          bool fastMath) {
+int RunBuild(const std::filesystem::path& romfsPath,
+             const std::filesystem::path& codePath,
+             const std::filesystem::path& outPackPath,
+             const std::filesystem::path& outStampPath,
+             bool fastMath,
+             unsigned requestedJobs) {
     SetFastMathEnv(fastMath);
 
     std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobs;
@@ -299,66 +304,206 @@ int RunBuildSingleProcess(const std::filesystem::path& romfsPath,
         return 1;
     }
 
-    // Silence UAM stdout/stderr during compilation, then restore stderr for summary.
-    const int savedStdout =
-#if defined(_WIN32)
-        _dup(1);
+    std::vector<Sm3dlNativeGame::CompiledShaderBlob> compiled;
+    size_t failed = 0U;
+
+#if !defined(_WIN32)
+    unsigned workerCount = requestedJobs;
+    if (workerCount == 0U) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        workerCount = hw > 0U ? std::min<unsigned>(hw, 12U) : 1U;
+    }
+    if (jobs.size() < 16U) {
+        workerCount = 1U;
+    } else if (workerCount > jobs.size()) {
+        workerCount = static_cast<unsigned>(jobs.size());
+    }
+
+    if (workerCount > 1U) {
+        // Fork worker processes before touching UAM/Mesa in the parent so each
+        // worker has isolated process-global Mesa state and inherits `jobs` CoW.
+        std::fflush(stdout);
+        std::fflush(stderr);
+
+        std::vector<int> readFds(workerCount, -1);
+        std::vector<pid_t> pids(workerCount, -1);
+        for (unsigned w = 0U; w < workerCount; ++w) {
+            int fds[2] = {-1, -1};
+            if (pipe(fds) != 0) {
+                std::fprintf(stderr, "starboard-shader-pack: pipe() failed\n");
+                for (unsigned j = 0U; j < w; ++j) {
+                    CloseFd(readFds[j]);
+                    if (pids[j] > 0) waitpid(pids[j], nullptr, 0);
+                }
+                return 1;
+            }
+            const pid_t pid = fork();
+            if (pid < 0) {
+                std::fprintf(stderr, "starboard-shader-pack: fork() failed\n");
+                CloseFd(fds[0]);
+                CloseFd(fds[1]);
+                for (unsigned j = 0U; j < w; ++j) {
+                    CloseFd(readFds[j]);
+                    if (pids[j] > 0) waitpid(pids[j], nullptr, 0);
+                }
+                return 1;
+            }
+            if (pid == 0) {
+                // Child worker w.
+                CloseFd(fds[0]);
+                for (unsigned j = 0U; j < w; ++j) {
+                    CloseFd(readFds[j]);
+                }
+                const int nulFd = open("/dev/null", O_WRONLY);
+                if (nulFd >= 0) {
+                    dup2(nulFd, STDOUT_FILENO);
+                    dup2(nulFd, STDERR_FILENO);
+                    close(nulFd);
+                }
+                std::vector<uint8_t> dksh;
+                for (size_t idx = w; idx < jobs.size(); idx += workerCount) {
+                    const auto& job = jobs[idx];
+                    const bool ok = CompileOneStage(job.Stage, job.Glsl, dksh);
+                    uint8_t hdr[9]{};
+                    EncodeLe32(static_cast<uint32_t>(idx), hdr);
+                    hdr[4] = ok ? 1U : 0U;
+                    EncodeLe32(ok ? static_cast<uint32_t>(dksh.size()) : 0U, hdr + 5);
+                    if (!WriteAllFd(fds[1], hdr, sizeof(hdr))) _exit(2);
+                    if (ok && !dksh.empty() && !WriteAllFd(fds[1], dksh.data(), dksh.size())) _exit(2);
+                }
+                CloseFd(fds[1]);
+                _exit(0);
+            }
+            CloseFd(fds[1]);
+            readFds[w] = fds[0];
+            pids[w] = pid;
+        }
+
+        struct WorkerSlot {
+            bool Ok = false;
+            std::vector<uint8_t> Dksh;
+        };
+        std::vector<WorkerSlot> slots(jobs.size());
+        std::vector<bool> readerOk(workerCount, true);
+        std::vector<std::thread> readers;
+        readers.reserve(workerCount);
+        for (unsigned w = 0U; w < workerCount; ++w) {
+            readers.emplace_back([&, w]() {
+                const int fd = readFds[w];
+                size_t seen = 0U;
+                uint8_t hdr[9]{};
+                while (ReadAllFd(fd, hdr, sizeof(hdr))) {
+                    const uint32_t idx = DecodeLe32(hdr);
+                    const uint8_t ok = hdr[4];
+                    const uint32_t len = DecodeLe32(hdr + 5);
+                    if (idx >= jobs.size() || (idx % workerCount) != w) {
+                        readerOk[w] = false;
+                        break;
+                    }
+                    if (ok != 0U) {
+                        slots[idx].Dksh.resize(len);
+                        if (len > 0U && !ReadAllFd(fd, slots[idx].Dksh.data(), len)) {
+                            readerOk[w] = false;
+                            break;
+                        }
+                        slots[idx].Ok = true;
+                    }
+                    ++seen;
+                }
+                CloseFd(fd);
+                const size_t expected = (jobs.size() > w) ? ((jobs.size() - 1U - w) / workerCount + 1U) : 0U;
+                if (seen != expected) {
+                    readerOk[w] = false;
+                }
+            });
+        }
+        for (auto& t : readers) t.join();
+
+        bool allOk = true;
+        for (unsigned w = 0U; w < workerCount; ++w) {
+            int status = 0;
+            waitpid(pids[w], &status, 0);
+            if (!readerOk[w] || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                allOk = false;
+            }
+        }
+        if (!allOk) {
+            std::fprintf(stderr, "starboard-shader-pack: parallel worker failed\n");
+            return 1;
+        }
+
+        compiled.reserve(jobs.size());
+        for (size_t idx = 0U; idx < jobs.size(); ++idx) {
+            if (slots[idx].Ok) {
+                compiled.push_back({jobs[idx].Stage, jobs[idx].Key, std::move(slots[idx].Dksh)});
+            } else {
+                ++failed;
+            }
+        }
+    } else
 #else
-        dup(STDOUT_FILENO);
-#endif
-    const int savedStderr =
-#if defined(_WIN32)
-        _dup(2);
-#else
-        dup(STDERR_FILENO);
+    (void)requestedJobs;
 #endif
     {
+        // Silence UAM stdout/stderr during single-process compilation, then restore.
+        const int savedStdout =
 #if defined(_WIN32)
-        const int nulFd = _open("NUL", _O_WRONLY);
-        if (nulFd >= 0) {
-            _dup2(nulFd, 1);
-            _dup2(nulFd, 2);
-            _close(nulFd);
-        }
+            _dup(1);
 #else
-        const int nulFd = open("/dev/null", O_WRONLY);
-        if (nulFd >= 0) {
-            dup2(nulFd, STDOUT_FILENO);
-            dup2(nulFd, STDERR_FILENO);
-            close(nulFd);
-        }
+            dup(STDOUT_FILENO);
 #endif
-    }
+        const int savedStderr =
+#if defined(_WIN32)
+            _dup(2);
+#else
+            dup(STDERR_FILENO);
+#endif
+        {
+#if defined(_WIN32)
+            const int nulFd = _open("NUL", _O_WRONLY);
+            if (nulFd >= 0) {
+                _dup2(nulFd, 1);
+                _dup2(nulFd, 2);
+                _close(nulFd);
+            }
+#else
+            const int nulFd = open("/dev/null", O_WRONLY);
+            if (nulFd >= 0) {
+                dup2(nulFd, STDOUT_FILENO);
+                dup2(nulFd, STDERR_FILENO);
+                close(nulFd);
+            }
+#endif
+        }
 
-    std::vector<Sm3dlNativeGame::CompiledShaderBlob> compiled;
-    compiled.reserve(jobs.size());
-    size_t failed = 0U;
-    std::vector<uint8_t> dksh;
-    for (const auto& job : jobs) {
-        if (CompileOneStage(job.Stage, job.Glsl, dksh)) {
-            compiled.push_back({job.Stage, job.Key, dksh});
-        } else {
-            ++failed;
+        compiled.reserve(jobs.size());
+        std::vector<uint8_t> dksh;
+        for (const auto& job : jobs) {
+            if (CompileOneStage(job.Stage, job.Glsl, dksh)) {
+                compiled.push_back({job.Stage, job.Key, dksh});
+            } else {
+                ++failed;
+            }
         }
-    }
 
-    if (savedStdout >= 0) {
+        if (savedStdout >= 0) {
 #if defined(_WIN32)
-        _dup2(savedStdout, 1);
-        _close(savedStdout);
+            _dup2(savedStdout, 1);
+            _close(savedStdout);
 #else
-        dup2(savedStdout, STDOUT_FILENO);
-        close(savedStdout);
+            dup2(savedStdout, STDOUT_FILENO);
+            close(savedStdout);
 #endif
-    }
-    if (savedStderr >= 0) {
+        }
+        if (savedStderr >= 0) {
 #if defined(_WIN32)
-        _dup2(savedStderr, 2);
-        _close(savedStderr);
+            _dup2(savedStderr, 2);
+            _close(savedStderr);
 #else
-        dup2(savedStderr, STDERR_FILENO);
-        close(savedStderr);
+            dup2(savedStderr, STDERR_FILENO);
+            close(savedStderr);
 #endif
+        }
     }
 
     size_t written = 0U;
@@ -398,7 +543,7 @@ void PrintUsage() {
                  "  starboard-shader-pack --info\n"
                  "  starboard-shader-pack --extract --romfs <path> --code <path> [--fast 1|0] --out <path|->\n"
                  "  starboard-shader-pack --uam-worker\n"
-                 "  starboard-shader-pack --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0]\n");
+                 "  starboard-shader-pack --build --romfs <path> --code <path> --out-pack <path> [--out-stamp <path>] [--fast 1|0] [--jobs <N>]\n");
 }
 
 } // namespace
@@ -431,6 +576,7 @@ int main(int argc, char** argv) {
     std::filesystem::path outStampPath;
     std::string outArg;
     bool fastMath = true;
+    unsigned requestedJobs = 0U;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -465,6 +611,16 @@ int main(int argc, char** argv) {
             const char* v = needValue("--fast");
             if (!v) return 2;
             fastMath = (std::string_view(v) != "0");
+        } else if (arg == "--jobs" || arg == "-j") {
+            const char* v = needValue("--jobs");
+            if (!v) return 2;
+            char* endp = nullptr;
+            const unsigned long parsed = std::strtoul(v, &endp, 10);
+            if (v[0] == '\0' || v[0] == '-' || endp == nullptr || *endp != '\0' || parsed > 64UL) {
+                std::fprintf(stderr, "invalid --jobs value: %s (expected 0..64)\n", v);
+                return 2;
+            }
+            requestedJobs = static_cast<unsigned>(parsed);
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             PrintUsage();
@@ -484,7 +640,7 @@ int main(int argc, char** argv) {
             PrintUsage();
             return 2;
         }
-        return RunBuildSingleProcess(romfsPath, codePath, outPackPath, outStampPath, fastMath);
+        return RunBuild(romfsPath, codePath, outPackPath, outStampPath, fastMath, requestedJobs);
     }
 
     PrintUsage();

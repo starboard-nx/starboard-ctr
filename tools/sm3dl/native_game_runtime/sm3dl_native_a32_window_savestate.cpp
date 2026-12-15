@@ -255,57 +255,71 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   // rebuilds them from memory and the next frame.
   {
     std::vector<Sm3dl::Renderer::PicaRenderTargetColorSnapshot> targets;
-    if (!api.CapturePicaColorTargets(targets, &error)) {
+    bool capturedTargets = api.CapturePicaColorTargets(targets, &error);
+#if defined(__SWITCH__)
+    if (!capturedTargets &&
+        error.find("does not capture native PICA color targets") != std::string::npos) {
+      // Switch backends (deko3d / GL) do not implement VRAM color-target readback.
+      // Save CPU/RAM/HLE/PICA-register state without guest framebuffer overlays;
+      // RestoreSavestatePicaColorTargets skips cleanly when unavailable and the
+      // next guest frame renders fresh.
+      error.clear();
+      targets.clear();
+      runtime.PicaGuestFramebuffersAvailable = false;
+    } else
+#endif
+    if (!capturedTargets) {
       return FailSave("native PICA color capture failed: " + error);
-    }
-    const auto regions = dspHleStorage->PhysicalRegions();
-    const auto virtualAddress = [&](uint32_t address, size_t size) -> std::optional<uint32_t> {
-      for (const auto &region : regions) {
-        if (address < region.PhysicalAddress) continue;
-        const uint64_t offset = address - region.PhysicalAddress;
-        if (offset + size <= region.Size) return region.VirtualAddress + static_cast<uint32_t>(offset);
+    } else {
+      const auto regions = dspHleStorage->PhysicalRegions();
+      const auto virtualAddress = [&](uint32_t address, size_t size) -> std::optional<uint32_t> {
+        for (const auto &region : regions) {
+          if (address < region.PhysicalAddress) continue;
+          const uint64_t offset = address - region.PhysicalAddress;
+          if (offset + size <= region.Size) return region.VirtualAddress + static_cast<uint32_t>(offset);
+        }
+        return std::nullopt;
+      };
+      try {
+        for (auto &target : targets) {
+          if (target.RenderTargetNamespace != kNativeDependencyRenderTargetNamespace) continue;
+          if (target.RenderScalePermille != Fast::Renderer3ds::kPicaGuestExtentRenderScalePermille ||
+              target.ImageWidth != target.FramebufferWidth || target.ImageHeight != target.FramebufferHeight) {
+            return FailSave("native PICA color capture is not at the guest extent");
+          }
+          auto color = Fast::Renderer3ds::EncodePicaFramebuffer(
+              target.ColorRgba8, target.ImageWidth, target.ImageHeight, target.FramebufferWidth,
+              target.FramebufferHeight, target.FramebufferColorFormat);
+          const auto colorAddress = virtualAddress(target.ColorPhysicalAddress, color.size());
+          if (!colorAddress) return FailSave("native PICA color target lies outside emulated memory");
+          // A target the CPU wrote after its last draw was abandoned: its memory
+          // holds game data now (SM3DL W1-1 heap objects), not the GPU image.
+          if (!submissionQueue.RenderTargetWrittenSinceDraw(target.ColorPhysicalAddress)) {
+            savestateStats.PicaColorTargetBytesCaptured += color.size();
+            runtime.GuestMemoryOverlays.push_back({*colorAddress, std::move(color)});
+          }
+          if (target.DepthPhysicalAddress != 0U &&
+              !submissionQueue.RenderTargetWrittenSinceDraw(target.DepthPhysicalAddress) &&
+              Fast::Renderer3ds::PicaDepthFormatBytes(target.FramebufferDepthFormat) != 0U &&
+              target.DepthValues.size() == size_t{target.ImageWidth} * target.ImageHeight) {
+            auto depth = Fast::Renderer3ds::EncodePicaDepthStencil(
+                target.DepthValues, target.StencilValues, target.ImageWidth, target.ImageHeight,
+                target.FramebufferDepthFormat);
+            const auto depthAddress = virtualAddress(target.DepthPhysicalAddress, depth.size());
+            if (!depthAddress) return FailSave("native PICA depth target lies outside emulated memory");
+            runtime.GuestMemoryOverlays.push_back({*depthAddress, std::move(depth)});
+          }
+          target.ColorRgba8.clear();
+          target.DepthValues.clear();
+          target.StencilValues.clear();
+          runtime.PicaGuestFramebuffers.push_back(std::move(target));
+        }
+      } catch (const std::exception &exception) {
+        return FailSave(std::string("native PICA framebuffer encode failed: ") + exception.what());
       }
-      return std::nullopt;
-    };
-    try {
-      for (auto &target : targets) {
-        if (target.RenderTargetNamespace != kNativeDependencyRenderTargetNamespace) continue;
-        if (target.RenderScalePermille != Fast::Renderer3ds::kPicaGuestExtentRenderScalePermille ||
-            target.ImageWidth != target.FramebufferWidth || target.ImageHeight != target.FramebufferHeight) {
-          return FailSave("native PICA color capture is not at the guest extent");
-        }
-        auto color = Fast::Renderer3ds::EncodePicaFramebuffer(
-            target.ColorRgba8, target.ImageWidth, target.ImageHeight, target.FramebufferWidth,
-            target.FramebufferHeight, target.FramebufferColorFormat);
-        const auto colorAddress = virtualAddress(target.ColorPhysicalAddress, color.size());
-        if (!colorAddress) return FailSave("native PICA color target lies outside emulated memory");
-        // A target the CPU wrote after its last draw was abandoned: its memory
-        // holds game data now (SM3DL W1-1 heap objects), not the GPU image.
-        if (!submissionQueue.RenderTargetWrittenSinceDraw(target.ColorPhysicalAddress)) {
-          savestateStats.PicaColorTargetBytesCaptured += color.size();
-          runtime.GuestMemoryOverlays.push_back({*colorAddress, std::move(color)});
-        }
-        if (target.DepthPhysicalAddress != 0U &&
-            !submissionQueue.RenderTargetWrittenSinceDraw(target.DepthPhysicalAddress) &&
-            Fast::Renderer3ds::PicaDepthFormatBytes(target.FramebufferDepthFormat) != 0U &&
-            target.DepthValues.size() == size_t{target.ImageWidth} * target.ImageHeight) {
-          auto depth = Fast::Renderer3ds::EncodePicaDepthStencil(
-              target.DepthValues, target.StencilValues, target.ImageWidth, target.ImageHeight,
-              target.FramebufferDepthFormat);
-          const auto depthAddress = virtualAddress(target.DepthPhysicalAddress, depth.size());
-          if (!depthAddress) return FailSave("native PICA depth target lies outside emulated memory");
-          runtime.GuestMemoryOverlays.push_back({*depthAddress, std::move(depth)});
-        }
-        target.ColorRgba8.clear();
-        target.DepthValues.clear();
-        target.StencilValues.clear();
-        runtime.PicaGuestFramebuffers.push_back(std::move(target));
-      }
-    } catch (const std::exception &exception) {
-      return FailSave(std::string("native PICA framebuffer encode failed: ") + exception.what());
+      runtime.PicaGuestFramebuffersAvailable = true;
+      savestateStats.PicaColorTargetsCaptured += runtime.PicaGuestFramebuffers.size();
     }
-    runtime.PicaGuestFramebuffersAvailable = true;
-    savestateStats.PicaColorTargetsCaptured += runtime.PicaGuestFramebuffers.size();
   }
   if (storedSettings != nullptr) {
     runtime.HostSettingsAvailable = true;

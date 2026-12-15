@@ -98,7 +98,8 @@ target_compile_definitions(starboard-shader-pack PRIVATE
     STARBOARD_SHADER_PACK_CLI=1
 )
 
-target_link_libraries(starboard-shader-pack PRIVATE "${HOST_UAM_LIBRARY}")
+find_package(Threads REQUIRED)
+target_link_libraries(starboard-shader-pack PRIVATE "${HOST_UAM_LIBRARY}" Threads::Threads)
 
 if(NOT MSVC)
     target_compile_options(starboard-shader-pack PRIVATE

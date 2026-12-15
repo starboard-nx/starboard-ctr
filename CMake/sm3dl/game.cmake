@@ -444,6 +444,35 @@ target_link_libraries(sm3dl_native_game_window PUBLIC
 target_compile_definitions(sm3dl_native_game_window PRIVATE
     SM3DL_NATIVE_A32_WINDOW_AVAILABLE=1)
 target_compile_options(sm3dl_native_game_window PRIVATE "${WARNING_OVERRIDE}")
+option(STARBOARD_ENABLE_PCH
+    "Enable precompiled headers on heavy runtime libraries for faster local incremental builds"
+    OFF)
+if (STARBOARD_ENABLE_PCH)
+    target_precompile_headers(sm3dl_native_game_window PRIVATE
+        <algorithm>
+        <array>
+        <atomic>
+        <chrono>
+        <cmath>
+        <cstdint>
+        <filesystem>
+        <fstream>
+        <functional>
+        <iostream>
+        <map>
+        <memory>
+        <mutex>
+        <optional>
+        <sstream>
+        <string>
+        <string_view>
+        <thread>
+        <unordered_map>
+        <vector>
+        <nlohmann/json.hpp>
+        <imgui.h>
+    )
+endif()
 if (SM3DL_WHOLE_AOT_GCOV_GENERATE)
     target_compile_definitions(sm3dl_native_game_window PRIVATE
         SM3DL_WHOLE_AOT_GCOV_GENERATE=1
