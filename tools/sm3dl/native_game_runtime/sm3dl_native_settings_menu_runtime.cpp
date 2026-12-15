@@ -222,6 +222,13 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("button_hints", "Button hints", Applies::Now, on, 0U, std::string("0")));
     }
     {
+        // Built-in 2D UI & artwork upscaling (on by default: no file = on, 0 = off;
+        // skipped automatically per texture whenever a custom HD pack replaces it).
+        const auto text = ReadSetting("ui_upscale", "SM3DL_UI_UPSCALE");
+        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
+        rows.push_back(OnOff("ui_upscale", "UI upscaling", Applies::Now, on, Ab::kUiUpscale, std::string("0")));
+    }
+    {
         // On by default: no file = on, 0 = off.
         const auto text = ReadSetting("motion_controls", "SM3DL_MOTION_CONTROLS");
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
@@ -505,14 +512,14 @@ std::vector<Row> MakeRows() {
     const bool native60 = StarboardCtr::GetTitleHooks().Native60Hz;
     std::vector<std::string_view> mainKeys;
     if (native60) {
-        mainKeys = {"fps_counter", "bottom_screen_style", "motion_controls",
+        mainKeys = {"fps_counter", "ui_upscale", "bottom_screen_style", "motion_controls",
                     "audio_volume", "audio_target_frames"
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
                     , "auto_update_check", "check_updates"
 #endif
         };
     } else {
-        mainKeys = {"fps_counter", "fps60", "dynamic_resolution",
+        mainKeys = {"fps_counter", "fps60", "dynamic_resolution", "ui_upscale",
                     "fps60_lead",  "motion_controls", "audio_volume", "audio_target_frames"
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
                     , "auto_update_check", "check_updates"

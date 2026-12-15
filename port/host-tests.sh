@@ -75,6 +75,7 @@ NEIGHBOURS=(
   sm3dl_switch_updater_tests
   sm3dl_pica_texture_predecode_tests
   sm3dl_pica_etc1_transcode_tests
+  sm3dl_pica_ui_upscale_tests
 )
 
 mkdir -p "$BUILD"

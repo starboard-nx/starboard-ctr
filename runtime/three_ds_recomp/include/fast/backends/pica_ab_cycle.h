@@ -80,6 +80,8 @@ enum Bit : uint32_t {
     // Texture scroll unwrap of the in-between pictures (config/interp_tex_unwrap,
     // B42: the World 6-1 waterfall); also the settings menu's "Waterfall fix".
     kTexUnwrap = 1U << 20,
+    // Built-in 2D UI & artwork upscaling (config/ui_upscale).
+    kUiUpscale = 1U << 21,
 };
 
 struct Variant {
@@ -87,7 +89,7 @@ struct Variant {
     uint32_t Bits;
 };
 
-inline constexpr std::array<Variant, 21> kKnownVariants{{
+inline constexpr std::array<Variant, 22> kKnownVariants{{
     {"shader", kShader},
     {"clip", kClip},
     {"alpha0", kAlphaZero},
@@ -109,6 +111,7 @@ inline constexpr std::array<Variant, 21> kKnownVariants{{
     {"rigid", kRigid},
     {"caches", kCaches},
     {"texunwrap", kTexUnwrap},
+    {"uiupscale", kUiUpscale},
 }};
 
 struct Config {

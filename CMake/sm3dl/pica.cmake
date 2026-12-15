@@ -324,6 +324,13 @@ target_link_libraries(sm3dl_pica_etc1_transcode_tests PRIVATE
     sm3dl_renderer_texture_decode)
 sm3dl_target_defaults(sm3dl_pica_etc1_transcode_tests FOLDER Tests)
 
+# Built-in 2D UI & artwork upscaling (pica_ui_upscale.h).
+add_executable(sm3dl_pica_ui_upscale_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/sm3dl_pica_ui_upscale_tests.cpp)
+target_link_libraries(sm3dl_pica_ui_upscale_tests PRIVATE
+    sm3dl_renderer_contracts)
+sm3dl_target_defaults(sm3dl_pica_ui_upscale_tests FOLDER Tests)
+
 # Debug menu (L3+R3) of the console build (debug_menu.h).
 add_executable(sm3dl_native_settings_menu_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_tests.cpp)

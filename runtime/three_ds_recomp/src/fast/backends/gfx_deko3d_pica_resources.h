@@ -454,7 +454,7 @@ class PicaResources {
         InvalidateLutL1();
     }
 
-    DkResHandle TextureHandle(const Renderer3ds::PicaTextureView& texture);
+    DkResHandle TextureHandle(const Renderer3ds::PicaTextureView& texture, bool allowUiUpscale = false);
     DkResHandle LightingLutHandle(const Renderer3ds::PicaLightingLutView& lut);
     // A sampled 2D image sub-allocated from image slabs (or its own block if oversized).
     bool CreateImage(Texture& texture, DkImageFormat format, uint32_t width, uint32_t height, uint32_t levels);
@@ -471,6 +471,8 @@ class PicaResources {
                            const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut = nullptr);
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                   const ::Sm3dl::Renderer::AzaharTextureReplacement& replacement);
+    DkResHandle UploadUpscaled(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
+                               std::span<const uint8_t> baseRgba8, uint32_t scale, Texture** storedOut = nullptr);
     void Evict();
 
     Device* mDevice = nullptr;
@@ -521,6 +523,7 @@ class PicaResources {
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
     bool mAnisotropic = false;                 // config/deko3d_aniso enables 4x AF
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames
+    uint64_t mUpscaleBytesThisFrame = 0;       // built-in 2D UI upscales are spread over frames
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::unordered_map<uint64_t, Texture> mLuts;
     std::array<TextureL1Set, kTextureL1Sets> mTextureL1{};

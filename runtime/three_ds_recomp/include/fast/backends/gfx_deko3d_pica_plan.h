@@ -141,6 +141,7 @@ struct PicaTextureKey {
     bool MinLinear = false;
     bool MagLinear = false;
     bool MipLinear = false;
+    bool Upscaled = false;
     int16_t LodBiasRaw = 0;
     uint8_t MinMipLevel = 0;
     uint8_t MaxMipLevel = 0;
@@ -174,7 +175,8 @@ struct PicaTextureKey {
                 static_cast<uint64_t>(
                     (static_cast<uint32_t>(MinLinear) ^ static_cast<uint32_t>(other.MinLinear)) |
                     (static_cast<uint32_t>(MagLinear) ^ static_cast<uint32_t>(other.MagLinear)) |
-                    (static_cast<uint32_t>(MipLinear) ^ static_cast<uint32_t>(other.MipLinear)));
+                    (static_cast<uint32_t>(MipLinear) ^ static_cast<uint32_t>(other.MipLinear)) |
+                    (static_cast<uint32_t>(Upscaled) ^ static_cast<uint32_t>(other.Upscaled)));
             return diff == 0U;
         }
         const uint32_t diff =
@@ -188,6 +190,7 @@ struct PicaTextureKey {
             (static_cast<uint32_t>(MinLinear) ^ static_cast<uint32_t>(other.MinLinear)) |
             (static_cast<uint32_t>(MagLinear) ^ static_cast<uint32_t>(other.MagLinear)) |
             (static_cast<uint32_t>(MipLinear) ^ static_cast<uint32_t>(other.MipLinear)) |
+            (static_cast<uint32_t>(Upscaled) ^ static_cast<uint32_t>(other.Upscaled)) |
             (static_cast<uint32_t>(static_cast<uint16_t>(LodBiasRaw)) ^
              static_cast<uint32_t>(static_cast<uint16_t>(other.LodBiasRaw))) |
             (static_cast<uint32_t>(MinMipLevel) ^ static_cast<uint32_t>(other.MinMipLevel)) |
@@ -207,8 +210,8 @@ struct PicaTextureKeyHash {
         mix((static_cast<uint64_t>(key.Width) << 16U) | key.Height);
         mix((static_cast<uint64_t>(key.Format) << 24U) | (static_cast<uint64_t>(key.Type) << 16U) |
             (static_cast<uint64_t>(key.WrapS) << 8U) | key.WrapT);
-        mix((static_cast<uint64_t>(key.MinLinear) << 2U) | (static_cast<uint64_t>(key.MagLinear) << 1U) |
-            static_cast<uint64_t>(key.MipLinear));
+        mix((static_cast<uint64_t>(key.Upscaled) << 3U) | (static_cast<uint64_t>(key.MinLinear) << 2U) |
+            (static_cast<uint64_t>(key.MagLinear) << 1U) | static_cast<uint64_t>(key.MipLinear));
         mix((static_cast<uint64_t>(key.BorderColor) << 32U) |
             (static_cast<uint64_t>(static_cast<uint16_t>(key.LodBiasRaw)) << 16U) |
             (static_cast<uint64_t>(key.MinMipLevel) << 8U) | key.MaxMipLevel);
@@ -217,13 +220,14 @@ struct PicaTextureKeyHash {
 };
 
 [[nodiscard]] constexpr PicaTextureKey MakePicaTextureKey(const Renderer3ds::PicaTextureView& texture,
-                                                          uint64_t contentHash) noexcept {
+                                                          uint64_t contentHash,
+                                                          bool upscaled = false) noexcept {
     const uint32_t borderColor =
         (texture.NativeWrapS == 1U || texture.NativeWrapT == 1U) ? texture.BorderColor : 0U;
     return {contentHash,         texture.PhysicalAddress, texture.Width,     texture.Height,
             texture.NativeFormat, texture.NativeType,     texture.NativeWrapS, texture.NativeWrapT,
-            texture.MinLinear,   texture.MagLinear,       texture.MipLinear, texture.LodBiasRaw,
-            texture.MinMipLevel, texture.MaxMipLevel,     borderColor};
+            texture.MinLinear,   texture.MagLinear,       texture.MipLinear, upscaled,
+            texture.LodBiasRaw,  texture.MinMipLevel,     texture.MaxMipLevel, borderColor};
 }
 
 // Identity of a GPU DkImage + DkImageView in deko3d. Unlike OpenGL, deko3d
@@ -241,6 +245,7 @@ struct PicaImageKey {
     uint8_t MinLevel = 0;
     uint8_t MaxLevel = 0;
     bool IsReplacement = false;
+    bool IsUpscaled = false;
 
     bool operator==(const PicaImageKey&) const = default;
 };
@@ -254,7 +259,8 @@ struct PicaImageKeyHash {
         mix((static_cast<uint64_t>(key.Width) << 16U) | key.Height);
         mix((static_cast<uint64_t>(key.Format) << 32U) | (static_cast<uint64_t>(key.Type) << 24U) |
             (static_cast<uint64_t>(key.Levels) << 16U) | (static_cast<uint64_t>(key.MinLevel) << 8U) |
-            static_cast<uint64_t>(key.MaxLevel) | (static_cast<uint64_t>(key.IsReplacement) << 40U));
+            static_cast<uint64_t>(key.MaxLevel) | (static_cast<uint64_t>(key.IsReplacement) << 40U) |
+            (static_cast<uint64_t>(key.IsUpscaled) << 41U));
         return static_cast<size_t>(value);
     }
 };
@@ -270,12 +276,20 @@ struct PicaImageKeyHash {
             static_cast<uint8_t>(levels),
             minLevel,
             maxLevel,
+            false,
             false};
 }
 
 [[nodiscard]] constexpr PicaImageKey MakePicaReplacementImageKey(const Renderer3ds::PicaTextureView& texture,
                                                                  uint64_t contentHash) noexcept {
-    return {contentHash, texture.Width, texture.Height, texture.NativeFormat, texture.NativeType, 1U, 0U, 0U, true};
+    return {contentHash, texture.Width, texture.Height, texture.NativeFormat, texture.NativeType,
+            1U,          0U,            0U,             true,                 false};
+}
+
+[[nodiscard]] constexpr PicaImageKey MakePicaUpscaledImageKey(const Renderer3ds::PicaTextureView& texture,
+                                                              uint64_t contentHash) noexcept {
+    return {contentHash, texture.Width, texture.Height, texture.NativeFormat, texture.NativeType,
+            1U,          0U,            0U,             false,                true};
 }
 
 enum class PicaTextureUse : uint8_t {
