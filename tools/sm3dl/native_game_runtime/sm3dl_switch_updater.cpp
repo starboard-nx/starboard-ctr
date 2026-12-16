@@ -264,6 +264,21 @@ bool ValidateSwitchReleaseUrl(std::string_view url) noexcept {
     return true;
 }
 
+std::string DeriveSwitchPrereleaseManifestUrl(std::string_view stableUrl) {
+    constexpr std::string_view kLatestSegment = "/releases/latest/download/";
+    constexpr std::string_view kPrereleaseSegment = "/releases/download/prerelease/";
+    const size_t pos = stableUrl.find(kLatestSegment);
+    if (pos == std::string_view::npos) {
+        return {};
+    }
+    std::string out;
+    out.reserve(stableUrl.size() - kLatestSegment.size() + kPrereleaseSegment.size());
+    out.append(stableUrl.substr(0U, pos));
+    out.append(kPrereleaseSegment);
+    out.append(stableUrl.substr(pos + kLatestSegment.size()));
+    return out;
+}
+
 namespace {
 
 std::string FormatSha256Hex(const std::array<uint8_t, 32>& digest) {
@@ -1107,7 +1122,20 @@ bool SwitchUpdaterUiController::LaunchedViaForwarder() const {
 
 void SwitchUpdaterUiController::SetManifestUrl(std::string manifestUrl) {
     std::lock_guard<std::mutex> lock(mMutex);
+    if (mManifestUrl == manifestUrl) {
+        return;
+    }
     mManifestUrl = std::move(manifestUrl);
+    if (mPhase == SwitchUpdaterUiPhase::UpToDate ||
+        mPhase == SwitchUpdaterUiPhase::UpdateAvailable ||
+        mPhase == SwitchUpdaterUiPhase::RequiresPcRebuild ||
+        mPhase == SwitchUpdaterUiPhase::Error) {
+        mPhase = SwitchUpdaterUiPhase::Idle;
+        mHasPendingManifest = false;
+        mPendingManifest = {};
+        mErrorMessage.clear();
+        mCancelledNote = false;
+    }
 }
 
 std::string SwitchUpdaterUiController::ManifestUrl() const {

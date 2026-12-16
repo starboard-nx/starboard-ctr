@@ -837,6 +837,54 @@ int main() {
 
             std::filesystem::remove_all(iconDir);
         }
+
+        // Pre-release OTA manifest derivation, SemVer pre-release upgrade chain,
+        // and live SetManifestUrl channel switch state reset.
+        {
+            const std::string derived = DeriveSwitchPrereleaseManifestUrl(
+                "https://github.com/starboard-nx/sm3dl-switch/releases/latest/download/sm3dl-switch-release.json");
+            Require(derived ==
+                        "https://github.com/starboard-nx/sm3dl-switch/releases/download/prerelease/"
+                        "sm3dl-switch-release.json",
+                    "DeriveSwitchPrereleaseManifestUrl rewrites /releases/latest/download/");
+            Require(ValidateSwitchReleaseUrl(derived),
+                    "derived pre-release manifest URL passes ValidateSwitchReleaseUrl");
+            Require(DeriveSwitchPrereleaseManifestUrl(
+                        "https://github.com/starboard-nx/sm3dl-switch/releases/download/v0.1.3/sm3dl-switch-release.json")
+                        .empty(),
+                    "DeriveSwitchPrereleaseManifestUrl ignores non-latest tag URLs");
+
+            SwitchSemver v013, v020rc1, v020rc2, v020;
+            Require(ParseSwitchSemver("0.1.3", v013) && ParseSwitchSemver("0.2.0-rc.1", v020rc1) &&
+                        ParseSwitchSemver("0.2.0-rc.2", v020rc2) && ParseSwitchSemver("0.2.0", v020),
+                    "parse pre-release SemVer chain");
+            Require(CompareSwitchSemver(v013, v020rc1) < 0 &&
+                        CompareSwitchSemver(v020rc1, v020rc2) < 0 &&
+                        CompareSwitchSemver(v020rc2, v020) < 0,
+                    "SemVer orders 0.1.3 < 0.2.0-rc.1 < 0.2.0-rc.2 < 0.2.0");
+
+            SwitchUpdaterUiController ctrl(
+                SwitchInstalledVersion{"0.1.3", 2U, 3U},
+                "https://github.com/starboard-nx/sm3dl-switch/releases/latest/download/sm3dl-switch-release.json");
+            SwitchReleaseManifest same{};
+            same.Version = "0.1.3";
+            same.TitlePluginAbi = 2U;
+            same.MemoryWriteObsAbi = 3U;
+            same.NroUrl = "https://github.com/starboard-nx/sm3dl-switch/releases/download/v0.1.3/sm3dl.nro";
+            same.NroSha256 = std::string(64U, 'a');
+            same.NroSize = 1024U;
+            Require(ctrl.Activate() == SwitchUpdaterUiAction::StartCheck, "initial check starts");
+            ctrl.OnCheckCompleted(true, same);
+            Require(ctrl.Snapshot().Phase == SwitchUpdaterUiPhase::UpToDate, "stable channel reports UpToDate");
+
+            // Switching to pre-release channel resets UpToDate -> Idle so the user can check immediately.
+            ctrl.SetManifestUrl(derived);
+            Require(ctrl.ManifestUrl() == derived, "SetManifestUrl updates manifest URL");
+            Require(ctrl.Snapshot().Phase == SwitchUpdaterUiPhase::Idle,
+                    "SetManifestUrl resets completed check state to Idle");
+            Require(ctrl.Activate() == SwitchUpdaterUiAction::StartCheck,
+                    "Activate immediately checks new channel");
+        }
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: " << ex.what() << '\n';
         return 1;

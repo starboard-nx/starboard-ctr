@@ -33,6 +33,9 @@ struct TitleIdentity {
     std::string_view ProcessManifestFilename = "sm3dl_native_process_manifest.json";
     std::string_view DefaultUpdaterManifestUrl =
         "https://github.com/starboard-nx/sm3dl-switch/releases/latest/download/sm3dl-switch-release.json";
+    // Optional explicit pre-release OTA manifest URL. When empty, Starboard
+    // derives /releases/download/prerelease/<file> from DefaultUpdaterManifestUrl.
+    std::string_view DefaultPrereleaseManifestUrl{};
     std::string_view PcSetupToolName = "sm3dl-switch-setup";
     std::string_view GameFontArchive = "LocalizedData/EuEnglish/LayoutData/Font.szs";
     // The same archive in the title's other releases, tried in order when the

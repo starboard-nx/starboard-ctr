@@ -158,6 +158,12 @@ inline constexpr size_t kSwitchUpdaterMaxUrlChars = 4096U;
 // Returns true iff url is an HTTPS GitHub Release asset URL with no whitespace or control bytes.
 [[nodiscard]] bool ValidateSwitchReleaseUrl(std::string_view url) noexcept;
 
+// Derives a rolling pre-release manifest URL from a standard GitHub
+// "/releases/latest/download/<asset>" stable manifest URL by rewriting it to
+// "/releases/download/prerelease/<asset>". Returns an empty string if stableUrl
+// does not contain "/releases/latest/download/".
+[[nodiscard]] std::string DeriveSwitchPrereleaseManifestUrl(std::string_view stableUrl);
+
 // Total time limit in seconds for downloading an NRO of nroSize bytes: 120 s
 // plus 32 KiB/s of transfer, at least 180 s. Stalled transfers end earlier
 // through the low-speed limit, and B cancels at any time.

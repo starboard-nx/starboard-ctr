@@ -180,6 +180,9 @@ struct State {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     std::unique_ptr<SwitchUpdaterUiController> Updater;
     std::thread UpdaterThread;
+    bool DevModeUnlocked = false;
+    int DevUnlockTaps = 0;
+    bool DevJustUnlocked = false;
     // The updater's last status text written to the log (logs show what the menu showed: the end-to-end
     // emulator test of 2026-12-08 could not read a failed check's reason from the pictures).
     std::string UpdaterLoggedStatus;
@@ -822,6 +825,32 @@ std::vector<Row> MakeRows() {
                              on, 0U, std::string("0")));
     }
     {
+        // config/update_channel: absent/stable = stable releases (/releases/latest/);
+        // "prerelease" = rolling pre-release builds (/releases/download/prerelease/).
+        // Pre-release option stays locked until unlocked via the 7-press Easter egg
+        // (persisted in config/dev_mode) or pre-configured on SD.
+        const auto devFile = ReadSetting("dev_mode", nullptr);
+        const auto chanFile = ReadSetting("update_channel", nullptr);
+        const std::string chanTrimmed = chanFile.has_value() ? TrimLine(*chanFile) : std::string{};
+        const bool preConfigured = (chanTrimmed == "prerelease" || chanTrimmed == "pre-release" ||
+                                    chanTrimmed == "beta" || chanTrimmed == "1");
+        const bool devUnlocked = OnUnlessZero(devFile) || preConfigured;
+        Get().DevModeUnlocked = devUnlocked;
+
+        Row row;
+        row.Key = row.File = "update_channel";
+        row.Label = "Update channel";
+        row.When = Applies::Now;
+        if (devUnlocked) {
+            row.Values = {{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}};
+            row.Configured = row.Current = preConfigured ? 1 : 0;
+        } else {
+            row.Values = {{"Stable", std::nullopt, 0U}};
+            row.Configured = row.Current = 0;
+        }
+        rows.push_back(std::move(row));
+    }
+    {
         Row row;
         row.Key = "check_updates";
         row.Label = "Update game";
@@ -923,6 +952,7 @@ std::vector<Row> MakeRows() {
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     placements.push_back({"auto_update_check", "System", "Check for new releases on launch"});
+    placements.push_back({"update_channel", "System", "Receiving stable releases"});
     placements.push_back({"check_updates", "System", "Download and install updates on your Switch"});
 #endif
 
@@ -1215,9 +1245,60 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
 
 // --- Changes ---------------------------------------------------------------
 
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+std::string ResolveUpdaterManifestUrl(bool prereleaseChannel) {
+    if (const auto configuredUrl = ReadSetting("update_url", nullptr); configuredUrl.has_value()) {
+        const std::string trimmed = TrimLine(*configuredUrl);
+        if (!trimmed.empty()) return trimmed;
+    }
+    const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+    std::string stableUrl;
+#if defined(SM3DL_SWITCH_UPDATE_MANIFEST_URL)
+    stableUrl = SM3DL_SWITCH_UPDATE_MANIFEST_URL;
+#endif
+    if (stableUrl.empty() && !titleId.DefaultUpdaterManifestUrl.empty()) {
+        stableUrl = std::string(titleId.DefaultUpdaterManifestUrl);
+    }
+    if (prereleaseChannel) {
+        if (!titleId.DefaultPrereleaseManifestUrl.empty()) {
+            return std::string(titleId.DefaultPrereleaseManifestUrl);
+        }
+        if (const std::string derived = DeriveSwitchPrereleaseManifestUrl(stableUrl); !derived.empty()) {
+            return derived;
+        }
+    }
+    return stableUrl;
+}
+#endif
+
 void Apply(State& state, const Change& change) {
     const Row& row = state.TheMenu.Rows()[change.RowIndex];
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+    if (row.Key == "update_channel") {
+        if (!state.DevModeUnlocked) {
+            constexpr int kUnlockTaps = 7;
+            ++state.DevUnlockTaps;
+            if (state.DevUnlockTaps >= kUnlockTaps) {
+                state.DevModeUnlocked = true;
+                state.DevUnlockTaps = 0;
+                state.DevJustUnlocked = true;
+                if (!state.ConfigDirectory.empty()) {
+                    WriteSettingFile(state.ConfigDirectory + "dev_mode", std::string("1"));
+                }
+                StarboardCtr::HdRumble::TriggerPreset(
+                    StarboardCtr::HdRumblePreset::SettingsConfirm, 1.0F, 1.0F, true);
+                state.TheMenu.ReplaceRowValues(
+                    "update_channel",
+                    {{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}, 0);
+                state.LogLines.push_back("dev_mode=unlocked");
+            }
+            return;
+        }
+        state.DevJustUnlocked = false;
+        if (state.Updater != nullptr) {
+            state.Updater->SetManifestUrl(ResolveUpdaterManifestUrl(row.Current == 1));
+        }
+    }
     if (row.Key == "check_updates") {
         if (state.Updater == nullptr) return;
         if (state.BackgroundCheckRunning.load(std::memory_order_acquire)) {
@@ -2032,6 +2113,10 @@ void DrawMenu(State& state, float width, float height) {
         bool isDownloading = false;
         int downloadPercent = 0;
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+        if (row.Key == "update_channel" && !state.DevModeUnlocked) {
+            missingTexturePack = true;
+            chipText = "Stable";
+        }
         if (row.Key == "check_updates" && updaterSnap.has_value()) {
             chipText = updaterSnap->ChipText.c_str();
             if (updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading) {
@@ -2264,6 +2349,23 @@ void DrawMenu(State& state, float width, float height) {
             }
         }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+        if (rows[selected].Key == "update_channel") {
+            if (!state.DevModeUnlocked) {
+                if (state.DevUnlockTaps >= 4 && state.DevUnlockTaps < 7) {
+                    const int left = 7 - state.DevUnlockTaps;
+                    dynamicNote = std::to_string(left) +
+                                  (left == 1 ? " more press to unlock developer options"
+                                             : " more presses to unlock developer options");
+                    note = dynamicNote.c_str();
+                } else {
+                    note = "Receiving stable releases";
+                }
+            } else if (state.DevJustUnlocked) {
+                note = "Developer options unlocked: pre-release channel available";
+            } else {
+                note = "Switch between stable releases and test pre-releases";
+            }
+        }
         if (rows[selected].Key == "check_updates" && updaterSnap.has_value() && !updaterSnap->NoteText.empty()) {
             note = updaterSnap->NoteText.c_str();
         }
@@ -2538,18 +2640,10 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
 #if defined(SM3DL_ENABLE_SWITCH_UPDATER)
     {
-        std::string manifestUrl;
-        if (const auto configuredUrl = ReadSetting("update_url", nullptr); configuredUrl.has_value()) {
-            manifestUrl = TrimLine(*configuredUrl);
-        }
-#if defined(SM3DL_SWITCH_UPDATE_MANIFEST_URL)
-        if (manifestUrl.empty()) {
-            manifestUrl = SM3DL_SWITCH_UPDATE_MANIFEST_URL;
-        }
-#endif
-        if (manifestUrl.empty() && !titleId.DefaultUpdaterManifestUrl.empty()) {
-            manifestUrl = std::string(titleId.DefaultUpdaterManifestUrl);
-        }
+        const Row* channelRow = state.TheMenu.Find("update_channel");
+        const bool prereleaseChannel =
+            state.DevModeUnlocked && channelRow != nullptr && channelRow->Current == 1;
+        const std::string manifestUrl = ResolveUpdaterManifestUrl(prereleaseChannel);
         const std::string appVersion =
 #if defined(SM3DL_SWITCH_APP_VERSION)
             SM3DL_SWITCH_APP_VERSION;
@@ -2666,6 +2760,13 @@ bool Sample(Buttons buttons) {
             std::fprintf(stderr, "SM3DL_SETTINGS_MENU change failed: %s\n", error.what());
         }
     }
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+    if (!state.TheMenu.Open() || state.TheMenu.Selected() >= state.TheMenu.Rows().size() ||
+        state.TheMenu.Rows()[state.TheMenu.Selected()].Key != "update_channel") {
+        state.DevUnlockTaps = 0;
+        state.DevJustUnlocked = false;
+    }
+#endif
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     // One-tap auto-relaunch: after verified install completes, briefly show
     // "Updated to vX.Y.Z - relaunching game..." and then automatically trigger
