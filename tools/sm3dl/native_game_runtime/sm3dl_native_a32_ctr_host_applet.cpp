@@ -37,6 +37,8 @@ constexpr size_t kSwkbdValidInput = 0x08U;
 constexpr size_t kSwkbdFilterFlags = 0x18U;
 constexpr size_t kSwkbdSaveStateFlags = 0x1CU;
 constexpr size_t kSwkbdMaxTextLength = 0x20U;
+constexpr size_t kSwkbdHintTextOffset = 0x64U;
+constexpr size_t kSwkbdHintTextMaxChars = 64U;
 constexpr size_t kSwkbdInitialTextOffset = 0x120U;
 constexpr size_t kSwkbdDictOffset = 0x124U;
 constexpr size_t kSwkbdInitialStatusOffset = 0x128U;
@@ -92,16 +94,76 @@ void WriteLe32(std::vector<uint8_t>& bytes, size_t offset, uint32_t value) {
     }
 }
 
-// The keyboard's text (the console username, cut to max_text_length) with its
-// terminator, and the config fields Azahar's SoftwareKeyboard::Update sets:
-// the right-most button, the text at offset 0 of the shared memory.
-std::vector<uint8_t> KeyboardText(std::vector<uint8_t>& config) {
-    std::u16string text(kDefaultConsoleUsername);
+std::u16string ReadUtf16Z(const uint8_t* bytes, size_t maxBytes) {
+    std::u16string out;
+    const size_t units = maxBytes / 2U;
+    out.reserve(std::min<size_t>(units, 64U));
+    for (size_t i = 0U; i < units; ++i) {
+        const char16_t ch = static_cast<char16_t>(
+            static_cast<uint16_t>(bytes[i * 2U]) | (static_cast<uint16_t>(bytes[i * 2U + 1U]) << 8U));
+        if (ch == 0U) break;
+        out.push_back(ch);
+    }
+    return out;
+}
+
+// Encodes keyboard result text (either from an interactive platform keyboard
+// handler such as Switch swkbd, or the default console username fallback) and
+// updates the 3DS SoftwareKeyboardConfig return fields.
+// Sets *cancelledOut = true when the user cancelled via the left-most button.
+std::vector<uint8_t> KeyboardText(std::vector<uint8_t>& config,
+                                  const CtrSoftwareKeyboardHandler* handler,
+                                  NativeA32Memory* memory,
+                                  uint32_t sharedMemAddress,
+                                  uint64_t sharedMemSize,
+                                  bool* cancelledOut = nullptr) {
+    if (cancelledOut != nullptr) *cancelledOut = false;
     const uint32_t maximum = config[kSwkbdMaxTextLength] | (config[kSwkbdMaxTextLength + 1U] << 8U);
-    if (maximum != 0U && text.size() > maximum) text.resize(maximum);
-    // num_buttons_m1: 0 -> D0Click, 1 -> D1Click1, 2 -> D2Click2, 3 (none) -> -1.
     const uint32_t buttons = ReadLe32(config, kSwkbdButtonsMinusOne);
-    const uint32_t returnCode = buttons == 0U ? 0U : buttons == 1U ? 2U : buttons == 2U ? 5U : 0xFFFFFFFFU;
+
+    std::u16string text(kDefaultConsoleUsername);
+    bool cancelled = false;
+    if (handler != nullptr && *handler) {
+        CtrSoftwareKeyboardRequest req;
+        req.Type = ReadLe32(config, kSwkbdType);
+        req.ButtonsMinusOne = buttons;
+        req.ValidInput = ReadLe32(config, kSwkbdValidInput);
+        req.MaxTextLength = maximum;
+        if (config.size() >= kSwkbdHintTextOffset + kSwkbdHintTextMaxChars * 2U) {
+            req.HintText = ReadUtf16Z(config.data() + kSwkbdHintTextOffset, kSwkbdHintTextMaxChars * 2U);
+        }
+        const uint32_t initOff = ReadLe32(config, kSwkbdInitialTextOffset);
+        if (memory != nullptr && initOff != 0U && sharedMemAddress != 0U &&
+            initOff < sharedMemSize) {
+            const size_t avail = static_cast<size_t>(std::min<uint64_t>(sharedMemSize - initOff, 256U));
+            std::vector<uint8_t> initBytes(avail, 0U);
+            if (memory->ReadBytes(sharedMemAddress + initOff, initBytes)) {
+                req.InitialText = ReadUtf16Z(initBytes.data(), initBytes.size());
+            }
+        }
+        const CtrSoftwareKeyboardResponse resp = (*handler)(req);
+        if (resp.Handled) {
+            if (resp.Cancelled && buttons >= 1U) {
+                cancelled = true;
+                text.clear();
+            } else {
+                text = resp.Text;
+            }
+        }
+    }
+
+    if (maximum != 0U && text.size() > maximum) text.resize(maximum);
+    // num_buttons_m1:
+    //   0 -> D0Click (0)
+    //   1 -> D1Click0 (1, cancel) / D1Click1 (2, confirm)
+    //   2 -> D2Click0 (3, cancel) / D2Click1 (4, mid) / D2Click2 (5, confirm)
+    uint32_t returnCode = 0xFFFFFFFFU;
+    if (cancelled) {
+        returnCode = buttons == 1U ? 1U : buttons == 2U ? 3U : 0U;
+        if (cancelledOut != nullptr) *cancelledOut = true;
+    } else {
+        returnCode = buttons == 0U ? 0U : buttons == 1U ? 2U : buttons == 2U ? 5U : 0xFFFFFFFFU;
+    }
     WriteLe32(config, kSwkbdReturnCode, returnCode);
     WriteLe32(config, kSwkbdTextOffset, 0U);
     config[kSwkbdTextLength] = static_cast<uint8_t>(text.size());
@@ -342,10 +404,18 @@ std::optional<NativeA32HostResult> NativeA32CtrHostServices::HandleAptAppletRequ
             const uint32_t verdict = ReadLe32(config, kSwkbdCallbackResult);
             const uint32_t parent = slot.Parent;
             if (verdict == 2U) {
-                const std::vector<uint8_t> text = KeyboardText(config);
+                bool cancelled = false;
+                const std::vector<uint8_t> text = KeyboardText(
+                    config, &mSoftwareKeyboardHandler, &memory, slot.TextAddress, 0U, &cancelled);
                 if (!memory.WriteBytes(slot.TextAddress, text)) {
                     event.Name += ":SendParameter:SoftwareKeyboard:unwritable-text";
                     return std::nullopt;
+                }
+                if (cancelled) {
+                    const uint32_t applet = slot.AppletId;
+                    slot = {};
+                    SendAptParameter({applet, parent, kAptSignalWakeupByExit, nullptr, std::move(config)});
+                    return result(kResultSuccess, name + ":SoftwareKeyboard:Cancelled");
                 }
                 SendAptParameter({slot.AppletId, parent, kAptSignalMessage, nullptr, std::move(config)});
                 return result(kResultSuccess, name + ":SoftwareKeyboard:Continue");
@@ -415,13 +485,15 @@ std::optional<NativeA32HostResult> NativeA32CtrHostServices::HandleAptAppletRequ
                 return std::nullopt;
             }
             const uint32_t textAddress = *record->Object->MappedAddress;
-            const std::vector<uint8_t> text = KeyboardText(config);
+            bool cancelled = false;
+            const std::vector<uint8_t> text = KeyboardText(
+                config, &mSoftwareKeyboardHandler, &memory, textAddress, record->Object->FileSize, &cancelled);
             if (text.size() > record->Object->FileSize || !memory.WriteBytes(textAddress, text)) {
                 event.Name += ":StartLibraryApplet" + id + ":SoftwareKeyboard:unwritable-text";
                 return std::nullopt;
             }
             // One line per launch: what the title asked for and what it gets
-            // back (the HLE keyboard answers at once with the username).
+            // back (interactive platform keyboard or username fallback).
             std::fprintf(stderr,
                          "[ctr-host] software keyboard 0x%03x: type=%u buttons=%u valid_input=%u "
                          "filter_flags=0x%x save_state_flags=0x%x max_text_length=%u "
@@ -440,7 +512,7 @@ std::optional<NativeA32HostResult> NativeA32CtrHostServices::HandleAptAppletRequ
                          static_cast<int32_t>(ReadLe32(config, kSwkbdReturnCode)),
                          config[kSwkbdTextLength] | (config[kSwkbdTextLength + 1U] << 8U));
             const uint32_t parent = slot.Parent;
-            if ((ReadLe32(config, kSwkbdFilterFlags) & kSwkbdFilterCallback) != 0U) {
+            if (!cancelled && (ReadLe32(config, kSwkbdFilterFlags) & kSwkbdFilterCallback) != 0U) {
                 // The application checks the text in its callback first.
                 slot.AwaitingCallback = true;
                 slot.TextAddress = textAddress;

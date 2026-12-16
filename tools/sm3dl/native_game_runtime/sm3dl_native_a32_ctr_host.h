@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -36,6 +37,24 @@ struct NativeA32CtrSvcEvent {
     std::string Name;
     uint32_t Detail = 0;
 };
+
+struct CtrSoftwareKeyboardRequest {
+    uint32_t Type = 0;            // 0=normal, 1=qwerty, 2=numpad, 3=western
+    uint32_t ButtonsMinusOne = 0; // 0=OK only, 1=Cancel+OK, 2=Cancel+Mid+OK
+    uint32_t ValidInput = 0;      // 0=anything, 1=not empty, 2=not blank, 3=not empty/blank, 4=fixed
+    uint32_t MaxTextLength = 0;
+    std::u16string InitialText;
+    std::u16string HintText;
+};
+
+struct CtrSoftwareKeyboardResponse {
+    bool Handled = false;   // false -> fall back to default console username
+    bool Cancelled = false; // true -> user cancelled (uses left button when available)
+    std::u16string Text;
+};
+
+using CtrSoftwareKeyboardHandler =
+    std::function<CtrSoftwareKeyboardResponse(const CtrSoftwareKeyboardRequest&)>;
 
 namespace detail {
 
@@ -330,6 +349,11 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     static constexpr uint64_t HidGyroscopeUpdateTicks = 268111856ULL / 101ULL;
 
     explicit NativeA32CtrHostServices(NativeA32CtrHostConfig config = {});
+    // Optional interactive software keyboard handler (e.g. native Switch swkbd).
+    // When unset or returning Handled == false, falls back to kDefaultConsoleUsername.
+    void SetSoftwareKeyboardHandler(CtrSoftwareKeyboardHandler handler) {
+        mSoftwareKeyboardHandler = std::move(handler);
+    }
     // Prepare the session's verified save backup ahead of the game's first
     // save write (no-op when SaveDataDirectory is unset or uses a backend).
     void PrepareSessionSaveBackup();
@@ -831,6 +855,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool mNdmSchedulerRunsInBackground = false;
     std::vector<uint8_t> mGspDmaScratch;
     std::vector<uint32_t> mGspSyncCommandListScratch;
+    CtrSoftwareKeyboardHandler mSoftwareKeyboardHandler;
 };
 
 // Commands of services without HLE that return an event handle; the stub

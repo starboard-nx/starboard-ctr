@@ -2468,12 +2468,12 @@ void TestAptLibraryAppletMiiSelector() {
 }
 
 // --- Software keyboard (0x401) ------------------------------------------------
-// A Link Between Worlds asks for the player's name with the software keyboard;
-// the host took 0x401 for the Mii selector (that is 0x402/0x202) and the stub
-// StartLibraryApplet left the title waiting for the keyboard forever. Azahar
-// (applets/swkbd.cpp, default frontend): the keyboard answers at once with the
-// console username and the right-most button; with a filter callback it first
-// sends the config to the application as a Message and waits for its verdict.
+// Titles that ask for the player's name use the software keyboard (0x201/0x401);
+// the host previously mistook 0x401 for the Mii selector (0x402/0x202) and the
+// stub StartLibraryApplet left titles waiting forever. Without an interactive
+// platform keyboard handler (such as Switch swkbd), the keyboard answers at
+// once with the console username and the right-most button; with a filter
+// callback it first sends the config as a Message and waits for its verdict.
 void TestAptSoftwareKeyboard() {
     NativeA32CtrHostConfig config = MakeConfig();
     config.KernelWaitTimeouts = true;
@@ -2614,6 +2614,29 @@ void TestAptSoftwareKeyboard() {
     returned = receive(0x201U, 0xAU);
     Require(le32(returned, 0x138) == 30U && le32(returned, 0x144) == 0U && returned[0x148] == 0U,
             "Close did not return BannedInput without text");
+
+    // Interactive software keyboard handler (e.g. native Switch swkbd):
+    // custom text confirmation and clean cancel button handling.
+    bool sawRequest = false;
+    host.SetSoftwareKeyboardHandler([&](const CtrSoftwareKeyboardRequest& req) {
+        sawRequest = (req.MaxTextLength == 4U && req.ButtonsMinusOne == 1U);
+        return CtrSoftwareKeyboardResponse{true, false, u"HeroName"};
+    });
+    start(0x401U, 0U);
+    returned = receive(0x401U, 0xAU);
+    const std::vector<uint8_t> hero4{'H', 0, 'e', 0, 'r', 0, 'o', 0, 0, 0};
+    Require(sawRequest && text() == hero4 && le32(returned, 0x138) == 2U && returned[0x148] == 4U,
+            "custom software keyboard handler text was not truncated and returned with D1Click1");
+
+    host.SetSoftwareKeyboardHandler([](const CtrSoftwareKeyboardRequest&) {
+        return CtrSoftwareKeyboardResponse{true, true, {}};
+    });
+    start(0x401U, 1U << 5U);
+    returned = receive(0x401U, 0xAU);
+    Require(le32(returned, 0x138) == 1U && returned[0x148] == 0U,
+            "cancelled software keyboard handler must return D1Click0 (1) and skip filter callback");
+
+    host.SetSoftwareKeyboardHandler({});
 }
 
 // --- fs:USER OpenDirectory and the directory session ----------------------

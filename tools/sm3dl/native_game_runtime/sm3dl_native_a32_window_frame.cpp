@@ -1196,7 +1196,8 @@ bool NativeA32WindowSession::RunFrame() {
     if (widescreenFilterStorage.has_value()) {
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
-          (!titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot) &&
+          (!titleProfile.BottomScreenAutoHideAfterBoot ||
+           bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
           !bottomScreenPictureInPictureVisible &&
           bottomScreenStyleNow == 0;
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);

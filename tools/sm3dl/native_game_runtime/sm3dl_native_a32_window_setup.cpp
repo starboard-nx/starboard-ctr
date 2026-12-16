@@ -1214,6 +1214,108 @@ void NativeA32WindowSession::Setup() {
   window.SetTextureFilter(Fast::FILTER_LINEAR);
   inputTimeline = Sm3dlNativeGame::NativeA32InputTimeline::LoadFile(
       launch.Host.InputTimelinePath);
+#if defined(__SWITCH__)
+  // Wire Nintendo Switch's native on-screen keyboard (swkbd) for interactive
+  // sessions in application (title-override) mode; automated input timelines
+  // and applet mode keep the non-blocking default console username fallback.
+  if (launch.Host.InputTimelinePath.empty() && !throughputRepeatable &&
+      appletGetAppletType() == AppletType_Application) {
+    hostServices.SetSoftwareKeyboardHandler(
+        [this](const Sm3dlNativeGame::CtrSoftwareKeyboardRequest& req)
+            -> Sm3dlNativeGame::CtrSoftwareKeyboardResponse {
+          Sm3dlNativeGame::CtrSoftwareKeyboardResponse resp;
+          auto utf16ToUtf8 = [](std::u16string_view in) -> std::string {
+            std::string out;
+            out.reserve(in.size());
+            for (const char16_t ch : in) {
+              const uint32_t cp = static_cast<uint32_t>(ch);
+              if (cp < 0x80U) {
+                out.push_back(static_cast<char>(cp));
+              } else if (cp < 0x800U) {
+                out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+                out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+              } else {
+                out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+                out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+                out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+              }
+            }
+            return out;
+          };
+          auto utf8ToUtf16 = [](std::string_view in) -> std::u16string {
+            std::u16string out;
+            out.reserve(in.size());
+            for (size_t i = 0U; i < in.size();) {
+              const uint8_t b0 = static_cast<uint8_t>(in[i]);
+              uint32_t cp = 0U;
+              if (b0 < 0x80U) {
+                cp = b0;
+                ++i;
+              } else if ((b0 & 0xE0U) == 0xC0U && i + 1U < in.size()) {
+                cp = ((b0 & 0x1FU) << 6U) | (static_cast<uint8_t>(in[i + 1U]) & 0x3FU);
+                i += 2U;
+              } else if ((b0 & 0xF0U) == 0xE0U && i + 2U < in.size()) {
+                cp = ((b0 & 0x0FU) << 12U) |
+                     ((static_cast<uint8_t>(in[i + 1U]) & 0x3FU) << 6U) |
+                     (static_cast<uint8_t>(in[i + 2U]) & 0x3FU);
+                i += 3U;
+              } else {
+                ++i;
+                continue;
+              }
+              if (cp <= 0xFFFFU && cp != 0U) {
+                out.push_back(static_cast<char16_t>(cp));
+              }
+            }
+            return out;
+          };
+
+          SwkbdConfig kbd{};
+          if (R_FAILED(swkbdCreate(&kbd, 0))) {
+            return resp;
+          }
+          swkbdConfigMakePresetDefault(&kbd);
+          if (req.Type == 2U) {
+            swkbdConfigSetType(&kbd, SwkbdType_NumPad);
+          } else if (req.Type == 1U || req.Type == 3U) {
+            swkbdConfigSetType(&kbd, SwkbdType_QWERTY);
+          }
+          swkbdConfigSetBlurBackground(&kbd, 1U);
+          const uint32_t maxLen = req.MaxTextLength != 0U
+                                      ? std::clamp<uint32_t>(req.MaxTextLength, 1U, 128U)
+                                      : 32U;
+          swkbdConfigSetStringLenMax(&kbd, maxLen);
+          if (req.ValidInput == 1U || req.ValidInput == 3U) {
+            swkbdConfigSetStringLenMin(&kbd, 1U);
+          }
+          const std::string initUtf8 = utf16ToUtf8(req.InitialText);
+          if (!initUtf8.empty()) {
+            swkbdConfigSetInitialText(&kbd, initUtf8.c_str());
+          }
+          const std::string hintUtf8 = utf16ToUtf8(req.HintText);
+          if (!hintUtf8.empty()) {
+            swkbdConfigSetGuideText(&kbd, hintUtf8.c_str());
+          }
+          StarboardCtr::HdRumble::SetPaused(true);
+          StarboardCtr::HdRumble::TickHostFrame(0.0F);
+          renderStream.Drain();
+          char outUtf8[512] = {};
+          const Result rc = swkbdShow(&kbd, outUtf8, sizeof(outUtf8));
+          swkbdClose(&kbd);
+          StarboardCtr::HdRumble::SetPaused(false);
+          if (R_SUCCEEDED(rc)) {
+            resp.Handled = true;
+            resp.Cancelled = false;
+            resp.Text = utf8ToUtf16(outUtf8);
+          } else if (R_VALUE(rc) == MAKERESULT(Module_Libnx, LibnxError_LibAppletBadExit) &&
+                     req.ButtonsMinusOne >= 1U) {
+            resp.Handled = true;
+            resp.Cancelled = true;
+          }
+          return resp;
+        });
+  }
+#endif
   graphicsSettingsSchedule =
       Sm3dlNativeGame::GraphicsSettingsSchedule::LoadFile(
           launch.Host.GraphicsSettingsSchedulePath);
