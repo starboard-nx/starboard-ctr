@@ -166,6 +166,7 @@ struct State {
     int BottomScreenStyle = 0; // 0 = centred overlay, 1 = corner PiP
     bool PauseGame = true;
     bool MiiEditorRequested = false;
+    int MiiEditorPendingFrames = 0;
     double GpuMs = 0.0;
     std::chrono::steady_clock::time_point LastSample{};
     GameFonts Fonts;
@@ -189,6 +190,14 @@ struct State {
     bool ReleaseListPendingApply = false;
     std::string ReleaseListError;
     std::string SelectedReleaseManifestUrl;
+    bool VersionDropdownOpen = false;
+    int VersionDropdownCursor = 0;
+    int VersionDropdownScroll = 0;
+    bool VersionDropdownPrevUp = false;
+    bool VersionDropdownPrevDown = false;
+    bool VersionDropdownPrevA = false;
+    bool VersionDropdownPrevB = false;
+    bool VersionDropdownWaitRelease = false;
     bool DevModeUnlocked = false;
     int DevUnlockTaps = 0;
     bool DevJustUnlocked = false;
@@ -906,8 +915,8 @@ std::vector<Row> MakeRows() {
     std::vector<MenuPlacement> placements;
     // --- Display ---
     if (!native60) {
-        placements.push_back({"fps60", "Display", "Run at 60 FPS (takes effect next start)"});
-        placements.push_back({"dynamic_resolution", "Display", "Drop resolution in heavy scenes to hold 60 FPS (next start)"});
+        placements.push_back({"fps60", "Display", "Run at 60 FPS (next start)"});
+        placements.push_back({"dynamic_resolution", "Display", "Lower resolution in heavy scenes to hold 60 FPS"});
     }
     placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
     placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus and HUD artwork"});
@@ -942,7 +951,7 @@ std::vector<Row> MakeRows() {
     placements.push_back({"audio_volume", "Audio", "Overall game volume"});
     placements.push_back({"audio_music_volume", "Audio", "Background music volume"});
     placements.push_back({"audio_sfx_volume", "Audio", "Sound effects volume"});
-    placements.push_back({"audio_target_frames", "Audio", "Audio buffer delay (use normal if audio crackles)"});
+    placements.push_back({"audio_target_frames", "Audio", "Audio buffer delay"});
 
     // --- Cheats (opt-in per title; every row defaults to off) ---
     std::vector<std::string> titleCheatKeys;
@@ -980,7 +989,7 @@ std::vector<Row> MakeRows() {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     placements.push_back({"auto_update_check", "System", "Check for new releases on launch"});
     placements.push_back({"update_channel", "System", "Receiving stable releases"});
-    placements.push_back({"update_version", "System", "Select any release (including older versions), then press Update game"});
+    placements.push_back({"update_version", "System", "Choose a specific version or follow the active channel"});
     placements.push_back({"check_updates", "System", "Download and install updates on your Switch"});
 #endif
 
@@ -1373,6 +1382,36 @@ void ApplyPendingReleaseList(State& state) {
         }
     }
     (void)state.TheMenu.ReplaceRowValues("update_version", std::move(values), activeIdx);
+    if (state.VersionDropdownOpen) {
+        const Row* verRow = state.TheMenu.Find("update_version");
+        const int count = verRow != nullptr ? static_cast<int>(verRow->Values.size()) : 1;
+        state.VersionDropdownCursor = std::clamp(activeIdx, 0, std::max(0, count - 1));
+    }
+}
+
+void ApplySelectedTargetVersion(State& state, int chosenIndex) {
+    if (!state.DevModeUnlocked) return;
+    std::string selectedUrl;
+    {
+        std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+        if (chosenIndex > 0 && static_cast<size_t>(chosenIndex - 1) < state.ReleaseListEntries.size()) {
+            selectedUrl = state.ReleaseListEntries[static_cast<size_t>(chosenIndex - 1)].ManifestUrl;
+        }
+    }
+    (void)state.TheMenu.OverrideAtStart("update_version", chosenIndex);
+    state.SelectedReleaseManifestUrl = selectedUrl;
+    if (state.Updater != nullptr) {
+        state.Updater->SetAllowDowngrade(true);
+        if (!selectedUrl.empty()) {
+            state.Updater->SetManifestUrl(selectedUrl);
+        } else {
+            const Row* chanRow = state.TheMenu.Find("update_channel");
+            const bool prereleaseChannel = chanRow != nullptr && chanRow->Current == 1;
+            state.Updater->SetManifestUrl(ResolveUpdaterManifestUrl(prereleaseChannel, true));
+        }
+    }
+    StarboardCtr::HdRumble::TriggerPreset(
+        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
 }
 #endif
 
@@ -1541,8 +1580,11 @@ void Apply(State& state, const Change& change) {
     }
 #endif
     if (row.Key == "edit_miis") {
-        state.MiiEditorRequested = true;
-        state.LogLines.push_back("edit_miis=open");
+        if (state.MiiEditorPendingFrames == 0 && !state.MiiEditorRequested) {
+            // Render two frames showing "Opening..." before Horizon OS launches the applet.
+            state.MiiEditorPendingFrames = 2;
+            state.LogLines.push_back("edit_miis=open");
+        }
         return;
     }
 #if defined(__SWITCH__)
@@ -2376,13 +2418,40 @@ void DrawMenu(State& state, float width, float height) {
             continue;
         }
 
-        // 4. Action Button (Switch Mii Editor, Update game, or any 1-option action row).
+        // 4. Dropdown Select (Target version) or Action Button (Switch Mii Editor, Update game).
+        if (row.Key == "update_version") {
+            const float dropH = std::round(rowH * 0.62F);
+            const ImVec2 dMin(controlRight - controlW, std::round(midY - dropH * 0.5F));
+            const ImVec2 dMax(controlRight, std::round(midY + dropH * 0.5F));
+            const float dRad = std::round(dropH * 0.28F);
+            list->AddRectFilled(dMin, dMax, selected ? kControlSurfaceSel : kControlSurface, dRad);
+            list->AddRect(dMin, dMax, selected ? WithAlpha(kSelectRim, 200) : kDivider, dRad, 0,
+                          selected ? 1.5F : 1.0F);
+            const float chevW = dropH * 0.28F;
+            const float chevH = chevW * 0.62F;
+            const float chevPad = std::round(dropH * 0.36F);
+            const float chevX = dMax.x - chevPad - chevW * 0.5F;
+            const ImU32 chevCol = selected ? kSelectRim : ScaleAlpha(kControlText, 0.55F);
+            list->AddTriangleFilled(ImVec2(chevX - chevW * 0.5F, midY - chevH * 0.45F),
+                                    ImVec2(chevX + chevW * 0.5F, midY - chevH * 0.45F),
+                                    ImVec2(chevX, midY + chevH * 0.55F), chevCol);
+            const float textLeft = dMin.x + std::round(dropH * 0.38F);
+            const float maxDropW = std::max(24.0F, (chevX - chevW * 0.5F - chevPad * 0.6F) - textLeft);
+            const float rawW = TextWidth(BodyFont(fonts), valueSize, chipText);
+            const float drawSz = rawW > maxDropW ? std::max(10.0F, valueSize * (maxDropW / rawW)) : valueSize;
+            DrawBodyText(list, fonts, drawSz,
+                         ImVec2(std::round(textLeft), std::round(midY - drawSz * 0.50F)),
+                         selected ? kSelectedText : kControlText, chipText);
+            continue;
+        }
         if (row.Values.size() == 1U || row.Key == "edit_miis" || row.Key == "check_updates") {
             ImU32 btnFill = selected ? kOther : kControlSurface;
             ImU32 btnBorder = selected ? WithAlpha(kOther, 220) : kDivider;
             ImU32 btnText = selected ? ContrastTextOn(kOther) : kControlText;
-            const bool isOpenAction = (row.Key == "edit_miis");
-            const char* btnLabel = isOpenAction ? "Open" : chipText;
+            const bool miiOpening =
+                (row.Key == "edit_miis") && (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested);
+            const bool isOpenAction = (row.Key == "edit_miis") && !miiOpening;
+            const char* btnLabel = miiOpening ? "Opening..." : (isOpenAction ? "Open" : chipText);
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
             if (row.Key == "check_updates" && updaterSnap.has_value()) {
                 if (updaterSnap->Phase == SwitchUpdaterUiPhase::UpdateAvailable ||
@@ -2530,13 +2599,17 @@ void DrawMenu(State& state, float width, float height) {
         if (rows[selected].Key == "mii") {
             note = StarboardCtr::MiiBridge::HasBridgeMiis()
                        ? "Choose the Mii used on your save file (next start)"
-                       : "No Miis found yet; open the Mii Editor or add .charinfo files";
+                       : "Open the Mii Editor or add .charinfo files";
+        }
+        if (rows[selected].Key == "edit_miis" &&
+            (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested)) {
+            note = "Opening Switch Mii Editor...";
         }
         if (rows[selected].Key.rfind("gw_cheat_", 0U) == 0U && rows[selected].Key != "gw_cheat_mismatch") {
             const size_t idx = static_cast<size_t>(std::strtoull(rows[selected].Key.c_str() + 9U, nullptr, 10));
             const auto& entries = state.GatewayCheats.Entries();
             if (idx < entries.size() && (entries[idx].StaticCodePatch || entries[idx].HitCodePatch)) {
-                note = "Requires ARM32 code patching (not supported yet)";
+                note = "Requires ARM32 code patching";
             }
         }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -2552,7 +2625,7 @@ void DrawMenu(State& state, float width, float height) {
                     note = "Receiving stable releases";
                 }
             } else if (state.DevJustUnlocked) {
-                note = "Developer options unlocked: pre-release channel & version switcher ready";
+                note = "Developer options unlocked";
             } else {
                 note = "Switch between stable releases and test pre-releases";
             }
@@ -2560,17 +2633,17 @@ void DrawMenu(State& state, float width, float height) {
         if (rows[selected].Key == "update_version") {
             std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
             if (state.ReleaseListLoading) {
-                note = "Fetching release list from GitHub...";
+                note = "Loading releases from GitHub...";
             } else if (!state.ReleaseListError.empty() && state.ReleaseListEntries.empty()) {
                 dynamicNote = "Could not load releases: " + state.ReleaseListError;
                 note = dynamicNote.c_str();
             } else if (state.ReleaseListEntries.empty()) {
-                note = "Press A to load all GitHub releases (including older versions)";
+                note = "Press A to load available releases";
             } else if (rows[selected].Current == 0) {
-                note = "Following the active update channel - press Left/Right to pick a specific version";
+                note = "Press A to choose a specific version";
             } else {
-                dynamicNote = "Ready to install " + rows[selected].Values[static_cast<size_t>(rows[selected].Current)].Name +
-                              " - select Update game below to install";
+                dynamicNote = "Selected " + rows[selected].Values[static_cast<size_t>(rows[selected].Current)].Name +
+                              ", press Update game to install";
                 note = dynamicNote.c_str();
             }
         }
@@ -2605,7 +2678,9 @@ void DrawMenu(State& state, float width, float height) {
     if (!sidebarFocused) {
         if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
             if (rows[selected].Key == "edit_miis") {
-                change = "Open";
+                change = (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested) ? "Opening..." : "Open";
+            } else if (rows[selected].Key == "update_version") {
+                change = "Choose";
             } else if (rows[selected].Key == "audio_volume" || rows[selected].Key == "audio_music_volume" ||
                        rows[selected].Key == "audio_sfx_volume") {
                 change = "Adjust";
@@ -2648,6 +2723,156 @@ void DrawMenu(State& state, float width, float height) {
     DrawButtonBadge(list, fonts, ImVec2(fx + capSize * 0.5F, footMidY), capSize, "B", kBadgeBg, kBadgeBorder);
     fx += capSize + capGap;
     DrawBodyText(list, fonts, footerTextSz, ImVec2(fx, std::round(footMidY - footerTextSz * 0.50F)), kNoteText, close);
+
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+    // --- Floating Switch-style Dropdown Picker for Target version ---
+    if (state.VersionDropdownOpen) {
+        const Row* verRow = state.TheMenu.Find("update_version");
+        if (verRow != nullptr && !verRow->Values.empty()) {
+            list->AddRectFilled(panelMin, panelMax, IM_COL32(0, 0, 0, 128), rounding);
+            const size_t totalItems = verRow->Values.size();
+            bool loadingNow = false;
+            std::string loadErr;
+            {
+                std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+                loadingNow = state.ReleaseListLoading;
+                loadErr = state.ReleaseListError;
+            }
+            const int maxVisible = 6;
+            const int visCount = std::max(1, std::min<int>(static_cast<int>(totalItems), maxVisible));
+            const bool showStatusLine = loadingNow || (!loadErr.empty() && totalItems <= 1U);
+            const float dropW = std::round(panelWidth * 0.48F);
+            const float dropHeaderH = std::round(height * 0.062F);
+            const float dropItemH = std::round(height * 0.056F);
+            const float dropItemGap = std::max(3.0F, std::round(height * 0.006F));
+            const float dropPad = std::round(height * 0.018F);
+            const float statusLineH = showStatusLine ? std::round(height * 0.036F) : 0.0F;
+            const float dropFootH = std::round(height * 0.052F);
+            const float listH = static_cast<float>(visCount) * dropItemH +
+                                static_cast<float>(std::max(0, visCount - 1)) * dropItemGap;
+            const float dropH = dropHeaderH + dropPad + listH + statusLineH + dropPad + dropFootH;
+            const ImVec2 dMin(std::round(panelMin.x + (panelWidth - dropW) * 0.5F),
+                              std::round(panelMin.y + (panelHeight - dropH) * 0.5F));
+            const ImVec2 dMax(dMin.x + dropW, dMin.y + dropH);
+            const float dRound = std::round(height * 0.018F);
+
+            // Elevation shadow + modal card frame.
+            list->AddRectFilled(ImVec2(dMin.x - 4.0F, dMin.y + 8.0F), ImVec2(dMax.x + 4.0F, dMax.y + 12.0F),
+                                ScaleAlpha(kShadow, 0.58F), dRound + 4.0F);
+            list->AddRectFilled(ImVec2(dMin.x - 2.0F, dMin.y - 2.0F), ImVec2(dMax.x + 2.0F, dMax.y + 2.0F),
+                                WithAlpha(kSelectRim, 220), dRound + 2.0F);
+            list->AddRectFilled(dMin, dMax, kPanel, dRound);
+            list->AddRectFilled(dMin, ImVec2(dMax.x, dMin.y + dropHeaderH), kPanelLight, dRound,
+                                ImDrawFlags_RoundCornersTop);
+            list->AddRectFilled(ImVec2(dMin.x, dMax.y - dropFootH), dMax, kFooterBg, dRound,
+                                ImDrawFlags_RoundCornersBottom);
+            list->AddRectFilled(ImVec2(dMin.x, dMin.y + dropHeaderH - 1.0F),
+                                ImVec2(dMax.x, dMin.y + dropHeaderH + 0.5F), kDivider);
+            list->AddRectFilled(ImVec2(dMin.x, dMax.y - dropFootH - 1.0F),
+                                ImVec2(dMax.x, dMax.y - dropFootH + 0.5F), kDivider);
+
+            const float hdrTextSz = std::round(height * 0.0265F);
+            DrawBodyText(list, fonts, hdrTextSz,
+                         ImVec2(std::round(dMin.x + dropPad * 1.1F),
+                                std::round(dMin.y + (dropHeaderH - hdrTextSz) * 0.50F)),
+                         kSelectedText, "Target version");
+
+            const int cursor = std::clamp(state.VersionDropdownCursor, 0, static_cast<int>(totalItems) - 1);
+            int scrollTop = std::clamp(state.VersionDropdownScroll, 0,
+                                       std::max(0, static_cast<int>(totalItems) - visCount));
+            if (cursor < scrollTop) scrollTop = cursor;
+            if (cursor >= scrollTop + visCount) scrollTop = cursor - visCount + 1;
+            state.VersionDropdownScroll = scrollTop;
+
+            const float itemLeft = dMin.x + dropPad;
+            const bool hasScroll = static_cast<int>(totalItems) > visCount;
+            const float scrollTrackW = hasScroll ? std::max(4.0F, std::round(height * 0.0045F)) : 0.0F;
+            const float itemRight = dMax.x - dropPad - (hasScroll ? (scrollTrackW + dropPad * 0.55F) : 0.0F);
+            const float itemTextSz = std::round(height * 0.0245F);
+            const float itemRad = std::round(dropItemH * 0.24F);
+            float iy = dMin.y + dropHeaderH + dropPad;
+            for (int vi = 0; vi < visCount; ++vi) {
+                const int idx = scrollTop + vi;
+                if (idx >= static_cast<int>(totalItems)) break;
+                const bool isFocused = (idx == cursor);
+                const bool isCurrent = (idx == verRow->Current);
+                const ImVec2 iMin(itemLeft, std::round(iy));
+                const ImVec2 iMax(itemRight, std::round(iy + dropItemH));
+                const float iMidY = (iMin.y + iMax.y) * 0.5F;
+                if (isFocused) {
+                    list->AddRectFilled(iMin, iMax, kControlSurfaceSel, itemRad);
+                    list->AddRect(iMin, iMax, kSelectRim, itemRad, 0, 1.8F);
+                    const float barW = std::max(3.5F, std::round(height * 0.0038F));
+                    const float barH = std::round(dropItemH * 0.54F);
+                    list->AddRectFilled(ImVec2(iMin.x + 6.0F, std::round(iMidY - barH * 0.5F)),
+                                        ImVec2(iMin.x + 6.0F + barW, std::round(iMidY + barH * 0.5F)),
+                                        kSelectRim, barW * 0.5F);
+                } else {
+                    list->AddRectFilled(iMin, iMax, ScaleAlpha(kControlSurface, 0.55F), itemRad);
+                }
+                const char* itemLabel = verRow->Values[static_cast<size_t>(idx)].Name.c_str();
+                const float lblX = std::round(iMin.x + dropItemH * 0.42F);
+                const float rightReserve = isCurrent ? (dropItemH * 0.65F) : (dropItemH * 0.30F);
+                const float maxLblW = std::max(40.0F, (iMax.x - rightReserve) - lblX);
+                const float rawW = TextWidth(BodyFont(fonts), itemTextSz, itemLabel);
+                const float drawSz = rawW > maxLblW ? std::max(10.0F, itemTextSz * (maxLblW / rawW)) : itemTextSz;
+                DrawBodyText(list, fonts, drawSz, ImVec2(lblX, std::round(iMidY - drawSz * 0.50F)),
+                             isFocused ? kSelectedText : kText, itemLabel);
+                if (isCurrent) {
+                    const float dotR = std::max(4.5F, std::round(dropItemH * 0.13F));
+                    list->AddCircleFilled(ImVec2(iMax.x - dropItemH * 0.36F, iMidY), dotR, kOn, 20);
+                }
+                iy += dropItemH + dropItemGap;
+            }
+
+            if (hasScroll) {
+                const float trackX = dMax.x - dropPad - scrollTrackW;
+                const float trackTop = dMin.y + dropHeaderH + dropPad;
+                const float trackH = listH;
+                list->AddRectFilled(ImVec2(trackX, trackTop), ImVec2(trackX + scrollTrackW, trackTop + trackH),
+                                    ScaleAlpha(kDivider, 0.55F), scrollTrackW * 0.5F);
+                const float thumbH = std::max(20.0F, trackH * (static_cast<float>(visCount) /
+                                                               static_cast<float>(totalItems)));
+                const float maxScroll = static_cast<float>(std::max<int>(1, static_cast<int>(totalItems) - visCount));
+                const float thumbY = trackTop + (trackH - thumbH) * (static_cast<float>(scrollTop) / maxScroll);
+                list->AddRectFilled(ImVec2(trackX, thumbY), ImVec2(trackX + scrollTrackW, thumbY + thumbH),
+                                    kSelectRim, scrollTrackW * 0.5F);
+            }
+
+            if (showStatusLine) {
+                const std::string statusMsg =
+                    loadingNow ? std::string("Loading releases from GitHub...")
+                               : ("Could not load releases: " + loadErr);
+                const float stSz = std::round(height * 0.0195F);
+                const float stY = std::round(dMin.y + dropHeaderH + dropPad + listH + statusLineH * 0.5F - stSz * 0.5F);
+                const float maxStW = std::max(40.0F, dropW - dropPad * 2.0F);
+                const float rawStW = TextWidth(BodyFont(fonts), stSz, statusMsg.c_str());
+                const float drawStSz = rawStW > maxStW ? std::max(10.0F, stSz * (maxStW / rawStW)) : stSz;
+                DrawBodyText(list, fonts, drawStSz, ImVec2(std::round(itemLeft), stY), kNoteText, statusMsg.c_str());
+            }
+
+            // Dropdown footer prompts: [A] Select   [B] Cancel
+            const float dFootMidY = dMax.y - dropFootH * 0.5F;
+            const float dCapSz = std::round(height * 0.025F);
+            const float dFootSz = std::round(height * 0.0195F);
+            const float dCapGap = std::round(dCapSz * 0.34F);
+            const float dGrpGap = std::round(dCapSz * 1.05F);
+            const float selW = TextWidth(BodyFont(fonts), dFootSz, "Select");
+            const float canW = TextWidth(BodyFont(fonts), dFootSz, "Cancel");
+            const float dPromptW = dCapSz + dCapGap + selW + dGrpGap + dCapSz + dCapGap + canW;
+            float dfx = std::round(dMax.x - dropPad - dPromptW);
+            DrawButtonBadge(list, fonts, ImVec2(dfx + dCapSz * 0.5F, dFootMidY), dCapSz, "A", kBadgeBg, kBadgeBorder);
+            dfx += dCapSz + dCapGap;
+            DrawBodyText(list, fonts, dFootSz, ImVec2(dfx, std::round(dFootMidY - dFootSz * 0.50F)), kNoteText,
+                         "Select");
+            dfx += selW + dGrpGap;
+            DrawButtonBadge(list, fonts, ImVec2(dfx + dCapSz * 0.5F, dFootMidY), dCapSz, "B", kBadgeBg, kBadgeBorder);
+            dfx += dCapSz + dCapGap;
+            DrawBodyText(list, fonts, dFootSz, ImVec2(dfx, std::round(dFootMidY - dFootSz * 0.50F)), kNoteText,
+                         "Cancel");
+        }
+    }
+#endif
 }
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -2946,8 +3171,94 @@ bool Sample(Buttons buttons) {
     const double seconds = std::chrono::duration<double>(now - state.LastSample).count();
     state.LastSample = now;
     const bool wasOpen = state.TheMenu.Open();
+    if (state.MiiEditorPendingFrames > 0) {
+        --state.MiiEditorPendingFrames;
+        if (state.MiiEditorPendingFrames == 0) {
+            state.MiiEditorRequested = true;
+        }
+        return state.TheMenu.HoldsInput();
+    }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     ApplyPendingReleaseList(state);
+    if (wasOpen && state.VersionDropdownOpen) {
+        const Row* verRow = state.TheMenu.Find("update_version");
+        const int count = verRow != nullptr ? static_cast<int>(verRow->Values.size()) : 0;
+        if (count <= 0) {
+            state.VersionDropdownOpen = false;
+        } else if (state.VersionDropdownWaitRelease) {
+            if (!buttons.A && !buttons.B && !buttons.Up && !buttons.Down) {
+                state.VersionDropdownWaitRelease = false;
+            }
+        } else {
+            const bool upEdge = buttons.Up && !state.VersionDropdownPrevUp;
+            const bool downEdge = buttons.Down && !state.VersionDropdownPrevDown;
+            const bool aEdge = buttons.A && !state.VersionDropdownPrevA;
+            const bool bEdge = buttons.B && !state.VersionDropdownPrevB;
+            if (upEdge) {
+                state.VersionDropdownCursor =
+                    (state.VersionDropdownCursor > 0) ? (state.VersionDropdownCursor - 1) : (count - 1);
+            } else if (downEdge) {
+                state.VersionDropdownCursor =
+                    (state.VersionDropdownCursor + 1 < count) ? (state.VersionDropdownCursor + 1) : 0;
+            } else if (aEdge) {
+                const int chosen = std::clamp(state.VersionDropdownCursor, 0, count - 1);
+                ApplySelectedTargetVersion(state, chosen);
+                state.VersionDropdownOpen = false;
+                state.VersionDropdownWaitRelease = true;
+            } else if (bEdge || buttons.Key) {
+                state.VersionDropdownOpen = false;
+                state.VersionDropdownWaitRelease = true;
+            }
+        }
+        state.VersionDropdownPrevUp = buttons.Up;
+        state.VersionDropdownPrevDown = buttons.Down;
+        state.VersionDropdownPrevA = buttons.A;
+        state.VersionDropdownPrevB = buttons.B;
+        return true;
+    }
+    if (state.VersionDropdownWaitRelease) {
+        if (!buttons.A && !buttons.B) {
+            state.VersionDropdownWaitRelease = false;
+        } else {
+            buttons.A = false;
+            buttons.B = false;
+        }
+    }
+    // Opening the Target version dropdown with A (and preventing accidental Left/Right cycling).
+    if (wasOpen && !state.TheMenu.SidebarFocused()) {
+        const size_t sel = state.TheMenu.Selected();
+        const auto& rows = state.TheMenu.Rows();
+        if (sel < rows.size() && rows[sel].Key == "update_version") {
+            const bool aEdge = buttons.A && !state.VersionDropdownPrevA;
+            state.VersionDropdownPrevA = buttons.A;
+            if (aEdge) {
+                state.VersionDropdownOpen = true;
+                state.VersionDropdownCursor = rows[sel].Current;
+                state.VersionDropdownScroll = 0;
+                state.VersionDropdownWaitRelease = true;
+                state.VersionDropdownPrevUp = buttons.Up;
+                state.VersionDropdownPrevDown = buttons.Down;
+                state.VersionDropdownPrevB = buttons.B;
+                bool shouldFetch = false;
+                {
+                    std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+                    shouldFetch = (!state.ReleaseListLoaded || state.ReleaseListEntries.empty()) &&
+                                  !state.ReleaseListLoading;
+                }
+                if (shouldFetch) {
+                    StartReleaseListFetch(state);
+                }
+                return true;
+            }
+            buttons.Left = false;
+            buttons.Right = false;
+            buttons.A = false;
+        } else {
+            state.VersionDropdownPrevA = buttons.A;
+        }
+    } else {
+        state.VersionDropdownPrevA = buttons.A;
+    }
     // Pressing B while an update check/download is active cancels it instead of closing the menu.
     // Keep swallowing B until released so cancelling mid-press never closes the menu on the next frame.
     if (state.UpdaterCancelWaitBRelease) {
