@@ -138,27 +138,44 @@ struct TitleIdentity {
 
 struct SettingsMenuTheme {
     // Packed RGBA8888 (R in low byte, A in high byte — matches IM_COL32).
-    // Defaults match SM3DL's yellow card menus with MarioFont32 glyphs.
-    uint32_t Dim = PackRgba32(0, 0, 0, 110);
-    uint32_t Shadow = PackRgba32(60, 30, 0, 90);
-    uint32_t Rim = PackRgba32(255, 255, 255, 255);
-    uint32_t Panel = PackRgba32(255, 206, 28, 250);
-    uint32_t PanelLight = PackRgba32(255, 222, 92, 250);
-    uint32_t Button = PackRgba32(255, 238, 128, 255);
+    // Defaults: warm Sunshine Gold navigation rail + calm Ivory-Cream content
+    // sheet with MarioFont32 glyphs and warm vermilion focus accents.
+    uint32_t Dim = PackRgba32(18, 12, 4, 142);
+    uint32_t Shadow = PackRgba32(36, 16, 0, 122);
+    uint32_t Rim = PackRgba32(255, 255, 255, 248);
+    uint32_t Panel = PackRgba32(255, 252, 240, 253);
+    uint32_t PanelLight = PackRgba32(255, 246, 214, 255);
+    uint32_t Button = PackRgba32(255, 248, 224, 255);
     uint32_t ButtonSelected = PackRgba32(255, 255, 255, 255);
-    uint32_t SelectRim = PackRgba32(236, 112, 0, 255);
+    uint32_t SelectRim = PackRgba32(232, 82, 24, 255);
     uint32_t TitleText = PackRgba32(255, 255, 255, 255);
-    uint32_t Text = PackRgba32(128, 60, 0, 255);
-    uint32_t SelectedText = PackRgba32(128, 60, 0, 255);
-    uint32_t NoteText = PackRgba32(128, 60, 0, 255);
-    uint32_t AccentOn = PackRgba32(52, 176, 52, 255);
-    uint32_t AccentOff = PackRgba32(150, 146, 136, 255);
-    uint32_t AccentOther = PackRgba32(40, 120, 232, 255);
+    uint32_t Text = PackRgba32(58, 34, 14, 255);
+    uint32_t SelectedText = PackRgba32(42, 20, 6, 255);
+    uint32_t NoteText = PackRgba32(114, 76, 36, 255);
+    uint32_t AccentOn = PackRgba32(38, 166, 72, 255);
+    uint32_t AccentOff = PackRgba32(198, 186, 160, 255);
+    uint32_t AccentOther = PackRgba32(34, 114, 228, 255);
     uint32_t TabInactive = PackRgba32(236, 178, 12, 225);
-    uint32_t TabInactiveText = PackRgba32(138, 68, 0, 230);
-    uint32_t Divider = PackRgba32(214, 146, 0, 145);
+    uint32_t TabInactiveText = PackRgba32(104, 52, 8, 235);
+    uint32_t Divider = PackRgba32(186, 152, 92, 92);
+    // Two-pane layout and native control surface tokens.
+    uint32_t Sidebar = PackRgba32(248, 198, 28, 255);
+    uint32_t SidebarActive = PackRgba32(255, 253, 245, 255);
+    uint32_t SidebarText = PackRgba32(94, 46, 6, 235);
+    uint32_t SidebarActiveText = PackRgba32(186, 52, 12, 255);
+    uint32_t FooterBg = PackRgba32(249, 241, 214, 255);
+    uint32_t ControlSurface = PackRgba32(240, 231, 204, 255);
+    uint32_t ControlSurfaceSelected = PackRgba32(255, 242, 226, 255);
+    uint32_t ControlText = PackRgba32(64, 36, 12, 255);
+    uint32_t BadgeBg = PackRgba32(255, 253, 248, 255);
+    uint32_t BadgeBorder = PackRgba32(66, 40, 18, 255);
+    uint32_t ThumbFill = PackRgba32(255, 255, 255, 255);
     // True only when TitleFontName is MarioFont32 (']' arrow and '$' A-button).
     bool UseMarioFontIcons = true;
+    // Use the game's dedicated bitmap logo font for the "SETTINGS" heading
+    // (disable when the title only ships a small body bitmap so the crisp
+    // Switch vector system font is used instead).
+    bool UseGameTitleFont = true;
     // Double-draw thin game message fonts (like SM3DL MessageFont18) for legibility.
     bool BoldGameBodyFont = true;
     bool TitleDropShadow = false;
