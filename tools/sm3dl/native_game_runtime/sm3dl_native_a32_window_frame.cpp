@@ -1144,6 +1144,7 @@ bool NativeA32WindowSession::RunFrame() {
   float buttonHintStrength = 0.0F;
   if (singleScreenComposerStorage.has_value() && titleProfile.MapWorldTabShortcut &&
       !singleScreenComposerStorage->CutsceneBarsShown() &&
+      !singleScreenComposerStorage->ScopeOverlayShown() &&
       singleScreenComposerStorage->PiecesPlaced() &&
       Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsOn() &&
       !settingsMenuOpen &&

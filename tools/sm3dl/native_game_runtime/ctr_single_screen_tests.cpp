@@ -962,13 +962,14 @@ void TestCourseAndPauseScenes() {
     FeedFrame(stream, course, 1);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
-        // Shown: level label, Star Medals, lives, reserve box. Hidden:
-        // backdrop, strip background, the box's touch caption, both camera
-        // buttons.
-        Require(composer.Stats().HiddenDraws == 5U && composer.Stats().RelocatedDraws == 4U,
-                "the in-level layout did not hide five draws and relocate four");
-        Require(batch.Draws.size() == 6U, "frame 2 must queue two upper and four lower draws");
-        const std::array<uint32_t, 4> shown{LevelLabel, StarMedals, Lives, ReserveBox};
+        // Shown: Star Medals, lives, reserve box (level label is hidden during
+        // gameplay in the 3D World HUD and shown on Pause instead). Hidden:
+        // backdrop, strip background, level label, the box's touch caption,
+        // both camera buttons.
+        Require(composer.Stats().HiddenDraws == 6U && composer.Stats().RelocatedDraws == 3U,
+                "the in-level layout did not hide six draws and relocate three");
+        Require(batch.Draws.size() == 5U, "frame 2 must queue two upper and three lower draws");
+        const std::array<uint32_t, 3> shown{StarMedals, Lives, ReserveBox};
         for (size_t index = 0; index < shown.size(); ++index) {
             const auto& draw = batch.Draws[2U + index];
             Require(SpriteOf(draw) == shown[index], "the in-level draws are not in the guest's order");
@@ -976,17 +977,17 @@ void TestCourseAndPauseScenes() {
                     "in-level sprite " + std::to_string(shown[index]) + " does not have its rule's viewport");
         }
         // Different rules give different viewports.
-        Require(!SameViewport(batch.Draws[3].State.Viewport, batch.Draws[4].State.Viewport) &&
-                    !SameViewport(batch.Draws[4].State.Viewport, batch.Draws[5].State.Viewport) &&
-                    batch.Draws[5].State.Viewport.HalfHeight < 160.0F,
+        Require(!SameViewport(batch.Draws[2].State.Viewport, batch.Draws[3].State.Viewport) &&
+                    !SameViewport(batch.Draws[3].State.Viewport, batch.Draws[4].State.Viewport) &&
+                    batch.Draws[4].State.Viewport.HalfHeight < 160.0F,
                 "the in-level rules were not applied per region");
         const auto placed = composer.LastPlacedElements();
-        Require(placed.size() == 4U && placed[0].Rule == "level_label" && placed[1].Rule == "star_medals" &&
-                    placed[2].Rule == "lives" && placed[3].Rule == "reserve_item",
+        Require(placed.size() == 3U && placed[0].Rule == "star_medals" && placed[1].Rule == "lives" &&
+                    placed[2].Rule == "reserve_item",
                 "the placed elements do not carry their rule names");
         // A touch on the small reserve item reaches the game's touch point.
         const auto touchPoint = CtrCourseReserveItemTouchPoint();
-        const auto upper = CtrLowerToUpper(placed[3].Viewport, touchPoint);
+        const auto upper = CtrLowerToUpper(placed[2].Viewport, touchPoint);
         const auto touch = composer.MapTouch(upper.X, upper.Y);
         Require(touch.has_value() && std::abs(static_cast<int>(touch->first) - 160) <= 1 &&
                     std::abs(static_cast<int>(touch->second) - 131) <= 1,
@@ -994,18 +995,17 @@ void TestCourseAndPauseScenes() {
         // Where a camera button would have been in a 1:1 overlay: nothing.
         Require(!composer.MapTouch(60.0F, 200.0F).has_value(), "a hidden camera button can be touched");
         // Where no piece is drawn, a touch inside a rule's placed region
-        // still reaches the lower screen (the world tabs on the map are
-        // mostly their hidden bar): the level label's region (0-105 x 0-43)
-        // outside its drawn label (10-95 x 8-36).
+        // still reaches the lower screen: the Star Medals region (105-213 x 0-43)
+        // outside its drawn medals (112-205 x 6-38).
         {
-            const CtrSingleScreenRegionRule* labelRule = nullptr;
+            const CtrSingleScreenRegionRule* medalsRule = nullptr;
             for (const auto& rule : CtrSingleScreenLayoutFor(CtrSingleScreenScene::Course).Regions)
-                if (rule.Name == "level_label") labelRule = &rule;
-            Require(labelRule != nullptr && !labelRule->Placement.Hidden, "the course scene has no level label rule");
+                if (rule.Name == "star_medals") medalsRule = &rule;
+            Require(medalsRule != nullptr && !medalsRule->Placement.Hidden, "the course scene has no star medals rule");
             const auto corner =
-                CtrLowerToUpper(CtrSingleScreenViewportFor(labelRule->Placement), CtrScreenPoint{100.0F, 40.0F});
+                CtrLowerToUpper(CtrSingleScreenViewportFor(medalsRule->Placement), CtrScreenPoint{210.0F, 40.0F});
             const auto touchCorner = composer.MapTouch(corner.X, corner.Y);
-            Require(touchCorner.has_value() && std::abs(static_cast<int>(touchCorner->first) - 100) <= 1 &&
+            Require(touchCorner.has_value() && std::abs(static_cast<int>(touchCorner->first) - 210) <= 1 &&
                         std::abs(static_cast<int>(touchCorner->second) - 40) <= 1,
                     "a touch in a rule's region outside its drawn piece does not reach the lower screen");
         }
@@ -1020,7 +1020,7 @@ void TestCourseAndPauseScenes() {
     FeedFrame(stream, pause, 2);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
-        Require(batch.Draws.size() == 6U && composer.Stats().HiddenDraws == hiddenBefore + 9U,
+        Require(batch.Draws.size() == 5U && composer.Stats().HiddenDraws == hiddenBefore + 10U,
                 "the pause menu's first frame was not laid out with the previous scene");
         Require(composer.Stats().Scene == CtrSingleScreenScene::Pause && composer.Scene() == CtrSingleScreenScene::Pause,
                 "the pause menu was not recognized");
@@ -1028,17 +1028,28 @@ void TestCourseAndPauseScenes() {
     FeedFrame(stream, pause, 3);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
-        // Shown: the three status elements (in their in-level places) and the
-        // three rows (drawn after the panel's backdrop). The reserve item,
-        // its caption and the camera buttons under the panel are hidden.
+        // Shown: the three status elements (level label centred top, Star Medals
+        // & dynamically left-aligned Lives on the left stack) and the three rows
+        // (drawn after the panel's backdrop). The reserve item, its caption and
+        // the camera buttons under the panel are hidden.
         Require(batch.Draws.size() == 8U, "the pause frame must show three status elements and three rows");
         const std::array<uint32_t, 6> shown{LevelLabel, StarMedals, Lives, PauseRow1, PauseRow2, PauseRow3};
         for (size_t index = 0; index < shown.size(); ++index) {
             const auto& draw = batch.Draws[2U + index];
             Require(SpriteOf(draw) == shown[index], "the pause draws are not in the guest's order");
+            if (shown[index] == Lives) {
+                // Lives dynamically left-aligned to kSprites[Lives].Left (220) -> lands flush at x = 16.
+                const auto leftTop = CtrLowerToUpper(
+                    CtrSingleScreenViewport{draw.State.Viewport.HalfWidth, draw.State.Viewport.HalfHeight,
+                                            draw.State.Viewport.CornerX, draw.State.Viewport.CornerY,
+                                            draw.State.Viewport.HalfHeight / kCtrLowerTargetHalfHeight},
+                    CtrScreenPoint{kSprites[Lives].Left, kSprites[Lives].Top});
+                Require(Near(leftTop.X, 16.0F, 1.5F),
+                        "pause lives were not dynamically left-aligned to the left HUD margin");
+                continue;
+            }
             const bool row = index >= 3U;
-            const auto expected = row ? ExpectedViewport(CtrSingleScreenScene::Pause, shown[index], 2)
-                                      : ExpectedViewport(CtrSingleScreenScene::Course, shown[index]);
+            const auto expected = ExpectedViewport(CtrSingleScreenScene::Pause, shown[index], row ? 2 : 0);
             Require(SameViewport(draw.State.Viewport, expected),
                     "pause sprite " + std::to_string(shown[index]) + " does not have its rule's viewport");
         }
@@ -1068,7 +1079,7 @@ void TestUpperIrisHidesLowerPieces() {
     FeedFrame(stream, course, 0);
     (void)fixture.Queue->TakePendingBatch();
     FeedFrame(stream, course, 1);
-    Require(fixture.Queue->TakePendingBatch().Draws.size() == 6U, "the level frame does not show four lower pieces");
+    Require(fixture.Queue->TakePendingBatch().Draws.size() == 5U, "the level frame does not show three lower pieces");
     const auto lowerSprites = [](const Sm3dlPicaSubmissionBatch& batch) {
         std::vector<uint32_t> sprites;
         for (const auto& draw : batch.Draws) {
@@ -1077,26 +1088,27 @@ void TestUpperIrisHidesLowerPieces() {
         }
         return sprites;
     };
-    // A hole wider than the screen (the circle begins to close): all four.
+    // A hole wider than the screen (the circle begins to close): all three visible pieces.
     FrameSpec iris = course;
     iris.IrisHoleHalf = 582.0F;
     uint64_t hidden = composer.Stats().HiddenDraws;
     FeedFrame(stream, iris, 2);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
-        Require(lowerSprites(batch) == std::vector<uint32_t>{LevelLabel, StarMedals, Lives, ReserveBox},
+        Require(lowerSprites(batch) == std::vector<uint32_t>{StarMedals, Lives, ReserveBox},
                 "a circle wider than the screen left a lower piece out");
-        Require(composer.Stats().HiddenDraws == hidden + 5U, "a circle wider than the screen changed the hidden count");
+        Require(composer.Stats().HiddenDraws == hidden + 6U, "a circle wider than the screen changed the hidden count");
     }
-    // Radius 150 about the middle: only the Star Medals (top middle) are
-    // inside; the label, the lives and the stored item are in the corners.
-    iris.IrisHoleHalf = 150.0F;
+    // Radius 185 about the middle: Star Medals (upper-right row 2, closer to
+    // centre than top-left Lives and bottom-left ReserveBox) is inside;
+    // top-left Lives and bottom-left ReserveBox are in the corners and left out.
+    iris.IrisHoleHalf = 185.0F;
     hidden = composer.Stats().HiddenDraws;
     FeedFrame(stream, iris, 3);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
         Require(lowerSprites(batch) == std::vector<uint32_t>{StarMedals},
-                "with a circle of radius 150 the pieces in the corners were not left out");
+                "with a circle of radius 185 the corner pieces were not left out");
         Require(composer.Stats().HiddenDraws == hidden + 8U, "the pieces outside the circle were not counted as hidden");
     }
     // Radius 60: nothing of the lower screen is inside.
@@ -1108,13 +1120,13 @@ void TestUpperIrisHidesLowerPieces() {
     iris.IrisMargin = 300.0F;
     FeedFrame(stream, iris, 5);
     Require(lowerSprites(fixture.Queue->TakePendingBatch()) ==
-                std::vector<uint32_t>{LevelLabel, StarMedals, Lives, ReserveBox},
+                std::vector<uint32_t>{StarMedals, Lives, ReserveBox},
             "a 24-vertex draw without the circle's margin was taken for the circle");
     iris.IrisMargin = 405.5F;
     // The frame after the circle's last draw: every piece is back.
     FeedFrame(stream, course, 6);
     Require(lowerSprites(fixture.Queue->TakePendingBatch()) ==
-                std::vector<uint32_t>{LevelLabel, StarMedals, Lives, ReserveBox},
+                std::vector<uint32_t>{StarMedals, Lives, ReserveBox},
             "the pieces did not come back after the circle");
 }
 
@@ -1363,21 +1375,34 @@ void TestPauseTitleMoves() {
     FeedFrame(stream, pause, 2);
     Require(SameViewport(titleViewport(fixture.Queue->TakePendingBatch()), original.Viewport),
             "the title moved before the pause scene was known");
+    const auto expectedPlacement = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Pause, {137.0F, 105.0F, 265.0F, 135.0F});
+    const auto expectedSpec = CtrUpperScreenViewportFor(expectedPlacement);
+    Sm3dlPicaViewportState expectedPauseTitleViewport = original.Viewport;
+    expectedPauseTitleViewport.HalfWidth = expectedSpec.HalfWidth;
+    expectedPauseTitleViewport.HalfHeight = expectedSpec.HalfHeight;
+    expectedPauseTitleViewport.CornerX = expectedSpec.CornerX;
+    expectedPauseTitleViewport.CornerY = expectedSpec.CornerY;
     FeedFrame(stream, pause, 3);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
         const auto moved = titleViewport(batch);
         Require(composer.Stats().MovedUpperDraws == 1U, "the title was not counted as moved (once: the left eye)");
-        // Up by 56 upper pixels: the rotated target's X axis is the upper
-        // screen's height, bottom to top.
-        Require(moved.CornerX == original.Viewport.CornerX + 56 && moved.CornerY == original.Viewport.CornerY &&
-                    moved.HalfWidth == original.Viewport.HalfWidth && moved.HalfHeight == original.Viewport.HalfHeight,
-                "the PAUSE title did not move up by 56 pixels at its own size");
-        // The full-screen draws of the pass stay.
+        Require(SameViewport(moved, expectedPauseTitleViewport),
+                "the PAUSE title did not take the scaled upper-screen placement");
+        // The full-screen draws of the pass stay first, followed by the
+        // hoisted dark dim scrim right before the PAUSE title.
         Sm3dlPicaDecodedDrawState quad;
         Require(DecodeSm3dlPicaDrawState(MakeDraw(UpperQuad, Pass::Upper), quad), "synthetic draw does not decode");
         Require(SpriteOf(batch.Draws[0]) == UpperQuad && SameViewport(batch.Draws[0].State.Viewport, quad.Viewport),
                 "a full-screen upper draw moved with the title");
+        Require(batch.Draws.size() >= 4U && SpriteOf(batch.Draws[2]) == Backdrop &&
+                    SpriteOf(batch.Draws[3]) == PauseTitle &&
+                    batch.Draws[2].State.OutputMerger.Blend.Enabled &&
+                    batch.Draws[2].State.OutputMerger.Blend.SourceColor == Sm3dlPicaBlendFactor::Zero &&
+                    batch.Draws[2].State.OutputMerger.Blend.DestinationColor == Sm3dlPicaBlendFactor::ConstantColor &&
+                    !batch.Draws[2].State.OutputMerger.Depth.TestEnabled,
+                "the Pause Layer-2 backdrop was not hoisted as a dim scrim before PAUSE");
     }
     // A message window opens over the pause menu (Quit / Select Course): the
     // lower screen is the window scene, and the PAUSE title is hidden so it
@@ -1408,7 +1433,7 @@ void TestPauseTitleMoves() {
     FeedFrame(stream, pause, 6);
     (void)fixture.Queue->TakePendingBatch();
     FeedFrame(stream, pause, 7);
-    Require(titleViewport(fixture.Queue->TakePendingBatch()).CornerX == original.Viewport.CornerX + 56,
+    Require(SameViewport(titleViewport(fixture.Queue->TakePendingBatch()), expectedPauseTitleViewport),
             "the PAUSE title did not return to its moved pause place after the window closed");
     // Back in the level: the frame after the scene changed, the title stays.
     FeedFrame(stream, course, 8);
@@ -2179,7 +2204,7 @@ void TestMapStoredItemUpperRule() {
     {
         const auto batch = fixture.Queue->TakePendingBatch();
         Require(composer.Stats().MovedUpperDraws == 0U && composer.Stats().HiddenUpperDraws == 0U &&
-                    batch.Draws.size() == 8U && SameViewport(batch.Draws[2].State.Viewport, original.Viewport),
+                    batch.Draws.size() == 7U && SameViewport(batch.Draws[2].State.Viewport, original.Viewport),
                 "stored-item camera rule moved or hid a perspective draw in a level");
     }
 
@@ -2429,29 +2454,29 @@ void TestBatchedVertexFetchAndCompactMemos() {
             return fixture.Queue->TakePendingBatch();
         };
 
-        // Frame 0: warm up lower-pass prediction.
-        (void)runFrameWith(makeIndexedDraw(true, 0.0F, 1.0F, false), 0U);
-        // Frame 1: miss (16-bit indexed SignedShort + UnsignedByte -> LevelLabel slot [10..95]x[8..36]).
-        const auto b1 = runFrameWith(makeIndexedDraw(true, 0.0F, 1.0F, false), 1U);
+        // Frame 0: warm up lower-pass prediction (start in StarMedals [122..207]x[8..36] via biasX=0.7).
+        (void)runFrameWith(makeIndexedDraw(true, 0.7F, 1.0F, false), 0U);
+        // Frame 1: miss (16-bit indexed SignedShort + UnsignedByte -> StarMedals slot [122..207]x[8..36]).
+        const auto b1 = runFrameWith(makeIndexedDraw(true, 0.7F, 1.0F, false), 1U);
         const auto p1 = composer.LastPlacedElements();
         // Frame 2: unread uniform c50 changes -> must hit MeasureMemo identically!
-        const auto b2 = runFrameWith(makeIndexedDraw(true, 0.0F, 99.0F, false), 2U);
+        const auto b2 = runFrameWith(makeIndexedDraw(true, 0.7F, 99.0F, false), 2U);
         const auto p2 = composer.LastPlacedElements();
         // Frame 3: 8-bit indexed identical geometry -> same bounds & viewport!
-        const auto b3 = runFrameWith(makeIndexedDraw(false, 0.0F, 1.0F, false), 3U);
+        const auto b3 = runFrameWith(makeIndexedDraw(false, 0.7F, 1.0F, false), 3U);
         const auto p3 = composer.LastPlacedElements();
-        // Frame 4: read uniform c1.w changes (shifts x by +224 px into Lives [234..319]x[8..36]) -> must invalidate memo!
+        // Frame 4: read uniform c1.w changes (shifts x into Lives [234..319]x[8..36]) -> must invalidate memo!
         const auto b4 = runFrameWith(makeIndexedDraw(true, 1.4F, 1.0F, false), 4U);
         const auto p4 = composer.LastPlacedElements();
         // Frame 5: duplicate InputRegisterByAttribute (fallback path) -> must not crash!
-        const auto b5 = runFrameWith(makeIndexedDraw(true, 0.0F, 1.0F, true), 5U);
+        const auto b5 = runFrameWith(makeIndexedDraw(true, 0.7F, 1.0F, true), 5U);
 
         Require(b1.Draws.size() == b2.Draws.size() && b1.Draws.size() == b3.Draws.size(),
                 "indexed batched fetch / unread uniform change altered draw count");
         Require(!p1.empty() && !p2.empty() && !p3.empty() && !p4.empty() && b5.Draws.size() >= 2U,
                 "expected placed lower elements in batched fetch test");
-        Require(p1[0].Rule == "level_label" && Near(p1[0].Bounds.Left, 10.0F, 0.5F) &&
-                    Near(p1[0].Bounds.Right, 95.0F, 0.5F) && Near(p1[0].Bounds.Top, 8.0F, 0.5F) &&
+        Require(p1[0].Rule == "star_medals" && Near(p1[0].Bounds.Left, 122.0F, 0.5F) &&
+                    Near(p1[0].Bounds.Right, 207.0F, 0.5F) && Near(p1[0].Bounds.Top, 8.0F, 0.5F) &&
                     Near(p1[0].Bounds.Bottom, 36.0F, 0.5F),
                 "16-bit indexed SignedShort batched fetch produced wrong bounds");
         Require(p2[0].Rule == p1[0].Rule && SameViewport(b1.Draws[2].State.Viewport, b2.Draws[2].State.Viewport) &&
@@ -2462,7 +2487,7 @@ void TestBatchedVertexFetchAndCompactMemos() {
                     Near(p1[0].Bounds.Left, p3[0].Bounds.Left, 1.0e-3F) &&
                     Near(p1[0].Bounds.Right, p3[0].Bounds.Right, 1.0e-3F),
                 "8-bit indexed draw diverged from 16-bit indexed draw");
-        // b4 moved the sprite from LevelLabel (top-left) into Lives (top-right): rule & viewport must differ!
+        // b4 moved the sprite from StarMedals into Lives: rule & viewport must differ!
         Require(p4[0].Rule == "lives" && Near(p4[0].Bounds.Left, 234.0F, 0.5F) &&
                     !SameViewport(b1.Draws[2].State.Viewport, b4.Draws[2].State.Viewport),
                 "read uniform change did not invalidate MeasureMemo");
@@ -2471,7 +2496,7 @@ void TestBatchedVertexFetchAndCompactMemos() {
         // identical vertex-input key and distinct read float uniforms), then re-query
         // a recent entry and verify exact bounds and rule.
         for (unsigned i = 0U; i < 270U; ++i) {
-            const float shift = (i == 269U) ? 1.4F : static_cast<float>(i % 40U) * 0.01F;
+            const float shift = (i == 269U) ? 1.4F : (0.65F + static_cast<float>(i % 40U) * 0.002F);
             (void)runFrameWith(makeIndexedDraw(true, shift, 1.0F, false), 10U + i);
         }
         const auto bWrap = runFrameWith(makeIndexedDraw(true, 1.4F, 1.0F, false), 290U);
@@ -2486,8 +2511,8 @@ void TestBatchedVertexFetchAndCompactMemos() {
         // without evicting the static HUD entries or corrupting bounds.
         {
             const std::array<float, 10> staticShifts{
-                0.000F, 0.005F, 0.010F, 0.015F, 0.020F,
-                0.025F, 0.030F, 0.035F, 0.040F, 1.380F};
+                0.660F, 0.665F, 0.670F, 0.675F, 0.680F,
+                0.685F, 0.690F, 0.695F, 0.700F, 1.380F};
             auto buildMixedLower = [&](float movingShift, bool extraSameFrameMoves) {
                 std::vector<Sm3dlPicaDrawPacket> lower{
                     MakeDraw(Backdrop, Pass::Lower),
@@ -2557,7 +2582,7 @@ void TestBatchedVertexFetchAndCompactMemos() {
             flatProg[8] = Asm::F2(Asm::END, 0, 0);
 
             auto makeFlatDraw = [&](uint32_t outputMask, bool b0, bool posInO1) {
-                Sm3dlPicaDrawPacket draw = makeIndexedDraw(true, 0.0F, 1.0F, false);
+                Sm3dlPicaDrawPacket draw = makeIndexedDraw(true, 0.7F, 1.0F, false);
                 draw.VertexShader.Program = flatProg;
                 draw.VertexShader.Swizzles = flatSwiz;
                 draw.VertexShader.ProgramWordCount = 9U;
@@ -4113,6 +4138,67 @@ void TestMapRevealWipeAndFileSelectFade() {
     }
 }
 
+void TestCourseScopeOverlaySuppressesHud() {
+    gSection = "course scope overlay suppresses lower HUD and GuideGyro";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    FrameSpec course;
+    course.LowerSprites = kCourseSprites;
+    FeedFrame(stream, course, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedFrame(stream, course, 1U);
+    Require(fixture.Queue->TakePendingBatch().Draws.size() == 5U && !composer.ScopeOverlayShown(),
+            "baseline course frame did not show three lower HUD pieces");
+
+    // Helper: an upper-screen 2D sprite draw with explicit pixel rectangle and texture size.
+    auto makeUpperSprite = [](Rect rect, uint16_t texW, uint16_t texH) {
+        Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+        // MakeDraw maps pixel (x, y) in lower 320x240 space; convert upper 400x240 to that space.
+        const float lx = rect.Left * (320.0F / 400.0F);
+        const float rx = rect.Right * (320.0F / 400.0F);
+        packet.VertexShader.FloatUniforms[kSpriteUniformBase + UpperQuad] = {
+            lx, rect.Top, rx - lx, rect.Bottom - rect.Top};
+        packet.Registers[0x082U] = (uint32_t{texW} << 16U) | uint32_t{texH};
+        return packet;
+    };
+
+    // Frame 2: Telescope fullscreen 64x64 mask + GuideGyro 64x64 icon & 8x16 arrow.
+    // All Course lower HUD pieces AND GuideGyro must be suppressed, while the mask itself stays.
+    {
+        stream.Fill();
+        stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+        stream.Draw(makeUpperSprite({12.0F, 12.0F, 68.0F, 68.0F}, 64U, 64U));   // GuideGyro PicDS (hidden)
+        stream.Draw(makeUpperSprite({32.0F, 0.0F, 48.0F, 16.0F}, 8U, 16U));     // GuideGyro PicArrowT (hidden)
+        stream.Draw(makeUpperSprite({-6.0F, -33.0F, 306.0F, 274.0F}, 64U, 64U)); // PicFilterL (kept, sets scope)
+        stream.Interrupt();
+        stream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
+        stream.Fill();
+        stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+        stream.Interrupt();
+        stream.Transfer(kColorOffset, kRightFramebufferOffsets[0], kUpperTransferSize);
+        stream.Fill();
+        for (const uint32_t sprite : kCourseSprites) stream.Draw(MakeDraw(sprite, Pass::Lower));
+        stream.Interrupt();
+        stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(composer.ScopeOverlayShown(), "ScopeOverlayShown did not become true on telescope frame");
+        // Only UpperQuad + PicFilterL remain: GuideGyro (2 draws) and all 9 lower draws are hidden!
+        Require(batch.Draws.size() == 2U,
+                "telescope frame leaked GuideGyro or Course lower HUD pieces (" +
+                    std::to_string(batch.Draws.size()) + " draws)");
+    }
+
+    // Frame 3: exiting the telescope restores Course lower HUD cleanly.
+    FeedFrame(stream, course, 3U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(!composer.ScopeOverlayShown(), "ScopeOverlayShown stayed true after telescope closed");
+        Require(batch.Draws.size() == 5U, "Course lower HUD did not return after telescope closed");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4129,6 +4215,7 @@ int main() {
     TestMenuFrames(false, false);
     TestMenuFrames(true, true);
     TestCourseAndPauseScenes();
+    TestCourseScopeOverlaySuppressesHud();
     TestPauseTitleMoves();
     TestUpperIrisHidesLowerPieces();
     TestFarOutsideUpperDraws();

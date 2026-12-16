@@ -659,6 +659,14 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         mNextDrawComponentScale = scale;
         mNextDrawOverrideMask |= kOverrideScaledComponents;
     }
+    // The next submitted draw multiplies the destination colour by (r, g, b)
+    // via fixed-function constant-colour blending (zero * src + const * dst)
+    // with depth test/writes disabled. Used for smooth Pause scrim dimming
+    // without altering the fragment shader key.
+    void SetNextDrawBlendDim(float r, float g, float b) noexcept {
+        mNextDrawBlendDim = {r, g, b, 1.0F};
+        mNextDrawOverrideMask |= kOverrideBlendDim;
+    }
     // The next submitted draw reuses this already-decoded state (produced by
     // the single-screen composer from the exact same registers and Indexed
     // flag) instead of running DecodeSm3dlPicaDrawState a second time.
@@ -971,12 +979,13 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     static constexpr uint16_t kOverrideRowAdd = 1U << 6U;
     static constexpr uint16_t kOverrideScaledComponents = 1U << 7U;
     static constexpr uint16_t kOverrideProjectionRows = 1U << 8U;
+    static constexpr uint16_t kOverrideBlendDim = 1U << 9U;
     static constexpr uint16_t kOverrideUniformMask =
         kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents |
         kOverrideProjectionRows;
     static constexpr uint16_t kOverrideStateMask =
         kOverrideViewport | kOverrideTargetClip | kOverrideFlatRows |
-        kOverrideWidescreen;
+        kOverrideWidescreen | kOverrideBlendDim;
 
     Sm3dlPicaPhysicalMemoryView mMemory;
     mutable std::mutex mQueueMutex;
@@ -1030,6 +1039,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     float mNextDrawProjScaleRow1 = 1.0F;
     std::array<std::array<uint64_t, 2>, 4> mNextDrawScaledComponents{};
     float mNextDrawComponentScale = 1.0F;
+    std::array<float, 4> mNextDrawBlendDim{1.0F, 1.0F, 1.0F, 1.0F};
     const Sm3dlPicaDecodedDrawState* mNextDrawDecodedState = nullptr;
     bool mNextDisplayTransferSilent = false;
     std::optional<uint32_t> mHoldFillGuestStart;

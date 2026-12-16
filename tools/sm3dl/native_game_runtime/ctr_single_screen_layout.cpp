@@ -46,40 +46,65 @@ constexpr CtrScreenPoint kCourseReserveItemTouchPoint{160.0F, 131.0F};
 constexpr CtrLowerScreenRect kCourseReserveCaptionRegion{105.0F, 110.0F, 215.0F, 144.0F};
 
 // --- in a level: where those regions go ----------------------------------------
-// Measured on the game (European, 2026-11-26), upper-screen pixels: the coin
-// counter occupies about x 8-62, y 5-27 (centre y 16); the timer about
-// x 318-393, y 3-27. The layout follows the grid those two set:
-//   top-left    coins (upper screen) with the level label below, left-aligned;
-//   top-centre  Star Medals, on the coin counter's centre line;
-//   top-right   timer (upper screen) with lives below, right-aligned;
-//   bottom-right the reserve item box.
-// The game left-aligns the level label and right-aligns lives on the lower
-// screen (they grow with "S8-Crown" or two-digit lives), so each keeps that
-// side. The bottom-centre, where Mario usually is, stays clear.
-constexpr float kHudMarginX = 9.0F;          // left edge of the coin icon / right edge of the timer digits
-constexpr float kHudFirstRowCenterY = 16.0F; // the coin counter's and the timer's centre line
-constexpr float kHudSecondRowCenterY = 41.0F;
+// Super Mario 3D World Switch-style compact, symmetrical HUD layout:
+//   3.75% safe-area inset (16 px horizontal / 9 px top) matching 3D World on 16:9:
+//   Row 1 (y = 18.0, ~18.0 px tall):
+//     top-left    Lives (lower screen, dynamically left-aligned to x = 16)
+//     top-right   Timer (upper screen, right-aligned to x = 384)
+//   Row 2 (y = 36.5, ~15.5 px tall, matching optical weight & baseline on both sides):
+//     top-left    Coins (upper screen, native auto-show or opt-in "Always show coins")
+//     top-right   3 Star Medals (lower screen, flush-right beneath Timer)
+//   bottom-left   Compact Reserve item ring (~32 px, aligned to x = 16) + D-pad Up badge
+// The level label ("W1-2") is hidden during normal gameplay and shown centred at
+// the top on the Pause and Game Over screens instead.
+constexpr float kHudMarginX = 16.0F;              // 3.75% safe-area inset from left / right 16:9 edges
+constexpr float kHudFirstRowCenterY = 18.0F;      // Row 1: Lives (left) and Timer (right)
+constexpr float kHudSecondRowCenterY = 36.5F;     // Row 2: Coins (left) and 3 Star Medals (right)
 // The status elements' drawn glyphs, measured inside their regions (lower
-// pixels): Star Medals x 116-206, lives x 247-315, level label x 8-87, all
+// pixels): Star Medals x 116-206, lives x 247-315 (for 2 digits; dynamically
+// anchored to min left in ctr_single_screen.cpp), level label x 8-87, all
 // y 3-38 (centre y 21.5 with the 2-pixel drop shadow).
 constexpr float kCourseStatusGlyphCenterY = 21.5F;
-constexpr float kCourseStarMedalsGlyphCenterX = 161.0F;
-constexpr float kCourseLivesGlyphRightX = 315.0F;
-constexpr float kCourseLevelLabelGlyphLeftX = 8.0F;
-// Star Medals and lives at the size that matches the coin digits.
-constexpr float kCourseStatusScale = 0.75F;
-constexpr float kCourseStarMedalsCenterX = kCtrUpperScreenWidth * 0.5F;
-// Level label: smaller, it is secondary. Set kCourseLevelLabelHidden to drop it.
-constexpr bool kCourseLevelLabelHidden = false;
-constexpr float kCourseLevelLabelScale = 0.6F;
-// Reserve item box: the ring (lower 83-237 x 54-208) in the bottom-right
-// corner, kHudMarginX from the right edge and the same distance from the bottom.
-constexpr float kCourseReserveItemScale = 0.42F;
+constexpr float kCourseStarMedalsGlyphRightX = 206.0F;
+constexpr float kCourseLivesGlyphLeftX = 220.0F;
+constexpr float kCourseLevelLabelGlyphCenterX = 48.0F;
+// Optical HUD scales (native glyph heights: Lives/Star Medals 31 px, Coins/Timer
+// 29 px): Row 1 renders at ~18.0 px (7.5% screen height); Row 2 renders at
+// ~15.5 px (6.5%) on both left and right for clean visual symmetry.
+constexpr float kCourseLivesScale = 0.58F;
+constexpr float kCourseStarMedalsScale = 0.50F;
+constexpr float kCourseCoinsScale = 0.54F;
+constexpr float kCourseTimerScale = 0.62F;
+constexpr bool kCourseLevelLabelHidden = true;
+constexpr float kPauseLevelLabelScale = 0.60F;
+// Native upper-screen CounterCoin (x 5.5-66, y 2-31, centre y 16.5) and
+// CounterTimeLimit (x 315-397.2, y 2-31, centre y 16.5).
+constexpr CtrLowerScreenRect kCourseCoinsUpperRegion{-12.0F, -24.0F, 122.0F, 50.0F};
+constexpr CtrScreenPoint kCourseCoinsAnchor{5.5F, 16.5F};
+constexpr CtrLowerScreenRect kCourseTimerUpperRegion{272.0F, -24.0F, 416.0F, 50.0F};
+constexpr CtrScreenPoint kCourseTimerAnchor{397.2F, 16.5F};
+// GuideGyro (3DS clamshell tilt prompt shown during Telescope/Cannon Scope):
+// PicDS (64x64, 56x56 at (12..68, 12..68)) and four PicArrow (8x16) around it.
+// Slides in from ty = +158 (upper y = -66) during GuideGyro_Appear.
+constexpr CtrLowerScreenRect kCourseGyroGuideUpperRegion{-10.0F, -90.0F, 92.0F, 92.0F};
+// Telescope bottom zoom prompts (GameTelescope.bclyt Guide at ty = -121,
+// upper y = 225..257): lift and scale cleanly into the bottom corners so the
+// [L] Zoom Out and Zoom In [R] icons are never clipped by the bottom edge.
+constexpr CtrLowerScreenRect kCourseScopeGuideLeftUpperRegion{-8.0F, 212.0F, 185.0F, 266.0F};
+constexpr CtrLowerScreenRect kCourseScopeGuideRightUpperRegion{215.0F, 212.0F, 408.0F, 266.0F};
+constexpr float kCourseScopeGuideScale = 0.72F;
+constexpr CtrScreenPoint kCourseScopeGuideLeftAnchor{2.0F, 241.0F};
+constexpr CtrScreenPoint kCourseScopeGuideRightAnchor{398.0F, 241.0F};
+constexpr float kCourseScopeGuideTargetY = 224.0F;
+// Reserve item box: sleek ~32 px ring (lower 83-237 x 54-208) in the bottom-left
+// corner aligned flush with Lives at x = 16, matching Super Mario 3D World.
+constexpr float kCourseReserveItemScale = 0.21F;
 constexpr float kCourseReserveRingRadius = 77.0F; // lower pixels
+constexpr float kCourseReserveItemBottomMargin = 14.0F;
 constexpr float kCourseReserveItemCenterX =
-    kCtrUpperScreenWidth - kHudMarginX - kCourseReserveRingRadius * kCourseReserveItemScale;
+    kHudMarginX + kCourseReserveRingRadius * kCourseReserveItemScale;
 constexpr float kCourseReserveItemCenterY =
-    kCtrUpperScreenHeight - kHudMarginX - kCourseReserveRingRadius * kCourseReserveItemScale;
+    kCtrUpperScreenHeight - kCourseReserveItemBottomMargin - kCourseReserveRingRadius * kCourseReserveItemScale;
 // Everything else on the in-level lower screen (the camera buttons, the strip's
 // own background) is hidden.
 constexpr bool kCourseHidesOtherElements = true;
@@ -280,38 +305,39 @@ constexpr float kOverlayScale = 1.0F;
 constexpr float kOverlayCenterX = kCtrUpperScreenWidth * 0.5F;
 constexpr float kOverlayCenterY = kCtrUpperScreenHeight * 0.5F;
 
-// --- pause: the PAUSE title and the three buttons as one group in the middle -------
+// --- pause: 3D World-style PAUSE title and separated Switch-proportioned buttons ---
 // The game draws its PAUSE title in the middle of the upper screen (measured
 // x 137-265, y 105-135) and the three buttons on the lower screen, lower
-// (16, 42)-(304, 230). The title moves up and the buttons go directly under
-// it, so the group (title, gap, buttons) is centred in the picture:
-// title y 49-79, buttons y 86-189. The in-level status elements keep their
-// in-level places; the reserve item and everything else of the screen
-// underneath is hidden.
-constexpr float kPausePanelScale = 0.55F;
+// (16, 42)-(304, 230). Scaling PAUSE down to 0.68 and the buttons to 0.46 with
+// clean inter-row spacing gives crisp typography and distinct floating pills
+// over the dimmed 3D world (title y 58-78, buttons y 89-187).
+constexpr float kPausePanelScale = 0.46F;
 constexpr CtrScreenPoint kPausePanelLowerCenter{160.0F, 136.0F};
-constexpr CtrScreenPoint kPausePanelUpperCenter{200.0F, 137.5F};
+constexpr CtrScreenPoint kPausePanelUpperCenter{200.0F, 138.0F};
+constexpr float kPauseRowExtraGap = 5.5F;
 constexpr uint8_t kPausePanelLayer = 2;
 // The panel's buttons span lower (16, 42)-(304, 230); its selection brackets sit
 // a few pixels outside them.
 constexpr CtrLowerScreenRect kPausePanelRegion{12.0F, 38.0F, 308.0F, 234.0F};
 // The title: any piece of the upper screen's 2D layer that lies inside this
-// region (upper pixels; the HUD on the top edge ends above it) moves up.
+// region (upper pixels; the HUD on the top edge ends above it) scales cleanly
+// and moves above the button stack.
 constexpr CtrLowerScreenRect kPauseTitleUpperRegion{60.0F, 90.0F, 340.0F, 176.0F};
-constexpr float kPauseTitleMoveY = -56.0F;
+constexpr float kPauseTitleScale = 0.68F;
+constexpr CtrScreenPoint kPauseTitleAnchor{200.0F, 120.0F};
+constexpr float kPauseTitleTargetY = 68.0F;
 
 // --- two-button menus under an upper-screen title: map pause, game over -------------
 // The world map's pause menu and the game-over menu are two button rows at
 // lower (16, 57)-(304, 121) and (16, 119)-(304, 183) (PauseMenuMap and
 // GameOverMenu in the game's layout data), with a title on the upper screen.
-// The map pause's title is the PAUSE title of a level's pause (y 105-135): it
-// moves up by 38 and the rows go under it, centred as a group (title y 67-97,
-// rows y 104-173).
+// On MapPause the scaled PAUSE title sits at y 72-92 and the two separated
+// buttons at y 103-167, cleanly above the bottom world-tab strip.
 constexpr float kTwoRowPanelScale = kPausePanelScale;
 constexpr CtrScreenPoint kTwoRowPanelLowerCenter{160.0F, 120.0F};
-constexpr CtrScreenPoint kTwoRowPanelUpperCenter{200.0F, 138.5F};
+constexpr CtrScreenPoint kTwoRowPanelUpperCenter{200.0F, 135.0F};
 constexpr CtrLowerScreenRect kTwoRowPanelRegion{12.0F, 53.0F, 308.0F, 187.0F};
-constexpr float kTwoRowTitleMoveY = -38.0F;
+constexpr float kTwoRowTitleTargetY = 82.0F;
 // Game over (seen with the game, 2026-11-27): the two rows are drawn over the
 // level's lower screen (the reserve item ring is still there), GAME OVER is at
 // upper y 50-95 and a sitting Mario below it at about y 120-160. The rows go
@@ -354,40 +380,51 @@ constexpr float kMapTabPointerMaximumHeight = 18.0F;
 constexpr CtrLowerScreenRect kMapTrackRegion{-12.0F, 70.0F, 332.0F, 218.0F};
 // Where a tap switches between Mario and Luigi (the button's centre).
 constexpr CtrScreenPoint kMapCharacterButtonTouchPoint{292.0F, 192.0F};
+// Unified 3D World scale family on the world map (CourseSelectFrame.bclyt):
+// all corners share the exact 16 px horizontal / 18 px Row-1 / 36.5 px Row-2
+// grid used in courses, and the Reserve Item sits in bottom-left at the same
+// ~32 px size as in gameplay so every HUD element stays spatially consistent.
+constexpr CtrLowerScreenRect kMapWorldLabelUpperRegion{-4.0F, -4.0F, 122.0F, 44.0F};
+constexpr float kMapWorldLabelScale = 0.60F;
+constexpr CtrScreenPoint kMapWorldLabelAnchor{11.0F, 18.0F};
+constexpr CtrLowerScreenRect kMapCourseMedalsUpperRegion{132.0F, -4.0F, 268.0F, 46.0F};
+constexpr float kMapCourseMedalsScale = 0.56F;
+constexpr CtrScreenPoint kMapCourseMedalsAnchor{200.2F, 22.0F};
+constexpr CtrLowerScreenRect kMapLivesUpperRegion{276.0F, -4.0F, 406.0F, 38.0F};
+constexpr float kMapLivesScale = 0.70F;
+constexpr CtrScreenPoint kMapLivesAnchor{394.0F, 18.0F};
 // The upper screen's reserve-item slot on the map: a white disc 63 pixels
-// across at upper (331, 32)-(394, 95) with its shadow down to (396, 100). It
-// becomes half size and keeps its top-right corner, under the lives counter
-// (x 340-394, y 7-32).
-constexpr CtrLowerScreenRect kMapReserveSlotUpperRegion{318.0F, 24.0F, 400.0F, 108.0F};
-constexpr float kMapReserveSlotScale = 0.5F;
-constexpr CtrScreenPoint kMapReserveSlotAnchor{394.0F, 32.0F};
-constexpr CtrScreenPoint kMapReserveSlotTarget{394.0F, 36.0F};
-// World tabs: inside the upper screen's own white strip along the bottom
-// edge (upper y 220-240, the Star Medal total in its middle at x 182-218),
-// at its left end.
-// The bar the tabs sit on (three draws 280 to 320 pixels wide) is dropped: the
-// strip is the tabs' background. A tab is 40 pixels wide.
+// across at upper (331, 32)-(394, 95) with its shadow down to (396, 100).
+// Placed in bottom-left at ~32 px (matching the in-course Reserve Item corner
+// and diameter), resting cleanly 8 px above the bottom white world-tab strip.
+constexpr CtrLowerScreenRect kMapReserveSlotUpperRegion{318.0F, 26.0F, 404.0F, 108.0F};
+constexpr float kMapReserveSlotScale = 0.51F;
+constexpr CtrScreenPoint kMapReserveSlotAnchor{331.0F, 95.0F};
+constexpr CtrScreenPoint kMapReserveSlotTarget{kHudMarginX, 212.0F};
+// Total Star Medal count moved from the bottom strip up beneath Lives at
+// top-right, matched to Lives' icon/digit scale (0.80) and dynamically
+// left-aligned to a shared right-docked stat rail in ctr_single_screen.cpp so
+// Mario sits directly above the Star Medal and × sits directly above ×.
+constexpr CtrLowerScreenRect kMapMedalTotalUpperRegion{110.0F, 206.0F, 290.0F, 248.0F};
+constexpr float kMapMedalTotalScale = 0.80F;
+constexpr CtrScreenPoint kMapMedalTotalAnchor{220.0F, 229.0F};
+constexpr CtrScreenPoint kMapMedalTotalTarget{kCtrUpperScreenWidth - kHudMarginX, 37.5F};
+// World tabs: centred cleanly in the bottom white strip once the total Star
+// Medal count moves to the top-right HUD column.
 constexpr float kMapTabBarMinimumWidth = 200.0F;
 constexpr float kMapTabsScale = 0.45F;
 constexpr float kMapTabsLowerLeftX = 0.0F;
 constexpr float kMapTabsLowerCenterY = 21.0F;
-// Moved left from 22 to 14 (the owner, 2026-11-30) and to 6 (the owner's
-// fifth console run, 2026-12-01): with the L and R hints at the ends, R stays
-// clear of the Star Medal total. The total is centred on the strip and grows
-// with its digits: with three digits (the owner's save, 304 medals) it starts
-// at x 168 of 400, and the R hint ended at 170.
-constexpr float kMapTabsLeftX = 6.0F;
+constexpr float kMapTabsLeftX = (kCtrUpperScreenWidth - kCtrLowerScreenWidth * kMapTabsScale) * 0.5F;
 constexpr float kMapTabsCenterY = 230.5F;
-// Level track: under the world label (upper x 9-87, y 5-33), with the label's
-// left edge, in the lower screen's own arrangement: each stop's label directly
-// above it, and the small Mario that marks the stop he is at in front of that
-// stop's label.
-constexpr float kMapTrackScale = kMapTabsScale;
+// Level track: compact rail flush-left beneath the world label (W3-2), staying
+// clear of the 3D course diorama in the middle of the screen.
+constexpr float kMapTrackScale = 0.36F;
 // The start marker's drawn left edge (its rectangle starts at -5).
-constexpr float kMapTrackLowerLeftX = 6.0F;
+constexpr float kMapTrackLowerLeftX = 8.0F;
 constexpr float kMapTrackLowerBottomY = 178.0F;
-constexpr float kMapTrackLeftX = 22.0F;
-constexpr float kMapTrackBottomY = 80.0F;
+constexpr float kMapTrackLeftX = kHudMarginX;
+constexpr float kMapTrackBottomY = 67.5F;
 // The selected tab's arrow with its shadow (PicArrowWn, ShaArrowWn: under
 // the tab at lower y 40-57, pointing down into the panel this layout leaves
 // out) goes just above the strip, still pointing down: at the selected
@@ -429,34 +466,40 @@ constexpr CtrSingleScreenPlacement kOverlayPlacement =
 
 constexpr std::array<CtrSingleScreenRegionRule, 5> kCourseRegions{{
     {"star_medals", kCourseStarMedalsRegion,
-     Place(kCourseStatusScale, kCourseStarMedalsGlyphCenterX, kCourseStatusGlyphCenterY, kCourseStarMedalsCenterX,
-           kHudFirstRowCenterY)},
-    {"lives", kCourseLivesRegion,
-     OnSide(Place(kCourseStatusScale, kCourseLivesGlyphRightX, kCourseStatusGlyphCenterY,
+     OnSide(Place(kCourseStarMedalsScale, kCourseStarMedalsGlyphRightX, kCourseStatusGlyphCenterY,
                   kCtrUpperScreenWidth - kHudMarginX, kHudSecondRowCenterY),
             1.0F)},
+    {"lives", kCourseLivesRegion,
+     OnSide(Place(kCourseLivesScale, kCourseLivesGlyphLeftX, kCourseStatusGlyphCenterY,
+                  kHudMarginX, kHudFirstRowCenterY),
+            -1.0F)},
     {"level_label", kCourseLevelLabelRegion,
      kCourseLevelLabelHidden
          ? Hidden()
-         : OnSide(Place(kCourseLevelLabelScale, kCourseLevelLabelGlyphLeftX, kCourseStatusGlyphCenterY,
-                        kHudMarginX, kHudSecondRowCenterY),
-                  -1.0F)},
+         : Place(kPauseLevelLabelScale, kCourseLevelLabelGlyphCenterX, kCourseStatusGlyphCenterY,
+                 kCtrUpperScreenWidth * 0.5F, kHudFirstRowCenterY)},
     {"reserve_caption", kCourseReserveCaptionRegion, Hidden()},
     {"reserve_item", kCourseReserveItemRegion,
      OnSide(Place(kCourseReserveItemScale, kCourseReserveItemTouchPoint.X, kCourseReserveItemTouchPoint.Y,
                   kCourseReserveItemCenterX, kCourseReserveItemCenterY),
-            1.0F)},
+            -1.0F)},
 }};
+
+constexpr CtrSingleScreenRegionRule kPauseLevelLabelRule{
+    "level_label", kCourseLevelLabelRegion,
+    Place(kPauseLevelLabelScale, kCourseLevelLabelGlyphCenterX, kCourseStatusGlyphCenterY,
+          kCtrUpperScreenWidth * 0.5F, kHudFirstRowCenterY)};
 
 constexpr CtrSingleScreenPlacement kPausePanelPlacement =
     Place(kPausePanelScale, kPausePanelLowerCenter.X, kPausePanelLowerCenter.Y, kPausePanelUpperCenter.X,
           kPausePanelUpperCenter.Y);
 
 // The status elements first: they are drawn after the panel's backdrop too.
+// Level label is hidden during gameplay, so Pause displays it centred at the top.
 constexpr std::array<CtrSingleScreenRegionRule, 4> kPauseRegions{{
     kCourseRegions[0],
     kCourseRegions[1],
-    kCourseRegions[2],
+    kPauseLevelLabelRule,
     {"pause_panel", kPausePanelRegion, kPausePanelPlacement, kPausePanelLayer},
 }};
 
@@ -472,7 +515,8 @@ constexpr std::array<CtrSingleScreenRegionRule, 7> kMapRegions{{
     {"map_tab_pointer", kMapTabPointerRegion,
      Place(kMapTabsScale, kMapTabsLowerLeftX, kMapTabArrowLowerBottomY, kMapTabsLeftX, kMapTabArrowBottomY)},
     {"map_track", kMapTrackRegion,
-     Place(kMapTrackScale, kMapTrackLowerLeftX, kMapTrackLowerBottomY, kMapTrackLeftX, kMapTrackBottomY)},
+     OnSide(Place(kMapTrackScale, kMapTrackLowerLeftX, kMapTrackLowerBottomY, kMapTrackLeftX, kMapTrackBottomY),
+            -1.0F)},
 }};
 
 constexpr CtrSingleScreenPlacement kTwoRowPanelPlacement =
@@ -552,7 +596,7 @@ constexpr std::array<CtrSingleScreenRegionRule, 5> kPhotoAlbumRegions{{
 constexpr std::array<CtrSingleScreenRegionRule, 4> kTitleMenuRegions{{
     kCourseRegions[0],
     kCourseRegions[1],
-    kCourseRegions[2],
+    kPauseLevelLabelRule,
     {"menu_panel", kTwoRowPanelRegion,
      Place(kGameOverPanelScale, kTwoRowPanelLowerCenter.X, kTwoRowPanelLowerCenter.Y, kGameOverPanelUpperCenter.X,
            kGameOverPanelUpperCenter.Y),
@@ -901,17 +945,14 @@ std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene
                                                      uint8_t unlockedWorldTabMask) {
     std::vector<CtrButtonHint> hints;
     const float wide = std::max(wideFactor, 1.0F);
-    // The 400-pixel layout is centred on a widened picture; pieces on the
-    // right side keep their distance from the right edge.
     const float centred = (wide - 1.0F) * kCtrUpperScreenWidth * 0.5F;
     constexpr float kIconHeight = 9.0F;
     constexpr float kGap = 1.5F;
     if (scene == CtrSingleScreenScene::Map) {
-        // A tab is 40 lower pixels, placed at kMapTabsScale from kMapTabsLeftX.
-        // The L/R pills are a little smaller, so R stays clear of the Star
-        // Medal total (seen at 16:9 in the emulator, 2026-11-30).
-        constexpr float kShoulderHeight = kIconHeight;
-        constexpr float kShoulderGap = 1.0F;
+        // World tabs are centred in the bottom white strip; L/R pills flank
+        // them cleanly. The level track is left-anchored (OnSide -1.0).
+        constexpr float kShoulderHeight = 8.5F;
+        constexpr float kShoulderGap = 2.0F;
         const float tabsLeft = kMapTabsLeftX;
         const float tabsRight = kMapTabsLeftX + kMapTabsScale * 320.0F;
         const float halfWidth = kShoulderHeight * 0.6F;
@@ -923,9 +964,6 @@ std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene
                 ? static_cast<uint8_t>(unlockedWorldTabMask & ~((1U << (selectedWorldTab + 1)) - 1U))
                 : 0U;
         if (lowerUnlocked != 0U) {
-            // Left of the tabs, and on the picture: in 16:9 (the console) the
-            // widened picture has the room; at 5:3 the hint lies over the
-            // empty start of the tab bar.
             const float x = std::max(centred + tabsLeft - kShoulderGap - halfWidth, halfWidth + 1.5F);
             hints.push_back({CtrButtonHintKind::L, {x, kMapTabsCenterY}, kShoulderHeight});
         }
@@ -934,20 +972,22 @@ std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene
                              {centred + tabsRight + kShoulderGap + halfWidth, kMapTabsCenterY}, kShoulderHeight});
         }
         if (characterButton) {
-            // The button (lower (266, 169)-(318, 215)) moves with the track.
+            // The button (lower (266, 169)-(318, 215)) moves with the left-anchored track.
             const float right = kMapTrackLeftX + kMapTrackScale * (318.0F - kMapTrackLowerLeftX);
             const float middleY = kMapTrackBottomY + kMapTrackScale * (192.0F - kMapTrackLowerBottomY);
             hints.push_back({CtrButtonHintKind::Minus,
-                             {centred + right + kGap + kIconHeight * 0.5F, middleY}, kIconHeight});
+                             {right + kGap + kIconHeight * 0.5F, middleY}, kIconHeight});
         }
     } else if (scene == CtrSingleScreenScene::Course) {
-        // Up and left of the ring, outside it; the ring keeps its distance
-        // from the right edge.
+        // Bottom-right rim of the compact bottom-left item ring, matching
+        // Super Mario 3D World's button badge. The ring stays anchored to the
+        // left edge in widescreen (x offset = 0).
+        constexpr float kBadgeHeight = 7.5F;
         const float radius = kCourseReserveRingRadius * kCourseReserveItemScale;
-        const float offset = radius * 0.78F + kIconHeight * 0.5F;
+        const float offset = radius * 0.74F;
         hints.push_back({CtrButtonHintKind::DpadUp,
-                         {2.0F * centred + kCourseReserveItemCenterX - offset, kCourseReserveItemCenterY - offset},
-                         kIconHeight});
+                         {kCourseReserveItemCenterX + offset, kCourseReserveItemCenterY + offset},
+                         kBadgeHeight});
     }
     return hints;
 }
@@ -1013,7 +1053,19 @@ CtrSingleScreenPlacement PlaceCtrLowerScreenElement(CtrSingleScreenScene scene,
             return placement;
         }
     }
-    if (const auto* rule = FindCtrSingleScreenRegionRule(scene, element)) return rule->Placement;
+    if (const auto* rule = FindCtrSingleScreenRegionRule(scene, element)) {
+        auto placement = rule->Placement;
+        if (scene == CtrSingleScreenScene::Pause && rule->Name == "pause_panel") {
+            const float cy = element.Bounds.CenterY();
+            if (cy < 105.0F) placement.TargetY -= kPauseRowExtraGap;
+            else if (cy > 167.0F) placement.TargetY += kPauseRowExtraGap;
+        } else if (scene == CtrSingleScreenScene::MapPause && rule->Name == "pause_panel") {
+            const float cy = element.Bounds.CenterY();
+            if (cy < 120.0F) placement.TargetY -= kPauseRowExtraGap * 0.5F;
+            else placement.TargetY += kPauseRowExtraGap * 0.5F;
+        }
+        return placement;
+    }
     if (IsCtrLowerScreenBackdrop(element)) return Hidden();
     return CtrSingleScreenLayoutFor(scene).Default;
 }
@@ -1077,6 +1129,15 @@ bool CtrSingleScreenSceneHidesUnderCutsceneBars(CtrSingleScreenScene scene) noex
     return scene == CtrSingleScreenScene::Map;
 }
 
+bool IsCtrUpperScreenScopeOverlay(const CtrLowerScreenRect& upperBounds,
+                                  uint16_t textureWidth, uint16_t textureHeight) noexcept {
+    // GameTelescope (PicFilterL/PicFilterR: 312x307) and GameCannonScope
+    // (PicFilter: 460x460) both stretch 64x64 MyCannon.bclim across the full
+    // screen height and at least half its width.
+    return upperBounds.Valid() && textureWidth == 64U && textureHeight == 64U &&
+           upperBounds.Width() >= 180.0F && upperBounds.Height() >= 220.0F;
+}
+
 bool CtrSingleScreenSceneMovesUpperElements(CtrSingleScreenScene scene) noexcept {
     return scene == CtrSingleScreenScene::Pause || scene == CtrSingleScreenScene::Map ||
            scene == CtrSingleScreenScene::MapPause || scene == CtrSingleScreenScene::FileSelect ||
@@ -1086,8 +1147,14 @@ bool CtrSingleScreenSceneMovesUpperElements(CtrSingleScreenScene scene) noexcept
 bool CtrSingleScreenUpperRuleMayApply(CtrSingleScreenScene scene, uint16_t textureWidth,
                                       uint16_t textureHeight) noexcept {
     if (scene != CtrSingleScreenScene::Course) return CtrSingleScreenSceneMovesUpperElements(scene);
+    // 3D hints (64x32, 32x32, 8x8), PictureFont20 HUD counters (32x256 /
+    // 256x32), coin sparkle (16x16 / 32x32 / 64x64), Telescope/Cannon scope
+    // mask (64x64), and GuideGyro (64x64 + 8x16).
     return (textureWidth == 64U && textureHeight == 32U) || (textureWidth == 32U && textureHeight == 32U) ||
-           (textureWidth == 8U && textureHeight == 8U);
+           (textureWidth == 8U && textureHeight == 8U) || (textureWidth == 32U && textureHeight == 256U) ||
+           (textureWidth == 256U && textureHeight == 32U) || (textureWidth == 64U && textureHeight == 64U) ||
+           (textureWidth == 8U && textureHeight == 16U) || (textureWidth == 16U && textureHeight == 8U) ||
+           (textureWidth == 16U && textureHeight == 16U);
 }
 
 bool CtrSingleScreenIsLayoutProjectionRow(uint32_t firstRow) noexcept {
@@ -1097,31 +1164,120 @@ bool CtrSingleScreenIsLayoutProjectionRow(uint32_t firstRow) noexcept {
 CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    const CtrLowerScreenRect& upperBounds,
                                                    uint16_t textureWidth, uint16_t textureHeight,
-                                                   bool coveredByWindow) noexcept {
+                                                   bool coveredByWindow, bool scopeActive) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
     const bool textureKnown = textureWidth != 0U && textureHeight != 0U;
     const bool wideIconTexture = textureWidth == 64U && textureHeight == 32U;
     const bool hintTexture = wideIconTexture || (textureWidth == 32U && textureHeight == 32U) ||
                              (textureWidth == 8U && textureHeight == 8U);
+    const bool hudFontTexture = (textureWidth == 32U && textureHeight == 256U) ||
+                                (textureWidth == 256U && textureHeight == 32U);
+    const bool coinEffectTexture = hudFontTexture || (textureWidth == 32U && textureHeight == 32U) ||
+                                   (textureWidth == 16U && textureHeight == 16U);
+    const bool gyroArrowTexture = (textureWidth == 8U && textureHeight == 16U) ||
+                                  (textureWidth == 16U && textureHeight == 8U);
+    const bool gyroIconTexture = textureWidth == 64U && textureHeight == 64U &&
+                                 upperBounds.Width() >= 48.0F && upperBounds.Width() <= 72.0F &&
+                                 upperBounds.Height() >= 48.0F && upperBounds.Height() <= 72.0F;
     if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
         ((kCourse3dHintRightRegion.Contains(upperBounds, 0.0F) && (!textureKnown || wideIconTexture)) ||
          (kCourse3dHintLeftRegion.Contains(upperBounds, 0.0F) && (!textureKnown || hintTexture)))) {
         placement.Hidden = true;
+    } else if (scene == CtrSingleScreenScene::Course &&
+               kCourseGyroGuideUpperRegion.Contains(upperBounds, 0.0F) &&
+               (gyroArrowTexture || gyroIconTexture)) {
+        // Hide the 3DS clamshell tilt guide (GuideGyro) during Telescope / Cannon Scope,
+        // including its slide-in animation before the scope mask finishes appearing.
+        placement.Hidden = true;
+    } else if (scene == CtrSingleScreenScene::Course && scopeActive &&
+               !IsCtrUpperScreenScopeOverlay(upperBounds, textureWidth, textureHeight) &&
+               kCourseScopeGuideLeftUpperRegion.Contains(upperBounds, 0.0F)) {
+        placement.Moves = true;
+        placement.Scale = kCourseScopeGuideScale;
+        placement.AnchorX = kCourseScopeGuideLeftAnchor.X;
+        placement.AnchorY = kCourseScopeGuideLeftAnchor.Y;
+        placement.TargetX = kHudMarginX;
+        placement.TargetY = kCourseScopeGuideTargetY;
+        placement.WideSide = -1.0F;
+    } else if (scene == CtrSingleScreenScene::Course && scopeActive &&
+               !IsCtrUpperScreenScopeOverlay(upperBounds, textureWidth, textureHeight) &&
+               kCourseScopeGuideRightUpperRegion.Contains(upperBounds, 0.0F)) {
+        placement.Moves = true;
+        placement.Scale = kCourseScopeGuideScale;
+        placement.AnchorX = kCourseScopeGuideRightAnchor.X;
+        placement.AnchorY = kCourseScopeGuideRightAnchor.Y;
+        placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
+        placement.TargetY = kCourseScopeGuideTargetY;
+        placement.WideSide = 1.0F;
+    } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
+               !scopeActive && kCourseCoinsUpperRegion.Contains(upperBounds, 0.0F) &&
+               (!textureKnown || coinEffectTexture)) {
+        placement.Moves = true;
+        placement.Scale = kCourseCoinsScale;
+        placement.AnchorX = kCourseCoinsAnchor.X;
+        placement.AnchorY = kCourseCoinsAnchor.Y;
+        placement.TargetX = kHudMarginX;
+        placement.TargetY = kHudSecondRowCenterY;
+        placement.WideSide = -1.0F;
+    } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
+               !scopeActive && kCourseTimerUpperRegion.Contains(upperBounds, 0.0F) &&
+               (!textureKnown || hudFontTexture)) {
+        placement.Moves = true;
+        placement.Scale = kCourseTimerScale;
+        placement.AnchorX = kCourseTimerAnchor.X;
+        placement.AnchorY = kCourseTimerAnchor.Y;
+        placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
+        placement.TargetY = kHudFirstRowCenterY;
+        placement.WideSide = 1.0F;
     } else if (scene == CtrSingleScreenScene::Pause && kPauseTitleUpperRegion.Contains(upperBounds, 0.0F)) {
         if (coveredByWindow) {
             placement.Hidden = true;
         } else {
             placement.Moves = true;
-            placement.TargetY = kPauseTitleMoveY;
+            placement.Scale = kPauseTitleScale;
+            placement.AnchorX = kPauseTitleAnchor.X;
+            placement.AnchorY = kPauseTitleAnchor.Y;
+            placement.TargetX = kPauseTitleAnchor.X;
+            placement.TargetY = kPauseTitleTargetY;
         }
     } else if (scene == CtrSingleScreenScene::MapPause && kPauseTitleUpperRegion.Contains(upperBounds, 0.0F)) {
         if (coveredByWindow) {
             placement.Hidden = true;
         } else {
             placement.Moves = true;
-            placement.TargetY = kTwoRowTitleMoveY;
+            placement.Scale = kPauseTitleScale;
+            placement.AnchorX = kPauseTitleAnchor.X;
+            placement.AnchorY = kPauseTitleAnchor.Y;
+            placement.TargetX = kPauseTitleAnchor.X;
+            placement.TargetY = kTwoRowTitleTargetY;
         }
+    } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
+               kMapWorldLabelUpperRegion.Contains(upperBounds, 0.0F)) {
+        placement.Moves = true;
+        placement.Scale = kMapWorldLabelScale;
+        placement.AnchorX = kMapWorldLabelAnchor.X;
+        placement.AnchorY = kMapWorldLabelAnchor.Y;
+        placement.TargetX = kHudMarginX;
+        placement.TargetY = kHudFirstRowCenterY;
+        placement.WideSide = -1.0F;
+    } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
+               kMapCourseMedalsUpperRegion.Contains(upperBounds, 0.0F)) {
+        placement.Moves = true;
+        placement.Scale = kMapCourseMedalsScale;
+        placement.AnchorX = kMapCourseMedalsAnchor.X;
+        placement.AnchorY = kMapCourseMedalsAnchor.Y;
+        placement.TargetX = kCtrUpperScreenWidth * 0.5F;
+        placement.TargetY = kHudFirstRowCenterY;
+    } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
+               kMapLivesUpperRegion.Contains(upperBounds, 0.0F)) {
+        placement.Moves = true;
+        placement.Scale = kMapLivesScale;
+        placement.AnchorX = kMapLivesAnchor.X;
+        placement.AnchorY = kMapLivesAnchor.Y;
+        placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
+        placement.TargetY = kHudFirstRowCenterY;
+        placement.WideSide = 1.0F;
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapReserveSlotUpperRegion.Contains(upperBounds, 0.0F)) {
         placement.Moves = true;
@@ -1130,6 +1286,16 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         placement.AnchorY = kMapReserveSlotAnchor.Y;
         placement.TargetX = kMapReserveSlotTarget.X;
         placement.TargetY = kMapReserveSlotTarget.Y;
+        placement.WideSide = -1.0F;
+    } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
+               kMapMedalTotalUpperRegion.Contains(upperBounds, 0.0F)) {
+        placement.Moves = true;
+        placement.Scale = kMapMedalTotalScale;
+        placement.AnchorX = kMapMedalTotalAnchor.X;
+        placement.AnchorY = kMapMedalTotalAnchor.Y;
+        placement.TargetX = kMapMedalTotalTarget.X;
+        placement.TargetY = kMapMedalTotalTarget.Y;
+        placement.WideSide = 1.0F;
     } else if ((scene == CtrSingleScreenScene::FileSelect || scene == CtrSingleScreenScene::FileInfo) &&
                (kFileLogoUpperRegion.Contains(upperBounds, 0.0F) ||
                 (upperBounds.Width() >= kFileLogoShadowMinimumWidth &&
@@ -1158,6 +1324,8 @@ CtrSingleScreenViewport CtrUpperScreenViewportFor(const CtrUpperScreenPlacement&
     const float scale = placement.Scale;
     const float factor = wideFactor > 1.0F ? wideFactor : 1.0F;
     const float halfUpper = kCtrUpperScreenWidth * 0.5F;
+    const float effectiveTargetX =
+        placement.TargetX + placement.WideSide * (factor - 1.0F) * halfUpper;
     CtrSingleScreenViewport viewport;
     viewport.Scale = scale;
     viewport.HalfWidth = kCtrTargetHalfWidth * scale;
@@ -1165,7 +1333,7 @@ CtrSingleScreenViewport CtrUpperScreenViewportFor(const CtrUpperScreenPlacement&
     viewport.CornerX = static_cast<int16_t>(std::lround(
         kCtrUpperScreenHeight - placement.TargetY - scale * (kCtrUpperScreenHeight - placement.AnchorY)));
     viewport.CornerY = static_cast<int16_t>(std::lround(
-        (halfUpper - placement.TargetX - scale * (halfUpper - placement.AnchorX)) / factor +
+        (halfUpper - effectiveTargetX - scale * (halfUpper - placement.AnchorX)) / factor +
         halfUpper * (1.0F - scale)));
     return viewport;
 }

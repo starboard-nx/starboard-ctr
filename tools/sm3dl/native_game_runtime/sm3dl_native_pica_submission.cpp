@@ -2035,6 +2035,22 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         if ((overrideMask & kOverrideFlatRows) != 0U) {
             submission.State.FlatRows = mNextDrawFlatRows;
         }
+        if ((overrideMask & kOverrideBlendDim) != 0U) {
+            auto& om = submission.State.OutputMerger;
+            om.FragmentOperationMode = 0U;
+            om.ColorWriteMask = 0xFU;
+            om.Depth.TestEnabled = false;
+            om.Depth.WriteEnabled = false;
+            om.Stencil.Enabled = false;
+            om.Blend.Enabled = true;
+            om.Blend.ColorEquation = Sm3dlPicaBlendEquation::Add;
+            om.Blend.AlphaEquation = Sm3dlPicaBlendEquation::Add;
+            om.Blend.SourceColor = Sm3dlPicaBlendFactor::Zero;
+            om.Blend.DestinationColor = Sm3dlPicaBlendFactor::ConstantColor;
+            om.Blend.SourceAlpha = Sm3dlPicaBlendFactor::Zero;
+            om.Blend.DestinationAlpha = Sm3dlPicaBlendFactor::One;
+            om.Blend.ConstantColor = mNextDrawBlendDim;
+        }
     }
     if (mRuntimeProfilingEnabled) {
         mRuntimeProfile.DecodeNanoseconds +=

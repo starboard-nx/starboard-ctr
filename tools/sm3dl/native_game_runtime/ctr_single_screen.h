@@ -209,6 +209,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool CharacterButtonShown() const noexcept { return mCharacterButtonShown.load(std::memory_order_relaxed); }
     // The last frame had a cutscene's black bars (the map's pieces are hidden).
     [[nodiscard]] bool CutsceneBarsShown() const noexcept { return mLastCutsceneBars.load(std::memory_order_relaxed); }
+    // The last frame had a fullscreen telescope or cannon scope overlay (Course HUD and hints are hidden).
+    [[nodiscard]] bool ScopeOverlayShown() const noexcept { return mLastScopeOverlay.load(std::memory_order_relaxed); }
     // The lower screen's fade layer covered more than half of it in the last
     // frame (its pieces are faded out; the button hints wait too).
     [[nodiscard]] bool LowerScreenFadedOut() const noexcept { return mLastLowerFadedOut.load(std::memory_order_relaxed); }
@@ -290,6 +292,10 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     }
     // The scene has a rule that can apply to a draw with this first texture.
     [[nodiscard]] bool UpperRuleMayApply(const std::array<uint32_t, 0x300>& registers) const noexcept {
+        if (mUpperScene == CtrSingleScreenScene::Course &&
+            (mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed))) {
+            return true;
+        }
         constexpr uint16_t kTexture0DimensionsRegister = 0x082U;
         const uint32_t dimensions = registers[kTexture0DimensionsRegister];
         return CtrSingleScreenUpperRuleMayApply(mUpperScene, static_cast<uint16_t>((dimensions >> 16U) & 0x7FFU),
@@ -299,6 +305,33 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mDropUpperDraw = false;
     // This frame's upper pass drew the cutscene frame's top bar.
     bool mCutsceneBarsThisFrame = false;
+    // This frame's upper pass drew a fullscreen telescope / cannon scope mask.
+    bool mScopeOverlayThisFrame = false;
+    // Live left-edge anchor (lower pixels) for right-aligned Lives glyphs so
+    // 1/2/3/4-digit lives stay flush-left in the top-left HUD stack.
+    float mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
+    float mCourseLivesAnchorX = 220.0F;
+    // Live horizontal edge anchors (upper pixels) for World Map HUD counters so
+    // W1-1 aligns flush-left with the course track, and Lives + Total Star
+    // Medals share one right-docked left rail (Mario directly above ★, × above ×).
+    float mMapWorldLabelMinLeftThisFrame = kCtrUpperScreenWidth;
+    float mMapWorldLabelAnchorX = 11.0F;
+    float mMapLivesMinLeftThisFrame = kCtrUpperScreenWidth;
+    float mMapLivesMaxRightThisFrame = 0.0F;
+    float mMapLivesMinLeft = 340.0F;
+    float mMapLivesMaxRight = 394.6F;
+    float mMapMedalTotalMinLeftThisFrame = kCtrUpperScreenWidth;
+    float mMapMedalTotalMaxRightThisFrame = 0.0F;
+    float mMapMedalTotalMinLeft = 179.8F;
+    float mMapMedalTotalMaxRight = 222.2F;
+    // Cached Pause / MapPause Layer-2 backdrop (PicBG) replayed in the upper
+    // pass right before the first upper 2D layout draw so the dark scrim dims
+    // only the frozen 3D world while keeping 2D HUD, PAUSE, and buttons bright.
+    std::optional<Sm3dlPicaDrawPacket> mCachedPauseScrimPacket;
+    Sm3dlPicaDecodedDrawState mCachedPauseScrimState{};
+    float mLastPauseScrimAlpha = 0.0F;
+    bool mPauseScrimSubmittedThisFrame = false;
+    void EmitPauseScrimBeforeUpper2d(const Sm3dlPicaDecodedDrawState& upperState);
     // The upper screen's closing or opening circle (a death, a level's start,
     // the Mario/Luigi switch): one 2D draw of 24 vertices with square bounds
     // far larger than the screen, black with a round hole in its middle. The
@@ -743,6 +776,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::atomic<int> mMapTabPreview{-1};
     std::atomic<bool> mCharacterButtonShown{false};
     std::atomic<bool> mLastCutsceneBars{false};
+    std::atomic<bool> mLastScopeOverlay{false};
     std::atomic<bool> mLastLowerFadedOut{false};
     std::atomic<float> mHintStrength{1.0F};
     std::atomic<bool> mLastPiecesPlaced{false};

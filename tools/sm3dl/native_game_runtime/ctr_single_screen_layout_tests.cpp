@@ -359,8 +359,8 @@ void TestFadeCapture() {
 // size over the picture).
 void TestReserveItemPlacement() {
     const auto* course = CtrSingleScreenReserveItemPlacement(CtrSingleScreenScene::Course);
-    Require(course != nullptr && !course->Hidden && course->Scale < 0.6F && course->WideSide > 0.0F,
-            "the level has no small item-box placement on the right");
+    Require(course != nullptr && !course->Hidden && course->Scale < 0.35F && course->WideSide < 0.0F,
+            "the level has no compact item-box placement on the bottom-left");
     const auto* ring = FindCtrSingleScreenRegionRule(CtrSingleScreenScene::Course, Element(83.2F, 54.2F, 236.8F, 207.8F));
     Require(ring != nullptr && ring->Name == "reserve_item" && &ring->Placement == course,
             "the item model and the ring are not placed alike");
@@ -426,31 +426,96 @@ void TestCourseLayout() {
     Require(PlaceCtrLowerScreenElement(scene, Element(60.0F, 6.0F, 160.0F, 38.0F)).Hidden,
             "an element across two regions is not hidden");
 
-    // Layout grid set by the upper screen's coin counter (x 8-62, centre y 16)
-    // and timer (x 318-393): Star Medals centred on that line, the level label
-    // under the coins (left-aligned), lives under the timer (right-aligned),
-    // the reserve box in the bottom-right corner, the bottom-centre clear.
+    // 3D World-style compact HUD layout:
+    //   top-left    vertical stack flush left: Lives -> Coins -> 3 Star Medals
+    //   top-right   Timer only (compact)
+    //   bottom-left compact reserve item ring
+    // Level label ("W1-2") is hidden during gameplay and shown on Pause instead.
+    Require(PlaceCtrLowerScreenElement(scene, kLevelLabel).Hidden,
+            "the level label must be hidden during course gameplay");
     const auto medals = UpperRect(scene, kStarMedals);
     const auto lives = UpperRect(scene, kLives);
-    const auto label = UpperRect(scene, kLevelLabel);
-    Require(Near(medals.CenterX(), 200.0F, 1.0F), "Star Medals are not centred");
-    Require(medals.Top >= 0.0F && medals.Bottom <= 32.0F, "Star Medals are not on the coin counter's line");
-    Require(medals.Left >= 70.0F && medals.Right <= 310.0F, "Star Medals touch the coin counter or the timer");
-    Require(Near(lives.Right, 391.0F, 1.0F), "lives are not right-aligned with the timer");
-    Require(Near(label.Left, 9.0F + 0.6F * (kLevelLabel.Bounds.Left - 8.0F), 1.0F),
-            "the level label is not left-aligned with the coin counter");
-    Require(lives.Top >= 27.0F && label.Top >= 27.0F && lives.Bottom <= 60.0F && label.Bottom <= 60.0F,
-            "lives and the level label are not on the second row");
-    Require(Near(lives.CenterY(), label.CenterY(), 1.0F), "lives and the level label are not on one line");
-    Require(medals.Width() < kStarMedals.Bounds.Width() && lives.Width() < kLives.Bounds.Width() &&
-                label.Width() < kLevelLabel.Bounds.Width(),
+    const auto coinsPlacement = PlaceCtrUpperScreenElement(scene, kUpperCoins, 32U, 256U);
+    const auto timerPlacement = PlaceCtrUpperScreenElement(scene, kUpperTimer, 32U, 256U);
+    Require(coinsPlacement.Moves && coinsPlacement.Scale < 0.8F && coinsPlacement.WideSide < 0.0F,
+            "Coins counter does not move/scale to the left edge");
+    Require(timerPlacement.Moves && timerPlacement.Scale < 0.85F && timerPlacement.WideSide > 0.0F,
+            "Timer counter does not move/scale to the right edge");
+    const auto coins = MovedUpperRect(scene, kUpperCoins);
+    const auto timer = MovedUpperRect(scene, kUpperTimer);
+    Require(lives.Top >= 0.0F && lives.Bottom <= 32.0F && lives.Left >= 12.0F && lives.Right <= 86.0F,
+            "lives are not on Row 1 top-left");
+    Require(coins.Top >= lives.Bottom - 2.0F && coins.Bottom <= 48.0F && Near(coins.Left, 16.0F, 2.5F),
+            "Coins are not on Row 2 below lives");
+    Require(timer.Top >= 0.0F && timer.Bottom <= 32.0F && Near(timer.Right, 384.0F, 2.5F),
+            "Timer is not compact at top-right");
+    Require(medals.Top >= timer.Bottom - 1.0F && medals.Bottom <= 50.0F && Near(medals.Right, 384.0F, 2.5F),
+            "Star Medals are not on Row 2 flush-right beneath Timer");
+    Require(Near(medals.Height(), coins.Height(), 2.0F),
+            "Star Medals and Coins should share a symmetrical Row 2 optical height");
+    Require(medals.Width() < kStarMedals.Bounds.Width() && lives.Width() < kLives.Bounds.Width(),
             "the status elements were not made smaller");
+    // Widescreen (16:9) edge anchoring: Coins hugs true left safe margin (x=16), Timer hugs true right safe margin (400*f - 16).
+    {
+        const float f = 16.0F / 15.0F;
+        const auto wideCoinsVp = CtrUpperScreenViewportFor(coinsPlacement, f);
+        const float coinNdcY = 1.0F - kUpperCoins.Left / 200.0F;
+        const float coinTargetY = f * static_cast<float>(wideCoinsVp.CornerY) +
+                                  coinsPlacement.Scale * 200.0F * coinNdcY + f * coinsPlacement.Scale * 200.0F;
+        const float coinPresentedX = 400.0F * f - coinTargetY;
+        Require(Near(coinPresentedX, 16.0F, 1.5F),
+                "Coins does not stay anchored to the left edge in 16:9 widescreen");
+        const auto wideTimerVp = CtrUpperScreenViewportFor(timerPlacement, f);
+        const float timerNdcY = 1.0F - kUpperTimer.Right / 200.0F;
+        const float timerTargetY = f * static_cast<float>(wideTimerVp.CornerY) +
+                                   timerPlacement.Scale * 200.0F * timerNdcY + f * timerPlacement.Scale * 200.0F;
+        const float timerPresentedRight = 400.0F * f - timerTargetY;
+        Require(Near(400.0F * f - timerPresentedRight, 16.0F, 1.5F),
+                "Timer does not stay anchored to the right edge in 16:9 widescreen");
+    }
     const auto reserve = UpperRect(scene, kReserveRing);
-    Require(reserve.Height() <= 80.0F && reserve.Right <= 400.0F && reserve.Bottom <= 240.0F,
-            "the reserve item box is not small and on screen");
-    Require(Near(400.0F - reserve.Right, 240.0F - reserve.Bottom, 2.5F) && 400.0F - reserve.Right <= 16.0F,
-            "the reserve item box is not in the bottom-right corner with equal margins");
-    Require(reserve.Left >= 300.0F, "the reserve item box reaches the bottom-centre");
+    Require(reserve.Height() <= 38.0F && reserve.Left >= 12.0F && reserve.Right <= 58.0F &&
+                reserve.Bottom <= 232.0F && reserve.Top >= 186.0F,
+            "the reserve item box is not sleek and compact in the bottom-left corner");
+
+    // Telescope / Cannon Scope overlay detection and GuideGyro suppression.
+    const CtrLowerScreenRect telescopeMask{-6.0F, -33.0F, 306.0F, 274.0F};
+    Require(IsCtrUpperScreenScopeOverlay(telescopeMask, 64U, 64U),
+            "Telescope PicFilterL/R 64x64 mask was not detected");
+    Require(!IsCtrUpperScreenScopeOverlay(CtrLowerScreenRect{12.0F, 12.0F, 68.0F, 68.0F}, 64U, 64U),
+            "small 64x64 icon must not trigger fullscreen scope detection");
+    Require(PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{12.0F, 12.0F, 68.0F, 68.0F}, 64U, 64U, false, true)
+                .Hidden,
+            "GuideGyro 3DS icon was not hidden while scope is active");
+    Require(PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{12.0F, -66.0F, 68.0F, -10.0F}, 64U, 64U, false, false)
+                .Hidden,
+            "GuideGyro 3DS icon was not hidden during slide-in animation");
+    Require(PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{32.0F, 0.0F, 48.0F, 16.0F}, 8U, 16U, false, true)
+                .Hidden,
+            "GuideGyro arrow was not hidden while scope is active");
+    Require(!PlaceCtrUpperScreenElement(scene, kUpperCoins, 32U, 256U, false, true).Moves,
+            "Coins rule should not trigger while scope overlay is active");
+    // Telescope [L] Zoom Out and Zoom In [R] bottom prompts lift cleanly clear of the bottom edge.
+    {
+        const auto leftGuide =
+            PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{2.0F, 225.0F, 34.0F, 257.0F}, 32U, 32U, false, true);
+        const auto rightGuide =
+            PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{366.0F, 225.0F, 398.0F, 257.0F}, 32U, 32U, false, true);
+        Require(leftGuide.Moves && leftGuide.WideSide < 0.0F && rightGuide.Moves && rightGuide.WideSide > 0.0F,
+                "Telescope L/R zoom prompts were not lifted and edge-anchored");
+        const auto lRect = CtrUpperToMovedUpper(CtrUpperScreenViewportFor(leftGuide), {2.0F, 257.0F});
+        const auto rRect = CtrUpperToMovedUpper(CtrUpperScreenViewportFor(rightGuide), {398.0F, 257.0F});
+        Require(lRect.Y <= 238.0F && rRect.Y <= 238.0F,
+                "Telescope L/R zoom prompts are still clipped at the bottom edge");
+    }
+    // CounterTimeLimit_Appear scales to 1.3x (~x 286..405, y -2..42): must stay compact in top-right,
+    // while ResultWait centres Timer around x 151..235, y 90..119 and must NOT move.
+    Require(PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{286.0F, -2.0F, 405.0F, 42.0F}, 32U, 256U, false, false)
+                .Moves,
+            "Timer 1.3x Appear pulse was missed by kCourseTimerUpperRegion");
+    Require(!PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{151.0F, 90.0F, 235.0F, 119.0F}, 32U, 256U, false, false)
+                 .Moves,
+            "Centred ResultWait Timer should not be relocated");
 
     // The reserve item's touch point belongs to the reserve item.
     const auto touch = CtrCourseReserveItemTouchPoint();
@@ -484,13 +549,23 @@ void TestPauseLayout() {
         const auto course = UpperRect(CtrSingleScreenScene::Course, kStarMedals);
         const auto pause = UpperRect(scene, Layered(kStarMedals, layer));
         Require(Near(course.Left, pause.Left) && Near(course.Top, pause.Top), "Star Medals move when pausing");
+        const auto pauseLabel = UpperRect(scene, Layered(kLevelLabel, layer));
+        Require(Near(pauseLabel.CenterX(), 200.0F, 4.0F) && pauseLabel.Bottom <= 32.0F,
+                "level label is not centred at the top of the pause screen");
     }
-    // The upper screen's PAUSE title moves up; the HUD on the top edge stays.
+    // The upper screen's PAUSE title scales cleanly (0.68) and moves above the
+    // separated button stack; Coins and Timer keep their compact Course positions.
     Require(CtrSingleScreenSceneMovesUpperElements(scene), "the pause scene does not look at upper pieces");
     const auto titlePlacement = PlaceCtrUpperScreenElement(scene, kUpperPauseTitle);
-    Require(titlePlacement.Moves && titlePlacement.Scale == 1.0F, "the PAUSE title does not move at its own size");
-    Require(!PlaceCtrUpperScreenElement(scene, kUpperCoins).Moves && !PlaceCtrUpperScreenElement(scene, kUpperTimer).Moves,
-            "the HUD moves with the PAUSE title");
+    Require(titlePlacement.Moves && Near(titlePlacement.Scale, 0.68F, 0.01F),
+            "the PAUSE title did not scale down cleanly");
+    const auto pauseCoins = PlaceCtrUpperScreenElement(scene, kUpperCoins);
+    const auto pauseTimer = PlaceCtrUpperScreenElement(scene, kUpperTimer);
+    const auto courseCoins = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperCoins);
+    const auto courseTimer = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperTimer);
+    Require(pauseCoins.Moves && Near(pauseCoins.TargetY, courseCoins.TargetY) &&
+                pauseTimer.Moves && Near(pauseTimer.TargetY, courseTimer.TargetY),
+            "Coins or Timer jump when opening the pause menu");
     Require(!PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperPauseTitle).Moves,
             "a piece in the middle of the screen moves in a level");
     Require(!PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{}).Moves, "a piece without bounds moves");
@@ -507,22 +582,24 @@ void TestPauseLayout() {
                 !PlaceCtrUpperScreenElement(scene, kUpperTimer, 0U, 0U, true).Hidden,
             "a confirmation window hides the top-edge HUD");
     const auto title = MovedUpperRect(scene, kUpperPauseTitle);
-    Require(Near(title.Left, kUpperPauseTitle.Left) && Near(title.Width(), kUpperPauseTitle.Width()) &&
+    Require(Near(title.CenterX(), kUpperPauseTitle.CenterX(), 1.0F) && title.Width() < kUpperPauseTitle.Width() &&
                 title.Top < kUpperPauseTitle.Top - 30.0F,
-            "the PAUSE title did not move straight up");
-    // The buttons: smaller, centred, directly under the moved title; title
-    // and buttons together are centred in the picture, clear of the HUD.
+            "the PAUSE title did not scale and move cleanly up");
+    // The buttons: smaller, centred, cleanly separated under the moved title;
+    // title and buttons together are centred in the picture, clear of the HUD.
     const auto top = UpperRect(scene, kPauseRowTop);
+    const auto middle = UpperRect(scene, kPauseRowMiddle);
     const auto bottom = UpperRect(scene, kPauseRowBottom);
     Require(top.Width() < kPauseRowTop.Bounds.Width(), "the pause buttons were not made smaller");
     Require(Near(top.CenterX(), 200.0F, 1.0F), "the pause buttons are not centred");
-    Require(top.Top >= title.Bottom && top.Top <= title.Bottom + 12.0F,
-            "the pause buttons are not directly under the PAUSE title");
+    Require(top.Top >= title.Bottom + 4.0F && top.Top <= title.Bottom + 16.0F,
+            "the pause buttons are not cleanly spaced under the PAUSE title");
     Require(title.Top >= kUpperCoins.Bottom + 8.0F, "the PAUSE title reaches the HUD");
     Require(bottom.Bottom <= kCtrUpperScreenHeight - 30.0F, "the last pause button is at the bottom edge");
-    Require(Near((title.Top + bottom.Bottom) * 0.5F, kCtrUpperScreenHeight * 0.5F, 4.0F),
+    Require(Near((title.Top + bottom.Bottom) * 0.5F, kCtrUpperScreenHeight * 0.5F, 5.0F),
             "the pause title and buttons are not centred as a group");
-    Require(top.Bottom <= UpperRect(scene, kPauseRowMiddle).Top + 2.0F, "the pause buttons changed order");
+    Require(top.Bottom + 2.0F < middle.Top && middle.Bottom + 2.0F < bottom.Top,
+            "the pause buttons do not have clean air gaps between rows");
 }
 
 void TestMapLayout() {
@@ -569,20 +646,20 @@ void TestMapLayout() {
         badge.TextureHeight = 16U;
         Require(RuleName(scene, badge) == "map_tabs", "a tab's badge was taken for the arrow");
     }
-    // The tabs: inside the upper screen's strip along the bottom edge, left of
-    // the Star Medal total, in the order of the lower screen.
+    // The tabs: centred in the upper screen's white strip along the bottom edge,
+    // in the order of the lower screen.
     for (const auto& element : {kMapSelectedTab, kMapTabName, kMapTabGlyph, kMapTabBadge}) {
         Require(RuleName(scene, element) == "map_tabs", "a tab piece is not on the tabs rule");
         const auto upper = UpperRect(scene, element);
         Require(upper.Top >= 220.0F - 0.6F && upper.Bottom <= kCtrUpperScreenHeight + 0.6F,
                 "a tab piece is outside the bottom strip");
-        Require(upper.Left >= 4.0F && upper.Right <= kUpperMapMedalTotalThreeDigits.Left - 4.0F,
-                "a tab piece reaches the Star Medal total or the screen edge");
+        Require(upper.Left >= 120.0F && upper.Right <= 280.0F,
+                "a tab piece is not centred in the bottom strip");
     }
     Require(UpperRect(scene, kMapTabName).Right <= UpperRect(scene, kMapTabGlyph).Left,
             "the tabs changed order");
-    // The level track: under the world label with its left edge, above the
-    // middle of the picture and left of it, the same size as the tabs.
+    // The level track: compact rail flush-left beneath the scaled world label,
+    // staying clear of the 3D course diorama in the middle of the picture.
     for (const auto& element : {kMapTrack, kMapStartMarker, kMapStopMarker, kMapStopLabel, kMapCastleLabel,
                                 kMapMarioMarker, kMapMarioShadow}) {
         Require(RuleName(scene, element) == "map_track", "a track piece is not on the track rule");
@@ -592,39 +669,45 @@ void TestMapLayout() {
     const auto castle = UpperRect(scene, kMapCastleLabel);
     const auto mario = UpperRect(scene, kMapMarioMarker);
     const auto stop = UpperRect(scene, kMapStopMarker);
-    Require(label.Top >= kUpperMapWorldLabel.Bottom, "the track's labels reach the world label");
-    Require(label.Top <= kUpperMapWorldLabel.Bottom + 6.0F, "the track is not directly under the world label");
-    Require(Near(UpperRect(scene, kMapStartMarker).Left + 11.0F * 0.45F, kUpperMapWorldLabel.Left + 12.7F, 2.0F),
+    const auto worldLabel = MovedUpperRect(scene, kUpperMapWorldLabel);
+    Require(label.Top >= worldLabel.Bottom, "the track's labels reach the world label");
+    Require(label.Top <= worldLabel.Bottom + 9.0F, "the track is not directly under the world label");
+    Require(Near(UpperRect(scene, kMapStartMarker).Left + 13.0F * 0.36F, worldLabel.Left, 3.0F),
             "the track does not start under the world label's left edge");
-    Require(stop.Bottom <= 100.0F && castle.Right <= 200.0F, "the track reaches the middle of the picture");
-    Require(Near(track.Width() / kMapTrack.Bounds.Width(),
-                 UpperRect(scene, kMapTabName).Width() / kMapTabName.Bounds.Width(), 0.01F),
-            "the tabs and the level track have different sizes");
+    Require(stop.Bottom <= 80.0F && castle.Right <= 160.0F, "the track reaches the middle of the picture");
     // The lower screen's own arrangement: a label directly above its stop, at
     // the track's size.
     Require(Near(label.Width() / kMapStopLabel.Bounds.Width(), track.Width() / kMapTrack.Bounds.Width(), 0.01F),
             "the labels and the track have different sizes");
     Require(Near(label.CenterX(), stop.CenterX(), 1.5F), "a stop's label is not above its stop");
-    Require(Near(track.Top - label.Bottom, (kMapTrack.Bounds.Top - kMapStopLabel.Bounds.Bottom) * 0.45F, 0.6F),
+    Require(Near(track.Top - label.Bottom, (kMapTrack.Bounds.Top - kMapStopLabel.Bounds.Bottom) * 0.36F, 0.6F),
             "the labels are not directly above the track");
     // The small Mario stands in front of his stop's label, on the stop, as
     // on the lower screen.
-    Require(Near(mario.Bottom, stop.Top + (126.0F - 114.0F) * 0.45F, 0.6F) && mario.Top >= label.Top,
+    Require(Near(mario.Bottom, stop.Top + (126.0F - 114.0F) * 0.36F, 0.6F) && mario.Top >= label.Top,
             "the Mario marker is not where the lower screen has it");
 
-    // The upper screen's reserve-item slot: half size, under the lives
-    // counter with its right edge. The rest of the upper HUD stays.
+    // Unified 3D World upper HUD on the map: world label, course Star Medals,
+    // lives, total Star Medals, and bottom-left reserve-item slot all share the
+    // course safe-area grid while the full-width white bottom strip stays put.
     Require(CtrSingleScreenSceneMovesUpperElements(scene), "the map scene does not look at upper pieces");
-    for (const auto& piece : {kUpperMapWorldLabel, kUpperMapLives, kUpperMapStrip, kUpperMapMedalTotal}) {
-        Require(!PlaceCtrUpperScreenElement(scene, piece).Moves, "a piece of the map's upper HUD moves");
-    }
+    Require(!PlaceCtrUpperScreenElement(scene, kUpperMapStrip).Moves,
+            "the full-width white bottom strip must not move");
+    const auto mapLives = MovedUpperRect(scene, kUpperMapLives);
+    const auto mapTotal = MovedUpperRect(scene, kUpperMapMedalTotal);
+    Require(worldLabel.Bottom <= 30.0F && Near(worldLabel.Left, 16.0F, 3.5F),
+            "map world label is not compact at top-left");
+    Require(mapLives.Bottom <= 30.0F && Near(mapLives.Right, 384.0F, 2.5F),
+            "map lives are not compact at top-right");
+    Require(mapTotal.Top >= mapLives.Bottom - 2.0F && mapTotal.Bottom <= 50.0F &&
+                Near(mapTotal.Right, 384.0F, 3.5F),
+            "map total Star Medals are not flush-right under Lives at top-right");
     const auto slot = MovedUpperRect(scene, kUpperMapSlot);
     const auto shadow = MovedUpperRect(scene, kUpperMapSlotShadow);
-    Require(Near(slot.Width(), kUpperMapSlot.Width() * 0.5F, 0.6F), "the map's reserve-item slot is not half size");
-    Require(Near(slot.Right, kUpperMapLives.Right, 1.0F), "the slot is not under the lives counter's right edge");
-    Require(slot.Top >= kUpperMapLives.Bottom && slot.Top <= kUpperMapLives.Bottom + 8.0F,
-            "the slot is not directly under the lives counter");
-    Require(Near(shadow.Left - slot.Left, (kUpperMapSlotShadow.Left - kUpperMapSlot.Left) * 0.5F, 1.1F),
+    Require(Near(slot.Width(), kUpperMapSlot.Width() * 0.51F, 0.8F), "the map's reserve-item slot is not compact");
+    Require(Near(slot.Left, 16.0F, 1.5F) && slot.Bottom <= 216.0F && slot.Top >= 174.0F,
+            "the map's reserve-item slot is not aligned in bottom-left above the strip");
+    Require(Near(shadow.Left - slot.Left, (kUpperMapSlotShadow.Left - kUpperMapSlot.Left) * 0.51F, 1.1F),
             "the slot's shadow did not move with it");
     Require(!PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperMapSlot).Moves,
             "the map's slot rule applies in a level");
@@ -687,7 +770,8 @@ void TestTwoRowMenus() {
         for (const auto& element : {kMapPanel, kMapPanelFrame, kMapTabs, kMapHomeLine}) {
             Require(PlaceCtrLowerScreenElement(scene, element).Hidden, "the map card's frame shows while paused");
         }
-        Require(Near(MovedUpperRect(scene, kUpperMapSlot).Width(), kUpperMapSlot.Width() * 0.5F, 0.6F),
+        Require(Near(MovedUpperRect(scene, kUpperMapSlot).Width(),
+                     MovedUpperRect(CtrSingleScreenScene::Map, kUpperMapSlot).Width(), 0.6F),
                 "the map's reserve-item slot changes size when pausing");
     }
     // Game over: GAME OVER (upper y 50-95) and the sitting Mario under it
@@ -830,15 +914,19 @@ void TestCourseHintIcons() {
                     !PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{2.0F, 158.0F, 66.0F, 190.0F}, 128U, 128U).Hidden,
                 "a piece with another texture is hidden as a 3D hint icon");
     }
-    // Only the hint icons' texture sizes are measured in a level; a paused
-    // level and the map measure every piece.
+    // Hint icons, PictureFont20 HUD counters (32x256), scope masks (64x64) and
+    // GuideGyro arrows (8x16) are measured in a level; unrelated textures stay skipped.
     const auto course = CtrSingleScreenScene::Course;
     Require(CtrSingleScreenUpperRuleMayApply(course, 64U, 32U) && CtrSingleScreenUpperRuleMayApply(course, 32U, 32U) &&
-                CtrSingleScreenUpperRuleMayApply(course, 8U, 8U),
-            "a hint icon's texture is not looked at in a level");
-    Require(!CtrSingleScreenUpperRuleMayApply(course, 32U, 256U) && !CtrSingleScreenUpperRuleMayApply(course, 128U, 128U) &&
+                CtrSingleScreenUpperRuleMayApply(course, 8U, 8U) &&
+                CtrSingleScreenUpperRuleMayApply(course, 32U, 256U) &&
+                CtrSingleScreenUpperRuleMayApply(course, 64U, 64U) &&
+                CtrSingleScreenUpperRuleMayApply(course, 8U, 16U),
+            "a level hint, HUD counter, or scope texture is not looked at in a level");
+    Require(!CtrSingleScreenUpperRuleMayApply(course, 128U, 128U) &&
+                !CtrSingleScreenUpperRuleMayApply(course, 256U, 256U) &&
                 !CtrSingleScreenUpperRuleMayApply(course, 0U, 0U),
-            "the level's HUD font textures are measured draw by draw");
+            "unrelated large textures are measured draw by draw in a level");
     Require(CtrSingleScreenUpperRuleMayApply(CtrSingleScreenScene::Pause, 128U, 128U) &&
                 CtrSingleScreenUpperRuleMayApply(CtrSingleScreenScene::Map, 32U, 256U),
             "a scene that moves pieces does not look at every texture");
@@ -1292,11 +1380,11 @@ void TestWidescreenPlacement() {
         element.Bounds = {x - 2.0F, y - 2.0F, x + 2.0F, y + 2.0F};
         return PlaceCtrLowerScreenElement(scene, element).WideSide;
     };
-    Require(side(CtrSingleScreenScene::Course, 265.0F, 21.0F) == 1.0F, "lives must follow the right edge");
-    Require(side(CtrSingleScreenScene::Course, 52.0F, 21.0F) == -1.0F, "the level label must follow the left edge");
-    Require(side(CtrSingleScreenScene::Course, 159.0F, 21.0F) == 0.0F, "Star Medals must stay centred");
-    Require(side(CtrSingleScreenScene::Course, 130.0F, 70.0F) == 1.0F,
-            "the reserve item must follow the right edge");
+    Require(side(CtrSingleScreenScene::Course, 265.0F, 21.0F) == -1.0F, "lives must follow the left edge");
+    Require(side(CtrSingleScreenScene::Pause, 52.0F, 21.0F) == 0.0F, "the pause level label must stay centred");
+    Require(side(CtrSingleScreenScene::Course, 159.0F, 21.0F) == 1.0F, "Star Medals must follow the right edge");
+    Require(side(CtrSingleScreenScene::Course, 130.0F, 70.0F) == -1.0F,
+            "the reserve item must follow the left edge");
     Require(side(CtrSingleScreenScene::Menu, 30.0F, 30.0F) == 0.0F, "menu pieces must stay centred");
 }
 
@@ -1314,22 +1402,21 @@ void TestButtonHints() {
     const float scale = firstName.Width() / kMapTabName.Bounds.Width();
     const float barLeft = firstName.Left - 5.0F * scale;
     const float barRight = barLeft + 320.0F * scale;
-    // L: on the picture at 5:3; in 16:9 (the console) left of the bar too.
-    Require(map[0].Center.X - map[0].Height * 0.6F > 1.0F, "the L hint leaves the picture");
+    // L and R flank the centred bottom tab strip cleanly at 5:3 and 16:9.
+    Require(map[0].Center.X + map[0].Height * 0.6F <= barLeft + 0.1F &&
+                map[0].Center.X - map[0].Height * 0.6F > 100.0F,
+            "the L hint overlaps the first tab or is not beside the centred strip");
+    Require(map[1].Center.X - map[1].Height * 0.6F >= barRight - 0.1F &&
+                map[1].Center.X + map[1].Height * 0.6F < 300.0F,
+            "the R hint overlaps the last tab or is not beside the centred strip");
     {
         const float wideFactor = 16.0F / 15.0F;
         const float centred = (wideFactor - 1.0F) * 400.0F * 0.5F;
         const auto wideMap = CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, 2, true, wideFactor);
-        Require(wideMap.size() == 3U && wideMap[0].Center.X + wideMap[0].Height * 0.6F <= centred + barLeft + 0.1F &&
-                    wideMap[0].Center.X - wideMap[0].Height * 0.6F > 4.0F,
-                "the L hint overlaps the first tab or leaves the picture in 16:9");
-        Require(wideMap[1].Center.X + wideMap[1].Height * 0.6F <=
-                    centred + kUpperMapMedalTotalThreeDigits.Left - 4.0F,
-                "the R hint reaches a three-digit Star Medal total in 16:9");
+        Require(wideMap.size() == 3U && Near(wideMap[0].Center.X, centred + map[0].Center.X, 0.05F) &&
+                    Near(wideMap[1].Center.X, centred + map[1].Center.X, 0.05F),
+                "centred map L/R hints did not stay centred in 16:9");
     }
-    Require(map[1].Center.X - map[1].Height * 0.6F >= barRight - 0.1F &&
-                map[1].Center.X + map[1].Height * 0.6F <= kUpperMapMedalTotalThreeDigits.Left - 4.0F,
-            "the R hint overlaps the last tab or a three-digit Star Medal total");
     const auto firstTab = firstName;
     (void)firstTab;
     Require(std::fabs(map[0].Center.Y - 230.5F) < 1.0F && std::fabs(map[1].Center.Y - 230.5F) < 1.0F,
@@ -1386,15 +1473,16 @@ void TestButtonHints() {
         Require(DetectCtrUnlockedWorldTabMask(tabDraws, 1) == 0U,
                 "partial sliding tab row should return mask 0");
     }
-    // Level: D-pad Up up and left of the ring, outside it; with 16:9 it keeps
-    // its distance from the right edge.
+    // Level: D-pad Up tucked on the bottom-right rim of the bottom-left ring;
+    // with 16:9 it keeps its exact distance from the left edge.
     const auto course = CtrSingleScreenButtonHints(CtrSingleScreenScene::Course, -1, false, 1.0F);
     const auto wide = CtrSingleScreenButtonHints(CtrSingleScreenScene::Course, -1, false, 16.0F / 15.0F);
     Require(course.size() == 1U && course[0].Kind == CtrButtonHintKind::DpadUp, "no D-pad hint in a level");
-    Require(course[0].Center.X < 360.0F && course[0].Center.Y < 200.0F && course[0].Center.X > 300.0F,
-            "the D-pad hint is not up and left of the ring");
-    Require(std::fabs((400.0F * 16.0F / 15.0F - wide[0].Center.X) - (400.0F - course[0].Center.X)) < 0.01F,
-            "the D-pad hint does not keep its distance from the right edge in 16:9");
+    Require(course[0].Center.X > 30.0F && course[0].Center.X < 65.0F && course[0].Center.Y > 210.0F &&
+                course[0].Center.Y < 236.0F,
+            "the D-pad hint is not on the bottom-right rim of the bottom-left ring");
+    Require(std::fabs(wide[0].Center.X - course[0].Center.X) < 0.01F,
+            "the D-pad hint does not keep its distance from the left edge in 16:9");
     Require(CtrSingleScreenButtonHints(CtrSingleScreenScene::Pause, 2, true, 1.0F).empty(),
             "button hints in the pause menu");
 }

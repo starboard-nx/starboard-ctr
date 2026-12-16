@@ -115,8 +115,8 @@ struct CtrLowerScreenElement {
     // backdrops whose alpha rises (the title prompt's fade after A).
     std::array<float, 4> Color{};
     bool ColorKnown = false;
-    // PICA TEV stage 0 and stage 1 constant colours (registers 0x00C3 and
-    // 0x00CB), used by layout text draws for foreground and outline tinting.
+    // PICA TEV text foreground and outline constant colours (registers 0x00DB
+    // and 0x00F3), used by layout text draws to distinguish unlocked world tabs.
     uint32_t TevStage0Constant = 0;
     uint32_t TevStage1Constant = 0;
 };
@@ -237,6 +237,10 @@ struct CtrUpperScreenPlacement {
     float AnchorY = 0.0F;
     float TargetX = 0.0F;
     float TargetY = 0.0F;
+    // Widescreen: the side of the picture the moved upper piece keeps its
+    // distance from when wider than 400 pixels (-1 = left edge, +1 = right
+    // edge, 0 = centred with the 400-pixel layout).
+    float WideSide = 0.0F;
 };
 
 // The scene has such a rule (its upper 2D draws have to be measured).
@@ -258,11 +262,21 @@ struct CtrUpperScreenPlacement {
 // coveredByWindow: true when a confirmation window or dialog is active on top
 // of `scene` (hides an underlying PAUSE header so it cannot bleed through while
 // the modal fades in or out).
+// scopeActive: true when a fullscreen telescope or cannon scope overlay is
+// active on the upper screen (hides the 3DS GuideGyro icon and prevents
+// Course HUD overlays from colliding with scope controls).
 [[nodiscard]] CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                                  const CtrLowerScreenRect& upperBounds,
                                                                  uint16_t textureWidth = 0,
                                                                  uint16_t textureHeight = 0,
-                                                                 bool coveredByWindow = false) noexcept;
+                                                                 bool coveredByWindow = false,
+                                                                 bool scopeActive = false) noexcept;
+
+// Fullscreen binocular/cannon scope mask (GameTelescope PicFilterL/PicFilterR
+// and GameCannonScope PicFilter: 64x64 MyCannon.bclim stretched over full
+// screen height and at least half screen width).
+[[nodiscard]] bool IsCtrUpperScreenScopeOverlay(const CtrLowerScreenRect& upperBounds,
+                                                uint16_t textureWidth, uint16_t textureHeight) noexcept;
 
 // The game's cutscene frame (CinemaFrame: black bars along the top and the
 // bottom edge of the upper screen, one draw of two quads), from a piece's

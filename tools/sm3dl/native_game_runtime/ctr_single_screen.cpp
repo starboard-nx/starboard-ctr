@@ -1167,6 +1167,15 @@ void CtrSingleScreenComposer::ResetPrediction() {
     mLowerFadeAppliedAtEnd = false;
     mLowerFadeMeasuredWhite = false;
     mLowerFadeAppliedWhite = false;
+    mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
+    mMapWorldLabelMinLeftThisFrame = kCtrUpperScreenWidth;
+    mMapLivesMinLeftThisFrame = kCtrUpperScreenWidth;
+    mMapLivesMaxRightThisFrame = 0.0F;
+    mMapMedalTotalMinLeftThisFrame = kCtrUpperScreenWidth;
+    mMapMedalTotalMaxRightThisFrame = 0.0F;
+    mCachedPauseScrimPacket.reset();
+    mLastPauseScrimAlpha = 0.0F;
+    mPauseScrimSubmittedThisFrame = false;
     ++mStats.Resets;
 }
 
@@ -3896,6 +3905,36 @@ bool CtrSingleScreenComposer::SamplesRawCopy(const Sm3dlPicaDecodedDrawState& st
     return false;
 }
 
+void CtrSingleScreenComposer::EmitPauseScrimBeforeUpper2d(const Sm3dlPicaDecodedDrawState& upperState) {
+    if (mPauseScrimSubmittedThisFrame || !mCachedPauseScrimPacket.has_value() || mLastPauseScrimAlpha <= 0.01F) {
+        return;
+    }
+    const bool coveredByWindow =
+        (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
+    if (coveredByWindow) return;
+    Sm3dlPicaDecodedDrawState scrimState = mCachedPauseScrimState;
+    scrimState.Framebuffer = upperState.Framebuffer;
+    CtrSingleScreenPlacement scrimPlacement;
+    scrimPlacement.Scale = kCtrUpperScreenWidth / kCtrLowerScreenWidth;
+    scrimPlacement.WideStretch = true;
+    const auto placed = CtrSingleScreenViewportFor(scrimPlacement);
+    Sm3dlPicaViewportState viewport = upperState.Viewport;
+    viewport.HalfWidth = placed.HalfWidth;
+    viewport.HalfHeight = placed.HalfHeight;
+    viewport.CornerX = placed.CornerX;
+    viewport.CornerY = placed.CornerY;
+    mQueue.SetNextDrawViewport(viewport);
+    if (mWideFactor > 1.0F) {
+        mQueue.SetNextDrawWidescreen(1U, 0.0F);
+    }
+    const float dim = 0.44F * std::clamp(mLastPauseScrimAlpha, 0.0F, 1.0F);
+    mQueue.SetNextDrawBlendDim(1.0F - dim * 1.05F, 1.0F - dim * 1.00F, 1.0F - dim * 0.88F);
+    mQueue.SetNextDrawDecodedState(&scrimState);
+    if (mQueue.SubmitDrawPacket(*mCachedPauseScrimPacket)) {
+        mPauseScrimSubmittedThisFrame = true;
+    }
+}
+
 void CtrSingleScreenComposer::SetUpperViewport(const Sm3dlPicaViewportState& original,
                                                const CtrSingleScreenViewport& moved) {
     Sm3dlPicaViewportState viewport = original;
@@ -3919,11 +3958,42 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
         (1.0F - bounds.MaxY) * kCtrUpperTargetHalfHeight, (1.0F - bounds.MaxX) * kCtrTargetHalfWidth,
         (1.0F - bounds.MinY) * kCtrUpperTargetHalfHeight, (1.0F - bounds.MinX) * kCtrTargetHalfWidth};
     if (IsCtrUpperScreenCutsceneFrame(upper, state.VertexInput.VertexCount)) mCutsceneBarsThisFrame = true;
+    if (IsCtrUpperScreenScopeOverlay(upper, state.Textures[0].Width, state.Textures[0].Height)) {
+        mScopeOverlayThisFrame = true;
+    }
     NoteUpperIris(draw, state, upper);
     const bool coveredByWindow =
         (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
-    const auto placement = PlaceCtrUpperScreenElement(mUpperScene, upper, state.Textures[0].Width,
-                                                      state.Textures[0].Height, coveredByWindow);
+    const bool scopeActive = mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed);
+    auto placement = PlaceCtrUpperScreenElement(mUpperScene, upper, state.Textures[0].Width,
+                                                state.Textures[0].Height, coveredByWindow, scopeActive);
+    if (mUpperScene == CtrSingleScreenScene::Pause || mUpperScene == CtrSingleScreenScene::MapPause) {
+        EmitPauseScrimBeforeUpper2d(state);
+    }
+    if ((mUpperScene == CtrSingleScreenScene::Map || mUpperScene == CtrSingleScreenScene::MapPause) &&
+        placement.Moves) {
+        constexpr float kMapHudRightEdge = kCtrUpperScreenWidth - 16.0F;
+        constexpr float kMapLivesScale = 0.70F;
+        constexpr float kMapMedalTotalScale = 0.80F;
+        const float statColWidth = std::max(
+            std::max(0.0F, mMapLivesMaxRight - mMapLivesMinLeft) * kMapLivesScale,
+            std::max(0.0F, mMapMedalTotalMaxRight - mMapMedalTotalMinLeft) * kMapMedalTotalScale);
+        const float statColLeft = kMapHudRightEdge - statColWidth;
+        if (upper.Top >= -4.0F && upper.Bottom <= 44.0F && upper.Left >= -4.0F && upper.Right <= 122.0F) {
+            mMapWorldLabelMinLeftThisFrame = std::min(mMapWorldLabelMinLeftThisFrame, upper.Left);
+            placement.AnchorX = mMapWorldLabelAnchorX;
+        } else if (upper.Top >= -4.0F && upper.Bottom <= 38.0F && upper.Left >= 276.0F && upper.Right <= 406.0F) {
+            mMapLivesMinLeftThisFrame = std::min(mMapLivesMinLeftThisFrame, upper.Left);
+            mMapLivesMaxRightThisFrame = std::max(mMapLivesMaxRightThisFrame, upper.Right);
+            placement.AnchorX = mMapLivesMinLeft;
+            placement.TargetX = statColLeft;
+        } else if (upper.Top >= 206.0F && upper.Bottom <= 248.0F && upper.Left >= 110.0F && upper.Right <= 290.0F) {
+            mMapMedalTotalMinLeftThisFrame = std::min(mMapMedalTotalMinLeftThisFrame, upper.Left);
+            mMapMedalTotalMaxRightThisFrame = std::max(mMapMedalTotalMaxRightThisFrame, upper.Right);
+            placement.AnchorX = mMapMedalTotalMinLeft;
+            placement.TargetX = statColLeft;
+        }
+    }
     if (mDebug && mUpperPlaced.size() < 256U) {
         UpperPlaced placed;
         placed.Left = upper.Left;
@@ -4245,20 +4315,55 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                       placed.VertexCount)) {
         mCutsceneBarsThisFrame = true;
     }
+    if (placed.Known &&
+        IsCtrUpperScreenScopeOverlay(CtrLowerScreenRect{placed.Left, placed.Top, placed.Right, placed.Bottom},
+                                     state.Textures[0].Width, state.Textures[0].Height)) {
+        mScopeOverlayThisFrame = true;
+    }
     if (placed.Known) NoteUpperIris(draw, state, CtrLowerScreenRect{placed.Left, placed.Top, placed.Right, placed.Bottom});
     // A scene's rule for pieces of the upper screen's 2D layer.
+    if ((mUpperScene == CtrSingleScreenScene::Pause || mUpperScene == CtrSingleScreenScene::MapPause) &&
+        placed.Known && !placed.Placement.Stretch) {
+        EmitPauseScrimBeforeUpper2d(state);
+    }
     if (movesUpper && placed.Known && !placed.Placement.Stretch) {
         const bool coveredByWindow =
             (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
-        const auto placement = PlaceCtrUpperScreenElement(
-            mUpperScene, CtrLowerScreenRect{placed.Left, placed.Top, placed.Right, placed.Bottom},
-            state.Textures[0].Width, state.Textures[0].Height, coveredByWindow);
+        const bool scopeActive = mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed);
+        const CtrLowerScreenRect upper{placed.Left, placed.Top, placed.Right, placed.Bottom};
+        auto placement = PlaceCtrUpperScreenElement(
+            mUpperScene, upper, state.Textures[0].Width, state.Textures[0].Height, coveredByWindow, scopeActive);
+        if ((mUpperScene == CtrSingleScreenScene::Map || mUpperScene == CtrSingleScreenScene::MapPause) &&
+            placement.Moves) {
+            constexpr float kMapHudRightEdge = kCtrUpperScreenWidth - 16.0F;
+            constexpr float kMapLivesScale = 0.70F;
+            constexpr float kMapMedalTotalScale = 0.80F;
+            const float statColWidth = std::max(
+                std::max(0.0F, mMapLivesMaxRight - mMapLivesMinLeft) * kMapLivesScale,
+                std::max(0.0F, mMapMedalTotalMaxRight - mMapMedalTotalMinLeft) * kMapMedalTotalScale);
+            const float statColLeft = kMapHudRightEdge - statColWidth;
+            if (upper.Top >= -4.0F && upper.Bottom <= 44.0F && upper.Left >= -4.0F && upper.Right <= 122.0F) {
+                mMapWorldLabelMinLeftThisFrame = std::min(mMapWorldLabelMinLeftThisFrame, upper.Left);
+                placement.AnchorX = mMapWorldLabelAnchorX;
+            } else if (upper.Top >= -4.0F && upper.Bottom <= 38.0F && upper.Left >= 276.0F && upper.Right <= 406.0F) {
+                mMapLivesMinLeftThisFrame = std::min(mMapLivesMinLeftThisFrame, upper.Left);
+                mMapLivesMaxRightThisFrame = std::max(mMapLivesMaxRightThisFrame, upper.Right);
+                placement.AnchorX = mMapLivesMinLeft;
+                placement.TargetX = statColLeft;
+            } else if (upper.Top >= 206.0F && upper.Bottom <= 248.0F && upper.Left >= 110.0F && upper.Right <= 290.0F) {
+                mMapMedalTotalMinLeftThisFrame = std::min(mMapMedalTotalMinLeftThisFrame, upper.Left);
+                mMapMedalTotalMaxRightThisFrame = std::max(mMapMedalTotalMaxRightThisFrame, upper.Right);
+                placement.AnchorX = mMapMedalTotalMinLeft;
+                placement.TargetX = statColLeft;
+            }
+        }
         if (placement.Hidden) {
             mDropUpperDraw = true;
             return;
         }
         if (placement.Moves) {
             SetUpperViewport(state.Viewport, CtrUpperScreenViewportFor(placement));
+            if (placement.WideSide != 0.0F) placed.Placement.Shift = placement.WideSide;
             placed.Moved = true;
         }
     }
@@ -4281,10 +4386,14 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     }
     const Sm3dlPicaDecodedDrawState& state = mScratchDecodedState;
     auto element = Measure(draw, state);
-    constexpr uint32_t kTevStage0ConstantRegister = 0x00C3U;
-    constexpr uint32_t kTevStage1ConstantRegister = 0x00CBU;
-    element.TevStage0Constant = draw.Registers[kTevStage0ConstantRegister];
-    element.TevStage1Constant = draw.Registers[kTevStage1ConstantRegister];
+    // NW4C layout text draws place their foreground tint in TEV stage 3
+    // (0x00DB: e.g. 0xFF140A00 unlocked, 0xFF000000 selected, 0xFFC8C8C8
+    // locked on CourseSelectWorld) and their outline tint in TEV stage 4
+    // (0x00F3: 0x00FFFFFF).
+    constexpr uint32_t kTevTextForegroundConstantRegister = 0x00DBU;
+    constexpr uint32_t kTevTextOutlineConstantRegister = 0x00F3U;
+    element.TevStage0Constant = draw.Registers[kTevTextForegroundConstantRegister];
+    element.TevStage1Constant = draw.Registers[kTevTextOutlineConstantRegister];
     mLowerViewportCornerX = state.Viewport.CornerX;
     mLowerViewportCornerY = state.Viewport.CornerY;
     // What the pass has drawn so far (kept as running facts: a menu has 80
@@ -4315,8 +4424,32 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         return submit(error);
     }
 
+    if ((mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Pause ||
+         mScene == CtrSingleScreenScene::Map || mScene == CtrSingleScreenScene::MapPause) &&
+        backdrop && mPassBackdrops >= 2U) {
+        mLastPauseScrimAlpha = element.ColorKnown ? std::clamp(element.Color[3], 0.0F, 1.0F) : 1.0F;
+        if (!mCachedPauseScrimPacket.has_value()) {
+            Sm3dlPicaDrawPacket packet{};
+            packet.Registers = draw.Registers;
+            packet.VertexShader = draw.VertexShader;
+            packet.VertexShader.FloatUniforms = draw.FloatUniforms;
+            packet.DefaultAttributes = draw.DefaultAttributes;
+            packet.Indexed = draw.Indexed;
+            mCachedPauseScrimPacket = std::move(packet);
+            mCachedPauseScrimState = state;
+        }
+    }
+
     const auto* rule = FindCtrSingleScreenRegionRule(mScene, element);
     auto placement = PlaceCtrLowerScreenElement(mScene, element);
+    if ((mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Pause ||
+         mScene == CtrSingleScreenScene::TitleMenu) &&
+        rule != nullptr && rule->Name == "lives" && !placement.Hidden && element.BoundsKnown) {
+        if (element.Bounds.Left >= 208.0F && element.Bounds.Left <= 315.0F) {
+            mCourseLivesMinLeftThisFrame = std::min(mCourseLivesMinLeftThisFrame, element.Bounds.Left);
+        }
+        placement.AnchorX = mCourseLivesAnchorX;
+    }
     if (mScene == CtrSingleScreenScene::Map && rule != nullptr && !placement.Hidden && element.BoundsKnown) {
         // A world chosen with L and R and not tapped yet: the arrow and the
         // selected tab's light square (a 40 x 40 piece at the top) move by
@@ -4407,6 +4540,7 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     }
     if (!element.BoundsKnown) ++mStats.UnknownBoundsDraws;
     if (mCutsceneBarsThisFrame && CtrSingleScreenSceneHidesUnderCutsceneBars(mScene)) placement.Hidden = true;
+    if (mScopeOverlayThisFrame && mScene == CtrSingleScreenScene::Course) placement.Hidden = true;
     if (placement.Hidden) {
         ++mStats.HiddenDraws;
         return true;
@@ -4570,6 +4704,10 @@ template <typename SubmitFn>
 bool CtrSingleScreenComposer::HandleUpperSizedLowerDraw(const DrawView& draw, SubmitFn&& submit,
                                                         std::string* error) {
     const CtrSingleScreenPlacement* placement = CtrSingleScreenReserveItemPlacement(mScene);
+    if (mScopeOverlayThisFrame && mScene == CtrSingleScreenScene::Course) {
+        ++mStats.HiddenDraws;
+        return true;
+    }
     if (mScene == CtrSingleScreenScene::Course && LowerFadeEnabled() &&
         (mLowerFadeScene == mScene || mLowerFadeScene == CtrSingleScreenScene::Unknown) && mLowerFadeApplied > 0.15F) {
         // The stored item's model under a fade layer, matching the ring's
@@ -4873,6 +5011,36 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     mLastCutsceneBars.store(mCutsceneBarsThisFrame && CtrSingleScreenSceneHidesUnderCutsceneBars(mScene),
                             std::memory_order_relaxed);
     mCutsceneBarsThisFrame = false;
+    mLastScopeOverlay.store(mScopeOverlayThisFrame, std::memory_order_relaxed);
+    mScopeOverlayThisFrame = false;
+    if (mCourseLivesMinLeftThisFrame < kCtrLowerScreenWidth - 1.0F && mCourseLivesMinLeftThisFrame >= 208.0F) {
+        mCourseLivesAnchorX = mCourseLivesMinLeftThisFrame;
+    }
+    mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
+    if (mMapWorldLabelMinLeftThisFrame < 120.0F && mMapWorldLabelMinLeftThisFrame >= -4.0F) {
+        mMapWorldLabelAnchorX = mMapWorldLabelMinLeftThisFrame;
+    }
+    mMapWorldLabelMinLeftThisFrame = kCtrUpperScreenWidth;
+    if (mMapLivesMinLeftThisFrame < mMapLivesMaxRightThisFrame &&
+        mMapLivesMinLeftThisFrame >= 276.0F && mMapLivesMaxRightThisFrame <= 406.0F) {
+        mMapLivesMinLeft = mMapLivesMinLeftThisFrame;
+        mMapLivesMaxRight = mMapLivesMaxRightThisFrame;
+    }
+    mMapLivesMinLeftThisFrame = kCtrUpperScreenWidth;
+    mMapLivesMaxRightThisFrame = 0.0F;
+    if (mMapMedalTotalMinLeftThisFrame < mMapMedalTotalMaxRightThisFrame &&
+        mMapMedalTotalMinLeftThisFrame >= 110.0F && mMapMedalTotalMaxRightThisFrame <= 290.0F) {
+        mMapMedalTotalMinLeft = mMapMedalTotalMinLeftThisFrame;
+        mMapMedalTotalMaxRight = mMapMedalTotalMaxRightThisFrame;
+    }
+    mMapMedalTotalMinLeftThisFrame = kCtrUpperScreenWidth;
+    mMapMedalTotalMaxRightThisFrame = 0.0F;
+    mPauseScrimSubmittedThisFrame = false;
+    if (shown != CtrSingleScreenScene::Pause && shown != CtrSingleScreenScene::MapPause &&
+        shown != CtrSingleScreenScene::Window && shown != CtrSingleScreenScene::Dialog) {
+        mCachedPauseScrimPacket.reset();
+        mLastPauseScrimAlpha = 0.0F;
+    }
     mUpperIris = {};
     if (mDebug && (mWideFactor > 1.0F || !mUpperPlaced.empty()) && (mStats.Frames % kDebugReportInterval) == 1U) {
         std::fprintf(stderr,
