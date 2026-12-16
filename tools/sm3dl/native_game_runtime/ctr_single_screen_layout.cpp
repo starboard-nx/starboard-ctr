@@ -867,8 +867,38 @@ const CtrSingleScreenPlacement* CtrSingleScreenReserveItemPlacement(CtrSingleScr
     return nullptr;
 }
 
+uint8_t DetectCtrUnlockedWorldTabMask(std::span<const CtrLowerScreenElement> elements, int selectedWorldTab) noexcept {
+    constexpr float kTabWidth = 40.0F;
+    uint8_t seenMask = 0U;
+    uint8_t unlockedMask = 0U;
+    for (const auto& element : elements) {
+        if (!element.BoundsKnown) continue;
+        const auto& bounds = element.Bounds;
+        if (bounds.Width() <= 0.0F || bounds.Width() >= 38.0F || bounds.Height() <= 0.0F || bounds.Height() >= 34.0F) {
+            continue;
+        }
+        if (bounds.Top < 10.0F || bounds.CenterY() < 18.0F || bounds.Bottom > 45.0F) continue;
+        if ((element.TevStage1Constant & 0x00FFFFFFU) != 0x00FFFFFFU) continue;
+        const int tab = static_cast<int>(std::floor(bounds.CenterX() / kTabWidth));
+        if (tab < 0 || tab >= 8) continue;
+        seenMask |= static_cast<uint8_t>(1U << tab);
+        const uint32_t r = element.TevStage0Constant & 0xFFU;
+        const uint32_t g = (element.TevStage0Constant >> 8U) & 0xFFU;
+        const uint32_t b = (element.TevStage0Constant >> 16U) & 0xFFU;
+        if (std::max(r, std::max(g, b)) < 100U) {
+            unlockedMask |= static_cast<uint8_t>(1U << tab);
+        }
+    }
+    if (seenMask != 0xFFU) return 0U;
+    if (selectedWorldTab >= 0 && selectedWorldTab < 8) {
+        unlockedMask |= static_cast<uint8_t>(1U << selectedWorldTab);
+    }
+    return unlockedMask;
+}
+
 std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene, int selectedWorldTab,
-                                                     bool characterButton, float wideFactor) {
+                                                     bool characterButton, float wideFactor,
+                                                     uint8_t unlockedWorldTabMask) {
     std::vector<CtrButtonHint> hints;
     const float wide = std::max(wideFactor, 1.0F);
     // The 400-pixel layout is centred on a widened picture; pieces on the
@@ -885,14 +915,21 @@ std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene
         const float tabsLeft = kMapTabsLeftX;
         const float tabsRight = kMapTabsLeftX + kMapTabsScale * 320.0F;
         const float halfWidth = kShoulderHeight * 0.6F;
-        if (selectedWorldTab > 0 && selectedWorldTab < 8) {
+        const bool validTab = selectedWorldTab >= 0 && selectedWorldTab < 8;
+        const uint8_t lowerUnlocked =
+            validTab ? static_cast<uint8_t>(unlockedWorldTabMask & ((1U << selectedWorldTab) - 1U)) : 0U;
+        const uint8_t upperUnlocked =
+            (validTab && selectedWorldTab < 7)
+                ? static_cast<uint8_t>(unlockedWorldTabMask & ~((1U << (selectedWorldTab + 1)) - 1U))
+                : 0U;
+        if (lowerUnlocked != 0U) {
             // Left of the tabs, and on the picture: in 16:9 (the console) the
             // widened picture has the room; at 5:3 the hint lies over the
             // empty start of the tab bar.
             const float x = std::max(centred + tabsLeft - kShoulderGap - halfWidth, halfWidth + 1.5F);
             hints.push_back({CtrButtonHintKind::L, {x, kMapTabsCenterY}, kShoulderHeight});
         }
-        if (selectedWorldTab >= 0 && selectedWorldTab < 7) {
+        if (upperUnlocked != 0U) {
             hints.push_back({CtrButtonHintKind::R,
                              {centred + tabsRight + kShoulderGap + halfWidth, kMapTabsCenterY}, kShoulderHeight});
         }

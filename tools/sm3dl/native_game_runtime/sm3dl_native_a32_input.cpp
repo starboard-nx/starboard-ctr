@@ -449,7 +449,8 @@ bool ApplyCtrTitleTouchShortcut(NativeA32InputFrame& frame,
 }
 
 bool ApplyCtrMapWorldShortcut(NativeA32InputFrame& frame, int selectedTab, bool allowed,
-                              bool guestRefreshWillConsume, CtrMapWorldShortcutState& state, bool ready) noexcept {
+                              bool guestRefreshWillConsume, CtrMapWorldShortcutState& state, bool ready,
+                              uint8_t unlockedTabMask) noexcept {
     constexpr int kTabCount = 8;
     constexpr int kTabWidth = 40;
     constexpr uint16_t kTabTouchY = 24U;
@@ -458,20 +459,36 @@ bool ApplyCtrMapWorldShortcut(NativeA32InputFrame& frame, int selectedTab, bool 
     const bool left = (frame.Hid.Buttons & leftMask) != 0U;
     const bool right = (frame.Hid.Buttons & rightMask) != 0U;
     const bool tabKnown = selectedTab >= 0 && selectedTab < kTabCount;
+    const uint8_t effectiveMask =
+        tabKnown ? static_cast<uint8_t>(unlockedTabMask | static_cast<uint8_t>(1U << selectedTab)) : 0U;
     if (!allowed) {
         // Off the map: a choice in progress is dropped.
         state.Pending = -1;
         state.Tapped = -1;
     } else if (tabKnown) {
-        // A press moves the choice one world, from the world already chosen
-        // or tapped, else from the selected one. Presses made while the map
-        // still changes world count too.
+        if (state.Pending >= 0 &&
+            (state.Pending >= kTabCount || (effectiveMask & static_cast<uint8_t>(1U << state.Pending)) == 0U)) {
+            state.Pending = -1;
+        }
+        // A press moves the choice one unlocked world, from the world already
+        // chosen or tapped, else from the selected one. Presses made while the
+        // map still changes world count too.
         const bool leftPress = left && !state.LeftHeld;
         const bool rightPress = right && !state.RightHeld;
         if (leftPress != rightPress) {
             const int from = state.Pending >= 0 ? state.Pending : state.Tapped >= 0 ? state.Tapped : selectedTab;
-            state.Pending = static_cast<int8_t>(std::clamp(from + (rightPress ? 1 : -1), 0, kTabCount - 1));
-            state.IdleRefreshes = 0U;
+            const int step = rightPress ? 1 : -1;
+            int next = from;
+            for (int candidate = from + step; candidate >= 0 && candidate < kTabCount; candidate += step) {
+                if ((effectiveMask & static_cast<uint8_t>(1U << candidate)) != 0U) {
+                    next = candidate;
+                    break;
+                }
+            }
+            if (next != from || state.Pending >= 0) {
+                state.Pending = static_cast<int8_t>(next);
+                state.IdleRefreshes = 0U;
+            }
         }
     }
     if (allowed && guestRefreshWillConsume && state.Pending >= 0 && state.IdleRefreshes < 0xFFFFU) {

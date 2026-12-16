@@ -4277,6 +4277,10 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     }
     const Sm3dlPicaDecodedDrawState& state = mScratchDecodedState;
     auto element = Measure(draw, state);
+    constexpr uint32_t kTevStage0ConstantRegister = 0x00C3U;
+    constexpr uint32_t kTevStage1ConstantRegister = 0x00CBU;
+    element.TevStage0Constant = draw.Registers[kTevStage0ConstantRegister];
+    element.TevStage1Constant = draw.Registers[kTevStage1ConstantRegister];
     mLowerViewportCornerX = state.Viewport.CornerX;
     mLowerViewportCornerY = state.Viewport.CornerY;
     // What the pass has drawn so far (kept as running facts: a menu has 80
@@ -5014,6 +5018,7 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
             }
         }
         mCharacterButtonShown.store(characterButton, std::memory_order_relaxed);
+        int detectedSelectedTab = -1;
         for (const auto& element : mElements) {
             if (!element.BoundsKnown) continue;
             const auto& bounds = element.Bounds;
@@ -5023,12 +5028,26 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
             }
             const int tab = static_cast<int>(std::lround(bounds.Left / kTab));
             if (tab >= 0 && tab < 8 && std::fabs(bounds.Left - static_cast<float>(tab) * kTab) <= kSlack) {
+                detectedSelectedTab = tab;
                 mSelectedWorldTab.store(tab, std::memory_order_relaxed);
+            }
+        }
+        const int activeTab =
+            detectedSelectedTab >= 0 ? detectedSelectedTab : mSelectedWorldTab.load(std::memory_order_relaxed);
+        const uint8_t unlockedMask = DetectCtrUnlockedWorldTabMask(mElements, activeTab);
+        if (unlockedMask != 0U) {
+            mUnlockedWorldTabMask.store(unlockedMask, std::memory_order_relaxed);
+        } else if (activeTab >= 0 && activeTab < 8) {
+            const uint8_t prevMask = mUnlockedWorldTabMask.load(std::memory_order_relaxed);
+            if (prevMask != 0U) {
+                mUnlockedWorldTabMask.store(static_cast<uint8_t>(prevMask | (1U << activeTab)),
+                                            std::memory_order_relaxed);
             }
         }
     } else if (!mMapFadeHints.load(std::memory_order_relaxed)) {
         // (Kept during the map's fade at a world change: its hints stay.)
         mSelectedWorldTab.store(-1, std::memory_order_relaxed);
+        mUnlockedWorldTabMask.store(0U, std::memory_order_relaxed);
         mCharacterButtonShown.store(false, std::memory_order_relaxed);
     }
     ClearLowerElements();

@@ -1327,6 +1327,53 @@ void TestButtonHints() {
                 CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, 7, false, 1.0F).size() == 1U &&
                 CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, -1, false, 1.0F).empty(),
             "the map's L/R hints ignore the first, the last or an unknown world");
+    // Only worlds 1 and 2 unlocked: on world 2 only L is shown (R hides),
+    // on world 1 only R is shown; with only world 1 unlocked neither shows.
+    {
+        const auto w2 = CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, 1, false, 1.0F, 0x03U);
+        Require(w2.size() == 1U && w2[0].Kind == CtrButtonHintKind::L,
+                "R hint stayed visible on the last unlocked world");
+        const auto w1 = CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, 0, false, 1.0F, 0x03U);
+        Require(w1.size() == 1U && w1[0].Kind == CtrButtonHintKind::R,
+                "R hint missing when world 2 is unlocked");
+        Require(CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, 0, false, 1.0F, 0x01U).empty(),
+                "L or R hint shown when only one world is unlocked");
+        Require(CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, 1, false, 1.0F, 0x00U).empty(),
+                "L or R hint shown before the tab bar settled");
+    }
+    // Unlocked-tab detection from layout text draws (TEV stage 0 foreground
+    // tint dark when unlocked, 200/200/200 when locked; stage 1 outline white).
+    {
+        std::vector<CtrLowerScreenElement> tabDraws;
+        for (int tab = 0; tab < 8; ++tab) {
+            auto label = Element(static_cast<float>(tab * 40 + 6), 18.0F, static_cast<float>(tab * 40 + 34), 38.0F);
+            label.TevStage1Constant = 0x00FFFFFFU;
+            if (tab == 1) {
+                label.TevStage0Constant = 0xFF000000U; // Decide (selected)
+            } else if (tab == 0) {
+                label.TevStage0Constant = 0xFF140A00U; // Wait (unlocked)
+            } else {
+                label.TevStage0Constant = 0xFFC8C8C8U; // Disable (locked)
+            }
+            tabDraws.push_back(label);
+        }
+        // Badges and cursor squares must not corrupt the mask.
+        auto cursor = Element(40.0F, 0.0F, 80.0F, 40.0F);
+        cursor.TevStage1Constant = 0x003CC8EBU;
+        cursor.TevStage0Constant = 0xFF50DCFFU;
+        tabDraws.push_back(cursor);
+        auto badge = Element(11.0F, 2.0F, 27.0F, 18.0F);
+        badge.TevStage1Constant = 0x00325A90U;
+        badge.TevStage0Constant = 0xFF00E1FFU;
+        tabDraws.push_back(badge);
+        Require(DetectCtrUnlockedWorldTabMask(tabDraws, 1) == 0x03U,
+                "unlocked world tab mask did not match W1+W2 unlocked");
+        // While sliding in from above (incomplete 8-tab row), returns 0.
+        tabDraws[0].Bounds.Top = -5.0F;
+        tabDraws[0].Bounds.Bottom = 15.0F;
+        Require(DetectCtrUnlockedWorldTabMask(tabDraws, 1) == 0U,
+                "partial sliding tab row should return mask 0");
+    }
     // Level: D-pad Up up and left of the ring, outside it; with 16:9 it keeps
     // its distance from the right edge.
     const auto course = CtrSingleScreenButtonHints(CtrSingleScreenScene::Course, -1, false, 1.0F);

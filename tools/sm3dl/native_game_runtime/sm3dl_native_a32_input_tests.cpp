@@ -575,6 +575,44 @@ void TestMapWorldShortcut() {
             Require(frame.Hid.TouchX == 10U, "the tap replaced a real touch");
         }
     }
+    {
+        // Locked worlds are never previewed or tapped: with only W1 and W2
+        // unlocked (mask 0x03), R on W2 does nothing and R twice from W1
+        // clamps to W2.
+        CtrMapWorldShortcutState state;
+        auto sampleMasked = [&](uint32_t buttons, int selected, uint8_t mask) {
+            NativeA32InputFrame frame;
+            frame.Hid.Buttons = buttons;
+            ApplyCtrMapWorldShortcut(frame, selected, true, true, state, true, mask);
+            return frame;
+        };
+        auto frame = sampleMasked(r, 1, 0x03U);
+        Require(!frame.Hid.TouchPressed && frame.Hid.Buttons == 0U && CtrMapWorldPreviewTab(state) == -1,
+                "R on the last unlocked world moved the preview onto a locked tab");
+        for (unsigned refresh = 0; refresh < 60U; ++refresh) {
+            Require(!sampleMasked(0U, 1, 0x03U).Hid.TouchPressed, "R on the last unlocked world tapped a locked tab");
+        }
+        sampleMasked(r, 0, 0x03U);
+        sampleMasked(0U, 0, 0x03U);
+        sampleMasked(r, 0, 0x03U);
+        Require(CtrMapWorldPreviewTab(state) == 1, "repeated R from W1 did not clamp at W2");
+        unsigned tapX = 0U;
+        for (unsigned refresh = 0; refresh < 60U; ++refresh) {
+            const auto f = sampleMasked(0U, 0, 0x03U);
+            if (f.Hid.TouchPressed) {
+                tapX = f.Hid.TouchX;
+                break;
+            }
+        }
+        Require(tapX == 60U, "clamped R did not tap W2");
+        // Non-contiguous unlocked mask (W1, W2, W4 = 0x0B): R from W2 skips
+        // locked W3 and lands on W4.
+        CtrMapWorldShortcutState skipState;
+        NativeA32InputFrame skipFrame;
+        skipFrame.Hid.Buttons = r;
+        ApplyCtrMapWorldShortcut(skipFrame, 1, true, true, skipState, true, 0x0BU);
+        Require(CtrMapWorldPreviewTab(skipState) == 3, "R did not skip a locked tab to reach W4");
+    }
 }
 
 int main(int argc, char** argv) {

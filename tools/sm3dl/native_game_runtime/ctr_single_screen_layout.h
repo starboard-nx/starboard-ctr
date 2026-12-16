@@ -115,6 +115,10 @@ struct CtrLowerScreenElement {
     // backdrops whose alpha rises (the title prompt's fade after A).
     std::array<float, 4> Color{};
     bool ColorKnown = false;
+    // PICA TEV stage 0 and stage 1 constant colours (registers 0x00C3 and
+    // 0x00CB), used by layout text draws for foreground and outline tinting.
+    uint32_t TevStage0Constant = 0;
+    uint32_t TevStage1Constant = 0;
 };
 
 enum class CtrSingleScreenScene : uint8_t {
@@ -354,10 +358,16 @@ struct CtrButtonHint {
     CtrScreenPoint Center;
     float Height = 0.0F;
 };
+// Bitmask (bits 0-7) of unlocked world tabs seen on the map's tab bar
+// (0 when the full 8-tab row is not currently visible on screen).
+[[nodiscard]] uint8_t DetectCtrUnlockedWorldTabMask(std::span<const CtrLowerScreenElement> elements,
+                                                    int selectedWorldTab) noexcept;
 // selectedWorldTab: 0-7 or negative (unknown); characterButton: the
-// Mario/Luigi button is on the map's lower screen.
+// Mario/Luigi button is on the map's lower screen; unlockedWorldTabMask:
+// bitmask of unlocked tabs (bits 0-7, default 0xFF when unknown/all unlocked).
 [[nodiscard]] std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene, int selectedWorldTab,
-                                                                    bool characterButton, float wideFactor);
+                                                                    bool characterButton, float wideFactor,
+                                                                    uint8_t unlockedWorldTabMask = 0xFFU);
 // Lower-screen point a tap must hit on the world map to switch between Mario
 // and Luigi (the button exists once Luigi is unlocked).
 [[nodiscard]] CtrScreenPoint CtrMapCharacterButtonTouchPoint() noexcept;

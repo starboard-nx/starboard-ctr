@@ -295,7 +295,8 @@ inline constexpr uint16_t kCtrMapWorldPreviewRefreshes = 90U;
     return state.Pending >= 0 ? state.Pending : state.Tapped;
 }
 bool ApplyCtrMapWorldShortcut(NativeA32InputFrame& frame, int selectedTab, bool allowed,
-                              bool guestRefreshWillConsume, CtrMapWorldShortcutState& state, bool ready = true) noexcept;
+                              bool guestRefreshWillConsume, CtrMapWorldShortcutState& state, bool ready = true,
+                              uint8_t unlockedTabMask = 0xFFU) noexcept;
 
 // Titles that do not read ZL and ZR (made for the original 3DS): ZL also
 // presses L and ZR also presses R (ctr_title_profile.h, ZlZrAsShoulders).

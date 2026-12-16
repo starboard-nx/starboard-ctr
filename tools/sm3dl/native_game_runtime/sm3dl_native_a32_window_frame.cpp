@@ -1151,7 +1151,7 @@ bool NativeA32WindowSession::RunFrame() {
     buttonHints = Sm3dlNativeGame::CtrSingleScreenButtonHints(
         composer.MapFadeActive() ? Sm3dlNativeGame::CtrSingleScreenScene::Map : composer.Scene(),
         composer.SelectedWorldTab(), composer.CharacterButtonShown(),
-        buttonHintWideFactor);
+        buttonHintWideFactor, composer.UnlockedWorldTabMask());
     hasVisibleButtonHints = !buttonHints.empty();
   }
   const int bottomScreenStyleNow =
@@ -3329,7 +3329,8 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
                        Sm3dlNativeGame::CtrSingleScreenScene::Map;
     Sm3dlNativeGame::ApplyCtrMapWorldShortcut(
         inputFrame, singleScreenComposerStorage->SelectedWorldTab(), onMap, true,
-        mapWorldShortcutState, singleScreenComposerStorage->MapSettled());
+        mapWorldShortcutState, singleScreenComposerStorage->MapSettled(),
+        singleScreenComposerStorage->UnlockedWorldTabMask());
     singleScreenComposerStorage->SetMapTabPreview(
         Sm3dlNativeGame::CtrMapWorldPreviewTab(mapWorldShortcutState));
   }
