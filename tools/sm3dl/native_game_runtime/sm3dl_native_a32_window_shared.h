@@ -6,6 +6,7 @@
 #include "sm3dl_native_a32_window.h"
 #include "ctr_library_natives.h"
 #include "ctr_widescreen_frustum.h"
+#include "ctr_sm3dl_cheats.h"
 #include "three_ds_sdl_controller.h"
 #include "sm3dl_prebackend_budget.h"
 #include "sm3dl_cpu_phase_probe.h"
@@ -329,6 +330,7 @@ struct NativeCandidateDispatchState {
   Sm3dlNativeGame::NativeA32PolledButtonLatch StartButtonLatch;
   std::vector<Sm3dlNativeGame::CtrLibraryNativeEntry> LibraryNatives;
   Sm3dlNativeGame::CtrWidescreenFrustum *WidescreenFrustum = nullptr;
+  Sm3dlNativeGame::CtrSm3dlCheats *Sm3dlCheats = nullptr;
   uint32_t SampleState = 0xA32C0DE1U;
   uint64_t Calls = 0;
   uint64_t Samples = 0;

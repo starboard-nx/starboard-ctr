@@ -24,6 +24,20 @@ bool ExecuteLibraryNative(uint32_t pc, sm3dl::recomp::a32::GuestState &state,
       return true;
     }
   }
+  if (dispatch.Sm3dlCheats != nullptr &&
+      dispatch.Sm3dlCheats->HandlesPc(pc)) {
+    uint32_t next = 0U;
+    if (dispatch.Sm3dlCheats->ExecuteHook(pc, state, memory, &next)) {
+      if (result != nullptr) {
+        *result = {sm3dl::recomp::a32::ExitKind::Branch, next,
+                   sm3dl::recomp::a32::FallbackReason::None, pc};
+      }
+      if (blocksConsumed != nullptr) {
+        *blocksConsumed = 1U;
+      }
+      return true;
+    }
+  }
   if (dispatch.LibraryNatives.empty()) {
     return false;
   }

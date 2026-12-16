@@ -410,12 +410,14 @@ std::vector<Row> MakeRows() {
                 {"Super Leaf", std::string("3"), 0U},
                 {"Statue Leaf", std::string("4"), 0U},
                 {"Boomerang", std::string("5"), 0U},
+                {"Super Star", std::string("6"), 0U},
+                {"Propeller Box", std::string("7"), 0U},
             };
             const auto text = ReadSetting("cheat_reserve_item", "SM3DL_CHEAT_RESERVE_ITEM");
             int value = 0;
             if (text.has_value() && !text->empty()) {
                 const long parsed = std::strtol(text->c_str(), nullptr, 10);
-                if (parsed >= 1L && parsed <= 5L) value = static_cast<int>(parsed);
+                if (parsed >= 1L && parsed <= 7L) value = static_cast<int>(parsed);
             }
             row.Configured = row.Current = value;
             rows.push_back(std::move(row));
@@ -1266,7 +1268,7 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "cheat_freeze_timer") state.Cheats.FreezeTimer = row.Current == 1;
     if (row.Key == "cheat_inf_coins") state.Cheats.InfiniteCoins = row.Current == 1;
     if (row.Key == "cheat_reserve_item") {
-        state.Cheats.ReserveItem = static_cast<uint8_t>(std::clamp(row.Current, 0, 5));
+        state.Cheats.ReserveItem = static_cast<uint8_t>(std::clamp(row.Current, 0, 7));
     }
     if (row.Key == "rumble") {
         const auto strength = static_cast<StarboardCtr::RumbleStrength>(
@@ -2295,7 +2297,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     if (const Row* row = state.TheMenu.Find("cheat_freeze_timer")) state.Cheats.FreezeTimer = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("cheat_inf_coins")) state.Cheats.InfiniteCoins = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("cheat_reserve_item")) {
-        state.Cheats.ReserveItem = static_cast<uint8_t>(std::clamp(row->Current, 0, 5));
+        state.Cheats.ReserveItem = static_cast<uint8_t>(std::clamp(row->Current, 0, 7));
     }
     if (const Row* row = state.TheMenu.Find("rumble")) {
         StarboardCtr::HdRumble::SetStrength(static_cast<StarboardCtr::RumbleStrength>(

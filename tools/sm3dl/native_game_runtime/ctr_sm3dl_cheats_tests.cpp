@@ -81,6 +81,12 @@ struct FakeMemory {
         return true;
     }
 
+    bool Write32(uint32_t addr, uint32_t val) noexcept {
+        std::array<uint8_t, 4> b{};
+        std::memcpy(b.data(), &val, sizeof(val));
+        return WriteHostBytes(addr, b);
+    }
+
     void PutU32(uint32_t addr, uint32_t v) {
         MapRange(addr, 4U);
         std::array<uint8_t, 4> b{};
@@ -216,6 +222,158 @@ int main() {
         sim.Mem.PutS32(sim.SceneState + 0x18U, 2200);
         cheats.Update(sim.Mem, cfg);
         Require(sim.Mem.GetS32(sim.SceneState + 0x18U) == 2200, "new course latches fresh timer 2200");
+        // 4. Custom reserve items (Super Star = 6, Propeller Box = 7) patch vtables,
+        //    use native slot 1, route stage init & drops cleanly, and restore on off.
+        {
+            const auto& info = CtrSm3dlCheats::kKnownBuilds[build];
+            sim.Mem.PutU32(info.PartsMakeActorDeadSlot, info.PartsMakeActorDeadPc);
+            sim.Mem.PutU32(info.KinokoAppearFromStockSlot, info.KinokoAppearFromStockPc);
+            sim.Mem.PutU32(info.ItemStockModelTableSlot0, info.KinokoSuperStr);
+
+            CtrSm3dlCheats customCheats;
+            CtrSm3dlCheatConfig starCfg{};
+            starCfg.ReserveItem = CtrSm3dlCheats::kReserveSuperStar;
+            customCheats.Update(sim.Mem, starCfg);
+            Require(sim.Mem.GetU8(sim.FileSlot1 + 0x08U) == CtrSm3dlCheats::kReserveMushroom,
+                    "Super Star must ride native slot 1 in active file");
+            Require(sim.Mem.GetS32(sim.SceneState + 0x08U) == CtrSm3dlCheats::kReserveMushroom,
+                    "Super Star must ride native slot 1 in scene state");
+            uint32_t partsSlot = 0U, kinokoSlot = 0U;
+            sim.Mem.Read32(info.PartsMakeActorDeadSlot, &partsSlot);
+            sim.Mem.Read32(info.KinokoAppearFromStockSlot, &kinokoSlot);
+            Require(partsSlot == CtrSm3dlCheats::kStageInitPrePc,
+                    "PartsModel::makeActorDead slot must redirect to kStageInitPrePc");
+            Require(kinokoSlot == CtrSm3dlCheats::kReserveDropPrePc,
+                    "KinokoSuper::appearFromStock slot must redirect to kReserveDropPrePc");
+
+            struct FakeState { std::array<uint32_t, 16> r{}; };
+            FakeState st{};
+            const uint32_t kStack = 0x0FFFF800U;
+            sim.Mem.MapRange(kStack - 0x100U, 0x100U);
+            const uint32_t kInitInfo = 0x09100000U;
+            const uint32_t kItemGen = 0x09200000U;
+            const uint32_t kItemStockRaw = 0x09201008U;
+            const uint32_t kProp0 = 0x09300000U;
+            const uint32_t kProp1 = 0x09300200U;
+            sim.Mem.MapRange(kProp0, 0x80U);
+            sim.Mem.MapRange(kProp1, 0x80U);
+            sim.Mem.PutU32(kProp0, info.BlockPropellerVtable);
+            sim.Mem.PutU32(kProp0 + 0x54U, 1U); // dead
+            sim.Mem.PutU32(kProp1, info.BlockPropellerVtable);
+            sim.Mem.PutU32(kProp1 + 0x54U, 1U); // dead
+
+            // Drive stage-init trampoline end-to-end.
+            st.r[13] = kStack;
+            st.r[14] = info.ItemStockLayoutPartsDeadRetPc;
+            st.r[4] = 0U;
+            st.r[8] = kInitInfo;
+            uint32_t next = 0U;
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitPrePc, st, sim.Mem, &next) &&
+                    next == info.PartsMakeActorDeadPc, "stage init enters original makeActorDead");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterDeadPc, st, sim.Mem, &next) &&
+                    next == info.GetSceneObjPc && st.r[0] == 10U, "queries ItemGenerator (10)");
+            st.r[0] = kItemGen;
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterGetGenPc, st, sim.Mem, &next) &&
+                    next == info.GetSceneObjPc && st.r[0] == 18U, "queries ItemStock (18)");
+            st.r[0] = kItemStockRaw;
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterGetStockPc, st, sim.Mem, &next) &&
+                    next == info.DeclareSuperStarPc && st.r[1] == (kItemStockRaw - 8U),
+                    "declares SuperStar pool owned by ItemStock");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterDeclStarPc, st, sim.Mem, &next) &&
+                    next == info.OperatorNewPc && st.r[0] == CtrSm3dlCheats::kBlockPropellerSize,
+                    "allocates first BlockPropeller");
+            st.r[0] = kProp0;
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterNewPropPc, st, sim.Mem, &next) &&
+                    next == info.BlockPropellerCtorPc, "constructs first BlockPropeller");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterCtorPropPc, st, sim.Mem, &next) &&
+                    next == info.InitActorPc, "initialises first BlockPropeller");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterInitPropPc, st, sim.Mem, &next) &&
+                    next == info.OperatorNewPc, "allocates second BlockPropeller");
+            st.r[0] = kProp1;
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterNewPropPc, st, sim.Mem, &next) &&
+                    next == info.BlockPropellerCtorPc, "constructs second BlockPropeller");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterCtorPropPc, st, sim.Mem, &next) &&
+                    next == info.InitActorPc, "initialises second BlockPropeller");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kStageInitAfterInitPropPc, st, sim.Mem, &next) &&
+                    next == info.ItemStockLayoutPartsDeadRetPc && st.r[13] == kStack,
+                    "stage init restores stack and returns to ItemStockLayout::ctor");
+
+            // Drop Super Star.
+            st.r[13] = kStack;
+            st.r[14] = info.UseStockItemAfterMushroomPc;
+            st.r[5] = kItemStockRaw - 8U;
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kReserveDropPrePc, st, sim.Mem, &next) &&
+                    next == info.AppearSuperStarPc, "Super Star drop calls appearSuperStar");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kReserveDropPostPc, st, sim.Mem, &next) &&
+                    next == info.UseStockItemAfterMushroomPc && st.r[13] == kStack,
+                    "Super Star drop restores stack and returns");
+
+            // Switch to Propeller Box and drop it.
+            CtrSm3dlCheatConfig propCfg{};
+            propCfg.ReserveItem = CtrSm3dlCheats::kReservePropellerBox;
+            customCheats.Update(sim.Mem, propCfg);
+            const uint32_t kPosAddr = 0x09400000U;
+            sim.Mem.PutU32(kPosAddr + 0U, std::bit_cast<uint32_t>(10.0F));
+            sim.Mem.PutU32(kPosAddr + 4U, std::bit_cast<uint32_t>(200.0F));
+            sim.Mem.PutU32(kPosAddr + 8U, std::bit_cast<uint32_t>(30.0F));
+
+            // Wire minimal HitSensorKeepers on PlayerActor and kProp0 so instant-equip
+            // via BlockPropeller::receiveMsg(prop, 3, playerSensor, propBodySensor) is exercised.
+            const uint32_t kPlayer = 0x09500000U;
+            const uint32_t kPlayerKeeper = 0x09500100U;
+            const uint32_t kPlayerArr = 0x09500120U;
+            const uint32_t kPlayerSensor = 0x09500200U;
+            const uint32_t kPropKeeper = 0x09500300U;
+            const uint32_t kPropArr = 0x09500320U;
+            const uint32_t kPropSensor = 0x09500400U;
+            const uint32_t kBodyStr = 0x003BEF4CU;
+            sim.Mem.PutU32(kPlayer + 0x30U, kPlayerKeeper);
+            sim.Mem.PutU32(kPlayerKeeper + 0x04U, 1U);
+            sim.Mem.PutU32(kPlayerKeeper + 0x08U, kPlayerArr);
+            sim.Mem.PutU32(kPlayerArr, kPlayerSensor);
+            sim.Mem.PutU32(kPlayerSensor + 0x04U, 1U); // al::isSensorPlayer == true
+            sim.Mem.PutU32(kProp0 + 0x30U, kPropKeeper);
+            sim.Mem.PutU32(kPropKeeper + 0x04U, 1U);
+            sim.Mem.PutU32(kPropKeeper + 0x08U, kPropArr);
+            sim.Mem.PutU32(kPropArr, kPropSensor);
+            sim.Mem.PutU32(kPropSensor + 0x00U, kBodyStr);
+            const char bodyName[] = "Body";
+            for (uint32_t i = 0U; i < sizeof(bodyName); ++i) {
+                sim.Mem.Bytes[kBodyStr + i] = static_cast<uint8_t>(bodyName[i]);
+            }
+
+            st.r[13] = kStack;
+            st.r[14] = info.UseStockItemAfterMushroomPc;
+            st.r[1] = kPosAddr;
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kReserveDropPrePc, st, sim.Mem, &next) &&
+                    next == info.SetTransPc && st.r[0] == kProp0,
+                    "Propeller drop positions ready BlockPropeller");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kReserveDropAfterSetTransPc, st, sim.Mem, &next) &&
+                    next == info.BlockPropellerAppearPc && st.r[0] == kProp0 &&
+                    st.r[14] == CtrSm3dlCheats::kReserveDropAfterPropAppearPc,
+                    "Propeller drop calls BlockPropeller::appear");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kReserveDropAfterPropAppearPc, st, sim.Mem, &next) &&
+                    next == info.GetPlayerActorPc &&
+                    st.r[14] == CtrSm3dlCheats::kReserveDropAfterPropPlayerPc,
+                    "Propeller drop queries PlayerActor after appear");
+            st.r[0] = kPlayer;
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kReserveDropAfterPropPlayerPc, st, sim.Mem, &next) &&
+                    next == info.BlockPropellerReceiveMsgPc && st.r[0] == kProp0 && st.r[1] == 3U &&
+                    st.r[2] == kPlayerSensor && st.r[3] == kPropSensor &&
+                    st.r[14] == CtrSm3dlCheats::kReserveDropPostPc,
+                    "Propeller drop delivers PlayerTouch msg=3 to equip immediately");
+            Require(customCheats.ExecuteHook(CtrSm3dlCheats::kReserveDropPostPc, st, sim.Mem, &next) &&
+                    next == info.UseStockItemAfterMushroomPc && st.r[13] == kStack,
+                    "Propeller drop restores stack and returns");
+
+            // Turning cheats off cleanly restores both original vtable pointers.
+            CtrSm3dlCheatConfig offCfg{};
+            customCheats.Update(sim.Mem, offCfg);
+            sim.Mem.Read32(info.PartsMakeActorDeadSlot, &partsSlot);
+            sim.Mem.Read32(info.KinokoAppearFromStockSlot, &kinokoSlot);
+            Require(partsSlot == info.PartsMakeActorDeadPc && kinokoSlot == info.KinokoAppearFromStockPc,
+                    "disabling reserve cheat restores original vtable entries");
+        }
     }
 
     // 3. Unknown build fails signature check and never writes guest memory.

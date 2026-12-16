@@ -869,7 +869,9 @@ void NativeA32WindowSession::UpdateSm3dlCheats(
   const auto cfg = Sm3dlNativeGame::SettingsMenuRuntime::Sm3dlCheats();
   if (!cfg.AnyEnabled()) {
     sm3dlCheats.ResetTimerLatch();
-    return;
+    if (!sm3dlCheats.HasPatchedHooks()) {
+      return;
+    }
   }
   sm3dlCheats.Update(memory, cfg);
 }
