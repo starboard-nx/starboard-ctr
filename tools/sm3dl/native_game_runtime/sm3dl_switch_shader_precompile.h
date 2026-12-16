@@ -80,6 +80,19 @@ bool AppendPartialPrecompileLog(const std::filesystem::path& partPath,
                                                         std::string_view uamIdentity,
                                                         bool fastMath);
 
+// Returns true when an existing stamp matches the compiler, fast-math mode,
+// and game dump sizes with a recipe version in [minCompatibleRecipeVersion,
+// currentRecipeVersion] so OTA updates can skip re-scanning RomFS entirely.
+// Passing 0 for minCompatibleRecipeVersion requires an exact match.
+[[nodiscard]] bool ShaderPrecompileStampIsCompatible(
+    std::string_view stamp,
+    std::string_view uamIdentity,
+    bool fastMath,
+    uint64_t romfsSize,
+    uint64_t codeSize,
+    uint32_t minCompatibleRecipeVersion,
+    uint32_t currentRecipeVersion = kSwitchShaderPrecompileRecipeVersion);
+
 // Estimates remaining precompile seconds accounting for vertex stages being
 // substantially heavier than fragment stages (~4x on Switch A57) so the initial
 // ETA does not overestimate by 4x while compiling the opening vertex batch.

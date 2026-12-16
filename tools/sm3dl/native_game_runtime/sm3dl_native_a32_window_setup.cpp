@@ -1868,24 +1868,24 @@ void NativeA32WindowSession::Setup() {
       std::fprintf(stderr, "SM3DL early_frame_slot=%d\n",
                    earlyFrameSlot ? 1 : 0);
     }
-    // config/step_preprepare: default on; content "0" (or SM3DL_STEP_PREPREPARE=0)
-    // disables pacer-wait pre-preparation of the next interpolated step frame.
+    // config/step_preprepare: default off; content "1" (or SM3DL_STEP_PREPREPARE=1)
+    // enables pacer-wait pre-preparation of the next interpolated step frame.
     {
-      stepPrePrepareEnabled = true;
+      stepPrePrepareEnabled = false;
 #if defined(__SWITCH__)
       std::ifstream prePrepFile(
           titleHooks.Identity.SwitchConfigPath("step_preprepare"));
       if (prePrepFile.is_open()) {
         std::string value;
         std::getline(prePrepFile, value);
-        if (!value.empty() && value[0] == '0') {
-          stepPrePrepareEnabled = false;
+        if (!value.empty() && value[0] == '1') {
+          stepPrePrepareEnabled = true;
         }
       }
 #else
       if (const char* env = std::getenv("SM3DL_STEP_PREPREPARE")) {
-        if (env[0] == '0') {
-          stepPrePrepareEnabled = false;
+        if (env[0] == '1') {
+          stepPrePrepareEnabled = true;
         }
       }
 #endif

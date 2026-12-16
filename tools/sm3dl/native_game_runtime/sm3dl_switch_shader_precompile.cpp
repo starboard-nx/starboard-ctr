@@ -24,6 +24,7 @@
 #include <unordered_set>
 
 #if defined(__SWITCH__)
+#include "starboard_title_hooks.h"
 #include <switch.h>
 #endif
 
@@ -2271,6 +2272,43 @@ bool ShaderPrecompileStampMatchesCompiler(std::string_view stamp,
            stamp.find(wantFast) != std::string_view::npos;
 }
 
+bool ShaderPrecompileStampIsCompatible(std::string_view stamp,
+                                       std::string_view uamIdentity,
+                                       bool fastMath,
+                                       uint64_t romfsSize,
+                                       uint64_t codeSize,
+                                       uint32_t minCompatibleRecipeVersion,
+                                       uint32_t currentRecipeVersion) {
+    constexpr std::string_view kPrefix = "recipe=";
+    if (!stamp.starts_with(kPrefix)) {
+        return false;
+    }
+    const size_t spacePos = stamp.find(' ', kPrefix.size());
+    if (spacePos == std::string_view::npos || spacePos == kPrefix.size()) {
+        return false;
+    }
+    uint32_t existingVersion = 0U;
+    for (size_t i = kPrefix.size(); i < spacePos; ++i) {
+        const char ch = stamp[i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const uint32_t digit = static_cast<uint32_t>(ch - '0');
+        if (existingVersion > (UINT32_MAX - digit) / 10U) {
+            return false;
+        }
+        existingVersion = existingVersion * 10U + digit;
+    }
+    const uint32_t effectiveMin =
+        (minCompatibleRecipeVersion == 0U || minCompatibleRecipeVersion > currentRecipeVersion)
+            ? currentRecipeVersion
+            : minCompatibleRecipeVersion;
+    if (existingVersion < effectiveMin || existingVersion > currentRecipeVersion) {
+        return false;
+    }
+    return stamp == BuildShaderPrecompileStamp(uamIdentity, fastMath, romfsSize, codeSize, existingVersion);
+}
+
 double EstimatePrecompileRemainingSeconds(size_t doneVert,
                                           size_t remVert,
                                           double vertElapsedSec,
@@ -2342,16 +2380,22 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const uint64_t codeSize = std::filesystem::is_regular_file(codeBinPath, ec)
                                   ? std::filesystem::file_size(codeBinPath, ec)
                                   : 0U;
+    const std::string uamIdentity = Fast::Deko3d::ShaderCompilerIdentity();
     const std::string expectedStamp = BuildShaderPrecompileStamp(
-        Fast::Deko3d::ShaderCompilerIdentity(), fastMath, romfsSize, codeSize);
+        uamIdentity, fastMath, romfsSize, codeSize);
+    const uint32_t minCompatibleRecipe =
+        StarboardCtr::GetTitleHooks().Identity.MinCompatibleShaderRecipeVersion;
 
-    // Fast path: stamp matches and pack file exists with a valid DKP1 header.
+    // Fast path: stamp matches (or is within the title's compatible recipe range)
+    // and pack file exists with a valid DKP1 header.
+    bool updatingExistingPack = false;
     if (std::filesystem::is_regular_file(packPath, ec) && std::filesystem::file_size(packPath, ec) >= 16U) {
         std::ifstream sf(stampPath, std::ios::binary);
         if (sf) {
             const std::string existingStamp((std::istreambuf_iterator<char>(sf)),
                                             std::istreambuf_iterator<char>());
-            if (existingStamp == expectedStamp) {
+            if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
+                                                  minCompatibleRecipe)) {
                 uint32_t magic = 0U;
                 std::ifstream pf(packPath, std::ios::binary);
                 if (pf.read(reinterpret_cast<char*>(&magic), sizeof(magic)) &&
@@ -2360,6 +2404,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                     return true;
                 }
             }
+            updatingExistingPack = ShaderPrecompileStampMatchesCompiler(existingStamp, uamIdentity, fastMath);
         }
     }
 
@@ -2382,7 +2427,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const ScopedSwitchFastLoadBoost boostGuard(true);
 
     const auto totalStart = std::chrono::steady_clock::now();
-    SwitchLoadingScreen::Instance().SetStage("preparing_shaders", "First-time setup: scanning game data...");
+    SwitchLoadingScreen::Instance().SetStage(
+        "preparing_shaders",
+        updatingExistingPack ? "Updating shader cache: scanning game data..."
+                             : "First-time setup: scanning game data...");
 
     std::vector<StaticPrecompileShaderJob> jobs;
     StaticPrecompileExtractionStats extractStats;
@@ -2478,6 +2526,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         const std::filesystem::path* PartPath = nullptr;
         size_t TotalJobs = 0U;
         size_t AlreadyDone = 0U;
+        bool UpdatingExistingPack = false;
         std::atomic<bool> Cancel{false};
         std::atomic<bool> Done{false};
         std::atomic<size_t> CompiledOk{0U};
@@ -2490,6 +2539,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     ctx.PartPath = &partPath;
     ctx.TotalJobs = jobs.size();
     ctx.AlreadyDone = reusedCount;
+    ctx.UpdatingExistingPack = updatingExistingPack;
 
     if (!pending.empty()) {
         auto workerEntry = [](void* arg) {
@@ -2553,18 +2603,20 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                     char detail[112];
                     const double elapsed = std::chrono::duration<double>(now - compileStart).count();
                     const size_t remaining = pendingTotal - (i + 1U);
+                    const char* phaseLabel =
+                        c->UpdatingExistingPack ? "Updating shader cache" : "First-time setup";
                     if (i + 1U >= 12U && remaining > 0U && elapsed >= 0.5) {
                         const double remSec = EstimatePrecompileRemainingSeconds(
                             doneVert, pendingVert - doneVert, vertElapsedSec,
                             doneFrag, pendingFrag - doneFrag, fragElapsedSec);
                         const unsigned eta = static_cast<unsigned>(std::max(1.0, std::ceil(remSec)));
                         std::snprintf(detail, sizeof(detail),
-                                      "First-time setup: %u%% (%zu / %zu) - ~%us left",
-                                      pct, doneNow, total, eta);
+                                      "%s: %u%% (%zu / %zu) - ~%us left",
+                                      phaseLabel, pct, doneNow, total, eta);
                     } else {
                         std::snprintf(detail, sizeof(detail),
-                                      "First-time setup: %u%% (%zu / %zu)",
-                                      pct, doneNow, total);
+                                      "%s: %u%% (%zu / %zu)",
+                                      phaseLabel, pct, doneNow, total);
                     }
                     SwitchLoadingScreen::Instance().SetProgress(barFrac, detail);
                 }

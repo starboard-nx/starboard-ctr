@@ -789,6 +789,16 @@ enum class PicaDirectSnapshotAction : uint8_t {
     return ShouldArmDirectSnapshot(colorAddressShared, mode);
 }
 
+// Latch a target as a persistently shared output only when it is used as a
+// non-primary presentation (PiP/overlay) or a sub-rectangle slice inside a
+// shared framebuffer (InputLineOffset != 0). Do not latch on AA/widescreen
+// dimension differences or single-frame SharedColorTarget hints, which would
+// defeat zero-copy direct scanout on exclusive primary targets.
+[[nodiscard]] constexpr bool ShouldLatchSharedOutputTarget(
+    Renderer3ds::PicaPresentationMode mode, uint32_t inputLineOffset) noexcept {
+    return mode != Renderer3ds::PicaPresentationMode::Replace || inputLineOffset != 0U;
+}
+
 struct PicaScanoutUvParams {
     float Flip = 0.0F;
     float Reserved = 0.0F;

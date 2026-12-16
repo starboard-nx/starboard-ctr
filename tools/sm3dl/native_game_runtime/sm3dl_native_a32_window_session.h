@@ -602,9 +602,9 @@ private:
   std::optional<std::chrono::steady_clock::time_point>
   PublishedPresentationDeadline(uint64_t serial) const;
   // Adaptive pacer-wait pre-preparation of the next interpolated step frame
-  // (config/step_preprepare, default on). Declared before renderStream so
-  // destruction drains the render thread before these synchronization objects.
-  bool stepPrePrepareEnabled = true;
+  // (config/step_preprepare, opt-in via "1"). Declared before renderStream so
+  // destruction drains the render thread before these synchronisation objects.
+  bool stepPrePrepareEnabled = false;
   std::mutex prePrepareMutex;
   std::condition_variable prePrepareCv;
   bool prePrepareClosed = false;

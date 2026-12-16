@@ -132,6 +132,22 @@ void RunSyntheticTests() {
     Require(!Sm3dlNativeGame::ShaderPrecompileStampMatchesCompiler(v1Fast, "", true),
             "empty compiler identity must not match");
 
+    // Verify compatible-recipe stamp checks for zero-wait OTA upgrades.
+    const std::string v2Fast = Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, 2U);
+    const std::string v6Fast = Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, 6U);
+    Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(v6Fast, "abc123", true, 300U, 100U, 0U, 6U),
+            "exact recipe version must match when minCompatible is 0");
+    Require(!Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(v2Fast, "abc123", true, 300U, 100U, 0U, 6U),
+            "older recipe version must not match when minCompatible is 0");
+    Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(v2Fast, "abc123", true, 300U, 100U, 2U, 6U),
+            "older recipe version at minCompatible must skip re-scan");
+    Require(!Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(v1Fast, "abc123", true, 300U, 100U, 2U, 6U),
+            "recipe version below minCompatible must trigger upgrade");
+    Require(!Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(v2Fast, "def456", true, 300U, 100U, 2U, 6U),
+            "different UAM compiler must not be treated as compatible");
+    Require(!Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(v2Fast, "abc123", true, 301U, 100U, 2U, 6U),
+            "changed romfs size must invalidate compatible stamp");
+
     // 4. BCH material TEV extraction from standalone .bch and SARC-wrapped .szs.
     {
         auto pushLe16 = [](std::vector<uint8_t>& buf, uint16_t v) {

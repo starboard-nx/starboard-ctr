@@ -549,6 +549,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mLastVertexUniforms.ClearExternalPointers();
     mReplacementBytesThisFrame = 0U;
     mUpscaleBytesThisFrame = 0U;
+    mPackResolvesThisFrame = 0U;
     const bool packActive = TexturePackActive();
     if (packActive != mLastTexturePackActive) {
         mLastTexturePackActive = packActive;
@@ -700,6 +701,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 entry.PackPending = false;
                 return 0U;
             }
+            // Pace deferred texture-pack hashing across frames so finishing
+            // background pack indexing never stalls rendering with a burst of
+            // synchronous base-level decodes on one frame.
+            constexpr uint32_t kMaxPackResolvesPerFrame = 2U;
+            if (mPackResolvesThisFrame >= kMaxPackResolvesPerFrame) {
+                return 0U;
+            }
+            ++mPackResolvesThisFrame;
             const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
             if (baseBytes == 0U || baseBytes > view.NativeBytes.size()) {
                 entry.PackNeedsResolve = false;

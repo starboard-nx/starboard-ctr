@@ -47,6 +47,10 @@ struct TitleIdentity {
     std::string_view TitleFontName = "MarioFont32.bcfnt";
     std::string_view TextFontName = "MessageFont18.bcfnt";
     std::string_view SmallFontName = "MessageFont14.bcfnt";
+    // Minimum existing shader precompile recipe version accepted without
+    // re-scanning RomFS on OTA updates. 0 requires an exact match to
+    // kSwitchShaderPrecompileRecipeVersion.
+    uint32_t MinCompatibleShaderRecipeVersion = 0U;
 
     // GameFontArchive, then each non-empty fallback.
     [[nodiscard]] std::vector<std::string_view> GameFontArchives() const {

@@ -1394,9 +1394,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         }
         return reject(plan.Error, key);
     }
-    if (transfer.SharedColorTarget ||
-        transfer.PresentationMode != GfxNativePicaPresentationMode::Replace ||
-        plan.OutputWidth != key->Width || plan.OutputHeight != key->Height) {
+    if (ShouldLatchSharedOutputTarget(transfer.PresentationMode, transfer.InputLineOffset)) {
         source->SharedOutput = true;
     }
     const bool sharedColorTarget =

@@ -909,6 +909,12 @@ void TestTransferAndScanout() {
   Require(ShouldArmDirectSnapshot(
               false, Fast::Renderer3ds::PicaPresentationMode::PictureInPictureTopRight),
           "top-right PiP secondary screen arms CoW display snapshot");
+  Require(!ShouldLatchSharedOutputTarget(Fast::Renderer3ds::PicaPresentationMode::Replace, 0U),
+          "exclusive primary target does not latch SharedOutput regardless of AA/widescreen scale");
+  Require(ShouldLatchSharedOutputTarget(Fast::Renderer3ds::PicaPresentationMode::Replace, 80U),
+          "sub-rectangle shared framebuffer slice latches SharedOutput");
+  Require(ShouldLatchSharedOutputTarget(Fast::Renderer3ds::PicaPresentationMode::PictureInPicture, 0U),
+          "PiP secondary presentation latches SharedOutput");
   transfer.Flags = 0;
   transfer.OutputWidth = 240;
   plan = PlanPicaTransfer(transfer, 240, 400, 3.0F, 3.0F, 720, 1200);
