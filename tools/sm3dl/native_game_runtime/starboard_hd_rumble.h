@@ -125,7 +125,7 @@ struct DspVoiceStartInfo {
     uint64_t waveformHash) noexcept;
 
 // Computes stereo Left/Right haptic multipliers from 3DS DSP front L/R gains.
-// Keeps centered sounds balanced while preserving tactile stereo imaging and
+// Keeps centred sounds balanced while preserving tactile stereo imaging and
 // gently attenuating distant/quiet sources (returns false when below audible
 // threshold).
 [[nodiscard]] bool ComputeStereoHapticGains(

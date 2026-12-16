@@ -177,7 +177,7 @@ cmake --build /tmp/shader-pack
 | **2. First Boot** | Check `stderr.log` for `[ctr-host] srv:GetServiceHandle(...)` stub logs (`StubUnknownServices = true`) |
 | **3. Graphics & Audio** | Verify PICA draws in `deko3d.txt`, `0` shader failures, `48 kHz` DSP output |
 | **4. 60 fps & HUD** | Tune single-screen layout (`ctr_single_screen_layout.cpp`), controller shortcuts, and camera/interpolation hooks |
-| **5. Profile & Optimize** | Run `--aot-sample-profile` to identify top ARM32 functions; upstream generic wins into `starboard-recomp` |
+| **5. Profile & Optimise** | Run `--aot-sample-profile` to identify top ARM32 functions; upstream generic wins into `starboard-recomp` |
 
 ---
 

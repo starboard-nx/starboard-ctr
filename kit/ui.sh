@@ -5,7 +5,7 @@
 # Palette (matching starboard-nx/.github/assets/starboard-nx-banner.svg):
 #   Port / Joy-Con Red:      #FF3B4E  (left horizon bar, errors)
 #   Starboard / Joy-Con Cyan:#00C3E3  (right horizon bar, step badges)
-#   Sail White:              #F8FAFC  (center horizon bar, headings)
+#   Sail White:              #F8FAFC  (centre horizon bar, headings)
 #   Lantern / Star Gold:     #FACC15  (star mark, warnings, highlights)
 #   Ocean Blue:              #38BDF8  (product title)
 #   Slate:                   #64748B  (muted notes, brackets)
