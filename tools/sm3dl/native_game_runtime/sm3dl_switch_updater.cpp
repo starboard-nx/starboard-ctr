@@ -264,6 +264,40 @@ bool ValidateSwitchReleaseUrl(std::string_view url) noexcept {
     return true;
 }
 
+bool ValidateSwitchReleasesApiUrl(std::string_view url) noexcept {
+    if (url.size() < 28U || url.size() > kSwitchUpdaterMaxUrlChars) {
+        return false;
+    }
+    constexpr std::string_view kAllowedPrefixes[] = {
+        "https://api.github.com/repos/",
+#if defined(SM3DL_SWITCH_UPDATER_LOCAL_TEST)
+        SM3DL_SWITCH_UPDATER_LOCAL_TEST_PREFIX,
+#endif
+    };
+    bool prefixOk = false;
+    for (std::string_view prefix : kAllowedPrefixes) {
+        if (url.starts_with(prefix) && url.size() > prefix.size()) {
+            prefixOk = true;
+            break;
+        }
+    }
+    if (!prefixOk) {
+        return false;
+    }
+    for (unsigned char c : url) {
+        if (c <= 0x20U || c >= 0x7FU || c == '\\') {
+            return false;
+        }
+    }
+    const size_t queryOrFrag = url.find_first_of("?#");
+    const std::string_view pathPart =
+        queryOrFrag == std::string_view::npos ? url : url.substr(0U, queryOrFrag);
+    if (pathPart.find("..") != std::string_view::npos) {
+        return false;
+    }
+    return true;
+}
+
 std::string DeriveSwitchPrereleaseManifestUrl(std::string_view stableUrl) {
     constexpr std::string_view kLatestSegment = "/releases/latest/download/";
     constexpr std::string_view kPrereleaseSegment = "/releases/download/prerelease/";
@@ -277,6 +311,129 @@ std::string DeriveSwitchPrereleaseManifestUrl(std::string_view stableUrl) {
     out.append(kPrereleaseSegment);
     out.append(stableUrl.substr(pos + kLatestSegment.size()));
     return out;
+}
+
+std::string DeriveSwitchReleasesApiUrl(std::string_view releaseUrl) {
+    constexpr std::string_view kGithubPrefix = "https://github.com/";
+    if (!releaseUrl.starts_with(kGithubPrefix)) {
+        return {};
+    }
+    const std::string_view rest = releaseUrl.substr(kGithubPrefix.size());
+    const size_t relPos = rest.find("/releases/");
+    if (relPos == std::string_view::npos || relPos == 0U) {
+        return {};
+    }
+    const std::string_view ownerRepo = rest.substr(0U, relPos);
+    const size_t slash = ownerRepo.find('/');
+    if (slash == std::string_view::npos || slash == 0U || slash + 1U >= ownerRepo.size() ||
+        ownerRepo.find('/', slash + 1U) != std::string_view::npos) {
+        return {};
+    }
+    return "https://api.github.com/repos/" + std::string(ownerRepo) + "/releases?per_page=15";
+}
+
+std::string ExtractSwitchManifestAssetName(std::string_view releaseUrl) {
+    const size_t queryOrFrag = releaseUrl.find_first_of("?#");
+    if (queryOrFrag != std::string_view::npos) {
+        releaseUrl = releaseUrl.substr(0U, queryOrFrag);
+    }
+    const size_t slash = releaseUrl.rfind('/');
+    if (slash == std::string_view::npos || slash + 1U >= releaseUrl.size()) {
+        return {};
+    }
+    return std::string(releaseUrl.substr(slash + 1U));
+}
+
+bool ParseSwitchReleasesApiJson(std::string_view jsonText,
+                                std::string_view expectedManifestAsset,
+                                std::vector<SwitchReleaseListEntry>& out,
+                                std::string* error) {
+    out.clear();
+    if (expectedManifestAsset.empty()) {
+        return SetError(error, "expected manifest asset name is empty");
+    }
+    nlohmann::json root;
+    try {
+        root = nlohmann::json::parse(jsonText.begin(), jsonText.end());
+    } catch (const std::exception& ex) {
+        return SetError(error, std::string("invalid releases JSON: ") + ex.what());
+    }
+    if (!root.is_array()) {
+        return SetError(error, "releases JSON root must be an array");
+    }
+    auto equalsAsciiIgnoreCase = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0U; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto deriveLabel = [](std::string_view tag, std::string_view name, bool pre) -> std::string {
+        if (pre) {
+            const size_t open = name.rfind('(');
+            const size_t close = open != std::string_view::npos ? name.find(')', open + 1U) : std::string_view::npos;
+            if (open != std::string_view::npos && close != std::string_view::npos && close > open + 1U) {
+                const std::string_view inside = name.substr(open + 1U, close - open - 1U);
+                SwitchSemver parsed{};
+                if (ParseSwitchSemver(inside, parsed)) {
+                    return std::string(inside);
+                }
+            }
+        }
+        return std::string(tag);
+    };
+    constexpr size_t kMaxEntries = 15U;
+    for (const auto& item : root) {
+        if (out.size() >= kMaxEntries) break;
+        if (!item.is_object()) continue;
+        if (item.contains("draft") && item["draft"].is_boolean() && item["draft"].get<bool>()) {
+            continue;
+        }
+        if (!item.contains("tag_name") || !item["tag_name"].is_string()) continue;
+        const std::string tag = item["tag_name"].get<std::string>();
+        if (tag.empty()) continue;
+        const std::string name =
+            (item.contains("name") && item["name"].is_string()) ? item["name"].get<std::string>() : std::string{};
+        const bool pre = item.contains("prerelease") && item["prerelease"].is_boolean() &&
+                         item["prerelease"].get<bool>();
+        if (!item.contains("assets") || !item["assets"].is_array()) continue;
+        std::string manifestUrl;
+        for (const auto& asset : item["assets"]) {
+            if (!asset.is_object()) continue;
+            if (!asset.contains("name") || !asset["name"].is_string() ||
+                !asset.contains("browser_download_url") || !asset["browser_download_url"].is_string()) {
+                continue;
+            }
+            const std::string assetName = asset["name"].get<std::string>();
+            if (!equalsAsciiIgnoreCase(assetName, expectedManifestAsset)) continue;
+            const std::string dlUrl = asset["browser_download_url"].get<std::string>();
+            if (!ValidateSwitchReleaseUrl(dlUrl)) continue;
+            manifestUrl = dlUrl;
+            break;
+        }
+        if (manifestUrl.empty()) continue;
+        bool dup = false;
+        for (const auto& existing : out) {
+            if (existing.ManifestUrl == manifestUrl) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        SwitchReleaseListEntry entry;
+        entry.Tag = tag;
+        entry.Label = deriveLabel(tag, name, pre);
+        entry.ManifestUrl = std::move(manifestUrl);
+        entry.PreRelease = pre;
+        out.push_back(std::move(entry));
+    }
+    if (out.empty()) {
+        return SetError(error, "no compatible releases found on GitHub");
+    }
+    return true;
 }
 
 namespace {
@@ -405,7 +562,8 @@ bool SwitchReleaseNroMatchesTitle(std::string_view nroUrl, std::string_view nroF
 }
 
 SwitchUpdateEvaluation EvaluateSwitchUpdate(const SwitchInstalledVersion& installed,
-                                            const SwitchReleaseManifest& manifest) {
+                                            const SwitchReleaseManifest& manifest,
+                                            bool allowDowngrade) {
     const std::string_view nroFilename = StarboardCtr::GetTitleHooks().Identity.NroFilename;
     if (!SwitchReleaseNroMatchesTitle(manifest.NroUrl, nroFilename)) {
         return {SwitchUpdateStatus::Invalid,
@@ -417,15 +575,21 @@ SwitchUpdateEvaluation EvaluateSwitchUpdate(const SwitchInstalledVersion& instal
         !ParseSwitchSemver(manifest.Version, remote)) {
         return {SwitchUpdateStatus::Invalid, "Invalid version format."};
     }
-    if (CompareSwitchSemver(remote, cur) <= 0) {
+    const int cmp = CompareSwitchSemver(remote, cur);
+    if (cmp == 0 || (!allowDowngrade && cmp < 0)) {
         return {SwitchUpdateStatus::UpToDate, "Already up to date (" + installed.Version + ")."};
     }
     if (manifest.TitlePluginAbi != installed.TitlePluginAbi ||
         manifest.MemoryWriteObsAbi != installed.MemoryWriteObsAbi) {
         return {
             SwitchUpdateStatus::RequiresPcRebuild,
-            "Update " + manifest.Version + " changes the title plugin ABI and requires rebuilding " +
+            "Release " + manifest.Version + " changes the title plugin ABI and requires rebuilding " +
                 std::string(StarboardCtr::GetTitleHooks().Identity.PluginFilename) + " on PC."};
+    }
+    if (cmp < 0) {
+        return {
+            SwitchUpdateStatus::Available,
+            "Version " + manifest.Version + " (older release) is compatible with your installed title plugin."};
     }
     return {
         SwitchUpdateStatus::Available,
@@ -1143,6 +1307,29 @@ std::string SwitchUpdaterUiController::ManifestUrl() const {
     return mManifestUrl;
 }
 
+void SwitchUpdaterUiController::SetAllowDowngrade(bool allow) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (mAllowDowngrade == allow) {
+        return;
+    }
+    mAllowDowngrade = allow;
+    if (mPhase == SwitchUpdaterUiPhase::UpToDate ||
+        mPhase == SwitchUpdaterUiPhase::UpdateAvailable ||
+        mPhase == SwitchUpdaterUiPhase::RequiresPcRebuild ||
+        mPhase == SwitchUpdaterUiPhase::Error) {
+        mPhase = SwitchUpdaterUiPhase::Idle;
+        mHasPendingManifest = false;
+        mPendingManifest = {};
+        mErrorMessage.clear();
+        mCancelledNote = false;
+    }
+}
+
+bool SwitchUpdaterUiController::AllowDowngrade() const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mAllowDowngrade;
+}
+
 SwitchUpdaterUiAction SwitchUpdaterUiController::Activate(
     SwitchReleaseManifest* outManifestToInstall) {
     std::lock_guard<std::mutex> lock(mMutex);
@@ -1201,7 +1388,7 @@ void SwitchUpdaterUiController::OnCheckCompleted(bool ok,
         mErrorMessage = error.empty() ? "Could not reach GitHub Releases" : std::string(error);
         return;
     }
-    const SwitchUpdateEvaluation eval = EvaluateSwitchUpdate(mInstalled, manifest);
+    const SwitchUpdateEvaluation eval = EvaluateSwitchUpdate(mInstalled, manifest, mAllowDowngrade);
     switch (eval.Status) {
     case SwitchUpdateStatus::UpToDate:
         mPhase = SwitchUpdaterUiPhase::UpToDate;
@@ -1239,7 +1426,7 @@ bool SwitchUpdaterUiController::OnBackgroundCheckCompleted(bool ok,
     if (mPhase != SwitchUpdaterUiPhase::Idle || !ok) {
         return false;
     }
-    const SwitchUpdateEvaluation eval = EvaluateSwitchUpdate(mInstalled, manifest);
+    const SwitchUpdateEvaluation eval = EvaluateSwitchUpdate(mInstalled, manifest, false);
     switch (eval.Status) {
     case SwitchUpdateStatus::UpToDate:
         mPhase = SwitchUpdaterUiPhase::UpToDate;
@@ -1443,6 +1630,7 @@ SwitchUpdaterUiSnapshot SwitchUpdaterUiController::Snapshot() const {
 namespace {
 
 constexpr uint64_t kMaxManifestBytes = 64ULL * 1024ULL;
+constexpr uint64_t kMaxReleaseListBytes = 512ULL * 1024ULL;
 constexpr int kMaxHttpsRedirects = 5;
 
 struct CurlBufferState {
@@ -1700,9 +1888,14 @@ bool FetchGitHubHttpsBytes(std::string_view url,
                            void* progressUser,
                            const std::atomic<bool>* cancelFlag,
                            std::string* error,
-                           bool silentBackground = false) {
+                           bool silentBackground = false,
+                           bool allowApiHost = false) {
     out.clear();
-    if (!ValidateSwitchReleaseUrl(url)) {
+    const auto urlAllowed = [&](std::string_view candidate) noexcept {
+        return ValidateSwitchReleaseUrl(candidate) ||
+               (allowApiHost && ValidateSwitchReleasesApiUrl(candidate));
+    };
+    if (!urlAllowed(url)) {
         return SetError(error, "URL is not an allowed GitHub HTTPS release URL");
     }
     if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
@@ -1727,7 +1920,7 @@ bool FetchGitHubHttpsBytes(std::string_view url,
 
     std::string currentUrl(url);
     for (int hop = 0; hop <= kMaxHttpsRedirects; ++hop) {
-        if (!ValidateSwitchReleaseUrl(currentUrl)) {
+        if (!urlAllowed(currentUrl)) {
             out.clear();
             return SetError(error, "HTTPS redirect left allowed GitHub release hosts");
         }
@@ -1750,6 +1943,13 @@ bool FetchGitHubHttpsBytes(std::string_view url,
         char curlDetail[CURL_ERROR_SIZE] = {};
         ConfigureGitHubCurl(curl, currentUrl, silentBackground ? 10L : 30L, cancelFlag,
                             silentBackground ? 5L : 15L);
+        curl_slist* headers = nullptr;
+        if (allowApiHost) {
+            headers = curl_slist_append(headers, "Accept: application/vnd.github+json");
+            if (headers != nullptr) {
+                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+            }
+        }
         curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlDetail);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteBytesCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &state);
@@ -1760,6 +1960,9 @@ bool FetchGitHubHttpsBytes(std::string_view url,
         const char* redirectUrl = nullptr;
         curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &redirectUrl);
         const std::string redirectCopy = redirectUrl != nullptr ? std::string(redirectUrl) : std::string();
+        if (headers != nullptr) {
+            curl_slist_free_all(headers);
+        }
         curl_easy_cleanup(curl);
         LogSwitchUpdaterHop("fetch", hop, currentUrl, rc, httpCode, curlDetail);
 
@@ -1935,6 +2138,24 @@ bool FetchSwitchReleaseManifestHttps(std::string_view manifestUrl,
     }
     const std::string_view text(reinterpret_cast<const char*>(body.data()), body.size());
     return ParseSwitchReleaseManifestJson(text, out, error);
+}
+
+bool FetchSwitchReleaseListHttps(std::string_view apiUrl,
+                                 std::string_view manifestAssetName,
+                                 std::vector<SwitchReleaseListEntry>& out,
+                                 std::string* error,
+                                 const std::atomic<bool>* cancelFlag) {
+    out.clear();
+    if (!ValidateSwitchReleasesApiUrl(apiUrl)) {
+        return SetError(error, "Releases API URL is not an allowed GitHub HTTPS URL");
+    }
+    std::vector<uint8_t> body;
+    if (!FetchGitHubHttpsBytes(apiUrl, kMaxReleaseListBytes, 0U, body, nullptr, nullptr, cancelFlag, error,
+                               false, true)) {
+        return false;
+    }
+    const std::string_view text(reinterpret_cast<const char*>(body.data()), body.size());
+    return ParseSwitchReleasesApiJson(text, manifestAssetName, out, error);
 }
 
 bool DownloadAndInstallSwitchUpdateHttps(const SwitchReleaseManifest& manifest,

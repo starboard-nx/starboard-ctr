@@ -180,6 +180,14 @@ struct State {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     std::unique_ptr<SwitchUpdaterUiController> Updater;
     std::thread UpdaterThread;
+    std::thread ReleaseListThread;
+    std::mutex ReleaseListMutex;
+    std::vector<SwitchReleaseListEntry> ReleaseListEntries;
+    bool ReleaseListLoading = false;
+    bool ReleaseListLoaded = false;
+    bool ReleaseListPendingApply = false;
+    std::string ReleaseListError;
+    std::string SelectedReleaseManifestUrl;
     bool DevModeUnlocked = false;
     int DevUnlockTaps = 0;
     bool DevJustUnlocked = false;
@@ -203,6 +211,12 @@ struct State {
 void JoinUpdaterThread(State& state) {
     if (state.UpdaterThread.joinable()) {
         state.UpdaterThread.join();
+    }
+}
+
+void JoinReleaseListThread(State& state) {
+    if (state.ReleaseListThread.joinable()) {
+        state.ReleaseListThread.join();
     }
 }
 
@@ -851,6 +865,18 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
     {
+        // Developer-only version switcher: hidden until dev_mode is unlocked.
+        // Never persisted to disk so a test rollback never pins updates permanently.
+        Row row;
+        row.Key = "update_version";
+        row.Label = "Target version";
+        row.When = Applies::Now;
+        row.Hidden = !Get().DevModeUnlocked;
+        row.Values = {{"Channel latest", std::nullopt, 0U}};
+        row.Configured = row.Current = 0;
+        rows.push_back(std::move(row));
+    }
+    {
         Row row;
         row.Key = "check_updates";
         row.Label = "Update game";
@@ -953,6 +979,7 @@ std::vector<Row> MakeRows() {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     placements.push_back({"auto_update_check", "System", "Check for new releases on launch"});
     placements.push_back({"update_channel", "System", "Receiving stable releases"});
+    placements.push_back({"update_version", "System", "Select any release (including older versions), then press Update game"});
     placements.push_back({"check_updates", "System", "Download and install updates on your Switch"});
 #endif
 
@@ -1246,11 +1273,7 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
 // --- Changes ---------------------------------------------------------------
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-std::string ResolveUpdaterManifestUrl(bool prereleaseChannel) {
-    if (const auto configuredUrl = ReadSetting("update_url", nullptr); configuredUrl.has_value()) {
-        const std::string trimmed = TrimLine(*configuredUrl);
-        if (!trimmed.empty()) return trimmed;
-    }
+std::string ResolveUpdaterBaseStableUrl() {
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
     std::string stableUrl;
 #if defined(SM3DL_SWITCH_UPDATE_MANIFEST_URL)
@@ -1259,6 +1282,18 @@ std::string ResolveUpdaterManifestUrl(bool prereleaseChannel) {
     if (stableUrl.empty() && !titleId.DefaultUpdaterManifestUrl.empty()) {
         stableUrl = std::string(titleId.DefaultUpdaterManifestUrl);
     }
+    return stableUrl;
+}
+
+std::string ResolveUpdaterManifestUrl(bool prereleaseChannel, bool ignoreUrlOverride = false) {
+    if (!ignoreUrlOverride) {
+        if (const auto configuredUrl = ReadSetting("update_url", nullptr); configuredUrl.has_value()) {
+            const std::string trimmed = TrimLine(*configuredUrl);
+            if (!trimmed.empty()) return trimmed;
+        }
+    }
+    const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+    const std::string stableUrl = ResolveUpdaterBaseStableUrl();
     if (prereleaseChannel) {
         if (!titleId.DefaultPrereleaseManifestUrl.empty()) {
             return std::string(titleId.DefaultPrereleaseManifestUrl);
@@ -1268,6 +1303,75 @@ std::string ResolveUpdaterManifestUrl(bool prereleaseChannel) {
         }
     }
     return stableUrl;
+}
+
+void StartReleaseListFetch(State& state) {
+    {
+        std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+        if (state.ReleaseListLoading) return;
+        state.ReleaseListLoading = true;
+        state.ReleaseListError.clear();
+        state.ReleaseListPendingApply = false;
+    }
+    JoinReleaseListThread(state);
+    const std::string stableUrl = ResolveUpdaterBaseStableUrl();
+    const std::string apiUrl = DeriveSwitchReleasesApiUrl(stableUrl);
+    const std::string assetName = ExtractSwitchManifestAssetName(stableUrl);
+    if (apiUrl.empty() || assetName.empty()) {
+        std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+        state.ReleaseListLoading = false;
+        state.ReleaseListError = "No GitHub repository configured";
+        state.ReleaseListPendingApply = true;
+        return;
+    }
+    std::atomic<bool>* cancelFlag = &state.UpdaterCancel;
+    try {
+        state.ReleaseListThread = std::thread([&state, apiUrl, assetName, cancelFlag]() {
+            std::vector<SwitchReleaseListEntry> fetched;
+            std::string err;
+            const bool ok = FetchSwitchReleaseListHttps(apiUrl, assetName, fetched, &err, cancelFlag);
+            std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+            state.ReleaseListLoading = false;
+            if (ok) {
+                state.ReleaseListEntries = std::move(fetched);
+                state.ReleaseListLoaded = true;
+                state.ReleaseListError.clear();
+            } else {
+                state.ReleaseListError = err.empty() ? "Could not fetch releases from GitHub" : err;
+            }
+            state.ReleaseListPendingApply = true;
+        });
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+        state.ReleaseListLoading = false;
+        state.ReleaseListError = "Could not start release fetch thread";
+        state.ReleaseListPendingApply = true;
+    }
+}
+
+void ApplyPendingReleaseList(State& state) {
+    std::vector<SwitchReleaseListEntry> entries;
+    bool loaded = false;
+    {
+        std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+        if (!state.ReleaseListPendingApply) return;
+        state.ReleaseListPendingApply = false;
+        entries = state.ReleaseListEntries;
+        loaded = state.ReleaseListLoaded;
+    }
+    if (!loaded || entries.empty()) return;
+    std::vector<Value> values;
+    values.reserve(entries.size() + 1U);
+    values.push_back({"Channel latest", std::nullopt, 0U});
+    int activeIdx = 0;
+    for (size_t i = 0U; i < entries.size(); ++i) {
+        values.push_back({entries[i].Label, std::nullopt, 0U});
+        if (!state.SelectedReleaseManifestUrl.empty() &&
+            entries[i].ManifestUrl == state.SelectedReleaseManifestUrl) {
+            activeIdx = static_cast<int>(i + 1U);
+        }
+    }
+    (void)state.TheMenu.ReplaceRowValues("update_version", std::move(values), activeIdx);
 }
 #endif
 
@@ -1290,14 +1394,56 @@ void Apply(State& state, const Change& change) {
                 state.TheMenu.ReplaceRowValues(
                     "update_channel",
                     {{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}, 0);
+                state.TheMenu.SetRowHidden("update_version", false);
+                if (state.Updater != nullptr) {
+                    state.Updater->SetAllowDowngrade(true);
+                }
+                StartReleaseListFetch(state);
                 state.LogLines.push_back("dev_mode=unlocked");
             }
             return;
         }
         state.DevJustUnlocked = false;
-        if (state.Updater != nullptr) {
-            state.Updater->SetManifestUrl(ResolveUpdaterManifestUrl(row.Current == 1));
+        state.SelectedReleaseManifestUrl.clear();
+        if (const Row* verRow = state.TheMenu.Find("update_version"); verRow != nullptr && !verRow->Values.empty()) {
+            (void)state.TheMenu.OverrideAtStart("update_version", 0);
         }
+        if (!state.ConfigDirectory.empty()) {
+            WriteSettingFile(state.ConfigDirectory + "update_url", std::nullopt);
+        }
+        if (state.Updater != nullptr) {
+            state.Updater->SetAllowDowngrade(true);
+            state.Updater->SetManifestUrl(ResolveUpdaterManifestUrl(row.Current == 1, true));
+        }
+    }
+    if (row.Key == "update_version") {
+        if (!state.DevModeUnlocked) return;
+        bool needFetch = false;
+        std::string selectedUrl;
+        {
+            std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+            if (!state.ReleaseListLoaded || state.ReleaseListEntries.empty()) {
+                needFetch = !state.ReleaseListLoading;
+            } else if (row.Current > 0 && static_cast<size_t>(row.Current - 1) < state.ReleaseListEntries.size()) {
+                selectedUrl = state.ReleaseListEntries[static_cast<size_t>(row.Current - 1)].ManifestUrl;
+            }
+        }
+        if (needFetch) {
+            StartReleaseListFetch(state);
+            return;
+        }
+        state.SelectedReleaseManifestUrl = selectedUrl;
+        if (state.Updater != nullptr) {
+            state.Updater->SetAllowDowngrade(true);
+            if (!selectedUrl.empty()) {
+                state.Updater->SetManifestUrl(selectedUrl);
+            } else {
+                const Row* chanRow = state.TheMenu.Find("update_channel");
+                const bool prereleaseChannel = chanRow != nullptr && chanRow->Current == 1;
+                state.Updater->SetManifestUrl(ResolveUpdaterManifestUrl(prereleaseChannel, true));
+            }
+        }
+        return;
     }
     if (row.Key == "check_updates") {
         if (state.Updater == nullptr) return;
@@ -2117,6 +2263,16 @@ void DrawMenu(State& state, float width, float height) {
             missingTexturePack = true;
             chipText = "Stable";
         }
+        if (row.Key == "update_version" && row.Values.size() <= 1U) {
+            bool loading = false;
+            bool hasErr = false;
+            {
+                std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+                loading = state.ReleaseListLoading;
+                hasErr = !state.ReleaseListError.empty();
+            }
+            chipText = loading ? "Loading..." : (hasErr ? "Retry" : "Load list");
+        }
         if (row.Key == "check_updates" && updaterSnap.has_value()) {
             chipText = updaterSnap->ChipText.c_str();
             if (updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading) {
@@ -2361,9 +2517,26 @@ void DrawMenu(State& state, float width, float height) {
                     note = "Receiving stable releases";
                 }
             } else if (state.DevJustUnlocked) {
-                note = "Developer options unlocked: pre-release channel available";
+                note = "Developer options unlocked: pre-release channel & version switcher ready";
             } else {
                 note = "Switch between stable releases and test pre-releases";
+            }
+        }
+        if (rows[selected].Key == "update_version") {
+            std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+            if (state.ReleaseListLoading) {
+                note = "Fetching release list from GitHub...";
+            } else if (!state.ReleaseListError.empty() && state.ReleaseListEntries.empty()) {
+                dynamicNote = "Could not load releases: " + state.ReleaseListError;
+                note = dynamicNote.c_str();
+            } else if (state.ReleaseListEntries.empty()) {
+                note = "Press A to load all GitHub releases (including older versions)";
+            } else if (rows[selected].Current == 0) {
+                note = "Following the active update channel - press Left/Right to pick a specific version";
+            } else {
+                dynamicNote = "Ready to install " + rows[selected].Values[static_cast<size_t>(rows[selected].Current)].Name +
+                              " - select Update game below to install";
+                note = dynamicNote.c_str();
             }
         }
         if (rows[selected].Key == "check_updates" && updaterSnap.has_value() && !updaterSnap->NoteText.empty()) {
@@ -2654,6 +2827,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
             SwitchInstalledVersion{appVersion, kSm3dlWholeAotPluginAbiV2,
                                    NativeA32Memory::WriteObservationAbiVersion()},
             manifestUrl);
+        if (state.DevModeUnlocked) {
+            state.Updater->SetAllowDowngrade(true);
+        }
         // Optional silent background update check at launch (default ON).
         const Row* autoRow = state.TheMenu.Find("auto_update_check");
         const bool autoCheckEnabled = autoRow != nullptr && autoRow->Current == 1;
@@ -2732,6 +2908,7 @@ bool Sample(Buttons buttons) {
     state.LastSample = now;
     const bool wasOpen = state.TheMenu.Open();
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+    ApplyPendingReleaseList(state);
     // Pressing B while an update check/download is active cancels it instead of closing the menu.
     // Keep swallowing B until released so cancelling mid-press never closes the menu on the next frame.
     if (state.UpdaterCancelWaitBRelease) {
@@ -2799,8 +2976,20 @@ bool Sample(Buttons buttons) {
         state.LogLines.push_back(std::string("open=") + (state.TheMenu.Open() ? "1" : "0"));
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (state.TheMenu.Open()) {
-            std::lock_guard<std::mutex> lock(state.ToastMutex);
-            state.UpdateToastStarted.reset();
+            {
+                std::lock_guard<std::mutex> lock(state.ToastMutex);
+                state.UpdateToastStarted.reset();
+            }
+            if (state.DevModeUnlocked) {
+                bool shouldFetch = false;
+                {
+                    std::lock_guard<std::mutex> lock(state.ReleaseListMutex);
+                    shouldFetch = !state.ReleaseListLoaded && !state.ReleaseListLoading;
+                }
+                if (shouldFetch) {
+                    StartReleaseListFetch(state);
+                }
+            }
         }
 #endif
     }
@@ -3067,6 +3256,7 @@ void Shutdown() {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     Get().UpdaterCancel.store(true, std::memory_order_release);
     JoinUpdaterThread(Get());
+    JoinReleaseListThread(Get());
 #endif
 }
 

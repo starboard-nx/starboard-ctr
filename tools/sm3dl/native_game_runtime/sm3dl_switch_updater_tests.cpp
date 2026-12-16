@@ -885,6 +885,73 @@ int main() {
             Require(ctrl.Activate() == SwitchUpdaterUiAction::StartCheck,
                     "Activate immediately checks new channel");
         }
+
+        // Developer-mode version switcher: GitHub Releases API parsing + rollback/downgrade.
+        {
+            const std::string apiUrl = DeriveSwitchReleasesApiUrl(
+                "https://github.com/starboard-nx/sm3dl-switch/releases/latest/download/sm3dl-switch-release.json");
+            Require(apiUrl == "https://api.github.com/repos/starboard-nx/sm3dl-switch/releases?per_page=15",
+                    "DeriveSwitchReleasesApiUrl maps GitHub release URL to API endpoint");
+            Require(ValidateSwitchReleasesApiUrl(apiUrl), "ValidateSwitchReleasesApiUrl accepts repo releases endpoint");
+            Require(!ValidateSwitchReleaseUrl(apiUrl), "ValidateSwitchReleaseUrl keeps API host out of NRO downloads");
+            Require(!ValidateSwitchReleasesApiUrl("https://evil.example.com/repos/a/b/releases"),
+                    "ValidateSwitchReleasesApiUrl rejects off-host URLs");
+            Require(ExtractSwitchManifestAssetName(
+                        "https://github.com/starboard-nx/sm3dl-switch/releases/latest/download/sm3dl-switch-release.json") ==
+                        "sm3dl-switch-release.json",
+                    "ExtractSwitchManifestAssetName extracts manifest asset filename");
+
+            const std::string releasesJson = R"JSON([
+                {"tag_name":"draft-tag","name":"Draft","draft":true,"prerelease":false,"assets":[
+                    {"name":"sm3dl-switch-release.json","browser_download_url":"https://github.com/starboard-nx/sm3dl-switch/releases/download/draft-tag/sm3dl-switch-release.json"}
+                ]},
+                {"tag_name":"prerelease","name":"sm3dl-switch Pre-release (0.2.0-rc.2)","draft":false,"prerelease":true,"assets":[
+                    {"name":"sm3dl-switch-release.json","browser_download_url":"https://github.com/starboard-nx/sm3dl-switch/releases/download/prerelease/sm3dl-switch-release.json"}
+                ]},
+                {"tag_name":"v0.1.3","name":"sm3dl-switch v0.1.3","draft":false,"prerelease":false,"assets":[
+                    {"name":"sm3dl-switch-release.json","browser_download_url":"https://github.com/starboard-nx/sm3dl-switch/releases/download/v0.1.3/sm3dl-switch-release.json"}
+                ]},
+                {"tag_name":"v0.1.0-no-manifest","name":"Old","draft":false,"prerelease":false,"assets":[]}
+            ])JSON";
+            std::vector<SwitchReleaseListEntry> parsedList;
+            Require(ParseSwitchReleasesApiJson(releasesJson, "sm3dl-switch-release.json", parsedList, &err),
+                    "ParseSwitchReleasesApiJson parses valid GitHub releases array: " + err);
+            Require(parsedList.size() == 2U, "skips drafts and releases missing manifest asset");
+            Require(parsedList[0].Tag == "prerelease" && parsedList[0].Label == "0.2.0-rc.2" && parsedList[0].PreRelease,
+                    "extracts pre-release semver label from release title");
+            Require(parsedList[1].Tag == "v0.1.3" && parsedList[1].Label == "v0.1.3" && !parsedList[1].PreRelease,
+                    "preserves stable tag label");
+
+            SwitchReleaseManifest oldManifest{};
+            oldManifest.Version = "0.1.3";
+            oldManifest.TitlePluginAbi = 2U;
+            oldManifest.MemoryWriteObsAbi = 3U;
+            oldManifest.NroUrl = "https://github.com/starboard-nx/sm3dl-switch/releases/download/v0.1.3/sm3dl.nro";
+            oldManifest.NroSha256 = std::string(64U, 'b');
+            oldManifest.NroSize = 1024U;
+
+            const SwitchInstalledVersion curRc{"0.2.0-rc.1", 2U, 3U};
+            Require(EvaluateSwitchUpdate(curRc, oldManifest, false).Status == SwitchUpdateStatus::UpToDate,
+                    "default mode never downgrades 0.2.0-rc.1 -> 0.1.3");
+            Require(EvaluateSwitchUpdate(curRc, oldManifest, true).Status == SwitchUpdateStatus::Available,
+                    "developer mode allows ABI-compatible downgrade 0.2.0-rc.1 -> 0.1.3");
+            SwitchReleaseManifest abiBad = oldManifest;
+            abiBad.TitlePluginAbi = 1U;
+            Require(EvaluateSwitchUpdate(curRc, abiBad, true).Status == SwitchUpdateStatus::RequiresPcRebuild,
+                    "developer mode still blocks ABI-incompatible downgrade");
+
+            SwitchUpdaterUiController devCtrl(
+                curRc, "https://github.com/starboard-nx/sm3dl-switch/releases/download/v0.1.3/sm3dl-switch-release.json");
+            devCtrl.SetAllowDowngrade(true);
+            Require(!devCtrl.OnBackgroundCheckCompleted(true, oldManifest),
+                    "background launch check never prompts to downgrade even in dev mode");
+            devCtrl.SetManifestUrl(
+                "https://github.com/starboard-nx/sm3dl-switch/releases/latest/download/sm3dl-switch-release.json");
+            Require(devCtrl.Activate() == SwitchUpdaterUiAction::StartCheck, "manual dev check starts");
+            devCtrl.OnCheckCompleted(true, oldManifest);
+            Require(devCtrl.Snapshot().Phase == SwitchUpdaterUiPhase::UpdateAvailable,
+                    "manual dev check accepts older release for rollback");
+        }
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: " << ex.what() << '\n';
         return 1;

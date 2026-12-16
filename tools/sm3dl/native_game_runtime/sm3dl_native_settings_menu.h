@@ -270,6 +270,29 @@ class Menu {
         }
         return false;
     }
+    bool SetRowHidden(const std::string& key, bool hidden) {
+        for (size_t i = 0U; i < mRows.size(); ++i) {
+            if (mRows[i].Key != key) continue;
+            if (mRows[i].Hidden == hidden) return true;
+            const std::string activeCategory =
+                mActiveCategory < mCategories.size() ? mCategories[mActiveCategory] : std::string{};
+            mRows[i].Hidden = hidden;
+            RebuildCategories();
+            if (!activeCategory.empty()) {
+                for (size_t c = 0U; c < mCategories.size(); ++c) {
+                    if (mCategories[c] == activeCategory) {
+                        mActiveCategory = c;
+                        break;
+                    }
+                }
+            }
+            if (mSelected >= mRows.size() || !Listed(mSelected)) {
+                mSelected = FirstListedInActiveCategory();
+            }
+            return true;
+        }
+        return false;
+    }
     [[nodiscard]] const Row* Find(const std::string& key) const noexcept {
         for (const auto& row : mRows) {
             if (row.Key == key) return &row;

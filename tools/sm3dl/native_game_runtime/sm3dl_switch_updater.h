@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace Sm3dlNativeGame {
 
@@ -29,6 +30,13 @@ struct SwitchReleaseManifest {
     std::string NroSha256;
     uint64_t NroSize = 0U;
     std::string Notes;
+};
+
+struct SwitchReleaseListEntry {
+    std::string Tag;
+    std::string Label;
+    std::string ManifestUrl;
+    bool PreRelease = false;
 };
 
 struct SwitchInstalledVersion {
@@ -91,6 +99,8 @@ class SwitchUpdaterUiController {
 
     void SetManifestUrl(std::string manifestUrl);
     [[nodiscard]] std::string ManifestUrl() const;
+    void SetAllowDowngrade(bool allow);
+    [[nodiscard]] bool AllowDowngrade() const;
     [[nodiscard]] bool OneTapAutoInstall() const noexcept { return mOneTapAutoInstall; }
 
     // Triggered when the player presses A on the updater row.
@@ -126,6 +136,7 @@ class SwitchUpdaterUiController {
     SwitchInstalledVersion mInstalled;
     std::string mManifestUrl;
     bool mOneTapAutoInstall = true;
+    bool mAllowDowngrade = false;
     bool mLaunchedViaForwarder = false;
     SwitchUpdaterUiPhase mPhase = SwitchUpdaterUiPhase::Idle;
     SwitchReleaseManifest mPendingManifest;
@@ -158,11 +169,30 @@ inline constexpr size_t kSwitchUpdaterMaxUrlChars = 4096U;
 // Returns true iff url is an HTTPS GitHub Release asset URL with no whitespace or control bytes.
 [[nodiscard]] bool ValidateSwitchReleaseUrl(std::string_view url) noexcept;
 
+// Returns true iff url is an HTTPS GitHub Releases API endpoint URL
+// ("https://api.github.com/repos/...") with no whitespace, control bytes, or "..".
+[[nodiscard]] bool ValidateSwitchReleasesApiUrl(std::string_view url) noexcept;
+
 // Derives a rolling pre-release manifest URL from a standard GitHub
 // "/releases/latest/download/<asset>" stable manifest URL by rewriting it to
 // "/releases/download/prerelease/<asset>". Returns an empty string if stableUrl
 // does not contain "/releases/latest/download/".
 [[nodiscard]] std::string DeriveSwitchPrereleaseManifestUrl(std::string_view stableUrl);
+
+// Derives the GitHub Releases API URL ("https://api.github.com/repos/<owner>/<repo>/releases?per_page=15")
+// from a GitHub Release download URL ("https://github.com/<owner>/<repo>/releases/...").
+[[nodiscard]] std::string DeriveSwitchReleasesApiUrl(std::string_view releaseUrl);
+
+// Extracts the release manifest filename (final path segment without query string)
+// from a GitHub Release download URL.
+[[nodiscard]] std::string ExtractSwitchManifestAssetName(std::string_view releaseUrl);
+
+// Parses a GitHub Releases API JSON array into SwitchReleaseListEntry records,
+// keeping non-draft releases that contain an asset matching expectedManifestAsset.
+[[nodiscard]] bool ParseSwitchReleasesApiJson(std::string_view jsonText,
+                                              std::string_view expectedManifestAsset,
+                                              std::vector<SwitchReleaseListEntry>& out,
+                                              std::string* error = nullptr);
 
 // Total time limit in seconds for downloading an NRO of nroSize bytes: 120 s
 // plus 32 KiB/s of transfer, at least 180 s. Stalled transfers end earlier
@@ -190,9 +220,12 @@ inline constexpr size_t kSwitchUpdaterMaxUrlChars = 4096U;
 // Decides whether an in-console NRO update can be applied directly, is already
 // current, or requires a PC rebuild of the user's title plugin (ABI mismatch).
 // A release whose NRO is not this title's NroFilename (TitleHooks) is Invalid.
+// When allowDowngrade is true (developer mode), older releases with matching
+// ABIs also return Available so testers can switch back to earlier builds.
 [[nodiscard]] SwitchUpdateEvaluation EvaluateSwitchUpdate(
     const SwitchInstalledVersion& installed,
-    const SwitchReleaseManifest& manifest);
+    const SwitchReleaseManifest& manifest,
+    bool allowDowngrade = false);
 
 // Verifies that bytes match manifest.NroSize, contain a valid Switch NRO0
 // header (magic at +0x10 and valid embedded size at +0x18), and match manifest.NroSha256.
@@ -272,6 +305,14 @@ using SwitchUpdateProgressCallback = void (*)(uint64_t downloadedBytes,
                                                    std::string* error = nullptr,
                                                    const std::atomic<bool>* cancelFlag = nullptr,
                                                    bool silentBackground = false);
+
+// Fetches the GitHub Releases API list over verified HTTPS and parses compatible
+// releases containing manifestAssetName (developer-mode version switcher).
+[[nodiscard]] bool FetchSwitchReleaseListHttps(std::string_view apiUrl,
+                                               std::string_view manifestAssetName,
+                                               std::vector<SwitchReleaseListEntry>& out,
+                                               std::string* error = nullptr,
+                                               const std::atomic<bool>* cancelFlag = nullptr);
 
 // Streams the NRO referenced by manifest directly to targetNroPath.part over
 // verified HTTPS, re-verifies NRO0/ASET + SHA-256 on storage, and atomically
