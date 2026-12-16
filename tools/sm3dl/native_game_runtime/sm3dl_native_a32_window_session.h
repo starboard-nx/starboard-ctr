@@ -56,6 +56,7 @@
 #endif
 #include "sm3dl_native_dynamic_resolution.h"
 #include "sm3dl_native_interpolation_pacing.h"
+#include "sm3dl_native_step_preprepare.h"
 #include "sm3dl_native_reduced_replay.h"
 #include "sm3dl_native_launch_frame_rate.h"
 #include "sm3dl_native_game_bootstrap.h"
@@ -596,6 +597,32 @@ private:
                                    std::chrono::steady_clock::time_point deadline);
   std::optional<std::chrono::steady_clock::time_point>
   PublishedPresentationDeadline(uint64_t serial) const;
+  // Adaptive pacer-wait pre-preparation of the next interpolated step frame
+  // (config/step_preprepare, default on). Declared before renderStream so
+  // destruction drains the render thread before these synchronization objects.
+  bool stepPrePrepareEnabled = true;
+  std::mutex prePrepareMutex;
+  std::condition_variable prePrepareCv;
+  bool prePrepareClosed = false;
+  std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> pendingPrePrepareFrame;
+  Sm3dlNativeGame::VisualStepPrePreparePolicy prePreparePolicy;
+  struct PrePreparedStepState {
+    std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> Frame;
+    const Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan* SampleDrawsBase = nullptr;
+    uint64_t LatestSequence = 0U;
+    int LeadMode = 0;
+    bool TransitionPrepared = false;
+    bool Sampled = false;
+    bool SampleReady = false;
+    float SampleAlpha = 0.0F;
+  };
+  PrePreparedStepState prePreparedStep;
+  void PublishPendingPrePrepare(
+      const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame);
+  void CancelPendingPrePrepare() noexcept;
+  void ClearPrePreparedStep() noexcept;
+  void TryPrePrepareNextStepDuringPacerWait(
+      std::chrono::steady_clock::time_point deadline);
   NativeAudioOutputDiagnostics audioOutputDiagnostics;
   Sm3dlNativeGame::NativePcmContinuityDiagnostics pcmContinuityDiagnostics;
   std::vector<int16_t> pcmDumpSamples;
@@ -791,6 +818,7 @@ private:
     double CadenceHoldSeconds = 0.0;
     double GamePairP90Ms = 0.0;
     uint64_t SupersededFrames = 0;
+    Sm3dlNativeGame::VisualStepPrePrepareStats PrePrepare{};
     // Dynamic resolution (config/dynamic_resolution): on, current and lowest
     // scale, the controller's pair average and its changes.
     bool DrsActive = false;

@@ -211,6 +211,7 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
         return;
     }
     announce(mNextDeadline);
+    now = std::chrono::steady_clock::now();
 
     const auto spinDuration = std::min(mMaximumSpin, period / 8);
     const auto coarseDeadline = mNextDeadline - spinDuration;

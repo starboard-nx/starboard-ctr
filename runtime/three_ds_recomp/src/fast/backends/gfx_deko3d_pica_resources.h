@@ -502,7 +502,7 @@ class PicaResources {
     };
     std::vector<GeometrySlabInfo> mGeometrySlabs;
     SlabPool mGeometrySlabPool{kGeometrySlabBytes};
-    Sm3dl::PicaGeometryRegistry mGeometryRegistry{2048U};
+    Sm3dl::PicaGeometryRegistry mGeometryRegistry{8192U};
     struct VertexLayoutEntry {
         uint64_t Hash = 0;
         uint32_t BufferCount = 0;

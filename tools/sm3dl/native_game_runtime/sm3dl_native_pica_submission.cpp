@@ -33,7 +33,7 @@ namespace Sm3dlNativeGame {
 namespace {
 
 using RuntimeProfileClock = std::chrono::steady_clock;
-constexpr size_t kGeometrySnapshotCacheLimit = 4096U;
+constexpr size_t kGeometrySnapshotCacheLimit = 12288U;
 constexpr size_t kMaximumTextureSnapshotCacheEntries = 65536U;
 constexpr size_t kMaximumSnapshotResourceBytes = 64U << 20U;
 // Bound the persisted raw-copy ownership ledger. Producers accumulate only
@@ -514,6 +514,72 @@ bool Sm3dlNativePicaSubmissionQueue::ConfirmGlobalCert(
   return false;
 }
 
+void Sm3dlNativePicaSubmissionQueue::UnlinkGeometryLru(
+    GeometrySnapshotCacheMap::value_type* node) noexcept {
+  auto* prev = static_cast<GeometrySnapshotCacheMap::value_type*>(
+      node->second.LruPrev);
+  auto* next = static_cast<GeometrySnapshotCacheMap::value_type*>(
+      node->second.LruNext);
+  if (prev != nullptr) {
+    prev->second.LruNext = next;
+  } else if (mGeometryLruHead == node) {
+    mGeometryLruHead = next;
+  }
+  if (next != nullptr) {
+    next->second.LruPrev = prev;
+  } else if (mGeometryLruTail == node) {
+    mGeometryLruTail = prev;
+  }
+  node->second.LruPrev = nullptr;
+  node->second.LruNext = nullptr;
+}
+
+void Sm3dlNativePicaSubmissionQueue::AppendGeometryLruTail(
+    GeometrySnapshotCacheMap::value_type* node) noexcept {
+  node->second.LruPrev = mGeometryLruTail;
+  node->second.LruNext = nullptr;
+  if (mGeometryLruTail != nullptr) {
+    mGeometryLruTail->second.LruNext = node;
+  } else {
+    mGeometryLruHead = node;
+  }
+  mGeometryLruTail = node;
+}
+
+void Sm3dlNativePicaSubmissionQueue::TouchGeometryLru(
+    GeometrySnapshotCacheMap::value_type* node) noexcept {
+  node->second.LastUsedSequence = ++mGeometrySnapshotSequence;
+  if (mGeometryLruTail == node) {
+    return;
+  }
+  UnlinkGeometryLru(node);
+  AppendGeometryLruTail(node);
+}
+
+void Sm3dlNativePicaSubmissionQueue::RebuildGeometryLru() {
+  mGeometryLruHead = nullptr;
+  mGeometryLruTail = nullptr;
+  if (mGeometrySnapshotCache.empty()) {
+    return;
+  }
+  std::vector<GeometrySnapshotCacheMap::value_type*> nodes;
+  nodes.reserve(mGeometrySnapshotCache.size());
+  for (auto& kv : mGeometrySnapshotCache) {
+    kv.second.LruPrev = nullptr;
+    kv.second.LruNext = nullptr;
+    nodes.push_back(&kv);
+  }
+  std::sort(nodes.begin(), nodes.end(),
+            [](const GeometrySnapshotCacheMap::value_type* left,
+               const GeometrySnapshotCacheMap::value_type* right) {
+              return left->second.LastUsedSequence <
+                     right->second.LastUsedSequence;
+            });
+  for (auto* node : nodes) {
+    AppendGeometryLruTail(node);
+  }
+}
+
 bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
     Sm3dlPicaResourceKind kind, uint8_t slot, uint32_t physicalAddress,
     uint32_t firstElement, size_t byteCount, uint64_t &drawGlobalCert,
@@ -540,7 +606,7 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
       ++mRuntimeProfile.GeometrySnapshotVersionHits;
       ++mRuntimeProfile.GeometrySnapshotCacheHits;
     }
-    cachedNode->second.LastUsedSequence = ++mGeometrySnapshotSequence;
+    TouchGeometryLru(cachedNode);
     if (entryOut != nullptr) *entryOut = &cachedNode->second;
 
     resources.emplace_back(kind, slot, physicalAddress, firstElement,
@@ -582,7 +648,7 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
       ++mRuntimeProfile.GeometrySnapshotVersionHits;
       ++mRuntimeProfile.GeometrySnapshotCacheHits;
     }
-    cachedNode->second.LastUsedSequence = ++mGeometrySnapshotSequence;
+    TouchGeometryLru(cachedNode);
     if (entryOut != nullptr) *entryOut = &cachedNode->second;
 
     resources.emplace_back(kind, slot, physicalAddress, firstElement,
@@ -636,15 +702,13 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
   if (!cacheHit) {
     if (cachedNode == nullptr &&
         mGeometrySnapshotCache.size() >= kGeometrySnapshotCacheLimit) {
-      const auto oldest = std::min_element(
-          mGeometrySnapshotCache.begin(), mGeometrySnapshotCache.end(),
-          [](const auto &left, const auto &right) {
-            return left.second.LastUsedSequence < right.second.LastUsedSequence;
-          });
-      if (oldest != mGeometrySnapshotCache.end()) {
-        const size_t evictedHash = GeometrySnapshotKeyHash{}(oldest->first);
-        mGeometrySnapshotL1.Erase(evictedHash, &*oldest);
-        mGeometrySnapshotCache.erase(oldest);
+      if (mGeometryLruHead != nullptr) {
+        auto* oldestNode = mGeometryLruHead;
+        const GeometrySnapshotKey evictedKey = oldestNode->first;
+        const size_t evictedHash = GeometrySnapshotKeyHash{}(evictedKey);
+        UnlinkGeometryLru(oldestNode);
+        mGeometrySnapshotL1.Erase(evictedHash, oldestNode);
+        mGeometrySnapshotCache.erase(evictedKey);
       }
     }
     GeometrySnapshotCacheEntry entry;
@@ -670,11 +734,14 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
       mNextGeometryContentVersion = 1U;
     }
     if (cachedNode != nullptr) {
+      UnlinkGeometryLru(cachedNode);
       cachedNode->second = std::move(entry);
+      AppendGeometryLruTail(cachedNode);
     } else {
       auto [inserted, _] =
           mGeometrySnapshotCache.emplace(key, std::move(entry));
       cachedNode = &*inserted;
+      AppendGeometryLruTail(cachedNode);
       mGeometrySnapshotL1.Insert(l1Set, cachedNode);
     }
     if (certBefore != 0U && sourceWriteGeneration.has_value()) {
@@ -693,7 +760,7 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
       certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
     }
   }
-  cachedNode->second.LastUsedSequence = ++mGeometrySnapshotSequence;
+  TouchGeometryLru(cachedNode);
   if (entryOut != nullptr) *entryOut = &cachedNode->second;
 
   resources.emplace_back(kind, slot, physicalAddress, firstElement,
@@ -2958,6 +3025,7 @@ bool Sm3dlNativePicaSubmissionQueue::RestoreState(
             std::move(restoredTransfers);
         mTextureSnapshotCache = std::move(textureSnapshotCache);
         mGeometrySnapshotCache = std::move(geometrySnapshotCache);
+        RebuildGeometryLru();
         mTextureSnapshotL1.clear();
         mGeometrySnapshotL1.clear();
         ResetSnapshotObservation();

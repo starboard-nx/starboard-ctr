@@ -676,6 +676,129 @@ NativeA32WindowSession::PublishedPresentationDeadline(uint64_t serial) const {
           std::chrono::nanoseconds(ns)));
 }
 
+void NativeA32WindowSession::PublishPendingPrePrepare(
+    const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame) {
+  if (!stepPrePrepareEnabled ||
+      renderStream.CurrentMode() !=
+          Sm3dlNativeGame::NativeRenderCommandStream::Mode::Worker) {
+    return;
+  }
+  {
+    std::lock_guard lock(prePrepareMutex);
+    if (prePrepareClosed) return;
+    pendingPrePrepareFrame = frame;
+  }
+  if (frame != nullptr) {
+    prePrepareCv.notify_one();
+  }
+}
+
+void NativeA32WindowSession::CancelPendingPrePrepare() noexcept {
+  {
+    std::lock_guard lock(prePrepareMutex);
+    prePrepareClosed = true;
+    pendingPrePrepareFrame.reset();
+  }
+  prePrepareCv.notify_all();
+}
+
+void NativeA32WindowSession::ClearPrePreparedStep() noexcept {
+  prePreparedStep = {};
+  std::lock_guard lock(prePrepareMutex);
+  pendingPrePrepareFrame.reset();
+}
+
+void NativeA32WindowSession::TryPrePrepareNextStepDuringPacerWait(
+    std::chrono::steady_clock::time_point deadline) {
+  if (!stepPrePrepareEnabled || !visualInterpolationEnabled ||
+      !latestVisualFrame.has_value() || renderStream.ShutdownRequested()) {
+    return;
+  }
+  const auto wakeCutoff = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double, std::milli>(prePreparePolicy.WakeCutoffMs()));
+  const auto now0 = std::chrono::steady_clock::now();
+  if (now0 + wakeCutoff >= deadline) {
+    ++prePreparePolicy.Stats.EarlyTightDeadline;
+    return;
+  }
+  std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> frame;
+  const uint64_t latestSeq = latestVisualFrame->Sequence;
+  {
+    std::unique_lock lock(prePrepareMutex);
+    if (pendingPrePrepareFrame != nullptr &&
+        pendingPrePrepareFrame->Sequence <= latestSeq) {
+      pendingPrePrepareFrame.reset();
+    }
+    const auto waitLimit = deadline - wakeCutoff;
+    prePrepareCv.wait_until(lock, waitLimit, [&] {
+      return (pendingPrePrepareFrame != nullptr &&
+              pendingPrePrepareFrame->Sequence > latestSeq) ||
+             prePrepareClosed || renderStream.ShutdownRequested();
+    });
+    if (prePrepareClosed || renderStream.ShutdownRequested()) {
+      return;
+    }
+    if (pendingPrePrepareFrame == nullptr ||
+        pendingPrePrepareFrame->Sequence <= latestSeq) {
+      ++prePreparePolicy.Stats.WaitTimedOut;
+      return;
+    }
+    frame = std::move(pendingPrePrepareFrame);
+  }
+  ++prePreparePolicy.Stats.Attempts;
+  const double remainingMs =
+      std::chrono::duration<double, std::milli>(
+          deadline - std::chrono::steady_clock::now())
+          .count();
+  if (!prePreparePolicy.CanStartPrepare(remainingMs)) {
+    ++prePreparePolicy.Stats.SkippedBudget;
+    return;
+  }
+  const auto prepStart = FastClockNow();
+  std::string prepError;
+  if (!Sm3dlNativeGame::ResolveSm3dlPicaDeferredVisualFrame(*frame, &prepError)) {
+    // Let the normal step frame command run resolution and surface the error.
+    return;
+  }
+  const bool transitionPrepared = preparedVisualTransition.Prepare(
+      *latestVisualFrame, *frame, &visualInterpolationTiming);
+  const double prepMs = FastSecondsSince(prepStart) * 1000.0;
+  prePreparePolicy.ObservePrepare(prepMs);
+  ++prePreparePolicy.Stats.PrepareRuns;
+
+  const int leadMode = Sm3dlNativeGame::Sm3dlPicaVisualLeadMode();
+  prePreparedStep.Frame = frame;
+  prePreparedStep.SampleDrawsBase = frame->Draws.data();
+  prePreparedStep.LatestSequence = latestVisualFrame->Sequence;
+  prePreparedStep.LeadMode = leadMode;
+  prePreparedStep.TransitionPrepared = transitionPrepared;
+  prePreparedStep.Sampled = false;
+  prePreparedStep.SampleReady = false;
+  prePreparedStep.SampleAlpha = 0.0F;
+
+  if (transitionPrepared && !renderStream.ShutdownRequested() &&
+      !preparedVisualTransition.SampleViewsWholeFrame(0.0F)) {
+    const double afterPrepRemainingMs =
+        std::chrono::duration<double, std::milli>(
+            deadline - std::chrono::steady_clock::now())
+            .count();
+    if (prePreparePolicy.CanStartSample(afterPrepRemainingMs)) {
+      const auto sampleStart = FastClockNow();
+      const bool sampleOk = preparedVisualTransition.Sample(
+          *latestVisualFrame, *frame, 0.0F, visualFrameSampleScratch,
+          &visualInterpolationTiming);
+      const double sampleMs = FastSecondsSince(sampleStart) * 1000.0;
+      prePreparePolicy.ObserveSample(sampleMs);
+      ++prePreparePolicy.Stats.SampleRuns;
+      prePreparedStep.Sampled = true;
+      prePreparedStep.SampleReady = sampleOk;
+      prePreparedStep.SampleAlpha = 0.0F;
+    } else {
+      ++prePreparePolicy.Stats.SkippedBudget;
+    }
+  }
+}
+
 namespace {
 bool RightEyeSkipConfigured() {
   static const bool configured = [] {
@@ -833,6 +956,7 @@ bool NativeA32WindowSession::RunFrame() {
     }
     if (previousInterpolationEnabled != visualInterpolationEnabled) {
       preparedVisualTransition.Reset();
+      ClearPrePreparedStep();
       visualContinuityTracker = {};
       previousVisualFrame.reset();
       retiredVisualFrame.reset();
@@ -1318,8 +1442,10 @@ bool NativeA32WindowSession::RunFrame() {
     // request (Quit, HOME > Close) seen now ends rendering before the rest of
     // this frame and any frame queued behind it runs.
     // (A run that closes itself completes its frames: see Finish.)
-    if (!window.IsRunning() && !scriptedExit.load())
+    if (!window.IsRunning() && !scriptedExit.load()) {
+      CancelPendingPrePrepare();
       renderStream.BeginShutdown();
+    }
   });
   hostStartSteps.Mark("render_start_frame");
   phaseTiming.HostFrameStartSeconds += FastSecondsSince(phaseStart);
@@ -1893,6 +2019,7 @@ bool NativeA32WindowSession::RunFrame() {
       capturedTemporalSample.reset();
       window.EndFrame();
       retiredVisualFrame.reset();
+      ClearPrePreparedStep();
       realtimePacer.ResetDeadline();
       ObserveFrameSpike(0U, false, 0.0, spikeGuestFrame, true);
       return;
@@ -1916,19 +2043,30 @@ bool NativeA32WindowSession::RunFrame() {
     {
       Sm3dlNativeGame::HangWatch::StageScope hangPacer(
           Sm3dlNativeGame::HangWatch::Stage::RenderPacer);
-      if (earlyFrameSlot) {
-        struct EarlySlot {
+      const bool allowStepPrePrepare =
+          stepPrePrepareEnabled && !cadenceThirtyPair &&
+          presentedKind !=
+              static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step);
+      if (earlyFrameSlot || allowStepPrePrepare) {
+        struct PacerBeforeWait {
           NativeA32WindowSession* Session;
           uint64_t Serial;
-        } early{this, presentationSerial};
+          bool ReleaseSlot;
+          bool PrePrepare;
+        } ctx{this, presentationSerial, earlyFrameSlot, allowStepPrePrepare};
         realtimePacer.WaitForNextRefresh(
             thirtyStep ? 2U : 1U, thirtyStep,
             [](void* user, std::chrono::steady_clock::time_point deadline) {
-              auto& slot = *static_cast<EarlySlot*>(user);
-              slot.Session->PublishPresentationDeadline(slot.Serial, deadline);
-              slot.Session->renderStream.ReleaseFrameSlot();
+              auto& c = *static_cast<PacerBeforeWait*>(user);
+              if (c.ReleaseSlot) {
+                c.Session->PublishPresentationDeadline(c.Serial, deadline);
+                c.Session->renderStream.ReleaseFrameSlot();
+              }
+              if (c.PrePrepare) {
+                c.Session->TryPrePrepareNextStepDuringPacerWait(deadline);
+              }
             },
-            &early);
+            &ctx);
       } else {
         realtimePacer.WaitForNextRefresh(thirtyStep ? 2U : 1U, thirtyStep);
       }
@@ -2347,7 +2485,25 @@ bool NativeA32WindowSession::RunFrame() {
                          previous.VisualTiming.MatchingNanoseconds)
              << " rt_sample_ms="
              << visualMs(current.VisualTiming.SamplingNanoseconds,
-                         previous.VisualTiming.SamplingNanoseconds);
+                         previous.VisualTiming.SamplingNanoseconds)
+             << " preprep_prep="
+             << (current.PrePrepare.ConsumedPrepare -
+                 previous.PrePrepare.ConsumedPrepare)
+             << " preprep_samp="
+             << (current.PrePrepare.ConsumedSample -
+                 previous.PrePrepare.ConsumedSample)
+             << " preprep_skip="
+             << (current.PrePrepare.SkippedBudget -
+                 previous.PrePrepare.SkippedBudget)
+             << " preprep_tight="
+             << (current.PrePrepare.EarlyTightDeadline -
+                 previous.PrePrepare.EarlyTightDeadline)
+             << " preprep_to="
+             << (current.PrePrepare.WaitTimedOut -
+                 previous.PrePrepare.WaitTimedOut)
+             << " preprep_mis="
+             << (current.PrePrepare.DiscardedMismatch -
+                 previous.PrePrepare.DiscardedMismatch);
         // Draws without a partner (config/interp_exact_step,
         // config/interp_carry_unmatched): per transition in the window.
         {
@@ -4312,7 +4468,17 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
   {
     Sm3dlNativeGame::HangWatch::StageScope hangPacer(
         Sm3dlNativeGame::HangWatch::Stage::RenderPacer);
-    realtimePacer.WaitForNextRefresh(1U, false);
+    if (stepPrePrepareEnabled) {
+      realtimePacer.WaitForNextRefresh(
+          1U, false,
+          [](void* user, std::chrono::steady_clock::time_point deadline) {
+            static_cast<NativeA32WindowSession*>(user)
+                ->TryPrePrepareNextStepDuringPacerWait(deadline);
+          },
+          this);
+    } else {
+      realtimePacer.WaitForNextRefresh(1U, false);
+    }
   }
   const double pacerWaitSeconds = FastSecondsSince(waitStart);
   rendererTiming->PacingWaitSeconds += pacerWaitSeconds;
@@ -4441,6 +4607,12 @@ void NativeA32WindowSession::PresentVisualFrame(
             hostFrameCompletedStep = true;
           }
         }
+        if (completedFrame != nullptr && supersededFrames == nullptr &&
+            guestInterpolationEnabled) {
+          PublishPendingPrePrepare(completedFrame);
+        } else if (supersededFrames != nullptr || !guestInterpolationEnabled) {
+          PublishPendingPrePrepare(nullptr);
+        }
         renderStream.Submit([&, topSelection, completedFrame, supersededFrames,
                              frameActors,
                              presentationElapsedSeconds,
@@ -4455,9 +4627,36 @@ void NativeA32WindowSession::PresentVisualFrame(
         } renderCost{renderFrameCpuMs};
         GpuFrameTimer().BeginFrame();
         EnsureInterpolationPacing();
+        const bool prePrepHit =
+            completedFrame != nullptr &&
+            prePreparedStep.Frame != nullptr &&
+            prePreparedStep.Frame.get() == completedFrame.get() &&
+            supersededFrames == nullptr &&
+            visualInterpolationEnabled &&
+            latestVisualFrame.has_value() &&
+            prePreparedStep.LatestSequence == latestVisualFrame->Sequence &&
+            prePreparedStep.LeadMode == Sm3dlNativeGame::Sm3dlPicaVisualLeadMode();
+        PrePreparedStepState activePrePrep{};
+        if (prePrepHit) {
+          activePrePrep = std::move(prePreparedStep);
+          prePreparedStep = {};
+          activePrePrep.Frame.reset();
+        } else if (completedFrame != nullptr) {
+          if (prePreparedStep.Frame != nullptr) {
+            ++prePreparePolicy.Stats.DiscardedMismatch;
+            prePreparedStep = {};
+          }
+          // Consume any unpicked pending slot for this frame so the next
+          // in-between pacer wait never pre-prepares an already-drawn step.
+          std::lock_guard lock(prePrepareMutex);
+          if (pendingPrePrepareFrame != nullptr &&
+              pendingPrePrepareFrame->Sequence <= completedFrame->Sequence) {
+            pendingPrePrepareFrame.reset();
+          }
+        }
         // Deferred plans of the closed frames are built (or taken from the
         // plan worker) here, on the render thread, before any use.
-        if (completedFrame != nullptr) {
+        if (completedFrame != nullptr && !prePrepHit) {
           Fast::GlPerf::SectionScope perfResolve(
               Fast::GlPerf::Section::ResolvePlans);
           Sm3dlNativeGame::HangWatch::StageScope hangResolve(
@@ -4591,24 +4790,41 @@ void NativeA32WindowSession::PresentVisualFrame(
                   !latestVisualFrame.has_value();
               if (latestVisualFrame.has_value()) {
                 const bool transitionPrepared =
-                    preparedVisualTransition.Prepare(
-                        *latestVisualFrame, *currentVisualFrame,
-                        &visualInterpolationTiming);
+                    prePrepHit
+                        ? activePrePrep.TransitionPrepared
+                        : preparedVisualTransition.Prepare(
+                              *latestVisualFrame, *currentVisualFrame,
+                              &visualInterpolationTiming);
+                if (prePrepHit) {
+                  ++prePreparePolicy.Stats.ConsumedPrepare;
+                }
                 const auto &transition =
                     preparedVisualTransition.Stats();
                 const float sampleAlpha =
                     visualSampleCadence.Resolve(
                         true, visualInterpolationAlpha);
+                const bool viewsWholeFrame =
+                    preparedVisualTransition.SampleViewsWholeFrame(sampleAlpha);
                 auto &transitionSample =
-                    preparedVisualTransition.SampleViewsWholeFrame(sampleAlpha)
+                    viewsWholeFrame
                         ? visualFrameStepViewScratch
                         : visualFrameSampleScratch;
+                const bool preSampleHit =
+                    prePrepHit && activePrePrep.Sampled && !viewsWholeFrame &&
+                    activePrePrep.SampleAlpha == sampleAlpha &&
+                    currentVisualFrame->Draws.data() ==
+                        activePrePrep.SampleDrawsBase;
                 const bool visualSampleReady =
                     transitionPrepared &&
-                    preparedVisualTransition.Sample(
-                        *latestVisualFrame, *currentVisualFrame,
-                        sampleAlpha, transitionSample,
-                        &visualInterpolationTiming);
+                    (preSampleHit
+                         ? activePrePrep.SampleReady
+                         : preparedVisualTransition.Sample(
+                               *latestVisualFrame, *currentVisualFrame,
+                               sampleAlpha, transitionSample,
+                               &visualInterpolationTiming));
+                if (preSampleHit) {
+                  ++prePreparePolicy.Stats.ConsumedSample;
+                }
                 ++visualStats.TransitionCount;
                 visualStats.MatchedDrawCount += transition.MatchedDraws;
                 visualStats.StrictUniqueMatchedDrawCount +=
@@ -4820,6 +5036,7 @@ void NativeA32WindowSession::PresentVisualFrame(
           std::lock_guard lock(interpolationPerfMutex);
           interpolationPerf.VisualTiming = visualInterpolationTiming;
           interpolationPerf.Unmatched = visualUnmatchedTotals;
+          interpolationPerf.PrePrepare = prePreparePolicy.Stats;
         }
         });
       } else {

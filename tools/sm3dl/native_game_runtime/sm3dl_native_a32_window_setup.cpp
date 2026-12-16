@@ -1736,6 +1736,30 @@ void NativeA32WindowSession::Setup() {
       std::fprintf(stderr, "SM3DL early_frame_slot=%d\n",
                    earlyFrameSlot ? 1 : 0);
     }
+    // config/step_preprepare: default on; content "0" (or SM3DL_STEP_PREPREPARE=0)
+    // disables pacer-wait pre-preparation of the next interpolated step frame.
+    {
+      stepPrePrepareEnabled = true;
+#if defined(__SWITCH__)
+      std::ifstream prePrepFile(
+          titleHooks.Identity.SwitchConfigPath("step_preprepare"));
+      if (prePrepFile.is_open()) {
+        std::string value;
+        std::getline(prePrepFile, value);
+        if (!value.empty() && value[0] == '0') {
+          stepPrePrepareEnabled = false;
+        }
+      }
+#else
+      if (const char* env = std::getenv("SM3DL_STEP_PREPREPARE")) {
+        if (env[0] == '0') {
+          stepPrePrepareEnabled = false;
+        }
+      }
+#endif
+      std::fprintf(stderr, "SM3DL step_preprepare=%d\n",
+                   stepPrePrepareEnabled ? 1 : 0);
+    }
     // The ImGui overlay (and the display composition it triggers) renders
     // in renderer order, from a copy of each frame's draw data.
     if (fast3dGui != nullptr) {

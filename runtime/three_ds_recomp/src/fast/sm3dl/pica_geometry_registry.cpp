@@ -173,9 +173,15 @@ bool BuildPreparedGeometry(const PicaGeometryRequest& request, uint64_t structur
 struct PicaGeometryRegistry::Impl {
     static constexpr size_t kL1Slots = 256U;
     static constexpr size_t kL1LegacySlots = 64U;
+    struct EntryNode {
+        PicaPreparedGeometry Geometry;
+        uint64_t Identity = 0U;
+        EntryNode* LruPrev = nullptr;
+        EntryNode* LruNext = nullptr;
+    };
     struct L1Slot {
         uint64_t Identity = 0U;
-        PicaPreparedGeometry* Entry = nullptr;
+        EntryNode* Node = nullptr;
     };
 
     explicit Impl(size_t capacity) : Capacity(std::max<size_t>(capacity, 1U)) {
@@ -202,8 +208,58 @@ struct PicaGeometryRegistry::Impl {
         }
     }
 
+    void ObserveFrameId(uint64_t frameId) noexcept {
+        if (HasMaxFrameId && frameId < MaxFrameId) {
+            LruMonotonic = false;
+        } else {
+            MaxFrameId = frameId;
+            HasMaxFrameId = true;
+        }
+    }
+
+    void UnlinkLru(EntryNode* node) noexcept {
+        if (node->LruPrev != nullptr) {
+            node->LruPrev->LruNext = node->LruNext;
+        } else if (LruHead == node) {
+            LruHead = node->LruNext;
+        }
+        if (node->LruNext != nullptr) {
+            node->LruNext->LruPrev = node->LruPrev;
+        } else if (LruTail == node) {
+            LruTail = node->LruPrev;
+        }
+        node->LruPrev = nullptr;
+        node->LruNext = nullptr;
+    }
+
+    void AppendLruTail(EntryNode* node) noexcept {
+        node->LruPrev = LruTail;
+        node->LruNext = nullptr;
+        if (LruTail != nullptr) {
+            LruTail->LruNext = node;
+        } else {
+            LruHead = node;
+        }
+        LruTail = node;
+    }
+
+    void TouchLru(EntryNode* node, uint64_t frameId) noexcept {
+        ObserveFrameId(frameId);
+        node->Geometry.LastUsedFrame = frameId;
+        if (LruTail == node) {
+            return;
+        }
+        UnlinkLru(node);
+        AppendLruTail(node);
+    }
+
     size_t Capacity = 1U;
-    std::unordered_map<uint64_t, PicaPreparedGeometry> Entries;
+    std::unordered_map<uint64_t, EntryNode> Entries;
+    EntryNode* LruHead = nullptr;
+    EntryNode* LruTail = nullptr;
+    uint64_t MaxFrameId = 0U;
+    bool HasMaxFrameId = false;
+    bool LruMonotonic = true;
     std::array<L1Slot, kL1Slots> L1{};
     PicaPreparedGeometry Transient;
     std::vector<uint64_t> EvictedIdentities;
@@ -230,23 +286,23 @@ PicaGeometryResolveResult PicaGeometryRegistry::Resolve(const PicaGeometryReques
     }
 
     auto& l1Slot = mImpl->L1[Impl::L1Index(request.Identity)];
-    if (l1Slot.Identity == request.Identity && l1Slot.Entry != nullptr &&
-        l1Slot.Entry->ContentVersion == request.ContentVersion &&
-        l1Slot.Entry->StructuralSignature == structuralSignature) {
-        l1Slot.Entry->LastUsedFrame = request.FrameId;
+    if (l1Slot.Identity == request.Identity && l1Slot.Node != nullptr &&
+        l1Slot.Node->Geometry.ContentVersion == request.ContentVersion &&
+        l1Slot.Node->Geometry.StructuralSignature == structuralSignature) {
+        mImpl->TouchLru(l1Slot.Node, request.FrameId);
         ++mImpl->Statistics.Hits;
         mImpl->Statistics.Entries = mImpl->Entries.size();
-        return { l1Slot.Entry, true, true };
+        return { &l1Slot.Node->Geometry, true, true };
     }
 
     auto found = mImpl->Entries.find(request.Identity);
-    if (found != mImpl->Entries.end() && found->second.ContentVersion == request.ContentVersion &&
-        found->second.StructuralSignature == structuralSignature) {
-        found->second.LastUsedFrame = request.FrameId;
+    if (found != mImpl->Entries.end() && found->second.Geometry.ContentVersion == request.ContentVersion &&
+        found->second.Geometry.StructuralSignature == structuralSignature) {
+        mImpl->TouchLru(&found->second, request.FrameId);
         l1Slot = { request.Identity, &found->second };
         ++mImpl->Statistics.Hits;
         mImpl->Statistics.Entries = mImpl->Entries.size();
-        return { &found->second, true, true };
+        return { &found->second.Geometry, true, true };
     }
 
     PicaPreparedGeometry prepared;
@@ -259,26 +315,43 @@ PicaGeometryResolveResult PicaGeometryRegistry::Resolve(const PicaGeometryReques
     ++mImpl->Statistics.Misses;
     if (found != mImpl->Entries.end()) {
         ++mImpl->Statistics.Updates;
-        found->second = std::move(prepared);
+        found->second.Geometry = std::move(prepared);
+        mImpl->TouchLru(&found->second, request.FrameId);
     } else {
         if (mImpl->Entries.size() >= mImpl->Capacity) {
-            const auto oldest =
-                std::min_element(mImpl->Entries.begin(), mImpl->Entries.end(), [](const auto& left, const auto& right) {
-                    return left.second.LastUsedFrame < right.second.LastUsedFrame;
-                });
-            if (oldest != mImpl->Entries.end()) {
-                const uint64_t evictedId = oldest->first;
+            if (mImpl->LruMonotonic && mImpl->LruHead != nullptr) {
+                Impl::EntryNode* oldest = mImpl->LruHead;
+                const uint64_t evictedId = oldest->Identity;
+                mImpl->UnlinkLru(oldest);
                 mImpl->InvalidateL1Entry(evictedId);
                 mImpl->EvictedIdentities.push_back(evictedId);
-                mImpl->Entries.erase(oldest);
+                mImpl->Entries.erase(evictedId);
                 ++mImpl->Statistics.Evictions;
+            } else {
+                const auto oldest = std::min_element(
+                    mImpl->Entries.begin(), mImpl->Entries.end(), [](const auto& left, const auto& right) {
+                        return left.second.Geometry.LastUsedFrame < right.second.Geometry.LastUsedFrame;
+                    });
+                if (oldest != mImpl->Entries.end()) {
+                    const uint64_t evictedId = oldest->first;
+                    mImpl->UnlinkLru(&oldest->second);
+                    mImpl->InvalidateL1Entry(evictedId);
+                    mImpl->EvictedIdentities.push_back(evictedId);
+                    mImpl->Entries.erase(oldest);
+                    ++mImpl->Statistics.Evictions;
+                }
             }
         }
-        found = mImpl->Entries.emplace(request.Identity, std::move(prepared)).first;
+        Impl::EntryNode node;
+        node.Geometry = std::move(prepared);
+        node.Identity = request.Identity;
+        found = mImpl->Entries.emplace(request.Identity, std::move(node)).first;
+        mImpl->ObserveFrameId(request.FrameId);
+        mImpl->AppendLruTail(&found->second);
     }
     mImpl->L1[Impl::L1Index(request.Identity)] = { request.Identity, &found->second };
     mImpl->Statistics.Entries = mImpl->Entries.size();
-    return { &found->second, false, true };
+    return { &found->second.Geometry, false, true };
 }
 
 bool PicaGeometryRegistry::TouchHit(uint64_t identity, uint64_t contentVersion, uint64_t frameId) {
@@ -286,20 +359,20 @@ bool PicaGeometryRegistry::TouchHit(uint64_t identity, uint64_t contentVersion, 
         return false;
     }
     auto& l1Slot = mImpl->L1[Impl::L1Index(identity)];
-    if (l1Slot.Identity == identity && l1Slot.Entry != nullptr) {
-        if (l1Slot.Entry->ContentVersion != contentVersion) {
+    if (l1Slot.Identity == identity && l1Slot.Node != nullptr) {
+        if (l1Slot.Node->Geometry.ContentVersion != contentVersion) {
             return false;
         }
-        l1Slot.Entry->LastUsedFrame = frameId;
+        mImpl->TouchLru(l1Slot.Node, frameId);
         ++mImpl->Statistics.Hits;
         mImpl->Statistics.Entries = mImpl->Entries.size();
         return true;
     }
     auto found = mImpl->Entries.find(identity);
-    if (found == mImpl->Entries.end() || found->second.ContentVersion != contentVersion) {
+    if (found == mImpl->Entries.end() || found->second.Geometry.ContentVersion != contentVersion) {
         return false;
     }
-    found->second.LastUsedFrame = frameId;
+    mImpl->TouchLru(&found->second, frameId);
     l1Slot = { identity, &found->second };
     ++mImpl->Statistics.Hits;
     mImpl->Statistics.Entries = mImpl->Entries.size();
@@ -320,6 +393,11 @@ PicaGeometryRegistryStats PicaGeometryRegistry::Stats() const {
 
 void PicaGeometryRegistry::Clear() {
     mImpl->Entries.clear();
+    mImpl->LruHead = nullptr;
+    mImpl->LruTail = nullptr;
+    mImpl->MaxFrameId = 0U;
+    mImpl->HasMaxFrameId = false;
+    mImpl->LruMonotonic = true;
     mImpl->L1.fill({});
     mImpl->Transient = {};
     mImpl->EvictedIdentities.clear();

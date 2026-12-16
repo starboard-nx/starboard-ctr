@@ -808,6 +808,9 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
       uint64_t LastUsedSequence = 0;
       uint32_t CachedGuestAddress = 0;
       bool HasCachedGuestAddress = false;
+      // Intrusive doubly-linked LRU pointers (GeometrySnapshotCacheMap::value_type*).
+      void* LruPrev = nullptr;
+      void* LruNext = nullptr;
     };
 
     struct TextureSnapshotKey {
@@ -1103,6 +1106,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     };
     TextureSnapshotCacheMap mTextureSnapshotCache;
     GeometrySnapshotCacheMap mGeometrySnapshotCache;
+    GeometrySnapshotCacheMap::value_type* mGeometryLruHead = nullptr;
+    GeometrySnapshotCacheMap::value_type* mGeometryLruTail = nullptr;
+    void UnlinkGeometryLru(GeometrySnapshotCacheMap::value_type* node) noexcept;
+    void AppendGeometryLruTail(GeometrySnapshotCacheMap::value_type* node) noexcept;
+    void TouchGeometryLru(GeometrySnapshotCacheMap::value_type* node) noexcept;
+    void RebuildGeometryLru();
     LazySnapshotL1<TextureSnapshotCacheMap::value_type> mTextureSnapshotL1;
     LazySnapshotL1<GeometrySnapshotCacheMap::value_type> mGeometrySnapshotL1;
     Sm3dlPicaSubmissionRuntimeProfile mRuntimeProfile;

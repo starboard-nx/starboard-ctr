@@ -123,4 +123,79 @@ TEST(Sm3dlPicaGeometryRegistry, TouchHitUpdatesStatsAndLruRetention) {
     EXPECT_EQ(registry.Stats().Hits, 2U);
 }
 
+TEST(Sm3dlPicaGeometryRegistry, O1LruEvictsOldestAcrossUpdatesHitsAndHighCapacity) {
+    const std::array<float, 3> vertexValues{ 0.0F, 1.0F, 2.0F };
+    const auto vertexBytes =
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(vertexValues.data()), sizeof(vertexValues));
+    const std::array<uint8_t, 1> indices{ 0U };
+    const std::array<Fast::Sm3dl::PicaNriSourceVertexStream, 1> streams{ {
+        { { 0U, 3U * sizeof(float), false }, vertexBytes },
+    } };
+    const std::array<Fast::Sm3dl::PicaNriSourceVertexAttribute, 1> attributes{ {
+        { 0U, 0U, Fast::Sm3dl::PicaNriVertexScalar::Float, 3U, 0U },
+    } };
+
+    // Verify LRU promotion on hit + in-place ContentVersion update + eviction order.
+    Fast::Sm3dl::PicaGeometryRegistry registry(3U);
+    auto req = BuildRequest(1U, 10U, indices, streams, attributes);
+    req.FrameId = 1U;
+    ASSERT_NE(registry.Resolve(req).Geometry, nullptr);
+    req.Identity = 2U;
+    req.ContentVersion = 20U;
+    req.FrameId = 2U;
+    ASSERT_NE(registry.Resolve(req).Geometry, nullptr);
+    req.Identity = 3U;
+    req.ContentVersion = 30U;
+    req.FrameId = 3U;
+    ASSERT_NE(registry.Resolve(req).Geometry, nullptr);
+
+    // Promote 1 via in-place update and 2 via Resolve hit; 3 is now oldest.
+    req.Identity = 1U;
+    req.ContentVersion = 11U;
+    req.FrameId = 4U;
+    ASSERT_NE(registry.Resolve(req).Geometry, nullptr);
+    req.Identity = 2U;
+    req.ContentVersion = 20U;
+    req.FrameId = 5U;
+    EXPECT_TRUE(registry.Resolve(req).CacheHit);
+
+    req.Identity = 4U;
+    req.ContentVersion = 40U;
+    req.FrameId = 6U;
+    ASSERT_NE(registry.Resolve(req).Geometry, nullptr);
+    const auto evicted1 = registry.TakeEvictedIdentities();
+    ASSERT_EQ(evicted1.size(), 1U);
+    EXPECT_EQ(evicted1[0], 3U);
+
+    // Out-of-order FrameId fallback must still evict the smallest FrameId.
+    Fast::Sm3dl::PicaGeometryRegistry nonMono(2U);
+    auto m1 = BuildRequest(101U, 1U, indices, streams, attributes);
+    m1.FrameId = 10U;
+    auto m2 = BuildRequest(102U, 1U, indices, streams, attributes);
+    m2.FrameId = 5U;
+    auto m3 = BuildRequest(103U, 1U, indices, streams, attributes);
+    m3.FrameId = 12U;
+    ASSERT_NE(nonMono.Resolve(m1).Geometry, nullptr);
+    ASSERT_NE(nonMono.Resolve(m2).Geometry, nullptr);
+    ASSERT_NE(nonMono.Resolve(m3).Geometry, nullptr);
+    const auto evictedNonMono = nonMono.TakeEvictedIdentities();
+    ASSERT_EQ(evictedNonMono.size(), 1U);
+    EXPECT_EQ(evictedNonMono[0], 102U);
+
+    // High-capacity O(1) soak well past the old 2048 cap.
+    Fast::Sm3dl::PicaGeometryRegistry large(4096U);
+    for (uint64_t id = 1U; id <= 5000U; ++id) {
+        auto r = BuildRequest(id, id, indices, streams, attributes);
+        r.FrameId = id;
+        r.BuildPackedStreams = false;
+        ASSERT_NE(large.Resolve(r).Geometry, nullptr);
+    }
+    EXPECT_EQ(large.Stats().Entries, 4096U);
+    EXPECT_EQ(large.Stats().Evictions, 904U);
+    const auto largeEvicted = large.TakeEvictedIdentities();
+    ASSERT_EQ(largeEvicted.size(), 904U);
+    EXPECT_EQ(largeEvicted.front(), 1U);
+    EXPECT_EQ(largeEvicted.back(), 904U);
+}
+
 } // namespace

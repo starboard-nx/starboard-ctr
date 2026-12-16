@@ -353,6 +353,7 @@ NativeA32WindowSession::~NativeA32WindowSession() {
 void NativeA32WindowSession::StopRendering() noexcept {
   if (renderingStopped) return;
   renderingStopped = true;
+  CancelPendingPrePrepare();
   // No queued command starts any more; the one running finishes (and draws
   // no further sample: ExecuteVisualSample checks the stream); the worker is
   // joined. The GL context stays where it was, as before: teardown after
