@@ -94,6 +94,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mComposedColorPhys = 0U;
         mComposingLowerPass = false;
         mSkippingRightEye = false;
+        mCurrentUpperUiOverlapMask = 0U;
+        mComposedUpperUiOverlapMask = 0U;
         mUpperTransfersThisFrame = 0U;
         mUpperTransfersPerFrame = 0U;
         mLowerBaseCornerX = 0;
@@ -211,6 +213,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             ++mUpperTransfersThisFrame;
             mLastUpperColorPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
             const bool isFirstUpperPass = (mUpperTransfersThisFrame == 1U);
+            if (isFirstUpperPass) {
+                mComposedUpperUiOverlapMask = mCurrentUpperUiOverlapMask;
+                mCurrentUpperUiOverlapMask = 0U;
+            }
             const bool wantCompose =
                 isFirstUpperPass &&
                 mUpperTransfersPerFrame > 0U &&
@@ -646,6 +652,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 const float drawH = bottom - top;
 
                 const CtrTitleProfile::LowerHudRegion* matched = nullptr;
+                bool suppressedByUpperUi = false;
                 if (measured && drawW > 0.0F && drawH > 0.0F) {
                     constexpr float kTol = 2.5F;
                     for (uint8_t ri = 0U; ri < mLowerHudRegionCount; ++ri) {
@@ -654,11 +661,17 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                             top >= r.SrcTop - kTol && bottom <= r.SrcBottom + kTol &&
                             drawW <= r.MaxDrawWidth && drawH <= r.MaxDrawHeight &&
                             drawW >= r.MinDrawWidth && drawH >= r.MinDrawHeight) {
+                            if (r.YieldToUpperUi &&
+                                ((mComposedUpperUiOverlapMask & static_cast<uint8_t>(1U << ri)) != 0U)) {
+                                suppressedByUpperUi = true;
+                                break;
+                            }
                             matched = &r;
                             break;
                         }
                     }
                 }
+                (void)suppressedByUpperUi;
 
                 if (mDebugLog && mDebugDumpThisPass) {
                     const uint32_t tex0 = registers[0x085U];
@@ -796,11 +809,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 float left = 0.0F, right = 400.0F, top = 0.0F, bottom = 240.0F;
                 if (MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
                                              indexed, pagedRegisters, posInfo,
-                                             left, right, top, bottom) &&
-                    left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
-                    mQueue.SetNextDrawWidescreen(1U, 0.0F);
-                    ++mStats.UpperOrthoStretchedDraws;
-                    return true;
+                                             left, right, top, bottom)) {
+                    if (left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
+                        mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                        ++mStats.UpperOrthoStretchedDraws;
+                        return true;
+                    }
+                    NoteUpperUiBounds(left, right, top, bottom);
                 }
             }
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
@@ -820,23 +835,53 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             if (left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
                 mQueue.SetNextDrawWidescreen(1U, 0.0F);
                 ++mStats.UpperOrthoStretchedDraws;
-            } else if (right <= 170.0F && left >= -20.0F) {
-                // High-Y end of rotated 240x400 target = presented left edge (+1).
-                mQueue.SetNextDrawWidescreen(2U, 1.0F);
-                ++mStats.UpperOrthoLeftDraws;
-            } else if (left >= 230.0F && right <= 420.0F) {
-                // Low-Y end of rotated 240x400 target = presented right edge (-1).
-                mQueue.SetNextDrawWidescreen(2U, -1.0F);
-                ++mStats.UpperOrthoRightDraws;
             } else {
-                mQueue.SetNextDrawWidescreen(2U, 0.0F);
-                ++mStats.UpperOrthoCenteredDraws;
+                NoteUpperUiBounds(left, right, top, bottom);
+                if (right <= 170.0F && left >= -20.0F) {
+                    // High-Y end of rotated 240x400 target = presented left edge (+1).
+                    mQueue.SetNextDrawWidescreen(2U, 1.0F);
+                    ++mStats.UpperOrthoLeftDraws;
+                } else if (left >= 230.0F && right <= 420.0F) {
+                    // Low-Y end of rotated 240x400 target = presented right edge (-1).
+                    mQueue.SetNextDrawWidescreen(2U, -1.0F);
+                    ++mStats.UpperOrthoRightDraws;
+                } else {
+                    mQueue.SetNextDrawWidescreen(2U, 0.0F);
+                    ++mStats.UpperOrthoCenteredDraws;
+                }
             }
         } else {
             mQueue.SetNextDrawWidescreen(2U, 0.0F);
             ++mStats.UpperOrthoCenteredDraws;
         }
         return true;
+    }
+
+    // Records overlap between a non-fullscreen upper-screen 2D UI draw and any
+    // lifted LowerHudRegion configured with YieldToUpperUi.
+    void NoteUpperUiBounds(float left, float right, float top, float bottom) noexcept {
+        if (mLowerHudRegionCount == 0U || right <= left || bottom <= top) {
+            return;
+        }
+        // Only record during the first upper-screen pass before composition.
+        if (mUpperTransfersThisFrame != 0U) {
+            return;
+        }
+        constexpr float kOverlapMargin = 2.0F;
+        for (uint8_t ri = 0U; ri < mLowerHudRegionCount; ++ri) {
+            const auto& r = mLowerHudRegions[ri];
+            if (!r.YieldToUpperUi) {
+                continue;
+            }
+            const float dstLeft = r.TargetX + (r.SrcLeft - r.AnchorX) * r.Scale;
+            const float dstRight = r.TargetX + (r.SrcRight - r.AnchorX) * r.Scale;
+            const float dstTop = r.TargetY + (r.SrcTop - r.AnchorY) * r.Scale;
+            const float dstBottom = r.TargetY + (r.SrcBottom - r.AnchorY) * r.Scale;
+            if (right > dstLeft - kOverlapMargin && left < dstRight + kOverlapMargin &&
+                bottom > dstTop - kOverlapMargin && top < dstBottom + kOverlapMargin) {
+                mCurrentUpperUiOverlapMask |= static_cast<uint8_t>(1U << ri);
+            }
+        }
     }
 
     Sm3dlNativePicaSubmissionQueue& mQueue;
@@ -867,6 +912,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mHeldFillActive = false;
     bool mComposingLowerPass = false;
     bool mSkippingRightEye = false;
+    uint8_t mCurrentUpperUiOverlapMask = 0U;
+    uint8_t mComposedUpperUiOverlapMask = 0U;
     uint32_t mCurrentLowerTexturedDraws = 0U;
     std::atomic<uint32_t> mLastLowerTexturedDraws{0U};
     std::atomic<bool> mLowerHasContent{false};

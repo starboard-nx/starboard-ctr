@@ -3945,6 +3945,63 @@ void TestCtrWidescreenFilter() {
     const auto postResetBatch = queue.TakePendingBatch();
     Require(postResetBatch.Draws.size() == 1U && postResetBatch.DisplayTransfers.size() == 1U,
             "after Reset(), first upper transfer must forward cleanly while re-calibrating");
+
+    // 8. LowerHudRegion::YieldToUpperUi: a transient upper-screen 2D banner in the
+    // top-right corner suppresses only the overlapping yielding region for that frame,
+    // while keeping non-overlapping regions lifted and automatically resuming on the next
+    // frame once the banner clears. Full-screen fades must not suppress lifting.
+    CtrTitleProfile::LowerHudRegion yieldRegions[2] = {
+        {252.0F, 0.0F, 320.0F, 34.0F, 72.0F, 36.0F, 0.0F, 0.0F,
+         320.0F, 2.0F, 394.0F, 6.0F, 1.0F, 1.0F, false, true},
+        {270.0F, 168.0F, 320.0F, 215.0F, 52.0F, 52.0F, 0.0F, 0.0F,
+         317.0F, 172.0F, 394.0F, 40.0F, 1.0F, 1.0F, false, false},
+    };
+    filter.Reset();
+    filter.SetLowerHudRegions(yieldRegions, 2U, 2U);
+    filter.SetLowerHudComposeEnabled(true);
+    auto makeUpperOrthoRect = [&](float left, float top, float right, float bottom) {
+        const float minX = 1.0F - bottom / 120.0F;
+        const float maxX = 1.0F - top / 120.0F;
+        const float minY = 1.0F - right / 200.0F;
+        const float maxY = 1.0F - left / 200.0F;
+        return makePacket(minX, minY, maxX, maxY, false, 400U, true);
+    };
+    // Calibrate 2 upper passes + shared lower target.
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "yield cal left");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "yield cal left xfer");
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "yield cal right");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "yield cal right xfer");
+    Require(filter.SubmitMemoryFill(colorClear, &deferred), "yield cal lower clear");
+    Require(filter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "yield cal lower top");
+    Require(filter.SubmitDrawPacket(makeLowerRect(275.0F, 174.0F, 315.0F, 210.0F)), "yield cal lower btn");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "yield cal lower xfer");
+    (void)queue.TakePendingBatch();
+
+    // Frame with transient top-right upper banner [310..396, 4..32]: region 0 yields, region 1 lifts.
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "yield overlap 3d");
+    Require(filter.SubmitDrawPacket(makeUpperOrthoRect(310.0F, 4.0F, 396.0F, 32.0F)), "yield overlap banner");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "yield overlap left xfer");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "yield overlap right xfer");
+    Require(filter.SubmitMemoryFill(colorClear, &deferred), "yield overlap lower clear");
+    Require(filter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "yield overlap lower r0 dropped");
+    Require(filter.SubmitDrawPacket(makeLowerRect(275.0F, 174.0F, 315.0F, 210.0F)), "yield overlap lower r1 lifted");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "yield overlap lower xfer");
+    const auto yieldOverlapBatch = queue.TakePendingBatch();
+    Require(yieldOverlapBatch.Draws.size() == 3U,
+            "overlapping upper banner must suppress YieldToUpperUi region while keeping non-overlapping HUD lifted");
+
+    // Next frame with full-screen fade only (no corner banner): BOTH regions lift cleanly again.
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "yield clear 3d");
+    Require(filter.SubmitDrawPacket(makeUpperOrthoRect(0.0F, 0.0F, 400.0F, 240.0F)), "yield clear fullscreen fade");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "yield clear left xfer");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "yield clear right xfer");
+    Require(filter.SubmitMemoryFill(colorClear, &deferred), "yield clear lower clear");
+    Require(filter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "yield clear lower r0 lifted");
+    Require(filter.SubmitDrawPacket(makeLowerRect(275.0F, 174.0F, 315.0F, 210.0F)), "yield clear lower r1 lifted");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "yield clear lower xfer");
+    const auto yieldClearBatch = queue.TakePendingBatch();
+    Require(yieldClearBatch.Draws.size() == 4U,
+            "full-screen fade must not suppress YieldToUpperUi, and region must resume once banner clears");
 }
 
 void TestMapRevealWipeAndFileSelectFade() {

@@ -134,6 +134,10 @@ struct CtrTitleProfile {
         // Optional scissor clip in lower-screen pixels applied before relocation
         // (0 = no extra clip beyond the draw's own bounds).
         bool ClipToSourceRegion = false;
+        // When true, suppress lifting this region on any frame where the upper
+        // screen draws a non-fullscreen 2D UI element overlapping its target
+        // rectangle (prevents double-HUD overlap with transient top-screen banners).
+        bool YieldToUpperUi = false;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
         }
