@@ -48,6 +48,11 @@ struct Row {
     // Not listed (a setting with no downside at its default; its file still
     // works): the menu skips it.
     bool Hidden = false;
+    // Optional category tab name ("Display", "Controls", "Audio", "System").
+    // Empty keeps flat uncategorised menu behaviour.
+    std::string Category;
+    // Optional one-line description displayed above the footer when selected.
+    std::string Description;
 };
 
 struct Buttons {
@@ -60,6 +65,8 @@ struct Buttons {
     bool A = false;
     bool B = false;
     bool Key = false; // desktop key that opens and closes at once
+    bool L = false;   // previous category tab
+    bool R = false;   // next category tab
 };
 
 struct Change {
@@ -75,7 +82,8 @@ class Menu {
 
     Menu() = default;
     explicit Menu(std::vector<Row> rows) : mRows(std::move(rows)) {
-        mSelected = Step(mRows.size() - 1U, 1);
+        RebuildCategories();
+        mSelected = FirstListedInActiveCategory();
     }
 
     // One sample of the buttons; `seconds` since the previous sample.
@@ -118,6 +126,19 @@ class Menu {
             mReleaseWait = false;
         }
         if (mOpen && !mRows.empty()) {
+            // L / R switch category tabs immediately when categories are active.
+            const bool prevTab = buttons.L && !mPrevious.L;
+            const bool nextTab = buttons.R && !mPrevious.R;
+            if (!mCategories.empty() && prevTab != nextTab) {
+                const size_t count = mCategories.size();
+                mActiveCategory = nextTab ? (mActiveCategory + 1U) % count
+                                          : (mActiveCategory + count - 1U) % count;
+                mSelected = FirstListedInActiveCategory();
+                mMoveDirection = 0;
+                mAdjustDirection = 0;
+                mPrevious = buttons;
+                return change;
+            }
             // Up or down held: one step at once, then after kRepeatDelay one
             // step every kRepeatPeriod.
             const int direction = buttons.Up == buttons.Down ? 0 : (buttons.Up ? -1 : 1);
@@ -192,9 +213,33 @@ class Menu {
     [[nodiscard]] bool HoldsInput() const noexcept { return mOpen || mReleaseWait; }
     void SetOpen(bool open) noexcept { mOpen = open; }
     [[nodiscard]] size_t Selected() const noexcept { return mSelected; }
-    // The row is drawn and can be selected.
+    [[nodiscard]] const std::vector<std::string>& Categories() const noexcept { return mCategories; }
+    [[nodiscard]] size_t ActiveCategory() const noexcept { return mActiveCategory; }
+    void SelectCategory(size_t index) noexcept {
+        if (mCategories.empty()) return;
+        mActiveCategory = index % mCategories.size();
+        mSelected = FirstListedInActiveCategory();
+    }
+    [[nodiscard]] bool ListedInCategory(size_t index, size_t categoryIndex) const noexcept {
+        if (index >= mRows.size() || mRows[index].Hidden) return false;
+        if (mCategories.empty()) return true;
+        return categoryIndex < mCategories.size() && mRows[index].Category == mCategories[categoryIndex];
+    }
+    [[nodiscard]] size_t MaxCategoryRowCount() const noexcept {
+        if (mCategories.empty()) return ListedCount();
+        size_t best = 0U;
+        for (size_t c = 0U; c < mCategories.size(); ++c) {
+            size_t count = 0U;
+            for (size_t i = 0U; i < mRows.size(); ++i) {
+                count += ListedInCategory(i, c) ? 1U : 0U;
+            }
+            if (count > best) best = count;
+        }
+        return best;
+    }
+    // The row is drawn and can be selected in the active category.
     [[nodiscard]] bool Listed(size_t index) const noexcept {
-        return index < mRows.size() && !mRows[index].Hidden;
+        return ListedInCategory(index, mActiveCategory);
     }
     [[nodiscard]] size_t ListedCount() const noexcept {
         size_t count = 0;
@@ -254,6 +299,27 @@ class Menu {
     }
 
   private:
+    void RebuildCategories() {
+        mCategories.clear();
+        for (const auto& row : mRows) {
+            if (row.Hidden || row.Category.empty()) continue;
+            bool seen = false;
+            for (const auto& existing : mCategories) {
+                if (existing == row.Category) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) mCategories.push_back(row.Category);
+        }
+        if (mActiveCategory >= mCategories.size()) mActiveCategory = 0U;
+    }
+    [[nodiscard]] size_t FirstListedInActiveCategory() const noexcept {
+        for (size_t i = 0U; i < mRows.size(); ++i) {
+            if (Listed(i)) return i;
+        }
+        return 0U;
+    }
     // The next listed row from `from` in `direction` (+1 or -1), wrapping;
     // `from` itself when no other row is listed.
     [[nodiscard]] size_t Step(size_t from, int direction) const noexcept {
@@ -273,6 +339,8 @@ class Menu {
     }
 
     std::vector<Row> mRows;
+    std::vector<std::string> mCategories;
+    size_t mActiveCategory = 0;
     bool mOpen = false;
     size_t mSelected = 0;
     double mComboSeconds = 0.0;

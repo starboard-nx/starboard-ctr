@@ -154,6 +154,9 @@ struct SettingsMenuTheme {
     uint32_t AccentOn = PackRgba32(52, 176, 52, 255);
     uint32_t AccentOff = PackRgba32(150, 146, 136, 255);
     uint32_t AccentOther = PackRgba32(40, 120, 232, 255);
+    uint32_t TabInactive = PackRgba32(236, 178, 12, 225);
+    uint32_t TabInactiveText = PackRgba32(138, 68, 0, 230);
+    uint32_t Divider = PackRgba32(214, 146, 0, 145);
     // True only when TitleFontName is MarioFont32 (']' arrow and '$' A-button).
     bool UseMarioFontIcons = true;
     // Double-draw thin game message fonts (like SM3DL MessageFont18) for legibility.

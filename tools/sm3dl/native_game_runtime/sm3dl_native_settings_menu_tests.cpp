@@ -342,6 +342,70 @@ int main() {
         Require(ch.has_value() && ch->RowIndex == 1U, "A still activates single-value action row");
     }
 
+    // Category tabs: L/R switches tabs with wrap-around, Up/Down stays inside
+    // the active tab, hidden-only categories are omitted, and ReplaceRowValues works.
+    {
+        std::vector<Row> rows;
+        auto addRow = [&](const char* key, const char* category, bool hidden = false) {
+            Row r;
+            r.Key = r.File = r.Label = key;
+            r.Values = {{"off", std::nullopt, 0}, {"on", std::string("1"), 0}};
+            r.Hidden = hidden;
+            r.Category = category;
+            rows.push_back(std::move(r));
+        };
+        addRow("fps60", "Display");
+        addRow("ui_upscale", "Display");
+        addRow("fps_counter", "Display");
+        addRow("rumble", "Controls");
+        addRow("motion", "Controls");
+        addRow("volume", "Audio");
+        addRow("secret", "Advanced", true);
+
+        Menu tabs(std::move(rows));
+        Require(tabs.Categories().size() == 3U, "3 visible categories (hidden-only omitted)");
+        Require(tabs.Categories()[0] == "Display" && tabs.Categories()[1] == "Controls" &&
+                    tabs.Categories()[2] == "Audio",
+                "category order preserved");
+        Require(tabs.MaxCategoryRowCount() == 3U, "MaxCategoryRowCount == 3");
+        Require(tabs.ActiveCategory() == 0U && tabs.Selected() == 0U, "starts on Display row 0");
+
+        Buttons open;
+        open.Key = true;
+        Step(tabs, open);
+        Step(tabs, none);
+
+        // Down wraps within Display (0 -> 1 -> 2 -> 0).
+        Step(tabs, down); Step(tabs, none);
+        Step(tabs, down); Step(tabs, none);
+        Require(tabs.Selected() == 2U, "Display row 2");
+        Step(tabs, down); Step(tabs, none);
+        Require(tabs.Selected() == 0U, "Down wraps inside active category");
+
+        // R moves to Controls (first row index 3), then Audio (index 5), then wraps to Display (0).
+        Buttons rBtn;
+        rBtn.R = true;
+        Buttons lBtn;
+        lBtn.L = true;
+        Step(tabs, rBtn);
+        Require(tabs.ActiveCategory() == 1U && tabs.Selected() == 3U, "R switches to Controls");
+        Step(tabs, rBtn); // held R must not double-step
+        Require(tabs.ActiveCategory() == 1U, "held R switches once");
+        Step(tabs, none);
+        Step(tabs, rBtn); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 2U && tabs.Selected() == 5U, "R switches to Audio");
+        Step(tabs, rBtn); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 0U && tabs.Selected() == 0U, "R wraps back to Display");
+        Step(tabs, lBtn); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 2U && tabs.Selected() == 5U, "L wraps to Audio");
+
+        // ReplaceRowValues updates dynamic Mii values cleanly.
+        Require(tabs.ReplaceRowValues("volume", {{"A", std::string("a"), 0}, {"B", std::string("b"), 0}}, 1),
+                "ReplaceRowValues succeeds");
+        Require(tabs.Find("volume")->Values.size() == 2U && tabs.Find("volume")->Current == 1,
+                "ReplaceRowValues sets values and current index");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

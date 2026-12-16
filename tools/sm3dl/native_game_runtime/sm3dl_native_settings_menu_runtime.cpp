@@ -591,59 +591,80 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
 #endif
-    // The menu a player sees: concise, plain-English toggles in this order.
-    // Every other row stays hidden unless config/settings_menu_all is present.
+    // Categorised player-facing menu: Display, Controls, Audio, System.
+    // Every remaining developer/A-B row sits under Advanced (hidden unless
+    // config/settings_menu_all is present).
     const auto& titleHooks = StarboardCtr::GetTitleHooks();
     const bool native60 = titleHooks.Native60Hz;
     const bool hasRumble = !titleHooks.DspHaptics.empty();
     const bool showMii = titleHooks.ShowMiiSettings;
-    std::vector<std::string_view> mainKeys;
+    const bool singleScreen =
+        titleHooks.SelectProfile != nullptr && titleHooks.SelectProfile(std::nullopt).SingleScreen;
+
+    struct MenuPlacement {
+        std::string_view Key;
+        const char* Category;
+        const char* Description;
+    };
+    std::vector<MenuPlacement> placements;
+    // --- Display ---
+    if (!native60) {
+        placements.push_back({"fps60", "Display", "Smooth 60 FPS frame interpolation on stock clocks (takes effect next start)"});
+        placements.push_back({"dynamic_resolution", "Display", "Lowers internal resolution slightly in heavy scenes to hold 60 FPS (next start)"});
+    }
+    placements.push_back({"ui_upscale", "Display", "Built-in edge-directed upscaling for 2D menus and HUD (auto-skipped per HD texture)"});
     if (native60) {
-        mainKeys = {"fps_counter", "ui_upscale", "bottom_screen_style", "motion_controls"};
-        if (hasRumble) mainKeys.push_back("rumble");
-        mainKeys.push_back("audio_volume");
-        mainKeys.push_back("audio_target_frames");
-        if (showMii) {
-            mainKeys.push_back("mii");
+        placements.push_back({"bottom_screen_style", "Display", "Controls how the 3DS lower screen HUD or panel is presented"});
+    }
+    placements.push_back({"fps_counter", "Display", "Shows a live frames-per-second counter in the corner of the screen"});
+
+    // --- Controls ---
+    if (hasRumble) {
+        placements.push_back({"rumble", "Controls", "Nintendo Switch HD Rumble strength (use Left/Right or A to test)"});
+    }
+    placements.push_back({"motion_controls", "Controls", "Nintendo Switch six-axis gyroscope and accelerometer aiming"});
+    if (!native60) {
+        placements.push_back({"fps60_lead", "Controls", "Reduces controller input latency during 60 FPS frame interpolation"});
+    }
+    if (singleScreen) {
+        placements.push_back({"button_hints", "Controls", "Shows Switch button prompts on single-screen HUD shortcuts"});
+    }
+
+    // --- Audio ---
+    placements.push_back({"audio_volume", "Audio", "Master game audio output volume (nudge with Left/Right)"});
+    placements.push_back({"audio_target_frames", "Audio", "Audio buffer latency (choose normal if you ever hear crackles)"});
+
+    // --- System ---
+    if (showMii) {
+        placements.push_back({"mii", "System", ""});
 #if defined(__SWITCH__)
-            mainKeys.push_back("edit_miis");
-#endif
-        }
-#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-        mainKeys.push_back("auto_update_check");
-        mainKeys.push_back("check_updates");
-#endif
-    } else {
-        mainKeys = {"fps_counter", "fps60", "dynamic_resolution", "ui_upscale",
-                    "fps60_lead",  "motion_controls"};
-        if (hasRumble) mainKeys.push_back("rumble");
-        mainKeys.push_back("audio_volume");
-        mainKeys.push_back("audio_target_frames");
-        if (showMii) {
-            mainKeys.push_back("mii");
-#if defined(__SWITCH__)
-            mainKeys.push_back("edit_miis");
-#endif
-        }
-#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-        mainKeys.push_back("auto_update_check");
-        mainKeys.push_back("check_updates");
+        placements.push_back({"edit_miis", "System", "Opens the Nintendo Switch Mii Editor offline, then refreshes your Mii list"});
 #endif
     }
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+    placements.push_back({"auto_update_check", "System", "Checks GitHub Releases silently on launch and notifies you of new versions"});
+    placements.push_back({"check_updates", "System", "Checks for, downloads, and installs updates directly on the Switch"});
+#endif
+
     const bool listAll = ReadSetting("settings_menu_all", "SM3DL_SETTINGS_MENU_ALL").has_value();
     std::vector<Row> ordered;
     ordered.reserve(rows.size());
     std::vector<bool> taken(rows.size(), false);
-    for (const auto key : mainKeys) {
+    for (const auto& place : placements) {
         for (size_t index = 0; index < rows.size(); ++index) {
-            if (taken[index] || rows[index].Key != key) continue;
+            if (taken[index] || rows[index].Key != place.Key) continue;
             taken[index] = true;
+            rows[index].Category = place.Category;
+            if (place.Description != nullptr && place.Description[0] != '\0') {
+                rows[index].Description = place.Description;
+            }
             ordered.push_back(std::move(rows[index]));
         }
     }
     for (size_t index = 0; index < rows.size(); ++index) {
         if (taken[index]) continue;
         rows[index].Hidden = !listAll;
+        rows[index].Category = "Advanced";
         ordered.push_back(std::move(rows[index]));
     }
     return ordered;
@@ -1101,6 +1122,25 @@ void DrawButtonBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, fl
              ImVec2(centre.x - glyphWidth * 0.5F, centre.y - glyphSize * 0.52F), IM_COL32(24, 24, 24, 255), label);
 }
 
+void DrawShoulderBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, float widthPx, float heightPx,
+                       const char* label) {
+    const float rx = widthPx * 0.5F;
+    const float ry = heightPx * 0.5F;
+    const float radius = ry * 0.72F;
+    const ImVec2 outerMin(centre.x - rx, centre.y - ry);
+    const ImVec2 outerMax(centre.x + rx, centre.y + ry);
+    const float border = std::max(1.5F, heightPx * 0.08F);
+    list->AddRectFilled(outerMin, outerMax, IM_COL32(24, 24, 24, 255), radius);
+    list->AddRectFilled(ImVec2(outerMin.x + border, outerMin.y + border),
+                        ImVec2(outerMax.x - border, outerMax.y - border),
+                        IM_COL32(255, 255, 255, 255), std::max(1.0F, radius - border));
+    const float glyphSize = heightPx * 0.64F;
+    const float glyphWidth = TextWidth(BodyFont(fonts), glyphSize, label);
+    DrawText(list, BodyFont(fonts), glyphSize,
+             ImVec2(std::round(centre.x - glyphWidth * 0.5F), std::round(centre.y - glyphSize * 0.56F)),
+             IM_COL32(24, 24, 24, 255), label);
+}
+
 constexpr ImU32 kWhite = IM_COL32(255, 255, 255, 255);
 
 void DrawMenu(State& state, float width, float height) {
@@ -1120,47 +1160,57 @@ void DrawMenu(State& state, float width, float height) {
     const ImU32 kOn = theme.AccentOn;
     const ImU32 kOff = theme.AccentOff;
     const ImU32 kOther = theme.AccentOther;
+    const ImU32 kTabInactive = theme.TabInactive;
+    const ImU32 kTabInactiveText = theme.TabInactiveText;
+    const ImU32 kDivider = theme.Divider;
 
     ImDrawList* list = ImGui::GetForegroundDrawList();
     const auto& rows = state.TheMenu.Rows();
+    const auto& categories = state.TheMenu.Categories();
+    const bool hasTabs = categories.size() > 1U;
     const GameFonts& fonts = state.Fonts;
-    const float titleSize = std::round(height * 0.075F);
-    // The rows shrink so that title, every row, the note line and the button
-    // line fit in 94% of the height (15 rows did not fit at 5.2% each; seen
-    // in the emulator, 2026-11-29). Per row: height plus a gap of 0.2; around
-    // them the note line (0.9), the button line (1.5) and a gap (0.2).
-    const size_t listed = state.TheMenu.ListedCount();
-    const float rowUnits = static_cast<float>(listed) * 1.2F + 2.6F;
-    const float fitted = (height * 0.94F - titleSize * 1.45F) / std::max(rowUnits, 1.0F);
-    const float rowHeight = std::round(std::min(height * 0.052F, fitted));
-    const float rowGap = std::round(rowHeight * 0.2F);
-    const float textSize = std::round(rowHeight * 0.68F);
-    const float noteSize = std::round(rowHeight * 0.56F);
-    const float titleBand = titleSize * 1.45F;
-    const float noteBand = rowHeight * 0.9F;
-    const float footerBand = rowHeight * 1.5F;
-    const float panelWidth = std::min(width * 0.66F, height * 1.18F);
+
+    const float titleSize = std::round(height * 0.068F);
+    const size_t slotCount = hasTabs
+                                 ? std::max<size_t>(4U, state.TheMenu.MaxCategoryRowCount())
+                                 : std::max<size_t>(1U, state.TheMenu.ListedCount());
+    const float tabUnits = hasTabs ? 1.55F : 0.0F;
+    const float rowUnits = static_cast<float>(slotCount) * 1.24F + tabUnits + 2.85F;
+    const float fitted = (height * 0.90F - titleSize * 1.42F) / std::max(rowUnits, 1.0F);
+    const float rowHeight = std::round(std::min(height * 0.060F, fitted));
+    const float rowGap = std::round(rowHeight * 0.24F);
+    const float textSize = std::round(rowHeight * 0.62F);
+    const float tabTextSize = std::round(rowHeight * 0.56F);
+    const float noteSize = std::round(rowHeight * 0.50F);
+    const float titleBand = std::round(titleSize * 1.42F);
+    const float tabBand = hasTabs ? std::round(rowHeight * 1.45F) : 0.0F;
+    const float topPad = std::round(rowHeight * 0.30F);
+    const float noteBand = std::round(rowHeight * 1.05F);
+    const float footerBand = std::round(rowHeight * 1.45F);
+    const float panelWidth = std::min(width * 0.72F, height * 1.24F);
     const float panelHeight =
-        titleBand + static_cast<float>(listed) * (rowHeight + rowGap) + noteBand + footerBand + rowGap;
+        titleBand + tabBand + topPad + static_cast<float>(slotCount) * (rowHeight + rowGap) + noteBand + footerBand;
     const ImVec2 panelMin(std::round((width - panelWidth) * 0.5F), std::round((height - panelHeight) * 0.5F));
     const ImVec2 panelMax(panelMin.x + panelWidth, panelMin.y + panelHeight);
-    const float rounding = rowHeight * 0.6F;
+    const float rounding = std::round(rowHeight * 0.55F);
     const float rim = std::max(3.0F, std::round(height * 0.006F));
 
     list->AddRectFilled(ImVec2(0, 0), ImVec2(width, height), kDim);
-    const float shadow = std::round(height * 0.01F);
+    const float shadow = std::round(height * 0.012F);
     list->AddRectFilled(ImVec2(panelMin.x + shadow, panelMin.y + shadow),
                         ImVec2(panelMax.x + shadow, panelMax.y + shadow), kShadow, rounding + rim);
     list->AddRectFilled(ImVec2(panelMin.x - rim, panelMin.y - rim), ImVec2(panelMax.x + rim, panelMax.y + rim),
                         kRim, rounding + rim);
     list->AddRectFilled(panelMin, panelMax, kPanel, rounding);
-    // A lighter band behind the title, as on the game's level cards.
-    list->AddRectFilled(panelMin, ImVec2(panelMax.x, panelMin.y + titleBand), kPanelLight, rounding,
+    // Lighter header band behind title + tab strip, like native Nintendo game cards.
+    const float headerEndY = panelMin.y + titleBand + tabBand;
+    list->AddRectFilled(panelMin, ImVec2(panelMax.x, headerEndY), kPanelLight, rounding,
                         ImDrawFlags_RoundCornersTop);
+    list->AddRectFilled(ImVec2(panelMin.x, headerEndY - 2.0F), ImVec2(panelMax.x, headerEndY), kDivider);
 
     const char* title = "SETTINGS";
     const float titleWidth = TextWidth(fonts.Title, titleSize, title);
-    const ImVec2 titlePos(std::round((width - titleWidth) * 0.5F), panelMin.y + titleSize * 0.25F);
+    const ImVec2 titlePos(std::round((width - titleWidth) * 0.5F), panelMin.y + titleSize * 0.24F);
     if (theme.TitleDropShadow) {
         const float drop = std::max(2.0F, std::round(titleSize * 0.05F));
         DrawText(list, fonts.Title, titleSize, ImVec2(titlePos.x + drop, titlePos.y + drop), IM_COL32(0, 0, 0, 170),
@@ -1168,7 +1218,56 @@ void DrawMenu(State& state, float width, float height) {
     }
     DrawText(list, fonts.Title, titleSize, titlePos, fonts.Title != nullptr ? kTitleText : kText, title);
 
-    // The widest value decides the chips' width, so they line up.
+    const float margin = std::round(rowHeight * 0.90F);
+    const float rowLeft = panelMin.x + margin;
+    const float rowRight = panelMax.x - margin * 0.65F;
+
+    // Category tab bar flanked by [L] and [R] shoulder badges.
+    if (hasTabs) {
+        const float tabStripTop = panelMin.y + titleBand + std::round(tabBand * 0.14F);
+        const float tabH = std::round(tabBand * 0.68F);
+        const float tabMidY = tabStripTop + tabH * 0.5F;
+        const float shoulderW = std::round(tabH * 1.18F);
+        const float shoulderH = std::round(tabH * 0.80F);
+        const float shoulderGap = std::round(rowHeight * 0.28F);
+
+        DrawShoulderBadge(list, fonts, ImVec2(rowLeft + shoulderW * 0.5F, tabMidY), shoulderW, shoulderH, "L");
+        DrawShoulderBadge(list, fonts, ImVec2(rowRight - shoulderW * 0.5F, tabMidY), shoulderW, shoulderH, "R");
+
+        const float tabsLeft = rowLeft + shoulderW + shoulderGap;
+        const float tabsRight = rowRight - shoulderW - shoulderGap;
+        const float tabGap = std::round(rowHeight * 0.20F);
+        const float totalGap = tabGap * static_cast<float>(categories.size() - 1U);
+        const float tabW = std::max(40.0F, (tabsRight - tabsLeft - totalGap) / static_cast<float>(categories.size()));
+        const float tabRadius = tabH * 0.48F;
+        const size_t activeCat = state.TheMenu.ActiveCategory();
+        for (size_t c = 0U; c < categories.size(); ++c) {
+            const float x0 = std::round(tabsLeft + static_cast<float>(c) * (tabW + tabGap));
+            const float x1 = std::round(x0 + tabW);
+            const ImVec2 tMin(x0, tabStripTop);
+            const ImVec2 tMax(x1, tabStripTop + tabH);
+            const bool active = (c == activeCat);
+            if (active) {
+                const float border = std::max(2.0F, std::round(tabH * 0.08F));
+                list->AddRectFilled(ImVec2(tMin.x - border, tMin.y - border),
+                                    ImVec2(tMax.x + border, tMax.y + border), kSelectRim, tabRadius + border);
+                list->AddRectFilled(tMin, tMax, kButtonSelected, tabRadius);
+            } else {
+                list->AddRectFilled(tMin, tMax, kTabInactive, tabRadius);
+            }
+            const char* catLabel = categories[c].c_str();
+            const float rawW = TextWidth(BodyFont(fonts), tabTextSize, catLabel);
+            const float maxW = std::max(10.0F, tabW - tabH * 0.4F);
+            const float drawSz = rawW > maxW ? std::max(10.0F, tabTextSize * (maxW / rawW)) : tabTextSize;
+            const float drawW = TextWidth(BodyFont(fonts), drawSz, catLabel);
+            DrawBodyText(list, fonts, drawSz,
+                         ImVec2(std::round((x0 + x1 - drawW) * 0.5F), std::round(tabStripTop + (tabH - drawSz) * 0.5F)),
+                         active ? kSelectedText : kTabInactiveText, catLabel);
+        }
+    }
+
+    // The widest value across all visible rows decides the chips' width so chips
+    // stay completely steady when switching categories.
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     const std::optional<SwitchUpdaterUiSnapshot> updaterSnap =
         state.Updater != nullptr ? std::optional<SwitchUpdaterUiSnapshot>(state.Updater->Snapshot()) : std::nullopt;
@@ -1183,7 +1282,7 @@ void DrawMenu(State& state, float width, float height) {
 #endif
     float chipWidth = 0.0F;
     for (size_t index = 0; index < rows.size(); ++index) {
-        if (!state.TheMenu.Listed(index)) continue;
+        if (rows[index].Hidden) continue;
         for (const auto& value : rows[index].Values) {
             chipWidth = std::max(chipWidth, TextWidth(BodyFont(fonts), textSize, value.Name.c_str()));
         }
@@ -1195,11 +1294,9 @@ void DrawMenu(State& state, float width, float height) {
         }
     }
 #endif
-    chipWidth += rowHeight * 0.9F;
-    const float margin = rowHeight * 0.9F;
-    const float rowLeft = panelMin.x + margin;
-    const float rowRight = panelMax.x - margin * 0.6F;
-    float y = panelMin.y + titleBand;
+    chipWidth = std::min(panelWidth * 0.36F, chipWidth + rowHeight * 1.15F);
+
+    float y = headerEndY + topPad;
     for (size_t index = 0; index < rows.size(); ++index) {
         const Row& row = rows[index];
         if (!state.TheMenu.Listed(index)) continue;
@@ -1207,21 +1304,19 @@ void DrawMenu(State& state, float width, float height) {
         const ImVec2 rowMin(rowLeft, y);
         const ImVec2 rowMax(rowRight, y + rowHeight);
         if (selected) {
-            const float grow = rowHeight * 0.06F;
+            const float grow = std::max(2.0F, rowHeight * 0.06F);
             list->AddRectFilled(ImVec2(rowMin.x - grow, rowMin.y - grow), ImVec2(rowMax.x + grow, rowMax.y + grow),
                                 kSelectRim, rowHeight * 0.5F + grow);
             list->AddRectFilled(ImVec2(rowMin.x + grow, rowMin.y + grow), ImVec2(rowMax.x - grow, rowMax.y - grow),
                                 kButtonSelected, rowHeight * 0.5F - grow);
             if (theme.UseMarioFontIcons && fonts.Title != nullptr) {
-                // The game's arrow sign (MarioFont32 ']') points at the row.
-                const float arrowSize = rowHeight * 1.05F;
+                const float arrowSize = rowHeight * 0.98F;
                 const float arrowWidth = TextWidth(fonts.Title, arrowSize, "]");
                 DrawText(list, fonts.Title, arrowSize,
-                         ImVec2(rowMin.x - arrowWidth - rowHeight * 0.05F, y - (arrowSize - rowHeight) * 0.6F),
+                         ImVec2(rowMin.x - arrowWidth - rowHeight * 0.06F, y - (arrowSize - rowHeight) * 0.56F),
                          kWhite, "]");
             } else {
-                // Clean geometric triangle pointer for titles without MarioFont32 glyphs.
-                const float triH = rowHeight * 0.44F;
+                const float triH = rowHeight * 0.42F;
                 const float triW = triH * 0.85F;
                 const float tipX = rowMin.x - rowHeight * 0.16F;
                 const float midY = y + rowHeight * 0.5F;
@@ -1232,8 +1327,9 @@ void DrawMenu(State& state, float width, float height) {
             list->AddRectFilled(rowMin, rowMax, kButton, rowHeight * 0.5F);
         }
         const float textY = y + (rowHeight - textSize) * 0.5F;
-        DrawBodyText(list, fonts, textSize, ImVec2(rowMin.x + rowHeight * 0.5F, textY),
+        DrawBodyText(list, fonts, textSize, ImVec2(rowMin.x + rowHeight * 0.48F, textY),
                      selected ? kSelectedText : kText, row.Label.c_str());
+
         // Value chip at the right end of the row.
         const Value& value = row.Values[static_cast<size_t>(row.Current)];
         const char* chipText = value.Name.c_str();
@@ -1252,10 +1348,12 @@ void DrawMenu(State& state, float width, float height) {
             }
         }
 #endif
-        const float inset = rowHeight * 0.14F;
+        const float inset = rowHeight * 0.13F;
         const ImVec2 chipMin(rowMax.x - inset - chipWidth, y + inset);
         const ImVec2 chipMax(rowMax.x - inset, y + rowHeight - inset);
         const float chipRadius = (chipMax.y - chipMin.y) * 0.5F;
+
+        bool drewCustomBar = false;
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (row.Key == "check_updates" && updaterSnap.has_value() &&
             updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading) {
@@ -1267,33 +1365,68 @@ void DrawMenu(State& state, float width, float height) {
                 list->AddRectFilled(chipMin, chipMax, kOn, chipRadius);
                 list->PopClipRect();
             }
-        } else {
+            drewCustomBar = true;
+        }
+#endif
+        if (!drewCustomBar && row.Key == "audio_volume" && row.Values.size() > 1U) {
+            list->AddRectFilled(chipMin, chipMax, kOff, chipRadius);
+            const float frac = static_cast<float>(row.Current) / static_cast<float>(row.Values.size() - 1U);
+            const float fillW = (chipMax.x - chipMin.x) * std::clamp(frac, 0.0F, 1.0F);
+            if (fillW > 1.0F) {
+                list->PushClipRect(chipMin, ImVec2(chipMin.x + fillW, chipMax.y), true);
+                list->AddRectFilled(chipMin, chipMax, kOther, chipRadius);
+                list->PopClipRect();
+            }
+            drewCustomBar = true;
+        }
+        if (!drewCustomBar) {
             list->AddRectFilled(chipMin, chipMax, chipColour, chipRadius);
         }
-#else
-        list->AddRectFilled(chipMin, chipMax, chipColour, chipRadius);
-#endif
-        const float valueWidth = TextWidth(BodyFont(fonts), textSize, chipText);
-        DrawBodyText(list, fonts, textSize,
-                     ImVec2(std::round((chipMin.x + chipMax.x - valueWidth) * 0.5F), textY), kWhite,
-                     chipText);
+
+        // Subtle Left/Right nudge chevrons inside the selected chip on multi-value rows.
+        if (selected && row.Values.size() > 2U) {
+            const float chevH = (chipMax.y - chipMin.y) * 0.34F;
+            const float chevW = chevH * 0.72F;
+            const float chevY = (chipMin.y + chipMax.y) * 0.5F;
+            const float chevPad = chipRadius * 0.55F;
+            const ImU32 chevActive = IM_COL32(255, 255, 255, 225);
+            const ImU32 chevMuted = IM_COL32(255, 255, 255, 75);
+            const ImU32 leftCol = row.Current > 0 ? chevActive : chevMuted;
+            const ImU32 rightCol = static_cast<size_t>(row.Current + 1) < row.Values.size() ? chevActive : chevMuted;
+            const float lx = chipMin.x + chevPad;
+            list->AddTriangleFilled(ImVec2(lx, chevY), ImVec2(lx + chevW, chevY - chevH * 0.5F),
+                                    ImVec2(lx + chevW, chevY + chevH * 0.5F), leftCol);
+            const float rx = chipMax.x - chevPad;
+            list->AddTriangleFilled(ImVec2(rx, chevY), ImVec2(rx - chevW, chevY - chevH * 0.5F),
+                                    ImVec2(rx - chevW, chevY + chevH * 0.5F), rightCol);
+        }
+
+        const float rawValW = TextWidth(BodyFont(fonts), textSize, chipText);
+        const float maxValW = std::max(10.0F, chipWidth - rowHeight * 0.75F);
+        const float valSize = rawValW > maxValW ? std::max(10.0F, textSize * (maxValW / rawValW)) : textSize;
+        const float valueWidth = TextWidth(BodyFont(fonts), valSize, chipText);
+        DrawBodyText(list, fonts, valSize,
+                     ImVec2(std::round((chipMin.x + chipMax.x - valueWidth) * 0.5F),
+                            std::round(y + (rowHeight - valSize) * 0.5F)),
+                     kWhite, chipText);
         y += rowHeight + rowGap;
     }
 
-    // One line between the rows and the buttons: for a row that acts at the
-    // next start, says so (in place of a small tag on every such row, which
-    // the owner found hard to read, 2026-12-06).
+    // Context-sensitive description line anchored cleanly above the footer.
+    const float noteTop = panelMax.y - footerBand - noteBand;
+    list->AddRectFilled(ImVec2(panelMin.x + margin * 0.5F, noteTop),
+                        ImVec2(panelMax.x - margin * 0.5F, noteTop + 1.5F), kDivider);
     if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
         const char* note = nullptr;
-        if (rows[selected].When == Applies::NextStart) {
+        if (!rows[selected].Description.empty()) {
+            note = rows[selected].Description.c_str();
+        } else if (rows[selected].When == Applies::NextStart) {
             note = "Takes effect the next time the game starts";
         }
         if (rows[selected].Key == "mii") {
             note = StarboardCtr::MiiBridge::HasBridgeMiis()
                        ? "Synced from Switch Miis and sdmc:/switch/starboard/miis/ (next start for loaded saves)"
                        : "No Switch Miis found yet; open Switch Mii Editor or add .charinfo to /switch/starboard/miis/";
-        } else if (rows[selected].Key == "edit_miis") {
-            note = "Opens the Nintendo Switch Mii Editor offline, then refreshes your Mii list";
         }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (rows[selected].Key == "check_updates" && updaterSnap.has_value() && !updaterSnap->NoteText.empty()) {
@@ -1302,21 +1435,28 @@ void DrawMenu(State& state, float width, float height) {
 #endif
         if (note != nullptr) {
             const float rawNoteWidth = TextWidth(BodyFont(fonts), noteSize, note);
-            const float maxNoteWidth = std::max(1.0F, panelWidth - margin * 1.5F);
+            const float maxNoteWidth = std::max(1.0F, panelWidth - margin * 1.4F);
             const float fittedNoteSize =
                 rawNoteWidth > maxNoteWidth ? std::max(10.0F, noteSize * (maxNoteWidth / rawNoteWidth)) : noteSize;
             const float noteWidth = TextWidth(BodyFont(fonts), fittedNoteSize, note);
             DrawBodyText(list, fonts, fittedNoteSize,
-                         ImVec2(std::round((width - noteWidth) * 0.5F), y + (noteBand - fittedNoteSize) * 0.5F),
+                         ImVec2(std::round((width - noteWidth) * 0.5F),
+                                std::round(noteTop + (noteBand - fittedNoteSize) * 0.5F)),
                          kNoteText, note);
         }
     }
 
-    // Footer: A and B button prompts.
-    const float iconSize = rowHeight * 1.0F;
+    // Footer: [L][R] Category   [A] Change   [B] Close
+    const float iconSize = rowHeight * 0.88F;
+    const float footerTextSize = std::round(rowHeight * 0.56F);
     const float footerY = panelMax.y - footerBand + (footerBand - iconSize) * 0.5F;
     const char* change = "Change";
     const char* close = "Close";
+    if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
+        if (rows[selected].Key == "edit_miis") {
+            change = "Open";
+        }
+    }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     if (updaterSnap.has_value() &&
         (updaterSnap->Phase == SwitchUpdaterUiPhase::Checking ||
@@ -1337,24 +1477,38 @@ void DrawMenu(State& state, float width, float height) {
         }
     }
 #endif
-    const float spacing = rowHeight * 0.3F;
+    const float spacing = rowHeight * 0.24F;
+    const float groupGap = rowHeight * 0.95F;
     const bool useMarioA = theme.UseMarioFontIcons && fonts.Title != nullptr;
     const float aWidth = useMarioA ? TextWidth(fonts.Title, iconSize, "$") : iconSize;
-    const float footerWidth = aWidth + spacing + TextWidth(BodyFont(fonts), textSize, change) + rowHeight * 1.2F +
-                              iconSize + spacing + TextWidth(BodyFont(fonts), textSize, close);
+    const float lrW = iconSize * 1.05F;
+    const float lrH = iconSize * 0.72F;
+    const float tabPromptW = hasTabs ? (lrW * 2.0F + spacing * 1.4F + TextWidth(BodyFont(fonts), footerTextSize, "Category") + groupGap) : 0.0F;
+    const float footerWidth = tabPromptW +
+                              aWidth + spacing + TextWidth(BodyFont(fonts), footerTextSize, change) + groupGap +
+                              iconSize + spacing + TextWidth(BodyFont(fonts), footerTextSize, close);
     float x = std::round((width - footerWidth) * 0.5F);
-    const float footerTextY = footerY + (iconSize - textSize) * 0.5F;
+    const float footerMidY = footerY + iconSize * 0.5F;
+    const float footerTextY = std::round(footerMidY - footerTextSize * 0.5F);
+    if (hasTabs) {
+        DrawShoulderBadge(list, fonts, ImVec2(x + lrW * 0.5F, footerMidY), lrW, lrH, "L");
+        x += lrW + spacing * 0.4F;
+        DrawShoulderBadge(list, fonts, ImVec2(x + lrW * 0.5F, footerMidY), lrW, lrH, "R");
+        x += lrW + spacing;
+        DrawText(list, BodyFont(fonts), footerTextSize, ImVec2(x, footerTextY), kNoteText, "Category");
+        x += TextWidth(BodyFont(fonts), footerTextSize, "Category") + groupGap;
+    }
     if (useMarioA) {
         DrawText(list, fonts.Title, iconSize, ImVec2(x, footerY), kWhite, "$");
     } else {
-        DrawButtonBadge(list, fonts, ImVec2(x + iconSize * 0.5F, footerY + iconSize * 0.5F), iconSize, "A");
+        DrawButtonBadge(list, fonts, ImVec2(x + iconSize * 0.5F, footerMidY), iconSize, "A");
     }
     x += aWidth + spacing;
-    DrawText(list, BodyFont(fonts), textSize, ImVec2(x, footerTextY), kNoteText, change);
-    x += TextWidth(BodyFont(fonts), textSize, change) + rowHeight * 1.2F;
-    DrawButtonBadge(list, fonts, ImVec2(x + iconSize * 0.5F, footerY + iconSize * 0.5F), iconSize, "B");
+    DrawText(list, BodyFont(fonts), footerTextSize, ImVec2(x, footerTextY), kNoteText, change);
+    x += TextWidth(BodyFont(fonts), footerTextSize, change) + groupGap;
+    DrawButtonBadge(list, fonts, ImVec2(x + iconSize * 0.5F, footerMidY), iconSize, "B");
     x += iconSize + spacing;
-    DrawText(list, BodyFont(fonts), textSize, ImVec2(x, footerTextY), kNoteText, close);
+    DrawText(list, BodyFont(fonts), footerTextSize, ImVec2(x, footerTextY), kNoteText, close);
 }
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -1564,6 +1718,10 @@ bool Sample(Buttons buttons) {
         else if (action == "close") buttons.Key = state.TheMenu.Open();
         else if (action == "up") buttons.Up = true;
         else if (action == "down") buttons.Down = true;
+        else if (action == "left") buttons.Left = true;
+        else if (action == "right") buttons.Right = true;
+        else if (action == "l") buttons.L = true;
+        else if (action == "r") buttons.R = true;
         else if (action == "a") buttons.A = true;
         else if (action == "b") buttons.B = true;
         ++state.ScriptIndex;

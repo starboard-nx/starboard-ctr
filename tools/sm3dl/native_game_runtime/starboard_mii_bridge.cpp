@@ -281,6 +281,10 @@ std::vector<StarboardMiiEntry> ReadSwitchDatabaseMiis(MiiSourceFlag flag,
                     entry.Cfsd = ConvertSwitchCharInfoToCtrMii(raw, static_cast<uint8_t>(i));
                     entry.DisplayName = SanitiseDisplayName(
                         ExtractCtrMiiNameUtf8(entry.Cfsd), "Switch Mii");
+                    if (sourceTag == "default" &&
+                        (entry.DisplayName == "no name" || entry.DisplayName == "No Name")) {
+                        entry.DisplayName = "Default " + std::to_string(i + 1U);
+                    }
                     entry.StableId = HexId64(Fnv1a64(raw.CreateId.data(), raw.CreateId.size()));
                     out.push_back(std::move(entry));
                 }

@@ -390,6 +390,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       menuButtons.Right = held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
       menuButtons.A = held(SDL_CONTROLLER_BUTTON_A);
       menuButtons.B = held(SDL_CONTROLLER_BUTTON_B);
+      menuButtons.L = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER) || ((rawPadButtons & (uint32_t{1U} << 30)) != 0U);
+      menuButtons.R = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) || ((rawPadButtons & (uint32_t{1U} << 31)) != 0U);
       // The left stick moves the selection (Y) and steps multi-value rows (X):
       // past half of its travel, released under 30%.
       static int stickDirectionY = 0;
@@ -418,6 +420,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       menuButtons.Right = menuButtons.Right || window.IsKeyDown(Ship::KbScancode::LUS_KB_ARROWKEY_RIGHT);
       menuButtons.A = menuButtons.A || window.IsKeyDown(Ship::KbScancode::LUS_KB_ENTER);
       menuButtons.B = menuButtons.B || window.IsKeyDown(Ship::KbScancode::LUS_KB_BACKSPACE);
+      menuButtons.L = menuButtons.L || window.IsKeyDown(Ship::KbScancode::LUS_KB_Q);
+      menuButtons.R = menuButtons.R || window.IsKeyDown(Ship::KbScancode::LUS_KB_E);
     }
 #endif
     if (Sm3dlNativeGame::SettingsMenuRuntime::Sample(menuButtons)) {
