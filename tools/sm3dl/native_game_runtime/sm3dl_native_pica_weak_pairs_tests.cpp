@@ -506,6 +506,107 @@ int main() {
                       Near(manyX(0), 125.0F) && Near(manyX(68), 125.0F * 69.0F),
                   "collecting a coin from a 70-coin group keeps every remaining coin stationary");
 
+            // 2 -> 1 coin collection: collecting the second-to-last coin must
+            // still pair by 3D world place instead of falling back to ordinal matching.
+            {
+                Sm3dlPicaVisualFrame twoToOneBefore;
+                Sm3dlPicaVisualFrame twoToOneAfter;
+                twoToOneBefore.Sequence = 1U;
+                twoToOneAfter.Sequence = 2U;
+                auto prevCollected = coinAt(1U, 120.0F, 0.0F, 0.0F);
+                auto prevSurviving = coinAt(2U, 200.0F, 0.0F, 0.0F);
+                auto curSurviving = coinAt(101U, 200.0F, 0.0F, 0.05F);
+                // Put an identical unread uniform row on prevCollected & curSurviving
+                // to mimic stale PICA register state that fools raw uniform cost.
+                prevCollected.VertexShader.Uniforms.Floats[0x15U] = {9.0F, 8.0F, 7.0F, 6.0F};
+                curSurviving.VertexShader.Uniforms.Floats[0x15U] = {9.0F, 8.0F, 7.0F, 6.0F};
+                prevSurviving.VertexShader.Uniforms.Floats[0x15U] = {-9.0F, -8.0F, -7.0F, -6.0F};
+                twoToOneBefore.Draws.push_back(prevCollected);
+                twoToOneBefore.Draws.push_back(prevSurviving);
+                twoToOneAfter.Draws.push_back(curSurviving);
+                Sm3dlPicaVisualTransitionStats twoStats;
+                Sm3dlPicaVisualFrameViewSample twoSample;
+                const bool okTwo =
+                    AnalyzeAndSampleSm3dlPicaVisualFrameView(twoToOneBefore, twoToOneAfter, 0.5F, twoStats, twoSample) &&
+                    twoSample.Draws.size() == 1U;
+                const auto& twoFloats = twoSample.Draws[0].VertexUniforms
+                                            ? twoSample.Draws[0].VertexUniforms->Floats
+                                            : twoSample.Draws[0].BasePlan->VertexShader.Uniforms.Floats;
+                Check(okTwo && twoStats.StrictOrdinalMatchedDraws == 1U && Near(twoFloats[3][3], 200.0F),
+                      "collecting the second-to-last coin keeps the last coin stationary at x=200");
+            }
+
+            // Flat-floor 2D coin square (constant Y so matrix row 4 is identical,
+            // varying X in row 3 and Z in row 5): PairGroupByPlace must bridge the
+            // constant Y row instead of bailing out and shifting coins on collection.
+            {
+                const auto coinAtXZ = [&](uint64_t submission, float x, float z, float angleRad) {
+                    Sm3dlPicaVulkanDrawPlan plan = placed(model, submission, x, 0.0F);
+                    const float c = std::cos(angleRad);
+                    const float s = std::sin(angleRad);
+                    auto& u = plan.VertexShader.Uniforms;
+                    u.Floats[3] = {c, 0.0F, s, x};
+                    u.Floats[4] = {0.0F, 1.0F, 0.0F, 10.0F}; // constant Y row across all coins
+                    u.Floats[5] = {-s, 0.0F, c, z};
+                    return plan;
+                };
+                Sm3dlPicaVisualFrame squareBefore;
+                Sm3dlPicaVisualFrame squareAfter;
+                squareBefore.Sequence = 1U;
+                squareAfter.Sequence = 2U;
+                const std::array<std::pair<float, float>, 6> coords{{
+                    {100.0F, 100.0F}, {180.0F, 100.0F}, {260.0F, 100.0F},
+                    {100.0F, 180.0F}, {180.0F, 180.0F}, {260.0F, 180.0F},
+                }};
+                for (size_t i = 0; i < coords.size(); ++i) {
+                    squareBefore.Draws.push_back(
+                        coinAtXZ(static_cast<uint64_t>(i + 1), coords[i].first, coords[i].second, 0.0F));
+                    if (i != 0U) {
+                        squareAfter.Draws.push_back(
+                            coinAtXZ(static_cast<uint64_t>(i + 101), coords[i].first, coords[i].second, 0.05F));
+                    }
+                }
+                Sm3dlPicaVisualTransitionStats sqStats;
+                Sm3dlPicaVisualFrameViewSample sqSample;
+                const bool okSq =
+                    AnalyzeAndSampleSm3dlPicaVisualFrameView(squareBefore, squareAfter, 0.5F, sqStats, sqSample) &&
+                    sqSample.Draws.size() == 5U;
+                bool allStationary = okSq && sqStats.StrictOrdinalMatchedDraws == 5U;
+                for (size_t i = 0; i < 5U && allStationary; ++i) {
+                    const auto& fl = sqSample.Draws[i].VertexUniforms
+                                         ? sqSample.Draws[i].VertexUniforms->Floats
+                                         : sqSample.Draws[i].BasePlan->VertexShader.Uniforms.Floats;
+                    allStationary = Near(fl[3][3], coords[i + 1U].first) && Near(fl[5][3], coords[i + 1U].second);
+                }
+                Check(allStationary,
+                      "collecting a coin from a flat-floor 2D square (varying X and Z, constant Y) keeps all remaining coins stationary");
+            }
+
+            // Tightly spaced (75-unit) collected + newly visible coin must NOT cross-pair in Pass 2.
+            {
+                Sm3dlPicaVisualFrame tightBefore;
+                Sm3dlPicaVisualFrame tightAfter;
+                tightBefore.Sequence = 1U;
+                tightAfter.Sequence = 2U;
+                for (int i = 0; i < 4; ++i) {
+                    const float x = 500.0F + 75.0F * static_cast<float>(i);
+                    tightBefore.Draws.push_back(coinAt(static_cast<uint64_t>(i + 1), x, 0.0F, 0.0F));
+                    tightAfter.Draws.push_back(coinAt(static_cast<uint64_t>(i + 101), x, 0.0F, 0.05F));
+                }
+                tightBefore.Draws.push_back(coinAt(5U, 100.0F, 0.0F, 0.0F));
+                tightAfter.Draws.push_back(coinAt(105U, 175.0F, 0.0F, 0.05F));
+                Sm3dlPicaVisualTransitionStats tightStats;
+                Sm3dlPicaVisualFrameViewSample tightSample;
+                const bool okTight =
+                    AnalyzeAndSampleSm3dlPicaVisualFrameView(tightBefore, tightAfter, 0.5F, tightStats, tightSample) &&
+                    tightSample.Draws.size() == 5U;
+                const auto& tightFloats = tightSample.Draws[4].VertexUniforms
+                                              ? tightSample.Draws[4].VertexUniforms->Floats
+                                              : tightSample.Draws[4].BasePlan->VertexShader.Uniforms.Floats;
+                Check(okTight && Near(tightFloats[3][3], 175.0F),
+                      "a newly visible coin 75 units from a collected coin is not cross-paired");
+            }
+
             // Adjacent shadow volumes 84 units apart (title-screen spacing) must NOT cross-pair.
             Sm3dlPicaVisualFrame stencilSwapBefore;
             Sm3dlPicaVisualFrame stencilSwapAfter;

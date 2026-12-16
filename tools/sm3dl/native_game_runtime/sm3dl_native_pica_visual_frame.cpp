@@ -2647,10 +2647,12 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
                       size_t& matches, VisualPreparedViews* preparedViews = nullptr) {
     const size_t currentCount = currentIndices.size();
     const size_t previousCount = previousIndices.size();
-    // Groups of up to kPlacePairingMaxGroup draws: the cost matrix grows with
-    // the square.
-    if (currentCount < 2U || previousCount == 0U || currentCount > kPlacePairingMaxGroup ||
-        previousCount > kPlacePairingMaxGroup) {
+    // Groups of up to kPlacePairingMaxGroup draws (including 2 -> 1 and 1 -> 2
+    // transitions when collecting the second-to-last coin): the cost matrix
+    // grows with the square.
+    if (currentCount == 0U || previousCount == 0U ||
+        (currentCount < 2U && previousCount < 2U) ||
+        currentCount > kPlacePairingMaxGroup || previousCount > kPlacePairingMaxGroup) {
         return false;
     }
     const auto* const previousDraws = previous.Draws.data();
@@ -2683,8 +2685,7 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     for (const auto& keyed : previousIndices)
         if (previousDraws[keyed.second].VertexShader.Uniforms.Floats.size() != first.size()) return false;
     std::array<uint64_t, 2> differsMask{};
-    for (size_t n = 1U; n < currentCount; ++n) {
-        const auto& drawN = currentDraws[currentIndices[n].second];
+    const auto accumulateDiffs = [&](const Sm3dlPicaVulkanDrawPlan& drawN) noexcept {
         const auto& floats = drawN.VertexShader.Uniforms.Floats;
         const uint32_t activePages = ActiveVertexFloatPageMask(lead, drawN);
         for (uint32_t pages = activePages & 0x001FFFFFU; pages != 0U; pages &= pages - 1U) {
@@ -2701,6 +2702,14 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
             if (!SameFloatRowBits(first[0x55U], floats[0x55U])) {
                 differsMask[1] |= uint64_t{1} << (0x55U - 64U);
             }
+        }
+    };
+    for (size_t n = 1U; n < currentCount; ++n) {
+        accumulateDiffs(currentDraws[currentIndices[n].second]);
+    }
+    if (currentCount < 2U) {
+        for (size_t n = 0U; n < previousCount; ++n) {
+            accumulateDiffs(previousDraws[previousIndices[n].second]);
         }
     }
     if ((differsMask[0] | differsMask[1]) == 0ULL) return false;
@@ -2743,6 +2752,13 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
         }
         size_t end = row;
         while (end < kPlaceRows && rowDiffers(end)) ++end;
+        // Flat-floor 2D groups (e.g. a square or ring of coins at the same Y
+        // height) differ in matrix rows 0 (X) and 2 (Z) while row 1 (Y) stays
+        // identical; bridge a single-row constant gap inside a 3-row matrix.
+        if (end == row + 1U && row + 2U < kPlaceRows && rowDiffers(row + 2U)) {
+            end = row + 3U;
+            while (end < kPlaceRows && rowDiffers(end)) ++end;
+        }
         if (end - row <= 3U) {
             for (size_t start = row + 1U; start-- > 0U && start + 3U >= end;) {
                 if (start + 3U > kPlaceRows) continue;
@@ -2845,7 +2861,9 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     const size_t pairable = std::min(currentCount, previousCount);
     const size_t medianIdx = pairable / 2U;
     std::nth_element(closest.begin(), closest.begin() + static_cast<std::ptrdiff_t>(medianIdx), closest.end());
-    const float threshold = std::clamp(4.0F * closest[medianIdx], kPlaceMinThreshold, kPlaceMaxThreshold);
+    const float threshold =
+        pairable <= 1U ? kPlaceMinThreshold
+                       : std::clamp(4.0F * closest[medianIdx], kPlaceMinThreshold, kPlaceMaxThreshold);
     if (currentCount == previousCount) {
         bool orderFits = true;
         for (size_t n = 0; n < currentCount && orderFits; ++n) orderFits = cost[n * previousCount + n] <= threshold;
@@ -2912,7 +2930,10 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     if (hasFreeCurrent && hasFreePrevious) {
         const bool isStencil = StencilDraw(lead);
         const float outlierMaxCost = isStencil ? 90.0F : 160.0F;
-        const float outlierMaxDistSq = isStencil ? (60.0F * 60.0F) : (90.0F * 90.0F);
+        // Coins in tight rows/squares sit ~75-85 world units apart; keep the
+        // outlier pairing radius below that while still pairing fast-bouncing
+        // coins popping out of flowers/blocks (~45 units per 30 Hz step).
+        const float outlierMaxDistSq = isStencil ? (60.0F * 60.0F) : (65.0F * 65.0F);
         constexpr float kOutlierClearRatio = 0.65F;
         candidates.clear();
         for (size_t c = 0; c < currentCount; ++c) {
