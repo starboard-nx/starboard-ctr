@@ -85,6 +85,10 @@ void SetGpuMsStep(double milliseconds);
 void SetSelfNroPath(const char* argv0);
 // True after an in-console update finished and the player confirmed restart.
 [[nodiscard]] bool RestartRequested();
+// True once when the player chooses "Switch Mii Editor" in the settings menu.
+[[nodiscard]] bool ConsumeMiiEditorRequest();
+// Rebuilds the "Active Mii" row choices after returning from Switch Mii Editor.
+void RefreshMiiRows();
 // Joins any active background updater worker thread cleanly before exit.
 void Shutdown();
 

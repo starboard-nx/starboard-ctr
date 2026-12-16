@@ -2,6 +2,7 @@
 #include "sm3dl_native_a32_ctr_host_internal.h"
 #include "sm3dl_native_a32_ctr_system_archives.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
+#include "starboard_mii_bridge.h"
 
 #include <array>
 #include <vector>
@@ -1073,6 +1074,19 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                     }
                 } else {
                     const auto filePath = archive->Root / *relativePath;
+                    // Bridge Switch / user-supplied Miis into 3DS CFL_DB.dat on demand.
+                    if (archive->Id == kFsSharedExtSaveDataArchiveId) {
+                        std::string leaf = relativePath->filename().string();
+                        std::transform(leaf.begin(), leaf.end(), leaf.begin(), [](unsigned char c) {
+                            return static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+                        });
+                        if (leaf == "CFL_DB.DAT") {
+                            StarboardCtr::MiiBridge::SetDatabasePath(filePath);
+                            if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
+                                (void)StarboardCtr::MiiBridge::SyncActiveDatabaseFile(filePath);
+                            }
+                        }
+                    }
                     // Journal before looking at the disk: recovers an
                     // interrupted swap and sees the .sm3dl-new that is not
                     // in place yet (never recreates the empty file over it).
@@ -1199,11 +1213,17 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
             }
             const auto directory = CtrExtDataDirectory(mConfig.SaveDataDirectory, media, low, high);
             std::error_code error;
-            if (shared && media == 0U && low == kPlayCoinsExtDataLow && high == 0U &&
-                !std::filesystem::exists(directory, error) && !error &&
-                !CreateDefaultPlayCoinsExtData(directory)) {
-                return FailFsRequest(state, memory, commandBuffer, sessionType, event,
-                                     kFsBackendFailure, "play-coins-extdata-create-failed");
+            if (shared && media == 0U && low == kPlayCoinsExtDataLow && high == 0U) {
+                const auto cflPath = directory / "CFL_DB.dat";
+                StarboardCtr::MiiBridge::SetDatabasePath(cflPath);
+                if (!std::filesystem::exists(directory, error) && !error &&
+                    !CreateDefaultPlayCoinsExtData(directory)) {
+                    return FailFsRequest(state, memory, commandBuffer, sessionType, event,
+                                         kFsBackendFailure, "play-coins-extdata-create-failed");
+                }
+                if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
+                    (void)StarboardCtr::MiiBridge::SyncActiveDatabaseFile(cflPath);
+                }
             }
             const bool exists = std::filesystem::is_directory(directory, error) && !error;
             const uint32_t result = exists ? kResultSuccess : kFsExtDataNotFound;

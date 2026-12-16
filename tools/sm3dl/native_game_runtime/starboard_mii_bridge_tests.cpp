@@ -1,0 +1,235 @@
+// Unit tests for the Switch -> 3DS Mii bridge (starboard_mii_bridge.{h,cpp}).
+#include "starboard_mii_bridge.h"
+#include "sm3dl_native_a32_ctr_host_internal.h"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int gFailures = 0;
+
+void Require(bool condition, const char* what) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        ++gFailures;
+    }
+}
+
+uint16_t ReadLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8U));
+}
+
+uint32_t ReadLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(ReadLe16(p)) |
+           (static_cast<uint32_t>(ReadLe16(p + 2U)) << 16U);
+}
+
+uint16_t ReadBe16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8U) | p[1]);
+}
+
+StarboardCtr::SwitchCharInfoRaw MakeSampleSwitchMii(std::string_view asciiName, uint8_t seed) {
+    StarboardCtr::SwitchCharInfoRaw info{};
+    for (size_t i = 0U; i < info.CreateId.size(); ++i) {
+        info.CreateId[i] = static_cast<uint8_t>(seed + i * 7U);
+    }
+    for (size_t i = 0U; i < asciiName.size() && i < 10U; ++i) {
+        info.Name[i] = static_cast<uint16_t>(static_cast<unsigned char>(asciiName[i]));
+    }
+    info.FontRegion = 0U;
+    info.FavouriteColour = 3U; // light green
+    info.Gender = 1U;          // female
+    info.Height = 72U;
+    info.Build = 58U;
+    info.FaceShape = 2U;
+    info.FaceColour = 1U;
+    info.Wrinkles = 1U;
+    info.Makeup = 2U;
+    info.HairStyle = 41U;
+    info.HairColour = 1U; // brown
+    info.HairFlip = 1U;
+    info.EyeStyle = 5U;
+    info.EyeColour = 4U; // Ver3 blue
+    info.EyeSize = 5U;
+    info.EyeAspect = 4U;
+    info.EyeAngle = 3U;
+    info.EyePosX = 3U;
+    info.EyePosY = 11U;
+    info.EyebrowStyle = 8U;
+    info.EyebrowColour = 1U;
+    info.EyebrowSize = 5U;
+    info.EyebrowAspect = 2U;
+    info.EyebrowAngle = 7U;
+    info.EyebrowPosX = 3U;
+    info.EyebrowPosY = 9U; // Switch [0..15] -> 3DS [3..18] = 12
+    info.NoseStyle = 3U;
+    info.NoseSize = 3U;
+    info.NosePosY = 10U;
+    info.MouthStyle = 19U;
+    info.MouthColour = 19U; // Ver3 default orange/pink 0
+    info.MouthSize = 5U;
+    info.MouthAspect = 4U;
+    info.MouthPosY = 14U;
+    info.FacialHairColour = 2U;
+    info.BeardStyle = 1U;
+    info.MustacheStyle = 2U;
+    info.MustacheSize = 3U;
+    info.MustachePosY = 11U;
+    info.GlassesStyle = 2U;
+    info.GlassesColour = 8U; // Ver3 black 0
+    info.GlassesSize = 5U;
+    info.GlassesPosY = 9U;
+    info.HasMole = 1U;
+    info.MoleSize = 3U;
+    info.MolePosX = 6U;
+    info.MolePosY = 18U;
+    return info;
+}
+
+void TestSwitchCharInfoConversion() {
+    const auto raw = MakeSampleSwitchMii("Starboard", 0x11U);
+    const auto cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(raw, 4U);
+
+    Require(StarboardCtr::ValidateCtrMiiStoreData(cfsd), "converted CFSD has valid version & CRC-16");
+    Require(cfsd[0x00U] == 3U, "Ver3 format version == 3");
+    Require(cfsd[0x03U] == 0x30U, "origin_console == 3 (3DS)");
+    Require(cfsd[0x02U] == 0x40U, "slot 4 encodes page=0, slot=4");
+    Require(StarboardCtr::ExtractCtrMiiNameUtf8(cfsd) == "Starboard", "Mii display name round-trips");
+
+    // Verify gender, shirt colour, hair, eyes, eyebrow (+3 Y offset!), glasses, mole.
+    const uint16_t details = ReadLe16(cfsd.data() + 0x18U);
+    Require((details & 1U) == 1U, "gender preserved");
+    Require(((details >> 10U) & 0xFU) == 3U, "favourite colour preserved");
+    Require(cfsd[0x2EU] == 72U && cfsd[0x2FU] == 58U, "height & build preserved");
+    Require(cfsd[0x32U] == 41U && cfsd[0x33U] == ((1U) | (1U << 3U)), "hair style/colour/flip preserved");
+
+    const uint32_t eyeWord = ReadLe32(cfsd.data() + 0x34U);
+    Require((eyeWord & 0x3FU) == 5U, "eye style preserved");
+    Require(((eyeWord >> 6U) & 7U) == 1U, "Switch eye colour 4 maps to Ver3 index 1");
+    Require(((eyeWord >> 25U) & 0x1FU) == 11U, "eye pos Y preserved");
+
+    const uint32_t browWord = ReadLe32(cfsd.data() + 0x38U);
+    Require((browWord & 0x1FU) == 8U, "eyebrow style preserved");
+    Require(((browWord >> 25U) & 0x1FU) == 12U, "eyebrow Y applies +3 Switch->3DS offset");
+
+    const uint16_t glassWord = ReadLe16(cfsd.data() + 0x44U);
+    Require((glassWord & 0xFU) == 2U, "glasses style preserved");
+    Require(((glassWord >> 4U) & 7U) == 0U, "Switch glasses colour 8 maps to Ver3 index 0");
+
+    const uint16_t moleWord = ReadLe16(cfsd.data() + 0x46U);
+    Require((moleWord & 1U) == 1U && ((moleWord >> 5U) & 0x1FU) == 6U &&
+                ((moleWord >> 10U) & 0x1FU) == 18U,
+            "mole bitfield preserved");
+
+    // Corrupting one byte invalidates CRC check.
+    auto tampered = cfsd;
+    tampered[0x20U] ^= 0x01U;
+    Require(!StarboardCtr::ValidateCtrMiiStoreData(tampered), "tampered CFSD fails CRC check");
+}
+
+void TestCflDatabaseSyncAndRoundTrip() {
+    StarboardCtr::StarboardMiiEntry m0;
+    m0.DisplayName = "Alice";
+    m0.SourceTag = "switch";
+    m0.StableId = "0000000000000001";
+    m0.Cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(MakeSampleSwitchMii("Alice", 1U), 0U);
+
+    StarboardCtr::StarboardMiiEntry m1;
+    m1.DisplayName = "Bob";
+    m1.SourceTag = "file";
+    m1.StableId = "0000000000000002";
+    m1.Cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(MakeSampleSwitchMii("Bob", 2U), 1U);
+
+    std::vector<StarboardCtr::StarboardMiiEntry> list{m0, m1};
+    std::vector<uint8_t> dbBytes;
+    Require(StarboardCtr::SyncCtrCflDatabaseBytes(dbBytes, list, 1U), "SyncCtrCflDatabaseBytes succeeds");
+    Require(dbBytes.size() == StarboardCtr::kCflDatabaseFileSize, "CFL_DB.dat size == 310,560");
+    Require(std::memcmp(dbBytes.data(), "CFOG", 4U) == 0, "CFOG header written");
+    Require(std::memcmp(dbBytes.data() + 0x23F8U, "CFHE", 4U) == 0, "CFHE header written");
+    Require(std::memcmp(dbBytes.data() + 0xC820U, "CFRA", 4U) == 0, "CFRA header written");
+
+    // Empty CFRA section matches real 3DS CFL_DB.dat CRC-16 = 0x4F53.
+    const uint16_t recentCrc = ReadBe16(dbBytes.data() + 0xE4BEU);
+    Require(recentCrc == 0x4F53U, "CFRA empty section CRC-16 matches real 3DS CFL_DB.dat (0x4F53)");
+
+    // Official section CRC matches computed CRC-16 over [0..0xC81E).
+    const uint16_t officialCrc = ReadBe16(dbBytes.data() + 0xC81EU);
+    Require(officialCrc == StarboardCtr::ComputeCtrMiiCrc16(dbBytes.data(), 0xC81EU),
+            "CFOG official section CRC-16 is valid");
+
+    // Active index 1 ("Bob") must be placed at slot 0, "Alice" at slot 1.
+    const auto parsed = StarboardCtr::LoadMiisFromBytes(dbBytes, "file");
+    Require(parsed.size() == 2U, "LoadMiisFromBytes extracts both Miis from CFL_DB.dat");
+    if (parsed.size() == 2U) {
+        Require(parsed[0].DisplayName == "Bob", "active Mii promoted to slot 0");
+        Require(parsed[1].DisplayName == "Alice", "secondary Mii placed at slot 1");
+        Require(StarboardCtr::ValidateCtrMiiStoreData(parsed[0].Cfsd), "slot 0 CFSD checksum valid");
+    }
+}
+
+void TestDirectoryLoadingAndHostIntegration() {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "starboard_mii_bridge_test_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // Write a .charinfo file and a .cfsd file into the directory.
+    const auto raw = MakeSampleSwitchMii("Captain", 0x33U);
+    {
+        std::ofstream out(tmpDir / "01_captain.charinfo", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&raw), sizeof(raw));
+    }
+    const auto cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(MakeSampleSwitchMii("Matey", 0x55U), 0U);
+    {
+        std::ofstream out(tmpDir / "02_matey.cfsd", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(cfsd.data()), static_cast<std::streamsize>(cfsd.size()));
+    }
+
+    const auto loaded = StarboardCtr::LoadMiisFromDirectory(tmpDir);
+    Require(loaded.size() == 2U, "LoadMiisFromDirectory loads .charinfo and .cfsd");
+    if (loaded.size() == 2U) {
+        Require(loaded[0].DisplayName == "Captain", "charinfo file decoded");
+        Require(loaded[1].DisplayName == "Matey", "cfsd file decoded");
+    }
+
+    // Verify CtrStandardMiiData() falls back when bridge has no entries, and uses
+    // the active bridged Mii when entries are installed.
+    StarboardCtr::MiiBridge::ResetForTesting();
+    const auto fallback = Sm3dlNativeGame::CtrStandardMiiData();
+    Require(fallback.size() == StarboardCtr::kCtrMiiStoreSize, "fallback Mii is 96 bytes");
+    Require(StarboardCtr::ExtractCtrMiiNameUtf8(fallback) == "Citra",
+            "fallback Mii keeps Azahar default when bridge empty");
+
+    StarboardCtr::MiiBridge::SetEntriesForTesting(loaded, 1U);
+    const auto active = Sm3dlNativeGame::CtrStandardMiiData();
+    Require(StarboardCtr::ValidateCtrMiiStoreData(active), "bridged CtrStandardMiiData passes CRC");
+    Require(StarboardCtr::ExtractCtrMiiNameUtf8(active) == "Matey",
+            "CtrStandardMiiData reflects active bridged Mii");
+
+    const auto dbPath = tmpDir / "extdata" / "CFL_DB.dat";
+    Require(StarboardCtr::MiiBridge::SyncActiveDatabaseFile(dbPath), "SyncActiveDatabaseFile writes CFL_DB.dat");
+    Require(std::filesystem::file_size(dbPath, ec) == StarboardCtr::kCflDatabaseFileSize,
+            "written CFL_DB.dat has expected size");
+
+    StarboardCtr::MiiBridge::ResetForTesting();
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+} // namespace
+
+int main() {
+    TestSwitchCharInfoConversion();
+    TestCflDatabaseSyncAndRoundTrip();
+    TestDirectoryLoadingAndHostIntegration();
+    if (gFailures == 0) {
+        std::printf("starboard_mii_bridge_tests: all passed\n");
+    }
+    return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

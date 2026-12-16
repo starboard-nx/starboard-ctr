@@ -215,6 +215,16 @@ class Menu {
         }
         return false;
     }
+    bool ReplaceRowValues(const std::string& key, std::vector<Value> values, int current) {
+        for (auto& row : mRows) {
+            if (row.Key != key || values.empty()) continue;
+            row.Values = std::move(values);
+            row.Current = (current >= 0 && static_cast<size_t>(current) < row.Values.size()) ? current : 0;
+            row.Configured = row.Current;
+            return true;
+        }
+        return false;
+    }
     [[nodiscard]] const Row* Find(const std::string& key) const noexcept {
         for (const auto& row : mRows) {
             if (row.Key == key) return &row;

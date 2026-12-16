@@ -1,6 +1,7 @@
 // Native A32 window session: setup (process image, host services, renderer, UI, initial state).
 #include "sm3dl_native_settings_menu_runtime.h"
 #include "starboard_hd_rumble.h"
+#include "starboard_mii_bridge.h"
 #include "sm3dl_native_a32_ctr_host.h"
 #include "fast/sm3dl/gl_widescreen_menu_policy.h"
 #include "sm3dl_native_a32_window_session.h"
@@ -1157,6 +1158,13 @@ void NativeA32WindowSession::Setup() {
   // In-game settings menu: rows, configured values and the game's own fonts
   // (added to ImGui's atlas before its first frame).
   StarboardCtr::HdRumble::ConfigureFromEnvironmentAndFiles();
+#if defined(__SWITCH__)
+  if (!throughputRepeatable) {
+    StarboardCtr::MiiBridge::Refresh();
+  }
+#else
+  StarboardCtr::MiiBridge::Refresh();
+#endif
   Sm3dlNativeGame::SettingsMenuRuntime::Init(manifest->RomFsImagePath,
                                              manifest->RomFsImageOffset,
                                              manifest->RomFsImageSize);

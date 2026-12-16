@@ -51,6 +51,7 @@ set(_sm3dl_native_a32_ctr_host_sources
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_dsp_hle.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_dsp_memory_adapter.cpp
     tools/sm3dl/native_game_runtime/starboard_hd_rumble.cpp
+    tools/sm3dl/native_game_runtime/starboard_mii_bridge.cpp
     tools/sm3dl/third_party/azahar_audio/audio_core/codec.cpp
     tools/sm3dl/third_party/azahar_audio/audio_core/interpolate.cpp
     tools/sm3dl/third_party/azahar_audio/audio_core/hle/filter.cpp
@@ -117,6 +118,12 @@ add_executable(starboard_hd_rumble_tests EXCLUDE_FROM_ALL
 target_link_libraries(starboard_hd_rumble_tests PRIVATE
     sm3dl_native_a32_ctr_host)
 sm3dl_target_defaults(starboard_hd_rumble_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
+add_executable(starboard_mii_bridge_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/starboard_mii_bridge_tests.cpp)
+target_link_libraries(starboard_mii_bridge_tests PRIVATE
+    sm3dl_native_a32_ctr_host)
+sm3dl_target_defaults(starboard_mii_bridge_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
 # Private title modules retain the exact CTR/SVC implementation but may only
 # reach graphics through the stable host-service ABI. This variant therefore

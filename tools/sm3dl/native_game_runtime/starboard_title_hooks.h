@@ -171,6 +171,8 @@ struct TitleHooks {
     bool EnableWidescreenFrustum = false;
     bool Native60Hz = false;
     bool UseNw4cViewMatrixUniforms = true;
+    // Show Mii selection / Switch Mii Editor controls in the L3 + R3 settings menu.
+    bool ShowMiiSettings = true;
     // Optional sorted table of (64-bit DSP waveform hash -> tactile HD Rumble
     // preset) rules for this title. Empty by default.
     std::span<const DspHapticRule> DspHaptics{};

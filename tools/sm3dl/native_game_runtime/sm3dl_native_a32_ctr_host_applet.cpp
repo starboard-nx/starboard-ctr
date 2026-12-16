@@ -10,6 +10,7 @@
 // WakeupByExit and the default Mii (Azahar's default frontend does the same).
 #include "sm3dl_native_a32_ctr_host_internal.h"
 #include "ctr_aes_ccm.h"
+#include "starboard_mii_bridge.h"
 
 #include <algorithm>
 #include <array>
@@ -168,6 +169,10 @@ std::vector<uint8_t> StandardMiiResult() {
     PutBe32(result, 0x04U, 0U);           // is_guest_mii_selected
     PutBe32(result, 0x08U, 0xFFFFFFFFU);  // selected_guest_mii_index
     constexpr size_t mii = 0x0CU;         // ChecksummedMiiData
+    if (const auto bridged = StarboardCtr::MiiBridge::ActiveMiiStoreData(); bridged.has_value()) {
+        std::copy(bridged->begin(), bridged->end(), result.begin() + mii);
+        return result;
+    }
     result[mii + 0x00U] = 0x03U;          // version
     result[mii + 0x01U] = 0x00U;          // mii_options
     result[mii + 0x02U] = 0x10U;          // mii_pos

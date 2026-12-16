@@ -25,6 +25,7 @@
 #include "sm3dl_fps_counter.h"
 #include "sm3dl_native_settings_menu_runtime.h"
 #include "starboard_hd_rumble.h"
+#include "starboard_mii_bridge.h"
 #include "starboard_title_hooks.h"
 #include "fast/backends/pica_ab_cycle.h"
 #if defined(__SWITCH__)
@@ -1543,6 +1544,16 @@ bool NativeA32WindowSession::RunFrame() {
                          lowerScreenCenteredOverlay,
                          guestMotionActive,
                          titleProfile.BottomScreenCornerTopRight);
+#if defined(__SWITCH__)
+  if (Sm3dlNativeGame::SettingsMenuRuntime::ConsumeMiiEditorRequest()) {
+    renderStream.Drain();
+    StarboardCtr::HdRumble::SetPaused(true);
+    StarboardCtr::HdRumble::TickHostFrame(0.0F);
+    (void)StarboardCtr::MiiBridge::LaunchSwitchMiiEditor();
+    Sm3dlNativeGame::SettingsMenuRuntime::RefreshMiiRows();
+    (void)StarboardCtr::MiiBridge::SyncKnownDatabaseFile();
+  }
+#endif
   bottomScreenOverlayInputActive = false;
   bottomScreenOverlayConsumeB = false;
   bottomScreenOverlaySyntheticTouch = false;

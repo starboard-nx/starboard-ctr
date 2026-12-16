@@ -12,6 +12,7 @@
 #include "sm3dl_native_pica_presentation_scheduler.h"
 #include "sm3dl_host_audio_stream.h"
 #include "starboard_hd_rumble.h"
+#include "starboard_mii_bridge.h"
 #include "starboard_title_hooks.h"
 
 #include <imgui.h>
@@ -133,6 +134,7 @@ struct State {
     bool MotionControls = true;
     int BottomScreenStyle = 0; // 0 = centered overlay, 1 = corner PiP
     bool PauseGame = true;
+    bool MiiEditorRequested = false;
     double GpuMs = 0.0;
     std::chrono::steady_clock::time_point LastSample{};
     GameFonts Fonts;
@@ -203,6 +205,30 @@ std::vector<ScriptStep> ParseScript(const std::string& text) {
     std::stable_sort(steps.begin(), steps.end(),
                      [](const ScriptStep& a, const ScriptStep& b) { return a.Frame < b.Frame; });
     return steps;
+}
+
+std::vector<Value> BuildMiiRowValues(int* outCurrent) {
+    std::vector<Value> values;
+    const auto entries = StarboardCtr::MiiBridge::Entries();
+    if (entries.empty()) {
+        values.push_back({"Default", std::nullopt, 0U});
+        if (outCurrent != nullptr) *outCurrent = 0;
+        return values;
+    }
+    values.reserve(entries.size());
+    for (const auto& entry : entries) {
+        std::string label = entry.DisplayName;
+        if (label.size() > 14U) {
+            label.resize(13U);
+            label.push_back('.');
+        }
+        values.push_back({std::move(label), entry.StableId, 0U});
+    }
+    const size_t active = StarboardCtr::MiiBridge::ActiveIndex();
+    if (outCurrent != nullptr) {
+        *outCurrent = active < values.size() ? static_cast<int>(active) : 0;
+    }
+    return values;
 }
 
 std::vector<Row> MakeRows() {
@@ -527,6 +553,26 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("ab_cycle", "Comparison cycle", Applies::NextStart, text.has_value(), 0U,
                              std::nullopt, text.has_value() && !text->empty() ? *text : std::string("8")));
     }
+    {
+        Row row;
+        row.Key = row.File = "mii";
+        row.Label = "Active Mii";
+        row.When = Applies::NextStart;
+        int current = 0;
+        row.Values = BuildMiiRowValues(&current);
+        row.Configured = row.Current = current;
+        rows.push_back(std::move(row));
+    }
+#if defined(__SWITCH__)
+    {
+        Row row;
+        row.Key = "edit_miis";
+        row.Label = "Switch Mii Editor";
+        row.When = Applies::Now;
+        row.Values = {{"open", std::nullopt, 0U}};
+        rows.push_back(std::move(row));
+    }
+#endif
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     {
         // Default on: checks GitHub Releases silently in the background on launch
@@ -550,12 +596,19 @@ std::vector<Row> MakeRows() {
     const auto& titleHooks = StarboardCtr::GetTitleHooks();
     const bool native60 = titleHooks.Native60Hz;
     const bool hasRumble = !titleHooks.DspHaptics.empty();
+    const bool showMii = titleHooks.ShowMiiSettings;
     std::vector<std::string_view> mainKeys;
     if (native60) {
         mainKeys = {"fps_counter", "ui_upscale", "bottom_screen_style", "motion_controls"};
         if (hasRumble) mainKeys.push_back("rumble");
         mainKeys.push_back("audio_volume");
         mainKeys.push_back("audio_target_frames");
+        if (showMii) {
+            mainKeys.push_back("mii");
+#if defined(__SWITCH__)
+            mainKeys.push_back("edit_miis");
+#endif
+        }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         mainKeys.push_back("auto_update_check");
         mainKeys.push_back("check_updates");
@@ -566,6 +619,12 @@ std::vector<Row> MakeRows() {
         if (hasRumble) mainKeys.push_back("rumble");
         mainKeys.push_back("audio_volume");
         mainKeys.push_back("audio_target_frames");
+        if (showMii) {
+            mainKeys.push_back("mii");
+#if defined(__SWITCH__)
+            mainKeys.push_back("edit_miis");
+#endif
+        }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         mainKeys.push_back("auto_update_check");
         mainKeys.push_back("check_updates");
@@ -951,6 +1010,17 @@ void Apply(State& state, const Change& change) {
         return;
     }
 #endif
+    if (row.Key == "edit_miis") {
+        state.MiiEditorRequested = true;
+        state.LogLines.push_back("edit_miis=open");
+        return;
+    }
+    if (row.Key == "mii") {
+        if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
+            StarboardCtr::MiiBridge::SelectByIndex(static_cast<size_t>(std::max(0, row.Current)));
+            (void)StarboardCtr::MiiBridge::SyncKnownDatabaseFile();
+        }
+    }
     Ab::gState.MenuBits.store(state.TheMenu.MenuBits(), std::memory_order_relaxed);
     Ab::gState.MenuTouched.store(state.TheMenu.TouchedBits(), std::memory_order_relaxed);
     if (row.Key == "fps_counter") state.FpsCounter = row.Current == 1;
@@ -1217,6 +1287,13 @@ void DrawMenu(State& state, float width, float height) {
         const char* note = nullptr;
         if (rows[selected].When == Applies::NextStart) {
             note = "Takes effect the next time the game starts";
+        }
+        if (rows[selected].Key == "mii") {
+            note = StarboardCtr::MiiBridge::HasBridgeMiis()
+                       ? "Synced from Switch Miis and sdmc:/switch/starboard/miis/ (next start for loaded saves)"
+                       : "No Switch Miis found yet; open Switch Mii Editor or add .charinfo to /switch/starboard/miis/";
+        } else if (rows[selected].Key == "edit_miis") {
+            note = "Opens the Nintendo Switch Mii Editor offline, then refreshes your Mii list";
         }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (rows[selected].Key == "check_updates" && updaterSnap.has_value() && !updaterSnap->NoteText.empty()) {
@@ -1790,6 +1867,27 @@ bool RestartRequested() {
 #else
     return false;
 #endif
+}
+
+bool ConsumeMiiEditorRequest() {
+    State& state = Get();
+    if (!state.MiiEditorRequested) return false;
+    state.MiiEditorRequested = false;
+    return true;
+}
+
+void RefreshMiiRows() {
+    State& state = Get();
+    if (!state.Initialised) return;
+    int current = 0;
+    auto values = BuildMiiRowValues(&current);
+    (void)state.TheMenu.ReplaceRowValues("mii", std::move(values), current);
+    if (!state.ConfigDirectory.empty()) {
+        const std::string activeId = StarboardCtr::MiiBridge::ActiveStableId();
+        if (!activeId.empty()) {
+            WriteSettingFile(state.ConfigDirectory + "mii", activeId);
+        }
+    }
 }
 
 void Shutdown() {
