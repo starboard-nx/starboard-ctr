@@ -622,6 +622,85 @@ int main(int argc, char** argv) {
     if (argc > 1 && (std::string(argv[1]) == "--bench" || benchOnly)) Benchmark();
 #endif
     AudioInterp::OverrideQuality(std::nullopt);
+    // Verify per-voice Music (multi-buffer queue stream) vs SFX (embedded/single buffer)
+    // volume separation without affecting default 100%/100% bit-exact digests above.
+    if (!benchOnly) {
+        auto runMix = [](int musicPct, int sfxPct) {
+            Sm3dlNativeGame::SetDspMusicVolumePercent(musicPct);
+            Sm3dlNativeGame::SetDspSfxVolumePercent(sfxPct);
+            std::mt19937 rng(0x9001U);
+            FakeGuest guest;
+            FillSamples(guest.samples, rng);
+            std::memset(guest.dsp.data(), 0, guest.dsp.size());
+            NativeA32DspHle hle({{kSampleBase, 0, kSampleBytes}});
+            SharedMemory& r0 = guest.Region(0);
+            r0.frame_counter = 1;
+            r0.dsp_configuration.master_volume = 1.0f;
+            r0.dsp_configuration.master_volume_dirty.Assign(1);
+            r0.dsp_configuration.output_format = DspConfiguration::OutputFormat::Stereo;
+            r0.dsp_configuration.output_format_dirty.Assign(1);
+            // Voice 0: streamed BGM (2+ queued buffers via buffer_queue_dirty).
+            auto& bgm = r0.source_configurations.config[0];
+            bgm.enable = 1;
+            bgm.format.Assign(Configuration::Format::PCM16);
+            bgm.mono_or_stereo.Assign(Configuration::MonoOrStereo::Mono);
+            bgm.gain[0][0] = 0.5f;
+            bgm.gain[0][1] = 0.5f;
+            bgm.rate_multiplier = 1.0f;
+            bgm.interpolation_mode = Configuration::InterpolationMode::Polyphase;
+            bgm.interpolation_dirty.Assign(1);
+            bgm.buffers[0].physical_address = kSampleBase;
+            bgm.buffers[0].length = 4096;
+            bgm.buffers[0].buffer_id = 1;
+            bgm.buffers[1].physical_address = kSampleBase + 8192;
+            bgm.buffers[1].length = 4096;
+            bgm.buffers[1].buffer_id = 2;
+            bgm.buffers_dirty = 0x3U;
+            bgm.buffer_queue_dirty.Assign(1);
+            bgm.enable_dirty.Assign(1);
+            bgm.format_dirty.Assign(1);
+            bgm.mono_or_stereo_dirty.Assign(1);
+            bgm.gain_0_dirty.Assign(1);
+            bgm.rate_multiplier_dirty.Assign(1);
+            // Voice 1: one-shot SFX (embedded buffer).
+            auto& sfx = r0.source_configurations.config[1];
+            sfx.enable = 1;
+            sfx.format.Assign(Configuration::Format::PCM16);
+            sfx.mono_or_stereo.Assign(Configuration::MonoOrStereo::Mono);
+            sfx.gain[0][0] = 0.5f;
+            sfx.gain[0][1] = 0.5f;
+            sfx.rate_multiplier = 1.0f;
+            sfx.interpolation_mode = Configuration::InterpolationMode::Polyphase;
+            sfx.interpolation_dirty.Assign(1);
+            sfx.physical_address = kSampleBase + 16384;
+            sfx.length = 4096;
+            sfx.buffer_id = 1;
+            sfx.embedded_buffer_dirty.Assign(1);
+            sfx.enable_dirty.Assign(1);
+            sfx.format_dirty.Assign(1);
+            sfx.mono_or_stereo_dirty.Assign(1);
+            sfx.gain_0_dirty.Assign(1);
+            sfx.rate_multiplier_dirty.Assign(1);
+            std::vector<int16_t> pcm;
+            hle.ProcessFrame(guest.access, pcm);
+            guest.Region(1).frame_counter = 2;
+            hle.ProcessFrame(guest.access, pcm);
+            uint64_t energy = 0;
+            for (int16_t s : pcm) energy += static_cast<uint64_t>(std::abs(static_cast<int>(s)));
+            return energy;
+        };
+        const uint64_t eBoth = runMix(100, 100);
+        const uint64_t eBgm = runMix(100, 0);
+        const uint64_t eSfx = runMix(0, 100);
+        const uint64_t eMute = runMix(0, 0);
+        Sm3dlNativeGame::SetDspMusicVolumePercent(100);
+        Sm3dlNativeGame::SetDspSfxVolumePercent(100);
+        std::printf("music/sfx split energies: both=%llu bgm=%llu sfx=%llu mute=%llu\n",
+                    static_cast<unsigned long long>(eBoth), static_cast<unsigned long long>(eBgm),
+                    static_cast<unsigned long long>(eSfx), static_cast<unsigned long long>(eMute));
+        Check(eBoth > 0 && eBgm > 0 && eSfx > 0 && eMute == 0,
+              "separate Music/SFX DSP volume scaling failed");
+    }
     std::printf(gFailed ? "audio dsp mix: FAIL\n" : "audio dsp mix: PASS\n");
     return gFailed ? 1 : 0;
 }

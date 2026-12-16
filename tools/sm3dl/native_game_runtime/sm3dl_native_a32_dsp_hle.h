@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -10,6 +12,34 @@
 #include <nlohmann/json_fwd.hpp>
 
 namespace Sm3dlNativeGame {
+
+namespace detail {
+inline std::atomic<int32_t>& MutableDspMusicVolumePercent() noexcept {
+    static std::atomic<int32_t> percent{100};
+    return percent;
+}
+inline std::atomic<int32_t>& MutableDspSfxVolumePercent() noexcept {
+    static std::atomic<int32_t> percent{100};
+    return percent;
+}
+} // namespace detail
+
+// Per-category DSP mix volumes (0..100, default 100). At 100%, voice mixing is
+// bit-identical to unmodified DSP HLE output.
+inline void SetDspMusicVolumePercent(int32_t percent) noexcept {
+    detail::MutableDspMusicVolumePercent().store(
+        std::clamp<int32_t>(percent, 0, 100), std::memory_order_relaxed);
+}
+[[nodiscard]] inline int32_t DspMusicVolumePercent() noexcept {
+    return detail::MutableDspMusicVolumePercent().load(std::memory_order_relaxed);
+}
+inline void SetDspSfxVolumePercent(int32_t percent) noexcept {
+    detail::MutableDspSfxVolumePercent().store(
+        std::clamp<int32_t>(percent, 0, 100), std::memory_order_relaxed);
+}
+[[nodiscard]] inline int32_t DspSfxVolumePercent() noexcept {
+    return detail::MutableDspSfxVolumePercent().load(std::memory_order_relaxed);
+}
 
 class NativeA32Memory;
 

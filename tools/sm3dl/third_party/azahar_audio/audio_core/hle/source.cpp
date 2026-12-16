@@ -64,15 +64,15 @@ SourceStatus::Status Source::Tick(SourceConfiguration::Configuration& config,
     return GetCurrentStatus();
 }
 
-void Source::MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id) const {
-    if (!state.enabled)
+void Source::MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id, float scale) const {
+    if (!state.enabled || scale <= 0.0f)
         return;
 
     const std::array<float, 4>& gains = state.gain.at(intermediate_mix_id);
-    const float g0 = gains[0];
-    const float g1 = gains[1];
-    const float g2 = gains[2];
-    const float g3 = gains[3];
+    const float g0 = scale == 1.0f ? gains[0] : gains[0] * scale;
+    const float g1 = scale == 1.0f ? gains[1] : gains[1] * scale;
+    const float g2 = scale == 1.0f ? gains[2] : gains[2] * scale;
+    const float g3 = scale == 1.0f ? gains[3] : gains[3] * scale;
     // Sm3dl (B31): a zero gain adds static_cast<s32>(±0.0f * sample) == 0 to every sample (the
     // sample is a finite s16), so zero front or back channel pairs can be skipped; non-zero paths
     // use exact IEEE-754 float multiply + truncate-to-s32 vector instructions (NEON / SSE2).

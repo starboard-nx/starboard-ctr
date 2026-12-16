@@ -12,6 +12,7 @@
 #include "sm3dl_native_pica_visual_frame.h"
 #include "sm3dl_native_pica_presentation_scheduler.h"
 #include "sm3dl_host_audio_stream.h"
+#include "sm3dl_native_a32_dsp_hle.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_mii_bridge.h"
 #include "starboard_title_hooks.h"
@@ -650,7 +651,9 @@ std::vector<Row> MakeRows() {
             row.Configured = row.Current = value;
             return row;
         };
-        rows.push_back(makeVolumeRow("audio_volume", "Volume", "SM3DL_AUDIO_VOLUME"));
+        rows.push_back(makeVolumeRow("audio_volume", "Master volume", "SM3DL_AUDIO_VOLUME"));
+        rows.push_back(makeVolumeRow("audio_music_volume", "Music volume", "SM3DL_AUDIO_MUSIC_VOLUME"));
+        rows.push_back(makeVolumeRow("audio_sfx_volume", "SFX volume", "SM3DL_AUDIO_SFX_VOLUME"));
     }
     {
         // config/audio_target_frames: frames the sound queue is held at
@@ -808,6 +811,8 @@ std::vector<Row> MakeRows() {
 
     // --- Audio ---
     placements.push_back({"audio_volume", "Audio", "Overall game volume"});
+    placements.push_back({"audio_music_volume", "Audio", "Background music volume"});
+    placements.push_back({"audio_sfx_volume", "Audio", "Sound effects volume"});
     placements.push_back({"audio_target_frames", "Audio", "Audio buffer delay (use normal if audio crackles)"});
 
     // --- Cheats (opt-in per title; every row defaults to off) ---
@@ -1277,6 +1282,12 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "depth_prepass") SetSm3dlPicaDepthPrepassMenuValue(row.Current);
     if (row.Key == "audio_volume") {
         SetHostAudioVolumePercent(row.Current * 10);
+    }
+    if (row.Key == "audio_music_volume") {
+        SetDspMusicVolumePercent(row.Current * 10);
+    }
+    if (row.Key == "audio_sfx_volume") {
+        SetDspSfxVolumePercent(row.Current * 10);
     }
     if (row.Key == "audio_target_frames") {
         SetHostAudioTargetFramesOverride(row.Current == 0   ? 4800
@@ -1900,8 +1911,10 @@ void DrawMenu(State& state, float width, float height) {
         }
 #endif
 
-        // 1. Slider (Volume) or Download Progress Bar.
-        const bool isVolumeSlider = row.Key == "audio_volume" && row.Values.size() > 1U;
+        // 1. Slider (Master / Music / SFX Volume) or Download Progress Bar.
+        const bool isVolumeSlider =
+            (row.Key == "audio_volume" || row.Key == "audio_music_volume" || row.Key == "audio_sfx_volume") &&
+            row.Values.size() > 1U;
         if (isDownloading || isVolumeSlider) {
             const float frac = isDownloading
                                    ? std::clamp(static_cast<float>(downloadPercent) / 100.0F, 0.0F, 1.0F)
@@ -2145,7 +2158,8 @@ void DrawMenu(State& state, float width, float height) {
     if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
         if (rows[selected].Key == "edit_miis") {
             change = "Open";
-        } else if (rows[selected].Key == "audio_volume") {
+        } else if (rows[selected].Key == "audio_volume" || rows[selected].Key == "audio_music_volume" ||
+                   rows[selected].Key == "audio_sfx_volume") {
             change = "Adjust";
         }
     }
@@ -2290,6 +2304,12 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     if (const Row* row = state.TheMenu.Find("bottom_screen_style")) state.BottomScreenStyle = row->Current;
     if (const Row* row = state.TheMenu.Find("audio_volume")) {
         SetHostAudioVolumePercent(row->Current * 10);
+    }
+    if (const Row* row = state.TheMenu.Find("audio_music_volume")) {
+        SetDspMusicVolumePercent(row->Current * 10);
+    }
+    if (const Row* row = state.TheMenu.Find("audio_sfx_volume")) {
+        SetDspSfxVolumePercent(row->Current * 10);
     }
     // Without this a saved "off" showed as off in the menu while the hints
     // were drawn until the row was turned twice.

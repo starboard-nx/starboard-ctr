@@ -67,7 +67,7 @@ public:
      * @param dest The QuadFrame32 to mix into.
      * @param intermediate_mix_id The id of the intermediate mix whose gains we are using.
      */
-    void MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id) const;
+    void MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id, float scale = 1.0f) const;
     /// Sm3dl test-only reference: original 4-channel MixInto loop.
     void MixIntoReference(QuadFrame32& dest, std::size_t intermediate_mix_id) const;
 
@@ -84,6 +84,14 @@ public:
     float RateMultiplier() const noexcept { return state.rate_multiplier; }
     const std::array<s16, 16>& AdpcmCoeffs() const noexcept {
         return state.adpcm_coeffs;
+    }
+    // True when this voice is actively playing from a multi-chunk queued stream
+    // (e.g. BCSTM BGM via nw::snd::StrmPlayer), used to re-seed Music/SFX
+    // classification after savestate restores without altering the snapshot schema.
+    bool HasQueuedStreamingBuffers() const noexcept {
+        return state.enabled && !state.input_queue.empty() &&
+               state.input_queue.top().from_queue &&
+               (state.input_queue.size() >= 2U || state.current_buffer_id >= 2U);
     }
 
 private:
