@@ -70,6 +70,10 @@ struct PicaTarget {
     // transfer is deferred without copying into PicaDisplay, and materialized
     // into PicaDisplay before the next colour fill/clear/draw overwrites Color.
     std::optional<PicaPendingDirectSnapshot> PendingDirectSnapshot;
+    // True once this colour target has been shared across multiple screen
+    // outputs or sub-rectangle transfers (e.g. upper 240x400 + lower 240x320
+    // sharing the same 240x400 VRAM colour target).
+    bool SharedOutput = false;
 };
 
 struct PicaDepthTarget {

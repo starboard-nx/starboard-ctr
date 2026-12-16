@@ -3893,6 +3893,58 @@ void TestCtrWidescreenFilter() {
     const auto modalBatch = queue.TakePendingBatch();
     Require(modalBatch.Draws.size() == 3U && modalBatch.DisplayTransfers.size() == 3U,
             "disabled HUD composition must forward full upper and lower passes for modals");
+
+    // Frame D (non-lower draw into mComposedColorPhys without a held fill):
+    // must still flush the withheld upper transfer before the non-lower draw
+    // overwrites the shared colour target.
+    filter.SetLowerHudComposeEnabled(true);
+    // Calibration lower pass first so mLastLowerTexturedDraws >= 2.
+    Require(filter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "frame d cal lower 1");
+    Require(filter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 220.0F, 180.0F)), "frame d cal lower 2");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "frame d cal lower xfer");
+    (void)queue.TakePendingBatch();
+    // Single-pass upper calibration so mSkippingRightEye is false when upper is withheld.
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "frame d 1pass upper");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "frame d 1pass upper xfer");
+    Require(filter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "frame d 1pass lower 1");
+    Require(filter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 220.0F, 180.0F)), "frame d 1pass lower 2");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "frame d 1pass lower xfer");
+    (void)queue.TakePendingBatch();
+    // Withhold upper transfer, then issue a non-lower draw targeting the same
+    // colour physical address WITHOUT any memory fill first.
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "frame d upper");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "frame d upper withheld");
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+            "frame d non-lower draw flushes withheld upper");
+    const auto flushBatch = queue.TakePendingBatch();
+    Require(flushBatch.Draws.size() == 2U && flushBatch.DisplayTransfers.size() == 1U &&
+                flushBatch.DisplayTransfers[0].AfterDrawSubmissionId == flushBatch.Draws[0].Id,
+            "non-lower draw targeting shared colour address must flush withheld upper transfer first");
+
+    // Finish Frame D with a lower pass so Frame E begins at mUpperTransfersThisFrame == 0.
+    Require(filter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "frame d finish lower 1");
+    Require(filter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 220.0F, 180.0F)), "frame d finish lower 2");
+    Require(filter.SubmitDisplayTransfer(lowerXfer, &deferred), "frame d finish lower xfer");
+    (void)queue.TakePendingBatch();
+
+    // Frame E (Reset on savestate load): clears withheld transfer, held fill,
+    // and calibration state cleanly while preserving widescreen factor.
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "frame e upper");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "frame e upper withheld");
+    Require(filter.SubmitMemoryFill(colorClear, &deferred), "frame e held clear");
+    Require(queue.HasHeldColorFill(), "expected held colour fill before Reset()");
+    filter.Reset();
+    Require(!queue.HasHeldColorFill() && !filter.LowerScreenHasContent() &&
+                !filter.SawNonEmptyLowerTransfer() && filter.LastLowerTexturedDraws() == 0U &&
+                filter.EmptyLowerTransferStreak() == 0U,
+            "Reset() must discard held colour fills and clear transient lower-screen state");
+    (void)queue.TakePendingBatch();
+    // After Reset(), the first upper transfer forwards immediately (re-calibrating).
+    Require(filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "post-reset upper");
+    Require(filter.SubmitDisplayTransfer(upperXfer, &deferred), "post-reset upper xfer");
+    const auto postResetBatch = queue.TakePendingBatch();
+    Require(postResetBatch.Draws.size() == 1U && postResetBatch.DisplayTransfers.size() == 1U,
+            "after Reset(), first upper transfer must forward cleanly while re-calibrating");
 }
 
 void TestMapRevealWipeAndFileSelectFade() {

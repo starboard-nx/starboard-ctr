@@ -849,8 +849,27 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     ++mStats.MemoryFillsExecuted;
     return true;
   };
-  const auto submitTransfer = [&](const Sm3dlPicaDisplayTransferSubmission
-                                      &transfer) {
+  const auto transferColorOverwrittenLater = [&](const Sm3dlPicaDisplayTransferSubmission& transfer,
+                                                 size_t nextDrawPos, size_t nextFillIdx) noexcept -> bool {
+    if (transfer.Transfer.TextureCopyBytes != 0U || transfer.InputPhysicalAddress == 0U) {
+      return false;
+    }
+    const uint32_t addr = transfer.InputPhysicalAddress;
+    for (size_t fi = nextFillIdx; fi < fills.size(); ++fi) {
+      if (fills[fi].StartPhysicalAddress <= addr && fills[fi].EndPhysicalAddress > addr) {
+        return true;
+      }
+    }
+    for (size_t di = nextDrawPos; di < sample.Draws.size(); ++di) {
+      const auto& fb = sample.Draws[order[di]].BasePlan->State.Framebuffer;
+      if (fb.ColorPhysicalAddress == addr && fb.ColorWriteEnabled) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto submitTransfer = [&](const Sm3dlPicaDisplayTransferSubmission& transfer,
+                                  size_t nextDrawPos, size_t nextFillIdx) {
     // A lower-screen transfer (only ever one of the sample's own).
     if (mBottomSkip.Active && &transfer >= transfers.data() &&
         &transfer < transfers.data() + transfers.size() &&
@@ -879,9 +898,13 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     const bool materializeGuest =
         kind == Sm3dlPicaPresentationExecutionKind::DependencyFlush &&
         transfer.Transfer.TextureCopyBytes != 0U && transfer.SignalInterrupt;
+    const bool sharedColorTarget =
+        transferColorOverwrittenLater(transfer, nextDrawPos, nextFillIdx);
     if (!SubmitSm3dlPicaVulkanDisplayTransfer(backend, transfer, false, error,
                                               renderTargetNamespace,
-                                              materializeGuest)) {
+                                              materializeGuest,
+                                              Sm3dl::Renderer::PicaPresentationMode::Replace,
+                                              sharedColorTarget)) {
       return false;
     }
     mSnapshotCompletions[MakeSnapshotTarget(transfer, renderTargetNamespace)] =
@@ -905,7 +928,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     const auto &draw = *drawView.BasePlan;
     while (transferIndex < transfers.size() &&
            transfers[transferIndex].AfterDrawSubmissionId < draw.SubmissionId) {
-      if (!submitTransfer(transfers[transferIndex++])) {
+      if (!submitTransfer(transfers[transferIndex++], position, fillIndex)) {
         return false;
       }
     }
@@ -977,7 +1000,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     while (transferIndex < transfers.size() &&
            transfers[transferIndex].AfterDrawSubmissionId ==
                draw.SubmissionId) {
-      if (!submitTransfer(transfers[transferIndex++])) {
+      if (!submitTransfer(transfers[transferIndex++], position + 1U, fillIndex)) {
         return false;
       }
     }
@@ -988,7 +1011,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
   }
   while (transferIndex < transfers.size()) {
-    if (!submitTransfer(transfers[transferIndex++])) {
+    if (!submitTransfer(transfers[transferIndex++], sample.Draws.size(), fills.size())) {
       return false;
     }
   }
@@ -1002,7 +1025,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     return true;
   }
   if (!topSnapshotExecuted) {
-    if (!submitTransfer(sample.TopTransfer)) {
+    if (!submitTransfer(sample.TopTransfer, sample.Draws.size(), fills.size())) {
       return false;
     }
   } else {

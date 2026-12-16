@@ -1394,6 +1394,14 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         }
         return reject(plan.Error, key);
     }
+    if (transfer.SharedColorTarget ||
+        transfer.PresentationMode != GfxNativePicaPresentationMode::Replace ||
+        plan.OutputWidth != key->Width || plan.OutputHeight != key->Height) {
+        source->SharedOutput = true;
+    }
+    const bool sharedColorTarget =
+        transfer.SharedColorTarget || source->SharedOutput ||
+        mTargets.ColorAddressShared(key->Namespace, key->ColorAddress);
     // Direct scanout samples the target itself without copying into a
     // PicaDisplay image, arming a copy-on-write guard so any later fill/clear
     // or draw (e.g. a shared colour VRAM clear) snapshots the target first.
@@ -1421,8 +1429,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     if (action == PicaDirectSnapshotAction::ScanoutLiveTarget) {
         if (!transfer.Present) {
             if (transfer.CompletionId != 0U &&
-                ShouldArmDirectSnapshot(mTargets.ColorAddressShared(key->Namespace, key->ColorAddress),
-                                        transfer.PresentationMode)) {
+                ShouldArmDirectSnapshot(sharedColorTarget, transfer.PresentationMode)) {
                 if (source->PendingDirectSnapshot.has_value() &&
                     source->PendingDirectSnapshot->OutputAddress != transfer.OutputPhysicalAddress) {
                     PreservePicaDirectSnapshot(*source);
@@ -1470,8 +1477,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         view.ContentWidth = plan.ContentWidth;
         view.ContentHeight = plan.ContentHeight;
         DrawPicaScanout(transfer, view, plan, source->Alloc.Scale);
-        if (ShouldKeepDirectSnapshotAfterPresent(
-                mTargets.ColorAddressShared(key->Namespace, key->ColorAddress), transfer.PresentationMode) &&
+        if (ShouldKeepDirectSnapshotAfterPresent(sharedColorTarget, transfer.PresentationMode) &&
             transfer.CompletionId != 0U) {
             source->PendingDirectSnapshot = PicaPendingDirectSnapshot{
                 transfer.RenderTargetNamespace,

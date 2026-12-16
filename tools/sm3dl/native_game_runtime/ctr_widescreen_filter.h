@@ -83,6 +83,31 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
 
     void SetDebugLog(bool enabled) noexcept { mDebugLog = enabled; }
 
+    // Clears transient per-frame and calibration state (e.g. on savestate load)
+    // while keeping configured widescreen factor and LowerHudRegions intact.
+    void Reset() noexcept {
+        if (mHeldFillActive) {
+            mQueue.DiscardHeldColorFill();
+            mHeldFillActive = false;
+        }
+        mWithheldUpperTransfer.reset();
+        mComposedColorPhys = 0U;
+        mComposingLowerPass = false;
+        mSkippingRightEye = false;
+        mUpperTransfersThisFrame = 0U;
+        mUpperTransfersPerFrame = 0U;
+        mLowerBaseCornerX = 0;
+        mLowerBaseCornerY = 0;
+        mLastUpperColorPhys.reset();
+        mLowerPassColorPhys.reset();
+        mSawLowerPassToSameTarget = false;
+        mCurrentLowerTexturedDraws = 0U;
+        mLastLowerTexturedDraws.store(0U, std::memory_order_relaxed);
+        mLowerHasContent.store(false, std::memory_order_relaxed);
+        mSawNonEmptyLowerTransfer.store(false, std::memory_order_relaxed);
+        mEmptyLowerTransferStreak.store(0U, std::memory_order_relaxed);
+    }
+
     // True once the title has drawn visible content onto the lower screen in
     // the most recently transferred lower-screen frame.
     [[nodiscard]] bool LowerScreenHasContent() const noexcept {
@@ -721,13 +746,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             return false;
         }
 
-        // If we were holding a colour clear waiting for a lower pass into
-        // mComposedColorPhys, the lower pass didn't happen — restore the clear
-        // and flush the withheld upper transfer before drawing.
-        if (mHeldFillActive && colorPhys == mComposedColorPhys) {
+        // If a non-lower draw targets mComposedColorPhys while an upper transfer
+        // is still withheld (with or without a held colour clear), flush the
+        // withheld upper transfer first so the upper frame is never overwritten
+        // before capture.
+        if (mWithheldUpperTransfer.has_value() && colorPhys == mComposedColorPhys) {
             ReleaseWithheldUpperTransfer(error);
-            mQueue.RestoreHeldColorFill();
-            mHeldFillActive = false;
+            if (mHeldFillActive) {
+                mQueue.RestoreHeldColorFill();
+                mHeldFillActive = false;
+            }
             mComposingLowerPass = false;
         }
 

@@ -484,7 +484,7 @@ int main() {
     transfer.InputLineOffset = 80U;
     Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDisplayTransfer(
                 backend, transfer, true, &error, 11, false,
-                Sm3dl::Renderer::PicaPresentationMode::AlphaOverlay),
+                Sm3dl::Renderer::PicaPresentationMode::AlphaOverlay, true),
             error);
     Require(backend.TransferCalled && backend.Transfer.CompletionId == 23 &&
                 backend.Transfer.RenderTargetNamespace == 11 &&
@@ -492,6 +492,7 @@ int main() {
                 backend.Transfer.OutputHeight == 240 &&
                 backend.Transfer.InputLineOffset == 80U &&
                 !backend.Transfer.MaterializeGuest &&
+                backend.Transfer.SharedColorTarget &&
                 backend.Transfer.PresentationMode ==
                     Sm3dl::Renderer::PicaPresentationMode::AlphaOverlay,
             "native display transfer lost its source contract");

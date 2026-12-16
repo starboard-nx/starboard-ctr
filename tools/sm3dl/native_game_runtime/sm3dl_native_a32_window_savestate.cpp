@@ -415,10 +415,15 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
   processResult.Kind = static_cast<Sm3dlNativeGame::NativeA32ProcessRunKind>(
       runtime.ProcessRunKind);
   RestoreSavestateTiming(runtime);
+  if (widescreenFilterStorage.has_value()) {
+    widescreenFilterStorage->Reset();
+  }
   picaFrontend.SetPacketSink(
       singleScreenComposerStorage.has_value()
           ? static_cast<Sm3dlNativeGame::Sm3dlPicaPacketSink *>(&*singleScreenComposerStorage)
-          : &submissionQueue);
+          : (widescreenFilterStorage.has_value()
+                 ? static_cast<Sm3dlNativeGame::Sm3dlPicaPacketSink *>(&*widescreenFilterStorage)
+                 : &submissionQueue));
   nativeCandidateDispatch.StartButtonLatch = {};
   sceneViewProbe.Reset();
   publishedEmptySceneView = false;

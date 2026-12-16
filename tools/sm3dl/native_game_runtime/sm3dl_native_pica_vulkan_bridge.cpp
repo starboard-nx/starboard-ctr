@@ -1012,7 +1012,8 @@ bool SubmitSm3dlPicaVulkanDisplayTransfer(
     const Sm3dlPicaDisplayTransferSubmission& submission,
     bool present, std::string* error, uint64_t renderTargetNamespace,
     bool materializeGuest,
-    Sm3dl::Renderer::PicaPresentationMode presentationMode) {
+    Sm3dl::Renderer::PicaPresentationMode presentationMode,
+    bool sharedColorTarget) {
     const auto& transfer = submission.Transfer;
     Sm3dl::Renderer::PicaDisplayTransferView view;
     view.CompletionId = submission.CompletionId;
@@ -1024,6 +1025,7 @@ bool SubmitSm3dlPicaVulkanDisplayTransfer(
     view.ScanoutCropY = submission.ScanoutCropY;
     view.ScanoutCropWidth = submission.ScanoutCropWidth;
     view.ScanoutCropHeight = submission.ScanoutCropHeight;
+    view.SharedColorTarget = sharedColorTarget;
     view.InputWidth = static_cast<uint16_t>(transfer.InputSize & 0xFFFFU);
     view.InputHeight = static_cast<uint16_t>(transfer.InputSize >> 16U);
     const uint16_t declaredOutputWidth =

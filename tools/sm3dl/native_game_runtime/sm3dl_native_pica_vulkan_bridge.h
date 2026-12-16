@@ -53,7 +53,8 @@ bool SubmitSm3dlPicaVulkanDisplayTransfer(
     uint64_t renderTargetNamespace = 0,
     bool materializeGuest = false,
     Sm3dl::Renderer::PicaPresentationMode presentationMode =
-        Sm3dl::Renderer::PicaPresentationMode::Replace);
+        Sm3dl::Renderer::PicaPresentationMode::Replace,
+    bool sharedColorTarget = false);
 
 bool ClearSm3dlPicaVulkanRenderTarget(
     Sm3dl::Renderer::PicaRenderBackend& renderingApi,
