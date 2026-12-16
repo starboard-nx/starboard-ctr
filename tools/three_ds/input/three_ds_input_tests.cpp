@@ -274,6 +274,27 @@ void TestAutomaticMotionComposition() {
             std::abs(moving.GyroscopeDegreesPerSecond[1]) < 0.25F &&
             std::abs(moving.GyroscopeDegreesPerSecond[2]) < 0.25F,
             "bias filter distorted active physical controller rotation");
+
+    // Handheld micro-tremor (< 1.6 deg/s around bias) is suppressed to zero so aiming holds steady.
+    SwitchSixAxisBiasFilter steadyFilter;
+    MotionObservation tremor;
+    tremor.AccelerometerValid = true;
+    tremor.GyroscopeValid = true;
+    tremor.Accelerometer = {0.0F, -1.0F, 0.0F};
+    tremor.GyroscopeDegreesPerSecond = {1.2F, -0.7F, 0.3F};
+    steadyFilter.Filter(tremor, true);
+    Require(NearVector(tremor.GyroscopeDegreesPerSecond, {0.0F, 0.0F, 0.0F}, 1e-4F),
+            "handheld micro-tremor must be suppressed to zero for steady aiming");
+
+    // Slow intentional aim (8 deg/s) is damped rather than jumping raw on the first sample.
+    MotionObservation slowAim;
+    slowAim.AccelerometerValid = true;
+    slowAim.GyroscopeValid = true;
+    slowAim.Accelerometer = {0.0F, -1.0F, 0.0F};
+    slowAim.GyroscopeDegreesPerSecond = {8.0F, 0.0F, 0.0F};
+    steadyFilter.Filter(slowAim, true);
+    Require(slowAim.GyroscopeDegreesPerSecond[0] > 1.0F && slowAim.GyroscopeDegreesPerSecond[0] < 4.5F,
+            "slow handheld aim should be low-pass smoothed to avoid wobble");
 }
 
 } // namespace

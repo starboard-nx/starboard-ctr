@@ -223,7 +223,16 @@ void SwitchSixAxisBiasFilter::Filter(MotionObservation& observation, bool advanc
     // total rate and ~1g linear acceleration) for several consecutive samples.
     constexpr float kStillRateMaxSq = 4.5F * 4.5F;
     constexpr float kMaxBiasDps = 6.0F;
-    constexpr float kDeadzoneDps = 0.6F;
+    // Soft-knee radial deadzone eliminates handheld micro-tremor (< 1.6 deg/s)
+    // and smoothly ramps into full 1:1 sensitivity by 6.0 deg/s without a step.
+    constexpr float kDeadzoneDps = 1.6F;
+    constexpr float kSoftKneeEndDps = 6.0F;
+    // Adaptive low-pass smoothing damps slow handheld wobble while passing fast
+    // intentional turns (>= 40 deg/s) straight through with zero added latency.
+    constexpr float kSlowSmoothSpeedDps = 12.0F;
+    constexpr float kFastSmoothSpeedDps = 40.0F;
+    constexpr float kSlowSmoothAlpha = 0.35F;
+    constexpr float kStopZeroThresholdDps = 0.2F;
     if (advanceState) {
         if (accelNearGravity && rawSq <= kStillRateMaxSq) {
             if (mStillSamples < 60U) {
@@ -241,11 +250,49 @@ void SwitchSixAxisBiasFilter::Filter(MotionObservation& observation, bool advanc
             mStillSamples = 0U;
         }
     }
+    std::array<float, 3> corrected{};
     for (std::size_t axis = 0U; axis < 3U; ++axis) {
-        const float corrected = rawGyro[axis] - mBiasDps[axis];
-        observation.GyroscopeDegreesPerSecond[axis] =
-            std::abs(corrected) < kDeadzoneDps ? 0.0F : corrected;
+        corrected[axis] = rawGyro[axis] - mBiasDps[axis];
     }
+    const float mag = std::sqrt(corrected[0] * corrected[0] +
+                                corrected[1] * corrected[1] +
+                                corrected[2] * corrected[2]);
+    std::array<float, 3> deadzoned{};
+    float deadzonedMag = 0.0F;
+    if (mag > kDeadzoneDps) {
+        float scale = 1.0F;
+        if (mag < kSoftKneeEndDps) {
+            const float t = (mag - kDeadzoneDps) / (kSoftKneeEndDps - kDeadzoneDps);
+            // Smoothstep ramp from 0 at kDeadzoneDps to 1 at kSoftKneeEndDps.
+            scale = t * t * (3.0F - 2.0F * t);
+        }
+        for (std::size_t axis = 0U; axis < 3U; ++axis) {
+            deadzoned[axis] = corrected[axis] * scale;
+        }
+        deadzonedMag = mag * scale;
+    }
+
+    std::array<float, 3> filtered{};
+    if (deadzonedMag <= 0.0F) {
+        // Holding still inside the deadzone: snap smoothed velocity swiftly to
+        // zero so aiming locks into position without drifting or coasting.
+        for (std::size_t axis = 0U; axis < 3U; ++axis) {
+            const float decayed = mSmoothedDps[axis] * 0.5F;
+            filtered[axis] = std::abs(decayed) < kStopZeroThresholdDps ? 0.0F : decayed;
+        }
+    } else {
+        const float blendT = std::clamp(
+            (deadzonedMag - kSlowSmoothSpeedDps) / (kFastSmoothSpeedDps - kSlowSmoothSpeedDps),
+            0.0F, 1.0F);
+        const float smoothAlpha = kSlowSmoothAlpha + (1.0F - kSlowSmoothAlpha) * blendT;
+        for (std::size_t axis = 0U; axis < 3U; ++axis) {
+            filtered[axis] = mSmoothedDps[axis] + (deadzoned[axis] - mSmoothedDps[axis]) * smoothAlpha;
+        }
+    }
+    if (advanceState) {
+        mSmoothedDps = filtered;
+    }
+    observation.GyroscopeDegreesPerSecond = filtered;
 }
 
 void MotionCalibrationAccumulator::Reset() noexcept { *this = {}; }
