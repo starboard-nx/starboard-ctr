@@ -2,9 +2,11 @@
 
 // Settings menu inside the game (the owner's request of 2026-11-29; plan in
 // docs/MARATHON_PLAN.md, section 5a). Hold both stick buttons (L3 + R3) for
-// half a second to open or close it; D-pad up and down select a row, A
-// changes the row's value, B closes. While it is open the game gets neutral
-// input (the game keeps running).
+// half a second to open or close it. When categories are present, focus starts
+// in the left category rail (Up/Down switches categories, A/Right enters the
+// settings list, B closes); inside the settings list, Up/Down selects a row,
+// Left/Right or A adjusts values, and B returns to the category rail. While it
+// is open the game gets neutral input (the game keeps running).
 //
 // Each row is one file in sdmc:/switch/sm3dl/config/. A change that applies
 // at once turns the switch through the comparison cycle's menu mask
@@ -65,9 +67,11 @@ struct Buttons {
     bool A = false;
     bool B = false;
     bool Key = false; // desktop key that opens and closes at once
-    bool L = false;   // previous category tab
-    bool R = false;   // next category tab
+    bool L = false;   // unused (kept for source compatibility)
+    bool R = false;   // unused (kept for source compatibility)
 };
+
+enum class FocusPane : uint8_t { Categories, Settings };
 
 struct Change {
     size_t RowIndex = 0;
@@ -84,6 +88,7 @@ class Menu {
     explicit Menu(std::vector<Row> rows) : mRows(std::move(rows)) {
         RebuildCategories();
         mSelected = FirstListedInActiveCategory();
+        mFocusPane = HasCategories() ? FocusPane::Categories : FocusPane::Settings;
     }
 
     // One sample of the buttons; `seconds` since the previous sample.
@@ -106,6 +111,7 @@ class Menu {
         if (toggle) {
             mOpen = !mOpen;
             if (mOpen) {
+                mFocusPane = HasCategories() ? FocusPane::Categories : FocusPane::Settings;
                 mMoveDirection = buttons.Up == buttons.Down ? 0 : (buttons.Up ? -1 : 1);
                 mMoveSeconds = 0.0;
                 mMoveRepeats = 0;
@@ -126,19 +132,6 @@ class Menu {
             mReleaseWait = false;
         }
         if (mOpen && !mRows.empty()) {
-            // L / R switch category tabs immediately when categories are active.
-            const bool prevTab = buttons.L && !mPrevious.L;
-            const bool nextTab = buttons.R && !mPrevious.R;
-            if (!mCategories.empty() && prevTab != nextTab) {
-                const size_t count = mCategories.size();
-                mActiveCategory = nextTab ? (mActiveCategory + 1U) % count
-                                          : (mActiveCategory + count - 1U) % count;
-                mSelected = FirstListedInActiveCategory();
-                mMoveDirection = 0;
-                mAdjustDirection = 0;
-                mPrevious = buttons;
-                return change;
-            }
             // Up or down held: one step at once, then after kRepeatDelay one
             // step every kRepeatPeriod.
             const int direction = buttons.Up == buttons.Down ? 0 : (buttons.Up ? -1 : 1);
@@ -171,7 +164,26 @@ class Menu {
                 }
             }
             mAdjustDirection = direction == 0 ? adjustDir : 0;
-            if (move) {
+
+            if (SidebarFocused()) {
+                if (move) {
+                    const size_t count = mCategories.size();
+                    mActiveCategory = direction > 0 ? (mActiveCategory + 1U) % count
+                                                    : (mActiveCategory + count - 1U) % count;
+                    mSelected = FirstListedInActiveCategory();
+                } else if (direction != 0) {
+                    // Wait for vertical motion to settle before entering pane or closing.
+                } else if ((buttons.A && !mPrevious.A) || (buttons.Right && !mPrevious.Right)) {
+                    mFocusPane = FocusPane::Settings;
+                    // Latch held Right so entering the settings pane never steps a multi-value row.
+                    mAdjustDirection = adjustDir;
+                    mAdjustSeconds = 0.0;
+                    mAdjustRepeats = 0;
+                } else if (buttons.B && !mPrevious.B) {
+                    mOpen = false;
+                    mReleaseWait = true;
+                }
+            } else if (move) {
                 mSelected = Step(mSelected, direction);
             } else if (direction != 0) {
                 // A direction is held: Left/Right, A and B wait.
@@ -196,8 +208,14 @@ class Menu {
                     change = Change{mSelected, row.Current};
                 }
             } else if (buttons.B && !mPrevious.B) {
-                mOpen = false;
-                mReleaseWait = true;
+                if (HasCategories()) {
+                    mFocusPane = FocusPane::Categories;
+                    mMoveDirection = 0;
+                    mAdjustDirection = 0;
+                } else {
+                    mOpen = false;
+                    mReleaseWait = true;
+                }
             }
         } else {
             mMoveDirection = 0;
@@ -214,6 +232,16 @@ class Menu {
     void SetOpen(bool open) noexcept { mOpen = open; }
     [[nodiscard]] size_t Selected() const noexcept { return mSelected; }
     [[nodiscard]] const std::vector<std::string>& Categories() const noexcept { return mCategories; }
+    [[nodiscard]] bool HasCategories() const noexcept { return mCategories.size() > 1U; }
+    [[nodiscard]] FocusPane ActivePane() const noexcept {
+        return HasCategories() ? mFocusPane : FocusPane::Settings;
+    }
+    [[nodiscard]] bool SidebarFocused() const noexcept {
+        return ActivePane() == FocusPane::Categories;
+    }
+    void SetFocusPane(FocusPane pane) noexcept {
+        mFocusPane = HasCategories() ? pane : FocusPane::Settings;
+    }
     [[nodiscard]] size_t ActiveCategory() const noexcept { return mActiveCategory; }
     void SelectCategory(size_t index) noexcept {
         if (mCategories.empty()) return;
@@ -364,6 +392,7 @@ class Menu {
     std::vector<Row> mRows;
     std::vector<std::string> mCategories;
     size_t mActiveCategory = 0;
+    FocusPane mFocusPane = FocusPane::Settings;
     bool mOpen = false;
     size_t mSelected = 0;
     double mComboSeconds = 0.0;

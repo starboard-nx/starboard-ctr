@@ -345,8 +345,10 @@ int main() {
         Require(ch.has_value() && ch->RowIndex == 1U, "A still activates single-value action row");
     }
 
-    // Category tabs: L/R switches tabs with wrap-around, Up/Down stays inside
-    // the active tab, hidden-only categories are omitted, and ReplaceRowValues works.
+    // Two-pane category navigation: focus starts in the vertical left sidebar,
+    // Up/Down steps categories, A or Right enters the settings pane (without
+    // accidentally stepping a value), B steps back to categories, B again closes,
+    // and L/R never hijack categories or multi-option settings.
     {
         std::vector<Row> rows;
         auto addRow = [&](const char* key, const char* category, bool hidden = false) {
@@ -371,36 +373,98 @@ int main() {
                     tabs.Categories()[2] == "Audio",
                 "category order preserved");
         Require(tabs.MaxCategoryRowCount() == 3U, "MaxCategoryRowCount == 3");
-        Require(tabs.ActiveCategory() == 0U && tabs.Selected() == 0U, "starts on Display row 0");
+        Require(tabs.ActiveCategory() == 0U && tabs.Selected() == 0U && tabs.SidebarFocused(),
+                "starts focused on Display in left category rail");
 
         Buttons open;
         open.Key = true;
+        Buttons right;
+        right.Right = true;
+        Buttons left;
+        left.Left = true;
+        Buttons rBtn;
+        rBtn.R = true;
+        Buttons lBtn;
+        lBtn.L = true;
+        std::optional<Change> ch;
+
         Step(tabs, open);
         Step(tabs, none);
+        Require(tabs.Open() && tabs.SidebarFocused(), "opening starts in Categories pane");
 
-        // Down wraps within Display (0 -> 1 -> 2 -> 0).
+        // L and R are ignored in both panes.
+        Step(tabs, rBtn, &ch); Step(tabs, none);
+        Step(tabs, lBtn, &ch); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 0U && tabs.SidebarFocused() && !ch.has_value(),
+                "L/R do not switch categories");
+
+        // Up/Down in Categories pane scrolls top-to-bottom with wrap-around.
+        Step(tabs, down); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 1U && tabs.Selected() == 3U && tabs.SidebarFocused(),
+                "Down in sidebar moves to Controls");
+        Step(tabs, down); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 2U && tabs.Selected() == 5U, "Down in sidebar moves to Audio");
+        Step(tabs, down); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 0U && tabs.Selected() == 0U, "Down in sidebar wraps to Display");
+        Step(tabs, up); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 2U && tabs.Selected() == 5U, "Up in sidebar wraps to Audio");
+        Step(tabs, down); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 0U && tabs.Selected() == 0U, "back on Display");
+
+        // Right enters Settings pane without stepping row 0's value even if held for one extra sample.
+        Step(tabs, right, &ch);
+        Require(!tabs.SidebarFocused() && !ch.has_value() && tabs.Rows()[0].Current == 0,
+                "Right enters Settings pane without changing value");
+        Step(tabs, right, &ch);
+        Require(!ch.has_value() && tabs.Rows()[0].Current == 0,
+                "Right held across pane entry does not immediately change value");
+        Step(tabs, none);
+
+        // Inside Settings pane, L/R still never switch categories.
+        Step(tabs, rBtn, &ch); Step(tabs, none);
+        Step(tabs, lBtn, &ch); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 0U && !tabs.SidebarFocused(),
+                "L/R ignored while inside Settings pane");
+
+        // Left at min option clamps and never kicks focus back to sidebar.
+        Step(tabs, left, &ch); Step(tabs, none);
+        Require(!tabs.SidebarFocused() && tabs.Rows()[0].Current == 0 && !ch.has_value(),
+                "Left at min clamps without leaving Settings pane");
+
+        // Right adjusts row 0 inside Settings pane; Down wraps inside Display.
+        Step(tabs, right, &ch); Step(tabs, none);
+        Require(ch.has_value() && ch->RowIndex == 0U && ch->Value == 1,
+                "Right adjusts setting value inside Settings pane");
         Step(tabs, down); Step(tabs, none);
         Step(tabs, down); Step(tabs, none);
         Require(tabs.Selected() == 2U, "Display row 2");
         Step(tabs, down); Step(tabs, none);
         Require(tabs.Selected() == 0U, "Down wraps inside active category");
 
-        // R moves to Controls (first row index 3), then Audio (index 5), then wraps to Display (0).
-        Buttons rBtn;
-        rBtn.R = true;
-        Buttons lBtn;
-        lBtn.L = true;
-        Step(tabs, rBtn);
-        Require(tabs.ActiveCategory() == 1U && tabs.Selected() == 3U, "R switches to Controls");
-        Step(tabs, rBtn); // held R must not double-step
-        Require(tabs.ActiveCategory() == 1U, "held R switches once");
+        // B inside Settings returns focus to Categories without closing.
+        Step(tabs, b); Step(tabs, none);
+        Require(tabs.Open() && tabs.SidebarFocused() && tabs.ActiveCategory() == 0U,
+                "B returns from Settings pane to Categories sidebar");
+
+        // A on Categories enters Settings pane cleanly.
+        Step(tabs, down); Step(tabs, none);
+        Require(tabs.ActiveCategory() == 1U && tabs.Selected() == 3U, "Controls highlighted");
+        Step(tabs, a, &ch); Step(tabs, none);
+        Require(!tabs.SidebarFocused() && !ch.has_value() && tabs.Selected() == 3U,
+                "A enters Controls settings without toggling row 0");
+
+        // B steps back to Categories, second B closes the menu and holds input until release.
+        Step(tabs, b); Step(tabs, none);
+        Require(tabs.Open() && tabs.SidebarFocused(), "first B returns to Categories");
+        Step(tabs, b);
+        Require(!tabs.Open() && tabs.HoldsInput(), "second B closes menu and holds pad");
         Step(tabs, none);
-        Step(tabs, rBtn); Step(tabs, none);
-        Require(tabs.ActiveCategory() == 2U && tabs.Selected() == 5U, "R switches to Audio");
-        Step(tabs, rBtn); Step(tabs, none);
-        Require(tabs.ActiveCategory() == 0U && tabs.Selected() == 0U, "R wraps back to Display");
-        Step(tabs, lBtn); Step(tabs, none);
-        Require(tabs.ActiveCategory() == 2U && tabs.Selected() == 5U, "L wraps to Audio");
+        Require(!tabs.HoldsInput(), "releasing B releases pad");
+
+        // Re-opening starts on Categories with the last category remembered.
+        Step(tabs, open); Step(tabs, none);
+        Require(tabs.Open() && tabs.SidebarFocused() && tabs.ActiveCategory() == 1U,
+                "re-opening remembers category and focuses Categories rail");
 
         // ReplaceRowValues updates dynamic Mii values cleanly.
         Require(tabs.ReplaceRowValues("volume", {{"A", std::string("a"), 0}, {"B", std::string("b"), 0}}, 1),

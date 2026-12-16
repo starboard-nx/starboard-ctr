@@ -174,6 +174,7 @@ struct State {
         size_t LastCategory = 0;
         size_t ScrollTop = 0;
         float FocusY = 0.0F;
+        float SidebarFocusY = 0.0F;
         std::vector<float> TogglePos;
     };
     MenuUiAnim MenuAnim;
@@ -1728,27 +1729,6 @@ void DrawButtonBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, fl
                  label);
 }
 
-void DrawShoulderBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, float widthPx, float heightPx,
-                       const char* label, ImU32 bg = IM_COL32(255, 255, 255, 255),
-                       ImU32 ink = IM_COL32(36, 30, 24, 255)) {
-    const float rx = widthPx * 0.5F;
-    const float ry = heightPx * 0.5F;
-    const float radius = ry * 0.64F;
-    const ImVec2 outerMin(std::round(centre.x - rx), std::round(centre.y - ry));
-    const ImVec2 outerMax(std::round(centre.x + rx), std::round(centre.y + ry));
-    const float stroke = std::max(1.4F, heightPx * 0.085F);
-    const float drop = std::max(1.0F, heightPx * 0.08F);
-    list->AddRectFilled(ImVec2(outerMin.x, outerMin.y + drop), ImVec2(outerMax.x, outerMax.y + drop),
-                        IM_COL32(0, 0, 0, 52), radius);
-    list->AddRectFilled(outerMin, outerMax, bg, radius);
-    list->AddRect(outerMin, outerMax, ink, radius, 0, stroke);
-    const float glyphSize = heightPx * 0.62F;
-    const float glyphWidth = TextWidth(BodyFont(fonts), glyphSize, label);
-    DrawBodyText(list, fonts, glyphSize,
-                 ImVec2(std::round(centre.x - glyphWidth * 0.5F), std::round(centre.y - glyphSize * 0.52F)), ink,
-                 label);
-}
-
 // Geometric vector category icons drawn crisply via ImDrawList (zero textures).
 void DrawCategoryIcon(ImDrawList* list, const std::string& category, ImVec2 c, float size, ImU32 colour) {
     const float s = size * 0.5F;
@@ -1885,8 +1865,11 @@ void DrawMenu(State& state, float width, float height) {
     const auto& rows = state.TheMenu.Rows();
     const auto& categories = state.TheMenu.Categories();
     const bool hasTabs = categories.size() > 1U;
+    const bool sidebarFocused = hasTabs && state.TheMenu.SidebarFocused();
     const size_t activeCat = state.TheMenu.ActiveCategory();
     const GameFonts& fonts = state.Fonts;
+    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0F, 0.05F);
+    const float smooth = dt > 0.0F ? (1.0F - std::exp(-24.0F * dt)) : 1.0F;
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     const std::optional<SwitchUpdaterUiSnapshot> updaterSnap =
@@ -2021,64 +2004,88 @@ void DrawMenu(State& state, float width, float height) {
         const float barInset = std::round(catH * 0.16F);
         const float iconCenterX = std::round(panelMin.x + railPadX + barInset + barW + catH * 0.36F);
         const float labelX = std::round(iconCenterX + iconSz * 0.86F);
-        const float maxCatLabelW = std::max(24.0F, (splitX - railPadX * 1.15F) - labelX);
+        const float catChevH = std::round(catH * 0.24F);
+        const float catChevW = std::round(catChevH * 0.65F);
+        const float catChevRight = splitX - railPadX - std::round(catH * 0.26F);
+        const float maxCatLabelW = std::max(24.0F, (catChevRight - catChevW - catH * 0.16F) - labelX);
+
+        const float targetSidebarY = railBodyTop + static_cast<float>(activeCat) * (catH + catGap);
+        if (!state.MenuAnim.Active) {
+            state.MenuAnim.SidebarFocusY = targetSidebarY;
+        } else {
+            state.MenuAnim.SidebarFocusY += (targetSidebarY - state.MenuAnim.SidebarFocusY) * smooth;
+            if (std::fabs(targetSidebarY - state.MenuAnim.SidebarFocusY) < 0.5F) {
+                state.MenuAnim.SidebarFocusY = targetSidebarY;
+            }
+        }
+
+        // Smooth gliding category selection pill (elevated focus ring when sidebar focused,
+        // calm resting tint when editing settings on the right).
+        {
+            const ImVec2 cMin(panelMin.x + railPadX, std::round(state.MenuAnim.SidebarFocusY));
+            const ImVec2 cMax(splitX - railPadX, std::round(state.MenuAnim.SidebarFocusY + catH));
+            const float midY = (cMin.y + cMax.y) * 0.5F;
+            if (sidebarFocused) {
+                list->AddRectFilled(ImVec2(cMin.x, cMin.y + 3.0F), ImVec2(cMax.x, cMax.y + 4.5F),
+                                    ScaleAlpha(kShadow, 0.34F), catRadius);
+                list->AddRectFilled(cMin, cMax, kSidebarActive, catRadius);
+                list->AddRect(cMin, cMax, kSelectRim, catRadius, 0,
+                              std::max(1.8F, std::round(height * 0.0020F)));
+            } else {
+                list->AddRectFilled(cMin, cMax, ScaleAlpha(kSidebarActive, 0.72F), catRadius);
+                list->AddRect(cMin, cMax, WithAlpha(kSelectRim, 72), catRadius, 0, 1.0F);
+            }
+            const float barH = std::round(catH * 0.54F);
+            const float barX = cMin.x + barInset;
+            list->AddRectFilled(ImVec2(barX, std::round(midY - barH * 0.5F)),
+                                ImVec2(barX + barW, std::round(midY + barH * 0.5F)),
+                                sidebarFocused ? kSelectRim : ScaleAlpha(kSelectRim, 0.65F), barW * 0.5F);
+            if (sidebarFocused) {
+                list->AddTriangleFilled(ImVec2(catChevRight, midY),
+                                        ImVec2(catChevRight - catChevW, midY - catChevH * 0.5F),
+                                        ImVec2(catChevRight - catChevW, midY + catChevH * 0.5F), kSelectRim);
+            }
+        }
 
         float cy = railBodyTop;
         for (size_t c = 0U; c < categories.size(); ++c) {
             const bool active = (c == activeCat);
-            const ImVec2 cMin(panelMin.x + railPadX, cy);
-            const ImVec2 cMax(splitX - railPadX, cy + catH);
             const float midY = cy + catH * 0.5F;
-            if (active) {
-                list->AddRectFilled(ImVec2(cMin.x, cMin.y + 2.0F), ImVec2(cMax.x, cMax.y + 3.0F),
-                                    ScaleAlpha(kShadow, 0.28F), catRadius);
-                list->AddRectFilled(cMin, cMax, kSidebarActive, catRadius);
-                list->AddRect(cMin, cMax, WithAlpha(kSelectRim, 130), catRadius, 0, 1.5F);
-                const float barH = std::round(catH * 0.52F);
-                const float barX = cMin.x + barInset;
-                list->AddRectFilled(ImVec2(barX, std::round(midY - barH * 0.5F)),
-                                    ImVec2(barX + barW, std::round(midY + barH * 0.5F)), kSelectRim, barW * 0.5F);
-            }
-            const ImU32 iconCol = active ? kSelectRim : ScaleAlpha(kSidebarText, 0.82F);
+            const ImU32 iconCol = active ? (sidebarFocused ? kSelectRim : ScaleAlpha(kSelectRim, 0.78F))
+                                         : ScaleAlpha(kSidebarText, 0.80F);
             DrawCategoryIcon(list, categories[c], ImVec2(iconCenterX, midY), iconSz, iconCol);
 
             const char* catLabel = categories[c].c_str();
             const float rawW = TextWidth(BodyFont(fonts), catTextSize, catLabel);
             const float drawSz = rawW > maxCatLabelW ? std::max(10.0F, catTextSize * (maxCatLabelW / rawW)) : catTextSize;
             DrawBodyText(list, fonts, drawSz, ImVec2(labelX, std::round(midY - drawSz * 0.50F)),
-                         active ? kSidebarActiveText : kSidebarText, catLabel);
+                         active ? (sidebarFocused ? kSidebarActiveText : ScaleAlpha(kSidebarActiveText, 0.88F))
+                                : kSidebarText,
+                         catLabel);
             cy += catH + catGap;
         }
 
-        // Rail bottom band: compact [L][R] Category hint + quiet game title signature.
-        const float railBotMid1 = bottomBandTop + bottomBandH * 0.34F;
-        const float railBotMid2 = bottomBandTop + bottomBandH * 0.74F;
-        const float lrH = std::round(height * 0.024F);
-        const float lrW = std::round(lrH * 1.38F);
-        const float lrTextSz = std::round(height * 0.0195F);
-        const float lrGap = std::round(lrH * 0.22F);
-        const float lrWordGap = std::round(lrH * 0.40F);
-        const char* catWord = "Category";
-        const float lrGroupW = lrW * 2.0F + lrGap + lrWordGap + TextWidth(BodyFont(fonts), lrTextSz, catWord);
-        float lx = std::round(panelMin.x + (sidebarW - lrGroupW) * 0.5F);
-        DrawShoulderBadge(list, fonts, ImVec2(lx + lrW * 0.5F, railBotMid1), lrW, lrH, "L", kBadgeBg, kBadgeBorder);
-        lx += lrW + lrGap;
-        DrawShoulderBadge(list, fonts, ImVec2(lx + lrW * 0.5F, railBotMid1), lrW, lrH, "R", kBadgeBg, kBadgeBorder);
-        lx += lrW + lrWordGap;
-        DrawBodyText(list, fonts, lrTextSz, ImVec2(lx, std::round(railBotMid1 - lrTextSz * 0.50F)),
-                     ScaleAlpha(kSidebarText, 0.88F), catWord);
-
+        // Rail bottom band: quiet game title signature and L3 + R3 shortcut reminder.
+        const float railBotMid1 = bottomBandTop + bottomBandH * 0.36F;
+        const float railBotMid2 = bottomBandTop + bottomBandH * 0.70F;
         const std::string titleSig = hooks.Identity.DisplayName.empty()
                                          ? std::string("Starboard")
                                          : std::string(hooks.Identity.DisplayName);
-        const float baseSigSz = std::round(height * 0.0175F);
+        const float baseSigSz = std::round(height * 0.0185F);
         const float maxSigW = std::max(40.0F, sidebarW - railPadX * 1.8F);
         const float rawSigW = TextWidth(BodyFont(fonts), baseSigSz, titleSig.c_str());
         const float sigSz = rawSigW > maxSigW ? std::max(10.0F, baseSigSz * (maxSigW / rawSigW)) : baseSigSz;
         const float sigW = TextWidth(BodyFont(fonts), sigSz, titleSig.c_str());
         DrawBodyText(list, fonts, sigSz,
-                     ImVec2(std::round(panelMin.x + (sidebarW - sigW) * 0.5F), std::round(railBotMid2 - sigSz * 0.50F)),
-                     ScaleAlpha(kSidebarText, 0.68F), titleSig.c_str());
+                     ImVec2(std::round(panelMin.x + (sidebarW - sigW) * 0.5F), std::round(railBotMid1 - sigSz * 0.50F)),
+                     ScaleAlpha(kSidebarText, 0.84F), titleSig.c_str());
+
+        const char* shortcutHint = "L3 + R3: Menu";
+        const float hintSz = std::round(height * 0.0165F);
+        const float hintW = TextWidth(BodyFont(fonts), hintSz, shortcutHint);
+        DrawBodyText(list, fonts, hintSz,
+                     ImVec2(std::round(panelMin.x + (sidebarW - hintW) * 0.5F), std::round(railBotMid2 - hintSz * 0.50F)),
+                     ScaleAlpha(kSidebarText, 0.56F), shortcutHint);
     }
 
     // --- Collect listed rows for the active category ---
@@ -2105,7 +2112,12 @@ void DrawMenu(State& state, float width, float height) {
                      kSelectedText, categories[activeCat].c_str());
         if (!listedRows.empty()) {
             char countBuf[32];
-            std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu", selectedSlot + 1U, listedRows.size());
+            if (sidebarFocused) {
+                std::snprintf(countBuf, sizeof(countBuf), "%zu %s", listedRows.size(),
+                              listedRows.size() == 1U ? "option" : "options");
+            } else {
+                std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu", selectedSlot + 1U, listedRows.size());
+            }
             const float cntSz = std::round(height * 0.0205F);
             const float cntW = TextWidth(BodyFont(fonts), cntSz, countBuf);
             DrawBodyText(list, fonts, cntSz,
@@ -2143,8 +2155,6 @@ void DrawMenu(State& state, float width, float height) {
     const size_t visibleEndSlot = std::min(listedRows.size(), firstVisibleSlot + slotCount);
     const size_t visibleSelectedSlot = selectedSlot - firstVisibleSlot;
     const float targetFocusY = rowsTop + static_cast<float>(visibleSelectedSlot) * rowStep;
-    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0F, 0.05F);
-    const float smooth = dt > 0.0F ? (1.0F - std::exp(-24.0F * dt)) : 1.0F;
     if (!state.MenuAnim.Active || state.MenuAnim.TogglePos.size() != rows.size()) {
         state.MenuAnim.Active = true;
         state.MenuAnim.LastCategory = activeCat;
@@ -2177,7 +2187,7 @@ void DrawMenu(State& state, float width, float height) {
     const float focusPadX = std::round(contentPadX * 0.34F);
     const float focusBarW = std::max(3.5F, std::round(height * 0.0042F));
     const float focusBarInset = std::round(rowH * 0.16F);
-    if (!listedRows.empty()) {
+    if (!listedRows.empty() && !sidebarFocused) {
         const ImVec2 fMin(rowLeft - focusPadX, std::round(state.MenuAnim.FocusY));
         const ImVec2 fMax(rowRight + focusPadX, std::round(state.MenuAnim.FocusY + rowH));
         const float fMidY = (fMin.y + fMax.y) * 0.5F;
@@ -2217,12 +2227,12 @@ void DrawMenu(State& state, float width, float height) {
     for (size_t slot = firstVisibleSlot; slot < visibleEndSlot; ++slot) {
         const size_t index = listedRows[slot];
         const Row& row = rows[index];
-        const bool selected = (index == state.TheMenu.Selected());
+        const bool selected = !sidebarFocused && (index == state.TheMenu.Selected());
         const float y = rowsTop + static_cast<float>(slot - firstVisibleSlot) * rowStep;
         const float midY = y + rowH * 0.5F;
 
         // Crisp 1px hairline between unselected rows (never touching the elevated focus card).
-        if (slot + 1U < visibleEndSlot && slot != selectedSlot && (slot + 1U) != selectedSlot) {
+        if (slot + 1U < visibleEndSlot && (sidebarFocused || (slot != selectedSlot && (slot + 1U) != selectedSlot))) {
             const float divY = std::round(y + rowH + rowGap * 0.5F);
             list->AddLine(ImVec2(rowLeft, divY), ImVec2(rowRight, divY), kDivider, 1.0F);
         }
@@ -2472,7 +2482,32 @@ void DrawMenu(State& state, float width, float height) {
     const float footMidY = bottomBandTop + descZoneH + footZoneH * 0.46F;
     const float noteSize = std::round(height * 0.0215F);
 
-    if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
+    if (sidebarFocused && activeCat < categories.size()) {
+        const std::string& cat = categories[activeCat];
+        const char* catNote = "Press A or Right to adjust settings in this category";
+        if (cat == "Display") {
+            catNote = "Resolution, upscaling, edge smoothing, and overlays";
+        } else if (cat == "Controls") {
+            catNote = "Camera, motion controls, and HD Rumble";
+        } else if (cat == "Audio") {
+            catNote = "Master, music, and sound effect levels";
+        } else if (cat == "Cheats") {
+            catNote = "Optional gameplay modifiers and custom cheats";
+        } else if (cat == "System") {
+            catNote = "Mii selection and software updates";
+        }
+        const float accentW = std::max(3.0F, std::round(height * 0.0032F));
+        const float accentH = std::round(noteSize * 0.92F);
+        list->AddRectFilled(ImVec2(rowLeft, std::round(descMidY - accentH * 0.5F)),
+                            ImVec2(rowLeft + accentW, std::round(descMidY + accentH * 0.5F)),
+                            kSelectRim, accentW * 0.5F);
+        const float textStartX = rowLeft + accentW + std::round(noteSize * 0.55F);
+        const float maxNoteW = std::max(40.0F, rowRight - textStartX);
+        const float rawNoteW = TextWidth(BodyFont(fonts), noteSize, catNote);
+        const float drawNoteSz = rawNoteW > maxNoteW ? std::max(10.0F, noteSize * (maxNoteW / rawNoteW)) : noteSize;
+        DrawBodyText(list, fonts, drawNoteSz,
+                     ImVec2(textStartX, std::round(descMidY - drawNoteSz * 0.50F)), kNoteText, catNote);
+    } else if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
         const char* note = nullptr;
         std::string dynamicNote;
         if (!rows[selected].Description.empty()) {
@@ -2562,17 +2597,19 @@ void DrawMenu(State& state, float width, float height) {
     list->AddLine(ImVec2(rowLeft, std::round(bottomBandTop + descZoneH)),
                   ImVec2(rowRight, std::round(bottomBandTop + descZoneH)), ScaleAlpha(kDivider, 0.55F), 1.0F);
 
-    // Action prompts: right-aligned Joy-Con caps ([A] Change / Open / Install   [B] Close / Cancel).
+    // Action prompts: right-aligned Joy-Con caps ([A] Open / Change   [B] Close / Back / Cancel).
     const float capSize = std::round(height * 0.0285F);
     const float footerTextSz = std::round(height * 0.0205F);
-    const char* change = "Change";
-    const char* close = "Close";
-    if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
-        if (rows[selected].Key == "edit_miis") {
-            change = "Open";
-        } else if (rows[selected].Key == "audio_volume" || rows[selected].Key == "audio_music_volume" ||
-                   rows[selected].Key == "audio_sfx_volume") {
-            change = "Adjust";
+    const char* change = sidebarFocused ? "Open" : "Change";
+    const char* close = (hasTabs && !sidebarFocused) ? "Back" : "Close";
+    if (!sidebarFocused) {
+        if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
+            if (rows[selected].Key == "edit_miis") {
+                change = "Open";
+            } else if (rows[selected].Key == "audio_volume" || rows[selected].Key == "audio_music_volume" ||
+                       rows[selected].Key == "audio_sfx_volume") {
+                change = "Adjust";
+            }
         }
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -2581,17 +2618,19 @@ void DrawMenu(State& state, float width, float height) {
          updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading)) {
         close = "Cancel";
     }
-    if (const size_t selected = state.TheMenu.Selected();
-        selected < rows.size() && rows[selected].Key == "check_updates" && updaterSnap.has_value()) {
-        if (updaterSnap->Phase == SwitchUpdaterUiPhase::Checking ||
-            updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading) {
-            change = "Updating...";
-        } else if (updaterSnap->Phase == SwitchUpdaterUiPhase::InstalledReadyToRestart) {
-            change = updaterSnap->ChipText == "relaunching" ? "Relaunching..." : "Restart";
-        } else if (updaterSnap->Phase == SwitchUpdaterUiPhase::UpdateAvailable) {
-            change = "Install";
-        } else {
-            change = "Check";
+    if (!sidebarFocused) {
+        if (const size_t selected = state.TheMenu.Selected();
+            selected < rows.size() && rows[selected].Key == "check_updates" && updaterSnap.has_value()) {
+            if (updaterSnap->Phase == SwitchUpdaterUiPhase::Checking ||
+                updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading) {
+                change = "Updating...";
+            } else if (updaterSnap->Phase == SwitchUpdaterUiPhase::InstalledReadyToRestart) {
+                change = updaterSnap->ChipText == "relaunching" ? "Relaunching..." : "Restart";
+            } else if (updaterSnap->Phase == SwitchUpdaterUiPhase::UpdateAvailable) {
+                change = "Install";
+            } else {
+                change = "Check";
+            }
         }
     }
 #endif
@@ -2938,7 +2977,8 @@ bool Sample(Buttons buttons) {
         }
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-    if (!state.TheMenu.Open() || state.TheMenu.Selected() >= state.TheMenu.Rows().size() ||
+    if (!state.TheMenu.Open() || state.TheMenu.SidebarFocused() ||
+        state.TheMenu.Selected() >= state.TheMenu.Rows().size() ||
         state.TheMenu.Rows()[state.TheMenu.Selected()].Key != "update_channel") {
         state.DevUnlockTaps = 0;
         state.DevJustUnlocked = false;
