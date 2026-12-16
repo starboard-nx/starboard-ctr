@@ -1379,8 +1379,9 @@ void TestPauseTitleMoves() {
         Require(SpriteOf(batch.Draws[0]) == UpperQuad && SameViewport(batch.Draws[0].State.Viewport, quad.Viewport),
                 "a full-screen upper draw moved with the title");
     }
-    // A message window opens over the pause menu (Quit): the lower screen is
-    // the window scene, and the title keeps the pause menu's place under it.
+    // A message window opens over the pause menu (Quit / Select Course): the
+    // lower screen is the window scene, and the PAUSE title is hidden so it
+    // cannot bleed through while the modal fades in or out.
     FrameSpec window = pause;
     window.LowerSprites.push_back(Backdrop);
     window.LowerSprites.push_back(WindowFrame);
@@ -1390,23 +1391,29 @@ void TestPauseTitleMoves() {
     FeedFrame(stream, window, 5);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
-        Require(titleViewport(batch).CornerX == original.Viewport.CornerX + 56,
-                "the title went back to the middle under a message window");
-        // Of the lower screen only the window's frame is drawn.
+        // Of the lower screen only the window's frame is drawn, and the PAUSE
+        // title behind the window is dropped.
         size_t lowerDraws = 0;
         for (const auto& draw : batch.Draws) {
             const uint32_t sprite = SpriteOf(draw);
-            if (sprite != UpperQuad && sprite != PauseTitle) {
+            Require(sprite != PauseTitle, "the PAUSE title was not hidden behind a message window");
+            if (sprite != UpperQuad) {
                 Require(sprite == WindowFrame, "something under the message window is drawn");
                 ++lowerDraws;
             }
         }
         Require(lowerDraws == 1U, "the message window's frame is not drawn once");
     }
-    // Back in the level: the frame after the scene changed, the title stays.
-    FeedFrame(stream, course, 4);
+    // Cancelling the window back to Pause restores the moved PAUSE title.
+    FeedFrame(stream, pause, 6);
     (void)fixture.Queue->TakePendingBatch();
-    FeedFrame(stream, course, 5);
+    FeedFrame(stream, pause, 7);
+    Require(titleViewport(fixture.Queue->TakePendingBatch()).CornerX == original.Viewport.CornerX + 56,
+            "the PAUSE title did not return to its moved pause place after the window closed");
+    // Back in the level: the frame after the scene changed, the title stays.
+    FeedFrame(stream, course, 8);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedFrame(stream, course, 9);
     Require(SameViewport(titleViewport(fixture.Queue->TakePendingBatch()), original.Viewport),
             "an upper piece still moves after the pause menu closed");
 }

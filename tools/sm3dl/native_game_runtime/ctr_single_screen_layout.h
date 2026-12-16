@@ -255,10 +255,14 @@ struct CtrUpperScreenPlacement {
 // (upper pixels); Moves is false when no rule of the scene applies.
 // textureWidth/Height: the piece's first texture, 0 when not known (a rule
 // that tells pieces apart by their texture then goes by the place alone).
+// coveredByWindow: true when a confirmation window or dialog is active on top
+// of `scene` (hides an underlying PAUSE header so it cannot bleed through while
+// the modal fades in or out).
 [[nodiscard]] CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                                  const CtrLowerScreenRect& upperBounds,
                                                                  uint16_t textureWidth = 0,
-                                                                 uint16_t textureHeight = 0) noexcept;
+                                                                 uint16_t textureHeight = 0,
+                                                                 bool coveredByWindow = false) noexcept;
 
 // The game's cutscene frame (CinemaFrame: black bars along the top and the
 // bottom edge of the upper screen, one draw of two quads), from a piece's

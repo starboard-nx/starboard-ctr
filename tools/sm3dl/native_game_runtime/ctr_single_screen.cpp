@@ -3920,8 +3920,10 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
         (1.0F - bounds.MinY) * kCtrUpperTargetHalfHeight, (1.0F - bounds.MinX) * kCtrTargetHalfWidth};
     if (IsCtrUpperScreenCutsceneFrame(upper, state.VertexInput.VertexCount)) mCutsceneBarsThisFrame = true;
     NoteUpperIris(draw, state, upper);
+    const bool coveredByWindow =
+        (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
     const auto placement = PlaceCtrUpperScreenElement(mUpperScene, upper, state.Textures[0].Width,
-                                                      state.Textures[0].Height);
+                                                      state.Textures[0].Height, coveredByWindow);
     if (mDebug && mUpperPlaced.size() < 256U) {
         UpperPlaced placed;
         placed.Left = upper.Left;
@@ -4246,9 +4248,11 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
     if (placed.Known) NoteUpperIris(draw, state, CtrLowerScreenRect{placed.Left, placed.Top, placed.Right, placed.Bottom});
     // A scene's rule for pieces of the upper screen's 2D layer.
     if (movesUpper && placed.Known && !placed.Placement.Stretch) {
+        const bool coveredByWindow =
+            (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
         const auto placement = PlaceCtrUpperScreenElement(
             mUpperScene, CtrLowerScreenRect{placed.Left, placed.Top, placed.Right, placed.Bottom},
-            state.Textures[0].Width, state.Textures[0].Height);
+            state.Textures[0].Width, state.Textures[0].Height, coveredByWindow);
         if (placement.Hidden) {
             mDropUpperDraw = true;
             return;

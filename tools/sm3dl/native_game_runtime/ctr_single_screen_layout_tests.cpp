@@ -494,6 +494,18 @@ void TestPauseLayout() {
     Require(!PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperPauseTitle).Moves,
             "a piece in the middle of the screen moves in a level");
     Require(!PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{}).Moves, "a piece without bounds moves");
+    // A confirmation window or dialog over Pause / MapPause hides the PAUSE
+    // header so it cannot bleed through while the modal fades in or out.
+    const auto pauseCovered = PlaceCtrUpperScreenElement(scene, kUpperPauseTitle, 0U, 0U, true);
+    Require(pauseCovered.Hidden && !pauseCovered.Moves,
+            "the PAUSE title stays visible behind a confirmation window");
+    const auto mapPauseCovered =
+        PlaceCtrUpperScreenElement(CtrSingleScreenScene::MapPause, kUpperPauseTitle, 0U, 0U, true);
+    Require(mapPauseCovered.Hidden && !mapPauseCovered.Moves,
+            "the map PAUSE title stays visible behind a confirmation window");
+    Require(!PlaceCtrUpperScreenElement(scene, kUpperCoins, 0U, 0U, true).Hidden &&
+                !PlaceCtrUpperScreenElement(scene, kUpperTimer, 0U, 0U, true).Hidden,
+            "a confirmation window hides the top-edge HUD");
     const auto title = MovedUpperRect(scene, kUpperPauseTitle);
     Require(Near(title.Left, kUpperPauseTitle.Left) && Near(title.Width(), kUpperPauseTitle.Width()) &&
                 title.Top < kUpperPauseTitle.Top - 30.0F,

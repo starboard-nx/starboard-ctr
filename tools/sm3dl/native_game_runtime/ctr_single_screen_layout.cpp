@@ -1096,7 +1096,8 @@ bool CtrSingleScreenIsLayoutProjectionRow(uint32_t firstRow) noexcept {
 
 CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    const CtrLowerScreenRect& upperBounds,
-                                                   uint16_t textureWidth, uint16_t textureHeight) noexcept {
+                                                   uint16_t textureWidth, uint16_t textureHeight,
+                                                   bool coveredByWindow) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
     const bool textureKnown = textureWidth != 0U && textureHeight != 0U;
@@ -1108,11 +1109,19 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
          (kCourse3dHintLeftRegion.Contains(upperBounds, 0.0F) && (!textureKnown || hintTexture)))) {
         placement.Hidden = true;
     } else if (scene == CtrSingleScreenScene::Pause && kPauseTitleUpperRegion.Contains(upperBounds, 0.0F)) {
-        placement.Moves = true;
-        placement.TargetY = kPauseTitleMoveY;
+        if (coveredByWindow) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.TargetY = kPauseTitleMoveY;
+        }
     } else if (scene == CtrSingleScreenScene::MapPause && kPauseTitleUpperRegion.Contains(upperBounds, 0.0F)) {
-        placement.Moves = true;
-        placement.TargetY = kTwoRowTitleMoveY;
+        if (coveredByWindow) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.TargetY = kTwoRowTitleMoveY;
+        }
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapReserveSlotUpperRegion.Contains(upperBounds, 0.0F)) {
         placement.Moves = true;
