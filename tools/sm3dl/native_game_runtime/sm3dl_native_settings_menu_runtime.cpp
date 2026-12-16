@@ -751,6 +751,8 @@ std::vector<Row> MakeRows() {
     const bool showMii = titleHooks.ShowMiiSettings;
     const bool singleScreen =
         titleHooks.SelectProfile != nullptr && titleHooks.SelectProfile(std::nullopt).SingleScreen;
+    const bool hasLowerHud =
+        titleHooks.SelectProfile != nullptr && titleHooks.SelectProfile(std::nullopt).HasLowerHudRegions();
 
     struct MenuPlacement {
         std::string_view Key;
@@ -760,58 +762,60 @@ std::vector<Row> MakeRows() {
     std::vector<MenuPlacement> placements;
     // --- Display ---
     if (!native60) {
-        placements.push_back({"fps60", "Display", "Smooth 60 FPS frame interpolation on stock clocks (takes effect next start)"});
-        placements.push_back({"dynamic_resolution", "Display", "Lowers internal resolution slightly in heavy scenes to hold 60 FPS (next start)"});
+        placements.push_back({"fps60", "Display", "Run at 60 FPS (takes effect next start)"});
+        placements.push_back({"dynamic_resolution", "Display", "Drop resolution in heavy scenes to hold 60 FPS (next start)"});
     }
-    placements.push_back({"fxaa", "Display", "Lightweight post-process anti-aliasing for smoother 3D edges"});
-    placements.push_back({"ui_upscale", "Display", "Built-in edge-directed upscaling for 2D menus and HUD (auto-skipped per HD texture)"});
+    placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
+    placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus and HUD artwork"});
     placements.push_back({"hd_textures", "Display", ""});
     if (native60) {
-        placements.push_back({"bottom_screen_style", "Display", "Controls how the 3DS lower screen HUD or panel is presented"});
+        placements.push_back({"bottom_screen_style", "Display",
+                              hasLowerHud ? "Show or hide the floating HUD"
+                                          : "Choose how the lower screen is shown"});
     }
-    placements.push_back({"fps_counter", "Display", "Shows a live frames-per-second counter in the corner of the screen"});
+    placements.push_back({"fps_counter", "Display", "Show the FPS counter in the corner"});
 
     // --- Controls ---
     if (hasRumble) {
-        placements.push_back({"rumble", "Controls", "Nintendo Switch HD Rumble strength (use Left/Right or A to test)"});
+        placements.push_back({"rumble", "Controls", "Controller vibration strength"});
     }
     if (singleScreen) {
-        placements.push_back({"camera_zoom", "Controls", "Adjusts 3D course camera framing (closer, normal, wider, or wide)"});
-        placements.push_back({"camera_pitch", "Controls", "Tilts the course camera vertically when pushing the right stick up or down"});
-        placements.push_back({"invert_camera", "Controls", "Inverts right-stick camera look axes (off, X, Y, or both)"});
+        placements.push_back({"camera_zoom", "Controls", "Change how close the camera sits in courses"});
+        placements.push_back({"camera_pitch", "Controls", "Tilt the camera up and down with the right stick"});
+        placements.push_back({"invert_camera", "Controls", "Flip the right-stick camera axes"});
     }
-    placements.push_back({"motion_controls", "Controls", "Nintendo Switch six-axis gyroscope and accelerometer aiming"});
-    placements.push_back({"gyro_sensitivity", "Controls", "Scales six-axis gyroscope aiming speed (low, normal, or high)"});
-    placements.push_back({"invert_gyro", "Controls", "Inverts six-axis gyroscope aiming axes (off, X, Y, or both)"});
+    placements.push_back({"motion_controls", "Controls", "Use motion controls for aiming"});
+    placements.push_back({"gyro_sensitivity", "Controls", "Adjust motion aiming speed"});
+    placements.push_back({"invert_gyro", "Controls", "Flip the motion aiming axes"});
     if (!native60) {
-        placements.push_back({"fps60_lead", "Controls", "Reduces controller input latency during 60 FPS frame interpolation"});
+        placements.push_back({"fps60_lead", "Controls", "Lower input delay at 60 FPS"});
     }
     if (singleScreen) {
-        placements.push_back({"button_hints", "Controls", "Shows Switch button prompts on single-screen HUD shortcuts"});
+        placements.push_back({"button_hints", "Controls", "Show Switch button icons on HUD shortcuts"});
     }
 
     // --- Audio ---
-    placements.push_back({"audio_volume", "Audio", "Master game audio output volume (nudge with Left/Right)"});
-    placements.push_back({"audio_target_frames", "Audio", "Audio buffer latency (choose normal if you ever hear crackles)"});
+    placements.push_back({"audio_volume", "Audio", "Adjust master volume"});
+    placements.push_back({"audio_target_frames", "Audio", "Audio buffer delay (use normal if audio crackles)"});
 
     // --- Cheats (opt-in per title; every row defaults to off) ---
     if (titleHooks.EnableSm3dlCheats) {
-        placements.push_back({"cheat_inf_lives", "Cheats", "Optional: keeps your life counter at 99 or higher (off by default)"});
-        placements.push_back({"cheat_freeze_timer", "Cheats", "Optional: stops the course countdown clock from ticking down (off by default)"});
-        placements.push_back({"cheat_inf_coins", "Cheats", "Optional: keeps your coin counter at 99 while playing (off by default)"});
-        placements.push_back({"cheat_reserve_item", "Cheats", "Optional: sets the reserve item box for courses (off by default)"});
+        placements.push_back({"cheat_inf_lives", "Cheats", "Keep your lives at 99"});
+        placements.push_back({"cheat_freeze_timer", "Cheats", "Stop the course timer from counting down"});
+        placements.push_back({"cheat_inf_coins", "Cheats", "Keep your coin counter at 99"});
+        placements.push_back({"cheat_reserve_item", "Cheats", "Choose an item for the reserve slot"});
     }
 
     // --- System ---
     if (showMii) {
         placements.push_back({"mii", "System", ""});
 #if defined(__SWITCH__)
-        placements.push_back({"edit_miis", "System", "Opens the Nintendo Switch Mii Editor offline, then refreshes your Mii list"});
+        placements.push_back({"edit_miis", "System", "Open the Switch Mii Editor"});
 #endif
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-    placements.push_back({"auto_update_check", "System", "Checks GitHub Releases silently on launch and notifies you of new versions"});
-    placements.push_back({"check_updates", "System", "Checks for, downloads, and installs updates directly on the Switch"});
+    placements.push_back({"auto_update_check", "System", "Check for new releases on launch"});
+    placements.push_back({"check_updates", "System", "Download and install updates on your Switch"});
 #endif
 
     const bool listAll = ReadSetting("settings_menu_all", "SM3DL_SETTINGS_MENU_ALL").has_value();
@@ -1631,20 +1635,20 @@ void DrawMenu(State& state, float width, float height) {
         if (rows[selected].Key == "hd_textures") {
 #if defined(__SWITCH__)
             if (Fast::Deko3d::HasInstalledTexturePack()) {
-                dynamicNote = "Toggles installed custom HD textures live without restarting";
+                dynamicNote = "Use custom HD textures from the textures folder";
             } else {
-                dynamicNote = "No pack found; drop an Azahar/Citra HD pack into " +
+                dynamicNote = "No pack found in " +
                               StarboardCtr::GetTitleHooks().Identity.SwitchPath("textures/");
             }
 #else
-            dynamicNote = "Toggles installed custom HD textures live without restarting";
+            dynamicNote = "Use custom HD textures from the textures folder";
 #endif
             note = dynamicNote.c_str();
         }
         if (rows[selected].Key == "mii") {
             note = StarboardCtr::MiiBridge::HasBridgeMiis()
-                       ? "Synced from Switch Miis and sdmc:/switch/starboard/miis/ (next start for loaded saves)"
-                       : "No Switch Miis found yet; open Switch Mii Editor or add .charinfo to /switch/starboard/miis/";
+                       ? "Choose the Mii used on your save file (next start)"
+                       : "No Miis found yet; open the Mii Editor or add .charinfo files";
         }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (rows[selected].Key == "check_updates" && updaterSnap.has_value() && !updaterSnap->NoteText.empty()) {
