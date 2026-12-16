@@ -420,6 +420,7 @@ void NativeA32WindowSession::Finish() {
   StopRendering();
   CpuProbe::Thread.Active = false;
   // The audio worker stops before anything below can tear the device down.
+  Sm3dlNativeGame::SetHostAudioMenuPaused(false);
   hostAudioStream.reset();
 
 #if defined(__SWITCH__)

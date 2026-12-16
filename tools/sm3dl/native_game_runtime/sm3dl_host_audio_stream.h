@@ -55,6 +55,11 @@ class HostAudioStretcher {
                  size_t concealFrames, std::vector<int16_t>& output);
 
     void Reset();
+    // Emits seamless period-extended audio for an intentional pause fade-out
+    // without touching dropout concealment counters or gain.
+    void EmitPauseTail(size_t frames, std::vector<int16_t>& output);
+    // Clears any concealment ramp after an intentional pause resumes.
+    void ClearConcealment() noexcept;
     // Emits every pending frame unchanged (end of a stream; tests).
     void Drain(std::vector<int16_t>& output);
 
@@ -166,6 +171,7 @@ class HostAudioStream {
     int32_t TargetFrames() const;
     double NowSeconds() const;
     void UpdateSpeed(double now, size_t inputFrames);
+    void ApplyMenuFade(int16_t* samples, size_t sampleCount, bool fadeIn) noexcept;
 
     // Queue levels, as fractions of Options::TargetFrames, outside which the
     // stretcher acts (in between only the inaudible rate trim does).
@@ -187,6 +193,9 @@ class HostAudioStream {
     double mSpeedWindowStart = -1.0;
     uint64_t mSpeedWindowFrames = 0;
     bool mSlowGame = false;
+    bool mMenuPausedActive = false;
+    bool mMenuFadeOutDone = false;
+    float mMenuFadeProgress = 1.0F;
     std::vector<int16_t> mWork;
     std::vector<int16_t> mStretched;
     std::vector<int16_t> mResampled;
@@ -229,5 +238,11 @@ void SetHostAudioDefaultTargetFrames(int32_t frames) noexcept;
 void SetHostAudioVolumePercent(int32_t percent) noexcept;
 [[nodiscard]] int32_t HostAudioVolumePercent() noexcept;
 void ScaleHostAudioSamples(int16_t* samples, size_t count, int32_t volumePercent) noexcept;
+
+// Smooth menu pause fade state (any thread): when true, HostAudioStream fades
+// the audio output smoothly to silence instead of triggering dropout
+// concealment, then fades smoothly back in when resumed.
+void SetHostAudioMenuPaused(bool paused) noexcept;
+[[nodiscard]] bool HostAudioMenuPaused() noexcept;
 
 } // namespace Sm3dlNativeGame

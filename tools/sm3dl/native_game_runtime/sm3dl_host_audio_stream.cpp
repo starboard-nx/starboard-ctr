@@ -20,6 +20,7 @@ namespace {
 std::atomic<int32_t> gTargetFramesOverride{0};
 std::atomic<int32_t> gDefaultTargetFrames{0};
 std::atomic<int32_t> gVolumePercent{100};
+std::atomic<bool> gMenuPaused{false};
 
 int16_t RoundToS16(float value) {
     const long rounded = std::lrintf(value);
@@ -230,6 +231,31 @@ void HostAudioStretcher::Drain(std::vector<int16_t>& output) {
     FlushPending(0, output);
 }
 
+void HostAudioStretcher::ClearConcealment() noexcept {
+    mConcealedRun = 0;
+    mGain = 1.0F;
+    mGainTarget = 1.0F;
+    mGainStep = 0.0F;
+}
+
+void HostAudioStretcher::EmitPauseTail(size_t frames, std::vector<int16_t>& output) {
+    if (frames == 0U) {
+        return;
+    }
+    const size_t savedInserted = mInsertedFrames;
+    size_t produced = 0U;
+    while (produced < frames) {
+        const size_t before = output.size();
+        const size_t period = InsertAtEnd(output);
+        if (period == 0U) {
+            FadeOutTail(frames - produced, output);
+            break;
+        }
+        produced += (output.size() - before) / 2U;
+    }
+    mInsertedFrames = savedInserted;
+}
+
 void HostAudioStretcher::FadeOutTail(size_t frames, std::vector<int16_t>& output) {
     // Nothing to loop (no pending period): ramp the last emitted frame down
     // instead of stepping to silence, then hold silence.
@@ -403,6 +429,8 @@ void HostAudioStream::Flush() {
     mSpeedWindowStart = -1.0;
     mSpeedWindowFrames = 0;
     mSlowGame = false;
+    mMenuFadeProgress = mMenuPausedActive ? 0.0F : 1.0F;
+    mMenuFadeOutDone = mMenuPausedActive;
     {
         std::lock_guard<std::mutex> stats(mStatsMutex);
         mLastQueuedAfter = -1;
@@ -480,6 +508,32 @@ double HostAudioStream::StretchRatio(double level) const {
     return 1.0;
 }
 
+void HostAudioStream::ApplyMenuFade(int16_t* samples, size_t sampleCount, bool fadeIn) noexcept {
+    if (samples == nullptr || sampleCount < 2U) {
+        return;
+    }
+    if (fadeIn && mMenuFadeProgress >= 1.0F) {
+        return;
+    }
+    if (!fadeIn && mMenuFadeProgress <= 0.0F) {
+        std::memset(samples, 0, sampleCount * sizeof(int16_t));
+        return;
+    }
+    constexpr float kPi = 3.14159265358979323846F;
+    const uint32_t rate = std::max<uint32_t>(mOptions.OutputRate, 1U);
+    const float fadeFrames =
+        std::max<float>(1.0F, static_cast<float>(rate) * (fadeIn ? 0.180F : 0.160F));
+    const float delta = (fadeIn ? 1.0F : -1.0F) / fadeFrames;
+    const size_t frames = sampleCount / 2U;
+    for (size_t i = 0; i < frames; ++i) {
+        mMenuFadeProgress = std::clamp(mMenuFadeProgress + delta, 0.0F, 1.0F);
+        // Equal-power cosine S-curve for click-free perceived smoothness.
+        const float gain = 0.5F - 0.5F * std::cos(kPi * mMenuFadeProgress);
+        samples[i * 2U] = RoundToS16(static_cast<float>(samples[i * 2U]) * gain);
+        samples[i * 2U + 1U] = RoundToS16(static_cast<float>(samples[i * 2U + 1U]) * gain);
+    }
+}
+
 void HostAudioStream::Pump() {
     std::lock_guard<std::mutex> pump(mPumpMutex);
 #if defined(__SWITCH__)
@@ -494,6 +548,61 @@ void HostAudioStream::Pump() {
     }
     const int32_t queued = mSink.Buffered ? std::max<int32_t>(mSink.Buffered(), 0) : 0;
     const double target = static_cast<double>(TargetFrames());
+    const bool menuPaused = HostAudioMenuPaused();
+    if (menuPaused && !mMenuPausedActive) {
+        mMenuPausedActive = true;
+        mMenuFadeOutDone = (!mPrimed && mWork.empty() && mStretcher.PendingFrames() == 0U) ||
+                           mMenuFadeProgress <= 0.0F;
+        if (mMenuFadeOutDone) {
+            mMenuFadeProgress = 0.0F;
+        }
+    } else if (!menuPaused && mMenuPausedActive) {
+        mMenuPausedActive = false;
+        mMenuFadeOutDone = false;
+        mStretcher.ClearConcealment();
+        mSpeedWindowStart = -1.0;
+        mSpeedWindowFrames = 0;
+        mSpeedEstimate = 1.0;
+        mSlowGame = false;
+    }
+    if (mMenuPausedActive) {
+        if (mMenuFadeOutDone) {
+            std::lock_guard<std::mutex> stats(mStatsMutex);
+            mLastQueuedAfter = queued;
+            return;
+        }
+        mStretched.clear();
+        if (!mWork.empty()) {
+            mStretcher.Process(mWork, 1.0, 0U, mStretched);
+        } else if (queued < TargetFrames()) {
+            const size_t outChunk = static_cast<size_t>(std::max<int32_t>(mOptions.DeviceFrames, 256));
+            const size_t inChunk = static_cast<size_t>(std::ceil(
+                static_cast<double>(outChunk) * mOptions.InputRate /
+                static_cast<double>(std::max<uint32_t>(mOptions.OutputRate, 1U))));
+            mStretcher.EmitPauseTail(inChunk, mStretched);
+        }
+        if (!mStretched.empty()) {
+            std::vector<int16_t>* output = &mStretched;
+            if (mResampler.has_value()) {
+                mResampled.clear();
+                mResampler->Process(mStretched, mResampled);
+                output = &mResampled;
+            }
+            if (!output->empty() && mSink.Play) {
+                ApplyMenuFade(output->data(), output->size(), false);
+                ScaleHostAudioSamples(output->data(), output->size(), HostAudioVolumePercent());
+                mSink.Play(output->data(), output->size());
+            }
+        }
+        if (mMenuFadeProgress <= 0.0F) {
+            mMenuFadeOutDone = true;
+            mPrimed = false;
+            mStretcher.ClearConcealment();
+        }
+        std::lock_guard<std::mutex> stats(mStatsMutex);
+        mLastQueuedAfter = mSink.Buffered ? std::max<int32_t>(mSink.Buffered(), 0) : queued;
+        return;
+    }
     bool starved = false;
     if (static_cast<double>(queued) >= target * 0.9) {
         mPrimed = true;
@@ -545,6 +654,9 @@ void HostAudioStream::Pump() {
             output = &mResampled;
         }
         if (!output->empty() && mSink.Play) {
+            if (mMenuFadeProgress < 1.0F) {
+                ApplyMenuFade(output->data(), output->size(), true);
+            }
             ScaleHostAudioSamples(output->data(), output->size(), HostAudioVolumePercent());
             mSink.Play(output->data(), output->size());
         }
@@ -686,6 +798,14 @@ void SetHostAudioVolumePercent(int32_t percent) noexcept {
 
 int32_t HostAudioVolumePercent() noexcept {
     return gVolumePercent.load(std::memory_order_relaxed);
+}
+
+void SetHostAudioMenuPaused(bool paused) noexcept {
+    gMenuPaused.store(paused, std::memory_order_relaxed);
+}
+
+bool HostAudioMenuPaused() noexcept {
+    return gMenuPaused.load(std::memory_order_relaxed);
 }
 
 void ScaleHostAudioSamples(int16_t* samples, size_t count, int32_t volumePercent) noexcept {

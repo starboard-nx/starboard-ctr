@@ -1089,7 +1089,10 @@ bool NativeA32WindowSession::RunFrame() {
   // does not.
   {
     static double heldAlpha = 0.0;
-    if (Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() && !guestRefreshInterrupted) {
+    const bool menuHoldsGame =
+        Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() && !guestRefreshInterrupted;
+    Sm3dlNativeGame::SetHostAudioMenuPaused(menuHoldsGame);
+    if (menuHoldsGame) {
       std::string holdError;
       if (!presentationScheduler.Restore(presentationStateBeforeFrame, &holdError)) {
         throw std::runtime_error("cannot hold the presentation clock under the settings menu: " + holdError);
