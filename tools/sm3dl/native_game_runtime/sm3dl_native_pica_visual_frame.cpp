@@ -1712,6 +1712,55 @@ bool StrictMatchKind(VisualDrawMatchKind kind) {
     return kind == VisualDrawMatchKind::StrictUnique || kind == VisualDrawMatchKind::StrictOrdinal;
 }
 
+// A 3D static mesh whose only strict-identity change between steps is an
+// animated texture swap (for example character blink/expression frames like
+// MarioEye_dif.0 -> .1) falls from Strict matching to StructuralOrdinal.
+// Recognise identical static VRAM geometry with a texture-address swap so
+// WeakPairPolicy blends its transform smoothly instead of snapping the face
+// half a step ahead of the head.
+bool IsStaticMeshTextureSwapPair(const Sm3dlPicaVulkanDrawPlan& previous,
+                                 const Sm3dlPicaVulkanDrawPlan& current,
+                                 VisualDrawMatchKind kind) noexcept {
+    if (kind != VisualDrawMatchKind::StructuralOrdinal) return false;
+    if (!current.VertexShader.TemporalProgram ||
+        !current.VertexShader.TemporalProgram->UsesWorldProjectionRows) {
+        return false;
+    }
+    if (current.State.VertexInput.PhysicalBaseAddress == 0U ||
+        previous.State.VertexInput.PhysicalBaseAddress !=
+            current.State.VertexInput.PhysicalBaseAddress) {
+        return false;
+    }
+    if (current.Indexed &&
+        (current.State.VertexInput.IndexPhysicalAddress == 0U ||
+         previous.State.VertexInput.IndexPhysicalAddress !=
+             current.State.VertexInput.IndexPhysicalAddress)) {
+        return false;
+    }
+    if (previous.State.VertexInput.VertexOffset !=
+        current.State.VertexInput.VertexOffset) {
+        return false;
+    }
+    for (uint32_t bits = ActiveLoaderMask(previous, current); bits != 0U;
+         bits &= bits - 1U) {
+        const size_t i = static_cast<size_t>(std::countr_zero(bits));
+        if (previous.State.VertexInput.Loaders[i].PhysicalAddress !=
+            current.State.VertexInput.Loaders[i].PhysicalAddress) {
+            return false;
+        }
+    }
+    if (previous.Textures.size() != current.Textures.size()) return false;
+    bool textureSwapped = false;
+    for (size_t i = 0; i < current.Textures.size(); ++i) {
+        if (previous.Textures[i].State.PhysicalAddress !=
+            current.Textures[i].State.PhysicalAddress) {
+            textureSwapped = true;
+            break;
+        }
+    }
+    return textureSwapped;
+}
+
 struct VisualDrawMatch {
     size_t PreviousIndex = 0;
     VisualDrawMatchKind Kind = VisualDrawMatchKind::StrictUnique;
@@ -3845,8 +3894,10 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 }
 #endif
             }
-            const bool weakPair = kind == VisualDrawMatchKind::StructuralOrdinal ||
-                                  kind == VisualDrawMatchKind::PipelineOrdinal || jumps;
+            const bool weakPair =
+                (kind == VisualDrawMatchKind::StructuralOrdinal &&
+                 !IsStaticMeshTextureSwapPair(previousDraw, currentDraw, kind)) ||
+                kind == VisualDrawMatchKind::PipelineOrdinal || jumps;
             const bool weakParticles = WeakParticleDraw(previousDraw, currentDraw, kind);
             if (RecordArrayDraw(currentDraw)) CountParticlePair(!weakParticles);
             const bool records = weakParticles || WeakStencilDraw(previousDraw, currentDraw, kind);
@@ -9181,8 +9232,10 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
         auto& sampled = output.Draws[currentIndex];
         if (match.has_value()) {
             const auto& previousDraw = previous.Draws[match->PreviousIndex];
-            const bool weakPair = match->Kind == VisualDrawMatchKind::StructuralOrdinal ||
-                                  match->Kind == VisualDrawMatchKind::PipelineOrdinal;
+            const bool weakPair =
+                (match->Kind == VisualDrawMatchKind::StructuralOrdinal &&
+                 !IsStaticMeshTextureSwapPair(previousDraw, currentDraw, match->Kind)) ||
+                match->Kind == VisualDrawMatchKind::PipelineOrdinal;
             const VisualFactoredPalette* palette = palettes.empty() ? nullptr : &palettes.Draws[currentIndex];
             const auto* sharedMotion = palette != nullptr ? palettes.MotionOf(*palette) : nullptr;
             InterpolateCompatibleVisualDraw(previousDraw, currentDraw, alpha, sampled, scenePoints,

@@ -2985,6 +2985,58 @@ int main() {
         }
     }
 
+    // Animated-texture static 3D mesh (e.g. blinking eyes swapping diffuse
+    // texture address while keeping identical static VRAM vertex/index buffers)
+    // must blend smoothly rather than snapping a full half-step ahead under
+    // WeakPairPolicy == 1, while a 2D flat draw or non-static mesh swapping
+    // texture stays governed by WeakPairPolicy.
+    {
+        auto makeTexDraw = [&](uint64_t sub, const Kind& kind, uint32_t vbAddr, uint32_t ibAddr,
+                               uint32_t texAddr, float ownX, float camX) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 50U, kind, ownX, camX, 1.0F);
+            plan.State.VertexInput.PhysicalBaseAddress = vbAddr;
+            plan.State.VertexInput.IndexPhysicalAddress = ibAddr;
+            plan.Indexed = (ibAddr != 0U);
+            if (plan.Indexed) {
+                plan.IndexBytes = {0, 0, 1, 0, 2, 0};
+                plan.IndicesAre16Bit = true;
+            }
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 64U;
+            tex.State.Height = 64U;
+            tex.State.PhysicalAddress = texAddr;
+            plan.Textures.push_back(tex);
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 800U;
+        f1.Sequence = 801U;
+        // 0: static 3D face/eye mesh swapping blink texture 0x18100000 -> 0x18102000.
+        f0.Draws.push_back(makeTexDraw(1U, model, 0x14001000U, 0x14002000U, 0x18100000U, 1.0F, 1.0F));
+        f1.Draws.push_back(makeTexDraw(11U, model, 0x14001000U, 0x14002000U, 0x18102000U, 3.0F, 3.0F));
+        // 1: dynamic 3D mesh (different vertex buffer addresses) swapping texture stays weak.
+        f0.Draws.push_back(makeTexDraw(2U, model, 0x14010000U, 0x14011000U, 0x18200000U, 1.0F, 1.0F));
+        f1.Draws.push_back(makeTexDraw(12U, model, 0x14012000U, 0x14013000U, 0x18202000U, 3.0F, 3.0F));
+        // 2: 2D flat draw with identical VRAM buffers swapping texture stays non-blended.
+        f0.Draws.push_back(makeTexDraw(3U, flat, 0x14020000U, 0x14021000U, 0x18300000U, 1.0F, 1.0F));
+        f1.Draws.push_back(makeTexDraw(13U, flat, 0x14020000U, 0x14021000U, 0x18302000U, 3.0F, 3.0F));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 3U;
+        Check(ok && stats.StructuralOrdinalMatchedDraws == 3U,
+              "texture-swap test: all 3 draws pair structurally");
+        Check(ok && Near(Row(sample, 0, kOwnRow), 2.0F) && Near(Row(sample, 0, kCameraRow), 2.0F),
+              "texture-swap test: static 3D mesh swapping blink texture interpolates smoothly");
+        Check(ok && Near(Row(sample, 1, kOwnRow), 3.0F) && Near(Row(sample, 1, kCameraRow), 2.0F),
+              "texture-swap test: dynamic 3D mesh with different VRAM addresses remains camera-only");
+        Check(ok && Near(Row(sample, 2, kOwnRow), 3.0F) && Near(Row(sample, 2, kCameraRow), 3.0F),
+              "texture-swap test: 2D flat draw swapping texture stays unblended");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }
