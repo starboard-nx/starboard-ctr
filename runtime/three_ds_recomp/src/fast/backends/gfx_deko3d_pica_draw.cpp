@@ -58,6 +58,7 @@ static_assert(DkPrimitive_Triangles == 4 && DkPrimitive_TriangleStrip == 5 && Dk
 constexpr uint64_t kScanoutVertexKey = 0xDE0C3D5CA0000001ULL;
 constexpr uint64_t kScanoutFragmentKey = 0xDE0C3D5CA0000002ULL;
 constexpr uint64_t kDepthOnlyFragmentKey = 0xDE0C3D5CA0000003ULL;
+constexpr uint64_t kScanoutFxaaFragmentKey = 0xDE0C3D5CA0000004ULL;
 
 std::optional<std::string> ReadFirstLine(const std::string& path) {
     std::ifstream file(path);
@@ -303,15 +304,21 @@ void GfxRenderingAPIDeko3d::InitPica() {
         Deko3d::Log("pica: image barrier \"%s\" (mode %d, flags %x)", barrier->c_str(),
                     static_cast<int>(mImageBarrierMode), mImageBarrierFlags);
     }
+    if (const auto fxaa = ReadFirstLine(SwitchPath("config/fxaa"))) {
+        mFxaa = fxaa->empty() || (*fxaa)[0] != '0';
+    }
     PicaSamplerKey linear;
     linear.MinLinear = true;
     linear.MagLinear = true;
     mLinearClampSampler = mResources.SamplerSlot(linear);
     mScanoutVertex = mShaders.Embedded(kScanoutVertexKey, std::span<const uint8_t>(kScanoutVertexDksh));
     mScanoutFragment = mShaders.Embedded(kScanoutFragmentKey, std::span<const uint8_t>(kScanoutFragmentDksh));
+    mScanoutFxaaFragment =
+        mShaders.Embedded(kScanoutFxaaFragmentKey, std::span<const uint8_t>(kScanoutFxaaFragmentDksh));
     mDepthOnlyFragment = mShaders.Embedded(kDepthOnlyFragmentKey, std::span<const uint8_t>(kDepthOnlyFragmentDksh));
-    Deko3d::Log("pica: scanout shaders %s, cull invert %d, flip y %d, lean %d",
+    Deko3d::Log("pica: scanout shaders %s (fxaa %s, configured %d), cull invert %d, flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
+                mScanoutFxaaFragment != nullptr ? "ready" : "MISSING", mFxaa ? 1 : 0,
                 mCullInvert ? 1 : 0, mFlipY ? 1 : 0, mPicaLean ? 1 : 0);
 }
 
@@ -1643,7 +1650,9 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
         plan.OutputWidth, plan.OutputHeight, transfer.ScanoutCropX, transfer.ScanoutCropY,
         transfer.ScanoutCropWidth, transfer.ScanoutCropHeight);
     std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
-    const DkShader* shaders[] = {mScanoutVertex, mScanoutFragment};
+    const bool fxaaEnabled = !overlay && !pip && !centeredOverlay && mScanoutFxaaFragment != nullptr &&
+                             (mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa));
+    const DkShader* shaders[] = {mScanoutVertex, fxaaEnabled ? mScanoutFxaaFragment : mScanoutFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(display.ImageSlot, mLinearClampSampler));

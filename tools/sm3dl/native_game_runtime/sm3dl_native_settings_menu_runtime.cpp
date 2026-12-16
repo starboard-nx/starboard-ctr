@@ -6,6 +6,7 @@
 
 #include "ctr_game_font.h"
 #include "ctr_single_screen.h"
+#include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "sm3dl_native_pica_visual_frame.h"
@@ -254,6 +255,18 @@ std::vector<Row> MakeRows() {
         const auto text = ReadSetting("ui_upscale", "SM3DL_UI_UPSCALE");
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("ui_upscale", "UI upscaling", Applies::Now, on, Ab::kUiUpscale, std::string("0")));
+    }
+    {
+        // Lightweight scanout FXAA edge smoothing (off by default: no file = off, 1 = on).
+        rows.push_back(OnOff("fxaa", "Smooth edges (FXAA)", Applies::Now,
+                             OnUnlessZero(ReadSetting("fxaa", "SM3DL_FXAA")), Ab::kFxaa));
+    }
+    {
+        // Live toggle for user-installed Azahar/Citra HD texture packs in textures/
+        // (on by default when a pack is installed; displays "none" when no pack is found).
+        const auto text = ReadSetting("hd_textures", "SM3DL_HD_TEXTURES");
+        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
+        rows.push_back(OnOff("hd_textures", "HD texture packs", Applies::Now, on, Ab::kHdTextures, std::string("0")));
     }
     {
         // On by default: no file = on, 0 = off.
@@ -612,7 +625,9 @@ std::vector<Row> MakeRows() {
         placements.push_back({"fps60", "Display", "Smooth 60 FPS frame interpolation on stock clocks (takes effect next start)"});
         placements.push_back({"dynamic_resolution", "Display", "Lowers internal resolution slightly in heavy scenes to hold 60 FPS (next start)"});
     }
+    placements.push_back({"fxaa", "Display", "Lightweight post-process anti-aliasing for smoother 3D edges"});
     placements.push_back({"ui_upscale", "Display", "Built-in edge-directed upscaling for 2D menus and HUD (auto-skipped per HD texture)"});
+    placements.push_back({"hd_textures", "Display", ""});
     if (native60) {
         placements.push_back({"bottom_screen_style", "Display", "Controls how the 3DS lower screen HUD or panel is presented"});
     }
@@ -1036,6 +1051,13 @@ void Apply(State& state, const Change& change) {
         state.LogLines.push_back("edit_miis=open");
         return;
     }
+#if defined(__SWITCH__)
+    if (row.Key == "hd_textures" && !Fast::Deko3d::HasInstalledTexturePack()) {
+        // Keep the setting untouched until the player installs a texture pack.
+        state.TheMenu.OverrideAtStart("hd_textures", row.Configured);
+        return;
+    }
+#endif
     if (row.Key == "mii") {
         if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
             StarboardCtr::MiiBridge::SelectByIndex(static_cast<size_t>(std::max(0, row.Current)));
@@ -1334,6 +1356,12 @@ void DrawMenu(State& state, float width, float height) {
         const Value& value = row.Values[static_cast<size_t>(row.Current)];
         const char* chipText = value.Name.c_str();
         ImU32 chipColour = value.Name == "on" ? kOn : value.Name == "off" ? kOff : kOther;
+#if defined(__SWITCH__)
+        if (row.Key == "hd_textures" && !Fast::Deko3d::HasInstalledTexturePack()) {
+            chipText = "none";
+            chipColour = kOff;
+        }
+#endif
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (row.Key == "check_updates" && updaterSnap.has_value()) {
             chipText = updaterSnap->ChipText.c_str();
@@ -1418,10 +1446,24 @@ void DrawMenu(State& state, float width, float height) {
                         ImVec2(panelMax.x - margin * 0.5F, noteTop + 1.5F), kDivider);
     if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
         const char* note = nullptr;
+        std::string dynamicNote;
         if (!rows[selected].Description.empty()) {
             note = rows[selected].Description.c_str();
         } else if (rows[selected].When == Applies::NextStart) {
             note = "Takes effect the next time the game starts";
+        }
+        if (rows[selected].Key == "hd_textures") {
+#if defined(__SWITCH__)
+            if (Fast::Deko3d::HasInstalledTexturePack()) {
+                dynamicNote = "Toggles installed custom HD textures live without restarting";
+            } else {
+                dynamicNote = "No pack found; drop an Azahar/Citra HD pack into " +
+                              StarboardCtr::GetTitleHooks().Identity.SwitchPath("textures/");
+            }
+#else
+            dynamicNote = "Toggles installed custom HD textures live without restarting";
+#endif
+            note = dynamicNote.c_str();
         }
         if (rows[selected].Key == "mii") {
             note = StarboardCtr::MiiBridge::HasBridgeMiis()

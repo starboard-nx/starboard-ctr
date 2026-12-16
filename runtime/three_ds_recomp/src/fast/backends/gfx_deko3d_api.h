@@ -270,6 +270,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const void* mBoundDepth = nullptr;
     const DkShader* mScanoutVertex = nullptr;
     const DkShader* mScanoutFragment = nullptr;
+    const DkShader* mScanoutFxaaFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     bool mCullInvert = false;    // config/deko3d_cull_invert
@@ -291,6 +292,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // or stencil test run with the alpha test "greater than zero"
     // (PicaOutputMergerPlan::AlphaZeroKeepsDestination). Off by default.
     bool mAlphaZeroDrop = false;
+    bool mFxaa = false;          // config/fxaa ("1": FXAA edge smoothing in scanout)
     bool mLastDocked = false;
     uint32_t mDockPollCalls = 0; // StartFrame calls since the dock state was last asked
     struct Deko3dDrawStateCache {

@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -476,6 +477,10 @@ class PicaResources {
     DkResHandle UploadUpscaled(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                std::span<const uint8_t> baseRgba8, uint32_t scale, Texture** storedOut = nullptr);
     void Evict();
+    [[nodiscard]] bool TexturePackActive() const noexcept {
+        return mTexturePack && (mTexturePackConfigured != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kHdTextures));
+    }
+    void EnsureTexturePackConfigured();
 
     Device* mDevice = nullptr;
     DkMemBlock mDescriptors = nullptr; // image descriptors, then sampler descriptors
@@ -521,7 +526,11 @@ class PicaResources {
     uint64_t mDedicatedGeometryBytes = 0;
     std::vector<Sm3dl::PicaNriSourceVertexStream> mScratchStreams;
     std::vector<Sm3dl::PicaNriSourceVertexAttribute> mScratchAttributes;
-    bool mTexturePack = false;                 // config/texture_pack present
+    bool mTexturePack = false;                 // custom texture pack directory detected
+    bool mTexturePackConfigured = true;        // config/hd_textures ("0" disables)
+    bool mTexturePackRuntimeConfigured = false;
+    bool mLastTexturePackActive = false;
+    std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
     bool mAnisotropic = false;                 // config/deko3d_aniso enables 4x AF
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames

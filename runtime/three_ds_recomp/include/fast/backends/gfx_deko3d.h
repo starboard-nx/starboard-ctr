@@ -5,6 +5,7 @@
 // (or with "gl") the OpenGL/Mesa backend stays in use, unchanged.
 // docs/DEKO3D_PROGRESSO.md has the design and the package status.
 
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <string>
@@ -21,7 +22,19 @@ inline std::string& MutableSwitchRootDir() {
     static std::string root = "sdmc:/switch/sm3dl";
     return root;
 }
+inline std::atomic<bool>& TexturePackDetectedFlag() noexcept {
+    static std::atomic<bool> detected{false};
+    return detected;
+}
 } // namespace detail
+
+inline void SetTexturePackDetected(bool detected) noexcept {
+    detail::TexturePackDetectedFlag().store(detected, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool HasInstalledTexturePack() noexcept {
+    return detail::TexturePackDetectedFlag().load(std::memory_order_acquire);
+}
 
 // Switch SD root directory (e.g. "sdmc:/switch/sm3dl"). Set once at startup
 // from StarboardCtr::GetTitleHooks().Identity.SwitchRootDir so the shared

@@ -82,6 +82,10 @@ enum Bit : uint32_t {
     kTexUnwrap = 1U << 20,
     // Built-in 2D UI & artwork upscaling (config/ui_upscale).
     kUiUpscale = 1U << 21,
+    // Optional FXAA edge smoothing in the deko3d scanout pass (config/fxaa).
+    kFxaa = 1U << 22,
+    // Live toggle for user-installed HD texture packs (config/hd_textures).
+    kHdTextures = 1U << 23,
 };
 
 struct Variant {
@@ -89,7 +93,7 @@ struct Variant {
     uint32_t Bits;
 };
 
-inline constexpr std::array<Variant, 22> kKnownVariants{{
+inline constexpr std::array<Variant, 24> kKnownVariants{{
     {"shader", kShader},
     {"clip", kClip},
     {"alpha0", kAlphaZero},
@@ -112,6 +116,8 @@ inline constexpr std::array<Variant, 22> kKnownVariants{{
     {"caches", kCaches},
     {"texunwrap", kTexUnwrap},
     {"uiupscale", kUiUpscale},
+    {"fxaa", kFxaa},
+    {"hdtextures", kHdTextures},
 }};
 
 struct Config {

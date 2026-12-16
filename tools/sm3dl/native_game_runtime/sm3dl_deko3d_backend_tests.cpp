@@ -11,6 +11,7 @@
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/gfx_deko3d_ui_plan.h"
 #include "sm3dl/renderer/ui_presentation_layout.h"
+#include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_deko3d_scanout_dksh.h"
 
 #include <array>
 #include <cmath>
@@ -847,8 +848,18 @@ void TestTransferAndScanout() {
   Require(drsUv.Flip == 1.0F && drsUv.OffsetU == 0.0F && drsUv.OffsetV == 0.0F &&
               drsUv.ScaleU == 480.0F / 720.0F && drsUv.ScaleV == 800.0F / 1200.0F &&
               drsUv.MinU == 0.5F / 720.0F && drsUv.MinV == 0.5F / 1200.0F &&
-              drsUv.MaxU == 479.5F / 720.0F && drsUv.MaxV == 799.5F / 1200.0F,
-          "DRS: UV limited to the center of the last valid texel");
+              drsUv.MaxU == 479.5F / 720.0F && drsUv.MaxV == 799.5F / 1200.0F &&
+              drsUv.RcpTexU == 1.0F / 720.0F && drsUv.RcpTexV == 1.0F / 1200.0F,
+          "DRS: UV limited to the center of the last valid texel and reciprocal texel size matches alloc");
+  Require(DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutVertexDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutFxaaFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kDepthOnlyFragmentDksh)),
+          "embedded deko3d scanout and FXAA DKSH blobs pass layout validation");
+  Fast::Deko3d::SetTexturePackDetected(true);
+  Require(Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(true) reports installed pack");
+  Fast::Deko3d::SetTexturePackDetected(false);
+  Require(!Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(false) clears installed pack flag");
   // Padded 256x416 transfer cropped to (0, 16, 240, 400) at 4x scale (1024x1664).
   const auto croppedFlipUv = PlanPicaScanoutUv(true, 1024, 1664, 1024, 1664, 256, 416, 0, 16, 240, 400);
   Require(croppedFlipUv.Flip == 1.0F && croppedFlipUv.OffsetU == 0.0F && croppedFlipUv.OffsetV == 0.0F &&

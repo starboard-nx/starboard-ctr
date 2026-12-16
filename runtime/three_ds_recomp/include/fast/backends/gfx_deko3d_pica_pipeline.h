@@ -800,8 +800,8 @@ struct PicaScanoutUvParams {
     float MinV = 0.0F;
     float MaxU = 1.0F;
     float MaxV = 1.0F;
-    float Pad0 = 0.0F;
-    float Pad1 = 0.0F;
+    float RcpTexU = 0.0F;
+    float RcpTexV = 0.0F;
 };
 static_assert(sizeof(PicaScanoutUvParams) == 48);
 
@@ -822,6 +822,8 @@ static_assert(sizeof(PicaScanoutUvParams) == 48);
         const uint32_t ch = std::clamp<uint32_t>(contentHeight, 1U, allocHeight);
         const float allocW = static_cast<float>(allocWidth);
         const float allocH = static_cast<float>(allocHeight);
+        out.RcpTexU = 1.0F / allocW;
+        out.RcpTexV = 1.0F / allocH;
         const float contentW = static_cast<float>(cw);
         const float contentH = static_cast<float>(ch);
         const bool hasCrop = outputWidth != 0U && outputHeight != 0U &&
