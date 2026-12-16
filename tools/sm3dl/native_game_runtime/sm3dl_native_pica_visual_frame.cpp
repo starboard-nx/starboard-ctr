@@ -2607,6 +2607,8 @@ struct PlacePairingScratch {
     std::vector<Candidate> Candidates;
     std::vector<uint8_t> CurrentTaken;
     std::vector<uint8_t> PreviousTaken;
+    std::vector<uint32_t> BestPrev;
+    std::vector<uint32_t> CycleStamp;
 };
 
 // Frame camera view rows and their place-pairing inverses, computed at most
@@ -2760,13 +2762,31 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
             while (end < kPlaceRows && rowDiffers(end)) ++end;
         }
         if (end - row <= 3U) {
+            const auto isValidStart = [&](size_t start) noexcept {
+                if (start + 3U > kPlaceRows) return false;
+                for (size_t k = start; k < start + 3U; ++k) {
+                    if (rowDiffers(k) && (k < row || k >= end)) return false;
+                }
+                return matrixRead(start) && invertible(start);
+            };
+            const auto isCanonicalMatrixStart = [](size_t start) noexcept {
+                return start == 0U || start == 3U || (start >= 25U && (start - 25U) % 3U == 0U);
+            };
+            // Prefer canonical NW4C 3x4 matrix starts (c0, c3, c25+3k) so a
+            // vertical stack (differing only in Y, e.g. c26) or Z-line (c27)
+            // never picks a misaligned cross-bone slice (c26..c28).
             for (size_t start = row + 1U; start-- > 0U && start + 3U >= end;) {
-                if (start + 3U > kPlaceRows) continue;
-                bool other = false;
-                for (size_t k = start; k < start + 3U; ++k) other = other || (rowDiffers(k) && (k < row || k >= end));
-                if (!other && matrixRead(start) && invertible(start)) {
+                if (isCanonicalMatrixStart(start) && isValidStart(start)) {
                     firstRow = start;
                     break;
+                }
+            }
+            if (firstRow == kPlaceRows) {
+                for (size_t start = row + 1U; start-- > 0U && start + 3U >= end;) {
+                    if (isValidStart(start)) {
+                        firstRow = start;
+                        break;
+                    }
                 }
             }
         } else if (LongRunPlaceEnabled() && matrixRead(row) && invertible(row)) {
@@ -2816,15 +2836,15 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
         }
     }
     ++gPlacePairingStats.Groups;
-    // Most groups keep their order from step to step. When the order's pairs
-    // are within the smallest threshold under both readings, they are within
-    // the threshold of whichever reading the group would take: nothing else
-    // needs computing.
+    // Most groups keep their order from step to step. Only skip the full cost
+    // matrix when every draw barely moved (< kOrderKeptQuietCost), so two draws
+    // that swapped draw order within kPlaceMinThreshold still get re-paired.
+    constexpr float kOrderKeptQuietCost = 4.0F;
     if (currentCount == previousCount) {
         bool orderFits = true;
         for (size_t reading = 0; reading < 2U && orderFits; ++reading) {
             for (size_t n = 0; n < currentCount && orderFits; ++n) {
-                orderFits = PlaceCost(scratch.Current[reading][n], scratch.Previous[reading][n]) <= kPlaceMinThreshold;
+                orderFits = PlaceCost(scratch.Current[reading][n], scratch.Previous[reading][n]) <= kOrderKeptQuietCost;
             }
         }
         if (orderFits) {
@@ -2854,9 +2874,61 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     const auto& previousPlaces = scratch.Previous[bestReading];
     auto& closest = scratch.Closest;
     closest.resize(currentCount);
-    for (size_t c = 0; c < currentCount; ++c) {
-        closest[c] = *std::min_element(cost.begin() + static_cast<std::ptrdiff_t>(c * previousCount),
-                                       cost.begin() + static_cast<std::ptrdiff_t>((c + 1U) * previousCount));
+    bool hasOrderSwapCycle = false;
+    if (currentCount == previousCount) {
+        auto& bestPrev = scratch.BestPrev;
+        bestPrev.resize(currentCount);
+        for (size_t c = 0; c < currentCount; ++c) {
+            const float* rowCost = cost.data() + c * previousCount;
+            size_t bestP = c;
+            float minRowCost = rowCost[c];
+            for (size_t p = 0; p < previousCount; ++p) {
+                if (rowCost[p] < minRowCost) {
+                    minRowCost = rowCost[p];
+                    bestP = p;
+                }
+            }
+            closest[c] = minRowCost;
+            // Break near-ties in favour of the diagonal so identical distances
+            // do not form spurious cycles.
+            bestPrev[c] = (rowCost[c] <= minRowCost + 1.0F) ? static_cast<uint32_t>(c) : static_cast<uint32_t>(bestP);
+        }
+        // Detect any directed cycle of length >= 2 in c -> bestPrev[c] whose
+        // cyclic cost strictly beats keeping the guest's draw order. Uniform
+        // translations of a row collapse into a self-loop tree (no cycle of
+        // length >= 2), while swapped or rotated blocks/actors form a genuine
+        // improving cycle and must be re-paired instead of cross-blending.
+        auto& stamp = scratch.CycleStamp;
+        stamp.assign(currentCount, 0U);
+        for (size_t start = 0; start < currentCount && !hasOrderSwapCycle; ++start) {
+            if (stamp[start] != 0U) continue;
+            const uint32_t mark = static_cast<uint32_t>(start + 1U);
+            uint32_t u = static_cast<uint32_t>(start);
+            while (stamp[u] == 0U) {
+                stamp[u] = mark;
+                u = bestPrev[u];
+            }
+            if (stamp[u] == mark && bestPrev[u] != u) {
+                float cycleCost = 0.0F;
+                float diagCost = 0.0F;
+                uint32_t v = u;
+                do {
+                    const uint32_t next = bestPrev[v];
+                    cycleCost += cost[static_cast<size_t>(v) * previousCount + next];
+                    diagCost += cost[static_cast<size_t>(v) * previousCount + v];
+                    v = next;
+                } while (v != u);
+                if (cycleCost + 2.0F < diagCost) {
+                    hasOrderSwapCycle = true;
+                }
+            }
+        }
+    } else {
+        for (size_t c = 0; c < currentCount; ++c) {
+            closest[c] = *std::min_element(
+                cost.begin() + static_cast<std::ptrdiff_t>(c * previousCount),
+                cost.begin() + static_cast<std::ptrdiff_t>((c + 1U) * previousCount));
+        }
     }
     const size_t pairable = std::min(currentCount, previousCount);
     const size_t medianIdx = pairable / 2U;
@@ -2864,9 +2936,11 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     const float threshold =
         pairable <= 1U ? kPlaceMinThreshold
                        : std::clamp(4.0F * closest[medianIdx], kPlaceMinThreshold, kPlaceMaxThreshold);
-    if (currentCount == previousCount) {
+    if (currentCount == previousCount && !hasOrderSwapCycle) {
         bool orderFits = true;
-        for (size_t n = 0; n < currentCount && orderFits; ++n) orderFits = cost[n * previousCount + n] <= threshold;
+        for (size_t n = 0; n < currentCount && orderFits; ++n) {
+            orderFits = cost[n * previousCount + n] <= threshold;
+        }
         if (orderFits) {
             ++gPlacePairingStats.OrderKept;
             return false;

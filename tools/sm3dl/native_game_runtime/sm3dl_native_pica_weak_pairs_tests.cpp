@@ -3245,6 +3245,82 @@ int main() {
               "flat jump guard: opposite widescreen edge anchors refuse position blend");
     }
 
+    // PairGroupByPlace regression tests:
+    //  1) Two identical draws (e.g. adjacent ?-block shadow volumes or Goombas)
+    //     that swap draw order within threshold must re-pair by closest place
+    //     instead of keeping ordinal order and cross-blending to their midpoint.
+    //  2) A vertical stack differing only in Y (c26) with a second bone at c28-c30
+    //     must select canonical matrix start c25 rather than misaligned c26-c28.
+    {
+        auto makeStackDraw = [&](uint64_t sub, float x, float y, float z, bool stencil) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 36U, model, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = stencil ? 9501U : 9502U;
+            plan.FragmentShader.StateKey = stencil ? 9601U : 9602U;
+            plan.State.OutputMerger.Stencil.Enabled = stencil;
+            // Camera view rows c90-c92 (identity).
+            plan.VertexShader.Uniforms.Floats[90] = {1.0F, 0.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[92] = {0.0F, 0.0F, 1.0F, 0.0F};
+            // Bone 0 (root world matrix) at c25-c27.
+            plan.VertexShader.Uniforms.Floats[25] = {1.0F, 0.0F, 0.0F, x};
+            plan.VertexShader.Uniforms.Floats[26] = {0.0F, 1.0F, 0.0F, y};
+            plan.VertexShader.Uniforms.Floats[27] = {0.0F, 0.0F, 1.0F, z};
+            // Bone 1 (valid invertible matrix) at c28-c30.
+            plan.VertexShader.Uniforms.Floats[28] = {1.0F, 0.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[29] = {0.0F, 1.0F, 0.0F, 10.0F};
+            plan.VertexShader.Uniforms.Floats[30] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return plan;
+        };
+        const auto tx = [](const Sm3dlPicaVisualFrameViewSample& s, size_t idx, size_t row) {
+            return s.Draws[idx].VertexUniforms.has_value()
+                       ? s.Draws[idx].VertexUniforms->Floats[row][3]
+                       : s.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[row][3];
+        };
+
+        // 1) Adjacent stencil volumes (100 units apart) swapping order while all
+        //    volumes move by 30 units (median=30 -> threshold=120 > 100): must re-pair.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 820U;
+            f1.Sequence = 821U;
+            f0.Draws.push_back(makeStackDraw(1U, 100.0F, 0.0F, 0.0F, true));
+            f0.Draws.push_back(makeStackDraw(2U, 200.0F, 0.0F, 0.0F, true));
+            f0.Draws.push_back(makeStackDraw(3U, 300.0F, 0.0F, 0.0F, true));
+            // Frame 1: each moved +30 in X, and draws 0 and 1 swapped order!
+            f1.Draws.push_back(makeStackDraw(11U, 230.0F, 0.0F, 0.0F, true));
+            f1.Draws.push_back(makeStackDraw(12U, 130.0F, 0.0F, 0.0F, true));
+            f1.Draws.push_back(makeStackDraw(13U, 330.0F, 0.0F, 0.0F, true));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 3U;
+            Check(ok && Near(tx(sample, 0, 25U), 215.0F) && Near(tx(sample, 1, 25U), 115.0F) &&
+                      Near(tx(sample, 2, 25U), 315.0F),
+                  "place pairing: swapped stencil volumes within threshold re-pair instead of cross-blending");
+        }
+
+        // 2) Vertical 3-Goomba stack differing ONLY in Y (c26), swapped order ->
+        //    picks canonical c25..c27 and interpolates cleanly without collapsing.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 822U;
+            f1.Sequence = 823U;
+            f0.Draws.push_back(makeStackDraw(1U, 500.0F, 0.0F, 200.0F, false));
+            f0.Draws.push_back(makeStackDraw(2U, 500.0F, 70.0F, 200.0F, false));
+            f0.Draws.push_back(makeStackDraw(3U, 500.0F, 140.0F, 200.0F, false));
+            f1.Draws.push_back(makeStackDraw(11U, 500.0F, 76.0F, 200.0F, false));
+            f1.Draws.push_back(makeStackDraw(12U, 500.0F, 6.0F, 200.0F, false));
+            f1.Draws.push_back(makeStackDraw(13U, 500.0F, 146.0F, 200.0F, false));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 3U;
+            Check(ok && Near(tx(sample, 0, 26U), 73.0F) && Near(tx(sample, 1, 26U), 3.0F) &&
+                      Near(tx(sample, 2, 26U), 143.0F),
+                  "place pairing: vertical Y-only stack selects canonical c25..c27 and re-pairs cleanly");
+        }
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }
