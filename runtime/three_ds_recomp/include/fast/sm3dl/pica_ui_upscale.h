@@ -22,16 +22,23 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__SWITCH__)
 #include "fast/backends/gfx_deko3d.h"
+#include <switch.h>
 #endif
 
 namespace Fast::Sm3dl {
@@ -580,5 +587,255 @@ inline bool UpscalePicaUiRgba8(std::span<const uint8_t> srcRgba8, uint32_t width
     }
     return true;
 }
+
+struct PicaUiUpscaleKey {
+    uint64_t ContentHash = 0U;
+    uint16_t Width = 0U;
+    uint16_t Height = 0U;
+    uint8_t Scale = 1U;
+    uint8_t WrapFlags = 0U; // bit 0 = repeatS, bit 1 = repeatT
+
+    bool operator==(const PicaUiUpscaleKey&) const = default;
+};
+
+struct PicaUiUpscaleKeyHash {
+    size_t operator()(const PicaUiUpscaleKey& key) const noexcept {
+        uint64_t h = key.ContentHash;
+        const uint64_t meta = (static_cast<uint64_t>(key.Width) << 32U) |
+                              (static_cast<uint64_t>(key.Height) << 16U) |
+                              (static_cast<uint64_t>(key.Scale) << 8U) | key.WrapFlags;
+        h ^= meta + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+        return static_cast<size_t>(h);
+    }
+};
+
+enum class PicaUiUpscaleState : uint8_t {
+    Missing = 0,
+    Pending = 1,
+    Ready = 2,
+    Failed = 3,
+};
+
+// Low-priority background worker that runs UpscalePicaUiRgba8 off the render
+// thread so newly encountered 2D UI sheets, HUD icons, and artwork never stall
+// frame pacing. Textures draw at native resolution on frame 0 and swap in as
+// soon as the background upscale finishes.
+class PicaUiUpscaleWorker {
+  public:
+    using BaseDecoderFn = bool (*)(uint8_t nativeFormat, uint32_t width, uint32_t height,
+                                   std::span<const uint8_t> nativeBytes, std::vector<uint8_t>& outRgba8);
+
+    static constexpr size_t kMaxPendingJobs = 64U;
+    static constexpr size_t kMaxReadyBytes = 32ULL << 20;
+
+    PicaUiUpscaleWorker() = default;
+    ~PicaUiUpscaleWorker() { Shutdown(); }
+
+    PicaUiUpscaleWorker(const PicaUiUpscaleWorker&) = delete;
+    PicaUiUpscaleWorker& operator=(const PicaUiUpscaleWorker&) = delete;
+
+    static PicaUiUpscaleWorker& Instance() {
+        static PicaUiUpscaleWorker worker;
+        return worker;
+    }
+
+    [[nodiscard]] PicaUiUpscaleState State(const PicaUiUpscaleKey& key) const {
+        std::scoped_lock lock(mMutex);
+        if (mReady.contains(key)) {
+            return PicaUiUpscaleState::Ready;
+        }
+        if (mPendingKeys.contains(key)) {
+            return PicaUiUpscaleState::Pending;
+        }
+        if (mFailedKeys.contains(key)) {
+            return PicaUiUpscaleState::Failed;
+        }
+        return PicaUiUpscaleState::Missing;
+    }
+
+    [[nodiscard]] uint64_t PeekReadyBytes(const PicaUiUpscaleKey& key) const {
+        std::scoped_lock lock(mMutex);
+        if (const auto it = mReady.find(key); it != mReady.end()) {
+            return static_cast<uint64_t>(it->second.Rgba8.size());
+        }
+        return 0U;
+    }
+
+    bool TakeReady(const PicaUiUpscaleKey& key, PicaUiUpscaleResult& out) {
+        std::scoped_lock lock(mMutex);
+        const auto it = mReady.find(key);
+        if (it == mReady.end()) {
+            return false;
+        }
+        const size_t bytes = it->second.Rgba8.size();
+        out = std::move(it->second);
+        mReady.erase(it);
+        mReadyBytes -= std::min(mReadyBytes, bytes);
+        return true;
+    }
+
+    bool QueueRgba8(const PicaUiUpscaleKey& key, std::span<const uint8_t> baseRgba8) {
+        const size_t expected = static_cast<size_t>(key.Width) * key.Height * 4U;
+        if (expected == 0U || baseRgba8.size() < expected || (key.Scale != 2U && key.Scale != 4U)) {
+            return false;
+        }
+        std::scoped_lock lock(mMutex);
+        if (mStopping || mReady.contains(key) || mPendingKeys.contains(key) || mFailedKeys.contains(key) ||
+            mJobs.size() >= kMaxPendingJobs) {
+            return false;
+        }
+        Job job;
+        job.Key = key;
+        job.Rgba8.assign(baseRgba8.begin(), baseRgba8.begin() + static_cast<std::ptrdiff_t>(expected));
+        mPendingKeys.insert(key);
+        mJobs.push_back(std::move(job));
+        EnsureStartedLocked();
+        mWorkAvailable.notify_one();
+        return true;
+    }
+
+    bool QueueEncoded(const PicaUiUpscaleKey& key, uint8_t nativeFormat, std::span<const uint8_t> nativeBytes,
+                      BaseDecoderFn decoder) {
+        if (decoder == nullptr || nativeBytes.empty() || key.Width == 0U || key.Height == 0U ||
+            (key.Scale != 2U && key.Scale != 4U)) {
+            return false;
+        }
+        std::scoped_lock lock(mMutex);
+        if (mStopping || mReady.contains(key) || mPendingKeys.contains(key) || mFailedKeys.contains(key) ||
+            mJobs.size() >= kMaxPendingJobs) {
+            return false;
+        }
+        Job job;
+        job.Key = key;
+        job.NativeFormat = nativeFormat;
+        job.Decoder = decoder;
+        job.NativeBytes.assign(nativeBytes.begin(), nativeBytes.end());
+        mPendingKeys.insert(key);
+        mJobs.push_back(std::move(job));
+        EnsureStartedLocked();
+        mWorkAvailable.notify_one();
+        return true;
+    }
+
+    void Clear() {
+        std::scoped_lock lock(mMutex);
+        ++mGeneration;
+        mJobs.clear();
+        mPendingKeys.clear();
+        mReady.clear();
+        mReadyOrder.clear();
+        mFailedKeys.clear();
+        mReadyBytes = 0U;
+    }
+
+    void Shutdown() {
+        std::thread worker;
+        {
+            std::scoped_lock lock(mMutex);
+            mStopping = true;
+            mJobs.clear();
+            mPendingKeys.clear();
+            mReady.clear();
+            mReadyOrder.clear();
+            mFailedKeys.clear();
+            mReadyBytes = 0U;
+            worker = std::move(mWorker);
+        }
+        mWorkAvailable.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+  private:
+    struct Job {
+        PicaUiUpscaleKey Key{};
+        uint64_t Generation = 0U;
+        uint8_t NativeFormat = 0U;
+        BaseDecoderFn Decoder = nullptr;
+        std::vector<uint8_t> Rgba8;
+        std::vector<uint8_t> NativeBytes;
+    };
+
+    void EnsureStartedLocked() {
+        if (!mWorker.joinable() && !mStopping) {
+            mWorker = std::thread([this] { WorkerMain(); });
+        }
+    }
+
+    void WorkerMain() {
+#if defined(__SWITCH__)
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, 0x7);
+#endif
+        for (;;) {
+            Job job;
+            uint64_t activeGen = 0U;
+            {
+                std::unique_lock lock(mMutex);
+                mWorkAvailable.wait(lock, [this] { return mStopping || !mJobs.empty(); });
+                if (mStopping) {
+                    return;
+                }
+                job = std::move(mJobs.front());
+                mJobs.pop_front();
+                activeGen = mGeneration;
+            }
+
+            bool ok = false;
+            PicaUiUpscaleResult result;
+            if (job.Rgba8.empty() && job.Decoder != nullptr) {
+                if (job.Decoder(job.NativeFormat, job.Key.Width, job.Key.Height, job.NativeBytes, job.Rgba8)) {
+                    job.NativeBytes.clear();
+                    job.NativeBytes.shrink_to_fit();
+                }
+            }
+            if (!job.Rgba8.empty()) {
+                const bool repeatS = (job.Key.WrapFlags & 1U) != 0U;
+                const bool repeatT = (job.Key.WrapFlags & 2U) != 0U;
+                ok = UpscalePicaUiRgba8(job.Rgba8, job.Key.Width, job.Key.Height, job.Key.Scale, repeatS, repeatT,
+                                        result);
+            }
+
+            std::scoped_lock lock(mMutex);
+            mPendingKeys.erase(job.Key);
+            if (mStopping || activeGen != mGeneration) {
+                continue;
+            }
+            if (!ok || result.Rgba8.empty()) {
+                if (mFailedKeys.size() < 512U) {
+                    mFailedKeys.insert(job.Key);
+                }
+                continue;
+            }
+            const size_t resultBytes = result.Rgba8.size();
+            while (mReadyBytes + resultBytes > kMaxReadyBytes && !mReadyOrder.empty()) {
+                const PicaUiUpscaleKey oldest = mReadyOrder.front();
+                mReadyOrder.pop_front();
+                if (const auto ev = mReady.find(oldest); ev != mReady.end()) {
+                    mReadyBytes -= std::min(mReadyBytes, ev->second.Rgba8.size());
+                    mReady.erase(ev);
+                }
+            }
+            const auto [it, inserted] = mReady.insert_or_assign(job.Key, std::move(result));
+            if (inserted) {
+                mReadyOrder.push_back(job.Key);
+            }
+            mReadyBytes += it->second.Rgba8.size();
+        }
+    }
+
+    mutable std::mutex mMutex;
+    std::condition_variable mWorkAvailable;
+    std::thread mWorker;
+    bool mStopping = false;
+    uint64_t mGeneration = 0U;
+    std::deque<Job> mJobs;
+    std::unordered_set<PicaUiUpscaleKey, PicaUiUpscaleKeyHash> mPendingKeys;
+    std::unordered_set<PicaUiUpscaleKey, PicaUiUpscaleKeyHash> mFailedKeys;
+    std::unordered_map<PicaUiUpscaleKey, PicaUiUpscaleResult, PicaUiUpscaleKeyHash> mReady;
+    std::deque<PicaUiUpscaleKey> mReadyOrder;
+    size_t mReadyBytes = 0U;
+};
 
 } // namespace Fast::Sm3dl

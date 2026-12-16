@@ -40,6 +40,16 @@ constexpr uint64_t kUpscaleBytesPerFrame = 2ULL << 20;
     return Sm3dl::PicaUiUpscaleConfigured() != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kUiUpscale);
 }
 
+bool DecodeBaseLevelForUpscale(uint8_t nativeFormat, uint32_t width, uint32_t height,
+                               std::span<const uint8_t> nativeBytes, std::vector<uint8_t>& outRgba8) {
+    auto decoded = Sm3dl::DecodePicaTextureMips(nativeFormat, width, height, 0U, nativeBytes);
+    if (decoded == nullptr || decoded->Mips.empty()) {
+        return false;
+    }
+    outRgba8 = std::move(decoded->Mips[0]);
+    return true;
+}
+
 [[nodiscard]] bool Is2dUiOrArtworkDraw(const GfxNativePicaDrawView& draw) noexcept {
     if (draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Ui ||
         draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Screen ||
@@ -346,6 +356,7 @@ void PicaResources::Shutdown() noexcept {
     mLastTexturePackActive = false;
     mTexturePackDir.clear();
     SetTexturePackDetected(false);
+    Sm3dl::PicaUiUpscaleWorker::Instance().Clear();
     mDevice = nullptr;
 }
 
@@ -769,6 +780,38 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         return 0U;
     };
     const PicaImageKey upscaledKey = MakePicaUpscaledImageKey(view, contentHash);
+    const uint8_t upscaleWrapFlags =
+        static_cast<uint8_t>((MapPicaWrap(view.NativeWrapS) == PicaWrap::Repeat ? 1U : 0U) |
+                             (MapPicaWrap(view.NativeWrapT) == PicaWrap::Repeat ? 2U : 0U));
+    const Sm3dl::PicaUiUpscaleKey upscaleJobKey{
+        contentHash,
+        static_cast<uint16_t>(view.Width),
+        static_cast<uint16_t>(view.Height),
+        static_cast<uint8_t>(upscaleFactor),
+        upscaleWrapFlags,
+    };
+    auto tryTakeReadyUpscale = [&]() -> DkResHandle {
+        auto& worker = Sm3dl::PicaUiUpscaleWorker::Instance();
+        const uint64_t readyBytes = worker.PeekReadyBytes(upscaleJobKey);
+        if (readyBytes == 0U) {
+            return 0U;
+        }
+        if (mUpscaleBytesThisFrame != 0U && mUpscaleBytesThisFrame + readyBytes > kUpscaleBytesPerFrame) {
+            return 0U;
+        }
+        Sm3dl::PicaUiUpscaleResult ready;
+        if (!worker.TakeReady(upscaleJobKey, ready)) {
+            return 0U;
+        }
+        Texture* stored = nullptr;
+        if (const DkResHandle handle = UploadUpscaledResult(view, upscaledKey, ready, &stored)) {
+            if (stored != nullptr) {
+                InsertTextureL1(l1Slot, contentHash, key, handle, stored);
+            }
+            return handle;
+        }
+        return 0U;
+    };
     if (wantUpscale) {
         if (const auto found = mTextures.find(upscaledKey); found != mTextures.end()) {
             Texture& upscaled = found->second;
@@ -800,21 +843,24 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (const DkResHandle replaced = tryResolvePendingPack(native)) {
             return replaced;
         }
-        // If UI upscaling was turned on live (or deferred by the per-frame budget)
-        // and no custom HD texture pack replacement is pending for this texture,
-        // build the upscaled version now and keep native as fallback if deferred.
-        if (wantUpscale && !(packActive && native.PackPending) && native.ImageSlot != kFallbackColorImage) {
-            auto decoded = Sm3dl::DecodePicaTextureMips(view.NativeFormat, view.Width, view.Height, view.MaxMipLevel,
-                                                        view.NativeBytes);
-            if (decoded != nullptr && !decoded->Mips.empty()) {
-                Texture* stored = nullptr;
-                if (const DkResHandle handle =
-                        UploadUpscaled(view, upscaledKey, decoded->Mips[0], upscaleFactor, &stored)) {
-                    if (stored != nullptr) {
-                        InsertTextureL1(l1Slot, contentHash, key, handle, stored);
-                    }
-                    return handle;
+        // Poll or enqueue the background 2D UI upscaler at most once per frame
+        // so the render thread never stalls on CPU upscaling or decoding.
+        if (wantUpscale && !native.UpscaleFailed && !(packActive && native.PackPending) &&
+            native.ImageSlot != kFallbackColorImage && native.UpscalePollFrame != mFrame) {
+            native.UpscalePollFrame = mFrame;
+            if (const DkResHandle handle = tryTakeReadyUpscale()) {
+                return handle;
+            }
+            auto& worker = Sm3dl::PicaUiUpscaleWorker::Instance();
+            const auto st = worker.State(upscaleJobKey);
+            if (st == Sm3dl::PicaUiUpscaleState::Missing) {
+                const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
+                if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
+                    (void)worker.QueueEncoded(upscaleJobKey, view.NativeFormat, view.NativeBytes.first(baseBytes),
+                                              &DecodeBaseLevelForUpscale);
                 }
+            } else if (st == Sm3dl::PicaUiUpscaleState::Failed) {
+                native.UpscaleFailed = true;
             }
         }
         uint32_t samplerSlot = kNearestSampler;
@@ -829,7 +875,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
         }
         const DkResHandle handle = dkMakeTextureHandle(native.ImageSlot, samplerSlot);
-        if (!(packActive && native.PackPending) && !wantUpscale) {
+        if (!(packActive && native.PackPending) && (!wantUpscale || native.UpscaleFailed)) {
             InsertTextureL1(l1Slot, contentHash, key, handle, &native);
         }
         return handle;
@@ -960,17 +1006,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool finalPackPending =
         packNeedsResolve || pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
         pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready;
-    // Built-in 2D UI & artwork upscaler: runs only when no user HD texture pack
-    // supplies a ready or pending replacement for this texture.
+    // Built-in 2D UI & artwork upscaler: runs asynchronously off the render
+    // thread when no user HD texture pack supplies a ready or pending
+    // replacement. Frame 0 draws native immediately and swaps in once ready.
     if (wantUpscale && !finalPackPending) {
-        Texture* stored = nullptr;
-        if (const DkResHandle handle =
-                UploadUpscaled(view, upscaledKey, decoded->Mips[0], upscaleFactor, &stored)) {
-            if (stored != nullptr) {
-                InsertTextureL1(l1Slot, contentHash, key, handle, stored);
-            }
+        if (const DkResHandle handle = tryTakeReadyUpscale()) {
             return handle;
         }
+        (void)Sm3dl::PicaUiUpscaleWorker::Instance().QueueRgba8(upscaleJobKey, decoded->Mips[0]);
     }
     // config/gl_etc2 with a legacy-hash pack: after the texture pack had its
     // look (its legacy hash needs the decoded pixels), ETC1 goes as ETC2.
@@ -1197,21 +1240,10 @@ DkResHandle PicaResources::UploadReplacement(const Renderer3ds::PicaTextureView&
     return dkMakeTextureHandle(inserted->second.ImageSlot, samplerSlot);
 }
 
-DkResHandle PicaResources::UploadUpscaled(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
-                                          std::span<const uint8_t> baseRgba8, uint32_t scale, Texture** storedOut) {
-    const uint64_t outW = static_cast<uint64_t>(view.Width) * scale;
-    const uint64_t outH = static_cast<uint64_t>(view.Height) * scale;
-    const uint64_t bytes = outW * outH * 4ULL;
-    if (bytes == 0U || bytes > UINT32_MAX) {
-        return 0U;
-    }
-    if (mUpscaleBytesThisFrame != 0U && mUpscaleBytesThisFrame + bytes > kUpscaleBytesPerFrame) {
-        return 0U;
-    }
-    Sm3dl::PicaUiUpscaleResult upscaled;
-    const bool repeatS = MapPicaWrap(view.NativeWrapS) == PicaWrap::Repeat;
-    const bool repeatT = MapPicaWrap(view.NativeWrapT) == PicaWrap::Repeat;
-    if (!Sm3dl::UpscalePicaUiRgba8(baseRgba8, view.Width, view.Height, scale, repeatS, repeatT, upscaled)) {
+DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
+                                                const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut) {
+    const uint64_t bytes = static_cast<uint64_t>(upscaled.Width) * upscaled.Height * 4ULL;
+    if (bytes == 0U || bytes > UINT32_MAX || upscaled.Rgba8.size() < bytes) {
         return 0U;
     }
     const StreamSpan staging = mDevice->Stream(static_cast<uint32_t>(bytes), kStagingAlignment);

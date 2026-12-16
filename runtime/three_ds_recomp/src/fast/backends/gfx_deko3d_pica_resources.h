@@ -17,6 +17,7 @@
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/sm3dl/pica_geometry_registry.h"
+#include "fast/sm3dl/pica_ui_upscale.h"
 #include "gfx_deko3d_device.h"
 #include "sm3dl/renderer/azahar_texture_pack.h"
 
@@ -310,6 +311,8 @@ class PicaResources {
         uint64_t PackHash = 0;          // texture pack identity while its image is still being decoded
         bool PackPending = false;
         bool PackNeedsResolve = false;  // texture arrived before pack index finished scanning
+        uint64_t UpscalePollFrame = ~0ULL; // rate-limit async UI upscale polls to once per frame
+        bool UpscaleFailed = false;
         PicaSamplerKey LastSamplerKey{};
         uint32_t LastSamplerSlot = 0;
         bool LastSamplerValid = false;
@@ -474,8 +477,8 @@ class PicaResources {
                            const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut = nullptr);
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                   const ::Sm3dl::Renderer::AzaharTextureReplacement& replacement, bool is2dUi);
-    DkResHandle UploadUpscaled(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
-                               std::span<const uint8_t> baseRgba8, uint32_t scale, Texture** storedOut = nullptr);
+    DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
+                                     const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
     void Evict();
     [[nodiscard]] bool TexturePackActive() const noexcept {
         return mTexturePack && (mTexturePackConfigured != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kHdTextures));

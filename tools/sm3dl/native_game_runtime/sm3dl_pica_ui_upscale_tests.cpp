@@ -2,7 +2,9 @@
 #include "fast/sm3dl/pica_ui_upscale.h"
 
 #include <cmath>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <vector>
 
@@ -156,6 +158,57 @@ int main() {
     Check(ParsePicaUiUpscaleSetting("1\n", false) == true, "parse 1");
     Check(ParsePicaUiUpscaleSetting("0\n", true) == false, "parse 0");
     Check(ParsePicaUiUpscaleSetting("  \n", true) == true, "parse blank fallback");
+
+    // 7. Async background worker: RGBA8 queue, deduplication, ready/take, encoded decode, and failed state.
+    {
+        PicaUiUpscaleWorker worker;
+        const auto src = MakeRgba(16U, 16U, 40U, 120U, 220U, 255U);
+        const PicaUiUpscaleKey k1{0x1122334455667788ULL, 16U, 16U, 2U, 0U};
+        Check(worker.State(k1) == PicaUiUpscaleState::Missing, "worker starts missing");
+        Check(worker.QueueRgba8(k1, src), "worker accepts new RGBA8 job");
+        Check(!worker.QueueRgba8(k1, src), "worker deduplicates pending/ready job");
+        const auto waitReady = [&](const PicaUiUpscaleKey& key) {
+            for (int i = 0; i < 400; ++i) {
+                const auto st = worker.State(key);
+                if (st == PicaUiUpscaleState::Ready || st == PicaUiUpscaleState::Failed) {
+                    return st;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return worker.State(key);
+        };
+        Check(waitReady(k1) == PicaUiUpscaleState::Ready, "worker completes RGBA8 job asynchronously");
+        Check(worker.PeekReadyBytes(k1) == 32U * 32U * 4U, "PeekReadyBytes reports exact upscaled byte count");
+        PicaUiUpscaleResult res;
+        Check(worker.TakeReady(k1, res) && res.Width == 32U && res.Height == 32U && res.Scale == 2U,
+              "TakeReady returns upscaled image");
+        Check(worker.State(k1) == PicaUiUpscaleState::Missing, "taken entry is removed from ready cache");
+
+        // Encoded path with custom decoder callback.
+        const PicaUiUpscaleKey k2{0x9988776655443322ULL, 16U, 16U, 2U, 3U};
+        const std::vector<uint8_t> encodedStub{1U, 2U, 3U, 4U};
+        const auto okDecoder = +[](uint8_t fmt, uint32_t w, uint32_t h, std::span<const uint8_t> bytes,
+                                   std::vector<uint8_t>& outRgba8) -> bool {
+            if (fmt != 12U || bytes.size() != 4U) return false;
+            outRgba8 = MakeRgba(w, h, 200U, 100U, 50U, 255U);
+            return true;
+        };
+        Check(worker.QueueEncoded(k2, 12U, encodedStub, okDecoder), "worker accepts encoded job");
+        Check(waitReady(k2) == PicaUiUpscaleState::Ready, "worker decodes and upscales encoded job");
+        PicaUiUpscaleResult res2;
+        Check(worker.TakeReady(k2, res2) && res2.Width == 32U && res2.Height == 32U,
+              "TakeReady returns decoded+upscaled image");
+
+        // Failed decode is remembered as Failed so render thread does not retry every frame.
+        const PicaUiUpscaleKey kFail{0xDEADBEEFULL, 16U, 16U, 2U, 0U};
+        const auto failDecoder = +[](uint8_t, uint32_t, uint32_t, std::span<const uint8_t>,
+                                     std::vector<uint8_t>&) -> bool { return false; };
+        Check(worker.QueueEncoded(kFail, 12U, encodedStub, failDecoder), "worker accepts failing encoded job");
+        Check(waitReady(kFail) == PicaUiUpscaleState::Failed, "failed decode transitions to Failed");
+        Check(!worker.QueueEncoded(kFail, 12U, encodedStub, failDecoder), "failed key is not re-queued");
+        worker.Clear();
+        Check(worker.State(kFail) == PicaUiUpscaleState::Missing, "Clear resets failed keys");
+    }
 
     if (gFailures != 0) {
         std::fprintf(stderr, "sm3dl_pica_ui_upscale_tests: %d failure(s)\n", gFailures);

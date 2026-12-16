@@ -29,6 +29,9 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
 
 namespace Sm3dl::Renderer {
 namespace {
@@ -1105,6 +1108,10 @@ class AzaharTexturePackRuntime::Impl {
         mIdle.notify_all();
     }
     void WorkerMain() {
+#if defined(__SWITCH__)
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, 0x7);
+#endif
         for (;;) {
             LoadJob load;
             DumpJob dump;
