@@ -583,7 +583,9 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     if (!before.Known || !after.Known || before.Read != after.Read ||
         previous.VertexShader.StateKey != current.VertexShader.StateKey ||
         previous.VertexCount != current.VertexCount || previous.BaseVertex != current.BaseVertex ||
-        previous.VertexBindings.size() != current.VertexBindings.size()) {
+        previous.VertexBindings.size() != current.VertexBindings.size() ||
+        previous.State.Viewport.WidePlacement != current.State.Viewport.WidePlacement ||
+        std::fabs(previous.State.Viewport.WideCanvasShift - current.State.Viewport.WideCanvasShift) > 1.0e-3F) {
         return false;
     }
     const auto sameBytes = [](std::span<const uint8_t> a, std::span<const uint8_t> b) {
@@ -596,6 +598,8 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     }
     const auto& from = previous.VertexShader.Uniforms.Floats;
     const auto& to = current.VertexShader.Uniforms.Floats;
+    constexpr float kMaxFlatStep = 48.0F;
+    float transJumpSq = 0.0F;
     for (size_t row = 0; row < 96U && row < to.size(); ++row) {
         const uint64_t bit = uint64_t{1} << (row % 64U);
         const size_t word = row / 64U;
@@ -605,7 +609,37 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             rows = {};
             return false;
         }
-        if ((before.PositionOnly[word] & after.PositionOnly[word] & bit) != 0U) rows[word] |= bit;
+        if ((before.PositionOnly[word] & after.PositionOnly[word] & bit) != 0U) {
+            // Guard against large single-step jumps on 2D position rows when
+            // identical layout/font quads (such as timer and coin counter
+            // digits) shift ordinals and cross-pair across separate HUD pieces.
+            float basisSqFrom = 0.0F;
+            float basisSqTo = 0.0F;
+            for (size_t c = 0U; c < 4U; ++c) {
+                if (!std::isfinite(from[row][c]) || !std::isfinite(to[row][c])) {
+                    rows = {};
+                    return false;
+                }
+                if (c < 3U) {
+                    basisSqFrom += from[row][c] * from[row][c];
+                    basisSqTo += to[row][c] * to[row][c];
+                }
+            }
+            const float basis = std::sqrt(std::max(basisSqFrom, basisSqTo));
+            const bool clipScaled = basis > 1.0e-5F && basis < 0.05F;
+            const float dTrans = std::fabs(to[row][3] - from[row][3]);
+            const float stepUnits = clipScaled ? (dTrans / basis) : dTrans;
+            if (stepUnits > kMaxFlatStep) {
+                rows = {};
+                return false;
+            }
+            transJumpSq += stepUnits * stepUnits;
+            rows[word] |= bit;
+        }
+    }
+    if (transJumpSq > kMaxFlatStep * kMaxFlatStep) {
+        rows = {};
+        return false;
     }
     return rows[0] != 0U || rows[1] != 0U;
 }

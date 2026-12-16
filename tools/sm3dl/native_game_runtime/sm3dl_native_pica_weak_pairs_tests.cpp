@@ -3037,6 +3037,54 @@ int main() {
               "texture-swap test: 2D flat draw swapping texture stays unblended");
     }
 
+    // 2D flat HUD position interpolation (FlatPositionRows) must blend smooth
+    // UI slides at 60 FPS, but refuse blending when a cross-paired digit jumps
+    // across HUD elements (>48 layout units in one step) or across opposite
+    // widescreen edge anchors.
+    {
+        auto makeFlatHudDraw = [&](uint64_t sub, uint64_t key, float tx, float ty, float wideShift) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 500U;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.WideCanvasShift = wideShift;
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {1.0F, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, 1.0F, 0.0F, ty};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 810U;
+        f1.Sequence = 811U;
+        // 0: smooth 16-pixel slide -> interpolates cleanly to midpoint (18, 14).
+        f0.Draws.push_back(makeFlatHudDraw(1U, 9100U, 10.0F, 10.0F, 0.0F));
+        f1.Draws.push_back(makeFlatHudDraw(11U, 9100U, 26.0F, 18.0F, 0.0F));
+        // 1: cross-paired tally digits jumping 70px horizontally + 36px vertically -> must snap to current.
+        f0.Draws.push_back(makeFlatHudDraw(2U, 9101U, 10.0F, 10.0F, 0.0F));
+        f1.Draws.push_back(makeFlatHudDraw(12U, 9101U, 80.0F, 46.0F, 0.0F));
+        // 2: cross-paired HUD digits with opposite widescreen anchors (+1 vs -1) -> must snap to current.
+        f0.Draws.push_back(makeFlatHudDraw(3U, 9102U, 10.0F, 10.0F, 1.0F));
+        f1.Draws.push_back(makeFlatHudDraw(13U, 9102U, 22.0F, 10.0F, -1.0F));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 3U;
+        const auto rowW = [](const Sm3dlPicaVisualFrameViewSample& s, size_t idx, size_t r) {
+            return s.Draws[idx].VertexUniforms.has_value()
+                       ? s.Draws[idx].VertexUniforms->Floats[r][3]
+                       : s.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[r][3];
+        };
+        Check(ok && Near(rowW(sample, 0, 4U), 18.0F) && Near(rowW(sample, 0, 5U), 14.0F),
+              "flat jump guard: smooth 2D HUD slide interpolates at midpoint");
+        Check(ok && Near(rowW(sample, 1, 4U), 80.0F) && Near(rowW(sample, 1, 5U), 46.0F),
+              "flat jump guard: large cross-widget jump snaps to current instead of flying mid-screen");
+        Check(ok && Near(rowW(sample, 2, 4U), 22.0F) && Near(rowW(sample, 2, 5U), 10.0F),
+              "flat jump guard: opposite widescreen edge anchors refuse position blend");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }
