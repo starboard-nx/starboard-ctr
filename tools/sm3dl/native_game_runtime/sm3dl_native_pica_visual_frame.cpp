@@ -1999,7 +1999,7 @@ bool ModelPlacePairingEnabled() {
     }();
     return enabled;
 }
-constexpr size_t kPlacePairingMaxGroup = 64U;
+constexpr size_t kPlacePairingMaxGroup = 128U;
 
 // config/interp_place_final (desktop SM3DL_INTERP_PLACE_FINAL; on unless it
 // starts with 0, since the course sweeps sw84on/sw84off): after every other tier, each draw
@@ -2717,6 +2717,21 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
                           m[row][2] * (m[row + 1][0] * m[row + 2][1] - m[row + 1][1] * m[row + 2][0]);
         return std::abs(det) > 1.0e-6F;
     };
+    const DrawUniformReads leadReads = UniformReadsByDraw(lead);
+    const bool haveReads =
+        (leadReads.Direct[0] | leadReads.Direct[1] | leadReads.Indexed[0] | leadReads.Indexed[1]) != 0ULL;
+    const auto rowRead = [&](size_t row) noexcept {
+        if (!haveReads) return true;
+        const uint64_t bit = uint64_t{1} << (row & 63U);
+        if ((leadReads.Direct[row >> 6U] & bit) != 0ULL) return true;
+        for (size_t base = 0; base <= row; ++base) {
+            if ((leadReads.Indexed[base >> 6U] & (uint64_t{1} << (base & 63U))) != 0ULL) return true;
+        }
+        return false;
+    };
+    const auto matrixRead = [&](size_t start) noexcept {
+        return rowRead(start) && rowRead(start + 1U) && rowRead(start + 2U);
+    };
     // A run of one to three differing rows inside three rows whose 3x3 part
     // can be inverted (blocks in a line differ in one row only).
     constexpr size_t kPlaceRows = 0x56U;
@@ -2733,12 +2748,12 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
                 if (start + 3U > kPlaceRows) continue;
                 bool other = false;
                 for (size_t k = start; k < start + 3U; ++k) other = other || (rowDiffers(k) && (k < row || k >= end));
-                if (!other && invertible(start)) {
+                if (!other && matrixRead(start) && invertible(start)) {
                     firstRow = start;
                     break;
                 }
             }
-        } else if (LongRunPlaceEnabled() && invertible(row)) {
+        } else if (LongRunPlaceEnabled() && matrixRead(row) && invertible(row)) {
             // Several matrices in a row (a model with a world matrix and a
             // matrix palette behind it: the moles of World 5-4, c25 on): the
             // first one gives the place. Two such moles changed their draw
@@ -2827,8 +2842,10 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
         closest[c] = *std::min_element(cost.begin() + static_cast<std::ptrdiff_t>(c * previousCount),
                                        cost.begin() + static_cast<std::ptrdiff_t>((c + 1U) * previousCount));
     }
-    std::nth_element(closest.begin(), closest.begin() + static_cast<std::ptrdiff_t>(currentCount / 2U), closest.end());
-    const float threshold = std::clamp(4.0F * closest[currentCount / 2U], kPlaceMinThreshold, kPlaceMaxThreshold);
+    const size_t pairable = std::min(currentCount, previousCount);
+    const size_t medianIdx = pairable / 2U;
+    std::nth_element(closest.begin(), closest.begin() + static_cast<std::ptrdiff_t>(medianIdx), closest.end());
+    const float threshold = std::clamp(4.0F * closest[medianIdx], kPlaceMinThreshold, kPlaceMaxThreshold);
     if (currentCount == previousCount) {
         bool orderFits = true;
         for (size_t n = 0; n < currentCount && orderFits; ++n) orderFits = cost[n * previousCount + n] <= threshold;

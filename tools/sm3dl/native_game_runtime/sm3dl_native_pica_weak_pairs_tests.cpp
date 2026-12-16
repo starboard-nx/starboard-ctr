@@ -447,6 +447,65 @@ int main() {
             Check(sampledSwapCoins && Near(swapCoinX(4), 200.0F),
                   "a newly spawned coin 100 units from a collected coin is not cross-paired");
 
+            // Large group (>64 coins, e.g. bonus cloud rooms) and growing groups
+            // (new coins entering frustum while another is collected 125 units away):
+            // threshold must stay grounded on pairable draws, and equal-count ordinal
+            // shifts must never cross-pair stationary coins with neighbours.
+            Sm3dlPicaVisualFrame growBefore;
+            Sm3dlPicaVisualFrame growAfter;
+            growBefore.Sequence = 1U;
+            growAfter.Sequence = 2U;
+            // 3 surviving coins at x=100, 225, 350 + 1 collected coin at x=475 ->
+            // next frame has the 3 surviving coins + 3 new coins at x=600, 900, 1025.
+            // Without pairable median clamping, the 3 new coins push threshold to 200
+            // and wrongly cross-pair x=600 with the collected coin at x=475 (125 units).
+            for (const float x : {100.0F, 225.0F, 350.0F, 475.0F}) {
+                growBefore.Draws.push_back(coinAt(growBefore.Draws.size() + 1U, x, 0.0F, 0.0F));
+            }
+            for (const float x : {100.0F, 225.0F, 350.0F, 600.0F, 900.0F, 1025.0F}) {
+                growAfter.Draws.push_back(coinAt(growAfter.Draws.size() + 101U, x, 0.0F, 0.05F));
+            }
+            Sm3dlPicaVisualTransitionStats growStats;
+            Sm3dlPicaVisualFrameViewSample growSample;
+            const bool sampledGrow =
+                AnalyzeAndSampleSm3dlPicaVisualFrameView(growBefore, growAfter, 0.5F, growStats, growSample) &&
+                growSample.Draws.size() == 6U;
+            const auto growX = [&](size_t index) {
+                const auto& view = growSample.Draws[index];
+                const auto& floats =
+                    view.VertexUniforms ? view.VertexUniforms->Floats : view.BasePlan->VertexShader.Uniforms.Floats;
+                return floats[3][3];
+            };
+            Check(sampledGrow && Near(growX(0), 100.0F) && Near(growX(1), 225.0F) && Near(growX(2), 350.0F) &&
+                      Near(growX(3), 600.0F),
+                  "a newly visible coin 125 units from a collected coin does not cross-pair when a coin group grows");
+
+            // Large 70-coin group shrinking by 1 must still pair by place without shifting.
+            Sm3dlPicaVisualFrame manyBefore;
+            Sm3dlPicaVisualFrame manyAfter;
+            manyBefore.Sequence = 1U;
+            manyAfter.Sequence = 2U;
+            for (int i = 0; i < 70; ++i) {
+                manyBefore.Draws.push_back(coinAt(static_cast<uint64_t>(i + 1), 125.0F * static_cast<float>(i), 0.0F, 0.0F));
+                if (i > 0) {
+                    manyAfter.Draws.push_back(coinAt(static_cast<uint64_t>(i + 101), 125.0F * static_cast<float>(i), 0.0F, 0.05F));
+                }
+            }
+            Sm3dlPicaVisualTransitionStats manyStats;
+            Sm3dlPicaVisualFrameViewSample manySample;
+            const bool sampledMany =
+                AnalyzeAndSampleSm3dlPicaVisualFrameView(manyBefore, manyAfter, 0.5F, manyStats, manySample) &&
+                manySample.Draws.size() == 69U;
+            const auto manyX = [&](size_t index) {
+                const auto& view = manySample.Draws[index];
+                const auto& floats =
+                    view.VertexUniforms ? view.VertexUniforms->Floats : view.BasePlan->VertexShader.Uniforms.Floats;
+                return floats[3][3];
+            };
+            Check(sampledMany && manyStats.StrictOrdinalMatchedDraws == 69U &&
+                      Near(manyX(0), 125.0F) && Near(manyX(68), 125.0F * 69.0F),
+                  "collecting a coin from a 70-coin group keeps every remaining coin stationary");
+
             // Adjacent shadow volumes 84 units apart (title-screen spacing) must NOT cross-pair.
             Sm3dlPicaVisualFrame stencilSwapBefore;
             Sm3dlPicaVisualFrame stencilSwapAfter;
