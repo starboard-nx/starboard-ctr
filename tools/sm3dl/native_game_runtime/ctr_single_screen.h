@@ -144,6 +144,21 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     // draws keep their size, anchored by PlaceCtrWidescreenElement.
     void SetWidescreenFactor(float factor) noexcept { mWideFactor = factor > 1.0F ? factor : 1.0F; }
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWideFactor; }
+    // Optional in-course 3D camera zoom scale (1.0 = normal, <1.0 = wider FOV,
+    // >1.0 = closer) and vertical frustum pitch shift (0.0 = neutral).
+    // Safe to update from the host frame thread.
+    void SetCourseCameraZoom(float zoom) noexcept {
+        mCourseCameraZoom.store(std::clamp(zoom, 0.5F, 1.5F), std::memory_order_relaxed);
+    }
+    [[nodiscard]] float CourseCameraZoom() const noexcept {
+        return mCourseCameraZoom.load(std::memory_order_relaxed);
+    }
+    void SetCourseCameraPitch(float pitch) noexcept {
+        mCourseCameraPitch.store(std::clamp(pitch, -0.35F, 0.35F), std::memory_order_relaxed);
+    }
+    [[nodiscard]] float CourseCameraPitch() const noexcept {
+        return mCourseCameraPitch.load(std::memory_order_relaxed);
+    }
     // Uses this scene's layout whatever the lower screen shows (layout
     // experiments; the world map has no signature of its own yet).
     void SetForcedScene(std::optional<CtrSingleScreenScene> scene) noexcept { mForcedScene = scene; }
@@ -264,6 +279,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     // the scene moves 2D pieces of the upper screen (the PAUSE title).
     [[nodiscard]] bool PlacesUpperDraws(const std::array<uint32_t, 0x300>& registers) const noexcept {
         return mWideFactor > 1.0F || mMeasureEveryUpperLayoutDraw || FlatRowsActive() || TitleParallaxActive() ||
+               mCourseCameraZoom.load(std::memory_order_relaxed) != 1.0F ||
+               mCourseCameraPitch.load(std::memory_order_relaxed) != 0.0F ||
                UpperRuleMayApply(registers);
     }
     // The scene has a rule that can apply to a draw with this first texture.
@@ -471,6 +488,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mDropRightEye = true;
     bool mDebug = false;
     float mWideFactor = 1.0F;
+    std::atomic<float> mCourseCameraZoom{1.0F};
+    std::atomic<float> mCourseCameraPitch{0.0F};
     // The uniform rows of the matrix that produces the clip position, per
     // vertex program seen (FindProjectionRows), keyed by a fingerprint of
     // the program.

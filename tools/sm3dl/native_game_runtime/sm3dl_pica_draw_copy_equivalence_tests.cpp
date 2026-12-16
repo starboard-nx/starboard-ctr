@@ -3478,6 +3478,25 @@ void TestSmallResourceVectorAndOverrideMaskEquivalence() {
                     post.Draws[0].State.Viewport.WidePlacement == 0U &&
                     !post.Draws[0].State.FlatRows.Known,
                 "RestoreState failed to clear pending overrides");
+
+        // TransformNextDrawProjectionRows: row0' = row0*s0 + pitch*row3, row1' = row1*s1,
+        // row2 & row3 unchanged, and cleared cleanly before the following draw.
+        queue.TransformNextDrawProjectionRows(0U, 0.8F, -0.2F, 0.75F);
+        Require(submitCmd(drawOne), "submit projection-transformed draw");
+        Require(submitCmd(drawOne), "submit clean draw after projection transform");
+        auto projBatch = queue.TakePendingBatch();
+        Require(projBatch.Draws.size() == 2U, "expected 2 projection-test draws");
+        const auto& fu0 = projBatch.Draws[0].Packet.VertexShader.FloatUniforms;
+        const auto& fu1 = projBatch.Draws[1].Packet.VertexShader.FloatUniforms;
+        // Original rows 0..3 are all 1.0F in this test fixture:
+        // row0' = 1.0*0.8 + (-0.2)*1.0 = 0.6F; row1' = 1.0*0.75 = 0.75F; row2/row3 = 1.0F.
+        Require(std::abs(fu0[0][0] - 0.6F) < 1.0e-5F &&
+                    std::abs(fu0[0][3] - 0.6F) < 1.0e-5F &&
+                    std::abs(fu0[1][0] - 0.75F) < 1.0e-5F &&
+                    fu0[2][0] == 1.0F && fu0[3][0] == 1.0F,
+                "TransformNextDrawProjectionRows produced wrong uniform rows");
+        Require(fu1[0][0] == 1.0F && fu1[1][0] == 1.0F,
+                "TransformNextDrawProjectionRows leaked to subsequent draw");
     }
 }
 

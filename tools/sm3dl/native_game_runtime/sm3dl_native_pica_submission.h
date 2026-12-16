@@ -627,6 +627,21 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         mNextDrawUniformRowScale = scale;
         mNextDrawOverrideMask |= kOverrideUniformRow;
     }
+    // Transforms a 4-row perspective projection block (firstRow..firstRow+3)
+    // in the next submitted draw's vertex float uniforms:
+    //   row[firstRow + 0] = row[firstRow + 0] * scaleRow0 + pitchAddRow0FromRow3 * row[firstRow + 3]
+    //   row[firstRow + 1] = row[firstRow + 1] * scaleRow1
+    // Used for optional course camera zoom and vertical frustum tilt while
+    // leaving the single-row fast path untouched at default settings.
+    void TransformNextDrawProjectionRows(uint8_t firstRow, float scaleRow0,
+                                         float pitchAddRow0FromRow3,
+                                         float scaleRow1) noexcept {
+        mNextDrawProjFirstRow = firstRow;
+        mNextDrawProjScaleRow0 = scaleRow0;
+        mNextDrawProjPitchRow0 = pitchAddRow0FromRow3;
+        mNextDrawProjScaleRow1 = scaleRow1;
+        mNextDrawOverrideMask |= kOverrideProjectionRows;
+    }
     // The next submitted draw has these values added to its vertex shader's
     // float uniform rows firstRow to firstRow + 6, before the scale above
     // (the title demo's parallax sway: the camera rows c86-c92).
@@ -947,17 +962,19 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
                                  CertStampBatch &certStamps,
                                  std::string *error);
 
-    static constexpr uint8_t kOverrideViewport = 1U << 0U;
-    static constexpr uint8_t kOverrideSourceClip = 1U << 1U;
-    static constexpr uint8_t kOverrideTargetClip = 1U << 2U;
-    static constexpr uint8_t kOverrideFlatRows = 1U << 3U;
-    static constexpr uint8_t kOverrideWidescreen = 1U << 4U;
-    static constexpr uint8_t kOverrideUniformRow = 1U << 5U;
-    static constexpr uint8_t kOverrideRowAdd = 1U << 6U;
-    static constexpr uint8_t kOverrideScaledComponents = 1U << 7U;
-    static constexpr uint8_t kOverrideUniformMask =
-        kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents;
-    static constexpr uint8_t kOverrideStateMask =
+    static constexpr uint16_t kOverrideViewport = 1U << 0U;
+    static constexpr uint16_t kOverrideSourceClip = 1U << 1U;
+    static constexpr uint16_t kOverrideTargetClip = 1U << 2U;
+    static constexpr uint16_t kOverrideFlatRows = 1U << 3U;
+    static constexpr uint16_t kOverrideWidescreen = 1U << 4U;
+    static constexpr uint16_t kOverrideUniformRow = 1U << 5U;
+    static constexpr uint16_t kOverrideRowAdd = 1U << 6U;
+    static constexpr uint16_t kOverrideScaledComponents = 1U << 7U;
+    static constexpr uint16_t kOverrideProjectionRows = 1U << 8U;
+    static constexpr uint16_t kOverrideUniformMask =
+        kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents |
+        kOverrideProjectionRows;
+    static constexpr uint16_t kOverrideStateMask =
         kOverrideViewport | kOverrideTargetClip | kOverrideFlatRows |
         kOverrideWidescreen;
 
@@ -996,7 +1013,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool mDeferGpuBackedDisplayTransfers = false;
     bool mSubRectDisplayTransfers = false;
     bool mGpuRawTextureCopies = true;
-    uint8_t mNextDrawOverrideMask = 0U;
+    uint16_t mNextDrawOverrideMask = 0U;
     Sm3dlPicaViewportState mNextDrawViewport{};
     Sm3dlPicaScissorState mNextDrawSourceClip{};
     Sm3dlPicaScissorState mNextDrawTargetClip{};
@@ -1005,8 +1022,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     float mNextDrawWideCanvasShift = 0.0F;
     uint8_t mNextDrawUniformRow = 0xFFU;
     uint8_t mNextDrawRowAddFirst = 0xFFU;
+    uint8_t mNextDrawProjFirstRow = 0xFFU;
     std::array<std::array<float, 4>, 7> mNextDrawRowAdd{};
     float mNextDrawUniformRowScale = 1.0F;
+    float mNextDrawProjScaleRow0 = 1.0F;
+    float mNextDrawProjPitchRow0 = 0.0F;
+    float mNextDrawProjScaleRow1 = 1.0F;
     std::array<std::array<uint64_t, 2>, 4> mNextDrawScaledComponents{};
     float mNextDrawComponentScale = 1.0F;
     const Sm3dlPicaDecodedDrawState* mNextDrawDecodedState = nullptr;

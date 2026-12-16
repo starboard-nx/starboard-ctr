@@ -1739,8 +1739,8 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         mRuntimeProfilingEnabled ? RuntimeProfileClock::now()
                                  : RuntimeProfileClock::time_point{};
     // One-shot per-draw overrides cover this draw only, also when it is rejected.
-    const uint8_t overrideMask =
-        std::exchange(mNextDrawOverrideMask, uint8_t{0U});
+    const uint16_t overrideMask =
+        std::exchange(mNextDrawOverrideMask, uint16_t{0U});
     if ((overrideMask & kOverrideUniformMask) != 0U) {
         if ((overrideMask & kOverrideRowAdd) != 0U &&
             static_cast<size_t>(mNextDrawRowAddFirst) + mNextDrawRowAdd.size() <=
@@ -1793,6 +1793,32 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
                     mLastScaledUniformPage = {
                         slabId, page, srcSlot, floats.PageSlot(page),
                         mNextDrawUniformRow, mNextDrawUniformRowScale};
+                }
+            }
+        }
+        if ((overrideMask & kOverrideProjectionRows) != 0U &&
+            static_cast<size_t>(mNextDrawProjFirstRow) + 3U <
+                submission.Packet.VertexShader.FloatUniforms.size()) {
+            auto& floats = submission.Packet.VertexShader.FloatUniforms;
+            const size_t row0Idx = mNextDrawProjFirstRow;
+            const size_t row1Idx = row0Idx + 1U;
+            const size_t row3Idx = row0Idx + 3U;
+            const std::array<float, 4> row3 = floats[row3Idx];
+            {
+                const size_t page0 = row0Idx >> Sm3dlPicaFloatUniformTable::PageShift;
+                auto& pageRows0 = floats.MutablePage(page0);
+                auto& r0 = pageRows0[row0Idx & Sm3dlPicaFloatUniformTable::PageMask];
+                for (size_t c = 0U; c < 4U; ++c) {
+                    r0[c] = r0[c] * mNextDrawProjScaleRow0 +
+                            mNextDrawProjPitchRow0 * row3[c];
+                }
+            }
+            {
+                const size_t page1 = row1Idx >> Sm3dlPicaFloatUniformTable::PageShift;
+                auto& pageRows1 = floats.MutablePage(page1);
+                auto& r1 = pageRows1[row1Idx & Sm3dlPicaFloatUniformTable::PageMask];
+                for (size_t c = 0U; c < 4U; ++c) {
+                    r1[c] *= mNextDrawProjScaleRow1;
                 }
             }
         }

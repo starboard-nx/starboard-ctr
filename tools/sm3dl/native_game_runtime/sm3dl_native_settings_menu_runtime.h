@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ctr_single_screen_layout.h"
+#include "ctr_sm3dl_cheats.h"
 
 #include <span>
 
@@ -67,7 +68,19 @@ void NoteButtonHintButtons(uint32_t heldKinds);
 [[nodiscard]] bool ButtonHintsOn();
 // Live motion-sensor switch (row "Motion controls", config/motion_controls, on by default).
 [[nodiscard]] bool MotionControlsOn();
-// 0 = centered overlay (default), 1 = compact corner PiP (non-SingleScreen titles).
+// Live course camera zoom factor (1.0 = normal, <1.0 = wider, >1.0 = closer).
+[[nodiscard]] float CameraZoomFactor();
+// Live right-stick vertical camera tilt toggle (on by default; strictly neutral when stick untouched).
+[[nodiscard]] bool CameraPitchOn();
+[[nodiscard]] bool InvertCameraX();
+[[nodiscard]] bool InvertCameraY();
+// Live gyroscope sensitivity multiplier (low = 0.65, normal = 1.0, high = 1.45) and axis inversion.
+[[nodiscard]] float GyroSensitivityScale();
+[[nodiscard]] bool InvertGyroX();
+[[nodiscard]] bool InvertGyroY();
+// Optional Super Mario 3D Land cheats (all off by default).
+[[nodiscard]] CtrSm3dlCheatConfig Sm3dlCheats();
+// 0 = centred overlay (default), 1 = compact corner PiP (non-SingleScreen titles).
 [[nodiscard]] int BottomScreenStyle();
 [[nodiscard]] bool ButtonHintsAnimating();
 // True while a transient corner notification (such as a launch update toast)

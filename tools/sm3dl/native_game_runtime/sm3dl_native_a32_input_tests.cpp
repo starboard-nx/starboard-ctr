@@ -176,6 +176,35 @@ void TestSingleScreenInput() {
         Require(apply(-154, false) == 0U, "right stick pressed the D-pad outside a level");
         Require(state.Held == 0, "right stick state kept outside a level");
         Require(apply(-40, true) == 0U, "right stick resumed a hold after leaving a level");
+
+        // Inverted X flips right-stick horizontal camera direction.
+        {
+            NativeA32InputFrame invFrame;
+            invFrame.CStick.X = 120;
+            RightStickDpadState invState;
+            MirrorRightStickToDpad(invFrame, invState, true, true);
+            Require((invFrame.Hid.Buttons & left) != 0U && (invFrame.Hid.Buttons & right) == 0U,
+                    "inverted right-stick X must map positive stick to D-pad left");
+        }
+
+        // Right-stick vertical course camera pitch/tilt: deadzone, sign, invert, return to neutral.
+        {
+            Require(UpdateCourseCameraPitch(0.0F, 0, true, false, 1.0F / 60.0F) == 0.0F,
+                    "untouched right-stick Y must stay strictly 0.0");
+            Require(UpdateCourseCameraPitch(0.0F, 20, true, false, 1.0F / 60.0F) == 0.0F,
+                    "right-stick Y inside deadzone must stay 0.0");
+            const float upPitch = UpdateCourseCameraPitch(0.0F, 154, true, false, 1.0F / 60.0F);
+            Require(upPitch < 0.0F, "pushing right stick up must produce negative ndc.x tilt (look up)");
+            const float invUpPitch = UpdateCourseCameraPitch(0.0F, 154, true, true, 1.0F / 60.0F);
+            Require(invUpPitch > 0.0F, "invertY must flip right-stick vertical tilt sign");
+            Require(UpdateCourseCameraPitch(upPitch, 154, false, false, 1.0F / 60.0F) == 0.0F,
+                    "leaving a course must immediately reset pitch to 0.0");
+            float settled = upPitch;
+            for (int step = 0; step < 60; ++step) {
+                settled = UpdateCourseCameraPitch(settled, 0, true, false, 1.0F / 60.0F);
+            }
+            Require(settled == 0.0F, "releasing right stick must smoothly settle pitch back to 0.0");
+        }
     }
     {
         // Controller tap latch: presses of the selected controller only,

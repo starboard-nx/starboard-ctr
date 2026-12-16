@@ -842,10 +842,16 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
     return;
   }
   const bool wasPatched = widescreenFrustum.GetStats().Patched;
-  const float wideFactor =
+  const float baseWideFactor =
       (WidescreenFrustumConfigured() && singleScreenComposerStorage.has_value())
           ? singleScreenComposerStorage->WidescreenFactor()
           : 1.0F;
+  const float cameraZoom =
+      Sm3dlNativeGame::SettingsMenuRuntime::CameraZoomFactor();
+  // Zooming out widens the visible horizontal FOV; scale the culling frustum
+  // to match so actors and shadows never pop out near the expanded edges.
+  const float wideFactor =
+      cameraZoom < 1.0F ? baseWideFactor / cameraZoom : baseWideFactor;
   widescreenFrustum.Update(memory, wideFactor);
   const auto &stats = widescreenFrustum.GetStats();
   if (stats.Patched && !wasPatched) {
@@ -853,6 +859,19 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
                  "SM3DL_WIDESCREEN_FRUSTUM active=1 factor=%.4f execute=0x%08X vtable=0x%08X\n",
                  static_cast<double>(stats.WideFactor), stats.ExecutePc, stats.VtableSlot);
   }
+}
+
+void NativeA32WindowSession::UpdateSm3dlCheats(
+    Sm3dlNativeGame::NativeA32Memory &memory) {
+  if (!StarboardCtr::GetTitleHooks().EnableSm3dlCheats) {
+    return;
+  }
+  const auto cfg = Sm3dlNativeGame::SettingsMenuRuntime::Sm3dlCheats();
+  if (!cfg.AnyEnabled()) {
+    sm3dlCheats.ResetTimerLatch();
+    return;
+  }
+  sm3dlCheats.Update(memory, cfg);
 }
 
 void NativeA32WindowSession::UpdateRightEyeSkip(Sm3dlNativeGame::NativeA32Memory &memory, uint64_t frame) {
@@ -1513,6 +1532,10 @@ bool NativeA32WindowSession::RunFrame() {
   picaCompositionDomain =
       Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Unknown;
   Sm3dlNativeGame::NativeAimProfileTransform aimProfileTransform;
+  aimProfileTransform.RightStickInvertX =
+      Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraX();
+  aimProfileTransform.RightStickInvertY =
+      Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraY();
   const bool hostGuiVisible =
       gui->GetMenuOrMenubarVisible() || gui->GetAnyGuiWindowVisible();
   // A click/touch on a generic title's lower-screen overlay or PiP is its touch.
@@ -1930,6 +1953,7 @@ bool NativeA32WindowSession::RunFrame() {
     if (advanceGuest) {
       UpdateRightEyeSkip(process.Memory(), frameCount);
       UpdateWidescreenFrustum(process.Memory());
+      UpdateSm3dlCheats(process.Memory());
     }
 #if !defined(__SWITCH__)
     // Desktop investigation aids (guest memory by value):
@@ -3314,12 +3338,26 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
     return value == nullptr || value[0] != '0';
 #endif
   }();
+  const bool inSingleScreenCourse =
+      singleScreenComposerStorage.has_value() &&
+      singleScreenComposerStorage->Scene() ==
+          Sm3dlNativeGame::CtrSingleScreenScene::Course;
   if (titleProfile.RightStickTurnsCamera && rightStickCamera) {
     Sm3dlNativeGame::MirrorRightStickToDpad(
-        inputFrame, rightStickDpadState,
-        singleScreenComposerStorage.has_value() &&
-            singleScreenComposerStorage->Scene() ==
-                Sm3dlNativeGame::CtrSingleScreenScene::Course);
+        inputFrame, rightStickDpadState, inSingleScreenCourse,
+        Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraX());
+  }
+  if (singleScreenComposerStorage.has_value()) {
+    const bool allowPitch =
+        inSingleScreenCourse && rightStickCamera &&
+        Sm3dlNativeGame::SettingsMenuRuntime::CameraPitchOn();
+    courseCameraPitch = Sm3dlNativeGame::UpdateCourseCameraPitch(
+        courseCameraPitch, inputFrame.CStick.Y, allowPitch,
+        Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraY(),
+        1.0F / 60.0F);
+    singleScreenComposerStorage->SetCourseCameraZoom(
+        Sm3dlNativeGame::SettingsMenuRuntime::CameraZoomFactor());
+    singleScreenComposerStorage->SetCourseCameraPitch(courseCameraPitch);
   }
   // A jump pressed together with a fresh crouch reaches the game one step
   // later (ctr_title_profile.h, CrouchJumpBuffer). Switch:

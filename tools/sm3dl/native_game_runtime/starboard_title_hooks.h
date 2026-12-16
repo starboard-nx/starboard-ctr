@@ -176,6 +176,8 @@ struct TitleHooks {
     bool UseNw4cViewMatrixUniforms = true;
     // Show Mii selection / Switch Mii Editor controls in the L3 + R3 settings menu.
     bool ShowMiiSettings = true;
+    // Show optional Super Mario 3D Land Cheats category (all rows off by default).
+    bool EnableSm3dlCheats = false;
     // Optional sorted table of (64-bit DSP waveform hash -> tactile HD Rumble
     // preset) rules for this title. Empty by default.
     std::span<const DspHapticRule> DspHaptics{};

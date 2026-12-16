@@ -133,7 +133,15 @@ struct State {
     bool GpuTime = false;
     bool ButtonHints = true;
     bool MotionControls = true;
-    int BottomScreenStyle = 0; // 0 = centered overlay, 1 = corner PiP
+    float CameraZoom = 1.0F;
+    bool CameraPitch = true;
+    bool InvertCameraX = false;
+    bool InvertCameraY = false;
+    float GyroSensitivity = 1.0F;
+    bool InvertGyroX = false;
+    bool InvertGyroY = false;
+    CtrSm3dlCheatConfig Cheats{};
+    int BottomScreenStyle = 0; // 0 = centred overlay, 1 = corner PiP
     bool PauseGame = true;
     bool MiiEditorRequested = false;
     double GpuMs = 0.0;
@@ -273,6 +281,136 @@ std::vector<Row> MakeRows() {
         const auto text = ReadSetting("motion_controls", "SM3DL_MOTION_CONTROLS");
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("motion_controls", "Motion controls", Applies::Now, on, 0U, std::string("0")));
+    }
+    {
+        // Course 3D camera zoom: closer (1.15x) / normal (1.0x, default) / wider (0.88x) / wide (0.78x).
+        Row row;
+        row.Key = row.File = "camera_zoom";
+        row.Label = "Camera zoom";
+        row.When = Applies::Now;
+        row.Values = {
+            {"closer", std::string("closer"), 0U},
+            {"normal", std::nullopt, 0U},
+            {"wider", std::string("wider"), 0U},
+            {"wide", std::string("wide"), 0U},
+        };
+        const auto text = ReadSetting("camera_zoom", "SM3DL_CAMERA_ZOOM");
+        int value = 1;
+        if (text.has_value() && !text->empty()) {
+            const char c = (*text)[0];
+            if (c == 'c' || c == 'C' || c == '0') {
+                value = 0;
+            } else if (*text == "wider" || *text == "WIDER" || c == '2') {
+                value = 2;
+            } else if (*text == "wide" || *text == "WIDE" || c == '3') {
+                value = 3;
+            }
+        }
+        row.Configured = row.Current = value;
+        rows.push_back(std::move(row));
+    }
+    {
+        // Right-stick vertical camera tilt in courses (on by default; neutral when stick untouched).
+        const auto text = ReadSetting("camera_pitch", "SM3DL_CAMERA_PITCH");
+        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
+        rows.push_back(OnOff("camera_pitch", "Right-stick tilt", Applies::Now, on, 0U, std::string("0")));
+    }
+    {
+        // Invert right-stick camera axes: off / X / Y / both.
+        Row row;
+        row.Key = row.File = "invert_camera";
+        row.Label = "Invert camera";
+        row.When = Applies::Now;
+        row.Values = {
+            {"off", std::nullopt, 0U},
+            {"X", std::string("x"), 0U},
+            {"Y", std::string("y"), 0U},
+            {"both", std::string("both"), 0U},
+        };
+        const auto text = ReadSetting("invert_camera", "SM3DL_INVERT_CAMERA");
+        int value = 0;
+        if (text.has_value() && !text->empty()) {
+            const char c = (*text)[0];
+            if (c == 'x' || c == 'X' || c == '1') value = 1;
+            else if (c == 'y' || c == 'Y' || c == '2') value = 2;
+            else if (c == 'b' || c == 'B' || c == '3') value = 3;
+        }
+        row.Configured = row.Current = value;
+        rows.push_back(std::move(row));
+    }
+    {
+        // Six-axis gyroscope aiming sensitivity: low (0.65x) / normal (1.0x) / high (1.45x).
+        Row row;
+        row.Key = row.File = "gyro_sensitivity";
+        row.Label = "Gyro sensitivity";
+        row.When = Applies::Now;
+        row.Values = {
+            {"low", std::string("low"), 0U},
+            {"normal", std::nullopt, 0U},
+            {"high", std::string("high"), 0U},
+        };
+        const auto text = ReadSetting("gyro_sensitivity", "SM3DL_GYRO_SENSITIVITY");
+        int value = 1;
+        if (text.has_value() && !text->empty()) {
+            const char c = (*text)[0];
+            if (c == 'l' || c == 'L' || c == '0') value = 0;
+            else if (c == 'h' || c == 'H' || c == '2') value = 2;
+        }
+        row.Configured = row.Current = value;
+        rows.push_back(std::move(row));
+    }
+    {
+        // Invert six-axis gyroscope axes: off / X / Y / both.
+        Row row;
+        row.Key = row.File = "invert_gyro";
+        row.Label = "Invert gyro";
+        row.When = Applies::Now;
+        row.Values = {
+            {"off", std::nullopt, 0U},
+            {"X", std::string("x"), 0U},
+            {"Y", std::string("y"), 0U},
+            {"both", std::string("both"), 0U},
+        };
+        const auto text = ReadSetting("invert_gyro", "SM3DL_INVERT_GYRO");
+        int value = 0;
+        if (text.has_value() && !text->empty()) {
+            const char c = (*text)[0];
+            if (c == 'x' || c == 'X' || c == '1') value = 1;
+            else if (c == 'y' || c == 'Y' || c == '2') value = 2;
+            else if (c == 'b' || c == 'B' || c == '3') value = 3;
+        }
+        row.Configured = row.Current = value;
+        rows.push_back(std::move(row));
+    }
+    if (StarboardCtr::GetTitleHooks().EnableSm3dlCheats) {
+        rows.push_back(OnOff("cheat_inf_lives", "Infinite lives", Applies::Now,
+                             OnUnlessZero(ReadSetting("cheat_inf_lives", "SM3DL_CHEAT_INF_LIVES")), 0U));
+        rows.push_back(OnOff("cheat_freeze_timer", "Freeze timer", Applies::Now,
+                             OnUnlessZero(ReadSetting("cheat_freeze_timer", "SM3DL_CHEAT_FREEZE_TIMER")), 0U));
+        rows.push_back(OnOff("cheat_inf_coins", "Infinite coins", Applies::Now,
+                             OnUnlessZero(ReadSetting("cheat_inf_coins", "SM3DL_CHEAT_INF_COINS")), 0U));
+        {
+            Row row;
+            row.Key = row.File = "cheat_reserve_item";
+            row.Label = "Reserve item";
+            row.When = Applies::Now;
+            row.Values = {
+                {"off", std::nullopt, 0U},
+                {"Mushroom", std::string("1"), 0U},
+                {"Fire Flower", std::string("2"), 0U},
+                {"Super Leaf", std::string("3"), 0U},
+                {"Statue Leaf", std::string("4"), 0U},
+                {"Boomerang", std::string("5"), 0U},
+            };
+            const auto text = ReadSetting("cheat_reserve_item", "SM3DL_CHEAT_RESERVE_ITEM");
+            int value = 0;
+            if (text.has_value() && !text->empty()) {
+                const long parsed = std::strtol(text->c_str(), nullptr, 10);
+                if (parsed >= 1L && parsed <= 5L) value = static_cast<int>(parsed);
+            }
+            row.Configured = row.Current = value;
+            rows.push_back(std::move(row));
+        }
     }
     {
         // Nintendo Switch HD Rumble intensity (config/rumble: off / light / normal / strong;
@@ -637,7 +775,14 @@ std::vector<Row> MakeRows() {
     if (hasRumble) {
         placements.push_back({"rumble", "Controls", "Nintendo Switch HD Rumble strength (use Left/Right or A to test)"});
     }
+    if (singleScreen) {
+        placements.push_back({"camera_zoom", "Controls", "Adjusts 3D course camera framing (closer, normal, wider, or wide)"});
+        placements.push_back({"camera_pitch", "Controls", "Tilts the course camera vertically when pushing the right stick up or down"});
+        placements.push_back({"invert_camera", "Controls", "Inverts right-stick camera look axes (off, X, Y, or both)"});
+    }
     placements.push_back({"motion_controls", "Controls", "Nintendo Switch six-axis gyroscope and accelerometer aiming"});
+    placements.push_back({"gyro_sensitivity", "Controls", "Scales six-axis gyroscope aiming speed (low, normal, or high)"});
+    placements.push_back({"invert_gyro", "Controls", "Inverts six-axis gyroscope aiming axes (off, X, Y, or both)"});
     if (!native60) {
         placements.push_back({"fps60_lead", "Controls", "Reduces controller input latency during 60 FPS frame interpolation"});
     }
@@ -648,6 +793,14 @@ std::vector<Row> MakeRows() {
     // --- Audio ---
     placements.push_back({"audio_volume", "Audio", "Master game audio output volume (nudge with Left/Right)"});
     placements.push_back({"audio_target_frames", "Audio", "Audio buffer latency (choose normal if you ever hear crackles)"});
+
+    // --- Cheats (opt-in per title; every row defaults to off) ---
+    if (titleHooks.EnableSm3dlCheats) {
+        placements.push_back({"cheat_inf_lives", "Cheats", "Optional: keeps your life counter at 99 or higher (off by default)"});
+        placements.push_back({"cheat_freeze_timer", "Cheats", "Optional: stops the course countdown clock from ticking down (off by default)"});
+        placements.push_back({"cheat_inf_coins", "Cheats", "Optional: keeps your coin counter at 99 while playing (off by default)"});
+        placements.push_back({"cheat_reserve_item", "Cheats", "Optional: sets the reserve item box for courses (off by default)"});
+    }
 
     // --- System ---
     if (showMii) {
@@ -1070,6 +1223,29 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
     if (row.Key == "motion_controls") state.MotionControls = row.Current == 1;
+    if (row.Key == "camera_zoom") {
+        constexpr std::array<float, 4> kZooms{1.15F, 1.0F, 0.88F, 0.78F};
+        state.CameraZoom = kZooms[static_cast<size_t>(std::clamp(row.Current, 0, 3))];
+    }
+    if (row.Key == "camera_pitch") state.CameraPitch = row.Current == 1;
+    if (row.Key == "invert_camera") {
+        state.InvertCameraX = (row.Current == 1 || row.Current == 3);
+        state.InvertCameraY = (row.Current == 2 || row.Current == 3);
+    }
+    if (row.Key == "gyro_sensitivity") {
+        constexpr std::array<float, 3> kGyro{0.65F, 1.0F, 1.45F};
+        state.GyroSensitivity = kGyro[static_cast<size_t>(std::clamp(row.Current, 0, 2))];
+    }
+    if (row.Key == "invert_gyro") {
+        state.InvertGyroX = (row.Current == 1 || row.Current == 3);
+        state.InvertGyroY = (row.Current == 2 || row.Current == 3);
+    }
+    if (row.Key == "cheat_inf_lives") state.Cheats.InfiniteLives = row.Current == 1;
+    if (row.Key == "cheat_freeze_timer") state.Cheats.FreezeTimer = row.Current == 1;
+    if (row.Key == "cheat_inf_coins") state.Cheats.InfiniteCoins = row.Current == 1;
+    if (row.Key == "cheat_reserve_item") {
+        state.Cheats.ReserveItem = static_cast<uint8_t>(std::clamp(row.Current, 0, 5));
+    }
     if (row.Key == "rumble") {
         const auto strength = static_cast<StarboardCtr::RumbleStrength>(
             std::clamp(row.Current, 0, 3));
@@ -1628,6 +1804,29 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     if (const Row* row = state.TheMenu.Find("fps_counter")) state.FpsCounter = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("gpu_time_overlay")) state.GpuTime = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("motion_controls")) state.MotionControls = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("camera_zoom")) {
+        constexpr std::array<float, 4> kZooms{1.15F, 1.0F, 0.88F, 0.78F};
+        state.CameraZoom = kZooms[static_cast<size_t>(std::clamp(row->Current, 0, 3))];
+    }
+    if (const Row* row = state.TheMenu.Find("camera_pitch")) state.CameraPitch = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("invert_camera")) {
+        state.InvertCameraX = (row->Current == 1 || row->Current == 3);
+        state.InvertCameraY = (row->Current == 2 || row->Current == 3);
+    }
+    if (const Row* row = state.TheMenu.Find("gyro_sensitivity")) {
+        constexpr std::array<float, 3> kGyro{0.65F, 1.0F, 1.45F};
+        state.GyroSensitivity = kGyro[static_cast<size_t>(std::clamp(row->Current, 0, 2))];
+    }
+    if (const Row* row = state.TheMenu.Find("invert_gyro")) {
+        state.InvertGyroX = (row->Current == 1 || row->Current == 3);
+        state.InvertGyroY = (row->Current == 2 || row->Current == 3);
+    }
+    if (const Row* row = state.TheMenu.Find("cheat_inf_lives")) state.Cheats.InfiniteLives = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("cheat_freeze_timer")) state.Cheats.FreezeTimer = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("cheat_inf_coins")) state.Cheats.InfiniteCoins = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("cheat_reserve_item")) {
+        state.Cheats.ReserveItem = static_cast<uint8_t>(std::clamp(row->Current, 0, 5));
+    }
     if (const Row* row = state.TheMenu.Find("rumble")) {
         StarboardCtr::HdRumble::SetStrength(static_cast<StarboardCtr::RumbleStrength>(
             std::clamp(row->Current, 0, 3)));
@@ -2008,6 +2207,14 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
 bool FpsCounterOn() { return Get().FpsCounter; }
 bool GpuTimeOn() { return Get().GpuTime; }
 bool MotionControlsOn() { return Get().MotionControls; }
+float CameraZoomFactor() { return Get().CameraZoom; }
+bool CameraPitchOn() { return Get().CameraPitch; }
+bool InvertCameraX() { return Get().InvertCameraX; }
+bool InvertCameraY() { return Get().InvertCameraY; }
+float GyroSensitivityScale() { return Get().GyroSensitivity; }
+bool InvertGyroX() { return Get().InvertGyroX; }
+bool InvertGyroY() { return Get().InvertGyroY; }
+CtrSm3dlCheatConfig Sm3dlCheats() { return Get().Cheats; }
 int BottomScreenStyle() { return Get().BottomScreenStyle; }
 bool ButtonHintsOn() {
     const State& state = Get();

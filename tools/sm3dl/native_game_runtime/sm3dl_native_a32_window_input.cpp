@@ -656,7 +656,21 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     pollingState.PendingMouseDeltaY = 0;
   }
 
-  auto frame = MapNativeControlInput(config, host, aimTransform,
+  const float gyroScale =
+      Sm3dlNativeGame::SettingsMenuRuntime::GyroSensitivityScale();
+  const bool gyroInvX = Sm3dlNativeGame::SettingsMenuRuntime::InvertGyroX();
+  const bool gyroInvY = Sm3dlNativeGame::SettingsMenuRuntime::InvertGyroY();
+  Sm3dlNativeGame::NativeControlConfig effectiveConfig = config;
+  if (gyroScale != 1.0F) {
+    effectiveConfig.ControllerGyroscopeSensitivity *= gyroScale;
+  }
+  if (gyroInvX) {
+    effectiveConfig.NativeAimInvertX = !effectiveConfig.NativeAimInvertX;
+  }
+  if (gyroInvY) {
+    effectiveConfig.NativeAimInvertY = !effectiveConfig.NativeAimInvertY;
+  }
+  auto frame = MapNativeControlInput(effectiveConfig, host, aimTransform,
                                      &pollingState.RightStickProfile,
                                      guestRefreshWillConsume,
                                      guestMotionActive ? &pollingState.VirtualMotion : nullptr);

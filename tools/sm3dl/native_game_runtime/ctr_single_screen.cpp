@@ -4167,7 +4167,26 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             if (fillsView) {
                 ++mWideViewFillingQuads;
             } else {
-                mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U), 1.0F / mWideFactor);
+                const bool applyCourseCamera =
+                    mUpperScene == CtrSingleScreenScene::Course &&
+                    !CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow);
+                const float camZoom = applyCourseCamera
+                                          ? mCourseCameraZoom.load(std::memory_order_relaxed)
+                                          : 1.0F;
+                const float camPitch = applyCourseCamera
+                                           ? mCourseCameraPitch.load(std::memory_order_relaxed)
+                                           : 0.0F;
+                bool skipCameraForPostProcess = false;
+                if ((camZoom != 1.0F || camPitch != 0.0F) && EnsureScratchDecoded(draw)) {
+                    skipCameraForPostProcess = SamplesRawCopy(mScratchDecodedState);
+                }
+                if ((camZoom == 1.0F && camPitch == 0.0F) || skipCameraForPostProcess) {
+                    mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
+                                                         1.0F / mWideFactor);
+                } else {
+                    mQueue.TransformNextDrawProjectionRows(rows.FirstRow, camZoom, camPitch,
+                                                           camZoom / mWideFactor);
+                }
             }
             ++mWidePerspectiveDraws;
             return;

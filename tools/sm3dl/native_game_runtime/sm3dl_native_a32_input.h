@@ -3,6 +3,7 @@
 #include "ctr_title_profile.h"
 #include "sm3dl_native_control_config.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -320,14 +321,16 @@ struct RightStickDpadState {
 
 inline void MirrorRightStickToDpad(NativeA32InputFrame& frame,
                                    RightStickDpadState& state,
-                                   bool allowed) noexcept {
+                                   bool allowed,
+                                   bool invertX = false) noexcept {
     constexpr int32_t kPressAt = 77;    // half of the 154 maximum
     constexpr int32_t kReleaseUnder = 31;
     if (!allowed) {
         state.Held = 0;
         return;
     }
-    const int32_t x = frame.CStick.X;
+    const int32_t x = invertX ? -static_cast<int32_t>(frame.CStick.X)
+                              : static_cast<int32_t>(frame.CStick.X);
     int8_t held = 0;
     if (x >= kPressAt || (state.Held > 0 && x >= kReleaseUnder)) {
         held = 1;
@@ -340,6 +343,43 @@ inline void MirrorRightStickToDpad(NativeA32InputFrame& frame,
     } else if (held < 0) {
         frame.Hid.Buttons |= NativeA32HidButtonMask(NativeA32HidButton::DpadLeft);
     }
+}
+
+// Smooth right-stick vertical camera pitch/tilt offset for 3D courses.
+// Maps right-stick Y ([-154, 154]) to a clip-space vertical frustum shift
+// in [-0.22, +0.22] and glides cleanly back to 0.0 when released or outside
+// a course. Strictly 0.0 when untouched so default gameplay stays bit-identical.
+[[nodiscard]] inline float UpdateCourseCameraPitch(float currentPitch,
+                                                   int32_t cstickY,
+                                                   bool allowed,
+                                                   bool invertY,
+                                                   float dtSeconds) noexcept {
+    if (!allowed) {
+        return 0.0F;
+    }
+    constexpr int32_t kDeadZone = 24;
+    constexpr int32_t kMaxStick = 154;
+    constexpr float kMaxPitchShift = 0.22F;
+    float target = 0.0F;
+    const int32_t absY = cstickY < 0 ? -cstickY : cstickY;
+    if (absY > kDeadZone) {
+        const float mag = static_cast<float>(std::min(absY, kMaxStick) - kDeadZone) /
+                          static_cast<float>(kMaxStick - kDeadZone);
+        const float signedNorm = cstickY > 0 ? mag : -mag;
+        // On rotated 3DS upper screen, +ndc.x is top of screen; pushing stick up
+        // tilts view upward (world shifts down -> negative pitch shift) unless inverted.
+        target = (invertY ? signedNorm : -signedNorm) * kMaxPitchShift;
+    }
+    if (target == 0.0F && currentPitch == 0.0F) {
+        return 0.0F;
+    }
+    const float clampedDt = std::clamp(dtSeconds, 0.0F, 0.1F);
+    const float blend = std::min(1.0F, clampedDt * 12.0F);
+    float next = currentPitch + (target - currentPitch) * blend;
+    if (target == 0.0F && (next > -0.0015F && next < 0.0015F)) {
+        next = 0.0F;
+    }
+    return std::clamp(next, -kMaxPitchShift, kMaxPitchShift);
 }
 
 // Crouch-jump buffer for titles that read the pad once per game step of two
