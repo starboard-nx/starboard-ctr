@@ -138,47 +138,115 @@ struct TitleIdentity {
 
 struct SettingsMenuTheme {
     // Packed RGBA8888 (R in low byte, A in high byte — matches IM_COL32).
-    // Defaults: warm Sunshine Gold navigation rail + calm Ivory-Cream content
-    // sheet with MarioFont32 glyphs and warm vermilion focus accents.
-    uint32_t Dim = PackRgba32(18, 12, 4, 142);
-    uint32_t Shadow = PackRgba32(36, 16, 0, 122);
-    uint32_t Rim = PackRgba32(255, 255, 255, 248);
-    uint32_t Panel = PackRgba32(255, 252, 240, 253);
-    uint32_t PanelLight = PackRgba32(255, 246, 214, 255);
-    uint32_t Button = PackRgba32(255, 248, 224, 255);
+    // Defaults: neutral Starboard slate-and-cyan palette with the crisp Switch
+    // system font; individual game repositories override this with their own
+    // themed palette.
+    uint32_t Dim = PackRgba32(8, 12, 18, 152);
+    uint32_t Shadow = PackRgba32(4, 8, 14, 156);
+    uint32_t Rim = PackRgba32(196, 214, 232, 230);
+    uint32_t Panel = PackRgba32(246, 249, 252, 253);
+    uint32_t PanelLight = PackRgba32(236, 242, 248, 255);
+    uint32_t Button = PackRgba32(236, 242, 248, 255);
     uint32_t ButtonSelected = PackRgba32(255, 255, 255, 255);
-    uint32_t SelectRim = PackRgba32(232, 82, 24, 255);
-    uint32_t TitleText = PackRgba32(255, 255, 255, 255);
-    uint32_t Text = PackRgba32(58, 34, 14, 255);
-    uint32_t SelectedText = PackRgba32(42, 20, 6, 255);
-    uint32_t NoteText = PackRgba32(114, 76, 36, 255);
-    uint32_t AccentOn = PackRgba32(38, 166, 72, 255);
-    uint32_t AccentOff = PackRgba32(198, 186, 160, 255);
-    uint32_t AccentOther = PackRgba32(34, 114, 228, 255);
-    uint32_t TabInactive = PackRgba32(236, 178, 12, 225);
-    uint32_t TabInactiveText = PackRgba32(104, 52, 8, 235);
-    uint32_t Divider = PackRgba32(186, 152, 92, 92);
+    uint32_t SelectRim = PackRgba32(0, 168, 214, 255);
+    uint32_t TitleText = PackRgba32(248, 252, 255, 255);
+    uint32_t Text = PackRgba32(28, 38, 52, 255);
+    uint32_t SelectedText = PackRgba32(14, 24, 38, 255);
+    uint32_t NoteText = PackRgba32(76, 94, 114, 255);
+    uint32_t AccentOn = PackRgba32(34, 174, 92, 255);
+    uint32_t AccentOff = PackRgba32(174, 184, 198, 255);
+    uint32_t AccentOther = PackRgba32(0, 148, 212, 255);
+    uint32_t TabInactive = PackRgba32(32, 46, 66, 235);
+    uint32_t TabInactiveText = PackRgba32(198, 214, 230, 235);
+    uint32_t Divider = PackRgba32(142, 160, 182, 92);
     // Two-pane layout and native control surface tokens.
-    uint32_t Sidebar = PackRgba32(248, 198, 28, 255);
-    uint32_t SidebarActive = PackRgba32(255, 253, 245, 255);
-    uint32_t SidebarText = PackRgba32(94, 46, 6, 235);
-    uint32_t SidebarActiveText = PackRgba32(186, 52, 12, 255);
-    uint32_t FooterBg = PackRgba32(249, 241, 214, 255);
-    uint32_t ControlSurface = PackRgba32(240, 231, 204, 255);
-    uint32_t ControlSurfaceSelected = PackRgba32(255, 242, 226, 255);
-    uint32_t ControlText = PackRgba32(64, 36, 12, 255);
-    uint32_t BadgeBg = PackRgba32(255, 253, 248, 255);
-    uint32_t BadgeBorder = PackRgba32(66, 40, 18, 255);
+    uint32_t Sidebar = PackRgba32(22, 34, 52, 255);
+    uint32_t SidebarActive = PackRgba32(246, 249, 252, 255);
+    uint32_t SidebarText = PackRgba32(204, 218, 234, 235);
+    uint32_t SidebarActiveText = PackRgba32(0, 132, 184, 255);
+    uint32_t FooterBg = PackRgba32(232, 239, 246, 255);
+    uint32_t ControlSurface = PackRgba32(222, 231, 240, 255);
+    uint32_t ControlSurfaceSelected = PackRgba32(228, 244, 252, 255);
+    uint32_t ControlText = PackRgba32(28, 40, 56, 255);
+    uint32_t BadgeBg = PackRgba32(252, 254, 255, 255);
+    uint32_t BadgeBorder = PackRgba32(58, 76, 98, 255);
     uint32_t ThumbFill = PackRgba32(255, 255, 255, 255);
-    // True only when TitleFontName is MarioFont32 (']' arrow and '$' A-button).
-    bool UseMarioFontIcons = true;
-    // Use the game's dedicated bitmap logo font for the "SETTINGS" heading
-    // (disable when the title only ships a small body bitmap so the crisp
-    // Switch vector system font is used instead).
-    bool UseGameTitleFont = true;
-    // Double-draw thin game message fonts (like SM3DL MessageFont18) for legibility.
-    bool BoldGameBodyFont = true;
+    // Title-specific bitmap font styling (off by default for generic ports).
+    bool UseMarioFontIcons = false;
+    bool UseGameTitleFont = false;
+    bool BoldGameBodyFont = false;
     bool TitleDropShadow = false;
+};
+
+// Generic guest-memory bridge passed to optional per-title cheat hooks so
+// game-specific cheat implementations live in their own game repositories
+// without depending on starboard-ctr's internal memory classes.
+struct TitleCheatMemory {
+    void* Context = nullptr;
+    bool (*IsMappedFn)(void* ctx, uint32_t addr, size_t size) noexcept = nullptr;
+    bool (*Read8Fn)(void* ctx, uint32_t addr, uint8_t* out) noexcept = nullptr;
+    bool (*Read16Fn)(void* ctx, uint32_t addr, uint16_t* out) noexcept = nullptr;
+    bool (*Read32Fn)(void* ctx, uint32_t addr, uint32_t* out) noexcept = nullptr;
+    bool (*Write8Fn)(void* ctx, uint32_t addr, uint8_t value) noexcept = nullptr;
+    bool (*Write16Fn)(void* ctx, uint32_t addr, uint16_t value) noexcept = nullptr;
+    bool (*Write32Fn)(void* ctx, uint32_t addr, uint32_t value) noexcept = nullptr;
+    bool (*WriteHostBytesFn)(void* ctx, uint32_t addr, std::span<const uint8_t> bytes) noexcept = nullptr;
+
+    [[nodiscard]] bool IsMapped(uint32_t addr, size_t size) const noexcept {
+        return IsMappedFn != nullptr && IsMappedFn(Context, addr, size);
+    }
+    [[nodiscard]] bool Read8(uint32_t addr, uint8_t* out) const noexcept {
+        return Read8Fn != nullptr && Read8Fn(Context, addr, out);
+    }
+    [[nodiscard]] bool Read16(uint32_t addr, uint16_t* out) const noexcept {
+        return Read16Fn != nullptr && Read16Fn(Context, addr, out);
+    }
+    [[nodiscard]] bool Read32(uint32_t addr, uint32_t* out) const noexcept {
+        return Read32Fn != nullptr && Read32Fn(Context, addr, out);
+    }
+    [[nodiscard]] bool Write8(uint32_t addr, uint8_t value) const noexcept {
+        return Write8Fn != nullptr && Write8Fn(Context, addr, value);
+    }
+    [[nodiscard]] bool Write16(uint32_t addr, uint16_t value) const noexcept {
+        return Write16Fn != nullptr && Write16Fn(Context, addr, value);
+    }
+    [[nodiscard]] bool Write32(uint32_t addr, uint32_t value) const noexcept {
+        return Write32Fn != nullptr && Write32Fn(Context, addr, value);
+    }
+    [[nodiscard]] bool WriteHostBytes(uint32_t addr, std::span<const uint8_t> bytes) const noexcept {
+        return WriteHostBytesFn != nullptr && WriteHostBytesFn(Context, addr, bytes);
+    }
+};
+
+struct TitleCheatGuestState {
+    uint32_t* r = nullptr; // Guest ARM32 registers r[0..15].
+};
+
+struct TitleCheatOption {
+    std::string_view Name{};
+    std::optional<std::string_view> FileValue{};
+};
+
+struct TitleCheatRowSpec {
+    std::string_view Key{};
+    std::string_view File{};
+    std::string_view EnvVar{};
+    std::string_view Label{};
+    std::string_view Description{};
+    // Empty = standard Off/On toggle; non-empty = multi-option selector (option 0 = off).
+    std::span<const TitleCheatOption> Options{};
+};
+
+struct TitleCheatsProvider {
+    std::span<const TitleCheatRowSpec> Rows{};
+    void (*OnSettingChanged)(std::string_view key, int valueIndex) noexcept = nullptr;
+    bool (*ShouldUpdate)() noexcept = nullptr;
+    void (*ResetIdleState)() noexcept = nullptr;
+    void (*NoteStateRestored)() noexcept = nullptr;
+    void (*Update)(const TitleCheatMemory& memory) noexcept = nullptr;
+    bool (*HandlesPc)(uint32_t pc) noexcept = nullptr;
+    bool (*ExecuteHook)(uint32_t pc, TitleCheatGuestState& state,
+                        const TitleCheatMemory& memory, uint32_t* nextPc) noexcept = nullptr;
 };
 
 struct TitleHooks {
@@ -193,8 +261,8 @@ struct TitleHooks {
     bool UseNw4cViewMatrixUniforms = true;
     // Show Mii selection / Switch Mii Editor controls in the L3 + R3 settings menu.
     bool ShowMiiSettings = true;
-    // Show optional Super Mario 3D Land Cheats category (all rows off by default).
-    bool EnableSm3dlCheats = false;
+    // Optional game-specific cheat hooks registered by the individual game repo.
+    TitleCheatsProvider Cheats{};
     // Optional sorted table of (64-bit DSP waveform hash -> tactile HD Rumble
     // preset) rules for this title. Empty by default.
     std::span<const DspHapticRule> DspHaptics{};

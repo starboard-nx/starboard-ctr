@@ -347,12 +347,6 @@ add_executable(ctr_widescreen_frustum_tests EXCLUDE_FROM_ALL
 target_compile_features(ctr_widescreen_frustum_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(ctr_widescreen_frustum_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
-# Optional Super Mario 3D Land cheats engine (ctr_sm3dl_cheats.h).
-add_executable(ctr_sm3dl_cheats_tests EXCLUDE_FROM_ALL
-    tools/sm3dl/native_game_runtime/ctr_sm3dl_cheats_tests.cpp)
-target_compile_features(ctr_sm3dl_cheats_tests PRIVATE cxx_std_20)
-sm3dl_target_defaults(ctr_sm3dl_cheats_tests NO_WARNING_OVERRIDE FOLDER Tests)
-
 add_executable(ctr_gateway_cheats_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_gateway_cheats_tests.cpp)
 target_compile_features(ctr_gateway_cheats_tests PRIVATE cxx_std_20)

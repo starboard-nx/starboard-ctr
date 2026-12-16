@@ -6,7 +6,7 @@
 #include "sm3dl_native_a32_window.h"
 #include "ctr_library_natives.h"
 #include "ctr_widescreen_frustum.h"
-#include "ctr_sm3dl_cheats.h"
+#include "starboard_title_hooks.h"
 #include "three_ds_sdl_controller.h"
 #include "sm3dl_prebackend_budget.h"
 #include "sm3dl_cpu_phase_probe.h"
@@ -330,7 +330,7 @@ struct NativeCandidateDispatchState {
   Sm3dlNativeGame::NativeA32PolledButtonLatch StartButtonLatch;
   std::vector<Sm3dlNativeGame::CtrLibraryNativeEntry> LibraryNatives;
   Sm3dlNativeGame::CtrWidescreenFrustum *WidescreenFrustum = nullptr;
-  Sm3dlNativeGame::CtrSm3dlCheats *Sm3dlCheats = nullptr;
+  const StarboardCtr::TitleCheatsProvider *TitleCheats = nullptr;
   uint32_t SampleState = 0xA32C0DE1U;
   uint64_t Calls = 0;
   uint64_t Samples = 0;
@@ -342,6 +342,70 @@ struct NativeCandidateDispatchState {
   uint64_t UnhandledSampleNanoseconds = 0;
   Sm3dlNativeGame::Sm3dlPicaCompositionDomain *PicaCompositionDomain = nullptr;
 };
+
+[[nodiscard]] inline StarboardCtr::TitleCheatMemory
+MakeTitleCheatMemory(Sm3dlNativeGame::NativeA32Memory &memory) noexcept {
+  StarboardCtr::TitleCheatMemory bridge{};
+  bridge.Context = &memory;
+  bridge.IsMappedFn = [](void *ctx, uint32_t addr, size_t size) noexcept -> bool {
+    return static_cast<Sm3dlNativeGame::NativeA32Memory *>(ctx)->IsMapped(addr, size);
+  };
+  bridge.Read8Fn = [](void *ctx, uint32_t addr, uint8_t *out) noexcept -> bool {
+    return static_cast<Sm3dlNativeGame::NativeA32Memory *>(ctx)->Read8(addr, out);
+  };
+  bridge.Read16Fn = [](void *ctx, uint32_t addr, uint16_t *out) noexcept -> bool {
+    return static_cast<Sm3dlNativeGame::NativeA32Memory *>(ctx)->Read16(addr, out);
+  };
+  bridge.Read32Fn = [](void *ctx, uint32_t addr, uint32_t *out) noexcept -> bool {
+    return static_cast<Sm3dlNativeGame::NativeA32Memory *>(ctx)->Read32(addr, out);
+  };
+  bridge.Write8Fn = [](void *ctx, uint32_t addr, uint8_t value) noexcept -> bool {
+    return static_cast<Sm3dlNativeGame::NativeA32Memory *>(ctx)->Write8(addr, value);
+  };
+  bridge.Write16Fn = [](void *ctx, uint32_t addr, uint16_t value) noexcept -> bool {
+    return static_cast<Sm3dlNativeGame::NativeA32Memory *>(ctx)->Write16(addr, value);
+  };
+  bridge.Write32Fn = [](void *ctx, uint32_t addr, uint32_t value) noexcept -> bool {
+    return static_cast<Sm3dlNativeGame::NativeA32Memory *>(ctx)->Write32(addr, value);
+  };
+  bridge.WriteHostBytesFn = [](void *ctx, uint32_t addr, std::span<const uint8_t> bytes) noexcept -> bool {
+    return static_cast<Sm3dlNativeGame::NativeA32Memory *>(ctx)->WriteHostBytes(addr, bytes);
+  };
+  return bridge;
+}
+
+[[nodiscard]] inline StarboardCtr::TitleCheatMemory
+MakeTitleCheatMemory(sm3dl::recomp::a32::MemoryBus &memory) noexcept {
+  StarboardCtr::TitleCheatMemory bridge{};
+  bridge.Context = &memory;
+  bridge.IsMappedFn = [](void *, uint32_t, size_t) noexcept -> bool { return true; };
+  bridge.Read8Fn = [](void *ctx, uint32_t addr, uint8_t *out) noexcept -> bool {
+    return static_cast<sm3dl::recomp::a32::MemoryBus *>(ctx)->Read8(addr, out);
+  };
+  bridge.Read16Fn = [](void *ctx, uint32_t addr, uint16_t *out) noexcept -> bool {
+    return static_cast<sm3dl::recomp::a32::MemoryBus *>(ctx)->Read16(addr, out);
+  };
+  bridge.Read32Fn = [](void *ctx, uint32_t addr, uint32_t *out) noexcept -> bool {
+    return static_cast<sm3dl::recomp::a32::MemoryBus *>(ctx)->Read32(addr, out);
+  };
+  bridge.Write8Fn = [](void *ctx, uint32_t addr, uint8_t value) noexcept -> bool {
+    return static_cast<sm3dl::recomp::a32::MemoryBus *>(ctx)->Write8(addr, value);
+  };
+  bridge.Write16Fn = [](void *ctx, uint32_t addr, uint16_t value) noexcept -> bool {
+    return static_cast<sm3dl::recomp::a32::MemoryBus *>(ctx)->Write16(addr, value);
+  };
+  bridge.Write32Fn = [](void *ctx, uint32_t addr, uint32_t value) noexcept -> bool {
+    return static_cast<sm3dl::recomp::a32::MemoryBus *>(ctx)->Write32(addr, value);
+  };
+  bridge.WriteHostBytesFn = [](void *ctx, uint32_t addr, std::span<const uint8_t> bytes) noexcept -> bool {
+    auto *bus = static_cast<sm3dl::recomp::a32::MemoryBus *>(ctx);
+    for (size_t i = 0U; i < bytes.size(); ++i) {
+      if (!bus->Write8(addr + static_cast<uint32_t>(i), bytes[i])) return false;
+    }
+    return true;
+  };
+  return bridge;
+}
 
 struct NativeControlPollingState {
   int32_t ControllerInstance = -1;

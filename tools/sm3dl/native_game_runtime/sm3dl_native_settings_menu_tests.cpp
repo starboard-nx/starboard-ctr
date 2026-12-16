@@ -259,8 +259,11 @@ int main() {
     {
         const auto savedHooks = StarboardCtr::GetTitleHooks();
         Require(savedHooks.Identity.UiProfile == "sm3dl", "default hook ui profile is sm3dl");
-        Require(savedHooks.MenuTheme.UseMarioFontIcons, "default theme uses MarioFont32 icons");
-        Require(savedHooks.MenuTheme.BoldGameBodyFont, "default theme bolds thin game message font");
+        Require(!savedHooks.MenuTheme.UseMarioFontIcons, "default theme stays game-agnostic (no MarioFont32 icons)");
+        Require(!savedHooks.MenuTheme.UseGameTitleFont, "default theme uses crisp Switch system font");
+        Require(!savedHooks.MenuTheme.BoldGameBodyFont, "default theme does not double-draw body font");
+        Require(savedHooks.Cheats.Rows.empty() && savedHooks.Cheats.Update == nullptr,
+                "default hooks have no hardcoded game cheats");
 
         auto custom = savedHooks;
         custom.Identity.Slug = "custom_title";

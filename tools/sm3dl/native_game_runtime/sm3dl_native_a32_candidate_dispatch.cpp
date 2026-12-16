@@ -24,10 +24,14 @@ bool ExecuteLibraryNative(uint32_t pc, sm3dl::recomp::a32::GuestState &state,
       return true;
     }
   }
-  if (dispatch.Sm3dlCheats != nullptr &&
-      dispatch.Sm3dlCheats->HandlesPc(pc)) {
+  if (dispatch.TitleCheats != nullptr &&
+      dispatch.TitleCheats->HandlesPc != nullptr &&
+      dispatch.TitleCheats->ExecuteHook != nullptr &&
+      dispatch.TitleCheats->HandlesPc(pc)) {
     uint32_t next = 0U;
-    if (dispatch.Sm3dlCheats->ExecuteHook(pc, state, memory, &next)) {
+    StarboardCtr::TitleCheatGuestState guestView{state.r.data()};
+    const auto memView = MakeTitleCheatMemory(memory);
+    if (dispatch.TitleCheats->ExecuteHook(pc, guestView, memView, &next)) {
       if (result != nullptr) {
         *result = {sm3dl::recomp::a32::ExitKind::Branch, next,
                    sm3dl::recomp::a32::FallbackReason::None, pc};

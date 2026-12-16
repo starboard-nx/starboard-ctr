@@ -33,7 +33,6 @@
 #include "sm3dl_native_a32_ctr_host.h"
 #include "sm3dl_native_a32_guest_state_dump.h"
 #include "ctr_right_eye_skip.h"
-#include "ctr_sm3dl_cheats.h"
 #include "ctr_widescreen_frustum.h"
 #include "ctr_title_profile.h"
 #include "sm3dl_native_a32_dsp_hle.h"
@@ -379,9 +378,8 @@ private:
   // 16:9 CPU frustum culling hook (ctr_widescreen_frustum.h).
   Sm3dlNativeGame::CtrWidescreenFrustum widescreenFrustum;
   void UpdateWidescreenFrustum(Sm3dlNativeGame::NativeA32Memory &memory);
-  // Optional opt-in Super Mario 3D Land cheats (ctr_sm3dl_cheats.h; off by default).
-  Sm3dlNativeGame::CtrSm3dlCheats sm3dlCheats;
-  void UpdateSm3dlCheats(Sm3dlNativeGame::NativeA32Memory &memory);
+  // Optional opt-in per-title cheats registered via TitleHooks::Cheats.
+  void UpdateTitleCheats(Sm3dlNativeGame::NativeA32Memory &memory);
   // Smooth right-stick vertical camera pitch offset for courses (0.0 when untouched).
   float courseCameraPitch = 0.0F;
   Sm3dlNativeGame::Sm3dlNativePicaFrontend picaFrontend;

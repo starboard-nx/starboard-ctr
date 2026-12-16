@@ -697,8 +697,11 @@ void NativeA32WindowSession::Setup() {
   nativeCandidateDispatch.LibraryNatives = std::move(libraryNatives);
   nativeCandidateDispatch.WidescreenFrustum =
       titleHooks.EnableWidescreenFrustum ? &widescreenFrustum : nullptr;
-  nativeCandidateDispatch.Sm3dlCheats =
-      titleHooks.EnableSm3dlCheats ? &sm3dlCheats : nullptr;
+  nativeCandidateDispatch.TitleCheats =
+      (titleHooks.Cheats.HandlesPc != nullptr &&
+       titleHooks.Cheats.ExecuteHook != nullptr)
+          ? &titleHooks.Cheats
+          : nullptr;
   nativeCandidateDispatch.PicaCompositionDomain = &picaCompositionDomain;
   process.SetTimingEnabled(launch.ProfileA32Runtime);
   // Guest time per guest thread in logs/perf.txt (config/gpu_timing or
@@ -723,7 +726,7 @@ void NativeA32WindowSession::Setup() {
   // MissingBlock 0x003A0D38 (laptop, 2026-12-07).
   if (!nativeCandidateDispatch.LibraryNatives.empty() ||
       nativeCandidateDispatch.WidescreenFrustum != nullptr ||
-      nativeCandidateDispatch.Sm3dlCheats != nullptr) {
+      nativeCandidateDispatch.TitleCheats != nullptr) {
     process.SetNativeBlockCallback(&ExecuteLibraryNative,
                                    &nativeCandidateDispatch);
   }
@@ -880,7 +883,7 @@ void NativeA32WindowSession::Setup() {
       }
     }
   }
-  UpdateSm3dlCheats(process.Memory());
+  UpdateTitleCheats(process.Memory());
   // CMDBUF_JUMP0/1: lists that call subroutines by physical address (SM3DL).
   picaFrontend.SetCommandBufferReader(
       Sm3dlNativeGame::MakeSm3dlPicaCommandBufferReader(picaMemoryView));

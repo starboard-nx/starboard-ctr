@@ -159,7 +159,6 @@ struct State {
     float GyroSensitivity = 1.0F;
     bool InvertGyroX = false;
     bool InvertGyroY = false;
-    CtrSm3dlCheatConfig Cheats{};
     CtrGatewayCheats GatewayCheats;
     std::optional<uint64_t> GatewayTitleId;
     uint32_t GatewayCodeStart = 0U;
@@ -413,33 +412,53 @@ std::vector<Row> MakeRows() {
         row.Configured = row.Current = value;
         rows.push_back(std::move(row));
     }
-    if (StarboardCtr::GetTitleHooks().EnableSm3dlCheats) {
-        rows.push_back(OnOff("cheat_inf_lives", "Infinite lives", Applies::Now,
-                             OnUnlessZero(ReadSetting("cheat_inf_lives", "SM3DL_CHEAT_INF_LIVES")), 0U));
-        rows.push_back(OnOff("cheat_freeze_timer", "Freeze timer", Applies::Now,
-                             OnUnlessZero(ReadSetting("cheat_freeze_timer", "SM3DL_CHEAT_FREEZE_TIMER")), 0U));
-        rows.push_back(OnOff("cheat_inf_coins", "Infinite coins", Applies::Now,
-                             OnUnlessZero(ReadSetting("cheat_inf_coins", "SM3DL_CHEAT_INF_COINS")), 0U));
-        {
+    for (const auto& spec : StarboardCtr::GetTitleHooks().Cheats.Rows) {
+        const std::string key(spec.Key);
+        const std::string file(spec.File.empty() ? spec.Key : spec.File);
+        const std::string env(spec.EnvVar);
+        const std::string label(spec.Label);
+        const auto text = ReadSetting(file.c_str(), env.empty() ? nullptr : env.c_str());
+        if (spec.Options.empty()) {
+            Row row = OnOff(key.c_str(), label.c_str(), Applies::Now, OnUnlessZero(text), 0U);
+            row.File = file;
+            rows.push_back(std::move(row));
+        } else {
             Row row;
-            row.Key = row.File = "cheat_reserve_item";
-            row.Label = "Reserve item";
+            row.Key = key;
+            row.File = file;
+            row.Label = label;
             row.When = Applies::Now;
-            row.Values = {
-                {"off", std::nullopt, 0U},
-                {"Mushroom", std::string("1"), 0U},
-                {"Fire Flower", std::string("2"), 0U},
-                {"Super Leaf", std::string("3"), 0U},
-                {"Statue Leaf", std::string("4"), 0U},
-                {"Boomerang", std::string("5"), 0U},
-                {"Super Star", std::string("6"), 0U},
-                {"Propeller Box", std::string("7"), 0U},
-            };
-            const auto text = ReadSetting("cheat_reserve_item", "SM3DL_CHEAT_RESERVE_ITEM");
+            row.Values.reserve(spec.Options.size());
+            for (const auto& opt : spec.Options) {
+                row.Values.push_back({std::string(opt.Name),
+                                      opt.FileValue.has_value()
+                                          ? std::optional<std::string>(std::string(*opt.FileValue))
+                                          : std::nullopt,
+                                      0U});
+            }
             int value = 0;
             if (text.has_value() && !text->empty()) {
-                const long parsed = std::strtol(text->c_str(), nullptr, 10);
-                if (parsed >= 1L && parsed <= 7L) value = static_cast<int>(parsed);
+                std::string trimmed = *text;
+                while (!trimmed.empty() &&
+                       (trimmed.back() == '\r' || trimmed.back() == '\n' || trimmed.back() == ' ')) {
+                    trimmed.pop_back();
+                }
+                bool matched = false;
+                for (size_t i = 0U; i < spec.Options.size(); ++i) {
+                    if (spec.Options[i].FileValue.has_value() && *spec.Options[i].FileValue == trimmed) {
+                        value = static_cast<int>(i);
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    char* end = nullptr;
+                    const long parsed = std::strtol(trimmed.c_str(), &end, 10);
+                    if (end != trimmed.c_str() && parsed >= 0L &&
+                        static_cast<size_t>(parsed) < spec.Options.size()) {
+                        value = static_cast<int>(parsed);
+                    }
+                }
             }
             row.Configured = row.Current = value;
             rows.push_back(std::move(row));
@@ -870,11 +889,17 @@ std::vector<Row> MakeRows() {
     placements.push_back({"audio_target_frames", "Audio", "Audio buffer delay (use normal if audio crackles)"});
 
     // --- Cheats (opt-in per title; every row defaults to off) ---
-    if (titleHooks.EnableSm3dlCheats) {
-        placements.push_back({"cheat_inf_lives", "Cheats", "Keep your lives at 99"});
-        placements.push_back({"cheat_freeze_timer", "Cheats", "Stop the course timer from counting down"});
-        placements.push_back({"cheat_inf_coins", "Cheats", "Keep your coin counter at 99"});
-        placements.push_back({"cheat_reserve_item", "Cheats", "Choose an item for the reserve slot"});
+    std::vector<std::string> titleCheatKeys;
+    std::vector<std::string> titleCheatDescs;
+    {
+        const auto rowsSpec = titleHooks.Cheats.Rows;
+        titleCheatKeys.reserve(rowsSpec.size());
+        titleCheatDescs.reserve(rowsSpec.size());
+        for (const auto& spec : rowsSpec) {
+            titleCheatKeys.emplace_back(spec.Key);
+            titleCheatDescs.emplace_back(spec.Description);
+            placements.push_back({titleCheatKeys.back().c_str(), "Cheats", titleCheatDescs.back().c_str()});
+        }
     }
     std::vector<std::string> gwKeys;
     {
@@ -1328,11 +1353,13 @@ void Apply(State& state, const Change& change) {
         state.InvertGyroX = (row.Current == 1 || row.Current == 3);
         state.InvertGyroY = (row.Current == 2 || row.Current == 3);
     }
-    if (row.Key == "cheat_inf_lives") state.Cheats.InfiniteLives = row.Current == 1;
-    if (row.Key == "cheat_freeze_timer") state.Cheats.FreezeTimer = row.Current == 1;
-    if (row.Key == "cheat_inf_coins") state.Cheats.InfiniteCoins = row.Current == 1;
-    if (row.Key == "cheat_reserve_item") {
-        state.Cheats.ReserveItem = static_cast<uint8_t>(std::clamp(row.Current, 0, 7));
+    if (const auto& cheats = StarboardCtr::GetTitleHooks().Cheats; cheats.OnSettingChanged != nullptr) {
+        for (const auto& spec : cheats.Rows) {
+            if (row.Key == spec.Key) {
+                cheats.OnSettingChanged(spec.Key, row.Current);
+                break;
+            }
+        }
     }
     if (row.Key == "rumble") {
         const auto strength = static_cast<StarboardCtr::RumbleStrength>(
@@ -2453,11 +2480,12 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         state.InvertGyroX = (row->Current == 1 || row->Current == 3);
         state.InvertGyroY = (row->Current == 2 || row->Current == 3);
     }
-    if (const Row* row = state.TheMenu.Find("cheat_inf_lives")) state.Cheats.InfiniteLives = row->Current == 1;
-    if (const Row* row = state.TheMenu.Find("cheat_freeze_timer")) state.Cheats.FreezeTimer = row->Current == 1;
-    if (const Row* row = state.TheMenu.Find("cheat_inf_coins")) state.Cheats.InfiniteCoins = row->Current == 1;
-    if (const Row* row = state.TheMenu.Find("cheat_reserve_item")) {
-        state.Cheats.ReserveItem = static_cast<uint8_t>(std::clamp(row->Current, 0, 7));
+    if (const auto& cheats = StarboardCtr::GetTitleHooks().Cheats; cheats.OnSettingChanged != nullptr) {
+        for (const auto& spec : cheats.Rows) {
+            if (const Row* row = state.TheMenu.Find(std::string(spec.Key))) {
+                cheats.OnSettingChanged(spec.Key, row->Current);
+            }
+        }
     }
     if (const Row* row = state.TheMenu.Find("rumble")) {
         StarboardCtr::HdRumble::SetStrength(static_cast<StarboardCtr::RumbleStrength>(
@@ -2852,7 +2880,6 @@ bool InvertCameraY() { return Get().InvertCameraY; }
 float GyroSensitivityScale() { return Get().GyroSensitivity; }
 bool InvertGyroX() { return Get().InvertGyroX; }
 bool InvertGyroY() { return Get().InvertGyroY; }
-CtrSm3dlCheatConfig Sm3dlCheats() { return Get().Cheats; }
 int BottomScreenStyle() { return Get().BottomScreenStyle; }
 bool ButtonHintsOn() {
     const State& state = Get();

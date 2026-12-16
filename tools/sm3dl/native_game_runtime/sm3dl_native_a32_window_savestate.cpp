@@ -409,7 +409,10 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
   frameCount = runtime.FrameCount;
   rightEyeSkip.NoteStateRestored();
   widescreenFrustum.NoteStateRestored();
-  sm3dlCheats.NoteStateRestored();
+  if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+      cheats.NoteStateRestored != nullptr) {
+    cheats.NoteStateRestored();
+  }
   refreshTickRemainder = runtime.RefreshTickRemainder;
   nextVblankTick = runtime.NextVblankTick;
   processResult = {};

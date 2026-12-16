@@ -2,7 +2,6 @@
 
 #include "ctr_gateway_cheats.h"
 #include "ctr_single_screen_layout.h"
-#include "ctr_sm3dl_cheats.h"
 
 #include <span>
 
@@ -79,8 +78,6 @@ void NoteButtonHintButtons(uint32_t heldKinds);
 [[nodiscard]] float GyroSensitivityScale();
 [[nodiscard]] bool InvertGyroX();
 [[nodiscard]] bool InvertGyroY();
-// Optional Super Mario 3D Land cheats (all off by default).
-[[nodiscard]] CtrSm3dlCheatConfig Sm3dlCheats();
 // Configures the mounted 3DS title ID and .text range before Init() so the
 // shared Gateway (.txt) cheat loader can match regional files automatically.
 void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart, uint32_t codeEnd);

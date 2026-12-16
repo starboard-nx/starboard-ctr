@@ -861,19 +861,19 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
   }
 }
 
-void NativeA32WindowSession::UpdateSm3dlCheats(
+void NativeA32WindowSession::UpdateTitleCheats(
     Sm3dlNativeGame::NativeA32Memory &memory) {
-  if (!StarboardCtr::GetTitleHooks().EnableSm3dlCheats) {
+  const auto &provider = StarboardCtr::GetTitleHooks().Cheats;
+  if (provider.Update == nullptr) {
     return;
   }
-  const auto cfg = Sm3dlNativeGame::SettingsMenuRuntime::Sm3dlCheats();
-  if (!cfg.AnyEnabled()) {
-    sm3dlCheats.ResetTimerLatch();
-    if (!sm3dlCheats.HasPatchedHooks()) {
-      return;
+  if (provider.ShouldUpdate != nullptr && !provider.ShouldUpdate()) {
+    if (provider.ResetIdleState != nullptr) {
+      provider.ResetIdleState();
     }
+    return;
   }
-  sm3dlCheats.Update(memory, cfg);
+  provider.Update(MakeTitleCheatMemory(memory));
 }
 
 void NativeA32WindowSession::UpdateRightEyeSkip(Sm3dlNativeGame::NativeA32Memory &memory, uint64_t frame) {
@@ -1955,7 +1955,7 @@ bool NativeA32WindowSession::RunFrame() {
     if (advanceGuest) {
       UpdateRightEyeSkip(process.Memory(), frameCount);
       UpdateWidescreenFrustum(process.Memory());
-      UpdateSm3dlCheats(process.Memory());
+      UpdateTitleCheats(process.Memory());
       auto& gatewayCheats = Sm3dlNativeGame::SettingsMenuRuntime::GatewayCheats();
       if (gatewayCheats.AnyEnabled()) {
         const uint32_t cheatHidButtons =
