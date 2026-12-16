@@ -1169,6 +1169,19 @@ void NativeA32WindowSession::Setup() {
 #else
   StarboardCtr::MiiBridge::Refresh();
 #endif
+  {
+    uint32_t codeStart = 0U;
+    uint32_t codeEnd = 0U;
+    for (const auto& seg : manifest->Segments) {
+      if (seg.Executable && seg.MappedSize > 0U) {
+        const uint32_t segEnd = seg.Address + static_cast<uint32_t>(seg.MappedSize);
+        if (codeEnd == 0U || seg.Address < codeStart) codeStart = seg.Address;
+        if (segEnd > codeEnd) codeEnd = segEnd;
+      }
+    }
+    Sm3dlNativeGame::SettingsMenuRuntime::SetGatewayCheatContext(
+        manifest->TitleId, codeStart, codeEnd);
+  }
   Sm3dlNativeGame::SettingsMenuRuntime::Init(manifest->RomFsImagePath,
                                              manifest->RomFsImageOffset,
                                              manifest->RomFsImageSize);

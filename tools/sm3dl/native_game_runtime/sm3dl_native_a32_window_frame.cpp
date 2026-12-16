@@ -1956,6 +1956,14 @@ bool NativeA32WindowSession::RunFrame() {
       UpdateRightEyeSkip(process.Memory(), frameCount);
       UpdateWidescreenFrustum(process.Memory());
       UpdateSm3dlCheats(process.Memory());
+      auto& gatewayCheats = Sm3dlNativeGame::SettingsMenuRuntime::GatewayCheats();
+      if (gatewayCheats.AnyEnabled()) {
+        const uint32_t cheatHidButtons =
+            inputTimeline.Enabled()
+                ? inputTimeline.Sample(frameCount, runFrameCount).Hid.Buttons
+                : physicalInputFrame.Hid.Buttons;
+        gatewayCheats.Update(process.Memory(), cheatHidButtons);
+      }
     }
 #if !defined(__SWITCH__)
     // Desktop investigation aids (guest memory by value):

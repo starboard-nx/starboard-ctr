@@ -72,6 +72,24 @@ std::optional<std::string> ReadSetting(const char* file, const char* env) {
 #endif
 }
 
+std::optional<std::string> ReadMultilineSetting(const char* file, const char* env) {
+#if defined(__SWITCH__)
+    (void)env;
+    std::ifstream in(
+        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file),
+        std::ios::binary);
+    if (!in) return std::nullopt;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+#else
+    (void)file;
+    const char* value = env != nullptr ? std::getenv(env) : nullptr;
+    if (value == nullptr) return std::nullopt;
+    return std::string(value);
+#endif
+}
+
 // The usual rule of this port's switches: a file that exists and does not
 // start with '0' (an empty file counts as on).
 bool OnUnlessZero(const std::optional<std::string>& text) {
@@ -142,6 +160,10 @@ struct State {
     bool InvertGyroX = false;
     bool InvertGyroY = false;
     CtrSm3dlCheatConfig Cheats{};
+    CtrGatewayCheats GatewayCheats;
+    std::optional<uint64_t> GatewayTitleId;
+    uint32_t GatewayCodeStart = 0U;
+    uint32_t GatewayCodeEnd = 0U;
     int BottomScreenStyle = 0; // 0 = centred overlay, 1 = corner PiP
     bool PauseGame = true;
     bool MiiEditorRequested = false;
@@ -420,6 +442,36 @@ std::vector<Row> MakeRows() {
                 if (parsed >= 1L && parsed <= 7L) value = static_cast<int>(parsed);
             }
             row.Configured = row.Current = value;
+            rows.push_back(std::move(row));
+        }
+    }
+    {
+        const auto& gw = Get().GatewayCheats;
+        const auto& entries = gw.Entries();
+        for (size_t idx = 0U; idx < entries.size(); ++idx) {
+            const auto& entry = entries[idx];
+            const std::string key = "gw_cheat_" + std::to_string(idx);
+            Row row = OnOff(key.c_str(), entry.Name.c_str(), Applies::Now, entry.Enabled ? 1 : 0, 0U);
+            row.File.clear(); // Persisted jointly in config/gateway_cheats.
+            row.Category = "Cheats";
+            if (entry.StaticCodePatch) {
+                row.Description = "Requires ARM32 code patching (not supported yet)";
+            } else if (!entry.Description.empty()) {
+                row.Description = entry.Description;
+            } else if (!gw.Discovery().SelectedFile.empty()) {
+                row.Description = "Custom cheat from " + gw.Discovery().SelectedFile.filename().string();
+            }
+            rows.push_back(std::move(row));
+        }
+        if (entries.empty() && gw.Discovery().MismatchedTitleIdFiles > 0U &&
+            !gw.Discovery().ExpectedTitleIdHex.empty()) {
+            Row row;
+            row.Key = "gw_cheat_mismatch";
+            row.Label = "Custom cheats";
+            row.When = Applies::Now;
+            row.Category = "Cheats";
+            row.Values = {{"Wrong region", std::nullopt, 0U}};
+            row.Description = "Expected " + gw.Discovery().ExpectedTitleIdHex + ".txt or cheats.txt in cheats/";
             rows.push_back(std::move(row));
         }
     }
@@ -823,6 +875,18 @@ std::vector<Row> MakeRows() {
         placements.push_back({"cheat_freeze_timer", "Cheats", "Stop the course timer from counting down"});
         placements.push_back({"cheat_inf_coins", "Cheats", "Keep your coin counter at 99"});
         placements.push_back({"cheat_reserve_item", "Cheats", "Choose an item for the reserve slot"});
+    }
+    std::vector<std::string> gwKeys;
+    {
+        const auto& gw = Get().GatewayCheats;
+        gwKeys.reserve(gw.Entries().size() + 1U);
+        for (size_t idx = 0U; idx < gw.Entries().size(); ++idx) {
+            gwKeys.push_back("gw_cheat_" + std::to_string(idx));
+            placements.push_back({gwKeys.back().c_str(), "Cheats", ""});
+        }
+        if (gw.Entries().empty() && gw.Discovery().MismatchedTitleIdFiles > 0U) {
+            placements.push_back({"gw_cheat_mismatch", "Cheats", ""});
+        }
     }
 
     // --- System ---
@@ -1295,6 +1359,32 @@ void Apply(State& state, const Change& change) {
         SetHostAudioTargetFramesOverride(row.Current == 0   ? 4800
                                          : row.Current == 1 ? 2048
                                                             : 1280);
+    }
+    if (row.Key == "gw_cheat_mismatch") {
+        return;
+    }
+    if (row.Key.rfind("gw_cheat_", 0U) == 0U) {
+        const size_t idx = static_cast<size_t>(std::strtoull(row.Key.c_str() + 9U, nullptr, 10));
+        const auto& entries = state.GatewayCheats.Entries();
+        if (idx < entries.size() && (entries[idx].StaticCodePatch || entries[idx].HitCodePatch)) {
+            state.TheMenu.OverrideAtStart(row.Key, 0);
+            state.GatewayCheats.SetEnabled(idx, false);
+            return;
+        }
+        state.GatewayCheats.SetEnabled(idx, row.Current == 1);
+        if (!state.ConfigDirectory.empty()) {
+            std::string enabledList;
+            for (const auto& entry : state.GatewayCheats.Entries()) {
+                if (entry.Enabled) {
+                    enabledList += entry.Name;
+                    enabledList.push_back('\n');
+                }
+            }
+            WriteSettingFile(state.ConfigDirectory + "gateway_cheats",
+                             enabledList.empty() ? std::nullopt : std::optional<std::string>(enabledList));
+        }
+        state.LogLines.push_back(row.Key + "=" + (row.Current == 1 ? "on" : "off"));
+        return;
     }
     if (!state.ConfigDirectory.empty() && !row.File.empty()) {
         WriteSettingFile(state.ConfigDirectory + row.File, state.TheMenu.FileText(change.RowIndex));
@@ -1901,6 +1991,17 @@ void DrawMenu(State& state, float width, float height) {
             chipText = "No pack";
         }
 #endif
+        if (row.Key == "gw_cheat_mismatch") {
+            missingTexturePack = true;
+            chipText = "Wrong region";
+        } else if (row.Key.rfind("gw_cheat_", 0U) == 0U) {
+            const size_t idx = static_cast<size_t>(std::strtoull(row.Key.c_str() + 9U, nullptr, 10));
+            const auto& entries = state.GatewayCheats.Entries();
+            if (idx < entries.size() && (entries[idx].StaticCodePatch || entries[idx].HitCodePatch)) {
+                missingTexturePack = true;
+                chipText = "Code patch";
+            }
+        }
         bool isDownloading = false;
         int downloadPercent = 0;
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -2128,6 +2229,13 @@ void DrawMenu(State& state, float width, float height) {
                        ? "Choose the Mii used on your save file (next start)"
                        : "No Miis found yet; open the Mii Editor or add .charinfo files";
         }
+        if (rows[selected].Key.rfind("gw_cheat_", 0U) == 0U && rows[selected].Key != "gw_cheat_mismatch") {
+            const size_t idx = static_cast<size_t>(std::strtoull(rows[selected].Key.c_str() + 9U, nullptr, 10));
+            const auto& entries = state.GatewayCheats.Entries();
+            if (idx < entries.size() && (entries[idx].StaticCodePatch || entries[idx].HitCodePatch)) {
+                note = "Requires ARM32 code patching (not supported yet)";
+            }
+        }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (rows[selected].Key == "check_updates" && updaterSnap.has_value() && !updaterSnap->NoteText.empty()) {
             note = updaterSnap->NoteText.c_str();
@@ -2268,10 +2376,62 @@ void DrawUpdateToast(State& state, float width, float height, float bottomHudLif
 
 } // namespace
 
+void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart, uint32_t codeEnd) {
+    State& state = Get();
+    state.GatewayTitleId = titleId;
+    state.GatewayCodeStart = codeStart;
+    state.GatewayCodeEnd = codeEnd;
+    state.GatewayCheats.ConfigureCodeRange(codeStart, codeEnd);
+}
+
+CtrGatewayCheats& GatewayCheats() { return Get().GatewayCheats; }
+
 void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_t romfsSize) {
     State& state = Get();
     if (state.Initialised) return;
     state.Initialised = true;
+    {
+        const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+        std::filesystem::path cheatsDir;
+        std::filesystem::path rootFallback;
+#if defined(__SWITCH__)
+        cheatsDir = titleId.SwitchPath("cheats");
+        rootFallback = titleId.SwitchPath("cheats.txt");
+#else
+        if (const char* envDir = std::getenv("STARBOARD_CHEATS_DIR"); envDir != nullptr && envDir[0] != '\0') {
+            cheatsDir = envDir;
+        } else if (const char* cfgDir = std::getenv("SM3DL_SETTINGS_MENU_CONFIG_DIR");
+                   cfgDir != nullptr && cfgDir[0] != '\0') {
+            const std::filesystem::path parent = std::filesystem::path(cfgDir).parent_path();
+            cheatsDir = parent / "cheats";
+            rootFallback = parent / "cheats.txt";
+        }
+#endif
+        if (state.GatewayCheats.LoadFromDiscovery(cheatsDir, rootFallback, state.GatewayTitleId,
+                                                  state.GatewayCodeStart, state.GatewayCodeEnd)) {
+            if (const auto saved = ReadMultilineSetting("gateway_cheats", "SM3DL_GATEWAY_CHEATS");
+                saved.has_value() && !saved->empty()) {
+                std::unordered_set<std::string> enabled;
+                size_t p = 0U;
+                while (p < saved->size()) {
+                    size_t e = saved->find('\n', p);
+                    if (e == std::string::npos) e = saved->size();
+                    std::string line = saved->substr(p, e - p);
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                    if (!line.empty()) enabled.insert(std::move(line));
+                    p = e < saved->size() ? e + 1U : saved->size();
+                }
+                state.GatewayCheats.ApplyEnabledSet(enabled);
+            }
+            std::fprintf(stderr, "STARBOARD_CHEATS loaded=%zu file=%s\n",
+                         state.GatewayCheats.Entries().size(),
+                         state.GatewayCheats.Discovery().SelectedFile.string().c_str());
+        } else if (state.GatewayCheats.Discovery().MismatchedTitleIdFiles > 0U) {
+            std::fprintf(stderr, "STARBOARD_CHEATS mismatched=%zu expected=%s.txt\n",
+                         state.GatewayCheats.Discovery().MismatchedTitleIdFiles,
+                         state.GatewayCheats.Discovery().ExpectedTitleIdHex.c_str());
+        }
+    }
     state.TheMenu = Menu(MakeRows());
     if (const Row* row = state.TheMenu.Find("fps_counter")) state.FpsCounter = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("gpu_time_overlay")) state.GpuTime = row->Current == 1;

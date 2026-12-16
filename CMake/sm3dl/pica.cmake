@@ -353,6 +353,11 @@ add_executable(ctr_sm3dl_cheats_tests EXCLUDE_FROM_ALL
 target_compile_features(ctr_sm3dl_cheats_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(ctr_sm3dl_cheats_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
+add_executable(ctr_gateway_cheats_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/ctr_gateway_cheats_tests.cpp)
+target_compile_features(ctr_gateway_cheats_tests PRIVATE cxx_std_20)
+sm3dl_target_defaults(ctr_gateway_cheats_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
 # Game font decoder (BCFNT / BFFNT and hash-only SARC @largest-font lookup).
 add_executable(ctr_game_font_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_game_font_tests.cpp
