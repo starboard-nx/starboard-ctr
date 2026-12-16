@@ -133,7 +133,9 @@ struct GameFonts {
     // desktop a system font of the PC). The owner found the game's message
     // font hard to read in the menu (2026-12-06); the title stays the game's.
     // Null: the rows use Text, drawn twice for thicker strokes, as before.
-    ImFont* Body = nullptr;
+    // Two baked sizes avoid heavy bilinear downsampling at 720p handheld.
+    ImFont* Body = nullptr;      // baked at 32 px for 1080p rows and headers
+    ImFont* BodySmall = nullptr; // baked at 18 px for 720p rows, notes and footers
 };
 
 struct State {
@@ -913,6 +915,29 @@ std::vector<Row> MakeRows() {
         const char* Description;
     };
     std::vector<MenuPlacement> placements;
+    // Storage for per-title rows so c_str() pointers stay alive through Organise().
+    std::vector<std::string> titleCheatKeys;
+    std::vector<std::string> titleCheatDescs;
+    std::vector<std::string> titleCheatCats;
+    {
+        const auto rowsSpec = titleHooks.Cheats.Rows;
+        titleCheatKeys.reserve(rowsSpec.size());
+        titleCheatDescs.reserve(rowsSpec.size());
+        titleCheatCats.reserve(rowsSpec.size());
+        for (const auto& spec : rowsSpec) {
+            titleCheatKeys.emplace_back(spec.Key);
+            titleCheatDescs.emplace_back(spec.Description);
+            titleCheatCats.emplace_back(spec.Category.empty() ? std::string_view("Cheats") : spec.Category);
+        }
+    }
+    const auto pushTitleRowsForCategory = [&](std::string_view category) {
+        for (size_t i = 0U; i < titleCheatKeys.size(); ++i) {
+            if (titleCheatCats[i] == category) {
+                placements.push_back({titleCheatKeys[i].c_str(), titleCheatCats[i].c_str(),
+                                      titleCheatDescs[i].c_str()});
+            }
+        }
+    };
     // --- Display ---
     if (!native60) {
         placements.push_back({"fps60", "Display", "Run at 60 FPS (next start)"});
@@ -926,6 +951,7 @@ std::vector<Row> MakeRows() {
                               hasLowerHud ? "Show or hide the floating HUD"
                                           : "Choose how the lower screen is shown"});
     }
+    pushTitleRowsForCategory("Display");
     placements.push_back({"fps_counter", "Display", "Show the FPS counter in the corner"});
 
     // --- Controls ---
@@ -946,26 +972,17 @@ std::vector<Row> MakeRows() {
     if (singleScreen) {
         placements.push_back({"button_hints", "Controls", "Show Switch button icons on HUD shortcuts"});
     }
+    pushTitleRowsForCategory("Controls");
 
     // --- Audio ---
     placements.push_back({"audio_volume", "Audio", "Overall game volume"});
     placements.push_back({"audio_music_volume", "Audio", "Background music volume"});
     placements.push_back({"audio_sfx_volume", "Audio", "Sound effects volume"});
     placements.push_back({"audio_target_frames", "Audio", "Audio buffer delay"});
+    pushTitleRowsForCategory("Audio");
 
     // --- Cheats (opt-in per title; every row defaults to off) ---
-    std::vector<std::string> titleCheatKeys;
-    std::vector<std::string> titleCheatDescs;
-    {
-        const auto rowsSpec = titleHooks.Cheats.Rows;
-        titleCheatKeys.reserve(rowsSpec.size());
-        titleCheatDescs.reserve(rowsSpec.size());
-        for (const auto& spec : rowsSpec) {
-            titleCheatKeys.emplace_back(spec.Key);
-            titleCheatDescs.emplace_back(spec.Description);
-            placements.push_back({titleCheatKeys.back().c_str(), "Cheats", titleCheatDescs.back().c_str()});
-        }
-    }
+    pushTitleRowsForCategory("Cheats");
     std::vector<std::string> gwKeys;
     {
         const auto& gw = Get().GatewayCheats;
@@ -1113,10 +1130,13 @@ ImFont* AddGameFont(const CtrFont& font, const CtrFont* fill, const char* name, 
     return imFont;
 }
 
-// The rows' font is baked at this size and drawn downsampled (category headers
-// reach ~37 px and rows ~29 px docked at 1080p, ~19 px handheld at 720p),
-// keeping every size crisp without upscaling on the Switch system font.
-constexpr float kBodyFontPixels = 44.0F;
+// The rows' font is baked at two sizes so neither 1080p docked nor 720p
+// handheld heavily downsamples the texture atlas without mipmaps: Body (32 px)
+// handles headers and 1080p rows, while BodySmall (18 px) handles 720p rows,
+// descriptions and footers near 1:1 texel scale.
+constexpr float kBodyFontLargePixels = 32.0F;
+constexpr float kBodyFontSmallPixels = 18.0F;
+constexpr float kBodyFontSmallCutoffPixels = 22.0F;
 
 // The body font's file, kept for the whole run: the atlas keeps a pointer to
 // it (FontDataOwnedByAtlas = false).
@@ -1129,7 +1149,9 @@ std::vector<unsigned char>& BodyFontData() {
 // system menus), read from the console at run time; on the desktop a system
 // font of the PC (SM3DL_SETTINGS_MENU_FONT names another file). Null when
 // there is none: the rows then keep the game's message font.
-ImFont* AddSystemBodyFont() {
+void AddSystemBodyFonts(GameFonts& fonts) {
+    fonts.Body = nullptr;
+    fonts.BodySmall = nullptr;
     auto& data = BodyFontData();
     const char* source = "none";
 #if defined(__SWITCH__)
@@ -1167,7 +1189,7 @@ ImFont* AddSystemBodyFont() {
     const char* wantedText = std::getenv("SM3DL_MENU_SYSTEM_FONT");
     if (wantedText != nullptr && wantedText[0] == '0') {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: off (the game's message font)\n");
-        return nullptr;
+        return;
     }
     const char* candidates[] = {std::getenv("SM3DL_SETTINGS_MENU_FONT"),
                                 "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
@@ -1185,18 +1207,27 @@ ImFont* AddSystemBodyFont() {
 #endif
     if (data.empty()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: none (the game's message font)\n");
-        return nullptr;
+        return;
     }
-    ImFontConfig config;
-    config.FontDataOwnedByAtlas = false;
-    config.OversampleH = 2;
-    config.OversampleV = 2;
-    std::snprintf(config.Name, sizeof(config.Name), "%s", "MenuBody");
-    ImFont* font = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
-                                                              kBodyFontPixels, &config);
-    std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: %s (%zu bytes)%s\n", source, data.size(),
-                 font != nullptr ? "" : " not added");
-    return font;
+    ImFontConfig largeConfig;
+    largeConfig.FontDataOwnedByAtlas = false;
+    largeConfig.OversampleH = 2;
+    largeConfig.OversampleV = 2;
+    largeConfig.PixelSnapH = true;
+    std::snprintf(largeConfig.Name, sizeof(largeConfig.Name), "%s", "MenuBody");
+    fonts.Body = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
+                                                            kBodyFontLargePixels, &largeConfig);
+
+    ImFontConfig smallConfig;
+    smallConfig.FontDataOwnedByAtlas = false;
+    smallConfig.OversampleH = 3;
+    smallConfig.OversampleV = 2;
+    smallConfig.PixelSnapH = true;
+    std::snprintf(smallConfig.Name, sizeof(smallConfig.Name), "%s", "MenuBodySmall");
+    fonts.BodySmall = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
+                                                                 kBodyFontSmallPixels, &smallConfig);
+    std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: %s (%zu bytes, 32px+18px)%s\n", source, data.size(),
+                 fonts.Body != nullptr ? "" : " not added");
 }
 
 void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t size) {
@@ -1205,7 +1236,7 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     if (archives.empty() || titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
         ImGuiIO& io = ImGui::GetIO();
         if (!io.Fonts->Locked) {
-            Get().Fonts.Body = AddSystemBodyFont();
+            AddSystemBodyFonts(Get().Fonts);
             io.Fonts->Build();
         }
         return;
@@ -1251,7 +1282,7 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     auto& fonts = Get().Fonts;
     fonts.Title = AddGameFont(*title, nullptr, "MarioFont32", pending, fallbackRanges);
     fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr, "MessageFont18", pending, fallbackRanges);
-    fonts.Body = AddSystemBodyFont();
+    AddSystemBodyFonts(fonts);
     if (!io.Fonts->Build()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font atlas build failed\n");
         fonts = {};
@@ -1699,7 +1730,8 @@ float TextWidth(ImFont* font, float size, const char* text) {
 }
 
 void DrawText(ImDrawList* list, ImFont* font, float size, ImVec2 position, ImU32 colour, const char* text) {
-    list->AddText(font != nullptr ? font : ImGui::GetFont(), size, position, colour, text);
+    const ImVec2 snapped(std::round(position.x), std::round(position.y));
+    list->AddText(font != nullptr ? font : ImGui::GetFont(), size, snapped, colour, text);
 }
 
 // The message font's strokes are thin at the menu's sizes (the owner found
@@ -1711,16 +1743,20 @@ void DrawBoldText(ImDrawList* list, ImFont* font, float size, ImVec2 position, I
     DrawText(list, font, size, ImVec2(position.x + shift, position.y), colour, text);
 }
 
-// The rows' font: the system font when there is one, else the game's message
+// The rows' font: the system font when there is one (picking the 18 px face
+// at handheld/caption sizes and 32 px above that), else the game's message
 // font drawn twice (thicker strokes).
-ImFont* BodyFont(const GameFonts& fonts) {
+ImFont* BodyFont(const GameFonts& fonts, float size) {
+    if (fonts.BodySmall != nullptr && size <= kBodyFontSmallCutoffPixels) {
+        return fonts.BodySmall;
+    }
     return fonts.Body != nullptr ? fonts.Body : fonts.Text;
 }
 
 void DrawBodyText(ImDrawList* list, const GameFonts& fonts, float size, ImVec2 position, ImU32 colour,
                   const char* text) {
     if (fonts.Body != nullptr) {
-        DrawText(list, fonts.Body, size, position, colour, text);
+        DrawText(list, BodyFont(fonts, size), size, position, colour, text);
     } else if (StarboardCtr::GetTitleHooks().MenuTheme.BoldGameBodyFont) {
         DrawBoldText(list, fonts.Text, size, position, colour, text);
     } else {
@@ -1765,7 +1801,7 @@ void DrawButtonBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, fl
     list->AddCircleFilled(centre, r, bg, 28);
     list->AddCircle(centre, r - stroke * 0.35F, ink, 28, stroke);
     const float glyphSize = iconSize * 0.58F;
-    const float glyphWidth = TextWidth(BodyFont(fonts), glyphSize, label);
+    const float glyphWidth = TextWidth(BodyFont(fonts, glyphSize), glyphSize, label);
     DrawBodyText(list, fonts, glyphSize,
                  ImVec2(std::round(centre.x - glyphWidth * 0.5F), std::round(centre.y - glyphSize * 0.51F)), ink,
                  label);
@@ -2098,7 +2134,7 @@ void DrawMenu(State& state, float width, float height) {
             DrawCategoryIcon(list, categories[c], ImVec2(iconCenterX, midY), iconSz, iconCol);
 
             const char* catLabel = categories[c].c_str();
-            const float rawW = TextWidth(BodyFont(fonts), catTextSize, catLabel);
+            const float rawW = TextWidth(BodyFont(fonts, catTextSize), catTextSize, catLabel);
             const float drawSz = rawW > maxCatLabelW ? std::max(10.0F, catTextSize * (maxCatLabelW / rawW)) : catTextSize;
             DrawBodyText(list, fonts, drawSz, ImVec2(labelX, std::round(midY - drawSz * 0.50F)),
                          active ? (sidebarFocused ? kSidebarActiveText : ScaleAlpha(kSidebarActiveText, 0.88F))
@@ -2115,16 +2151,16 @@ void DrawMenu(State& state, float width, float height) {
                                          : std::string(hooks.Identity.DisplayName);
         const float baseSigSz = std::round(height * 0.0185F);
         const float maxSigW = std::max(40.0F, sidebarW - railPadX * 1.8F);
-        const float rawSigW = TextWidth(BodyFont(fonts), baseSigSz, titleSig.c_str());
+        const float rawSigW = TextWidth(BodyFont(fonts, baseSigSz), baseSigSz, titleSig.c_str());
         const float sigSz = rawSigW > maxSigW ? std::max(10.0F, baseSigSz * (maxSigW / rawSigW)) : baseSigSz;
-        const float sigW = TextWidth(BodyFont(fonts), sigSz, titleSig.c_str());
+        const float sigW = TextWidth(BodyFont(fonts, sigSz), sigSz, titleSig.c_str());
         DrawBodyText(list, fonts, sigSz,
                      ImVec2(std::round(panelMin.x + (sidebarW - sigW) * 0.5F), std::round(railBotMid1 - sigSz * 0.50F)),
                      ScaleAlpha(kSidebarText, 0.84F), titleSig.c_str());
 
         const char* shortcutHint = "L3 + R3: Menu";
         const float hintSz = std::round(height * 0.0165F);
-        const float hintW = TextWidth(BodyFont(fonts), hintSz, shortcutHint);
+        const float hintW = TextWidth(BodyFont(fonts, hintSz), hintSz, shortcutHint);
         DrawBodyText(list, fonts, hintSz,
                      ImVec2(std::round(panelMin.x + (sidebarW - hintW) * 0.5F), std::round(railBotMid2 - hintSz * 0.50F)),
                      ScaleAlpha(kSidebarText, 0.56F), shortcutHint);
@@ -2161,7 +2197,7 @@ void DrawMenu(State& state, float width, float height) {
                 std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu", selectedSlot + 1U, listedRows.size());
             }
             const float cntSz = std::round(height * 0.0205F);
-            const float cntW = TextWidth(BodyFont(fonts), cntSz, countBuf);
+            const float cntW = TextWidth(BodyFont(fonts, cntSz), cntSz, countBuf);
             DrawBodyText(list, fonts, cntSz,
                          ImVec2(std::round(rowRight - cntW), std::round(panelMin.y + (headerH - cntSz) * 0.52F)),
                          kNoteText, countBuf);
@@ -2281,7 +2317,7 @@ void DrawMenu(State& state, float width, float height) {
 
         // Row label (auto-fitted cleanly so it never collides with the control column).
         const float maxLabelW = std::max(60.0F, (controlRight - controlW - rowH * 0.40F) - labelX);
-        const float rawLblW = TextWidth(BodyFont(fonts), labelSize, row.Label.c_str());
+        const float rawLblW = TextWidth(BodyFont(fonts, labelSize), labelSize, row.Label.c_str());
         const float drawLblSz =
             rawLblW > maxLabelW ? std::max(11.0F, labelSize * (maxLabelW / rawLblW)) : labelSize;
         DrawBodyText(list, fonts, drawLblSz, ImVec2(labelX, std::round(midY - drawLblSz * 0.50F)),
@@ -2345,8 +2381,8 @@ void DrawMenu(State& state, float width, float height) {
                                                     static_cast<float>(row.Values.size() - 1U),
                                                 0.0F, 1.0F);
             const ImU32 fillCol = isDownloading ? kOn : kOther;
-            const float pctSlotW = TextWidth(BodyFont(fonts), valueSize, "100%") + std::round(rowH * 0.16F);
-            const float pctW = TextWidth(BodyFont(fonts), valueSize, chipText);
+            const float pctSlotW = TextWidth(BodyFont(fonts, valueSize), valueSize, "100%") + std::round(rowH * 0.16F);
+            const float pctW = TextWidth(BodyFont(fonts, valueSize), valueSize, chipText);
             DrawBodyText(list, fonts, valueSize,
                          ImVec2(std::round(controlRight - pctW), std::round(midY - valueSize * 0.50F)),
                          selected ? kSelectedText : kText, chipText);
@@ -2380,7 +2416,7 @@ void DrawMenu(State& state, float width, float height) {
         // 2. Disabled / Missing Pack Status Pill.
         if (missingTexturePack) {
             const float pillH = std::round(rowH * 0.54F);
-            const float txtW = TextWidth(BodyFont(fonts), valueSize, chipText);
+            const float txtW = TextWidth(BodyFont(fonts, valueSize), valueSize, chipText);
             const float pillW = std::max(controlW * 0.48F, txtW + pillH * 0.90F);
             const ImVec2 pMin(controlRight - pillW, std::round(midY - pillH * 0.5F));
             const ImVec2 pMax(controlRight, std::round(midY + pillH * 0.5F));
@@ -2410,7 +2446,7 @@ void DrawMenu(State& state, float width, float height) {
             list->AddCircleFilled(ImVec2(thumbX, midY), thumbR, kThumbFill, 24);
 
             const char* stateLabel = isOn ? "On" : "Off";
-            const float lblW = TextWidth(BodyFont(fonts), valueSize, stateLabel);
+            const float lblW = TextWidth(BodyFont(fonts, valueSize), valueSize, stateLabel);
             const float lblGap = std::round(trackH * 0.48F);
             DrawBodyText(list, fonts, valueSize,
                          ImVec2(std::round(tMin.x - lblGap - lblW), std::round(midY - valueSize * 0.50F)),
@@ -2437,7 +2473,7 @@ void DrawMenu(State& state, float width, float height) {
                                     ImVec2(chevX, midY + chevH * 0.55F), chevCol);
             const float textLeft = dMin.x + std::round(dropH * 0.38F);
             const float maxDropW = std::max(24.0F, (chevX - chevW * 0.5F - chevPad * 0.6F) - textLeft);
-            const float rawW = TextWidth(BodyFont(fonts), valueSize, chipText);
+            const float rawW = TextWidth(BodyFont(fonts, valueSize), valueSize, chipText);
             const float drawSz = rawW > maxDropW ? std::max(10.0F, valueSize * (maxDropW / rawW)) : valueSize;
             DrawBodyText(list, fonts, drawSz,
                          ImVec2(std::round(textLeft), std::round(midY - drawSz * 0.50F)),
@@ -2472,10 +2508,10 @@ void DrawMenu(State& state, float width, float height) {
             const float chH = btnH * 0.27F;
             const float chW = chH * 0.65F;
             const float chevExtra = isOpenAction ? (chevGap + chW) : 0.0F;
-            const float rawW = TextWidth(BodyFont(fonts), valueSize, btnLabel);
+            const float rawW = TextWidth(BodyFont(fonts, valueSize), valueSize, btnLabel);
             const float maxBtnTextW = std::max(40.0F, controlW - btnH * 0.95F - chevExtra);
             const float drawSz = rawW > maxBtnTextW ? std::max(10.0F, valueSize * (maxBtnTextW / rawW)) : valueSize;
-            const float txtW = TextWidth(BodyFont(fonts), drawSz, btnLabel);
+            const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, btnLabel);
             const float btnW = std::clamp(txtW + btnH * 1.05F + chevExtra, controlW * 0.52F, controlW);
             const ImVec2 bMin(controlRight - btnW, std::round(midY - btnH * 0.5F));
             const ImVec2 bMax(controlRight, std::round(midY + btnH * 0.5F));
@@ -2519,9 +2555,9 @@ void DrawMenu(State& state, float width, float height) {
 
         const float baseStepValSz = hasPips ? std::round(valueSize * 0.92F) : valueSize;
         const float maxValW = std::max(20.0F, controlW - (chevPad + chevW) * 2.35F);
-        const float rawValW = TextWidth(BodyFont(fonts), baseStepValSz, chipText);
+        const float rawValW = TextWidth(BodyFont(fonts, baseStepValSz), baseStepValSz, chipText);
         const float valSz = rawValW > maxValW ? std::max(10.0F, baseStepValSz * (maxValW / rawValW)) : baseStepValSz;
-        const float valW = TextWidth(BodyFont(fonts), valSz, chipText);
+        const float valW = TextWidth(BodyFont(fonts, valSz), valSz, chipText);
         DrawBodyText(list, fonts, valSz,
                      ImVec2(std::round((sMin.x + sMax.x - valW) * 0.5F), std::round(textCenterY - valSz * 0.50F)),
                      kControlText, chipText);
@@ -2572,7 +2608,7 @@ void DrawMenu(State& state, float width, float height) {
                             kSelectRim, accentW * 0.5F);
         const float textStartX = rowLeft + accentW + std::round(noteSize * 0.55F);
         const float maxNoteW = std::max(40.0F, rowRight - textStartX);
-        const float rawNoteW = TextWidth(BodyFont(fonts), noteSize, catNote);
+        const float rawNoteW = TextWidth(BodyFont(fonts, noteSize), noteSize, catNote);
         const float drawNoteSz = rawNoteW > maxNoteW ? std::max(10.0F, noteSize * (maxNoteW / rawNoteW)) : noteSize;
         DrawBodyText(list, fonts, drawNoteSz,
                      ImVec2(textStartX, std::round(descMidY - drawNoteSz * 0.50F)), kNoteText, catNote);
@@ -2659,7 +2695,7 @@ void DrawMenu(State& state, float width, float height) {
                                 kSelectRim, accentW * 0.5F);
             const float textStartX = rowLeft + accentW + std::round(noteSize * 0.55F);
             const float maxNoteW = std::max(40.0F, rowRight - textStartX);
-            const float rawNoteW = TextWidth(BodyFont(fonts), noteSize, note);
+            const float rawNoteW = TextWidth(BodyFont(fonts, noteSize), noteSize, note);
             const float drawNoteSz = rawNoteW > maxNoteW ? std::max(10.0F, noteSize * (maxNoteW / rawNoteW)) : noteSize;
             DrawBodyText(list, fonts, drawNoteSz,
                          ImVec2(textStartX, std::round(descMidY - drawNoteSz * 0.50F)), kNoteText, note);
@@ -2711,8 +2747,8 @@ void DrawMenu(State& state, float width, float height) {
 #endif
     const float capGap = std::round(capSize * 0.34F);
     const float groupGap = std::round(capSize * 1.15F);
-    const float changeW = TextWidth(BodyFont(fonts), footerTextSz, change);
-    const float closeW = TextWidth(BodyFont(fonts), footerTextSz, close);
+    const float changeW = TextWidth(BodyFont(fonts, footerTextSz), footerTextSz, change);
+    const float closeW = TextWidth(BodyFont(fonts, footerTextSz), footerTextSz, close);
     const float promptW = capSize + capGap + changeW + groupGap + capSize + capGap + closeW;
     float fx = std::round(rowRight - promptW);
     DrawButtonBadge(list, fonts, ImVec2(fx + capSize * 0.5F, footMidY), capSize, "A", kBadgeBg, kBadgeBorder);
@@ -2814,7 +2850,7 @@ void DrawMenu(State& state, float width, float height) {
                 const float lblX = std::round(iMin.x + dropItemH * 0.42F);
                 const float rightReserve = isCurrent ? (dropItemH * 0.65F) : (dropItemH * 0.30F);
                 const float maxLblW = std::max(40.0F, (iMax.x - rightReserve) - lblX);
-                const float rawW = TextWidth(BodyFont(fonts), itemTextSz, itemLabel);
+                const float rawW = TextWidth(BodyFont(fonts, itemTextSz), itemTextSz, itemLabel);
                 const float drawSz = rawW > maxLblW ? std::max(10.0F, itemTextSz * (maxLblW / rawW)) : itemTextSz;
                 DrawBodyText(list, fonts, drawSz, ImVec2(lblX, std::round(iMidY - drawSz * 0.50F)),
                              isFocused ? kSelectedText : kText, itemLabel);
@@ -2846,7 +2882,7 @@ void DrawMenu(State& state, float width, float height) {
                 const float stSz = std::round(height * 0.0195F);
                 const float stY = std::round(dMin.y + dropHeaderH + dropPad + listH + statusLineH * 0.5F - stSz * 0.5F);
                 const float maxStW = std::max(40.0F, dropW - dropPad * 2.0F);
-                const float rawStW = TextWidth(BodyFont(fonts), stSz, statusMsg.c_str());
+                const float rawStW = TextWidth(BodyFont(fonts, stSz), stSz, statusMsg.c_str());
                 const float drawStSz = rawStW > maxStW ? std::max(10.0F, stSz * (maxStW / rawStW)) : stSz;
                 DrawBodyText(list, fonts, drawStSz, ImVec2(std::round(itemLeft), stY), kNoteText, statusMsg.c_str());
             }
@@ -2857,8 +2893,8 @@ void DrawMenu(State& state, float width, float height) {
             const float dFootSz = std::round(height * 0.0195F);
             const float dCapGap = std::round(dCapSz * 0.34F);
             const float dGrpGap = std::round(dCapSz * 1.05F);
-            const float selW = TextWidth(BodyFont(fonts), dFootSz, "Select");
-            const float canW = TextWidth(BodyFont(fonts), dFootSz, "Cancel");
+            const float selW = TextWidth(BodyFont(fonts, dFootSz), dFootSz, "Select");
+            const float canW = TextWidth(BodyFont(fonts, dFootSz), dFootSz, "Cancel");
             const float dPromptW = dCapSz + dCapGap + selW + dGrpGap + dCapSz + dCapGap + canW;
             float dfx = std::round(dMax.x - dropPad - dPromptW);
             DrawButtonBadge(list, fonts, ImVec2(dfx + dCapSz * 0.5F, dFootMidY), dCapSz, "A", kBadgeBg, kBadgeBorder);
@@ -2911,7 +2947,7 @@ void DrawUpdateToast(State& state, float width, float height, float bottomHudLif
     const float padY = textSize * 0.45F;
     const float dotR = textSize * 0.24F;
     const float dotGap = textSize * 0.48F;
-    const float textW = TextWidth(BodyFont(state.Fonts), textSize, text.c_str());
+    const float textW = TextWidth(BodyFont(state.Fonts, textSize), textSize, text.c_str());
     const float pillW = std::min(width - textSize * 2.0F, padX * 2.0F + dotR * 2.0F + dotGap + textW);
     const float pillH = textSize + padY * 2.0F;
     const float margin = std::round(height * 0.024F);

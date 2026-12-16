@@ -242,6 +242,8 @@ struct TitleCheatRowSpec {
     std::string_view Description{};
     // Empty = standard Off/On toggle; non-empty = multi-option selector (option 0 = off).
     std::span<const TitleCheatOption> Options{};
+    // Optional Settings category override (empty defaults to "Cheats").
+    std::string_view Category{};
 };
 
 struct TitleCheatsProvider {
