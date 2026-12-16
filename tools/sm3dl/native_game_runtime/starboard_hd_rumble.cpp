@@ -1,0 +1,802 @@
+#include "starboard_hd_rumble.h"
+#include "starboard_title_hooks.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
+#include <string>
+
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
+
+namespace StarboardCtr {
+namespace {
+
+constexpr float kPi = 3.14159265358979323846F;
+
+struct PresetSample {
+    float AmpLow = 0.0F;
+    float FreqLow = HdRumbleMixer::kNeutralFreqLowHz;
+    float AmpHigh = 0.0F;
+    float FreqHigh = HdRumbleMixer::kNeutralFreqHighHz;
+};
+
+[[nodiscard]] float Lerp(float a, float b, float t) noexcept {
+    return a + (b - a) * std::clamp(t, 0.0F, 1.0F);
+}
+
+[[nodiscard]] float PresetDurationSeconds(HdRumblePreset preset) noexcept {
+    switch (preset) {
+    case HdRumblePreset::None:            return 0.0F;
+    case HdRumblePreset::MicroTick:       return 0.022F;
+    case HdRumblePreset::CoinSparkle:     return 0.048F;
+    case HdRumblePreset::LightTap:        return 0.032F;
+    case HdRumblePreset::CrispSnap:       return 0.038F;
+    case HdRumblePreset::MediumImpact:    return 0.064F;
+    case HdRumblePreset::HeavyThud:       return 0.110F;
+    case HdRumblePreset::BreakShatter:    return 0.095F;
+    case HdRumblePreset::Explosion:       return 0.240F;
+    case HdRumblePreset::DamageHit:       return 0.145F;
+    case HdRumblePreset::PowerUpSweep:    return 0.200F;
+    case HdRumblePreset::GoalFanfare:     return 0.280F;
+    case HdRumblePreset::WallClink:       return 0.044F;
+    case HdRumblePreset::WarpShimmer:     return 0.160F;
+    case HdRumblePreset::SettingsConfirm: return 0.030F;
+    }
+    return 0.0F;
+}
+
+[[nodiscard]] PresetSample EvaluatePreset(HdRumblePreset preset,
+                                          float elapsedSec,
+                                          float durationSec) noexcept {
+    if (durationSec <= 0.0F || elapsedSec < 0.0F || elapsedSec >= durationSec) {
+        return {};
+    }
+    const float u = std::clamp(elapsedSec / durationSec, 0.0F, 1.0F);
+    const float fadeOut = 1.0F - u;
+    const float smoothDecay = fadeOut * fadeOut;
+
+    switch (preset) {
+    case HdRumblePreset::None:
+        return {};
+
+    case HdRumblePreset::MicroTick: {
+        const float env = std::sin(u * kPi);
+        return {0.09F * env, 165.0F, 0.26F * env, 330.0F};
+    }
+
+    case HdRumblePreset::CoinSparkle: {
+        // Two crisp bright metallic pips mimicking a coin / rupee chime.
+        if (u < 0.36F) {
+            const float e = std::sin((u / 0.36F) * kPi);
+            return {0.08F * e, 175.0F, 0.30F * e, 360.0F};
+        }
+        if (u < 0.46F) {
+            return {};
+        }
+        const float e = std::sin(((u - 0.46F) / 0.54F) * kPi);
+        return {0.12F * e, 195.0F, 0.38F * e, 480.0F};
+    }
+
+    case HdRumblePreset::LightTap: {
+        const float env = (u < 0.20F) ? (u / 0.20F) : fadeOut / 0.80F;
+        return {0.24F * env, Lerp(170.0F, 135.0F, u),
+                0.20F * env, Lerp(310.0F, 240.0F, u)};
+    }
+
+    case HdRumblePreset::CrispSnap: {
+        const float attack = (u < 0.15F) ? (u / 0.15F) : 1.0F;
+        const float env = attack * std::pow(fadeOut, 1.35F);
+        return {0.28F * env, Lerp(175.0F, 130.0F, u),
+                0.52F * env, Lerp(410.0F, 250.0F, u)};
+    }
+
+    case HdRumblePreset::MediumImpact: {
+        const float env = (u < 0.12F) ? (u / 0.12F) : std::pow(1.0F - (u - 0.12F) / 0.88F, 1.3F);
+        return {0.56F * env, Lerp(150.0F, 105.0F, u),
+                0.38F * env, Lerp(310.0F, 195.0F, u)};
+    }
+
+    case HdRumblePreset::HeavyThud: {
+        const float env = (u < 0.10F) ? (u / 0.10F) : std::pow(1.0F - (u - 0.10F) / 0.90F, 1.4F);
+        return {0.82F * env, Lerp(128.0F, 72.0F, u),
+                0.44F * env, Lerp(250.0F, 135.0F, u)};
+    }
+
+    case HdRumblePreset::BreakShatter: {
+        // Initial crack + brief textured rubble rattle.
+        const float crack = (u < 0.38F) ? std::sin((u / 0.38F) * kPi) : 0.0F;
+        const float rubble = (u >= 0.32F)
+            ? std::pow(1.0F - (u - 0.32F) / 0.68F, 1.2F) *
+                  (0.65F + 0.35F * std::sin(u * 6.0F * kPi))
+            : 0.0F;
+        const float lowEnv = std::max(0.62F * crack, 0.42F * rubble);
+        const float highEnv = std::max(0.58F * crack, 0.48F * rubble);
+        return {lowEnv, Lerp(145.0F, 95.0F, u),
+                highEnv, Lerp(380.0F, 210.0F, u)};
+    }
+
+    case HdRumblePreset::Explosion: {
+        const float env = (u < 0.08F) ? (u / 0.08F) : std::pow(1.0F - (u - 0.08F) / 0.92F, 1.55F);
+        const float flutter = 0.85F + 0.15F * std::sin(u * 9.0F * kPi);
+        return {0.94F * env * flutter, Lerp(100.0F, 54.0F, u),
+                0.60F * env * flutter, Lerp(220.0F, 110.0F, u)};
+    }
+
+    case HdRumblePreset::DamageHit: {
+        // Two jarring staccato pulses to signal player hit clearly.
+        float env = 0.0F;
+        if (u < 0.42F) {
+            env = std::sin((u / 0.42F) * kPi);
+        } else if (u >= 0.52F) {
+            env = 0.85F * std::sin(((u - 0.52F) / 0.48F) * kPi);
+        }
+        return {0.74F * env, Lerp(115.0F, 82.0F, u),
+                0.64F * env, Lerp(285.0F, 185.0F, u)};
+    }
+
+    case HdRumblePreset::PowerUpSweep: {
+        const float env = std::sin(u * kPi);
+        const float shimmer = 0.80F + 0.20F * std::sin(u * 8.0F * kPi);
+        return {0.42F * env, Lerp(130.0F, 215.0F, u),
+                0.48F * env * shimmer, Lerp(260.0F, 510.0F, u)};
+    }
+
+    case HdRumblePreset::GoalFanfare: {
+        if (u < 0.28F) {
+            const float e = std::sin((u / 0.28F) * kPi);
+            return {0.62F * e, 140.0F, 0.44F * e, 300.0F};
+        }
+        if (u < 0.38F) {
+            return {};
+        }
+        const float v = (u - 0.38F) / 0.62F;
+        const float e = std::sin(v * kPi);
+        return {0.48F * e, Lerp(145.0F, 210.0F, v),
+                0.52F * e, Lerp(290.0F, 480.0F, v)};
+    }
+
+    case HdRumblePreset::WallClink: {
+        return {0.26F * smoothDecay, 165.0F,
+                0.56F * smoothDecay, Lerp(470.0F, 340.0F, u)};
+    }
+
+    case HdRumblePreset::WarpShimmer: {
+        const float env = std::sin(u * kPi);
+        const float wave = 0.5F + 0.5F * std::sin(u * 6.0F * kPi);
+        return {0.32F * env * (0.7F + 0.3F * wave), Lerp(145.0F, 195.0F, u),
+                0.36F * env * (0.6F + 0.4F * wave), Lerp(300.0F, 420.0F, u)};
+    }
+
+    case HdRumblePreset::SettingsConfirm: {
+        const float env = std::sin(u * kPi);
+        return {0.22F * env, 160.0F, 0.34F * env, 320.0F};
+    }
+    }
+    return {};
+}
+
+[[nodiscard]] HdRumbleMotorValues SanitizeMotor(HdRumbleMotorValues v) noexcept {
+    if (!std::isfinite(v.AmpLow) || v.AmpLow <= 0.002F) {
+        v.AmpLow = 0.0F;
+        v.FreqLow = HdRumbleMixer::kNeutralFreqLowHz;
+    } else {
+        v.AmpLow = std::clamp(v.AmpLow, 0.0F, 1.0F);
+        v.FreqLow = std::isfinite(v.FreqLow)
+            ? std::clamp(v.FreqLow, HdRumbleMixer::kMinFreqLowHz, HdRumbleMixer::kMaxFreqLowHz)
+            : HdRumbleMixer::kNeutralFreqLowHz;
+    }
+    if (!std::isfinite(v.AmpHigh) || v.AmpHigh <= 0.002F) {
+        v.AmpHigh = 0.0F;
+        v.FreqHigh = HdRumbleMixer::kNeutralFreqHighHz;
+    } else {
+        v.AmpHigh = std::clamp(v.AmpHigh, 0.0F, 1.0F);
+        v.FreqHigh = std::isfinite(v.FreqHigh)
+            ? std::clamp(v.FreqHigh, HdRumbleMixer::kMinFreqHighHz, HdRumbleMixer::kMaxFreqHighHz)
+            : HdRumbleMixer::kNeutralFreqHighHz;
+    }
+    return v;
+}
+
+[[nodiscard]] std::string ReadConfigLine(const char* file, const char* env) {
+#if defined(__SWITCH__)
+    (void)env;
+    std::ifstream in(GetTitleHooks().Identity.SwitchConfigPath(file), std::ios::binary);
+    if (!in) return {};
+    std::string line;
+    std::getline(in, line);
+    return line;
+#else
+    (void)file;
+    const char* value = env != nullptr ? std::getenv(env) : nullptr;
+    return value != nullptr ? std::string(value) : std::string{};
+#endif
+}
+
+struct RuntimeState {
+    std::mutex Mutex;
+    HdRumbleMixer Mixer;
+    std::atomic<uint8_t> StrengthAtomic{static_cast<uint8_t>(RumbleStrength::Normal)};
+    std::atomic<int> DebugLevelAtomic{0};
+    bool Configured = false;
+
+#if defined(__SWITCH__)
+    struct DeviceGroup {
+        std::array<HidVibrationDeviceHandle, 2> Handles{};
+        s32 Count = 0;
+        bool Initialized = false;
+        bool Active = false;
+    };
+
+    bool SwitchInitTried = false;
+    DeviceGroup Handheld{};
+    DeviceGroup FullKey{};
+    DeviceGroup JoyDual{};
+    DeviceGroup JoyLeft{};
+    DeviceGroup JoyRight{};
+    int LastActiveGroup = -1;
+
+    static void InitGroup(DeviceGroup& group, s32 count,
+                          HidNpadIdType id, HidNpadStyleTag style) noexcept {
+        if (group.Initialized) return;
+        if (R_SUCCEEDED(hidInitializeVibrationDevices(group.Handles.data(), count, id, style))) {
+            group.Count = count;
+            group.Initialized = true;
+            group.Active = false;
+        }
+    }
+
+    void EnsureSwitchInitializedLocked() noexcept {
+        if (SwitchInitTried) return;
+        SwitchInitTried = true;
+        InitGroup(Handheld, 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
+        InitGroup(FullKey, 2, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey);
+        InitGroup(JoyDual, 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
+        InitGroup(JoyLeft, 1, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft);
+        InitGroup(JoyRight, 1, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyRight);
+    }
+
+    static HidVibrationValue ToLibnx(const HdRumbleMotorValues& m) noexcept {
+        HidVibrationValue out{};
+        out.amp_low = m.AmpLow;
+        out.freq_low = m.FreqLow;
+        out.amp_high = m.AmpHigh;
+        out.freq_high = m.FreqHigh;
+        return out;
+    }
+
+    static HidVibrationValue NeutralLibnx() noexcept {
+        HidVibrationValue out{};
+        out.amp_low = 0.0F;
+        out.freq_low = HdRumbleMixer::kNeutralFreqLowHz;
+        out.amp_high = 0.0F;
+        out.freq_high = HdRumbleMixer::kNeutralFreqHighHz;
+        return out;
+    }
+
+    static void ZeroGroup(DeviceGroup& group, bool force) noexcept {
+        if (!group.Initialized || group.Count <= 0) return;
+        if (!force && !group.Active) return;
+        const HidVibrationValue zero = NeutralLibnx();
+        const std::array<HidVibrationValue, 2> vals{zero, zero};
+        (void)hidSendVibrationValues(group.Handles.data(), vals.data(), group.Count);
+        group.Active = false;
+    }
+
+    void ZeroAllGroupsLocked(bool force) noexcept {
+        ZeroGroup(Handheld, force);
+        ZeroGroup(FullKey, force);
+        ZeroGroup(JoyDual, force);
+        ZeroGroup(JoyLeft, force);
+        ZeroGroup(JoyRight, force);
+        LastActiveGroup = -1;
+    }
+
+    void SendToSwitchLocked(const HdRumbleFrame& frame) noexcept {
+        EnsureSwitchInitializedLocked();
+
+        bool permitted = true;
+        if (R_SUCCEEDED(hidIsVibrationPermitted(&permitted)) && !permitted) {
+            ZeroAllGroupsLocked(false);
+            return;
+        }
+
+        // Mirror SwitchSixAxisReader priority: Player 1 external controller first
+        // (Pro Controller, detached Joy-Con pair, single Joy-Con), then handheld.
+        const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
+        const u32 hhStyle = hidGetNpadStyleSet(HidNpadIdType_Handheld);
+        int groupIdx = -1;
+        DeviceGroup* target = nullptr;
+        if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U && FullKey.Initialized) {
+            groupIdx = 1;
+            target = &FullKey;
+        } else if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U && JoyDual.Initialized) {
+            groupIdx = 2;
+            target = &JoyDual;
+        } else if ((no1Style & HidNpadStyleTag_NpadJoyLeft) != 0U && JoyLeft.Initialized) {
+            groupIdx = 3;
+            target = &JoyLeft;
+        } else if ((no1Style & HidNpadStyleTag_NpadJoyRight) != 0U && JoyRight.Initialized) {
+            groupIdx = 4;
+            target = &JoyRight;
+        } else if ((hhStyle & HidNpadStyleTag_NpadHandheld) != 0U && Handheld.Initialized) {
+            groupIdx = 0;
+            target = &Handheld;
+        }
+
+        if (LastActiveGroup != -1 && LastActiveGroup != groupIdx) {
+            ZeroAllGroupsLocked(false);
+        }
+        if (target == nullptr) {
+            return;
+        }
+        if (frame.IsSilent()) {
+            ZeroGroup(*target, false);
+            return;
+        }
+
+        if (target->Count == 2) {
+            const std::array<HidVibrationValue, 2> vals{
+                ToLibnx(frame.Left), ToLibnx(frame.Right)};
+            (void)hidSendVibrationValues(target->Handles.data(), vals.data(), 2);
+        } else {
+            // Single Joy-Con: merge L/R magnitudes cleanly.
+            HdRumbleMotorValues mono{};
+            mono.AmpLow = std::max(frame.Left.AmpLow, frame.Right.AmpLow);
+            mono.FreqLow = (frame.Left.AmpLow >= frame.Right.AmpLow)
+                               ? frame.Left.FreqLow
+                               : frame.Right.FreqLow;
+            mono.AmpHigh = std::max(frame.Left.AmpHigh, frame.Right.AmpHigh);
+            mono.FreqHigh = (frame.Left.AmpHigh >= frame.Right.AmpHigh)
+                                ? frame.Left.FreqHigh
+                                : frame.Right.FreqHigh;
+            const HidVibrationValue val = ToLibnx(SanitizeMotor(mono));
+            (void)hidSendVibrationValue(target->Handles[0], &val);
+        }
+        target->Active = true;
+        LastActiveGroup = groupIdx;
+    }
+#endif
+};
+
+RuntimeState& State() noexcept {
+    static RuntimeState* s = new RuntimeState();
+    return *s;
+}
+
+} // namespace
+
+RumbleStrength ParseRumbleStrength(std::string_view text) noexcept {
+    while (!text.empty() &&
+           (text.front() == ' ' || text.front() == '\t' ||
+            text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1U);
+    }
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' ||
+            text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1U);
+    }
+    if (text.empty()) {
+        return RumbleStrength::Normal;
+    }
+    const char c = text.front();
+    if (c == '0' || c == 'o' || c == 'O') {
+        return RumbleStrength::Off;
+    }
+    if (c == '1' || c == 'l' || c == 'L') {
+        return RumbleStrength::Light;
+    }
+    if (c == '3' || c == 's' || c == 'S' || c == 'h' || c == 'H') {
+        return RumbleStrength::Strong;
+    }
+    return RumbleStrength::Normal;
+}
+
+float RumbleStrengthGain(RumbleStrength strength) noexcept {
+    switch (strength) {
+    case RumbleStrength::Off:    return 0.0F;
+    case RumbleStrength::Light:  return 0.45F;
+    case RumbleStrength::Normal: return 0.75F;
+    case RumbleStrength::Strong: return 1.00F;
+    }
+    return 0.75F;
+}
+
+const char* HdRumblePresetName(HdRumblePreset preset) noexcept {
+    switch (preset) {
+    case HdRumblePreset::None:            return "none";
+    case HdRumblePreset::MicroTick:       return "micro_tick";
+    case HdRumblePreset::CoinSparkle:     return "coin_sparkle";
+    case HdRumblePreset::LightTap:        return "light_tap";
+    case HdRumblePreset::CrispSnap:       return "crisp_snap";
+    case HdRumblePreset::MediumImpact:    return "medium_impact";
+    case HdRumblePreset::HeavyThud:       return "heavy_thud";
+    case HdRumblePreset::BreakShatter:    return "break_shatter";
+    case HdRumblePreset::Explosion:       return "explosion";
+    case HdRumblePreset::DamageHit:       return "damage_hit";
+    case HdRumblePreset::PowerUpSweep:    return "power_up_sweep";
+    case HdRumblePreset::GoalFanfare:     return "goal_fanfare";
+    case HdRumblePreset::WallClink:       return "wall_clink";
+    case HdRumblePreset::WarpShimmer:     return "warp_shimmer";
+    case HdRumblePreset::SettingsConfirm: return "settings_confirm";
+    }
+    return "unknown";
+}
+
+const DspHapticRule* LookupDspHapticRule(
+    std::span<const DspHapticRule> rules,
+    uint64_t waveformHash) noexcept {
+    if (rules.empty() || waveformHash == 0U) {
+        return nullptr;
+    }
+    // Fast binary search when sorted (the standard static constexpr table layout).
+    if (rules.size() <= 8U) {
+        for (const auto& rule : rules) {
+            if (rule.WaveformHash == waveformHash) {
+                return &rule;
+            }
+        }
+        return nullptr;
+    }
+    size_t lo = 0U;
+    size_t hi = rules.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2U;
+        if (rules[mid].WaveformHash < waveformHash) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < rules.size() && rules[lo].WaveformHash == waveformHash) {
+        return &rules[lo];
+    }
+    return nullptr;
+}
+
+bool ComputeStereoHapticGains(
+    float dspGainLeft,
+    float dspGainRight,
+    float ruleGainScale,
+    float* outLeft,
+    float* outRight) noexcept {
+    const float gl = std::isfinite(dspGainLeft) ? std::max(0.0F, dspGainLeft) : 0.0F;
+    const float gr = std::isfinite(dspGainRight) ? std::max(0.0F, dspGainRight) : 0.0F;
+    const float peak = std::max(gl, gr);
+    if (peak < 0.02F || !(ruleGainScale > 0.0F)) {
+        if (outLeft != nullptr) *outLeft = 0.0F;
+        if (outRight != nullptr) *outRight = 0.0F;
+        return false;
+    }
+    // Distance attenuation curve: keep full punch for normal near-field SFX
+    // (peak >= 0.45) and smoothly taper off distant background audio.
+    const float distanceScale = std::clamp(std::sqrt(peak / 0.45F), 0.25F, 1.0F);
+    // Preserve clear Left/Right tactile panning while keeping a subtle 0.35
+    // cross-feed floor so handheld / Pro Controller feels cohesive.
+    const float normL = gl / peak;
+    const float normR = gr / peak;
+    const float panL = 0.35F + 0.65F * normL;
+    const float panR = 0.35F + 0.65F * normR;
+    const float base = distanceScale * std::clamp(ruleGainScale, 0.1F, 1.5F);
+    if (outLeft != nullptr) *outLeft = std::clamp(base * panL, 0.0F, 1.35F);
+    if (outRight != nullptr) *outRight = std::clamp(base * panR, 0.0F, 1.35F);
+    return true;
+}
+
+void HdRumbleMixer::SetStrength(RumbleStrength strength) noexcept {
+    mStrength = strength;
+    if (mStrength == RumbleStrength::Off) {
+        StopAll();
+    }
+}
+
+void HdRumbleMixer::SetPaused(bool paused) noexcept {
+    mPaused = paused;
+    if (mPaused) {
+        for (auto& v : mVoices) {
+            if (v.Active && !v.AllowWhilePaused) {
+                v.Active = false;
+            }
+        }
+    }
+}
+
+bool HdRumbleMixer::Trigger(HdRumblePreset preset,
+                            float leftGain,
+                            float rightGain,
+                            uint64_t cooldownKey,
+                            uint16_t cooldownMs,
+                            bool allowWhilePaused) noexcept {
+    if (mStrength == RumbleStrength::Off || preset == HdRumblePreset::None) {
+        return false;
+    }
+    if (mPaused && !allowWhilePaused) {
+        return false;
+    }
+    const float duration = PresetDurationSeconds(preset);
+    if (duration <= 0.0F) {
+        return false;
+    }
+    const float l = std::isfinite(leftGain) ? std::clamp(leftGain, 0.0F, 1.5F) : 0.0F;
+    const float r = std::isfinite(rightGain) ? std::clamp(rightGain, 0.0F, 1.5F) : 0.0F;
+    if (l <= 0.001F && r <= 0.001F) {
+        return false;
+    }
+
+    if (cooldownKey != 0U && cooldownMs > 0U) {
+        const double windowSec = static_cast<double>(cooldownMs) * 0.001;
+        for (auto& slot : mCooldowns) {
+            if (slot.Key == cooldownKey) {
+                if ((mNowSeconds - slot.LastTriggerSec) < windowSec) {
+                    return false;
+                }
+                slot.LastTriggerSec = mNowSeconds;
+                goto allocate_voice;
+            }
+        }
+        mCooldowns[mNextCooldownSlot] = {cooldownKey, mNowSeconds};
+        mNextCooldownSlot = (mNextCooldownSlot + 1U) % mCooldowns.size();
+    }
+
+allocate_voice:
+    size_t target = mVoices.size();
+    for (size_t i = 0; i < mVoices.size(); ++i) {
+        if (!mVoices[i].Active) {
+            target = i;
+            break;
+        }
+    }
+    if (target == mVoices.size()) {
+        // Replace oldest voice when polyphony is full.
+        target = 0U;
+        for (size_t i = 1U; i < mVoices.size(); ++i) {
+            if (mVoices[i].StartOrder < mVoices[target].StartOrder) {
+                target = i;
+            }
+        }
+    }
+    auto& voice = mVoices[target];
+    voice.Active = true;
+    voice.AllowWhilePaused = allowWhilePaused;
+    voice.Preset = preset;
+    voice.ElapsedSec = 0.0F;
+    voice.DurationSec = duration;
+    voice.LeftGain = l;
+    voice.RightGain = r;
+    voice.StartOrder = mNextOrder++;
+    return true;
+}
+
+HdRumbleFrame HdRumbleMixer::Advance(float dtSeconds) noexcept {
+    const float dt = (std::isfinite(dtSeconds) && dtSeconds > 0.0F)
+                         ? std::min(dtSeconds, 0.1F)
+                         : 0.0F;
+    mNowSeconds += static_cast<double>(dt);
+
+    if (mStrength == RumbleStrength::Off) {
+        return {};
+    }
+
+    const float strengthGain = RumbleStrengthGain(mStrength);
+    float leftLowMax = 0.0F, leftHighMax = 0.0F;
+    float rightLowMax = 0.0F, rightHighMax = 0.0F;
+    float leftLowFreq = kNeutralFreqLowHz, leftHighFreq = kNeutralFreqHighHz;
+    float rightLowFreq = kNeutralFreqLowHz, rightHighFreq = kNeutralFreqHighHz;
+
+    for (auto& voice : mVoices) {
+        if (!voice.Active) {
+            continue;
+        }
+        if (mPaused && !voice.AllowWhilePaused) {
+            voice.Active = false;
+            continue;
+        }
+        // Sample at the midpoint of the current frame slice so newly triggered
+        // presets emit their attack immediately on frame 0 with zero lag frame.
+        const float sampleTime =
+            (dt > 0.0F) ? std::min(voice.ElapsedSec + 0.5F * dt,
+                                   voice.DurationSec - 1e-5F)
+                        : voice.ElapsedSec;
+        const PresetSample sample =
+            EvaluatePreset(voice.Preset, sampleTime, voice.DurationSec);
+
+        const float ll = sample.AmpLow * voice.LeftGain * strengthGain;
+        const float lh = sample.AmpHigh * voice.LeftGain * strengthGain;
+        const float rl = sample.AmpLow * voice.RightGain * strengthGain;
+        const float rh = sample.AmpHigh * voice.RightGain * strengthGain;
+
+        if (ll > leftLowMax) {
+            leftLowMax = ll;
+            leftLowFreq = sample.FreqLow;
+        }
+        if (lh > leftHighMax) {
+            leftHighMax = lh;
+            leftHighFreq = sample.FreqHigh;
+        }
+        if (rl > rightLowMax) {
+            rightLowMax = rl;
+            rightLowFreq = sample.FreqLow;
+        }
+        if (rh > rightHighMax) {
+            rightHighMax = rh;
+            rightHighFreq = sample.FreqHigh;
+        }
+
+        voice.ElapsedSec += dt;
+        if (voice.ElapsedSec >= voice.DurationSec) {
+            voice.Active = false;
+        }
+    }
+
+    HdRumbleFrame out{};
+    out.Left = SanitizeMotor({leftLowMax, leftLowFreq, leftHighMax, leftHighFreq});
+    out.Right = SanitizeMotor({rightLowMax, rightLowFreq, rightHighMax, rightHighFreq});
+    return out;
+}
+
+void HdRumbleMixer::StopAll() noexcept {
+    for (auto& v : mVoices) {
+        v.Active = false;
+    }
+}
+
+size_t HdRumbleMixer::ActiveVoiceCount() const noexcept {
+    size_t count = 0U;
+    for (const auto& v : mVoices) {
+        if (v.Active) ++count;
+    }
+    return count;
+}
+
+namespace HdRumble {
+
+void ConfigureFromEnvironmentAndFiles() noexcept {
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    if (st.Configured) return;
+    st.Configured = true;
+
+    const std::string rumbleText = ReadConfigLine("rumble", "SM3DL_RUMBLE");
+    const RumbleStrength strength =
+        rumbleText.empty() ? RumbleStrength::Normal : ParseRumbleStrength(rumbleText);
+    st.Mixer.SetStrength(strength);
+    st.StrengthAtomic.store(static_cast<uint8_t>(strength), std::memory_order_relaxed);
+
+    const std::string debugText = ReadConfigLine("rumble_debug", "SM3DL_RUMBLE_DEBUG");
+    int debugLevel = 0;
+    if (!debugText.empty()) {
+        if (debugText[0] == '2' || debugText[0] == 'a' || debugText[0] == 'A') {
+            debugLevel = 2;
+        } else if (debugText[0] != '0') {
+            debugLevel = 1;
+        }
+    }
+    st.DebugLevelAtomic.store(debugLevel, std::memory_order_relaxed);
+}
+
+void SetStrength(RumbleStrength strength) noexcept {
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    st.Configured = true;
+    st.Mixer.SetStrength(strength);
+    st.StrengthAtomic.store(static_cast<uint8_t>(strength), std::memory_order_relaxed);
+#if defined(__SWITCH__)
+    if (strength == RumbleStrength::Off) {
+        st.ZeroAllGroupsLocked(false);
+    }
+#endif
+}
+
+RumbleStrength Strength() noexcept {
+    return static_cast<RumbleStrength>(State().StrengthAtomic.load(std::memory_order_relaxed));
+}
+
+void SetPaused(bool paused) noexcept {
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    st.Mixer.SetPaused(paused);
+#if defined(__SWITCH__)
+    if (paused && st.Mixer.ActiveVoiceCount() == 0U) {
+        st.ZeroAllGroupsLocked(false);
+    }
+#endif
+}
+
+void SetDebugLevel(int level) noexcept {
+    State().DebugLevelAtomic.store(std::clamp(level, 0, 2), std::memory_order_relaxed);
+}
+
+int DebugLevel() noexcept {
+    return State().DebugLevelAtomic.load(std::memory_order_relaxed);
+}
+
+bool ShouldObserveDspVoices() noexcept {
+    const auto& st = State();
+    if (st.DebugLevelAtomic.load(std::memory_order_relaxed) > 0) {
+        return true;
+    }
+    if (static_cast<RumbleStrength>(st.StrengthAtomic.load(std::memory_order_relaxed)) ==
+        RumbleStrength::Off) {
+        return false;
+    }
+    return !GetTitleHooks().DspHaptics.empty();
+}
+
+void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
+    const int debugLevel = State().DebugLevelAtomic.load(std::memory_order_relaxed);
+    const auto rules = GetTitleHooks().DspHaptics;
+    const DspHapticRule* rule = LookupDspHapticRule(rules, info.WaveformHash);
+    if (rule == nullptr) {
+        if (debugLevel >= 2 && info.SampleLength > 0U && info.SampleLength <= 262144U) {
+            std::fprintf(stderr,
+                         "[hd_rumble] unmatched hash=0x%016llx fmt=%u len=%u loop=%u gL=%.2f gR=%.2f rate=%.2f\n",
+                         static_cast<unsigned long long>(info.WaveformHash),
+                         static_cast<unsigned>(info.Format),
+                         static_cast<unsigned>(info.SampleLength),
+                         info.IsLooping ? 1U : 0U,
+                         info.GainLeft, info.GainRight, info.RateMultiplier);
+        }
+        return;
+    }
+
+    float leftGain = 0.0F;
+    float rightGain = 0.0F;
+    if (!ComputeStereoHapticGains(info.GainLeft, info.GainRight, rule->GainScale,
+                                  &leftGain, &rightGain)) {
+        return;
+    }
+
+    auto& st = State();
+    bool triggered = false;
+    {
+        std::lock_guard lock(st.Mutex);
+        triggered = st.Mixer.Trigger(rule->Preset, leftGain, rightGain,
+                                     info.WaveformHash, rule->CooldownMs, false);
+    }
+    if (debugLevel >= 1 && triggered) {
+        std::fprintf(stderr,
+                     "[hd_rumble] cue=%s hash=0x%016llx L=%.2f R=%.2f (gL=%.2f gR=%.2f len=%u)\n",
+                     HdRumblePresetName(rule->Preset),
+                     static_cast<unsigned long long>(info.WaveformHash),
+                     leftGain, rightGain, info.GainLeft, info.GainRight,
+                     static_cast<unsigned>(info.SampleLength));
+    }
+}
+
+void TriggerPreset(HdRumblePreset preset,
+                   float leftGain,
+                   float rightGain,
+                   bool allowWhilePaused) noexcept {
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    (void)st.Mixer.Trigger(preset, leftGain, rightGain, 0U, 0U, allowWhilePaused);
+}
+
+void TickHostFrame(float dtSeconds) noexcept {
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    const HdRumbleFrame frame = st.Mixer.Advance(dtSeconds);
+#if defined(__SWITCH__)
+    st.SendToSwitchLocked(frame);
+#else
+    (void)frame;
+#endif
+}
+
+void Shutdown() noexcept {
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    st.Mixer.StopAll();
+#if defined(__SWITCH__)
+    st.ZeroAllGroupsLocked(true);
+#endif
+}
+
+} // namespace HdRumble
+} // namespace StarboardCtr

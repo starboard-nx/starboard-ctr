@@ -8,9 +8,11 @@
 // (SM3DL_TITLE_WHOLE_AOT_ABI_VERSION = 2, WriteObservationAbiVersion = 3).
 
 #include "ctr_title_profile.h"
+#include "starboard_hd_rumble.h"
 
 #include <array>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -169,6 +171,9 @@ struct TitleHooks {
     bool EnableWidescreenFrustum = false;
     bool Native60Hz = false;
     bool UseNw4cViewMatrixUniforms = true;
+    // Optional sorted table of (64-bit DSP waveform hash -> tactile HD Rumble
+    // preset) rules for this title. Empty by default.
+    std::span<const DspHapticRule> DspHaptics{};
 };
 
 namespace detail {

@@ -11,6 +11,7 @@
 #include "sm3dl_native_pica_visual_frame.h"
 #include "sm3dl_native_pica_presentation_scheduler.h"
 #include "sm3dl_host_audio_stream.h"
+#include "starboard_hd_rumble.h"
 #include "starboard_title_hooks.h"
 
 #include <imgui.h>
@@ -233,6 +234,26 @@ std::vector<Row> MakeRows() {
         const auto text = ReadSetting("motion_controls", "SM3DL_MOTION_CONTROLS");
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("motion_controls", "Motion controls", Applies::Now, on, 0U, std::string("0")));
+    }
+    {
+        // Nintendo Switch HD Rumble intensity (config/rumble: off / light / normal / strong;
+        // default normal with no file).
+        Row row;
+        row.Key = row.File = "rumble";
+        row.Label = "HD Rumble";
+        row.When = Applies::Now;
+        row.Values = {
+            {"off", std::string("0"), 0U},
+            {"light", std::string("light"), 0U},
+            {"normal", std::nullopt, 0U},
+            {"strong", std::string("strong"), 0U},
+        };
+        const auto text = ReadSetting("rumble", "SM3DL_RUMBLE");
+        const auto strength = text.has_value()
+                                  ? StarboardCtr::ParseRumbleStrength(*text)
+                                  : StarboardCtr::RumbleStrength::Normal;
+        row.Configured = row.Current = static_cast<int>(strength);
+        rows.push_back(std::move(row));
     }
     {
         // Bottom screen layout for dual-screen titles with CenteredOverlay:
@@ -526,22 +547,29 @@ std::vector<Row> MakeRows() {
 #endif
     // The menu a player sees: concise, plain-English toggles in this order.
     // Every other row stays hidden unless config/settings_menu_all is present.
-    const bool native60 = StarboardCtr::GetTitleHooks().Native60Hz;
+    const auto& titleHooks = StarboardCtr::GetTitleHooks();
+    const bool native60 = titleHooks.Native60Hz;
+    const bool hasRumble = !titleHooks.DspHaptics.empty();
     std::vector<std::string_view> mainKeys;
     if (native60) {
-        mainKeys = {"fps_counter", "ui_upscale", "bottom_screen_style", "motion_controls",
-                    "audio_volume", "audio_target_frames"
+        mainKeys = {"fps_counter", "ui_upscale", "bottom_screen_style", "motion_controls"};
+        if (hasRumble) mainKeys.push_back("rumble");
+        mainKeys.push_back("audio_volume");
+        mainKeys.push_back("audio_target_frames");
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-                    , "auto_update_check", "check_updates"
+        mainKeys.push_back("auto_update_check");
+        mainKeys.push_back("check_updates");
 #endif
-        };
     } else {
         mainKeys = {"fps_counter", "fps60", "dynamic_resolution", "ui_upscale",
-                    "fps60_lead",  "motion_controls", "audio_volume", "audio_target_frames"
+                    "fps60_lead",  "motion_controls"};
+        if (hasRumble) mainKeys.push_back("rumble");
+        mainKeys.push_back("audio_volume");
+        mainKeys.push_back("audio_target_frames");
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-                    , "auto_update_check", "check_updates"
+        mainKeys.push_back("auto_update_check");
+        mainKeys.push_back("check_updates");
 #endif
-        };
     }
     const bool listAll = ReadSetting("settings_menu_all", "SM3DL_SETTINGS_MENU_ALL").has_value();
     std::vector<Row> ordered;
@@ -929,6 +957,15 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
     if (row.Key == "motion_controls") state.MotionControls = row.Current == 1;
+    if (row.Key == "rumble") {
+        const auto strength = static_cast<StarboardCtr::RumbleStrength>(
+            std::clamp(row.Current, 0, 3));
+        StarboardCtr::HdRumble::SetStrength(strength);
+        if (strength != StarboardCtr::RumbleStrength::Off) {
+            StarboardCtr::HdRumble::TriggerPreset(
+                StarboardCtr::HdRumblePreset::SettingsConfirm, 1.0F, 1.0F, true);
+        }
+    }
     if (row.Key == "bottom_screen_style") state.BottomScreenStyle = row.Current;
     if (row.Key == "interp_weak_pairs") SetSm3dlPicaVisualWeakPairPolicy(row.Current);
     if (row.Key == "depth_prepass") SetSm3dlPicaDepthPrepassMenuValue(row.Current);
@@ -1318,6 +1355,10 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     if (const Row* row = state.TheMenu.Find("fps_counter")) state.FpsCounter = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("gpu_time_overlay")) state.GpuTime = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("motion_controls")) state.MotionControls = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("rumble")) {
+        StarboardCtr::HdRumble::SetStrength(static_cast<StarboardCtr::RumbleStrength>(
+            std::clamp(row->Current, 0, 3)));
+    }
     if (const Row* row = state.TheMenu.Find("bottom_screen_style")) state.BottomScreenStyle = row->Current;
     if (const Row* row = state.TheMenu.Find("audio_volume")) {
         SetHostAudioVolumePercent(row->Current * 10);

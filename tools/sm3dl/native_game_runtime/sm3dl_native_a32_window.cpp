@@ -5,6 +5,7 @@
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_hang_guest_threads.h"
 #include "sm3dl_native_settings_menu_runtime.h"
+#include "starboard_hd_rumble.h"
 #include "sm3dl_switch_guard_alloc.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
@@ -336,6 +337,7 @@ void NativeA32WindowSession::Run() {
 }
 
 NativeA32WindowSession::~NativeA32WindowSession() {
+  StarboardCtr::HdRumble::Shutdown();
   Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
 #if defined(__SWITCH__)
@@ -377,6 +379,7 @@ void NativeA32WindowSession::StopRendering() noexcept {
 }
 
 void NativeA32WindowSession::Finish() {
+  StarboardCtr::HdRumble::Shutdown();
   Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
 #if defined(__SWITCH__)

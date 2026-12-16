@@ -75,6 +75,17 @@ public:
     bool RestoreState(const nlohmann::json& snapshot,
                       std::string* error = nullptr);
 
+    // Read-only accessors for non-intrusive host observers (e.g. HD Rumble).
+    SourceConfiguration::Configuration::Format CurrentFormat() const noexcept {
+        return state.format;
+    }
+    float FrontLeftGain() const noexcept { return state.gain[0][0]; }
+    float FrontRightGain() const noexcept { return state.gain[0][1]; }
+    float RateMultiplier() const noexcept { return state.rate_multiplier; }
+    const std::array<s16, 16>& AdpcmCoeffs() const noexcept {
+        return state.adpcm_coeffs;
+    }
+
 private:
     const std::size_t source_id;
     PhysicalMemoryResolver memory_resolver;

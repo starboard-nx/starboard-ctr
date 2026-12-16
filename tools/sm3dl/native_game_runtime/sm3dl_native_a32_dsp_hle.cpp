@@ -2,6 +2,7 @@
 
 #include "audio_core/hle/mixers.h"
 #include "audio_core/hle/source.h"
+#include "starboard_hd_rumble.h"
 
 #include <array>
 #include <bit>
@@ -93,6 +94,15 @@ struct NativeA32DspHle::Impl {
     AudioCore::HLE::IntermediateMixSamples WriteMix{};
     WriteOutputBlock OutputBlock{};
     std::array<AudioCore::QuadFrame32, 2> AuxScratch{};
+    // Transient (non-serialized) per-source pending voice start for games that
+    // enqueue a buffer one tick before asserting source enable.
+    struct PendingHapticStart {
+        bool Valid = false;
+        uint32_t PhysicalAddress = 0U;
+        uint32_t SampleLength = 0U;
+        bool IsLooping = false;
+    };
+    std::array<PendingHapticStart, AudioCore::HLE::num_sources> DeferredHaptics{};
 };
 
 NativeA32DspHle::NativeA32DspHle(
@@ -225,12 +235,91 @@ bool NativeA32DspHle::ProcessFrame(
 
     std::array<AudioCore::QuadFrame32*, 3> mixTargets{};
     mImpl->Mixers.BeginFrame(dspConfig, mixTargets, mImpl->AuxScratch);
+    const bool observeHaptics = StarboardCtr::HdRumble::ShouldObserveDspVoices();
+    const auto emitVoiceHaptic = [&](size_t sourceIndex,
+                                     uint32_t physicalAddress,
+                                     uint32_t sampleLength,
+                                     bool isLooping) {
+        const auto& src = mImpl->Sources[sourceIndex];
+        const uint8_t fmt = static_cast<uint8_t>(src.CurrentFormat());
+        size_t encodedBytes = 0U;
+        if (fmt == 0U) {
+            encodedBytes = sampleLength;
+        } else if (fmt == 1U) {
+            encodedBytes = static_cast<size_t>(sampleLength) * 2U;
+        } else if (fmt == 2U) {
+            const size_t n = sampleLength;
+            encodedBytes = n / 14U * 8U + (n % 14U ? 1U + (n % 14U + 1U) / 2U : 0U);
+        }
+        const size_t probeBytes = std::min<size_t>(64U, encodedBytes);
+        if (probeBytes == 0U) return;
+        const uint8_t* raw =
+            memory.ResolvePhysical(physicalAddress & 0xFFFFFFFCU, probeBytes);
+        if (raw == nullptr) return;
+        const auto& coeffs = src.AdpcmCoeffs();
+        StarboardCtr::DspVoiceStartInfo info{};
+        info.WaveformHash = StarboardCtr::ComputeDspWaveformHash(
+            fmt, fmt == 2U ? coeffs.data() : nullptr, raw, probeBytes);
+        info.Format = fmt;
+        info.SampleLength = sampleLength;
+        info.GainLeft = src.FrontLeftGain();
+        info.GainRight = src.FrontRightGain();
+        info.RateMultiplier = src.RateMultiplier();
+        info.IsLooping = isLooping;
+        StarboardCtr::HdRumble::OnDspVoiceStart(info);
+    };
     for (size_t sourceIndex = 0; sourceIndex < mImpl->Sources.size();
          ++sourceIndex) {
+        std::array<Impl::PendingHapticStart, 5> pendingStarts{};
+        size_t pendingCount = 0U;
+        if (observeHaptics &&
+            ((dirtySourcesMask & (uint32_t{1} << sourceIndex)) != 0U)) {
+            const auto& cfg = sourceConfigs.config[sourceIndex];
+            if (cfg.reset_flag) {
+                mImpl->DeferredHaptics[sourceIndex].Valid = false;
+            }
+            if (cfg.embedded_buffer_dirty &&
+                static_cast<int32_t>(static_cast<u32>(cfg.length)) > 0) {
+                pendingStarts[pendingCount++] = {
+                    true,
+                    static_cast<uint32_t>(cfg.physical_address),
+                    static_cast<uint32_t>(cfg.length),
+                    static_cast<bool>(cfg.is_looping)};
+            }
+            if (cfg.buffer_queue_dirty) {
+                for (size_t q = 0; q < 4U && pendingCount < pendingStarts.size(); ++q) {
+                    if ((cfg.buffers_dirty & (1U << q)) != 0U &&
+                        static_cast<int32_t>(static_cast<u32>(cfg.buffers[q].length)) > 0) {
+                        pendingStarts[pendingCount++] = {
+                            true,
+                            static_cast<uint32_t>(cfg.buffers[q].physical_address),
+                            static_cast<uint32_t>(cfg.buffers[q].length),
+                            cfg.buffers[q].is_looping != 0U};
+                    }
+                }
+            }
+        }
         const auto status = mImpl->Sources[sourceIndex].Tick(
             sourceConfigs.config[sourceIndex],
             mImpl->AdpcmCoeffs.coeff[sourceIndex]);
         mImpl->OutputBlock.SourceStatuses.status[sourceIndex] = status;
+        if (observeHaptics) {
+            if (status.is_enabled) {
+                if (mImpl->DeferredHaptics[sourceIndex].Valid) {
+                    const auto deferred = mImpl->DeferredHaptics[sourceIndex];
+                    mImpl->DeferredHaptics[sourceIndex].Valid = false;
+                    emitVoiceHaptic(sourceIndex, deferred.PhysicalAddress,
+                                    deferred.SampleLength, deferred.IsLooping);
+                }
+                for (size_t p = 0; p < pendingCount; ++p) {
+                    emitVoiceHaptic(sourceIndex, pendingStarts[p].PhysicalAddress,
+                                    pendingStarts[p].SampleLength,
+                                    pendingStarts[p].IsLooping);
+                }
+            } else if (pendingCount != 0U) {
+                mImpl->DeferredHaptics[sourceIndex] = pendingStarts[0];
+            }
+        }
         if (status.is_enabled) {
             for (size_t mix = 0; mix < mixTargets.size(); ++mix) {
                 mImpl->Sources[sourceIndex].MixInto(*mixTargets[mix], mix);

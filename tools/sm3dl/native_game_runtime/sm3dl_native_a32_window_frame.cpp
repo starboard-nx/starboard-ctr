@@ -24,6 +24,7 @@
 #include "sm3dl_switch_guard_alloc.h"
 #include "sm3dl_fps_counter.h"
 #include "sm3dl_native_settings_menu_runtime.h"
+#include "starboard_hd_rumble.h"
 #include "starboard_title_hooks.h"
 #include "fast/backends/pica_ab_cycle.h"
 #if defined(__SWITCH__)
@@ -916,6 +917,8 @@ bool NativeA32WindowSession::RunFrame() {
   }
   WindowDemoFrameTiming frameTiming;
   if (!PrepareNextWindowDemoFrame(hostArgs, window, timing, frameTiming)) {
+    StarboardCtr::HdRumble::SetPaused(true);
+    StarboardCtr::HdRumble::TickHostFrame(0.0F);
     return true;
   }
   const auto requestedPresentationPolicy =
@@ -3132,6 +3135,10 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
   }
+  StarboardCtr::HdRumble::SetPaused(
+      Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() || hostGuiVisible);
+  StarboardCtr::HdRumble::TickHostFrame(
+      static_cast<float>(presentationElapsedSeconds));
   if (hostArgs.FrameLimit > 0 && runFrameCount >= hostArgs.FrameLimit)
     scriptedExit = true;  // before the close the render thread may observe
   ApplyWindowDemoFrameLimit(hostArgs, window, runFrameCount);

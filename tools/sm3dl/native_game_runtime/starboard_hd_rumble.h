@@ -1,0 +1,234 @@
+#pragma once
+
+// Shared Nintendo Switch HD Rumble engine and DSP voice-fingerprint haptics
+// router for starboard-ctr.
+//
+// Design goals:
+// - 100% generic across titles: each title supplies a static sorted table of
+//   (64-bit DSP waveform hash -> tactile preset) rules via TitleHooks.
+// - Zero effect on emulated DSP audio output or savestate determinism: DSP
+//   voices are observed read-only when new waveform buffers are queued.
+// - True Nintendo Switch LRA HD Rumble: dual-band (low/high frequency) sculpted
+//   envelopes with stereo Left/Right Joy-Con panning and safe motor frequency
+//   clamping, plus automatic zeroing on pause, menu open, focus loss, and exit.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+namespace StarboardCtr {
+
+enum class RumbleStrength : uint8_t {
+    Off = 0,
+    Light = 1,
+    Normal = 2,
+    Strong = 3,
+};
+
+enum class HdRumblePreset : uint8_t {
+    None = 0,
+    MicroTick,
+    CoinSparkle,
+    LightTap,
+    CrispSnap,
+    MediumImpact,
+    HeavyThud,
+    BreakShatter,
+    Explosion,
+    DamageHit,
+    PowerUpSweep,
+    GoalFanfare,
+    WallClink,
+    WarpShimmer,
+    SettingsConfirm,
+};
+
+struct DspHapticRule {
+    uint64_t WaveformHash = 0U;
+    HdRumblePreset Preset = HdRumblePreset::None;
+    float GainScale = 1.0F;
+    uint16_t CooldownMs = 45U;
+};
+
+struct HdRumbleMotorValues {
+    float AmpLow = 0.0F;
+    float FreqLow = 160.0F;
+    float AmpHigh = 0.0F;
+    float FreqHigh = 320.0F;
+
+    [[nodiscard]] constexpr bool IsSilent() const noexcept {
+        return AmpLow <= 0.0F && AmpHigh <= 0.0F;
+    }
+};
+
+struct HdRumbleFrame {
+    HdRumbleMotorValues Left{};
+    HdRumbleMotorValues Right{};
+
+    [[nodiscard]] constexpr bool IsSilent() const noexcept {
+        return Left.IsSilent() && Right.IsSilent();
+    }
+};
+
+struct DspVoiceStartInfo {
+    uint64_t WaveformHash = 0U;
+    uint8_t Format = 0U;         // 0 = PCM8, 1 = PCM16, 2 = ADPCM
+    uint32_t SampleLength = 0U;
+    float GainLeft = 1.0F;
+    float GainRight = 1.0F;
+    float RateMultiplier = 1.0F;
+    bool IsLooping = false;
+};
+
+// Region-independent 64-bit FNV-1a waveform fingerprint computed from
+// (format, 16 little-endian ADPCM coefficients if format == ADPCM, first 64
+// encoded waveform bytes). Matches NintendoWare CWAV sample headers directly.
+[[nodiscard]] constexpr uint64_t ComputeDspWaveformHash(
+    uint8_t format,
+    const int16_t* adpcmCoeffs16,
+    const uint8_t* sampleBytes,
+    size_t sampleByteCount) noexcept {
+    constexpr uint64_t kOffsetBasis = 14695981039346656037ULL;
+    constexpr uint64_t kPrime = 1099511628211ULL;
+    uint64_t h = kOffsetBasis;
+    const auto feedByte = [&](uint8_t b) noexcept {
+        h ^= static_cast<uint64_t>(b);
+        h *= kPrime;
+    };
+    feedByte(format);
+    if (format == 2U && adpcmCoeffs16 != nullptr) {
+        for (size_t i = 0; i < 16U; ++i) {
+            const uint16_t v = static_cast<uint16_t>(adpcmCoeffs16[i]);
+            feedByte(static_cast<uint8_t>(v & 0xFFU));
+            feedByte(static_cast<uint8_t>(v >> 8U));
+        }
+    }
+    const size_t n = sampleByteCount < 64U ? sampleByteCount : 64U;
+    if (sampleBytes != nullptr) {
+        for (size_t i = 0; i < n; ++i) {
+            feedByte(sampleBytes[i]);
+        }
+    }
+    return h;
+}
+
+[[nodiscard]] RumbleStrength ParseRumbleStrength(std::string_view text) noexcept;
+[[nodiscard]] float RumbleStrengthGain(RumbleStrength strength) noexcept;
+[[nodiscard]] const char* HdRumblePresetName(HdRumblePreset preset) noexcept;
+
+// Looks up a rule by WaveformHash. Uses O(log N) binary search when the table
+// is sorted ascending by WaveformHash, and falls back to linear scan if not.
+[[nodiscard]] const DspHapticRule* LookupDspHapticRule(
+    std::span<const DspHapticRule> rules,
+    uint64_t waveformHash) noexcept;
+
+// Computes stereo Left/Right haptic multipliers from 3DS DSP front L/R gains.
+// Keeps centered sounds balanced while preserving tactile stereo imaging and
+// gently attenuating distant/quiet sources (returns false when below audible
+// threshold).
+[[nodiscard]] bool ComputeStereoHapticGains(
+    float dspGainLeft,
+    float dspGainRight,
+    float ruleGainScale,
+    float* outLeft,
+    float* outRight) noexcept;
+
+// Pure, deterministic, host-testable dual-motor Switch HD Rumble synthesizer.
+class HdRumbleMixer {
+  public:
+    static constexpr size_t kMaxVoices = 8U;
+    static constexpr size_t kCooldownSlots = 16U;
+    static constexpr float kMinFreqLowHz = 40.875885F;
+    static constexpr float kMaxFreqLowHz = 626.286133F;
+    static constexpr float kMinFreqHighHz = 81.751770F;
+    static constexpr float kMaxFreqHighHz = 1252.572266F;
+    static constexpr float kNeutralFreqLowHz = 160.0F;
+    static constexpr float kNeutralFreqHighHz = 320.0F;
+
+    void SetStrength(RumbleStrength strength) noexcept;
+    [[nodiscard]] RumbleStrength Strength() const noexcept { return mStrength; }
+
+    void SetPaused(bool paused) noexcept;
+    [[nodiscard]] bool Paused() const noexcept { return mPaused; }
+
+    // Triggers a preset directly (or from a matched DSP rule). If cooldownKey
+    // is non-zero and cooldownMs > 0, rapid retriggers of the same key within
+    // the cooldown window are suppressed.
+    bool Trigger(HdRumblePreset preset,
+                 float leftGain,
+                 float rightGain,
+                 uint64_t cooldownKey = 0U,
+                 uint16_t cooldownMs = 0U,
+                 bool allowWhilePaused = false) noexcept;
+
+    // Evaluates all active voices, advances internal time by dtSeconds, and
+    // returns clamped Left/Right Switch LRA motor commands.
+    [[nodiscard]] HdRumbleFrame Advance(float dtSeconds) noexcept;
+
+    // Immediately silences all active voices (e.g. pause, focus loss, exit).
+    void StopAll() noexcept;
+
+    [[nodiscard]] size_t ActiveVoiceCount() const noexcept;
+    [[nodiscard]] double ElapsedSeconds() const noexcept { return mNowSeconds; }
+
+  private:
+    struct Voice {
+        bool Active = false;
+        bool AllowWhilePaused = false;
+        HdRumblePreset Preset = HdRumblePreset::None;
+        float ElapsedSec = 0.0F;
+        float DurationSec = 0.0F;
+        float LeftGain = 0.0F;
+        float RightGain = 0.0F;
+        uint64_t StartOrder = 0U;
+    };
+
+    struct CooldownEntry {
+        uint64_t Key = 0U;
+        double LastTriggerSec = -1000.0;
+    };
+
+    RumbleStrength mStrength = RumbleStrength::Normal;
+    bool mPaused = false;
+    double mNowSeconds = 0.0;
+    uint64_t mNextOrder = 1U;
+    std::array<Voice, kMaxVoices> mVoices{};
+    std::array<CooldownEntry, kCooldownSlots> mCooldowns{};
+    size_t mNextCooldownSlot = 0U;
+};
+
+namespace HdRumble {
+
+// Debug logging modes: 0 = off, 1 = log matched cues, 2 = log all short DSP
+// voice starts (matched and unmatched) for authoring/verifying title tables.
+void ConfigureFromEnvironmentAndFiles() noexcept;
+void SetStrength(RumbleStrength strength) noexcept;
+[[nodiscard]] RumbleStrength Strength() noexcept;
+void SetPaused(bool paused) noexcept;
+void SetDebugLevel(int level) noexcept;
+[[nodiscard]] int DebugLevel() noexcept;
+
+// Fast lock-free pre-check called inside DSP Tick before reading guest memory.
+[[nodiscard]] bool ShouldObserveDspVoices() noexcept;
+
+// Read-only DSP voice-start notification (safe to call from guest CPU thread).
+void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept;
+
+// Direct tactile trigger (e.g. Settings menu strength confirmation pulse).
+void TriggerPreset(HdRumblePreset preset,
+                   float leftGain = 1.0F,
+                   float rightGain = 1.0F,
+                   bool allowWhilePaused = false) noexcept;
+
+// Advances envelopes and pushes Switch LRA vibration values (once per host
+// frame). Safe no-op on desktop builds aside from advancing mixer state.
+void TickHostFrame(float dtSeconds) noexcept;
+
+// Stops all active effects and sends neutral zero values to all Switch motors.
+void Shutdown() noexcept;
+
+} // namespace HdRumble
+
+} // namespace StarboardCtr
