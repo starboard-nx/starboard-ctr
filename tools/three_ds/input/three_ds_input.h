@@ -385,6 +385,19 @@ struct SwitchSixAxisRawSample {
     std::uint64_t& lastSamplingNumber,
     bool advanceSamplingNumber = true) noexcept;
 
+// Tracks tiny stationary DC zero-rate bias on Switch six-axis gyroscopes and
+// applies a subtle deadzone so resting controllers do not creep vertically.
+class SwitchSixAxisBiasFilter {
+public:
+    void Reset() noexcept { mBiasDps = {}; mStillSamples = 0U; }
+    void Filter(MotionObservation& observation, bool advanceState = true) noexcept;
+    [[nodiscard]] std::array<float, 3> BiasDegreesPerSecond() const noexcept { return mBiasDps; }
+
+private:
+    std::array<float, 3> mBiasDps{};
+    std::uint32_t mStillSamples = 0U;
+};
+
 class MotionCalibrationAccumulator {
 public:
     void Reset() noexcept;

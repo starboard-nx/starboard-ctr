@@ -1552,10 +1552,13 @@ bool NativeA32WindowSession::RunFrame() {
   // One screen: the whole upper image takes touches for the lower screen.
   const bool singleScreenTouch = static_cast<bool>(singleScreenTouchMapper);
   Sm3dlNativeGame::SettingsMenuRuntime::BeginHostFrame(runFrameCount);
+  // Track persistent VirtualMotion composition only while the guest actively
+  // enables the HID gyroscope (binoculars, cannons, gyro puzzles). Many titles
+  // keep the accelerometer enabled continuously during normal gameplay; leaving
+  // composition active then would let regular right-stick camera turns twist
+  // SensorToVirtual before gyro aiming even begins.
   const bool guestMotionActive =
-      hostServicesStorage &&
-      (hostServicesStorage->HidGyroscopeEnabled() ||
-       hostServicesStorage->HidAccelerometerEnabled());
+      hostServicesStorage && hostServicesStorage->HidGyroscopeEnabled();
   auto physicalInputFrame =
       PollNativeA32Input(window,
                          lowerScreenPictureInPicture || singleScreenTouch,

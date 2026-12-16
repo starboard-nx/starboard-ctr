@@ -77,12 +77,12 @@ ComposedMotion MotionCompositionState::Sample(const std::array<float, 3>& gravit
         next.PhysicalBase = physicalBase;
     }
     const double dt = std::clamp(seconds, 0.001, 0.25);
-    const auto baseDown = Unit(base);
-    const Vector yawAxis{-baseDown[0]*yawRate, -baseDown[1]*yawRate, -baseDown[2]*yawRate};
-    // Local pitch acts on the left, world-up yaw on the right. This factorization
-    // preserves gravity under yaw even when both controls move in the same step.
+    // Only virtual pitch rotates SensorToVirtual. Virtual yaw acts purely
+    // about world up (which leaves gravity invariant), so keeping it out of
+    // SensorToVirtual prevents right-stick horizontal turns from twisting
+    // physical controller pitch into roll or inverting it at 180 degrees.
     const auto step = [&](double t) {
-        return Normalize(Multiply(Multiply(Delta({pitchRate,0,0}, t), next.SensorToVirtual), Delta(yawAxis, t)));
+        return Normalize(Multiply(Delta({pitchRate,0,0}, t), next.SensorToVirtual));
     };
     const auto midpoint = step(dt*0.5), endpoint = step(dt);
     const auto down = Unit(Rotate(midpoint, base));

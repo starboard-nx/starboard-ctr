@@ -96,12 +96,14 @@ struct SwitchSixAxisReader {
   std::array<bool, 4> HandleReady{};
   std::array<uint64_t, 4> LastSamplingNumber{};
   int ActiveHandleIndex = -1;
+  ThreeDsRecomp::Input::SwitchSixAxisBiasFilter BiasFilter{};
 
   void StartLocked() noexcept {
     if (Started) return;
     HandleReady = {};
     LastSamplingNumber = {};
     ActiveHandleIndex = -1;
+    BiasFilter.Reset();
     if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
             &Handles[0], 1, HidNpadIdType_Handheld,
             HidNpadStyleTag_NpadHandheld))) {
@@ -131,6 +133,7 @@ struct SwitchSixAxisReader {
     }
     LastSamplingNumber = {};
     ActiveHandleIndex = -1;
+    BiasFilter.Reset();
     Started = false;
   }
 
@@ -149,6 +152,7 @@ struct SwitchSixAxisReader {
       if (count == 0U) return {};
       if (ActiveHandleIndex != static_cast<int>(index)) {
         ActiveHandleIndex = static_cast<int>(index);
+        BiasFilter.Reset();
         // Seed at the newest sample on handle switch so we don't integrate
         // stale history from before this controller became active.
         LastSamplingNumber[index] = states[0].sampling_number > 0U
@@ -167,9 +171,11 @@ struct SwitchSixAxisReader {
         raw[i].Connected =
             (st.attributes & HidSixAxisSensorAttribute_IsConnected) != 0U;
       }
-      return ThreeDsRecomp::Input::AggregateSwitchSixAxisSamples(
+      auto obs = ThreeDsRecomp::Input::AggregateSwitchSixAxisSamples(
           std::span<const ThreeDsRecomp::Input::SwitchSixAxisRawSample>(raw.data(), n),
           LastSamplingNumber[index], consumeSamples);
+      BiasFilter.Filter(obs, consumeSamples);
+      return obs;
     };
     const auto valid = [](const ThreeDsRecomp::Input::MotionObservation &obs) noexcept {
       return obs.GyroscopeValid || obs.AccelerometerValid;
@@ -664,11 +670,29 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   if (gyroScale != 1.0F) {
     effectiveConfig.ControllerGyroscopeSensitivity *= gyroScale;
   }
+  // Invert physical gyro axes directly rather than mutating NativeAimInvertX/Y,
+  // which also applies to right-stick aiming.
   if (gyroInvX) {
-    effectiveConfig.NativeAimInvertX = !effectiveConfig.NativeAimInvertX;
+    if (host.ControllerMotion.GyroscopeValid) {
+      host.ControllerMotion.GyroscopeDegreesPerSecond[1] =
+          -host.ControllerMotion.GyroscopeDegreesPerSecond[1];
+      host.ControllerMotion.GyroscopeDegreesPerSecond[2] =
+          -host.ControllerMotion.GyroscopeDegreesPerSecond[2];
+    }
+    if (host.ControllerMotion.AccelerometerValid) {
+      host.ControllerMotion.Accelerometer[0] =
+          -host.ControllerMotion.Accelerometer[0];
+    }
   }
   if (gyroInvY) {
-    effectiveConfig.NativeAimInvertY = !effectiveConfig.NativeAimInvertY;
+    if (host.ControllerMotion.GyroscopeValid) {
+      host.ControllerMotion.GyroscopeDegreesPerSecond[0] =
+          -host.ControllerMotion.GyroscopeDegreesPerSecond[0];
+    }
+    if (host.ControllerMotion.AccelerometerValid) {
+      host.ControllerMotion.Accelerometer[2] =
+          -host.ControllerMotion.Accelerometer[2];
+    }
   }
   auto frame = MapNativeControlInput(effectiveConfig, host, aimTransform,
                                      &pollingState.RightStickProfile,

@@ -207,6 +207,47 @@ MotionObservation AggregateSwitchSixAxisSamples(
     return {};
 }
 
+void SwitchSixAxisBiasFilter::Filter(MotionObservation& observation, bool advanceState) noexcept {
+    if (!observation.GyroscopeValid) {
+        return;
+    }
+    const auto& rawGyro = observation.GyroscopeDegreesPerSecond;
+    const float rawSq = rawGyro[0] * rawGyro[0] + rawGyro[1] * rawGyro[1] + rawGyro[2] * rawGyro[2];
+    bool accelNearGravity = true;
+    if (observation.AccelerometerValid) {
+        const auto& a = observation.Accelerometer;
+        const float accelSq = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+        accelNearGravity = accelSq >= 0.81F && accelSq <= 1.21F;
+    }
+    // Only adapt bias when the controller is genuinely stationary (< 4.5 deg/s
+    // total rate and ~1g linear acceleration) for several consecutive samples.
+    constexpr float kStillRateMaxSq = 4.5F * 4.5F;
+    constexpr float kMaxBiasDps = 6.0F;
+    constexpr float kDeadzoneDps = 0.6F;
+    if (advanceState) {
+        if (accelNearGravity && rawSq <= kStillRateMaxSq) {
+            if (mStillSamples < 60U) {
+                ++mStillSamples;
+            }
+            if (mStillSamples >= 6U) {
+                const float alpha = mStillSamples < 24U ? 0.12F : 0.03F;
+                for (std::size_t axis = 0U; axis < 3U; ++axis) {
+                    mBiasDps[axis] = std::clamp(
+                        mBiasDps[axis] + (rawGyro[axis] - mBiasDps[axis]) * alpha,
+                        -kMaxBiasDps, kMaxBiasDps);
+                }
+            }
+        } else {
+            mStillSamples = 0U;
+        }
+    }
+    for (std::size_t axis = 0U; axis < 3U; ++axis) {
+        const float corrected = rawGyro[axis] - mBiasDps[axis];
+        observation.GyroscopeDegreesPerSecond[axis] =
+            std::abs(corrected) < kDeadzoneDps ? 0.0F : corrected;
+    }
+}
+
 void MotionCalibrationAccumulator::Reset() noexcept { *this = {}; }
 
 bool MotionCalibrationAccumulator::Observe(const MotionObservation& observation) noexcept {

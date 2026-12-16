@@ -241,6 +241,39 @@ void TestAutomaticMotionComposition() {
     upsideDown.RestoreGravity({0,1,0});
     Require(NearVector(upsideDown.Sample({0,-1,0}, true, {}, 0,0,1.0/60,true,true).Gravity, {0,1,0}),
             "opposite gravity handoff is singular");
+
+    // Virtual yaw must never twist physical controller pitch into roll.
+    MotionCompositionState yawed;
+    for (int i = 0; i < 60; ++i) {
+        (void)yawed.Sample({0, -1, 0}, true, {}, 0, 90, 1.0 / 60.0, true, true);
+    }
+    const auto pitchAfterYaw = yawed.Sample({0, -1, 0}, true, {45, 0, 0}, 0, 0, 1.0 / 60.0, true, true);
+    Require(NearVector(pitchAfterYaw.AngularVelocity, {45, 0, 0}, 1e-4F) &&
+            NearVector(pitchAfterYaw.Gravity, {0, -1, 0}, 1e-4F),
+            "virtual yaw twisted physical controller pitch into roll");
+
+    // SwitchSixAxisBiasFilter adapts out resting gyro bias without eating real motion.
+    SwitchSixAxisBiasFilter biasFilter;
+    MotionObservation resting;
+    resting.AccelerometerValid = true;
+    resting.GyroscopeValid = true;
+    resting.Accelerometer = {0.0F, -1.0F, 0.0F};
+    for (int i = 0; i < 60; ++i) {
+        resting.GyroscopeDegreesPerSecond = {1.5F, -0.8F, 0.4F};
+        biasFilter.Filter(resting, true);
+    }
+    Require(NearVector(resting.GyroscopeDegreesPerSecond, {0.0F, 0.0F, 0.0F}, 1e-4F),
+            "stationary bias filter did not suppress steady Switch gyro drift");
+    MotionObservation moving;
+    moving.AccelerometerValid = true;
+    moving.GyroscopeValid = true;
+    moving.Accelerometer = {0.0F, -1.0F, 0.0F};
+    moving.GyroscopeDegreesPerSecond = {61.5F, -0.8F, 0.4F};
+    biasFilter.Filter(moving, true);
+    Require(std::abs(moving.GyroscopeDegreesPerSecond[0] - 60.0F) < 0.25F &&
+            std::abs(moving.GyroscopeDegreesPerSecond[1]) < 0.25F &&
+            std::abs(moving.GyroscopeDegreesPerSecond[2]) < 0.25F,
+            "bias filter distorted active physical controller rotation");
 }
 
 } // namespace
