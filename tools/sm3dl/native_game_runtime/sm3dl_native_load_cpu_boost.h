@@ -19,8 +19,8 @@ namespace Sm3dlNativeGame {
 
 class NativeLoadCpuBoost {
   public:
-    // 0.2 s of loading before the mode is asked for.
-    static constexpr uint32_t kOnAfterRefreshes = 12U;
+    // 0.4 s of consecutive zero-draw loading before lowering GPU clocks for FastLoad.
+    static constexpr uint32_t kOnAfterRefreshes = 24U;
     // 30 s: longer than any load; then off until a refresh without loading.
     static constexpr uint32_t kMaximumRefreshes = 1800U;
 

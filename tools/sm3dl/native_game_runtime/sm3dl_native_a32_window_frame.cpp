@@ -3818,6 +3818,16 @@ void NativeA32WindowSession::RunGuestRefresh(
     refreshTraceDraws += draws.size();
     refreshTraceTransfers += displayTransfers.size();
     refreshTraceFills += memoryFills.size();
+#if defined(__SWITCH__)
+    // Restore normal GPU clocks before submitting the first draw after a pure
+    // zero-draw loading screen so the returning scene never renders at 76.8 MHz.
+    if (loadCpuBoostApplied && refreshTraceDraws > 0U) {
+      (void)loadCpuBoost.Observe(false);
+      Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
+      loadCpuBoostApplied = false;
+      ++loadCpuBoostSwitches;
+    }
+#endif
     constexpr bool suppressTopScreenFrontendBackdrop = false;
     bool signaledPicaCompletion = false;
     size_t completionIndex = 0;
@@ -4340,9 +4350,10 @@ void NativeA32WindowSession::RunGuestRefresh(
       processResult.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
           process.OnlyBackgroundThreadsReady());
 #if defined(__SWITCH__)
-  // config/cpu_boost_load: official FastLoad during non-3D area loads (pure
-  // loading screens have <= 8 tiny 2D draws; never lower GPU clock on 3D scenes).
-  const bool pureLoadingRefresh = refreshBoosted && refreshTraceDraws <= 8U;
+  // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to
+  // 76.8 MHz (10x slower when docked), so only activate it during genuinely
+  // dark zero-draw loading refreshes, never during animated 2D screen wipes.
+  const bool pureLoadingRefresh = refreshBoosted && refreshTraceDraws == 0U;
   if (const bool wanted = loadCpuBoost.Observe(pureLoadingRefresh);
       wanted != loadCpuBoostApplied) {
     if (wanted) {
