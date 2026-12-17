@@ -688,6 +688,315 @@ bool NativeA32Memory::RestoreState(const nlohmann::json& state,
     }
 }
 
+namespace {
+
+constexpr uint64_t kMaximumTotalMemoryBytes = 512ULL << 20U;
+
+bool ParseUnsignedU64(const nlohmann::json& value, uint64_t& out) noexcept {
+    if (value.is_number_unsigned()) {
+        out = value.get<uint64_t>();
+        return true;
+    }
+    if (value.is_number_integer()) {
+        const int64_t signedValue = value.get<int64_t>();
+        if (signedValue < 0) {
+            return false;
+        }
+        out = static_cast<uint64_t>(signedValue);
+        return true;
+    }
+    return false;
+}
+
+bool ValidateRegionMetaList(
+    const std::vector<NativeA32MemoryRegionMeta>& regions,
+    size_t maxRegionCount, std::string* error) {
+    if (regions.size() >= maxRegionCount) {
+        if (error != nullptr) {
+            *error = "guest memory has too many regions for its page table";
+        }
+        return false;
+    }
+    uint64_t totalBytes = 0U;
+    std::vector<std::pair<uint32_t, size_t>> spans;
+    spans.reserve(regions.size());
+    for (const auto& region : regions) {
+        if (region.Name.empty()) {
+            if (error != nullptr) {
+                *error = "guest memory region has no name";
+            }
+            return false;
+        }
+        if (!RangeFits(region.BaseAddress, region.Size)) {
+            if (error != nullptr) {
+                *error = "guest memory region has an invalid address range";
+            }
+            return false;
+        }
+        if (region.Size > kMaximumTotalMemoryBytes - totalBytes) {
+            if (error != nullptr) {
+                *error = "guest memory total size exceeds supported limit";
+            }
+            return false;
+        }
+        totalBytes += region.Size;
+        spans.emplace_back(region.BaseAddress, region.Size);
+    }
+    std::sort(spans.begin(), spans.end(),
+              [](const auto& left, const auto& right) {
+                  return left.first < right.first;
+              });
+    for (size_t index = 1U; index < spans.size(); ++index) {
+        const uint64_t previousEnd =
+            static_cast<uint64_t>(spans[index - 1U].first) +
+            spans[index - 1U].second;
+        if (previousEnd > spans[index].first) {
+            if (error != nullptr) {
+                *error = "guest memory regions overlap";
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+nlohmann::json NativeA32Memory::CaptureMetadata() const {
+    if (!MaterializeDeferredWrites()) {
+        throw std::runtime_error("cannot capture deferred guest memory");
+    }
+    nlohmann::json regions = nlohmann::json::array();
+    for (const auto& region : mRegions) {
+        regions.push_back({
+            {"name", region.Name},
+            {"base_address", region.BaseAddress},
+            {"size", region.Bytes.size()},
+            {"writable", region.Writable},
+            {"executable", region.Executable},
+        });
+    }
+    return {
+        {"format", "sm3dl_native_a32_memory_meta_v1"},
+        {"write_generation", WriteGeneration()},
+        {"regions", std::move(regions)},
+    };
+}
+
+bool NativeA32Memory::ForEachRegionBytes(
+    const std::function<bool(size_t index,
+                             const NativeA32MemoryRegionInfo& info,
+                             std::span<const uint8_t> bytes)>& visitor) const {
+    if (!visitor || !MaterializeDeferredWrites()) {
+        return false;
+    }
+    for (size_t index = 0U; index < mRegions.size(); ++index) {
+        const auto& region = mRegions[index];
+        const NativeA32MemoryRegionInfo info{
+            region.Name,
+            region.BaseAddress,
+            region.Bytes.size(),
+            region.Writable,
+            region.Executable,
+        };
+        if (!visitor(index, info,
+                     std::span<const uint8_t>(region.Bytes.data(),
+                                              region.Bytes.size()))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NativeA32Memory::ValidateMetadata(
+    const nlohmann::json& meta,
+    std::vector<NativeA32MemoryRegionMeta>* outRegions,
+    uint64_t* outWriteGeneration, std::string* error) {
+    try {
+        if (!meta.is_object() ||
+            meta.value("format", std::string{}) !=
+                "sm3dl_native_a32_memory_meta_v1" ||
+            !meta.contains("write_generation") ||
+            !meta.contains("regions") || !meta["regions"].is_array()) {
+            SetError(error, "native A32 memory metadata format is invalid");
+            return false;
+        }
+        uint64_t writeGeneration = 0U;
+        if (!ParseUnsignedU64(meta.at("write_generation"), writeGeneration) ||
+            writeGeneration == 0U) {
+            SetError(error, "native A32 memory write generation is invalid");
+            return false;
+        }
+        const auto& encodedRegions = meta.at("regions");
+        if (encodedRegions.size() >= AmbiguousPage - 1U) {
+            SetError(error,
+                     "guest memory has too many regions for its page table");
+            return false;
+        }
+        std::vector<NativeA32MemoryRegionMeta> parsed;
+        parsed.reserve(encodedRegions.size());
+        for (const auto& encoded : encodedRegions) {
+            if (!encoded.is_object() ||
+                !encoded.contains("name") || !encoded["name"].is_string() ||
+                !encoded.contains("base_address") ||
+                !encoded.contains("size") ||
+                !encoded.contains("writable") ||
+                !encoded["writable"].is_boolean() ||
+                !encoded.contains("executable") ||
+                !encoded["executable"].is_boolean()) {
+                SetError(error, "native A32 memory region metadata is invalid");
+                return false;
+            }
+            uint64_t baseAddress64 = 0U;
+            uint64_t size64 = 0U;
+            if (!ParseUnsignedU64(encoded.at("base_address"), baseAddress64) ||
+                baseAddress64 > std::numeric_limits<uint32_t>::max() ||
+                !ParseUnsignedU64(encoded.at("size"), size64) ||
+                size64 > std::numeric_limits<size_t>::max()) {
+                SetError(error, "native A32 memory region metadata is invalid");
+                return false;
+            }
+            NativeA32MemoryRegionMeta region;
+            region.Name = encoded.at("name").get<std::string>();
+            region.BaseAddress = static_cast<uint32_t>(baseAddress64);
+            region.Size = static_cast<size_t>(size64);
+            region.Writable = encoded.at("writable").get<bool>();
+            region.Executable = encoded.at("executable").get<bool>();
+            parsed.push_back(std::move(region));
+        }
+        if (!ValidateRegionMetaList(parsed, AmbiguousPage - 1U, error)) {
+            return false;
+        }
+        if (outRegions != nullptr) {
+            *outRegions = std::move(parsed);
+        }
+        if (outWriteGeneration != nullptr) {
+            *outWriteGeneration = writeGeneration;
+        }
+        return true;
+    } catch (const std::exception& exception) {
+        if (error != nullptr) {
+            *error = std::string("native A32 memory metadata decode failed: ") +
+                     exception.what();
+        }
+        return false;
+    }
+}
+
+bool NativeA32Memory::PrepareInPlaceRestore(
+    const std::vector<NativeA32MemoryRegionMeta>& regions,
+    std::string* error) {
+    if (!ValidateRegionMetaList(regions, AmbiguousPage - 1U, error)) {
+        return false;
+    }
+    GuestMemoryBeforeTableChange();
+    mDeferredWrites.clear();
+    mDeferredPages.clear();
+    mEscapedWritePointers.clear();
+    mEscapedReadPointers.clear();
+    mPendingTracedPointerWrites.clear();
+    mWriteTraceFingerprint = 14695981039346656037ULL;
+    mFastReadMismatchCount = 0U;
+    mLastFastReadMismatchAddress = 0U;
+    mLastFastReadMismatchValue = 0U;
+    mLastCheckedReadMismatchValue = 0U;
+
+    bool layoutMatches = mRegions.size() == regions.size();
+    for (size_t index = 0U; layoutMatches && index < regions.size(); ++index) {
+        const auto& current = mRegions[index];
+        const auto& target = regions[index];
+        layoutMatches = current.BaseAddress == target.BaseAddress &&
+                        current.Bytes.size() == target.Size &&
+                        current.Writable == target.Writable &&
+                        current.Executable == target.Executable;
+    }
+    if (layoutMatches) {
+        // Fast zero-alloc in-place path: keep existing region backing stores
+        // untouched on the heap so zero extra guest RAM is allocated.
+        for (size_t index = 0U; index < regions.size(); ++index) {
+            mRegions[index].Name = regions[index].Name;
+        }
+        return true;
+    }
+
+    // Fallback path: release the page table and old guest RAM first so two
+    // guest RAM copies never coexist simultaneously while reallocating.
+    // mTraceWriteFingerprint and all access observers remain intact on *this.
+    ClearFlatRead();
+    for (auto& group : mFastPageGroups) {
+        group.reset();
+    }
+    mPageRegions.clear();
+    std::vector<Region>{}.swap(mRegions);
+
+    try {
+        mRegions.reserve(regions.size());
+        for (const auto& target : regions) {
+            Region region;
+            region.Name = target.Name;
+            region.BaseAddress = target.BaseAddress;
+            region.Bytes.assign(target.Size, 0U);
+            region.Writable = target.Writable;
+            region.Executable = target.Executable;
+            mRegions.push_back(std::move(region));
+        }
+        return true;
+    } catch (const std::exception& exception) {
+        std::vector<Region>{}.swap(mRegions);
+        if (error != nullptr) {
+            *error = std::string("guest memory restore allocation failed: ") +
+                     exception.what();
+        }
+        return false;
+    }
+}
+
+bool NativeA32Memory::WriteInPlaceRestoreSlice(
+    size_t regionIndex, size_t offset, std::span<const uint8_t> bytes,
+    std::string* error) {
+    if (regionIndex >= mRegions.size()) {
+        SetError(error, "guest memory restore region index is out of range");
+        return false;
+    }
+    auto& region = mRegions[regionIndex];
+    if (offset > region.Bytes.size() ||
+        bytes.size() > region.Bytes.size() - offset) {
+        SetError(error, "guest memory restore slice exceeds region bounds");
+        return false;
+    }
+    if (!bytes.empty()) {
+        std::memcpy(region.Bytes.data() + offset, bytes.data(), bytes.size());
+    }
+    return true;
+}
+
+bool NativeA32Memory::FinishInPlaceRestore(uint64_t writeGeneration,
+                                           std::string* error) {
+    if (writeGeneration == 0U) {
+        SetError(error, "native A32 memory write generation is invalid");
+        return false;
+    }
+    if (!std::is_sorted(mRegions.begin(), mRegions.end(),
+                        [](const Region& left, const Region& right) {
+                            return left.BaseAddress < right.BaseAddress;
+                        })) {
+        std::sort(mRegions.begin(), mRegions.end(),
+                  [](const Region& left, const Region& right) {
+                      return left.BaseAddress < right.BaseAddress;
+                  });
+    }
+    // Advance the certificate epoch while preserving the architectural write
+    // generation via mRangeGenerationBias, matching operator=(NativeA32Memory&&).
+    // RebuildPageTable() stamps every mapped page with CurrentRangeGeneration()
+    // and re-arms preserved watch and write-observation page traps.
+    const uint64_t nextRangeGeneration = CurrentRangeGeneration() + 1U;
+    mRangeGenerationBias = nextRangeGeneration - writeGeneration;
+    mRangeGeneration = nextRangeGeneration;
+    mRangeVersionsValid = mRangeVersionsValid && nextRangeGeneration != 0U;
+    RebuildPageTable();
+    return true;
+}
+
 void NativeA32Memory::SetRangeWatch(
     std::span<const std::pair<uint32_t, uint32_t>> ranges) {
     mWatchRanges.assign(ranges.begin(), ranges.end());

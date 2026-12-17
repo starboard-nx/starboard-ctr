@@ -1118,7 +1118,22 @@ uint64_t NativeA32Process::StateFingerprint() const {
     return hash;
 }
 
-nlohmann::json NativeA32Process::CaptureState() const {
+struct NativeA32Process::DecodedProcessState {
+    sm3dl::recomp::a32::GuestState PrimaryThreadState;
+    NativeA32ThreadStatus PrimaryThreadStatus = NativeA32ThreadStatus::Empty;
+    uint32_t PrimaryThreadPriority = 0;
+    uint32_t PrimaryThreadEntryAddress = 0;
+    uint32_t PrimaryThreadArgument = 0;
+    uint32_t CurrentThreadId = 0;
+    uint32_t TlsBaseAddress = 0;
+    size_t TlsSize = 0;
+    size_t NextTlsOffset = 0;
+    std::deque<SecondaryThread> SecondaryThreads;
+    PendingFallback Fallback;
+};
+
+nlohmann::json NativeA32Process::CaptureStateWithMemory(
+    nlohmann::json memoryState) const {
     nlohmann::json secondaryThreads = nlohmann::json::array();
     for (const auto& thread : mSecondaryThreads) {
         secondaryThreads.push_back({
@@ -1148,7 +1163,7 @@ nlohmann::json NativeA32Process::CaptureState() const {
     };
     return {
         {"format", "sm3dl_native_a32_process_state_v1"},
-        {"memory", mMemory.CaptureState()},
+        {"memory", std::move(memoryState)},
         {"primary_thread_state", EncodeGuestState(mPrimaryThreadState)},
         {"primary_thread_status",
          static_cast<uint32_t>(mPrimaryThreadStatus)},
@@ -1164,6 +1179,187 @@ nlohmann::json NativeA32Process::CaptureState() const {
     };
 }
 
+bool NativeA32Process::DecodeStateWithoutMemory(
+    const nlohmann::json& state,
+    const std::function<bool(uint32_t, size_t)>& isWritable,
+    DecodedProcessState* out, std::string* error) {
+    try {
+        if (!state.is_object() ||
+            state.value("format", std::string{}) !=
+                "sm3dl_native_a32_process_state_v1") {
+            SetError(error, "native A32 process state format is invalid");
+            return false;
+        }
+        DecodedProcessState decoded;
+        if (!DecodeGuestState(state.at("primary_thread_state"),
+                              decoded.PrimaryThreadState)) {
+            SetError(error, "native A32 primary thread state is invalid");
+            return false;
+        }
+        if (!DecodeEnum(state.at("primary_thread_status"),
+                        NativeA32ThreadStatus::Faulted,
+                        decoded.PrimaryThreadStatus)) {
+            SetError(error, "native A32 primary thread status is invalid");
+            return false;
+        }
+        decoded.PrimaryThreadPriority =
+            state.at("primary_thread_priority").get<uint32_t>();
+        decoded.PrimaryThreadEntryAddress =
+            state.at("primary_thread_entry_address").get<uint32_t>();
+        decoded.PrimaryThreadArgument =
+            state.at("primary_thread_argument").get<uint32_t>();
+        const auto& encodedThreads = state.at("secondary_threads");
+        if (!encodedThreads.is_array()) {
+            SetError(error, "native A32 secondary thread state is invalid");
+            return false;
+        }
+        for (const auto& encoded : encodedThreads) {
+            if (!encoded.is_object()) {
+                SetError(error,
+                         "native A32 secondary thread record is invalid");
+                return false;
+            }
+            SecondaryThread thread;
+            thread.Id = encoded.at("id").get<uint32_t>();
+            thread.Priority = encoded.at("priority").get<uint32_t>();
+            thread.EntryAddress =
+                encoded.at("entry_address").get<uint32_t>();
+            thread.Argument = encoded.at("argument").get<uint32_t>();
+            if (thread.Id != decoded.SecondaryThreads.size() + 1U ||
+                !DecodeGuestState(encoded.at("state"), thread.State) ||
+                !DecodeEnum(encoded.at("status"),
+                            NativeA32ThreadStatus::Faulted,
+                            thread.Status)) {
+                SetError(error,
+                         "native A32 secondary thread record is invalid");
+                return false;
+            }
+            decoded.SecondaryThreads.push_back(std::move(thread));
+        }
+        decoded.CurrentThreadId =
+            state.at("current_thread_id").get<uint32_t>();
+        if (decoded.CurrentThreadId > decoded.SecondaryThreads.size()) {
+            SetError(error, "native A32 current thread ID is invalid");
+            return false;
+        }
+        decoded.TlsBaseAddress =
+            state.at("tls_base_address").get<uint32_t>();
+        decoded.TlsSize = state.at("tls_size").get<size_t>();
+        decoded.NextTlsOffset = state.at("next_tls_offset").get<size_t>();
+        bool tlsMapped = decoded.TlsSize == 0U ||
+                         RangeFits(decoded.TlsBaseAddress, decoded.TlsSize);
+        for (size_t offset = 0U; tlsMapped && offset < decoded.TlsSize;
+             offset += 0x200U) {
+            tlsMapped = isWritable(
+                decoded.TlsBaseAddress + static_cast<uint32_t>(offset),
+                std::min(size_t(0x200U), decoded.TlsSize - offset));
+        }
+        if (decoded.NextTlsOffset > decoded.TlsSize || !tlsMapped) {
+            SetError(error, "native A32 TLS state is invalid");
+            return false;
+        }
+
+        const auto& encodedFallback = state.at("pending_fallback");
+        if (!encodedFallback.is_object()) {
+            SetError(error, "native A32 pending host action is invalid");
+            return false;
+        }
+        decoded.Fallback.Active = encodedFallback.at("active").get<bool>();
+        if (!DecodeEnum(encodedFallback.at("action"),
+                        NativeA32HostAction::Fault,
+                        decoded.Fallback.Result.Action)) {
+            SetError(error, "native A32 pending host action is invalid");
+            return false;
+        }
+        if (!encodedFallback.at("resume_pc").is_null()) {
+            decoded.Fallback.Result.ResumePc =
+                encodedFallback.at("resume_pc").get<uint32_t>();
+        }
+        decoded.Fallback.Result.Detail =
+            encodedFallback.at("detail").get<uint32_t>();
+        decoded.Fallback.Result.Error =
+            encodedFallback.at("error").get<std::string>();
+        if (!DecodeEnum(encodedFallback.at("exit_kind"),
+                        sm3dl::recomp::a32::ExitKind::Unsupported,
+                        decoded.Fallback.Exit.kind) ||
+            !DecodeEnum(encodedFallback.at("exit_reason"),
+                        sm3dl::recomp::a32::FallbackReason::MissingBlock,
+                        decoded.Fallback.Exit.fallback)) {
+            SetError(error, "native A32 pending exit state is invalid");
+            return false;
+        }
+        decoded.Fallback.Exit.pc =
+            encodedFallback.at("exit_pc").get<uint32_t>();
+        decoded.Fallback.Exit.detail =
+            encodedFallback.at("exit_detail").get<uint32_t>();
+
+        if (out != nullptr) {
+            *out = std::move(decoded);
+        }
+        return true;
+    } catch (const std::exception& exception) {
+        if (error != nullptr) {
+            *error = std::string("native A32 process state decode failed: ") +
+                     exception.what();
+        }
+        return false;
+    }
+}
+
+nlohmann::json NativeA32Process::CaptureState() const {
+    return CaptureStateWithMemory(mMemory.CaptureState());
+}
+
+nlohmann::json NativeA32Process::CaptureStateWithoutMemory() const {
+    return CaptureStateWithMemory(mMemory.CaptureMetadata());
+}
+
+bool NativeA32Process::ValidateMetadataWithoutMemory(
+    const nlohmann::json& state,
+    const std::vector<NativeA32MemoryRegionMeta>& memoryRegions,
+    std::string* error) {
+    const auto isWritable = [&memoryRegions](uint32_t address, size_t size) {
+        if (!RangeFits(address, size)) {
+            return false;
+        }
+        const uint64_t end = static_cast<uint64_t>(address) + size;
+        for (const auto& region : memoryRegions) {
+            if (region.Writable && address >= region.BaseAddress &&
+                end <=
+                    static_cast<uint64_t>(region.BaseAddress) + region.Size) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return DecodeStateWithoutMemory(state, isWritable, nullptr, error);
+}
+
+bool NativeA32Process::RestoreStateWithoutMemory(const nlohmann::json& state,
+                                                 std::string* error) {
+    DecodedProcessState decoded;
+    const auto isWritable = [this](uint32_t address, size_t size) {
+        return mMemory.IsWritable(address, size);
+    };
+    if (!DecodeStateWithoutMemory(state, isWritable, &decoded, error)) {
+        return false;
+    }
+    mPrimaryThreadState = decoded.PrimaryThreadState;
+    mPrimaryThreadStatus = decoded.PrimaryThreadStatus;
+    mPrimaryThreadPriority = decoded.PrimaryThreadPriority;
+    mPrimaryThreadEntryAddress = decoded.PrimaryThreadEntryAddress;
+    mPrimaryThreadArgument = decoded.PrimaryThreadArgument;
+    mCurrentThreadId = decoded.CurrentThreadId;
+    mYieldingThread.reset();
+    mTlsBaseAddress = decoded.TlsBaseAddress;
+    mTlsSize = decoded.TlsSize;
+    mNextTlsOffset = decoded.NextTlsOffset;
+    mSecondaryThreads = std::move(decoded.SecondaryThreads);
+    mPendingFallback = std::move(decoded.Fallback);
+    mTimingStats = {};
+    return true;
+}
+
 bool NativeA32Process::RestoreState(const nlohmann::json& state,
                                     std::string* error) {
     try {
@@ -1177,110 +1373,28 @@ bool NativeA32Process::RestoreState(const nlohmann::json& state,
         if (!stagedMemory.RestoreState(state.at("memory"), error)) {
             return false;
         }
-        sm3dl::recomp::a32::GuestState primaryState;
-        if (!DecodeGuestState(state.at("primary_thread_state"),
-                              primaryState)) {
-            SetError(error, "native A32 primary thread state is invalid");
+        DecodedProcessState decoded;
+        const auto isWritable = [&stagedMemory](uint32_t address, size_t size) {
+            return stagedMemory.IsWritable(address, size);
+        };
+        if (!DecodeStateWithoutMemory(state, isWritable, &decoded, error)) {
             return false;
         }
-        NativeA32ThreadStatus primaryStatus;
-        if (!DecodeEnum(state.at("primary_thread_status"),
-                        NativeA32ThreadStatus::Faulted, primaryStatus)) {
-            SetError(error, "native A32 primary thread status is invalid");
-            return false;
-        }
-        std::deque<SecondaryThread> secondaryThreads;
-        const auto& encodedThreads = state.at("secondary_threads");
-        if (!encodedThreads.is_array()) {
-            SetError(error, "native A32 secondary thread state is invalid");
-            return false;
-        }
-        for (const auto& encoded : encodedThreads) {
-            SecondaryThread thread;
-            thread.Id = encoded.at("id").get<uint32_t>();
-            thread.Priority = encoded.at("priority").get<uint32_t>();
-            thread.EntryAddress =
-                encoded.at("entry_address").get<uint32_t>();
-            thread.Argument = encoded.at("argument").get<uint32_t>();
-            if (thread.Id != secondaryThreads.size() + 1U ||
-                !DecodeGuestState(encoded.at("state"), thread.State) ||
-                !DecodeEnum(encoded.at("status"),
-                            NativeA32ThreadStatus::Faulted,
-                            thread.Status)) {
-                SetError(error,
-                         "native A32 secondary thread record is invalid");
-                return false;
-            }
-            secondaryThreads.push_back(std::move(thread));
-        }
-        const uint32_t currentThreadId =
-            state.at("current_thread_id").get<uint32_t>();
-        if (currentThreadId > secondaryThreads.size()) {
-            SetError(error, "native A32 current thread ID is invalid");
-            return false;
-        }
-        const uint32_t tlsBaseAddress =
-            state.at("tls_base_address").get<uint32_t>();
-        const size_t tlsSize = state.at("tls_size").get<size_t>();
-        const size_t nextTlsOffset =
-            state.at("next_tls_offset").get<size_t>();
-        bool tlsMapped = tlsSize == 0U || RangeFits(tlsBaseAddress, tlsSize);
-        for (size_t offset = 0; tlsMapped && offset < tlsSize; offset += 0x200U)
-            tlsMapped = stagedMemory.IsWritable(tlsBaseAddress + static_cast<uint32_t>(offset),
-                                                std::min(size_t(0x200U), tlsSize - offset));
-        if (nextTlsOffset > tlsSize || !tlsMapped) {
-            SetError(error, "native A32 TLS state is invalid");
-            return false;
-        }
-
-        PendingFallback pendingFallback;
-        const auto& encodedFallback = state.at("pending_fallback");
-        pendingFallback.Active = encodedFallback.at("active").get<bool>();
-        if (!DecodeEnum(encodedFallback.at("action"),
-                        NativeA32HostAction::Fault,
-                        pendingFallback.Result.Action)) {
-            SetError(error, "native A32 pending host action is invalid");
-            return false;
-        }
-        if (!encodedFallback.at("resume_pc").is_null()) {
-            pendingFallback.Result.ResumePc =
-                encodedFallback.at("resume_pc").get<uint32_t>();
-        }
-        pendingFallback.Result.Detail =
-            encodedFallback.at("detail").get<uint32_t>();
-        pendingFallback.Result.Error =
-            encodedFallback.at("error").get<std::string>();
-        if (!DecodeEnum(encodedFallback.at("exit_kind"),
-                        sm3dl::recomp::a32::ExitKind::Unsupported,
-                        pendingFallback.Exit.kind) ||
-            !DecodeEnum(encodedFallback.at("exit_reason"),
-                        sm3dl::recomp::a32::FallbackReason::MissingBlock,
-                        pendingFallback.Exit.fallback)) {
-            SetError(error, "native A32 pending exit state is invalid");
-            return false;
-        }
-        pendingFallback.Exit.pc =
-            encodedFallback.at("exit_pc").get<uint32_t>();
-        pendingFallback.Exit.detail =
-            encodedFallback.at("exit_detail").get<uint32_t>();
 
         stagedMemory.PreserveAccessObserversFrom(mMemory);
         mMemory = std::move(stagedMemory);
-        mPrimaryThreadState = primaryState;
-        mPrimaryThreadStatus = primaryStatus;
-        mPrimaryThreadPriority =
-            state.at("primary_thread_priority").get<uint32_t>();
-        mPrimaryThreadEntryAddress =
-            state.at("primary_thread_entry_address").get<uint32_t>();
-        mPrimaryThreadArgument =
-            state.at("primary_thread_argument").get<uint32_t>();
-        mCurrentThreadId = currentThreadId;
+        mPrimaryThreadState = decoded.PrimaryThreadState;
+        mPrimaryThreadStatus = decoded.PrimaryThreadStatus;
+        mPrimaryThreadPriority = decoded.PrimaryThreadPriority;
+        mPrimaryThreadEntryAddress = decoded.PrimaryThreadEntryAddress;
+        mPrimaryThreadArgument = decoded.PrimaryThreadArgument;
+        mCurrentThreadId = decoded.CurrentThreadId;
         mYieldingThread.reset();
-        mTlsBaseAddress = tlsBaseAddress;
-        mTlsSize = tlsSize;
-        mNextTlsOffset = nextTlsOffset;
-        mSecondaryThreads = std::move(secondaryThreads);
-        mPendingFallback = std::move(pendingFallback);
+        mTlsBaseAddress = decoded.TlsBaseAddress;
+        mTlsSize = decoded.TlsSize;
+        mNextTlsOffset = decoded.NextTlsOffset;
+        mSecondaryThreads = std::move(decoded.SecondaryThreads);
+        mPendingFallback = std::move(decoded.Fallback);
         mTimingStats = {};
         return true;
     } catch (const std::exception& exception) {

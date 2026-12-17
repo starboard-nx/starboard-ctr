@@ -992,4 +992,850 @@ bool CtrSaveJournal::MoveSaveAsideForFormat() {
     return true;
 }
 
+std::set<std::string> CtrSaveJournal::PendingAndStrandedRelativePaths() const {
+    std::set<std::string> relatives;
+    const auto collect = [&](const std::string& key) {
+        const std::filesystem::path full(key);
+        if (!CtrPathWithin(mDirectory, full)) return;
+        const auto rel = full.lexically_normal().lexically_relative(mDirectory).generic_string();
+        if (IsValidCtrSaveSnapshotRelativePath(rel)) {
+            relatives.insert(rel);
+        }
+    };
+    for (const auto& [key, transaction] : mPending) {
+        static_cast<void>(transaction);
+        collect(key);
+    }
+    for (const auto& key : mStranded) {
+        collect(key);
+    }
+    return relatives;
+}
+
+void CtrSaveJournal::ResetAfterExternalRestore() {
+    mPending.clear();
+    mStranded.clear();
+    mBackedUp.clear();
+    mGeneration.clear();
+    mGenerationRegistered = false;
+    mRecovered = true;
+}
+
+namespace {
+
+void SetSaveSafetyError(std::string* error, const std::string& message) {
+    if (error != nullptr) {
+        *error = message;
+    }
+}
+
+bool ReadUint8Bytes(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) return false;
+    const std::streamsize size = input.tellg();
+    if (size < 0) return false;
+    bytes.resize(static_cast<size_t>(size));
+    input.seekg(0, std::ios::beg);
+    if (size > 0 && !input.read(reinterpret_cast<char*>(bytes.data()), size)) {
+        bytes.clear();
+        return false;
+    }
+    return !input.bad();
+}
+
+bool WriteAndVerifyBytes(const std::filesystem::path& destination,
+                         std::span<const uint8_t> bytes,
+                         uint64_t expectedFnv1a64) {
+    std::error_code error;
+    if (!destination.parent_path().empty()) {
+        std::filesystem::create_directories(destination.parent_path(), error);
+        if (error) return false;
+    }
+    {
+        std::ofstream output(destination, std::ios::binary | std::ios::trunc);
+        if (!output) return false;
+        if (!bytes.empty()) {
+            output.write(reinterpret_cast<const char*>(bytes.data()),
+                         static_cast<std::streamsize>(bytes.size()));
+        }
+        output.flush();
+        output.close();
+        if (!output) {
+            std::filesystem::remove(destination, error);
+            return false;
+        }
+    }
+    if (gCopyFault) gCopyFault(destination);
+    std::vector<uint8_t> readBack;
+    const bool verified = ReadUint8Bytes(destination, readBack) &&
+                          readBack.size() == bytes.size() &&
+                          CtrSaveFnv1a64(readBack) == expectedFnv1a64;
+    if (!verified) {
+        std::fprintf(stderr,
+                     "SM3DL_SAVE_VERIFY_MISMATCH %s (%zu of %zu bytes; staged copy discarded)\n",
+                     destination.string().c_str(), readBack.size(), bytes.size());
+        std::filesystem::remove(destination, error);
+        return false;
+    }
+    if (!SyncToDisk(destination, false)) {
+        std::filesystem::remove(destination, error);
+        return false;
+    }
+    return true;
+}
+
+std::optional<std::pair<std::string, unsigned>> ParsePreloadGeneration(const std::string& name) {
+    static constexpr std::string_view kPrefix = "preload-";
+    if (!name.starts_with(kPrefix)) return std::nullopt;
+    return ParseGeneration(name.substr(kPrefix.size()));
+}
+
+std::vector<std::string> ReadPreloadBackupOrder(const std::filesystem::path& backupRoot) {
+    std::vector<std::string> names;
+    std::ifstream input(backupRoot / std::string(kCtrSavePreloadBackupOrderFile));
+    for (std::string line; std::getline(input, line);) {
+        if (ParsePreloadGeneration(line)) names.push_back(line);
+    }
+    return names;
+}
+
+void AppendPreloadBackupOrder(const std::filesystem::path& backupRoot, const std::string& name) {
+    std::ofstream output(backupRoot / std::string(kCtrSavePreloadBackupOrderFile), std::ios::app);
+    output << name << '\n';
+}
+
+void PruneCtrPreloadBackups(const std::filesystem::path& backupRoot, size_t keep,
+                            const std::filesystem::path& keepGeneration) {
+    struct Generation {
+        std::tuple<long, std::string, unsigned> Order;
+        std::filesystem::path Path;
+        std::set<std::string> Files;
+        bool Protected = false;
+    };
+    const auto order = ReadPreloadBackupOrder(backupRoot);
+    std::vector<Generation> generations;
+    std::error_code error;
+    for (std::filesystem::directory_iterator entry(backupRoot, error), end; !error && entry != end;
+         entry.increment(error)) {
+        std::error_code typeError;
+        if (!entry->is_directory(typeError)) continue;
+        const auto name = entry->path().filename().string();
+        const auto parsed = ParsePreloadGeneration(name);
+        if (!parsed) continue;
+        const auto listed = std::find(order.begin(), order.end(), name);
+        const long rank = listed == order.end() ? -1L : static_cast<long>(listed - order.begin());
+        generations.push_back({{rank, parsed->first, parsed->second},
+                               entry->path(),
+                               FilesIn(entry->path(), false),
+                               !keepGeneration.empty() &&
+                                   keepGeneration.filename() == entry->path().filename()});
+    }
+    std::sort(generations.begin(), generations.end(),
+              [](const Generation& a, const Generation& b) { return a.Order < b.Order; });
+    size_t index = 0U;
+    while (generations.size() > keep && index + 1U < generations.size()) {
+        const bool coveredLater = std::all_of(
+            generations[index].Files.begin(), generations[index].Files.end(),
+            [&](const std::string& file) {
+                return std::any_of(generations.begin() + static_cast<std::ptrdiff_t>(index + 1U),
+                                   generations.end(),
+                                   [&](const Generation& later) { return later.Files.contains(file); });
+            });
+        if (generations[index].Protected || !coveredLater) {
+            ++index;
+            continue;
+        }
+        std::error_code removeError;
+        std::filesystem::remove_all(generations[index].Path, removeError);
+        if (removeError) {
+            ++index;
+            continue;
+        }
+        std::error_code formatError;
+        std::filesystem::remove(CtrSaveFormatPath(generations[index].Path), formatError);
+        generations.erase(generations.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+}
+
+void RemoveEmptySubdirectories(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> directories;
+    std::error_code error;
+    if (!std::filesystem::is_directory(root, error) || error) return;
+    for (std::filesystem::recursive_directory_iterator entry(root, error), end;
+         !error && entry != end; entry.increment(error)) {
+        std::error_code typeError;
+        if (entry->is_directory(typeError) && !typeError) {
+            directories.push_back(entry->path());
+        }
+    }
+    std::sort(directories.begin(), directories.end(),
+              [](const std::filesystem::path& a, const std::filesystem::path& b) {
+                  return a.native().size() > b.native().size();
+              });
+    for (const auto& directory : directories) {
+        std::error_code emptyError;
+        if (std::filesystem::is_empty(directory, emptyError) && !emptyError) {
+            std::filesystem::remove(directory, emptyError);
+        }
+    }
+}
+
+bool MoveOrCopyFileOut(const std::filesystem::path& source,
+                       const std::filesystem::path& destination) {
+    std::error_code error;
+    if (!destination.parent_path().empty()) {
+        std::filesystem::create_directories(destination.parent_path(), error);
+        if (error) return false;
+    }
+    RenamePath(source, destination, error);
+    if (!error) return true;
+    if (!CopyBytes(source, destination)) return false;
+    error.clear();
+    std::filesystem::remove(source, error);
+    return !error;
+}
+
+} // namespace
+
+uint64_t CtrSaveFnv1a64(std::span<const uint8_t> bytes) noexcept {
+    uint64_t hash = 0xCBF29CE484222325ULL;
+    for (const uint8_t byte : bytes) {
+        hash ^= byte;
+        hash *= 0x100000001B3ULL;
+    }
+    return hash;
+}
+
+bool IsValidCtrSaveSnapshotRelativePath(std::string_view relativePath) noexcept {
+    if (relativePath.empty()) return false;
+    if (relativePath.front() == '/' || relativePath.front() == '\\') return false;
+    if (relativePath.size() >= 2U && relativePath[1] == ':') return false;
+    for (const char ch : relativePath) {
+        if (ch == '\\' || ch == '\0') return false;
+    }
+    std::string_view lastComponent;
+    size_t start = 0U;
+    while (start <= relativePath.size()) {
+        const size_t slash = relativePath.find('/', start);
+        const std::string_view component =
+            slash == std::string_view::npos ? relativePath.substr(start)
+                                            : relativePath.substr(start, slash - start);
+        if (component.empty() || component == "." || component == "..") return false;
+        lastComponent = component;
+        if (slash == std::string_view::npos) break;
+        start = slash + 1U;
+    }
+    if (lastComponent.empty() || IsAnyJournalName(std::string(lastComponent))) return false;
+    const std::filesystem::path parsed(relativePath);
+    return !parsed.has_root_name() && !parsed.has_root_directory() && !parsed.is_absolute();
+}
+
+bool CaptureCtrSaveDataSnapshot(const std::filesystem::path& saveDir,
+                                CtrSaveJournal* journal,
+                                CtrSaveDataSnapshot* out,
+                                std::string* error) {
+    if (out == nullptr) {
+        SetSaveSafetyError(error, "save data snapshot output pointer is null");
+        return false;
+    }
+    *out = {};
+    if (saveDir.empty()) {
+        SetSaveSafetyError(error, "save directory is empty");
+        return false;
+    }
+    const auto root = CtrLexicalDirectory(saveDir);
+    if (journal != nullptr) {
+        journal->RecoverOnce();
+    }
+    std::error_code fsError;
+    const bool rootExists = std::filesystem::exists(root, fsError);
+    if (fsError) {
+        SetSaveSafetyError(error, "cannot inspect save directory: " + fsError.message());
+        return false;
+    }
+    if (rootExists && !std::filesystem::is_directory(root, fsError)) {
+        SetSaveSafetyError(error, "save path is not a directory");
+        return false;
+    }
+    if (fsError) {
+        SetSaveSafetyError(error, "cannot stat save directory: " + fsError.message());
+        return false;
+    }
+
+    std::set<std::string> relativePaths;
+    if (rootExists) {
+        for (std::filesystem::recursive_directory_iterator entry(root, fsError), end;
+             !fsError && entry != end; entry.increment(fsError)) {
+            std::error_code typeError;
+            if (entry->is_regular_file(typeError) && !typeError &&
+                !IsAnyJournalName(entry->path().filename().string())) {
+                relativePaths.insert(entry->path().lexically_relative(root).generic_string());
+            }
+        }
+        if (fsError) {
+            SetSaveSafetyError(error, "cannot enumerate save directory: " + fsError.message());
+            return false;
+        }
+    }
+    if (journal != nullptr) {
+        for (const auto& relative : journal->PendingAndStrandedRelativePaths()) {
+            const auto canonical = root / std::filesystem::path(relative);
+            const auto active = journal->Covers(canonical) ? journal->ActivePath(canonical) : canonical;
+            std::error_code activeError;
+            if (std::filesystem::is_regular_file(active, activeError) && !activeError) {
+                relativePaths.insert(relative);
+            }
+        }
+    }
+    if (relativePaths.size() > kMaximumCtrSaveSnapshotFiles) {
+        SetSaveSafetyError(error, "save directory exceeds maximum snapshot file count");
+        return false;
+    }
+
+    uint64_t totalBytes = 0U;
+    out->Files.reserve(relativePaths.size());
+    for (const auto& relative : relativePaths) {
+        if (!IsValidCtrSaveSnapshotRelativePath(relative) ||
+            !CtrArchivePathContained(root, std::filesystem::path(relative))) {
+            SetSaveSafetyError(error, "invalid save file path during snapshot capture: " + relative);
+            return false;
+        }
+        const auto canonical = root / std::filesystem::path(relative);
+        const auto active =
+            (journal != nullptr && journal->Covers(canonical)) ? journal->ActivePath(canonical) : canonical;
+        CtrSaveFileEntry entry;
+        entry.RelativePath = relative;
+        if (!ReadUint8Bytes(active, entry.Bytes)) {
+            SetSaveSafetyError(error, "cannot read save file for snapshot: " + active.string());
+            return false;
+        }
+        if (entry.Bytes.size() > kMaximumCtrSaveSnapshotTotalBytes - totalBytes) {
+            SetSaveSafetyError(error, "save directory exceeds maximum snapshot size");
+            return false;
+        }
+        totalBytes += entry.Bytes.size();
+        entry.Fnv1a64 = CtrSaveFnv1a64(entry.Bytes);
+        out->Files.push_back(std::move(entry));
+    }
+
+    const auto formatPath = CtrSaveFormatPath(root);
+    std::error_code formatError;
+    if (std::filesystem::is_regular_file(formatPath, formatError) && !formatError) {
+        std::vector<uint8_t> formatBytes;
+        if (!ReadUint8Bytes(formatPath, formatBytes)) {
+            SetSaveSafetyError(error, "cannot read save .format file: " + formatPath.string());
+            return false;
+        }
+        out->FormatText.emplace(reinterpret_cast<const char*>(formatBytes.data()), formatBytes.size());
+    }
+
+    out->Present = !out->Files.empty() || out->FormatText.has_value();
+    return true;
+}
+
+bool CreateCtrPreloadSaveBackup(const std::filesystem::path& saveDir,
+                                CtrSaveJournal* journal,
+                                std::filesystem::path* outBackupDir,
+                                std::string* error) {
+    if (outBackupDir == nullptr) {
+        SetSaveSafetyError(error, "pre-load backup output path is null");
+        return false;
+    }
+    outBackupDir->clear();
+    if (saveDir.empty()) {
+        SetSaveSafetyError(error, "save directory is empty");
+        return false;
+    }
+    const auto root = CtrLexicalDirectory(saveDir);
+    CtrSaveDataSnapshot current;
+    if (!CaptureCtrSaveDataSnapshot(root, journal, &current, error)) {
+        return false;
+    }
+
+    const auto backupRoot = CtrSaveBackupRoot(root);
+    std::error_code dirError;
+    std::filesystem::create_directories(backupRoot, dirError);
+    if (dirError) {
+        SetSaveSafetyError(error, "cannot create save backup root: " + dirError.message());
+        return false;
+    }
+    const auto backupDir = UnusedPath(backupRoot, "preload-" + Timestamp());
+    std::filesystem::create_directories(backupDir, dirError);
+    if (dirError) {
+        SetSaveSafetyError(error, "cannot create pre-load save backup directory: " + dirError.message());
+        return false;
+    }
+
+    const auto cleanupFailedBackup = [&]() {
+        std::error_code cleanupError;
+        std::filesystem::remove_all(backupDir, cleanupError);
+        std::filesystem::remove(CtrSaveFormatPath(backupDir), cleanupError);
+        std::filesystem::remove(
+            WithSuffix(CtrSaveFormatPath(backupDir), kCtrSaveJournalTemporarySuffix), cleanupError);
+    };
+
+    for (const auto& entry : current.Files) {
+        const auto dst = backupDir / std::filesystem::path(entry.RelativePath);
+        const auto tmp = WithSuffix(dst, kCtrSaveJournalTemporarySuffix);
+        if (!WriteAndVerifyBytes(tmp, entry.Bytes, entry.Fnv1a64)) {
+            cleanupFailedBackup();
+            SetSaveSafetyError(error, "pre-load save backup verification failed: " + entry.RelativePath);
+            return false;
+        }
+        if (!ReplaceCtrSaveFile(tmp, dst)) {
+            std::error_code removeError;
+            std::filesystem::remove(tmp, removeError);
+            cleanupFailedBackup();
+            SetSaveSafetyError(error, "pre-load save backup install failed: " + entry.RelativePath);
+            return false;
+        }
+    }
+
+    if (current.FormatText.has_value()) {
+        const auto formatDst = CtrSaveFormatPath(backupDir);
+        const auto formatTmp = WithSuffix(formatDst, kCtrSaveJournalTemporarySuffix);
+        const std::span<const uint8_t> formatSpan(
+            reinterpret_cast<const uint8_t*>(current.FormatText->data()),
+            current.FormatText->size());
+        if (!WriteAndVerifyBytes(formatTmp, formatSpan, CtrSaveFnv1a64(formatSpan)) ||
+            !ReplaceCtrSaveFile(formatTmp, formatDst)) {
+            std::error_code removeError;
+            std::filesystem::remove(formatTmp, removeError);
+            cleanupFailedBackup();
+            SetSaveSafetyError(error, "pre-load save backup .format verification failed");
+            return false;
+        }
+    }
+
+    SyncToDisk(backupDir, true);
+    SyncToDisk(backupRoot, true);
+    AppendPreloadBackupOrder(backupRoot, backupDir.filename().string());
+    PruneCtrPreloadBackups(backupRoot, kCtrSaveBackupGenerations, backupDir);
+    *outBackupDir = backupDir;
+    return true;
+}
+
+bool RestoreCtrSaveDataFromBackup(const std::filesystem::path& saveDir,
+                                  const std::filesystem::path& backupDir,
+                                  CtrSaveJournal* journal,
+                                  std::string* error) {
+    if (saveDir.empty() || backupDir.empty()) {
+        SetSaveSafetyError(error, "save restore paths are empty");
+        return false;
+    }
+    const auto root = CtrLexicalDirectory(saveDir);
+    const auto backup = CtrLexicalDirectory(backupDir);
+    std::error_code fsError;
+    if (!std::filesystem::is_directory(backup, fsError) || fsError) {
+        SetSaveSafetyError(error, "backup directory does not exist: " + backup.string());
+        return false;
+    }
+    const auto backupFiles = FilesIn(backup, false);
+    for (const auto& relative : backupFiles) {
+        if (!IsValidCtrSaveSnapshotRelativePath(relative) ||
+            !CtrArchivePathContained(root, std::filesystem::path(relative))) {
+            SetSaveSafetyError(error, "invalid relative path in save backup: " + relative);
+            return false;
+        }
+    }
+
+    std::filesystem::create_directories(root, fsError);
+    if (fsError) {
+        SetSaveSafetyError(error, "cannot create save directory during backup restore: " + fsError.message());
+        return false;
+    }
+
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> stagedFiles;
+    stagedFiles.reserve(backupFiles.size());
+    const auto cleanupStaged = [&](const std::filesystem::path& stagedFormat) {
+        std::error_code cleanupError;
+        for (const auto& [tmp, dst] : stagedFiles) {
+            static_cast<void>(dst);
+            std::filesystem::remove(tmp, cleanupError);
+        }
+        if (!stagedFormat.empty()) {
+            std::filesystem::remove(stagedFormat, cleanupError);
+        }
+    };
+
+    for (const auto& relative : backupFiles) {
+        const auto src = backup / std::filesystem::path(relative);
+        const auto dst = root / std::filesystem::path(relative);
+        std::vector<uint8_t> srcBytes;
+        if (!ReadUint8Bytes(src, srcBytes)) {
+            cleanupStaged({});
+            SetSaveSafetyError(error, "cannot read backup file: " + src.string());
+            return false;
+        }
+        std::error_code dstError;
+        if (std::filesystem::is_regular_file(dst, dstError) && !dstError) {
+            std::vector<uint8_t> existingBytes;
+            if (ReadUint8Bytes(dst, existingBytes) && existingBytes == srcBytes) {
+                continue;
+            }
+        }
+        const auto tmp = WithSuffix(dst, kCtrSaveJournalTemporarySuffix);
+        if (!WriteAndVerifyBytes(tmp, srcBytes, CtrSaveFnv1a64(srcBytes))) {
+            cleanupStaged({});
+            SetSaveSafetyError(error, "cannot stage backup file: " + relative);
+            return false;
+        }
+        stagedFiles.emplace_back(tmp, dst);
+    }
+
+    const auto backupFormat = CtrSaveFormatPath(backup);
+    const auto dstFormat = CtrSaveFormatPath(root);
+    std::error_code formatCheckError;
+    const bool hasBackupFormat =
+        std::filesystem::is_regular_file(backupFormat, formatCheckError) && !formatCheckError;
+    std::filesystem::path stagedFormat;
+    if (hasBackupFormat) {
+        std::vector<uint8_t> srcFormatBytes;
+        if (!ReadUint8Bytes(backupFormat, srcFormatBytes)) {
+            cleanupStaged({});
+            SetSaveSafetyError(error, "cannot read backup .format file");
+            return false;
+        }
+        bool formatMatches = false;
+        std::error_code dstFormatError;
+        if (std::filesystem::is_regular_file(dstFormat, dstFormatError) && !dstFormatError) {
+            std::vector<uint8_t> dstFormatBytes;
+            formatMatches = ReadUint8Bytes(dstFormat, dstFormatBytes) && dstFormatBytes == srcFormatBytes;
+        }
+        if (!formatMatches) {
+            stagedFormat = WithSuffix(dstFormat, kCtrSaveJournalTemporarySuffix);
+            if (!WriteAndVerifyBytes(stagedFormat, srcFormatBytes, CtrSaveFnv1a64(srcFormatBytes))) {
+                cleanupStaged({});
+                SetSaveSafetyError(error, "cannot stage backup .format file");
+                return false;
+            }
+        }
+    }
+
+    bool ok = true;
+    std::string firstError;
+    for (const auto& [tmp, dst] : stagedFiles) {
+        if (!ReplaceCtrSaveFile(tmp, dst)) {
+            ok = false;
+            if (firstError.empty()) {
+                firstError = "failed to restore save file from backup: " + dst.string();
+            }
+            std::error_code removeError;
+            std::filesystem::remove(tmp, removeError);
+        }
+    }
+
+    if (hasBackupFormat && !stagedFormat.empty()) {
+        if (!ReplaceCtrSaveFile(stagedFormat, dstFormat)) {
+            ok = false;
+            if (firstError.empty()) {
+                firstError = "failed to restore save .format file from backup";
+            }
+            std::error_code removeError;
+            std::filesystem::remove(stagedFormat, removeError);
+        }
+    } else if (!hasBackupFormat) {
+        std::error_code removeError;
+        std::filesystem::remove(dstFormat, removeError);
+        if (removeError && removeError != std::errc::no_such_file_or_directory) {
+            ok = false;
+            if (firstError.empty()) {
+                firstError = "failed to remove extra save .format file during rollback";
+            }
+        }
+    }
+
+    std::vector<std::filesystem::path> filesToRemove;
+    std::error_code walkError;
+    for (std::filesystem::recursive_directory_iterator entry(root, walkError), end;
+         !walkError && entry != end; entry.increment(walkError)) {
+        std::error_code typeError;
+        if (!entry->is_regular_file(typeError) || typeError) continue;
+        const auto filename = entry->path().filename().string();
+        if (IsAnyJournalName(filename)) {
+            filesToRemove.push_back(entry->path());
+            continue;
+        }
+        const auto rel = entry->path().lexically_relative(root).generic_string();
+        if (!backupFiles.contains(rel)) {
+            filesToRemove.push_back(entry->path());
+        }
+    }
+    if (walkError) {
+        ok = false;
+        if (firstError.empty()) {
+            firstError = "failed to scan save directory during backup restore: " + walkError.message();
+        }
+    }
+    for (const auto& path : filesToRemove) {
+        std::error_code removeError;
+        std::filesystem::remove(path, removeError);
+        if (removeError && removeError != std::errc::no_such_file_or_directory) {
+            ok = false;
+            if (firstError.empty()) {
+                firstError = "failed to remove extra file during backup restore: " + path.string();
+            }
+        }
+    }
+    RemoveEmptySubdirectories(root);
+    SyncToDisk(root, true);
+    if (journal != nullptr) {
+        journal->ResetAfterExternalRestore();
+    }
+    if (!ok) {
+        SetSaveSafetyError(error, firstError);
+    }
+    return ok;
+}
+
+bool ApplyCtrSaveDataSnapshotAtomically(const std::filesystem::path& saveDir,
+                                        const CtrSaveDataSnapshot& snapshot,
+                                        CtrSaveJournal* journal,
+                                        const std::filesystem::path& preloadBackupDir,
+                                        std::string* error) {
+    // Phase 1: validate every entry path, size, and FNV-1a checksum BEFORE touching disk.
+    if (saveDir.empty()) {
+        SetSaveSafetyError(error, "save directory is empty");
+        return false;
+    }
+    if (!snapshot.Present) {
+        SetSaveSafetyError(error, "save data snapshot is not present");
+        return false;
+    }
+    if (snapshot.Files.size() > kMaximumCtrSaveSnapshotFiles) {
+        SetSaveSafetyError(error, "save data snapshot exceeds maximum file count");
+        return false;
+    }
+    const auto root = CtrLexicalDirectory(saveDir);
+    std::error_code checkError;
+    const bool rootExisted = std::filesystem::exists(root, checkError);
+    if (checkError) {
+        SetSaveSafetyError(error, "cannot inspect save directory: " + checkError.message());
+        return false;
+    }
+    if (rootExisted && !std::filesystem::is_directory(root, checkError)) {
+        SetSaveSafetyError(error, "save path is not a directory");
+        return false;
+    }
+    if (checkError) {
+        SetSaveSafetyError(error, "cannot stat save directory: " + checkError.message());
+        return false;
+    }
+    if (!preloadBackupDir.empty()) {
+        std::error_code backupError;
+        if (!std::filesystem::is_directory(preloadBackupDir, backupError) || backupError) {
+            SetSaveSafetyError(error, "pre-load save backup directory does not exist");
+            return false;
+        }
+    }
+
+    std::set<std::string> snapshotPaths;
+    uint64_t totalBytes = 0U;
+    for (const auto& entry : snapshot.Files) {
+        if (!IsValidCtrSaveSnapshotRelativePath(entry.RelativePath)) {
+            SetSaveSafetyError(error, "invalid relative path in save data snapshot: " + entry.RelativePath);
+            return false;
+        }
+        if (!snapshotPaths.insert(entry.RelativePath).second) {
+            SetSaveSafetyError(error, "duplicate relative path in save data snapshot: " + entry.RelativePath);
+            return false;
+        }
+        if (entry.Bytes.size() > kMaximumCtrSaveSnapshotTotalBytes - totalBytes) {
+            SetSaveSafetyError(error, "save data snapshot exceeds maximum total size");
+            return false;
+        }
+        totalBytes += entry.Bytes.size();
+        if (CtrSaveFnv1a64(entry.Bytes) != entry.Fnv1a64) {
+            SetSaveSafetyError(error, "save data snapshot checksum mismatch: " + entry.RelativePath);
+            return false;
+        }
+        if (!CtrArchivePathContained(root, std::filesystem::path(entry.RelativePath))) {
+            SetSaveSafetyError(error, "save data snapshot path escapes save directory: " + entry.RelativePath);
+            return false;
+        }
+    }
+
+    // Phase 2: stage all files + optional .format as *.sm3dl-tmp with read-back verification.
+    std::error_code dirError;
+    std::filesystem::create_directories(root, dirError);
+    if (dirError) {
+        SetSaveSafetyError(error, "cannot create save directory: " + dirError.message());
+        return false;
+    }
+
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> stagedFiles;
+    stagedFiles.reserve(snapshot.Files.size());
+    std::filesystem::path formatDst = CtrSaveFormatPath(root);
+    std::filesystem::path formatTmp;
+    bool overwroteExistingTmp = false;
+
+    const auto removeStagedTemporaries = [&]() {
+        std::error_code cleanupError;
+        for (const auto& [tmp, dst] : stagedFiles) {
+            static_cast<void>(dst);
+            std::filesystem::remove(tmp, cleanupError);
+        }
+        if (!formatTmp.empty()) {
+            std::filesystem::remove(formatTmp, cleanupError);
+        }
+    };
+
+    const auto abortStaging = [&](const std::string& reason) {
+        removeStagedTemporaries();
+        if (overwroteExistingTmp && !preloadBackupDir.empty()) {
+            std::string rollbackError;
+            const bool rolledBack = RestoreCtrSaveDataFromBackup(root, preloadBackupDir, journal, &rollbackError);
+            SetSaveSafetyError(error, reason + (rolledBack ? " (rolled back from pre-load backup)"
+                                                           : " (rollback failed: " + rollbackError + ")"));
+            return false;
+        }
+        if (!rootExisted) {
+            std::error_code emptyError;
+            RemoveEmptySubdirectories(root);
+            if (std::filesystem::is_empty(root, emptyError) && !emptyError) {
+                std::filesystem::remove(root, emptyError);
+            }
+        }
+        SetSaveSafetyError(error, reason);
+        return false;
+    };
+
+    for (const auto& entry : snapshot.Files) {
+        const auto dst = root / std::filesystem::path(entry.RelativePath);
+        const auto tmp = WithSuffix(dst, kCtrSaveJournalTemporarySuffix);
+        std::error_code existsError;
+        if (std::filesystem::exists(tmp, existsError) && !existsError) {
+            overwroteExistingTmp = true;
+        }
+        if (!WriteAndVerifyBytes(tmp, entry.Bytes, entry.Fnv1a64)) {
+            return abortStaging("failed to stage save file: " + entry.RelativePath);
+        }
+        stagedFiles.emplace_back(tmp, dst);
+    }
+
+    if (snapshot.FormatText.has_value()) {
+        formatTmp = WithSuffix(formatDst, kCtrSaveJournalTemporarySuffix);
+        const std::span<const uint8_t> formatSpan(
+            reinterpret_cast<const uint8_t*>(snapshot.FormatText->data()),
+            snapshot.FormatText->size());
+        if (!WriteAndVerifyBytes(formatTmp, formatSpan, CtrSaveFnv1a64(formatSpan))) {
+            formatTmp.clear();
+            return abortStaging("failed to stage save .format file");
+        }
+    }
+
+    // Phase 3: swap staged files into place atomically; roll back from preloadBackupDir on any failure.
+    const auto failAndRollback = [&](const std::string& reason) {
+        removeStagedTemporaries();
+        if (!preloadBackupDir.empty()) {
+            std::string rollbackError;
+            const bool rolledBack = RestoreCtrSaveDataFromBackup(root, preloadBackupDir, journal, &rollbackError);
+            SetSaveSafetyError(error, reason + (rolledBack ? " (rolled back from pre-load backup)"
+                                                           : " (rollback failed: " + rollbackError + ")"));
+        } else {
+            SetSaveSafetyError(error, reason);
+        }
+        return false;
+    };
+
+    for (const auto& [tmp, dst] : stagedFiles) {
+        if (!ReplaceCtrSaveFile(tmp, dst)) {
+            return failAndRollback("failed to install save file: " + dst.string());
+        }
+    }
+    stagedFiles.clear();
+
+    // Move any extra files not present in snapshot out of saveDir and clear stale journal files.
+    std::vector<std::pair<std::string, std::filesystem::path>> extraFiles;
+    std::vector<std::filesystem::path> staleJournalFiles;
+    std::error_code walkError;
+    for (std::filesystem::recursive_directory_iterator entry(root, walkError), end;
+         !walkError && entry != end; entry.increment(walkError)) {
+        std::error_code typeError;
+        if (!entry->is_regular_file(typeError) || typeError) continue;
+        const auto filename = entry->path().filename().string();
+        if (IsAnyJournalName(filename)) {
+            staleJournalFiles.push_back(entry->path());
+            continue;
+        }
+        const auto rel = entry->path().lexically_relative(root).generic_string();
+        if (!snapshotPaths.contains(rel)) {
+            extraFiles.emplace_back(rel, entry->path());
+        }
+    }
+    if (walkError) {
+        return failAndRollback("failed to enumerate save directory after install: " + walkError.message());
+    }
+    for (const auto& stale : staleJournalFiles) {
+        std::error_code removeError;
+        std::filesystem::remove(stale, removeError);
+        if (removeError && removeError != std::errc::no_such_file_or_directory) {
+            return failAndRollback("failed to remove stale journal file: " + stale.string());
+        }
+    }
+    std::filesystem::path fallbackExtraDir;
+    for (const auto& [rel, fullPath] : extraFiles) {
+        if (!preloadBackupDir.empty()) {
+            const auto backupDst = preloadBackupDir / std::filesystem::path(rel);
+            std::error_code backupExistsError;
+            if (!std::filesystem::exists(backupDst, backupExistsError)) {
+                if (!MoveOrCopyFileOut(fullPath, backupDst)) {
+                    return failAndRollback("failed to preserve extra save file: " + rel);
+                }
+            } else {
+                std::error_code removeError;
+                std::filesystem::remove(fullPath, removeError);
+                if (removeError && removeError != std::errc::no_such_file_or_directory) {
+                    return failAndRollback("failed to remove extra save file: " + rel);
+                }
+            }
+        } else {
+            if (fallbackExtraDir.empty()) {
+                const auto backupRoot = CtrSaveBackupRoot(root);
+                std::error_code extraDirError;
+                std::filesystem::create_directories(backupRoot, extraDirError);
+                if (extraDirError) {
+                    return failAndRollback("failed to create backup root for extra save files");
+                }
+                fallbackExtraDir = UnusedPath(backupRoot, "preload-extra-" + Timestamp());
+            }
+            if (!MoveOrCopyFileOut(fullPath, fallbackExtraDir / std::filesystem::path(rel))) {
+                return failAndRollback("failed to move extra save file aside: " + rel);
+            }
+        }
+    }
+    RemoveEmptySubdirectories(root);
+
+    if (snapshot.FormatText.has_value()) {
+        if (!ReplaceCtrSaveFile(formatTmp, formatDst)) {
+            return failAndRollback("failed to install save .format file");
+        }
+        formatTmp.clear();
+    } else {
+        std::error_code formatExistsError;
+        if (std::filesystem::is_regular_file(formatDst, formatExistsError) && !formatExistsError) {
+            if (!preloadBackupDir.empty()) {
+                const auto backupFormat = CtrSaveFormatPath(preloadBackupDir);
+                std::error_code backupFormatExistsError;
+                if (!std::filesystem::exists(backupFormat, backupFormatExistsError)) {
+                    if (!CopyBytes(formatDst, backupFormat)) {
+                        return failAndRollback("failed to back up existing save .format file");
+                    }
+                }
+            }
+            std::error_code removeFormatError;
+            std::filesystem::remove(formatDst, removeFormatError);
+            if (removeFormatError && removeFormatError != std::errc::no_such_file_or_directory) {
+                return failAndRollback("failed to remove stale save .format file");
+            }
+        }
+    }
+
+    SyncToDisk(root, true);
+    if (journal != nullptr) {
+        journal->ResetAfterExternalRestore();
+    }
+    return true;
+}
+
 } // namespace Sm3dlNativeGame

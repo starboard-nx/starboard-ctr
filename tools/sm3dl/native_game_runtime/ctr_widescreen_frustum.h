@@ -282,7 +282,19 @@ class CtrWidescreenFrustum {
     template <typename GuestState, typename Memory>
     bool ExecuteHook(uint32_t pc, GuestState& state, Memory& memory,
                      uint32_t* nextPc) {
-        if (!HandlesPc(pc) || mBuild == nullptr) {
+        if (!HandlesPc(pc)) {
+            return false;
+        }
+        if (mBuild == nullptr && !mStats.SignatureChecked) {
+            mStats.SignatureChecked = true;
+            mBuild = MatchKnownBuild(memory);
+            mStats.SignatureMatches = (mBuild != nullptr);
+            if (mBuild != nullptr) {
+                mStats.ExecutePc = mBuild->ExecutePc;
+                mStats.VtableSlot = mBuild->VtableSlot;
+            }
+        }
+        if (mBuild == nullptr) {
             return false;
         }
 

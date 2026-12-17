@@ -151,6 +151,15 @@ struct NativeA32MemoryRegionInfo {
     bool Executable = false;
 };
 
+// Owned region metadata for streaming savestate capture and validation.
+struct NativeA32MemoryRegionMeta {
+    std::string Name;
+    uint32_t BaseAddress = 0;
+    size_t Size = 0;
+    bool Writable = false;
+    bool Executable = false;
+};
+
 class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
   public:
     NativeA32Memory() = default;
@@ -290,6 +299,24 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     nlohmann::json CaptureState() const;
     bool RestoreState(const nlohmann::json& state,
                       std::string* error = nullptr);
+    nlohmann::json CaptureMetadata() const;
+    bool ForEachRegionBytes(
+        const std::function<bool(size_t index,
+                                 const NativeA32MemoryRegionInfo& info,
+                                 std::span<const uint8_t> bytes)>& visitor) const;
+    static bool ValidateMetadata(
+        const nlohmann::json& meta,
+        std::vector<NativeA32MemoryRegionMeta>* outRegions,
+        uint64_t* outWriteGeneration,
+        std::string* error = nullptr);
+    bool PrepareInPlaceRestore(
+        const std::vector<NativeA32MemoryRegionMeta>& regions,
+        std::string* error = nullptr);
+    bool WriteInPlaceRestoreSlice(size_t regionIndex, size_t offset,
+                                  std::span<const uint8_t> bytes,
+                                  std::string* error = nullptr);
+    bool FinishInPlaceRestore(uint64_t writeGeneration,
+                              std::string* error = nullptr);
 
     bool ReadBytes(uint32_t address, std::span<uint8_t> bytes) const;
     const uint8_t* GetReadPointer(uint32_t address, size_t size = 1) const;

@@ -264,6 +264,9 @@ struct NativeA32CtrHostConfig {
     std::filesystem::path RomFsImagePath;
     uint64_t RomFsImageOffset = 0;
     uint64_t RomFsImageSize = 0;
+    // Optional virtual RomFS file (e.g. runtime LayeredFS); when set, title
+    // RomFS opens serve offset 0..RomFsOverride->Size() from this backend.
+    std::shared_ptr<NativeA32CtrFile> RomFsOverride;
     NativeA32CtrFilesystem* Filesystem = nullptr;
     std::string RomFsContentPath = "inputs/romfs";
     Sm3dlNativePicaFrontend* PicaFrontend = nullptr;
@@ -282,6 +285,9 @@ struct NativeA32CtrHostConfig {
     // extracted by tools/ctr/ncch_extract.py. Empty or missing file = section
     // does not exist (0xC8804637, as Azahar without the section).
     std::filesystem::path ExeFsDirectory;
+    // Optional ExeFS override directories (highest priority first) checked
+    // before ExeFsDirectory when serving icon/banner/logo sections.
+    std::vector<std::filesystem::path> ExeFsOverrideDirectories;
     bool HeadphonesConnected = false;
     uint8_t SoundOutputMode = 1;
     uint8_t SystemLanguage = 1;
@@ -357,6 +363,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     // Prepare the session's verified save backup ahead of the game's first
     // save write (no-op when SaveDataDirectory is unset or uses a backend).
     void PrepareSessionSaveBackup();
+    CtrSaveJournal* SaveJournal();
     NativeA32HostResult HandleSvc(uint32_t immediate,
                                   sm3dl::recomp::a32::GuestState& state,
                                   NativeA32Memory& memory,
@@ -456,6 +463,10 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     // File session of the title's RomFS (OpenFileDirectly and SelfNCCH type 0).
     // 0 = RomFS unavailable or backend failure.
     uint32_t OpenTitleRomFsFile();
+    // Resolves an ExeFS section ("icon", "banner", "logo") checking
+    // mConfig.ExeFsOverrideDirectories (highest priority first) before
+    // falling back to mConfig.ExeFsDirectory.
+    std::optional<std::vector<uint8_t>> ReadCtrExeFsSection(std::string_view name) const;
     // FS:OpenFile in a SelfNCCH archive (id 3), as in Azahar
     // (file_sys/archive_selfncch.cpp): binary path {u32 type, char[8]}.
     NativeA32HostResult OpenSelfNcchFile(
@@ -759,7 +770,6 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     // atomic write, backups and recovery. Once per run; the savestate restore
     // passes the same object on.
     std::shared_ptr<CtrSaveJournal> mSaveJournal;
-    CtrSaveJournal* SaveJournal();
     uint16_t mNextSlot = 0;
     uint16_t mNextGeneration = 1;
     uint32_t mFallbackPc = 0;

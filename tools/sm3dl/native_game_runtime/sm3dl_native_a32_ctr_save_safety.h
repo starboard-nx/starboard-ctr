@@ -39,6 +39,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -68,7 +69,11 @@ inline constexpr std::string_view kCtrSaveJournalCommittedSuffix = ".sm3dl-new";
 inline constexpr std::string_view kCtrSaveJournalPreviousSuffix = ".sm3dl-old";
 // Creation order of the generations (one name per line), inside <save>-backups.
 inline constexpr std::string_view kCtrSaveBackupOrderFile = ".sm3dl-geracoes";
+// Creation order of pre-load savestate backups (preload-<timestamp>[-n]).
+inline constexpr std::string_view kCtrSavePreloadBackupOrderFile = ".sm3dl-preload-geracoes";
 inline constexpr size_t kCtrSaveBackupGenerations = 20U;
+inline constexpr size_t kMaximumCtrSaveSnapshotFiles = 512U;
+inline constexpr uint64_t kMaximumCtrSaveSnapshotTotalBytes = 32ULL << 20U;
 
 // Switch layout. SM3DL stays EXACTLY where it has always been (the default
 // argv of sm3dl_native_game.cpp uses the same literal; guarded in
@@ -147,6 +152,64 @@ void PruneCtrSaveBackups(const std::filesystem::path& backupRoot, size_t keep,
 // rename of the source fails, the .old is put back. destination is never left
 // without one of the two versions on disk.
 bool ReplaceCtrSaveFile(const std::filesystem::path& source, const std::filesystem::path& destination);
+
+// 64-bit FNV-1a checksum used to verify save-data snapshots and pre-load backups.
+uint64_t CtrSaveFnv1a64(std::span<const uint8_t> bytes) noexcept;
+// Validates that relativePath is a clean generic POSIX relative path without
+// root/drive prefixes, backslashes, empty/dot/".." segments, NUL bytes, or
+// journal suffixes.
+bool IsValidCtrSaveSnapshotRelativePath(std::string_view relativePath) noexcept;
+
+struct CtrSaveFileEntry {
+    std::string RelativePath; // generic posix relative path, no ".."
+    std::vector<uint8_t> Bytes;
+    uint64_t Fnv1a64 = 0U;
+};
+
+struct CtrSaveDataSnapshot {
+    bool Present = false;
+    std::optional<std::string> FormatText;
+    std::vector<CtrSaveFileEntry> Files;
+};
+
+class CtrSaveJournal;
+
+// Captures the active save files under saveDir (reading journal->ActivePath
+// when journal is non-null, including newly written pending/stranded files)
+// plus the optional sibling .format file, computing FNV-1a-64 for each entry.
+bool CaptureCtrSaveDataSnapshot(const std::filesystem::path& saveDir,
+                                CtrSaveJournal* journal,
+                                CtrSaveDataSnapshot* out,
+                                std::string* error = nullptr);
+
+// Creates a read-back FNV-1a-verified pre-load backup of saveDir + optional
+// sibling .format under <saveDir>-backups/preload-<timestamp>/, pruning older
+// preload-* backups while keeping the newly created generation and any sole
+// remaining copy of a file.
+bool CreateCtrPreloadSaveBackup(const std::filesystem::path& saveDir,
+                                CtrSaveJournal* journal,
+                                std::filesystem::path* outBackupDir,
+                                std::string* error = nullptr);
+
+// Validates every entry path and FNV-1a checksum before touching disk, stages
+// all files and optional .format as *.sm3dl-tmp with read-back verification,
+// swaps them into saveDir via ReplaceCtrSaveFile(), moves extra files not in
+// snapshot out of saveDir (into preloadBackupDir if not already backed up),
+// and resets journal cleanly. On any mid-apply failure, rolls back saveDir
+// from preloadBackupDir.
+bool ApplyCtrSaveDataSnapshotAtomically(const std::filesystem::path& saveDir,
+                                        const CtrSaveDataSnapshot& snapshot,
+                                        CtrSaveJournal* journal,
+                                        const std::filesystem::path& preloadBackupDir,
+                                        std::string* error = nullptr);
+
+// Restores saveDir and its optional sibling .format from a verified backup
+// directory (such as a preload-* backup) atomically, removing extra files and
+// journal leftovers, and resets journal cleanly.
+bool RestoreCtrSaveDataFromBackup(const std::filesystem::path& saveDir,
+                                  const std::filesystem::path& backupDir,
+                                  CtrSaveJournal* journal,
+                                  std::string* error = nullptr);
 // Tests on the PC: simulates the Horizon rename (existing destination -> EEXIST).
 void SetCtrSaveRenameFailsOnExistingForTesting(bool enabled) noexcept;
 // Tests: renaming `from` to `to` fails (EIO) when fault returns true.
@@ -207,6 +270,12 @@ class CtrSaveJournal {
     // FormatSaveData: commits what is pending and moves the folder (if it has
     // anything) to <save>-backups/format-<date>. False = do not format.
     bool MoveSaveAsideForFormat();
+    // Relative generic paths of files currently tracked as pending (.sm3dl-tmp)
+    // or stranded (.sm3dl-new) by this journal.
+    std::set<std::string> PendingAndStrandedRelativePaths() const;
+    // Clears in-memory pending/stranded/backup state after an external atomic
+    // restore replaces saveDir on disk, while preserving monotonic writer IDs.
+    void ResetAfterExternalRestore();
 
   private:
     struct Transaction {

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@
 
 #include <array>
 #include "sm3dl/renderer/pica_render_backend.h"
+#include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_frame_rate.h"
 
 namespace Sm3dlNativeGame {
@@ -120,6 +122,22 @@ struct NativeA32SavestateRuntimeState {
     // never depends on it.
     bool HostSettingsAvailable = false;
     std::string HostSettingsJson;
+    // Optional snapshot of the SaveData directory (plus sibling .format) so
+    // savestate loads keep guest RAM and on-disk save files consistent. Older
+    // savestates without this section load cleanly with Present == false.
+    CtrSaveDataSnapshot SaveDataSnapshot;
+};
+
+struct NativeA32SavestateLoadHooks {
+    // Invoked after container checksum, compatibility, runtime, savedata
+    // snapshot, and section validation succeed, BEFORE any live RAM or HLE
+    // state is mutated. Returning false aborts the load cleanly.
+    std::function<bool(const NativeA32SavestateRuntimeState&, std::string*)>
+        BeforeRestore;
+    // Invoked after RAM/HLE restore succeeds, before the load commits.
+    // Returning false triggers rollback of RAM/HLE where available.
+    std::function<bool(const NativeA32SavestateRuntimeState&, std::string*)>
+        AfterRestore;
 };
 
 struct NativeA32SavestateIoResult {
@@ -155,6 +173,21 @@ bool SaveNativeA32State(
     NativeA32SavestateIoResult* result = nullptr,
     std::string* error = nullptr);
 
+// Streaming Zstd v3 savestate writer (peak extra RAM < 4 MiB). Used
+// automatically by SaveNativeA32State on Switch and exposed here for direct
+// testing.
+bool SaveNativeA32StateStreaming(
+    const std::filesystem::path& path,
+    const NativeA32SavestateCompatibility& compatibility,
+    const NativeA32SavestateRuntimeState& runtime,
+    const NativeA32Process& process,
+    const NativeA32CtrHostServices& host,
+    const Sm3dlNativePicaFrontend& picaFrontend,
+    const Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    const NativeA32DspHle& dspHle,
+    NativeA32SavestateIoResult* result = nullptr,
+    std::string* error = nullptr);
+
 bool LoadNativeA32State(
     const std::filesystem::path& path,
     const NativeA32SavestateCompatibility& compatibility,
@@ -165,10 +198,11 @@ bool LoadNativeA32State(
     Sm3dlNativePicaSubmissionQueue& submissionQueue,
     NativeA32DspHle& dspHle,
     NativeA32SavestateIoResult* result = nullptr,
-    std::string* error = nullptr);
+    std::string* error = nullptr,
+    const NativeA32SavestateLoadHooks* hooks = nullptr);
 
-// The document of a state file of either container version, checked against
-// its header and checksum but not against a runtime (tools and diagnostics).
+// The document of a state file of any container version, checked against its
+// header and checksum but not against a runtime (tools and diagnostics).
 bool ReadNativeA32StateDocument(const std::filesystem::path& path,
                                 nlohmann::json& document,
                                 NativeA32SavestateIoResult* result = nullptr,

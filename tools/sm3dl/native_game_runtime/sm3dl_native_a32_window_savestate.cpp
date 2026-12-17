@@ -1,11 +1,30 @@
 // Native A32 window session: savestate save, load and the restore of renderer and title state.
 #include "sm3dl_native_a32_window_session.h"
+#include "sm3dl_hang_watchdog.h"
+#include "sm3dl_native_a32_ctr_save_safety.h"
 #include "fast/renderer3ds/pica_framebuffer_encode.h"
 #include "fast/renderer3ds/pica_guest_extent_snapshot.h"
 
 #include <optional>
 
 namespace Sm3dlA32Window {
+
+namespace {
+
+// Uses hostServices.SaveJournal() when publicly exposed on NativeA32CtrHostServices;
+// falls back safely to nullptr otherwise.
+template <typename Host>
+Sm3dlNativeGame::CtrSaveJournal *TryGetSaveJournal(Host &host) {
+  if constexpr (requires(Host &h) {
+                  static_cast<Sm3dlNativeGame::CtrSaveJournal *>(h.SaveJournal());
+                }) {
+    return host.SaveJournal();
+  } else {
+    return nullptr;
+  }
+}
+
+} // namespace
 
 void NativeA32WindowSession::RestoreSavestateTiming(const Sm3dlNativeGame::NativeA32SavestateRuntimeState &runtime) {
   auto &frameRatePolicy = *frameRatePolicyStorage;
@@ -43,6 +62,14 @@ void NativeA32WindowSession::RestoreSavestateTiming(const Sm3dlNativeGame::Nativ
 }
 
 void NativeA32WindowSession::RestoreSavestatePicaTextureCache(const Sm3dlNativeGame::NativeA32SavestateRuntimeState &runtime) {
+#if defined(__SWITCH__)
+  if (runtime.PicaTextureCacheAvailable && !runtime.PicaTextureCache.empty()) {
+    std::cerr << "sm3dl_native_game: skipping unsupported PICA texture cache restore on Switch ("
+              << runtime.PicaTextureCache.size() << " entries)\n";
+  }
+  ++savestateStats.LegacyPicaTextureCacheRestoreCount;
+  return;
+#else
   auto &api = *apiPointer;
   if (!runtime.PicaTextureCacheAvailable) {
     ++savestateStats.LegacyPicaTextureCacheRestoreCount;
@@ -59,9 +86,21 @@ void NativeA32WindowSession::RestoreSavestatePicaTextureCache(const Sm3dlNativeG
   }
   savestateStats.PicaTexturesRestored +=
       runtime.PicaTextureCache.size();
+#endif
 }
 
 void NativeA32WindowSession::RestoreSavestatePicaColorTargets(const Sm3dlNativeGame::NativeA32SavestateRuntimeState &runtime) {
+#if defined(__SWITCH__)
+  if (runtime.PicaGuestFramebuffersAvailable && !runtime.PicaGuestFramebuffers.empty()) {
+    std::cerr << "sm3dl_native_game: skipping unsupported PICA guest framebuffer restore on Switch ("
+              << runtime.PicaGuestFramebuffers.size() << " targets)\n";
+  } else if (runtime.PicaColorTargetsAvailable && !runtime.PicaColorTargets.empty()) {
+    std::cerr << "sm3dl_native_game: skipping unsupported PICA color target restore on Switch ("
+              << runtime.PicaColorTargets.size() << " targets)\n";
+  }
+  ++savestateStats.LegacyPicaColorTargetRestoreCount;
+  return;
+#else
   auto &submissionQueue = *submissionQueueStorage;
   auto &api = *apiPointer;
   if (runtime.PicaGuestFramebuffersAvailable) {
@@ -128,9 +167,20 @@ void NativeA32WindowSession::RestoreSavestatePicaColorTargets(const Sm3dlNativeG
   submissionQueue.RestoreGpuColorRenderTargetOwnership(
       restoredAddresses);
   savestateStats.PicaColorTargetsRestored += restoredAddresses.size();
+#endif
 }
 
 void NativeA32WindowSession::RestoreSavestatePicaPresentationState(const Sm3dlNativeGame::NativeA32SavestateRuntimeState &runtime) {
+#if defined(__SWITCH__)
+  if (runtime.PicaPresentationStateAvailable &&
+      (!runtime.PicaPresentationState.DisplayImages.empty() ||
+       runtime.PicaPresentationState.LastPresentedTransfer.has_value())) {
+    std::cerr << "sm3dl_native_game: skipping unsupported PICA presentation state restore on Switch ("
+              << runtime.PicaPresentationState.DisplayImages.size() << " images)\n";
+  }
+  ++savestateStats.LegacyPicaPresentationRestoreCount;
+  return;
+#else
   auto &api = *apiPointer;
   if (!runtime.PicaPresentationStateAvailable) {
     ++savestateStats.LegacyPicaPresentationRestoreCount;
@@ -149,6 +199,7 @@ void NativeA32WindowSession::RestoreSavestatePicaPresentationState(const Sm3dlNa
   }
   savestateStats.PicaDisplayImagesRestored +=
       runtime.PicaPresentationState.DisplayImages.size();
+#endif
 }
 
 void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNativeGame::NativeA32SavestateRuntimeState &runtime) {
@@ -230,6 +281,7 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   renderStream.Drain();
   // Leaving the game: discarded render commands left that state incomplete.
   if (renderStream.ShutdownRequested()) return SaveStateOutcome::Deferred;
+  Sm3dlNativeGame::HangWatch::Advance();
   const auto started = std::chrono::steady_clock::now();
   Sm3dlNativeGame::NativeA32SavestateRuntimeState runtime;
   runtime.FrameCount = frameCount;
@@ -331,12 +383,22 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
     runtime.HostSettingsJson =
         Sm3dlNativeGame::CaptureSavestateSettings(SavestateSettingsOwners());
   }
+  if (!saveDataDirectory.empty()) {
+    Sm3dlNativeGame::HangWatch::Advance();
+    if (!Sm3dlNativeGame::CaptureCtrSaveDataSnapshot(
+            saveDataDirectory, TryGetSaveJournal(hostServices),
+            &runtime.SaveDataSnapshot, &error)) {
+      return FailSave("save data snapshot capture failed: " + error);
+    }
+  }
+  Sm3dlNativeGame::HangWatch::Advance();
   Sm3dlNativeGame::NativeA32SavestateIoResult ioResult;
   if (!Sm3dlNativeGame::SaveNativeA32State(
           path, savestateCompatibility, runtime, process, hostServices,
           picaFrontend, submissionQueue, dspHle, &ioResult, &error)) {
     return FailSave("savestate save failed: " + error);
   }
+  Sm3dlNativeGame::HangWatch::Advance();
   ++savestateStats.SaveCount;
   savestateStats.SaveBytes += ioResult.FileBytes;
   savestateStats.LastSemanticFingerprint = ioResult.SemanticFingerprint;
@@ -363,101 +425,188 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
   (void)hostServices.SynchronizePicaAsync(process.Memory());
   // Barrier: loading resets renderer-owned state.
   renderStream.Drain();
+  if (renderStream.ShutdownRequested()) {
+    lastSavestateMessage = "renderer is shutting down";
+    return false;
+  }
+  Sm3dlNativeGame::HangWatch::Advance();
   const auto started = std::chrono::steady_clock::now();
   Sm3dlNativeGame::NativeA32SavestateRuntimeState runtime;
   Sm3dlNativeGame::NativeA32SavestateIoResult ioResult;
+  std::filesystem::path preloadBackupDir;
+  bool saveDataApplied = false;
+  auto *saveJournal = TryGetSaveJournal(hostServices);
+  Sm3dlNativeGame::NativeA32SavestateLoadHooks loadHooks;
+  loadHooks.BeforeRestore =
+      [&](const Sm3dlNativeGame::NativeA32SavestateRuntimeState &validatedRuntime,
+          std::string *hookError) {
+        if (validatedRuntime.SaveDataSnapshot.Present && !saveDataDirectory.empty()) {
+          Sm3dlNativeGame::HangWatch::Advance();
+          if (!Sm3dlNativeGame::CreateCtrPreloadSaveBackup(
+                  saveDataDirectory, saveJournal, &preloadBackupDir, hookError)) {
+            return false;
+          }
+          Sm3dlNativeGame::HangWatch::Advance();
+          if (!Sm3dlNativeGame::ApplyCtrSaveDataSnapshotAtomically(
+                  saveDataDirectory, validatedRuntime.SaveDataSnapshot,
+                  saveJournal, preloadBackupDir, hookError)) {
+            return false;
+          }
+          saveDataApplied = true;
+          Sm3dlNativeGame::HangWatch::Advance();
+        }
+        return true;
+      };
   if (!Sm3dlNativeGame::LoadNativeA32State(
           path, savestateCompatibility, runtime, process, hostServices,
-          picaFrontend, submissionQueue, dspHle, &ioResult, &error)) {
+          picaFrontend, submissionQueue, dspHle, &ioResult, &error, &loadHooks)) {
+    if (saveDataApplied && !preloadBackupDir.empty()) {
+      std::string rollbackError;
+      (void)Sm3dlNativeGame::RestoreCtrSaveDataFromBackup(
+          saveDataDirectory, preloadBackupDir, saveJournal, &rollbackError);
+    }
     std::cerr << "sm3dl_native_game: savestate load failed: " << error
               << '\n';
     lastSavestateMessage = error;
     return false;
   }
-  // Settings first: the renderer restore below rebuilds the saved content at
-  // the scale they select.
-  ApplyLoadedSavestateSettings(runtime, applySettings);
-  picaCompositionTracker.Reset();
-  const auto restoredGravity = hostServices.HidRuntimeProfile().LastAccelerometer;
-  nativeControlPollingState.VirtualMotion.RestoreGravity(
-      {static_cast<float>(restoredGravity[0]), static_cast<float>(restoredGravity[1]),
-       static_cast<float>(restoredGravity[2])});
-  nativeControlPollingState.PendingMouseDeltaX = 0;
-  nativeControlPollingState.PendingMouseDeltaY = 0;
-  nativeControlPollingState.PendingInputSeconds = 0.0;
-  if (!api.ResetPicaState(&error)) {
-    throw std::runtime_error(
-        "native PICA reset after savestate load failed: " + error);
+  try {
+    // Settings first: the renderer restore below rebuilds the saved content at
+    // the scale they select.
+    ApplyLoadedSavestateSettings(runtime, applySettings);
+    picaCompositionTracker.Reset();
+    const auto restoredGravity = hostServices.HidRuntimeProfile().LastAccelerometer;
+    nativeControlPollingState.VirtualMotion.RestoreGravity(
+        {static_cast<float>(restoredGravity[0]), static_cast<float>(restoredGravity[1]),
+         static_cast<float>(restoredGravity[2])});
+    nativeControlPollingState.PendingMouseDeltaX = 0;
+    nativeControlPollingState.PendingMouseDeltaY = 0;
+    nativeControlPollingState.PendingInputSeconds = 0.0;
+    Sm3dlNativeGame::HangWatch::Advance();
+    {
+      bool picaResetOk = true;
+      bool titleResetOk = true;
+      std::string resetError;
+      if (!renderStream.ShutdownRequested()) {
+        // Submit + Drain runs on the render worker thread in worker mode
+        // (owning the GL context or Deko3D command buffer) and synchronously
+        // on the caller in inline mode.
+        renderStream.Submit([&] {
+          picaResetOk = api.ResetPicaState(&resetError);
+          if (picaResetOk && titleRenderBackend != nullptr) {
+            titleResetOk = titleRenderBackend->ResetTitleState(&resetError);
+          }
+        });
+        renderStream.Drain();
+      }
+      if (!picaResetOk) {
+        error = std::move(resetError);
+        throw std::runtime_error(
+            "native PICA reset after savestate load failed: " + error);
+      }
+      if (!titleResetOk) {
+        error = std::move(resetError);
+        throw std::runtime_error(
+            "SM3DL renderer reset after savestate load failed: " + error);
+      }
+    }
+    Sm3dlNativeGame::HangWatch::Advance();
+    RestoreSavestatePicaTextureCache(runtime);
+    RestoreSavestatePicaColorTargets(runtime);
+    RestoreSavestatePicaPresentationState(runtime);
+    if (hostAudioStream != nullptr) {
+      hostAudioStream->Flush();
+    } else if (audioPlayer != nullptr && audioPlayer->IsInitialized()) {
+      audioPlayer->Flush();
+    }
+    if (hostAudioResampler.has_value()) {
+      hostAudioResampler->Reset();
+      hostAudioQueueEstimate = -1.0;
+    }
+    frameCount = runtime.FrameCount;
+    rightEyeSkip.NoteStateRestored();
+    widescreenFrustum.NoteStateRestored();
+    if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+        cheats.NoteStateRestored != nullptr) {
+      cheats.NoteStateRestored();
+    }
+    refreshTickRemainder = runtime.RefreshTickRemainder;
+    nextVblankTick = runtime.NextVblankTick;
+    processResult = {};
+    processResult.Kind = static_cast<Sm3dlNativeGame::NativeA32ProcessRunKind>(
+        runtime.ProcessRunKind);
+    RestoreSavestateTiming(runtime);
+    if (singleScreenComposerStorage) {
+      singleScreenComposerStorage->Reset();
+    }
+    if (widescreenFilterStorage.has_value()) {
+      widescreenFilterStorage->Reset();
+    }
+    guestRefreshInterrupted = false;
+    halfStepArmed = false;
+    interruptedRefreshSeconds = 0.0;
+    pairCadence.Reset();
+    reserveItemShortcutState = {};
+    mapWorldShortcutState = {};
+    dockedTouchNav.Reset();
+    rightStickDpadState = {};
+    crouchJumpBufferState = {};
+    // Re-bind build signatures and re-sync vtable hooks against restored RAM
+    // immediately so the very next guest refresh never hits a synthetic hook
+    // PC with a cleared mBuild pointer.
+    UpdateWidescreenFrustum(process.Memory());
+    if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+        cheats.Update != nullptr) {
+      cheats.Update(MakeTitleCheatMemory(process.Memory()));
+    }
+    picaFrontend.SetPacketSink(
+        singleScreenComposerStorage.has_value()
+            ? static_cast<Sm3dlNativeGame::Sm3dlPicaPacketSink *>(&*singleScreenComposerStorage)
+            : (widescreenFilterStorage.has_value()
+                   ? static_cast<Sm3dlNativeGame::Sm3dlPicaPacketSink *>(&*widescreenFilterStorage)
+                   : &submissionQueue));
+    nativeCandidateDispatch.StartButtonLatch = {};
+    sceneViewProbe.Reset();
+    publishedEmptySceneView = false;
+    hasSubmittedSceneViewState = false;
+    sceneEnvironment->ObserveScene(std::nullopt);
+    Fast::Sm3dl::GrassInteractionBridge::Instance().Reset();
+    temporalEventLedger.Reset();
+    lastPublishedSceneViewSerial = 0;
+    picaPresentationScheduler.Reset();
+    visualContinuityTracker = {};
+    preparedVisualTransition.Reset();
+    ClearPrePreparedStep();
+    latestVisualFrame.reset();
+    previousVisualFrame.reset();
+    retiredVisualFrame.reset();
+    latestVisualTransitionContinuous = false;
+    visualFrameSampleScratch = {};
+    visualFrameStepViewScratch = {};
+    displayTransfersByOutput.clear();
+    drainedDraws.clear();
+    drainedCompletions.clear();
+    drainedDisplayTransfers.clear();
+    drainedMemoryFills.clear();
+    lastSubmittedDrawId = 0;
+    lastSelectedTopTransferCompletionId = 0;
+    ++visualContinuityEpoch;
+    RestoreSavestatePicaVisualReplayState(runtime);
+    pcmContinuityDiagnostics = {};
+    realtimePacer.ResetDeadline();
+    lastPresentationTime = std::chrono::steady_clock::now();
+    Sm3dlNativeGame::HangWatch::Advance();
+  } catch (...) {
+    if (saveDataApplied && !preloadBackupDir.empty() && !saveDataDirectory.empty()) {
+      std::string rollbackError;
+      if (!Sm3dlNativeGame::RestoreCtrSaveDataFromBackup(
+              saveDataDirectory, preloadBackupDir, saveJournal, &rollbackError)) {
+        std::cerr << "sm3dl_native_game: save data rollback after load error failed: "
+                  << rollbackError << '\n';
+      }
+    }
+    throw;
   }
-  if (titleRenderBackend != nullptr &&
-      !titleRenderBackend->ResetTitleState(&error)) {
-    throw std::runtime_error(
-        "SM3DL renderer reset after savestate load failed: " + error);
-  }
-  RestoreSavestatePicaTextureCache(runtime);
-  RestoreSavestatePicaColorTargets(runtime);
-  RestoreSavestatePicaPresentationState(runtime);
-  if (hostAudioStream != nullptr) {
-    hostAudioStream->Flush();
-  } else if (audioPlayer != nullptr && audioPlayer->IsInitialized()) {
-    audioPlayer->Flush();
-  }
-  if (hostAudioResampler.has_value()) {
-    hostAudioResampler->Reset();
-    hostAudioQueueEstimate = -1.0;
-  }
-  frameCount = runtime.FrameCount;
-  rightEyeSkip.NoteStateRestored();
-  widescreenFrustum.NoteStateRestored();
-  if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
-      cheats.NoteStateRestored != nullptr) {
-    cheats.NoteStateRestored();
-  }
-  refreshTickRemainder = runtime.RefreshTickRemainder;
-  nextVblankTick = runtime.NextVblankTick;
-  processResult = {};
-  processResult.Kind = static_cast<Sm3dlNativeGame::NativeA32ProcessRunKind>(
-      runtime.ProcessRunKind);
-  RestoreSavestateTiming(runtime);
-  if (widescreenFilterStorage.has_value()) {
-    widescreenFilterStorage->Reset();
-  }
-  picaFrontend.SetPacketSink(
-      singleScreenComposerStorage.has_value()
-          ? static_cast<Sm3dlNativeGame::Sm3dlPicaPacketSink *>(&*singleScreenComposerStorage)
-          : (widescreenFilterStorage.has_value()
-                 ? static_cast<Sm3dlNativeGame::Sm3dlPicaPacketSink *>(&*widescreenFilterStorage)
-                 : &submissionQueue));
-  nativeCandidateDispatch.StartButtonLatch = {};
-  sceneViewProbe.Reset();
-  publishedEmptySceneView = false;
-  hasSubmittedSceneViewState = false;
-  sceneEnvironment->ObserveScene(std::nullopt);
-  Fast::Sm3dl::GrassInteractionBridge::Instance().Reset();
-  temporalEventLedger.Reset();
-  lastPublishedSceneViewSerial = 0;
-  picaPresentationScheduler.Reset();
-  visualContinuityTracker = {};
-  preparedVisualTransition.Reset();
-  ClearPrePreparedStep();
-  latestVisualFrame.reset();
-  previousVisualFrame.reset();
-  retiredVisualFrame.reset();
-  latestVisualTransitionContinuous = false;
-  visualFrameSampleScratch = {};
-  visualFrameStepViewScratch = {};
-  displayTransfersByOutput.clear();
-  drainedDraws.clear();
-  drainedCompletions.clear();
-  drainedDisplayTransfers.clear();
-  drainedMemoryFills.clear();
-  lastSubmittedDrawId = 0;
-  lastSelectedTopTransferCompletionId = 0;
-  ++visualContinuityEpoch;
-  RestoreSavestatePicaVisualReplayState(runtime);
-  pcmContinuityDiagnostics = {};
-  realtimePacer.ResetDeadline();
-  lastPresentationTime = std::chrono::steady_clock::now();
   ++savestateStats.LoadCount;
   savestateStats.LoadBytes += ioResult.FileBytes;
   savestateStats.LoadSeconds += SecondsSince(started);

@@ -18,6 +18,7 @@
 #include <string_view>
 #include <vector>
 
+#include <nlohmann/json.hpp>
 #include <zstd.h>
 
 namespace {
@@ -548,6 +549,259 @@ int main() {
                                    host, picaFrontend, submissionQueue, dspHle,
                                    nullptr, &error),
                 error);
+        // Backwards compatibility: savestates without "savedata_snapshot" load
+        // cleanly with SaveDataSnapshot.Present == false.
+        nlohmann::json momentDoc;
+        Require(ReadNativeA32StateDocument(momentPath, momentDoc, nullptr, &error) &&
+                    !momentDoc.contains("savedata_snapshot") &&
+                    !restored.SaveDataSnapshot.Present &&
+                    restored.SaveDataSnapshot.Files.empty(),
+                "older savestate without savedata_snapshot did not keep Present == false");
+    }
+
+    // Save-data snapshot round-trip, validation, tampered payload rejection,
+    // load hooks (pre-load backup + atomic apply + rollback), and Horizon
+    // crash-safe .sm3dlsav replacement.
+    {
+        const auto saveDir = root / "savedata";
+        std::filesystem::create_directories(saveDir / "slot");
+        const std::vector<uint8_t> save00{0x10U, 0x20U, 0x30U, 0x40U, 0x50U};
+        const std::vector<uint8_t> nested{0xAAU, 0xBBU, 0xCCU};
+        const std::string formatText = "8192 2 8 1\n";
+        const auto writeBin = [](const std::filesystem::path& p,
+                                 const std::vector<uint8_t>& data) {
+            std::filesystem::create_directories(p.parent_path());
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+            Require(static_cast<bool>(out), "write fixture file");
+        };
+        const auto readBin = [](const std::filesystem::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+        };
+        writeBin(saveDir / "save00.bin", save00);
+        writeBin(saveDir / "slot" / "nested.bin", nested);
+        writeBin(CtrSaveFormatPath(saveDir),
+                 std::vector<uint8_t>(formatText.begin(), formatText.end()));
+
+        auto withSave = runtime;
+        Require(CaptureCtrSaveDataSnapshot(saveDir, nullptr,
+                                           &withSave.SaveDataSnapshot, &error) &&
+                    withSave.SaveDataSnapshot.Present &&
+                    withSave.SaveDataSnapshot.Files.size() == 2U,
+                "failed to capture save snapshot for savestate: " + error);
+
+        // Invalid snapshot entries are rejected on save.
+        {
+            auto badChecksum = withSave;
+            badChecksum.SaveDataSnapshot.Files[0].Fnv1a64 ^= 0xFFULL;
+            std::string saveErr;
+            Require(!SaveNativeA32State(root / "bad-save-fnv.sm3dlsav",
+                                        compatibility, badChecksum, process,
+                                        host, picaFrontend, submissionQueue,
+                                        dspHle, nullptr, &saveErr),
+                    "savestate save accepted mismatched savedata_snapshot checksum");
+
+            auto badTraversal = withSave;
+            badTraversal.SaveDataSnapshot.Files[0].RelativePath = "../escape.bin";
+            Require(!SaveNativeA32State(root / "bad-save-path.sm3dlsav",
+                                        compatibility, badTraversal, process,
+                                        host, picaFrontend, submissionQueue,
+                                        dspHle, nullptr, &saveErr),
+                    "savestate save accepted path traversal in savedata_snapshot");
+
+            auto badAbsolute = withSave;
+            badAbsolute.SaveDataSnapshot.Files[0].RelativePath = "/etc/passwd";
+            Require(!SaveNativeA32State(root / "bad-save-abs.sm3dlsav",
+                                        compatibility, badAbsolute, process,
+                                        host, picaFrontend, submissionQueue,
+                                        dspHle, nullptr, &saveErr),
+                    "savestate save accepted absolute path in savedata_snapshot");
+
+            auto dupPath = withSave;
+            dupPath.SaveDataSnapshot.Files.push_back(dupPath.SaveDataSnapshot.Files[0]);
+            Require(!SaveNativeA32State(root / "bad-save-dup.sm3dlsav",
+                                        compatibility, dupPath, process,
+                                        host, picaFrontend, submissionQueue,
+                                        dspHle, nullptr, &saveErr),
+                    "savestate save accepted duplicate path in savedata_snapshot");
+        }
+
+        Require(process.Memory().Write32(0x00100020U, 0x11223344U),
+                "cannot write marker word before save");
+        const auto withSavePath = root / "with-savedata.sm3dlsav";
+        Require(SaveNativeA32State(withSavePath, compatibility, withSave,
+                                   process, host, picaFrontend, submissionQueue,
+                                   dspHle, nullptr, &error),
+                error);
+
+        // Re-wrap a tampered savedata_snapshot inside a valid v2 container
+        // (valid outer Zstd + checksum) and verify LoadNativeA32State rejects it
+        // BEFORE invoking BeforeRestore or mutating RAM.
+        const auto writeRepackedDoc = [&](const nlohmann::json& doc,
+                                          const std::filesystem::path& outPath) {
+            const auto docBytes = nlohmann::json::to_msgpack(doc);
+            std::vector<uint8_t> compressed(ZSTD_compressBound(docBytes.size()));
+            const size_t csize = ZSTD_compress(
+                compressed.data(), compressed.size(), docBytes.data(),
+                docBytes.size(), 1);
+            Require(ZSTD_isError(csize) == 0U, "repack zstd compress");
+            compressed.resize(csize);
+            auto fnv = [](const std::vector<uint8_t>& b) {
+                uint64_t h = 14695981039346656037ULL;
+                for (uint8_t v : b) h = (h ^ v) * 1099511628211ULL;
+                return h;
+            };
+            const auto origBytes = readBin(withSavePath);
+            Require(origBytes.size() >= 8U, "original savestate header");
+            std::vector<uint8_t> out(origBytes.begin(), origBytes.begin() + 8);
+            auto appendLe = [&](auto v) {
+                for (size_t i = 0; i < sizeof(v); ++i)
+                    out.push_back(static_cast<uint8_t>(v >> (8U * i)));
+            };
+            appendLe(uint32_t{2U});
+            appendLe(uint32_t{40U});
+            appendLe(static_cast<uint64_t>(compressed.size()));
+            appendLe(fnv(compressed));
+            appendLe(static_cast<uint64_t>(docBytes.size()));
+            out.insert(out.end(), compressed.begin(), compressed.end());
+            writeBin(outPath, out);
+        };
+        nlohmann::json validDoc;
+        Require(ReadNativeA32StateDocument(withSavePath, validDoc, nullptr, &error) &&
+                    validDoc.contains("savedata_snapshot"),
+                "savedata_snapshot missing from saved document");
+        Require(process.Memory().Write32(0x00100020U, 0xFACEB00CU),
+                "cannot write sentinel word");
+        for (int kind = 0; kind < 2; ++kind) {
+            auto tampered = validDoc;
+            if (kind == 0) {
+                tampered["savedata_snapshot"]["files"][0]["fnv1a64"] =
+                    tampered["savedata_snapshot"]["files"][0]["fnv1a64"].get<uint64_t>() ^ 1ULL;
+            } else {
+                tampered["savedata_snapshot"]["files"][0]["path"] = "../pwn.bin";
+            }
+            const auto tamperedPath =
+                root / (kind == 0 ? "tampered-fnv.sm3dlsav" : "tampered-path.sm3dlsav");
+            writeRepackedDoc(tampered, tamperedPath);
+            bool beforeCalled = false;
+            NativeA32SavestateLoadHooks guardHooks;
+            guardHooks.BeforeRestore = [&](const NativeA32SavestateRuntimeState&, std::string*) {
+                beforeCalled = true;
+                return true;
+            };
+            NativeA32SavestateRuntimeState rejected;
+            std::string rejectErr;
+            uint32_t word = 0U;
+            Require(!LoadNativeA32State(tamperedPath, compatibility, rejected,
+                                        process, host, picaFrontend,
+                                        submissionQueue, dspHle, nullptr,
+                                        &rejectErr, &guardHooks) &&
+                        !beforeCalled &&
+                        process.Memory().Read32(0x00100020U, &word) &&
+                        word == 0xFACEB00CU,
+                    "tampered savedata_snapshot invoked BeforeRestore or mutated guest RAM");
+        }
+
+        // BeforeRestore returning false aborts cleanly with zero RAM mutation;
+        // AfterRestore returning false rolls back guest RAM cleanly.
+        {
+            NativeA32SavestateLoadHooks abortBefore;
+            abortBefore.BeforeRestore = [](const NativeA32SavestateRuntimeState&, std::string* err) {
+                if (err != nullptr) *err = "pre-load backup failed";
+                return false;
+            };
+            NativeA32SavestateRuntimeState ignored;
+            std::string hookErr;
+            uint32_t word = 0U;
+            Require(!LoadNativeA32State(withSavePath, compatibility, ignored,
+                                        process, host, picaFrontend,
+                                        submissionQueue, dspHle, nullptr,
+                                        &hookErr, &abortBefore) &&
+                        process.Memory().Read32(0x00100020U, &word) &&
+                        word == 0xFACEB00CU,
+                    "BeforeRestore failure mutated guest RAM");
+
+            NativeA32SavestateLoadHooks abortAfter;
+            abortAfter.AfterRestore = [](const NativeA32SavestateRuntimeState&, std::string* err) {
+                if (err != nullptr) *err = "save apply failed";
+                return false;
+            };
+            Require(!LoadNativeA32State(withSavePath, compatibility, ignored,
+                                        process, host, picaFrontend,
+                                        submissionQueue, dspHle, nullptr,
+                                        &hookErr, &abortAfter) &&
+                        process.Memory().Read32(0x00100020U, &word) &&
+                        word == 0xFACEB00CU,
+                    "AfterRestore failure did not roll back guest RAM");
+        }
+
+        // End-to-end round-trip with preload backup + atomic save-data apply.
+        const std::vector<uint8_t> later00{0x99U, 0x88U, 0x77U, 0x66U, 0x55U};
+        const std::vector<uint8_t> extraFile{0x01U, 0x02U};
+        writeBin(saveDir / "save00.bin", later00);
+        writeBin(saveDir / "extra_later.bin", extraFile);
+        std::filesystem::path preloadBackup;
+        NativeA32SavestateLoadHooks applyHooks;
+        applyHooks.BeforeRestore = [&](const NativeA32SavestateRuntimeState& rt, std::string* err) {
+            Require(rt.SaveDataSnapshot.Present, "BeforeRestore saw absent snapshot");
+            return CreateCtrPreloadSaveBackup(saveDir, nullptr, &preloadBackup, err);
+        };
+        applyHooks.AfterRestore = [&](const NativeA32SavestateRuntimeState& rt, std::string* err) {
+            return ApplyCtrSaveDataSnapshotAtomically(
+                saveDir, rt.SaveDataSnapshot, nullptr, preloadBackup, err);
+        };
+        NativeA32SavestateRuntimeState restoredWithSave;
+        uint32_t restoredWord = 0U;
+        Require(LoadNativeA32State(withSavePath, compatibility, restoredWithSave,
+                                   process, host, picaFrontend, submissionQueue,
+                                   dspHle, nullptr, &error, &applyHooks),
+                error);
+        Require(process.Memory().Read32(0x00100020U, &restoredWord) &&
+                    restoredWord == 0x11223344U &&
+                    restoredWithSave.SaveDataSnapshot.Present &&
+                    restoredWithSave.SaveDataSnapshot.FormatText == formatText &&
+                    restoredWithSave.SaveDataSnapshot.Files.size() == 2U &&
+                    readBin(saveDir / "save00.bin") == save00 &&
+                    readBin(saveDir / "slot" / "nested.bin") == nested &&
+                    !std::filesystem::exists(saveDir / "extra_later.bin") &&
+                    readBin(preloadBackup / "save00.bin") == later00 &&
+                    readBin(preloadBackup / "extra_later.bin") == extraFile,
+                "savestate with savedata_snapshot did not round-trip RAM, disk, and preload backup");
+
+        // Horizon crash-safe .sm3dlsav replacement via ReplaceCtrSaveFile:
+        // overwriting an existing state succeeds under EEXIST, and a rename
+        // failure during swap preserves the previous .sm3dlsav intact.
+        SetCtrSaveRenameFailsOnExistingForTesting(true);
+        Require(process.Memory().Write32(0x00100020U, 0x55667788U),
+                "cannot update marker word for overwrite");
+        Require(SaveNativeA32State(withSavePath, compatibility, withSave,
+                                   process, host, picaFrontend, submissionQueue,
+                                   dspHle, nullptr, &error),
+                "Horizon overwrite of .sm3dlsav failed: " + error);
+        SetCtrSaveRenameFaultForTesting([&](const std::filesystem::path& from,
+                                            const std::filesystem::path& to) {
+            return from.filename().string().ends_with(".tmp") && to == withSavePath;
+        });
+        Require(process.Memory().Write32(0x00100020U, 0x99AABBCCU),
+                "cannot update marker word for faulted overwrite");
+        std::string replaceErr;
+        Require(!SaveNativeA32State(withSavePath, compatibility, withSave,
+                                    process, host, picaFrontend, submissionQueue,
+                                    dspHle, nullptr, &replaceErr),
+                "faulted Horizon .sm3dlsav overwrite succeeded unexpectedly");
+        SetCtrSaveRenameFaultForTesting(nullptr);
+        SetCtrSaveRenameFailsOnExistingForTesting(false);
+        NativeA32SavestateRuntimeState preserved;
+        uint32_t preservedWord = 0U;
+        Require(LoadNativeA32State(withSavePath, compatibility, preserved,
+                                   process, host, picaFrontend, submissionQueue,
+                                   dspHle, nullptr, &error) &&
+                    process.Memory().Read32(0x00100020U, &preservedWord) &&
+                    preservedWord == 0x55667788U,
+                "faulted .sm3dlsav replacement lost or corrupted previous savestate");
     }
 
     // Guest-extent resampling: area average down, bilinear up, nearest for
@@ -638,6 +892,427 @@ int main() {
         Require(fixed.NewStatePath(true) == slot && fixed.LastState() == slot &&
                     !fixed.SetDirectory(chosen, &error),
                 "--quick-state does not pin one file");
+    }
+
+    // Streaming Zstd v3 savestate tests:
+    // 1. Multi-region (> 256 KiB chunk boundary) + threads + TLS + HLE +
+    //    savedata_snapshot + GuestMemoryOverlays round-trip with in-place
+    //    zero-alloc buffer reuse.
+    // 2. Corrupt byte in compressed stream and corrupt checksum rejected in
+    //    Pass 1 with ZERO RAM mutation and ZERO BeforeRestore invocation.
+    // 3. Truncated stream (both file-size mismatch and header-adjusted Zstd
+    //    premature EOF), trailing garbage, and tampered uncompressed_size
+    //    rejected cleanly in Pass 1.
+    // 4. Region-layout mismatch restores cleanly via fallback path while
+    //    preserving write observers.
+    {
+        const auto v3Root = root / "v3_streaming";
+        const auto v3SaveDir = v3Root / "savedata";
+        const auto v3Path = v3Root / "streaming-v3.sm3dlsav";
+        std::filesystem::create_directories(v3SaveDir / "nested");
+
+        const auto writeBin = [](const std::filesystem::path& p,
+                                 const std::vector<uint8_t>& data) {
+            std::filesystem::create_directories(p.parent_path());
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+            Require(static_cast<bool>(out), "write v3 fixture file");
+        };
+        const auto readBin = [](const std::filesystem::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+        };
+        const auto readWordLe = [](const std::vector<uint8_t>& buf,
+                                   size_t offset, size_t count) {
+            uint64_t value = 0U;
+            for (size_t i = 0U; i < count; ++i) {
+                value |= uint64_t{buf[offset + i]} << (8U * i);
+            }
+            return value;
+        };
+        const auto writeWordLe = [](std::vector<uint8_t>& buf, size_t offset,
+                                    size_t count, uint64_t value) {
+            for (size_t i = 0U; i < count; ++i) {
+                buf[offset + i] = static_cast<uint8_t>(value >> (8U * i));
+            }
+        };
+
+        const std::vector<uint8_t> v3SaveBytes{0x31U, 0x32U, 0x33U, 0x34U, 0x35U};
+        const std::vector<uint8_t> v3NestedBytes{0xDEU, 0xADU, 0xBEU, 0xEFU};
+        const std::string v3FormatText = "4096 1 4 1\n";
+        writeBin(v3SaveDir / "slot0.bin", v3SaveBytes);
+        writeBin(v3SaveDir / "nested" / "sub.bin", v3NestedBytes);
+        writeBin(CtrSaveFormatPath(v3SaveDir),
+                 std::vector<uint8_t>(v3FormatText.begin(), v3FormatText.end()));
+
+        Sm3dlNativePicaFrontend v3Frontend;
+        NativeA32CtrHostConfig v3HostConfig;
+        v3HostConfig.LinearHeapBaseAddress = 0x00200000U;
+        v3HostConfig.LinearHeapSize = 0x50000U;
+        v3HostConfig.HeapBaseAddress = 0x00400000U;
+        v3HostConfig.HeapSize = 0x1000U;
+        v3HostConfig.PicaFrontend = &v3Frontend;
+        v3HostConfig.SaveDataDirectory = v3SaveDir;
+        NativeA32CtrHostServices v3Host(v3HostConfig);
+        const sm3dl::recomp::a32::Registry v3Registry{};
+        NativeA32Process v3Process(v3Registry, v3Host);
+
+        // Map code region + 320 KiB data region (straddling 256 KiB streaming
+        // chunk boundary) + create primary & secondary threads (mapping stack
+        // and TLS regions).
+        Require(v3Process.MapRegion(
+                    {"code", 0x00100000U, 0x2000U, true, true, {}}, &error),
+                error);
+        Require(v3Process.MapRegion(
+                    {"heap", 0x00200000U, 0x50000U, true, false, {}}, &error),
+                error);
+        NativeA32PrimaryThreadConfig primaryCfg;
+        primaryCfg.EntryAddress = 0x00100000U;
+        primaryCfg.StackBaseAddress = 0x00300000U;
+        primaryCfg.StackSize = 0x2000U;
+        primaryCfg.TlsBaseAddress = 0x00304000U;
+        primaryCfg.TlsSize = 0x1000U;
+        primaryCfg.ThreadPointer = 0x00304000U;
+        primaryCfg.Argument0 = 0xCAFE1234U;
+        primaryCfg.InitialCpsr = 0x60000010U;
+        primaryCfg.InitialFpscr = 0x03000000U;
+        primaryCfg.Priority = 0x30U;
+        Require(v3Process.CreatePrimaryThread(primaryCfg, &error), error);
+
+        NativeA32ThreadConfig secondaryCfg;
+        secondaryCfg.EntryAddress = 0x00100100U;
+        secondaryCfg.Argument = 0xBEEF5678U;
+        secondaryCfg.StackTopAddress = 0x00301800U;
+        secondaryCfg.InitialCpsr = 0x20000010U;
+        secondaryCfg.InitialFpscr = 0x01000000U;
+        secondaryCfg.Priority = 0x24U;
+        const auto secondaryId = v3Process.CreateThread(secondaryCfg, &error);
+        Require(secondaryId.has_value() && *secondaryId == 1U, error);
+
+        v3Process.PrimaryThreadState().r[4] = 0x13579BDFU;
+        v3Process.PrimaryThreadState().vfp[3] = 0x89ABCDEFU;
+        v3Process.ThreadState(*secondaryId)->r[7] = 0x2468ACE0U;
+        v3Host.AdvanceSystemTicks(0x987654ULL);
+
+        // Fill 320 KiB heap region with deterministic non-trivial bytes.
+        std::vector<uint8_t> initialHeap(0x50000U);
+        for (size_t i = 0U; i < initialHeap.size(); ++i) {
+            initialHeap[i] = static_cast<uint8_t>((i * 37U + (i >> 8U) * 13U) & 0xFFU);
+        }
+        Require(v3Process.Memory().WriteBytes(0x00200000U, initialHeap),
+                "cannot populate v3 heap memory");
+        Require(v3Process.Memory().Write32(0x00100040U, 0xEA0000FEU) &&
+                    v3Process.Memory().Write32(0x00300100U, 0x778899AAU) &&
+                    v3Process.Memory().Write32(0x00304010U, 0xAABBCCDDU),
+                "cannot populate v3 code/stack/tls memory");
+
+        Sm3dlPicaPhysicalMemoryView v3PicaMemory(
+            v3Process.Memory(), {{0x20000000U, 0x00200000U, 0x50000U}});
+        Sm3dlNativePicaSubmissionQueue v3Submission(v3PicaMemory, true);
+        NativeA32DspHle v3Dsp({{0x20000000U, 0x00200000U, 0x50000U}});
+
+        NativeA32SavestateRuntimeState v3Runtime;
+        v3Runtime.FrameCount = 777U;
+        v3Runtime.RefreshTickRemainder = 19U;
+        v3Runtime.NextVblankTick = 0x5566778899ULL;
+        v3Runtime.ProcessRunKind =
+            static_cast<uint32_t>(NativeA32ProcessRunKind::Yielded);
+        v3Runtime.GameplayClockAvailable = true;
+        v3Runtime.GameplayTiming = GameplayTimingMode::Native30Interpolated;
+        v3Runtime.GameplayClock = {88U, 43.0, 44.0};
+        // Overlay straddling the 256 KiB chunk boundary inside heap (0x0023FF80..0x00240080).
+        constexpr uint32_t kOverlayAddr = 0x0023FF80U;
+        std::vector<uint8_t> overlayBytes(256U);
+        for (size_t i = 0U; i < overlayBytes.size(); ++i) {
+            overlayBytes[i] = static_cast<uint8_t>(0xA5U ^ static_cast<uint8_t>(i));
+        }
+        v3Runtime.GuestMemoryOverlays.push_back({kOverlayAddr, overlayBytes});
+        Require(CaptureCtrSaveDataSnapshot(v3SaveDir, nullptr,
+                                           &v3Runtime.SaveDataSnapshot, &error),
+                error);
+
+        NativeA32SavestateIoResult v3SaveIo;
+        Require(SaveNativeA32StateStreaming(
+                    v3Path, compatibility, v3Runtime, v3Process, v3Host,
+                    v3Frontend, v3Submission, v3Dsp, &v3SaveIo, &error),
+                error);
+        Require(v3SaveIo.FileBytes > 40U && v3SaveIo.PayloadBytes > 0x50000U &&
+                    v3SaveIo.SemanticFingerprint != 0U,
+                "streaming v3 savestate did not report valid IO stats");
+
+        // Live guest memory must NOT be mutated by GuestMemoryOverlays during save.
+        std::vector<uint8_t> liveOverlaySlice(overlayBytes.size());
+        Require(v3Process.Memory().ReadBytes(kOverlayAddr, liveOverlaySlice) &&
+                    liveOverlaySlice ==
+                        std::vector<uint8_t>(
+                            initialHeap.begin() + (kOverlayAddr - 0x00200000U),
+                            initialHeap.begin() + (kOverlayAddr - 0x00200000U) +
+                                static_cast<std::ptrdiff_t>(overlayBytes.size())),
+                "streaming v3 save mutated live guest memory with overlay");
+
+        // Verify v3 container header fields.
+        const auto v3FileBytes = readBin(v3Path);
+        Require(v3FileBytes.size() == v3SaveIo.FileBytes &&
+                    readWordLe(v3FileBytes, 8U, 4U) == 3U &&
+                    readWordLe(v3FileBytes, 12U, 4U) == 40U &&
+                    readWordLe(v3FileBytes, 16U, 8U) == v3FileBytes.size() - 40U &&
+                    readWordLe(v3FileBytes, 24U, 8U) == v3SaveIo.SemanticFingerprint &&
+                    readWordLe(v3FileBytes, 32U, 8U) == v3SaveIo.PayloadBytes,
+                "streaming v3 container header mismatch");
+
+        // Redundant write must not change SemanticFingerprint.
+        Require(v3Process.Memory().Write32(0x00100040U, 0xEA0000FEU),
+                "cannot issue redundant write for v3 fingerprint check");
+        NativeA32SavestateIoResult v3RedundantIo;
+        Require(SaveNativeA32StateStreaming(
+                    v3Root / "streaming-v3-redundant.sm3dlsav", compatibility,
+                    v3Runtime, v3Process, v3Host, v3Frontend, v3Submission,
+                    v3Dsp, &v3RedundantIo, &error) &&
+                    v3RedundantIo.SemanticFingerprint ==
+                        v3SaveIo.SemanticFingerprint,
+                "host write generation leaked into streaming v3 semantic identity");
+
+        // ReadNativeA32StateDocument must inspect and hydrate v3 containers too.
+        {
+            nlohmann::json v3Doc;
+            NativeA32SavestateIoResult readIo;
+            Require(ReadNativeA32StateDocument(v3Path, v3Doc, &readIo, &error) &&
+                        v3Doc.at("process").at("memory").at("format") ==
+                            "sm3dl_native_a32_memory_state_v1" &&
+                        v3Doc.at("process").at("memory").at("regions").size() == 4U &&
+                        v3Doc.contains("savedata_snapshot"),
+                    "ReadNativeA32StateDocument failed on v3 savestate: " + error);
+            const auto& heapRegion =
+                v3Doc.at("process").at("memory").at("regions").at(1);
+            Require(heapRegion.at("base_address").get<uint32_t>() == 0x00200000U &&
+                        heapRegion.at("bytes").is_binary() &&
+                        heapRegion.at("bytes").get_binary().size() == 0x50000U &&
+                        heapRegion.at("bytes").get_binary()[0x3FF80U] ==
+                            overlayBytes[0],
+                    "ReadNativeA32StateDocument did not hydrate v3 memory bytes");
+        }
+
+        // Expected restored heap has overlayBytes applied across 256 KiB boundary.
+        std::vector<uint8_t> expectedRestoredHeap = initialHeap;
+        std::copy(overlayBytes.begin(), overlayBytes.end(),
+                  expectedRestoredHeap.begin() + (kOverlayAddr - 0x00200000U));
+
+        // Corrupt byte in compressed stream -> rejected in Pass 1 with ZERO
+        // RAM mutation and ZERO BeforeRestore invocation.
+        const auto checkRejectedWithoutMutation =
+            [&](const std::filesystem::path& badPath, std::string_view label) {
+                Require(v3Process.Memory().Write32(0x00200000U, 0xDEADC0DEU),
+                        "cannot plant sentinel word");
+                bool beforeCalled = false;
+                NativeA32SavestateLoadHooks guardHooks;
+                guardHooks.BeforeRestore =
+                    [&](const NativeA32SavestateRuntimeState&, std::string*) {
+                        beforeCalled = true;
+                        return true;
+                    };
+                NativeA32SavestateRuntimeState rejectedRt;
+                std::string rejectErr;
+                uint32_t sentinel = 0U;
+                Require(!LoadNativeA32State(
+                            badPath, compatibility, rejectedRt, v3Process,
+                            v3Host, v3Frontend, v3Submission, v3Dsp, nullptr,
+                            &rejectErr, &guardHooks) &&
+                            !beforeCalled &&
+                            v3Process.Memory().Read32(0x00200000U, &sentinel) &&
+                            sentinel == 0xDEADC0DEU,
+                        std::string("v3 rejection check failed: ") +
+                            std::string(label));
+            };
+
+        {
+            // Flip a byte in the middle of the compressed Zstd stream.
+            auto corruptStream = v3FileBytes;
+            corruptStream[40U + (corruptStream.size() - 40U) / 2U] ^= 0x55U;
+            const auto corruptPath = v3Root / "corrupt-stream.sm3dlsav";
+            writeBin(corruptPath, corruptStream);
+            checkRejectedWithoutMutation(corruptPath, "corrupt compressed byte");
+
+            // Flip a bit in the stored FNV-1a-64 checksum.
+            auto corruptChecksum = v3FileBytes;
+            corruptChecksum[24U] ^= 0x01U;
+            const auto corruptChecksumPath =
+                v3Root / "corrupt-checksum.sm3dlsav";
+            writeBin(corruptChecksumPath, corruptChecksum);
+            checkRejectedWithoutMutation(corruptChecksumPath,
+                                         "corrupt checksum");
+
+            // Raw file truncation (header compressed_size mismatches file size).
+            auto rawTrunc = v3FileBytes;
+            rawTrunc.resize(v3FileBytes.size() - 17U);
+            const auto rawTruncPath = v3Root / "truncated-raw.sm3dlsav";
+            writeBin(rawTruncPath, rawTrunc);
+            checkRejectedWithoutMutation(rawTruncPath, "raw truncated stream");
+
+            // Truncated Zstd frame with header compressed_size updated to match.
+            auto frameTrunc = v3FileBytes;
+            frameTrunc.resize(v3FileBytes.size() - 17U);
+            writeWordLe(frameTrunc, 16U, 8U, frameTrunc.size() - 40U);
+            const auto frameTruncPath = v3Root / "truncated-frame.sm3dlsav";
+            writeBin(frameTruncPath, frameTrunc);
+            checkRejectedWithoutMutation(frameTruncPath,
+                                         "header-adjusted truncated Zstd frame");
+
+            // Trailing garbage bytes after Zstd frame with header updated.
+            auto trailing = v3FileBytes;
+            trailing.push_back(0x00U);
+            trailing.push_back(0xFFU);
+            writeWordLe(trailing, 16U, 8U, trailing.size() - 40U);
+            const auto trailingPath = v3Root / "trailing-bytes.sm3dlsav";
+            writeBin(trailingPath, trailing);
+            checkRejectedWithoutMutation(trailingPath,
+                                         "trailing garbage after Zstd frame");
+
+            // Tampered uncompressed_size in header.
+            auto badUncomp = v3FileBytes;
+            writeWordLe(badUncomp, 32U, 8U, v3SaveIo.PayloadBytes + 1U);
+            const auto badUncompPath = v3Root / "bad-uncompressed-size.sm3dlsav";
+            writeBin(badUncompPath, badUncomp);
+            checkRejectedWithoutMutation(badUncompPath,
+                                         "mismatched uncompressed_size");
+        }
+
+        // Full in-place fast-path streaming load: mutate RAM, registers, HLE,
+        // and on-disk savedata, then load and verify bit-exact restoration AND
+        // zero-alloc heap buffer reuse!
+        const uint8_t* const heapPtrBeforeLoad =
+            v3Process.Memory().SynchronousReadView(0x00200000U, 4U).data();
+        const auto rangeGenBeforeLoad =
+            v3Process.Memory().RangeWriteGeneration(0x00200000U, 64U);
+        Require(heapPtrBeforeLoad != nullptr && rangeGenBeforeLoad.has_value(),
+                "expected valid heap buffer and range write generation");
+
+        Require(v3Process.Memory().Fill(0x00200000U, 0x50000U, 0x33U),
+                "cannot overwrite v3 heap");
+        Require(v3Process.Memory().Write32(0x00100040U, 0x00000000U) &&
+                    v3Process.Memory().Write32(0x00300100U, 0x00000000U) &&
+                    v3Process.Memory().Write32(0x00304010U, 0x00000000U),
+                "cannot overwrite v3 code/stack/tls");
+        v3Process.PrimaryThreadState().r[4] = 0x0U;
+        v3Process.PrimaryThreadState().vfp[3] = 0x0U;
+        v3Process.ThreadState(*secondaryId)->r[7] = 0x0U;
+        v3Host.AdvanceSystemTicks(0x555555ULL);
+        writeBin(v3SaveDir / "slot0.bin", {0x00U, 0x01U});
+        writeBin(v3SaveDir / "stale.bin", {0x99U});
+
+        std::filesystem::path v3PreloadBackup;
+        NativeA32SavestateLoadHooks v3Hooks;
+        v3Hooks.BeforeRestore =
+            [&](const NativeA32SavestateRuntimeState& rt, std::string* err) {
+                Require(rt.SaveDataSnapshot.Present,
+                        "v3 BeforeRestore saw absent SaveDataSnapshot");
+                if (!CreateCtrPreloadSaveBackup(v3SaveDir, nullptr,
+                                                &v3PreloadBackup, err)) {
+                    return false;
+                }
+                return ApplyCtrSaveDataSnapshotAtomically(
+                    v3SaveDir, rt.SaveDataSnapshot, nullptr, v3PreloadBackup,
+                    err);
+            };
+        NativeA32SavestateRuntimeState v3RestoredRuntime;
+        NativeA32SavestateIoResult v3LoadIo;
+        Require(LoadNativeA32State(
+                    v3Path, compatibility, v3RestoredRuntime, v3Process, v3Host,
+                    v3Frontend, v3Submission, v3Dsp, &v3LoadIo, &error,
+                    &v3Hooks),
+                error);
+
+        const uint8_t* const heapPtrAfterLoad =
+            v3Process.Memory().SynchronousReadView(0x00200000U, 4U).data();
+        const auto rangeGenAfterLoad =
+            v3Process.Memory().RangeWriteGeneration(0x00200000U, 64U);
+        std::vector<uint8_t> restoredHeap(0x50000U);
+        uint32_t codeWord = 0U, stackWord = 0U, tlsWord = 0U;
+        Require(heapPtrAfterLoad == heapPtrBeforeLoad,
+                "v3 matching-layout load reallocated guest RAM instead of "
+                "restoring in place");
+        Require(v3Process.Memory().FlatReadTableConsistent() &&
+                    v3Process.Memory().WriteGeneration() == 1U &&
+                    rangeGenAfterLoad.has_value() &&
+                    *rangeGenAfterLoad > *rangeGenBeforeLoad,
+                "v3 in-place restore broke page table or range generations");
+        Require(v3Process.Memory().ReadBytes(0x00200000U, restoredHeap) &&
+                    restoredHeap == expectedRestoredHeap &&
+                    v3Process.Memory().Read32(0x00100040U, &codeWord) &&
+                    codeWord == 0xEA0000FEU &&
+                    v3Process.Memory().Read32(0x00300100U, &stackWord) &&
+                    stackWord == 0x778899AAU &&
+                    v3Process.Memory().Read32(0x00304010U, &tlsWord) &&
+                    tlsWord == 0xAABBCCDDU,
+                "v3 streaming load did not restore bit-exact guest RAM");
+        Require(v3Process.ThreadCount() == 2U &&
+                    v3Process.PrimaryThreadState().r[0] == 0xCAFE1234U &&
+                    v3Process.PrimaryThreadState().r[4] == 0x13579BDFU &&
+                    v3Process.PrimaryThreadState().vfp[3] == 0x89ABCDEFU &&
+                    v3Process.ThreadState(1U) != nullptr &&
+                    v3Process.ThreadState(1U)->r[0] == 0xBEEF5678U &&
+                    v3Process.ThreadState(1U)->r[7] == 0x2468ACE0U &&
+                    v3Process.ThreadPriority(1U) == std::optional<uint32_t>(0x24U) &&
+                    v3Host.SystemTicks() == 0x987654ULL &&
+                    v3RestoredRuntime.FrameCount == 777U &&
+                    v3RestoredRuntime.SaveDataSnapshot.Present &&
+                    v3RestoredRuntime.SaveDataSnapshot.FormatText == v3FormatText &&
+                    readBin(v3SaveDir / "slot0.bin") == v3SaveBytes &&
+                    readBin(v3SaveDir / "nested" / "sub.bin") == v3NestedBytes &&
+                    !std::filesystem::exists(v3SaveDir / "stale.bin") &&
+                    readBin(v3PreloadBackup / "stale.bin") ==
+                        std::vector<uint8_t>({0x99U}),
+                "v3 streaming load did not restore threads, HLE, or savedata");
+
+        // Region-layout mismatch (fallback path): destination process has a
+        // completely different region map and an active write observer.
+        {
+            Sm3dlNativePicaFrontend fbFrontend;
+            NativeA32CtrHostConfig fbHostConfig = v3HostConfig;
+            fbHostConfig.PicaFrontend = &fbFrontend;
+            NativeA32CtrHostServices fbHost(fbHostConfig);
+            NativeA32Process fbProcess(v3Registry, fbHost);
+            Require(fbProcess.MapRegion(
+                        {"different", 0x00800000U, 0x4000U, true, false, {}},
+                        &error),
+                    error);
+            std::vector<std::pair<uint32_t, size_t>> observedWrites;
+            fbProcess.Memory().SetWriteObserver(
+                [&](uint32_t addr, size_t sz) {
+                    observedWrites.emplace_back(addr, sz);
+                });
+            Sm3dlPicaPhysicalMemoryView fbPicaMemory(
+                fbProcess.Memory(), {{0x20000000U, 0x00200000U, 0x50000U}});
+            Sm3dlNativePicaSubmissionQueue fbSubmission(fbPicaMemory, true);
+            NativeA32DspHle fbDsp({{0x20000000U, 0x00200000U, 0x50000U}});
+
+            NativeA32SavestateRuntimeState fbRuntime;
+            Require(LoadNativeA32State(
+                        v3Path, compatibility, fbRuntime, fbProcess, fbHost,
+                        fbFrontend, fbSubmission, fbDsp, nullptr, &error),
+                    "v3 fallback region-mismatch load failed: " + error);
+
+            std::vector<uint8_t> fbHeap(0x50000U);
+            Require(fbProcess.Memory().RegionCount() == 4U &&
+                        !fbProcess.Memory().IsMapped(0x00800000U, 4U) &&
+                        fbProcess.Memory().IsExecutable(0x00100000U, 4U) &&
+                        fbProcess.Memory().FlatReadTableConsistent() &&
+                        fbProcess.Memory().ReadBytes(0x00200000U, fbHeap) &&
+                        fbHeap == expectedRestoredHeap &&
+                        fbProcess.ThreadCount() == 2U &&
+                        fbProcess.PrimaryThreadState().r[4] == 0x13579BDFU &&
+                        fbProcess.ThreadState(1U)->r[7] == 0x2468ACE0U &&
+                        fbHost.SystemTicks() == 0x987654ULL &&
+                        fbRuntime.FrameCount == 777U,
+                    "v3 fallback load did not restore mismatched region layout");
+            Require(fbProcess.Memory().ObserveWrites(0x00200000U, 16U) &&
+                        fbProcess.Memory().WriteFast<uint32_t>(0x00200000U, 1U) &&
+                        observedWrites.size() == 1U &&
+                        observedWrites[0] == std::pair<uint32_t, size_t>{0x00200000U, 4U},
+                    "v3 fallback load lost write observer");
+            fbProcess.Memory().SetWriteObserver({});
+        }
     }
 
     std::filesystem::remove_all(root, cleanupError);

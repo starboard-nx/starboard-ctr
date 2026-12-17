@@ -2154,6 +2154,285 @@ void TestSessionBackupPreparedBeforeFirstWrite() {
     fs::remove_all(root);
 }
 
+void TestSaveDataSnapshotCaptureAndPreloadBackup() {
+    const auto root = FreshRoot("snapshot_preload");
+    const auto save = root / "savedata";
+    const auto backups = CtrSaveBackupRoot(save);
+    std::string error;
+
+    // 1. Missing directory and missing .format: Present == false (not an error).
+    CtrSaveDataSnapshot emptySnap;
+    Require(CaptureCtrSaveDataSnapshot(save, nullptr, &emptySnap, &error) &&
+                !emptySnap.Present && emptySnap.Files.empty() && !emptySnap.FormatText.has_value(),
+            "missing save directory did not produce absent snapshot: " + error);
+
+    // 2. Empty directory with sibling .format only: Present == true with FormatText.
+    fs::create_directories(save);
+    const std::string formatContent = "8192 8 16 1\n";
+    WriteAll(CtrSaveFormatPath(save),
+             std::vector<uint8_t>(formatContent.begin(), formatContent.end()));
+    CtrSaveDataSnapshot formatOnlySnap;
+    Require(CaptureCtrSaveDataSnapshot(save, nullptr, &formatOnlySnap, &error) &&
+                formatOnlySnap.Present && formatOnlySnap.Files.empty() &&
+                formatOnlySnap.FormatText == formatContent,
+            "format-only save directory snapshot failed: " + error);
+
+    // 3. Multi-file save with nested subdir, leftover .sm3dl-old, and active journal writes
+    //    (both modifying an existing file and creating a brand-new pending file).
+    const auto orig00 = Pattern(kSlotSaveSize, 0x11U);
+    const auto orig03 = Pattern(kSlotSaveSize, 0x33U);
+    const auto nested = Pattern(256U, 0x44U);
+    const auto pending00 = Pattern(kSlotSaveSize, 0x91U);
+    const auto pendingNew = Pattern(128U, 0x92U);
+    WriteAll(save / "save00.bin", orig00);
+    WriteAll(save / "save03.bin", orig03);
+    WriteAll(save / "sub" / "extra.bin", nested);
+
+    CtrSaveJournal journal(save);
+    journal.RecoverOnce();
+    uint64_t writer1 = 0U;
+    Require(journal.BeginWrite(save / "save00.bin", writer1), "journal BeginWrite existing");
+    WriteAll(journal.ActivePath(save / "save00.bin"), pending00);
+    uint64_t writer2 = 0U;
+    Require(journal.BeginWrite(save / "pending_new.bin", writer2), "journal BeginWrite new");
+    WriteAll(journal.ActivePath(save / "pending_new.bin"), pendingNew);
+    WriteAll(save / "save03.bin.sm3dl-old", Pattern(16U, 0xEEU));
+
+    CtrSaveDataSnapshot snap;
+    Require(CaptureCtrSaveDataSnapshot(save, &journal, &snap, &error) && snap.Present &&
+                snap.FormatText == formatContent && snap.Files.size() == 4U,
+            "snapshot capture with active journal failed: " + error);
+    const auto findEntry = [&](std::string_view rel) -> const CtrSaveFileEntry* {
+        for (const auto& entry : snap.Files) {
+            if (entry.RelativePath == rel) return &entry;
+        }
+        return nullptr;
+    };
+    const auto* e00 = findEntry("save00.bin");
+    const auto* e03 = findEntry("save03.bin");
+    const auto* eNew = findEntry("pending_new.bin");
+    const auto* eSub = findEntry("sub/extra.bin");
+    Require(e00 != nullptr && e00->Bytes == pending00 && e00->Fnv1a64 == CtrSaveFnv1a64(pending00),
+            "snapshot did not capture active pending bytes for save00.bin");
+    Require(e03 != nullptr && e03->Bytes == orig03 && e03->Fnv1a64 == CtrSaveFnv1a64(orig03),
+            "snapshot did not capture save03.bin");
+    Require(eNew != nullptr && eNew->Bytes == pendingNew &&
+                eNew->Fnv1a64 == CtrSaveFnv1a64(pendingNew),
+            "snapshot did not capture brand-new pending file");
+    Require(eSub != nullptr && eSub->Bytes == nested && eSub->Fnv1a64 == CtrSaveFnv1a64(nested),
+            "snapshot did not capture nested file");
+
+    // 4. Verified pre-load backup with Horizon rename semantics.
+    SetCtrSaveRenameFailsOnExistingForTesting(true);
+    fs::path preloadBackup;
+    Require(CreateCtrPreloadSaveBackup(save, &journal, &preloadBackup, &error) &&
+                !preloadBackup.empty() &&
+                preloadBackup.filename().string().starts_with("preload-") &&
+                ReadAll(preloadBackup / "save00.bin") == pending00 &&
+                ReadAll(preloadBackup / "save03.bin") == orig03 &&
+                ReadAll(preloadBackup / "pending_new.bin") == pendingNew &&
+                ReadAll(preloadBackup / "sub" / "extra.bin") == nested &&
+                ReadAll(CtrSaveFormatPath(preloadBackup)) ==
+                    std::vector<uint8_t>(formatContent.begin(), formatContent.end()),
+            "CreateCtrPreloadSaveBackup failed: " + error);
+    SetCtrSaveRenameFailsOnExistingForTesting(false);
+
+    // 5. Read-back FNV-1a verification catches a corrupted backup copy and cleans up.
+    SetCtrSaveCopyFaultForTesting([&](const fs::path& destination) {
+        if (CtrPathWithin(backups, destination) &&
+            destination.filename().string().starts_with("save03.bin")) {
+            std::fstream corrupt(destination, std::ios::binary | std::ios::in | std::ios::out);
+            corrupt.seekp(10);
+            corrupt.put('\xFF');
+        }
+    });
+    fs::path failedBackup;
+    const size_t beforeCorruptCount = DirectoriesStartingWith(backups, "preload-").size();
+    Require(!CreateCtrPreloadSaveBackup(save, &journal, &failedBackup, &error) &&
+                failedBackup.empty() &&
+                DirectoriesStartingWith(backups, "preload-").size() == beforeCorruptCount,
+            "corrupted pre-load backup was not rejected and cleaned up");
+    SetCtrSaveCopyFaultForTesting(nullptr);
+
+    // 6. Pre-load backup pruning keeps at most kCtrSaveBackupGenerations while
+    //    preserving the newest generation, sole-copy generations, and format-* dirs.
+    const auto pruneRoot = FreshRoot("preload_prune");
+    const auto pruneSave = pruneRoot / "savedata";
+    const auto pruneBackups = CtrSaveBackupRoot(pruneSave);
+    WriteAll(pruneSave / "save00.bin", orig00);
+    for (int index = 0; index < 23; ++index) {
+        char name[40];
+        std::snprintf(name, sizeof(name), "preload-202601%02d-120000", index + 1);
+        WriteAll(pruneBackups / name / "save00.bin", {static_cast<uint8_t>(index)});
+    }
+    WriteAll(pruneBackups / "preload-20260101-120000" / "only_copy.bin", {0x77U});
+    WriteAll(pruneBackups / "format-20250101-000000" / "save00.bin", {0x88U});
+    fs::path latestPreload;
+    Require(CreateCtrPreloadSaveBackup(pruneSave, nullptr, &latestPreload, &error), error);
+    const auto keptPreloads = DirectoriesStartingWith(pruneBackups, "preload-");
+    Require(keptPreloads.size() == kCtrSaveBackupGenerations &&
+                fs::exists(pruneBackups / "preload-20260101-120000" / "only_copy.bin") &&
+                fs::exists(latestPreload / "save00.bin") &&
+                fs::exists(pruneBackups / "format-20250101-000000" / "save00.bin") &&
+                !fs::exists(pruneBackups / "preload-20260102-120000"),
+            "pre-load backup pruning violated retention or sole-copy guarantees");
+
+    fs::remove_all(pruneRoot);
+    fs::remove_all(root);
+}
+
+void TestSaveDataSnapshotAtomicApplyAndRollback() {
+    const auto root = FreshRoot("snapshot_apply");
+    const auto save = root / "savedata";
+    const auto old00 = Pattern(kSlotSaveSize, 0x10U);
+    const auto old03 = Pattern(kSlotSaveSize, 0x30U);
+    const auto extraOld = Pattern(64U, 0x50U);
+    const auto nestedExtra = Pattern(48U, 0x60U);
+    const std::string oldFormat = "4096 1 4 0\n";
+    WriteAll(save / "save00.bin", old00);
+    WriteAll(save / "save03.bin", old03);
+    WriteAll(save / "extra_only.bin", extraOld);
+    WriteAll(save / "nested" / "old_extra.bin", nestedExtra);
+    WriteAll(CtrSaveFormatPath(save),
+             std::vector<uint8_t>(oldFormat.begin(), oldFormat.end()));
+
+    const auto new00 = Pattern(kSlotSaveSize, 0xA0U);
+    const auto new03 = Pattern(kSlotSaveSize, 0xB0U);
+    const auto addedSlot = Pattern(512U, 0xC0U);
+    const std::string newFormat = "8192 2 8 1\n";
+    CtrSaveDataSnapshot target;
+    target.Present = true;
+    target.FormatText = newFormat;
+    target.Files = {
+        {"save00.bin", new00, CtrSaveFnv1a64(new00)},
+        {"save03.bin", new03, CtrSaveFnv1a64(new03)},
+        {"slot/added.bin", addedSlot, CtrSaveFnv1a64(addedSlot)},
+    };
+
+    const auto diskUnchanged = [&]() {
+        return ReadAll(save / "save00.bin") == old00 &&
+               ReadAll(save / "save03.bin") == old03 &&
+               ReadAll(save / "extra_only.bin") == extraOld &&
+               ReadAll(save / "nested" / "old_extra.bin") == nestedExtra &&
+               ReadAll(CtrSaveFormatPath(save)) ==
+                   std::vector<uint8_t>(oldFormat.begin(), oldFormat.end()) &&
+               !fs::exists(save / "slot" / "added.bin") &&
+               ListTree(save) == std::vector<std::string>{
+                                     "extra_only.bin", "nested/", "nested/old_extra.bin",
+                                     "save00.bin", "save03.bin"};
+    };
+
+    std::string error;
+    fs::path preloadBackup;
+    Require(CreateCtrPreloadSaveBackup(save, nullptr, &preloadBackup, &error), error);
+
+    // 1. Checksum mismatch rejection with ZERO disk mutation.
+    {
+        auto badChecksum = target;
+        badChecksum.Files[1].Fnv1a64 ^= 1ULL;
+        Require(!ApplyCtrSaveDataSnapshotAtomically(save, badChecksum, nullptr, preloadBackup, &error) &&
+                    diskUnchanged(),
+                "checksum mismatch was accepted or mutated disk");
+    }
+
+    // 2. Path traversal, absolute, Windows-separator, journal-suffix, and duplicate path rejection
+    //    with ZERO disk mutation.
+    for (const std::string& badPath : {std::string("../escape.bin"),
+                                       std::string("sub/../../escape.bin"),
+                                       std::string("/etc/passwd"),
+                                       std::string("C:/windows.bin"),
+                                       std::string("sub\\backslash.bin"),
+                                       std::string(""),
+                                       std::string("."),
+                                       std::string("a//b.bin"),
+                                       std::string("save00.bin.sm3dl-tmp")}) {
+        auto bad = target;
+        bad.Files[0].RelativePath = badPath;
+        Require(!ApplyCtrSaveDataSnapshotAtomically(save, bad, nullptr, preloadBackup, &error) &&
+                    diskUnchanged(),
+                "unsafe snapshot path was accepted or mutated disk: " + badPath);
+    }
+    {
+        auto dup = target;
+        dup.Files.push_back(dup.Files[0]);
+        Require(!ApplyCtrSaveDataSnapshotAtomically(save, dup, nullptr, preloadBackup, &error) &&
+                    diskUnchanged(),
+                "duplicate snapshot path was accepted or mutated disk");
+    }
+
+    // 3. Staging copy-fault failure cleans up .sm3dl-tmp and leaves live save untouched.
+    SetCtrSaveCopyFaultForTesting([&](const fs::path& destination) {
+        if (destination.filename() == "save03.bin.sm3dl-tmp") {
+            std::fstream corrupt(destination, std::ios::binary | std::ios::in | std::ios::out);
+            corrupt.seekp(0);
+            corrupt.put('\x00');
+        }
+    });
+    Require(!ApplyCtrSaveDataSnapshotAtomically(save, target, nullptr, preloadBackup, &error) &&
+                diskUnchanged(),
+            "staging verification failure mutated live save or left .sm3dl-tmp");
+    SetCtrSaveCopyFaultForTesting(nullptr);
+
+    // 4. Mid-apply rename failure after save00.bin was already swapped into place rolls back
+    //    saveDir and .format cleanly from preloadBackup.
+    SetCtrSaveRenameFailsOnExistingForTesting(true);
+    SetCtrSaveRenameFaultForTesting([](const fs::path& from, const fs::path& to) {
+        return from.filename() == "save03.bin.sm3dl-tmp" && to.filename() == "save03.bin";
+    });
+    CtrSaveJournal journal(save);
+    journal.RecoverOnce();
+    Require(!ApplyCtrSaveDataSnapshotAtomically(save, target, &journal, preloadBackup, &error) &&
+                diskUnchanged(),
+            "mid-apply rename failure did not roll back saveDir cleanly from preloadBackup");
+    SetCtrSaveRenameFaultForTesting(nullptr);
+
+    // 5. Valid atomic apply with Horizon rename semantics: installs all snapshot files + .format,
+    //    removes extra files (preserving any un-backed-up extra file in preloadBackup), and
+    //    resets journal cleanly.
+    const auto postBackupExtra = Pattern(40U, 0x77U);
+    WriteAll(save / "post_backup_extra.bin", postBackupExtra);
+    uint64_t pendingWriter = 0U;
+    Require(journal.BeginWrite(save / "save00.bin", pendingWriter), "pending write before apply");
+    WriteAll(journal.ActivePath(save / "save00.bin"), Pattern(kSlotSaveSize, 0xFEU));
+    Require(ApplyCtrSaveDataSnapshotAtomically(save, target, &journal, preloadBackup, &error),
+            "valid atomic snapshot apply failed: " + error);
+    Require(ReadAll(save / "save00.bin") == new00 &&
+                ReadAll(save / "save03.bin") == new03 &&
+                ReadAll(save / "slot" / "added.bin") == addedSlot &&
+                ReadAll(CtrSaveFormatPath(save)) ==
+                    std::vector<uint8_t>(newFormat.begin(), newFormat.end()) &&
+                ListTree(save) == std::vector<std::string>{
+                                      "save00.bin", "save03.bin", "slot/", "slot/added.bin"} &&
+                ReadAll(preloadBackup / "post_backup_extra.bin") == postBackupExtra &&
+                journal.ActivePath(save / "save00.bin") == save / "save00.bin",
+            "valid atomic apply did not leave exact snapshot, preserve extra file, or reset journal");
+
+    // 6. Direct RestoreCtrSaveDataFromBackup rolls back to pre-load state (and handles empty backup).
+    Require(RestoreCtrSaveDataFromBackup(save, preloadBackup, &journal, &error),
+            "RestoreCtrSaveDataFromBackup failed: " + error);
+    Require(ReadAll(save / "save00.bin") == old00 &&
+                ReadAll(save / "save03.bin") == old03 &&
+                ReadAll(save / "extra_only.bin") == extraOld &&
+                ReadAll(save / "nested" / "old_extra.bin") == nestedExtra &&
+                ReadAll(save / "post_backup_extra.bin") == postBackupExtra &&
+                !fs::exists(save / "slot" / "added.bin") &&
+                ReadAll(CtrSaveFormatPath(save)) ==
+                    std::vector<uint8_t>(oldFormat.begin(), oldFormat.end()),
+            "RestoreCtrSaveDataFromBackup did not restore exact pre-load state");
+
+    const auto emptySave = root / "empty_save";
+    fs::path emptyBackup;
+    Require(CreateCtrPreloadSaveBackup(emptySave, nullptr, &emptyBackup, &error) &&
+                ApplyCtrSaveDataSnapshotAtomically(emptySave, target, nullptr, emptyBackup, &error) &&
+                ReadAll(emptySave / "save00.bin") == new00 &&
+                RestoreCtrSaveDataFromBackup(emptySave, emptyBackup, nullptr, &error) &&
+                ListTree(emptySave).empty() && !fs::exists(CtrSaveFormatPath(emptySave)),
+            "rollback to empty pre-load backup did not clear applied files and .format");
+
+    SetCtrSaveRenameFailsOnExistingForTesting(false);
+    fs::remove_all(root);
+}
+
 int main(int argc, char** argv) {
     // No argument: all. With names: only those (to see one test fail alone).
     const std::vector<std::pair<std::string_view, void (*)()>> tests{
@@ -2189,6 +2468,8 @@ int main(int argc, char** argv) {
         {"TestRecoveryBeforeFirstAccess", TestRecoveryBeforeFirstAccess},
         {"TestRenameFailureNeverLosesSave", TestRenameFailureNeverLosesSave},
         {"TestSessionBackupPreparedBeforeFirstWrite", TestSessionBackupPreparedBeforeFirstWrite},
+        {"TestSaveDataSnapshotCaptureAndPreloadBackup", TestSaveDataSnapshotCaptureAndPreloadBackup},
+        {"TestSaveDataSnapshotAtomicApplyAndRollback", TestSaveDataSnapshotAtomicApplyAndRollback},
     };
     for (const auto& [name, test] : tests) {
         bool selected = argc <= 1;

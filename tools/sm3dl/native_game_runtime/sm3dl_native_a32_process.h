@@ -204,6 +204,13 @@ class NativeA32Process {
     nlohmann::json CaptureState() const;
     bool RestoreState(const nlohmann::json& state,
                       std::string* error = nullptr);
+    nlohmann::json CaptureStateWithoutMemory() const;
+    static bool ValidateMetadataWithoutMemory(
+        const nlohmann::json& state,
+        const std::vector<NativeA32MemoryRegionMeta>& memoryRegions,
+        std::string* error = nullptr);
+    bool RestoreStateWithoutMemory(const nlohmann::json& state,
+                                   std::string* error = nullptr);
 
     NativeA32Memory& Memory();
     const NativeA32Memory& Memory() const;
@@ -235,6 +242,13 @@ class NativeA32Process {
         NativeA32HostResult Result;
         sm3dl::recomp::a32::ExecutionResult Exit;
     };
+    struct DecodedProcessState;
+
+    nlohmann::json CaptureStateWithMemory(nlohmann::json memoryState) const;
+    static bool DecodeStateWithoutMemory(
+        const nlohmann::json& state,
+        const std::function<bool(uint32_t, size_t)>& isWritable,
+        DecodedProcessState* out, std::string* error);
 
     static sm3dl::recomp::a32::ExecutionResult DispatchFallback(
         sm3dl::recomp::a32::FallbackReason reason, uint32_t pc,
