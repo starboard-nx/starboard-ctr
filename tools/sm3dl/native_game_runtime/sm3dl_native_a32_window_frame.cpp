@@ -1002,19 +1002,32 @@ bool NativeA32WindowSession::RunFrame() {
   const bool switchInFocus = (appletGetFocusState() == AppletFocusState_InFocus);
   if (!switchInFocus) {
     if (switchWasInFocus) {
+      switchWasInFocus = false;
       StarboardCtr::HdRumble::SetPaused(true);
       StarboardCtr::HdRumble::TickHostFrame(0.0F);
       Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+      pairCadence.Reset();
+      previousHostFrameCost.Valid = false;
     }
-    switchWasInFocus = false;
-    pairCadence.Reset();
-    previousHostFrameCost.Valid = false;
-    lastPresentationTime = presentationTime;
+    lastPresentationTime = std::chrono::steady_clock::now();
+    // Keep pumping Horizon OS applet events (via SDL_PumpEvents -> appletMainLoop)
+    // on the render thread and drain synchronously so we neither spam renderStream
+    // nor soft-lock when focus returns (Quick Settings / Album / HOME) or HOME -> Close
+    // is requested.
     renderStream.Submit([&] {
+      window.StartFrame();
       realtimePacer.ResetDeadline();
       vsyncClock.ResetAcquire();
       cadenceGovernor.ResetAfterDiscontinuity();
+      if (!window.IsRunning() && !scriptedExit.load()) {
+        CancelPendingPrePrepare();
+        renderStream.BeginShutdown();
+      }
     });
+    renderStream.Drain();
+    if (!window.IsRunning() && !scriptedExit.load()) {
+      return false;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
     return true;
   }
