@@ -157,8 +157,10 @@ void NativeA32WindowSession::Setup() {
   const auto& titleHooks = StarboardCtr::GetTitleHooks();
   if (titleHooks.InstallGraphicsDefaults != nullptr) {
     titleHooks.InstallGraphicsDefaults();
-  } else {
+  } else if (StarboardCtr::UsesSm3dlDefaultGrassRules(titleHooks)) {
     Fast::Sm3dl::InstallTitleGrassRuleDefaults(Sm3dlNativeGame::Sm3dlTitleGrassRuleDefaults());
+  } else {
+    Fast::Sm3dl::ClearTitleGrassRuleDefaults();
   }
   if (launch.Host.Renderer != "opengl" &&
       launch.Host.Renderer != "nri" &&
@@ -551,9 +553,10 @@ void NativeA32WindowSession::Setup() {
       enableCompiledFunctions && !launch.DisableTrueAotBlocks;
 #endif
 #if defined(SM3DL_WHOLE_AOT_PRODUCT_MODE)
-  enableManualCompiledFunctions = true;
+  enableManualCompiledFunctions = titleProfile.ManualCompiledFunctions;
 #else
   enableManualCompiledFunctions =
+      titleProfile.ManualCompiledFunctions &&
       !launch.DisableManualCompiledFunctions;
 #endif
   if (genericTitle) {
@@ -640,6 +643,7 @@ void NativeA32WindowSession::Setup() {
       nativeCandidateEntries);
   auto &process = processStorage.emplace(
       Sm3dlNativeGame::Sm3dlNativeA32Registry(), hostServices);
+  process.SetManualCompiledFunctionsEnabled(enableManualCompiledFunctions);
   widescreenProjection.TraceMemory = &process.Memory();
   process.Memory().EnableWriteTraceFingerprint(
       widescreenProjection.TraceA32Blocks);

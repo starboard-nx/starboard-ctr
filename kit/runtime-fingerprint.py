@@ -15,6 +15,7 @@ ROOTS = (
     "CMakeLists.txt",
     "CMake/runtime-cvars.cmake",
     "CMake/sm3dl_target_defaults.cmake",
+    "CMake/starboard_ctr_runtime.cmake",
     "CMake/Utils.cmake",
     "CMake/sm3dl",
     "kit/Containerfile",

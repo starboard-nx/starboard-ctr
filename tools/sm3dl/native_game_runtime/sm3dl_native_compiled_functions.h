@@ -59,7 +59,7 @@ void RegisterSm3dlGuestOverrideProfileHook(
 std::string DescribeSm3dlGuestOverrides();
 std::span<const uint32_t> Sm3dlCompiledFunctionEntryPoints(
     bool includeWholeAot = true,
-    bool includeManualCompiledFunctions = true) noexcept;
+    bool includeManualCompiledFunctions = false) noexcept;
 void ResetSm3dlCompiledFunctionStats() noexcept;
 Sm3dlCompiledFunctionStats GetSm3dlCompiledFunctionStats() noexcept;
 void SetSm3dlCompiledFunctionProfilingEnabled(bool enabled);
@@ -78,7 +78,7 @@ bool ExecuteSm3dlCompiledFunction(
     const uint32_t* blockEntryPcs = nullptr,
     size_t blockEntryPcCount = 0U,
     bool skipFirstBlockEntry = false,
-    bool enableManualCompiledFunctions = true,
+    bool enableManualCompiledFunctions = false,
     bool enableWholeAot = true,
     uint32_t stopPc = 0U);
 

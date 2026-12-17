@@ -12,6 +12,7 @@
 #include "sm3dl_native_a32_process.h"
 #include "sm3dl_native_compiled_functions.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -107,6 +108,7 @@ bool ExecuteLibraryNativeCallback(
 }
 
 uint32_t gSavedSyncLr = 0U;
+std::vector<bool> gManualCompiledFlagsSeen;
 
 } // namespace
 
@@ -118,7 +120,8 @@ bool ExecuteSm3dlCompiledFunction(
     uint32_t pc, sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
     sm3dl::recomp::a32::ExecutionResult* result, uint32_t,
     uint32_t* blocksConsumed, sm3dl::recomp::a32::BlockEntryCallback, void*,
-    const uint32_t*, size_t, bool, bool, bool, uint32_t) {
+    const uint32_t*, size_t, bool, bool enableManualCompiledFunctions, bool, uint32_t) {
+    gManualCompiledFlagsSeen.push_back(enableManualCompiledFunctions);
     using sm3dl::recomp::a32::ExitKind;
     using sm3dl::recomp::a32::FallbackReason;
 
@@ -388,6 +391,50 @@ void TestProductInvokeFunctionWithLibraryNativeAndMiss() {
             "product-mode InvokeFunction should fail on non-native external 0x0010748C");
 }
 
+void TestProductDispatchHonoursManualCompiledFlag() {
+    auto callbackState = BuildLibraryNativesFromBytes();
+    sm3dl::recomp::a32::Registry registry;
+    MinimalProductHost host;
+    Sm3dlNativeGame::NativeA32Process process(registry, host);
+    SetupProcess(process, kCallerF2ulz, 0x4F32D05EU);
+    process.SetNativeBlockCallback(&ExecuteLibraryNativeCallback, &callbackState);
+
+    gManualCompiledFlagsSeen.clear();
+    const auto defaultRun = process.Run(1000U, 16U);
+    Require(defaultRun.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Terminated,
+            "product run failed while checking default ManualCompiledFunctions flag");
+    Require(!gManualCompiledFlagsSeen.empty() &&
+                std::all_of(gManualCompiledFlagsSeen.begin(),
+                            gManualCompiledFlagsSeen.end(),
+                            [](bool v) { return !v; }),
+            "DispatchWholeAotProduct must pass enableManualCompiledFunctions=false by default");
+
+    uint32_t ret0 = 0U;
+    std::string error;
+    gManualCompiledFlagsSeen.clear();
+    Require(process.InvokeFunctionWithResult(
+                kCallerSyncF2ulz, std::array<uint32_t, 1>{0x4F32D05EU},
+                kSyncStopPc, &ret0, &error, 1000U, 16U),
+            "product InvokeFunctionWithResult failed checking default ManualCompiledFunctions flag");
+    Require(!gManualCompiledFlagsSeen.empty() &&
+                std::all_of(gManualCompiledFlagsSeen.begin(),
+                            gManualCompiledFlagsSeen.end(),
+                            [](bool v) { return !v; }),
+            "InvokeFunctionWithState in product mode must pass enableManualCompiledFunctions=false by default");
+
+    process.SetManualCompiledFunctionsEnabled(true);
+    gManualCompiledFlagsSeen.clear();
+    Require(process.InvokeFunctionWithResult(
+                kCallerSyncF2ulz, std::array<uint32_t, 1>{0x4F32D05EU},
+                kSyncStopPc, &ret0, &error, 1000U, 16U),
+            "product InvokeFunctionWithResult failed checking enabled ManualCompiledFunctions flag");
+    Require(!gManualCompiledFlagsSeen.empty() &&
+                std::all_of(gManualCompiledFlagsSeen.begin(),
+                            gManualCompiledFlagsSeen.end(),
+                            [](bool v) { return v; }),
+            "DispatchWholeAotProduct did not forward SetManualCompiledFunctionsEnabled(true)");
+}
+
 } // namespace
 
 int main() {
@@ -397,6 +444,7 @@ int main() {
         TestProductRunHandlesLibraryNativeF2lz();
         TestProductRunStopsOnNonNativeExternal();
         TestProductInvokeFunctionWithLibraryNativeAndMiss();
+        TestProductDispatchHonoursManualCompiledFlag();
         std::cout << "sm3dl_native_a32_product_library_native_tests: ok\n";
         return 0;
     } catch (const std::exception& ex) {

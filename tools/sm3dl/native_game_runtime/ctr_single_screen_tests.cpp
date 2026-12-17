@@ -950,9 +950,9 @@ void TestCourseAndPauseScenes() {
     (void)fixture.Queue->TakePendingBatch();
     Require(composer.Stats().Scene == CtrSingleScreenScene::Course && composer.Scene() == CtrSingleScreenScene::Course,
             "the in-level lower screen was not recognized");
-    // The pad shortcut of the title profile taps the point the layout names.
+    // The pad shortcut of the SM3DL title profile taps the point the layout names.
     {
-        const auto profile = GenericTitleProfile(std::nullopt);
+        const auto profile = Sm3dlTitleProfile(std::nullopt);
         const auto touchPoint = CtrCourseReserveItemTouchPoint();
         Require(static_cast<float>(profile.ReserveItemShortcut.TouchX) == touchPoint.X &&
                     static_cast<float>(profile.ReserveItemShortcut.TouchY) == touchPoint.Y,

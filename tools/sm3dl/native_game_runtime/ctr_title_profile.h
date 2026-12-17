@@ -41,8 +41,8 @@ struct CtrTitleProfile {
     CtrTitleKind Kind = CtrTitleKind::Generic;
     std::optional<uint64_t> TitleId;
     // Probe file prefix (save data, reports) and the name in the
-    // SM3DL_TITLE_PROFILE log line: "sm3dl", or "generic" for another title.
-    std::string_view Name = "sm3dl";
+    // SM3DL_TITLE_PROFILE log line: "generic" for another title, or "sm3dl".
+    std::string_view Name = "generic";
     // Hand-written native overrides at fixed guest PCs (unused for SM3DL).
     bool ManualCompiledFunctions = false;
     // Guest overrides table (unused for SM3DL).
@@ -164,24 +164,24 @@ struct CtrTitleProfile {
     // Single-screen presentation (ctr_single_screen.h): the lower screen's
     // elements are drawn over the upper image and a touch on the window goes
     // back to the lower screen through the composer.
-    bool SingleScreen = true;
+    bool SingleScreen = false;
     // Only while the lower screen shows the in-level layout
     // (CtrSingleScreenScene::Course).
-    CtrTitleTouchShortcut ReserveItemShortcut{1U << 6U, 160U, 131U, 3U, false};
+    CtrTitleTouchShortcut ReserveItemShortcut{};
     // Only while the lower screen shows the world map
-    // (CtrSingleScreenScene::Map): the Mario/Luigi button.
-    CtrTitleTouchShortcut MapCharacterShortcut{1U << 2U, 292U, 192U, 3U, true};
+    // (CtrSingleScreenScene::Map): the SM3DL character toggle button.
+    CtrTitleTouchShortcut MapCharacterShortcut{};
     // Only on the world map: L and R (and ZL/ZR with ZlZrAsShoulders) tap the
     // world tab left or right of the selected one (ApplyCtrMapWorldShortcut;
     // the tabs are touch-only on the 3DS).
-    bool MapWorldTabShortcut = true;
+    bool MapWorldTabShortcut = false;
     // The title reads no ZL/ZR (an original-3DS game): the Switch's ZL and
     // ZR also press L and R (config/zlzr_as_lr containing 0 turns it off).
     bool ZlZrAsShoulders = true;
     // The title turns its camera with D-pad left/right and reads no right
     // stick: in a level the right stick also holds D-pad left or right
     // (config/rstick_camera containing 0 turns it off).
-    bool RightStickTurnsCamera = true;
+    bool RightStickTurnsCamera = false;
     // A foreground thread that runs this many dispatch slices (about 2 ms
     // each on the Switch) while no thread of it or above reaches a wait gives
     // the host its turn: the refresh goes on, the VBlank and the other
@@ -196,7 +196,7 @@ struct CtrTitleProfile {
     // fresh crouch is passed up to two refreshes later, in the next step
     // (sm3dl_native_a32_input.h; config/crouch_jump_buffer containing 0
     // turns it off).
-    bool CrouchJumpBuffer = true;
+    bool CrouchJumpBuffer = false;
 };
 
 // Super Mario 3D Land (EU, US, JP).
@@ -205,19 +205,41 @@ constexpr bool IsSm3dlTitleId(uint64_t titleId) noexcept {
            titleId == 0x0004000000054100ULL;
 }
 
+inline CtrTitleProfile Sm3dlTitleProfile(std::optional<uint64_t> titleId = std::nullopt) {
+    CtrTitleProfile profile;
+    profile.TitleId = titleId;
+    profile.Name = "sm3dl";
+    profile.SingleScreen = true;
+    profile.BottomScreenPictureInPicture = true;
+    profile.ReserveItemShortcut = {1U << 6U, 160U, 131U, 3U, false};
+    profile.MapCharacterShortcut = {1U << 2U, 292U, 192U, 3U, true};
+    profile.MapWorldTabShortcut = true;
+    profile.ZlZrAsShoulders = true;
+    profile.RightStickTurnsCamera = true;
+    profile.ForegroundSpinSlices = 0U;
+    profile.CrouchJumpBuffer = true;
+    return profile;
+}
+
 inline CtrTitleProfile GenericTitleProfile(std::optional<uint64_t> titleId = std::nullopt) {
     CtrTitleProfile profile;
     profile.TitleId = titleId;
-    // SM3DL, and a run without a title id, keep running until the threads wait.
-    if (!titleId.has_value() || IsSm3dlTitleId(*titleId)) {
-        profile.ForegroundSpinSlices = 0U;
-    } else {
-        profile.Name = "generic";
-    }
+    profile.Name = "generic";
+    profile.SingleScreen = false;
+    profile.BottomScreenPictureInPicture = true;
+    profile.ReserveItemShortcut = {};
+    profile.MapCharacterShortcut = {};
+    profile.MapWorldTabShortcut = false;
+    profile.RightStickTurnsCamera = false;
+    profile.ForegroundSpinSlices = 8U;
+    profile.CrouchJumpBuffer = false;
     return profile;
 }
 
 inline CtrTitleProfile SelectCtrTitleProfile(std::optional<uint64_t> titleId) {
+    if (!titleId.has_value() || IsSm3dlTitleId(*titleId)) {
+        return Sm3dlTitleProfile(titleId);
+    }
     return GenericTitleProfile(titleId);
 }
 

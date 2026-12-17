@@ -85,7 +85,7 @@ std::filesystem::path ResolveCtrTitleSaveDataDirectory(const std::filesystem::pa
                                                        bool sm3dlTitle,
                                                        std::optional<uint64_t> titleId);
 // The same, with SM3DL told by the title id (IsSm3dlTitleId; a run without
-// an id counts as SM3DL, as in GenericTitleProfile). Another title's
+// an id counts as SM3DL, as in SelectCtrTitleProfile). Another title's
 // FormatSaveData would otherwise move the SM3DL save aside.
 std::filesystem::path ResolveCtrTitleSaveDataDirectory(const std::filesystem::path& requested,
                                                        std::optional<uint64_t> titleId);

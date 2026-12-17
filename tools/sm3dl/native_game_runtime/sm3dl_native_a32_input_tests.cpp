@@ -129,6 +129,14 @@ void TestForegroundSpinSlices() {
 
 // Single-screen input defaults from ctr_title_profile.h.
 void TestSingleScreenInput() {
+    const auto generic = GenericTitleProfile(std::nullopt);
+    Require(generic.Name == "generic" && !generic.SingleScreen &&
+                generic.BottomScreenPictureInPicture &&
+                generic.ReserveItemShortcut.ButtonMask == 0U &&
+                generic.MapCharacterShortcut.ButtonMask == 0U &&
+                !generic.MapWorldTabShortcut && !generic.RightStickTurnsCamera &&
+                !generic.CrouchJumpBuffer && generic.ForegroundSpinSlices == 8U,
+            "GenericTitleProfile must keep SM3DL-specific input shortcuts off");
     const auto fallback = SelectCtrTitleProfile(std::nullopt);
     const auto sm3dl = SelectCtrTitleProfile(0x0004000000053F00ULL);
     const auto& shortcut = sm3dl.ReserveItemShortcut;

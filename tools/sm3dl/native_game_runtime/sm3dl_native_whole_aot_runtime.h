@@ -226,13 +226,15 @@ struct Sm3dlWholeAotContext {
         void* blockEntryUser = nullptr, const uint32_t* blockEntryPcs = nullptr,
         size_t blockEntryPcCount = 0,
         const Sm3dlAotBlockEntryFilter* blockEntryFilter = nullptr,
-        bool skipFirstBlockEntry = false, uint32_t blockBudget = 0) noexcept
+        bool skipFirstBlockEntry = false, uint32_t blockBudget = 0,
+        bool enableSm3dlExternalAccess = false) noexcept
         : Memory(memory), CallbackMemory(callbackMemory), Stats(stats),
           ExternalCall(externalCall), BlockEntry(blockEntry),
           BlockEntryUser(blockEntryUser), BlockEntryPcs(blockEntryPcs),
           BlockEntryPcCount(blockEntryPcCount),
           BlockEntryFilter(blockEntryFilter),
           SkipFirstBlockEntry(skipFirstBlockEntry),
+          EnableSm3dlExternalAccess(enableSm3dlExternalAccess),
           BlocksRemaining(blockBudget), BlockBudget(blockBudget),
           BlockEntryGate(Sm3dlAotBlockEntryGateFor(
               blockEntry, blockEntryPcCount, blockEntryFilter)) {}
@@ -248,6 +250,7 @@ struct Sm3dlWholeAotContext {
     size_t BlockEntryPcCount = 0;
     const Sm3dlAotBlockEntryFilter* BlockEntryFilter = nullptr;
     bool SkipFirstBlockEntry = false;
+    bool EnableSm3dlExternalAccess = false;
     // Every consumer of the budget only decrements BlocksRemaining (no refunds),
     // so the consumed count is BlockBudget - BlocksRemaining and the generated
     // block entry maintains a single counter. Set both with ResetBlockBudget().
@@ -286,8 +289,14 @@ struct Sm3dlAotExternalStateAccess final {
 // this constexpr lookup folds away at each callsite and avoids round-tripping
 // all fifteen promoted GPRs and NZCV for the hottest helpers. Unknown entries
 // retain the conservative full-state boundary.
+// Only applies when explicitly enabled (SM3DL manual-override mode). Generic
+// titles or conservative paths leave enableSm3dlOverrides false so unknown
+// guest code at these addresses always flushes/reloads full state.
 constexpr Sm3dlAotExternalStateAccess Sm3dlAotExternalStateAccessFor(
-    uint32_t entry) noexcept {
+    uint32_t entry, bool enableSm3dlOverrides = false) noexcept {
+    if (!enableSm3dlOverrides) {
+        return {};
+    }
     constexpr uint16_t R0 = 1U << 0U;
     constexpr uint16_t R1 = 1U << 1U;
     constexpr uint16_t R2 = 1U << 2U;
@@ -452,7 +461,8 @@ inline Sm3dlWholeAotFlow Sm3dlAotCallExternal(
     Sm3dlWholeAotContext& context, uint32_t entry,
     Sm3dlWholeAotFrame& frame,
     Sm3dlAotArchitecturalState& state) noexcept {
-    const auto access = Sm3dlAotExternalStateAccessFor(entry);
+    const auto access = Sm3dlAotExternalStateAccessFor(
+        entry, context.EnableSm3dlExternalAccess);
     state.Flush(access.InputGprs, access.InputFlags);
     const Sm3dlWholeAotFlow flow = Sm3dlAotCallExternal(context, entry, frame);
     state.Reload(access.OutputGprs, access.OutputFlags);
@@ -465,7 +475,8 @@ inline Sm3dlWholeAotFlow Sm3dlAotCallExternal(
     Sm3dlWholeAotFrame& frame, Sm3dlAotArchitecturalState& state,
     CommitState&& commitState, ReloadState&& reloadState) noexcept {
     commitState();
-    const auto access = Sm3dlAotExternalStateAccessFor(entry);
+    const auto access = Sm3dlAotExternalStateAccessFor(
+        entry, context.EnableSm3dlExternalAccess);
     state.Flush(access.InputGprs, access.InputFlags);
     const Sm3dlWholeAotFlow flow = Sm3dlAotCallExternal(context, entry, frame);
     state.Reload(access.OutputGprs, access.OutputFlags);

@@ -33,6 +33,7 @@ sm3dl::recomp::a32::ExecutionResult DispatchWholeAotProduct(
     sm3dl::recomp::a32::BlockEntryCallback blockEntry,
     void* blockEntryUser, const uint32_t* blockEntryPcs,
     size_t blockEntryPcCount, std::optional<uint32_t> stopPc,
+    bool enableManualCompiledFunctions,
     sm3dl::recomp::a32::NativeBlockCallback productMod, void* productModUser) {
     using sm3dl::recomp::a32::ExecutionResult;
     using sm3dl::recomp::a32::ExitKind;
@@ -58,7 +59,7 @@ sm3dl::recomp::a32::ExecutionResult DispatchWholeAotProduct(
         const bool handled = modHandled || ExecuteSm3dlCompiledFunction(
             state.r[15], state, memory, &result, remaining, &consumed,
             blockEntry, blockEntryUser, blockEntryPcs, blockEntryPcCount,
-            false, true, true, stopPc.value_or(0U));
+            false, enableManualCompiledFunctions, true, stopPc.value_or(0U));
         if (!handled) {
             return {
                 ExitKind::MissingBlock,
@@ -645,6 +646,7 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 state, mMemory, dispatchBudget,
                 mBlockEntryCallback, mBlockEntryUser,
                 mBlockEntryFilterPcs.data(), mBlockEntryFilterPcs.size(), std::nullopt,
+                mManualCompiledFunctions,
                 mNativeBlockCallback, mNativeBlockUser);
 #else
             sm3dl::recomp::a32::Dispatch(
@@ -883,7 +885,8 @@ bool NativeA32Process::InvokeFunctionWithState(
                 state, mMemory, blockLimitPerDispatch,
                 mBlockEntryCallback, mBlockEntryUser,
                 mBlockEntryFilterPcs.data(), mBlockEntryFilterPcs.size(),
-                returnAddress, mNativeBlockCallback, mNativeBlockUser);
+                returnAddress, mManualCompiledFunctions,
+                mNativeBlockCallback, mNativeBlockUser);
 #else
             sm3dl::recomp::a32::Dispatch(
             mRegistry, state.r[15], state, mMemory, nullptr, nullptr,

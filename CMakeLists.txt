@@ -64,9 +64,6 @@ endif()
 set_property(SOURCE
     tools/sm3dl/native_game_runtime/sm3dl_native_game.cpp
     tools/sm3dl/native_game_runtime/sm3dl_switch_guard_alloc.cpp
-    tools/sm3dl/native_game_runtime/sm3dl_native_pica_vulkan_plan.cpp
-    tools/sm3dl/native_pica_frontend/sm3dl_native_pica_fragment_shader_gen.cpp
-    tools/sm3dl/third_party/azahar_audio/audio_core/interpolate.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS
         "STARBOARD_SWITCH_ROOT_DIR=\"${STARBOARD_SWITCH_ROOT_DIR}\"")
 

@@ -265,6 +265,9 @@ struct TitleHooks {
     Sm3dlNativeGame::CtrTitleProfile (*SelectProfile)(std::optional<uint64_t>) =
         &Sm3dlNativeGame::SelectCtrTitleProfile;
     void (*InstallGraphicsDefaults)() = nullptr;
+    // Opt in to SM3DL's built-in deko3d/settings grass source rules when
+    // Identity.Slug != "sm3dl". Ignored when InstallGraphicsDefaults is set.
+    bool EnableDefaultGrassRules = false;
     bool EnableRightEyeSkip = true;
     bool EnableWidescreenFrustum = false;
     bool Native60Hz = false;
@@ -293,6 +296,14 @@ inline void SetTitleHooks(const TitleHooks& hooks) noexcept {
 
 [[nodiscard]] inline const TitleHooks& GetTitleHooks() noexcept {
     return detail::MutableTitleHooks();
+}
+
+// Returns true when SM3DL's built-in grass rules apply (either the SM3DL title
+// itself by slug, or an explicit opt-in via EnableDefaultGrassRules).
+[[nodiscard]] constexpr bool UsesSm3dlDefaultGrassRules(
+    const TitleHooks& hooks) noexcept {
+    return hooks.InstallGraphicsDefaults == nullptr &&
+           (hooks.Identity.Slug == "sm3dl" || hooks.EnableDefaultGrassRules);
 }
 
 } // namespace StarboardCtr

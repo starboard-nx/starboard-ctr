@@ -2219,6 +2219,7 @@ class PrebuiltKitSupportTests(unittest.TestCase):
         fp_mod = _load_module("runtime_fingerprint_cov", KIT_DIR / "runtime-fingerprint.py")
         roots = set(fp_mod.ROOTS)
         self.assertIn("CMake/sm3dl", roots)
+        self.assertIn("CMake/starboard_ctr_runtime.cmake", roots)
         self.assertIn("tools/sm3dl/native_game_runtime", roots)
         self.assertIn("kit/build-prebuilt-runtime.sh", roots)
         for cmake_rel in ("CMake/sm3dl/prebuilt_switch.cmake", "CMake/sm3dl/native_runtime.cmake"):

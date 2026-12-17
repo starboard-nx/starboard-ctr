@@ -32,6 +32,7 @@ add_library(sm3dl_native_pica_frontend STATIC EXCLUDE_FROM_ALL
 )
 target_include_directories(sm3dl_native_pica_frontend PUBLIC
     tools/sm3dl/native_pica_frontend
+    tools/sm3dl/native_game_runtime
     tools/sm3dl/third_party/azahar_pica
     runtime/three_ds_recomp/include
 )

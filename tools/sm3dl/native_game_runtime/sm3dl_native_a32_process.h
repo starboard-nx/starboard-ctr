@@ -190,6 +190,12 @@ class NativeA32Process {
     NativeA32ProcessTimingStats TimingStats() const noexcept;
     void SetThreadTimingEnabled(bool enabled) noexcept;
     bool ThreadTimingEnabled() const noexcept { return mThreadTimingEnabled; }
+    void SetManualCompiledFunctionsEnabled(bool enabled) noexcept {
+        mManualCompiledFunctions = enabled;
+    }
+    bool ManualCompiledFunctionsEnabled() const noexcept {
+        return mManualCompiledFunctions;
+    }
     const std::array<NativeA32ThreadTime, kNativeA32ThreadTimeSlots>& ThreadTimes()
         const noexcept {
         return mThreadTimes;
@@ -290,6 +296,7 @@ class NativeA32Process {
     bool mTimingEnabled = false;
     NativeA32ProcessTimingStats mTimingStats;
     bool mThreadTimingEnabled = false;
+    bool mManualCompiledFunctions = false;
     std::array<NativeA32ThreadTime, kNativeA32ThreadTimeSlots> mThreadTimes{};
 };
 

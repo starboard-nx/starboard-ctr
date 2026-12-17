@@ -1540,6 +1540,66 @@ void TestBlockEntryCallbackFilter() {
            "block-entry callback must ignore blocks outside its filter");
 }
 
+bool ExecuteManualCompiledFunctionForTest(
+    uint32_t pc, sm3dl::recomp::a32::GuestState& state,
+    Sm3dlNativeGame::NativeA32Memory& memory,
+    sm3dl::recomp::a32::ExecutionResult* result) {
+    return Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
+        pc, state, memory, result, 1'000'000U, nullptr, nullptr, nullptr,
+        nullptr, 0U, false, true, true, 0U);
+}
+
+void TestManualCompiledFunctionsDisabledByDefault() {
+    const auto defaultEntries = Sm3dlNativeGame::Sm3dlCompiledFunctionEntryPoints();
+    for (const uint32_t sm3dlPc : {0x00307BD8U, 0x0036C174U, 0x00371738U}) {
+        Expect(std::find(defaultEntries.begin(), defaultEntries.end(), sm3dlPc) ==
+                   defaultEntries.end(),
+               "default compiled entry points must not advertise SM3DL manual overrides");
+    }
+    const auto manualEntries =
+        Sm3dlNativeGame::Sm3dlCompiledFunctionEntryPoints(true, true);
+    Expect(std::find(manualEntries.begin(), manualEntries.end(), 0x00371738U) !=
+               manualEntries.end(),
+           "explicit opt-in must expose manual compiled entry points for testing");
+
+    Sm3dlNativeGame::NativeA32Memory memory;
+    std::string error;
+    Expect(memory.MapRegion({"copy", 0x1000U, 0x200U, true, false, {}}, &error),
+           error.c_str());
+    const std::array<uint8_t, 16> source{
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    Expect(memory.WriteBytes(0x1000U, source), "seed source bytes failed");
+    sm3dl::recomp::a32::GuestState state{};
+    state.r[0] = 0x1080U;
+    state.r[1] = 0x1000U;
+    state.r[2] = 16U;
+    state.r[14] = 0x2000U;
+    sm3dl::recomp::a32::ExecutionResult result{};
+    Expect(!Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
+               0x00371738U, state, memory, &result, 1'000'000U, nullptr,
+               nullptr, nullptr, nullptr, 0U, false, false, false, 0U),
+           "manual memcpy PC must not hijack execution when manual overrides are off");
+#if !defined(SM3DL_NATIVE_WHOLE_AOT_TESTS)
+    Expect(!Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
+               0x00371738U, state, memory, &result, nullptr),
+           "5-arg ExecuteSm3dlCompiledFunction must keep manual overrides off by default");
+#endif
+    std::array<uint8_t, 16> destination{};
+    Expect(memory.ReadBytes(0x1080U, destination) &&
+               destination == std::array<uint8_t, 16>{} &&
+               state.r[0] == 0x1080U && state.r[1] == 0x1000U,
+           "disabled manual compiled function mutated memory or registers");
+
+    sm3dl::recomp::a32::Registry emptyRegistry;
+    TestHostServices hostServices;
+    Sm3dlNativeGame::NativeA32Process process(emptyRegistry, hostServices);
+    Expect(!process.ManualCompiledFunctionsEnabled(),
+           "NativeA32Process must disable manual compiled functions by default");
+    process.SetManualCompiledFunctionsEnabled(true);
+    Expect(process.ManualCompiledFunctionsEnabled(),
+           "NativeA32Process must allow explicit manual compiled opt-in");
+}
+
 void TestCompiledRuntimeMemcpy() {
     Sm3dlNativeGame::NativeA32Memory memory;
     std::string error;
@@ -1556,8 +1616,8 @@ void TestCompiledRuntimeMemcpy() {
     state.r[2] = static_cast<uint32_t>(source.size());
     state.r[14] = 0x2000U;
     sm3dl::recomp::a32::ExecutionResult result{};
-    Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x00371738U, state, memory, &result, nullptr),
+    Expect(ExecuteManualCompiledFunctionForTest(
+               0x00371738U, state, memory, &result),
            "compiled memcpy was not handled");
     std::array<uint8_t, 16> copied{};
     Expect(memory.ReadBytes(0x1080U, copied),
@@ -1574,8 +1634,8 @@ void TestCompiledRuntimeMemcpy() {
     state.r[0] = 0x1000U;
     state.r[1] = 0x1000U;
     state.r[2] = 16U;
-    Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x00371738U, state, memory, &result, nullptr),
+    Expect(ExecuteManualCompiledFunctionForTest(
+               0x00371738U, state, memory, &result),
            "same-address memcpy was not handled");
     std::array<uint8_t, 16> aliasAfter{};
     Expect(memory.ReadBytes(0x1000U, aliasAfter) && aliasAfter == aliasBefore &&
@@ -1587,8 +1647,8 @@ void TestCompiledRuntimeMemcpy() {
     state.r[0] = 0x1004U;
     state.r[1] = 0x1000U;
     state.r[2] = 16U;
-    Expect(!Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x00371738U, state, memory, &result, nullptr),
+    Expect(!ExecuteManualCompiledFunctionForTest(
+               0x00371738U, state, memory, &result),
            "overlapping memcpy must retain the ARM fallback");
 }
 
@@ -1621,8 +1681,8 @@ void TestCompiledPicaRegisterRangeWriter() {
     state.r[13] = 0x1200U;
     state.r[14] = 0x2000U;
     sm3dl::recomp::a32::ExecutionResult result{};
-    Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x00307BD8U, state, memory, &result, nullptr),
+    Expect(ExecuteManualCompiledFunctionForTest(
+               0x00307BD8U, state, memory, &result),
            "compiled PICA register writer was not handled");
     std::array<uint32_t, 4> words{};
     for (size_t index = 0; index < words.size(); ++index) {
@@ -1676,8 +1736,8 @@ void TestCompiledPicaVertexFloatUniformWriter() {
     state.r[3] = 0x1100U;
     state.r[14] = 0x2000U;
     sm3dl::recomp::a32::ExecutionResult result{};
-    Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x00307C94U, state, memory, &result, nullptr),
+    Expect(ExecuteManualCompiledFunctionForTest(
+               0x00307C94U, state, memory, &result),
            "compiled float-uniform writer was not handled");
 
     const std::array<uint32_t, 12> expected{
@@ -1755,8 +1815,8 @@ void TestCompiledPicaMaterialFramebufferAccess() {
         state.r[0] = materialAddress;
         state.r[14] = 0x3000U;
         sm3dl::recomp::a32::ExecutionResult result{};
-        Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-                   0x00313D6CU, state, memory, &result, nullptr),
+        Expect(ExecuteManualCompiledFunctionForTest(
+                   0x00313D6CU, state, memory, &result),
                "compiled framebuffer-access emitter was not handled");
         std::array<uint32_t, 6> actual{};
         for (size_t word = 0U; word < actual.size(); ++word) {
@@ -1796,8 +1856,8 @@ void TestCompiledMtx3x4CopyIfDistinct() {
     state.r[1] = 0x1100U;
     state.r[14] = 0x2000U;
     sm3dl::recomp::a32::ExecutionResult result{};
-    Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x00372224U, state, memory, &result, nullptr),
+    Expect(ExecuteManualCompiledFunctionForTest(
+               0x00372224U, state, memory, &result),
            "compiled matrix copy was not handled");
     for (size_t index = 0U; index < expected.size(); ++index) {
         uint32_t word = 0U;
@@ -1846,8 +1906,8 @@ void TestCompiledMtx3x4Multiply() {
     state.r[14] = 0x2000U;
     state.fpscr = 0x03C00010U;
     sm3dl::recomp::a32::ExecutionResult result{};
-    Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x0036C174U, state, memory, &result, nullptr),
+    Expect(ExecuteManualCompiledFunctionForTest(
+               0x0036C174U, state, memory, &result),
            "compiled matrix multiply was not handled");
     std::array<uint32_t, left.size()> output{};
     Expect(memory.ReadBytes(
@@ -1905,8 +1965,8 @@ void TestCompiledMeshCommandPacketSubmit() {
     state.r[3] = 0x33333333U;
     state.r[14] = 0x3000U;
     sm3dl::recomp::a32::ExecutionResult result{};
-    Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x00466E2CU, state, memory, &result, nullptr),
+    Expect(ExecuteManualCompiledFunctionForTest(
+               0x00466E2CU, state, memory, &result),
            "compiled mesh-packet submit was not handled");
     for (uint32_t index = 0U; index < 4U; ++index) {
         uint32_t word = 0U;
@@ -1970,8 +2030,8 @@ void TestCompiledAudioFourChannelDelay() {
     state.r[1] = channelsAddress;
     state.r[14] = 0x5000U;
     sm3dl::recomp::a32::ExecutionResult result{};
-    Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x004A022CU, state, memory, &result, nullptr),
+    Expect(ExecuteManualCompiledFunctionForTest(
+               0x004A022CU, state, memory, &result),
            "compiled four-channel delay was not handled");
     for (uint32_t sample = 0U; sample < 160U; ++sample) {
         uint32_t output = 0U;
@@ -2084,8 +2144,8 @@ void TestCompiledAudioStereoReverb() {
     state.r[1] = channelsAddress;
     state.r[14] = 0xF000U;
     sm3dl::recomp::a32::ExecutionResult result{};
-    Expect(Sm3dlNativeGame::ExecuteSm3dlCompiledFunction(
-               0x004A0338U, state, memory, &result, nullptr),
+    Expect(ExecuteManualCompiledFunctionForTest(
+               0x004A0338U, state, memory, &result),
            "compiled stereo reverb was not handled");
     for (uint32_t channel = 0U; channel < 2U; ++channel) {
         for (uint32_t sample = 0U; sample < 160U; ++sample) {
@@ -2294,6 +2354,7 @@ int main(int argc, char** argv) {
         std::cout << "sm3dl_native_a32_process_tests: 12 interpreter-dispatcher cases "
                      "do not apply in whole-AOT product mode\n";
 #endif
+        TestManualCompiledFunctionsDisabledByDefault();
         TestCompiledRuntimeMemcpy();
         TestCompiledPicaRegisterRangeWriter();
         TestCompiledPicaVertexFloatUniformWriter();

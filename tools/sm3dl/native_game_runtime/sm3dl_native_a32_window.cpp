@@ -273,13 +273,15 @@ void NativeA32WindowSession::Run() {
   }
   auto &window = *windowPointer;
 #if defined(__SWITCH__)
-  // config/grass (mod): the grass source rules of the product preset (the
-  // PC's default Grass object) for the deko3d backend; off without the file.
   if (Fast::Deko3dRendererSelected()) {
-    static constexpr std::string_view kProductGraphics =
+    if (StarboardCtr::UsesSm3dlDefaultGrassRules(StarboardCtr::GetTitleHooks())) {
+      // config/grass (mod): the grass source rules of the product preset (the
+      // PC's default Grass object) for the deko3d backend; off without the file.
+      static constexpr std::string_view kProductGraphics =
 #include "sm3dl_product_graphics.inc"
-        ;
-    Fast::Deko3dConfigureGrass(kProductGraphics);
+          ;
+      Fast::Deko3dConfigureGrass(kProductGraphics);
+    }
     if (!apiPointer->UsesMinimalPicaDrawView()) {
       shaderSourceCache.MinimalPlan = false;
     }

@@ -19,6 +19,9 @@
 #include <arm_neon.h>
 #endif
 #include "common/assert.h"
+#if defined(__SWITCH__)
+#include "starboard_title_hooks.h"
+#endif
 
 namespace AudioCore::AudioInterp {
 
@@ -641,10 +644,9 @@ std::atomic<int> g_override{-1};
 
 Quality ReadConfiguredQuality() {
 #if defined(__SWITCH__)
-#ifndef STARBOARD_SWITCH_ROOT_DIR
-#define STARBOARD_SWITCH_ROOT_DIR "sdmc:/switch/sm3dl"
-#endif
-    constexpr const char* source = STARBOARD_SWITCH_ROOT_DIR "/config/audio_interpolation";
+    const std::string sourcePath =
+        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("audio_interpolation");
+    const char* source = sourcePath.c_str();
     std::ifstream file(source);
     if (!file) return Quality::Original;
     const std::string text((std::istreambuf_iterator<char>(file)),

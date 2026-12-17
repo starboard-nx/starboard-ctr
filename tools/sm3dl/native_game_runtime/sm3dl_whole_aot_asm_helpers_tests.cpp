@@ -148,11 +148,58 @@ void TestUsadAndMulHelpers() {
             "SMLAWT produced wrong result");
 }
 
+void TestExternalCallPreservesFullStateForGenericTitles() {
+    HelperTestHarness h;
+    for (uint32_t i = 0U; i < 15U; ++i) {
+        h.State.R[i] = 0x90000000U + i;
+        h.Frame.Guest.r[i] = 0U;
+    }
+    h.State.Flags.AssignPackedNzcv(0xB0000000U); // N=1, Z=0, C=1, V=1
+    h.Frame.Guest.cpsr = 0U;
+
+    static bool sawFullGuestState = false;
+    sawFullGuestState = false;
+    h.Context.ExternalCall =
+        [](uint32_t entry, Sm3dlNativeGame::Sm3dlWholeAotFrame& frame,
+           Sm3dlNativeGame::NativeA32Memory&) -> Sm3dlNativeGame::Sm3dlWholeAotFlow {
+        sawFullGuestState = true;
+        for (uint32_t i = 0U; i < 15U; ++i) {
+            if (frame.Guest.r[i] != 0x90000000U + i) {
+                sawFullGuestState = false;
+            }
+            frame.Guest.r[i] = 0xA0000000U + i;
+        }
+        // Check NZCV (N=1,Z=0,C=1,V=1 -> bits 31,29,28 set -> 0xB0000000).
+        if ((frame.Guest.cpsr & 0xF0000000U) != 0xB0000000U) {
+            sawFullGuestState = false;
+        }
+        frame.Guest.cpsr = (frame.Guest.cpsr & ~0xF0000000U) | 0x40000000U; // Z=1
+        return Sm3dlNativeGame::Sm3dlAotBranch(entry);
+    };
+
+    // Call an SM3DL fixed external address with default context (EnableSm3dlExternalAccess == false).
+    // All 15 GPRs and NZCV must be flushed/reloaded rather than using SM3DL narrow masks.
+    Require(!h.Context.EnableSm3dlExternalAccess,
+            "Sm3dlWholeAotContext must disable SM3DL narrow external masks by default");
+    const auto flow = sm3dl_asm_call_external(&h.Context, 0x0036C174U, &h.Frame, &h.State);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Branch &&
+                flow.Pc == 0x0036C174U && sawFullGuestState,
+            "sm3dl_asm_call_external dropped GPRs or NZCV at SM3DL address for generic title");
+    for (uint32_t i = 0U; i < 15U; ++i) {
+        Require(h.State.R[i] == 0xA0000000U + i,
+                "sm3dl_asm_call_external failed to reload full GPR outputs");
+    }
+    Require(!h.State.Flags.N() && h.State.Flags.Z() &&
+                !h.State.Flags.C() && !h.State.Flags.V(),
+            "sm3dl_asm_call_external failed to reload full NZCV flags");
+}
+
 } // namespace
 
 int main() {
     TestSelectAndParallelGe();
     TestUsadAndMulHelpers();
+    TestExternalCallPreservesFullStateForGenericTitles();
     std::cout << "sm3dl_whole_aot_asm_helpers_tests: ok\n";
     return 0;
 }

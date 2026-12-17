@@ -8,6 +8,7 @@
 #include "sm3dl_native_a32_guest_state_dump.h"
 #include "sm3dl_native_pica_frontend.h"
 #include "sm3dl_native_pica_gx_worker.h"
+#include "starboard_title_hooks.h"
 
 #include <algorithm>
 #include <array>
@@ -1317,13 +1318,54 @@ void TestWindowProfileGatesSm3dlHooks() {
                 "title window must support lower-screen picture-in-picture");
         Require(profile.SubRectDisplayTransfers,
                 "title window must transfer from inside a target on the GPU");
-        Require(profile.SingleScreen,
-                "title window must enable single-screen composition");
-        // Another title is not logged (or given probe files) as SM3DL.
+        // Another title is not logged (or given SM3DL-specific defaults).
         const bool sm3dl = !titleId.has_value() || IsSm3dlTitleId(*titleId);
+        Require(profile.SingleScreen == sm3dl,
+                "single-screen composition must be enabled only for SM3DL");
+        Require(profile.MapWorldTabShortcut == sm3dl &&
+                    profile.RightStickTurnsCamera == sm3dl &&
+                    profile.CrouchJumpBuffer == sm3dl &&
+                    profile.ForegroundSpinSlices == (sm3dl ? 0U : 8U),
+                "SM3DL gameplay shortcuts/spin slices leaked into generic profile");
         Require(profile.Name == (sm3dl ? std::string_view{"sm3dl"} : std::string_view{"generic"}),
                 "title profile name does not match the title");
     }
+
+    const auto generic = GenericTitleProfile(std::nullopt);
+    Require(generic.Name == "generic" && !generic.SingleScreen &&
+                generic.BottomScreenPictureInPicture &&
+                generic.ReserveItemShortcut.ButtonMask == 0U &&
+                generic.MapCharacterShortcut.ButtonMask == 0U &&
+                !generic.MapWorldTabShortcut && !generic.RightStickTurnsCamera &&
+                !generic.CrouchJumpBuffer && generic.ForegroundSpinSlices == 8U &&
+                !generic.ManualCompiledFunctions,
+            "GenericTitleProfile must return clean defaults for new 3DS titles");
+
+    const auto sm3dl = Sm3dlTitleProfile(std::nullopt);
+    Require(sm3dl.Name == "sm3dl" && sm3dl.SingleScreen &&
+                sm3dl.BottomScreenPictureInPicture &&
+                sm3dl.ReserveItemShortcut.ButtonMask != 0U &&
+                sm3dl.MapCharacterShortcut.ButtonMask != 0U &&
+                sm3dl.MapWorldTabShortcut && sm3dl.RightStickTurnsCamera &&
+                sm3dl.CrouchJumpBuffer && sm3dl.ForegroundSpinSlices == 0U &&
+                !sm3dl.ManualCompiledFunctions,
+            "Sm3dlTitleProfile must preserve SM3DL defaults");
+
+    StarboardCtr::TitleHooks sm3dlHooks{};
+    sm3dlHooks.Identity.Slug = "sm3dl";
+    Require(StarboardCtr::UsesSm3dlDefaultGrassRules(sm3dlHooks),
+            "SM3DL must keep default grass rules when InstallGraphicsDefaults is null");
+    sm3dlHooks.InstallGraphicsDefaults = +[] {};
+    Require(!StarboardCtr::UsesSm3dlDefaultGrassRules(sm3dlHooks),
+            "custom InstallGraphicsDefaults must override SM3DL default grass rules");
+
+    StarboardCtr::TitleHooks genericHooks{};
+    genericHooks.Identity.Slug = "mygame";
+    Require(!StarboardCtr::UsesSm3dlDefaultGrassRules(genericHooks),
+            "generic port must not receive SM3DL default grass rules without opt-in");
+    genericHooks.EnableDefaultGrassRules = true;
+    Require(StarboardCtr::UsesSm3dlDefaultGrassRules(genericHooks),
+            "explicit EnableDefaultGrassRules must opt into default grass rules");
 }
 
 // --- Frame boundary (ctr_frame_boundary.h) --------------------------------

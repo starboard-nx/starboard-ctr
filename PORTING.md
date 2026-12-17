@@ -75,7 +75,7 @@ Required files:
 
 ## Step 3: Wire `TitleHooks` & `CMakeLists.txt`
 
-Start Day 1 with `SingleScreen = false` (`BottomScreenPictureInPicture = true`) and `EnableRightEyeSkip = false` so the title boots immediately with the full lower screen visible. Set every `Identity` field: any field left out keeps the default value.
+`GenericTitleProfile(titleId)` starts with clean generic defaults (`SingleScreen = false`, `BottomScreenPictureInPicture = true`, `ForegroundSpinSlices = 8U`, and no SM3DL touch, camera, or crouch-jump shortcuts) so the title boots immediately with the full lower screen visible. Built-in grass rules apply only when `Identity.Slug == "sm3dl"`, unless a port explicitly opts in. Set every `Identity` field: any field left out keeps the default value.
 
 ```cpp
 // src/mygame_title_hooks.h
@@ -87,13 +87,8 @@ namespace StarboardTitle {
 inline Sm3dlNativeGame::CtrTitleProfile SelectProfile(std::optional<uint64_t> titleId) {
     auto p = Sm3dlNativeGame::GenericTitleProfile(titleId);
     p.Name = "mygame";
-    p.SingleScreen = false;                 // Start in PiP; add HUD rules once playable
-    p.BottomScreenPictureInPicture = true;
-    p.ReserveItemShortcut = {};
-    p.MapCharacterShortcut = {};
-    p.MapWorldTabShortcut = false;
-    p.RightStickTurnsCamera = false;
-    p.CrouchJumpBuffer = false;
+    // Starts in dual-screen picture-in-picture mode with clean generic defaults;
+    // add HUD rules or input customisations once playable.
     return p;
 }
 
@@ -113,13 +108,12 @@ inline void RegisterTitleHooks() noexcept {
     h.Identity.DefaultUpdaterManifestUrl =
         "https://github.com/starboard-nx/mygame-switch/releases/latest/download/mygame-switch-release.json";
     h.Identity.PcSetupToolName = "mygame-switch-setup";
-    // Settings menu fonts from the game's RomFS; empty = the built-in font.
+    // Settings menu fonts from the game's RomFS; empty uses the built-in font.
     h.Identity.GameFontArchive = "";
     h.Identity.TitleFontName = "";
     h.Identity.TextFontName = "";
     h.Identity.SmallFontName = "";
     h.SelectProfile = &SelectProfile;
-    h.InstallGraphicsDefaults = +[] {};       // without it the default title grass rules are installed
     h.EnableRightEyeSkip = false;
     h.UseNw4cViewMatrixUniforms = false;      // true only once the camera rows (c86-c92) are confirmed
     StarboardCtr::SetTitleHooks(h);

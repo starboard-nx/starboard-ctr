@@ -101,20 +101,51 @@ int main() {
 
     {
         using Sm3dlNativeGame::Sm3dlAotExternalStateAccessFor;
+        // Without explicit SM3DL opt-in, even SM3DL fixed addresses must retain
+        // the conservative full-state boundary so other titles are unaffected.
+        for (const std::uint32_t pc : {
+                 0x00307BD8U,
+                 0x00307BD0U,
+                 0x0036C174U,
+                 0x0036C16CU,
+                 0x00372224U,
+                 0x0037221CU,
+                 0x00100000U,
+             }) {
+            const auto gated = Sm3dlAotExternalStateAccessFor(pc);
+            if (gated.InputGprs != 0x7FFFU || gated.OutputGprs != 0x7FFFU ||
+                !gated.InputFlags || !gated.OutputFlags) {
+                std::cerr << "whole-AOT external state mask leaked without opt-in\n";
+                return 1;
+            }
+        }
         constexpr auto pica =
-            Sm3dlAotExternalStateAccessFor(0x00307BD8U);
+            Sm3dlAotExternalStateAccessFor(0x00307BD8U, true);
+        constexpr auto picaUs =
+            Sm3dlAotExternalStateAccessFor(0x00307BD0U, true);
         constexpr auto multiply =
-            Sm3dlAotExternalStateAccessFor(0x0036C174U);
+            Sm3dlAotExternalStateAccessFor(0x0036C174U, true);
+        constexpr auto multiplyUs =
+            Sm3dlAotExternalStateAccessFor(0x0036C16CU, true);
         constexpr auto copy =
-            Sm3dlAotExternalStateAccessFor(0x00372224U);
+            Sm3dlAotExternalStateAccessFor(0x00372224U, true);
+        constexpr auto copyUs =
+            Sm3dlAotExternalStateAccessFor(0x0037221CU, true);
         constexpr auto conservative =
-            Sm3dlAotExternalStateAccessFor(0x00100000U);
+            Sm3dlAotExternalStateAccessFor(0x00100000U, true);
         if (pica.InputGprs != 0x600FU || pica.OutputGprs != 0U ||
             pica.InputFlags || pica.OutputFlags ||
+            picaUs.InputGprs != pica.InputGprs ||
+            picaUs.OutputGprs != pica.OutputGprs ||
             multiply.InputGprs != 0x4007U ||
             multiply.OutputGprs != 0x0006U || multiply.InputFlags ||
-            multiply.OutputFlags || copy.InputGprs != 0x4003U ||
+            multiply.OutputFlags ||
+            multiplyUs.InputGprs != multiply.InputGprs ||
+            multiplyUs.OutputGprs != multiply.OutputGprs ||
+            copy.InputGprs != 0x4003U ||
             copy.OutputGprs != 0U || copy.InputFlags || copy.OutputFlags ||
+            copyUs.InputGprs != copy.InputGprs ||
+            copyUs.OutputGprs != copy.OutputGprs ||
             conservative.InputGprs != 0x7FFFU ||
             conservative.OutputGprs != 0x7FFFU ||
             !conservative.InputFlags || !conservative.OutputFlags) {
