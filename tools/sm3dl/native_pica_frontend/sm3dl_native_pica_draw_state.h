@@ -417,13 +417,16 @@ struct Sm3dlPicaShaderInterfaceState {
 // (PicaVertexProgramCpuTaint). Bit n of word n / 64 = float uniform row n.
 struct Sm3dlPicaFlatRowFacts {
     Sm3dlPicaFlatRowFacts() noexcept
-        : PositionOnly{}, Read{}, Discrete{}, Known(false) {}
+        : PositionOnly{}, ColorOnly{}, Read{}, Discrete{}, Known(false) {}
     explicit Sm3dlPicaFlatRowFacts(Sm3dlPicaUninitializedTag) noexcept {}
 
     // Rows the clip position of every vertex is computed from (the draw's
     // transform, not the rows of one glyph or corner) that feed nothing
     // else: no other output, no address register, no branch condition.
     std::array<uint64_t, 2> PositionOnly;
+    // Rows that feed only vertex colour / alpha outputs (semantics 8-11) and
+    // never feed position, texture coordinates, address registers, or branches.
+    std::array<uint64_t, 2> ColorOnly;
     // Every row the program read.
     std::array<uint64_t, 2> Read;
     // Rows that reached an address register or a branch condition.

@@ -3319,6 +3319,43 @@ int main() {
                       Near(tx(sample, 2, 26U), 143.0F),
                   "place pairing: vertical Y-only stack selects canonical c25..c27 and re-pairs cleanly");
         }
+
+        // 3) Static-mesh texture swap guard: a bumped ? block turning into an
+        //    empty block (new texture) must NOT cross-blend with a leftover
+        //    neighbouring ? block 100 units away in a 3-block row.
+        {
+            auto makeBlock = [&](uint32_t id, float x, float y, uint32_t texAddr) {
+                auto plan = makeStackDraw(id, x, y, 0.0F, false);
+                plan.State.VertexInput.PhysicalBaseAddress = 0x18100000U;
+                plan.State.VertexInput.IndexPhysicalAddress = 0x18110000U;
+                plan.State.VertexInput.VertexOffset = 0U;
+                plan.Indexed = true;
+                plan.Textures.resize(1U);
+                plan.Textures[0].Slot = 0U;
+                plan.Textures[0].State.Enabled = true;
+                plan.Textures[0].State.PhysicalAddress = texAddr;
+                plan.Textures[0].State.Width = 64U;
+                plan.Textures[0].State.Height = 64U;
+                return plan;
+            };
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 824U;
+            f1.Sequence = 825U;
+            f0.Draws.push_back(makeBlock(1U, 100.0F, 50.0F, 0x18200000U)); // ? block A
+            f0.Draws.push_back(makeBlock(2U, 200.0F, 50.0F, 0x18200000U)); // ? block B (will be hit)
+            f0.Draws.push_back(makeBlock(3U, 300.0F, 50.0F, 0x18200000U)); // ? block C
+            // Next step: A and C remain ? blocks; B swaps to empty-block texture at x=200, y=68.
+            f1.Draws.push_back(makeBlock(11U, 100.0F, 50.0F, 0x18200000U));
+            f1.Draws.push_back(makeBlock(12U, 300.0F, 50.0F, 0x18200000U));
+            f1.Draws.push_back(makeBlock(13U, 200.0F, 68.0F, 0x18208000U));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 3U;
+            // B must stay at x=200 (not dragged to x=250 halfway from C at x=300!).
+            Check(ok && Near(tx(sample, 2, 25U), 200.0F),
+                  "texture-swap guard: bumped ? block does not cross-blend with neighbour 100 units away");
+        }
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");

@@ -538,6 +538,7 @@ bool SameDrawState(const Sm3dlPicaDecodedDrawState& a,
         sa.OutputMask != sb.OutputMask)
         return false;
     if (a.FlatRows.PositionOnly != b.FlatRows.PositionOnly ||
+        a.FlatRows.ColorOnly != b.FlatRows.ColorOnly ||
         a.FlatRows.Read != b.FlatRows.Read ||
         a.FlatRows.Discrete != b.FlatRows.Discrete ||
         a.FlatRows.Known != b.FlatRows.Known)
