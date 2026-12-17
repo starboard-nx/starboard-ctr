@@ -1651,25 +1651,80 @@ int main(int argc, char** argv) {
                 !CtrUseCenteredOverlayLayout(dual, 1, true),
                 "Gameplay phase must use centered overlay for style 0 and corner PiP for style 1");
 
-        // Native single-screen HUD extraction (HasLowerHudRegions) always uses
-        // centered modals regardless of style (no corner PiP), and closeBaseOnB
-        // dismisses the base Map modal on B while consuming B.
+        // Decoupled HUD overlay vs Map display: HasLowerHudRegions does NOT
+        // force corner mode back into centred overlay; style 0 = Modal only,
+        // style 1 = Corner minimap during gameplay, while Minus/ZL/ZR/+ still
+        // expand the centred modal and B restores corner minimap visibility.
         dual.AddLowerHudRegion({250.0F, 0.0F, 320.0F, 32.0F, 72.0F, 36.0F, 0.0F, 0.0F,
                                 320.0F, 2.0F, 394.0F, 6.0F, 1.0F, 1.0F, false});
         Require(dual.HasLowerHudRegions() &&
                 CtrUseCenteredOverlayLayout(dual, 0, true) &&
-                CtrUseCenteredOverlayLayout(dual, 1, true),
-                "HasLowerHudRegions must keep centered overlay layout for all styles");
+                !CtrUseCenteredOverlayLayout(dual, 1, true),
+                "HasLowerHudRegions must keep style 0 modal and style 1 corner minimap");
+
+        // CornerMinimapSpec::HasCrop and UpperHudRegion::Valid validation:
+        CtrTitleProfile::CornerMinimapSpec mm{};
+        Require(!mm.HasCrop(), "zero CornerMinimapSpec has no crop");
+        mm = {100U, 60U, 200U, 140U, 0.25F, true, true};
+        Require(mm.HasCrop(), "valid 320x240 CornerMinimapSpec reports HasCrop");
+        mm.CropRight = 321U;
+        Require(!mm.HasCrop(), "out-of-range CornerMinimapSpec rejects HasCrop");
+
+        dual.AddUpperHudRegion({4.0F, 4.0F, 80.0F, 40.0F});
+        Require(dual.HasUpperHudRegions() && dual.UpperHudRegionCount == 1U,
+                "AddUpperHudRegion stores valid UpperHudRegion");
+        dual.AddUpperHudRegion({100.0F, 10.0F, 80.0F, 40.0F});
+        Require(dual.UpperHudRegionCount == 1U,
+                "AddUpperHudRegion ignores invalid bounds");
+
+        // Modal-only closeBaseOnB dismisses base modal on B while consuming B:
         ctrl.Reset();
         visible = false;
         ctrl.ApplyRisingEdges(true, false, false, false, zlTab, zrTab, visible, cursor, manual,
                               false, false, false, true, nullptr);
-        Require(visible && ctrl.ActiveTab == 0U, "Minus opens base modal");
+        Require(visible && ctrl.ActiveTab == 0U && !ctrl.IsCenteredModalOpen(),
+                "Modal-only Minus opens base modal with ActiveTab == 0");
         bool consumedB = false;
         ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual,
                               false, false, false, true, &consumedB);
         Require(consumedB && !visible && ctrl.ActiveTab == 0U,
                 "closeBaseOnB must dismiss base modal and report B consumed");
+
+        // Corner minimap mode with backOpensBaseModal = true:
+        // Minus expands BaseModalExpanded, B dismisses back to corner minimap
+        // while consuming B, and ZL/ZR tabs also return to corner minimap.
+        ctrl.Reset();
+        visible = true;
+        Require(!ctrl.IsCenteredModalOpen(), "corner minimap alone is not a centred modal");
+        ctrl.ApplyRisingEdges(true, false, false, false, zlTab, zrTab, visible, cursor, manual,
+                              true, false, false, true, nullptr, true);
+        Require(visible && ctrl.BaseModalExpanded && ctrl.IsCenteredModalOpen() &&
+                ctrl.ActiveTab == 0U && ctrl.RestoreVisibleAfterTab,
+                "Corner minimap Minus expands BaseModalExpanded into centred modal");
+        consumedB = false;
+        ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual,
+                              true, false, false, true, &consumedB, true);
+        Require(consumedB && visible && !ctrl.BaseModalExpanded && !ctrl.IsCenteredModalOpen(),
+                "B collapses BaseModalExpanded back to persistent corner minimap and consumes B");
+        ctrl.ApplyRisingEdges(false, true, false, false, zlTab, zrTab, visible, cursor, manual,
+                              true, false, false, true, nullptr, true);
+        Require(visible && ctrl.IsCenteredModalOpen() && ctrl.ActiveTab == 1U,
+                "Corner minimap ZL opens centred Tab 1");
+        ctrl.PendingTapRefreshes = 0U;
+        ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual,
+                              true, false, false, true, nullptr, true);
+        Require(visible && !ctrl.IsCenteredModalOpen() && ctrl.ActiveTab == 0U,
+                "Corner minimap B on Tab 1 returns cleanly to corner minimap");
+
+        // Cropped corner minimap pointer mapping through MapHostPointerToNativeA32Touch:
+        // 1280x720 with heightFraction=0.25 and [100..200, 60..140] gives a 225x180
+        // bottom-right rect centred at (1153.1, 615.6); pixel (1154, 616) -> (150, 100).
+        RequireTouch(MapHostPointerToNativeA32Touch(
+                         1154, 616, 1280, 720, true,
+                         NativeA32TouchPresentation::LowerScreenPictureInPicture,
+                         0.25F, 100.0F, 60.0F, 200.0F, 140.0F),
+                     true, true, 150, 100,
+                     "cropped corner minimap pointer did not map to logical sub-rect centre");
     }
 
     std::error_code ignored;

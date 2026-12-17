@@ -60,12 +60,13 @@ struct UiPresentationPoint {
 }
 
 // A second screen shown as picture-in-picture over the main one: a third of
-// the target height at native proportions, in the bottom-right (or top-right
-// when topRight is true), with a margin of 2% of the height (the 3DS lower
-// screen in dual-screen titles).
+// the target height (or `heightFraction` when positive) at native proportions,
+// in the bottom-right (or top-right when topRight is true), with a margin of
+// 2% of the height (the 3DS lower screen in dual-screen titles).
 [[nodiscard]] inline UiPresentationRect PlaceUiPictureInPicture(
     std::uint32_t targetWidth, std::uint32_t targetHeight, float logicalWidth,
-    float logicalHeight, bool topRight = false) noexcept {
+    float logicalHeight, bool topRight = false,
+    float heightFraction = 0.0F) noexcept {
     if (targetWidth == 0U || targetHeight == 0U ||
         !(logicalWidth > 0.0F) || !(logicalHeight > 0.0F)) {
         return {};
@@ -73,7 +74,9 @@ struct UiPresentationPoint {
     const float width = static_cast<float>(targetWidth);
     const float height = static_cast<float>(targetHeight);
     const float margin = height * 0.02F;
-    float presentHeight = height / 3.0F;
+    float presentHeight = (std::isfinite(heightFraction) && heightFraction > 0.0F)
+                              ? height * std::min(heightFraction, 0.90F)
+                              : (height / 3.0F);
     float presentWidth = presentHeight * logicalWidth / logicalHeight;
     if (presentWidth > width - 2.0F * margin) {
         presentWidth = std::max(width - 2.0F * margin, 1.0F);
@@ -181,14 +184,21 @@ struct UiPresentationPoint {
 }
 
 // A window point inside the lower-screen picture-in-picture
-// (PlaceUiPictureInPicture), in that screen's logical coordinates.
+// (PlaceUiPictureInPicture), in that screen's logical coordinates. When
+// [cropLeft..cropRight, cropTop..cropBottom] is valid, maps touch into that
+// sub-rectangle instead of [0..logicalWidth, 0..logicalHeight].
 [[nodiscard]] inline UiPresentationPoint MapUiPictureInPicturePoint(
     std::uint32_t targetWidth, std::uint32_t targetHeight, float logicalWidth,
     float logicalHeight, float targetX, float targetY,
-    bool topRight = false) noexcept {
+    bool topRight = false, float heightFraction = 0.0F,
+    float cropLeft = 0.0F, float cropTop = 0.0F,
+    float cropRight = 0.0F, float cropBottom = 0.0F) noexcept {
+    const bool hasCrop = cropRight > cropLeft && cropBottom > cropTop;
+    const float boxWidth = hasCrop ? (cropRight - cropLeft) : logicalWidth;
+    const float boxHeight = hasCrop ? (cropBottom - cropTop) : logicalHeight;
     const UiPresentationRect placed =
-        PlaceUiPictureInPicture(targetWidth, targetHeight, logicalWidth,
-                                logicalHeight, topRight);
+        PlaceUiPictureInPicture(targetWidth, targetHeight, boxWidth,
+                                boxHeight, topRight, heightFraction);
     if (!placed.Valid() || !std::isfinite(targetX) ||
         !std::isfinite(targetY) || targetX < placed.X ||
         targetY < placed.Y || targetX >= placed.X + placed.Width ||
@@ -196,8 +206,8 @@ struct UiPresentationPoint {
         return {};
     }
     return {
-        (targetX - placed.X) * logicalWidth / placed.Width,
-        (targetY - placed.Y) * logicalHeight / placed.Height,
+        (hasCrop ? cropLeft : 0.0F) + (targetX - placed.X) * boxWidth / placed.Width,
+        (hasCrop ? cropTop : 0.0F) + (targetY - placed.Y) * boxHeight / placed.Height,
         true,
     };
 }

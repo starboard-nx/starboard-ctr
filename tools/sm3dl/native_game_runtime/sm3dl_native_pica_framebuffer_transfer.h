@@ -96,6 +96,48 @@ inline void ApplySm3dlFramebufferScanoutCrop(Sm3dlPicaDisplayTransferSubmission&
     submission.ScanoutCropHeight = crop.Height;
 }
 
+// Applies a landscape [cropLeft..cropRight, cropTop..cropBottom] sub-rectangle
+// (320x240 lower-screen pixels, origin top-left) onto `submission.ScanoutCrop*`
+// in portrait display-transfer coordinates, composing cleanly with any padded
+// framebuffer crop already applied by ApplySm3dlFramebufferScanoutCrop.
+inline void ApplyCornerMinimapScanoutCrop(Sm3dlPicaDisplayTransferSubmission& submission,
+                                          uint16_t cropLeft, uint16_t cropTop,
+                                          uint16_t cropRight, uint16_t cropBottom) noexcept {
+    if (cropRight <= cropLeft || cropBottom <= cropTop ||
+        cropRight > 320U || cropBottom > 240U) {
+        return;
+    }
+    uint32_t outWidth = submission.Transfer.OutputSize & 0xFFFFU;
+    uint32_t outHeight = submission.Transfer.OutputSize >> 16U;
+    const uint32_t scaling = (submission.Transfer.Flags >> 24U) & 3U;
+    if (scaling != 0U) outWidth /= 2U;
+    if (scaling == 2U) outHeight /= 2U;
+    const uint32_t baseX =
+        (submission.ScanoutCropWidth > 0U && submission.ScanoutCropHeight > 0U)
+            ? submission.ScanoutCropX
+            : 0U;
+    const uint32_t baseY =
+        (submission.ScanoutCropWidth > 0U && submission.ScanoutCropHeight > 0U)
+            ? submission.ScanoutCropY
+            : 0U;
+    const uint32_t baseW =
+        (submission.ScanoutCropWidth > 0U && submission.ScanoutCropHeight > 0U)
+            ? submission.ScanoutCropWidth
+            : (outWidth > 0U ? outWidth : 240U);
+    const uint32_t baseH =
+        (submission.ScanoutCropWidth > 0U && submission.ScanoutCropHeight > 0U)
+            ? submission.ScanoutCropHeight
+            : (outHeight > 0U ? outHeight : 320U);
+    const uint32_t px0 = (static_cast<uint32_t>(240U - cropBottom) * baseW) / 240U;
+    const uint32_t px1 = (static_cast<uint32_t>(240U - cropTop) * baseW) / 240U;
+    const uint32_t py0 = (static_cast<uint32_t>(cropLeft) * baseH) / 320U;
+    const uint32_t py1 = (static_cast<uint32_t>(cropRight) * baseH) / 320U;
+    submission.ScanoutCropX = static_cast<uint16_t>(baseX + px0);
+    submission.ScanoutCropY = static_cast<uint16_t>(baseY + py0);
+    submission.ScanoutCropWidth = static_cast<uint16_t>(std::max<uint32_t>(1U, px1 - px0));
+    submission.ScanoutCropHeight = static_cast<uint16_t>(std::max<uint32_t>(1U, py1 - py0));
+}
+
 // Bytes a display transfer writes: the output extent (halved by the 2:1
 // scaling modes, flags bits 24-25) times the output format's pixel size
 // (flags bits 12-14). 0 for a TextureCopy, whose extent is not a picture.

@@ -103,10 +103,84 @@ struct CtrTitleProfile {
     OverlayTabShortcut OverlayZlTab{};
     OverlayTabShortcut OverlayZrTab{};
     // When true and BottomScreenCenteredOverlay is active, pressing Start (+)
-    // during gameplay passes Start to the title AND opens/closes the centered
+    // during gameplay passes Start to the title AND opens/closes the centred
     // overlay (for titles whose native Start button opens a lower-screen menu
     // dismissed by B or Start).
     bool OverlayStartOpensModal = false;
+    // Optional Switch-style tab pill labels and themed modal chrome for
+    // BottomScreenCenteredOverlay.
+    const char* OverlayBaseTabLabel = nullptr;
+    const char* OverlayStartTabLabel = nullptr;
+    bool OverlayStyledModalChrome = false;
+    // Compact cropped corner minimap configuration for dual-screen titles
+    // when BottomScreenStyle == 1 ("Corner minimap" / "Corner").
+    struct CornerMinimapSpec {
+        // Sub-rectangle in lower-screen 320x240 pixels; all zeros = full 320x240.
+        uint16_t CropLeft = 0U;
+        uint16_t CropTop = 0U;
+        uint16_t CropRight = 0U;
+        uint16_t CropBottom = 0U;
+        // 0 = default 1/3 PiP height; positive values override the fraction of window height.
+        float HeightFraction = 0.0F;
+        bool CornerBottomRight = true;
+        bool AutoHideDuringUpperDialog = false;
+        [[nodiscard]] constexpr bool HasCrop() const noexcept {
+            return CropRight > CropLeft && CropBottom > CropTop &&
+                   CropRight <= 320U && CropBottom <= 240U;
+        }
+    };
+    CornerMinimapSpec CornerMinimap{};
+    // Upper-screen HUD widget region relocated toward a 16:9 edge or corner
+    // when HUD overlay relocation is enabled in CtrWidescreenFilter.
+    struct UpperHudRegion {
+        // Source bounds in native 400x240 upper-screen pixels (origin top-left).
+        float SrcLeft = 0.0F;
+        float SrcTop = 0.0F;
+        float SrcRight = 0.0F;
+        float SrcBottom = 0.0F;
+        // Draw size bounds in upper-screen pixels.
+        float MaxDrawWidth = 200.0F;
+        float MaxDrawHeight = 120.0F;
+        float MinDrawWidth = 0.0F;
+        float MinDrawHeight = 0.0F;
+        // Upper-screen anchor (AnchorX, AnchorY) lands on (TargetX, TargetY)
+        // at Scale, anchored to WideSide (-1 = left, 0 = centre, +1 = right).
+        float AnchorX = 0.0F;
+        float AnchorY = 0.0F;
+        float TargetX = 0.0F;
+        float TargetY = 0.0F;
+        float Scale = 1.0F;
+        float WideSide = -1.0F;
+        bool ClipToSourceRegion = false;
+        // Skips depth-tested 3D scene draws where (registers[0x107U] & 0x0001U) != 0U.
+        bool DepthlessOnly = true;
+        // Skips untextured fades/fills where no texture unit is enabled.
+        bool TexturedOnly = true;
+        // Suppresses relocation for the rest of an upper pass once a non-fullscreen
+        // wide 2D panel has been drawn in that pass.
+        bool SuppressDuringWideOverlay = true;
+        // Optional texture0 dimension filter (0 = any).
+        uint16_t RequiredTextureWidth = 0U;
+        uint16_t RequiredTextureHeight = 0U;
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
+        }
+    };
+    static constexpr size_t kMaxUpperHudRegions = 8U;
+    std::array<UpperHudRegion, kMaxUpperHudRegions> UpperHudRegions{};
+    uint8_t UpperHudRegionCount = 0U;
+    [[nodiscard]] constexpr bool HasUpperHudRegions() const noexcept {
+        return UpperHudRegionCount > 0U;
+    }
+    constexpr void AddUpperHudRegion(const UpperHudRegion& region) noexcept {
+        if (UpperHudRegionCount < kMaxUpperHudRegions && region.Valid()) {
+            UpperHudRegions[UpperHudRegionCount++] = region;
+        }
+    }
+    // When true, CtrWidescreenFilter skips the redundant right-eye upper pass
+    // whenever 2+ upper passes per frame are calibrated, even if lower HUD
+    // composition is disabled or unconfigured.
+    bool FilterSkipsRightEye = false;
     // Lower-screen HUD widget region lifted directly onto the upper screen
     // when the full bottom-screen modal overlay is hidden.
     struct LowerHudRegion {
@@ -250,6 +324,7 @@ struct CtrCenteredOverlayTabController {
     static constexpr uint8_t kTabSwitchWaitRefreshes = 45U;
 
     uint8_t ActiveTab = 0U; // 0 = base lower screen, 1 = ZL tab, 2 = ZR tab, 3 = native Start modal
+    bool BaseModalExpanded = false;
     bool RestoreVisibleAfterTab = false;
     uint16_t PendingTapX = 0U;
     uint16_t PendingTapY = 0U;
@@ -261,10 +336,15 @@ struct CtrCenteredOverlayTabController {
 
     constexpr void Reset() noexcept {
         ActiveTab = 0U;
+        BaseModalExpanded = false;
         RestoreVisibleAfterTab = false;
         PendingTapRefreshes = 0U;
         ChainedWaitRefreshes = 0U;
         ChainedTapRefreshes = 0U;
+    }
+
+    [[nodiscard]] constexpr bool IsCenteredModalOpen() const noexcept {
+        return ActiveTab != 0U || BaseModalExpanded;
     }
 
     [[nodiscard]] constexpr bool ClosesOnB(
@@ -299,7 +379,8 @@ struct CtrCenteredOverlayTabController {
                                     bool& visible, bool& cursorActive, bool& manualToggled,
                                     bool keepBaseVisible = false,
                                     bool startOpensModal = false, bool startEdge = false,
-                                    bool closeBaseOnB = false, bool* outConsumeB = nullptr) noexcept {
+                                    bool closeBaseOnB = false, bool* outConsumeB = nullptr,
+                                    bool backOpensBaseModal = false) noexcept {
         if (outConsumeB != nullptr) {
             *outConsumeB = false;
         }
@@ -308,14 +389,16 @@ struct CtrCenteredOverlayTabController {
             if (visible && ActiveTab == 3U) {
                 visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
                 ActiveTab = 0U;
+                BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
                 cursorActive = false;
             } else {
-                if (ActiveTab == 0U) {
+                if (ActiveTab == 0U && !BaseModalExpanded) {
                     RestoreVisibleAfterTab = keepBaseVisible && visible;
                 }
                 visible = true;
                 ActiveTab = 3U;
+                BaseModalExpanded = false;
                 PendingTapRefreshes = 0U;
                 ChainedWaitRefreshes = 0U;
                 ChainedTapRefreshes = 0U;
@@ -325,6 +408,38 @@ struct CtrCenteredOverlayTabController {
         }
         if (backEdge) {
             manualToggled = true;
+            if (keepBaseVisible && backOpensBaseModal) {
+                if (ActiveTab != 0U) {
+                    if (ActiveTab == 1U && zlTab.HasCloseTouch()) {
+                        QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
+                    } else if (ActiveTab == 2U && zrTab.HasCloseTouch()) {
+                        QueueTap(zrTab.CloseTouchX, zrTab.CloseTouchY);
+                    } else if (ActiveTab == 3U && zlTab.HasCloseTouch()) {
+                        QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
+                    } else {
+                        ChainedWaitRefreshes = 0U;
+                        ChainedTapRefreshes = 0U;
+                    }
+                    visible = RestoreVisibleAfterTab;
+                    ActiveTab = 0U;
+                    BaseModalExpanded = false;
+                    RestoreVisibleAfterTab = false;
+                    cursorActive = false;
+                } else if (BaseModalExpanded) {
+                    visible = RestoreVisibleAfterTab;
+                    ActiveTab = 0U;
+                    BaseModalExpanded = false;
+                    RestoreVisibleAfterTab = false;
+                    cursorActive = false;
+                } else {
+                    RestoreVisibleAfterTab = visible;
+                    visible = true;
+                    ActiveTab = 0U;
+                    BaseModalExpanded = true;
+                    cursorActive = false;
+                }
+                return;
+            }
             if (visible) {
                 const bool closingTab = ActiveTab != 0U;
                 if (ActiveTab == 1U && zlTab.HasCloseTouch()) {
@@ -339,11 +454,13 @@ struct CtrCenteredOverlayTabController {
                 }
                 visible = (closingTab && keepBaseVisible) ? RestoreVisibleAfterTab : false;
                 ActiveTab = 0U;
+                BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
                 cursorActive = false;
             } else {
                 visible = true;
                 ActiveTab = 0U;
+                BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
                 cursorActive = false;
             }
@@ -357,17 +474,20 @@ struct CtrCenteredOverlayTabController {
                 }
                 visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
                 ActiveTab = 0U;
+                BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
                 cursorActive = false;
             } else if (visible && ActiveTab == 2U && zrTab.HasCloseTouch()) {
                 ActiveTab = 1U;
+                BaseModalExpanded = false;
                 QueueCloseThenOpen(zrTab.CloseTouchX, zrTab.CloseTouchY, zlTab.TouchX, zlTab.TouchY);
             } else {
-                if (ActiveTab == 0U) {
+                if (ActiveTab == 0U && !BaseModalExpanded) {
                     RestoreVisibleAfterTab = keepBaseVisible && visible;
                 }
                 visible = true;
                 ActiveTab = 1U;
+                BaseModalExpanded = false;
                 QueueTap(zlTab.TouchX, zlTab.TouchY);
             }
             return;
@@ -380,17 +500,20 @@ struct CtrCenteredOverlayTabController {
                 }
                 visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
                 ActiveTab = 0U;
+                BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
                 cursorActive = false;
             } else if (visible && (ActiveTab == 1U || ActiveTab == 3U) && zlTab.HasCloseTouch()) {
                 ActiveTab = 2U;
+                BaseModalExpanded = false;
                 QueueCloseThenOpen(zlTab.CloseTouchX, zlTab.CloseTouchY, zrTab.TouchX, zrTab.TouchY);
             } else {
-                if (ActiveTab == 0U) {
+                if (ActiveTab == 0U && !BaseModalExpanded) {
                     RestoreVisibleAfterTab = keepBaseVisible && visible;
                 }
                 visible = true;
                 ActiveTab = 2U;
+                BaseModalExpanded = false;
                 QueueTap(zrTab.TouchX, zrTab.TouchY);
             }
             return;
@@ -399,15 +522,18 @@ struct CtrCenteredOverlayTabController {
             manualToggled = true;
             visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
             ActiveTab = 0U;
+            BaseModalExpanded = false;
             RestoreVisibleAfterTab = false;
             cursorActive = false;
             ChainedWaitRefreshes = 0U;
             ChainedTapRefreshes = 0U;
             return;
         }
-        if (visible && bEdge && closeBaseOnB && ActiveTab == 0U && !keepBaseVisible) {
+        if (visible && bEdge && closeBaseOnB && ActiveTab == 0U && (!keepBaseVisible || BaseModalExpanded)) {
             manualToggled = true;
-            visible = false;
+            visible = BaseModalExpanded ? RestoreVisibleAfterTab : false;
+            BaseModalExpanded = false;
+            RestoreVisibleAfterTab = false;
             cursorActive = false;
             if (outConsumeB != nullptr) {
                 *outConsumeB = true;
@@ -463,8 +589,7 @@ struct CtrCenteredOverlayTabController {
     const CtrTitleProfile& profile, int bottomScreenStyle,
     bool autoHiddenAfterBoot) noexcept {
     return profile.BottomScreenCenteredOverlay &&
-           (profile.HasLowerHudRegions() ||
-            bottomScreenStyle == 0 ||
+           (bottomScreenStyle == 0 ||
             CtrBootOverlayPhaseActive(profile, autoHiddenAfterBoot));
 }
 

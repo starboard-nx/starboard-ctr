@@ -3809,23 +3809,57 @@ bool GfxRenderingAPIVulkan::ExecuteNativePicaDisplayGraph(
                                static_cast<uint32_t>(descriptorWrites.size()),
                                descriptorWrites.data(), 0, nullptr);
 
+        const uint32_t cropRefW =
+            display.GuestWidth != 0U ? display.GuestWidth : transfer.OutputWidth;
+        const uint32_t cropRefH =
+            display.GuestHeight != 0U ? display.GuestHeight : transfer.OutputHeight;
+        const bool hasCrop =
+            !copyBoundary && transfer.ScanoutCropWidth > 0U &&
+            transfer.ScanoutCropHeight > 0U && cropRefW != 0U && cropRefH != 0U &&
+            static_cast<uint32_t>(transfer.ScanoutCropX) + transfer.ScanoutCropWidth <= cropRefW &&
+            static_cast<uint32_t>(transfer.ScanoutCropY) + transfer.ScanoutCropHeight <= cropRefH &&
+            (transfer.ScanoutCropX != 0U || transfer.ScanoutCropY != 0U ||
+             transfer.ScanoutCropWidth != cropRefW ||
+             transfer.ScanoutCropHeight != cropRefH);
+        const float logicalW = hasCrop
+            ? static_cast<float>(transfer.ScanoutCropHeight)
+            : static_cast<float>(display.Height);
+        const float logicalH = hasCrop
+            ? static_cast<float>(transfer.ScanoutCropWidth)
+            : static_cast<float>(display.Width);
         const auto presentation = centeredOverlay
             ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
                   mSwapchainExtent.width, mSwapchainExtent.height,
-                  static_cast<float>(display.Height),
-                  static_cast<float>(display.Width))
+                  logicalW, logicalH)
             : pictureInPicture
             ? ::Sm3dl::Renderer::PlaceUiPictureInPicture(
                   mSwapchainExtent.width, mSwapchainExtent.height,
-                  static_cast<float>(display.Height),
-                  static_cast<float>(display.Width), pictureInPictureTopRight)
+                  logicalW, logicalH, pictureInPictureTopRight,
+                  transfer.PictureInPictureHeightFraction)
             : FitNativePicaPresentation(
                   mSwapchainExtent.width, mSwapchainExtent.height,
-                  static_cast<float>(display.Height),
-                  static_cast<float>(display.Width));
-        const VkViewport viewport{
+                  logicalW, logicalH);
+        VkViewport viewport{
             presentation.X, presentation.Y, presentation.Width,
             presentation.Height, 0.0F, 1.0F};
+        if (hasCrop && presentation.Valid()) {
+            const float cropU0 = static_cast<float>(transfer.ScanoutCropY) /
+                                 static_cast<float>(cropRefH);
+            const float cropU1 = static_cast<float>(transfer.ScanoutCropY +
+                                                    transfer.ScanoutCropHeight) /
+                                 static_cast<float>(cropRefH);
+            const float cropV0 = 1.0F - static_cast<float>(transfer.ScanoutCropX +
+                                                           transfer.ScanoutCropWidth) /
+                                            static_cast<float>(cropRefW);
+            const float cropV1 = 1.0F - static_cast<float>(transfer.ScanoutCropX) /
+                                            static_cast<float>(cropRefW);
+            const float uSpan = std::max(cropU1 - cropU0, 1e-4F);
+            const float vSpan = std::max(cropV1 - cropV0, 1e-4F);
+            viewport.width = presentation.Width / uSpan;
+            viewport.height = presentation.Height / vSpan;
+            viewport.x = presentation.X - cropU0 * viewport.width;
+            viewport.y = presentation.Y - cropV0 * viewport.height;
+        }
         const int32_t scissorLeft =
             static_cast<int32_t>(std::floor(presentation.X));
         const int32_t scissorTop =

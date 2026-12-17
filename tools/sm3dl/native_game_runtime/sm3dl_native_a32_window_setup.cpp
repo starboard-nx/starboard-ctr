@@ -869,6 +869,11 @@ void NativeA32WindowSession::Setup() {
                                     titleProfile.LowerHudRegionCount,
                                     titleProfile.LowerHudMinLowerDraws);
         }
+        if (titleProfile.HasUpperHudRegions()) {
+          filter.SetUpperHudRegions(titleProfile.UpperHudRegions.data(),
+                                    titleProfile.UpperHudRegionCount);
+        }
+        filter.SetFilterSkipsRightEye(titleProfile.FilterSkipsRightEye);
         bool hudDebug = false;
 #if defined(__SWITCH__)
         hudDebug = static_cast<bool>(std::ifstream(titleHooks.Identity.SwitchConfigPath("widescreen_hud_debug")));
@@ -881,9 +886,13 @@ void NativeA32WindowSession::Setup() {
           filter.SetDebugLog(true);
         }
         picaFrontend.SetPacketSink(&filter);
-        std::fprintf(stderr, "SM3DL_WIDESCREEN_FILTER factor=%.4f lower_hud_regions=%u\n",
+        std::fprintf(stderr,
+                     "SM3DL_WIDESCREEN_FILTER factor=%.4f lower_hud_regions=%u "
+                     "upper_hud_regions=%u skip_right_eye=%d\n",
                      static_cast<double>(wideFactor),
-                     static_cast<unsigned>(titleProfile.LowerHudRegionCount));
+                     static_cast<unsigned>(titleProfile.LowerHudRegionCount),
+                     static_cast<unsigned>(titleProfile.UpperHudRegionCount),
+                     titleProfile.FilterSkipsRightEye ? 1 : 0);
       }
     }
   }

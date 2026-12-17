@@ -113,8 +113,35 @@ void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart,
 // Shared Gateway / Action Replay (.txt) cheat engine (empty unless a .txt file
 // is installed in cheats/).
 [[nodiscard]] CtrGatewayCheats& GatewayCheats();
-// 0 = centred overlay (default), 1 = compact corner PiP (non-SingleScreen titles).
+// 0 = centred overlay / modal only (default), 1 = compact corner PiP / minimap.
 [[nodiscard]] int BottomScreenStyle();
+// Floating HUD relocation/composition toggle (row "HUD overlay", config/hud_overlay, on by default).
+[[nodiscard]] bool HudOverlayOn();
+
+// Switch-themed modal chrome and corner minimap bezel for dual-screen titles
+// using CtrTitleProfile::OverlayStyledModalChrome.
+struct BottomScreenModalChromeSpec {
+    float OverlayX = 0.0F;
+    float OverlayY = 0.0F;
+    float OverlayWidth = 0.0F;
+    float OverlayHeight = 0.0F;
+    uint32_t WindowWidth = 0U;
+    uint32_t WindowHeight = 0U;
+    bool BootPhase = false;
+    bool ClosesOnB = false;
+    bool CursorActive = false;
+    float CursorX = 160.0F;
+    float CursorY = 120.0F;
+    uint8_t ActiveTab = 0U; // 0 = Base, 1 = ZL, 2 = ZR, 3 = Start
+    const char* BaseTabLabel = nullptr;
+    const char* ZlTabLabel = nullptr;
+    const char* ZrTabLabel = nullptr;
+    const char* StartTabLabel = nullptr;
+    float OpenProgress = 1.0F; // 0..1 smooth ease-in on open
+};
+
+void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);
+void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha = 1.0F);
 [[nodiscard]] bool ButtonHintsAnimating();
 // True while a transient corner notification (such as a launch update toast)
 // is visible so the frame loop keeps ImGui active while it animates.

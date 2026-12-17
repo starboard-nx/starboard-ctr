@@ -345,7 +345,10 @@ NativeA32InputFrame MapNativeControlInput(
 NativeA32TouchMapping MapHostPointerToNativeA32Touch(
     int32_t pointerX, int32_t pointerY, uint32_t hostWidth,
     uint32_t hostHeight, bool pointerPressed,
-    NativeA32TouchPresentation presentation) noexcept {
+    NativeA32TouchPresentation presentation,
+    float pipHeightFraction,
+    float pipCropLeft, float pipCropTop,
+    float pipCropRight, float pipCropBottom) noexcept {
     const float presentationWidth =
         presentation == NativeA32TouchPresentation::TopScreen400x240
             ? static_cast<float>(NativeA32TopScreenWidth)
@@ -364,7 +367,8 @@ NativeA32TouchMapping MapHostPointerToNativeA32Touch(
             ? Sm3dl::Renderer::MapUiPictureInPicturePoint(
                   hostWidth, hostHeight, presentationWidth, presentationHeight,
                   static_cast<float>(pointerX), static_cast<float>(pointerY),
-                  presentation == NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight)
+                  presentation == NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight,
+                  pipHeightFraction, pipCropLeft, pipCropTop, pipCropRight, pipCropBottom)
             : Sm3dl::Renderer::MapUiPresentationPoint(
                   hostWidth, hostHeight, presentationWidth, presentationHeight,
                   static_cast<float>(pointerX), static_cast<float>(pointerY));

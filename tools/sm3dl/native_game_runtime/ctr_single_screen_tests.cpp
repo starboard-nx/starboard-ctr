@@ -4034,6 +4034,206 @@ void TestCtrWidescreenFilter() {
     const auto yieldClearBatch = queue.TakePendingBatch();
     Require(yieldClearBatch.Draws.size() == 4U,
             "full-screen fade must not suppress YieldToUpperUi, and region must resume once banner clears");
+
+    // 9. UpperHudRegions relocation (both stereo perspective depthless overlays
+    // and orthographic 2D overlays), wide dialogue suppression,
+    // UpperBottomDialogActive() signalling, SetUpperHudRelocateEnabled(false),
+    // and SetFilterSkipsRightEye(true) without LowerHudComposeEnabled.
+    {
+        CtrWidescreenFilter upperFilter(queue, mem, kWide);
+        upperFilter.SetFilterSkipsRightEye(true);
+        Require(!upperFilter.UpperBottomDialogActive(),
+                "UpperBottomDialogActive starts false");
+
+        CtrTitleProfile::UpperHudRegion regions[2]{};
+        // Region 0: stereo depthless textured widget on upper-left [4..120, 4..64],
+        // relocated toward left wide edge (-1), requires 128x64 texture, clips to source,
+        // and suppresses during wide dialogue overlays.
+        regions[0].SrcLeft = 4.0F;
+        regions[0].SrcTop = 4.0F;
+        regions[0].SrcRight = 120.0F;
+        regions[0].SrcBottom = 64.0F;
+        regions[0].MaxDrawWidth = 140.0F;
+        regions[0].MaxDrawHeight = 80.0F;
+        regions[0].AnchorX = 4.0F;
+        regions[0].AnchorY = 4.0F;
+        regions[0].TargetX = 4.0F;
+        regions[0].TargetY = 4.0F;
+        regions[0].Scale = 1.0F;
+        regions[0].WideSide = -1.0F;
+        regions[0].ClipToSourceRegion = true;
+        regions[0].DepthlessOnly = true;
+        regions[0].TexturedOnly = true;
+        regions[0].SuppressDuringWideOverlay = true;
+        regions[0].RequiredTextureWidth = 128U;
+        regions[0].RequiredTextureHeight = 64U;
+
+        // Region 1: upper-right orthographic widget [280..396, 4..64], anchored
+        // to right edge (+1), allowing depth-tested/untextured draws and active
+        // even during wide overlays.
+        regions[1].SrcLeft = 280.0F;
+        regions[1].SrcTop = 4.0F;
+        regions[1].SrcRight = 396.0F;
+        regions[1].SrcBottom = 64.0F;
+        regions[1].MaxDrawWidth = 140.0F;
+        regions[1].MaxDrawHeight = 80.0F;
+        regions[1].AnchorX = 396.0F;
+        regions[1].AnchorY = 4.0F;
+        regions[1].TargetX = 396.0F;
+        regions[1].TargetY = 4.0F;
+        regions[1].Scale = 1.0F;
+        regions[1].WideSide = 1.0F;
+        regions[1].DepthlessOnly = false;
+        regions[1].TexturedOnly = false;
+        regions[1].SuppressDuringWideOverlay = false;
+
+        upperFilter.SetUpperHudRegions(regions, 2U);
+
+        auto makeUpperPerspRect = [&](float left, float top, float right, float bottom,
+                                      bool textured, uint32_t colorMask,
+                                      uint16_t texW, uint16_t texH) {
+            const float minX = 1.0F - bottom / 120.0F;
+            const float maxX = 1.0F - top / 120.0F;
+            const float minY = 1.0F - right / 200.0F;
+            const float maxY = 1.0F - left / 200.0F;
+            auto pkt = makePacket(minX, minY, maxX, maxY, true, 400U, textured);
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+            pkt.Registers[0x107U] = colorMask;
+            pkt.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | texH;
+            return pkt;
+        };
+
+        // Calibration pass 1: test filters on Region 0 (perspective depthless overlay):
+        // (a) Depth-tested 3D scene draw inside box -> skipped by DepthlessOnly.
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperPerspRect(10.0F, 8.0F, 90.0F, 48.0F, true, 0x1F41U, 128U, 64U)),
+                "depth-tested draw");
+        // (b) Untextured depthless overlay inside box -> skipped by TexturedOnly.
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperPerspRect(10.0F, 8.0F, 90.0F, 48.0F, false, 0x1F40U, 128U, 64U)),
+                "untextured depthless draw");
+        // (c) Wrong texture dimensions -> skipped by RequiredTextureWidth/Height.
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperPerspRect(10.0F, 8.0F, 90.0F, 48.0F, true, 0x1F40U, 64U, 64U)),
+                "wrong texture size draw");
+        Require(upperFilter.Stats().RelocatedUpperHudDraws == 0U,
+                "filtered draws must not trigger upper HUD relocation");
+
+        // (d) Matching stereo depthless textured widget -> relocated via WidePlacement 1 + 1/kWide.
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperPerspRect(10.0F, 8.0F, 90.0F, 48.0F, true, 0x1F40U, 128U, 64U)),
+                "matching stereo upper HUD");
+        Require(upperFilter.Stats().RelocatedUpperHudDraws == 1U,
+                "matching stereo depthless HUD must relocate");
+
+        // (e) Matching ortho widget for Region 1 -> relocated via WidePlacement 2, shift -1.
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperOrthoRect(300.0F, 8.0F, 390.0F, 48.0F)),
+                "matching ortho upper HUD");
+        Require(upperFilter.Stats().RelocatedUpperHudDraws == 2U,
+                "matching ortho upper HUD must relocate");
+
+        // (f) Wide dialogue overlay at bottom [60..340, 175..225]:
+        // sets mUpperWideOverlaySeenThisPass and mUpperBottomDialogSeenThisPass.
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperPerspRect(60.0F, 175.0F, 340.0F, 225.0F, true, 0x1F40U, 256U, 64U)),
+                "bottom wide dialogue panel");
+
+        // (g) Subsequent Region 0 draw in same pass is suppressed by SuppressDuringWideOverlay.
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperPerspRect(10.0F, 8.0F, 90.0F, 48.0F, true, 0x1F40U, 128U, 64U)),
+                "suppressed upper HUD during wide overlay");
+        Require(upperFilter.Stats().RelocatedUpperHudDraws == 2U,
+                "SuppressDuringWideOverlay must suppress subsequent Region 0 relocation in the same pass");
+
+        // (h) Subsequent Region 1 draw (SuppressDuringWideOverlay=false) still relocates.
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperOrthoRect(300.0F, 8.0F, 390.0F, 48.0F)),
+                "non-suppressed upper HUD during wide overlay");
+        Require(upperFilter.Stats().RelocatedUpperHudDraws == 3U,
+                "Region 1 with SuppressDuringWideOverlay=false must still relocate");
+
+        // Finish calibration frame: first upper xfer publishes UpperBottomDialogActive() == true,
+        // plus second upper xfer + lower xfer calibrates mUpperTransfersPerFrame = 2.
+        Require(upperFilter.SubmitDisplayTransfer(upperXfer, &deferred), "upper hud cal left xfer");
+        Require(upperFilter.UpperBottomDialogActive(),
+                "first upper transfer must publish UpperBottomDialogActive=true when bottom dialogue drawn");
+        Require(upperFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                "upper hud cal right draw");
+        Require(upperFilter.SubmitDisplayTransfer(upperXfer, &deferred), "upper hud cal right xfer");
+        Require(upperFilter.SubmitMemoryFill(colorClear, &deferred), "upper hud cal lower clear");
+        Require(upperFilter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 200.0F, 180.0F)),
+                "upper hud cal lower draw");
+        Require(upperFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "upper hud cal lower xfer");
+
+        const auto upperCalBatch = queue.TakePendingBatch();
+        // Draws: 3 skipped persp (0..2), 1 stereo relocated (3), 1 ortho relocated (4),
+        // 1 wide dialogue (5), 1 suppressed persp (6), 1 ortho relocated (7),
+        // 1 cal right 3D (8), 1 cal lower (9) => 10 draws.
+        Require(upperCalBatch.Draws.size() == 10U, "expected 10 draws in upper HUD calibration batch");
+
+        CtrUpperScreenPlacement expectedLeft{};
+        expectedLeft.Moves = true;
+        expectedLeft.AnchorX = 4.0F;
+        expectedLeft.AnchorY = 4.0F;
+        expectedLeft.TargetX = 4.0F;
+        expectedLeft.TargetY = 4.0F;
+        expectedLeft.Scale = 1.0F;
+        expectedLeft.WideSide = -1.0F;
+        const auto expectedStereoVp = CtrUpperScreenViewportFor(expectedLeft, kWide);
+        Require(upperCalBatch.Draws[3].State.Viewport.WidePlacement == 1U &&
+                    upperCalBatch.Draws[3].State.Viewport.CornerX == expectedStereoVp.CornerX &&
+                    upperCalBatch.Draws[3].State.Viewport.CornerY == expectedStereoVp.CornerY &&
+                    Near(upperCalBatch.Draws[3].Packet.VertexShader.FloatUniforms[87][1], 1.0F / kWide, 1e-4F),
+                "stereo relocated upper HUD must match CtrUpperScreenViewportFor(wide) and scale projection row by 1/kWide");
+
+        CtrUpperScreenPlacement expectedRight{};
+        expectedRight.Moves = true;
+        expectedRight.AnchorX = 396.0F;
+        expectedRight.AnchorY = 4.0F;
+        expectedRight.TargetX = 396.0F;
+        expectedRight.TargetY = 4.0F;
+        expectedRight.Scale = 1.0F;
+        expectedRight.WideSide = 1.0F;
+        const auto expectedOrthoVp = CtrUpperScreenViewportFor(expectedRight, 1.0F);
+        Require(upperCalBatch.Draws[4].State.Viewport.WidePlacement == 2U &&
+                    Near(upperCalBatch.Draws[4].State.Viewport.WideCanvasShift, -1.0F, 1e-4F) &&
+                    upperCalBatch.Draws[4].State.Viewport.CornerX == expectedOrthoVp.CornerX &&
+                    upperCalBatch.Draws[4].State.Viewport.CornerY == expectedOrthoVp.CornerY,
+                "ortho relocated upper HUD must match CtrUpperScreenViewportFor(1.0) with WidePlacement 2 and -WideSide shift");
+
+        // Frame 2: with SetFilterSkipsRightEye(true) and calibrated 2 upper passes
+        // (LowerHudComposeEnabled == false):
+        // - Upper left pass has NO dialogue -> first upper transfer clears UpperBottomDialogActive.
+        // - SetUpperHudRelocateEnabled(false) prevents upper HUD relocation.
+        // - Right-eye clear is discarded, right-eye draw and right-eye upper transfer are dropped!
+        // - Lower clear and lower draw execute normally (not dropped!).
+        upperFilter.SetUpperHudRelocateEnabled(false);
+        const auto statsBeforeSkip = upperFilter.Stats();
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperPerspRect(10.0F, 8.0F, 90.0F, 48.0F, true, 0x1F40U, 128U, 64U)),
+                "frame 2 disabled relocate");
+        Require(upperFilter.Stats().RelocatedUpperHudDraws == statsBeforeSkip.RelocatedUpperHudDraws,
+                "SetUpperHudRelocateEnabled(false) must disable upper HUD relocation");
+        Require(upperFilter.SubmitDisplayTransfer(upperXfer, &deferred), "frame 2 left xfer");
+        Require(!upperFilter.UpperBottomDialogActive(),
+                "UpperBottomDialogActive must clear once frame has no bottom dialogue");
+        Require(upperFilter.SubmitMemoryFill(colorClear, &deferred), "frame 2 right fill held");
+        Require(upperFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                "frame 2 right draw dropped");
+        Require(upperFilter.SubmitDisplayTransfer(upperXfer, &deferred), "frame 2 right xfer dropped");
+        Require(upperFilter.SubmitMemoryFill(colorClear, &deferred), "frame 2 lower clear runs");
+        Require(upperFilter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 200.0F, 180.0F)),
+                "frame 2 lower draw preserved");
+        Require(upperFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "frame 2 lower xfer");
+
+        const auto statsAfterSkip = upperFilter.Stats();
+        const auto skipBatch = queue.TakePendingBatch();
+        Require(statsAfterSkip.DroppedRightEyeDraws == statsBeforeSkip.DroppedRightEyeDraws + 1U,
+                "SetFilterSkipsRightEye(true) must drop right-eye upper draw even with LowerHudComposeEnabled=false");
+        Require(skipBatch.Draws.size() == 2U && skipBatch.DisplayTransfers.size() == 2U,
+                "SetFilterSkipsRightEye(true) must emit only left upper + lower draws/transfers");
+    }
 }
 
 void TestMapRevealWipeAndFileSelectFade() {

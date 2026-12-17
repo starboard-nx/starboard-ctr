@@ -869,6 +869,8 @@ private:
   bool bottomScreenCursorActive = false;
   float bottomScreenCursorX = 160.0F;
   float bottomScreenCursorY = 120.0F;
+  float centeredOverlayOpenProgress = 0.0F;
+  bool guiFrameActiveThisFrame = false;
   bool automatedStateSaved = false;
   bool automatedStateSaveFailed = false;
   // The settings block of the --load-state file, for --convert-state.

@@ -165,7 +165,8 @@ struct State {
     std::optional<uint64_t> GatewayTitleId;
     uint32_t GatewayCodeStart = 0U;
     uint32_t GatewayCodeEnd = 0U;
-    int BottomScreenStyle = 0; // 0 = centred overlay, 1 = corner PiP
+    int BottomScreenStyle = 0; // 0 = centred overlay / modal only, 1 = corner PiP / minimap
+    bool HudOverlay = true;
     bool PauseGame = true;
     bool MiiEditorRequested = false;
     int MiiEditorPendingFrames = 0;
@@ -580,18 +581,24 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
     {
+        // Floating HUD relocation/composition toggle (on by default: no file = on, 0 = off).
+        const auto text = ReadSetting("hud_overlay", "SM3DL_HUD_OVERLAY");
+        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
+        rows.push_back(OnOff("hud_overlay", "HUD overlay", Applies::Now, on, 0U, std::string("0")));
+    }
+    {
         // Bottom screen layout for dual-screen titles with CenteredOverlay:
-        // - Titles with native LowerHudRegions: "HUD overlay" ("on" default / "off" clean 16:9).
-        // - Other dual-screen titles: "Bottom screen" ("overlay" default / "corner" PiP).
+        // - Titles with native LowerHudRegions: "Map display" ("Modal only" / "Corner minimap").
+        // - Other dual-screen titles: "Bottom screen" ("Overlay" / "Corner").
         const auto& hooks = StarboardCtr::GetTitleHooks();
         const bool nativeHud =
             hooks.SelectProfile != nullptr && hooks.SelectProfile(std::nullopt).HasLowerHudRegions();
         Row row;
         row.Key = row.File = "bottom_screen_style";
-        row.Label = nativeHud ? "HUD overlay" : "Bottom screen";
+        row.Label = nativeHud ? "Map display" : "Bottom screen";
         row.When = Applies::Now;
         if (nativeHud) {
-            row.Values = {{"on", std::nullopt, 0U}, {"off", std::string("off"), 0U}};
+            row.Values = {{"Modal only", std::nullopt, 0U}, {"Corner minimap", std::string("corner"), 0U}};
         } else {
             row.Values = {{"Overlay", std::nullopt, 0U}, {"Corner", std::string("corner"), 0U}};
         }
@@ -599,13 +606,7 @@ std::vector<Row> MakeRows() {
         int value = 0;
         if (text.has_value() && !text->empty()) {
             const char c = (*text)[0];
-            if (nativeHud) {
-                if ((c == 'o' || c == 'O') && text->size() >= 2U && ((*text)[1] == 'f' || (*text)[1] == 'F')) {
-                    value = 1;
-                } else if (c == '1' || c == 'h' || c == 'H' || c == 'c' || c == 'C') {
-                    value = 1;
-                }
-            } else if (c == 'c' || c == 'C' || c == '1') {
+            if (c == 'c' || c == 'C' || c == '1') {
                 value = 1;
             }
         }
@@ -940,10 +941,11 @@ std::vector<Row> MakeRows() {
     const bool native60 = titleHooks.Native60Hz;
     const bool hasRumble = !titleHooks.DspHaptics.empty();
     const bool showMii = titleHooks.ShowMiiSettings;
-    const bool singleScreen =
-        titleHooks.SelectProfile != nullptr && titleHooks.SelectProfile(std::nullopt).SingleScreen;
-    const bool hasLowerHud =
-        titleHooks.SelectProfile != nullptr && titleHooks.SelectProfile(std::nullopt).HasLowerHudRegions();
+    const auto profile =
+        titleHooks.SelectProfile != nullptr ? titleHooks.SelectProfile(std::nullopt) : CtrTitleProfile{};
+    const bool singleScreen = profile.SingleScreen;
+    const bool hasLowerHud = profile.HasLowerHudRegions();
+    const bool hasHudOverlay = profile.HasLowerHudRegions() || profile.HasUpperHudRegions();
 
     struct MenuPlacement {
         std::string_view Key;
@@ -982,9 +984,12 @@ std::vector<Row> MakeRows() {
     placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
     placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus and HUD artwork"});
     placements.push_back({"hd_textures", "Display", ""});
-    if (native60) {
+    if (hasHudOverlay) {
+        placements.push_back({"hud_overlay", "Display", "Relocate floating HUD elements onto the wide screen"});
+    }
+    if (native60 || (!singleScreen && profile.BottomScreenCenteredOverlay)) {
         placements.push_back({"bottom_screen_style", "Display",
-                              hasLowerHud ? "Show or hide the floating HUD"
+                              hasLowerHud ? "Choose between modal map or corner minimap"
                                           : "Choose how the lower screen is shown"});
     }
     pushTitleRowsForCategory("Display");
@@ -1702,6 +1707,7 @@ void Apply(State& state, const Change& change) {
                 StarboardCtr::HdRumblePreset::SettingsConfirm, 1.0F, 1.0F, true);
         }
     }
+    if (row.Key == "hud_overlay") state.HudOverlay = row.Current == 1;
     if (row.Key == "bottom_screen_style") state.BottomScreenStyle = row.Current;
     if (row.Key == "interp_weak_pairs") SetSm3dlPicaVisualWeakPairPolicy(row.Current);
     if (row.Key == "depth_prepass") SetSm3dlPicaDepthPrepassMenuValue(row.Current);
@@ -3108,6 +3114,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         StarboardCtr::HdRumble::SetStrength(static_cast<StarboardCtr::RumbleStrength>(
             std::clamp(row->Current, 0, 3)));
     }
+    if (const Row* row = state.TheMenu.Find("hud_overlay")) state.HudOverlay = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("bottom_screen_style")) state.BottomScreenStyle = row->Current;
     if (const Row* row = state.TheMenu.Find("audio_volume")) {
         SetHostAudioVolumePercent(row->Current * 10);
@@ -3598,6 +3605,310 @@ float GyroSensitivityScale() { return Get().GyroSensitivity; }
 bool InvertGyroX() { return Get().InvertGyroX; }
 bool InvertGyroY() { return Get().InvertGyroY; }
 int BottomScreenStyle() { return Get().BottomScreenStyle; }
+bool HudOverlayOn() { return Get().HudOverlay; }
+
+void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha) {
+    if (w <= 0.0F || h <= 0.0F) {
+        return;
+    }
+    const float alpha = std::clamp(openAlpha, 0.0F, 1.0F);
+    if (alpha <= 0.001F) {
+        return;
+    }
+    const auto& theme = StarboardCtr::GetTitleHooks().MenuTheme;
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    const ImVec2 pMin(std::round(x), std::round(y));
+    const ImVec2 pMax(std::round(x + w), std::round(y + h));
+    const float rim = std::max(2.0F, std::round(h * 0.011F));
+    const float accent = std::max(1.0F, rim * 0.5F);
+    const float s1 = std::max(4.0F, std::round(h * 0.030F));
+    const float s2 = std::max(2.0F, std::round(h * 0.015F));
+    const float radius = std::max(3.0F, std::round(h * 0.025F));
+    auto drawOutsideRing = [&](float padOut, float thick, float yShift, ImU32 col, float r) {
+        const float expand = padOut + thick * 0.5F;
+        list->AddRect(
+            ImVec2(pMin.x - expand, pMin.y - expand + yShift),
+            ImVec2(pMax.x + expand, pMax.y + expand + yShift),
+            col, r, 0, thick);
+    };
+    drawOutsideRing(rim, s1, std::min(s2, rim), ScaleAlpha(theme.Shadow, 0.24F * alpha), radius + rim + s1 * 0.5F);
+    drawOutsideRing(rim, s2, std::min(1.5F, rim), ScaleAlpha(theme.Shadow, 0.45F * alpha), radius + rim + s2 * 0.5F);
+    drawOutsideRing(accent, rim, 0.0F, ScaleAlpha(theme.Rim, 0.92F * alpha), radius + rim * 0.5F);
+    drawOutsideRing(0.0F, accent, 0.0F, ScaleAlpha(theme.SelectRim, 0.55F * alpha), std::max(1.5F, radius * 0.5F));
+}
+
+void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
+    if (spec.OverlayWidth <= 0.0F || spec.OverlayHeight <= 0.0F ||
+        spec.WindowWidth == 0U || spec.WindowHeight == 0U) {
+        return;
+    }
+    const float t = std::clamp(spec.OpenProgress, 0.0F, 1.0F);
+    const float ease = 1.0F - (1.0F - t) * (1.0F - t) * (1.0F - t);
+    if (ease <= 0.001F) {
+        return;
+    }
+
+    const auto& theme = StarboardCtr::GetTitleHooks().MenuTheme;
+    const GameFonts& fonts = Get().Fonts;
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    const float winW = static_cast<float>(spec.WindowWidth);
+    const float winH = static_cast<float>(spec.WindowHeight);
+    const ImVec2 pMin(std::round(spec.OverlayX), std::round(spec.OverlayY));
+    const ImVec2 pMax(std::round(spec.OverlayX + spec.OverlayWidth),
+                      std::round(spec.OverlayY + spec.OverlayHeight));
+
+    // Fullscreen dimmed backdrop split into 4 border rectangles around
+    // overlayRect so the lower-screen scanout inside stays full brightness.
+    const ImU32 dimCol = ScaleAlpha(theme.Dim, ease);
+    if (pMin.y > 0.0F) {
+        list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(winW, pMin.y), dimCol);
+    }
+    if (pMax.y < winH) {
+        list->AddRectFilled(ImVec2(0.0F, pMax.y), ImVec2(winW, winH), dimCol);
+    }
+    if (pMin.x > 0.0F) {
+        list->AddRectFilled(ImVec2(0.0F, pMin.y), ImVec2(pMin.x, pMax.y), dimCol);
+    }
+    if (pMax.x < winW) {
+        list->AddRectFilled(ImVec2(pMax.x, pMin.y), ImVec2(winW, pMax.y), dimCol);
+    }
+
+    // Crisp multi-pass elevation shadow and rounded accent border strictly outside overlayRect.
+    const float rim = std::max(2.5F, std::round(winH * 0.0035F));
+    const float accent = std::max(1.5F, std::round(winH * 0.0020F));
+    const float outerRadius = std::round(winH * 0.014F);
+    const float s1 = std::round(winH * 0.014F);
+    const float s2 = std::round(winH * 0.007F);
+    const float s3 = std::round(winH * 0.003F);
+    auto drawOutsideRing = [&](float padOut, float thick, float yShift, ImU32 col, float r) {
+        const float expand = padOut + thick * 0.5F;
+        list->AddRect(
+            ImVec2(pMin.x - expand, pMin.y - expand + yShift),
+            ImVec2(pMax.x + expand, pMax.y + expand + yShift),
+            col, r, 0, thick);
+    };
+    drawOutsideRing(rim, s1, std::min(s2, rim), ScaleAlpha(theme.Shadow, 0.24F * ease),
+                    outerRadius + rim + s1 * 0.5F);
+    drawOutsideRing(rim, s2, std::min(s3, rim), ScaleAlpha(theme.Shadow, 0.44F * ease),
+                    outerRadius + rim + s2 * 0.5F);
+    drawOutsideRing(rim, s3, std::min(1.5F, rim), ScaleAlpha(theme.Shadow, 0.64F * ease),
+                    outerRadius + rim + s3 * 0.5F);
+    drawOutsideRing(accent, rim, 0.0F, ScaleAlpha(theme.Rim, ease), outerRadius + rim * 0.5F);
+    drawOutsideRing(0.0F, accent, 0.0F, ScaleAlpha(theme.SelectRim, ease),
+                    std::max(2.0F, outerRadius * 0.5F));
+
+    auto drawKeyCap = [&](float xLeft, float midY, float capH, const char* keyText,
+                          ImU32 bgCol, ImU32 borderCol, ImU32 textCol) -> float {
+        const float fontSz = std::round(capH * 0.58F);
+        ImFont* fnt = BodyFont(fonts, fontSz);
+        const float tw = TextWidth(fnt, fontSz, keyText);
+        const float capW = std::max(capH * 1.05F, tw + capH * 0.58F);
+        const float rad = capH * 0.46F;
+        const ImVec2 cMin(std::round(xLeft), std::round(midY - capH * 0.5F));
+        const ImVec2 cMax(std::round(xLeft + capW), std::round(midY + capH * 0.5F));
+        list->AddRectFilled(cMin, cMax, bgCol, rad);
+        list->AddRect(cMin, cMax, borderCol, rad, 0, std::max(1.2F, capH * 0.07F));
+        DrawBodyText(list, fonts, fontSz,
+                     ImVec2(std::round((cMin.x + cMax.x - tw) * 0.5F),
+                            std::round(midY - fontSz * 0.52F)),
+                     textCol, keyText);
+        return capW;
+    };
+
+    // Switch-style top tab pill bar centred directly above overlayRect.
+    if (!spec.BootPhase) {
+        struct TabPill {
+            uint8_t Id = 0U;
+            const char* Key = nullptr;
+            const char* Label = nullptr;
+            float Width = 0.0F;
+        };
+        std::array<TabPill, 4> tabs{};
+        size_t tabCount = 0U;
+        if (spec.ZlTabLabel != nullptr && spec.ZlTabLabel[0] != '\0') {
+            tabs[tabCount++] = {1U, "ZL", spec.ZlTabLabel, 0.0F};
+        }
+        if (spec.BaseTabLabel != nullptr && spec.BaseTabLabel[0] != '\0') {
+            tabs[tabCount++] = {0U, "-", spec.BaseTabLabel, 0.0F};
+        }
+        if (spec.ZrTabLabel != nullptr && spec.ZrTabLabel[0] != '\0') {
+            tabs[tabCount++] = {2U, "ZR", spec.ZrTabLabel, 0.0F};
+        }
+        if (spec.StartTabLabel != nullptr && spec.StartTabLabel[0] != '\0') {
+            tabs[tabCount++] = {3U, "+", spec.StartTabLabel, 0.0F};
+        }
+        if (tabCount > 0U) {
+            const float availTop = std::max(24.0F, pMin.y - rim - 6.0F);
+            float pillH = std::clamp(std::round(winH * 0.049F), 26.0F, std::min(54.0F, availTop * 0.72F));
+            float pillGap = std::round(pillH * 0.28F);
+            const auto measureTabs = [&](float h, float gap) {
+                const float padX = std::round(h * 0.36F);
+                const float capH = std::round(h * 0.62F);
+                const float capGap = std::round(h * 0.22F);
+                const float lblSz = std::round(h * 0.45F);
+                ImFont* capFont = BodyFont(fonts, std::round(capH * 0.58F));
+                ImFont* lblFont = BodyFont(fonts, lblSz);
+                float sumW = 0.0F;
+                for (size_t i = 0U; i < tabCount; ++i) {
+                    const float keyW = TextWidth(capFont, std::round(capH * 0.58F), tabs[i].Key);
+                    const float capW = std::max(capH * 1.05F, keyW + capH * 0.58F);
+                    const float lblW = TextWidth(lblFont, lblSz, tabs[i].Label);
+                    tabs[i].Width = std::round(padX * 2.0F + capW + capGap + lblW);
+                    sumW += tabs[i].Width;
+                }
+                return sumW + gap * static_cast<float>(tabCount - 1U);
+            };
+            float totalW = measureTabs(pillH, pillGap);
+            const float maxBarW = winW * 0.90F;
+            if (totalW > maxBarW && totalW > 0.0F) {
+                const float s = maxBarW / totalW;
+                pillH = std::max(22.0F, std::floor(pillH * s));
+                pillGap = std::max(6.0F, std::floor(pillGap * s));
+                totalW = measureTabs(pillH, pillGap);
+            }
+            const float padX = std::round(pillH * 0.36F);
+            const float capH = std::round(pillH * 0.62F);
+            const float capGap = std::round(pillH * 0.22F);
+            const float lblSz = std::round(pillH * 0.45F);
+            const float slideY = (1.0F - ease) * std::round(winH * 0.014F);
+            const float barBottom = std::max(pillH + 4.0F, pMin.y - rim - std::max(10.0F, winH * 0.018F) - slideY);
+            const float barTop = std::max(4.0F, barBottom - pillH);
+            const float pillRad = pillH * 0.48F;
+            float curX = std::round((pMin.x + pMax.x - totalW) * 0.5F);
+            const float midY = (barTop + barTop + pillH) * 0.5F;
+            for (size_t i = 0U; i < tabCount; ++i) {
+                const bool active = (tabs[i].Id == spec.ActiveTab);
+                const ImVec2 tMin(curX, barTop);
+                const ImVec2 tMax(curX + tabs[i].Width, barTop + pillH);
+                if (active) {
+                    list->AddRectFilled(ImVec2(tMin.x, tMin.y + 2.5F), ImVec2(tMax.x, tMax.y + 3.5F),
+                                        ScaleAlpha(theme.Shadow, 0.52F * ease), pillRad);
+                    list->AddRectFilled(tMin, tMax, ScaleAlpha(theme.SidebarActive, ease), pillRad);
+                    list->AddRect(tMin, tMax, ScaleAlpha(theme.SelectRim, ease), pillRad, 0,
+                                  std::max(1.8F, std::round(winH * 0.0022F)));
+                    const ImU32 badgeBg = ScaleAlpha(theme.SelectRim, ease);
+                    const float capW = drawKeyCap(tMin.x + padX, midY, capH, tabs[i].Key, badgeBg,
+                                                  badgeBg, ScaleAlpha(ContrastTextOn(theme.SelectRim), ease));
+                    DrawBodyText(list, fonts, lblSz,
+                                 ImVec2(std::round(tMin.x + padX + capW + capGap),
+                                        std::round(midY - lblSz * 0.52F)),
+                                 ScaleAlpha(theme.SidebarActiveText, ease), tabs[i].Label);
+                } else {
+                    list->AddRectFilled(ImVec2(tMin.x, tMin.y + 1.5F), ImVec2(tMax.x, tMax.y + 2.5F),
+                                        ScaleAlpha(theme.Shadow, 0.28F * ease), pillRad);
+                    list->AddRectFilled(tMin, tMax, ScaleAlpha(theme.TabInactive, ease), pillRad);
+                    list->AddRect(tMin, tMax, ScaleAlpha(theme.Rim, 0.35F * ease), pillRad, 0, 1.0F);
+                    const float capW = drawKeyCap(tMin.x + padX, midY, capH, tabs[i].Key,
+                                                  ScaleAlpha(theme.BadgeBg, 0.90F * ease),
+                                                  ScaleAlpha(theme.BadgeBorder, 0.85F * ease),
+                                                  ScaleAlpha(theme.ControlText, ease));
+                    DrawBodyText(list, fonts, lblSz,
+                                 ImVec2(std::round(tMin.x + padX + capW + capGap),
+                                        std::round(midY - lblSz * 0.52F)),
+                                 ScaleAlpha(theme.TabInactiveText, ease), tabs[i].Label);
+                }
+                curX += tabs[i].Width + pillGap;
+            }
+        }
+    }
+
+    // Bottom control legend pill strip using theme.FooterBg + crisp Switch button badges.
+    {
+        const float stripH = std::clamp(std::round(winH * 0.045F), 24.0F, 48.0F);
+        const float capH = std::round(stripH * 0.60F);
+        const float lblSz = std::round(stripH * 0.44F);
+        const float capSz = std::round(capH * 0.58F);
+        ImFont* capFont = BodyFont(fonts, capSz);
+        ImFont* lblFont = BodyFont(fonts, lblSz);
+        const auto capWFor = [&](const char* k) {
+            return std::max(capH * 1.05F, TextWidth(capFont, capSz, k) + capH * 0.58F);
+        };
+        const float padX = std::round(stripH * 0.48F);
+        const float itemGap = std::round(stripH * 0.65F);
+        const float pieceGap = std::round(stripH * 0.16F);
+        const float slashW = TextWidth(lblFont, lblSz, "/");
+        const float plusW = TextWidth(lblFont, lblSz, "+");
+
+        float contentW = 0.0F;
+        if (spec.BootPhase) {
+            const float selectW = capWFor("D-Pad") + pieceGap + slashW + pieceGap + capWFor("A") +
+                                  pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Select");
+            const float touchW = capWFor("R-Stick") + pieceGap + plusW + pieceGap + capWFor("A") +
+                                 pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Touch");
+            contentW = selectW + itemGap + touchW;
+        } else {
+            float closeW = capWFor("-");
+            if (spec.ClosesOnB) {
+                closeW += pieceGap + slashW + pieceGap + capWFor("B");
+            }
+            closeW += pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Close");
+            const float touchW = capWFor("R-Stick") + pieceGap + plusW + pieceGap + capWFor("A") +
+                                 pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Touch");
+            contentW = closeW + itemGap + touchW;
+        }
+        const float totalW = contentW + padX * 2.0F;
+        const float slideY = (1.0F - ease) * std::round(winH * 0.014F);
+        const float stripTop = std::min(pMax.y + rim + std::max(10.0F, winH * 0.018F) + slideY,
+                                        winH - stripH - 4.0F);
+        const ImVec2 fMin(std::round((winW - totalW) * 0.5F), std::round(stripTop));
+        const ImVec2 fMax(std::round(fMin.x + totalW), std::round(fMin.y + stripH));
+        const float fRad = stripH * 0.48F;
+        const float fMidY = (fMin.y + fMax.y) * 0.5F;
+
+        list->AddRectFilled(ImVec2(fMin.x, fMin.y + 2.0F), ImVec2(fMax.x, fMax.y + 3.0F),
+                            ScaleAlpha(theme.Shadow, 0.50F * ease), fRad);
+        list->AddRectFilled(fMin, fMax, ScaleAlpha(theme.FooterBg, ease), fRad);
+        list->AddRect(fMin, fMax, ScaleAlpha(theme.Rim, 0.85F * ease), fRad, 0, 1.4F);
+
+        const ImU32 bBg = ScaleAlpha(theme.BadgeBg, ease);
+        const ImU32 bBorder = ScaleAlpha(theme.BadgeBorder, ease);
+        const ImU32 bInk = ScaleAlpha(theme.ControlText, ease);
+        const ImU32 lCol = ScaleAlpha(theme.Text, ease);
+        const ImU32 sepCol = ScaleAlpha(theme.NoteText, ease);
+        float x = fMin.x + padX;
+        const auto drawLabel = [&](const char* txt, ImU32 col) {
+            DrawBodyText(list, fonts, lblSz, ImVec2(std::round(x), std::round(fMidY - lblSz * 0.52F)), col, txt);
+            x += TextWidth(lblFont, lblSz, txt);
+        };
+        if (spec.BootPhase) {
+            x += drawKeyCap(x, fMidY, capH, "D-Pad", bBg, bBorder, bInk) + pieceGap;
+            drawLabel("/", sepCol);
+            x += pieceGap;
+            x += drawKeyCap(x, fMidY, capH, "A", bBg, bBorder, bInk) + pieceGap * 1.4F;
+            drawLabel("Select", lCol);
+        } else {
+            x += drawKeyCap(x, fMidY, capH, "-", bBg, bBorder, bInk);
+            if (spec.ClosesOnB) {
+                x += pieceGap;
+                drawLabel("/", sepCol);
+                x += pieceGap;
+                x += drawKeyCap(x, fMidY, capH, "B", bBg, bBorder, bInk);
+            }
+            x += pieceGap * 1.4F;
+            drawLabel("Close", lCol);
+        }
+        x += itemGap;
+        x += drawKeyCap(x, fMidY, capH, "R-Stick", bBg, bBorder, bInk) + pieceGap;
+        drawLabel("+", sepCol);
+        x += pieceGap;
+        x += drawKeyCap(x, fMidY, capH, "A", bBg, bBorder, bInk) + pieceGap * 1.4F;
+        drawLabel("Touch", lCol);
+    }
+
+    // Virtual right-stick touch cursor tinted with theme.SelectRim + theme.Shadow.
+    if (spec.CursorActive) {
+        const float cx = spec.OverlayX + (spec.CursorX / 320.0F) * spec.OverlayWidth;
+        const float cy = spec.OverlayY + (spec.CursorY / 240.0F) * spec.OverlayHeight;
+        const float r = std::max(8.0F, spec.OverlayHeight * 0.018F);
+        list->AddCircle(ImVec2(cx + 1.0F, cy + 1.5F), r + 1.5F,
+                        ScaleAlpha(theme.Shadow, 0.85F * ease), 24, 3.5F);
+        list->AddCircle(ImVec2(cx, cy), r, ScaleAlpha(theme.SelectRim, ease), 24, 2.4F);
+        list->AddCircleFilled(ImVec2(cx, cy), std::max(2.5F, r * 0.25F),
+                              ScaleAlpha(theme.ButtonSelected, ease), 12);
+        list->AddCircle(ImVec2(cx, cy), std::max(2.5F, r * 0.25F),
+                        ScaleAlpha(theme.SelectRim, ease), 12, 1.2F);
+    }
+}
 bool ButtonHintsOn() {
     const State& state = Get();
     return state.Initialised && state.ButtonHints;

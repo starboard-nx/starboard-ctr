@@ -216,7 +216,10 @@ NativeA32TouchMapping MapHostPointerToNativeA32Touch(
     int32_t pointerX, int32_t pointerY, uint32_t hostWidth,
     uint32_t hostHeight, bool pointerPressed,
     NativeA32TouchPresentation presentation =
-        NativeA32TouchPresentation::NativeLowerScreen320x240) noexcept;
+        NativeA32TouchPresentation::NativeLowerScreen320x240,
+    float pipHeightFraction = 0.0F,
+    float pipCropLeft = 0.0F, float pipCropTop = 0.0F,
+    float pipCropRight = 0.0F, float pipCropBottom = 0.0F) noexcept;
 
 // --- a two-screen title presented on one screen (ctr_single_screen.h) -------
 

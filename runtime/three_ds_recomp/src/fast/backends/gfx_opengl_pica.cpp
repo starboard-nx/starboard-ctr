@@ -5799,7 +5799,8 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                           static_cast<uint32_t>(windowWidth),
                           static_cast<uint32_t>(windowHeight),
                           static_cast<float>(scanoutHeight),
-                          static_cast<float>(scanoutWidth), pipTopRight);
+                          static_cast<float>(scanoutWidth), pipTopRight,
+                          transfer.PictureInPictureHeightFraction);
                 if (overlayRect.Valid()) {
                     viewportX = static_cast<int>(std::lround(overlayRect.X));
                     viewportWidth = std::max(

@@ -1,4 +1,5 @@
 #include "sm3dl_native_pica_vulkan_bridge.h"
+#include "sm3dl_native_pica_framebuffer_transfer.h"
 #include "sm3dl_native_pica_presentation_scheduler.h"
 
 #include "fast/sm3dl/pica_uniform_layout.h"
@@ -288,6 +289,48 @@ void TestBottomScreenPictureInPictureLayout() {
             "center of centered overlay must map to (160, 120)");
     const auto missTap = MapUiCenteredOverlayPoint(1920U, 1080U, 320.0F, 240.0F, 10.0F, 10.0F);
     Require(!missTap.Inside, "corner outside centered overlay must not map inside");
+
+    // Compact corner minimap heightFraction + cropped touch/scanout mapping:
+    const auto compact = PlaceUiPictureInPicture(1280U, 720U, 100.0F, 80.0F, false, 0.25F);
+    Require(compact.Valid() && near(compact.Height, 180.0F) && near(compact.Width, 225.0F) &&
+                near(compact.X, 1280.0F - 225.0F - 14.4F) &&
+                near(compact.Y, 720.0F - 180.0F - 14.4F),
+            "custom heightFraction must size cropped corner minimap proportionally at bottom-right");
+    const auto croppedCenter = Sm3dl::Renderer::MapUiPictureInPicturePoint(
+        1280U, 720U, 320.0F, 240.0F,
+        compact.X + compact.Width * 0.5F, compact.Y + compact.Height * 0.5F,
+        false, 0.25F, 100.0F, 60.0F, 200.0F, 140.0F);
+    Require(croppedCenter.Inside && near(croppedCenter.X, 150.0F) && near(croppedCenter.Y, 100.0F),
+            "cropped corner minimap centre must map into [CropLeft..CropRight, CropTop..CropBottom]");
+    const auto croppedOrigin = Sm3dl::Renderer::MapUiPictureInPicturePoint(
+        1280U, 720U, 320.0F, 240.0F,
+        compact.X, compact.Y,
+        false, 0.25F, 100.0F, 60.0F, 200.0F, 140.0F);
+    Require(croppedOrigin.Inside && near(croppedOrigin.X, 100.0F) && near(croppedOrigin.Y, 60.0F),
+            "cropped corner minimap top-left corner must map to (CropLeft, CropTop)");
+    const auto croppedMiss = Sm3dl::Renderer::MapUiPictureInPicturePoint(
+        1280U, 720U, 320.0F, 240.0F, 10.0F, 10.0F,
+        false, 0.25F, 100.0F, 60.0F, 200.0F, 140.0F);
+    Require(!croppedMiss.Inside, "point outside cropped corner minimap must not map inside");
+
+    // Portrait ScanoutCrop mapping for standalone and padded lower transfers:
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission sub{};
+    sub.Transfer.OutputSize = 240U | (320U << 16U);
+    Sm3dlNativeGame::ApplyCornerMinimapScanoutCrop(sub, 100U, 60U, 200U, 140U);
+    Require(sub.ScanoutCropX == 100U && sub.ScanoutCropY == 100U &&
+                sub.ScanoutCropWidth == 80U && sub.ScanoutCropHeight == 100U,
+            "ApplyCornerMinimapScanoutCrop must convert landscape rect into portrait transfer crop");
+
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission paddedSub{};
+    paddedSub.Transfer.OutputSize = 256U | (416U << 16U);
+    paddedSub.ScanoutCropX = 0U;
+    paddedSub.ScanoutCropY = 16U;
+    paddedSub.ScanoutCropWidth = 240U;
+    paddedSub.ScanoutCropHeight = 320U;
+    Sm3dlNativeGame::ApplyCornerMinimapScanoutCrop(paddedSub, 100U, 60U, 200U, 140U);
+    Require(paddedSub.ScanoutCropX == 100U && paddedSub.ScanoutCropY == 116U &&
+                paddedSub.ScanoutCropWidth == 80U && paddedSub.ScanoutCropHeight == 100U,
+            "ApplyCornerMinimapScanoutCrop must compose onto an existing padded framebuffer crop");
 }
 
 int main() {

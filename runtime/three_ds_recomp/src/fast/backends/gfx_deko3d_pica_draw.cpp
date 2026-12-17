@@ -1527,7 +1527,8 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
                   static_cast<float>(scanoutWidth))
             : ::Sm3dl::Renderer::PlaceUiPictureInPicture(
                   windowWidth, windowHeight, static_cast<float>(scanoutHeight),
-                  static_cast<float>(scanoutWidth), pipTopRight);
+                  static_cast<float>(scanoutWidth), pipTopRight,
+                  transfer.PictureInPictureHeightFraction);
         if (overlayRect.Valid()) {
             placement.Viewport = {static_cast<int32_t>(std::lround(overlayRect.X)),
                                   static_cast<int32_t>(std::lround(overlayRect.Y)),

@@ -495,6 +495,8 @@ struct Sm3dlPicaDisplayTransferSubmission {
     uint16_t ScanoutCropY = 0;
     uint16_t ScanoutCropWidth = 0;
     uint16_t ScanoutCropHeight = 0;
+    // Optional PiP height fraction (0 = default 1/3 of window height).
+    float PictureInPictureHeightFraction = 0.0F;
 };
 
 struct Sm3dlPicaMemoryFillSubmission {

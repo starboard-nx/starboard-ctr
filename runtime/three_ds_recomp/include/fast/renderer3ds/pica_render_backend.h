@@ -207,6 +207,8 @@ struct PicaDisplayTransferView {
     uint16_t ScanoutCropY = 0;
     uint16_t ScanoutCropWidth = 0;
     uint16_t ScanoutCropHeight = 0;
+    // Optional PiP height fraction (0 = default 1/3 of window height).
+    float PictureInPictureHeightFraction = 0.0F;
     // True when the colour target at InputPhysicalAddress will be overwritten
     // later in the same frame (e.g. a shared upper/lower VRAM colour target),
     // signalling backends to arm copy-on-write snapshot protection immediately.
