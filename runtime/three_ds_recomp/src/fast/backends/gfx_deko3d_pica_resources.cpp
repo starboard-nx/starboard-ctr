@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -229,14 +230,27 @@ bool PicaResources::Init(Device& device) {
                 mTexturePackConfigured = false;
             }
         }
+        uint8_t downscaleShift = 0U;
+        if (std::ifstream scaleCfg(SwitchPath("config/hd_texture_scale")); scaleCfg) {
+            std::string line;
+            if (std::getline(scaleCfg, line)) {
+                downscaleShift = ParseTexturePackDownscaleShift(line);
+            }
+        } else if (const char* scaleEnv = std::getenv("SM3DL_HD_TEXTURE_SCALE");
+                   scaleEnv != nullptr && *scaleEnv != '\0') {
+            downscaleShift = ParseTexturePackDownscaleShift(scaleEnv);
+        }
+        SetTexturePackDownscaleShift(downscaleShift);
+        mLastTexturePackDownscaleShift = TexturePackDownscaleShift();
         SetTexturePackDetected(mTexturePack);
         mLastTexturePackActive = TexturePackActive();
         if (mTexturePack) {
             if (mLastTexturePackActive) {
                 EnsureTexturePackConfigured();
             }
-            Log("resources: texture pack %sfrom %s (%s)", autoDetected ? "(auto) " : "",
-                mTexturePackDir.string().c_str(), mLastTexturePackActive ? "on" : "off");
+            Log("resources: texture pack %sfrom %s (%s, scale shift %u)", autoDetected ? "(auto) " : "",
+                mTexturePackDir.string().c_str(), mLastTexturePackActive ? "on" : "off",
+                static_cast<unsigned>(mLastTexturePackDownscaleShift));
         }
     }
     std::ifstream budget(SwitchPath("config/gl_texture_budget_mb"));
@@ -359,8 +373,10 @@ void PicaResources::Shutdown() noexcept {
     mTexturePackConfigured = true;
     mTexturePackRuntimeConfigured = false;
     mLastTexturePackActive = false;
+    mLastTexturePackDownscaleShift = 0U;
     mTexturePackDir.clear();
     SetTexturePackDetected(false);
+    SetTexturePackDownscaleShift(0U);
     Sm3dl::PicaUiUpscaleWorker::Instance().Clear();
     mDevice = nullptr;
 }
@@ -372,9 +388,11 @@ void PicaResources::EnsureTexturePackConfigured() {
     ::Sm3dl::Renderer::AzaharTexturePackConfiguration configuration;
     configuration.LoadCustomTextures = true;
     configuration.GenerateMipmaps = true;
+    configuration.DownscaleShift = TexturePackDownscaleShift();
     configuration.LoadDirectory = mTexturePackDir;
     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().Configure(configuration);
     mTexturePackRuntimeConfigured = true;
+    mLastTexturePackDownscaleShift = configuration.DownscaleShift;
 }
 
 PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what) {
@@ -617,6 +635,29 @@ void PicaResources::BeginFrame(uint64_t frame) {
         }
         Log("resources: HD texture packs toggled %s at frame %llu", packActive ? "on" : "off",
             static_cast<unsigned long long>(frame));
+    }
+    const uint8_t downscaleShift = TexturePackDownscaleShift();
+    if (packActive && downscaleShift != mLastTexturePackDownscaleShift) {
+        mLastTexturePackDownscaleShift = downscaleShift;
+        ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetDownscaleShift(downscaleShift);
+        InvalidateTextureL1();
+        for (auto it = mTextures.begin(); it != mTextures.end();) {
+            if (it->first.IsReplacement) {
+                mTextureBytes -= std::min(mTextureBytes, it->second.Bytes);
+                RetireImage(it->second, std::min(it->second.LastUsedFrame, mFrame));
+                it = mTextures.erase(it);
+                ++mStats.TexturesEvicted;
+            } else {
+                if (it->second.ImageSlot != kFallbackColorImage) {
+                    it->second.PackPending = true;
+                    it->second.PackNeedsResolve = true;
+                }
+                ++it;
+            }
+        }
+        mStats.TextureBytes = mTextureBytes;
+        Log("resources: HD texture pack scale shift changed to %u at frame %llu",
+            static_cast<unsigned>(downscaleShift), static_cast<unsigned long long>(frame));
     }
     CollectRetiredGeometry(frame);
     CollectRetiredImages(frame);

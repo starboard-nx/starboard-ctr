@@ -542,6 +542,7 @@ class PicaResources {
     bool mTexturePackConfigured = true;        // config/hd_textures ("0" disables)
     bool mTexturePackRuntimeConfigured = false;
     bool mLastTexturePackActive = false;
+    uint8_t mLastTexturePackDownscaleShift = 0U;
     std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
     bool mAnisotropic = false;                 // config/deko3d_aniso enables 4x AF

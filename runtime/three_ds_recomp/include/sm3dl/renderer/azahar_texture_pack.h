@@ -20,6 +20,7 @@ struct AzaharTexturePackConfiguration {
     bool DumpTextures = false;
     bool LoadCustomTextures = false;
     bool GenerateMipmaps = false;
+    uint8_t DownscaleShift = 0U; // 0 = Full, 1 = Half, 2 = Quarter
     uint64_t TitleId = kSm3dlEuropeanTitleId;
     std::filesystem::path UserDirectory;
     std::filesystem::path LoadDirectory;
@@ -165,6 +166,10 @@ class AzaharTexturePackRuntime final {
     // resources until replacements are ready; generation changes are atomic.
     void Configure(AzaharTexturePackConfiguration configuration);
     void Reload();
+    // Live resolution scale change (0 = Full, 1 = Half, 2 = Quarter) without
+    // rescanning the pack directory; bumps generation and clears decoded caches.
+    void SetDownscaleShift(uint8_t shift);
+    [[nodiscard]] uint8_t DownscaleShift() const;
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
     ResolveAndMaybeDump(const AzaharTextureRequest& request);

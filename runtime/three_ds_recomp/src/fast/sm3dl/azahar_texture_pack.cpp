@@ -159,6 +159,7 @@ AzaharTexturePackConfiguration NormalizeConfiguration(AzaharTexturePackConfigura
             }
         } catch (const std::exception&) {}
     }
+    configuration.DownscaleShift = std::min<uint8_t>(configuration.DownscaleShift, 2U);
     return configuration;
 }
 
@@ -542,67 +543,77 @@ void DownscaleRgba8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_
     }
 }
 
+struct StbiImageDeleter {
+    void operator()(stbi_uc* ptr) const noexcept { stbi_image_free(ptr); }
+};
+
 std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
-    const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false) {
+    const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false,
+    uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U) {
     const auto input = ReadBinaryFile(indexed.Path);
     int width = 0;
     int height = 0;
     int channels = 0;
-    stbi_uc* decoded =
-        stbi_load_from_memory(input.data(), static_cast<int>(input.size()), &width, &height, &channels, 4);
+    std::unique_ptr<stbi_uc, StbiImageDeleter> decoded(
+        stbi_load_from_memory(input.data(), static_cast<int>(input.size()), &width, &height, &channels, 4));
     if (decoded == nullptr || width <= 0 || height <= 0) {
         const std::string reason =
             stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown PNG decode failure";
-        if (decoded != nullptr) {
-            stbi_image_free(decoded);
-        }
         throw std::runtime_error("unable to decode custom texture " + indexed.Path.string() + ": " + reason);
     }
     const uint64_t byteCount = static_cast<uint64_t>(width) * height * 4U;
     if (byteCount > std::numeric_limits<size_t>::max()) {
-        stbi_image_free(decoded);
         throw std::runtime_error("custom texture dimensions are too large");
     }
     std::shared_ptr<std::vector<uint8_t>> pixels;
     uint32_t curW = static_cast<uint32_t>(width);
     uint32_t curH = static_cast<uint32_t>(height);
 
+    // Perform the first 2x reduction directly from stbi's buffer and free it
+    // immediately so peak RAM on memory-constrained targets stays minimal.
+    const auto downscaleHalfOnce = [&]() {
+        const uint32_t nextW = curW >> 1U;
+        const uint32_t nextH = curH >> 1U;
+        if (decoded != nullptr) {
+            pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(nextW) * nextH * 4U);
+            DownscaleRgba8Half(decoded.get(), curW, curH, pixels->data());
+            decoded.reset();
+        } else {
+            std::vector<uint8_t> down(static_cast<size_t>(nextW) * nextH * 4U);
+            DownscaleRgba8Half(pixels->data(), curW, curH, down.data());
+            *pixels = std::move(down);
+        }
+        curW = nextW;
+        curH = nextH;
+    };
+
+    // User-requested downscale (0 = Full, 1 = Half, 2 = Quarter). Never shrink
+    // a replacement below the native 3DS texture dimensions.
+    const uint32_t clampedShift = std::min<uint32_t>(downscaleShift, 2U);
+    const uint32_t minWidth = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeWidth));
+    const uint32_t minHeight = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeHeight));
+    for (uint32_t pass = 0U; pass < clampedShift; ++pass) {
+        if (curW <= 1U || curH <= 1U || (curW / 2U) < minWidth || (curH / 2U) < minHeight) {
+            break;
+        }
+        downscaleHalfOnce();
+    }
+
 #if defined(__SWITCH__)
     // Cap oversized HD pack PNGs (e.g. 4096x8192 = 128 MiB font atlases or
     // 4096x4096 = 64 MiB textures) on Switch so a single texture cannot blow up
     // staging blocks or exhaust VRAM budget while keeping sharp 1080p detail.
-    // Perform the first 2x reduction directly from stbi's buffer to avoid
-    // duplicating huge decoded images in RAM.
     constexpr uint32_t kSwitchMaxDim = 2048U;
     constexpr uint64_t kSwitchMaxBytes = 8ULL << 20;
-    if ((curW > kSwitchMaxDim || curH > kSwitchMaxDim ||
-         static_cast<uint64_t>(curW) * curH * 4ULL > kSwitchMaxBytes) &&
-        curW >= 2U && curH >= 2U) {
-        const uint32_t nextW = curW >> 1U;
-        const uint32_t nextH = curH >> 1U;
-        pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(nextW) * nextH * 4U);
-        DownscaleRgba8Half(decoded, curW, curH, pixels->data());
-        stbi_image_free(decoded);
-        decoded = nullptr;
-        curW = nextW;
-        curH = nextH;
-        while ((curW > kSwitchMaxDim || curH > kSwitchMaxDim ||
-                static_cast<uint64_t>(curW) * curH * 4ULL > kSwitchMaxBytes) &&
-               curW >= 2U && curH >= 2U) {
-            const uint32_t w2 = curW >> 1U;
-            const uint32_t h2 = curH >> 1U;
-            std::vector<uint8_t> down(static_cast<size_t>(w2) * h2 * 4U);
-            DownscaleRgba8Half(pixels->data(), curW, curH, down.data());
-            *pixels = std::move(down);
-            curW = w2;
-            curH = h2;
-        }
+    while ((curW > kSwitchMaxDim || curH > kSwitchMaxDim ||
+            static_cast<uint64_t>(curW) * curH * 4ULL > kSwitchMaxBytes) &&
+           curW >= 2U && curH >= 2U) {
+        downscaleHalfOnce();
     }
 #endif
     if (decoded != nullptr) {
-        pixels = std::make_shared<std::vector<uint8_t>>(decoded, decoded + static_cast<size_t>(byteCount));
-        stbi_image_free(decoded);
-        decoded = nullptr;
+        pixels = std::make_shared<std::vector<uint8_t>>(decoded.get(), decoded.get() + static_cast<size_t>(byteCount));
+        decoded.reset();
     }
     width = static_cast<int>(curW);
     height = static_cast<int>(curH);
@@ -662,6 +673,9 @@ struct LoadJob {
     uint64_t Hash = 0;
     uint64_t Generation = 0;
     bool GenerateMipmaps = false;
+    uint8_t DownscaleShift = 0U;
+    uint16_t NativeWidth = 0U;
+    uint16_t NativeHeight = 0U;
     IndexedTexture Texture;
     std::optional<IndexedAzaharPbrMaterial> Material;
     AzaharMaterialIdentity Identity;
@@ -746,6 +760,26 @@ class AzaharTexturePackRuntime::Impl {
         if (mConfigured) RequestRebuildLocked();
     }
 
+    void SetDownscaleShift(uint8_t shift) {
+        shift = std::min<uint8_t>(shift, 2U);
+        std::scoped_lock lock(mMutex);
+        if (mConfiguration.DownscaleShift == shift) return;
+        mConfiguration.DownscaleShift = shift;
+        ++mGeneration;
+        ++mMaterialRevision;
+        mReplacementCache.clear();
+        mMaterialCache.clear();
+        mPendingLoadGenerations.clear();
+        mPendingMaterialGenerations.clear();
+        mFailedLoadHashes.clear();
+        mFailedMaterialHashes.clear();
+    }
+
+    uint8_t DownscaleShift() const {
+        std::scoped_lock lock(mMutex);
+        return mConfiguration.DownscaleShift;
+    }
+
     std::shared_ptr<const AzaharTextureReplacement> ResolveAndMaybeDump(const AzaharTextureRequest& request) {
         WaitForPendingLoads();
         const auto result = ResolveOrQueue(request);
@@ -801,6 +835,9 @@ class AzaharTexturePackRuntime::Impl {
             job.Hash = hash;
             job.Generation = mGeneration;
             job.GenerateMipmaps = mConfiguration.GenerateMipmaps;
+            job.DownscaleShift = mConfiguration.DownscaleShift;
+            job.NativeWidth = request.Width;
+            job.NativeHeight = request.Height;
             job.Texture = indexed->second;
             mLoadJobs.push_back(std::move(job));
             ++mPendingLoads;
@@ -833,6 +870,7 @@ class AzaharTexturePackRuntime::Impl {
             LoadJob job;
             job.Hash = hash;
             job.Generation = mGeneration;
+            job.DownscaleShift = mConfiguration.DownscaleShift;
             job.Texture.FlipPngFiles = mPack.FlipPngFiles;
             job.Material = indexed->second;
             job.Identity = {mConfiguration.TitleId, hash, mPack.UseNewHash};
@@ -1075,16 +1113,19 @@ class AzaharTexturePackRuntime::Impl {
                             decoded->ColorReplacement = cached->second;
                     }
                     if (!decoded->ColorReplacement)
-                        decoded->ColorReplacement = DecodeReplacement(job.Texture, job.Hash, job.Generation);
+                        decoded->ColorReplacement =
+                            DecodeReplacement(job.Texture, job.Hash, job.Generation, false, job.DownscaleShift);
                 }
                 for (size_t role = 0; role < decoded->Textures.size(); ++role) {
                     if (job.Material->Textures[role].empty()) continue;
                     decoded->Textures[role] = DecodeReplacement(
-                        {job.Material->Textures[role], job.Texture.FlipPngFiles}, job.Hash, job.Generation);
+                        {job.Material->Textures[role], job.Texture.FlipPngFiles}, job.Hash, job.Generation, false,
+                        job.DownscaleShift);
                 }
                 material = std::move(decoded);
             } else {
-                replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps);
+                replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
+                                                job.DownscaleShift, job.NativeWidth, job.NativeHeight);
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);
@@ -1219,6 +1260,14 @@ void AzaharTexturePackRuntime::Configure(AzaharTexturePackConfiguration configur
 
 void AzaharTexturePackRuntime::Reload() {
     mImpl->Reload();
+}
+
+void AzaharTexturePackRuntime::SetDownscaleShift(uint8_t shift) {
+    mImpl->SetDownscaleShift(shift);
+}
+
+uint8_t AzaharTexturePackRuntime::DownscaleShift() const {
+    return mImpl->DownscaleShift();
 }
 
 std::shared_ptr<const AzaharTextureReplacement>

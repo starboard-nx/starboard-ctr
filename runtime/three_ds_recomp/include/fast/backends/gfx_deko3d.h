@@ -26,6 +26,10 @@ inline std::atomic<bool>& TexturePackDetectedFlag() noexcept {
     static std::atomic<bool> detected{false};
     return detected;
 }
+inline std::atomic<uint8_t>& TexturePackDownscaleShiftValue() noexcept {
+    static std::atomic<uint8_t> shift{0U};
+    return shift;
+}
 } // namespace detail
 
 inline void SetTexturePackDetected(bool detected) noexcept {
@@ -34,6 +38,44 @@ inline void SetTexturePackDetected(bool detected) noexcept {
 
 [[nodiscard]] inline bool HasInstalledTexturePack() noexcept {
     return detail::TexturePackDetectedFlag().load(std::memory_order_acquire);
+}
+
+// HD texture pack downscale shift (0 = Full, 1 = Half, 2 = Quarter).
+inline void SetTexturePackDownscaleShift(uint8_t shift) noexcept {
+    detail::TexturePackDownscaleShiftValue().store(shift > 2U ? 2U : shift, std::memory_order_release);
+}
+
+[[nodiscard]] inline uint8_t TexturePackDownscaleShift() noexcept {
+    return detail::TexturePackDownscaleShiftValue().load(std::memory_order_acquire);
+}
+
+// Pure parser for config/hd_texture_scale and SM3DL_HD_TEXTURE_SCALE:
+// "half"/"1" -> 1, "quarter"/"2" -> 2, anything else -> 0 (Full).
+[[nodiscard]] inline uint8_t ParseTexturePackDownscaleShift(std::string_view content) noexcept {
+    const size_t newline = content.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        content = content.substr(0U, newline);
+    }
+    while (!content.empty() && std::isspace(static_cast<unsigned char>(content.front()))) {
+        content.remove_prefix(1U);
+    }
+    while (!content.empty() && std::isspace(static_cast<unsigned char>(content.back()))) {
+        content.remove_suffix(1U);
+    }
+    const auto is = [&](std::string_view name) noexcept {
+        if (content.size() != name.size()) return false;
+        for (size_t index = 0U; index < name.size(); ++index) {
+            if (std::tolower(static_cast<unsigned char>(content[index])) != name[index]) return false;
+        }
+        return true;
+    };
+    if (is("half") || is("1")) {
+        return 1U;
+    }
+    if (is("quarter") || is("2")) {
+        return 2U;
+    }
+    return 0U;
 }
 
 // Switch SD root directory (e.g. "sdmc:/switch/sm3dl"). Set once at startup
