@@ -4,7 +4,9 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#if !defined(STARBOARD_SHADER_PACK_CLI)
 #include <stop_token>
+#endif
 #include <string>
 
 namespace Fast::Renderer3ds {
@@ -63,10 +65,12 @@ struct RoomShadowShellScene {
 // enter interior. Winding independent, with no restart after leave/re-entry.
 // Exterior builds retain geometry and publish zero masks. Bounds/work limits
 // or cancellation return null, preserving the native two-sided fallback.
+#if !defined(STARBOARD_SHADER_PACK_CLI)
 [[nodiscard]] std::shared_ptr<const RoomShadowShell>
 BuildRoomShadowShell(uint64_t fingerprint, std::span<const RoomShadowTriangle> triangles,
                      uint32_t rasterSize = kRoomShadowRasterSize, std::stop_token stop = {}, bool interior = true,
                      RoomInteriorSunStats* stats = nullptr);
+#endif
 // The same welded mesh with masks computed earlier for identical content (a
 // shipped interior-sun table): null unless there is exactly one mask per
 // welded triangle. Exterior meshes accept only zero masks.
