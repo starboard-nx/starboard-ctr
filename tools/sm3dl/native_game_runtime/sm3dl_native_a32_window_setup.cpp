@@ -1165,13 +1165,15 @@ void NativeA32WindowSession::Setup() {
   // In-game settings menu: rows, configured values and the game's own fonts
   // (added to ImGui's atlas before its first frame).
   StarboardCtr::HdRumble::ConfigureFromEnvironmentAndFiles();
+  if (StarboardCtr::GetTitleHooks().ShowMiiSettings) {
 #if defined(__SWITCH__)
-  if (!throughputRepeatable) {
-    StarboardCtr::MiiBridge::Refresh();
-  }
+    if (!throughputRepeatable) {
+      StarboardCtr::MiiBridge::Refresh();
+    }
 #else
-  StarboardCtr::MiiBridge::Refresh();
+    StarboardCtr::MiiBridge::Refresh();
 #endif
+  }
   {
     uint32_t codeStart = 0U;
     uint32_t codeEnd = 0U;

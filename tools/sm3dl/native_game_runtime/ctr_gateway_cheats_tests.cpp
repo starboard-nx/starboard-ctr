@@ -267,6 +267,95 @@ D2000000 00000000
         std::filesystem::remove_all(tmp);
     }
 
+    // 4. Null/unmapped 0xB pointer load must skip until D2 even across nested 0xD0 and 0xE payloads.
+    {
+        const char* nestedPtrAbort = R"(
+[Null Pointer With Inner EndIf]
+B03E1300 00000000
+60000010 00000000
+00000020 AAAAAAAA
+D0000000 00000000
+00000024 BBBBBBBB
+E0000030 00000008
+D2000000 00000000
+00000028 CCCCCCCC
+D2000000 00000000
+28001000 00000055
+
+[Unmapped Pointer With Inner EndIf]
+B03E1400 00000000
+DD000000 00000001
+D0000000 00000000
+0000002C DDDDDDDD
+D2000000 00000000
+28001004 00000066
+)";
+        CtrGatewayCheats engine;
+        engine.LoadFromTextForTests(nestedPtrAbort, 0x00100000U, 0x00399000U);
+        Require(engine.Entries().size() == 2U, "must parse both pointer-abort test cheats");
+        engine.SetEnabled(0U, true);
+        engine.SetEnabled(1U, true);
+
+        FakeMemory mem;
+        mem.PutU32(0x003E1300U, 0x00000000U);
+        mem.PutU32(0x00000010U, 0U);
+        mem.PutU32(0x00000020U, 0U);
+        mem.PutU32(0x00000024U, 0U);
+        mem.PutU32(0x00000028U, 0U);
+        mem.PutU32(0x0000002CU, 0U);
+        mem.MapRange(0x00000030U, 8U);
+        mem.MapRange(0x08001000U, 8U);
+
+        engine.Update(mem, 0x00000001U);
+        Require(mem.GetU32(0x00000020U) == 0U, "write inside inner conditional after null 0xB must be skipped");
+        Require(mem.GetU32(0x00000024U) == 0U, "write after inner 0xD0 following null 0xB must still be skipped");
+        Require(mem.GetU32(0x00000030U) == 0U, "0xE block write after null 0xB must be skipped");
+        Require(mem.GetU32(0x00000028U) == 0U,
+                "write after 0xE payload containing D2000000 bytes must still be skipped");
+        Require(mem.GetU8(0x08001000U) == 0x55U, "subsequent D2 block after null 0xB must execute");
+        Require(mem.GetU32(0x0000002CU) == 0U, "write after inner 0xD0 following unmapped 0xB must be skipped");
+        Require(mem.GetU8(0x08001004U) == 0x66U, "subsequent D2 block after unmapped 0xB must execute");
+    }
+
+    // 5. DetectStaticCodePatch catches multi-byte writes starting before codeStart that spill into .text.
+    {
+        const char* spillPatches = R"(
+[Spill 32-bit]
+000FFFFD 11223344
+
+[Exact Before 32-bit]
+000FFFFC 11223344
+
+[Spill 16-bit]
+100FFFFF 00001234
+
+[Exact Before 16-bit]
+100FFFFE 00001234
+
+[Spill E-block]
+E00FFFFC 00000008
+11223344 55667788
+
+[Zero-size E-block Inside Text]
+E0100000 00000000
+
+[Offset Spill 32-bit]
+D3000000 000FFFF0
+DC000000 0000000E
+00000000 11223344
+)";
+        CtrGatewayCheats engine;
+        engine.LoadFromTextForTests(spillPatches, 0x00100000U, 0x00399000U);
+        Require(engine.Entries().size() == 7U, "must parse all static code-patch boundary cases");
+        Require(engine.Entries()[0].StaticCodePatch, "32-bit write starting 3 bytes before codeStart spills into .text");
+        Require(!engine.Entries()[1].StaticCodePatch, "32-bit write ending exactly at codeStart is not a code patch");
+        Require(engine.Entries()[2].StaticCodePatch, "16-bit write starting 1 byte before codeStart spills into .text");
+        Require(!engine.Entries()[3].StaticCodePatch, "16-bit write ending exactly at codeStart is not a code patch");
+        Require(engine.Entries()[4].StaticCodePatch, "E-block write spilling across codeStart is a code patch");
+        Require(!engine.Entries()[5].StaticCodePatch, "zero-byte E-block write inside .text is ignored");
+        Require(engine.Entries()[6].StaticCodePatch, "offset-adjusted 32-bit write spilling into .text is a code patch");
+    }
+
     if (gFailures == 0) std::printf("ctr_gateway_cheats_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

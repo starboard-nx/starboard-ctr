@@ -324,6 +324,11 @@ void PicaResources::Shutdown() noexcept {
         Destroy(lut);
     }
     mLuts.clear();
+    for (const RetiredImage& retired : mRetiredImages) {
+        FreeImageBlock(retired.Allocation);
+        FreeImageSlot(retired.ImageSlot);
+    }
+    mRetiredImages.clear();
     mSamplers.clear();
     mLastSamplerValid = false;
     mLastSamplerKey = {};
@@ -528,6 +533,28 @@ void PicaResources::Destroy(Texture& texture) noexcept {
     texture.ImageSlot = 0U;
 }
 
+void PicaResources::RetireImage(Texture& texture, uint64_t retiredFrame) {
+    if (texture.Allocation.Valid() ||
+        (texture.ImageSlot >= kReservedImages && texture.ImageSlot < kMaxImages)) {
+        mRetiredImages.push_back({texture.Allocation, texture.ImageSlot, retiredFrame});
+        texture.Allocation = {};
+        texture.ImageSlot = 0U;
+    }
+}
+
+void PicaResources::CollectRetiredImages(uint64_t frame) {
+    auto keep = mRetiredImages.begin();
+    for (auto it = mRetiredImages.begin(); it != mRetiredImages.end(); ++it) {
+        if (it->Frame + kFramesInFlight <= frame) {
+            FreeImageBlock(it->Allocation);
+            FreeImageSlot(it->ImageSlot);
+        } else {
+            *keep++ = *it;
+        }
+    }
+    mRetiredImages.erase(keep, mRetiredImages.end());
+}
+
 void PicaResources::RetireGeometryEntry(GeometryGpuEntry& entry) {
     if (entry.Slab.Valid() || entry.DedicatedMemory != nullptr) {
         mRetiredGeometry.push_back({entry.Slab, entry.DedicatedMemory, entry.DedicatedBytes, mFrame});
@@ -573,11 +600,26 @@ void PicaResources::BeginFrame(uint64_t frame) {
                     tex.PackNeedsResolve = true;
                 }
             }
+        } else {
+            for (auto it = mTextures.begin(); it != mTextures.end();) {
+                if (it->first.IsReplacement) {
+                    mTextureBytes -= std::min(mTextureBytes, it->second.Bytes);
+                    RetireImage(it->second, std::min(it->second.LastUsedFrame, mFrame));
+                    it = mTextures.erase(it);
+                    ++mStats.TexturesEvicted;
+                } else {
+                    it->second.PackPending = false;
+                    it->second.PackNeedsResolve = false;
+                    ++it;
+                }
+            }
+            mStats.TextureBytes = mTextureBytes;
         }
         Log("resources: HD texture packs toggled %s at frame %llu", packActive ? "on" : "off",
             static_cast<unsigned long long>(frame));
     }
     CollectRetiredGeometry(frame);
+    CollectRetiredImages(frame);
     if (!mFallbacksUploaded) {
         // Fallback contents: white, and an empty Shadow2D texel.
         const StreamSpan staging = mDevice->Stream(2U * kStagingAlignment, kStagingAlignment);
@@ -630,7 +672,7 @@ void PicaResources::Evict() {
             continue;
         }
         mTextureBytes -= std::min(mTextureBytes, found->second.Bytes);
-        Destroy(found->second);
+        RetireImage(found->second, std::min(found->second.LastUsedFrame, mFrame));
         mTextures.erase(found);
         ++mStats.TexturesEvicted;
         if (!key.IsReplacement && key.Levels != 0U) {
@@ -650,9 +692,10 @@ void PicaResources::Evict() {
             continue;
         }
         mLutBytes -= std::min(mLutBytes, found->second.Bytes);
-        Destroy(found->second);
+        RetireImage(found->second, std::min(found->second.LastUsedFrame, mFrame));
         mLuts.erase(found);
     }
+    CollectRetiredImages(mFrame);
     mStats.TextureBytes = mTextureBytes;
 }
 

@@ -24,6 +24,7 @@
 #include "fast/backends/gl_pica_dynamic_scale.h"
 #include "fast/backends/gfx_opengl_pica_uniform_trim.h"
 #include "fast/backends/gfx_opengl_pica_state_cache.h"
+#include "fast/backends/pica_widescreen_placement.h"
 #include "fast/sm3dl/gl_widescreen_menu_policy.h"
 #include "fast/sm3dl/gl_widescreen_policy.h"
 #include "fast/sm3dl/pica_geometry_registry.h"
@@ -2864,103 +2865,19 @@ void LogPicaGlWidescreenPlacement(const std::string& path,
 // coverage proof runs only for the few draws that need it.
 Sm3dl::GlWidescreenDrawPlacement ResolvePicaGlWidescreenPlacement(
     const GfxNativePicaDrawView& draw, float widescreenFactor) {
-    if (draw.WidescreenPlacement != 0U) {
-        return Sm3dl::ExplicitGlWidescreenPlacement(
-            draw.WidescreenPlacement, draw.WidescreenCanvasShift);
+    const auto& logPath = Sm3dl::GlWidescreenMenusLogPath();
+    const auto wideResult = ResolvePicaWidescreenPlacement(
+        draw, widescreenFactor,
+        {.MenusEnabled = Sm3dl::GlWidescreenMenusEnabled(),
+         .AllowSplitCorners = draw.WidescreenPlacement == 0U &&
+                              Sm3dl::GlWidescreenMenuCornersEnabled(),
+         .CollectRelocatedBounds = !logPath.empty()});
+    if (!logPath.empty() && draw.WidescreenPlacement == 0U) {
+        LogPicaGlWidescreenPlacement(logPath, draw, wideResult.Evidence,
+                                     wideResult.Placement,
+                                     wideResult.UniformsAvailable);
     }
-    const bool menus = Sm3dl::GlWidescreenMenusEnabled();
-    Sm3dl::GlWidescreenDrawEvidence evidence;
-    evidence.UiDomain =
-        draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Ui;
-    evidence.Atmosphere = draw.Composition.Layer ==
-                          Renderer3ds::PicaCompositionLayer::Atmosphere;
-    evidence.ViewportSpansPresentedWidth =
-        draw.ViewportY <= 0.5F &&
-        draw.ViewportY + draw.ViewportHeight >=
-            static_cast<float>(draw.FramebufferHeight) - 0.5F;
-    evidence.ViewportCoversTarget =
-        draw.ViewportX <= 0.0F && draw.ViewportY <= 0.0F &&
-        draw.ViewportX + draw.ViewportWidth >=
-            static_cast<float>(draw.FramebufferWidth) &&
-        draw.ViewportY + draw.ViewportHeight >=
-            static_cast<float>(draw.FramebufferHeight);
-    const bool uniformsAvailable =
-        draw.VertexUniformBytes.size() >=
-        Sm3dl::kPicaPackedVertexFloatOffset + 4U * Sm3dl::kPicaPackedVec4Bytes;
-    if (menus && uniformsAvailable) {
-        std::array<float, 16> rows{};
-        std::memcpy(rows.data(),
-                    draw.VertexUniformBytes.data() +
-                        Sm3dl::kPicaPackedVertexFloatOffset,
-                    sizeof(rows));
-        const auto projection = Sm3dl::DecodeGlProjection(rows);
-        evidence.Projection = projection.Shape;
-        evidence.PixelAnisotropy = Sm3dl::GlNativePixelAnisotropy(
-            projection, draw.ViewportWidth, draw.ViewportHeight,
-            draw.FramebufferWidth);
-    }
-    if (menus && !evidence.UiDomain) {
-        evidence.SamplesRenderedCopy = std::any_of(
-            draw.Textures.begin(), draw.Textures.end(),
-            [](const auto& texture) { return !texture.CopyReferences.empty(); });
-    }
-    if (menus) {
-        evidence.Untextured = draw.Textures.empty();
-        evidence.GuestScissor = draw.ScissorMode != 0U;
-    }
-    const bool relocatedFill =
-        menus && Sm3dl::GlWidescreenRelocatedFillCandidate(evidence);
-    const bool needsCoverage =
-        uniformsAvailable &&
-        ((evidence.UiDomain && evidence.ViewportCoversTarget) ||
-         (menus && Sm3dl::GlWidescreenOrthographicPanelCandidate(evidence)) ||
-         relocatedFill);
-    // Diagnostic only: projected bounds of the relocated lower menu's draws.
-    const bool relocatedBounds = menus && uniformsAvailable &&
-                                 !Sm3dl::GlWidescreenMenusLogPath().empty() &&
-                                 widescreenFactor > 1.0F &&
-                                 !evidence.ViewportSpansPresentedWidth &&
-                                 !evidence.SamplesRenderedCopy;
-    uint32_t booleanUniforms = 0U;
-    if (needsCoverage || relocatedBounds) {
-        std::memcpy(&booleanUniforms,
-                    draw.VertexUniformBytes.data() +
-                        Sm3dl::kPicaPackedVertexBooleanMaskOffset,
-                    sizeof(booleanUniforms));
-    }
-    if (relocatedBounds) {
-        constexpr uint32_t kMaximumElementVertices = 4096U;
-        const auto element = Renderer3ds::PicaDrawGeometryNdcBounds(
-            draw, booleanUniforms,
-            draw.VertexUniformBytes.subspan(Sm3dl::kPicaPackedVertexFloatOffset),
-            kMaximumElementVertices);
-        if (element.has_value()) {
-            evidence.BoundsKnown = true;
-            evidence.NdcMin = element->Minimum;
-            evidence.NdcMax = element->Maximum;
-        }
-    }
-    if (needsCoverage) {
-        const auto bounds = Renderer3ds::PicaDrawGeometryNdcBounds(
-            draw, booleanUniforms,
-            draw.VertexUniformBytes.subspan(Sm3dl::kPicaPackedVertexFloatOffset));
-        // A fill of the relocated menu covers its native viewport, whose edge
-        // a widened frustum puts at 1/factor on the presented horizontal.
-        const float horizontal = relocatedFill
-            ? Sm3dl::GlWidescreenNativeHorizontalExtent(evidence, widescreenFactor)
-            : 1.0F;
-        evidence.GeometryCoversViewport =
-            bounds.has_value() && bounds->Reaches({1.0F, horizontal});
-    }
-    auto placement = Sm3dl::ResolveGlWidescreenDrawPlacement(
-        evidence, widescreenFactor, menus);
-    placement.SplitCorners =
-        placement.SplitCorners && Sm3dl::GlWidescreenMenuCornersEnabled();
-    if (const auto& logPath = Sm3dl::GlWidescreenMenusLogPath(); !logPath.empty()) {
-        LogPicaGlWidescreenPlacement(logPath, draw, evidence, placement,
-                                     uniformsAvailable);
-    }
-    return placement;
+    return wideResult.Placement;
 }
 
 // Pieces of the relocated lower screen: GL_NEAREST for magnification at an

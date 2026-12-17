@@ -222,12 +222,84 @@ void TestDirectoryLoadingAndHostIntegration() {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void TestCharInfoStableIdAndDeduplication() {
+    const auto bytesOf = [](const StarboardCtr::SwitchCharInfoRaw& raw) {
+        std::array<uint8_t, StarboardCtr::kSwitchCharInfoSize> out{};
+        std::memcpy(out.data(), &raw, sizeof(out));
+        return out;
+    };
+
+    // Non-zero CreateId: StableId derives solely from CreateId so Switch database
+    // Miis and exported .charinfo files deduplicate cleanly even if other fields differ.
+    const auto rawA = MakeSampleSwitchMii("Hero", 0x22U);
+    auto rawB = MakeSampleSwitchMii("Other", 0x22U);
+    rawB.Height = 90U;
+    rawB.Padding = 0x7FU;
+    const auto rawC = MakeSampleSwitchMii("Hero", 0x44U);
+
+    const auto loadedA = StarboardCtr::LoadMiisFromBytes(bytesOf(rawA), "file");
+    const auto loadedB = StarboardCtr::LoadMiisFromBytes(bytesOf(rawB), "file");
+    const auto loadedC = StarboardCtr::LoadMiisFromBytes(bytesOf(rawC), "file");
+    Require(loadedA.size() == 1U && loadedB.size() == 1U && loadedC.size() == 1U,
+            "each .charinfo payload decodes to 1 entry");
+    if (loadedA.size() == 1U && loadedB.size() == 1U && loadedC.size() == 1U) {
+        Require(loadedA[0].StableId == loadedB[0].StableId,
+                "non-zero CreateId determines StableId regardless of other .charinfo bytes");
+        Require(loadedA[0].StableId != loadedC[0].StableId,
+                "distinct non-zero CreateIds produce distinct StableIds");
+    }
+
+    const auto tmpDir = std::filesystem::temp_directory_path() / "starboard_mii_dedup_test_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    {
+        std::ofstream out(tmpDir / "01_hero.charinfo", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&rawA), sizeof(rawA));
+    }
+    {
+        std::ofstream out(tmpDir / "02_hero_copy.charinfo", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&rawB), sizeof(rawB));
+    }
+    const auto deduped = StarboardCtr::LoadMiisFromDirectory(tmpDir);
+    Require(deduped.size() == 1U, "duplicate non-zero CreateId .charinfo files deduplicate");
+
+    // All-zero CreateId: fall back to hashing all 88 bytes so distinct Miis do not collide.
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    auto zeroA = MakeSampleSwitchMii("ZeroOne", 0U);
+    zeroA.CreateId.fill(0U);
+    auto zeroB = MakeSampleSwitchMii("ZeroTwo", 0U);
+    zeroB.CreateId.fill(0U);
+
+    const auto loadedZeroA = StarboardCtr::LoadMiisFromBytes(bytesOf(zeroA), "file");
+    const auto loadedZeroB = StarboardCtr::LoadMiisFromBytes(bytesOf(zeroB), "file");
+    Require(loadedZeroA.size() == 1U && loadedZeroB.size() == 1U,
+            "all-zero CreateId .charinfo payloads decode");
+    if (loadedZeroA.size() == 1U && loadedZeroB.size() == 1U) {
+        Require(loadedZeroA[0].StableId != loadedZeroB[0].StableId,
+                "all-zero CreateId falls back to 88-byte hash");
+    }
+    {
+        std::ofstream out(tmpDir / "01_zero_a.charinfo", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&zeroA), sizeof(zeroA));
+    }
+    {
+        std::ofstream out(tmpDir / "02_zero_b.charinfo", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&zeroB), sizeof(zeroB));
+    }
+    const auto zeroDir = StarboardCtr::LoadMiisFromDirectory(tmpDir);
+    Require(zeroDir.size() == 2U, "all-zero CreateId Miis with different bytes remain distinct");
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main() {
     TestSwitchCharInfoConversion();
     TestCflDatabaseSyncAndRoundTrip();
     TestDirectoryLoadingAndHostIntegration();
+    TestCharInfoStableIdAndDeduplication();
     if (gFailures == 0) {
         std::printf("starboard_mii_bridge_tests: all passed\n");
     }

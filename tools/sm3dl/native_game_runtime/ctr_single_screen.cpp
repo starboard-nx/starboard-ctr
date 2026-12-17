@@ -1323,33 +1323,27 @@ bool CtrSingleScreenComposer::EnsureScratchDecoded(const DrawView& draw) {
     return mScratchDecodedValid;
 }
 
-bool CtrSingleScreenComposer::SubmitDrawPacket(const Sm3dlPicaDrawPacket& packet, std::string* error) {
+template <typename SubmitFn>
+bool CtrSingleScreenComposer::SubmitDrawView(const DrawView& view, SubmitFn&& submit, std::string* error) {
     mScratchDecodedValid = false;
     mMeasureGatheredValid = false;
     mLastMeasureHitSlot = MemoBucketIndex<kMeasureMemoEntries>::kEmpty;
     mLastMeasureHitState = nullptr;
-    packet.Registers.CopyTo(mScratchRegisters);
-    packet.VertexShader.FloatUniforms.CopyTo(mScratchFloatUniforms);
-    const DrawView view{mScratchRegisters, packet.VertexShader, mScratchFloatUniforms, packet.DefaultAttributes,
-                        packet.Indexed, &packet.Registers};
-    const DrawPass pass = ClassifyPass(mScratchRegisters);
+    const DrawPass pass = ClassifyPass(view.Registers);
 #if !defined(__SWITCH__)
-    if (pass == DrawPass::Upper) DebugStereoRows(packet.VertexShader, RightEyePassActive());
+    if (pass == DrawPass::Upper) DebugStereoRows(view.VertexShader, RightEyePassActive());
 #endif
-    CaptureStereoCamera(packet.VertexShader, mScratchRegisters);
-    switch (ReceiveDraw(mScratchRegisters, pass)) {
+    CaptureStereoCamera(view.VertexShader, view.Registers);
+    switch (ReceiveDraw(view.Registers, pass)) {
     case DrawAction::Drop:
         ++mStats.DroppedRightEyeDraws;
         return true;
     case DrawAction::Compose:
-        return HandleLowerDraw(
-            view, mComposingLowerPass, [&](std::string* submitError) { return mQueue.SubmitDrawPacket(packet, submitError); },
-            error);
+        return HandleLowerDraw(view, mComposingLowerPass, submit, error);
     case DrawAction::ComposeUpperSized:
-        return HandleUpperSizedLowerDraw(
-            view, [&](std::string* submitError) { return mQueue.SubmitDrawPacket(packet, submitError); }, error);
+        return HandleUpperSizedLowerDraw(view, submit, error);
     default:
-        if (pass == DrawPass::Upper && PlacesUpperDraws(mScratchRegisters)) {
+        if (pass == DrawPass::Upper && PlacesUpperDraws(view.Registers)) {
             PlaceUpperDraw(view);
             if (mDropUpperDraw) {
                 ++mStats.HiddenUpperDraws;
@@ -1359,18 +1353,23 @@ bool CtrSingleScreenComposer::SubmitDrawPacket(const Sm3dlPicaDrawPacket& packet
                 NoteFlatRows(view, mScratchDecodedState);
             }
         }
-        if (SamplesWithheldRawCopy(mScratchRegisters) && !FlushWithheldRawCopies(error)) return false;
+        if (SamplesWithheldRawCopy(view.Registers) && !FlushWithheldRawCopies(error)) return false;
         if (mScratchDecodedValid) mQueue.SetNextDrawDecodedState(&mScratchDecodedState);
-        return mQueue.SubmitDrawPacket(packet, error);
+        return submit(error);
     }
+}
+
+bool CtrSingleScreenComposer::SubmitDrawPacket(const Sm3dlPicaDrawPacket& packet, std::string* error) {
+    packet.Registers.CopyTo(mScratchRegisters);
+    packet.VertexShader.FloatUniforms.CopyTo(mScratchFloatUniforms);
+    const DrawView view{mScratchRegisters, packet.VertexShader, mScratchFloatUniforms, packet.DefaultAttributes,
+                        packet.Indexed, &packet.Registers};
+    return SubmitDrawView(
+        view, [&](std::string* submitError) { return mQueue.SubmitDrawPacket(packet, submitError); }, error);
 }
 
 bool CtrSingleScreenComposer::SubmitDrawPacketSource(const Sm3dlPicaDrawPacketSource& source,
                                                      std::string* error) {
-    mScratchDecodedValid = false;
-    mMeasureGatheredValid = false;
-    mLastMeasureHitSlot = MemoBucketIndex<kMeasureMemoEntries>::kEmpty;
-    mLastMeasureHitState = nullptr;
     const std::array<uint32_t, 0x300>* registersPtr = source.Registers;
     if (registersPtr == nullptr) {
         source.PagedRegisters->CopyTo(mScratchRegisters);
@@ -1381,40 +1380,10 @@ bool CtrSingleScreenComposer::SubmitDrawPacketSource(const Sm3dlPicaDrawPacketSo
         source.VertexShader->FloatUniforms.CopyTo(mScratchFloatUniforms);
         floatsPtr = &mScratchFloatUniforms;
     }
-    const auto& registers = *registersPtr;
-    const DrawView view{registers, *source.VertexShader, *floatsPtr, *source.DefaultAttributes, source.Indexed,
+    const DrawView view{*registersPtr, *source.VertexShader, *floatsPtr, *source.DefaultAttributes, source.Indexed,
                         source.PagedRegisters};
-    const DrawPass pass = ClassifyPass(registers);
-#if !defined(__SWITCH__)
-    if (pass == DrawPass::Upper) DebugStereoRows(*source.VertexShader, RightEyePassActive());
-#endif
-    CaptureStereoCamera(*source.VertexShader, registers);
-    switch (ReceiveDraw(registers, pass)) {
-    case DrawAction::Drop:
-        ++mStats.DroppedRightEyeDraws;
-        return true;
-    case DrawAction::Compose:
-        return HandleLowerDraw(
-            view, mComposingLowerPass,
-            [&](std::string* submitError) { return mQueue.SubmitDrawPacketSource(source, submitError); }, error);
-    case DrawAction::ComposeUpperSized:
-        return HandleUpperSizedLowerDraw(
-            view, [&](std::string* submitError) { return mQueue.SubmitDrawPacketSource(source, submitError); }, error);
-    default:
-        if (pass == DrawPass::Upper && PlacesUpperDraws(registers)) {
-            PlaceUpperDraw(view);
-            if (mDropUpperDraw) {
-                ++mStats.HiddenUpperDraws;
-                return true;
-            }
-            if (mUpperFlatCandidate && FlatRowsActive() && EnsureScratchDecoded(view)) {
-                NoteFlatRows(view, mScratchDecodedState);
-            }
-        }
-        if (SamplesWithheldRawCopy(registers) && !FlushWithheldRawCopies(error)) return false;
-        if (mScratchDecodedValid) mQueue.SetNextDrawDecodedState(&mScratchDecodedState);
-        return mQueue.SubmitDrawPacketSource(source, error);
-    }
+    return SubmitDrawView(
+        view, [&](std::string* submitError) { return mQueue.SubmitDrawPacketSource(source, submitError); }, error);
 }
 
 // config/far_sampling (desktop SM3DL_FAR_SAMPLING): on unless it starts

@@ -255,6 +255,22 @@ void AppendUniqueEntries(std::vector<StarboardMiiEntry>& dst,
     }
 }
 
+bool HasNonZeroCreateId(const SwitchCharInfoRaw& raw) noexcept {
+    for (const uint8_t byte : raw.CreateId) {
+        if (byte != 0U) return true;
+    }
+    return false;
+}
+
+std::string SwitchCharInfoStableId(const SwitchCharInfoRaw& raw) {
+    if (HasNonZeroCreateId(raw)) {
+        return HexId64(Fnv1a64(raw.CreateId.data(), raw.CreateId.size()));
+    }
+    std::array<uint8_t, kSwitchCharInfoSize> rawBytes{};
+    std::memcpy(rawBytes.data(), &raw, sizeof(rawBytes));
+    return HexId64(Fnv1a64(rawBytes.data(), rawBytes.size()));
+}
+
 #if defined(__SWITCH__)
 std::vector<StarboardMiiEntry> ReadSwitchDatabaseMiis(MiiSourceFlag flag,
                                                       std::string_view sourceTag) {
@@ -285,7 +301,7 @@ std::vector<StarboardMiiEntry> ReadSwitchDatabaseMiis(MiiSourceFlag flag,
                         (entry.DisplayName == "no name" || entry.DisplayName == "No Name")) {
                         entry.DisplayName = "Default " + std::to_string(i + 1U);
                     }
-                    entry.StableId = HexId64(Fnv1a64(raw.CreateId.data(), raw.CreateId.size()));
+                    entry.StableId = SwitchCharInfoStableId(raw);
                     out.push_back(std::move(entry));
                 }
             }
@@ -503,7 +519,7 @@ std::vector<StarboardMiiEntry> LoadMiisFromBytes(
         entry.Cfsd = ConvertSwitchCharInfoToCtrMii(raw, 0U);
         entry.DisplayName = SanitiseDisplayName(
             ExtractCtrMiiNameUtf8(entry.Cfsd), fallbackName);
-        entry.StableId = HexId64(Fnv1a64(bytes.data(), bytes.size()));
+        entry.StableId = SwitchCharInfoStableId(raw);
         out.push_back(std::move(entry));
         return out;
     }

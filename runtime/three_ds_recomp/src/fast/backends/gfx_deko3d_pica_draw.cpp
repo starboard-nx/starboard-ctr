@@ -19,6 +19,7 @@
 #include "fast/sm3dl/pica_uniform_layout.h"
 #include "fast/renderer3ds/pica_draw_coverage.h"
 #include "fast/backends/gfx_deko3d_shader_pack.h"
+#include "fast/backends/pica_widescreen_placement.h"
 #include "gfx_deko3d_api.h"
 #include "gfx_deko3d_scanout_dksh.h"
 #include "gfx_opengl_pica_scale.h"
@@ -137,84 +138,6 @@ DkScissor ToDkScissor(const PicaRect& rect, uint32_t width, uint32_t height) {
     std::memcpy(&b0, b, 8U);
     std::memcpy(&b1, b + 2, 8U);
     return ((a0 ^ b0) | (a1 ^ b1)) == 0U;
-}
-
-struct CachedProjectionDecode {
-    bool* Valid = nullptr;
-    std::array<uint8_t, 64>* Bytes = nullptr;
-    Sm3dl::GlProjectionScales* Scales = nullptr;
-};
-
-// ResolvePicaGlWidescreenPlacement of the GL backend without its diagnostic
-// log (config/widescreen_menus_log) and without the corner passes.
-Sm3dl::GlWidescreenDrawPlacement ResolveWidescreenPlacement(const GfxNativePicaDrawView& draw,
-                                                            float widescreenFactor, bool menus,
-                                                            bool anyCopyReference,
-                                                            const CachedProjectionDecode& projCache,
-                                                            bool* needsCoverageOut = nullptr) {
-    if (draw.WidescreenPlacement != 0U) {
-        if (needsCoverageOut != nullptr) {
-            *needsCoverageOut = false;
-        }
-        return Sm3dl::ExplicitGlWidescreenPlacement(draw.WidescreenPlacement, draw.WidescreenCanvasShift);
-    }
-    Sm3dl::GlWidescreenDrawEvidence evidence;
-    evidence.UiDomain = draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Ui;
-    evidence.Atmosphere = draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Atmosphere;
-    evidence.ViewportSpansPresentedWidth =
-        draw.ViewportY <= 0.5F &&
-        draw.ViewportY + draw.ViewportHeight >= static_cast<float>(draw.FramebufferHeight) - 0.5F;
-    evidence.ViewportCoversTarget = draw.ViewportX <= 0.0F && draw.ViewportY <= 0.0F &&
-                                    draw.ViewportX + draw.ViewportWidth >= static_cast<float>(draw.FramebufferWidth) &&
-                                    draw.ViewportY + draw.ViewportHeight >= static_cast<float>(draw.FramebufferHeight);
-    const bool uniformsAvailable =
-        draw.VertexUniformBytes.size() >= Sm3dl::kPicaPackedVertexFloatOffset + 4U * Sm3dl::kPicaPackedVec4Bytes;
-    if (menus && uniformsAvailable) {
-        const uint8_t* rawProj = draw.VertexUniformBytes.data() + Sm3dl::kPicaPackedVertexFloatOffset;
-        Sm3dl::GlProjectionScales projection;
-        if (*projCache.Valid && std::memcmp(projCache.Bytes->data(), rawProj, 64U) == 0) {
-            projection = *projCache.Scales;
-        } else {
-            std::array<float, 16> rows{};
-            std::memcpy(rows.data(), rawProj, sizeof(rows));
-            projection = Sm3dl::DecodeGlProjection(rows);
-            std::memcpy(projCache.Bytes->data(), rawProj, 64U);
-            *projCache.Scales = projection;
-            *projCache.Valid = true;
-        }
-        evidence.Projection = projection.Shape;
-        evidence.PixelAnisotropy = Sm3dl::GlNativePixelAnisotropy(projection, draw.ViewportWidth,
-                                                                  draw.ViewportHeight, draw.FramebufferWidth);
-    }
-    if (menus && !evidence.UiDomain) {
-        evidence.SamplesRenderedCopy = anyCopyReference;
-    }
-    if (menus) {
-        evidence.Untextured = draw.Textures.empty();
-        evidence.GuestScissor = draw.ScissorMode != 0U;
-    }
-    const bool relocatedFill = menus && Sm3dl::GlWidescreenRelocatedFillCandidate(evidence);
-    const bool needsCoverage = uniformsAvailable && ((evidence.UiDomain && evidence.ViewportCoversTarget) ||
-                                                     (menus && Sm3dl::GlWidescreenOrthographicPanelCandidate(evidence)) ||
-                                                     relocatedFill);
-    if (needsCoverageOut != nullptr) {
-        *needsCoverageOut = needsCoverage;
-    }
-    if (needsCoverage) {
-        uint32_t booleanUniforms = 0U;
-        std::memcpy(&booleanUniforms, draw.VertexUniformBytes.data() + Sm3dl::kPicaPackedVertexBooleanMaskOffset,
-                    sizeof(booleanUniforms));
-        const auto bounds = Renderer3ds::PicaDrawGeometryNdcBounds(
-            draw, booleanUniforms, draw.VertexUniformBytes.subspan(Sm3dl::kPicaPackedVertexFloatOffset));
-        const float horizontal =
-            relocatedFill ? Sm3dl::GlWidescreenNativeHorizontalExtent(evidence, widescreenFactor) : 1.0F;
-        evidence.GeometryCoversViewport = bounds.has_value() && bounds->Reaches({1.0F, horizontal});
-    }
-    auto placement = Sm3dl::ResolveGlWidescreenDrawPlacement(evidence, widescreenFactor, menus);
-    // The corner passes need the game side's pointer remap, which is only
-    // active with the GL backend (WidescreenMenuCornersActive).
-    placement.SplitCorners = false;
-    return placement;
 }
 } // namespace
 
@@ -921,10 +844,15 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             viewport = mWideViewportCache.Viewport;
             scissor = mWideViewportCache.Scissor;
         } else {
-            bool needsCoverage = false;
-            const auto placement = ResolveWidescreenPlacement(
-                draw, target.Extent.ScaleY / scale, mWidescreenMenus, anyCopyReference,
-                {&mLastProjectionValid, &mLastProjectionBytes, &mLastProjectionScales}, &needsCoverage);
+            const auto wideResult = ResolvePicaWidescreenPlacement(
+                draw, target.Extent.ScaleY / scale,
+                {.MenusEnabled = mWidescreenMenus,
+                 .AllowSplitCorners = false,
+                 .CollectRelocatedBounds = false,
+                 .AnyCopyReference = anyCopyReference,
+                 .ProjectionCache = {&mLastProjectionValid, &mLastProjectionBytes, &mLastProjectionScales}});
+            const bool needsCoverage = wideResult.NeedsCoverage;
+            const auto& placement = wideResult.Placement;
             Sm3dl::GlWidescreenPresentedAxisInput axisInput;
             axisInput.ViewportY = draw.ViewportY;
             axisInput.ViewportHeight = draw.ViewportHeight;

@@ -431,6 +431,12 @@ class PicaResources {
         uint64_t Frame = 0;
     };
 
+    struct RetiredImage {
+        ImageSlabBlock Allocation;
+        uint32_t ImageSlot = 0;
+        uint64_t Frame = 0;
+    };
+
     void InvalidateGeometryL1() noexcept {
         mGeometryL1.fill({});
     }
@@ -466,6 +472,8 @@ class PicaResources {
     bool CreateImage(Texture& texture, DkImageFormat format, uint32_t width, uint32_t height, uint32_t levels);
     void UploadLevel(const Texture& texture, uint32_t level, uint32_t width, uint32_t height, DkGpuAddr source);
     void Destroy(Texture& texture) noexcept;
+    void RetireImage(Texture& texture, uint64_t retiredFrame);
+    void CollectRetiredImages(uint64_t frame);
     bool TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
     bool PrepareCachedGeometry(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
     void RetireGeometryEntry(GeometryGpuEntry& entry);
@@ -526,6 +534,7 @@ class PicaResources {
     std::array<GeometryL1Set, kGeometryL1Sets> mGeometryL1{};
     uint64_t mNextGeometryRevision = 1U;
     std::vector<RetiredGeometry> mRetiredGeometry;
+    std::vector<RetiredImage> mRetiredImages;
     uint64_t mDedicatedGeometryBytes = 0;
     std::vector<Sm3dl::PicaNriSourceVertexStream> mScratchStreams;
     std::vector<Sm3dl::PicaNriSourceVertexAttribute> mScratchAttributes;

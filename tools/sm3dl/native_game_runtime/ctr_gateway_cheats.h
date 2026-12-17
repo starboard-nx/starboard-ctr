@@ -292,7 +292,17 @@ class CtrGatewayCheats {
         bool inLoop = false;
         int ifDepth = 0;
         int skipDepth = 0; // > 0 when inside a false conditional branch
+        bool skipUntilD2 = false;
         uint32_t steps = 0U;
+        const auto resetBlockState = [&]() noexcept {
+            skipUntilD2 = false;
+            skipDepth = 0;
+            ifDepth = 0;
+            inLoop = false;
+            loopCount = 0U;
+            offset = 0U;
+            dataReg = 0U;
+        };
 
         const auto safeRead32 = [&](uint32_t addr, uint32_t& out) noexcept -> bool {
             if (!memory.IsMapped(addr, 4U)) return false;
@@ -348,6 +358,17 @@ class CtrGatewayCheats {
             const uint32_t sub = (w0 >> 24U) & 0xFFU;
             const uint32_t arg = w0 & 0x0FFFFFFFU;
 
+            // Handle skipping after an aborted 0xB pointer load until a D2 block reset.
+            if (skipUntilD2) {
+                if (sub == 0xD2U) {
+                    resetBlockState();
+                } else if (op == 0xEU) {
+                    // Skip the inline byte payload lines of an E-type block write.
+                    i += std::min(EBlockPayloadLines(w1), lines.size() - 1U - i);
+                }
+                continue;
+            }
+
             // Handle skipping when inside a false conditional block.
             if (skipDepth > 0) {
                 if (op >= 0x3U && op <= 0xAU) {
@@ -357,16 +378,10 @@ class CtrGatewayCheats {
                 } else if (sub == 0xD0U) {
                     --skipDepth;
                 } else if (sub == 0xD2U) {
-                    skipDepth = 0;
-                    ifDepth = 0;
-                    inLoop = false;
-                    loopCount = 0U;
-                    offset = 0U;
-                    dataReg = 0U;
+                    resetBlockState();
                 } else if (op == 0xEU) {
                     // Skip the inline byte payload lines of an E-type block write.
-                    const size_t payloadLines = (static_cast<size_t>(w1) + 7U) / 8U;
-                    i += std::min(payloadLines, lines.size() - 1U - i);
+                    i += std::min(EBlockPayloadLines(w1), lines.size() - 1U - i);
                 }
                 continue;
             }
@@ -429,7 +444,7 @@ class CtrGatewayCheats {
                 if (!safeRead32(arg + offset, ptr) || ptr == 0U) {
                     // Null/unmapped pointer: abort remaining lines in this D2 block safely.
                     offset = 0U;
-                    skipDepth = 1;
+                    skipUntilD2 = true;
                 } else {
                     offset = ptr;
                 }
@@ -454,12 +469,7 @@ class CtrGatewayCheats {
                     }
                     break;
                 case 0xD2U: // Terminator / reset registers
-                    ifDepth = 0;
-                    skipDepth = 0;
-                    inLoop = false;
-                    loopCount = 0U;
-                    offset = 0U;
-                    dataReg = 0U;
+                    resetBlockState();
                     break;
                 case 0xD3U: // Set offset
                     offset = w1;
@@ -591,6 +601,10 @@ class CtrGatewayCheats {
         return true;
     }
 
+    static size_t EBlockPayloadLines(uint32_t byteCount) noexcept {
+        return static_cast<size_t>((static_cast<uint64_t>(byteCount) + 7ULL) / 8ULL);
+    }
+
     // Detects cheats that statically target the .text segment (without pointer indirection).
     static bool DetectStaticCodePatch(const std::vector<CtrGatewayCheatLine>& lines,
                                       uint32_t codeStart, uint32_t codeEnd) noexcept {
@@ -615,12 +629,18 @@ class CtrGatewayCheats {
                 if (offsetKnown) offset += w1;
             } else if (op <= 0x2U || op == 0xEU) {
                 if (offsetKnown) {
-                    const uint32_t addr = arg + offset;
-                    if (addr >= codeStart && addr < codeEnd) return true;
+                    const uint64_t size = (op == 0x0U) ? 4ULL
+                                        : (op == 0x1U) ? 2ULL
+                                        : (op == 0x2U) ? 1ULL
+                                                       : static_cast<uint64_t>(w1);
+                    if (size > 0ULL) {
+                        const uint64_t a0 = static_cast<uint32_t>(arg + offset);
+                        const uint64_t a1 = a0 + size;
+                        if (a0 < codeEnd && a1 > codeStart) return true;
+                    }
                 }
                 if (op == 0xEU) {
-                    const size_t payloadLines = (static_cast<size_t>(w1) + 7U) / 8U;
-                    i += std::min(payloadLines, lines.size() - 1U - i);
+                    i += std::min(EBlockPayloadLines(w1), lines.size() - 1U - i);
                 }
             }
         }
