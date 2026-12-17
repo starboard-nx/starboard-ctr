@@ -26,6 +26,12 @@ struct Sm3dlPicaAlphaTest {
 };
 Sm3dlPicaAlphaTest DecodeSm3dlPicaAlphaTest(uint32_t alphaTestRegister);
 
+// Live distance-fog toggle (default enabled). Disabling substitutes an
+// identity fog LUT and clears the parametric fog mode bit so precompiled
+// shader packs remain 100% cache-hit with zero recompilation.
+void SetPicaDistanceFogEnabled(bool enabled) noexcept;
+[[nodiscard]] bool PicaDistanceFogDisabled() noexcept;
+
 bool SubmitSm3dlPicaVulkanDrawPlan(
     Sm3dl::Renderer::PicaRenderBackend& renderingApi,
     const Sm3dlPicaVulkanDrawPlan& plan,

@@ -120,14 +120,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
   public:
     // A lower-pass draw of the last composed frame that was moved onto the
     // upper screen.
-    struct PlacedElement {
-        CtrLowerScreenRect Bounds;          // lower-screen pixels
-        CtrSingleScreenViewport Viewport;   // the viewport it was drawn with
-        std::string_view Rule;              // region rule name, empty for the scene default
-        // Widescreen: how far right of its place on the centred 400-pixel
-        // picture the element is presented, in upper-screen pixels.
-        float PresentedShift = 0.0F;
-    };
+    using PlacedElement = CtrSingleScreenPlacedElement;
 
     CtrSingleScreenComposer(Sm3dlNativePicaSubmissionQueue& queue,
                             const Sm3dlPicaPhysicalMemoryView& memory);
@@ -168,6 +161,16 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] float HudScale() const noexcept {
         return mHudScale.load(std::memory_order_relaxed);
     }
+    void SetHideHud(bool hidden) noexcept {
+        mHideHud.store(hidden, std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool HideHud() const noexcept {
+        return mHideHud.load(std::memory_order_relaxed);
+    }
+    // Resets transient scene, fade, placed-element, pause-scrim,
+    // result-transition, map-tab, and held-fill state for savestate restores
+    // while preserving configuration settings.
+    void Reset();
     // Uses this scene's layout whatever the lower screen shows (layout
     // experiments; the world map has no signature of its own yet).
     void SetForcedScene(std::optional<CtrSingleScreenScene> scene) noexcept { mForcedScene = scene; }
@@ -563,6 +566,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::atomic<float> mCourseCameraPitch{0.0F};
     std::atomic<bool> mCourseTimerHidden{false};
     std::atomic<float> mHudScale{1.0F};
+    std::atomic<bool> mHideHud{false};
     // The uniform rows of the matrix that produces the clip position, per
     // vertex program seen (FindProjectionRows), keyed by a fingerprint of
     // the program.

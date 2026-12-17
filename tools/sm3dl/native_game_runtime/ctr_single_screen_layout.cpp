@@ -1279,9 +1279,11 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    uint16_t textureWidth, uint16_t textureHeight,
                                                    bool coveredByWindow, bool scopeActive,
                                                    bool courseResultTransition,
-                                                   float hudScale) noexcept {
+                                                   float hudScale,
+                                                   bool hideHud) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
+    const bool hideUpperHud = hideHud && !coveredByWindow;
     const float hud = ClampCtrHudScale(hudScale);
     const float row1Y = HudRow1Y(hud);
     const float row2Y = HudRow2Y(hud);
@@ -1311,23 +1313,31 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
     } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
                !scopeActive && kCourseCoinsUpperRegion.Contains(upperBounds, 0.0F) &&
                (!textureKnown || coinEffectTexture)) {
-        placement.Moves = true;
-        placement.Scale = kCourseCoinsScale * hud;
-        placement.AnchorX = kCourseCoinsAnchor.X;
-        placement.AnchorY = kCourseCoinsAnchor.Y;
-        placement.TargetX = kHudMarginX;
-        placement.TargetY = row2Y;
-        placement.WideSide = -1.0F;
+        if (hideUpperHud && scene == CtrSingleScreenScene::Course) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.Scale = kCourseCoinsScale * hud;
+            placement.AnchorX = kCourseCoinsAnchor.X;
+            placement.AnchorY = kCourseCoinsAnchor.Y;
+            placement.TargetX = kHudMarginX;
+            placement.TargetY = row2Y;
+            placement.WideSide = -1.0F;
+        }
     } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
                kCourseTimerUpperRegion.Contains(upperBounds, 0.0F) &&
                (!textureKnown || hudFontTexture)) {
-        placement.Moves = true;
-        placement.Scale = kCourseTimerScale * hud;
-        placement.AnchorX = kCourseTimerAnchor.X;
-        placement.AnchorY = kCourseTimerAnchor.Y;
-        placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
-        placement.TargetY = row1Y;
-        placement.WideSide = 1.0F;
+        if (hideUpperHud && scene == CtrSingleScreenScene::Course) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.Scale = kCourseTimerScale * hud;
+            placement.AnchorX = kCourseTimerAnchor.X;
+            placement.AnchorY = kCourseTimerAnchor.Y;
+            placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
+            placement.TargetY = row1Y;
+            placement.WideSide = 1.0F;
+        }
     } else if (scene == CtrSingleScreenScene::Unknown && courseResultTransition &&
                (!textureKnown || hudFontTexture) && upperBounds.Top >= -24.0F &&
                upperBounds.Height() <= 48.0F && upperBounds.Width() <= 140.0F) {
@@ -1382,50 +1392,74 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         }
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapWorldLabelUpperRegion.Contains(upperBounds, 0.0F)) {
-        placement.Moves = true;
-        placement.Scale = kMapWorldLabelScale * hud;
-        placement.AnchorX = kMapWorldLabelAnchor.X;
-        placement.AnchorY = kMapWorldLabelAnchor.Y;
-        placement.TargetX = kHudMarginX;
-        placement.TargetY = row1Y;
-        placement.WideSide = -1.0F;
+        if (hideUpperHud && scene == CtrSingleScreenScene::Map) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.Scale = kMapWorldLabelScale * hud;
+            placement.AnchorX = kMapWorldLabelAnchor.X;
+            placement.AnchorY = kMapWorldLabelAnchor.Y;
+            placement.TargetX = kHudMarginX;
+            placement.TargetY = row1Y;
+            placement.WideSide = -1.0F;
+        }
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapCourseMedalsUpperRegion.Contains(upperBounds, 0.0F)) {
-        placement.Moves = true;
-        placement.Scale = kMapCourseMedalsScale * hud;
-        placement.AnchorX = kMapCourseMedalsAnchor.X;
-        placement.AnchorY = kMapCourseMedalsAnchor.Y;
-        placement.TargetX = kCtrUpperScreenWidth * 0.5F;
-        placement.TargetY = row1Y;
+        if (hideUpperHud && scene == CtrSingleScreenScene::Map) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.Scale = kMapCourseMedalsScale * hud;
+            placement.AnchorX = kMapCourseMedalsAnchor.X;
+            placement.AnchorY = kMapCourseMedalsAnchor.Y;
+            placement.TargetX = kCtrUpperScreenWidth * 0.5F;
+            placement.TargetY = row1Y;
+        }
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapLivesUpperRegion.Contains(upperBounds, 0.0F)) {
-        placement.Moves = true;
-        placement.Scale = kMapLivesScale * hud;
-        placement.AnchorX = kMapLivesAnchor.X;
-        placement.AnchorY = kMapLivesAnchor.Y;
-        placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
-        placement.TargetY = row1Y;
-        placement.WideSide = 1.0F;
+        if (hideUpperHud && scene == CtrSingleScreenScene::Map) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.Scale = kMapLivesScale * hud;
+            placement.AnchorX = kMapLivesAnchor.X;
+            placement.AnchorY = kMapLivesAnchor.Y;
+            placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
+            placement.TargetY = row1Y;
+            placement.WideSide = 1.0F;
+        }
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapReserveSlotUpperRegion.Contains(upperBounds, 0.0F)) {
-        placement.Moves = true;
-        placement.Scale = kMapReserveSlotScale * hud;
-        placement.AnchorX = kMapReserveSlotAnchor.X;
-        placement.AnchorY = kMapReserveSlotAnchor.Y;
-        // Anchor is already the disc's bottom-left corner, so keeping (16, 212)
-        // fixed holds it flush-left and strictly above the y=220 white strip.
-        placement.TargetX = kMapReserveSlotTarget.X;
-        placement.TargetY = kMapReserveSlotTarget.Y;
-        placement.WideSide = -1.0F;
+        if (hideUpperHud && scene == CtrSingleScreenScene::Map) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.Scale = kMapReserveSlotScale * hud;
+            placement.AnchorX = kMapReserveSlotAnchor.X;
+            placement.AnchorY = kMapReserveSlotAnchor.Y;
+            // Anchor is already the disc's bottom-left corner, so keeping (16, 212)
+            // fixed holds it flush-left and strictly above the y=220 white strip.
+            placement.TargetX = kMapReserveSlotTarget.X;
+            placement.TargetY = kMapReserveSlotTarget.Y;
+            placement.WideSide = -1.0F;
+        }
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapMedalTotalUpperRegion.Contains(upperBounds, 0.0F)) {
-        placement.Moves = true;
-        placement.Scale = kMapMedalTotalScale * hud;
-        placement.AnchorX = kMapMedalTotalAnchor.X;
-        placement.AnchorY = kMapMedalTotalAnchor.Y;
-        placement.TargetX = kMapMedalTotalTarget.X;
-        placement.TargetY = MapMedalTotalY(hud);
-        placement.WideSide = 1.0F;
+        if (hideUpperHud && scene == CtrSingleScreenScene::Map) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.Scale = kMapMedalTotalScale * hud;
+            placement.AnchorX = kMapMedalTotalAnchor.X;
+            placement.AnchorY = kMapMedalTotalAnchor.Y;
+            placement.TargetX = kMapMedalTotalTarget.X;
+            placement.TargetY = MapMedalTotalY(hud);
+            placement.WideSide = 1.0F;
+        }
+    } else if (hideUpperHud && scene == CtrSingleScreenScene::Map &&
+               upperBounds.Top >= 216.0F && upperBounds.Bottom <= 248.0F &&
+               upperBounds.Height() <= 32.0F) {
+        placement.Hidden = true;
     } else if ((scene == CtrSingleScreenScene::FileSelect || scene == CtrSingleScreenScene::FileInfo) &&
                (kFileLogoUpperRegion.Contains(upperBounds, 0.0F) ||
                 (upperBounds.Width() >= kFileLogoShadowMinimumWidth &&

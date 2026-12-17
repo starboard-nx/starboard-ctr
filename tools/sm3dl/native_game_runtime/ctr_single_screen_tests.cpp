@@ -4885,6 +4885,323 @@ void TestHudScaleComposer() {
     }
 }
 
+void TestComposerReset() {
+    gSection = "composer Reset() for savestate restore";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    // Configure persistent settings that Reset() must preserve.
+    composer.SetWidescreenFactor(16.0F / 15.0F);
+    composer.SetHudScale(1.15F);
+    composer.SetHideHud(true);
+    composer.SetCourseCameraZoom(0.85F);
+    composer.SetCourseCameraPitch(0.12F);
+
+    // Build transient Map state: selected world tab, unlocked tab mask, character button,
+    // preview tab, placed elements, and a held color fill mid-frame.
+    auto makeLowerRect = [](Rect r, uint32_t tev0 = 0U, uint32_t tev1 = 0U) {
+        Sm3dlPicaDrawPacket p = MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F});
+        p.VertexShader.FloatUniforms[kSpriteUniformBase + MapStop] = {r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top};
+        p.Registers[0x0DBU] = tev0;
+        p.Registers[0x0F3U] = tev1;
+        return p;
+    };
+    std::vector<Sm3dlPicaDrawPacket> mapLower{
+        MakeDraw(Backdrop, Pass::Lower),
+        MakeDraw(MapPanel, Pass::Lower),
+        makeLowerRect({80.0F, 0.0F, 120.0F, 40.0F}),       // selected world tab 2
+        makeLowerRect({266.0F, 169.0F, 318.0F, 215.0F}),   // character switch button
+        MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+    };
+    for (int t = 0; t < 8; ++t) {
+        const float left = static_cast<float>(t) * 40.0F + 6.0F;
+        mapLower.push_back(makeLowerRect({left, 16.0F, left + 26.0F, 36.0F},
+                                         t <= 2 ? 0xFF140A00U : 0xFFC8C8C8U, 0x00FFFFFFU));
+    }
+
+    composer.SetHideHud(false);
+    FeedCustomLowerFrame(stream, mapLower, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedCustomLowerFrame(stream, mapLower, 1U);
+    (void)fixture.Queue->TakePendingBatch();
+    composer.SetMapTabPreview(4);
+    composer.SetHideHud(true);
+    Require(composer.Scene() == CtrSingleScreenScene::Map && composer.SelectedWorldTab() == 2 &&
+                composer.UnlockedWorldTabMask() == 0x07U && composer.CharacterButtonShown() &&
+                !composer.LastPlacedElements().empty(),
+            "expected populated Map transient state before Reset()");
+
+    // Start a mid-frame held color fill (upper pass + transfer + right-eye color fill).
+    stream.Fill();
+    stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+    stream.Interrupt();
+    stream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
+    stream.Fill();
+    Require(fixture.Queue->HasHeldColorFill(), "expected held color fill before Reset()");
+
+    // Call Reset(): transient state must clear cleanly, configuration must stay intact.
+    composer.Reset();
+    Require(Near(composer.WidescreenFactor(), 16.0F / 15.0F, 1e-5F) &&
+                Near(composer.HudScale(), 1.15F, 1e-5F) && composer.HideHud() &&
+                Near(composer.CourseCameraZoom(), 0.85F, 1e-5F) &&
+                Near(composer.CourseCameraPitch(), 0.12F, 1e-5F),
+            "Reset() did not preserve configuration atomics");
+    Require(composer.Scene() == CtrSingleScreenScene::Unknown && composer.LastPlacedElements().empty() &&
+                composer.SelectedWorldTab() == -1 && composer.UnlockedWorldTabMask() == 0U &&
+                !composer.CharacterButtonShown() && !composer.MapSettled() && !composer.PiecesPlaced() &&
+                !composer.LowerScreenFadedOut() && !fixture.Queue->HasHeldColorFill(),
+            "Reset() left stale transient composer or held-fill state behind");
+
+    // Re-learning a Course scene after Reset() works cleanly from scratch.
+    (void)fixture.Queue->TakePendingBatch();
+    composer.SetHideHud(false);
+    FrameSpec course;
+    course.LowerSprites = kCourseSprites;
+    FeedFrame(stream, course, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedFrame(stream, course, 1U);
+    const auto batch = fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Course && !composer.LastPlacedElements().empty() &&
+                batch.Draws.size() == 5U,
+            "composer did not re-learn Course cleanly after Reset()");
+}
+
+void TestHideHudComposer() {
+    gSection = "composer HideHud (Course/Map hidden, Pause/CourseClear visible, metadata intact)";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    auto makeUpperOrthoTex = [](Rect rect, uint16_t texW, uint16_t texH) {
+        Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+        const float lx = rect.Left * (320.0F / 400.0F);
+        const float rx = rect.Right * (320.0F / 400.0F);
+        packet.VertexShader.FloatUniforms[kSpriteUniformBase + UpperQuad] = {
+            lx, rect.Top, rx - lx, rect.Bottom - rect.Top};
+        packet.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | static_cast<uint32_t>(texH);
+        return packet;
+    };
+
+    const auto upperCoins = makeUpperOrthoTex({5.5F, 2.0F, 66.0F, 31.0F}, 32U, 256U);
+    const auto upperTimer = makeUpperOrthoTex({315.0F, 2.0F, 397.2F, 31.0F}, 32U, 256U);
+    const auto upperMapWorld = makeUpperOrthoTex({9.3F, 4.8F, 87.3F, 33.1F}, 32U, 256U);
+    const auto upperMapLives = makeUpperOrthoTex({340.0F, 7.1F, 394.6F, 32.3F}, 32U, 256U);
+    const auto upperMapSlot = makeUpperOrthoTex({330.8F, 31.7F, 394.3F, 94.6F}, 64U, 64U);
+    const auto upperMapMedals = makeUpperOrthoTex({179.8F, 220.6F, 222.2F, 240.2F}, 32U, 256U);
+    const auto upperMapStrip = makeUpperOrthoTex({-8.0F, 220.0F, 408.0F, 244.0F}, 8U, 8U);
+
+    // 1. Course with HideHud=true hides lower HUD, 3D reserve item, upper Coins & Timer,
+    //    and suppresses MapTouch, while still classifying Course.
+    std::vector<Sm3dlPicaDrawPacket> courseLower;
+    for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+    courseLower.push_back(MakeDraw(ReserveBox, Pass::Upper)); // 3D reserve item model
+    FeedCustomLowerFrame(stream, courseLower, 0U, {upperCoins, upperTimer});
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Course, "Course scene not learned");
+
+    composer.SetHideHud(true);
+    FeedCustomLowerFrame(stream, courseLower, 1U, {upperCoins, upperTimer});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        // Only the 2 base UpperQuad scene draws survive (Coins, Timer, lower HUD, 3D reserve all hidden).
+        Require(batch.Draws.size() == 2U, "HideHud on Course did not hide upper/lower HUD and 3D reserve model");
+        Require(composer.Scene() == CtrSingleScreenScene::Course && composer.LastPlacedElements().empty() &&
+                    !composer.PiecesPlaced(),
+                "Course scene classification failed or placed elements leaked under HideHud");
+        const auto reservePlace = PlaceCtrReserveItem(CtrSingleScreenScene::Course, 1.0F);
+        Require(reservePlace.has_value(), "missing Course reserve item placement");
+        const auto reservePt =
+            CtrLowerToUpper(CtrSingleScreenViewportFor(*reservePlace), CtrCourseReserveItemTouchPoint());
+        Require(!composer.MapTouch(reservePt.X, reservePt.Y).has_value(),
+                "MapTouch must return nullopt on Course when HideHud is enabled");
+    }
+
+    // 2. Course -> Course Clear (Unknown with mResultTransitionFromCourse) keeps Coins & Timer visible.
+    FeedCustomLowerFrame(stream, {MakeDraw(Backdrop, Pass::Lower)}, 2U, {upperCoins, upperTimer});
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Unknown, "expected Unknown after leaving Course");
+    FeedCustomLowerFrame(stream, {MakeDraw(Backdrop, Pass::Lower)}, 3U, {upperCoins, upperTimer});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 4U,
+                "HideHud must not hide Course Clear Coins and Timer during result transition");
+    }
+
+    // 3. Pause keeps PAUSE title, buttons, Coins, Timer, and MapTouch active even while HideHud=true.
+    std::vector<Sm3dlPicaDrawPacket> pauseLower;
+    for (const uint32_t sprite : kPauseSprites) pauseLower.push_back(MakeDraw(sprite, Pass::Lower));
+    FeedCustomLowerFrame(stream, pauseLower, 4U, {MakeDraw(PauseTitle, Pass::Upper), upperCoins, upperTimer});
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Pause, "Pause scene not learned");
+    FeedCustomLowerFrame(stream, pauseLower, 5U, {MakeDraw(PauseTitle, Pass::Upper), upperCoins, upperTimer});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        bool sawPauseTitle = false;
+        size_t pauseRows = 0U;
+        for (const auto& draw : batch.Draws) {
+            const uint32_t sprite = SpriteOf(draw);
+            if (!IsLowerDraw(draw) && sprite == PauseTitle) sawPauseTitle = true;
+            if (IsLowerDraw(draw) && (sprite == PauseRow1 || sprite == PauseRow2 || sprite == PauseRow3)) {
+                ++pauseRows;
+            }
+        }
+        Require(sawPauseTitle && pauseRows == 3U && batch.Draws.size() >= 11U &&
+                    !composer.LastPlacedElements().empty(),
+                "HideHud must never hide Pause UI or Pause HUD");
+        const auto rowPt = CtrLowerToUpper(
+            CtrSingleScreenViewportFor(PlaceCtrLowerScreenElement(CtrSingleScreenScene::Pause,
+                                                                  [] {
+                                                                      CtrLowerScreenElement e;
+                                                                      e.Bounds = {16.0F, 42.0F, 304.0F, 106.0F};
+                                                                      e.BoundsKnown = true;
+                                                                      e.Layer = 2U;
+                                                                      return e;
+                                                                  }())),
+            CtrScreenPoint{160.0F, 74.0F});
+        Require(composer.MapTouch(rowPt.X, rowPt.Y).has_value(),
+                "Pause MapTouch must remain active while HideHud is enabled");
+    }
+
+    // 4. Map with HideHud=true hides lower tabs/track AND upper HUD + stretched bottom white strip,
+    //    yet preserves SelectedWorldTab, UnlockedWorldTabMask, and CharacterButtonShown!
+    auto makeLowerRect = [](Rect r, uint32_t tev0 = 0U, uint32_t tev1 = 0U) {
+        Sm3dlPicaDrawPacket p = MakeDraw(MapStop, Pass::Lower);
+        p.VertexShader.FloatUniforms[kSpriteUniformBase + MapStop] = {r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top};
+        p.Registers[0x0DBU] = tev0;
+        p.Registers[0x0F3U] = tev1;
+        return p;
+    };
+    std::vector<Sm3dlPicaDrawPacket> mapLower{
+        MakeDraw(Backdrop, Pass::Lower),
+        MakeDraw(MapPanel, Pass::Lower),
+        makeLowerRect({120.0F, 0.0F, 160.0F, 40.0F}),      // selected world tab 3
+        makeLowerRect({266.0F, 169.0F, 318.0F, 215.0F}),   // character switch button
+        MakeDraw(MapStop, Pass::Lower),
+    };
+    for (int t = 0; t < 8; ++t) {
+        const float left = static_cast<float>(t) * 40.0F + 6.0F;
+        mapLower.push_back(makeLowerRect({left, 16.0F, left + 26.0F, 36.0F},
+                                         t <= 3 ? 0xFF140A00U : 0xFFC8C8C8U, 0x00FFFFFFU));
+    }
+    const std::vector<Sm3dlPicaDrawPacket> mapUpperHud{
+        upperMapWorld, upperMapLives, upperMapSlot, upperMapMedals, upperMapStrip};
+    FeedCustomLowerFrame(stream, mapLower, 6U, mapUpperHud);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Map, "Map scene not learned");
+    FeedCustomLowerFrame(stream, mapLower, 7U, mapUpperHud);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        // Only the 2 base UpperQuad scene draws survive (all 5 Map upper HUD pieces including
+        // stretched bottom white strip, and all Map lower draws, are hidden).
+        Require(batch.Draws.size() == 2U,
+                "HideHud on Map did not hide all upper HUD pieces (including stretched white strip) and lower pieces");
+        Require(composer.Scene() == CtrSingleScreenScene::Map && composer.LastPlacedElements().empty(),
+                "Map scene classification failed or placed elements leaked under HideHud");
+        Require(composer.SelectedWorldTab() == 3 && composer.UnlockedWorldTabMask() == 0x0FU &&
+                    composer.CharacterButtonShown(),
+                "HideHud on Map must preserve SelectedWorldTab, UnlockedWorldTabMask, and CharacterButtonShown");
+        Require(!composer.MapTouch(200.0F, 230.0F).has_value(),
+                "MapTouch must return nullopt on Map when HideHud is enabled");
+    }
+
+    // 5. MapPause stays visible even while HideHud=true.
+    std::vector<Sm3dlPicaDrawPacket> mapPauseLower{
+        MakeDraw(Backdrop, Pass::Lower), MakeDraw(MapPanel, Pass::Lower), MakeDraw(Backdrop, Pass::Lower),
+        MakeDraw(TwoRowA, Pass::Lower),  MakeDraw(TwoRowB, Pass::Lower),
+    };
+    FeedCustomLowerFrame(stream, mapPauseLower, 8U, {MakeDraw(PauseTitle, Pass::Upper), upperMapStrip});
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::MapPause, "MapPause scene not learned");
+    FeedCustomLowerFrame(stream, mapPauseLower, 9U, {MakeDraw(PauseTitle, Pass::Upper), upperMapStrip});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        bool sawPauseTitle = false;
+        size_t mapPauseRows = 0U;
+        for (const auto& draw : batch.Draws) {
+            const uint32_t sprite = SpriteOf(draw);
+            if (!IsLowerDraw(draw) && sprite == PauseTitle) sawPauseTitle = true;
+            if (IsLowerDraw(draw) && (sprite == TwoRowA || sprite == TwoRowB)) ++mapPauseRows;
+        }
+        Require(sawPauseTitle && mapPauseRows == 2U && batch.Draws.size() >= 6U &&
+                    !composer.LastPlacedElements().empty(),
+                "HideHud must never hide MapPause buttons, PAUSE title, or strip");
+    }
+}
+
+void TestWorldMapBlueClearRemap() {
+    gSection = "World Map 0x0000FFFF -> 0xD1FBFFFF clear remap";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    auto submitBlueAndDepthFill = [&](uint32_t colorValue) {
+        Sm3dlPicaMemoryFillCommand cmd;
+        cmd.Fills[0] = {kGuestBase + kColorOffset, kGuestBase + kColorOffset + kTargetBytes, colorValue,
+                        0x0201U}; // 32-bit active fill
+        cmd.Fills[1] = {kGuestBase + kDepthOffset, kGuestBase + kDepthOffset + kTargetBytes, 0x0000FFFFU,
+                        0x0001U}; // 16-bit D16 active depth fill
+        bool deferred = false;
+        std::string error;
+        Require(composer.SubmitMemoryFill(cmd, &deferred, &error), "memory fill rejected: " + error);
+    };
+
+    // 1. On Map: 32-bit 0x0000FFFF -> 0xD1FBFFFF, while 16-bit D16 0x0000FFFF stays untouched!
+    FrameSpec map;
+    map.LowerSprites = kMapSprites;
+    FeedFrame(stream, map, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Map, "Map scene not learned");
+
+    submitBlueAndDepthFill(0x0000FFFFU);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.MemoryFills.size() == 2U, "expected 2 memory fills on Map");
+        Require(batch.MemoryFills[0].Value == 0xD1FBFFFFU,
+                "32-bit pure-blue clear 0x0000FFFF on Map was not remapped to 0xD1FBFFFF");
+        Require(batch.MemoryFills[1].Value == 0x0000FFFFU,
+                "16-bit D16 depth clear 0x0000FFFF on Map must stay untouched");
+    }
+
+    // Non-blue 32-bit clear on Map stays untouched.
+    submitBlueAndDepthFill(0x11223344U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.MemoryFills.size() == 2U && batch.MemoryFills[0].Value == 0x11223344U,
+                "non-blue 32-bit clear on Map was unexpectedly altered");
+    }
+
+    // 2. On MapPause: 32-bit 0x0000FFFF is ALSO remapped, 16-bit stays untouched.
+    FrameSpec mapPause;
+    mapPause.LowerSprites = {Backdrop, MapPanel, Backdrop, TwoRowA, TwoRowB};
+    FeedFrame(stream, mapPause, 1U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::MapPause, "MapPause scene not learned");
+
+    submitBlueAndDepthFill(0x0000FFFFU);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.MemoryFills.size() == 2U && batch.MemoryFills[0].Value == 0xD1FBFFFFU &&
+                    batch.MemoryFills[1].Value == 0x0000FFFFU,
+                "MapPause 32-bit blue clear remap or 16-bit D16 preservation failed");
+    }
+
+    // 3. On Course: 32-bit 0x0000FFFF must stay completely untouched!
+    FrameSpec course;
+    course.LowerSprites = kCourseSprites;
+    FeedFrame(stream, course, 2U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Course, "Course scene not learned");
+
+    submitBlueAndDepthFill(0x0000FFFFU);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.MemoryFills.size() == 2U && batch.MemoryFills[0].Value == 0x0000FFFFU &&
+                    batch.MemoryFills[1].Value == 0x0000FFFFU,
+                "Course 32-bit clear must not be remapped");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4903,6 +5220,9 @@ int main() {
     TestCourseAndPauseScenes();
     TestCourseScopeOverlaySuppressesHud();
     TestHudScaleComposer();
+    TestComposerReset();
+    TestHideHudComposer();
+    TestWorldMapBlueClearRemap();
     TestPauseTitleMoves();
     TestUpperIrisHidesLowerPieces();
     TestFarOutsideUpperDraws();

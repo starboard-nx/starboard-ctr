@@ -86,6 +86,8 @@ enum Bit : uint32_t {
     kFxaa = 1U << 22,
     // Live toggle for user-installed HD texture packs (config/hd_textures).
     kHdTextures = 1U << 23,
+    // Live toggle to disable PICA distance fog without shader recompilation (config/distance_fog).
+    kDisableFog = 1U << 24,
 };
 
 struct Variant {
@@ -93,7 +95,7 @@ struct Variant {
     uint32_t Bits;
 };
 
-inline constexpr std::array<Variant, 24> kKnownVariants{{
+inline constexpr std::array<Variant, 25> kKnownVariants{{
     {"shader", kShader},
     {"clip", kClip},
     {"alpha0", kAlphaZero},
@@ -118,6 +120,7 @@ inline constexpr std::array<Variant, 24> kKnownVariants{{
     {"uiupscale", kUiUpscale},
     {"fxaa", kFxaa},
     {"hdtextures", kHdTextures},
+    {"nofog", kDisableFog},
 }};
 
 struct Config {

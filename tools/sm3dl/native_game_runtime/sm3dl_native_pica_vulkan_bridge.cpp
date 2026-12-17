@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 namespace Sm3dlNativeGame {
@@ -20,6 +21,22 @@ std::span<const Fast::Renderer::PassShaderArtifact> NativePicaTitlePassPrograms(
     return TitlePassArtifacts();
 }
 namespace {
+
+std::atomic<bool> gDistanceFogEnabled{true};
+
+constexpr uint64_t kIdentityFogLutIdentity =
+    std::numeric_limits<uint64_t>::max();
+
+const Sm3dlPicaFragmentUniformState::FogLutArray& IdentityFogLut() noexcept {
+    static const Sm3dlPicaFragmentUniformState::FogLutArray kIdentity = [] {
+        Sm3dlPicaFragmentUniformState::FogLutArray lut{};
+        for (auto& entry : lut) {
+            entry = {1.0F, 0.0F};
+        }
+        return lut;
+    }();
+    return kIdentity;
+}
 
 template <typename Destination, typename Source>
 Destination SameValueEnum(Source source) {
@@ -194,6 +211,7 @@ static_assert(sizeof(Sm3dlPicaProcTexUniformState::Registers) == 32U);
 
 bool PackFragmentUniformsInto(
     const Sm3dlPicaFragmentUniformState& uniforms,
+    const std::array<uint32_t, 4>& effectiveFragmentControl,
     const PackedViewportFogBlock& vf,
     uint64_t fogIdentity,
     uint64_t procTexIdentity,
@@ -227,6 +245,9 @@ bool PackFragmentUniformsInto(
         if (fogIdentity == 0U) {
             std::memset(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset, 0,
                         kFogLutBytes);
+        } else if (fogIdentity == kIdentityFogLutIdentity) {
+            std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset,
+                        IdentityFogLut().data(), kFogLutBytes);
         } else {
             std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset,
                         uniforms.FogLut.data(), kFogLutBytes);
@@ -263,24 +284,28 @@ bool PackFragmentUniformsInto(
     }
     static_assert(sizeof(uniforms.TevProgram) == 112U);
     static_assert(sizeof(uniforms.LightingProgram) == 256U);
-    constexpr size_t kProgramThroughControlBytes =
-        (Fast::Sm3dl::kPicaPackedFragmentControlOffset +
-         sizeof(uniforms.FragmentControl)) -
+    constexpr size_t kProgramBytes =
+        Fast::Sm3dl::kPicaPackedFragmentControlOffset -
         Fast::Sm3dl::kPicaPackedFragmentTevProgramOffset;
+    static_assert(kProgramBytes ==
+                  sizeof(uniforms.TevProgram) + sizeof(uniforms.LightingProgram));
     const uint64_t programRevision = uniforms.ProgramRevision;
     if (programRevision == 0U || programRevision != lastProgramRevision) {
         std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentTevProgramOffset,
-                    &uniforms.TevProgram, kProgramThroughControlBytes);
+                    &uniforms.TevProgram, kProgramBytes);
+        std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentControlOffset,
+                    effectiveFragmentControl.data(),
+                    sizeof(effectiveFragmentControl));
         lastProgramRevision = programRevision;
         changed = true;
     } else if (changed) {
         std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentControlOffset,
-                    uniforms.FragmentControl.data(),
-                    sizeof(uniforms.FragmentControl));
+                    effectiveFragmentControl.data(),
+                    sizeof(effectiveFragmentControl));
     } else {
-        changed |= CopyBytesIfDifferentFixed<sizeof(uniforms.FragmentControl)>(
+        changed |= CopyBytesIfDifferentFixed<sizeof(effectiveFragmentControl)>(
             bytes + Fast::Sm3dl::kPicaPackedFragmentControlOffset,
-            uniforms.FragmentControl.data());
+            effectiveFragmentControl.data());
     }
     if (changed) {
         std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentProcTexOffset,
@@ -439,6 +464,7 @@ bool WithSm3dlPicaVulkanDrawView(
         vertexUniforms = std::span<const uint8_t>(
             vertexPtr, Fast::Sm3dl::kPicaPackedVertexUniformSize);
     }
+    const bool fogDisabled = PicaDistanceFogDisabled();
     const bool needFragmentUniforms = fragmentState && !plainDepthOnly;
     std::span<const uint8_t> fragmentUniforms;
     uint64_t fragmentUniformGeneration = 0U;
@@ -446,9 +472,18 @@ bool WithSm3dlPicaVulkanDrawView(
         const PackedViewportFogBlock vf{
             viewport.DepthRange, viewport.NearPlane,
             viewport.ZBuffering ? 0 : 1, fragmentUniformState.FogColor};
+        std::array<uint32_t, 4> effectiveFragmentControl =
+            fragmentUniformState.FragmentControl;
+        if (fogDisabled) {
+            const uint32_t ctrl0 = effectiveFragmentControl[0];
+            effectiveFragmentControl[0] =
+                ((ctrl0 & 7U) == 5U) ? (ctrl0 & ~7U) : ctrl0;
+        }
         const uint64_t progRev = fragmentUniformState.ProgramRevision;
         const uint64_t lightRev = fragmentUniformState.LightingRevision;
-        const uint64_t fogId = fragmentUniformState.FogLut.MutationIdentity();
+        const uint64_t fogId =
+            fogDisabled ? kIdentityFogLutIdentity
+                        : fragmentUniformState.FogLut.MutationIdentity();
         const uint64_t procTexId =
             fragmentUniformState.ProcTexProgram.Lut.MutationIdentity();
         const auto& lastSlot = scratch.FragmentSlots[scratch.LastFragmentSlotIdx];
@@ -472,9 +507,9 @@ bool WithSm3dlPicaVulkanDrawView(
                 lastPtr +
                     Fast::Sm3dl::kPicaPackedFragmentShadowTextureBiasOffset,
                 &fragmentUniformState.ShadowTextureBias) &&
-            BytesEqualFixed<sizeof(fragmentUniformState.FragmentControl)>(
+            BytesEqualFixed<sizeof(effectiveFragmentControl)>(
                 lastPtr + Fast::Sm3dl::kPicaPackedFragmentControlOffset,
-                fragmentUniformState.FragmentControl.data()) &&
+                effectiveFragmentControl.data()) &&
             BytesEqualFixed<sizeof(fragmentUniformState.ProcTexProgram.Registers)>(
                 lastPtr + Fast::Sm3dl::kPicaPackedFragmentProcTexOffset,
                 fragmentUniformState.ProcTexProgram.Registers.data());
@@ -512,9 +547,8 @@ bool WithSm3dlPicaVulkanDrawView(
             std::memcpy(&alphaBits, &fragmentUniformState.AlphaReference, 4U);
             uint64_t ctrl0 = 0U;
             uint64_t ctrl1 = 0U;
-            std::memcpy(&ctrl0, fragmentUniformState.FragmentControl.data(), 8U);
-            std::memcpy(&ctrl1,
-                        fragmentUniformState.FragmentControl.data() + 2U, 8U);
+            std::memcpy(&ctrl0, effectiveFragmentControl.data(), 8U);
+            std::memcpy(&ctrl1, effectiveFragmentControl.data() + 2U, 8U);
             uint64_t fog0 = 0U;
             uint64_t fog1 = 0U;
             std::memcpy(&fog0, fragmentUniformState.FogColor.data(), 8U);
@@ -540,8 +574,8 @@ bool WithSm3dlPicaVulkanDrawView(
             auto& fragmentSlot = scratch.FragmentSlots[slotIdx];
             uint8_t* fragmentPtr = fragmentSlot.Bytes.data();
             const bool slotChanged = PackFragmentUniformsInto(
-                fragmentUniformState, vf, fogId, procTexId, fragmentPtr,
-                fragmentSlot.Generation != 0U,
+                fragmentUniformState, effectiveFragmentControl, vf, fogId,
+                procTexId, fragmentPtr, fragmentSlot.Generation != 0U,
                 fragmentSlot.LastProcTexLutIdentity,
                 fragmentSlot.LastFogLutIdentity,
                 fragmentSlot.LastLightingRevision,
@@ -800,9 +834,10 @@ bool WithSm3dlPicaVulkanDrawView(
         draw.FragmentFeatures.FragmentLightingEnabled =
             plan.FragmentFeatures.FragmentLightingEnabled;
         draw.FragmentFeatures.FogEnabled =
-            plan.FragmentFeatures.FogEnabled;
+            fogDisabled ? false : plan.FragmentFeatures.FogEnabled;
         draw.FragmentFeatures.FogFlip = plan.FragmentFeatures.FogFlip;
-        draw.FragmentFeatures.FogMode = plan.FragmentFeatures.FogMode;
+        draw.FragmentFeatures.FogMode =
+            fogDisabled ? 0U : plan.FragmentFeatures.FogMode;
         draw.FragmentFeatures.FragmentLighting =
             plan.FragmentFeatures.FragmentLighting;
         scratch.HasFullViewFields = true;
@@ -975,6 +1010,17 @@ Sm3dlPicaAlphaTest DecodeSm3dlPicaAlphaTest(uint32_t alphaTestRegister) {
         static_cast<uint8_t>((alphaTestRegister >> 4U) & 7U),
         static_cast<uint8_t>((alphaTestRegister >> 8U) & 0xFFU),
     };
+}
+
+void SetPicaDistanceFogEnabled(bool enabled) noexcept {
+    gDistanceFogEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool PicaDistanceFogDisabled() noexcept {
+    const bool configuredDisabled =
+        !gDistanceFogEnabled.load(std::memory_order_relaxed);
+    return configuredDisabled !=
+           Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kDisableFog);
 }
 
 bool SubmitSm3dlPicaVulkanDrawPlan(

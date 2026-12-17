@@ -1832,10 +1832,84 @@ void TestHudScale() {
     }
 }
 
+void TestHideHudLayout() {
+    // 1. Course with hideHud=true hides Coins (and coin shine) and Timer,
+    //    while Pause and Course Clear tally stay visible.
+    const auto courseCoins =
+        PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperCoins, 32U, 256U, false, false, false, 1.0F, true);
+    const auto courseCoinShine = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Course, CtrLowerScreenRect{-12.0F, -18.0F, 48.0F, 44.0F}, 32U, 32U, false, false, false,
+        1.0F, true);
+    const auto courseTimer =
+        PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperTimer, 32U, 256U, false, false, false, 1.0F, true);
+    Require(courseCoins.Hidden && !courseCoins.Moves, "HideHud did not hide Course Coins");
+    Require(courseCoinShine.Hidden && !courseCoinShine.Moves, "HideHud did not hide Course coin shine");
+    Require(courseTimer.Hidden && !courseTimer.Moves, "HideHud did not hide Course Timer");
+
+    const auto pauseCoins =
+        PlaceCtrUpperScreenElement(CtrSingleScreenScene::Pause, kUpperCoins, 32U, 256U, false, false, false, 1.0F, true);
+    const auto pauseTimer =
+        PlaceCtrUpperScreenElement(CtrSingleScreenScene::Pause, kUpperTimer, 32U, 256U, false, false, false, 1.0F, true);
+    const auto pauseTitle =
+        PlaceCtrUpperScreenElement(CtrSingleScreenScene::Pause, kUpperPauseTitle, 0U, 0U, false, false, false, 1.0F, true);
+    Require(!pauseCoins.Hidden && pauseCoins.Moves && !pauseTimer.Hidden && pauseTimer.Moves &&
+                !pauseTitle.Hidden && pauseTitle.Moves,
+            "HideHud must never hide Pause HUD or PAUSE title");
+
+    // Course Clear result transition (Unknown + courseResultTransition=true) stays visible.
+    const auto clearCoins = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, kUpperCoins, 32U, 256U, false,
+                                                       false, true, 1.0F, true);
+    const auto clearTimer = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, kUpperTimer, 32U, 256U, false,
+                                                       false, true, 1.0F, true);
+    Require(!clearCoins.Hidden && clearCoins.Moves && !clearTimer.Hidden && clearTimer.Moves,
+            "HideHud must never hide Course Clear tally counters");
+
+    // Window/Dialog over Course (coveredByWindow=true) does not hide HUD either.
+    const auto coveredCoins =
+        PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperCoins, 32U, 256U, true, false, false, 1.0F, true);
+    Require(!coveredCoins.Hidden && coveredCoins.Moves,
+            "HideHud must not apply while covered by a confirmation window or dialog");
+
+    // 2. Map with hideHud=true hides World Label, Course Medals, Lives, Reserve Slot,
+    //    Medal Total, and bottom white strip, while leaving fullscreen backdrop and MapPause visible.
+    const CtrLowerScreenRect mapCourseMedals{150.0F, 4.0F, 250.0F, 38.0F};
+    for (const auto& rect :
+         {kUpperMapWorldLabel, mapCourseMedals, kUpperMapLives, kUpperMapSlot, kUpperMapMedalTotal, kUpperMapStrip}) {
+        const auto placed =
+            PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, rect, 0U, 0U, false, false, false, 1.0F, true);
+        Require(placed.Hidden && !placed.Moves, "HideHud did not hide a Map upper HUD piece");
+    }
+    const auto fullBackdrop = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Map, CtrLowerScreenRect{0.0F, 0.0F, 400.0F, 240.0F}, 0U, 0U, false, false, false, 1.0F,
+        true);
+    Require(!fullBackdrop.Hidden && !fullBackdrop.Moves, "HideHud must not hide a fullscreen Map backdrop");
+
+    for (const auto& rect : {kUpperMapWorldLabel, mapCourseMedals, kUpperMapLives, kUpperMapSlot, kUpperMapMedalTotal}) {
+        const auto placed =
+            PlaceCtrUpperScreenElement(CtrSingleScreenScene::MapPause, rect, 0U, 0U, false, false, false, 1.0F, true);
+        Require(!placed.Hidden && placed.Moves, "HideHud must never hide MapPause HUD");
+    }
+    const auto mapPauseStrip = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::MapPause, kUpperMapStrip, 0U, 0U, false, false, false, 1.0F, true);
+    const auto mapPauseTitle = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::MapPause, kUpperPauseTitle, 0U, 0U, false, false, false, 1.0F, true);
+    Require(!mapPauseStrip.Hidden && !mapPauseTitle.Hidden && mapPauseTitle.Moves,
+            "HideHud must never hide MapPause strip or PAUSE title");
+
+    // 3. FileSelect / FileInfo logos stay visible.
+    const CtrLowerScreenRect logo{53.7F, 11.3F, 362.7F, 211.5F};
+    Require(!PlaceCtrUpperScreenElement(CtrSingleScreenScene::FileSelect, logo, 0U, 0U, false, false, false, 1.0F, true)
+                 .Hidden &&
+                !PlaceCtrUpperScreenElement(CtrSingleScreenScene::FileInfo, logo, 0U, 0U, false, false, false, 1.0F, true)
+                     .Hidden,
+            "HideHud must never hide FileSelect or FileInfo logo");
+}
+
 int main() {
     TestButtonHints();
     TestRc5HudPolish();
     TestHudScale();
+    TestHideHudLayout();
     TestWidescreenPlacement();
     TestSceneNames();
     TestClassification();
