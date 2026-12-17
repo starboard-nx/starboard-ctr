@@ -437,12 +437,13 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     };
     std::unordered_map<Renderer3ds::PicaShaderSourceIdentity, PendingStage, Deko3d::PicaShaderIdentityHash>
         mPendingFragmentStages;
-    // config/shader_compile_vertex (B50, Deko3d::ParseVertexCompilePolicy): without the file the picture waits
-    // for a vertex stage the console compiles (one stop of 4.6 s in the emulator's first start); "skip" (opt-in,
-    // 2026-12-08 20:21) sends it to the worker like a fragment stage and skips its draws until it is ready (the
-    // draw's fragment stage is queued at the same time); "wait [N]" (opt-in) waits at most N ms per frame for
-    // vertex compiles in all and skips the draw after that, the compile staying first in line.
-    Deko3d::VertexCompilePolicy mVertexCompile{};
+    // config/shader_compile_vertex (B50, Deko3d::ParseVertexCompilePolicy):
+    // default is "wait" (8 ms per-frame cap) so fast vertex compiles complete
+    // in-frame while slow ~100 ms UAM compiles finish in the background without
+    // stalling gameplay or causing audio dropouts. Explicit "block" or "skip"
+    // overrides remain supported via config/shader_compile_vertex.
+    Deko3d::VertexCompilePolicy mVertexCompile{Deko3d::VertexCompileMode::Wait,
+                                               Deko3d::kDefaultVertexWaitBudgetMs};
     // Time this frame's vertex lookups waited in "wait" mode (reset in EnsureFrame for a new frame).
     uint64_t mVertexWaitSpentNs = 0;
     // A vertex lookup of this frame: how long it may wait, and the wait added to mVertexWaitSpentNs.

@@ -264,10 +264,11 @@ void ShaderStore::BoostWorkerForWaitLocked(bool boost) noexcept {
 #if defined(SM3DL_HAVE_UAM)
     if (mWorkerThread == nullptr) return;
     auto* thread = static_cast<Thread*>(mWorkerThread);
-    // Horizon does not time-slice across priorities: when the render thread
-    // (0x2C) waits on a blocking shader compile, boost the worker from 0x3B to
-    // 0x2C so game/plan/audio threads cannot starve the blocking compile (B50).
-    (void)svcSetThreadPriority(thread->handle, boost ? 0x2C : 0x3B);
+    // Horizon does not time-slice across priorities: while the render thread
+    // waits (capped to the per-frame budget in Wait mode), boost the compile
+    // worker from 0x3B to 0x2D so it runs immediately without preempting the
+    // Audio (0x2B) or Game (0x2C) threads.
+    (void)svcSetThreadPriority(thread->handle, boost ? 0x2D : 0x3B);
 #else
     (void)boost;
 #endif
