@@ -13,12 +13,39 @@
 
 #include "sm3dl_native_settings_menu.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 namespace Sm3dlNativeGame::SettingsMenuRuntime {
+
+// Shared compact corner HUD pill geometry used across FPS, GPU time, A/B test
+// label, and launch update toast overlays so stacked corner widgets align
+// consistently at both 720p handheld and 1080p docked.
+struct CornerHudPillMetrics {
+    float FontSize = 18.0F;
+    float PadX = 9.0F;
+    float PadY = 4.0F;
+    float MarginX = 9.0F;
+    float MarginY = 7.0F;
+    float Gap = 6.0F;
+    float PillHeight = 26.0F;
+};
+
+[[nodiscard]] inline CornerHudPillMetrics ComputeCornerHudPillMetrics(float height) noexcept {
+    CornerHudPillMetrics m{};
+    m.FontSize = std::max(14.0F, std::round(height / 40.0F));
+    m.PadX = std::round(m.FontSize * 0.50F);
+    m.PadY = std::round(m.FontSize * 0.22F);
+    m.MarginX = std::round(height * 0.012F);
+    m.MarginY = std::round(height * 0.010F);
+    m.Gap = std::round(height * 0.008F);
+    m.PillHeight = m.FontSize + m.PadY * 2.0F;
+    return m;
+}
 
 // Once, before the first ImGui frame: rows and their configured values, and
 // the game's fonts from its RomFS (the menu falls back to ImGui's font when
@@ -63,6 +90,8 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
 void NoteButtonHintButtons(uint32_t heldKinds);
 
 // Overlay switches (rows "Show FPS", "Show GPU time").
+// FpsCounterPosition: 0 = off, 1 = bottom left, 2 = bottom right.
+[[nodiscard]] int FpsCounterPosition();
 [[nodiscard]] bool FpsCounterOn();
 [[nodiscard]] bool GpuTimeOn();
 [[nodiscard]] bool ButtonHintsOn();

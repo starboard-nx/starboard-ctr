@@ -150,7 +150,7 @@ struct State {
     std::vector<ScriptStep> Script;
     size_t ScriptIndex = 0;
     uint64_t HostFrame = 0;
-    bool FpsCounter = false;
+    int FpsCounterPosition = 0; // 0 = off, 1 = bottom left, 2 = bottom right
     bool GpuTime = false;
     bool ButtonHints = true;
     bool MotionControls = true;
@@ -301,8 +301,43 @@ std::vector<Value> BuildMiiRowValues(int* outCurrent) {
 
 std::vector<Row> MakeRows() {
     std::vector<Row> rows;
-    rows.push_back(OnOff("fps_counter", "Show FPS", Applies::Now,
-                         ReadSetting("fps_counter", "SM3DL_FPS_COUNTER").has_value(), 0U));
+    {
+        // Show FPS corner overlay: Off / Bottom left / Bottom right.
+        // Backwards compatible with legacy config/fps_counter ("1" or empty = Bottom left,
+        // "0" or absent = Off, "2" or "right" = Bottom right).
+        Row row;
+        row.Key = row.File = "fps_counter";
+        row.Label = "Show FPS";
+        row.When = Applies::Now;
+        row.Values = {
+            {"Off", std::nullopt, 0U},
+            {"Bottom left", std::string("1"), 0U},
+            {"Bottom right", std::string("2"), 0U},
+        };
+        const auto text = ReadSetting("fps_counter", "SM3DL_FPS_COUNTER");
+        int value = 0;
+        if (text.has_value()) {
+            std::string trimmed = *text;
+            while (!trimmed.empty() &&
+                   (trimmed.back() == '\r' || trimmed.back() == '\n' || trimmed.back() == ' ')) {
+                trimmed.pop_back();
+            }
+            if (trimmed.empty()) {
+                value = 1;
+            } else {
+                const char c = trimmed[0];
+                if (c == '0' || trimmed == "off" || trimmed == "OFF") {
+                    value = 0;
+                } else if (c == '2' || c == 'r' || c == 'R' || trimmed == "br" || trimmed == "BR") {
+                    value = 2;
+                } else {
+                    value = 1;
+                }
+            }
+        }
+        row.Configured = row.Current = value;
+        rows.push_back(std::move(row));
+    }
     {
         // A file starting with 0 is off too (a staged file can turn off one
         // the menu wrote before the row was taken out of the list).
@@ -342,16 +377,17 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("motion_controls", "Motion controls", Applies::Now, on, 0U, std::string("0")));
     }
     {
-        // Course 3D camera zoom: closer (1.15x) / normal (1.0x, default) / wider (0.88x) / wide (0.78x).
+        // Course 3D camera distance: Close (1.15x) / Normal (1.0x, default) / Far (0.88x) / Very far (0.78x).
+        // Keeps config file values (closer/wider/wide) backwards compatible with existing saves.
         Row row;
         row.Key = row.File = "camera_zoom";
-        row.Label = "Camera zoom";
+        row.Label = "Camera distance";
         row.When = Applies::Now;
         row.Values = {
-            {"closer", std::string("closer"), 0U},
-            {"normal", std::nullopt, 0U},
-            {"wider", std::string("wider"), 0U},
-            {"wide", std::string("wide"), 0U},
+            {"Close", std::string("closer"), 0U},
+            {"Normal", std::nullopt, 0U},
+            {"Far", std::string("wider"), 0U},
+            {"Very far", std::string("wide"), 0U},
         };
         const auto text = ReadSetting("camera_zoom", "SM3DL_CAMERA_ZOOM");
         int value = 1;
@@ -359,9 +395,9 @@ std::vector<Row> MakeRows() {
             const char c = (*text)[0];
             if (c == 'c' || c == 'C' || c == '0') {
                 value = 0;
-            } else if (*text == "wider" || *text == "WIDER" || c == '2') {
+            } else if (*text == "wider" || *text == "WIDER" || c == 'f' || c == 'F' || c == '2') {
                 value = 2;
-            } else if (*text == "wide" || *text == "WIDE" || c == '3') {
+            } else if (*text == "wide" || *text == "WIDE" || c == 'v' || c == 'V' || c == '3') {
                 value = 3;
             }
         }
@@ -381,10 +417,10 @@ std::vector<Row> MakeRows() {
         row.Label = "Invert camera";
         row.When = Applies::Now;
         row.Values = {
-            {"off", std::nullopt, 0U},
+            {"Off", std::nullopt, 0U},
             {"X", std::string("x"), 0U},
             {"Y", std::string("y"), 0U},
-            {"both", std::string("both"), 0U},
+            {"Both", std::string("both"), 0U},
         };
         const auto text = ReadSetting("invert_camera", "SM3DL_INVERT_CAMERA");
         int value = 0;
@@ -404,9 +440,9 @@ std::vector<Row> MakeRows() {
         row.Label = "Gyro sensitivity";
         row.When = Applies::Now;
         row.Values = {
-            {"low", std::string("low"), 0U},
-            {"normal", std::nullopt, 0U},
-            {"high", std::string("high"), 0U},
+            {"Low", std::string("low"), 0U},
+            {"Normal", std::nullopt, 0U},
+            {"High", std::string("high"), 0U},
         };
         const auto text = ReadSetting("gyro_sensitivity", "SM3DL_GYRO_SENSITIVITY");
         int value = 1;
@@ -425,10 +461,10 @@ std::vector<Row> MakeRows() {
         row.Label = "Invert gyro";
         row.When = Applies::Now;
         row.Values = {
-            {"off", std::nullopt, 0U},
+            {"Off", std::nullopt, 0U},
             {"X", std::string("x"), 0U},
             {"Y", std::string("y"), 0U},
-            {"both", std::string("both"), 0U},
+            {"Both", std::string("both"), 0U},
         };
         const auto text = ReadSetting("invert_gyro", "SM3DL_INVERT_GYRO");
         int value = 0;
@@ -531,10 +567,10 @@ std::vector<Row> MakeRows() {
         row.Label = "HD Rumble";
         row.When = Applies::Now;
         row.Values = {
-            {"off", std::string("0"), 0U},
-            {"light", std::string("light"), 0U},
-            {"normal", std::nullopt, 0U},
-            {"strong", std::string("strong"), 0U},
+            {"Off", std::string("0"), 0U},
+            {"Light", std::string("light"), 0U},
+            {"Normal", std::nullopt, 0U},
+            {"Strong", std::string("strong"), 0U},
         };
         const auto text = ReadSetting("rumble", "SM3DL_RUMBLE");
         const auto strength = text.has_value()
@@ -557,7 +593,7 @@ std::vector<Row> MakeRows() {
         if (nativeHud) {
             row.Values = {{"on", std::nullopt, 0U}, {"off", std::string("off"), 0U}};
         } else {
-            row.Values = {{"overlay", std::nullopt, 0U}, {"corner", std::string("corner"), 0U}};
+            row.Values = {{"Overlay", std::nullopt, 0U}, {"Corner", std::string("corner"), 0U}};
         }
         const auto text = ReadSetting("bottom_screen_style", "SM3DL_BOTTOM_SCREEN_STYLE");
         int value = 0;
@@ -598,7 +634,7 @@ std::vector<Row> MakeRows() {
         row.Label = "Shorter input delay";
         row.When = Applies::Now;
         // Half-step lead ("on") is the default: "off" writes 0, "on" removes the file.
-        row.Values = {{"off", std::string("0"), 0U}, {"on", std::nullopt, Ab::kHalfLead}, {"full", std::string("1"), Ab::kLead}};
+        row.Values = {{"Off", std::string("0"), 0U}, {"On", std::nullopt, Ab::kHalfLead}, {"Full", std::string("1"), Ab::kLead}};
         const auto text = ReadSetting("fps60_lead", "SM3DL_FPS60_LEAD");
         int value = 1;
         if (text.has_value()) {
@@ -623,7 +659,7 @@ std::vector<Row> MakeRows() {
         row.Key = row.File = "depth_prepass";
         row.Label = "Depth-only pass first";
         row.When = Applies::Now;
-        row.Values = {{"auto", std::nullopt, 0U}, {"off", std::string("0"), 0U}, {"on", std::string("1"), 0U}};
+        row.Values = {{"Auto", std::nullopt, 0U}, {"Off", std::string("0"), 0U}, {"On", std::string("1"), 0U}};
         row.Configured = row.Current = std::clamp(Sm3dlPicaConfiguredDepthPrepassMenuValue(), 0, 2);
         rows.push_back(std::move(row));
     }
@@ -678,9 +714,9 @@ std::vector<Row> MakeRows() {
         row.Key = row.File = "title_parallax";
         row.Label = "Title 3D parallax";
         row.When = Applies::NextStart;
-        row.Values = {{"off", std::nullopt, 0U},
-                      {"right stick", std::string("stick"), 0U},
-                      {"gentle sway", std::string("sway"), 0U}};
+        row.Values = {{"Off", std::nullopt, 0U},
+                      {"Right stick", std::string("stick"), 0U},
+                      {"Gentle sway", std::string("sway"), 0U}};
         const auto text = ReadSetting("title_parallax", "SM3DL_TITLE_PARALLAX");
         const auto cfg = text.has_value() ? ParseCtrTitleParallaxConfig(*text) : CtrTitleParallaxConfig{};
         row.Configured = row.Current = cfg.Mode == CtrTitleParallaxMode::RightStick ? 1
@@ -693,9 +729,9 @@ std::vector<Row> MakeRows() {
         row.Key = row.File = "single_screen_clip";
         row.Label = "Clip of lower-screen parts";
         row.When = Applies::Now;
-        row.Values = {{"off", std::string("0"), 0U},
-                      {"on", std::nullopt, Ab::kClip},
-                      {"tight", std::string("2"), Ab::kClip | Ab::kTightClip}};
+        row.Values = {{"Off", std::string("0"), 0U},
+                      {"On", std::nullopt, Ab::kClip},
+                      {"Tight", std::string("2"), Ab::kClip | Ab::kTightClip}};
         const auto text = ReadSetting("single_screen_clip", "SM3DL_SINGLE_SCREEN_CLIP");
         int value = 1;
         if (text.has_value() && !text->empty()) value = (*text)[0] == '0' ? 0 : (*text)[0] == '2' ? 2 : 1;
@@ -733,7 +769,7 @@ std::vector<Row> MakeRows() {
             row.Label = label;
             row.When = Applies::Now;
             row.Values = {
-                {"off", std::string("0"), 0U},   {"10%", std::string("10"), 0U},
+                {"Off", std::string("0"), 0U},   {"10%", std::string("10"), 0U},
                 {"20%", std::string("20"), 0U},  {"30%", std::string("30"), 0U},
                 {"40%", std::string("40"), 0U},  {"50%", std::string("50"), 0U},
                 {"60%", std::string("60"), 0U},  {"70%", std::string("70"), 0U},
@@ -753,9 +789,9 @@ std::vector<Row> MakeRows() {
             row.Configured = row.Current = value;
             return row;
         };
-        rows.push_back(makeVolumeRow("audio_volume", "Master volume", "SM3DL_AUDIO_VOLUME"));
-        rows.push_back(makeVolumeRow("audio_music_volume", "Music volume", "SM3DL_AUDIO_MUSIC_VOLUME"));
-        rows.push_back(makeVolumeRow("audio_sfx_volume", "SFX volume", "SM3DL_AUDIO_SFX_VOLUME"));
+        rows.push_back(makeVolumeRow("audio_volume", "Overall volume", "SM3DL_AUDIO_VOLUME"));
+        rows.push_back(makeVolumeRow("audio_music_volume", "Music", "SM3DL_AUDIO_MUSIC_VOLUME"));
+        rows.push_back(makeVolumeRow("audio_sfx_volume", "Sound effects", "SM3DL_AUDIO_SFX_VOLUME"));
     }
     {
         // config/audio_target_frames: frames the sound queue is held at
@@ -765,8 +801,8 @@ std::vector<Row> MakeRows() {
         row.Key = row.File = "audio_target_frames";
         row.Label = "Sound delay";
         row.When = Applies::Now;
-        row.Values = {{"normal", std::string("4800"), 0U}, {"shorter", std::nullopt, 0U},
-                      {"shortest", std::string("1280"), 0U}};
+        row.Values = {{"Normal", std::string("4800"), 0U}, {"Shorter", std::nullopt, 0U},
+                      {"Shortest", std::string("1280"), 0U}};
         const auto text = ReadSetting("audio_target_frames", "SM3DL_AUDIO_TARGET_FRAMES");
         int value = 1;
         if (text.has_value()) {
@@ -837,7 +873,7 @@ std::vector<Row> MakeRows() {
         row.Key = "edit_miis";
         row.Label = "Switch Mii Editor";
         row.When = Applies::Now;
-        row.Values = {{"open", std::nullopt, 0U}};
+        row.Values = {{"Open", std::nullopt, 0U}};
         rows.push_back(std::move(row));
     }
 #endif
@@ -893,7 +929,7 @@ std::vector<Row> MakeRows() {
         row.Key = "check_updates";
         row.Label = "Update game";
         row.When = Applies::Now;
-        row.Values = {{"update", std::nullopt, 0U}};
+        row.Values = {{"Update", std::nullopt, 0U}};
         rows.push_back(std::move(row));
     }
 #endif
@@ -952,33 +988,28 @@ std::vector<Row> MakeRows() {
                                           : "Choose how the lower screen is shown"});
     }
     pushTitleRowsForCategory("Display");
-    placements.push_back({"fps_counter", "Display", "Show the FPS counter in the corner"});
+    placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
 
     // --- Controls ---
     if (hasRumble) {
         placements.push_back({"rumble", "Controls", "Controller vibration strength"});
     }
     if (singleScreen) {
-        placements.push_back({"camera_zoom", "Controls", "Change how close the camera sits in courses"});
-        placements.push_back({"camera_pitch", "Controls", "Tilt the camera up and down with the right stick"});
+        placements.push_back({"camera_zoom", "Controls", "Adjust how far back the camera sits"});
         placements.push_back({"invert_camera", "Controls", "Flip the right-stick camera axes"});
     }
     placements.push_back({"motion_controls", "Controls", "Use motion controls for aiming"});
     placements.push_back({"gyro_sensitivity", "Controls", "Adjust motion aiming speed"});
     placements.push_back({"invert_gyro", "Controls", "Flip the motion aiming axes"});
-    if (!native60) {
-        placements.push_back({"fps60_lead", "Controls", "Lower input delay at 60 FPS"});
-    }
     if (singleScreen) {
         placements.push_back({"button_hints", "Controls", "Show Switch button icons on HUD shortcuts"});
     }
     pushTitleRowsForCategory("Controls");
 
     // --- Audio ---
-    placements.push_back({"audio_volume", "Audio", "Overall game volume"});
-    placements.push_back({"audio_music_volume", "Audio", "Background music volume"});
-    placements.push_back({"audio_sfx_volume", "Audio", "Sound effects volume"});
-    placements.push_back({"audio_target_frames", "Audio", "Audio buffer delay"});
+    placements.push_back({"audio_volume", "Audio", "Adjust overall volume"});
+    placements.push_back({"audio_music_volume", "Audio", "Adjust background music volume"});
+    placements.push_back({"audio_sfx_volume", "Audio", "Adjust sound effects volume"});
     pushTitleRowsForCategory("Audio");
 
     // --- Cheats (opt-in per title; every row defaults to off) ---
@@ -1000,7 +1031,7 @@ std::vector<Row> MakeRows() {
     if (showMii) {
         placements.push_back({"mii", "System", ""});
 #if defined(__SWITCH__)
-        placements.push_back({"edit_miis", "System", "Open the Switch Mii Editor"});
+        placements.push_back({"edit_miis", "System", "Create or edit Miis in the Switch Mii Editor"});
 #endif
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -1633,7 +1664,7 @@ void Apply(State& state, const Change& change) {
     }
     Ab::gState.MenuBits.store(state.TheMenu.MenuBits(), std::memory_order_relaxed);
     Ab::gState.MenuTouched.store(state.TheMenu.TouchedBits(), std::memory_order_relaxed);
-    if (row.Key == "fps_counter") state.FpsCounter = row.Current == 1;
+    if (row.Key == "fps_counter") state.FpsCounterPosition = std::clamp(row.Current, 0, 2);
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
     if (row.Key == "motion_controls") state.MotionControls = row.Current == 1;
@@ -2143,7 +2174,7 @@ void DrawMenu(State& state, float width, float height) {
             cy += catH + catGap;
         }
 
-        // Rail bottom band: quiet game title signature and L3 + R3 shortcut reminder.
+        // Rail bottom band: clean two-line signature (game name over Starboard).
         const float railBotMid1 = bottomBandTop + bottomBandH * 0.36F;
         const float railBotMid2 = bottomBandTop + bottomBandH * 0.70F;
         const std::string titleSig = hooks.Identity.DisplayName.empty()
@@ -2154,16 +2185,22 @@ void DrawMenu(State& state, float width, float height) {
         const float rawSigW = TextWidth(BodyFont(fonts, baseSigSz), baseSigSz, titleSig.c_str());
         const float sigSz = rawSigW > maxSigW ? std::max(10.0F, baseSigSz * (maxSigW / rawSigW)) : baseSigSz;
         const float sigW = TextWidth(BodyFont(fonts, sigSz), sigSz, titleSig.c_str());
+        const bool showSubBrand = (titleSig != "Starboard");
+        const float titleY = showSubBrand ? std::round(railBotMid1 - sigSz * 0.50F)
+                                          : std::round(bottomBandTop + (bottomBandH - sigSz) * 0.50F);
         DrawBodyText(list, fonts, sigSz,
-                     ImVec2(std::round(panelMin.x + (sidebarW - sigW) * 0.5F), std::round(railBotMid1 - sigSz * 0.50F)),
-                     ScaleAlpha(kSidebarText, 0.84F), titleSig.c_str());
+                     ImVec2(std::round(panelMin.x + (sidebarW - sigW) * 0.5F), titleY),
+                     ScaleAlpha(kSidebarText, 0.86F), titleSig.c_str());
 
-        const char* shortcutHint = "L3 + R3: Menu";
-        const float hintSz = std::round(height * 0.0165F);
-        const float hintW = TextWidth(BodyFont(fonts, hintSz), hintSz, shortcutHint);
-        DrawBodyText(list, fonts, hintSz,
-                     ImVec2(std::round(panelMin.x + (sidebarW - hintW) * 0.5F), std::round(railBotMid2 - hintSz * 0.50F)),
-                     ScaleAlpha(kSidebarText, 0.56F), shortcutHint);
+        if (showSubBrand) {
+            const char* brandLabel = "Starboard";
+            const float brandSz = std::round(height * 0.0165F);
+            const float brandW = TextWidth(BodyFont(fonts, brandSz), brandSz, brandLabel);
+            DrawBodyText(list, fonts, brandSz,
+                         ImVec2(std::round(panelMin.x + (sidebarW - brandW) * 0.5F),
+                                std::round(railBotMid2 - brandSz * 0.50F)),
+                         ScaleAlpha(kSidebarText, 0.56F), brandLabel);
+        }
     }
 
     // --- Collect listed rows for the active category ---
@@ -2363,7 +2400,8 @@ void DrawMenu(State& state, float width, float height) {
         }
         if (row.Key == "check_updates" && updaterSnap.has_value()) {
             chipText = updaterSnap->ChipText.c_str();
-            if (updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading) {
+            if (updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading &&
+                updaterSnap->ProgressPercent < 100U) {
                 isDownloading = true;
                 downloadPercent = updaterSnap->ProgressPercent;
             }
@@ -2381,8 +2419,10 @@ void DrawMenu(State& state, float width, float height) {
                                                     static_cast<float>(row.Values.size() - 1U),
                                                 0.0F, 1.0F);
             const ImU32 fillCol = isDownloading ? kOn : kOther;
-            const float pctSlotW = TextWidth(BodyFont(fonts, valueSize), valueSize, "100%") + std::round(rowH * 0.16F);
+            const float labelPad = std::round(rowH * 0.16F);
+            const float minSlotW = TextWidth(BodyFont(fonts, valueSize), valueSize, "100%") + labelPad;
             const float pctW = TextWidth(BodyFont(fonts, valueSize), valueSize, chipText);
+            const float pctSlotW = std::max(minSlotW, pctW + labelPad);
             DrawBodyText(list, fonts, valueSize,
                          ImVec2(std::round(controlRight - pctW), std::round(midY - valueSize * 0.50F)),
                          selected ? kSelectedText : kText, chipText);
@@ -2391,24 +2431,26 @@ void DrawMenu(State& state, float width, float height) {
             const float trackH = std::max(6.0F, std::round(rowH * 0.135F));
             const float trackRight = controlRight - pctSlotW - trackGap;
             const float trackLeft = controlRight - controlW;
-            const float trackW = std::max(56.0F, trackRight - trackLeft);
-            const ImVec2 tMin(trackLeft, std::round(midY - trackH * 0.5F));
-            const ImVec2 tMax(trackLeft + trackW, std::round(midY + trackH * 0.5F));
-            const float tRad = trackH * 0.5F;
-            list->AddRectFilled(tMin, tMax, kControlSurface, tRad);
-            list->AddRect(tMin, tMax, kDivider, tRad, 0, 1.0F);
-            const float thumbR = std::max(6.5F, trackH * 1.18F);
-            const float thumbX = std::clamp(tMin.x + trackW * frac, tMin.x + thumbR * 0.45F, tMax.x - thumbR * 0.45F);
-            const float fillW = isDownloading ? (trackW * frac) : std::max(0.0F, thumbX - tMin.x);
-            if (fillW > 1.0F) {
-                list->PushClipRect(tMin, ImVec2(tMin.x + fillW, tMax.y), true);
-                list->AddRectFilled(tMin, tMax, fillCol, tRad);
-                list->PopClipRect();
-            }
-            if (!isDownloading) {
-                list->AddCircleFilled(ImVec2(thumbX, midY + 1.5F), thumbR, IM_COL32(0, 0, 0, 56), 24);
-                list->AddCircleFilled(ImVec2(thumbX, midY), thumbR, fillCol, 24);
-                list->AddCircleFilled(ImVec2(thumbX, midY), thumbR * 0.66F, kThumbFill, 24);
+            const float trackW = std::max(0.0F, trackRight - trackLeft);
+            if (trackW >= 24.0F) {
+                const ImVec2 tMin(trackLeft, std::round(midY - trackH * 0.5F));
+                const ImVec2 tMax(trackLeft + trackW, std::round(midY + trackH * 0.5F));
+                const float tRad = trackH * 0.5F;
+                list->AddRectFilled(tMin, tMax, kControlSurface, tRad);
+                list->AddRect(tMin, tMax, kDivider, tRad, 0, 1.0F);
+                const float thumbR = std::max(6.5F, trackH * 1.18F);
+                const float thumbX = std::clamp(tMin.x + trackW * frac, tMin.x + thumbR * 0.45F, tMax.x - thumbR * 0.45F);
+                const float fillW = isDownloading ? (trackW * frac) : std::max(0.0F, thumbX - tMin.x);
+                if (fillW > 1.0F) {
+                    list->PushClipRect(tMin, ImVec2(tMin.x + fillW, tMax.y), true);
+                    list->AddRectFilled(tMin, tMax, fillCol, tRad);
+                    list->PopClipRect();
+                }
+                if (!isDownloading) {
+                    list->AddCircleFilled(ImVec2(thumbX, midY + 1.5F), thumbR, IM_COL32(0, 0, 0, 56), 24);
+                    list->AddCircleFilled(ImVec2(thumbX, midY), thumbR, fillCol, 24);
+                    list->AddCircleFilled(ImVec2(thumbX, midY), thumbR * 0.66F, kThumbFill, 24);
+                }
             }
             continue;
         }
@@ -2491,7 +2533,8 @@ void DrawMenu(State& state, float width, float height) {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
             if (row.Key == "check_updates" && updaterSnap.has_value()) {
                 if (updaterSnap->Phase == SwitchUpdaterUiPhase::UpdateAvailable ||
-                    updaterSnap->Phase == SwitchUpdaterUiPhase::InstalledReadyToRestart) {
+                    updaterSnap->Phase == SwitchUpdaterUiPhase::InstalledReadyToRestart ||
+                    updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading) {
                     btnFill = kOn;
                     btnBorder = kOn;
                     btnText = ContrastTextOn(kOn);
@@ -2595,7 +2638,7 @@ void DrawMenu(State& state, float width, float height) {
         } else if (cat == "Controls") {
             catNote = "Camera, motion controls, and HD Rumble";
         } else if (cat == "Audio") {
-            catNote = "Master, music, and sound effect levels";
+            catNote = "Adjust overall, music, and sound effect volume";
         } else if (cat == "Cheats") {
             catNote = "Optional gameplay modifiers and custom cheats";
         } else if (cat == "System") {
@@ -2634,8 +2677,8 @@ void DrawMenu(State& state, float width, float height) {
         }
         if (rows[selected].Key == "mii") {
             note = StarboardCtr::MiiBridge::HasBridgeMiis()
-                       ? "Choose the Mii used on your save file (next start)"
-                       : "Open the Mii Editor or add .charinfo files";
+                       ? "Mii shown on your save file (next start)"
+                       : "Create Miis in the Switch Mii Editor";
         }
         if (rows[selected].Key == "edit_miis" &&
             (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested)) {
@@ -2950,17 +2993,14 @@ void DrawUpdateToast(State& state, float width, float height, float bottomHudLif
     const float textW = TextWidth(BodyFont(state.Fonts, textSize), textSize, text.c_str());
     const float pillW = std::min(width - textSize * 2.0F, padX * 2.0F + dotR * 2.0F + dotGap + textW);
     const float pillH = textSize + padY * 2.0F;
-    const float margin = std::round(height * 0.024F);
-    const float gap = std::round(height * 0.010F);
-    const float hudFont = std::max(15.0F, std::round(height / 36.0F));
-    const float hudPillH = hudFont + std::round(hudFont * 0.28F) * 2.0F;
+    const auto hud = ComputeCornerHudPillMetrics(height);
     float stack = overlayTopLeft ? 0.0F : bottomHudLift;
-    if (state.FpsCounter) stack += hudPillH + gap;
-    if (state.GpuTime) stack += hudPillH + gap;
+    if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
+    if (state.GpuTime) stack += hud.PillHeight + hud.Gap;
     const float pMinY = overlayTopLeft
-        ? std::round(margin + stack)
-        : std::round(height - margin - stack - pillH);
-    const ImVec2 pMin(margin, pMinY);
+        ? std::round(hud.MarginY + stack)
+        : std::round(height - hud.MarginY - stack - pillH);
+    const ImVec2 pMin(hud.MarginX, pMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
     const float radius = pillH * 0.5F;
     ImDrawList* list = ImGui::GetForegroundDrawList();
@@ -3035,7 +3075,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         }
     }
     state.TheMenu = Menu(MakeRows());
-    if (const Row* row = state.TheMenu.Find("fps_counter")) state.FpsCounter = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("fps_counter")) {
+        state.FpsCounterPosition = std::clamp(row->Current, 0, 2);
+    }
     if (const Row* row = state.TheMenu.Find("gpu_time_overlay")) state.GpuTime = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("motion_controls")) state.MotionControls = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("camera_zoom")) {
@@ -3408,31 +3450,28 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
     const float h = static_cast<float>(height);
     if (state.GpuTime) {
         // Corner pill stacked cleanly alongside the FPS pill when both are enabled.
-        const float fontSize = std::max(15.0F, std::round(h / 36.0F));
-        const float padX = std::round(fontSize * 0.55F);
-        const float padY = std::round(fontSize * 0.28F);
-        const float margin = std::round(h * 0.024F);
-        const float gap = std::round(h * 0.010F);
-        const float pillH = fontSize + padY * 2.0F;
+        const auto hud = ComputeCornerHudPillMetrics(h);
         char text[32];
         std::snprintf(text, sizeof(text), "GPU %.1f ms", state.GpuMs);
         ImFont* font = ImGui::GetFont();
-        const ImVec2 textSz =
-            font != nullptr ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, text) : ImVec2(fontSize * 6.0F, fontSize);
-        const float stackY =
-            (overlayTopLeft ? 0.0F : bottomHudLift) + (state.FpsCounter ? (pillH + gap) : 0.0F);
+        const ImVec2 textSz = font != nullptr
+                                  ? font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, text)
+                                  : ImVec2(hud.FontSize * 6.0F, hud.FontSize);
+        const float stackY = (overlayTopLeft ? 0.0F : bottomHudLift) +
+                             (state.FpsCounterPosition == 1 ? (hud.PillHeight + hud.Gap) : 0.0F);
         const float pMinY = overlayTopLeft
-            ? std::round(margin + stackY)
-            : std::round(h - margin - stackY - pillH);
-        const ImVec2 pMin(margin, pMinY);
-        const ImVec2 pMax(pMin.x + textSz.x + padX * 2.0F, pMin.y + pillH);
-        const float radius = pillH * 0.35F;
+            ? std::round(hud.MarginY + stackY)
+            : std::round(h - hud.MarginY - stackY - hud.PillHeight);
+        const ImVec2 pMin(hud.MarginX, pMinY);
+        const ImVec2 pMax(pMin.x + textSz.x + hud.PadX * 2.0F, pMin.y + hud.PillHeight);
+        const float radius = hud.PillHeight * 0.35F;
         ImDrawList* list = ImGui::GetForegroundDrawList();
         list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, 196), radius);
         list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, 58), radius, 0, 1.0F);
-        const ImVec2 textPos(std::round(pMin.x + padX), std::round(pMin.y + padY));
-        list->AddText(font, fontSize, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F), IM_COL32(0, 0, 0, 200), text);
-        list->AddText(font, fontSize, textPos, IM_COL32(120, 255, 160, 255), text);
+        const ImVec2 textPos(std::round(pMin.x + hud.PadX), std::round(pMin.y + hud.PadY));
+        list->AddText(font, hud.FontSize, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
+                      IM_COL32(0, 0, 0, 200), text);
+        list->AddText(font, hud.FontSize, textPos, IM_COL32(120, 255, 160, 255), text);
     }
     if (state.TheMenu.Open()) {
         DrawMenu(state, w, h);
@@ -3547,7 +3586,8 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
     }
 }
 
-bool FpsCounterOn() { return Get().FpsCounter; }
+int FpsCounterPosition() { return Get().FpsCounterPosition; }
+bool FpsCounterOn() { return Get().FpsCounterPosition != 0; }
 bool GpuTimeOn() { return Get().GpuTime; }
 bool MotionControlsOn() { return Get().MotionControls; }
 float CameraZoomFactor() { return Get().CameraZoom; }

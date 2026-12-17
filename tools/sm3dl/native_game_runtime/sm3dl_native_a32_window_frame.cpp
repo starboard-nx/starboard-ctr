@@ -1303,15 +1303,10 @@ bool NativeA32WindowSession::RunFrame() {
   gui->StartDraw();
 #endif
   hostStartSteps.Mark("gui_start_draw");
-  // On the World Map, lift bottom-left overlay pills (FPS, GPU, A/B, update
-  // toast) cleanly above the bottom World Select bar so they never overlap the
-  // L / W1-W8 icons.
-  const bool bottomWorldBarVisible =
-      singleScreenComposerStorage.has_value() &&
-      (singleScreenComposerStorage->Stats().Scene == Sm3dlNativeGame::CtrSingleScreenScene::Map ||
-       singleScreenComposerStorage->Stats().Scene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause);
-  const float bottomHudLift =
-      bottomWorldBarVisible ? std::round(static_cast<float>(height) * 0.098F) : 0.0F;
+  // Keep bottom-left overlay pills (FPS, GPU, A/B, update toast) anchored
+  // consistently at the bottom-left corner across all screens (World Map tabs
+  // are centred in the bottom strip, leaving the bottom-left clear).
+  const float bottomHudLift = 0.0F;
   // config/fps_counter: FPS of the presented frames (with the fps60
   // interpolated ones) and the worst interval of the last half window, in the
   // corner of the screen.
@@ -1338,31 +1333,35 @@ bool NativeA32WindowSession::RunFrame() {
       }
       fpsCounter.Observe(fpsCounterNow);
     }
-    // Corner pill: bottom-left by default (clear of top-left HUD, lifted above
-    // the World Select strip on the World Map), or top-left when configured by
-    // the title profile (e.g. titles whose hearts/status sit in bottom-left).
-    const float fontSize = std::max(15.0F, std::round(static_cast<float>(height) / 36.0F));
-    const float padX = std::round(fontSize * 0.55F);
-    const float padY = std::round(fontSize * 0.28F);
-    const float margin = std::round(static_cast<float>(height) * 0.024F);
+    // Corner pill: tucked tightly in bottom-left so it never overlaps the
+    // bottom-left Reserve Item ring (which ends ~5.8% above the bottom edge),
+    // or top-left when configured by the title profile.
+    const auto hud =
+        Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(static_cast<float>(height));
     ImFont *font = ImGui::GetFont();
     const ImVec2 textSz = font != nullptr
-                              ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, fpsCounter.Text())
-                              : ImVec2(fontSize * 9.0F, fontSize);
-    const float pillH = fontSize + padY * 2.0F;
-    const float fpsMinY = titleProfile.FpsCounterTopLeft
-                              ? margin
-                              : std::round(static_cast<float>(height) - margin - bottomHudLift - pillH);
-    const ImVec2 pMin(margin, fpsMinY);
-    const ImVec2 pMax(pMin.x + textSz.x + padX * 2.0F, pMin.y + pillH);
+                              ? font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, fpsCounter.Text())
+                              : ImVec2(hud.FontSize * 9.0F, hud.FontSize);
+    const float pillW = textSz.x + hud.PadX * 2.0F;
+    const float pillH = hud.PillHeight;
+    const int fpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
+    const bool fpsRight = (fpsPos == 2);
+    const float fpsMinX = fpsRight
+                              ? std::round(static_cast<float>(width) - hud.MarginX - pillW)
+                              : hud.MarginX;
+    const float fpsMinY = (!fpsRight && titleProfile.FpsCounterTopLeft)
+                              ? hud.MarginY
+                              : std::round(static_cast<float>(height) - hud.MarginY - bottomHudLift - pillH);
+    const ImVec2 pMin(fpsMinX, fpsMinY);
+    const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
     const float radius = pillH * 0.35F;
     auto *drawList = ImGui::GetForegroundDrawList();
     drawList->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, 196), radius);
     drawList->AddRect(pMin, pMax, IM_COL32(255, 255, 255, 58), radius, 0, 1.0F);
-    const ImVec2 textPos(std::round(pMin.x + padX), std::round(pMin.y + padY));
-    drawList->AddText(font, fontSize, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
+    const ImVec2 textPos(std::round(pMin.x + hud.PadX), std::round(pMin.y + hud.PadY));
+    drawList->AddText(font, hud.FontSize, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
                       IM_COL32(0, 0, 0, 200), fpsCounter.Text());
-    drawList->AddText(font, fontSize, textPos, IM_COL32(255, 244, 110, 255), fpsCounter.Text());
+    drawList->AddText(font, hud.FontSize, textPos, IM_COL32(255, 244, 110, 255), fpsCounter.Text());
   }
   // Comparison cycle: the active variant in the corner while it runs.
   if (guiFrameActive && abCycleVisible) {
@@ -1371,16 +1370,16 @@ bool NativeA32WindowSession::RunFrame() {
     std::snprintf(abLabel, sizeof(abLabel), "test %u %s", abIndex,
                   Fast::PicaAbCycle::NameOfIndex(Fast::PicaAbCycle::GetConfig(), abIndex));
     // Corner label: stack alongside the FPS pill if it is visible.
+    const auto hud =
+        Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(static_cast<float>(height));
     const float abFont = std::max(16.0F, static_cast<float>(height) / 20.0F);
-    const float abMargin = std::round(static_cast<float>(height) * 0.024F);
-    const float fpsStack = fpsCounterOn
-                               ? (std::max(15.0F, std::round(static_cast<float>(height) / 36.0F)) * 1.56F +
-                                  std::round(static_cast<float>(height) * 0.036F))
+    const float fpsStack = (Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition() == 1)
+                               ? (hud.PillHeight + hud.Gap)
                                : 0.0F;
     const float abY = titleProfile.FpsCounterTopLeft
-                          ? (abMargin + fpsStack)
-                          : (static_cast<float>(height) - abFont * 1.5F - bottomHudLift - fpsStack);
-    const ImVec2 abPosition(abFont * 0.5F, abY);
+                          ? (hud.MarginY + fpsStack)
+                          : (static_cast<float>(height) - abFont * 1.5F - hud.MarginY - bottomHudLift - fpsStack);
+    const ImVec2 abPosition(hud.MarginX, abY);
     auto *abList = ImGui::GetForegroundDrawList();
     abList->AddText(ImGui::GetFont(), abFont, ImVec2(abPosition.x + 2.0F, abPosition.y + 2.0F),
                     IM_COL32(0, 0, 0, 200), abLabel);
