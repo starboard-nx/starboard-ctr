@@ -676,6 +676,18 @@ bool LoadNativeControlConfig(const std::filesystem::path& path,
                              NativeControlConfig* config,
                              std::string* error) {
   std::ifstream stream(path, std::ios::binary);
+#if defined(__SWITCH__)
+  if (!stream) {
+    std::filesystem::path backup = path;
+    backup += ".old";
+    std::error_code backupError;
+    if (std::filesystem::is_regular_file(backup, backupError) && !backupError) {
+      std::error_code restoreError;
+      std::filesystem::rename(backup, path, restoreError);
+      stream.open(restoreError ? backup : path, std::ios::binary);
+    }
+  }
+#endif
   if (!stream) {
     SetError(error, "cannot open native control config: " + path.string());
     return false;
@@ -806,12 +818,29 @@ bool SaveNativeControlConfig(const std::filesystem::path& path,
   std::error_code replaceError;
   std::filesystem::rename(temporary, path, replaceError);
 #if defined(__SWITCH__)
-  // Horizon's FS cannot rename over an existing file (EEXIST).
+  // Horizon's FS cannot rename over an existing file (EEXIST). Swap through a
+  // `.old` backup so a failure or power loss never leaves the user without a
+  // control config on disk.
   if (replaceError == std::errc::file_exists) {
-    std::error_code removeError;
-    std::filesystem::remove(path, removeError);
-    replaceError.clear();
-    std::filesystem::rename(temporary, path, replaceError);
+    std::filesystem::path backup = path;
+    backup += ".old";
+    std::error_code backupError;
+    std::filesystem::remove(backup, backupError);
+    backupError.clear();
+    std::filesystem::rename(path, backup, backupError);
+    if (backupError) {
+      replaceError = backupError;
+    } else {
+      replaceError.clear();
+      std::filesystem::rename(temporary, path, replaceError);
+      if (replaceError) {
+        std::error_code rollbackError;
+        std::filesystem::rename(backup, path, rollbackError);
+      } else {
+        std::error_code cleanupError;
+        std::filesystem::remove(backup, cleanupError);
+      }
+    }
   }
 #endif
   if (replaceError) {

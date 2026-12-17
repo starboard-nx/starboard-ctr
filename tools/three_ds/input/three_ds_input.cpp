@@ -657,32 +657,30 @@ std::int16_t SelectConfiguredStickAxis(AnalogStick stick,
     return 0;
 }
 
-float NormalizedHostAxis(std::int16_t value,
-                         std::int32_t deadZonePercent) noexcept {
-    constexpr float kHostMaximum = 32767.0F;
-    const float threshold =
-        kHostMaximum *
-        static_cast<float>(std::clamp(deadZonePercent, 0, 95)) / 100.0F;
-    const float signedValue = static_cast<float>(value);
-    const float magnitude = std::min(std::abs(signedValue), kHostMaximum);
-    if (magnitude <= threshold) {
-        return 0.0F;
-    }
-    const float normalized =
-        (magnitude - threshold) / (kHostMaximum - threshold);
-    return std::copysign(normalized, signedValue);
-}
-
 std::array<float, 2> ResolveRawCStick(
     const MappingConfig& config,
     const PhysicalInputState& physical) noexcept {
+    constexpr double kHostAxisMaximum = 32767.0;
+    const double nx =
+        std::clamp(static_cast<double>(physical.RightStickX) / kHostAxisMaximum,
+                   -1.0, 1.0);
+    const double ny =
+        std::clamp(static_cast<double>(physical.RightStickY) / kHostAxisMaximum,
+                   -1.0, 1.0);
+    const double radius = std::hypot(nx, ny);
+    const double deadZone =
+        static_cast<double>(std::clamp(config.CStickDeadZonePercent, 0, 95)) /
+        100.0;
+    if (radius <= deadZone || radius == 0.0) {
+        return {0.0F, 0.0F};
+    }
+    const double rescaled = (radius - deadZone) / (1.0 - deadZone);
+    const double scale = rescaled / radius;
+    const double outX = std::clamp(nx * scale, -1.0, 1.0);
+    const double outY = std::clamp(ny * scale, -1.0, 1.0);
     return {
-        NormalizedHostAxis(physical.RightStickX,
-                           config.CStickDeadZonePercent) *
-            static_cast<float>(kNativeStickMaximum),
-        NormalizedHostAxis(physical.RightStickY,
-                           config.CStickDeadZonePercent) *
-            static_cast<float>(kNativeStickMaximum),
+        static_cast<float>(outX * static_cast<double>(kNativeStickMaximum)),
+        static_cast<float>(outY * static_cast<double>(kNativeStickMaximum)),
     };
 }
 
@@ -831,12 +829,14 @@ ResolvedMotion ResolveMotion(const MappingConfig& config,
             VirtualMotionState temporary;
             auto& state = virtualMotion ? *virtualMotion : temporary;
             auto owner = state.AutomaticOwner;
+            const auto rightIntent = ResolveRawCStick(config, physical);
+            const auto leftIntent = ConvertHostStickToNativeRadial(
+                physical.LeftStickX, physical.LeftStickY,
+                config.CirclePadDeadZonePercent);
             const bool controllerIntent =
                 (physical.ControllerPressed | (physical.ControllerButtons & ~state.PreviousControllerButtons)) != 0 ||
-                ConvertHostAxisToNative(physical.RightStickX, config.CStickDeadZonePercent) != 0 ||
-                ConvertHostAxisToNative(physical.RightStickY, config.CStickDeadZonePercent) != 0 ||
-                ConvertHostAxisToNative(physical.LeftStickX, config.CirclePadDeadZonePercent) != 0 ||
-                ConvertHostAxisToNative(physical.LeftStickY, config.CirclePadDeadZonePercent) != 0;
+                rightIntent[0] != 0.0F || rightIntent[1] != 0.0F ||
+                leftIntent[0] != 0 || leftIntent[1] != 0;
             if (physical.MouseDeltaX != 0 || physical.MouseDeltaY != 0) owner = VirtualMotionState::Owner::Mouse;
             else if (controllerIntent) owner = VirtualMotionState::Owner::Controller;
             else if (owner == VirtualMotionState::Owner::None)
