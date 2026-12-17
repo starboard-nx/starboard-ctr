@@ -1242,9 +1242,12 @@ bool NativeA32WindowSession::RunFrame() {
   if (titleProfile.BottomScreenPictureInPicture) {
     if (bottomScreenStyleLast < 0) {
       bottomScreenStyleLast = bottomScreenStyleNow;
-      if (titleProfile.BottomScreenCenteredOverlay &&
-          titleProfile.BottomScreenOverlayMinBootDraws > 0U &&
-          widescreenFilterStorage.has_value()) {
+      if (bottomScreenAutoHiddenAfterBoot) {
+        bottomScreenBootMenuOpened = true;
+        bottomScreenPictureInPictureVisible = (bottomScreenStyleNow != 0);
+      } else if (titleProfile.BottomScreenCenteredOverlay &&
+                 titleProfile.BottomScreenOverlayMinBootDraws > 0U &&
+                 widescreenFilterStorage.has_value()) {
         bottomScreenBootMenuOpened = false;
         bottomScreenPictureInPictureVisible = !useCenteredOverlayLayout;
       } else {

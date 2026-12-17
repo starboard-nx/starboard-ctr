@@ -4233,6 +4233,18 @@ void TestCtrWidescreenFilter() {
                 "SetFilterSkipsRightEye(true) must drop right-eye upper draw even with LowerHudComposeEnabled=false");
         Require(skipBatch.Draws.size() == 2U && skipBatch.DisplayTransfers.size() == 2U,
                 "SetFilterSkipsRightEye(true) must emit only left upper + lower draws/transfers");
+
+        // Frame 3: horizontally padded bottom dialogue banner ([-56..456, 117..245])
+        // still counts as UpperBottomDialogActive even when width exceeds 400px,
+        // while a fullscreen fade ([0..400, 0..240]) does not.
+        Require(upperFilter.SubmitDrawPacket(
+                    makeUpperPerspRect(-56.0F, 117.0F, 456.0F, 245.0F, true, 0x1F40U, 128U, 256U)),
+                "frame 3 wide bottom dialogue draw");
+        Require(upperFilter.SubmitDisplayTransfer(upperXfer, &deferred), "frame 3 left xfer");
+        Require(upperFilter.UpperBottomDialogActive(),
+                "horizontally padded bottom dialogue box must set UpperBottomDialogActive=true");
+        Require(upperFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "frame 3 lower xfer");
+        (void)queue.TakePendingBatch();
     }
 }
 

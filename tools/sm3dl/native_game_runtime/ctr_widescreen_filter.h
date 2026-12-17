@@ -307,7 +307,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mDebugDumpThisPass = false;
             }
             ++mLowerTransferCount;
-            if (mDebugLog && mDebugDumpsRemaining > 0U && (mLowerTransferCount % 120U) == 0U) {
+            if (mDebugLog && mDebugDumpsRemaining > 0U &&
+                (mLowerTransferCount == 20U || (mLowerTransferCount % 120U) == 0U)) {
                 mDebugDumpThisPass = true;
                 --mDebugDumpsRemaining;
             }
@@ -897,8 +898,25 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     }
                     NoteUpperUiBounds(left, right, top, bottom);
                     NoteUpperPassOverlayBounds(left, right, top, bottom);
-                    if (const auto* matched = MatchUpperHudRegion(
-                            registers, left, right, top, bottom, isDepthlessColorOverlay)) {
+                    const auto* matched = MatchUpperHudRegion(
+                        registers, left, right, top, bottom, isDepthlessColorOverlay);
+                    if (mDebugLog && mDebugDumpThisPass && mUpperTransfersThisFrame == 0U) {
+                        const uint32_t tex0 = registers[0x085U];
+                        const uint32_t tex0Dim = registers[0x082U];
+                        const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
+                        const uint32_t tex0H = tex0Dim & 0x7FFU;
+                        const bool textured = (registers[0x080U] & 0x07U) != 0U;
+                        std::fprintf(stderr,
+                                     "SM3DL_UPPER_HUD_DEBUG persp rect=[%.1f,%.1f..%.1f,%.1f] sz=%.1fx%.1f "
+                                     "tex0=%08x(%ux%u) tex=%d wide_ov=%d match=%d\n",
+                                     static_cast<double>(left), static_cast<double>(top),
+                                     static_cast<double>(right), static_cast<double>(bottom),
+                                     static_cast<double>(right - left), static_cast<double>(bottom - top),
+                                     tex0, tex0W, tex0H, textured ? 1 : 0,
+                                     mUpperWideOverlaySeenThisPass ? 1 : 0,
+                                     matched != nullptr ? 1 : 0);
+                    }
+                    if (matched != nullptr) {
                         ApplyUpperHudRelocation(*matched, static_cast<uint8_t>(rows.FirstRow + 1U), true);
                         return true;
                     }
@@ -955,11 +973,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         if (!(drawW > 0.0F && drawH > 0.0F)) {
             return;
         }
-        if (drawW >= 200.0F && drawW < 388.0F && drawH >= 48.0F) {
+        if (drawW >= 200.0F && drawH >= 48.0F && drawH < 210.0F) {
             mUpperWideOverlaySeenThisPass = true;
         }
         if (mUpperTransfersThisFrame == 0U &&
-            drawW >= 180.0F && drawW < 388.0F && drawH >= 42.0F && bottom >= 165.0F) {
+            drawW >= 180.0F && drawH >= 42.0F && drawH < 210.0F &&
+            top >= 40.0F && bottom >= 165.0F) {
             mUpperBottomDialogSeenThisPass = true;
         }
     }

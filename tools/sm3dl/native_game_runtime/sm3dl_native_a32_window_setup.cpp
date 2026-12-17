@@ -1530,6 +1530,10 @@ void NativeA32WindowSession::Setup() {
     RestoreSavestatePicaColorTargets(restoredRuntime);
     RestoreSavestatePicaPresentationState(restoredRuntime);
     RestoreSavestatePicaVisualReplayState(restoredRuntime);
+    if (titleProfile.BottomScreenAutoHideAfterBoot) {
+      bottomScreenAutoHiddenAfterBoot = true;
+      bottomScreenBootMenuOpened = true;
+    }
     ++savestateStats.LoadCount;
     savestateStats.LoadBytes += ioResult.FileBytes;
     savestateStats.LoadSeconds += FastSecondsSince(phaseStart);

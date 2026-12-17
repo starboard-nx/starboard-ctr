@@ -3801,7 +3801,7 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
                     const float capW = drawKeyCap(tMin.x + padX, midY, capH, tabs[i].Key,
                                                   ScaleAlpha(theme.BadgeBg, 0.90F * ease),
                                                   ScaleAlpha(theme.BadgeBorder, 0.85F * ease),
-                                                  ScaleAlpha(theme.ControlText, ease));
+                                                  ScaleAlpha(ContrastTextOn(theme.BadgeBg), ease));
                     DrawBodyText(list, fonts, lblSz,
                                  ImVec2(std::round(tMin.x + padX + capW + capGap),
                                         std::round(midY - lblSz * 0.52F)),
@@ -3862,7 +3862,7 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
 
         const ImU32 bBg = ScaleAlpha(theme.BadgeBg, ease);
         const ImU32 bBorder = ScaleAlpha(theme.BadgeBorder, ease);
-        const ImU32 bInk = ScaleAlpha(theme.ControlText, ease);
+        const ImU32 bInk = ScaleAlpha(ContrastTextOn(theme.BadgeBg), ease);
         const ImU32 lCol = ScaleAlpha(theme.Text, ease);
         const ImU32 sepCol = ScaleAlpha(theme.NoteText, ease);
         float x = fMin.x + padX;
