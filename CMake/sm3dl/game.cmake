@@ -95,6 +95,16 @@ add_executable(sm3dl_hitch_recorder_tests EXCLUDE_FROM_ALL
 target_compile_features(sm3dl_hitch_recorder_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(sm3dl_hitch_recorder_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
+# Startup rotating session logs (sm3dl_session_log_rotation.h; header-only).
+add_executable(sm3dl_session_log_rotation_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/sm3dl_session_log_rotation_tests.cpp
+)
+target_compile_features(sm3dl_session_log_rotation_tests PRIVATE cxx_std_20)
+target_include_directories(sm3dl_session_log_rotation_tests PRIVATE
+    tools/sm3dl/native_game_runtime
+)
+sm3dl_target_defaults(sm3dl_session_log_rotation_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
 # Adaptive pacer-wait step pre-preparation policy (header-only).
 add_executable(sm3dl_native_step_preprepare_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_step_preprepare_tests.cpp

@@ -463,7 +463,8 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
             const bool isSaveFile =
                 object->Type == "client_session:file:savedata";
             if (isRomFsFile) {
-                if (mConfig.Filesystem == nullptr &&
+                if (mConfig.RomFsOverride == nullptr &&
+                    mConfig.Filesystem == nullptr &&
                     mConfig.RomFsImagePath.empty()) {
                     throw std::runtime_error(
                         "RomFS kernel object has no configured image");
@@ -472,10 +473,19 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                 // RomFS path is an identity hint, not authority to open an
                 // arbitrary host file; bind this object to the configured
                 // process image before applying the normal path validation.
-                object->FilePath =
-                    mConfig.Filesystem != nullptr
-                        ? std::filesystem::path(mConfig.RomFsContentPath)
-                        : mConfig.RomFsImagePath;
+                if (mConfig.RomFsOverride != nullptr) {
+                    object->FilePath =
+                        !mConfig.RomFsImagePath.empty()
+                            ? mConfig.RomFsImagePath
+                            : (!mConfig.RomFsContentPath.empty()
+                                   ? std::filesystem::path(mConfig.RomFsContentPath)
+                                   : std::filesystem::path("layered_romfs"));
+                } else {
+                    object->FilePath =
+                        mConfig.Filesystem != nullptr
+                            ? std::filesystem::path(mConfig.RomFsContentPath)
+                            : mConfig.RomFsImagePath;
+                }
             }
             // Replacement system data archive: the path only identifies the title;
             // the bytes come from the binary, never from disk.
@@ -489,18 +499,20 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                 }
             }
             // ExeFS section (SelfNCCH): the path only names the section; the bytes
-            // come from NativeA32CtrHostConfig::ExeFsDirectory.
+            // come from ExeFsOverrideDirectories (highest priority first) or
+            // NativeA32CtrHostConfig::ExeFsDirectory.
             std::optional<std::vector<uint8_t>> exeFsSection;
             if (object->Type == kExeFsSectionFileType) {
                 const std::string path = object->FilePath.generic_string();
                 const std::string name = path.starts_with("exefs/") ? path.substr(6) : "";
                 if (name == "icon" || name == "banner" || name == "logo")
-                    exeFsSection = ReadCtrExeFsSection(mConfig.ExeFsDirectory, name);
+                    exeFsSection = ReadCtrExeFsSection(name);
                 if (!exeFsSection) {
                     throw std::runtime_error("ExeFS section kernel object is unknown");
                 }
             }
             if (mConfig.Filesystem == nullptr && !systemArchive && !exeFsSection &&
+                !(isRomFsFile && mConfig.RomFsOverride != nullptr) &&
                 !validFilePath(object->FilePath)) {
                 throw std::runtime_error(
                     "kernel object file path is incompatible");
@@ -511,9 +523,18 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
             object->FileClosed = encoded.value("file_closed", false);
             object->SaveJournalWriter = encoded.value("save_journal_writer", uint64_t{0});
             object->FilePriority = encoded.value("file_priority", uint32_t{0});
-            if (isRomFsFile && (object->FileOffset != mConfig.RomFsImageOffset ||
-                                object->FileSize != mConfig.RomFsImageSize)) {
-                throw std::runtime_error("restored RomFS service view is incompatible");
+            if (isRomFsFile) {
+                if (mConfig.RomFsOverride != nullptr) {
+                    if (object->FileOffset != 0U ||
+                        object->FileSize != mConfig.RomFsOverride->Size()) {
+                        throw std::runtime_error(
+                            "restored RomFS override view is incompatible");
+                    }
+                } else if (object->FileOffset != mConfig.RomFsImageOffset ||
+                           object->FileSize != mConfig.RomFsImageSize) {
+                    throw std::runtime_error(
+                        "restored RomFS service view is incompatible");
+                }
             }
             if (exeFsSection) {
                 if (object->FileOffset != 0U || object->FileSize != exeFsSection->size()) {
@@ -530,6 +551,16 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                 if (!object->FileClosed) {
                     object->FileBackend =
                         std::make_shared<NativeA32CtrMemoryFile>(systemArchive->RomFs);
+                }
+            } else if (isRomFsFile && mConfig.RomFsOverride != nullptr) {
+                const uint64_t overrideSize = mConfig.RomFsOverride->Size();
+                if (object->FileOffset > overrideSize ||
+                    object->FileSize > overrideSize - object->FileOffset) {
+                    throw std::runtime_error(
+                        "restored RomFS range exceeds its layered backing file");
+                }
+                if (!object->FileClosed) {
+                    object->FileBackend = mConfig.RomFsOverride;
                 }
             } else if (!object->FileClosed && mConfig.Filesystem != nullptr && (isRomFsFile || isSaveFile)) {
                 uint32_t openFlags = 0U;

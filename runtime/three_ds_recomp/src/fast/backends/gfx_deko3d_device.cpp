@@ -36,10 +36,26 @@ std::deque<std::string> gLogQueue;
 std::thread gLogThread;
 bool gLogStop = false;
 bool gLogTruncated = false;  // writer thread (or FlushLog with it stopped)
+uint64_t gLogBytesWritten = 0U;
+constexpr uint64_t kMaxDeko3dLogBytes = 4ULL * 1024ULL * 1024ULL;
 
 void WriteLogLines(std::deque<std::string>& lines) {
+    if (lines.empty()) {
+        return;
+    }
     const std::string logPath = SwitchPath("logs/deko3d.txt");
+    if (gLogTruncated && gLogBytesWritten >= kMaxDeko3dLogBytes) {
+        const std::string rotatedPath = SwitchPath("logs/deko3d.1.txt");
+        // Horizon FAT32 rename fails if destination already exists.
+        (void)std::remove(rotatedPath.c_str());
+        (void)std::rename(logPath.c_str(), rotatedPath.c_str());
+        gLogTruncated = false;
+        gLogBytesWritten = 0U;
+    }
     FILE* file = std::fopen(logPath.c_str(), gLogTruncated ? "a" : "w");
+    if (!gLogTruncated) {
+        gLogBytesWritten = 0U;
+    }
     gLogTruncated = true;
     if (file == nullptr) {
         lines.clear();
@@ -48,6 +64,7 @@ void WriteLogLines(std::deque<std::string>& lines) {
     for (const std::string& line : lines) {
         std::fputs(line.c_str(), file);
         std::fputc('\n', file);
+        gLogBytesWritten += line.size() + 1U;
     }
     std::fclose(file);
     lines.clear();

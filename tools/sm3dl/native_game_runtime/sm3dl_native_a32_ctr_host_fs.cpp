@@ -511,6 +511,22 @@ NativeA32HostResult NativeA32CtrHostServices::OpenCtrSystemArchiveRomFs(
 }
 
 uint32_t NativeA32CtrHostServices::OpenTitleRomFsFile() {
+    if (mConfig.RomFsOverride != nullptr) {
+        if (mConfig.RomFsOverride->Size() == 0U) {
+            return 0U;
+        }
+        auto file = std::make_shared<KernelObject>();
+        file->Type = "client_session:file:romfs";
+        file->FilePath = !mConfig.RomFsImagePath.empty()
+                             ? mConfig.RomFsImagePath
+                             : (!mConfig.RomFsContentPath.empty()
+                                    ? std::filesystem::path(mConfig.RomFsContentPath)
+                                    : std::filesystem::path("layered_romfs"));
+        file->FileOffset = 0U;
+        file->FileSize = mConfig.RomFsOverride->Size();
+        file->FileBackend = mConfig.RomFsOverride;
+        return CreateHandle(file);
+    }
     if (mConfig.RomFsImageSize == 0U ||
         (mConfig.Filesystem == nullptr && mConfig.RomFsImagePath.empty())) {
         return 0U;
@@ -540,12 +556,25 @@ uint32_t NativeA32CtrHostServices::OpenTitleRomFsFile() {
 std::optional<std::vector<uint8_t>> ReadCtrExeFsSection(const std::filesystem::path& directory,
                                                         std::string_view name) {
     if (directory.empty()) return std::nullopt;
-    std::ifstream input(directory / std::string(name), std::ios::binary);
+    const auto filePath = directory / std::string(name);
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(filePath, error) || error) return std::nullopt;
+    std::ifstream input(filePath, std::ios::binary);
     if (!input) return std::nullopt;
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),
                                std::istreambuf_iterator<char>());
     if (input.bad()) return std::nullopt;
     return bytes;
+}
+
+std::optional<std::vector<uint8_t>>
+NativeA32CtrHostServices::ReadCtrExeFsSection(std::string_view name) const {
+    for (const auto& overrideDir : mConfig.ExeFsOverrideDirectories) {
+        if (auto bytes = Sm3dlNativeGame::ReadCtrExeFsSection(overrideDir, name); bytes) {
+            return bytes;
+        }
+    }
+    return Sm3dlNativeGame::ReadCtrExeFsSection(mConfig.ExeFsDirectory, name);
 }
 
 NativeA32HostResult NativeA32CtrHostServices::OpenSelfNcchFile(
@@ -592,7 +621,7 @@ NativeA32HostResult NativeA32CtrHostServices::OpenSelfNcchFile(
         if (name != "icon" && name != "banner" && name != "logo") {
             return reply(kFsInvalidPath, 0U, "ExeFS:Unknown");
         }
-        auto bytes = ReadCtrExeFsSection(mConfig.ExeFsDirectory, name);
+        auto bytes = ReadCtrExeFsSection(name);
         if (!bytes) {
             return reply(kFsExeFsSectionNotFound, 0U, "ExeFS:" + name + ":NotFound");
         }
@@ -801,9 +830,11 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                 (pathType == 0U || pathType == 5U) && pathReserved0 == 0U &&
                 pathReserved1 == 0U;
             const bool opensRomFs = requestsRomFs &&
-                                    mConfig.RomFsImageSize != 0U &&
-                                    (mConfig.Filesystem != nullptr ||
-                                     !mConfig.RomFsImagePath.empty());
+                                    ((mConfig.RomFsOverride != nullptr &&
+                                      mConfig.RomFsOverride->Size() != 0U) ||
+                                     (mConfig.RomFsImageSize != 0U &&
+                                      (mConfig.Filesystem != nullptr ||
+                                       !mConfig.RomFsImagePath.empty())));
             if (words[1] == kCtrNcchArchiveId) {
                 return OpenCtrSystemArchiveRomFs(state, memory, commandBuffer, sessionType,
                                                  std::move(event), words);

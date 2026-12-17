@@ -1,0 +1,210 @@
+#pragma once
+
+#include "sm3dl_native_a32_ctr_host.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Sm3dlNativeGame {
+
+// Describes a discovered enabled mod directory under the mods root.
+struct CtrModDescriptor {
+    std::string Name;
+    std::filesystem::path RootDirectory;
+    std::filesystem::path RomFsDirectory;  // Empty if <mod>/romfs does not exist.
+    std::filesystem::path ExeFsDirectory;  // Empty if <mod>/exefs does not exist.
+};
+
+// Build options for DiscoverAndBuildCtrMods / CtrLayeredRomFs.
+struct CtrLayeredRomFsBuildOptions {
+    std::filesystem::path BaseRomFsPath;
+    uint64_t BaseRomFsOffset = 0;
+    uint64_t BaseRomFsSize = 0;  // 0 uses the remainder of BaseRomFsPath from BaseRomFsOffset.
+    std::filesystem::path ModsDirectory;
+    std::filesystem::path ModsConfigPath;  // Optional config/mods.json.
+    // Optional pre-opened base RomFS file (takes precedence over BaseRomFsPath I/O).
+    std::shared_ptr<NativeA32CtrFile> BaseRomFsFile;
+};
+
+class CtrLayeredRomFs;
+
+// Full discovery result, including ExeFS override directories even when no
+// enabled mod overrides any RomFS entries (in which case RomFs is nullptr).
+struct CtrLayeredRomFsDiscoveryResult {
+    std::shared_ptr<CtrLayeredRomFs> RomFs;
+    std::vector<std::filesystem::path> ExeFsOverrideDirectories;  // Highest priority first.
+    std::vector<std::string> ActiveModNames;                      // Apply order (lowest -> highest).
+    uint64_t Fingerprint = 0;
+};
+
+// Computes the CTR IVFC Level-3 RomFS path hash for a directory or file entry.
+uint32_t CalcCtrRomFsPathHash(uint32_t parentOffset, std::u16string_view name) noexcept;
+
+// Computes the standard CTR RomFS hash table bucket count for `entryCount` entries.
+uint32_t CalcCtrRomFsHashBucketCount(uint32_t entryCount) noexcept;
+
+// Standard IEEE 802.3 CRC-32 (used for BPS patch validation).
+uint32_t CalcCtrCrc32(std::span<const uint8_t> data) noexcept;
+
+// Applies an IPS ("PATCH", 24-bit offsets) or IPS32 ("IPS32", 32-bit offsets)
+// binary patch (including RLE records and optional truncation tail) to `source`.
+bool ApplyIpsPatch(std::span<const uint8_t> source, std::span<const uint8_t> patch,
+                   std::vector<uint8_t>* output, std::string* error = nullptr);
+
+// Applies a BPS ("BPS1") binary patch to `source`, verifying patch, source, and
+// target CRC-32 checksums.
+bool ApplyBpsPatch(std::span<const uint8_t> source, std::span<const uint8_t> patch,
+                   std::vector<uint8_t>* output, std::string* error = nullptr);
+
+// Discovers enabled mods from `modsRoot` and optional `modsConfigPath`.
+//
+// Priority order (apply order, lowest -> highest; later entries override earlier):
+// - When `modsConfigPath` exists as a regular file, reads JSON:
+//     * `{"enabled": ["modA", "modB"]}` -> applies modA, then modB (modB wins).
+//     * `{"mods": [{"name": "modA", "enabled": true}, ...]}` -> applies enabled
+//       entries in listed order (later entry wins).
+//     * Optional `"mods_enabled": false` disables all mods.
+// - When `modsConfigPath` is empty or does not exist, enables all non-hidden
+//   subdirectories of `modsRoot` sorted lexicographically (later entry wins).
+std::vector<CtrModDescriptor> DiscoverCtrMods(const std::filesystem::path& modsRoot,
+                                              const std::filesystem::path& modsConfigPath = {},
+                                              std::string* error = nullptr);
+
+// Collects existing `<mod>/exefs` directories ordered highest priority first
+// (reverse of apply order), suitable for NativeA32CtrHostConfig::ExeFsOverrideDirectories.
+std::vector<std::filesystem::path>
+CollectCtrExeFsOverrideDirectories(const std::vector<CtrModDescriptor>& enabledMods);
+
+// Virtual IVFC Level-3 RomFS backing file that overlays loose mod files,
+// sidecar .ips/.bps patches, and .delete markers on top of a base CTR RomFS
+// without copying or repacking unmodified file payloads.
+//
+// Reads in [0, MetadataSize()) are served directly from the rebuilt Level-3
+// header/hash/metadata buffer; reads in [MetadataSize(), Size()) are dispatched
+// via binary search over 16-byte-aligned extents (base RomFS, host overlay
+// files via an 8-slot LRU stream cache, or in-memory patched buffers) with
+// alignment padding zero-filled.
+class CtrLayeredRomFs final : public NativeA32CtrFile {
+  public:
+    enum class ExtentSource : uint8_t {
+        BaseRomFs,
+        HostFile,
+        MemoryBuffer,
+    };
+
+    struct RomFsExtent {
+        uint64_t VirtualOffset = 0;
+        uint64_t Length = 0;
+        ExtentSource Source = ExtentSource::BaseRomFs;
+        uint64_t SourceOffset = 0;  // BaseRomFs: absolute byte offset in base image.
+        size_t SourceIndex = 0;     // HostFile / MemoryBuffer index.
+    };
+
+    ~CtrLayeredRomFs() override = default;
+
+    // Builds a layered RomFS directly from explicit options and an already
+    // discovered enabled mod list. Returns nullptr without error if no enabled
+    // mod contains any romfs/ entries (fast-path bypass).
+    static std::shared_ptr<CtrLayeredRomFs>
+    Build(const CtrLayeredRomFsBuildOptions& options,
+          const std::vector<CtrModDescriptor>& enabledMods,
+          std::string* error = nullptr);
+
+    bool Read(uint64_t offset, std::span<uint8_t> destination,
+              uint32_t* returnedSize) override;
+    bool Write(uint64_t offset, std::span<const uint8_t> data,
+               uint32_t* writtenSize) override;
+    bool Resize(uint64_t size) override;
+    uint64_t Size() const noexcept override { return mTotalSize; }
+
+    // FNV-1a-64 fingerprint over active mod names, relative paths, sizes, and mtimes.
+    uint64_t Fingerprint() const noexcept { return mFingerprint; }
+
+    // Checks enabled mods' `exefs/<sectionName>` in reverse priority order
+    // (highest priority first) for standard ExeFS sections ("icon", "banner", "logo").
+    std::optional<std::filesystem::path>
+    ResolveExeFsOverride(std::string_view sectionName) const;
+
+    // Existing `<mod>/exefs` directories ordered highest priority first.
+    const std::vector<std::filesystem::path>& ExeFsOverrideDirectories() const noexcept {
+        return mExeFsOverrideDirectories;
+    }
+
+    const std::vector<std::string>& ActiveModNames() const noexcept {
+        return mActiveModNames;
+    }
+
+    size_t ActiveModCount() const noexcept { return mActiveModNames.size(); }
+    size_t OverriddenFileCount() const noexcept { return mOverriddenFileCount; }
+    size_t AddedFileCount() const noexcept { return mAddedFileCount; }
+    size_t DeletedFileCount() const noexcept { return mDeletedFileCount; }
+    size_t PatchedFileCount() const noexcept { return mPatchedFileCount; }
+    size_t MetadataSize() const noexcept { return mMetadata.size(); }
+    size_t ExtentCount() const noexcept { return mExtents.size(); }
+
+  private:
+    CtrLayeredRomFs() = default;
+
+    bool ReadBaseRomFsBytes(uint64_t absoluteOffset, std::span<uint8_t> dst);
+    bool ReadHostFileBytes(size_t pathIndex, uint64_t fileOffset,
+                           std::span<uint8_t> dst);
+
+    struct CachedHostStream {
+        size_t PathIndex = static_cast<size_t>(-1);
+        uint64_t LastUse = 0;
+        std::ifstream Stream;
+    };
+    static constexpr size_t kHostStreamCacheSlots = 8U;
+
+    std::filesystem::path mBaseRomFsPath;
+    std::shared_ptr<NativeA32CtrFile> mBaseRomFsFile;
+    std::ifstream mBaseStream;
+    std::mutex mBaseStreamMutex;
+
+    std::vector<uint8_t> mMetadata;
+    std::vector<RomFsExtent> mExtents;
+    uint64_t mTotalSize = 0;
+
+    std::vector<std::filesystem::path> mHostFilePaths;
+    std::vector<std::vector<uint8_t>> mMemoryBuffers;
+
+    std::array<CachedHostStream, kHostStreamCacheSlots> mHostStreamCache{};
+    uint64_t mHostStreamUseCounter = 0;
+    std::mutex mHostStreamMutex;
+
+    std::vector<std::string> mActiveModNames;
+    std::vector<std::filesystem::path> mExeFsOverrideDirectories;
+    uint64_t mFingerprint = 0;
+    size_t mOverriddenFileCount = 0;
+    size_t mAddedFileCount = 0;
+    size_t mDeletedFileCount = 0;
+    size_t mPatchedFileCount = 0;
+};
+
+// Discovers enabled mods and builds the virtual IVFC Level-3 LayeredFS if any
+// enabled mod modifies romfs/. Returns nullptr on fast-path bypass (no romfs/
+// mod entries) or on error (check `error`).
+std::shared_ptr<CtrLayeredRomFs> DiscoverAndBuildCtrLayeredRomFs(
+    const std::filesystem::path& baseRomFsPath, uint64_t baseRomFsOffset,
+    uint64_t baseRomFsSize, const std::filesystem::path& modsRoot,
+    const std::filesystem::path& modsConfigPath = {},
+    std::string* error = nullptr,
+    std::vector<std::filesystem::path>* exeFsOverrideDirectoriesOut = nullptr);
+
+// Full discovery + build entrypoint returning both RomFS override (or nullptr
+// on fast-path bypass) and ExeFS override directories (even for ExeFS-only mods).
+CtrLayeredRomFsDiscoveryResult
+DiscoverAndBuildCtrMods(const CtrLayeredRomFsBuildOptions& options,
+                        std::string* error = nullptr);
+
+} // namespace Sm3dlNativeGame

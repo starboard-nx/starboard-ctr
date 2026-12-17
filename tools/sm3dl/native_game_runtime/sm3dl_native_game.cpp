@@ -28,6 +28,7 @@
 #include "sm3dl_native_game_launch_profile.h"
 #include "sm3dl_product_info.h"
 #include "sm3dl_native_a32_window.h"
+#include "sm3dl_session_log_rotation.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
 #include "sm3dl_title_hooks.h"
@@ -291,6 +292,13 @@ int main(int argc, char** argv) {
             std::error_code dirError;
             std::filesystem::create_directories(titleId.SwitchPath(sub), dirError);
         }
+        // Rotate previous session logs (stderr.log, deko3d.txt, glthread.txt,
+        // <AppId>.log) and archive boot-status.txt before opening any log files.
+        Sm3dlNativeGame::RotateSessionLogsAtStartup(
+            std::filesystem::path(titleId.SwitchPath("logs")),
+            std::filesystem::path(titleId.SwitchPath("boot-status.txt")),
+            std::string(titleId.AppId) + ".log",
+            5U);
         // The logs that every run appends to stay bounded on the card: one
         // over 8 MiB becomes NAME.old.txt (the previous old one is removed),
         // so each takes at most about twice that (public testers play for
