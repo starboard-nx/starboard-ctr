@@ -20,15 +20,22 @@
 // (sm3dl_native_settings_menu_runtime.cpp), so it has a unit test
 // (sm3dl_native_settings_menu_tests.cpp).
 
+#include "starboard_title_hooks.h"
+
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Sm3dlNativeGame::SettingsMenu {
 
 enum class Applies : uint8_t { Now, NextStart };
+
+enum class RowSource : uint8_t { BuiltIn, TitleSetting, TitleCheat };
 
 struct Value {
     std::string Name;                    // shown
@@ -37,6 +44,8 @@ struct Value {
     // (the effective state of the cycle's bits for the row). For a row whose
     // value is a runtime value of the caller, 0.
     uint32_t CycleState = 0;
+    // Optional packed RGBA8888 colour swatch rendered in the stepper pill (0 = none).
+    uint32_t SwatchRgba32 = 0U;
 };
 
 struct Row {
@@ -50,11 +59,14 @@ struct Row {
     // Not listed (a setting with no downside at its default; its file still
     // works): the menu skips it.
     bool Hidden = false;
-    // Optional category tab name ("Display", "Controls", "Audio", "System").
+    // Optional category tab name ("Display", "Appearance", "Controls", "Audio", "System").
     // Empty keeps flat uncategorised menu behaviour.
     std::string Category;
     // Optional one-line description displayed above the footer when selected.
     std::string Description;
+    // Origin of the row (routes TitleHooks::Settings / Cheats callbacks strictly
+    // to rows owned by each provider).
+    RowSource Source = RowSource::BuiltIn;
 };
 
 struct Buttons {
@@ -330,7 +342,7 @@ class Menu {
         }
         return false;
     }
-    [[nodiscard]] const Row* Find(const std::string& key) const noexcept {
+    [[nodiscard]] const Row* Find(std::string_view key) const noexcept {
         for (const auto& row : mRows) {
             if (row.Key == key) return &row;
         }
@@ -416,5 +428,225 @@ class Menu {
     double mAdjustSeconds = 0.0;
     int mAdjustRepeats = 0;
 };
+
+struct RowPlacement {
+    std::string Key;
+    std::string Category;
+    std::string Description;
+};
+
+struct TitleRowPlacement {
+    std::string Key;
+    std::string Category;
+    std::string Description;
+    bool Placed = false;
+};
+
+// Builds a SettingsMenu::Row from a per-title TitleSettingRowSpec and optional
+// persisted setting text (config file line or environment variable value).
+[[nodiscard]] inline Row BuildTitleSettingRow(const StarboardCtr::TitleSettingRowSpec& spec,
+                                              const std::optional<std::string>& savedText,
+                                              std::string_view defaultCategory = "Display",
+                                              RowSource source = RowSource::TitleSetting) {
+    Row row;
+    row.Key = std::string(spec.Key);
+    row.File = std::string(spec.File.empty() ? spec.Key : spec.File);
+    row.Label = std::string(spec.Label);
+    row.Category = std::string(spec.Category.empty() ? defaultCategory : spec.Category);
+    row.Description = std::string(spec.Description);
+    row.Source = source;
+    row.When = Applies::Now;
+    if (spec.Options.empty()) {
+        const bool configuredOn = savedText.has_value() && (savedText->empty() || (*savedText)[0] != '0');
+        row.Values = {
+            Value{"off", std::nullopt, 0U, 0U},
+            Value{"on", std::string("1"), 0U, 0U},
+        };
+        row.Configured = row.Current = configuredOn ? 1 : 0;
+        return row;
+    }
+    row.Values.reserve(spec.Options.size());
+    for (const auto& opt : spec.Options) {
+        row.Values.push_back(Value{
+            std::string(opt.Name),
+            opt.FileValue.has_value() ? std::optional<std::string>(std::string(*opt.FileValue)) : std::nullopt,
+            0U,
+            opt.SwatchRgba32,
+        });
+    }
+    int value = 0;
+    if (savedText.has_value() && !savedText->empty()) {
+        std::string trimmed = *savedText;
+        while (!trimmed.empty() && (trimmed.back() == '\r' || trimmed.back() == '\n' ||
+                                    trimmed.back() == ' ' || trimmed.back() == '\t')) {
+            trimmed.pop_back();
+        }
+        size_t start = 0U;
+        while (start < trimmed.size() && (trimmed[start] == ' ' || trimmed[start] == '\t')) {
+            ++start;
+        }
+        trimmed.erase(0U, start);
+        bool matched = false;
+        for (size_t i = 0U; i < spec.Options.size(); ++i) {
+            if (spec.Options[i].FileValue.has_value() && *spec.Options[i].FileValue == trimmed) {
+                value = static_cast<int>(i);
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && !trimmed.empty()) {
+            char* end = nullptr;
+            const long parsed = std::strtol(trimmed.c_str(), &end, 10);
+            if (end != trimmed.c_str() && *end == '\0' && parsed >= 0L &&
+                static_cast<size_t>(parsed) < spec.Options.size()) {
+                value = static_cast<int>(parsed);
+            }
+        }
+    }
+    row.Configured = row.Current = value;
+    return row;
+}
+
+// Appends a single title setting row when its key is non-empty and not already
+// present in `rows`. Returns true if the row was appended.
+inline bool AppendTitleSettingRow(std::vector<Row>& rows, const StarboardCtr::TitleSettingRowSpec& spec,
+                                  const std::optional<std::string>& savedText,
+                                  std::string_view defaultCategory = "Display",
+                                  RowSource source = RowSource::TitleSetting) {
+    if (spec.Key.empty()) return false;
+    for (const auto& existing : rows) {
+        if (existing.Key == spec.Key) return false;
+    }
+    rows.push_back(BuildTitleSettingRow(spec, savedText, defaultCategory, source));
+    return true;
+}
+
+// Appends rows registered in both TitleHooks::Settings and TitleHooks::Cheats,
+// returning placement records for the newly appended rows in registration order.
+template <typename ReadSettingFn>
+[[nodiscard]] inline std::vector<TitleRowPlacement> AppendTitleHookRows(std::vector<Row>& rows,
+                                                                        const StarboardCtr::TitleHooks& hooks,
+                                                                        ReadSettingFn&& readSetting) {
+    std::vector<TitleRowPlacement> placements;
+    placements.reserve(hooks.Settings.Rows.size() + hooks.Cheats.Rows.size());
+    const auto appendSpec = [&](const StarboardCtr::TitleSettingRowSpec& spec, std::string_view defaultCategory,
+                                RowSource source) {
+        if (spec.Key.empty()) return;
+        const std::string file(spec.File.empty() ? spec.Key : spec.File);
+        const std::string env(spec.EnvVar);
+        const std::optional<std::string> text =
+            readSetting(file.c_str(), env.empty() ? nullptr : env.c_str());
+        if (AppendTitleSettingRow(rows, spec, text, defaultCategory, source)) {
+            const Row& added = rows.back();
+            placements.push_back(TitleRowPlacement{added.Key, added.Category, added.Description, false});
+        }
+    };
+    for (const auto& spec : hooks.Settings.Rows) {
+        appendSpec(spec, "Display", RowSource::TitleSetting);
+    }
+    for (const auto& spec : hooks.Cheats.Rows) {
+        appendSpec(spec, "Cheats", RowSource::TitleCheat);
+    }
+    return placements;
+}
+
+inline void PushTitleRowsForCategory(std::vector<TitleRowPlacement>& titleRows, std::string_view category,
+                                     std::vector<RowPlacement>& placements) {
+    for (auto& entry : titleRows) {
+        if (entry.Placed || entry.Category != category) continue;
+        entry.Placed = true;
+        placements.push_back(RowPlacement{entry.Key, entry.Category, entry.Description});
+    }
+}
+
+// Emits any remaining custom non-empty title categories (grouped contiguously
+// by first appearance, excluding "Advanced") before the hidden Advanced sweep.
+inline void PushRemainingCustomTitleCategories(std::vector<TitleRowPlacement>& titleRows,
+                                               std::vector<RowPlacement>& placements) {
+    for (size_t i = 0U; i < titleRows.size(); ++i) {
+        if (titleRows[i].Placed || titleRows[i].Category.empty() || titleRows[i].Category == "Advanced") {
+            continue;
+        }
+        const std::string category = titleRows[i].Category;
+        PushTitleRowsForCategory(titleRows, category, placements);
+    }
+}
+
+[[nodiscard]] inline std::vector<Row> ApplyRowPlacements(std::vector<Row> rows,
+                                                         std::span<const RowPlacement> placements, bool listAll) {
+    std::vector<Row> ordered;
+    ordered.reserve(rows.size());
+    std::vector<bool> taken(rows.size(), false);
+    for (const auto& place : placements) {
+        for (size_t index = 0U; index < rows.size(); ++index) {
+            if (taken[index] || rows[index].Key != place.Key) continue;
+            taken[index] = true;
+            rows[index].Category = place.Category;
+            if (!place.Description.empty()) {
+                rows[index].Description = place.Description;
+            }
+            ordered.push_back(std::move(rows[index]));
+        }
+    }
+    for (size_t index = 0U; index < rows.size(); ++index) {
+        if (taken[index]) continue;
+        rows[index].Hidden = !listAll;
+        rows[index].Category = "Advanced";
+        ordered.push_back(std::move(rows[index]));
+    }
+    return ordered;
+}
+
+// Dispatches initial row values to TitleHooks::Settings and TitleHooks::Cheats
+// on menu boot initialisation (deduplicated; only rows owned by each provider fire).
+inline void DispatchTitleHookInitialSettings(const Menu& menu,
+                                             const StarboardCtr::TitleHooks& hooks) noexcept {
+    const auto alreadySeenIn = [](std::span<const StarboardCtr::TitleSettingRowSpec> prior,
+                                  std::string_view key) noexcept {
+        for (const auto& prev : prior) {
+            if (prev.Key == key) return true;
+        }
+        return false;
+    };
+    if (hooks.Settings.OnSettingChanged != nullptr) {
+        for (size_t i = 0U; i < hooks.Settings.Rows.size(); ++i) {
+            const auto& spec = hooks.Settings.Rows[i];
+            if (spec.Key.empty() || alreadySeenIn(hooks.Settings.Rows.subspan(0U, i), spec.Key)) {
+                continue;
+            }
+            if (const Row* row = menu.Find(spec.Key);
+                row != nullptr && row->Source == RowSource::TitleSetting) {
+                hooks.Settings.OnSettingChanged(spec.Key, row->Current);
+            }
+        }
+    }
+    if (hooks.Cheats.OnSettingChanged != nullptr) {
+        for (size_t i = 0U; i < hooks.Cheats.Rows.size(); ++i) {
+            const auto& spec = hooks.Cheats.Rows[i];
+            if (spec.Key.empty() || alreadySeenIn(hooks.Cheats.Rows.subspan(0U, i), spec.Key)) {
+                continue;
+            }
+            if (const Row* row = menu.Find(spec.Key);
+                row != nullptr && row->Source == RowSource::TitleCheat) {
+                hooks.Cheats.OnSettingChanged(spec.Key, row->Current);
+            }
+        }
+    }
+}
+
+// Dispatches a live setting change to TitleHooks::Settings or TitleHooks::Cheats
+// based on row ownership. Returns true when a callback was invoked.
+inline bool DispatchTitleHookSettingChange(const Row& row,
+                                           const StarboardCtr::TitleHooks& hooks) noexcept {
+    if (row.Source == RowSource::TitleSetting && hooks.Settings.OnSettingChanged != nullptr) {
+        hooks.Settings.OnSettingChanged(row.Key, row.Current);
+        return true;
+    }
+    if (row.Source == RowSource::TitleCheat && hooks.Cheats.OnSettingChanged != nullptr) {
+        hooks.Cheats.OnSettingChanged(row.Key, row.Current);
+        return true;
+    }
+    return false;
+}
 
 } // namespace Sm3dlNativeGame::SettingsMenu

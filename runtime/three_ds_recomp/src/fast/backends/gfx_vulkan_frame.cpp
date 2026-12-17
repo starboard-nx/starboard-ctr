@@ -5,7 +5,13 @@
 #include "fast/renderer3ds/pica_surface_debug.h"
 #include "fast/renderer3ds/pica_surface_emission.h"
 
+#include <unordered_set>
+
 namespace Fast {
+
+bool TakeVulkanColorTransformEvictions(
+    const GfxRenderingAPIVulkan* backend, bool cacheEmpty,
+    std::unordered_set<uint64_t>& outHashes);
 
 bool GfxRenderingAPIVulkan::ApplyPresentationSettings(
     const Sm3dl::TitlePresentationSettingsView& settings,
@@ -713,6 +719,29 @@ void GfxRenderingAPIVulkan::StartFrame() {
             return;
         }
         break;
+    }
+    {
+        std::unordered_set<uint64_t> evictedContentHashes;
+        if (TakeVulkanColorTransformEvictions(
+                this, mNativePicaTextures.empty(), evictedContentHashes)) {
+            bool evictedAny = false;
+            for (auto it = mNativePicaTextures.begin();
+                 it != mNativePicaTextures.end();) {
+                if (it->first.GpuCopyIdentity == 0U &&
+                    !it->second.ImageBorrowed &&
+                    evictedContentHashes.contains(it->first.ContentHash)) {
+                    RetireNativePicaTexture(it->second);
+                    it = mNativePicaTextures.erase(it);
+                    evictedAny = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (evictedAny) {
+                mTemporalAaPass.ResetHistory();
+                mTaaOutputValid = false;
+            }
+        }
     }
     if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
         CheckVk(acquire, "vkAcquireNextImageKHR");

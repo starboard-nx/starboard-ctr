@@ -1,8 +1,156 @@
 // Native PICA on Vulkan: texture records, storage, uploads and materials.
 #ifdef ENABLE_SM3DL_VULKAN
 #include "gfx_vulkan_pica_internal.h"
+#include "sm3dl/renderer/texture_color_transform.h"
+
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Fast {
+
+namespace {
+
+struct VulkanColorTransformState {
+    bool Initialized = false;
+    uint64_t LastRevision = 0U;
+    std::unordered_set<uint64_t> MatchedContentHashes;
+};
+
+std::mutex& VulkanColorTransformMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<const GfxRenderingAPIVulkan*, VulkanColorTransformState>&
+VulkanColorTransformStates() {
+    static std::unordered_map<const GfxRenderingAPIVulkan*, VulkanColorTransformState> states;
+    return states;
+}
+
+void RecordVulkanColorTransformMatch(const GfxRenderingAPIVulkan* backend,
+                                     uint64_t contentHash) {
+    const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+    const uint64_t rev = ct.Active() ? ct.Revision() : 0U;
+    std::scoped_lock lock(VulkanColorTransformMutex());
+    auto& state = VulkanColorTransformStates()[backend];
+    if (!state.Initialized) {
+        state.LastRevision = rev;
+        state.Initialized = true;
+    }
+    state.MatchedContentHashes.insert(contentHash);
+}
+
+struct VulkanColorTransformMatch {
+    uint64_t NativeHash = 0U;
+    uint64_t LegacyHash = 0U;
+    bool Matched = false;
+};
+
+VulkanColorTransformMatch MatchVulkanColorTransform(
+    const GfxNativePicaTextureView& texture,
+    std::span<const uint8_t> decodedBaseRgba8,
+    uint64_t knownModernHash = 0U,
+    uint64_t knownLegacyHash = 0U,
+    uint64_t extraCandidateHash = 0U) {
+    const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+    if (!ct.Active()) {
+        return {};
+    }
+    const auto baseBytes = NativePicaEncodedMipSize(
+        texture.NativeFormat, texture.Width, texture.Height);
+    uint64_t nativeHash = knownModernHash;
+    if (nativeHash == 0U && baseBytes.has_value() &&
+        *baseBytes <= texture.NativeBytes.size()) {
+        nativeHash = ::Sm3dl::Renderer::AzaharCityHash64(
+            texture.NativeBytes.first(*baseBytes));
+    }
+    uint64_t legacyHash = knownLegacyHash;
+    if (legacyHash == 0U && ct.NeedsLegacyHash && baseBytes.has_value() &&
+        *baseBytes <= texture.NativeBytes.size()) {
+        std::vector<uint8_t> decodedTemp;
+        std::span<const uint8_t> baseRgba = decodedBaseRgba8;
+        const size_t expectedRgba =
+            static_cast<size_t>(texture.Width) * texture.Height * 4U;
+        if (texture.NativeFormat >= 5U && baseRgba.size() != expectedRgba) {
+            if (Sm3dl::DecodePicaTextureRgba8(
+                    texture.NativeFormat, texture.Width, texture.Height,
+                    texture.NativeBytes.first(*baseBytes), decodedTemp,
+                    nullptr)) {
+                baseRgba = decodedTemp;
+            }
+        }
+        if (texture.NativeFormat < 5U || baseRgba.size() == expectedRgba) {
+            legacyHash = ::Sm3dl::Renderer::ComputeAzaharTextureHash(
+                {
+                    .Width = texture.Width,
+                    .Height = texture.Height,
+                    .NativeFormat = texture.NativeFormat,
+                    .MipLevel = 0U,
+                    .NativeBytes = texture.NativeBytes.first(*baseBytes),
+                    .NativeRgba8 = baseRgba,
+                },
+                false);
+        }
+    }
+    if ((nativeHash != 0U || legacyHash != 0U) &&
+        ct.MatchesTexture(nativeHash, legacyHash)) {
+        return {nativeHash, legacyHash, true};
+    }
+    if (extraCandidateHash != 0U && extraCandidateHash != nativeHash &&
+        extraCandidateHash != legacyHash) {
+        if (ct.MatchesTexture(extraCandidateHash, legacyHash)) {
+            return {extraCandidateHash, legacyHash, true};
+        }
+        if (ct.MatchesTexture(nativeHash, extraCandidateHash)) {
+            return {nativeHash, extraCandidateHash, true};
+        }
+    }
+    if (nativeHash != 0U) {
+        const uint64_t canonical =
+            ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance()
+                .ResolveHashAlias(nativeHash);
+        if (canonical != nativeHash && canonical != extraCandidateHash &&
+            ct.MatchesTexture(canonical, legacyHash)) {
+            return {canonical, legacyHash, true};
+        }
+    }
+    return {nativeHash, legacyHash, false};
+}
+
+} // namespace
+
+bool TakeVulkanColorTransformEvictions(
+    const GfxRenderingAPIVulkan* backend, bool cacheEmpty,
+    std::unordered_set<uint64_t>& outHashes) {
+    outHashes.clear();
+    const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+    if (!ct.Active()) {
+        return false;
+    }
+    const uint64_t rev = ct.Revision();
+    std::scoped_lock lock(VulkanColorTransformMutex());
+    auto& state = VulkanColorTransformStates()[backend];
+    if (cacheEmpty) {
+        state.MatchedContentHashes.clear();
+    }
+    if (!state.Initialized) {
+        state.LastRevision = rev;
+        state.Initialized = true;
+        return false;
+    }
+    if (rev == state.LastRevision) {
+        return false;
+    }
+    state.LastRevision = rev;
+    outHashes.swap(state.MatchedContentHashes);
+    return !outHashes.empty();
+}
+
+void ClearVulkanColorTransformState(const GfxRenderingAPIVulkan* backend) {
+    std::scoped_lock lock(VulkanColorTransformMutex());
+    VulkanColorTransformStates().erase(backend);
+}
 
 uint32_t NativePicaMipLevelCount(
     const GfxNativePicaTextureView& texture) {
@@ -383,6 +531,22 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                             !textureKey.CustomReplacement
                         ? VK_FORMAT_R32_UINT
                         : VK_FORMAT_R8G8B8A8_UNORM;
+                if (!shadow2d && format == VK_FORMAT_R8G8B8A8_UNORM) {
+                    const size_t baseRgbaBytes =
+                        static_cast<size_t>(record.Width) * record.Height * 4U;
+                    const std::span<const uint8_t> baseRgbaSpan =
+                        (!textureKey.CustomReplacement &&
+                         record.Width == key.Width && record.Height == key.Height &&
+                         pixels.size() >= baseRgbaBytes)
+                            ? std::span<const uint8_t>(pixels).first(baseRgbaBytes)
+                            : std::span<const uint8_t>{};
+                    const auto ctMatch = MatchVulkanColorTransform(
+                        texture, baseRgbaSpan, 0U, 0U,
+                        textureKey.CustomReplacementHash);
+                    if (ctMatch.Matched) {
+                        RecordVulkanColorTransformMatch(this, textureKey.ContentHash);
+                    }
+                }
                 CreateNativePicaTextureImage(
                     record, pixels, record.Width, record.Height,
                     record.MipLevels, format);
@@ -433,15 +597,47 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                     if (!budgetAvailable) {
                         return ensureTextureUploaded(found->first, record);
                     }
+                    std::vector<uint8_t> transformedReplacement;
+                    std::span<const uint8_t> replacementPixels =
+                        *resolved.Replacement->Rgba8;
+                    bool replacementColorMatched = false;
+                    if (const auto& ct =
+                            ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+                        ct.Active()) {
+                        const auto ctMatch = MatchVulkanColorTransform(
+                            texture, {}, 0U,
+                            !resolved.UseNewHash ? resolved.NativeHash : 0U,
+                            resolved.UseNewHash ? resolved.NativeHash : 0U);
+                        if (ctMatch.Matched) {
+                            const size_t expectedBytes =
+                                static_cast<size_t>(resolved.Replacement->Width) *
+                                resolved.Replacement->Height * 4U;
+                            if (replacementPixels.size() >= expectedBytes) {
+                                transformedReplacement.assign(
+                                    replacementPixels.begin(),
+                                    replacementPixels.end());
+                                ct.TransformRgba8(
+                                    ctMatch.NativeHash, ctMatch.LegacyHash,
+                                    resolved.Replacement->Width,
+                                    resolved.Replacement->Height,
+                                    transformedReplacement.data());
+                                replacementPixels = transformedReplacement;
+                            }
+                            replacementColorMatched = true;
+                        }
+                    }
                     bool inserted = false;
                     TextureRecord* promoted = createTexture(
                         replacementKey,
-                        *resolved.Replacement->Rgba8,
+                        replacementPixels,
                         resolved.Replacement->Width,
                         resolved.Replacement->Height,
                         1U,
                         VK_FORMAT_R8G8B8A8_UNORM,
                         resolved.NativeHash, true, &inserted, resolved.Replacement->PixelContentHash);
+                    if (replacementColorMatched) {
+                        RecordVulkanColorTransformMatch(this, key.ContentHash);
+                    }
                     if (inserted) {
                         mCustomTextureUploadBytesThisFrame +=
                             replacementBytes;
@@ -611,16 +807,56 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                          kCustomTextureUploadBudgetBytes -
                              mCustomTextureUploadBytesThisFrame);
                 if (budgetAvailable) {
+                    std::vector<uint8_t> transformedReplacement;
+                    std::span<const uint8_t> replacementPixels =
+                        *replacementResult.Replacement->Rgba8;
+                    bool replacementColorMatched = false;
+                    if (const auto& ct =
+                            ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+                        ct.Active()) {
+                        const auto ctMatch = MatchVulkanColorTransform(
+                            texture,
+                            std::span<const uint8_t>(pixels).first(
+                                baseDecodedBytes),
+                            0U,
+                            !replacementResult.UseNewHash
+                                ? replacementResult.NativeHash
+                                : 0U,
+                            replacementResult.UseNewHash
+                                ? replacementResult.NativeHash
+                                : 0U);
+                        if (ctMatch.Matched) {
+                            const size_t expectedBytes =
+                                static_cast<size_t>(
+                                    replacementResult.Replacement->Width) *
+                                replacementResult.Replacement->Height * 4U;
+                            if (replacementPixels.size() >= expectedBytes) {
+                                transformedReplacement.assign(
+                                    replacementPixels.begin(),
+                                    replacementPixels.end());
+                                ct.TransformRgba8(
+                                    ctMatch.NativeHash, ctMatch.LegacyHash,
+                                    replacementResult.Replacement->Width,
+                                    replacementResult.Replacement->Height,
+                                    transformedReplacement.data());
+                                replacementPixels = transformedReplacement;
+                            }
+                            replacementColorMatched = true;
+                        }
+                    }
                     bool inserted = false;
                     TextureRecord* promoted = createTexture(
                         replacementKey,
-                        *replacementResult.Replacement->Rgba8,
+                        replacementPixels,
                         replacementResult.Replacement->Width,
                         replacementResult.Replacement->Height,
                         1U,
                         VK_FORMAT_R8G8B8A8_UNORM,
                         replacementResult.NativeHash, true,
                         &inserted, replacementResult.Replacement->PixelContentHash);
+                    if (replacementColorMatched) {
+                        RecordVulkanColorTransformMatch(this, key.ContentHash);
+                    }
                     if (inserted) {
                         mCustomTextureUploadBytesThisFrame +=
                             replacementBytes;
@@ -629,9 +865,73 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                 }
             }
         }
+        bool nativeColorMatched = false;
+        if (!shadow2d) {
+            const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+            if (ct.Active()) {
+                const uint64_t knownModern =
+                    (replacementResult.NativeHashAvailable &&
+                     replacementResult.UseNewHash &&
+                     replacementResult.State ==
+                         ::Sm3dl::Renderer::AzaharTextureResolveState::Missing)
+                        ? replacementResult.NativeHash
+                        : 0U;
+                const uint64_t knownLegacy =
+                    (replacementResult.NativeHashAvailable &&
+                     !replacementResult.UseNewHash)
+                        ? replacementResult.NativeHash
+                        : 0U;
+                const uint64_t extraHash =
+                    (replacementResult.NativeHashAvailable &&
+                     replacementResult.UseNewHash &&
+                     replacementResult.State !=
+                         ::Sm3dl::Renderer::AzaharTextureResolveState::Missing)
+                        ? replacementResult.NativeHash
+                        : 0U;
+                const auto ctMatch = MatchVulkanColorTransform(
+                    texture,
+                    std::span<const uint8_t>(pixels).first(baseDecodedBytes),
+                    knownModern, knownLegacy, extraHash);
+                if (ctMatch.Matched) {
+                    const size_t mip0Bytes =
+                        static_cast<size_t>(uploadWidth) * uploadHeight * 4U;
+                    if (pixels.size() >= mip0Bytes) {
+                        ct.TransformRgba8(ctMatch.NativeHash, ctMatch.LegacyHash,
+                                          uploadWidth, uploadHeight,
+                                          pixels.data());
+                        size_t prevOffset = 0U;
+                        uint32_t prevW = uploadWidth;
+                        uint32_t prevH = uploadHeight;
+                        size_t curOffset = mip0Bytes;
+                        for (uint32_t level = 1U; level < mipLevels; ++level) {
+                            const uint32_t curW =
+                                std::max(1U, uploadWidth >> level);
+                            const uint32_t curH =
+                                std::max(1U, uploadHeight >> level);
+                            const size_t curBytes =
+                                static_cast<size_t>(curW) * curH * 4U;
+                            if (curOffset + curBytes > pixels.size()) {
+                                break;
+                            }
+                            ::Sm3dl::Renderer::DownscaleRgba8Half(
+                                pixels.data() + prevOffset, prevW, prevH,
+                                pixels.data() + curOffset);
+                            prevOffset = curOffset;
+                            prevW = curW;
+                            prevH = curH;
+                            curOffset += curBytes;
+                        }
+                    }
+                    nativeColorMatched = true;
+                }
+            }
+        }
         TextureRecord* record = createTexture(
             key, pixels, uploadWidth, uploadHeight, mipLevels, imageFormat,
             replacementResult.NativeHash, false);
+        if (nativeColorMatched) {
+            RecordVulkanColorTransformMatch(this, key.ContentHash);
+        }
         record->CustomReplacementPending =
             replacementResult.State ==
                 ::Sm3dl::Renderer::

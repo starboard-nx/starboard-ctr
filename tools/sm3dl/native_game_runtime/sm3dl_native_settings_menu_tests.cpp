@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 using namespace Sm3dlNativeGame::SettingsMenu;
 
@@ -791,6 +792,371 @@ int main() {
                 "savestate_save activates on A");
         m.SetOpen(false);
         Require(!m.Open(), "SetOpen(false) closes menu after queuing savestate action");
+    }
+
+    // Per-title settings hub seams: TitleHooks::Settings, TextureHashAliases,
+    // TextureColorTransform, Appearance category visibility, SwatchRgba32
+    // propagation, and OnSettingChanged dispatch on Init and Apply.
+    {
+        struct TitleHooksGuard {
+            StarboardCtr::TitleHooks Saved;
+            TitleHooksGuard() noexcept : Saved(StarboardCtr::GetTitleHooks()) {}
+            ~TitleHooksGuard() noexcept { StarboardCtr::SetTitleHooks(Saved); }
+        };
+
+        // 1. Defaults & round-trip for Settings, TextureHashAliases, TextureColorTransform.
+        {
+            const auto& defaults = StarboardCtr::GetTitleHooks();
+            Require(defaults.Settings.Rows.empty() && defaults.Settings.OnSettingChanged == nullptr,
+                    "default TitleHooks::Settings is empty");
+            Require(defaults.TextureHashAliases.empty(),
+                    "default TitleHooks::TextureHashAliases is empty");
+            Require(!defaults.TextureColorTransform.Active() &&
+                        defaults.TextureColorTransform.Revision == nullptr &&
+                        defaults.TextureColorTransform.MatchesTexture == nullptr &&
+                        defaults.TextureColorTransform.TransformRgba8 == nullptr &&
+                        !defaults.TextureColorTransform.NeedsLegacyHash,
+                    "default TitleHooks::TextureColorTransform is inactive");
+
+            static constexpr std::array<StarboardCtr::TextureHashAlias, 2> kAliases{{
+                {0x1111222233334444ULL, 0xAAAABBBBCCCCDDDDULL},
+                {0x5555666677778888ULL, 0xEEEEFFFF00001111ULL},
+            }};
+            static constexpr std::array<StarboardCtr::TitleSettingOption, 2> kSimpleOpts{{
+                {"Default", std::nullopt, 0U},
+                {"Vibrant", "vibrant", StarboardCtr::PackRgba32(48, 180, 120, 255)},
+            }};
+            static constexpr std::array<StarboardCtr::TitleSettingRowSpec, 1> kSimpleRows{{
+                {"visual_preset", "visual_preset", "TEST_VISUAL_PRESET", "Visual preset",
+                 "Select colour preset", kSimpleOpts, "Appearance"},
+            }};
+
+            constexpr uint64_t (*kRevFn)() noexcept = []() noexcept -> uint64_t { return 42ULL; };
+            constexpr bool (*kMatchFn)(uint64_t, uint64_t) noexcept =
+                [](uint64_t nativeHash, uint64_t legacyHash) noexcept -> bool {
+                    return nativeHash == 0x1234ULL || legacyHash == 0x5678ULL;
+                };
+            constexpr void (*kTransformFn)(uint64_t, uint64_t, uint32_t, uint32_t, uint8_t*) noexcept =
+                [](uint64_t, uint64_t, uint32_t width, uint32_t height, uint8_t* rgba8) noexcept {
+                    if (rgba8 != nullptr && width > 0U && height > 0U) {
+                        rgba8[0] = 200U;
+                    }
+                };
+            constexpr void (*kNoopChanged)(std::string_view, int) noexcept =
+                [](std::string_view, int) noexcept {};
+
+            {
+                TitleHooksGuard guard;
+                auto custom = guard.Saved;
+                custom.Settings.Rows = kSimpleRows;
+                custom.Settings.OnSettingChanged = kNoopChanged;
+                custom.TextureHashAliases = kAliases;
+                custom.TextureColorTransform.Revision = kRevFn;
+                custom.TextureColorTransform.MatchesTexture = kMatchFn;
+                custom.TextureColorTransform.TransformRgba8 = nullptr;
+                Require(!custom.TextureColorTransform.Active(),
+                        "partial TextureColorTransform is not active");
+
+                custom.TextureColorTransform.TransformRgba8 = kTransformFn;
+                custom.TextureColorTransform.NeedsLegacyHash = true;
+                StarboardCtr::SetTitleHooks(custom);
+
+                const auto& active = StarboardCtr::GetTitleHooks();
+                Require(active.Settings.Rows.size() == 1U &&
+                            active.Settings.Rows[0].Key == "visual_preset" &&
+                            active.Settings.OnSettingChanged == kNoopChanged,
+                        "TitleHooks::Settings round-trips cleanly");
+                Require(active.TextureHashAliases.size() == 2U &&
+                            active.TextureHashAliases[0].SourceHash == 0x1111222233334444ULL &&
+                            active.TextureHashAliases[0].CanonicalHash == 0xAAAABBBBCCCCDDDDULL &&
+                            active.TextureHashAliases[1].CanonicalHash == 0xEEEEFFFF00001111ULL,
+                        "TitleHooks::TextureHashAliases round-trips cleanly");
+                Require(active.TextureColorTransform.Active() &&
+                            active.TextureColorTransform.NeedsLegacyHash &&
+                            active.TextureColorTransform.Revision() == 42ULL &&
+                            active.TextureColorTransform.MatchesTexture(0x1234ULL, 0ULL) &&
+                            active.TextureColorTransform.MatchesTexture(0ULL, 0x5678ULL) &&
+                            !active.TextureColorTransform.MatchesTexture(0x9999ULL, 0ULL),
+                        "TitleHooks::TextureColorTransform round-trips and reports Active()");
+                uint8_t px[4] = {10U, 20U, 30U, 255U};
+                active.TextureColorTransform.TransformRgba8(0x1234ULL, 0ULL, 1U, 1U, px);
+                Require(px[0] == 200U && px[3] == 255U,
+                        "TitleHooks::TextureColorTransform::TransformRgba8 runs cleanly");
+            }
+            Require(StarboardCtr::GetTitleHooks().Settings.Rows.empty() &&
+                        StarboardCtr::GetTitleHooks().TextureHashAliases.empty() &&
+                        !StarboardCtr::GetTitleHooks().TextureColorTransform.Active(),
+                    "TitleHooksGuard restores default hooks on scope exit");
+        }
+
+        // Helper reproducing MakeRows() + Organise() category ordering using the shared header helpers.
+        const auto buildOrganisedMenu = [](const StarboardCtr::TitleHooks& hooks,
+                                           const std::vector<std::pair<std::string, std::string>>& saved,
+                                           bool listAll = false) {
+            std::vector<Row> rows;
+            auto addBuiltIn = [&](const char* key, const char* label) {
+                Row r;
+                r.Key = r.File = key;
+                r.Label = label;
+                r.Values = {{"off", std::nullopt, 0U}, {"on", std::string("1"), 0U}};
+                rows.push_back(std::move(r));
+            };
+            addBuiltIn("fps_counter", "Show FPS");
+            addBuiltIn("motion_controls", "Motion controls");
+            addBuiltIn("audio_volume", "Overall volume");
+            addBuiltIn("savestate_slot", "Save state slot");
+            addBuiltIn("dev_hidden_flag", "Internal flag");
+
+            std::vector<TitleRowPlacement> titleRows = AppendTitleHookRows(
+                rows, hooks, [&](const char* file, const char*) -> std::optional<std::string> {
+                    for (const auto& kv : saved) {
+                        if (kv.first == file) return kv.second;
+                    }
+                    return std::nullopt;
+                });
+
+            std::vector<RowPlacement> placements;
+            PushTitleRowsForCategory(titleRows, "Display", placements);
+            placements.push_back({"fps_counter", "Display", "Show FPS"});
+            PushTitleRowsForCategory(titleRows, "Appearance", placements);
+            placements.push_back({"motion_controls", "Controls", "Motion"});
+            PushTitleRowsForCategory(titleRows, "Controls", placements);
+            placements.push_back({"audio_volume", "Audio", "Audio"});
+            PushTitleRowsForCategory(titleRows, "Audio", placements);
+            PushTitleRowsForCategory(titleRows, "Cheats", placements);
+            placements.push_back({"savestate_slot", "System", "Slot"});
+            PushTitleRowsForCategory(titleRows, "System", placements);
+            PushRemainingCustomTitleCategories(titleRows, placements);
+
+            return Menu(ApplyRowPlacements(std::move(rows), placements, listAll));
+        };
+
+        // 2. Appearance category is absent when no Appearance rows are registered.
+        {
+            TitleHooksGuard guard;
+            auto noAppearance = guard.Saved;
+            noAppearance.Settings = {};
+            noAppearance.Cheats = {};
+            StarboardCtr::SetTitleHooks(noAppearance);
+
+            Menu m = buildOrganisedMenu(StarboardCtr::GetTitleHooks(), {});
+            Require(m.Categories().size() == 4U && m.Categories()[0] == "Display" &&
+                        m.Categories()[1] == "Controls" && m.Categories()[2] == "Audio" &&
+                        m.Categories()[3] == "System",
+                    "Appearance category is omitted when no Appearance rows are registered");
+            bool hasAppearance = false;
+            for (const auto& cat : m.Categories()) {
+                if (cat == "Appearance") hasAppearance = true;
+            }
+            Require(!hasAppearance, "Categories() does not contain Appearance by default");
+        }
+
+        // 3. Appearance category, SwatchRgba32 propagation, duplicate guards, custom categories,
+        //    and Init + Apply dispatch for TitleHooks::Settings and TitleHooks::Cheats.
+        {
+            constexpr uint32_t kCobalt = StarboardCtr::PackRgba32(36, 110, 224, 255);
+            constexpr uint32_t kCrimson = StarboardCtr::PackRgba32(214, 48, 56, 255);
+            constexpr uint32_t kEmerald = StarboardCtr::PackRgba32(34, 178, 92, 255);
+            static constexpr std::array<StarboardCtr::TitleSettingOption, 4> kPaletteOpts{{
+                {"Default", std::nullopt, 0U},
+                {"Cobalt", "cobalt", kCobalt},
+                {"Crimson", "crimson", kCrimson},
+                {"Emerald", "emerald", kEmerald},
+            }};
+            static constexpr std::array<StarboardCtr::TitleSettingRowSpec, 8> kTitleSettingsRows{{
+                {"primary_palette", "primary_palette", "TEST_PRIMARY_PALETTE", "Primary palette",
+                 "Choose primary colour preset", kPaletteOpts, "Appearance"},
+                {"accent_palette", "accent_palette", "TEST_ACCENT_PALETTE", "Accent palette",
+                 "Choose accent colour preset", kPaletteOpts, "Appearance"},
+                {"default_display_opt", "default_display_opt", "", "Display option",
+                 "Empty category defaults to Display", {}, ""},
+                {"custom_system_opt", "custom_system_opt", "", "System option",
+                 "Appended to System", {}, "System"},
+                {"custom_gameplay_opt", "custom_gameplay_opt", "", "Gameplay option",
+                 "Preserved in custom category", {}, "Gameplay"},
+                // Duplicate key, built-in collision, and empty key must all be skipped safely.
+                {"primary_palette", "primary_palette", "", "Duplicate palette", "", kPaletteOpts, "Appearance"},
+                {"fps_counter", "fps_counter", "", "Built-in collision", "", {}, "Display"},
+                {"", "", "", "Empty key", "", {}, "Appearance"},
+            }};
+            static constexpr std::array<StarboardCtr::TitleSettingRowSpec, 2> kTitleCheatRows{{
+                {"custom_cheat_flag", "custom_cheat_flag", "", "Bonus modifier",
+                 "Empty category defaults to Cheats", {}, ""},
+                // Collides with TitleHooks::Settings key -> skipped cleanly.
+                {"primary_palette", "primary_palette", "", "Cheat collision", "", {}, "Cheats"},
+            }};
+
+            struct RecordedCall {
+                std::string Key;
+                int Value = -1;
+            };
+            static std::vector<RecordedCall> sSettingsCalls;
+            static std::vector<RecordedCall> sCheatCalls;
+            sSettingsCalls.clear();
+            sCheatCalls.clear();
+
+            auto onSettingChanged = [](std::string_view key, int valueIndex) noexcept {
+                sSettingsCalls.push_back(RecordedCall{std::string(key), valueIndex});
+            };
+            auto onCheatChanged = [](std::string_view key, int valueIndex) noexcept {
+                sCheatCalls.push_back(RecordedCall{std::string(key), valueIndex});
+            };
+
+            TitleHooksGuard guard;
+            auto hooks = guard.Saved;
+            hooks.Settings.Rows = kTitleSettingsRows;
+            hooks.Settings.OnSettingChanged = onSettingChanged;
+            hooks.Cheats.Rows = kTitleCheatRows;
+            hooks.Cheats.OnSettingChanged = onCheatChanged;
+            StarboardCtr::SetTitleHooks(hooks);
+
+            Menu m = buildOrganisedMenu(
+                StarboardCtr::GetTitleHooks(),
+                {{"primary_palette", "  cobalt \r\n"},
+                 {"accent_palette", "3"},
+                 {"default_display_opt", "1"},
+                 {"custom_cheat_flag", "1"}});
+
+            // Categories order: Display -> Appearance -> Controls -> Audio -> Cheats -> System -> Gameplay.
+            Require(m.Categories().size() == 7U &&
+                        m.Categories()[0] == "Display" &&
+                        m.Categories()[1] == "Appearance" &&
+                        m.Categories()[2] == "Controls" &&
+                        m.Categories()[3] == "Audio" &&
+                        m.Categories()[4] == "Cheats" &&
+                        m.Categories()[5] == "System" &&
+                        m.Categories()[6] == "Gameplay",
+                    "Appearance appears right after Display and custom categories are preserved");
+
+            // Duplicate / colliding / empty keys were not duplicated.
+            size_t primaryCount = 0U;
+            size_t fpsCount = 0U;
+            for (const auto& r : m.Rows()) {
+                if (r.Key == "primary_palette") ++primaryCount;
+                if (r.Key == "fps_counter") ++fpsCount;
+            }
+            Require(primaryCount == 1U && fpsCount == 1U,
+                    "duplicate title keys and built-in key collisions are guarded cleanly");
+
+            // Hidden developer row stays hidden in Advanced.
+            const Row* devRow = m.Find("dev_hidden_flag");
+            Require(devRow != nullptr && devRow->Hidden && devRow->Category == "Advanced",
+                    "unplaced built-in developer row remains hidden in Advanced");
+
+            // Category placements & SwatchRgba32 propagation & saved-value parsing.
+            const Row* primary = m.Find("primary_palette");
+            const Row* accent = m.Find("accent_palette");
+            const Row* dispOpt = m.Find("default_display_opt");
+            const Row* sysOpt = m.Find("custom_system_opt");
+            const Row* gpOpt = m.Find("custom_gameplay_opt");
+            const Row* cheatOpt = m.Find("custom_cheat_flag");
+            Require(primary != nullptr && primary->Category == "Appearance" &&
+                        primary->Current == 1 && primary->Configured == 1 &&
+                        primary->Values.size() == 4U &&
+                        primary->Values[0].SwatchRgba32 == 0U &&
+                        primary->Values[1].SwatchRgba32 == kCobalt &&
+                        primary->Values[2].SwatchRgba32 == kCrimson &&
+                        primary->Values[3].SwatchRgba32 == kEmerald,
+                    "SwatchRgba32 propagates into SettingsMenu::Value and trimmed FileValue matches");
+            Require(accent != nullptr && accent->Category == "Appearance" &&
+                        accent->Current == 3 && accent->Values[3].SwatchRgba32 == kEmerald,
+                    "numeric index fallback parses saved option index cleanly");
+            Require(dispOpt != nullptr && dispOpt->Category == "Display" &&
+                        dispOpt->Current == 1 && dispOpt->Values.size() == 2U &&
+                        dispOpt->Values[0].SwatchRgba32 == 0U && dispOpt->Values[1].SwatchRgba32 == 0U,
+                    "empty Category in TitleHooks::Settings defaults to Display and empty Options builds Off/On");
+            Require(sysOpt != nullptr && sysOpt->Category == "System",
+                    "System title row lands in System category");
+            Require(gpOpt != nullptr && gpOpt->Category == "Gameplay",
+                    "custom category title row lands in its custom category");
+            Require(cheatOpt != nullptr && cheatOpt->Category == "Cheats" && cheatOpt->Current == 1,
+                    "empty Category in TitleHooks::Cheats defaults to Cheats");
+
+            // Init dispatch fires OnSettingChanged once per unique row with initial value.
+            DispatchTitleHookInitialSettings(m, StarboardCtr::GetTitleHooks());
+            Require(sSettingsCalls.size() == 5U &&
+                        sSettingsCalls[0].Key == "primary_palette" && sSettingsCalls[0].Value == 1 &&
+                        sSettingsCalls[1].Key == "accent_palette" && sSettingsCalls[1].Value == 3 &&
+                        sSettingsCalls[2].Key == "default_display_opt" && sSettingsCalls[2].Value == 1 &&
+                        sSettingsCalls[3].Key == "custom_system_opt" && sSettingsCalls[3].Value == 0 &&
+                        sSettingsCalls[4].Key == "custom_gameplay_opt" && sSettingsCalls[4].Value == 0,
+                    "Init dispatches TitleHooks::Settings.OnSettingChanged cleanly for every unique row");
+            Require(sCheatCalls.size() == 1U &&
+                        sCheatCalls[0].Key == "custom_cheat_flag" && sCheatCalls[0].Value == 1,
+                    "Init dispatches TitleHooks::Cheats.OnSettingChanged without duplicating Settings keys");
+
+            // Live Apply dispatch via menu navigation into Appearance and Cheats.
+            sSettingsCalls.clear();
+            sCheatCalls.clear();
+            Buttons open;
+            open.Key = true;
+            Buttons right;
+            right.Right = true;
+            Buttons left;
+            left.Left = true;
+            std::optional<Change> ch;
+
+            Step(m, open); Step(m, none);
+            Step(m, down); Step(m, none); // Appearance in sidebar
+            Require(m.ActiveCategory() == 1U && m.Categories()[m.ActiveCategory()] == "Appearance",
+                    "sidebar navigates to Appearance category");
+            Step(m, right); Step(m, none); // enter Appearance settings pane
+            Require(!m.SidebarFocused() && m.Rows()[m.Selected()].Key == "primary_palette",
+                    "first Appearance row is primary_palette");
+
+            // Step right: Cobalt (1) -> Crimson (2).
+            Step(m, right, &ch); Step(m, none);
+            Require(ch.has_value() && m.Rows()[ch->RowIndex].Current == 2 &&
+                        m.FileText(ch->RowIndex) == std::optional<std::string>("crimson"),
+                    "stepping right selects Crimson and sets FileText to crimson");
+            Require(DispatchTitleHookSettingChange(m.Rows()[ch->RowIndex],
+                                                   StarboardCtr::GetTitleHooks()),
+                    "Apply dispatch returns true for TitleHooks::Settings row");
+            Require(sSettingsCalls.size() == 1U &&
+                        sSettingsCalls[0].Key == "primary_palette" && sSettingsCalls[0].Value == 2 &&
+                        sCheatCalls.empty(),
+                    "Apply fires TitleHooks::Settings.OnSettingChanged with updated value");
+
+            // Built-in row (even if a title spec tried to reuse its key) never fires title callbacks.
+            Require(m.Find("fps_counter") != nullptr &&
+                        !DispatchTitleHookSettingChange(*m.Find("fps_counter"),
+                                                        StarboardCtr::GetTitleHooks()) &&
+                        sSettingsCalls.size() == 1U && sCheatCalls.empty(),
+                    "built-in row does not trigger TitleHooks::Settings callback on key collision");
+
+            // Step left twice back to Default (0 -> nullopt deletes file).
+            Step(m, left, &ch); Step(m, none);
+            Require(ch.has_value() && ch->Value == 1, "stepping left returns to Cobalt");
+            Step(m, left, &ch); Step(m, none);
+            Require(ch.has_value() && ch->Value == 0 && !m.FileText(ch->RowIndex).has_value(),
+                    "Default option yields nullopt FileText so config file is deleted");
+            (void)DispatchTitleHookSettingChange(m.Rows()[ch->RowIndex],
+                                                 StarboardCtr::GetTitleHooks());
+            Require(sSettingsCalls.size() == 2U &&
+                        sSettingsCalls[1].Key == "primary_palette" && sSettingsCalls[1].Value == 0,
+                    "Apply fires TitleHooks::Settings.OnSettingChanged when returning to Default");
+
+            // Navigate to Cheats and toggle custom_cheat_flag (1 -> 0).
+            Step(m, b); Step(m, none);
+            Step(m, down); Step(m, none); // Controls
+            Step(m, down); Step(m, none); // Audio
+            Step(m, down); Step(m, none); // Cheats
+            Require(m.Categories()[m.ActiveCategory()] == "Cheats", "sidebar navigates to Cheats");
+            Step(m, a); Step(m, none); // enter Cheats pane
+            Step(m, a, &ch); Step(m, none); // toggle off
+            Require(ch.has_value() && m.Rows()[ch->RowIndex].Key == "custom_cheat_flag" && ch->Value == 0,
+                    "toggling cheat row changes value to 0");
+            Require(DispatchTitleHookSettingChange(m.Rows()[ch->RowIndex],
+                                                   StarboardCtr::GetTitleHooks()),
+                    "Apply dispatch returns true for TitleHooks::Cheats row");
+            Require(sCheatCalls.size() == 1U &&
+                        sCheatCalls[0].Key == "custom_cheat_flag" && sCheatCalls[0].Value == 0 &&
+                        sSettingsCalls.size() == 2U,
+                    "Apply fires TitleHooks::Cheats.OnSettingChanged independently of Settings");
+        }
+        Require(StarboardCtr::GetTitleHooks().Settings.Rows.empty() &&
+                    StarboardCtr::GetTitleHooks().Cheats.Rows.empty(),
+                "original TitleHooks restored cleanly after test scope");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

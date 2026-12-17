@@ -3827,7 +3827,21 @@ bool GfxRenderingAPIVulkan::ExecuteNativePicaDisplayGraph(
         const float logicalH = hasCrop
             ? static_cast<float>(transfer.ScanoutCropWidth)
             : static_cast<float>(display.Width);
-        const auto presentation = centeredOverlay
+        const bool hasPresentRect =
+            !copyBoundary &&
+            std::isfinite(transfer.PresentRectX) &&
+            std::isfinite(transfer.PresentRectY) &&
+            std::isfinite(transfer.PresentRectWidth) &&
+            std::isfinite(transfer.PresentRectHeight) &&
+            transfer.PresentRectWidth > 0.0F &&
+            transfer.PresentRectHeight > 0.0F;
+        const auto presentation = hasPresentRect
+            ? ::Sm3dl::Renderer::UiPresentationRect{
+                  transfer.PresentRectX * static_cast<float>(mSwapchainExtent.width),
+                  transfer.PresentRectY * static_cast<float>(mSwapchainExtent.height),
+                  transfer.PresentRectWidth * static_cast<float>(mSwapchainExtent.width),
+                  transfer.PresentRectHeight * static_cast<float>(mSwapchainExtent.height)}
+            : centeredOverlay
             ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
                   mSwapchainExtent.width, mSwapchainExtent.height,
                   logicalW, logicalH)
@@ -3860,18 +3874,20 @@ bool GfxRenderingAPIVulkan::ExecuteNativePicaDisplayGraph(
             viewport.x = presentation.X - cropU0 * viewport.width;
             viewport.y = presentation.Y - cropV0 * viewport.height;
         }
-        const int32_t scissorLeft =
-            static_cast<int32_t>(std::floor(presentation.X));
-        const int32_t scissorTop =
-            static_cast<int32_t>(std::floor(presentation.Y));
-        const int32_t scissorRight = std::min(
-            static_cast<int32_t>(mSwapchainExtent.width),
+        const int32_t swapW = static_cast<int32_t>(mSwapchainExtent.width);
+        const int32_t swapH = static_cast<int32_t>(mSwapchainExtent.height);
+        const int32_t scissorLeft = std::clamp<int32_t>(
+            static_cast<int32_t>(std::floor(presentation.X)), 0, swapW);
+        const int32_t scissorTop = std::clamp<int32_t>(
+            static_cast<int32_t>(std::floor(presentation.Y)), 0, swapH);
+        const int32_t scissorRight = std::clamp<int32_t>(
             static_cast<int32_t>(std::ceil(
-                presentation.X + presentation.Width)));
-        const int32_t scissorBottom = std::min(
-            static_cast<int32_t>(mSwapchainExtent.height),
+                presentation.X + presentation.Width)),
+            scissorLeft, swapW);
+        const int32_t scissorBottom = std::clamp<int32_t>(
             static_cast<int32_t>(std::ceil(
-                presentation.Y + presentation.Height)));
+                presentation.Y + presentation.Height)),
+            scissorTop, swapH);
         const VkRect2D scissor{
             {scissorLeft, scissorTop},
             {static_cast<uint32_t>(scissorRight - scissorLeft),

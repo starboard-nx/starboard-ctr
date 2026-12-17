@@ -9,7 +9,51 @@
 #include <optional>
 #include <string_view>
 
+#ifndef SM3DL_UI_OVERLAY_LAYOUT_SPEC_DEFINED
+#define SM3DL_UI_OVERLAY_LAYOUT_SPEC_DEFINED
+namespace Sm3dl::Renderer {
+
+enum class UiOverlayAnchor : std::uint8_t {
+    Center = 0,     // Centered modal over full upper screen (default)
+    DockLeft = 1,   // Lower drawer docked left over full upper screen
+    DockRight = 2,  // Lower drawer docked right over full upper screen
+    SplitLeft = 3,  // Side-by-side: lower drawer LEFT, upper screen RIGHT
+    SplitRight = 4, // Side-by-side: lower drawer RIGHT, upper screen LEFT
+};
+
+struct UiOverlayLayoutSpec {
+    UiOverlayAnchor Anchor = UiOverlayAnchor::Center;
+    float HeightFraction = 0.76F;     // 0 = default (0.76 Center, 0.64 Dock, 0.72 max Split)
+    float EdgeMarginFraction = 0.025F;
+    float SplitGapFraction = 0.020F;
+    float DimAlphaScale = 1.0F;       // <1.0 lets DockLeft/DockRight keep upper screen bright
+};
+
+} // namespace Sm3dl::Renderer
+#endif
+
 namespace Sm3dlNativeGame {
+
+enum class UpperHudAction : uint8_t {
+    Relocate = 0,
+    Suppress = 1,
+};
+
+enum class HudDialogReaction : uint8_t {
+    None = 0,
+    HideOnTopDialog = 1,
+    HideOnBottomDialog = 2,
+    HideOnAnyDialog = 3,
+    NudgeOnTopDialog = 4,
+    NudgeOnBottomDialog = 5,
+};
+
+enum class LowerScreenAutoAction : uint8_t {
+    None = 0,
+    AutoModal = 1,
+    AutoCornerCard = 2,
+    SuppressOverlay = 3,
+};
 
 enum class CtrTitleKind : uint8_t {
     Generic,
@@ -95,13 +139,41 @@ struct CtrTitleProfile {
         // dismisses the centered overlay so the game's B-to-close returns
         // straight to full-screen play in one press.
         bool CloseOverlayOnB = false;
+        // Presentation layout when this tab is active (Center, Dock*, Split*).
+        Sm3dl::Renderer::UiOverlayLayoutSpec Layout{};
+        // Optional touch hit-rectangle (320x240) on the base screen that opens this tab.
+        uint16_t HitLeft = 0U;
+        uint16_t HitTop = 0U;
+        uint16_t HitRight = 0U;
+        uint16_t HitBottom = 0U;
+        // Optional touch hit-rectangle (320x240) while this tab is active that closes it.
+        uint16_t CloseHitLeft = 0U;
+        uint16_t CloseHitTop = 0U;
+        uint16_t CloseHitRight = 0U;
+        uint16_t CloseHitBottom = 0U;
         [[nodiscard]] constexpr bool Enabled() const noexcept { return TouchX != 0U || TouchY != 0U; }
         [[nodiscard]] constexpr bool HasCloseTouch() const noexcept {
             return CloseTouchX != 0U || CloseTouchY != 0U;
         }
+        [[nodiscard]] constexpr bool HasHitRect() const noexcept {
+            return HitRight > HitLeft && HitBottom > HitTop;
+        }
+        [[nodiscard]] constexpr bool HasCloseHitRect() const noexcept {
+            return CloseHitRight > CloseHitLeft && CloseHitBottom > CloseHitTop;
+        }
+        [[nodiscard]] constexpr bool ContainsHit(uint16_t x, uint16_t y) const noexcept {
+            return HasHitRect() && x >= HitLeft && x <= HitRight && y >= HitTop && y <= HitBottom;
+        }
+        [[nodiscard]] constexpr bool ContainsCloseHit(uint16_t x, uint16_t y) const noexcept {
+            return HasCloseHitRect() && x >= CloseHitLeft && x <= CloseHitRight &&
+                   y >= CloseHitTop && y <= CloseHitBottom;
+        }
     };
     OverlayTabShortcut OverlayZlTab{};
     OverlayTabShortcut OverlayZrTab{};
+    // Overlay presentation layouts for the base gameplay modal and boot/menu phase.
+    Sm3dl::Renderer::UiOverlayLayoutSpec OverlayBaseLayout{};
+    Sm3dl::Renderer::UiOverlayLayoutSpec OverlayBootLayout{};
     // When true and BottomScreenCenteredOverlay is active, pressing Start (+)
     // during gameplay passes Start to the title AND opens/closes the centred
     // overlay (for titles whose native Start button opens a lower-screen menu
@@ -124,6 +196,10 @@ struct CtrTitleProfile {
         float HeightFraction = 0.0F;
         bool CornerBottomRight = true;
         bool AutoHideDuringUpperDialog = false;
+        // Minimum non-backdrop textured lower draws required to keep the corner
+        // minimap visible when AutoHideWhenLowerEmpty is enabled (0 = any content).
+        uint32_t MinLowerDraws = 0U;
+        bool AutoHideWhenLowerEmpty = false;
         [[nodiscard]] constexpr bool HasCrop() const noexcept {
             return CropRight > CropLeft && CropBottom > CropTop &&
                    CropRight <= 320U && CropBottom <= 240U;
@@ -131,7 +207,7 @@ struct CtrTitleProfile {
     };
     CornerMinimapSpec CornerMinimap{};
     // Upper-screen HUD widget region relocated toward a 16:9 edge or corner
-    // when HUD overlay relocation is enabled in CtrWidescreenFilter.
+    // (or suppressed) in CtrWidescreenFilter.
     struct UpperHudRegion {
         // Source bounds in native 400x240 upper-screen pixels (origin top-left).
         float SrcLeft = 0.0F;
@@ -162,11 +238,23 @@ struct CtrTitleProfile {
         // Optional texture0 dimension filter (0 = any).
         uint16_t RequiredTextureWidth = 0U;
         uint16_t RequiredTextureHeight = 0U;
+        // Relocate toward TargetX/TargetY or drop the matching draw cleanly.
+        UpperHudAction Action = UpperHudAction::Relocate;
+        // For Suppress: only suppress when lower-screen HUD composition is active
+        // (turning HUD overlay off restores the native upper-screen widget).
+        bool RequiresLowerHudComposed = false;
+        // When true, Hide HUD drops matching draws during gameplay.
+        bool HideWithHud = true;
+        // Automatic reaction while a top or bottom upper-screen dialogue box is active.
+        HudDialogReaction DialogReaction = HudDialogReaction::None;
+        float DialogNudgeX = 0.0F;
+        float DialogNudgeY = 0.0F;
         [[nodiscard]] constexpr bool Valid() const noexcept {
-            return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
+            return SrcRight > SrcLeft && SrcBottom > SrcTop &&
+                   (Action == UpperHudAction::Suppress || Scale > 0.0F);
         }
     };
-    static constexpr size_t kMaxUpperHudRegions = 8U;
+    static constexpr size_t kMaxUpperHudRegions = 12U;
     std::array<UpperHudRegion, kMaxUpperHudRegions> UpperHudRegions{};
     uint8_t UpperHudRegionCount = 0U;
     [[nodiscard]] constexpr bool HasUpperHudRegions() const noexcept {
@@ -212,6 +300,12 @@ struct CtrTitleProfile {
         // screen draws a non-fullscreen 2D UI element overlapping its target
         // rectangle (prevents double-HUD overlap with transient top-screen banners).
         bool YieldToUpperUi = false;
+        // Non-zero group id: if any member overlaps upper UI, all members yield atomically.
+        uint8_t YieldGroup = 0U;
+        // Automatic reaction while a top or bottom upper-screen dialogue box is active.
+        HudDialogReaction DialogReaction = HudDialogReaction::None;
+        float DialogNudgeX = 0.0F;
+        float DialogNudgeY = 0.0F;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
         }
@@ -228,6 +322,94 @@ struct CtrTitleProfile {
     constexpr void AddLowerHudRegion(const LowerHudRegion& region) noexcept {
         if (LowerHudRegionCount < kMaxLowerHudRegions && region.Valid()) {
             LowerHudRegions[LowerHudRegionCount++] = region;
+        }
+    }
+    // Data-driven lower-screen mode classifier rule evaluated in priority order
+    // by CtrWidescreenFilter to auto-open interactive modals, compact corner
+    // control cards, or suppress blank overlays.
+    struct LowerScreenAutoModeRule {
+        LowerScreenAutoAction Action = LowerScreenAutoAction::None;
+        uint32_t MinTexturedDraws = 0U;
+        uint32_t MaxTexturedDraws = 0xFFFFFFFFU;
+        bool RequireNoLowerHudMatch = true;
+        // Optional probe rect (all zeros = skip spatial probe; matches if >=1
+        // textured draw fits inside within MaxProbeDrawWidth/Height).
+        float ProbeLeft = 0.0F;
+        float ProbeTop = 0.0F;
+        float ProbeRight = 0.0F;
+        float ProbeBottom = 0.0F;
+        float MaxProbeDrawWidth = 320.0F;
+        float MaxProbeDrawHeight = 240.0F;
+        uint16_t RequiredTextureWidth = 0U;
+        uint16_t RequiredTextureHeight = 0U;
+        // Presentation when Action == AutoModal or AutoCornerCard:
+        Sm3dl::Renderer::UiOverlayLayoutSpec ModalLayout{};
+        CornerMinimapSpec CardSpec{};
+        // Optional controller-to-touch bindings active only while this rule is active.
+        std::array<CtrTitleTouchShortcut, 2> ModeShortcuts{};
+        uint8_t EnterStreak = 4U;
+        uint8_t ExitStreak = 5U;
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return Action != LowerScreenAutoAction::None;
+        }
+        [[nodiscard]] constexpr bool HasProbeRect() const noexcept {
+            return ProbeRight > ProbeLeft && ProbeBottom > ProbeTop;
+        }
+    };
+    static constexpr size_t kMaxLowerAutoModeRules = 6U;
+    std::array<LowerScreenAutoModeRule, kMaxLowerAutoModeRules> LowerAutoModeRules{};
+    uint8_t LowerAutoModeRuleCount = 0U;
+    [[nodiscard]] constexpr bool HasLowerAutoModes() const noexcept {
+        return LowerAutoModeRuleCount > 0U;
+    }
+    constexpr void AddLowerAutoModeRule(const LowerScreenAutoModeRule& rule) noexcept {
+        if (LowerAutoModeRuleCount < kMaxLowerAutoModeRules && rule.Valid()) {
+            LowerAutoModeRules[LowerAutoModeRuleCount++] = rule;
+        }
+    }
+    // Lightweight lower-screen quick-tap prompt classifier (e.g. skip prompts)
+    // that renders a clean corner hint pill without uncovering an empty screen.
+    struct LowerQuickTapRule {
+        float ProbeLeft = 0.0F;
+        float ProbeTop = 0.0F;
+        float ProbeRight = 0.0F;
+        float ProbeBottom = 0.0F;
+        float MaxDrawWidth = 160.0F;
+        float MaxDrawHeight = 80.0F;
+        uint32_t MinTotalDraws = 1U;
+        uint32_t MaxTotalDraws = 8U;
+        bool RequireNoLowerHudMatch = true;
+        uint32_t TriggerButtonMask = 0U;
+        bool ConsumeTriggerButtons = true;
+        uint16_t TapX = 0U;
+        uint16_t TapY = 0U;
+        const char* HintKeyLabel = nullptr;
+        const char* HintLabel = nullptr;
+        // Optional wake tap when lower screen is empty post-boot (no dialogue, no modal).
+        uint32_t WakeButtonMask = 0U;
+        uint16_t WakeTapX = 0U;
+        uint16_t WakeTapY = 0U;
+        uint8_t EnterStreak = 2U;
+        uint8_t ExitStreak = 3U;
+        [[nodiscard]] constexpr bool HasProbeRect() const noexcept {
+            return ProbeRight > ProbeLeft && ProbeBottom > ProbeTop;
+        }
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return TriggerButtonMask != 0U && (TapX != 0U || TapY != 0U);
+        }
+        [[nodiscard]] constexpr bool HasWakeTap() const noexcept {
+            return WakeButtonMask != 0U && (WakeTapX != 0U || WakeTapY != 0U);
+        }
+    };
+    static constexpr size_t kMaxLowerQuickTapRules = 4U;
+    std::array<LowerQuickTapRule, kMaxLowerQuickTapRules> LowerQuickTapRules{};
+    uint8_t LowerQuickTapRuleCount = 0U;
+    [[nodiscard]] constexpr bool HasLowerQuickTapRules() const noexcept {
+        return LowerQuickTapRuleCount > 0U;
+    }
+    constexpr void AddLowerQuickTapRule(const LowerQuickTapRule& rule) noexcept {
+        if (LowerQuickTapRuleCount < kMaxLowerQuickTapRules && rule.Valid()) {
+            LowerQuickTapRules[LowerQuickTapRuleCount++] = rule;
         }
     }
     // Sub-rectangle display transfers run on GPU (SM3DL draws its bottom screen
@@ -272,6 +454,9 @@ struct CtrTitleProfile {
     // turns it off).
     bool CrouchJumpBuffer = false;
 };
+
+using LowerScreenAutoModeRule = CtrTitleProfile::LowerScreenAutoModeRule;
+using LowerQuickTapRule = CtrTitleProfile::LowerQuickTapRule;
 
 // Super Mario 3D Land (EU, US, JP).
 constexpr bool IsSm3dlTitleId(uint64_t titleId) noexcept {
@@ -333,6 +518,15 @@ struct CtrCenteredOverlayTabController {
     uint16_t ChainedTapX = 0U;
     uint16_t ChainedTapY = 0U;
     uint8_t ChainedTapRefreshes = 0U;
+    bool TouchWasDown = false;
+    int8_t ActiveAutoModeRule = -1;
+    bool AutoModalOpenedOverlay = false;
+    bool AutoModalRestoreVisible = false;
+    bool AutoModalWaitForClear = false;
+    uint32_t QuickTapPrevButtons = 0U;
+    float QuickTapPillAlpha = 0.0F;
+    std::array<bool, 2> ModeShortcutHeld{};
+    std::array<uint8_t, 2> ModeShortcutRemaining{};
 
     constexpr void Reset() noexcept {
         ActiveTab = 0U;
@@ -341,6 +535,70 @@ struct CtrCenteredOverlayTabController {
         PendingTapRefreshes = 0U;
         ChainedWaitRefreshes = 0U;
         ChainedTapRefreshes = 0U;
+        TouchWasDown = false;
+        ActiveAutoModeRule = -1;
+        AutoModalOpenedOverlay = false;
+        AutoModalRestoreVisible = false;
+        AutoModalWaitForClear = false;
+        QuickTapPrevButtons = 0U;
+        QuickTapPillAlpha = 0.0F;
+        ModeShortcutHeld = {};
+        ModeShortcutRemaining = {};
+    }
+
+    // Syncs ActiveTab when the player directly taps an on-screen tab button or
+    // close hit-rect inside an open modal (handheld finger or docked cursor),
+    // without queuing a duplicate synthetic tap. Returns true on state change.
+    constexpr bool ObserveTouchPress(uint16_t touchX, uint16_t touchY,
+                                     const CtrTitleProfile::OverlayTabShortcut& zlTab,
+                                     const CtrTitleProfile::OverlayTabShortcut& zrTab,
+                                     bool& visible, bool keepBaseVisible,
+                                     bool* cursorActive = nullptr) noexcept {
+        if (!visible) {
+            return false;
+        }
+        if (ActiveTab == 0U) {
+            if (zlTab.Enabled() && zlTab.ContainsHit(touchX, touchY)) {
+                if (!BaseModalExpanded) {
+                    RestoreVisibleAfterTab = keepBaseVisible && visible;
+                }
+                ActiveTab = 1U;
+                BaseModalExpanded = false;
+                PendingTapRefreshes = 0U;
+                ChainedWaitRefreshes = 0U;
+                ChainedTapRefreshes = 0U;
+                return true;
+            }
+            if (zrTab.Enabled() && zrTab.ContainsHit(touchX, touchY)) {
+                if (!BaseModalExpanded) {
+                    RestoreVisibleAfterTab = keepBaseVisible && visible;
+                }
+                ActiveTab = 2U;
+                BaseModalExpanded = false;
+                PendingTapRefreshes = 0U;
+                ChainedWaitRefreshes = 0U;
+                ChainedTapRefreshes = 0U;
+                return true;
+            }
+            return false;
+        }
+        if ((ActiveTab == 1U && zlTab.ContainsCloseHit(touchX, touchY)) ||
+            (ActiveTab == 2U && zrTab.ContainsCloseHit(touchX, touchY))) {
+            const bool restore = RestoreVisibleAfterTab;
+            visible = keepBaseVisible ? restore : false;
+            ActiveTab = 0U;
+            BaseModalExpanded = false;
+            RestoreVisibleAfterTab = false;
+            AutoModalWaitForClear = true;
+            PendingTapRefreshes = 0U;
+            ChainedWaitRefreshes = 0U;
+            ChainedTapRefreshes = 0U;
+            if (cursorActive != nullptr) {
+                *cursorActive = false;
+            }
+            return true;
+        }
+        return false;
     }
 
     [[nodiscard]] constexpr bool IsCenteredModalOpen() const noexcept {
@@ -391,6 +649,7 @@ struct CtrCenteredOverlayTabController {
                 ActiveTab = 0U;
                 BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
+                AutoModalWaitForClear = true;
                 cursorActive = false;
             } else {
                 if (ActiveTab == 0U && !BaseModalExpanded) {
@@ -424,12 +683,14 @@ struct CtrCenteredOverlayTabController {
                     ActiveTab = 0U;
                     BaseModalExpanded = false;
                     RestoreVisibleAfterTab = false;
+                    AutoModalWaitForClear = true;
                     cursorActive = false;
                 } else if (BaseModalExpanded) {
                     visible = RestoreVisibleAfterTab;
                     ActiveTab = 0U;
                     BaseModalExpanded = false;
                     RestoreVisibleAfterTab = false;
+                    AutoModalWaitForClear = true;
                     cursorActive = false;
                 } else {
                     RestoreVisibleAfterTab = visible;
@@ -456,6 +717,9 @@ struct CtrCenteredOverlayTabController {
                 ActiveTab = 0U;
                 BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
+                if (closingTab) {
+                    AutoModalWaitForClear = true;
+                }
                 cursorActive = false;
             } else {
                 visible = true;
@@ -476,6 +740,7 @@ struct CtrCenteredOverlayTabController {
                 ActiveTab = 0U;
                 BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
+                AutoModalWaitForClear = true;
                 cursorActive = false;
             } else if (visible && ActiveTab == 2U && zrTab.HasCloseTouch()) {
                 ActiveTab = 1U;
@@ -502,6 +767,7 @@ struct CtrCenteredOverlayTabController {
                 ActiveTab = 0U;
                 BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
+                AutoModalWaitForClear = true;
                 cursorActive = false;
             } else if (visible && (ActiveTab == 1U || ActiveTab == 3U) && zlTab.HasCloseTouch()) {
                 ActiveTab = 2U;
@@ -524,6 +790,7 @@ struct CtrCenteredOverlayTabController {
             ActiveTab = 0U;
             BaseModalExpanded = false;
             RestoreVisibleAfterTab = false;
+            AutoModalWaitForClear = true;
             cursorActive = false;
             ChainedWaitRefreshes = 0U;
             ChainedTapRefreshes = 0U;
@@ -591,6 +858,29 @@ struct CtrCenteredOverlayTabController {
     return profile.BottomScreenCenteredOverlay &&
            (bottomScreenStyle == 0 ||
             CtrBootOverlayPhaseActive(profile, autoHiddenAfterBoot));
+}
+
+// Single source of truth resolving the active overlay layout spec across
+// scanout, modal chrome, handheld touch, and docked virtual cursor.
+[[nodiscard]] constexpr Sm3dl::Renderer::UiOverlayLayoutSpec ResolveActiveOverlayLayout(
+    const CtrTitleProfile& profile,
+    const CtrCenteredOverlayTabController& tabs,
+    bool bootPhase,
+    const CtrTitleProfile::LowerScreenAutoModeRule* activeAutoMode = nullptr) noexcept {
+    if (bootPhase) {
+        return profile.OverlayBootLayout;
+    }
+    if (tabs.ActiveTab == 1U && profile.OverlayZlTab.Enabled()) {
+        return profile.OverlayZlTab.Layout;
+    }
+    if (tabs.ActiveTab == 2U && profile.OverlayZrTab.Enabled()) {
+        return profile.OverlayZrTab.Layout;
+    }
+    if (activeAutoMode != nullptr &&
+        activeAutoMode->Action == LowerScreenAutoAction::AutoModal) {
+        return activeAutoMode->ModalLayout;
+    }
+    return profile.OverlayBaseLayout;
 }
 
 } // namespace Sm3dlNativeGame

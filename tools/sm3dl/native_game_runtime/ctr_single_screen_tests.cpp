@@ -4446,6 +4446,385 @@ void TestCtrWidescreenFilter() {
         Require(f3Batch.Draws.size() == 4U,
                 "NoteUpperUiBounds must stop suppressing YieldToUpperUi once 0.85x footprint clears banner");
     }
+
+    // 11. UpperHudAction::Suppress (RequiresLowerHudComposed gating and zero
+    // false YieldToUpperUi overlap) and CtrWidescreenFilter::SetHideHud(bool).
+    {
+        CtrWidescreenFilter supFilter(queue, mem, kWide);
+        auto makeUpperPerspBox = [&](float left, float top, float right, float bottom,
+                                     uint16_t texW = 64U, uint16_t texH = 64U) {
+            const float minX = 1.0F - bottom / 120.0F;
+            const float maxX = 1.0F - top / 120.0F;
+            const float minY = 1.0F - right / 200.0F;
+            const float maxY = 1.0F - left / 200.0F;
+            auto pkt = makePacket(minX, minY, maxX, maxY, true, 400U, true);
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+            pkt.Registers[0x107U] = 0x1F40U;
+            pkt.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | texH;
+            return pkt;
+        };
+
+        // Upper region 0: Suppress counter at [310..396, 30..62] ONLY while lower HUD is composed.
+        // Upper region 1: Relocate widget at [8..100, 8..48], HideWithHud = true.
+        // Upper region 2: Relocate widget at [8..100, 180..220], HideWithHud = false.
+        CtrTitleProfile::UpperHudRegion upperRegs[3]{};
+        upperRegs[0].SrcLeft = 310.0F;
+        upperRegs[0].SrcTop = 30.0F;
+        upperRegs[0].SrcRight = 396.0F;
+        upperRegs[0].SrcBottom = 62.0F;
+        upperRegs[0].Action = UpperHudAction::Suppress;
+        upperRegs[0].RequiresLowerHudComposed = true;
+        upperRegs[0].HideWithHud = true;
+
+        upperRegs[1].SrcLeft = 8.0F;
+        upperRegs[1].SrcTop = 8.0F;
+        upperRegs[1].SrcRight = 100.0F;
+        upperRegs[1].SrcBottom = 48.0F;
+        upperRegs[1].AnchorX = 8.0F;
+        upperRegs[1].AnchorY = 8.0F;
+        upperRegs[1].TargetX = 16.0F;
+        upperRegs[1].TargetY = 9.0F;
+        upperRegs[1].WideSide = -1.0F;
+        upperRegs[1].SuppressDuringWideOverlay = false;
+        upperRegs[1].HideWithHud = true;
+
+        upperRegs[2].SrcLeft = 8.0F;
+        upperRegs[2].SrcTop = 180.0F;
+        upperRegs[2].SrcRight = 100.0F;
+        upperRegs[2].SrcBottom = 220.0F;
+        upperRegs[2].AnchorX = 8.0F;
+        upperRegs[2].AnchorY = 220.0F;
+        upperRegs[2].TargetX = 16.0F;
+        upperRegs[2].TargetY = 231.0F;
+        upperRegs[2].WideSide = -1.0F;
+        upperRegs[2].SuppressDuringWideOverlay = false;
+        upperRegs[2].HideWithHud = false;
+
+        // Lower region 0 lifts to the exact same top-right slot [310..384, 34..62] with YieldToUpperUi = true.
+        CtrTitleProfile::LowerHudRegion lowerReg{};
+        lowerReg.SrcLeft = 250.0F;
+        lowerReg.SrcTop = 0.0F;
+        lowerReg.SrcRight = 320.0F;
+        lowerReg.SrcBottom = 30.0F;
+        lowerReg.AnchorX = 320.0F;
+        lowerReg.AnchorY = 0.0F;
+        lowerReg.TargetX = 384.0F;
+        lowerReg.TargetY = 34.0F;
+        lowerReg.Scale = 1.0F;
+        lowerReg.WideSide = 1.0F;
+        lowerReg.YieldToUpperUi = true;
+
+        supFilter.SetUpperHudRegions(upperRegs, 3U);
+        supFilter.SetLowerHudRegions(&lowerReg, 1U, 1U);
+        supFilter.SetLowerHudComposeEnabled(true);
+
+        // Calibrate 1 upper pass + shared lower target.
+        Require(supFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "sup cal 3d");
+        Require(supFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sup cal upper xfer");
+        Require(supFilter.SubmitMemoryFill(colorClear, &deferred), "sup cal lower clear");
+        Require(supFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 26.0F)), "sup cal lower");
+        Require(supFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sup cal lower xfer");
+        (void)queue.TakePendingBatch();
+
+        // With LowerHudComposeEnabled == true: duplicate upper counter is dropped cleanly AND
+        // does NOT trigger NoteUpperUiBounds, so lifted lower region still lifts!
+        Require(supFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "sup f1 3d");
+        Require(supFilter.SubmitDrawPacket(makeUpperPerspBox(320.0F, 36.0F, 390.0F, 56.0F)), "sup f1 dup counter");
+        Require(supFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sup f1 upper xfer");
+        Require(supFilter.SubmitMemoryFill(colorClear, &deferred), "sup f1 lower clear");
+        Require(supFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 26.0F)), "sup f1 lower lifted");
+        Require(supFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sup f1 lower xfer");
+        const auto supBatch = queue.TakePendingBatch();
+        Require(supFilter.Stats().SuppressedUpperHudDraws == 1U && supBatch.Draws.size() == 2U,
+                "UpperHudAction::Suppress must drop duplicate upper counter without tripping YieldToUpperUi");
+
+        // Turning LowerHudComposeEnabled off restores the native upper counter when RequiresLowerHudComposed=true.
+        supFilter.SetLowerHudComposeEnabled(false);
+        Require(supFilter.SubmitDrawPacket(makeUpperPerspBox(320.0F, 36.0F, 390.0F, 56.0F)), "sup f2 native counter");
+        const auto nativeBatch = queue.TakePendingBatch();
+        Require(nativeBatch.Draws.size() == 1U && supFilter.Stats().SuppressedUpperHudDraws == 1U,
+                "RequiresLowerHudComposed=true must preserve native upper widget when lower HUD compose is off");
+
+        // SetHideHud(true) drops HideWithHud=true regions (even when relocate is off), keeps HideWithHud=false,
+        // and survives Reset().
+        supFilter.SetUpperHudRelocateEnabled(false);
+        supFilter.SetHideHud(true);
+        Require(supFilter.HideHud(), "HideHud() must reflect SetHideHud(true)");
+        Require(supFilter.SubmitDrawPacket(makeUpperPerspBox(16.0F, 12.0F, 92.0F, 40.0F)), "hide r1 dropped");
+        Require(supFilter.SubmitDrawPacket(makeUpperPerspBox(16.0F, 186.0F, 92.0F, 214.0F)), "hide r2 kept");
+        const auto hideBatch = queue.TakePendingBatch();
+        Require(hideBatch.Draws.size() == 1U && supFilter.Stats().HiddenUpperHudDraws == 1U,
+                "SetHideHud(true) must drop HideWithHud=true regions and preserve HideWithHud=false regions");
+        supFilter.Reset();
+        Require(supFilter.HideHud(), "Reset() must preserve HideHud()");
+    }
+
+    // 12. UpperTopDialogActive(), HudDialogReaction (HideOnTopDialog, NudgeOnTopDialog),
+    // 16:9 WideSide offset in NoteUpperUiBounds, and atomic YieldGroup yielding.
+    {
+        CtrWidescreenFilter dlgFilter(queue, mem, kWide);
+        auto makeUpperPerspBox = [&](float left, float top, float right, float bottom) {
+            const float minX = 1.0F - bottom / 120.0F;
+            const float maxX = 1.0F - top / 120.0F;
+            const float minY = 1.0F - right / 200.0F;
+            const float maxY = 1.0F - left / 200.0F;
+            auto pkt = makePacket(minX, minY, maxX, maxY, true, 400U, true);
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+            pkt.Registers[0x107U] = 0x1F40U;
+            return pkt;
+        };
+
+        // Upper region 0: HideOnTopDialog. Upper region 1: NudgeOnTopDialog (+0, +160).
+        CtrTitleProfile::UpperHudRegion uRegs[2]{};
+        uRegs[0].SrcLeft = 8.0F;
+        uRegs[0].SrcTop = 8.0F;
+        uRegs[0].SrcRight = 96.0F;
+        uRegs[0].SrcBottom = 44.0F;
+        uRegs[0].AnchorX = 8.0F;
+        uRegs[0].AnchorY = 8.0F;
+        uRegs[0].TargetX = 16.0F;
+        uRegs[0].TargetY = 9.0F;
+        uRegs[0].WideSide = -1.0F;
+        uRegs[0].SuppressDuringWideOverlay = false;
+        uRegs[0].DialogReaction = HudDialogReaction::HideOnTopDialog;
+
+        uRegs[1].SrcLeft = 8.0F;
+        uRegs[1].SrcTop = 50.0F;
+        uRegs[1].SrcRight = 96.0F;
+        uRegs[1].SrcBottom = 86.0F;
+        uRegs[1].AnchorX = 8.0F;
+        uRegs[1].AnchorY = 50.0F;
+        uRegs[1].TargetX = 16.0F;
+        uRegs[1].TargetY = 50.0F;
+        uRegs[1].WideSide = -1.0F;
+        uRegs[1].SuppressDuringWideOverlay = false;
+        uRegs[1].DialogReaction = HudDialogReaction::NudgeOnTopDialog;
+        uRegs[1].DialogNudgeY = 150.0F;
+
+        // Lower regions:
+        //  0: right-edge widget target [350..384, 9..39], YieldGroup=1, HideOnTopDialog
+        //  1: right-edge sibling target [350..384, 45..75], YieldGroup=1, HideOnTopDialog
+        //  2: right-edge counter target [350..384, 85..110], YieldGroup=0, NudgeOnTopDialog (+0, +115)
+        CtrTitleProfile::LowerHudRegion lRegs[3]{};
+        lRegs[0].SrcLeft = 280.0F; lRegs[0].SrcTop = 10.0F; lRegs[0].SrcRight = 314.0F; lRegs[0].SrcBottom = 40.0F;
+        lRegs[0].AnchorX = 314.0F; lRegs[0].AnchorY = 10.0F; lRegs[0].TargetX = 384.0F; lRegs[0].TargetY = 9.0F;
+        lRegs[0].WideSide = 1.0F; lRegs[0].YieldToUpperUi = true; lRegs[0].YieldGroup = 1U;
+        lRegs[0].DialogReaction = HudDialogReaction::HideOnTopDialog;
+
+        lRegs[1].SrcLeft = 280.0F; lRegs[1].SrcTop = 60.0F; lRegs[1].SrcRight = 314.0F; lRegs[1].SrcBottom = 90.0F;
+        lRegs[1].AnchorX = 314.0F; lRegs[1].AnchorY = 60.0F; lRegs[1].TargetX = 384.0F; lRegs[1].TargetY = 45.0F;
+        lRegs[1].WideSide = 1.0F; lRegs[1].YieldToUpperUi = true; lRegs[1].YieldGroup = 1U;
+        lRegs[1].DialogReaction = HudDialogReaction::HideOnTopDialog;
+
+        lRegs[2].SrcLeft = 280.0F; lRegs[2].SrcTop = 120.0F; lRegs[2].SrcRight = 314.0F; lRegs[2].SrcBottom = 145.0F;
+        lRegs[2].AnchorX = 314.0F; lRegs[2].AnchorY = 120.0F; lRegs[2].TargetX = 384.0F; lRegs[2].TargetY = 85.0F;
+        lRegs[2].WideSide = 1.0F; lRegs[2].YieldToUpperUi = false; lRegs[2].YieldGroup = 0U;
+        lRegs[2].DialogReaction = HudDialogReaction::NudgeOnTopDialog;
+        lRegs[2].DialogNudgeY = 115.0F;
+
+        dlgFilter.SetUpperHudRegions(uRegs, 2U);
+        dlgFilter.SetLowerHudRegions(lRegs, 3U, 1U);
+        dlgFilter.SetLowerHudComposeEnabled(true);
+
+        // Calibrate 1 upper pass + shared lower target.
+        Require(dlgFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "dlg cal 3d");
+        Require(dlgFilter.SubmitDisplayTransfer(upperXfer, &deferred), "dlg cal upper xfer");
+        Require(dlgFilter.SubmitMemoryFill(colorClear, &deferred), "dlg cal lower clear");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 14.0F, 310.0F, 36.0F)), "dlg cal l0");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 64.0F, 310.0F, 86.0F)), "dlg cal l1");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 124.0F, 310.0F, 142.0F)), "dlg cal l2");
+        Require(dlgFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "dlg cal lower xfer");
+        (void)queue.TakePendingBatch();
+
+        // 12a. WideSide offset check: centered stereo UI ending at x=358 does NOT hit WideSide=+1
+        // region [350+13.33..384+13.33] = [363.33..397.33], so all 3 lower regions lift!
+        Require(dlgFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "ws 3d");
+        Require(dlgFilter.SubmitDrawPacket(makeUpperPerspBox(260.0F, 10.0F, 358.0F, 36.0F)), "ws near miss");
+        Require(dlgFilter.SubmitDisplayTransfer(upperXfer, &deferred), "ws upper xfer");
+        Require(dlgFilter.SubmitMemoryFill(colorClear, &deferred), "ws lower clear");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 14.0F, 310.0F, 36.0F)), "ws l0");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 64.0F, 310.0F, 86.0F)), "ws l1");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 124.0F, 310.0F, 142.0F)), "ws l2");
+        Require(dlgFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "ws lower xfer");
+        const auto wsMissBatch = queue.TakePendingBatch();
+        Require(wsMissBatch.Draws.size() == 5U,
+                "16:9 WideSide offset must prevent centered upper UI at x<=358 from falsely colliding with right-edge lifted HUD");
+
+        // 12b. Atomic YieldGroup: centered stereo UI reaching x=372 overlaps ONLY lRegs[0] (y 10..36),
+        // yet BOTH lRegs[0] and lRegs[1] (YieldGroup=1) yield atomically while lRegs[2] (YieldGroup=0) lifts!
+        Require(dlgFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "yg 3d");
+        Require(dlgFilter.SubmitDrawPacket(makeUpperPerspBox(300.0F, 10.0F, 372.0F, 36.0F)), "yg hit r0");
+        Require(dlgFilter.SubmitDisplayTransfer(upperXfer, &deferred), "yg upper xfer");
+        Require(dlgFilter.SubmitMemoryFill(colorClear, &deferred), "yg lower clear");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 14.0F, 310.0F, 36.0F)), "yg l0 dropped");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 64.0F, 310.0F, 86.0F)), "yg l1 dropped via group");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 124.0F, 310.0F, 142.0F)), "yg l2 kept");
+        Require(dlgFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "yg lower xfer");
+        const auto ygBatch = queue.TakePendingBatch();
+        Require(ygBatch.Draws.size() == 3U,
+                "YieldGroup must yield all sibling regions atomically while keeping unrelated regions lifted");
+
+        // 12c. Top dialogue box [40..360, 12..96] latches UpperTopDialogActive()=true (BottomDialog=false).
+        // On next frame: uRegs[0] hides, uRegs[1] nudges by +150Y; lRegs[0..1] hide, lRegs[2] nudges by +115Y!
+        Require(dlgFilter.SubmitDrawPacket(makeUpperPerspBox(40.0F, 12.0F, 360.0F, 96.0F)), "top dialog box");
+        Require(dlgFilter.SubmitDisplayTransfer(upperXfer, &deferred), "top dialog xfer");
+        Require(dlgFilter.UpperTopDialogActive() && !dlgFilter.UpperBottomDialogActive(),
+                "top dialogue box [40..360, 12..96] must latch UpperTopDialogActive without UpperBottomDialogActive");
+        Require(dlgFilter.SubmitMemoryFill(colorClear, &deferred), "top dialog lower clear");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 14.0F, 310.0F, 36.0F)), "top dialog l0 hidden");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 64.0F, 310.0F, 86.0F)), "top dialog l1 hidden");
+        Require(dlgFilter.SubmitDrawPacket(makeLowerRect(284.0F, 124.0F, 310.0F, 142.0F)), "top dialog l2 nudged");
+        Require(dlgFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "top dialog lower xfer");
+        const auto topDlgLowerBatch = queue.TakePendingBatch();
+        // Draws: top dialog box (0) + nudged lRegs[2] (1) = 2 draws.
+        Require(topDlgLowerBatch.Draws.size() == 2U,
+                "HideOnTopDialog must drop lRegs[0..1] while NudgeOnTopDialog keeps lRegs[2] lifted");
+        CtrSingleScreenPlacement expNudgedLower{};
+        expNudgedLower.Scale = 1.0F;
+        expNudgedLower.AnchorX = 314.0F;
+        expNudgedLower.AnchorY = 120.0F;
+        expNudgedLower.TargetX = 384.0F;
+        expNudgedLower.TargetY = 200.0F;
+        expNudgedLower.WideSide = 1.0F;
+        const auto expNudgedLowerVp = CtrSingleScreenViewportFor(expNudgedLower);
+        Require(topDlgLowerBatch.Draws[1].State.Viewport.CornerX == expNudgedLowerVp.CornerX,
+                "NudgeOnTopDialog did not shift LowerHudRegion target vertically by DialogNudgeY");
+
+        // Next upper pass while UpperTopDialogActive is latched: uRegs[0] drops, uRegs[1] relocates nudged to y=200.
+        Require(dlgFilter.SubmitDrawPacket(makeUpperPerspBox(12.0F, 12.0F, 80.0F, 40.0F)), "u0 hidden on top dlg");
+        Require(dlgFilter.SubmitDrawPacket(makeUpperPerspBox(12.0F, 54.0F, 80.0F, 80.0F)), "u1 nudged on top dlg");
+        Require(dlgFilter.SubmitDisplayTransfer(upperXfer, &deferred), "u top dlg clear xfer");
+        const auto topDlgUpperBatch = queue.TakePendingBatch();
+        Require(topDlgUpperBatch.Draws.size() == 1U,
+                "HideOnTopDialog must drop uRegs[0] while NudgeOnTopDialog relocates uRegs[1]");
+        CtrUpperScreenPlacement expNudgedUpper{};
+        expNudgedUpper.Moves = true;
+        expNudgedUpper.Scale = 1.0F;
+        expNudgedUpper.AnchorX = 8.0F;
+        expNudgedUpper.AnchorY = 50.0F;
+        expNudgedUpper.TargetX = 16.0F;
+        expNudgedUpper.TargetY = 200.0F;
+        expNudgedUpper.WideSide = -1.0F;
+        const auto expNudgedUpperVp = CtrUpperScreenViewportFor(expNudgedUpper, kWide);
+        Require(topDlgUpperBatch.Draws[0].State.Viewport.CornerX == expNudgedUpperVp.CornerX,
+                "NudgeOnTopDialog did not shift UpperHudRegion target vertically by DialogNudgeY");
+        Require(!dlgFilter.UpperTopDialogActive(),
+                "UpperTopDialogActive must clear on frame without top dialogue");
+        dlgFilter.Reset();
+        (void)queue.TakePendingBatch();
+    }
+
+    // 13. LastLowerNonBackdropDraws(), LowerScreenAutoModeRule priority & hysteresis,
+    // RequireNoLowerHudMatch gating, and LowerQuickTapRule hysteresis.
+    {
+        CtrWidescreenFilter clsFilter(queue, mem, kWide);
+        CtrTitleProfile::LowerHudRegion gameplayHud{};
+        gameplayHud.SrcLeft = 250.0F;
+        gameplayHud.SrcTop = 0.0F;
+        gameplayHud.SrcRight = 320.0F;
+        gameplayHud.SrcBottom = 34.0F;
+        clsFilter.SetLowerHudRegions(&gameplayHud, 1U, 1U);
+
+        // Rule 0 (higher priority): AutoCornerCard requiring probe inside [10..110, 140..220], >= 2 draws.
+        // Rule 1 (fallback): AutoModal catch-all requiring >= 3 draws, RequireNoLowerHudMatch = true.
+        CtrTitleProfile::LowerScreenAutoModeRule autoRules[2]{};
+        autoRules[0].Action = LowerScreenAutoAction::AutoCornerCard;
+        autoRules[0].MinTexturedDraws = 2U;
+        autoRules[0].RequireNoLowerHudMatch = true;
+        autoRules[0].ProbeLeft = 10.0F;
+        autoRules[0].ProbeTop = 140.0F;
+        autoRules[0].ProbeRight = 110.0F;
+        autoRules[0].ProbeBottom = 220.0F;
+        autoRules[0].EnterStreak = 3U;
+        autoRules[0].ExitStreak = 2U;
+
+        autoRules[1].Action = LowerScreenAutoAction::AutoModal;
+        autoRules[1].MinTexturedDraws = 3U;
+        autoRules[1].RequireNoLowerHudMatch = true;
+        autoRules[1].EnterStreak = 2U;
+        autoRules[1].ExitStreak = 3U;
+        clsFilter.SetLowerAutoModeRules(autoRules, 2U);
+
+        // Quick-tap rule: 1..4 draws, probe inside [220..315, 190..238], EnterStreak=2, ExitStreak=2.
+        CtrTitleProfile::LowerQuickTapRule qtRule{};
+        qtRule.ProbeLeft = 220.0F;
+        qtRule.ProbeTop = 190.0F;
+        qtRule.ProbeRight = 315.0F;
+        qtRule.ProbeBottom = 238.0F;
+        qtRule.MinTotalDraws = 1U;
+        qtRule.MaxTotalDraws = 4U;
+        qtRule.RequireNoLowerHudMatch = true;
+        qtRule.TriggerButtonMask = 1U;
+        qtRule.TapX = 270U;
+        qtRule.TapY = 216U;
+        qtRule.EnterStreak = 2U;
+        qtRule.ExitStreak = 2U;
+        clsFilter.SetLowerQuickTapRules(&qtRule, 1U);
+
+        // Fullscreen backdrop [0..320, 0..240] counts toward LastLowerTexturedDraws (1)
+        // but NOT toward LastLowerNonBackdropDraws (0).
+        Require(clsFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "bg only");
+        Require(clsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "bg only xfer");
+        Require(clsFilter.LastLowerTexturedDraws() == 1U && clsFilter.LastLowerNonBackdropDraws() == 0U &&
+                    clsFilter.ActiveAutoModeIndex() == -1 && clsFilter.ActiveQuickTapIndex() == -1,
+                "fullscreen backdrop draw must not count as non-backdrop draw");
+
+        // Gameplay HUD draw present -> RequireNoLowerHudMatch blocks Rule 1 even with >= 3 draws.
+        for (int f = 0; f < 4; ++f) {
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 312.0F, 28.0F)), "hud draw");
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 100.0F, 80.0F)), "elem 1");
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(120.0F, 20.0F, 200.0F, 80.0F)), "elem 2");
+            Require(clsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "hud xfer");
+        }
+        Require(clsFilter.LastMatchedLowerHudMask() == 1U && clsFilter.LastLowerNonBackdropDraws() == 3U &&
+                    clsFilter.ActiveAutoModeIndex() == -1,
+                "RequireNoLowerHudMatch must block AutoModal while gameplay HUD matches");
+
+        // Rule 0 priority over Rule 1: feed 3 frames with 3 draws including probe [20..90, 150..210].
+        for (int f = 0; f < 3; ++f) {
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(20.0F, 150.0F, 90.0F, 210.0F)), "r0 probe");
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(120.0F, 20.0F, 200.0F, 80.0F)), "r0 d2");
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(120.0F, 100.0F, 200.0F, 140.0F)), "r0 d3");
+            Require(clsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "r0 xfer");
+            if (f < 2) {
+                Require(clsFilter.ActiveAutoModeIndex() == -1,
+                        "Rule 0 must not activate before EnterStreak=3");
+            }
+        }
+        Require(clsFilter.ActiveAutoModeIndex() == 0,
+                "Rule 0 must win priority over catch-all Rule 1 after EnterStreak=3");
+
+        // Single empty blip (< ExitStreak=2) keeps Rule 0 active; 2 consecutive empty frames exit to -1.
+        Require(clsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "r0 exit 1");
+        Require(clsFilter.ActiveAutoModeIndex() == 0, "Rule 0 must survive 1 miss below ExitStreak=2");
+        Require(clsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "r0 exit 2");
+        Require(clsFilter.ActiveAutoModeIndex() == -1, "Rule 0 must exit after ExitStreak=2 misses");
+
+        // Catch-all Rule 1 (no probe hit, 3 draws, 0 HUD matches) activates after EnterStreak=2.
+        for (int f = 0; f < 2; ++f) {
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 90.0F, 80.0F)), "r1 d1");
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(120.0F, 20.0F, 190.0F, 80.0F)), "r1 d2");
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(210.0F, 20.0F, 280.0F, 80.0F)), "r1 d3");
+            Require(clsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "r1 xfer");
+        }
+        Require(clsFilter.ActiveAutoModeIndex() == 1, "catch-all AutoModal rule must activate after EnterStreak=2");
+
+        // Quick-tap rule activates after EnterStreak=2 when probe [240..308, 200..232] is drawn (with backdrop).
+        for (int f = 0; f < 2; ++f) {
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "qt bg");
+            Require(clsFilter.SubmitDrawPacket(makeLowerRect(240.0F, 200.0F, 308.0F, 232.0F)), "qt button");
+            Require(clsFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "qt xfer");
+        }
+        Require(clsFilter.ActiveQuickTapIndex() == 0 && clsFilter.LastLowerNonBackdropDraws() == 1U,
+                "LowerQuickTapRule must activate after EnterStreak=2");
+
+        // Reset clears active auto-mode and quick-tap indices cleanly.
+        clsFilter.Reset();
+        Require(clsFilter.ActiveAutoModeIndex() == -1 && clsFilter.ActiveQuickTapIndex() == -1 &&
+                    clsFilter.LastLowerNonBackdropDraws() == 0U && clsFilter.LastMatchedLowerHudMask() == 0U,
+                "Reset() must clear classifier active indices and non-backdrop counters");
+        (void)queue.TakePendingBatch();
+    }
 }
 
 void TestMapRevealWipeAndFileSelectFade() {

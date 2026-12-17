@@ -1,4 +1,5 @@
 #include "sm3dl/renderer/azahar_texture_pack.h"
+#include "sm3dl/renderer/texture_color_transform.h"
 #include "fast/backends/gfx_deko3d.h"
 
 #include <gtest/gtest.h>
@@ -856,6 +857,317 @@ TEST(Sm3dlAzaharTexturePack, Deko3dTexturePackDownscaleShiftAtomicAndParser) {
     EXPECT_EQ(TexturePackDownscaleShift(), 2U);
     SetTexturePackDownscaleShift(0U);
     EXPECT_EQ(TexturePackDownscaleShift(), 0U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, ResolvesTextureHashAliasesWithExactMatchPrecedenceAndUnaliasedDumps) {
+    using namespace Sm3dl::Renderer;
+
+    const auto packDir = Root / "alias_pack";
+    const auto dumpDir = Root / "alias_dump";
+    std::filesystem::create_directories(packDir);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    const std::vector<uint8_t> canonicalNative(8U * 8U * 4U, 0x11U);
+    const std::vector<uint8_t> sourceNative(8U * 8U * 4U, 0x22U);
+    const std::vector<uint8_t> exactAndAliasedNative(8U * 8U * 4U, 0x33U);
+    const std::vector<uint8_t> unmappedNative(8U * 8U * 4U, 0x44U);
+
+    const uint64_t canonicalHash = AzaharCityHash64(canonicalNative);
+    const uint64_t sourceHash = AzaharCityHash64(sourceNative);
+    const uint64_t exactAndAliasedHash = AzaharCityHash64(exactAndAliasedNative);
+    const uint64_t unmappedHash = AzaharCityHash64(unmappedNative);
+    ASSERT_NE(canonicalHash, sourceHash);
+    ASSERT_NE(canonicalHash, exactAndAliasedHash);
+    ASSERT_NE(sourceHash, exactAndAliasedHash);
+
+    std::vector<uint8_t> canonicalRgba(8U * 8U * 4U, 0U);
+    std::vector<uint8_t> exactRgba(8U * 8U * 4U, 0U);
+    std::vector<uint8_t> sourceDumpRgba(8U * 8U * 4U, 0U);
+    for (size_t i = 0U; i < canonicalRgba.size(); i += 4U) {
+        canonicalRgba[i + 0U] = 220U;
+        canonicalRgba[i + 1U] = 30U;
+        canonicalRgba[i + 2U] = 40U;
+        canonicalRgba[i + 3U] = 255U;
+
+        exactRgba[i + 0U] = 20U;
+        exactRgba[i + 1U] = 90U;
+        exactRgba[i + 2U] = 240U;
+        exactRgba[i + 3U] = 255U;
+
+        sourceDumpRgba[i + 0U] = 55U;
+        sourceDumpRgba[i + 1U] = 165U;
+        sourceDumpRgba[i + 2U] = 75U;
+        sourceDumpRgba[i + 3U] = 255U;
+    }
+
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, canonicalHash, 0U, 0U), 8U, 8U, canonicalRgba);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, exactAndAliasedHash, 0U, 0U), 8U, 8U, exactRgba);
+
+    AzaharTexturePackRuntime runtime;
+    // Register aliases in unsorted order (plus a duplicate source hash) to verify
+    // internal sorting and deterministic deduplication.
+    const std::array<AzaharTextureHashAlias, 3> aliases{{
+        {std::max(sourceHash, exactAndAliasedHash), canonicalHash},
+        {std::min(sourceHash, exactAndAliasedHash), canonicalHash},
+        {sourceHash, 0xDEADBEEFULL},
+    }};
+    runtime.SetHashAliases(aliases);
+    EXPECT_EQ(runtime.ResolveHashAlias(sourceHash), canonicalHash);
+    EXPECT_EQ(runtime.ResolveHashAlias(exactAndAliasedHash), canonicalHash);
+    EXPECT_EQ(runtime.ResolveHashAlias(unmappedHash), unmappedHash);
+
+    runtime.Configure({
+        .DumpTextures = true,
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+        .DumpDirectory = dumpDir,
+    });
+    runtime.WaitForPendingLoads();
+    ASSERT_TRUE(runtime.IsIndexReady());
+
+    // Source hash misses exact index, falls back to canonicalHash PNG, and dumps
+    // under the original unaliased sourceHash filename.
+    const AzaharTextureRequest sourceReq{8U, 8U, 0U, 0U, sourceNative, sourceDumpRgba};
+    const auto aliasedQueued = runtime.ResolveOrQueue(sourceReq);
+    EXPECT_EQ(aliasedQueued.State, AzaharTextureResolveState::Pending);
+    EXPECT_EQ(aliasedQueued.NativeHash, canonicalHash);
+    EXPECT_TRUE(aliasedQueued.NativeHashAvailable);
+    runtime.WaitForPendingLoads();
+    runtime.WaitForPendingDumps();
+
+    const auto aliasedReady = runtime.PollQueued(aliasedQueued.NativeHash);
+    ASSERT_EQ(aliasedReady.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(aliasedReady.Replacement, nullptr);
+    ASSERT_NE(aliasedReady.Replacement->Rgba8, nullptr);
+    EXPECT_EQ(aliasedReady.Replacement->NativeHash, canonicalHash);
+    EXPECT_EQ(*aliasedReady.Replacement->Rgba8, canonicalRgba);
+
+    const auto expectedDumpPath = dumpDir / MakeAzaharTextureFilename(8U, 8U, sourceHash, 0U, 0U);
+    const auto unexpectedCanonicalDumpPath = dumpDir / MakeAzaharTextureFilename(8U, 8U, canonicalHash, 0U, 0U);
+    EXPECT_TRUE(std::filesystem::exists(expectedDumpPath));
+    EXPECT_FALSE(std::filesystem::exists(unexpectedCanonicalDumpPath));
+
+    // Exact match in the pack must win over an alias pointing elsewhere.
+    const AzaharTextureRequest exactReq{8U, 8U, 0U, 0U, exactAndAliasedNative, sourceDumpRgba};
+    const auto exactQueued = runtime.ResolveOrQueue(exactReq);
+    EXPECT_EQ(exactQueued.State, AzaharTextureResolveState::Pending);
+    EXPECT_EQ(exactQueued.NativeHash, exactAndAliasedHash);
+    runtime.WaitForPendingLoads();
+
+    const auto exactReady = runtime.PollQueued(exactAndAliasedHash);
+    ASSERT_EQ(exactReady.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(exactReady.Replacement, nullptr);
+    ASSERT_NE(exactReady.Replacement->Rgba8, nullptr);
+    EXPECT_EQ(*exactReady.Replacement->Rgba8, exactRgba);
+
+    // Clearing aliases restores unaliased lookup behavior.
+    runtime.SetHashAliases({});
+    EXPECT_EQ(runtime.ResolveHashAlias(sourceHash), sourceHash);
+    const auto unaliasedMiss = runtime.ResolveOrQueue(sourceReq);
+    EXPECT_EQ(unaliasedMiss.State, AzaharTextureResolveState::Missing);
+    EXPECT_EQ(unaliasedMiss.NativeHash, sourceHash);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, ResolvesPbrMaterialViaHashAlias) {
+    using namespace Sm3dl::Renderer;
+
+    const auto packDir = Root / "material_alias_pack";
+    const auto materialsDir = packDir / "materials";
+    std::filesystem::create_directories(materialsDir);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    const std::vector<uint8_t> canonicalNative(8U * 8U * 4U, 0x51U);
+    const std::vector<uint8_t> sourceNative(8U * 8U * 4U, 0x62U);
+    const uint64_t canonicalHash = AzaharCityHash64(canonicalNative);
+    const uint64_t sourceHash = AzaharCityHash64(sourceNative);
+    ASSERT_NE(canonicalHash, sourceHash);
+
+    std::ostringstream canonicalHex;
+    canonicalHex << std::uppercase << std::hex << std::setw(16) << std::setfill('0') << canonicalHash;
+    const std::string canonicalStem = canonicalHex.str();
+
+    const std::vector<uint8_t> normalRgba(8U * 8U * 4U, 128U);
+    const std::vector<uint8_t> ormRgba(8U * 8U * 4U, 96U);
+    WriteAzaharTexturePng(materialsDir / (canonicalStem + "_n.png"), 8U, 8U, normalRgba);
+    WriteAzaharTexturePng(materialsDir / (canonicalStem + "_orm.png"), 8U, 8U, ormRgba);
+
+    AzaharTexturePackRuntime runtime;
+    const std::array<AzaharTextureHashAlias, 1> aliases{{{sourceHash, canonicalHash}}};
+    runtime.SetHashAliases(aliases);
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    runtime.WaitForPendingLoads();
+
+    const uint64_t generation = runtime.Generation();
+    const auto queued = runtime.ResolveMaterialOrQueue(sourceHash, generation);
+    EXPECT_EQ(queued.State, AzaharTextureResolveState::Pending);
+    runtime.WaitForPendingLoads();
+
+    const auto ready = runtime.ResolveMaterialOrQueue(sourceHash, generation);
+    ASSERT_EQ(ready.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(ready.Material, nullptr);
+    EXPECT_EQ(ready.Material->Identity.NativeHash, canonicalHash);
+    ASSERT_NE(ready.Material->Textures[0], nullptr);
+    ASSERT_NE(ready.Material->Textures[1], nullptr);
+    EXPECT_EQ((*ready.Material->Textures[0]->Rgba8)[0], 128U);
+    EXPECT_EQ((*ready.Material->Textures[1]->Rgba8)[0], 96U);
+}
+
+TEST(Sm3dlAzaharTexturePack, DownscaleRgba8HalfAverages2x2AndHandlesThinEdgeCases) {
+    using Sm3dl::Renderer::DownscaleRgba8Half;
+
+    // 16x4 image (exercises NEON 4-wide loop on AArch64 and scalar path elsewhere)
+    // with varied per-channel rounding remainders (sum % 4 == 0, 1, 2, 3).
+    constexpr uint32_t kWideW = 16U;
+    constexpr uint32_t kWideH = 4U;
+    std::vector<uint8_t> src(kWideW * kWideH * 4U, 0U);
+    for (uint32_t y = 0U; y < kWideH; ++y) {
+        for (uint32_t x = 0U; x < kWideW; ++x) {
+            const size_t off = (static_cast<size_t>(y) * kWideW + x) * 4U;
+            src[off + 0U] = static_cast<uint8_t>((x * 13U + y * 29U) & 0xFFU);
+            src[off + 1U] = static_cast<uint8_t>((x * 7U + y * 53U + 1U) & 0xFFU);
+            src[off + 2U] = static_cast<uint8_t>((x * 19U + y * 11U + 2U) & 0xFFU);
+            src[off + 3U] = static_cast<uint8_t>((x * 5U + y * 41U + 3U) & 0xFFU);
+        }
+    }
+    std::vector<uint8_t> dst((kWideW / 2U) * (kWideH / 2U) * 4U, 0U);
+    DownscaleRgba8Half(src.data(), kWideW, kWideH, dst.data());
+    for (uint32_t y = 0U; y < kWideH / 2U; ++y) {
+        for (uint32_t x = 0U; x < kWideW / 2U; ++x) {
+            const size_t p00 = (static_cast<size_t>(y * 2U) * kWideW + x * 2U) * 4U;
+            const size_t p10 = (static_cast<size_t>(y * 2U) * kWideW + x * 2U + 1U) * 4U;
+            const size_t p01 = (static_cast<size_t>(y * 2U + 1U) * kWideW + x * 2U) * 4U;
+            const size_t p11 = (static_cast<size_t>(y * 2U + 1U) * kWideW + x * 2U + 1U) * 4U;
+            const size_t out = (static_cast<size_t>(y) * (kWideW / 2U) + x) * 4U;
+            for (uint32_t c = 0U; c < 4U; ++c) {
+                const uint8_t expected = static_cast<uint8_t>(
+                    (static_cast<uint32_t>(src[p00 + c]) + src[p10 + c] + src[p01 + c] + src[p11 + c] + 2U) >> 2U);
+                EXPECT_EQ(dst[out + c], expected);
+            }
+        }
+    }
+
+    // 1x4 -> 1x2 (1xN vertical strip).
+    const std::array<uint8_t, 16> strip1x4{
+        10U, 20U, 30U, 40U,
+        30U, 60U, 90U, 120U,
+        100U, 101U, 102U, 103U,
+        101U, 102U, 103U, 104U,
+    };
+    std::array<uint8_t, 8> out1x2{};
+    DownscaleRgba8Half(strip1x4.data(), 1U, 4U, out1x2.data());
+    EXPECT_EQ(out1x2[0], 20U);
+    EXPECT_EQ(out1x2[1], 40U);
+    EXPECT_EQ(out1x2[2], 60U);
+    EXPECT_EQ(out1x2[3], 80U);
+    EXPECT_EQ(out1x2[4], 101U);
+    EXPECT_EQ(out1x2[5], 102U);
+    EXPECT_EQ(out1x2[6], 103U);
+    EXPECT_EQ(out1x2[7], 104U);
+
+    // 8x1 -> 4x1 (Nx1 horizontal strip; exercises NEON row0 == row1 path on AArch64).
+    const std::array<uint8_t, 32> strip8x1{
+        0U, 10U, 20U, 30U,    100U, 110U, 120U, 130U,
+        2U, 4U, 6U, 8U,       5U, 7U, 9U, 11U,
+        255U, 255U, 0U, 1U,   255U, 254U, 1U, 2U,
+        40U, 80U, 120U, 160U, 60U, 100U, 140U, 180U,
+    };
+    std::array<uint8_t, 16> out4x1{};
+    DownscaleRgba8Half(strip8x1.data(), 8U, 1U, out4x1.data());
+    EXPECT_EQ(out4x1[0], 50U);
+    EXPECT_EQ(out4x1[1], 60U);
+    EXPECT_EQ(out4x1[2], 70U);
+    EXPECT_EQ(out4x1[3], 80U);
+    EXPECT_EQ(out4x1[4], 4U);
+    EXPECT_EQ(out4x1[5], 6U);
+    EXPECT_EQ(out4x1[6], 8U);
+    EXPECT_EQ(out4x1[7], 10U);
+    EXPECT_EQ(out4x1[8], 255U);
+    EXPECT_EQ(out4x1[9], 255U);
+    EXPECT_EQ(out4x1[10], 1U);
+    EXPECT_EQ(out4x1[11], 2U);
+    EXPECT_EQ(out4x1[12], 50U);
+    EXPECT_EQ(out4x1[13], 90U);
+    EXPECT_EQ(out4x1[14], 130U);
+    EXPECT_EQ(out4x1[15], 170U);
+
+    // 1x1 -> 1x1 identity and null/zero safety.
+    const std::array<uint8_t, 4> pixel{12U, 34U, 56U, 78U};
+    std::array<uint8_t, 4> out1x1{};
+    DownscaleRgba8Half(pixel.data(), 1U, 1U, out1x1.data());
+    EXPECT_EQ(out1x1, pixel);
+    DownscaleRgba8Half(nullptr, 4U, 4U, out1x1.data());
+    DownscaleRgba8Half(pixel.data(), 0U, 4U, out1x1.data());
+    EXPECT_EQ(out1x1, pixel);
+}
+
+TEST(Sm3dlAzaharTexturePack, TextureColorTransformHooksDefaultInactiveAndRoundTrip) {
+    using Sm3dl::Renderer::GetTextureColorTransformHooks;
+    using Sm3dl::Renderer::SetTextureColorTransformHooks;
+    using Sm3dl::Renderer::TextureColorTransformHooks;
+
+    struct RestoreGuard {
+        ~RestoreGuard() { SetTextureColorTransformHooks({}); }
+    } restore;
+
+    const auto& initial = GetTextureColorTransformHooks();
+    EXPECT_FALSE(initial.Active());
+    EXPECT_EQ(initial.Revision, nullptr);
+    EXPECT_EQ(initial.MatchesTexture, nullptr);
+    EXPECT_EQ(initial.TransformRgba8, nullptr);
+    EXPECT_FALSE(initial.NeedsLegacyHash);
+
+    static constexpr uint64_t kTargetHash = 0x123456789ABCDEF0ULL;
+    const auto dummyRev = +[]() noexcept -> uint64_t { return 7U; };
+    const auto dummyMatch = +[](uint64_t nativeHash, uint64_t legacyHash) noexcept -> bool {
+        return nativeHash == kTargetHash || legacyHash == kTargetHash;
+    };
+    const auto dummyTransform = +[](uint64_t, uint64_t, uint32_t w, uint32_t h, uint8_t* rgba8) noexcept {
+        for (size_t i = 0U; i < static_cast<size_t>(w) * h * 4U; i += 4U) {
+            rgba8[i + 0U] = static_cast<uint8_t>(255U - rgba8[i + 0U]);
+        }
+    };
+
+    // Partial hook tables remain inactive until all three callbacks are supplied.
+    TextureColorTransformHooks partial{};
+    partial.Revision = dummyRev;
+    partial.MatchesTexture = dummyMatch;
+    EXPECT_FALSE(partial.Active());
+
+    SetTextureColorTransformHooks({
+        .Revision = dummyRev,
+        .MatchesTexture = dummyMatch,
+        .TransformRgba8 = dummyTransform,
+        .NeedsLegacyHash = true,
+    });
+    const auto& active = GetTextureColorTransformHooks();
+    ASSERT_TRUE(active.Active());
+    EXPECT_TRUE(active.NeedsLegacyHash);
+    EXPECT_EQ(active.Revision(), 7U);
+    EXPECT_TRUE(active.MatchesTexture(kTargetHash, 0U));
+    EXPECT_TRUE(active.MatchesTexture(0U, kTargetHash));
+    EXPECT_FALSE(active.MatchesTexture(0x1U, 0x2U));
+
+    std::array<uint8_t, 4> pixel{10U, 20U, 30U, 255U};
+    active.TransformRgba8(kTargetHash, 0U, 1U, 1U, pixel.data());
+    EXPECT_EQ(pixel[0], 245U);
+    EXPECT_EQ(pixel[1], 20U);
+    EXPECT_EQ(pixel[2], 30U);
+    EXPECT_EQ(pixel[3], 255U);
+
+    SetTextureColorTransformHooks({});
+    EXPECT_FALSE(GetTextureColorTransformHooks().Active());
+    EXPECT_FALSE(GetTextureColorTransformHooks().NeedsLegacyHash);
 }
 
 } // namespace

@@ -11,6 +11,7 @@
 #include "starboard_hd_rumble.h"
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -229,21 +230,51 @@ struct TitleCheatGuestState {
     uint32_t* r = nullptr; // Guest ARM32 registers r[0..15].
 };
 
-struct TitleCheatOption {
+struct TitleSettingOption {
     std::string_view Name{};
     std::optional<std::string_view> FileValue{};
+    // Optional packed RGBA8888 colour swatch rendered in the stepper pill (0 = none).
+    uint32_t SwatchRgba32 = 0U;
 };
 
-struct TitleCheatRowSpec {
+struct TitleSettingRowSpec {
     std::string_view Key{};
     std::string_view File{};
     std::string_view EnvVar{};
     std::string_view Label{};
     std::string_view Description{};
-    // Empty = standard Off/On toggle; non-empty = multi-option selector (option 0 = off).
-    std::span<const TitleCheatOption> Options{};
-    // Optional Settings category override (empty defaults to "Cheats").
+    // Empty = standard Off/On toggle; non-empty = multi-option selector (option 0 = default/off).
+    std::span<const TitleSettingOption> Options{};
+    // Settings category (e.g. "Display", "Appearance", "Controls", "Audio", "Cheats", "System").
+    // Empty defaults to "Display" for TitleHooks::Settings and "Cheats" for TitleHooks::Cheats.
     std::string_view Category{};
+};
+
+using TitleCheatOption = TitleSettingOption;
+using TitleCheatRowSpec = TitleSettingRowSpec;
+
+struct TitleSettingsProvider {
+    std::span<const TitleSettingRowSpec> Rows{};
+    void (*OnSettingChanged)(std::string_view key, int valueIndex) noexcept = nullptr;
+};
+
+struct TextureHashAlias {
+    uint64_t SourceHash = 0;
+    uint64_t CanonicalHash = 0;
+};
+
+struct TextureColorTransformHooks {
+    uint64_t (*Revision)() noexcept = nullptr;
+    bool (*MatchesTexture)(uint64_t nativeHash, uint64_t legacyHash) noexcept = nullptr;
+    void (*TransformRgba8)(uint64_t nativeHash, uint64_t legacyHash, uint32_t width, uint32_t height,
+                           uint8_t* rgba8) noexcept = nullptr;
+    // Set true only if MatchesTexture requires the legacy detiled hash even when
+    // no legacy texture pack is active (avoids extra detiling work otherwise).
+    bool NeedsLegacyHash = false;
+
+    [[nodiscard]] constexpr bool Active() const noexcept {
+        return Revision != nullptr && MatchesTexture != nullptr && TransformRgba8 != nullptr;
+    }
 };
 
 struct TitleCheatsProvider {
@@ -274,6 +305,8 @@ struct TitleHooks {
     bool UseNw4cViewMatrixUniforms = true;
     // Show Mii selection / Switch Mii Editor controls in the L3 + R3 settings menu.
     bool ShowMiiSettings = true;
+    // Optional per-title settings rows and change callbacks.
+    TitleSettingsProvider Settings{};
     // Optional game-specific cheat hooks registered by the individual game repo.
     TitleCheatsProvider Cheats{};
     // Optional sorted table of (64-bit DSP waveform hash -> tactile HD Rumble
@@ -283,6 +316,10 @@ struct TitleHooks {
     // WaveSound (CWSD) BGM tracks so they follow the Music volume slider
     // instead of the SFX volume slider. Empty by default.
     std::span<const uint64_t> DspMusicWaveHashes{};
+    // Optional alternate -> canonical 64-bit texture pack hash aliases.
+    std::span<const TextureHashAlias> TextureHashAliases{};
+    // Optional upload-time RGBA8 colour transform hooks for matched textures.
+    TextureColorTransformHooks TextureColorTransform{};
 };
 
 namespace detail {

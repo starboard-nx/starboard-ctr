@@ -96,6 +96,64 @@ size_t PicaBaseLevelBytes(uint8_t format, uint32_t width, uint32_t height) {
     return format < std::size(kBits) ? static_cast<size_t>(width) * height * kBits[format] / 8U : 0U;
 }
 
+struct ColorTransformMatch {
+    uint64_t NativeHash = 0U;
+    uint64_t LegacyHash = 0U;
+    bool Matched = false;
+};
+
+ColorTransformMatch MatchColorTransform(const Renderer3ds::PicaTextureView& view,
+                                        std::span<const uint8_t> decodedBaseRgba8,
+                                        uint64_t knownModernHash = 0U,
+                                        uint64_t knownLegacyHash = 0U,
+                                        uint64_t extraCandidateHash = 0U) {
+    const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+    if (!ct.Active()) {
+        return {};
+    }
+    const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
+    uint64_t nativeHash = knownModernHash;
+    if (nativeHash == 0U && baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
+        nativeHash = ::Sm3dl::Renderer::AzaharCityHash64(view.NativeBytes.first(baseBytes));
+    }
+    uint64_t legacyHash = knownLegacyHash;
+    if (legacyHash == 0U && ct.NeedsLegacyHash && baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
+        if (view.NativeFormat < 5U ||
+            decodedBaseRgba8.size() == static_cast<size_t>(view.Width) * view.Height * 4U) {
+            legacyHash = ::Sm3dl::Renderer::ComputeAzaharTextureHash(
+                {
+                    .Width = static_cast<uint16_t>(view.Width),
+                    .Height = static_cast<uint16_t>(view.Height),
+                    .NativeFormat = view.NativeFormat,
+                    .MipLevel = 0U,
+                    .NativeBytes = view.NativeBytes.first(baseBytes),
+                    .NativeRgba8 = decodedBaseRgba8,
+                },
+                false);
+        }
+    }
+    if ((nativeHash != 0U || legacyHash != 0U) && ct.MatchesTexture(nativeHash, legacyHash)) {
+        return {nativeHash, legacyHash, true};
+    }
+    if (extraCandidateHash != 0U && extraCandidateHash != nativeHash && extraCandidateHash != legacyHash) {
+        if (ct.MatchesTexture(extraCandidateHash, legacyHash)) {
+            return {extraCandidateHash, legacyHash, true};
+        }
+        if (ct.MatchesTexture(nativeHash, extraCandidateHash)) {
+            return {nativeHash, extraCandidateHash, true};
+        }
+    }
+    if (nativeHash != 0U) {
+        const uint64_t canonical =
+            ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().ResolveHashAlias(nativeHash);
+        if (canonical != nativeHash && canonical != extraCandidateHash &&
+            ct.MatchesTexture(canonical, legacyHash)) {
+            return {canonical, legacyHash, true};
+        }
+    }
+    return {nativeHash, legacyHash, false};
+}
+
 uint64_t HashBytes(std::span<const uint8_t> bytes) {
     uint64_t hash = 1469598103934665603ULL;
     for (const uint8_t byte : bytes) {
@@ -252,6 +310,8 @@ bool PicaResources::Init(Device& device) {
                 mTexturePackDir.string().c_str(), mLastTexturePackActive ? "on" : "off",
                 static_cast<unsigned>(mLastTexturePackDownscaleShift));
         }
+        const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+        mLastColorTransformRevision = ct.Active() ? ct.Revision() : 0U;
     }
     std::ifstream budget(SwitchPath("config/gl_texture_budget_mb"));
     const std::string text((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
@@ -374,6 +434,7 @@ void PicaResources::Shutdown() noexcept {
     mTexturePackRuntimeConfigured = false;
     mLastTexturePackActive = false;
     mLastTexturePackDownscaleShift = 0U;
+    mLastColorTransformRevision = 0U;
     mTexturePackDir.clear();
     SetTexturePackDetected(false);
     SetTexturePackDownscaleShift(0U);
@@ -658,6 +719,36 @@ void PicaResources::BeginFrame(uint64_t frame) {
         mStats.TextureBytes = mTextureBytes;
         Log("resources: HD texture pack scale shift changed to %u at frame %llu",
             static_cast<unsigned>(downscaleShift), static_cast<unsigned long long>(frame));
+    }
+    const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+    if (ct.Active()) {
+        const uint64_t rev = ct.Revision();
+        if (rev != mLastColorTransformRevision) {
+            mLastColorTransformRevision = rev;
+            InvalidateTextureL1();
+            size_t evicted = 0U;
+            for (auto it = mTextures.begin(); it != mTextures.end();) {
+                if (it->second.ColorTransformMatched) {
+                    mTextureBytes -= std::min(mTextureBytes, it->second.Bytes);
+                    RetireImage(it->second, std::min(it->second.LastUsedFrame, mFrame));
+                    if (!it->first.IsReplacement && !it->first.IsUpscaled && it->first.Levels != 0U) {
+                        Sm3dl::SharedPicaPredecodeCache().Forget(
+                            {it->first.ContentHash, it->first.Width, it->first.Height, it->first.Format,
+                             it->first.Levels});
+                    }
+                    it = mTextures.erase(it);
+                    ++mStats.TexturesEvicted;
+                    ++evicted;
+                } else {
+                    ++it;
+                }
+            }
+            mStats.TextureBytes = mTextureBytes;
+            if (evicted != 0U) {
+                Log("resources: colour transform revision %llu evicted %zu textures at frame %llu",
+                    static_cast<unsigned long long>(rev), evicted, static_cast<unsigned long long>(frame));
+            }
+        }
     }
     CollectRetiredGeometry(frame);
     CollectRetiredImages(frame);
@@ -1031,11 +1122,34 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool preDecodePackPending =
         packNeedsResolve || pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
         pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready;
+    const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+    ColorTransformMatch ctMatch{};
+    bool ctNeedsPostDecodeMatch = false;
+    if (ct.Active() && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
+        if (ct.NeedsLegacyHash && view.NativeFormat >= 5U &&
+            !(pack.NativeHashAvailable && !pack.UseNewHash)) {
+            ctNeedsPostDecodeMatch = true;
+        } else {
+            const uint64_t knownModern =
+                (pack.NativeHashAvailable && pack.UseNewHash &&
+                 pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Missing)
+                    ? pack.NativeHash
+                    : 0U;
+            const uint64_t knownLegacy =
+                (pack.NativeHashAvailable && !pack.UseNewHash) ? pack.NativeHash : 0U;
+            const uint64_t extraHash =
+                (pack.NativeHashAvailable && pack.UseNewHash &&
+                 pack.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Missing)
+                    ? pack.NativeHash
+                    : 0U;
+            ctMatch = MatchColorTransform(view, {}, knownModern, knownLegacy, extraHash);
+        }
+    }
     // config/gl_etc2 without a legacy-hash pack check pending: transcode
     // directly to ETC2 before decoding RGBA8 on the CPU; refused textures fall
     // through to RGBA8 below.
-    if ((!packActive || packChecked) && !wantUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
-        Sm3dl::PicaEtc2UploadEnabled()) {
+    if ((!packActive || packChecked) && !wantUpscale && !ctMatch.Matched && !ctNeedsPostDecodeMatch &&
+        (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaEtc2UploadEnabled()) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
             if (stored != nullptr) {
@@ -1090,6 +1204,24 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool finalPackPending =
         packNeedsResolve || pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
         pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready;
+    if (ctNeedsPostDecodeMatch ||
+        (ct.Active() && !ctMatch.Matched && pack.NativeHashAvailable && !pack.UseNewHash &&
+         ClassifyPicaTexture(view) == PicaTextureUse::Color)) {
+        const uint64_t knownModern =
+            (pack.NativeHashAvailable && pack.UseNewHash &&
+             pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Missing)
+                ? pack.NativeHash
+                : 0U;
+        const uint64_t knownLegacy =
+            (pack.NativeHashAvailable && !pack.UseNewHash) ? pack.NativeHash : 0U;
+        const uint64_t extraHash =
+            (pack.NativeHashAvailable && pack.UseNewHash &&
+             pack.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Missing)
+                ? pack.NativeHash
+                : 0U;
+        ctMatch = MatchColorTransform(view, std::span<const uint8_t>(decoded->Mips[0]),
+                                      knownModern, knownLegacy, extraHash);
+    }
     // Built-in 2D UI & artwork upscaler: runs asynchronously off the render
     // thread when no user HD texture pack supplies a ready or pending
     // replacement. Frame 0 draws native immediately and swaps in once ready.
@@ -1101,8 +1233,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     // config/gl_etc2 with a legacy-hash pack: after the texture pack had its
     // look (its legacy hash needs the decoded pixels), ETC1 goes as ETC2.
-    if (packActive && !packChecked && !wantUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
-        Sm3dl::PicaEtc2UploadEnabled() && !finalPackPending) {
+    if (((packActive && !packChecked) || ctNeedsPostDecodeMatch) && !wantUpscale && !ctMatch.Matched &&
+        (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaEtc2UploadEnabled() &&
+        !finalPackPending) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
             if (stored != nullptr) {
@@ -1126,6 +1259,25 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 static_cast<unsigned long long>(mTextureBytes >> 20));
         }
         return fallback;
+    }
+    if (ctMatch.Matched) {
+        const auto& mip0 = mips[0];
+        auto& baseMip = decoded->Mips[0];
+        if (baseMip.size() >= static_cast<size_t>(mip0.Width) * mip0.Height * 4U) {
+            ct.TransformRgba8(ctMatch.NativeHash, ctMatch.LegacyHash, mip0.Width, mip0.Height, baseMip.data());
+            for (uint32_t level = 1U; level < levels; ++level) {
+                const auto& prevMip = mips[level - 1U];
+                const auto& curMip = mips[level];
+                const size_t expected = static_cast<size_t>(curMip.Width) * curMip.Height * 4U;
+                if (decoded->Mips[level].size() < expected) {
+                    decoded->Mips[level].resize(expected);
+                }
+                ::Sm3dl::Renderer::DownscaleRgba8Half(
+                    decoded->Mips[level - 1U].data(), prevMip.Width, prevMip.Height,
+                    decoded->Mips[level].data());
+            }
+        }
+        texture.ColorTransformMatched = true;
     }
     for (uint32_t level = 0U; level < levels; ++level) {
         const auto& mip = mips[level];
@@ -1286,12 +1438,48 @@ DkResHandle PicaResources::UploadReplacement(const Renderer3ds::PicaTextureView&
     if (!CreateImage(texture, DkImageFormat_RGBA8_Unorm, replacement.Width, replacement.Height, levels)) {
         return 0U;
     }
-    std::memcpy(static_cast<uint8_t*>(staging.Cpu) + mips[0].Offset, rgba->data(), mips[0].Bytes);
-    UploadLevel(texture, 0U, mips[0].Width, mips[0].Height, staging.Gpu + mips[0].Offset);
-    for (uint32_t level = 1U; level < levels; ++level) {
-        const auto& mipData = (*replacement.ExtraMipsRgba8)[level - 1U];
-        std::memcpy(static_cast<uint8_t*>(staging.Cpu) + mips[level].Offset, mipData.data(), mips[level].Bytes);
-        UploadLevel(texture, level, mips[level].Width, mips[level].Height, staging.Gpu + mips[level].Offset);
+    const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+    ColorTransformMatch ctMatch{};
+    if (ct.Active()) {
+        const bool packUsesNewHash = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PackUsesNewHash();
+        if (ct.NeedsLegacyHash && packUsesNewHash && view.NativeFormat >= 5U) {
+            std::vector<uint8_t> nativeBaseRgba;
+            const size_t nativeBaseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
+            if (nativeBaseBytes != 0U && nativeBaseBytes <= view.NativeBytes.size()) {
+                (void)DecodeBaseLevelForUpscale(view.NativeFormat, view.Width, view.Height, view.NativeBytes,
+                                                nativeBaseRgba);
+            }
+            ctMatch = MatchColorTransform(view, nativeBaseRgba, 0U, 0U, replacement.NativeHash);
+        } else {
+            ctMatch = MatchColorTransform(view, {}, 0U,
+                                          packUsesNewHash ? 0U : replacement.NativeHash,
+                                          packUsesNewHash ? replacement.NativeHash : 0U);
+        }
+    }
+    if (ctMatch.Matched) {
+        std::vector<uint8_t> workBuf(rgba->data(), rgba->data() + mips[0].Bytes);
+        ct.TransformRgba8(ctMatch.NativeHash, ctMatch.LegacyHash, mips[0].Width, mips[0].Height, workBuf.data());
+        std::memcpy(static_cast<uint8_t*>(staging.Cpu) + mips[0].Offset, workBuf.data(), mips[0].Bytes);
+        UploadLevel(texture, 0U, mips[0].Width, mips[0].Height, staging.Gpu + mips[0].Offset);
+        std::vector<uint8_t> prevMip = std::move(workBuf);
+        std::vector<uint8_t> nextMip;
+        for (uint32_t level = 1U; level < levels; ++level) {
+            nextMip.resize(mips[level].Bytes);
+            ::Sm3dl::Renderer::DownscaleRgba8Half(
+                prevMip.data(), mips[level - 1U].Width, mips[level - 1U].Height, nextMip.data());
+            std::memcpy(static_cast<uint8_t*>(staging.Cpu) + mips[level].Offset, nextMip.data(), mips[level].Bytes);
+            UploadLevel(texture, level, mips[level].Width, mips[level].Height, staging.Gpu + mips[level].Offset);
+            prevMip.swap(nextMip);
+        }
+        texture.ColorTransformMatched = true;
+    } else {
+        std::memcpy(static_cast<uint8_t*>(staging.Cpu) + mips[0].Offset, rgba->data(), mips[0].Bytes);
+        UploadLevel(texture, 0U, mips[0].Width, mips[0].Height, staging.Gpu + mips[0].Offset);
+        for (uint32_t level = 1U; level < levels; ++level) {
+            const auto& mipData = (*replacement.ExtraMipsRgba8)[level - 1U];
+            std::memcpy(static_cast<uint8_t*>(staging.Cpu) + mips[level].Offset, mipData.data(), mips[level].Bytes);
+            UploadLevel(texture, level, mips[level].Width, mips[level].Height, staging.Gpu + mips[level].Offset);
+        }
     }
     const PicaSamplerKey replSamplerKey =
         MakePicaReplacementSamplerKey(view, replacement.Width, replacement.Height, levels);
@@ -1339,7 +1527,29 @@ DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureVi
     if (!CreateImage(texture, DkImageFormat_RGBA8_Unorm, upscaled.Width, upscaled.Height, 1U)) {
         return 0U;
     }
-    std::memcpy(staging.Cpu, upscaled.Rgba8.data(), bytes);
+    const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+    ColorTransformMatch ctMatch{};
+    if (ct.Active() && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
+        if (ct.NeedsLegacyHash && view.NativeFormat >= 5U) {
+            std::vector<uint8_t> nativeBaseRgba;
+            const size_t nativeBaseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
+            if (nativeBaseBytes != 0U && nativeBaseBytes <= view.NativeBytes.size()) {
+                (void)DecodeBaseLevelForUpscale(view.NativeFormat, view.Width, view.Height, view.NativeBytes,
+                                                nativeBaseRgba);
+            }
+            ctMatch = MatchColorTransform(view, nativeBaseRgba);
+        } else {
+            ctMatch = MatchColorTransform(view, {});
+        }
+    }
+    if (ctMatch.Matched) {
+        std::vector<uint8_t> workBuf(upscaled.Rgba8.data(), upscaled.Rgba8.data() + bytes);
+        ct.TransformRgba8(ctMatch.NativeHash, ctMatch.LegacyHash, upscaled.Width, upscaled.Height, workBuf.data());
+        std::memcpy(staging.Cpu, workBuf.data(), bytes);
+        texture.ColorTransformMatched = true;
+    } else {
+        std::memcpy(staging.Cpu, upscaled.Rgba8.data(), bytes);
+    }
     UploadLevel(texture, 0U, upscaled.Width, upscaled.Height, staging.Gpu);
     const PicaSamplerKey upSamplerKey = MakePicaReplacementSamplerKey(view, upscaled.Width, upscaled.Height);
     const uint32_t samplerSlot = SamplerSlot(upSamplerKey);

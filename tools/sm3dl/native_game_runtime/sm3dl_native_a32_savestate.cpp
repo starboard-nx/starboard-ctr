@@ -3017,21 +3017,12 @@ bool LoadNativeA32StateStreaming(
         return false;
     }
     document.erase("dsp_hle");
-    if (!submissionQueue.RestoreState(document.at("pica_submission"), error)) {
-        std::string ignored;
-        picaFrontend.RestoreState(rollbackFrontend, &ignored);
-        dspHle.RestoreState(rollbackDsp, &ignored);
-        submissionQueue.RestoreState(rollbackSubmission, &ignored);
-        return false;
-    }
-    document.erase("pica_submission");
     HangWatch::Advance();
 
     const auto rollbackSubsystems = [&]() {
         std::string ignored;
         picaFrontend.RestoreState(rollbackFrontend, &ignored);
         dspHle.RestoreState(rollbackDsp, &ignored);
-        submissionQueue.RestoreState(rollbackSubmission, &ignored);
     };
 
     if (!process.Memory().PrepareInPlaceRestore(memoryRegions, error)) {
@@ -3130,6 +3121,18 @@ bool LoadNativeA32StateStreaming(
     if (!host.RestoreState(document.at("ctr_host"), process, error)) {
         std::string ignored;
         host.RestoreState(rollbackHost, process, &ignored);
+        rollbackSubsystems();
+        return false;
+    }
+    document.erase("ctr_host");
+    HangWatch::Advance();
+    // Restore submissionQueue AFTER process memory regions are mapped so
+    // ObservePhysicalWriteSpan() can arm write observation on restored linear
+    // heap spans (e.g. cold-boot --load-state or title-screen quick-load).
+    if (!submissionQueue.RestoreState(document.at("pica_submission"), error)) {
+        std::string ignored;
+        host.RestoreState(rollbackHost, process, &ignored);
+        submissionQueue.RestoreState(rollbackSubmission, &ignored);
         rollbackSubsystems();
         return false;
     }
@@ -3239,26 +3242,29 @@ bool LoadNativeA32State(
             return false;
         }
         document.erase("dsp_hle");
-        if (!submissionQueue.RestoreState(document.at("pica_submission"),
-                                          error)) {
-            std::string ignored;
-            picaFrontend.RestoreState(rollbackFrontend, &ignored);
-            dspHle.RestoreState(rollbackDsp, &ignored);
-            submissionQueue.RestoreState(rollbackSubmission, &ignored);
-            return false;
-        }
-        document.erase("pica_submission");
         HangWatch::Advance();
         if (!process.RestoreState(document.at("process"), error)) {
             std::string ignored;
             picaFrontend.RestoreState(rollbackFrontend, &ignored);
             dspHle.RestoreState(rollbackDsp, &ignored);
-            submissionQueue.RestoreState(rollbackSubmission, &ignored);
             return false;
         }
         document.erase("process");
         HangWatch::Advance();
         if (!host.RestoreState(document.at("ctr_host"), process, error)) {
+            std::string ignored;
+            host.RestoreState(rollbackHost, process, &ignored);
+            picaFrontend.RestoreState(rollbackFrontend, &ignored);
+            dspHle.RestoreState(rollbackDsp, &ignored);
+            return false;
+        }
+        document.erase("ctr_host");
+        HangWatch::Advance();
+        // Restore submissionQueue AFTER process memory regions are mapped so
+        // ObservePhysicalWriteSpan() can arm write observation on restored
+        // linear heap spans.
+        if (!submissionQueue.RestoreState(document.at("pica_submission"),
+                                          error)) {
             std::string ignored;
             host.RestoreState(rollbackHost, process, &ignored);
             picaFrontend.RestoreState(rollbackFrontend, &ignored);

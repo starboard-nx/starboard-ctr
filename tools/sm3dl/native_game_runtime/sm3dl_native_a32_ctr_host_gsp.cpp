@@ -218,7 +218,7 @@ size_t NativeA32CtrHostServices::DeliverFinishedPicaJobs(
                 &finished.Interrupts, &picaError, finished.CpuFillDone,
                 std::span<const uint8_t>(finished.InlineInterrupts.data(),
                                          finished.InlineInterruptCount))) {
-            const std::string& message =
+            const std::string message =
                 !finished.Submitted && !finished.Error.empty()
                     ? finished.Error
                     : picaError;

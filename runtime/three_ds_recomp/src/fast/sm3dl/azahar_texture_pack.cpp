@@ -1,4 +1,5 @@
 #include "sm3dl/renderer/azahar_texture_pack.h"
+#include "sm3dl/renderer/texture_color_transform.h"
 #include "fast/renderer/content_hash.h"
 #include "azahar_pbr_materials.h"
 
@@ -494,55 +495,6 @@ std::unordered_map<uint64_t, IndexedTexture> IndexTexturePack(const std::filesys
     return index;
 }
 
-void DownscaleRgba8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept {
-    const uint32_t dstW = std::max<uint32_t>(1U, srcW >> 1U);
-    const uint32_t dstH = std::max<uint32_t>(1U, srcH >> 1U);
-    const size_t srcRowBytes = static_cast<size_t>(srcW) * 4U;
-    const size_t dstRowBytes = static_cast<size_t>(dstW) * 4U;
-    for (uint32_t y = 0U; y < dstH; ++y) {
-        const uint32_t sy0 = std::min(y * 2U, srcH - 1U);
-        const uint32_t sy1 = std::min(y * 2U + 1U, srcH - 1U);
-        const uint8_t* row0 = src + static_cast<size_t>(sy0) * srcRowBytes;
-        const uint8_t* row1 = src + static_cast<size_t>(sy1) * srcRowBytes;
-        uint8_t* dstRow = dst + static_cast<size_t>(y) * dstRowBytes;
-        uint32_t x = 0U;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        if (srcW >= 2U) {
-            const uint32_t simdEnd = dstW & ~3U;
-            for (; x < simdEnd; x += 4U) {
-                const uint32x4x2_t r0 = vld2q_u32(reinterpret_cast<const uint32_t*>(row0 + static_cast<size_t>(x) * 8U));
-                const uint32x4x2_t r1 = vld2q_u32(reinterpret_cast<const uint32_t*>(row1 + static_cast<size_t>(x) * 8U));
-                const uint8x16_t a0 = vreinterpretq_u8_u32(r0.val[0]);
-                const uint8x16_t a1 = vreinterpretq_u8_u32(r0.val[1]);
-                const uint8x16_t b0 = vreinterpretq_u8_u32(r1.val[0]);
-                const uint8x16_t b1 = vreinterpretq_u8_u32(r1.val[1]);
-                const uint16x8_t sumLo = vaddq_u16(
-                    vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)),
-                    vaddl_u8(vget_low_u8(b0), vget_low_u8(b1)));
-                const uint16x8_t sumHi = vaddq_u16(
-                    vaddl_high_u8(a0, a1),
-                    vaddl_high_u8(b0, b1));
-                const uint8x16_t avg = vcombine_u8(vrshrn_n_u16(sumLo, 2), vrshrn_n_u16(sumHi, 2));
-                vst1q_u8(dstRow + static_cast<size_t>(x) * 4U, avg);
-            }
-        }
-#endif
-        for (; x < dstW; ++x) {
-            const uint32_t sx0 = std::min(x * 2U, srcW - 1U);
-            const uint32_t sx1 = std::min(x * 2U + 1U, srcW - 1U);
-            const uint8_t* p00 = row0 + static_cast<size_t>(sx0) * 4U;
-            const uint8_t* p10 = row0 + static_cast<size_t>(sx1) * 4U;
-            const uint8_t* p01 = row1 + static_cast<size_t>(sx0) * 4U;
-            const uint8_t* p11 = row1 + static_cast<size_t>(sx1) * 4U;
-            uint8_t* out = dstRow + static_cast<size_t>(x) * 4U;
-            for (uint32_t c = 0U; c < 4U; ++c) {
-                out[c] = static_cast<uint8_t>(
-                    (static_cast<uint32_t>(p00[c]) + p10[c] + p01[c] + p11[c] + 2U) >> 2U);
-            }
-        }
-    }
-}
-
 struct StbiImageDeleter {
     void operator()(stbi_uc* ptr) const noexcept { stbi_image_free(ptr); }
 };
@@ -682,7 +634,72 @@ struct LoadJob {
     std::shared_ptr<std::promise<AzaharImageLoadResult>> EditorImage;
 };
 
+TextureColorTransformHooks& MutableTextureColorTransformHooks() noexcept {
+    static TextureColorTransformHooks hooks{};
+    return hooks;
+}
+
 } // namespace
+
+void DownscaleRgba8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept {
+    if (src == nullptr || dst == nullptr || srcW == 0U || srcH == 0U) {
+        return;
+    }
+    const uint32_t dstW = std::max<uint32_t>(1U, srcW >> 1U);
+    const uint32_t dstH = std::max<uint32_t>(1U, srcH >> 1U);
+    const size_t srcRowBytes = static_cast<size_t>(srcW) * 4U;
+    const size_t dstRowBytes = static_cast<size_t>(dstW) * 4U;
+    for (uint32_t y = 0U; y < dstH; ++y) {
+        const uint32_t sy0 = std::min(y * 2U, srcH - 1U);
+        const uint32_t sy1 = std::min(y * 2U + 1U, srcH - 1U);
+        const uint8_t* row0 = src + static_cast<size_t>(sy0) * srcRowBytes;
+        const uint8_t* row1 = src + static_cast<size_t>(sy1) * srcRowBytes;
+        uint8_t* dstRow = dst + static_cast<size_t>(y) * dstRowBytes;
+        uint32_t x = 0U;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (srcW >= 2U) {
+            const uint32_t simdEnd = dstW & ~3U;
+            for (; x < simdEnd; x += 4U) {
+                const uint32x4x2_t r0 = vld2q_u32(reinterpret_cast<const uint32_t*>(row0 + static_cast<size_t>(x) * 8U));
+                const uint32x4x2_t r1 = vld2q_u32(reinterpret_cast<const uint32_t*>(row1 + static_cast<size_t>(x) * 8U));
+                const uint8x16_t a0 = vreinterpretq_u8_u32(r0.val[0]);
+                const uint8x16_t a1 = vreinterpretq_u8_u32(r0.val[1]);
+                const uint8x16_t b0 = vreinterpretq_u8_u32(r1.val[0]);
+                const uint8x16_t b1 = vreinterpretq_u8_u32(r1.val[1]);
+                const uint16x8_t sumLo = vaddq_u16(
+                    vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)),
+                    vaddl_u8(vget_low_u8(b0), vget_low_u8(b1)));
+                const uint16x8_t sumHi = vaddq_u16(
+                    vaddl_high_u8(a0, a1),
+                    vaddl_high_u8(b0, b1));
+                const uint8x16_t avg = vcombine_u8(vrshrn_n_u16(sumLo, 2), vrshrn_n_u16(sumHi, 2));
+                vst1q_u8(dstRow + static_cast<size_t>(x) * 4U, avg);
+            }
+        }
+#endif
+        for (; x < dstW; ++x) {
+            const uint32_t sx0 = std::min(x * 2U, srcW - 1U);
+            const uint32_t sx1 = std::min(x * 2U + 1U, srcW - 1U);
+            const uint8_t* p00 = row0 + static_cast<size_t>(sx0) * 4U;
+            const uint8_t* p10 = row0 + static_cast<size_t>(sx1) * 4U;
+            const uint8_t* p01 = row1 + static_cast<size_t>(sx0) * 4U;
+            const uint8_t* p11 = row1 + static_cast<size_t>(sx1) * 4U;
+            uint8_t* out = dstRow + static_cast<size_t>(x) * 4U;
+            for (uint32_t c = 0U; c < 4U; ++c) {
+                out[c] = static_cast<uint8_t>(
+                    (static_cast<uint32_t>(p00[c]) + p10[c] + p01[c] + p11[c] + 2U) >> 2U);
+            }
+        }
+    }
+}
+
+void SetTextureColorTransformHooks(TextureColorTransformHooks hooks) noexcept {
+    MutableTextureColorTransformHooks() = hooks;
+}
+
+const TextureColorTransformHooks& GetTextureColorTransformHooks() noexcept {
+    return MutableTextureColorTransformHooks();
+}
 
 uint64_t AzaharCityHash64(std::span<const uint8_t> bytes) noexcept {
     return ::Fast::Renderer::ContentHash64(bytes);
@@ -780,6 +797,34 @@ class AzaharTexturePackRuntime::Impl {
         return mConfiguration.DownscaleShift;
     }
 
+    void SetHashAliases(std::span<const AzaharTextureHashAlias> aliases) {
+        std::vector<AzaharTextureHashAlias> sorted(aliases.begin(), aliases.end());
+        std::stable_sort(sorted.begin(), sorted.end(),
+                         [](const AzaharTextureHashAlias& a, const AzaharTextureHashAlias& b) noexcept {
+                             return a.SourceHash < b.SourceHash;
+                         });
+        sorted.erase(
+            std::unique(sorted.begin(), sorted.end(),
+                        [](const AzaharTextureHashAlias& a, const AzaharTextureHashAlias& b) noexcept {
+                            return a.SourceHash == b.SourceHash;
+                        }),
+            sorted.end());
+        std::scoped_lock lock(mMutex);
+        mHashAliases = std::move(sorted);
+        mHasHashAliasesAtomic.store(!mHashAliases.empty(), std::memory_order_release);
+    }
+
+    uint64_t ResolveHashAlias(uint64_t hash) const noexcept {
+        if (!mHasHashAliasesAtomic.load(std::memory_order_acquire)) {
+            return hash;
+        }
+        std::scoped_lock lock(mMutex);
+        if (const auto canonical = FindAliasLocked(hash); canonical.has_value()) {
+            return *canonical;
+        }
+        return hash;
+    }
+
     std::shared_ptr<const AzaharTextureReplacement> ResolveAndMaybeDump(const AzaharTextureRequest& request) {
         WaitForPendingLoads();
         const auto result = ResolveOrQueue(request);
@@ -825,14 +870,23 @@ class AzaharTexturePackRuntime::Impl {
         if (!loadEnabled) return {AzaharTextureResolveState::Disabled, hash, nullptr, true, loadUsesNewHash};
         std::scoped_lock lock(mMutex);
         if (generation != mGeneration || !mConfiguration.LoadCustomTextures) return {};
-        const auto indexed = mIndex.find(hash);
+        uint64_t lookupHash = hash;
+        auto indexed = mIndex.find(lookupHash);
+        if (indexed == mIndex.end() && !mHashAliases.empty()) {
+            if (const auto canonical = FindAliasLocked(hash); canonical.has_value()) {
+                indexed = mIndex.find(*canonical);
+                if (indexed != mIndex.end()) {
+                    lookupHash = *canonical;
+                }
+            }
+        }
         if (indexed == mIndex.end()) return {AzaharTextureResolveState::Missing, hash, nullptr, true, mPack.UseNewHash};
-        const auto cached = mReplacementCache.find(hash);
+        const auto cached = mReplacementCache.find(lookupHash);
         if ((cached == mReplacementCache.end() || cached->second->Generation != mGeneration) &&
-            !mFailedLoadHashes.contains(hash) && !mPendingLoadGenerations.contains(hash)) {
-            mPendingLoadGenerations.emplace(hash, mGeneration);
+            !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
+            mPendingLoadGenerations.emplace(lookupHash, mGeneration);
             LoadJob job;
-            job.Hash = hash;
+            job.Hash = lookupHash;
             job.Generation = mGeneration;
             job.GenerateMipmaps = mConfiguration.GenerateMipmaps;
             job.DownscaleShift = mConfiguration.DownscaleShift;
@@ -843,7 +897,7 @@ class AzaharTexturePackRuntime::Impl {
             ++mPendingLoads;
             mWorkAvailable.notify_one();
         }
-        return PollLocked(hash);
+        return PollLocked(lookupHash);
     }
 
     AzaharTextureResolveResult PollQueued(uint64_t hash) const {
@@ -860,34 +914,43 @@ class AzaharTexturePackRuntime::Impl {
         std::scoped_lock lock(mMutex);
         if (!mConfiguration.LoadCustomTextures || expectedGeneration != mGeneration) return {};
         if (!mIndexReady) return {AzaharTextureResolveState::Pending, nullptr};
-        const auto indexed = mMaterialIndex.find(hash);
+        uint64_t lookupHash = hash;
+        auto indexed = mMaterialIndex.find(lookupHash);
+        if (indexed == mMaterialIndex.end() && !mHashAliases.empty()) {
+            if (const auto canonical = FindAliasLocked(hash); canonical.has_value()) {
+                indexed = mMaterialIndex.find(*canonical);
+                if (indexed != mMaterialIndex.end()) {
+                    lookupHash = *canonical;
+                }
+            }
+        }
         if (indexed == mMaterialIndex.end()) return {AzaharTextureResolveState::Missing, nullptr};
-        const auto cached = mMaterialCache.find(hash);
+        const auto cached = mMaterialCache.find(lookupHash);
         if (!indexed->second.Error.empty()) {
-            mFailedMaterialHashes.insert(hash);
+            mFailedMaterialHashes.insert(lookupHash);
         } else if ((cached == mMaterialCache.end() || cached->second->Generation != mGeneration) &&
-                   !mFailedMaterialHashes.contains(hash) && !mPendingMaterialGenerations.contains(hash)) {
+                   !mFailedMaterialHashes.contains(lookupHash) && !mPendingMaterialGenerations.contains(lookupHash)) {
             LoadJob job;
-            job.Hash = hash;
+            job.Hash = lookupHash;
             job.Generation = mGeneration;
             job.DownscaleShift = mConfiguration.DownscaleShift;
             job.Texture.FlipPngFiles = mPack.FlipPngFiles;
             job.Material = indexed->second;
-            job.Identity = {mConfiguration.TitleId, hash, mPack.UseNewHash};
-            if (const auto color = mIndex.find(hash); color != mIndex.end())
+            job.Identity = {mConfiguration.TitleId, lookupHash, mPack.UseNewHash};
+            if (const auto color = mIndex.find(lookupHash); color != mIndex.end())
                 job.Texture = color->second;
             if (!indexed->second.BaseColorTexture.empty())
                 job.Texture.Path = indexed->second.BaseColorTexture;
-            mPendingMaterialGenerations.emplace(hash, mGeneration);
+            mPendingMaterialGenerations.emplace(lookupHash, mGeneration);
             mLoadJobs.push_back(std::move(job));
             ++mPendingLoads;
             mWorkAvailable.notify_one();
         }
         if (cached != mMaterialCache.end())
             return {AzaharTextureResolveState::Ready, cached->second,
-                    mPreview && mPreview->NativeHash == hash
+                    mPreview && mPreview->NativeHash == lookupHash
                         ? std::optional(mPreview->Parameters) : std::nullopt};
-        return {mFailedMaterialHashes.contains(hash) ? AzaharTextureResolveState::Failed : AzaharTextureResolveState::Pending, nullptr};
+        return {mFailedMaterialHashes.contains(lookupHash) ? AzaharTextureResolveState::Failed : AzaharTextureResolveState::Pending, nullptr};
     }
 
     void ReportMaterialUploadFailure(uint64_t hash, uint64_t generation, std::string error) {
@@ -986,6 +1049,21 @@ class AzaharTexturePackRuntime::Impl {
     }
 
   private:
+    std::optional<uint64_t> FindAliasLocked(uint64_t hash) const noexcept {
+        if (mHashAliases.empty()) {
+            return std::nullopt;
+        }
+        const auto it = std::lower_bound(
+            mHashAliases.begin(), mHashAliases.end(), hash,
+            [](const AzaharTextureHashAlias& entry, uint64_t key) noexcept {
+                return entry.SourceHash < key;
+            });
+        if (it != mHashAliases.end() && it->SourceHash == hash) {
+            return it->CanonicalHash;
+        }
+        return std::nullopt;
+    }
+
     AzaharTextureResolveResult PollLocked(uint64_t hash) const {
         if (!mConfigured || !mConfiguration.LoadCustomTextures) return {};
         if (const auto cached = mReplacementCache.find(hash); cached != mReplacementCache.end())
@@ -1224,6 +1302,8 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<bool> mIndexReadyAtomic{false};
     std::atomic<bool> mUseNewHashAtomic{true};
     std::atomic<bool> mHasIndexedTexturesAtomic{false};
+    std::atomic<bool> mHasHashAliasesAtomic{false};
+    std::vector<AzaharTextureHashAlias> mHashAliases;
     uint64_t mGeneration = 1U, mRebuildSerial = 0U;
     uint64_t mMaterialRevision = 1U;
     std::optional<AzaharMaterialParameterPreview> mPreview;
@@ -1268,6 +1348,14 @@ void AzaharTexturePackRuntime::SetDownscaleShift(uint8_t shift) {
 
 uint8_t AzaharTexturePackRuntime::DownscaleShift() const {
     return mImpl->DownscaleShift();
+}
+
+void AzaharTexturePackRuntime::SetHashAliases(std::span<const AzaharTextureHashAlias> aliases) {
+    mImpl->SetHashAliases(aliases);
+}
+
+uint64_t AzaharTexturePackRuntime::ResolveHashAlias(uint64_t hash) const noexcept {
+    return mImpl->ResolveHashAlias(hash);
 }
 
 std::shared_ptr<const AzaharTextureReplacement>

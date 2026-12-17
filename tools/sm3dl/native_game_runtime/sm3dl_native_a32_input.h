@@ -219,7 +219,10 @@ NativeA32TouchMapping MapHostPointerToNativeA32Touch(
         NativeA32TouchPresentation::NativeLowerScreen320x240,
     float pipHeightFraction = 0.0F,
     float pipCropLeft = 0.0F, float pipCropTop = 0.0F,
-    float pipCropRight = 0.0F, float pipCropBottom = 0.0F) noexcept;
+    float pipCropRight = 0.0F, float pipCropBottom = 0.0F,
+    const Sm3dl::Renderer::UiOverlayLayoutSpec* overlayLayout = nullptr,
+    float upperLogicalWidth = 0.0F,
+    float upperLogicalHeight = 0.0F) noexcept;
 
 // --- a two-screen title presented on one screen (ctr_single_screen.h) -------
 

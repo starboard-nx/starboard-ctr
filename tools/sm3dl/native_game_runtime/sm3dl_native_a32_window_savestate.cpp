@@ -2,6 +2,7 @@
 #include "sm3dl_native_a32_window_session.h"
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
+#include "sm3dl_native_settings_menu_runtime.h"
 #include "fast/renderer3ds/pica_framebuffer_encode.h"
 #include "fast/renderer3ds/pica_guest_extent_snapshot.h"
 
@@ -541,6 +542,20 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     }
     if (widescreenFilterStorage.has_value()) {
       widescreenFilterStorage->Reset();
+    }
+    if (titleProfile.BottomScreenAutoHideAfterBoot) {
+      bottomScreenAutoHiddenAfterBoot = true;
+      bottomScreenBootMenuOpened = true;
+    }
+    bottomScreenOverlayTabs.Reset();
+    bottomScreenCursorActive = false;
+    centeredOverlayOpenProgress = 0.0F;
+    if (titleProfile.BottomScreenPictureInPicture &&
+        titleProfile.BottomScreenCenteredOverlay) {
+      const int styleNow =
+          Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle();
+      bottomScreenStyleLast = styleNow;
+      bottomScreenPictureInPictureVisible = (styleNow != 0);
     }
     guestRefreshInterrupted = false;
     halfStepArmed = false;

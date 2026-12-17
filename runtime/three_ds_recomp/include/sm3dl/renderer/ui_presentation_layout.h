@@ -7,6 +7,29 @@
 #include "fast/renderer3ds/pica_composition.h"
 #include "fast/renderer3ds/pica_ui_canvas.h"
 
+#ifndef SM3DL_UI_OVERLAY_LAYOUT_SPEC_DEFINED
+#define SM3DL_UI_OVERLAY_LAYOUT_SPEC_DEFINED
+namespace Sm3dl::Renderer {
+
+enum class UiOverlayAnchor : std::uint8_t {
+    Center = 0,     // Centered modal over full upper screen (default)
+    DockLeft = 1,   // Lower drawer docked left over full upper screen
+    DockRight = 2,  // Lower drawer docked right over full upper screen
+    SplitLeft = 3,  // Side-by-side: lower drawer LEFT, upper screen RIGHT
+    SplitRight = 4, // Side-by-side: lower drawer RIGHT, upper screen LEFT
+};
+
+struct UiOverlayLayoutSpec {
+    UiOverlayAnchor Anchor = UiOverlayAnchor::Center;
+    float HeightFraction = 0.76F;     // 0 = default (0.76 Center, 0.64 Dock, 0.72 max Split)
+    float EdgeMarginFraction = 0.025F;
+    float SplitGapFraction = 0.020F;
+    float DimAlphaScale = 1.0F;       // <1.0 lets DockLeft/DockRight keep upper screen bright
+};
+
+} // namespace Sm3dl::Renderer
+#endif
+
 namespace Sm3dl::Renderer {
 
 struct UiPresentationRect {
@@ -18,6 +41,12 @@ struct UiPresentationRect {
     [[nodiscard]] bool Valid() const noexcept {
         return Width > 0.0F && Height > 0.0F;
     }
+};
+
+struct UiSplitPresentation {
+    UiPresentationRect LowerRect{}; // Drawer/modal rect in window px
+    UiPresentationRect UpperRect{}; // Upper card rect (Valid() iff SplitsUpper)
+    bool SplitsUpper = false;
 };
 
 struct UiPresentationViewport {
@@ -115,6 +144,119 @@ struct UiPresentationPoint {
         presentWidth,
         presentHeight,
     };
+}
+
+// Places an interactive lower-screen overlay according to `spec`, supporting
+// centered modals, edge-docked drawers, and non-occluding equal-height
+// side-by-side splits alongside the upper screen.
+[[nodiscard]] inline UiSplitPresentation PlaceUiOverlayLayout(
+    std::uint32_t targetWidth, std::uint32_t targetHeight,
+    float lowerLogicalWidth, float lowerLogicalHeight,
+    float upperLogicalWidth, float upperLogicalHeight,
+    const UiOverlayLayoutSpec& spec) noexcept {
+    if (targetWidth == 0U || targetHeight == 0U ||
+        !(lowerLogicalWidth > 0.0F) || !(lowerLogicalHeight > 0.0F)) {
+        return {};
+    }
+    const float width = static_cast<float>(targetWidth);
+    const float height = static_cast<float>(targetHeight);
+    const float edgeFrac =
+        (std::isfinite(spec.EdgeMarginFraction) && spec.EdgeMarginFraction >= 0.0F)
+            ? std::clamp(spec.EdgeMarginFraction, 0.0F, 0.25F)
+            : 0.025F;
+    const float gapFrac =
+        (std::isfinite(spec.SplitGapFraction) && spec.SplitGapFraction >= 0.0F)
+            ? std::clamp(spec.SplitGapFraction, 0.0F, 0.25F)
+            : 0.020F;
+    const float edgeMargin = width * edgeFrac;
+    const float splitGap = width * gapFrac;
+    const auto resolveHeightFrac = [&](float defaultFrac) noexcept {
+        if (std::isfinite(spec.HeightFraction) && spec.HeightFraction > 0.0F) {
+            return std::clamp(spec.HeightFraction, 0.15F, 0.92F);
+        }
+        return defaultFrac;
+    };
+
+    switch (spec.Anchor) {
+    case UiOverlayAnchor::Center: {
+        const float margin = height * 0.04F;
+        float presentHeight = height * resolveHeightFrac(0.76F);
+        float presentWidth = presentHeight * lowerLogicalWidth / lowerLogicalHeight;
+        if (presentWidth > width - 2.0F * margin) {
+            presentWidth = std::max(width - 2.0F * margin, 1.0F);
+            presentHeight = presentWidth * lowerLogicalHeight / lowerLogicalWidth;
+        }
+        UiSplitPresentation out{};
+        out.LowerRect = {
+            (width - presentWidth) * 0.5F,
+            (height - presentHeight) * 0.5F,
+            presentWidth,
+            presentHeight,
+        };
+        return out;
+    }
+    case UiOverlayAnchor::DockLeft:
+    case UiOverlayAnchor::DockRight: {
+        const float verticalMargin = height * 0.04F;
+        float presentHeight = height * resolveHeightFrac(0.64F);
+        float presentWidth = presentHeight * lowerLogicalWidth / lowerLogicalHeight;
+        const float maxWidth = std::max(width - 2.0F * edgeMargin, 1.0F);
+        if (presentWidth > maxWidth) {
+            presentWidth = maxWidth;
+            presentHeight = presentWidth * lowerLogicalHeight / lowerLogicalWidth;
+        }
+        const float maxHeight = std::max(height - 2.0F * verticalMargin, 1.0F);
+        if (presentHeight > maxHeight) {
+            presentHeight = maxHeight;
+            presentWidth = presentHeight * lowerLogicalWidth / lowerLogicalHeight;
+        }
+        const float x = (spec.Anchor == UiOverlayAnchor::DockLeft)
+                            ? edgeMargin
+                            : std::max(width - edgeMargin - presentWidth, 0.0F);
+        UiSplitPresentation out{};
+        out.LowerRect = {
+            x,
+            (height - presentHeight) * 0.5F,
+            presentWidth,
+            presentHeight,
+        };
+        return out;
+    }
+    case UiOverlayAnchor::SplitLeft:
+    case UiOverlayAnchor::SplitRight: {
+        const float upW =
+            (std::isfinite(upperLogicalWidth) && upperLogicalWidth > 0.0F &&
+             std::isfinite(upperLogicalHeight) && upperLogicalHeight > 0.0F)
+                ? upperLogicalWidth
+                : width;
+        const float upH =
+            (std::isfinite(upperLogicalWidth) && upperLogicalWidth > 0.0F &&
+             std::isfinite(upperLogicalHeight) && upperLogicalHeight > 0.0F)
+                ? upperLogicalHeight
+                : height;
+        const float lowerAspect = lowerLogicalWidth / lowerLogicalHeight;
+        const float upperAspect = upW / upH;
+        const float availWidth = std::max(width - 2.0F * edgeMargin - splitGap, 2.0F);
+        const float maxHeightByWidth = availWidth / (lowerAspect + upperAspect);
+        const float cardHeight = std::min(height * resolveHeightFrac(0.72F), maxHeightByWidth);
+        const float lowerWidth = cardHeight * lowerAspect;
+        const float upperWidth = cardHeight * upperAspect;
+        const float totalWidth = lowerWidth + splitGap + upperWidth;
+        const float leftStart = std::max((width - totalWidth) * 0.5F, 0.0F);
+        const float cardY = (height - cardHeight) * 0.5F;
+        UiSplitPresentation out{};
+        out.SplitsUpper = true;
+        if (spec.Anchor == UiOverlayAnchor::SplitLeft) {
+            out.LowerRect = {leftStart, cardY, lowerWidth, cardHeight};
+            out.UpperRect = {leftStart + lowerWidth + splitGap, cardY, upperWidth, cardHeight};
+        } else {
+            out.UpperRect = {leftStart, cardY, upperWidth, cardHeight};
+            out.LowerRect = {leftStart + upperWidth + splitGap, cardY, lowerWidth, cardHeight};
+        }
+        return out;
+    }
+    }
+    return {};
 }
 
 [[nodiscard]] inline UiPresentationRect FillUiPresentation(
@@ -229,6 +371,31 @@ struct UiPresentationPoint {
     return {
         (targetX - placed.X) * logicalWidth / placed.Width,
         (targetY - placed.Y) * logicalHeight / placed.Height,
+        true,
+    };
+}
+
+// A window point inside the lower-screen drawer/modal placed by
+// PlaceUiOverlayLayout, in that screen's logical coordinates.
+[[nodiscard]] inline UiPresentationPoint MapUiOverlayLayoutPoint(
+    std::uint32_t targetWidth, std::uint32_t targetHeight,
+    float lowerLogicalWidth, float lowerLogicalHeight,
+    float upperLogicalWidth, float upperLogicalHeight,
+    float targetX, float targetY,
+    const UiOverlayLayoutSpec& spec) noexcept {
+    const UiSplitPresentation placed = PlaceUiOverlayLayout(
+        targetWidth, targetHeight, lowerLogicalWidth, lowerLogicalHeight,
+        upperLogicalWidth, upperLogicalHeight, spec);
+    if (!placed.LowerRect.Valid() || !std::isfinite(targetX) ||
+        !std::isfinite(targetY) || targetX < placed.LowerRect.X ||
+        targetY < placed.LowerRect.Y ||
+        targetX >= placed.LowerRect.X + placed.LowerRect.Width ||
+        targetY >= placed.LowerRect.Y + placed.LowerRect.Height) {
+        return {};
+    }
+    return {
+        (targetX - placed.LowerRect.X) * lowerLogicalWidth / placed.LowerRect.Width,
+        (targetY - placed.LowerRect.Y) * lowerLogicalHeight / placed.LowerRect.Height,
         true,
     };
 }

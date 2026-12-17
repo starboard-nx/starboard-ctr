@@ -331,6 +331,147 @@ void TestBottomScreenPictureInPictureLayout() {
     Require(paddedSub.ScanoutCropX == 100U && paddedSub.ScanoutCropY == 116U &&
                 paddedSub.ScanoutCropWidth == 80U && paddedSub.ScanoutCropHeight == 100U,
             "ApplyCornerMinimapScanoutCrop must compose onto an existing padded framebuffer crop");
+
+    // PlaceUiOverlayLayout and MapUiOverlayLayoutPoint across all 5 anchors:
+    using Sm3dl::Renderer::MapUiOverlayLayoutPoint;
+    using Sm3dl::Renderer::PlaceUiOverlayLayout;
+    using Sm3dl::Renderer::UiOverlayAnchor;
+    using Sm3dl::Renderer::UiOverlayLayoutSpec;
+
+    // 1. Center anchor matches PlaceUiCenteredOverlay at default 0.76H.
+    {
+        UiOverlayLayoutSpec spec{};
+        spec.Anchor = UiOverlayAnchor::Center;
+        const auto placed = PlaceUiOverlayLayout(1920U, 1080U, 320.0F, 240.0F, 16.0F, 9.0F, spec);
+        Require(!placed.SplitsUpper && !placed.UpperRect.Valid() && placed.LowerRect.Valid() &&
+                    near(placed.LowerRect.X, ov1080.X) && near(placed.LowerRect.Y, ov1080.Y) &&
+                    near(placed.LowerRect.Width, ov1080.Width) &&
+                    near(placed.LowerRect.Height, ov1080.Height),
+                "Center overlay layout must match PlaceUiCenteredOverlay");
+        const auto hit = MapUiOverlayLayoutPoint(1920U, 1080U, 320.0F, 240.0F, 16.0F, 9.0F,
+                                                 960.0F, 540.0F, spec);
+        Require(hit.Inside && near(hit.X, 160.0F) && near(hit.Y, 120.0F),
+                "Center overlay layout point mapping must hit logical centre");
+    }
+
+    // 2. DockLeft & DockRight preserve 4:3 aspect, keep upper unsplit, and respect margins.
+    for (const auto anchor : {UiOverlayAnchor::DockLeft, UiOverlayAnchor::DockRight}) {
+        UiOverlayLayoutSpec spec{};
+        spec.Anchor = anchor;
+        spec.HeightFraction = 0.64F;
+        spec.EdgeMarginFraction = 0.025F;
+        const auto placed = PlaceUiOverlayLayout(1920U, 1080U, 320.0F, 240.0F, 16.0F, 9.0F, spec);
+        Require(!placed.SplitsUpper && !placed.UpperRect.Valid() && placed.LowerRect.Valid() &&
+                    near(placed.LowerRect.Height, 1080.0F * 0.64F) &&
+                    near(placed.LowerRect.Width / placed.LowerRect.Height, 4.0F / 3.0F) &&
+                    near(placed.LowerRect.Y + placed.LowerRect.Height * 0.5F, 540.0F),
+                "DockLeft/DockRight must keep 4:3 proportions and center vertically");
+        if (anchor == UiOverlayAnchor::DockLeft) {
+            Require(near(placed.LowerRect.X, 1920.0F * 0.025F),
+                    "DockLeft must sit at the left edge margin");
+        } else {
+            Require(near(placed.LowerRect.X + placed.LowerRect.Width, 1920.0F * (1.0F - 0.025F)),
+                    "DockRight must sit at the right edge margin");
+        }
+        const auto hit = MapUiOverlayLayoutPoint(
+            1920U, 1080U, 320.0F, 240.0F, 16.0F, 9.0F,
+            placed.LowerRect.X + placed.LowerRect.Width * 0.5F,
+            placed.LowerRect.Y + placed.LowerRect.Height * 0.5F, spec);
+        Require(hit.Inside && near(hit.X, 160.0F) && near(hit.Y, 120.0F),
+                "Dock drawer centre must map to (160, 120)");
+        const float outsideX = (anchor == UiOverlayAnchor::DockLeft) ? 1900.0F : 20.0F;
+        const auto miss = MapUiOverlayLayoutPoint(
+            1920U, 1080U, 320.0F, 240.0F, 16.0F, 9.0F, outsideX, 540.0F, spec);
+        Require(!miss.Inside, "point on opposite edge must not hit docked drawer");
+    }
+
+    // 3. SplitLeft & SplitRight: equal height, exact aspect ratios, zero overlap across 1080p, 720p, and 21:9.
+    const std::array<std::pair<uint32_t, uint32_t>, 3> splitTargets{
+        std::pair<uint32_t, uint32_t>{1920U, 1080U},
+        std::pair<uint32_t, uint32_t>{1280U, 720U},
+        std::pair<uint32_t, uint32_t>{2560U, 1080U},
+    };
+    for (const auto& [tw, th] : splitTargets) {
+        for (const auto anchor : {UiOverlayAnchor::SplitLeft, UiOverlayAnchor::SplitRight}) {
+            UiOverlayLayoutSpec spec{};
+            spec.Anchor = anchor;
+            spec.HeightFraction = 0.0F;
+            spec.EdgeMarginFraction = 0.025F;
+            spec.SplitGapFraction = 0.020F;
+            const auto placed = PlaceUiOverlayLayout(
+                tw, th, 320.0F, 240.0F, 400.0F * (16.0F / 15.0F), 240.0F, spec);
+            const float fw = static_cast<float>(tw);
+            const float fh = static_cast<float>(th);
+            const float expectedGap = fw * 0.020F;
+            Require(placed.SplitsUpper && placed.LowerRect.Valid() && placed.UpperRect.Valid(),
+                    "SplitLeft/SplitRight must produce valid LowerRect and UpperRect");
+            Require(near(placed.LowerRect.Height, placed.UpperRect.Height) &&
+                        near(placed.LowerRect.Y, placed.UpperRect.Y) &&
+                        near(placed.LowerRect.Width / placed.LowerRect.Height, 4.0F / 3.0F) &&
+                        near(placed.UpperRect.Width / placed.UpperRect.Height, 16.0F / 9.0F),
+                    "SplitLeft/SplitRight must keep equal card height and exact 4:3 + 16:9 aspects");
+            Require(placed.LowerRect.X >= 0.0F && placed.LowerRect.Y >= 0.0F &&
+                        placed.LowerRect.X + placed.LowerRect.Width <= fw + 0.01F &&
+                        placed.LowerRect.Y + placed.LowerRect.Height <= fh + 0.01F &&
+                        placed.UpperRect.X >= 0.0F && placed.UpperRect.Y >= 0.0F &&
+                        placed.UpperRect.X + placed.UpperRect.Width <= fw + 0.01F &&
+                        placed.UpperRect.Y + placed.UpperRect.Height <= fh + 0.01F,
+                    "SplitLeft/SplitRight cards must stay within window bounds");
+            if (anchor == UiOverlayAnchor::SplitLeft) {
+                Require(placed.LowerRect.X + placed.LowerRect.Width < placed.UpperRect.X &&
+                            near(placed.UpperRect.X - (placed.LowerRect.X + placed.LowerRect.Width),
+                                 expectedGap),
+                        "SplitLeft must place LowerRect left of UpperRect with zero overlap");
+            } else {
+                Require(placed.UpperRect.X + placed.UpperRect.Width < placed.LowerRect.X &&
+                            near(placed.LowerRect.X - (placed.UpperRect.X + placed.UpperRect.Width),
+                                 expectedGap),
+                        "SplitRight must place UpperRect left of LowerRect with zero overlap");
+            }
+            const auto lowerCenter = MapUiOverlayLayoutPoint(
+                tw, th, 320.0F, 240.0F, 400.0F * (16.0F / 15.0F), 240.0F,
+                placed.LowerRect.X + placed.LowerRect.Width * 0.5F,
+                placed.LowerRect.Y + placed.LowerRect.Height * 0.5F, spec);
+            Require(lowerCenter.Inside && near(lowerCenter.X, 160.0F) && near(lowerCenter.Y, 120.0F),
+                    "Split drawer centre must map to (160, 120)");
+            const auto upperMiss = MapUiOverlayLayoutPoint(
+                tw, th, 320.0F, 240.0F, 400.0F * (16.0F / 15.0F), 240.0F,
+                placed.UpperRect.X + placed.UpperRect.Width * 0.5F,
+                placed.UpperRect.Y + placed.UpperRect.Height * 0.5F, spec);
+            Require(!upperMiss.Inside, "point inside split upper card must not hit lower drawer");
+        }
+    }
+
+    // 4. Bridge copies normalized PresentRect* fields cleanly into PicaDisplayTransferView.
+    {
+        struct PresentRectCaptureBackend final : public Sm3dl::Renderer::PicaRenderBackend {
+            Sm3dl::Renderer::PicaDisplayTransferView LastTransfer{};
+            bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView&, std::string*) override { return true; }
+            bool ClearPicaRenderTarget(uint64_t, uint32_t, std::string*) override { return true; }
+            bool SubmitPicaMemoryFill(const Sm3dl::Renderer::PicaMemoryFillView&, std::string*) override { return true; }
+            bool SubmitPicaDisplayTransfer(const Sm3dl::Renderer::PicaDisplayTransferView& view, std::string*) override {
+                LastTransfer = view;
+                return true;
+            }
+        } capture;
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission rectSub{};
+        rectSub.Transfer.InputSize = 240U | (320U << 16U);
+        rectSub.Transfer.OutputSize = 240U | (320U << 16U);
+        rectSub.PresentRectX = 0.025F;
+        rectSub.PresentRectY = 0.234F;
+        rectSub.PresentRectWidth = 0.398F;
+        rectSub.PresentRectHeight = 0.531F;
+        std::string err;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDisplayTransfer(
+                    capture, rectSub, true, &err, 1U, false,
+                    Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay),
+                err);
+        Require(near(capture.LastTransfer.PresentRectX, 0.025F) &&
+                    near(capture.LastTransfer.PresentRectY, 0.234F) &&
+                    near(capture.LastTransfer.PresentRectWidth, 0.398F) &&
+                    near(capture.LastTransfer.PresentRectHeight, 0.531F),
+                "SubmitSm3dlPicaVulkanDisplayTransfer must forward PresentRectX/Y/Width/Height");
+    }
 }
 
 int main() {

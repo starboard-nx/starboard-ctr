@@ -329,7 +329,11 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
                    float lowerScreenPipCropLeft,
                    float lowerScreenPipCropTop,
                    float lowerScreenPipCropRight,
-                   float lowerScreenPipCropBottom) {
+                   float lowerScreenPipCropBottom,
+                   const Sm3dl::Renderer::UiOverlayLayoutSpec
+                       *lowerScreenOverlayLayout,
+                   float upperScreenLogicalWidth,
+                   float upperScreenLogicalHeight) {
   using namespace Sm3dlNativeGame;
   // The controller state SDL hands out is the one of its last update. That
   // update used to happen only when the render thread pumped the window's
@@ -731,15 +735,22 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   pollingState.DevMouseDeltaY += mouseDelta.y;
   pollingState.DevMouseRightHeld = window.GetMouseState(Ship::LUS_MOUSE_BTN_RIGHT);
   {
-    const auto axis = [&](int16_t raw, float sign) noexcept {
+    const auto axis = [&](int16_t raw, float sign, float deadZone) noexcept {
       if (!padAttached) return 0.0F;
       const float value = static_cast<float>(raw) / 32767.0F * sign;
-      constexpr float kDeadZone = 0.2F;
-      return std::abs(value) < kDeadZone ? 0.0F
-          : std::clamp((value - std::copysign(kDeadZone, value)) / (1.0F - kDeadZone), -1.0F, 1.0F);
+      return std::abs(value) < deadZone ? 0.0F
+          : std::clamp((value - std::copysign(deadZone, value)) / (1.0F - deadZone), -1.0F, 1.0F);
     };
-    pollingState.DevPadLeftStick = {axis(rawLeftX, 1.0F), axis(rawLeftY, -1.0F)};
-    pollingState.DevPadRightStick = {axis(rawRightX, 1.0F), axis(rawRightY, -1.0F)};
+    const float leftDeadZone = std::clamp(
+        static_cast<float>(config.MovementStickDeadZonePercent) / 100.0F,
+        0.05F, 0.45F);
+    const float rightDeadZone = std::clamp(
+        static_cast<float>(config.LookStickDeadZonePercent) / 100.0F,
+        0.05F, 0.45F);
+    pollingState.DevPadLeftStick = {axis(rawLeftX, 1.0F, leftDeadZone),
+                                    axis(rawLeftY, -1.0F, leftDeadZone)};
+    pollingState.DevPadRightStick = {axis(rawRightX, 1.0F, rightDeadZone),
+                                     axis(rawRightY, -1.0F, rightDeadZone)};
     pollingState.DevPadLeftShoulder =
         padAttached && (rawPadButtons & (uint32_t{1U} << SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) != 0U;
     pollingState.DevPadRightShoulder =
@@ -853,7 +864,9 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
                   NativeLowerScreen320x240,
         lowerScreenPipHeightFraction,
         lowerScreenPipCropLeft, lowerScreenPipCropTop,
-        lowerScreenPipCropRight, lowerScreenPipCropBottom);
+        lowerScreenPipCropRight, lowerScreenPipCropBottom,
+        lowerScreenOverlayLayout,
+        upperScreenLogicalWidth, upperScreenLogicalHeight);
     frame.Hid.TouchX = touch.X;
     frame.Hid.TouchY = touch.Y;
     frame.Hid.TouchPressed = touch.Pressed;

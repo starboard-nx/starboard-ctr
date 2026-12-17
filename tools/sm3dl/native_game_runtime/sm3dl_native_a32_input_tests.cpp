@@ -1796,6 +1796,173 @@ int main(int argc, char** argv) {
                          0.25F, 100.0F, 60.0F, 200.0F, 140.0F),
                      true, true, 150, 100,
                      "cropped corner minimap pointer did not map to logical sub-rect centre");
+
+        // SplitLeft / SplitRight / DockLeft / DockRight pointer touch mapping:
+        {
+            using Sm3dl::Renderer::UiOverlayAnchor;
+            using Sm3dl::Renderer::UiOverlayLayoutSpec;
+            constexpr float kUpperW = 400.0F * (16.0F / 15.0F);
+            constexpr float kUpperH = 240.0F;
+
+            // At 1920x1080, SplitLeft places LowerRect at X=48, Y=253.03, W=765.26, H=573.94
+            // (centre ~ (431, 540)), UpperRect at X=851.66..1872.0 (centre ~ (1362, 540)).
+            UiOverlayLayoutSpec splitLeft{};
+            splitLeft.Anchor = UiOverlayAnchor::SplitLeft;
+            splitLeft.HeightFraction = 0.0F;
+            const auto hitSplitLeft = MapHostPointerToNativeA32Touch(
+                431, 540, 1920, 1080, true,
+                NativeA32TouchPresentation::LowerScreenCenteredOverlay,
+                0.0F, 0.0F, 0.0F, 0.0F, 0.0F, &splitLeft, kUpperW, kUpperH);
+            Require(hitSplitLeft.Inside && hitSplitLeft.Pressed &&
+                        std::abs(static_cast<int>(hitSplitLeft.X) - 160) <= 1 &&
+                        std::abs(static_cast<int>(hitSplitLeft.Y) - 120) <= 1,
+                    "SplitLeft drawer centre did not map to (160, 120)");
+            const auto missSplitLeftUpper = MapHostPointerToNativeA32Touch(
+                1362, 540, 1920, 1080, true,
+                NativeA32TouchPresentation::LowerScreenCenteredOverlay,
+                0.0F, 0.0F, 0.0F, 0.0F, 0.0F, &splitLeft, kUpperW, kUpperH);
+            Require(!missSplitLeftUpper.Inside && !missSplitLeftUpper.Pressed,
+                    "SplitLeft pointer over upper card must not trigger lower touch");
+
+            // SplitRight places LowerRect at X=1106.74..1872.0 (centre ~ (1489, 540)).
+            UiOverlayLayoutSpec splitRight{};
+            splitRight.Anchor = UiOverlayAnchor::SplitRight;
+            splitRight.HeightFraction = 0.0F;
+            const auto hitSplitRight = MapHostPointerToNativeA32Touch(
+                1489, 540, 1920, 1080, true,
+                NativeA32TouchPresentation::LowerScreenCenteredOverlay,
+                0.0F, 0.0F, 0.0F, 0.0F, 0.0F, &splitRight, kUpperW, kUpperH);
+            Require(hitSplitRight.Inside && hitSplitRight.Pressed &&
+                        std::abs(static_cast<int>(hitSplitRight.X) - 160) <= 1 &&
+                        std::abs(static_cast<int>(hitSplitRight.Y) - 120) <= 1,
+                    "SplitRight drawer centre did not map to (160, 120)");
+            const auto missSplitRightUpper = MapHostPointerToNativeA32Touch(
+                558, 540, 1920, 1080, true,
+                NativeA32TouchPresentation::LowerScreenCenteredOverlay,
+                0.0F, 0.0F, 0.0F, 0.0F, 0.0F, &splitRight, kUpperW, kUpperH);
+            Require(!missSplitRightUpper.Inside && !missSplitRightUpper.Pressed,
+                    "SplitRight pointer over upper card must not trigger lower touch");
+
+            // DockLeft at 0.64H on 1920x1080: X=48, W=921.6, H=691.2 (centre ~ (509, 540)).
+            UiOverlayLayoutSpec dockLeft{};
+            dockLeft.Anchor = UiOverlayAnchor::DockLeft;
+            dockLeft.HeightFraction = 0.64F;
+            const auto hitDockLeft = MapHostPointerToNativeA32Touch(
+                509, 540, 1920, 1080, true,
+                NativeA32TouchPresentation::LowerScreenCenteredOverlay,
+                0.0F, 0.0F, 0.0F, 0.0F, 0.0F, &dockLeft, kUpperW, kUpperH);
+            Require(hitDockLeft.Inside && hitDockLeft.Pressed &&
+                        std::abs(static_cast<int>(hitDockLeft.X) - 160) <= 1 &&
+                        std::abs(static_cast<int>(hitDockLeft.Y) - 120) <= 1,
+                    "DockLeft drawer centre did not map to (160, 120)");
+
+            // DockRight at 0.64H on 1920x1080: X=950.4..1872.0 (centre ~ (1411, 540)).
+            UiOverlayLayoutSpec dockRight{};
+            dockRight.Anchor = UiOverlayAnchor::DockRight;
+            dockRight.HeightFraction = 0.64F;
+            const auto hitDockRight = MapHostPointerToNativeA32Touch(
+                1411, 540, 1920, 1080, true,
+                NativeA32TouchPresentation::LowerScreenCenteredOverlay,
+                0.0F, 0.0F, 0.0F, 0.0F, 0.0F, &dockRight, kUpperW, kUpperH);
+            Require(hitDockRight.Inside && hitDockRight.Pressed &&
+                        std::abs(static_cast<int>(hitDockRight.X) - 160) <= 1 &&
+                        std::abs(static_cast<int>(hitDockRight.Y) - 120) <= 1,
+                    "DockRight drawer centre did not map to (160, 120)");
+            const auto missDockRight = MapHostPointerToNativeA32Touch(
+                100, 540, 1920, 1080, true,
+                NativeA32TouchPresentation::LowerScreenCenteredOverlay,
+                0.0F, 0.0F, 0.0F, 0.0F, 0.0F, &dockRight, kUpperW, kUpperH);
+            Require(!missDockRight.Inside, "DockRight left-edge pointer must not hit drawer");
+        }
+
+        // ObserveTouchPress direct tab-button sync, ResolveActiveOverlayLayout, and AutoModal B-passthrough:
+        {
+            CtrTitleProfile tabProfile{};
+            tabProfile.OverlayBaseLayout.Anchor = Sm3dl::Renderer::UiOverlayAnchor::Center;
+            tabProfile.OverlayBootLayout.Anchor = Sm3dl::Renderer::UiOverlayAnchor::Center;
+            tabProfile.OverlayZlTab = {80U, 224U, "Tab1", 160U, 224U, true};
+            tabProfile.OverlayZlTab.Layout.Anchor = Sm3dl::Renderer::UiOverlayAnchor::SplitLeft;
+            tabProfile.OverlayZlTab.HitLeft = 0U;
+            tabProfile.OverlayZlTab.HitTop = 216U;
+            tabProfile.OverlayZlTab.HitRight = 159U;
+            tabProfile.OverlayZlTab.HitBottom = 240U;
+            tabProfile.OverlayZlTab.CloseHitLeft = 100U;
+            tabProfile.OverlayZlTab.CloseHitTop = 216U;
+            tabProfile.OverlayZlTab.CloseHitRight = 220U;
+            tabProfile.OverlayZlTab.CloseHitBottom = 240U;
+
+            tabProfile.OverlayZrTab = {240U, 224U, "Tab2", 160U, 224U, true};
+            tabProfile.OverlayZrTab.Layout.Anchor = Sm3dl::Renderer::UiOverlayAnchor::SplitRight;
+            tabProfile.OverlayZrTab.HitLeft = 160U;
+            tabProfile.OverlayZrTab.HitTop = 216U;
+            tabProfile.OverlayZrTab.HitRight = 320U;
+            tabProfile.OverlayZrTab.HitBottom = 240U;
+            tabProfile.OverlayZrTab.CloseHitLeft = 100U;
+            tabProfile.OverlayZrTab.CloseHitTop = 216U;
+            tabProfile.OverlayZrTab.CloseHitRight = 220U;
+            tabProfile.OverlayZrTab.CloseHitBottom = 240U;
+
+            CtrTitleProfile::LowerScreenAutoModeRule autoModalRule{};
+            autoModalRule.Action = LowerScreenAutoAction::AutoModal;
+            autoModalRule.ModalLayout.Anchor = Sm3dl::Renderer::UiOverlayAnchor::DockRight;
+
+            CtrCenteredOverlayTabController touchCtrl{};
+            bool vis = true;
+            bool cur = true;
+            Require(ResolveActiveOverlayLayout(tabProfile, touchCtrl, true).Anchor ==
+                        Sm3dl::Renderer::UiOverlayAnchor::Center,
+                    "Boot phase must resolve OverlayBootLayout");
+            Require(ResolveActiveOverlayLayout(tabProfile, touchCtrl, false, &autoModalRule).Anchor ==
+                        Sm3dl::Renderer::UiOverlayAnchor::DockRight,
+                    "AutoModal must resolve activeAutoMode->ModalLayout when ActiveTab == 0");
+
+            // Tapping inside ZL tab HitRect transitions ActiveTab 0 -> 1 without queuing duplicate tap.
+            Require(touchCtrl.ObserveTouchPress(80U, 224U, tabProfile.OverlayZlTab, tabProfile.OverlayZrTab,
+                                                vis, false, &cur),
+                    "ObserveTouchPress must transition ActiveTab on ZL hit rect");
+            Require(vis && touchCtrl.ActiveTab == 1U && touchCtrl.PendingTapRefreshes == 0U &&
+                        ResolveActiveOverlayLayout(tabProfile, touchCtrl, false).Anchor ==
+                            Sm3dl::Renderer::UiOverlayAnchor::SplitLeft,
+                    "ObserveTouchPress ZL tap must switch layout to SplitLeft without duplicate synthetic tap");
+
+            // Tapping inside ZL CloseHitRect returns cleanly to ActiveTab 0 and hides modal in modal-only mode.
+            Require(touchCtrl.ObserveTouchPress(160U, 224U, tabProfile.OverlayZlTab, tabProfile.OverlayZrTab,
+                                                vis, false, &cur),
+                    "ObserveTouchPress must close tab on ZL CloseHitRect");
+            Require(!vis && !cur && touchCtrl.ActiveTab == 0U && touchCtrl.PendingTapRefreshes == 0U,
+                    "ObserveTouchPress close hit must reset tab and cursor cleanly");
+
+            // Corner-minimap mode (keepBaseVisible = true): tapping ZR hit rect opens tab 2,
+            // and tapping ZR CloseHitRect returns to corner minimap visibility.
+            vis = true;
+            touchCtrl.BaseModalExpanded = true;
+            touchCtrl.RestoreVisibleAfterTab = true;
+            Require(touchCtrl.ObserveTouchPress(240U, 224U, tabProfile.OverlayZlTab, tabProfile.OverlayZrTab,
+                                                vis, true, &cur),
+                    "ObserveTouchPress must transition ActiveTab on ZR hit rect");
+            Require(vis && touchCtrl.ActiveTab == 2U &&
+                        ResolveActiveOverlayLayout(tabProfile, touchCtrl, false).Anchor ==
+                            Sm3dl::Renderer::UiOverlayAnchor::SplitRight,
+                    "ObserveTouchPress ZR tap must resolve SplitRight layout");
+            Require(touchCtrl.ObserveTouchPress(160U, 224U, tabProfile.OverlayZlTab, tabProfile.OverlayZrTab,
+                                                vis, true, &cur),
+                    "ObserveTouchPress must close ZR tab on CloseHitRect");
+            Require(vis && touchCtrl.ActiveTab == 0U && !touchCtrl.IsCenteredModalOpen(),
+                    "Corner mode ObserveTouchPress close must restore corner visibility");
+
+            // AutoModal B-passthrough: with closeBaseOnB = false, B leaves AutoModal visible and unconsumed.
+            touchCtrl.Reset();
+            vis = true;
+            touchCtrl.AutoModalOpenedOverlay = true;
+            bool autoConsumedB = true;
+            bool autoManual = false;
+            touchCtrl.ApplyRisingEdges(false, false, false, true,
+                                       tabProfile.OverlayZlTab, tabProfile.OverlayZrTab,
+                                       vis, cur, autoManual,
+                                       false, false, false, false, &autoConsumedB, true);
+            Require(vis && !autoConsumedB && touchCtrl.ActiveTab == 0U,
+                    "AutoModal B press must pass through to guest without closing or consuming B");
+        }
     }
     {
         // InputLatencyRecorder: Single (1,1,1,1) mode across Smooth / Balanced / Low,
@@ -1840,6 +2007,49 @@ int main(int argc, char** argv) {
         s = rec.Take();
         Require(s.Samples == 1U && std::abs(s.FullMedianMs - 47.0) < 0.5,
                 "Mode switch from Single to Pair must not leak stale full sample");
+    }
+    {
+        // Regression test: closing a split ZL/ZR tab must latch AutoModalWaitForClear
+        // so AutoModal does not snap the closing tab back open in Center layout while
+        // the game finishes its close animation.
+        Sm3dlNativeGame::CtrTitleProfile::OverlayTabShortcut zlTab{};
+        zlTab.TouchX = 80U;
+        zlTab.TouchY = 224U;
+        zlTab.CloseTouchX = 160U;
+        zlTab.CloseTouchY = 224U;
+        zlTab.CloseOverlayOnB = true;
+        zlTab.HitLeft = 0U; zlTab.HitTop = 212U; zlTab.HitRight = 159U; zlTab.HitBottom = 240U;
+        zlTab.CloseHitLeft = 100U; zlTab.CloseHitTop = 212U; zlTab.CloseHitRight = 220U; zlTab.CloseHitBottom = 240U;
+        Sm3dlNativeGame::CtrTitleProfile::OverlayTabShortcut zrTab = zlTab;
+        zrTab.TouchX = 240U;
+        zrTab.HitLeft = 161U; zrTab.HitRight = 320U;
+
+        Sm3dlNativeGame::CtrCenteredOverlayTabController tabs{};
+        bool visible = false;
+        bool cursor = false;
+        bool manual = false;
+        bool consumeB = false;
+
+        // Open ZL tab, then close via B.
+        tabs.ApplyRisingEdges(false, true, false, false, zlTab, zrTab, visible, cursor, manual);
+        Require(visible && tabs.ActiveTab == 1U && !tabs.AutoModalWaitForClear,
+                "ZL open should activate tab 1 without wait-for-clear");
+        tabs.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual,
+                              false, false, false, true, &consumeB);
+        Require(!visible && tabs.ActiveTab == 0U && tabs.AutoModalWaitForClear,
+                "Closing ZL tab via B must latch AutoModalWaitForClear");
+
+        // Open ZR tab, clear flag, then close via touch Close hit-rect.
+        tabs.AutoModalWaitForClear = false;
+        tabs.ApplyRisingEdges(false, false, true, false, zlTab, zrTab, visible, cursor, manual);
+        Require(visible && tabs.ActiveTab == 2U, "ZR open should activate tab 2");
+        Require(tabs.ObserveTouchPress(160U, 224U, zlTab, zrTab, visible, false, &cursor),
+                "Touch close hit-rect should close ZR tab");
+        Require(!visible && tabs.ActiveTab == 0U && tabs.AutoModalWaitForClear,
+                "Closing ZR tab via touch must latch AutoModalWaitForClear");
+
+        tabs.Reset();
+        Require(!tabs.AutoModalWaitForClear, "Reset must clear AutoModalWaitForClear");
     }
 
     std::error_code ignored;

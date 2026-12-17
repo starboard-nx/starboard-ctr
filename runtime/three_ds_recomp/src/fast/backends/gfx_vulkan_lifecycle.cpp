@@ -5,6 +5,8 @@
 
 namespace Fast {
 
+void ClearVulkanColorTransformState(const GfxRenderingAPIVulkan* backend);
+
 GfxRenderingAPIVulkan::GfxRenderingAPIVulkan(GfxWindowBackendSDL2* windowBackend)
     : mWindowBackend(windowBackend),
       mSceneSurfaces([this](const Sm3dl::SceneSurface& surface) {
@@ -633,6 +635,7 @@ void GfxRenderingAPIVulkan::Init() {
 }
 
 void GfxRenderingAPIVulkan::Shutdown() {
+    ClearVulkanColorTransformState(this);
     FinishNativePicaAotShaders();
     if (mInstance == VK_NULL_HANDLE) {
         return;

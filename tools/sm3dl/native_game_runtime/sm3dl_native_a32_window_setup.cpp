@@ -969,6 +969,14 @@ void NativeA32WindowSession::Setup() {
           filter.SetUpperHudRegions(titleProfile.UpperHudRegions.data(),
                                     titleProfile.UpperHudRegionCount);
         }
+        if (titleProfile.HasLowerAutoModes()) {
+          filter.SetLowerAutoModeRules(titleProfile.LowerAutoModeRules.data(),
+                                       titleProfile.LowerAutoModeRuleCount);
+        }
+        if (titleProfile.HasLowerQuickTapRules()) {
+          filter.SetLowerQuickTapRules(titleProfile.LowerQuickTapRules.data(),
+                                       titleProfile.LowerQuickTapRuleCount);
+        }
         filter.SetFilterSkipsRightEye(titleProfile.FilterSkipsRightEye);
         bool hudDebug = false;
 #if defined(__SWITCH__)
@@ -1313,6 +1321,8 @@ void NativeA32WindowSession::Setup() {
     }
     if (widescreenFilterStorage.has_value()) {
       widescreenFilterStorage->SetHudScale(initialHudScale);
+      widescreenFilterStorage->SetHideHud(
+          Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn());
     }
   }
 #if defined(__SWITCH__)

@@ -497,6 +497,12 @@ struct Sm3dlPicaDisplayTransferSubmission {
     uint16_t ScanoutCropHeight = 0;
     // Optional PiP height fraction (0 = default 1/3 of window height).
     float PictureInPictureHeightFraction = 0.0F;
+    // Optional normalized [0..1] window presentation rectangle (origin top-left).
+    // Non-positive width or height uses the default placement for PresentationMode.
+    float PresentRectX = 0.0F;
+    float PresentRectY = 0.0F;
+    float PresentRectWidth = 0.0F;
+    float PresentRectHeight = 0.0F;
 };
 
 struct Sm3dlPicaMemoryFillSubmission {

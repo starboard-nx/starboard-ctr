@@ -20,6 +20,7 @@
 #include "fast/sm3dl/pica_ui_upscale.h"
 #include "gfx_deko3d_device.h"
 #include "sm3dl/renderer/azahar_texture_pack.h"
+#include "sm3dl/renderer/texture_color_transform.h"
 
 #include <array>
 #include <cstdint>
@@ -316,6 +317,7 @@ class PicaResources {
         PicaSamplerKey LastSamplerKey{};
         uint32_t LastSamplerSlot = 0;
         bool LastSamplerValid = false;
+        bool ColorTransformMatched = false;
     };
 
     struct TextureL1Entry {
@@ -543,6 +545,7 @@ class PicaResources {
     bool mTexturePackRuntimeConfigured = false;
     bool mLastTexturePackActive = false;
     uint8_t mLastTexturePackDownscaleShift = 0U;
+    uint64_t mLastColorTransformRevision = 0U;
     std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
     bool mAnisotropic = false;                 // config/deko3d_aniso enables 4x AF

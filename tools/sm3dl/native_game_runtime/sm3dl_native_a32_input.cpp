@@ -348,7 +348,9 @@ NativeA32TouchMapping MapHostPointerToNativeA32Touch(
     NativeA32TouchPresentation presentation,
     float pipHeightFraction,
     float pipCropLeft, float pipCropTop,
-    float pipCropRight, float pipCropBottom) noexcept {
+    float pipCropRight, float pipCropBottom,
+    const Sm3dl::Renderer::UiOverlayLayoutSpec* overlayLayout,
+    float upperLogicalWidth, float upperLogicalHeight) noexcept {
     const float presentationWidth =
         presentation == NativeA32TouchPresentation::TopScreen400x240
             ? static_cast<float>(NativeA32TopScreenWidth)
@@ -357,21 +359,36 @@ NativeA32TouchMapping MapHostPointerToNativeA32Touch(
         presentation == NativeA32TouchPresentation::TopScreen400x240
             ? static_cast<float>(NativeA32TopScreenHeight)
             : static_cast<float>(NativeA32TouchHeight);
-    const auto logical =
-        presentation == NativeA32TouchPresentation::LowerScreenCenteredOverlay
-            ? Sm3dl::Renderer::MapUiCenteredOverlayPoint(
-                  hostWidth, hostHeight, presentationWidth, presentationHeight,
-                  static_cast<float>(pointerX), static_cast<float>(pointerY))
-        : presentation == NativeA32TouchPresentation::LowerScreenPictureInPicture ||
-          presentation == NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight
-            ? Sm3dl::Renderer::MapUiPictureInPicturePoint(
-                  hostWidth, hostHeight, presentationWidth, presentationHeight,
-                  static_cast<float>(pointerX), static_cast<float>(pointerY),
-                  presentation == NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight,
-                  pipHeightFraction, pipCropLeft, pipCropTop, pipCropRight, pipCropBottom)
-            : Sm3dl::Renderer::MapUiPresentationPoint(
-                  hostWidth, hostHeight, presentationWidth, presentationHeight,
-                  static_cast<float>(pointerX), static_cast<float>(pointerY));
+    const auto logical = [&]() noexcept {
+        if (presentation == NativeA32TouchPresentation::LowerScreenCenteredOverlay) {
+            if (overlayLayout != nullptr) {
+                const bool validUpper =
+                    upperLogicalWidth > 0.0F && upperLogicalHeight > 0.0F;
+                const float upW =
+                    validUpper ? upperLogicalWidth : static_cast<float>(hostWidth);
+                const float upH =
+                    validUpper ? upperLogicalHeight : static_cast<float>(hostHeight);
+                return Sm3dl::Renderer::MapUiOverlayLayoutPoint(
+                    hostWidth, hostHeight, presentationWidth, presentationHeight,
+                    upW, upH, static_cast<float>(pointerX),
+                    static_cast<float>(pointerY), *overlayLayout);
+            }
+            return Sm3dl::Renderer::MapUiCenteredOverlayPoint(
+                hostWidth, hostHeight, presentationWidth, presentationHeight,
+                static_cast<float>(pointerX), static_cast<float>(pointerY));
+        }
+        if (presentation == NativeA32TouchPresentation::LowerScreenPictureInPicture ||
+            presentation == NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight) {
+            return Sm3dl::Renderer::MapUiPictureInPicturePoint(
+                hostWidth, hostHeight, presentationWidth, presentationHeight,
+                static_cast<float>(pointerX), static_cast<float>(pointerY),
+                presentation == NativeA32TouchPresentation::LowerScreenPictureInPictureTopRight,
+                pipHeightFraction, pipCropLeft, pipCropTop, pipCropRight, pipCropBottom);
+        }
+        return Sm3dl::Renderer::MapUiPresentationPoint(
+            hostWidth, hostHeight, presentationWidth, presentationHeight,
+            static_cast<float>(pointerX), static_cast<float>(pointerY));
+    }();
     return ThreeDsRecomp::Input::MapPresentationPointToTouch(
         logical.X, logical.Y, presentationWidth, presentationHeight,
         logical.Inside, pointerPressed);

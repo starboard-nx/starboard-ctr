@@ -36,6 +36,8 @@
 #include STARBOARD_CUSTOM_TITLE_HOOKS_HEADER
 #endif
 #include "fast/backends/gfx_deko3d.h"
+#include "sm3dl/renderer/azahar_texture_pack.h"
+#include "sm3dl/renderer/texture_color_transform.h"
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
 #include "sm3dl_native_direct_aot.h"
 #include "sm3dl_title_plugin_loader.h"
@@ -250,6 +252,23 @@ int main(int argc, char** argv) {
     Sm3dlNativeGame::RegisterSm3dlTitleHooks();
 #endif
     Fast::Deko3d::SetSwitchRootDir(StarboardCtr::GetTitleHooks().Identity.SwitchRootDir);
+    {
+        const auto& titleHooks = StarboardCtr::GetTitleHooks();
+        if (!titleHooks.TextureHashAliases.empty()) {
+            std::vector<Sm3dl::Renderer::AzaharTextureHashAlias> aliases;
+            aliases.reserve(titleHooks.TextureHashAliases.size());
+            for (const auto& alias : titleHooks.TextureHashAliases) {
+                aliases.push_back({alias.SourceHash, alias.CanonicalHash});
+            }
+            Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetHashAliases(aliases);
+        }
+        Sm3dl::Renderer::SetTextureColorTransformHooks({
+            .Revision = titleHooks.TextureColorTransform.Revision,
+            .MatchesTexture = titleHooks.TextureColorTransform.MatchesTexture,
+            .TransformRgba8 = titleHooks.TextureColorTransform.TransformRgba8,
+            .NeedsLegacyHash = titleHooks.TextureColorTransform.NeedsLegacyHash,
+        });
+    }
 #if defined(__SWITCH__)
     ScopedStderrFlushThread stderrFlushThread;
     ScopedSwitchApm apmGuard;

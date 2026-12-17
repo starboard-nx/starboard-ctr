@@ -5788,7 +5788,26 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
             const bool centeredOverlay =
                 transfer.PresentationMode ==
                 GfxNativePicaPresentationMode::CenteredOverlay;
-            if (pip || centeredOverlay) {
+            const bool hasPresentRect =
+                std::isfinite(transfer.PresentRectX) &&
+                std::isfinite(transfer.PresentRectY) &&
+                std::isfinite(transfer.PresentRectWidth) &&
+                std::isfinite(transfer.PresentRectHeight) &&
+                transfer.PresentRectWidth > 0.0F &&
+                transfer.PresentRectHeight > 0.0F;
+            if (hasPresentRect) {
+                const float rx = transfer.PresentRectX * static_cast<float>(windowWidth);
+                const float ry = transfer.PresentRectY * static_cast<float>(windowHeight);
+                const float rw = transfer.PresentRectWidth * static_cast<float>(windowWidth);
+                const float rh = transfer.PresentRectHeight * static_cast<float>(windowHeight);
+                viewportX = static_cast<int>(std::lround(rx));
+                viewportWidth = std::max(1, static_cast<int>(std::lround(rw)));
+                viewportHeight = std::max(1, static_cast<int>(std::lround(rh)));
+                // OpenGL viewport Y starts at the bottom edge of the window.
+                viewportY = std::max(
+                    0, windowHeight - static_cast<int>(std::lround(ry)) -
+                           viewportHeight);
+            } else if (pip || centeredOverlay) {
                 const auto overlayRect = centeredOverlay
                     ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
                           static_cast<uint32_t>(windowWidth),
@@ -5838,7 +5857,7 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                 // draw over the already-presented primary screen and must not
                 // clear it either.
                 if (!pip && !centeredOverlay &&
-                    !(mNativePica->Lean &&
+                    !(mNativePica->Lean && !hasPresentRect &&
                       PicaGlScale::ScanoutCoversWindow(
                           viewportX, viewportY, viewportWidth,
                           viewportHeight, windowWidth, windowHeight))) {

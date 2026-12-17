@@ -180,10 +180,20 @@ struct BottomScreenModalChromeSpec {
     const char* ZrTabLabel = nullptr;
     const char* StartTabLabel = nullptr;
     float OpenProgress = 1.0F; // 0..1 smooth ease-in on open
+    bool HasUpperCard = false;
+    float UpperX = 0.0F;
+    float UpperY = 0.0F;
+    float UpperWidth = 0.0F;
+    float UpperHeight = 0.0F;
+    float DimAlphaScale = 1.0F;
+    bool AutoModalMode = false;
 };
 
 void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);
 void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha = 1.0F);
+void DrawQuickTapPromptPill(const char* keyLabel, const char* actionLabel,
+                            uint32_t windowWidth, uint32_t windowHeight,
+                            float openAlpha = 1.0F);
 [[nodiscard]] bool ButtonHintsAnimating();
 // True while a transient corner notification (such as a launch update toast)
 // is visible so the frame loop keeps ImGui active while it animates.

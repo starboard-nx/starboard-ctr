@@ -1520,7 +1520,24 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
             : display.AllocHeight;
     PicaScanoutPlacement placement =
         PlanPicaScanout(scanoutWidth, scanoutHeight, scanoutAllocHeight, allocScale, windowWidth, windowHeight);
-    if (pip || centeredOverlay) {
+    const bool hasPresentRect =
+        std::isfinite(transfer.PresentRectX) &&
+        std::isfinite(transfer.PresentRectY) &&
+        std::isfinite(transfer.PresentRectWidth) &&
+        std::isfinite(transfer.PresentRectHeight) &&
+        transfer.PresentRectWidth > 0.0F &&
+        transfer.PresentRectHeight > 0.0F;
+    if (hasPresentRect) {
+        const float rx = transfer.PresentRectX * static_cast<float>(windowWidth);
+        const float ry = transfer.PresentRectY * static_cast<float>(windowHeight);
+        const float rw = transfer.PresentRectWidth * static_cast<float>(windowWidth);
+        const float rh = transfer.PresentRectHeight * static_cast<float>(windowHeight);
+        placement.Viewport = {static_cast<int32_t>(std::lround(rx)),
+                              static_cast<int32_t>(std::lround(ry)),
+                              std::max(1, static_cast<int32_t>(std::lround(rw))),
+                              std::max(1, static_cast<int32_t>(std::lround(rh)))};
+        placement.CoversWindow = false;
+    } else if (pip || centeredOverlay) {
         const auto overlayRect = centeredOverlay
             ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
                   windowWidth, windowHeight, static_cast<float>(scanoutHeight),

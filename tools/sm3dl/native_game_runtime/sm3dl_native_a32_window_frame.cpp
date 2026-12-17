@@ -66,6 +66,152 @@ namespace Sm3dlA32Window {
 
 namespace {
 
+struct NormalizedPresentRect {
+  float X = 0.0F;
+  float Y = 0.0F;
+  float W = 0.0F;
+  float H = 0.0F;
+
+  [[nodiscard]] bool Valid() const noexcept {
+    return W > 0.0F && H > 0.0F;
+  }
+};
+
+void ApplyPresentRect(
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission &transfer,
+    const NormalizedPresentRect &rect) noexcept {
+  if (rect.Valid()) {
+    transfer.PresentRectX = rect.X;
+    transfer.PresentRectY = rect.Y;
+    transfer.PresentRectWidth = rect.W;
+    transfer.PresentRectHeight = rect.H;
+  } else {
+    transfer.PresentRectX = 0.0F;
+    transfer.PresentRectY = 0.0F;
+    transfer.PresentRectWidth = 0.0F;
+    transfer.PresentRectHeight = 0.0F;
+  }
+}
+
+[[nodiscard]] NormalizedPresentRect NormalizeUiRect(
+    const ::Sm3dl::Renderer::UiPresentationRect &rect,
+    uint32_t winW, uint32_t winH) noexcept {
+  if (!rect.Valid() || winW == 0U || winH == 0U) {
+    return {};
+  }
+  return {
+      rect.X / static_cast<float>(winW),
+      rect.Y / static_cast<float>(winH),
+      rect.Width / static_cast<float>(winW),
+      rect.Height / static_cast<float>(winH),
+  };
+}
+
+thread_local NormalizedPresentRect gRenderThreadTopPresentRect{};
+thread_local NormalizedPresentRect gLastStepTopPresentRect{};
+
+struct ScopedTopPresentRect {
+  NormalizedPresentRect Previous;
+  explicit ScopedTopPresentRect(const NormalizedPresentRect &next) noexcept
+      : Previous(gRenderThreadTopPresentRect) {
+    gRenderThreadTopPresentRect = next;
+  }
+  ~ScopedTopPresentRect() noexcept {
+    gRenderThreadTopPresentRect = Previous;
+  }
+};
+
+struct DualScreenOverlayState {
+  bool BootPhase = false;
+  bool UseCenteredLayout = false;
+  bool ModalOpen = false;
+  bool CornerVisible = false;
+  bool AutoModalActive = false;
+  bool AutoCornerCardActive = false;
+  const Sm3dlNativeGame::CtrTitleProfile::LowerScreenAutoModeRule *AutoModeRule = nullptr;
+  const Sm3dlNativeGame::CtrTitleProfile::LowerQuickTapRule *QuickTapRule = nullptr;
+};
+
+[[nodiscard]] DualScreenOverlayState ComputeDualScreenOverlayState(
+    const Sm3dlNativeGame::CtrTitleProfile &titleProfile,
+    const Sm3dlNativeGame::CtrCenteredOverlayTabController &tabs,
+    const std::optional<Sm3dlNativeGame::CtrWidescreenFilter> &widescreenFilter,
+    int bottomScreenStyle,
+    bool bottomScreenVisible,
+    bool bottomScreenAutoHiddenAfterBoot,
+    bool hideHudNow) noexcept {
+  DualScreenOverlayState out{};
+  out.BootPhase = Sm3dlNativeGame::CtrBootOverlayPhaseActive(
+      titleProfile, bottomScreenAutoHiddenAfterBoot);
+  out.UseCenteredLayout = Sm3dlNativeGame::CtrUseCenteredOverlayLayout(
+      titleProfile, bottomScreenStyle, bottomScreenAutoHiddenAfterBoot);
+  const bool inGameplay =
+      !titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot;
+  if (inGameplay && widescreenFilter.has_value()) {
+    const int autoIdx = widescreenFilter->ActiveAutoModeIndex();
+    if (autoIdx >= 0 &&
+        static_cast<size_t>(autoIdx) < titleProfile.LowerAutoModeRuleCount) {
+      out.AutoModeRule =
+          &titleProfile.LowerAutoModeRules[static_cast<size_t>(autoIdx)];
+    }
+  }
+  const bool autoModalRuleActive =
+      out.AutoModeRule != nullptr &&
+      out.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::AutoModal;
+  const bool autoCornerRuleActive =
+      out.AutoModeRule != nullptr &&
+      out.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::AutoCornerCard;
+  const bool autoSuppressOverlay =
+      out.AutoModeRule != nullptr &&
+      out.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::SuppressOverlay;
+
+  out.ModalOpen =
+      titleProfile.BottomScreenPictureInPicture &&
+      bottomScreenVisible &&
+      (out.UseCenteredLayout ||
+       tabs.AutoModalOpenedOverlay ||
+       (titleProfile.BottomScreenCenteredOverlay && tabs.IsCenteredModalOpen()));
+  out.AutoModalActive =
+      out.ModalOpen && tabs.AutoModalOpenedOverlay &&
+      autoModalRuleActive && tabs.ActiveTab == 0U;
+  out.AutoCornerCardActive =
+      titleProfile.BottomScreenPictureInPicture &&
+      !out.ModalOpen && autoCornerRuleActive;
+
+  const bool upperDialogSuppressesCorner =
+      titleProfile.CornerMinimap.AutoHideDuringUpperDialog &&
+      widescreenFilter.has_value() &&
+      (widescreenFilter->UpperBottomDialogActive() ||
+       widescreenFilter->UpperTopDialogActive());
+  const bool lowerEmptySuppressesCorner =
+      titleProfile.CornerMinimap.AutoHideWhenLowerEmpty &&
+      widescreenFilter.has_value() &&
+      (widescreenFilter->EmptyLowerTransferStreak() >= 3U ||
+       (titleProfile.CornerMinimap.MinLowerDraws > 0U &&
+        widescreenFilter->LastLowerNonBackdropDraws() <
+            titleProfile.CornerMinimap.MinLowerDraws));
+  const bool regularCornerVisible =
+      titleProfile.BottomScreenPictureInPicture &&
+      bottomScreenVisible &&
+      !out.ModalOpen &&
+      !hideHudNow &&
+      !autoSuppressOverlay &&
+      !upperDialogSuppressesCorner &&
+      !lowerEmptySuppressesCorner;
+  out.CornerVisible = out.AutoCornerCardActive || regularCornerVisible;
+
+  if (inGameplay && !out.ModalOpen && !out.CornerVisible &&
+      widescreenFilter.has_value()) {
+    const int qtIdx = widescreenFilter->ActiveQuickTapIndex();
+    if (qtIdx >= 0 &&
+        static_cast<size_t>(qtIdx) < titleProfile.LowerQuickTapRuleCount) {
+      out.QuickTapRule =
+          &titleProfile.LowerQuickTapRules[static_cast<size_t>(qtIdx)];
+    }
+  }
+  return out;
+}
+
 uint64_t HashDiagnosticBytes(std::span<const uint8_t> bytes) noexcept {
   uint64_t hash = 14695981039346656037ULL;
   for (const uint8_t byte : bytes) {
@@ -1267,23 +1413,16 @@ bool NativeA32WindowSession::RunFrame() {
   const bool useCenteredOverlayLayout =
       Sm3dlNativeGame::CtrUseCenteredOverlayLayout(
           titleProfile, bottomScreenStyleNow, bottomScreenAutoHiddenAfterBoot);
-  const auto computeOverlayVisibility = [&]() -> std::pair<bool, bool> {
-    const bool modalOpen =
-        titleProfile.BottomScreenPictureInPicture &&
-        bottomScreenPictureInPictureVisible &&
-        (useCenteredOverlayLayout ||
-         (titleProfile.BottomScreenCenteredOverlay &&
-          bottomScreenOverlayTabs.IsCenteredModalOpen()));
-    const bool upperDialogSuppressesCorner =
-        titleProfile.CornerMinimap.AutoHideDuringUpperDialog &&
-        widescreenFilterStorage.has_value() &&
-        widescreenFilterStorage->UpperBottomDialogActive();
-    const bool cornerVisible =
-        titleProfile.BottomScreenPictureInPicture &&
-        bottomScreenPictureInPictureVisible &&
-        !modalOpen &&
-        !upperDialogSuppressesCorner;
-    return {modalOpen, cornerVisible};
+  const float upperScreenLogicalW =
+      widescreenFilterStorage.has_value()
+          ? 400.0F * widescreenFilterStorage->WidescreenFactor()
+          : 400.0F;
+  constexpr float upperScreenLogicalH = 240.0F;
+  const auto computeOverlayVisibility = [&]() noexcept -> DualScreenOverlayState {
+    return ComputeDualScreenOverlayState(
+        titleProfile, bottomScreenOverlayTabs, widescreenFilterStorage,
+        bottomScreenStyleNow, bottomScreenPictureInPictureVisible,
+        bottomScreenAutoHiddenAfterBoot, hideHudNow);
   };
   if (titleProfile.BottomScreenPictureInPicture) {
     if (bottomScreenStyleLast < 0) {
@@ -1333,17 +1472,68 @@ bool NativeA32WindowSession::RunFrame() {
       bottomScreenOverlayTabs.Reset();
       bottomScreenCursorActive = false;
     }
+    const bool inGameplayAutoPhase =
+        !titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot;
+    if (inGameplayAutoPhase && widescreenFilterStorage.has_value()) {
+      const int autoIdx = widescreenFilterStorage->ActiveAutoModeIndex();
+      if (autoIdx != static_cast<int>(bottomScreenOverlayTabs.ActiveAutoModeRule)) {
+        bottomScreenOverlayTabs.ModeShortcutHeld = {};
+        bottomScreenOverlayTabs.ModeShortcutRemaining = {};
+        bottomScreenOverlayTabs.ActiveAutoModeRule = static_cast<int8_t>(autoIdx);
+      }
+      const bool wantAutoModal =
+          autoIdx >= 0 &&
+          static_cast<size_t>(autoIdx) < titleProfile.LowerAutoModeRuleCount &&
+          titleProfile.LowerAutoModeRules[static_cast<size_t>(autoIdx)].Action ==
+              Sm3dlNativeGame::LowerScreenAutoAction::AutoModal;
+      if (!wantAutoModal) {
+        bottomScreenOverlayTabs.AutoModalWaitForClear = false;
+      }
+      const bool tapSequenceIdle =
+          bottomScreenOverlayTabs.PendingTapRefreshes == 0U &&
+          bottomScreenOverlayTabs.ChainedWaitRefreshes == 0U &&
+          bottomScreenOverlayTabs.ChainedTapRefreshes == 0U;
+      if (wantAutoModal && !bottomScreenOverlayTabs.AutoModalOpenedOverlay &&
+          !bottomScreenOverlayTabs.AutoModalWaitForClear && tapSequenceIdle &&
+          bottomScreenOverlayTabs.ActiveTab == 0U) {
+        bottomScreenOverlayTabs.AutoModalRestoreVisible =
+            bottomScreenPictureInPictureVisible;
+        bottomScreenOverlayTabs.AutoModalOpenedOverlay = true;
+        bottomScreenPictureInPictureVisible = true;
+        bottomScreenCursorActive = false;
+      } else if (!wantAutoModal && bottomScreenOverlayTabs.AutoModalOpenedOverlay) {
+        bottomScreenPictureInPictureVisible =
+            (bottomScreenStyleNow != 0)
+                ? bottomScreenOverlayTabs.AutoModalRestoreVisible
+                : false;
+        bottomScreenOverlayTabs.AutoModalOpenedOverlay = false;
+        bottomScreenOverlayTabs.BaseModalExpanded = false;
+        bottomScreenCursorActive = false;
+      }
+      if (!wantAutoModal && !bottomScreenOverlayTabs.AutoModalOpenedOverlay &&
+          bottomScreenOverlayTabs.ActiveTab == 0U &&
+          titleProfile.CornerMinimap.AutoHideWhenLowerEmpty &&
+          widescreenFilterStorage->EmptyLowerTransferStreak() >= 15U) {
+        const auto emptyCheck = computeOverlayVisibility();
+        if (emptyCheck.ModalOpen) {
+          bottomScreenPictureInPictureVisible = (bottomScreenStyleNow != 0);
+          bottomScreenOverlayTabs.BaseModalExpanded = false;
+          bottomScreenCursorActive = false;
+        }
+      }
+    }
     if (widescreenFilterStorage.has_value()) {
-      const auto [centeredOverlayVisiblePre, cornerMinimapVisiblePre] =
-          computeOverlayVisibility();
+      const auto ovPre = computeOverlayVisibility();
       widescreenFilterStorage->SetUpperHudRelocateEnabled(hudOverlayOnNow);
+      widescreenFilterStorage->SetHideHud(hideHudNow && !ovPre.ModalOpen);
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
+          !hideHudNow &&
           (!titleProfile.BottomScreenAutoHideAfterBoot ||
            bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
-          !centeredOverlayVisiblePre &&
-          !cornerMinimapVisiblePre;
+          !ovPre.ModalOpen &&
+          !ovPre.CornerVisible;
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
     }
   }
@@ -1369,16 +1559,19 @@ bool NativeA32WindowSession::RunFrame() {
     std::vector<Sm3dlNativeGame::CtrButtonHint> Hints;
   };
   static CachedStaticButtonHints cachedStaticButtonHints;
-  const auto [centeredOverlayVisibleNow, cornerMinimapVisibleGuiPre] =
-      computeOverlayVisibility();
+  const auto ovGuiPre = computeOverlayVisibility();
   const bool cornerBezelGuiNeeded =
-      titleProfile.OverlayStyledModalChrome && cornerMinimapVisibleGuiPre;
+      titleProfile.OverlayStyledModalChrome && ovGuiPre.CornerVisible;
+  const bool quickTapPillGuiNeeded =
+      ovGuiPre.QuickTapRule != nullptr ||
+      bottomScreenOverlayTabs.QuickTapPillAlpha > 0.01F;
   const bool otherGuiNeeded =
       !preparationScreen.Done() ||
       width != lastGuiWidth || height != lastGuiHeight ||
       fpsCounterOn || abCycleVisible || settingsMenuOpen || gpuTimeOn ||
-      centeredOverlayVisibleNow ||
+      ovGuiPre.ModalOpen ||
       cornerBezelGuiNeeded ||
+      quickTapPillGuiNeeded ||
       dockedFocusRect.has_value() ||
       Sm3dlNativeGame::SettingsMenuRuntime::HasActiveNotification() ||
       Fast::Sm3dl::DebugMenuOpen() ||
@@ -1631,17 +1824,25 @@ bool NativeA32WindowSession::RunFrame() {
   const bool hostGuiVisible =
       gui->GetMenuOrMenubarVisible() || gui->GetAnyGuiWindowVisible();
   // A click/touch on a generic title's lower-screen overlay or PiP is its touch.
-  const auto [centeredOverlayPreInput, cornerMinimapPreInput] =
-      computeOverlayVisibility();
+  const auto ovPreInput = computeOverlayVisibility();
+  const auto &activeCornerSpecPre =
+      ovPreInput.AutoCornerCardActive && ovPreInput.AutoModeRule != nullptr
+          ? ovPreInput.AutoModeRule->CardSpec
+          : titleProfile.CornerMinimap;
   const bool cornerTopRight =
-      titleProfile.BottomScreenCornerTopRight ||
-      !titleProfile.CornerMinimap.CornerBottomRight;
+      ovPreInput.AutoCornerCardActive
+          ? !activeCornerSpecPre.CornerBottomRight
+          : (titleProfile.BottomScreenCornerTopRight ||
+             !activeCornerSpecPre.CornerBottomRight);
   const bool lowerScreenPictureInPicture =
-      centeredOverlayPreInput || cornerMinimapPreInput;
-  const bool lowerScreenCenteredOverlay = centeredOverlayPreInput;
-  const auto &cornerMm = titleProfile.CornerMinimap;
+      ovPreInput.ModalOpen || ovPreInput.CornerVisible;
+  const bool lowerScreenCenteredOverlay = ovPreInput.ModalOpen;
   const bool useCornerCropForInput =
-      !lowerScreenCenteredOverlay && cornerMm.HasCrop();
+      !lowerScreenCenteredOverlay && activeCornerSpecPre.HasCrop();
+  const auto activeOverlayLayoutPre =
+      Sm3dlNativeGame::ResolveActiveOverlayLayout(
+          titleProfile, bottomScreenOverlayTabs, ovPreInput.BootPhase,
+          ovPreInput.AutoModeRule);
   // One screen: the whole upper image takes touches for the lower screen.
   const bool singleScreenTouch = static_cast<bool>(singleScreenTouchMapper);
   Sm3dlNativeGame::SettingsMenuRuntime::BeginHostFrame(runFrameCount);
@@ -1666,11 +1867,14 @@ bool NativeA32WindowSession::RunFrame() {
                          lowerScreenCenteredOverlay,
                          guestMotionActive,
                          cornerTopRight,
-                         lowerScreenCenteredOverlay ? 0.0F : cornerMm.HeightFraction,
-                         useCornerCropForInput ? static_cast<float>(cornerMm.CropLeft) : 0.0F,
-                         useCornerCropForInput ? static_cast<float>(cornerMm.CropTop) : 0.0F,
-                         useCornerCropForInput ? static_cast<float>(cornerMm.CropRight) : 0.0F,
-                         useCornerCropForInput ? static_cast<float>(cornerMm.CropBottom) : 0.0F);
+                         lowerScreenCenteredOverlay ? 0.0F : activeCornerSpecPre.HeightFraction,
+                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropLeft) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropTop) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropRight) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropBottom) : 0.0F,
+                         lowerScreenCenteredOverlay ? &activeOverlayLayoutPre : nullptr,
+                         upperScreenLogicalW,
+                         upperScreenLogicalH);
 #if defined(__SWITCH__)
   if (Sm3dlNativeGame::SettingsMenuRuntime::ConsumeMiiEditorRequest()) {
     renderStream.Drain();
@@ -1720,12 +1924,36 @@ bool NativeA32WindowSession::RunFrame() {
         Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B);
     const uint32_t startMask =
         Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Start);
+    const auto physicalPadButtonRemappedElsewhere =
+        [&](Sm3dlNativeGame::NativeGamepadButton padButton,
+            Sm3dlNativeGame::NativeControlAction ownAction) noexcept {
+          const auto &bindings =
+              nativeControlPollingState.CachedEffectiveConfig.Bindings;
+          for (size_t idx = 0U; idx < bindings.size(); ++idx) {
+            const auto action = static_cast<Sm3dlNativeGame::NativeControlAction>(idx);
+            if (action == ownAction) continue;
+            if (bindings[idx].Gamepad == padButton) return true;
+          }
+          return false;
+        };
+    const bool rawBackAllowed = !physicalPadButtonRemappedElsewhere(
+        Sm3dlNativeGame::NativeGamepadButton::Back,
+        Sm3dlNativeGame::NativeControlAction::Select);
+    const bool rawZlAllowed = !physicalPadButtonRemappedElsewhere(
+        Sm3dlNativeGame::NativeGamepadButton::LeftTrigger,
+        Sm3dlNativeGame::NativeControlAction::Zl);
+    const bool rawZrAllowed = !physicalPadButtonRemappedElsewhere(
+        Sm3dlNativeGame::NativeGamepadButton::RightTrigger,
+        Sm3dlNativeGame::NativeControlAction::Zr);
     const bool backDown =
-        ((padBtns & kPadBackBit) != 0U) || ((effectiveHidButtons & selectMask) != 0U);
+        (rawBackAllowed && ((padBtns & kPadBackBit) != 0U)) ||
+        ((effectiveHidButtons & selectMask) != 0U);
     const bool zlDown =
-        ((padBtns & kPadZlBit) != 0U) || ((effectiveHidButtons & zlMask) != 0U);
+        (rawZlAllowed && ((padBtns & kPadZlBit) != 0U)) ||
+        ((effectiveHidButtons & zlMask) != 0U);
     const bool zrDown =
-        ((padBtns & kPadZrBit) != 0U) || ((effectiveHidButtons & zrMask) != 0U);
+        (rawZrAllowed && ((padBtns & kPadZrBit) != 0U)) ||
+        ((effectiveHidButtons & zrMask) != 0U);
     const bool bDown = (effectiveHidButtons & bMask) != 0U;
     const bool startDown = (effectiveHidButtons & startMask) != 0U;
     const bool inGameplayModalMode =
@@ -1737,19 +1965,19 @@ bool NativeA32WindowSession::RunFrame() {
          titleProfile.CornerMinimap.HasCrop() ||
          titleProfile.OverlayStyledModalChrome);
     bottomScreenOverlayTabs.ApplyRisingEdges(
-        backDown && !bottomScreenOverlayBackWasDown,
-        zlDown && !bottomScreenOverlayZlWasDown,
-        zrDown && !bottomScreenOverlayZrWasDown,
+        !ovPreInput.AutoModalActive && (backDown && !bottomScreenOverlayBackWasDown),
+        !ovPreInput.AutoModalActive && (zlDown && !bottomScreenOverlayZlWasDown),
+        !ovPreInput.AutoModalActive && (zrDown && !bottomScreenOverlayZrWasDown),
         bDown && !bottomScreenOverlayBWasDown,
         titleProfile.OverlayZlTab,
         titleProfile.OverlayZrTab,
         bottomScreenPictureInPictureVisible,
         bottomScreenCursorActive,
         bottomScreenManualToggled,
-        !useCenteredOverlayLayout,
-        titleProfile.OverlayStartOpensModal && inGameplayModalMode,
+        !ovPreInput.UseCenteredLayout,
+        titleProfile.OverlayStartOpensModal && inGameplayModalMode && !ovPreInput.AutoModalActive,
         startDown && !bottomScreenOverlayStartWasDown,
-        titleProfile.HasLowerHudRegions() && inGameplayModalMode,
+        titleProfile.HasLowerHudRegions() && inGameplayModalMode && !ovPreInput.AutoModalActive,
         &consumeB,
         backOpensBaseModal);
     bottomScreenOverlayConsumeB = consumeB;
@@ -1762,22 +1990,8 @@ bool NativeA32WindowSession::RunFrame() {
     bottomScreenOverlayBWasDown = bDown;
     bottomScreenOverlayStartWasDown = startDown;
 
-    if (widescreenFilterStorage.has_value()) {
-      const auto [centeredOverlayPostInput, cornerMinimapPostInput] =
-          computeOverlayVisibility();
-      const bool composeLowerHud =
-          titleProfile.HasLowerHudRegions() &&
-          hudOverlayOnNow &&
-          (!titleProfile.BottomScreenAutoHideAfterBoot ||
-           bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
-          !centeredOverlayPostInput &&
-          !cornerMinimapPostInput;
-      widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
-    }
-
-    const bool centeredOverlayInteractive =
-        bottomScreenPictureInPictureVisible &&
-        (useCenteredOverlayLayout || bottomScreenOverlayTabs.IsCenteredModalOpen());
+    const auto ovMidInput = computeOverlayVisibility();
+    const bool centeredOverlayInteractive = ovMidInput.ModalOpen;
     if (centeredOverlayInteractive) {
       // Real handheld touch/mouse immediately supersedes the virtual cursor.
       if (physicalInputFrame.Hid.TouchPressed) {
@@ -1813,10 +2027,38 @@ bool NativeA32WindowSession::RunFrame() {
           }
         }
       }
-      // Consume Minus/Select when overlay toggle is owned by BottomScreenCenteredOverlay.
+      // Sync ActiveTab when tapping an on-screen tab or close button directly.
+      const bool modalTouchDown = physicalInputFrame.Hid.TouchPressed;
+      if (modalTouchDown && !bottomScreenOverlayTabs.TouchWasDown &&
+          !ovMidInput.BootPhase && !ovMidInput.AutoModalActive) {
+        bottomScreenOverlayTabs.ObserveTouchPress(
+            physicalInputFrame.Hid.TouchX,
+            physicalInputFrame.Hid.TouchY,
+            titleProfile.OverlayZlTab,
+            titleProfile.OverlayZrTab,
+            bottomScreenPictureInPictureVisible,
+            !ovMidInput.UseCenteredLayout,
+            &bottomScreenCursorActive);
+      }
+      bottomScreenOverlayTabs.TouchWasDown = modalTouchDown;
     } else {
       bottomScreenCursorActive = false;
+      bottomScreenOverlayTabs.TouchWasDown = false;
     }
+    const auto ovPostInput = computeOverlayVisibility();
+    if (widescreenFilterStorage.has_value()) {
+      widescreenFilterStorage->SetHideHud(hideHudNow && !ovPostInput.ModalOpen);
+      const bool composeLowerHud =
+          titleProfile.HasLowerHudRegions() &&
+          hudOverlayOnNow &&
+          !hideHudNow &&
+          (!titleProfile.BottomScreenAutoHideAfterBoot ||
+           bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
+          !ovPostInput.ModalOpen &&
+          !ovPostInput.CornerVisible;
+      widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
+    }
+    // Consume Minus/Select when overlay toggle is owned by BottomScreenCenteredOverlay.
     physicalInputFrame.Hid.Buttons &=
         ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Select);
     if (titleProfile.OverlayZlTab.Enabled()) {
@@ -1826,6 +2068,61 @@ bool NativeA32WindowSession::RunFrame() {
     if (titleProfile.OverlayZrTab.Enabled()) {
       physicalInputFrame.Hid.Buttons &=
           ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Zr);
+    }
+    const uint32_t currentHidButtons = physicalInputFrame.Hid.Buttons;
+    const uint32_t risingHidButtons =
+        currentHidButtons & ~bottomScreenOverlayTabs.QuickTapPrevButtons;
+    bottomScreenOverlayTabs.QuickTapPrevButtons = currentHidButtons;
+    if (ovPostInput.QuickTapRule != nullptr) {
+      if ((risingHidButtons & ovPostInput.QuickTapRule->TriggerButtonMask) != 0U) {
+        bottomScreenOverlayTabs.QueueTap(
+            ovPostInput.QuickTapRule->TapX, ovPostInput.QuickTapRule->TapY);
+        if (ovPostInput.QuickTapRule->ConsumeTriggerButtons) {
+          physicalInputFrame.Hid.Buttons &= ~ovPostInput.QuickTapRule->TriggerButtonMask;
+        }
+      }
+    } else if (inGameplayModalMode && !ovPostInput.ModalOpen && !ovPostInput.CornerVisible &&
+               titleProfile.HasLowerQuickTapRules() &&
+               widescreenFilterStorage.has_value() &&
+               widescreenFilterStorage->EmptyLowerTransferStreak() >= 3U &&
+               !widescreenFilterStorage->UpperBottomDialogActive() &&
+               !widescreenFilterStorage->UpperTopDialogActive()) {
+      for (uint8_t qi = 0U; qi < titleProfile.LowerQuickTapRuleCount; ++qi) {
+        const auto &qtRule = titleProfile.LowerQuickTapRules[qi];
+        if (qtRule.HasWakeTap() && (risingHidButtons & qtRule.WakeButtonMask) != 0U) {
+          bottomScreenOverlayTabs.QueueTap(qtRule.WakeTapX, qtRule.WakeTapY);
+          break;
+        }
+      }
+    }
+    if (ovPostInput.AutoModeRule != nullptr &&
+        (ovPostInput.AutoModalActive || ovPostInput.AutoCornerCardActive)) {
+      for (size_t si = 0U; si < ovPostInput.AutoModeRule->ModeShortcuts.size(); ++si) {
+        const auto &sc = ovPostInput.AutoModeRule->ModeShortcuts[si];
+        if (sc.ButtonMask == 0U || sc.HoldRefreshes == 0U) {
+          continue;
+        }
+        const bool held = (physicalInputFrame.Hid.Buttons & sc.ButtonMask) != 0U;
+        if (held && !bottomScreenOverlayTabs.ModeShortcutHeld[si]) {
+          bottomScreenOverlayTabs.ModeShortcutRemaining[si] = sc.HoldRefreshes;
+        }
+        bottomScreenOverlayTabs.ModeShortcutHeld[si] = held;
+        if (sc.ConsumeButton) {
+          physicalInputFrame.Hid.Buttons &= ~sc.ButtonMask;
+        }
+        if (bottomScreenOverlayTabs.ModeShortcutRemaining[si] > 0U &&
+            !physicalInputFrame.Hid.TouchPressed) {
+          physicalInputFrame.Hid.TouchPressed = true;
+          physicalInputFrame.Hid.TouchX = sc.TouchX;
+          physicalInputFrame.Hid.TouchY = sc.TouchY;
+          bottomScreenOverlaySyntheticTouch = true;
+          bottomScreenOverlaySyntheticTouchX = sc.TouchX;
+          bottomScreenOverlaySyntheticTouchY = sc.TouchY;
+          if (guestRefreshesDue != 0U) {
+            --bottomScreenOverlayTabs.ModeShortcutRemaining[si];
+          }
+        }
+      }
     }
     const bool hadPhysicalTouch = physicalInputFrame.Hid.TouchPressed;
     bottomScreenOverlayTabs.ApplySyntheticTouch(
@@ -1838,6 +2135,9 @@ bool NativeA32WindowSession::RunFrame() {
       bottomScreenOverlaySyntheticTouchX = physicalInputFrame.Hid.TouchX;
       bottomScreenOverlaySyntheticTouchY = physicalInputFrame.Hid.TouchY;
     }
+  } else {
+    bottomScreenOverlayTabs.QuickTapPrevButtons = physicalInputFrame.Hid.Buttons;
+    bottomScreenOverlayTabs.TouchWasDown = false;
   }
   // Each change made in the settings menu goes into logs/perf.txt, so a log
   // shows which settings a stretch of play had.
@@ -2166,22 +2466,34 @@ bool NativeA32WindowSession::RunFrame() {
   CpuProbe::Scope cpuPresent(CpuProbe::Phase::Present);
   Fast::Renderer3ds::SlowStepTrace presentSteps("present");
   {
-    const auto [centeredOverlayPost, cornerMinimapPost] = computeOverlayVisibility();
-    if (centeredOverlayPost && !settingsMenuOpen) {
-      const float dt = static_cast<float>(std::clamp(presentationElapsedSeconds, 0.001, 0.05));
+    const auto ovPost = computeOverlayVisibility();
+    const float animDt = static_cast<float>(std::clamp(presentationElapsedSeconds, 0.001, 0.05));
+    if (ovPost.ModalOpen && !settingsMenuOpen) {
       centeredOverlayOpenProgress =
-          std::min(1.0F, centeredOverlayOpenProgress + dt * 9.0F);
+          std::min(1.0F, centeredOverlayOpenProgress + animDt * 9.0F);
     } else {
       centeredOverlayOpenProgress = 0.0F;
     }
+    if (ovPost.QuickTapRule != nullptr && !settingsMenuOpen) {
+      bottomScreenOverlayTabs.QuickTapPillAlpha =
+          std::min(1.0F, bottomScreenOverlayTabs.QuickTapPillAlpha + animDt * 10.0F);
+    } else {
+      bottomScreenOverlayTabs.QuickTapPillAlpha = 0.0F;
+    }
     if (guiFrameActive && !settingsMenuOpen) {
-      if (centeredOverlayPost) {
-        const auto overlayRect = ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
-            width, height, 320.0F, 240.0F);
+      if (ovPost.ModalOpen) {
+        const auto activeLayoutPost = Sm3dlNativeGame::ResolveActiveOverlayLayout(
+            titleProfile, bottomScreenOverlayTabs, ovPost.BootPhase,
+            ovPost.AutoModeRule);
+        const auto splitLayout = ::Sm3dl::Renderer::PlaceUiOverlayLayout(
+            width, height, 320.0F, 240.0F,
+            upperScreenLogicalW, upperScreenLogicalH, activeLayoutPost);
+        const auto &overlayRect = splitLayout.LowerRect;
         if (overlayRect.Valid()) {
           const bool closesOnB =
-              bottomScreenOverlayTabs.ClosesOnB(titleProfile.OverlayZlTab, titleProfile.OverlayZrTab) ||
-              titleProfile.HasLowerHudRegions();
+              !ovPost.AutoModalActive &&
+              (bottomScreenOverlayTabs.ClosesOnB(titleProfile.OverlayZlTab, titleProfile.OverlayZrTab) ||
+               titleProfile.HasLowerHudRegions());
           if (titleProfile.OverlayStyledModalChrome) {
             Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenModalChromeSpec spec{};
             spec.OverlayX = overlayRect.X;
@@ -2190,7 +2502,7 @@ bool NativeA32WindowSession::RunFrame() {
             spec.OverlayHeight = overlayRect.Height;
             spec.WindowWidth = width;
             spec.WindowHeight = height;
-            spec.BootPhase = bootOverlayPhaseActive;
+            spec.BootPhase = ovPost.BootPhase;
             spec.ClosesOnB = closesOnB;
             spec.CursorActive = bottomScreenCursorActive;
             spec.CursorX = bottomScreenCursorX;
@@ -2205,6 +2517,14 @@ bool NativeA32WindowSession::RunFrame() {
                                   : nullptr;
             spec.StartTabLabel = titleProfile.OverlayStartTabLabel;
             spec.OpenProgress = centeredOverlayOpenProgress;
+            spec.HasUpperCard =
+                splitLayout.SplitsUpper && splitLayout.UpperRect.Valid();
+            spec.UpperX = splitLayout.UpperRect.X;
+            spec.UpperY = splitLayout.UpperRect.Y;
+            spec.UpperWidth = splitLayout.UpperRect.Width;
+            spec.UpperHeight = splitLayout.UpperRect.Height;
+            spec.DimAlphaScale = activeLayoutPost.DimAlphaScale;
+            spec.AutoModalMode = ovPost.AutoModalActive;
             Sm3dlNativeGame::SettingsMenuRuntime::DrawBottomScreenModalChrome(spec);
           } else {
             auto *ovList = ImGui::GetForegroundDrawList();
@@ -2227,8 +2547,10 @@ bool NativeA32WindowSession::RunFrame() {
                                       IM_COL32(255, 248, 200, 255), 12);
             }
             std::string hintBuf;
-            if (bootOverlayPhaseActive) {
+            if (ovPost.BootPhase) {
               hintBuf = "D-Pad / A: Select   R-Stick + A: Touch";
+            } else if (ovPost.AutoModalActive) {
+              hintBuf = "[B] Back   R-Stick + A: Touch";
             } else {
               hintBuf = closesOnB ? "[B]/[-] Close" : "[-] Close";
               if (titleProfile.OverlayZlTab.Enabled()) {
@@ -2262,19 +2584,30 @@ bool NativeA32WindowSession::RunFrame() {
             ovList->AddText(hintFont, hintSize, ImVec2(hx, hy), IM_COL32(242, 238, 224, 245), hintText);
           }
         }
-      } else if (cornerMinimapPost && titleProfile.OverlayStyledModalChrome) {
-        const auto &mm = titleProfile.CornerMinimap;
+      } else if (ovPost.CornerVisible && titleProfile.OverlayStyledModalChrome) {
+        const auto &mm =
+            ovPost.AutoCornerCardActive && ovPost.AutoModeRule != nullptr
+                ? ovPost.AutoModeRule->CardSpec
+                : titleProfile.CornerMinimap;
         const bool hasMmCrop = mm.HasCrop();
         const float logicalW = hasMmCrop ? static_cast<float>(mm.CropRight - mm.CropLeft) : 320.0F;
         const float logicalH = hasMmCrop ? static_cast<float>(mm.CropBottom - mm.CropTop) : 240.0F;
         const bool pipTopRight =
-            titleProfile.BottomScreenCornerTopRight || !mm.CornerBottomRight;
+            ovPost.AutoCornerCardActive
+                ? !mm.CornerBottomRight
+                : (titleProfile.BottomScreenCornerTopRight || !mm.CornerBottomRight);
         const auto pipRect = ::Sm3dl::Renderer::PlaceUiPictureInPicture(
             width, height, logicalW, logicalH, pipTopRight, mm.HeightFraction);
         if (pipRect.Valid()) {
           Sm3dlNativeGame::SettingsMenuRuntime::DrawCornerMinimapBezel(
               pipRect.X, pipRect.Y, pipRect.Width, pipRect.Height);
         }
+      } else if (ovPost.QuickTapRule != nullptr) {
+        Sm3dlNativeGame::SettingsMenuRuntime::DrawQuickTapPromptPill(
+            ovPost.QuickTapRule->HintKeyLabel,
+            ovPost.QuickTapRule->HintLabel,
+            width, height,
+            bottomScreenOverlayTabs.QuickTapPillAlpha);
       }
     }
   }
@@ -4758,8 +5091,10 @@ bool NativeA32WindowSession::PresentInBetweenVisualSample(
             lastPresentedVisual->first,
             lastPresentedVisual->second)) {
       const auto started = FastClockNow();
+      auto repeatTop = lastPresentedVisual->first;
+      ApplyPresentRect(repeatTop, gRenderThreadTopPresentRect);
       if (!picaPresentationScheduler.PresentExisting(
-              api, lastPresentedVisual->first,
+              api, repeatTop,
               lastPresentedVisual->second, &renderError)) {
         throw std::runtime_error(
             "native top-screen dropped in-between frame failed: " +
@@ -4796,6 +5131,7 @@ bool NativeA32WindowSession::PresentInBetweenVisualSample(
             latestVisualFrame->Sequence,
             visualContinuityEpoch, sampleAlpha,
             static_cast<float>(presentationElapsedSeconds));
+    ApplyPresentRect(sample.TopTransfer, gRenderThreadTopPresentRect);
     ExecuteVisualSample(
         sample,
         Sm3dlNativeGame::
@@ -4847,6 +5183,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
   {
     const auto started = FastClockNow();
     GpuFrameTimer().BeginFrame();
+    ScopedTopPresentRect pairedTopRectScope(gLastStepTopPresentRect);
     uint64_t reducedRefused = 0U;
     bool presented = PresentInBetweenVisualSample(
         presentationElapsedSeconds, 0.5F, reducedRefused);
@@ -4854,8 +5191,10 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
         picaPresentationScheduler.HasSnapshot(lastPresentedVisual->first,
                                               lastPresentedVisual->second)) {
       // No sample: the step picture again rather than a black one.
+      auto pairedTop = lastPresentedVisual->first;
+      ApplyPresentRect(pairedTop, gRenderThreadTopPresentRect);
       if (!picaPresentationScheduler.PresentExisting(
-              api, lastPresentedVisual->first, lastPresentedVisual->second,
+              api, pairedTop, lastPresentedVisual->second,
               &renderError)) {
         throw std::runtime_error(
             "native top-screen paired scanout failed: " + renderError);
@@ -4947,6 +5286,44 @@ void NativeA32WindowSession::PresentVisualFrame(
           : std::nullopt,
       traceSelectedTopTransfer);
   if (!lcdForceBlack) {
+    const auto ovPresent = ComputeDualScreenOverlayState(
+        titleProfile, bottomScreenOverlayTabs, widescreenFilterStorage,
+        Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle(),
+        bottomScreenPictureInPictureVisible,
+        bottomScreenAutoHiddenAfterBoot,
+        Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn());
+    const bool skipUnframedSwitchModalFrame =
+        ovPresent.ModalOpen &&
+        titleProfile.OverlayStyledModalChrome &&
+        !guiFrameActiveThisFrame;
+    const bool presentModalNow =
+        ovPresent.ModalOpen && !skipUnframedSwitchModalFrame;
+    const float upperLogicalW =
+        widescreenFilterStorage.has_value()
+            ? 400.0F * widescreenFilterStorage->WidescreenFactor()
+            : 400.0F;
+    constexpr float upperLogicalH = 240.0F;
+    ::Sm3dl::Renderer::UiSplitPresentation splitPresent{};
+    NormalizedPresentRect topPresentRect{};
+    NormalizedPresentRect bottomModalPresentRect{};
+    if (presentModalNow) {
+      const auto activeLayoutPresent =
+          Sm3dlNativeGame::ResolveActiveOverlayLayout(
+              titleProfile, bottomScreenOverlayTabs, ovPresent.BootPhase,
+              ovPresent.AutoModeRule);
+      splitPresent = ::Sm3dl::Renderer::PlaceUiOverlayLayout(
+          guestFrameBeginWidth, guestFrameBeginHeight,
+          320.0F, 240.0F, upperLogicalW, upperLogicalH,
+          activeLayoutPresent);
+      if (splitPresent.SplitsUpper && splitPresent.UpperRect.Valid()) {
+        topPresentRect = NormalizeUiRect(
+            splitPresent.UpperRect, guestFrameBeginWidth, guestFrameBeginHeight);
+      }
+      if (splitPresent.LowerRect.Valid()) {
+        bottomModalPresentRect = NormalizeUiRect(
+            splitPresent.LowerRect, guestFrameBeginWidth, guestFrameBeginHeight);
+      }
+    }
     const auto bottomFramebuffer = hostServices.BottomFramebuffer();
     const auto findBottomTransfer = [&](uint32_t *matchedAddress = nullptr) {
       auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
@@ -5027,13 +5404,15 @@ void NativeA32WindowSession::PresentVisualFrame(
         } else if (supersededFrames != nullptr || !guestInterpolationEnabled) {
           PublishPendingPrePrepare(nullptr);
         }
-        renderStream.Submit([&, topSelection, completedFrame, supersededFrames,
+        renderStream.Submit([&, topSelection, topPresentRect, completedFrame, supersededFrames,
                              frameActors,
                              presentationElapsedSeconds,
                              visualInterpolationAlpha, frameCount = frameCount,
                              guestReferences =
                                  CollectGuestCopyReferences()] {
         if (rendererFrameSkipped) return;
+        gLastStepTopPresentRect = topPresentRect;
+        ScopedTopPresentRect topRectScope(topPresentRect);
         struct RenderCost {
           double &Total;
           FastClockStamp Start = FastClockNow();
@@ -5180,6 +5559,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                         visualContinuityEpoch, 1.0F,
                         static_cast<float>(
                             presentationElapsedSeconds));
+                ApplyPresentRect(sample.TopTransfer, gRenderThreadTopPresentRect);
                 ExecuteVisualSample(
                     sample,
                     Sm3dlNativeGame::
@@ -5342,6 +5722,8 @@ void NativeA32WindowSession::PresentVisualFrame(
                           visualContinuityEpoch, sampleAlpha,
                           static_cast<float>(
                               presentationElapsedSeconds));
+                  ApplyPresentRect(transitionSample.TopTransfer,
+                                   gRenderThreadTopPresentRect);
                   ExecuteVisualSample(
                       transitionSample,
                       Sm3dlNativeGame::
@@ -5376,6 +5758,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                         visualContinuityEpoch, 1.0F,
                         static_cast<float>(
                             presentationElapsedSeconds));
+                ApplyPresentRect(sample.TopTransfer, gRenderThreadTopPresentRect);
                 ExecuteVisualSample(
                     sample,
                     Sm3dlNativeGame::
@@ -5407,8 +5790,10 @@ void NativeA32WindowSession::PresentVisualFrame(
                 topSelection,
                 presentationRenderTargetNamespace)) {
           const auto started = FastClockNow();
+          auto presentTop = topSelection;
+          ApplyPresentRect(presentTop, topPresentRect);
           if (!picaPresentationScheduler.PresentExisting(
-                  api, topSelection,
+                  api, presentTop,
                   presentationRenderTargetNamespace, &renderError)) {
             throw std::runtime_error(
                 "native top-screen scheduled scanout failed: " +
@@ -5425,8 +5810,10 @@ void NativeA32WindowSession::PresentVisualFrame(
           // not the one just selected: show the last presented sample
           // again rather than nothing.
           const auto started = FastClockNow();
+          auto repeatTop = lastPresentedVisual->first;
+          ApplyPresentRect(repeatTop, topPresentRect);
           if (!picaPresentationScheduler.PresentExisting(
-                  api, lastPresentedVisual->first,
+                  api, repeatTop,
                   lastPresentedVisual->second, &renderError)) {
             throw std::runtime_error(
                 "native top-screen repeated scanout failed: " + renderError);
@@ -5689,27 +6076,8 @@ void NativeA32WindowSession::PresentVisualFrame(
     }
 
     // A dual-screen title's lower screen goes over the top one, either as a
-    // centred modal or in a corner (ctr_title_profile.h).
-    const bool presentCenteredOverlay =
-        Sm3dlNativeGame::CtrUseCenteredOverlayLayout(
-            titleProfile,
-            Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenStyle(),
-            bottomScreenAutoHiddenAfterBoot) ||
-        (titleProfile.BottomScreenCenteredOverlay &&
-         bottomScreenOverlayTabs.IsCenteredModalOpen());
-    const bool upperDialogHidesCorner =
-        !presentCenteredOverlay &&
-        titleProfile.CornerMinimap.AutoHideDuringUpperDialog &&
-        widescreenFilterStorage.has_value() &&
-        widescreenFilterStorage->UpperBottomDialogActive();
-    const bool skipUnframedSwitchModalFrame =
-        presentCenteredOverlay &&
-        titleProfile.OverlayStyledModalChrome &&
-        !guiFrameActiveThisFrame;
-    if (titleProfile.BottomScreenPictureInPicture &&
-        bottomScreenPictureInPictureVisible &&
-        !upperDialogHidesCorner &&
-        !skipUnframedSwitchModalFrame &&
+    // modal/drawer or in a corner (ctr_title_profile.h).
+    if ((presentModalNow || ovPresent.CornerVisible) &&
         bottomFramebuffer.has_value()) {
       uint32_t matchedBottomAddress = 0U;
       const auto selectedBottom = findBottomTransfer(&matchedBottomAddress);
@@ -5719,23 +6087,32 @@ void NativeA32WindowSession::PresentVisualFrame(
         auto bottomTransfer = selectedBottom->second;
         Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(
             bottomTransfer, matchedBottomAddress, 240U, 320U);
-        if (!presentCenteredOverlay) {
-          if (titleProfile.CornerMinimap.HasCrop()) {
+        const auto &activeCornerSpec =
+            ovPresent.AutoCornerCardActive && ovPresent.AutoModeRule != nullptr
+                ? ovPresent.AutoModeRule->CardSpec
+                : titleProfile.CornerMinimap;
+        if (presentModalNow) {
+          ApplyPresentRect(bottomTransfer, bottomModalPresentRect);
+        } else {
+          ApplyPresentRect(bottomTransfer, {});
+          if (activeCornerSpec.HasCrop()) {
             Sm3dlNativeGame::ApplyCornerMinimapScanoutCrop(
                 bottomTransfer,
-                titleProfile.CornerMinimap.CropLeft,
-                titleProfile.CornerMinimap.CropTop,
-                titleProfile.CornerMinimap.CropRight,
-                titleProfile.CornerMinimap.CropBottom);
+                activeCornerSpec.CropLeft,
+                activeCornerSpec.CropTop,
+                activeCornerSpec.CropRight,
+                activeCornerSpec.CropBottom);
           }
           bottomTransfer.PictureInPictureHeightFraction =
-              titleProfile.CornerMinimap.HeightFraction;
+              activeCornerSpec.HeightFraction;
         }
         const bool cornerTopRight =
-            titleProfile.BottomScreenCornerTopRight ||
-            !titleProfile.CornerMinimap.CornerBottomRight;
+            ovPresent.AutoCornerCardActive
+                ? !activeCornerSpec.CornerBottomRight
+                : (titleProfile.BottomScreenCornerTopRight ||
+                   !activeCornerSpec.CornerBottomRight);
         renderStream.Submit(
-            [&, presentCenteredOverlay, cornerTopRight,
+            [&, presentCenteredOverlay = presentModalNow, cornerTopRight,
              bottomSelection = std::move(bottomTransfer)]() mutable {
               // The executed visual sample is a guest frame behind the
               // latest transfer: show what it executed into this output.
@@ -6006,6 +6383,7 @@ void NativeA32WindowSession::ExecuteVisualSample(const Sm3dlNativeGame::Sm3dlPic
   if (present) {
     capturedTemporalSample = temporalSample;
     lastPresentedVisual.emplace(sample.TopTransfer, renderTargetNamespace);
+    ApplyPresentRect(lastPresentedVisual->first, {});
   }
   rendererTiming->PicaBackendSeconds += elapsed;
   rendererTiming->VisualReplaySeconds += elapsed;

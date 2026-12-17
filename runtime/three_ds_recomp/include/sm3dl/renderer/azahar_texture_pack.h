@@ -148,9 +148,18 @@ struct AzaharTexturePackStatus {
 [[nodiscard]] std::string MakeAzaharTextureFilename(uint16_t width, uint16_t height, uint64_t hash,
                                                     uint8_t nativeFormat, uint32_t mipLevel);
 
+struct AzaharTextureHashAlias {
+    uint64_t SourceHash = 0;
+    uint64_t CanonicalHash = 0;
+};
+
 // Uses the same lossless PNG encoder as native texture dumps.
 void WriteAzaharTexturePng(const std::filesystem::path& path, uint32_t width,
                           uint32_t height, std::span<const uint8_t> rgba8);
+
+// Halves an RGBA8 image using a rounded 2x2 box filter (NEON-accelerated on
+// AArch64). Output dimensions are max(1, srcW >> 1) by max(1, srcH >> 1).
+void DownscaleRgba8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
 
 class AzaharTexturePackRuntime final {
   public:
@@ -170,6 +179,10 @@ class AzaharTexturePackRuntime final {
     // rescanning the pack directory; bumps generation and clears decoded caches.
     void SetDownscaleShift(uint8_t shift);
     [[nodiscard]] uint8_t DownscaleShift() const;
+    // Registers optional alternate -> canonical 64-bit texture hash aliases.
+    // Exact pack entries always take precedence over aliases; dumps stay unaliased.
+    void SetHashAliases(std::span<const AzaharTextureHashAlias> aliases);
+    [[nodiscard]] uint64_t ResolveHashAlias(uint64_t hash) const noexcept;
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
     ResolveAndMaybeDump(const AzaharTextureRequest& request);
