@@ -1,6 +1,7 @@
 #include "sm3dl_native_controller_tap_latch.h"
 #include "sm3dl_native_a32_input.h"
 #include "sm3dl_native_input_frame_delay.h"
+#include "sm3dl_native_input_latency.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1795,6 +1796,50 @@ int main(int argc, char** argv) {
                          0.25F, 100.0F, 60.0F, 200.0F, 140.0F),
                      true, true, 150, 100,
                      "cropped corner minimap pointer did not map to logical sub-rect centre");
+    }
+    {
+        // InputLatencyRecorder: Single (1,1,1,1) mode across Smooth / Balanced / Low,
+        // plus Pair mode and clean mode transitions.
+        using Clock = InputLatencyRecorder::Clock;
+        const auto ms = [](int value) { return std::chrono::milliseconds(value); };
+        const Clock::time_point t0 = Clock::now();
+        InputLatencyRecorder rec;
+
+        // Smooth (leadMode == 0): step at +14ms (shows n-1), in-between at +31ms (first), next step at +47ms (full).
+        rec.SingleStepPresented(t0, 0, t0 + ms(14));
+        rec.SingleInBetweenPresented(t0 + ms(31));
+        rec.SingleStepPresented(t0 + ms(33), 0, t0 + ms(47));
+        rec.SingleInBetweenPresented(t0 + ms(64));
+        auto s = rec.Take();
+        Require(s.Samples == 1U && std::abs(s.FirstMedianMs - 31.0) < 0.5 &&
+                    std::abs(s.FullMedianMs - 47.0) < 0.5,
+                "Single Smooth latency samples mismatch");
+
+        // Balanced (leadMode == 1): step at +14ms (first), in-between at +31ms (full).
+        rec.SingleStepPresented(t0 + ms(100), 1, t0 + ms(114));
+        rec.SingleInBetweenPresented(t0 + ms(131));
+        s = rec.Take();
+        Require(s.Samples == 1U && std::abs(s.FirstMedianMs - 14.0) < 0.5 &&
+                    std::abs(s.FullMedianMs - 31.0) < 0.5,
+                "Single Balanced latency samples mismatch");
+
+        // Low (leadMode == 2): step at +14ms is both first and full; in-between is a no-op.
+        rec.SingleStepPresented(t0 + ms(200), 2, t0 + ms(214));
+        rec.SingleInBetweenPresented(t0 + ms(231));
+        s = rec.Take();
+        Require(s.Samples == 1U && std::abs(s.FirstMedianMs - 14.0) < 0.5 &&
+                    std::abs(s.FullMedianMs - 14.0) < 0.5,
+                "Single Low latency samples mismatch");
+
+        // Transitioning from Single Balanced to Pair Smooth clears stale single state.
+        rec.SingleStepPresented(t0 + ms(300), 1, t0 + ms(314));
+        rec.StepPresented(t0 + ms(333), true, t0 + ms(347));
+        rec.SingleInBetweenPresented(t0 + ms(364)); // must be ignored after StepPresented
+        rec.InBetweenPresented(t0 + ms(333), t0 + ms(364));
+        rec.StepPresented(t0 + ms(366), true, t0 + ms(380));
+        s = rec.Take();
+        Require(s.Samples == 1U && std::abs(s.FullMedianMs - 47.0) < 0.5,
+                "Mode switch from Single to Pair must not leak stale full sample");
     }
 
     std::error_code ignored;

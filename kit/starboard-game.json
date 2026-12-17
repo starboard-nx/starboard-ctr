@@ -90,7 +90,7 @@
     { "start": "0x0042D9F0", "len": 4 }
   ],
   "default_config": {
-    "deko3d_swapchain_images": "4\n",
+    "deko3d_swapchain_images": "3\n",
     "fps60": "1\n",
     "gpu_raw_copies": "1\n",
     "gx_worker": "1\n",

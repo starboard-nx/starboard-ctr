@@ -290,30 +290,48 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
             mMailbox = true;
         }
     }
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_swapchain_images").c_str(), "rb")) {
-        unsigned count = 0;
-        if (std::fscanf(file, "%u", &count) == 1 && count >= 2U && count <= kMaxSwapchainImages) {
-            mSwapchainCount = count;
+    const auto readShortConfig = [](const char* relativePath, std::string* contentOut) -> bool {
+        contentOut->clear();
+        std::FILE* file = std::fopen(SwitchPath(relativePath).c_str(), "rb");
+        if (file == nullptr) {
+            return false;
         }
+        char buf[64]{};
+        const size_t readBytes = std::fread(buf, 1U, sizeof(buf) - 1U, file);
         std::fclose(file);
-    }
-    // config/deko3d_window_compression containing 0: window images without
-    // hardware compression. dkQueuePresentImage runs a full-screen
-    // decompression pass over a compressed window image at every present
-    // (deko3d's Queue::decompressSurface), after the frame's last timestamp,
-    // so that pass is in no GPU time of perf.txt. The scanout writes every
-    // pixel once, so compression saves it little. Off = as with the present
-    // thread, whose images were never compressed.
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_window_compression").c_str(), "rb")) {
-        if (std::fgetc(file) == '0') {
-            mWindowCompression = false;
+        contentOut->assign(buf, readBytes);
+        return true;
+    };
+    {
+        std::string countText;
+        const bool countPresent = readShortConfig("config/deko3d_swapchain_images", &countText);
+        std::string forceFourText;
+        const bool forceFourPresent = readShortConfig("config/deko3d_swapchain_4", &forceFourText);
+        bool ignoredLegacyFour = false;
+        mSwapchainCount = ResolveDeko3dSwapchainImages(countPresent, countText, forceFourPresent, forceFourText,
+                                                       &ignoredLegacyFour);
+        if (ignoredLegacyFour) {
+            Log("deko3d: ignoring legacy swapchain count 4 in config/deko3d_swapchain_images "
+                "(using %u; create config/deko3d_swapchain_4 to force 4)",
+                mSwapchainCount);
         }
-        std::fclose(file);
     }
-    // config/deko3d_early_tail (any content but 0): see SubmitTail.
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_early_tail").c_str(), "rb")) {
-        mEarlyTail = std::fgetc(file) != '0';
-        std::fclose(file);
+    // Window images without hardware compression by default: dkQueuePresentImage
+    // runs a full-screen decompression pass over a compressed window image at
+    // every present (deko3d's Queue::decompressSurface), after the frame's last
+    // timestamp, so that pass is in no GPU time of perf.txt. The scanout writes
+    // every pixel once, so compression saves it little. Create
+    // config/deko3d_window_compression containing "1" to re-enable for A/B.
+    {
+        std::string compText;
+        const bool compPresent = readShortConfig("config/deko3d_window_compression", &compText);
+        mWindowCompression = ResolveDeko3dWindowCompression(compPresent, compText);
+    }
+    // config/deko3d_early_tail: on by default (see SubmitTail); "0" disables.
+    {
+        std::string tailText;
+        const bool tailPresent = readShortConfig("config/deko3d_early_tail", &tailText);
+        mEarlyTail = ResolveDeko3dEarlyTail(tailPresent, tailText);
     }
     Log("deko3d: window images %s, scanout submitted %s the pacer's wait",
         mPresentThreaded || !mWindowCompression ? "uncompressed" : "compressed", mEarlyTail ? "before" : "after");

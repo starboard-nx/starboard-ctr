@@ -33,12 +33,14 @@ class InputLatencyRecorder {
     // in-between picture of this pass follows.
     void StepPresented(Clock::time_point pollTime, bool paired, Clock::time_point swapped) {
         std::lock_guard lock(mMutex);
+        mPendingSingleInBetween = false;
+        mPendingSingleFull = false;
         if (paired) {
             if (mPendingFull) Add(mFull, swapped - mPendingPoll);
             mPendingPoll = pollTime;
             mPendingFull = true;
         } else {
-            // 30 pictures per second: this picture is the step itself.
+            // 30 pictures per second or full-lead 60 FPS: this picture is the step itself.
             mPendingFull = false;
             Add(mFirst, swapped - pollTime);
             Add(mFull, swapped - pollTime);
@@ -54,7 +56,46 @@ class InputLatencyRecorder {
     void FullPresented(Clock::time_point pollTime, Clock::time_point swapped) {
         std::lock_guard lock(mMutex);
         mPendingFull = false;
+        mPendingSingleInBetween = false;
+        mPendingSingleFull = false;
         Add(mFull, swapped - pollTime);
+    }
+    // Single (1,1,1,1) 60 FPS step picture: records first/full samples matching
+    // leadMode (0 = Smooth, 1 = Balanced / half lead, 2 = Low / full lead).
+    void SingleStepPresented(Clock::time_point pollTime, int leadMode, Clock::time_point swapped) {
+        std::lock_guard lock(mMutex);
+        if (leadMode >= 2) {
+            mPendingFull = false;
+            mPendingSingleInBetween = false;
+            mPendingSingleFull = false;
+            Add(mFirst, swapped - pollTime);
+            Add(mFull, swapped - pollTime);
+        } else if (leadMode == 1) {
+            mPendingFull = false;
+            mPendingSingleInBetween = false;
+            Add(mFirst, swapped - pollTime);
+            mPendingSinglePoll = pollTime;
+            mPendingSingleFull = true;
+        } else {
+            if (mPendingFull) Add(mFull, swapped - mPendingPoll);
+            mPendingPoll = pollTime;
+            mPendingFull = true;
+            mPendingSinglePoll = pollTime;
+            mPendingSingleInBetween = true;
+            mPendingSingleFull = false;
+        }
+    }
+    // Single (1,1,1,1) 60 FPS interpolated in-between picture (Full or Reduced).
+    void SingleInBetweenPresented(Clock::time_point swapped) {
+        std::lock_guard lock(mMutex);
+        if (mPendingSingleInBetween) {
+            Add(mFirst, swapped - mPendingSinglePoll);
+            mPendingSingleInBetween = false;
+        }
+        if (mPendingSingleFull) {
+            Add(mFull, swapped - mPendingSinglePoll);
+            mPendingSingleFull = false;
+        }
     }
 
     struct Summary {
@@ -103,6 +144,9 @@ class InputLatencyRecorder {
     std::vector<double> mFull;
     Clock::time_point mPendingPoll{};
     bool mPendingFull = false;
+    Clock::time_point mPendingSinglePoll{};
+    bool mPendingSingleInBetween = false;
+    bool mPendingSingleFull = false;
 };
 
 } // namespace Sm3dlNativeGame

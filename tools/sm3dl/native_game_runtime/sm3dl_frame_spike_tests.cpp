@@ -395,8 +395,26 @@ void TestDeko3dPresentFieldsAtTheEnd() {
           "present fields at the end, in order");
 }
 
+void TestParsePacerVsyncConfig() {
+  double offset = -1.0;
+  Require(ParsePacerVsyncConfig(false, "", &offset) && std::abs(offset - 1.0) < 1e-9,
+          "absent pacer_vsync defaults on with 1.0 ms offset");
+  Require(ParsePacerVsyncConfig(true, " \n", &offset) && std::abs(offset - 1.0) < 1e-9,
+          "empty pacer_vsync defaults on with 1.0 ms offset");
+  Require(!ParsePacerVsyncConfig(true, "0\n", &offset), "pacer_vsync=0 disables");
+  Require(!ParsePacerVsyncConfig(true, " OFF \r\n", &offset), "pacer_vsync=off disables");
+  Require(!ParsePacerVsyncConfig(true, "false", &offset), "pacer_vsync=false disables");
+  Require(ParsePacerVsyncConfig(true, "0.0\n", &offset) && std::abs(offset - 0.0) < 1e-9,
+          "pacer_vsync=0.0 enables with 0 ms offset");
+  Require(ParsePacerVsyncConfig(true, " 2.5 ", &offset) && std::abs(offset - 2.5) < 1e-9,
+          "pacer_vsync=2.5 enables with 2.5 ms offset");
+  Require(ParsePacerVsyncConfig(true, "99", &offset) && std::abs(offset - 1.0) < 1e-9,
+          "out-of-range offset falls back to 1.0 ms");
+}
+
 int main(int argc, char **argv) {
   const bool report = argc > 1 && std::strcmp(argv[1], "--report") == 0;
+  TestParsePacerVsyncConfig();
   TestVsyncModelPeriodAndPhase();
   TestVsyncModelResetsOnModeChange();
   TestAcquireFallbackFindsVsync();

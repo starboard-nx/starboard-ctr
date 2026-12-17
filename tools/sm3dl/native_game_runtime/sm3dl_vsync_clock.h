@@ -41,6 +41,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <string_view>
 
 namespace Sm3dlNativeGame {
 
@@ -302,6 +305,42 @@ private:
   uint32_t mStartResult = 0U;
   void *mImpl = nullptr;
 };
+
+// config/pacer_vsync: on by default on Switch (absent = on with 1.0 ms offset).
+// "0", "off", or "false" disables for A/B comparison. A finite number in
+// [0.0, 15.0] (e.g. "0.0", "0.5", "2") enables with that offset in milliseconds.
+[[nodiscard]] inline bool ParsePacerVsyncConfig(bool filePresent, std::string_view text,
+                                                double *offsetMsOut = nullptr) {
+  if (offsetMsOut != nullptr) *offsetMsOut = 1.0;
+  if (!filePresent) return true;
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
+                           text.front() == '\r' || text.front() == '\n')) {
+    text.remove_prefix(1U);
+  }
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
+                           text.back() == '\r' || text.back() == '\n')) {
+    text.remove_suffix(1U);
+  }
+  if (text.empty()) return true;
+  std::string lower;
+  lower.reserve(text.size());
+  for (const char c : text) {
+    lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+  }
+  if (lower == "0" || lower == "off" || lower == "false") {
+    return false;
+  }
+  if (lower == "on" || lower == "true") {
+    return true;
+  }
+  char *end = nullptr;
+  const double parsed = std::strtod(lower.c_str(), &end);
+  if (end != lower.c_str() && *end == '\0' && std::isfinite(parsed) &&
+      parsed >= 0.0 && parsed <= 15.0) {
+    if (offsetMsOut != nullptr) *offsetMsOut = parsed;
+  }
+  return true;
+}
 
 // The clock whose fallback source receives the acquires (window hook on the
 // render thread); null without it.

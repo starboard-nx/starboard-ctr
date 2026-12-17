@@ -1679,19 +1679,27 @@ void NativeA32WindowSession::Setup() {
   }
 #endif
   // config/pacer_vsync: the pacer follows the display's real vsync (phase
-  // and period measured from viGetDisplayVsyncEvent) instead of the CPU's
-  // 1/60 s; optional content = offset in ms after the vsync (0-15, default
-  // 1). Off by default in this first version (A/B).
+  // and period measured from viGetDisplayVsyncEvent, or the window acquire
+  // fallback) instead of the CPU's 60.000 Hz clock, preventing drift from
+  // filling the 3-image swapchain FIFO. On by default on Switch (1.0 ms
+  // offset); write "0" or "off" to config/pacer_vsync to disable for A/B, or
+  // a number in 0..15 (e.g. "0.5") to tune the offset in milliseconds.
   {
     frameSpikesEnabled =
         std::ifstream(titleHooks.Identity.SwitchConfigPath("frame_spikes")).good() ||
         std::ifstream(titleHooks.Identity.SwitchConfigPath("gpu_timing")).good();
-    std::ifstream pacerVsyncFile(titleHooks.Identity.SwitchConfigPath("pacer_vsync"));
-    pacerVsyncConfigured = pacerVsyncFile.good();
-    double offsetMs = 1.0;
-    if (pacerVsyncConfigured && (pacerVsyncFile >> offsetMs) &&
-        offsetMs >= 0.0 && offsetMs <= 15.0)
-      pacerVsyncOffsetMs = offsetMs;
+    const bool allowVsyncPacer =
+        !hostArgs.ThroughputBenchmark && hostArgs.FixedDeltaSeconds <= 0.0;
+    if (allowVsyncPacer) {
+      std::ifstream pacerVsyncFile(titleHooks.Identity.SwitchConfigPath("pacer_vsync"));
+      const bool present = pacerVsyncFile.good();
+      std::string text;
+      if (present) std::getline(pacerVsyncFile, text);
+      pacerVsyncConfigured =
+          Sm3dlNativeGame::ParsePacerVsyncConfig(present, text, &pacerVsyncOffsetMs);
+    } else {
+      pacerVsyncConfigured = false;
+    }
     bool vsyncStarted = false;
     if (frameSpikesEnabled || pacerVsyncConfigured) {
       vsyncStarted = vsyncClock.Start();

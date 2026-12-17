@@ -2356,19 +2356,30 @@ bool NativeA32WindowSession::RunFrame() {
     // With config/fps60_lead the step picture is the newest step itself;
     // with half lead (h) it is half way to it and the in-between slot shows it.
     const int leadMode = Sm3dlNativeGame::Sm3dlPicaVisualLeadMode();
-    if (stepPicture && (pairing || !guestInterpolationEnabled)) {
-      if (pairing && leadMode == 1) {
-        inputLatency.InBetweenPresented(pollTime, std::chrono::steady_clock::now());
-      } else {
-        inputLatency.StepPresented(pollTime, pairing && leadMode == 0, std::chrono::steady_clock::now());
+    const auto swappedAt = std::chrono::steady_clock::now();
+    if (!guestInterpolationEnabled) {
+      if (stepPicture) {
+        inputLatency.StepPresented(pollTime, false, swappedAt);
       }
+    } else if (pairing) {
+      if (leadMode == 1) {
+        inputLatency.InBetweenPresented(pollTime, swappedAt);
+      } else {
+        inputLatency.StepPresented(pollTime, leadMode == 0, swappedAt);
+      }
+    } else if (stepPicture) {
+      inputLatency.SingleStepPresented(pollTime, leadMode, swappedAt);
+    } else if (presentedKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full) ||
+               presentedKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced)) {
+      inputLatency.SingleInBetweenPresented(swappedAt);
     }
     if (pairing) {
       PresentPairedInBetweenPicture(width, height, presentationSerial + 1U,
                                     pairElapsedSeconds + 1.0 / 60.0,
                                     spikeGuestFrame);
-      if (leadMode == 0) inputLatency.InBetweenPresented(pollTime, std::chrono::steady_clock::now());
-      if (leadMode == 1) inputLatency.FullPresented(pollTime, std::chrono::steady_clock::now());
+      const auto pairSwappedAt = std::chrono::steady_clock::now();
+      if (leadMode == 0) inputLatency.InBetweenPresented(pollTime, pairSwappedAt);
+      if (leadMode == 1) inputLatency.FullPresented(pollTime, pairSwappedAt);
     }
   }, true);
   {

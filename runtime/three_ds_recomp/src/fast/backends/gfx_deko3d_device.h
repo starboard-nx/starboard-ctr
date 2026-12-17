@@ -281,7 +281,7 @@ class Device {
     DkSwapchain mSwapchain = nullptr;
     std::array<DkImage, kMaxSwapchainImages> mSwapchainImages{};
     std::array<DkImageView, kMaxSwapchainImages> mSwapchainViews{};
-    uint32_t mSwapchainCount = kMaxSwapchainImages; // 4 without config/deko3d_swapchain_images (B56, 2026-12-08)
+    uint32_t mSwapchainCount = kSwapchainImages; // 3 by default; config/deko3d_swapchain_images (2-3) or config/deko3d_swapchain_4
     std::array<FrameSlot, kFramesInFlight> mSlots{};
     uint32_t mWidth = 0;
     uint32_t mHeight = 0;
@@ -302,8 +302,8 @@ class Device {
     bool mSyncNoWait = false;
     uint64_t mSyncTraceFrom = 0; // config/deko3d_sync_check word trace_from=N
     bool mPresentThreaded = false;
-    bool mWindowCompression = true; // config/deko3d_window_compression "0": off
-    bool mEarlyTail = false; // config/deko3d_early_tail
+    bool mWindowCompression = false; // config/deko3d_window_compression "1": on
+    bool mEarlyTail = true; // config/deko3d_early_tail "0": off
     bool mLogAlwaysDirect = false; // config/deko3d_log_sync
     std::thread mPresentThread;
     std::mutex mPresentMutex;

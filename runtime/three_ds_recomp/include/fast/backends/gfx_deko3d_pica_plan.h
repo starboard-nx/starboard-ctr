@@ -667,6 +667,93 @@ constexpr uint32_t kDekoUniformMaxBytes = 0x10000U;
     return static_cast<uint32_t>(std::min<uint64_t>(aligned, kDekoUniformMaxBytes));
 }
 
+// ---- window swapchain and present latency defaults -------------------------
+
+// Default Switch swapchain depth (3 images instead of 4 cuts one full frame of
+// worst-case nwindow FIFO queue depth). Existing SD cards that still hold the
+// legacy kit default "4" in config/deko3d_swapchain_images automatically adopt
+// 3 unless config/deko3d_swapchain_4 explicitly opts back into 4 images for A/B
+// comparison. Explicit "2" or "3" in config/deko3d_swapchain_images is always
+// honoured.
+constexpr uint32_t kDefaultDeko3dSwapchainImages = 3U;
+constexpr uint32_t kMinDeko3dSwapchainImages = 2U;
+constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
+
+[[nodiscard]] constexpr std::string_view TrimAsciiWhitespace(std::string_view text) noexcept {
+    while (!text.empty() &&
+           (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1U);
+    }
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1U);
+    }
+    return text;
+}
+
+[[nodiscard]] constexpr uint32_t ResolveDeko3dSwapchainImages(bool countPresent, std::string_view countText,
+                                                              bool forceFourPresent, std::string_view forceFourText,
+                                                              bool* ignoredLegacyFourOut = nullptr) noexcept {
+    if (ignoredLegacyFourOut != nullptr) {
+        *ignoredLegacyFourOut = false;
+    }
+    if (forceFourPresent) {
+        const std::string_view trimmedForce = TrimAsciiWhitespace(forceFourText);
+        if (trimmedForce.empty() || trimmedForce.front() != '0') {
+            return kMaxDeko3dSwapchainImages;
+        }
+    }
+    if (countPresent) {
+        const std::string_view trimmed = TrimAsciiWhitespace(countText);
+        uint32_t count = 0U;
+        bool hasDigits = false;
+        for (const char c : trimmed) {
+            if (c < '0' || c > '9') {
+                break;
+            }
+            hasDigits = true;
+            count = count * 10U + static_cast<uint32_t>(c - '0');
+            if (count > 100U) {
+                break;
+            }
+        }
+        if (hasDigits) {
+            if (count >= kMinDeko3dSwapchainImages && count <= kDefaultDeko3dSwapchainImages) {
+                return count;
+            }
+            if (count == kMaxDeko3dSwapchainImages) {
+                if (ignoredLegacyFourOut != nullptr) {
+                    *ignoredLegacyFourOut = true;
+                }
+                return kDefaultDeko3dSwapchainImages;
+            }
+        }
+    }
+    return kDefaultDeko3dSwapchainImages;
+}
+
+// config/deko3d_window_compression: off by default so dkQueuePresentImage skips
+// its hidden full-screen GPU decompression pass after the frame's last
+// timestamp; "1" re-enables for A/B comparison.
+[[nodiscard]] constexpr bool ResolveDeko3dWindowCompression(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return false;
+    }
+    const std::string_view trimmed = TrimAsciiWhitespace(text);
+    return !trimmed.empty() && trimmed.front() == '1';
+}
+
+// config/deko3d_early_tail: on by default so scanout + overlay are submitted to
+// the GPU before the pacer's wait instead of after it; "0" disables for A/B
+// comparison.
+[[nodiscard]] constexpr bool ResolveDeko3dEarlyTail(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return true;
+    }
+    const std::string_view trimmed = TrimAsciiWhitespace(text);
+    return trimmed.empty() || trimmed.front() != '0';
+}
+
 // ---- early submit and the scene's GPU marks -------------------------------
 
 // config/deko3d_early_submit: the scene of a picture is handed to the GPU in

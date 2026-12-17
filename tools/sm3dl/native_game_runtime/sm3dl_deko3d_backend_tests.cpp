@@ -1562,8 +1562,46 @@ void TestCachesAbCycleVariant() {
           "PicaStageCache must resolve each identity once across kCaches toggles");
 }
 
+void TestDeko3dLatencyDefaults() {
+  using namespace Fast::Deko3d;
+  bool ignoredFour = false;
+  Require(ResolveDeko3dSwapchainImages(false, "", false, "", &ignoredFour) == 3U && !ignoredFour,
+          "default swapchain count must be 3");
+  Require(ResolveDeko3dSwapchainImages(true, "2\n", false, "", &ignoredFour) == 2U && !ignoredFour,
+          "explicit swapchain count 2 must be honoured");
+  Require(ResolveDeko3dSwapchainImages(true, " 3 \r\n", false, "", &ignoredFour) == 3U && !ignoredFour,
+          "explicit swapchain count 3 must be honoured");
+  Require(ResolveDeko3dSwapchainImages(true, "4\n", false, "", &ignoredFour) == 3U && ignoredFour,
+          "legacy swapchain count 4 must migrate to 3 unless force-four is set");
+  Require(ResolveDeko3dSwapchainImages(true, "4\n", true, "1\n", &ignoredFour) == 4U && !ignoredFour,
+          "config/deko3d_swapchain_4=1 must force 4 swapchain images");
+  Require(ResolveDeko3dSwapchainImages(false, "", true, "", &ignoredFour) == 4U && !ignoredFour,
+          "empty config/deko3d_swapchain_4 must force 4 swapchain images");
+  Require(ResolveDeko3dSwapchainImages(true, "4\n", true, "0\n", &ignoredFour) == 3U && ignoredFour,
+          "config/deko3d_swapchain_4=0 must not force 4 swapchain images");
+
+  Require(!ResolveDeko3dWindowCompression(false, ""),
+          "window compression must default off");
+  Require(!ResolveDeko3dWindowCompression(true, "0\n"),
+          "window compression 0 must stay off");
+  Require(!ResolveDeko3dWindowCompression(true, ""),
+          "empty window compression file must stay off");
+  Require(ResolveDeko3dWindowCompression(true, " 1\n"),
+          "window compression 1 must opt back in");
+
+  Require(ResolveDeko3dEarlyTail(false, ""),
+          "early tail must default on");
+  Require(ResolveDeko3dEarlyTail(true, ""),
+          "empty early tail file must stay on");
+  Require(ResolveDeko3dEarlyTail(true, "1\n"),
+          "early tail 1 must stay on");
+  Require(!ResolveDeko3dEarlyTail(true, " 0\n"),
+          "early tail 0 must disable");
+}
+
 int main() {
   TestEarlySubmit();
+  TestDeko3dLatencyDefaults();
   TestCompileOrder();
   TestRendererConfigSelection();
   TestShaderPack();
