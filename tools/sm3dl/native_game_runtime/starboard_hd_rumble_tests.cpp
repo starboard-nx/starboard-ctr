@@ -144,7 +144,7 @@ void TestStereoGains() {
 }
 
 void TestSlicePeakSamplingAndLowCadence() {
-    constexpr std::array<HdRumblePreset, 14> kPresets{
+    constexpr std::array<HdRumblePreset, 15> kPresets{
         HdRumblePreset::MicroTick,       HdRumblePreset::CoinSparkle,
         HdRumblePreset::LightTap,        HdRumblePreset::CrispSnap,
         HdRumblePreset::MediumImpact,    HdRumblePreset::HeavyThud,
@@ -152,6 +152,7 @@ void TestSlicePeakSamplingAndLowCadence() {
         HdRumblePreset::DamageHit,       HdRumblePreset::PowerUpSweep,
         HdRumblePreset::GoalFanfare,     HdRumblePreset::WallClink,
         HdRumblePreset::WarpShimmer,     HdRumblePreset::SettingsConfirm,
+        HdRumblePreset::SoftLand,
     };
 
     // 30 Hz cadence (dt = 33.3 ms): every preset must fire cleanly on frame 0
@@ -393,6 +394,44 @@ void TestRuntimeRoutingWithTitleHooks() {
 
 } // namespace
 
+void TestLandingLatchAndFootstepSuppression() {
+    HdRumbleMixer mixer;
+    mixer.SetStrength(RumbleStrength::Normal);
+    const DspHapticRule jumpRule{0x1001ULL, HdRumblePreset::MicroTick, 0.55F, 80U, kDspHapticFlagArmLanding};
+    const DspHapticRule landRule{0x1002ULL, HdRumblePreset::SoftLand, 0.85F, 70U, kDspHapticFlagConsumeLanding};
+    const DspHapticRule footRRule{0x1003ULL, HdRumblePreset::None, 0.0F, 0U, kDspHapticFlagDisarmLanding};
+    const DspHapticRule heavyRule{0x1004ULL, HdRumblePreset::HeavyThud, 1.00F, 90U, kDspHapticFlagDisarmLanding};
+
+    // Walking without jumping: left-footstep/land waveform stays silent.
+    Require(!mixer.TriggerDspRule(landRule, 0.9F, 0.9F), "unarmed landing/footstep stays silent");
+
+    // Jump arms landing -> land 0.25s later fires SoftLand -> next left step stays silent.
+    Require(mixer.TriggerDspRule(jumpRule, 0.55F, 0.55F), "jump fires MicroTick and arms landing");
+    for (int i = 0; i < 15; ++i) (void)mixer.Advance(0.01667F);
+    Require(mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "armed landing fires SoftLand");
+    const HdRumbleFrame landFrame = mixer.Advance(0.01667F);
+    Require(landFrame.Left.AmpLow > 0.15F && landFrame.Right.AmpLow > 0.15F, "SoftLand emits grounded low-band pulse");
+    for (int i = 0; i < 12; ++i) (void)mixer.Advance(0.01667F);
+    Require(!mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "second left footstep after landing stays silent");
+
+    // Right footstep disarms stale jump latch so walking never triggers SoftLand.
+    Require(mixer.TriggerDspRule(jumpRule, 0.55F, 0.55F), "second jump arms landing");
+    for (int i = 0; i < 12; ++i) (void)mixer.Advance(0.01667F);
+    Require(!mixer.TriggerDspRule(footRRule, 0.0F, 0.0F), "silent right footstep does not rumble");
+    Require(!mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "right footstep disarms landing latch");
+
+    // Ground pound fires HeavyThud and disarms landing latch so SoftLand does not double-fire.
+    Require(mixer.TriggerDspRule(jumpRule, 0.55F, 0.55F), "third jump arms landing");
+    for (int i = 0; i < 12; ++i) (void)mixer.Advance(0.01667F);
+    Require(mixer.TriggerDspRule(heavyRule, 1.0F, 1.0F), "ground pound fires HeavyThud");
+    Require(!mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "ground pound disarms soft-land follow-up");
+
+    // Expired jump (> 4.5s) does not fire stale landing.
+    Require(mixer.TriggerDspRule(jumpRule, 0.55F, 0.55F), "fourth jump arms landing");
+    for (int i = 0; i < 60; ++i) (void)mixer.Advance(0.09F); // 5.4s
+    Require(!mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "expired jump latch does not trigger");
+}
+
 int main() {
     TestWaveformHashing();
     TestParseAndLookup();
@@ -401,6 +440,7 @@ int main() {
     TestSlicePeakSamplingAndLowCadence();
     TestTactileFloorAndQuadraticPeakOutput();
     TestStrengthCooldownPauseAndPolyphony();
+    TestLandingLatchAndFootstepSuppression();
     TestRuntimeRoutingWithTitleHooks();
     if (gFailures != 0) {
         std::fprintf(stderr, "starboard_hd_rumble_tests: %d failure(s)\n", gFailures);

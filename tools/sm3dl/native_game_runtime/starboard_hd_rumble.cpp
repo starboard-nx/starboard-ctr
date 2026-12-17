@@ -47,6 +47,7 @@ struct PresetSample {
     case HdRumblePreset::WallClink:       return 0.052F;
     case HdRumblePreset::WarpShimmer:     return 0.160F;
     case HdRumblePreset::SettingsConfirm: return 0.038F;
+    case HdRumblePreset::SoftLand:        return 0.046F;
     }
     return 0.0F;
 }
@@ -176,6 +177,14 @@ struct PresetSample {
     case HdRumblePreset::SettingsConfirm: {
         const float env = std::sin(u * kPi);
         return {0.22F * env, 160.0F, 0.34F * env, 320.0F};
+    }
+
+    case HdRumblePreset::SoftLand: {
+        const float env = (u < 0.14F)
+                              ? (u / 0.14F)
+                              : std::pow(1.0F - (u - 0.14F) / 0.86F, 1.35F);
+        return {0.34F * env, Lerp(155.0F, 105.0F, u),
+                0.24F * env, Lerp(290.0F, 180.0F, u)};
     }
     }
     return {};
@@ -598,6 +607,7 @@ const char* HdRumblePresetName(HdRumblePreset preset) noexcept {
     case HdRumblePreset::WallClink:       return "wall_clink";
     case HdRumblePreset::WarpShimmer:     return "warp_shimmer";
     case HdRumblePreset::SettingsConfirm: return "settings_confirm";
+    case HdRumblePreset::SoftLand:        return "soft_land";
     }
     return "unknown";
 }
@@ -673,6 +683,7 @@ void HdRumbleMixer::SetStrength(RumbleStrength strength) noexcept {
 void HdRumbleMixer::SetPaused(bool paused) noexcept {
     mPaused = paused;
     if (mPaused) {
+        mLandingArmed = false;
         for (auto& v : mVoices) {
             if (v.Active && !v.AllowWhilePaused) {
                 v.Active = false;
@@ -745,6 +756,34 @@ allocate_voice:
     voice.RightGain = r;
     voice.StartOrder = mNextOrder++;
     return true;
+}
+
+bool HdRumbleMixer::TriggerDspRule(const DspHapticRule& rule,
+                                   float leftGain,
+                                   float rightGain) noexcept {
+    if ((rule.Flags & kDspHapticFlagDisarmLanding) != 0U) {
+        mLandingArmed = false;
+        if (rule.Preset == HdRumblePreset::None) {
+            mLastFootstepSec = mNowSeconds;
+            return false;
+        }
+    }
+    if ((rule.Flags & kDspHapticFlagConsumeLanding) != 0U) {
+        const double sinceArm = mNowSeconds - mLandingArmedSec;
+        const bool armedValid = mLandingArmed && sinceArm >= 0.08 && sinceArm <= 4.5;
+        if (!armedValid) {
+            if (mLandingArmed && sinceArm > 4.5) {
+                mLandingArmed = false;
+            }
+            return false;
+        }
+        mLandingArmed = false;
+    }
+    if ((rule.Flags & kDspHapticFlagArmLanding) != 0U) {
+        mLandingArmed = true;
+        mLandingArmedSec = mNowSeconds;
+    }
+    return Trigger(rule.Preset, leftGain, rightGain, rule.WaveformHash, rule.CooldownMs, false);
 }
 
 HdRumbleFrame HdRumbleMixer::Advance(float dtSeconds) noexcept {
@@ -851,6 +890,7 @@ HdRumbleFrame HdRumbleMixer::Advance(float dtSeconds) noexcept {
 }
 
 void HdRumbleMixer::StopAll() noexcept {
+    mLandingArmed = false;
     for (auto& v : mVoices) {
         v.Active = false;
     }
@@ -955,6 +995,15 @@ void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
         return;
     }
 
+    if (rule->Preset == HdRumblePreset::None) {
+        if ((rule->Flags & (kDspHapticFlagDisarmLanding | kDspHapticFlagArmLanding)) != 0U) {
+            auto& st = State();
+            std::lock_guard lock(st.Mutex);
+            (void)st.Mixer.TriggerDspRule(*rule, 0.0F, 0.0F);
+        }
+        return;
+    }
+
     float leftGain = 0.0F;
     float rightGain = 0.0F;
     if (!ComputeStereoHapticGains(info.GainLeft, info.GainRight, rule->GainScale,
@@ -966,8 +1015,7 @@ void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
     bool triggered = false;
     {
         std::lock_guard lock(st.Mutex);
-        triggered = st.Mixer.Trigger(rule->Preset, leftGain, rightGain,
-                                     info.WaveformHash, rule->CooldownMs, false);
+        triggered = st.Mixer.TriggerDspRule(*rule, leftGain, rightGain);
     }
     if (debugLevel >= 1 && triggered) {
         std::fprintf(stderr,

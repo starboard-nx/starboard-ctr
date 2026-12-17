@@ -10468,8 +10468,65 @@ bool CarrySkipDraw(uint64_t vertexKey) {
     return false;
 }
 
+// Returns true when `draw` is a skeletal/skinned character mesh (either via
+// explicit skeleton hooks or NW4C address-register bone palette indexing).
+// Such draws must not be re-inserted as previous-only geometry when they vanish
+// on a step (e.g. player invincibility damage blinking), otherwise 1-on/1-off
+// 30 Hz blinks distort into 3-on/1-off at 60 FPS.
+bool IsCarrySkeletalCharacterDraw(const Sm3dlPicaVulkanDrawPlan& draw) {
+    if (CarrySkinned(draw)) return true;
+    const auto& program = draw.VertexShader.TemporalProgram;
+    return program && program->UsesWorldProjectionRows && program->UsesAddressRegister &&
+           draw.State.VertexInput.AttributeCount > 3U;
+}
+
+bool CarryCameraMoved(const VisualAffine& forward) {
+    constexpr VisualAffine kIdentity{{{1.0, 0.0, 0.0, 0.0},
+                                      {0.0, 1.0, 0.0, 0.0},
+                                      {0.0, 0.0, 1.0, 0.0}}};
+    return !NearAffine(forward, kIdentity);
+}
+
+uint64_t CarryBlinkSignature(const Sm3dlPicaVulkanDrawPlan& draw) {
+    uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(draw.VertexShader.StateKey);
+    mix(draw.FragmentShader.StateKey);
+    mix(static_cast<uint64_t>(draw.VertexCount));
+    return h;
+}
+
+struct CarryBlinkHistory {
+    static constexpr size_t kWindow = 4U;
+    std::array<std::vector<uint64_t>, kWindow> RecentAppeared{};
+    size_t Slot = 0U;
+
+    void Clear() {
+        for (auto& bucket : RecentAppeared) bucket.clear();
+        Slot = 0U;
+    }
+
+    [[nodiscard]] bool RecentlyAppeared(uint64_t signature) const {
+        for (const auto& bucket : RecentAppeared) {
+            if (std::binary_search(bucket.begin(), bucket.end(), signature)) return true;
+        }
+        return false;
+    }
+
+    void RecordAppeared(std::vector<uint64_t> signatures) {
+        std::sort(signatures.begin(), signatures.end());
+        signatures.erase(std::unique(signatures.begin(), signatures.end()), signatures.end());
+        RecentAppeared[Slot] = std::move(signatures);
+        Slot = (Slot + 1U) % kWindow;
+    }
+};
+
 void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisualFrame& current,
-                               const VisualDrawMatching& matching, VisualUnmatchedCarry& carry) {
+                               const VisualDrawMatching& matching, VisualUnmatchedCarry& carry,
+                               const CarryBlinkHistory* blinkHistory = nullptr) {
     carry.Clear();
     carry.Stats.UnmatchedPrevious = matching.UnmatchedPrevious;
     carry.Stats.UnmatchedCurrent = matching.UnmatchedCurrent;
@@ -10749,7 +10806,13 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
         return false;
     };
-    for (size_t p = 0; p < previous.Draws.size(); ++p) {
+    // Re-inserting previous-only draws exists to cover static world geometry
+    // that left the frustum on a moving camera. When the camera did not move,
+    // any draw missing from `current` was intentionally hidden or despawned by
+    // gameplay (invincibility blinking, collected items, broken blocks), so
+    // leave `current`'s exact visibility untouched.
+    const bool allowPreviousInsert = carry.Camera && CarryCameraMoved(carry.Forward);
+    for (size_t p = 0; allowPreviousInsert && p < previous.Draws.size(); ++p) {
         if (carry.CurrentByPrevious[p] >= 0) {
             anchor = carry.CurrentByPrevious[p];
             continue;
@@ -10759,6 +10822,12 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             continue;
         }
         const auto& draw = previous.Draws[p];
+        if (IsCarrySkeletalCharacterDraw(draw)) {
+            continue;
+        }
+        if (blinkHistory != nullptr && blinkHistory->RecentlyAppeared(CarryBlinkSignature(draw))) {
+            continue;
+        }
         const bool knownWorld = CarryWorldLayer(draw);
         if ((!knownWorld && !CarryTitleUnknownLayer(draw)) || !sameTop ||
             draw.State.Framebuffer.ColorPhysicalAddress != topInput)
@@ -11046,6 +11115,10 @@ struct Sm3dlPicaPreparedVisualTransition::Impl {
     // How far the in-between picture goes beyond the newer step, as a share
     // of half a step (LeadExtrapolationFactor).
     float LeadFactor = 1.0F;
+    // Recent unmatched-current draw signatures (not touched by Reset; cleared
+    // on non-consecutive sequence jumps) so toggling/blinking actors are never
+    // re-inserted on their hidden 30 Hz steps during moving-camera interpolation.
+    CarryBlinkHistory BlinkHistory;
 };
 
 Sm3dlPicaPreparedVisualTransition::Sm3dlPicaPreparedVisualTransition()
@@ -11077,10 +11150,13 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
         preparedViews.ResolveRows(previous, current);
         const auto& previousView = preparedViews.PreviousRows;
         const auto& currentView = preparedViews.CurrentRows;
+        const bool consecutiveHistory =
+            mImpl->HistoryCurrentSequence == previous.Sequence && mImpl->HistoryCurrentSequence != 0U;
+        if (!consecutiveHistory) {
+            mImpl->BlinkHistory.Clear();
+        }
         const std::optional<VisualViewRows> beforeView =
-            mImpl->HistoryCurrentSequence == previous.Sequence && mImpl->HistoryCurrentSequence != 0U
-                ? mImpl->HistoryPreviousView
-                : std::nullopt;
+            consecutiveHistory ? mImpl->HistoryPreviousView : std::nullopt;
         mImpl->LeadFactor = LeadExtrapolationFactor(beforeView, previousView, currentView);
         mImpl->HistoryPreviousSequence = previous.Sequence;
         mImpl->HistoryPreviousView = previousView;
@@ -11442,7 +11518,14 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
         std::fflush(stencilDump);
     }
     if (mImpl->Options.CarryUnmatched) {
-        BuildVisualUnmatchedCarry(previous, current, mImpl->Matching, mImpl->Carry);
+        BuildVisualUnmatchedCarry(previous, current, mImpl->Matching, mImpl->Carry, &mImpl->BlinkHistory);
+        std::vector<uint64_t> appeared;
+        for (size_t c = 0; c < current.Draws.size(); ++c) {
+            if (!mImpl->Matching.PreviousByCurrent[c].has_value()) {
+                appeared.push_back(CarryBlinkSignature(current.Draws[c]));
+            }
+        }
+        mImpl->BlinkHistory.RecordAppeared(std::move(appeared));
     }
     mImpl->PreviousSequence = previous.Sequence;
     mImpl->CurrentSequence = current.Sequence;

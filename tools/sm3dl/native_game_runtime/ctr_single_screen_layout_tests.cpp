@@ -446,8 +446,8 @@ void TestCourseLayout() {
     const auto timer = MovedUpperRect(scene, kUpperTimer);
     Require(lives.Top >= 0.0F && lives.Bottom <= 32.0F && lives.Left >= 12.0F && lives.Right <= 86.0F,
             "lives are not on Row 1 top-left");
-    Require(coins.Top >= lives.Bottom - 2.0F && coins.Bottom <= 48.0F && Near(coins.Left, 16.0F, 2.5F),
-            "Coins are not on Row 2 below lives");
+    Require(coins.Top >= lives.Bottom - 2.0F && coins.Bottom <= 49.0F && Near(coins.Left, 17.45F, 2.0F),
+            "Coins are not on Row 2 aligned beneath lives");
     Require(timer.Top >= 0.0F && timer.Bottom <= 32.0F && Near(timer.Right, 384.0F, 2.5F),
             "Timer is not compact at top-right");
     Require(medals.Top >= timer.Bottom - 1.0F && medals.Bottom <= 50.0F && Near(medals.Right, 384.0F, 2.5F),
@@ -456,16 +456,20 @@ void TestCourseLayout() {
             "Star Medals and Coins should share a symmetrical Row 2 optical height");
     Require(medals.Width() < kStarMedals.Bounds.Width() && lives.Width() < kLives.Bounds.Width(),
             "the status elements were not made smaller");
-    // Widescreen (16:9) edge anchoring: Coins hugs true left safe margin (x=16), Timer hugs true right safe margin (400*f - 16).
+    // Widescreen (16:9) edge anchoring: Coins icon centre (x=17.5) aligns directly
+    // underneath Mario's head icon centre (+14.5 px from Lives left at x=16), and
+    // Timer hugs true right safe margin (400*f - 16).
     {
         const float f = 16.0F / 15.0F;
         const auto wideCoinsVp = CtrUpperScreenViewportFor(coinsPlacement, f);
-        const float coinNdcY = 1.0F - kUpperCoins.Left / 200.0F;
-        const float coinTargetY = f * static_cast<float>(wideCoinsVp.CornerY) +
-                                  coinsPlacement.Scale * 200.0F * coinNdcY + f * coinsPlacement.Scale * 200.0F;
-        const float coinPresentedX = 400.0F * f - coinTargetY;
-        Require(Near(coinPresentedX, 16.0F, 1.5F),
-                "Coins does not stay anchored to the left edge in 16:9 widescreen");
+        const float coinIconNdcY = 1.0F - 17.5F / 200.0F;
+        const float coinIconTargetY = f * static_cast<float>(wideCoinsVp.CornerY) +
+                                      coinsPlacement.Scale * 200.0F * coinIconNdcY +
+                                      f * coinsPlacement.Scale * 200.0F;
+        const float coinIconPresentedX = 400.0F * f - coinIconTargetY;
+        const float expectedLivesIconX = 16.0F + 14.5F * 0.58F;
+        Require(Near(coinIconPresentedX, expectedLivesIconX, 0.75F),
+                "Coins icon centre does not align beneath Mario head icon in 16:9 widescreen");
         const auto wideTimerVp = CtrUpperScreenViewportFor(timerPlacement, f);
         const float timerNdcY = 1.0F - kUpperTimer.Right / 200.0F;
         const float timerTargetY = f * static_cast<float>(wideTimerVp.CornerY) +
@@ -1643,7 +1647,7 @@ void TestHudScale() {
     for (const float rawScale : {0.50F, 0.85F, 1.00F, 1.15F, 1.25F, 2.00F}) {
         const float s = ClampCtrHudScale(rawScale);
         const float row1Y = 9.0F + 9.0F * s;
-        const float row2Y = 9.0F + 27.5F * s;
+        const float row2Y = 9.0F + 28.5F * s;
 
         // Course: zero Row 1 / Row 2 overlap and flush margins.
         const auto livesPlace = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Course, kLives, false, rawScale);
@@ -1659,7 +1663,7 @@ void TestHudScale() {
         Require(Near(livesPlace.Scale, 0.58F * s, 1e-4F) && Near(livesPlace.TargetX, 16.0F) &&
                     Near(livesPlace.TargetY, row1Y),
                 "Course Lives did not scale cleanly on Row 1 left");
-        Require(Near(coinsPlace.Scale, 0.54F * s, 1e-4F) && Near(coinsPlace.TargetX, 16.0F) &&
+        Require(Near(coinsPlace.Scale, 0.58F * s, 1e-4F) && Near(coinsPlace.TargetX, 16.0F) &&
                     Near(coinsPlace.TargetY, row2Y) && Near(shinePlace.Scale, coinsPlace.Scale, 1e-4F) &&
                     Near(shinePlace.TargetY, coinsPlace.TargetY),
                 "Course Coins or coin starburst did not scale cleanly on Row 2 left");
@@ -1674,8 +1678,9 @@ void TestHudScale() {
         const auto coins = movedUpperRectAt(CtrSingleScreenScene::Course, kUpperCoins, rawScale, 32U, 256U);
         const auto timer = movedUpperRectAt(CtrSingleScreenScene::Course, kUpperTimer, rawScale, 32U, 256U);
         const auto medals = upperRectAt(CtrSingleScreenScene::Course, kStarMedals, rawScale);
-        Require(coins.Top > lives.Bottom && Near(coins.Left, 16.0F, 0.75F),
-                "Course Lives and Coins overlap or lost flush-left alignment under HUD scale");
+        const float expectedCoinsLeft = 16.0F + (kUpperCoins.Left - 3.0F) * (0.58F * s);
+        Require(coins.Top > lives.Bottom && Near(coins.Left, expectedCoinsLeft, 0.75F),
+                "Course Lives and Coins overlap or lost icon-centre alignment under HUD scale");
         Require(medals.Top > timer.Bottom && Near(timer.Right, 384.0F, 0.75F) && Near(medals.Right, 384.0F, 0.75F),
                 "Course Timer and Star Medals overlap or lost flush-right alignment under HUD scale");
 
@@ -1716,7 +1721,7 @@ void TestHudScale() {
             rawScale);
         const auto clearTopTimer = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, kUpperTimer, 32U, 256U,
                                                               false, false, true, rawScale);
-        Require(clearTopCoins.Moves && Near(clearTopCoins.Scale, 0.54F * s, 1e-4F) &&
+        Require(clearTopCoins.Moves && Near(clearTopCoins.Scale, 0.58F * s, 1e-4F) &&
                     Near(clearTopCoins.TargetY, row2Y) && clearMidCoins.Moves &&
                     clearMidCoins.Scale > clearTopCoins.Scale && clearMidCoins.Scale < 1.0F,
                 "Course Clear Coins smoothstep did not start from scaled HUD");

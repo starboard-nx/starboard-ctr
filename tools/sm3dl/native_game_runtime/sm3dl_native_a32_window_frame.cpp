@@ -842,22 +842,35 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
     return;
   }
   const bool wasPatched = widescreenFrustum.GetStats().Patched;
+  const bool wasFrustumHook = widescreenFrustum.GetStats().FrustumHookPatched;
+  const bool enabled =
+      WidescreenFrustumConfigured() && singleScreenComposerStorage.has_value();
   const float baseWideFactor =
-      (WidescreenFrustumConfigured() && singleScreenComposerStorage.has_value())
-          ? singleScreenComposerStorage->WidescreenFactor()
-          : 1.0F;
+      enabled ? singleScreenComposerStorage->WidescreenFactor() : 1.0F;
   const float cameraZoom =
       Sm3dlNativeGame::SettingsMenuRuntime::CameraZoomFactor();
-  // Zooming out widens the visible horizontal FOV; scale the culling frustum
-  // to match so actors and shadows never pop out near the expanded edges.
-  const float wideFactor =
-      cameraZoom < 1.0F ? baseWideFactor / cameraZoom : baseWideFactor;
-  widescreenFrustum.Update(memory, wideFactor);
+  const float absPitch =
+      enabled ? std::fabs(singleScreenComposerStorage->CourseCameraPitch()) : 0.0F;
+  // Zooming out widens both horizontal and vertical FOV and pushes the visible
+  // top-of-screen ground plane beyond the stock 2000.0 far-clip plane. Scale
+  // all three axes together so coins, actors, and shadows never pop in on screen.
+  const float zoomOut = (enabled && cameraZoom < 1.0F) ? (1.0F / cameraZoom) : 1.0F;
+  const float horizFactor = enabled ? (baseWideFactor * zoomOut) : 1.0F;
+  const float vertFactor = enabled ? (zoomOut * (1.0F + absPitch)) : 1.0F;
+  const float farFactor =
+      (enabled && (zoomOut > 1.0F || absPitch > 0.001F))
+          ? std::clamp(vertFactor * vertFactor * 1.12F, 1.0F, 2.5F)
+          : 1.0F;
+  widescreenFrustum.Update(memory, horizFactor, vertFactor, farFactor);
   const auto &stats = widescreenFrustum.GetStats();
-  if (stats.Patched && !wasPatched) {
+  if ((stats.Patched && !wasPatched) ||
+      (stats.FrustumHookPatched && !wasFrustumHook)) {
     std::fprintf(stderr,
-                 "SM3DL_WIDESCREEN_FRUSTUM active=1 factor=%.4f execute=0x%08X vtable=0x%08X\n",
-                 static_cast<double>(stats.WideFactor), stats.ExecutePc, stats.VtableSlot);
+                 "SM3DL_WIDESCREEN_FRUSTUM active=1 horiz=%.4f vert=%.4f far=%.4f frustum_hook=%d execute=0x%08X vtable=0x%08X\n",
+                 static_cast<double>(stats.WideFactor),
+                 static_cast<double>(stats.VertFactor),
+                 static_cast<double>(stats.FarFactor),
+                 stats.FrustumHookPatched ? 1 : 0, stats.ExecutePc, stats.VtableSlot);
   }
 }
 

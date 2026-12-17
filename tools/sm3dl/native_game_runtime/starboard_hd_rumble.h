@@ -43,13 +43,22 @@ enum class HdRumblePreset : uint8_t {
     WallClink,
     WarpShimmer,
     SettingsConfirm,
+    SoftLand,
 };
+
+// Optional behaviour flags on DspHapticRule for distinguishing grounded
+// landings that share a waveform with footsteps from ordinary walking steps.
+inline constexpr uint8_t kDspHapticFlagNone = 0U;
+inline constexpr uint8_t kDspHapticFlagArmLanding = 1U << 0U;
+inline constexpr uint8_t kDspHapticFlagConsumeLanding = 1U << 1U;
+inline constexpr uint8_t kDspHapticFlagDisarmLanding = 1U << 2U;
 
 struct DspHapticRule {
     uint64_t WaveformHash = 0U;
     HdRumblePreset Preset = HdRumblePreset::None;
     float GainScale = 1.0F;
     uint16_t CooldownMs = 45U;
+    uint8_t Flags = kDspHapticFlagNone;
 };
 
 struct HdRumbleMotorValues {
@@ -163,6 +172,13 @@ class HdRumbleMixer {
                  uint16_t cooldownMs = 0U,
                  bool allowWhilePaused = false) noexcept;
 
+    // Applies optional landing-latch / footstep-suppression flags for a matched
+    // DSP rule and triggers its preset when permitted. Returns true if a rumble
+    // voice was started.
+    bool TriggerDspRule(const DspHapticRule& rule,
+                        float leftGain,
+                        float rightGain) noexcept;
+
     // Evaluates all active voices, advances internal time by dtSeconds, and
     // returns clamped Left/Right Switch LRA motor commands.
     [[nodiscard]] HdRumbleFrame Advance(float dtSeconds) noexcept;
@@ -197,6 +213,9 @@ class HdRumbleMixer {
     std::array<Voice, kMaxVoices> mVoices{};
     std::array<CooldownEntry, kCooldownSlots> mCooldowns{};
     size_t mNextCooldownSlot = 0U;
+    bool mLandingArmed = false;
+    double mLandingArmedSec = -1000.0;
+    double mLastFootstepSec = -1000.0;
 };
 
 namespace HdRumble {

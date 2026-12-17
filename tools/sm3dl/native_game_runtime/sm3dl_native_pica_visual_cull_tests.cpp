@@ -289,6 +289,66 @@ void TestStillCameraIsUnchanged() {
           "still camera: no unpaired draw");
 }
 
+// Damage invincibility blinking (1-on / 1-off at 30 Hz): must not re-insert
+// the hidden actor on V -> H in-between refreshes (which would distort 50/50
+// blinking into 75/25), both on a stationary camera and while turning.
+void TestBlinkingActorPreservesCadence() {
+    // 1. Stationary camera: draw 0 disappears on odd steps -> never re-inserted.
+    {
+        Scene scene;
+        auto visible = scene.Frame(1, 10.0);
+        auto hidden = scene.Frame(2, 10.0);
+        Check(hidden.Draws.size() >= 2U, "blink test needs multiple draws");
+        const uint64_t hiddenProgram = hidden.Draws[0].VertexShader.StateKey;
+        hidden.Draws.erase(hidden.Draws.begin());
+        Sm3dlPicaPreparedVisualTransition transition;
+        transition.SetOptions({.ExactStep = true, .CarryUnmatched = true});
+        transition.Prepare(visible, hidden);
+        Sm3dlPicaVisualFrameViewSample mid;
+        transition.Sample(visible, hidden, 0.5F, mid);
+        bool foundHidden = false;
+        for (const auto& d : mid.Draws) {
+            if (d.BasePlan->VertexShader.StateKey == hiddenProgram) foundHidden = true;
+        }
+        Check(!foundHidden && transition.UnmatchedStats().InsertedPrevious == 0U,
+              "still camera blink V->H must not re-insert hidden actor on mid refresh");
+    }
+    // 2. Moving camera: an actor that toggles visible/hidden repeatedly is
+    //    suppressed by short-history blink detection once it re-appears.
+    {
+        Scene scene;
+        Sm3dlPicaPreparedVisualTransition transition;
+        transition.SetOptions({.ExactStep = true, .CarryUnmatched = true});
+        auto makeStep = [&](uint64_t seq, double yaw, bool includeActor) {
+            auto frame = scene.Frame(seq, yaw);
+            if (!includeActor && !frame.Draws.empty()) {
+                frame.Draws.erase(frame.Draws.begin());
+            }
+            return frame;
+        };
+        auto prev = makeStep(1, 0.0, true);
+        uint64_t actorKey = prev.Draws[0].VertexShader.StateKey;
+        // Sequence: V(1) -> H(2) -> V(3) -> H(4). On V(3) the actor appears as
+        // UnmatchedCurrent, so on H(4) (V -> H while turning) blink history
+        // suppresses re-inserting it.
+        const bool vis[] = {false, true, false};
+        for (int i = 0; i < 3; ++i) {
+            auto cur = makeStep(static_cast<uint64_t>(i + 2), 2.0 * (i + 1), vis[i]);
+            transition.Prepare(prev, cur);
+            if (i == 2) {
+                Sm3dlPicaVisualFrameViewSample mid;
+                transition.Sample(prev, cur, 0.5F, mid);
+                bool found = false;
+                for (const auto& d : mid.Draws) {
+                    if (d.BasePlan->VertexShader.StateKey == actorKey) found = true;
+                }
+                Check(!found, "moving camera blink V->H must not re-insert toggling actor");
+            }
+            prev = std::move(cur);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -323,6 +383,7 @@ int main() {
               std::string(mode) + ": one program: only leaving pieces are missing in the in-between frame (B48)");
     }
     TestStillCameraIsUnchanged();
+    TestBlinkingActorPreservesCadence();
     std::printf("%s\n", gFailures == 0 ? "all ok" : "FAILED");
     return gFailures == 0 ? 0 : 1;
 }

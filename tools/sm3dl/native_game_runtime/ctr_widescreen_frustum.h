@@ -42,33 +42,54 @@ class CtrWidescreenFrustum {
     // Synthetic hook PCs far outside valid 3DS code/RAM ranges.
     static constexpr uint32_t kPreHookPc = 0xFFFF0100U;
     static constexpr uint32_t kPostHookPc = 0xFFFF0104U;
+    // Direct FrustumPyramid patch hook on sead::FrustumProjection::vtable[3]
+    // (invoked inside al::ClippingJudge::update right after FrustumPyramid::update
+    // writes tanHalfFovX/Y and mFar, and right before stereo frustum derivation
+    // and ClippingActorHolder/ClippingGroupHolder culling). Used whenever vertical
+    // FOV or far-clip expansion is active (Far / Very far camera distance or
+    // vertical tilt); stays completely unpatched at Normal/Close (pitch == 0).
+    static constexpr uint32_t kAfterFrustumUpdatePc = 0xFFFF0108U;
     static constexpr uint32_t kFrameMagic = 0x53424652U; // "SBFR"
     static constexpr uint32_t kFrameBytes = 16U;
 
-    // Extra horizontal half-width margin applied on top of `wideFactor` inside
-    // ClippingDirector::execute(). Elevated actors (such as swinging spiky
-    // balls) cast cylindrical drop shadows onto the floor that project ~3.5%
-    // further inward horizontally than the actor's own clipping sphere under
-    // downward-pitched cameras; without this margin LiveActor::startClipped()
-    // calls hideShadow() while the shadow is still touching the screen edge.
-    // 1.12x gives +6% screen-width headroom on each side beyond the 16:9 edge.
+    // Extra horizontal / vertical half-extent margin applied on top of view
+    // widening inside ClippingDirector::execute(). Elevated actors cast drop
+    // shadows onto the floor that project slightly further inward than the
+    // actor's clipping sphere under downward-pitched cameras; 1.12x gives +6%
+    // headroom on each side so shadows never pop out at the screen edge.
     static constexpr float kShadowOverscanFactor = 1.12F;
 
-    // Offsets inside the TopDisplay object (*TopDisplayGlobalPtr):
+    // Offsets inside the TopDisplay / GraphicsSystem singleton (*TopDisplayGlobalPtr):
     //   +0x1C = viewport rect base
     //   +0x20 = left (0.0f), +0x24 = bottom (0.0f),
     //   +0x28 = right (400.0f), +0x2C = top (240.0f)
+    //   +0x54 -> SceneHolder -> +0x20 -> CameraHolder -> +0x10 -> stereoCam
+    //     (sead::FrustumProjection: +0x00 = vtable, +0x05 = mDeviceDirty)
     static constexpr uint32_t kTopDisplayLeftOffset = 0x20U;
     static constexpr uint32_t kTopDisplayBottomOffset = 0x24U;
     static constexpr uint32_t kTopDisplayRightOffset = 0x28U;
     static constexpr uint32_t kTopDisplayTopOffset = 0x2CU;
+    static constexpr uint32_t kAppSceneHolderOffset = 0x54U;
+    static constexpr uint32_t kSceneCameraHolderOffset = 0x20U;
+    static constexpr uint32_t kCameraHolderStereoCamOffset = 0x10U;
+    static constexpr uint32_t kFrustumTanHalfFovXOffset = 0x30U;
+    static constexpr uint32_t kFrustumSecHalfFovXOffset = 0x34U;
+    static constexpr uint32_t kFrustumTanHalfFovYOffset = 0x38U;
+    static constexpr uint32_t kFrustumSecHalfFovYOffset = 0x3CU;
+    static constexpr uint32_t kFrustumNearOffset = 0x54U;
+    static constexpr uint32_t kFrustumFarOffset = 0x58U;
 
     struct BuildInfo {
         uint32_t ExecutePc = 0;
         uint32_t VtableSlot = 0;
         uint32_t VtableSlot1 = 0;
         uint32_t TopDisplayGlobalPtr = 0;
-        std::array<std::array<uint32_t, 2>, 9> Signature{};
+        uint32_t FrustumProjVtable = 0;
+        uint32_t FrustumProjVtableSlot3 = 0;
+        uint32_t DoUpdateDeviceMatrixPc = 0;
+        uint32_t GetDeviceProjRetPc = 0;
+        uint32_t JudgeUpdateAfterProjPc = 0;
+        std::array<std::array<uint32_t, 2>, 12> Signature{};
     };
 
     static constexpr std::array<BuildInfo, 2> kKnownBuilds{{
@@ -78,6 +99,11 @@ class CtrWidescreenFrustum {
             0x003D6600U,
             0x00330450U,
             0x003E23C4U,
+            0x003D9F44U,
+            0x003D9F50U,
+            0x0036DB8CU,
+            0x0024DDF4U,
+            0x001C59ACU,
             {{
                 {0x001DC2F8U, 0xE92D4010U}, // ClippingDirector::execute: push {r4, lr}
                 {0x001DC300U, 0xE5900004U}, // ldr r0, [r0, #4] (mClippingJudge)
@@ -88,14 +114,22 @@ class CtrWidescreenFrustum {
                 {0x0027677CU, 0xE280001CU}, // add r0, r0, #28
                 {0x00276798U, 0xEE800A81U}, // vdiv.f32 s0, s1, s2
                 {0x0028E694U, 0x003E23C4U}, // getTopDisplay global pointer
+                {0x0024DDF0U, 0xE12FFF3CU}, // getDeviceProjMatrix: blx r12 (vtable[3])
+                {0x0024DDF4U, 0xE5C45005U}, // strb r5, [r4, #5] (clear mDeviceDirty)
+                {0x001C59ACU, 0xE5943000U}, // ClippingJudge::update: ldr r3, [r4, #0] (mFrustum)
             }},
         },
-        // North America v0.3.0 (CTR-P-AREE): code 8 bytes lower, same vtable & global.
+        // North America v0.3.0 (CTR-P-AREE): code 8 bytes lower, same vtables & global.
         {
             0x001DC2F0U,
             0x003D6600U,
             0x00330448U,
             0x003E23C4U,
+            0x003D9F44U,
+            0x003D9F50U,
+            0x0036DB84U,
+            0x0024DDECU,
+            0x001C59A4U,
             {{
                 {0x001DC2F0U, 0xE92D4010U},
                 {0x001DC2F8U, 0xE5900004U},
@@ -106,6 +140,9 @@ class CtrWidescreenFrustum {
                 {0x00276774U, 0xE280001CU},
                 {0x00276790U, 0xEE800A81U},
                 {0x0028E68CU, 0x003E23C4U},
+                {0x0024DDE8U, 0xE12FFF3CU},
+                {0x0024DDECU, 0xE5C45005U},
+                {0x001C59A4U, 0xE5943000U},
             }},
         },
     }};
@@ -114,12 +151,16 @@ class CtrWidescreenFrustum {
         bool SignatureChecked = false;
         bool SignatureMatches = false;
         bool Patched = false;
+        bool FrustumHookPatched = false;
         uint32_t ExecutePc = 0;
         uint32_t VtableSlot = 0;
         float WideFactor = 1.0F;
+        float VertFactor = 1.0F;
+        float FarFactor = 1.0F;
         uint64_t PatchWrites = 0;
         uint64_t HookCalls = 0;
         uint64_t HookReturns = 0;
+        uint64_t FrustumPatchCalls = 0;
         uint64_t PassthroughCalls = 0;
     };
 
@@ -145,6 +186,11 @@ class CtrWidescreenFrustum {
                 (slot0 != build.ExecutePc && slot0 != kPreHookPc)) {
                 continue;
             }
+            uint32_t projSlot3 = 0U;
+            if (!memory.Read32(build.FrustumProjVtableSlot3, &projSlot3) ||
+                (projSlot3 != build.DoUpdateDeviceMatrixPc && projSlot3 != kAfterFrustumUpdatePc)) {
+                continue;
+            }
             return &build;
         }
         return nullptr;
@@ -154,15 +200,24 @@ class CtrWidescreenFrustum {
         mStats.SignatureChecked = false;
         mStats.SignatureMatches = false;
         mStats.Patched = false;
+        mStats.FrustumHookPatched = false;
         mBuild = nullptr;
     }
 
-    // Enables or disables the vtable hook according to `wideFactor` (> 1.0 enables).
-    // Safe to call at startup and once per game refresh (cheap no-op once synced).
+    // Enables or disables the vtable hooks according to horizontal, vertical, and
+    // far-clip expansion factors (> 1.0 enables). When `vertFactor == 1.0` and
+    // `farFactor == 1.0`, only the lightweight `TopDisplay.right` path is active.
     template <typename Memory>
-    void Update(Memory& memory, float wideFactor) {
-        const bool wantActive = std::isfinite(wideFactor) && wideFactor > 1.0F && wideFactor <= 2.5F;
-        mStats.WideFactor = wantActive ? (wideFactor * kShadowOverscanFactor) : 1.0F;
+    void Update(Memory& memory, float wideFactor, float vertFactor = 1.0F, float farFactor = 1.0F) {
+        const bool wantHoriz = std::isfinite(wideFactor) && wideFactor > 1.0F && wideFactor <= 2.5F;
+        const bool wantVert = std::isfinite(vertFactor) && vertFactor > 1.0F && vertFactor <= 2.5F;
+        const bool wantFar = std::isfinite(farFactor) && farFactor > 1.0F && farFactor <= 3.0F;
+        const bool wantActive = wantHoriz || wantVert || wantFar;
+        const bool wantFrustumHook = wantVert || wantFar;
+
+        mStats.WideFactor = wantHoriz ? (wideFactor * kShadowOverscanFactor) : 1.0F;
+        mStats.VertFactor = wantVert ? (vertFactor * kShadowOverscanFactor) : 1.0F;
+        mStats.FarFactor = wantFar ? farFactor : 1.0F;
 
         if (!mStats.SignatureChecked) {
             mStats.SignatureChecked = true;
@@ -175,16 +230,15 @@ class CtrWidescreenFrustum {
         }
         if (mBuild == nullptr) {
             mStats.Patched = false;
+            mStats.FrustumHookPatched = false;
             return;
         }
 
         uint32_t currentSlot = 0U;
-        if (!memory.Read32(mBuild->VtableSlot, &currentSlot)) {
+        if (!memory.Read32(mBuild->VtableSlot, &currentSlot) ||
+            (currentSlot != mBuild->ExecutePc && currentSlot != kPreHookPc)) {
             mStats.Patched = false;
-            return;
-        }
-        if (currentSlot != mBuild->ExecutePc && currentSlot != kPreHookPc) {
-            mStats.Patched = false;
+            mStats.FrustumHookPatched = false;
             return;
         }
 
@@ -198,27 +252,103 @@ class CtrWidescreenFrustum {
             ++mStats.PatchWrites;
         }
         mStats.Patched = wantActive;
+
+        uint32_t currentProjSlot = 0U;
+        if (memory.Read32(mBuild->FrustumProjVtableSlot3, &currentProjSlot) &&
+            (currentProjSlot == mBuild->DoUpdateDeviceMatrixPc ||
+             currentProjSlot == kAfterFrustumUpdatePc)) {
+            const uint32_t wantedProjSlot =
+                wantFrustumHook ? kAfterFrustumUpdatePc : mBuild->DoUpdateDeviceMatrixPc;
+            if (currentProjSlot != wantedProjSlot) {
+                std::array<uint8_t, 4> bytes{};
+                std::memcpy(bytes.data(), &wantedProjSlot, sizeof(wantedProjSlot));
+                if (memory.WriteHostBytes(mBuild->FrustumProjVtableSlot3, bytes)) {
+                    ++mStats.PatchWrites;
+                    currentProjSlot = wantedProjSlot;
+                }
+            }
+            mStats.FrustumHookPatched = (currentProjSlot == kAfterFrustumUpdatePc);
+        } else {
+            mStats.FrustumHookPatched = false;
+        }
     }
 
     [[nodiscard]] bool HandlesPc(uint32_t pc) const noexcept {
-        return pc == kPreHookPc || pc == kPostHookPc;
+        return pc == kPreHookPc || pc == kPostHookPc || pc == kAfterFrustumUpdatePc;
     }
 
-    // Runs either kPreHookPc or kPostHookPc on the guest thread.
+    // Runs kPreHookPc, kPostHookPc, or kAfterFrustumUpdatePc on the guest thread.
     // Returns true and populates `nextPc` when handled.
     template <typename GuestState, typename Memory>
     bool ExecuteHook(uint32_t pc, GuestState& state, Memory& memory,
                      uint32_t* nextPc) {
-        if (pc != kPreHookPc && pc != kPostHookPc) {
+        if (!HandlesPc(pc) || mBuild == nullptr) {
             return false;
         }
-        if (mBuild == nullptr) {
-            return false;
+
+        const auto isHeapPtr = [](uint32_t ptr) noexcept {
+            return ptr >= 0x08000000U && ptr < 0x1C000000U && (ptr & 3U) == 0U;
+        };
+
+        if (pc == kAfterFrustumUpdatePc) {
+            // Invoked via sead::FrustumProjection::vtable[3]. Only patch mFrustum
+            // when called specifically from ClippingJudge::update -> getDeviceProjMatrix
+            // (which pushes {r4=mClippingJudge, r5, r6, lr=JudgeUpdateAfterProjPc}).
+            const uint32_t sp = state.r[13];
+            uint32_t mClippingJudge = 0U;
+            uint32_t callerLr = 0U;
+            if (mStats.FrustumHookPatched &&
+                state.r[14] == mBuild->GetDeviceProjRetPc &&
+                sp >= 0x00100000U && (sp & 3U) == 0U &&
+                memory.Read32(sp + 0U, &mClippingJudge) &&
+                memory.Read32(sp + 12U, &callerLr) &&
+                callerLr == mBuild->JudgeUpdateAfterProjPc &&
+                isHeapPtr(mClippingJudge)) {
+                uint32_t mFrustum = 0U;
+                if (memory.Read32(mClippingJudge + 0U, &mFrustum) && isHeapPtr(mFrustum)) {
+                    uint32_t tanXBits = 0U, tanYBits = 0U, nearBits = 0U, farBits = 0U;
+                    if (memory.Read32(mFrustum + kFrustumTanHalfFovXOffset, &tanXBits) &&
+                        memory.Read32(mFrustum + kFrustumTanHalfFovYOffset, &tanYBits) &&
+                        memory.Read32(mFrustum + kFrustumNearOffset, &nearBits) &&
+                        memory.Read32(mFrustum + kFrustumFarOffset, &farBits)) {
+                        const float tanX = std::bit_cast<float>(tanXBits);
+                        const float tanY = std::bit_cast<float>(tanYBits);
+                        const float nearVal = std::bit_cast<float>(nearBits);
+                        const float farVal = std::bit_cast<float>(farBits);
+                        if (std::isfinite(tanX) && std::isfinite(tanY) &&
+                            std::isfinite(nearVal) && std::isfinite(farVal) &&
+                            tanX > 0.05F && tanX < 10.0F &&
+                            tanY > 0.05F && tanY < 10.0F &&
+                            nearVal >= 1.0F && farVal >= 500.0F && farVal <= 10000.0F) {
+                            const float newTanX = tanX * mStats.WideFactor;
+                            const float newSecX = std::sqrt(1.0F + newTanX * newTanX);
+                            const float newTanY = tanY * mStats.VertFactor;
+                            const float newSecY = std::sqrt(1.0F + newTanY * newTanY);
+                            const float newFar = farVal * mStats.FarFactor;
+                            (void)memory.Write32(mFrustum + kFrustumTanHalfFovXOffset,
+                                                 std::bit_cast<uint32_t>(newTanX));
+                            (void)memory.Write32(mFrustum + kFrustumSecHalfFovXOffset,
+                                                 std::bit_cast<uint32_t>(newSecX));
+                            (void)memory.Write32(mFrustum + kFrustumTanHalfFovYOffset,
+                                                 std::bit_cast<uint32_t>(newTanY));
+                            (void)memory.Write32(mFrustum + kFrustumSecHalfFovYOffset,
+                                                 std::bit_cast<uint32_t>(newSecY));
+                            (void)memory.Write32(mFrustum + kFrustumFarOffset,
+                                                 std::bit_cast<uint32_t>(newFar));
+                            ++mStats.FrustumPatchCalls;
+                        }
+                    }
+                }
+            }
+            // Tail-branch to the real sead::Projection::doUpdateDeviceMatrix.
+            state.r[15] = mBuild->DoUpdateDeviceMatrixPc;
+            if (nextPc != nullptr) *nextPc = mBuild->DoUpdateDeviceMatrixPc;
+            return true;
         }
 
         if (pc == kPreHookPc) {
             const float wideFactor = mStats.WideFactor;
-            if (!mStats.Patched || !(wideFactor > 1.0F)) {
+            if (!mStats.Patched || (!(wideFactor > 1.0F) && !mStats.FrustumHookPatched)) {
                 ++mStats.PassthroughCalls;
                 state.r[15] = mBuild->ExecutePc;
                 if (nextPc != nullptr) *nextPc = mBuild->ExecutePc;
@@ -227,12 +357,41 @@ class CtrWidescreenFrustum {
 
             uint32_t topDisplay = 0U;
             if (!memory.Read32(mBuild->TopDisplayGlobalPtr, &topDisplay) ||
-                topDisplay < 0x08000000U || topDisplay >= 0x18000000U ||
-                (topDisplay & 3U) != 0U) {
+                !isHeapPtr(topDisplay)) {
                 ++mStats.PassthroughCalls;
                 state.r[15] = mBuild->ExecutePc;
                 if (nextPc != nullptr) *nextPc = mBuild->ExecutePc;
                 return true;
+            }
+
+            // When vertical/far-clip frustum patching is enabled, mark stereoCam's
+            // mDeviceDirty (+0x05) so ClippingJudge::update's getDeviceProjMatrix
+            // call unconditionally invokes kAfterFrustumUpdatePc and patches all
+            // 3 axes directly (leaving TopDisplay.right untouched to avoid double-
+            // scaling tanHalfFovX).
+            if (mStats.FrustumHookPatched) {
+                uint32_t sceneHolder = 0U, camHolder = 0U, stereoCam = 0U, vtable = 0U, flagsWord = 0U;
+                if (memory.Read32(topDisplay + kAppSceneHolderOffset, &sceneHolder) &&
+                    isHeapPtr(sceneHolder) &&
+                    memory.Read32(sceneHolder + kSceneCameraHolderOffset, &camHolder) &&
+                    isHeapPtr(camHolder) &&
+                    memory.Read32(camHolder + kCameraHolderStereoCamOffset, &stereoCam) &&
+                    isHeapPtr(stereoCam) &&
+                    memory.Read32(stereoCam + 0U, &vtable) &&
+                    vtable == mBuild->FrustumProjVtable &&
+                    memory.Read32(stereoCam + 4U, &flagsWord) &&
+                    memory.Write32(stereoCam + 4U, flagsWord | 0x00000100U)) {
+                    ++mStats.HookCalls;
+                    state.r[15] = mBuild->ExecutePc;
+                    if (nextPc != nullptr) *nextPc = mBuild->ExecutePc;
+                    return true;
+                }
+                if (!(wideFactor > 1.0F)) {
+                    ++mStats.PassthroughCalls;
+                    state.r[15] = mBuild->ExecutePc;
+                    if (nextPc != nullptr) *nextPc = mBuild->ExecutePc;
+                    return true;
+                }
             }
 
             uint32_t leftBits = 0U, bottomBits = 0U, rightBits = 0U, topBits = 0U;

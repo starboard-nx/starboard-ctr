@@ -1175,6 +1175,7 @@ void CtrSingleScreenComposer::ResetPrediction() {
     mMapMedalTotalMaxRightThisFrame = 0.0F;
     mCachedPauseScrimPacket.reset();
     mLastPauseScrimAlpha = 0.0F;
+    mPauseScrimAlphaThisFrame = 0.0F;
     mPauseScrimSubmittedThisFrame = false;
     mUpperCurtain = {};
     ++mStats.Resets;
@@ -3956,9 +3957,6 @@ void CtrSingleScreenComposer::EmitPauseScrimBeforeUpper2d(const Sm3dlPicaDecoded
     if (mPauseScrimSubmittedThisFrame || !mCachedPauseScrimPacket.has_value() || mLastPauseScrimAlpha <= 0.01F) {
         return;
     }
-    const bool coveredByWindow =
-        (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
-    if (coveredByWindow) return;
     Sm3dlPicaDecodedDrawState scrimState = mCachedPauseScrimState;
     scrimState.Framebuffer = upperState.Framebuffer;
     CtrSingleScreenPlacement scrimPlacement;
@@ -4275,12 +4273,28 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                               std::fabs(xRow[rows.Selector[2]])});
                 if (scale >= kNarrowCameraScale) (void)MoveUpperLayoutDraw(draw, wide);
             }
-            if (!wide || mDropUpperDraw) return;
+            if (mDropUpperDraw) return;
+            const bool inCourseCameraScene =
+                mUpperScene == CtrSingleScreenScene::Course ||
+                mUpperScene == CtrSingleScreenScene::Pause;
+            const bool applyCourseCamera =
+                inCourseCameraScene &&
+                !CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) && !coinShinePiece;
+            const float camZoom = applyCourseCamera
+                                      ? mCourseCameraZoom.load(std::memory_order_relaxed)
+                                      : 1.0F;
+            const float camPitch =
+                (applyCourseCamera && mUpperScene == CtrSingleScreenScene::Course)
+                    ? mCourseCameraPitch.load(std::memory_order_relaxed)
+                    : 0.0F;
+            if (!wide && camZoom == 1.0F && camPitch == 0.0F) return;
             // Stretched over the widened target; the row of the presented
             // horizontal axis (clip y on the rotated screen) shrinks by the
             // same factor, so the scene keeps its proportions and shows more
             // at the sides.
-            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            if (wide) {
+                mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            }
             // Except quads placed in front of the camera to span the native
             // view from side to side exactly (a fade, a backdrop, the black
             // bars of a cutscene): widened, they would stop short of the
@@ -4303,30 +4317,23 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                 }
             }
             if (fillsView) {
-                ++mWideViewFillingQuads;
+                if (wide) ++mWideViewFillingQuads;
             } else {
-                const bool applyCourseCamera =
-                    mUpperScene == CtrSingleScreenScene::Course &&
-                    !CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) && !coinShinePiece;
-                const float camZoom = applyCourseCamera
-                                          ? mCourseCameraZoom.load(std::memory_order_relaxed)
-                                          : 1.0F;
-                const float camPitch = applyCourseCamera
-                                           ? mCourseCameraPitch.load(std::memory_order_relaxed)
-                                           : 0.0F;
                 bool skipCameraForPostProcess = false;
                 if ((camZoom != 1.0F || camPitch != 0.0F) && EnsureScratchDecoded(draw)) {
                     skipCameraForPostProcess = SamplesRawCopy(mScratchDecodedState);
                 }
                 if ((camZoom == 1.0F && camPitch == 0.0F) || skipCameraForPostProcess) {
-                    mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
-                                                         1.0F / mWideFactor);
+                    if (wide) {
+                        mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
+                                                             1.0F / mWideFactor);
+                    }
                 } else {
                     mQueue.TransformNextDrawProjectionRows(rows.FirstRow, camZoom, camPitch,
                                                            camZoom / mWideFactor);
                 }
             }
-            ++mWidePerspectiveDraws;
+            if (wide) ++mWidePerspectiveDraws;
             return;
         }
     } else if (wide) {
@@ -4496,10 +4503,16 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         return submit(error);
     }
 
+    const bool isDarkScrimBackdrop =
+        backdrop && mPassBackdrops >= 2U &&
+        !IsCtrLowerScreenWindowPiece(element) &&
+        !IsCtrLowerScreenFrameCapture(element);
     if ((mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Pause ||
-         mScene == CtrSingleScreenScene::Map || mScene == CtrSingleScreenScene::MapPause) &&
-        backdrop && mPassBackdrops >= 2U) {
-        mLastPauseScrimAlpha = element.ColorKnown ? std::clamp(element.Color[3], 0.0F, 1.0F) : 1.0F;
+         mScene == CtrSingleScreenScene::Map || mScene == CtrSingleScreenScene::MapPause ||
+         mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog) &&
+        isDarkScrimBackdrop) {
+        const float alpha = element.ColorKnown ? std::clamp(element.Color[3], 0.0F, 1.0F) : 1.0F;
+        mPauseScrimAlphaThisFrame = std::max(mPauseScrimAlphaThisFrame, alpha);
         if (!mCachedPauseScrimPacket.has_value()) {
             Sm3dlPicaDrawPacket packet{};
             packet.Registers = draw.Registers;
@@ -5136,11 +5149,14 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     mMapMedalTotalMinLeftThisFrame = kCtrUpperScreenWidth;
     mMapMedalTotalMaxRightThisFrame = 0.0F;
     mPauseScrimSubmittedThisFrame = false;
-    if (shown != CtrSingleScreenScene::Pause && shown != CtrSingleScreenScene::MapPause &&
-        shown != CtrSingleScreenScene::Window && shown != CtrSingleScreenScene::Dialog) {
+    if (shown == CtrSingleScreenScene::Pause || shown == CtrSingleScreenScene::MapPause ||
+        shown == CtrSingleScreenScene::Window || shown == CtrSingleScreenScene::Dialog) {
+        mLastPauseScrimAlpha = mPauseScrimAlphaThisFrame;
+    } else {
         mCachedPauseScrimPacket.reset();
         mLastPauseScrimAlpha = 0.0F;
     }
+    mPauseScrimAlphaThisFrame = 0.0F;
     mUpperIris = {};
     mUpperCurtain = {};
     if (mDebug && (mWideFactor > 1.0F || !mUpperPlaced.empty()) && (mStats.Frames % kDebugReportInterval) == 1U) {

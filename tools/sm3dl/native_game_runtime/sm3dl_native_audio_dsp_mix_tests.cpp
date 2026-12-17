@@ -18,6 +18,8 @@
 // reference values. The savestate's schema name is left out of the digest, so renaming it (the
 // B41 rename did) keeps these values.
 #include "sm3dl_native_a32_dsp_hle.h"
+#include "starboard_hd_rumble.h"
+#include "starboard_title_hooks.h"
 
 #include "audio_core/hle/shared_memory.h"
 #include "audio_core/interpolate.h"
@@ -700,6 +702,85 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(eSfx), static_cast<unsigned long long>(eMute));
         Check(eBoth > 0 && eBgm > 0 && eSfx > 0 && eMute == 0,
               "separate Music/SFX DSP volume scaling failed");
+
+        // Regression test: looping CWAV SFX (embedded prefix + queued looping
+        // tail with buffer_id=2, is_looping=1) must stay classified as SFX and
+        // respect both 0% mute and 50% partial volume on 4-channel surround gains.
+        auto runLoopingSfx = [](int musicPct, int sfxPct, bool registerAsMusicWave) {
+            Sm3dlNativeGame::SetDspMusicVolumePercent(musicPct);
+            Sm3dlNativeGame::SetDspSfxVolumePercent(sfxPct);
+            std::mt19937 rng(0x9002U);
+            FakeGuest guest;
+            FillSamples(guest.samples, rng);
+            std::memset(guest.dsp.data(), 0, guest.dsp.size());
+            const uint64_t waveHash = StarboardCtr::ComputeDspWaveformHash(
+                static_cast<uint8_t>(Configuration::Format::PCM16), nullptr,
+                guest.samples.data() + 16384U, 64U);
+            const std::array<uint64_t, 1> musicWaveTable{waveHash};
+            const auto savedHooks = StarboardCtr::GetTitleHooks();
+            auto testHooks = savedHooks;
+            testHooks.DspMusicWaveHashes = registerAsMusicWave
+                                               ? std::span<const uint64_t>(musicWaveTable)
+                                               : std::span<const uint64_t>{};
+            StarboardCtr::SetTitleHooks(testHooks);
+
+            NativeA32DspHle hle({{kSampleBase, 0, kSampleBytes}});
+            SharedMemory& r0 = guest.Region(0);
+            r0.frame_counter = 1;
+            r0.dsp_configuration.master_volume = 1.0f;
+            r0.dsp_configuration.master_volume_dirty.Assign(1);
+            r0.dsp_configuration.output_format = DspConfiguration::OutputFormat::Stereo;
+            r0.dsp_configuration.output_format_dirty.Assign(1);
+            auto& v = r0.source_configurations.config[2];
+            v.enable = 1;
+            v.format.Assign(Configuration::Format::PCM16);
+            v.mono_or_stereo.Assign(Configuration::MonoOrStereo::Mono);
+            // Non-zero front + rear gains exercise the 4-channel NEON/SSE2 MixInto path.
+            v.gain[0][0] = 0.5f;
+            v.gain[0][1] = 0.5f;
+            v.gain[0][2] = 0.25f;
+            v.gain[0][3] = 0.25f;
+            v.rate_multiplier = 1.0f;
+            v.interpolation_mode = Configuration::InterpolationMode::Polyphase;
+            v.interpolation_dirty.Assign(1);
+            v.physical_address = kSampleBase + 16384;
+            v.length = 4096;
+            v.is_looping.Assign(0);
+            v.buffer_id = 1;
+            v.embedded_buffer_dirty.Assign(1);
+            v.buffers[0].physical_address = kSampleBase + 16384 + 1024;
+            v.buffers[0].length = 3072;
+            v.buffers[0].is_looping = 1;
+            v.buffers[0].buffer_id = 2;
+            v.buffers_dirty = 0x1U;
+            v.buffer_queue_dirty.Assign(1);
+            v.enable_dirty.Assign(1);
+            v.format_dirty.Assign(1);
+            v.mono_or_stereo_dirty.Assign(1);
+            v.gain_0_dirty.Assign(1);
+            v.rate_multiplier_dirty.Assign(1);
+            std::vector<int16_t> pcm;
+            hle.ProcessFrame(guest.access, pcm);
+            guest.Region(1).frame_counter = 2;
+            hle.ProcessFrame(guest.access, pcm);
+            uint64_t energy = 0;
+            for (int16_t s : pcm) energy += static_cast<uint64_t>(std::abs(static_cast<int>(s)));
+            StarboardCtr::SetTitleHooks(savedHooks);
+            return energy;
+        };
+        const uint64_t loopSfxFull = runLoopingSfx(100, 100, false);
+        const uint64_t loopSfxHalf = runLoopingSfx(100, 50, false);
+        const uint64_t loopSfxOff = runLoopingSfx(100, 0, false);
+        const uint64_t musicWaveBgmOnly = runLoopingSfx(100, 0, true);
+        const uint64_t musicWaveSfxOnly = runLoopingSfx(0, 100, true);
+        Sm3dlNativeGame::SetDspMusicVolumePercent(100);
+        Sm3dlNativeGame::SetDspSfxVolumePercent(100);
+        Check(loopSfxFull > 0 && loopSfxOff == 0,
+              "looping CWAV SFX must mute completely when SFX volume is 0%");
+        Check(loopSfxHalf > 0 && loopSfxHalf < (loopSfxFull * 7U) / 10U,
+              "4-channel surround voice must scale down at 50% SFX volume");
+        Check(musicWaveBgmOnly > 0 && musicWaveSfxOnly == 0,
+              "registered CWSD music wave hash must follow Music volume slider");
     }
     std::printf(gFailed ? "audio dsp mix: FAIL\n" : "audio dsp mix: PASS\n");
     return gFailed ? 1 : 0;

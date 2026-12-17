@@ -59,7 +59,7 @@ constexpr CtrLowerScreenRect kCourseReserveCaptionRegion{105.0F, 110.0F, 215.0F,
 // the top on the Pause and Game Over screens instead.
 constexpr float kHudMarginX = 16.0F;              // 3.75% safe-area inset from left / right 16:9 edges
 constexpr float kHudFirstRowCenterY = 18.0F;      // Row 1: Lives (left) and Timer (right)
-constexpr float kHudSecondRowCenterY = 36.5F;     // Row 2: Coins (left) and 3 Star Medals (right)
+constexpr float kHudSecondRowCenterY = 37.5F;     // Row 2: Coins (left) and 3 Star Medals (right)
 // The status elements' drawn glyphs, measured inside their regions (lower
 // pixels): Star Medals x 116-206, lives x 247-315 (for 2 digits; dynamically
 // anchored to min left in ctr_single_screen.cpp), level label x 8-87, all
@@ -73,15 +73,17 @@ constexpr float kCourseLevelLabelGlyphCenterX = 48.0F;
 // ~15.5 px (6.5%) on both left and right for clean visual symmetry.
 constexpr float kCourseLivesScale = 0.58F;
 constexpr float kCourseStarMedalsScale = 0.50F;
-constexpr float kCourseCoinsScale = 0.54F;
+constexpr float kCourseCoinsScale = 0.58F;
 constexpr float kCourseTimerScale = 0.62F;
 constexpr bool kCourseLevelLabelHidden = true;
 constexpr float kPauseLevelLabelScale = 0.60F;
-// Native upper-screen CounterCoin (x 5.5-66, y 2-31, centre y 16.5; coin-pickup
-// starburst glow reaches x -16.4..51.4, y -21.4..46.4) and CounterTimeLimit
-// (x 315-397.2, y 2-31, centre y 16.5).
+// Native upper-screen CounterCoin (x 5.5-66, y 2-31, centre y 16.5; coin icon
+// centre x = 17.5; coin-pickup starburst glow reaches x -16.4..51.4,
+// y -21.4..46.4). AnchorX = 3.0 aligns the Coin icon centre (17.5 - 3.0 = 14.5)
+// directly underneath Mario's head icon centre (+14.5 px in Lives) at the same
+// 0.58x optical scale across all HUD scale presets.
 constexpr CtrLowerScreenRect kCourseCoinsUpperRegion{-24.0F, -28.0F, 122.0F, 54.0F};
-constexpr CtrScreenPoint kCourseCoinsAnchor{5.5F, 16.5F};
+constexpr CtrScreenPoint kCourseCoinsAnchor{3.0F, 16.5F};
 constexpr CtrLowerScreenRect kCourseTimerUpperRegion{272.0F, -24.0F, 416.0F, 50.0F};
 constexpr CtrScreenPoint kCourseTimerAnchor{397.2F, 16.5F};
 // Course Clear -> yellow wipe & tally glide (Unknown right after Course):

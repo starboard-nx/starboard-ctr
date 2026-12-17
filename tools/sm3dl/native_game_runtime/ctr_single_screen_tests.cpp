@@ -1416,18 +1416,28 @@ void TestPauseTitleMoves() {
     FeedFrame(stream, window, 5);
     {
         const auto batch = fixture.Queue->TakePendingBatch();
-        // Of the lower screen only the window's frame is drawn, and the PAUSE
-        // title behind the window is dropped.
+        // Of the lower screen only the window's frame is drawn, PAUSE title is
+        // hidden behind the modal, and the hoisted pause dim scrim stays steady
+        // instead of dropping out and flashing when entering Select Course / Quit.
         size_t lowerDraws = 0;
+        size_t scrimDraws = 0;
         for (const auto& draw : batch.Draws) {
             const uint32_t sprite = SpriteOf(draw);
             Require(sprite != PauseTitle, "the PAUSE title was not hidden behind a message window");
-            if (sprite != UpperQuad) {
+            if (sprite == Backdrop) {
+                Require(draw.State.OutputMerger.Blend.Enabled &&
+                            draw.State.OutputMerger.Blend.SourceColor == Sm3dlPicaBlendFactor::Zero &&
+                            draw.State.OutputMerger.Blend.DestinationColor == Sm3dlPicaBlendFactor::ConstantColor &&
+                            !draw.State.OutputMerger.Depth.TestEnabled,
+                        "only the hoisted pause dim scrim backdrop should appear behind a message window");
+                ++scrimDraws;
+            } else if (sprite != UpperQuad) {
                 Require(sprite == WindowFrame, "something under the message window is drawn");
                 ++lowerDraws;
             }
         }
         Require(lowerDraws == 1U, "the message window's frame is not drawn once");
+        Require(scrimDraws == 1U, "the pause dim scrim must stay steady across Pause -> Window transitions");
     }
     // Cancelling the window back to Pause restores the moved PAUSE title.
     FeedFrame(stream, pause, 6);

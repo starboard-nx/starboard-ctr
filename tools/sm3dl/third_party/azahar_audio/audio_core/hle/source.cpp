@@ -150,7 +150,8 @@ void Source::MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id, float s
     }
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    const float32x4_t gv = vld1q_f32(gains.data());
+    const float scaled_gains[4] = {g0, g1, g2, g3};
+    const float32x4_t gv = vld1q_f32(scaled_gains);
     for (std::size_t i = 0; i < samples_per_frame; i += 2) {
         const int16x4_t s16 = vld1_s16(src[i].data());
         const float32x4_t f = vcvtq_f32_s32(vmovl_s16(s16));
@@ -162,7 +163,8 @@ void Source::MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id, float s
         vst1q_s32(d[i + 1].data(), vaddq_s32(vld1q_s32(d[i + 1].data()), p1));
     }
 #elif defined(__SSE2__)
-    const __m128 gv = _mm_loadu_ps(gains.data());
+    const float scaled_gains[4] = {g0, g1, g2, g3};
+    const __m128 gv = _mm_loadu_ps(scaled_gains);
     for (std::size_t i = 0; i < samples_per_frame; i += 2) {
         const __m128i s16 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
         const __m128i s32 = _mm_srai_epi32(_mm_unpacklo_epi16(s16, s16), 16);

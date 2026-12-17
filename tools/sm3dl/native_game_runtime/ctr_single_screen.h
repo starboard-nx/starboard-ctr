@@ -345,6 +345,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::optional<Sm3dlPicaDrawPacket> mCachedPauseScrimPacket;
     Sm3dlPicaDecodedDrawState mCachedPauseScrimState{};
     float mLastPauseScrimAlpha = 0.0F;
+    float mPauseScrimAlphaThisFrame = 0.0F;
     bool mPauseScrimSubmittedThisFrame = false;
     void EmitPauseScrimBeforeUpper2d(const Sm3dlPicaDecodedDrawState& upperState);
     // The upper screen's closing or opening circle (a death, a level's start,

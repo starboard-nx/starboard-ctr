@@ -85,12 +85,14 @@ public:
     const std::array<s16, 16>& AdpcmCoeffs() const noexcept {
         return state.adpcm_coeffs;
     }
-    // True when this voice is actively playing from a multi-chunk queued stream
-    // (e.g. BCSTM BGM via nw::snd::StrmPlayer), used to re-seed Music/SFX
-    // classification after savestate restores without altering the snapshot schema.
+    // True when this voice is actively playing from a multi-chunk non-looping
+    // queued stream (e.g. BCSTM BGM via nw::snd::StrmPlayer), used to re-seed
+    // Music/SFX classification after savestate restores without altering the
+    // snapshot schema. Looping queued buffers belong to CWAV SFX with loop_start > 0.
     bool HasQueuedStreamingBuffers() const noexcept {
         return state.enabled && !state.input_queue.empty() &&
                state.input_queue.top().from_queue &&
+               !state.input_queue.top().is_looping &&
                (state.input_queue.size() >= 2U || state.current_buffer_id >= 2U);
     }
 
