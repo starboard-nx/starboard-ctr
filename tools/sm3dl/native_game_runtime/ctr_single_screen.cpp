@@ -4013,20 +4013,21 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
     const bool coveredByWindow =
         (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
     const bool scopeActive = mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed);
+    const float hudScale = HudScale();
     auto placement = PlaceCtrUpperScreenElement(mUpperScene, upper, state.Textures[0].Width,
                                                 state.Textures[0].Height, coveredByWindow, scopeActive,
-                                                mResultTransitionFromCourse);
+                                                mResultTransitionFromCourse, hudScale);
     if (mUpperScene == CtrSingleScreenScene::Pause || mUpperScene == CtrSingleScreenScene::MapPause) {
         EmitPauseScrimBeforeUpper2d(state);
     }
     if ((mUpperScene == CtrSingleScreenScene::Map || mUpperScene == CtrSingleScreenScene::MapPause) &&
         placement.Moves) {
-        constexpr float kMapHudRightEdge = kCtrUpperScreenWidth - 16.0F;
+        constexpr float kMapHudRightEdge = kCtrUpperScreenWidth - kCtrHudSafeMarginX;
         constexpr float kMapLivesScale = 0.70F;
         constexpr float kMapMedalTotalScale = 0.80F;
         const float statColWidth = std::max(
-            std::max(0.0F, mMapLivesMaxRight - mMapLivesMinLeft) * kMapLivesScale,
-            std::max(0.0F, mMapMedalTotalMaxRight - mMapMedalTotalMinLeft) * kMapMedalTotalScale);
+            std::max(0.0F, mMapLivesMaxRight - mMapLivesMinLeft) * (kMapLivesScale * hudScale),
+            std::max(0.0F, mMapMedalTotalMaxRight - mMapMedalTotalMinLeft) * (kMapMedalTotalScale * hudScale));
         const float statColLeft = kMapHudRightEdge - statColWidth;
         if (upper.Top >= -4.0F && upper.Bottom <= 44.0F && upper.Left >= -4.0F && upper.Right <= 122.0F) {
             mMapWorldLabelMinLeftThisFrame = std::min(mMapWorldLabelMinLeftThisFrame, upper.Left);
@@ -4399,18 +4400,19 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
         const bool coveredByWindow =
             (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
         const bool scopeActive = mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed);
+        const float hudScale = HudScale();
         const CtrLowerScreenRect upper{placed.Left, placed.Top, placed.Right, placed.Bottom};
         auto placement = PlaceCtrUpperScreenElement(
             mUpperScene, upper, state.Textures[0].Width, state.Textures[0].Height, coveredByWindow, scopeActive,
-            mResultTransitionFromCourse);
+            mResultTransitionFromCourse, hudScale);
         if ((mUpperScene == CtrSingleScreenScene::Map || mUpperScene == CtrSingleScreenScene::MapPause) &&
             placement.Moves) {
-            constexpr float kMapHudRightEdge = kCtrUpperScreenWidth - 16.0F;
+            constexpr float kMapHudRightEdge = kCtrUpperScreenWidth - kCtrHudSafeMarginX;
             constexpr float kMapLivesScale = 0.70F;
             constexpr float kMapMedalTotalScale = 0.80F;
             const float statColWidth = std::max(
-                std::max(0.0F, mMapLivesMaxRight - mMapLivesMinLeft) * kMapLivesScale,
-                std::max(0.0F, mMapMedalTotalMaxRight - mMapMedalTotalMinLeft) * kMapMedalTotalScale);
+                std::max(0.0F, mMapLivesMaxRight - mMapLivesMinLeft) * (kMapLivesScale * hudScale),
+                std::max(0.0F, mMapMedalTotalMaxRight - mMapMedalTotalMinLeft) * (kMapMedalTotalScale * hudScale));
             const float statColLeft = kMapHudRightEdge - statColWidth;
             if (upper.Top >= -4.0F && upper.Bottom <= 44.0F && upper.Left >= -4.0F && upper.Right <= 122.0F) {
                 mMapWorldLabelMinLeftThisFrame = std::min(mMapWorldLabelMinLeftThisFrame, upper.Left);
@@ -4510,9 +4512,10 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         }
     }
 
+    const float hudScale = HudScale();
     const auto* rule = FindCtrSingleScreenRegionRule(mScene, element);
     auto placement = PlaceCtrLowerScreenElement(
-        mScene, element, mCourseTimerHidden.load(std::memory_order_relaxed));
+        mScene, element, mCourseTimerHidden.load(std::memory_order_relaxed), hudScale);
     if ((mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Pause ||
          mScene == CtrSingleScreenScene::TitleMenu) &&
         rule != nullptr && rule->Name == "lives" && !placement.Hidden && element.BoundsKnown) {
@@ -4640,10 +4643,10 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         float testX = upper.CenterX() + shift;
         float testY = upper.CenterY();
         if (rule != nullptr && rule->Name == "lives") {
-            testX = placement.TargetX + 20.0F + shift;
+            testX = placement.TargetX + 20.0F * hudScale + shift;
             testY = placement.TargetY;
         } else if (rule != nullptr && rule->Name == "star_medals") {
-            testX = placement.TargetX - 22.0F + shift;
+            testX = placement.TargetX - 22.0F * hudScale + shift;
             testY = placement.TargetY;
         }
         if (OutsideUpperIris(testX, testY) ||
@@ -4799,7 +4802,7 @@ bool CtrSingleScreenComposer::DrawMapFadePatches(const DrawView& draw, const Sm3
 template <typename SubmitFn>
 bool CtrSingleScreenComposer::HandleUpperSizedLowerDraw(const DrawView& draw, SubmitFn&& submit,
                                                         std::string* error) {
-    const CtrSingleScreenPlacement* placement = CtrSingleScreenReserveItemPlacement(mScene);
+    const std::optional<CtrSingleScreenPlacement> placement = PlaceCtrReserveItem(mScene, HudScale());
     if (mScopeOverlayThisFrame && mScene == CtrSingleScreenScene::Course) {
         ++mStats.HiddenDraws;
         return true;
@@ -4811,7 +4814,7 @@ bool CtrSingleScreenComposer::HandleUpperSizedLowerDraw(const DrawView& draw, Su
         ++mStats.HiddenDraws;
         return true;
     }
-    if (placement == nullptr || placement->Hidden || !EnsureScratchDecoded(draw)) {
+    if (!placement.has_value() || placement->Hidden || !EnsureScratchDecoded(draw)) {
         // No item box in this scene: on a 3DS the draw only reaches the lower
         // screen, so it is not drawn over the picture.
         ++mStats.HiddenDraws;
@@ -5205,7 +5208,8 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         for (size_t index = 0; index < mElements.size(); ++index) {
             const auto& element = mElements[index];
             const auto* rule = FindCtrSingleScreenRegionRule(mScene, element);
-            const auto placement = PlaceCtrLowerScreenElement(mScene, element);
+            const auto placement = PlaceCtrLowerScreenElement(
+                mScene, element, mCourseTimerHidden.load(std::memory_order_relaxed), HudScale());
             const std::string_view ruleName = rule != nullptr ? rule->Name : std::string_view{"default"};
             std::fprintf(stderr,
                          "  element %zu: known=%d rect=(%.1f,%.1f)-(%.1f,%.1f) tex=%ux%u vtx=%u layer=%u after_dim=%d "
@@ -5331,6 +5335,7 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         std::lock_guard guard(mPlacedMutex);
         mLastPlaced = std::move(mPlaced);
         mLastPlacedScene = mScene;
+        mLastPlacedHudScale = HudScale();
     }
     mPlaced.clear();
 }
@@ -5370,11 +5375,14 @@ std::optional<std::pair<uint16_t, uint16_t>> CtrSingleScreenComposer::MapTouch(f
         const CtrSingleScreenRegionRule* bestRule = nullptr;
         CtrSingleScreenViewport bestViewport{};
         float bestShift = 0.0F;
+        const bool courseTimerHidden = mCourseTimerHidden.load(std::memory_order_relaxed);
         for (const auto& rule : CtrSingleScreenLayoutFor(mLastPlacedScene).Regions) {
-            if (rule.Placement.Hidden || rule.Placement.WideStretch) continue;
-            const auto viewport = CtrSingleScreenViewportFor(rule.Placement);
+            const auto placement =
+                ScaleCtrSingleScreenRegionPlacement(mLastPlacedScene, rule, courseTimerHidden, mLastPlacedHudScale);
+            if (placement.Hidden || placement.WideStretch) continue;
+            const auto viewport = CtrSingleScreenViewportFor(placement);
             const float shift = mWideFactor > 1.0F
-                                    ? rule.Placement.WideSide * (mWideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F
+                                    ? placement.WideSide * (mWideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F
                                     : 0.0F;
             const auto upper = CtrLowerToUpper(viewport, rule.Region);
             if (!upper.Contains(CtrScreenPoint{upperX - shift, upperY})) continue;

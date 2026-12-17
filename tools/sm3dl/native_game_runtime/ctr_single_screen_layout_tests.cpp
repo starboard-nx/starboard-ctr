@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -1550,9 +1551,286 @@ void TestRc5HudPolish() {
     Require(!clearEnd.Moves, "Course Clear Coins reaches native 1.0x at tally position");
 }
 
+void TestHudScale() {
+    // 1. Clamping, preset lookup, and config token parsing.
+    Require(Near(ClampCtrHudScale(0.10F), kCtrHudMinScale) && Near(ClampCtrHudScale(0.75F), 0.75F) &&
+                Near(ClampCtrHudScale(1.00F), 1.00F) && Near(ClampCtrHudScale(1.35F), 1.35F) &&
+                Near(ClampCtrHudScale(2.50F), kCtrHudMaxScale) &&
+                Near(ClampCtrHudScale(std::bit_cast<float>(0x7FC00000U)), 1.00F) &&
+                Near(ClampCtrHudScale(std::bit_cast<float>(0xFF800000U)), kCtrHudMinScale) &&
+                Near(ClampCtrHudScale(std::bit_cast<float>(0x7F800000U)), kCtrHudMaxScale),
+            "ClampCtrHudScale did not clamp finite and non-finite inputs cleanly");
+
+    Require(Near(CtrHudScaleForIndex(0U), 0.85F) && Near(CtrHudScaleForIndex(1U), 1.00F) &&
+                Near(CtrHudScaleForIndex(2U), 1.15F) && Near(CtrHudScaleForIndex(3U), 1.25F) &&
+                Near(CtrHudScaleForIndex(4U), 1.00F) && Near(CtrHudScaleForIndex(99U), 1.00F),
+            "CtrHudScaleForIndex returned unexpected preset values");
+
+    Require(ParseCtrHudScaleIndex("compact") == 0U && ParseCtrHudScaleIndex("  SMALL \n") == 0U &&
+                ParseCtrHudScaleIndex("0") == 0U && ParseCtrHudScaleIndex("0.85") == 0U &&
+                ParseCtrHudScaleIndex("85") == 0U && ParseCtrHudScaleIndex("85%") == 0U &&
+                ParseCtrHudScaleIndex("0.5") == 0U,
+            "ParseCtrHudScaleIndex failed on Compact inputs");
+    Require(ParseCtrHudScaleIndex("normal") == 1U && ParseCtrHudScaleIndex("DEFAULT") == 1U &&
+                ParseCtrHudScaleIndex("1") == 1U && ParseCtrHudScaleIndex("1.0") == 1U &&
+                ParseCtrHudScaleIndex("100") == 1U && ParseCtrHudScaleIndex("100%") == 1U &&
+                ParseCtrHudScaleIndex("") == 1U && ParseCtrHudScaleIndex("   ") == 1U &&
+                ParseCtrHudScaleIndex("invalid") == 1U && ParseCtrHudScaleIndex("-1") == 1U &&
+                ParseCtrHudScaleIndex("0.0") == 1U && ParseCtrHudScaleIndex("1.2abc") == 1U,
+            "ParseCtrHudScaleIndex failed on Normal or default-fallback inputs");
+    Require(ParseCtrHudScaleIndex("large") == 2U && ParseCtrHudScaleIndex("Big") == 2U &&
+                ParseCtrHudScaleIndex("2") == 2U && ParseCtrHudScaleIndex("1.15") == 2U &&
+                ParseCtrHudScaleIndex("115") == 2U && ParseCtrHudScaleIndex("115%") == 2U,
+            "ParseCtrHudScaleIndex failed on Large inputs");
+    Require(ParseCtrHudScaleIndex("xlarge") == 3U && ParseCtrHudScaleIndex("extra_large") == 3U &&
+                ParseCtrHudScaleIndex(" Extra Large\t") == 3U && ParseCtrHudScaleIndex("extra-large") == 3U &&
+                ParseCtrHudScaleIndex("3") == 3U && ParseCtrHudScaleIndex("1.25") == 3U &&
+                ParseCtrHudScaleIndex("125") == 3U && ParseCtrHudScaleIndex("125%") == 3U &&
+                ParseCtrHudScaleIndex("2.0") == 3U,
+            "ParseCtrHudScaleIndex failed on Extra large inputs");
+
+    // 2. Corner-anchored target scaling helper (inside safe margin scales; outside stays fixed).
+    {
+        for (const float s : {0.85F, 1.00F, 1.15F, 1.25F}) {
+            const auto tlCorner = ScaleCtrHudCornerTarget(16.0F, 9.0F, -1.0F, s);
+            const auto trCorner = ScaleCtrHudCornerTarget(384.0F, 9.0F, 1.0F, s);
+            const auto tcCorner = ScaleCtrHudCornerTarget(200.0F, 9.0F, 0.0F, s);
+            const auto blCorner = ScaleCtrHudCornerTarget(16.0F, 231.0F, -1.0F, s);
+            const auto brCorner = ScaleCtrHudCornerTarget(384.0F, 231.0F, 1.0F, s);
+            Require(Near(tlCorner.X, 16.0F) && Near(tlCorner.Y, 9.0F) && Near(trCorner.X, 384.0F) &&
+                        Near(trCorner.Y, 9.0F) && Near(tcCorner.X, 200.0F) && Near(tcCorner.Y, 9.0F) &&
+                        Near(blCorner.X, 16.0F) && Near(blCorner.Y, 231.0F) && Near(brCorner.X, 384.0F) &&
+                        Near(brCorner.Y, 231.0F),
+                    "safe-margin corners must stay pinned under ScaleCtrHudCornerTarget");
+        }
+        const auto tlIn = ScaleCtrHudCornerTarget(26.0F, 18.0F, -1.0F, 1.25F);
+        Require(Near(tlIn.X, 28.5F) && Near(tlIn.Y, 20.25F), "top-left interior target did not scale away from (16,9)");
+        const auto trIn = ScaleCtrHudCornerTarget(374.0F, 36.5F, 1.0F, 1.25F);
+        Require(Near(trIn.X, 371.5F) && Near(trIn.Y, 43.375F),
+                "top-right interior target did not scale away from (384,9)");
+        const auto brIn = ScaleCtrHudCornerTarget(364.0F, 211.0F, 1.0F, 1.25F);
+        Require(Near(brIn.X, 359.0F) && Near(brIn.Y, 206.0F),
+                "bottom-right interior target did not scale away from (384,231)");
+        const auto tightLeft = ScaleCtrHudCornerTarget(4.0F, 4.0F, -1.0F, 1.25F);
+        const auto tightRight = ScaleCtrHudCornerTarget(396.0F, 6.0F, 1.0F, 1.25F);
+        const auto tightBottom = ScaleCtrHudCornerTarget(10.0F, 236.0F, -1.0F, 1.25F);
+        Require(Near(tightLeft.X, 4.0F) && Near(tightLeft.Y, 4.0F) && Near(tightRight.X, 396.0F) &&
+                    Near(tightRight.Y, 6.0F) && Near(tightBottom.X, 10.0F) && Near(tightBottom.Y, 236.0F),
+                "tight-margin points outside the safe area must stay untouched");
+        const auto clampedHi = ScaleCtrHudCornerTarget(26.0F, 18.0F, -1.0F, 5.0F);
+        const auto maxHi = ScaleCtrHudCornerTarget(26.0F, 18.0F, -1.0F, kCtrHudMaxScale);
+        Require(Near(clampedHi.X, maxHi.X) && Near(clampedHi.Y, maxHi.Y),
+                "ScaleCtrHudCornerTarget must clamp hudScale to kCtrHudMaxScale");
+    }
+
+    const auto upperRectAt = [](CtrSingleScreenScene scene, const CtrLowerScreenElement& element, float hudScale,
+                                bool courseTimerHidden = false) {
+        const auto p = PlaceCtrLowerScreenElement(scene, element, courseTimerHidden, hudScale);
+        Require(!p.Hidden, "expected scaled lower element to be visible");
+        return CtrLowerToUpper(CtrSingleScreenViewportFor(p), element.Bounds);
+    };
+    const auto movedUpperRectAt = [](CtrSingleScreenScene scene, const CtrLowerScreenRect& piece, float hudScale,
+                                     uint16_t texW = 0U, uint16_t texH = 0U) {
+        const auto p = PlaceCtrUpperScreenElement(scene, piece, texW, texH, false, false, false, hudScale);
+        Require(p.Moves, "expected scaled upper element to move");
+        const auto vp = CtrUpperScreenViewportFor(p);
+        const auto tl = CtrUpperToMovedUpper(vp, {piece.Left, piece.Top});
+        const auto br = CtrUpperToMovedUpper(vp, {piece.Right, piece.Bottom});
+        return CtrLowerScreenRect{tl.X, tl.Y, br.X, br.Y};
+    };
+
+    // 3. Course, Pause, World Map, MapPause, and Button Hints across all presets + clamped extremes.
+    for (const float rawScale : {0.50F, 0.85F, 1.00F, 1.15F, 1.25F, 2.00F}) {
+        const float s = ClampCtrHudScale(rawScale);
+        const float row1Y = 9.0F + 9.0F * s;
+        const float row2Y = 9.0F + 27.5F * s;
+
+        // Course: zero Row 1 / Row 2 overlap and flush margins.
+        const auto livesPlace = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Course, kLives, false, rawScale);
+        const auto medalsPlace = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Course, kStarMedals, false, rawScale);
+        const auto medalsNoTimer = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Course, kStarMedals, true, rawScale);
+        const auto coinsPlace = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperCoins, 32U, 256U, false,
+                                                           false, false, rawScale);
+        const auto shinePlace = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course,
+                                                           CtrLowerScreenRect{-16.4F, -21.4F, 51.4F, 46.4F}, 32U, 32U,
+                                                           false, false, false, rawScale);
+        const auto timerPlace = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Course, kUpperTimer, 32U, 256U, false,
+                                                           false, false, rawScale);
+        Require(Near(livesPlace.Scale, 0.58F * s, 1e-4F) && Near(livesPlace.TargetX, 16.0F) &&
+                    Near(livesPlace.TargetY, row1Y),
+                "Course Lives did not scale cleanly on Row 1 left");
+        Require(Near(coinsPlace.Scale, 0.54F * s, 1e-4F) && Near(coinsPlace.TargetX, 16.0F) &&
+                    Near(coinsPlace.TargetY, row2Y) && Near(shinePlace.Scale, coinsPlace.Scale, 1e-4F) &&
+                    Near(shinePlace.TargetY, coinsPlace.TargetY),
+                "Course Coins or coin starburst did not scale cleanly on Row 2 left");
+        Require(Near(timerPlace.Scale, 0.62F * s, 1e-4F) && Near(timerPlace.TargetX, 384.0F) &&
+                    Near(timerPlace.TargetY, row1Y),
+                "Course Timer did not scale cleanly on Row 1 right");
+        Require(Near(medalsPlace.Scale, 0.50F * s, 1e-4F) && Near(medalsPlace.TargetX, 384.0F) &&
+                    Near(medalsPlace.TargetY, row2Y) && Near(medalsNoTimer.TargetY, row1Y),
+                "Course Star Medals did not scale cleanly or lift to Row 1 when timer is hidden");
+
+        const auto lives = upperRectAt(CtrSingleScreenScene::Course, kLives, rawScale);
+        const auto coins = movedUpperRectAt(CtrSingleScreenScene::Course, kUpperCoins, rawScale, 32U, 256U);
+        const auto timer = movedUpperRectAt(CtrSingleScreenScene::Course, kUpperTimer, rawScale, 32U, 256U);
+        const auto medals = upperRectAt(CtrSingleScreenScene::Course, kStarMedals, rawScale);
+        Require(coins.Top > lives.Bottom && Near(coins.Left, 16.0F, 0.75F),
+                "Course Lives and Coins overlap or lost flush-left alignment under HUD scale");
+        Require(medals.Top > timer.Bottom && Near(timer.Right, 384.0F, 0.75F) && Near(medals.Right, 384.0F, 0.75F),
+                "Course Timer and Star Medals overlap or lost flush-right alignment under HUD scale");
+
+        // Reserve item 2D ring & PlaceCtrReserveItem match and clear bottom FPS pill (y <= 226).
+        const auto reserveOpt = PlaceCtrReserveItem(CtrSingleScreenScene::Course, rawScale);
+        const auto reserveRulePlace =
+            PlaceCtrLowerScreenElement(CtrSingleScreenScene::Course, kReserveRing, false, rawScale);
+        Require(reserveOpt.has_value() && Near(reserveOpt->Scale, reserveRulePlace.Scale, 1e-5F) &&
+                    Near(reserveOpt->TargetX, reserveRulePlace.TargetX, 1e-4F) &&
+                    Near(reserveOpt->TargetY, reserveRulePlace.TargetY, 1e-4F),
+                "PlaceCtrReserveItem disagrees with Course reserve_item rule");
+        const float expectedReserveScale = 0.21F * s;
+        const float expectedReserveRadius = 77.0F * expectedReserveScale;
+        Require(Near(reserveOpt->Scale, expectedReserveScale, 1e-5F) &&
+                    Near(reserveOpt->TargetX - expectedReserveRadius, 16.0F, 1e-3F) &&
+                    Near(reserveOpt->TargetY + expectedReserveRadius, 226.0F, 1e-3F),
+                "Reserve Item left edge (16) or bottom clearance (226) drifted under HUD scale");
+        const auto reserveRect = upperRectAt(CtrSingleScreenScene::Course, kReserveRing, rawScale);
+        Require(Near(reserveRect.Left, 16.0F, 0.6F) && Near(reserveRect.Bottom, 226.0F, 0.6F),
+                "Reserve Item rendered bounds drifted from (16, 226)");
+        Require(!PlaceCtrReserveItem(CtrSingleScreenScene::Pause, rawScale).has_value() &&
+                    !PlaceCtrReserveItem(CtrSingleScreenScene::Map, rawScale).has_value(),
+                "non-Course scenes must not return a reserve item placement");
+
+        // Course D-pad Up hint scales with ring and strictly clears bottom <= 226.0F.
+        const auto courseHints =
+            CtrSingleScreenButtonHints(CtrSingleScreenScene::Course, -1, false, 1.0F, 0xFFU, rawScale);
+        Require(courseHints.size() == 1U && courseHints[0].Kind == CtrButtonHintKind::DpadUp &&
+                    Near(courseHints[0].Height, 7.5F * s, 1e-3F) &&
+                    courseHints[0].Center.Y + courseHints[0].Height * 0.5F <= 226.0F,
+                "Course D-pad Up hint did not scale cleanly or crossed y = 226");
+
+        // Course Clear smoothstep eases from scaled HUD to native 1.0x.
+        const auto clearTopCoins = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, kUpperCoins, 32U, 256U,
+                                                              false, false, true, rawScale);
+        const auto clearMidCoins = PlaceCtrUpperScreenElement(
+            CtrSingleScreenScene::Unknown, CtrLowerScreenRect{5.5F, 44.0F, 66.0F, 73.0F}, 32U, 256U, false, false, true,
+            rawScale);
+        const auto clearTopTimer = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, kUpperTimer, 32U, 256U,
+                                                              false, false, true, rawScale);
+        Require(clearTopCoins.Moves && Near(clearTopCoins.Scale, 0.54F * s, 1e-4F) &&
+                    Near(clearTopCoins.TargetY, row2Y) && clearMidCoins.Moves &&
+                    clearMidCoins.Scale > clearTopCoins.Scale && clearMidCoins.Scale < 1.0F,
+                "Course Clear Coins smoothstep did not start from scaled HUD");
+        Require(clearTopTimer.Moves && Near(clearTopTimer.Scale, 0.62F * s, 1e-4F) &&
+                    Near(clearTopTimer.TargetY, row1Y),
+                "Course Clear Timer smoothstep did not start from scaled HUD");
+
+        // Pause level label scales, while pause panel & PAUSE title stay unscaled.
+        const auto pauseLabelPlace =
+            PlaceCtrLowerScreenElement(CtrSingleScreenScene::Pause, Layered(kLevelLabel, 2), false, rawScale);
+        Require(Near(pauseLabelPlace.Scale, 0.60F * s, 1e-4F) && Near(pauseLabelPlace.TargetX, 200.0F) &&
+                    Near(pauseLabelPlace.TargetY, row1Y),
+                "Pause level label did not scale cleanly");
+
+        // World Map: upper counters, track, reserve slot, and capped tabs.
+        const auto mapWorld = movedUpperRectAt(CtrSingleScreenScene::Map, kUpperMapWorldLabel, rawScale);
+        const auto mapMedalsCourse = PlaceCtrUpperScreenElement(
+            CtrSingleScreenScene::Map, CtrLowerScreenRect{150.0F, 4.0F, 250.0F, 38.0F}, 0U, 0U, false, false, false,
+            rawScale);
+        const auto mapLives = movedUpperRectAt(CtrSingleScreenScene::Map, kUpperMapLives, rawScale);
+        const auto mapTotal = movedUpperRectAt(CtrSingleScreenScene::Map, kUpperMapMedalTotal, rawScale);
+        const auto mapSlot = movedUpperRectAt(CtrSingleScreenScene::Map, kUpperMapSlot, rawScale);
+        const auto mapSlotShadow = movedUpperRectAt(CtrSingleScreenScene::Map, kUpperMapSlotShadow, rawScale);
+        const auto mapStopLabel = upperRectAt(CtrSingleScreenScene::Map, kMapStopLabel, rawScale);
+        Require(mapMedalsCourse.Moves && Near(mapMedalsCourse.Scale, 0.56F * s, 1e-4F) &&
+                    Near(mapMedalsCourse.TargetX, 200.0F) && Near(mapMedalsCourse.TargetY, row1Y),
+                "Map course medals did not scale on Row 1 centre");
+        Require(mapTotal.Top > mapLives.Bottom,
+                "Map Total Medals overlaps Map Lives under HUD scale");
+        Require(mapStopLabel.Top >= mapWorld.Bottom - (s < 0.85F ? 1.0F : 0.0F),
+                "Map Track overlaps World Label under HUD scale");
+        Require(Near(mapSlot.Left, 16.0F, 0.8F) && Near(mapSlot.Bottom, 212.0F, 0.8F) &&
+                    mapSlotShadow.Bottom < 220.0F,
+                "Map Reserve Slot drifted from fixed bottom-left (16, 212) or intruded into bottom strip");
+
+        // Map Tabs capped at 0.50F so tabs stay strictly inside y = [220, 240] and centred.
+        const float expectedTabsScale = std::min(0.45F * s, 0.50F);
+        const auto tabPlace = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Map, kMapSelectedTab, false, rawScale);
+        const auto ptrPlace = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Map, kMapTabPointer, false, rawScale);
+        Require(Near(tabPlace.Scale, expectedTabsScale, 1e-4F) && Near(ptrPlace.Scale, expectedTabsScale, 1e-4F) &&
+                    Near(tabPlace.TargetX, (400.0F - 320.0F * expectedTabsScale) * 0.5F, 1e-3F) &&
+                    Near(ptrPlace.TargetX, tabPlace.TargetX, 1e-3F),
+                "Map Tabs or pointer did not cap at 0.50F or stay centred");
+        for (const auto& piece : {kMapSelectedTab, kMapTabName, kMapTabGlyph, kMapTabBadge}) {
+            const auto tabRect = upperRectAt(CtrSingleScreenScene::Map, piece, rawScale);
+            Require(tabRect.Top >= 220.0F - 0.1F && tabRect.Bottom <= 240.0F + 0.1F,
+                    "Map Tab piece left y = [220, 240] white strip under HUD scale");
+        }
+        const auto mapHints =
+            CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, 2, true, 1.0F, 0xFFU, rawScale);
+        Require(mapHints.size() == 3U && mapHints[0].Kind == CtrButtonHintKind::L &&
+                    mapHints[1].Kind == CtrButtonHintKind::R && mapHints[2].Kind == CtrButtonHintKind::Minus,
+                "Map hints missing L/R/Minus under HUD scale");
+        const float tabsLeft = (400.0F - 320.0F * expectedTabsScale) * 0.5F;
+        const float tabsRight = tabsLeft + 320.0F * expectedTabsScale;
+        Require(mapHints[0].Center.X + mapHints[0].Height * 0.6F <= tabsLeft + 0.05F &&
+                    mapHints[1].Center.X - mapHints[1].Height * 0.6F >= tabsRight - 0.05F &&
+                    mapHints[0].Center.Y - mapHints[0].Height * 0.5F >= 220.0F &&
+                    mapHints[0].Center.Y + mapHints[0].Height * 0.5F <= 240.0F,
+                "Map L/R hints overlapped scaled tabs or left y = [220, 240]");
+        const float expectedButtonRight = 16.0F + 0.36F * s * (318.0F - 8.0F);
+        Require(mapHints[2].Center.X - mapHints[2].Height * 0.5F >= expectedButtonRight &&
+                    Near(mapHints[2].Height, 9.0F * s, 1e-3F),
+                "Map Minus hint did not follow scaled map_track");
+    }
+
+    // 4. Pause/MapPause panels, PAUSE titles, FileSelect, PhotoAlbum, Window, and Dialog stay UNSCALED.
+    const auto sameLower = [](const CtrSingleScreenPlacement& a, const CtrSingleScreenPlacement& b) {
+        return a.Hidden == b.Hidden && Near(a.Scale, b.Scale) && Near(a.TargetX, b.TargetX) &&
+               Near(a.TargetY, b.TargetY);
+    };
+    const auto sameUpper = [](const CtrUpperScreenPlacement& a, const CtrUpperScreenPlacement& b) {
+        return a.Moves == b.Moves && a.Hidden == b.Hidden && Near(a.Scale, b.Scale) &&
+               Near(a.TargetX, b.TargetX) && Near(a.TargetY, b.TargetY);
+    };
+    for (const float s : {0.85F, 1.25F}) {
+        Require(sameLower(PlaceCtrLowerScreenElement(CtrSingleScreenScene::Pause, kPauseRowTop, false, s),
+                          PlaceCtrLowerScreenElement(CtrSingleScreenScene::Pause, kPauseRowTop, false, 1.0F)) &&
+                    sameLower(PlaceCtrLowerScreenElement(CtrSingleScreenScene::MapPause, kTwoRowTop, false, s),
+                              PlaceCtrLowerScreenElement(CtrSingleScreenScene::MapPause, kTwoRowTop, false, 1.0F)) &&
+                    sameLower(PlaceCtrLowerScreenElement(CtrSingleScreenScene::FileSelect, kFileRowA, false, s),
+                              PlaceCtrLowerScreenElement(CtrSingleScreenScene::FileSelect, kFileRowA, false, 1.0F)) &&
+                    sameLower(PlaceCtrLowerScreenElement(CtrSingleScreenScene::PhotoAlbumMenu, kFileBackButton, false, s),
+                              PlaceCtrLowerScreenElement(CtrSingleScreenScene::PhotoAlbumMenu, kFileBackButton, false, 1.0F)) &&
+                    sameLower(PlaceCtrLowerScreenElement(CtrSingleScreenScene::Window, InWindow(kWindowFrame), false, s),
+                              PlaceCtrLowerScreenElement(CtrSingleScreenScene::Window, InWindow(kWindowFrame), false, 1.0F)),
+                "Pause panels or non-HUD overlays scaled unexpectedly");
+        auto dialogStrip = Layered(Element(-40.0F, 220.0F, 360.0F, 240.0F), 3);
+        dialogStrip.AfterDimOverlay = true;
+        Require(sameLower(PlaceCtrLowerScreenElement(CtrSingleScreenScene::Dialog, dialogStrip, false, s),
+                          PlaceCtrLowerScreenElement(CtrSingleScreenScene::Dialog, dialogStrip, false, 1.0F)),
+                "Dialog overlay scaled unexpectedly");
+        Require(sameUpper(PlaceCtrUpperScreenElement(CtrSingleScreenScene::Pause, kUpperPauseTitle, 0U, 0U, false, false,
+                                                     false, s),
+                          PlaceCtrUpperScreenElement(CtrSingleScreenScene::Pause, kUpperPauseTitle, 0U, 0U, false, false,
+                                                     false, 1.0F)) &&
+                    sameUpper(PlaceCtrUpperScreenElement(CtrSingleScreenScene::MapPause, kUpperPauseTitle, 0U, 0U, false,
+                                                         false, false, s),
+                              PlaceCtrUpperScreenElement(CtrSingleScreenScene::MapPause, kUpperPauseTitle, 0U, 0U, false,
+                                                         false, false, 1.0F)) &&
+                    sameUpper(PlaceCtrUpperScreenElement(CtrSingleScreenScene::FileSelect,
+                                                         CtrLowerScreenRect{53.7F, 11.3F, 362.7F, 211.5F}, 0U, 0U, false,
+                                                         false, false, s),
+                              PlaceCtrUpperScreenElement(CtrSingleScreenScene::FileSelect,
+                                                         CtrLowerScreenRect{53.7F, 11.3F, 362.7F, 211.5F}, 0U, 0U, false,
+                                                         false, false, 1.0F)),
+                "PAUSE title or FileSelect logo scaled unexpectedly");
+    }
+}
+
 int main() {
     TestButtonHints();
     TestRc5HudPolish();
+    TestHudScale();
     TestWidescreenPlacement();
     TestSceneNames();
     TestClassification();

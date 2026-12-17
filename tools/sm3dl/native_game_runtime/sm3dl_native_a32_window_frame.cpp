@@ -1035,6 +1035,7 @@ bool NativeA32WindowSession::RunFrame() {
     switchWasInFocus = true;
     resumeDiscontinuity = true;
     const bool menuPaused = Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame();
+    StarboardCtr::HdRumble::NotifySwitchResume();
     StarboardCtr::HdRumble::SetPaused(menuPaused);
     Sm3dlNativeGame::SetHostAudioMenuPaused(menuPaused);
   }
@@ -1204,6 +1205,17 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::SettingsMenuRuntime::IsOpen();
   const bool gpuTimeOn =
       Sm3dlNativeGame::SettingsMenuRuntime::GpuTimeOn();
+#if defined(__SWITCH__)
+  Sm3dlNativeGame::SettingsMenuRuntime::SetDockedMode(
+      appletGetOperationMode() == AppletOperationMode_Console);
+#endif
+  const float hudScaleNow = Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
+  if (singleScreenComposerStorage.has_value()) {
+    singleScreenComposerStorage->SetHudScale(hudScaleNow);
+  }
+  if (widescreenFilterStorage.has_value()) {
+    widescreenFilterStorage->SetHudScale(hudScaleNow);
+  }
   std::vector<Sm3dlNativeGame::CtrButtonHint> buttonHints;
   bool hasVisibleButtonHints = false;
   float buttonHintWideFactor = 1.0F;
@@ -1221,7 +1233,7 @@ bool NativeA32WindowSession::RunFrame() {
     buttonHints = Sm3dlNativeGame::CtrSingleScreenButtonHints(
         composer.MapFadeActive() ? Sm3dlNativeGame::CtrSingleScreenScene::Map : composer.Scene(),
         composer.SelectedWorldTab(), composer.CharacterButtonShown(),
-        buttonHintWideFactor, composer.UnlockedWorldTabMask());
+        buttonHintWideFactor, composer.UnlockedWorldTabMask(), hudScaleNow);
     hasVisibleButtonHints = !buttonHints.empty();
   }
   const int bottomScreenStyleNow =
@@ -1502,11 +1514,11 @@ bool NativeA32WindowSession::RunFrame() {
   });
   hostStartSteps.Mark("render_start_frame");
   phaseTiming.HostFrameStartSeconds += FastSecondsSince(phaseStart);
-  // Late controller read (sm3dl_native_input_frame_delay.h): the slack the
-  // last pair passes left at the frame-ending submit, read later by it.
-  // config/input_frame_delay (on unless it starts with 0; absent = off),
-  // desktop SM3DL_INPUT_FRAME_DELAY=1; the comparison cycle's
-  // "framedelay" and the settings menu turn it.
+  // Late controller read (sm3dl_native_input_frame_delay.h): consumes only
+  // proven spare slack before the frame-ending submit across Pair, SingleStep,
+  // SingleNonStep, and Native30 cadences, with instant 60-pass backoff on any
+  // near-miss. On Switch: on by default (config/input_frame_delay starting
+  // with '0' disables); on desktop: opt-in via SM3DL_INPUT_FRAME_DELAY=1.
   static const bool inputFrameDelayConfigured = [] {
 #if defined(__SWITCH__)
     const std::string delayPath =
@@ -1516,16 +1528,33 @@ bool NativeA32WindowSession::RunFrame() {
       std::fclose(file);
       return first != '0';
     }
-    return false;
+    return true;
 #else
     const char *value = std::getenv("SM3DL_INPUT_FRAME_DELAY");
     return value != nullptr && value[0] == '1';
 #endif
   }();
   static Sm3dlNativeGame::InputFrameDelay inputFrameDelay;
+  if (resumeDiscontinuity) {
+    inputFrameDelay.Reset();
+  }
+  using DelayBucket = Sm3dlNativeGame::InputFrameDelay::CadenceBucket;
+  const DelayBucket predictedDelayBucket =
+      !guestInterpolationEnabled
+          ? DelayBucket::Native30
+          : (pairCadence.InPairMode() || guestRefreshesDue >= 2U)
+                ? DelayBucket::Pair
+                : pairCadence.NextRefreshCompletesStep()
+                      ? DelayBucket::SingleStep
+                      : DelayBucket::SingleNonStep;
+  const bool delayEligible =
+      !Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() &&
+      !resumeDiscontinuity && guestRefreshesDue > 0U &&
+      hostArgs.FixedDeltaSeconds <= 0.0 && !hostArgs.ThroughputBenchmark;
   double inputFrameDelayMs = 0.0;
-  if (inputFrameDelayConfigured != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kFrameDelay)) {
-    inputFrameDelayMs = inputFrameDelay.NextDelayMs();
+  if (delayEligible &&
+      (inputFrameDelayConfigured != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kFrameDelay))) {
+    inputFrameDelayMs = inputFrameDelay.NextDelayMs(predictedDelayBucket);
     if (inputFrameDelayMs >= 0.5) {
       std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(inputFrameDelayMs * 1000.0)));
     } else {
@@ -1616,6 +1645,9 @@ bool NativeA32WindowSession::RunFrame() {
     (void)StarboardCtr::MiiBridge::LaunchSwitchMiiEditor();
     Sm3dlNativeGame::SettingsMenuRuntime::RefreshMiiRows();
     (void)StarboardCtr::MiiBridge::SyncKnownDatabaseFile();
+    StarboardCtr::HdRumble::NotifySwitchResume();
+    StarboardCtr::HdRumble::SetPaused(
+        Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame());
     pairCadence.Reset();
     previousHostFrameCost.Valid = false;
     lastPresentationTime = std::chrono::steady_clock::now();
@@ -1884,6 +1916,8 @@ bool NativeA32WindowSession::RunFrame() {
   if (!rendererFrameActive) {
     // A minimized or changing surface is not a guest/PICA failure. Keep events
     // and UI balanced, but do not consume guest time without an acquired frame.
+    StarboardCtr::HdRumble::SetPaused(true);
+    StarboardCtr::HdRumble::TickHostFrame(0.0F);
 #if defined(__SWITCH__)
     cachedStaticButtonHints.Valid = false;
 #endif
@@ -2340,7 +2374,17 @@ bool NativeA32WindowSession::RunFrame() {
   {
     const double submitWaitMs =
         static_cast<double>(renderStream.GetWaitStats().SubmitWaitNanoseconds - submitWaitBefore) / 1.0e6;
-    inputFrameDelay.Observe(pairPass, submitWaitMs, inputFrameDelayMs);
+    if (delayEligible) {
+      const DelayBucket actualDelayBucket =
+          !guestInterpolationEnabled
+              ? DelayBucket::Native30
+              : pairPass
+                    ? DelayBucket::Pair
+                    : hostFrameCompletedStep
+                          ? DelayBucket::SingleStep
+                          : DelayBucket::SingleNonStep;
+      inputFrameDelay.Observe(actualDelayBucket, submitWaitMs, inputFrameDelayMs);
+    }
     frameSlotWaitTotalMs += submitWaitMs;
 #if !defined(__SWITCH__)
     // SM3DL_FRAME_DELAY_DEBUG=1: each pass's pair flag, wait and delay.
@@ -3362,8 +3406,11 @@ bool NativeA32WindowSession::RunFrame() {
   }
   StarboardCtr::HdRumble::SetPaused(
       Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() || hostGuiVisible);
-  StarboardCtr::HdRumble::TickHostFrame(
-      static_cast<float>(presentationElapsedSeconds));
+  const float rumbleDtSeconds =
+      (pairPass && hostFrameCompletedStep && presentationElapsedSeconds > (1.0 / 60.0))
+          ? std::max(1.0F / 120.0F, static_cast<float>(presentationElapsedSeconds - (1.0 / 60.0)))
+          : static_cast<float>(presentationElapsedSeconds);
+  StarboardCtr::HdRumble::TickHostFrame(rumbleDtSeconds);
   if (hostArgs.FrameLimit > 0 && runFrameCount >= hostArgs.FrameLimit)
     scriptedExit = true;  // before the close the render thread may observe
   ApplyWindowDemoFrameLimit(hostArgs, window, runFrameCount);
@@ -4748,6 +4795,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
         Sm3dlNativeGame::HangWatch::Stage::RenderSwap);
     window.EndFrame();
   }
+  StarboardCtr::HdRumble::TickHostFrame(1.0F / 60.0F);
   (void)RenderWaitClock().Take();
   retiredVisualFrame.reset();
   ObservePresentCadence(presentedKind);

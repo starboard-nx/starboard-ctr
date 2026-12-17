@@ -288,6 +288,15 @@ class Menu {
         }
         return false;
     }
+    bool SyncRowValue(const std::string& key, int value) noexcept {
+        for (auto& row : mRows) {
+            if (row.Key != key || value < 0 || static_cast<size_t>(value) >= row.Values.size()) continue;
+            row.Current = value;
+            row.Configured = value;
+            return true;
+        }
+        return false;
+    }
     bool ReplaceRowValues(const std::string& key, std::vector<Value> values, int current) {
         for (auto& row : mRows) {
             if (row.Key != key || values.empty()) continue;

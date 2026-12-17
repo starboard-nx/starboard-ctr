@@ -97,6 +97,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mUpperHudRelocateEnabled.store(enabled, std::memory_order_relaxed);
     }
 
+    void SetHudScale(float scale) noexcept {
+        mHudScale.store(ClampCtrHudScale(scale), std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] float HudScale() const noexcept {
+        return mHudScale.load(std::memory_order_relaxed);
+    }
+
     void SetFilterSkipsRightEye(bool enabled) noexcept {
         mFilterSkipsRightEye.store(enabled, std::memory_order_relaxed);
     }
@@ -766,12 +774,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         ++mStats.DroppedLowerHudDraws;
                         return false;
                     }
+                    const float hudScale = HudScale();
+                    const CtrScreenPoint target =
+                        ScaleCtrHudCornerTarget(matched->TargetX, matched->TargetY, matched->WideSide, hudScale);
                     CtrSingleScreenPlacement placement{};
-                    placement.Scale = matched->Scale;
+                    placement.Scale = matched->Scale * hudScale;
                     placement.AnchorX = matched->AnchorX;
                     placement.AnchorY = matched->AnchorY;
-                    placement.TargetX = matched->TargetX;
-                    placement.TargetY = matched->TargetY;
+                    placement.TargetX = target.X;
+                    placement.TargetY = target.Y;
                     placement.WideSide = matched->WideSide;
                     const auto placed = CtrSingleScreenViewportFor(placement);
                     const float scale = placed.Scale;
@@ -1030,13 +1041,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     void ApplyUpperHudRelocation(const CtrTitleProfile::UpperHudRegion& r,
                                  uint8_t projWideRow,
                                  bool isPerspective) noexcept {
+        const float hudScale = HudScale();
+        const CtrScreenPoint target =
+            ScaleCtrHudCornerTarget(r.TargetX, r.TargetY, r.WideSide, hudScale);
         CtrUpperScreenPlacement placement{};
         placement.Moves = true;
-        placement.Scale = r.Scale;
+        placement.Scale = r.Scale * hudScale;
         placement.AnchorX = r.AnchorX;
         placement.AnchorY = r.AnchorY;
-        placement.TargetX = r.TargetX;
-        placement.TargetY = r.TargetY;
+        placement.TargetX = target.X;
+        placement.TargetY = target.Y;
         placement.WideSide = r.WideSide;
         const auto placed = CtrUpperScreenViewportFor(
             placement, isPerspective ? mWideFactor : 1.0F);
@@ -1083,15 +1097,19 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             return;
         }
         constexpr float kOverlapMargin = 2.0F;
+        const float hudScale = HudScale();
         for (uint8_t ri = 0U; ri < mLowerHudRegionCount; ++ri) {
             const auto& r = mLowerHudRegions[ri];
             if (!r.YieldToUpperUi) {
                 continue;
             }
-            const float dstLeft = r.TargetX + (r.SrcLeft - r.AnchorX) * r.Scale;
-            const float dstRight = r.TargetX + (r.SrcRight - r.AnchorX) * r.Scale;
-            const float dstTop = r.TargetY + (r.SrcTop - r.AnchorY) * r.Scale;
-            const float dstBottom = r.TargetY + (r.SrcBottom - r.AnchorY) * r.Scale;
+            const CtrScreenPoint target =
+                ScaleCtrHudCornerTarget(r.TargetX, r.TargetY, r.WideSide, hudScale);
+            const float scale = r.Scale * hudScale;
+            const float dstLeft = target.X + (r.SrcLeft - r.AnchorX) * scale;
+            const float dstRight = target.X + (r.SrcRight - r.AnchorX) * scale;
+            const float dstTop = target.Y + (r.SrcTop - r.AnchorY) * scale;
+            const float dstBottom = target.Y + (r.SrcBottom - r.AnchorY) * scale;
             if (right > dstLeft - kOverlapMargin && left < dstRight + kOverlapMargin &&
                 bottom > dstTop - kOverlapMargin && top < dstBottom + kOverlapMargin) {
                 mCurrentUpperUiOverlapMask |= static_cast<uint8_t>(1U << ri);
@@ -1114,6 +1132,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::array<CtrTitleProfile::UpperHudRegion, CtrTitleProfile::kMaxUpperHudRegions> mUpperHudRegions{};
     uint8_t mUpperHudRegionCount = 0U;
     std::atomic<bool> mUpperHudRelocateEnabled{true};
+    std::atomic<float> mHudScale{1.0F};
     std::atomic<bool> mFilterSkipsRightEye{false};
     bool mDebugLog = false;
     bool mDebugDumpThisPass = false;

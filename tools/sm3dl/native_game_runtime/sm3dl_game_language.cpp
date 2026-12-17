@@ -3,142 +3,663 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <fstream>
-#include <map>
-#include <set>
+#include <limits>
+#include <span>
 #include <stdexcept>
+#include <system_error>
+
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
 
 namespace Sm3dlNativeGame {
 namespace {
+
 using Bytes = std::vector<uint8_t>;
-uint32_t U32(const Bytes &b, size_t p) {
-  if (p > b.size() || b.size() - p < 4)
-    throw std::runtime_error("Truncated language metadata");
-  return uint32_t(b[p]) | uint32_t(b[p + 1]) << 8 | uint32_t(b[p + 2]) << 16 |
-         uint32_t(b[p + 3]) << 24;
-}
-uint64_t U64(const Bytes &b, size_t p) {
-  return U32(b, p) | uint64_t(U32(b, p + 4)) << 32;
-}
-std::string Name(const Bytes &b, size_t p, size_t n) {
-  if (n % 2 || p > b.size() || n > b.size() - p)
-    throw std::runtime_error("Invalid RomFS name extent");
-  std::string result;
-  for (size_t i = 0; i < n; i += 2) {
-    if (b[p + i + 1] || b[p + i] > 127)
-      return {}; // Localized resource keys are ASCII.
-    result += char(b[p + i]);
+
+constexpr uint32_t kInvalidRomFsOffset = 0xFFFFFFFFU;
+constexpr uint64_t kMaxRomFsMetadataBytes = 16U * 1024U * 1024U;
+
+void SetError(std::string *error, std::string_view text) noexcept {
+  if (error != nullptr) {
+    error->assign(text.data(), text.size());
   }
-  return result;
 }
-struct NativeLanguage {
-  const char *Directory;
+
+bool Has(std::span<const uint8_t> b, size_t at, size_t count) noexcept {
+  return at <= b.size() && count <= b.size() - at;
+}
+
+uint16_t Le16(std::span<const uint8_t> b, size_t at) noexcept {
+  return static_cast<uint16_t>(static_cast<uint16_t>(b[at]) |
+                               (static_cast<uint16_t>(b[at + 1U]) << 8U));
+}
+
+uint32_t Le32(std::span<const uint8_t> b, size_t at) noexcept {
+  return static_cast<uint32_t>(b[at]) |
+         (static_cast<uint32_t>(b[at + 1U]) << 8U) |
+         (static_cast<uint32_t>(b[at + 2U]) << 16U) |
+         (static_cast<uint32_t>(b[at + 3U]) << 24U);
+}
+
+uint64_t Le64(std::span<const uint8_t> b, size_t at) noexcept {
+  return static_cast<uint64_t>(Le32(b, at)) |
+         (static_cast<uint64_t>(Le32(b, at + 4U)) << 32U);
+}
+
+char ToLowerAscii(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool IsAsciiSpace(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
+         c == '\f';
+}
+
+std::string_view TrimAsciiWhitespace(std::string_view text) noexcept {
+  while (!text.empty() && IsAsciiSpace(text.front())) {
+    text.remove_prefix(1U);
+  }
+  while (!text.empty() && IsAsciiSpace(text.back())) {
+    text.remove_suffix(1U);
+  }
+  return text;
+}
+
+bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (ToLowerAscii(a[i]) != ToLowerAscii(b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool StartsWithIgnoreCase(std::string_view text,
+                          std::string_view prefix) noexcept {
+  return text.size() >= prefix.size() &&
+         EqualsIgnoreCase(text.substr(0U, prefix.size()), prefix);
+}
+
+bool EndsWithIgnoreCase(std::string_view text,
+                        std::string_view suffix) noexcept {
+  return text.size() >= suffix.size() &&
+         EqualsIgnoreCase(text.substr(text.size() - suffix.size()), suffix);
+}
+
+// RomFS names are UTF-16LE. Non-ASCII code units map to '?' so ASCII directory
+// and extension matching stays exact without rejecting valid non-ASCII files.
+std::optional<std::string> ReadRomFsAsciiName(std::span<const uint8_t> table,
+                                              size_t at,
+                                              size_t nameBytes) noexcept {
+  if ((nameBytes & 1U) != 0U || !Has(table, at, nameBytes)) {
+    return std::nullopt;
+  }
+  std::string name;
+  name.reserve(nameBytes / 2U);
+  for (size_t i = 0; i < nameBytes; i += 2U) {
+    const uint16_t codeUnit = Le16(table, at + i);
+    name.push_back(codeUnit < 128U && codeUnit != 0U
+                       ? static_cast<char>(codeUnit)
+                       : '?');
+  }
+  return name;
+}
+
+struct CanonicalLanguage {
   const char *Code;
   const char *Label;
   uint8_t SystemId;
 };
-// Native resource/QM slot order; CFG language IDs are a different enumeration.
-constexpr std::array<NativeLanguage, 9> kLanguages{{
-    {"00_JP_JAPANESE", "ja", "Japanese", 0},
-    {"01_US_ENGLISH", "en", "English", 1},
-    {"02_EU_ENGLISH", "en", "English", 1},
-    {"03_EU_GERMAN", "de", "Deutsch", 3},
-    {"04_EU_FRENCH", "fr", "Francais", 2},
-    {"05_US_FRENCH", "fr", "Francais", 2},
-    {"06_EU_SPANISH", "es", "Espanol", 5},
-    {"07_US_SPANISH", "es", "Espanol", 5},
-    {"08_EU_ITALIAN", "it", "Italiano", 4},
-}};
-} // namespace
 
-std::vector<GameLanguage> DetectGameLanguages(const std::filesystem::path &path,
-                                              uint64_t offset, uint64_t size) {
-  const auto fileSize = std::filesystem::file_size(path);
-  if (offset > fileSize)
-    throw std::runtime_error("RomFS offset outside file");
-  if (!size)
-    size = fileSize - offset;
-  if (size > fileSize - offset)
-    throw std::runtime_error("RomFS size outside file");
-  std::ifstream stream(path, std::ios::binary);
-  auto read = [&](uint64_t at, uint64_t count) {
-    if (at > size || count > size - at || count > 16 * 1024 * 1024)
-      throw std::runtime_error("RomFS language metadata outside image");
-    Bytes result(static_cast<size_t>(count));
-    stream.seekg(static_cast<std::streamoff>(offset + at));
-    if (!stream.read(reinterpret_cast<char *>(result.data()), result.size()))
-      throw std::runtime_error("Cannot read RomFS language metadata");
-    return result;
-  };
-  const auto magic = read(0, 4);
-  const uint64_t base = U32(magic, 0) == 0x43465649U ? 0x1000 : 0;
-  const auto header = read(base, 40);
-  if (U32(header, 0) != 40)
-    throw std::runtime_error("Invalid RomFS Level-3 header");
-  const auto dirs = read(base + U32(header, 12), U32(header, 16));
-  const auto files = read(base + U32(header, 28), U32(header, 32));
-  const uint64_t data = base + U32(header, 36);
-  std::map<uint32_t, std::pair<uint32_t, std::string>> directory;
-  for (size_t p = 0; p < dirs.size();) {
-    const auto n = U32(dirs, p + 20);
-    directory.emplace(static_cast<uint32_t>(p),
-                      std::make_pair(U32(dirs, p), Name(dirs, p + 24, n)));
-    p += (24ULL + n + 3) & ~size_t(3);
+enum CanonicalLangIndex : size_t {
+  kLangEn = 0,
+  kLangFr,
+  kLangDe,
+  kLangIt,
+  kLangEs,
+  kLangNl,
+  kLangPt,
+  kLangRu,
+  kLangJa,
+  kLangZhHans,
+  kLangZhHant,
+  kLangKo,
+  kCanonicalLanguageCount,
+};
+
+// Pure ASCII labels ensure ImGui's Latin-1 glyph range renders every entry
+// cleanly. Array order defines deterministic output order (English first).
+constexpr std::array<CanonicalLanguage, kCanonicalLanguageCount>
+    kCanonicalLanguages{{
+        {"en", "English", 1U},
+        {"fr", "French", 2U},
+        {"de", "German", 3U},
+        {"it", "Italian", 4U},
+        {"es", "Spanish", 5U},
+        {"nl", "Dutch", 8U},
+        {"pt", "Portuguese", 9U},
+        {"ru", "Russian", 10U},
+        {"ja", "Japanese", 0U},
+        {"zh-Hans", "Chinese", 6U},
+        {"zh-Hant", "Traditional Chinese", 11U},
+        {"ko", "Korean", 7U},
+    }};
+
+struct LocalizedDirEntry {
+  std::string_view Directory;
+  CanonicalLangIndex Language;
+};
+
+// Layout 1: SM3DL LocalizedData/<Dir> language directories.
+constexpr std::array<LocalizedDirEntry, 15> kLocalizedDataDirs{{
+    {"EuEnglish", kLangEn},
+    {"UsEnglish", kLangEn},
+    {"EuFrench", kLangFr},
+    {"UsFrench", kLangFr},
+    {"EuGerman", kLangDe},
+    {"EuItalian", kLangIt},
+    {"EuSpanish", kLangEs},
+    {"UsSpanish", kLangEs},
+    {"EuDutch", kLangNl},
+    {"EuPortuguese", kLangPt},
+    {"EuRussian", kLangRu},
+    {"JpJapanese", kLangJa},
+    {"CnSimpChinese", kLangZhHans},
+    {"TwTradChinese", kLangZhHant},
+    {"KrKorean", kLangKo},
+}};
+
+std::optional<CanonicalLangIndex>
+MatchSm3dlLocalizedDir(std::string_view dirName) noexcept {
+  for (const auto &entry : kLocalizedDataDirs) {
+    if (entry.Directory == dirName) {
+      return entry.Language;
+    }
   }
-  std::array<bool, 9> hud{}, menu{}, messages{};
-  for (size_t p = 0; p < files.size();) {
-    const auto n = U32(files, p + 28);
-    const auto name = Name(files, p + 32, n);
-    const auto parent = U32(files, p);
-    const auto payload = U64(files, p + 8), length = U64(files, p + 16);
-    if (data > size || payload > size - data || length > size - data - payload)
-      throw std::runtime_error("RomFS language payload outside image");
-    const auto dir = directory.find(parent);
-    if (dir != directory.end() && length) {
-      const auto owner = directory.find(dir->second.first);
-      if (owner != directory.end() && owner->second.second == "menu") {
-        for (size_t slot = 0; slot < kLanguages.size(); ++slot) {
-          if (dir->second.second != kLanguages[slot].Directory)
-            continue;
-          hud[slot] = hud[slot] || name == "hud_all00.ctxb";
-          menu[slot] = menu[slot] || name == "menu_file_select_parts00.ctxb";
+  return std::nullopt;
+}
+
+bool IsKnownRegionDir(std::string_view name) noexcept {
+  constexpr std::array<std::string_view, 12> kRegions{{
+      "EU", "US", "JP", "CN", "KR", "TW",
+      "EUR", "USA", "JPN", "CHN", "KOR", "TWN",
+  }};
+  for (const auto region : kRegions) {
+    if (EqualsIgnoreCase(name, region)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Layout 2: generic <Region>/<Region>_<Language> directories used by standard
+// multi-language 3DS titles (e.g. EU/EU_English, US/US_French, JP/JP_Japanese).
+std::optional<CanonicalLangIndex>
+MatchGenericRegionLanguage(std::string_view regionDir,
+                           std::string_view childDir) noexcept {
+  if (!IsKnownRegionDir(regionDir)) {
+    return std::nullopt;
+  }
+  if (childDir.size() <= regionDir.size() + 1U ||
+      !StartsWithIgnoreCase(childDir, regionDir) ||
+      childDir[regionDir.size()] != '_') {
+    return std::nullopt;
+  }
+  const std::string_view suffix = childDir.substr(regionDir.size() + 1U);
+  if (EqualsIgnoreCase(suffix, "English")) {
+    return kLangEn;
+  }
+  if (EqualsIgnoreCase(suffix, "French")) {
+    return kLangFr;
+  }
+  if (EqualsIgnoreCase(suffix, "German")) {
+    return kLangDe;
+  }
+  if (EqualsIgnoreCase(suffix, "Italian")) {
+    return kLangIt;
+  }
+  if (EqualsIgnoreCase(suffix, "Spanish")) {
+    return kLangEs;
+  }
+  if (EqualsIgnoreCase(suffix, "Dutch")) {
+    return kLangNl;
+  }
+  if (EqualsIgnoreCase(suffix, "Portuguese")) {
+    return kLangPt;
+  }
+  if (EqualsIgnoreCase(suffix, "Russian")) {
+    return kLangRu;
+  }
+  if (EqualsIgnoreCase(suffix, "Japanese")) {
+    return kLangJa;
+  }
+  if (EqualsIgnoreCase(suffix, "Korean")) {
+    return kLangKo;
+  }
+  if (EqualsIgnoreCase(suffix, "SimpChinese") ||
+      EqualsIgnoreCase(suffix, "SimplifiedChinese")) {
+    return kLangZhHans;
+  }
+  if (EqualsIgnoreCase(suffix, "TradChinese") ||
+      EqualsIgnoreCase(suffix, "TraditionalChinese")) {
+    return kLangZhHant;
+  }
+  if (EqualsIgnoreCase(suffix, "Chinese")) {
+    return (EqualsIgnoreCase(regionDir, "TW") ||
+            EqualsIgnoreCase(regionDir, "TWN"))
+               ? kLangZhHant
+               : kLangZhHans;
+  }
+  return std::nullopt;
+}
+
+struct RomFsView {
+  std::span<const uint8_t> DirTable;
+  std::span<const uint8_t> FileTable;
+  uint64_t DataBase = 0;
+  uint64_t ImageSize = 0;
+};
+
+template <typename Callback>
+void ForEachChildDir(const RomFsView &romfs, uint32_t parentDir,
+                     Callback &&callback) noexcept {
+  if (!Has(romfs.DirTable, parentDir, 24U)) {
+    return;
+  }
+  uint32_t child = Le32(romfs.DirTable, parentDir + 8U);
+  const size_t maxSteps = romfs.DirTable.size() / 24U;
+  for (size_t step = 0; child != kInvalidRomFsOffset && step < maxSteps;
+       ++step) {
+    if (child == 0U || child == parentDir || !Has(romfs.DirTable, child, 24U)) {
+      break;
+    }
+    const uint32_t nameBytes = Le32(romfs.DirTable, child + 20U);
+    const auto name =
+        ReadRomFsAsciiName(romfs.DirTable, child + 24U, nameBytes);
+    if (name.has_value() && !callback(child, std::string_view(*name))) {
+      break;
+    }
+    const uint32_t next = Le32(romfs.DirTable, child + 4U);
+    if (next == child) {
+      break;
+    }
+    child = next;
+  }
+}
+
+std::optional<uint32_t> FindChildDir(const RomFsView &romfs, uint32_t parentDir,
+                                     std::string_view targetName) noexcept {
+  std::optional<uint32_t> matched;
+  ForEachChildDir(romfs, parentDir,
+                  [&](uint32_t childOffset, std::string_view name) noexcept {
+                    if (name == targetName) {
+                      matched = childOffset;
+                      return false;
+                    }
+                    return true;
+                  });
+  return matched;
+}
+
+bool IsValidNonEmptyFilePayload(const RomFsView &romfs, uint64_t payloadOffset,
+                                uint64_t payloadLength) noexcept {
+  return payloadLength > 0U && romfs.DataBase <= romfs.ImageSize &&
+         payloadOffset <= romfs.ImageSize - romfs.DataBase &&
+         payloadLength <= romfs.ImageSize - romfs.DataBase - payloadOffset;
+}
+
+bool DirectoryHasMatchingFile(const RomFsView &romfs, uint32_t dirOffset,
+                              bool requireSzs, size_t maxDepth,
+                              size_t &remainingDirVisits) noexcept {
+  if (remainingDirVisits == 0U || !Has(romfs.DirTable, dirOffset, 24U)) {
+    return false;
+  }
+  --remainingDirVisits;
+
+  uint32_t file = Le32(romfs.DirTable, dirOffset + 12U);
+  const size_t maxFileSteps = romfs.FileTable.size() / 32U;
+  for (size_t step = 0; file != kInvalidRomFsOffset && step < maxFileSteps;
+       ++step) {
+    if (!Has(romfs.FileTable, file, 32U)) {
+      break;
+    }
+    const uint32_t nameBytes = Le32(romfs.FileTable, file + 28U);
+    const uint64_t payloadOffset = Le64(romfs.FileTable, file + 8U);
+    const uint64_t payloadLength = Le64(romfs.FileTable, file + 16U);
+    if (IsValidNonEmptyFilePayload(romfs, payloadOffset, payloadLength)) {
+      if (!requireSzs) {
+        if ((nameBytes & 1U) == 0U &&
+            Has(romfs.FileTable, file + 32U, nameBytes)) {
+          return true;
+        }
+      } else {
+        const auto fileName =
+            ReadRomFsAsciiName(romfs.FileTable, file + 32U, nameBytes);
+        if (fileName.has_value() && EndsWithIgnoreCase(*fileName, ".szs")) {
+          return true;
         }
       }
     }
-    if (name.ends_with(".qm")) {
-      if (length < 16)
-        throw std::runtime_error("Truncated QM language table");
-      const auto qm = read(data + payload, 16);
-      const uint32_t count = U32(qm, 8);
-      const uint64_t tableEnd = 16ULL + uint64_t(count) * 96;
-      if (U32(qm, 0) != 0x4d51 || U32(qm, 4) != 4 || U32(qm, 12) || !count ||
-          count > 100000 || tableEnd > length)
-        throw std::runtime_error("Invalid QM language table");
-      const auto table = read(data + payload, tableEnd);
-      for (uint32_t i = 0; i < count; ++i)
-        for (size_t slot = 0; slot < 9; ++slot) {
-          const size_t field = 16 + size_t(i) * 96 + 16 + slot * 8;
-          const auto start = U32(table, field), bytes = U32(table, field + 4);
-          if (bool(start) != bool(bytes) ||
-              (start && (start < tableEnd || uint64_t(start) + bytes > length)))
-            throw std::runtime_error("QM language payload outside file");
-          messages[slot] = messages[slot] || bytes != 0;
-        }
+    const uint32_t next = Le32(romfs.FileTable, file + 4U);
+    if (next == file) {
+      break;
     }
-    p += (32ULL + n + 3) & ~size_t(3);
+    file = next;
   }
-  std::vector<GameLanguage> result;
-  std::set<std::string> seen;
-  for (size_t slot = 0; slot < 9; ++slot)
-    if (hud[slot] && menu[slot] && messages[slot]) {
-      const auto &lang = kLanguages[slot];
-      if (seen.insert(lang.Code).second)
-        result.push_back({lang.Code, lang.Label, lang.SystemId});
+
+  if (maxDepth == 0U) {
+    return false;
+  }
+  bool found = false;
+  ForEachChildDir(romfs, dirOffset,
+                  [&](uint32_t childOffset, std::string_view) noexcept {
+                    if (DirectoryHasMatchingFile(romfs, childOffset, requireSzs,
+                                                 maxDepth - 1U,
+                                                 remainingDirVisits)) {
+                      found = true;
+                      return false;
+                    }
+                    return true;
+                  });
+  return found;
+}
+
+bool HasSm3dlLocalizedAssets(const RomFsView &romfs,
+                             uint32_t langDirOffset) noexcept {
+  const auto hasSzsInSubdir = [&](std::string_view subdirName) noexcept {
+    const auto subdir = FindChildDir(romfs, langDirOffset, subdirName);
+    if (!subdir.has_value()) {
+      return false;
     }
-  if (result.empty())
-    throw std::runtime_error(
-        "No complete SM3DL menu/message language found in RomFS");
+    size_t visitBudget =
+        std::min<size_t>(romfs.DirTable.size() / 24U + 1U, 4096U);
+    return DirectoryHasMatchingFile(romfs, *subdir, /*requireSzs=*/true,
+                                    /*maxDepth=*/4U, visitBudget);
+  };
+  return hasSzsInSubdir("LayoutData") || hasSzsInSubdir("MessageData");
+}
+
+std::vector<GameLanguage> CollectCanonicalLanguages(
+    const std::array<bool, kCanonicalLanguageCount> &found) noexcept {
+  std::vector<GameLanguage> result;
+  for (size_t i = 0; i < kCanonicalLanguages.size(); ++i) {
+    if (!found[i]) {
+      continue;
+    }
+    const auto &lang = kCanonicalLanguages[i];
+    result.push_back(GameLanguage{lang.Code, lang.Label, lang.SystemId});
+  }
   return result;
+}
+
+std::vector<GameLanguage>
+DetectSm3dlLocalizedDataLayout(const RomFsView &romfs) noexcept {
+  const auto localizedRoot = FindChildDir(romfs, 0U, "LocalizedData");
+  if (!localizedRoot.has_value()) {
+    return {};
+  }
+  std::array<bool, kCanonicalLanguageCount> found{};
+  ForEachChildDir(romfs, *localizedRoot,
+                  [&](uint32_t langDirOffset, std::string_view name) noexcept {
+                    const auto lang = MatchSm3dlLocalizedDir(name);
+                    if (lang.has_value() &&
+                        HasSm3dlLocalizedAssets(romfs, langDirOffset)) {
+                      found[*lang] = true;
+                    }
+                    return true;
+                  });
+  return CollectCanonicalLanguages(found);
+}
+
+std::vector<GameLanguage>
+DetectGenericRegionLayout(const RomFsView &romfs) noexcept {
+  std::array<bool, kCanonicalLanguageCount> found{};
+  ForEachChildDir(
+      romfs, 0U,
+      [&](uint32_t regionDirOffset, std::string_view regionName) noexcept {
+        if (!IsKnownRegionDir(regionName)) {
+          return true;
+        }
+        ForEachChildDir(
+            romfs, regionDirOffset,
+            [&](uint32_t langDirOffset, std::string_view childName) noexcept {
+              const auto lang =
+                  MatchGenericRegionLanguage(regionName, childName);
+              if (!lang.has_value()) {
+                return true;
+              }
+              size_t visitBudget =
+                  std::min<size_t>(romfs.DirTable.size() / 24U + 1U, 4096U);
+              if (DirectoryHasMatchingFile(romfs, langDirOffset,
+                                           /*requireSzs=*/false,
+                                           /*maxDepth=*/8U, visitBudget)) {
+                found[*lang] = true;
+              }
+              return true;
+            });
+        return true;
+      });
+  return CollectCanonicalLanguages(found);
+}
+
+} // namespace
+
+std::vector<GameLanguage>
+TryDetectGameLanguages(const std::filesystem::path &romfs, uint64_t offset,
+                       uint64_t size, std::string *error) noexcept {
+  if (error != nullptr) {
+    error->clear();
+  }
+  std::error_code fsError;
+  if (!std::filesystem::is_regular_file(romfs, fsError) || fsError) {
+    SetError(error, "RomFS path is not a readable regular file");
+    return {};
+  }
+  const uint64_t fileSize = std::filesystem::file_size(romfs, fsError);
+  if (fsError) {
+    SetError(error, "Cannot inspect RomFS file size");
+    return {};
+  }
+  if (offset > fileSize) {
+    SetError(error, "RomFS offset outside file");
+    return {};
+  }
+  if (size == 0U) {
+    size = fileSize - offset;
+  } else if (size > fileSize - offset) {
+    SetError(error, "RomFS size outside file");
+    return {};
+  }
+
+  std::ifstream stream(romfs, std::ios::binary);
+  if (!stream) {
+    SetError(error, "Cannot open RomFS image");
+    return {};
+  }
+
+  const auto read = [&](uint64_t at, uint64_t count) noexcept
+      -> std::optional<Bytes> {
+    if (at > size || count > size - at || count > kMaxRomFsMetadataBytes) {
+      return std::nullopt;
+    }
+    Bytes bytes(static_cast<size_t>(count));
+    if (count == 0U) {
+      return bytes;
+    }
+    const uint64_t absPos = offset + at;
+    if (absPos >
+        static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+      return std::nullopt;
+    }
+    stream.clear();
+    stream.seekg(static_cast<std::streamoff>(absPos), std::ios::beg);
+    if (!stream || !stream.read(reinterpret_cast<char *>(bytes.data()),
+                                static_cast<std::streamsize>(bytes.size()))) {
+      return std::nullopt;
+    }
+    return bytes;
+  };
+
+  uint64_t level3 = 0U;
+  if (const auto magic = read(0U, 4U);
+      magic.has_value() && std::memcmp(magic->data(), "IVFC", 4U) == 0) {
+    const auto head = read(0U, 0x60U);
+    if (!head.has_value()) {
+      SetError(error, "Truncated IVFC header");
+      return {};
+    }
+    const uint32_t masterHashSize = Le32(*head, 0x08U);
+    const uint32_t blockBits = Le32(*head, 0x4CU);
+    if (blockBits > 30U) {
+      SetError(error, "Invalid IVFC block size");
+      return {};
+    }
+    const uint64_t block = uint64_t{1} << blockBits;
+    level3 = (0x60ULL + uint64_t{masterHashSize} + block - 1ULL) &
+             ~(block - 1ULL);
+  }
+
+  const auto header = read(level3, 40U);
+  if (!header.has_value() || Le32(*header, 0U) != 40U) {
+    SetError(error, "Invalid RomFS Level-3 header");
+    return {};
+  }
+
+  const uint64_t dirTableOffset = Le32(*header, 12U);
+  const uint64_t dirTableLength = Le32(*header, 16U);
+  const uint64_t fileTableOffset = Le32(*header, 28U);
+  const uint64_t fileTableLength = Le32(*header, 32U);
+  const uint64_t fileDataOffset = Le32(*header, 36U);
+  if (dirTableOffset > size - level3 || fileTableOffset > size - level3 ||
+      fileDataOffset > size - level3) {
+    SetError(error, "RomFS tables outside image");
+    return {};
+  }
+
+  const auto dirs = read(level3 + dirTableOffset, dirTableLength);
+  const auto files = read(level3 + fileTableOffset, fileTableLength);
+  if (!dirs.has_value() || !files.has_value()) {
+    SetError(error, "RomFS metadata tables outside image");
+    return {};
+  }
+  if (dirs->size() < 24U) {
+    SetError(error, "RomFS directory table too small");
+    return {};
+  }
+
+  const RomFsView view{*dirs, *files, level3 + fileDataOffset, size};
+  auto languages = DetectSm3dlLocalizedDataLayout(view);
+  if (languages.empty()) {
+    languages = DetectGenericRegionLayout(view);
+  }
+  if (languages.empty()) {
+    SetError(error, "No supported game language found in RomFS");
+  }
+  return languages;
+}
+
+std::vector<GameLanguage> DetectGameLanguages(const std::filesystem::path &romfs,
+                                              uint64_t offset, uint64_t size) {
+  std::string error;
+  auto languages = TryDetectGameLanguages(romfs, offset, size, &error);
+  if (languages.empty()) {
+    throw std::runtime_error(
+        error.empty() ? "No supported game language found in RomFS" : error);
+  }
+  return languages;
+}
+
+std::optional<uint8_t>
+MapSwitchSetLanguageToCtrSystemId(int32_t switchSetLanguage) noexcept {
+  switch (switchSetLanguage) {
+  case 0:  // SetLanguage_JA
+    return 0U;
+  case 1:  // SetLanguage_ENUS
+  case 12: // SetLanguage_ENGB
+    return 1U;
+  case 2:  // SetLanguage_FR
+  case 13: // SetLanguage_FRCA
+    return 2U;
+  case 3:  // SetLanguage_DE
+    return 3U;
+  case 4:  // SetLanguage_IT
+    return 4U;
+  case 5:  // SetLanguage_ES
+  case 14: // SetLanguage_ES419
+    return 5U;
+  case 6:  // SetLanguage_ZHCN
+  case 15: // SetLanguage_ZHHANS
+    return 6U;
+  case 7:  // SetLanguage_KO
+    return 7U;
+  case 8:  // SetLanguage_NL
+    return 8U;
+  case 9:  // SetLanguage_PT
+  case 17: // SetLanguage_PTBR
+    return 9U;
+  case 10: // SetLanguage_RU
+    return 10U;
+  case 11: // SetLanguage_ZHTW
+  case 16: // SetLanguage_ZHHANT
+    return 11U;
+  default:
+    return std::nullopt;
+  }
+}
+
+std::optional<uint8_t> QuerySwitchSystemLanguageId() noexcept {
+#if defined(__SWITCH__)
+  if (R_FAILED(setInitialize())) {
+    return std::nullopt;
+  }
+  u64 languageCode = 0;
+  const Result getRc = setGetSystemLanguage(&languageCode);
+  SetLanguage lang = SetLanguage_ENUS;
+  const Result makeRc =
+      R_SUCCEEDED(getRc) ? setMakeLanguage(languageCode, &lang) : getRc;
+  setExit();
+  if (R_FAILED(makeRc)) {
+    return std::nullopt;
+  }
+  return MapSwitchSetLanguageToCtrSystemId(static_cast<int32_t>(lang));
+#else
+  return std::nullopt;
+#endif
+}
+
+GameLanguage ResolveGameLanguage(
+    const std::vector<GameLanguage> &available, std::string_view configuredCode,
+    std::optional<uint8_t> systemLanguageId) noexcept {
+  const std::string_view trimmed = TrimAsciiWhitespace(configuredCode);
+  if (!trimmed.empty() && !EqualsIgnoreCase(trimmed, "auto")) {
+    for (const auto &lang : available) {
+      if (lang.Code == trimmed) {
+        return lang;
+      }
+    }
+  }
+  if (systemLanguageId.has_value()) {
+    for (const auto &lang : available) {
+      if (lang.SystemId == *systemLanguageId) {
+        return lang;
+      }
+    }
+  }
+  for (const auto &lang : available) {
+    if (lang.Code == "en" || lang.SystemId == 1U) {
+      return lang;
+    }
+  }
+  if (!available.empty()) {
+    return available.front();
+  }
+  return GameLanguage{"en", "English", 1U};
 }
 
 static std::string LegacyGameLanguageFormat() {
@@ -163,13 +684,16 @@ nlohmann::json GameLanguageDocument(const std::vector<GameLanguage> &languages,
           {"available", entries},
           {"selected", supported ? selected : languages.front().Code}};
 }
-GameLanguageSettings::GameLanguageSettings(std::filesystem::path path,
-                                           std::vector<GameLanguage> available,
-                                           std::filesystem::path earlierPath)
+GameLanguageSettings::GameLanguageSettings(
+    std::filesystem::path path, std::vector<GameLanguage> available,
+    std::filesystem::path earlierPath, std::optional<uint8_t> defaultSystemId)
     : mPath(std::move(path)), mAvailable(std::move(available)) {
-  if (mAvailable.empty())
-    throw std::runtime_error("Empty game language list");
-  mSelected = mAvailable.front().Code;
+  if (mAvailable.empty()) {
+    mAvailable.push_back(GameLanguage{"en", "English", 1U});
+  }
+  mSelected = defaultSystemId.has_value()
+                  ? ResolveGameLanguage(mAvailable, {}, defaultSystemId).Code
+                  : mAvailable.front().Code;
   // No exception may be thrown while this file is read: it is read at every
   // start, and on the Switch build a thrown exception ends the program even
   // when it is caught (seen in Ryujinx on 2026-12-04 with this file in an

@@ -6,6 +6,8 @@
 #include "starboard_title_hooks.h"
 #if defined(__SWITCH__)
 #include "fast/sm3dl/debug_menu.h"
+#include "starboard_hd_rumble.h"
+#include <cstdlib>
 #include <mutex>
 #include <switch.h>
 #endif
@@ -209,6 +211,53 @@ SwitchSixAxisReader &SwitchSixAxis() {
   return reader;
 }
 
+void ObserveSwitchActiveNpadForRumble() noexcept {
+  constexpr s32 kStickThreshold = 8000;
+  const auto hasInput = [](const HidNpadCommonState& st) noexcept -> bool {
+    if ((st.attributes & HidNpadAttribute_IsConnected) == 0U) return false;
+    if (st.buttons != 0U) return true;
+    return std::abs(st.analog_stick_l.x) > kStickThreshold ||
+           std::abs(st.analog_stick_l.y) > kStickThreshold ||
+           std::abs(st.analog_stick_r.x) > kStickThreshold ||
+           std::abs(st.analog_stick_r.y) > kStickThreshold;
+  };
+  bool hhActive = false;
+  if ((hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld) != 0U) {
+    HidNpadHandheldState hh{};
+    if (hidGetNpadStatesHandheld(HidNpadIdType_Handheld, &hh, 1) > 0 && hasInput(hh)) {
+      hhActive = true;
+    }
+  }
+  bool no1Active = false;
+  const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
+  if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U) {
+    HidNpadFullKeyState fk{};
+    if (hidGetNpadStatesFullKey(HidNpadIdType_No1, &fk, 1) > 0 && hasInput(fk)) {
+      no1Active = true;
+    }
+  } else if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U) {
+    HidNpadJoyDualState jd{};
+    if (hidGetNpadStatesJoyDual(HidNpadIdType_No1, &jd, 1) > 0 && hasInput(jd)) {
+      no1Active = true;
+    }
+  } else if ((no1Style & HidNpadStyleTag_NpadJoyLeft) != 0U) {
+    HidNpadJoyLeftState jl{};
+    if (hidGetNpadStatesJoyLeft(HidNpadIdType_No1, &jl, 1) > 0 && hasInput(jl)) {
+      no1Active = true;
+    }
+  } else if ((no1Style & HidNpadStyleTag_NpadJoyRight) != 0U) {
+    HidNpadJoyRightState jr{};
+    if (hidGetNpadStatesJoyRight(HidNpadIdType_No1, &jr, 1) > 0 && hasInput(jr)) {
+      no1Active = true;
+    }
+  }
+  if (hhActive && !no1Active) {
+    StarboardCtr::HdRumble::NotifyActiveInputHandheld(true);
+  } else if (no1Active && !hhActive) {
+    StarboardCtr::HdRumble::NotifyActiveInputHandheld(false);
+  }
+}
+
 } // namespace
 #endif
 
@@ -293,6 +342,9 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
 #endif
   }();
   if (directPoll) SDL_GameControllerUpdate();
+#if defined(__SWITCH__)
+  ObserveSwitchActiveNpadForRumble();
+#endif
   const uint64_t configRev = controls.RevisionFast();
   const bool configChanged = pollingState.CachedConfigRevision != configRev;
   if (configChanged) {

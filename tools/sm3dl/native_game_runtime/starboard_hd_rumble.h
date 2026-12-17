@@ -222,6 +222,15 @@ void TriggerPreset(HdRumblePreset preset,
                    float rightGain = 1.0F,
                    bool allowWhilePaused = false) noexcept;
 
+// Records whether the player's most recent button/stick input came from Switch
+// Handheld rails (true) or an external Player 1 controller (false), so HD
+// Rumble follows the controller actively in the player's hands.
+void NotifyActiveInputHandheld(bool isHandheld) noexcept;
+
+// Marks Switch vibration device handles for lazy re-initialization on the next
+// active haptic cue (e.g. after sleep/wake or focus resume).
+void NotifySwitchResume() noexcept;
+
 // Advances envelopes and pushes Switch LRA vibration values (once per host
 // frame). Safe no-op on desktop builds aside from advancing mixer state.
 void TickHostFrame(float dtSeconds) noexcept;

@@ -33,10 +33,10 @@ struct PresetSample {
 [[nodiscard]] float PresetDurationSeconds(HdRumblePreset preset) noexcept {
     switch (preset) {
     case HdRumblePreset::None:            return 0.0F;
-    case HdRumblePreset::MicroTick:       return 0.022F;
-    case HdRumblePreset::CoinSparkle:     return 0.048F;
-    case HdRumblePreset::LightTap:        return 0.032F;
-    case HdRumblePreset::CrispSnap:       return 0.038F;
+    case HdRumblePreset::MicroTick:       return 0.032F;
+    case HdRumblePreset::CoinSparkle:     return 0.062F;
+    case HdRumblePreset::LightTap:        return 0.044F;
+    case HdRumblePreset::CrispSnap:       return 0.048F;
     case HdRumblePreset::MediumImpact:    return 0.064F;
     case HdRumblePreset::HeavyThud:       return 0.110F;
     case HdRumblePreset::BreakShatter:    return 0.095F;
@@ -44,9 +44,9 @@ struct PresetSample {
     case HdRumblePreset::DamageHit:       return 0.145F;
     case HdRumblePreset::PowerUpSweep:    return 0.200F;
     case HdRumblePreset::GoalFanfare:     return 0.280F;
-    case HdRumblePreset::WallClink:       return 0.044F;
+    case HdRumblePreset::WallClink:       return 0.052F;
     case HdRumblePreset::WarpShimmer:     return 0.160F;
-    case HdRumblePreset::SettingsConfirm: return 0.030F;
+    case HdRumblePreset::SettingsConfirm: return 0.038F;
     }
     return 0.0F;
 }
@@ -223,17 +223,25 @@ struct RuntimeState {
     HdRumbleMixer Mixer;
     std::atomic<uint8_t> StrengthAtomic{static_cast<uint8_t>(RumbleStrength::Normal)};
     std::atomic<int> DebugLevelAtomic{0};
+    // -1 = unknown, 0 = external No1 controller, 1 = handheld rails.
+    std::atomic<int> PreferHandheldAtomic{-1};
     bool Configured = false;
+    bool NeedsReinit = false;
 
 #if defined(__SWITCH__)
+    static constexpr uint32_t kReinitThrottleTicks = 30U;
+
     struct DeviceGroup {
         std::array<HidVibrationDeviceHandle, 2> Handles{};
         s32 Count = 0;
         bool Initialized = false;
+        bool HasMotor = false;
         bool Active = false;
+        uint32_t LastInitAttemptTick = 0U;
+        bool HasAttemptedInit = false;
     };
 
-    bool SwitchInitTried = false;
+    uint32_t SwitchTickCount = 0U;
     DeviceGroup Handheld{};
     DeviceGroup FullKey{};
     DeviceGroup JoyDual{};
@@ -241,24 +249,104 @@ struct RuntimeState {
     DeviceGroup JoyRight{};
     int LastActiveGroup = -1;
 
-    static void InitGroup(DeviceGroup& group, s32 count,
-                          HidNpadIdType id, HidNpadStyleTag style) noexcept {
-        if (group.Initialized) return;
-        if (R_SUCCEEDED(hidInitializeVibrationDevices(group.Handles.data(), count, id, style))) {
-            group.Count = count;
-            group.Initialized = true;
-            group.Active = false;
-        }
+    static void ResetGroupState(DeviceGroup& group) noexcept {
+        group.Count = 0;
+        group.Initialized = false;
+        group.HasMotor = false;
+        group.Active = false;
+        group.HasAttemptedInit = false;
     }
 
-    void EnsureSwitchInitializedLocked() noexcept {
-        if (SwitchInitTried) return;
-        SwitchInitTried = true;
-        InitGroup(Handheld, 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
-        InitGroup(FullKey, 2, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey);
-        InitGroup(JoyDual, 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
-        InitGroup(JoyLeft, 1, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft);
-        InitGroup(JoyRight, 1, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyRight);
+    static bool IsHandheldConnected() noexcept {
+        if ((hidGetNpadStyleSet(HidNpadIdType_Handheld) &
+             HidNpadStyleTag_NpadHandheld) == 0U) {
+            return false;
+        }
+        HidNpadHandheldState state{};
+        return hidGetNpadStatesHandheld(HidNpadIdType_Handheld, &state, 1U) > 0U &&
+               (state.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U;
+    }
+
+    static bool IsFullKeyConnected() noexcept {
+        if ((hidGetNpadStyleSet(HidNpadIdType_No1) &
+             HidNpadStyleTag_NpadFullKey) == 0U) {
+            return false;
+        }
+        HidNpadFullKeyState state{};
+        return hidGetNpadStatesFullKey(HidNpadIdType_No1, &state, 1U) > 0U &&
+               (state.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U;
+    }
+
+    static bool IsJoyDualConnected() noexcept {
+        if ((hidGetNpadStyleSet(HidNpadIdType_No1) &
+             HidNpadStyleTag_NpadJoyDual) == 0U) {
+            return false;
+        }
+        HidNpadJoyDualState state{};
+        constexpr u32 kJoyDualConnectedMask =
+            static_cast<u32>(HidNpadAttribute_IsConnected) |
+            static_cast<u32>(HidNpadAttribute_IsLeftConnected) |
+            static_cast<u32>(HidNpadAttribute_IsRightConnected);
+        return hidGetNpadStatesJoyDual(HidNpadIdType_No1, &state, 1U) > 0U &&
+               (state.attributes & kJoyDualConnectedMask) != 0U;
+    }
+
+    static bool IsJoyLeftConnected() noexcept {
+        if ((hidGetNpadStyleSet(HidNpadIdType_No1) &
+             HidNpadStyleTag_NpadJoyLeft) == 0U) {
+            return false;
+        }
+        HidNpadJoyLeftState state{};
+        return hidGetNpadStatesJoyLeft(HidNpadIdType_No1, &state, 1U) > 0U &&
+               (state.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U;
+    }
+
+    static bool IsJoyRightConnected() noexcept {
+        if ((hidGetNpadStyleSet(HidNpadIdType_No1) &
+             HidNpadStyleTag_NpadJoyRight) == 0U) {
+            return false;
+        }
+        HidNpadJoyRightState state{};
+        return hidGetNpadStatesJoyRight(HidNpadIdType_No1, &state, 1U) > 0U &&
+               (state.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U;
+    }
+
+    bool EnsureGroupReadyLocked(DeviceGroup& group, s32 count,
+                                HidNpadIdType id, HidNpadStyleTag style) noexcept {
+        if (group.Initialized && group.HasMotor) {
+            return true;
+        }
+        if (group.HasAttemptedInit &&
+            (SwitchTickCount - group.LastInitAttemptTick) < kReinitThrottleTicks) {
+            return false;
+        }
+        group.HasAttemptedInit = true;
+        group.LastInitAttemptTick = SwitchTickCount;
+        group.Initialized = false;
+        group.HasMotor = false;
+        group.Count = 0;
+        group.Active = false;
+
+        if (R_FAILED(hidInitializeVibrationDevices(group.Handles.data(), count, id, style))) {
+            return false;
+        }
+        bool hasMotor = false;
+        for (s32 i = 0; i < count; ++i) {
+            HidVibrationDeviceInfo info{};
+            if (R_SUCCEEDED(hidGetVibrationDeviceInfo(
+                    group.Handles[static_cast<size_t>(i)], &info)) &&
+                info.type != static_cast<u32>(HidVibrationDeviceType_Unknown)) {
+                hasMotor = true;
+            }
+        }
+        if (!hasMotor) {
+            return false;
+        }
+        group.Count = count;
+        group.Initialized = true;
+        group.HasMotor = true;
+        group.Active = false;
+        return true;
     }
 
     static HidVibrationValue ToLibnx(const HdRumbleMotorValues& m) noexcept {
@@ -284,8 +372,13 @@ struct RuntimeState {
         if (!force && !group.Active) return;
         const HidVibrationValue zero = NeutralLibnx();
         const std::array<HidVibrationValue, 2> vals{zero, zero};
-        (void)hidSendVibrationValues(group.Handles.data(), vals.data(), group.Count);
+        const Result rc =
+            hidSendVibrationValues(group.Handles.data(), vals.data(), group.Count);
         group.Active = false;
+        if (R_FAILED(rc)) {
+            group.Initialized = false;
+            group.HasMotor = false;
+        }
     }
 
     void ZeroAllGroupsLocked(bool force) noexcept {
@@ -298,7 +391,23 @@ struct RuntimeState {
     }
 
     void SendToSwitchLocked(const HdRumbleFrame& frame) noexcept {
-        EnsureSwitchInitializedLocked();
+        ++SwitchTickCount;
+        if (NeedsReinit) {
+            NeedsReinit = false;
+            ResetGroupState(Handheld);
+            ResetGroupState(FullKey);
+            ResetGroupState(JoyDual);
+            ResetGroupState(JoyLeft);
+            ResetGroupState(JoyRight);
+            LastActiveGroup = -1;
+        }
+
+        if (frame.IsSilent()) {
+            if (LastActiveGroup != -1) {
+                ZeroAllGroupsLocked(false);
+            }
+            return;
+        }
 
         bool permitted = true;
         if (R_SUCCEEDED(hidIsVibrationPermitted(&permitted)) && !permitted) {
@@ -306,27 +415,87 @@ struct RuntimeState {
             return;
         }
 
-        // Mirror SwitchSixAxisReader priority: Player 1 external controller first
-        // (Pro Controller, detached Joy-Con pair, single Joy-Con), then handheld.
-        const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
-        const u32 hhStyle = hidGetNpadStyleSet(HidNpadIdType_Handheld);
+        const bool hhConn = IsHandheldConnected();
+        const bool fullKeyConn = IsFullKeyConnected();
+        const bool joyDualConn = IsJoyDualConnected();
+        const bool joyLeftConn = IsJoyLeftConnected();
+        const bool joyRightConn = IsJoyRightConnected();
+        const bool anyNo1Conn =
+            fullKeyConn || joyDualConn || joyLeftConn || joyRightConn;
+
+        // Clear cached handles for disconnected inactive controllers so
+        // reattaching or re-pairing re-initializes cleanly on next active cue.
+        if (!hhConn && !Handheld.Active) ResetGroupState(Handheld);
+        if (!fullKeyConn && !FullKey.Active) ResetGroupState(FullKey);
+        if (!joyDualConn && !JoyDual.Active) ResetGroupState(JoyDual);
+        if (!joyLeftConn && !JoyLeft.Active) ResetGroupState(JoyLeft);
+        if (!joyRightConn && !JoyRight.Active) ResetGroupState(JoyRight);
+
         int groupIdx = -1;
         DeviceGroup* target = nullptr;
-        if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U && FullKey.Initialized) {
-            groupIdx = 1;
-            target = &FullKey;
-        } else if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U && JoyDual.Initialized) {
-            groupIdx = 2;
-            target = &JoyDual;
-        } else if ((no1Style & HidNpadStyleTag_NpadJoyLeft) != 0U && JoyLeft.Initialized) {
-            groupIdx = 3;
-            target = &JoyLeft;
-        } else if ((no1Style & HidNpadStyleTag_NpadJoyRight) != 0U && JoyRight.Initialized) {
-            groupIdx = 4;
-            target = &JoyRight;
-        } else if ((hhStyle & HidNpadStyleTag_NpadHandheld) != 0U && Handheld.Initialized) {
-            groupIdx = 0;
-            target = &Handheld;
+        const auto tryHandheld = [&]() noexcept -> bool {
+            if (hhConn &&
+                EnsureGroupReadyLocked(Handheld, 2, HidNpadIdType_Handheld,
+                                       HidNpadStyleTag_NpadHandheld)) {
+                groupIdx = 0;
+                target = &Handheld;
+                return true;
+            }
+            return false;
+        };
+        const auto tryNo1 = [&]() noexcept -> bool {
+            if (fullKeyConn &&
+                EnsureGroupReadyLocked(FullKey, 2, HidNpadIdType_No1,
+                                       HidNpadStyleTag_NpadFullKey)) {
+                groupIdx = 1;
+                target = &FullKey;
+                return true;
+            }
+            if (joyDualConn &&
+                EnsureGroupReadyLocked(JoyDual, 2, HidNpadIdType_No1,
+                                       HidNpadStyleTag_NpadJoyDual)) {
+                groupIdx = 2;
+                target = &JoyDual;
+                return true;
+            }
+            if (joyLeftConn &&
+                EnsureGroupReadyLocked(JoyLeft, 1, HidNpadIdType_No1,
+                                       HidNpadStyleTag_NpadJoyLeft)) {
+                groupIdx = 3;
+                target = &JoyLeft;
+                return true;
+            }
+            if (joyRightConn &&
+                EnsureGroupReadyLocked(JoyRight, 1, HidNpadIdType_No1,
+                                       HidNpadStyleTag_NpadJoyRight)) {
+                groupIdx = 4;
+                target = &JoyRight;
+                return true;
+            }
+            return false;
+        };
+
+        const int preferHandheld =
+            PreferHandheldAtomic.load(std::memory_order_relaxed);
+        if (preferHandheld == 1) {
+            if (!tryHandheld()) {
+                (void)tryNo1();
+            }
+        } else if (preferHandheld == 0) {
+            if (!tryNo1()) {
+                (void)tryHandheld();
+            }
+        } else {
+            if (appletGetOperationMode() == AppletOperationMode_Handheld &&
+                hhConn && !anyNo1Conn) {
+                if (!tryHandheld()) {
+                    (void)tryNo1();
+                }
+            } else {
+                if (!tryNo1()) {
+                    (void)tryHandheld();
+                }
+            }
         }
 
         if (LastActiveGroup != -1 && LastActiveGroup != groupIdx) {
@@ -335,15 +504,12 @@ struct RuntimeState {
         if (target == nullptr) {
             return;
         }
-        if (frame.IsSilent()) {
-            ZeroGroup(*target, false);
-            return;
-        }
 
+        Result sendRc = 0;
         if (target->Count == 2) {
             const std::array<HidVibrationValue, 2> vals{
                 ToLibnx(frame.Left), ToLibnx(frame.Right)};
-            (void)hidSendVibrationValues(target->Handles.data(), vals.data(), 2);
+            sendRc = hidSendVibrationValues(target->Handles.data(), vals.data(), 2);
         } else {
             // Single Joy-Con: merge L/R magnitudes cleanly.
             HdRumbleMotorValues mono{};
@@ -356,7 +522,14 @@ struct RuntimeState {
                                 ? frame.Left.FreqHigh
                                 : frame.Right.FreqHigh;
             const HidVibrationValue val = ToLibnx(SanitizeMotor(mono));
-            (void)hidSendVibrationValue(target->Handles[0], &val);
+            sendRc = hidSendVibrationValue(target->Handles[0], &val);
+        }
+        if (R_FAILED(sendRc)) {
+            target->Initialized = false;
+            target->HasMotor = false;
+            target->Active = false;
+            LastActiveGroup = -1;
+            return;
         }
         target->Active = true;
         LastActiveGroup = groupIdx;
@@ -466,17 +639,18 @@ bool ComputeStereoHapticGains(
     float ruleGainScale,
     float* outLeft,
     float* outRight) noexcept {
-    const float gl = std::isfinite(dspGainLeft) ? std::max(0.0F, dspGainLeft) : 0.0F;
-    const float gr = std::isfinite(dspGainRight) ? std::max(0.0F, dspGainRight) : 0.0F;
+    // Use magnitudes so phase-inverted negative 3DS surround gains stay active.
+    const float gl = std::isfinite(dspGainLeft) ? std::fabs(dspGainLeft) : 0.0F;
+    const float gr = std::isfinite(dspGainRight) ? std::fabs(dspGainRight) : 0.0F;
     const float peak = std::max(gl, gr);
-    if (peak < 0.02F || !(ruleGainScale > 0.0F)) {
+    if (peak < 0.012F || !(ruleGainScale > 0.0F)) {
         if (outLeft != nullptr) *outLeft = 0.0F;
         if (outRight != nullptr) *outRight = 0.0F;
         return false;
     }
-    // Distance attenuation curve: keep full punch for normal near-field SFX
-    // (peak >= 0.45) and smoothly taper off distant background audio.
-    const float distanceScale = std::clamp(std::sqrt(peak / 0.45F), 0.25F, 1.0F);
+    // Distance attenuation curve calibrated for quadratic 3DS sound-archive
+    // voice volumes: deliver crisp near-field punch while tapering distant SFX.
+    const float distanceScale = std::clamp(std::sqrt(peak / 0.22F), 0.38F, 1.0F);
     // Preserve clear Left/Right tactile panning while keeping a subtle 0.35
     // cross-feed floor so handheld / Pro Controller feels cohesive.
     const float normL = gl / peak;
@@ -589,6 +763,8 @@ HdRumbleFrame HdRumbleMixer::Advance(float dtSeconds) noexcept {
     float leftLowFreq = kNeutralFreqLowHz, leftHighFreq = kNeutralFreqHighHz;
     float rightLowFreq = kNeutralFreqLowHz, rightHighFreq = kNeutralFreqHighHz;
 
+    const float effectiveDt = (dt > 0.0F) ? dt : 0.016F;
+
     for (auto& voice : mVoices) {
         if (!voice.Active) {
             continue;
@@ -597,14 +773,32 @@ HdRumbleFrame HdRumbleMixer::Advance(float dtSeconds) noexcept {
             voice.Active = false;
             continue;
         }
-        // Sample at the midpoint of the current frame slice so newly triggered
-        // presets emit their attack immediately on frame 0 with zero lag frame.
-        const float sampleTime =
-            (dt > 0.0F) ? std::min(voice.ElapsedSec + 0.5F * dt,
-                                   voice.DurationSec - 1e-5F)
-                        : voice.ElapsedSec;
-        const PresetSample sample =
-            EvaluatePreset(voice.Preset, sampleTime, voice.DurationSec);
+        // Multi-point interior slice peak sampling so short pulses and multi-pip
+        // envelopes cannot be skipped at 30 Hz, during frame hitches, or on a
+        // 0-dt focus-resume tick.
+        const float sliceStart = voice.ElapsedSec;
+        const float sliceEnd =
+            std::min(voice.ElapsedSec + effectiveDt, voice.DurationSec);
+        PresetSample sample{};
+        if (sliceEnd > sliceStart) {
+            constexpr int kSliceSamples = 4;
+            const float sliceSpan = sliceEnd - sliceStart;
+            for (int s = 0; s < kSliceSamples; ++s) {
+                const float frac =
+                    (static_cast<float>(s) + 0.5F) / static_cast<float>(kSliceSamples);
+                const float sampleTime = sliceStart + sliceSpan * frac;
+                const PresetSample pt =
+                    EvaluatePreset(voice.Preset, sampleTime, voice.DurationSec);
+                if (pt.AmpLow > sample.AmpLow) {
+                    sample.AmpLow = pt.AmpLow;
+                    sample.FreqLow = pt.FreqLow;
+                }
+                if (pt.AmpHigh > sample.AmpHigh) {
+                    sample.AmpHigh = pt.AmpHigh;
+                    sample.FreqHigh = pt.FreqHigh;
+                }
+            }
+        }
 
         const float ll = sample.AmpLow * voice.LeftGain * strengthGain;
         const float lh = sample.AmpHigh * voice.LeftGain * strengthGain;
@@ -632,6 +826,22 @@ HdRumbleFrame HdRumbleMixer::Advance(float dtSeconds) noexcept {
         if (voice.ElapsedSec >= voice.DurationSec) {
             voice.Active = false;
         }
+    }
+
+    // Gentle tactile LRA floor: lift non-trivial quiet cues uniformly so they
+    // remain perceptible on hardware LRAs while preserving stereo balance,
+    // strength monotonicity, and exact zero silence on inactive motors/tails.
+    const float framePeak = std::max(
+        std::max(leftLowMax, leftHighMax),
+        std::max(rightLowMax, rightHighMax));
+    const float floorThreshold = 0.015F * strengthGain;
+    const float minTactile = 0.085F * strengthGain;
+    if (framePeak > floorThreshold && framePeak < minTactile) {
+        const float boost = minTactile / framePeak;
+        leftLowMax *= boost;
+        leftHighMax *= boost;
+        rightLowMax *= boost;
+        rightHighMax *= boost;
     }
 
     HdRumbleFrame out{};
@@ -776,6 +986,16 @@ void TriggerPreset(HdRumblePreset preset,
     auto& st = State();
     std::lock_guard lock(st.Mutex);
     (void)st.Mixer.Trigger(preset, leftGain, rightGain, 0U, 0U, allowWhilePaused);
+}
+
+void NotifyActiveInputHandheld(bool isHandheld) noexcept {
+    State().PreferHandheldAtomic.store(isHandheld ? 1 : 0, std::memory_order_relaxed);
+}
+
+void NotifySwitchResume() noexcept {
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    st.NeedsReinit = true;
 }
 
 void TickHostFrame(float dtSeconds) noexcept {

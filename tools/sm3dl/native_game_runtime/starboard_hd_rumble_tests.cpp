@@ -116,6 +116,162 @@ void TestStereoGains() {
     Require(ComputeStereoHapticGains(0.6F, 0.6F, 1.0F, &nearL, &nearR), "near audible");
     Require(ComputeStereoHapticGains(0.08F, 0.08F, 1.0F, &farL, &farR), "far audible");
     Require(farL < nearL * 0.7F, "distant SFX attenuated");
+
+    // Negative phase-inverted surround gains must never be zeroed out.
+    float posL = 0.0F, posR = 0.0F, negL = 0.0F, negR = 0.0F;
+    Require(ComputeStereoHapticGains(0.35F, 0.35F, 1.0F, &posL, &posR), "positive surround audible");
+    Require(ComputeStereoHapticGains(-0.35F, -0.35F, 1.0F, &negL, &negR),
+            "negative phase-inverted surround audible");
+    Require(std::fabs(posL - negL) < 1e-5F && std::fabs(posR - negR) < 1e-5F,
+            "negative surround gain matches positive magnitude");
+
+    Require(ComputeStereoHapticGains(-0.40F, 0.0F, 1.0F, &negL, &negR),
+            "asymmetric negative surround audible");
+    Require(negL > negR * 2.0F && negR >= 0.30F,
+            "asymmetric negative surround preserves left panning and cross-feed");
+
+    // Quadratic archive volume calibration: cutoff at 0.012, strong near-field
+    // punch around 0.09-0.26, and 0.38 floor for quiet audible cues.
+    Require(!ComputeStereoHapticGains(0.011F, 0.011F, 1.0F, &l, &r),
+            "below 0.012 cutoff suppressed");
+    Require(ComputeStereoHapticGains(0.015F, 0.015F, 1.0F, &l, &r),
+            "quiet 0.015 cue passes cutoff");
+    Require(l >= 0.37F && r >= 0.37F, "quiet audible cue respects 0.38 distance floor");
+
+    Require(ComputeStereoHapticGains(0.09F, 0.09F, 1.0F, &l, &r),
+            "typical 0.09 quadratic volume audible");
+    Require(l > 0.60F && r > 0.60F, "0.09 quadratic volume retains crisp punch");
+}
+
+void TestSlicePeakSamplingAndLowCadence() {
+    constexpr std::array<HdRumblePreset, 14> kPresets{
+        HdRumblePreset::MicroTick,       HdRumblePreset::CoinSparkle,
+        HdRumblePreset::LightTap,        HdRumblePreset::CrispSnap,
+        HdRumblePreset::MediumImpact,    HdRumblePreset::HeavyThud,
+        HdRumblePreset::BreakShatter,    HdRumblePreset::Explosion,
+        HdRumblePreset::DamageHit,       HdRumblePreset::PowerUpSweep,
+        HdRumblePreset::GoalFanfare,     HdRumblePreset::WallClink,
+        HdRumblePreset::WarpShimmer,     HdRumblePreset::SettingsConfirm,
+    };
+
+    // 30 Hz cadence (dt = 33.3 ms): every preset must fire cleanly on frame 0
+    // and decay to exact silence without skipping short envelopes.
+    for (HdRumblePreset preset : kPresets) {
+        HdRumbleMixer mixer;
+        mixer.SetStrength(RumbleStrength::Normal);
+        Require(mixer.Trigger(preset, 1.0F, 1.0F), "30 Hz trigger preset");
+        const HdRumbleFrame first = mixer.Advance(0.0333F);
+        CheckMotorBounds(first.Left, HdRumblePresetName(preset));
+        CheckMotorBounds(first.Right, HdRumblePresetName(preset));
+        Require(!first.IsSilent(), "30 Hz frame 0 never drops short preset");
+        float peak = std::max(first.Left.AmpLow, first.Left.AmpHigh);
+        for (int step = 0; step < 12; ++step) {
+            const HdRumbleFrame f = mixer.Advance(0.0333F);
+            CheckMotorBounds(f.Left, HdRumblePresetName(preset));
+            CheckMotorBounds(f.Right, HdRumblePresetName(preset));
+            peak = std::max(peak, std::max(f.Left.AmpLow, f.Left.AmpHigh));
+        }
+        Require(peak >= 0.06F, "30 Hz preset reaches felt peak amplitude");
+        Require(mixer.Advance(0.0333F).IsSilent() && mixer.ActiveVoiceCount() == 0U,
+                "30 Hz preset decays to exact silence");
+    }
+
+    // 60 ms frame hitch: even the shortest presets must emit strong output
+    // instead of clamping midpoint sampling to u = 1.0 (zero).
+    for (HdRumblePreset preset : kPresets) {
+        HdRumbleMixer mixer;
+        mixer.SetStrength(RumbleStrength::Normal);
+        Require(mixer.Trigger(preset, 1.0F, 1.0F), "60 ms hitch trigger preset");
+        const HdRumbleFrame hitch = mixer.Advance(0.060F);
+        CheckMotorBounds(hitch.Left, HdRumblePresetName(preset));
+        CheckMotorBounds(hitch.Right, HdRumblePresetName(preset));
+        Require(!hitch.IsSilent(), "60 ms hitch never drops preset");
+    }
+
+    // Zero-dt tick (e.g. focus resume): emits immediate non-silent sample
+    // without advancing voice time or dropping the voice.
+    for (HdRumblePreset preset :
+         {HdRumblePreset::MicroTick, HdRumblePreset::CoinSparkle,
+          HdRumblePreset::SettingsConfirm}) {
+        HdRumbleMixer mixer;
+        mixer.SetStrength(RumbleStrength::Normal);
+        Require(mixer.Trigger(preset, 1.0F, 1.0F), "0-dt trigger preset");
+        const HdRumbleFrame zeroDt = mixer.Advance(0.0F);
+        CheckMotorBounds(zeroDt.Left, HdRumblePresetName(preset));
+        CheckMotorBounds(zeroDt.Right, HdRumblePresetName(preset));
+        Require(!zeroDt.IsSilent(), "0-dt tick emits immediate attack");
+        Require(mixer.ElapsedSeconds() == 0.0 && mixer.ActiveVoiceCount() == 1U,
+                "0-dt tick does not advance mixer clock or expire voice");
+    }
+
+    // CoinSparkle at 30 Hz: must never land in the inter-pip silent gap and
+    // must deliver both the first and brighter second metallic pips.
+    {
+        HdRumbleMixer mixer;
+        mixer.SetStrength(RumbleStrength::Normal);
+        Require(mixer.Trigger(HdRumblePreset::CoinSparkle, 1.0F, 1.0F),
+                "CoinSparkle 30 Hz trigger");
+        const HdRumbleFrame f0 = mixer.Advance(0.0333F);
+        const HdRumbleFrame f1 = mixer.Advance(0.0333F);
+        const HdRumbleFrame f2 = mixer.Advance(0.0333F);
+        CheckMotorBounds(f0.Left, "CoinSparkle 30Hz f0");
+        CheckMotorBounds(f1.Left, "CoinSparkle 30Hz f1");
+        Require(f0.Left.AmpHigh >= 0.15F, "CoinSparkle 30 Hz frame 0 delivers first pip");
+        Require(f1.Left.AmpHigh >= 0.20F, "CoinSparkle 30 Hz frame 1 delivers second pip");
+        Require(f1.Left.FreqHigh > f0.Left.FreqHigh,
+                "CoinSparkle 30 Hz second pip steps up to brighter frequency");
+        Require(f2.IsSilent() && mixer.ActiveVoiceCount() == 0U,
+                "CoinSparkle 30 Hz ends cleanly after second pip");
+    }
+}
+
+void TestTactileFloorAndQuadraticPeakOutput() {
+    // Low quadratic DSP peak (0.09F) must produce felt LRA output at 60 Hz & 30 Hz.
+    float gL = 0.0F, gR = 0.0F;
+    Require(ComputeStereoHapticGains(0.09F, 0.09F, 1.0F, &gL, &gR),
+            "0.09 DSP peak passes stereo gain computation");
+    for (const float dt : {0.016F, 0.0333F}) {
+        HdRumbleMixer mixer;
+        mixer.SetStrength(RumbleStrength::Normal);
+        Require(mixer.Trigger(HdRumblePreset::MicroTick, gL, gR),
+                "trigger low-peak MicroTick");
+        const HdRumbleFrame f = mixer.Advance(dt);
+        CheckMotorBounds(f.Left, "low-peak MicroTick");
+        CheckMotorBounds(f.Right, "low-peak MicroTick");
+        const float peak = std::max(f.Left.AmpLow, f.Left.AmpHigh);
+        Require(peak >= 0.085F * RumbleStrengthGain(RumbleStrength::Normal) - 1e-4F,
+                "0.09 quadratic peak produces felt tactile output");
+    }
+
+    // Tactile floor lifts quiet non-trivial cues while preserving stereo ratio,
+    // exact zero on silent motors, and strict Off < Light < Normal < Strong order.
+    auto quietPeakFor = [](RumbleStrength s, float rightGain, HdRumbleFrame* outFrame) {
+        HdRumbleMixer m;
+        m.SetStrength(s);
+        (void)m.Trigger(HdRumblePreset::MicroTick, 0.15F, rightGain);
+        const HdRumbleFrame f = m.Advance(0.016F);
+        if (outFrame != nullptr) *outFrame = f;
+        return std::max(f.Left.AmpLow, f.Left.AmpHigh);
+    };
+    HdRumbleFrame stereoFrame{};
+    const float qOff = quietPeakFor(RumbleStrength::Off, 0.075F, nullptr);
+    const float qLight = quietPeakFor(RumbleStrength::Light, 0.075F, nullptr);
+    const float qNormal = quietPeakFor(RumbleStrength::Normal, 0.075F, &stereoFrame);
+    const float qStrong = quietPeakFor(RumbleStrength::Strong, 0.075F, nullptr);
+    Require(qOff == 0.0F && qLight > 0.035F && qLight < qNormal && qNormal < qStrong,
+            "tactile-floored quiet cues stay strictly monotonic across strengths");
+    Require(qNormal >= 0.085F * RumbleStrengthGain(RumbleStrength::Normal) - 1e-4F,
+            "tactile floor lifts quiet active cue to felt minimum");
+    Require(stereoFrame.Left.AmpHigh > stereoFrame.Right.AmpHigh * 1.8F,
+            "tactile floor preserves stereo panning ratio");
+
+    HdRumbleFrame oneSided{};
+    (void)quietPeakFor(RumbleStrength::Normal, 0.0F, &oneSided);
+    CheckMotorBounds(oneSided.Left, "one-sided tactile floor left");
+    CheckMotorBounds(oneSided.Right, "one-sided tactile floor right");
+    Require(oneSided.Left.AmpHigh >= 0.085F * RumbleStrengthGain(RumbleStrength::Normal) - 1e-4F &&
+                oneSided.Right.IsSilent(),
+            "tactile floor keeps silent motor strictly zero");
 }
 
 void TestAllPresetsAndBounds() {
@@ -218,14 +374,18 @@ void TestRuntimeRoutingWithTitleHooks() {
 
     HdRumble::SetStrength(RumbleStrength::Normal);
     HdRumble::SetPaused(false);
+    HdRumble::NotifyActiveInputHandheld(true);
+    HdRumble::NotifySwitchResume();
     DspVoiceStartInfo info{};
     info.WaveformHash = 0xCAFEBABE12345678ULL;
     info.Format = 2U;
     info.SampleLength = 4096U;
-    info.GainLeft = 0.9F;
-    info.GainRight = 0.9F;
+    info.GainLeft = -0.25F;
+    info.GainRight = 0.25F;
     HdRumble::OnDspVoiceStart(info);
     HdRumble::TickHostFrame(0.016F);
+    HdRumble::NotifyActiveInputHandheld(false);
+    HdRumble::TickHostFrame(0.0333F);
     HdRumble::Shutdown();
 
     SetTitleHooks(previous);
@@ -238,6 +398,8 @@ int main() {
     TestParseAndLookup();
     TestStereoGains();
     TestAllPresetsAndBounds();
+    TestSlicePeakSamplingAndLowCadence();
+    TestTactileFloorAndQuadraticPeakOutput();
     TestStrengthCooldownPauseAndPolyphony();
     TestRuntimeRoutingWithTitleHooks();
     if (gFailures != 0) {

@@ -234,14 +234,60 @@ void NativeA32WindowSession::Setup() {
   picaFrontend.SetDiagnosticHistoryEnabled(false);
   picaCompositionDomain =
       Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Unknown;
-  // sm3dl_game_language.json: the builds before the rename wrote
-  // game_language.json in their own format beside it; it is read once and left
-  // as it is, so the fallback NRO (an earlier build) keeps starting.
+  // Detect languages from the mounted RomFS without throwing (Switch builds
+  // must not throw C++ exceptions at boot). Auto follows Nintendo Switch
+  // system language unless overridden by config/language (or SM3DL_LANGUAGE),
+  // skipping system-language lookup on deterministic benchmarks/timelines.
+  std::string langDetectError;
+  auto detectedLanguages = Sm3dlNativeGame::TryDetectGameLanguages(
+      manifest->RomFsImagePath, manifest->RomFsImageOffset,
+      manifest->RomFsImageSize, &langDetectError);
+  if (detectedLanguages.empty()) {
+    detectedLanguages.push_back({"en", "English", 1U});
+  }
+  const bool deterministicLangRun =
+      launch.Host.ThroughputBenchmark || !launch.Host.InputTimelinePath.empty();
+  const std::optional<uint8_t> switchSystemLang =
+      deterministicLangRun ? std::nullopt
+                           : Sm3dlNativeGame::QuerySwitchSystemLanguageId();
+  std::string configuredLanguageCode;
+#if defined(__SWITCH__)
+  {
+    std::ifstream langFile(titleHooks.Identity.SwitchConfigPath("language"),
+                           std::ios::binary);
+    if (langFile) {
+      std::getline(langFile, configuredLanguageCode);
+    }
+  }
+  const std::filesystem::path languageJsonPath =
+      titleHooks.Identity.SwitchConfigPath("sm3dl_game_language.json");
+  const std::filesystem::path legacyLanguageJsonPath =
+      titleHooks.Identity.SwitchConfigPath("game_language.json");
+#else
+  if (const char* envLang = std::getenv("SM3DL_LANGUAGE"); envLang != nullptr) {
+    configuredLanguageCode = envLang;
+  }
+  const std::filesystem::path languageJsonPath =
+      std::filesystem::path(launch.Host.ConfigurationPath).parent_path() /
+      "sm3dl_game_language.json";
+  const std::filesystem::path legacyLanguageJsonPath =
+      std::filesystem::path(launch.Host.ConfigurationPath).parent_path() /
+      "game_language.json";
+#endif
+  const Sm3dlNativeGame::GameLanguage activeLanguage =
+      Sm3dlNativeGame::ResolveGameLanguage(
+          detectedLanguages, configuredLanguageCode, switchSystemLang);
   languageSettings = std::make_shared<Sm3dlNativeGame::GameLanguageSettings>(
-      std::filesystem::path(launch.Host.ConfigurationPath).parent_path() / "sm3dl_game_language.json",
-      std::vector<Sm3dlNativeGame::GameLanguage>{{"en", "English", 1U}},
-      std::filesystem::path(launch.Host.ConfigurationPath).parent_path() / "game_language.json");
-  hostConfig.SystemLanguage = languageSettings->SystemId();
+      languageJsonPath, detectedLanguages, legacyLanguageJsonPath,
+      activeLanguage.SystemId);
+  hostConfig.SystemLanguage = activeLanguage.SystemId;
+  std::fprintf(stderr,
+               "SM3DL_LANGUAGE detected=%zu configured=%s active=%s(%u) switch_sys=%d\n",
+               detectedLanguages.size(),
+               configuredLanguageCode.empty() ? "auto" : configuredLanguageCode.c_str(),
+               activeLanguage.Code.c_str(),
+               static_cast<unsigned>(activeLanguage.SystemId),
+               switchSystemLang.has_value() ? static_cast<int>(*switchSystemLang) : -1);
   hostConfig.ResourceLimitValues = manifest->ResourceLimitValues;
   hostConfig.TitleId = manifest->TitleId;
   hostConfig.ResourceCurrentValues = manifest->ResourceCurrentValues;
@@ -1200,9 +1246,20 @@ void NativeA32WindowSession::Setup() {
     Sm3dlNativeGame::SettingsMenuRuntime::SetGatewayCheatContext(
         manifest->TitleId, codeStart, codeEnd);
   }
+  Sm3dlNativeGame::SettingsMenuRuntime::SetGameLanguageContext(
+      detectedLanguages, activeLanguage.Code, activeLanguage.Label);
   Sm3dlNativeGame::SettingsMenuRuntime::Init(manifest->RomFsImagePath,
                                              manifest->RomFsImageOffset,
                                              manifest->RomFsImageSize);
+  {
+    const float initialHudScale = Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
+    if (singleScreenComposerStorage.has_value()) {
+      singleScreenComposerStorage->SetHudScale(initialHudScale);
+    }
+    if (widescreenFilterStorage.has_value()) {
+      widescreenFilterStorage->SetHudScale(initialHudScale);
+    }
+  }
 #if defined(__SWITCH__)
   WriteSwitchBootStage("opengl_renderer_initialized");
 #else

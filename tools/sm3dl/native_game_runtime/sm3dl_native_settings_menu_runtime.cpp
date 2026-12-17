@@ -167,6 +167,12 @@ struct State {
     uint32_t GatewayCodeEnd = 0U;
     int BottomScreenStyle = 0; // 0 = centred overlay / modal only, 1 = corner PiP / minimap
     bool HudOverlay = true;
+    bool DockedMode = true;
+    int HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+    int HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+    std::vector<GameLanguage> AvailableLanguages;
+    std::string ActiveBootLanguageCode = "en";
+    std::string ActiveBootLanguageLabel = "English";
     bool PauseGame = true;
     bool MiiEditorRequested = false;
     int MiiEditorPendingFrames = 0;
@@ -587,6 +593,37 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("hud_overlay", "HUD overlay", Applies::Now, on, 0U, std::string("0")));
     }
     {
+        // Corner-anchored HUD size multiplier, remembered separately for
+        // handheld (config/hud_scale_handheld) and docked (config/hud_scale_docked)
+        // with fallback to legacy config/hud_scale.
+        auto& st = Get();
+        const auto legacy = ReadSetting("hud_scale", "SM3DL_HUD_SCALE");
+        const auto hhText = ReadSetting("hud_scale_handheld", "SM3DL_HUD_SCALE_HANDHELD");
+        const auto dockedText = ReadSetting("hud_scale_docked", "SM3DL_HUD_SCALE_DOCKED");
+        st.HudScaleHandheldIdx = static_cast<int>(
+            hhText.has_value() ? ParseCtrHudScaleIndex(*hhText)
+                               : (legacy.has_value() ? ParseCtrHudScaleIndex(*legacy)
+                                                     : kCtrHudDefaultScaleIndex));
+        st.HudScaleDockedIdx = static_cast<int>(
+            dockedText.has_value() ? ParseCtrHudScaleIndex(*dockedText)
+                                   : (legacy.has_value() ? ParseCtrHudScaleIndex(*legacy)
+                                                         : kCtrHudDefaultScaleIndex));
+        Row row;
+        row.Key = "hud_scale";
+        // Persisted manually in Apply() to hud_scale_docked or hud_scale_handheld.
+        row.File.clear();
+        row.Label = "HUD size";
+        row.When = Applies::Now;
+        row.Values = {
+            {"Compact", std::string("compact"), 0U},
+            {"Normal", std::nullopt, 0U},
+            {"Large", std::string("large"), 0U},
+            {"Extra large", std::string("xlarge"), 0U},
+        };
+        row.Configured = row.Current = st.DockedMode ? st.HudScaleDockedIdx : st.HudScaleHandheldIdx;
+        rows.push_back(std::move(row));
+    }
+    {
         // Bottom screen layout for dual-screen titles with CenteredOverlay:
         // - Titles with native LowerHudRegions: "Map display" ("Modal only" / "Corner minimap").
         // - Other dual-screen titles: "Bottom screen" ("Overlay" / "Corner").
@@ -629,13 +666,14 @@ std::vector<Row> MakeRows() {
     rows.push_back(OnOff("sky_last", "Sky after solid ground", Applies::Now,
                          OnUnlessZero(ReadSetting("sky_last", "SM3DL_SKY_LAST")), Ab::kSkyLast));
     {
-        // off / on (half-step lead: half a step sooner, nothing extrapolated) / full (1).
+        // 60 FPS visual lead: Smooth (0, pure delay) / Balanced (default, half-step lead,
+        // zero extrapolation) / Low (1, full lead cutting 1 frame of 60 FPS delay).
         Row row;
         row.Key = row.File = "fps60_lead";
-        row.Label = "Shorter input delay";
+        row.Label = "Input latency";
         row.When = Applies::Now;
-        // Half-step lead ("on") is the default: "off" writes 0, "on" removes the file.
-        row.Values = {{"Off", std::string("0"), 0U}, {"On", std::nullopt, Ab::kHalfLead}, {"Full", std::string("1"), Ab::kLead}};
+        // Half-step lead ("Balanced") is the default: "Smooth" writes 0, "Balanced" removes the file.
+        row.Values = {{"Smooth", std::string("0"), 0U}, {"Balanced", std::nullopt, Ab::kHalfLead}, {"Low", std::string("1"), Ab::kLead}};
         const auto text = ReadSetting("fps60_lead", "SM3DL_FPS60_LEAD");
         int value = 1;
         if (text.has_value()) {
@@ -649,9 +687,16 @@ std::vector<Row> MakeRows() {
         row.Configured = row.Current = value;
         rows.push_back(std::move(row));
     }
-    rows.push_back(OnOff("input_frame_delay", "Read input later", Applies::Now,
-                         OnUnlessZero(ReadSetting("input_frame_delay", "SM3DL_INPUT_FRAME_DELAY")),
-                         Ab::kFrameDelay));
+    {
+        const auto text = ReadSetting("input_frame_delay", "SM3DL_INPUT_FRAME_DELAY");
+#if defined(__SWITCH__)
+        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
+#else
+        const bool on = text.has_value() && !text->empty() && (*text)[0] == '1';
+#endif
+        rows.push_back(OnOff("input_frame_delay", "Read input later", Applies::Now,
+                             on, Ab::kFrameDelay, std::string("0")));
+    }
     {
         // No file = auto since 2026-11-29 (the console keeps the pass where it
         // measures it faster): auto removes the file. The row sets the mode
@@ -859,6 +904,44 @@ std::vector<Row> MakeRows() {
                              std::nullopt, text.has_value() && !text->empty() ? *text : std::string("8")));
     }
     {
+        // Multi-language selector (hidden on single-language dumps): Auto follows
+        // Switch system language (or falls back to English/first available).
+        const auto& available = Get().AvailableLanguages;
+        if (available.size() > 1U) {
+            Row row;
+            row.Key = row.File = "language";
+            row.Label = "Language";
+            row.When = Applies::NextStart;
+            row.Values.reserve(available.size() + 1U);
+            row.Values.push_back({"Auto", std::nullopt, 0U});
+            for (const auto& lang : available) {
+                row.Values.push_back({lang.Label, lang.Code, 0U});
+            }
+            int current = 0;
+            if (const auto text = ReadSetting("language", "SM3DL_LANGUAGE"); text.has_value()) {
+                std::string trimmed = *text;
+                while (!trimmed.empty() &&
+                       (trimmed.back() == '\r' || trimmed.back() == '\n' ||
+                        trimmed.back() == ' ' || trimmed.back() == '\t')) {
+                    trimmed.pop_back();
+                }
+                size_t start = 0U;
+                while (start < trimmed.size() && (trimmed[start] == ' ' || trimmed[start] == '\t')) {
+                    ++start;
+                }
+                trimmed.erase(0U, start);
+                for (size_t i = 0U; i < available.size(); ++i) {
+                    if (available[i].Code == trimmed) {
+                        current = static_cast<int>(i + 1U);
+                        break;
+                    }
+                }
+            }
+            row.Configured = row.Current = current;
+            rows.push_back(std::move(row));
+        }
+    }
+    {
         Row row;
         row.Key = row.File = "mii";
         row.Label = "Active Mii";
@@ -987,6 +1070,9 @@ std::vector<Row> MakeRows() {
     if (hasHudOverlay) {
         placements.push_back({"hud_overlay", "Display", "Relocate floating HUD elements onto the wide screen"});
     }
+    if (singleScreen || hasHudOverlay) {
+        placements.push_back({"hud_scale", "Display", "Adjust the size of on-screen HUD elements"});
+    }
     if (native60 || (!singleScreen && profile.BottomScreenCenteredOverlay)) {
         placements.push_back({"bottom_screen_style", "Display",
                               hasLowerHud ? "Choose between modal map or corner minimap"
@@ -998,6 +1084,9 @@ std::vector<Row> MakeRows() {
     // --- Controls ---
     if (hasRumble) {
         placements.push_back({"rumble", "Controls", "Controller vibration strength"});
+    }
+    if (!native60) {
+        placements.push_back({"fps60_lead", "Controls", "Balanced is default, Low cuts 1 frame of 60 FPS delay"});
     }
     if (singleScreen) {
         placements.push_back({"camera_zoom", "Controls", "Adjust how far back the camera sits"});
@@ -1033,6 +1122,9 @@ std::vector<Row> MakeRows() {
     }
 
     // --- System ---
+    if (Get().AvailableLanguages.size() > 1U) {
+        placements.push_back({"language", "System", "Game language (applies on next launch)"});
+    }
     if (showMii) {
         placements.push_back({"mii", "System", ""});
 #if defined(__SWITCH__)
@@ -1708,6 +1800,22 @@ void Apply(State& state, const Change& change) {
         }
     }
     if (row.Key == "hud_overlay") state.HudOverlay = row.Current == 1;
+    if (row.Key == "hud_scale") {
+        const int clamped = std::clamp(row.Current, 0, static_cast<int>(kCtrHudScalePresetCount) - 1);
+        const char* modeFile = state.DockedMode ? "hud_scale_docked" : "hud_scale_handheld";
+        if (state.DockedMode) {
+            state.HudScaleDockedIdx = clamped;
+        } else {
+            state.HudScaleHandheldIdx = clamped;
+        }
+        if (!state.ConfigDirectory.empty()) {
+            WriteSettingFile(state.ConfigDirectory + modeFile, state.TheMenu.FileText(change.RowIndex));
+        }
+        std::string value = row.Values[static_cast<size_t>(clamped)].Name;
+        std::replace(value.begin(), value.end(), ' ', '_');
+        state.LogLines.push_back(std::string(modeFile) + "=" + value);
+        return;
+    }
     if (row.Key == "bottom_screen_style") state.BottomScreenStyle = row.Current;
     if (row.Key == "interp_weak_pairs") SetSm3dlPicaVisualWeakPairPolicy(row.Current);
     if (row.Key == "depth_prepass") SetSm3dlPicaDepthPrepassMenuValue(row.Current);
@@ -2648,7 +2756,9 @@ void DrawMenu(State& state, float width, float height) {
         } else if (cat == "Cheats") {
             catNote = "Optional gameplay modifiers and custom cheats";
         } else if (cat == "System") {
-            catNote = "Mii selection and software updates";
+            catNote = state.AvailableLanguages.size() > 1U
+                          ? "Language, Mii selection, and software updates"
+                          : "Mii selection and software updates";
         }
         const float accentW = std::max(3.0F, std::round(height * 0.0032F));
         const float accentH = std::round(noteSize * 0.92F);
@@ -2680,6 +2790,22 @@ void DrawMenu(State& state, float width, float height) {
             dynamicNote = "Use custom HD textures from the textures folder";
 #endif
             note = dynamicNote.c_str();
+        }
+        if (rows[selected].Key == "hud_scale") {
+            note = state.DockedMode
+                       ? "HUD size in docked mode"
+                       : "HUD size in handheld mode";
+        }
+        if (rows[selected].Key == "language") {
+            if (rows[selected].Current != rows[selected].Configured) {
+                note = "Restart the game to apply the new language";
+            } else if (rows[selected].Current == 0) {
+                dynamicNote = "Follow Switch system language (active: " +
+                              state.ActiveBootLanguageLabel + ")";
+                note = dynamicNote.c_str();
+            } else {
+                note = "Game language (applies on next launch)";
+            }
         }
         if (rows[selected].Key == "mii") {
             note = StarboardCtr::MiiBridge::HasBridgeMiis()
@@ -3024,6 +3150,15 @@ void DrawUpdateToast(State& state, float width, float height, float bottomHudLif
 
 } // namespace
 
+void SetGameLanguageContext(std::vector<GameLanguage> available,
+                            std::string activeBootCode,
+                            std::string activeBootLabel) {
+    State& state = Get();
+    state.AvailableLanguages = std::move(available);
+    state.ActiveBootLanguageCode = activeBootCode.empty() ? "en" : std::move(activeBootCode);
+    state.ActiveBootLanguageLabel = activeBootLabel.empty() ? "English" : std::move(activeBootLabel);
+}
+
 void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart, uint32_t codeEnd) {
     State& state = Get();
     state.GatewayTitleId = titleId;
@@ -3038,6 +3173,11 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     State& state = Get();
     if (state.Initialised) return;
     state.Initialised = true;
+#if defined(__SWITCH__)
+    state.DockedMode = (appletGetOperationMode() == AppletOperationMode_Console);
+#else
+    state.DockedMode = true;
+#endif
     {
         const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
         std::filesystem::path cheatsDir;
@@ -3606,6 +3746,20 @@ bool InvertGyroX() { return Get().InvertGyroX; }
 bool InvertGyroY() { return Get().InvertGyroY; }
 int BottomScreenStyle() { return Get().BottomScreenStyle; }
 bool HudOverlayOn() { return Get().HudOverlay; }
+float HudScale() {
+    const State& state = Get();
+    const int idx = state.DockedMode ? state.HudScaleDockedIdx : state.HudScaleHandheldIdx;
+    return CtrHudScaleForIndex(static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(kCtrHudScalePresetCount) - 1)));
+}
+void SetDockedMode(bool docked) {
+    State& state = Get();
+    if (state.DockedMode == docked) {
+        return;
+    }
+    state.DockedMode = docked;
+    const int idx = docked ? state.HudScaleDockedIdx : state.HudScaleHandheldIdx;
+    (void)state.TheMenu.SyncRowValue("hud_scale", idx);
+}
 
 void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha) {
     if (w <= 0.0F || h <= 0.0F) {

@@ -278,9 +278,7 @@ void TestSingleScreenInput() {
                 "crouch-jump buffer acted outside a level");
     }
     {
-        // Late controller read: no delay until a whole window of pair passes
-        // was seen, then the smallest slack minus the margin, capped; a near
-        // miss turns it off for the cooldown; a pass that is not a pair resets.
+        // Late controller read: legacy Pair-only overloads stay compatible.
         InputFrameDelay delay;
         for (size_t i = 0; i + 1U < InputFrameDelay::kWindow; ++i) delay.Observe(true, 10.0, 0.0);
         Require(delay.NextDelayMs() == 0.0, "frame delay before a full window");
@@ -298,6 +296,78 @@ void TestSingleScreenInput() {
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) reset.Observe(true, 10.0, 0.0);
         reset.Observe(false, 10.0, 0.0);
         Require(reset.NextDelayMs() == 0.0, "a pass that is not a pair resets the frame delay");
+
+        // Multi-bucket InputFrameDelay: all 4 cadence buckets track independent
+        // sliding windows, bucket caps, and isolated 60-pass backoff cooldowns.
+        using Bucket = InputFrameDelay::CadenceBucket;
+        InputFrameDelay multi;
+        for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+            multi.Observe(11.0, Bucket::Pair);
+            multi.Observe(Bucket::SingleStep, 6.5, 0.0);
+            multi.Observe(14.0, Bucket::SingleNonStep);
+            multi.Observe(Bucket::Native30, 12.0, 1.0);
+        }
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - 8.0) < 1e-9,
+                "Pair bucket reports independent slack minus margin");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 3.5) < 1e-9,
+                "SingleStep bucket reports slack below its conservative cap");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - 11.0) < 1e-9,
+                "SingleNonStep bucket tracks independent slack without resetting Pair");
+        Require(std::fabs(multi.DelayMs(Bucket::Native30) - 10.0) < 1e-9,
+                "Native30 bucket counts applied delay into its independent window");
+
+        // SingleStep is conservatively capped at 5.0 ms while Pair, SingleNonStep,
+        // and Native30 allow up to 12.0 ms.
+        for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+            multi.Observe(30.0, Bucket::Pair);
+            multi.Observe(30.0, Bucket::SingleStep);
+            multi.Observe(30.0, Bucket::SingleNonStep);
+            multi.Observe(30.0, Bucket::Native30);
+        }
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
+                "Pair bucket caps at 12 ms");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
+                          InputFrameDelay::kSingleStepCapMs) < 1e-9 &&
+                    InputFrameDelay::kSingleStepCapMs == 5.0,
+                "SingleStep bucket caps conservatively at 5 ms");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - InputFrameDelay::kCapMs) < 1e-9,
+                "SingleNonStep bucket caps at 12 ms");
+        Require(std::fabs(multi.DelayMs(Bucket::Native30) - InputFrameDelay::kCapMs) < 1e-9,
+                "Native30 bucket caps at 12 ms");
+
+        // Backoff isolation: a near miss (< 1.0 ms) on SingleStep triggers a
+        // 60-pass cooldown ONLY on SingleStep; all other buckets stay untouched.
+        multi.Observe(0.4, Bucket::SingleStep);
+        Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
+                "SingleStep near miss immediately drops SingleStep delay to zero");
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9 &&
+                    std::fabs(multi.DelayMs(Bucket::SingleNonStep) - InputFrameDelay::kCapMs) < 1e-9 &&
+                    std::fabs(multi.DelayMs(Bucket::Native30) - InputFrameDelay::kCapMs) < 1e-9,
+                "SingleStep backoff does not disturb Pair, SingleNonStep, or Native30");
+
+        for (uint32_t pass = 0; pass + 1U < InputFrameDelay::kCooldownPasses; ++pass) {
+            multi.Observe(10.0, Bucket::SingleStep);
+            Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
+                    "SingleStep remains at zero throughout 60-pass cooldown");
+        }
+        multi.Observe(10.0, Bucket::SingleStep);
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
+                          InputFrameDelay::kSingleStepCapMs) < 1e-9,
+                "SingleStep resumes cleanly once 60-pass cooldown expires");
+
+        // Single-bucket Reset clears only the specified bucket; full Reset clears all.
+        multi.Reset(Bucket::Native30);
+        Require(multi.DelayMs(Bucket::Native30) == 0.0 &&
+                    multi.DelayMs(Bucket::Pair) > 0.0 &&
+                    multi.DelayMs(Bucket::SingleStep) > 0.0 &&
+                    multi.DelayMs(Bucket::SingleNonStep) > 0.0,
+                "single-bucket Reset leaves other cadence buckets intact");
+        multi.Reset();
+        Require(multi.DelayMs(Bucket::Pair) == 0.0 &&
+                    multi.DelayMs(Bucket::SingleStep) == 0.0 &&
+                    multi.DelayMs(Bucket::SingleNonStep) == 0.0 &&
+                    multi.DelayMs(Bucket::Native30) == 0.0,
+                "full Reset clears every cadence bucket");
     }
     const auto& character = sm3dl.MapCharacterShortcut;
     Require(character.ButtonMask == NativeA32HidButtonMask(NativeA32HidButton::Select) && character.TouchX == 292U &&

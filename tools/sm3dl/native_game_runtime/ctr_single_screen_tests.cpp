@@ -4246,6 +4246,196 @@ void TestCtrWidescreenFilter() {
         Require(upperFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "frame 3 lower xfer");
         (void)queue.TakePendingBatch();
     }
+
+    // 10. Generic HUD scaling (SetHudScale / HudScale) across lifted lower HUD
+    // regions, relocated stereo/ortho upper HUD regions, tight-margin corner
+    // preservation, and scaled YieldToUpperUi overlap detection.
+    {
+        CtrWidescreenFilter hudFilter(queue, mem, kWide);
+        Require(Near(hudFilter.HudScale(), 1.0F, 1e-5F), "CtrWidescreenFilter default HudScale must be 1.0");
+        hudFilter.SetHudScale(0.20F);
+        Require(Near(hudFilter.HudScale(), kCtrHudMinScale, 1e-5F),
+                "CtrWidescreenFilter SetHudScale must clamp below kCtrHudMinScale");
+        hudFilter.SetHudScale(3.00F);
+        Require(Near(hudFilter.HudScale(), kCtrHudMaxScale, 1e-5F),
+                "CtrWidescreenFilter SetHudScale must clamp above kCtrHudMaxScale");
+        hudFilter.SetHudScale(std::bit_cast<float>(0x7FC00000U));
+        Require(Near(hudFilter.HudScale(), 1.0F, 1e-5F),
+                "CtrWidescreenFilter SetHudScale(NaN) must fall back to 1.0");
+
+        CtrTitleProfile::LowerHudRegion lowerRegions[2] = {
+            // Region 0: inside safe margin (368, 24), right-anchored (+1), yields to upper UI.
+            {240.0F, 0.0F, 320.0F, 40.0F, 90.0F, 50.0F, 0.0F, 0.0F,
+             320.0F, 0.0F, 368.0F, 24.0F, 0.80F, 1.0F, false, true},
+            // Region 1: tight-margin outside safe area (394 > 384, 236 > 231), stays pinned.
+            {260.0F, 180.0F, 320.0F, 230.0F, 70.0F, 60.0F, 0.0F, 0.0F,
+             320.0F, 230.0F, 394.0F, 236.0F, 0.60F, 1.0F, false, false},
+        };
+        CtrTitleProfile::UpperHudRegion upperRegions[2]{};
+        // Upper Region 0: stereo depthless widget inside safe margin (24, 20), left-anchored (-1).
+        upperRegions[0].SrcLeft = 8.0F;
+        upperRegions[0].SrcTop = 8.0F;
+        upperRegions[0].SrcRight = 108.0F;
+        upperRegions[0].SrcBottom = 56.0F;
+        upperRegions[0].MaxDrawWidth = 120.0F;
+        upperRegions[0].MaxDrawHeight = 60.0F;
+        upperRegions[0].AnchorX = 8.0F;
+        upperRegions[0].AnchorY = 8.0F;
+        upperRegions[0].TargetX = 24.0F;
+        upperRegions[0].TargetY = 20.0F;
+        upperRegions[0].Scale = 0.80F;
+        upperRegions[0].WideSide = -1.0F;
+        upperRegions[0].DepthlessOnly = true;
+        upperRegions[0].TexturedOnly = true;
+        upperRegions[0].SuppressDuringWideOverlay = false;
+        // Upper Region 1: ortho widget outside safe margin (4 < 16, 236 > 231), stays pinned
+        // and stays clear of top-right Lower Region 0's YieldToUpperUi footprint.
+        upperRegions[1].SrcLeft = 4.0F;
+        upperRegions[1].SrcTop = 192.0F;
+        upperRegions[1].SrcRight = 104.0F;
+        upperRegions[1].SrcBottom = 236.0F;
+        upperRegions[1].MaxDrawWidth = 120.0F;
+        upperRegions[1].MaxDrawHeight = 60.0F;
+        upperRegions[1].AnchorX = 4.0F;
+        upperRegions[1].AnchorY = 236.0F;
+        upperRegions[1].TargetX = 4.0F;
+        upperRegions[1].TargetY = 236.0F;
+        upperRegions[1].Scale = 0.80F;
+        upperRegions[1].WideSide = -1.0F;
+        upperRegions[1].DepthlessOnly = false;
+        upperRegions[1].TexturedOnly = false;
+        upperRegions[1].SuppressDuringWideOverlay = false;
+
+        hudFilter.SetLowerHudRegions(lowerRegions, 2U, 2U);
+        hudFilter.SetUpperHudRegions(upperRegions, 2U);
+        hudFilter.SetLowerHudComposeEnabled(true);
+
+        auto makeUpperPerspHud = [&](float left, float top, float right, float bottom) {
+            const float minX = 1.0F - bottom / 120.0F;
+            const float maxX = 1.0F - top / 120.0F;
+            const float minY = 1.0F - right / 200.0F;
+            const float maxY = 1.0F - left / 200.0F;
+            auto pkt = makePacket(minX, minY, maxX, maxY, true, 400U, true);
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+            pkt.Registers[0x107U] = 0x1F40U;
+            return pkt;
+        };
+
+        // Calibration frame (1 upper pass + shared lower target with 2 textured draws).
+        Require(hudFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                "hud scale cal upper");
+        Require(hudFilter.SubmitDisplayTransfer(upperXfer, &deferred), "hud scale cal upper xfer");
+        Require(hudFilter.SubmitMemoryFill(colorClear, &deferred), "hud scale cal lower clear");
+        Require(hudFilter.SubmitDrawPacket(makeLowerRect(250.0F, 4.0F, 316.0F, 36.0F)), "hud scale cal lower 0");
+        Require(hudFilter.SubmitDrawPacket(makeLowerRect(268.0F, 188.0F, 316.0F, 224.0F)), "hud scale cal lower 1");
+        Require(hudFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "hud scale cal lower xfer");
+        (void)queue.TakePendingBatch();
+
+        // Frame 1 at 1.25x: verify exact scaled upper & lower viewports and safe-margin behaviour.
+        constexpr float kScaleLarge = 1.25F;
+        hudFilter.SetHudScale(kScaleLarge);
+        Require(hudFilter.SubmitDrawPacket(makeUpperPerspHud(12.0F, 12.0F, 96.0F, 48.0F)),
+                "hud scale upper 0 stereo");
+        Require(hudFilter.SubmitDrawPacket(makeUpperOrthoRect(8.0F, 198.0F, 96.0F, 232.0F)),
+                "hud scale upper 1 ortho");
+        Require(hudFilter.SubmitDisplayTransfer(upperXfer, &deferred), "hud scale f1 upper xfer");
+        Require(hudFilter.SubmitMemoryFill(colorClear, &deferred), "hud scale f1 lower clear");
+        Require(hudFilter.SubmitDrawPacket(makeLowerRect(250.0F, 4.0F, 316.0F, 36.0F)), "hud scale f1 lower 0");
+        Require(hudFilter.SubmitDrawPacket(makeLowerRect(268.0F, 188.0F, 316.0F, 224.0F)), "hud scale f1 lower 1");
+        Require(hudFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "hud scale f1 lower xfer");
+        const auto f1Batch = queue.TakePendingBatch();
+        Require(f1Batch.Draws.size() == 4U, "expected 2 relocated upper + 2 lifted lower HUD draws at 1.25x");
+
+        const auto expUpper0Target = ScaleCtrHudCornerTarget(24.0F, 20.0F, -1.0F, kScaleLarge);
+        CtrUpperScreenPlacement expUpper0{};
+        expUpper0.Moves = true;
+        expUpper0.Scale = 0.80F * kScaleLarge;
+        expUpper0.AnchorX = 8.0F;
+        expUpper0.AnchorY = 8.0F;
+        expUpper0.TargetX = expUpper0Target.X;
+        expUpper0.TargetY = expUpper0Target.Y;
+        expUpper0.WideSide = -1.0F;
+        const auto expUpper0Vp = CtrUpperScreenViewportFor(expUpper0, kWide);
+        Require(f1Batch.Draws[0].State.Viewport.CornerX == expUpper0Vp.CornerX &&
+                    f1Batch.Draws[0].State.Viewport.CornerY == expUpper0Vp.CornerY &&
+                    Near(f1Batch.Draws[0].State.Viewport.HalfWidth, expUpper0Vp.HalfWidth, 1e-3F) &&
+                    Near(f1Batch.Draws[0].State.Viewport.HalfHeight, expUpper0Vp.HalfHeight, 1e-3F),
+                "stereo UpperHudRegion did not scale around safe-margin corner at 1.25x");
+
+        CtrUpperScreenPlacement expUpper1{};
+        expUpper1.Moves = true;
+        expUpper1.Scale = 0.80F * kScaleLarge;
+        expUpper1.AnchorX = 4.0F;
+        expUpper1.AnchorY = 236.0F;
+        expUpper1.TargetX = 4.0F;
+        expUpper1.TargetY = 236.0F;
+        expUpper1.WideSide = -1.0F;
+        const auto expUpper1Vp = CtrUpperScreenViewportFor(expUpper1, 1.0F);
+        Require(f1Batch.Draws[1].State.Viewport.CornerX == expUpper1Vp.CornerX &&
+                    f1Batch.Draws[1].State.Viewport.CornerY == expUpper1Vp.CornerY &&
+                    Near(f1Batch.Draws[1].State.Viewport.HalfWidth, expUpper1Vp.HalfWidth, 1e-3F) &&
+                    Near(f1Batch.Draws[1].State.Viewport.HalfHeight, expUpper1Vp.HalfHeight, 1e-3F),
+                "tight-margin ortho UpperHudRegion did not preserve (4, 236) while scaling at 1.25x");
+
+        const auto expLower0Target = ScaleCtrHudCornerTarget(368.0F, 24.0F, 1.0F, kScaleLarge);
+        CtrSingleScreenPlacement expLower0{};
+        expLower0.Scale = 0.80F * kScaleLarge;
+        expLower0.AnchorX = 320.0F;
+        expLower0.AnchorY = 0.0F;
+        expLower0.TargetX = expLower0Target.X;
+        expLower0.TargetY = expLower0Target.Y;
+        expLower0.WideSide = 1.0F;
+        const auto expLower0Vp = CtrSingleScreenViewportFor(expLower0);
+        Require(f1Batch.Draws[2].State.Viewport.CornerX == expLower0Vp.CornerX &&
+                    f1Batch.Draws[2].State.Viewport.CornerY == expLower0Vp.CornerY &&
+                    Near(f1Batch.Draws[2].State.Viewport.HalfWidth, expLower0Vp.HalfWidth, 1e-3F) &&
+                    Near(f1Batch.Draws[2].State.Viewport.HalfHeight, expLower0Vp.HalfHeight, 1e-3F),
+                "lifted LowerHudRegion inside safe margin did not scale cleanly at 1.25x");
+
+        CtrSingleScreenPlacement expLower1{};
+        expLower1.Scale = 0.60F * kScaleLarge;
+        expLower1.AnchorX = 320.0F;
+        expLower1.AnchorY = 230.0F;
+        expLower1.TargetX = 394.0F;
+        expLower1.TargetY = 236.0F;
+        expLower1.WideSide = 1.0F;
+        const auto expLower1Vp = CtrSingleScreenViewportFor(expLower1);
+        Require(f1Batch.Draws[3].State.Viewport.CornerX == expLower1Vp.CornerX &&
+                    f1Batch.Draws[3].State.Viewport.CornerY == expLower1Vp.CornerY &&
+                    Near(f1Batch.Draws[3].State.Viewport.HalfWidth, expLower1Vp.HalfWidth, 1e-3F) &&
+                    Near(f1Batch.Draws[3].State.Viewport.HalfHeight, expLower1Vp.HalfHeight, 1e-3F),
+                "tight-margin lifted LowerHudRegion did not preserve (394, 236) while scaling at 1.25x");
+
+        // Frame 2 (1.25x) vs Frame 3 (0.85x) with identical upper UI probe [286..308, 54..66]:
+        // at 1.25x Region 0 expands to [284..364, 27.75..67.75] and yields;
+        // at 0.85x Region 0 shrinks to [316..370.4, 21.75..48.95] and lifts cleanly.
+        Require(hudFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                "hud scale f2 3d");
+        Require(hudFilter.SubmitDrawPacket(makeUpperOrthoRect(286.0F, 54.0F, 308.0F, 66.0F)),
+                "hud scale f2 probe banner");
+        Require(hudFilter.SubmitDisplayTransfer(upperXfer, &deferred), "hud scale f2 upper xfer");
+        Require(hudFilter.SubmitMemoryFill(colorClear, &deferred), "hud scale f2 lower clear");
+        Require(hudFilter.SubmitDrawPacket(makeLowerRect(250.0F, 4.0F, 316.0F, 36.0F)), "hud scale f2 lower 0");
+        Require(hudFilter.SubmitDrawPacket(makeLowerRect(268.0F, 188.0F, 316.0F, 224.0F)), "hud scale f2 lower 1");
+        Require(hudFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "hud scale f2 lower xfer");
+        const auto f2Batch = queue.TakePendingBatch();
+        Require(f2Batch.Draws.size() == 3U,
+                "NoteUpperUiBounds must detect overlap against scaled 1.25x LowerHudRegion footprint");
+
+        hudFilter.SetHudScale(0.85F);
+        Require(hudFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                "hud scale f3 3d");
+        Require(hudFilter.SubmitDrawPacket(makeUpperOrthoRect(286.0F, 54.0F, 308.0F, 66.0F)),
+                "hud scale f3 probe banner");
+        Require(hudFilter.SubmitDisplayTransfer(upperXfer, &deferred), "hud scale f3 upper xfer");
+        Require(hudFilter.SubmitMemoryFill(colorClear, &deferred), "hud scale f3 lower clear");
+        Require(hudFilter.SubmitDrawPacket(makeLowerRect(250.0F, 4.0F, 316.0F, 36.0F)), "hud scale f3 lower 0");
+        Require(hudFilter.SubmitDrawPacket(makeLowerRect(268.0F, 188.0F, 316.0F, 224.0F)), "hud scale f3 lower 1");
+        Require(hudFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "hud scale f3 lower xfer");
+        const auto f3Batch = queue.TakePendingBatch();
+        Require(f3Batch.Draws.size() == 4U,
+                "NoteUpperUiBounds must stop suppressing YieldToUpperUi once 0.85x footprint clears banner");
+    }
 }
 
 void TestMapRevealWipeAndFileSelectFade() {
@@ -4502,6 +4692,189 @@ void TestFrameCaptureNeverArmsDialogOrCoversUpperWipes() {
     SetCtrSingleScreenFadeCapture(false);
 }
 
+void TestHudScaleComposer() {
+    gSection = "composer HUD scale (Course 3D reserve, MapTouch fallback, Map right rail)";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    // 1. SetHudScale / HudScale clamping.
+    Require(Near(composer.HudScale(), 1.0F, 1e-5F), "composer default HudScale must be 1.0");
+    composer.SetHudScale(0.20F);
+    Require(Near(composer.HudScale(), kCtrHudMinScale, 1e-5F), "composer HudScale did not clamp low");
+    composer.SetHudScale(2.50F);
+    Require(Near(composer.HudScale(), kCtrHudMaxScale, 1e-5F), "composer HudScale did not clamp high");
+    composer.SetHudScale(std::bit_cast<float>(0x7FC00000U));
+    Require(Near(composer.HudScale(), 1.0F, 1e-5F), "composer HudScale(NaN) did not fall back to 1.0");
+
+    // 2. Course scene: scaled lower HUD, 3D Reserve Item matching 2D ring,
+    //    and MapTouch empty-space fallback across all four presets.
+    FrameSpec course;
+    course.LowerSprites = kCourseSprites;
+    FeedFrame(stream, course, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Course, "Course scene not learned");
+
+    const CtrSingleScreenRegionRule* medalsRule = nullptr;
+    for (const auto& rule : CtrSingleScreenLayoutFor(CtrSingleScreenScene::Course).Regions) {
+        if (rule.Name == "star_medals") medalsRule = &rule;
+    }
+    Require(medalsRule != nullptr, "missing Course star_medals rule");
+
+    unsigned frameNum = 1U;
+    for (const float scale : {0.85F, 1.00F, 1.15F, 1.25F}) {
+        composer.SetHudScale(scale);
+        std::vector<Sm3dlPicaDrawPacket> courseLower;
+        for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+        // Upper-sized 3D stored-item draw inside the composed lower pass.
+        courseLower.push_back(MakeDraw(ReserveBox, Pass::Upper));
+        FeedCustomLowerFrame(stream, courseLower, frameNum++);
+        const auto batch = fixture.Queue->TakePendingBatch();
+        // 2 upper draws + StarMedals + Lives + 2D ReserveBox + 3D ReserveBox = 6 draws.
+        Require(batch.Draws.size() == 6U, "expected 2 upper + 3 lower + 1 3D reserve draw");
+
+        const auto reserveOpt = PlaceCtrReserveItem(CtrSingleScreenScene::Course, scale);
+        Require(reserveOpt.has_value(), "Course must produce a scaled reserve item placement");
+        const auto reserveVp = CtrSingleScreenViewportFor(*reserveOpt);
+        const auto& ring2dVp = batch.Draws[4].State.Viewport;
+        const auto& model3dVp = batch.Draws[5].State.Viewport;
+        Require(ring2dVp.CornerX == reserveVp.CornerX && ring2dVp.CornerY == reserveVp.CornerY &&
+                    Near(ring2dVp.HalfWidth, reserveVp.HalfWidth, 1e-3F) &&
+                    Near(ring2dVp.HalfHeight, reserveVp.HalfHeight, 1e-3F),
+                "2D Reserve Ring viewport did not match PlaceCtrReserveItem");
+        Require(model3dVp.CornerX == ring2dVp.CornerX && model3dVp.CornerY == ring2dVp.CornerY &&
+                    Near(model3dVp.HalfWidth, ring2dVp.HalfWidth, 1e-3F) &&
+                    Near(model3dVp.HalfHeight, kCtrUpperTargetHalfHeight * reserveVp.Scale, 1e-3F),
+                "3D Reserve Item viewport did not match 2D ring scale and corner");
+
+        // MapTouch empty-space fallback on Star Medals region corner (210, 40)
+        // outside the drawn sprite (112-205 x 6-38).
+        const auto scaledMedals =
+            ScaleCtrSingleScreenRegionPlacement(CtrSingleScreenScene::Course, *medalsRule, false, scale);
+        const auto emptyCorner =
+            CtrLowerToUpper(CtrSingleScreenViewportFor(scaledMedals), CtrScreenPoint{210.0F, 40.0F});
+        const auto mapped = composer.MapTouch(emptyCorner.X, emptyCorner.Y);
+        Require(mapped.has_value() && std::abs(static_cast<int>(mapped->first) - 210) <= 1 &&
+                    std::abs(static_cast<int>(mapped->second) - 40) <= 1,
+                "Course MapTouch empty-space fallback did not honour mLastPlacedHudScale");
+    }
+
+    // 3. World Map: right-rail alignment of Lives + 3-digit Total Star Medals in
+    //    BOTH MoveUpperLayoutDraw (perspective 2D layout at c0-c3) and
+    //    PlaceUpperDraw (orthographic 2D), plus MapTouch empty-space fallback on
+    //    scaled world tabs.
+    auto makeUpperOrtho = [](Rect rect) {
+        Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+        const float lx = rect.Left * (320.0F / 400.0F);
+        const float rx = rect.Right * (320.0F / 400.0F);
+        packet.VertexShader.FloatUniforms[kSpriteUniformBase + UpperQuad] = {
+            lx, rect.Top, rx - lx, rect.Bottom - rect.Top};
+        return packet;
+    };
+    auto makeUpperPerspLayout = [](Rect rect) {
+        using namespace Asm;
+        Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+        auto& shader = packet.VertexShader;
+        const std::array<uint32_t, 6> descriptors{
+            Descriptor("xyzw"),
+            Descriptor("xy", "xyzw"),
+            Descriptor("x", "xyzw", "xyzw"),
+            Descriptor("y", "xyzw", "xyzw"),
+            Descriptor("z", "xyzw", "xyzw"),
+            Descriptor("w", "xyzw", "xyzw"),
+        };
+        const std::array<uint32_t, 7> program{
+            F1(MOV, R(0), C(4), 0, 0),
+            F1(MOV, R(0), V(0), 0, 1),
+            F1(DP4, O(0), C(0), R(0), 2),
+            F1(DP4, O(0), C(1), R(0), 3),
+            F1(DP4, O(0), C(2), R(0), 4),
+            F1(DP4, O(0), C(3), R(0), 5),
+            F2(END, 0, 0),
+        };
+        for (size_t i = 0U; i < program.size(); ++i) shader.Program[i] = program[i];
+        for (size_t i = 0U; i < descriptors.size(); ++i) shader.Swizzles[i] = descriptors[i];
+        shader.ProgramWordCount = program.size();
+        shader.SwizzleWordCount = descriptors.size();
+        const float ndcMaxX = 1.0F - rect.Top / 120.0F;
+        const float ndcMinX = 1.0F - rect.Bottom / 120.0F;
+        const float ndcMaxY = 1.0F - rect.Left / 200.0F;
+        const float ndcMinY = 1.0F - rect.Right / 200.0F;
+        shader.FloatUniforms[0] = {0.0F, -(ndcMaxX - ndcMinX), 0.0F, ndcMaxX};
+        shader.FloatUniforms[1] = {-(ndcMaxY - ndcMinY), 0.0F, 0.0F, ndcMaxY};
+        shader.FloatUniforms[2] = {0.0F, 0.0F, 0.0F, 0.5F};
+        shader.FloatUniforms[3] = {0.0F, 0.0F, -1.0F, 1.0F};
+        shader.FloatUniforms[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+        return packet;
+    };
+    auto movedUpperRectOf = [](const Sm3dlPicaViewportState& vpState, Rect rect) {
+        CtrSingleScreenViewport vp{
+            vpState.HalfWidth,
+            vpState.HalfHeight,
+            vpState.CornerX,
+            vpState.CornerY,
+            vpState.HalfHeight / kCtrUpperTargetHalfHeight,
+        };
+        const auto tl = CtrUpperToMovedUpper(vp, {rect.Left, rect.Top});
+        const auto br = CtrUpperToMovedUpper(vp, {rect.Right, rect.Bottom});
+        return Rect{tl.X, tl.Y, br.X, br.Y};
+    };
+
+    constexpr Rect kMapLivesRect{340.0F, 7.1F, 394.6F, 32.3F};
+    constexpr Rect kMapMedals3DigitRect{167.8F, 220.6F, 232.2F, 240.2F};
+
+    const std::vector<Sm3dlPicaDrawPacket> mapLower{
+        MakeDraw(Backdrop, Pass::Lower),
+        MakeDraw(MapPanel, Pass::Lower),
+        MakeColoredDraw(MapTab, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+        MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+    };
+    // Transition into Map scene.
+    FeedCustomLowerFrame(stream, mapLower, frameNum++);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Map, "Map scene not learned");
+
+    for (const bool usePerspLayout : {false, true}) {
+        for (const float scale : {0.85F, 1.25F}) {
+            composer.SetHudScale(scale);
+            const auto livesDraw =
+                usePerspLayout ? makeUpperPerspLayout(kMapLivesRect) : makeUpperOrtho(kMapLivesRect);
+            const auto medalsDraw =
+                usePerspLayout ? makeUpperPerspLayout(kMapMedals3DigitRect) : makeUpperOrtho(kMapMedals3DigitRect);
+            // Frame A measures live edge bounds; Frame B places both counters on the shared right rail.
+            FeedCustomLowerFrame(stream, mapLower, frameNum++, {livesDraw, medalsDraw});
+            (void)fixture.Queue->TakePendingBatch();
+            FeedCustomLowerFrame(stream, mapLower, frameNum++, {livesDraw, medalsDraw});
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws.size() == 6U, "expected 2 base upper + 2 map HUD upper + 2 map lower draws");
+
+            const auto livesMoved = movedUpperRectOf(batch.Draws[2].State.Viewport, kMapLivesRect);
+            const auto medalsMoved = movedUpperRectOf(batch.Draws[3].State.Viewport, kMapMedals3DigitRect);
+            Require(Near(livesMoved.Left, medalsMoved.Left, 1.0F),
+                    "Map Lives and Total Star Medals did not share a vertical left rail under HUD scale");
+            Require(Near(medalsMoved.Right, 384.0F, 1.0F),
+                    "wider Map Total Star Medals was not flush with the right safe margin (384.0)");
+            Require(medalsMoved.Top > livesMoved.Bottom,
+                    "Map Total Star Medals overlapped Map Lives under HUD scale");
+
+            // MapTouch empty-space fallback on Tab 7 (only Tab 0 sprite is drawn).
+            // At 1.25x tabs cap at 0.50F (x 120..280, Tab 7 = 260..280);
+            // at 0.85x tabs shrink to 0.3825F (x 138.8..261.2, Tab 7 = 245.9..261.2).
+            const auto tapAt272 = composer.MapTouch(272.0F, 230.0F);
+            if (scale > 1.0F) {
+                Require(tapAt272.has_value() && tapAt272->first >= 280U && tapAt272->first <= 319U,
+                        "MapTouch empty-space fallback missed scaled Tab 7 at 1.25x");
+            } else {
+                Require(!tapAt272.has_value(),
+                        "MapTouch empty-space fallback hit outside shrunk Tab 7 at 0.85x");
+                const auto tapAt255 = composer.MapTouch(255.0F, 230.0F);
+                Require(tapAt255.has_value() && tapAt255->first >= 280U && tapAt255->first <= 319U,
+                        "MapTouch empty-space fallback missed shrunk Tab 7 at 0.85x");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4519,6 +4892,7 @@ int main() {
     TestMenuFrames(true, true);
     TestCourseAndPauseScenes();
     TestCourseScopeOverlaySuppressesHud();
+    TestHudScaleComposer();
     TestPauseTitleMoves();
     TestUpperIrisHidesLowerPieces();
     TestFarOutsideUpperDraws();

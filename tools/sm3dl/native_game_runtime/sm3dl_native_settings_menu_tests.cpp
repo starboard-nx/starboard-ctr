@@ -1,6 +1,7 @@
 // Tests of the in-game settings menu's state machine
 // (sm3dl_native_settings_menu.h): opening with the held combination, moving,
 // changing a value, the comparison-cycle bits and the file action, closing.
+#include "ctr_single_screen_layout.h"
 #include "sm3dl_native_settings_menu.h"
 #include "starboard_title_hooks.h"
 
@@ -471,6 +472,55 @@ int main() {
                 "ReplaceRowValues succeeds");
         Require(tabs.Find("volume")->Values.size() == 2U && tabs.Find("volume")->Current == 1,
                 "ReplaceRowValues sets values and current index");
+    }
+
+    // HUD size preset parsing & persistence (Compact / Normal / Large / Extra large).
+    {
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("compact") == 0U, "hud scale compact");
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("  small \n") == 0U, "hud scale small alias");
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("normal") == 1U, "hud scale normal");
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("") == 1U, "hud scale empty -> normal");
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("large") == 2U, "hud scale large");
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("xlarge") == 3U, "hud scale xlarge");
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("extra large") == 3U, "hud scale extra large");
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("115%") == 2U, "hud scale 115% -> large");
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("1.25") == 3U, "hud scale 1.25 -> xlarge");
+        Require(Sm3dlNativeGame::ParseCtrHudScaleIndex("bogus") == 1U, "hud scale invalid -> normal");
+
+        Row hudRow;
+        hudRow.Key = "hud_scale";
+        hudRow.Label = "HUD size";
+        hudRow.Category = "Display";
+        hudRow.When = Applies::Now;
+        hudRow.Values = {
+            {"Compact", std::string("compact"), 0U},
+            {"Normal", std::nullopt, 0U},
+            {"Large", std::string("large"), 0U},
+            {"Extra large", std::string("xlarge"), 0U},
+        };
+        hudRow.Configured = hudRow.Current = 1;
+        Menu m({hudRow});
+        Buttons none;
+        Buttons open;
+        open.Key = true;
+        Buttons right;
+        right.Right = true;
+        std::optional<Change> ch;
+        Step(m, open); Step(m, none);
+        if (m.SidebarFocused()) {
+            Step(m, right); Step(m, none); // focus Display rows when sidebar active
+        }
+        Require(!m.FileText(0).has_value(), "Normal HUD size deletes config file");
+        Step(m, right, &ch); Step(m, none);
+        Require(ch.has_value() && m.FileText(0) == std::optional<std::string>("large"),
+                "stepping right selects Large -> large");
+        Step(m, right, &ch); Step(m, none);
+        Require(ch.has_value() && m.FileText(0) == std::optional<std::string>("xlarge"),
+                "stepping right again selects Extra large -> xlarge");
+        Require(m.SyncRowValue("hud_scale", 0) && m.Find("hud_scale")->Current == 0 &&
+                m.Find("hud_scale")->Configured == 0 &&
+                m.FileText(0) == std::optional<std::string>("compact"),
+                "SyncRowValue switches docked/handheld HUD scale cleanly");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

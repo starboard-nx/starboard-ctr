@@ -162,6 +162,12 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     void SetCourseTimerHidden(bool hidden) noexcept {
         mCourseTimerHidden.store(hidden, std::memory_order_relaxed);
     }
+    void SetHudScale(float scale) noexcept {
+        mHudScale.store(ClampCtrHudScale(scale), std::memory_order_relaxed);
+    }
+    [[nodiscard]] float HudScale() const noexcept {
+        return mHudScale.load(std::memory_order_relaxed);
+    }
     // Uses this scene's layout whatever the lower screen shows (layout
     // experiments; the world map has no signature of its own yet).
     void SetForcedScene(std::optional<CtrSingleScreenScene> scene) noexcept { mForcedScene = scene; }
@@ -555,6 +561,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::atomic<float> mCourseCameraZoom{1.0F};
     std::atomic<float> mCourseCameraPitch{0.0F};
     std::atomic<bool> mCourseTimerHidden{false};
+    std::atomic<float> mHudScale{1.0F};
     // The uniform rows of the matrix that produces the clip position, per
     // vertex program seen (FindProjectionRows), keyed by a fingerprint of
     // the program.
@@ -840,8 +847,9 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool DrawMapFadePatches(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state,
                             const CtrSingleScreenPlacement& placement, bool copy, SubmitFn&& submit,
                             std::string* error);
-    // The scene of the last composed frame (MapTouch's fallback to its rules).
+    // The scene and HUD scale of the last composed frame (MapTouch's fallback to its rules).
     CtrSingleScreenScene mLastPlacedScene = CtrSingleScreenScene::Unknown;
+    float mLastPlacedHudScale = 1.0F;
     // Scratch flat buffers used only when SubmitDrawPacket (or a source
     // without flat pointers) is called from tests or diagnostic mode.
     std::array<uint32_t, 0x300> mScratchRegisters{};

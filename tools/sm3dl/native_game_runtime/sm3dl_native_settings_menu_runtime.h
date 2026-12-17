@@ -2,6 +2,7 @@
 
 #include "ctr_gateway_cheats.h"
 #include "ctr_single_screen_layout.h"
+#include "sm3dl_game_language.h"
 
 #include <span>
 
@@ -117,6 +118,18 @@ void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart,
 [[nodiscard]] int BottomScreenStyle();
 // Floating HUD relocation/composition toggle (row "HUD overlay", config/hud_overlay, on by default).
 [[nodiscard]] bool HudOverlayOn();
+// Live HUD size multiplier for the active display mode (handheld and docked
+// preferences are saved separately in config/hud_scale_handheld and
+// config/hud_scale_docked and switched live on dock/undock).
+[[nodiscard]] float HudScale();
+// Syncs the active display mode (docked vs handheld) so HUD size tracks each
+// mode's saved preference live.
+void SetDockedMode(bool docked);
+// Configures detected RomFS languages and active boot language before Init()
+// so System -> Language displays only available languages (hidden on single-language dumps).
+void SetGameLanguageContext(std::vector<GameLanguage> available,
+                            std::string activeBootCode,
+                            std::string activeBootLabel);
 
 // Switch-themed modal chrome and corner minimap bezel for dual-screen titles
 // using CtrTitleProfile::OverlayStyledModalChrome.

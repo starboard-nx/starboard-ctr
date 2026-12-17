@@ -417,6 +417,7 @@ constexpr CtrScreenPoint kMapMedalTotalTarget{kCtrUpperScreenWidth - kHudMarginX
 // Medal count moves to the top-right HUD column.
 constexpr float kMapTabBarMinimumWidth = 200.0F;
 constexpr float kMapTabsScale = 0.45F;
+constexpr float kMapTabsMaxScale = 0.50F;
 constexpr float kMapTabsLowerLeftX = 0.0F;
 constexpr float kMapTabsLowerCenterY = 21.0F;
 constexpr float kMapTabsLeftX = (kCtrUpperScreenWidth - kCtrLowerScreenWidth * kMapTabsScale) * 0.5F;
@@ -463,6 +464,30 @@ constexpr CtrSingleScreenPlacement Place(float scale, float anchorX, float ancho
 constexpr CtrSingleScreenPlacement OnSide(CtrSingleScreenPlacement placement, float side) {
     placement.WideSide = side;
     return placement;
+}
+
+constexpr float HudRow1Y(float hudScale) noexcept {
+    return kCtrHudSafeMarginTop + (kHudFirstRowCenterY - kCtrHudSafeMarginTop) * hudScale;
+}
+
+constexpr float HudRow2Y(float hudScale) noexcept {
+    return kCtrHudSafeMarginTop + (kHudSecondRowCenterY - kCtrHudSafeMarginTop) * hudScale;
+}
+
+constexpr float MapMedalTotalY(float hudScale) noexcept {
+    return kCtrHudSafeMarginTop + (kMapMedalTotalTarget.Y - kCtrHudSafeMarginTop) * hudScale;
+}
+
+constexpr float MapTrackBottomYFor(float hudScale) noexcept {
+    return kCtrHudSafeMarginTop + (kMapTrackBottomY - kCtrHudSafeMarginTop) * hudScale;
+}
+
+constexpr float MapTabsScaleFor(float hudScale) noexcept {
+    return std::min(kMapTabsScale * hudScale, kMapTabsMaxScale);
+}
+
+constexpr float MapTabsLeftXFor(float tabsScale) noexcept {
+    return (kCtrUpperScreenWidth - kCtrLowerScreenWidth * tabsScale) * 0.5F;
 }
 
 constexpr CtrSingleScreenPlacement kOverlayPlacement =
@@ -924,6 +949,15 @@ const CtrSingleScreenPlacement* CtrSingleScreenReserveItemPlacement(CtrSingleScr
     return nullptr;
 }
 
+std::optional<CtrSingleScreenPlacement> PlaceCtrReserveItem(CtrSingleScreenScene scene, float hudScale) noexcept {
+    for (const auto& rule : CtrSingleScreenLayoutFor(scene).Regions) {
+        if (rule.Name == "reserve_item") {
+            return ScaleCtrSingleScreenRegionPlacement(scene, rule, false, hudScale);
+        }
+    }
+    return std::nullopt;
+}
+
 uint8_t DetectCtrUnlockedWorldTabMask(std::span<const CtrLowerScreenElement> elements, int selectedWorldTab) noexcept {
     constexpr float kTabWidth = 40.0F;
     uint8_t seenMask = 0U;
@@ -955,10 +989,11 @@ uint8_t DetectCtrUnlockedWorldTabMask(std::span<const CtrLowerScreenElement> ele
 
 std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene, int selectedWorldTab,
                                                      bool characterButton, float wideFactor,
-                                                     uint8_t unlockedWorldTabMask) {
+                                                     uint8_t unlockedWorldTabMask, float hudScale) {
     std::vector<CtrButtonHint> hints;
     const float wide = std::max(wideFactor, 1.0F);
     const float centred = (wide - 1.0F) * kCtrUpperScreenWidth * 0.5F;
+    const float s = ClampCtrHudScale(hudScale);
     constexpr float kIconHeight = 9.0F;
     constexpr float kGap = 1.5F;
     if (scene == CtrSingleScreenScene::Map) {
@@ -966,9 +1001,13 @@ std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene
         // them cleanly. The level track is left-anchored (OnSide -1.0).
         constexpr float kShoulderHeight = 8.5F;
         constexpr float kShoulderGap = 2.0F;
-        const float tabsLeft = kMapTabsLeftX;
-        const float tabsRight = kMapTabsLeftX + kMapTabsScale * 320.0F;
-        const float halfWidth = kShoulderHeight * 0.6F;
+        const float tabsScale = MapTabsScaleFor(s);
+        const float tabsScaleRatio = tabsScale / kMapTabsScale;
+        const float shoulderHeight = kShoulderHeight * tabsScaleRatio;
+        const float shoulderGap = kShoulderGap * tabsScaleRatio;
+        const float tabsLeft = MapTabsLeftXFor(tabsScale);
+        const float tabsRight = tabsLeft + tabsScale * kCtrLowerScreenWidth;
+        const float halfWidth = shoulderHeight * 0.6F;
         const bool validTab = selectedWorldTab >= 0 && selectedWorldTab < 8;
         const uint8_t lowerUnlocked =
             validTab ? static_cast<uint8_t>(unlockedWorldTabMask & ((1U << selectedWorldTab) - 1U)) : 0U;
@@ -977,30 +1016,38 @@ std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene
                 ? static_cast<uint8_t>(unlockedWorldTabMask & ~((1U << (selectedWorldTab + 1)) - 1U))
                 : 0U;
         if (lowerUnlocked != 0U) {
-            const float x = std::max(centred + tabsLeft - kShoulderGap - halfWidth, halfWidth + 1.5F);
-            hints.push_back({CtrButtonHintKind::L, {x, kMapTabsCenterY}, kShoulderHeight});
+            const float x = std::max(centred + tabsLeft - shoulderGap - halfWidth, halfWidth + 1.5F);
+            hints.push_back({CtrButtonHintKind::L, {x, kMapTabsCenterY}, shoulderHeight});
         }
         if (upperUnlocked != 0U) {
             hints.push_back({CtrButtonHintKind::R,
-                             {centred + tabsRight + kShoulderGap + halfWidth, kMapTabsCenterY}, kShoulderHeight});
+                             {centred + tabsRight + shoulderGap + halfWidth, kMapTabsCenterY}, shoulderHeight});
         }
         if (characterButton) {
             // The button (lower (266, 169)-(318, 215)) moves with the left-anchored track.
-            const float right = kMapTrackLeftX + kMapTrackScale * (318.0F - kMapTrackLowerLeftX);
-            const float middleY = kMapTrackBottomY + kMapTrackScale * (192.0F - kMapTrackLowerBottomY);
+            const float trackScale = kMapTrackScale * s;
+            const float trackBottomY = MapTrackBottomYFor(s);
+            const float iconHeight = kIconHeight * s;
+            const float gap = kGap * s;
+            const float right = kMapTrackLeftX + trackScale * (318.0F - kMapTrackLowerLeftX);
+            const float middleY = trackBottomY + trackScale * (192.0F - kMapTrackLowerBottomY);
             hints.push_back({CtrButtonHintKind::Minus,
-                             {right + kGap + kIconHeight * 0.5F, middleY}, kIconHeight});
+                             {right + gap + iconHeight * 0.5F, middleY}, iconHeight});
         }
     } else if (scene == CtrSingleScreenScene::Course) {
         // Bottom-right rim of the compact bottom-left item ring, matching
         // Super Mario 3D World's button badge. The ring stays anchored to the
-        // left edge in widescreen (x offset = 0).
+        // left edge in widescreen (x offset = 0) and clears y = 226 at all scales.
         constexpr float kBadgeHeight = 7.5F;
-        const float radius = kCourseReserveRingRadius * kCourseReserveItemScale;
+        const float reserveScale = kCourseReserveItemScale * s;
+        const float radius = kCourseReserveRingRadius * reserveScale;
+        const float centerX = kHudMarginX + radius;
+        const float centerY = kCtrUpperScreenHeight - kCourseReserveItemBottomMargin - radius;
+        const float badgeHeight = kBadgeHeight * s;
         const float offset = radius * 0.74F;
         hints.push_back({CtrButtonHintKind::DpadUp,
-                         {kCourseReserveItemCenterX + offset, kCourseReserveItemCenterY + offset},
-                         kBadgeHeight});
+                         {centerX + offset, centerY + offset},
+                         badgeHeight});
     }
     return hints;
 }
@@ -1039,9 +1086,59 @@ bool IsCtrLowerScreenFadeLayer(const CtrLowerScreenElement& element) noexcept {
     return element.TextureWidth == 8U && element.TextureHeight == 8U && WholeLowerScreenInWhiteOrBlack(element);
 }
 
+CtrSingleScreenPlacement ScaleCtrSingleScreenRegionPlacement(CtrSingleScreenScene scene,
+                                                             const CtrSingleScreenRegionRule& rule,
+                                                             bool courseTimerHidden,
+                                                             float hudScale) noexcept {
+    auto placement = rule.Placement;
+    if (placement.Hidden) return placement;
+    const float s = ClampCtrHudScale(hudScale);
+    if (scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause ||
+        scene == CtrSingleScreenScene::TitleMenu) {
+        if (rule.Name == "lives") {
+            placement.Scale = kCourseLivesScale * s;
+            placement.TargetX = kHudMarginX;
+            placement.TargetY = HudRow1Y(s);
+        } else if (rule.Name == "star_medals") {
+            placement.Scale = kCourseStarMedalsScale * s;
+            placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
+            const bool liftToRow1 =
+                (scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
+                courseTimerHidden;
+            // When the course timer is hidden, lift the 3 Star Medals cleanly
+            // into top-right Row 1 (level with Lives on the top-left) in both
+            // gameplay and Pause so they stay anchored without jumping down.
+            placement.TargetY = liftToRow1 ? HudRow1Y(s) : HudRow2Y(s);
+        } else if (rule.Name == "level_label") {
+            placement.Scale = kPauseLevelLabelScale * s;
+            placement.TargetX = kCtrUpperScreenWidth * 0.5F;
+            placement.TargetY = HudRow1Y(s);
+        } else if (rule.Name == "reserve_item") {
+            placement.Scale = kCourseReserveItemScale * s;
+            const float radius = kCourseReserveRingRadius * placement.Scale;
+            placement.TargetX = kHudMarginX + radius;
+            placement.TargetY = kCtrUpperScreenHeight - kCourseReserveItemBottomMargin - radius;
+        }
+    } else if (scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) {
+        if (rule.Name == "map_tabs" || rule.Name == "map_tab_pointer") {
+            // Cap tabs so they remain strictly inside the fixed y=220..240
+            // white strip and centred horizontally.
+            const float tabsScale = MapTabsScaleFor(s);
+            placement.Scale = tabsScale;
+            placement.TargetX = MapTabsLeftXFor(tabsScale);
+        } else if (rule.Name == "map_track") {
+            placement.Scale = kMapTrackScale * s;
+            placement.TargetX = kMapTrackLeftX;
+            placement.TargetY = MapTrackBottomYFor(s);
+        }
+    }
+    return placement;
+}
+
 CtrSingleScreenPlacement PlaceCtrLowerScreenElement(CtrSingleScreenScene scene,
                                                     const CtrLowerScreenElement& element,
-                                                    bool courseTimerHidden) noexcept {
+                                                    bool courseTimerHidden,
+                                                    float hudScale) noexcept {
     // A draw whose position could not be computed might be the backdrop, which
     // would cover the whole upper image: it is hidden like the backdrop and
     // counted (CtrSingleScreenStats::UnknownBoundsDraws).
@@ -1068,14 +1165,8 @@ CtrSingleScreenPlacement PlaceCtrLowerScreenElement(CtrSingleScreenScene scene,
         }
     }
     if (const auto* rule = FindCtrSingleScreenRegionRule(scene, element)) {
-        auto placement = rule->Placement;
-        if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
-            courseTimerHidden && rule->Name == "star_medals") {
-            // When the course timer is hidden, lift the 3 Star Medals cleanly
-            // into top-right Row 1 (level with Lives on the top-left) in both
-            // gameplay and Pause so they stay anchored without jumping down.
-            placement.TargetY = kHudFirstRowCenterY;
-        } else if (scene == CtrSingleScreenScene::Pause && rule->Name == "pause_panel") {
+        auto placement = ScaleCtrSingleScreenRegionPlacement(scene, *rule, courseTimerHidden, hudScale);
+        if (scene == CtrSingleScreenScene::Pause && rule->Name == "pause_panel") {
             const float cy = element.Bounds.CenterY();
             if (cy < 105.0F) placement.TargetY -= kPauseRowExtraGap;
             else if (cy > 167.0F) placement.TargetY += kPauseRowExtraGap;
@@ -1185,9 +1276,13 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    const CtrLowerScreenRect& upperBounds,
                                                    uint16_t textureWidth, uint16_t textureHeight,
                                                    bool coveredByWindow, bool scopeActive,
-                                                   bool courseResultTransition) noexcept {
+                                                   bool courseResultTransition,
+                                                   float hudScale) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
+    const float hud = ClampCtrHudScale(hudScale);
+    const float row1Y = HudRow1Y(hud);
+    const float row2Y = HudRow2Y(hud);
     const bool textureKnown = textureWidth != 0U && textureHeight != 0U;
     const bool wideIconTexture = textureWidth == 64U && textureHeight == 32U;
     const bool hintTexture = wideIconTexture || (textureWidth == 32U && textureHeight == 32U) ||
@@ -1215,21 +1310,21 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                !scopeActive && kCourseCoinsUpperRegion.Contains(upperBounds, 0.0F) &&
                (!textureKnown || coinEffectTexture)) {
         placement.Moves = true;
-        placement.Scale = kCourseCoinsScale;
+        placement.Scale = kCourseCoinsScale * hud;
         placement.AnchorX = kCourseCoinsAnchor.X;
         placement.AnchorY = kCourseCoinsAnchor.Y;
         placement.TargetX = kHudMarginX;
-        placement.TargetY = kHudSecondRowCenterY;
+        placement.TargetY = row2Y;
         placement.WideSide = -1.0F;
     } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
                kCourseTimerUpperRegion.Contains(upperBounds, 0.0F) &&
                (!textureKnown || hudFontTexture)) {
         placement.Moves = true;
-        placement.Scale = kCourseTimerScale;
+        placement.Scale = kCourseTimerScale * hud;
         placement.AnchorX = kCourseTimerAnchor.X;
         placement.AnchorY = kCourseTimerAnchor.Y;
         placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
-        placement.TargetY = kHudFirstRowCenterY;
+        placement.TargetY = row1Y;
         placement.WideSide = 1.0F;
     } else if (scene == CtrSingleScreenScene::Unknown && courseResultTransition &&
                (!textureKnown || hudFontTexture) && upperBounds.Top >= -24.0F &&
@@ -1238,26 +1333,28 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         if (upperBounds.CenterX() < kCtrUpperScreenWidth * 0.5F && cy < kCourseResultCoinsEndY) {
             const float t = std::clamp((cy - kCourseResultStartY) / (kCourseResultCoinsEndY - kCourseResultStartY),
                                        0.0F, 1.0F);
-            const float s = t * t * (3.0F - 2.0F * t);
+            const float ease = t * t * (3.0F - 2.0F * t);
+            const float startScale = kCourseCoinsScale * hud;
             placement.Moves = true;
-            placement.Scale = kCourseCoinsScale + (1.0F - kCourseCoinsScale) * s;
+            placement.Scale = startScale + (1.0F - startScale) * ease;
             placement.AnchorX = kCourseCoinsAnchor.X;
             placement.AnchorY = kCourseCoinsAnchor.Y;
-            placement.TargetX = kHudMarginX + (kCourseCoinsAnchor.X - kHudMarginX) * s;
-            placement.TargetY = kHudSecondRowCenterY + (kCourseCoinsAnchor.Y - kHudSecondRowCenterY) * s;
-            placement.WideSide = -(1.0F - s);
+            placement.TargetX = kHudMarginX + (kCourseCoinsAnchor.X - kHudMarginX) * ease;
+            placement.TargetY = row2Y + (kCourseCoinsAnchor.Y - row2Y) * ease;
+            placement.WideSide = -(1.0F - ease);
         } else if (upperBounds.CenterX() >= kCtrUpperScreenWidth * 0.5F && cy < kCourseResultTimerEndY) {
             const float t = std::clamp((cy - kCourseResultStartY) / (kCourseResultTimerEndY - kCourseResultStartY),
                                        0.0F, 1.0F);
-            const float s = t * t * (3.0F - 2.0F * t);
+            const float ease = t * t * (3.0F - 2.0F * t);
+            const float startScale = kCourseTimerScale * hud;
             placement.Moves = true;
-            placement.Scale = kCourseTimerScale + (1.0F - kCourseTimerScale) * s;
+            placement.Scale = startScale + (1.0F - startScale) * ease;
             placement.AnchorX = kCourseTimerAnchor.X;
             placement.AnchorY = kCourseTimerAnchor.Y;
             placement.TargetX = (kCtrUpperScreenWidth - kHudMarginX) +
-                                (kCourseTimerAnchor.X - (kCtrUpperScreenWidth - kHudMarginX)) * s;
-            placement.TargetY = kHudFirstRowCenterY + (kCourseTimerAnchor.Y - kHudFirstRowCenterY) * s;
-            placement.WideSide = 1.0F - s;
+                                (kCourseTimerAnchor.X - (kCtrUpperScreenWidth - kHudMarginX)) * ease;
+            placement.TargetY = row1Y + (kCourseTimerAnchor.Y - row1Y) * ease;
+            placement.WideSide = 1.0F - ease;
         }
     } else if (scene == CtrSingleScreenScene::Pause && kPauseTitleUpperRegion.Contains(upperBounds, 0.0F)) {
         if (coveredByWindow) {
@@ -1284,46 +1381,48 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapWorldLabelUpperRegion.Contains(upperBounds, 0.0F)) {
         placement.Moves = true;
-        placement.Scale = kMapWorldLabelScale;
+        placement.Scale = kMapWorldLabelScale * hud;
         placement.AnchorX = kMapWorldLabelAnchor.X;
         placement.AnchorY = kMapWorldLabelAnchor.Y;
         placement.TargetX = kHudMarginX;
-        placement.TargetY = kHudFirstRowCenterY;
+        placement.TargetY = row1Y;
         placement.WideSide = -1.0F;
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapCourseMedalsUpperRegion.Contains(upperBounds, 0.0F)) {
         placement.Moves = true;
-        placement.Scale = kMapCourseMedalsScale;
+        placement.Scale = kMapCourseMedalsScale * hud;
         placement.AnchorX = kMapCourseMedalsAnchor.X;
         placement.AnchorY = kMapCourseMedalsAnchor.Y;
         placement.TargetX = kCtrUpperScreenWidth * 0.5F;
-        placement.TargetY = kHudFirstRowCenterY;
+        placement.TargetY = row1Y;
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapLivesUpperRegion.Contains(upperBounds, 0.0F)) {
         placement.Moves = true;
-        placement.Scale = kMapLivesScale;
+        placement.Scale = kMapLivesScale * hud;
         placement.AnchorX = kMapLivesAnchor.X;
         placement.AnchorY = kMapLivesAnchor.Y;
         placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
-        placement.TargetY = kHudFirstRowCenterY;
+        placement.TargetY = row1Y;
         placement.WideSide = 1.0F;
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapReserveSlotUpperRegion.Contains(upperBounds, 0.0F)) {
         placement.Moves = true;
-        placement.Scale = kMapReserveSlotScale;
+        placement.Scale = kMapReserveSlotScale * hud;
         placement.AnchorX = kMapReserveSlotAnchor.X;
         placement.AnchorY = kMapReserveSlotAnchor.Y;
+        // Anchor is already the disc's bottom-left corner, so keeping (16, 212)
+        // fixed holds it flush-left and strictly above the y=220 white strip.
         placement.TargetX = kMapReserveSlotTarget.X;
         placement.TargetY = kMapReserveSlotTarget.Y;
         placement.WideSide = -1.0F;
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
                kMapMedalTotalUpperRegion.Contains(upperBounds, 0.0F)) {
         placement.Moves = true;
-        placement.Scale = kMapMedalTotalScale;
+        placement.Scale = kMapMedalTotalScale * hud;
         placement.AnchorX = kMapMedalTotalAnchor.X;
         placement.AnchorY = kMapMedalTotalAnchor.Y;
         placement.TargetX = kMapMedalTotalTarget.X;
-        placement.TargetY = kMapMedalTotalTarget.Y;
+        placement.TargetY = MapMedalTotalY(hud);
         placement.WideSide = 1.0F;
     } else if ((scene == CtrSingleScreenScene::FileSelect || scene == CtrSingleScreenScene::FileInfo) &&
                (kFileLogoUpperRegion.Contains(upperBounds, 0.0F) ||

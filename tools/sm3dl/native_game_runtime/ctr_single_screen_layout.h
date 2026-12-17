@@ -21,7 +21,10 @@
 // the target), but they have not been compared with a screenshot.
 
 #include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -41,6 +44,156 @@ struct CtrScreenPoint {
     float X = 0.0F;
     float Y = 0.0F;
 };
+
+// HUD scaling bounds and safe-area corner margins (upper-screen pixels, 400x240).
+inline constexpr float kCtrHudMinScale = 0.75F;
+inline constexpr float kCtrHudMaxScale = 1.35F;
+inline constexpr float kCtrHudSafeMarginX = 16.0F;
+inline constexpr float kCtrHudSafeMarginTop = 9.0F;
+
+[[nodiscard]] constexpr float ClampCtrHudScale(float scale) noexcept {
+    const uint32_t bits = std::bit_cast<uint32_t>(scale);
+    if ((bits & 0x7F800000U) == 0x7F800000U) {
+        if ((bits & 0x007FFFFFU) != 0U) return 1.0F;
+        return (bits & 0x80000000U) != 0U ? kCtrHudMinScale : kCtrHudMaxScale;
+    }
+    if (scale < kCtrHudMinScale) return kCtrHudMinScale;
+    if (scale > kCtrHudMaxScale) return kCtrHudMaxScale;
+    return scale;
+}
+
+// Scales a HUD target point away from its corner safe margin ((16, 9),
+// (384, 9), (200, 9), (16, 231), or (384, 231)) proportionally to
+// ClampCtrHudScale(hudScale). Points already outside the safe margin
+// (targetX < 16 on the left, targetX > 384 on the right, targetY < 9 at the
+// top, targetY > 231 at the bottom) stay untouched so tight-margin regions
+// never drift off-screen.
+[[nodiscard]] constexpr CtrScreenPoint ScaleCtrHudCornerTarget(float targetX, float targetY, float wideSide,
+                                                               float hudScale) noexcept {
+    const float s = ClampCtrHudScale(hudScale);
+    const float rightMargin = kCtrUpperScreenWidth - kCtrHudSafeMarginX;
+    const float centerX = kCtrUpperScreenWidth * 0.5F;
+    const float bottomMargin = kCtrUpperScreenHeight - kCtrHudSafeMarginTop;
+
+    float outX = targetX;
+    if (wideSide < 0.0F) {
+        if (targetX >= kCtrHudSafeMarginX) {
+            outX = kCtrHudSafeMarginX + (targetX - kCtrHudSafeMarginX) * s;
+        }
+    } else if (wideSide > 0.0F) {
+        if (targetX <= rightMargin) {
+            outX = rightMargin - (rightMargin - targetX) * s;
+        }
+    } else {
+        outX = centerX + (targetX - centerX) * s;
+    }
+
+    float outY = targetY;
+    if (targetY <= kCtrUpperScreenHeight * 0.5F) {
+        if (targetY >= kCtrHudSafeMarginTop) {
+            outY = kCtrHudSafeMarginTop + (targetY - kCtrHudSafeMarginTop) * s;
+        }
+    } else {
+        if (targetY <= bottomMargin) {
+            outY = bottomMargin - (bottomMargin - targetY) * s;
+        }
+    }
+
+    return {outX, outY};
+}
+
+struct CtrHudScalePreset {
+    std::string_view Label;
+    std::string_view Token;
+    float Scale = 1.0F;
+};
+
+inline constexpr size_t kCtrHudScalePresetCount = 4U;
+inline constexpr size_t kCtrHudDefaultScaleIndex = 1U;
+inline constexpr std::array<CtrHudScalePreset, kCtrHudScalePresetCount> kCtrHudScalePresets{{
+    {"Compact", "compact", 0.85F},
+    {"Normal", "normal", 1.00F},
+    {"Large", "large", 1.15F},
+    {"Extra large", "xlarge", 1.25F},
+}};
+
+[[nodiscard]] constexpr float CtrHudScaleForIndex(size_t index) noexcept {
+    return index < kCtrHudScalePresets.size() ? kCtrHudScalePresets[index].Scale
+                                              : kCtrHudScalePresets[kCtrHudDefaultScaleIndex].Scale;
+}
+
+[[nodiscard]] constexpr size_t ParseCtrHudScaleIndex(std::string_view text) noexcept {
+    const auto isSpace = [](char c) constexpr noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!text.empty() && isSpace(text.front())) text.remove_prefix(1U);
+    while (!text.empty() && isSpace(text.back())) text.remove_suffix(1U);
+    if (text.empty()) return kCtrHudDefaultScaleIndex;
+
+    const auto equalsLower = [&](std::string_view token) constexpr noexcept {
+        if (text.size() != token.size()) return false;
+        for (size_t i = 0U; i < text.size(); ++i) {
+            char c = text[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != token[i]) return false;
+        }
+        return true;
+    };
+
+    if (equalsLower("0") || equalsLower("compact") || equalsLower("small")) return 0U;
+    if (equalsLower("1") || equalsLower("normal") || equalsLower("default")) return 1U;
+    if (equalsLower("2") || equalsLower("large") || equalsLower("big")) return 2U;
+    if (equalsLower("3") || equalsLower("xlarge") || equalsLower("extra_large") ||
+        equalsLower("extra large") || equalsLower("extra-large")) {
+        return 3U;
+    }
+
+    bool isPercent = false;
+    std::string_view num = text;
+    if (!num.empty() && num.back() == '%') {
+        isPercent = true;
+        num.remove_suffix(1U);
+        while (!num.empty() && isSpace(num.back())) num.remove_suffix(1U);
+    }
+    if (num.empty()) return kCtrHudDefaultScaleIndex;
+
+    double value = 0.0;
+    double fracScale = 0.1;
+    bool seenDot = false;
+    bool seenDigit = false;
+    for (char c : num) {
+        if (c >= '0' && c <= '9') {
+            seenDigit = true;
+            const double digit = static_cast<double>(c - '0');
+            if (!seenDot) {
+                value = value * 10.0 + digit;
+            } else {
+                value += digit * fracScale;
+                fracScale *= 0.1;
+            }
+        } else if (c == '.' && !seenDot) {
+            seenDot = true;
+        } else {
+            return kCtrHudDefaultScaleIndex;
+        }
+    }
+    if (!seenDigit || !(value > 0.0)) return kCtrHudDefaultScaleIndex;
+    if (isPercent || value >= 10.0) value /= 100.0;
+
+    const float clamped = ClampCtrHudScale(static_cast<float>(value));
+    size_t bestIndex = kCtrHudDefaultScaleIndex;
+    float bestDiff = 1.0e9F;
+    for (size_t i = 0U; i < kCtrHudScalePresets.size(); ++i) {
+        const float diff = clamped >= kCtrHudScalePresets[i].Scale
+                               ? clamped - kCtrHudScalePresets[i].Scale
+                               : kCtrHudScalePresets[i].Scale - clamped;
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIndex = i;
+        }
+    }
+    return bestIndex;
+}
 
 // A rectangle in screen pixels. The default value is empty and grows with
 // Include().
@@ -203,6 +356,10 @@ struct CtrSingleScreenSceneLayout {
 // The placement of the scene's item box (the rule named reserve_item), if the
 // scene has one: the stored item's 3D model is placed with it.
 [[nodiscard]] const CtrSingleScreenPlacement* CtrSingleScreenReserveItemPlacement(CtrSingleScreenScene scene) noexcept;
+// Scaled placement for the scene's reserve item box (2D ring and 3D model),
+// pinned to the left safe margin and above the bottom status pill.
+[[nodiscard]] std::optional<CtrSingleScreenPlacement> PlaceCtrReserveItem(CtrSingleScreenScene scene,
+                                                                          float hudScale = 1.0F) noexcept;
 // Off by default (SM3DL_FADE_CAPTURE=1, config/fade_capture): a frame copy
 // is placed over the upper picture (lower x -80 at upper x 0, stretched with
 // 16:9) and a full-screen layer after it over the whole upper picture, in any
@@ -218,9 +375,13 @@ void SetCtrSingleScreenFadeCapture(bool enabled) noexcept;
 // default (and for a backdrop or an element of unknown bounds, both hidden).
 [[nodiscard]] const CtrSingleScreenRegionRule* FindCtrSingleScreenRegionRule(
     CtrSingleScreenScene scene, const CtrLowerScreenElement& element) noexcept;
+// Applies HUD scaling and course-timer adjustments to a region rule's placement.
+[[nodiscard]] CtrSingleScreenPlacement ScaleCtrSingleScreenRegionPlacement(
+    CtrSingleScreenScene scene, const CtrSingleScreenRegionRule& rule,
+    bool courseTimerHidden = false, float hudScale = 1.0F) noexcept;
 [[nodiscard]] CtrSingleScreenPlacement PlaceCtrLowerScreenElement(
     CtrSingleScreenScene scene, const CtrLowerScreenElement& element,
-    bool courseTimerHidden = false) noexcept;
+    bool courseTimerHidden = false, float hudScale = 1.0F) noexcept;
 
 // --- upper-screen pieces that move -------------------------------------------------
 
@@ -276,7 +437,8 @@ struct CtrUpperScreenPlacement {
                                                                  uint16_t textureHeight = 0,
                                                                  bool coveredByWindow = false,
                                                                  bool scopeActive = false,
-                                                                 bool courseResultTransition = false) noexcept;
+                                                                 bool courseResultTransition = false,
+                                                                 float hudScale = 1.0F) noexcept;
 
 // Fullscreen binocular/cannon scope mask (GameTelescope PicFilterL/PicFilterR
 // and GameCannonScope PicFilter: 64x64 MyCannon.bclim stretched over full
@@ -391,7 +553,8 @@ struct CtrButtonHint {
 // bitmask of unlocked tabs (bits 0-7, default 0xFF when unknown/all unlocked).
 [[nodiscard]] std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene, int selectedWorldTab,
                                                                     bool characterButton, float wideFactor,
-                                                                    uint8_t unlockedWorldTabMask = 0xFFU);
+                                                                    uint8_t unlockedWorldTabMask = 0xFFU,
+                                                                    float hudScale = 1.0F);
 // Lower-screen point a tap must hit on the world map to switch between Mario
 // and Luigi (the button exists once Luigi is unlocked).
 [[nodiscard]] CtrScreenPoint CtrMapCharacterButtonTouchPoint() noexcept;
