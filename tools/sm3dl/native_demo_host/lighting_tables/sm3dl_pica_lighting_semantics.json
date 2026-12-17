@@ -197,7 +197,7 @@
     "diffuse1_color_source": "sm3dl_zsi_light_settings_record_0x1c_rgb_u8_offset_0x0a_matches_vsh_f81",
     "ambient_color_source": "previous_record_rgb_u8_tail_0x1a_0x1b_plus_current_record_rgb_u8_0x00_matches_vsh_f82",
     "vector_source": "pica_upload_f83_model_space_light_vector_and_f80_negated_vector_confirmed_by_azahar_shader_uniform_upload_event",
-    "vector_transform_validation": "VS normal matrix rows f76_f77_f78 transform f83 back to a stable world/base vector [0,-0.986393925,-0.164398982] across 13 Link-house candidate draws; f80 transforms to the negated vector",
+    "vector_transform_validation": "VS normal matrix rows f76_f77_f78 transform f83 back to a stable world/base vector [0,-0.986393925,-0.164398982] across 13 actor-interior candidate draws; f80 transforms to the negated vector",
     "remaining_vector_origin_gap": "closed by the 0x0045dd50 compact direction payload consumed through 0x00253a4c and 0x003130a4; emulator uniforms remain validation evidence only",
     "engine_policy": "use 0x0045dd50 resolved environment RGB for f82/f84/f81 and the code.bin-derived compact actor payload only for f80/f83 vectors; never consume emulator trace values as runtime data"
   },
@@ -303,7 +303,7 @@
     "source_kind": "sm3dl_pica_lightenv_shadow_semantics",
     "mode": "native_pica_self_shadow",
     "status": "native_primary_shadow_term_identified_shadow2d_route_default_inactive_for_current_fixture",
-    "basis": "SM3DL PICA references expose LightEnv shadow controls, per-light shadow flags and shadow texture projection parameters; the engine identifies native CMB skeleton vertex/hemisphere materials that can receive the primary light contribution shadow term, but does not apply a CPU geometry occlusion substitute. The current Link visual self-shadow/material shading is covered by the native vertex/material lighting contract; Shadow2D/ShadowCube projection, encoded depth compare and backend shadow-map pass remain a separate PICA route instead of a substitute made from N64 actor shadows, material hacks or ambient-occlusion-style ray tests.",
+    "basis": "SM3DL PICA references expose LightEnv shadow controls, per-light shadow flags and shadow texture projection parameters; the engine identifies native CMB skeleton vertex/hemisphere materials that can receive the primary light contribution shadow term, but does not apply a CPU geometry occlusion substitute. The current character visual self-shadow/material shading is covered by the native vertex/material lighting contract; Shadow2D/ShadowCube projection, encoded depth compare and backend shadow-map pass remain a separate PICA route instead of a substitute made from N64 actor shadows, material hacks or ambient-occlusion-style ray tests.",
     "light_env": {
       "shadow_alpha_name": "dmp_LightEnv.shadowAlpha",
       "shadow_selector_name": "dmp_LightEnv.shadowSelector",
@@ -522,15 +522,15 @@
       "fragop_shadow_material_state_encoded_handle_table_source_resolved_from_codebin": true,
       "fragop_shadow_material_state_selector_coverage_resolved_from_codebin": true,
       "fragop_shadow_material_state_compiler_promoted_as_fragop_owner": false,
-      "fragop_shadow_link_house_default_only_trace_payload_write_count": 1209,
-      "fragop_shadow_link_house_default_only_trace_header_write_count": 1209,
-      "fragop_shadow_link_house_non_default_payload_trace_write_count": 0,
-      "fragop_shadow_link_house_non_default_header_trace_write_count": 0,
-      "fragop_shadow_link_house_default_only_payload_raw_value": "0x00003C00",
-      "fragop_shadow_link_house_default_only_command_header": "0x000F0130",
-      "fragop_shadow_link_house_default_only_validated_by_trace": true,
-      "fragop_shadow_link_house_default_only_resolved_from_codebin": true,
-      "fragop_shadow_link_house_default_only_validation_source": "code.bin default source is FUN_00410C68/FUN_00411334 slot 0x5b; validation-only trace summary fragop_shadow_0130_slot4_value_header_summary.csv reports 1209 payload writes of 0x00003c00 and 1209 headers of 0x000f0130, with zero non-default writes",
+      "fragop_shadow_scene_default_only_trace_payload_write_count": 1209,
+      "fragop_shadow_scene_default_only_trace_header_write_count": 1209,
+      "fragop_shadow_scene_non_default_payload_trace_write_count": 0,
+      "fragop_shadow_scene_non_default_header_trace_write_count": 0,
+      "fragop_shadow_scene_default_only_payload_raw_value": "0x00003C00",
+      "fragop_shadow_scene_default_only_command_header": "0x000F0130",
+      "fragop_shadow_scene_default_only_validated_by_trace": true,
+      "fragop_shadow_scene_default_only_resolved_from_codebin": true,
+      "fragop_shadow_scene_default_only_validation_source": "code.bin default source is FUN_00410C68/FUN_00411334 slot 0x5b; validation-only trace summary fragop_shadow_0130_slot4_value_header_summary.csv reports 1209 payload writes of 0x00003c00 and 1209 headers of 0x000f0130, with zero non-default writes",
       "initial_default_command_list_emit_resolved": true
     },
     "shader_equation": {
@@ -601,7 +601,7 @@
     "basis": "SM3DL ZSI command 0x0F record stride 0x1c is now split into two promoted facts: command handler 0x00379188 stores the native list count/pointer at play+0x322c/+0x3230, and runtime consumer 0x0045dd50 reads that list through the environment state at play+0x3190 using current/previous/target/blend fields at play+0x3235/+0x3236/+0x3237/+0x3258. The renderer therefore uses the byte triplets that 0x0045dd50 copies directly: ambient RGB at record+0x0a, light0 signed direction at +0x0d, light0 RGB at +0x10, light1 signed direction at +0x13, light1 RGB at +0x16, and fog/environment RGB at +0x19. For CMB skeleton vertex lighting, native PICA uniforms confirm f82/f84/f81 are those resolved environment ambient/light0/light1 colors, while f80/f83 are the opposite compact actor vectors produced by 0x0045dd50 and consumed through 0x00253a4c/0x003130a4. The older first-15-byte EnvLightSettings-style prefix and actor-packet RGB candidate remain diagnostic data only. Native CMB materials, TextureEnv records, render-state fields, normals, skinning transforms, and PICA shadow route diagnostics remain preserved from extracted SM3DL assets/code.bin structures without N64 runtime asset substitution.",
     "known_gaps": [
       "The final PICA light equation, channel routing and material combiner interaction still require trace-backed validation against SM3DL or an emulator PICA capture.",
-      "The engine now preserves and diagnoses native CMB material raw texture-stage selectors, material header lighting flags, material colors/constants, render-state fields, MATS TextureEnvSetting records and decoded TextureEnv RGB programs; factorizable multi-stage previous/constant routes preserve primary-stage ColorScale and PICA clamp ordering in the backend shader, and supported additive constants are evaluated with PICA clamp semantics. CMB transform-instance and static baked vertex/hemisphere colors consume ambient/light0/light1 from the 0x0045dd50 resolved environment record, native material flags and normals; skeleton actors additionally consume the code.bin-derived compact actor vector packet. Link visual self-shadow/material shading is closed by that vertex/material path for the current fixture. The separate PICA Shadow2D route is explicit in the semantics table through LightEnv.shadow*, FragmentLightSource[].shadowed, Texture[0].shadowZ*, the Azahar PICA shadow selector equation, the Ohana PICA200 fragment-primary contribution equation and Shadow2D/ShadowCube sampling equation; native CMB skeleton materials are classified as Shadow2D-route candidates, but that projected shadow term remains unapplied until exact Shadow2D texture projection, encoded depth compare/filtering and backend render-state ordering are implemented. Full native implementation is still needed for true hemisphere lighting/occlusion channel routing, LUT/specular, attenuation and shadow projection/render-state ordering."
+      "The engine now preserves and diagnoses native CMB material raw texture-stage selectors, material header lighting flags, material colors/constants, render-state fields, MATS TextureEnvSetting records and decoded TextureEnv RGB programs; factorizable multi-stage previous/constant routes preserve primary-stage ColorScale and PICA clamp ordering in the backend shader, and supported additive constants are evaluated with PICA clamp semantics. CMB transform-instance and static baked vertex/hemisphere colors consume ambient/light0/light1 from the 0x0045dd50 resolved environment record, native material flags and normals; skeleton actors additionally consume the code.bin-derived compact actor vector packet. Character visual self-shadow/material shading is closed by that vertex/material path for the current fixture. The separate PICA Shadow2D route is explicit in the semantics table through LightEnv.shadow*, FragmentLightSource[].shadowed, Texture[0].shadowZ*, the Azahar PICA shadow selector equation, the Ohana PICA200 fragment-primary contribution equation and Shadow2D/ShadowCube sampling equation; native CMB skeleton materials are classified as Shadow2D-route candidates, but that projected shadow term remains unapplied until exact Shadow2D texture projection, encoded depth compare/filtering and backend render-state ordering are implemented. Full native implementation is still needed for true hemisphere lighting/occlusion channel routing, LUT/specular, attenuation and shadow projection/render-state ordering."
     ]
   }
 }

@@ -46,7 +46,7 @@ TEST(Sm3dlPicaDisplayTransfer, CropsWithoutRescaling) {
     EXPECT_EQ(plan->VerticalSamples, 1U);
 }
 
-// Bit 16 (block_32) is ignored, as Azahar (Mario Kart 7 sets it in a race).
+// Bit 16 (block_32) is ignored, matching Azahar (some titles set it during gameplay).
 TEST(Sm3dlPicaDisplayTransfer, IgnoresBlock32) {
     const auto plan = Fast::Sm3dl::BuildPicaDisplayTransferPlan({
         480U, 400U, 240U, 400U, 480U, 400U, 0x00011004U});

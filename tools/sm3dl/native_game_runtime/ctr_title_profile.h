@@ -186,9 +186,9 @@ struct CtrTitleProfile {
     // each on the Switch) while no thread of it or above reaches a wait gives
     // the host its turn: the refresh goes on, the VBlank and the other
     // interrupts are delivered, and a higher-priority thread they wake runs
-    // first. On the 3DS the interrupt preempts the spinning thread (Luigi's
-    // Mansion polls a flag set by its interrupt-driven threads after it
-    // saves). 0: the run goes on until the threads wait (SM3DL, whose timing
+    // first. On the 3DS the interrupt preempts a foreground spinning thread
+    // polling a flag set by interrupt-driven threads after saving.
+    // 0: the run goes on until the threads wait (SM3DL, whose timing
     // is tuned to that). config/foreground_spin_slices overrides it.
     uint32_t ForegroundSpinSlices = 8U;
     // The title reads the pad once per game step and makes a long jump only

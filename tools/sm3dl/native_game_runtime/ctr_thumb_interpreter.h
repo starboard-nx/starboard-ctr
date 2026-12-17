@@ -2,8 +2,7 @@
 
 // Thumb (ARMv6K, the 3DS's ARM11 MPCore) interpreter for the guest code that
 // the ARM32 -> AArch64 translator does not translate. SM3DL has no Thumb code;
-// other titles do (A Link Between Worlds: 144 small Thumb routines, about 1,500
-// instructions, entered by ARM `BLX <imm>` calls and left by `BX`, `BLX` and
+// other titles use small Thumb routines, entered by ARM `BLX <imm>` calls and left by `BX`, `BLX` and
 // `POP {pc}`). ARMv6K has no Thumb-2: every instruction is 16 bits, and the BL
 // and BLX "pair" is two instructions that run separately (the first sets LR).
 //

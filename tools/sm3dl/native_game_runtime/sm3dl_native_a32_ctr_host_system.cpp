@@ -42,7 +42,7 @@ std::optional<std::vector<uint8_t>> AzaharDefaultConfigBlock(uint32_t blockId, u
         break;
     case 0x000A0001U: value = {11U, 7U}; break;        // Birthday: month, day
     // CountryInfo: two unknown bytes, state, country (Azahar: Washington DC,
-    // United States). Without these A Link Between Worlds read its buffers
+    // United States). Without these some titles read their buffers
     // back unwritten from the logging stub.
     case 0x000B0000U: value = {0U, 0U, 2U, 49U}; break;
     case 0x000B0001U: value = LocationNames(u"United States"); break;

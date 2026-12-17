@@ -819,8 +819,8 @@ vec3 pica_surface_baked_response(vec3 normal_view, out vec3 reference) {
 }
 // Direct light that seeds global illumination: the native scene directionals
 // (gi_sources.x), the added key (y) and the dynamic lights (z: native local
-// lights, Navi and fairies), shadowed. Ambient and the added fill are never
-// sources: OoT bakes its fill light into the native colour.
+// lights and companion/secondary emitters), shadowed. Ambient and the added fill are never
+// sources: the title bakes its fill light into the native colour.
 vec3 pica_surface_gi_direct(vec3 normal_view) {
     // PICA lighting is gamma encoded: a linear weight w is w^(1/2.2) here.
     vec3 weight = pow(max(pica_surface.gi_sources.xyz, vec3(0.0)), vec3(1.0 / 2.2));

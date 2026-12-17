@@ -42,7 +42,7 @@ GrassCollisionResult ResolveGrassCollision(
     const float distance = Length2(dx, dz);
     if (distance >= radius) return result;
 
-    // Runtime samples expose Link's actor base. Treat the configured
+    // Runtime samples expose the player's actor base. Treat the configured
     // half-height as half of a standing capsule while keeping its lower end at
     // that base; this also rejects foliage on bridges and stacked floors.
     const float fullHeight = std::max(

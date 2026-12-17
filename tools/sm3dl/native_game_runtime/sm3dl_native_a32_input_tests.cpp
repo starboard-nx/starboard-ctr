@@ -122,8 +122,8 @@ void TestForegroundSpinSlices() {
     }
     Require(SelectCtrTitleProfile(std::nullopt).ForegroundSpinSlices == 0U,
             "a run without a title id must run until its threads wait");
-    Require(SelectCtrTitleProfile(0x00040000001D1A00ULL).ForegroundSpinSlices == 8U &&
-                SelectCtrTitleProfile(0x0004000000030700ULL).ForegroundSpinSlices == 8U,
+    Require(SelectCtrTitleProfile(0x0004000000099800ULL).ForegroundSpinSlices == 8U &&
+                SelectCtrTitleProfile(0x0004000000099900ULL).ForegroundSpinSlices == 8U,
             "other titles give the host its turn after 8 slices");
 }
 

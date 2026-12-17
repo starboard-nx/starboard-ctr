@@ -9,7 +9,7 @@ enum class PointShadowMode : uint8_t {
     CubeMaps,
 };
 
-// Shadows of dynamic point lights (native local lights, Navi and fairies).
+// Shadows of dynamic point lights (native local lights, primary companion and secondary emitters).
 // Each selected light renders a cube map whose far plane is its own radius
 // scaled by Range, so a light shadows only within its reach.
 struct PointShadowSettings {

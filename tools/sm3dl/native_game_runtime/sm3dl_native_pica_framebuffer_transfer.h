@@ -4,10 +4,10 @@
 //
 // The renderer keeps the latest display transfer of each output address and
 // shows, for each screen, the one that wrote its framebuffer. Most titles
-// transfer exactly into the framebuffer (SM3DL, Luigi's Mansion), but a
-// framebuffer may also start inside a transfer's output: Mario Kart 7
-// transfers 416 lines of 256 pixels to 0x1F000000 and its top framebuffer
-// starts 16 lines (0x2000 bytes) later, at 0x1F002000.
+// transfer exactly into the framebuffer (such as SM3DL), but a
+// framebuffer may also start inside a transfer's output: some titles
+// transfer 416 lines of 256 pixels to 0x1F000000 with the top framebuffer
+// starting 16 lines (0x2000 bytes) later, at 0x1F002000.
 
 #include "sm3dl_native_pica_submission.h"
 

@@ -1243,7 +1243,7 @@ GraphicsSettingsLoadResult MigrateLegacy(
 } // namespace
 
 std::string_view EnhancedPresetDocument() noexcept {
-    // Captured 2026-10-06 from the Kokiri play configuration.
+    // Captured 2026-10-06 from the baseline play configuration.
     return R"json({
   "AA": {
     "Mode": "Off",

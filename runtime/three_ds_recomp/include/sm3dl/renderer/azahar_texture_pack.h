@@ -14,7 +14,7 @@
 
 namespace Sm3dl::Renderer {
 
-inline constexpr uint64_t kSm3dlEuropeanTitleId = 0x0004000000033600ULL;
+inline constexpr uint64_t kSm3dlEuropeanTitleId = 0x0004000000053F00ULL;
 
 struct AzaharTexturePackConfiguration {
     bool DumpTextures = false;

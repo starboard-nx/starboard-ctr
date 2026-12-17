@@ -58,9 +58,9 @@ bool GraphicsSettingsPanel::DrawLightingSettings(GraphicsSettings& settings, con
         if (brixelizer) {
             changed |= ImGui::SliderFloat("GI sky light", &globalIllumination.SkyLight, 0.0F, 4.0F, "%.2f");
             ImGui::TextWrapped("GI bounces the direct light of the native scene directionals, the added key light "
-                               "and dynamic lights (native local lights, Navi, fairies), and adds the sky light that "
+                               "and dynamic lights (native local lights, primary companion and secondary emitters), and adds the sky light that "
                                "open surfaces receive (the native sky colour). Ambient and fill light are baked into "
-                               "OoT's colours and are never bounced.");
+                               "the title's native colours and are never bounced.");
             ImGui::TextWrapped("Intensity, the strongest source and switching a source off apply at once; other "
                                "changes of the source mix settle over a few seconds.");
             changed |= ImGui::Checkbox("GI specular reflections", &globalIllumination.Specular);
@@ -76,7 +76,7 @@ bool GraphicsSettingsPanel::DrawLightingSettings(GraphicsSettings& settings, con
             auto& screen = globalIllumination.ScreenSpace;
             ImGui::TextWrapped("Screen-space GI bounces the direct light of the native scene directionals, the "
                                "added key light and dynamic lights between surfaces visible on screen. Ambient and "
-                               "fill light are baked into OoT's colours and are never bounced.");
+                               "fill light are baked into the title's native colours and are never bounced.");
             int sections = screen.Sections;
             if (ImGui::SliderInt("SSGI sections", &sections, 1, 4)) {
                 screen.Sections = static_cast<uint8_t>(sections);
@@ -113,7 +113,7 @@ bool GraphicsSettingsPanel::DrawLightingSettings(GraphicsSettings& settings, con
             changed |= ImGui::SliderFloat("SSGI highlight clamp", &screen.HighlightClamp, 0.0F, 16.0F,
                                           screen.HighlightClamp > 0.0F ? "%.2f" : "Off");
             changed |= ImGui::Checkbox("SSGI validation", &screen.Validation);
-            ImGui::TextWrapped("Radius and thickness are in OoT scene units (child Link is about 45-50 units tall). "
+            ImGui::TextWrapped("Radius and thickness are in native scene units (a player character is about 45-50 units tall). "
                                "Fewer radial candidates darken the bounce. Validation composes the bounce without "
                                "the intensity gain and the highlight clamp.");
         }

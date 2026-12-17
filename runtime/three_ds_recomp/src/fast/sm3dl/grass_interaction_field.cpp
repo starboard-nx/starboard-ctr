@@ -139,10 +139,10 @@ void GrassInteractionField::ShiftTo(const std::array<float, 2>& center) {
 
 void GrassInteractionField::Update(
     float deltaSeconds, const InteractiveGrassSettings& settings,
-    const std::optional<GrassInteractor>& link) {
-    if (link && link->Teleported) Reset();
+    const std::optional<GrassInteractor>& player) {
+    if (player && player->Teleported) Reset();
     UpdateActors(deltaSeconds, settings,
-                 link ? std::span<const GrassInteractor>(&*link, 1) : std::span<const GrassInteractor>{});
+                 player ? std::span<const GrassInteractor>(&*player, 1) : std::span<const GrassInteractor>{});
 }
 
 void GrassInteractionField::UpdateActors(
@@ -162,13 +162,13 @@ void GrassInteractionField::UpdateActors(
         const auto snap = [cell](float value) {
             return std::round(value / cell) * cell;
         };
-        // Keep finite trail storage around Link, whose trail the camera follows;
-        // without him, around the fastest actor rather than the first (often
+        // Keep finite trail storage around the player, whose trail the camera follows;
+        // without them, around the fastest actor rather than the first (often
         // static) scene object. Following whichever actor moved fastest moved
-        // the field away from a stopped Link and wiped his trail at once.
+        // the field away from a stopped player and wiped their trail at once.
         // Direct colliders remain active outside the trail field.
         const auto rank = [](const GrassInteractor& actor) {
-            return std::pair(actor.Type == GrassInteractor::Kind::PlayerLink,
+            return std::pair(actor.Type == GrassInteractor::Kind::Player,
                              std::hypot(actor.Velocity[0], actor.Velocity[2]));
         };
         const auto focus = std::max_element(actors.begin(), actors.end(), [&](const auto& a, const auto& b) {
@@ -232,18 +232,18 @@ void GrassInteractionField::UpdateActors(
 }
 
 void GrassInteractionField::Stamp(const InteractiveGrassSettings& settings, const GrassInteractor& actor) {
-    const auto* link = &actor;
+    const auto* interactor = &actor;
     const float cell = (mWorldExtent * 2.0F) / static_cast<float>(mResolution);
     const float recovery = std::max(0.05F, settings.RecoverySeconds);
 
     const float radius = std::max(
-        0.01F, link->Radius * settings.ColliderRadiusMultiplier);
-    const float segmentX = link->Position[0] - link->PreviousPosition[0];
-    const float segmentY = link->Position[1] - link->PreviousPosition[1];
-    const float segmentZ = link->Position[2] - link->PreviousPosition[2];
+        0.01F, interactor->Radius * settings.ColliderRadiusMultiplier);
+    const float segmentX = interactor->Position[0] - interactor->PreviousPosition[0];
+    const float segmentY = interactor->Position[1] - interactor->PreviousPosition[1];
+    const float segmentZ = interactor->Position[2] - interactor->PreviousPosition[2];
     const float segmentLengthSquared = segmentX * segmentX + segmentZ * segmentZ;
     const float segmentLength = std::sqrt(segmentLengthSquared);
-    const float speed = PlanarLength(link->Velocity[0], link->Velocity[2]);
+    const float speed = PlanarLength(interactor->Velocity[0], interactor->Velocity[2]);
     const float motion = std::clamp(
         std::max(segmentLength / radius, speed / 600.0F), 0.0F, 1.0F);
     if (motion <= 1.0e-4F) return;
@@ -254,18 +254,18 @@ void GrassInteractionField::Stamp(const InteractiveGrassSettings& settings, cons
         return (world - origin) / cell - 0.5F;
     };
     const int minX = std::max(0, static_cast<int>(std::floor(gridCoordinate(
-        std::min(link->PreviousPosition[0], link->Position[0]) - radius,
+        std::min(interactor->PreviousPosition[0], interactor->Position[0]) - radius,
         originX))));
     const int maxX = std::min(static_cast<int>(mResolution) - 1,
         static_cast<int>(std::ceil(gridCoordinate(
-            std::max(link->PreviousPosition[0], link->Position[0]) + radius,
+            std::max(interactor->PreviousPosition[0], interactor->Position[0]) + radius,
             originX))));
     const int minY = std::max(0, static_cast<int>(std::floor(gridCoordinate(
-        std::min(link->PreviousPosition[2], link->Position[2]) - radius,
+        std::min(interactor->PreviousPosition[2], interactor->Position[2]) - radius,
         originZ))));
     const int maxY = std::min(static_cast<int>(mResolution) - 1,
         static_cast<int>(std::ceil(gridCoordinate(
-            std::max(link->PreviousPosition[2], link->Position[2]) + radius,
+            std::max(interactor->PreviousPosition[2], interactor->Position[2]) + radius,
             originZ))));
     const float velocityGain = 1.0F +
         std::clamp(speed / 300.0F, 0.0F, 2.0F) *
@@ -285,13 +285,13 @@ void GrassInteractionField::Stamp(const InteractiveGrassSettings& settings, cons
             float t = 1.0F;
             if (segmentLengthSquared > 1.0e-6F) {
                 t = std::clamp(
-                    ((worldX - link->PreviousPosition[0]) * segmentX +
-                     (worldZ - link->PreviousPosition[2]) * segmentZ) /
+                    ((worldX - interactor->PreviousPosition[0]) * segmentX +
+                     (worldZ - interactor->PreviousPosition[2]) * segmentZ) /
                         segmentLengthSquared,
                     0.0F, 1.0F);
             }
-            const float closestX = link->PreviousPosition[0] + segmentX * t;
-            const float closestZ = link->PreviousPosition[2] + segmentZ * t;
+            const float closestX = interactor->PreviousPosition[0] + segmentX * t;
+            const float closestZ = interactor->PreviousPosition[2] + segmentZ * t;
             float dx = worldX - closestX;
             float dz = worldZ - closestZ;
             const float distance = PlanarLength(dx, dz);
@@ -316,7 +316,7 @@ void GrassInteractionField::Stamp(const InteractiveGrassSettings& settings, cons
             mVelocity[index][0] += dx * impulse * (2.0F / recovery);
             mVelocity[index][1] += dz * impulse * (2.0F / recovery);
             mInteractionHeight[index] =
-                link->PreviousPosition[1] + segmentY * t;
+                interactor->PreviousPosition[1] + segmentY * t;
             ClampBend(mDisplacement[index], mVelocity[index], settings.MaximumBend);
         }
     }

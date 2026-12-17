@@ -853,7 +853,7 @@ int main() {
         // frame: its dependency flush executed both frames' work up to the
         // copy before the host closed the selected frame. Closing it splits the
         // next frame off together with the copy, and neither part may execute
-        // the flushed prefix again (the Sheik revelation under Original30).
+        // the flushed prefix again (mid-frame copy split under Original30).
         Sm3dlNativeGame::Sm3dlPicaPresentationScheduler aheadScheduler;
         RecordingBackend aheadBackend;
         aheadScheduler.BeginPresentation(300U);

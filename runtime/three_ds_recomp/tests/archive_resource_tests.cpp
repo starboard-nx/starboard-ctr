@@ -155,11 +155,11 @@ TEST(ArchiveManager, AddTwoArchivesCountsCorrectly) {
 // ============================================================
 
 TEST(ArchiveManager, HasFileReturnsTrueForIndexedFile) {
-    auto archive = LoadedArchive("ram://test", { { "textures/link.bin", "data" } });
+    auto archive = LoadedArchive("ram://test", { { "textures/hero.bin", "data" } });
     Ship::ArchiveManager am;
     am.AddArchive(archive);
 
-    EXPECT_TRUE(am.HasFile("textures/link.bin"));
+    EXPECT_TRUE(am.HasFile("textures/hero.bin"));
 }
 
 TEST(ArchiveManager, HasFileReturnsFalseForAbsentFile) {
@@ -226,8 +226,8 @@ TEST(ArchiveManager, LoadFileEmptyPathReturnsNull) {
 TEST(ArchiveManager, ListFilesAllReturnsAll) {
     auto archive = LoadedArchive("ram://test", {
                                                    { "audio/sfx.bin", "a" },
-                                                   { "textures/link.bin", "b" },
-                                                   { "textures/ganon.bin", "c" },
+                                                   { "textures/hero.bin", "b" },
+                                                   { "textures/villain.bin", "c" },
                                                });
     Ship::ArchiveManager am;
     am.AddArchive(archive);
@@ -285,7 +285,7 @@ TEST(ArchiveManager, ListDirectoriesFindsDirectories) {
 // ============================================================
 
 TEST(ArchiveManager, HashToStringReturnsCorrectPath) {
-    std::string path = "models/link.bin";
+    std::string path = "models/hero.bin";
     auto archive = LoadedArchive("ram://test", { { path, "data" } });
     Ship::ArchiveManager am;
     am.AddArchive(archive);
@@ -321,11 +321,11 @@ TEST(ArchiveManager, HashToCStringReturnsNullForUnknownHash) {
 // ============================================================
 
 TEST(ArchiveManager, GetArchiveFromFileReturnsCorrectArchive) {
-    auto archive = LoadedArchive("ram://test", { { "heroes/link.bin", "data" } });
+    auto archive = LoadedArchive("ram://test", { { "heroes/hero.bin", "data" } });
     Ship::ArchiveManager am;
     am.AddArchive(archive);
 
-    auto result = am.GetArchiveFromFile("heroes/link.bin");
+    auto result = am.GetArchiveFromFile("heroes/hero.bin");
     ASSERT_NE(result, nullptr);
     EXPECT_EQ(result->GetPath(), "ram://test");
 }
@@ -538,10 +538,10 @@ TEST(ResourceManager, LoadFileProcessViaIdentifier) {
     Ship::ResourceManager rm;
     rm.Init({}, {});
 
-    auto archive = LoadedArchive("ram://test", { { "sprites/link.bin", "spritedata" } });
+    auto archive = LoadedArchive("ram://test", { { "sprites/hero.bin", "spritedata" } });
     rm.GetArchiveManager()->AddArchive(archive);
 
-    Ship::ResourceIdentifier id("sprites/link.bin", 0, nullptr);
+    Ship::ResourceIdentifier id("sprites/hero.bin", 0, nullptr);
     auto file = rm.LoadFileProcess(id);
     ASSERT_NE(file, nullptr);
     std::string content(file->Buffer->begin(), file->Buffer->end());

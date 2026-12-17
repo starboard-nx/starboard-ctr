@@ -45,7 +45,7 @@ struct NativeStaticEmitter {
 
 // A room file's identity: FNV-1a 64 of the first bytes of its command list
 // (the file from offset 0x10, loaded verbatim), which tells a scene's
-// standard and Master Quest rooms apart.
+// alternate room variants apart.
 inline constexpr uint32_t kNativeRoomFingerprintBytes = 128U;
 [[nodiscard]] uint64_t NativeRoomFingerprint(std::span<const uint8_t> commands) noexcept;
 

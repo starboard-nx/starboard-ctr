@@ -159,7 +159,7 @@ bool DrawPointShadows(GraphicsSettings& settings, const GraphicsCapabilities& ca
         }
         changed |= ImGui::SliderFloat("Point shadow strength", &pointShadows.Strength, 0.0F, 1.0F, "%.2f",
                                       ImGuiSliderFlags_AlwaysClamp);
-        ImGui::TextWrapped("Navi, fairies and native local lights shadow only within their own radius. Rows of unchanged static lights are reused.");
+        ImGui::TextWrapped("Primary companion, secondary emitters and native local lights shadow only within their own radius. Rows of unchanged static lights are reused.");
         if (!capability.Available) ImGui::EndDisabled();
     }
     if (!capability.Available)

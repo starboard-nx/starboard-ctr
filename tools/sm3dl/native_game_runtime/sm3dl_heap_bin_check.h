@@ -9,7 +9,7 @@
 // checks: with a corrupted list (a double free leaves p->bk == p, a
 // use-after-free writes into fd/bk) the loop does not end, the malloc lock
 // stays held and the whole process freezes without a crash report: this was the
-// freeze of 2026-10-17 at the Normal/Master Quest choice (switch-logs/
+// freeze of 2026-10-17 on the mode selection screen (switch-logs/
 // crash1: the perf.txt line stopped between "hold_" and the end, in the window that
 // would call mallinfo). This scan does the same sum, but checks each
 // link (pointer inside the heap and aligned, plausible size, p->bk->fd == p

@@ -755,8 +755,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
         }
     }
     // ReadHWRegs, as Azahar: at most 0x80 bytes of the registers the game
-    // wrote (0 for the others) into the thread's static buffer 0. Tomodachi
-    // Life polls 0x400058 at boot. The host does not change register values
+    // wrote (0 for the others) into the thread's static buffer 0. Some titles
+    // poll 0x400058 at boot. The host does not change register values
     // itself (Azahar clears the memory fill and display transfer trigger bits
     // when they finish); games start those with GX commands.
     if (event.Detail == kGspReadHwRegsRequest) {

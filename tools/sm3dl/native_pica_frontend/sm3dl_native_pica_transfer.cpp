@@ -394,8 +394,8 @@ bool ExecuteSm3dlPicaDisplayTransfer(
     const uint32_t inputFormat = (transfer.Flags >> 8U) & 7U;
     const uint32_t outputFormat = (transfer.Flags >> 12U) & 7U;
     // Bit 16 (block_32) is ignored, as Azahar's software blitter (8x8 tiles;
-    // regs_external.h: unimplemented). Mario Kart 7 sets it on a lower-screen
-    // transfer during a race.
+    // regs_external.h: unimplemented). Some titles set it on a lower-screen
+    // transfer during gameplay.
     const uint32_t scaling = (transfer.Flags >> 24U) & 3U;
     const uint32_t inputBpp = BytesPerPixel(inputFormat);
     const uint32_t outputBpp = BytesPerPixel(outputFormat);

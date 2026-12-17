@@ -90,8 +90,8 @@ struct GrassGenerationSettings {
 };
 
 struct GrassInteractor {
-    enum class Kind : uint8_t { PlayerLink, SceneActor, Epona };
-    Kind Type = Kind::PlayerLink;
+    enum class Kind : uint8_t { Player, SceneActor, Mount };
+    Kind Type = Kind::Player;
     uint64_t StableId = 1;
     uint64_t ContextId = 0;
     std::array<float, 3> PreviousPosition{};

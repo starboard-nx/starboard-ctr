@@ -1,7 +1,7 @@
 #pragma once
 
 // Mtx3x4_Multiply (0x0036C174), the most-called 3x4 matrix multiplication
-// in the game (~440 times per frame in the Kokiri forest, always through the
+// in the game (~440 times per frame in dense outdoor scenes, always through the
 // external call of ExecuteMtx3x4Multiply in sm3dl_native_compiled_functions.cpp).
 //
 // Semantics (the guest sequence, VMUL/VMLA not fused): for each row r

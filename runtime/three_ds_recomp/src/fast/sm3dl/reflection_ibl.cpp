@@ -123,7 +123,7 @@ void PicaReflectionEnvironmentAccumulator::Observe(
             kPicaPackedFragmentLightingGlobalAmbientOffset, valid);
         if (valid) {
             std::array<float, 3> total = ambient;
-            // Directional OoT lights: their ambient reaches every surface.
+            // Directional scene lights: their ambient reaches every surface.
             for (size_t light = 0; light < 8U; ++light) {
                 if ((terms.LightAmbientMask & (1U << light)) == 0U) continue;
                 bool lightValid = false;

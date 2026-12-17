@@ -21,9 +21,9 @@ def exheader_with_modes(flag2: int, flag0: int) -> bytes:
 
 class MemoryLayoutTests(unittest.TestCase):
     def test_old_3ds_mode_is_used(self):
-        # SM3DL and A Link Between Worlds: both modes 0, affinity mask 1.
+        # Standard Old 3DS mode 0 with affinity mask 1.
         self.assertEqual(ctr_memory_layout(exheader_with_modes(0, 0x04)), PROD)
-        # Luigi's Mansion: New 3DS mode 1 (124 MB) next to Old 3DS mode 0.
+        # Dual-mode header: New 3DS mode 1 (124 MB) next to Old 3DS mode 0.
         self.assertEqual(ctr_memory_layout(exheader_with_modes(1, 0x04)), PROD)
         # The low bits of flag0 (ideal processor, affinity mask) are not part of the mode.
         self.assertEqual(ctr_memory_layout(exheader_with_modes(0, 0x2F)),

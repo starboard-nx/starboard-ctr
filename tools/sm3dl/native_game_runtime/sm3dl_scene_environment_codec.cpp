@@ -16,7 +16,7 @@ constexpr size_t kPlacedLightNameLength = 64U;
 constexpr float kPlacedLightMaximumIntensity = 16.0F;
 constexpr float kPlacedLightMaximumCoordinate = 100000.0F;
 constexpr float kPlacedLightMaximumSize = 20000.0F;
-// Point-shadow cube maps, shared with Navi and the fairies.
+// Point-shadow cube maps, shared with the primary companion and secondary emitters.
 constexpr size_t kPointShadowRows = Fast::Renderer3ds::kMaximumPointShadowLights;
 constexpr const char *kPlacedLightTypeNames[] = {"sun", "spot", "point", "surface", "omni"};
 constexpr const char *kPlacedLightShapeNames[] = {"rectangle", "disc"};
@@ -392,7 +392,7 @@ SceneEnvironmentDocument DecodeSceneEnvironment(const Json &doc, std::optional<u
       // Profiles from before the flames group list two; it keeps its defaults.
       if (!points->is_array() || points->size() < 2U || points->size() > result.PointLights.size()) {
         read.Error("/pointLights", "must be an array of 2 or " + std::to_string(result.PointLights.size()) +
-                                       " point-light groups (Navi, fairies, flames, architecture)");
+                                       " point-light groups (primary, secondary, flames, architecture)");
       } else {
         for (size_t i = 0; i < points->size(); ++i) {
           auto &light = result.PointLights[i];
@@ -649,7 +649,7 @@ Fast::Renderer3ds::PicaEnvironmentLighting ResolveSceneEnvironment(const SceneEn
 Json ExplainSceneEnvironment(const SceneEnvironmentProfile &profile, uint16_t scene, bool night) {
   const auto resolved = ResolveSceneEnvironment(profile, scene, night);
   Json groups = Json::array();
-  static constexpr const char *kGroups[] = {"navi", "fairies", "flames"};
+  static constexpr const char *kGroups[] = {"primary", "secondary", "flames"};
   for (size_t i = 0; i < resolved.PointLights.size(); ++i)
     groups.push_back({{"group", i < std::size(kGroups) ? kGroups[i] : "group"},
                       {"enabled", resolved.PointLights[i].Enabled},
@@ -743,13 +743,13 @@ Json ExplainSceneEnvironment(const SceneEnvironmentProfile &profile, uint16_t sc
   if (hidden != 0U) notes.push_back(std::to_string(hidden) + " placed light(s) hidden: not sent to the renderer");
   if (shadowing != 0U)
     notes.push_back(std::to_string(shadowing) + " placed light(s) compete for " + std::to_string(kPointShadowRows) +
-                    " point-shadow cube maps shared with Navi and the fairies; a large surface's shadow is "
+                    " point-shadow cube maps shared with the primary companion and secondary emitters; a large surface's shadow is "
                     "approximated from its centre");
   notes.push_back("not resolved offline: the graphics mode and the device's capabilities decide which of these "
                   "apply (the Native surface lighting mode uses none of them)");
   notes.push_back("placed lights apply to the whole scene (all rooms), " + std::to_string(kMaximumPlacedLights) +
                   " at most");
-  notes.push_back("units: world units (Link is about 50 tall), linear RGB 0..1, angles in degrees; yaw 0 faces +Z, "
+  notes.push_back("units: world units (player height is about 50), linear RGB 0..1, angles in degrees; yaw 0 faces +Z, "
                   "90 faces +X; pitch positive up; directional lights give the direction toward their source");
 
   return {{"schema", "sm3dl.scene-environment-explain"},

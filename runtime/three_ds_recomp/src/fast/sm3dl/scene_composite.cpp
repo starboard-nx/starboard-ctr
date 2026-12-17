@@ -75,7 +75,7 @@ void main(){
     }
     // Diffuse GI: the direct light of the native scene directionals, the
     // added key and the dynamic lights, bounced through the scene distance
-    // field. Ambient and fill are excluded at the source (OoT bakes them into
+    // field. Ambient and fill are excluded at the source (the title bakes them into
     // the native colour), so the received irradiance is added:
     // albedo x irradiance in linear light where the guide is valid
     // (coverage: zero on clear, HUD and replacing surfaces, the transmission

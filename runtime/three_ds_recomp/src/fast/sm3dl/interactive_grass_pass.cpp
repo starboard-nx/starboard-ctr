@@ -389,12 +389,12 @@ std::array<Renderer3ds::ShadowBounds, 2> ResolveShadowFocus(
     uint64_t renderTargetNamespace, uint32_t colorPhysicalAddress) {
     std::array<const GrassInteractor*, 2> selected{};
     for (const auto& actor : actors)
-        if (actor.Type == GrassInteractor::Kind::PlayerLink &&
+        if (actor.Type == GrassInteractor::Kind::Player &&
             (!selected[0] || actor.StableId < selected[0]->StableId))
             selected[0] = &actor;
     float nearest = std::numeric_limits<float>::infinity();
     for (const auto& actor : actors) {
-        if (actor.Type != GrassInteractor::Kind::Epona) continue;
+        if (actor.Type != GrassInteractor::Kind::Mount) continue;
         float distance = 0;
         if (selected[0])
             for (size_t axis = 0; axis < 3; ++axis) {
@@ -1725,7 +1725,7 @@ bool InteractiveGrassPass::Prepare(VkCommandBuffer commandBuffer, uint32_t width
             }
             if (GrassDiagnosticsEnabled() && frameId % 30 == 0)
                 std::fprintf(stderr, "[grass-shadow-grid] frame=%llu history=%llu points=%u roots=%u placements=%zu "
-                    "refined=%u patches=%u cell=%.1f link=%d epona=%d\n",
+                    "refined=%u patches=%u cell=%.1f player=%d mount=%d\n",
                     static_cast<unsigned long long>(frameId),
                     static_cast<unsigned long long>(shadowHistory.State.ProducedFrameId),
                     grid.PointCount, instanceCount, preparedPlacements.size(),

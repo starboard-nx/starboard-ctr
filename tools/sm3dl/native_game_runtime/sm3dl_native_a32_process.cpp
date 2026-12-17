@@ -475,8 +475,8 @@ std::optional<uint32_t> NativeA32Process::NextReadyThreadId() const {
         // svcSleepThread(0) of the selected thread: the next ready thread of
         // the same priority after it (by id, wrapping) runs instead. Without
         // this a thread that polls with SleepThread(0) kept a woken thread of
-        // its own priority from ever running (Majora's Mask 3D's main thread
-        // waited on a loader thread of priority 0x30 forever).
+        // its own priority from ever running (for example, a main thread
+        // polling on a loader thread of the same priority).
         const auto after = [&](uint32_t id) {
             return id - selectedId - 1U;  // 0 for the id right after selectedId
         };

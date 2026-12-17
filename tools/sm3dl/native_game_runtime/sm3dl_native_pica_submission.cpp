@@ -199,8 +199,8 @@ Sm3dlPicaPhysicalMemoryView::Sm3dlPicaPhysicalMemoryView(
     }
     // FCRAM's linear window covers all 128 MiB: physical 0x20000000 + n is
     // guest 0x14000000 + n past the application's heap too. The shared font is
-    // there (APT:GetSharedFont maps it at 0x18000000), and a title converts its
-    // glyph sheets with that rule (Tomodachi Life samples physical 0x24005880).
+    // there (APT:GetSharedFont maps it at 0x18000000), and some titles convert
+    // glyph sheets with that rule (for example, sampling physical 0x24005880).
     // Translate and the reads still need the guest bytes mapped.
     for (auto& region : mRegions) {
         if (region.PhysicalBaseAddress == kPicaFcramPhysicalAddress &&
@@ -1290,8 +1290,8 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
             // An enabled unit without texels (zero width or height, format 14
             // or 15, more mip levels than a texture has) reads as Azahar's null
             // surface: the draw goes on with the unit disabled instead of
-            // failing the command list and the GX queue behind it (Tomodachi
-            // Life enables one at boot).
+            // failing the command list and the GX queue behind it (some titles
+            // enable one at boot).
             if (!mInvalidTextureLogged) {
                 mInvalidTextureLogged = true;
                 std::fprintf(stderr,
@@ -1394,8 +1394,8 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
         if (!source.has_value()) {
             // Texels outside mapped guest memory read as Azahar's null
             // surface too: the unit is drawn as disabled instead of failing
-            // the command list, which left the GX queue stopped (Tomodachi
-            // Life drew nothing after its boot screen).
+            // the command list, which left the GX queue stopped (some titles
+            // otherwise render nothing after boot).
             if (!mUnmappedTextureLogged) {
                 mUnmappedTextureLogged = true;
                 std::fprintf(stderr,

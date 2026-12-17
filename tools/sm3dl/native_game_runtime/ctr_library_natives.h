@@ -32,8 +32,8 @@ enum class CtrLibraryNative : uint8_t {
     // r0:r1 (low:high). NaN and negatives -> 0; above 2^64 and +inf ->
     // 0xFFFFFFFFFFFFFFFF (slots 0 and 3 of the __fpl helper table).
     AeabiF2ulz,
-    // long long __aeabi_f2lz(float): same helper and same word 0x806DB6DB
-    // (MK7 0x5E9F38). NaN -> 0 (slot 0); |x| >= 2^63 and +-inf saturate to
+    // long long __aeabi_f2lz(float): same helper and same word 0x806DB6DB.
+    // NaN -> 0 (slot 0); |x| >= 2^63 and +-inf saturate to
     // INT64_MAX/INT64_MIN (slot 3: ~(r0 asr 31), high ^ 0x80000000).
     AeabiF2lz,
 };

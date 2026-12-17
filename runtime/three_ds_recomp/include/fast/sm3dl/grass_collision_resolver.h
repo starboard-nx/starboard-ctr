@@ -14,7 +14,7 @@ struct GrassCollisionResult {
 };
 
 // Resolves a blade against the capsule swept between the previous and current
-// Link samples. Bend is expressed as a blade-height fraction.
+// player samples. Bend is expressed as a blade-height fraction.
 [[nodiscard]] GrassCollisionResult ResolveGrassCollision(
     const std::array<float, 3>& bladeBase, float bladeHeight,
     const GrassInteractor& interactor,

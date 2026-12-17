@@ -103,7 +103,7 @@ private:
                                   "%.2fx", ImGuiSliderFlags_AlwaysClamp);
     ImGui::TextWrapped(
         "Scene direct uses the game's two environment directions on world and actors. "
-        "Local keeps other native per-draw lights separate. Neither controls the added key/fill or fairy lights.");
+        "Local keeps other native per-draw lights separate. Neither controls the added key/fill or secondary lights.");
     ImGui::BeginDisabled(value.PreserveSceneBrightness);
     changed |= ImGui::SliderFloat("Native ambient contribution",
                                   &value.NativeAmbientStrength, 0.0F, 2.0F,
@@ -212,14 +212,14 @@ private:
                        "lighting remains in the albedo.");
     ImGui::EndDisabled();
     ImGui::SeparatorText("Dynamic scene point lights");
-    ImGui::TextWrapped("Replace Navi and fairy vertex-light contributions with spatial scene lights, and light "
+    ImGui::TextWrapped("Replace companion and secondary vertex-light contributions with spatial scene lights, and light "
                        "the flames the game only draws (torches, fire objects). Architecture lights the room "
                        "torches, lava, windows, light shafts and glows of the room geometry, in the rooms the "
                        "game has loaded. Native positions, colors and ranges are retained. These controls are independent of Use scene environment and affect "
                        "only the Modern lighting model.");
-    const char *pointLabels[] = {"Navi point lights", "Fairy point lights", "Flame point lights",
+    const char *pointLabels[] = {"Primary companion lights", "Secondary emitter lights", "Flame point lights",
                                  "Architecture point lights"};
-    const char *pointNames[] = {"Navi", "Fairy", "Flame", "Architecture"};
+    const char *pointNames[] = {"Primary", "Secondary", "Flame", "Architecture"};
     static_assert(std::size(pointLabels) == Fast::Renderer3ds::kPicaScenePointLightGroups);
     for (size_t i = 0; i < value.PointLights.size(); ++i) {
       auto &light = value.PointLights[i];
@@ -313,11 +313,11 @@ private:
       ImGui::EndPopup();
     }
   }
-  // Lights placed in the scene: added where Link is, then moved, turned and
+  // Lights placed in the scene: added where the player is, then moved, turned and
   // shaped with the controls of their type.
   bool DrawPlacedLights(SceneEnvironmentProfile &value, const SceneEnvironmentSnapshot &state) {
     ImGui::SeparatorText("Placed lights");
-    ImGui::TextWrapped("Lights of this scene's profile (day or night). New lights start where Link "
+    ImGui::TextWrapped("Lights of this scene's profile (day or night). New lights start where the player "
                        "is; save the scene environment to keep them.");
     ImGui::Checkbox("Show light gizmos", &mShowGizmos);
     if (ImGui::IsItemHovered())
@@ -328,14 +328,14 @@ private:
     bool changed = false;
     auto &lights = value.PlacedLights;
     ImGui::BeginDisabled(lights.size() >= kMaximumPlacedLights);
-    if (ImGui::Button("Add light at Link")) {
+    if (ImGui::Button("Add light at player")) {
       PlacedLight light;
       for (const auto &existing : lights)
         light.Id = std::max(light.Id, existing.Id);
       ++light.Id;
       light.Name = "Light " + std::to_string(light.Id);
       if (state.Player) {
-        // At head height, facing where Link faces, tilted down.
+        // At head height, facing where the player faces, tilted down.
         light.Position = state.Player->Position;
         light.Position[1] += kPlacedLightHeadHeight;
         light.Rotation = {state.Player->Yaw, -30.0F, 0.0F};
@@ -348,7 +348,7 @@ private:
     ImGui::SameLine();
     ImGui::TextDisabled("%zu / %zu", lights.size(), kMaximumPlacedLights);
     if (!state.Player)
-      ImGui::TextWrapped("Link's position is not available: new lights start at the scene origin.");
+      ImGui::TextWrapped("Player position is not available: new lights start at the scene origin.");
     if (lights.empty())
       return changed;
     if (std::none_of(lights.begin(), lights.end(), [&](const auto &light) { return light.Id == mSelectedLight; }))
@@ -393,7 +393,7 @@ private:
       changed |= ImGui::DragFloat3("Position", light.Position.data(), 1.0F, -100000.0F, 100000.0F, "%.1f",
                                    ImGuiSliderFlags_AlwaysClamp);
       ImGui::BeginDisabled(!state.Player);
-      if (ImGui::Button("Move to Link") && state.Player) {
+      if (ImGui::Button("Move to player") && state.Player) {
         light.Position = state.Player->Position;
         light.Position[1] += kPlacedLightHeadHeight;
         changed = true;
@@ -411,7 +411,7 @@ private:
         changed |= ImGui::SliderFloat("Roll", &light.Rotation[2], -180.0F, 180.0F, "%.1f deg",
                                       ImGuiSliderFlags_AlwaysClamp);
       ImGui::BeginDisabled(!state.Player);
-      if (ImGui::Button("Face Link's direction") && state.Player) {
+      if (ImGui::Button("Face player direction") && state.Player) {
         light.Rotation[0] = state.Player->Yaw;
         changed = true;
       }
@@ -430,10 +430,10 @@ private:
     else
       ImGui::TextWrapped(light.Type == PlacedLightType::Surface
                              ? "Uses a point-shadow cube map at the surface's centre (Point shadows: Cube "
-                               "maps), shared with Navi and the fairies; a large surface's shadows are "
+                               "maps), shared with primary/secondary point lights; a large surface's shadows are "
                                "approximate."
                              : "Uses a point-shadow cube map at the light (Point shadows: Cube maps), "
-                               "shared with Navi and the fairies.");
+                               "shared with primary/secondary point lights.");
     switch (light.Type) {
     case PlacedLightType::Point:
     case PlacedLightType::Omni:
@@ -510,8 +510,8 @@ private:
       "smoothly at the reach.",
       "An emitting rectangle or disc facing its direction (both faces when two-sided): bright "
       "close to it, fading with distance, cut at the reach.",
-      "Soft falloff to zero at the reach, like Navi and the fairies: easy to dose."};
-  // World units above Link's feet where a new light starts.
+      "Soft falloff to zero at the reach, like companion and secondary point lights: easy to dose."};
+  // World units above the player's feet where a new light starts.
   static constexpr float kPlacedLightHeadHeight = 50.0F;
   uint32_t mSelectedLight = 0;
   bool mShowGizmos = true;

@@ -173,7 +173,7 @@ bool ResolveNativeA32TouchInputEnabled(
     bool nativePausePageActive) noexcept;
 
 // On one screen the title keeps its "PRESS START" until the player acts: the
-// game slides the normal / Master Quest cards onto the lower screen by itself,
+// game slides the mode-selection cards onto the lower screen by itself,
 // so TopScreen withholds them and every guest input until a START, A or touch
 // press reveals them. That press only reveals (it is swallowed until released,
 // so it cannot also confirm a card). A press during the title prompt, before

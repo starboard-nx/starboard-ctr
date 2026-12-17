@@ -5076,7 +5076,7 @@ TEST(Sm3dlSampleView, UsesTheRenderedCameraAndTheMajorityView) {
 
 TEST(Sm3dlSampleView, NativeDrawsSetTheProjectionScale) {
     using namespace Fast::Sm3dl;
-    // SM3DL's projection rows c0-c3, rotated with the framebuffer: the Kokiri
+    // SM3DL's projection rows c0-c3, rotated with the framebuffer: the scene
     // walk's draws (clip x from view y, clip y from view x).
     std::vector<uint8_t> uniforms(kPicaPackedVertexUniformSize);
     const std::array<float, 16> rotated{ 0, 2.0503F, 0, 0, -1.1533F, 0, 0, 0, 0, 0, 1.0001F, 7.0009F, 0, 0, -1, 0 };
@@ -6261,23 +6261,23 @@ TEST(Sm3dlVisualClock, AdvancesOncePerPresentationAndFreezesOnPause) {
 TEST(Sm3dlGrassInteractionBridge, PreservesSweepAndDetectsTeleport) {
     auto& bridge = Fast::Sm3dl::GrassInteractionBridge::Instance();
     bridge.Reset();
-    bridge.PublishLink({0.0F, 0.0F, 0.0F}, {10.0F, 0.0F, 0.0F},
-                       35.0F, 85.0F, 100U, 7U, 9U);
-    ASSERT_TRUE(bridge.LatestLink().has_value());
-    EXPECT_TRUE(bridge.LatestLink()->Teleported);
-    bridge.PublishLink({40.0F, 0.0F, 0.0F}, {10.0F, 0.0F, 0.0F},
-                       35.0F, 85.0F, 101U, 7U, 9U);
-    const auto moved = bridge.LatestLink();
+    bridge.PublishPlayer({0.0F, 0.0F, 0.0F}, {10.0F, 0.0F, 0.0F},
+                         35.0F, 85.0F, 100U, 7U, 9U);
+    ASSERT_TRUE(bridge.LatestPlayer().has_value());
+    EXPECT_TRUE(bridge.LatestPlayer()->Teleported);
+    bridge.PublishPlayer({40.0F, 0.0F, 0.0F}, {10.0F, 0.0F, 0.0F},
+                         35.0F, 85.0F, 101U, 7U, 9U);
+    const auto moved = bridge.LatestPlayer();
     ASSERT_TRUE(moved.has_value());
     EXPECT_FALSE(moved->Teleported);
     EXPECT_FLOAT_EQ(moved->PreviousPosition[0], 0.0F);
 
-    bridge.PublishLink({40.0F, 0.0F, 0.0F}, {10.0F, 0.0F, 0.0F},
-                       35.0F, 85.0F, 101U, 7U, 9U);
-    EXPECT_FLOAT_EQ(bridge.LatestLink()->PreviousPosition[0], 0.0F);
-    bridge.PublishLink({1000.0F, 0.0F, 0.0F}, {},
-                       35.0F, 85.0F, 102U, 7U, 9U);
-    EXPECT_TRUE(bridge.LatestLink()->Teleported);
+    bridge.PublishPlayer({40.0F, 0.0F, 0.0F}, {10.0F, 0.0F, 0.0F},
+                         35.0F, 85.0F, 101U, 7U, 9U);
+    EXPECT_FLOAT_EQ(bridge.LatestPlayer()->PreviousPosition[0], 0.0F);
+    bridge.PublishPlayer({1000.0F, 0.0F, 0.0F}, {},
+                         35.0F, 85.0F, 102U, 7U, 9U);
+    EXPECT_TRUE(bridge.LatestPlayer()->Teleported);
     bridge.Reset();
 }
 
@@ -6387,20 +6387,20 @@ TEST(Sm3dlGrassCollision, SweptCapsuleCatchesMotionAndRejectsOtherFloors) {
     settings.CollisionPush = 1.0F;
     settings.MaximumBend = 1.0F;
     settings.InteractionVerticalMargin = 5.0F;
-    Fast::Sm3dl::GrassInteractor link;
-    link.PreviousPosition = {0.0F, 0.0F, 0.0F};
-    link.Position = {100.0F, 0.0F, 0.0F};
-    link.Velocity = {100.0F, 0.0F, 0.0F};
-    link.Radius = 10.0F;
-    link.HalfHeight = 40.0F;
+    Fast::Sm3dl::GrassInteractor player;
+    player.PreviousPosition = {0.0F, 0.0F, 0.0F};
+    player.Position = {100.0F, 0.0F, 0.0F};
+    player.Velocity = {100.0F, 0.0F, 0.0F};
+    player.Radius = 10.0F;
+    player.HalfHeight = 40.0F;
     const auto swept = Fast::Sm3dl::ResolveGrassCollision(
-        {50.0F, 0.0F, 5.0F}, 20.0F, link, settings);
+        {50.0F, 0.0F, 5.0F}, 20.0F, player, settings);
     EXPECT_TRUE(swept.VerticalOverlap);
     EXPECT_GT(swept.Weight, 0.0F);
     EXPECT_GT(swept.Bend[1], 0.0F);
 
     const auto otherFloor = Fast::Sm3dl::ResolveGrassCollision(
-        {50.0F, 250.0F, 5.0F}, 20.0F, link, settings);
+        {50.0F, 250.0F, 5.0F}, 20.0F, player, settings);
     EXPECT_FALSE(otherFloor.VerticalOverlap);
     EXPECT_FLOAT_EQ(otherFloor.Weight, 0.0F);
 }
@@ -6410,15 +6410,15 @@ TEST(Sm3dlGrassCollision, DirectPushDoesNotDropWhenTheActorStops) {
     settings.CollisionPush = 1.0F;
     settings.CollisionVelocityResponse = 3.0F;
     settings.MaximumBend = 1.0F;
-    Fast::Sm3dl::GrassInteractor link;
-    link.PreviousPosition = {0.0F, 0.0F, 0.0F};
-    link.Position = {0.0F, 0.0F, 0.0F};
-    link.Velocity = {600.0F, 0.0F, 0.0F};
-    link.Radius = 10.0F;
-    link.HalfHeight = 40.0F;
-    const auto running = Fast::Sm3dl::ResolveGrassCollision({5.0F, 0.0F, 0.0F}, 20.0F, link, settings);
-    link.Velocity = {};
-    const auto stopped = Fast::Sm3dl::ResolveGrassCollision({5.0F, 0.0F, 0.0F}, 20.0F, link, settings);
+    Fast::Sm3dl::GrassInteractor player;
+    player.PreviousPosition = {0.0F, 0.0F, 0.0F};
+    player.Position = {0.0F, 0.0F, 0.0F};
+    player.Velocity = {600.0F, 0.0F, 0.0F};
+    player.Radius = 10.0F;
+    player.HalfHeight = 40.0F;
+    const auto running = Fast::Sm3dl::ResolveGrassCollision({5.0F, 0.0F, 0.0F}, 20.0F, player, settings);
+    player.Velocity = {};
+    const auto stopped = Fast::Sm3dl::ResolveGrassCollision({5.0F, 0.0F, 0.0F}, 20.0F, player, settings);
     EXPECT_FLOAT_EQ(running.Weight, 0.5F);
     EXPECT_FLOAT_EQ(stopped.Weight, running.Weight);
     EXPECT_EQ(stopped.Bend, running.Bend);
@@ -6432,22 +6432,22 @@ TEST(Sm3dlGrassInteractionField, KeepsTrailAtWorldCoordinatesWhenRecentering) {
     settings.MaximumBend = 2.0F;
     settings.RecoverySeconds = 10.0F;
     Fast::Sm3dl::GrassInteractionField field;
-    Fast::Sm3dl::GrassInteractor link;
-    link.StableId = 3U;
-    link.PreviousPosition = {-40.0F, 0.0F, 0.0F};
-    link.Position = {40.0F, 0.0F, 0.0F};
-    link.Velocity = {100.0F, 0.0F, 0.0F};
-    link.Radius = 30.0F;
-    link.FrameId = 1U;
-    field.Update(1.0F / 60.0F, settings, link);
+    Fast::Sm3dl::GrassInteractor player;
+    player.StableId = 3U;
+    player.PreviousPosition = {-40.0F, 0.0F, 0.0F};
+    player.Position = {40.0F, 0.0F, 0.0F};
+    player.Velocity = {100.0F, 0.0F, 0.0F};
+    player.Radius = 30.0F;
+    player.FrameId = 1U;
+    field.Update(1.0F / 60.0F, settings, player);
     EXPECT_TRUE(field.Contains(5.0F, 15.0F));
     EXPECT_FALSE(field.Contains(1000.0F, 1000.0F));
     const auto before = field.Sample(5.0F, 15.0F, 0.0F, 5.0F);
     EXPECT_GT(std::abs(before[0]) + std::abs(before[1]), 0.0F);
 
-    link.PreviousPosition = {-40.0F, 0.0F, 0.0F};
-    link.Position = {80.0F, 0.0F, 0.0F};
-    field.Update(0.0F, settings, link);
+    player.PreviousPosition = {-40.0F, 0.0F, 0.0F};
+    player.Position = {80.0F, 0.0F, 0.0F};
+    field.Update(0.0F, settings, player);
     const auto after = field.Sample(5.0F, 15.0F, 0.0F, 5.0F);
     EXPECT_NEAR(after[0], before[0], 1.0e-5F);
     EXPECT_NEAR(after[1], before[1], 1.0e-5F);
@@ -6456,7 +6456,7 @@ TEST(Sm3dlGrassInteractionField, KeepsTrailAtWorldCoordinatesWhenRecentering) {
     EXPECT_FLOAT_EQ(otherFloor[1], 0.0F);
 }
 
-TEST(Sm3dlGrassInteractionField, KeepsLinksTrailWhenHeStopsAndAFarActorMoves) {
+TEST(Sm3dlGrassInteractionField, KeepsPlayerTrailWhenPlayerStopsAndAFarActorMoves) {
     using namespace Fast::Sm3dl;
     InteractiveGrassSettings settings;
     settings.InteractionFieldResolution = 32;
@@ -6466,32 +6466,32 @@ TEST(Sm3dlGrassInteractionField, KeepsLinksTrailWhenHeStopsAndAFarActorMoves) {
     settings.RecoverySeconds = 10.0F;
     GrassInteractionField field;
     std::array<GrassInteractor, 2> actors;
-    auto& link = actors[0];
-    link.StableId = 1U;
-    link.PreviousPosition = {-40.0F, 0.0F, 0.0F};
-    link.Position = {40.0F, 0.0F, 0.0F};
-    link.Velocity = {100.0F, 0.0F, 0.0F};
-    link.Radius = 30.0F;
-    link.FrameId = 1U;
-    auto& kokiri = actors[1];
-    kokiri.Type = GrassInteractor::Kind::SceneActor;
-    kokiri.StableId = 2U;
-    kokiri.PreviousPosition = kokiri.Position = {2000.0F, 0.0F, 2000.0F};
-    kokiri.Radius = 20.0F;
-    kokiri.FrameId = 1U;
+    auto& player = actors[0];
+    player.StableId = 1U;
+    player.PreviousPosition = {-40.0F, 0.0F, 0.0F};
+    player.Position = {40.0F, 0.0F, 0.0F};
+    player.Velocity = {100.0F, 0.0F, 0.0F};
+    player.Radius = 30.0F;
+    player.FrameId = 1U;
+    auto& npc = actors[1];
+    npc.Type = GrassInteractor::Kind::SceneActor;
+    npc.StableId = 2U;
+    npc.PreviousPosition = npc.Position = {2000.0F, 0.0F, 2000.0F};
+    npc.Radius = 20.0F;
+    npc.FrameId = 1U;
     field.UpdateActors(1.0F / 60.0F, settings, actors);
     const auto before = field.Sample(5.0F, 15.0F, 0.0F, 5.0F);
     EXPECT_GT(std::hypot(before[0], before[1]), 0.0F);
 
-    // Link stops; the far actor is now the fastest. The trail around Link is
-    // what the camera sees, so the field must stay on him.
-    link.PreviousPosition = link.Position;
-    link.Velocity = {};
-    link.FrameId = 2U;
-    kokiri.PreviousPosition = kokiri.Position;
-    kokiri.Position[0] += 2.0F;
-    kokiri.Velocity = {120.0F, 0.0F, 0.0F};
-    kokiri.FrameId = 2U;
+    // Player stops; the far actor is now the fastest. The trail around the
+    // player is what the camera sees, so the field must stay on them.
+    player.PreviousPosition = player.Position;
+    player.Velocity = {};
+    player.FrameId = 2U;
+    npc.PreviousPosition = npc.Position;
+    npc.Position[0] += 2.0F;
+    npc.Velocity = {120.0F, 0.0F, 0.0F};
+    npc.FrameId = 2U;
     field.UpdateActors(0.0F, settings, actors);
     const auto after = field.Sample(5.0F, 15.0F, 0.0F, 5.0F);
     EXPECT_NEAR(after[0], before[0], 1.0e-5F);

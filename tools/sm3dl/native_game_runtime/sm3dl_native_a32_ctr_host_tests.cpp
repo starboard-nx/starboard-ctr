@@ -1083,7 +1083,7 @@ void TestUnknownServicesAreLoggedStubs() {
             "srv:Subscribe was not stubbed");
 
     // cecd:u event-handle getters return an event that is never signaled,
-    // not the handle 0 of the zeroed stub reply (Mario Kart 7 waits on it).
+    // not the handle 0 of the zeroed stub reply (some titles wait on it).
     uint32_t cecd = 0;
     CaptureStderr([&] { GetServiceHandle(guest, srv, "cecd:u", &cecd); });
     Require(cecd != 0, "cecd:u was not opened");
@@ -1250,9 +1250,9 @@ void TestRvctLibraryNatives() {
                 regs.r[15] == 0x002C6064U,
             "native f2ulz did not return r0:r1 to lr");
 
-    // MK7 stopped at MissingBlock 0x005E9F38: __aeabi_f2lz (signed) uses the same
-    // helper and the same word 0x806DB6DB. Slot 0 = NaN -> 0; slot 3 = ~(r0 asr 31)
-    // and eor 0x80000000 in the high word: saturates at INT64_MAX/INT64_MIN.
+    // __aeabi_f2lz (signed) uses the same helper and the same word 0x806DB6DB.
+    // Slot 0 = NaN -> 0; slot 3 = ~(r0 asr 31) and eor 0x80000000 in the high word:
+    // saturates at INT64_MAX/INT64_MIN.
     const Case signedCases[] = {
         {0x00000000U, 0U},                       // +0
         {0x80000000U, 0U},                       // -0
@@ -1391,7 +1391,7 @@ void TestGspFrameBoundaryProvider() {
 
 // An interrupt before the title registers its GSP relay queue is dropped,
 // not a failure (the window loop stopped on "native VBlank could not enter
-// the GSP relay queue" when Tomodachi Life's boot outlasted a refresh).
+// the GSP relay queue" when a title's boot outlasted a refresh).
 void TestGspInterruptBeforeRelayQueue() {
     GspPresentFrameBoundaryProvider frameBoundary;
     NativeA32CtrHostConfig config = MakeConfig();
@@ -1491,10 +1491,10 @@ void TestHostReportsGspFrameBoundaries() {
             "the SetBufferSwap commit did not close a frame at the VBlank");
 }
 
-// A Link Between Worlds around its software keyboard: ReleaseRight,
+// Library applet transitions: ReleaseRight,
 // ImportDisplayCaptureInfo, SaveVramSysArea, then RestoreVramSysArea and
 // AcquireRight when the applet has closed.
-// Commands that A Link Between Worlds, Luigi's Mansion and Mario Kart 7 send and
+// Commands that titles send and
 // that only the logging stub answered: under SM3DL's strict profile (no stub)
 // each is answered by name.
 void TestNamedCacheAndDaemonCommands() {
@@ -1685,8 +1685,8 @@ std::string Hex(uint32_t value) {
     return text;
 }
 
-// Luigi's Mansion walks svcQueryMemory down from 0x0FFFF000 to the first free
-// page below its stack. Blocks: neighbouring regions of one state and
+// Some titles walk svcQueryMemory down from 0x0FFFF000 to the first free
+// page below the stack. Blocks: neighbouring regions of one state and
 // permission set are one block; an unmapped address is the free gap.
 void TestQueryMemory() {
     NativeA32CtrHostServices host(MakeConfig());
@@ -1738,8 +1738,8 @@ void TestQueryMemory() {
             "QueryMemory past the address space did not fail with an invalid address");
 }
 
-// Tomodachi Life's SDK maps heap memory to a second address, protects the
-// source while the alias is in use, then unmaps it; its heap shrinks with
+// Some SDKs map heap memory to a second address, protect the
+// source while the alias is in use, then unmap it; the heap shrinks with
 // FREE. Guest regions stay mapped: what is freed or unmapped is listed as free.
 void TestControlMemoryMapAndFree() {
     NativeA32CtrHostServices host(MakeConfig());
@@ -1927,9 +1927,9 @@ void TestThreadQueries() {
             "an unimplemented SVC is not named in the host fault");
 }
 
-// Tomodachi Life and Mario Kart 7 read the tick their process was created at
-// (GetHandleInfo type 0); Luigi's Mansion reads the linear-heap physical
-// offset (GetProcessInfo type 20) and stops the game if the call fails.
+// Titles may read the tick their process was created at
+// (GetHandleInfo type 0), or read the linear-heap physical
+// offset (GetProcessInfo type 20) and halt if the call fails.
 void TestProcessAndHandleInfo() {
     NativeA32CtrHostServices host(MakeConfig());
     const sm3dl::recomp::a32::Registry registry{};
@@ -2020,7 +2020,7 @@ void TestAptGetSharedFont() {
             "a second shared font block was mapped");
 
     // Address 0 lets the kernel choose: the font goes to the address
-    // GetSharedFont returned (Tomodachi Life). Another block has no such address.
+    // GetSharedFont returned. Another block has no such address.
     NativeA32CtrHostServices kernelHost(MakeConfig());
     NativeA32Process kernelProcess(registry, kernelHost);
     MakeGuestThreads(kernelProcess);
@@ -2060,7 +2060,7 @@ void TestAptGetSharedFont() {
 // Preload registers the HLE, Request receives Response with the capture block and
 // StartLibraryApplet returns WakeupByExit with the default Mii.
 // SDK calls around a library applet: ReplySleepQuery after each wakeup and
-// SendCaptureBufferInfo before the start (A Link Between Worlds' keyboard);
+// SendCaptureBufferInfo before the start;
 // SetAppCpuTimeLimit and SetScreenCapturePostPermission at boot.
 // ReceiveCaptureBufferInfo takes the stored info.
 void TestAptSleepCaptureAndCpuLimit() {
@@ -2126,7 +2126,7 @@ void TestAptSleepCaptureAndCpuLimit() {
             "SetAppCpuTimeLimit failed");
     Require(call({0x00500040U, 1U}) && word(2) == 30U, "GetAppCpuTimeLimit did not return the limit");
 
-    // Tomodachi Life sets the screen capture post permission at boot; 4 bits kept.
+    // Some titles set the screen capture post permission at boot; 4 bits kept.
     Require(call({0x00560000U}) && word(0) == 0x00560080U && word(2) == 0U &&
                 call({0x00550040U, 0x13U}) && word(0) == 0x00550040U && word(1) == 0U &&
                 call({0x00560000U}) && word(2) == 3U,
@@ -2160,7 +2160,7 @@ void TestAptSleepCaptureAndCpuLimit() {
 }
 
 // APT Wrap/Unwrap: AES-128-CCM with a zero key (Azahar without the console
-// keys). Mario Kart 7 wraps 0x60 bytes with the nonce at 0xC, nonce size 0xA
+// keys): wraps 0x60 bytes with the nonce at 0xC, nonce size 0xA
 // (8 used). The expected bytes come from the Python cryptography package's
 // AESCCM; the AES block is the FIPS-197 appendix C.1 example.
 void TestAptWrapUnwrap() {
@@ -2365,7 +2365,7 @@ void TestAptLibraryAppletMiiSelector() {
                 word(1) == 0xC8A0CFEFU,
             "ReceiveParameter did not consume the Response");
 
-    // A Link Between Worlds unmaps the capture block and maps a new one at the
+    // A title unmaps the capture block and maps a new one at the
     // same address for the next launch. The region stays dormant and is reused:
     // the same block keeps its bytes, another block starts from zero.
     const auto unmap = [&](uint32_t block) {
@@ -2645,8 +2645,8 @@ void TestAptSoftwareKeyboard() {
 // OpenDirectory, DiskDirectory::Read, 0x228-byte entry); the save journal
 // files (.sm3dl-*) do not appear and the size is that of the journal's
 // active file (the same as GetSize).
-// fs:USER CreateDirectory in the save archive on disk (Mario Kart 7 creates
-// its extdata folders), with Azahar's results for each failure.
+// fs:USER CreateDirectory in the save archive on disk (as used when creating
+// extdata folders), with Azahar's results for each failure.
 void TestFsCreateDirectory() {
     const auto directory = std::filesystem::temp_directory_path() /
                            "sm3dl_native_a32_ctr_host_test_create_directory";
@@ -2786,7 +2786,7 @@ void TestFsGetFreeBytes() {
 
 // fs:USER OpenArchive OtherSaveDataPermitted (0x567890B4) and
 // OtherSaveDataGeneral (0x567890B2), as Azahar: the running title's own save
-// on the SD is its SaveData archive; Tomodachi Life opens these at boot.
+// on the SD is its SaveData archive; some titles open these at boot.
 void TestFsOtherSaveData() {
     const auto directory = std::filesystem::temp_directory_path() / "sm3dl_native_a32_ctr_host_test_other_savedata";
     std::error_code ignored;
@@ -2799,7 +2799,7 @@ void TestFsOtherSaveData() {
     }
     NativeA32CtrHostConfig config = MakeConfig();
     config.SaveDataDirectory = save;
-    config.TitleId = 0x000400000008C400ULL;
+    config.TitleId = 0x0004000000099900ULL;
     NativeA32CtrHostServices host(std::move(config));
     const sm3dl::recomp::a32::Registry registry{};
     NativeA32Process process(registry, host);
@@ -2833,15 +2833,15 @@ void TestFsOtherSaveData() {
         Require(word(0) == 0x080C00C0U, "OpenArchive reply header");
         return std::array<uint32_t, 3>{word(1), word(2), word(3)};
     };
-    Require(open(0x567890B4U, 2U, 0x8C4U, 0U)[0] == 0xC880448DU, "game card media is not GamecardNotInserted");
-    Require(open(0x567890B4U, 1U, 0x126BU, 0U) == std::array<uint32_t, 3>{0xC8A04554U, 0U, 0U},
+    Require(open(0x567890B4U, 2U, 0x999U, 0U)[0] == 0xC880448DU, "game card media is not GamecardNotInserted");
+    Require(open(0x567890B4U, 1U, 0x1111U, 0U) == std::array<uint32_t, 3>{0xC8A04554U, 0U, 0U},
             "another title's save is not NotFormatted");
-    Require(open(0x567890B4U, 3U, 0x8C4U, 0U)[0] == 0xE0C046F8U, "media 3 is not UnsupportedOpenFlags");
-    Require(open(0x567890B4U, 1U, 0x8C4U, 0U, 8U)[0] == 0xE0E046BEU, "an 8-byte path is not InvalidPath");
-    Require(open(0x567890B2U, 1U, 0x0008C500U, 0x00040000U)[0] == 0xC8A04554U,
+    Require(open(0x567890B4U, 3U, 0x999U, 0U)[0] == 0xE0C046F8U, "media 3 is not UnsupportedOpenFlags");
+    Require(open(0x567890B4U, 1U, 0x999U, 0U, 8U)[0] == 0xE0E046BEU, "an 8-byte path is not InvalidPath");
+    Require(open(0x567890B2U, 1U, 0x00099A00U, 0x00040000U)[0] == 0xC8A04554U,
             "OtherSaveDataGeneral of another program id is not NotFormatted");
     // The own save, by unique id and by program id: reads the SaveData files.
-    for (const auto& reply : {open(0x567890B4U, 1U, 0x8C4U, 0U), open(0x567890B2U, 1U, 0x0008C400U, 0x00040000U)}) {
+    for (const auto& reply : {open(0x567890B4U, 1U, 0x999U, 0U), open(0x567890B2U, 1U, 0x00099900U, 0x00040000U)}) {
         Require(reply[0] == 0U && (reply[1] != 0U || reply[2] != 0U), "the own save did not open");
         constexpr std::string_view file = "/own.bin";
         std::vector<uint8_t> bytes(file.begin(), file.end());
@@ -2855,7 +2855,7 @@ void TestFsOtherSaveData() {
 }
 
 // fs:USER DeleteDirectory, RenameFile, GetArchiveResource, IsSdmcDetected,
-// IsSdmcWritable and DeleteExtSaveData (Tomodachi Life and Mario Kart 7).
+// IsSdmcWritable and DeleteExtSaveData.
 void TestFsDeleteDirectoryRenameAndExtData() {
     const auto directory = std::filesystem::temp_directory_path() /
                            "sm3dl_native_a32_ctr_host_test_delete_rename";
@@ -2953,12 +2953,12 @@ void TestFsDeleteDirectoryRenameAndExtData() {
     // DeleteExtSaveData moves the folder and its .format/.icon to extdata-backups.
     constexpr uint32_t icon = 0x0FF00400;
     Require(memory.WriteBytes(icon, std::vector<uint8_t>(0x10U, 0x11U)), "cannot write the extdata icon");
-    call({0x08510242U, 1U, 0x00030700U, 0U, 0U, 10U, 10U, 0x100000U, 0U, 0x10U, (0x10U << 4U) | 0xAU, icon});
+    call({0x08510242U, 1U, 0x00099900U, 0U, 0U, 10U, 10U, 0x100000U, 0U, 0x10U, (0x10U << 4U) | 0xAU, icon});
     Require(word(1) == 0U, "CreateExtSaveData failed");
-    const auto extdata = directory / "extdata" / "1" / "00000000" / "00030700";
+    const auto extdata = directory / "extdata" / "1" / "00000000" / "00099900";
     std::filesystem::create_directories(extdata / "user");
     writeFile(extdata / "user" / "ghost.dat", "ghost");
-    call({0x08520100U, 1U, 0x00030700U, 0U, 0U});
+    call({0x08520100U, 1U, 0x00099900U, 0U, 0U});
     Require(word(0) == 0x08520040U && word(1) == 0U && !std::filesystem::exists(extdata) &&
                 !std::filesystem::exists(extdata.string() + ".format") &&
                 !std::filesystem::exists(extdata.string() + ".icon"),
@@ -2969,13 +2969,13 @@ void TestFsDeleteDirectoryRenameAndExtData() {
         kept += name == "ghost.dat" || name.ends_with(".format") || name.ends_with(".icon");
     }
     Require(kept == 3U, "DeleteExtSaveData did not keep the files in extdata-backups");
-    call({0x08520100U, 1U, 0x00030700U, 0U, 0U});
+    call({0x08520100U, 1U, 0x00099900U, 0U, 0U});
     Require(word(1) == 0U, "DeleteExtSaveData of missing extdata is not success");
     // Only a leftover .format: it moves too, twice in the same second without
     // the second move landing on the first.
     for (int round = 0; round < 2; ++round) {
         writeFile(extdata.string() + ".format", "format");
-        call({0x08520100U, 1U, 0x00030700U, 0U, 0U});
+        call({0x08520100U, 1U, 0x00099900U, 0U, 0U});
         Require(word(1) == 0U && !std::filesystem::exists(extdata.string() + ".format"),
                 "DeleteExtSaveData did not move a leftover .format");
     }
@@ -3248,8 +3248,7 @@ void TestGuestStateDump() {
 // reads the ExeFS "icon" (SMDH, 0x36C0 bytes) for the StreetPass box. The host
 // answered 0xE0E046BE (unsupported-archive-path) and the game stopped in err:f.
 // Behavior checked against Azahar (file_sys/archive_selfncch.cpp).
-// err:f: a title's fatal error report stops the run with the report decoded (A Link
-// Between Worlds stopped at ConnectToPort("err:f") with no cause in the log).
+// err:f: a title's fatal error report stops the run with the report decoded.
 void TestErrfFatalErrorIsReported() {
     NativeA32CtrHostConfig config = MakeConfig();
     NativeA32CtrHostServices host(std::move(config));
@@ -3274,7 +3273,7 @@ void TestErrfFatalErrorIsReported() {
         return host.HandleSvc(0x32, guest.State(0), memory, context);
     };
     std::array<uint32_t, 33> failure{0x00010800U, 4U, 0xD8C047F4U, 0x003C9A40U, 0x21U,
-                                     0x000EC400U, 0x00040000U};
+                                     0x00099900U, 0x00040000U};
     const char message[] = "fs open failed";
     for (size_t i = 0; i < sizeof(message); ++i) {
         failure[9U + i / 4U] |= static_cast<uint32_t>(static_cast<uint8_t>(message[i])) << ((i % 4U) * 8U);
@@ -3284,7 +3283,7 @@ void TestErrfFatalErrorIsReported() {
                 stop.Error.find("type=failure result=0xD8C047F4 (level 27 summary 6 module 17 description 1012)") !=
                     std::string::npos &&
                 stop.Error.find("pc=0x003C9A40") != std::string::npos &&
-                stop.Error.find("title=00040000000EC400") != std::string::npos &&
+                stop.Error.find("title=0004000000099900") != std::string::npos &&
                 stop.Error.find("message=\"fs open failed\"") != std::string::npos,
             "err:f failure report: " + stop.Error);
     std::array<uint32_t, 33> exception{0x00010800U, 3U, 0xF8A01FFFU, 0x00123456U};
@@ -3445,8 +3444,7 @@ void TestSelfNcchArchive() {
     Require(openFile(3, 2, "icon", 12, &other) == 0xE0E046BEU,
             "a non-binary SelfNCCH path was not InvalidPath");
     // Update RomFS with no update installed: the title's own RomFS, as Azahar's
-    // AppLoader_NCCH::ReadUpdateRomFS (Super Smash Bros. for Nintendo 3DS stopped
-    // in err:f on RomFSNotFound).
+    // AppLoader_NCCH::ReadUpdateRomFS (avoiding err:f on RomFSNotFound).
     uint32_t updateRomFsFile = 0;
     std::array<uint8_t, 4> updateRomFsRead{};
     Require(openFile(2, 5, "", 12, &updateRomFsFile) == 0 && updateRomFsFile != 0 &&
@@ -3484,7 +3482,7 @@ void TestSelfNcchArchive() {
 // version) and compares it with the SMDH's (1.0 = 0x100, 0x2523CC). The stub
 // answered success without writing the buffer: version < 0x100, so the game
 // preloaded EULA applet 0x406 and waited for it forever. Azahar: EULA 0x7F.0x7F.
-// frd:u (Mario Kart 7 asks for its friend key, profile, screen name, Mii and
+// frd:u (friend key, profile, screen name, Mii and
 // friend list): Azahar's answers instead of the logging stub, whose 16 zeroed
 // words left most of the 0x60-byte Mii as request bytes.
 void TestFrdUser() {
@@ -3570,7 +3568,7 @@ void TestFrdUser() {
     Require(call({0x00030002U, 0U, 0U}) != NativeA32HostAction::Resume, "frd Login without HLE resumed");
 }
 
-// ptm:u: Tomodachi Life reads its step history and total; other titles check
+// ptm:u: some titles read step history and total; others check
 // the shell and the battery, which the logging stub answered as closed and empty.
 void TestPtmUser() {
     NativeA32CtrHostConfig config = MakeConfig();
@@ -3656,7 +3654,7 @@ void TestCfgAzaharDefaultBlocks() {
     Require(getConfig(0x00150002U, 4, &bytes) &&
                 bytes == std::vector<uint8_t>{'L', '1', 0, 0},
             "cfg block 0x00150002 (server type) is not L1");
-    // The location blocks A Link Between Worlds reads at boot.
+    // The location config blocks read at boot.
     Require(getConfig(0x000B0000U, 4, &bytes) &&
                 bytes == std::vector<uint8_t>{0, 0, 2, 49},
             "cfg block 0x000B0000 (country info) is not Washington DC, United States");
@@ -4854,7 +4852,7 @@ int main() {
     // GetTransferableId: Azahar's SHA-256 of the default console ID (8 zero
     // bytes) and the salt's low 20 bits; the bits above them are ignored.
     Require(memory.Write32(0x1FF82080, 0x00030040) &&
-                memory.Write32(0x1FF82084, 0xFFF008C4),
+                memory.Write32(0x1FF82084, 0xFFF00999),
             "cannot write CFG:GetTransferableId request");
     state.r[0] = cfgSession;
     uint32_t transferableResult = 1;
@@ -4867,8 +4865,8 @@ int main() {
                 memory.Read32(0x1FF82084, &transferableResult) && transferableResult == 0 &&
                 memory.Read32(0x1FF82088, &transferableLow) &&
                 memory.Read32(0x1FF8208C, &transferableHigh) &&
-                transferableLow == 0x50E1DCCDU &&
-                transferableHigh == 0xF276BE9CU,
+                transferableLow == 0xC9EF799FU &&
+                transferableHigh == 0xA1EA1A34U,
             "CFG:GetTransferableId is not Azahar's hash of the console ID and salt");
     Require(memory.Write32(0x1FF82080, 0x00010082) &&
                 memory.Write32(0x1FF82084, 8) &&

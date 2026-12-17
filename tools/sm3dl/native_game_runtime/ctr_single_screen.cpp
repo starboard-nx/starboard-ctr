@@ -734,7 +734,7 @@ ProjectionRowsFound FindProjectionRows(std::span<const uint32_t> program, std::s
         }
     }
 
-    // Projection times view in the program (A Link Between Worlds): row i of
+    // Projection times view in the program: row i of
     // the product goes to a temporary through one MUL and three MADs, each
     // scaling one of the same four vectors (the view rows) by one component
     // of uniform row R + i, in the order x, y, z, w:

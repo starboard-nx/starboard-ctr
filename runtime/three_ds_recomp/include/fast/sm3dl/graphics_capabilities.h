@@ -20,7 +20,7 @@ enum class GraphicsCapability : uint8_t {
     GrassSceneInstances,
     StableTextureIdentity,
     TexturePixelsOnDemand,
-    LinkGrassInteractor,
+    PlayerGrassInteractor,
     GrassComputeInteraction,
     NormalGuide,
     MaterialGuide,

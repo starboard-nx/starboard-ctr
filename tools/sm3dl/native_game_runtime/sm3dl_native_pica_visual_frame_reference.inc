@@ -1218,8 +1218,8 @@ struct VisualFactoredPalette {
 // swinging limb's (PicaLeastResidualMotion). Native actor evidence (owner and
 // lifetime) defines the actor; without it each draw keeps its own reference.
 //
-// The game also swaps pieces between frames (Link's open and closed hands
-// when he turns). Such a draw has no previous match: shown at its new pose
+// The game also swaps pieces between frames (e.g. open and closed hands
+// when a character turns). Such a draw has no previous match: shown at its new pose
 // while the rest of the actor is still in between, it would come off the
 // body for that sample. It is interpolated from a previous palette rebuilt
 // from the actor: a bone the actor's matched draws also use this frame (the

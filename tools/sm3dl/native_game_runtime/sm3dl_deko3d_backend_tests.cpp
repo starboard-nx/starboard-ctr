@@ -190,7 +190,7 @@ void TestShaderPack() {
 }
 
 // p6f on the console: lighting shaders with 4096 bytes of scratch and the queue with the
-// default of 2048 crashed the GPU when leaving Link's house.
+// default of 2048 crashed the GPU during scene transitions.
 void TestCompiledCacheStamp() {
   // Stages compiled on the console by another shader compiler are removed once.
   namespace fs = std::filesystem;
@@ -278,7 +278,7 @@ void TestDkshScratch() {
 
 // p6d-p6j: the bind of the 16 vertex buffers wrote past the command block
 // (deko3d 0.5.0 reserves 5 words per buffer and writes 6) and the next block
-// overwrote it: "GPU rejected command list" when leaving Link's house.
+// overwrote it: "GPU rejected command list" during scene transitions.
 void TestCommandGuard() {
   using namespace Fast::Deko3d;
   Require(DekoBindVtxBuffersOverrunWords(kPicaVertexAttributeCount) == 16U, "16 buffers overflow by 16 words");
@@ -816,7 +816,7 @@ void TestTransferAndScanout() {
   plan = PlanPicaTransfer(transfer, 240, 400, 2.0F, 2.0F, 480, 800);
   Require(plan.Valid && plan.OutputWidth == 192 && plan.OutputHeight == 400 && plan.SourceWidth == 384,
           "larger than the source copies the source");
-  // Tomodachi Life: a 2:1 upper transfer (480x400) from its 240x320 lower target.
+  // Example: a 2:1 upper transfer (480x400) from a 240x320 lower target.
   transfer.Flags = 1U << 24U;
   transfer.InputWidth = 480;
   transfer.OutputWidth = 240;

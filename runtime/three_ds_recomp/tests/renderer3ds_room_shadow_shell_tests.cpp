@@ -44,7 +44,7 @@ TEST(RoomShadowShell, ClassifiesNativeOpaqueReplacementAndRejectedCasterReasons)
     PicaResolvedDrawRecord room;
     room.CompositionDomain = PicaCompositionDomain::Scene;
     room.Composition = { PicaCompositionLayer::OpaqueWorld, PicaCompositionProvenance::NativeCmbDrawPass };
-    // Deku Tree's captured PICA 0x100=0x00e40100, 0x101=0x01010000:
+    // Captured PICA 0x100=0x00e40100, 0x101=0x01010000:
     // enabled blend unit, ADD/ADD, ONE/ZERO for both RGB and alpha.
     room.Material.Blend.Enabled = true;
     EXPECT_EQ(ClassifyPicaRoomShadowCaster(room), Class::Room);

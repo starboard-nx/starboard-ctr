@@ -85,7 +85,7 @@ void TestFramebufferTransfer() {
         submission.Transfer.TextureCopyBytes = copyBytes;
         return submission;
     };
-    // Mario Kart 7: 256x416 RGB565 transfers; the top framebuffer starts 16
+    // Padded 256x416 RGB565 transfers: the top framebuffer starts 16
     // lines in (0x1F002000), the lower one at its transfer's output.
     std::map<uint32_t, Sm3dlPicaDisplayTransferSubmission> transfers;
     transfers[0x1F000000U] = transfer(0x1F000000U, 0x01A00100U, 0x00002200U);
@@ -109,7 +109,7 @@ void TestFramebufferTransfer() {
     transfers[0x1F100000U] = transfer(0x1F100000U, 0x00000100U, 0U, 0x2000U);
     Require(find(0x1F100000U) == 0x1F100000U && find(0x1F100010U) == 0U,
             "a TextureCopy was found by range");
-    // 2:1 (X) scaling halves the output: Tomodachi Life's 480x400 RGB8
+    // 2:1 (X) scaling halves the output: a 480x400 RGB8
     // transfer writes 240x400x3 bytes.
     const auto scaled = transfer(0x14370000U, 0x019001E0U, 0x01001000U);
     Require(Sm3dlPicaDisplayTransferOutputBytes(scaled.Transfer) == 240U * 400U * 3U &&

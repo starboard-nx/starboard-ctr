@@ -71,7 +71,7 @@ struct PresetSample {
     }
 
     case HdRumblePreset::CoinSparkle: {
-        // Two crisp bright metallic pips mimicking a coin / rupee chime.
+        // Two crisp bright metallic pips mimicking a coin chime.
         if (u < 0.36F) {
             const float e = std::sin((u / 0.36F) * kPi);
             return {0.08F * e, 175.0F, 0.30F * e, 360.0F};

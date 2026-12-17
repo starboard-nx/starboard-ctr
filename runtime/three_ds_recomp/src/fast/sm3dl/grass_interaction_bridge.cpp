@@ -10,13 +10,13 @@ GrassInteractionBridge& GrassInteractionBridge::Instance() {
     return bridge;
 }
 
-void GrassInteractionBridge::PublishLink(
+void GrassInteractionBridge::PublishPlayer(
     const std::array<float, 3>& position, float radius, float halfHeight,
     uint64_t frameId) {
-    PublishLink(position, {}, radius, halfHeight, frameId, 1U, 0U);
+    PublishPlayer(position, {}, radius, halfHeight, frameId, 1U, 0U);
 }
 
-void GrassInteractionBridge::PublishLink(
+void GrassInteractionBridge::PublishPlayer(
     const std::array<float, 3>& position,
     const std::array<float, 3>& velocity, float radius, float halfHeight,
     uint64_t frameId, uint64_t stableId, uint64_t contextId) {
@@ -30,44 +30,44 @@ void GrassInteractionBridge::PublishLink(
     next.HalfHeight = std::max(0.01F, halfHeight);
     next.FrameId = frameId;
     const bool identityChanged =
-        mLink.has_value() &&
-        (mLink->StableId != stableId || mLink->ContextId != contextId);
+        mPlayer.has_value() &&
+        (mPlayer->StableId != stableId || mPlayer->ContextId != contextId);
     const bool sequenceDiscontinuity =
-        mLink.has_value() &&
-        (frameId < mLink->FrameId || frameId > mLink->FrameId + 4U);
+        mPlayer.has_value() &&
+        (frameId < mPlayer->FrameId || frameId > mPlayer->FrameId + 4U);
     float distance = 0.0F;
-    if (mLink.has_value()) {
+    if (mPlayer.has_value()) {
         for (size_t axis = 0; axis < 3; ++axis) {
-            const float delta = position[axis] - mLink->Position[axis];
+            const float delta = position[axis] - mPlayer->Position[axis];
             distance += delta * delta;
         }
         distance = std::sqrt(distance);
     }
     const bool spatialDiscontinuity =
-        mLink.has_value() &&
+        mPlayer.has_value() &&
         distance > std::max(500.0F, next.Radius * 12.0F);
-    next.Teleported = !mLink.has_value() || identityChanged ||
+    next.Teleported = !mPlayer.has_value() || identityChanged ||
                       sequenceDiscontinuity || spatialDiscontinuity;
     next.PreviousPosition =
-        next.Teleported ? position : mLink->Position;
-    if (mLink.has_value() && frameId == mLink->FrameId &&
+        next.Teleported ? position : mPlayer->Position;
+    if (mPlayer.has_value() && frameId == mPlayer->FrameId &&
         !identityChanged) {
         // Multiple presentations can consume one gameplay sample. Retain the
         // original swept segment instead of collapsing it on the second draw.
-        next.PreviousPosition = mLink->PreviousPosition;
-        next.Teleported = mLink->Teleported;
+        next.PreviousPosition = mPlayer->PreviousPosition;
+        next.Teleported = mPlayer->Teleported;
     }
-    mLink = next;
+    mPlayer = next;
 }
 
-std::optional<GrassInteractor> GrassInteractionBridge::LatestLink() const {
+std::optional<GrassInteractor> GrassInteractionBridge::LatestPlayer() const {
     std::scoped_lock lock(mMutex);
-    return mLink;
+    return mPlayer;
 }
 
 void GrassInteractionBridge::Reset() {
     std::scoped_lock lock(mMutex);
-    mLink.reset();
+    mPlayer.reset();
     mFrames.clear();
     mActors.clear();
     mSample = {};

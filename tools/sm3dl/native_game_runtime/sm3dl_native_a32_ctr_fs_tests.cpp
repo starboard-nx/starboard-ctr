@@ -158,8 +158,8 @@ struct FsFixture {
     GuestState State{};
     uint32_t Fs = 0U, Rom = 0U, Save = 0U, Archive = 0U;
 };
-// FS:OpenFileDirectly of SelfNCCH file type 5 (update RomFS): Super Smash Bros. for
-// Nintendo 3DS opens it at boot and stopped in err:f on InvalidPath. With no update
+// FS:OpenFileDirectly of SelfNCCH file type 5 (update RomFS): some titles open
+// it at boot and stopped in err:f on InvalidPath. With no update
 // installed it is the title's own RomFS (Azahar AppLoader_NCCH::ReadUpdateRomFS).
 void TestOpenFileDirectlyUpdateRomFs() {
     TestFs fs;
@@ -184,7 +184,7 @@ void TestOpenFileDirectlyUpdateRomFs() {
     Require(open(7U) == 0U && f.Word(1) == 0xE0E046BEU, "an unknown SelfNCCH file type was not InvalidPath");
 }
 
-// FSFILE OpenLinkFile (0x080C): A Link Between Worlds opens its RomFS file, then asks
+// FSFILE OpenLinkFile (0x080C): a title opens its RomFS file, then asks
 // for a second handle to it. The link reads the same bytes, survives Close of the
 // original and a savestate, and Close of the last handle releases the backing.
 void TestOpenLinkFile() {
@@ -228,8 +228,8 @@ void TestOpenLinkFile() {
     Require(f.State.r[0] == 0xC920181AU, "a closed file gave a link");
 }
 
-// FSFILE SetPriority (0x080A) / GetPriority (0x080B): A Link Between Worlds sets its
-// RomFS file's priority and stops with a fatal error if that fails. The value is kept
+// FSFILE SetPriority (0x080A) / GetPriority (0x080B): some titles set their
+// RomFS file's priority and stop with a fatal error if that fails. The value is kept
 // per handle and in savestates.
 void TestFilePriority() {
     TestFs fs;
@@ -380,7 +380,7 @@ void TestFsFailuresAndRestore() {
     f.Host.WriteFsRequestSummary();
 }
 
-// MK7 called err:f (fatal error) right at boot: fs:USER InitializeWithSdkVersion
+// Some titles stopped in err:f right at boot: fs:USER InitializeWithSdkVersion
 // (0x0861) and SetPriority (0x0862) gave "not implemented". In Azahar
 // (fs_user.cpp) both only answer success.
 void TestFsSdkInitializeAndPriority() {
@@ -490,10 +490,6 @@ void TestFsRootedRoundTrip() {
     Require(rooted->Stats().opens == rooted->Stats().closes, "rooted handles leaked");
     std::filesystem::remove_all(directory);
 }
-
-// config/unlock_master_quest: system.dat (34 bytes; +0x00 0xBE = MQ unlocked,
-// +0x1F 0xEF = MQ mode, +0x20 CRC-16/ARC) comes out unlocked on read and the disk
-// never receives that 0xBE.
 } // namespace
 
 
@@ -792,11 +788,11 @@ void TestSharedFontRomFsAndRelocation() {
 // ---------------------------------------------------------------------------
 // 05/11: loss-proof saves (docs/pesquisas/2026-11-05-saves-seguros.md).
 // Folder backend (that of the Switch NRO: SaveDataDirectory without Filesystem).
-// Synthetic layout that imitates the real Zelda save on the Switch: save00.bin,
-// save03.bin and save04.bin of 5340 bytes, system.dat of 34 bytes, no .format.
+// Synthetic layout that imitates a multi-slot Switch save: save00.bin,
+// save03.bin and save04.bin of 5340 bytes, system.dat of 32 bytes, no .format.
 namespace {
 namespace fs = std::filesystem;
-constexpr size_t kZeldaSaveSize = 5340U;
+constexpr size_t kSlotSaveSize = 5340U;
 
 std::vector<uint8_t> ReadAll(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
@@ -825,10 +821,10 @@ std::vector<std::string> ListTree(const fs::path& root) {
     std::sort(names.begin(), names.end());
     return names;
 }
-struct ZeldaSave {
-    std::vector<uint8_t> Save00 = Pattern(kZeldaSaveSize, 0x11U);
-    std::vector<uint8_t> Save03 = Pattern(kZeldaSaveSize, 0x33U);
-    std::vector<uint8_t> Save04 = Pattern(kZeldaSaveSize, 0x44U);
+struct MultiSlotSave {
+    std::vector<uint8_t> Save00 = Pattern(kSlotSaveSize, 0x11U);
+    std::vector<uint8_t> Save03 = Pattern(kSlotSaveSize, 0x33U);
+    std::vector<uint8_t> Save04 = Pattern(kSlotSaveSize, 0x44U);
     std::vector<uint8_t> System = Pattern(32U, 0x55U);
     void Write(const fs::path& directory) const {
         WriteAll(directory / "save00.bin", Save00);
@@ -1010,20 +1006,20 @@ struct DirFs {
 };
 } // namespace
 
-// Compatibility: the existing Zelda save (without .format) opens and is read byte
+// Compatibility: a legacy multi-slot save (without .format) opens and is read byte
 // for byte the same, and opening/reading creates nothing inside or next to the folder.
-void TestLegacyZeldaSaveOpensUnchanged() {
+void TestLegacyMultiSlotSaveOpensUnchanged() {
     const auto root = FreshRoot("legado");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
     const auto before = ListTree(root);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
         const std::pair<const char*, const std::vector<uint8_t>*> files[] = {
-            {"save00.bin", &zelda.Save00}, {"save03.bin", &zelda.Save03},
-            {"save04.bin", &zelda.Save04}, {"system.dat", &zelda.System}};
+            {"save00.bin", &saveBundle.Save00}, {"save03.bin", &saveBundle.Save03},
+            {"save04.bin", &saveBundle.Save04}, {"system.dat", &saveBundle.System}};
         for (const auto& [name, bytes] : files) {
             const uint32_t file = f.OpenFile(archive, name, 1U);
             Require(f.Size(file) == bytes->size(), "legacy file size");
@@ -1033,11 +1029,11 @@ void TestLegacyZeldaSaveOpensUnchanged() {
         }
         // SM3DL opens the slots for reading and writing (mode 3) in the menu.
         const uint32_t slot = f.OpenFile(archive, "save00.bin", 3U);
-        Require(f.Read(slot, 0U, kZeldaSaveSize) == zelda.Save00, "mode 3 read");
+        Require(f.Read(slot, 0U, kSlotSaveSize) == saveBundle.Save00, "mode 3 read");
         f.Close(slot);
     }
     Require(ListTree(root) == before, "opening/reading the legacy save changed files on disk");
-    Require(ReadAll(save / "save00.bin") == zelda.Save00 && ReadAll(save / "system.dat") == zelda.System,
+    Require(ReadAll(save / "save00.bin") == saveBundle.Save00 && ReadAll(save / "system.dat") == saveBundle.System,
             "legacy bytes changed");
     fs::remove_all(root);
 }
@@ -1048,27 +1044,27 @@ void TestLegacyZeldaSaveOpensUnchanged() {
 void TestSaveWriteIsAtomic() {
     const auto root = FreshRoot("atomico");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
-    const auto fresh = Pattern(kZeldaSaveSize, 0xA0U);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
+    const auto fresh = Pattern(kSlotSaveSize, 0xA0U);
     const std::vector<uint8_t> firstHalf(fresh.begin(), fresh.begin() + 2048);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
         const uint32_t file = f.OpenFile(archive, "save00.bin", 3U);
         f.Write(file, 0U, firstHalf);
-        Require(ReadAll(save / "save00.bin") == zelda.Save00,
+        Require(ReadAll(save / "save00.bin") == saveBundle.Save00,
                 "a partial write reached save00.bin before Flush/Close (not atomic)");
-        auto expected = zelda.Save00;
+        auto expected = saveBundle.Save00;
         std::copy(firstHalf.begin(), firstHalf.end(), expected.begin());
-        Require(f.Size(file) == kZeldaSaveSize, "size during the session");
-        Require(f.Read(file, 0U, kZeldaSaveSize) == expected, "Read did not see the session writes");
+        Require(f.Size(file) == kSlotSaveSize, "size during the session");
+        Require(f.Read(file, 0U, kSlotSaveSize) == expected, "Read did not see the session writes");
         // Another handle on the same file also sees the writes.
         const uint32_t other = f.OpenFile(archive, "save00.bin", 1U);
-        Require(f.Read(other, 0U, kZeldaSaveSize) == expected, "second handle did not see the writes");
+        Require(f.Read(other, 0U, kSlotSaveSize) == expected, "second handle did not see the writes");
         // "Crash": the host dies without Flush/Close.
     }
-    Require(ReadAll(save / "save00.bin") == zelda.Save00, "crash left save00.bin changed");
+    Require(ReadAll(save / "save00.bin") == saveBundle.Save00, "crash left save00.bin changed");
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1078,16 +1074,16 @@ void TestSaveWriteIsAtomic() {
         Require(DirectoriesStartingWith(save.parent_path() / "savedata-backups", "incompleto-").size() == 1U,
                 "the interrupted write was not kept aside");
         const uint32_t file = f.OpenFile(archive, "save00.bin", 3U);
-        Require(f.Read(file, 0U, kZeldaSaveSize) == zelda.Save00, "recovered save is not the old one");
+        Require(f.Read(file, 0U, kSlotSaveSize) == saveBundle.Save00, "recovered save is not the old one");
         f.Write(file, 0U, fresh);
         f.Flush(file);
         Require(ReadAll(save / "save00.bin") == fresh, "Flush did not commit");
         // ControlArchive also commits (SM3DL sequence: write, flush, commit).
-        const auto again = Pattern(kZeldaSaveSize, 0xB7U);
+        const auto again = Pattern(kSlotSaveSize, 0xB7U);
         f.Write(file, 0U, again);
         f.Commit(archive);
         Require(ReadAll(save / "save00.bin") == again, "ControlArchive did not commit");
-        const auto last = Pattern(kZeldaSaveSize, 0xC9U);
+        const auto last = Pattern(kSlotSaveSize, 0xC9U);
         f.Write(file, 0U, last);
         f.Close(file);
         Require(ReadAll(save / "save00.bin") == last, "Close did not commit");
@@ -1103,9 +1099,9 @@ void TestSaveWriteIsAtomic() {
 void TestInterruptedCommitIsFinished() {
     const auto root = FreshRoot("troca");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
-    const auto committed = Pattern(kZeldaSaveSize, 0x5AU);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
+    const auto committed = Pattern(kSlotSaveSize, 0x5AU);
     // (a) crashed after deleting the old one and before the final rename.
     fs::remove(save / "save00.bin");
     WriteAll(save / "save00.bin.sm3dl-new", committed);
@@ -1119,7 +1115,7 @@ void TestInterruptedCommitIsFinished() {
         Require(ListTree(save) == std::vector<std::string>{"save00.bin", "save03.bin", "save04.bin", "system.dat"},
                 "commit leftovers inside the save");
         const uint32_t file = f.OpenFile(archive, "save00.bin", 1U);
-        Require(f.Read(file, 0U, kZeldaSaveSize) == committed, "finished commit not visible");
+        Require(f.Read(file, 0U, kSlotSaveSize) == committed, "finished commit not visible");
     }
     fs::remove_all(root);
 }
@@ -1130,9 +1126,9 @@ void TestSaveBackupBeforeFirstWrite() {
     const auto root = FreshRoot("backup");
     const auto save = root / "savedata";
     const auto backups = root / "savedata-backups";
-    const ZeldaSave zelda;
-    zelda.Write(save);
-    const auto first = Pattern(kZeldaSaveSize, 0x01U), second = Pattern(kZeldaSaveSize, 0x02U);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
+    const auto first = Pattern(kSlotSaveSize, 0x01U), second = Pattern(kSlotSaveSize, 0x02U);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1142,16 +1138,16 @@ void TestSaveBackupBeforeFirstWrite() {
         f.Write(file, 0U, second);
         f.Close(file);
         const uint32_t system = f.OpenFile(archive, "system.dat", 3U);
-        auto data = zelda.System;
+        auto data = saveBundle.System;
         data[0] = 0xEFU;
         f.Write(system, 0U, data);
         f.Close(system);
     }
     auto generations = Generations(backups);
     Require(generations.size() == 1U, "one backup generation per run");
-    Require(ReadAll(generations[0] / "save00.bin") == zelda.Save00,
+    Require(ReadAll(generations[0] / "save00.bin") == saveBundle.Save00,
             "backup does not hold the version before the run");
-    Require(ReadAll(generations[0] / "system.dat") == zelda.System, "system.dat backup");
+    Require(ReadAll(generations[0] / "system.dat") == saveBundle.System, "system.dat backup");
     Require(!fs::exists(generations[0] / "save03.bin"), "untouched file was backed up");
     {
         DirFs f(save);
@@ -1163,7 +1159,7 @@ void TestSaveBackupBeforeFirstWrite() {
     generations = Generations(backups);
     Require(generations.size() == 2U && ReadAll(generations[1] / "save00.bin") == second,
             "second run did not back up the first run's result");
-    Require(ReadAll(generations[0] / "save00.bin") == zelda.Save00, "older generation changed");
+    Require(ReadAll(generations[0] / "save00.bin") == saveBundle.Save00, "older generation changed");
     fs::remove_all(root);
 }
 
@@ -1172,8 +1168,8 @@ void TestSaveBackupBeforeFirstWrite() {
 void TestFormatNeverDeletesSave() {
     const auto root = FreshRoot("formato");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
     {
         DirFs f(save);
         Require(f.GetFormatInfo() == 0U, "legacy save answered NotFormatted (the game would format it)");
@@ -1182,9 +1178,9 @@ void TestFormatNeverDeletesSave() {
         Require(f.FormatSaveData() == 0U, "FormatSaveData");
         Require(fs::is_directory(save) && fs::is_empty(save), "format did not leave an empty save");
         const auto moved = DirectoriesStartingWith(root / "savedata-backups", "format-");
-        Require(moved.size() == 1U && ReadAll(moved[0] / "save00.bin") == zelda.Save00 &&
-                    ReadAll(moved[0] / "save04.bin") == zelda.Save04 &&
-                    ReadAll(moved[0] / "system.dat") == zelda.System,
+        Require(moved.size() == 1U && ReadAll(moved[0] / "save00.bin") == saveBundle.Save00 &&
+                    ReadAll(moved[0] / "save04.bin") == saveBundle.Save04 &&
+                    ReadAll(moved[0] / "system.dat") == saveBundle.System,
                 "FormatSaveData deleted the save instead of moving it to the backups");
         Require(f.GetFormatInfo() == 0U && f.Word(2) == 0x10U * 512U && f.Word(4) == 16U,
                 "formatted layout");
@@ -1211,8 +1207,8 @@ void TestFormatNeverDeletesSave() {
 void TestDeleteFileKeepsBackup() {
     const auto root = FreshRoot("apagar");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1221,9 +1217,9 @@ void TestDeleteFileKeepsBackup() {
         Require(f.DeleteFile(archive, "save03.bin") == 0xC8804470U, "second delete must be FileNotFound");
     }
     const auto generations = Generations(root / "savedata-backups");
-    Require(generations.size() == 1U && ReadAll(generations[0] / "save03.bin") == zelda.Save03,
+    Require(generations.size() == 1U && ReadAll(generations[0] / "save03.bin") == saveBundle.Save03,
             "deleted save file was not kept in the backups");
-    Require(ReadAll(save / "save00.bin") == zelda.Save00, "other slots changed");
+    Require(ReadAll(save / "save00.bin") == saveBundle.Save00, "other slots changed");
     fs::remove_all(root);
 }
 
@@ -1232,10 +1228,10 @@ void TestDeleteFileKeepsBackup() {
 // does not prevent the restore.
 void TestSavestateSavePathsAreRelative() {
     const auto root = FreshRoot("savestate");
-    const ZeldaSave zelda;
-    zelda.Write(root / "a" / "savedata");
-    zelda.Write(root / "b" / "savedata");
-    WriteAll(root / "b" / "savedata" / "save00.bin", Pattern(kZeldaSaveSize, 0x77U));
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(root / "a" / "savedata");
+    saveBundle.Write(root / "b" / "savedata");
+    WriteAll(root / "b" / "savedata" / "save00.bin", Pattern(kSlotSaveSize, 0x77U));
     nlohmann::json snapshot;
     uint32_t file = 0U, archive = 0U;
     {
@@ -1253,7 +1249,7 @@ void TestSavestateSavePathsAreRelative() {
         std::string error;
         const bool restored = f.Host.RestoreState(snapshot, f.Process, &error);
         Require(restored, "restore with another save folder: " + error);
-        Require(f.Read(file, 0U, kZeldaSaveSize) == Pattern(kZeldaSaveSize, 0x77U),
+        Require(f.Read(file, 0U, kSlotSaveSize) == Pattern(kSlotSaveSize, 0x77U),
                 "restored handle does not read the new folder");
     }
     fs::remove_all(root);
@@ -1310,19 +1306,19 @@ void TestArchiveContainmentLexical() {
     // PC it is relative to the cwd, which points to a temporary folder).
     const auto previous = fs::current_path();
     fs::current_path(root);
-    const ZeldaSave zelda;
-    zelda.Write("sdmc:/switch/x/savedata");
+    const MultiSlotSave saveBundle;
+    saveBundle.Write("sdmc:/switch/x/savedata");
     {
         DirFs f(fs::path("sdmc:/switch/x/savedata"));
         const uint32_t archive = f.OpenArchive();
         Require(f.DeleteFile(archive, "save03.bin") == 0U, "DeleteFile with a sdmc:/ root");
         Require(f.DeleteFile(archive, "save03.bin") == 0xC8804470U, "missing file with a sdmc:/ root");
         const uint32_t file = f.OpenFile(archive, "save00.bin", 3U);
-        f.Write(file, 0U, Pattern(kZeldaSaveSize, 0x99U));
+        f.Write(file, 0U, Pattern(kSlotSaveSize, 0x99U));
         f.Close(file);
     }
     Require(!fs::exists("sdmc:/switch/x/savedata/save03.bin") &&
-                ReadAll("sdmc:/switch/x/savedata/save00.bin") == Pattern(kZeldaSaveSize, 0x99U) &&
+                ReadAll("sdmc:/switch/x/savedata/save00.bin") == Pattern(kSlotSaveSize, 0x99U) &&
                 Generations("sdmc:/switch/x/savedata-backups").size() == 1U,
             "sdmc:/ root end to end");
     fs::current_path(previous);
@@ -1334,14 +1330,14 @@ void TestHorizonRenameCommit() {
     SetCtrSaveRenameFailsOnExistingForTesting(true);
     const auto root = FreshRoot("horizon");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
     WriteAll(root / "origem.bin", {1, 2, 3});
     WriteAll(root / "destino.bin", {9});
     Require(ReplaceCtrSaveFile(root / "origem.bin", root / "destino.bin") &&
                 ReadAll(root / "destino.bin") == std::vector<uint8_t>{1, 2, 3} && !fs::exists(root / "origem.bin"),
             "replace with Horizon rename semantics");
-    const auto fresh = Pattern(kZeldaSaveSize, 0x3CU);
+    const auto fresh = Pattern(kSlotSaveSize, 0x3CU);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1387,14 +1383,14 @@ void TestBackupPruneKeepsOnlyCopies() {
 // other title resolves there (the default argv of the NRO passes that path).
 void TestTitleSaveLayout() {
     const fs::path sm3dl("sdmc:/switch/sm3dl/savedata");
-    for (const uint64_t id : {0x0004000000033400ULL, 0x0004000000033500ULL, 0x0004000000033600ULL}) {
+    for (const uint64_t id : {0x0004000000053F00ULL, 0x0004000000054000ULL, 0x0004000000054100ULL}) {
         Require(CtrSwitchSaveDataDirectory(true, id) == sm3dl, "save path changed");
         Require(ResolveCtrTitleSaveDataDirectory(sm3dl, true, id) == sm3dl, "SM3DL save path redirected");
     }
     Require(CtrSwitchSaveDataDirectory(false, 0x0004000000053F00ULL) ==
                 fs::path("sdmc:/switch/sm3dl/0004000000053f00/savedata"),
             "generic title layout");
-    for (const uint64_t id : {0x0004000000053F00ULL, 0ULL, 0x0004000000033500ULL, 0xFFFFFFFFFFFFFFFFULL}) {
+    for (const uint64_t id : {0x0004000000053F00ULL, 0ULL, 0x0004000000099900ULL, 0xFFFFFFFFFFFFFFFFULL}) {
         for (const fs::path requested : {sm3dl, fs::path("sdmc:/switch/sm3dl/savedata/"),
                                          fs::path("sdmc:/switch/sm3dl/savedata/sub"),
                                          fs::path("sdmc:/switch/sm3dl"),
@@ -1411,15 +1407,15 @@ void TestTitleSaveLayout() {
                     fs::path("sdmc:/switch/sm3dl/savedata-mario"),
             "unrelated folders must not be redirected");
     // By title id (the NRO's window): SM3DL's releases and a run without an
-    // id keep the folder; another title (Mario Kart 7) gets its own.
+    // id keep the folder; another title gets its own.
     for (const uint64_t id : {0x0004000000053F00ULL, 0x0004000000054000ULL, 0x0004000000054100ULL}) {
         Require(ResolveCtrTitleSaveDataDirectory(sm3dl, std::optional<uint64_t>{id}) == sm3dl,
                 "SM3DL save path redirected by its id");
     }
     Require(ResolveCtrTitleSaveDataDirectory(sm3dl, std::optional<uint64_t>{}) == sm3dl,
             "a run without a title id left the SM3DL folder");
-    Require(ResolveCtrTitleSaveDataDirectory(sm3dl, std::optional<uint64_t>{0x0004000000030700ULL}) ==
-                fs::path("sdmc:/switch/sm3dl/0004000000030700/savedata"),
+    Require(ResolveCtrTitleSaveDataDirectory(sm3dl, std::optional<uint64_t>{0x0004000000099900ULL}) ==
+                fs::path("sdmc:/switch/sm3dl/0004000000099900/savedata"),
             "another title by its id kept the SM3DL save folder");
     Require(CtrSaveFormatPath("sdmc:/switch/sm3dl/savedata/") == fs::path("sdmc:/switch/sm3dl/savedata.format") &&
                 CtrSaveBackupRoot("sdmc:/switch/sm3dl/savedata/") ==
@@ -1532,7 +1528,7 @@ struct FileSizeLimit {
     void (*previousHandler)(int) = nullptr;
 };
 #endif
-const std::vector<std::string> kZeldaFiles{"save00.bin", "save03.bin", "save04.bin", "system.dat"};
+const std::vector<std::string> kSlotFiles{"save00.bin", "save03.bin", "save04.bin", "system.dat"};
 // All regular files of all generations YYYYMMDD-HHMMSS[-n].
 std::vector<fs::path> BackupFiles(const fs::path& backups) {
     std::vector<fs::path> files;
@@ -1555,8 +1551,8 @@ void TestWholeFileWriteSkipsTheCopy() {
 #if defined(__linux__)
     const auto root = FreshRoot("escrita_inteira");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
     // Small files, so each write below is one request (the fixture sends at
     // most 1 KB per request; the game writes its save in one request).
     const auto small = Pattern(512U, 0x21U);
@@ -1599,7 +1595,7 @@ void TestWholeFileWriteSkipsTheCopy() {
         // A large save written in 1 KB requests (the fixture's way): the first
         // request covers only the start, so the copy is made as before.
         file = f.OpenFile(archive, "save00.bin", 3U);
-        const auto chunked = Pattern(kZeldaSaveSize, 0x3DU);
+        const auto chunked = Pattern(kSlotSaveSize, 0x3DU);
         f.Write(file, 0U, chunked);
         f.Close(file);
         Require(temporaryCopies == 2U, "a save written in parts did not copy the old save first");
@@ -1614,8 +1610,8 @@ void TestFailedWriteIsNotCommitted() {
     const auto root = FreshRoot("escrita_falha");
     const auto save = root / "savedata";
     const auto backups = root / "savedata-backups";
-    const ZeldaSave zelda;
-    zelda.Write(save);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1623,20 +1619,20 @@ void TestFailedWriteIsNotCommitted() {
         uint32_t file = f.OpenFile(archive, "save00.bin", 3U);
         Require(f.TryWrite(file, 0U, Pattern(1024U, 0xA1U)) == 0U, "first chunk");
         {
-            FileSizeLimit full(kZeldaSaveSize);
+            FileSizeLimit full(kSlotSaveSize);
             Require(f.TryWrite(file, 5000U, Pattern(1024U, 0xB2U)) != 0U, "write past the limit succeeded");
         }
         f.TryClose(file);
-        Require(ReadAll(save / "save00.bin") == zelda.Save00,
+        Require(ReadAll(save / "save00.bin") == saveBundle.Save00,
                 "Close committed a transaction whose Write failed (partial save installed)");
-        Require(ListTree(save) == kZeldaFiles, "failed transaction left journal files inside the save");
+        Require(ListTree(save) == kSlotFiles, "failed transaction left journal files inside the save");
         const auto aside = DirectoriesStartingWith(backups, "incompleto-");
         Require(aside.size() == 1U && fs::exists(aside[0] / "save00.bin.sm3dl-tmp"),
                 "failed transaction was not kept in incompleto-*");
         // The next transaction starts from the old save, not from the temporary with the error.
         file = f.OpenFile(archive, "save00.bin", 3U);
-        Require(f.Read(file, 0U, kZeldaSaveSize) == zelda.Save00, "new transaction saw the failed writes");
-        const auto fresh = Pattern(kZeldaSaveSize, 0x2EU);
+        Require(f.Read(file, 0U, kSlotSaveSize) == saveBundle.Save00, "new transaction saw the failed writes");
+        const auto fresh = Pattern(kSlotSaveSize, 0x2EU);
         f.Write(file, 0U, fresh);
         f.Close(file);
         Require(ReadAll(save / "save00.bin") == fresh, "transaction after a failed one did not commit");
@@ -1644,25 +1640,25 @@ void TestFailedWriteIsNotCommitted() {
         file = f.OpenFile(archive, "save03.bin", 3U);
         f.Write(file, 0U, Pattern(1024U, 0x31U));
         {
-            FileSizeLimit full(kZeldaSaveSize);
+            FileSizeLimit full(kSlotSaveSize);
             Require(f.TryWrite(file, 5000U, Pattern(1024U, 0x32U)) != 0U, "write past the limit succeeded");
         }
         Require(f.TryFlush(file) != 0U, "Flush of a failed transaction answered success");
-        Require(ReadAll(save / "save03.bin") == zelda.Save03, "Flush committed a failed transaction");
+        Require(ReadAll(save / "save03.bin") == saveBundle.Save03, "Flush committed a failed transaction");
         f.TryClose(file);
-        Require(ReadAll(save / "save03.bin") == zelda.Save03, "Close after Flush committed a failed transaction");
+        Require(ReadAll(save / "save03.bin") == saveBundle.Save03, "Close after Flush committed a failed transaction");
         // (c) SetSize fails and the game calls ControlArchive.
         file = f.OpenFile(archive, "save04.bin", 3U);
         f.Write(file, 0U, Pattern(512U, 0x41U));
         {
-            FileSizeLimit full(kZeldaSaveSize);
-            Require(f.TrySetSize(file, 2U * kZeldaSaveSize) != 0U, "SetSize past the limit succeeded");
+            FileSizeLimit full(kSlotSaveSize);
+            Require(f.TrySetSize(file, 2U * kSlotSaveSize) != 0U, "SetSize past the limit succeeded");
         }
         Require(f.TryCommit(archive) != 0U, "ControlArchive with a failed transaction answered success");
-        Require(ReadAll(save / "save04.bin") == zelda.Save04, "ControlArchive committed a failed transaction");
+        Require(ReadAll(save / "save04.bin") == saveBundle.Save04, "ControlArchive committed a failed transaction");
         f.TryClose(file);
-        Require(ReadAll(save / "save04.bin") == zelda.Save04, "Close after ControlArchive committed it");
-        Require(ListTree(save) == kZeldaFiles, "journal files left inside the save");
+        Require(ReadAll(save / "save04.bin") == saveBundle.Save04, "Close after ControlArchive committed it");
+        Require(ListTree(save) == kSlotFiles, "journal files left inside the save");
     }
     fs::remove_all(root);
 #endif
@@ -1676,12 +1672,12 @@ void TestFailedWriteIsNotCommitted() {
 void TestReadOnlyCloseDoesNotCommit() {
     const auto root = FreshRoot("handle_leitura");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
-    const auto fresh = Pattern(kZeldaSaveSize, 0x60U);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
+    const auto fresh = Pattern(kSlotSaveSize, 0x60U);
     const std::vector<uint8_t> firstHalf(fresh.begin(), fresh.begin() + 2048);
     const std::vector<uint8_t> secondHalf(fresh.begin() + 2048, fresh.end());
-    const auto a = Pattern(kZeldaSaveSize, 0x70U), b = Pattern(1024U, 0x71U);
+    const auto a = Pattern(kSlotSaveSize, 0x70U), b = Pattern(1024U, 0x71U);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1691,13 +1687,13 @@ void TestReadOnlyCloseDoesNotCommit() {
         Require(f.Read(reader, 0U, 2048U) == firstHalf, "reader did not see the pending write");
         f.Flush(reader);
         f.Close(reader);
-        Require(ReadAll(save / "save00.bin") == zelda.Save00,
+        Require(ReadAll(save / "save00.bin") == saveBundle.Save00,
                 "Flush/Close of a read-only handle committed another handle's partial write");
         // Two handles writing: only the last one to close commits.
         const uint32_t other = f.OpenFile(archive, "save00.bin", 3U);
         f.Write(other, 2048U, secondHalf);
         f.Close(other);
-        Require(ReadAll(save / "save00.bin") == zelda.Save00,
+        Require(ReadAll(save / "save00.bin") == saveBundle.Save00,
                 "Close of one writer committed while another writer was still pending");
         f.Close(writer);
         Require(ReadAll(save / "save00.bin") == fresh, "last writer's Close did not commit");
@@ -1721,7 +1717,7 @@ void TestReadOnlyCloseDoesNotCommit() {
     {
         DirFs f(save);
         f.OpenArchive();
-        Require(ListTree(save) == kZeldaFiles, "journal files left after the crash");
+        Require(ListTree(save) == kSlotFiles, "journal files left after the crash");
         Require(DirectoriesStartingWith(root / "savedata-backups", "incompleto-").size() == 1U,
                 "pending write was not kept in incompleto-*");
     }
@@ -1735,16 +1731,16 @@ void TestBackupPruneUsesSequence() {
     const auto root = FreshRoot("relogio");
     const auto save = root / "savedata";
     const auto backups = root / "savedata-backups";
-    const ZeldaSave zelda;
-    zelda.Write(save);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
     // 20 old generations with a date in the future (clock set ahead at the time).
     // Seeds 0x80+ so they do not coincide with the fixture save (0x11...).
     for (int index = 0; index < 20; ++index) {
         char name[32];
         std::snprintf(name, sizeof(name), "20270101-0000%02d", index);
-        WriteAll(backups / name / "save00.bin", Pattern(kZeldaSaveSize, static_cast<uint8_t>(0x80 + index)));
+        WriteAll(backups / name / "save00.bin", Pattern(kSlotSaveSize, static_cast<uint8_t>(0x80 + index)));
     }
-    const auto first = Pattern(kZeldaSaveSize, 0xD0U), second = Pattern(kZeldaSaveSize, 0xD1U);
+    const auto first = Pattern(kSlotSaveSize, 0xD0U), second = Pattern(kSlotSaveSize, 0xD1U);
     const auto holding = [&](const std::vector<uint8_t>& bytes) {
         std::vector<fs::path> found;
         for (const auto& generation : Generations(backups))
@@ -1758,12 +1754,12 @@ void TestBackupPruneUsesSequence() {
         f.Write(file, 0U, *bytes);
         f.Close(file);
         Require(Generations(backups).size() == kCtrSaveBackupGenerations, "generation count after prune");
-        Require(holding(bytes == &first ? zelda.Save00 : first).size() == 1U,
+        Require(holding(bytes == &first ? saveBundle.Save00 : first).size() == 1U,
                 "the backup made by this run was pruned (ordered by the date in the name)");
     }
     // The generation of the first run (newer than the 2027 ones by sequence)
     // survives the second; the ones that go are the oldest 2027 ones.
-    Require(holding(zelda.Save00).size() == 1U, "older run's generation pruned before the 2027 ones");
+    Require(holding(saveBundle.Save00).size() == 1U, "older run's generation pruned before the 2027 ones");
     Require(!fs::exists(backups / "20270101-000000") && !fs::exists(backups / "20270101-000001") &&
                 fs::exists(backups / "20270101-000002"),
             "prune did not remove the oldest generations by sequence");
@@ -1787,9 +1783,9 @@ void TestBackupIsVerified() {
     const auto root = FreshRoot("backup_conferido");
     const auto save = root / "savedata";
     const auto backups = root / "savedata-backups";
-    const ZeldaSave zelda;
+    const MultiSlotSave saveBundle;
 #if defined(__linux__)
-    zelda.Write(save);
+    saveBundle.Write(save);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1799,17 +1795,17 @@ void TestBackupIsVerified() {
             Require(f.TryWrite(file, 0U, Pattern(1024U, 0xEEU)) != 0U, "write with a full SD succeeded");
         }
         for (const auto& copy : BackupFiles(backups))
-            Require(copy.filename() == "save00.bin" && ReadAll(copy) == zelda.Save00,
+            Require(copy.filename() == "save00.bin" && ReadAll(copy) == saveBundle.Save00,
                     "truncated backup copy kept in the generation (" + copy.string() + ")");
-        Require(ListTree(save) == kZeldaFiles, "partial journal copy left inside the save");
+        Require(ListTree(save) == kSlotFiles, "partial journal copy left inside the save");
         f.TryClose(file);
-        Require(ReadAll(save / "save00.bin") == zelda.Save00, "save changed after the failed write");
+        Require(ReadAll(save / "save00.bin") == saveBundle.Save00, "save changed after the failed write");
     }
     fs::remove_all(root);
     fs::create_directories(root);
 #endif
     // SD that writes wrong (same size, one byte changed).
-    zelda.Write(save);
+    saveBundle.Write(save);
     SetCtrSaveCopyFaultForTesting([&](const fs::path& destination) {
         // Only the backup copy (the journal's working copy stays in the save).
         if (!CtrPathWithin(backups, destination) || !destination.filename().string().starts_with("save03.bin"))
@@ -1818,7 +1814,7 @@ void TestBackupIsVerified() {
         stream.seekp(100);
         stream.put('\x5A');
     });
-    const auto fresh = Pattern(kZeldaSaveSize, 0x3EU);
+    const auto fresh = Pattern(kSlotSaveSize, 0x3EU);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1829,13 +1825,13 @@ void TestBackupIsVerified() {
     SetCtrSaveCopyFaultForTesting(nullptr);
     Require(ReadAll(save / "save03.bin") == fresh, "write did not commit after a failed backup");
     for (const auto& copy : BackupFiles(backups))
-        Require(ReadAll(copy) == zelda.Save03, "corrupted backup copy kept (" + copy.string() + ")");
+        Require(ReadAll(copy) == saveBundle.Save03, "corrupted backup copy kept (" + copy.string() + ")");
 #if defined(__linux__)
     // REAL crash in the middle of the backup copy (copy cut at 100 bytes and
     // SIGKILL): the leftover never has the file name (the prune would count it as a
     // copy); only <name>.sm3dl-tmp, and the save stays intact.
     fs::remove_all(root);
-    zelda.Write(save);
+    saveBundle.Write(save);
     const pid_t child = fork();
     if (child == 0) {
         SetCtrSaveCopyFaultForTesting([&](const fs::path& destination) {
@@ -1857,7 +1853,7 @@ void TestBackupIsVerified() {
     for (const auto& copy : leftovers)
         Require(copy.filename().string().ends_with(".sm3dl-tmp"),
                 "interrupted backup copy has the file's own name (" + copy.string() + ")");
-    Require(ReadAll(save / "save00.bin") == zelda.Save00, "save changed by the crash during the backup");
+    Require(ReadAll(save / "save00.bin") == saveBundle.Save00, "save changed by the crash during the backup");
 #endif
     fs::remove_all(root);
 }
@@ -1868,9 +1864,9 @@ void TestBackupIsVerified() {
 void TestRecoveryBeforeFirstAccess() {
     const auto root = FreshRoot("recupera_estado");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
-    const auto committed = Pattern(kZeldaSaveSize, 0x8CU);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
+    const auto committed = Pattern(kSlotSaveSize, 0x8CU);
     nlohmann::json snapshot;
     uint32_t file = 0U;
     {
@@ -1887,10 +1883,10 @@ void TestRecoveryBeforeFirstAccess() {
         std::string error;
         const bool restored = f.Host.RestoreState(snapshot, f.Process, &error);
         Require(restored, "restore: " + error);
-        f.Call(file, {0x080200C2U, 0U, 0U, kZeldaSaveSize, (kZeldaSaveSize << 4U) | 0xCU, DirFs::Data});
-        Require(f.Word(1) == 0U && f.Word(2) == kZeldaSaveSize,
+        f.Call(file, {0x080200C2U, 0U, 0U, kSlotSaveSize, (kSlotSaveSize << 4U) | 0xCU, DirFs::Data});
+        Require(f.Word(1) == 0U && f.Word(2) == kSlotSaveSize,
                 "Read after a savestate restore did not find the interrupted commit");
-        Require(ReadAll(save / "save00.bin") == committed && ListTree(save) == kZeldaFiles,
+        Require(ReadAll(save / "save00.bin") == committed && ListTree(save) == kSlotFiles,
                 "restore did not finish the interrupted commit");
     }
     // First access through GetFormatInfo (Mario 3D Land asks before opening).
@@ -1899,7 +1895,7 @@ void TestRecoveryBeforeFirstAccess() {
     {
         DirFs f(save);
         Require(f.GetFormatInfo() == 0U && f.Word(4) == 4U, "GetFormatInfo before recovery");
-        Require(ReadAll(save / "save03.bin") == committed && ListTree(save) == kZeldaFiles,
+        Require(ReadAll(save / "save03.bin") == committed && ListTree(save) == kSlotFiles,
                 "GetFormatInfo did not finish the interrupted commit");
     }
     fs::remove_all(root);
@@ -1914,9 +1910,9 @@ void TestRenameFailureNeverLosesSave() {
     SetCtrSaveRenameFailsOnExistingForTesting(true);
     const auto root = FreshRoot("rename_falha");
     const auto save = root / "savedata";
-    const ZeldaSave zelda;
-    zelda.Write(save);
-    const auto fresh = Pattern(kZeldaSaveSize, 0x9AU), more = Pattern(512U, 0x9BU);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
+    const auto fresh = Pattern(kSlotSaveSize, 0x9AU), more = Pattern(512U, 0x9BU);
     bool failInstall = true, failRollback = false;
     SetCtrSaveRenameFaultForTesting([&](const fs::path& from, const fs::path& to) {
         const auto name = from.filename().string();
@@ -1935,7 +1931,7 @@ void TestRenameFailureNeverLosesSave() {
         Require(ReadAll(save / "save00.bin.sm3dl-new") == fresh, "committed data lost");
         // In the same run the game sees what it committed and does not spoil the .new.
         file = f.OpenFile(archive, "save00.bin", 3U);
-        Require(f.Read(file, 0U, kZeldaSaveSize) == fresh, "Read after a failed install");
+        Require(f.Read(file, 0U, kSlotSaveSize) == fresh, "Read after a failed install");
         Require(f.TryWrite(file, 0U, more) != 0U || ReadAll(save / "save00.bin.sm3dl-new") == fresh,
                 "write after a failed install clobbered the committed .sm3dl-new");
         failInstall = false;  // the SD came back: the next write finishes the swap
@@ -1944,12 +1940,12 @@ void TestRenameFailureNeverLosesSave() {
         auto expected = fresh;
         std::copy(more.begin(), more.end(), expected.begin());
         Require(ReadAll(save / "save00.bin") == expected, "write after recovering the install");
-        Require(ListTree(save) == kZeldaFiles, "journal leftovers after recovering the install");
+        Require(ListTree(save) == kSlotFiles, "journal leftovers after recovering the install");
     }
     // Rename of the new one and the return of the old one fail: the save leaves its place during
     // the run, but the next run installs the .sm3dl-new.
     failInstall = failRollback = true;
-    const auto last = Pattern(kZeldaSaveSize, 0x9CU);
+    const auto last = Pattern(kSlotSaveSize, 0x9CU);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1962,7 +1958,7 @@ void TestRenameFailureNeverLosesSave() {
     {
         DirFs f(save);
         f.OpenArchive();
-        Require(ReadAll(save / "save00.bin") == last && ListTree(save) == kZeldaFiles,
+        Require(ReadAll(save / "save00.bin") == last && ListTree(save) == kSlotFiles,
                 "recovery after a double rename failure");
     }
     // Only the .sm3dl-old is left (destination moved out of the way, no .new): it comes back.
@@ -1970,7 +1966,7 @@ void TestRenameFailureNeverLosesSave() {
     {
         DirFs f(save);
         f.OpenArchive();
-        Require(ReadAll(save / "save04.bin") == zelda.Save04 && ListTree(save) == kZeldaFiles,
+        Require(ReadAll(save / "save04.bin") == saveBundle.Save04 && ListTree(save) == kSlotFiles,
                 "recovery did not put .sm3dl-old back");
     }
     SetCtrSaveRenameFaultForTesting(nullptr);
@@ -1986,8 +1982,8 @@ void TestSessionBackupPreparedBeforeFirstWrite() {
     const auto root = FreshRoot("backup_preparo");
     const auto save = root / "savedata";
     const auto backups = root / "savedata-backups";
-    const ZeldaSave zelda;
-    zelda.Write(save);
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(save);
 
     size_t backupCopies = 0U;
     size_t tempCopies = 0U;
@@ -2011,28 +2007,28 @@ void TestSessionBackupPreparedBeforeFirstWrite() {
     // 1. BackupSaveDataOnOpen backs up existing files on OpenArchive so the
     //    first whole-file write of the session makes zero backup copies and
     //    zero journal-temporary copies.
-    const auto v1 = Pattern(kZeldaSaveSize, 0xA1U);
+    const auto v1 = Pattern(kSlotSaveSize, 0xA1U);
     SetCtrSaveRenameFailsOnExistingForTesting(true);
     {
         DirFs f(save, /*backupOnOpen=*/true);
         const uint32_t archive = f.OpenArchive();
         Require(backupCopies == 4U, "OpenArchive with BackupSaveDataOnOpen did not back up all 4 files");
         const auto gens = Generations(backups);
-        Require(gens.size() == 1U && ReadAll(gens[0] / "save00.bin") == zelda.Save00 &&
-                    ReadAll(gens[0] / "system.dat") == zelda.System,
+        Require(gens.size() == 1U && ReadAll(gens[0] / "save00.bin") == saveBundle.Save00 &&
+                    ReadAll(gens[0] / "system.dat") == saveBundle.System,
                 "OpenArchive backup did not preserve pre-session files");
         backupCopies = 0U;
         tempCopies = 0U;
         const uint32_t file = f.OpenFile(archive, "save00.bin", 3U);
         Require(f.TryWrite(file, 0U, v1) == 0U, "first whole-file write failed");
-        Require(f.Size(file) == kZeldaSaveSize, "post-write size mismatch on whole-file write");
+        Require(f.Size(file) == kSlotSaveSize, "post-write size mismatch on whole-file write");
         f.Flush(file);
         f.Close(file);
         f.Commit(archive);
         Require(backupCopies == 0U, "first write of a session made a backup copy when the backup already existed");
         Require(tempCopies == 0U, "whole-file write made a journal copy");
         Require(ReadAll(save / "save00.bin") == v1, "first write did not commit atomically");
-        Require(ListTree(save) == kZeldaFiles, "journal leftovers after whole-file write commit");
+        Require(ListTree(save) == kSlotFiles, "journal leftovers after whole-file write commit");
     }
     SetCtrSaveRenameFailsOnExistingForTesting(false);
 
@@ -2042,7 +2038,7 @@ void TestSessionBackupPreparedBeforeFirstWrite() {
     //    zero backup copies.
     backupCopies = 0U;
     tempCopies = 0U;
-    const auto v2 = Pattern(kZeldaSaveSize + 256U, 0xB2U);
+    const auto v2 = Pattern(kSlotSaveSize + 256U, 0xB2U);
     {
         DirFs f(save, /*backupOnOpen=*/true);
         f.Host.PrepareSessionSaveBackup();
@@ -2066,14 +2062,14 @@ void TestSessionBackupPreparedBeforeFirstWrite() {
         const auto head = Pattern(128U, 0xC3U);
         Require(f.TryWrite(partial, 0U, head) == 0U, "partial write failed");
         Require(backupCopies == 0U, "partial write of pre-backed-up file made backup copy");
-        Require(f.Size(partial) == kZeldaSaveSize, "stream size wrong after partial write");
+        Require(f.Size(partial) == kSlotSaveSize, "stream size wrong after partial write");
         const auto tail = Pattern(32U, 0xD4U);
-        Require(f.TryWrite(partial, kZeldaSaveSize + 64U, tail) == 0U, "sparse extending write failed");
-        Require(f.Size(partial) == kZeldaSaveSize + 96U, "stream size wrong after sparse extending write");
-        Require(f.TryWrite(partial, kZeldaSaveSize + 512U, {}) == 0U, "zero-byte write past EOF failed");
-        Require(f.Size(partial) == kZeldaSaveSize + 96U, "zero-byte write past EOF changed file size");
+        Require(f.TryWrite(partial, kSlotSaveSize + 64U, tail) == 0U, "sparse extending write failed");
+        Require(f.Size(partial) == kSlotSaveSize + 96U, "stream size wrong after sparse extending write");
+        Require(f.TryWrite(partial, kSlotSaveSize + 512U, {}) == 0U, "zero-byte write past EOF failed");
+        Require(f.Size(partial) == kSlotSaveSize + 96U, "zero-byte write past EOF changed file size");
         f.Close(partial);
-        Require(fs::file_size(save / "save03.bin") == kZeldaSaveSize + 96U,
+        Require(fs::file_size(save / "save03.bin") == kSlotSaveSize + 96U,
                 "committed sparse file size mismatch");
     }
 
@@ -2172,7 +2168,7 @@ int main(int argc, char** argv) {
         {"TestSharedExtDataPlayCoins", TestSharedExtDataPlayCoins},
         {"TestSystemDataArchiveRomFs", TestSystemDataArchiveRomFs},
         {"TestSharedFontRomFsAndRelocation", TestSharedFontRomFsAndRelocation},
-        {"TestLegacyZeldaSaveOpensUnchanged", TestLegacyZeldaSaveOpensUnchanged},
+        {"TestLegacyMultiSlotSaveOpensUnchanged", TestLegacyMultiSlotSaveOpensUnchanged},
         {"TestSaveWriteIsAtomic", TestSaveWriteIsAtomic},
         {"TestInterruptedCommitIsFinished", TestInterruptedCommitIsFinished},
         {"TestSaveBackupBeforeFirstWrite", TestSaveBackupBeforeFirstWrite},

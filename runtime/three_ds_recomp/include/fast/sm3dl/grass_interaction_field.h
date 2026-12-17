@@ -19,7 +19,7 @@ class GrassInteractionField final {
                                    float worldExtent = 1200.0F);
     void Configure(uint32_t resolution, float worldExtent);
     void Update(float deltaSeconds, const InteractiveGrassSettings& settings,
-                const std::optional<GrassInteractor>& link);
+                const std::optional<GrassInteractor>& player);
     void UpdateActors(float deltaSeconds, const InteractiveGrassSettings& settings,
                       std::span<const GrassInteractor> actors);
     [[nodiscard]] std::array<float, 2> Sample(float worldX,

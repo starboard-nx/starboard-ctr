@@ -642,8 +642,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
             return {NativeA32HostAction::Resume};
         }
     }
-    // They only answer success, as in Azahar (fs_user.cpp); MK7 calls both at
-    // boot and ends up in err:f if they fail.
+    // They only answer success, as in Azahar (fs_user.cpp); some titles call
+    // both at boot and fail if they are unimplemented.
     if (event.Detail == kFsInitializeWithSdkVersionRequest) {
         uint32_t descriptor = 0;
         if (memory.Read32(commandBuffer + 8U, &descriptor) &&
@@ -797,7 +797,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                 memory.Read32(words[11] + 4U, &pathReserved0) &&
                 memory.Read32(words[11] + 8U, &pathReserved1) &&
                 // 0: RomFS; 5: update RomFS, the title's own one with no
-                // update installed (Super Smash Bros. for Nintendo 3DS opens it).
+                // update installed (some titles open it directly at boot).
                 (pathType == 0U || pathType == 5U) && pathReserved0 == 0U &&
                 pathReserved1 == 0U;
             const bool opensRomFs = requestsRomFs &&
@@ -1249,8 +1249,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
         // only SD (1) and game card (2) media, and the game card answers
         // GamecardNotInserted. On the SD, the running title's own save is its
         // SaveData archive (Azahar keeps every save on the SD); no other
-        // title's save exists here (NotFormatted). Tomodachi Life asks for
-        // its own (unique id 0x8C4) and for unique id 0x126B at boot.
+        // title's save exists here (NotFormatted). Titles may query
+        // their own unique ID or another title's unique ID at boot.
         bool ownSaveThroughOtherArchive = false;
         if (validStaticBuffer && (archiveId == kFsOtherSaveDataPermittedArchiveId ||
                                   archiveId == kFsOtherSaveDataGeneralArchiveId)) {
@@ -1591,7 +1591,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
     // the folder (CtrSaveFormatPath: no trailing slash, never inside the
     // save). The Switch NRO uses this same folder backend on the sdmc.
     // Different from Azahar on purpose: a legacy save (folder with files and
-    // without .format, like the Zelda one on the Switch or an imported save)
+    // without .format, such as a pre-existing Switch save or an imported save)
     // answers a synthesized format instead of NotFormatted, so the game is
     // never led to format; and FormatSaveData moves the folder to
     // <save>-backups/format-<date> instead of deleting it.

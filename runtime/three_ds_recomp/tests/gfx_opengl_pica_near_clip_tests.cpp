@@ -1,12 +1,12 @@
 // Near-plane clipping of PICA draws in the OpenGL backend, on a real GL
 // context (EGL surfaceless, Mesa; skipped when none is available).
 //
-// Bug seen on the Switch: in first person (the slingshot aim) a huge brown
+// Bug seen on the Switch: during close camera aiming, a huge brown
 // polygon covered half the screen for a moment. GfxRenderingAPIOGL::Init
 // enables GL_DEPTH_CLAMP for the legacy renderer and the PICA path drew with
 // it: GL then skips the near/far clip planes, so a triangle with a vertex
-// between the eye and the near plane (Link's arm, sleeve or the slingshot
-// right in front of the camera) is rasterized whole instead of being clipped
+// between the eye and the near plane (close first-person geometry right in
+// front of the camera) is rasterised whole instead of being clipped
 // as the PICA (and the Vulkan backend) do. The test draws such a triangle
 // through the real GL dialect (TranslatePicaShaderToOpenGl43) with the
 // backend's GL_DEPTH_CLAMP sequence (PicaGlStateCache::DepthClamp) and

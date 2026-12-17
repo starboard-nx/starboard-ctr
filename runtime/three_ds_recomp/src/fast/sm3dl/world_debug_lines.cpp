@@ -77,7 +77,7 @@ std::vector<WorldDebugLineVertex> BuildWorldDebugLineVertices(
         WorldDebugLineVertex vertex;
         // The physical top framebuffer is the logical view turned a quarter:
         // its X is the logical Y, its Y the logical X reversed (checked
-        // against the placed lights' own lighting in Kokiri Forest).
+        // against the placed lights' own lighting in scene captures).
         vertex.ClipFrom = { from[1] + jitterNdc[0] * from[3], -from[0] + jitterNdc[1] * from[3], from[2], from[3] };
         vertex.ClipTo = { to[1] + jitterNdc[0] * to[3], -to[0] + jitterNdc[1] * to[3], to[2], to[3] };
         vertex.Color = line.Color;

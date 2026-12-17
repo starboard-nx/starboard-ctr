@@ -2103,7 +2103,7 @@ void TestMapAppearRamp() {
 }
 
 // Projection rows of a program that multiplies the projection (c86-c89) by
-// the view (c90-c92) itself, as A Link Between Worlds' particle programs do:
+// the view (c90-c92) itself, as particle shader programs can do:
 // MUL/MAD rows into r6-r9, DP4 of the position against them into r10, and a
 // MOV to o0 in a subroutine placed before the main code.
 void TestProjectionTimesViewRows() {

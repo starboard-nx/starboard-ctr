@@ -319,8 +319,7 @@ inline std::filesystem::path CtrExtDataDirectory(const std::filesystem::path& sa
     std::snprintf(lowText, sizeof(lowText), "%08x", low);
     return CtrExtDataBaseDirectory(saveDirectory) / std::to_string(media) / highText / lowText;
 }
-// OpenLinkFile: a second handle to the same file (A Link Between Worlds opens its
-// RomFS this way).
+// OpenLinkFile: a second handle to the same file (used for concurrent RomFS reads).
 constexpr uint32_t kFileOpenLinkFileRequest = 0x080C0000U;
 constexpr uint32_t kFileOpenLinkFileResponse = 0x080C0042U;
 constexpr uint32_t kFileReadRequest = 0x080200C2U;
@@ -334,7 +333,7 @@ constexpr uint32_t kFileSetSizeResponse = 0x08050040U;
 constexpr uint32_t kFileCloseRequest = 0x08080000U;
 constexpr uint32_t kFileCloseResponse = 0x08080040U;
 constexpr uint32_t kFileFlushRequest = 0x08090000U;
-// FSFILE SetPriority / GetPriority (A Link Between Worlds sets its RomFS file's).
+// FSFILE SetPriority / GetPriority (title file I/O priority requests).
 constexpr uint32_t kFileSetPriorityRequest = 0x080A0040U;
 constexpr uint32_t kFileSetPriorityResponse = 0x080A0040U;
 constexpr uint32_t kFileGetPriorityRequest = 0x080B0000U;

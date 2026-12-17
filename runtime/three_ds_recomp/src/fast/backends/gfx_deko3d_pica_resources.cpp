@@ -72,7 +72,7 @@ bool DecodeBaseLevelForUpscale(uint8_t nativeFormat, uint32_t width, uint32_t he
     if (draw.WidescreenPlacement != 0U) {
         return true;
     }
-    // Detect NW4C / Grezzo / 3DS 2D layouts, menus, HUD, title logos, and full-screen
+    // Detect NW4C / 3DS 2D layouts, menus, HUD, title logos, and full-screen
     // postcards drawn with an orthographic projection in c0-c3 or c4-c7.
     const auto hasOrthoAt = [&](size_t rowOffset) noexcept -> bool {
         const size_t byteOffset = Sm3dl::kPicaPackedVertexFloatOffset + rowOffset * Sm3dl::kPicaPackedVec4Bytes;

@@ -48,11 +48,11 @@ constexpr uint64_t kEvictAfterCollections = 600;
 constexpr VkDeviceSize kVertexArenaBytes = 96ULL << 20;
 constexpr VkDeviceSize kIndexArenaBytes = 64ULL << 20;
 // Scratch budgets of one cascade update. Peaks (Interpolated2x, 8 cascades
-// from 4 units): Field 77k references / 145 KB triangle swap, Sheik copy
+// from 4 units): Field 77k references / 145 KB triangle swap, dense scene copy
 // 192k / 371 KB; BudgetOverflows reports an update that exceeded either.
 // Bricks per bake is a throttle, not a limit: voxels whose brick could not be
 // allocated stay uninitialized and are baked by later updates of the cascade
-// (Field asks up to 15.4k bricks on the first bake, Sheik copy 35k).
+// (Field asks up to 15.4k bricks on the first bake, dense scene copy 35k).
 constexpr uint32_t kMaxReferences = 2U << 20;
 constexpr uint32_t kTriangleSwapBytes = 4U << 20;
 constexpr uint32_t kMaxBricksPerBake = 1U << 14;

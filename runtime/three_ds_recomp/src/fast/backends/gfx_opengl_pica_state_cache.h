@@ -176,9 +176,9 @@ struct State {
 // the eye and the near plane (PICA clip z > 0 with w > 0) is rasterized with
 // its depth clamped to the near value instead of being clipped. The PICA
 // clips there (as do the Vulkan backend, depthClampEnable = false, and the
-// GL dialect's z_gl = -2z - w mapping, which assumes clipping), so in first
-// person - Link's arm and sleeve right in front of the camera, the
-// slingshot aim - a huge polygon covered half the screen on the Switch.
+// GL dialect's z_gl = -2z - w mapping, which assumes clipping), so for close
+// first-person geometry right in front of the camera (e.g. an arm or held
+// item during aiming), a huge polygon covered half the screen on the Switch.
 // PICA draws therefore run with the clamp off; the legacy path gets it back
 // before its next draw (RestoreLegacyVertexArray). Kept outside State: no
 // one else touches GL_DEPTH_CLAMP, so Invalidate() must not forget it.

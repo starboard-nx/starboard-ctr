@@ -711,9 +711,9 @@ std::optional<NativeA32HostResult> NativeA32CtrHostServices::HandleAptAppletRequ
     case kAptCheckNew3dsRequest:
     case kAptGetApplicationRunningModeRequest: {
         // A New 3DS answers only a process with a New 3DS memory type: the kit
-        // gives one to a title that runs only on a New 3DS (Xenoblade Chronicles
-        // 3D halts in an endless loop when GetTargetPlatform says Old 3DS). Every
-        // other title sees an Old 3DS, as with Azahar's New 3DS setting off.
+        // gives one to a title that requires a New 3DS (otherwise GetTargetPlatform
+        // can loop forever expecting New 3DS). Every other title sees an Old 3DS,
+        // as with Azahar's New 3DS setting off.
         uint32_t appMemType = 0;
         if (!memory.Read32(kConfigAppMemTypeAddress, &appMemType)) {
             return std::nullopt;
@@ -721,7 +721,7 @@ std::optional<NativeA32HostResult> NativeA32CtrHostServices::HandleAptAppletRequ
         const uint32_t isNew3ds = appMemType >= 6U ? 1U : 0U;
         if (header == kAptGetApplicationRunningModeRequest) {
             // The application is registered: 1 Old 3DS, 2 New 3DS (Azahar's
-            // ApplicationRunningMode; Super Smash Bros. asks at boot).
+            // ApplicationRunningMode).
             const uint32_t mode = isNew3ds != 0U ? 2U : 1U;
             return reply(kAptGetApplicationRunningModeResponse, {kResultSuccess, mode},
                          ":GetApplicationRunningMode:" + std::to_string(mode));

@@ -36,7 +36,7 @@ namespace {
 // Linear direct radiance, depth and world normals of one presented sample:
 // the current inputs of the GI dispatch and, one sample later, its histories.
 // The radiance is the guide's direct light only (native scene directionals,
-// key, dynamic lights): ambient and fill are baked into OoT's colours and
+// key, dynamic lights): ambient and fill are baked into the title's colours and
 // would be bounced twice.
 // Rays that leave the scene receive nothing: sky and ambient light are baked
 // into the native colour, not GI sources.
@@ -661,7 +661,7 @@ bool BrixelizerGiPass::Trace(BrixelizerGiInstance& instance, VkCommandBuffer com
     dispatch.startCascade = BrixelizerScene::kMergedCascadeBase;
     dispatch.endCascade = BrixelizerScene::kMergedCascadeBase + BrixelizerScene::kCascadeCount - 1;
     // Native world units, relative to the finest voxel. A push-off below one
-    // voxel let rays re-hit their own surface (Link lit his surroundings with
+    // voxel let rays re-hit their own surface (the player lit his surroundings with
     // his own colour); a tight solve epsilon missed thin native geometry.
     dispatch.rayPushoff = BrixelizerScene::kBaseVoxelSize;
     dispatch.sdfSolveEps = BrixelizerScene::kBaseVoxelSize * 0.5F;

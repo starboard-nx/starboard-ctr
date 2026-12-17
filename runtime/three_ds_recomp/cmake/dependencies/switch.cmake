@@ -84,7 +84,7 @@ find_library(DEKO3D_LIBRARY deko3d
 # Debug variant (libdeko3dd): validates every call and reports GPU faults
 # (page fault address, method error, timeout) through the device's debug
 # callback into logs/deko3d.txt. The release one aborts without a word
-# (p6c: "User Break" leaving Link's house). On while the backend is being
+# (e.g. "User Break" on scene transitions). On while the backend is being
 # brought up; off for performance measurements.
 option(SM3DL_DEKO3D_DEBUG "Link the deko3d debug library (libdeko3dd; diagnosis, slower)" OFF)
 if(SM3DL_DEKO3D_DEBUG)

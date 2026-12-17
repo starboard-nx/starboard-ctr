@@ -358,7 +358,7 @@ void NativeA32WindowSession::Setup() {
                  Sm3dlNativeGame::ParseGuestMemoryRanges(dumpMemory).size());
   }
   // Frame boundary by title profile. SM3DL keeps using the usual PCs
-  // and the host gets no provider (null FrameBoundary): Zelda the same.
+  // and the host gets no provider (null FrameBoundary) on generic titles too.
   frameBoundaryProvider =
       Sm3dlNativeGame::MakeFrameBoundaryProvider(titleProfile);
   if (frameBoundaryProvider->Source() ==

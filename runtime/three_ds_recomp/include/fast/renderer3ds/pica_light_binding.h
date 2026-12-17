@@ -80,9 +80,9 @@ struct PicaNativeLightSource {
 };
 
 inline constexpr uint32_t kMaximumPicaScenePointLights = 32U;
-// Scene point-light groups: 0 Navi, 1 fairies, 2 flames (lights the title
+// Scene point-light groups: 0 primary companion, 1 secondary emitters, 2 flames (lights the title
 // draws as flames but never registers: torches, fire objects).
-// Navi, fairies, flames, and the architecture's light (room torches, lava,
+// Primary companion, secondary emitters, flames, and the architecture's light (room torches, lava,
 // windows, shafts, glows).
 inline constexpr uint32_t kPicaScenePointLightGroups = 4U;
 

@@ -133,7 +133,7 @@ def ctr_memory_layout(exheader: bytes) -> tuple[int, int, int, int]:
     # The Old 3DS system mode: bits 4-7 of byte 0x20E (ARM11 flag0). Byte 0x20D holds the
     # New 3DS system mode, which is not used: the runtime reports an Old 3DS (as Azahar does
     # with its New 3DS setting off), and a title with a New 3DS mode also has an Old 3DS mode
-    # (Luigi's Mansion: New 3DS 1, Old 3DS 0). starboard-recomp's kit tools read the same byte.
+    # (some titles have New 3DS mode 1 next to Old 3DS mode 0). starboard-recomp's kit tools read the same byte.
     memory_mode = exheader[0x20E] >> 4
     if memory_mode >= len(CTR_MEMORY_REGION_SIZES):
         raise ValueError(f"unsupported CTR memory mode {memory_mode}")
@@ -259,7 +259,7 @@ def build_manifest(
 
     process_name = exheader[0:8].split(b"\0", 1)[0].decode("ascii", "strict")
     # ARM11 local system capabilities: program id. The runtime selects the
-    # title profile by it (ctr_title_profile.h); SM3DL = 0x00040000000334/5/600.
+    # title profile by it (ctr_title_profile.h); SM3DL = 0x0004000000053F00 / 54000 / 54100.
     title_id = struct.unpack_from("<Q", exheader, 0x200)[0]
     segments = [
         {

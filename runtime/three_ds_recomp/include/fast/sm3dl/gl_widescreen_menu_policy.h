@@ -22,7 +22,7 @@ namespace Fast::Sm3dl {
 // With the top screen's target widened, the GL backend only put in a centered 5:3 canvas
 // (native aspect ratio) the draws that the runtime assigns to the `Ui` domain (HUD, text boxes,
 // pause pages inside the scene). Outside the game itself (title screen, file select, name
-// entry, Normal/Master Quest choice) the domain is `Unknown`/`Scene` and everything was
+// entry, version/mode choice) the domain is `Unknown`/`Scene` and everything was
 // stretched 16:9/5:3 (~6.7% wider), including the bottom menu that TopScreen relocates to the
 // top screen. This policy recognizes these 2D draws from the PICA state itself and puts them in
 // the same centered canvas:
@@ -39,7 +39,7 @@ namespace Fast::Sm3dl {
 //
 // In addition, a perspective draw placed in the 5:3 canvas whose frustum the projection hook
 // widened (measured anisotropy = 1/factor) would be squeezed; for such a draw the viewport is
-// widened by the same factor around the center (3D models in the menus: Link in Equipment,
+// widened by the same factor around the centre (3D models in menus,
 // rotating items), clipped to the canvas.
 //
 // Read once: on the Switch from sdmc:/switch/sm3dl/config/widescreen_menus ("0" turns it off;
@@ -316,7 +316,7 @@ inline constexpr std::int32_t kGlWidescreenCornerHeight = 40; // lines
     return placement;
 }
 
-// Textures of the relocated bottom screen (file select, Normal/Master Quest choice, name
+// Textures of the relocated bottom screen (file select, mode choice, name
 // entry) sampled with GL_NEAREST on magnification.
 // The menu is built from atlas pieces drawn one texel per native pixel (orthographic 320x240,
 // anisotropy 1): at the 3DS resolution each pixel falls on the center of a texel and the

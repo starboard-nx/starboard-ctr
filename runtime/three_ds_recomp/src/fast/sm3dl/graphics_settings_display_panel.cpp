@@ -112,7 +112,7 @@ bool GraphicsSettingsPanel::DrawMotionSettings(GraphicsSettings& settings, const
     changed |= ImGui::Checkbox("Extended draw distance", &settings.ExtendedDrawDistance);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Draws and updates actors up to 5x farther, spawns bush, rock and tree groups farther "
-                          "away and removes the Kokiri fade. Distant actors keep moving, so gameplay can differ "
+                          "away and removes the near-camera distance fade. Distant actors keep moving, so gameplay can differ "
                           "from the original.");
 
     return changed;

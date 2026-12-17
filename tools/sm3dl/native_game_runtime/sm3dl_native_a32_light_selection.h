@@ -2,11 +2,11 @@
 
 // Chooses, once per captured native frame, which of the candidate scene point
 // lights the renderer receives, and how strongly: the economy of the Modern
-// scene lights. Groups 0 and 1 (Navi and the fairies,
+// scene lights. Groups 0 and 1 (primary companion and secondary emitters,
 // the title's own lights) always pass. The added lights (flames, architecture)
-// are ranked by their light at Link, fade out with distance, keep their slot
+// are ranked by their light at the player, fade out with distance, keep their slot
 // against a slightly stronger challenger, fade in and out instead of popping,
-// and are dimmed together when their sum at Link would be excessive.
+// and are dimmed together when their sum at the player would be excessive.
 
 #include "fast/renderer3ds/pica_light_binding.h"
 
@@ -21,7 +21,7 @@ namespace Sm3dlNativeGame {
 struct NativeSceneLightSelectionSettings {
     // Added lights per frame (of the renderer's 32 slots).
     uint32_t MaximumAddedLights = 16U;
-    // Full light within this distance of Link (from the light's reach), none
+    // Full light within this distance of the player (from the light's reach), none
     // beyond the far distance; both grow with the reach.
     float FullDistance = 1200.0F;
     float FadeDistance = 800.0F;
@@ -29,7 +29,7 @@ struct NativeSceneLightSelectionSettings {
     float Hysteresis = 1.2F;
     // Fade in / out per captured frame (30 per second).
     float FadeStep = 0.15F;
-    // The added lights' summed luminance at Link above which they are dimmed
+    // The added lights' summed luminance at the player above which they are dimmed
     // together; attack (dimming) and release (recovering) per frame.
     float Ceiling = 3.0F;
     float Attack = 0.3F;
@@ -69,7 +69,7 @@ private:
 
 // The light a scene point gives at a point for the brightness ceiling: its
 // colour's luminance times the square of the renderer's 1 - d^2 / r^2, so a
-// light whose edge just reaches Link counts little.
+// light whose edge just reaches the player counts little.
 [[nodiscard]] float ScenePointLightAt(const Fast::Renderer3ds::PicaScenePointLight& light,
                                       const std::array<float, 3>& at) noexcept;
 

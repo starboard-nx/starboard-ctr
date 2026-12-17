@@ -21,7 +21,7 @@ static PicaSceneWaterBody Body(float minX, float minZ, float maxX, float maxZ, f
 int main() {
     int checks = 0;
     PicaSceneWaterBodies bodies;
-    // Zora's Domain (live boxes): the upper pools and the main pool.
+    // Multi-tier water scene (live boxes): the upper pools and the main pool.
     bodies.Bodies[0] = Body(-348, -1746, 205, -966, 877);
     bodies.Bodies[1] = Body(205, -1746, 1052, -1226, 877);
     bodies.Bodies[2] = Body(-1262, -1068, 1218, 350, 0);
@@ -98,26 +98,26 @@ int main() {
         for (const auto& ring : field.Rings()) count += ring.Strength >= strength ? 1U : 0U;
         return count;
     };
-    PicaWaterMover link{7, {0.0F, 60.0F, -500.0F}, 15.0F, 50.0F};
-    field.Advance(1.0F, &link, 1, bodies);
+    PicaWaterMover mover{7, {0.0F, 60.0F, -500.0F}, 15.0F, 50.0F};
+    field.Advance(1.0F, &mover, 1, bodies);
     expect(live(0.01F) == 0U, "above the water: no ring");
-    link.Base[1] = -30.0F;
-    field.Advance(1.1F, &link, 1, bodies);
+    mover.Base[1] = -30.0F;
+    field.Advance(1.1F, &mover, 1, bodies);
     expect(live(1.0F) == 1U, "entering: a splash");
-    link.Base[0] = 4.0F;
-    field.Advance(1.2F, &link, 1, bodies);
+    mover.Base[0] = 4.0F;
+    field.Advance(1.2F, &mover, 1, bodies);
     expect(live(0.01F) == 1U, "less than the spacing: nothing more");
-    link.Base[0] = 20.0F;
-    field.Advance(1.3F, &link, 1, bodies);
+    mover.Base[0] = 20.0F;
+    field.Advance(1.3F, &mover, 1, bodies);
     expect(live(0.01F) == 2U, "travelling: a ring");
-    field.Advance(2.5F, &link, 1, bodies);
+    field.Advance(2.5F, &mover, 1, bodies);
     expect(live(0.01F) == 3U && live(0.25F) == 2U, "at rest: a faint ring");
-    link.Base[1] = -200.0F;
-    field.Advance(2.6F, &link, 1, bodies);
+    mover.Base[1] = -200.0F;
+    field.Advance(2.6F, &mover, 1, bodies);
     expect(live(0.01F) == 3U, "under the water: none");
-    field.Advance(4.45F, &link, 1, bodies);
+    field.Advance(4.45F, &mover, 1, bodies);
     expect(live(0.01F) == 1U, "rings die after their lifetime");
-    field.Advance(1.0F, &link, 1, bodies);
+    field.Advance(1.0F, &mover, 1, bodies);
     expect(live(0.01F) == 0U, "time going back restarts");
     PicaWaterMover outside{8, {5000.0F, -10.0F, 0.0F}, 15.0F, 50.0F};
     expect(!PicaWaterRippleField::CrossesSurface(outside, bodies), "outside every footprint");

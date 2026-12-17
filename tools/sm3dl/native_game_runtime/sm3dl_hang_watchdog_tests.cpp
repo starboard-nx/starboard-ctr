@@ -371,7 +371,7 @@ void TestGuestPointerRegisters() {
                 HangWatch::LooksLikeGuestAddress(0x1FF82000U) && HangWatch::LooksLikeGuestAddress(0x3FFFFFFCU) &&
                 !HangWatch::LooksLikeGuestAddress(0x40000000U) && !HangWatch::LooksLikeGuestAddress(0xFFFFFFFFU),
             "guest address range");
-    // Luigi's Mansion's stuck loop: r10 is the object, r0 an element of it;
+    // Example stuck loop: r10 holds the object, r0 an element of it;
     // r4 is a counter, r13 the stack, r15 the code.
     const uint32_t registers[16] = {0x08123400U, 0U, 0U, 0U, 3U, 0U, 0U, 0U,
                                     0U, 0U, 0x08120000U, 0x08123400U, 0U, 0x0FFFFE80U, 0x00126744U, 0x0011375CU};

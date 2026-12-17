@@ -42,7 +42,7 @@ void NativeSceneLightSelector::Select(std::span<const PicaScenePointLight> candi
     mStats = {};
     mStats.Candidates = static_cast<uint32_t>(candidates.size());
 
-    // Distance level of an added light: 1 near Link, 0 beyond the fade,
+    // Distance level of an added light: 1 near the player, 0 beyond the fade,
     // measured from its reach (a wide light counts from its edge).
     const auto level = [&](const PicaScenePointLight& light) {
         if (!player) return 1.0F;
@@ -66,7 +66,7 @@ void NativeSceneLightSelector::Select(std::span<const PicaScenePointLight> candi
         if (std::any_of(added.begin(), added.end(), [&](const Entry& e) { return same(e.Light); })) continue;
         const float l = level(light);
         if (!(l > 0.0F) || !(light.Radius > 0.0F)) continue;
-        // Its light at Link (falling with distance over its reach), so a wide
+        // Its light at the player (falling with distance over its reach), so a wide
         // dim light and a near bright one compare by what they give.
         float score = Luminance(light.Color) * l;
         if (player) {
@@ -101,7 +101,7 @@ void NativeSceneLightSelector::Select(std::span<const PicaScenePointLight> candi
     // Lights gone from the candidates disappear at once (their source ended).
     std::erase_if(mStates, [&](const auto& entry) { return entry.second.SeenFrame != mFrame; });
 
-    // Exposure: the added lights' summed light at Link above the ceiling dims
+    // Exposure: the added lights' summed light at the player above the ceiling dims
     // them together, quickly, and recovers slowly.
     float sum = 0.0F;
     if (player)

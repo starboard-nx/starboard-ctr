@@ -21,7 +21,7 @@ $screenshotPath = Join-Path $artifactRoot "native-game.bmp"
 $summaryPath = Join-Path $artifactRoot "native-game-summary.json"
 $transitionCheckpoint = Join-Path `
     "I:\sm3dl_work\native_game\checkpoints" `
-    "timing_link_house_11800.sm3dlsav"
+    "timing_scene_transition_11800.sm3dlsav"
 $environmentNames = @(
     "SM3DL_VULKAN_VALIDATION",
     "SM3DL_GRAPHICS_AO",

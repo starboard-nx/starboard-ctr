@@ -302,7 +302,7 @@ void HandWritten() {
         Require(run.Stop == CtrThumbStop::InstructionLimit && state.r[0] == 3U && (state.cpsr & 0x20U) != 0U,
                 "CPS and the T bit");
     }
-    // The ALBW entry pattern: ARM BLX <imm> lands on a Thumb routine that ends with BX LR.
+    // Typical entry pattern: ARM BLX <imm> lands on a Thumb routine that ends with BX LR.
     {
         FakeMemory memory = Program({0xB510, 0x2000, 0xBD10}); // push {r4, lr}; movs r0, #0; pop {r4, pc}
         GuestState state = At(kCode | 1U);

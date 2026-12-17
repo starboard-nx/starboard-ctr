@@ -81,7 +81,7 @@ fi
 }
 
 # 2. Extract raw dump (.3ds/.cci/.cia/.cxi) once natively if needed (stamp-cached).
-# Set ANY_TITLE=1 when bringing up another 3DS title (e.g. ALBW) outside kit/supported.json.
+# Set ANY_TITLE=1 when bringing up another 3DS title outside kit/supported.json.
 EXTRACT_ARGS=(--supported "$REPO/kit/supported.json")
 AOT_EXTRA_ARGS=()
 if [ "${ANY_TITLE:-0}" = "1" ]; then

@@ -88,8 +88,8 @@ struct alignas(16) PicaSurfaceLightingUniforms {
     std::array<std::array<float, 4>, kMaximumPicaSceneDirectionalLights> SceneDirectionalColors{};
     std::array<PicaScenePointLightUniforms, kMaximumPicaScenePointLights> ScenePoints{};
     // Gains of the direct light that seeds global illumination: native scene
-    // directionals, added key light, dynamic lights (native local lights,
-    // Navi and fairies). Written by the renderer; zero publishes no source.
+    // directionals, added key light, dynamic lights (native local lights and
+    // companion/secondary point lights). Written by the renderer; zero publishes no source.
     std::array<float, 4> GlobalIlluminationSources{};
     // Point-shadow parameters and atlas of the assigned rows (zero: none).
     std::array<float, 4> PointShadow{};

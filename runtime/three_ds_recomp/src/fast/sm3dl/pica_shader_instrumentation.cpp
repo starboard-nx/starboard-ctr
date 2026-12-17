@@ -1319,7 +1319,7 @@ vec3 pica_surface_shadow(int slot) {
     // write mask (pica_nri_pipeline_state). Guides are cleared only with the
     // native colour, so a draw that leaves location 2 unwritten keeps the
     // value of an earlier presented sample: an interpolated sample showed the
-    // previous sample's reflectivity and reactivity on the ground Link had
+    // previous sample's reflectivity and reactivity on the ground the player had
     // just left. Such draws write the neutral baseline.
     if ((HasPicaShaderInstrumentationFeature(request.RequestedFeatures,
                                              PicaShaderInstrumentationFeature::ReflectionMaterialGuide) ||

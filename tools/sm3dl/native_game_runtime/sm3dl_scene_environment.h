@@ -89,7 +89,7 @@ struct SceneEnvironmentProfile {
   bool operator==(const SceneEnvironmentProfile &) const = default;
 };
 
-// Where Link is, for placing a light: world position and facing (degrees).
+// Where the player is, for placing a light: world position and facing (degrees).
 struct ScenePlayerPlacement {
   std::array<float, 3> Position{};
   float Yaw = 0.0F;

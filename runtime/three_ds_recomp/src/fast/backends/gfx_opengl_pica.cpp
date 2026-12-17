@@ -2642,7 +2642,7 @@ void GfxRenderingAPIOGL::ShutdownNativePica() noexcept {
 void GfxRenderingAPIOGL::InvalidateLegacyStateAfterPica() noexcept {
     // The PICA path binds its own vertex array object and leaves it bound.
     // Every legacy (Fast3D) draw after it - the host UI overlay: TopScreen
-    // hearts, rupee counter, item icons - would otherwise set its attribute
+    // hearts, currency counter, item icons - would otherwise set its attribute
     // pointers on the PICA VAO, inheriting the per-instance divisors of PICA
     // fixed attributes (one value for the whole quad: transparent or flat
     // sprites) and silently invalidating the PICA attribute cache. Restore the

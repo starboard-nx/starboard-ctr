@@ -93,7 +93,7 @@ enum class GlobalIlluminationResolution : uint8_t { Half, Quarter };
 // Screen-space GI transport and quality (docs/SM3DL_SCREEN_SPACE_GI.md,
 // "M5"): per pixel and frame Sections stratified sections of Sectors visibility
 // sectors, RadialCandidates per side on the metric radial schedule; radius R and
-// thickness tau in OoT scene units (provisional until open point 2 measures
+// thickness tau in native scene units (provisional until open point 2 measures
 // the scale); temporal accumulation and the a-trous filter levels; the work
 // scale of the guide extent (this mode's own; GlobalIllumination.Resolution is
 // Brixelizer GI's) and the highlight clamp (largest J per channel, 0 off).
@@ -120,8 +120,8 @@ struct GlobalIlluminationSettings {
     float DiffuseIntensity = 1.0F;
     // Sources of the bounced light (gains on their direct light): the native
     // scene directionals, the added key light, and the dynamic lights (native
-    // local lights, Navi and fairies). Ambient and fill light are never
-    // sources: OoT bakes them into the native colour.
+    // local lights, primary companion and secondary emitters). Ambient and fill light are never
+    // sources: the title bakes them into the native colour.
     float SceneLight = 1.0F;
     float KeyLight = 1.0F;
     float DynamicLights = 1.0F;
@@ -365,7 +365,7 @@ struct GraphicsSettings {
     bool VSync = true;
     float FovMultiplier = 1.0F;
     // Actors at 5x the native distance, native foliage groups spawned
-    // farther and the Kokiri fade removed. Off keeps the title's ranges.
+    // farther and near-camera distance fade removed. Off keeps the title's ranges.
     bool ExtendedDrawDistance = false;
     InteractiveGrassSettings Grass;
     InteractiveGrassSettings GrassSavedPreset;

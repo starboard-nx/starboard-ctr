@@ -37,7 +37,7 @@ int main() {
         expect(ClassifyPicaSurfaceAppearance(blend, true, true) == A::Relightable, "fully lit surface");
         checks += 3;
     }
-    // Additive light keeps its appearance, lit or not (Kakariko windows, Temple of Time shafts, torch flames).
+    // Additive light keeps its appearance, lit or not (lit windows, light shafts, torch flames).
     for (const auto& blend : {additive, additiveOne})
         for (bool vertexLit : {false, true})
             for (bool fragmentLit : {false, true}) {

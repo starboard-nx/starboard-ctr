@@ -201,7 +201,7 @@ NativeA32HostResult NativeA32CtrHostServices::OpenFsDirectory(
 
 // Azahar SaveDataArchive::CreateDirectory: an existing file or directory
 // gives DirectoryAlreadyExists, a missing parent PathNotFound, a file in the
-// path UnexpectedFileOrDirectory. Mario Kart 7 creates its extdata folders.
+// path UnexpectedFileOrDirectory. Titles use this to create extdata folders.
 NativeA32HostResult NativeA32CtrHostServices::CreateFsDirectory(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
     const std::optional<std::string>& sessionType, uint32_t commandBuffer,

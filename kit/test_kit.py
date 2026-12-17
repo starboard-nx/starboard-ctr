@@ -159,7 +159,7 @@ def _wrap_cia(ncch: bytes, *, encrypted: bool = False) -> bytes:
 
 class TitleIdentityBoundaryTests(unittest.TestCase):
     """Shared runtime code takes a title's SD folder, file names and name from
-    StarboardCtr::TitleHooks, so a second port (ALBW) never writes into the
+    StarboardCtr::TitleHooks, so a second port never writes into the
     sm3dl folder or shows SM3DL's name. Only the files below may spell them."""
 
     # The title hook defaults, SM3DL's own hooks, the SD root of code that runs
@@ -2465,6 +2465,193 @@ class PrebuiltKitSupportTests(unittest.TestCase):
             self.assertIn("SM3DL_KIT_TOOLS_BIN", text, cmake_rel)
         nr_text = (REPO_DIR / "CMake/sm3dl/native_runtime.cmake").read_text(encoding="utf-8")
         self.assertIn("SM3DL_WHOLE_AOT_RUST_CPP", nr_text)
+
+
+def _fnv1a64(text: str) -> int:
+    """Compute the 64-bit FNV-1a digest matching starboard_kit_tools."""
+    h = 0xCBF29CE484222325
+    for byte in text.encode("utf-8"):
+        h ^= byte
+        h = (h * 0x0100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+# Opaque 64-bit FNV-1a hashes of restricted non-public or unrelated third-party
+# title identifiers so public CI catches accidental leaks without embedding
+# plaintext identifiers in source.
+_FORBIDDEN_TOKEN_HASHES = frozenset({
+    0x06B3F3409FA3CA0E, 0x07154E48176B5FFF, 0x07FB1A19175C197A, 0x0DF08C4A091E6913,
+    0x0DF596118C006EAE, 0x138B77E41F2C2D78, 0x1A0C9F1921CE32D5, 0x1CA192E424705AE3,
+    0x1F098CFBED5233DC, 0x235749B2B3B757FD, 0x258F998D86D2D610, 0x25C8940C26AE5FA1,
+    0x2E6168E42E9CF3B9, 0x3584DA067AA389EB, 0x3683B85F59200F5A, 0x3731412934CB8AEC,
+    0x3BEA02BD2D97BEFC, 0x41361849CA145CF1, 0x42BEC3982CD9F610, 0x4626DB9AF0EB3DF8,
+    0x4870CCA4D1304B67, 0x49F7CC5F087D65AD, 0x4A4CB349CF5963DC, 0x4D180049287CF2A9,
+    0x4FE0C268B1AB9CB2, 0x5362EE49D49DC7A7, 0x5C448F9CA6F3E942, 0x6BDD3FCBCD86C031,
+    0x6E512453829A06AC, 0x70BD346CEF3C36F9, 0x729CE5E456B19270, 0x77477549EF92BA0E,
+    0x7BB320E45BF5F63B, 0x8167359C2C4917D9, 0x8167489C2C493822, 0x81674B9C2C493D3B,
+    0x84905E83AAD1EE23, 0x8ABA5ABEAB4AC05E, 0x8B85F96A3D793A7E, 0x8DE0DC8674FDA417, 0x8E1EBD967E729539,
+    0x8ED3BE7E89D57A30, 0x910D09414D236F6E, 0x9734F89683B6F904, 0x98DF54163A3E9D4A,
+    0x9E981396878991EF, 0xA1F5EF163F83A435, 0xA5D015674266205A, 0xB043190F371FB6D0,
+    0xB33D28D32651AD49, 0xB959540F3C641A9B, 0xC3A1ECFB7C91BFEA, 0xC49665314A5F254B,
+    0xC4F4F399381753DE, 0xC7082DFCD304E686, 0xCCB881CB06CE59C4, 0xCDB69F1A8350AC7E,
+    0xCDFA0C6CAE834426, 0xCF0FA60324DC708A, 0xD0AA017B690DB9A8, 0xD22FE8A2A31D33E4,
+    0xD233E8A2A3211CBB, 0xD41B9CCB0AA0F2AF, 0xE647F2CB152983E5, 0xE731D55CDDA9F4B2,
+    0xEC02FC611815F6C7, 0xEDBED60F5A30415D, 0xFAA9DEA300523F3C, 0xFC70BCD1194DDB48,
+    0xFDD7B4A2BBF04EB0,
+})
+
+_FORBIDDEN_BIGRAM_HASHES = frozenset({
+    0x0821E3CC7F8C7C81, 0x150659CF4E6D3606, 0x1D7423BD3F26A763, 0x1E2C819A0509F5F3,
+    0x290CD75A66F0C755, 0x3E1FCBFB380A74E0, 0x43775AC27F419C70, 0x4A7B47255A2EC6E9,
+    0x52F5EDBC20E6674C, 0x56F88C61D67587EC, 0x576A43DA5C71B034, 0x5D97FDB6353AE09B,
+    0x5E9F3DA123ADC297, 0x63A82882FC15B60C, 0x63F923080E00CD0F, 0x64B9C04A365A1ACF,
+    0x74BDBA6B64DC53C1, 0x75096314F6C04C71, 0x79D5763A87994C81, 0x7C4608BFB78CCE1B,
+    0x9B29CDD55CE8A438, 0xA9E1497F0AC3D024, 0xABB41BDABAEFF48A, 0xAE7346647C55FDF6,
+    0xB55F91DC16C26957, 0xB962309900D0870A, 0xC6A5299B01D9C955, 0xC6B8002BEE67BC72,
+    0xC7ECC63746E2B7C4, 0xC99BCDCAE7C2BE68, 0xCD7BED7F1F33BBF0, 0xDBB89A0C683FEC42,
+    0xDC7B32D1E8048805, 0xDCFDB10401A17F64, 0xDF913601D3BAE73B, 0xE723617F2DA37D0B,
+    0xE8E6A4A818265948, 0xEB0EA94C42DC07AB, 0xEB9AE7558529708D, 0xED2292C99312E19B,
+    0xF35801EB519DB9F6, 0xF9101FADD5B34D98,
+})
+
+_PRIVACY_SCAN_EXTENSIONS = frozenset({
+    ".h", ".hpp", ".c", ".cpp", ".cc", ".inc", ".glsl",
+    ".py", ".sh", ".ps1", ".cmake", ".txt", ".md", ".json", ".yml", ".yaml",
+})
+
+_ASCII_ALNUM_RUN_RE = re.compile(r"[A-Za-z0-9]+")
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
+_HEX_UNDERSCORE_RUN_RE = re.compile(r"[0-9A-Fa-f_]+")
+
+
+def _tokenise_ascii_words(text: str) -> list[str]:
+    words: list[str] = []
+    for chunk in _ASCII_ALNUM_RUN_RE.findall(text):
+        for part in _CAMEL_BOUNDARY_RE.split(chunk):
+            words.append(part.lower())
+    return words
+
+
+def _scan_text_for_forbidden_hashes(
+    text: str,
+    token_hashes: frozenset[int] = _FORBIDDEN_TOKEN_HASHES,
+    bigram_hashes: frozenset[int] = _FORBIDDEN_BIGRAM_HASHES,
+) -> list[str]:
+    reasons: list[str] = []
+    words = _tokenise_ascii_words(text)
+    for word in words:
+        if _fnv1a64(word) in token_hashes:
+            reasons.append("matched restricted identifier token")
+            continue
+        if word.startswith("0x"):
+            hex_part = word[2:]
+            trimmed_int = hex_part.rstrip("ul")
+            if (hex_part and _fnv1a64(hex_part) in token_hashes) or (
+                trimmed_int and _fnv1a64(trimmed_int) in token_hashes
+            ):
+                reasons.append("matched restricted identifier token")
+    for first, second in zip(words, words[1:]):
+        if _fnv1a64(f"{first} {second}") in bigram_hashes:
+            reasons.append("matched restricted identifier phrase")
+    for run in _HEX_UNDERSCORE_RUN_RE.findall(text):
+        compact = run.replace("_", "").lower()
+        if len(compact) == 16 and _fnv1a64(compact) in token_hashes:
+            reasons.append("matched restricted 64-bit title ID")
+    return reasons
+
+
+class PrivacyGuardTests(unittest.TestCase):
+    def test_fnv1a64_matches_reference_vectors(self):
+        self.assertEqual(_fnv1a64(""), 0xCBF29CE484222325)
+        self.assertEqual(_fnv1a64("foobar"), 0x85944171F73967E8)
+
+    def test_privacy_guard_detects_synthetic_patterns(self):
+        synthetic_tokens = frozenset({
+            _fnv1a64("canaryalpha"),
+            _fnv1a64("delta"),
+            _fnv1a64("0000123456789abc"),
+            _fnv1a64("00998877"),
+        })
+        synthetic_bigrams = frozenset({
+            _fnv1a64("echo foxtrot"),
+        })
+        self.assertEqual(
+            _scan_text_for_forbidden_hashes(
+                "clean baseline comment", synthetic_tokens, synthetic_bigrams
+            ),
+            [],
+        )
+        self.assertIn(
+            "matched restricted identifier token",
+            _scan_text_for_forbidden_hashes(
+                "// camelDeltaCase 0x00998877U", synthetic_tokens, synthetic_bigrams
+            ),
+        )
+        self.assertIn(
+            "matched restricted identifier phrase",
+            _scan_text_for_forbidden_hashes(
+                "prefix echo_foxtrot suffix", synthetic_tokens, synthetic_bigrams
+            ),
+        )
+        self.assertIn(
+            "matched restricted 64-bit title ID",
+            _scan_text_for_forbidden_hashes(
+                "const uint64_t id = 0x0000_1234_5678_9ABCULL;",
+                synthetic_tokens,
+                synthetic_bigrams,
+            ),
+        )
+
+    def test_repo_contains_no_private_or_third_party_title_references(self):
+        git_result = subprocess.run(
+            ["git", "-C", str(REPO_DIR), "ls-files"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if git_result.returncode == 0:
+            candidate_rels = git_result.stdout.splitlines()
+        else:
+            candidate_rels = [
+                p.relative_to(REPO_DIR).as_posix()
+                for p in REPO_DIR.rglob("*")
+                if p.is_file()
+            ]
+
+        violations: list[str] = []
+        scanned = 0
+        for rel in candidate_rels:
+            rel_path = Path(rel)
+            if not rel_path.parts:
+                continue
+            if rel_path.parts[0] == "LICENSES" or "third_party" in rel_path.parts:
+                continue
+            if (
+                rel_path.suffix.lower() not in _PRIVACY_SCAN_EXTENSIONS
+                and rel_path.name != "CMakeLists.txt"
+            ):
+                continue
+            full_path = REPO_DIR / rel_path
+            if not full_path.is_file():
+                continue
+            raw = full_path.read_bytes()
+            if b"\x00" in raw:
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            scanned += 1
+            for reason in _scan_text_for_forbidden_hashes(rel) + _scan_text_for_forbidden_hashes(text):
+                violations.append(f"{rel}: {reason}")
+
+        self.assertGreater(scanned, 1000, "unexpectedly few files scanned by privacy guard")
+        self.assertEqual(
+            violations,
+            [],
+            "restricted third-party or non-public title references detected:\n"
+            + "\n".join(violations[:25]),
+        )
 
 
 if __name__ == "__main__":

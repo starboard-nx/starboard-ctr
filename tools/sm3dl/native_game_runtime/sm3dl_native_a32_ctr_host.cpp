@@ -816,8 +816,8 @@ bool NativeA32CtrHostServices::CloseHandle(uint32_t handle) {
 }
 
 // The kernel gives an object's resource limit count back when the object is
-// destroyed (Azahar's Event, Mutex, Semaphore and Timer destructors). Majora's
-// Mask 3D opens ir:USER again and again and creates events each time: without
+// destroyed (Azahar's Event, Mutex, Semaphore and Timer destructors). Some titles
+// open ir:USER repeatedly and create events each time: without
 // this, CreateEvent fails once the event limit is used up.
 void NativeA32CtrHostServices::ReleaseObjectResource(const KernelObject& object) {
     std::optional<size_t> resource;
@@ -1291,8 +1291,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             --mConfig.ResourceCurrentValues[kResourceThread];
         }
         // The kernel releases the mutexes of a thread that exits (Azahar's
-        // ReleaseThreadMutexes) and a waiter takes them. Kid Icarus: Uprising
-        // stops a worker that waits on a mutex an exited thread held.
+        // ReleaseThreadMutexes) and a waiter takes them, unblocking any
+        // worker waiting on a mutex an exited thread held.
         for (const auto& record : mHandles) {
             if (record.Object && record.Object->Type.starts_with("mutex:") &&
                 record.Object->OwnerThreadId == context.ThreadId) {
@@ -1390,7 +1390,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
         const HandleRecord* memoryBlock = LookupHandle(state.r[0]);
         // Address 0: the kernel picks the address of the block's own memory.
         // The shared font lives at the address APT:GetSharedFont returns (its
-        // pointers are relocated there); Tomodachi Life's SDK maps it this way.
+        // pointers are relocated there); some titles map it this way.
         const bool kernelAddress = state.r[1] == 0U;
         const bool fontBlock = memoryBlock != nullptr && memoryBlock->Object->Type == "shared_memory:apt_font";
         const uint32_t address = kernelAddress && fontBlock ? kCtrSharedFontAddress : state.r[1];
@@ -2408,11 +2408,11 @@ bool IsStubEventHandleCommand(std::string_view service, uint32_t command) noexce
     // cecd GetCecInfoEventHandle and GetChangeStateEventHandle (Azahar cecd.cpp).
     if (service == "cecd:u" || service == "cecd:s") return command == 0x000FU || command == 0x0010U;
     // ir:USER GetReceiveEvent, GetSendEvent and GetConnectionStatusEvent (Azahar
-    // ir_user.cpp): no Circle Pad Pro connects. Kid Icarus: Uprising waits on the
+    // ir_user.cpp): no Circle Pad Pro connects; some titles wait on the
     // connection status event.
     if (service == "ir:USER") return command >= 0x000AU && command <= 0x000CU;
     // nfc GetActivateEvent and GetDeactivateEvent (Azahar nfc.cpp): no amiibo is
-    // placed. Xenoblade Chronicles 3D asks for the activate event.
+    // placed; some titles ask for the activate event.
     if (service == "nfc:u" || service == "nfc:m") return command == 0x000BU || command == 0x000CU;
     return false;
 }
@@ -2420,8 +2420,8 @@ bool IsStubEventHandleCommand(std::string_view service, uint32_t command) noexce
 std::optional<uint32_t> StubReplyValue(std::string_view service, uint32_t command) noexcept {
     if (service.starts_with("stub:")) service.remove_prefix(5U);
     // cecd GetCecdState: Azahar's cecd.cpp answers NdmStatusIdle (1). The
-    // zeroed reply is NdmStatusWorking (0): Yo-kai Watch stops cecd and then
-    // asks for the state every frame until cecd is idle.
+    // zeroed reply is NdmStatusWorking (0), which can cause a polling caller
+    // to stop cecd and spin every frame waiting for cecd to become idle.
     if ((service == "cecd:u" || service == "cecd:s") && command == 0x000EU) return 1U;
     return std::nullopt;
 }
@@ -2445,7 +2445,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleStubServiceRequest(
     const std::string key = service + ":" + std::to_string(command);
     const uint64_t count = ++mStubServiceCallCounts[key];
     // Event-handle getters: the zeroed reply would give the guest handle 0,
-    // which its next wait rejects (Mario Kart 7 waits on the cecd:u event in a
+    // which its next wait rejects (some titles wait on the cecd:u event in a
     // worker thread). These answer with an event that is never signaled, as
     // Azahar's cecd.cpp does while no StreetPass data arrives.
     const bool eventGetter = IsStubEventHandleCommand(service, command);

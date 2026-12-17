@@ -375,7 +375,7 @@ TEST_F(OverlayFixture, CacheChangesWithMaterialGeometryOrderAndRemoval) {
     EXPECT_FALSE(Bridge.OverlaysFor(Source));
 }
 TEST_F(OverlayFixture, OverlaysThatCannotCoverNeverChangeThePlacement) {
-    // Dusk mist in Hyrule Field: translucent on an alpha path the evaluator
+    // Translucent scene mist on an alpha path the evaluator
     // does not support, its texture scrolling every frame (a new geometry
     // content each time, with a draw identity that does not stay animated).
     Material->NativeSupported = false;

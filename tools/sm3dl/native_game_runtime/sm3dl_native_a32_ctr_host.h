@@ -748,7 +748,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     // UnmapMemoryBlock of a mapped shared block: guest memory cannot drop a
     // region (translated code may hold pointers into it), so the region stays
     // and is reused when a block is mapped again at the same address and size,
-    // as A Link Between Worlds does with the keyboard applet's capture block.
+    // such as with library applet capture blocks.
     struct DormantMapping {
         uint32_t Address = 0;
         uint64_t Size = 0;
