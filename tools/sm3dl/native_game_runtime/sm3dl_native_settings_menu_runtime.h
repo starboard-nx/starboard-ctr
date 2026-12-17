@@ -94,6 +94,10 @@ void DrawTouchFocusHighlight(uint32_t width,
                              CtrLowerScreenRect presentedRect,
                              float strength = 1.0F,
                              float pulseSeconds = 0.0F);
+// Native-styled bottom-right prompt showing the active Settings menu shortcut
+// combo (e.g. L3 + R3, L + R + Plus, L + R + Minus, ZL + ZR + Minus). No-op
+// when strength <= 0.01F or the Settings menu is already open.
+void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool topLeft = false);
 
 // The buttons behind the hints that are held now, one bit per
 // CtrButtonHintKind (1 << kind). A held button's hint is drawn pressed (light
@@ -140,11 +144,25 @@ void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart,
 [[nodiscard]] bool DistanceFogOn();
 // Live HD texture pack decode downscale shift (0 = Full, 1 = Half, 2 = Quarter).
 [[nodiscard]] uint8_t HdTextureScaleShift();
+// Quick savestate controller shortcuts (L3 + L save / L3 + R load). Off by default.
+[[nodiscard]] bool SavestateShortcutsOn();
+// Human-readable label of the currently configured Settings menu shortcut combo.
+[[nodiscard]] const char* MenuShortcutLabel();
+// Monotonic revision bumped whenever a live display-visible setting changes
+// (HUD size, Hide HUD, HUD overlay, Distance fog, FXAA, HD textures, etc.) so
+// the frame loop can refresh the paused background live behind Settings.
+[[nodiscard]] uint64_t LiveDisplayRevision() noexcept;
 // Injects the active control configuration runtime so Controls exposes stick
 // deadzones and interactive controller button mapping.
 void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime);
-// Injects the active save-state library so System exposes save/load state slots.
+// Injects the active save-state library so the Save states tab is shown.
 void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library);
+// Refreshes Save states tab slot occupancy and timestamps from disk.
+void RefreshSavestateSlots();
+// Coordinates the visible "Saving state..." / "Loading state..." banner frame
+// between SettingsMenuRuntime and ServiceSavestateRequests().
+void MarkSavestateBannerShown() noexcept;
+[[nodiscard]] bool ConsumeSavestateBannerShown() noexcept;
 // True while the button-mapping sub-modal is actively capturing a gamepad button.
 [[nodiscard]] bool BindingCaptureActive();
 // Notifies the menu after the host input poll observes binding capture state.

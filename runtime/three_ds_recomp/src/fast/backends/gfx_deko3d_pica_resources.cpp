@@ -531,14 +531,20 @@ uint32_t PicaResources::SamplerSlot(const PicaSamplerKey& key) {
             sampler.borderColor[i].value_f = border[i];
         }
     }
-    if (mAnisotropic && key.MinLinear && key.MagLinear && key.Mip == PicaMipFilter::Linear) {
+    if (mAnisotropic && key.MinLinear && key.MagLinear && key.Mip == PicaMipFilter::Linear &&
+        key.MaxLevel > key.MinLevel) {
         sampler.maxAnisotropy = 4.0F;
+    } else {
+        sampler.maxAnisotropy = 1.0F;
     }
     // The image view starts at MinLevel (GL_TEXTURE_BASE_LEVEL), so the LOD
     // range is relative to it, as in GL.
     sampler.lodClampMin = 0.0F;
     sampler.lodClampMax = static_cast<float>(key.MaxLevel - key.MinLevel);
-    sampler.lodBias = static_cast<float>(key.LodBiasRaw) / 256.0F;
+    // The fragment shader already passes fragment_uniforms.texture_lod_bias[N]
+    // to texture(..., bias) / textureLod(...), so keep sampler lodBias at 0.0F
+    // (matching the Vulkan backend) to avoid applying LOD bias twice.
+    sampler.lodBias = 0.0F;
     DkSamplerDescriptor descriptor;
     dkSamplerDescriptorInitialize(&descriptor, &sampler);
     std::memcpy(&mSamplerDescriptors[slot], &descriptor, sizeof(descriptor));

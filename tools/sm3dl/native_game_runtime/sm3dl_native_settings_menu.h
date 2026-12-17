@@ -22,6 +22,8 @@
 
 #include "starboard_title_hooks.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -36,6 +38,103 @@ namespace Sm3dlNativeGame::SettingsMenu {
 enum class Applies : uint8_t { Now, NextStart };
 
 enum class RowSource : uint8_t { BuiltIn, TitleSetting, TitleCheat };
+
+// Configurable button combination held for Menu::kHoldSeconds (0.5 s) to open
+// and close the in-game settings menu. Persisted in config/menu_combo.
+enum class ShortcutCombo : uint8_t {
+    L3R3 = 0,      // L3 + R3 (default)
+    LRPlus = 1,    // L + R + Plus
+    LRMinus = 2,   // L + R + Minus
+    ZlZrMinus = 3, // ZL + ZR + Minus
+};
+
+[[nodiscard]] inline ShortcutCombo ParseShortcutCombo(std::string_view text) noexcept {
+    while (!text.empty() &&
+           (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1U);
+    }
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1U);
+    }
+    if (text.empty()) return ShortcutCombo::L3R3;
+    std::string lower;
+    lower.reserve(text.size());
+    for (const char ch : text) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    if (lower == "l_r_plus" || lower == "lrplus" || lower == "l+r+plus" || lower == "1") {
+        return ShortcutCombo::LRPlus;
+    }
+    if (lower == "l_r_minus" || lower == "lrminus" || lower == "l+r+minus" || lower == "2") {
+        return ShortcutCombo::LRMinus;
+    }
+    if (lower == "zl_zr_minus" || lower == "zlzrminus" || lower == "zl+zr+minus" || lower == "3") {
+        return ShortcutCombo::ZlZrMinus;
+    }
+    return ShortcutCombo::L3R3;
+}
+
+[[nodiscard]] inline const char* ShortcutComboLabel(ShortcutCombo combo) noexcept {
+    switch (combo) {
+    case ShortcutCombo::L3R3:      return "L3 + R3";
+    case ShortcutCombo::LRPlus:    return "L + R + Plus";
+    case ShortcutCombo::LRMinus:   return "L + R + Minus";
+    case ShortcutCombo::ZlZrMinus: return "ZL + ZR + Minus";
+    }
+    return "L3 + R3";
+}
+
+[[nodiscard]] inline std::optional<std::string> ShortcutComboFileText(ShortcutCombo combo) {
+    switch (combo) {
+    case ShortcutCombo::L3R3:      return std::nullopt;
+    case ShortcutCombo::LRPlus:    return std::string("l_r_plus");
+    case ShortcutCombo::LRMinus:   return std::string("l_r_minus");
+    case ShortcutCombo::ZlZrMinus: return std::string("zl_zr_minus");
+    }
+    return std::nullopt;
+}
+
+// Parses unified HD texture pack setting (0 = Off, 1 = Half, 2 = Full) while
+// preserving 100% backwards compatibility with legacy config/hd_textures
+// ("0"/"1") and config/hd_texture_scale ("full"/"half"/"quarter"/"1"/"2").
+[[nodiscard]] inline int ParseHdTexturePackMode(std::optional<std::string_view> hdTexturesText,
+                                                std::optional<std::string_view> hdTextureScaleText) noexcept {
+    auto trimLower = [](std::string_view sv) {
+        while (!sv.empty() &&
+               (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+            sv.remove_prefix(1U);
+        }
+        while (!sv.empty() &&
+               (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+            sv.remove_suffix(1U);
+        }
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv) {
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        }
+        return out;
+    };
+    if (hdTexturesText.has_value()) {
+        const std::string hd = trimLower(*hdTexturesText);
+        if (!hd.empty()) {
+            if (hd[0] == '0' || hd == "off" || hd == "false") {
+                return 0; // Off
+            }
+            if (hd == "half" || hd == "quarter") {
+                return 1; // Half
+            }
+        }
+    }
+    if (hdTextureScaleText.has_value()) {
+        const std::string sc = trimLower(*hdTextureScaleText);
+        if (sc == "half" || sc == "1" || sc == "quarter" || sc == "2") {
+            return 1; // Half
+        }
+    }
+    return 2; // Full (default)
+}
 
 struct Value {
     std::string Name;                    // shown
@@ -67,6 +166,16 @@ struct Row {
     // Origin of the row (routes TitleHooks::Settings / Cheats callbacks strictly
     // to rows owned by each provider).
     RowSource Source = RowSource::BuiltIn;
+    // Default value index restored by (Y) Reset / (X) Reset all.
+    int DefaultValue = 0;
+    // False for action-only rows (Update, Mii Editor, Button mapping, Save State slots).
+    bool Resettable = true;
+    // True for continuous/stepped horizontal sliders (volume, stick deadzones):
+    // Left/Right clamp at bounds, A does not jump/wrap, and large ranges (> 15
+    // steps) use faster hold-repeat for smooth scrubbing.
+    bool IsSlider = false;
+
+    [[nodiscard]] bool CanReset() const noexcept { return Resettable && Values.size() > 1U; }
 };
 
 struct Buttons {
@@ -78,9 +187,100 @@ struct Buttons {
     bool Right = false;
     bool A = false;
     bool B = false;
-    bool Key = false; // desktop key that opens and closes at once
-    bool L = false;   // unused (kept for source compatibility)
-    bool R = false;   // unused (kept for source compatibility)
+    bool Key = false;   // desktop key that opens and closes at once
+    bool L = false;     // left shoulder (L)
+    bool R = false;     // right shoulder (R)
+    bool X = false;     // X face button (Overwrite / Reset all)
+    bool Y = false;     // Y face button (Delete / Reset row)
+    bool ZL = false;    // left trigger (ZL)
+    bool ZR = false;    // right trigger (ZR)
+    bool Plus = false;  // Plus / Start
+    bool Minus = false; // Minus / Back
+};
+
+enum class ConfirmKind : uint8_t {
+    None = 0,
+    ResetRow,
+    ResetAll,
+    OverwriteSavestate,
+    DeleteSavestate,
+};
+
+// Reusable centered modal confirmation state machine (shared across Reset row,
+// Reset all settings, Overwrite save slot, and Delete save slot). Focus always
+// starts on Cancel (0) so accidental presses never lose data or settings.
+struct ConfirmModalState {
+    enum class Action : uint8_t { Pending, Cancelled, Confirmed };
+
+    ConfirmKind Kind = ConfirmKind::None;
+    size_t TargetRowIndex = 0U;
+    int TargetSlotIndex = -1;
+    std::string Title;
+    std::string Body;
+    std::string ConfirmLabel = "Confirm";
+    bool Destructive = false;
+    int FocusedButton = 0; // 0 = Cancel, 1 = Confirm
+    bool WaitRelease = false;
+    bool PrevLeft = false;
+    bool PrevRight = false;
+    bool PrevA = false;
+    bool PrevB = false;
+
+    [[nodiscard]] bool Open() const noexcept { return Kind != ConfirmKind::None; }
+
+    void Show(ConfirmKind kind, std::string title, std::string body, std::string confirmLabel, bool destructive,
+              size_t rowIndex = 0U, int slotIndex = -1) {
+        Kind = kind;
+        TargetRowIndex = rowIndex;
+        TargetSlotIndex = slotIndex;
+        Title = std::move(title);
+        Body = std::move(body);
+        ConfirmLabel = std::move(confirmLabel);
+        Destructive = destructive;
+        FocusedButton = 0;
+        WaitRelease = true;
+        PrevLeft = PrevRight = PrevA = PrevB = true;
+    }
+
+    void Close() noexcept {
+        Kind = ConfirmKind::None;
+        TargetRowIndex = 0U;
+        TargetSlotIndex = -1;
+        FocusedButton = 0;
+        WaitRelease = false;
+    }
+
+    Action Update(const Buttons& buttons) noexcept {
+        if (!Open()) return Action::Pending;
+        if (WaitRelease) {
+            if (!buttons.A && !buttons.B && !buttons.X && !buttons.Y && !buttons.Left && !buttons.Right) {
+                WaitRelease = false;
+            }
+            PrevLeft = buttons.Left;
+            PrevRight = buttons.Right;
+            PrevA = buttons.A;
+            PrevB = buttons.B;
+            return Action::Pending;
+        }
+        const bool leftEdge = buttons.Left && !PrevLeft;
+        const bool rightEdge = buttons.Right && !PrevRight;
+        const bool aEdge = buttons.A && !PrevA;
+        const bool bEdge = buttons.B && !PrevB;
+        PrevLeft = buttons.Left;
+        PrevRight = buttons.Right;
+        PrevA = buttons.A;
+        PrevB = buttons.B;
+        if (leftEdge) {
+            FocusedButton = 0;
+        } else if (rightEdge) {
+            FocusedButton = 1;
+        } else if (bEdge || buttons.Key) {
+            return Action::Cancelled;
+        } else if (aEdge) {
+            return FocusedButton == 1 ? Action::Confirmed : Action::Cancelled;
+        }
+        return Action::Pending;
+    }
 };
 
 enum class FocusPane : uint8_t { Categories, Settings };
@@ -95,6 +295,9 @@ class Menu {
     static constexpr double kHoldSeconds = 0.5;
     static constexpr double kRepeatDelay = 0.4;
     static constexpr double kRepeatPeriod = 0.1;
+    static constexpr double kSliderRepeatDelay = 0.25;
+    static constexpr double kSliderRepeatPeriod = 0.04;
+    static constexpr size_t kFastSliderStepThreshold = 15U;
 
     Menu() = default;
     explicit Menu(std::vector<Row> rows) : mRows(std::move(rows)) {
@@ -103,11 +306,29 @@ class Menu {
         mFocusPane = HasCategories() ? FocusPane::Categories : FocusPane::Settings;
     }
 
+    void SetShortcutCombo(ShortcutCombo combo) noexcept {
+        if (mShortcutCombo != combo) {
+            mShortcutCombo = combo;
+            mComboSeconds = 0.0;
+            mComboFired = false;
+        }
+    }
+    [[nodiscard]] ShortcutCombo ActiveShortcutCombo() const noexcept { return mShortcutCombo; }
+    [[nodiscard]] bool IsComboHeld(const Buttons& buttons) const noexcept {
+        switch (mShortcutCombo) {
+        case ShortcutCombo::L3R3:      return buttons.L3 && buttons.R3;
+        case ShortcutCombo::LRPlus:    return buttons.L && buttons.R && buttons.Plus;
+        case ShortcutCombo::LRMinus:   return buttons.L && buttons.R && buttons.Minus;
+        case ShortcutCombo::ZlZrMinus: return buttons.ZL && buttons.ZR && buttons.Minus;
+        }
+        return buttons.L3 && buttons.R3;
+    }
+
     // One sample of the buttons; `seconds` since the previous sample.
     // Returns the change this sample made, if any.
     std::optional<Change> Update(const Buttons& buttons, double seconds) {
         std::optional<Change> change;
-        const bool combo = buttons.L3 && buttons.R3;
+        const bool combo = IsComboHeld(buttons);
         bool toggle = false;
         if (combo) {
             mComboSeconds += seconds;
@@ -131,7 +352,7 @@ class Menu {
                 mAdjustSeconds = 0.0;
                 mAdjustRepeats = 0;
             } else {
-                mReleaseWait = buttons.A || buttons.B || (buttons.L3 && buttons.R3);
+                mReleaseWait = buttons.A || buttons.B || buttons.X || buttons.Y || combo;
                 mMoveDirection = 0;
                 mAdjustDirection = 0;
             }
@@ -140,7 +361,7 @@ class Menu {
         }
         // After closing, the game gets no input until the buttons that act
         // in the menu are up: the B that closed it must not reach the game.
-        if (!mOpen && mReleaseWait && !buttons.A && !buttons.B && !(buttons.L3 && buttons.R3)) {
+        if (!mOpen && mReleaseWait && !buttons.A && !buttons.B && !buttons.X && !buttons.Y && !combo) {
             mReleaseWait = false;
         }
         if (mOpen && !mRows.empty()) {
@@ -163,13 +384,18 @@ class Menu {
             mMoveDirection = direction;
             const int adjustDir = buttons.Left == buttons.Right ? 0 : (buttons.Left ? -1 : 1);
             bool adjust = false;
+            const bool fastSlider =
+                !SidebarFocused() && mSelected < mRows.size() &&
+                mRows[mSelected].IsSlider && mRows[mSelected].Values.size() > kFastSliderStepThreshold;
+            const double adjustRepeatDelay = fastSlider ? kSliderRepeatDelay : kRepeatDelay;
+            const double adjustRepeatPeriod = fastSlider ? kSliderRepeatPeriod : kRepeatPeriod;
             if (direction != 0 || adjustDir == 0 || adjustDir != mAdjustDirection) {
                 mAdjustSeconds = 0.0;
                 mAdjustRepeats = 0;
                 adjust = direction == 0 && adjustDir != 0;
             } else {
                 mAdjustSeconds += seconds;
-                const double due = kRepeatDelay + kRepeatPeriod * mAdjustRepeats;
+                const double due = adjustRepeatDelay + adjustRepeatPeriod * mAdjustRepeats;
                 if (mAdjustSeconds >= due - 1.0e-6) {
                     ++mAdjustRepeats;
                     adjust = true;
@@ -202,10 +428,11 @@ class Menu {
             } else if (adjust) {
                 Row& row = mRows[mSelected];
                 if (row.Values.size() > 1U) {
-                    const int maxIndex = static_cast<int>(row.Values.size()) - 1;
-                    const int next = row.Current + adjustDir < 0
-                                         ? 0
-                                         : (row.Current + adjustDir > maxIndex ? maxIndex : row.Current + adjustDir);
+                    const int count = static_cast<int>(row.Values.size());
+                    const int maxIndex = count - 1;
+                    const int next = row.IsSlider
+                                         ? std::clamp(row.Current + adjustDir, 0, maxIndex)
+                                         : (row.Current + adjustDir + count) % count;
                     if (next != row.Current) {
                         row.Current = next;
                         mTouched |= RowBits(row);
@@ -214,7 +441,7 @@ class Menu {
                 }
             } else if (buttons.A && !mPrevious.A) {
                 Row& row = mRows[mSelected];
-                if (!row.Values.empty()) {
+                if (!row.Values.empty() && !row.IsSlider) {
                     row.Current = (row.Current + 1) % static_cast<int>(row.Values.size());
                     mTouched |= RowBits(row);
                     change = Change{mSelected, row.Current};
@@ -349,6 +576,31 @@ class Menu {
         return nullptr;
     }
 
+    // Resets a single resettable row to its DefaultValue. Returns a Change
+    // when the value actually changed (or when forceEmit is true).
+    std::optional<Change> ResetRow(size_t rowIndex, bool forceEmit = false) noexcept {
+        if (rowIndex >= mRows.size()) return std::nullopt;
+        Row& row = mRows[rowIndex];
+        if (!row.CanReset()) return std::nullopt;
+        const int target = std::clamp(row.DefaultValue, 0, static_cast<int>(row.Values.size()) - 1);
+        if (row.Current == target && !forceEmit) return std::nullopt;
+        row.Current = target;
+        mTouched |= RowBits(row);
+        return Change{rowIndex, row.Current};
+    }
+
+    // Resets every visible resettable row across all categories to its default.
+    [[nodiscard]] std::vector<Change> ResetAllVisible() {
+        std::vector<Change> changes;
+        for (size_t i = 0U; i < mRows.size(); ++i) {
+            if (mRows[i].Hidden || !mRows[i].CanReset()) continue;
+            if (auto ch = ResetRow(i); ch.has_value()) {
+                changes.push_back(*ch);
+            }
+        }
+        return changes;
+    }
+
     // The comparison-cycle bits the menu has turned from their configured
     // state: xor them into the cycle's own bits.
     [[nodiscard]] uint32_t MenuBits() const noexcept {
@@ -416,6 +668,7 @@ class Menu {
     FocusPane mFocusPane = FocusPane::Settings;
     bool mOpen = false;
     size_t mSelected = 0;
+    ShortcutCombo mShortcutCombo = ShortcutCombo::L3R3;
     double mComboSeconds = 0.0;
     bool mComboFired = false;
     uint32_t mTouched = 0;
@@ -463,6 +716,8 @@ struct TitleRowPlacement {
             Value{"on", std::string("1"), 0U, 0U},
         };
         row.Configured = row.Current = configuredOn ? 1 : 0;
+        row.DefaultValue = 0;
+        row.Resettable = true;
         return row;
     }
     row.Values.reserve(spec.Options.size());
@@ -504,6 +759,8 @@ struct TitleRowPlacement {
         }
     }
     row.Configured = row.Current = value;
+    row.DefaultValue = 0;
+    row.Resettable = row.Values.size() > 1U;
     return row;
 }
 
@@ -647,6 +904,41 @@ inline bool DispatchTitleHookSettingChange(const Row& row,
         return true;
     }
     return false;
+}
+
+// Radial stick deadzone slider domain (0%..40% in 1% steps, defaulting to 0% so
+// calibrated Switch controllers are never double-deadzoned).
+inline constexpr int32_t kDeadzoneMinPercent = 0;
+inline constexpr int32_t kDeadzoneMaxPercent = 40;
+inline constexpr size_t kDeadzoneStepCount =
+    static_cast<size_t>(kDeadzoneMaxPercent - kDeadzoneMinPercent + 1);
+inline constexpr int32_t kDeadzoneDefaultPercent = 0;
+
+[[nodiscard]] inline int DeadzoneIndexForPercent(int32_t percent) noexcept {
+    return static_cast<int>(std::clamp(percent, kDeadzoneMinPercent, kDeadzoneMaxPercent) - kDeadzoneMinPercent);
+}
+
+[[nodiscard]] inline int32_t DeadzonePercentForIndex(int index) noexcept {
+    return std::clamp(index, 0, static_cast<int>(kDeadzoneStepCount) - 1) + kDeadzoneMinPercent;
+}
+
+[[nodiscard]] inline Row BuildDeadzoneSliderRow(std::string key, std::string label,
+                                                int32_t currentPercent, bool hidden = false) {
+    Row row;
+    row.Key = std::move(key);
+    row.File.clear();
+    row.Label = std::move(label);
+    row.Category = "Controls";
+    row.When = Applies::Now;
+    row.Hidden = hidden;
+    row.IsSlider = true;
+    row.Values.reserve(kDeadzoneStepCount);
+    for (int32_t pct = kDeadzoneMinPercent; pct <= kDeadzoneMaxPercent; ++pct) {
+        row.Values.push_back({std::to_string(pct) + "%", std::nullopt, 0U});
+    }
+    row.Configured = row.Current = DeadzoneIndexForPercent(currentPercent);
+    row.DefaultValue = DeadzoneIndexForPercent(kDeadzoneDefaultPercent);
+    return row;
 }
 
 } // namespace Sm3dlNativeGame::SettingsMenu

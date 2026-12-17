@@ -839,11 +839,12 @@ void TestWindowLayout() {
             Require(!IsCtrLowerScreenWindowPiece(withVertices(bounds, 6U)),
                     "a plain quad at the bouncing frame's place is taken for the window");
         }
-        // The window sliding down while it closes (StreetPass notices,
-        // measured 2026-11-29): frame and shadow below their place.
+        // The window sliding down while it closes (StreetPass notices & Break
+        // reminder modal): frame and shadow below their place up to +48 px.
         for (const auto& bounds : {Element(0.0F, 9.5F, 320.0F, 233.5F), Element(0.0F, 11.7F, 320.0F, 235.8F),
                                    Element(0.0F, 14.4F, 320.0F, 238.4F), Element(0.0F, 16.9F, 320.0F, 240.9F),
-                                   Element(0.0F, 18.0F, 320.0F, 242.0F), Element(-6.4F, 8.0F, 326.4F, 245.5F),
+                                   Element(0.0F, 18.0F, 320.0F, 242.0F), Element(0.0F, 40.0F, 320.0F, 264.0F),
+                                   Element(-6.4F, 8.0F, 326.4F, 245.5F),
                                    Element(-6.4F, 13.2F, 326.4F, 250.6F), Element(-6.4F, 14.3F, 326.4F, 251.7F)}) {
             Require(IsCtrLowerScreenWindowPiece(withVertices(bounds, 24U)),
                     "the window's frame or shadow is not recognized while it closes");
@@ -852,7 +853,7 @@ void TestWindowLayout() {
         // far below the frame's place, all with 24 vertices.
         Require(!IsCtrLowerScreenWindowPiece(withVertices(Element(0.0F, 0.0F, 320.0F, 240.0F), 24U)) &&
                     !IsCtrLowerScreenWindowPiece(withVertices(kMapPanel, 24U)) &&
-                    !IsCtrLowerScreenWindowPiece(withVertices(Element(0.0F, 40.0F, 320.0F, 264.0F), 24U)),
+                    !IsCtrLowerScreenWindowPiece(withVertices(Element(0.0F, 72.0F, 320.0F, 296.0F), 24U)),
                 "something with 24 vertices is taken for a bouncing window");
     }
     Require(ClassifyCtrSingleScreenScene(WindowOverPauseElements()) == CtrSingleScreenScene::Window,
@@ -1229,7 +1230,7 @@ void TestEveryRuleStaysOnScreen() {
             // and slides down while it closes, so it reaches below as well.
             // The tab arrow slides in with a new map's tab bar from above.
             const float above = name == "window" ? 262.0F + kOutside : (name == "map_tab_pointer" || name == "map_tabs" || name == "map_tab_bar") ? 40.0F : kOutside;
-            const float below = name == "window" ? 28.0F + kOutside : kOutside;
+            const float below = name == "window" ? 52.0F + kOutside : kOutside;
             Require(rule.Region.Valid() && rule.Region.Left >= -kOutside && rule.Region.Top >= -above &&
                         rule.Region.Right <= kCtrLowerScreenWidth + kOutside &&
                         rule.Region.Bottom <= kCtrLowerScreenHeight + below,
@@ -1670,7 +1671,7 @@ void TestHudScale() {
         Require(Near(timerPlace.Scale, 0.62F * s, 1e-4F) && Near(timerPlace.TargetX, 384.0F) &&
                     Near(timerPlace.TargetY, row1Y),
                 "Course Timer did not scale cleanly on Row 1 right");
-        Require(Near(medalsPlace.Scale, 0.50F * s, 1e-4F) && Near(medalsPlace.TargetX, 384.0F) &&
+        Require(Near(medalsPlace.Scale, 0.55F * s, 1e-4F) && Near(medalsPlace.TargetX, 384.0F) &&
                     Near(medalsPlace.TargetY, row2Y) && Near(medalsNoTimer.TargetY, row1Y),
                 "Course Star Medals did not scale cleanly or lift to Row 1 when timer is hidden");
 
@@ -1905,11 +1906,171 @@ void TestHideHudLayout() {
             "HideHud must never hide FileSelect or FileInfo logo");
 }
 
+void TestHardwarePolishLayout() {
+    // 1. #16 Ringless Course continuation on flagpole grab (only when previousScene == Course).
+    {
+        const std::vector<CtrLowerScreenElement> ringless{kBackdrop, kLevelLabel, kStarMedals, kLives};
+        Require(ClassifyCtrSingleScreenScene(ringless) == CtrSingleScreenScene::Unknown,
+                "ringless status strip without prior Course must remain Unknown");
+        Require(ClassifyCtrSingleScreenScene(ringless, CtrSingleScreenScene::Course) == CtrSingleScreenScene::Course,
+                "ringless status strip must continue Course on flagpole grab");
+
+        const CtrLowerScreenElement shrinkingRing = Element(128.0F, 99.0F, 192.0F, 163.0F);
+        const std::vector<CtrLowerScreenElement> shrinking{kBackdrop, kLives, shrinkingRing};
+        Require(ClassifyCtrSingleScreenScene(shrinking, CtrSingleScreenScene::Course) == CtrSingleScreenScene::Course,
+                "shrinking reserve ring with status strip must continue Course");
+
+        auto capture = Element(-80.0F, 0.0F, 400.0F, 240.0F);
+        capture.TextureWidth = 256U;
+        capture.TextureHeight = 512U;
+        capture.VertexCount = 6U;
+        const std::vector<CtrLowerScreenElement> withCapture{capture, kLevelLabel, kStarMedals, kLives};
+        Require(ClassifyCtrSingleScreenScene(withCapture, CtrSingleScreenScene::Course) ==
+                    CtrSingleScreenScene::Unknown,
+                "wipe frame capture must exit ringless Course immediately");
+
+        const std::vector<CtrLowerScreenElement> onlyBackdrop{kBackdrop};
+        Require(ClassifyCtrSingleScreenScene(onlyBackdrop, CtrSingleScreenScene::Course) ==
+                    CtrSingleScreenScene::Unknown,
+                "empty wipe backdrop must exit Course");
+        Require(ClassifyCtrSingleScreenScene(MapElements(), CtrSingleScreenScene::Course) == CtrSingleScreenScene::Map,
+                "Map must never stay stuck in Course");
+    }
+
+    // 2. #19 Strict scope overlay detection: requires enabled 64x64 texture AND oversized full-height bounds.
+    {
+        const CtrLowerScreenRect telescopeL{-6.0F, -33.0F, 306.0F, 274.0F};
+        const CtrLowerScreenRect telescopeR{94.0F, -33.0F, 406.0F, 274.0F};
+        const CtrLowerScreenRect cannon{-30.0F, -110.0F, 430.0F, 350.0F};
+        Require(IsCtrUpperScreenScopeOverlay(telescopeL, 64U, 64U, true) &&
+                    IsCtrUpperScreenScopeOverlay(telescopeR, 64U, 64U, true) &&
+                    IsCtrUpperScreenScopeOverlay(cannon, 64U, 64U, true),
+                "real telescope and cannon scope masks must be detected");
+        Require(!IsCtrUpperScreenScopeOverlay(telescopeL, 64U, 64U, false) &&
+                    !IsCtrUpperScreenScopeOverlay(cannon, 64U, 64U, false),
+                "untextured 2D draw with stale 64x64 regs must not trigger scope overlay");
+        Require(!IsCtrUpperScreenScopeOverlay(CtrLowerScreenRect{0.0F, 0.0F, 400.0F, 240.0F}, 64U, 64U, true) &&
+                    !IsCtrUpperScreenScopeOverlay(CtrLowerScreenRect{10.0F, 0.0F, 210.0F, 230.0F}, 64U, 64U, true) &&
+                    !IsCtrUpperScreenScopeOverlay(CtrLowerScreenRect{-8.0F, -8.0F, 408.0F, 248.0F}, 64U, 64U, true),
+                "normal fullscreen or smaller 64x64 draws must not trigger scope overlay");
+    }
+
+    // 3. #10 "Saving..." / "Save complete" MessageFont text stays centered and is never stolen by Medal Total.
+    {
+        const CtrLowerScreenRect savingRect{148.0F, 220.0F, 252.0F, 238.0F};
+        for (const auto [tw, th] : {std::pair<uint16_t, uint16_t>{128U, 128U}, {256U, 256U}, {512U, 256U}}) {
+            const auto normal = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, savingRect, tw, th);
+            const auto hiddenHud = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, savingRect, tw, th,
+                                                              false, false, false, 1.0F, true);
+            Require(!normal.Moves && !normal.Hidden && !hiddenHud.Moves && !hiddenHud.Hidden,
+                    "MessageFont Saving.../Save complete text must stay untouched at bottom-centre");
+        }
+        Require(PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 32U, 256U).Moves &&
+                    PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 32U, 32U).Moves &&
+                    PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 64U, 64U).Moves,
+                "PictureFont20 and small icon Star Medal Total draws must still relocate");
+    }
+
+    // 4. #21 Enlarged & lifted Star Medal Total on locked stages stays normalized in top-right Row 2.
+    {
+        const CtrLowerScreenRect lockedTotal{160.0F, 182.0F, 240.0F, 211.4F}; // 1.5x tall (29.4 px) and lifted (< 206)
+        const auto normalPlace =
+            PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 32U, 256U);
+        const auto lockedPlace =
+            PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, lockedTotal, 32U, 256U);
+        Require(lockedPlace.Moves && Near(lockedPlace.Scale, normalPlace.Scale * (19.6F / 29.4F), 0.01F),
+                "enlarged locked-stage Star Medal Total was not caught or scale-normalized");
+        const auto vpNormal = CtrUpperScreenViewportFor(normalPlace);
+        const auto vpLocked = CtrUpperScreenViewportFor(lockedPlace);
+        const float normalTop = CtrUpperToMovedUpper(vpNormal, {kUpperMapMedalTotal.Left, kUpperMapMedalTotal.Top}).Y;
+        const float normalBottom =
+            CtrUpperToMovedUpper(vpNormal, {kUpperMapMedalTotal.Right, kUpperMapMedalTotal.Bottom}).Y;
+        const float lockedTop = CtrUpperToMovedUpper(vpLocked, {lockedTotal.Left, lockedTotal.Top}).Y;
+        const float lockedBottom = CtrUpperToMovedUpper(vpLocked, {lockedTotal.Right, lockedTotal.Bottom}).Y;
+        Require(Near(lockedTop, normalTop, 1.0F) && Near(lockedBottom, normalBottom, 1.0F),
+                "enlarged locked-stage Star Medal Total drifted vertically away from top-right Row 2");
+    }
+
+    // 5. #14 2-button in-level Pause (uncleared course / Toad House) classifies as Pause, not TitleMenu.
+    {
+        auto twoButtonPause = CourseElements();
+        twoButtonPause.push_back(Layered(kBackdrop, 2));
+        for (const auto& piece : {kTwoRowTop, kTwoRowLabel, kTwoRowBottom, kTwoRowBracket}) {
+            twoButtonPause.push_back(piece); // Layer 2 over Course
+        }
+        Require(ClassifyCtrSingleScreenScene(twoButtonPause) == CtrSingleScreenScene::Pause,
+                "2-button in-level Pause on Layer 2 must classify as Pause (not TitleMenu)");
+        // Game Over (Layer 3 after two backdrops) still classifies as TitleMenu.
+        auto gameOver = CourseElements();
+        gameOver.push_back(Layered(kBackdrop, 2));
+        gameOver.push_back(Layered(kBackdrop, 3));
+        for (const auto& piece : {kTwoRowTop, kTwoRowLabel, kTwoRowBottom}) {
+            gameOver.push_back(Layered(piece, 3));
+        }
+        Require(ClassifyCtrSingleScreenScene(gameOver) == CtrSingleScreenScene::TitleMenu,
+                "Game Over on Layer 3 must remain TitleMenu");
+    }
+
+    // 6. #5 COPY / DELETE banner separates from game logo, hides behind Window, and clears File A.
+    {
+        const CtrLowerScreenRect logo{53.7F, 11.3F, 362.7F, 211.5F};
+        const CtrLowerScreenRect copyBanner{130.0F, 18.0F, 270.0F, 56.0F};
+        const CtrLowerScreenRect wideTextBanner{60.0F, 100.0F, 340.0F, 144.0F};
+        const auto movedLogo = MovedUpperRect(CtrSingleScreenScene::FileSelect, logo);
+        const auto rowA = UpperRect(CtrSingleScreenScene::FileSelect, kFileRowA);
+
+        const auto bannerPlace = PlaceCtrUpperScreenElement(
+            CtrSingleScreenScene::FileSelect, copyBanner, 128U, 128U, false, false, false, 1.0F, false, 24U);
+        Require(bannerPlace.Moves && Near(bannerPlace.Scale, 0.65F, 0.01F) &&
+                    Near(bannerPlace.TargetX, 304.0F, 0.5F) && Near(bannerPlace.TargetY, 26.0F, 0.5F),
+                "COPY/DELETE banner did not relocate above right-hand file cards");
+        const auto bannerVp = CtrUpperScreenViewportFor(bannerPlace);
+        const auto bannerTL = CtrUpperToMovedUpper(bannerVp, {copyBanner.Left, copyBanner.Top});
+        const auto bannerBR = CtrUpperToMovedUpper(bannerVp, {copyBanner.Right, copyBanner.Bottom});
+        Require(bannerTL.X > movedLogo.Right + 4.0F && bannerBR.Y < rowA.Top - 2.0F && bannerTL.Y >= 4.0F,
+                "COPY/DELETE banner overlaps moved logo, File A, or top screen edge");
+
+        const auto wideBannerPlace = PlaceCtrUpperScreenElement(
+            CtrSingleScreenScene::FileSelect, wideTextBanner, 256U, 256U, false, false, false, 1.0F, false, 36U);
+        Require(wideBannerPlace.Moves && Near(wideBannerPlace.TargetX, 304.0F, 0.5F),
+                "multi-glyph COPY/DELETE banner text was not distinguished from game logo");
+
+        const auto coveredBanner = PlaceCtrUpperScreenElement(
+            CtrSingleScreenScene::FileSelect, copyBanner, 128U, 128U, true, false, false, 1.0F, false, 24U);
+        const auto coveredLogo = PlaceCtrUpperScreenElement(
+            CtrSingleScreenScene::FileSelect, logo, 256U, 256U, true, false, false, 1.0F, false, 6U);
+        Require(coveredBanner.Hidden && !coveredBanner.Moves && !coveredLogo.Hidden && coveredLogo.Moves,
+                "coveredByWindow must hide COPY/DELETE banner while keeping game logo visible");
+    }
+
+    // 7. #3a Hoisted FileInfo classification beats 2-row fallback during slide-in.
+    {
+        const CtrLowerScreenElement paper = Element(11.0F, 49.0F, 309.0F, 231.0F);
+        const CtrLowerScreenElement miiCard = Element(10.0F, 30.0F, 138.0F, 158.0F);
+        const std::vector<CtrLowerScreenElement> slidingOverTwoRows{kBackdrop, kFileRowA, kFileRowB, paper, miiCard};
+        Require(ClassifyCtrSingleScreenScene(slidingOverTwoRows) == CtrSingleScreenScene::FileInfo,
+                "FileInfo sliding over 2 file rows was misclassified instead of FileInfo");
+    }
+
+    // 8. #7b Title prompt sits cleanly at y=224.5, scale 0.58; #11 Map track gap >= 3.0 px below W1-1.
+    {
+        const CtrLowerScreenElement prompt = Element(89.0F, 102.0F, 230.0F, 138.0F, 2);
+        const auto promptPlace = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Title, prompt);
+        Require(Near(promptPlace.Scale, 0.58F, 1e-4F) && Near(promptPlace.TargetY, 224.5F, 1e-3F),
+                "Title Press A prompt placement did not match updated target");
+        const auto worldLabel = MovedUpperRect(CtrSingleScreenScene::Map, kUpperMapWorldLabel);
+        const auto stopLabel = UpperRect(CtrSingleScreenScene::Map, kMapStopLabel);
+        Require(stopLabel.Top - worldLabel.Bottom >= 3.0F,
+                "World Map track gap beneath W1-1 is still too tight");
+    }
+}
+
 int main() {
     TestButtonHints();
     TestRc5HudPolish();
     TestHudScale();
     TestHideHudLayout();
+    TestHardwarePolishLayout();
     TestWidescreenPlacement();
     TestSceneNames();
     TestClassification();

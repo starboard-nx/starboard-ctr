@@ -192,18 +192,18 @@ void TestFileSelectNavigation() {
                 "inactive FileSelect must leave native Up/Down/A/B and stick untouched");
     }
 
-    // Release buttons, check CirclePadX == -80 threshold does NOT activate.
+    // Release buttons, check CirclePadX == -48 threshold does NOT activate.
     {
         InputFrame input;
-        input.Hid.CirclePadX = -80;
-        Require(!nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, input), "threshold -80 injected touch");
-        Require(!nav.ActiveFocusRect().has_value(), "CirclePadX == -80 must not activate (strictly < -80)");
+        input.Hid.CirclePadX = -48;
+        Require(!nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, input), "threshold -48 injected touch");
+        Require(!nav.ActiveFocusRect().has_value(), "CirclePadX == -48 must not activate (strictly < -48)");
     }
 
-    // 2. CirclePadX < -80 activates focus on the highlighted slot (slot 2).
+    // 2. CirclePadX < -48 activates focus on the highlighted slot (slot 2).
     {
         InputFrame input;
-        input.Hid.CirclePadX = -100;
+        input.Hid.CirclePadX = -60;
         Require(!nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, input, 1.0F / 60.0F),
                 "Left activation should not immediately tap");
         Require(nav.ActiveFocusRect().has_value() &&
@@ -311,6 +311,25 @@ void TestFileSelectNavigation() {
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, pressRight);
         Require(!nav.ActiveFocusRect().has_value() && (pressRight.Hid.Buttons & Mask(Button::DpadRight)) == 0U,
                 "Right must exit FileSelect focus cleanly");
+
+        // Residual Right / tilted stick after Right-exit must be swallowed until released.
+        InputFrame heldRight;
+        heldRight.Hid.Buttons = Mask(Button::DpadRight);
+        heldRight.Hid.CirclePadX = 55;
+        heldRight.Hid.CirclePadY = -45;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, heldRight);
+        Require((heldRight.Hid.Buttons & Mask(Button::DpadRight)) == 0U &&
+                    heldRight.Hid.CirclePadX == 0 && heldRight.Hid.CirclePadY == 0,
+                "held directions after Right-exit must be swallowed until release");
+
+        InputFrame releaseDir;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, releaseDir);
+
+        InputFrame afterReleaseDown;
+        afterReleaseDown.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, afterReleaseDown);
+        Require((afterReleaseDown.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
+                "normal FileSelect directions must resume after Right-exit release");
     }
 }
 
@@ -360,11 +379,11 @@ void TestFileInfoNavigation() {
                     nav.ActiveFocusRect().has_value() && (enterInfo.Hid.Buttons & Mask(Button::A)) == 0U,
                 "FileInfo must auto-focus Copy and consume A while active");
 
-        // Explicit top-button focus rects must clamp inside lower [0, 320] x [0, 240]
-        // before projecting so Copy's Left = -8.6 never overhangs off-card.
+        // Explicit top-button focus rects must inset to [5, 155] x [5, 45] so
+        // Copy never overhangs off-card or overlaps Erase's drop-shadow padding.
         const auto& cardElem = placed.front();
         const auto expectedCopyRect = CtrPlacedElementPresentedRect(
-            {{0.0F, 2.6F, 170.6F, 47.4F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
+            {{5.0F, 5.0F, 155.0F, 45.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
             1.0F);
         const auto unclampedCopyRect = CtrPlacedElementPresentedRect(placed[2], 1.0F);
         const auto copyFocus = *nav.ActiveFocusRect();
@@ -372,8 +391,8 @@ void TestFileInfoNavigation() {
                     Near(copyFocus.Right, expectedCopyRect.Right) &&
                     Near(copyFocus.Top, expectedCopyRect.Top) &&
                     Near(copyFocus.Bottom, expectedCopyRect.Bottom) &&
-                    copyFocus.Left > unclampedCopyRect.Left + 4.0F,
-                "explicit Copy focus rect must be clamped to lower x >= 0 before projecting");
+                    copyFocus.Left > unclampedCopyRect.Left + 6.0F,
+                "explicit Copy focus rect must inset tightly to [5, 155] x [5, 45]");
     }
 
     // Release A.
@@ -384,6 +403,10 @@ void TestFileInfoNavigation() {
 
     // Right toggles Copy -> Erase; holding Right does not bounce back; Left toggles Erase -> Copy.
     {
+        const auto& cardElem = placed.front();
+        const auto expectedCopyRect = CtrPlacedElementPresentedRect(
+            {{5.0F, 5.0F, 155.0F, 45.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
+            1.0F);
         InputFrame right;
         right.Hid.Buttons = Mask(Button::DpadRight);
         (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, right);
@@ -391,10 +414,9 @@ void TestFileInfoNavigation() {
                     (right.Hid.Buttons & Mask(Button::DpadRight)) == 0U,
                 "Right should move Copy -> Erase and consume DpadRight");
 
-        // Explicit Erase focus rect must clamp to lower x <= 320 and stay symmetrical with Copy.
-        const auto& cardElem = placed.front();
+        // Explicit Erase focus rect insets to [165, 315] x [5, 45], strictly disjoint from Copy.
         const auto expectedEraseRect = CtrPlacedElementPresentedRect(
-            {{149.4F, 2.6F, 320.0F, 47.4F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
+            {{165.0F, 5.0F, 315.0F, 45.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
             1.0F);
         const auto unclampedEraseRect = CtrPlacedElementPresentedRect(placed[3], 1.0F);
         const auto eraseFocus = *nav.ActiveFocusRect();
@@ -402,8 +424,9 @@ void TestFileInfoNavigation() {
                     Near(eraseFocus.Right, expectedEraseRect.Right) &&
                     Near(eraseFocus.Top, expectedEraseRect.Top) &&
                     Near(eraseFocus.Bottom, expectedEraseRect.Bottom) &&
-                    eraseFocus.Right < unclampedEraseRect.Right - 4.0F,
-                "explicit Erase focus rect must be clamped to lower x <= 320 before projecting");
+                    eraseFocus.Left > expectedCopyRect.Right + 4.0F &&
+                    eraseFocus.Right < unclampedEraseRect.Right - 6.0F,
+                "explicit Erase focus rect must inset to [165, 315] x [5, 45] without overlapping Copy");
 
         InputFrame heldRight;
         heldRight.Hid.Buttons = Mask(Button::DpadRight);
@@ -411,25 +434,75 @@ void TestFileInfoNavigation() {
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoErase,
                 "held Right must not re-toggle Erase -> Copy");
 
-        // Down moves to Back, Up returns to Erase (last top button).
-        InputFrame down;
-        down.Hid.Buttons = Mask(Button::DpadDown);
-        (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, down);
-        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoBack,
-                "Down should move to Back");
+        // Down from top row focuses the interactive Mii portrait card; A taps (74, 103).
+        InputFrame downToMii;
+        downToMii.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, downToMii);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoMii &&
+                    nav.ActiveFocusRect().has_value(),
+                "Down from top row should focus FileInfoMii");
+        const auto expectedMiiRect = CtrPlacedElementPresentedRect(
+            {{14.0F, 50.0F, 134.0F, 156.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
+            1.0F);
+        const auto miiFocus = *nav.ActiveFocusRect();
+        Require(Near(miiFocus.Left, expectedMiiRect.Left) && Near(miiFocus.Right, expectedMiiRect.Right) &&
+                    Near(miiFocus.Top, expectedMiiRect.Top) && Near(miiFocus.Bottom, expectedMiiRect.Bottom) &&
+                    miiFocus.Top > expectedCopyRect.Bottom,
+                "FileInfoMii highlight rect must wrap Mii card cleanly below Copy");
 
-        InputFrame up;
-        up.Hid.Buttons = Mask(Button::DpadUp);
-        (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, up);
+        InputFrame tapMii;
+        tapMii.Hid.Buttons = Mask(Button::A);
+        Require(nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, tapMii) &&
+                    tapMii.Hid.TouchPressed && tapMii.Hid.TouchX == 74U && tapMii.Hid.TouchY == 103U,
+                "A on FileInfoMii must tap Mii portrait card at (74, 103)");
+        for (int i = 0; i < 3; ++i) {
+            InputFrame f;
+            (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, f);
+        }
+
+        // Down from Mii moves to Back with clamped [2, 193]-[49, 238] highlight; Up returns Mii -> Copy.
+        InputFrame downToBack;
+        downToBack.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, downToBack);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoBack &&
+                    nav.ActiveFocusRect().has_value(),
+                "Down from FileInfoMii should move to Back");
+        const auto& backElem = placed.back();
+        const auto expectedBackRect = CtrPlacedElementPresentedRect(
+            {{2.0F, 193.0F, 49.0F, 238.0F}, backElem.Viewport, "file_back", backElem.PresentedShift},
+            1.0F);
+        const auto backFocus = *nav.ActiveFocusRect();
+        Require(Near(backFocus.Left, expectedBackRect.Left) && Near(backFocus.Right, expectedBackRect.Right) &&
+                    Near(backFocus.Top, expectedBackRect.Top) && Near(backFocus.Bottom, expectedBackRect.Bottom),
+                "FileInfo Back focus rect must clamp cleanly to [2, 193]-[49, 238]");
+
+        InputFrame upToMii;
+        upToMii.Hid.Buttons = Mask(Button::DpadUp);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, upToMii);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoMii,
+                "Up from Back should return to FileInfoMii");
+
+        InputFrame releaseUp;
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, releaseUp);
+
+        InputFrame upToCopy;
+        upToCopy.Hid.Buttons = Mask(Button::DpadUp);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, upToCopy);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoCopy,
+                "Up from FileInfoMii should return to Copy");
+
+        // Move back to Erase; A taps Erase at (240, 25) for 3 refreshes.
+        InputFrame rightAgain;
+        rightAgain.Hid.Buttons = Mask(Button::DpadRight);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, rightAgain);
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoErase,
-                "Up from Back should return to last top button (Erase)");
+                "Right from Copy should move to Erase");
 
-        // A taps Erase at ~(239, 25) for 3 refreshes.
         InputFrame tapErase;
         tapErase.Hid.Buttons = Mask(Button::A);
         Require(nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, tapErase),
                 "A on Erase must inject touch");
-        Require(tapErase.Hid.TouchPressed && tapErase.Hid.TouchX == 239U && tapErase.Hid.TouchY == 25U,
+        Require(tapErase.Hid.TouchPressed && tapErase.Hid.TouchX == 240U && tapErase.Hid.TouchY == 25U,
                 "Erase tap coordinates mismatch");
         for (int i = 0; i < 2; ++i) {
             InputFrame f;
@@ -440,7 +513,7 @@ void TestFileInfoNavigation() {
         Require(!nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, done),
                 "Erase tap should end after 3 refreshes");
 
-        // Left toggles Erase -> Copy; A taps Copy at ~(81, 25).
+        // Left toggles Erase -> Copy; A taps Copy at (80, 25).
         InputFrame left;
         left.Hid.Buttons = Mask(Button::DpadLeft);
         (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, left);
@@ -450,7 +523,7 @@ void TestFileInfoNavigation() {
         InputFrame tapCopy;
         tapCopy.Hid.Buttons = Mask(Button::A);
         Require(nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, tapCopy) &&
-                    tapCopy.Hid.TouchX == 81U && tapCopy.Hid.TouchY == 25U,
+                    tapCopy.Hid.TouchX == 80U && tapCopy.Hid.TouchY == 25U,
                 "Copy tap coordinates mismatch");
         for (int i = 0; i < 3; ++i) {
             InputFrame f;
@@ -483,10 +556,10 @@ void TestFileInfoCardOnlyFallback() {
 
         const auto& cardElem = placed.front();
         const auto expectedCopyRect = CtrPlacedElementPresentedRect(
-            {{4.0F, 4.0F, 156.0F, 46.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
+            {{5.0F, 5.0F, 155.0F, 45.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
             wideFactor);
         const auto expectedEraseRect = CtrPlacedElementPresentedRect(
-            {{164.0F, 4.0F, 316.0F, 46.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
+            {{165.0F, 5.0F, 315.0F, 45.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
             wideFactor);
 
         // 1. Default focus lands on synthesized Copy (not Back) with symmetrical presented rect.
@@ -561,19 +634,37 @@ void TestFileInfoCardOnlyFallback() {
                     "card-only Erase tap must finish after 3 refreshes");
         }
 
-        // 5. Down moves cleanly to Back; Up returns to Erase; B taps Back (25, 217).
+        // 5. Down moves Erase -> Mii -> Back; Up returns Back -> Mii -> Copy; B taps Back (25, 217).
         {
-            InputFrame down;
-            down.Hid.Buttons = Mask(Button::DpadDown);
-            (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, wideFactor, down);
-            Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoBack,
-                    "Down in card-only FileInfo must move to Back");
+            InputFrame down1;
+            down1.Hid.Buttons = Mask(Button::DpadDown);
+            (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, wideFactor, down1);
+            Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoMii,
+                    "Down from Erase in card-only FileInfo must move to Mii");
 
-            InputFrame up;
-            up.Hid.Buttons = Mask(Button::DpadUp);
-            (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, wideFactor, up);
-            Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoErase,
-                    "Up from Back in card-only FileInfo must return to Erase");
+            InputFrame idle;
+            (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, wideFactor, idle);
+
+            InputFrame down2;
+            down2.Hid.Buttons = Mask(Button::DpadDown);
+            (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, wideFactor, down2);
+            Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoBack,
+                    "second Down in card-only FileInfo must move to Back");
+
+            InputFrame up1;
+            up1.Hid.Buttons = Mask(Button::DpadUp);
+            (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, wideFactor, up1);
+            Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoMii,
+                    "Up from Back in card-only FileInfo must return to Mii");
+
+            InputFrame idle2;
+            (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, wideFactor, idle2);
+
+            InputFrame up2;
+            up2.Hid.Buttons = Mask(Button::DpadUp);
+            (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, wideFactor, up2);
+            Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoCopy,
+                    "Up from Mii in card-only FileInfo must return to Copy");
 
             InputFrame pressB;
             pressB.Hid.Buttons = Mask(Button::B);
@@ -788,6 +879,126 @@ void TestRealTouchDismissal() {
     }
 }
 
+void TestFileInfoPolishAndGuards() {
+    gSection = "FileInfo Back-flash guard, input consumption & open-guard";
+
+    // 1. #6 Entering FileInfo with empty placed or only file_back (no file_info_card yet)
+    //    must NEVER flash Back focus and MUST still consume D-pad/stick/A/B.
+    {
+        CtrDockedTouchNav nav;
+        const auto fileSelect = MakeFileSelectPlaced({true, false, false}, 0);
+        InputFrame idle;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, fileSelect, 1.0F, idle);
+
+        InputFrame emptyInfo;
+        emptyInfo.Hid.Buttons = Mask(Button::DpadDown) | Mask(Button::A);
+        emptyInfo.Hid.CirclePadY = -100;
+        Require(!nav.Update(CtrSingleScreenScene::FileInfo, {}, 1.0F, emptyInfo),
+                "empty FileInfo frame must not inject touch");
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::None && !nav.ActiveFocusRect().has_value() &&
+                    emptyInfo.Hid.Buttons == 0U && emptyInfo.Hid.CirclePadY == 0,
+                "empty FileInfo must stay unfocused while consuming nav inputs");
+
+        // Stale-style placed vector with only file_back (no file_info_card).
+        const std::vector<CtrSingleScreenPlacedElement> backOnly{
+            MakePlaced(CtrSingleScreenScene::FileInfo, {-3.0F, 189.0F, 53.0F, 245.0F}, 1.0F, 2U)};
+        InputFrame backOnlyInput;
+        backOnlyInput.Hid.Buttons = Mask(Button::DpadUp);
+        backOnlyInput.Hid.CirclePadX = 60;
+        Require(!nav.Update(CtrSingleScreenScene::FileInfo, backOnly, 1.0F, backOnlyInput),
+                "back-only FileInfo entry frame must not inject touch");
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::None && !nav.ActiveFocusRect().has_value() &&
+                    backOnlyInput.Hid.Buttons == 0U && backOnlyInput.Hid.CirclePadX == 0,
+                "FileInfo must not flash Back highlight before top buttons/card arrive");
+
+        // Once full FileInfo card arrives, focus lands cleanly on Copy.
+        const auto fullInfo = MakeFileInfoPlaced();
+        InputFrame ready;
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, fullInfo, 1.0F, ready);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoCopy &&
+                    nav.ActiveFocusRect().has_value(),
+                "FileInfo must focus Copy once card arrives");
+    }
+
+    // 2. #3a FileInfo consumes sub-threshold stick movement even while dismissed by touch.
+    {
+        CtrDockedTouchNav nav;
+        const auto fullInfo = MakeFileInfoPlaced();
+        InputFrame idle;
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, fullInfo, 1.0F, idle);
+        InputFrame realTouch;
+        realTouch.Hid.TouchPressed = true;
+        realTouch.Hid.TouchX = 80U;
+        realTouch.Hid.TouchY = 25U;
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, fullInfo, 1.0F, realTouch);
+
+        InputFrame slightStick;
+        slightStick.Hid.CirclePadY = -44; // above HID deadzone (40), below kStickThreshold (48)
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, fullInfo, 1.0F, slightStick);
+        Require(!nav.ActiveFocusRect().has_value() && slightStick.Hid.CirclePadY == 0,
+                "FileInfo dismissed by touch must still zero CirclePad so underlying file list cannot move");
+    }
+
+    // 3. #3a Post-tap open-guard swallows residual nav for 20 refreshes after tapping Details [i] or Copy.
+    {
+        CtrDockedTouchNav nav;
+        const auto populated = MakeFileSelectPlaced({true, true, false}, 0);
+        const auto emptyIcons = MakeFileSelectPlaced({false, false, false}, 0);
+
+        InputFrame left;
+        left.Hid.Buttons = Mask(Button::DpadLeft);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, populated, 1.0F, left);
+
+        InputFrame pressA;
+        pressA.Hid.Buttons = Mask(Button::A);
+        Require(nav.Update(CtrSingleScreenScene::FileSelect, populated, 1.0F, pressA),
+                "A on notebook icon must inject tap");
+
+        // Icons vanish during FileSelect -> FileInfo slide-in: 20 refreshes of open-guard consume nav.
+        for (uint8_t r = 0U; r < CtrDockedTouchNav::kOpenGuardRefreshes; ++r) {
+            InputFrame stray;
+            stray.Hid.Buttons = Mask(Button::DpadDown);
+            stray.Hid.CirclePadY = -100;
+            (void)nav.Update(CtrSingleScreenScene::FileSelect, emptyIcons, 1.0F, stray);
+            Require((stray.Hid.Buttons & Mask(Button::DpadDown)) == 0U && stray.Hid.CirclePadY == 0,
+                    "post-tap open-guard did not swallow stray direction during slide-in");
+        }
+
+        // After 20 refreshes, Copy-destination FileSelect passes directions through normally.
+        InputFrame afterGuard;
+        afterGuard.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, emptyIcons, 1.0F, afterGuard);
+        Require((afterGuard.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
+                "directions stayed blocked after open-guard expired");
+    }
+
+    // 4. #3c FileInfo without a Mii card still falls back directly from Erase -> Back -> Erase.
+    {
+        CtrDockedTouchNav nav;
+        std::vector<CtrSingleScreenPlacedElement> noMii{
+            MakePlaced(CtrSingleScreenScene::FileInfo, {9.0F, 47.0F, 311.0F, 233.0F}),
+            MakePlaced(CtrSingleScreenScene::FileInfo, {-8.6F, 2.6F, 170.6F, 47.4F}),
+            MakePlaced(CtrSingleScreenScene::FileInfo, {149.4F, 2.6F, 328.6F, 47.4F}),
+            MakePlaced(CtrSingleScreenScene::FileInfo, {-3.0F, 189.0F, 53.0F, 245.0F}, 1.0F, 2U),
+        };
+        InputFrame idle;
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, noMii, 1.0F, idle);
+        InputFrame right;
+        right.Hid.Buttons = Mask(Button::DpadRight);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, noMii, 1.0F, right);
+        InputFrame down;
+        down.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, noMii, 1.0F, down);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoBack,
+                "Mii-less FileInfo Down must move directly to Back");
+        InputFrame up;
+        up.Hid.Buttons = Mask(Button::DpadUp);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, noMii, 1.0F, up);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoErase,
+                "Mii-less FileInfo Up from Back must return to last top button (Erase)");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -796,6 +1007,7 @@ int main() {
     TestFileSelectEmptyAndCopyDestination();
     TestFileInfoNavigation();
     TestFileInfoCardOnlyFallback();
+    TestFileInfoPolishAndGuards();
     TestPhotoAlbumNavigation();
     TestRealTouchDismissal();
     std::cout << "ctr_docked_touch_nav_tests: ok\n";

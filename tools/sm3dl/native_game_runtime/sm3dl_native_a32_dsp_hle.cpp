@@ -123,18 +123,6 @@ struct NativeA32DspHle::Impl {
             }
             Entries[Count++] = {physicalAddress, sampleLength, isLooping, ttlTicks};
         }
-
-        void AgeAndExpire() noexcept {
-            size_t kept = 0U;
-            for (size_t i = 0U; i < Count; ++i) {
-                if (Entries[i].RemainingTicks > 1U) {
-                    Entries[i].RemainingTicks =
-                        static_cast<uint8_t>(Entries[i].RemainingTicks - 1U);
-                    Entries[kept++] = Entries[i];
-                }
-            }
-            Count = kept;
-        }
     };
     std::array<DeferredHapticQueue, AudioCore::HLE::num_sources> DeferredHaptics{};
     // Transient (non-serialized) mirror of all 3 intermediate mix gain matrices
@@ -145,6 +133,7 @@ struct NativeA32DspHle::Impl {
     // separate Music / SFX volume control (multi-chunk buffer_queue streams vs
     // one-shot or single-buffer SFX).
     std::array<uint32_t, AudioCore::HLE::num_sources> QueuedBufferSubmits{};
+    std::array<bool, AudioCore::HLE::num_sources> SawLoopingBuffer{};
     std::array<bool, AudioCore::HLE::num_sources> IsStreamVoice{};
     std::array<bool, AudioCore::HLE::num_sources> IsMusicWaveVoice{};
     std::array<bool, AudioCore::HLE::num_sources> WasVoiceEnabled{};
@@ -286,8 +275,8 @@ bool NativeA32DspHle::ProcessFrame(
     const float sfxScale = sfxPercent >= 100 ? 1.0f : static_cast<float>(sfxPercent) * 0.01f;
     const bool observeHaptics = StarboardCtr::HdRumble::ShouldObserveDspVoices();
     const auto musicWaveHashes = StarboardCtr::GetTitleHooks().DspMusicWaveHashes;
-    constexpr float kMinHapticGainPeak = 0.012F;
-    constexpr uint8_t kDeferredHapticTtlTicks = 2U;
+    constexpr float kMinHapticGainPeak = 0.025F;
+    constexpr uint8_t kDeferredHapticTtlTicks = 4U;
     const auto computeVoiceHash = [&](size_t sourceIndex,
                                       uint32_t physicalAddress,
                                       uint32_t sampleLength,
@@ -355,7 +344,7 @@ bool NativeA32DspHle::ProcessFrame(
         info.GainRight = gainR;
         info.RateMultiplier = src.RateMultiplier();
         info.IsLooping = isLooping;
-        StarboardCtr::HdRumble::OnDspVoiceStart(info);
+        StarboardCtr::HdRumble::OnDspVoiceEvent(info);
     };
     for (size_t sourceIndex = 0; sourceIndex < mImpl->Sources.size();
          ++sourceIndex) {
@@ -369,12 +358,20 @@ bool NativeA32DspHle::ProcessFrame(
                 mImpl->DeferredHaptics[sourceIndex].Clear();
                 mImpl->VoiceGains[sourceIndex] = {};
                 mImpl->QueuedBufferSubmits[sourceIndex] = 0U;
+                mImpl->SawLoopingBuffer[sourceIndex] = false;
                 mImpl->IsStreamVoice[sourceIndex] = false;
                 mImpl->IsMusicWaveVoice[sourceIndex] = false;
             }
             if (cfg.partial_reset_flag) {
                 mImpl->DeferredHaptics[sourceIndex].Clear();
                 mImpl->QueuedBufferSubmits[sourceIndex] = 0U;
+                mImpl->SawLoopingBuffer[sourceIndex] = false;
+                mImpl->IsStreamVoice[sourceIndex] = false;
+                mImpl->IsMusicWaveVoice[sourceIndex] = false;
+            }
+            if (cfg.enable_dirty && !cfg.enable) {
+                mImpl->QueuedBufferSubmits[sourceIndex] = 0U;
+                mImpl->SawLoopingBuffer[sourceIndex] = false;
                 mImpl->IsStreamVoice[sourceIndex] = false;
                 mImpl->IsMusicWaveVoice[sourceIndex] = false;
             }
@@ -401,11 +398,13 @@ bool NativeA32DspHle::ProcessFrame(
                 mImpl->IsMusicWaveVoice[sourceIndex] = false;
                 const bool hasEmbedded =
                     static_cast<int32_t>(static_cast<u32>(cfg.length)) > 0;
+                const bool embeddedLoop = hasEmbedded && (cfg.is_looping != 0U);
+                mImpl->SawLoopingBuffer[sourceIndex] = embeddedLoop;
                 // Count a non-looping embedded buffer as the first chunk of a
                 // potential stream (nw::snd::StrmPlayer submits chunk 1 via
                 // embedded_buffer_dirty and chunk 2+ via buffer_queue_dirty).
                 mImpl->QueuedBufferSubmits[sourceIndex] =
-                    (hasEmbedded && !cfg.is_looping) ? 1U : 0U;
+                    (hasEmbedded && !embeddedLoop) ? 1U : 0U;
                 if (hasEmbedded) {
                     if (!musicWaveHashes.empty()) {
                         musicProbeAddr = static_cast<uint32_t>(cfg.physical_address);
@@ -422,37 +421,53 @@ bool NativeA32DspHle::ProcessFrame(
             }
             if (cfg.buffer_queue_dirty && cfg.buffers_dirty != 0U) {
                 uint32_t nonLoopingAdded = 0U;
+                uint32_t maxNonLoopingChunkLen = 0U;
                 bool anyLooping = false;
                 for (size_t q = 0; q < 4U; ++q) {
                     if ((cfg.buffers_dirty & (1U << q)) != 0U &&
                         static_cast<int32_t>(static_cast<u32>(cfg.buffers[q].length)) > 0) {
+                        const uint32_t chunkLen = static_cast<uint32_t>(cfg.buffers[q].length);
                         const bool bufLoop = cfg.buffers[q].is_looping != 0U;
                         if (bufLoop) {
                             anyLooping = true;
+                            mImpl->SawLoopingBuffer[sourceIndex] = true;
                             if (!musicWaveHashes.empty() && musicProbeLen == 0U) {
                                 musicProbeAddr = static_cast<uint32_t>(cfg.buffers[q].physical_address);
-                                musicProbeLen = static_cast<uint32_t>(cfg.buffers[q].length);
+                                musicProbeLen = chunkLen;
                             }
                         } else {
                             ++nonLoopingAdded;
+                            maxNonLoopingChunkLen = std::max(maxNonLoopingChunkLen, chunkLen);
                         }
                         if (observeHaptics && pendingCount < pendingStarts.size()) {
                             pendingStarts[pendingCount++] = {
                                 static_cast<uint32_t>(cfg.buffers[q].physical_address),
-                                static_cast<uint32_t>(cfg.buffers[q].length),
+                                chunkLen,
                                 bufLoop,
                                 kDeferredHapticTtlTicks};
                         }
                     }
                 }
+                if (anyLooping) {
+                    mImpl->SawLoopingBuffer[sourceIndex] = true;
+                    mImpl->IsStreamVoice[sourceIndex] = false;
+                }
                 // Looping CWAV SFX with loop_start > 0 submit an embedded prefix
-                // plus a queued looping tail (is_looping = 1, buffer_id = 2).
-                // True BCSTM music streams submit continuous non-looping chunks
-                // (is_looping = 0). Never promote a looping queued buffer to
-                // IsStreamVoice.
-                if (!anyLooping && nonLoopingAdded > 0U) {
+                // plus a queued looping tail (is_looping = 1), and short 2-part
+                // non-looping SFX submit an embedded prefix plus 1 short queued
+                // buffer. True BCSTM music streams never loop at the DSP buffer
+                // level and submit >= 2 simultaneous queued buffers, >= 3 total
+                // chunks, or >= 2 chunks with a stream-sized (>= 2048 sample)
+                // queued buffer.
+                if (!mImpl->SawLoopingBuffer[sourceIndex] && nonLoopingAdded > 0U) {
                     mImpl->QueuedBufferSubmits[sourceIndex] += nonLoopingAdded;
-                    if (mImpl->QueuedBufferSubmits[sourceIndex] >= 2U) {
+                    const bool simultaneousQueue = (nonLoopingAdded >= 2U);
+                    const bool sustainedStream =
+                        (mImpl->QueuedBufferSubmits[sourceIndex] >= 3U);
+                    const bool largeStreamChunk =
+                        (mImpl->QueuedBufferSubmits[sourceIndex] >= 2U &&
+                         maxNonLoopingChunkLen >= 2048U);
+                    if (simultaneousQueue || sustainedStream || largeStreamChunk) {
                         mImpl->IsStreamVoice[sourceIndex] = true;
                     }
                 }
@@ -470,6 +485,7 @@ bool NativeA32DspHle::ProcessFrame(
         if (mImpl->WasVoiceEnabled[sourceIndex] && !status.is_enabled) {
             mImpl->DeferredHaptics[sourceIndex].Clear();
             mImpl->QueuedBufferSubmits[sourceIndex] = 0U;
+            mImpl->SawLoopingBuffer[sourceIndex] = false;
             mImpl->IsStreamVoice[sourceIndex] = false;
             mImpl->IsMusicWaveVoice[sourceIndex] = false;
         }
@@ -499,7 +515,23 @@ bool NativeA32DspHle::ProcessFrame(
                                         gainL, gainR);
                     }
                 } else {
-                    deferredQueue.AgeAndExpire();
+                    // Age deferred entries; if an entry expires while the voice
+                    // is enabled, forward it at its actual gain so sub-threshold
+                    // ArmLanding / DisarmLanding flags are never dropped.
+                    size_t kept = 0U;
+                    for (size_t d = 0U; d < deferredQueue.Count; ++d) {
+                        auto& entry = deferredQueue.Entries[d];
+                        if (entry.RemainingTicks > 1U) {
+                            entry.RemainingTicks =
+                                static_cast<uint8_t>(entry.RemainingTicks - 1U);
+                            deferredQueue.Entries[kept++] = entry;
+                        } else if (status.is_enabled != 0U) {
+                            emitVoiceHaptic(sourceIndex, entry.PhysicalAddress,
+                                            entry.SampleLength, entry.IsLooping,
+                                            gainL, gainR);
+                        }
+                    }
+                    deferredQueue.Count = kept;
                     for (size_t p = 0U; p < pendingCount; ++p) {
                         deferredQueue.Push(pendingStarts[p].PhysicalAddress,
                                            pendingStarts[p].SampleLength,
@@ -521,6 +553,7 @@ bool NativeA32DspHle::ProcessFrame(
             }
         }
     }
+    StarboardCtr::HdRumble::FlushDspTick();
 
     const DspStatus dspStatus =
         mImpl->Mixers.FinishFrame(mImpl->ReadMix, mImpl->WriteMix,
@@ -681,7 +714,8 @@ bool NativeA32DspHle::RestoreState(const nlohmann::json& state,
             const bool streaming = mImpl->Sources[index].HasQueuedStreamingBuffers();
             mImpl->IsStreamVoice[index] = streaming;
             mImpl->IsMusicWaveVoice[index] = false;
-            mImpl->QueuedBufferSubmits[index] = streaming ? 2U : 0U;
+            mImpl->SawLoopingBuffer[index] = false;
+            mImpl->QueuedBufferSubmits[index] = streaming ? 3U : 0U;
             mImpl->WasVoiceEnabled[index] = streaming;
         }
         return true;

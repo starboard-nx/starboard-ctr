@@ -659,11 +659,28 @@ NativeA32WindowSession::SavestateSettingsOwners() const {
 void NativeA32WindowSession::ServiceSavestateRequests() {
   auto request = savestateLibrary->TakeRequest();
   if (!request.has_value()) return;
+  const bool interactive = launch.SavestateActions.empty();
+  const bool bannerAlreadyShown =
+      Sm3dlNativeGame::SettingsMenuRuntime::ConsumeSavestateBannerShown();
+  if (interactive && !bannerAlreadyShown) {
+    // Present one visible "Saving state..." / "Loading state..." banner frame
+    // before blocking on disk I/O so interactive savestate operations never
+    // appear hung.
+    Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(
+        request->Kind == Sm3dlNativeGame::SavestateRequestKind::Save
+            ? "Saving state..."
+            : "Loading state...",
+        10.0F);
+    Sm3dlNativeGame::SettingsMenuRuntime::MarkSavestateBannerShown();
+    savestateLibrary->Request(*request);
+    return;
+  }
   const auto report = [&](bool success, std::string message) {
     std::cout << "sm3dl_native_game: savestate request "
               << (success ? "succeeded" : "failed") << ": " << message << '\n';
     Fast::Sm3dl::PostHostNotice(message, !success);
     savestateLibrary->Report(success, std::move(message));
+    Sm3dlNativeGame::SettingsMenuRuntime::RefreshSavestateSlots();
   };
   const auto fileName = [](const std::filesystem::path &path) {
     const auto text = path.filename().u8string();
@@ -684,6 +701,7 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
     switch (SaveState(path, request->WithSettings)) {
     case SaveStateOutcome::Deferred:
       ++savestateStats.SaveDeferralCount;
+      Sm3dlNativeGame::SettingsMenuRuntime::MarkSavestateBannerShown();
       savestateLibrary->Request(*request);  // Retried at the next boundary.
       return;
     case SaveStateOutcome::Failed:

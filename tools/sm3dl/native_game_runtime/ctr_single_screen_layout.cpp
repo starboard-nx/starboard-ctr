@@ -72,7 +72,7 @@ constexpr float kCourseLevelLabelGlyphCenterX = 48.0F;
 // 29 px): Row 1 renders at ~18.0 px (7.5% screen height); Row 2 renders at
 // ~15.5 px (6.5%) on both left and right for clean visual symmetry.
 constexpr float kCourseLivesScale = 0.58F;
-constexpr float kCourseStarMedalsScale = 0.50F;
+constexpr float kCourseStarMedalsScale = 0.55F;
 constexpr float kCourseCoinsScale = 0.58F;
 constexpr float kCourseTimerScale = 0.62F;
 constexpr bool kCourseLevelLabelHidden = true;
@@ -184,7 +184,7 @@ constexpr CtrScreenPoint kWindowUpperCenter{200.0F, 120.0F};
 // there, so the window drops in on the single screen as well.
 constexpr float kWindowDrop = 250.0F;
 // How far the window slides down while it closes (IsCtrLowerScreenWindowPiece).
-constexpr float kWindowCloseSlide = 24.0F;
+constexpr float kWindowCloseSlide = 48.0F;
 constexpr CtrLowerScreenRect kWindowRegion{-12.0F, -kWindowDrop - 12.0F, 332.0F, 244.0F + kWindowCloseSlide};
 
 // --- title screen (TitleStart in the layout data) -----------------------------------
@@ -201,9 +201,9 @@ constexpr float kTitleGuideFrameMinimumSize = 70.0F;
 constexpr float kTitleGuideFrameMaximumSize = 78.0F;
 constexpr unsigned kTitleMinimumGuideFrames = 3U;
 constexpr CtrLowerScreenRect kTitlePromptRegion{80.0F, 96.0F, 240.0F, 144.0F};
-constexpr float kTitlePromptScale = 0.6F;
+constexpr float kTitlePromptScale = 0.58F;
 constexpr CtrScreenPoint kTitlePromptLowerCenter{160.0F, 120.0F};
-constexpr CtrScreenPoint kTitlePromptUpperCenter{130.0F, 218.0F};
+constexpr CtrScreenPoint kTitlePromptUpperCenter{130.0F, 224.5F};
 
 // --- file select (FileSelect in the layout data) --------------------------------------
 // Lower screen: three file rows of 288 x 64 at (36, 8), (36, 72) and
@@ -244,6 +244,13 @@ constexpr float kFileLogoShadowMinimumWidth = 380.0F;
 constexpr float kFileLogoScale = 0.56F;
 constexpr CtrScreenPoint kFileLogoAnchor{208.0F, 111.5F};
 constexpr CtrScreenPoint kFileLogoTarget{105.0F, 104.0F};
+// COPY / DELETE mode header banner on FileSelect / FileInfo upper screen:
+// distinct from the 309x200 game logo and placed above the right-hand file
+// cards so it never overlaps the moved logo or File A.
+constexpr float kFileModeBannerMaxWidth = 260.0F;
+constexpr float kFileModeBannerMaxHeight = 60.0F;
+constexpr float kFileModeBannerScale = 0.65F;
+constexpr CtrScreenPoint kFileModeBannerTarget{304.0F, 26.0F};
 
 // --- file info (FileInfo in the layout data) ----------------------------------------
 // Lower screen when a file's info button is opened from FileSelect: two top
@@ -411,8 +418,13 @@ constexpr CtrScreenPoint kMapReserveSlotTarget{kHudMarginX, 212.0F};
 // top-right, matched to Lives' icon/digit scale (0.80) and dynamically
 // left-aligned to a shared right-docked stat rail in ctr_single_screen.cpp so
 // Mario sits directly above the Star Medal and × sits directly above ×.
-constexpr CtrLowerScreenRect kMapMedalTotalUpperRegion{110.0F, 206.0F, 290.0F, 248.0F};
+// Expanded vertically (y 170..256) to catch the enlarged/lifted counter shown
+// on Star-Medal-locked stages; texture filtering rejects MessageFont notices.
+constexpr CtrLowerScreenRect kMapMedalTotalUpperRegion{110.0F, 170.0F, 290.0F, 256.0F};
 constexpr float kMapMedalTotalScale = 0.80F;
+constexpr float kMapMedalTotalNormalHeight = 19.6F;
+constexpr float kMapMedalTotalMinHeightNorm = 0.45F;
+constexpr float kMapMedalTotalMaxHeightNorm = 1.15F;
 constexpr CtrScreenPoint kMapMedalTotalAnchor{220.0F, 229.0F};
 constexpr CtrScreenPoint kMapMedalTotalTarget{kCtrUpperScreenWidth - kHudMarginX, 37.5F};
 // World tabs: centred cleanly in the bottom white strip once the total Star
@@ -431,7 +443,7 @@ constexpr float kMapTrackScale = 0.36F;
 constexpr float kMapTrackLowerLeftX = 8.0F;
 constexpr float kMapTrackLowerBottomY = 178.0F;
 constexpr float kMapTrackLeftX = kHudMarginX;
-constexpr float kMapTrackBottomY = 62.0F;
+constexpr float kMapTrackBottomY = 65.25F;
 // The selected tab's arrow with its shadow (PicArrowWn, ShaArrowWn: under
 // the tab at lower y 40-57, pointing down into the panel this layout leaves
 // out) goes just above the strip, still pointing down: at the selected
@@ -681,6 +693,17 @@ constexpr std::array<std::string_view, kCtrSingleScreenSceneCount> kSceneNames{
            std::fabs(bounds.CenterY() - kCourseReserveItemTouchPoint.Y) <= kReserveRingCenterTolerance;
 }
 
+[[nodiscard]] bool IsShrinkingReserveRing(const CtrLowerScreenElement& element) noexcept {
+    if (!Countable(element)) return false;
+    const auto& bounds = element.Bounds;
+    constexpr float kShrinkingMinimumSize = 16.0F;
+    return bounds.Width() >= kShrinkingMinimumSize && bounds.Width() <= kReserveRingMaximumSize &&
+           bounds.Height() >= kShrinkingMinimumSize && bounds.Height() <= kReserveRingMaximumSize &&
+           std::fabs(bounds.Width() - bounds.Height()) <= 16.0F &&
+           std::fabs(bounds.CenterX() - kCourseReserveItemTouchPoint.X) <= kReserveRingCenterTolerance &&
+           std::fabs(bounds.CenterY() - kCourseReserveItemTouchPoint.Y) <= kReserveRingCenterTolerance;
+}
+
 [[nodiscard]] bool IsTitleGuideFrame(const CtrLowerScreenElement& element) noexcept {
     if (!Countable(element)) return false;
     const auto& bounds = element.Bounds;
@@ -836,7 +859,8 @@ bool IsCtrLowerScreenDimOverlay(const CtrLowerScreenElement& element) noexcept {
            element.Bounds.Left <= 0.0F && element.Bounds.Right >= kCtrLowerScreenWidth;
 }
 
-CtrSingleScreenScene ClassifyCtrSingleScreenScene(std::span<const CtrLowerScreenElement> elements) noexcept {
+CtrSingleScreenScene ClassifyCtrSingleScreenScene(std::span<const CtrLowerScreenElement> elements,
+                                                  CtrSingleScreenScene previousScene) noexcept {
     if (std::none_of(elements.begin(), elements.end(), Countable)) return CtrSingleScreenScene::Unknown;
     // A message window is in front of everything else the pass drew.
     if (std::any_of(elements.begin(), elements.end(), IsCtrLowerScreenWindowPiece)) {
@@ -849,16 +873,34 @@ CtrSingleScreenScene ClassifyCtrSingleScreenScene(std::span<const CtrLowerScreen
     if (!reserveRing && std::any_of(elements.begin(), elements.end(), IsCtrLowerScreenDimOverlay)) {
         return CtrSingleScreenScene::Dialog;
     }
+    // Hoist FileInfo above buttonRows >= 2 so sliding in over 2 or 3 FileSelect
+    // rows never momentarily misclassifies the card as Menu or FileSelect.
+    if (std::any_of(elements.begin(), elements.end(), IsFileInfoPaper) &&
+        (std::any_of(elements.begin(), elements.end(), IsFileInfoMiiCard) ||
+         std::any_of(elements.begin(), elements.end(), IsFileInfoTopButton))) {
+        return CtrSingleScreenScene::FileInfo;
+    }
     if (buttonRows >= kMenuMinimumButtonRows) {
         // Exactly the two rows of the two-button panel: over the map's lower
-        // screen the map's pause menu, otherwise (over the level's lower
-        // screen, or on their own) the game-over menu.
+        // screen the map's pause menu; over a level's lower screen, Layer 2
+        // rows are a 2-button in-level Pause (uncleared courses / Toad House),
+        // while Layer 3+ rows (after two backdrops) or rows without a reserve
+        // ring are the game-over menu (TitleMenu).
         const auto inTwoRowPanel = [](const CtrLowerScreenElement& element) {
             return IsButtonRow(element) && kTwoRowPanelRegion.Contains(element.Bounds, kRegionTolerance);
         };
         if (buttonRows == 2U && std::count_if(elements.begin(), elements.end(), inTwoRowPanel) == 2) {
-            return std::any_of(elements.begin(), elements.end(), IsMapPanel) ? CtrSingleScreenScene::MapPause
-                                                                              : CtrSingleScreenScene::TitleMenu;
+            if (std::any_of(elements.begin(), elements.end(), IsMapPanel)) {
+                return CtrSingleScreenScene::MapPause;
+            }
+            if (reserveRing) {
+                const bool gameOverLayer =
+                    std::all_of(elements.begin(), elements.end(), [&](const CtrLowerScreenElement& element) {
+                        return !inTwoRowPanel(element) || element.Layer >= 3U;
+                    });
+                if (!gameOverLayer) return CtrSingleScreenScene::Pause;
+            }
+            return CtrSingleScreenScene::TitleMenu;
         }
         // Other button rows over the in-level screen are the pause menu.
         if (reserveRing) return CtrSingleScreenScene::Pause;
@@ -868,29 +910,20 @@ CtrSingleScreenScene ClassifyCtrSingleScreenScene(std::span<const CtrLowerScreen
                    element.Bounds.Left >= kFileRowsRegion.Left + 20.0F;
         };
         if (std::count_if(elements.begin(), elements.end(), fileRow) >= static_cast<std::ptrdiff_t>(kFileSelectRows)) {
-            // The game keeps drawing the rows behind a file's info card
-            // (seen on Linux, 2026-11-29): the card decides.
-            if (std::any_of(elements.begin(), elements.end(), IsFileInfoPaper) &&
-                (std::any_of(elements.begin(), elements.end(), IsFileInfoMiiCard) ||
-                 std::any_of(elements.begin(), elements.end(), IsFileInfoTopButton))) {
-                return CtrSingleScreenScene::FileInfo;
-            }
             return CtrSingleScreenScene::FileSelect;
         }
         // Anything else with button rows is a menu of its own.
         return CtrSingleScreenScene::Menu;
     }
-    if (reserveRing) {
+    const auto countStatusRegions = [&]() noexcept {
         unsigned statusRegions = 0;
         for (const auto* region : {&kCourseLevelLabelRegion, &kCourseStarMedalsRegion, &kCourseLivesRegion}) {
             if (RegionHoldsElement(*region, elements)) ++statusRegions;
         }
-        if (statusRegions >= kCourseMinimumStatusRegions) return CtrSingleScreenScene::Course;
-    }
-    if (std::any_of(elements.begin(), elements.end(), IsFileInfoPaper) &&
-        (std::any_of(elements.begin(), elements.end(), IsFileInfoMiiCard) ||
-         std::any_of(elements.begin(), elements.end(), IsFileInfoTopButton))) {
-        return CtrSingleScreenScene::FileInfo;
+        return statusRegions;
+    };
+    if (reserveRing && countStatusRegions() >= kCourseMinimumStatusRegions) {
+        return CtrSingleScreenScene::Course;
     }
     if (std::any_of(elements.begin(), elements.end(), IsAlbumPageBadge) &&
         ((std::any_of(elements.begin(), elements.end(),
@@ -908,6 +941,18 @@ CtrSingleScreenScene ClassifyCtrSingleScreenScene(std::span<const CtrLowerScreen
     if (std::count_if(elements.begin(), elements.end(), IsTitleGuideFrame) >=
         static_cast<std::ptrdiff_t>(kTitleMinimumGuideFrames)) {
         return CtrSingleScreenScene::Title;
+    }
+    // Ringless Course continuation: when already in Course and the reserve item
+    // ring shrinks or disappears on flagpole grab before the course-clear wipe
+    // starts, stay in Course while the status strip (or a shrinking ring with a
+    // status element) remains active and no wipe frame capture has begun.
+    if (previousScene == CtrSingleScreenScene::Course &&
+        std::none_of(elements.begin(), elements.end(), IsCtrLowerScreenFrameCapture)) {
+        const unsigned statusRegions = countStatusRegions();
+        if (statusRegions >= kCourseMinimumStatusRegions ||
+            (statusRegions >= 1U && std::any_of(elements.begin(), elements.end(), IsShrinkingReserveRing))) {
+            return CtrSingleScreenScene::Course;
+        }
     }
     return CtrSingleScreenScene::Unknown;
 }
@@ -1243,12 +1288,16 @@ bool CtrSingleScreenSceneHidesUnderCutsceneBars(CtrSingleScreenScene scene) noex
 }
 
 bool IsCtrUpperScreenScopeOverlay(const CtrLowerScreenRect& upperBounds,
-                                  uint16_t textureWidth, uint16_t textureHeight) noexcept {
-    // GameTelescope (PicFilterL/PicFilterR: 312x307) and GameCannonScope
-    // (PicFilter: 460x460) both stretch 64x64 MyCannon.bclim across the full
-    // screen height and at least half its width.
-    return upperBounds.Valid() && textureWidth == 64U && textureHeight == 64U &&
-           upperBounds.Width() >= 180.0F && upperBounds.Height() >= 220.0F;
+                                  uint16_t textureWidth, uint16_t textureHeight,
+                                  bool textureEnabled) noexcept {
+    // GameTelescope (PicFilterL/PicFilterR: 312x307, y -33..274) and
+    // GameCannonScope (PicFilter: 460x460, y -110..350) both stretch textured
+    // 64x64 MyCannon.bclim past both top and bottom screen edges. Requiring an
+    // enabled texture and oversized full-height bounds prevents untextured 2D
+    // draws (with stale 64x64 regs) and normal 400x240 effects from tripping.
+    return textureEnabled && upperBounds.Valid() && textureWidth == 64U && textureHeight == 64U &&
+           upperBounds.Width() >= 260.0F && upperBounds.Height() >= 260.0F &&
+           upperBounds.Top <= -4.0F && upperBounds.Bottom >= kCtrUpperScreenHeight + 4.0F;
 }
 
 bool CtrSingleScreenSceneMovesUpperElements(CtrSingleScreenScene scene) noexcept {
@@ -1280,7 +1329,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    bool coveredByWindow, bool scopeActive,
                                                    bool courseResultTransition,
                                                    float hudScale,
-                                                   bool hideHud) noexcept {
+                                                   bool hideHud,
+                                                   uint32_t vertexCount) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
     const bool hideUpperHud = hideHud && !coveredByWindow;
@@ -1293,6 +1343,9 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                              (textureWidth == 8U && textureHeight == 8U);
     const bool hudFontTexture = (textureWidth == 32U && textureHeight == 256U) ||
                                 (textureWidth == 256U && textureHeight == 32U);
+    const bool mapMedalTotalTexture =
+        hudFontTexture || (textureWidth <= 64U && textureHeight <= 64U);
+    const bool messageFontTexture = textureWidth >= 128U && textureHeight >= 128U;
     const bool coinEffectTexture = hudFontTexture || (textureWidth == 32U && textureHeight == 32U) ||
                                    (textureWidth == 16U && textureHeight == 16U);
     const bool gyroArrowTexture = (textureWidth == 8U && textureHeight == 16U) ||
@@ -1444,22 +1497,48 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
             placement.WideSide = -1.0F;
         }
     } else if ((scene == CtrSingleScreenScene::Map || scene == CtrSingleScreenScene::MapPause) &&
-               kMapMedalTotalUpperRegion.Contains(upperBounds, 0.0F)) {
+               kMapMedalTotalUpperRegion.Contains(upperBounds, 0.0F) &&
+               (!textureKnown || mapMedalTotalTexture)) {
         if (hideUpperHud && scene == CtrSingleScreenScene::Map) {
             placement.Hidden = true;
         } else {
+            const float measuredHeight = upperBounds.Height();
+            const float heightNorm =
+                measuredHeight > 1.0F
+                    ? std::clamp(kMapMedalTotalNormalHeight / measuredHeight,
+                                 kMapMedalTotalMinHeightNorm, kMapMedalTotalMaxHeightNorm)
+                    : 1.0F;
             placement.Moves = true;
-            placement.Scale = kMapMedalTotalScale * hud;
+            placement.Scale = kMapMedalTotalScale * heightNorm * hud;
             placement.AnchorX = kMapMedalTotalAnchor.X;
-            placement.AnchorY = kMapMedalTotalAnchor.Y;
+            placement.AnchorY =
+                (upperBounds.Top < 216.0F || heightNorm < 0.95F)
+                    ? (upperBounds.CenterY() - 1.4F / heightNorm)
+                    : kMapMedalTotalAnchor.Y;
             placement.TargetX = kMapMedalTotalTarget.X;
             placement.TargetY = MapMedalTotalY(hud);
             placement.WideSide = 1.0F;
         }
     } else if (hideUpperHud && scene == CtrSingleScreenScene::Map &&
+               (!textureKnown || !messageFontTexture) &&
                upperBounds.Top >= 216.0F && upperBounds.Bottom <= 248.0F &&
                upperBounds.Height() <= 32.0F) {
         placement.Hidden = true;
+    } else if ((scene == CtrSingleScreenScene::FileSelect || scene == CtrSingleScreenScene::FileInfo) &&
+               kFileLogoUpperRegion.Contains(upperBounds, 0.0F) &&
+               ((upperBounds.Height() <= kFileModeBannerMaxHeight &&
+                 upperBounds.Width() <= kFileModeBannerMaxWidth) ||
+                (vertexCount > 6U && upperBounds.Height() <= 90.0F))) {
+        if (coveredByWindow) {
+            placement.Hidden = true;
+        } else {
+            placement.Moves = true;
+            placement.Scale = kFileModeBannerScale;
+            placement.AnchorX = kCtrUpperScreenWidth * 0.5F;
+            placement.AnchorY = upperBounds.CenterY();
+            placement.TargetX = kFileModeBannerTarget.X;
+            placement.TargetY = kFileModeBannerTarget.Y;
+        }
     } else if ((scene == CtrSingleScreenScene::FileSelect || scene == CtrSingleScreenScene::FileInfo) &&
                (kFileLogoUpperRegion.Contains(upperBounds, 0.0F) ||
                 (upperBounds.Width() >= kFileLogoShadowMinimumWidth &&

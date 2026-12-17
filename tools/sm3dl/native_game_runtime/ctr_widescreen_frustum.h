@@ -211,7 +211,7 @@ class CtrWidescreenFrustum {
     void Update(Memory& memory, float wideFactor, float vertFactor = 1.0F, float farFactor = 1.0F) {
         const bool wantHoriz = std::isfinite(wideFactor) && wideFactor > 1.0F && wideFactor <= 2.5F;
         const bool wantVert = std::isfinite(vertFactor) && vertFactor > 1.0F && vertFactor <= 2.5F;
-        const bool wantFar = std::isfinite(farFactor) && farFactor > 1.0F && farFactor <= 3.0F;
+        const bool wantFar = std::isfinite(farFactor) && farFactor > 1.0F && farFactor <= 4.5F;
         const bool wantActive = wantHoriz || wantVert || wantFar;
         const bool wantFrustumHook = wantVert || wantFar;
 
@@ -331,12 +331,12 @@ class CtrWidescreenFrustum {
                             std::isfinite(nearVal) && std::isfinite(farVal) &&
                             tanX > 0.05F && tanX < 10.0F &&
                             tanY > 0.05F && tanY < 10.0F &&
-                            nearVal >= 1.0F && farVal >= 500.0F && farVal <= 10000.0F) {
+                            nearVal >= 1.0F && farVal >= 500.0F && farVal <= 50000.0F) {
                             const float newTanX = tanX * mStats.WideFactor;
                             const float newSecX = std::sqrt(1.0F + newTanX * newTanX);
                             const float newTanY = tanY * mStats.VertFactor;
                             const float newSecY = std::sqrt(1.0F + newTanY * newTanY);
-                            const float newFar = farVal * mStats.FarFactor;
+                            const float newFar = std::min(farVal * mStats.FarFactor, 100000.0F);
                             (void)memory.Write32(mFrustum + kFrustumTanHalfFovXOffset,
                                                  std::bit_cast<uint32_t>(newTanX));
                             (void)memory.Write32(mFrustum + kFrustumSecHalfFovXOffset,

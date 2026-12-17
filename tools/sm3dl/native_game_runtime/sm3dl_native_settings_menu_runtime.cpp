@@ -36,12 +36,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -121,21 +123,6 @@ bool IsExplicitOff(const std::optional<std::string>& text) {
     return trimmed[0] == '0' || trimmed == "off" || trimmed == "false";
 }
 
-constexpr std::array<int32_t, 9> kDeadzonePercents{5, 10, 15, 18, 20, 25, 30, 35, 40};
-
-int NearestDeadzoneIndex(int32_t percent) noexcept {
-    int bestIdx = 0;
-    int32_t bestDiff = std::abs(percent - kDeadzonePercents[0]);
-    for (size_t i = 1U; i < kDeadzonePercents.size(); ++i) {
-        const int32_t diff = std::abs(percent - kDeadzonePercents[i]);
-        if (diff < bestDiff) {
-            bestDiff = diff;
-            bestIdx = static_cast<int>(i);
-        }
-    }
-    return bestIdx;
-}
-
 struct ButtonMapEntry {
     NativeControlAction Action;
     const char* Label;
@@ -184,24 +171,70 @@ const char* SwitchGamepadButtonLabel(NativeGamepadButton button) noexcept {
     }
 }
 
-constexpr std::array<const char*, 6> kSavestateSlotLabels{
-    "Quick", "Slot 1", "Slot 2", "Slot 3", "Slot 4", "Slot 5",
+constexpr int kSavestateSlotCount = 5;
+constexpr std::array<const char*, kSavestateSlotCount> kSavestateSlotLabels{
+    "Quick", "Slot 1", "Slot 2", "Slot 3", "Slot 4",
 };
-constexpr std::array<const char*, 6> kSavestateSlotFiles{
+constexpr std::array<const char*, kSavestateSlotCount> kSavestateSlotFiles{
     "quick.sm3dlsav",
     "slot1.sm3dlsav",
     "slot2.sm3dlsav",
     "slot3.sm3dlsav",
     "slot4.sm3dlsav",
-    "slot5.sm3dlsav",
+};
+constexpr std::array<const char*, kSavestateSlotCount> kSavestateSlotKeys{
+    "savestate_slot_0",
+    "savestate_slot_1",
+    "savestate_slot_2",
+    "savestate_slot_3",
+    "savestate_slot_4",
 };
 
+int SavestateSlotIndexFromKey(std::string_view key) noexcept {
+    for (int i = 0; i < kSavestateSlotCount; ++i) {
+        if (key == kSavestateSlotKeys[static_cast<size_t>(i)]) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 std::filesystem::path SavestateSlotPath(const SavestateLibrary& library, int slotIndex) {
-    const int clamped = std::clamp(slotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+    const int clamped = std::clamp(slotIndex, 0, kSavestateSlotCount - 1);
     if (clamped == 0 && !library.FixedSlot().empty()) {
         return library.FixedSlot();
     }
     return library.Directory() / kSavestateSlotFiles[static_cast<size_t>(clamped)];
+}
+
+std::string FormatSavestateTimestamp(std::filesystem::file_time_type ftime) {
+    using namespace std::chrono;
+    const auto sctp = time_point_cast<system_clock::duration>(
+        ftime - std::filesystem::file_time_type::clock::now() + system_clock::now());
+    const std::time_t tt = system_clock::to_time_t(sctp);
+    const std::time_t nowTt = system_clock::to_time_t(system_clock::now());
+    std::tm fileTm{};
+    std::tm nowTm{};
+#if defined(_WIN32)
+    if (localtime_s(&fileTm, &tt) != 0 || localtime_s(&nowTm, &nowTt) != 0) {
+        return "Saved";
+    }
+#else
+    if (localtime_r(&tt, &fileTm) == nullptr || localtime_r(&nowTt, &nowTm) == nullptr) {
+        return "Saved";
+    }
+#endif
+    char buf[32]{};
+    if (fileTm.tm_year == nowTm.tm_year && fileTm.tm_yday == nowTm.tm_yday) {
+        std::snprintf(buf, sizeof(buf), "Saved  %02d:%02d", fileTm.tm_hour, fileTm.tm_min);
+    } else {
+        static constexpr const char* kMonths[12]{
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+        const char* mon = (fileTm.tm_mon >= 0 && fileTm.tm_mon < 12) ? kMonths[fileTm.tm_mon] : "???";
+        std::snprintf(buf, sizeof(buf), "Saved  %s %02d", mon, fileTm.tm_mday);
+    }
+    return std::string(buf);
 }
 
 Row OnOff(std::string key, std::string label, Applies when, bool configuredOn, uint32_t bit,
@@ -211,8 +244,11 @@ Row OnOff(std::string key, std::string label, Applies when, bool configuredOn, u
     row.File = std::move(key);
     row.Label = std::move(label);
     row.When = when;
+    const bool defaultOn = offText.has_value();
     row.Values = {{"off", std::move(offText), 0U}, {"on", std::move(onText), bit}};
     row.Configured = row.Current = configuredOn ? 1 : 0;
+    row.DefaultValue = defaultOn ? 1 : 0;
+    row.Resettable = true;
     return row;
 }
 
@@ -295,8 +331,22 @@ struct State {
     NativeControlAction ButtonMapCaptureAction = NativeControlAction::A;
     std::chrono::steady_clock::time_point ButtonMapCaptureStartedAt{};
     std::shared_ptr<SavestateLibrary> Savestates;
-    int SavestateSlotIndex = 0;
-    std::array<bool, 6> SavestateSlotOccupied{};
+    struct SavestateSlotInfo {
+        bool Occupied = false;
+        std::string StatusText = "Empty";
+    };
+    std::array<SavestateSlotInfo, kSavestateSlotCount> SavestateSlotInfos{};
+    bool SavestateShortcuts = false;
+    std::optional<SavestateRequest> PendingSavestateRequest;
+    int PendingSavestateFrames = 0;
+    std::atomic<bool> SavestateBannerShown{false};
+    std::atomic<uint64_t> LiveDisplayRevision{0U};
+    ConfirmModalState ConfirmModal{};
+    bool ConfirmWaitRelease = false;
+    bool PrevMenuX = false;
+    bool PrevMenuY = false;
+    bool PrevQuickSaveCombo = false;
+    bool PrevQuickLoadCombo = false;
     bool CloseWaitButtonRelease = false;
     std::mutex StatusToastMutex;
     std::string StatusToastText;
@@ -411,23 +461,61 @@ void SetStatusToast(State& state, std::string message, float durationSeconds) {
 }
 
 void RefreshSavestateSlotCache(State& state) {
-    state.SavestateSlotOccupied.fill(false);
+    for (auto& info : state.SavestateSlotInfos) {
+        info.Occupied = false;
+        info.StatusText = "Empty";
+    }
     if (state.Savestates == nullptr) return;
-    for (int i = 0; i < static_cast<int>(kSavestateSlotFiles.size()); ++i) {
+    for (int i = 0; i < kSavestateSlotCount; ++i) {
         const auto path = SavestateSlotPath(*state.Savestates, i);
         std::error_code ec;
-        state.SavestateSlotOccupied[static_cast<size_t>(i)] =
-            std::filesystem::is_regular_file(path, ec) && !ec;
+        const bool exists = std::filesystem::is_regular_file(path, ec) && !ec;
+        auto& slot = state.SavestateSlotInfos[static_cast<size_t>(i)];
+        slot.Occupied = exists;
+        if (exists) {
+            std::error_code timeEc;
+            const auto mtime = std::filesystem::last_write_time(path, timeEc);
+            slot.StatusText = timeEc ? std::string("Saved") : FormatSavestateTimestamp(mtime);
+        } else {
+            slot.StatusText = "Empty";
+        }
     }
+}
+
+void BumpLiveDisplayRevision(State& state) noexcept {
+    state.LiveDisplayRevision.fetch_add(1U, std::memory_order_release);
+}
+
+void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slotIndex,
+                               bool fromMenu = true) {
+    if (state.Savestates == nullptr) return;
+    const int slot = std::clamp(slotIndex, 0, kSavestateSlotCount - 1);
+    const auto path = SavestateSlotPath(*state.Savestates, slot);
+    SetStatusToast(state,
+                   kind == SavestateRequestKind::Save ? "Saving state..." : "Loading state...",
+                   10.0F);
+    state.PendingSavestateRequest = SavestateRequest{kind, false, path};
+    state.PendingSavestateFrames = 2;
+    state.SavestateBannerShown.store(true, std::memory_order_release);
+    if (fromMenu) {
+        state.TheMenu.SetOpen(false);
+        state.CloseWaitButtonRelease = true;
+    }
+    StarboardCtr::HdRumble::TriggerPreset(
+        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+    state.LogLines.push_back(
+        std::string(kind == SavestateRequestKind::Save ? "savestate_save=slot_"
+                                                       : "savestate_load=slot_") +
+        std::to_string(slot));
 }
 
 void SyncControlRowsFromRuntime(State& state) {
     if (state.ControlConfig == nullptr) return;
     const auto cfg = state.ControlConfig->Snapshot().Config;
     (void)state.TheMenu.SyncRowValue(
-        "left_stick_deadzone", NearestDeadzoneIndex(cfg.MovementStickDeadZonePercent));
+        "left_stick_deadzone", DeadzoneIndexForPercent(cfg.MovementStickDeadZonePercent));
     (void)state.TheMenu.SyncRowValue(
-        "right_stick_deadzone", NearestDeadzoneIndex(cfg.LookStickDeadZonePercent));
+        "right_stick_deadzone", DeadzoneIndexForPercent(cfg.LookStickDeadZonePercent));
 }
 
 bool ApplyControlConfig(State& state, const NativeControlConfig& cfg, const char* context) {
@@ -607,28 +695,27 @@ std::vector<Row> MakeRows() {
                              OnUnlessZero(ReadSetting("fxaa", "SM3DL_FXAA")), Ab::kFxaa));
     }
     {
-        // Live toggle for user-installed Azahar/Citra HD texture packs in textures/
-        // (on by default when a pack is installed; displays "none" when no pack is found).
-        const auto text = ReadSetting("hd_textures", "SM3DL_HD_TEXTURES");
-        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("hd_textures", "HD texture packs", Applies::Now, on, Ab::kHdTextures, std::string("0")));
-    }
-    {
-        // Decode scale for HD texture packs (0 = Full, 1 = Half, 2 = Quarter).
+        // Unified HD texture packs selector (Off / Half / Full; default Full).
+        // Persisted cleanly to config/hd_textures ("0" when Off, deleted when On)
+        // and config/hd_texture_scale ("half" when Half, deleted when Full) for
+        // 100% backwards compatibility with existing user configs on disk.
         Row row;
-        row.Key = row.File = "hd_texture_scale";
-        row.Label = "HD texture resolution";
+        row.Key = "hd_textures";
+        row.File.clear(); // Persisted manually in Apply().
+        row.Label = "HD texture packs";
         row.When = Applies::Now;
         row.Values = {
-            {"Full", std::nullopt, 0U},
-            {"Half", std::string("half"), 0U},
-            {"Quarter", std::string("quarter"), 0U},
+            {"Off", std::string("0"), 0U},
+            {"Half", std::string("half"), Ab::kHdTextures},
+            {"Full", std::nullopt, Ab::kHdTextures},
         };
-        const auto text = ReadSetting("hd_texture_scale", "SM3DL_HD_TEXTURE_SCALE");
-        const uint8_t shift = text.has_value()
-                                  ? Fast::Deko3d::ParseTexturePackDownscaleShift(*text)
-                                  : 0U;
-        row.Configured = row.Current = static_cast<int>(std::min<uint8_t>(shift, 2U));
+        const auto hdText = ReadSetting("hd_textures", "SM3DL_HD_TEXTURES");
+        const auto scaleText = ReadSetting("hd_texture_scale", "SM3DL_HD_TEXTURE_SCALE");
+        const int mode = ParseHdTexturePackMode(
+            hdText.has_value() ? std::optional<std::string_view>(*hdText) : std::nullopt,
+            scaleText.has_value() ? std::optional<std::string_view>(*scaleText) : std::nullopt);
+        row.Configured = row.Current = mode;
+        row.DefaultValue = 2;
         rows.push_back(std::move(row));
     }
     {
@@ -638,35 +725,26 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("distance_fog", "Distance fog", Applies::Now, on, 0U, std::string("0")));
     }
     {
-        // Hide course and world map HUD (shown when paused). Off by default.
+        // Hide course and world map HUD (shown when paused). Hidden from the
+        // Settings UI while still honouring manual config/hide_hud files (default off).
         const auto text = ReadSetting("hide_hud", "SM3DL_HIDE_HUD");
         const bool on = text.has_value() && !IsExplicitOff(text);
-        rows.push_back(OnOff("hide_hud", "Hide HUD", Applies::Now, on, 0U));
+        Row row = OnOff("hide_hud", "Hide HUD", Applies::Now, on, 0U);
+        row.Hidden = true;
+        rows.push_back(std::move(row));
     }
     {
-        // Stick deadzones and interactive controller button mapping (backed by
-        // NativeControlConfigRuntime and persisted in sm3dl_controls.json).
+        // Stick deadzones (0%..40% in 1% steps, default 0%) and interactive
+        // controller button mapping (backed by NativeControlConfigRuntime and
+        // persisted in sm3dl_controls.json).
         const auto& ctrl = Get().ControlConfig;
+        const NativeControlConfig defaultCfg{};
         const NativeControlConfig cfg =
-            ctrl != nullptr ? ctrl->Snapshot().Config : NativeControlConfig{};
-        auto makeDeadzoneRow = [&](const char* key, const char* label, int32_t currentPct) {
-            Row row;
-            row.Key = key;
-            row.File.clear();
-            row.Label = label;
-            row.When = Applies::Now;
-            row.Hidden = (ctrl == nullptr);
-            row.Values.reserve(kDeadzonePercents.size());
-            for (const int32_t pct : kDeadzonePercents) {
-                row.Values.push_back({std::to_string(pct) + "%", std::nullopt, 0U});
-            }
-            row.Configured = row.Current = NearestDeadzoneIndex(currentPct);
-            return row;
-        };
-        rows.push_back(makeDeadzoneRow("left_stick_deadzone", "Left stick deadzone",
-                                       cfg.MovementStickDeadZonePercent));
-        rows.push_back(makeDeadzoneRow("right_stick_deadzone", "Right stick deadzone",
-                                       cfg.LookStickDeadZonePercent));
+            ctrl != nullptr ? ctrl->Snapshot().Config : defaultCfg;
+        rows.push_back(BuildDeadzoneSliderRow("left_stick_deadzone", "Left stick deadzone",
+                                              cfg.MovementStickDeadZonePercent, ctrl == nullptr));
+        rows.push_back(BuildDeadzoneSliderRow("right_stick_deadzone", "Right stick deadzone",
+                                              cfg.LookStickDeadZonePercent, ctrl == nullptr));
         Row mapRow;
         mapRow.Key = "button_mapping";
         mapRow.File.clear();
@@ -674,54 +752,59 @@ std::vector<Row> MakeRows() {
         mapRow.When = Applies::Now;
         mapRow.Hidden = (ctrl == nullptr);
         mapRow.Values = {{"Open", std::nullopt, 0U}};
+        mapRow.Resettable = false;
         rows.push_back(std::move(mapRow));
     }
     {
-        // Save-state slot selector and save/load actions (shown when a SavestateLibrary
-        // has been injected by the window session).
+        // Configurable shortcut combo to open/close the Settings menu (persisted
+        // in config/menu_combo; default L3 + R3).
+        Row row;
+        row.Key = row.File = "menu_combo";
+        row.Label = "Menu shortcut";
+        row.When = Applies::Now;
+        row.Values = {
+            {ShortcutComboLabel(ShortcutCombo::L3R3), ShortcutComboFileText(ShortcutCombo::L3R3), 0U},
+            {ShortcutComboLabel(ShortcutCombo::LRPlus), ShortcutComboFileText(ShortcutCombo::LRPlus), 0U},
+            {ShortcutComboLabel(ShortcutCombo::LRMinus), ShortcutComboFileText(ShortcutCombo::LRMinus), 0U},
+            {ShortcutComboLabel(ShortcutCombo::ZlZrMinus), ShortcutComboFileText(ShortcutCombo::ZlZrMinus), 0U},
+        };
+        const auto text = ReadSetting("menu_combo", "SM3DL_MENU_COMBO");
+        const ShortcutCombo combo =
+            text.has_value() ? ParseShortcutCombo(*text) : ShortcutCombo::L3R3;
+        row.Configured = row.Current = static_cast<int>(combo);
+        row.DefaultValue = 0;
+        rows.push_back(std::move(row));
+    }
+    {
+        // Dedicated Save states tab: 5 direct slot rows (Quick, Slot 1..4) plus
+        // default-off Quick shortcuts toggle (L3 + L / R). Hidden automatically
+        // when no SavestateLibrary is injected.
         const bool hasSavestates = Get().Savestates != nullptr;
-        Row slotRow;
-        slotRow.Key = slotRow.File = "savestate_slot";
-        slotRow.Label = "Save state slot";
-        slotRow.When = Applies::Now;
-        slotRow.Hidden = !hasSavestates;
-        slotRow.Values.reserve(kSavestateSlotLabels.size());
-        for (size_t i = 0U; i < kSavestateSlotLabels.size(); ++i) {
-            slotRow.Values.push_back(
-                {kSavestateSlotLabels[i],
-                 i == 0U ? std::nullopt : std::optional<std::string>(std::to_string(i)),
-                 0U});
+        for (int s = 0; s < kSavestateSlotCount; ++s) {
+            Row slotRow;
+            slotRow.Key = kSavestateSlotKeys[static_cast<size_t>(s)];
+            slotRow.File.clear();
+            slotRow.Label = kSavestateSlotLabels[static_cast<size_t>(s)];
+            slotRow.When = Applies::Now;
+            slotRow.Hidden = !hasSavestates;
+            slotRow.Values = {{"Empty", std::nullopt, 0U}};
+            slotRow.Resettable = false;
+            rows.push_back(std::move(slotRow));
         }
-        int slotIdx = 0;
-        if (const auto text = ReadSetting("savestate_slot", "SM3DL_SAVESTATE_SLOT");
-            text.has_value() && !text->empty()) {
-            char* end = nullptr;
-            const long parsed = std::strtol(text->c_str(), &end, 10);
-            if (end != text->c_str() && parsed >= 0L &&
-                parsed < static_cast<long>(kSavestateSlotFiles.size())) {
-                slotIdx = static_cast<int>(parsed);
-            }
-        }
-        slotRow.Configured = slotRow.Current = slotIdx;
-        rows.push_back(std::move(slotRow));
-
-        Row saveRow;
-        saveRow.Key = "savestate_save";
-        saveRow.File.clear();
-        saveRow.Label = "Save state";
-        saveRow.When = Applies::Now;
-        saveRow.Hidden = !hasSavestates;
-        saveRow.Values = {{"Save", std::nullopt, 0U}};
-        rows.push_back(std::move(saveRow));
-
-        Row loadRow;
-        loadRow.Key = "savestate_load";
-        loadRow.File.clear();
-        loadRow.Label = "Load state";
-        loadRow.When = Applies::Now;
-        loadRow.Hidden = !hasSavestates;
-        loadRow.Values = {{"Load", std::nullopt, 0U}};
-        rows.push_back(std::move(loadRow));
+        Row shortcutsRow;
+        shortcutsRow.Key = shortcutsRow.File = "savestate_shortcuts";
+        shortcutsRow.Label = "Quick shortcuts";
+        shortcutsRow.When = Applies::Now;
+        shortcutsRow.Hidden = !hasSavestates;
+        shortcutsRow.Values = {
+            {"Off", std::nullopt, 0U},
+            {"L3 + L / R", std::string("1"), 0U},
+        };
+        const auto text = ReadSetting("savestate_shortcuts", "SM3DL_SAVESTATE_SHORTCUTS");
+        const bool enabled = text.has_value() && !text->empty() && !IsExplicitOff(text);
+        shortcutsRow.Configured = shortcutsRow.Current = enabled ? 1 : 0;
+        shortcutsRow.DefaultValue = 0;
+        rows.push_back(std::move(shortcutsRow));
     }
     {
         // On by default: no file = on, 0 = off.
@@ -755,6 +838,7 @@ std::vector<Row> MakeRows() {
             }
         }
         row.Configured = row.Current = value;
+        row.DefaultValue = 1;
         rows.push_back(std::move(row));
     }
     {
@@ -784,6 +868,7 @@ std::vector<Row> MakeRows() {
             else if (c == 'b' || c == 'B' || c == '3') value = 3;
         }
         row.Configured = row.Current = value;
+        row.DefaultValue = 0;
         rows.push_back(std::move(row));
     }
     {
@@ -805,6 +890,7 @@ std::vector<Row> MakeRows() {
             else if (c == 'h' || c == 'H' || c == '2') value = 2;
         }
         row.Configured = row.Current = value;
+        row.DefaultValue = 1;
         rows.push_back(std::move(row));
     }
     {
@@ -856,6 +942,7 @@ std::vector<Row> MakeRows() {
             row.When = Applies::Now;
             row.Category = "Cheats";
             row.Values = {{"Wrong region", std::nullopt, 0U}};
+            row.Resettable = false;
             row.Description = "Expected " + gw.Discovery().ExpectedTitleIdHex + ".txt or cheats.txt in cheats/";
             rows.push_back(std::move(row));
         }
@@ -878,6 +965,7 @@ std::vector<Row> MakeRows() {
                                   ? StarboardCtr::ParseRumbleStrength(*text)
                                   : StarboardCtr::RumbleStrength::Normal;
         row.Configured = row.Current = static_cast<int>(strength);
+        row.DefaultValue = static_cast<int>(StarboardCtr::RumbleStrength::Normal);
         rows.push_back(std::move(row));
     }
     {
@@ -915,6 +1003,7 @@ std::vector<Row> MakeRows() {
             {"Extra large", std::string("xlarge"), 0U},
         };
         row.Configured = row.Current = st.DockedMode ? st.HudScaleDockedIdx : st.HudScaleHandheldIdx;
+        row.DefaultValue = static_cast<int>(kCtrHudDefaultScaleIndex);
         rows.push_back(std::move(row));
     }
     {
@@ -955,13 +1044,19 @@ std::vector<Row> MakeRows() {
 #else
         const bool on = text.has_value() && !text->empty() && (*text)[0] == '1';
 #endif
-        rows.push_back(OnOff("shader_fast", "Fast shaders", Applies::Now, on, Ab::kShader, std::string("0")));
+        Row row = OnOff("shader_fast", "Fast shaders", Applies::Now, on, Ab::kShader, std::string("0"));
+#if !defined(__SWITCH__)
+        row.DefaultValue = 0;
+#endif
+        rows.push_back(std::move(row));
     }
     rows.push_back(OnOff("sky_last", "Sky after solid ground", Applies::Now,
                          OnUnlessZero(ReadSetting("sky_last", "SM3DL_SKY_LAST")), Ab::kSkyLast));
     {
         // 60 FPS visual lead: Smooth (0, pure delay) / Balanced (default, half-step lead,
         // zero extrapolation) / Low (1, full lead cutting 1 frame of 60 FPS delay).
+        // Hidden from Settings UI so Balanced (HalfLead) is locked globally by default
+        // while still honouring manual config/fps60_lead files for testing.
         Row row;
         row.Key = row.File = "fps60_lead";
         row.Label = "Input latency";
@@ -979,6 +1074,8 @@ std::vector<Row> MakeRows() {
 #endif
         }
         row.Configured = row.Current = value;
+        row.DefaultValue = 1;
+        row.Hidden = true;
         rows.push_back(std::move(row));
     }
     {
@@ -988,8 +1085,12 @@ std::vector<Row> MakeRows() {
 #else
         const bool on = text.has_value() && !text->empty() && (*text)[0] == '1';
 #endif
-        rows.push_back(OnOff("input_frame_delay", "Read input later", Applies::Now,
-                             on, Ab::kFrameDelay, std::string("0")));
+        Row row = OnOff("input_frame_delay", "Read input later", Applies::Now,
+                        on, Ab::kFrameDelay, std::string("0"));
+#if !defined(__SWITCH__)
+        row.DefaultValue = 0;
+#endif
+        rows.push_back(std::move(row));
     }
     {
         // No file = auto since 2026-11-29 (the console keeps the pass where it
@@ -1013,6 +1114,7 @@ std::vector<Row> MakeRows() {
         row.When = Applies::Now;
         row.Values = {{"0 old", std::string("0"), 0U}, {"1 new", std::string("1"), 0U}, {"2 strict", std::string("2"), 0U}};
         row.Configured = row.Current = std::clamp(Sm3dlPicaVisualConfiguredWeakPairPolicy(), 0, 2);
+        row.DefaultValue = 1;
         rows.push_back(std::move(row));
     }
     {
@@ -1076,6 +1178,7 @@ std::vector<Row> MakeRows() {
         int value = 1;
         if (text.has_value() && !text->empty()) value = (*text)[0] == '0' ? 0 : (*text)[0] == '2' ? 2 : 1;
         row.Configured = row.Current = value;
+        row.DefaultValue = 1;
         rows.push_back(std::move(row));
     }
     {
@@ -1108,6 +1211,7 @@ std::vector<Row> MakeRows() {
             row.Key = row.File = key;
             row.Label = label;
             row.When = Applies::Now;
+            row.IsSlider = true;
             row.Values = {
                 {"Off", std::string("0"), 0U},   {"10%", std::string("10"), 0U},
                 {"20%", std::string("20"), 0U},  {"30%", std::string("30"), 0U},
@@ -1127,6 +1231,7 @@ std::vector<Row> MakeRows() {
                 }
             }
             row.Configured = row.Current = value;
+            row.DefaultValue = 10;
             return row;
         };
         rows.push_back(makeVolumeRow("audio_volume", "Overall volume", "SM3DL_AUDIO_VOLUME"));
@@ -1152,6 +1257,7 @@ std::vector<Row> MakeRows() {
             else value = 1;
         }
         row.Configured = row.Current = value;
+        row.DefaultValue = 1;
         rows.push_back(std::move(row));
     }
     {
@@ -1252,6 +1358,7 @@ std::vector<Row> MakeRows() {
         row.Label = "Switch Mii Editor";
         row.When = Applies::Now;
         row.Values = {{"Open", std::nullopt, 0U}};
+        row.Resettable = false;
         rows.push_back(std::move(row));
     }
 #endif
@@ -1288,6 +1395,8 @@ std::vector<Row> MakeRows() {
             row.Values = {{"Stable", std::nullopt, 0U}};
             row.Configured = row.Current = 0;
         }
+        row.DefaultValue = 0;
+        row.Resettable = devUnlocked;
         rows.push_back(std::move(row));
     }
     {
@@ -1300,6 +1409,7 @@ std::vector<Row> MakeRows() {
         row.Hidden = !Get().DevModeUnlocked;
         row.Values = {{"Channel latest", std::nullopt, 0U}};
         row.Configured = row.Current = 0;
+        row.Resettable = false;
         rows.push_back(std::move(row));
     }
     {
@@ -1308,6 +1418,7 @@ std::vector<Row> MakeRows() {
         row.Label = "Update game";
         row.When = Applies::Now;
         row.Values = {{"Update", std::nullopt, 0U}};
+        row.Resettable = false;
         rows.push_back(std::move(row));
     }
 #endif
@@ -1342,18 +1453,15 @@ std::vector<Row> MakeRows() {
     placements.push_back({"distance_fog", "Display", "Show in-game distance fog"});
     placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus and HUD artwork"});
     placements.push_back({"hd_textures", "Display", ""});
-    placements.push_back({"hd_texture_scale", "Display", "Decode scale for HD texture packs (lower uses less memory)"});
     if (hasHudOverlay) {
         placements.push_back({"hud_overlay", "Display", "Relocate floating HUD elements onto the wide screen"});
     }
     if (singleScreen || hasHudOverlay) {
         placements.push_back({"hud_scale", "Display", "Adjust the size of on-screen HUD elements"});
     }
-    if (singleScreen || hasHudOverlay) {
-        placements.push_back({"hide_hud", "Display",
-                              singleScreen ? "Hide course and world map HUD (shown when paused)"
-                                           : "Hide gameplay HUD elements"});
-    }
+    placements.push_back({"hide_hud", "Display",
+                          singleScreen ? "Hide course and world map HUD (shown when paused)"
+                                       : "Hide gameplay HUD elements"});
     if (native60 || (!singleScreen && profile.BottomScreenCenteredOverlay)) {
         placements.push_back({"bottom_screen_style", "Display",
                               hasLowerHud ? "Choose between modal map or corner minimap"
@@ -1367,14 +1475,13 @@ std::vector<Row> MakeRows() {
 
     // --- Controls ---
     placements.push_back({"button_mapping", "Controls", "Customise controller button layout"});
+    placements.push_back({"menu_combo", "Controls", "Button combo held 0.5s to open this menu"});
     placements.push_back({"left_stick_deadzone", "Controls", "Ignore small resting movement on the left stick"});
     placements.push_back({"right_stick_deadzone", "Controls", "Ignore small resting movement on the right stick"});
     if (hasRumble) {
         placements.push_back({"rumble", "Controls", "Controller vibration strength"});
     }
-    if (!native60) {
-        placements.push_back({"fps60_lead", "Controls", "Balanced is default, Low cuts 1 frame of 60 FPS delay"});
-    }
+    placements.push_back({"fps60_lead", "Controls", "Balanced is default, Low cuts 1 frame of 60 FPS delay"});
     if (singleScreen) {
         placements.push_back({"camera_zoom", "Controls", "Adjust how far back the camera sits"});
         placements.push_back({"invert_camera", "Controls", "Flip the right-stick camera axes"});
@@ -1405,10 +1512,14 @@ std::vector<Row> MakeRows() {
         }
     }
 
+    // --- Save states (shown automatically whenever SavestateLibrary is injected) ---
+    for (int s = 0; s < kSavestateSlotCount; ++s) {
+        placements.push_back({kSavestateSlotKeys[static_cast<size_t>(s)], "Save states", ""});
+    }
+    placements.push_back({"savestate_shortcuts", "Save states",
+                          "Hold L3 + L to quick-save, L3 + R to quick-load (Off by default)"});
+
     // --- System ---
-    placements.push_back({"savestate_slot", "System", "Slot used for saving and loading states"});
-    placements.push_back({"savestate_save", "System", "Snapshot gameplay and save data into the selected slot"});
-    placements.push_back({"savestate_load", "System", "Restore gameplay and save data from the selected slot"});
     if (Get().AvailableLanguages.size() > 1U) {
         placements.push_back({"language", "System", "Game language (applies on next launch)"});
     }
@@ -2019,8 +2130,7 @@ void Apply(State& state, const Change& change) {
         return;
     }
 #if defined(__SWITCH__)
-    if ((row.Key == "hd_textures" || row.Key == "hd_texture_scale") &&
-        !Fast::Deko3d::HasInstalledTexturePack()) {
+    if (row.Key == "hd_textures" && !Fast::Deko3d::HasInstalledTexturePack()) {
         // Keep the setting untouched until the player installs a texture pack.
         state.TheMenu.OverrideAtStart(row.Key, row.Configured);
         return;
@@ -2043,8 +2153,7 @@ void Apply(State& state, const Change& change) {
     }
     if (row.Key == "left_stick_deadzone" || row.Key == "right_stick_deadzone") {
         if (state.ControlConfig != nullptr) {
-            const int idx = std::clamp(row.Current, 0, static_cast<int>(kDeadzonePercents.size()) - 1);
-            const int32_t pct = kDeadzonePercents[static_cast<size_t>(idx)];
+            const int32_t pct = DeadzonePercentForIndex(row.Current);
             auto cfg = state.ControlConfig->Snapshot().Config;
             if (row.Key == "left_stick_deadzone") {
                 cfg.MovementStickDeadZonePercent = pct;
@@ -2056,45 +2165,23 @@ void Apply(State& state, const Change& change) {
         }
         return;
     }
-    if (row.Key == "savestate_slot") {
-        state.SavestateSlotIndex =
-            std::clamp(row.Current, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
-    }
-    if (row.Key == "savestate_save") {
+    if (const int slot = SavestateSlotIndexFromKey(row.Key); slot >= 0) {
         if (state.Savestates != nullptr) {
-            const int slot =
-                std::clamp(state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
-            const auto path = SavestateSlotPath(*state.Savestates, slot);
-            state.Savestates->Request(SavestateRequest{SavestateRequestKind::Save, false, path});
-            state.SavestateSlotOccupied[static_cast<size_t>(slot)] = true;
-            state.TheMenu.SetOpen(false);
-            state.CloseWaitButtonRelease = true;
-            StarboardCtr::HdRumble::TriggerPreset(
-                StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
-            state.LogLines.push_back(std::string("savestate_save=slot_") + std::to_string(slot));
-        }
-        return;
-    }
-    if (row.Key == "savestate_load") {
-        if (state.Savestates != nullptr) {
-            const int slot =
-                std::clamp(state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
             const auto path = SavestateSlotPath(*state.Savestates, slot);
             std::error_code ec;
             const bool exists = std::filesystem::is_regular_file(path, ec) && !ec;
-            state.SavestateSlotOccupied[static_cast<size_t>(slot)] = exists;
-            if (!exists) {
-                SetStatusToast(state, "Selected save state slot is empty", 2.6F);
-                return;
-            }
-            state.Savestates->Request(SavestateRequest{SavestateRequestKind::Load, false, path});
-            state.TheMenu.SetOpen(false);
-            state.CloseWaitButtonRelease = true;
-            StarboardCtr::HdRumble::TriggerPreset(
-                StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
-            state.LogLines.push_back(std::string("savestate_load=slot_") + std::to_string(slot));
+            state.SavestateSlotInfos[static_cast<size_t>(slot)].Occupied = exists;
+            QueueInteractiveSavestate(
+                state, exists ? SavestateRequestKind::Load : SavestateRequestKind::Save, slot);
         }
         return;
+    }
+    if (row.Key == "savestate_shortcuts") {
+        state.SavestateShortcuts = (row.Current == 1);
+    }
+    if (row.Key == "menu_combo") {
+        state.TheMenu.SetShortcutCombo(
+            static_cast<ShortcutCombo>(std::clamp(row.Current, 0, 3)));
     }
     if (row.Key == "mii") {
         if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
@@ -2107,21 +2194,41 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "fps_counter") state.FpsCounterPosition = std::clamp(row.Current, 0, 2);
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
-    if (row.Key == "hide_hud") state.HideHud = row.Current == 1;
+    if (row.Key == "hide_hud") {
+        state.HideHud = row.Current == 1;
+        BumpLiveDisplayRevision(state);
+    }
     if (row.Key == "distance_fog") {
         state.DistanceFog = row.Current == 1;
         Sm3dlNativeGame::SetPicaDistanceFogEnabled(state.DistanceFog);
+        BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "hd_texture_scale") {
-        const uint8_t shift = static_cast<uint8_t>(std::clamp(row.Current, 0, 2));
+    if (row.Key == "fxaa" || row.Key == "ui_upscale") {
+        BumpLiveDisplayRevision(state);
+    }
+    if (row.Key == "hd_textures") {
+        const uint8_t shift = (row.Current == 1) ? 1U : 0U;
         state.HdTextureScaleShift = shift;
         Fast::Deko3d::SetTexturePackDownscaleShift(shift);
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetDownscaleShift(shift);
+        if (!state.ConfigDirectory.empty()) {
+            if (row.Current == 0) {
+                WriteSettingFile(state.ConfigDirectory + "hd_textures", std::string("0"));
+            } else if (row.Current == 1) {
+                WriteSettingFile(state.ConfigDirectory + "hd_textures", std::nullopt);
+                WriteSettingFile(state.ConfigDirectory + "hd_texture_scale", std::string("half"));
+            } else {
+                WriteSettingFile(state.ConfigDirectory + "hd_textures", std::nullopt);
+                WriteSettingFile(state.ConfigDirectory + "hd_texture_scale", std::nullopt);
+            }
+        }
+        BumpLiveDisplayRevision(state);
     }
     if (row.Key == "motion_controls") state.MotionControls = row.Current == 1;
     if (row.Key == "camera_zoom") {
         constexpr std::array<float, 4> kZooms{1.15F, 1.0F, 0.88F, 0.78F};
         state.CameraZoom = kZooms[static_cast<size_t>(std::clamp(row.Current, 0, 3))];
+        BumpLiveDisplayRevision(state);
     }
     if (row.Key == "camera_pitch") state.CameraPitch = row.Current == 1;
     if (row.Key == "invert_camera") {
@@ -2136,7 +2243,10 @@ void Apply(State& state, const Change& change) {
         state.InvertGyroX = (row.Current == 1 || row.Current == 3);
         state.InvertGyroY = (row.Current == 2 || row.Current == 3);
     }
-    (void)DispatchTitleHookSettingChange(row, StarboardCtr::GetTitleHooks());
+    if (DispatchTitleHookSettingChange(row, StarboardCtr::GetTitleHooks()) &&
+        row.Source == RowSource::TitleSetting) {
+        BumpLiveDisplayRevision(state);
+    }
     if (row.Key == "rumble") {
         const auto strength = static_cast<StarboardCtr::RumbleStrength>(
             std::clamp(row.Current, 0, 3));
@@ -2146,7 +2256,10 @@ void Apply(State& state, const Change& change) {
                 StarboardCtr::HdRumblePreset::SettingsConfirm, 1.0F, 1.0F, true);
         }
     }
-    if (row.Key == "hud_overlay") state.HudOverlay = row.Current == 1;
+    if (row.Key == "hud_overlay") {
+        state.HudOverlay = row.Current == 1;
+        BumpLiveDisplayRevision(state);
+    }
     if (row.Key == "hud_scale") {
         const int clamped = std::clamp(row.Current, 0, static_cast<int>(kCtrHudScalePresetCount) - 1);
         const char* modeFile = state.DockedMode ? "hud_scale_docked" : "hud_scale_handheld";
@@ -2158,12 +2271,16 @@ void Apply(State& state, const Change& change) {
         if (!state.ConfigDirectory.empty()) {
             WriteSettingFile(state.ConfigDirectory + modeFile, state.TheMenu.FileText(change.RowIndex));
         }
+        BumpLiveDisplayRevision(state);
         std::string value = row.Values[static_cast<size_t>(clamped)].Name;
         std::replace(value.begin(), value.end(), ' ', '_');
         state.LogLines.push_back(std::string(modeFile) + "=" + value);
         return;
     }
-    if (row.Key == "bottom_screen_style") state.BottomScreenStyle = row.Current;
+    if (row.Key == "bottom_screen_style") {
+        state.BottomScreenStyle = row.Current;
+        BumpLiveDisplayRevision(state);
+    }
     if (row.Key == "interp_weak_pairs") SetSm3dlPicaVisualWeakPairPolicy(row.Current);
     if (row.Key == "depth_prepass") SetSm3dlPicaDepthPrepassMenuValue(row.Current);
     if (row.Key == "audio_volume") {
@@ -2299,6 +2416,30 @@ void DrawButtonBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, fl
                  label);
 }
 
+void DrawSliderStepBadge(ImDrawList* list, ImVec2 centre, float iconSize,
+                         ImU32 bg = IM_COL32(255, 255, 255, 255), ImU32 ink = IM_COL32(36, 30, 24, 255)) {
+    const float halfH = iconSize * 0.46F;
+    const float halfW = iconSize * 0.69F;
+    const float stroke = std::max(1.5F, iconSize * 0.075F);
+    const ImVec2 bMin(std::round(centre.x - halfW), std::round(centre.y - halfH));
+    const ImVec2 bMax(std::round(centre.x + halfW), std::round(centre.y + halfH));
+    const float dropY = std::max(1.0F, iconSize * 0.06F);
+    list->AddRectFilled(ImVec2(bMin.x, bMin.y + dropY), ImVec2(bMax.x, bMax.y + dropY), IM_COL32(0, 0, 0, 56), halfH);
+    list->AddRectFilled(bMin, bMax, bg, halfH);
+    list->AddRect(bMin, bMax, ink, halfH, 0, stroke);
+    const float chevH = iconSize * 0.34F;
+    const float chevW = chevH * 0.68F;
+    const float chevOffset = iconSize * 0.14F;
+    const float lx = centre.x - chevOffset;
+    list->AddTriangleFilled(ImVec2(lx - chevW, centre.y),
+                            ImVec2(lx, centre.y - chevH * 0.5F),
+                            ImVec2(lx, centre.y + chevH * 0.5F), ink);
+    const float rx = centre.x + chevOffset;
+    list->AddTriangleFilled(ImVec2(rx + chevW, centre.y),
+                            ImVec2(rx, centre.y - chevH * 0.5F),
+                            ImVec2(rx, centre.y + chevH * 0.5F), ink);
+}
+
 // Geometric vector category icons drawn crisply via ImDrawList (zero textures).
 void DrawCategoryIcon(ImDrawList* list, const std::string& category, ImVec2 c, float size, ImU32 colour) {
     const float s = size * 0.5F;
@@ -2380,6 +2521,28 @@ void DrawCategoryIcon(ImDrawList* list, const std::string& category, ImVec2 c, f
                                 ImVec2(cx.x - inner, cx.y + inner), colour);
         list->AddRectFilled(ImVec2(cx.x - inner, cx.y - inner), ImVec2(cx.x + inner, cx.y + inner), colour);
         list->AddCircleFilled(ImVec2(c.x + s * 0.64F, c.y - s * 0.62F), std::max(1.5F, s * 0.16F), colour, 12);
+        return;
+    }
+    if (category == "Save states") {
+        // Clean floppy-disk / snapshot cartridge silhouette with notch and label slot.
+        const float half = s * 0.82F;
+        const float cut = half * 0.42F;
+        const ImVec2 pts[5] = {
+            ImVec2(std::round(c.x - half), std::round(c.y - half)),
+            ImVec2(std::round(c.x + half - cut), std::round(c.y - half)),
+            ImVec2(std::round(c.x + half), std::round(c.y - half + cut)),
+            ImVec2(std::round(c.x + half), std::round(c.y + half)),
+            ImVec2(std::round(c.x - half), std::round(c.y + half)),
+        };
+        list->AddPolyline(pts, 5, colour, ImDrawFlags_Closed, stroke);
+        // Top shutter window.
+        list->AddRect(ImVec2(std::round(c.x - half * 0.45F), std::round(c.y - half)),
+                      ImVec2(std::round(c.x + half * 0.25F), std::round(c.y - half * 0.28F)),
+                      colour, 1.0F, 0, stroke * 0.85F);
+        // Bottom label box.
+        list->AddRect(ImVec2(std::round(c.x - half * 0.52F), std::round(c.y + half * 0.12F)),
+                      ImVec2(std::round(c.x + half * 0.52F), std::round(c.y + half)),
+                      colour, 1.0F, 0, stroke * 0.85F);
         return;
     }
     if (category == "System") {
@@ -2497,14 +2660,24 @@ void DrawMenu(State& state, float width, float height) {
     const float rim = std::max(2.5F, std::round(height * 0.0032F));
 
     // --- Soft dimmed backdrop with subtle top/bottom edge vignette ---
-    list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(width, height), kDim);
-    const float vigH = std::round(height * 0.18F);
-    list->AddRectFilledMultiColor(ImVec2(0.0F, 0.0F), ImVec2(width, vigH),
-                                  IM_COL32(0, 0, 0, 62), IM_COL32(0, 0, 0, 62),
-                                  IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0));
-    list->AddRectFilledMultiColor(ImVec2(0.0F, height - vigH), ImVec2(width, height),
-                                  IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
-                                  IM_COL32(0, 0, 0, 74), IM_COL32(0, 0, 0, 74));
+    // While adjusting HUD visibility / size, keep the backdrop lighter and skip
+    // dark edge vignettes so the live HUD corners remain crisp and readable.
+    const bool liveHudPreview =
+        !sidebarFocused && state.TheMenu.Selected() < rows.size() &&
+        (rows[state.TheMenu.Selected()].Key == "hud_scale" ||
+         rows[state.TheMenu.Selected()].Key == "hide_hud" ||
+         rows[state.TheMenu.Selected()].Key == "hud_overlay");
+    list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(width, height),
+                        liveHudPreview ? ScaleAlpha(kDim, 0.35F) : kDim);
+    if (!liveHudPreview) {
+        const float vigH = std::round(height * 0.18F);
+        list->AddRectFilledMultiColor(ImVec2(0.0F, 0.0F), ImVec2(width, vigH),
+                                      IM_COL32(0, 0, 0, 62), IM_COL32(0, 0, 0, 62),
+                                      IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0));
+        list->AddRectFilledMultiColor(ImVec2(0.0F, height - vigH), ImVec2(width, height),
+                                      IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
+                                      IM_COL32(0, 0, 0, 74), IM_COL32(0, 0, 0, 74));
+    }
 
     // --- Three-pass ambient elevation shadow behind the floating console card ---
     const float s1 = std::round(height * 0.014F);
@@ -2842,8 +3015,7 @@ void DrawMenu(State& state, float width, float height) {
         const char* chipText = value.Name.c_str();
         bool missingTexturePack = false;
 #if defined(__SWITCH__)
-        if ((row.Key == "hd_textures" || row.Key == "hd_texture_scale") &&
-            !Fast::Deko3d::HasInstalledTexturePack()) {
+        if (row.Key == "hd_textures" && !Fast::Deko3d::HasInstalledTexturePack()) {
             missingTexturePack = true;
             chipText = "No pack";
         }
@@ -2886,17 +3058,15 @@ void DrawMenu(State& state, float width, float height) {
         }
 #endif
 
-        // 1. Slider (Master / Music / SFX Volume) or Download Progress Bar.
-        const bool isVolumeSlider =
-            (row.Key == "audio_volume" || row.Key == "audio_music_volume" || row.Key == "audio_sfx_volume") &&
-            row.Values.size() > 1U;
-        if (isDownloading || isVolumeSlider) {
+        // 1. Horizontal Slider (Volume, Stick Deadzones, etc.) or Download Progress Bar.
+        const bool isSlider = row.IsSlider && row.Values.size() > 1U;
+        if (isDownloading || isSlider) {
             const float frac = isDownloading
                                    ? std::clamp(static_cast<float>(downloadPercent) / 100.0F, 0.0F, 1.0F)
                                    : std::clamp(static_cast<float>(row.Current) /
                                                     static_cast<float>(row.Values.size() - 1U),
                                                 0.0F, 1.0F);
-            const ImU32 fillCol = isDownloading ? kOn : kOther;
+            const ImU32 fillCol = isDownloading ? kOn : (selected ? kSelectRim : kOther);
             const float labelPad = std::round(rowH * 0.16F);
             const float minSlotW = TextWidth(BodyFont(fonts, valueSize), valueSize, "100%") + labelPad;
             const float pctW = TextWidth(BodyFont(fonts, valueSize), valueSize, chipText);
@@ -2905,8 +3075,8 @@ void DrawMenu(State& state, float width, float height) {
                          ImVec2(std::round(controlRight - pctW), std::round(midY - valueSize * 0.50F)),
                          selected ? kSelectedText : kText, chipText);
 
-            const float trackGap = std::round(rowH * 0.22F);
-            const float trackH = std::max(6.0F, std::round(rowH * 0.135F));
+            const float trackGap = std::round(rowH * 0.20F);
+            const float trackH = std::max(6.0F, std::round(rowH * 0.14F));
             const float trackRight = controlRight - pctSlotW - trackGap;
             const float trackLeft = controlRight - controlW;
             const float trackW = std::max(0.0F, trackRight - trackLeft);
@@ -2914,20 +3084,29 @@ void DrawMenu(State& state, float width, float height) {
                 const ImVec2 tMin(trackLeft, std::round(midY - trackH * 0.5F));
                 const ImVec2 tMax(trackLeft + trackW, std::round(midY + trackH * 0.5F));
                 const float tRad = trackH * 0.5F;
-                list->AddRectFilled(tMin, tMax, kControlSurface, tRad);
-                list->AddRect(tMin, tMax, kDivider, tRad, 0, 1.0F);
-                const float thumbR = std::max(6.5F, trackH * 1.18F);
-                const float thumbX = std::clamp(tMin.x + trackW * frac, tMin.x + thumbR * 0.45F, tMax.x - thumbR * 0.45F);
-                const float fillW = isDownloading ? (trackW * frac) : std::max(0.0F, thumbX - tMin.x);
-                if (fillW > 1.0F) {
-                    list->PushClipRect(tMin, ImVec2(tMin.x + fillW, tMax.y), true);
+                list->AddRectFilled(tMin, tMax, selected ? kControlSurfaceSel : kControlSurface, tRad);
+                list->AddRect(tMin, tMax, selected ? WithAlpha(kSelectRim, 140) : kDivider, tRad, 0, 1.0F);
+                const float baseThumbR = std::max(6.5F, trackH * 1.15F);
+                const float thumbR = selected ? (baseThumbR * 1.10F) : baseThumbR;
+                const float thumbSpan = std::max(0.0F, trackW - baseThumbR);
+                const float thumbX = tMin.x + baseThumbR * 0.5F + thumbSpan * frac;
+                const float fillW = isDownloading
+                                        ? (trackW * frac)
+                                        : (frac > 0.0F ? std::max(0.0F, thumbX - tMin.x) : 0.0F);
+                if (fillW > 0.5F) {
+                    list->PushClipRect(tMin, ImVec2(std::min(tMax.x, tMin.x + fillW), tMax.y), true);
                     list->AddRectFilled(tMin, tMax, fillCol, tRad);
                     list->PopClipRect();
                 }
                 if (!isDownloading) {
-                    list->AddCircleFilled(ImVec2(thumbX, midY + 1.5F), thumbR, IM_COL32(0, 0, 0, 56), 24);
+                    if (selected) {
+                        list->AddCircleFilled(ImVec2(thumbX, midY), thumbR + std::max(2.5F, trackH * 0.35F),
+                                              WithAlpha(kSelectRim, 72), 28);
+                    }
+                    list->AddCircleFilled(ImVec2(thumbX, midY + 1.5F), thumbR,
+                                          IM_COL32(0, 0, 0, selected ? 76 : 52), 24);
                     list->AddCircleFilled(ImVec2(thumbX, midY), thumbR, fillCol, 24);
-                    list->AddCircleFilled(ImVec2(thumbX, midY), thumbR * 0.66F, kThumbFill, 24);
+                    list->AddCircleFilled(ImVec2(thumbX, midY), thumbR * (selected ? 0.62F : 0.66F), kThumbFill, 24);
                 }
             }
             continue;
@@ -3009,18 +3188,16 @@ void DrawMenu(State& state, float width, float height) {
             const bool isOpenAction =
                 (row.Key == "edit_miis" || row.Key == "button_mapping") && !miiOpening;
             const char* btnLabel = miiOpening ? "Opening..." : (isOpenAction ? "Open" : chipText);
-            if (row.Key == "savestate_load") {
-                const int slot = std::clamp(
-                    state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
-                const bool occupied = state.SavestateSlotOccupied[static_cast<size_t>(slot)];
-                btnLabel = occupied ? "Ready" : "Empty";
-                if (occupied) {
+            if (const int slotIdx = SavestateSlotIndexFromKey(row.Key); slotIdx >= 0) {
+                const auto& slotInfo = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
+                btnLabel = slotInfo.StatusText.c_str();
+                if (slotInfo.Occupied) {
                     btnFill = selected ? kOn : kControlSurface;
-                    btnBorder = selected ? kOn : WithAlpha(kOn, 150);
+                    btnBorder = selected ? kOn : WithAlpha(kOn, 165);
                     btnText = selected ? ContrastTextOn(kOn) : kOn;
                 } else {
                     btnFill = kControlSurface;
-                    btnBorder = selected ? WithAlpha(kSelectRim, 160) : kDivider;
+                    btnBorder = selected ? WithAlpha(kSelectRim, 170) : kDivider;
                     btnText = kNoteText;
                 }
             }
@@ -3078,17 +3255,16 @@ void DrawMenu(State& state, float width, float height) {
         const float chevH = stepH * 0.25F;
         const float chevW = chevH * 0.70F;
         const float chevPad = std::round(stepH * 0.34F);
-        const bool canLeft = row.Current > 0;
-        const bool canRight = static_cast<size_t>(row.Current + 1) < row.Values.size();
+        const bool canStep = row.Values.size() > 1U;
         const ImU32 activeChev = selected ? kSelectRim : ScaleAlpha(kControlText, 0.45F);
         const ImU32 mutedChev = ScaleAlpha(kControlText, 0.16F);
         const float textCenterY = hasPips ? (midY - stepH * 0.12F) : midY;
         const float lx = sMin.x + chevPad;
         list->AddTriangleFilled(ImVec2(lx, textCenterY), ImVec2(lx + chevW, textCenterY - chevH * 0.5F),
-                                ImVec2(lx + chevW, textCenterY + chevH * 0.5F), canLeft ? activeChev : mutedChev);
+                                ImVec2(lx + chevW, textCenterY + chevH * 0.5F), canStep ? activeChev : mutedChev);
         const float rx = sMax.x - chevPad;
         list->AddTriangleFilled(ImVec2(rx, textCenterY), ImVec2(rx - chevW, textCenterY - chevH * 0.5F),
-                                ImVec2(rx - chevW, textCenterY + chevH * 0.5F), canRight ? activeChev : mutedChev);
+                                ImVec2(rx - chevW, textCenterY + chevH * 0.5F), canStep ? activeChev : mutedChev);
 
         const float baseStepValSz = hasPips ? std::round(valueSize * 0.92F) : valueSize;
         const bool hasSwatch = (value.SwatchRgba32 != 0U);
@@ -3161,16 +3337,12 @@ void DrawMenu(State& state, float width, float height) {
             catNote = "Adjust overall, music, and sound effect volume";
         } else if (cat == "Cheats") {
             catNote = "Optional gameplay modifiers and custom cheats";
+        } else if (cat == "Save states") {
+            catNote = "Save, load, overwrite, or delete snapshot slots";
         } else if (cat == "System") {
-            if (state.Savestates != nullptr) {
-                catNote = state.AvailableLanguages.size() > 1U
-                              ? "Save states, language, Mii selection, and updates"
-                              : "Save states, Mii selection, and software updates";
-            } else {
-                catNote = state.AvailableLanguages.size() > 1U
-                              ? "Language, Mii selection, and software updates"
-                              : "Mii selection and software updates";
-            }
+            catNote = state.AvailableLanguages.size() > 1U
+                          ? "Language, Mii selection, and software updates"
+                          : "Mii selection and software updates";
         }
         const float accentW = std::max(3.0F, std::round(height * 0.0032F));
         const float accentH = std::round(noteSize * 0.92F);
@@ -3194,36 +3366,26 @@ void DrawMenu(State& state, float width, float height) {
         if (rows[selected].Key == "hd_textures") {
 #if defined(__SWITCH__)
             if (Fast::Deko3d::HasInstalledTexturePack()) {
-                dynamicNote = "Use custom HD textures from the textures folder";
+                dynamicNote = "Custom HD textures from textures/ (Half uses less memory)";
             } else {
                 dynamicNote = "No pack found in " + hooks.Identity.SwitchPath("textures/");
             }
 #else
-            dynamicNote = "Use custom HD textures from the textures folder";
+            dynamicNote = "Custom HD textures from textures/ (Half uses less memory)";
 #endif
             note = dynamicNote.c_str();
         }
-        if (rows[selected].Key == "hd_texture_scale") {
-#if defined(__SWITCH__)
-            if (!Fast::Deko3d::HasInstalledTexturePack()) {
-                dynamicNote = "No pack found in " + hooks.Identity.SwitchPath("textures/");
-                note = dynamicNote.c_str();
-            }
-#endif
+        if (const int slotIdx = SavestateSlotIndexFromKey(rows[selected].Key); slotIdx >= 0) {
+            const auto& slotInfo = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
+            note = slotInfo.Occupied
+                       ? "Press A to load, X to overwrite, or Y to delete this slot"
+                       : "Empty slot - press A to save current gameplay and save data";
         }
-        if (rows[selected].Key == "savestate_slot") {
-            const int slot = std::clamp(
-                state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
-            dynamicNote = std::string("Slot used for saving and loading states (") +
-                          (state.SavestateSlotOccupied[static_cast<size_t>(slot)] ? "Ready)" : "Empty)");
+        if (rows[selected].Key == "menu_combo") {
+            dynamicNote = std::string("Hold ") +
+                          ShortcutComboLabel(state.TheMenu.ActiveShortcutCombo()) +
+                          " for 0.5s to open or close Settings";
             note = dynamicNote.c_str();
-        }
-        if (rows[selected].Key == "savestate_load") {
-            const int slot = std::clamp(
-                state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
-            note = state.SavestateSlotOccupied[static_cast<size_t>(slot)]
-                       ? "Restore gameplay and save data from the selected slot"
-                       : "Selected save state slot is empty";
         }
         if (rows[selected].Key == "hud_scale") {
             note = state.DockedMode
@@ -3315,27 +3477,44 @@ void DrawMenu(State& state, float width, float height) {
     list->AddLine(ImVec2(rowLeft, std::round(bottomBandTop + descZoneH)),
                   ImVec2(rowRight, std::round(bottomBandTop + descZoneH)), ScaleAlpha(kDivider, 0.55F), 1.0F);
 
-    // Action prompts: right-aligned Joy-Con caps ([A] Open / Change   [B] Close / Back / Cancel).
-    const float capSize = std::round(height * 0.0285F);
-    const float footerTextSz = std::round(height * 0.0205F);
+    // Action prompts: right-aligned Joy-Con caps, dynamically adapted to the active row.
+    struct FooterPrompt {
+        const char* Cap = "";
+        const char* Label = "";
+        bool SliderBadge = false;
+    };
+    std::array<FooterPrompt, 4> prompts{};
+    size_t promptCount = 0U;
     const char* change = sidebarFocused ? "Open" : "Change";
     const char* close = (hasTabs && !sidebarFocused) ? "Back" : "Close";
+    bool isSavestateSlotRow = false;
+    bool savestateSlotOccupied = false;
+    bool isSliderRow = false;
+    bool selectedCanReset = false;
+    bool anyResettableVisible = false;
+    for (const auto& r : rows) {
+        if (!r.Hidden && r.CanReset()) {
+            anyResettableVisible = true;
+            break;
+        }
+    }
     if (!sidebarFocused) {
         if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
-            if (rows[selected].Key == "edit_miis") {
+            if (const int slotIdx = SavestateSlotIndexFromKey(rows[selected].Key); slotIdx >= 0) {
+                isSavestateSlotRow = true;
+                savestateSlotOccupied = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)].Occupied;
+                change = savestateSlotOccupied ? "Load" : "Save";
+            } else if (rows[selected].Key == "edit_miis") {
                 change = (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested) ? "Opening..." : "Open";
             } else if (rows[selected].Key == "button_mapping") {
                 change = "Open";
-            } else if (rows[selected].Key == "savestate_save") {
-                change = "Save";
-            } else if (rows[selected].Key == "savestate_load") {
-                change = "Load";
             } else if (rows[selected].Key == "update_version") {
                 change = "Choose";
-            } else if (rows[selected].Key == "audio_volume" || rows[selected].Key == "audio_music_volume" ||
-                       rows[selected].Key == "audio_sfx_volume") {
+            } else if (rows[selected].IsSlider) {
+                isSliderRow = true;
                 change = "Adjust";
             }
+            selectedCanReset = rows[selected].CanReset();
         }
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -3360,20 +3539,64 @@ void DrawMenu(State& state, float width, float height) {
         }
     }
 #endif
-    const float capGap = std::round(capSize * 0.34F);
-    const float groupGap = std::round(capSize * 1.15F);
-    const float changeW = TextWidth(BodyFont(fonts, footerTextSz), footerTextSz, change);
-    const float closeW = TextWidth(BodyFont(fonts, footerTextSz), footerTextSz, close);
-    const float promptW = capSize + capGap + changeW + groupGap + capSize + capGap + closeW;
-    float fx = std::round(rowRight - promptW);
-    DrawButtonBadge(list, fonts, ImVec2(fx + capSize * 0.5F, footMidY), capSize, "A", kBadgeBg, kBadgeBorder);
-    fx += capSize + capGap;
-    DrawBodyText(list, fonts, footerTextSz, ImVec2(fx, std::round(footMidY - footerTextSz * 0.50F)), kNoteText,
-                 change);
-    fx += changeW + groupGap;
-    DrawButtonBadge(list, fonts, ImVec2(fx + capSize * 0.5F, footMidY), capSize, "B", kBadgeBg, kBadgeBorder);
-    fx += capSize + capGap;
-    DrawBodyText(list, fonts, footerTextSz, ImVec2(fx, std::round(footMidY - footerTextSz * 0.50F)), kNoteText, close);
+    if (isSavestateSlotRow) {
+        prompts[promptCount++] = {"A", change, false};
+        if (savestateSlotOccupied) {
+            prompts[promptCount++] = {"X", "Overwrite", false};
+            prompts[promptCount++] = {"Y", "Delete", false};
+        }
+        prompts[promptCount++] = {"B", close, false};
+    } else {
+        prompts[promptCount++] = {"A", change, isSliderRow};
+        if (!sidebarFocused && selectedCanReset) {
+            prompts[promptCount++] = {"Y", "Reset", false};
+        }
+        if (!sidebarFocused && anyResettableVisible) {
+            prompts[promptCount++] = {"X", "Reset all", false};
+        }
+        prompts[promptCount++] = {"B", close, false};
+    }
+
+    float capSize = std::round(height * 0.0285F);
+    float footerTextSz = std::round(height * 0.0205F);
+    float capGap = std::round(capSize * 0.34F);
+    float groupGap = std::round(capSize * 1.05F);
+    const auto badgeWFor = [](const FooterPrompt& p, float cSz) {
+        return p.SliderBadge ? std::round(cSz * 1.38F) : cSz;
+    };
+    const auto measurePrompts = [&](float cSz, float tSz, float cGap, float gGap) {
+        float total = 0.0F;
+        for (size_t i = 0U; i < promptCount; ++i) {
+            total += badgeWFor(prompts[i], cSz) + cGap + TextWidth(BodyFont(fonts, tSz), tSz, prompts[i].Label);
+            if (i + 1U < promptCount) total += gGap;
+        }
+        return total;
+    };
+    float promptW = measurePrompts(capSize, footerTextSz, capGap, groupGap);
+    const float maxPromptW = std::max(120.0F, rowRight - rowLeft);
+    if (promptW > maxPromptW && promptW > 0.0F) {
+        const float shrink = std::max(0.72F, maxPromptW / promptW);
+        capSize = std::max(14.0F, std::floor(capSize * shrink));
+        footerTextSz = std::max(11.0F, std::floor(footerTextSz * shrink));
+        capGap = std::max(4.0F, std::floor(capGap * shrink));
+        groupGap = std::max(8.0F, std::floor(groupGap * shrink));
+        promptW = measurePrompts(capSize, footerTextSz, capGap, groupGap);
+    }
+    float fx = std::max(rowLeft, std::round(rowRight - promptW));
+    for (size_t i = 0U; i < promptCount; ++i) {
+        const float bw = badgeWFor(prompts[i], capSize);
+        if (prompts[i].SliderBadge) {
+            DrawSliderStepBadge(list, ImVec2(fx + bw * 0.5F, footMidY), capSize, kBadgeBg, kBadgeBorder);
+        } else {
+            DrawButtonBadge(list, fonts, ImVec2(fx + bw * 0.5F, footMidY), capSize, prompts[i].Cap,
+                            kBadgeBg, kBadgeBorder);
+        }
+        fx += bw + capGap;
+        const float lblW = TextWidth(BodyFont(fonts, footerTextSz), footerTextSz, prompts[i].Label);
+        DrawBodyText(list, fonts, footerTextSz, ImVec2(fx, std::round(footMidY - footerTextSz * 0.50F)),
+                     kNoteText, prompts[i].Label);
+        fx += lblW + groupGap;
+    }
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     // --- Floating Switch-style Dropdown Picker for Target version ---
@@ -3729,6 +3952,99 @@ void DrawMenu(State& state, float width, float height) {
                          "Back");
         }
     }
+
+    // --- Centered Confirmation Modal (Reset / Reset All / Overwrite / Delete) ---
+    if (state.ConfirmModal.Open()) {
+        list->AddRectFilled(panelMin, panelMax, IM_COL32(0, 0, 0, 148), rounding);
+        const float modalW = std::clamp(std::round(panelWidth * 0.52F), 320.0F, std::round(panelWidth * 0.78F));
+        const float modalHdrH = std::round(height * 0.060F);
+        const float modalPad = std::round(height * 0.022F);
+        const float bodyH = std::round(height * 0.068F);
+        const float btnH = std::round(height * 0.058F);
+        const float modalFootH = std::round(height * 0.048F);
+        const float modalH = modalHdrH + modalPad + bodyH + modalPad * 0.75F + btnH + modalPad + modalFootH;
+        const ImVec2 mMin(std::round(panelMin.x + (panelWidth - modalW) * 0.5F),
+                          std::round(panelMin.y + (panelHeight - modalH) * 0.5F));
+        const ImVec2 mMax(mMin.x + modalW, mMin.y + modalH);
+        const float mRound = std::round(height * 0.018F);
+
+        const ImU32 destructiveAccent = IM_COL32(226, 74, 74, 255);
+        const ImU32 modalRim = state.ConfirmModal.Destructive ? destructiveAccent : kSelectRim;
+        list->AddRectFilled(ImVec2(mMin.x - 4.0F, mMin.y + 8.0F), ImVec2(mMax.x + 4.0F, mMax.y + 12.0F),
+                            ScaleAlpha(kShadow, 0.62F), mRound + 4.0F);
+        list->AddRectFilled(ImVec2(mMin.x - 2.0F, mMin.y - 2.0F), ImVec2(mMax.x + 2.0F, mMax.y + 2.0F),
+                            WithAlpha(modalRim, 224), mRound + 2.0F);
+        list->AddRectFilled(mMin, mMax, kPanel, mRound);
+        list->AddRectFilled(mMin, ImVec2(mMax.x, mMin.y + modalHdrH), kPanelLight, mRound,
+                            ImDrawFlags_RoundCornersTop);
+        list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH), mMax, kFooterBg, mRound,
+                            ImDrawFlags_RoundCornersBottom);
+        list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH - 1.0F),
+                            ImVec2(mMax.x, mMin.y + modalHdrH + 0.5F), kDivider);
+        list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH - 1.0F),
+                            ImVec2(mMax.x, mMax.y - modalFootH + 0.5F), kDivider);
+
+        const float hdrSz = std::round(height * 0.0255F);
+        DrawBodyText(list, fonts, hdrSz,
+                     ImVec2(std::round(mMin.x + modalPad),
+                            std::round(mMin.y + (modalHdrH - hdrSz) * 0.50F)),
+                     kSelectedText, state.ConfirmModal.Title.c_str());
+
+        const float bodySz = std::round(height * 0.024F);
+        const float maxBodyW = std::max(80.0F, modalW - modalPad * 2.0F);
+        const float rawBodyW = TextWidth(BodyFont(fonts, bodySz), bodySz, state.ConfirmModal.Body.c_str());
+        const float drawBodySz = rawBodyW > maxBodyW ? std::max(11.0F, bodySz * (maxBodyW / rawBodyW)) : bodySz;
+        const float drawnBodyW = TextWidth(BodyFont(fonts, drawBodySz), drawBodySz, state.ConfirmModal.Body.c_str());
+        const float bodyCenterY = mMin.y + modalHdrH + modalPad + bodyH * 0.5F;
+        DrawBodyText(list, fonts, drawBodySz,
+                     ImVec2(std::round((mMin.x + mMax.x - drawnBodyW) * 0.5F),
+                            std::round(bodyCenterY - drawBodySz * 0.50F)),
+                     kText, state.ConfirmModal.Body.c_str());
+
+        const float btnGap = std::round(modalPad * 0.90F);
+        const float btnW = std::floor((modalW - modalPad * 2.0F - btnGap) * 0.5F);
+        const float btnTop = std::round(mMin.y + modalHdrH + modalPad + bodyH + modalPad * 0.75F);
+        const float btnRad = std::round(btnH * 0.28F);
+        const float btnTextSz = std::round(height * 0.0235F);
+        const std::array<const char*, 2> btnLabels = {"Cancel", state.ConfirmModal.ConfirmLabel.c_str()};
+        for (int bi = 0; bi < 2; ++bi) {
+            const bool focused = (state.ConfirmModal.FocusedButton == bi);
+            const bool isConfirmDestructive = (bi == 1 && state.ConfirmModal.Destructive);
+            const ImVec2 bMin(std::round(mMin.x + modalPad + static_cast<float>(bi) * (btnW + btnGap)), btnTop);
+            const ImVec2 bMax(bMin.x + btnW, btnTop + btnH);
+            const ImU32 accent = isConfirmDestructive ? destructiveAccent : kSelectRim;
+            const ImU32 fill = focused ? accent : kControlSurface;
+            const ImU32 border = focused ? accent : kDivider;
+            const ImU32 ink = focused ? ContrastTextOn(accent) : kControlText;
+            list->AddRectFilled(bMin, bMax, fill, btnRad);
+            list->AddRect(bMin, bMax, border, btnRad, 0, focused ? 2.0F : 1.2F);
+            const float maxLblW = std::max(40.0F, btnW - btnH * 0.4F);
+            const float rawW = TextWidth(BodyFont(fonts, btnTextSz), btnTextSz, btnLabels[static_cast<size_t>(bi)]);
+            const float drawSz = rawW > maxLblW ? std::max(10.0F, btnTextSz * (maxLblW / rawW)) : btnTextSz;
+            const float lblW = TextWidth(BodyFont(fonts, drawSz), drawSz, btnLabels[static_cast<size_t>(bi)]);
+            DrawBodyText(list, fonts, drawSz,
+                         ImVec2(std::round((bMin.x + bMax.x - lblW) * 0.5F),
+                                std::round((bMin.y + bMax.y - drawSz) * 0.50F)),
+                         ink, btnLabels[static_cast<size_t>(bi)]);
+        }
+
+        const float cFootMidY = mMax.y - modalFootH * 0.5F;
+        const float cCapSz = std::round(height * 0.0235F);
+        const float cFootSz = std::round(height * 0.0185F);
+        const float cCapGap = std::round(cCapSz * 0.34F);
+        const float cGrpGap = std::round(cCapSz * 1.0F);
+        const float selW = TextWidth(BodyFont(fonts, cFootSz), cFootSz, "Select");
+        const float canW = TextWidth(BodyFont(fonts, cFootSz), cFootSz, "Cancel");
+        const float cPromptW = cCapSz + cCapGap + selW + cGrpGap + cCapSz + cCapGap + canW;
+        float cfx = std::round(mMax.x - modalPad - cPromptW);
+        DrawButtonBadge(list, fonts, ImVec2(cfx + cCapSz * 0.5F, cFootMidY), cCapSz, "A", kBadgeBg, kBadgeBorder);
+        cfx += cCapSz + cCapGap;
+        DrawBodyText(list, fonts, cFootSz, ImVec2(cfx, std::round(cFootMidY - cFootSz * 0.50F)), kNoteText, "Select");
+        cfx += selW + cGrpGap;
+        DrawButtonBadge(list, fonts, ImVec2(cfx + cCapSz * 0.5F, cFootMidY), cCapSz, "B", kBadgeBg, kBadgeBorder);
+        cfx += cCapSz + cCapGap;
+        DrawBodyText(list, fonts, cFootSz, ImVec2(cfx, std::round(cFootMidY - cFootSz * 0.50F)), kNoteText, "Cancel");
+    }
 }
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -3746,6 +4062,9 @@ float DrawUpdateToast(State& state, float width, float height, float bottomHudLi
         }
         text = state.UpdateToastText;
         started = state.UpdateToastStarted;
+    }
+    if (const size_t pos = text.find("L3 + R3"); pos != std::string::npos) {
+        text.replace(pos, 7U, ShortcutComboLabel(state.TheMenu.ActiveShortcutCombo()));
     }
     const float elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - *started).count();
     if (elapsed < 0.0F || elapsed >= kUpdateToastDurationSeconds) {
@@ -3836,10 +4155,8 @@ void DrawStatusToast(State& state, float width, float height, float bottomHudLif
     const float pillW = std::min(width - hud.MarginX * 2.0F, padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
     const float pillH = std::max(hud.PillHeight, textSize + padY * 2.0F);
     float stack = (overlayTopLeft ? 0.0F : bottomHudLift) + extraStackOffset;
-    if (!state.TheMenu.Open()) {
-        if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
-        if (state.GpuTime) stack += hud.PillHeight + hud.Gap;
-    }
+    if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
+    if (!state.TheMenu.Open() && state.GpuTime) stack += hud.PillHeight + hud.Gap;
     const float pMinY = overlayTopLeft
         ? std::round(hud.MarginY + stack)
         : std::round(height - hud.MarginY - stack - pillH);
@@ -3967,15 +4284,18 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         state.DistanceFog = row->Current == 1;
         Sm3dlNativeGame::SetPicaDistanceFogEnabled(state.DistanceFog);
     }
-    if (const Row* row = state.TheMenu.Find("hd_texture_scale")) {
-        const uint8_t shift = static_cast<uint8_t>(std::clamp(row->Current, 0, 2));
+    if (const Row* row = state.TheMenu.Find("hd_textures")) {
+        const uint8_t shift = (row->Current == 1) ? 1U : 0U;
         state.HdTextureScaleShift = shift;
         Fast::Deko3d::SetTexturePackDownscaleShift(shift);
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetDownscaleShift(shift);
     }
-    if (const Row* row = state.TheMenu.Find("savestate_slot")) {
-        state.SavestateSlotIndex =
-            std::clamp(row->Current, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+    if (const Row* row = state.TheMenu.Find("savestate_shortcuts")) {
+        state.SavestateShortcuts = row->Current == 1;
+    }
+    if (const Row* row = state.TheMenu.Find("menu_combo")) {
+        state.TheMenu.SetShortcutCombo(
+            static_cast<ShortcutCombo>(std::clamp(row->Current, 0, 3)));
     }
     RefreshSavestateSlotCache(state);
     if (const Row* row = state.TheMenu.Find("bottom_screen_style")) state.BottomScreenStyle = row->Current;
@@ -4113,7 +4433,18 @@ bool Sample(Buttons buttons) {
         else if (action == "r") buttons.R = true;
         else if (action == "a") buttons.A = true;
         else if (action == "b") buttons.B = true;
+        else if (action == "x") buttons.X = true;
+        else if (action == "y") buttons.Y = true;
         ++state.ScriptIndex;
+    }
+    if (state.PendingSavestateFrames > 0) {
+        --state.PendingSavestateFrames;
+        if (state.PendingSavestateFrames == 0 && state.PendingSavestateRequest.has_value()) {
+            if (state.Savestates != nullptr) {
+                state.Savestates->Request(*state.PendingSavestateRequest);
+            }
+            state.PendingSavestateRequest.reset();
+        }
     }
     const auto now = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(now - state.LastSample).count();
@@ -4127,10 +4458,94 @@ bool Sample(Buttons buttons) {
         return state.TheMenu.HoldsInput();
     }
     if (!wasOpen && state.CloseWaitButtonRelease) {
-        if (!buttons.A && !buttons.B && !(buttons.L3 && buttons.R3)) {
+        if (!buttons.A && !buttons.B && !buttons.X && !buttons.Y && !state.TheMenu.IsComboHeld(buttons)) {
             state.CloseWaitButtonRelease = false;
         } else {
             return true;
+        }
+    }
+    if (wasOpen && state.ConfirmModal.Open()) {
+        const auto action = state.ConfirmModal.Update(buttons);
+        if (action == ConfirmModalState::Action::Cancelled) {
+            state.ConfirmModal.Close();
+            state.ConfirmWaitRelease = true;
+        } else if (action == ConfirmModalState::Action::Confirmed) {
+            const ConfirmKind kind = state.ConfirmModal.Kind;
+            const size_t targetRow = state.ConfirmModal.TargetRowIndex;
+            const int targetSlot = state.ConfirmModal.TargetSlotIndex;
+            state.ConfirmModal.Close();
+            state.ConfirmWaitRelease = true;
+            if (kind == ConfirmKind::ResetRow) {
+                if (const auto ch = state.TheMenu.ResetRow(targetRow, true); ch.has_value()) {
+                    try {
+                        Apply(state, *ch);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset row failed: %s\n", error.what());
+                    }
+                    StarboardCtr::HdRumble::TriggerPreset(
+                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+                    SetStatusToast(state, "Reset to default", 2.4F);
+                    state.LogLines.push_back("reset_row=" + state.TheMenu.Rows()[targetRow].Key);
+                }
+            } else if (kind == ConfirmKind::ResetAll) {
+                const auto changes = state.TheMenu.ResetAllVisible();
+                for (const auto& ch : changes) {
+                    try {
+                        Apply(state, ch);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset all failed: %s\n", error.what());
+                    }
+                }
+                // Reset both docked and handheld HUD scales so neither mode retains an override.
+                state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+                state.HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+                if (!state.ConfigDirectory.empty()) {
+                    WriteSettingFile(state.ConfigDirectory + "hud_scale_docked", std::nullopt);
+                    WriteSettingFile(state.ConfigDirectory + "hud_scale_handheld", std::nullopt);
+                    WriteSettingFile(state.ConfigDirectory + "hud_scale", std::nullopt);
+                }
+                BumpLiveDisplayRevision(state);
+                StarboardCtr::HdRumble::TriggerPreset(
+                    StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+                SetStatusToast(state, "Settings reset to defaults", 2.8F);
+                state.LogLines.push_back("reset_all=1");
+            } else if (kind == ConfirmKind::OverwriteSavestate) {
+                QueueInteractiveSavestate(state, SavestateRequestKind::Save, targetSlot);
+            } else if (kind == ConfirmKind::DeleteSavestate) {
+                if (state.Savestates != nullptr && targetSlot >= 0 && targetSlot < kSavestateSlotCount) {
+                    const auto path = SavestateSlotPath(*state.Savestates, targetSlot);
+                    std::error_code ec;
+                    const bool removed = std::filesystem::remove(path, ec);
+                    RefreshSavestateSlotCache(state);
+                    StarboardCtr::HdRumble::TriggerPreset(
+                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+                    SetStatusToast(state,
+                                   (removed && !ec)
+                                       ? (std::string("Deleted ") + kSavestateSlotLabels[static_cast<size_t>(targetSlot)])
+                                       : std::string("Could not delete slot"),
+                                   2.6F);
+                    state.LogLines.push_back("savestate_delete=slot_" + std::to_string(targetSlot));
+                }
+            }
+        }
+        state.PrevMenuX = buttons.X;
+        state.PrevMenuY = buttons.Y;
+        return true;
+    }
+    if (state.ConfirmWaitRelease) {
+        if (!buttons.A && !buttons.B && !buttons.X && !buttons.Y && !buttons.Key &&
+            !buttons.Left && !buttons.Right && !buttons.Up && !buttons.Down) {
+            state.ConfirmWaitRelease = false;
+        } else {
+            buttons.A = false;
+            buttons.B = false;
+            buttons.X = false;
+            buttons.Y = false;
+            buttons.Key = false;
+            buttons.Left = false;
+            buttons.Right = false;
+            buttons.Up = false;
+            buttons.Down = false;
         }
     }
     if (wasOpen && state.ButtonMapOpen) {
@@ -4138,6 +4553,8 @@ bool Sample(Buttons buttons) {
             state.ButtonMapOpen = false;
             state.ButtonMapCapturing = false;
             state.ButtonMapWaitRelease = false;
+            state.ConfirmModal.Close();
+            state.ConfirmWaitRelease = false;
         } else if (state.ButtonMapCapturing) {
             PollBindingCaptureState(state, false);
             state.ButtonMapPrevA = buttons.A;
@@ -4316,6 +4733,61 @@ bool Sample(Buttons buttons) {
         }
     }
 #endif
+    if (wasOpen && !state.TheMenu.SidebarFocused()) {
+        const bool xEdge = buttons.X && !state.PrevMenuX;
+        const bool yEdge = buttons.Y && !state.PrevMenuY;
+        state.PrevMenuX = buttons.X;
+        state.PrevMenuY = buttons.Y;
+        if (xEdge || yEdge) {
+            const size_t sel = state.TheMenu.Selected();
+            const auto& rows = state.TheMenu.Rows();
+            if (sel < rows.size()) {
+                if (const int slotIdx = SavestateSlotIndexFromKey(rows[sel].Key); slotIdx >= 0) {
+                    const auto& info = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
+                    if (info.Occupied) {
+                        const char* slotName = kSavestateSlotLabels[static_cast<size_t>(slotIdx)];
+                        if (xEdge) {
+                            state.ConfirmModal.Show(
+                                ConfirmKind::OverwriteSavestate, "Overwrite save state",
+                                std::string("Overwrite ") + slotName + "?", "Overwrite", true, sel, slotIdx);
+                            return true;
+                        }
+                        if (yEdge) {
+                            state.ConfirmModal.Show(
+                                ConfirmKind::DeleteSavestate, "Delete save state",
+                                std::string("Delete ") + slotName + "?", "Delete", true, sel, slotIdx);
+                            return true;
+                        }
+                    }
+                } else {
+                    if (yEdge && rows[sel].CanReset()) {
+                        state.ConfirmModal.Show(
+                            ConfirmKind::ResetRow, "Reset setting",
+                            "Reset '" + rows[sel].Label + "' to default?", "Reset", false, sel);
+                        return true;
+                    }
+                    if (xEdge) {
+                        bool anyResettable = false;
+                        for (const auto& r : rows) {
+                            if (!r.Hidden && r.CanReset()) {
+                                anyResettable = true;
+                                break;
+                            }
+                        }
+                        if (anyResettable) {
+                            state.ConfirmModal.Show(
+                                ConfirmKind::ResetAll, "Reset all settings",
+                                "Reset all settings to defaults?", "Reset all", true);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        state.PrevMenuX = buttons.X;
+        state.PrevMenuY = buttons.Y;
+    }
     if (const auto change = state.TheMenu.Update(buttons, std::min(seconds, 0.25)); change.has_value()) {
         // The menu must never end the game: a failure is logged and ignored.
         try {
@@ -4372,6 +4844,8 @@ bool Sample(Buttons buttons) {
             state.ButtonMapOpen = false;
             state.ButtonMapCapturing = false;
             state.ButtonMapWaitRelease = false;
+            state.ConfirmModal.Close();
+            state.ConfirmWaitRelease = false;
         }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (state.TheMenu.Open()) {
@@ -4392,6 +4866,28 @@ bool Sample(Buttons buttons) {
         }
 #endif
     }
+    // Optional controller quick-save / quick-load shortcuts (L3 + L / L3 + R).
+    // OFF by default (config/savestate_shortcuts == 0 or absent) so normal
+    // gameplay inputs never accidentally trigger savestates.
+    const bool quickSaveHeld = buttons.L3 && buttons.L && !buttons.R3 && !buttons.R;
+    const bool quickLoadHeld = buttons.L3 && buttons.R && !buttons.R3 && !buttons.L;
+    if (!wasOpen && !state.TheMenu.Open() && !state.TheMenu.HoldsInput() &&
+        !state.CloseWaitButtonRelease && state.SavestateShortcuts &&
+        state.Savestates != nullptr && state.PendingSavestateFrames == 0) {
+        if (quickSaveHeld && !state.PrevQuickSaveCombo) {
+            QueueInteractiveSavestate(state, SavestateRequestKind::Save, 0, /*fromMenu=*/false);
+        } else if (quickLoadHeld && !state.PrevQuickLoadCombo) {
+            const auto quickPath = SavestateSlotPath(*state.Savestates, 0);
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(quickPath, ec) && !ec) {
+                QueueInteractiveSavestate(state, SavestateRequestKind::Load, 0, /*fromMenu=*/false);
+            } else {
+                SetStatusToast(state, "Quick slot is empty", 2.4F);
+            }
+        }
+    }
+    state.PrevQuickSaveCombo = quickSaveHeld;
+    state.PrevQuickLoadCombo = quickLoadHeld;
     // Also true just after closing while the closing button is still down
     // (Menu::HoldsInput): the game must not get that press.
     return state.TheMenu.HoldsInput() || state.CloseWaitButtonRelease;
@@ -4585,10 +5081,10 @@ void DrawTouchFocusHighlight(uint32_t width,
     if (x1 <= x0 || y1 <= y0) return;
 
     const float wave = 0.5F + 0.5F * std::sin(pulseSeconds * 4.2F);
-    const float expand = std::max(1.5F, scale * (0.85F + 0.45F * wave));
-    const float alphaPulse = (0.78F + 0.22F * wave) * strength;
+    const float expand = std::clamp(scale * (0.30F + 0.14F * wave), 1.0F, 2.2F);
+    const float alphaPulse = (0.80F + 0.20F * wave) * strength;
     const float rectMinDim = std::min(x1 - x0, y1 - y0);
-    const float rounding = std::clamp(rectMinDim * 0.16F, 4.0F, std::max(6.0F, scale * 4.5F));
+    const float rounding = std::clamp(rectMinDim * 0.12F, 3.0F, std::max(4.5F, scale * 2.5F));
 
     const ImVec2 rMin(std::round(x0 - expand), std::round(y0 - expand));
     const ImVec2 rMax(std::round(x1 + expand), std::round(y1 + expand));
@@ -4597,23 +5093,214 @@ void DrawTouchFocusHighlight(uint32_t width,
     };
 
     ImDrawList* list = ImGui::GetForegroundDrawList();
-    const float glowOut = std::max(2.0F, scale * 0.9F);
+    const float glowOut = std::clamp(scale * 0.30F, 1.0F, 1.5F);
     list->AddRect(ImVec2(rMin.x - glowOut, rMin.y - glowOut),
                   ImVec2(rMax.x + glowOut, rMax.y + glowOut),
-                  rgba(255, 214, 92, 68.0F * alphaPulse), rounding + glowOut, 0,
-                  std::max(3.5F, scale * 1.4F));
-    list->AddRect(ImVec2(rMin.x - glowOut * 0.45F, rMin.y - glowOut * 0.45F),
-                  ImVec2(rMax.x + glowOut * 0.45F, rMax.y + glowOut * 0.45F),
-                  rgba(255, 226, 128, 125.0F * alphaPulse), rounding + glowOut * 0.45F, 0,
-                  std::max(2.5F, scale * 0.95F));
+                  rgba(255, 214, 92, 62.0F * alphaPulse), rounding + glowOut, 0,
+                  std::clamp(scale * 0.70F, 2.0F, 3.2F));
     list->AddRect(ImVec2(rMin.x - 1.0F, rMin.y - 1.0F),
                   ImVec2(rMax.x + 1.0F, rMax.y + 1.0F),
-                  rgba(24, 18, 8, 140.0F * strength), rounding + 1.0F, 0, 1.5F);
-    const float rimThickness = std::max(2.5F, h * 0.0024F);
-    list->AddRect(rMin, rMax, rgba(255, 240, 178, 245.0F * alphaPulse), rounding, 0, rimThickness);
+                  rgba(24, 18, 8, 145.0F * strength), rounding + 1.0F, 0, 1.25F);
+    const float rimThickness = std::clamp(h * 0.0020F, 2.0F, 3.0F);
+    list->AddRect(rMin, rMax, rgba(255, 240, 178, 248.0F * alphaPulse), rounding, 0, rimThickness);
     list->AddRect(ImVec2(rMin.x + 1.0F, rMin.y + 1.0F),
                   ImVec2(rMax.x - 1.0F, rMax.y - 1.0F),
                   rgba(255, 255, 255, 195.0F * alphaPulse), std::max(2.0F, rounding - 1.0F), 0, 1.0F);
+}
+
+void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool topLeft) {
+    const State& state = Get();
+    if (!state.Initialised || width == 0U || height == 0U || state.TheMenu.Open()) return;
+    strength = std::clamp(strength, 0.0F, 1.0F);
+    if (strength <= 0.01F) return;
+
+    const auto faded = [strength](int r, int g, int b, int a) {
+        return IM_COL32(r, g, b,
+                        std::clamp(static_cast<int>(std::lround(static_cast<float>(a) * strength)), 0, 255));
+    };
+
+    const float w = static_cast<float>(width);
+    const float h = static_cast<float>(height);
+    const float iconH = std::round(std::clamp(h * 0.031F, 21.0F, 34.0F));
+    const float labelSz = std::round(iconH * 0.78F);
+    const float badgeSz = std::round(iconH * 0.58F);
+    const float plusSz = std::round(iconH * 0.34F);
+    const float plusGap = std::round(iconH * 0.22F);
+    const float sectionGap = std::round(iconH * 0.38F);
+    const float padX = std::round(iconH * 0.54F);
+    const float padY = std::round(iconH * 0.26F);
+    const float pillH = iconH + padY * 2.0F;
+
+    ImFont* gameFont = state.Fonts.Text != nullptr ? state.Fonts.Text : BodyFont(state.Fonts, labelSz);
+    if (gameFont == nullptr) gameFont = ImGui::GetFont();
+    ImFont* badgeFont = state.Fonts.Text != nullptr ? state.Fonts.Text : BodyFont(state.Fonts, badgeSz);
+    if (badgeFont == nullptr) badgeFont = ImGui::GetFont();
+    if (gameFont == nullptr || badgeFont == nullptr) return;
+
+    enum class BadgeKind : uint8_t { L3, R3, L, R, ZL, ZR, Plus, Minus };
+    std::array<BadgeKind, 3> badges{};
+    size_t badgeCount = 0U;
+    switch (state.TheMenu.ActiveShortcutCombo()) {
+    case ShortcutCombo::L3R3:
+        badges[0] = BadgeKind::L3;
+        badges[1] = BadgeKind::R3;
+        badgeCount = 2U;
+        break;
+    case ShortcutCombo::LRPlus:
+        badges[0] = BadgeKind::L;
+        badges[1] = BadgeKind::R;
+        badges[2] = BadgeKind::Plus;
+        badgeCount = 3U;
+        break;
+    case ShortcutCombo::LRMinus:
+        badges[0] = BadgeKind::L;
+        badges[1] = BadgeKind::R;
+        badges[2] = BadgeKind::Minus;
+        badgeCount = 3U;
+        break;
+    case ShortcutCombo::ZlZrMinus:
+        badges[0] = BadgeKind::ZL;
+        badges[1] = BadgeKind::ZR;
+        badges[2] = BadgeKind::Minus;
+        badgeCount = 3U;
+        break;
+    }
+
+    const auto badgeText = [](BadgeKind kind) noexcept -> const char* {
+        switch (kind) {
+        case BadgeKind::L3: return "L3";
+        case BadgeKind::R3: return "R3";
+        case BadgeKind::L:  return "L";
+        case BadgeKind::R:  return "R";
+        case BadgeKind::ZL: return "ZL";
+        case BadgeKind::ZR: return "ZR";
+        case BadgeKind::Plus:
+        case BadgeKind::Minus:
+            return nullptr;
+        }
+        return nullptr;
+    };
+    const auto badgeWidth = [&](BadgeKind kind) -> float {
+        if (kind == BadgeKind::Plus || kind == BadgeKind::Minus) {
+            return iconH;
+        }
+        const char* txt = badgeText(kind);
+        const float tw = txt != nullptr ? badgeFont->CalcTextSizeA(badgeSz, FLT_MAX, 0.0F, txt).x : 0.0F;
+        const float minW = (kind == BadgeKind::ZL || kind == BadgeKind::ZR)
+                               ? (iconH * 1.42F)
+                               : (iconH * 1.24F);
+        return std::round(std::max(minW, tw + iconH * 0.48F));
+    };
+
+    const char* prefixText = "Hold";
+    const char* suffixText = "Settings";
+    const ImVec2 prefixExt = gameFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0F, prefixText);
+    const ImVec2 suffixExt = gameFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0F, suffixText);
+    float badgesW = 0.0F;
+    for (size_t i = 0U; i < badgeCount; ++i) {
+        badgesW += badgeWidth(badges[i]);
+        if (i + 1U < badgeCount) {
+            badgesW += plusGap * 2.0F + plusSz;
+        }
+    }
+    const float totalW = std::round(padX * 2.0F + prefixExt.x + sectionGap + badgesW + sectionGap + suffixExt.x);
+
+    const auto hud = ComputeCornerHudPillMetrics(h);
+    const float marginX = std::round(h * 0.024F);
+    const float baseMarginY = std::round(h * 0.024F);
+    ImVec2 pMin;
+    if (topLeft) {
+        pMin = ImVec2(marginX, baseMarginY);
+    } else {
+        const float fpsLift = state.FpsCounterPosition == 2 ? (hud.PillHeight + hud.Gap) : 0.0F;
+        const float marginY = baseMarginY + fpsLift;
+        pMin = ImVec2(std::max(marginX, std::round(w - marginX - totalW)),
+                      std::max(marginY, std::round(h - marginY - pillH)));
+    }
+    const ImVec2 pMax(std::round(pMin.x + totalW), std::round(pMin.y + pillH));
+    const float pillRad = pillH * 0.5F;
+    const float midY = (pMin.y + pMax.y) * 0.5F;
+
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    const float shadowShift = std::max(1.0F, std::round(h / 720.0F));
+    list->AddRectFilled(ImVec2(pMin.x + shadowShift, pMin.y + shadowShift * 1.5F),
+                        ImVec2(pMax.x + shadowShift, pMax.y + shadowShift * 1.5F),
+                        faded(0, 0, 0, 82), pillRad);
+    list->AddRectFilled(pMin, pMax, faded(20, 24, 34, 174), pillRad);
+    list->AddRect(pMin, pMax, faded(255, 255, 255, 76), pillRad, 0, std::max(1.0F, h * 0.0014F));
+
+    const auto drawLabel = [&](float x, const char* text, const ImVec2& ext, ImU32 inkCol) {
+        const ImVec2 pos(std::round(x), std::round(midY - ext.y * 0.50F));
+        list->AddText(gameFont, labelSz, ImVec2(pos.x + shadowShift, pos.y + shadowShift),
+                      faded(0, 0, 0, 185), text);
+        list->AddText(gameFont, labelSz, pos, inkCol, text);
+    };
+
+    float x = pMin.x + padX;
+    drawLabel(x, prefixText, prefixExt, faded(230, 235, 246, 232));
+    x += prefixExt.x + sectionGap;
+
+    const ImU32 btnFill = faded(44, 44, 48, 232);
+    const ImU32 btnEdge = faded(255, 255, 255, 242);
+    const ImU32 btnInk = faded(255, 255, 255, 255);
+    const ImU32 btnShadow = faded(0, 0, 0, 90);
+    const ImU32 joinInk = faded(235, 240, 248, 200);
+    const float btnLine = std::max(1.25F, iconH * 0.085F);
+    const ImVec2 btnDrop(std::max(1.0F, iconH * 0.05F), std::max(1.0F, iconH * 0.07F));
+    const float halfH = iconH * 0.5F;
+
+    for (size_t i = 0U; i < badgeCount; ++i) {
+        const BadgeKind kind = badges[i];
+        const float bw = badgeWidth(kind);
+        const float cx = x + bw * 0.5F;
+        if (kind == BadgeKind::Plus || kind == BadgeKind::Minus) {
+            const float r = halfH;
+            list->AddCircleFilled(ImVec2(cx + btnDrop.x, midY + btnDrop.y), r, btnShadow, 24);
+            list->AddCircleFilled(ImVec2(cx, midY), r, btnFill, 24);
+            list->AddCircle(ImVec2(cx, midY), r, btnEdge, 24, btnLine);
+            list->AddRectFilled(ImVec2(cx - r * 0.48F, midY - r * 0.12F),
+                                ImVec2(cx + r * 0.48F, midY + r * 0.12F), btnInk, r * 0.08F);
+            if (kind == BadgeKind::Plus) {
+                list->AddRectFilled(ImVec2(cx - r * 0.12F, midY - r * 0.48F),
+                                    ImVec2(cx + r * 0.12F, midY + r * 0.48F), btnInk, r * 0.08F);
+            }
+        } else {
+            const ImVec2 bMin(std::round(x), std::round(midY - halfH));
+            const ImVec2 bMax(std::round(x + bw), std::round(midY + halfH));
+            const float rad = (kind == BadgeKind::ZL || kind == BadgeKind::ZR) ? (iconH * 0.42F) : halfH;
+            list->AddRectFilled(ImVec2(bMin.x + btnDrop.x, bMin.y + btnDrop.y),
+                                ImVec2(bMax.x + btnDrop.x, bMax.y + btnDrop.y), btnShadow, rad);
+            list->AddRectFilled(bMin, bMax, btnFill, rad);
+            list->AddRect(bMin, bMax, btnEdge, rad, 0, btnLine);
+            if (kind == BadgeKind::L3 || kind == BadgeKind::R3) {
+                const float inset = std::max(2.0F, btnLine * 1.4F);
+                list->AddRect(ImVec2(bMin.x + inset, bMin.y + inset),
+                              ImVec2(bMax.x - inset, bMax.y - inset),
+                              faded(255, 255, 255, 64), std::max(1.0F, rad - inset), 0, 1.0F);
+            }
+            if (const char* txt = badgeText(kind); txt != nullptr) {
+                const ImVec2 ext = badgeFont->CalcTextSizeA(badgeSz, FLT_MAX, 0.0F, txt);
+                list->AddText(badgeFont, badgeSz,
+                              ImVec2(std::round(cx - ext.x * 0.5F), std::round(midY - ext.y * 0.5F)),
+                              btnInk, txt);
+            }
+        }
+        x += bw;
+        if (i + 1U < badgeCount) {
+            x += plusGap;
+            const float jx = x + plusSz * 0.5F;
+            const float arm = plusSz * 0.46F;
+            const float thick = std::max(1.2F, iconH * 0.075F);
+            list->AddRectFilled(ImVec2(jx - arm, midY - thick * 0.5F),
+                                ImVec2(jx + arm, midY + thick * 0.5F), joinInk, thick * 0.4F);
+            list->AddRectFilled(ImVec2(jx - thick * 0.5F, midY - arm),
+                                ImVec2(jx + thick * 0.5F, midY + arm), joinInk, thick * 0.4F);
+            x += plusSz + plusGap;
+        }
+    }
+
+    x += sectionGap;
+    drawLabel(x, suffixText, suffixExt, faded(255, 255, 255, 255));
 }
 
 int FpsCounterPosition() { return Get().FpsCounterPosition; }
@@ -4658,12 +5345,24 @@ void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library) {
     state.Savestates = std::move(library);
     if (state.Initialised) {
         const bool hidden = (state.Savestates == nullptr);
-        (void)state.TheMenu.SetRowHidden("savestate_slot", hidden);
-        (void)state.TheMenu.SetRowHidden("savestate_save", hidden);
-        (void)state.TheMenu.SetRowHidden("savestate_load", hidden);
+        for (const char* slotKey : kSavestateSlotKeys) {
+            (void)state.TheMenu.SetRowHidden(slotKey, hidden);
+        }
+        (void)state.TheMenu.SetRowHidden("savestate_shortcuts", hidden);
         RefreshSavestateSlotCache(state);
     }
 }
+bool SavestateShortcutsOn() { return Get().SavestateShortcuts; }
+const char* MenuShortcutLabel() { return ShortcutComboLabel(Get().TheMenu.ActiveShortcutCombo()); }
+uint64_t LiveDisplayRevision() noexcept { return Get().LiveDisplayRevision.load(std::memory_order_acquire); }
+void RefreshSavestateSlots() {
+    State& state = Get();
+    if (state.Initialised) {
+        RefreshSavestateSlotCache(state);
+    }
+}
+void MarkSavestateBannerShown() { Get().SavestateBannerShown.store(true, std::memory_order_release); }
+bool ConsumeSavestateBannerShown() { return Get().SavestateBannerShown.exchange(false, std::memory_order_acq_rel); }
 bool BindingCaptureActive() {
     const State& state = Get();
     return state.ButtonMapOpen && state.ButtonMapCapturing;
@@ -4690,6 +5389,7 @@ void SetDockedMode(bool docked) {
     state.DockedMode = docked;
     const int idx = docked ? state.HudScaleDockedIdx : state.HudScaleHandheldIdx;
     (void)state.TheMenu.SyncRowValue("hud_scale", idx);
+    BumpLiveDisplayRevision(state);
 }
 
 void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha) {
@@ -5267,6 +5967,13 @@ void Shutdown() {
     state.ButtonMapOpen = false;
     state.ButtonMapCapturing = false;
     state.ButtonMapWaitRelease = false;
+    state.ConfirmModal.Close();
+    state.ConfirmWaitRelease = false;
+    state.PendingSavestateRequest.reset();
+    state.PendingSavestateFrames = 0;
+    state.SavestateBannerShown.store(false, std::memory_order_release);
+    state.PrevQuickSaveCombo = false;
+    state.PrevQuickLoadCombo = false;
     state.CloseWaitButtonRelease = false;
     state.ControlConfig.reset();
     state.Savestates.reset();

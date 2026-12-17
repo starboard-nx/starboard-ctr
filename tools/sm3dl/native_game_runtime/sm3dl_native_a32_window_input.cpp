@@ -7,6 +7,8 @@
 #if defined(__SWITCH__)
 #include "fast/sm3dl/debug_menu.h"
 #include "starboard_hd_rumble.h"
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <mutex>
 #include <switch.h>
@@ -17,53 +19,27 @@ namespace Sm3dlA32Window {
 #if defined(__SWITCH__)
 namespace {
 
-// The console's touch screen. SDL reports it as finger events normalised to
-// the window (the panel is 1280x720; docked there is no touch device). The
-// PC path reads the mouse as the pointer; here the first finger is the
-// pointer instead, and SDL's synthetic touch->mouse events are disabled so a
-// touch never reaches mouse-bound gameplay actions or mouse aim.
-//
-// Polling alone would miss a tap that goes down and up between two polls
-// (the guest samples at most 30-60 times a second), so an event watch
-// latches every press until a guest refresh has consumed it, like the
-// pending button presses of PollNativeA32Input.
-struct SwitchTouchLatch {
+// The console's touch screen, read directly from Horizon's HID service.
+// Under deko3d, gfx_sdl2.cpp skips SDL_CreateWindow(), so SDL2's internal
+// SWITCH_PollTouch() sees SDL_GetFocusWindow() == nullptr and never emits
+// SDL_FINGER* events. Reading hidGetTouchScreenStates() directly works in
+// every graphics backend, ignores docked mode cleanly, and inspects the 16-entry
+// LIFO ring with a 3-refresh quick-tap hold so short taps between 30 Hz guest
+// frames are never dropped.
+struct SwitchTouchState {
   std::mutex Mutex;
-  SDL_FingerID Finger = 0;
+  bool HasLastSamplingNumber = false;
+  u64 LastSamplingNumber = 0U;
   bool Down = false;
-  bool PendingPress = false;
+  u32 ActiveFingerId = 0U;
+  int HoldRefreshesRemaining = 0;
   float X = 0.0F;
   float Y = 0.0F;
 };
 
-SwitchTouchLatch &SwitchTouch() {
-  static SwitchTouchLatch latch;
-  return latch;
-}
-
-int ObserveSwitchTouchEvent(void *, SDL_Event *event) {
-  if (event->type != SDL_FINGERDOWN && event->type != SDL_FINGERMOTION &&
-      event->type != SDL_FINGERUP) {
-    return 0;
-  }
-  auto &touch = SwitchTouch();
-  std::lock_guard lock(touch.Mutex);
-  const auto &finger = event->tfinger;
-  if (event->type == SDL_FINGERDOWN) {
-    if (touch.Down && finger.fingerId != touch.Finger) {
-      return 0; // a second finger does not move the pointer
-    }
-    touch.Finger = finger.fingerId;
-    touch.Down = true;
-    touch.PendingPress = true;
-  } else if (!touch.Down || finger.fingerId != touch.Finger) {
-    return 0;
-  } else if (event->type == SDL_FINGERUP) {
-    touch.Down = false;
-  }
-  touch.X = std::clamp(finger.x, 0.0F, 1.0F);
-  touch.Y = std::clamp(finger.y, 0.0F, 1.0F);
-  return 0;
+SwitchTouchState &SwitchTouch() {
+  static SwitchTouchState state;
+  return state;
 }
 
 struct SwitchTouchSample {
@@ -73,16 +49,83 @@ struct SwitchTouchSample {
 };
 
 SwitchTouchSample SampleSwitchTouch(bool guestRefreshWillConsume) {
-  static std::once_flag installed;
-  std::call_once(installed, [] {
+  static std::once_flag initialized;
+  std::call_once(initialized, [] {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
-    SDL_AddEventWatch(&ObserveSwitchTouchEvent, nullptr);
+    hidInitializeTouchScreen();
   });
   auto &touch = SwitchTouch();
+  if (appletGetOperationMode() == AppletOperationMode_Console) {
+    std::lock_guard lock(touch.Mutex);
+    touch.HasLastSamplingNumber = false;
+    touch.LastSamplingNumber = 0U;
+    touch.Down = false;
+    touch.ActiveFingerId = 0U;
+    touch.HoldRefreshesRemaining = 0;
+    return {};
+  }
+  std::array<HidTouchScreenState, 16> states{};
+  const size_t count = hidGetTouchScreenStates(states.data(), states.size());
   std::lock_guard lock(touch.Mutex);
-  SwitchTouchSample sample{touch.Down || touch.PendingPress, touch.X, touch.Y};
-  if (guestRefreshWillConsume) {
-    touch.PendingPress = false;
+  if (count > 0U) {
+    const auto pickTouch = [&](const HidTouchScreenState &st, bool keepExisting) noexcept
+        -> const HidTouchState & {
+      const int n = std::min<int>(st.count, 16);
+      if (keepExisting) {
+        for (int idx = 0; idx < n; ++idx) {
+          if (st.touches[idx].finger_id == touch.ActiveFingerId) {
+            return st.touches[idx];
+          }
+        }
+      }
+      return st.touches[0];
+    };
+    const auto recordTouch = [&](const HidTouchState &pt) noexcept {
+      touch.ActiveFingerId = pt.finger_id;
+      touch.X = std::clamp(static_cast<float>(pt.x) / 1280.0F, 0.0F, 1.0F);
+      touch.Y = std::clamp(static_cast<float>(pt.y) / 720.0F, 0.0F, 1.0F);
+    };
+    if (!touch.HasLastSamplingNumber) {
+      if (states[0].count > 0) {
+        recordTouch(pickTouch(states[0], false));
+        touch.Down = true;
+        touch.HoldRefreshesRemaining = 3;
+      } else {
+        touch.Down = false;
+      }
+    } else {
+      bool prevDown = touch.Down;
+      // Walk newer LIFO samples chronologically (oldest to newest) so a brief
+      // tap that went down and up between polls still latches for 3 refreshes.
+      for (size_t i = count; i-- > 0U;) {
+        const auto &st = states[i];
+        if (st.sampling_number <= touch.LastSamplingNumber) {
+          continue;
+        }
+        if (st.count > 0) {
+          recordTouch(pickTouch(st, prevDown));
+          if (!prevDown) {
+            touch.HoldRefreshesRemaining = 3;
+          }
+          prevDown = true;
+        } else {
+          prevDown = false;
+        }
+      }
+      touch.Down = (states[0].count > 0);
+      if (touch.Down) {
+        recordTouch(pickTouch(states[0], true));
+      }
+    }
+    touch.LastSamplingNumber = states[0].sampling_number;
+    touch.HasLastSamplingNumber = true;
+  } else {
+    touch.Down = false;
+  }
+  const SwitchTouchSample sample{
+      touch.Down || touch.HoldRefreshesRemaining > 0, touch.X, touch.Y};
+  if (guestRefreshWillConsume && touch.HoldRefreshesRemaining > 0) {
+    --touch.HoldRefreshesRemaining;
   }
   return sample;
 }
@@ -211,46 +254,126 @@ SwitchSixAxisReader &SwitchSixAxis() {
   return reader;
 }
 
+struct SwitchNpadActivityTracker {
+  bool HasBaseline = false;
+  u64 LastSamplingNumber = 0U;
+  u64 LastButtons = 0U;
+  s32 AnchorLX = 0;
+  s32 AnchorLY = 0;
+  s32 AnchorRX = 0;
+  s32 AnchorRY = 0;
+
+  void Reset() noexcept {
+    HasBaseline = false;
+    LastSamplingNumber = 0U;
+    LastButtons = 0U;
+    AnchorLX = AnchorLY = AnchorRX = AnchorRY = 0;
+  }
+
+  template <typename NpadState>
+  bool ObserveStates(const NpadState *states, size_t count,
+                     u32 connectedMask) noexcept {
+    // Low 16 bits are physical buttons (A..Down); bits 16+ are virtual stick
+    // direction flags that would fire continuously on minor stick drift.
+    constexpr u64 kRealButtonsMask = 0x0000FFFFULL;
+    constexpr s32 kStickDeltaThreshold = 4000;
+    if (count == 0U || (states[0].attributes & connectedMask) == 0U) {
+      Reset();
+      return false;
+    }
+    if (!HasBaseline) {
+      HasBaseline = true;
+      LastSamplingNumber = states[0].sampling_number;
+      LastButtons = states[0].buttons & kRealButtonsMask;
+      AnchorLX = states[0].analog_stick_l.x;
+      AnchorLY = states[0].analog_stick_l.y;
+      AnchorRX = states[0].analog_stick_r.x;
+      AnchorRY = states[0].analog_stick_r.y;
+      return LastButtons != 0ULL;
+    }
+    bool active = false;
+    for (size_t i = count; i-- > 0U;) {
+      const auto &st = states[i];
+      if ((st.attributes & connectedMask) == 0U ||
+          st.sampling_number <= LastSamplingNumber) {
+        continue;
+      }
+      const u64 buttons = st.buttons & kRealButtonsMask;
+      const bool buttonEdge = (buttons & ~LastButtons) != 0ULL;
+      const bool stickMoved =
+          std::abs(st.analog_stick_l.x - AnchorLX) > kStickDeltaThreshold ||
+          std::abs(st.analog_stick_l.y - AnchorLY) > kStickDeltaThreshold ||
+          std::abs(st.analog_stick_r.x - AnchorRX) > kStickDeltaThreshold ||
+          std::abs(st.analog_stick_r.y - AnchorRY) > kStickDeltaThreshold;
+      if (buttonEdge || stickMoved) {
+        active = true;
+      }
+      LastButtons = buttons;
+      if (stickMoved) {
+        AnchorLX = st.analog_stick_l.x;
+        AnchorLY = st.analog_stick_l.y;
+        AnchorRX = st.analog_stick_r.x;
+        AnchorRY = st.analog_stick_r.y;
+      }
+      LastSamplingNumber = st.sampling_number;
+    }
+    return active;
+  }
+};
+
 void ObserveSwitchActiveNpadForRumble() noexcept {
-  constexpr s32 kStickThreshold = 8000;
-  const auto hasInput = [](const HidNpadCommonState& st) noexcept -> bool {
-    if ((st.attributes & HidNpadAttribute_IsConnected) == 0U) return false;
-    if (st.buttons != 0U) return true;
-    return std::abs(st.analog_stick_l.x) > kStickThreshold ||
-           std::abs(st.analog_stick_l.y) > kStickThreshold ||
-           std::abs(st.analog_stick_r.x) > kStickThreshold ||
-           std::abs(st.analog_stick_r.y) > kStickThreshold;
-  };
+  static SwitchNpadActivityTracker handheldTracker;
+  static SwitchNpadActivityTracker no1Tracker;
+  static u32 lastNo1StyleKind = 0U;
+  constexpr u32 kConnectedMask = static_cast<u32>(HidNpadAttribute_IsConnected);
+  constexpr u32 kJoyDualConnectedMask =
+      static_cast<u32>(HidNpadAttribute_IsConnected) |
+      static_cast<u32>(HidNpadAttribute_IsLeftConnected) |
+      static_cast<u32>(HidNpadAttribute_IsRightConnected);
+
   bool hhActive = false;
   if ((hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld) != 0U) {
-    HidNpadHandheldState hh{};
-    if (hidGetNpadStatesHandheld(HidNpadIdType_Handheld, &hh, 1) > 0 && hasInput(hh)) {
-      hhActive = true;
-    }
+    std::array<HidNpadHandheldState, 16> hh{};
+    const size_t n = hidGetNpadStatesHandheld(HidNpadIdType_Handheld, hh.data(), hh.size());
+    hhActive = handheldTracker.ObserveStates(hh.data(), n, kConnectedMask);
+  } else {
+    handheldTracker.Reset();
   }
+
   bool no1Active = false;
   const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
+  u32 no1Kind = 0U;
   if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U) {
-    HidNpadFullKeyState fk{};
-    if (hidGetNpadStatesFullKey(HidNpadIdType_No1, &fk, 1) > 0 && hasInput(fk)) {
-      no1Active = true;
-    }
+    no1Kind = HidNpadStyleTag_NpadFullKey;
   } else if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U) {
-    HidNpadJoyDualState jd{};
-    if (hidGetNpadStatesJoyDual(HidNpadIdType_No1, &jd, 1) > 0 && hasInput(jd)) {
-      no1Active = true;
-    }
+    no1Kind = HidNpadStyleTag_NpadJoyDual;
   } else if ((no1Style & HidNpadStyleTag_NpadJoyLeft) != 0U) {
-    HidNpadJoyLeftState jl{};
-    if (hidGetNpadStatesJoyLeft(HidNpadIdType_No1, &jl, 1) > 0 && hasInput(jl)) {
-      no1Active = true;
-    }
+    no1Kind = HidNpadStyleTag_NpadJoyLeft;
   } else if ((no1Style & HidNpadStyleTag_NpadJoyRight) != 0U) {
-    HidNpadJoyRightState jr{};
-    if (hidGetNpadStatesJoyRight(HidNpadIdType_No1, &jr, 1) > 0 && hasInput(jr)) {
-      no1Active = true;
-    }
+    no1Kind = HidNpadStyleTag_NpadJoyRight;
   }
+  if (no1Kind != lastNo1StyleKind) {
+    no1Tracker.Reset();
+    lastNo1StyleKind = no1Kind;
+  }
+  if (no1Kind == HidNpadStyleTag_NpadFullKey) {
+    std::array<HidNpadFullKeyState, 16> fk{};
+    const size_t n = hidGetNpadStatesFullKey(HidNpadIdType_No1, fk.data(), fk.size());
+    no1Active = no1Tracker.ObserveStates(fk.data(), n, kConnectedMask);
+  } else if (no1Kind == HidNpadStyleTag_NpadJoyDual) {
+    std::array<HidNpadJoyDualState, 16> jd{};
+    const size_t n = hidGetNpadStatesJoyDual(HidNpadIdType_No1, jd.data(), jd.size());
+    no1Active = no1Tracker.ObserveStates(jd.data(), n, kJoyDualConnectedMask);
+  } else if (no1Kind == HidNpadStyleTag_NpadJoyLeft) {
+    std::array<HidNpadJoyLeftState, 16> jl{};
+    const size_t n = hidGetNpadStatesJoyLeft(HidNpadIdType_No1, jl.data(), jl.size());
+    no1Active = no1Tracker.ObserveStates(jl.data(), n, kConnectedMask);
+  } else if (no1Kind == HidNpadStyleTag_NpadJoyRight) {
+    std::array<HidNpadJoyRightState, 16> jr{};
+    const size_t n = hidGetNpadStatesJoyRight(HidNpadIdType_No1, jr.data(), jr.size());
+    no1Active = no1Tracker.ObserveStates(jr.data(), n, kConnectedMask);
+  }
+
   if (hhActive && !no1Active) {
     StarboardCtr::HdRumble::NotifyActiveInputHandheld(true);
   } else if (no1Active && !hhActive) {
@@ -467,8 +590,14 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       menuButtons.Right = held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
       menuButtons.A = held(SDL_CONTROLLER_BUTTON_A);
       menuButtons.B = held(SDL_CONTROLLER_BUTTON_B);
-      menuButtons.L = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER) || ((rawPadButtons & (uint32_t{1U} << 30)) != 0U);
-      menuButtons.R = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) || ((rawPadButtons & (uint32_t{1U} << 31)) != 0U);
+      menuButtons.X = held(SDL_CONTROLLER_BUTTON_X);
+      menuButtons.Y = held(SDL_CONTROLLER_BUTTON_Y);
+      menuButtons.L = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+      menuButtons.R = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+      menuButtons.ZL = (rawPadButtons & (uint32_t{1U} << 30)) != 0U;
+      menuButtons.ZR = (rawPadButtons & (uint32_t{1U} << 31)) != 0U;
+      menuButtons.Plus = held(SDL_CONTROLLER_BUTTON_START);
+      menuButtons.Minus = held(SDL_CONTROLLER_BUTTON_BACK);
       // The left stick moves the selection (Y) and steps multi-value rows (X):
       // past half of its travel, released under 30%.
       static int stickDirectionY = 0;
@@ -497,6 +626,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       menuButtons.Right = menuButtons.Right || window.IsKeyDown(Ship::KbScancode::LUS_KB_ARROWKEY_RIGHT);
       menuButtons.A = menuButtons.A || window.IsKeyDown(Ship::KbScancode::LUS_KB_ENTER);
       menuButtons.B = menuButtons.B || window.IsKeyDown(Ship::KbScancode::LUS_KB_BACKSPACE);
+      menuButtons.X = menuButtons.X || window.IsKeyDown(Ship::KbScancode::LUS_KB_X);
+      menuButtons.Y = menuButtons.Y || window.IsKeyDown(Ship::KbScancode::LUS_KB_Y);
       menuButtons.L = menuButtons.L || window.IsKeyDown(Ship::KbScancode::LUS_KB_Q);
       menuButtons.R = menuButtons.R || window.IsKeyDown(Ship::KbScancode::LUS_KB_E);
     }
@@ -735,22 +866,24 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   pollingState.DevMouseDeltaY += mouseDelta.y;
   pollingState.DevMouseRightHeld = window.GetMouseState(Ship::LUS_MOUSE_BTN_RIGHT);
   {
-    const auto axis = [&](int16_t raw, float sign, float deadZone) noexcept {
-      if (!padAttached) return 0.0F;
-      const float value = static_cast<float>(raw) / 32767.0F * sign;
-      return std::abs(value) < deadZone ? 0.0F
-          : std::clamp((value - std::copysign(deadZone, value)) / (1.0F - deadZone), -1.0F, 1.0F);
+    const auto radialStick = [&](int16_t rawX, int16_t rawY, float deadZone) noexcept
+        -> std::array<float, 2> {
+      if (!padAttached) return {0.0F, 0.0F};
+      const float x = std::clamp(static_cast<float>(rawX) / 32767.0F, -1.0F, 1.0F);
+      const float y = std::clamp(-static_cast<float>(rawY) / 32767.0F, -1.0F, 1.0F);
+      const float len = std::hypot(x, y);
+      if (len <= deadZone || len <= 0.0F) return {0.0F, 0.0F};
+      const float scale = std::clamp((len - deadZone) / (1.0F - deadZone), 0.0F, 1.0F) / len;
+      return {x * scale, y * scale};
     };
     const float leftDeadZone = std::clamp(
         static_cast<float>(config.MovementStickDeadZonePercent) / 100.0F,
-        0.05F, 0.45F);
+        0.0F, 0.45F);
     const float rightDeadZone = std::clamp(
         static_cast<float>(config.LookStickDeadZonePercent) / 100.0F,
-        0.05F, 0.45F);
-    pollingState.DevPadLeftStick = {axis(rawLeftX, 1.0F, leftDeadZone),
-                                    axis(rawLeftY, -1.0F, leftDeadZone)};
-    pollingState.DevPadRightStick = {axis(rawRightX, 1.0F, rightDeadZone),
-                                     axis(rawRightY, -1.0F, rightDeadZone)};
+        0.0F, 0.45F);
+    pollingState.DevPadLeftStick = radialStick(rawLeftX, rawLeftY, leftDeadZone);
+    pollingState.DevPadRightStick = radialStick(rawRightX, rawRightY, rightDeadZone);
     pollingState.DevPadLeftShoulder =
         padAttached && (rawPadButtons & (uint32_t{1U} << SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) != 0U;
     pollingState.DevPadRightShoulder =

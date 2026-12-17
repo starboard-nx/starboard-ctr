@@ -8,8 +8,10 @@ namespace Sm3dlNativeGame {
 
 // On-screen FPS counter (config/fps_counter). Counts the presented frames,
 // including the fps60 interpolated ones, and closes an average every
-// `windowSeconds`; the window's worst interval shows short stutters that the
-// average hides.
+// `windowSeconds`; the overlay displays the window's average frame period
+// (`1000 / fps`) so locked 60 FPS reads `60.0 FPS  16.7 ms` while real frame
+// drops still raise the readout. `WorstFrameMs()` remains available for tests
+// and diagnostics.
 class FpsCounter {
 public:
   explicit FpsCounter(double windowSeconds = 0.5) : mWindowSeconds(windowSeconds) {}
@@ -45,15 +47,17 @@ public:
     const double elapsed = nowSeconds - mWindowStartSeconds;
     if (elapsed < mWindowSeconds) return false;
     mFps = static_cast<double>(mFrames) / elapsed;
+    mShownAvgMs = (elapsed * 1000.0) / static_cast<double>(mFrames);
     mShownWorstMs = mWorstMs;
     mFrames = 0U;
     mWorstMs = 0.0;
     mWindowStartSeconds = nowSeconds;
-    std::snprintf(mText, sizeof(mText), "%.1f FPS  %.1f ms", mFps, mShownWorstMs);
+    std::snprintf(mText, sizeof(mText), "%.1f FPS  %.1f ms", mFps, mShownAvgMs);
     return true;
   }
 
   double Fps() const { return mFps; }
+  double AverageFrameMs() const { return mShownAvgMs; }
   double WorstFrameMs() const { return mShownWorstMs; }
   const char *Text() const { return mText; }
 
@@ -62,6 +66,7 @@ private:
   double mLastSeconds = -1.0;
   double mWindowStartSeconds = 0.0;
   double mWorstMs = 0.0;
+  double mShownAvgMs = 0.0;
   double mShownWorstMs = 0.0;
   double mFps = 0.0;
   uint32_t mFrames = 0U;

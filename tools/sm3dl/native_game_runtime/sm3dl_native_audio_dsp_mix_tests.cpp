@@ -781,6 +781,194 @@ int main(int argc, char** argv) {
               "4-channel surround voice must scale down at 50% SFX volume");
         Check(musicWaveBgmOnly > 0 && musicWaveSfxOnly == 0,
               "registered CWSD music wave hash must follow Music volume slider");
+
+        // Regression test: SawLoopingBuffer latch prevents a looping voice from
+        // promoting to IsStreamVoice even if multiple non-looping buffers are
+        // queued later on the same active voice; disabling via enable_dirty=1,
+        // enable=0 clears the latch so a subsequent stream on that voice slot
+        // promotes cleanly.
+        {
+            auto runLoopThenTail = [](int musicPct, int sfxPct, bool disableBeforeStream) {
+                Sm3dlNativeGame::SetDspMusicVolumePercent(musicPct);
+                Sm3dlNativeGame::SetDspSfxVolumePercent(sfxPct);
+                std::mt19937 rng(0x9003U);
+                FakeGuest guest;
+                FillSamples(guest.samples, rng);
+                std::memset(guest.dsp.data(), 0, guest.dsp.size());
+                NativeA32DspHle hle({{kSampleBase, 0, kSampleBytes}});
+
+                auto setupFrame = [&](unsigned frameIdx) -> SharedMemory& {
+                    SharedMemory& r = guest.Region(frameIdx & 1U);
+                    std::memset(&r.source_configurations, 0, sizeof(r.source_configurations));
+                    std::memset(&r.dsp_configuration, 0, sizeof(r.dsp_configuration));
+                    r.frame_counter = static_cast<u16>(frameIdx + 1U);
+                    if (frameIdx == 0U) {
+                        r.dsp_configuration.master_volume = 1.0f;
+                        r.dsp_configuration.master_volume_dirty.Assign(1);
+                        r.dsp_configuration.output_format = DspConfiguration::OutputFormat::Stereo;
+                        r.dsp_configuration.output_format_dirty.Assign(1);
+                    }
+                    return r;
+                };
+
+                std::vector<int16_t> pcm;
+                // Frame 0: start voice 3 with looping embedded buffer (sets SawLoopingBuffer).
+                {
+                    SharedMemory& r0 = setupFrame(0);
+                    auto& v = r0.source_configurations.config[3];
+                    v.enable = 1;
+                    v.enable_dirty.Assign(1);
+                    v.format.Assign(Configuration::Format::PCM16);
+                    v.format_dirty.Assign(1);
+                    v.mono_or_stereo.Assign(Configuration::MonoOrStereo::Mono);
+                    v.mono_or_stereo_dirty.Assign(1);
+                    v.gain[0][0] = 0.5f;
+                    v.gain[0][1] = 0.5f;
+                    v.gain_0_dirty.Assign(1);
+                    v.rate_multiplier = 1.0f;
+                    v.rate_multiplier_dirty.Assign(1);
+                    v.interpolation_mode = Configuration::InterpolationMode::Polyphase;
+                    v.interpolation_dirty.Assign(1);
+                    v.physical_address = kSampleBase;
+                    v.length = 4096;
+                    v.is_looping.Assign(1);
+                    v.buffer_id = 1;
+                    v.embedded_buffer_dirty.Assign(1);
+                    hle.ProcessFrame(guest.access, pcm);
+                }
+                if (disableBeforeStream) {
+                    // Frame 1: disable voice 3 -> must clear SawLoopingBuffer & QueuedBufferSubmits.
+                    SharedMemory& r1 = setupFrame(1);
+                    auto& v = r1.source_configurations.config[3];
+                    v.enable = 0;
+                    v.enable_dirty.Assign(1);
+                    hle.ProcessFrame(guest.access, pcm);
+                }
+                // Frame 2 (or 1): queue 2 simultaneous non-looping large buffers.
+                {
+                    SharedMemory& r = setupFrame(disableBeforeStream ? 2U : 1U);
+                    auto& v = r.source_configurations.config[3];
+                    if (disableBeforeStream) {
+                        v.enable = 1;
+                        v.enable_dirty.Assign(1);
+                    }
+                    v.buffers[0].physical_address = kSampleBase;
+                    v.buffers[0].length = 4096;
+                    v.buffers[0].is_looping = 0;
+                    v.buffers[0].buffer_id = 2;
+                    v.buffers[1].physical_address = kSampleBase + 8192;
+                    v.buffers[1].length = 4096;
+                    v.buffers[1].is_looping = 0;
+                    v.buffers[1].buffer_id = 3;
+                    v.buffers_dirty = 0x3U;
+                    v.buffer_queue_dirty.Assign(1);
+                    hle.ProcessFrame(guest.access, pcm);
+                }
+                // Extra frame to measure active audio energy cleanly.
+                {
+                    setupFrame(disableBeforeStream ? 3U : 2U);
+                    hle.ProcessFrame(guest.access, pcm);
+                }
+                uint64_t energy = 0;
+                for (int16_t s : pcm) energy += static_cast<uint64_t>(std::abs(static_cast<int>(s)));
+                return energy;
+            };
+
+            const uint64_t latchedAsSfx_MusicOnly = runLoopThenTail(100, 0, false);
+            const uint64_t latchedAsSfx_SfxOnly = runLoopThenTail(0, 100, false);
+            const uint64_t clearedThenStream_MusicOnly = runLoopThenTail(100, 0, true);
+            const uint64_t clearedThenStream_SfxOnly = runLoopThenTail(0, 100, true);
+            Sm3dlNativeGame::SetDspMusicVolumePercent(100);
+            Sm3dlNativeGame::SetDspSfxVolumePercent(100);
+            Check(latchedAsSfx_MusicOnly == 0 && latchedAsSfx_SfxOnly > 0,
+                  "SawLoopingBuffer latch must prevent looping SFX from promoting to Music stream");
+            Check(clearedThenStream_MusicOnly > 0 && clearedThenStream_SfxOnly == 0,
+                  "disabling voice via enable_dirty=1 enable=0 must clear SawLoopingBuffer for reuse");
+        }
+
+        // Regression test: short 2-part non-looping SFX (embedded prefix + 1
+        // short queued buffer < 2048 samples) stays classified as SFX, whereas
+        // 3 consecutive queued chunks (or >= 2048-sample queued stream chunk)
+        // promote to Music stream.
+        {
+            auto runChunked = [](int musicPct, int sfxPct, uint32_t chunkLen, bool addThirdChunk) {
+                Sm3dlNativeGame::SetDspMusicVolumePercent(musicPct);
+                Sm3dlNativeGame::SetDspSfxVolumePercent(sfxPct);
+                std::mt19937 rng(0x9004U);
+                FakeGuest guest;
+                FillSamples(guest.samples, rng);
+                std::memset(guest.dsp.data(), 0, guest.dsp.size());
+                NativeA32DspHle hle({{kSampleBase, 0, kSampleBytes}});
+
+                std::vector<int16_t> pcm;
+                {
+                    SharedMemory& r0 = guest.Region(0);
+                    r0.frame_counter = 1;
+                    r0.dsp_configuration.master_volume = 1.0f;
+                    r0.dsp_configuration.master_volume_dirty.Assign(1);
+                    r0.dsp_configuration.output_format = DspConfiguration::OutputFormat::Stereo;
+                    r0.dsp_configuration.output_format_dirty.Assign(1);
+                    auto& v = r0.source_configurations.config[4];
+                    v.enable = 1;
+                    v.enable_dirty.Assign(1);
+                    v.format.Assign(Configuration::Format::PCM16);
+                    v.format_dirty.Assign(1);
+                    v.mono_or_stereo.Assign(Configuration::MonoOrStereo::Mono);
+                    v.mono_or_stereo_dirty.Assign(1);
+                    v.gain[0][0] = 0.5f;
+                    v.gain[0][1] = 0.5f;
+                    v.gain_0_dirty.Assign(1);
+                    v.rate_multiplier = 1.0f;
+                    v.rate_multiplier_dirty.Assign(1);
+                    v.interpolation_mode = Configuration::InterpolationMode::Polyphase;
+                    v.interpolation_dirty.Assign(1);
+                    v.physical_address = kSampleBase;
+                    v.length = 1024;
+                    v.is_looping.Assign(0);
+                    v.buffer_id = 1;
+                    v.embedded_buffer_dirty.Assign(1);
+                    v.buffers[0].physical_address = kSampleBase + 4096;
+                    v.buffers[0].length = chunkLen;
+                    v.buffers[0].is_looping = 0;
+                    v.buffers[0].buffer_id = 2;
+                    v.buffers_dirty = 0x1U;
+                    v.buffer_queue_dirty.Assign(1);
+                    hle.ProcessFrame(guest.access, pcm);
+                }
+                {
+                    SharedMemory& r1 = guest.Region(1);
+                    r1.frame_counter = 2;
+                    if (addThirdChunk) {
+                        auto& v = r1.source_configurations.config[4];
+                        v.buffers[0].physical_address = kSampleBase + 8192;
+                        v.buffers[0].length = chunkLen;
+                        v.buffers[0].is_looping = 0;
+                        v.buffers[0].buffer_id = 3;
+                        v.buffers_dirty = 0x1U;
+                        v.buffer_queue_dirty.Assign(1);
+                    }
+                    hle.ProcessFrame(guest.access, pcm);
+                }
+                uint64_t energy = 0;
+                for (int16_t s : pcm) energy += static_cast<uint64_t>(std::abs(static_cast<int>(s)));
+                return energy;
+            };
+
+            const uint64_t twoPartShort_Music = runChunked(100, 0, 1024U, false);
+            const uint64_t twoPartShort_Sfx = runChunked(0, 100, 1024U, false);
+            const uint64_t threePart_Music = runChunked(100, 0, 1024U, true);
+            const uint64_t threePart_Sfx = runChunked(0, 100, 1024U, true);
+            const uint64_t largeChunk_Music = runChunked(100, 0, 4096U, false);
+            const uint64_t largeChunk_Sfx = runChunked(0, 100, 4096U, false);
+            Sm3dlNativeGame::SetDspMusicVolumePercent(100);
+            Sm3dlNativeGame::SetDspSfxVolumePercent(100);
+            Check(twoPartShort_Music == 0 && twoPartShort_Sfx > 0,
+                  "2-part short non-looping SFX (< 2048 samples) must stay classified as SFX");
+            Check(threePart_Music > 0 && threePart_Sfx == 0,
+                  "3-chunk non-looping stream must promote to Music");
+            Check(largeChunk_Music > 0 && largeChunk_Sfx == 0,
+                  "2-chunk stream with >= 2048 sample queued chunk must promote to Music");
+        }
     }
     std::printf(gFailed ? "audio dsp mix: FAIL\n" : "audio dsp mix: PASS\n");
     return gFailed ? 1 : 0;

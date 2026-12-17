@@ -66,8 +66,8 @@ struct NativeControlConfig {
   bool CaptureMouseInGameplay = true;
   std::array<NativeControlBinding, kNativeControlActionCount> Bindings{};
   NativeAnalogStick MovementStick = NativeAnalogStick::Left;
-  std::int32_t MovementStickDeadZonePercent = 10;
-  std::int32_t LookStickDeadZonePercent = 20;
+  std::int32_t MovementStickDeadZonePercent = 0;
+  std::int32_t LookStickDeadZonePercent = 0;
   std::int32_t TriggerDeadZonePercent = 20;
   NativeMotionSource NativeAimSource = NativeMotionSource::Automatic;
   NativeMotionSource FreeCameraSource = NativeMotionSource::Mouse;

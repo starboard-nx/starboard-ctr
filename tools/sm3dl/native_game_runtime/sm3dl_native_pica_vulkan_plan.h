@@ -6,6 +6,7 @@
 #include "sm3dl_native_pica_submission.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -350,6 +351,51 @@ struct Sm3dlPicaInvalidatedOnCopyBool {
     }
 };
 
+// Exact linear HUD-size viewport parameterization attached to HUD-scaled draws
+// so changing HUD size or Hide HUD while Settings holds the game refreshes the
+// paused frame live in one replay pass with zero guest CPU ticks.
+// Evaluated over effScale = min(clamp(hudScale, 0.75, 1.35), MaxScale):
+//   HalfWidth  = RefHalfWidth  + SlopeHalfWidth  * (effScale - 1.0F)
+//   HalfHeight = RefHalfHeight + SlopeHalfHeight * (effScale - 1.0F)
+//   CornerX    = lround(RefCornerX + SlopeCornerX * (effScale - 1.0F))
+//   CornerY    = lround(RefCornerY + SlopeCornerY * (effScale - 1.0F))
+struct Sm3dlPicaHudViewportLinear {
+    bool Active = false;
+    bool Hideable = false;
+    float MaxScale = 1.35F;
+    float RefHalfWidth = 0.0F;
+    float RefHalfHeight = 0.0F;
+    float RefCornerX = 0.0F;
+    float RefCornerY = 0.0F;
+    float SlopeHalfWidth = 0.0F;
+    float SlopeHalfHeight = 0.0F;
+    float SlopeCornerX = 0.0F;
+    float SlopeCornerY = 0.0F;
+
+    [[nodiscard]] Sm3dlPicaViewportState Evaluate(
+        const Sm3dlPicaViewportState& base, float hudScale) const noexcept {
+        Sm3dlPicaViewportState out = base;
+        if (!Active) {
+            return out;
+        }
+        const auto isPlainFloat = [](float v) noexcept {
+            uint32_t bits = 0U;
+            std::memcpy(&bits, &v, sizeof(bits));
+            return (bits & 0x7F800000U) != 0x7F800000U;
+        };
+        float clamped = isPlainFloat(hudScale) ? hudScale : 1.0F;
+        if (clamped < 0.75F) clamped = 0.75F;
+        if (clamped > 1.35F) clamped = 1.35F;
+        const float eff = clamped < MaxScale ? clamped : MaxScale;
+        const float delta = eff - 1.0F;
+        out.HalfWidth = RefHalfWidth + SlopeHalfWidth * delta;
+        out.HalfHeight = RefHalfHeight + SlopeHalfHeight * delta;
+        out.CornerX = static_cast<int16_t>(std::lround(RefCornerX + SlopeCornerX * delta));
+        out.CornerY = static_cast<int16_t>(std::lround(RefCornerY + SlopeCornerY * delta));
+        return out;
+    }
+};
+
 struct Sm3dlPicaVulkanDrawPlan {
     static constexpr uint8_t kLightBindingDefaultFlag = 1U << 0U;
     static constexpr uint8_t kLightBindingUninitializedFlag = 1U << 1U;
@@ -366,7 +412,8 @@ struct Sm3dlPicaVulkanDrawPlan {
           IndicesAre16Bit(false),
           GeometryIdentityAvailable(false) {}
     explicit Sm3dlPicaVulkanDrawPlan(Sm3dlPicaUninitializedTag tag)
-        : LightBindingFlags(kLightBindingUninitializedFlag),
+        : HudViewportLinear(),
+          LightBindingFlags(kLightBindingUninitializedFlag),
           State(tag),
           CanonicalIdentity(tag),
           FragmentFeatures(tag),
@@ -381,6 +428,7 @@ struct Sm3dlPicaVulkanDrawPlan {
           CommandListOffsetWords(other.CommandListOffsetWords),
           CompositionDomain(other.CompositionDomain),
           Composition(other.Composition),
+          HudViewportLinear(other.HudViewportLinear),
           Deferred(other.Deferred),
           DeferredMetaValid(),
           LightBindingFlags(
@@ -437,6 +485,7 @@ struct Sm3dlPicaVulkanDrawPlan {
         CommandListOffsetWords = other.CommandListOffsetWords;
         CompositionDomain = other.CompositionDomain;
         Composition = other.Composition;
+        HudViewportLinear = other.HudViewportLinear;
         if (other.Deferred != nullptr || !other.HasUninitializedLightBinding()) {
             State = other.State;
         }
@@ -488,6 +537,7 @@ struct Sm3dlPicaVulkanDrawPlan {
           CommandListOffsetWords(other.CommandListOffsetWords),
           CompositionDomain(other.CompositionDomain),
           Composition(std::move(other.Composition)),
+          HudViewportLinear(other.HudViewportLinear),
           Deferred(std::move(other.Deferred)),
           LightBindingFlags(kLightBindingUninitializedFlag),
           State(Sm3dlPicaUninitializedTag{}),
@@ -552,6 +602,7 @@ struct Sm3dlPicaVulkanDrawPlan {
         CommandListOffsetWords = other.CommandListOffsetWords;
         CompositionDomain = other.CompositionDomain;
         Composition = std::move(other.Composition);
+        HudViewportLinear = other.HudViewportLinear;
         if (other.Deferred != nullptr || !other.HasUninitializedLightBinding()) {
             State = other.State;
         }
@@ -667,6 +718,7 @@ struct Sm3dlPicaVulkanDrawPlan {
     Sm3dlPicaCompositionDomain CompositionDomain =
         Sm3dlPicaCompositionDomain::Unknown;
     Sm3dlPicaCompositionAttribution Composition;
+    Sm3dlPicaHudViewportLinear HudViewportLinear;
     // Set on a placeholder whose build is deferred: only SubmissionId, the
     // command-list fields, the composition fields and State are valid until
     // ResolveSm3dlPicaDeferredDrawPlan replaces it with the built plan.

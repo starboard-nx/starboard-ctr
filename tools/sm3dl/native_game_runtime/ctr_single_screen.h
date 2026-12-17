@@ -44,7 +44,9 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -84,6 +86,43 @@ struct CtrTitleParallaxConfig {
 //   "sway" / "gentle"  -> gentle centered sway (0.35x, latched once per frame)
 //   "<positive float>" -> custom sway amplitude clamped to [0, 1.5]
 [[nodiscard]] CtrTitleParallaxConfig ParseCtrTitleParallaxConfig(std::string_view text) noexcept;
+
+struct CtrHudViewportLinear {
+    bool Active = false;
+    bool Hideable = false;
+    float MaxScale = kCtrHudMaxScale;
+    float RefHalfWidth = 0.0F;
+    float RefHalfHeight = 0.0F;
+    float RefCornerX = 0.0F;
+    float RefCornerY = 0.0F;
+    float SlopeHalfWidth = 0.0F;
+    float SlopeHalfHeight = 0.0F;
+    float SlopeCornerX = 0.0F;
+    float SlopeCornerY = 0.0F;
+
+    [[nodiscard]] Sm3dlPicaViewportState Evaluate(
+        const Sm3dlPicaViewportState& base, float hudScale) const noexcept {
+        Sm3dlPicaViewportState out = base;
+        if (!Active) {
+            return out;
+        }
+        const float clamped = ClampCtrHudScale(hudScale);
+        const float eff = clamped < MaxScale ? clamped : MaxScale;
+        const float delta = eff - 1.0F;
+        out.HalfWidth = RefHalfWidth + SlopeHalfWidth * delta;
+        out.HalfHeight = RefHalfHeight + SlopeHalfHeight * delta;
+        out.CornerX = static_cast<int16_t>(std::lround(RefCornerX + SlopeCornerX * delta));
+        out.CornerY = static_cast<int16_t>(std::lround(RefCornerY + SlopeCornerY * delta));
+        return out;
+    }
+};
+
+struct CtrHudViewportTag {
+    uint64_t Epoch = 0;
+    uint64_t DrawOrdinal = 0;
+    Sm3dlPicaViewportState ExpectedViewport{};
+    CtrHudViewportLinear Linear{};
+};
 
 struct CtrSingleScreenStats {
     uint64_t Frames = 0;
@@ -223,6 +262,25 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool CutsceneBarsShown() const noexcept { return mLastCutsceneBars.load(std::memory_order_relaxed); }
     // The last frame had a fullscreen telescope or cannon scope overlay (Course HUD and hints are hidden).
     [[nodiscard]] bool ScopeOverlayShown() const noexcept { return mLastScopeOverlay.load(std::memory_order_relaxed); }
+    // Smooth binocular/scope HUD hide animation progress (0 = fully visible, 1 = tucked off-screen).
+    [[nodiscard]] static constexpr float ScopeHudSlideEaseFor(float progress) noexcept {
+        const float t = progress < 0.0F ? 0.0F : (progress > 1.0F ? 1.0F : progress);
+        return t * t * (3.0F - 2.0F * t);
+    }
+    [[nodiscard]] float ScopeHudHideProgress() const noexcept {
+        return mPublishedScopeHudProgress.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] float ScopeHudSlideEase() const noexcept {
+        return ScopeHudSlideEaseFor(ScopeHudHideProgress());
+    }
+    [[nodiscard]] float ScopeHudReserveSlideOffsetY() const noexcept {
+        return kScopeReserveSlideY * ScopeHudSlideEase();
+    }
+    // Live HUD-size preview tags for draws forwarded to mQueue (thread-safe).
+    [[nodiscard]] uint64_t HudTagEpoch() const noexcept {
+        return mHudTagEpoch.load(std::memory_order_acquire);
+    }
+    void TakeHudViewportTags(std::deque<CtrHudViewportTag>& out);
     // The lower screen's fade layer covered more than half of it in the last
     // frame (its pieces are faded out; the button hints wait too).
     [[nodiscard]] bool LowerScreenFadedOut() const noexcept { return mLastLowerFadedOut.load(std::memory_order_relaxed); }
@@ -244,7 +302,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] uint64_t FadeMemoMisses() const noexcept { return mFadeMemoMisses; }
     [[nodiscard]] std::vector<PlacedElement> LastPlacedElements() const;
     // The scene whose layout is in use. Safe to call from another thread.
-    [[nodiscard]] CtrSingleScreenScene Scene() const noexcept { return mPublishedScene.load(std::memory_order_relaxed); }
+    [[nodiscard]] CtrSingleScreenScene Scene() const noexcept { return mPublishedScene.load(std::memory_order_acquire); }
 
     bool SubmitHardwareRegisterWrite(const Sm3dlPicaHardwareRegisterWrite& write,
                                      std::string* error = nullptr) override;
@@ -302,10 +360,15 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         return mWideFactor > 1.0F || mMeasureEveryUpperLayoutDraw || FlatRowsActive() || TitleParallaxActive() ||
                mCourseCameraZoom.load(std::memory_order_relaxed) != 1.0F ||
                mCourseCameraPitch.load(std::memory_order_relaxed) != 0.0F ||
+               (!mPauseScrimSubmittedThisFrame && mLastPauseScrimAlpha > 0.01F) ||
                UpperRuleMayApply(registers);
     }
     // The scene has a rule that can apply to a draw with this first texture.
     [[nodiscard]] bool UpperRuleMayApply(const std::array<uint32_t, 0x300>& registers) const noexcept {
+        if (!mPauseScrimSubmittedThisFrame && mLastPauseScrimAlpha > 0.01F &&
+            (mScene == CtrSingleScreenScene::Window || mPauseScrimHoldFrames > 0U)) {
+            return true;
+        }
         if (mUpperScene == CtrSingleScreenScene::Course &&
             (mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed))) {
             return true;
@@ -325,6 +388,19 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mCutsceneBarsThisFrame = false;
     // This frame's upper pass drew a fullscreen telescope / cannon scope mask.
     bool mScopeOverlayThisFrame = false;
+    // Smooth binocular / cannon scope Course HUD tuck-away transition:
+    // enters over ~5 guest frames (+0.22/frame), holds tucked for 6 guest
+    // frames (~200 ms at 30 Hz) after the scope overlay disappears so native
+    // Timer & Coins start sliding in first, then slides back over ~8 frames.
+    static constexpr uint8_t kScopeExitHoldFrames = 3U;
+    static constexpr float kScopeHudEnterStep = 0.22F;
+    static constexpr float kScopeHudExitStep = 0.18F;
+    static constexpr float kScopeTopRow1SlideY = 38.0F;
+    static constexpr float kScopeTopRow2SlideY = 58.0F;
+    static constexpr float kScopeReserveSlideY = 56.0F;
+    float mScopeHudHideProgress = 0.0F;
+    uint8_t mScopeExitHoldFrames = 0U;
+    [[nodiscard]] float EffectiveScopeHudHideProgress() const noexcept;
     // Live left-edge anchor (lower pixels) for right-aligned Lives glyphs so
     // 1/2/3/4-digit lives stay flush-left in the top-left HUD stack.
     float mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
@@ -342,6 +418,26 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     float mMapMedalTotalMaxRightThisFrame = 0.0F;
     float mMapMedalTotalMinLeft = 179.8F;
     float mMapMedalTotalMaxRight = 222.2F;
+    float mMapMedalTotalMinTopThisFrame = kCtrUpperScreenHeight;
+    float mMapMedalTotalMaxBottomThisFrame = 0.0F;
+    float mMapMedalTotalMinTop = 220.6F;
+    float mMapMedalTotalMaxBottom = 240.2F;
+    // True when a MessageFont notice ("Saving..." / "Save complete") is drawn
+    // in the World Map bottom strip on this frame; suppresses map_tabs so they
+    // never collide with the notice text.
+    bool mMapBottomNoticeThisFrame = false;
+    // World Map HUD readiness gates: hold map_track / appear ramp until the
+    // world tabs (W1..W8) are visible on the lower screen and (once upper Map
+    // HUD has been seen) upper Map HUD has appeared on this frame too.
+    bool mMapTabsVisibleLastFrame = false;
+    bool mMapUpperHudSeenThisFrame = false;
+    bool mMapUpperHudEverSeen = false;
+    // Aggregate vertical centre of FileSelect / FileInfo COPY/DELETE header
+    // banner pieces so text, shadow, and plate stay pixel-locked above File A.
+    float mFileModeBannerMinTopThisFrame = kCtrUpperScreenHeight;
+    float mFileModeBannerMaxBottomThisFrame = 0.0F;
+    float mFileModeBannerCenterY = 36.0F;
+    bool mFileModeBannerCenterYValid = false;
     // Cached Pause / MapPause Layer-2 backdrop (PicBG) replayed in the upper
     // pass right before the first upper 2D layout draw so the dark scrim dims
     // only the frozen 3D world while keeping 2D HUD, PAUSE, and buttons bright.
@@ -349,8 +445,13 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     Sm3dlPicaDecodedDrawState mCachedPauseScrimState{};
     float mLastPauseScrimAlpha = 0.0F;
     float mPauseScrimAlphaThisFrame = 0.0F;
+    uint8_t mPauseScrimHoldFrames = 0U;
+    CtrSingleScreenScene mPauseScrimOrigin = CtrSingleScreenScene::Unknown;
     bool mPauseScrimSubmittedThisFrame = false;
     void EmitPauseScrimBeforeUpper2d(const Sm3dlPicaDecodedDrawState& upperState);
+    void RefineUpperPlacement(const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper,
+                              bool hideUpperHud, float hudScale, bool stretched,
+                              CtrUpperScreenPlacement& placement, bool recordStats = true) noexcept;
     // The upper screen's closing or opening circle (a death, a level's start,
     // the Mario/Luigi switch): one 2D draw of 24 vertices with square bounds
     // far larger than the screen, black with a round hole in its middle. The
@@ -496,7 +597,12 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::vector<std::array<std::array<float, 4>, 16>> mFlatGathered;
     uint64_t mFlatRowsMemoHits = 0;
     uint64_t mFlatRowsMemoMisses = 0;
-    void SetUpperViewport(const Sm3dlPicaViewportState& original, const CtrSingleScreenViewport& moved);
+    void SetUpperViewport(const Sm3dlPicaViewportState& original, const CtrSingleScreenViewport& moved,
+                          const CtrHudViewportLinear* hudLinear = nullptr);
+    void StageHudViewportTag(const Sm3dlPicaViewportState& expectedViewport,
+                             const CtrHudViewportLinear& linear) noexcept;
+    template <typename RawSubmitFn>
+    bool ForwardDrawToQueue(RawSubmitFn&& rawSubmit, std::string* error);
     bool MoveUpperLayoutDraw(const DrawView& draw, bool wide);
     void PlaceUpperDraw(const DrawView& draw);
     struct NdcBounds {
@@ -817,6 +923,12 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mCharacterButtonShown{false};
     std::atomic<bool> mLastCutsceneBars{false};
     std::atomic<bool> mLastScopeOverlay{false};
+    std::atomic<float> mPublishedScopeHudProgress{0.0F};
+    std::atomic<uint64_t> mHudTagEpoch{1U};
+    uint64_t mSubmittedDrawOrdinal = 0U;
+    std::optional<CtrHudViewportTag> mStagedHudViewportTag;
+    mutable std::mutex mHudTagMutex;
+    std::deque<CtrHudViewportTag> mPendingHudTags;
     std::atomic<bool> mLastLowerFadedOut{false};
     std::atomic<float> mHintStrength{1.0F};
     std::atomic<bool> mLastPiecesPlaced{false};

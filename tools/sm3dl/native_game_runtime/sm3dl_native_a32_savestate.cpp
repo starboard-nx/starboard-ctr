@@ -1,6 +1,7 @@
 #include "sm3dl_native_a32_savestate.h"
 
 #include "sm3dl_hang_watchdog.h"
+#include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_native_a32_ctr_host.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_a32_dsp_hle.h"
@@ -83,11 +84,21 @@ constexpr std::array<uint8_t, 8> kStateMagic{
 // last header word holds the document size. Version 3 stores a streaming
 // Zstandard frame of [u32 metaLen][metaMsgpack][region0Bytes]...[regionNBytes];
 // the checksum is FNV-1a-64 of the uncompressed stream and the last header word
-// holds the total uncompressed stream size.
+// holds the total uncompressed stream size. Version 4 stores a 64-byte header
+// followed by two independent Zstandard frames (level -4, XXH64 checksum):
+// Frame 1 is the msgpack metadata document (validated before touching live
+// memory) and Frame 2 is sparse 4 KiB-paged guest RAM (per-region page bitset
+// + non-zero pages only), enabling single-pass in-place restore.
 constexpr uint32_t kUncompressedStateContainerVersion = 1U;
 constexpr uint32_t kStateContainerVersion = 2U;
 constexpr uint32_t kStateVersionStreaming = 3U;
+constexpr uint32_t kStateVersionFastStreaming = 4U;
 constexpr uint32_t kStateHeaderSize = 40U;
+constexpr uint32_t kStateV4HeaderSize = 64U;
+constexpr uint32_t kStateV4FlagSparsePages = 1U;
+constexpr uint32_t kStateV4PageSize = 4096U;
+constexpr int kStateFastCompressionLevel = -4;
+constexpr size_t kSavestateIoBufferBytes = 2U << 20U;
 #if defined(__SWITCH__)
 constexpr int kStateCompressionLevel = 1;
 #else
@@ -254,9 +265,19 @@ using UniqueZstdDCtx = std::unique_ptr<ZSTD_DCtx, ZstdDCtxDeleter>;
 struct StateContainerHeader {
     uint32_t Version = 0;
     uint32_t HeaderSize = 0;
+    // v1/v2/v3 fields:
     uint64_t PayloadSize = 0;
     uint64_t Checksum = 0;
     uint64_t UncompressedSize = 0;
+    // v4 fast-streaming fields:
+    uint32_t Flags = 0;
+    uint32_t PageSize = 0;
+    uint32_t RamRegionCount = 0;
+    uint32_t Reserved = 0;
+    uint64_t MetaRawSize = 0;
+    uint64_t MetaCompSize = 0;
+    uint64_t RamCompSize = 0;
+    uint64_t TotalRawRamBytes = 0;
 };
 
 std::array<uint8_t, kStateHeaderSize> EncodeStateHeader(
@@ -272,6 +293,105 @@ std::array<uint8_t, kStateHeaderSize> EncodeStateHeader(
     std::array<uint8_t, kStateHeaderSize> result{};
     std::memcpy(result.data(), encoded.data(), result.size());
     return result;
+}
+
+std::array<uint8_t, kStateV4HeaderSize> EncodeStateHeaderV4(
+    const StateContainerHeader& header) {
+    std::vector<uint8_t> encoded;
+    encoded.reserve(kStateV4HeaderSize);
+    encoded.insert(encoded.end(), kStateMagic.begin(), kStateMagic.end());
+    AppendLittleEndian(encoded, header.Version);
+    AppendLittleEndian(encoded, header.HeaderSize);
+    AppendLittleEndian(encoded, header.Flags);
+    AppendLittleEndian(encoded, header.PageSize);
+    AppendLittleEndian(encoded, header.RamRegionCount);
+    AppendLittleEndian(encoded, header.Reserved);
+    AppendLittleEndian(encoded, header.MetaRawSize);
+    AppendLittleEndian(encoded, header.MetaCompSize);
+    AppendLittleEndian(encoded, header.RamCompSize);
+    AppendLittleEndian(encoded, header.TotalRawRamBytes);
+    std::array<uint8_t, kStateV4HeaderSize> result{};
+    std::memcpy(result.data(), encoded.data(), result.size());
+    return result;
+}
+
+bool ParseStateHeaderV4(std::span<const uint8_t> headerBytes,
+                        uint64_t fileBytes, StateContainerHeader& header,
+                        std::string* error) {
+    if (headerBytes.size() < kStateV4HeaderSize ||
+        fileBytes < kStateV4HeaderSize) {
+        SetError(error, "savestate file size is invalid");
+        return false;
+    }
+    if (!std::equal(kStateMagic.begin(), kStateMagic.end(),
+                    headerBytes.begin())) {
+        SetError(error, "savestate file magic is invalid");
+        return false;
+    }
+    header = {};
+    if (!ReadLittleEndian(headerBytes, 8U, header.Version) ||
+        !ReadLittleEndian(headerBytes, 12U, header.HeaderSize) ||
+        !ReadLittleEndian(headerBytes, 16U, header.Flags) ||
+        !ReadLittleEndian(headerBytes, 20U, header.PageSize) ||
+        !ReadLittleEndian(headerBytes, 24U, header.RamRegionCount) ||
+        !ReadLittleEndian(headerBytes, 28U, header.Reserved) ||
+        !ReadLittleEndian(headerBytes, 32U, header.MetaRawSize) ||
+        !ReadLittleEndian(headerBytes, 40U, header.MetaCompSize) ||
+        !ReadLittleEndian(headerBytes, 48U, header.RamCompSize) ||
+        !ReadLittleEndian(headerBytes, 56U, header.TotalRawRamBytes) ||
+        header.Version != kStateVersionFastStreaming ||
+        header.HeaderSize != kStateV4HeaderSize ||
+        header.Flags != kStateV4FlagSparsePages ||
+        header.PageSize != kStateV4PageSize || header.Reserved != 0U ||
+        header.MetaRawSize == 0U ||
+        header.MetaRawSize > kMaximumStreamingMetadataBytes ||
+        header.MetaCompSize == 0U ||
+        header.MetaCompSize > kMaximumStatePayloadBytes ||
+        header.RamCompSize == 0U ||
+        header.RamCompSize > kMaximumStatePayloadBytes ||
+        header.TotalRawRamBytes > kMaximumStatePayloadBytes ||
+        header.MetaCompSize > fileBytes - kStateV4HeaderSize ||
+        header.RamCompSize !=
+            fileBytes - kStateV4HeaderSize - header.MetaCompSize) {
+        SetError(error, "savestate container header is invalid");
+        return false;
+    }
+    return true;
+}
+
+bool IsAllZeroPage(std::span<const uint8_t> page) noexcept {
+    const uint8_t* ptr = page.data();
+    size_t remaining = page.size();
+    while (remaining >= 32U) {
+        uint64_t a = 0U;
+        uint64_t b = 0U;
+        uint64_t c = 0U;
+        uint64_t d = 0U;
+        std::memcpy(&a, ptr, 8U);
+        std::memcpy(&b, ptr + 8U, 8U);
+        std::memcpy(&c, ptr + 16U, 8U);
+        std::memcpy(&d, ptr + 24U, 8U);
+        if ((a | b | c | d) != 0U) {
+            return false;
+        }
+        ptr += 32U;
+        remaining -= 32U;
+    }
+    while (remaining >= 8U) {
+        uint64_t v = 0U;
+        std::memcpy(&v, ptr, 8U);
+        if (v != 0U) {
+            return false;
+        }
+        ptr += 8U;
+        remaining -= 8U;
+    }
+    for (size_t i = 0U; i < remaining; ++i) {
+        if (ptr[i] != 0U) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool ParseStateHeader(std::span<const uint8_t> headerBytes, uint64_t fileBytes,
@@ -321,19 +441,45 @@ bool OpenAndReadStateHeader(const std::filesystem::path& path,
     const std::streamsize fileSize = input.tellg();
     if (fileSize < static_cast<std::streamsize>(kStateHeaderSize) ||
         static_cast<uint64_t>(fileSize) >
-            kStateHeaderSize + kMaximumStatePayloadBytes) {
+            kStateV4HeaderSize + kMaximumStatePayloadBytes) {
         SetError(error, "savestate file size is invalid");
         return false;
     }
     fileBytes = static_cast<uint64_t>(fileSize);
-    std::array<uint8_t, kStateHeaderSize> headerBytes{};
+    std::array<uint8_t, kStateV4HeaderSize> headerBytes{};
     input.seekg(0, std::ios::beg);
     if (!input.read(reinterpret_cast<char*>(headerBytes.data()),
-                    static_cast<std::streamsize>(headerBytes.size()))) {
+                    static_cast<std::streamsize>(kStateHeaderSize))) {
         SetError(error, "could not read savestate file");
         return false;
     }
-    return ParseStateHeader(headerBytes, fileBytes, header, error);
+    uint32_t version = 0U;
+    if (std::equal(kStateMagic.begin(), kStateMagic.end(),
+                   headerBytes.begin()) &&
+        ReadLittleEndian(std::span<const uint8_t>(headerBytes.data(),
+                                                  kStateHeaderSize),
+                         8U, version) &&
+        version == kStateVersionFastStreaming) {
+        if (fileBytes < kStateV4HeaderSize) {
+            SetError(error, "savestate file size is invalid");
+            return false;
+        }
+        if (!input.read(reinterpret_cast<char*>(headerBytes.data() +
+                                                kStateHeaderSize),
+                        static_cast<std::streamsize>(kStateV4HeaderSize -
+                                                     kStateHeaderSize))) {
+            SetError(error, "could not read savestate file");
+            return false;
+        }
+        return ParseStateHeaderV4(headerBytes, fileBytes, header, error);
+    }
+    if (fileBytes > kStateHeaderSize + kMaximumStatePayloadBytes) {
+        SetError(error, "savestate file size is invalid");
+        return false;
+    }
+    return ParseStateHeader(
+        std::span<const uint8_t>(headerBytes.data(), kStateHeaderSize),
+        fileBytes, header, error);
 }
 
 bool StreamDecompressZstdFrame(
@@ -408,6 +554,171 @@ bool StreamDecompressZstdFrame(
 
     if (outTotalDecompressed != nullptr) {
         *outTotalDecompressed = totalDecompressed;
+    }
+    return true;
+}
+
+bool DecodeSparseRamStreamV4(
+    std::ifstream& input,
+    const StateContainerHeader& header,
+    const std::vector<NativeA32MemoryRegionMeta>& memoryRegions,
+    ZSTD_DCtx* dctx,
+    std::vector<uint8_t>& inStorage,
+    std::vector<uint8_t>& outStorage,
+    const std::function<bool(size_t, size_t, size_t, std::string*)>&
+        writeZeroSlice,
+    const std::function<bool(size_t, size_t, std::span<const uint8_t>,
+                             std::string*)>& writeDataSlice,
+    std::string* error) {
+    const size_t pageSize = static_cast<size_t>(header.PageSize);
+    uint64_t maxDecompressedBytes = 0U;
+    for (const auto& region : memoryRegions) {
+        const uint64_t pages =
+            region.Size == 0U ? 0U
+                              : ((region.Size - 1U) / pageSize) + 1U;
+        const uint64_t bitsetBytes = (pages + 7U) / 8U;
+        if (bitsetBytes >
+                std::numeric_limits<uint64_t>::max() - maxDecompressedBytes ||
+            region.Size > std::numeric_limits<uint64_t>::max() -
+                              (maxDecompressedBytes + bitsetBytes)) {
+            SetError(error, "savestate sparse RAM size overflows");
+            return false;
+        }
+        maxDecompressedBytes += bitsetBytes + region.Size;
+    }
+
+    size_t regionIndex = 0U;
+    bool readingBitset = true;
+    std::vector<uint8_t> regionBitset;
+    size_t bitsetFilled = 0U;
+    size_t pageCount = 0U;
+    size_t pageIndex = 0U;
+    size_t pageByteOffset = 0U;
+
+    const auto advanceState = [&]() -> bool {
+        while (regionIndex < memoryRegions.size()) {
+            const size_t rSize = memoryRegions[regionIndex].Size;
+            if (readingBitset) {
+                if (rSize == 0U) {
+                    ++regionIndex;
+                    continue;
+                }
+                pageCount = ((rSize - 1U) / pageSize) + 1U;
+                const size_t expectedBitsetBytes = (pageCount + 7U) / 8U;
+                if (bitsetFilled < expectedBitsetBytes) {
+                    return true;
+                }
+                const size_t remBits = pageCount & 7U;
+                if (remBits != 0U) {
+                    const uint8_t validMask =
+                        static_cast<uint8_t>((1U << remBits) - 1U);
+                    if ((regionBitset.back() &
+                         static_cast<uint8_t>(~validMask)) != 0U) {
+                        SetError(
+                            error,
+                            "savestate sparse page bitset padding is invalid");
+                        return false;
+                    }
+                }
+                readingBitset = false;
+                pageIndex = 0U;
+                pageByteOffset = 0U;
+            }
+            const size_t zeroStartPage = pageIndex;
+            while (pageIndex < pageCount &&
+                   ((regionBitset[pageIndex >> 3U] >> (pageIndex & 7U)) & 1U) ==
+                       0U) {
+                ++pageIndex;
+            }
+            if (pageIndex > zeroStartPage) {
+                const size_t zeroStartByte = zeroStartPage * pageSize;
+                const size_t zeroEndByte =
+                    std::min(pageIndex * pageSize, rSize);
+                if (!writeZeroSlice(regionIndex, zeroStartByte,
+                                    zeroEndByte - zeroStartByte, error)) {
+                    return false;
+                }
+            }
+            if (pageIndex < pageCount) {
+                return true;
+            }
+            ++regionIndex;
+            readingBitset = true;
+            bitsetFilled = 0U;
+            regionBitset.clear();
+        }
+        return true;
+    };
+
+    if (!advanceState()) {
+        return false;
+    }
+
+    uint64_t totalDecompressed = 0U;
+    const bool streamed = StreamDecompressZstdFrame(
+        input, header.RamCompSize, maxDecompressedBytes, dctx, inStorage,
+        outStorage, &totalDecompressed, /*runningChecksum=*/nullptr,
+        [&](std::span<const uint8_t> chunk) -> bool {
+            size_t pos = 0U;
+            while (pos < chunk.size()) {
+                if (regionIndex >= memoryRegions.size()) {
+                    SetError(
+                        error,
+                        "savestate sparse RAM stream has unexpected trailing "
+                        "bytes");
+                    return false;
+                }
+                const size_t rSize = memoryRegions[regionIndex].Size;
+                if (readingBitset) {
+                    pageCount = ((rSize - 1U) / pageSize) + 1U;
+                    const size_t expectedBitsetBytes = (pageCount + 7U) / 8U;
+                    if (regionBitset.size() != expectedBitsetBytes) {
+                        regionBitset.resize(expectedBitsetBytes);
+                    }
+                    const size_t take = std::min(
+                        expectedBitsetBytes - bitsetFilled, chunk.size() - pos);
+                    std::memcpy(regionBitset.data() + bitsetFilled,
+                                chunk.data() + pos, take);
+                    bitsetFilled += take;
+                    pos += take;
+                    if (bitsetFilled == expectedBitsetBytes) {
+                        if (!advanceState()) {
+                            return false;
+                        }
+                    }
+                } else {
+                    const size_t pageStart = pageIndex * pageSize;
+                    const size_t pageLen =
+                        std::min<size_t>(pageSize, rSize - pageStart);
+                    const size_t take = std::min(pageLen - pageByteOffset,
+                                                 chunk.size() - pos);
+                    if (!writeDataSlice(regionIndex, pageStart + pageByteOffset,
+                                        chunk.subspan(pos, take), error)) {
+                        return false;
+                    }
+                    pageByteOffset += take;
+                    pos += take;
+                    if (pageByteOffset == pageLen) {
+                        ++pageIndex;
+                        pageByteOffset = 0U;
+                        if (!advanceState()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        },
+        error);
+    if (!streamed) {
+        return false;
+    }
+    if (!advanceState()) {
+        return false;
+    }
+    if (regionIndex != memoryRegions.size()) {
+        SetError(error, "savestate sparse RAM stream is truncated");
+        return false;
     }
     return true;
 }
@@ -1269,6 +1580,7 @@ bool SaveNativeA32StateStreaming(
     const NativeA32DspHle& dspHle,
     NativeA32SavestateIoResult* result,
     std::string* error) {
+    const ScopedSwitchFastLoadBoost fastLoadBoost(true);
     std::filesystem::path temporary;
     bool temporaryCreated = false;
     const auto cleanupTemporary = [&]() {
@@ -1377,15 +1689,17 @@ bool SaveNativeA32StateStreaming(
         uint64_t bytesSinceHangTick = 0U;
         double ioSeconds = 0.0;
         {
-            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+            std::vector<char> fileIoBuffer(kSavestateIoBufferBytes);
+            std::ofstream output;
+            output.rdbuf()->pubsetbuf(
+                fileIoBuffer.data(),
+                static_cast<std::streamsize>(fileIoBuffer.size()));
+            output.open(temporary, std::ios::binary | std::ios::trunc);
             temporaryCreated = true;
-            const auto placeholderHeader = EncodeStateHeader({
-                kStateVersionStreaming,
-                kStateHeaderSize,
-                0U,
-                0U,
-                0U,
-            });
+            StateContainerHeader placeholder{};
+            placeholder.Version = kStateVersionStreaming;
+            placeholder.HeaderSize = kStateHeaderSize;
+            const auto placeholderHeader = EncodeStateHeader(placeholder);
             const auto headerWriteStart = std::chrono::steady_clock::now();
             if (!output ||
                 !output.write(
@@ -1596,13 +1910,13 @@ bool SaveNativeA32StateStreaming(
                 SetError(error, "savestate compressed stream is empty");
                 return false;
             }
-            const auto finalHeader = EncodeStateHeader({
-                kStateVersionStreaming,
-                kStateHeaderSize,
-                totalCompressedBytes,
-                runningChecksum,
-                totalUncompressedBytes,
-            });
+            StateContainerHeader finalHdr{};
+            finalHdr.Version = kStateVersionStreaming;
+            finalHdr.HeaderSize = kStateHeaderSize;
+            finalHdr.PayloadSize = totalCompressedBytes;
+            finalHdr.Checksum = runningChecksum;
+            finalHdr.UncompressedSize = totalUncompressedBytes;
+            const auto finalHeader = EncodeStateHeader(finalHdr);
             const auto finalizeIoStart = std::chrono::steady_clock::now();
             output.seekp(0, std::ios::beg);
             if (!output ||
@@ -1653,6 +1967,516 @@ bool SaveNativeA32StateStreaming(
     }
 }
 
+bool SaveNativeA32StateFastStreaming(
+    const std::filesystem::path& path,
+    const NativeA32SavestateCompatibility& compatibility,
+    const NativeA32SavestateRuntimeState& runtime,
+    const NativeA32Process& process,
+    const NativeA32CtrHostServices& host,
+    const Sm3dlNativePicaFrontend& picaFrontend,
+    const Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    const NativeA32DspHle& dspHle,
+    NativeA32SavestateIoResult* result,
+    std::string* error) {
+    const ScopedSwitchFastLoadBoost fastLoadBoost(true);
+    std::filesystem::path temporary;
+    bool temporaryCreated = false;
+    const auto cleanupTemporary = [&]() {
+        if (temporaryCreated && !temporary.empty()) {
+            std::error_code cleanupError;
+            std::filesystem::remove(temporary, cleanupError);
+            temporaryCreated = false;
+        }
+    };
+    try {
+        if (result != nullptr) {
+            *result = {};
+        }
+        if (path.empty()) {
+            SetError(error, "savestate output path is empty");
+            return false;
+        }
+        if (!submissionQueue.IsQuiescent()) {
+            SetError(error,
+                     "savestate requires a quiescent native PICA boundary");
+            return false;
+        }
+        const auto captureStarted = std::chrono::steady_clock::now();
+        nlohmann::json document;
+        if (!BuildSavestateDocument(compatibility, runtime, process, host,
+                                    picaFrontend, submissionQueue, dspHle,
+                                    /*includeMemoryBytes=*/false, document,
+                                    error)) {
+            return false;
+        }
+        const auto regionsInfo = process.Memory().Regions();
+        if (regionsInfo.size() > std::numeric_limits<uint32_t>::max()) {
+            SetError(error, "savestate has too many guest memory regions");
+            return false;
+        }
+        uint64_t totalRawRamBytes = 0U;
+        for (const auto& region : regionsInfo) {
+            if (region.Size > kMaximumStatePayloadBytes - totalRawRamBytes) {
+                SetError(error, "savestate RAM exceeds the supported size");
+                return false;
+            }
+            totalRawRamBytes += region.Size;
+        }
+        for (const auto& overlay : runtime.GuestMemoryOverlays) {
+            bool covered = false;
+            for (const auto& region : regionsInfo) {
+                const uint64_t base = region.BaseAddress;
+                if (overlay.VirtualAddress < base ||
+                    overlay.Bytes.size() > region.Size ||
+                    static_cast<uint64_t>(overlay.VirtualAddress) - base >
+                        region.Size - overlay.Bytes.size()) {
+                    continue;
+                }
+                covered = true;
+                break;
+            }
+            if (!covered) {
+                SetError(error,
+                         "savestate framebuffer lies outside emulated memory");
+                return false;
+            }
+        }
+        const double captureSeconds = SecondsSince(captureStarted);
+
+        const auto encodeStarted = std::chrono::steady_clock::now();
+        document.at("process").at("memory").at("write_generation") = 1U;
+        HangWatch::Advance();
+        std::vector<uint8_t> metaBytes = nlohmann::json::to_msgpack(document);
+        document = nlohmann::json();
+        if (metaBytes.empty() ||
+            metaBytes.size() > kMaximumStreamingMetadataBytes) {
+            SetError(error, "savestate metadata exceeds the supported size");
+            return false;
+        }
+        const uint64_t metaRawSize = metaBytes.size();
+        uint64_t semanticFingerprint = Fnv1a64(metaBytes);
+
+        UniqueZstdCCtx cctx(ZSTD_createCCtx());
+        if (!cctx) {
+            SetError(error, "could not allocate savestate compression context");
+            return false;
+        }
+        if (const size_t levelErr = ZSTD_CCtx_setParameter(
+                cctx.get(), ZSTD_c_compressionLevel,
+                kStateFastCompressionLevel);
+            ZSTD_isError(levelErr) != 0U) {
+            SetError(error, std::string("savestate compression setup failed: ") +
+                                ZSTD_getErrorName(levelErr));
+            return false;
+        }
+        if (const size_t checksumErr = ZSTD_CCtx_setParameter(
+                cctx.get(), ZSTD_c_checksumFlag, 1);
+            ZSTD_isError(checksumErr) != 0U) {
+            SetError(error, std::string("savestate compression setup failed: ") +
+                                ZSTD_getErrorName(checksumErr));
+            return false;
+        }
+
+        std::error_code directoryError;
+        if (!path.parent_path().empty()) {
+            std::filesystem::create_directories(path.parent_path(),
+                                                directoryError);
+        }
+        if (directoryError) {
+            SetError(error, "could not create savestate directory: " +
+                                directoryError.message());
+            return false;
+        }
+
+        temporary = path;
+        temporary += ".tmp";
+        std::vector<uint8_t> outStorage(
+            std::max<size_t>(kStreamingChunkBytes, ZSTD_CStreamOutSize()));
+        uint64_t metaCompSize = 0U;
+        uint64_t ramCompSize = 0U;
+        uint64_t bytesSinceHangTick = 0U;
+        std::array<uint8_t, 4> ramTrailer{};
+        double ioSeconds = 0.0;
+        {
+            std::vector<char> fileIoBuffer(kSavestateIoBufferBytes);
+            std::ofstream output;
+            output.rdbuf()->pubsetbuf(
+                fileIoBuffer.data(),
+                static_cast<std::streamsize>(fileIoBuffer.size()));
+            output.open(temporary, std::ios::binary | std::ios::trunc);
+            temporaryCreated = true;
+
+            StateContainerHeader placeholder{};
+            placeholder.Version = kStateVersionFastStreaming;
+            placeholder.HeaderSize = kStateV4HeaderSize;
+            placeholder.Flags = kStateV4FlagSparsePages;
+            placeholder.PageSize = kStateV4PageSize;
+            placeholder.RamRegionCount =
+                static_cast<uint32_t>(regionsInfo.size());
+            const auto placeholderBytes = EncodeStateHeaderV4(placeholder);
+            const auto headerWriteStart = std::chrono::steady_clock::now();
+            if (!output ||
+                !output.write(
+                    reinterpret_cast<const char*>(placeholderBytes.data()),
+                    static_cast<std::streamsize>(placeholderBytes.size()))) {
+                output.close();
+                cleanupTemporary();
+                SetError(error, "could not write savestate file");
+                return false;
+            }
+            ioSeconds += SecondsSince(headerWriteStart);
+
+            const auto streamToFrame = [&](std::span<const uint8_t> chunk,
+                                           ZSTD_EndDirective mode,
+                                           uint64_t& frameCompBytes,
+                                           bool trackTrailer) -> bool {
+                if (!chunk.empty()) {
+                    bytesSinceHangTick += chunk.size();
+                    if (bytesSinceHangTick >= kHangWatchTickIntervalBytes) {
+                        HangWatch::Advance();
+                        bytesSinceHangTick = 0U;
+                    }
+                }
+                ZSTD_inBuffer inBuf{
+                    chunk.empty() ? nullptr : chunk.data(),
+                    chunk.size(),
+                    0U,
+                };
+                bool finished = false;
+                do {
+                    ZSTD_outBuffer outBuf{
+                        outStorage.data(), outStorage.size(), 0U};
+                    const size_t remaining = ZSTD_compressStream2(
+                        cctx.get(), &outBuf, &inBuf, mode);
+                    if (ZSTD_isError(remaining) != 0U) {
+                        SetError(error,
+                                 std::string("savestate compression failed: ") +
+                                     ZSTD_getErrorName(remaining));
+                        return false;
+                    }
+                    if (outBuf.pos > 0U) {
+                        if (outBuf.pos >
+                            kMaximumStatePayloadBytes - frameCompBytes) {
+                            SetError(error,
+                                     "savestate compressed payload exceeds the "
+                                     "supported size");
+                            return false;
+                        }
+                        if (trackTrailer) {
+                            if (outBuf.pos >= 4U) {
+                                std::memcpy(ramTrailer.data(),
+                                            outStorage.data() + outBuf.pos - 4U,
+                                            4U);
+                            } else {
+                                const size_t keep = 4U - outBuf.pos;
+                                std::memmove(ramTrailer.data(),
+                                             ramTrailer.data() + outBuf.pos,
+                                             keep);
+                                std::memcpy(ramTrailer.data() + keep,
+                                            outStorage.data(), outBuf.pos);
+                            }
+                        }
+                        const auto writeStart =
+                            std::chrono::steady_clock::now();
+                        if (!output.write(
+                                reinterpret_cast<const char*>(outStorage.data()),
+                                static_cast<std::streamsize>(outBuf.pos))) {
+                            SetError(error, "could not write savestate file");
+                            return false;
+                        }
+                        ioSeconds += SecondsSince(writeStart);
+                        frameCompBytes += outBuf.pos;
+                    }
+                    finished = (mode == ZSTD_e_end) ? (remaining == 0U)
+                                                    : (inBuf.pos == inBuf.size);
+                } while (!finished);
+                return true;
+            };
+
+            // Frame 1: independent Zstd frame for metadata (with XXH64 checksum).
+            for (size_t offset = 0U; offset < metaBytes.size();
+                 offset += kStreamingChunkBytes) {
+                const size_t chunkLen =
+                    std::min(kStreamingChunkBytes, metaBytes.size() - offset);
+                if (!streamToFrame(
+                        std::span<const uint8_t>(metaBytes.data() + offset,
+                                                 chunkLen),
+                        ZSTD_e_continue, metaCompSize, false)) {
+                    output.close();
+                    cleanupTemporary();
+                    return false;
+                }
+            }
+            if (!streamToFrame({}, ZSTD_e_end, metaCompSize, false)) {
+                output.close();
+                cleanupTemporary();
+                return false;
+            }
+            std::vector<uint8_t>{}.swap(metaBytes);
+
+            // Reset session for Frame 2 (preserves compressionLevel=-4 & checksumFlag=1).
+            if (const size_t resetErr =
+                    ZSTD_CCtx_reset(cctx.get(), ZSTD_reset_session_only);
+                ZSTD_isError(resetErr) != 0U) {
+                output.close();
+                cleanupTemporary();
+                SetError(error,
+                         std::string("savestate compression reset failed: ") +
+                             ZSTD_getErrorName(resetErr));
+                return false;
+            }
+
+            // Frame 2: sparse 4 KiB-paged guest RAM (bitset + non-zero pages).
+            std::vector<uint8_t> regionBitset;
+            std::array<uint8_t, kStateV4PageSize> pageScratch{};
+            bool visitorFailed = false;
+            size_t streamedRegionCount = 0U;
+            const bool regionsOk = process.Memory().ForEachRegionBytes(
+                [&](size_t index, const NativeA32MemoryRegionInfo& info,
+                    std::span<const uint8_t> bytes) -> bool {
+                    if (index >= regionsInfo.size() ||
+                        regionsInfo[index].BaseAddress != info.BaseAddress ||
+                        regionsInfo[index].Size != bytes.size()) {
+                        SetError(error,
+                                 "guest memory layout changed during savestate "
+                                 "capture");
+                        visitorFailed = true;
+                        return false;
+                    }
+                    ++streamedRegionCount;
+                    if (bytes.empty()) {
+                        return true;
+                    }
+                    const uint64_t regionBase = info.BaseAddress;
+                    const uint64_t regionEnd = regionBase + bytes.size();
+                    bool regionHasOverlay = false;
+                    for (const auto& overlay : runtime.GuestMemoryOverlays) {
+                        if (overlay.Bytes.empty()) {
+                            continue;
+                        }
+                        const uint64_t ovBegin = overlay.VirtualAddress;
+                        const uint64_t ovEnd = ovBegin + overlay.Bytes.size();
+                        if (ovBegin < regionEnd && ovEnd > regionBase) {
+                            regionHasOverlay = true;
+                            break;
+                        }
+                    }
+
+                    const size_t pageSize = kStateV4PageSize;
+                    const size_t pageCount =
+                        ((bytes.size() - 1U) / pageSize) + 1U;
+                    const size_t bitsetBytes = (pageCount + 7U) / 8U;
+                    regionBitset.assign(bitsetBytes, 0U);
+
+                    const auto pageSpanWithOverlays =
+                        [&](size_t pageStart,
+                            size_t pageLen) -> std::span<const uint8_t> {
+                        std::span<const uint8_t> slice =
+                            bytes.subspan(pageStart, pageLen);
+                        if (!regionHasOverlay) {
+                            return slice;
+                        }
+                        const uint64_t pgBegin = regionBase + pageStart;
+                        const uint64_t pgEnd = pgBegin + pageLen;
+                        bool patched = false;
+                        for (const auto& overlay :
+                             runtime.GuestMemoryOverlays) {
+                            if (overlay.Bytes.empty()) {
+                                continue;
+                            }
+                            const uint64_t ovBegin = overlay.VirtualAddress;
+                            const uint64_t ovEnd =
+                                ovBegin + overlay.Bytes.size();
+                            if (ovBegin < pgEnd && ovEnd > pgBegin) {
+                                if (!patched) {
+                                    std::memcpy(pageScratch.data(),
+                                                slice.data(), pageLen);
+                                    patched = true;
+                                }
+                                const uint64_t clipBegin =
+                                    std::max(pgBegin, ovBegin);
+                                const uint64_t clipEnd =
+                                    std::min(pgEnd, ovEnd);
+                                std::memcpy(
+                                    pageScratch.data() +
+                                        static_cast<size_t>(clipBegin -
+                                                            pgBegin),
+                                    overlay.Bytes.data() +
+                                        static_cast<size_t>(clipBegin -
+                                                            ovBegin),
+                                    static_cast<size_t>(clipEnd - clipBegin));
+                            }
+                        }
+                        return patched
+                                   ? std::span<const uint8_t>(
+                                         pageScratch.data(), pageLen)
+                                   : slice;
+                    };
+
+                    // Pass A: classify non-zero 4 KiB pages into regionBitset.
+                    for (size_t p = 0U; p < pageCount; ++p) {
+                        const size_t pageStart = p * pageSize;
+                        const size_t pageLen =
+                            std::min(pageSize, bytes.size() - pageStart);
+                        if (!IsAllZeroPage(
+                                pageSpanWithOverlays(pageStart, pageLen))) {
+                            regionBitset[p >> 3U] |=
+                                static_cast<uint8_t>(1U << (p & 7U));
+                        }
+                    }
+
+                    // Stream the region's bitset first.
+                    if (!streamToFrame(regionBitset, ZSTD_e_continue,
+                                       ramCompSize, true)) {
+                        visitorFailed = true;
+                        return false;
+                    }
+
+                    // Pass B: stream non-zero pages (batched runs when overlay-free).
+                    if (!regionHasOverlay) {
+                        size_t p = 0U;
+                        while (p < pageCount) {
+                            if (((regionBitset[p >> 3U] >> (p & 7U)) & 1U) ==
+                                0U) {
+                                ++p;
+                                continue;
+                            }
+                            const size_t runStartPage = p;
+                            while (p < pageCount &&
+                                   ((regionBitset[p >> 3U] >> (p & 7U)) & 1U) !=
+                                       0U) {
+                                ++p;
+                            }
+                            const size_t runStartByte = runStartPage * pageSize;
+                            const size_t runEndByte =
+                                std::min(p * pageSize, bytes.size());
+                            for (size_t off = runStartByte; off < runEndByte;
+                                 off += kStreamingChunkBytes) {
+                                const size_t chunkLen = std::min(
+                                    kStreamingChunkBytes, runEndByte - off);
+                                if (!streamToFrame(bytes.subspan(off, chunkLen),
+                                                   ZSTD_e_continue, ramCompSize,
+                                                   true)) {
+                                    visitorFailed = true;
+                                    return false;
+                                }
+                            }
+                        }
+                    } else {
+                        for (size_t p = 0U; p < pageCount; ++p) {
+                            if (((regionBitset[p >> 3U] >> (p & 7U)) & 1U) ==
+                                0U) {
+                                continue;
+                            }
+                            const size_t pageStart = p * pageSize;
+                            const size_t pageLen =
+                                std::min(pageSize, bytes.size() - pageStart);
+                            if (!streamToFrame(
+                                    pageSpanWithOverlays(pageStart, pageLen),
+                                    ZSTD_e_continue, ramCompSize, true)) {
+                                visitorFailed = true;
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                });
+            if (!regionsOk) {
+                output.close();
+                cleanupTemporary();
+                if (!visitorFailed) {
+                    SetError(error,
+                             "could not materialize guest memory for savestate");
+                }
+                return false;
+            }
+            if (streamedRegionCount != regionsInfo.size()) {
+                output.close();
+                cleanupTemporary();
+                SetError(error,
+                         "guest memory region count changed during savestate "
+                         "capture");
+                return false;
+            }
+
+            if (!streamToFrame({}, ZSTD_e_end, ramCompSize, true)) {
+                output.close();
+                cleanupTemporary();
+                return false;
+            }
+            if (metaCompSize == 0U || ramCompSize == 0U) {
+                output.close();
+                cleanupTemporary();
+                SetError(error, "savestate compressed stream is empty");
+                return false;
+            }
+
+            StateContainerHeader finalHdr{};
+            finalHdr.Version = kStateVersionFastStreaming;
+            finalHdr.HeaderSize = kStateV4HeaderSize;
+            finalHdr.Flags = kStateV4FlagSparsePages;
+            finalHdr.PageSize = kStateV4PageSize;
+            finalHdr.RamRegionCount =
+                static_cast<uint32_t>(regionsInfo.size());
+            finalHdr.Reserved = 0U;
+            finalHdr.MetaRawSize = metaRawSize;
+            finalHdr.MetaCompSize = metaCompSize;
+            finalHdr.RamCompSize = ramCompSize;
+            finalHdr.TotalRawRamBytes = totalRawRamBytes;
+            const auto finalHeaderBytes = EncodeStateHeaderV4(finalHdr);
+            const auto finalizeIoStart = std::chrono::steady_clock::now();
+            output.seekp(0, std::ios::beg);
+            if (!output ||
+                !output.write(
+                    reinterpret_cast<const char*>(finalHeaderBytes.data()),
+                    static_cast<std::streamsize>(finalHeaderBytes.size()))) {
+                output.close();
+                cleanupTemporary();
+                SetError(error, "could not write final savestate header");
+                return false;
+            }
+            output.flush();
+            if (!output) {
+                output.close();
+                cleanupTemporary();
+                SetError(error, "could not flush savestate file");
+                return false;
+            }
+            output.close();
+            ioSeconds += SecondsSince(finalizeIoStart);
+        }
+
+        UpdateFnv1a64(semanticFingerprint, ramTrailer);
+        const double totalEncodeAndIoSeconds = SecondsSince(encodeStarted);
+        const double encodeSeconds =
+            std::max(0.0, totalEncodeAndIoSeconds - ioSeconds);
+        const auto replaceStart = std::chrono::steady_clock::now();
+        HangWatch::Advance();
+        if (!ReplaceStateFile(temporary, path, error)) {
+            cleanupTemporary();
+            return false;
+        }
+        temporaryCreated = false;
+        ioSeconds += SecondsSince(replaceStart);
+        HangWatch::Advance();
+        if (result != nullptr) {
+            result->PayloadBytes = metaRawSize + totalRawRamBytes;
+            result->FileBytes = kStateV4HeaderSize + metaCompSize + ramCompSize;
+            result->SemanticFingerprint = semanticFingerprint;
+            result->CaptureSeconds = captureSeconds;
+            result->EncodeSeconds = encodeSeconds;
+            result->IoSeconds = ioSeconds;
+        }
+        return true;
+    } catch (const std::exception& exception) {
+        cleanupTemporary();
+        SetError(error,
+                 std::string("savestate capture failed: ") +
+                     exception.what());
+        return false;
+    }
+}
+
 bool SaveNativeA32State(
     const std::filesystem::path& path,
     const NativeA32SavestateCompatibility& compatibility,
@@ -1665,7 +2489,7 @@ bool SaveNativeA32State(
     NativeA32SavestateIoResult* result,
     std::string* error) {
 #if defined(__SWITCH__)
-    return SaveNativeA32StateStreaming(
+    return SaveNativeA32StateFastStreaming(
         path, compatibility, runtime, process, host, picaFrontend,
         submissionQueue, dspHle, result, error);
 #else
@@ -1804,11 +2628,132 @@ bool ReadNativeA32StateDocument(const std::filesystem::path& path,
         }
         const auto ioStarted = std::chrono::steady_clock::now();
         HangWatch::Advance();
+        std::vector<char> fileIoBuffer(kSavestateIoBufferBytes);
         std::ifstream input;
+        input.rdbuf()->pubsetbuf(
+            fileIoBuffer.data(),
+            static_cast<std::streamsize>(fileIoBuffer.size()));
         StateContainerHeader header;
         uint64_t fileBytes = 0U;
         if (!OpenAndReadStateHeader(path, input, header, fileBytes, error)) {
             return false;
+        }
+        if (header.Version == kStateVersionFastStreaming) {
+            const double ioSeconds = SecondsSince(ioStarted);
+            const auto decodeStarted = std::chrono::steady_clock::now();
+            UniqueZstdDCtx dctx(ZSTD_createDCtx());
+            if (!dctx) {
+                SetError(error,
+                         "could not allocate savestate decompression context");
+                return false;
+            }
+            std::vector<uint8_t> inStorage(kStreamingChunkBytes);
+            std::vector<uint8_t> outStorage(kStreamingChunkBytes);
+            std::vector<uint8_t> metadataBytes;
+            metadataBytes.reserve(static_cast<size_t>(header.MetaRawSize));
+            uint64_t metaDecompressed = 0U;
+            const bool metaOk = StreamDecompressZstdFrame(
+                input, header.MetaCompSize, header.MetaRawSize, dctx.get(),
+                inStorage, outStorage, &metaDecompressed,
+                /*runningChecksum=*/nullptr,
+                [&](std::span<const uint8_t> chunk) -> bool {
+                    metadataBytes.insert(metadataBytes.end(), chunk.begin(),
+                                         chunk.end());
+                    return true;
+                },
+                error);
+            if (!metaOk || metaDecompressed != header.MetaRawSize) {
+                if (metaOk) {
+                    SetError(error,
+                             "savestate metadata decompressed size does not "
+                             "match");
+                }
+                return false;
+            }
+            document = nlohmann::json::from_msgpack(metadataBytes);
+            std::vector<uint8_t>{}.swap(metadataBytes);
+            if (!document.is_object() ||
+                document.value("format", std::string{}) !=
+                    "sm3dl_native_a32_savestate_v1") {
+                document = nlohmann::json();
+                SetError(error, "savestate document format is not supported");
+                return false;
+            }
+            if (!document.contains("process") ||
+                !document.at("process").is_object() ||
+                !document.at("process").contains("memory")) {
+                document = nlohmann::json();
+                SetError(error, "native A32 process state format is invalid");
+                return false;
+            }
+            std::vector<NativeA32MemoryRegionMeta> memoryRegions;
+            uint64_t writeGeneration = 0U;
+            if (!NativeA32Memory::ValidateMetadata(
+                    document.at("process").at("memory"), &memoryRegions,
+                    &writeGeneration, error)) {
+                document = nlohmann::json();
+                return false;
+            }
+            uint64_t expectedRamBytes = 0U;
+            for (const auto& region : memoryRegions) {
+                expectedRamBytes += region.Size;
+            }
+            if (memoryRegions.size() != header.RamRegionCount ||
+                expectedRamBytes != header.TotalRawRamBytes) {
+                document = nlohmann::json();
+                SetError(error,
+                         "savestate header does not match memory region "
+                         "metadata");
+                return false;
+            }
+            if (const size_t resetErr =
+                    ZSTD_DCtx_reset(dctx.get(), ZSTD_reset_session_only);
+                ZSTD_isError(resetErr) != 0U) {
+                document = nlohmann::json();
+                SetError(error,
+                         std::string("savestate decompression reset failed: ") +
+                             ZSTD_getErrorName(resetErr));
+                return false;
+            }
+            std::vector<std::vector<uint8_t>> regionBuffers(
+                memoryRegions.size());
+            for (size_t i = 0U; i < memoryRegions.size(); ++i) {
+                regionBuffers[i].assign(memoryRegions[i].Size, 0U);
+            }
+            const bool ramOk = DecodeSparseRamStreamV4(
+                input, header, memoryRegions, dctx.get(), inStorage, outStorage,
+                [&](size_t, size_t, size_t, std::string*) -> bool {
+                    return true;
+                },
+                [&](size_t regionIdx, size_t offset,
+                    std::span<const uint8_t> data, std::string*) -> bool {
+                    std::memcpy(regionBuffers[regionIdx].data() + offset,
+                                data.data(), data.size());
+                    return true;
+                },
+                error);
+            input.close();
+            if (!ramOk) {
+                document = nlohmann::json();
+                return false;
+            }
+            auto& memoryJson = document.at("process").at("memory");
+            memoryJson["format"] = "sm3dl_native_a32_memory_state_v1";
+            auto& regionsJson = memoryJson.at("regions");
+            for (size_t i = 0U; i < regionBuffers.size(); ++i) {
+                regionsJson[i].erase("size");
+                regionsJson[i]["bytes"] =
+                    nlohmann::json::binary(std::move(regionBuffers[i]));
+            }
+            HangWatch::Advance();
+            if (result != nullptr) {
+                result->FileBytes = fileBytes;
+                result->PayloadBytes =
+                    header.MetaRawSize + header.TotalRawRamBytes;
+                result->IoSeconds = ioSeconds;
+                result->DecodeSeconds = SecondsSince(decodeStarted);
+            }
+            return true;
         }
         if (header.Version == kStateVersionStreaming) {
             const double ioSeconds = SecondsSince(ioStarted);
@@ -3154,6 +4099,227 @@ bool LoadNativeA32StateStreaming(
     return true;
 }
 
+bool LoadNativeA32StateFastStreaming(
+    std::ifstream& input,
+    const StateContainerHeader& header,
+    uint64_t fileBytes,
+    std::chrono::steady_clock::time_point ioStarted,
+    const NativeA32SavestateCompatibility& compatibility,
+    NativeA32SavestateRuntimeState& runtime,
+    NativeA32Process& process,
+    NativeA32CtrHostServices& host,
+    Sm3dlNativePicaFrontend& picaFrontend,
+    Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    NativeA32DspHle& dspHle,
+    NativeA32SavestateIoResult* result,
+    std::string* error,
+    const NativeA32SavestateLoadHooks* hooks) {
+    // Pass 1: Read & decompress ONLY the tiny Frame 1 metadata (~2-5 ms) to
+    // validate compatibility, runtime state, savedata snapshot, subsystems, and
+    // memory layout BEFORE touching live guest memory or invoking BeforeRestore.
+    const double ioSeconds = SecondsSince(ioStarted);
+    const auto decodeStarted = std::chrono::steady_clock::now();
+    UniqueZstdDCtx dctx(ZSTD_createDCtx());
+    if (!dctx) {
+        SetError(error, "could not allocate savestate decompression context");
+        return false;
+    }
+    std::vector<uint8_t> inStorage(kStreamingChunkBytes);
+    std::vector<uint8_t> outStorage(kStreamingChunkBytes);
+    std::vector<uint8_t> metadataBytes;
+    metadataBytes.reserve(static_cast<size_t>(header.MetaRawSize));
+    uint64_t metaDecompressed = 0U;
+    const bool metaOk = StreamDecompressZstdFrame(
+        input, header.MetaCompSize, header.MetaRawSize, dctx.get(), inStorage,
+        outStorage, &metaDecompressed, /*runningChecksum=*/nullptr,
+        [&](std::span<const uint8_t> chunk) -> bool {
+            metadataBytes.insert(metadataBytes.end(), chunk.begin(),
+                                 chunk.end());
+            return true;
+        },
+        error);
+    if (!metaOk) {
+        return false;
+    }
+    if (metaDecompressed != header.MetaRawSize) {
+        SetError(error, "savestate metadata decompressed size does not match");
+        return false;
+    }
+
+    HangWatch::Advance();
+    nlohmann::json document = nlohmann::json::from_msgpack(metadataBytes);
+    std::vector<uint8_t>{}.swap(metadataBytes);
+    if (!document.is_object() ||
+        document.value("format", std::string{}) !=
+            "sm3dl_native_a32_savestate_v1") {
+        SetError(error, "savestate document format is not supported");
+        return false;
+    }
+    if (!CompatibilityMatches(document.at("compatibility"), compatibility,
+                              error)) {
+        return false;
+    }
+    NativeA32SavestateRuntimeState restoredRuntime;
+    if (!DecodeAndValidateSavestateRuntime(document, compatibility,
+                                           restoredRuntime, error)) {
+        return false;
+    }
+    if (!ValidateSavestateSubsystemSections(document, error)) {
+        return false;
+    }
+    if (!document.contains("process") || !document.at("process").is_object() ||
+        !document.at("process").contains("memory")) {
+        SetError(error, "native A32 process state format is invalid");
+        return false;
+    }
+    std::vector<NativeA32MemoryRegionMeta> memoryRegions;
+    uint64_t writeGeneration = 0U;
+    if (!NativeA32Memory::ValidateMetadata(
+            document.at("process").at("memory"), &memoryRegions,
+            &writeGeneration, error) ||
+        !NativeA32Process::ValidateMetadataWithoutMemory(
+            document.at("process"), memoryRegions, error)) {
+        return false;
+    }
+    uint64_t expectedRamBytes = 0U;
+    for (const auto& region : memoryRegions) {
+        if (region.Size > kMaximumStatePayloadBytes - expectedRamBytes) {
+            SetError(error, "savestate memory region sizes overflow stream");
+            return false;
+        }
+        expectedRamBytes += region.Size;
+    }
+    if (memoryRegions.size() != header.RamRegionCount ||
+        expectedRamBytes != header.TotalRawRamBytes) {
+        SetError(error,
+                 "savestate header does not match memory region metadata");
+        return false;
+    }
+    const double decodeSeconds = SecondsSince(decodeStarted);
+
+    // Pass 2: Single-pass direct sparse RAM restore into process.Memory().
+    if (hooks != nullptr && hooks->BeforeRestore) {
+        HangWatch::Advance();
+        if (!hooks->BeforeRestore(restoredRuntime, error)) {
+            return false;
+        }
+    }
+
+    const auto restoreStarted = std::chrono::steady_clock::now();
+    HangWatch::Advance();
+    const auto rollbackHost = host.CaptureState();
+    const auto rollbackFrontend = picaFrontend.CaptureState();
+    const auto rollbackSubmission = submissionQueue.CaptureState();
+    const auto rollbackDsp = dspHle.CaptureState();
+    if (!picaFrontend.RestoreState(document.at("pica_frontend"), error)) {
+        std::string ignored;
+        picaFrontend.RestoreState(rollbackFrontend, &ignored);
+        return false;
+    }
+    document.erase("pica_frontend");
+    if (!dspHle.RestoreState(document.at("dsp_hle"), error)) {
+        std::string ignored;
+        picaFrontend.RestoreState(rollbackFrontend, &ignored);
+        dspHle.RestoreState(rollbackDsp, &ignored);
+        return false;
+    }
+    document.erase("dsp_hle");
+    HangWatch::Advance();
+
+    const auto rollbackSubsystems = [&]() {
+        std::string ignored;
+        picaFrontend.RestoreState(rollbackFrontend, &ignored);
+        dspHle.RestoreState(rollbackDsp, &ignored);
+    };
+
+    if (!process.Memory().PrepareInPlaceRestore(memoryRegions, error)) {
+        rollbackSubsystems();
+        return false;
+    }
+    if (const size_t resetErr =
+            ZSTD_DCtx_reset(dctx.get(), ZSTD_reset_session_only);
+        ZSTD_isError(resetErr) != 0U) {
+        SetError(error, std::string("savestate decompression reset failed: ") +
+                            ZSTD_getErrorName(resetErr));
+        rollbackSubsystems();
+        return false;
+    }
+
+    alignas(64) static constexpr std::array<uint8_t, 64U * 1024U> kZeroSlice{};
+    const bool ramOk = DecodeSparseRamStreamV4(
+        input, header, memoryRegions, dctx.get(), inStorage, outStorage,
+        [&](size_t regionIdx, size_t offset, size_t byteCount,
+            std::string* err) -> bool {
+            size_t pos = 0U;
+            while (pos < byteCount) {
+                const size_t chunkLen =
+                    std::min(kZeroSlice.size(), byteCount - pos);
+                if (!process.Memory().WriteInPlaceRestoreSlice(
+                        regionIdx, offset + pos,
+                        std::span<const uint8_t>(kZeroSlice.data(), chunkLen),
+                        err)) {
+                    return false;
+                }
+                pos += chunkLen;
+            }
+            return true;
+        },
+        [&](size_t regionIdx, size_t offset, std::span<const uint8_t> data,
+            std::string* err) -> bool {
+            return process.Memory().WriteInPlaceRestoreSlice(regionIdx, offset,
+                                                             data, err);
+        },
+        error);
+    input.close();
+    std::vector<uint8_t>{}.swap(inStorage);
+    std::vector<uint8_t>{}.swap(outStorage);
+    dctx.reset();
+    if (!ramOk) {
+        rollbackSubsystems();
+        return false;
+    }
+
+    HangWatch::Advance();
+    if (!process.Memory().FinishInPlaceRestore(writeGeneration, error) ||
+        !process.RestoreStateWithoutMemory(document.at("process"), error)) {
+        rollbackSubsystems();
+        return false;
+    }
+    document.erase("process");
+    HangWatch::Advance();
+    if (!host.RestoreState(document.at("ctr_host"), process, error)) {
+        std::string ignored;
+        host.RestoreState(rollbackHost, process, &ignored);
+        rollbackSubsystems();
+        return false;
+    }
+    document.erase("ctr_host");
+    HangWatch::Advance();
+    if (!submissionQueue.RestoreState(document.at("pica_submission"), error)) {
+        std::string ignored;
+        host.RestoreState(rollbackHost, process, &ignored);
+        submissionQueue.RestoreState(rollbackSubmission, &ignored);
+        rollbackSubsystems();
+        return false;
+    }
+    document = nlohmann::json();
+    HangWatch::Advance();
+    if (hooks != nullptr && hooks->AfterRestore &&
+        !hooks->AfterRestore(restoredRuntime, error)) {
+        return false;
+    }
+    runtime = std::move(restoredRuntime);
+    HangWatch::Advance();
+    if (result != nullptr) {
+        result->PayloadBytes = header.MetaRawSize + header.TotalRawRamBytes;
+        result->FileBytes = fileBytes;
+        result->IoSeconds = ioSeconds;
+        result->DecodeSeconds = decodeSeconds;
+        result->RestoreSeconds = SecondsSince(restoreStarted);
+    }
+    return true;
+}
+
 } // namespace
 
 bool LoadNativeA32State(
@@ -3168,6 +4334,7 @@ bool LoadNativeA32State(
     NativeA32SavestateIoResult* result,
     std::string* error,
     const NativeA32SavestateLoadHooks* hooks) {
+    const ScopedSwitchFastLoadBoost fastLoadBoost(true);
     try {
         if (result != nullptr) {
             *result = {};
@@ -3179,12 +4346,22 @@ bool LoadNativeA32State(
         }
         const auto ioStarted = std::chrono::steady_clock::now();
         HangWatch::Advance();
+        std::vector<char> fileIoBuffer(kSavestateIoBufferBytes);
         std::ifstream headerInput;
+        headerInput.rdbuf()->pubsetbuf(
+            fileIoBuffer.data(),
+            static_cast<std::streamsize>(fileIoBuffer.size()));
         StateContainerHeader header;
         uint64_t fileBytes = 0U;
         if (!OpenAndReadStateHeader(path, headerInput, header, fileBytes,
                                     error)) {
             return false;
+        }
+        if (header.Version == kStateVersionFastStreaming) {
+            return LoadNativeA32StateFastStreaming(
+                headerInput, header, fileBytes, ioStarted, compatibility,
+                runtime, process, host, picaFrontend, submissionQueue, dspHle,
+                result, error, hooks);
         }
         if (header.Version == kStateVersionStreaming) {
             return LoadNativeA32StateStreaming(

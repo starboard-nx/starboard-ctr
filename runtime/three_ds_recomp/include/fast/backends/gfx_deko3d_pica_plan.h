@@ -44,7 +44,8 @@ enum class PicaWrap : uint8_t {
 [[nodiscard]] constexpr PicaWrap MapPicaWrap(uint8_t wrap) noexcept {
     switch (wrap) {
         case 0U: return PicaWrap::ClampToEdge;
-        case 1U: return PicaWrap::ClampToBorder;
+        case 1U:
+        case 5U: return PicaWrap::ClampToBorder;
         case 2U:
         case 6U:
         case 7U: return PicaWrap::Repeat;
@@ -236,7 +237,10 @@ struct PicaTextureKeyHash {
                                                           uint64_t contentHash,
                                                           bool upscaled = false) noexcept {
     const uint32_t borderColor =
-        (texture.NativeWrapS == 1U || texture.NativeWrapT == 1U) ? texture.BorderColor : 0U;
+        (MapPicaWrap(texture.NativeWrapS) == PicaWrap::ClampToBorder ||
+         MapPicaWrap(texture.NativeWrapT) == PicaWrap::ClampToBorder)
+            ? texture.BorderColor
+            : 0U;
     return {contentHash,         texture.PhysicalAddress, texture.Width,     texture.Height,
             texture.NativeFormat, texture.NativeType,     texture.NativeWrapS, texture.NativeWrapT,
             texture.MinLinear,   texture.MagLinear,       texture.MipLinear, upscaled,

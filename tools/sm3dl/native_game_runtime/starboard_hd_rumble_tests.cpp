@@ -130,13 +130,13 @@ void TestStereoGains() {
     Require(negL > negR * 2.0F && negR >= 0.30F,
             "asymmetric negative surround preserves left panning and cross-feed");
 
-    // Quadratic archive volume calibration: cutoff at 0.012, strong near-field
-    // punch around 0.09-0.26, and 0.38 floor for quiet audible cues.
-    Require(!ComputeStereoHapticGains(0.011F, 0.011F, 1.0F, &l, &r),
-            "below 0.012 cutoff suppressed");
-    Require(ComputeStereoHapticGains(0.015F, 0.015F, 1.0F, &l, &r),
-            "quiet 0.015 cue passes cutoff");
-    Require(l >= 0.37F && r >= 0.37F, "quiet audible cue respects 0.38 distance floor");
+    // Quadratic archive volume calibration: cutoff at 0.025, crisp near-field
+    // punch around 0.09-0.25, and 0.22 floor for quiet audible cues.
+    Require(!ComputeStereoHapticGains(0.020F, 0.020F, 1.0F, &l, &r),
+            "below 0.025 cutoff suppressed");
+    Require(ComputeStereoHapticGains(0.028F, 0.028F, 1.0F, &l, &r),
+            "quiet 0.028 cue passes cutoff");
+    Require(l >= 0.21F && r >= 0.21F, "quiet audible cue respects 0.22 distance floor");
 
     Require(ComputeStereoHapticGains(0.09F, 0.09F, 1.0F, &l, &r),
             "typical 0.09 quadratic volume audible");
@@ -217,8 +217,8 @@ void TestSlicePeakSamplingAndLowCadence() {
         const HdRumbleFrame f2 = mixer.Advance(0.0333F);
         CheckMotorBounds(f0.Left, "CoinSparkle 30Hz f0");
         CheckMotorBounds(f1.Left, "CoinSparkle 30Hz f1");
-        Require(f0.Left.AmpHigh >= 0.15F, "CoinSparkle 30 Hz frame 0 delivers first pip");
-        Require(f1.Left.AmpHigh >= 0.20F, "CoinSparkle 30 Hz frame 1 delivers second pip");
+        Require(f0.Left.AmpHigh >= 0.10F, "CoinSparkle 30 Hz frame 0 delivers first pip");
+        Require(f1.Left.AmpHigh >= 0.13F, "CoinSparkle 30 Hz frame 1 delivers second pip");
         Require(f1.Left.FreqHigh > f0.Left.FreqHigh,
                 "CoinSparkle 30 Hz second pip steps up to brighter frequency");
         Require(f2.IsSilent() && mixer.ActiveVoiceCount() == 0U,
@@ -240,7 +240,7 @@ void TestTactileFloorAndQuadraticPeakOutput() {
         CheckMotorBounds(f.Left, "low-peak MicroTick");
         CheckMotorBounds(f.Right, "low-peak MicroTick");
         const float peak = std::max(f.Left.AmpLow, f.Left.AmpHigh);
-        Require(peak >= 0.085F * RumbleStrengthGain(RumbleStrength::Normal) - 1e-4F,
+        Require(peak >= 0.050F * RumbleStrengthGain(RumbleStrength::Normal) - 1e-4F,
                 "0.09 quadratic peak produces felt tactile output");
     }
 
@@ -259,9 +259,9 @@ void TestTactileFloorAndQuadraticPeakOutput() {
     const float qLight = quietPeakFor(RumbleStrength::Light, 0.075F, nullptr);
     const float qNormal = quietPeakFor(RumbleStrength::Normal, 0.075F, &stereoFrame);
     const float qStrong = quietPeakFor(RumbleStrength::Strong, 0.075F, nullptr);
-    Require(qOff == 0.0F && qLight > 0.035F && qLight < qNormal && qNormal < qStrong,
+    Require(qOff == 0.0F && qLight > 0.014F && qLight < qNormal && qNormal < qStrong,
             "tactile-floored quiet cues stay strictly monotonic across strengths");
-    Require(qNormal >= 0.085F * RumbleStrengthGain(RumbleStrength::Normal) - 1e-4F,
+    Require(qNormal >= 0.050F * RumbleStrengthGain(RumbleStrength::Normal) - 1e-4F,
             "tactile floor lifts quiet active cue to felt minimum");
     Require(stereoFrame.Left.AmpHigh > stereoFrame.Right.AmpHigh * 1.8F,
             "tactile floor preserves stereo panning ratio");
@@ -270,7 +270,7 @@ void TestTactileFloorAndQuadraticPeakOutput() {
     (void)quietPeakFor(RumbleStrength::Normal, 0.0F, &oneSided);
     CheckMotorBounds(oneSided.Left, "one-sided tactile floor left");
     CheckMotorBounds(oneSided.Right, "one-sided tactile floor right");
-    Require(oneSided.Left.AmpHigh >= 0.085F * RumbleStrengthGain(RumbleStrength::Normal) - 1e-4F &&
+    Require(oneSided.Left.AmpHigh >= 0.050F * RumbleStrengthGain(RumbleStrength::Normal) - 1e-4F &&
                 oneSided.Right.IsSilent(),
             "tactile floor keeps silent motor strictly zero");
 }
@@ -410,7 +410,7 @@ void TestLandingLatchAndFootstepSuppression() {
     for (int i = 0; i < 15; ++i) (void)mixer.Advance(0.01667F);
     Require(mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "armed landing fires SoftLand");
     const HdRumbleFrame landFrame = mixer.Advance(0.01667F);
-    Require(landFrame.Left.AmpLow > 0.15F && landFrame.Right.AmpLow > 0.15F, "SoftLand emits grounded low-band pulse");
+    Require(landFrame.Left.AmpLow > 0.12F && landFrame.Right.AmpLow > 0.12F, "SoftLand emits grounded low-band pulse");
     for (int i = 0; i < 12; ++i) (void)mixer.Advance(0.01667F);
     Require(!mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "second left footstep after landing stays silent");
 
@@ -426,10 +426,144 @@ void TestLandingLatchAndFootstepSuppression() {
     Require(mixer.TriggerDspRule(heavyRule, 1.0F, 1.0F), "ground pound fires HeavyThud");
     Require(!mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "ground pound disarms soft-land follow-up");
 
-    // Expired jump (> 4.5s) does not fire stale landing.
+    // Long jump glide (5.4s < 8.0s max airtime) still fires SoftLand.
     Require(mixer.TriggerDspRule(jumpRule, 0.55F, 0.55F), "fourth jump arms landing");
     for (int i = 0; i < 60; ++i) (void)mixer.Advance(0.09F); // 5.4s
-    Require(!mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "expired jump latch does not trigger");
+    Require(mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "long glide within 8.0s window triggers landing");
+
+    // Expired jump (> 8.0s) does not fire stale landing.
+    Require(mixer.TriggerDspRule(jumpRule, 0.55F, 0.55F), "fifth jump arms landing");
+    for (int i = 0; i < 95; ++i) (void)mixer.Advance(0.09F); // 8.55s
+    Require(!mixer.TriggerDspRule(landRule, 0.85F, 0.85F), "expired jump latch (>8s) does not trigger");
+
+    // Takeoff grace window (0.14s): a right footstep fired shortly after jump takeoff
+    // must NOT disarm the freshly armed jump latch.
+    {
+        HdRumbleMixer m;
+        m.SetStrength(RumbleStrength::Normal);
+        const double tJump = 1.00;
+        Require(m.TriggerDspRule(jumpRule, 0.55F, 0.55F, tJump), "grace test jump arms");
+        Require(m.LandingArmed(), "landing armed immediately after jump");
+        Require(!m.TriggerDspRule(footRRule, 0.0F, 0.0F, tJump + 0.06), "footstep inside 0.14s grace silent");
+        Require(m.LandingArmed(), "footstep inside 0.14s takeoff grace preserves landing latch");
+        Require(m.TriggerDspRule(landRule, 0.85F, 0.85F, tJump + 0.28), "landing after grace-period footstep fires");
+
+        // Outside grace window (> 0.14s), footstep disarms normally.
+        Require(m.TriggerDspRule(jumpRule, 0.55F, 0.55F, 2.00), "post-grace jump arms");
+        Require(!m.TriggerDspRule(footRRule, 0.0F, 0.0F, 2.20), "post-grace footstep silent");
+        Require(!m.LandingArmed(), "footstep after 0.14s grace disarms landing latch");
+
+        // Minimum airtime 0.05s: 0.03s blocked, 0.06s allowed.
+        Require(m.TriggerDspRule(jumpRule, 0.55F, 0.55F, 3.00), "short hop jump arms");
+        Require(!m.TriggerDspRule(landRule, 0.85F, 0.85F, 3.03), "landing before 0.05s min airtime ignored");
+        Require(m.LandingArmed(), "too-early landing keeps latch armed");
+        Require(m.TriggerDspRule(landRule, 0.85F, 0.85F, 3.06), "landing at 0.06s (>= 0.05s) fires SoftLand");
+    }
+
+    // Same-tick batch ordering: ConsumeLanding runs BEFORE Preset::None disarms,
+    // while HeavyThud disarms run BEFORE ConsumeLanding.
+    {
+        HdRumbleMixer m;
+        m.SetStrength(RumbleStrength::Normal);
+        Require(m.TriggerDspRule(jumpRule, 0.55F, 0.55F, 1.00), "batch test jump 1");
+        const std::array<DspTickRuleEvent, 2> footAndLand{{
+            {footRRule, 0.0F, 0.0F},
+            {landRule, 0.85F, 0.85F},
+        }};
+        const size_t fired1 = m.ProcessDspTickBatch(footAndLand, 1.35);
+        Require(fired1 == 1U && !m.LandingArmed(),
+                "same-tick FootNoteR + LandS fires SoftLand instead of disarming it");
+
+        Require(m.TriggerDspRule(jumpRule, 0.55F, 0.55F, 2.00), "batch test jump 2");
+        const std::array<DspTickRuleEvent, 2> poundAndLand{{
+            {landRule, 0.85F, 0.85F},
+            {heavyRule, 1.0F, 1.0F},
+        }};
+        const size_t fired2 = m.ProcessDspTickBatch(poundAndLand, 2.35);
+        Require(fired2 == 1U && !m.LandingArmed(),
+                "same-tick HeavyThud + LandS fires HeavyThud and disarms SoftLand");
+
+        // Low-gain ArmLanding (below audible threshold) still arms landing without emitting takeoff rumble.
+        const std::array<DspTickRuleEvent, 1> quietJump{{
+            {jumpRule, 0.0F, 0.0F},
+        }};
+        Require(m.ProcessDspTickBatch(quietJump, 3.00) == 0U && m.LandingArmed(),
+                "inaudible jump still arms landing latch");
+        Require(m.TriggerDspRule(landRule, 0.85F, 0.85F, 3.30),
+                "landing fires after inaudible jump arm");
+    }
+}
+
+void TestMonotonicDspClockAndGameplaySuppression() {
+    // 1. Monotonic DSP timestamps eliminate host-thread cadence jitter on 65 ms cooldowns.
+    {
+        HdRumbleMixer m;
+        m.SetStrength(RumbleStrength::Normal);
+        constexpr uint64_t kHash = 0x55AA1122ULL;
+        constexpr uint32_t kCooldownMs = 65U;
+        double dspClock = 0.0;
+        int fired = 0;
+        for (int pulse = 0; pulse < 4; ++pulse) {
+            // Host thread does NOT advance uniformly between pulses (0 ms jitter),
+            // yet 14 DSP frames (~68.44 ms > 65 ms) must let all 4 pulses fire cleanly!
+            if (m.Trigger(HdRumblePreset::LightTap, 0.8F, 0.8F, kHash, kCooldownMs, false, dspClock)) {
+                ++fired;
+            }
+            dspClock += 14.0 * HdRumbleMixer::kDspFrameSeconds;
+        }
+        Require(fired == 4, "4 pulses spaced 14 DSP frames apart all fire past 65 ms cooldown");
+
+        // Inside 65 ms (12 DSP frames = ~58.7 ms) is cleanly deduplicated.
+        Require(!m.Trigger(HdRumblePreset::LightTap, 0.8F, 0.8F, kHash, kCooldownMs, false,
+                           dspClock - 2.0 * HdRumbleMixer::kDspFrameSeconds),
+                "pulse inside 65 ms DSP-clock cooldown is suppressed");
+    }
+
+    // 2. Gameplay suppression via SetGameplaySuppressed and TitleHooks::IsGameplayHapticsSuppressed.
+    {
+        static bool sTitleSuppressed = false;
+        static constexpr std::array<DspHapticRule, 1> kRule{{
+            {0x777788889999AAAAULL, HdRumblePreset::MediumImpact, 1.0F, 20U},
+        }};
+        const TitleHooks saved = GetTitleHooks();
+        TitleHooks hooks = saved;
+        hooks.DspHaptics = kRule;
+        hooks.IsGameplayHapticsSuppressed = []() noexcept -> bool { return sTitleSuppressed; };
+        SetTitleHooks(hooks);
+
+        HdRumble::SetStrength(RumbleStrength::Normal);
+        HdRumble::SetPaused(false);
+        HdRumble::SetGameplaySuppressed(false);
+        sTitleSuppressed = false;
+        Require(!HdRumble::GameplaySuppressed() && HdRumble::ShouldObserveDspVoices(),
+                "gameplay haptics active by default");
+
+        HdRumble::SetGameplaySuppressed(true);
+        Require(HdRumble::GameplaySuppressed() && !HdRumble::ShouldObserveDspVoices(),
+                "SetGameplaySuppressed(true) suppresses DSP voice observation");
+        // UI presets still work cleanly while gameplay haptics are suppressed.
+        HdRumble::TriggerPreset(HdRumblePreset::SettingsConfirm, 0.8F, 0.8F, true);
+        HdRumble::TickHostFrame(0.016F);
+
+        HdRumble::SetGameplaySuppressed(false);
+        sTitleSuppressed = true;
+        Require(HdRumble::GameplaySuppressed() && !HdRumble::ShouldObserveDspVoices(),
+                "TitleHooks::IsGameplayHapticsSuppressed suppresses DSP voice observation");
+
+        sTitleSuppressed = false;
+        Require(!HdRumble::GameplaySuppressed() && HdRumble::ShouldObserveDspVoices(),
+                "clearing title hook suppression restores DSP observation");
+
+        // Verify FlushDspTick advances the monotonic DSP clock.
+        const double beforeClock = HdRumble::CurrentDspTimestampSeconds();
+        HdRumble::FlushDspTick();
+        const double afterClock = HdRumble::CurrentDspTimestampSeconds();
+        Require(std::fabs((afterClock - beforeClock) - HdRumbleMixer::kDspFrameSeconds) < 1e-6,
+                "FlushDspTick advances monotonic DSP timestamp by one 160-sample frame");
+
+        HdRumble::Shutdown();
+        SetTitleHooks(saved);
+    }
 }
 
 int main() {
@@ -441,6 +575,7 @@ int main() {
     TestTactileFloorAndQuadraticPeakOutput();
     TestStrengthCooldownPauseAndPolyphony();
     TestLandingLatchAndFootstepSuppression();
+    TestMonotonicDspClockAndGameplaySuppression();
     TestRuntimeRoutingWithTitleHooks();
     if (gFailures != 0) {
         std::fprintf(stderr, "starboard_hd_rumble_tests: %d failure(s)\n", gFailures);

@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -4930,23 +4931,13 @@ void TestMapRevealWipeAndFileSelectFade() {
 }
 
 void TestCourseScopeOverlaySuppressesHud() {
-    gSection = "course scope overlay suppresses lower HUD and GuideGyro";
+    gSection = "course scope overlay smoothly hides, holds on exit, and restores lower HUD + 3D item";
     Fixture fixture;
     auto& composer = *fixture.Composer;
     Stream stream(composer);
 
-    FrameSpec course;
-    course.LowerSprites = kCourseSprites;
-    FeedFrame(stream, course, 0U);
-    (void)fixture.Queue->TakePendingBatch();
-    FeedFrame(stream, course, 1U);
-    Require(fixture.Queue->TakePendingBatch().Draws.size() == 5U && !composer.ScopeOverlayShown(),
-            "baseline course frame did not show three lower HUD pieces");
-
-    // Helper: an upper-screen 2D sprite draw with explicit pixel rectangle and texture size.
     auto makeUpperSprite = [](Rect rect, uint16_t texW, uint16_t texH) {
         Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
-        // MakeDraw maps pixel (x, y) in lower 320x240 space; convert upper 400x240 to that space.
         const float lx = rect.Left * (320.0F / 400.0F);
         const float rx = rect.Right * (320.0F / 400.0F);
         packet.VertexShader.FloatUniforms[kSpriteUniformBase + UpperQuad] = {
@@ -4954,40 +4945,143 @@ void TestCourseScopeOverlaySuppressesHud() {
         packet.Registers[0x082U] = (uint32_t{texW} << 16U) | uint32_t{texH};
         return packet;
     };
-
-    // Frame 2: Telescope fullscreen 64x64 mask + GuideGyro 64x64 icon & 8x16 arrow.
-    // All Course lower HUD pieces AND GuideGyro must be suppressed, while the mask itself stays.
-    {
+    auto feedCourseWith3dItem = [&](bool withScope, uint32_t frameIdx) {
         stream.Fill();
         stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
-        stream.Draw(makeUpperSprite({12.0F, 12.0F, 68.0F, 68.0F}, 64U, 64U));   // GuideGyro PicDS (hidden)
-        stream.Draw(makeUpperSprite({32.0F, 0.0F, 48.0F, 16.0F}, 8U, 16U));     // GuideGyro PicArrowT (hidden)
-        stream.Draw(makeUpperSprite({-6.0F, -33.0F, 306.0F, 274.0F}, 64U, 64U)); // PicFilterL (kept, sets scope)
+        if (withScope) {
+            stream.Draw(makeUpperSprite({12.0F, 12.0F, 68.0F, 68.0F}, 64U, 64U));   // GuideGyro PicDS (hidden)
+            stream.Draw(makeUpperSprite({32.0F, 0.0F, 48.0F, 16.0F}, 8U, 16U));     // GuideGyro PicArrowT (hidden)
+            stream.Draw(makeUpperSprite({-6.0F, -33.0F, 306.0F, 274.0F}, 64U, 64U)); // PicFilterL (kept, sets scope)
+        } else {
+            stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+        }
         stream.Interrupt();
-        stream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
+        stream.Transfer(kColorOffset, kLeftFramebufferOffsets[frameIdx & 1U], kUpperTransferSize);
         stream.Fill();
         stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
         stream.Interrupt();
-        stream.Transfer(kColorOffset, kRightFramebufferOffsets[0], kUpperTransferSize);
+        stream.Transfer(kColorOffset, kRightFramebufferOffsets[frameIdx & 1U], kUpperTransferSize);
         stream.Fill();
         for (const uint32_t sprite : kCourseSprites) stream.Draw(MakeDraw(sprite, Pass::Lower));
+        // Upper-sized lower draw representing the 3D stored reserve item model.
+        stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
         stream.Interrupt();
         stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+    };
+
+    // Frames 0..1: learn Course scene and capture resting HUD viewport corners.
+    feedCourseWith3dItem(false, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    feedCourseWith3dItem(false, 1U);
+    const auto baselineBatch = fixture.Queue->TakePendingBatch();
+    // 2 upper draws + 3 lower HUD draws (StarMedals, Lives, ReserveBox) + 1 3D stored item = 6 draws.
+    Require(baselineBatch.Draws.size() == 6U && !composer.ScopeOverlayShown() &&
+                Near(composer.ScopeHudHideProgress(), 0.0F, 1e-4F),
+            "baseline course frame did not show lower HUD + 3D reserve item");
+    const int16_t baseStarMedalsX = baselineBatch.Draws[2].State.Viewport.CornerX;
+    const int16_t baseLivesX = baselineBatch.Draws[3].State.Viewport.CornerX;
+    const int16_t baseReserveRingX = baselineBatch.Draws[4].State.Viewport.CornerX;
+    const int16_t baseReserveModelX = baselineBatch.Draws[5].State.Viewport.CornerX;
+
+    // Entry frames 2..6: GuideGyro is suppressed immediately on frame 2, while
+    // relocated Course HUD (Lives, Star Medals, Reserve Ring, 3D Item) slides
+    // smoothly off-edge over 5 guest frames before dropping at progress >= 0.99.
+    int16_t prevStarMedalsX = baseStarMedalsX;
+    int16_t prevLivesX = baseLivesX;
+    int16_t prevReserveRingX = baseReserveRingX;
+    int16_t prevReserveModelX = baseReserveModelX;
+    uint32_t frameIdx = 2U;
+    for (int step = 0; step < 4; ++step, ++frameIdx) {
+        feedCourseWith3dItem(true, frameIdx);
         const auto batch = fixture.Queue->TakePendingBatch();
-        Require(composer.ScopeOverlayShown(), "ScopeOverlayShown did not become true on telescope frame");
-        // Only UpperQuad + PicFilterL remain: GuideGyro (2 draws) and all 9 lower draws are hidden!
+        Require(composer.ScopeOverlayShown(), "ScopeOverlayShown did not stay true during telescope entry");
+        // UpperQuad + PicFilterL (GuideGyro hidden immediately) + 4 sliding lower HUD draws = 6 draws.
+        Require(batch.Draws.size() == 6U,
+                "unexpected draw count during telescope entry slide (" + std::to_string(batch.Draws.size()) + ")");
+        const int16_t starX = batch.Draws[2].State.Viewport.CornerX;
+        const int16_t livesX = batch.Draws[3].State.Viewport.CornerX;
+        const int16_t ringX = batch.Draws[4].State.Viewport.CornerX;
+        const int16_t modelX = batch.Draws[5].State.Viewport.CornerX;
+        // Smaller TargetY (sliding up) -> larger target CornerX; larger TargetY (sliding down) -> smaller CornerX.
+        Require(starX > prevStarMedalsX && livesX > prevLivesX,
+                "top Course HUD did not slide smoothly upward on telescope entry");
+        Require(ringX < prevReserveRingX && modelX < prevReserveModelX,
+                "Reserve Item (2D ring + 3D model) did not slide smoothly downward on telescope entry");
+        prevStarMedalsX = starX;
+        prevLivesX = livesX;
+        prevReserveRingX = ringX;
+        prevReserveModelX = modelX;
+    }
+
+    // 5th telescope frame: progress reaches 1.0 -> all Course lower HUD + 3D item draws drop cleanly.
+    feedCourseWith3dItem(true, frameIdx++);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(composer.ScopeOverlayShown() && composer.ScopeHudHideProgress() >= 0.99F,
+                "telescope HUD did not reach fully hidden progress on 5th entry frame");
         Require(batch.Draws.size() == 2U,
-                "telescope frame leaked GuideGyro or Course lower HUD pieces (" +
+                "tucked telescope frame leaked GuideGyro or Course lower HUD (" +
                     std::to_string(batch.Draws.size()) + " draws)");
     }
 
-    // Frame 3: exiting the telescope restores Course lower HUD cleanly.
-    FeedFrame(stream, course, 3U);
-    {
+    // Exit hold (3 guest frames): ScopeOverlayShown becomes false immediately,
+    // yet Star Medals / Lives / Reserve Item stay tucked while the binocular
+    // vignette finishes exiting so they never overlap the scope mask or pop in
+    // ahead of SM3DL's native Timer!
+    for (int hold = 0; hold < 3; ++hold, ++frameIdx) {
+        feedCourseWith3dItem(false, frameIdx);
         const auto batch = fixture.Queue->TakePendingBatch();
         Require(!composer.ScopeOverlayShown(), "ScopeOverlayShown stayed true after telescope closed");
-        Require(batch.Draws.size() == 5U, "Course lower HUD did not return after telescope closed");
+        Require(batch.Draws.size() == 2U,
+                "Course lower HUD popped in prematurely during telescope exit hold frame " +
+                    std::to_string(hold));
     }
+
+    // Exit slide (6 guest frames): relocated Course HUD reappears off-edge and
+    // glides monotonically back to exact resting positions.
+    prevStarMedalsX = 32767;
+    prevLivesX = 32767;
+    prevReserveRingX = -32768;
+    prevReserveModelX = -32768;
+    for (int exitStep = 0; exitStep < 6; ++exitStep, ++frameIdx) {
+        feedCourseWith3dItem(false, frameIdx);
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 6U,
+                "Course lower HUD + 3D item did not reappear on telescope exit slide step " +
+                    std::to_string(exitStep));
+        const int16_t starX = batch.Draws[2].State.Viewport.CornerX;
+        const int16_t livesX = batch.Draws[3].State.Viewport.CornerX;
+        const int16_t ringX = batch.Draws[4].State.Viewport.CornerX;
+        const int16_t modelX = batch.Draws[5].State.Viewport.CornerX;
+        Require(starX <= prevStarMedalsX && livesX <= prevLivesX &&
+                    starX >= baseStarMedalsX && livesX >= baseLivesX,
+                "top Course HUD did not slide monotonically back down on telescope exit");
+        Require(ringX >= prevReserveRingX && modelX >= prevReserveModelX &&
+                    ringX <= baseReserveRingX && modelX <= baseReserveModelX,
+                "Reserve Item (2D + 3D) did not slide monotonically back up on telescope exit");
+        prevStarMedalsX = starX;
+        prevLivesX = livesX;
+        prevReserveRingX = ringX;
+        prevReserveModelX = modelX;
+    }
+    Require(Near(composer.ScopeHudHideProgress(), 0.0F, 1e-4F) &&
+                prevStarMedalsX == baseStarMedalsX && prevLivesX == baseLivesX &&
+                prevReserveRingX == baseReserveRingX && prevReserveModelX == baseReserveModelX,
+            "Course HUD did not return to exact resting coordinates after telescope exit slide");
+
+    // Leaving Course (e.g. Pause) while tucked must immediately reset scope hide progress.
+    for (int i = 0; i < 5; ++i, ++frameIdx) {
+        feedCourseWith3dItem(true, frameIdx);
+        (void)fixture.Queue->TakePendingBatch();
+    }
+    Require(composer.ScopeHudHideProgress() >= 0.99F, "expected tucked scope state before Pause transition");
+    FrameSpec pause;
+    pause.LowerSprites = kPauseSprites;
+    FeedFrame(stream, pause, frameIdx++);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Pause &&
+                Near(composer.ScopeHudHideProgress(), 0.0F, 1e-4F),
+            "leaving Course to Pause did not reset binocular HUD hide progress");
 }
 
 void TestFrameCaptureNeverArmsDialogOrCoversUpperWipes() {
@@ -5259,6 +5353,180 @@ void TestHudScaleComposer() {
                 const auto tapAt255 = composer.MapTouch(255.0F, 230.0F);
                 Require(tapAt255.has_value() && tapAt255->first >= 280U && tapAt255->first <= 319U,
                         "MapTouch empty-space fallback missed shrunk Tab 7 at 0.85x");
+            }
+        }
+    }
+}
+
+void TestHudViewportLinearPreview() {
+    gSection = "live HUD size preview linear viewport tags match exact composer viewports across presets";
+    constexpr std::array<float, 4> kPresets{0.85F, 1.00F, 1.15F, 1.25F};
+
+    auto makeUpperHudSprite = [](Rect rect, uint16_t texW, uint16_t texH) {
+        Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+        const float lx = rect.Left * (320.0F / 400.0F);
+        const float rx = rect.Right * (320.0F / 400.0F);
+        packet.VertexShader.FloatUniforms[kSpriteUniformBase + UpperQuad] = {
+            lx, rect.Top, rx - lx, rect.Bottom - rect.Top};
+        packet.Registers[0x082U] = (uint32_t{texW} << 16U) | uint32_t{texH};
+        return packet;
+    };
+
+    // 1. Course scene: Coins + Timer (upper) and StarMedals + Lives + ReserveBox + 3D stored item (lower).
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        composer.SetWidescreenFactor(16.0F / 15.0F);
+        Stream stream(composer);
+
+        const auto coinsDraw = makeUpperHudSprite({6.0F, 4.0F, 64.0F, 30.0F}, 32U, 256U);
+        const auto timerDraw = makeUpperHudSprite({328.0F, 4.0F, 396.0F, 30.0F}, 32U, 256U);
+        auto feedCourse = [&](uint32_t frameIdx) {
+            stream.Fill();
+            stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+            stream.Draw(coinsDraw);
+            stream.Draw(timerDraw);
+            stream.Interrupt();
+            stream.Transfer(kColorOffset, kLeftFramebufferOffsets[frameIdx & 1U], kUpperTransferSize);
+            stream.Fill();
+            stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+            stream.Interrupt();
+            stream.Transfer(kColorOffset, kRightFramebufferOffsets[frameIdx & 1U], kUpperTransferSize);
+            stream.Fill();
+            for (const uint32_t sprite : kCourseSprites) stream.Draw(MakeDraw(sprite, Pass::Lower));
+            stream.Draw(MakeDraw(UpperQuad, Pass::Upper)); // 3D stored reserve item model
+            stream.Interrupt();
+            stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+        };
+
+        uint64_t consumedOrdinal = 0U;
+        std::deque<CtrHudViewportTag> tagQueue;
+        auto drainMatchedLinears = [&](const Sm3dlPicaSubmissionBatch& batch) {
+            composer.TakeHudViewportTags(tagQueue);
+            std::vector<CtrHudViewportLinear> out(batch.Draws.size());
+            const uint64_t epoch = composer.HudTagEpoch();
+            for (size_t i = 0U; i < batch.Draws.size(); ++i) {
+                const uint64_t ord = consumedOrdinal++;
+                while (!tagQueue.empty() &&
+                       (tagQueue.front().Epoch != epoch || tagQueue.front().DrawOrdinal < ord)) {
+                    tagQueue.pop_front();
+                }
+                if (!tagQueue.empty() && tagQueue.front().Epoch == epoch && tagQueue.front().DrawOrdinal == ord) {
+                    const auto& tag = tagQueue.front();
+                    Require(tag.ExpectedViewport.CornerX == batch.Draws[i].State.Viewport.CornerX &&
+                                tag.ExpectedViewport.CornerY == batch.Draws[i].State.Viewport.CornerY &&
+                                Near(tag.ExpectedViewport.HalfWidth, batch.Draws[i].State.Viewport.HalfWidth, 1e-4F) &&
+                                Near(tag.ExpectedViewport.HalfHeight, batch.Draws[i].State.Viewport.HalfHeight, 1e-4F),
+                            "HUD viewport linear tag did not match captured draw viewport");
+                    out[i] = tag.Linear;
+                    tagQueue.pop_front();
+                }
+            }
+            return out;
+        };
+
+        composer.SetHudScale(0.85F);
+        feedCourse(0U);
+        (void)drainMatchedLinears(fixture.Queue->TakePendingBatch());
+        feedCourse(1U);
+        const auto capturedBatch = fixture.Queue->TakePendingBatch();
+        const auto capturedLinears = drainMatchedLinears(capturedBatch);
+        // 0: base upper (untagged), 1: Coins, 2: Timer, 3: StarMedals, 4: Lives, 5: ReserveBox, 6: 3D item.
+        Require(capturedBatch.Draws.size() == 7U, "expected 7 draws in Course linear preview fixture");
+        Require(!capturedLinears[0].Active, "non-HUD base upper draw should not be tagged");
+        for (size_t i = 1U; i < 7U; ++i) {
+            Require(capturedLinears[i].Active && capturedLinears[i].Hideable,
+                    "Course HUD draw " + std::to_string(i) + " missing active/hideable linear tag");
+        }
+
+        uint32_t frameIdx = 2U;
+        for (const float targetScale : kPresets) {
+            composer.SetHudScale(targetScale);
+            feedCourse(frameIdx++);
+            const auto truthBatch = fixture.Queue->TakePendingBatch();
+            (void)drainMatchedLinears(truthBatch);
+            Require(truthBatch.Draws.size() == 7U, "unexpected Course truth batch size");
+            for (size_t i = 1U; i < 7U; ++i) {
+                const auto evaluated =
+                    capturedLinears[i].Evaluate(capturedBatch.Draws[i].State.Viewport, targetScale);
+                const auto& truth = truthBatch.Draws[i].State.Viewport;
+                Require(std::abs(static_cast<int>(evaluated.CornerX) - static_cast<int>(truth.CornerX)) <= 1 &&
+                            std::abs(static_cast<int>(evaluated.CornerY) - static_cast<int>(truth.CornerY)) <= 1 &&
+                            Near(evaluated.HalfWidth, truth.HalfWidth, 1e-3F) &&
+                            Near(evaluated.HalfHeight, truth.HalfHeight, 1e-3F),
+                        "live HUD linear preview drifted from exact Course composer viewport on draw " +
+                            std::to_string(i) + " at scale " + std::to_string(targetScale));
+            }
+        }
+
+        const uint64_t epochBeforeReset = composer.HudTagEpoch();
+        composer.Reset();
+        Require(composer.HudTagEpoch() == epochBeforeReset + 1U, "Reset() did not advance HudTagEpoch");
+    }
+
+    // 2. World Map scene: map_tabs (capped at 0.50F for Large / Extra large) + map_track + upper HUD.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+
+        const std::vector<Sm3dlPicaDrawPacket> mapLower{
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(MapPanel, Pass::Lower),
+            MakeColoredDraw(MapTab, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+            MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+        };
+        const auto mapLivesUpper = makeUpperHudSprite({340.0F, 7.1F, 394.6F, 32.3F}, 32U, 256U);
+        uint64_t consumedOrdinal = 0U;
+        std::deque<CtrHudViewportTag> tagQueue;
+        auto drainMatchedLinears = [&](const Sm3dlPicaSubmissionBatch& batch) {
+            composer.TakeHudViewportTags(tagQueue);
+            std::vector<CtrHudViewportLinear> out(batch.Draws.size());
+            const uint64_t epoch = composer.HudTagEpoch();
+            for (size_t i = 0U; i < batch.Draws.size(); ++i) {
+                const uint64_t ord = consumedOrdinal++;
+                while (!tagQueue.empty() &&
+                       (tagQueue.front().Epoch != epoch || tagQueue.front().DrawOrdinal < ord)) {
+                    tagQueue.pop_front();
+                }
+                if (!tagQueue.empty() && tagQueue.front().Epoch == epoch && tagQueue.front().DrawOrdinal == ord) {
+                    out[i] = tagQueue.front().Linear;
+                    tagQueue.pop_front();
+                }
+            }
+            return out;
+        };
+
+        composer.SetHudScale(0.85F);
+        FeedCustomLowerFrame(stream, mapLower, 0U, {mapLivesUpper});
+        (void)drainMatchedLinears(fixture.Queue->TakePendingBatch());
+        FeedCustomLowerFrame(stream, mapLower, 1U, {mapLivesUpper});
+        (void)drainMatchedLinears(fixture.Queue->TakePendingBatch());
+        FeedCustomLowerFrame(stream, mapLower, 2U, {mapLivesUpper});
+        const auto capturedBatch = fixture.Queue->TakePendingBatch();
+        const auto capturedLinears = drainMatchedLinears(capturedBatch);
+        // 0..1: base upper, 2: mapLivesUpper, 3: map_tabs, 4: map_track.
+        Require(capturedBatch.Draws.size() == 5U && capturedLinears[2].Active &&
+                    capturedLinears[3].Active && capturedLinears[4].Active,
+                "Map HUD draws missing active linear preview tags");
+
+        uint32_t frameIdx = 3U;
+        for (const float targetScale : kPresets) {
+            composer.SetHudScale(targetScale);
+            FeedCustomLowerFrame(stream, mapLower, frameIdx++, {mapLivesUpper});
+            const auto truthBatch = fixture.Queue->TakePendingBatch();
+            (void)drainMatchedLinears(truthBatch);
+            Require(truthBatch.Draws.size() == 5U, "unexpected Map truth batch size");
+            for (size_t i = 2U; i < 5U; ++i) {
+                const auto evaluated =
+                    capturedLinears[i].Evaluate(capturedBatch.Draws[i].State.Viewport, targetScale);
+                const auto& truth = truthBatch.Draws[i].State.Viewport;
+                Require(std::abs(static_cast<int>(evaluated.CornerX) - static_cast<int>(truth.CornerX)) <= 1 &&
+                            std::abs(static_cast<int>(evaluated.CornerY) - static_cast<int>(truth.CornerY)) <= 1 &&
+                            Near(evaluated.HalfWidth, truth.HalfWidth, 1e-3F) &&
+                            Near(evaluated.HalfHeight, truth.HalfHeight, 1e-3F),
+                        "live HUD linear preview drifted from exact Map composer viewport on draw " +
+                            std::to_string(i) + " at scale " + std::to_string(targetScale));
             }
         }
     }
@@ -5581,6 +5849,436 @@ void TestWorldMapBlueClearRemap() {
     }
 }
 
+void TestHardwarePolishComposer() {
+    gSection = "hardware polish composer (flagpole, scope, Saving..., locked medals, map gate, pause scrim, FileInfo sync)";
+
+    auto makeUpperOrthoTex = [](Rect rect, uint16_t texW, uint16_t texH, bool texEnabled = true) {
+        Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+        const float lx = rect.Left * (320.0F / 400.0F);
+        const float rx = rect.Right * (320.0F / 400.0F);
+        packet.VertexShader.FloatUniforms[kSpriteUniformBase + UpperQuad] = {
+            lx, rect.Top, rx - lx, rect.Bottom - rect.Top};
+        packet.Registers[0x080U] = texEnabled ? 1U : 0U;
+        packet.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | static_cast<uint32_t>(texH);
+        return packet;
+    };
+    auto makeLowerRect = [](Rect r, uint32_t sprite = MapStop, uint32_t tev0 = 0U, uint32_t tev1 = 0U) {
+        Sm3dlPicaDrawPacket p = MakeColoredDraw(sprite, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F});
+        p.VertexShader.FloatUniforms[kSpriteUniformBase + sprite] = {r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top};
+        p.Registers[0x0DBU] = tev0;
+        p.Registers[0x0F3U] = tev1;
+        return p;
+    };
+    auto movedUpperRectOf = [](const Sm3dlPicaViewportState& vpState, Rect rect) {
+        CtrSingleScreenViewport vp{
+            vpState.HalfWidth,
+            vpState.HalfHeight,
+            vpState.CornerX,
+            vpState.CornerY,
+            vpState.HalfHeight / kCtrUpperTargetHalfHeight,
+        };
+        const auto tl = CtrUpperToMovedUpper(vp, {rect.Left, rect.Top});
+        const auto br = CtrUpperToMovedUpper(vp, {rect.Right, rect.Bottom});
+        return Rect{tl.X, tl.Y, br.X, br.Y};
+    };
+
+    // 1. #16 Flagpole ringless Course continuation & Reserve Item 0.50F fade cutoff,
+    //    plus #19 untextured / exact-screen 64x64 draws never trip ScopeOverlay.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+
+        auto buildCourseLower = [&](bool includeRing, float fadeAlpha) {
+            std::vector<Sm3dlPicaDrawPacket> draws{
+                MakeDraw(Backdrop, Pass::Lower),
+                MakeDraw(StripBackground, Pass::Lower),
+                MakeColoredDraw(LevelLabel, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+                MakeColoredDraw(StarMedals, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+                MakeColoredDraw(Lives, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+            };
+            if (includeRing) {
+                // Non-alpha-scalable 2D ReserveBox ring + 3D ReserveBox model.
+                draws.push_back(MakeDraw(ReserveBox, Pass::Lower));
+                draws.push_back(MakeDraw(ReserveBox, Pass::Upper));
+            }
+            if (fadeAlpha > 0.0F) {
+                draws.push_back(MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, fadeAlpha}, 8U, 8U));
+            }
+            return draws;
+        };
+
+        FeedCustomLowerFrame(stream, buildCourseLower(true, 0.0F), 0U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Course, "Course not learned");
+
+        // At fade = 0.35 (between 0.15 and 0.50), both 2D ring and 3D reserve item stay visible.
+        FeedCustomLowerFrame(stream, buildCourseLower(true, 0.35F), 1U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, buildCourseLower(true, 0.35F), 2U);
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            // 2 upper + StarMedals + Lives + 2D ReserveBox + 3D ReserveBox = 6 draws.
+            Require(batch.Draws.size() == 6U,
+                    "Reserve Item 2D ring or 3D model popped out prematurely at fade=0.35");
+        }
+
+        // At fade = 0.60 (> 0.50), both 2D ring and 3D reserve item hide while alpha-scaled HUD fades.
+        FeedCustomLowerFrame(stream, buildCourseLower(true, 0.60F), 3U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, buildCourseLower(true, 0.60F), 4U);
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            // 2 upper + StarMedals + Lives = 4 draws (both ReserveBox draws hidden).
+            Require(batch.Draws.size() == 4U,
+                    "Reserve Item 2D ring or 3D model stayed visible above fade=0.50 cutoff");
+        }
+
+        // Clear fade, then drop the Reserve Item ring (flagpole grab): scene stays Course and HUD stays up.
+        FeedCustomLowerFrame(stream, buildCourseLower(true, 0.0F), 5U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, buildCourseLower(false, 0.0F), 6U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Course,
+                "Course dropped to Unknown when reserve ring hid on flagpole grab");
+        FeedCustomLowerFrame(stream, buildCourseLower(false, 0.0F), 7U);
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(composer.Scene() == CtrSingleScreenScene::Course && batch.Draws.size() == 4U,
+                    "Lives / Star Medals disappeared during ringless flagpole continuation");
+        }
+
+        // #19 Untextured 64x64 oversized draw AND exact 400x240 64x64 draw must NOT trip ScopeOverlayShown.
+        const auto untexturedScopeSized =
+            makeUpperOrthoTex({-6.0F, -33.0F, 306.0F, 274.0F}, 64U, 64U, /*texEnabled=*/false);
+        const auto exactScreen64 =
+            makeUpperOrthoTex({0.0F, 0.0F, 400.0F, 240.0F}, 64U, 64U, /*texEnabled=*/true);
+        FeedCustomLowerFrame(stream, buildCourseLower(true, 0.0F), 8U, {untexturedScopeSized, exactScreen64});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(!composer.ScopeOverlayShown() && batch.Draws.size() == 8U,
+                    "untextured or exact-400x240 64x64 draw falsely tripped ScopeOverlayShown");
+        }
+
+        // Empty wipe backdrop exits Course cleanly to Unknown.
+        FeedCustomLowerFrame(stream, {MakeDraw(Backdrop, Pass::Lower)}, 9U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Unknown,
+                "ringless Course continuation stayed stuck on empty wipe backdrop");
+    }
+
+    // 2. #10 Saving... notice, #21 locked-stage enlarged Medal Total, and #20 premature Map HUD gating.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+
+        std::vector<Sm3dlPicaDrawPacket> mapLowerFull{
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(MapPanel, Pass::Lower),
+            makeLowerRect({0.0F, 0.0F, 40.0F, 40.0F}), // selected W1 tab
+            MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+        };
+        for (int t = 0; t < 8; ++t) {
+            const float left = static_cast<float>(t) * 40.0F + 6.0F;
+            mapLowerFull.push_back(makeLowerRect({left, 16.0F, left + 26.0F, 36.0F}, MapStop,
+                                                 t <= 2 ? 0xFF140A00U : 0xFFC8C8C8U, 0x00FFFFFFU));
+        }
+        const auto upperWorld = makeUpperOrthoTex({9.3F, 4.8F, 87.3F, 33.1F}, 32U, 256U);
+        const auto upperLives = makeUpperOrthoTex({340.0F, 7.1F, 394.6F, 32.3F}, 32U, 256U);
+        const auto upperMedalsNormal = makeUpperOrthoTex({179.8F, 220.6F, 222.2F, 240.2F}, 32U, 256U);
+        const auto upperMedalsLocked = makeUpperOrthoTex({160.0F, 182.0F, 240.0F, 211.4F}, 32U, 256U);
+        const auto savingNotice = makeUpperOrthoTex({148.0F, 220.0F, 252.0F, 238.0F}, 256U, 256U);
+
+        // Learn Map and measure normal HUD bounds.
+        FeedCustomLowerFrame(stream, mapLowerFull, 0U, {upperWorld, upperLives, upperMedalsNormal});
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, mapLowerFull, 1U, {upperWorld, upperLives, upperMedalsNormal});
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, mapLowerFull, 2U, {upperWorld, upperLives, upperMedalsNormal});
+        Rect normalMedalsMoved{};
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(composer.Scene() == CtrSingleScreenScene::Map && composer.UnlockedWorldTabMask() == 0x07U,
+                    "baseline Map state did not establish unlocked world mask");
+            normalMedalsMoved = movedUpperRectOf(batch.Draws[4].State.Viewport, {179.8F, 220.6F, 222.2F, 240.2F});
+        }
+
+        // #10 Saving... notice (MessageFont 256x256): stays unmoved at bottom-centre, suppresses map_tabs & L/R mask.
+        FeedCustomLowerFrame(stream, mapLowerFull, 3U, {upperWorld, upperLives, savingNotice});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            // 2 base upper + upperWorld + upperLives + savingNotice + MapStop (all 9 map_tabs suppressed) = 6 draws.
+            Require(batch.Draws.size() == 6U,
+                    "Saving... notice failed to suppress map_tabs or dropped MapStop");
+            const auto& noticeVp = batch.Draws[4].State.Viewport;
+            Require(Near(noticeVp.HalfWidth, 120.0F) && Near(noticeVp.HalfHeight, 200.0F) &&
+                        noticeVp.CornerX == 0 && noticeVp.CornerY == 0,
+                    "MessageFont Saving... notice was wrongly relocated away from bottom-centre");
+            Require(composer.UnlockedWorldTabMask() == 0U,
+                    "UnlockedWorldTabMask must clear while Saving... notice occupies bottom strip");
+        }
+
+        // Next frame without Saving...: tabs and unlocked mask restore cleanly.
+        FeedCustomLowerFrame(stream, mapLowerFull, 4U, {upperWorld, upperLives, upperMedalsNormal});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws.size() > 6U && composer.UnlockedWorldTabMask() == 0x07U,
+                    "map_tabs or UnlockedWorldTabMask did not restore after Saving... cleared");
+        }
+
+        // #21 Enlarged & lifted Total Star Medals on locked stage stays normalized on top-right Row 2.
+        FeedCustomLowerFrame(stream, mapLowerFull, 5U, {upperWorld, upperLives, upperMedalsLocked});
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, mapLowerFull, 6U, {upperWorld, upperLives, upperMedalsLocked});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            const auto lockedMoved =
+                movedUpperRectOf(batch.Draws[4].State.Viewport, {160.0F, 182.0F, 240.0F, 211.4F});
+            Require(Near(lockedMoved.Top, normalMedalsMoved.Top, 1.5F) &&
+                        Near(lockedMoved.Bottom, normalMedalsMoved.Bottom, 1.5F) &&
+                        Near(lockedMoved.Right, 384.0F, 1.5F),
+                    "enlarged locked-stage Total Star Medals was not normalized into top-right Row 2");
+        }
+
+        // #20 Transition Window -> premature Map (no tabs, no upper Map HUD): map_track stays gated until ready.
+        const std::vector<Sm3dlPicaDrawPacket> mapWindow{
+            MakeDraw(Backdrop, Pass::Lower), MakeDraw(MapPanel, Pass::Lower),
+            MakeDraw(Backdrop, Pass::Lower), MakeDraw(WindowFrame, Pass::Lower),
+        };
+        FeedCustomLowerFrame(stream, mapWindow, 7U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Window, "Break modal Window not classified");
+
+        const std::vector<Sm3dlPicaDrawPacket> prematureNoTabs{
+            MakeDraw(Backdrop, Pass::Lower), MakeDraw(MapPanel, Pass::Lower),
+            MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+        };
+        const std::vector<Sm3dlPicaDrawPacket> tabsNoUpperHud{
+            MakeDraw(Backdrop, Pass::Lower), MakeDraw(MapPanel, Pass::Lower),
+            MakeColoredDraw(MapTab, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+            MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+        };
+        FeedCustomLowerFrame(stream, prematureNoTabs, 8U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Map, "expected Map after Window closed");
+
+        // Still no tabs and no upper Map HUD: map_track stays hidden and ramp stays at 0.
+        FeedCustomLowerFrame(stream, prematureNoTabs, 9U);
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws.size() == 2U && Near(composer.HintStrength(), 0.0F, 1e-4F) && !composer.MapSettled(),
+                    "map_track appeared prematurely before W1..W8 tabs were visible");
+        }
+
+        // Tabs appear on Frame 10, still NO upper Map HUD on Frame 11: still gated cleanly.
+        FeedCustomLowerFrame(stream, tabsNoUpperHud, 10U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, tabsNoUpperHud, 11U);
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws.size() == 2U && Near(composer.HintStrength(), 0.0F, 1e-4F),
+                    "map_track appeared prematurely before upper Map HUD faded in");
+        }
+
+        // Upper Map HUD appears on Frame 12: map_tabs and map_track now enter cleanly at ramp step 1/11.
+        FeedCustomLowerFrame(stream, tabsNoUpperHud, 12U, {upperWorld, upperLives});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws.size() == 6U && Near(composer.HintStrength(), 1.0F / 11.0F, 1e-4F),
+                    "Map lower HUD did not start its appear ramp once tabs and upper Map HUD arrived");
+        }
+    }
+
+    // 3. #14 2-button Pause keeps camera pitch locked; #27 Porter-Duff over scrim,
+    //    Window scrim emission, and 3-frame transition hold across Pause <-> Window gaps.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+        composer.SetCourseCameraZoom(0.90F);
+        composer.SetCourseCameraPitch(0.15F);
+
+        auto make3dPerspDraw = [] {
+            using namespace Asm;
+            Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+            auto& shader = packet.VertexShader;
+            const std::array<uint32_t, 4> descriptors{
+                Descriptor("x", "xyzw", "xyzw"),
+                Descriptor("y", "xyzw", "xyzw"),
+                Descriptor("z", "xyzw", "xyzw"),
+                Descriptor("w", "xyzw", "xyzw"),
+            };
+            const std::array<uint32_t, 5> program{
+                F1(DP4, O(0), C(86), V(0), 0),
+                F1(DP4, O(0), C(87), V(0), 1),
+                F1(DP4, O(0), C(88), V(0), 2),
+                F1(DP4, O(0), C(89), V(0), 3),
+                F2(END, 0, 0),
+            };
+            for (size_t i = 0U; i < program.size(); ++i) shader.Program[i] = program[i];
+            for (size_t i = 0U; i < descriptors.size(); ++i) shader.Swizzles[i] = descriptors[i];
+            shader.ProgramWordCount = program.size();
+            shader.SwizzleWordCount = descriptors.size();
+            shader.FloatUniforms[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+            shader.FloatUniforms[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+            shader.FloatUniforms[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+            shader.FloatUniforms[89] = {0.0F, 0.0F, -1.0F, 1.0F};
+            // Keep vertex count > 12 so fillsView shortcut is not taken.
+            packet.Registers[0x228U] = 18U;
+            return packet;
+        };
+        auto findHoistedScrim = [](const Sm3dlPicaSubmissionBatch& batch) -> const Sm3dlPicaDrawSubmission* {
+            for (const auto& draw : batch.Draws) {
+                if (SpriteOf(draw) == Backdrop && draw.State.OutputMerger.Blend.Enabled &&
+                    draw.State.OutputMerger.Blend.SourceColor == Sm3dlPicaBlendFactor::Zero &&
+                    draw.State.OutputMerger.Blend.DestinationColor == Sm3dlPicaBlendFactor::ConstantColor &&
+                    !draw.State.OutputMerger.Depth.TestEnabled) {
+                    return &draw;
+                }
+            }
+            return nullptr;
+        };
+
+        std::vector<Sm3dlPicaDrawPacket> courseLower;
+        for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+
+        // Frame 0: learn Course.
+        FeedCustomLowerFrame(stream, courseLower, 0U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Course, "Course not learned");
+
+        // Frame 1: 2-button in-level Pause (Layer 2 over Course) -> classifies as Pause, NOT TitleMenu.
+        std::vector<Sm3dlPicaDrawPacket> twoButtonPauseLower = courseLower;
+        twoButtonPauseLower.push_back(MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, 0.50F}));
+        twoButtonPauseLower.push_back(MakeDraw(TwoRowA, Pass::Lower));
+        twoButtonPauseLower.push_back(MakeDraw(TwoRowB, Pass::Lower));
+        FeedCustomLowerFrame(stream, twoButtonPauseLower, 1U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Pause,
+                "2-button in-level Pause was misclassified instead of Pause");
+
+        // Frame 2: on Pause, 3D perspective draw keeps BOTH camZoom (0.90) AND camPitch (0.15) locked!
+        const auto upperCoins = makeUpperOrthoTex({5.5F, 2.0F, 66.0F, 31.0F}, 32U, 256U);
+        FeedCustomLowerFrame(stream, twoButtonPauseLower, 2U, {make3dPerspDraw(), upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            const auto& draw3d = batch.Draws[2];
+            Require(Near(draw3d.Packet.VertexShader.FloatUniforms[86][0], 0.90F, 1e-4F) &&
+                        Near(draw3d.Packet.VertexShader.FloatUniforms[86][3], 0.15F, 1e-4F),
+                    "camera zoom or pitch snapped/zeroed while paused");
+        }
+
+        // Frame 3: two overlapping 0.50 scrim backdrops composite via Porter-Duff over -> alpha = 0.75.
+        std::vector<Sm3dlPicaDrawPacket> doubleScrimPause = courseLower;
+        doubleScrimPause.push_back(MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, 0.50F}));
+        doubleScrimPause.push_back(MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, 0.50F}));
+        doubleScrimPause.push_back(MakeDraw(PauseRow1, Pass::Lower));
+        doubleScrimPause.push_back(MakeDraw(PauseRow2, Pass::Lower));
+        doubleScrimPause.push_back(MakeDraw(PauseRow3, Pass::Lower));
+        FeedCustomLowerFrame(stream, doubleScrimPause, 3U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, doubleScrimPause, 4U, {upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            const auto* scrim = findHoistedScrim(batch);
+            Require(scrim != nullptr &&
+                        Near(scrim->State.OutputMerger.Blend.ConstantColor[1], 1.0F - 0.44F * 0.75F, 0.01F),
+                    "overlapping scrims did not composite via Porter-Duff over (0.50 over 0.50 = 0.75)");
+        }
+
+        // Frames 5 & 6: 2-frame transition gap (Course with no scrim backdrop) holds scrim without flashing!
+        for (unsigned f = 5U; f <= 6U; ++f) {
+            FeedCustomLowerFrame(stream, courseLower, f, {upperCoins});
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(findHoistedScrim(batch) != nullptr,
+                    "pause scrim dropped during 1-2 frame Pause/Window transition gap");
+        }
+
+        // Frame 7: Window opens over Course (mUpperScene is now Course, mScene becomes Window).
+        std::vector<Sm3dlPicaDrawPacket> windowLower = courseLower;
+        windowLower.push_back(MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, 0.80F}));
+        windowLower.push_back(MakeDraw(WindowFrame, Pass::Lower));
+        FeedCustomLowerFrame(stream, windowLower, 7U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Window, "Window scene not classified");
+
+        // Frame 8: Window with mUpperScene == Course STILL emits scrim!
+        FeedCustomLowerFrame(stream, windowLower, 8U, {upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            const auto* scrim = findHoistedScrim(batch);
+            Require(scrim != nullptr &&
+                        Near(scrim->State.OutputMerger.Blend.ConstantColor[1], 1.0F - 0.44F * 0.80F, 0.01F),
+                    "Window scene did not emit dim scrim when mUpperScene was not Pause");
+        }
+
+        // After 4 plain Course frames (exceeding the 3-frame hold), scrim clears completely.
+        for (unsigned f = 9U; f <= 12U; ++f) {
+            FeedCustomLowerFrame(stream, courseLower, f, {upperCoins});
+            (void)fixture.Queue->TakePendingBatch();
+        }
+        FeedCustomLowerFrame(stream, courseLower, 13U, {upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(findHoistedScrim(batch) == nullptr,
+                    "pause scrim failed to clear after the 3-frame transition hold expired");
+        }
+    }
+
+    // 4. #6 Atomic FileSelect -> FileInfo publication clears stale FileSelect mLastPlaced on scene flip.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+
+        const std::vector<Sm3dlPicaDrawPacket> fileSelectLower{
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(FileRowA, Pass::Lower),
+            MakeDraw(FileRowB, Pass::Lower),
+            MakeDraw(FileRowC, Pass::Lower),
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(FileBackButton, Pass::Lower),
+        };
+        const std::vector<Sm3dlPicaDrawPacket> fileInfoLower{
+            MakeDraw(Backdrop, Pass::Lower),
+            makeLowerRect({11.0F, 49.0F, 309.0F, 231.0F}),  // paper card
+            makeLowerRect({10.0F, 30.0F, 138.0F, 158.0F}),  // Mii portrait
+            makeLowerRect({-8.6F, 2.6F, 170.6F, 47.4F}),    // Copy button
+            makeLowerRect({149.4F, 2.6F, 328.6F, 47.4F}),   // Erase button
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(FileBackButton, Pass::Lower),
+        };
+
+        FeedCustomLowerFrame(stream, fileSelectLower, 0U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, fileSelectLower, 1U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::FileSelect && !composer.LastPlacedElements().empty(),
+                "FileSelect baseline did not populate LastPlacedElements");
+
+        // Transition frame (laid out as FileSelect, classified as FileInfo at FinishFrame):
+        // stale FileSelect elements (including file_back) MUST be cleared atomically!
+        FeedCustomLowerFrame(stream, fileInfoLower, 2U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::FileInfo && composer.LastPlacedElements().empty(),
+                "stale FileSelect LastPlacedElements leaked under newly published FileInfo scene");
+
+        // Next frame (composed as FileInfo): file_info_card and file_back are published together.
+        FeedCustomLowerFrame(stream, fileInfoLower, 3U);
+        (void)fixture.Queue->TakePendingBatch();
+        const auto placed = composer.LastPlacedElements();
+        bool hasCard = false;
+        bool hasBack = false;
+        for (const auto& elem : placed) {
+            if (elem.Rule == "file_info_card") hasCard = true;
+            if (elem.Rule == "file_back") hasBack = true;
+        }
+        Require(composer.Scene() == CtrSingleScreenScene::FileInfo && hasCard && hasBack,
+                "composed FileInfo frame did not publish file_info_card and file_back together");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5599,9 +6297,11 @@ int main() {
     TestCourseAndPauseScenes();
     TestCourseScopeOverlaySuppressesHud();
     TestHudScaleComposer();
+    TestHudViewportLinearPreview();
     TestComposerReset();
     TestHideHudComposer();
     TestWorldMapBlueClearRemap();
+    TestHardwarePolishComposer();
     TestPauseTitleMoves();
     TestUpperIrisHidesLowerPieces();
     TestFarOutsideUpperDraws();

@@ -285,8 +285,8 @@ int main() {
         StarboardCtr::SetTitleHooks(savedHooks);
     }
 
-    // Left/Right stepping on multi-value rows clamps at bounds, repeats when held,
-    // and ignores single-value action rows (such as Update game).
+    // Left/Right stepping on slider rows clamps at bounds, ignores A, repeats
+    // when held, and ignores single-value action rows (such as Update game).
     {
         std::vector<Row> rows;
         rows.push_back(Row{"audio_volume", "Volume", "audio_volume", Applies::Now,
@@ -294,6 +294,7 @@ int main() {
                             {"50%", std::string("50"), 0},
                             {"100%", std::nullopt, 0}},
                            2, 2});
+        rows.back().IsSlider = true;
         rows.push_back(Row{"check_updates", "Update game", "", Applies::Now,
                            {{"update", std::nullopt, 0}}, 0, 0});
         Menu lr(std::move(rows));
@@ -310,7 +311,12 @@ int main() {
 
         // Right at max bound is a no-op (clamps, does not wrap to off).
         Step(lr, right, &ch);
-        Require(!ch.has_value() && lr.Rows()[0].Current == 2, "Right clamps at max value");
+        Require(!ch.has_value() && lr.Rows()[0].Current == 2, "Right clamps slider at max value");
+        Step(lr, none);
+
+        // Pressing A on a slider row does not jump or wrap it.
+        Step(lr, a, &ch);
+        Require(!ch.has_value() && lr.Rows()[0].Current == 2, "A does not jump or wrap slider");
         Step(lr, none);
 
         // Left steps down one value at a time and clamps at 0.
@@ -321,7 +327,7 @@ int main() {
         Require(ch.has_value() && ch->Value == 0 && lr.Rows()[0].Current == 0, "Left steps down from 50% to off");
         Step(lr, none);
         Step(lr, left, &ch);
-        Require(!ch.has_value() && lr.Rows()[0].Current == 0, "Left clamps at min value");
+        Require(!ch.has_value() && lr.Rows()[0].Current == 0, "Left clamps slider at min value");
         Step(lr, none);
 
         // Holding Right auto-repeats back up to max.
@@ -430,15 +436,15 @@ int main() {
         Require(tabs.ActiveCategory() == 0U && !tabs.SidebarFocused(),
                 "L/R ignored while inside Settings pane");
 
-        // Left at min option clamps and never kicks focus back to sidebar.
+        // Left at min option on a discrete row wraps to last and never kicks focus back to sidebar.
         Step(tabs, left, &ch); Step(tabs, none);
-        Require(!tabs.SidebarFocused() && tabs.Rows()[0].Current == 0 && !ch.has_value(),
-                "Left at min clamps without leaving Settings pane");
+        Require(!tabs.SidebarFocused() && tabs.Rows()[0].Current == 1 && ch.has_value(),
+                "Left at min wraps discrete row without leaving Settings pane");
 
-        // Right adjusts row 0 inside Settings pane; Down wraps inside Display.
+        // Right wraps row 0 back to 0 inside Settings pane; Down wraps inside Display.
         Step(tabs, right, &ch); Step(tabs, none);
-        Require(ch.has_value() && ch->RowIndex == 0U && ch->Value == 1,
-                "Right adjusts setting value inside Settings pane");
+        Require(ch.has_value() && ch->RowIndex == 0U && ch->Value == 0,
+                "Right wraps discrete setting value inside Settings pane");
         Step(tabs, down); Step(tabs, none);
         Step(tabs, down); Step(tabs, none);
         Require(tabs.Selected() == 2U, "Display row 2");
@@ -618,13 +624,18 @@ int main() {
                     display.FileText(1U) == std::optional<std::string>("1"),
                 "distance_fog on writes 1");
 
-        // hd_texture_scale: Full (nullopt) -> Half ("half") -> Quarter ("quarter"), clamps on Left/Right.
+        // hd_texture_scale: Full (nullopt) -> Half ("half") -> Quarter ("quarter"), wraps on Left/Right.
         Step(display, down); Step(display, none);
         Require(display.Selected() == 2U && !display.FileText(2U).has_value(),
                 "hd_texture_scale Full deletes config file");
         Step(display, left, &ch); Step(display, none);
-        Require(!ch.has_value() && display.Find("hd_texture_scale")->Current == 0,
-                "hd_texture_scale clamps at Full");
+        Require(ch.has_value() && display.Find("hd_texture_scale")->Current == 2 &&
+                    display.FileText(2U) == std::optional<std::string>("quarter"),
+                "hd_texture_scale Left at Full wraps to Quarter");
+        Step(display, right, &ch); Step(display, none);
+        Require(ch.has_value() && display.Find("hd_texture_scale")->Current == 0 &&
+                    !display.FileText(2U).has_value(),
+                "hd_texture_scale Right at Quarter wraps back to Full");
         Step(display, right, &ch); Step(display, none);
         Require(ch.has_value() && display.Find("hd_texture_scale")->Current == 1 &&
                     display.FileText(2U) == std::optional<std::string>("half"),
@@ -633,9 +644,6 @@ int main() {
         Require(ch.has_value() && display.Find("hd_texture_scale")->Current == 2 &&
                     display.FileText(2U) == std::optional<std::string>("quarter"),
                 "hd_texture_scale steps to Quarter -> quarter");
-        Step(display, right, &ch); Step(display, none);
-        Require(!ch.has_value() && display.Find("hd_texture_scale")->Current == 2,
-                "hd_texture_scale clamps at Quarter");
         Step(display, a, &ch); Step(display, none);
         Require(ch.has_value() && display.Find("hd_texture_scale")->Current == 0 &&
                     !display.FileText(2U).has_value(),
@@ -654,23 +662,8 @@ int main() {
             r.Values = {{"Off", std::nullopt, 0U}, {"Bottom left", std::string("1"), 0U}};
             rows.push_back(std::move(r));
         }
-        const auto addDeadzone = [&](const char* key, const char* label, int initialIdx) {
-            Row r;
-            r.Key = key;
-            r.Label = label;
-            r.Category = "Controls";
-            r.When = Applies::Now;
-            r.Hidden = true; // Hidden until NativeControlConfigRuntime is injected.
-            constexpr std::array<const char*, 9> kPcts{
-                "5%", "10%", "15%", "18%", "20%", "25%", "30%", "35%", "40%"};
-            for (const char* pct : kPcts) {
-                r.Values.push_back({pct, std::nullopt, 0U});
-            }
-            r.Configured = r.Current = initialIdx;
-            rows.push_back(std::move(r));
-        };
-        addDeadzone("left_stick_deadzone", "Left stick deadzone", 1);
-        addDeadzone("right_stick_deadzone", "Right stick deadzone", 4);
+        rows.push_back(BuildDeadzoneSliderRow("left_stick_deadzone", "Left stick deadzone", 1, true));
+        rows.push_back(BuildDeadzoneSliderRow("right_stick_deadzone", "Right stick deadzone", 0, true));
         {
             Row r;
             r.Key = "button_mapping";
@@ -759,10 +752,10 @@ int main() {
                 "deadzone rows use empty File (persisted via control config JSON only)");
         Step(m, left, &ch); Step(m, none);
         Require(ch.has_value() && m.Find("left_stick_deadzone")->Current == 0,
-                "left_stick_deadzone steps down from 10% to 5%");
+                "left_stick_deadzone steps down from 1% to 0%");
         Step(m, left, &ch); Step(m, none);
         Require(!ch.has_value() && m.Find("left_stick_deadzone")->Current == 0,
-                "left_stick_deadzone clamps at 5%");
+                "left_stick_deadzone clamps at 0%");
 
         // Navigate to button_mapping action row.
         Step(m, down); Step(m, none); // right_stick_deadzone
@@ -1157,6 +1150,353 @@ int main() {
         Require(StarboardCtr::GetTitleHooks().Settings.Rows.empty() &&
                     StarboardCtr::GetTitleHooks().Cheats.Rows.empty(),
                 "original TitleHooks restored cleanly after test scope");
+    }
+
+    // Configurable Menu shortcut combos (L3+R3, L+R+Plus, L+R+Minus, ZL+ZR+Minus).
+    {
+        Require(ParseShortcutCombo("") == ShortcutCombo::L3R3, "empty menu_combo -> L3+R3");
+        Require(ParseShortcutCombo("l3_r3") == ShortcutCombo::L3R3, "parse l3_r3");
+        Require(ParseShortcutCombo("  L_R_PLUS \r\n") == ShortcutCombo::LRPlus, "parse l_r_plus");
+        Require(ParseShortcutCombo("l_r_minus") == ShortcutCombo::LRMinus, "parse l_r_minus");
+        Require(ParseShortcutCombo("ZL_ZR_MINUS") == ShortcutCombo::ZlZrMinus, "parse zl_zr_minus");
+        Require(ParseShortcutCombo("bogus") == ShortcutCombo::L3R3, "invalid menu_combo -> L3+R3");
+        Require(std::string(ShortcutComboLabel(ShortcutCombo::L3R3)) == "L3 + R3", "L3R3 label");
+        Require(std::string(ShortcutComboLabel(ShortcutCombo::LRPlus)) == "L + R + Plus", "LRPlus label");
+        Require(std::string(ShortcutComboLabel(ShortcutCombo::LRMinus)) == "L + R + Minus", "LRMinus label");
+        Require(std::string(ShortcutComboLabel(ShortcutCombo::ZlZrMinus)) == "ZL + ZR + Minus", "ZlZrMinus label");
+        Require(!ShortcutComboFileText(ShortcutCombo::L3R3).has_value(), "default L3R3 deletes config file");
+        Require(ShortcutComboFileText(ShortcutCombo::LRPlus) == std::optional<std::string>("l_r_plus"), "LRPlus file text");
+        Require(ShortcutComboFileText(ShortcutCombo::LRMinus) == std::optional<std::string>("l_r_minus"), "LRMinus file text");
+        Require(ShortcutComboFileText(ShortcutCombo::ZlZrMinus) == std::optional<std::string>("zl_zr_minus"), "ZlZrMinus file text");
+
+        auto testCombo = [&](ShortcutCombo combo, Buttons triggerButtons) {
+            Menu m = MakeMenu();
+            m.SetShortcutCombo(combo);
+            Require(m.ActiveShortcutCombo() == combo, "SetShortcutCombo stores combo");
+            // Default L3+R3 must not open when a different combo is selected.
+            if (combo != ShortcutCombo::L3R3) {
+                for (int i = 0; i < 20; ++i) Step(m, both);
+                Require(!m.Open(), "old L3+R3 ignored when custom menu combo active");
+                Step(m, none);
+            }
+            for (int i = 0; i < 14; ++i) Step(m, triggerButtons);
+            Require(!m.Open(), "custom combo < 0.5s does not open");
+            Step(m, triggerButtons);
+            Require(m.Open(), "custom combo at 0.5s opens menu");
+            Step(m, none);
+            for (int i = 0; i < 15; ++i) Step(m, triggerButtons);
+            Require(!m.Open() && m.HoldsInput(), "custom combo closes menu and holds pad until release");
+            Step(m, none);
+            Require(!m.HoldsInput(), "releasing custom combo releases pad");
+        };
+        Buttons lrPlus; lrPlus.L = lrPlus.R = lrPlus.Plus = true;
+        Buttons lrMinus; lrMinus.L = lrMinus.R = lrMinus.Minus = true;
+        Buttons zlZrMinus; zlZrMinus.ZL = zlZrMinus.ZR = zlZrMinus.Minus = true;
+        testCombo(ShortcutCombo::L3R3, both);
+        testCombo(ShortcutCombo::LRPlus, lrPlus);
+        testCombo(ShortcutCombo::LRMinus, lrMinus);
+        testCombo(ShortcutCombo::ZlZrMinus, zlZrMinus);
+    }
+
+    // Unified HD texture packs (Off / Half / Full) legacy persistence compatibility.
+    {
+        Require(ParseHdTexturePackMode(std::nullopt, std::nullopt) == 2, "absent hd files -> Full (2)");
+        Require(ParseHdTexturePackMode("1", std::nullopt) == 2, "hd_textures=1 -> Full (2)");
+        Require(ParseHdTexturePackMode("0", std::nullopt) == 0, "hd_textures=0 -> Off (0)");
+        Require(ParseHdTexturePackMode("0", "half") == 0, "hd_textures=0 overrides hd_texture_scale=half -> Off (0)");
+        Require(ParseHdTexturePackMode("off", std::nullopt) == 0, "hd_textures=off -> Off (0)");
+        Require(ParseHdTexturePackMode(std::nullopt, "half") == 1, "legacy hd_texture_scale=half -> Half (1)");
+        Require(ParseHdTexturePackMode("1", "  HALF \n") == 1, "hd_textures=1 + scale=HALF -> Half (1)");
+        Require(ParseHdTexturePackMode(std::nullopt, "1") == 1, "legacy hd_texture_scale=1 -> Half (1)");
+        Require(ParseHdTexturePackMode(std::nullopt, "full") == 2, "legacy hd_texture_scale=full -> Full (2)");
+        Require(ParseHdTexturePackMode("half", std::nullopt) == 1, "hd_textures=half -> Half (1)");
+    }
+
+    // Dedicated Save states tab (5 direct slots + default-off Quick shortcuts)
+    // and ResetRow / ResetAllVisible / ConfirmModalState confirmation dialog.
+    {
+        std::vector<Row> rows;
+        {
+            Row r;
+            r.Key = r.File = "hd_textures";
+            r.Label = "HD texture packs";
+            r.Category = "Display";
+            r.Values = {{"Off", std::string("0"), 0U}, {"Half", std::string("half"), kShaderBit}, {"Full", std::nullopt, kShaderBit}};
+            r.Configured = r.Current = 0; // non-default Off
+            r.DefaultValue = 2;           // default Full
+            rows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = r.File = "rumble";
+            r.Label = "HD Rumble";
+            r.Category = "Controls";
+            r.Values = {{"Off", std::string("0"), 0U}, {"Light", std::string("light"), 0U},
+                        {"Normal", std::nullopt, 0U}, {"Strong", std::string("strong"), 0U}};
+            r.Configured = r.Current = 3; // Strong
+            r.DefaultValue = 2;           // default Normal
+            rows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = "button_mapping";
+            r.Label = "Button mapping";
+            r.Category = "Controls";
+            r.Values = {{"Open", std::nullopt, 0U}};
+            r.Resettable = false;
+            rows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = r.File = "hidden_dev";
+            r.Label = "Hidden dev";
+            r.Category = "Advanced";
+            r.Hidden = true;
+            r.Values = {{"Off", std::nullopt, 0U}, {"On", std::string("1"), 0U}};
+            r.Configured = r.Current = 1;
+            r.DefaultValue = 0;
+            rows.push_back(std::move(r));
+        }
+        for (int s = 0; s < 5; ++s) {
+            Row r;
+            r.Key = "savestate_slot_" + std::to_string(s);
+            r.Label = s == 0 ? "Quick" : ("Slot " + std::to_string(s));
+            r.Category = "Save states";
+            r.Hidden = true;
+            r.Values = {{"Empty", std::nullopt, 0U}};
+            r.Resettable = false;
+            rows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = r.File = "savestate_shortcuts";
+            r.Label = "Quick shortcuts";
+            r.Category = "Save states";
+            r.Hidden = true;
+            r.Values = {{"Off", std::nullopt, 0U}, {"L3 + L / R", std::string("1"), 0U}};
+            r.Configured = r.Current = 0;
+            r.DefaultValue = 0;
+            rows.push_back(std::move(r));
+        }
+
+        Menu m(std::move(rows));
+        Require(m.Categories().size() == 2U && m.Categories()[0] == "Display" &&
+                    m.Categories()[1] == "Controls",
+                "Save states tab hidden until savestate library is injected");
+
+        for (int s = 0; s < 5; ++s) {
+            Require(m.SetRowHidden("savestate_slot_" + std::to_string(s), false), "unhide save slot");
+        }
+        Require(m.SetRowHidden("savestate_shortcuts", false), "unhide savestate_shortcuts");
+        Require(m.Categories().size() == 3U && m.Categories()[2] == "Save states",
+                "dedicated Save states tab appears when unhidden");
+        Require(m.Find("savestate_shortcuts")->Current == 0 &&
+                    !m.Find("savestate_shortcuts")->Values[0].FileText.has_value(),
+                "Quick shortcuts defaults to Off");
+        Require(!m.Find("savestate_slot_0")->CanReset() && !m.Find("button_mapping")->CanReset(),
+                "action-only rows report CanReset() == false");
+
+        // ResetRow restores single row to DefaultValue & updates cycle bits.
+        const auto singleReset = m.ResetRow(0U);
+        Require(singleReset.has_value() && singleReset->RowIndex == 0U && singleReset->Value == 2 &&
+                    m.Find("hd_textures")->Current == 2 && m.MenuBits() == kShaderBit,
+                "ResetRow restores hd_textures from Off to default Full");
+        Require(!m.ResetRow(0U).has_value(), "ResetRow returns nullopt when already at default");
+        Require(m.ResetRow(0U, true).has_value(), "ResetRow(forceEmit=true) emits even at default");
+        Require(!m.ResetRow(2U, true).has_value(), "ResetRow ignores non-resettable action row");
+
+        // ResetAllVisible resets visible resettable rows across categories while skipping hidden rows.
+        Require(m.SyncRowValue("savestate_shortcuts", 1), "enable savestate_shortcuts before reset all");
+        const auto allResets = m.ResetAllVisible();
+        Require(allResets.size() == 2U && m.Find("rumble")->Current == 2 &&
+                    m.Find("savestate_shortcuts")->Current == 0 &&
+                    m.Find("hidden_dev")->Current == 1,
+                "ResetAllVisible resets visible rows across categories without touching hidden rows");
+
+        // ConfirmModalState defaults to Cancel, waits for release, confirms only after Right + A.
+        ConfirmModalState modal;
+        modal.Show(ConfirmKind::ResetRow, "Reset setting", "Reset 'HD Rumble' to default?", "Reset", false, 1U);
+        Require(modal.Open() && modal.FocusedButton == 0 && modal.WaitRelease,
+                "ConfirmModal starts open on Cancel waiting for button release");
+        Buttons pressY; pressY.Y = true;
+        Require(modal.Update(pressY) == ConfirmModalState::Action::Pending && modal.WaitRelease,
+                "ConfirmModal waits while trigger button Y is still held");
+        Require(modal.Update(none) == ConfirmModalState::Action::Pending && !modal.WaitRelease,
+                "releasing buttons arms ConfirmModal input");
+        Require(modal.Update(a) == ConfirmModalState::Action::Cancelled,
+                "pressing A on default Cancel focus cancels cleanly");
+
+        modal.Show(ConfirmKind::DeleteSavestate, "Delete save state", "Delete Slot 1?", "Delete", true, 4U, 1);
+        Require(modal.Update(none) == ConfirmModalState::Action::Pending, "release arms second modal");
+        Buttons rightBtn; rightBtn.Right = true;
+        Require(modal.Update(rightBtn) == ConfirmModalState::Action::Pending && modal.FocusedButton == 1,
+                "Right moves ConfirmModal focus to destructive Confirm button");
+        (void)modal.Update(none);
+        Require(modal.Update(a) == ConfirmModalState::Action::Confirmed && modal.TargetSlotIndex == 1,
+                "A on Confirm button returns Confirmed with target slot");
+        modal.Close();
+        Require(!modal.Open(), "Close resets ConfirmModal");
+    }
+
+    // Discrete multi-select wrapping, slider clamping & fast 41-step repeat,
+    // hidden hide_hud / fps60_lead rows, single hd_textures default Full (2),
+    // and 0%..40% deadzone slider defaults.
+    {
+        Require(kDeadzoneMinPercent == 0 && kDeadzoneMaxPercent == 40 &&
+                    kDeadzoneStepCount == 41U && kDeadzoneDefaultPercent == 0,
+                "deadzone slider domain spans 0%..40% in 41 1% steps defaulting to 0%");
+        Require(DeadzoneIndexForPercent(-5) == 0 && DeadzoneIndexForPercent(0) == 0 &&
+                    DeadzoneIndexForPercent(18) == 18 && DeadzoneIndexForPercent(40) == 40 &&
+                    DeadzoneIndexForPercent(95) == 40,
+                "DeadzoneIndexForPercent maps and clamps cleanly");
+        Require(DeadzonePercentForIndex(-1) == 0 && DeadzonePercentForIndex(0) == 0 &&
+                    DeadzonePercentForIndex(25) == 25 && DeadzonePercentForIndex(40) == 40 &&
+                    DeadzonePercentForIndex(99) == 40,
+                "DeadzonePercentForIndex maps and clamps cleanly");
+
+        std::vector<Row> rawRows;
+        {
+            Row r;
+            r.Key = "hd_textures";
+            r.Label = "HD texture packs";
+            r.When = Applies::Now;
+            r.Values = {
+                {"Off", std::string("0"), 0U},
+                {"Half", std::string("half"), kShaderBit},
+                {"Full", std::nullopt, kShaderBit},
+            };
+            r.Configured = r.Current = 2;
+            r.DefaultValue = 2;
+            rawRows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = r.File = "hide_hud";
+            r.Label = "Hide HUD";
+            r.When = Applies::Now;
+            r.Values = {{"off", std::nullopt, 0U}, {"on", std::string("1"), 0U}};
+            r.Configured = r.Current = 1; // manual config/hide_hud=1 preserved even when hidden
+            r.DefaultValue = 0;
+            r.Hidden = true;
+            rawRows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = r.File = "fps60_lead";
+            r.Label = "Input latency";
+            r.When = Applies::Now;
+            r.Values = {{"Smooth", std::string("0"), 0U}, {"Balanced", std::nullopt, kClipBit}, {"Low", std::string("1"), kTightBit}};
+            r.Configured = r.Current = 1; // Balanced (HalfLead) locked globally by default
+            r.DefaultValue = 1;
+            r.Hidden = true;
+            rawRows.push_back(std::move(r));
+        }
+        rawRows.push_back(BuildDeadzoneSliderRow("left_stick_deadzone", "Left stick deadzone", 0));
+        rawRows.push_back(BuildDeadzoneSliderRow("right_stick_deadzone", "Right stick deadzone", 0));
+
+        const std::array<RowPlacement, 5> placements{{
+            {"hd_textures", "Display", ""},
+            {"hide_hud", "Display", "Hide HUD"},
+            {"left_stick_deadzone", "Controls", "Left deadzone"},
+            {"right_stick_deadzone", "Controls", "Right deadzone"},
+            {"fps60_lead", "Controls", "Input latency"},
+        }};
+
+        // Verify hide_hud and fps60_lead stay hidden even when listAll == true.
+        Menu placedAll(ApplyRowPlacements(rawRows, placements, /*listAll=*/true));
+        Require(placedAll.Find("hide_hud") != nullptr && placedAll.Find("hide_hud")->Hidden &&
+                    placedAll.Find("hide_hud")->Current == 1,
+                "hide_hud stays hidden from Settings UI while preserving manual config value");
+        Require(placedAll.Find("fps60_lead") != nullptr && placedAll.Find("fps60_lead")->Hidden &&
+                    placedAll.Find("fps60_lead")->Current == 1 && placedAll.Find("fps60_lead")->DefaultValue == 1,
+                "fps60_lead stays hidden from Settings UI with Balanced (1) default");
+
+        Menu m(ApplyRowPlacements(std::move(rawRows), placements, /*listAll=*/false));
+        const Row* hd = m.Find("hd_textures");
+        const Row* ldz = m.Find("left_stick_deadzone");
+        const Row* rdz = m.Find("right_stick_deadzone");
+        Require(hd != nullptr && !hd->Hidden && !hd->IsSlider && hd->Values.size() == 3U &&
+                    hd->Current == 2 && hd->DefaultValue == 2 && hd->Values[2].Name == "Full",
+                "hd_textures is a single visible discrete row defaulting to Full (2)");
+        Require(ldz != nullptr && !ldz->Hidden && ldz->IsSlider && ldz->Values.size() == 41U &&
+                    ldz->Values.front().Name == "0%" && ldz->Values.back().Name == "40%" &&
+                    ldz->Current == 0 && ldz->DefaultValue == 0,
+                "left_stick_deadzone slider spans 0%..40% with DefaultValue = 0");
+        Require(rdz != nullptr && !rdz->Hidden && rdz->IsSlider && rdz->Values.size() == 41U &&
+                    rdz->Values.front().Name == "0%" && rdz->Values.back().Name == "40%" &&
+                    rdz->Current == 0 && rdz->DefaultValue == 0,
+                "right_stick_deadzone slider spans 0%..40% with DefaultValue = 0");
+
+        Buttons open; open.Key = true;
+        Buttons left; left.Left = true;
+        Buttons right; right.Right = true;
+        std::optional<Change> ch;
+
+        // Open Display -> test discrete multi-select wrapping on hd_textures (Off=0, Half=1, Full=2).
+        Step(m, open); Step(m, none);
+        Step(m, right); Step(m, none); // enter Display
+        Require(m.Rows()[m.Selected()].Key == "hd_textures", "Display has only hd_textures visible (hide_hud skipped)");
+        // Right at last (2 -> Full) wraps to 0 (Off).
+        Step(m, right, &ch); Step(m, none);
+        Require(ch.has_value() && m.Find("hd_textures")->Current == 0,
+                "discrete multi-select Right at last wraps to 0");
+        // Left at 0 (Off) wraps back to last (2 -> Full).
+        Step(m, left, &ch); Step(m, none);
+        Require(ch.has_value() && m.Find("hd_textures")->Current == 2,
+                "discrete multi-select Left at 0 wraps to last");
+
+        // Navigate to Controls -> left_stick_deadzone slider (41 steps).
+        Step(m, b); Step(m, none);
+        Step(m, down); Step(m, none); // Controls
+        Step(m, right); Step(m, none); // enter Controls
+        Require(m.Rows()[m.Selected()].Key == "left_stick_deadzone", "Controls starts on left_stick_deadzone");
+        // Verify Down wraps across only the two deadzone rows (fps60_lead is skipped).
+        Step(m, down); Step(m, none);
+        Require(m.Rows()[m.Selected()].Key == "right_stick_deadzone", "Controls row 1 is right_stick_deadzone");
+        Step(m, down); Step(m, none);
+        Require(m.Rows()[m.Selected()].Key == "left_stick_deadzone", "Controls skips hidden fps60_lead");
+
+        // Slider Left at 0 stays 0; A does not jump or wrap slider.
+        Step(m, left, &ch); Step(m, none);
+        Require(!ch.has_value() && m.Find("left_stick_deadzone")->Current == 0,
+                "slider Left at 0 clamps at 0");
+        Step(m, a, &ch); Step(m, none);
+        Require(!ch.has_value() && m.Find("left_stick_deadzone")->Current == 0,
+                "slider A at 0 does not change or wrap");
+
+        // Fast hold-repeat on 41-step slider (kSliderRepeatDelay=0.25, kSliderRepeatPeriod=0.04):
+        // At 60 Hz (1/60s), initial press steps to 1, after 0.25s (15 frames) repeats every 0.04s (~25 steps/s),
+        // reaching >= 20 steps in 1.05s and clamping cleanly at 40 within 2.0s.
+        const auto step60 = [&](Buttons btns) { return m.Update(btns, 1.0 / 60.0); };
+        int changesAfterHalfSec = 0;
+        for (int f = 0; f < 30; ++f) {
+            if (step60(right).has_value()) ++changesAfterHalfSec;
+        }
+        // Standard repeat (0.4s delay, 0.1s period) would yield only 2 steps in 0.5s;
+        // fast slider repeat (0.25s delay, 0.04s period) yields >= 7 steps in 0.5s!
+        Require(changesAfterHalfSec >= 7 && m.Find("left_stick_deadzone")->Current == changesAfterHalfSec,
+                "41-step slider uses fast hold-repeat (0.25s delay, 0.04s period)");
+        for (int f = 0; f < 100; ++f) {
+            (void)step60(right);
+        }
+        Require(m.Find("left_stick_deadzone")->Current == 40,
+                "holding Right scrubs 41-step slider smoothly up to 40% and clamps");
+        (void)step60(none);
+        // Right and A at max (40) both clamp / no-op without wrapping to 0.
+        ch = step60(right);
+        Require(!ch.has_value() && m.Find("left_stick_deadzone")->Current == 40,
+                "slider Right at max clamps at 40");
+        (void)step60(none);
+        ch = step60(a);
+        Require(!ch.has_value() && m.Find("left_stick_deadzone")->Current == 40,
+                "slider A at max does not wrap to 0");
+        (void)step60(none);
+
+        // ResetAllVisible restores deadzone slider to 0% without touching hidden rows.
+        const auto resets = m.ResetAllVisible();
+        Require(resets.size() == 1U && m.Find("left_stick_deadzone")->Current == 0 &&
+                    m.Find("hide_hud")->Current == 1 && m.Find("fps60_lead")->Current == 1,
+                "ResetAllVisible resets modified deadzone slider to 0% and skips hidden rows");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

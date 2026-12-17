@@ -225,6 +225,24 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mLowerHasContent.store(false, std::memory_order_relaxed);
         mSawNonEmptyLowerTransfer.store(false, std::memory_order_relaxed);
         mEmptyLowerTransferStreak.store(0U, std::memory_order_relaxed);
+        {
+            std::lock_guard guard(mHudTagMutex);
+            mPendingHudTags.clear();
+        }
+        mStagedHudViewportTag.reset();
+        mSubmittedDrawOrdinal = 0U;
+        mHudTagEpoch.fetch_add(1U, std::memory_order_release);
+    }
+
+    [[nodiscard]] uint64_t HudTagEpoch() const noexcept {
+        return mHudTagEpoch.load(std::memory_order_acquire);
+    }
+    void TakeHudViewportTags(std::deque<CtrHudViewportTag>& out) {
+        std::lock_guard guard(mHudTagMutex);
+        while (!mPendingHudTags.empty()) {
+            out.push_back(mPendingHudTags.front());
+            mPendingHudTags.pop_front();
+        }
     }
 
     // True once the title has drawn visible content onto the lower screen in
@@ -254,25 +272,31 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
 
     bool SubmitDrawPacket(const Sm3dlPicaDrawPacket& packet,
                           std::string* error = nullptr) override {
+        mStagedHudViewportTag.reset();
         packet.Registers.CopyTo(mScratchRegisters);
         packet.VertexShader.FloatUniforms.CopyTo(mScratchFloatUniforms);
         if (!PrepareDraw(mScratchRegisters, packet.VertexShader, mScratchFloatUniforms,
                          packet.DefaultAttributes, packet.Indexed, &packet.Registers, error)) {
+            mStagedHudViewportTag.reset();
             return true;
         }
-        return mQueue.SubmitDrawPacket(packet, error);
+        return ForwardDrawToQueue(
+            [&](std::string* innerError) { return mQueue.SubmitDrawPacket(packet, innerError); }, error);
     }
 
     bool SubmitDrawPacketSource(const Sm3dlPicaDrawPacketSource& source,
                                 std::string* error = nullptr) override {
+        mStagedHudViewportTag.reset();
         if (source.Registers != nullptr && source.VertexShader != nullptr &&
             source.VertexFloatUniforms != nullptr && source.DefaultAttributes != nullptr) {
             if (!PrepareDraw(*source.Registers, *source.VertexShader, *source.VertexFloatUniforms,
                              *source.DefaultAttributes, source.Indexed, source.PagedRegisters, error)) {
+                mStagedHudViewportTag.reset();
                 return true;
             }
         }
-        return mQueue.SubmitDrawPacketSource(source, error);
+        return ForwardDrawToQueue(
+            [&](std::string* innerError) { return mQueue.SubmitDrawPacketSource(source, innerError); }, error);
     }
 
     bool SubmitInterruptAfterGpuWork(Sm3dlPicaInterruptId interrupt,
@@ -960,6 +984,22 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     viewport.HalfWidth = vpHalfW * scale;
                     viewport.HalfHeight = vpHalfH * scale;
                     mQueue.SetNextDrawViewport(viewport);
+                    {
+                        const auto lowerFloatAt = [&](float s) noexcept {
+                            const CtrScreenPoint t = ScaleCtrHudCornerTarget(
+                                matched->TargetX + lowerNudgeX, matched->TargetY + lowerNudgeY,
+                                matched->WideSide, s);
+                            const float sc = matched->Scale * s;
+                            const float cx = kCtrUpperScreenHeight - kCtrLowerScreenHeight * sc - t.Y +
+                                             sc * matched->AnchorY +
+                                             sc * static_cast<float>(vpCornerX - mLowerBaseCornerX);
+                            const float cy = kCtrUpperScreenWidth - kCtrLowerScreenWidth * sc - t.X +
+                                             sc * matched->AnchorX +
+                                             sc * static_cast<float>(vpCornerY - mLowerBaseCornerY);
+                            return std::array<float, 4>{vpHalfW * sc, vpHalfH * sc, cx, cy};
+                        };
+                        StageHudViewportLinear(viewport, lowerFloatAt(1.0F), lowerFloatAt(0.75F), true);
+                    }
                     if (matched->ClipToSourceRegion) {
                         const auto clampPx = [](float v, float limit) -> uint16_t {
                             return static_cast<uint16_t>(std::clamp(v, 0.0F, limit));
@@ -1322,6 +1362,22 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         viewport.HalfWidth = placed.HalfWidth;
         viewport.HalfHeight = placed.HalfHeight;
         mQueue.SetNextDrawViewport(viewport);
+        {
+            const float factor = isPerspective ? mWideFactor : 1.0F;
+            const float effFactor = factor > 1.0F ? factor : 1.0F;
+            const float halfUpper = kCtrUpperScreenWidth * 0.5F;
+            const auto upperFloatAt = [&](float s) noexcept {
+                const CtrScreenPoint t = ScaleCtrHudCornerTarget(
+                    r.TargetX + nudgeX, r.TargetY + nudgeY, r.WideSide, s);
+                const float sc = r.Scale * s;
+                const float effTx = t.X + r.WideSide * (effFactor - 1.0F) * halfUpper;
+                const float cx = kCtrUpperScreenHeight - t.Y - sc * (kCtrUpperScreenHeight - r.AnchorY);
+                const float cy = (halfUpper - effTx - sc * (halfUpper - r.AnchorX)) / effFactor +
+                                 halfUpper * (1.0F - sc);
+                return std::array<float, 4>{kCtrTargetHalfWidth * sc, kCtrUpperTargetHalfHeight * sc, cx, cy};
+            };
+            StageHudViewportLinear(viewport, upperFloatAt(1.0F), upperFloatAt(0.75F), true);
+        }
         if (isPerspective) {
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
             mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
@@ -1491,6 +1547,64 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         }
     }
 
+    void StageHudViewportLinear(const Sm3dlPicaViewportState& expectedViewport,
+                                const std::array<float, 4>& vpAt1,
+                                const std::array<float, 4>& vpAt075,
+                                bool hideable) noexcept {
+        constexpr float kInvDelta = 1.0F / (1.0F - 0.75F);
+        const bool scales =
+            std::fabs(vpAt1[0] - vpAt075[0]) > 1.0e-4F ||
+            std::fabs(vpAt1[1] - vpAt075[1]) > 1.0e-4F ||
+            std::fabs(vpAt1[2] - vpAt075[2]) > 1.0e-4F ||
+            std::fabs(vpAt1[3] - vpAt075[3]) > 1.0e-4F;
+        if (!scales && !hideable) return;
+        CtrHudViewportTag tag{};
+        tag.ExpectedViewport = expectedViewport;
+        tag.Linear.Active = true;
+        tag.Linear.Hideable = hideable;
+        tag.Linear.MaxScale = kCtrHudMaxScale;
+        tag.Linear.RefHalfWidth = vpAt1[0];
+        tag.Linear.RefHalfHeight = vpAt1[1];
+        tag.Linear.RefCornerX = vpAt1[2];
+        tag.Linear.RefCornerY = vpAt1[3];
+        if (scales) {
+            tag.Linear.SlopeHalfWidth = (vpAt1[0] - vpAt075[0]) * kInvDelta;
+            tag.Linear.SlopeHalfHeight = (vpAt1[1] - vpAt075[1]) * kInvDelta;
+            tag.Linear.SlopeCornerX = (vpAt1[2] - vpAt075[2]) * kInvDelta;
+            tag.Linear.SlopeCornerY = (vpAt1[3] - vpAt075[3]) * kInvDelta;
+        }
+        mStagedHudViewportTag = tag;
+    }
+
+    template <typename RawSubmitFn>
+    bool ForwardDrawToQueue(RawSubmitFn&& rawSubmit, std::string* error) {
+        bool pushedTag = false;
+        const uint64_t ordinal = mSubmittedDrawOrdinal;
+        if (mStagedHudViewportTag.has_value()) {
+            std::lock_guard guard(mHudTagMutex);
+            if (mPendingHudTags.size() >= 1024U) {
+                mPendingHudTags.pop_front();
+            }
+            CtrHudViewportTag tag = *mStagedHudViewportTag;
+            tag.Epoch = mHudTagEpoch.load(std::memory_order_relaxed);
+            tag.DrawOrdinal = ordinal;
+            mPendingHudTags.push_back(tag);
+            pushedTag = true;
+        }
+        mStagedHudViewportTag.reset();
+        if (!rawSubmit(error)) {
+            if (pushedTag) {
+                std::lock_guard guard(mHudTagMutex);
+                if (!mPendingHudTags.empty() && mPendingHudTags.back().DrawOrdinal == ordinal) {
+                    mPendingHudTags.pop_back();
+                }
+            }
+            return false;
+        }
+        ++mSubmittedDrawOrdinal;
+        return true;
+    }
+
     Sm3dlNativePicaSubmissionQueue& mQueue;
     const Sm3dlPicaPhysicalMemoryView& mMemory;
     float mWideFactor = 1.0F;
@@ -1554,6 +1668,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mLowerHasContent{false};
     std::atomic<bool> mSawNonEmptyLowerTransfer{false};
     std::atomic<uint32_t> mEmptyLowerTransferStreak{0U};
+    std::atomic<uint64_t> mHudTagEpoch{1U};
+    uint64_t mSubmittedDrawOrdinal = 0U;
+    std::optional<CtrHudViewportTag> mStagedHudViewportTag;
+    mutable std::mutex mHudTagMutex;
+    std::deque<CtrHudViewportTag> mPendingHudTags;
 };
 
 } // namespace Sm3dlNativeGame

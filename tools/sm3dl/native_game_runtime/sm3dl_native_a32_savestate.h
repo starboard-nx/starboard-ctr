@@ -173,10 +173,25 @@ bool SaveNativeA32State(
     NativeA32SavestateIoResult* result = nullptr,
     std::string* error = nullptr);
 
-// Streaming Zstd v3 savestate writer (peak extra RAM < 4 MiB). Used
-// automatically by SaveNativeA32State on Switch and exposed here for direct
-// testing.
+// Streaming Zstd v3 savestate writer (peak extra RAM < 4 MiB). Kept for
+// backwards-compatibility testing alongside the v4 fast streaming writer.
 bool SaveNativeA32StateStreaming(
+    const std::filesystem::path& path,
+    const NativeA32SavestateCompatibility& compatibility,
+    const NativeA32SavestateRuntimeState& runtime,
+    const NativeA32Process& process,
+    const NativeA32CtrHostServices& host,
+    const Sm3dlNativePicaFrontend& picaFrontend,
+    const Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    const NativeA32DspHle& dspHle,
+    NativeA32SavestateIoResult* result = nullptr,
+    std::string* error = nullptr);
+
+// Fast Streaming Zstd v4 savestate writer (two independent Zstd -4 frames with
+// XXH64 checksums, sparse 4 KiB zero-page skipping, 2 MiB buffered I/O, and
+// single-pass RAM restore). Used automatically by SaveNativeA32State on Switch
+// and exposed here for direct testing.
+bool SaveNativeA32StateFastStreaming(
     const std::filesystem::path& path,
     const NativeA32SavestateCompatibility& compatibility,
     const NativeA32SavestateRuntimeState& runtime,

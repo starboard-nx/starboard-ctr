@@ -312,6 +312,10 @@ struct TitleHooks {
     // Optional sorted table of (64-bit DSP waveform hash -> tactile HD Rumble
     // preset) rules for this title. Empty by default.
     std::span<const DspHapticRule> DspHaptics{};
+    // Optional callback returning true while gameplay DSP haptics should be
+    // suppressed (e.g. non-course scenes like Title, File Select, or World Map).
+    // UI presets (HdRumble::TriggerPreset) remain active.
+    bool (*IsGameplayHapticsSuppressed)() = nullptr;
     // Optional sorted table of 64-bit DSP waveform hashes for non-streaming
     // WaveSound (CWSD) BGM tracks so they follow the Music volume slider
     // instead of the SFX volume slider. Empty by default.

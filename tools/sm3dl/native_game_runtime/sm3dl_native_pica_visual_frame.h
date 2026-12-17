@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Sm3dlNativeGame {
@@ -249,6 +250,18 @@ bool ViewSm3dlPicaVisualFrame(
     const Sm3dlPicaVisualFrame& frame,
     Sm3dlPicaVisualFrameViewSample& output,
     bool skipCompletedDependencies = false);
+
+// Builds a 1-frame live-preview view sample from `frame`, evaluating every
+// draw's Sm3dlPicaHudViewportLinear override at `hudScale` and omitting
+// Hideable gameplay HUD draws when `hideHud` is true. Any draw whose Scissor
+// is temporarily rescaled has its original scissor saved into `savedScissors`
+// so the caller can restore `frame` after Execute().
+bool ViewSm3dlPicaVisualFrameForHudPreview(
+    Sm3dlPicaVisualFrame& frame,
+    float hudScale,
+    bool hideHud,
+    Sm3dlPicaVisualFrameViewSample& output,
+    std::vector<std::pair<Sm3dlPicaVulkanDrawPlan*, Sm3dlPicaScissorState>>& savedScissors);
 
 // Producers a plan can still re-execute. A retained plan (accumulator pending
 // work, previous or latest replay frame) keeps referencing the copy versions it

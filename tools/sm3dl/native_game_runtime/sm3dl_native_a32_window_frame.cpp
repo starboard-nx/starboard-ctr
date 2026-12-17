@@ -11,6 +11,7 @@
 #include "fast/renderer/compatibility_combiner.h"
 #include "sm3dl_native_input_frame_delay.h"
 #include "sm3dl_whole_aot_gcov.h"
+#include <deque>
 #include <fstream>
 #include <locale>
 #include <sstream>
@@ -980,6 +981,45 @@ bool WidescreenFrustumConfigured() {
   }();
   return configured;
 }
+
+// Lock-free SPSC ring of real display presentation timestamps (seconds on
+// steady_clock) recorded right after window.EndFrame() on the render thread
+// and drained by the FPS overlay on the main thread.
+struct PresentedTimestampQueue {
+  static constexpr size_t kCapacity = 64U;
+  std::array<double, kCapacity> Samples{};
+  std::atomic<uint64_t> Write{0U};
+  std::atomic<uint64_t> Read{0U};
+
+  void PushNow() noexcept {
+    const uint64_t w = Write.load(std::memory_order_relaxed);
+    const uint64_t r = Read.load(std::memory_order_acquire);
+    if (w - r >= kCapacity) {
+      return;
+    }
+    Samples[w & (kCapacity - 1U)] =
+        std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    Write.store(w + 1U, std::memory_order_release);
+  }
+
+  void Drain(Sm3dlNativeGame::FpsCounter &counter) noexcept {
+    uint64_t r = Read.load(std::memory_order_relaxed);
+    const uint64_t w = Write.load(std::memory_order_acquire);
+    while (r < w) {
+      counter.Observe(Samples[r & (kCapacity - 1U)]);
+      ++r;
+    }
+    Read.store(r, std::memory_order_release);
+  }
+
+  void Clear() noexcept {
+    Read.store(Write.load(std::memory_order_acquire), std::memory_order_release);
+  }
+};
+
+PresentedTimestampQueue gPresentedTimestamps;
 }  // namespace
 
 void NativeA32WindowSession::UpdateWidescreenFrustum(
@@ -999,18 +1039,23 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
       enabled ? std::fabs(singleScreenComposerStorage->CourseCameraPitch()) : 0.0F;
   // Zooming out widens both horizontal and vertical FOV and pushes the visible
   // top-of-screen ground plane beyond the stock 2000.0 far-clip plane. Scale
-  // all three axes together so coins, actors, and shadows never pop in on screen.
+  // all three axes together (Normal ~1.8x, Far ~2.64x, Very far ~3.79x, up to
+  // 4.5x with pitch) so distant platforms, coins, actors, and shadows never
+  // pop in on screen or snap back while paused.
   const float zoomOut = (enabled && cameraZoom < 1.0F) ? (1.0F / cameraZoom) : 1.0F;
   const float horizFactor = enabled ? (baseWideFactor * zoomOut) : 1.0F;
   const float vertFactor = enabled ? (zoomOut * (1.0F + absPitch)) : 1.0F;
-  const bool inCourse =
-      singleScreenComposerStorage.has_value() &&
-      singleScreenComposerStorage->Scene() ==
-          Sm3dlNativeGame::CtrSingleScreenScene::Course;
-  const float minFar = inCourse ? 1.5F : 1.0F;
+  const auto scene =
+      singleScreenComposerStorage.has_value()
+          ? singleScreenComposerStorage->Scene()
+          : Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
+  const bool inCourseCamera =
+      scene == Sm3dlNativeGame::CtrSingleScreenScene::Course ||
+      scene == Sm3dlNativeGame::CtrSingleScreenScene::Pause;
+  const float minFar = inCourseCamera ? 1.8F : 1.0F;
   const float farFactor =
-      (enabled && (inCourse || zoomOut > 1.0F || absPitch > 0.001F))
-          ? std::clamp(vertFactor * vertFactor * 1.12F, minFar, 2.5F)
+      (enabled && (inCourseCamera || zoomOut > 1.0F || absPitch > 0.001F))
+          ? std::clamp(vertFactor * vertFactor * vertFactor * 1.8F, minFar, 4.5F)
           : 1.0F;
   widescreenFrustum.Update(memory, horizFactor, vertFactor, farFactor);
   const auto &stats = widescreenFrustum.GetStats();
@@ -1401,6 +1446,17 @@ bool NativeA32WindowSession::RunFrame() {
         composer.MapFadeActive() ? Sm3dlNativeGame::CtrSingleScreenScene::Map : composer.Scene(),
         composer.SelectedWorldTab(), composer.CharacterButtonShown(),
         buttonHintWideFactor, composer.UnlockedWorldTabMask(), hudScaleNow);
+    const float scopeReserveSlideY =
+        composer.Scene() == Sm3dlNativeGame::CtrSingleScreenScene::Course
+            ? composer.ScopeHudReserveSlideOffsetY()
+            : 0.0F;
+    if (scopeReserveSlideY > 0.01F) {
+      for (auto &hint : buttonHints) {
+        if (hint.Kind == Sm3dlNativeGame::CtrButtonHintKind::DpadUp) {
+          hint.Center.Y += scopeReserveSlideY;
+        }
+      }
+    }
     hasVisibleButtonHints = !buttonHints.empty();
   }
   const int bottomScreenStyleNow =
@@ -1544,12 +1600,33 @@ bool NativeA32WindowSession::RunFrame() {
        !hostGuiVisiblePre)
           ? dockedTouchNav.ActiveFocusRect()
           : std::nullopt;
+  float shortcutHintAlpha = 0.0F;
+  bool shortcutHintTopLeft = false;
+  if (!settingsMenuOpen && !hostGuiVisiblePre &&
+      singleScreenComposerStorage.has_value() &&
+      !singleScreenComposerStorage->CutsceneBarsShown()) {
+    const auto shortcutScene = singleScreenComposerStorage->Scene();
+    if (shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::Title ||
+        shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::TitleMenu ||
+        shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::Pause ||
+        shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause) {
+      shortcutHintAlpha =
+          std::clamp(singleScreenComposerStorage->HintStrength(), 0.0F, 1.0F);
+      // Place in top-left open sky on Title/TitleMenu so bottom-right copyright
+      // text is never covered; keep bottom-right on Pause/MapPause.
+      shortcutHintTopLeft =
+          (shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::Title ||
+           shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::TitleMenu);
+    }
+  }
+  const bool showMenuShortcutHint = shortcutHintAlpha > 0.01F;
 #if defined(__SWITCH__)
   // Skip building/rendering ImGui on Switch gameplay frames that either draw
   // no overlays at all or draw only unchanged static button hints (replaying
   // the already-cloned gDeferredGuiReplay on the render thread instead).
   static uint32_t lastGuiWidth = 0U;
   static uint32_t lastGuiHeight = 0U;
+  static bool prevShowMenuShortcutHint = false;
   struct CachedStaticButtonHints {
     bool Valid = false;
     uint32_t Width = 0U;
@@ -1572,10 +1649,12 @@ bool NativeA32WindowSession::RunFrame() {
       ovGuiPre.ModalOpen ||
       cornerBezelGuiNeeded ||
       quickTapPillGuiNeeded ||
+      showMenuShortcutHint || prevShowMenuShortcutHint ||
       dockedFocusRect.has_value() ||
       Sm3dlNativeGame::SettingsMenuRuntime::HasActiveNotification() ||
       Fast::Sm3dl::DebugMenuOpen() ||
       hostGuiVisiblePre;
+  prevShowMenuShortcutHint = showMenuShortcutHint;
   const bool staticHintsCandidate =
       !otherGuiNeeded && hasVisibleButtonHints &&
       !Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsAnimating();
@@ -1625,32 +1704,23 @@ bool NativeA32WindowSession::RunFrame() {
   // consistently at the bottom-left corner across all screens (World Map tabs
   // are centred in the bottom strip, leaving the bottom-left clear).
   const float bottomHudLift = 0.0F;
-  // config/fps_counter: FPS of the presented frames (with the fps60
-  // interpolated ones) and the worst interval of the last half window, in the
-  // corner of the screen.
+  // config/fps_counter: FPS and average frame period of the real presented
+  // frames (both step and fps60 in-between swaps) in the corner of the screen.
+  static bool fpsCounterWasOn = false;
+  if (!fpsCounterOn) {
+    fpsCounterWasOn = false;
+  }
   if (guiFrameActive && fpsCounterOn) {
     static Sm3dlNativeGame::FpsCounter fpsCounter;
-    if (!preparationScreen.Done() || resetFpsCounterAfterResume) {
-      // Keep cold-boot / preparation screen and Album/HOME resume gaps out of
-      // the live FPS counter so it never reports a multi-second spike.
+    if (!fpsCounterWasOn || !preparationScreen.Done() || resetFpsCounterAfterResume) {
+      // Keep cold-boot / preparation screen, toggle-on, and Album/HOME resume
+      // gaps out of the live FPS counter so it never reports a stale spike.
       fpsCounter.Reset();
+      gPresentedTimestamps.Clear();
       resetFpsCounterAfterResume = false;
+      fpsCounterWasOn = true;
     } else {
-      const double fpsCounterNow = std::chrono::duration<double>(
-                                       std::chrono::steady_clock::now().time_since_epoch())
-                                       .count();
-      {
-        // A pair pass presented a second picture from the render thread, one
-        // display period after the first.
-        static uint64_t countedPairPictures = 0U;
-        const uint64_t pairPictures =
-            pairPresentedPictures.load(std::memory_order_relaxed);
-        if (pairPictures != countedPairPictures) {
-          countedPairPictures = pairPictures;
-          fpsCounter.Observe(fpsCounterNow - 1.0 / 60.0);
-        }
-      }
-      fpsCounter.Observe(fpsCounterNow);
+      gPresentedTimestamps.Drain(fpsCounter);
     }
     // Corner pill: tucked tightly in bottom-left so it never overlaps the
     // bottom-left Reserve Item ring (which ends ~5.8% above the bottom edge),
@@ -1717,6 +1787,10 @@ bool NativeA32WindowSession::RunFrame() {
     const auto &composer = *singleScreenComposerStorage;
     Sm3dlNativeGame::SettingsMenuRuntime::DrawButtonHints(
         width, height, 400.0F * composer.WidescreenFactor(), buttonHints, composer.HintStrength());
+  }
+  if (guiFrameActive && showMenuShortcutHint) {
+    Sm3dlNativeGame::SettingsMenuRuntime::DrawMenuShortcutHint(
+        width, height, shortcutHintAlpha, shortcutHintTopLeft);
   }
   if (guiFrameActive && dockedFocusRect.has_value()) {
     const auto &composer = *singleScreenComposerStorage;
@@ -1847,11 +1921,16 @@ bool NativeA32WindowSession::RunFrame() {
   const bool singleScreenTouch = static_cast<bool>(singleScreenTouchMapper);
   Sm3dlNativeGame::SettingsMenuRuntime::BeginHostFrame(runFrameCount);
   // Track persistent VirtualMotion composition only while the guest actively
-  // enables the HID gyroscope (binoculars, cannons, gyro puzzles). Many titles
-  // keep the accelerometer enabled continuously during normal gameplay; leaving
-  // composition active then would let regular right-stick camera turns twist
-  // SensorToVirtual before gyro aiming even begins.
+  // enables the HID gyroscope for scope/aiming overlays (binoculars, cannons,
+  // gyro puzzles). Some titles enable HID gyro for the entire stage; keeping
+  // composition active outside scope overlays would let regular right-stick
+  // camera turns (or a sleep/resume discontinuity) twist SensorToVirtual and
+  // invert horizontal gyro upon entering binoculars.
+  const bool scopeOverlayActive =
+      !singleScreenComposerStorage.has_value() ||
+      singleScreenComposerStorage->ScopeOverlayShown();
   const bool guestMotionActive =
+      !resetFpsCounterAfterResume && scopeOverlayActive &&
       hostServicesStorage && hostServicesStorage->HidGyroscopeEnabled();
   auto physicalInputFrame =
       PollNativeA32Input(window,
@@ -2713,6 +2792,7 @@ bool NativeA32WindowSession::RunFrame() {
     // not part of the next frame's render-thread time.
     (void)RenderWaitClock().Take();
     lastSwapMs = FastSecondsSince(swapStart) * 1000.0;
+    gPresentedTimestamps.PushNow();
     ObservePresentCadence(presentedKind);
     ObserveFrameSpike(presentedKind, thirtyStep, pacerWaitSeconds * 1000.0,
                       spikeGuestFrame, false);
@@ -3818,6 +3898,11 @@ bool NativeA32WindowSession::RunFrame() {
   }
   StarboardCtr::HdRumble::SetPaused(
       Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() || hostGuiVisible);
+  const bool nonCourseScene =
+      singleScreenComposerStorage.has_value() &&
+      singleScreenComposerStorage->Scene() !=
+          Sm3dlNativeGame::CtrSingleScreenScene::Course;
+  StarboardCtr::HdRumble::SetGameplaySuppressed(nonCourseScene);
   const float rumbleDtSeconds =
       (pairPass && hostFrameCompletedStep && presentationElapsedSeconds > (1.0 / 60.0))
           ? std::max(1.0F / 120.0F, static_cast<float>(presentationElapsedSeconds - (1.0 / 60.0)))
@@ -4013,23 +4098,30 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
     return value == nullptr || value[0] != '0';
 #endif
   }();
+  const auto singleScreenScene =
+      singleScreenComposerStorage.has_value()
+          ? singleScreenComposerStorage->Scene()
+          : Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
   const bool inSingleScreenCourse =
-      singleScreenComposerStorage.has_value() &&
-      singleScreenComposerStorage->Scene() ==
-          Sm3dlNativeGame::CtrSingleScreenScene::Course;
+      singleScreenScene == Sm3dlNativeGame::CtrSingleScreenScene::Course;
+  const bool inSingleScreenCoursePause =
+      singleScreenScene == Sm3dlNativeGame::CtrSingleScreenScene::Pause;
   if (titleProfile.RightStickTurnsCamera && rightStickCamera) {
     Sm3dlNativeGame::MirrorRightStickToDpad(
         inputFrame, rightStickDpadState, inSingleScreenCourse,
         Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraX());
   }
   if (singleScreenComposerStorage.has_value()) {
-    const bool allowPitch =
-        inSingleScreenCourse && rightStickCamera &&
+    const bool pitchEnabled =
+        rightStickCamera &&
         Sm3dlNativeGame::SettingsMenuRuntime::CameraPitchOn();
-    courseCameraPitch = Sm3dlNativeGame::UpdateCourseCameraPitch(
-        courseCameraPitch, inputFrame.CStick.Y, allowPitch,
-        Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraY(),
-        1.0F / 60.0F);
+    if (!(inSingleScreenCoursePause && pitchEnabled)) {
+      const bool allowPitch = inSingleScreenCourse && pitchEnabled;
+      courseCameraPitch = Sm3dlNativeGame::UpdateCourseCameraPitch(
+          courseCameraPitch, inputFrame.CStick.Y, allowPitch,
+          Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraY(),
+          1.0F / 60.0F);
+    }
     singleScreenComposerStorage->SetCourseCameraZoom(
         Sm3dlNativeGame::SettingsMenuRuntime::CameraZoomFactor());
     singleScreenComposerStorage->SetCourseCameraPitch(courseCameraPitch);
@@ -4457,6 +4549,32 @@ void NativeA32WindowSession::RunGuestRefresh(
     auto &memoryFills = drainedMemoryFills;
     submissionQueue.TakePendingAll(draws, completions, displayTransfers,
                                    memoryFills);
+    static const void *hudTagSourcePtr = nullptr;
+    static uint64_t hudTagSourceEpoch = 0U;
+    static uint64_t hudTagConsumedOrdinal = 0U;
+    static std::deque<Sm3dlNativeGame::CtrHudViewportTag> pendingHudTags;
+    const void *activeHudTagSource = nullptr;
+    uint64_t activeHudTagEpoch = 0U;
+    if (singleScreenComposerStorage.has_value()) {
+      activeHudTagSource = &*singleScreenComposerStorage;
+      activeHudTagEpoch = singleScreenComposerStorage->HudTagEpoch();
+    } else if (widescreenFilterStorage.has_value()) {
+      activeHudTagSource = &*widescreenFilterStorage;
+      activeHudTagEpoch = widescreenFilterStorage->HudTagEpoch();
+    }
+    if (hudTagSourcePtr != activeHudTagSource || hudTagSourceEpoch != activeHudTagEpoch) {
+      hudTagSourcePtr = activeHudTagSource;
+      hudTagSourceEpoch = activeHudTagEpoch;
+      hudTagConsumedOrdinal = 0U;
+      pendingHudTags.clear();
+    }
+    if (!draws.empty()) {
+      if (singleScreenComposerStorage.has_value()) {
+        singleScreenComposerStorage->TakeHudViewportTags(pendingHudTags);
+      } else if (widescreenFilterStorage.has_value()) {
+        widescreenFilterStorage->TakeHudViewportTags(pendingHudTags);
+      }
+    }
     phaseTiming.PicaSubmitDeliverSeconds += FastSecondsSince(deliverStart);
     if (draws.empty() && completions.empty() &&
         displayTransfers.empty() && memoryFills.empty()) {
@@ -4675,6 +4793,37 @@ void NativeA32WindowSession::RunGuestRefresh(
     };
     for (size_t drawIndex = 0; drawIndex < drawList.size(); ++drawIndex) {
       auto &draw = drawList[drawIndex];
+      Sm3dlNativeGame::Sm3dlPicaHudViewportLinear drawHudLinear{};
+      if (hudTagSourcePtr != nullptr) {
+        const uint64_t ordinal = hudTagConsumedOrdinal++;
+        while (!pendingHudTags.empty() &&
+               (pendingHudTags.front().Epoch != hudTagSourceEpoch ||
+                pendingHudTags.front().DrawOrdinal < ordinal)) {
+          pendingHudTags.pop_front();
+        }
+        if (!pendingHudTags.empty() &&
+            pendingHudTags.front().Epoch == hudTagSourceEpoch &&
+            pendingHudTags.front().DrawOrdinal == ordinal) {
+          const auto &tag = pendingHudTags.front();
+          if (tag.ExpectedViewport.CornerX == draw.State.Viewport.CornerX &&
+              tag.ExpectedViewport.CornerY == draw.State.Viewport.CornerY &&
+              tag.ExpectedViewport.HalfWidth == draw.State.Viewport.HalfWidth &&
+              tag.ExpectedViewport.HalfHeight == draw.State.Viewport.HalfHeight) {
+            drawHudLinear.Active = tag.Linear.Active;
+            drawHudLinear.Hideable = tag.Linear.Hideable;
+            drawHudLinear.MaxScale = tag.Linear.MaxScale;
+            drawHudLinear.RefHalfWidth = tag.Linear.RefHalfWidth;
+            drawHudLinear.RefHalfHeight = tag.Linear.RefHalfHeight;
+            drawHudLinear.RefCornerX = tag.Linear.RefCornerX;
+            drawHudLinear.RefCornerY = tag.Linear.RefCornerY;
+            drawHudLinear.SlopeHalfWidth = tag.Linear.SlopeHalfWidth;
+            drawHudLinear.SlopeHalfHeight = tag.Linear.SlopeHalfHeight;
+            drawHudLinear.SlopeCornerX = tag.Linear.SlopeCornerX;
+            drawHudLinear.SlopeCornerY = tag.Linear.SlopeCornerY;
+          }
+          pendingHudTags.pop_front();
+        }
+      }
       if (memoryFillIndex < memoryFills.size() &&
           memoryFills[memoryFillIndex].BeforeDrawSubmissionId <= draw.Id) {
         pauseBatchPlanTimer();
@@ -4697,9 +4846,10 @@ void NativeA32WindowSession::RunGuestRefresh(
           batchPlanSpanActive = true;
         }
         if (!suppressNativeFrontendBackdropDraw) {
+          auto &capturedPlan = picaPresentationScheduler.CaptureInPlace();
           picaPlanBuilder.FillDeferredPlan(
-              deferredPlans, drawIndex,
-              picaPresentationScheduler.CaptureInPlace());
+              deferredPlans, drawIndex, capturedPlan);
+          capturedPlan.HudViewportLinear = drawHudLinear;
         }
         if (suppressNativeFrontendBackdropDraw) {
           picaStats.NativeMenuBackdropDrawOmissionCount +=
@@ -4718,6 +4868,7 @@ void NativeA32WindowSession::RunGuestRefresh(
         throw std::runtime_error("native PICA Vulkan plan failed: " +
                                  error);
       }
+      plan.HudViewportLinear = drawHudLinear;
       phaseTiming.PicaPlanSeconds += FastSecondsSince(drawPhaseStart);
       if (deferredPlans == nullptr) {
         picaSemanticTrace.RecordDraw(
@@ -5242,6 +5393,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
   StarboardCtr::HdRumble::TickHostFrame(1.0F / 60.0F);
   (void)RenderWaitClock().Take();
   retiredVisualFrame.reset();
+  gPresentedTimestamps.PushNow();
   ObservePresentCadence(presentedKind);
   ObserveFrameSpike(presentedKind, false, pacerWaitSeconds * 1000.0,
                     spikeGuestFrame, false);
@@ -5404,8 +5556,18 @@ void NativeA32WindowSession::PresentVisualFrame(
         } else if (supersededFrames != nullptr || !guestInterpolationEnabled) {
           PublishPendingPrePrepare(nullptr);
         }
+        const bool livePreviewMenuPaused =
+            Sm3dlNativeGame::SettingsMenuRuntime::IsOpen() &&
+            Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame();
+        const uint64_t liveDisplayRev =
+            Sm3dlNativeGame::SettingsMenuRuntime::LiveDisplayRevision();
+        const float liveHudScale =
+            Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
+        const bool liveHideHud =
+            Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn();
         renderStream.Submit([&, topSelection, topPresentRect, completedFrame, supersededFrames,
                              frameActors,
+                             livePreviewMenuPaused, liveDisplayRev, liveHudScale, liveHideHud,
                              presentationElapsedSeconds,
                              visualInterpolationAlpha, frameCount = frameCount,
                              guestReferences =
@@ -5571,13 +5733,12 @@ void NativeA32WindowSession::PresentVisualFrame(
                 presentedVisualSample = true;
               }
               // Direct gameplay modes retain no cross-frame matching
-              // history. The scheduler keeps only the executed scanout
-              // snapshot needed if presentation temporarily outruns
-              // simulation.
+              // history, keeping only the latest frame so live display
+              // previews behind the paused Settings menu work in 30 FPS too.
               preparedVisualTransition.Reset();
               previousVisualFrame.reset();
               retiredVisualFrame.reset();
-              latestVisualFrame.reset();
+              latestVisualFrame = std::move(currentVisualFrame);
               latestVisualTransitionContinuous = false;
             } else {
               bool resynchronizeVisualNamespace =
@@ -5779,11 +5940,94 @@ void NativeA32WindowSession::PresentVisualFrame(
             }
           }
         }
+        static uint64_t lastPresentedFrameSequence = 0U;
+        static uint64_t lastPresentedLiveDisplayRev = 0U;
+        static float lastPresentedHudScale = -1.0F;
+        static bool lastPresentedHideHud = false;
+        static bool livePreviewActiveOnCurrentFrame = false;
+        if (!latestVisualFrame.has_value()) {
+          livePreviewActiveOnCurrentFrame = false;
+        }
+        if (selectedNewVisualFrame && presentedVisualSample &&
+            latestVisualFrame.has_value()) {
+          lastPresentedFrameSequence = latestVisualFrame->Sequence;
+          lastPresentedLiveDisplayRev = liveDisplayRev;
+          lastPresentedHudScale = liveHudScale;
+          lastPresentedHideHud = liveHideHud;
+          livePreviewActiveOnCurrentFrame = false;
+        }
         if (!selectedNewVisualFrame && !presentedVisualSample &&
+            livePreviewMenuPaused && latestVisualFrame.has_value()) {
+          const bool livePreviewSettingsChanged =
+              lastPresentedFrameSequence != latestVisualFrame->Sequence ||
+              liveDisplayRev != lastPresentedLiveDisplayRev ||
+              std::fabs(liveHudScale - lastPresentedHudScale) > 1.0e-4F ||
+              liveHideHud != lastPresentedHideHud;
+          if (livePreviewSettingsChanged) {
+            static std::vector<std::pair<Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan *,
+                                         Sm3dlNativeGame::Sm3dlPicaScissorState>>
+                savedPreviewScissors;
+            struct ScissorRestoreGuard {
+              std::vector<std::pair<Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan *,
+                                    Sm3dlNativeGame::Sm3dlPicaScissorState>> &Saved;
+              ~ScissorRestoreGuard() {
+                for (const auto &[planPtr, scissor] : Saved) {
+                  planPtr->State.Scissor = scissor;
+                }
+                Saved.clear();
+              }
+            } restorePreviewScissors{savedPreviewScissors};
+            auto &previewSample = visualFrameStepViewScratch;
+            if (Sm3dlNativeGame::ViewSm3dlPicaVisualFrameForHudPreview(
+                    *latestVisualFrame, liveHudScale, liveHideHud,
+                    previewSample, savedPreviewScissors)) {
+              const auto previewTemporalSample =
+                  Fast::Sm3dl::BuildNativeFrameTemporalSample(
+                      frameCompositionPolicy,
+                      Fast::Sm3dl::NativeFrameTemporalSampleKind::Authoritative,
+                      latestVisualFrame->Sequence, latestVisualFrame->Sequence,
+                      visualContinuityEpoch, 1.0F,
+                      static_cast<float>(presentationElapsedSeconds));
+              ApplyPresentRect(previewSample.TopTransfer,
+                               gRenderThreadTopPresentRect);
+              ExecuteVisualSample(
+                  previewSample,
+                  Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::
+                      RepeatedFrame,
+                  true, previewTemporalSample,
+                  presentationRenderTargetNamespace);
+              lastPresentedFrameSequence = latestVisualFrame->Sequence;
+              lastPresentedLiveDisplayRev = liveDisplayRev;
+              lastPresentedHudScale = liveHudScale;
+              lastPresentedHideHud = liveHideHud;
+              livePreviewActiveOnCurrentFrame = true;
+              presentedVisualSample = true;
+            }
+          }
+        }
+        if (!selectedNewVisualFrame && !presentedVisualSample &&
+            !livePreviewActiveOnCurrentFrame &&
             InBetweenVisualSampleReady()) {
           presentedVisualSample = PresentInBetweenVisualSample(
               presentationElapsedSeconds, visualInterpolationAlpha,
               reducedRefusedThisFrame);
+        }
+        if (!presentedVisualSample && livePreviewActiveOnCurrentFrame &&
+            lastPresentedVisual.has_value() &&
+            picaPresentationScheduler.HasSnapshot(
+                lastPresentedVisual->first, lastPresentedVisual->second)) {
+          const auto started = FastClockNow();
+          auto repeatTop = lastPresentedVisual->first;
+          ApplyPresentRect(repeatTop, topPresentRect);
+          if (!picaPresentationScheduler.PresentExisting(
+                  api, repeatTop, lastPresentedVisual->second, &renderError)) {
+            throw std::runtime_error(
+                "native top-screen live-preview scanout failed: " +
+                renderError);
+          }
+          rendererTiming->VisualReplaySeconds += FastSecondsSince(started);
+          ++visualStats.ReusedSnapshotPresentations;
+          presentedVisualSample = true;
         }
         if (!presentedVisualSample &&
             picaPresentationScheduler.HasSnapshot(

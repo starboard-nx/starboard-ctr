@@ -68,45 +68,45 @@ struct PresetSample {
 
     case HdRumblePreset::MicroTick: {
         const float env = std::sin(u * kPi);
-        return {0.09F * env, 165.0F, 0.26F * env, 330.0F};
+        return {0.09F * env, 165.0F, 0.19F * env, 330.0F};
     }
 
     case HdRumblePreset::CoinSparkle: {
         // Two crisp bright metallic pips mimicking a coin chime.
         if (u < 0.36F) {
             const float e = std::sin((u / 0.36F) * kPi);
-            return {0.08F * e, 175.0F, 0.30F * e, 360.0F};
+            return {0.08F * e, 175.0F, 0.22F * e, 360.0F};
         }
         if (u < 0.46F) {
             return {};
         }
         const float e = std::sin(((u - 0.46F) / 0.54F) * kPi);
-        return {0.12F * e, 195.0F, 0.38F * e, 480.0F};
+        return {0.11F * e, 195.0F, 0.28F * e, 480.0F};
     }
 
     case HdRumblePreset::LightTap: {
         const float env = (u < 0.20F) ? (u / 0.20F) : fadeOut / 0.80F;
-        return {0.24F * env, Lerp(170.0F, 135.0F, u),
-                0.20F * env, Lerp(310.0F, 240.0F, u)};
+        return {0.22F * env, Lerp(170.0F, 135.0F, u),
+                0.15F * env, Lerp(310.0F, 240.0F, u)};
     }
 
     case HdRumblePreset::CrispSnap: {
         const float attack = (u < 0.15F) ? (u / 0.15F) : 1.0F;
         const float env = attack * std::pow(fadeOut, 1.35F);
-        return {0.28F * env, Lerp(175.0F, 130.0F, u),
-                0.52F * env, Lerp(410.0F, 250.0F, u)};
+        return {0.26F * env, Lerp(175.0F, 130.0F, u),
+                0.36F * env, Lerp(410.0F, 250.0F, u)};
     }
 
     case HdRumblePreset::MediumImpact: {
         const float env = (u < 0.12F) ? (u / 0.12F) : std::pow(1.0F - (u - 0.12F) / 0.88F, 1.3F);
-        return {0.56F * env, Lerp(150.0F, 105.0F, u),
-                0.38F * env, Lerp(310.0F, 195.0F, u)};
+        return {0.52F * env, Lerp(150.0F, 105.0F, u),
+                0.28F * env, Lerp(310.0F, 195.0F, u)};
     }
 
     case HdRumblePreset::HeavyThud: {
         const float env = (u < 0.10F) ? (u / 0.10F) : std::pow(1.0F - (u - 0.10F) / 0.90F, 1.4F);
-        return {0.82F * env, Lerp(128.0F, 72.0F, u),
-                0.44F * env, Lerp(250.0F, 135.0F, u)};
+        return {0.76F * env, Lerp(128.0F, 72.0F, u),
+                0.32F * env, Lerp(250.0F, 135.0F, u)};
     }
 
     case HdRumblePreset::BreakShatter: {
@@ -116,8 +116,8 @@ struct PresetSample {
             ? std::pow(1.0F - (u - 0.32F) / 0.68F, 1.2F) *
                   (0.65F + 0.35F * std::sin(u * 6.0F * kPi))
             : 0.0F;
-        const float lowEnv = std::max(0.62F * crack, 0.42F * rubble);
-        const float highEnv = std::max(0.58F * crack, 0.48F * rubble);
+        const float lowEnv = std::max(0.58F * crack, 0.38F * rubble);
+        const float highEnv = std::max(0.42F * crack, 0.34F * rubble);
         return {lowEnv, Lerp(145.0F, 95.0F, u),
                 highEnv, Lerp(380.0F, 210.0F, u)};
     }
@@ -125,8 +125,8 @@ struct PresetSample {
     case HdRumblePreset::Explosion: {
         const float env = (u < 0.08F) ? (u / 0.08F) : std::pow(1.0F - (u - 0.08F) / 0.92F, 1.55F);
         const float flutter = 0.85F + 0.15F * std::sin(u * 9.0F * kPi);
-        return {0.94F * env * flutter, Lerp(100.0F, 54.0F, u),
-                0.60F * env * flutter, Lerp(220.0F, 110.0F, u)};
+        return {0.88F * env * flutter, Lerp(100.0F, 54.0F, u),
+                0.44F * env * flutter, Lerp(220.0F, 110.0F, u)};
     }
 
     case HdRumblePreset::DamageHit: {
@@ -137,46 +137,46 @@ struct PresetSample {
         } else if (u >= 0.52F) {
             env = 0.85F * std::sin(((u - 0.52F) / 0.48F) * kPi);
         }
-        return {0.74F * env, Lerp(115.0F, 82.0F, u),
-                0.64F * env, Lerp(285.0F, 185.0F, u)};
+        return {0.68F * env, Lerp(115.0F, 82.0F, u),
+                0.44F * env, Lerp(285.0F, 185.0F, u)};
     }
 
     case HdRumblePreset::PowerUpSweep: {
         const float env = std::sin(u * kPi);
         const float shimmer = 0.80F + 0.20F * std::sin(u * 8.0F * kPi);
-        return {0.42F * env, Lerp(130.0F, 215.0F, u),
-                0.48F * env * shimmer, Lerp(260.0F, 510.0F, u)};
+        return {0.38F * env, Lerp(130.0F, 215.0F, u),
+                0.34F * env * shimmer, Lerp(260.0F, 510.0F, u)};
     }
 
     case HdRumblePreset::GoalFanfare: {
         if (u < 0.28F) {
             const float e = std::sin((u / 0.28F) * kPi);
-            return {0.62F * e, 140.0F, 0.44F * e, 300.0F};
+            return {0.56F * e, 140.0F, 0.32F * e, 300.0F};
         }
         if (u < 0.38F) {
             return {};
         }
         const float v = (u - 0.38F) / 0.62F;
         const float e = std::sin(v * kPi);
-        return {0.48F * e, Lerp(145.0F, 210.0F, v),
-                0.52F * e, Lerp(290.0F, 480.0F, v)};
+        return {0.44F * e, Lerp(145.0F, 210.0F, v),
+                0.38F * e, Lerp(290.0F, 480.0F, v)};
     }
 
     case HdRumblePreset::WallClink: {
-        return {0.26F * smoothDecay, 165.0F,
-                0.56F * smoothDecay, Lerp(470.0F, 340.0F, u)};
+        return {0.24F * smoothDecay, 165.0F,
+                0.38F * smoothDecay, Lerp(470.0F, 340.0F, u)};
     }
 
     case HdRumblePreset::WarpShimmer: {
         const float env = std::sin(u * kPi);
         const float wave = 0.5F + 0.5F * std::sin(u * 6.0F * kPi);
-        return {0.32F * env * (0.7F + 0.3F * wave), Lerp(145.0F, 195.0F, u),
-                0.36F * env * (0.6F + 0.4F * wave), Lerp(300.0F, 420.0F, u)};
+        return {0.30F * env * (0.7F + 0.3F * wave), Lerp(145.0F, 195.0F, u),
+                0.26F * env * (0.6F + 0.4F * wave), Lerp(300.0F, 420.0F, u)};
     }
 
     case HdRumblePreset::SettingsConfirm: {
         const float env = std::sin(u * kPi);
-        return {0.22F * env, 160.0F, 0.34F * env, 320.0F};
+        return {0.22F * env, 160.0F, 0.26F * env, 320.0F};
     }
 
     case HdRumblePreset::SoftLand: {
@@ -184,7 +184,7 @@ struct PresetSample {
                               ? (u / 0.14F)
                               : std::pow(1.0F - (u - 0.14F) / 0.86F, 1.35F);
         return {0.34F * env, Lerp(155.0F, 105.0F, u),
-                0.24F * env, Lerp(290.0F, 180.0F, u)};
+                0.18F * env, Lerp(290.0F, 180.0F, u)};
     }
     }
     return {};
@@ -228,12 +228,19 @@ struct PresetSample {
 }
 
 struct RuntimeState {
+    static constexpr size_t kMaxDspBatchEvents = 48U;
+
     std::mutex Mutex;
     HdRumbleMixer Mixer;
     std::atomic<uint8_t> StrengthAtomic{static_cast<uint8_t>(RumbleStrength::Normal)};
     std::atomic<int> DebugLevelAtomic{0};
+    std::atomic<bool> GameplaySuppressedAtomic{false};
+    std::atomic<uint64_t> DspFrameCounterAtomic{0U};
     // -1 = unknown, 0 = external No1 controller, 1 = handheld rails.
     std::atomic<int> PreferHandheldAtomic{-1};
+    std::mutex DspBatchMutex;
+    std::array<DspVoiceStartInfo, kMaxDspBatchEvents> PendingDspEvents{};
+    std::atomic<size_t> PendingDspCount{0U};
     bool Configured = false;
     bool NeedsReinit = false;
 
@@ -251,6 +258,7 @@ struct RuntimeState {
     };
 
     uint32_t SwitchTickCount = 0U;
+    int LastOperationMode = -1;
     DeviceGroup Handheld{};
     DeviceGroup FullKey{};
     DeviceGroup JoyDual{};
@@ -401,6 +409,15 @@ struct RuntimeState {
 
     void SendToSwitchLocked(const HdRumbleFrame& frame) noexcept {
         ++SwitchTickCount;
+        const int opMode = static_cast<int>(appletGetOperationMode());
+        if (LastOperationMode == static_cast<int>(AppletOperationMode_Console) &&
+            opMode == static_cast<int>(AppletOperationMode_Handheld)) {
+            // Undocking resets controller preference so attached rails become
+            // the default rumble target again until an external pad is used.
+            PreferHandheldAtomic.store(-1, std::memory_order_relaxed);
+        }
+        LastOperationMode = opMode;
+
         if (NeedsReinit) {
             NeedsReinit = false;
             ResetGroupState(Handheld);
@@ -429,8 +446,6 @@ struct RuntimeState {
         const bool joyDualConn = IsJoyDualConnected();
         const bool joyLeftConn = IsJoyLeftConnected();
         const bool joyRightConn = IsJoyRightConnected();
-        const bool anyNo1Conn =
-            fullKeyConn || joyDualConn || joyLeftConn || joyRightConn;
 
         // Clear cached handles for disconnected inactive controllers so
         // reattaching or re-pairing re-initializes cleanly on next active cue.
@@ -495,8 +510,7 @@ struct RuntimeState {
                 (void)tryHandheld();
             }
         } else {
-            if (appletGetOperationMode() == AppletOperationMode_Handheld &&
-                hhConn && !anyNo1Conn) {
+            if (opMode == static_cast<int>(AppletOperationMode_Handheld) && hhConn) {
                 if (!tryHandheld()) {
                     (void)tryNo1();
                 }
@@ -583,11 +597,11 @@ RumbleStrength ParseRumbleStrength(std::string_view text) noexcept {
 float RumbleStrengthGain(RumbleStrength strength) noexcept {
     switch (strength) {
     case RumbleStrength::Off:    return 0.0F;
-    case RumbleStrength::Light:  return 0.45F;
-    case RumbleStrength::Normal: return 0.75F;
-    case RumbleStrength::Strong: return 1.00F;
+    case RumbleStrength::Light:  return 0.30F;
+    case RumbleStrength::Normal: return 0.55F;
+    case RumbleStrength::Strong: return 0.88F;
     }
-    return 0.75F;
+    return 0.55F;
 }
 
 const char* HdRumblePresetName(HdRumblePreset preset) noexcept {
@@ -653,14 +667,14 @@ bool ComputeStereoHapticGains(
     const float gl = std::isfinite(dspGainLeft) ? std::fabs(dspGainLeft) : 0.0F;
     const float gr = std::isfinite(dspGainRight) ? std::fabs(dspGainRight) : 0.0F;
     const float peak = std::max(gl, gr);
-    if (peak < 0.012F || !(ruleGainScale > 0.0F)) {
+    if (peak < 0.025F || !(ruleGainScale > 0.0F)) {
         if (outLeft != nullptr) *outLeft = 0.0F;
         if (outRight != nullptr) *outRight = 0.0F;
         return false;
     }
     // Distance attenuation curve calibrated for quadratic 3DS sound-archive
     // voice volumes: deliver crisp near-field punch while tapering distant SFX.
-    const float distanceScale = std::clamp(std::sqrt(peak / 0.22F), 0.38F, 1.0F);
+    const float distanceScale = std::clamp(std::sqrt(peak / 0.22F), 0.22F, 1.0F);
     // Preserve clear Left/Right tactile panning while keeping a subtle 0.35
     // cross-feed floor so handheld / Pro Controller feels cohesive.
     const float normL = gl / peak;
@@ -697,7 +711,8 @@ bool HdRumbleMixer::Trigger(HdRumblePreset preset,
                             float rightGain,
                             uint64_t cooldownKey,
                             uint16_t cooldownMs,
-                            bool allowWhilePaused) noexcept {
+                            bool allowWhilePaused,
+                            double cooldownTimestampSec) noexcept {
     if (mStrength == RumbleStrength::Off || preset == HdRumblePreset::None) {
         return false;
     }
@@ -714,18 +729,23 @@ bool HdRumbleMixer::Trigger(HdRumblePreset preset,
         return false;
     }
 
+    const double nowSec =
+        (std::isfinite(cooldownTimestampSec) && cooldownTimestampSec >= 0.0)
+            ? cooldownTimestampSec
+            : mNowSeconds;
     if (cooldownKey != 0U && cooldownMs > 0U) {
         const double windowSec = static_cast<double>(cooldownMs) * 0.001;
         for (auto& slot : mCooldowns) {
             if (slot.Key == cooldownKey) {
-                if ((mNowSeconds - slot.LastTriggerSec) < windowSec) {
+                const double elapsed = nowSec - slot.LastTriggerSec;
+                if (elapsed >= 0.0 && elapsed < windowSec - 1.0e-6) {
                     return false;
                 }
-                slot.LastTriggerSec = mNowSeconds;
+                slot.LastTriggerSec = nowSec;
                 goto allocate_voice;
             }
         }
-        mCooldowns[mNextCooldownSlot] = {cooldownKey, mNowSeconds};
+        mCooldowns[mNextCooldownSlot] = {cooldownKey, nowSec};
         mNextCooldownSlot = (mNextCooldownSlot + 1U) % mCooldowns.size();
     }
 
@@ -760,19 +780,32 @@ allocate_voice:
 
 bool HdRumbleMixer::TriggerDspRule(const DspHapticRule& rule,
                                    float leftGain,
-                                   float rightGain) noexcept {
+                                   float rightGain,
+                                   double dspTimestampSec) noexcept {
+    const double nowSec =
+        (std::isfinite(dspTimestampSec) && dspTimestampSec >= 0.0)
+            ? dspTimestampSec
+            : mNowSeconds;
     if ((rule.Flags & kDspHapticFlagDisarmLanding) != 0U) {
-        mLandingArmed = false;
         if (rule.Preset == HdRumblePreset::None) {
-            mLastFootstepSec = mNowSeconds;
+            // Takeoff grace window: a trailing right footstep immediately after
+            // jump takeoff must not disarm the freshly armed jump latch.
+            const double sinceArm = nowSec - mLandingArmedSec;
+            if (!mLandingArmed || sinceArm >= kLandingTakeoffGraceSec || sinceArm < 0.0) {
+                mLandingArmed = false;
+            }
+            mLastFootstepSec = nowSec;
             return false;
         }
+        mLandingArmed = false;
     }
     if ((rule.Flags & kDspHapticFlagConsumeLanding) != 0U) {
-        const double sinceArm = mNowSeconds - mLandingArmedSec;
-        const bool armedValid = mLandingArmed && sinceArm >= 0.08 && sinceArm <= 4.5;
+        const double sinceArm = nowSec - mLandingArmedSec;
+        const bool armedValid = mLandingArmed &&
+                                sinceArm >= kLandingMinAirtimeSec &&
+                                sinceArm <= kLandingMaxAirtimeSec;
         if (!armedValid) {
-            if (mLandingArmed && sinceArm > 4.5) {
+            if (mLandingArmed && (sinceArm > kLandingMaxAirtimeSec || sinceArm < 0.0)) {
                 mLandingArmed = false;
             }
             return false;
@@ -781,9 +814,61 @@ bool HdRumbleMixer::TriggerDspRule(const DspHapticRule& rule,
     }
     if ((rule.Flags & kDspHapticFlagArmLanding) != 0U) {
         mLandingArmed = true;
-        mLandingArmedSec = mNowSeconds;
+        mLandingArmedSec = nowSec;
     }
-    return Trigger(rule.Preset, leftGain, rightGain, rule.WaveformHash, rule.CooldownMs, false);
+    return Trigger(rule.Preset, leftGain, rightGain, rule.WaveformHash,
+                   rule.CooldownMs, false, dspTimestampSec);
+}
+
+size_t HdRumbleMixer::ProcessDspTickBatch(std::span<const DspTickRuleEvent> events,
+                                          double dspTimestampSec,
+                                          uint64_t* outTriggeredMask) noexcept {
+    if (outTriggeredMask != nullptr) {
+        *outTriggeredMask = 0ULL;
+    }
+    if (events.empty()) {
+        return 0U;
+    }
+    size_t started = 0U;
+    const auto dispatchPhase = [&](int phase) noexcept {
+        for (size_t i = 0U; i < events.size(); ++i) {
+            const auto& ev = events[i];
+            const bool isHeavyDisarm =
+                ev.Rule.Preset != HdRumblePreset::None &&
+                (ev.Rule.Flags & kDspHapticFlagDisarmLanding) != 0U;
+            const bool isConsume =
+                (ev.Rule.Flags & kDspHapticFlagConsumeLanding) != 0U;
+            const bool isSilentDisarm =
+                ev.Rule.Preset == HdRumblePreset::None &&
+                (ev.Rule.Flags & kDspHapticFlagDisarmLanding) != 0U;
+            int eventPhase = 3;
+            if (isHeavyDisarm) {
+                eventPhase = 0;
+            } else if (isConsume) {
+                eventPhase = 1;
+            } else if (isSilentDisarm) {
+                eventPhase = 2;
+            }
+            if (eventPhase != phase) {
+                continue;
+            }
+            if (TriggerDspRule(ev.Rule, ev.LeftGain, ev.RightGain, dspTimestampSec)) {
+                ++started;
+                if (outTriggeredMask != nullptr && i < 64U) {
+                    *outTriggeredMask |= (uint64_t{1U} << i);
+                }
+            }
+        }
+    };
+    // Deterministic same-tick ordering:
+    // 0: heavy disarms (e.g. Ground Pound supersedes SoftLand)
+    // 1: ConsumeLanding (e.g. LandS runs BEFORE Preset::None footsteps disarm)
+    // 2: Preset::None disarms (e.g. FootNoteR)
+    // 3: ArmLanding jumps and all other normal cues
+    for (int phase = 0; phase < 4; ++phase) {
+        dispatchPhase(phase);
+    }
+    return started;
 }
 
 HdRumbleFrame HdRumbleMixer::Advance(float dtSeconds) noexcept {
@@ -874,7 +959,7 @@ HdRumbleFrame HdRumbleMixer::Advance(float dtSeconds) noexcept {
         std::max(leftLowMax, leftHighMax),
         std::max(rightLowMax, rightHighMax));
     const float floorThreshold = 0.015F * strengthGain;
-    const float minTactile = 0.085F * strengthGain;
+    const float minTactile = 0.050F * strengthGain;
     if (framePeak > floorThreshold && framePeak < minTactile) {
         const float boost = minTactile / framePeak;
         leftLowMax *= boost;
@@ -958,6 +1043,30 @@ void SetPaused(bool paused) noexcept {
 #endif
 }
 
+void SetGameplaySuppressed(bool suppressed) noexcept {
+    auto& st = State();
+    const bool prev =
+        st.GameplaySuppressedAtomic.exchange(suppressed, std::memory_order_acq_rel);
+    if (suppressed && !prev) {
+        {
+            std::lock_guard batchLock(st.DspBatchMutex);
+            st.PendingDspCount.store(0U, std::memory_order_release);
+        }
+        std::lock_guard lock(st.Mutex);
+        st.Mixer.DisarmLanding();
+    }
+}
+
+bool GameplaySuppressed() noexcept {
+    const auto& st = State();
+    if (st.GameplaySuppressedAtomic.load(std::memory_order_acquire)) {
+        return true;
+    }
+    const auto& hooks = GetTitleHooks();
+    return hooks.IsGameplayHapticsSuppressed != nullptr &&
+           hooks.IsGameplayHapticsSuppressed();
+}
+
 void SetDebugLevel(int level) noexcept {
     State().DebugLevelAtomic.store(std::clamp(level, 0, 2), std::memory_order_relaxed);
 }
@@ -975,11 +1084,17 @@ bool ShouldObserveDspVoices() noexcept {
         RumbleStrength::Off) {
         return false;
     }
+    if (GameplaySuppressed()) {
+        return false;
+    }
     return !GetTitleHooks().DspHaptics.empty();
 }
 
 void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
     const int debugLevel = State().DebugLevelAtomic.load(std::memory_order_relaxed);
+    if (GameplaySuppressed()) {
+        return;
+    }
     const auto rules = GetTitleHooks().DspHaptics;
     const DspHapticRule* rule = LookupDspHapticRule(rules, info.WaveformHash);
     if (rule == nullptr) {
@@ -999,7 +1114,7 @@ void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
         if ((rule->Flags & (kDspHapticFlagDisarmLanding | kDspHapticFlagArmLanding)) != 0U) {
             auto& st = State();
             std::lock_guard lock(st.Mutex);
-            (void)st.Mixer.TriggerDspRule(*rule, 0.0F, 0.0F);
+            (void)st.Mixer.TriggerDspRule(*rule, 0.0F, 0.0F, info.DspTimestampSec);
         }
         return;
     }
@@ -1008,6 +1123,13 @@ void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
     float rightGain = 0.0F;
     if (!ComputeStereoHapticGains(info.GainLeft, info.GainRight, rule->GainScale,
                                   &leftGain, &rightGain)) {
+        // Still arm landing on quiet/early jump voice frames even when the
+        // jump voice itself is below the audible rumble threshold.
+        if ((rule->Flags & kDspHapticFlagArmLanding) != 0U) {
+            auto& st = State();
+            std::lock_guard lock(st.Mutex);
+            (void)st.Mixer.TriggerDspRule(*rule, 0.0F, 0.0F, info.DspTimestampSec);
+        }
         return;
     }
 
@@ -1015,7 +1137,7 @@ void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
     bool triggered = false;
     {
         std::lock_guard lock(st.Mutex);
-        triggered = st.Mixer.TriggerDspRule(*rule, leftGain, rightGain);
+        triggered = st.Mixer.TriggerDspRule(*rule, leftGain, rightGain, info.DspTimestampSec);
     }
     if (debugLevel >= 1 && triggered) {
         std::fprintf(stderr,
@@ -1025,6 +1147,129 @@ void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
                      leftGain, rightGain, info.GainLeft, info.GainRight,
                      static_cast<unsigned>(info.SampleLength));
     }
+}
+
+void OnDspVoiceEvent(const DspVoiceStartInfo& info) noexcept {
+    auto& st = State();
+    if (GameplaySuppressed() && st.DebugLevelAtomic.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard lock(st.DspBatchMutex);
+    const size_t idx = st.PendingDspCount.load(std::memory_order_relaxed);
+    if (idx < st.PendingDspEvents.size()) {
+        st.PendingDspEvents[idx] = info;
+        st.PendingDspCount.store(idx + 1U, std::memory_order_release);
+    }
+}
+
+void FlushDspTick() noexcept {
+    auto& st = State();
+    const uint64_t frameIndex =
+        st.DspFrameCounterAtomic.fetch_add(1U, std::memory_order_relaxed) + 1U;
+    if (st.PendingDspCount.load(std::memory_order_acquire) == 0U) {
+        return;
+    }
+
+    std::array<DspVoiceStartInfo, RuntimeState::kMaxDspBatchEvents> localEvents{};
+    size_t localCount = 0U;
+    {
+        std::lock_guard batchLock(st.DspBatchMutex);
+        localCount = std::min(st.PendingDspCount.load(std::memory_order_relaxed),
+                              localEvents.size());
+        for (size_t i = 0U; i < localCount; ++i) {
+            localEvents[i] = st.PendingDspEvents[i];
+        }
+        st.PendingDspCount.store(0U, std::memory_order_release);
+    }
+    if (localCount == 0U) {
+        return;
+    }
+
+    if (GameplaySuppressed()) {
+        std::lock_guard lock(st.Mutex);
+        st.Mixer.DisarmLanding();
+        return;
+    }
+
+    const int debugLevel = st.DebugLevelAtomic.load(std::memory_order_relaxed);
+    const auto rules = GetTitleHooks().DspHaptics;
+    std::array<DspTickRuleEvent, RuntimeState::kMaxDspBatchEvents> matched{};
+    std::array<size_t, RuntimeState::kMaxDspBatchEvents> matchedSourceIdx{};
+    size_t matchedCount = 0U;
+
+    for (size_t i = 0U; i < localCount; ++i) {
+        const auto& info = localEvents[i];
+        const DspHapticRule* rule = LookupDspHapticRule(rules, info.WaveformHash);
+        if (rule == nullptr) {
+            if (debugLevel >= 2 && info.SampleLength > 0U && info.SampleLength <= 262144U) {
+                std::fprintf(stderr,
+                             "[hd_rumble] unmatched hash=0x%016llx fmt=%u len=%u loop=%u gL=%.2f gR=%.2f rate=%.2f\n",
+                             static_cast<unsigned long long>(info.WaveformHash),
+                             static_cast<unsigned>(info.Format),
+                             static_cast<unsigned>(info.SampleLength),
+                             info.IsLooping ? 1U : 0U,
+                             info.GainLeft, info.GainRight, info.RateMultiplier);
+            }
+            continue;
+        }
+        if (rule->Preset == HdRumblePreset::None) {
+            if ((rule->Flags & (kDspHapticFlagDisarmLanding | kDspHapticFlagArmLanding)) != 0U) {
+                matched[matchedCount] = {*rule, 0.0F, 0.0F};
+                matchedSourceIdx[matchedCount] = i;
+                ++matchedCount;
+            }
+            continue;
+        }
+        float leftGain = 0.0F;
+        float rightGain = 0.0F;
+        if (ComputeStereoHapticGains(info.GainLeft, info.GainRight, rule->GainScale,
+                                     &leftGain, &rightGain)) {
+            matched[matchedCount] = {*rule, leftGain, rightGain};
+            matchedSourceIdx[matchedCount] = i;
+            ++matchedCount;
+        } else if ((rule->Flags & kDspHapticFlagArmLanding) != 0U) {
+            // Always arm landing even if jump voice gain is below audible threshold.
+            matched[matchedCount] = {*rule, 0.0F, 0.0F};
+            matchedSourceIdx[matchedCount] = i;
+            ++matchedCount;
+        }
+    }
+
+    if (matchedCount == 0U) {
+        return;
+    }
+
+    const double dspTimestampSec =
+        static_cast<double>(frameIndex) * HdRumbleMixer::kDspFrameSeconds;
+    uint64_t triggeredMask = 0ULL;
+    {
+        std::lock_guard lock(st.Mutex);
+        (void)st.Mixer.ProcessDspTickBatch(
+            std::span<const DspTickRuleEvent>(matched.data(), matchedCount),
+            dspTimestampSec, &triggeredMask);
+    }
+
+    if (debugLevel >= 1 && triggeredMask != 0ULL) {
+        for (size_t i = 0U; i < matchedCount && i < 64U; ++i) {
+            if ((triggeredMask & (uint64_t{1U} << i)) == 0ULL) {
+                continue;
+            }
+            const auto& ev = matched[i];
+            const auto& info = localEvents[matchedSourceIdx[i]];
+            std::fprintf(stderr,
+                         "[hd_rumble] cue=%s hash=0x%016llx L=%.2f R=%.2f (gL=%.2f gR=%.2f len=%u)\n",
+                         HdRumblePresetName(ev.Rule.Preset),
+                         static_cast<unsigned long long>(info.WaveformHash),
+                         ev.LeftGain, ev.RightGain, info.GainLeft, info.GainRight,
+                         static_cast<unsigned>(info.SampleLength));
+        }
+    }
+}
+
+double CurrentDspTimestampSeconds() noexcept {
+    return static_cast<double>(
+               State().DspFrameCounterAtomic.load(std::memory_order_relaxed)) *
+           HdRumbleMixer::kDspFrameSeconds;
 }
 
 void TriggerPreset(HdRumblePreset preset,
@@ -1059,6 +1304,10 @@ void TickHostFrame(float dtSeconds) noexcept {
 
 void Shutdown() noexcept {
     auto& st = State();
+    {
+        std::lock_guard batchLock(st.DspBatchMutex);
+        st.PendingDspCount.store(0U, std::memory_order_release);
+    }
     std::lock_guard lock(st.Mutex);
     st.Mixer.StopAll();
 #if defined(__SWITCH__)

@@ -9,7 +9,7 @@
 #include <utility>
 
 #if defined(__SWITCH__)
-#include <switch/arm/counter.h>
+#include <switch.h>
 #endif
 
 namespace Sm3dlNativeGame {
@@ -320,9 +320,13 @@ void CollectPredecodeJobs(const Sm3dlPicaVulkanDrawPlan& plan,
     }
 }
 
-void RunPredecodeJobs(std::vector<PredecodeJob>& jobs) {
+void RunPredecodeJobs(std::vector<PredecodeJob>& jobs,
+                      const std::atomic<bool>& stopRequested) {
     auto& cache = ::Fast::Sm3dl::SharedPicaPredecodeCache();
     for (auto& job : jobs) {
+        if (stopRequested.load(std::memory_order_relaxed)) {
+            break;
+        }
         cache.Put(job.Key, ::Fast::Sm3dl::DecodePicaTextureMips(
                                job.Key.Format, job.Key.Width, job.Key.Height,
                                job.MaxMipLevel, *job.Bytes));
@@ -393,12 +397,13 @@ bool Sm3dlPicaDeferredPlanBuilder::BuildSlotLockedUntimed(
 }
 
 void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
-    // Switch: 0x2E, one step below the render worker (0x2D), which in turn is
-    // below the game (0x2C) and audio (0x2B): if the two ever share a core
-    // the renderer preempts this prebuilding, and a plan it needs first it
-    // builds itself. Core 1 (layout fixed) or 1|2 (float), away from the
-    // render worker's core 2.
+    // Switch: place on the PicaPlan core mask, then match render priority
+    // (0x2D, still below game 0x2C and audio 0x2B) so texture predecode bursts
+    // during scene/intro loads are not starved behind PicaFrontend/Render.
     PlaceSwitchThread(SwitchThreadRole::PicaPlan);
+#if defined(__SWITCH__)
+    (void)svcSetThreadPriority(threadGetCurHandle(), 0x2D);
+#endif
     // Retains vector capacity across batches so finished submissions and
     // predecode job lists avoid per-batch heap allocation/destruction on hot paths.
     std::vector<Sm3dlPicaDrawSubmission> discardSubmissions;
@@ -472,8 +477,7 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
                                                  std::memory_order_release);
                     break;
                 }
-                if (!predecode.empty() ||
-                    mConsumerWaiting.load(std::memory_order_relaxed) != 0U ||
+                if (mConsumerWaiting.load(std::memory_order_relaxed) != 0U ||
                     mStopRequested.load(std::memory_order_relaxed) ||
                     batch.use_count() <= 2) {
                     break;
@@ -485,10 +489,6 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
                 nanoseconds += spent >= chunkBuilds ? spent : chunkBuilds;
             }
             buildLock.unlock();
-            // Outside the lock: the renderer may build or take plans meanwhile.
-            if (!predecode.empty()) {
-                RunPredecodeJobs(predecode);
-            }
         }
         mWorkerBuilds.fetch_add(builds, std::memory_order_relaxed);
         mWorkerNanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
@@ -501,8 +501,23 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
                 mQueue.pop_front();
             }
         }
+        const bool abandoned = batch && batch.use_count() <= 2;
         batch.reset();
         discardSubmissions.clear();
+        // Outside all locks and after every slot in the batch has been built
+        // (enabling O(1) whole-batch resolution on the render thread): decode
+        // all collected textures for the batch ahead of GPU upload at slightly
+        // lower priority (0x2E) on Horizon so Render/Shader compiles on core 2
+        // are never starved during heavy bursts.
+        if (!abandoned && !predecode.empty()) {
+#if defined(__SWITCH__)
+            (void)svcSetThreadPriority(threadGetCurHandle(), 0x2E);
+#endif
+            RunPredecodeJobs(predecode, mStopRequested);
+#if defined(__SWITCH__)
+            (void)svcSetThreadPriority(threadGetCurHandle(), 0x2D);
+#endif
+        }
         predecode.clear();
     }
 }

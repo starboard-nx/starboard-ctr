@@ -1315,6 +1315,360 @@ int main() {
         }
     }
 
+    // Fast Streaming Zstd v4 savestate verification:
+    // 1. Sparse 4 KiB page bitset roundtrip across large mostly-zero RAM,
+    //    overlay-patched zero pages, and non-4KiB-aligned region sizes.
+    // 2. Pass 1 metadata/header/compatibility corruption rejected with ZERO
+    //    RAM mutation and ZERO BeforeRestore invocation.
+    // 3. Corrupted Frame 2 (sparse RAM Zstd XXH64) rejected cleanly.
+    // 4. Single-pass in-place restore zeroes dirty skipped pages back to 0,
+    //    restores non-zero pages & overlays bit-exact, reuses heap buffers,
+    //    and hydrates via ReadNativeA32StateDocument.
+    {
+        const auto v4Root = root / "v4_fast_streaming";
+        const auto v4SaveDir = v4Root / "savedata";
+        const auto v4Path = v4Root / "fast-v4.sm3dlsav";
+        std::filesystem::create_directories(v4SaveDir);
+
+        const auto writeBin = [](const std::filesystem::path& p,
+                                 const std::vector<uint8_t>& data) {
+            std::filesystem::create_directories(p.parent_path());
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+            Require(static_cast<bool>(out), "write v4 fixture file");
+        };
+        const auto readBin = [](const std::filesystem::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+        };
+        const auto readWordLe = [](const std::vector<uint8_t>& buf,
+                                   size_t offset, size_t count) {
+            uint64_t value = 0U;
+            for (size_t i = 0U; i < count; ++i) {
+                value |= uint64_t{buf[offset + i]} << (8U * i);
+            }
+            return value;
+        };
+        const auto writeWordLe = [](std::vector<uint8_t>& buf, size_t offset,
+                                    size_t count, uint64_t value) {
+            for (size_t i = 0U; i < count; ++i) {
+                buf[offset + i] = static_cast<uint8_t>(value >> (8U * i));
+            }
+        };
+
+        const std::vector<uint8_t> v4SaveBytes{0x41U, 0x42U, 0x43U, 0x44U};
+        writeBin(v4SaveDir / "slot0.bin", v4SaveBytes);
+
+        Sm3dlNativePicaFrontend v4Frontend;
+        NativeA32CtrHostConfig v4HostConfig;
+        v4HostConfig.LinearHeapBaseAddress = 0x00200000U;
+        v4HostConfig.LinearHeapSize = 0x80000U;
+        v4HostConfig.HeapBaseAddress = 0x00400000U;
+        v4HostConfig.HeapSize = 0x1000U;
+        v4HostConfig.PicaFrontend = &v4Frontend;
+        v4HostConfig.SaveDataDirectory = v4SaveDir;
+        NativeA32CtrHostServices v4Host(v4HostConfig);
+        const sm3dl::recomp::a32::Registry v4Registry{};
+        NativeA32Process v4Process(v4Registry, v4Host);
+
+        Require(v4Process.MapRegion(
+                    {"code", 0x00100000U, 0x2000U, true, true, {}}, &error),
+                error);
+        Require(v4Process.MapRegion(
+                    {"sparse_heap", 0x00200000U, 0x80000U, true, false, {}},
+                    &error),
+                error);
+        Require(v4Process.MapRegion(
+                    {"tail", 0x00500000U, 0x1500U, true, false, {}}, &error),
+                error);
+        NativeA32PrimaryThreadConfig primaryCfg;
+        primaryCfg.EntryAddress = 0x00100000U;
+        primaryCfg.StackBaseAddress = 0x00300000U;
+        primaryCfg.StackSize = 0x2000U;
+        primaryCfg.TlsBaseAddress = 0x00304000U;
+        primaryCfg.TlsSize = 0x1000U;
+        primaryCfg.ThreadPointer = 0x00304000U;
+        primaryCfg.Argument0 = 0x11223344U;
+        primaryCfg.InitialCpsr = 0x60000010U;
+        primaryCfg.InitialFpscr = 0x03000000U;
+        primaryCfg.Priority = 0x28U;
+        Require(v4Process.CreatePrimaryThread(primaryCfg, &error), error);
+        v4Process.PrimaryThreadState().r[5] = 0xFACEB00CU;
+        v4Host.AdvanceSystemTicks(0x123456ULL);
+
+        // Populate only a sparse subset of pages across the 512 KiB heap
+        // (most 4 KiB pages stay all-zero so sparse skipping triggers heavily).
+        std::vector<uint8_t> initialSparseHeap(0x80000U, 0U);
+        for (const size_t page : {size_t{0U}, size_t{17U}, size_t{64U}, size_t{127U}}) {
+            const size_t base = page * 4096U;
+            for (size_t i = 0U; i < 4096U; ++i) {
+                initialSparseHeap[base + i] =
+                    static_cast<uint8_t>(((page * 19U) ^ (i * 7U) ^ 0x5AU) & 0xFFU);
+            }
+        }
+        Require(v4Process.Memory().WriteBytes(0x00200000U, initialSparseHeap),
+                "populate v4 sparse heap");
+        std::vector<uint8_t> initialTail(0x1500U, 0U);
+        initialTail[0x0020U] = 0x91U;
+        initialTail[0x14FFU] = 0x7EU; // inside final partial page (< 4096 bytes)
+        Require(v4Process.Memory().WriteBytes(0x00500000U, initialTail),
+                "populate v4 non-page-aligned region");
+        Require(v4Process.Memory().Write32(0x00100010U, 0xE12FFF1EU),
+                "populate v4 code word");
+
+        Sm3dlPicaPhysicalMemoryView v4PicaMemory(
+            v4Process.Memory(), {{0x20000000U, 0x00200000U, 0x80000U}});
+        Sm3dlNativePicaSubmissionQueue v4Submission(v4PicaMemory, true);
+        NativeA32DspHle v4Dsp({{0x20000000U, 0x00200000U, 0x80000U}});
+
+        NativeA32SavestateRuntimeState v4Runtime;
+        v4Runtime.FrameCount = 912U;
+        v4Runtime.RefreshTickRemainder = 7U;
+        v4Runtime.NextVblankTick = 0x44332211ULL;
+        v4Runtime.ProcessRunKind =
+            static_cast<uint32_t>(NativeA32ProcessRunKind::Yielded);
+        v4Runtime.GameplayClockAvailable = true;
+        v4Runtime.GameplayTiming = GameplayTimingMode::Native30Interpolated;
+        v4Runtime.GameplayClock = {55U, 27.0, 28.0};
+        // Overlay straddling page 31 -> page 32 (both originally all-zero in live RAM).
+        constexpr uint32_t kV4OverlayAddr = 0x00200000U + 31U * 4096U + 4000U;
+        std::vector<uint8_t> v4OverlayBytes(192U);
+        for (size_t i = 0U; i < v4OverlayBytes.size(); ++i) {
+            v4OverlayBytes[i] = static_cast<uint8_t>(0x3CU + (i & 0x7FU));
+        }
+        v4Runtime.GuestMemoryOverlays.push_back({kV4OverlayAddr, v4OverlayBytes});
+        Require(CaptureCtrSaveDataSnapshot(v4SaveDir, nullptr,
+                                           &v4Runtime.SaveDataSnapshot, &error),
+                error);
+
+        NativeA32SavestateIoResult v4SaveIo;
+        Require(SaveNativeA32StateFastStreaming(
+                    v4Path, compatibility, v4Runtime, v4Process, v4Host,
+                    v4Frontend, v4Submission, v4Dsp, &v4SaveIo, &error),
+                error);
+        const auto v4FileBytes = readBin(v4Path);
+        const uint64_t expectedTotalRam = 0x2000U + 0x80000U + 0x1500U + 0x2000U + 0x1000U;
+        const uint64_t v4MetaRaw = readWordLe(v4FileBytes, 32U, 8U);
+        const uint64_t v4MetaComp = readWordLe(v4FileBytes, 40U, 8U);
+        const uint64_t v4RamComp = readWordLe(v4FileBytes, 48U, 8U);
+        const uint64_t v4TotalRam = readWordLe(v4FileBytes, 56U, 8U);
+        Require(v4FileBytes.size() == v4SaveIo.FileBytes &&
+                    readWordLe(v4FileBytes, 8U, 4U) == 4U &&
+                    readWordLe(v4FileBytes, 12U, 4U) == 64U &&
+                    readWordLe(v4FileBytes, 16U, 4U) == 1U &&
+                    readWordLe(v4FileBytes, 20U, 4U) == 4096U &&
+                    readWordLe(v4FileBytes, 24U, 4U) == 5U &&
+                    readWordLe(v4FileBytes, 28U, 4U) == 0U &&
+                    v4MetaRaw > 0U && v4MetaComp > 0U && v4RamComp > 0U &&
+                    v4TotalRam == expectedTotalRam &&
+                    64U + v4MetaComp + v4RamComp == v4FileBytes.size() &&
+                    v4RamComp < 0x10000U &&
+                    v4SaveIo.SemanticFingerprint != 0U,
+                "v4 fast-streaming container header or sparse compression mismatch");
+
+        // Live RAM must stay untouched by GuestMemoryOverlays during v4 save.
+        std::vector<uint8_t> liveCheck(v4OverlayBytes.size(), 0xFFU);
+        Require(v4Process.Memory().ReadBytes(kV4OverlayAddr, liveCheck) &&
+                    std::all_of(liveCheck.begin(), liveCheck.end(),
+                                [](uint8_t b) { return b == 0U; }),
+                "v4 save mutated live guest RAM with overlay");
+
+        // Redundant write must not perturb v4 SemanticFingerprint.
+        Require(v4Process.Memory().Write32(0x00100010U, 0xE12FFF1EU),
+                "issue redundant write for v4 fingerprint check");
+        NativeA32SavestateIoResult v4RedundantIo;
+        Require(SaveNativeA32StateFastStreaming(
+                    v4Root / "fast-v4-redundant.sm3dlsav", compatibility,
+                    v4Runtime, v4Process, v4Host, v4Frontend, v4Submission,
+                    v4Dsp, &v4RedundantIo, &error) &&
+                    v4RedundantIo.SemanticFingerprint ==
+                        v4SaveIo.SemanticFingerprint,
+                "host write generation leaked into v4 semantic fingerprint");
+
+        // Expected restored sparse heap includes overlay across pages 31-32.
+        std::vector<uint8_t> expectedV4Heap = initialSparseHeap;
+        std::copy(v4OverlayBytes.begin(), v4OverlayBytes.end(),
+                  expectedV4Heap.begin() + (kV4OverlayAddr - 0x00200000U));
+
+        // ReadNativeA32StateDocument must hydrate v4 containers cleanly too.
+        {
+            nlohmann::json v4Doc;
+            NativeA32SavestateIoResult docIo;
+            Require(ReadNativeA32StateDocument(v4Path, v4Doc, &docIo, &error) &&
+                        v4Doc.at("process").at("memory").at("format") ==
+                            "sm3dl_native_a32_memory_state_v1" &&
+                        v4Doc.at("process").at("memory").at("regions").size() == 5U,
+                    "ReadNativeA32StateDocument failed on v4: " + error);
+            const auto& regions = v4Doc.at("process").at("memory").at("regions");
+            const auto findRegion = [&](uint32_t baseAddr) -> const nlohmann::json& {
+                for (const auto& r : regions) {
+                    if (r.at("base_address").get<uint32_t>() == baseAddr) return r;
+                }
+                Require(false, "missing expected region in v4 document");
+                return regions.at(0);
+            };
+            const auto& heapJson = findRegion(0x00200000U);
+            const auto& tailJson = findRegion(0x00500000U);
+            Require(heapJson.at("bytes").get_binary() == expectedV4Heap &&
+                        tailJson.at("bytes").get_binary() == initialTail,
+                    "ReadNativeA32StateDocument did not hydrate sparse v4 RAM");
+        }
+
+        // Pass 1 rejection BEFORE mutating live memory or invoking BeforeRestore.
+        const auto checkV4RejectedBeforeMutation =
+            [&](const std::filesystem::path& badPath,
+                const NativeA32SavestateCompatibility& compat,
+                std::string_view label) {
+                Require(v4Process.Memory().Write32(0x00200000U, 0xCAFEBABEU),
+                        "plant v4 sentinel word");
+                bool beforeCalled = false;
+                NativeA32SavestateLoadHooks guardHooks;
+                guardHooks.BeforeRestore =
+                    [&](const NativeA32SavestateRuntimeState&, std::string*) {
+                        beforeCalled = true;
+                        return true;
+                    };
+                NativeA32SavestateRuntimeState rejectedRt;
+                std::string rejectErr;
+                uint32_t sentinel = 0U;
+                Require(!LoadNativeA32State(
+                            badPath, compat, rejectedRt, v4Process, v4Host,
+                            v4Frontend, v4Submission, v4Dsp, nullptr,
+                            &rejectErr, &guardHooks) &&
+                            !beforeCalled &&
+                            v4Process.Memory().Read32(0x00200000U, &sentinel) &&
+                            sentinel == 0xCAFEBABEU,
+                        std::string("v4 Pass 1 rejection check failed: ") +
+                            std::string(label));
+            };
+
+        {
+            // Corrupt byte inside Frame 1 (metadata Zstd frame).
+            auto badMeta = v4FileBytes;
+            badMeta[64U + static_cast<size_t>(v4MetaComp / 2U)] ^= 0x5AU;
+            const auto badMetaPath = v4Root / "v4-bad-meta.sm3dlsav";
+            writeBin(badMetaPath, badMeta);
+            checkV4RejectedBeforeMutation(badMetaPath, compatibility,
+                                          "corrupt metadata frame");
+
+            // Incompatible code.bin SHA256 rejected in Pass 1.
+            NativeA32SavestateCompatibility wrongCompat = compatibility;
+            wrongCompat.CodeBinSha256 = "different-build-sha256";
+            checkV4RejectedBeforeMutation(v4Path, wrongCompat,
+                                          "incompatible compatibility metadata");
+
+            // Tampered header ramRegionCount rejected in Pass 1.
+            auto badRegions = v4FileBytes;
+            writeWordLe(badRegions, 24U, 4U, 4U);
+            const auto badRegionsPath = v4Root / "v4-bad-regions.sm3dlsav";
+            writeBin(badRegionsPath, badRegions);
+            checkV4RejectedBeforeMutation(badRegionsPath, compatibility,
+                                          "tampered ramRegionCount");
+
+            // Tampered header totalRawRamBytes rejected in Pass 1.
+            auto badRamSize = v4FileBytes;
+            writeWordLe(badRamSize, 56U, 8U, expectedTotalRam + 4096U);
+            const auto badRamSizePath = v4Root / "v4-bad-ram-size.sm3dlsav";
+            writeBin(badRamSizePath, badRamSize);
+            checkV4RejectedBeforeMutation(badRamSizePath, compatibility,
+                                          "tampered totalRawRamBytes");
+
+            // Tampered header metaRawSize rejected in Pass 1.
+            auto badMetaSize = v4FileBytes;
+            writeWordLe(badMetaSize, 32U, 8U, v4MetaRaw + 16U);
+            const auto badMetaSizePath = v4Root / "v4-bad-meta-size.sm3dlsav";
+            writeBin(badMetaSizePath, badMetaSize);
+            checkV4RejectedBeforeMutation(badMetaSizePath, compatibility,
+                                          "tampered metaRawSize");
+
+            // Corrupted Frame 2 (sparse RAM Zstd XXH64 checksum failure).
+            auto badRamFrame = v4FileBytes;
+            const size_t ramStart = 64U + static_cast<size_t>(v4MetaComp);
+            badRamFrame[ramStart + static_cast<size_t>(v4RamComp / 2U)] ^= 0xA5U;
+            const auto badRamFramePath = v4Root / "v4-bad-ram-frame.sm3dlsav";
+            writeBin(badRamFramePath, badRamFrame);
+            NativeA32SavestateRuntimeState dummyRt;
+            std::string ramErr;
+            Require(!LoadNativeA32State(
+                        badRamFramePath, compatibility, dummyRt, v4Process,
+                        v4Host, v4Frontend, v4Submission, v4Dsp, nullptr,
+                        &ramErr),
+                    "v4 corrupted RAM frame must fail XXH64/Zstd check");
+        }
+
+        // Single-pass in-place restore: dirty ALL 512 KiB of sparse_heap with
+        // 0xCC so skipped zero pages MUST be explicitly zeroed back to 0x00!
+        const uint8_t* const v4HeapPtrBefore =
+            v4Process.Memory().SynchronousReadView(0x00200000U, 4U).data();
+        Require(v4Process.Memory().Fill(0x00200000U, 0x80000U, 0xCCU) &&
+                    v4Process.Memory().Fill(0x00500000U, 0x1500U, 0xBBU) &&
+                    v4Process.Memory().Write32(0x00100010U, 0x0U),
+                "dirty v4 RAM before single-pass load");
+        v4Process.PrimaryThreadState().r[5] = 0x0U;
+        v4Host.AdvanceSystemTicks(0x99999ULL);
+
+        NativeA32SavestateRuntimeState v4RestoredRt;
+        NativeA32SavestateIoResult v4LoadIo;
+        Require(LoadNativeA32State(
+                    v4Path, compatibility, v4RestoredRt, v4Process, v4Host,
+                    v4Frontend, v4Submission, v4Dsp, &v4LoadIo, &error),
+                "v4 fast-streaming load failed: " + error);
+
+        const uint8_t* const v4HeapPtrAfter =
+            v4Process.Memory().SynchronousReadView(0x00200000U, 4U).data();
+        std::vector<uint8_t> restoredV4Heap(0x80000U);
+        std::vector<uint8_t> restoredV4Tail(0x1500U);
+        uint32_t restoredCodeWord = 0U;
+        Require(v4HeapPtrAfter == v4HeapPtrBefore,
+                "v4 matching-layout load reallocated guest RAM");
+        Require(v4Process.Memory().FlatReadTableConsistent() &&
+                    v4Process.Memory().ReadBytes(0x00200000U, restoredV4Heap) &&
+                    restoredV4Heap == expectedV4Heap &&
+                    v4Process.Memory().ReadBytes(0x00500000U, restoredV4Tail) &&
+                    restoredV4Tail == initialTail &&
+                    v4Process.Memory().Read32(0x00100010U, &restoredCodeWord) &&
+                    restoredCodeWord == 0xE12FFF1EU &&
+                    v4Process.PrimaryThreadState().r[5] == 0xFACEB00CU &&
+                    v4Host.SystemTicks() == 0x123456ULL &&
+                    v4RestoredRt.FrameCount == 912U &&
+                    v4RestoredRt.SaveDataSnapshot.Present &&
+                    v4LoadIo.FileBytes == v4FileBytes.size(),
+                "v4 fast-streaming load did not restore bit-exact sparse RAM & state");
+
+        // v4 fallback load into a mismatched region layout process.
+        {
+            Sm3dlNativePicaFrontend fbFrontend;
+            NativeA32CtrHostConfig fbHostConfig = v4HostConfig;
+            fbHostConfig.PicaFrontend = &fbFrontend;
+            NativeA32CtrHostServices fbHost(fbHostConfig);
+            NativeA32Process fbProcess(v4Registry, fbHost);
+            Require(fbProcess.MapRegion(
+                        {"other", 0x00900000U, 0x3000U, true, false, {}},
+                        &error),
+                    error);
+            Sm3dlPicaPhysicalMemoryView fbPicaMemory(
+                fbProcess.Memory(), {{0x20000000U, 0x00200000U, 0x80000U}});
+            Sm3dlNativePicaSubmissionQueue fbSubmission(fbPicaMemory, true);
+            NativeA32DspHle fbDsp({{0x20000000U, 0x00200000U, 0x80000U}});
+            NativeA32SavestateRuntimeState fbRt;
+            Require(LoadNativeA32State(
+                        v4Path, compatibility, fbRt, fbProcess, fbHost,
+                        fbFrontend, fbSubmission, fbDsp, nullptr, &error),
+                    "v4 fallback region-mismatch load failed: " + error);
+            std::vector<uint8_t> fbHeap(0x80000U);
+            std::vector<uint8_t> fbTail(0x1500U);
+            Require(fbProcess.Memory().RegionCount() == 5U &&
+                        fbProcess.Memory().ReadBytes(0x00200000U, fbHeap) &&
+                        fbHeap == expectedV4Heap &&
+                        fbProcess.Memory().ReadBytes(0x00500000U, fbTail) &&
+                        fbTail == initialTail &&
+                        fbRt.FrameCount == 912U,
+                    "v4 fallback load did not restore mismatched region layout");
+        }
+    }
+
     std::filesystem::remove_all(root, cleanupError);
     std::cout << "sm3dl_native_a32_savestate_tests: ok\n";
     return 0;

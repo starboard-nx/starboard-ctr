@@ -330,8 +330,11 @@ struct CtrSingleScreenSceneLayout {
 [[nodiscard]] const CtrSingleScreenSceneLayout& CtrSingleScreenLayoutFor(CtrSingleScreenScene scene) noexcept;
 
 // The scene a lower pass shows, from the rectangles of its draws.
+// previousScene lets an active Course continue while the reserve item ring
+// shrinks or hides on flagpole grab before the course-clear wipe starts.
 [[nodiscard]] CtrSingleScreenScene ClassifyCtrSingleScreenScene(
-    std::span<const CtrLowerScreenElement> elements) noexcept;
+    std::span<const CtrLowerScreenElement> elements,
+    CtrSingleScreenScene previousScene = CtrSingleScreenScene::Unknown) noexcept;
 
 // The lower screen's own backdrop: a draw that covers almost all of it.
 [[nodiscard]] bool IsCtrLowerScreenBackdrop(const CtrLowerScreenElement& element) noexcept;
@@ -433,6 +436,8 @@ struct CtrUpperScreenPlacement {
 // back to full size as they glide to the centre tally.
 // hideHud: true to suppress gameplay HUD elements on Course and Map while
 // leaving menus, dialogs, pauses, and result tallies untouched.
+// vertexCount: draw's vertex count (0 when unknown), used on FileSelect/FileInfo
+// to distinguish multi-glyph COPY/DELETE header banners from the full logo.
 [[nodiscard]] CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                                  const CtrLowerScreenRect& upperBounds,
                                                                  uint16_t textureWidth = 0,
@@ -441,13 +446,15 @@ struct CtrUpperScreenPlacement {
                                                                  bool scopeActive = false,
                                                                  bool courseResultTransition = false,
                                                                  float hudScale = 1.0F,
-                                                                 bool hideHud = false) noexcept;
+                                                                 bool hideHud = false,
+                                                                 uint32_t vertexCount = 0U) noexcept;
 
 // Fullscreen binocular/cannon scope mask (GameTelescope PicFilterL/PicFilterR
-// and GameCannonScope PicFilter: 64x64 MyCannon.bclim stretched over full
-// screen height and at least half screen width).
+// and GameCannonScope PicFilter: textured 64x64 MyCannon.bclim stretched past
+// both top and bottom screen edges).
 [[nodiscard]] bool IsCtrUpperScreenScopeOverlay(const CtrLowerScreenRect& upperBounds,
-                                                uint16_t textureWidth, uint16_t textureHeight) noexcept;
+                                                uint16_t textureWidth, uint16_t textureHeight,
+                                                bool textureEnabled = true) noexcept;
 
 // The game's cutscene frame (CinemaFrame: black bars along the top and the
 // bottom edge of the upper screen, one draw of two quads), from a piece's

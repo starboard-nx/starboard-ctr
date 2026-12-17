@@ -89,6 +89,14 @@ struct DspVoiceStartInfo {
     float GainRight = 1.0F;
     float RateMultiplier = 1.0F;
     bool IsLooping = false;
+    // Optional monotonic DSP clock timestamp in seconds (< 0 uses mixer clock).
+    double DspTimestampSec = -1.0;
+};
+
+struct DspTickRuleEvent {
+    DspHapticRule Rule{};
+    float LeftGain = 0.0F;
+    float RightGain = 0.0F;
 };
 
 // Region-independent 64-bit FNV-1a waveform fingerprint computed from
@@ -155,6 +163,10 @@ class HdRumbleMixer {
     static constexpr float kMaxFreqHighHz = 1252.572266F;
     static constexpr float kNeutralFreqLowHz = 160.0F;
     static constexpr float kNeutralFreqHighHz = 320.0F;
+    static constexpr double kDspFrameSeconds = 160.0 / 32728.0;
+    static constexpr double kLandingMinAirtimeSec = 0.05;
+    static constexpr double kLandingMaxAirtimeSec = 8.0;
+    static constexpr double kLandingTakeoffGraceSec = 0.14;
 
     void SetStrength(RumbleStrength strength) noexcept;
     [[nodiscard]] RumbleStrength Strength() const noexcept { return mStrength; }
@@ -164,20 +176,34 @@ class HdRumbleMixer {
 
     // Triggers a preset directly (or from a matched DSP rule). If cooldownKey
     // is non-zero and cooldownMs > 0, rapid retriggers of the same key within
-    // the cooldown window are suppressed.
+    // the cooldown window are suppressed. When cooldownTimestampSec >= 0,
+    // cooldown checks use that monotonic clock instead of host wall time.
     bool Trigger(HdRumblePreset preset,
                  float leftGain,
                  float rightGain,
                  uint64_t cooldownKey = 0U,
                  uint16_t cooldownMs = 0U,
-                 bool allowWhilePaused = false) noexcept;
+                 bool allowWhilePaused = false,
+                 double cooldownTimestampSec = -1.0) noexcept;
 
     // Applies optional landing-latch / footstep-suppression flags for a matched
     // DSP rule and triggers its preset when permitted. Returns true if a rumble
-    // voice was started.
+    // voice was started. When dspTimestampSec >= 0, cooldown and landing-latch
+    // timing use that monotonic DSP clock instead of host frame time.
     bool TriggerDspRule(const DspHapticRule& rule,
                         float leftGain,
-                        float rightGain) noexcept;
+                        float rightGain,
+                        double dspTimestampSec = -1.0) noexcept;
+
+    // Processes all matched rules observed within a single DSP tick in
+    // landing-safe order (non-None disarms -> ConsumeLanding -> Preset::None
+    // disarms -> ArmLanding and normal cues). Returns number of voices started.
+    size_t ProcessDspTickBatch(std::span<const DspTickRuleEvent> events,
+                               double dspTimestampSec,
+                               uint64_t* outTriggeredMask = nullptr) noexcept;
+
+    void DisarmLanding() noexcept { mLandingArmed = false; }
+    [[nodiscard]] bool LandingArmed() const noexcept { return mLandingArmed; }
 
     // Evaluates all active voices, advances internal time by dtSeconds, and
     // returns clamped Left/Right Switch LRA motor commands.
@@ -226,6 +252,10 @@ void ConfigureFromEnvironmentAndFiles() noexcept;
 void SetStrength(RumbleStrength strength) noexcept;
 [[nodiscard]] RumbleStrength Strength() noexcept;
 void SetPaused(bool paused) noexcept;
+// Suppresses gameplay DSP haptics on non-course scenes (Title, File Select,
+// World Map, Pause) while keeping direct UI presets (TriggerPreset) active.
+void SetGameplaySuppressed(bool suppressed) noexcept;
+[[nodiscard]] bool GameplaySuppressed() noexcept;
 void SetDebugLevel(int level) noexcept;
 [[nodiscard]] int DebugLevel() noexcept;
 
@@ -233,7 +263,20 @@ void SetDebugLevel(int level) noexcept;
 [[nodiscard]] bool ShouldObserveDspVoices() noexcept;
 
 // Read-only DSP voice-start notification (safe to call from guest CPU thread).
+// Immediate path retained for direct callers/tests; prefer OnDspVoiceEvent +
+// FlushDspTick inside DSP HLE frames for monotonic DSP clock and same-tick
+// landing-safe batch ordering.
 void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept;
+
+// Buffers a DSP voice event belonging to the current 160-sample DSP tick.
+void OnDspVoiceEvent(const DspVoiceStartInfo& info) noexcept;
+
+// Advances the monotonic DSP frame clock by one 160-sample frame (~4.888 ms)
+// and dispatches any events buffered via OnDspVoiceEvent in landing-safe order.
+void FlushDspTick() noexcept;
+
+// Current monotonic DSP clock timestamp in seconds (DspFrameCounter * 160 / 32728).
+[[nodiscard]] double CurrentDspTimestampSeconds() noexcept;
 
 // Direct tactile trigger (e.g. Settings menu strength confirmation pulse).
 void TriggerPreset(HdRumblePreset preset,

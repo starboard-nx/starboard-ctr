@@ -354,12 +354,13 @@ void TestStageCacheResolvesOnce() {
 void TestSamplerAndTextureKeys() {
   using namespace Fast::Deko3d;
   Require(MapPicaWrap(0) == PicaWrap::ClampToEdge, "wrap 0 = clamp to edge");
-  Require(MapPicaWrap(1) == PicaWrap::ClampToBorder, "wrap 1 = clamp to border");
+  Require(MapPicaWrap(1) == PicaWrap::ClampToBorder && MapPicaWrap(5) == PicaWrap::ClampToBorder,
+          "wrap 1/5 = clamp to border");
   Require(MapPicaWrap(2) == PicaWrap::Repeat && MapPicaWrap(6) == PicaWrap::Repeat &&
               MapPicaWrap(7) == PicaWrap::Repeat, "wrap 2/6/7 = repeat");
   Require(MapPicaWrap(3) == PicaWrap::MirroredRepeat, "wrap 3 = mirrored");
-  Require(MapPicaWrap(4) == PicaWrap::Unsupported && MapPicaWrap(5) == PicaWrap::Unsupported &&
-              MapPicaWrap(9) == PicaWrap::Unsupported, "asymmetric/invalid = unsupported");
+  Require(MapPicaWrap(4) == PicaWrap::Unsupported && MapPicaWrap(9) == PicaWrap::Unsupported,
+          "asymmetric/invalid = unsupported");
   {
     const auto border = DecodePicaBorderColor(0x804020FFU);
     Require(border[0] == 1.0F && border[1] == 32.0F / 255.0F &&

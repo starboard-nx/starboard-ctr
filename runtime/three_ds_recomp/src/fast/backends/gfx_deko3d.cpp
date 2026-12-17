@@ -626,8 +626,17 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaVertexStage(c
 
 GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(const GfxNativePicaDrawView& draw) {
     PicaProgram program;
+    // Coupled stencil-write / stencil-test passes (e.g. shadow volumes and
+    // their darkening pass) must not be half-skipped while a stage compiles:
+    // dropping one pass leaves unbalanced stencil bits and renders a solid
+    // black patch. Wait synchronously for stencil draws' shader stages.
+    const bool mustComplete = draw.Stencil.Enabled;
     if (draw.DepthOnly) {
-        const auto vertex = ResolvePicaVertexStage(draw);
+        const auto vertex =
+            mustComplete
+                ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
+                                   draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs)
+                : ResolvePicaVertexStage(draw);
         if (vertex.Pending) {
             ++mCounters.PicaDrawsSkippedCompiling;
         }
@@ -643,12 +652,12 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
 
     Deko3d::PicaStageEntry<DkShader> specialized;
     bool specializedResolved = false;
-    bool blockVertex = mVertexCompile.Mode != Deko3d::VertexCompileMode::Skip;
+    bool blockVertex = mustComplete || mVertexCompile.Mode != Deko3d::VertexCompileMode::Skip;
     // B50: When pending fragment shaders skip the draw (default, not "uber"/"block"),
     // check the fragment stage non-blocking first: if it is still compiling, blocking
     // on the vertex stage would stall the frame only to skip the draw anyway. Queue
     // the vertex stage non-blocking instead (compiled ahead of fragments by PickCompileJob).
-    if (blockVertex && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
+    if (!mustComplete && blockVertex && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
         specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
                                        draw.FragmentShaderSourceIdentity, false);
         specializedResolved = true;
@@ -657,9 +666,13 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         }
     }
 
-    const auto vertex = blockVertex ? ResolvePicaVertexStage(draw)
-                                    : ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
-                                                       draw.VertexShaderSourceIdentity, false);
+    const auto vertex =
+        mustComplete
+            ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
+                               draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs)
+            : (blockVertex ? ResolvePicaVertexStage(draw)
+                           : ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
+                                              draw.VertexShaderSourceIdentity, false));
     if (vertex.Pending) {
         if (!specializedResolved) {
             // config/shader_compile_vertex: the vertex stage is compiling; the draw is skipped, and its
@@ -676,14 +689,14 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     program.VertexUsedBytes = vertex.UsedUniformBytes;
     Deko3d::PicaStageEntry<DkShader> uber;
     if (program.Vertex != nullptr) {
-        // Not blocking: a specialized stage the console compiles goes to the
-        // worker. Until it is ready the draw is skipped (config/shader_compile
-        // default: a short pop-in the first time something is drawn) or drawn
-        // with the uber program ("uber"; in Ryujinx the uber programs made the
-        // emulated GPU take over a second per frame, 2026-12-06).
+        // Not blocking (except coupled stencil draws): a specialized stage the
+        // console compiles goes to the worker. Until it is ready the draw is
+        // skipped (config/shader_compile default: a short pop-in the first time
+        // something is drawn) or drawn with the uber program ("uber").
         if (!specializedResolved) {
             specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                           draw.FragmentShaderSourceIdentity, false);
+                                           draw.FragmentShaderSourceIdentity, mustComplete,
+                                           Deko3d::kUnlimitedWaitNs);
         }
         if (specialized.Pending && !mShaders.PendingUsesUber()) {
             ++mCounters.PicaDrawsSkippedCompiling;

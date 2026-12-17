@@ -1467,21 +1467,26 @@ GLenum ToPicaGlVertexType(GfxNativePicaVertexFormat format) {
 GLenum ToPicaGlWrap(uint8_t wrap) {
     switch (wrap) {
         case 0U: return GL_CLAMP_TO_EDGE;
-        case 1U: return GL_CLAMP_TO_BORDER;
+        case 1U:
+        case 5U: return GL_CLAMP_TO_BORDER;
         case 2U:
         case 6U:
         case 7U: return GL_REPEAT;
         case 3U: return GL_MIRRORED_REPEAT;
         case 4U:
-        case 5U:
             throw std::runtime_error("PICA asymmetric wrap is unsupported");
         default:
             throw std::runtime_error("invalid PICA texture wrap mode");
     }
 }
 
+bool IsPicaGlBorderWrap(uint8_t wrap) noexcept {
+    return wrap == 1U || wrap == 5U;
+}
+
 uint32_t EffectivePicaBorderColor(const GfxNativePicaTextureView& texture) noexcept {
-    return (texture.NativeWrapS == 1U || texture.NativeWrapT == 1U)
+    return (IsPicaGlBorderWrap(texture.NativeWrapS) ||
+            IsPicaGlBorderWrap(texture.NativeWrapT))
                ? texture.BorderColor
                : 0U;
 }
@@ -1496,7 +1501,8 @@ std::array<GLfloat, 4> DecodePicaGlBorderColor(uint32_t packed) noexcept {
 }
 
 void ApplyPicaGlBorderColor(const GfxNativePicaTextureView& texture) {
-    if (texture.NativeWrapS == 1U || texture.NativeWrapT == 1U) {
+    if (IsPicaGlBorderWrap(texture.NativeWrapS) ||
+        IsPicaGlBorderWrap(texture.NativeWrapT)) {
         const auto border = DecodePicaGlBorderColor(texture.BorderColor);
         glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border.data());
     }
@@ -1504,7 +1510,8 @@ void ApplyPicaGlBorderColor(const GfxNativePicaTextureView& texture) {
 
 void ApplyPicaGlSamplerBorderColor(GLuint sampler,
                                    const GfxNativePicaTextureView& texture) {
-    if (texture.NativeWrapS == 1U || texture.NativeWrapT == 1U) {
+    if (IsPicaGlBorderWrap(texture.NativeWrapS) ||
+        IsPicaGlBorderWrap(texture.NativeWrapT)) {
         const auto border = DecodePicaGlBorderColor(texture.BorderColor);
         glSamplerParameterfv(sampler, GL_TEXTURE_BORDER_COLOR, border.data());
     }
@@ -3361,8 +3368,10 @@ PicaGlTexture& GetPicaGlTexture(
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL,
                             std::min<uint32_t>(texture.MaxMipLevel,
                                                mipLevels - 1U));
-            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS,
-                            static_cast<float>(texture.LodBiasRaw) / 256.0F);
+            // The fragment shader already passes fragment_uniforms.texture_lod_bias[N]
+            // to texture(..., bias) / textureLod(...), so keep sampler LOD bias at 0.0F
+            // to avoid applying LOD bias twice.
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0F);
         }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
                         ToPicaGlWrap(texture.NativeWrapS));
