@@ -310,6 +310,19 @@ public:
     mGameIndex = 0U;
   }
 
+  // Discards stale present timestamps and miss history after a wall-clock
+  // discontinuity (Album / HOME / Sleep / applet return) without altering
+  // configuration or cumulative stats.
+  void ResetAfterDiscontinuity() noexcept {
+    mMissRing = {};
+    mMissIndex = 0U;
+    mMissCount = 0U;
+    mHasPresent = false;
+    mHasPicture = false;
+    mPictureRefreshes = 0U;
+    mHasLastInBetween = false;
+  }
+
   [[nodiscard]] const Fps60ModeConfig &Config() const noexcept {
     return mConfig;
   }

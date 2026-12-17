@@ -108,6 +108,19 @@ public:
     }
   }
 
+  void Reset() noexcept {
+    mStarted = false;
+    mValid = false;
+    mPhaseNs = 0;
+    mIndex = 0;
+    mFitIndex0 = 0;
+    mFitT0 = 0;
+    mSx = mSy = mSxx = mSxy = 0.0;
+    mN = 0U;
+    mPeriodNs = mNominalNs;
+    ++mResets;
+  }
+
   [[nodiscard]] VsyncClockSnapshot Snapshot() const {
     VsyncClockSnapshot snapshot;
     snapshot.Valid = mValid;
@@ -195,8 +208,12 @@ private:
   std::atomic<uint64_t> mResets{0U};
 };
 
-// An acquire that blocked for at least this long (ms) returned at a vsync.
+// An acquire that blocked between kAcquireVsyncMinWaitMs and
+// kAcquireVsyncMaxWaitMs returned at a normal display vsync. Longer blocks
+// (Album / HOME / Sleep return or shader compile stalls) are not clean vsync
+// edges and must be ignored so they do not corrupt the phase estimate.
 inline constexpr double kAcquireVsyncMinWaitMs = 1.5;
+inline constexpr double kAcquireVsyncMaxWaitMs = 40.0;
 
 // Fallback source: returns of the window's acquire -> vsync model. Only the
 // ones that blocked (an acquire that did not wait returns at any time).
@@ -206,7 +223,7 @@ public:
       : mModel(nominalPeriodNs) {}
   // true if the sample entered the model.
   bool Observe(int64_t returnNs, double waitMs) {
-    if (!(waitMs >= kAcquireVsyncMinWaitMs)) {
+    if (!(waitMs >= kAcquireVsyncMinWaitMs && waitMs <= kAcquireVsyncMaxWaitMs)) {
       ++mIgnored;
       return false;
     }
@@ -214,6 +231,7 @@ public:
     ++mUsed;
     return true;
   }
+  void Reset() noexcept { mModel.Reset(); }
   [[nodiscard]] VsyncClockSnapshot Snapshot() const { return mModel.Snapshot(); }
   [[nodiscard]] uint64_t Used() const { return mUsed; }
   [[nodiscard]] uint64_t Ignored() const { return mIgnored; }
@@ -258,6 +276,14 @@ public:
       return;
     if (mAcquire.Observe(returnNs, waitMs))
       mPublisher.Publish(mAcquire.Snapshot());
+  }
+  // Render thread: drops stale acquire-derived vsync phase after an Album,
+  // HOME, Sleep, or applet suspend so the pacer re-locks cleanly on resume.
+  void ResetAcquire() noexcept {
+    if (mSource.load(std::memory_order_acquire) != VsyncClockSource::Acquire)
+      return;
+    mAcquire.Reset();
+    mPublisher.Publish(mAcquire.Snapshot());
   }
   [[nodiscard]] VsyncClockSource Source() const {
     return Running() ? VsyncClockSource::DisplayEvent

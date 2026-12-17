@@ -992,9 +992,40 @@ bool NativeA32WindowSession::RunFrame() {
     });
   }
   const auto presentationTime = std::chrono::steady_clock::now();
-  renderStream.Submit([&, presentationTime] {
-    realtimePacer.ObservePresentation(presentationTime);
-  });
+  // Detect focus resume (Switch Album / HOME / Sleep) or any realtime
+  // wall-clock gap >= 250 ms and cleanly reset frame pacing, vsync acquire
+  // phase, cadence state, and FPS window so returning never locks into
+  // alternating-frame jitter.
+  bool resumeDiscontinuity = false;
+#if defined(__SWITCH__)
+  static bool switchWasInFocus = true;
+  const bool switchInFocus = (appletGetFocusState() == AppletFocusState_InFocus);
+  if (!switchInFocus) {
+    if (switchWasInFocus) {
+      StarboardCtr::HdRumble::SetPaused(true);
+      StarboardCtr::HdRumble::TickHostFrame(0.0F);
+      Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+    }
+    switchWasInFocus = false;
+    pairCadence.Reset();
+    previousHostFrameCost.Valid = false;
+    lastPresentationTime = presentationTime;
+    renderStream.Submit([&] {
+      realtimePacer.ResetDeadline();
+      vsyncClock.ResetAcquire();
+      cadenceGovernor.ResetAfterDiscontinuity();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    return true;
+  }
+  if (!switchWasInFocus) {
+    switchWasInFocus = true;
+    resumeDiscontinuity = true;
+    const bool menuPaused = Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame();
+    StarboardCtr::HdRumble::SetPaused(menuPaused);
+    Sm3dlNativeGame::SetHostAudioMenuPaused(menuPaused);
+  }
+#endif
   // config/early_frame_slot: this frame waited (at the previous frame's end
   // submission) for the slot of picture S-2, released when its pacer began;
   // its refresh clock is that picture's deadline, so a wake-up before the
@@ -1008,13 +1039,35 @@ bool NativeA32WindowSession::RunFrame() {
       ++earlySlotClockFrames;
     }
   }
-  const double presentationElapsedSeconds =
+  const double rawElapsedSeconds =
       hostArgs.FixedDeltaSeconds > 0.0
           ? hostArgs.FixedDeltaSeconds
           : std::max(0.0, std::chrono::duration<double>(refreshClock -
                                                         lastPresentationTime)
                               .count());
-  lastPresentationTime = std::max(lastPresentationTime, refreshClock);
+  if (hostArgs.FixedDeltaSeconds <= 0.0 && !hostArgs.ThroughputBenchmark &&
+      preparationScreen.Done() && rawElapsedSeconds >= 0.25) {
+    resumeDiscontinuity = true;
+  }
+  static bool resetFpsCounterAfterResume = false;
+  if (resumeDiscontinuity) {
+    pairCadence.Reset();
+    previousHostFrameCost.Valid = false;
+    lastPresentationTime = presentationTime;
+    resetFpsCounterAfterResume = true;
+    renderStream.Submit([&] {
+      realtimePacer.ResetDeadline();
+      vsyncClock.ResetAcquire();
+      cadenceGovernor.ResetAfterDiscontinuity();
+    });
+  } else {
+    renderStream.Submit([&, presentationTime] {
+      realtimePacer.ObservePresentation(presentationTime);
+    });
+    lastPresentationTime = std::max(lastPresentationTime, refreshClock);
+  }
+  const double presentationElapsedSeconds =
+      resumeDiscontinuity ? 0.0 : rawElapsedSeconds;
   // Presentation cadence (config/fps60_mode): the previous host frame's
   // game-thread cost (its duration minus the waits for the renderer) goes
   // to the render thread's governor.
@@ -1312,10 +1365,11 @@ bool NativeA32WindowSession::RunFrame() {
   // corner of the screen.
   if (guiFrameActive && fpsCounterOn) {
     static Sm3dlNativeGame::FpsCounter fpsCounter;
-    if (!preparationScreen.Done()) {
-      // Keep the cold-boot / preparation screen frames out of the live FPS
-      // counter so frame 1 does not show a multi-hundred-millisecond spike.
+    if (!preparationScreen.Done() || resetFpsCounterAfterResume) {
+      // Keep cold-boot / preparation screen and Album/HOME resume gaps out of
+      // the live FPS counter so it never reports a multi-second spike.
       fpsCounter.Reset();
+      resetFpsCounterAfterResume = false;
     } else {
       const double fpsCounterNow = std::chrono::duration<double>(
                                        std::chrono::steady_clock::now().time_since_epoch())
@@ -1584,6 +1638,15 @@ bool NativeA32WindowSession::RunFrame() {
     (void)StarboardCtr::MiiBridge::LaunchSwitchMiiEditor();
     Sm3dlNativeGame::SettingsMenuRuntime::RefreshMiiRows();
     (void)StarboardCtr::MiiBridge::SyncKnownDatabaseFile();
+    pairCadence.Reset();
+    previousHostFrameCost.Valid = false;
+    lastPresentationTime = std::chrono::steady_clock::now();
+    resetFpsCounterAfterResume = true;
+    renderStream.Submit([&] {
+      realtimePacer.ResetDeadline();
+      vsyncClock.ResetAcquire();
+      cadenceGovernor.ResetAfterDiscontinuity();
+    });
   }
 #endif
   bottomScreenOverlayInputActive = false;

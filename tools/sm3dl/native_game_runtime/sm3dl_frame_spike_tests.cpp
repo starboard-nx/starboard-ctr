@@ -88,6 +88,12 @@ void TestAcquireFallbackFindsVsync() {
   Require(snapshot.Resets == 0U, "fallback source: no restart");
   Require(filter.Used() > 2000U && filter.Ignored() > 1000U,
           "fallback source: count of used and ignored");
+  // A long suspend / Album / HOME acquire (> 40 ms) must be rejected so it does
+  // not poison the vsync phase, and Reset() must invalidate the stale estimate.
+  Require(!filter.Observe(static_cast<int64_t>(phase0 + (index + 300) * kDisplayNs), 5000.0),
+          "fallback source: multi-second Album/HOME acquire stall is ignored");
+  filter.Reset();
+  Require(!filter.Snapshot().Valid, "fallback source: Reset invalidates stale phase after resume");
 }
 
 // The Switch clock opens nothing on the host; the fallback turns on and publishes.
