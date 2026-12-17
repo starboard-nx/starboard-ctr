@@ -3376,6 +3376,9 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
     singleScreenComposerStorage->SetCourseCameraZoom(
         Sm3dlNativeGame::SettingsMenuRuntime::CameraZoomFactor());
     singleScreenComposerStorage->SetCourseCameraPitch(courseCameraPitch);
+    const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+    singleScreenComposerStorage->SetCourseTimerHidden(
+        cheats.IsCourseTimerHidden != nullptr && cheats.IsCourseTimerHidden());
   }
   // A jump pressed together with a fresh crouch reaches the game one step
   // later (ctr_title_profile.h, CrouchJumpBuffer). Switch:

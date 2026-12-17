@@ -4199,6 +4199,97 @@ void TestCourseScopeOverlaySuppressesHud() {
     }
 }
 
+void TestFrameCaptureNeverArmsDialogOrCoversUpperWipes() {
+    gSection = "frame capture never arms Dialog or covers StageStartInfo/CounterMarioInfo";
+    setenv("SM3DL_FADE_CAPTURE", "1", 1);
+    SetCtrSingleScreenFadeCapture(true);
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    // Warm up composer composition state (2 frames of Course).
+    FrameSpec course;
+    course.LowerSprites = kCourseSprites;
+    FeedFrame(stream, course, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedFrame(stream, course, 1U);
+    (void)fixture.Queue->TakePendingBatch();
+
+    // Frame 2: transition frame with 256x512 frame capture + a single stray
+    // non-reserve HUD element (no ReserveRing). Previously IsCtrLowerScreenDimOverlay
+    // matched frameCapture, classifying this frame as Dialog and latching
+    // mFileSelectFade = true across Unknown!
+    const std::vector<Sm3dlPicaDrawPacket> capturePlusStray{
+        MakeFrameCaptureCopyDraw(),
+        MakeDraw(Lives, Pass::Lower),
+    };
+    FeedCustomLowerFrame(stream, capturePlusStray, 2U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() != CtrSingleScreenScene::Dialog,
+            "transition frame with frameCapture + stray HUD was misclassified as Dialog");
+
+    // Frame 3: Unknown yellow level-entry card (frameCapture + solid yellow
+    // WipeCurtainD). Both lower draws must stay hidden so upper StageStartInfo
+    // ("WORLD X-X / Mario xN") stays visible.
+    const std::vector<Sm3dlPicaDrawPacket> yellowCardLower{
+        MakeFrameCaptureCopyDraw(),
+        MakeColoredDraw(Backdrop, Pass::Lower, {1.0F, 0.90F, 0.0F, 1.0F}, 8U, 8U),
+    };
+    FeedCustomLowerFrame(stream, yellowCardLower, 3U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 2U,
+                "yellow level-entry lower wipe covered upper StageStartInfo card");
+    }
+
+    // Frame 4: Unknown black death lives screen (frameCapture + solid black
+    // WipeFadeBlackD). Both lower draws must stay hidden so upper CounterMarioInfo
+    // ("Mario xN") stays visible.
+    const std::vector<Sm3dlPicaDrawPacket> blackDeathLower{
+        MakeFrameCaptureCopyDraw(),
+        MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, 1.0F}, 8U, 8U),
+    };
+    FeedCustomLowerFrame(stream, blackDeathLower, 4U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 2U,
+                "black death lower wipe covered upper CounterMarioInfo lives counter");
+    }
+
+    // Even if genuinely transitioning from FileSelect -> non-white black wipe,
+    // the non-white AfterFrameCapture layer must disarm mFileSelectFade and hide.
+    const std::vector<Sm3dlPicaDrawPacket> fileSelectLower{
+        MakeDraw(Backdrop, Pass::Lower),
+        MakeDraw(FileRowA, Pass::Lower),
+        MakeDraw(FileRowB, Pass::Lower),
+        MakeDraw(FileRowC, Pass::Lower),
+        MakeDraw(Backdrop, Pass::Lower),
+        MakeDraw(FileBackButton, Pass::Lower),
+    };
+    FeedCustomLowerFrame(stream, fileSelectLower, 5U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::FileSelect, "file select scene not entered");
+
+    // Frame 6: frameCapture during FileSelect followed by a black wipe (not white).
+    FeedCustomLowerFrame(stream, blackDeathLower, 6U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        // frameCapture (element 0) may draw on the first FileSelect frame,
+        // but the black WipeFadeBlackD (element 1) must disarm mFileSelectFade
+        // and stay hidden.
+        Require(batch.Draws.size() <= 3U, "black wipe layer leaked under mFileSelectFade");
+    }
+    // Frame 7: mFileSelectFade is now disarmed -> both lower draws stay hidden.
+    FeedCustomLowerFrame(stream, blackDeathLower, 7U);
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 2U, "mFileSelectFade stayed armed after non-white wipe");
+    }
+
+    unsetenv("SM3DL_FADE_CAPTURE");
+    SetCtrSingleScreenFadeCapture(false);
+}
+
 } // namespace
 
 int main() {
@@ -4222,6 +4313,7 @@ int main() {
     TestMapFadePatchesAndWorldWipe();
     TestMapAppearRamp();
     TestMapRevealWipeAndFileSelectFade();
+    TestFrameCaptureNeverArmsDialogOrCoversUpperWipes();
     TestMapStoredItemUpperRule();
     TestFadeMemoSwitch();
     TestBatchedVertexFetchAndCompactMemos();

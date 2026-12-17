@@ -495,18 +495,22 @@ void TestCourseLayout() {
             "GuideGyro arrow was not hidden while scope is active");
     Require(!PlaceCtrUpperScreenElement(scene, kUpperCoins, 32U, 256U, false, true).Moves,
             "Coins rule should not trigger while scope overlay is active");
-    // Telescope [L] Zoom Out and Zoom In [R] bottom prompts lift cleanly clear of the bottom edge.
+    Require(PlaceCtrUpperScreenElement(scene, kUpperTimer, 32U, 256U, false, true).Moves,
+            "Timer must stay compact during Cannon Scope instead of popping to native 1.0x");
+    // Telescope [L] Zoom Out and Zoom In [R] bottom prompts stay at native 1.0x
+    // without independent scaling/shifting so icon and text remain pixel-locked.
     {
-        const auto leftGuide =
-            PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{2.0F, 225.0F, 34.0F, 257.0F}, 32U, 32U, false, true);
-        const auto rightGuide =
-            PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{366.0F, 225.0F, 398.0F, 257.0F}, 32U, 32U, false, true);
-        Require(leftGuide.Moves && leftGuide.WideSide < 0.0F && rightGuide.Moves && rightGuide.WideSide > 0.0F,
-                "Telescope L/R zoom prompts were not lifted and edge-anchored");
-        const auto lRect = CtrUpperToMovedUpper(CtrUpperScreenViewportFor(leftGuide), {2.0F, 257.0F});
-        const auto rRect = CtrUpperToMovedUpper(CtrUpperScreenViewportFor(rightGuide), {398.0F, 257.0F});
-        Require(lRect.Y <= 238.0F && rRect.Y <= 238.0F,
-                "Telescope L/R zoom prompts are still clipped at the bottom edge");
+        const auto leftIcon =
+            PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{2.0F, 207.0F, 34.0F, 239.0F}, 32U, 32U, false, true);
+        const auto leftText =
+            PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{32.0F, 214.0F, 172.0F, 232.0F}, 128U, 128U, false, true);
+        const auto rightIcon =
+            PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{366.0F, 207.0F, 398.0F, 239.0F}, 32U, 32U, false, true);
+        const auto rightText =
+            PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{228.0F, 214.0F, 368.0F, 232.0F}, 128U, 128U, false, true);
+        Require(!leftIcon.Moves && !leftIcon.Hidden && !leftText.Moves && !leftText.Hidden &&
+                    !rightIcon.Moves && !rightIcon.Hidden && !rightText.Moves && !rightText.Hidden,
+                "Telescope L/R zoom prompts must remain natively aligned without per-piece scaling");
     }
     // CounterTimeLimit_Appear scales to 1.3x (~x 286..405, y -2..42): must stay compact in top-right,
     // while ResultWait centres Timer around x 151..235, y 90..119 and must NOT move.
@@ -1186,6 +1190,21 @@ void TestDialogLayout() {
         kBackdrop, kFileRowA, kFileRowB, kFileRowC, Layered(kBackdrop, 2), kFileBackButton};
     Require(ClassifyCtrSingleScreenScene(menu) == CtrSingleScreenScene::FileSelect,
             "the plain file select is not the file select scene");
+    // A 256x512 frame capture ([-80..400, 0..240]) is NOT a dark dim overlay
+    // and must not classify a transition frame with a stray non-reserve HUD
+    // element as Dialog (which would arm mFileSelectFade across Unknown).
+    auto capture = Element(-80.0F, 0.0F, 400.0F, 240.0F);
+    capture.TextureWidth = 256U;
+    capture.TextureHeight = 512U;
+    capture.VertexCount = 6U;
+    Require(!IsCtrLowerScreenDimOverlay(capture), "frame capture was mistaken for a dim overlay");
+    auto yellowWide = Layered(Element(-40.0F, 0.0F, 360.0F, 240.0F), 2);
+    yellowWide.ColorKnown = true;
+    yellowWide.Color = {1.0F, 0.90F, 0.0F, 1.0F};
+    Require(!IsCtrLowerScreenDimOverlay(yellowWide), "bright yellow wide layer was mistaken for a dim overlay");
+    const std::vector<CtrLowerScreenElement> transitionWithCapture{capture, kLives};
+    Require(ClassifyCtrSingleScreenScene(transitionWithCapture) != CtrSingleScreenScene::Dialog,
+            "frame capture plus a stray HUD element was misclassified as Dialog");
 }
 
 void TestEveryRuleStaysOnScreen() {
@@ -1487,8 +1506,53 @@ void TestButtonHints() {
             "button hints in the pause menu");
 }
 
+void TestRc5HudPolish() {
+    // 1. Hiding the course timer shifts the 3 Star Medals cleanly up to top-right Row 1
+    //    (same TargetY as Lives on the top-left) so no awkward gap remains.
+    const CtrLowerScreenElement lives = Element(247.0F, 3.0F, 315.0F, 38.0F);
+    const CtrLowerScreenElement medals = Element(116.0F, 3.0F, 206.0F, 38.0F);
+    const auto livesPlace = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Course, lives, false);
+    const auto medalsNormal = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Course, medals, false);
+    const auto medalsHiddenTimer = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Course, medals, true);
+    const auto pauseMedalsHiddenTimer = PlaceCtrLowerScreenElement(CtrSingleScreenScene::Pause, medals, true);
+    Require(medalsNormal.TargetY > livesPlace.TargetY + 10.0F,
+            "with timer visible, Star Medals sit in Row 2 below Timer");
+    Require(std::fabs(medalsHiddenTimer.TargetY - livesPlace.TargetY) < 0.01F,
+            "with timer hidden, Star Medals lift cleanly to Row 1 level with Lives");
+    Require(std::fabs(pauseMedalsHiddenTimer.TargetY - livesPlace.TargetY) < 0.01F,
+            "with timer hidden, Pause keeps Star Medals anchored in Row 1");
+
+    // 2. Coin pickup starburst glow (-16.4,-21.4)-(51.4,46.4) is inside kCourseCoinsUpperRegion
+    //    and moves identically to the coin counter glyphs.
+    const auto coinGlyph = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Course, CtrLowerScreenRect{5.5F, 2.0F, 66.0F, 31.0F}, 32U, 32U);
+    const auto coinShine = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Course, CtrLowerScreenRect{-16.4F, -21.4F, 51.4F, 46.4F}, 32U, 32U);
+    Require(coinGlyph.Moves && coinShine.Moves &&
+                std::fabs(coinShine.Scale - coinGlyph.Scale) < 0.001F &&
+                std::fabs(coinShine.TargetX - coinGlyph.TargetX) < 0.01F &&
+                std::fabs(coinShine.TargetY - coinGlyph.TargetY) < 0.01F,
+            "coin pickup starburst moves and scales identically to the coin counter");
+
+    // 3. Course Clear -> yellow wipe (Unknown right after Course): HUD stays pinned at compact
+    //    Course size at the top of the screen, glides smoothly to 1.0x towards the result tally,
+    //    and never perturbs respawn Mario xN centred at y ~ 120.
+    const auto clearStart = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Unknown, CtrLowerScreenRect{5.5F, 2.0F, 66.0F, 31.0F}, 32U, 256U, false, false, true);
+    const auto clearMid = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Unknown, CtrLowerScreenRect{5.5F, 44.0F, 66.0F, 73.0F}, 32U, 256U, false, false, true);
+    const auto clearEnd = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Unknown, CtrLowerScreenRect{5.5F, 90.0F, 66.0F, 119.0F}, 32U, 256U, false, false, true);
+    Require(clearStart.Moves && std::fabs(clearStart.Scale - coinGlyph.Scale) < 0.001F,
+            "Course Clear yellow wipe keeps Coins pinned at compact HUD scale at the top");
+    Require(clearMid.Moves && clearMid.Scale > coinGlyph.Scale && clearMid.Scale < 1.0F,
+            "Course Clear Coins smoothly scales up during centre tally glide");
+    Require(!clearEnd.Moves, "Course Clear Coins reaches native 1.0x at tally position");
+}
+
 int main() {
     TestButtonHints();
+    TestRc5HudPolish();
     TestWidescreenPlacement();
     TestSceneNames();
     TestClassification();

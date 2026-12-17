@@ -1176,6 +1176,7 @@ void CtrSingleScreenComposer::ResetPrediction() {
     mCachedPauseScrimPacket.reset();
     mLastPauseScrimAlpha = 0.0F;
     mPauseScrimSubmittedThisFrame = false;
+    mUpperCurtain = {};
     ++mStats.Resets;
 }
 
@@ -2928,23 +2929,26 @@ void CtrSingleScreenComposer::NoteUpperIris(const DrawView& draw, const Sm3dlPic
     const float width = upper.Right - upper.Left;
     const float height = upper.Bottom - upper.Top;
     if (width < kCtrUpperScreenWidth || std::fabs(width - height) > 0.02F * width) return;
-    std::vector<std::array<float, 2>> points;
-    points.reserve(24U);
-    const NdcBounds bounds = MeasureNdcUncached(draw, state, false, nullptr, &points);
-    if (!bounds.Known || points.size() < 8U) return;
+    mUpperIrisPoints.clear();
+    if (mUpperIrisPoints.capacity() < 24U) mUpperIrisPoints.reserve(24U);
+    const NdcBounds bounds = MeasureNdcUncached(draw, state, false, nullptr, &mUpperIrisPoints);
+    if (!bounds.Known || mUpperIrisPoints.size() < 8U || mUpperIrisPoints.size() > 24U) return;
     // Presented x = (1 - ndc y) * 200, presented y = (1 - ndc x) * 120.
     const auto inner = [&](size_t axis, float scale, float& low, float& high) {
-        std::vector<float> values;
-        values.reserve(points.size());
-        for (const auto& point : points) values.push_back((1.0F - point[axis]) * scale);
-        std::sort(values.begin(), values.end());
-        std::vector<float> distinct;
-        for (const float value : values) {
-            if (distinct.empty() || value - distinct.back() > 0.5F) distinct.push_back(value);
+        std::array<float, 24> values{};
+        const size_t n = mUpperIrisPoints.size();
+        for (size_t i = 0U; i < n; ++i) values[i] = (1.0F - mUpperIrisPoints[i][axis]) * scale;
+        std::sort(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(n));
+        std::array<float, 24> distinct{};
+        size_t distinctCount = 0U;
+        for (size_t i = 0U; i < n; ++i) {
+            if (distinctCount == 0U || values[i] - distinct[distinctCount - 1U] > 0.5F) {
+                distinct[distinctCount++] = values[i];
+            }
         }
-        if (distinct.size() < 4U) return false;
+        if (distinctCount < 4U) return false;
         low = distinct[1];
-        high = distinct[distinct.size() - 2U];
+        high = distinct[distinctCount - 2U];
         return high > low;
     };
     float left = 0.0F, right = 0.0F, top = 0.0F, bottom = 0.0F;
@@ -2977,6 +2981,34 @@ bool CtrSingleScreenComposer::OutsideUpperIris(float presentedX, float presented
     const float dx = (presentedX - mUpperIris.CenterX) / mUpperIris.RadiusX;
     const float dy = (presentedY - mUpperIris.CenterY) / mUpperIris.RadiusY;
     return dx * dx + dy * dy > 1.0F;
+}
+
+void CtrSingleScreenComposer::NoteUpperCurtain(const Sm3dlPicaDecodedDrawState& state,
+                                               const CtrLowerScreenRect& upper) noexcept {
+    if (!upper.Valid() || !state.Textures[0].Enabled || state.Textures[0].Width != 32U ||
+        state.Textures[0].Height != 32U) {
+        return;
+    }
+    const float width = upper.Right - upper.Left;
+    const float height = upper.Bottom - upper.Top;
+    // WipeCurtain's PicWipe / ShaWipe span ~800x240 across the full height.
+    if (width < 600.0F || height < 230.0F) return;
+    if (upper.Right <= 1.0F || upper.Left >= kCtrUpperScreenWidth - 1.0F) return;
+    const float wideFactor = std::max(mWideFactor, 1.0F);
+    const float presentedLeft = upper.Left * wideFactor;
+    const float presentedRight = upper.Right * wideFactor;
+    if (!mUpperCurtain.Active) {
+        mUpperCurtain.Active = true;
+        mUpperCurtain.Left = presentedLeft;
+        mUpperCurtain.Right = presentedRight;
+    } else {
+        mUpperCurtain.Left = std::min(mUpperCurtain.Left, presentedLeft);
+        mUpperCurtain.Right = std::max(mUpperCurtain.Right, presentedRight);
+    }
+}
+
+bool CtrSingleScreenComposer::CoveredByUpperCurtain(float presentedX) const noexcept {
+    return mUpperCurtain.Active && presentedX >= mUpperCurtain.Left && presentedX <= mUpperCurtain.Right;
 }
 
 // The world map's own fade layer: a white quad over the whole lower screen
@@ -3489,6 +3521,24 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     const uint64_t swizzleIdentity = shader.Swizzles.MutationIdentity();
     const uint32_t entryPoint = state.ShaderInterface.VertexMainOffset;
     const uint32_t outputMask = state.ShaderInterface.OutputMask & 0xFFFFU;
+    // Colour / alpha output components (semantics 8-11), 4 bits per output register.
+    uint64_t colorMaskBits = 0U;
+    {
+        unsigned mapIndex = 0U;
+        for (uint32_t m = outputMask; m != 0U && mapIndex < 7U; m &= m - 1U) {
+            const unsigned reg = static_cast<unsigned>(std::countr_zero(m));
+            const uint32_t map = draw.Registers[kOutputMapRegister + mapIndex++];
+            for (unsigned c = 0U; c < 4U; ++c) {
+                const uint32_t semantic = (map >> (c * 8U)) & 0x1FU;
+                if (semantic >= 8U && semantic <= 11U) {
+                    colorMaskBits |= uint64_t{1} << (reg * 4U + c);
+                }
+            }
+        }
+    }
+    const auto isColorComponent = [&](unsigned reg, unsigned component) noexcept {
+        return ((colorMaskBits >> (reg * 4U + component)) & 1ULL) != 0ULL;
+    };
     if (shader.ProgramWordCount <= shader.Program.size() &&
         shader.SwizzleWordCount <= shader.Swizzles.size()) {
         static_assert(sizeof(shader.BooleanUniforms) == 16U);
@@ -3513,7 +3563,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                    (static_cast<uint64_t>(position.Register) << 54U) |
                    (static_cast<uint64_t>(positionComponents) << 58U);
             const size_t slot = static_cast<size_t>(
-                ((programIdentity ^ swizzleIdentity ^ meta ^ boolLo ^ boolHi) *
+                ((programIdentity ^ swizzleIdentity ^ meta ^ colorMaskBits ^ boolLo ^ boolHi) *
                  0x9E3779B97F4A7C15ULL) >>
                 59U);
             cacheSlot = &mStaticFlatFactsCache[slot];
@@ -3521,6 +3571,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             if ((((storedMeta ^ meta) & ~kStaticFlag) |
                  (cacheSlot->ProgramIdentity ^ programIdentity) |
                  (cacheSlot->SwizzleIdentity ^ swizzleIdentity) |
+                 (cacheSlot->ColorMask ^ colorMaskBits) |
                  (cacheSlot->BoolLo ^ boolLo) |
                  (cacheSlot->BoolHi ^ boolHi)) == 0U) {
                 if ((storedMeta & kStaticFlag) != 0U) {
@@ -3544,6 +3595,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             if (staticTaint != nullptr) {
                 using Rows = std::array<uint64_t, 2>;
                 Rows vertexPosition{};
+                Rows vertexColor{};
                 Rows otherRows{};
                 const auto add = [](Rows& to, const Rows& from) noexcept {
                     to[0] |= from[0];
@@ -3554,13 +3606,21 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                     for (unsigned component = 0; component < 4U; ++component) {
                         const bool isPosition =
                             reg == position.Register && (positionComponents & (1U << component)) != 0U;
-                        add(isPosition ? vertexPosition : otherRows, staticTaint->Outputs[reg][component]);
+                        if (isPosition) {
+                            add(vertexPosition, staticTaint->Outputs[reg][component]);
+                        } else if (isColorComponent(reg, component)) {
+                            add(vertexColor, staticTaint->Outputs[reg][component]);
+                        } else {
+                            add(otherRows, staticTaint->Outputs[reg][component]);
+                        }
                     }
                 }
                 Sm3dlPicaFlatRowFacts facts;
                 for (size_t word = 0; word < 2U; ++word) {
                     facts.PositionOnly[word] =
-                        vertexPosition[word] & ~otherRows[word] & ~staticTaint->Discrete[word];
+                        vertexPosition[word] & ~vertexColor[word] & ~otherRows[word] & ~staticTaint->Discrete[word];
+                    facts.ColorOnly[word] =
+                        vertexColor[word] & ~vertexPosition[word] & ~otherRows[word] & ~staticTaint->Discrete[word];
                 }
                 facts.Read = staticTaint->Read;
                 facts.Discrete = staticTaint->Discrete;
@@ -3569,6 +3629,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                     *cacheSlot = {meta | kStaticFlag,
                                   programIdentity,
                                   swizzleIdentity,
+                                  colorMaskBits,
                                   boolLo,
                                   boolHi,
                                   facts};
@@ -3581,6 +3642,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                 *cacheSlot = {meta,
                               programIdentity,
                               swizzleIdentity,
+                              colorMaskBits,
                               boolLo,
                               boolHi,
                               {}};
@@ -3600,7 +3662,8 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
         const MeasureMemo& m = mMeasureMemo[mLastMeasureHitSlot];
         if (m.FlatValid && m.FlatOutputMask == outputMask &&
             m.FlatPositionRegister == position.Register &&
-            m.FlatPositionComponents == positionComponents) {
+            m.FlatPositionComponents == positionComponents &&
+            m.FlatColorMask == colorMaskBits) {
             bool same = true;
             if (m.FlatDiscreteCount != 0U) {
                 const auto* stored = mMeasureFlatDiscretePool.data() + m.FlatDiscreteOffset;
@@ -3648,6 +3711,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
         m.FlatOutputMask = static_cast<uint16_t>(outputMask);
         m.FlatPositionRegister = position.Register;
         m.FlatPositionComponents = static_cast<uint8_t>(positionComponents);
+        m.FlatColorMask = colorMaskBits;
         m.FlatFacts = facts;
         m.FlatValid = true;
     };
@@ -3716,6 +3780,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
         if (mFlatRowsMemoHashes[slot] != inputHash) continue;
         const FlatRowsMemo& memo = mFlatRowsMemo[slot];
         if (memo.ProgramIdentity != programIdentity || memo.SwizzleIdentity != swizzleIdentity ||
+            memo.ColorMask != colorMaskBits ||
             memo.EntryPoint != entryPoint || memo.VertexCount != input.VertexCount ||
             memo.OutputMask != state.ShaderInterface.OutputMask ||
             !SameBytes16(&memo.IntegerUniforms, &shader.IntegerUniforms) ||
@@ -3760,6 +3825,8 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     // Rows that feed the position of every vertex (the draw's transform: the
     // pane's matrix, the projection), not those of one glyph or corner.
     Rows positionRows{~uint64_t{0}, ~uint64_t{0}};
+    Rows positionAny{};
+    Rows colorRows{};
     Rows otherRows{};
     Rows discrete{};
     Rows read{};
@@ -3789,16 +3856,26 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             const unsigned reg = static_cast<unsigned>(std::countr_zero(outMask));
             for (unsigned component = 0; component < 4U; ++component) {
                 const bool isPosition = reg == position.Register && (positionComponents & (1U << component)) != 0U;
-                add(isPosition ? vertexPosition : otherRows, taint.Outputs[reg][component]);
+                if (isPosition) {
+                    add(vertexPosition, taint.Outputs[reg][component]);
+                } else if (isColorComponent(reg, component)) {
+                    add(colorRows, taint.Outputs[reg][component]);
+                } else {
+                    add(otherRows, taint.Outputs[reg][component]);
+                }
             }
         }
         positionRows[0] &= vertexPosition[0];
         positionRows[1] &= vertexPosition[1];
+        add(positionAny, vertexPosition);
         add(discrete, taint.Discrete);
         add(read, taint.Read);
     }
     Sm3dlPicaFlatRowFacts facts;
-    for (size_t word = 0; word < 2U; ++word) facts.PositionOnly[word] = positionRows[word] & ~otherRows[word] & ~discrete[word];
+    for (size_t word = 0; word < 2U; ++word) {
+        facts.PositionOnly[word] = positionRows[word] & ~colorRows[word] & ~otherRows[word] & ~discrete[word];
+        facts.ColorOnly[word] = colorRows[word] & ~positionAny[word] & ~otherRows[word] & ~discrete[word];
+    }
     facts.Read = read;
     facts.Discrete = discrete;
     facts.Known = true;
@@ -3814,6 +3891,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     memo.ProgramIdentity = programIdentity;
     memo.SwizzleIdentity = swizzleIdentity;
     memo.InputHash = inputHash;
+    memo.ColorMask = colorMaskBits;
     memo.EntryPoint = entryPoint;
     memo.VertexCount = input.VertexCount;
     memo.OutputMask = state.ShaderInterface.OutputMask;
@@ -3962,11 +4040,13 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
         mScopeOverlayThisFrame = true;
     }
     NoteUpperIris(draw, state, upper);
+    NoteUpperCurtain(state, upper);
     const bool coveredByWindow =
         (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
     const bool scopeActive = mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed);
     auto placement = PlaceCtrUpperScreenElement(mUpperScene, upper, state.Textures[0].Width,
-                                                state.Textures[0].Height, coveredByWindow, scopeActive);
+                                                state.Textures[0].Height, coveredByWindow, scopeActive,
+                                                mResultTransitionFromCourse);
     if (mUpperScene == CtrSingleScreenScene::Pause || mUpperScene == CtrSingleScreenScene::MapPause) {
         EmitPauseScrimBeforeUpper2d(state);
     }
@@ -4191,7 +4271,24 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             // pieces take the scene's upper-screen rule, if it has one.
             const bool layoutPiece =
                 movesUpper && CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) && MoveUpperLayoutDraw(draw, wide);
-            (void)layoutPiece;
+            // CounterCoin's pickup shine (starburst glow + radiating sparkles)
+            // is emitted by nw::eft through a dedicated 45-deg perspective
+            // camera at row 86 (2-attribute 32x32 billboards, <= 48 vertices)
+            // over the native top-left coin icon. Relocate it with the moved
+            // coin counter so the sparkle follows the compact 3D World HUD.
+            bool coinShinePiece = false;
+            constexpr uint16_t kVertexCountRegister = 0x228U;
+            if (!layoutPiece && movesUpper && rows.FirstRow == 86U &&
+                (mUpperScene == CtrSingleScreenScene::Course || mUpperScene == CtrSingleScreenScene::Pause) &&
+                registers[kVertexCountRegister] <= 48U &&
+                std::fabs(shader.FloatUniforms[86][1] - 2.4142135F) < 0.02F &&
+                EnsureScratchDecoded(draw)) {
+                const auto& st = mScratchDecodedState;
+                if (st.VertexInput.AttributeCount == 2U && st.Textures[0].Enabled &&
+                    st.Textures[0].Width == 32U && st.Textures[0].Height == 32U) {
+                    coinShinePiece = MoveUpperLayoutDraw(draw, wide);
+                }
+            }
             // The world map's stored item: a model (744 vertices for the
             // Super Leaf) drawn into the white disc at the top right through
             // a camera of its own, about eight times narrower than the
@@ -4200,7 +4297,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             // model takes the same rule, or it stays at full size beside the
             // disc (the owner's fifth console run). Only such a narrow camera
             // is measured.
-            if (!layoutPiece && !CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) &&
+            if (!layoutPiece && !coinShinePiece && !CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) &&
                 (mUpperScene == CtrSingleScreenScene::Map || mUpperScene == CtrSingleScreenScene::MapPause)) {
                 constexpr float kNarrowCameraScale = 8.0F;
                 const auto& xRow = shader.FloatUniforms[rows.FirstRow];
@@ -4225,10 +4322,9 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             // partly in view keeps the widened projection, so it stays
             // aligned with the scene (the last castle has 12-vertex quads of
             // full height beside the view).
-            constexpr uint16_t kVertexCountRegister = 0x228U;
             constexpr uint32_t kMaximumScreenQuadVertices = 12U;
             bool fillsView = false;
-            if (registers[kVertexCountRegister] <= kMaximumScreenQuadVertices) {
+            if (!coinShinePiece && registers[kVertexCountRegister] <= kMaximumScreenQuadVertices) {
                 if (EnsureScratchDecoded(draw)) {
                     const NdcBounds bounds = MeasureNdc(draw, mScratchDecodedState, true);
                     fillsView = bounds.Known && ((bounds.MinY <= -0.995F && bounds.MaxY >= 0.995F) ||
@@ -4241,7 +4337,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             } else {
                 const bool applyCourseCamera =
                     mUpperScene == CtrSingleScreenScene::Course &&
-                    !CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow);
+                    !CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) && !coinShinePiece;
                 const float camZoom = applyCourseCamera
                                           ? mCourseCameraZoom.load(std::memory_order_relaxed)
                                           : 1.0F;
@@ -4320,7 +4416,11 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                      state.Textures[0].Width, state.Textures[0].Height)) {
         mScopeOverlayThisFrame = true;
     }
-    if (placed.Known) NoteUpperIris(draw, state, CtrLowerScreenRect{placed.Left, placed.Top, placed.Right, placed.Bottom});
+    if (placed.Known) {
+        const CtrLowerScreenRect upperRect{placed.Left, placed.Top, placed.Right, placed.Bottom};
+        NoteUpperIris(draw, state, upperRect);
+        NoteUpperCurtain(state, upperRect);
+    }
     // A scene's rule for pieces of the upper screen's 2D layer.
     if ((mUpperScene == CtrSingleScreenScene::Pause || mUpperScene == CtrSingleScreenScene::MapPause) &&
         placed.Known && !placed.Placement.Stretch) {
@@ -4332,7 +4432,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
         const bool scopeActive = mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed);
         const CtrLowerScreenRect upper{placed.Left, placed.Top, placed.Right, placed.Bottom};
         auto placement = PlaceCtrUpperScreenElement(
-            mUpperScene, upper, state.Textures[0].Width, state.Textures[0].Height, coveredByWindow, scopeActive);
+            mUpperScene, upper, state.Textures[0].Width, state.Textures[0].Height, coveredByWindow, scopeActive,
+            mResultTransitionFromCourse);
         if ((mUpperScene == CtrSingleScreenScene::Map || mUpperScene == CtrSingleScreenScene::MapPause) &&
             placement.Moves) {
             constexpr float kMapHudRightEdge = kCtrUpperScreenWidth - 16.0F;
@@ -4441,7 +4542,8 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     }
 
     const auto* rule = FindCtrSingleScreenRegionRule(mScene, element);
-    auto placement = PlaceCtrLowerScreenElement(mScene, element);
+    auto placement = PlaceCtrLowerScreenElement(
+        mScene, element, mCourseTimerHidden.load(std::memory_order_relaxed));
     if ((mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Pause ||
          mScene == CtrSingleScreenScene::TitleMenu) &&
         rule != nullptr && rule->Name == "lives" && !placement.Hidden && element.BoundsKnown) {
@@ -4454,9 +4556,11 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         // A world chosen with L and R and not tapped yet: the arrow and the
         // selected tab's light square (a 40 x 40 piece at the top) move by
         // whole tabs to it, so the choice shows before the world changes.
+        // Measure the element's own drawn tab column instead of the previous
+        // frame's selected tab so the switch frame never overshoots into an
+        // adjacent tab or over the [L] button.
         const int preview = mMapTabPreview.load(std::memory_order_relaxed);
-        const int selected = mSelectedWorldTab.load(std::memory_order_relaxed);
-        if (preview >= 0 && selected >= 0 && preview != selected) {
+        if (preview >= 0) {
             constexpr float kTab = 40.0F;
             constexpr float kSlack = 4.0F;
             const auto& bounds = element.Bounds;
@@ -4464,7 +4568,10 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
             const bool selectedSquare = rule->Name == "map_tabs" && std::fabs(bounds.Width() - kTab) <= kSlack &&
                                         std::fabs(bounds.Height() - kTab) <= kSlack && std::fabs(bounds.Top) <= kSlack;
             if (pointer || selectedSquare) {
-                placement.TargetX += static_cast<float>(preview - selected) * kTab * placement.Scale;
+                const int drawnTab = std::clamp(static_cast<int>(bounds.CenterX() / kTab), 0, 7);
+                if (preview != drawnTab) {
+                    placement.TargetX += static_cast<float>(preview - drawnTab) * kTab * placement.Scale;
+                }
             }
         }
     }
@@ -4498,13 +4605,21 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         }
     }
     if (CtrSingleScreenFadeCapture()) {
-        // Only the fade after a file is chosen: the level-entry card draws a
-        // frame copy first as well, and placed over the picture it hid the
-        // card's text (deko3d, 2026-11-29).
+        // Only the white fade after a file is chosen: the level-entry card
+        // (yellow WipeCurtainD) and death screen (black WipeFadeBlackD) draw a
+        // frame copy first as well, and placed over the picture they cover the
+        // upper card's text (StageStartInfo / CounterMarioInfo).
         if (mScene == CtrSingleScreenScene::FileSelect || mScene == CtrSingleScreenScene::Dialog) {
             if (frameCapture) mFileSelectFade = true;
         } else if (mScene != CtrSingleScreenScene::Unknown) {
             mFileSelectFade = false;
+        }
+        if (mFileSelectFade && element.AfterFrameCapture && element.ColorKnown) {
+            const bool whiteFade =
+                element.Color[0] > 0.95F && element.Color[1] > 0.95F && element.Color[2] > 0.95F;
+            if (!whiteFade) {
+                mFileSelectFade = false;
+            }
         }
         if (!mFileSelectFade && (frameCapture || element.AfterFrameCapture)) placement.Hidden = true;
     }
@@ -4545,13 +4660,25 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         ++mStats.HiddenDraws;
         return true;
     }
-    if (mUpperIris.RadiusY > 0.0F && element.BoundsKnown && !placement.WideStretch) {
-        // Outside the upper screen's circle: left out (see mUpperIris).
+    if ((mUpperIris.RadiusY > 0.0F || (mUpperCurtain.Active && mScene == CtrSingleScreenScene::Course)) &&
+        element.BoundsKnown && !placement.WideStretch) {
+        // Outside the upper screen's circle or behind a fullscreen level-card
+        // curtain: test multi-glyph HUD counters (lives, star medals) at a
+        // shared group centre so individual digits do not linger behind.
         const auto upper = CtrLowerToUpper(CtrSingleScreenViewportFor(placement), element.Bounds);
         const float wideFactor = std::max(mWideFactor, 1.0F);
         const float shift = (wideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F * (1.0F + placement.WideSide);
-        const bool outside = OutsideUpperIris(upper.CenterX() + shift, upper.CenterY());
-        if (outside) {
+        float testX = upper.CenterX() + shift;
+        float testY = upper.CenterY();
+        if (rule != nullptr && rule->Name == "lives") {
+            testX = placement.TargetX + 20.0F + shift;
+            testY = placement.TargetY;
+        } else if (rule != nullptr && rule->Name == "star_medals") {
+            testX = placement.TargetX - 22.0F + shift;
+            testY = placement.TargetY;
+        }
+        if (OutsideUpperIris(testX, testY) ||
+            (mScene == CtrSingleScreenScene::Course && CoveredByUpperCurtain(testX))) {
             ++mStats.HiddenDraws;
             return true;
         }
@@ -4722,13 +4849,14 @@ bool CtrSingleScreenComposer::HandleUpperSizedLowerDraw(const DrawView& draw, Su
         return true;
     }
     const Sm3dlPicaDecodedDrawState& state = mScratchDecodedState;
-    if (mUpperIris.RadiusY > 0.0F) {
+    if (mUpperIris.RadiusY > 0.0F || (mUpperCurtain.Active && mScene == CtrSingleScreenScene::Course)) {
         // With its ring: left out once the ring's middle is outside the upper
-        // screen's circle (see mUpperIris).
+        // screen's circle (see mUpperIris) or behind a fullscreen yellow wipe.
         const auto ring = CtrLowerToUpper(CtrSingleScreenViewportFor(*placement), CtrCourseReserveItemTouchPoint());
         const float wideFactor = std::max(mWideFactor, 1.0F);
         const float shift = (wideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F * (1.0F + placement->WideSide);
-        if (OutsideUpperIris(ring.X + shift, ring.Y)) {
+        if (OutsideUpperIris(ring.X + shift, ring.Y) ||
+            (mScene == CtrSingleScreenScene::Course && CoveredByUpperCurtain(ring.X + shift))) {
             ++mStats.HiddenDraws;
             return true;
         }
@@ -5042,6 +5170,7 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         mLastPauseScrimAlpha = 0.0F;
     }
     mUpperIris = {};
+    mUpperCurtain = {};
     if (mDebug && (mWideFactor > 1.0F || !mUpperPlaced.empty()) && (mStats.Frames % kDebugReportInterval) == 1U) {
         std::fprintf(stderr,
                      "SM3DL_WIDESCREEN frame=%llu factor=%.4f perspective_draws=%llu view_filling_quads=%llu "
@@ -5131,11 +5260,17 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
             }
         }
     }
+    const CtrSingleScreenScene previousUpperScene = mUpperScene;
     mScene = mForcedScene.value_or(shown);
     // The upper screen's pieces keep the placement of the screen a message
     // window or a notice was opened over (the file select's logo stays on
     // the left behind "You don't have any usable Mii characters").
     if (mScene != CtrSingleScreenScene::Window && mScene != CtrSingleScreenScene::Dialog) mUpperScene = mScene;
+    if (mUpperScene == CtrSingleScreenScene::Unknown) {
+        if (previousUpperScene == CtrSingleScreenScene::Course) mResultTransitionFromCourse = true;
+    } else {
+        mResultTransitionFromCourse = false;
+    }
     mStats.Scene = mScene;
     mPublishedScene.store(mScene, std::memory_order_relaxed);
     mUpperTransfersPerFrame = mUpperTransfers;

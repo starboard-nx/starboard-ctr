@@ -256,6 +256,7 @@ struct TitleCheatsProvider {
     bool (*HandlesPc)(uint32_t pc) noexcept = nullptr;
     bool (*ExecuteHook)(uint32_t pc, TitleCheatGuestState& state,
                         const TitleCheatMemory& memory, uint32_t* nextPc) noexcept = nullptr;
+    bool (*IsCourseTimerHidden)() noexcept = nullptr;
 };
 
 struct TitleHooks {

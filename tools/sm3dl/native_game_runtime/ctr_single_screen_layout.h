@@ -219,7 +219,8 @@ void SetCtrSingleScreenFadeCapture(bool enabled) noexcept;
 [[nodiscard]] const CtrSingleScreenRegionRule* FindCtrSingleScreenRegionRule(
     CtrSingleScreenScene scene, const CtrLowerScreenElement& element) noexcept;
 [[nodiscard]] CtrSingleScreenPlacement PlaceCtrLowerScreenElement(
-    CtrSingleScreenScene scene, const CtrLowerScreenElement& element) noexcept;
+    CtrSingleScreenScene scene, const CtrLowerScreenElement& element,
+    bool courseTimerHidden = false) noexcept;
 
 // --- upper-screen pieces that move -------------------------------------------------
 
@@ -265,12 +266,17 @@ struct CtrUpperScreenPlacement {
 // scopeActive: true when a fullscreen telescope or cannon scope overlay is
 // active on the upper screen (hides the 3DS GuideGyro icon and prevents
 // Course HUD overlays from colliding with scope controls).
+// courseResultTransition: true while transitioning out of a Course into
+// Unknown (COURSE CLEAR! -> yellow wipe and tally glide) so Coins and Timer
+// keep their compact Course HUD placement during the wipe and smoothly ease
+// back to full size as they glide to the centre tally.
 [[nodiscard]] CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                                  const CtrLowerScreenRect& upperBounds,
                                                                  uint16_t textureWidth = 0,
                                                                  uint16_t textureHeight = 0,
                                                                  bool coveredByWindow = false,
-                                                                 bool scopeActive = false) noexcept;
+                                                                 bool scopeActive = false,
+                                                                 bool courseResultTransition = false) noexcept;
 
 // Fullscreen binocular/cannon scope mask (GameTelescope PicFilterL/PicFilterR
 // and GameCannonScope PicFilter: 64x64 MyCannon.bclim stretched over full

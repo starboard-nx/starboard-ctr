@@ -159,6 +159,9 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] float CourseCameraPitch() const noexcept {
         return mCourseCameraPitch.load(std::memory_order_relaxed);
     }
+    void SetCourseTimerHidden(bool hidden) noexcept {
+        mCourseTimerHidden.store(hidden, std::memory_order_relaxed);
+    }
     // Uses this scene's layout whatever the lower screen shows (layout
     // experiments; the world map has no signature of its own yet).
     void SetForcedScene(std::optional<CtrSingleScreenScene> scene) noexcept { mForcedScene = scene; }
@@ -298,8 +301,12 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         }
         constexpr uint16_t kTexture0DimensionsRegister = 0x082U;
         const uint32_t dimensions = registers[kTexture0DimensionsRegister];
-        return CtrSingleScreenUpperRuleMayApply(mUpperScene, static_cast<uint16_t>((dimensions >> 16U) & 0x7FFU),
-                                                static_cast<uint16_t>(dimensions & 0x7FFU));
+        const uint16_t texW = static_cast<uint16_t>((dimensions >> 16U) & 0x7FFU);
+        const uint16_t texH = static_cast<uint16_t>(dimensions & 0x7FFU);
+        if (mUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse) {
+            return (texW == 32U && texH == 256U) || (texW == 256U && texH == 32U);
+        }
+        return CtrSingleScreenUpperRuleMayApply(mUpperScene, texW, texH);
     }
     // Set by PlaceUpperDraw: the draw is not submitted (a hidden piece).
     bool mDropUpperDraw = false;
@@ -350,9 +357,25 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     UpperIris mUpperIris;
     [[nodiscard]] bool OutsideUpperIris(float presentedX, float presentedY) const noexcept;
     void NoteUpperIris(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper);
+    // Horizontal span of an active fullscreen WipeCurtain (yellow level-card /
+    // course-clear zigzag curtain, 800x240 with a 32x32 texture) in presented
+    // upper pixels. While active, Course lower-screen HUD pieces covered by
+    // the curtain stay hidden so they cannot peek onto the yellow level card.
+    struct UpperCurtain {
+        bool Active = false;
+        float Left = 0.0F;
+        float Right = 0.0F;
+    };
+    UpperCurtain mUpperCurtain;
+    std::vector<std::array<float, 2>> mUpperIrisPoints;
+    void NoteUpperCurtain(const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper) noexcept;
+    [[nodiscard]] bool CoveredByUpperCurtain(float presentedX) const noexcept;
     // A frame copy was seen in a file select (or its dialog) frame: the fade
     // after a file is chosen (config/fade_capture). Cleared in any other scene.
     bool mFileSelectFade = false;
+    // Set when mUpperScene leaves Course for Unknown (COURSE CLEAR! -> yellow
+    // wipe and tally glide) and cleared once any non-Unknown scene resumes.
+    bool mResultTransitionFromCourse = false;
     bool mMeasureEveryUpperLayoutDraw = false;  // SetDebugUpperLayer
     // config/interp_flat: draws of the 2D layer carry row facts to the queue
     // (Sm3dlPicaDecodedDrawState::FlatRows) for the in-between sampler.
@@ -391,6 +414,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         uint64_t ProgramIdentity = 0;
         uint64_t SwizzleIdentity = 0;
         uint64_t InputHash = 0;
+        uint64_t ColorMask = 0;
         uint32_t EntryPoint = 0;
         uint32_t VertexCount = 0;
         uint32_t OutputMask = 0;
@@ -528,6 +552,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     float mWideFactor = 1.0F;
     std::atomic<float> mCourseCameraZoom{1.0F};
     std::atomic<float> mCourseCameraPitch{0.0F};
+    std::atomic<bool> mCourseTimerHidden{false};
     // The uniform rows of the matrix that produces the clip position, per
     // vertex program seen (FindProjectionRows), keyed by a fingerprint of
     // the program.
@@ -611,6 +636,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         uint8_t FlatDiscreteCapacity = 0;
         uint16_t FlatOutputMask = 0;
         uint32_t FlatDiscreteOffset = 0;
+        uint64_t FlatColorMask = 0;
         Sm3dlPicaFlatRowFacts FlatFacts;
         // Content fallback metadata and pool slice (cold on version hits).
         uint16_t ActiveRegMask = 0;
@@ -846,6 +872,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         uint64_t Meta = 0U;
         uint64_t ProgramIdentity = 0U;
         uint64_t SwizzleIdentity = 0U;
+        uint64_t ColorMask = 0U;
         uint64_t BoolLo = 0U;
         uint64_t BoolHi = 0U;
         Sm3dlPicaFlatRowFacts Facts;

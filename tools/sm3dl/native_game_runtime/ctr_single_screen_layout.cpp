@@ -77,25 +77,29 @@ constexpr float kCourseCoinsScale = 0.54F;
 constexpr float kCourseTimerScale = 0.62F;
 constexpr bool kCourseLevelLabelHidden = true;
 constexpr float kPauseLevelLabelScale = 0.60F;
-// Native upper-screen CounterCoin (x 5.5-66, y 2-31, centre y 16.5) and
-// CounterTimeLimit (x 315-397.2, y 2-31, centre y 16.5).
-constexpr CtrLowerScreenRect kCourseCoinsUpperRegion{-12.0F, -24.0F, 122.0F, 50.0F};
+// Native upper-screen CounterCoin (x 5.5-66, y 2-31, centre y 16.5; coin-pickup
+// starburst glow reaches x -16.4..51.4, y -21.4..46.4) and CounterTimeLimit
+// (x 315-397.2, y 2-31, centre y 16.5).
+constexpr CtrLowerScreenRect kCourseCoinsUpperRegion{-24.0F, -28.0F, 122.0F, 54.0F};
 constexpr CtrScreenPoint kCourseCoinsAnchor{5.5F, 16.5F};
 constexpr CtrLowerScreenRect kCourseTimerUpperRegion{272.0F, -24.0F, 416.0F, 50.0F};
 constexpr CtrScreenPoint kCourseTimerAnchor{397.2F, 16.5F};
+// Course Clear -> yellow wipe & tally glide (Unknown right after Course):
+// keep Coins and Timer pinned to their compact Course HUD spots while resting
+// at the top during the yellow zigzag wipe (cy <= 20 covers both main glyphs
+// and their +2 px drop shadows), then smoothstep cleanly to native 1.0x scale
+// as they glide inward to the yellow result tally (stopping well before
+// respawn's Mario xN counter at cy ~ 120).
+constexpr float kCourseResultStartY = 20.0F;
+constexpr float kCourseResultCoinsEndY = 96.0F;
+constexpr float kCourseResultTimerEndY = 84.0F;
 // GuideGyro (3DS clamshell tilt prompt shown during Telescope/Cannon Scope):
 // PicDS (64x64, 56x56 at (12..68, 12..68)) and four PicArrow (8x16) around it.
 // Slides in from ty = +158 (upper y = -66) during GuideGyro_Appear.
+// Note: GameTelescope's bottom [L] Zoom Out / Zoom In [R] prompts already sit
+// unclipped at native 1.0x inside y = 207..239 and corner-dock via widescreen
+// placement, so they are left untouched to stay pixel-locked together.
 constexpr CtrLowerScreenRect kCourseGyroGuideUpperRegion{-10.0F, -90.0F, 92.0F, 92.0F};
-// Telescope bottom zoom prompts (GameTelescope.bclyt Guide at ty = -121,
-// upper y = 225..257): lift and scale cleanly into the bottom corners so the
-// [L] Zoom Out and Zoom In [R] icons are never clipped by the bottom edge.
-constexpr CtrLowerScreenRect kCourseScopeGuideLeftUpperRegion{-8.0F, 212.0F, 185.0F, 266.0F};
-constexpr CtrLowerScreenRect kCourseScopeGuideRightUpperRegion{215.0F, 212.0F, 408.0F, 266.0F};
-constexpr float kCourseScopeGuideScale = 0.72F;
-constexpr CtrScreenPoint kCourseScopeGuideLeftAnchor{2.0F, 241.0F};
-constexpr CtrScreenPoint kCourseScopeGuideRightAnchor{398.0F, 241.0F};
-constexpr float kCourseScopeGuideTargetY = 224.0F;
 // Reserve item box: sleek ~32 px ring (lower 83-237 x 54-208) in the bottom-left
 // corner aligned flush with Lives at x = 16, matching Super Mario 3D World.
 constexpr float kCourseReserveItemScale = 0.21F;
@@ -424,7 +428,7 @@ constexpr float kMapTrackScale = 0.36F;
 constexpr float kMapTrackLowerLeftX = 8.0F;
 constexpr float kMapTrackLowerBottomY = 178.0F;
 constexpr float kMapTrackLeftX = kHudMarginX;
-constexpr float kMapTrackBottomY = 67.5F;
+constexpr float kMapTrackBottomY = 62.0F;
 // The selected tab's arrow with its shadow (PicArrowWn, ShaArrowWn: under
 // the tab at lower y 40-57, pointing down into the panel this layout leaves
 // out) goes just above the strip, still pointing down: at the selected
@@ -792,6 +796,15 @@ bool IsCtrLowerScreenWindowPiece(const CtrLowerScreenElement& element) noexcept 
 bool IsCtrLowerScreenDimOverlay(const CtrLowerScreenElement& element) noexcept {
     // It has to lie over the screen: a wipe curtain waiting beside the screen
     // (the title's, at x -850..0) is as large and dims nothing.
+    // Exclude the 256x512 frame capture ([-80..400, 0..240]) and bright layers
+    // so level-entry / death wipe captures are never mistaken for a dark Dialog
+    // scrim (which would latch mFileSelectFade across Unknown and hide upper
+    // 2D cards like StageStartInfo and CounterMarioInfo).
+    if (IsCtrLowerScreenFrameCapture(element)) return false;
+    if (element.ColorKnown &&
+        (element.Color[0] > 0.5F || element.Color[1] > 0.5F || element.Color[2] > 0.5F)) {
+        return false;
+    }
     return IsCtrLowerScreenBackdrop(element) && element.Bounds.Width() >= kDimOverlayMinimumWidth &&
            element.Bounds.Left <= 0.0F && element.Bounds.Right >= kCtrLowerScreenWidth;
 }
@@ -1027,7 +1040,8 @@ bool IsCtrLowerScreenFadeLayer(const CtrLowerScreenElement& element) noexcept {
 }
 
 CtrSingleScreenPlacement PlaceCtrLowerScreenElement(CtrSingleScreenScene scene,
-                                                    const CtrLowerScreenElement& element) noexcept {
+                                                    const CtrLowerScreenElement& element,
+                                                    bool courseTimerHidden) noexcept {
     // A draw whose position could not be computed might be the backdrop, which
     // would cover the whole upper image: it is hidden like the backdrop and
     // counted (CtrSingleScreenStats::UnknownBoundsDraws).
@@ -1055,7 +1069,13 @@ CtrSingleScreenPlacement PlaceCtrLowerScreenElement(CtrSingleScreenScene scene,
     }
     if (const auto* rule = FindCtrSingleScreenRegionRule(scene, element)) {
         auto placement = rule->Placement;
-        if (scene == CtrSingleScreenScene::Pause && rule->Name == "pause_panel") {
+        if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
+            courseTimerHidden && rule->Name == "star_medals") {
+            // When the course timer is hidden, lift the 3 Star Medals cleanly
+            // into top-right Row 1 (level with Lives on the top-left) in both
+            // gameplay and Pause so they stay anchored without jumping down.
+            placement.TargetY = kHudFirstRowCenterY;
+        } else if (scene == CtrSingleScreenScene::Pause && rule->Name == "pause_panel") {
             const float cy = element.Bounds.CenterY();
             if (cy < 105.0F) placement.TargetY -= kPauseRowExtraGap;
             else if (cy > 167.0F) placement.TargetY += kPauseRowExtraGap;
@@ -1164,7 +1184,8 @@ bool CtrSingleScreenIsLayoutProjectionRow(uint32_t firstRow) noexcept {
 CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    const CtrLowerScreenRect& upperBounds,
                                                    uint16_t textureWidth, uint16_t textureHeight,
-                                                   bool coveredByWindow, bool scopeActive) noexcept {
+                                                   bool coveredByWindow, bool scopeActive,
+                                                   bool courseResultTransition) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
     const bool textureKnown = textureWidth != 0U && textureHeight != 0U;
@@ -1190,26 +1211,6 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         // Hide the 3DS clamshell tilt guide (GuideGyro) during Telescope / Cannon Scope,
         // including its slide-in animation before the scope mask finishes appearing.
         placement.Hidden = true;
-    } else if (scene == CtrSingleScreenScene::Course && scopeActive &&
-               !IsCtrUpperScreenScopeOverlay(upperBounds, textureWidth, textureHeight) &&
-               kCourseScopeGuideLeftUpperRegion.Contains(upperBounds, 0.0F)) {
-        placement.Moves = true;
-        placement.Scale = kCourseScopeGuideScale;
-        placement.AnchorX = kCourseScopeGuideLeftAnchor.X;
-        placement.AnchorY = kCourseScopeGuideLeftAnchor.Y;
-        placement.TargetX = kHudMarginX;
-        placement.TargetY = kCourseScopeGuideTargetY;
-        placement.WideSide = -1.0F;
-    } else if (scene == CtrSingleScreenScene::Course && scopeActive &&
-               !IsCtrUpperScreenScopeOverlay(upperBounds, textureWidth, textureHeight) &&
-               kCourseScopeGuideRightUpperRegion.Contains(upperBounds, 0.0F)) {
-        placement.Moves = true;
-        placement.Scale = kCourseScopeGuideScale;
-        placement.AnchorX = kCourseScopeGuideRightAnchor.X;
-        placement.AnchorY = kCourseScopeGuideRightAnchor.Y;
-        placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
-        placement.TargetY = kCourseScopeGuideTargetY;
-        placement.WideSide = 1.0F;
     } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
                !scopeActive && kCourseCoinsUpperRegion.Contains(upperBounds, 0.0F) &&
                (!textureKnown || coinEffectTexture)) {
@@ -1221,7 +1222,7 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         placement.TargetY = kHudSecondRowCenterY;
         placement.WideSide = -1.0F;
     } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
-               !scopeActive && kCourseTimerUpperRegion.Contains(upperBounds, 0.0F) &&
+               kCourseTimerUpperRegion.Contains(upperBounds, 0.0F) &&
                (!textureKnown || hudFontTexture)) {
         placement.Moves = true;
         placement.Scale = kCourseTimerScale;
@@ -1230,6 +1231,34 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         placement.TargetX = kCtrUpperScreenWidth - kHudMarginX;
         placement.TargetY = kHudFirstRowCenterY;
         placement.WideSide = 1.0F;
+    } else if (scene == CtrSingleScreenScene::Unknown && courseResultTransition &&
+               (!textureKnown || hudFontTexture) && upperBounds.Top >= -24.0F &&
+               upperBounds.Height() <= 48.0F && upperBounds.Width() <= 140.0F) {
+        const float cy = upperBounds.CenterY();
+        if (upperBounds.CenterX() < kCtrUpperScreenWidth * 0.5F && cy < kCourseResultCoinsEndY) {
+            const float t = std::clamp((cy - kCourseResultStartY) / (kCourseResultCoinsEndY - kCourseResultStartY),
+                                       0.0F, 1.0F);
+            const float s = t * t * (3.0F - 2.0F * t);
+            placement.Moves = true;
+            placement.Scale = kCourseCoinsScale + (1.0F - kCourseCoinsScale) * s;
+            placement.AnchorX = kCourseCoinsAnchor.X;
+            placement.AnchorY = kCourseCoinsAnchor.Y;
+            placement.TargetX = kHudMarginX + (kCourseCoinsAnchor.X - kHudMarginX) * s;
+            placement.TargetY = kHudSecondRowCenterY + (kCourseCoinsAnchor.Y - kHudSecondRowCenterY) * s;
+            placement.WideSide = -(1.0F - s);
+        } else if (upperBounds.CenterX() >= kCtrUpperScreenWidth * 0.5F && cy < kCourseResultTimerEndY) {
+            const float t = std::clamp((cy - kCourseResultStartY) / (kCourseResultTimerEndY - kCourseResultStartY),
+                                       0.0F, 1.0F);
+            const float s = t * t * (3.0F - 2.0F * t);
+            placement.Moves = true;
+            placement.Scale = kCourseTimerScale + (1.0F - kCourseTimerScale) * s;
+            placement.AnchorX = kCourseTimerAnchor.X;
+            placement.AnchorY = kCourseTimerAnchor.Y;
+            placement.TargetX = (kCtrUpperScreenWidth - kHudMarginX) +
+                                (kCourseTimerAnchor.X - (kCtrUpperScreenWidth - kHudMarginX)) * s;
+            placement.TargetY = kHudFirstRowCenterY + (kCourseTimerAnchor.Y - kHudFirstRowCenterY) * s;
+            placement.WideSide = 1.0F - s;
+        }
     } else if (scene == CtrSingleScreenScene::Pause && kPauseTitleUpperRegion.Contains(upperBounds, 0.0F)) {
         if (coveredByWindow) {
             placement.Hidden = true;
