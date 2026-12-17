@@ -258,6 +258,16 @@ target_include_directories(ctr_single_screen_layout_tests PRIVATE
     tools/sm3dl/native_game_runtime)
 sm3dl_target_defaults(ctr_single_screen_layout_tests FOLDER Tests)
 
+add_executable(ctr_docked_touch_nav_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/ctr_docked_touch_nav_tests.cpp
+    tools/sm3dl/native_game_runtime/ctr_single_screen_layout.cpp
+)
+target_compile_features(ctr_docked_touch_nav_tests PRIVATE cxx_std_20)
+target_include_directories(ctr_docked_touch_nav_tests PRIVATE
+    tools/sm3dl/native_game_runtime
+    tools/three_ds/input)
+sm3dl_target_defaults(ctr_docked_touch_nav_tests FOLDER Tests)
+
 add_executable(ctr_single_screen_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_single_screen_tests.cpp
 )

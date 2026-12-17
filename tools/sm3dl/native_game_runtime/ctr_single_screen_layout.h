@@ -431,6 +431,8 @@ struct CtrUpperScreenPlacement {
 // Unknown (COURSE CLEAR! -> yellow wipe and tally glide) so Coins and Timer
 // keep their compact Course HUD placement during the wipe and smoothly ease
 // back to full size as they glide to the centre tally.
+// hideHud: true to suppress gameplay HUD elements on Course and Map while
+// leaving menus, dialogs, pauses, and result tallies untouched.
 [[nodiscard]] CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                                  const CtrLowerScreenRect& upperBounds,
                                                                  uint16_t textureWidth = 0,
@@ -438,7 +440,8 @@ struct CtrUpperScreenPlacement {
                                                                  bool coveredByWindow = false,
                                                                  bool scopeActive = false,
                                                                  bool courseResultTransition = false,
-                                                                 float hudScale = 1.0F) noexcept;
+                                                                 float hudScale = 1.0F,
+                                                                 bool hideHud = false) noexcept;
 
 // Fullscreen binocular/cannon scope mask (GameTelescope PicFilterL/PicFilterR
 // and GameCannonScope PicFilter: 64x64 MyCannon.bclim stretched over full
@@ -468,6 +471,16 @@ struct CtrSingleScreenViewport {
     int16_t CornerX = 0;
     int16_t CornerY = 0;
     float Scale = 1.0F;
+};
+
+// A lower-pass draw of a composed frame that was moved onto the upper screen.
+struct CtrSingleScreenPlacedElement {
+    CtrLowerScreenRect Bounds;          // lower-screen pixels
+    CtrSingleScreenViewport Viewport;   // the viewport it was drawn with
+    std::string_view Rule;              // region rule name, empty for the scene default
+    // Widescreen: how far right of its place on the centred 400-pixel
+    // picture the element is presented, in upper-screen pixels.
+    float PresentedShift = 0.0F;
 };
 
 [[nodiscard]] CtrSingleScreenViewport CtrSingleScreenViewportFor(
