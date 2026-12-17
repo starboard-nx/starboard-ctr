@@ -4,7 +4,9 @@
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_native_settings_menu.h"
 #include "starboard_title_hooks.h"
+#include "../../../runtime/three_ds_recomp/include/fast/backends/gfx_deko3d.h"
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 
@@ -521,6 +523,274 @@ int main() {
                 m.Find("hud_scale")->Configured == 0 &&
                 m.FileText(0) == std::optional<std::string>("compact"),
                 "SyncRowValue switches docked/handheld HUD scale cleanly");
+    }
+
+    // Display tab additions: hide_hud (default off), distance_fog (default on,
+    // writes "0" when disabled), and hd_texture_scale (Full / Half / Quarter).
+    {
+        Require(Fast::Deko3d::ParseTexturePackDownscaleShift("") == 0U, "hd_texture_scale empty -> Full (0)");
+        Require(Fast::Deko3d::ParseTexturePackDownscaleShift("full") == 0U, "hd_texture_scale full -> 0");
+        Require(Fast::Deko3d::ParseTexturePackDownscaleShift("half") == 1U, "hd_texture_scale half -> 1");
+        Require(Fast::Deko3d::ParseTexturePackDownscaleShift("  HALF \r\n") == 1U, "hd_texture_scale trimmed HALF -> 1");
+        Require(Fast::Deko3d::ParseTexturePackDownscaleShift("1") == 1U, "hd_texture_scale 1 -> 1");
+        Require(Fast::Deko3d::ParseTexturePackDownscaleShift("quarter") == 2U, "hd_texture_scale quarter -> 2");
+        Require(Fast::Deko3d::ParseTexturePackDownscaleShift("QUARTER") == 2U, "hd_texture_scale QUARTER -> 2");
+        Require(Fast::Deko3d::ParseTexturePackDownscaleShift("2") == 2U, "hd_texture_scale 2 -> 2");
+        Require(Fast::Deko3d::ParseTexturePackDownscaleShift("invalid") == 0U, "hd_texture_scale invalid -> 0");
+
+        Fast::Deko3d::SetTexturePackDownscaleShift(1U);
+        Require(Fast::Deko3d::TexturePackDownscaleShift() == 1U, "Deko3d downscale shift 1 stored");
+        Fast::Deko3d::SetTexturePackDownscaleShift(2U);
+        Require(Fast::Deko3d::TexturePackDownscaleShift() == 2U, "Deko3d downscale shift 2 stored");
+        Fast::Deko3d::SetTexturePackDownscaleShift(9U);
+        Require(Fast::Deko3d::TexturePackDownscaleShift() == 2U, "Deko3d downscale shift clamped to 2");
+        Fast::Deko3d::SetTexturePackDownscaleShift(0U);
+        Require(Fast::Deko3d::TexturePackDownscaleShift() == 0U, "Deko3d downscale shift reset to 0");
+
+        std::vector<Row> rows;
+        {
+            Row r;
+            r.Key = r.File = "hide_hud";
+            r.Label = "Hide HUD";
+            r.Category = "Display";
+            r.When = Applies::Now;
+            r.Values = {{"off", std::nullopt, 0U}, {"on", std::string("1"), 0U}};
+            r.Configured = r.Current = 0;
+            rows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = r.File = "distance_fog";
+            r.Label = "Distance fog";
+            r.Category = "Display";
+            r.When = Applies::Now;
+            r.Values = {{"off", std::string("0"), 0U}, {"on", std::string("1"), 0U}};
+            r.Configured = r.Current = 1;
+            rows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = r.File = "hd_texture_scale";
+            r.Label = "HD texture resolution";
+            r.Category = "Display";
+            r.When = Applies::Now;
+            r.Values = {
+                {"Full", std::nullopt, 0U},
+                {"Half", std::string("half"), 0U},
+                {"Quarter", std::string("quarter"), 0U},
+            };
+            r.Configured = r.Current = 0;
+            rows.push_back(std::move(r));
+        }
+
+        Menu display(std::move(rows));
+        Buttons open;
+        open.Key = true;
+        Buttons right;
+        right.Right = true;
+        Buttons left;
+        left.Left = true;
+        std::optional<Change> ch;
+
+        Step(display, open); Step(display, none);
+        // hide_hud: default off -> on ("1") -> off (nullopt).
+        Require(display.Find("hide_hud")->Current == 0 && !display.FileText(0U).has_value(),
+                "hide_hud defaults to off with no file");
+        Step(display, a, &ch); Step(display, none);
+        Require(ch.has_value() && display.Find("hide_hud")->Current == 1 &&
+                    display.FileText(0U) == std::optional<std::string>("1"),
+                "hide_hud toggles on and writes 1");
+        Step(display, a, &ch); Step(display, none);
+        Require(ch.has_value() && display.Find("hide_hud")->Current == 0 && !display.FileText(0U).has_value(),
+                "hide_hud toggles back off and deletes file");
+
+        // distance_fog: default on -> off ("0") -> on ("1").
+        Step(display, down); Step(display, none);
+        Require(display.Selected() == 1U && display.Find("distance_fog")->Current == 1,
+                "distance_fog defaults to on");
+        Step(display, left, &ch); Step(display, none);
+        Require(ch.has_value() && display.Find("distance_fog")->Current == 0 &&
+                    display.FileText(1U) == std::optional<std::string>("0"),
+                "distance_fog off writes 0 so disabled state persists");
+        Step(display, right, &ch); Step(display, none);
+        Require(ch.has_value() && display.Find("distance_fog")->Current == 1 &&
+                    display.FileText(1U) == std::optional<std::string>("1"),
+                "distance_fog on writes 1");
+
+        // hd_texture_scale: Full (nullopt) -> Half ("half") -> Quarter ("quarter"), clamps on Left/Right.
+        Step(display, down); Step(display, none);
+        Require(display.Selected() == 2U && !display.FileText(2U).has_value(),
+                "hd_texture_scale Full deletes config file");
+        Step(display, left, &ch); Step(display, none);
+        Require(!ch.has_value() && display.Find("hd_texture_scale")->Current == 0,
+                "hd_texture_scale clamps at Full");
+        Step(display, right, &ch); Step(display, none);
+        Require(ch.has_value() && display.Find("hd_texture_scale")->Current == 1 &&
+                    display.FileText(2U) == std::optional<std::string>("half"),
+                "hd_texture_scale steps to Half -> half");
+        Step(display, right, &ch); Step(display, none);
+        Require(ch.has_value() && display.Find("hd_texture_scale")->Current == 2 &&
+                    display.FileText(2U) == std::optional<std::string>("quarter"),
+                "hd_texture_scale steps to Quarter -> quarter");
+        Step(display, right, &ch); Step(display, none);
+        Require(!ch.has_value() && display.Find("hd_texture_scale")->Current == 2,
+                "hd_texture_scale clamps at Quarter");
+        Step(display, a, &ch); Step(display, none);
+        Require(ch.has_value() && display.Find("hd_texture_scale")->Current == 0 &&
+                    !display.FileText(2U).has_value(),
+                "hd_texture_scale A wraps Quarter back to Full");
+    }
+
+    // Controls deadzone / button mapping and System save-state rows remain hidden
+    // until their runtimes are injected, then appear cleanly in their categories.
+    {
+        std::vector<Row> rows;
+        {
+            Row r;
+            r.Key = r.File = "fps_counter";
+            r.Label = "Show FPS";
+            r.Category = "Display";
+            r.Values = {{"Off", std::nullopt, 0U}, {"Bottom left", std::string("1"), 0U}};
+            rows.push_back(std::move(r));
+        }
+        const auto addDeadzone = [&](const char* key, const char* label, int initialIdx) {
+            Row r;
+            r.Key = key;
+            r.Label = label;
+            r.Category = "Controls";
+            r.When = Applies::Now;
+            r.Hidden = true; // Hidden until NativeControlConfigRuntime is injected.
+            constexpr std::array<const char*, 9> kPcts{
+                "5%", "10%", "15%", "18%", "20%", "25%", "30%", "35%", "40%"};
+            for (const char* pct : kPcts) {
+                r.Values.push_back({pct, std::nullopt, 0U});
+            }
+            r.Configured = r.Current = initialIdx;
+            rows.push_back(std::move(r));
+        };
+        addDeadzone("left_stick_deadzone", "Left stick deadzone", 1);
+        addDeadzone("right_stick_deadzone", "Right stick deadzone", 4);
+        {
+            Row r;
+            r.Key = "button_mapping";
+            r.Label = "Button mapping";
+            r.Category = "Controls";
+            r.When = Applies::Now;
+            r.Hidden = true;
+            r.Values = {{"Open", std::nullopt, 0U}};
+            rows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = r.File = "savestate_slot";
+            r.Label = "Save state slot";
+            r.Category = "System";
+            r.When = Applies::Now;
+            r.Hidden = true; // Hidden until SavestateLibrary is injected.
+            r.Values = {
+                {"Quick", std::nullopt, 0U},
+                {"Slot 1", std::string("1"), 0U},
+                {"Slot 2", std::string("2"), 0U},
+                {"Slot 3", std::string("3"), 0U},
+                {"Slot 4", std::string("4"), 0U},
+                {"Slot 5", std::string("5"), 0U},
+            };
+            rows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = "savestate_save";
+            r.Label = "Save state";
+            r.Category = "System";
+            r.When = Applies::Now;
+            r.Hidden = true;
+            r.Values = {{"Save", std::nullopt, 0U}};
+            rows.push_back(std::move(r));
+        }
+        {
+            Row r;
+            r.Key = "savestate_load";
+            r.Label = "Load state";
+            r.Category = "System";
+            r.When = Applies::Now;
+            r.Hidden = true;
+            r.Values = {{"Load", std::nullopt, 0U}};
+            rows.push_back(std::move(r));
+        }
+
+        Menu m(std::move(rows));
+        Require(m.Categories().size() == 1U && m.Categories()[0] == "Display",
+                "hidden Controls/System rows omit empty categories before runtime injection");
+
+        // Inject control config runtime -> Controls category appears with 3 rows.
+        Require(m.SetRowHidden("left_stick_deadzone", false) &&
+                    m.SetRowHidden("right_stick_deadzone", false) &&
+                    m.SetRowHidden("button_mapping", false),
+                "unhiding Controls deadzone and button mapping rows succeeds");
+        Require(m.Categories().size() == 2U && m.Categories()[1] == "Controls",
+                "Controls category appears when control runtime is injected");
+
+        // Inject savestate library -> System category appears with 3 rows.
+        Require(m.SetRowHidden("savestate_slot", false) &&
+                    m.SetRowHidden("savestate_save", false) &&
+                    m.SetRowHidden("savestate_load", false),
+                "unhiding System save-state rows succeeds");
+        Require(m.Categories().size() == 3U && m.Categories()[2] == "System",
+                "System category appears when savestate library is injected");
+
+        Buttons open;
+        open.Key = true;
+        Buttons right;
+        right.Right = true;
+        Buttons left;
+        left.Left = true;
+        std::optional<Change> ch;
+
+        // Navigate into Controls and verify deadzone clamping and empty config File.
+        Step(m, open); Step(m, none);
+        Step(m, down); Step(m, none); // Controls in sidebar
+        Require(m.ActiveCategory() == 1U && m.SidebarFocused(), "Controls category selected");
+        Step(m, right); Step(m, none); // enter Controls pane
+        Require(!m.SidebarFocused() && m.Rows()[m.Selected()].Key == "left_stick_deadzone",
+                "first Controls row is left_stick_deadzone");
+        Require(m.Find("left_stick_deadzone")->File.empty() &&
+                    m.Find("right_stick_deadzone")->File.empty(),
+                "deadzone rows use empty File (persisted via control config JSON only)");
+        Step(m, left, &ch); Step(m, none);
+        Require(ch.has_value() && m.Find("left_stick_deadzone")->Current == 0,
+                "left_stick_deadzone steps down from 10% to 5%");
+        Step(m, left, &ch); Step(m, none);
+        Require(!ch.has_value() && m.Find("left_stick_deadzone")->Current == 0,
+                "left_stick_deadzone clamps at 5%");
+
+        // Navigate to button_mapping action row.
+        Step(m, down); Step(m, none); // right_stick_deadzone
+        Step(m, down); Step(m, none); // button_mapping
+        Require(m.Rows()[m.Selected()].Key == "button_mapping", "button_mapping row selected");
+        Step(m, right, &ch); Step(m, none);
+        Require(!ch.has_value(), "button_mapping action row ignores Right");
+        Step(m, a, &ch); Step(m, none);
+        Require(ch.has_value() && m.Rows()[ch->RowIndex].Key == "button_mapping",
+                "button_mapping fires on A");
+
+        // Return to sidebar, enter System, verify save-state slot stepping & save/load actions.
+        Step(m, b); Step(m, none);
+        Step(m, down); Step(m, none); // System
+        Step(m, a); Step(m, none);    // enter System
+        Require(!m.SidebarFocused() && m.Rows()[m.Selected()].Key == "savestate_slot",
+                "first System row is savestate_slot");
+        Require(!m.FileText(m.Selected()).has_value(), "Quick slot uses nullopt file text");
+        Step(m, right, &ch); Step(m, none);
+        Require(ch.has_value() && m.Find("savestate_slot")->Current == 1 &&
+                    m.FileText(m.Selected()) == std::optional<std::string>("1"),
+                "savestate_slot steps from Quick to Slot 1");
+        Step(m, down); Step(m, none); // savestate_save
+        Require(m.Rows()[m.Selected()].Key == "savestate_save", "savestate_save selected");
+        Step(m, a, &ch); Step(m, none);
+        Require(ch.has_value() && m.Rows()[ch->RowIndex].Key == "savestate_save",
+                "savestate_save activates on A");
+        m.SetOpen(false);
+        Require(!m.Open(), "SetOpen(false) closes menu after queuing savestate action");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

@@ -9,10 +9,14 @@
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/backends/pica_ab_cycle.h"
+#include "sm3dl/renderer/azahar_texture_pack.h"
+#include "sm3dl_native_control_config.h"
 #include "sm3dl_native_pica_visual_frame.h"
 #include "sm3dl_native_pica_presentation_scheduler.h"
+#include "sm3dl_native_pica_vulkan_bridge.h"
 #include "sm3dl_host_audio_stream.h"
 #include "sm3dl_native_a32_dsp_hle.h"
+#include "sm3dl_savestate_library.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_mii_bridge.h"
 #include "starboard_title_hooks.h"
@@ -26,14 +30,13 @@
 #include "sm3dl_switch_updater.h"
 #include "sm3dl_title_whole_aot_abi.h"
 #include <atomic>
-#include <memory>
-#include <mutex>
 #include <thread>
 #endif
 #endif
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -42,6 +45,8 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <utility>
@@ -94,6 +99,109 @@ std::optional<std::string> ReadMultilineSetting(const char* file, const char* en
 // start with '0' (an empty file counts as on).
 bool OnUnlessZero(const std::optional<std::string>& text) {
     return text.has_value() && (text->empty() || (*text)[0] != '0');
+}
+
+bool IsExplicitOff(const std::optional<std::string>& text) {
+    if (!text.has_value()) return false;
+    std::string trimmed = *text;
+    while (!trimmed.empty() &&
+           (trimmed.back() == '\r' || trimmed.back() == '\n' ||
+            trimmed.back() == ' ' || trimmed.back() == '\t')) {
+        trimmed.pop_back();
+    }
+    size_t start = 0U;
+    while (start < trimmed.size() && (trimmed[start] == ' ' || trimmed[start] == '\t')) {
+        ++start;
+    }
+    trimmed.erase(0U, start);
+    if (trimmed.empty()) return false;
+    for (char& ch : trimmed) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return trimmed[0] == '0' || trimmed == "off" || trimmed == "false";
+}
+
+constexpr std::array<int32_t, 9> kDeadzonePercents{5, 10, 15, 18, 20, 25, 30, 35, 40};
+
+int NearestDeadzoneIndex(int32_t percent) noexcept {
+    int bestIdx = 0;
+    int32_t bestDiff = std::abs(percent - kDeadzonePercents[0]);
+    for (size_t i = 1U; i < kDeadzonePercents.size(); ++i) {
+        const int32_t diff = std::abs(percent - kDeadzonePercents[i]);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx = static_cast<int>(i);
+        }
+    }
+    return bestIdx;
+}
+
+struct ButtonMapEntry {
+    NativeControlAction Action;
+    const char* Label;
+};
+
+constexpr std::array<ButtonMapEntry, 14> kButtonMapEntries{{
+    {NativeControlAction::A, "A"},
+    {NativeControlAction::B, "B"},
+    {NativeControlAction::X, "X"},
+    {NativeControlAction::Y, "Y"},
+    {NativeControlAction::L, "L"},
+    {NativeControlAction::R, "R"},
+    {NativeControlAction::Zl, "ZL"},
+    {NativeControlAction::Zr, "ZR"},
+    {NativeControlAction::Start, "Start"},
+    {NativeControlAction::Select, "Select"},
+    {NativeControlAction::DpadUp, "D-Pad Up"},
+    {NativeControlAction::DpadDown, "D-Pad Down"},
+    {NativeControlAction::DpadLeft, "D-Pad Left"},
+    {NativeControlAction::DpadRight, "D-Pad Right"},
+}};
+constexpr int kButtonMapRowCount = static_cast<int>(kButtonMapEntries.size()) + 1;
+constexpr float kButtonMapCaptureTimeoutSeconds = 5.0F;
+
+const char* SwitchGamepadButtonLabel(NativeGamepadButton button) noexcept {
+    switch (button) {
+    case NativeGamepadButton::A: return "A";
+    case NativeGamepadButton::B: return "B";
+    case NativeGamepadButton::X: return "X";
+    case NativeGamepadButton::Y: return "Y";
+    case NativeGamepadButton::LeftShoulder: return "L";
+    case NativeGamepadButton::RightShoulder: return "R";
+    case NativeGamepadButton::LeftTrigger: return "ZL";
+    case NativeGamepadButton::RightTrigger: return "ZR";
+    case NativeGamepadButton::Back: return "-";
+    case NativeGamepadButton::Start: return "+";
+    case NativeGamepadButton::LeftStick: return "L3";
+    case NativeGamepadButton::RightStick: return "R3";
+    case NativeGamepadButton::DpadUp: return "D-Pad Up";
+    case NativeGamepadButton::DpadDown: return "D-Pad Down";
+    case NativeGamepadButton::DpadLeft: return "D-Pad Left";
+    case NativeGamepadButton::DpadRight: return "D-Pad Right";
+    case NativeGamepadButton::Guide: return "Home";
+    case NativeGamepadButton::None:
+    default: return "None";
+    }
+}
+
+constexpr std::array<const char*, 6> kSavestateSlotLabels{
+    "Quick", "Slot 1", "Slot 2", "Slot 3", "Slot 4", "Slot 5",
+};
+constexpr std::array<const char*, 6> kSavestateSlotFiles{
+    "quick.sm3dlsav",
+    "slot1.sm3dlsav",
+    "slot2.sm3dlsav",
+    "slot3.sm3dlsav",
+    "slot4.sm3dlsav",
+    "slot5.sm3dlsav",
+};
+
+std::filesystem::path SavestateSlotPath(const SavestateLibrary& library, int slotIndex) {
+    const int clamped = std::clamp(slotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+    if (clamped == 0 && !library.FixedSlot().empty()) {
+        return library.FixedSlot();
+    }
+    return library.Directory() / kSavestateSlotFiles[static_cast<size_t>(clamped)];
 }
 
 Row OnOff(std::string key, std::string label, Applies when, bool configuredOn, uint32_t bit,
@@ -167,9 +275,33 @@ struct State {
     uint32_t GatewayCodeEnd = 0U;
     int BottomScreenStyle = 0; // 0 = centred overlay / modal only, 1 = corner PiP / minimap
     bool HudOverlay = true;
+    bool HideHud = false;
+    bool DistanceFog = true;
+    uint8_t HdTextureScaleShift = 0U;
     bool DockedMode = true;
     int HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
     int HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+    std::shared_ptr<NativeControlConfigRuntime> ControlConfig;
+    bool ButtonMapOpen = false;
+    bool ButtonMapWaitRelease = false;
+    int ButtonMapSelected = 0;
+    int ButtonMapScroll = 0;
+    bool ButtonMapPrevA = false;
+    bool ButtonMapPrevB = false;
+    int ButtonMapMoveDir = 0;
+    double ButtonMapMoveSeconds = 0.0;
+    int ButtonMapMoveRepeats = 0;
+    bool ButtonMapCapturing = false;
+    NativeControlAction ButtonMapCaptureAction = NativeControlAction::A;
+    std::chrono::steady_clock::time_point ButtonMapCaptureStartedAt{};
+    std::shared_ptr<SavestateLibrary> Savestates;
+    int SavestateSlotIndex = 0;
+    std::array<bool, 6> SavestateSlotOccupied{};
+    bool CloseWaitButtonRelease = false;
+    std::mutex StatusToastMutex;
+    std::string StatusToastText;
+    std::chrono::steady_clock::time_point StatusToastStartedAt{};
+    std::chrono::steady_clock::time_point StatusToastExpiresAt{};
     std::vector<GameLanguage> AvailableLanguages;
     std::string ActiveBootLanguageCode = "en";
     std::string ActiveBootLanguageLabel = "English";
@@ -259,6 +391,110 @@ std::string TrimLine(std::string text) {
 State& Get() {
     static State* state = new State;
     return *state;
+}
+
+void SetStatusToast(State& state, std::string message, float durationSeconds) {
+    std::lock_guard<std::mutex> lock(state.StatusToastMutex);
+    if (message.empty() || durationSeconds <= 0.0F) {
+        state.StatusToastText.clear();
+        state.StatusToastStartedAt = {};
+        state.StatusToastExpiresAt = {};
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const float clampedSec = std::clamp(durationSeconds, 0.25F, 30.0F);
+    state.StatusToastText = std::move(message);
+    state.StatusToastStartedAt = now;
+    state.StatusToastExpiresAt =
+        now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::duration<float>(clampedSec));
+}
+
+void RefreshSavestateSlotCache(State& state) {
+    state.SavestateSlotOccupied.fill(false);
+    if (state.Savestates == nullptr) return;
+    for (int i = 0; i < static_cast<int>(kSavestateSlotFiles.size()); ++i) {
+        const auto path = SavestateSlotPath(*state.Savestates, i);
+        std::error_code ec;
+        state.SavestateSlotOccupied[static_cast<size_t>(i)] =
+            std::filesystem::is_regular_file(path, ec) && !ec;
+    }
+}
+
+void SyncControlRowsFromRuntime(State& state) {
+    if (state.ControlConfig == nullptr) return;
+    const auto cfg = state.ControlConfig->Snapshot().Config;
+    (void)state.TheMenu.SyncRowValue(
+        "left_stick_deadzone", NearestDeadzoneIndex(cfg.MovementStickDeadZonePercent));
+    (void)state.TheMenu.SyncRowValue(
+        "right_stick_deadzone", NearestDeadzoneIndex(cfg.LookStickDeadZonePercent));
+}
+
+bool ApplyControlConfig(State& state, const NativeControlConfig& cfg, const char* context) {
+    if (state.ControlConfig == nullptr) return false;
+    std::string err;
+    if (state.ControlConfig->Persistent()) {
+        if (state.ControlConfig->Apply(cfg, &err)) {
+            return true;
+        }
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU %s save failed: %s\n", context, err.c_str());
+        return state.ControlConfig->Preview(cfg, nullptr);
+    }
+    return state.ControlConfig->Preview(cfg, nullptr);
+}
+
+void PollBindingCaptureState(State& state, bool completedOrCancelledHint) {
+    if (!state.ButtonMapCapturing) return;
+    if (state.ControlConfig == nullptr) {
+        state.ButtonMapCapturing = false;
+        state.ButtonMapWaitRelease = true;
+        return;
+    }
+    using Phase = ThreeDsRecomp::Input::BindingCapturePhase;
+    const auto snap = state.ControlConfig->BindingCaptureStatus();
+    if (snap.Phase == Phase::Complete) {
+        const NativeGamepadButton captured = snap.Binding.Gamepad;
+        state.ControlConfig->CancelBindingCapture();
+        if (captured != NativeGamepadButton::None) {
+            auto cfg = state.ControlConfig->Snapshot().Config;
+            const size_t actionIdx = static_cast<size_t>(state.ButtonMapCaptureAction);
+            if (actionIdx < cfg.Bindings.size()) {
+                const NativeGamepadButton previous = cfg.Bindings[actionIdx].Gamepad;
+                if (previous != captured) {
+                    if (previous != NativeGamepadButton::None) {
+                        ThreeDsRecomp::Input::SwapGamepadSources(cfg.Bindings, previous, captured);
+                    } else {
+                        for (auto& b : cfg.Bindings) {
+                            if (b.Gamepad == captured) b.Gamepad = NativeGamepadButton::None;
+                        }
+                        cfg.Bindings[actionIdx].Gamepad = captured;
+                    }
+                    cfg.Profile = NativeControlProfile::Custom;
+                    (void)ApplyControlConfig(state, cfg, "button_mapping");
+                    StarboardCtr::HdRumble::TriggerPreset(
+                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
+                    state.LogLines.push_back(
+                        std::string("button_map_") + NativeControlActionName(state.ButtonMapCaptureAction) +
+                        "=" + NativeGamepadButtonName(captured));
+                }
+            }
+        }
+        state.ButtonMapCapturing = false;
+        state.ButtonMapWaitRelease = true;
+        return;
+    }
+    if (snap.Phase == Phase::Cancelled || snap.Phase == Phase::Idle) {
+        state.ButtonMapCapturing = false;
+        state.ButtonMapWaitRelease = true;
+        return;
+    }
+    const float elapsed =
+        std::chrono::duration<float>(std::chrono::steady_clock::now() - state.ButtonMapCaptureStartedAt).count();
+    if (elapsed >= kButtonMapCaptureTimeoutSeconds || completedOrCancelledHint) {
+        state.ControlConfig->CancelBindingCapture();
+        state.ButtonMapCapturing = false;
+        state.ButtonMapWaitRelease = true;
+    }
 }
 
 std::vector<ScriptStep> ParseScript(const std::string& text) {
@@ -376,6 +612,116 @@ std::vector<Row> MakeRows() {
         const auto text = ReadSetting("hd_textures", "SM3DL_HD_TEXTURES");
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("hd_textures", "HD texture packs", Applies::Now, on, Ab::kHdTextures, std::string("0")));
+    }
+    {
+        // Decode scale for HD texture packs (0 = Full, 1 = Half, 2 = Quarter).
+        Row row;
+        row.Key = row.File = "hd_texture_scale";
+        row.Label = "HD texture resolution";
+        row.When = Applies::Now;
+        row.Values = {
+            {"Full", std::nullopt, 0U},
+            {"Half", std::string("half"), 0U},
+            {"Quarter", std::string("quarter"), 0U},
+        };
+        const auto text = ReadSetting("hd_texture_scale", "SM3DL_HD_TEXTURE_SCALE");
+        const uint8_t shift = text.has_value()
+                                  ? Fast::Deko3d::ParseTexturePackDownscaleShift(*text)
+                                  : 0U;
+        row.Configured = row.Current = static_cast<int>(std::min<uint8_t>(shift, 2U));
+        rows.push_back(std::move(row));
+    }
+    {
+        // In-game PICA distance fog (on by default; "0"/"off"/"false" disables).
+        const auto text = ReadSetting("distance_fog", "SM3DL_DISTANCE_FOG");
+        const bool on = !IsExplicitOff(text);
+        rows.push_back(OnOff("distance_fog", "Distance fog", Applies::Now, on, 0U, std::string("0")));
+    }
+    {
+        // Hide course and world map HUD (shown when paused). Off by default.
+        const auto text = ReadSetting("hide_hud", "SM3DL_HIDE_HUD");
+        const bool on = text.has_value() && !IsExplicitOff(text);
+        rows.push_back(OnOff("hide_hud", "Hide HUD", Applies::Now, on, 0U));
+    }
+    {
+        // Stick deadzones and interactive controller button mapping (backed by
+        // NativeControlConfigRuntime and persisted in sm3dl_controls.json).
+        const auto& ctrl = Get().ControlConfig;
+        const NativeControlConfig cfg =
+            ctrl != nullptr ? ctrl->Snapshot().Config : NativeControlConfig{};
+        auto makeDeadzoneRow = [&](const char* key, const char* label, int32_t currentPct) {
+            Row row;
+            row.Key = key;
+            row.File.clear();
+            row.Label = label;
+            row.When = Applies::Now;
+            row.Hidden = (ctrl == nullptr);
+            row.Values.reserve(kDeadzonePercents.size());
+            for (const int32_t pct : kDeadzonePercents) {
+                row.Values.push_back({std::to_string(pct) + "%", std::nullopt, 0U});
+            }
+            row.Configured = row.Current = NearestDeadzoneIndex(currentPct);
+            return row;
+        };
+        rows.push_back(makeDeadzoneRow("left_stick_deadzone", "Left stick deadzone",
+                                       cfg.MovementStickDeadZonePercent));
+        rows.push_back(makeDeadzoneRow("right_stick_deadzone", "Right stick deadzone",
+                                       cfg.LookStickDeadZonePercent));
+        Row mapRow;
+        mapRow.Key = "button_mapping";
+        mapRow.File.clear();
+        mapRow.Label = "Button mapping";
+        mapRow.When = Applies::Now;
+        mapRow.Hidden = (ctrl == nullptr);
+        mapRow.Values = {{"Open", std::nullopt, 0U}};
+        rows.push_back(std::move(mapRow));
+    }
+    {
+        // Save-state slot selector and save/load actions (shown when a SavestateLibrary
+        // has been injected by the window session).
+        const bool hasSavestates = Get().Savestates != nullptr;
+        Row slotRow;
+        slotRow.Key = slotRow.File = "savestate_slot";
+        slotRow.Label = "Save state slot";
+        slotRow.When = Applies::Now;
+        slotRow.Hidden = !hasSavestates;
+        slotRow.Values.reserve(kSavestateSlotLabels.size());
+        for (size_t i = 0U; i < kSavestateSlotLabels.size(); ++i) {
+            slotRow.Values.push_back(
+                {kSavestateSlotLabels[i],
+                 i == 0U ? std::nullopt : std::optional<std::string>(std::to_string(i)),
+                 0U});
+        }
+        int slotIdx = 0;
+        if (const auto text = ReadSetting("savestate_slot", "SM3DL_SAVESTATE_SLOT");
+            text.has_value() && !text->empty()) {
+            char* end = nullptr;
+            const long parsed = std::strtol(text->c_str(), &end, 10);
+            if (end != text->c_str() && parsed >= 0L &&
+                parsed < static_cast<long>(kSavestateSlotFiles.size())) {
+                slotIdx = static_cast<int>(parsed);
+            }
+        }
+        slotRow.Configured = slotRow.Current = slotIdx;
+        rows.push_back(std::move(slotRow));
+
+        Row saveRow;
+        saveRow.Key = "savestate_save";
+        saveRow.File.clear();
+        saveRow.Label = "Save state";
+        saveRow.When = Applies::Now;
+        saveRow.Hidden = !hasSavestates;
+        saveRow.Values = {{"Save", std::nullopt, 0U}};
+        rows.push_back(std::move(saveRow));
+
+        Row loadRow;
+        loadRow.Key = "savestate_load";
+        loadRow.File.clear();
+        loadRow.Label = "Load state";
+        loadRow.When = Applies::Now;
+        loadRow.Hidden = !hasSavestates;
+        loadRow.Values = {{"Load", std::nullopt, 0U}};
+        rows.push_back(std::move(loadRow));
     }
     {
         // On by default: no file = on, 0 = off.
@@ -1065,13 +1411,18 @@ std::vector<Row> MakeRows() {
         placements.push_back({"dynamic_resolution", "Display", "Lower resolution in heavy scenes to hold 60 FPS"});
     }
     placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
+    placements.push_back({"distance_fog", "Display", "Show in-game distance fog"});
     placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus and HUD artwork"});
     placements.push_back({"hd_textures", "Display", ""});
+    placements.push_back({"hd_texture_scale", "Display", "Decode scale for HD texture packs (lower uses less memory)"});
     if (hasHudOverlay) {
         placements.push_back({"hud_overlay", "Display", "Relocate floating HUD elements onto the wide screen"});
     }
     if (singleScreen || hasHudOverlay) {
         placements.push_back({"hud_scale", "Display", "Adjust the size of on-screen HUD elements"});
+    }
+    if (singleScreen) {
+        placements.push_back({"hide_hud", "Display", "Hide course and world map HUD (shown when paused)"});
     }
     if (native60 || (!singleScreen && profile.BottomScreenCenteredOverlay)) {
         placements.push_back({"bottom_screen_style", "Display",
@@ -1082,6 +1433,9 @@ std::vector<Row> MakeRows() {
     placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
 
     // --- Controls ---
+    placements.push_back({"button_mapping", "Controls", "Customise controller button layout"});
+    placements.push_back({"left_stick_deadzone", "Controls", "Ignore small resting movement on the left stick"});
+    placements.push_back({"right_stick_deadzone", "Controls", "Ignore small resting movement on the right stick"});
     if (hasRumble) {
         placements.push_back({"rumble", "Controls", "Controller vibration strength"});
     }
@@ -1122,6 +1476,9 @@ std::vector<Row> MakeRows() {
     }
 
     // --- System ---
+    placements.push_back({"savestate_slot", "System", "Slot used for saving and loading states"});
+    placements.push_back({"savestate_save", "System", "Snapshot gameplay and save data into the selected slot"});
+    placements.push_back({"savestate_load", "System", "Restore gameplay and save data from the selected slot"});
     if (Get().AvailableLanguages.size() > 1U) {
         placements.push_back({"language", "System", "Game language (applies on next launch)"});
     }
@@ -1747,12 +2104,83 @@ void Apply(State& state, const Change& change) {
         return;
     }
 #if defined(__SWITCH__)
-    if (row.Key == "hd_textures" && !Fast::Deko3d::HasInstalledTexturePack()) {
+    if ((row.Key == "hd_textures" || row.Key == "hd_texture_scale") &&
+        !Fast::Deko3d::HasInstalledTexturePack()) {
         // Keep the setting untouched until the player installs a texture pack.
-        state.TheMenu.OverrideAtStart("hd_textures", row.Configured);
+        state.TheMenu.OverrideAtStart(row.Key, row.Configured);
         return;
     }
 #endif
+    if (row.Key == "button_mapping") {
+        if (state.ControlConfig != nullptr) {
+            state.ButtonMapOpen = true;
+            state.ButtonMapWaitRelease = true;
+            state.ButtonMapSelected = 0;
+            state.ButtonMapScroll = 0;
+            state.ButtonMapCapturing = false;
+            state.ButtonMapPrevA = true;
+            state.ButtonMapPrevB = false;
+            state.ButtonMapMoveDir = 0;
+            state.ButtonMapMoveSeconds = 0.0;
+            state.ButtonMapMoveRepeats = 0;
+        }
+        return;
+    }
+    if (row.Key == "left_stick_deadzone" || row.Key == "right_stick_deadzone") {
+        if (state.ControlConfig != nullptr) {
+            const int idx = std::clamp(row.Current, 0, static_cast<int>(kDeadzonePercents.size()) - 1);
+            const int32_t pct = kDeadzonePercents[static_cast<size_t>(idx)];
+            auto cfg = state.ControlConfig->Snapshot().Config;
+            if (row.Key == "left_stick_deadzone") {
+                cfg.MovementStickDeadZonePercent = pct;
+            } else {
+                cfg.LookStickDeadZonePercent = pct;
+            }
+            (void)ApplyControlConfig(state, cfg, row.Key.c_str());
+            state.LogLines.push_back(row.Key + "=" + std::to_string(pct));
+        }
+        return;
+    }
+    if (row.Key == "savestate_slot") {
+        state.SavestateSlotIndex =
+            std::clamp(row.Current, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+    }
+    if (row.Key == "savestate_save") {
+        if (state.Savestates != nullptr) {
+            const int slot =
+                std::clamp(state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+            const auto path = SavestateSlotPath(*state.Savestates, slot);
+            state.Savestates->Request(SavestateRequest{SavestateRequestKind::Save, false, path});
+            state.SavestateSlotOccupied[static_cast<size_t>(slot)] = true;
+            state.TheMenu.SetOpen(false);
+            state.CloseWaitButtonRelease = true;
+            StarboardCtr::HdRumble::TriggerPreset(
+                StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+            state.LogLines.push_back(std::string("savestate_save=slot_") + std::to_string(slot));
+        }
+        return;
+    }
+    if (row.Key == "savestate_load") {
+        if (state.Savestates != nullptr) {
+            const int slot =
+                std::clamp(state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+            const auto path = SavestateSlotPath(*state.Savestates, slot);
+            std::error_code ec;
+            const bool exists = std::filesystem::is_regular_file(path, ec) && !ec;
+            state.SavestateSlotOccupied[static_cast<size_t>(slot)] = exists;
+            if (!exists) {
+                SetStatusToast(state, "Selected save state slot is empty", 2.6F);
+                return;
+            }
+            state.Savestates->Request(SavestateRequest{SavestateRequestKind::Load, false, path});
+            state.TheMenu.SetOpen(false);
+            state.CloseWaitButtonRelease = true;
+            StarboardCtr::HdRumble::TriggerPreset(
+                StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+            state.LogLines.push_back(std::string("savestate_load=slot_") + std::to_string(slot));
+        }
+        return;
+    }
     if (row.Key == "mii") {
         if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
             StarboardCtr::MiiBridge::SelectByIndex(static_cast<size_t>(std::max(0, row.Current)));
@@ -1764,6 +2192,17 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "fps_counter") state.FpsCounterPosition = std::clamp(row.Current, 0, 2);
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
+    if (row.Key == "hide_hud") state.HideHud = row.Current == 1;
+    if (row.Key == "distance_fog") {
+        state.DistanceFog = row.Current == 1;
+        Sm3dlNativeGame::SetPicaDistanceFogEnabled(state.DistanceFog);
+    }
+    if (row.Key == "hd_texture_scale") {
+        const uint8_t shift = static_cast<uint8_t>(std::clamp(row.Current, 0, 2));
+        state.HdTextureScaleShift = shift;
+        Fast::Deko3d::SetTexturePackDownscaleShift(shift);
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetDownscaleShift(shift);
+    }
     if (row.Key == "motion_controls") state.MotionControls = row.Current == 1;
     if (row.Key == "camera_zoom") {
         constexpr std::array<float, 4> kZooms{1.15F, 1.0F, 0.88F, 0.78F};
@@ -2479,7 +2918,8 @@ void DrawMenu(State& state, float width, float height) {
         const char* chipText = value.Name.c_str();
         bool missingTexturePack = false;
 #if defined(__SWITCH__)
-        if (row.Key == "hd_textures" && !Fast::Deko3d::HasInstalledTexturePack()) {
+        if ((row.Key == "hd_textures" || row.Key == "hd_texture_scale") &&
+            !Fast::Deko3d::HasInstalledTexturePack()) {
             missingTexturePack = true;
             chipText = "No pack";
         }
@@ -2642,8 +3082,24 @@ void DrawMenu(State& state, float width, float height) {
             ImU32 btnText = selected ? ContrastTextOn(kOther) : kControlText;
             const bool miiOpening =
                 (row.Key == "edit_miis") && (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested);
-            const bool isOpenAction = (row.Key == "edit_miis") && !miiOpening;
+            const bool isOpenAction =
+                (row.Key == "edit_miis" || row.Key == "button_mapping") && !miiOpening;
             const char* btnLabel = miiOpening ? "Opening..." : (isOpenAction ? "Open" : chipText);
+            if (row.Key == "savestate_load") {
+                const int slot = std::clamp(
+                    state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+                const bool occupied = state.SavestateSlotOccupied[static_cast<size_t>(slot)];
+                btnLabel = occupied ? "Ready" : "Empty";
+                if (occupied) {
+                    btnFill = selected ? kOn : kControlSurface;
+                    btnBorder = selected ? kOn : WithAlpha(kOn, 150);
+                    btnText = selected ? ContrastTextOn(kOn) : kOn;
+                } else {
+                    btnFill = kControlSurface;
+                    btnBorder = selected ? WithAlpha(kSelectRim, 160) : kDivider;
+                    btnText = kNoteText;
+                }
+            }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
             if (row.Key == "check_updates" && updaterSnap.has_value()) {
                 if (updaterSnap->Phase == SwitchUpdaterUiPhase::UpdateAvailable ||
@@ -2748,17 +3204,25 @@ void DrawMenu(State& state, float width, float height) {
         const std::string& cat = categories[activeCat];
         const char* catNote = "Press A or Right to adjust settings in this category";
         if (cat == "Display") {
-            catNote = "Resolution, upscaling, edge smoothing, and overlays";
+            catNote = "Resolution, fog, upscaling, HD textures, and overlays";
         } else if (cat == "Controls") {
-            catNote = "Camera, motion controls, and HD Rumble";
+            catNote = state.ControlConfig != nullptr
+                          ? "Button mapping, deadzones, camera, motion, and HD Rumble"
+                          : "Camera, motion controls, and HD Rumble";
         } else if (cat == "Audio") {
             catNote = "Adjust overall, music, and sound effect volume";
         } else if (cat == "Cheats") {
             catNote = "Optional gameplay modifiers and custom cheats";
         } else if (cat == "System") {
-            catNote = state.AvailableLanguages.size() > 1U
-                          ? "Language, Mii selection, and software updates"
-                          : "Mii selection and software updates";
+            if (state.Savestates != nullptr) {
+                catNote = state.AvailableLanguages.size() > 1U
+                              ? "Save states, language, Mii selection, and updates"
+                              : "Save states, Mii selection, and software updates";
+            } else {
+                catNote = state.AvailableLanguages.size() > 1U
+                              ? "Language, Mii selection, and software updates"
+                              : "Mii selection and software updates";
+            }
         }
         const float accentW = std::max(3.0F, std::round(height * 0.0032F));
         const float accentH = std::round(noteSize * 0.92F);
@@ -2790,6 +3254,28 @@ void DrawMenu(State& state, float width, float height) {
             dynamicNote = "Use custom HD textures from the textures folder";
 #endif
             note = dynamicNote.c_str();
+        }
+        if (rows[selected].Key == "hd_texture_scale") {
+#if defined(__SWITCH__)
+            if (!Fast::Deko3d::HasInstalledTexturePack()) {
+                dynamicNote = "No pack found in " + hooks.Identity.SwitchPath("textures/");
+                note = dynamicNote.c_str();
+            }
+#endif
+        }
+        if (rows[selected].Key == "savestate_slot") {
+            const int slot = std::clamp(
+                state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+            dynamicNote = std::string("Slot used for saving and loading states (") +
+                          (state.SavestateSlotOccupied[static_cast<size_t>(slot)] ? "Ready)" : "Empty)");
+            note = dynamicNote.c_str();
+        }
+        if (rows[selected].Key == "savestate_load") {
+            const int slot = std::clamp(
+                state.SavestateSlotIndex, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+            note = state.SavestateSlotOccupied[static_cast<size_t>(slot)]
+                       ? "Restore gameplay and save data from the selected slot"
+                       : "Selected save state slot is empty";
         }
         if (rows[selected].Key == "hud_scale") {
             note = state.DockedMode
@@ -2890,6 +3376,12 @@ void DrawMenu(State& state, float width, float height) {
         if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
             if (rows[selected].Key == "edit_miis") {
                 change = (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested) ? "Opening..." : "Open";
+            } else if (rows[selected].Key == "button_mapping") {
+                change = "Open";
+            } else if (rows[selected].Key == "savestate_save") {
+                change = "Save";
+            } else if (rows[selected].Key == "savestate_load") {
+                change = "Load";
             } else if (rows[selected].Key == "update_version") {
                 change = "Choose";
             } else if (rows[selected].Key == "audio_volume" || rows[selected].Key == "audio_music_volume" ||
@@ -3084,20 +3576,225 @@ void DrawMenu(State& state, float width, float height) {
         }
     }
 #endif
+
+    // --- Interactive Controller Button Mapping Sub-Modal ---
+    if (state.ButtonMapOpen && state.ControlConfig != nullptr) {
+        const auto cfg = state.ControlConfig->Snapshot().Config;
+        list->AddRectFilled(panelMin, panelMax, IM_COL32(0, 0, 0, 132), rounding);
+        constexpr int kMaxVisible = 7;
+        const int totalItems = kButtonMapRowCount;
+        const int visCount = std::min(totalItems, kMaxVisible);
+        const float modalW = std::round(panelWidth * 0.56F);
+        const float modalHdrH = std::round(height * 0.062F);
+        const float itemH = std::round(height * 0.054F);
+        const float itemGap = std::max(3.0F, std::round(height * 0.006F));
+        const float modalPad = std::round(height * 0.018F);
+        const float bannerGap = state.ButtonMapCapturing ? std::round(modalPad * 0.65F) : 0.0F;
+        const float bannerH = state.ButtonMapCapturing ? std::round(height * 0.044F) : 0.0F;
+        const float modalFootH = std::round(height * 0.052F);
+        const float listH = static_cast<float>(visCount) * itemH +
+                            static_cast<float>(std::max(0, visCount - 1)) * itemGap;
+        const float modalH = modalHdrH + modalPad + listH + bannerGap + bannerH + modalPad + modalFootH;
+        const ImVec2 mMin(std::round(panelMin.x + (panelWidth - modalW) * 0.5F),
+                          std::round(panelMin.y + (panelHeight - modalH) * 0.5F));
+        const ImVec2 mMax(mMin.x + modalW, mMin.y + modalH);
+        const float mRound = std::round(height * 0.018F);
+
+        // Elevation shadow + modal card frame.
+        list->AddRectFilled(ImVec2(mMin.x - 4.0F, mMin.y + 8.0F), ImVec2(mMax.x + 4.0F, mMax.y + 12.0F),
+                            ScaleAlpha(kShadow, 0.58F), mRound + 4.0F);
+        list->AddRectFilled(ImVec2(mMin.x - 2.0F, mMin.y - 2.0F), ImVec2(mMax.x + 2.0F, mMax.y + 2.0F),
+                            WithAlpha(kSelectRim, 220), mRound + 2.0F);
+        list->AddRectFilled(mMin, mMax, kPanel, mRound);
+        list->AddRectFilled(mMin, ImVec2(mMax.x, mMin.y + modalHdrH), kPanelLight, mRound,
+                            ImDrawFlags_RoundCornersTop);
+        list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH), mMax, kFooterBg, mRound,
+                            ImDrawFlags_RoundCornersBottom);
+        list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH - 1.0F),
+                            ImVec2(mMax.x, mMin.y + modalHdrH + 0.5F), kDivider);
+        list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH - 1.0F),
+                            ImVec2(mMax.x, mMax.y - modalFootH + 0.5F), kDivider);
+
+        const int cursor = std::clamp(state.ButtonMapSelected, 0, totalItems - 1);
+        int scrollTop = std::clamp(state.ButtonMapScroll, 0, std::max(0, totalItems - visCount));
+        if (cursor < scrollTop) scrollTop = cursor;
+        if (cursor >= scrollTop + visCount) scrollTop = cursor - visCount + 1;
+        state.ButtonMapScroll = scrollTop;
+
+        const float hdrTextSz = std::round(height * 0.0265F);
+        DrawBodyText(list, fonts, hdrTextSz,
+                     ImVec2(std::round(mMin.x + modalPad * 1.1F),
+                            std::round(mMin.y + (modalHdrH - hdrTextSz) * 0.50F)),
+                     kSelectedText, "Button mapping");
+        char cntBuf[24];
+        std::snprintf(cntBuf, sizeof(cntBuf), "%d / %d", cursor + 1, totalItems);
+        const float cntSz = std::round(height * 0.0195F);
+        const float cntW = TextWidth(BodyFont(fonts, cntSz), cntSz, cntBuf);
+        DrawBodyText(list, fonts, cntSz,
+                     ImVec2(std::round(mMax.x - modalPad * 1.1F - cntW),
+                            std::round(mMin.y + (modalHdrH - cntSz) * 0.52F)),
+                     kNoteText, cntBuf);
+
+        const float itemLeft = mMin.x + modalPad;
+        const bool hasScroll = totalItems > visCount;
+        const float scrollTrackW = hasScroll ? std::max(4.0F, std::round(height * 0.0045F)) : 0.0F;
+        const float itemRight = mMax.x - modalPad - (hasScroll ? (scrollTrackW + modalPad * 0.55F) : 0.0F);
+        const float itemTextSz = std::round(height * 0.0235F);
+        const float pillTextSz = std::round(height * 0.0215F);
+        const float itemRad = std::round(itemH * 0.24F);
+        float iy = mMin.y + modalHdrH + modalPad;
+        for (int vi = 0; vi < visCount; ++vi) {
+            const int idx = scrollTop + vi;
+            if (idx >= totalItems) break;
+            const bool isResetRow = (idx == static_cast<int>(kButtonMapEntries.size()));
+            const bool isFocused = (idx == cursor);
+            const bool isCapturingRow =
+                state.ButtonMapCapturing && !isResetRow &&
+                (kButtonMapEntries[static_cast<size_t>(idx)].Action == state.ButtonMapCaptureAction);
+            const ImVec2 iMin(itemLeft, std::round(iy));
+            const ImVec2 iMax(itemRight, std::round(iy + itemH));
+            const float iMidY = (iMin.y + iMax.y) * 0.5F;
+            if (isFocused || isCapturingRow) {
+                list->AddRectFilled(iMin, iMax, kControlSurfaceSel, itemRad);
+                list->AddRect(iMin, iMax, isCapturingRow ? kOn : kSelectRim, itemRad, 0, 1.8F);
+                const float barW = std::max(3.5F, std::round(height * 0.0038F));
+                const float barH = std::round(itemH * 0.54F);
+                list->AddRectFilled(ImVec2(iMin.x + 6.0F, std::round(iMidY - barH * 0.5F)),
+                                    ImVec2(iMin.x + 6.0F + barW, std::round(iMidY + barH * 0.5F)),
+                                    isCapturingRow ? kOn : kSelectRim, barW * 0.5F);
+            } else {
+                list->AddRectFilled(iMin, iMax, ScaleAlpha(kControlSurface, 0.55F), itemRad);
+            }
+
+            const char* actionLabel =
+                isResetRow ? "Reset to defaults" : kButtonMapEntries[static_cast<size_t>(idx)].Label;
+            const char* pillLabel = "Reset";
+            if (!isResetRow) {
+                if (isCapturingRow) {
+                    pillLabel = "...";
+                } else {
+                    const size_t actionIdx =
+                        static_cast<size_t>(kButtonMapEntries[static_cast<size_t>(idx)].Action);
+                    const NativeGamepadButton bound =
+                        actionIdx < cfg.Bindings.size() ? cfg.Bindings[actionIdx].Gamepad
+                                                        : NativeGamepadButton::None;
+                    pillLabel = SwitchGamepadButtonLabel(bound);
+                }
+            }
+
+            const float pillH = std::round(itemH * 0.64F);
+            const float pillTxtW = TextWidth(BodyFont(fonts, pillTextSz), pillTextSz, pillLabel);
+            const float pillW = std::max(itemH * 1.45F, pillTxtW + pillH * 0.85F);
+            const ImVec2 pMax(iMax.x - std::round(itemH * 0.22F), std::round(iMidY + pillH * 0.5F));
+            const ImVec2 pMin(pMax.x - pillW, std::round(iMidY - pillH * 0.5F));
+            const float pRad = pillH * 0.45F;
+            ImU32 pFill = isCapturingRow ? kOn : (isFocused ? kOther : kControlSurface);
+            ImU32 pBorder = isCapturingRow ? kOn : (isFocused ? WithAlpha(kOther, 220) : kDivider);
+            ImU32 pInk = isCapturingRow ? ContrastTextOn(kOn)
+                                        : (isFocused ? ContrastTextOn(kOther) : kControlText);
+            list->AddRectFilled(pMin, pMax, pFill, pRad);
+            list->AddRect(pMin, pMax, pBorder, pRad, 0, 1.2F);
+            DrawBodyText(list, fonts, pillTextSz,
+                         ImVec2(std::round((pMin.x + pMax.x - pillTxtW) * 0.5F),
+                                std::round(iMidY - pillTextSz * 0.50F)),
+                         pInk, pillLabel);
+
+            const float lblX = std::round(iMin.x + itemH * 0.42F);
+            const float maxLblW = std::max(40.0F, (pMin.x - itemH * 0.28F) - lblX);
+            const float rawW = TextWidth(BodyFont(fonts, itemTextSz), itemTextSz, actionLabel);
+            const float drawSz = rawW > maxLblW ? std::max(10.0F, itemTextSz * (maxLblW / rawW)) : itemTextSz;
+            DrawBodyText(list, fonts, drawSz, ImVec2(lblX, std::round(iMidY - drawSz * 0.50F)),
+                         isFocused ? kSelectedText : kText, actionLabel);
+            iy += itemH + itemGap;
+        }
+
+        if (hasScroll) {
+            const float trackX = mMax.x - modalPad - scrollTrackW;
+            const float trackTop = mMin.y + modalHdrH + modalPad;
+            const float trackH = listH;
+            list->AddRectFilled(ImVec2(trackX, trackTop), ImVec2(trackX + scrollTrackW, trackTop + trackH),
+                                ScaleAlpha(kDivider, 0.55F), scrollTrackW * 0.5F);
+            const float thumbH = std::max(20.0F, trackH * (static_cast<float>(visCount) /
+                                                           static_cast<float>(totalItems)));
+            const float maxScroll = static_cast<float>(std::max<int>(1, totalItems - visCount));
+            const float thumbY = trackTop + (trackH - thumbH) * (static_cast<float>(scrollTop) / maxScroll);
+            list->AddRectFilled(ImVec2(trackX, thumbY), ImVec2(trackX + scrollTrackW, thumbY + thumbH),
+                                kSelectRim, scrollTrackW * 0.5F);
+        }
+
+        if (state.ButtonMapCapturing) {
+            const float bTop = std::round(mMin.y + modalHdrH + modalPad + listH + bannerGap);
+            const ImVec2 bMin(itemLeft, bTop);
+            const ImVec2 bMax(mMax.x - modalPad, bTop + bannerH);
+            const float bRad = std::round(bannerH * 0.26F);
+            list->AddRectFilled(bMin, bMax, ScaleAlpha(kControlSurfaceSel, 0.92F), bRad);
+            list->AddRect(bMin, bMax, kOn, bRad, 0, 1.4F);
+            const float elapsed =
+                std::chrono::duration<float>(std::chrono::steady_clock::now() - state.ButtonMapCaptureStartedAt)
+                    .count();
+            const float remFrac =
+                std::clamp(1.0F - elapsed / kButtonMapCaptureTimeoutSeconds, 0.0F, 1.0F);
+            const float progH = std::max(3.0F, std::round(bannerH * 0.11F));
+            const float progW = std::max(0.0F, (bMax.x - bMin.x - 8.0F) * remFrac);
+            if (progW > 1.0F) {
+                list->AddRectFilled(ImVec2(bMin.x + 4.0F, bMax.y - progH - 2.0F),
+                                    ImVec2(bMin.x + 4.0F + progW, bMax.y - 2.0F), kOn, progH * 0.5F);
+            }
+            const char* capMsg = "Press any button... (wait 5s to cancel)";
+            const float capSz = std::round(height * 0.0205F);
+            const float maxCapW = std::max(40.0F, (bMax.x - bMin.x) - modalPad);
+            const float rawCapW = TextWidth(BodyFont(fonts, capSz), capSz, capMsg);
+            const float drawCapSz = rawCapW > maxCapW ? std::max(10.0F, capSz * (maxCapW / rawCapW)) : capSz;
+            const float capW = TextWidth(BodyFont(fonts, drawCapSz), drawCapSz, capMsg);
+            DrawBodyText(list, fonts, drawCapSz,
+                         ImVec2(std::round((bMin.x + bMax.x - capW) * 0.5F),
+                                std::round((bMin.y + bMax.y - progH - drawCapSz) * 0.5F)),
+                         kSelectedText, capMsg);
+        }
+
+        const float mFootMidY = mMax.y - modalFootH * 0.5F;
+        const float mCapSz = std::round(height * 0.025F);
+        const float mFootSz = std::round(height * 0.0195F);
+        if (state.ButtonMapCapturing) {
+            const char* waitTxt = "Waiting for controller input...";
+            const float wW = TextWidth(BodyFont(fonts, mFootSz), mFootSz, waitTxt);
+            DrawBodyText(list, fonts, mFootSz,
+                         ImVec2(std::round((mMin.x + mMax.x - wW) * 0.5F),
+                                std::round(mFootMidY - mFootSz * 0.50F)),
+                         kNoteText, waitTxt);
+        } else {
+            const char* aAction = (cursor == static_cast<int>(kButtonMapEntries.size())) ? "Reset" : "Rebind";
+            const float mCapGap = std::round(mCapSz * 0.34F);
+            const float mGrpGap = std::round(mCapSz * 1.05F);
+            const float actW = TextWidth(BodyFont(fonts, mFootSz), mFootSz, aAction);
+            const float backW = TextWidth(BodyFont(fonts, mFootSz), mFootSz, "Back");
+            const float mPromptW = mCapSz + mCapGap + actW + mGrpGap + mCapSz + mCapGap + backW;
+            float mfx = std::round(mMax.x - modalPad - mPromptW);
+            DrawButtonBadge(list, fonts, ImVec2(mfx + mCapSz * 0.5F, mFootMidY), mCapSz, "A", kBadgeBg, kBadgeBorder);
+            mfx += mCapSz + mCapGap;
+            DrawBodyText(list, fonts, mFootSz, ImVec2(mfx, std::round(mFootMidY - mFootSz * 0.50F)), kNoteText,
+                         aAction);
+            mfx += actW + mGrpGap;
+            DrawButtonBadge(list, fonts, ImVec2(mfx + mCapSz * 0.5F, mFootMidY), mCapSz, "B", kBadgeBg, kBadgeBorder);
+            mfx += mCapSz + mCapGap;
+            DrawBodyText(list, fonts, mFootSz, ImVec2(mfx, std::round(mFootMidY - mFootSz * 0.50F)), kNoteText,
+                         "Back");
+        }
+    }
 }
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 constexpr float kUpdateToastDurationSeconds = 7.0F;
 
-void DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
-                     bool overlayTopLeft) {
-    if (state.TheMenu.Open()) return;
+float DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
+                      bool overlayTopLeft) {
+    if (state.TheMenu.Open()) return 0.0F;
     std::string text;
     std::optional<std::chrono::steady_clock::time_point> started;
     {
         std::lock_guard<std::mutex> lock(state.ToastMutex);
         if (!state.UpdateToastStarted.has_value() || state.UpdateToastText.empty()) {
-            return;
+            return 0.0F;
         }
         text = state.UpdateToastText;
         started = state.UpdateToastStarted;
@@ -3106,7 +3803,7 @@ void DrawUpdateToast(State& state, float width, float height, float bottomHudLif
     if (elapsed < 0.0F || elapsed >= kUpdateToastDurationSeconds) {
         std::lock_guard<std::mutex> lock(state.ToastMutex);
         state.UpdateToastStarted.reset();
-        return;
+        return 0.0F;
     }
     float alpha = 1.0F;
     if (elapsed < 0.30F) {
@@ -3145,8 +3842,76 @@ void DrawUpdateToast(State& state, float width, float height, float bottomHudLif
     DrawBodyText(list, state.Fonts, textSize,
                  ImVec2(dotC.x + dotR + dotGap, std::round(pMin.y + (pillH - textSize) * 0.5F)),
                  IM_COL32(248, 250, 255, aByte(255)), text.c_str());
+    return pillH + hud.Gap;
 }
 #endif
+
+void DrawStatusToast(State& state, float width, float height, float bottomHudLift,
+                     bool overlayTopLeft, float extraStackOffset) {
+    std::string text;
+    std::chrono::steady_clock::time_point startedAt{};
+    std::chrono::steady_clock::time_point expiresAt{};
+    {
+        std::lock_guard<std::mutex> lock(state.StatusToastMutex);
+        if (state.StatusToastText.empty()) return;
+        text = state.StatusToastText;
+        startedAt = state.StatusToastStartedAt;
+        expiresAt = state.StatusToastExpiresAt;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const float remaining = std::chrono::duration<float>(expiresAt - now).count();
+    if (remaining <= 0.0F) {
+        std::lock_guard<std::mutex> lock(state.StatusToastMutex);
+        if (state.StatusToastExpiresAt <= now) {
+            state.StatusToastText.clear();
+        }
+        return;
+    }
+    const float elapsed = std::chrono::duration<float>(now - startedAt).count();
+    float alpha = 1.0F;
+    if (elapsed >= 0.0F && elapsed < 0.15F) {
+        alpha = std::clamp(elapsed / 0.15F, 0.0F, 1.0F);
+    }
+    if (remaining < 0.40F) {
+        alpha = std::min(alpha, std::clamp(remaining / 0.40F, 0.0F, 1.0F));
+    }
+    const auto aByte = [alpha](int base) {
+        return static_cast<int>(std::lround(static_cast<float>(base) * alpha));
+    };
+    const auto hud = ComputeCornerHudPillMetrics(height);
+    const float textSize = std::max(16.0F, std::round(height * 0.025F));
+    const float padX = textSize * 0.80F;
+    const float padY = textSize * 0.42F;
+    const float dotR = textSize * 0.22F;
+    const float dotGap = textSize * 0.46F;
+    const float rawTextW = TextWidth(BodyFont(state.Fonts, textSize), textSize, text.c_str());
+    const float pillW = std::min(width - hud.MarginX * 2.0F, padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
+    const float pillH = std::max(hud.PillHeight, textSize + padY * 2.0F);
+    float stack = (overlayTopLeft ? 0.0F : bottomHudLift) + extraStackOffset;
+    if (!state.TheMenu.Open()) {
+        if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
+        if (state.GpuTime) stack += hud.PillHeight + hud.Gap;
+    }
+    const float pMinY = overlayTopLeft
+        ? std::round(hud.MarginY + stack)
+        : std::round(height - hud.MarginY - stack - pillH);
+    const ImVec2 pMin(hud.MarginX, pMinY);
+    const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
+    const float radius = pillH * 0.5F;
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    list->AddRectFilled(ImVec2(pMin.x + 2.0F, pMin.y + 3.0F), ImVec2(pMax.x + 2.0F, pMax.y + 3.0F),
+                        IM_COL32(0, 0, 0, aByte(95)), radius);
+    list->AddRectFilled(pMin, pMax, IM_COL32(20, 26, 38, aByte(228)), radius);
+    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, aByte(185)), radius, 0, std::max(1.5F, height * 0.002F));
+    const ImVec2 dotC(pMin.x + padX + dotR, (pMin.y + pMax.y) * 0.5F);
+    const ImU32 accentDot = StarboardCtr::GetTitleHooks().MenuTheme.SelectRim;
+    list->AddCircleFilled(dotC, dotR, ScaleAlpha(accentDot, alpha), 16);
+    const float maxTextW = std::max(40.0F, pillW - (padX * 2.0F + dotR * 2.0F + dotGap));
+    const float drawSz = rawTextW > maxTextW ? std::max(11.0F, textSize * (maxTextW / rawTextW)) : textSize;
+    DrawBodyText(list, state.Fonts, drawSz,
+                 ImVec2(dotC.x + dotR + dotGap, std::round(pMin.y + (pillH - drawSz) * 0.5F)),
+                 IM_COL32(248, 250, 255, aByte(255)), text.c_str());
+}
 
 } // namespace
 
@@ -3255,6 +4020,22 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
             std::clamp(row->Current, 0, 3)));
     }
     if (const Row* row = state.TheMenu.Find("hud_overlay")) state.HudOverlay = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("hide_hud")) state.HideHud = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("distance_fog")) {
+        state.DistanceFog = row->Current == 1;
+        Sm3dlNativeGame::SetPicaDistanceFogEnabled(state.DistanceFog);
+    }
+    if (const Row* row = state.TheMenu.Find("hd_texture_scale")) {
+        const uint8_t shift = static_cast<uint8_t>(std::clamp(row->Current, 0, 2));
+        state.HdTextureScaleShift = shift;
+        Fast::Deko3d::SetTexturePackDownscaleShift(shift);
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetDownscaleShift(shift);
+    }
+    if (const Row* row = state.TheMenu.Find("savestate_slot")) {
+        state.SavestateSlotIndex =
+            std::clamp(row->Current, 0, static_cast<int>(kSavestateSlotFiles.size()) - 1);
+    }
+    RefreshSavestateSlotCache(state);
     if (const Row* row = state.TheMenu.Find("bottom_screen_style")) state.BottomScreenStyle = row->Current;
     if (const Row* row = state.TheMenu.Find("audio_volume")) {
         SetHostAudioVolumePercent(row->Current * 10);
@@ -3403,6 +4184,94 @@ bool Sample(Buttons buttons) {
         }
         return state.TheMenu.HoldsInput();
     }
+    if (!wasOpen && state.CloseWaitButtonRelease) {
+        if (!buttons.A && !buttons.B && !(buttons.L3 && buttons.R3)) {
+            state.CloseWaitButtonRelease = false;
+        } else {
+            return true;
+        }
+    }
+    if (wasOpen && state.ButtonMapOpen) {
+        if (state.ControlConfig == nullptr) {
+            state.ButtonMapOpen = false;
+            state.ButtonMapCapturing = false;
+            state.ButtonMapWaitRelease = false;
+        } else if (state.ButtonMapCapturing) {
+            PollBindingCaptureState(state, false);
+            state.ButtonMapPrevA = buttons.A;
+            state.ButtonMapPrevB = buttons.B;
+            return true;
+        } else if (state.ButtonMapWaitRelease) {
+            if (!buttons.A && !buttons.B && !buttons.Up && !buttons.Down &&
+                !buttons.Left && !buttons.Right) {
+                state.ButtonMapWaitRelease = false;
+            }
+            state.ButtonMapPrevA = buttons.A;
+            state.ButtonMapPrevB = buttons.B;
+            state.ButtonMapMoveDir = 0;
+            state.ButtonMapMoveSeconds = 0.0;
+            state.ButtonMapMoveRepeats = 0;
+            return true;
+        } else {
+            const int dir = buttons.Up == buttons.Down ? 0 : (buttons.Up ? -1 : 1);
+            bool moveStep = false;
+            if (dir == 0 || dir != state.ButtonMapMoveDir) {
+                state.ButtonMapMoveSeconds = 0.0;
+                state.ButtonMapMoveRepeats = 0;
+                moveStep = (dir != 0);
+            } else {
+                state.ButtonMapMoveSeconds += std::min(seconds, 0.25);
+                const double due = Menu::kRepeatDelay + Menu::kRepeatPeriod * state.ButtonMapMoveRepeats;
+                if (state.ButtonMapMoveSeconds >= due - 1.0e-6) {
+                    ++state.ButtonMapMoveRepeats;
+                    moveStep = true;
+                }
+            }
+            state.ButtonMapMoveDir = dir;
+            const bool aEdge = buttons.A && !state.ButtonMapPrevA;
+            const bool bEdge = buttons.B && !state.ButtonMapPrevB;
+            if (moveStep) {
+                state.ButtonMapSelected =
+                    (state.ButtonMapSelected + (dir > 0 ? 1 : (kButtonMapRowCount - 1))) % kButtonMapRowCount;
+            } else if (aEdge) {
+                if (state.ButtonMapSelected >= 0 &&
+                    state.ButtonMapSelected < static_cast<int>(kButtonMapEntries.size())) {
+                    state.ButtonMapCaptureAction =
+                        kButtonMapEntries[static_cast<size_t>(state.ButtonMapSelected)].Action;
+                    state.ButtonMapCapturing = true;
+                    state.ButtonMapCaptureStartedAt = now;
+                    state.ControlConfig->BeginBindingCapture(ThreeDsRecomp::Input::BindingDevice::Gamepad);
+                } else {
+                    auto cfg = state.ControlConfig->Snapshot().Config;
+                    const auto preset = NativeControlPreset(NativeControlProfile::Controller);
+                    for (size_t i = 0U; i < cfg.Bindings.size(); ++i) {
+                        cfg.Bindings[i].Gamepad = preset.Bindings[i].Gamepad;
+                    }
+                    (void)ApplyControlConfig(state, cfg, "button_mapping_reset");
+                    StarboardCtr::HdRumble::TriggerPreset(
+                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+                    SetStatusToast(state, "Controls reset", 2.6F);
+                    state.LogLines.push_back("button_mapping=reset");
+                    state.ButtonMapWaitRelease = true;
+                }
+            } else if (bEdge || buttons.Key) {
+                state.ButtonMapOpen = false;
+                state.ButtonMapWaitRelease = true;
+            }
+            state.ButtonMapPrevA = buttons.A;
+            state.ButtonMapPrevB = buttons.B;
+            return true;
+        }
+    }
+    if (state.ButtonMapWaitRelease) {
+        if (!buttons.A && !buttons.B && !buttons.Key) {
+            state.ButtonMapWaitRelease = false;
+        } else {
+            buttons.A = false;
+            buttons.B = false;
+            buttons.Key = false;
+        }
+    }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     ApplyPendingReleaseList(state);
     if (wasOpen && state.VersionDropdownOpen) {
@@ -3442,11 +4311,12 @@ bool Sample(Buttons buttons) {
         return true;
     }
     if (state.VersionDropdownWaitRelease) {
-        if (!buttons.A && !buttons.B) {
+        if (!buttons.A && !buttons.B && !buttons.Key) {
             state.VersionDropdownWaitRelease = false;
         } else {
             buttons.A = false;
             buttons.B = false;
+            buttons.Key = false;
         }
     }
     // Opening the Target version dropdown with A (and preventing accidental Left/Right cycling).
@@ -3550,6 +4420,17 @@ bool Sample(Buttons buttons) {
 #endif
     if (wasOpen != state.TheMenu.Open()) {
         state.LogLines.push_back(std::string("open=") + (state.TheMenu.Open() ? "1" : "0"));
+        if (state.TheMenu.Open()) {
+            SyncControlRowsFromRuntime(state);
+            RefreshSavestateSlotCache(state);
+        } else {
+            if (state.ButtonMapCapturing && state.ControlConfig != nullptr) {
+                state.ControlConfig->CancelBindingCapture();
+            }
+            state.ButtonMapOpen = false;
+            state.ButtonMapCapturing = false;
+            state.ButtonMapWaitRelease = false;
+        }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (state.TheMenu.Open()) {
             {
@@ -3571,7 +4452,7 @@ bool Sample(Buttons buttons) {
     }
     // Also true just after closing while the closing button is still down
     // (Menu::HoldsInput): the game must not get that press.
-    return state.TheMenu.HoldsInput();
+    return state.TheMenu.HoldsInput() || state.CloseWaitButtonRelease;
 }
 
 bool IsOpen() {
@@ -3581,7 +4462,7 @@ bool IsOpen() {
 
 bool HoldsInput() {
     const State& state = Get();
-    return state.Initialised && state.TheMenu.HoldsInput();
+    return state.Initialised && (state.TheMenu.HoldsInput() || state.CloseWaitButtonRelease);
 }
 
 bool HoldsGame() {
@@ -3620,14 +4501,16 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
                       IM_COL32(0, 0, 0, 200), text);
         list->AddText(font, hud.FontSize, textPos, IM_COL32(120, 255, 160, 255), text);
     }
+    float extraToastStack = 0.0F;
     if (state.TheMenu.Open()) {
         DrawMenu(state, w, h);
     } else {
         state.MenuAnim.Active = false;
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-        DrawUpdateToast(state, w, h, bottomHudLift, overlayTopLeft);
+        extraToastStack = DrawUpdateToast(state, w, h, bottomHudLift, overlayTopLeft);
 #endif
     }
+    DrawStatusToast(state, w, h, bottomHudLift, overlayTopLeft, extraToastStack);
 }
 
 void NoteButtonHintButtons(uint32_t heldKinds) {
@@ -3733,6 +4616,64 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
     }
 }
 
+void DrawTouchFocusHighlight(uint32_t width,
+                             uint32_t height,
+                             float presentedWidth,
+                             CtrLowerScreenRect presentedRect,
+                             float strength,
+                             float pulseSeconds) {
+    if (IsOpen() || width == 0U || height == 0U || !presentedRect.Valid()) return;
+    strength = std::clamp(strength, 0.0F, 1.0F);
+    if (strength <= 0.001F) return;
+
+    // Share DrawButtonHints' exact letterbox projection (presentedWidth x 240 into width x height).
+    const float w = static_cast<float>(width);
+    const float h = static_cast<float>(height);
+    const float aspect = std::max(presentedWidth, 1.0F) / 240.0F;
+    const float pictureW = std::min(w, h * aspect);
+    const float pictureH = pictureW / aspect;
+    const float left = (w - pictureW) * 0.5F;
+    const float top = (h - pictureH) * 0.5F;
+    const float scale = pictureH / 240.0F;
+
+    const float x0 = left + presentedRect.Left * scale;
+    const float y0 = top + presentedRect.Top * scale;
+    const float x1 = left + presentedRect.Right * scale;
+    const float y1 = top + presentedRect.Bottom * scale;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    const float wave = 0.5F + 0.5F * std::sin(pulseSeconds * 4.2F);
+    const float expand = std::max(1.5F, scale * (0.85F + 0.45F * wave));
+    const float alphaPulse = (0.78F + 0.22F * wave) * strength;
+    const float rectMinDim = std::min(x1 - x0, y1 - y0);
+    const float rounding = std::clamp(rectMinDim * 0.16F, 4.0F, std::max(6.0F, scale * 4.5F));
+
+    const ImVec2 rMin(std::round(x0 - expand), std::round(y0 - expand));
+    const ImVec2 rMax(std::round(x1 + expand), std::round(y1 + expand));
+    const auto rgba = [](int r, int g, int b, float a) {
+        return IM_COL32(r, g, b, std::clamp(static_cast<int>(std::lround(a)), 0, 255));
+    };
+
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    const float glowOut = std::max(2.0F, scale * 0.9F);
+    list->AddRect(ImVec2(rMin.x - glowOut, rMin.y - glowOut),
+                  ImVec2(rMax.x + glowOut, rMax.y + glowOut),
+                  rgba(255, 214, 92, 68.0F * alphaPulse), rounding + glowOut, 0,
+                  std::max(3.5F, scale * 1.4F));
+    list->AddRect(ImVec2(rMin.x - glowOut * 0.45F, rMin.y - glowOut * 0.45F),
+                  ImVec2(rMax.x + glowOut * 0.45F, rMax.y + glowOut * 0.45F),
+                  rgba(255, 226, 128, 125.0F * alphaPulse), rounding + glowOut * 0.45F, 0,
+                  std::max(2.5F, scale * 0.95F));
+    list->AddRect(ImVec2(rMin.x - 1.0F, rMin.y - 1.0F),
+                  ImVec2(rMax.x + 1.0F, rMax.y + 1.0F),
+                  rgba(24, 18, 8, 140.0F * strength), rounding + 1.0F, 0, 1.5F);
+    const float rimThickness = std::max(2.5F, h * 0.0024F);
+    list->AddRect(rMin, rMax, rgba(255, 240, 178, 245.0F * alphaPulse), rounding, 0, rimThickness);
+    list->AddRect(ImVec2(rMin.x + 1.0F, rMin.y + 1.0F),
+                  ImVec2(rMax.x - 1.0F, rMax.y - 1.0F),
+                  rgba(255, 255, 255, 195.0F * alphaPulse), std::max(2.0F, rounding - 1.0F), 0, 1.0F);
+}
+
 int FpsCounterPosition() { return Get().FpsCounterPosition; }
 bool FpsCounterOn() { return Get().FpsCounterPosition != 0; }
 bool GpuTimeOn() { return Get().GpuTime; }
@@ -3746,6 +4687,54 @@ bool InvertGyroX() { return Get().InvertGyroX; }
 bool InvertGyroY() { return Get().InvertGyroY; }
 int BottomScreenStyle() { return Get().BottomScreenStyle; }
 bool HudOverlayOn() { return Get().HudOverlay; }
+bool HideHudOn() { return Get().HideHud; }
+bool DistanceFogOn() { return Get().DistanceFog; }
+uint8_t HdTextureScaleShift() { return Get().HdTextureScaleShift; }
+void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime) {
+    State& state = Get();
+    if (state.ButtonMapCapturing && state.ControlConfig != nullptr && state.ControlConfig != runtime) {
+        state.ControlConfig->CancelBindingCapture();
+    }
+    state.ControlConfig = std::move(runtime);
+    if (state.ControlConfig == nullptr) {
+        state.ButtonMapOpen = false;
+        state.ButtonMapCapturing = false;
+        state.ButtonMapWaitRelease = false;
+    }
+    if (state.Initialised) {
+        const bool hidden = (state.ControlConfig == nullptr);
+        (void)state.TheMenu.SetRowHidden("left_stick_deadzone", hidden);
+        (void)state.TheMenu.SetRowHidden("right_stick_deadzone", hidden);
+        (void)state.TheMenu.SetRowHidden("button_mapping", hidden);
+        if (!hidden) {
+            SyncControlRowsFromRuntime(state);
+        }
+    }
+}
+void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library) {
+    State& state = Get();
+    state.Savestates = std::move(library);
+    if (state.Initialised) {
+        const bool hidden = (state.Savestates == nullptr);
+        (void)state.TheMenu.SetRowHidden("savestate_slot", hidden);
+        (void)state.TheMenu.SetRowHidden("savestate_save", hidden);
+        (void)state.TheMenu.SetRowHidden("savestate_load", hidden);
+        RefreshSavestateSlotCache(state);
+    }
+}
+bool BindingCaptureActive() {
+    const State& state = Get();
+    return state.ButtonMapOpen && state.ButtonMapCapturing;
+}
+void NoteBindingCaptureObserved(bool active, bool completedOrCancelled) {
+    State& state = Get();
+    (void)active;
+    if (!state.ButtonMapCapturing) return;
+    PollBindingCaptureState(state, completedOrCancelled);
+}
+void NotifyStatusToast(std::string message, float durationSeconds) {
+    SetStatusToast(Get(), std::move(message), durationSeconds);
+}
 float HudScale() {
     const State& state = Get();
     const int idx = state.DockedMode ? state.HudScaleDockedIdx : state.HudScaleHandheldIdx;
@@ -4081,13 +5070,23 @@ bool ButtonHintsAnimating() {
     return false;
 }
 bool HasActiveNotification() {
-#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     State& state = Get();
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(state.StatusToastMutex);
+        if (!state.StatusToastText.empty()) {
+            if (now < state.StatusToastExpiresAt) {
+                return true;
+            }
+            state.StatusToastText.clear();
+        }
+    }
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     if (!state.Initialised || state.TheMenu.Open()) return false;
     std::lock_guard<std::mutex> lock(state.ToastMutex);
     if (!state.UpdateToastStarted.has_value()) return false;
     const float elapsed =
-        std::chrono::duration<float>(std::chrono::steady_clock::now() - *state.UpdateToastStarted).count();
+        std::chrono::duration<float>(now - *state.UpdateToastStarted).count();
     if (elapsed >= kUpdateToastDurationSeconds) {
         state.UpdateToastStarted.reset();
         return false;
@@ -4145,11 +5144,27 @@ void RefreshMiiRows() {
 }
 
 void Shutdown() {
+    State& state = Get();
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-    Get().UpdaterCancel.store(true, std::memory_order_release);
-    JoinUpdaterThread(Get());
-    JoinReleaseListThread(Get());
+    state.UpdaterCancel.store(true, std::memory_order_release);
+    JoinUpdaterThread(state);
+    JoinReleaseListThread(state);
 #endif
+    if (state.ButtonMapCapturing && state.ControlConfig != nullptr) {
+        state.ControlConfig->CancelBindingCapture();
+    }
+    state.ButtonMapOpen = false;
+    state.ButtonMapCapturing = false;
+    state.ButtonMapWaitRelease = false;
+    state.CloseWaitButtonRelease = false;
+    state.ControlConfig.reset();
+    state.Savestates.reset();
+    {
+        std::lock_guard<std::mutex> lock(state.StatusToastMutex);
+        state.StatusToastText.clear();
+        state.StatusToastStartedAt = {};
+        state.StatusToastExpiresAt = {};
+    }
 }
 
 } // namespace Sm3dlNativeGame::SettingsMenuRuntime

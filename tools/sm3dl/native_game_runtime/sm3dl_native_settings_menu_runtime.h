@@ -18,8 +18,14 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace Sm3dlNativeGame {
+class NativeControlConfigRuntime;
+class SavestateLibrary;
+} // namespace Sm3dlNativeGame
 
 namespace Sm3dlNativeGame::SettingsMenuRuntime {
 
@@ -82,6 +88,12 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift = 0.0F,
 // the pieces they belong to.
 void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std::span<const CtrButtonHint> hints,
                      float strength = 1.0F);
+void DrawTouchFocusHighlight(uint32_t width,
+                             uint32_t height,
+                             float presentedWidth,
+                             CtrLowerScreenRect presentedRect,
+                             float strength = 1.0F,
+                             float pulseSeconds = 0.0F);
 
 // The buttons behind the hints that are held now, one bit per
 // CtrButtonHintKind (1 << kind). A held button's hint is drawn pressed (light
@@ -122,6 +134,23 @@ void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart,
 // preferences are saved separately in config/hud_scale_handheld and
 // config/hud_scale_docked and switched live on dock/undock).
 [[nodiscard]] float HudScale();
+// Live toggle to hide course and world map HUD elements (shown when paused).
+[[nodiscard]] bool HideHudOn();
+// Live toggle for in-game PICA distance fog (on by default).
+[[nodiscard]] bool DistanceFogOn();
+// Live HD texture pack decode downscale shift (0 = Full, 1 = Half, 2 = Quarter).
+[[nodiscard]] uint8_t HdTextureScaleShift();
+// Injects the active control configuration runtime so Controls exposes stick
+// deadzones and interactive controller button mapping.
+void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime);
+// Injects the active save-state library so System exposes save/load state slots.
+void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library);
+// True while the button-mapping sub-modal is actively capturing a gamepad button.
+[[nodiscard]] bool BindingCaptureActive();
+// Notifies the menu after the host input poll observes binding capture state.
+void NoteBindingCaptureObserved(bool active, bool completedOrCancelled);
+// Displays a transient corner status pill (fading out cleanly over the last 0.4s).
+void NotifyStatusToast(std::string message, float durationSeconds = 2.6F);
 // Syncs the active display mode (docked vs handheld) so HUD size tracks each
 // mode's saved preference live.
 void SetDockedMode(bool docked);

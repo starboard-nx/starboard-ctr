@@ -296,6 +296,16 @@ int ObserveControllerTapEvent(void *, SDL_Event *event) {
   }
   return 0;
 }
+
+struct BindingCaptureTimerState {
+  std::chrono::steady_clock::time_point Deadline{};
+  bool Armed = false;
+};
+
+BindingCaptureTimerState &BindingCaptureTimer() noexcept {
+  static BindingCaptureTimerState state;
+  return state;
+}
 } // namespace
 
 Sm3dlNativeGame::NativeA32InputFrame
@@ -552,14 +562,46 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   };
   // Remapping observes the same physical source, before gameplay's device and
   // UI filters. It works even for a currently disabled device.
-  if (hostGuiVisible) {
+  const bool menuBindingCapture =
+      Sm3dlNativeGame::SettingsMenuRuntime::BindingCaptureActive();
+  auto &bindingCaptureTimer = BindingCaptureTimer();
+  if (hostGuiVisible || menuBindingCapture) {
+    bool cancelCapture = window.IsKeyDown(Ship::LUS_KB_ESCAPE);
+    if (menuBindingCapture) {
+      const auto now = std::chrono::steady_clock::now();
+      if (!bindingCaptureTimer.Armed) {
+        bindingCaptureTimer.Deadline = now + std::chrono::seconds(5);
+        bindingCaptureTimer.Armed = true;
+      } else if (now >= bindingCaptureTimer.Deadline) {
+        cancelCapture = true;
+      }
+    } else {
+      bindingCaptureTimer.Armed = false;
+    }
     LusHostButtonSource rawButtonSource(window, false, false, padAttached, rawPadButtons);
-    controls.ObserveBindingCapture(rawButtonSource, window.IsKeyDown(Ship::LUS_KB_ESCAPE));
-  } else if (controls.HasActiveBindingCaptureFast()) {
-    const auto phase = controls.BindingCaptureStatus().Phase;
-    if (phase != ThreeDsRecomp::Input::BindingCapturePhase::Idle &&
-        phase != ThreeDsRecomp::Input::BindingCapturePhase::Cancelled)
-      controls.CancelBindingCapture();
+    controls.ObserveBindingCapture(rawButtonSource, cancelCapture);
+    if (menuBindingCapture) {
+      const auto phase = controls.BindingCaptureStatus().Phase;
+      const bool stillActive =
+          phase == ThreeDsRecomp::Input::BindingCapturePhase::Release ||
+          phase == ThreeDsRecomp::Input::BindingCapturePhase::Listening;
+      const bool completedOrCancelled =
+          phase == ThreeDsRecomp::Input::BindingCapturePhase::Complete ||
+          phase == ThreeDsRecomp::Input::BindingCapturePhase::Cancelled;
+      Sm3dlNativeGame::SettingsMenuRuntime::NoteBindingCaptureObserved(
+          stillActive, completedOrCancelled);
+      if (!stillActive) {
+        bindingCaptureTimer.Armed = false;
+      }
+    }
+  } else {
+    bindingCaptureTimer.Armed = false;
+    if (controls.HasActiveBindingCaptureFast()) {
+      const auto phase = controls.BindingCaptureStatus().Phase;
+      if (phase != ThreeDsRecomp::Input::BindingCapturePhase::Idle &&
+          phase != ThreeDsRecomp::Input::BindingCapturePhase::Cancelled)
+        controls.CancelBindingCapture();
+    }
   }
   uint32_t tapMask = 0U;
   if (ControllerTapLatchEnabled()) {
@@ -863,6 +905,7 @@ Sm3dlNativeGame::NativeA32InputFrame ResolveNativeA32GuestInput(
 }
 
 void ShutdownNativeA32WindowInput() noexcept {
+  BindingCaptureTimer() = {};
 #if defined(__SWITCH__)
   SwitchSixAxis().Shutdown();
 #endif

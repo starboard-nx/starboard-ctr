@@ -70,6 +70,7 @@
 #include "sm3dl_native_pica_semantic_trace.h"
 #include "sm3dl_native_pica_submission.h"
 #include "ctr_single_screen.h"
+#include "ctr_docked_touch_nav.h"
 #include "ctr_widescreen_filter.h"
 #include "sm3dl_native_pica_visual_frame.h"
 #include "sm3dl_native_pica_visual_savestate.h"
@@ -438,6 +439,7 @@ private:
   Sm3dlNativeGame::NativeA32SingleScreenTouchMapper singleScreenTouchMapper;
   Sm3dlNativeGame::CtrTouchShortcutState reserveItemShortcutState;
   Sm3dlNativeGame::CtrMapWorldShortcutState mapWorldShortcutState;
+  Sm3dlNativeGame::CtrDockedTouchNav dockedTouchNav;
   Sm3dlNativeGame::RightStickDpadState rightStickDpadState;
   Sm3dlNativeGame::CrouchJumpBufferState crouchJumpBufferState;
   std::optional<Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue> submissionQueueStorage;

@@ -857,9 +857,14 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
   const float zoomOut = (enabled && cameraZoom < 1.0F) ? (1.0F / cameraZoom) : 1.0F;
   const float horizFactor = enabled ? (baseWideFactor * zoomOut) : 1.0F;
   const float vertFactor = enabled ? (zoomOut * (1.0F + absPitch)) : 1.0F;
+  const bool inCourse =
+      singleScreenComposerStorage.has_value() &&
+      singleScreenComposerStorage->Scene() ==
+          Sm3dlNativeGame::CtrSingleScreenScene::Course;
+  const float minFar = inCourse ? 1.5F : 1.0F;
   const float farFactor =
-      (enabled && (zoomOut > 1.0F || absPitch > 0.001F))
-          ? std::clamp(vertFactor * vertFactor * 1.12F, 1.0F, 2.5F)
+      (enabled && (inCourse || zoomOut > 1.0F || absPitch > 0.001F))
+          ? std::clamp(vertFactor * vertFactor * 1.12F, minFar, 2.5F)
           : 1.0F;
   widescreenFrustum.Update(memory, horizFactor, vertFactor, farFactor);
   const auto &stats = widescreenFrustum.GetStats();
@@ -1223,8 +1228,10 @@ bool NativeA32WindowSession::RunFrame() {
       appletGetOperationMode() == AppletOperationMode_Console);
 #endif
   const float hudScaleNow = Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
+  const bool hideHudNow = Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn();
   if (singleScreenComposerStorage.has_value()) {
     singleScreenComposerStorage->SetHudScale(hudScaleNow);
+    singleScreenComposerStorage->SetHideHud(hideHudNow);
   }
   if (widescreenFilterStorage.has_value()) {
     widescreenFilterStorage->SetHudScale(hudScaleNow);
@@ -1234,6 +1241,7 @@ bool NativeA32WindowSession::RunFrame() {
   float buttonHintWideFactor = 1.0F;
   float buttonHintStrength = 0.0F;
   if (singleScreenComposerStorage.has_value() && titleProfile.MapWorldTabShortcut &&
+      !hideHudNow &&
       !singleScreenComposerStorage->CutsceneBarsShown() &&
       !singleScreenComposerStorage->ScopeOverlayShown() &&
       singleScreenComposerStorage->PiecesPlaced() &&
@@ -1339,6 +1347,13 @@ bool NativeA32WindowSession::RunFrame() {
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
     }
   }
+  const bool hostGuiVisiblePre =
+      gui->GetMenuOrMenubarVisible() || gui->GetAnyGuiWindowVisible();
+  const auto dockedFocusRect =
+      (singleScreenComposerStorage.has_value() && !settingsMenuOpen &&
+       !hostGuiVisiblePre)
+          ? dockedTouchNav.ActiveFocusRect()
+          : std::nullopt;
 #if defined(__SWITCH__)
   // Skip building/rendering ImGui on Switch gameplay frames that either draw
   // no overlays at all or draw only unchanged static button hints (replaying
@@ -1364,10 +1379,10 @@ bool NativeA32WindowSession::RunFrame() {
       fpsCounterOn || abCycleVisible || settingsMenuOpen || gpuTimeOn ||
       centeredOverlayVisibleNow ||
       cornerBezelGuiNeeded ||
+      dockedFocusRect.has_value() ||
       Sm3dlNativeGame::SettingsMenuRuntime::HasActiveNotification() ||
       Fast::Sm3dl::DebugMenuOpen() ||
-      gui->GetMenuOrMenubarVisible() ||
-      gui->GetAnyGuiWindowVisible();
+      hostGuiVisiblePre;
   const bool staticHintsCandidate =
       !otherGuiNeeded && hasVisibleButtonHints &&
       !Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsAnimating();
@@ -1509,6 +1524,12 @@ bool NativeA32WindowSession::RunFrame() {
     const auto &composer = *singleScreenComposerStorage;
     Sm3dlNativeGame::SettingsMenuRuntime::DrawButtonHints(
         width, height, 400.0F * composer.WidescreenFactor(), buttonHints, composer.HintStrength());
+  }
+  if (guiFrameActive && dockedFocusRect.has_value()) {
+    const auto &composer = *singleScreenComposerStorage;
+    Sm3dlNativeGame::SettingsMenuRuntime::DrawTouchFocusHighlight(
+        width, height, 400.0F * composer.WidescreenFactor(), *dockedFocusRect,
+        composer.HintStrength(), dockedTouchNav.PulseSeconds());
   }
   if (guiFrameActive) {
     Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
@@ -3411,7 +3432,41 @@ bool NativeA32WindowSession::RunFrame() {
            action.WithSettings, action.Path});
     }
   }
-  ServiceSavestateRequests();
+  if (!guestRefreshInterrupted) {
+    const auto prevSavestateOutcome = savestateLibrary->LastOutcome();
+    ServiceSavestateRequests();
+    const auto nextSavestateOutcome = savestateLibrary->LastOutcome();
+    if (nextSavestateOutcome.has_value() &&
+        (!prevSavestateOutcome.has_value() ||
+         nextSavestateOutcome->When != prevSavestateOutcome->When ||
+         nextSavestateOutcome->Message != prevSavestateOutcome->Message ||
+         nextSavestateOutcome->Success != prevSavestateOutcome->Success)) {
+      std::string toast;
+      if (nextSavestateOutcome->Success) {
+        if (nextSavestateOutcome->Message.rfind("State saved", 0U) == 0U ||
+            nextSavestateOutcome->Message.rfind("State and settings saved", 0U) == 0U) {
+          toast = "State saved";
+        } else if (nextSavestateOutcome->Message.rfind("State loaded", 0U) == 0U ||
+                   nextSavestateOutcome->Message.rfind("State and settings loaded", 0U) == 0U) {
+          toast = "State loaded";
+        } else {
+          toast = nextSavestateOutcome->Message;
+        }
+      } else {
+        toast = nextSavestateOutcome->Message;
+        if (const size_t nl = toast.find('\n'); nl != std::string::npos) {
+          toast.resize(nl);
+        }
+        if (toast.size() > 72U) {
+          toast.resize(69U);
+          toast += "...";
+        }
+      }
+      if (!toast.empty()) {
+        Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(std::move(toast));
+      }
+    }
+  }
   {
     if (Sm3dlNativeGame::ShouldCaptureNativeA32AutomatedState(
             launch.SaveStateFrameAvailable,
@@ -3580,6 +3635,32 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
         singleScreenComposerStorage->UnlockedWorldTabMask());
     singleScreenComposerStorage->SetMapTabPreview(
         Sm3dlNativeGame::CtrMapWorldPreviewTab(mapWorldShortcutState));
+  }
+  if (singleScreenComposerStorage.has_value()) {
+    const auto scene = singleScreenComposerStorage->Scene();
+    const bool dockedNavScene =
+        scene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect ||
+        scene == Sm3dlNativeGame::CtrSingleScreenScene::FileInfo ||
+        scene == Sm3dlNativeGame::CtrSingleScreenScene::PhotoAlbumMenu;
+    const auto placedElements =
+        dockedNavScene ? singleScreenComposerStorage->LastPlacedElements()
+                       : std::vector<Sm3dlNativeGame::CtrSingleScreenPlacedElement>{};
+    const bool hostGuiVisibleNow =
+        gui != nullptr &&
+        (gui->GetMenuOrMenubarVisible() || gui->GetAnyGuiWindowVisible());
+    if (!hostGuiVisibleNow && !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput()) {
+      (void)dockedTouchNav.Update(
+          scene, placedElements,
+          singleScreenComposerStorage->WidescreenFactor(), inputFrame,
+          1.0F / static_cast<float>(kGuestDisplayRefreshRate),
+          !guestRefreshInterrupted);
+    } else {
+      ThreeDsRecomp::Input::InputFrame idleInput{};
+      (void)dockedTouchNav.Update(
+          scene, placedElements,
+          singleScreenComposerStorage->WidescreenFactor(), idleInput,
+          0.0F, true);
+    }
   }
   // The right stick turns the camera in a level on titles that turn it with
   // D-pad left/right (ctr_title_profile.h). Switch: config/rstick_camera

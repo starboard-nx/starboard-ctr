@@ -3,6 +3,7 @@
 #include "starboard_hd_rumble.h"
 #include "starboard_mii_bridge.h"
 #include "sm3dl_native_a32_ctr_host.h"
+#include "ctr_layered_romfs.h"
 #include "fast/sm3dl/gl_widescreen_menu_policy.h"
 #include "sm3dl_native_a32_window_session.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
@@ -324,6 +325,55 @@ void NativeA32WindowSession::Setup() {
         Sm3dlNativeGame::LegacySwitchSaveDataDirectory(manifest->TitleId));
   }
   saveDataDirectory = hostConfig.SaveDataDirectory;
+  if (!hostConfig.RomFsImagePath.empty()) {
+#if defined(__SWITCH__)
+    const std::filesystem::path modsConfigDir(
+        titleHooks.Identity.SwitchConfigDirNoSlash());
+    const std::filesystem::path modsRoot(
+        titleHooks.Identity.SwitchPath("mods"));
+#else
+    const std::filesystem::path modsConfigDir =
+        std::filesystem::path(launch.Host.ConfigurationPath).parent_path();
+    const std::filesystem::path modsRoot =
+        !modsConfigDir.empty() && modsConfigDir.has_parent_path() &&
+                !modsConfigDir.parent_path().empty()
+            ? (modsConfigDir.parent_path() / "mods")
+            : (hostConfig.SaveDataDirectory.has_parent_path() &&
+                       !hostConfig.SaveDataDirectory.parent_path().empty()
+                   ? (hostConfig.SaveDataDirectory.parent_path() / "mods")
+                   : std::filesystem::path("mods"));
+#endif
+    const std::filesystem::path modsConfigPath = modsConfigDir / "mods.json";
+    Sm3dlNativeGame::CtrLayeredRomFsBuildOptions modOptions{};
+    modOptions.BaseRomFsPath = hostConfig.RomFsImagePath;
+    modOptions.BaseRomFsOffset = hostConfig.RomFsImageOffset;
+    modOptions.BaseRomFsSize = hostConfig.RomFsImageSize;
+    modOptions.ModsDirectory = modsRoot;
+    modOptions.ModsConfigPath = modsConfigPath;
+    std::string modError;
+    auto modResult = Sm3dlNativeGame::DiscoverAndBuildCtrMods(modOptions, &modError);
+    if (!modError.empty()) {
+      std::fprintf(stderr, "SM3DL_LAYERED_FS warning: %s\n", modError.c_str());
+    }
+    if (modResult.RomFs != nullptr) {
+      std::fprintf(stderr,
+                   "SM3DL_LAYERED_FS active_mods=%zu overrides=%zu additions=%zu "
+                   "deletions=%zu patches=%zu fingerprint=0x%016llx\n",
+                   modResult.RomFs->ActiveModCount(),
+                   modResult.RomFs->OverriddenFileCount(),
+                   modResult.RomFs->AddedFileCount(),
+                   modResult.RomFs->DeletedFileCount(),
+                   modResult.RomFs->PatchedFileCount(),
+                   static_cast<unsigned long long>(modResult.RomFs->Fingerprint()));
+      hostConfig.RomFsOverride = std::move(modResult.RomFs);
+    }
+    if (!modResult.ExeFsOverrideDirectories.empty()) {
+      std::fprintf(stderr, "SM3DL_LAYERED_FS exefs_override_dirs=%zu\n",
+                   modResult.ExeFsOverrideDirectories.size());
+      hostConfig.ExeFsOverrideDirectories =
+          std::move(modResult.ExeFsOverrideDirectories);
+    }
+  }
   // Save states default to a folder beside the executable on Windows and beside
   // the save data elsewhere; --quick-state pins one file for scripted runs.
 #if defined(_WIN32)
@@ -1248,6 +1298,9 @@ void NativeA32WindowSession::Setup() {
   }
   Sm3dlNativeGame::SettingsMenuRuntime::SetGameLanguageContext(
       detectedLanguages, activeLanguage.Code, activeLanguage.Label);
+  Sm3dlNativeGame::SettingsMenuRuntime::SetControlConfigRuntime(
+      controlConfigRuntime);
+  Sm3dlNativeGame::SettingsMenuRuntime::SetSavestateLibrary(savestateLibrary);
   Sm3dlNativeGame::SettingsMenuRuntime::Init(manifest->RomFsImagePath,
                                              manifest->RomFsImageOffset,
                                              manifest->RomFsImageSize);
@@ -1255,6 +1308,8 @@ void NativeA32WindowSession::Setup() {
     const float initialHudScale = Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
     if (singleScreenComposerStorage.has_value()) {
       singleScreenComposerStorage->SetHudScale(initialHudScale);
+      singleScreenComposerStorage->SetHideHud(
+          Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn());
     }
     if (widescreenFilterStorage.has_value()) {
       widescreenFilterStorage->SetHudScale(initialHudScale);
