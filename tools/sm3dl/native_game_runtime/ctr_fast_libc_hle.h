@@ -31,6 +31,10 @@ struct CtrFastLibcFunctions {
     uint32_t MemsetWordsPc = 0U;   // _memset (r0=dst, r1=len, r2=splatted 32-bit word)
     uint32_t IdivmodPc = 0U;       // __aeabi_idivmod (r0=num, r1=den -> r0=q, r1=r)
     uint32_t UidivmodPc = 0U;      // __aeabi_uidivmod (r0=num, r1=den -> r0=q, r1=r)
+    uint32_t LdivmodPc = 0U;       // __aeabi_ldivmod (r0:r1=num, r2:r3=den -> r0:r1=q, r2:r3=r)
+    uint32_t UldivmodPc = 0U;      // __aeabi_uldivmod (r0:r1=num, r2:r3=den -> r0:r1=q, r2:r3=r)
+    uint32_t F2lzPc = 0U;          // __aeabi_f2lz (r0=float -> r0:r1=int64_t)
+    uint32_t F2ulzPc = 0U;         // __aeabi_f2ulz (r0=float -> r0:r1=uint64_t)
     uint32_t StrlenPc = 0U;        // strlen (r0=s -> r0=len)
     uint32_t StrcmpPc = 0U;        // strcmp (r0=a, r1=b -> r0=cmp)
     uint32_t StreqPc = 0U;         // string equality (r0=a, r1=b -> r0=1 if equal else 0)
@@ -40,6 +44,7 @@ struct CtrFastLibcFunctions {
         return MemcpyPc != 0U || MemcpyV6Pc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
                MemclrPc != 0U || Memclr4Pc != 0U || MemsetPc != 0U ||
                MemsetWordsPc != 0U || IdivmodPc != 0U || UidivmodPc != 0U ||
+               LdivmodPc != 0U || UldivmodPc != 0U || F2lzPc != 0U || F2ulzPc != 0U ||
                StrlenPc != 0U || StrcmpPc != 0U || StreqPc != 0U ||
                SeadRandomU32Pc != 0U;
     }
@@ -56,6 +61,10 @@ struct CtrFastLibcFunctions {
         n += (MemsetWordsPc != 0U) ? 1U : 0U;
         n += (IdivmodPc != 0U) ? 1U : 0U;
         n += (UidivmodPc != 0U) ? 1U : 0U;
+        n += (LdivmodPc != 0U) ? 1U : 0U;
+        n += (UldivmodPc != 0U) ? 1U : 0U;
+        n += (F2lzPc != 0U) ? 1U : 0U;
+        n += (F2ulzPc != 0U) ? 1U : 0U;
         n += (StrlenPc != 0U) ? 1U : 0U;
         n += (StrcmpPc != 0U) ? 1U : 0U;
         n += (StreqPc != 0U) ? 1U : 0U;
@@ -209,6 +218,71 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             (W(i + 10U) & 0xFF000000U) == 0x3A000000U &&
             (W(i + 11U) & 0xFF000000U) == 0xEA000000U) {
             out.UidivmodPc = pc;
+            continue;
+        }
+
+        // RVCT __aeabi_ldivmod (20-word sign wrapper around __aeabi_uldivmod).
+        if (out.LdivmodPc == 0U && i + 20U <= nWords && w0 == 0xE92D4010U &&
+            W(i + 1U) == 0xE1B040C1U && W(i + 2U) == 0xE02440A3U &&
+            W(i + 3U) == 0x5A000001U && W(i + 4U) == 0xE2700000U &&
+            W(i + 5U) == 0xE2E11000U && W(i + 6U) == 0xE1130003U &&
+            W(i + 7U) == 0x5A000001U && W(i + 8U) == 0xE2722000U &&
+            W(i + 9U) == 0xE2E33000U &&
+            (W(i + 10U) & 0xFF000000U) == 0xEB000000U &&
+            W(i + 11U) == 0xE3140101U && W(i + 12U) == 0x0A000001U &&
+            W(i + 13U) == 0xE2700000U && W(i + 14U) == 0xE2E11000U &&
+            W(i + 15U) == 0xE3140102U && W(i + 16U) == 0x0A000001U &&
+            W(i + 17U) == 0xE2722000U && W(i + 18U) == 0xE2E33000U &&
+            W(i + 19U) == 0xE8BD8010U) {
+            out.LdivmodPc = pc;
+            if (out.UldivmodPc == 0U) {
+                const uint32_t target = detail::DecodeArmBranchTarget(pc + 40U, W(i + 10U));
+                if (target >= baseAddress &&
+                    static_cast<size_t>(target - baseAddress) + 48U <= codeBytes.size()) {
+                    const size_t tIdx = static_cast<size_t>(target - baseAddress) / 4U;
+                    if (W(tIdx) == 0xE92D4070U && W(tIdx + 1U) == 0xE1A04003U &&
+                        W(tIdx + 2U) == 0xE1A05002U && W(tIdx + 3U) == 0xE1A03001U &&
+                        W(tIdx + 4U) == 0xE1A02000U && W(tIdx + 5U) == 0xE3540000U) {
+                        out.UldivmodPc = target;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // RVCT __aeabi_uldivmod (64-bit unsigned divmod).
+        if (out.UldivmodPc == 0U && i + 12U <= nWords && w0 == 0xE92D4070U &&
+            W(i + 1U) == 0xE1A04003U && W(i + 2U) == 0xE1A05002U &&
+            W(i + 3U) == 0xE1A03001U && W(i + 4U) == 0xE1A02000U &&
+            W(i + 5U) == 0xE3540000U && W(i + 6U) == 0x11A0C004U &&
+            W(i + 7U) == 0x01A0C005U && W(i + 8U) == 0xE16FEF1CU &&
+            W(i + 9U) == 0xE28E0001U && W(i + 10U) == 0xE1A0C01CU &&
+            W(i + 11U) == 0x127EE03FU) {
+            out.UldivmodPc = pc;
+            continue;
+        }
+
+        // RVCT __aeabi_f2lz (softfp float in r0 -> signed int64 in r0:r1).
+        if (out.F2lzPc == 0U && i + 12U <= nWords && w0 == 0xE1B02BC0U &&
+            W(i + 1U) == 0xE1A03400U && W(i + 2U) == 0x13833102U &&
+            W(i + 3U) == 0x4A000007U && W(i + 4U) == 0xE27220BEU &&
+            W(i + 5U) == 0x9A000012U && W(i + 6U) == 0xE1A01233U &&
+            W(i + 7U) == 0xE252C020U && W(i + 8U) == 0x21A00C33U &&
+            W(i + 9U) == 0x3262C020U && W(i + 10U) == 0x31A00C13U &&
+            W(i + 11U) == 0xE12FFF1EU) {
+            out.F2lzPc = pc;
+            continue;
+        }
+
+        // RVCT __aeabi_f2ulz (softfp float in r0 -> unsigned uint64 in r0:r1).
+        if (out.F2ulzPc == 0U && i + 12U <= nWords && w0 == 0xE1B02BC0U &&
+            W(i + 1U) == 0xE1A03400U && W(i + 2U) == 0x13833102U &&
+            W(i + 3U) == 0x4A000007U && W(i + 4U) == 0xE27220BEU &&
+            W(i + 5U) == 0x3A00000BU && W(i + 6U) == 0xE1A01233U &&
+            W(i + 7U) == 0xE252C020U && W(i + 8U) == 0x21A00C33U &&
+            W(i + 9U) == 0x3262C020U && W(i + 10U) == 0x31A00C13U &&
+            W(i + 11U) == 0xE12FFF1EU) {
+            out.F2ulzPc = pc;
             continue;
         }
 
