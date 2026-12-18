@@ -368,7 +368,8 @@ struct MotionObservation {
     const std::array<float, 3>& angularVelocityTurnsPerSec,
     bool connected,
     std::uint64_t timestampMicroseconds = 0U,
-    bool handheldUpright = false) noexcept;
+    bool handheldUpright = false,
+    bool gravityAligned = false) noexcept;
 
 // Raw Horizon 200 Hz six-axis FIFO entry (returned newest-first by
 // hidGetSixAxisSensorStates).
@@ -389,7 +390,8 @@ struct SwitchSixAxisRawSample {
     std::span<const SwitchSixAxisRawSample> newestFirst,
     std::uint64_t& lastSamplingNumber,
     bool advanceSamplingNumber = true,
-    bool handheldUpright = false) noexcept;
+    bool handheldUpright = false,
+    bool gravityAligned = false) noexcept;
 
 // Tracks tiny stationary DC zero-rate bias on Switch six-axis gyroscopes,
 // suppresses handheld micro-tremor via a soft-knee radial deadzone, and

@@ -360,6 +360,40 @@ int main() try {
                         std::abs(hhAgg.GyroscopeDegreesPerSecond[2]) < 0.01F,
                         "AggregateSwitchSixAxisSamples must forward handheldUpright yaw mapping");
             }
+            // Gravity-aligned Player Space (Pro Controller & handheld at any posture):
+            //  - 45-deg Pro Controller couch grip: turning left/right around world-vertical
+            //    (0, +0.707, +0.707) maps 100% to 3DS Y yaw with zero roll bleed, while
+            //    steering-wheel roll (0, +0.707, -0.707) maps 100% to 3DS Z roll with zero yaw!
+            //  - Lying back in handheld (accel z > 0) clamps cleanly to upright +Y yaw (no inversion).
+            {
+                constexpr float invSqrt2 = 0.70710678F;
+                const auto proYaw45 = ConvertSwitchSixAxisMotion(
+                    {0.0F, -invSqrt2, -invSqrt2},
+                    {0.0F, 0.25F * invSqrt2, 0.25F * invSqrt2},
+                    true, 24000U, false, /*gravityAligned=*/true);
+                Require(proYaw45.GyroscopeValid &&
+                        std::abs(proYaw45.GyroscopeDegreesPerSecond[0]) < 0.01F &&
+                        std::abs(proYaw45.GyroscopeDegreesPerSecond[1] - 90.0F) < 0.05F &&
+                        std::abs(proYaw45.GyroscopeDegreesPerSecond[2]) < 0.05F,
+                        "gravity-aligned 45-deg Pro Controller yaw must stay purely on 3DS Y");
+
+                const auto proRoll45 = ConvertSwitchSixAxisMotion(
+                    {0.0F, -invSqrt2, -invSqrt2},
+                    {0.0F, 0.25F * invSqrt2, -0.25F * invSqrt2},
+                    true, 24100U, false, /*gravityAligned=*/true);
+                Require(proRoll45.GyroscopeValid &&
+                        std::abs(proRoll45.GyroscopeDegreesPerSecond[1]) < 0.05F &&
+                        std::abs(proRoll45.GyroscopeDegreesPerSecond[2] - 90.0F) < 0.05F,
+                        "gravity-aligned 45-deg Pro Controller steering-wheel roll must not bleed into 3DS Y yaw");
+
+                const auto lyingBack = ConvertSwitchSixAxisMotion(
+                    {0.0F, -0.5F, 0.8660254F},
+                    {0.0F, 0.25F, 0.0F},
+                    true, 24200U, true, /*gravityAligned=*/true);
+                Require(lyingBack.GyroscopeValid &&
+                        std::abs(lyingBack.GyroscopeDegreesPerSecond[1] - 90.0F) < 0.05F,
+                        "gravity-aligned lying-back handheld must clamp to upright +Y without inverting");
+            }
             // Round-trip check against SDL2 -> Horizon -> 3DS (matches ConvertSdlMotion).
             constexpr float g = 9.80665F;
             constexpr float twoPi = 6.2831853071795864769F;

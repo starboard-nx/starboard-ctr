@@ -651,7 +651,9 @@ bool IsHudFontSheetTexture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
         const uint32_t h = tex.State.Height;
         if ((w == 32U && h == 256U) || (w == 256U && h == 32U) ||
             (w == 64U && h == 64U) || (w == 64U && h == 128U) ||
-            (w == 128U && h == 64U) || (w == 128U && h == 128U)) {
+            (w == 128U && h == 64U) || (w == 128U && h == 128U) ||
+            (w == 256U && h == 128U) || (w == 128U && h == 256U) ||
+            (w == 256U && h == 256U)) {
             return true;
         }
     }
@@ -763,7 +765,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     const float maxFlatStep =
         (strictUnique && allowWideStepRelaxation && (wideStretch || centeredScalingOrPerVertex))
             ? 260.0F
-            : 48.0F;
+            : ((!strictUnique && isHudFontSheet) ? 24.0F : 48.0F);
     float transJumpSq = 0.0F;
     bool otherRowsChanged = false;
     for (size_t row = 0; row < 96U && row < to.size(); ++row) {
@@ -824,7 +826,8 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         rows = {};
         return false;
     }
-    if (isPictureFont20 && otherRowsChanged && transJumpSq > 8.0F * 8.0F) {
+    if ((isPictureFont20 || (!strictUnique && isHudFontSheet)) &&
+        otherRowsChanged && transJumpSq > 6.0F * 6.0F) {
         rows = {};
         return false;
     }
@@ -2280,6 +2283,8 @@ struct VisualDrawDeltaFlags {
     bool LightBinding = false;
     bool PerInstanceVertex = false;
     bool PerVertex = false;
+    uint32_t ChangedVertexFloatPageMask = 0x00FFFFFFU;
+    std::array<uint64_t, 2> ChangedVertexFloatRows{{~0ULL, ~0ULL}};
 };
 
 // Draw identities of one frame, computed on first use (the later matching
@@ -4496,6 +4501,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         bool Differ = false;
         bool Quiet = true;
         double MaxDelta = 0.0;
+        uint32_t ChangedPageMask = 0x00FFFFFFU;
+        std::array<uint64_t, 2> ChangedRowMask{{~0ULL, ~0ULL}};
     };
     const auto analyzeContinuousVertexUniforms =
         [nw4cView](const Sm3dlPicaVulkanDrawPlan& previousDraw,
@@ -4528,6 +4535,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             }
             return result;
         }
+        result.ChangedPageMask = 0U;
+        result.ChangedRowMask = {0ULL, 0ULL};
         const size_t limit = std::min(before.size(), nw4cView ? size_t{0x5DU} : size_t{0x5CU});
         const size_t quietEnd = needQuiet ? std::min<size_t>(limit, 0x56U) : 0U;
         uint64_t equalRowNonFinite = 0ULL;
@@ -4538,7 +4547,12 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             equalRowNonFinite |= ((lo & kFloatExpMask64) + kFloatExpAdd64) |
                                  ((hi & kFloatExpMask64) + kFloatExpAdd64);
         };
+        const auto recordChangedRow = [&](size_t rowIdx) noexcept {
+            result.ChangedPageMask |= (uint32_t{1U} << (rowIdx >> 2U));
+            result.ChangedRowMask[rowIdx >> 6U] |= (uint64_t{1U} << (rowIdx & 63U));
+        };
         const auto handleDifferingRow = [&](size_t rowIdx) noexcept {
+            recordChangedRow(rowIdx);
             if (!result.Differ && before[rowIdx] != after[rowIdx]) {
                 result.Differ = true;
             }
@@ -4559,7 +4573,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
 #endif
         for (uint32_t pages = activePages & 0x003FFFFFU; pages != 0U;
              pages &= pages - 1U) {
-            const size_t index = static_cast<size_t>(std::countr_zero(pages)) * 4U;
+            const uint32_t pageIdx = static_cast<uint32_t>(std::countr_zero(pages));
+            const size_t index = static_cast<size_t>(pageIdx) * 4U;
             const uint32_t diffMask = DiffFloatRows4Mask(&before[index], &after[index]);
             if (diffMask == 0U) {
                 if (!result.Differ || index < quietEnd) {
@@ -4587,6 +4602,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 }
                 continue;
             }
+            result.ChangedPageMask |= (uint32_t{1U} << pageIdx);
+            result.ChangedRowMask[index >> 6U] |= (static_cast<uint64_t>(diffMask) << (index & 63U));
             if (result.Differ && index >= quietEnd) {
                 for (uint32_t m = diffMask; m != 0U; m &= m - 1U) {
                     const size_t k = static_cast<size_t>(std::countr_zero(m));
@@ -4634,6 +4651,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         anyEqualNonFinite |= (_mm_movemask_ps(_mm_castsi128_ps(equalVecNonFinite)) != 0);
 #endif
         if (anyEqualNonFinite) [[unlikely]] {
+            result.ChangedPageMask = 0x00FFFFFFU;
+            result.ChangedRowMask = {~0ULL, ~0ULL};
             if (!result.Differ) {
                 result.Differ = ContinuousVertexUniformValuesDiffer(previousDraw, currentDraw);
             }
@@ -4703,6 +4722,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         const bool continuousVertexUniformsDiffer = vertexUniformAnalysis.Differ;
         delta.VertexUniforms =
             VertexUniformBlendAllowed(currentDraw) && continuousVertexUniformsDiffer;
+        delta.ChangedVertexFloatPageMask = vertexUniformAnalysis.ChangedPageMask;
+        delta.ChangedVertexFloatRows = vertexUniformAnalysis.ChangedRowMask;
         delta.FragmentUniforms =
             ContinuousFragmentUniformValuesDiffer(previousDraw, currentDraw);
         delta.Viewport =
@@ -6986,6 +7007,36 @@ bool InterpolateRigidTransform3x4(
     const std::array<float, 4>* after,
     float alpha, std::array<float, 4>* output,
     float* absQuatDotOut = nullptr) noexcept {
+    // Pure-translation fast path: when the 3x3 upper-left matrix is bit-identical
+    // and orthogonal/non-degenerate, SLERP(q, q, alpha) == q and scale is unchanged,
+    // so output is exact 3x3 copy + linear translation without sqrt/quat/recompose.
+    if (Matrix3x3RowsEqual(before, after)) {
+        const float n0 = before[0][0] * before[0][0] + before[1][0] * before[1][0] + before[2][0] * before[2][0];
+        const float n1 = before[0][1] * before[0][1] + before[1][1] * before[1][1] + before[2][1] * before[2][1];
+        const float n2 = before[0][2] * before[0][2] + before[1][2] * before[1][2] + before[2][2] * before[2][2];
+        const float tSqA = before[0][3] * before[0][3] + before[1][3] * before[1][3] + before[2][3] * before[2][3];
+        const float tSqB = after[0][3] * after[0][3] + after[1][3] * after[1][3] + after[2][3] * after[2][3];
+        if (n0 > 1.0e-12F && n1 > 1.0e-12F && n2 > 1.0e-12F &&
+            (n0 + n1 + n2 + tSqA + tSqB) < 1.0e36F) [[likely]] {
+            const float d01 = before[0][0] * before[0][1] + before[1][0] * before[1][1] + before[2][0] * before[2][1];
+            const float d02 = before[0][0] * before[0][2] + before[1][0] * before[1][2] + before[2][0] * before[2][2];
+            const float d12 = before[0][1] * before[0][2] + before[1][1] * before[1][2] + before[2][1] * before[2][2];
+            if (d01 * d01 <= 1.0e-4F * n0 * n1 &&
+                d02 * d02 <= 1.0e-4F * n0 * n2 &&
+                d12 * d12 <= 1.0e-4F * n1 * n2) [[likely]] {
+                for (int r = 0; r < 3; ++r) {
+                    output[r][0] = before[r][0];
+                    output[r][1] = before[r][1];
+                    output[r][2] = before[r][2];
+                    output[r][3] = before[r][3] + (after[r][3] - before[r][3]) * alpha;
+                }
+                if (absQuatDotOut != nullptr) {
+                    *absQuatDotOut = 1.0F;
+                }
+                return true;
+            }
+        }
+    }
     DecomposedRigid3x4 colA, colB;
     float colCosA = 1.0F, colCosB = 1.0F;
     const bool colOkA = TryDecomposeRigid3x4<true>(before, colA, colCosA);
@@ -8996,9 +9047,11 @@ void InterpolateFloatRowsFastMasked(
     const std::array<float, 4>* __restrict before,
     const std::array<float, 4>* __restrict after,
     bool nw4cView, float alpha, uint32_t activePages,
-    uint32_t dstDirtyMask) noexcept {
+    uint32_t dstDirtyMask, uint32_t changedPages = 0x00FFFFFFU) noexcept {
     const uint32_t fullMask = nw4cView ? 0x007FFFFFU : 0x003FFFFFU;
     uint32_t activeFull = activePages & fullMask;
+    uint32_t changedFull = activeFull & changedPages;
+    uint32_t unchangedFull = activeFull & ~changedPages;
     uint32_t clearFull = (dstDirtyMask & ~activePages) & fullMask;
     const size_t limit = nw4cView ? size_t{0x5DU} : size_t{0x5CU};
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -9006,9 +9059,9 @@ void InterpolateFloatRowsFastMasked(
     const uint32x4_t expMask = vdupq_n_u32(0x7F800000U);
     const uint32x4_t expAdd = vdupq_n_u32(0x00800000U);
     uint32x4_t anyNonFinite = vdupq_n_u32(0U);
-    while (activeFull != 0U) {
-        const size_t i = static_cast<size_t>(std::countr_zero(activeFull)) << 2U;
-        activeFull &= activeFull - 1U;
+    while (changedFull != 0U) {
+        const size_t i = static_cast<size_t>(std::countr_zero(changedFull)) << 2U;
+        changedFull &= changedFull - 1U;
         const float32x4_t vb0 = vld1q_f32(before[i].data());
         const float32x4_t va0 = vld1q_f32(after[i].data());
         const float32x4_t vb1 = vld1q_f32(before[i + 1U].data());
@@ -9030,6 +9083,14 @@ void InterpolateFloatRowsFastMasked(
         const uint32x4_t nf2 = vaddq_u32(vandq_u32(vreinterpretq_u32_f32(vr2), expMask), expAdd);
         const uint32x4_t nf3 = vaddq_u32(vandq_u32(vreinterpretq_u32_f32(vr3), expMask), expAdd);
         anyNonFinite = vorrq_u32(anyNonFinite, vorrq_u32(vorrq_u32(nf0, nf1), vorrq_u32(nf2, nf3)));
+    }
+    while (unchangedFull != 0U) {
+        const size_t i = static_cast<size_t>(std::countr_zero(unchangedFull)) << 2U;
+        unchangedFull &= unchangedFull - 1U;
+        vst1q_f32(dst[i].data(), vld1q_f32(after[i].data()));
+        vst1q_f32(dst[i + 1U].data(), vld1q_f32(after[i + 1U].data()));
+        vst1q_f32(dst[i + 2U].data(), vld1q_f32(after[i + 2U].data()));
+        vst1q_f32(dst[i + 3U].data(), vld1q_f32(after[i + 3U].data()));
     }
     if (clearFull != 0U) {
         const float32x4_t vZero = vdupq_n_f32(0.0F);
@@ -9107,13 +9168,18 @@ void InterpolateFloatRowsFastMasked(
         anyNonFinite |= ((rLo & kFloatExpMask64) + kFloatExpAdd64) |
                         ((rHi & kFloatExpMask64) + kFloatExpAdd64);
     };
-    while (activeFull != 0U) {
-        const size_t i = static_cast<size_t>(std::countr_zero(activeFull)) << 2U;
-        activeFull &= activeFull - 1U;
+    while (changedFull != 0U) {
+        const size_t i = static_cast<size_t>(std::countr_zero(changedFull)) << 2U;
+        changedFull &= changedFull - 1U;
         interpRow(i);
         interpRow(i + 1U);
         interpRow(i + 2U);
         interpRow(i + 3U);
+    }
+    while (unchangedFull != 0U) {
+        const size_t i = static_cast<size_t>(std::countr_zero(unchangedFull)) << 2U;
+        unchangedFull &= unchangedFull - 1U;
+        std::memcpy(dst[i].data(), after[i].data(), 4U * sizeof(dst[0]));
     }
     while (clearFull != 0U) {
         const size_t i = static_cast<size_t>(std::countr_zero(clearFull)) << 2U;
@@ -9178,7 +9244,9 @@ void InterpolateVisualVertexUniforms(
     const std::array<uint64_t, 2>* rowMask = nullptr,
     bool initializedFromCurrent = true,
     VisualSampleMotionCache* motionCache = nullptr,
-    uint32_t* dstNonZeroPageMask = nullptr) {
+    uint32_t* dstNonZeroPageMask = nullptr,
+    uint32_t changedPages = 0x00FFFFFFU,
+    const std::array<uint64_t, 2>* changedRows = nullptr) {
     if (rowMask != nullptr) {
         // The changed position rows of a 2D layer draw (FlatPositionRows):
         // blended, never extrapolated; every other row keeps the newer
@@ -9355,7 +9423,7 @@ void InterpolateVisualVertexUniforms(
             const uint32_t activePages = ActiveVertexFloatPageMask(previous, current);
             InterpolateFloatRowsFastMasked(
                 vertexUniforms.Floats.data(), before.data(), after.data(),
-                nw4cView, alpha, activePages, *dstNonZeroPageMask);
+                nw4cView, alpha, activePages, *dstNonZeroPageMask, changedPages);
             *dstNonZeroPageMask = activePages;
             tailHandled = true;
         } else {
@@ -9753,7 +9821,11 @@ void InterpolateVisualVertexUniforms(
                     l1Slot.AnyTexMapped = anyTexMapped;
                 }
 
-                if (anyTexMapped && (pureRows[0] | pureRows[1]) != 0U) {
+                const uint64_t activePure0 =
+                    changedRows != nullptr ? (pureRows[0] & (*changedRows)[0]) : pureRows[0];
+                const uint64_t activePure1 =
+                    changedRows != nullptr ? (pureRows[1] & (*changedRows)[1]) : pureRows[1];
+                if (anyTexMapped && (activePure0 | activePure1) != 0U) {
                     // Collect only changed components of pure-texcoord rows.
                     struct ChangedComp {
                         uint8_t Row;
@@ -9761,8 +9833,9 @@ void InterpolateVisualVertexUniforms(
                     };
                     std::array<ChangedComp, 32> changedComps{};
                     size_t changedCount = 0U;
+                    const std::array<uint64_t, 2> activePure{activePure0, activePure1};
                     for (size_t w = 0; w < 2U && changedCount < changedComps.size(); ++w) {
-                        uint64_t bits = pureRows[w];
+                        uint64_t bits = activePure[w];
                         while (bits != 0U && changedCount < changedComps.size()) {
                             const size_t row = w * 64U + static_cast<size_t>(std::countr_zero(bits));
                             bits &= bits - 1U;
@@ -10441,7 +10514,11 @@ void InterpolateVisualVertexUniforms(
         }
     }
     if (!CmbAffineLayouts(previous, current)) {
-        ApplyRigidUniformMatrixGroups(previous, current, alpha, vertexUniforms, nullptr);
+        constexpr uint64_t kRigidHighMask = (uint64_t{1} << (0x56U - 64U)) - 1U;
+        if (changedRows == nullptr ||
+            ((*changedRows)[0] | ((*changedRows)[1] & kRigidHighMask)) != 0U) {
+            ApplyRigidUniformMatrixGroups(previous, current, alpha, vertexUniforms, nullptr);
+        }
         return;
     }
     const std::optional<uint32_t> selected =
@@ -11004,7 +11081,8 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                 InterpolateVisualVertexUniforms(
                     previousDraw, currentDraw, alpha, vu,
                     palette, sharedMotion, false,
-                    nullptr, false, motionCachePtr, &nonZeroMask);
+                    nullptr, false, motionCachePtr, &nonZeroMask,
+                    delta.ChangedVertexFloatPageMask, &delta.ChangedVertexFloatRows);
                 sampled.VertexUniformNonZeroPageMask = nonZeroMask;
             } else {
                 const uint32_t curMask =

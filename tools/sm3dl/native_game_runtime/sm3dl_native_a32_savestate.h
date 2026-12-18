@@ -222,6 +222,9 @@ bool SaveNativeA32StateFastStreamingAsync(
     NativeA32SavestateIoResult* result = nullptr,
     std::string* error = nullptr);
 
+// Returns true while an async savestate background flush is still in flight.
+[[nodiscard]] bool IsAsyncSavestatePending() noexcept;
+
 // Waits for any in-flight async savestate background flush to finish.
 // Returns true if no save was pending or the save succeeded; returns false
 // and populates *error if the background flush failed. Idempotent.

@@ -84,7 +84,8 @@ MotionObservation ConvertSwitchSixAxisMotion(
     const std::array<float, 3>& angularVelocityTurnsPerSec,
     bool connected,
     std::uint64_t timestampMicroseconds,
-    bool handheldUpright) noexcept {
+    bool handheldUpright,
+    bool gravityAligned) noexcept {
     MotionObservation result;
     if (!connected) {
         return result;
@@ -111,43 +112,52 @@ MotionObservation ConvertSwitchSixAxisMotion(
     // Proper SO(3) rotations (det = +1) mapping Switch Horizon axes
     // (+X right, +Y top edge, +Z out of screen; gravity-down acceleration and
     // right-handed angular velocity in turns/sec) into 3DS HID coordinates:
-    //   - Flat controller (Pro Controller / Joy-Con grip):
+    //   - Flat controller (Pro Controller / Joy-Con grip, up = (0, 0, 1)):
     //       3DS X = -Switch X, 3DS Y = +Switch Z, 3DS Z = +Switch Y.
-    //   - Handheld upright (screen facing player, M_flat * R_x(-90 deg)):
+    //   - Handheld upright (screen facing player, up = (0, 1, 0)):
     //       3DS X = -Switch X, 3DS Y = +Switch Y (yaw), 3DS Z = -Switch Z (roll).
-    if (accelFinite && accelMagSq >= kMinAccelMagnitudeSquared) {
-        if (handheldUpright) {
-            result.Accelerometer = {
-                -accelerationG[0],
-                accelerationG[1],
-                -accelerationG[2],
-            };
-        } else {
-            result.Accelerometer = {
-                -accelerationG[0],
-                accelerationG[2],
-                accelerationG[1],
-            };
+    //   - Gravity-aligned Player Space (gravityAligned = true): projects world-UP
+    //     (-accel) onto the controller's Y-Z plane (clamped to [0..90 deg] so
+    //     lying back never inverts yaw) so turning left/right around gravity
+    //     always maps purely to 3DS Y (horizontal yaw) at any holding posture
+    //     (flat, 45-deg Pro Controller couch grip, or upright handheld) with
+    //     zero steering-wheel roll bleed.
+    float upY = handheldUpright ? 1.0F : 0.0F;
+    float upZ = handheldUpright ? 0.0F : 1.0F;
+    if (gravityAligned) {
+        if (accelFinite) {
+            const float ay = std::max(0.0F, -accelerationG[1]);
+            const float az = std::max(0.0F, -accelerationG[2]);
+            const float len = std::hypot(ay, az);
+            if (len >= 0.25F) {
+                upY = ay / len;
+                upZ = az / len;
+            } else if (!handheldUpright) {
+                upY = 0.70710678F;
+                upZ = 0.70710678F;
+            }
+        } else if (!handheldUpright) {
+            upY = 0.70710678F;
+            upZ = 0.70710678F;
         }
+    }
+    if (accelFinite && accelMagSq >= kMinAccelMagnitudeSquared) {
+        result.Accelerometer = {
+            -accelerationG[0],
+            upY * accelerationG[1] + upZ * accelerationG[2],
+            upZ * accelerationG[1] - upY * accelerationG[2],
+        };
         result.AccelerometerValid = FiniteVector(result.Accelerometer);
         if (result.AccelerometerValid) {
             result.AccelerometerTimestampMicroseconds = timestampMicroseconds;
         }
     }
     if (gyroFinite) {
-        if (handheldUpright) {
-            result.GyroscopeDegreesPerSecond = {
-                -angularVelocityTurnsPerSec[0] * kDegreesPerTurn,
-                angularVelocityTurnsPerSec[1] * kDegreesPerTurn,
-                -angularVelocityTurnsPerSec[2] * kDegreesPerTurn,
-            };
-        } else {
-            result.GyroscopeDegreesPerSecond = {
-                -angularVelocityTurnsPerSec[0] * kDegreesPerTurn,
-                angularVelocityTurnsPerSec[2] * kDegreesPerTurn,
-                angularVelocityTurnsPerSec[1] * kDegreesPerTurn,
-            };
-        }
+        result.GyroscopeDegreesPerSecond = {
+            -angularVelocityTurnsPerSec[0] * kDegreesPerTurn,
+            (upY * angularVelocityTurnsPerSec[1] + upZ * angularVelocityTurnsPerSec[2]) * kDegreesPerTurn,
+            (upZ * angularVelocityTurnsPerSec[1] - upY * angularVelocityTurnsPerSec[2]) * kDegreesPerTurn,
+        };
         result.GyroscopeValid = FiniteVector(result.GyroscopeDegreesPerSecond);
         if (result.GyroscopeValid) {
             result.GyroscopeTimestampMicroseconds = timestampMicroseconds;
@@ -160,7 +170,8 @@ MotionObservation AggregateSwitchSixAxisSamples(
     std::span<const SwitchSixAxisRawSample> newestFirst,
     std::uint64_t& lastSamplingNumber,
     bool advanceSamplingNumber,
-    bool handheldUpright) noexcept {
+    bool handheldUpright,
+    bool gravityAligned) noexcept {
     if (newestFirst.empty()) {
         return {};
     }
@@ -213,7 +224,7 @@ MotionObservation AggregateSwitchSixAxisSamples(
             static_cast<float>(gyroSum[2] / weightSum),
         };
         const std::uint64_t timestampUs = newestSampleNumber != 0U ? newestSampleNumber * 5000ULL : 0ULL;
-        return ConvertSwitchSixAxisMotion(avgAccel, avgGyro, true, timestampUs, handheldUpright);
+        return ConvertSwitchSixAxisMotion(avgAccel, avgGyro, true, timestampUs, handheldUpright, gravityAligned);
     }
 
     if (latestConnected != nullptr) {
@@ -224,7 +235,8 @@ MotionObservation AggregateSwitchSixAxisSamples(
             latestConnected->AngularVelocityTurnsPerSec,
             true,
             timestampUs,
-            handheldUpright);
+            handheldUpright,
+            gravityAligned);
     }
     return {};
 }

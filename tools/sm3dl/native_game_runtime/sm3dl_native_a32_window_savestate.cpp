@@ -266,16 +266,23 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
         error);
   }
   retiredVisualFrame.reset();
-  previousVisualFrame = std::move(state.PreviousFrame);
-  latestVisualFrame = std::move(state.LatestFrame);
+  previousVisualFrame = state.PreviousFrame.has_value()
+                            ? std::make_shared<Sm3dlNativeGame::Sm3dlPicaVisualFrame>(
+                                  std::move(*state.PreviousFrame))
+                            : nullptr;
+  latestVisualFrame = state.LatestFrame.has_value()
+                          ? std::make_shared<Sm3dlNativeGame::Sm3dlPicaVisualFrame>(
+                                std::move(*state.LatestFrame))
+                          : nullptr;
   latestVisualTransitionContinuous =
       state.LatestTransitionContinuous;
   preparedVisualTransition.Reset();
   ClearPrePreparedStep();
+  PublishAsyncLatestFrame(latestVisualFrame);
   visualSampleCadence.Reset();
   if (latestVisualTransitionContinuous &&
-      previousVisualFrame.has_value() &&
-      latestVisualFrame.has_value()) {
+      previousVisualFrame != nullptr &&
+      latestVisualFrame != nullptr) {
     latestVisualTransitionContinuous =
         preparedVisualTransition.Prepare(*previousVisualFrame,
                                          *latestVisualFrame);
@@ -302,6 +309,36 @@ NativeA32WindowSession::SaveStateOutcome
 NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSettings,
                                   const std::string *storedSettings) {
   StarboardCtr::HdRumble::SilenceForBlockingIo();
+#if defined(__SWITCH__)
+  const bool useAsyncSave =
+      launch.ConvertStatePath.empty() && launch.SavestateActions.empty() &&
+      !launch.SaveStateFrameAvailable;
+  const bool willBlockForAudioFade =
+      !useAsyncSave || Sm3dlNativeGame::IsAsyncSavestatePending();
+#else
+  const bool willBlockForAudioFade = true;
+#endif
+  struct ScopedAudioFadeGuard {
+    bool Active = false;
+    bool WasPaused = false;
+    ~ScopedAudioFadeGuard() {
+      if (Active) {
+        Sm3dlNativeGame::SetHostAudioMenuPaused(WasPaused);
+      }
+    }
+  } audioFadeGuard;
+  if (willBlockForAudioFade && hostAudioStream != nullptr) {
+    audioFadeGuard.Active = true;
+    audioFadeGuard.WasPaused = Sm3dlNativeGame::HostAudioMenuPaused();
+    if (!audioFadeGuard.WasPaused) {
+      Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+      hostAudioStream->Pump();
+      if (audioPlayer != nullptr && audioPlayer->IsInitialized() &&
+          audioPlayer->Buffered() > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      }
+    }
+  }
   auto &hostServices = *hostServicesStorage;
   auto &frameRatePolicy = *frameRatePolicyStorage;
   auto &process = *processStorage;
@@ -312,8 +349,12 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   // The GX worker has nothing left and its finished requests are delivered:
   // the frontend, the queue and guest memory are the game thread's alone.
   (void)hostServices.SynchronizePicaAsync(process.Memory());
-  // Barrier: the savestate captures renderer-owned replay state.
+#if !defined(__SWITCH__)
+  // Barrier: desktop savestates read back renderer-owned PICA color targets.
+  // Switch backends skip VRAM color-target readback, so draining the render
+  // stream on Switch only adds an unnecessary GPU/render-thread stall.
   renderStream.Drain();
+#endif
   // Leaving the game: discarded render commands left that state incomplete.
   if (renderStream.ShutdownRequested()) return SaveStateOutcome::Deferred;
   Sm3dlNativeGame::HangWatch::Advance();
@@ -429,9 +470,6 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   Sm3dlNativeGame::HangWatch::Advance();
   Sm3dlNativeGame::NativeA32SavestateIoResult ioResult;
 #if defined(__SWITCH__)
-  const bool useAsyncSave =
-      launch.ConvertStatePath.empty() && launch.SavestateActions.empty() &&
-      !launch.SaveStateFrameAvailable;
   const bool savedOk =
       useAsyncSave
           ? Sm3dlNativeGame::SaveNativeA32StateFastStreamingAsync(
@@ -466,6 +504,31 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
                                        bool applySettings) {
   StarboardCtr::HdRumble::SilenceForBlockingIo();
   Sm3dlNativeGame::SettingsMenuRuntime::CloseMiiPicker();
+  // Smoothly fade audio to digital silence BEFORE blocking on SDMC I/O,
+  // decompression, and PICA reset so loading a save state never clicks or
+  // buzzes; Flush() while menu-paused resets fade progress to 0 so the loaded
+  // state glides back in cleanly over 100 ms.
+  struct ScopedLoadAudioFade {
+    bool Active = false;
+    bool WasPaused = false;
+    ~ScopedLoadAudioFade() {
+      if (Active) {
+        Sm3dlNativeGame::SetHostAudioMenuPaused(WasPaused);
+      }
+    }
+  } loadAudioFade;
+  if (hostAudioStream != nullptr) {
+    loadAudioFade.Active = true;
+    loadAudioFade.WasPaused = Sm3dlNativeGame::HostAudioMenuPaused();
+    if (!loadAudioFade.WasPaused) {
+      Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+      hostAudioStream->Pump();
+      if (audioPlayer != nullptr && audioPlayer->IsInitialized() &&
+          audioPlayer->Buffered() > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      }
+    }
+  }
   auto &hostServices = *hostServicesStorage;
   auto &process = *processStorage;
   auto &submissionQueue = *submissionQueueStorage;
@@ -766,6 +829,7 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
     const auto path = request->Path.empty()
                           ? savestateLibrary->NewStatePath(request->WithSettings)
                           : request->Path;
+#if !defined(__SWITCH__)
     std::error_code directoryError;
     std::filesystem::create_directories(path.parent_path(), directoryError);
     if (directoryError) {
@@ -773,6 +837,7 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
                         directoryError.message() + ")");
       return;
     }
+#endif
     switch (SaveState(path, request->WithSettings)) {
     case SaveStateOutcome::Deferred:
       ++savestateStats.SaveDeferralCount;

@@ -1016,5 +1016,29 @@ void RunNativeFrameRateTests() {
                 throw std::runtime_error("pair-mode sleep/wake remained stuck in pair mode");
             }
         }
+
+        // Regression test (rc.13 W1-3 / Title Intro 3:2 collapse & 1.11x speedup):
+        // When catch-up triggers with total = 1.90 refreshes on even parity, NextPhase
+        // must conserve exact refreshes (clamp(total - 2.0, 0.0, 0.85) == 0.0), NOT
+        // inject +0.50 phantom refreshes (which created a guest_fps=66.33 limit cycle).
+        // And split 2-refresh parity (1 step completed + 1 trailing non-step refresh)
+        // must set mNextRefreshCompletesStep = true so the next frame does not drift.
+        {
+            Sm3dlNativeGame::NativePairCadenceController catchUpCtrl;
+            const auto p = catchUpCtrl.PlanRefresh(true, 1.40, 0.50);
+            if (!p.Active || p.Due != 2U || p.NextPhase > 1e-6) {
+                throw std::runtime_error("catch-up due=2 invented phantom phase instead of conserving refreshes");
+            }
+            catchUpCtrl.ConsumePlannedOverride();
+            // Simulate a split 2-refresh pass where refresh 0 completed a step
+            // and refresh 1 was the first half of the next step (lastRefreshCompletedStep=false).
+            (void)catchUpCtrl.DecidePairPass(true, 2U, true, 1U, false, 15.0);
+            // Next catch-up must recognise odd parity (1 refresh left to complete the step)
+            // and defer to due=1 instead of running due=2 across step boundaries.
+            const auto pNext = catchUpCtrl.PlanRefresh(true, 1.50, 0.50);
+            if (!pNext.Active || pNext.Due != 1U) {
+                throw std::runtime_error("split 2-refresh pass lost odd-parity tracking");
+            }
+        }
     }
 }

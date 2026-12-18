@@ -541,6 +541,14 @@ struct State {
     bool ConfirmWaitRelease = false;
     bool PrevMenuX = false;
     bool PrevMenuY = false;
+    bool PrevMenuR = false;
+    bool CopyQuickModalOpen = false;
+    int CopyQuickModalCursor = 1; // target slot 1..4
+    bool CopyQuickModalWaitRelease = false;
+    bool CopyQuickModalPrevUp = false;
+    bool CopyQuickModalPrevDown = false;
+    bool CopyQuickModalPrevA = false;
+    bool CopyQuickModalPrevB = false;
     bool PrevQuickSaveCombo = false;
     bool PrevQuickLoadCombo = false;
     bool CloseWaitButtonRelease = false;
@@ -702,6 +710,55 @@ void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slot
         std::string(kind == SavestateRequestKind::Save ? "savestate_save=slot_"
                                                        : "savestate_load=slot_") +
         std::to_string(slot));
+}
+
+bool CopyQuickSavestateToSlot(State& state, int targetSlot) {
+    if (state.Savestates == nullptr || targetSlot < 1 || targetSlot >= kSavestateSlotCount) {
+        return false;
+    }
+    (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+    const auto srcPath = SavestateSlotPath(*state.Savestates, 0);
+    const auto dstPath = SavestateSlotPath(*state.Savestates, targetSlot);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(srcPath, ec) || ec) {
+        SetStatusToast(state, "Quick slot is empty", 2.4F);
+        return false;
+    }
+    if (!dstPath.parent_path().empty()) {
+        std::filesystem::create_directories(dstPath.parent_path(), ec);
+    }
+    auto tmpPath = dstPath;
+    tmpPath += ".copy-tmp";
+    std::filesystem::remove(tmpPath, ec);
+    ec.clear();
+    std::filesystem::copy_file(srcPath, tmpPath, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+        std::filesystem::remove(tmpPath, ec);
+        SetStatusToast(state, "Could not copy Quick save", 2.6F);
+        return false;
+    }
+    std::filesystem::rename(tmpPath, dstPath, ec);
+    if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(dstPath, rmEc);
+        ec.clear();
+        std::filesystem::rename(tmpPath, dstPath, ec);
+    }
+    if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        SetStatusToast(state, "Could not copy Quick save", 2.6F);
+        return false;
+    }
+    Sm3dlNativeGame::ClearHotSavestateCache();
+    RefreshSavestateSlotCache(state);
+    StarboardCtr::HdRumble::TriggerPreset(
+        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+    SetStatusToast(state,
+                   std::string("Copied Quick to ") + kSavestateSlotLabels[static_cast<size_t>(targetSlot)],
+                   2.6F);
+    state.LogLines.push_back("savestate_copy_quick=slot_" + std::to_string(targetSlot));
+    return true;
 }
 
 void SyncControlRowsFromRuntime(State& state) {
@@ -1213,7 +1270,7 @@ std::vector<Row> MakeRows() {
         }
         Row shortcutsRow;
         shortcutsRow.Key = shortcutsRow.File = "savestate_shortcuts";
-        shortcutsRow.Label = "Quick shortcuts";
+        shortcutsRow.Label = "Quick slot shortcuts";
         shortcutsRow.When = Applies::Now;
         shortcutsRow.Hidden = !hasSavestates;
         shortcutsRow.Values = {
@@ -1705,9 +1762,13 @@ std::vector<Row> MakeRows() {
                              return text.has_value() && !text->empty() && (*text)[0] == '1';
                          }(),
                          0U));
-    rows.push_back(OnOff("dynamic_resolution", "Lower resolution when slow", Applies::NextStart,
-                         ReadSetting("dynamic_resolution", "SM3DL_DYNAMIC_RESOLUTION").has_value(), 0U,
-                         std::nullopt, std::string()));
+    {
+        Row dynResRow = OnOff("dynamic_resolution", "Lower resolution when slow", Applies::NextStart,
+                              ReadSetting("dynamic_resolution", "SM3DL_DYNAMIC_RESOLUTION").has_value(), 0U,
+                              std::nullopt, std::string());
+        dynResRow.Hidden = true;
+        rows.push_back(std::move(dynResRow));
+    }
     // config/interp_scale (off): an in-between picture that would not fit on
     // the GPU at full size is drawn at scale 3.75 (900 lines) instead of being
     // dropped (the step picture shown twice); the step pictures stay at the
@@ -1881,7 +1942,6 @@ std::vector<Row> MakeRows() {
     // --- Display ---
     if (!native60) {
         placements.push_back({"fps60", "Display", "Run at 60 FPS (next start)"});
-        placements.push_back({"dynamic_resolution", "Display", "Lower resolution in heavy scenes to hold 60 FPS"});
     }
     placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
     placements.push_back({"distance_fog", "Display", "Show in-game distance fog"});
@@ -1954,7 +2014,7 @@ std::vector<Row> MakeRows() {
         placements.push_back({kSavestateSlotKeys[static_cast<size_t>(s)], "Save states", ""});
     }
     placements.push_back({"savestate_shortcuts", "Save states",
-                          "Hold L3 + L to quick-save, L3 + R to quick-load"});
+                          "Hold L3 + L to overwrite Quick slot, L3 + R to load Quick slot"});
 
     // --- System ---
     if (Get().AvailableLanguages.size() > 1U) {
@@ -2628,13 +2688,16 @@ void Apply(State& state, const Change& change) {
     }
     if (const int slot = SavestateSlotIndexFromKey(row.Key); slot >= 0) {
         if (state.Savestates != nullptr) {
-            (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
-            const auto path = SavestateSlotPath(*state.Savestates, slot);
-            std::error_code ec;
-            const bool exists = std::filesystem::is_regular_file(path, ec) && !ec;
-            state.SavestateSlotInfos[static_cast<size_t>(slot)].Occupied = exists;
-            QueueInteractiveSavestate(
-                state, exists ? SavestateRequestKind::Load : SavestateRequestKind::Save, slot);
+            const bool occupied = state.SavestateSlotInfos[static_cast<size_t>(slot)].Occupied;
+            if (occupied) {
+                const char* slotName = kSavestateSlotLabels[static_cast<size_t>(slot)];
+                state.ConfirmModal.Show(
+                    ConfirmKind::OverwriteSavestate, "Overwrite save state",
+                    std::string("Overwrite ") + slotName + "?", "Overwrite", true,
+                    state.TheMenu.Selected(), slot);
+            } else {
+                QueueInteractiveSavestate(state, SavestateRequestKind::Save, slot);
+            }
         }
         return;
     }
@@ -3825,54 +3888,125 @@ void DrawControllerDiagram(ImDrawList* list,
         return;
     }
 
-    // Default: Nintendo Switch Pro Controller (sculpted grips + offset sticks + cross D-Pad + ABXY).
-    drawPillButton(-0.29F, -0.44F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::LeftTrigger, "ZL");
-    drawPillButton(0.29F, -0.44F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::RightTrigger, "ZR");
-    drawPillButton(-0.29F, -0.31F, 0.26F, 0.105F, 0.45F, NativeGamepadButton::LeftShoulder, "L");
-    drawPillButton(0.29F, -0.31F, 0.26F, 0.105F, 0.45F, NativeGamepadButton::RightShoulder, "R");
+    // Default: Nintendo Switch Pro Controller (authentic contoured shoulders,
+    // outward-angled sculpted handles with dark matte grip panels, offset
+    // sticks, cross D-Pad, ABXY diamond, recessed -/+/Capture/Home & 4 LEDs).
+    drawPillButton(-0.27F, -0.525F, 0.20F, 0.105F, 0.36F, NativeGamepadButton::LeftTrigger, "ZL");
+    drawPillButton(0.27F, -0.525F, 0.20F, 0.105F, 0.36F, NativeGamepadButton::RightTrigger, "ZR");
+    drawPillButton(-0.29F, -0.390F, 0.27F, 0.095F, 0.48F, NativeGamepadButton::LeftShoulder, "L");
+    drawPillButton(0.29F, -0.390F, 0.27F, 0.095F, 0.48F, NativeGamepadButton::RightShoulder, "R");
 
-    const float lobeRad = std::round(ctrlW * 0.14F);
-    const float bridgeRad = std::round(ctrlW * 0.06F);
-    const ImVec2 lMin = pt(-0.46F, -0.25F);
-    const ImVec2 lMax = pt(-0.12F, 0.45F);
-    const ImVec2 rMin = pt(0.12F, -0.25F);
-    const ImVec2 rMax = pt(0.46F, 0.45F);
-    const ImVec2 cMin = pt(-0.26F, -0.24F);
-    const ImVec2 cMax = pt(0.26F, 0.24F);
+    const ImU32 gripMatte = IM_COL32(34, 38, 48, 255);
+    const ImU32 gripSeam = IM_COL32(255, 255, 255, 24);
+    const auto makeShiftedPoly = [&](const std::vector<ImVec2>& poly, const ImVec2& off) {
+        std::vector<ImVec2> out;
+        out.reserve(poly.size());
+        for (const auto& p : poly) out.emplace_back(p.x + off.x, p.y + off.y);
+        return out;
+    };
 
-    list->AddRectFilled(ImVec2(lMin.x + sh.x, lMin.y + sh.y), ImVec2(lMax.x + sh.x, lMax.y + sh.y),
-                        shellShadow, lobeRad);
-    list->AddRectFilled(ImVec2(rMin.x + sh.x, rMin.y + sh.y), ImVec2(rMax.x + sh.x, rMax.y + sh.y),
-                        shellShadow, lobeRad);
-    list->AddRectFilled(ImVec2(cMin.x + sh.x, cMin.y + sh.y), ImVec2(cMax.x + sh.x, cMax.y + sh.y),
-                        shellShadow, bridgeRad);
+    // Sculpted upper chassis + angled left & right ergonomic handles.
+    const std::vector<ImVec2> upperBody{
+        pt(-0.34F, -0.27F), pt(0.34F, -0.27F),
+        pt(0.455F, -0.17F), pt(0.470F, 0.02F),
+        pt(0.390F, 0.195F), pt(0.240F, 0.220F),
+        pt(-0.240F, 0.220F), pt(-0.390F, 0.195F),
+        pt(-0.470F, 0.02F), pt(-0.455F, -0.17F),
+    };
+    const std::vector<ImVec2> leftHandle{
+        pt(-0.466F, -0.02F), pt(-0.252F, 0.135F),
+        pt(-0.320F, 0.435F), pt(-0.458F, 0.422F),
+        pt(-0.486F, 0.305F), pt(-0.488F, 0.145F),
+    };
+    const std::vector<ImVec2> rightHandle{
+        pt(0.252F, 0.135F), pt(0.466F, -0.02F),
+        pt(0.488F, 0.145F), pt(0.486F, 0.305F),
+        pt(0.458F, 0.422F), pt(0.320F, 0.435F),
+    };
+    const ImVec2 lCap = pt(-0.392F, 0.415F);
+    const ImVec2 rCap = pt(0.392F, 0.415F);
+    const float capR = std::max(10.0F, ctrlW * 0.084F);
+    const ImVec2 lShldr = pt(-0.350F, -0.135F);
+    const ImVec2 rShldr = pt(0.350F, -0.135F);
+    const float shldrR = std::max(12.0F, ctrlW * 0.125F);
 
-    list->AddRectFilled(lMin, lMax, shellBody, lobeRad);
-    list->AddRectFilled(rMin, rMax, shellBody, lobeRad);
-    list->AddRectFilled(cMin, cMax, shellBody, bridgeRad);
-    list->AddRectFilled(ImVec2(cMin.x + 3.0F, cMin.y + 3.0F), ImVec2(cMax.x - 3.0F, cMax.y - 3.0F),
-                        shellInner, std::max(2.0F, bridgeRad - 2.0F));
-    list->AddRect(lMin, lMax, shellRim, lobeRad, 0, 1.2F);
-    list->AddRect(rMin, rMax, shellRim, lobeRad, 0, 1.2F);
+    // Drop shadow under full Pro Controller silhouette.
+    {
+        const auto sBody = makeShiftedPoly(upperBody, sh);
+        const auto sLeft = makeShiftedPoly(leftHandle, sh);
+        const auto sRight = makeShiftedPoly(rightHandle, sh);
+        list->AddConvexPolyFilled(sBody.data(), static_cast<int>(sBody.size()), shellShadow);
+        list->AddConvexPolyFilled(sLeft.data(), static_cast<int>(sLeft.size()), shellShadow);
+        list->AddConvexPolyFilled(sRight.data(), static_cast<int>(sRight.size()), shellShadow);
+        list->AddCircleFilled(ImVec2(lCap.x + sh.x, lCap.y + sh.y), capR, shellShadow, 24);
+        list->AddCircleFilled(ImVec2(rCap.x + sh.x, rCap.y + sh.y), capR, shellShadow, 24);
+        list->AddCircleFilled(ImVec2(lShldr.x + sh.x, lShldr.y + sh.y), shldrR, shellShadow, 24);
+        list->AddCircleFilled(ImVec2(rShldr.x + sh.x, rShldr.y + sh.y), shldrR, shellShadow, 24);
+    }
 
-    // Subtle Capture & Home pips on center deck + four player LEDs along bottom bridge.
-    list->AddRectFilled(pt(-0.088F, 0.015F), pt(-0.044F, 0.075F), IM_COL32(62, 70, 84, 210), 2.0F);
-    list->AddCircleFilled(pt(0.066F, 0.045F), std::max(3.5F, ctrlW * 0.022F), IM_COL32(62, 70, 84, 210), 14);
-    const float ledR = std::max(1.5F, ctrlW * 0.008F);
-    const float ledGap = ctrlW * 0.032F;
-    const float ledY = pt(0.0F, 0.17F).y;
+    // Main translucent-dark Pro Controller shell.
+    list->AddConvexPolyFilled(leftHandle.data(), static_cast<int>(leftHandle.size()), shellBody);
+    list->AddConvexPolyFilled(rightHandle.data(), static_cast<int>(rightHandle.size()), shellBody);
+    list->AddCircleFilled(lCap, capR, shellBody, 24);
+    list->AddCircleFilled(rCap, capR, shellBody, 24);
+    list->AddConvexPolyFilled(upperBody.data(), static_cast<int>(upperBody.size()), shellBody);
+    list->AddCircleFilled(lShldr, shldrR, shellBody, 24);
+    list->AddCircleFilled(rShldr, shldrR, shellBody, 24);
+
+    // Darker matte lower textured handle panels (signature Switch Pro Controller look).
+    const std::vector<ImVec2> leftGripPad{
+        pt(-0.478F, 0.105F), pt(-0.305F, 0.175F),
+        pt(-0.325F, 0.425F), pt(-0.452F, 0.415F),
+        pt(-0.480F, 0.300F), pt(-0.482F, 0.155F),
+    };
+    const std::vector<ImVec2> rightGripPad{
+        pt(0.305F, 0.175F), pt(0.478F, 0.105F),
+        pt(0.482F, 0.155F), pt(0.480F, 0.300F),
+        pt(0.452F, 0.415F), pt(0.325F, 0.425F),
+    };
+    list->AddConvexPolyFilled(leftGripPad.data(), static_cast<int>(leftGripPad.size()), gripMatte);
+    list->AddConvexPolyFilled(rightGripPad.data(), static_cast<int>(rightGripPad.size()), gripMatte);
+    list->AddCircleFilled(lCap, capR * 0.90F, gripMatte, 24);
+    list->AddCircleFilled(rCap, capR * 0.90F, gripMatte, 24);
+    list->AddLine(pt(-0.470F, 0.102F), pt(-0.302F, 0.172F), gripSeam, 1.1F);
+    list->AddLine(pt(0.470F, 0.102F), pt(0.302F, 0.172F), gripSeam, 1.1F);
+
+    // Subtle contoured central face inlay + top rim highlight.
+    const std::vector<ImVec2> centerInlay{
+        pt(-0.22F, -0.235F), pt(0.22F, -0.235F),
+        pt(0.245F, 0.185F), pt(-0.245F, 0.185F),
+    };
+    list->AddConvexPolyFilled(centerInlay.data(), static_cast<int>(centerInlay.size()), shellInner);
+    list->AddLine(pt(-0.30F, -0.265F), pt(0.30F, -0.265F), shellRim, 1.2F);
+    list->AddLine(pt(-0.23F, 0.218F), pt(0.23F, 0.218F), shellRim, 1.0F);
+
+    // Capture (rounded square) & Home (ringed circle) below - and +, plus 4 player LEDs.
+    {
+        const ImVec2 capMin = pt(-0.088F, -0.050F);
+        const ImVec2 capMax = pt(-0.044F, 0.008F);
+        list->AddRectFilled(capMin, capMax, IM_COL32(58, 66, 80, 225), 2.5F);
+        list->AddCircle(ImVec2((capMin.x + capMax.x) * 0.5F, (capMin.y + capMax.y) * 0.5F),
+                        std::max(2.0F, (capMax.x - capMin.x) * 0.26F), IM_COL32(30, 34, 42, 220), 12, 1.2F);
+        const ImVec2 homeC = pt(0.066F, -0.021F);
+        const float homeR = std::max(4.0F, ctrlW * 0.025F);
+        list->AddCircleFilled(homeC, homeR, IM_COL32(58, 66, 80, 225), 16);
+        list->AddCircle(homeC, homeR, IM_COL32(130, 142, 162, 175), 16, 1.1F);
+    }
+    const float ledR = std::max(1.5F, ctrlW * 0.0075F);
+    const float ledGap = ctrlW * 0.028F;
+    const float ledY = pt(0.0F, 0.175F).y;
     for (int i = 0; i < 4; ++i) {
         const float lx = cx + (static_cast<float>(i) - 1.5F) * ledGap;
         list->AddCircleFilled(ImVec2(std::round(lx), ledY), ledR,
-                              i == 0 ? IM_COL32(92, 232, 134, 220) : IM_COL32(90, 102, 120, 140), 10);
+                              i == 0 ? IM_COL32(92, 232, 134, 230) : IM_COL32(90, 102, 120, 135), 10);
     }
 
-    drawCenterSymbolButton(-0.095F, -0.11F, 0.041F, NativeGamepadButton::Back, false);
-    drawCenterSymbolButton(0.095F, -0.11F, 0.041F, NativeGamepadButton::Start, true);
-    drawStick(-0.30F, -0.07F, 0.082F, NativeGamepadButton::LeftStick, "L3");
-    drawStick(0.22F, 0.24F, 0.082F, NativeGamepadButton::RightStick, "R3");
-    drawCrossDpad(-0.23F, 0.23F, 0.086F, 0.029F, false);
-    drawFaceDiamond(0.31F, -0.07F, 0.083F, 0.043F, false);
+    drawCenterSymbolButton(-0.108F, -0.140F, 0.036F, NativeGamepadButton::Back, false);
+    drawCenterSymbolButton(0.108F, -0.140F, 0.036F, NativeGamepadButton::Start, true);
+    drawStick(-0.305F, -0.085F, 0.078F, NativeGamepadButton::LeftStick, "L3");
+    drawCrossDpad(-0.175F, 0.105F, 0.078F, 0.026F, false);
+    drawFaceDiamond(0.305F, -0.085F, 0.076F, 0.038F, false);
+    drawStick(0.175F, 0.105F, 0.078F, NativeGamepadButton::RightStick, "R3");
 }
 
 void DrawTexturePacksScreen(State& state, float width, float height) {
@@ -4685,20 +4819,6 @@ void DrawMenu(State& state, float width, float height) {
         DrawBodyText(list, fonts, catHdrSz,
                      ImVec2(rowLeft, std::round(panelMin.y + (headerH - catHdrSz) * 0.50F)),
                      kSelectedText, categories[activeCat].c_str());
-        if (!listedRows.empty()) {
-            char countBuf[32];
-            if (sidebarFocused) {
-                std::snprintf(countBuf, sizeof(countBuf), "%zu %s", listedRows.size(),
-                              listedRows.size() == 1U ? "option" : "options");
-            } else {
-                std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu", selectedSlot + 1U, listedRows.size());
-            }
-            const float cntSz = std::round(height * 0.0205F);
-            const float cntW = TextWidth(BodyFont(fonts, cntSz), cntSz, countBuf);
-            DrawBodyText(list, fonts, cntSz,
-                         ImVec2(std::round(rowRight - cntW), std::round(panelMin.y + (headerH - cntSz) * 0.52F)),
-                         kNoteText, countBuf);
-        }
     } else {
         const char* title = "SETTINGS";
         const float titleSize = std::round(height * 0.048F);
@@ -4829,18 +4949,8 @@ void DrawMenu(State& state, float width, float height) {
             if (!HasTexturePacksInstalled(discoveredTexturePacks)) {
                 missingTexturePack = true;
                 chipText = "No pack";
-            } else if (!discoveredTexturePacks.empty()) {
-                size_t enabledPacks = 0U;
-                for (const auto& pack : discoveredTexturePacks) {
-                    if (pack.Enabled) ++enabledPacks;
-                }
-                if (enabledPacks == 0U || row.Current == 0) {
-                    chipText = "Off";
-                } else if (discoveredTexturePacks.size() >= 2U) {
-                    dynamicChipText = value.Name + " (" + std::to_string(enabledPacks) + "/" +
-                                      std::to_string(discoveredTexturePacks.size()) + ")";
-                    chipText = dynamicChipText.c_str();
-                }
+            } else {
+                chipText = "Open";
             }
         }
         if (row.Key == "gw_cheat_mismatch") {
@@ -5225,7 +5335,9 @@ void DrawMenu(State& state, float width, float height) {
         if (const int slotIdx = SavestateSlotIndexFromKey(rows[selected].Key); slotIdx >= 0) {
             const auto& slotInfo = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
             note = slotInfo.Occupied
-                       ? "Press A to load, X to overwrite, or Y to delete this slot"
+                       ? (slotIdx == 0
+                              ? "Press A to overwrite, X to load, R to copy to a slot, or Y to delete"
+                              : "Press A to overwrite, X to load, or Y to delete this slot")
                        : "Empty slot - press A to save current gameplay and save data";
         }
         if (rows[selected].Key == "menu_combo") {
@@ -5330,12 +5442,13 @@ void DrawMenu(State& state, float width, float height) {
         const char* Label = "";
         bool SliderBadge = false;
     };
-    std::array<FooterPrompt, 4> prompts{};
+    std::array<FooterPrompt, 5> prompts{};
     size_t promptCount = 0U;
     const char* change = sidebarFocused ? "Open" : "Change";
     const char* close = (hasTabs && !sidebarFocused) ? "Back" : "Close";
     bool isSavestateSlotRow = false;
     bool savestateSlotOccupied = false;
+    bool savestateSlotIsQuick = false;
     bool isHdTexturesManageRow = false;
     bool isSliderRow = false;
     bool selectedCanReset = false;
@@ -5345,7 +5458,8 @@ void DrawMenu(State& state, float width, float height) {
             if (const int slotIdx = SavestateSlotIndexFromKey(rows[selected].Key); slotIdx >= 0) {
                 isSavestateSlotRow = true;
                 savestateSlotOccupied = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)].Occupied;
-                change = savestateSlotOccupied ? "Load" : "Save";
+                savestateSlotIsQuick = (slotIdx == 0);
+                change = savestateSlotOccupied ? "Overwrite" : "Save";
             } else if (rows[selected].Key == "hd_textures" && !discoveredTexturePacks.empty()) {
                 isHdTexturesManageRow = true;
             } else if (rows[selected].Key == "edit_miis") {
@@ -5388,7 +5502,10 @@ void DrawMenu(State& state, float width, float height) {
     if (isSavestateSlotRow) {
         prompts[promptCount++] = {"A", change, false};
         if (savestateSlotOccupied) {
-            prompts[promptCount++] = {"X", "Overwrite", false};
+            prompts[promptCount++] = {"X", "Load", false};
+            if (savestateSlotIsQuick) {
+                prompts[promptCount++] = {"R", "Copy", false};
+            }
             prompts[promptCount++] = {"Y", "Delete", false};
         }
         prompts[promptCount++] = {"B", close, false};
@@ -5675,8 +5792,9 @@ void DrawMenu(State& state, float width, float height) {
                          pInk, hdrBadge.c_str());
         }
 
-        // Dedicated Focusable Presets Strip (visually separated from remappable actions
-        // and dimmed while capturing so L/R never conflict with button remapping).
+        // Dedicated Focusable Top Bar (Presets + Diagram View toggle - navigated
+        // solely with Up/Down/Left/Right + A so raw L/R/- presses test live on
+        // the controller graphic without clobbering bindings or flipping views).
         {
             const float barTop = mMin.y + modalHdrH;
             const float barBot = barTop + presetsBarH;
@@ -5704,40 +5822,23 @@ void DrawMenu(State& state, float width, float height) {
                          ImVec2(tagLeft, std::round(barMidY - tagSz * 0.50F)),
                          ScaleAlpha(barFocused ? kSelectRim : kNoteText, presetAlpha), presetTag);
 
-            const float shCapH = std::round(presetsBarH * 0.50F);
-            const float shCapW = std::round(shCapH * 1.44F);
-            const float shFontSz = std::round(shCapH * 0.62F);
-            auto drawShoulderPill = [&](float xLeft, const char* txt) {
-                const ImVec2 sMin(std::round(xLeft), std::round(barMidY - shCapH * 0.5F));
-                const ImVec2 sMax(std::round(xLeft + shCapW), std::round(barMidY + shCapH * 0.5F));
-                list->AddRectFilled(sMin, sMax, ScaleAlpha(kBadgeBg, presetAlpha), shCapH * 0.45F);
-                list->AddRect(sMin, sMax, ScaleAlpha(kBadgeBorder, presetAlpha), shCapH * 0.45F, 0, 1.2F);
-                const float tw = TextWidth(BodyFont(fonts, shFontSz), shFontSz, txt);
-                DrawBodyText(list, fonts, shFontSz,
-                             ImVec2(std::round((sMin.x + sMax.x - tw) * 0.5F),
-                                    std::round(barMidY - shFontSz * 0.50F)),
-                             ScaleAlpha(ContrastTextOn(kBadgeBg), presetAlpha), txt);
-            };
-            const float leftL = tagLeft + tagW + modalPad * 0.85F;
-            const float rightR = mMax.x - barPadX - shCapW;
-            drawShoulderPill(leftL, "L");
-            drawShoulderPill(rightR, "R");
-
-            const float innerLeft = leftL + shCapW + modalPad * 0.70F;
-            const float innerRight = rightR - modalPad * 0.70F;
-            const float pillGap = std::round(modalPad * 0.65F);
+            const float innerLeft = tagLeft + tagW + modalPad * 0.85F;
+            const float innerRight = mMax.x - barPadX;
+            const float pillGap = std::round(modalPad * 0.55F);
+            const size_t topBarCount = kButtonMappingPresetCount + 1U; // presets + View toggle
             const float pillW = std::floor(
-                (innerRight - innerLeft - pillGap * static_cast<float>(kButtonMappingPresetCount - 1U)) /
-                static_cast<float>(kButtonMappingPresetCount));
+                (innerRight - innerLeft - pillGap * static_cast<float>(topBarCount - 1U)) /
+                static_cast<float>(topBarCount));
             const float pillH = std::round(presetsBarH * 0.66F);
             const float pillRad = pillH * 0.46F;
-            const float presetTxtSz = std::round(height * 0.0215F);
-            const int hoveredPreset = std::clamp(state.ButtonMapPresetCursor, 0,
-                                                 static_cast<int>(kButtonMappingPresetCount) - 1);
-            for (size_t pi = 0U; pi < kButtonMappingPresetCount; ++pi) {
-                const auto preset = static_cast<ButtonMappingPreset>(pi);
-                const bool isActive = activePreset.has_value() && *activePreset == preset;
-                const bool isFocused = barFocused && (static_cast<int>(pi) == hoveredPreset);
+            const float presetTxtSz = std::round(height * 0.0205F);
+            const int hoveredTopIdx = std::clamp(state.ButtonMapPresetCursor, 0,
+                                                 static_cast<int>(topBarCount) - 1);
+            for (size_t pi = 0U; pi < topBarCount; ++pi) {
+                const bool isViewPill = (pi == kButtonMappingPresetCount);
+                const bool isActive = !isViewPill && activePreset.has_value() &&
+                                      *activePreset == static_cast<ButtonMappingPreset>(pi);
+                const bool isFocused = barFocused && (static_cast<int>(pi) == hoveredTopIdx);
                 const ImVec2 pMin(std::round(innerLeft + static_cast<float>(pi) * (pillW + pillGap)),
                                   std::round(barMidY - pillH * 0.5F));
                 const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
@@ -5750,8 +5851,13 @@ void DrawMenu(State& state, float width, float height) {
                 list->AddRect(pMin, pMax, ScaleAlpha(pBorder, presetAlpha), pillRad, 0,
                               (isFocused || isActive) ? 2.0F : 1.0F);
 
-                const char* pLabel = ButtonMappingPresetLabelForSlug(
-                    preset, StarboardCtr::GetTitleHooks().Identity.Slug);
+                const std::string viewPillLabel =
+                    state.ButtonMapShow3dsDiagram ? std::string("View: 3DS") : std::string("View: Switch");
+                const char* pLabel =
+                    isViewPill ? viewPillLabel.c_str()
+                               : ButtonMappingPresetLabelForSlug(
+                                     static_cast<ButtonMappingPreset>(pi),
+                                     StarboardCtr::GetTitleHooks().Identity.Slug);
                 const float dotSpace = isActive ? (pillH * 0.46F) : 0.0F;
                 const float maxTxtW = std::max(36.0F, pillW - pillH * 0.65F - dotSpace);
                 const float rawW = TextWidth(BodyFont(fonts, presetTxtSz), presetTxtSz, pLabel);
@@ -5803,22 +5909,19 @@ void DrawMenu(State& state, float width, float height) {
 
             const float cardTopHdrH = std::round(height * 0.052F);
             const float cardBotCapH = std::round(height * 0.068F);
-            // Interactive view toggle pill: [ - ] View: Pro Controller / Handheld / Joy-Con / Nintendo 3DS
+            // Clean diagram label badge (toggled from the focusable top bar, no raw '-' conflict).
             {
                 const float viewAlpha = state.ButtonMapCapturing ? 0.45F : 1.0F;
-                const float pillH = std::round(cardTopHdrH * 0.68F);
+                const float pillH = std::round(cardTopHdrH * 0.64F);
                 const float pillMidY = cMin.y + cardTopHdrH * 0.54F;
-                const float capD = std::max(14.0F, std::round(pillH * 0.72F));
                 const float lblSz = std::round(height * 0.0175F);
-                const std::string viewText =
-                    std::string("View: ") + ControllerDiagramStyleLabel(activeDiagramStyle);
-                const float capGap = std::round(capD * 0.36F);
-                const float maxTextW = std::max(60.0F, (cMax.x - cMin.x) - modalPad * 1.8F - capD - capGap);
-                const float rawTW = TextWidth(BodyFont(fonts, lblSz), lblSz, viewText.c_str());
+                const char* viewLabel = ControllerDiagramStyleLabel(activeDiagramStyle);
+                const float maxTextW = std::max(60.0F, (cMax.x - cMin.x) - modalPad * 1.8F);
+                const float rawTW = TextWidth(BodyFont(fonts, lblSz), lblSz, viewLabel);
                 const float drawSz = rawTW > maxTextW ? std::max(10.0F, lblSz * (maxTextW / rawTW)) : lblSz;
-                const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, viewText.c_str());
+                const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, viewLabel);
                 const float pillW = std::min((cMax.x - cMin.x) - modalPad * 1.1F,
-                                             capD + capGap + txtW + pillH * 0.78F);
+                                             txtW + pillH * 0.90F);
                 const ImVec2 vMin(std::round((cMin.x + cMax.x - pillW) * 0.5F),
                                   std::round(pillMidY - pillH * 0.5F));
                 const ImVec2 vMax(vMin.x + pillW, vMin.y + pillH);
@@ -5826,19 +5929,10 @@ void DrawMenu(State& state, float width, float height) {
                 list->AddRect(vMin, vMax,
                               ScaleAlpha(state.ButtonMapShow3dsDiagram ? kSelectRim : kDivider, viewAlpha),
                               pillH * 0.48F, 0, 1.1F);
-                const float contentX = (vMin.x + vMax.x - (capD + capGap + txtW)) * 0.5F;
-                const ImVec2 capC(std::round(contentX + capD * 0.5F), std::round(pillMidY));
-                const float capR = capD * 0.5F;
-                list->AddCircleFilled(capC, capR, ScaleAlpha(kBadgeBg, viewAlpha), 18);
-                list->AddCircle(capC, capR, ScaleAlpha(kBadgeBorder, viewAlpha), 18, 1.1F);
-                const float arm = capR * 0.48F;
-                const float thick = std::max(1.5F, capR * 0.24F);
-                list->AddRectFilled(ImVec2(capC.x - arm, capC.y - thick * 0.5F),
-                                    ImVec2(capC.x + arm, capC.y + thick * 0.5F),
-                                    ScaleAlpha(ContrastTextOn(kBadgeBg), viewAlpha), thick * 0.35F);
                 DrawBodyText(list, fonts, drawSz,
-                             ImVec2(std::round(contentX + capD + capGap), std::round(pillMidY - drawSz * 0.50F)),
-                             ScaleAlpha(kSelectedText, viewAlpha), viewText.c_str());
+                             ImVec2(std::round((vMin.x + vMax.x - txtW) * 0.5F),
+                                    std::round(pillMidY - drawSz * 0.50F)),
+                             ScaleAlpha(kSelectedText, viewAlpha), viewLabel);
             }
 
             const bool capturingPulse = state.ButtonMapCapturing &&
@@ -5863,9 +5957,15 @@ void DrawMenu(State& state, float width, float height) {
             if (state.ButtonMapCapturing) {
                 callout = std::string("Rebinding 3DS ") + kButtonMapEntries[static_cast<size_t>(cursor)].Label;
             } else if (state.ButtonMapPresetFocused) {
-                const auto preset = static_cast<ButtonMappingPreset>(
-                    std::clamp(state.ButtonMapPresetCursor, 0, static_cast<int>(kButtonMappingPresetCount) - 1));
-                callout = ButtonMappingPresetDescription(preset);
+                if (state.ButtonMapPresetCursor >= static_cast<int>(kButtonMappingPresetCount)) {
+                    callout = state.ButtonMapShow3dsDiagram
+                                  ? "Switch diagram to your connected Switch controller"
+                                  : "Switch diagram to Nintendo 3DS layout";
+                } else {
+                    const auto preset = static_cast<ButtonMappingPreset>(
+                        std::clamp(state.ButtonMapPresetCursor, 0, static_cast<int>(kButtonMappingPresetCount) - 1));
+                    callout = ButtonMappingPresetDescription(preset);
+                }
             } else if (state.ButtonMapShow3dsDiagram) {
                 callout = std::string("3DS ") + kButtonMapEntries[static_cast<size_t>(cursor)].Label +
                           "  <-  Switch " + SwitchGamepadButtonLabel(highlightedBound);
@@ -6074,10 +6174,15 @@ void DrawMenu(State& state, float width, float height) {
                     const char* Cap;
                     const char* Label;
                 };
-                std::array<MapPrompt, 5> mPrompts{};
+                std::array<MapPrompt, 4> mPrompts{};
                 size_t mCount = 0U;
-                mPrompts[mCount++] = {"-", state.ButtonMapShow3dsDiagram ? "Switch view" : "3DS view"};
-                mPrompts[mCount++] = {"A", state.ButtonMapPresetFocused ? "Apply preset" : "Rebind"};
+                const char* aPrompt = "Rebind";
+                if (state.ButtonMapPresetFocused) {
+                    aPrompt = (state.ButtonMapPresetCursor >= static_cast<int>(kButtonMappingPresetCount))
+                                  ? "Switch view"
+                                  : "Apply preset";
+                }
+                mPrompts[mCount++] = {"A", aPrompt};
                 if (!state.ButtonMapPresetFocused) {
                     mPrompts[mCount++] = {"Y", "Reset button"};
                 }
@@ -6122,6 +6227,86 @@ void DrawMenu(State& state, float width, float height) {
     // --- Switch-Style Texture Packs Manager Sub-Screen ---
     if (state.TexPackOpen) {
         DrawTexturePacksScreen(state, width, height);
+    }
+
+    // --- Centered Copy Quick Save to Slot 1..4 Picker Modal ---
+    if (state.CopyQuickModalOpen) {
+        list->AddRectFilled(panelMin, panelMax, IM_COL32(0, 0, 0, 148), rounding);
+        const float modalW = std::clamp(std::round(panelWidth * 0.50F), 320.0F, std::round(panelWidth * 0.72F));
+        const float modalHdrH = std::round(height * 0.060F);
+        const float modalPad = std::round(height * 0.020F);
+        const float slotRowH = std::round(height * 0.056F);
+        const float slotGap = std::max(4.0F, std::round(height * 0.008F));
+        const float modalFootH = std::round(height * 0.048F);
+        constexpr int kCopyTargetCount = kSavestateSlotCount - 1; // Slot 1..4
+        const float listH = static_cast<float>(kCopyTargetCount) * slotRowH +
+                            static_cast<float>(kCopyTargetCount - 1) * slotGap;
+        const float modalH = modalHdrH + modalPad + listH + modalPad + modalFootH;
+        const ImVec2 mMin(std::round(panelMin.x + (panelWidth - modalW) * 0.5F),
+                          std::round(panelMin.y + (panelHeight - modalH) * 0.5F));
+        const ImVec2 mMax(mMin.x + modalW, mMin.y + modalH);
+        const float mRad = std::round(height * 0.018F);
+        list->AddRectFilled(ImVec2(mMin.x + 4.0F, mMin.y + 8.0F), ImVec2(mMax.x + 4.0F, mMax.y + 8.0F),
+                            kShadow, mRad);
+        list->AddRectFilled(mMin, mMax, kPanel, mRad);
+        list->AddRectFilled(mMin, ImVec2(mMax.x, mMin.y + modalHdrH), kPanelLight, mRad, ImDrawFlags_RoundCornersTop);
+        list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH), mMax, kFooterBg, mRad,
+                            ImDrawFlags_RoundCornersBottom);
+        list->AddRect(mMin, mMax, kSelectRim, mRad, 0, 2.0F);
+        list->AddLine(ImVec2(mMin.x + 1.0F, mMin.y + modalHdrH), ImVec2(mMax.x - 1.0F, mMin.y + modalHdrH),
+                      kDivider, 1.0F);
+        list->AddLine(ImVec2(mMin.x + 1.0F, mMax.y - modalFootH), ImVec2(mMax.x - 1.0F, mMax.y - modalFootH),
+                      kDivider, 1.0F);
+
+        const float hdrSz = std::round(height * 0.0265F);
+        DrawBodyText(list, fonts, hdrSz,
+                     ImVec2(std::round(mMin.x + modalPad * 1.15F),
+                            std::round(mMin.y + (modalHdrH - hdrSz) * 0.50F)),
+                     kSelectedText, "Copy Quick save to slot");
+
+        const float itemLeft = mMin.x + modalPad * 1.15F;
+        const float itemRight = mMax.x - modalPad * 1.15F;
+        const float itemTextSz = std::round(height * 0.0235F);
+        const float statusSz = std::round(height * 0.0195F);
+        const float itemRad = std::round(slotRowH * 0.24F);
+        float sy = mMin.y + modalHdrH + modalPad;
+        const int chosenSlot = std::clamp(state.CopyQuickModalCursor, 1, kSavestateSlotCount - 1);
+        for (int s = 1; s < kSavestateSlotCount; ++s) {
+            const bool sel = (s == chosenSlot);
+            const auto& info = state.SavestateSlotInfos[static_cast<size_t>(s)];
+            const ImVec2 rMin(itemLeft, std::round(sy));
+            const ImVec2 rMax(itemRight, std::round(sy + slotRowH));
+            const float rMidY = (rMin.y + rMax.y) * 0.5F;
+            list->AddRectFilled(rMin, rMax, sel ? kControlSurfaceSel : ScaleAlpha(kControlSurface, 0.55F), itemRad);
+            if (sel) {
+                list->AddRect(rMin, rMax, kSelectRim, itemRad, 0, 2.0F);
+            }
+            DrawBodyText(list, fonts, itemTextSz,
+                         ImVec2(std::round(rMin.x + slotRowH * 0.36F), std::round(rMidY - itemTextSz * 0.50F)),
+                         sel ? kSelectedText : kText, kSavestateSlotLabels[static_cast<size_t>(s)]);
+            const char* st = info.StatusText.c_str();
+            const float stW = TextWidth(BodyFont(fonts, statusSz), statusSz, st);
+            DrawBodyText(list, fonts, statusSz,
+                         ImVec2(std::round(rMax.x - stW - slotRowH * 0.36F), std::round(rMidY - statusSz * 0.50F)),
+                         info.Occupied ? kOn : kNoteText, st);
+            sy += slotRowH + slotGap;
+        }
+
+        const float fMidY = mMax.y - modalFootH * 0.5F;
+        const float fCap = std::round(height * 0.024F);
+        const float fTxt = std::round(height * 0.0195F);
+        const float fGap = std::round(fCap * 0.34F);
+        const float fGrp = std::round(fCap * 1.05F);
+        const float copyW = fCap + fGap + TextWidth(BodyFont(fonts, fTxt), fTxt, "Copy");
+        const float cancelW = fCap + fGap + TextWidth(BodyFont(fonts, fTxt), fTxt, "Cancel");
+        float cx = std::round(mMax.x - modalPad * 1.15F - (copyW + fGrp + cancelW));
+        DrawButtonBadge(list, fonts, ImVec2(cx + fCap * 0.5F, fMidY), fCap, "A", kBadgeBg, kBadgeBorder);
+        cx += fCap + fGap;
+        DrawBodyText(list, fonts, fTxt, ImVec2(cx, std::round(fMidY - fTxt * 0.50F)), kNoteText, "Copy");
+        cx += TextWidth(BodyFont(fonts, fTxt), fTxt, "Copy") + fGrp;
+        DrawButtonBadge(list, fonts, ImVec2(cx + fCap * 0.5F, fMidY), fCap, "B", kBadgeBg, kBadgeBorder);
+        cx += fCap + fGap;
+        DrawBodyText(list, fonts, fTxt, ImVec2(cx, std::round(fMidY - fTxt * 0.50F)), kNoteText, "Cancel");
     }
 
     // --- Centered Confirmation Modal (Reset / Reset All / Overwrite / Delete) ---
@@ -7105,6 +7290,8 @@ bool Sample(Buttons buttons) {
                 state.LogLines.push_back("reset_all=1");
             } else if (kind == ConfirmKind::OverwriteSavestate) {
                 QueueInteractiveSavestate(state, SavestateRequestKind::Save, targetSlot);
+            } else if (kind == ConfirmKind::CopyQuickToSlot) {
+                (void)CopyQuickSavestateToSlot(state, targetSlot);
             } else if (kind == ConfirmKind::DeleteSavestate) {
                 if (state.Savestates != nullptr && targetSlot >= 0 && targetSlot < kSavestateSlotCount) {
                     (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
@@ -7126,6 +7313,57 @@ bool Sample(Buttons buttons) {
         }
         state.PrevMenuX = buttons.X;
         state.PrevMenuY = buttons.Y;
+        state.PrevMenuR = buttons.R;
+        return true;
+    }
+    if (wasOpen && state.CopyQuickModalOpen) {
+        if (state.CopyQuickModalWaitRelease) {
+            if (!buttons.A && !buttons.B && !buttons.R && !buttons.Up && !buttons.Down) {
+                state.CopyQuickModalWaitRelease = false;
+            }
+            state.CopyQuickModalPrevUp = buttons.Up;
+            state.CopyQuickModalPrevDown = buttons.Down;
+            state.CopyQuickModalPrevA = buttons.A;
+            state.CopyQuickModalPrevB = buttons.B;
+            state.PrevMenuX = buttons.X;
+            state.PrevMenuY = buttons.Y;
+            state.PrevMenuR = buttons.R;
+            return true;
+        }
+        const bool upEdge = buttons.Up && !state.CopyQuickModalPrevUp;
+        const bool downEdge = buttons.Down && !state.CopyQuickModalPrevDown;
+        const bool aEdge = buttons.A && !state.CopyQuickModalPrevA;
+        const bool bEdge = buttons.B && !state.CopyQuickModalPrevB;
+        state.CopyQuickModalPrevUp = buttons.Up;
+        state.CopyQuickModalPrevDown = buttons.Down;
+        state.CopyQuickModalPrevA = buttons.A;
+        state.CopyQuickModalPrevB = buttons.B;
+        state.PrevMenuX = buttons.X;
+        state.PrevMenuY = buttons.Y;
+        state.PrevMenuR = buttons.R;
+        if (upEdge && !downEdge) {
+            state.CopyQuickModalCursor =
+                (state.CopyQuickModalCursor <= 1) ? (kSavestateSlotCount - 1) : (state.CopyQuickModalCursor - 1);
+        } else if (downEdge && !upEdge) {
+            state.CopyQuickModalCursor =
+                (state.CopyQuickModalCursor >= kSavestateSlotCount - 1) ? 1 : (state.CopyQuickModalCursor + 1);
+        } else if (aEdge) {
+            const int targetSlot = std::clamp(state.CopyQuickModalCursor, 1, kSavestateSlotCount - 1);
+            state.CopyQuickModalOpen = false;
+            state.ConfirmWaitRelease = true;
+            if (state.SavestateSlotInfos[static_cast<size_t>(targetSlot)].Occupied) {
+                const char* slotName = kSavestateSlotLabels[static_cast<size_t>(targetSlot)];
+                state.ConfirmModal.Show(
+                    ConfirmKind::CopyQuickToSlot, "Copy Quick save",
+                    std::string("Overwrite ") + slotName + " with Quick save?", "Copy", true,
+                    state.TheMenu.Selected(), targetSlot);
+            } else {
+                (void)CopyQuickSavestateToSlot(state, targetSlot);
+            }
+        } else if (bEdge || buttons.Key) {
+            state.CopyQuickModalOpen = false;
+            state.ConfirmWaitRelease = true;
+        }
         return true;
     }
     if (state.ConfirmWaitRelease) {
@@ -7154,6 +7392,8 @@ bool Sample(Buttons buttons) {
             state.ButtonMapWaitRelease = false;
             state.ConfirmModal.Close();
             state.ConfirmWaitRelease = false;
+            state.CopyQuickModalOpen = false;
+            state.CopyQuickModalWaitRelease = false;
         } else if (state.ButtonMapCapturing) {
             if (state.ButtonMapPendingB) {
                 if (buttons.B) {
@@ -7232,23 +7472,12 @@ bool Sample(Buttons buttons) {
             const bool bEdge = buttons.B && !state.ButtonMapPrevB;
             const bool xEdge = buttons.X && !state.ButtonMapPrevX;
             const bool yEdge = buttons.Y && !state.ButtonMapPrevY;
-            const bool lEdge = buttons.L && !state.ButtonMapPrevL;
-            const bool rEdge = buttons.R && !state.ButtonMapPrevR;
             const bool leftEdge = buttons.Left && !state.ButtonMapPrevLeft;
             const bool rightEdge = buttons.Right && !state.ButtonMapPrevRight;
-            const bool minusEdge = buttons.Minus && !state.ButtonMapPrevMinus;
             const int entryCount = static_cast<int>(kButtonMapEntryCount);
-            const int presetCount = static_cast<int>(kButtonMappingPresetCount);
+            const int topBarCount = static_cast<int>(kButtonMappingPresetCount) + 1; // presets + View toggle
 
-            if (minusEdge) {
-                state.ButtonMapShow3dsDiagram = !state.ButtonMapShow3dsDiagram;
-                StarboardCtr::HdRumble::TriggerPreset(
-                    StarboardCtr::HdRumblePreset::SettingsConfirm, 0.45F, 0.45F, true);
-            } else if (lEdge || rEdge) {
-                const int nextPreset =
-                    (state.ButtonMapPresetCursor + (rEdge ? 1 : (presetCount - 1))) % presetCount;
-                ApplyButtonMappingPreset(state, static_cast<ButtonMappingPreset>(nextPreset));
-            } else if (xEdge) {
+            if (xEdge) {
                 ApplyButtonMappingPreset(state, ButtonMappingPreset::Default, true);
             } else if (yEdge && !state.ButtonMapPresetFocused) {
                 const size_t idx = static_cast<size_t>(std::clamp(state.ButtonMapSelected, 0, entryCount - 1));
@@ -7266,11 +7495,17 @@ bool Sample(Buttons buttons) {
                 }
             } else if (state.ButtonMapPresetFocused && (leftEdge || rightEdge)) {
                 state.ButtonMapPresetCursor =
-                    (state.ButtonMapPresetCursor + (rightEdge ? 1 : (presetCount - 1))) % presetCount;
+                    (state.ButtonMapPresetCursor + (rightEdge ? 1 : (topBarCount - 1))) % topBarCount;
             } else if (aEdge) {
                 if (state.ButtonMapPresetFocused) {
-                    const int chosen = std::clamp(state.ButtonMapPresetCursor, 0, presetCount - 1);
-                    ApplyButtonMappingPreset(state, static_cast<ButtonMappingPreset>(chosen));
+                    const int chosen = std::clamp(state.ButtonMapPresetCursor, 0, topBarCount - 1);
+                    if (chosen >= static_cast<int>(kButtonMappingPresetCount)) {
+                        state.ButtonMapShow3dsDiagram = !state.ButtonMapShow3dsDiagram;
+                        StarboardCtr::HdRumble::TriggerPreset(
+                            StarboardCtr::HdRumblePreset::SettingsConfirm, 0.45F, 0.45F, true);
+                    } else {
+                        ApplyButtonMappingPreset(state, static_cast<ButtonMappingPreset>(chosen));
+                    }
                 } else if (state.ButtonMapSelected >= 0 && state.ButtonMapSelected < entryCount) {
                     state.ButtonMapCaptureAction =
                         kButtonMapEntries[static_cast<size_t>(state.ButtonMapSelected)].Action;
@@ -7460,9 +7695,11 @@ bool Sample(Buttons buttons) {
     if (wasOpen && !state.TheMenu.SidebarFocused()) {
         const bool xEdge = buttons.X && !state.PrevMenuX;
         const bool yEdge = buttons.Y && !state.PrevMenuY;
+        const bool rEdge = buttons.R && !state.PrevMenuR;
         state.PrevMenuX = buttons.X;
         state.PrevMenuY = buttons.Y;
-        if (xEdge || yEdge) {
+        state.PrevMenuR = buttons.R;
+        if (xEdge || yEdge || rEdge) {
             const size_t sel = state.TheMenu.Selected();
             const auto& rows = state.TheMenu.Rows();
             if (sel < rows.size()) {
@@ -7471,9 +7708,24 @@ bool Sample(Buttons buttons) {
                     if (info.Occupied) {
                         const char* slotName = kSavestateSlotLabels[static_cast<size_t>(slotIdx)];
                         if (xEdge) {
-                            state.ConfirmModal.Show(
-                                ConfirmKind::OverwriteSavestate, "Overwrite save state",
-                                std::string("Overwrite ") + slotName + "?", "Overwrite", true, sel, slotIdx);
+                            QueueInteractiveSavestate(state, SavestateRequestKind::Load, slotIdx);
+                            return true;
+                        }
+                        if (rEdge && slotIdx == 0) {
+                            state.CopyQuickModalOpen = true;
+                            state.CopyQuickModalCursor = 1;
+                            // Default-highlight the first empty target slot when available.
+                            for (int s = 1; s < kSavestateSlotCount; ++s) {
+                                if (!state.SavestateSlotInfos[static_cast<size_t>(s)].Occupied) {
+                                    state.CopyQuickModalCursor = s;
+                                    break;
+                                }
+                            }
+                            state.CopyQuickModalWaitRelease = true;
+                            state.CopyQuickModalPrevUp = buttons.Up;
+                            state.CopyQuickModalPrevDown = buttons.Down;
+                            state.CopyQuickModalPrevA = buttons.A;
+                            state.CopyQuickModalPrevB = buttons.B;
                             return true;
                         }
                         if (yEdge) {
@@ -7507,6 +7759,7 @@ bool Sample(Buttons buttons) {
     } else {
         state.PrevMenuX = buttons.X;
         state.PrevMenuY = buttons.Y;
+        state.PrevMenuR = buttons.R;
     }
     if (const auto change = state.TheMenu.Update(buttons, std::min(seconds, 0.25)); change.has_value()) {
         // The menu must never end the game: a failure is logged and ignored.
@@ -7572,6 +7825,8 @@ bool Sample(Buttons buttons) {
             state.TexPackPreGrabOrder.clear();
             state.ConfirmModal.Close();
             state.ConfirmWaitRelease = false;
+            state.CopyQuickModalOpen = false;
+            state.CopyQuickModalWaitRelease = false;
         }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (state.TheMenu.Open()) {
@@ -7628,13 +7883,18 @@ bool IsOpen() {
 bool HoldsInput() {
     const State& state = Get();
     return (state.Initialised &&
-            (state.TheMenu.HoldsInput() || state.CloseWaitButtonRelease || state.TexPackOpen)) ||
+            (state.TheMenu.HoldsInput() || state.CloseWaitButtonRelease || state.TexPackOpen ||
+             state.CopyQuickModalOpen)) ||
            state.MiiPickerOpen;
 }
 
 bool HoldsGame() {
     const State& state = Get();
-    return (state.Initialised && state.PauseGame && state.TheMenu.Open()) || state.MiiPickerOpen;
+    const bool pendingLoadHold =
+        state.Initialised && state.PendingSavestateRequest.has_value() &&
+        state.PendingSavestateRequest->Kind == SavestateRequestKind::Load;
+    return (state.Initialised && state.PauseGame && state.TheMenu.Open()) ||
+           state.MiiPickerOpen || pendingLoadHold;
 }
 
 void Draw(uint32_t width, uint32_t height, float bottomHudLift,

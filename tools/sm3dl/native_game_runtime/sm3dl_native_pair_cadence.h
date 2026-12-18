@@ -92,7 +92,7 @@ public:
         if (mNextRefreshCompletesStep) {
             return {true, 1U, std::clamp(total - 1.0, 0.85, 1.50)};
         }
-        return {true, 2U, kMidBucketPhase};
+        return {true, 2U, std::clamp(total - 2.0, 0.0, 0.85)};
     }
 
     // Called once the host frame commits to running guest refreshes.
@@ -122,7 +122,10 @@ public:
                 mConsecutiveNonStepRefreshes = 0U;
                 mNextRefreshCompletesStep = false;
             } else {
-                mConsecutiveNonStepRefreshes += guestRefreshesRun;
+                mConsecutiveNonStepRefreshes =
+                    (stepsCompletedThisPass > 0U)
+                        ? 1U
+                        : (mConsecutiveNonStepRefreshes + guestRefreshesRun);
                 // In 30 Hz gameplay, exactly one non-step refresh precedes the
                 // step-completing refresh. Two or more consecutive non-step
                 // refreshes indicate a loading/blanking stretch, so never hold

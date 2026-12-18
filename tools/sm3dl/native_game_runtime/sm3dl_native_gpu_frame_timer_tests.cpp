@@ -180,6 +180,26 @@ void TestDepthPrepassDefaultTunerThresholds() {
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle &&
           tuner.Trials() == 0U);
   }
+
+  // Sudden transition from light World Map (4.0 ms) to heavy open stage W1-3
+  // (17.5 ms plain vs 11.7 ms prepass) engages prepass rapidly (< 40 pictures).
+  {
+    GpuVariantTuner tuner;
+    runWithLag(tuner, 4.0, 4.0, 120);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle);
+    runWithLag(tuner, 17.5, 11.7, 36);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+  }
+
+  // Holding plain A from a light stage (9.0 ms) and entering W1-3 (17.5 ms vs
+  // 11.7 ms) breaks out of Hold immediately without waiting 600 MinimumHoldPictures.
+  {
+    GpuVariantTuner tuner;
+    runWithLag(tuner, 9.0, 9.2, 200);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && !tuner.ChosenB());
+    runWithLag(tuner, 17.5, 11.7, 48);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+  }
 }
 
 } // namespace

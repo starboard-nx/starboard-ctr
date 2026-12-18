@@ -428,6 +428,9 @@ struct NativeControlPollingState {
   bool PreviousMotionControlsOn = true;
   uint32_t PreviousControllerButtons = 0;
   uint32_t PendingControllerButtons = 0;
+  bool ActiveSingleScreenTouch = false;
+  uint16_t SingleScreenTouchStartX = 0;
+  uint16_t SingleScreenTouchStartY = 0;
 #if defined(__SWITCH__)
   Fast::Sm3dl::DebugMenuCombo DebugMenuCombo;
 #endif

@@ -4855,7 +4855,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                          static_cast<unsigned>(dumped.Textures[0].Height),
                                          static_cast<int>(dumped.Viewport.ZBuffering));
                             for (unsigned row = 0; row < 12U; ++row) {
-                                const auto& r = shader.FloatUniforms[rows.FirstRow - 4U + row];
+                                const auto& r = draw.FloatUniforms[rows.FirstRow - 4U + row];
                                 std::fprintf(stderr, "    c%u: %.4f %.4f %.4f %.4f\n", rows.FirstRow - 4U + row, r[0],
                                              r[1], r[2], r[3]);
                             }
@@ -4879,7 +4879,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             if (!layoutPiece && movesUpper && rows.FirstRow == 86U &&
                 (mUpperScene == CtrSingleScreenScene::Course || mUpperScene == CtrSingleScreenScene::Pause) &&
                 registers[kVertexCountRegister] <= 48U &&
-                std::fabs(shader.FloatUniforms[86][1] - 2.4142135F) < 0.02F &&
+                std::fabs(draw.FloatUniforms[86][1] - 2.4142135F) < 0.02F &&
                 EnsureScratchDecoded(draw)) {
                 const auto& st = mScratchDecodedState;
                 if (st.VertexInput.AttributeCount == 2U && st.Textures[0].Enabled &&
@@ -4898,7 +4898,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             if (!layoutPiece && !coinShinePiece && !CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) &&
                 (mUpperScene == CtrSingleScreenScene::Map || mUpperScene == CtrSingleScreenScene::MapPause)) {
                 constexpr float kNarrowCameraScale = 8.0F;
-                const auto& xRow = shader.FloatUniforms[rows.FirstRow];
+                const auto& xRow = draw.FloatUniforms[rows.FirstRow];
                 const float scale = std::max({std::fabs(xRow[rows.Selector[0]]), std::fabs(xRow[rows.Selector[1]]),
                                               std::fabs(xRow[rows.Selector[2]])});
                 if (scale >= kNarrowCameraScale) (void)MoveUpperLayoutDraw(draw, wide, /*isLayoutRow=*/false);

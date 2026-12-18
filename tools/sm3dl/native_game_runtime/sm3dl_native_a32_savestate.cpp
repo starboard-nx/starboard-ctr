@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -36,6 +37,10 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#endif
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace Sm3dlNativeGame {
@@ -104,7 +109,7 @@ constexpr uint32_t kStateV4FlagSkipReadOnlyRegions = 1U << 1U;
 constexpr uint32_t kStateV4SupportedFlagsMask =
     kStateV4FlagSparsePages | kStateV4FlagSkipReadOnlyRegions;
 constexpr uint32_t kStateV4PageSize = 4096U;
-constexpr int kStateFastCompressionLevel = -2;
+constexpr int kStateFastCompressionLevel = -4;
 constexpr size_t kSavestateIoBufferBytes = 2U << 20U;
 constexpr uint64_t kMaxHotSavestateCacheBytes = 64ULL << 20U;
 #if defined(__SWITCH__)
@@ -371,6 +376,20 @@ bool ParseStateHeaderV4(std::span<const uint8_t> headerBytes,
 bool IsAllZeroPage(std::span<const uint8_t> page) noexcept {
     const uint8_t* ptr = page.data();
     size_t remaining = page.size();
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    while (remaining >= 64U) {
+        const uint64x2_t v0 = vld1q_u64(reinterpret_cast<const uint64_t*>(ptr));
+        const uint64x2_t v1 = vld1q_u64(reinterpret_cast<const uint64_t*>(ptr + 16U));
+        const uint64x2_t v2 = vld1q_u64(reinterpret_cast<const uint64_t*>(ptr + 32U));
+        const uint64x2_t v3 = vld1q_u64(reinterpret_cast<const uint64_t*>(ptr + 48U));
+        const uint64x2_t acc = vorrq_u64(vorrq_u64(v0, v1), vorrq_u64(v2, v3));
+        if ((vgetq_lane_u64(acc, 0) | vgetq_lane_u64(acc, 1)) != 0U) {
+            return false;
+        }
+        ptr += 64U;
+        remaining -= 64U;
+    }
+#endif
     while (remaining >= 32U) {
         uint64_t a = 0U;
         uint64_t b = 0U;
@@ -608,7 +627,12 @@ struct AsyncSavestateManager {
     std::mutex StatusMutex;
     bool LastSuccess = true;
     std::string LastError;
+    std::atomic<bool> Active{false};
     std::atomic<bool> CompletedPending{false};
+
+    [[nodiscard]] bool IsPending() const noexcept {
+        return Active.load(std::memory_order_acquire);
+    }
 
     ~AsyncSavestateManager() {
         (void)Join(nullptr);
@@ -640,6 +664,7 @@ struct AsyncSavestateManager {
             LastError.clear();
         }
         CompletedPending.store(false, std::memory_order_release);
+        Active.store(true, std::memory_order_release);
         Worker = std::thread([this, task = std::move(task)]() mutable {
             std::string workerError;
             bool ok = false;
@@ -657,6 +682,7 @@ struct AsyncSavestateManager {
                 LastSuccess = ok;
                 LastError = std::move(workerError);
             }
+            Active.store(false, std::memory_order_release);
             CompletedPending.store(true, std::memory_order_release);
         });
     }
@@ -880,13 +906,23 @@ bool VerifyOmittedReadOnlyRegions(
                 if (info.BaseAddress == meta.BaseAddress &&
                     bytes.size() == meta.Size &&
                     info.Executable == meta.Executable) {
-                    const uint64_t actualHash = Fnv1a64(bytes);
-                    if (actualHash != expectedHashes[i]) {
-                        hashFailed = true;
-                        failReason =
-                            "savestate read-only region hash mismatch for " +
-                            meta.Name;
-                        return false;
+                    // Runtime hooks (e.g. widescreen frustum, view distance,
+                    // cheats) dynamically patch constants/vtables inside
+                    // .rodata, and are re-applied right after load. Keep strict
+                    // FNV-1a verification for executable .text segments so
+                    // mismatched game builds are still rejected, while allowing
+                    // hook-patched .rodata of matching base/size to load cleanly.
+                    const bool allowHookPatchedRodata =
+                        !info.Executable && meta.Name == "rodata";
+                    if (!allowHookPatchedRodata) {
+                        const uint64_t actualHash = Fnv1a64(bytes);
+                        if (actualHash != expectedHashes[i]) {
+                            hashFailed = true;
+                            failReason =
+                                "savestate read-only region hash mismatch for " +
+                                meta.Name;
+                            return false;
+                        }
                     }
                     matched[i] = uint8_t{1U};
                     break;
@@ -2339,15 +2375,128 @@ bool SaveNativeA32StateStreaming(
 
 namespace {
 
+// Uninitialized byte slab (malloc/free) so sparse RAM capture never pays a
+// 70+ MiB zero-fill memset before memcpy overwrites every single byte.
+struct UninitializedByteSlab {
+    uint8_t* Ptr = nullptr;
+    size_t Size = 0U;
+
+    UninitializedByteSlab() noexcept = default;
+    ~UninitializedByteSlab() noexcept { Reset(); }
+    UninitializedByteSlab(const UninitializedByteSlab&) = delete;
+    UninitializedByteSlab& operator=(const UninitializedByteSlab&) = delete;
+    UninitializedByteSlab(UninitializedByteSlab&& other) noexcept
+        : Ptr(other.Ptr), Size(other.Size) {
+        other.Ptr = nullptr;
+        other.Size = 0U;
+    }
+    UninitializedByteSlab& operator=(UninitializedByteSlab&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            Ptr = other.Ptr;
+            Size = other.Size;
+            other.Ptr = nullptr;
+            other.Size = 0U;
+        }
+        return *this;
+    }
+
+    bool Allocate(size_t bytes) noexcept {
+        Reset();
+        if (bytes == 0U) {
+            return true;
+        }
+        Ptr = static_cast<uint8_t*>(std::malloc(bytes));
+        if (Ptr == nullptr) {
+            return false;
+        }
+        Size = bytes;
+        return true;
+    }
+
+    void Truncate(size_t usedBytes) noexcept {
+        if (usedBytes == 0U) {
+            Reset();
+            return;
+        }
+        if (usedBytes < Size && Ptr != nullptr) {
+            if (void* shrunk = std::realloc(Ptr, usedBytes); shrunk != nullptr) {
+                Ptr = static_cast<uint8_t*>(shrunk);
+            }
+            Size = usedBytes;
+        }
+    }
+
+    void Reset() noexcept {
+        if (Ptr != nullptr) {
+            std::free(Ptr);
+            Ptr = nullptr;
+        }
+        Size = 0U;
+    }
+
+    [[nodiscard]] const uint8_t* data() const noexcept { return Ptr; }
+    [[nodiscard]] uint8_t* data() noexcept { return Ptr; }
+    [[nodiscard]] size_t size() const noexcept { return Size; }
+};
+
+uint64_t CachedImmutableCodeHash(const NativeA32MemoryRegionInfo& info,
+                                 std::span<const uint8_t> bytes) noexcept {
+    // Only cache strictly executable .text segments (guaranteed immutable for
+    // the life of the process). .rodata may be hook-patched, so hash directly
+    // or skip re-hashing unchanged pointer+length executable images.
+    if (info.Executable) {
+        struct Entry {
+            const uint8_t* Data = nullptr;
+            uint32_t BaseAddress = 0U;
+            size_t Size = 0U;
+            uint64_t FirstWord = 0U;
+            uint64_t LastWord = 0U;
+            uint64_t Hash = 0U;
+        };
+        static std::mutex cacheMutex;
+        static std::vector<Entry> cache;
+        uint64_t firstWord = 0U;
+        uint64_t lastWord = 0U;
+        if (bytes.size() >= 8U) {
+            std::memcpy(&firstWord, bytes.data(), 8U);
+            std::memcpy(&lastWord, bytes.data() + bytes.size() - 8U, 8U);
+        }
+        {
+            std::scoped_lock lock(cacheMutex);
+            for (const auto& entry : cache) {
+                if (entry.Data == bytes.data() &&
+                    entry.BaseAddress == info.BaseAddress &&
+                    entry.Size == bytes.size() &&
+                    entry.FirstWord == firstWord &&
+                    entry.LastWord == lastWord) {
+                    return entry.Hash;
+                }
+            }
+        }
+        const uint64_t computed = Fnv1a64(bytes);
+        {
+            std::scoped_lock lock(cacheMutex);
+            if (cache.size() < 16U) {
+                cache.push_back({bytes.data(), info.BaseAddress, bytes.size(),
+                                 firstWord, lastWord, computed});
+            }
+        }
+        return computed;
+    }
+    return Fnv1a64(bytes);
+}
+
 struct CapturedV4RegionSnapshot {
     bool ReadOnlyOmitted = false;
     uint64_t RegionHash64 = 0U;
     size_t RegionSize = 0U;
     std::vector<uint8_t> Bitset;
-    std::vector<uint8_t> NonZeroPageBytes;
+    UninitializedByteSlab NonZeroPageBytes;
 };
 
 struct CapturedV4SavestateSnapshot {
+    nlohmann::json DeferredDocument;
     std::vector<uint8_t> MetaBytes;
     uint64_t MetaRawSize = 0U;
     uint64_t MetaHash64 = 0U;
@@ -2366,7 +2515,8 @@ bool CaptureV4SavestateSnapshot(
     const Sm3dlNativePicaSubmissionQueue& submissionQueue,
     const NativeA32DspHle& dspHle,
     CapturedV4SavestateSnapshot& outSnapshot,
-    std::string* error) {
+    std::string* error,
+    bool deferMetaEncode = false) {
     outSnapshot = {};
     nlohmann::json document;
     if (!BuildSavestateDocument(compatibility, runtime, process, host,
@@ -2454,7 +2604,13 @@ bool CaptureV4SavestateSnapshot(
             // a read-only hash mismatch on load.
             if (IsImmutableStaticCodeRegion(info) && !regionHasOverlay) {
                 dst.ReadOnlyOmitted = true;
-                dst.RegionHash64 = Fnv1a64(bytes);
+                // Skip byte-by-byte FNV-1a on hook-patched .rodata during fast
+                // async saves (verified by base/size on load); cache immutable
+                // executable .text hash once per process.
+                dst.RegionHash64 =
+                    (!info.Executable && info.Name == "rodata")
+                        ? uint64_t{0U}
+                        : CachedImmutableCodeHash(info, bytes);
                 encodedRegions[index]["stored_bytes"] = uint64_t{0U};
                 encodedRegions[index]["region_hash64"] = dst.RegionHash64;
                 encodedRegions[index]["read_only_omitted"] = true;
@@ -2506,53 +2662,28 @@ bool CaptureV4SavestateSnapshot(
                            : slice;
             };
 
-            size_t nonZeroBytes = 0U;
+            // Single-pass L1-hot scan + uninitialized copy: allocate once
+            // without zero-fill, test each 4 KiB page with NEON, and copy
+            // non-zero pages immediately while still resident in L1 cache.
+            if (!dst.NonZeroPageBytes.Allocate(bytes.size())) {
+                SetError(error, "out of memory capturing savestate region");
+                visitorFailed = true;
+                return false;
+            }
+            size_t writeCursor = 0U;
             for (size_t p = 0U; p < pageCount; ++p) {
                 const size_t pageStart = p * pageSize;
                 const size_t pageLen =
                     std::min(pageSize, bytes.size() - pageStart);
-                if (!IsAllZeroPage(pageSpanWithOverlays(pageStart, pageLen))) {
+                const auto pageSpan = pageSpanWithOverlays(pageStart, pageLen);
+                if (!IsAllZeroPage(pageSpan)) {
                     dst.Bitset[p >> 3U] |= static_cast<uint8_t>(1U << (p & 7U));
-                    nonZeroBytes += pageLen;
-                }
-            }
-            dst.NonZeroPageBytes.resize(nonZeroBytes);
-            size_t writeCursor = 0U;
-            if (!regionHasOverlay) {
-                size_t p = 0U;
-                while (p < pageCount) {
-                    if (((dst.Bitset[p >> 3U] >> (p & 7U)) & 1U) == 0U) {
-                        ++p;
-                        continue;
-                    }
-                    const size_t runStartPage = p;
-                    while (p < pageCount &&
-                           ((dst.Bitset[p >> 3U] >> (p & 7U)) & 1U) != 0U) {
-                        ++p;
-                    }
-                    const size_t runStartByte = runStartPage * pageSize;
-                    const size_t runEndByte =
-                        std::min(p * pageSize, bytes.size());
-                    const size_t runLen = runEndByte - runStartByte;
                     std::memcpy(dst.NonZeroPageBytes.data() + writeCursor,
-                                bytes.data() + runStartByte, runLen);
-                    writeCursor += runLen;
-                }
-            } else {
-                for (size_t p = 0U; p < pageCount; ++p) {
-                    if (((dst.Bitset[p >> 3U] >> (p & 7U)) & 1U) == 0U) {
-                        continue;
-                    }
-                    const size_t pageStart = p * pageSize;
-                    const size_t pageLen =
-                        std::min(pageSize, bytes.size() - pageStart);
-                    const auto patchedSpan =
-                        pageSpanWithOverlays(pageStart, pageLen);
-                    std::memcpy(dst.NonZeroPageBytes.data() + writeCursor,
-                                patchedSpan.data(), pageLen);
+                                pageSpan.data(), pageLen);
                     writeCursor += pageLen;
                 }
             }
+            dst.NonZeroPageBytes.Truncate(writeCursor);
             return true;
         });
     if (!regionsOk) {
@@ -2569,6 +2700,12 @@ bool CaptureV4SavestateSnapshot(
     }
 
     document.at("process").at("memory").at("write_generation") = 1U;
+    if (deferMetaEncode) {
+        outSnapshot.DeferredDocument = std::move(document);
+        outSnapshot.MetaRawSize = 0U;
+        outSnapshot.MetaHash64 = 0U;
+        return true;
+    }
     HangWatch::Advance();
     outSnapshot.MetaBytes = nlohmann::json::to_msgpack(document);
     document = nlohmann::json();
@@ -2601,6 +2738,18 @@ bool FlushV4SavestateSnapshotToDisk(
         }
     };
     const auto encodeStarted = std::chrono::steady_clock::now();
+
+    if (snapshot.MetaBytes.empty() && !snapshot.DeferredDocument.is_null()) {
+        snapshot.MetaBytes = nlohmann::json::to_msgpack(snapshot.DeferredDocument);
+        snapshot.DeferredDocument = nlohmann::json();
+        if (snapshot.MetaBytes.empty() ||
+            snapshot.MetaBytes.size() > kMaximumStreamingMetadataBytes) {
+            SetError(error, "savestate metadata exceeds the supported size");
+            return false;
+        }
+        snapshot.MetaRawSize = snapshot.MetaBytes.size();
+        snapshot.MetaHash64 = Fnv1a64(snapshot.MetaBytes);
+    }
 
     UniqueZstdCCtx cctx(ZSTD_createCCtx());
     if (!cctx) {
@@ -2737,7 +2886,7 @@ bool FlushV4SavestateSnapshotToDisk(
             }
         }
         std::vector<uint8_t>{}.swap(region.Bitset);
-        std::vector<uint8_t>{}.swap(region.NonZeroPageBytes);
+        region.NonZeroPageBytes.Reset();
     }
     std::vector<CapturedV4RegionSnapshot>{}.swap(snapshot.Regions);
 
@@ -2841,6 +2990,10 @@ bool FlushV4SavestateSnapshotToDisk(
 }
 
 } // namespace
+
+bool IsAsyncSavestatePending() noexcept {
+    return GlobalAsyncSavestate().IsPending();
+}
 
 bool JoinPendingAsyncSavestate(std::string* error) noexcept {
     return GlobalAsyncSavestate().Join(error);
@@ -2949,17 +3102,8 @@ bool SaveNativeA32StateFastStreamingAsync(
         CapturedV4SavestateSnapshot snapshot;
         if (!CaptureV4SavestateSnapshot(compatibility, runtime, process, host,
                                         picaFrontend, submissionQueue, dspHle,
-                                        snapshot, error)) {
-            return false;
-        }
-        std::error_code directoryError;
-        if (!path.parent_path().empty()) {
-            std::filesystem::create_directories(path.parent_path(),
-                                                directoryError);
-        }
-        if (directoryError) {
-            SetError(error, "could not create savestate directory: " +
-                                directoryError.message());
+                                        snapshot, error,
+                                        /*deferMetaEncode=*/true)) {
             return false;
         }
         const double captureSeconds = SecondsSince(captureStarted);

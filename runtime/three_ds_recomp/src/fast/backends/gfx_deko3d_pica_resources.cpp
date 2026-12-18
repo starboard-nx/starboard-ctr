@@ -823,21 +823,12 @@ void PicaResources::BeginFrame(uint64_t frame) {
             mLastTexturePackGeneration = packRuntime.PackGeneration();
         }
         InvalidateTextureL1();
-        for (auto it = mTextures.begin(); it != mTextures.end();) {
-            if (it->first.IsReplacement) {
-                mTextureBytes -= std::min(mTextureBytes, it->second.Bytes);
-                RetireImage(it->second, std::min(it->second.LastUsedFrame, mFrame));
-                it = mTextures.erase(it);
-                ++mStats.TexturesEvicted;
-            } else {
-                if (it->second.ImageSlot != kFallbackColorImage) {
-                    it->second.PackPending = true;
-                    it->second.PackNeedsResolve = true;
-                }
-                ++it;
+        for (auto& [key, tex] : mTextures) {
+            if (tex.ImageSlot != kFallbackColorImage) {
+                tex.PackPending = true;
+                tex.PackNeedsResolve = true;
             }
         }
-        mStats.TextureBytes = mTextureBytes;
         Log("resources: HD texture pack scale shift changed to %u at frame %llu",
             static_cast<unsigned>(downscaleShift), static_cast<unsigned long long>(frame));
     }
@@ -845,21 +836,15 @@ void PicaResources::BeginFrame(uint64_t frame) {
         const uint64_t packGen = packRuntime.PackGeneration();
         if (mLastTexturePackGeneration != 0U && packGen != mLastTexturePackGeneration) {
             InvalidateTextureL1();
-            for (auto it = mTextures.begin(); it != mTextures.end();) {
-                if (it->first.IsReplacement) {
-                    mTextureBytes -= std::min(mTextureBytes, it->second.Bytes);
-                    RetireImage(it->second, std::min(it->second.LastUsedFrame, mFrame));
-                    it = mTextures.erase(it);
-                    ++mStats.TexturesEvicted;
-                } else {
-                    if (it->second.ImageSlot != kFallbackColorImage) {
-                        it->second.PackPending = true;
-                        it->second.PackNeedsResolve = true;
-                    }
-                    ++it;
+            // Keep existing replacement GPU images bound while the newly selected
+            // pack resolves/decodes asynchronously so switching from Pack A to
+            // Pack B transitions directly without flashing base textures first.
+            for (auto& [key, tex] : mTextures) {
+                if (tex.ImageSlot != kFallbackColorImage) {
+                    tex.PackPending = true;
+                    tex.PackNeedsResolve = true;
                 }
             }
-            mStats.TextureBytes = mTextureBytes;
             Log("resources: HD texture packs reloaded (gen %llu) at frame %llu",
                 static_cast<unsigned long long>(packGen), static_cast<unsigned long long>(frame));
         }
@@ -1075,26 +1060,6 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool packActive = mFrameTexturePackActive;
     const PicaSamplerKey samplerKey = MakePicaSamplerKey(view, levels);
     const PicaImageKey imageKey = MakePicaImageKey(view, contentHash, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
-    if (packActive) {
-        const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
-        if (const auto found = mTextures.find(replacementKey); found != mTextures.end()) {
-            found->second.LastUsedFrame = mFrame;
-            const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
-                view, found->second.ReplacementWidth, found->second.ReplacementHeight, found->second.ReplacementLevels);
-            uint32_t samplerSlot = 0U;
-            if (found->second.LastSamplerValid && found->second.LastSamplerKey == replSamplerKey) {
-                samplerSlot = found->second.LastSamplerSlot;
-            } else {
-                samplerSlot = SamplerSlot(replSamplerKey);
-                found->second.LastSamplerKey = replSamplerKey;
-                found->second.LastSamplerSlot = samplerSlot;
-                found->second.LastSamplerValid = true;
-            }
-            const DkResHandle handle = dkMakeTextureHandle(found->second.ImageSlot, samplerSlot);
-            InsertTextureL1(l1Slot, contentHash, key, handle, &found->second);
-            return handle;
-        }
-    }
     auto tryResolvePendingPack = [&](Texture& entry) -> DkResHandle {
         if (!packActive || !entry.PackPending) {
             return 0U;
@@ -1177,6 +1142,59 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
         return 0U;
     };
+    if (packActive) {
+        const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+        if (const auto found = mTextures.find(replacementKey); found != mTextures.end()) {
+            found->second.LastUsedFrame = mFrame;
+            if (found->second.PackPending) {
+                if (const DkResHandle replaced = tryResolvePendingPack(found->second)) {
+                    return replaced;
+                }
+                // Re-lookup in case mTextures changed; if the newly selected pack
+                // does not override this texture (!PackPending after resolve),
+                // retire the stale Pack A replacement now and fall through to base.
+                if (const auto refreshed = mTextures.find(replacementKey);
+                    refreshed != mTextures.end() && !refreshed->second.PackPending) {
+                    mTextureBytes -= std::min(mTextureBytes, refreshed->second.Bytes);
+                    RetireImage(refreshed->second, std::min(refreshed->second.LastUsedFrame, mFrame));
+                    mTextures.erase(refreshed);
+                    ++mStats.TexturesEvicted;
+                    mStats.TextureBytes = mTextureBytes;
+                    InvalidateTextureL1();
+                } else if (refreshed != mTextures.end()) {
+                    const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
+                        view, refreshed->second.ReplacementWidth, refreshed->second.ReplacementHeight,
+                        refreshed->second.ReplacementLevels);
+                    uint32_t samplerSlot = 0U;
+                    if (refreshed->second.LastSamplerValid && refreshed->second.LastSamplerKey == replSamplerKey) {
+                        samplerSlot = refreshed->second.LastSamplerSlot;
+                    } else {
+                        samplerSlot = SamplerSlot(replSamplerKey);
+                        refreshed->second.LastSamplerKey = replSamplerKey;
+                        refreshed->second.LastSamplerSlot = samplerSlot;
+                        refreshed->second.LastSamplerValid = true;
+                    }
+                    return dkMakeTextureHandle(refreshed->second.ImageSlot, samplerSlot);
+                }
+            } else {
+                const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
+                    view, found->second.ReplacementWidth, found->second.ReplacementHeight,
+                    found->second.ReplacementLevels);
+                uint32_t samplerSlot = 0U;
+                if (found->second.LastSamplerValid && found->second.LastSamplerKey == replSamplerKey) {
+                    samplerSlot = found->second.LastSamplerSlot;
+                } else {
+                    samplerSlot = SamplerSlot(replSamplerKey);
+                    found->second.LastSamplerKey = replSamplerKey;
+                    found->second.LastSamplerSlot = samplerSlot;
+                    found->second.LastSamplerValid = true;
+                }
+                const DkResHandle handle = dkMakeTextureHandle(found->second.ImageSlot, samplerSlot);
+                InsertTextureL1(l1Slot, contentHash, key, handle, &found->second);
+                return handle;
+            }
+        }
+    }
     const PicaImageKey upscaledKey = MakePicaUpscaledImageKey(view, contentHash);
     const uint8_t upscaleWrapFlags =
         static_cast<uint8_t>((MapPicaWrap(view.NativeWrapS) == PicaWrap::Repeat ? 1U : 0U) |
@@ -1870,10 +1888,21 @@ DkResHandle PicaResources::UploadReplacement(
     mStats.TextureReplacementBytes += stagingBytes;
     ++mStats.TextureReplacements;
     const uint64_t retiredHash = replacement.NativeHash;
-    const auto inserted = mTextures.emplace(key, texture).first;
+    uint32_t finalImageSlot = texture.ImageSlot;
+    if (const auto existing = mTextures.find(key); existing != mTextures.end()) {
+        mTextureBytes -= std::min(mTextureBytes, existing->second.Bytes);
+        RetireImage(existing->second, std::min(existing->second.LastUsedFrame, mFrame));
+        existing->second = texture;
+        finalImageSlot = existing->second.ImageSlot;
+        ++mStats.TexturesEvicted;
+        mStats.TextureBytes = mTextureBytes;
+    } else {
+        const auto inserted = mTextures.emplace(key, texture).first;
+        finalImageSlot = inserted->second.ImageSlot;
+    }
     InvalidateTextureL1();
     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().RetireReplacement(retiredHash, std::move(replacementPtr));
-    return dkMakeTextureHandle(inserted->second.ImageSlot, samplerSlot);
+    return dkMakeTextureHandle(finalImageSlot, samplerSlot);
 }
 
 DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,

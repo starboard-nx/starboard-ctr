@@ -51,7 +51,7 @@ class GpuVariantTuner {
         uint32_t TrialPictures = 60U;
         uint32_t HoldPictures = 1800U;
         double MinGain = 0.03;
-        uint32_t EarlyPictures = 16U;
+        uint32_t EarlyPictures = 8U;
         double EarlyGain = 0.15;
         uint32_t LongHoldFactor = 3U;
         uint32_t MinimumHoldPictures = 600U;
@@ -97,7 +97,16 @@ class GpuVariantTuner {
         mHaveMean = true;
         switch (mState) {
         case State::Idle:
-            if (!usedB && mMeanMs > mConfig.EnterMs) StartTrial();
+            if (!usedB) {
+                if (gpuMs >= std::max(mConfig.EnterMs, 13.5)) {
+                    ++mOverBudgetStreak;
+                } else {
+                    mOverBudgetStreak = 0U;
+                }
+                if (mMeanMs > mConfig.EnterMs || mOverBudgetStreak >= 3U) {
+                    StartTrial();
+                }
+            }
             break;
         case State::Trial:
             if (usedB) {
@@ -130,6 +139,15 @@ class GpuVariantTuner {
         case State::Hold:
             if (usedB != mChosenB) break; // a late result of the trial
             ++mHeld;
+            if (!mChosenB && gpuMs >= 14.0 && mHoldMeanMs > 0.0 &&
+                gpuMs >= mHoldMeanMs * (1.0 + mConfig.DriftRetrial)) {
+                if (++mOverBudgetStreak >= 4U) {
+                    StartTrial();
+                    break;
+                }
+            } else {
+                mOverBudgetStreak = 0U;
+            }
             if (mHeld >= mConfig.MinimumHoldPictures && mHoldMeanMs > 0.0 &&
                 std::abs(mMeanMs - mHoldMeanMs) >= mConfig.DriftRetrial * mHoldMeanMs && mMeanMs > mConfig.ExitMs) {
                 StartTrial();
@@ -221,6 +239,7 @@ class GpuVariantTuner {
         mState = State::Trial;
         mSumA = mSumB = 0.0;
         mCountA = mCountB = 0U;
+        mOverBudgetStreak = 0U;
     }
 
     Config mConfig{};
@@ -249,6 +268,7 @@ class GpuVariantTuner {
     uint64_t mChecksConfirmed = 0U;
     double mLastMeanA = 0.0;
     double mLastMeanB = 0.0;
+    uint32_t mOverBudgetStreak = 0U;
 };
 
 } // namespace Sm3dlNativeGame

@@ -131,10 +131,17 @@ SwitchTouchSample SampleSwitchTouch(bool guestRefreshWillConsume) {
   return sample;
 }
 
+// Tracks which Switch Npad the player most recently used (0 = unknown,
+// 1 = Handheld rails, 2 = Player 1 external Pro Controller / Joy-Con) so
+// six-axis gyro follows active input instead of getting starved by an idle
+// paired Pro Controller sitting on a table when undocked.
+std::atomic<int> gLastActiveSwitchNpadForSixAxis{0};
+
 // Switch SDL2 links the dummy sensor driver, so six-axis IMU readings come
 // directly from Horizon's HID service across handheld, Pro Controller, and
-// detached Joy-Con pairs. Handles start lazily on first enabled poll and stop
-// cleanly when toggled off or on session shutdown.
+// detached Joy-Con pairs. Handles start lazily per-controller style when
+// connected (including mid-session dock/undock transitions) and stop cleanly
+// when toggled off or on session shutdown.
 struct SwitchSixAxisReader {
   std::mutex Mutex;
   bool Started = false;
@@ -144,29 +151,54 @@ struct SwitchSixAxisReader {
   int ActiveHandleIndex = -1;
   ThreeDsRecomp::Input::SwitchSixAxisBiasFilter BiasFilter{};
 
+  void EnsureHandleReadyLocked(size_t index) noexcept {
+    if (HandleReady[index]) return;
+    if (index == 0U) {
+      if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
+              &Handles[0], 1, HidNpadIdType_Handheld,
+              HidNpadStyleTag_NpadHandheld))) {
+        HandleReady[0] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[0]));
+      }
+    } else if (index == 1U) {
+      if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
+              &Handles[1], 1, HidNpadIdType_No1,
+              HidNpadStyleTag_NpadFullKey))) {
+        HandleReady[1] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[1]));
+      }
+    } else if (index == 2U || index == 3U) {
+      if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
+              &Handles[2], 2, HidNpadIdType_No1,
+              HidNpadStyleTag_NpadJoyDual))) {
+        if (!HandleReady[2]) {
+          HandleReady[2] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[2]));
+        }
+        if (!HandleReady[3]) {
+          HandleReady[3] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[3]));
+        }
+      }
+    }
+  }
+
   void StartLocked() noexcept {
-    if (Started) return;
-    HandleReady = {};
-    LastSamplingNumber = {};
-    ActiveHandleIndex = -1;
-    BiasFilter.Reset();
-    if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
-            &Handles[0], 1, HidNpadIdType_Handheld,
-            HidNpadStyleTag_NpadHandheld))) {
-      HandleReady[0] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[0]));
+    if (!Started) {
+      HandleReady = {};
+      LastSamplingNumber = {};
+      ActiveHandleIndex = -1;
+      BiasFilter.Reset();
+      Started = true;
     }
-    if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
-            &Handles[1], 1, HidNpadIdType_No1,
-            HidNpadStyleTag_NpadFullKey))) {
-      HandleReady[1] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[1]));
+    const u32 hhStyle = hidGetNpadStyleSet(HidNpadIdType_Handheld);
+    if ((hhStyle & HidNpadStyleTag_NpadHandheld) != 0U) {
+      EnsureHandleReadyLocked(0U);
     }
-    if (R_SUCCEEDED(hidGetSixAxisSensorHandles(
-            &Handles[2], 2, HidNpadIdType_No1,
-            HidNpadStyleTag_NpadJoyDual))) {
-      HandleReady[2] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[2]));
-      HandleReady[3] = R_SUCCEEDED(hidStartSixAxisSensor(Handles[3]));
+    const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
+    if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U) {
+      EnsureHandleReadyLocked(1U);
     }
-    Started = true;
+    if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U) {
+      EnsureHandleReadyLocked(2U);
+      EnsureHandleReadyLocked(3U);
+    }
   }
 
   void StopLocked() noexcept {
@@ -220,27 +252,50 @@ struct SwitchSixAxisReader {
       const bool handheldUpright = (index == 0U);
       auto obs = ThreeDsRecomp::Input::AggregateSwitchSixAxisSamples(
           std::span<const ThreeDsRecomp::Input::SwitchSixAxisRawSample>(raw.data(), n),
-          LastSamplingNumber[index], consumeSamples, handheldUpright);
+          LastSamplingNumber[index], consumeSamples, handheldUpright,
+          /*gravityAligned=*/true);
       BiasFilter.Filter(obs, consumeSamples);
       return obs;
     };
     const auto valid = [](const ThreeDsRecomp::Input::MotionObservation &obs) noexcept {
       return obs.GyroscopeValid || obs.AccelerometerValid;
     };
-    // Prefer Player 1 external controller when paired (covers docked and
-    // tabletop play while Joy-Cons remain attached), then handheld rails.
-    const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
-    if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U) {
-      if (auto obs = readHandle(1); valid(obs)) return obs;
-    }
-    if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U) {
-      // Prefer the right Joy-Con for split-hand aiming, falling back to left.
-      if (auto obs = readHandle(3); valid(obs)) return obs;
-      if (auto obs = readHandle(2); valid(obs)) return obs;
-    }
     const u32 handheldStyle = hidGetNpadStyleSet(HidNpadIdType_Handheld);
-    if ((handheldStyle & HidNpadStyleTag_NpadHandheld) != 0U) {
-      if (auto obs = readHandle(0); valid(obs)) return obs;
+    const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
+    const auto tryHandheld = [&]() noexcept
+        -> std::optional<ThreeDsRecomp::Input::MotionObservation> {
+      if ((handheldStyle & HidNpadStyleTag_NpadHandheld) != 0U) {
+        if (auto obs = readHandle(0); valid(obs)) return obs;
+      }
+      return std::nullopt;
+    };
+    const auto tryNo1 = [&]() noexcept
+        -> std::optional<ThreeDsRecomp::Input::MotionObservation> {
+      if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U) {
+        if (auto obs = readHandle(1); valid(obs)) return obs;
+      }
+      if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U) {
+        // Prefer the right Joy-Con for split-hand aiming, falling back to left.
+        if (auto obs = readHandle(3); valid(obs)) return obs;
+        if (auto obs = readHandle(2); valid(obs)) return obs;
+      }
+      return std::nullopt;
+    };
+    // Follow the controller the player is actively using (so an idle paired Pro
+    // Controller sitting on a table never starves handheld rails after undocking),
+    // breaking initial ties with the current Horizon operation mode.
+    const int activeNpad =
+        gLastActiveSwitchNpadForSixAxis.load(std::memory_order_relaxed);
+    const bool preferHandheld =
+        (activeNpad == 1) ||
+        (activeNpad == 0 &&
+         appletGetOperationMode() == AppletOperationMode_Handheld);
+    if (preferHandheld) {
+      if (auto obs = tryHandheld(); obs.has_value()) return *obs;
+      if (auto obs = tryNo1(); obs.has_value()) return *obs;
+    } else {
+      if (auto obs = tryNo1(); obs.has_value()) return *obs;
+      if (auto obs = tryHandheld(); obs.has_value()) return *obs;
     }
     return {};
   }
@@ -377,8 +432,10 @@ void ObserveSwitchActiveNpadForRumble() noexcept {
   }
 
   if (hhActive && !no1Active) {
+    gLastActiveSwitchNpadForSixAxis.store(1, std::memory_order_relaxed);
     StarboardCtr::HdRumble::NotifyActiveInputHandheld(true);
   } else if (no1Active && !hhActive) {
+    gLastActiveSwitchNpadForSixAxis.store(2, std::memory_order_relaxed);
     StarboardCtr::HdRumble::NotifyActiveInputHandheld(false);
   }
 }
@@ -1304,7 +1361,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     }
     // One screen (ctr_single_screen.h): the pointer is on the upper image and
     // goes back to the lower-screen position of the element drawn there.
-    const auto touch =
+    auto touch =
         singleScreenTouch != nullptr && *singleScreenTouch
             ? Sm3dlNativeGame::MapHostPointerToSingleScreenTouch(
                   pointer.x, pointer.y, window.GetWidth(), window.GetHeight(),
@@ -1328,6 +1385,30 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
         lowerScreenPipCropRight, lowerScreenPipCropBottom,
         lowerScreenOverlayLayout,
         upperScreenLogicalWidth, upperScreenLogicalHeight);
+    if (singleScreenTouch != nullptr && *singleScreenTouch) {
+      if (!pointerPressed) {
+        pollingState.ActiveSingleScreenTouch = false;
+      } else if (touch.Inside) {
+        if (!pollingState.ActiveSingleScreenTouch) {
+          pollingState.ActiveSingleScreenTouch = true;
+          pollingState.SingleScreenTouchStartX = touch.X;
+          pollingState.SingleScreenTouchStartY = touch.Y;
+        }
+      } else if (pollingState.ActiveSingleScreenTouch) {
+        // Finger started on a lower-screen element and dragged outside without
+        // lifting: keep TouchPressed=true at a neutral off-button corner so the
+        // 3DS UI cancels the press instead of seeing a synthetic finger-up click.
+        const bool startedOnBottomRightControl =
+            pollingState.SingleScreenTouchStartY >= 188U &&
+            pollingState.SingleScreenTouchStartX >= 42U;
+        touch.Inside = true;
+        touch.Pressed = true;
+        touch.X = startedOnBottomRightControl ? 0U : 319U;
+        touch.Y = startedOnBottomRightControl ? 0U : 239U;
+      }
+    } else {
+      pollingState.ActiveSingleScreenTouch = false;
+    }
     frame.Hid.TouchX = touch.X;
     frame.Hid.TouchY = touch.Y;
     frame.Hid.TouchPressed = touch.Pressed;

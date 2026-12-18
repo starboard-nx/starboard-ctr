@@ -3867,6 +3867,53 @@ int main() {
               "RC5 Course Clear: PictureFont20 smooth 16px slide without UV swap still interpolates");
     }
 
+    // RC14 Course Clear tally guard: non-unique 256x128 HUD font sheet digits
+    // re-paired across digit slots (14 px shift + UV change) must snap instead of
+    // drifting sideways mid-tally.
+    {
+        auto makeFont256x128 = [&](uint64_t sub, float tx, float ty, float uvRowVal) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = 9950U;
+            plan.FragmentShader.StateKey = 10450U;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.WideCanvasShift = 0.0F;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 256U;
+            tex.State.Height = 128U;
+            tex.State.PhysicalAddress = 0x18710000U;
+            plan.Textures.push_back(tex);
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U) | (uint64_t{1} << 7U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {1.0F, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, 1.0F, 0.0F, ty};
+            plan.VertexShader.Uniforms.Floats[7] = {uvRowVal, 0.0F, 0.0F, 0.0F};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 982U;
+        f1.Sequence = 983U;
+        // Two draws sharing the exact same texture/program key so pairing is !strictUnique.
+        f0.Draws.push_back(makeFont256x128(1U, 100.0F, 40.0F, 0.25F));
+        f0.Draws.push_back(makeFont256x128(2U, 114.0F, 40.0F, 0.50F));
+        // Digit slot 0 disappears (e.g. timer drops from 100 -> 99), slot 1 shifts onto slot 0.
+        f1.Draws.push_back(makeFont256x128(11U, 114.0F, 40.0F, 0.75F));
+        f1.Draws.push_back(makeFont256x128(12U, 128.0F, 40.0F, 0.125F));
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 2U;
+        const auto rowW = [&](size_t idx, size_t r) {
+            return sample.Draws[idx].VertexUniforms.has_value()
+                       ? sample.Draws[idx].VertexUniforms->Floats[r][3]
+                       : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[r][3];
+        };
+        Check(ok && Near(rowW(0, 4U), 114.0F) && Near(rowW(1, 4U), 128.0F),
+              "RC14 Course Clear: non-unique 256x128 HUD font digit slot shift snaps to current");
+    }
+
     // RC7 HUD digit split guard:
     //  0: PictureFont20 draws with identical WideCanvasShift (-1.0) but disjoint
     //     viewports (e.g. unmoved full-screen vs compact relocated timer) -> SNAP.

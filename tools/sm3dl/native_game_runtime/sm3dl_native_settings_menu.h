@@ -214,6 +214,7 @@ enum class ConfirmKind : uint8_t {
     ResetAll,
     OverwriteSavestate,
     DeleteSavestate,
+    CopyQuickToSlot,
 };
 
 // Reusable centered modal confirmation state machine (shared across Reset row,

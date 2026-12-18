@@ -81,6 +81,9 @@ class CtrDockedTouchNav {
         mLastKnownFileSelectSlot = -1;
         mFileSelectNativeSlot = -1;
         mDesiredNativeSlot = -1;
+        mReturnFileSelectSlot = -1;
+        mReturningFromFileInfo = false;
+        mTouchOriginTarget = Target::None;
         mPendingDirSteps = 0;
         mDirStepHoldRemaining = 0U;
         mDirStepGapRemaining = 0U;
@@ -113,6 +116,7 @@ class CtrDockedTouchNav {
         HandleSceneTransition(scene);
         if (!touchPressed) {
             mPrevTouchPressed = false;
+            mTouchOriginTarget = Target::None;
             return false;
         }
         const bool risingEdge = !mPrevTouchPressed;
@@ -124,6 +128,7 @@ class CtrDockedTouchNav {
         mDirStepHoldRemaining = 0U;
         mDirStepGapRemaining = 0U;
         mOpenGuardRefreshes = 0U;
+        mReturnFileSelectSlot = -1;
 
         const float tx = static_cast<float>(touchX);
         const float ty = static_cast<float>(touchY);
@@ -133,22 +138,22 @@ class CtrDockedTouchNav {
             if (!mFileSelectActive && layout.HighlightedSlot >= 0) {
                 mLastKnownFileSelectSlot = layout.HighlightedSlot;
             }
-            if (risingEdge) {
-                int hitSlot = -1;
-                for (int s = 0; s < 3; ++s) {
-                    const auto& info = layout.Slots[static_cast<size_t>(s)];
-                    if (!info.Present) continue;
-                    const CtrLowerScreenRect hitRect{
-                        info.LowerBounds.Left - 4.0F,
-                        info.LowerBounds.Top - 4.0F,
-                        std::min(info.LowerBounds.Right + 2.0F, 44.0F),
-                        info.LowerBounds.Bottom + 4.0F,
-                    };
-                    if (PointInRect(tx, ty, hitRect)) {
-                        hitSlot = s;
-                        break;
-                    }
+            int hitSlot = -1;
+            for (int s = 0; s < 3; ++s) {
+                const auto& info = layout.Slots[static_cast<size_t>(s)];
+                if (!info.Present) continue;
+                const CtrLowerScreenRect hitRect{
+                    info.LowerBounds.Left - 4.0F,
+                    info.LowerBounds.Top - 4.0F,
+                    std::min(info.LowerBounds.Right + 2.0F, 44.0F),
+                    info.LowerBounds.Bottom + 4.0F,
+                };
+                if (PointInRect(tx, ty, hitRect)) {
+                    hitSlot = s;
+                    break;
                 }
+            }
+            if (risingEdge) {
                 if (hitSlot >= 0) {
                     if (!mFileSelectActive) {
                         mFileSelectNativeSlot = (layout.HighlightedSlot >= 0)
@@ -160,6 +165,7 @@ class CtrDockedTouchNav {
                     mSwallowBUntilRelease = false;
                     mSwallowDirUntilRelease = false;
                     mTarget = FileSlotTarget(hitSlot);
+                    mTouchOriginTarget = mTarget;
                     mFocusRect = layout.Slots[static_cast<size_t>(hitSlot)].PresentedRect;
                     mPulseSeconds = 0.0F;
                     return true;
@@ -169,6 +175,7 @@ class CtrDockedTouchNav {
                 }
                 mFileSelectActive = false;
                 mTarget = Target::None;
+                mTouchOriginTarget = Target::None;
                 mDismissedByTouch = true;
                 mSwallowBUntilRelease = false;
                 mSwallowDirUntilRelease = false;
@@ -176,30 +183,43 @@ class CtrDockedTouchNav {
                 mPulseSeconds = 0.0F;
                 return false;
             }
-            if (mFileSelectActive) {
-                const int s = TargetToFileSlot(mTarget);
-                if (s >= 0 && layout.Slots[static_cast<size_t>(s)].Present) {
-                    mFocusRect = layout.Slots[static_cast<size_t>(s)].PresentedRect;
+            // Continuous held drag: keep focus only while the finger stays on
+            // the originally pressed [i] icon; dragging off cancels focus immediately.
+            if (mTouchOriginTarget != Target::None) {
+                const int originSlot = TargetToFileSlot(mTouchOriginTarget);
+                if (hitSlot == originSlot && originSlot >= 0 &&
+                    layout.Slots[static_cast<size_t>(originSlot)].Present) {
+                    mFileSelectActive = true;
+                    mTarget = mTouchOriginTarget;
+                    mFocusRect = layout.Slots[static_cast<size_t>(originSlot)].PresentedRect;
+                    return true;
                 }
+                mFileSelectActive = false;
+                mTarget = Target::None;
+                mDismissedByTouch = true;
+                mFocusRect.reset();
+                mPulseSeconds = 0.0F;
+                return false;
             }
-            return mFocusRect.has_value();
+            return false;
         }
         if (scene == CtrSingleScreenScene::FileInfo) {
             FileInfoLayout layout{};
             ExtractFileInfoLayout(placed, wideFactor, layout);
+            Target hit = Target::None;
+            if (layout.HasCopy && touchX < 160U && PointInRect(tx, ty, layout.CopyLower, 4.0F)) {
+                hit = Target::FileInfoCopy;
+            } else if (layout.HasErase && touchX >= 160U && PointInRect(tx, ty, layout.EraseLower, 4.0F)) {
+                hit = Target::FileInfoErase;
+            } else if (layout.HasMii && PointInRect(tx, ty, layout.MiiLower, 4.0F)) {
+                hit = Target::FileInfoMii;
+            } else if (layout.HasBack && PointInRect(tx, ty, kFileInfoBackClipLower, 4.0F)) {
+                hit = Target::FileInfoBack;
+            }
             if (risingEdge) {
-                Target hit = Target::None;
-                if (layout.HasCopy && touchX < 160U && PointInRect(tx, ty, layout.CopyLower, 4.0F)) {
-                    hit = Target::FileInfoCopy;
-                } else if (layout.HasErase && touchX >= 160U && PointInRect(tx, ty, layout.EraseLower, 4.0F)) {
-                    hit = Target::FileInfoErase;
-                } else if (layout.HasMii && PointInRect(tx, ty, layout.MiiLower, 4.0F)) {
-                    hit = Target::FileInfoMii;
-                } else if (layout.HasBack && PointInRect(tx, ty, kFileInfoBackClipLower, 4.0F)) {
-                    hit = Target::FileInfoBack;
-                }
                 if (hit != Target::None) {
                     mTarget = hit;
+                    mTouchOriginTarget = hit;
                     if (hit == Target::FileInfoCopy || hit == Target::FileInfoErase) {
                         mFileInfoLastTop = hit;
                     }
@@ -214,6 +234,7 @@ class CtrDockedTouchNav {
                     return true;
                 }
                 mTarget = Target::None;
+                mTouchOriginTarget = Target::None;
                 mDismissedByTouch = true;
                 mSwallowBUntilRelease = false;
                 mSwallowDirUntilRelease = false;
@@ -221,14 +242,24 @@ class CtrDockedTouchNav {
                 mPulseSeconds = 0.0F;
                 return false;
             }
-            if (mTarget != Target::None) {
-                mFocusRect = layout.RectFor(mTarget);
+            if (mTouchOriginTarget != Target::None) {
+                if (hit == mTouchOriginTarget) {
+                    mTarget = mTouchOriginTarget;
+                    mFocusRect = layout.RectFor(mTarget);
+                    return mFocusRect.has_value();
+                }
+                mTarget = Target::None;
+                mDismissedByTouch = true;
+                mFocusRect.reset();
+                mPulseSeconds = 0.0F;
+                return false;
             }
-            return mFocusRect.has_value();
+            return false;
         }
 
         mFileSelectActive = false;
         mTarget = Target::None;
+        mTouchOriginTarget = Target::None;
         mDismissedByTouch = true;
         mSwallowBUntilRelease = false;
         mSwallowDirUntilRelease = false;
@@ -320,10 +351,11 @@ class CtrDockedTouchNav {
             mTapRemaining = 0U;
             mFocusRect.reset();
             mPulseSeconds = 0.0F;
-            if (!input.Hid.TouchPressed) {
-                mPrevTouchPressed = false;
-            }
-            return false;
+        if (!input.Hid.TouchPressed) {
+            mPrevTouchPressed = false;
+            mTouchOriginTarget = Target::None;
+        }
+        return false;
         }
 
         // Real physical touchscreen input always wins over synthetic taps and
@@ -334,6 +366,7 @@ class CtrDockedTouchNav {
             return false;
         }
         mPrevTouchPressed = false;
+        mTouchOriginTarget = Target::None;
 
         const auto consumeNav = [&](uint32_t extraMask) noexcept {
             input.Hid.Buttons &= ~(kMaskDirections | kMaskA | kMaskB | extraMask);
@@ -442,6 +475,8 @@ class CtrDockedTouchNav {
         const bool fileMenuTransition =
             (mScene == CtrSingleScreenScene::FileSelect && scene == CtrSingleScreenScene::FileInfo) ||
             (mScene == CtrSingleScreenScene::FileInfo && scene == CtrSingleScreenScene::FileSelect);
+        const bool returningFromFileInfo =
+            (mScene == CtrSingleScreenScene::FileInfo && scene == CtrSingleScreenScene::FileSelect);
         mScene = scene;
         mTarget = Target::None;
         mFileInfoLastTop = Target::FileInfoCopy;
@@ -453,12 +488,17 @@ class CtrDockedTouchNav {
         mLastKnownFileSelectSlot = -1;
         mFileSelectNativeSlot = -1;
         mDesiredNativeSlot = -1;
+        mTouchOriginTarget = Target::None;
         mPendingDirSteps = 0;
         mDirStepHoldRemaining = 0U;
         mDirStepGapRemaining = 0U;
+        mReturningFromFileInfo = returningFromFileInfo && (mReturnFileSelectSlot >= 0);
         if (!fileMenuTransition) {
             mOpenGuardRefreshes = 0U;
+            mReturnFileSelectSlot = -1;
+            mReturningFromFileInfo = false;
         }
+        mTouchOriginTarget = Target::None;
         mTapRemaining = 0U;
         mFocusRect.reset();
         mPulseSeconds = 0.0F;
@@ -862,6 +902,30 @@ class CtrDockedTouchNav {
             if (highlightedSlot >= 0) {
                 mLastKnownFileSelectSlot = highlightedSlot;
             }
+            // Returning from FileInfo (via B/Back) restores focus onto the exact
+            // save editor [i] icon the player opened so selection never jumps away.
+            if (mReturningFromFileInfo && mReturnFileSelectSlot >= 0) {
+                const int returnSlot = mReturnFileSelectSlot;
+                if (slots[static_cast<size_t>(returnSlot)].Present) {
+                    mFileSelectActive = true;
+                    mDismissedByTouch = false;
+                    mTarget = FileSlotTarget(returnSlot);
+                    mDesiredNativeSlot = returnSlot;
+                    mFileSelectNativeSlot = (highlightedSlot >= 0) ? highlightedSlot : returnSlot;
+                    mFocusRect = slots[static_cast<size_t>(returnSlot)].PresentedRect;
+                    mPulseSeconds = 0.0F;
+                    mReturnFileSelectSlot = -1;
+                    mReturningFromFileInfo = false;
+                    AdvancePulse(dtSeconds);
+                    consumeNav(0U);
+                    return EmitPendingTap(input, guestRefreshWillConsume);
+                }
+                if (!openGuardActive) {
+                    // Slot was erased in FileInfo so its [i] button no longer exists.
+                    mReturnFileSelectSlot = -1;
+                    mReturningFromFileInfo = false;
+                }
+            }
             if (openGuardActive) {
                 consumeNav(0U);
                 mTarget = Target::None;
@@ -877,15 +941,10 @@ class CtrDockedTouchNav {
                 input.Hid.CirclePadX = 0;
                 input.Hid.CirclePadY = 0;
             }
-            if (mPendingDirSteps != 0) {
-                EmitPendingDirStep(input, highlightedSlot, guestRefreshWillConsume,
-                                   maskUp, maskDown, maskDirections);
-                mTarget = Target::None;
-                mFocusRect.reset();
-                mPulseSeconds = 0.0F;
-                return EmitPendingTap(input, guestRefreshWillConsume);
-            }
-            if (leftEdge && !rightEdge && !mSwallowDirUntilRelease) {
+            // Require a clean horizontal Left press (no simultaneous Up/Down
+            // diagonal) so diagonal Up-Left from an empty row lets the native
+            // list move cleanly instead of jumping out of sync into [i].
+            if (leftEdge && !rightEdge && !upEdge && !downEdge && !mSwallowDirUntilRelease) {
                 const int nativeSlot =
                     (highlightedSlot >= 0) ? highlightedSlot : mLastKnownFileSelectSlot;
                 mFileSelectNativeSlot = nativeSlot;
@@ -896,6 +955,7 @@ class CtrDockedTouchNav {
                 mFileSelectActive = true;
                 mDismissedByTouch = false;
                 mTarget = FileSlotTarget(chosen);
+                mDesiredNativeSlot = chosen;
                 mFocusRect = slots[static_cast<size_t>(chosen)].PresentedRect;
                 mPulseSeconds = 0.0F;
                 AdvancePulse(dtSeconds);
@@ -913,20 +973,22 @@ class CtrDockedTouchNav {
             currentSlot = firstPopulated;
             mTarget = FileSlotTarget(currentSlot);
         }
-        if (mPendingDirSteps == 0 && mFileSelectNativeSlot < 0 && highlightedSlot >= 0) {
+        if (mFileSelectNativeSlot < 0 && highlightedSlot >= 0) {
             mFileSelectNativeSlot = highlightedSlot;
         }
 
         if (rightEdge || bEdge) {
             mFileSelectActive = false;
             mTarget = Target::None;
+            mReturnFileSelectSlot = -1;
+            mReturningFromFileInfo = false;
             mFocusRect.reset();
             mPulseSeconds = 0.0F;
+            mPendingDirSteps = 0;
+            mDirStepHoldRemaining = 0U;
+            mDirStepGapRemaining = 0U;
             if (bEdge) {
                 mSwallowBUntilRelease = true;
-                mPendingDirSteps = 0;
-                mDirStepHoldRemaining = 0U;
-                mDirStepGapRemaining = 0U;
             }
             if (rightEdge) {
                 mSwallowDirUntilRelease = true;
@@ -935,28 +997,17 @@ class CtrDockedTouchNav {
                 mOpenGuardRefreshes = 0U;
             }
             consumeNav(0U);
-            // Moving Right from the left Details column lands instantaneously on the
-            // aligned Save slot (already live-synced on Up/Down). If a fast Down ->
-            // Right happened mid-sync or Left fell back from an empty row, finish
-            // any remaining synthetic steps cleanly.
-            if (rightEdge) {
-                if (mPendingDirSteps == 0 || mDesiredNativeSlot != currentSlot) {
-                    QueueNativeSlotSync(currentSlot, mDesiredNativeSlot, highlightedSlot);
-                }
-                if (mPendingDirSteps != 0) {
-                    EmitPendingDirStep(input, highlightedSlot, guestRefreshWillConsume,
-                                       maskUp, maskDown, maskDirections);
-                }
-            }
+            // Never inject delayed synthetic D-pad steps on exit: the native
+            // File Select UI must never move on its own after user input.
             return EmitPendingTap(input, guestRefreshWillConsume);
         }
 
-        const int prevSlot = currentSlot;
         if (upEdge && !downEdge) {
             for (int s = currentSlot - 1; s >= 0; --s) {
                 if (slots[static_cast<size_t>(s)].Present) {
                     currentSlot = s;
                     mTarget = FileSlotTarget(currentSlot);
+                    mDesiredNativeSlot = currentSlot;
                     break;
                 }
             }
@@ -965,16 +1016,15 @@ class CtrDockedTouchNav {
                 if (slots[static_cast<size_t>(s)].Present) {
                     currentSlot = s;
                     mTarget = FileSlotTarget(currentSlot);
+                    mDesiredNativeSlot = currentSlot;
                     break;
                 }
             }
         }
-        if (currentSlot != prevSlot) {
-            QueueNativeSlotSync(currentSlot, prevSlot, highlightedSlot);
-        }
 
         if (aEdge) {
             const auto& info = slots[static_cast<size_t>(currentSlot)];
+            mReturnFileSelectSlot = currentSlot;
             StartTap(24U, ClampTouchY(info.LowerBounds.CenterY()));
             mOpenGuardRefreshes = kOpenGuardRefreshes;
             mPendingDirSteps = 0;
@@ -983,12 +1033,6 @@ class CtrDockedTouchNav {
         }
 
         consumeNav(0U);
-        // Emit live native bracket sync AFTER consumeNav so the synthetic Up/Down
-        // pulses reach the guest while the maroon cursor stays active in the [i] column.
-        if (mPendingDirSteps != 0 && mTapRemaining == 0U) {
-            EmitPendingDirStep(input, highlightedSlot, guestRefreshWillConsume,
-                               maskUp, maskDown, maskDirections);
-        }
         mFocusRect = slots[static_cast<size_t>(currentSlot)].PresentedRect;
         AdvancePulse(dtSeconds);
         return EmitPendingTap(input, guestRefreshWillConsume);
@@ -1336,6 +1380,9 @@ class CtrDockedTouchNav {
     int mLastKnownFileSelectSlot = -1;
     int mFileSelectNativeSlot = -1;
     int mDesiredNativeSlot = -1;
+    int mReturnFileSelectSlot = -1;
+    bool mReturningFromFileInfo = false;
+    Target mTouchOriginTarget = Target::None;
     int mPendingDirSteps = 0;
     uint8_t mDirStepHoldRemaining = 0U;
     uint8_t mDirStepGapRemaining = 0U;

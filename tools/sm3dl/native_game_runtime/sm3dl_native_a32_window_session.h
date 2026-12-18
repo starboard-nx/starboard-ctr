@@ -538,11 +538,11 @@ private:
   Sm3dlNativeGame::Sm3dlPicaPresentationScheduler picaPresentationScheduler;
   Sm3dlNativeGame::Sm3dlPicaVisualContinuityTracker visualContinuityTracker;
   Sm3dlNativeGame::Sm3dlPicaPreparedVisualTransition preparedVisualTransition;
-  std::optional<Sm3dlNativeGame::Sm3dlPicaVisualFrame> latestVisualFrame;
-  std::optional<Sm3dlNativeGame::Sm3dlPicaVisualFrame> previousVisualFrame;
+  std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> latestVisualFrame;
+  std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> previousVisualFrame;
   // Previous frame retired at step handoff and released after window.EndFrame()
-  // so destroying ~140 plans stays off rt_ms_step and the step swap deadline.
-  std::optional<Sm3dlNativeGame::Sm3dlPicaVisualFrame> retiredVisualFrame;
+  // so destroying ~140+ plans stays off rt_ms_step and the step swap deadline.
+  std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> retiredVisualFrame;
   bool latestVisualTransitionContinuous = false;
   uint64_t visualContinuityEpoch = 1U;
   std::map<uint32_t, Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission> displayTransfersByOutput;
@@ -603,14 +603,22 @@ private:
                                    std::chrono::steady_clock::time_point deadline);
   std::optional<std::chrono::steady_clock::time_point>
   PublishedPresentationDeadline(uint64_t serial) const;
-  // Adaptive pacer-wait pre-preparation of the next interpolated step frame
-  // (config/step_preprepare, opt-in via "1"). Declared before renderStream so
-  // destruction drains the render thread before these synchronisation objects.
+  // Adaptive async transition pre-preparation of the next interpolated step
+  // frame (config/step_preprepare). Runs Resolve + Prepare + Sample(0.5) on a
+  // Core-1 worker thread in parallel with Core-2's swap/pacer/StartFrame so
+  // InputFrameDelay never deadlocks WakeCutoffMs. Declared before renderStream
+  // so destruction stops the worker and drains the render thread cleanly.
   bool stepPrePrepareEnabled = false;
   std::mutex prePrepareMutex;
   std::condition_variable prePrepareCv;
+  std::condition_variable prePrepareDoneCv;
   bool prePrepareClosed = false;
+  bool asyncPrePrepareRunning = false;
   std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> pendingPrePrepareFrame;
+  std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame> asyncPrePrepareLatestFrame;
+  Sm3dlNativeGame::Sm3dlPicaPreparedVisualTransition asyncPreparedTransition;
+  Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample asyncSampleScratch;
+  Sm3dlNativeGame::Sm3dlPicaVisualInterpolationTiming asyncInterpolationTiming{};
   Sm3dlNativeGame::VisualStepPrePreparePolicy prePreparePolicy;
   struct PrePreparedStepState {
     std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> Frame;
@@ -623,8 +631,18 @@ private:
     float SampleAlpha = 0.0F;
   };
   PrePreparedStepState prePreparedStep;
+  PrePreparedStepState asyncCompletedStep;
+  std::thread asyncPrePrepareThread;
+  void StartAsyncPrePrepareWorker();
+  void AsyncPrePrepareWorkerLoop();
+  void PublishAsyncLatestFrame(
+      const std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame) noexcept;
   void PublishPendingPrePrepare(
       const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame);
+  bool ConsumeAsyncPrePreparedStep(
+      const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& completedFrame,
+      bool allowConsume,
+      PrePreparedStepState& outStep) noexcept;
   void CancelPendingPrePrepare() noexcept;
   void ClearPrePreparedStep() noexcept;
   void TryPrePrepareNextStepDuringPacerWait(

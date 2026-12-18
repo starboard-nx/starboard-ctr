@@ -35,9 +35,10 @@ class HostAudioStretcher {
     static constexpr size_t HistoryFrames = MaximumPeriod * 2;
 
     struct Settings {
-        // Concealment keeps full level this long, then fades to silence.
-        size_t ConcealFullFrames = 1300;  // ~40 ms at 32728 Hz
-        size_t ConcealFadeFrames = 2600;  // ~80 ms
+        // Concealment keeps full level briefly (~17 ms), then fades smoothly to
+        // silence so occasional guest world-load stalls glide down without buzzing.
+        size_t ConcealFullFrames = 550;   // ~17 ms at 32728 Hz
+        size_t ConcealFadeFrames = 1400;  // ~43 ms
         // Gain recovery after a concealment that faded.
         size_t RecoverFrames = 256;
         // Frames always kept pending (~12 ms): the material a concealment
