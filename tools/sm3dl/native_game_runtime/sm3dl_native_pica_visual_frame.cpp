@@ -9933,6 +9933,8 @@ void InterpolateVisualVertexUniforms(
                             std::array<ProvenTranslation, 16> Proven{};
                         };
                         static thread_local std::array<TexProbeMemoEntry, 32> probeMemo{};
+                        static thread_local std::array<uint64_t, 32> probeMemoHashes{};
+                        static thread_local uint32_t probeMemoValidMask = 0U;
                         static thread_local uint32_t probeMemoCursor = 0U;
 
                         // Fingerprint unchanged components of texRows (all rows that can affect UV)
@@ -9989,8 +9991,14 @@ void InterpolateVisualVertexUniforms(
                         size_t provenCount = 0U;
                         bool probeMemoVerified = false;
                         const auto baseBA = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(before, vA);
-                        if (canMemoProbe && baseBA.Completed) {
-                            for (const auto& entry : probeMemo) {
+                        if (canMemoProbe && baseBA.Completed && probeMemoValidMask != 0U) {
+                            for (uint32_t validBits = probeMemoValidMask; validBits != 0U;
+                                 validBits &= validBits - 1U) {
+                                const size_t memoIdx = static_cast<size_t>(std::countr_zero(validBits));
+                                if (probeMemoHashes[memoIdx] != probeKeyHash) {
+                                    continue;
+                                }
+                                const auto& entry = probeMemo[memoIdx];
                                 if (!entry.Valid ||
                                     entry.KeyHash != probeKeyHash ||
                                     entry.ProvenCount != changedCount ||
@@ -10297,7 +10305,10 @@ void InterpolateVisualVertexUniforms(
                                 }
                                 if (!afterBaseFailed) {
                                     if (canMemoProbe && provenCount > 0U && provenCount == changedCount) {
-                                        auto& dst = probeMemo[(probeMemoCursor++) & 31U];
+                                        const size_t memoSlot = (probeMemoCursor++) & 31U;
+                                        auto& dst = probeMemo[memoSlot];
+                                        probeMemoHashes[memoSlot] = probeKeyHash;
+                                        probeMemoValidMask |= (uint32_t{1U} << memoSlot);
                                         dst.KeyHash = probeKeyHash;
                                         dst.ProgId = progId;
                                         dst.MainOffset = currentProgram->MainOffset;
@@ -11800,6 +11811,23 @@ struct CarryBlinkHistory {
         return false;
     }
 
+    void BeginStep(std::vector<uint64_t>*& appearedOut, std::vector<uint64_t>*& vanishedOut) noexcept {
+        RecentAppeared[Slot].clear();
+        RecentVanished[Slot].clear();
+        appearedOut = &RecentAppeared[Slot];
+        vanishedOut = &RecentVanished[Slot];
+    }
+
+    void FinishStep() {
+        auto& appeared = RecentAppeared[Slot];
+        auto& vanished = RecentVanished[Slot];
+        std::sort(appeared.begin(), appeared.end());
+        appeared.erase(std::unique(appeared.begin(), appeared.end()), appeared.end());
+        std::sort(vanished.begin(), vanished.end());
+        vanished.erase(std::unique(vanished.begin(), vanished.end()), vanished.end());
+        Slot = (Slot + 1U) % kWindow;
+    }
+
     void RecordStep(std::vector<uint64_t> appeared, std::vector<uint64_t> vanished) {
         std::sort(appeared.begin(), appeared.end());
         appeared.erase(std::unique(appeared.begin(), appeared.end()), appeared.end());
@@ -12912,19 +12940,20 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
     }
     if (mImpl->Options.CarryUnmatched) {
         BuildVisualUnmatchedCarry(previous, current, mImpl->Matching, mImpl->Carry, &mImpl->BlinkHistory);
-        std::vector<uint64_t> appeared;
+        std::vector<uint64_t>* appeared = nullptr;
+        std::vector<uint64_t>* vanished = nullptr;
+        mImpl->BlinkHistory.BeginStep(appeared, vanished);
         for (size_t c = 0; c < current.Draws.size(); ++c) {
             if (!mImpl->Matching.PreviousByCurrent[c].has_value()) {
-                appeared.push_back(CarryBlinkSignature(current.Draws[c]));
+                appeared->push_back(CarryBlinkSignature(current.Draws[c]));
             }
         }
-        std::vector<uint64_t> vanished;
         for (size_t p = 0; p < previous.Draws.size(); ++p) {
             if (p < mImpl->Carry.CurrentByPrevious.size() && mImpl->Carry.CurrentByPrevious[p] < 0) {
-                vanished.push_back(CarryBlinkSignature(previous.Draws[p]));
+                vanished->push_back(CarryBlinkSignature(previous.Draws[p]));
             }
         }
-        mImpl->BlinkHistory.RecordStep(std::move(appeared), std::move(vanished));
+        mImpl->BlinkHistory.FinishStep();
     }
     mImpl->PreviousSequence = previous.Sequence;
     mImpl->CurrentSequence = current.Sequence;

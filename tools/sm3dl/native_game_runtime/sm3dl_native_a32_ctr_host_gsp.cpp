@@ -534,8 +534,22 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                 std::string picaError;
                 NativeA32CtrPicaSubmissionResult submissionResult;
                 bool queuedToGxWorker = false;
+                // CacheFlush (GSP command 5) is a CPU-side data-cache flush on
+                // 3DS with no PICA state change, sink work, or GSP interrupt.
+                // Eliding it when diagnostic history and profiling are off
+                // avoids waking the GX worker and interrupting guest AOT slices
+                // for a no-op.
+                const bool elideCacheFlush =
+                    submitted &&
+                    commandId == static_cast<uint32_t>(Sm3dlGspCommandId::CacheFlush) &&
+                    !mConfig.ProfileRuntime &&
+                    (mConfig.PicaFrontend == nullptr ||
+                     !mConfig.PicaFrontend->DiagnosticHistoryEnabled());
+                if (elideCacheFlush) {
+                    queuedToGxWorker = true;
+                }
 #if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
-                if (submitted && mConfig.PicaAsync != nullptr) {
+                if (submitted && !elideCacheFlush && mConfig.PicaAsync != nullptr) {
                     // GX worker (sm3dl_native_pica_gx_worker.h): requests the
                     // worker has run are finished first; this one is queued
                     // behind the ones still with the worker, or, for a kind

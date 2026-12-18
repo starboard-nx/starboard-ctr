@@ -552,6 +552,10 @@ class PicaResources {
     std::vector<RetiredGeometry> mRetiredGeometry;
     std::vector<RetiredImage> mRetiredImages;
     std::vector<LargeStagingEntry> mLargeStagingPool;
+    std::vector<PicaLargeStagingSlotMeta> mLargeStagingMetaScratch;
+    std::array<std::vector<uint8_t>, kMaxPicaMipLevels> mEtc2Scratch;
+    std::vector<uint8_t> mColorTransformScratchA;
+    std::vector<uint8_t> mColorTransformScratchB;
     uint64_t mDedicatedGeometryBytes = 0;
     std::vector<Sm3dl::PicaNriSourceVertexStream> mScratchStreams;
     std::vector<Sm3dl::PicaNriSourceVertexAttribute> mScratchAttributes;

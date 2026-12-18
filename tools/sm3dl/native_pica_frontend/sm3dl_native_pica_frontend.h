@@ -1586,6 +1586,9 @@ class Sm3dlNativePicaFrontend {
         Sm3dlPicaPacketSink* packetSink = nullptr);
     void SetPacketSink(Sm3dlPicaPacketSink* packetSink);
     void SetDiagnosticHistoryEnabled(bool enabled);
+    [[nodiscard]] bool DiagnosticHistoryEnabled() const noexcept {
+        return mDiagnosticHistoryEnabled;
+    }
     // config/offload_capture: without diagnostic history, draws reach the
     // sink as SubmitDrawPacketSource (built in place by the queue).
     void SetInPlaceDrawPackets(bool enabled) noexcept {

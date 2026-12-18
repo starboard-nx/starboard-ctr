@@ -669,12 +669,12 @@ bool PicaResources::AcquireLargeStaging(uint32_t bytes, const char* what, void*&
     if (mDevice == nullptr || bytes == 0U) {
         return false;
     }
-    std::vector<PicaLargeStagingSlotMeta> meta;
-    meta.reserve(mLargeStagingPool.size());
+    mLargeStagingMetaScratch.clear();
+    mLargeStagingMetaScratch.reserve(mLargeStagingPool.size());
     for (const LargeStagingEntry& entry : mLargeStagingPool) {
-        meta.push_back({entry.Bytes, entry.LastUsedFrame});
+        mLargeStagingMetaScratch.push_back({entry.Bytes, entry.LastUsedFrame});
     }
-    const size_t reuseIdx = SelectReusableLargeStagingSlot(meta, bytes, mFrame, kFramesInFlight);
+    const size_t reuseIdx = SelectReusableLargeStagingSlot(mLargeStagingMetaScratch, bytes, mFrame, kFramesInFlight);
     if (reuseIdx < mLargeStagingPool.size()) {
         LargeStagingEntry& entry = mLargeStagingPool[reuseIdx];
         entry.LastUsedFrame = mFrame;
@@ -690,7 +690,7 @@ bool PicaResources::AcquireLargeStaging(uint32_t bytes, const char* what, void*&
         return false;
     }
     if (mLargeStagingPool.size() >= kMaxLargeStagingBlocks) {
-        const size_t replaceIdx = SelectReplaceableLargeStagingSlot(meta, mFrame, kFramesInFlight);
+        const size_t replaceIdx = SelectReplaceableLargeStagingSlot(mLargeStagingMetaScratch, mFrame, kFramesInFlight);
         if (replaceIdx < mLargeStagingPool.size()) {
             if (mLargeStagingPool[replaceIdx].Block != nullptr) {
                 dkMemBlockDestroy(mLargeStagingPool[replaceIdx].Block);
@@ -731,12 +731,12 @@ void PicaResources::CollectRetiredImages(uint64_t frame) {
     }
     mLargeStagingPool.erase(keepStaging, mLargeStagingPool.end());
     while (mLargeStagingPool.size() > kMaxLargeStagingBlocks) {
-        std::vector<PicaLargeStagingSlotMeta> meta;
-        meta.reserve(mLargeStagingPool.size());
+        mLargeStagingMetaScratch.clear();
+        mLargeStagingMetaScratch.reserve(mLargeStagingPool.size());
         for (const LargeStagingEntry& entry : mLargeStagingPool) {
-            meta.push_back({entry.Bytes, entry.LastUsedFrame});
+            mLargeStagingMetaScratch.push_back({entry.Bytes, entry.LastUsedFrame});
         }
-        const size_t evictIdx = SelectReplaceableLargeStagingSlot(meta, frame, kFramesInFlight);
+        const size_t evictIdx = SelectReplaceableLargeStagingSlot(mLargeStagingMetaScratch, frame, kFramesInFlight);
         if (evictIdx >= mLargeStagingPool.size()) {
             break;
         }
@@ -1553,7 +1553,7 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
     // The PICA's ETC1 re-laid as standard blocks (pica_etc1_transcode.h); a
     // level it refuses (a side not a multiple of 8, an undefined differential
     // block, alpha in ETC1A4) leaves the texture to the RGBA8 path.
-    std::array<std::vector<uint8_t>, kMaxPicaMipLevels> blocks;
+    auto& blocks = mEtc2Scratch;
     std::array<uint32_t, kMaxPicaMipLevels> offsets{};
     size_t source = 0U;
     uint64_t total = 0U;
@@ -1771,17 +1771,17 @@ DkResHandle PicaResources::UploadReplacement(
     auto* stagingBytesPtr = static_cast<uint8_t*>(stagingCpu);
     texture.ColorTransformMatched = ctMatch.Matched;
     if (applyColorTransform) {
-        std::vector<uint8_t> workBuf(mips[0].Bytes);
+        auto& prevMip = mColorTransformScratchA;
+        auto& nextMip = mColorTransformScratchB;
+        prevMip.resize(mips[0].Bytes);
         if (expandToRgba8) {
-            ExpandCompactR8Rg8ToRgba8(replacement.Format, basePixels.data(), pixelCount, workBuf.data());
+            ExpandCompactR8Rg8ToRgba8(replacement.Format, basePixels.data(), pixelCount, prevMip.data());
         } else {
-            std::memcpy(workBuf.data(), basePixels.data(), mips[0].Bytes);
+            std::memcpy(prevMip.data(), basePixels.data(), mips[0].Bytes);
         }
-        ct.TransformRgba8(ctMatch.NativeHash, ctMatch.LegacyHash, mips[0].Width, mips[0].Height, workBuf.data());
-        std::memcpy(stagingBytesPtr + mips[0].Offset, workBuf.data(), mips[0].Bytes);
+        ct.TransformRgba8(ctMatch.NativeHash, ctMatch.LegacyHash, mips[0].Width, mips[0].Height, prevMip.data());
+        std::memcpy(stagingBytesPtr + mips[0].Offset, prevMip.data(), mips[0].Bytes);
         UploadLevel(texture, 0U, mips[0].Width, mips[0].Height, stagingGpu + mips[0].Offset);
-        std::vector<uint8_t> prevMip = std::move(workBuf);
-        std::vector<uint8_t> nextMip;
         for (uint32_t level = 1U; level < levels; ++level) {
             nextMip.resize(mips[level].Bytes);
             ::Sm3dl::Renderer::DownscaleRgba8Half(prevMip.data(), mips[level - 1U].Width, mips[level - 1U].Height,
@@ -1789,6 +1789,12 @@ DkResHandle PicaResources::UploadReplacement(
             std::memcpy(stagingBytesPtr + mips[level].Offset, nextMip.data(), mips[level].Bytes);
             UploadLevel(texture, level, mips[level].Width, mips[level].Height, stagingGpu + mips[level].Offset);
             prevMip.swap(nextMip);
+        }
+        if (prevMip.capacity() > (8U << 20)) {
+            std::vector<uint8_t>().swap(prevMip);
+        }
+        if (nextMip.capacity() > (8U << 20)) {
+            std::vector<uint8_t>().swap(nextMip);
         }
     } else if (expandToRgba8) {
         ExpandCompactR8Rg8ToRgba8(replacement.Format, basePixels.data(), pixelCount, stagingBytesPtr + mips[0].Offset);

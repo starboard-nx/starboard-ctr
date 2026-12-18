@@ -446,10 +446,16 @@ bool ExecuteSm3dlPicaDisplayTransfer(
         return false;
     }
 
-    std::vector<uint8_t> input(inputByteCount);
-    std::vector<uint8_t> output(outputByteCount);
+    thread_local std::vector<uint8_t> input;
+    thread_local std::vector<uint8_t> output;
+    input.resize(inputByteCount);
+    output.resize(outputByteCount);
+    const bool outputCompletelyOverwritten =
+        (inputLinear == dontSwizzle) ||
+        ((outputWidth & 7U) == 0U && (outputHeight & 7U) == 0U);
     if (!memory.ReadBytes(transfer.InputAddress, input) ||
-        !memory.ReadBytes(outputAddress, output)) {
+        (!outputCompletelyOverwritten &&
+         !memory.ReadBytes(outputAddress, output))) {
         SetError(error, "PICA display transfer memory read failed");
         return false;
     }
@@ -513,6 +519,12 @@ bool ExecuteSm3dlPicaDisplayTransfer(
     if (!memory.WriteBytes(outputAddress, output)) {
         SetError(error, "PICA display transfer memory write failed");
         return false;
+    }
+    if (input.capacity() > (4U << 20)) {
+        std::vector<uint8_t>().swap(input);
+    }
+    if (output.capacity() > (4U << 20)) {
+        std::vector<uint8_t>().swap(output);
     }
     return true;
 }

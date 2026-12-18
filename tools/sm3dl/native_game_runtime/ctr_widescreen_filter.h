@@ -3628,6 +3628,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                               const PositionRegInfo& posInfo,
                               float& outMinX, float& outMaxX,
                               float& outMinY, float& outMaxY) {
+        const uint32_t rawVertexCount = registers[0x228U];
+        if (rawVertexCount == 0U ||
+            rawVertexCount > CtrWidescreenMeasureDetail::kMaxMeasuredVertices) {
+            return false;
+        }
         constexpr uint8_t kMeasureGroups =
             CtrWidescreenMeasureDetail::kDirtyVertexInput |
             CtrWidescreenMeasureDetail::kDirtyShaderInterface;
@@ -4131,10 +4136,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                                 true, match.NudgeX, match.NudgeY);
                         return true;
                     }
-                    (void)EnsureScratchGroupsDecoded(
-                        CtrWidescreenMeasureDetail::kDirtyViewportScissor,
-                        registers, indexed, pagedRegisters);
                     const UpperModalPanelOutcome panelOutcome = TryApplyUpperModalPanelTransform(
+                        registers, indexed, pagedRegisters,
                         left, right, top, bottom, static_cast<uint8_t>(rows.FirstRow + 1U), true);
                     if (panelOutcome == UpperModalPanelOutcome::Drop) {
                         ++mStats.SuppressedUpperHudDraws;
@@ -4144,7 +4147,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         return true;
                     }
                     NoteUpperPassOverlayBounds(left, right, top, bottom);
-                    if (TryApplyUpperDialogTransform(left, right, top, bottom,
+                    if (TryApplyUpperDialogTransform(registers, indexed, pagedRegisters,
+                                                     left, right, top, bottom,
                                                      static_cast<uint8_t>(rows.FirstRow + 1U), true)) {
                         return true;
                     }
@@ -4195,11 +4199,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     return true;
                 }
                 if (isDepthlessColorOverlay) {
-                    (void)EnsureScratchGroupsDecoded(
-                        CtrWidescreenMeasureDetail::kDirtyViewportScissor,
-                        registers, indexed, pagedRegisters);
                     const UpperModalPanelOutcome panelOutcome =
-                        TryApplyUpperModalPanelTransform(left, right, top, bottom, 0U, false);
+                        TryApplyUpperModalPanelTransform(registers, indexed, pagedRegisters,
+                                                         left, right, top, bottom, 0U, false);
                     if (panelOutcome == UpperModalPanelOutcome::Drop) {
                         ++mStats.SuppressedUpperHudDraws;
                         return false;
@@ -4210,7 +4212,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 }
                 NoteUpperPassOverlayBounds(left, right, top, bottom);
                 if (isDepthlessColorOverlay &&
-                    TryApplyUpperDialogTransform(left, right, top, bottom, 0U, false)) {
+                    TryApplyUpperDialogTransform(registers, indexed, pagedRegisters,
+                                                 left, right, top, bottom, 0U, false)) {
                     return true;
                 }
                 float upperWideSide = 0.0F;
@@ -4482,6 +4485,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     };
 
     UpperModalPanelOutcome TryApplyUpperModalPanelTransform(
+        const std::array<uint32_t, 0x300>& registers,
+        bool indexed,
+        const Sm3dlPicaRegisterFile* pagedRegisters,
         float left, float right, float top, float bottom,
         uint8_t projWideRow, bool isPerspective) noexcept {
         if (!mUpperModalPanelTransform.Valid()) {
@@ -4530,6 +4536,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         placement.WideSide = cfg.WideSide;
         const auto placed = CtrUpperScreenViewportFor(
             placement, isPerspective ? mWideFactor : 1.0F);
+        (void)EnsureScratchGroupsDecoded(
+            CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+            registers, indexed, pagedRegisters);
         Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
         viewport.CornerX = placed.CornerX;
         viewport.CornerY = placed.CornerY;
@@ -4546,7 +4555,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return UpperModalPanelOutcome::Relocated;
     }
 
-    bool TryApplyUpperDialogTransform(float left, float right, float top, float bottom,
+    bool TryApplyUpperDialogTransform(const std::array<uint32_t, 0x300>& registers,
+                                      bool indexed,
+                                      const Sm3dlPicaRegisterFile* pagedRegisters,
+                                      float left, float right, float top, float bottom,
                                       uint8_t projWideRow, bool isPerspective) noexcept {
         if (!mUpperDialogTransform.Valid()) {
             return false;
@@ -4592,6 +4604,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         placement.WideSide = 0.0F;
         const auto placed = CtrUpperScreenViewportFor(
             placement, isPerspective ? mWideFactor : 1.0F);
+        (void)EnsureScratchGroupsDecoded(
+            CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+            registers, indexed, pagedRegisters);
         Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
         viewport.CornerX = placed.CornerX;
         viewport.CornerY = placed.CornerY;
