@@ -1549,8 +1549,7 @@ bool NativeA32Memory::Fill(uint32_t address, size_t size, uint8_t value) {
         return false;
     }
     const size_t offset = static_cast<size_t>(address - region->BaseAddress);
-    std::fill_n(region->Bytes.begin() + static_cast<std::ptrdiff_t>(offset),
-                size, value);
+    std::memset(region->Bytes.data() + offset, value, size);
     if (mTraceWriteFingerprint) [[unlikely]] {
         RecordTracedWrite(
             address,
@@ -1562,6 +1561,251 @@ bool NativeA32Memory::Fill(uint32_t address, size_t size, uint8_t value) {
         ++mWatchCounters.Fills;
     }
     NotifyObservedWrite(address, size);
+    return true;
+}
+
+bool NativeA32Memory::CopyGuestBytes(uint32_t dst, uint32_t src, size_t size,
+                                     bool allowOverlap,
+                                     uint32_t* faultAddress) {
+    static_assert(offsetof(FastPage, Read) == 0U);
+    static_assert(offsetof(FastPage, Write) == 8U);
+    static_assert(offsetof(FastPage, WriteGeneration) == 16U);
+    static_assert(offsetof(FastPage, Bytes) == 24U);
+    static_assert(sizeof(void*) != 8U ||
+                  (offsetof(NativeA32Memory, mFastPageGroups) -
+                   offsetof(NativeA32Memory, mRangeGeneration)) == 32U);
+    static_assert(sizeof(void*) != 8U ||
+                  (offsetof(NativeA32Memory, mFastPageGroups) -
+                   offsetof(NativeA32Memory, mFlatRead)) == 8U);
+    if (size == 0U) {
+        return true;
+    }
+    // Single-page fast path: both spans lie inside one directly-addressable
+    // 4 KiB page that is not watched, deferred, write-traced, or observed.
+    const FastPage* srcPage = FastPageFor(src, size);
+    FastPage* dstPage = const_cast<FastPage*>(FastPageFor(dst, size));
+    if (!mTraceWriteFingerprint && srcPage != nullptr && srcPage->Read != nullptr &&
+        dstPage != nullptr && dstPage->Write != nullptr) [[likely]] {
+        const uint8_t* const s = srcPage->Read + (src & PageMask);
+        uint8_t* const d = dstPage->Write + (dst & PageMask);
+        if (allowOverlap) {
+            std::memmove(d, s, size);
+        } else {
+            std::memcpy(d, s, size);
+        }
+        dstPage->WriteGeneration = ++mRangeGeneration;
+        if (dstPage->WriteGeneration == 0U) [[unlikely]] {
+            mRangeVersionsValid = false;
+        }
+        return true;
+    }
+
+    if (uint64_t{src} + size > (uint64_t{1} << 32U)) {
+        if (faultAddress != nullptr) *faultAddress = src;
+        return false;
+    }
+    if (uint64_t{dst} + size > (uint64_t{1} << 32U)) {
+        if (faultAddress != nullptr) *faultAddress = dst;
+        return false;
+    }
+
+    // Multi-page single-region fast path (covers large bulk transfers at full
+    // host memcpy/memmove bandwidth with a single dirty-page range stamp).
+    const Region* srcRegion = FindRegionFast(
+        mRegions, mPageRegions, src, size, PageShift, AmbiguousPage);
+    auto* dstRegion = const_cast<Region*>(FindRegionFast(
+        mRegions, mPageRegions, dst, size, PageShift, AmbiguousPage));
+    if (srcRegion != nullptr && dstRegion != nullptr && dstRegion->Writable) [[likely]] {
+        if (!mDeferredWrites.empty() && !ResolveDeferredRead(src, size)) {
+            if (faultAddress != nullptr) *faultAddress = src;
+            return false;
+        }
+        const uint8_t* const s =
+            srcRegion->Bytes.data() + static_cast<size_t>(src - srcRegion->BaseAddress);
+        uint8_t* const d =
+            dstRegion->Bytes.data() + static_cast<size_t>(dst - dstRegion->BaseAddress);
+        std::memmove(d, s, size);
+        if (!mWatchSuppressed && Watches(src, size)) [[unlikely]] {
+            ++mWatchCounters.ByteReads;
+        }
+        if (Watches(dst, size)) [[unlikely]] {
+            if (mWatchSuppressed) {
+                ++mWatchCounters.SuppressedByteWrites;
+            } else {
+                ++mWatchCounters.ByteWrites;
+            }
+        }
+        if (mTraceWriteFingerprint) [[unlikely]] {
+            RecordTracedWrite(dst, std::span<const uint8_t>(d, size));
+        }
+        ++mRangeGeneration;
+        MarkRangeWritten(dst, size, CurrentRangeGeneration());
+        NotifyObservedWrite(dst, size);
+        return true;
+    }
+
+    // Rare cross-region or fault-reporting fallback.
+    if (allowOverlap) {
+        std::vector<uint8_t> tmp(size);
+        for (size_t i = 0U; i < size; ++i) {
+            if (!ReadFast<uint8_t>(src + static_cast<uint32_t>(i), &tmp[i], faultAddress)) {
+                return false;
+            }
+        }
+        for (size_t i = 0U; i < size; ++i) {
+            if (!WriteFast<uint8_t>(dst + static_cast<uint32_t>(i), tmp[i], faultAddress)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (size_t i = 0U; i < size; ++i) {
+        uint8_t b = 0U;
+        if (!ReadFast<uint8_t>(src + static_cast<uint32_t>(i), &b, faultAddress)) {
+            return false;
+        }
+        if (!WriteFast<uint8_t>(dst + static_cast<uint32_t>(i), b, faultAddress)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NativeA32Memory::FillGuestBytes(uint32_t dst, size_t size, uint8_t value,
+                                     uint32_t* faultAddress) {
+    if (size == 0U) {
+        return true;
+    }
+    FastPage* dstPage = const_cast<FastPage*>(FastPageFor(dst, size));
+    if (!mTraceWriteFingerprint && dstPage != nullptr && dstPage->Write != nullptr) [[likely]] {
+        std::memset(dstPage->Write + (dst & PageMask), value, size);
+        dstPage->WriteGeneration = ++mRangeGeneration;
+        if (dstPage->WriteGeneration == 0U) [[unlikely]] {
+            mRangeVersionsValid = false;
+        }
+        return true;
+    }
+    if (uint64_t{dst} + size > (uint64_t{1} << 32U)) {
+        if (faultAddress != nullptr) *faultAddress = dst;
+        return false;
+    }
+    if (Fill(dst, size, value)) [[likely]] {
+        return true;
+    }
+    for (size_t i = 0U; i < size; ++i) {
+        if (!WriteFast<uint8_t>(dst + static_cast<uint32_t>(i), value, faultAddress)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NativeA32Memory::StrlenGuest(uint32_t src, uint32_t* outLen,
+                                  uint32_t* faultAddress) const {
+    uint32_t len = 0U;
+    uint32_t cur = src;
+    for (;;) {
+        const FastPage* page = FastPageFor(cur, 1U);
+        if (page != nullptr && page->Bytes != nullptr) [[likely]] {
+            const size_t offset = cur & PageMask;
+            const size_t avail = PageSize - offset;
+            const uint8_t* const base = page->Bytes + offset;
+            if (const void* nul = std::memchr(base, 0, avail)) {
+                len += static_cast<uint32_t>(static_cast<const uint8_t*>(nul) - base);
+                if (outLen != nullptr) *outLen = len;
+                return true;
+            }
+            const uint32_t step = static_cast<uint32_t>(avail);
+            if (cur > std::numeric_limits<uint32_t>::max() - step) {
+                if (faultAddress != nullptr) *faultAddress = 0U;
+                return false;
+            }
+            len += step;
+            cur += step;
+        } else {
+            uint8_t b = 0U;
+            if (!ReadFast<uint8_t>(cur, &b, faultAddress)) {
+                return false;
+            }
+            if (b == 0U) {
+                if (outLen != nullptr) *outLen = len;
+                return true;
+            }
+            if (cur == std::numeric_limits<uint32_t>::max()) {
+                if (faultAddress != nullptr) *faultAddress = 0U;
+                return false;
+            }
+            ++len;
+            ++cur;
+        }
+    }
+}
+
+bool NativeA32Memory::StrcmpGuest(uint32_t a, uint32_t b, int32_t* outCmp,
+                                  uint32_t* faultAddress) const {
+    uint32_t curA = a;
+    uint32_t curB = b;
+    for (;;) {
+        const FastPage* pageA = FastPageFor(curA, 1U);
+        const FastPage* pageB = FastPageFor(curB, 1U);
+        if (pageA != nullptr && pageA->Bytes != nullptr &&
+            pageB != nullptr && pageB->Bytes != nullptr) [[likely]] {
+            const size_t offA = curA & PageMask;
+            const size_t offB = curB & PageMask;
+            const size_t avail = std::min(PageSize - offA, PageSize - offB);
+            const uint8_t* const pa = pageA->Bytes + offA;
+            const uint8_t* const pb = pageB->Bytes + offB;
+            for (size_t i = 0U; i < avail; ++i) {
+                const uint8_t ca = pa[i];
+                const uint8_t cb = pb[i];
+                if (ca != cb || ca == 0U) {
+                    if (outCmp != nullptr) {
+                        *outCmp = static_cast<int32_t>(ca) - static_cast<int32_t>(cb);
+                    }
+                    return true;
+                }
+            }
+            const uint32_t step = static_cast<uint32_t>(avail);
+            if (curA > std::numeric_limits<uint32_t>::max() - step ||
+                curB > std::numeric_limits<uint32_t>::max() - step) {
+                if (faultAddress != nullptr) *faultAddress = 0U;
+                return false;
+            }
+            curA += step;
+            curB += step;
+        } else {
+            uint8_t ca = 0U;
+            uint8_t cb = 0U;
+            if (!ReadFast<uint8_t>(curA, &ca, faultAddress) ||
+                !ReadFast<uint8_t>(curB, &cb, faultAddress)) {
+                return false;
+            }
+            if (ca != cb || ca == 0U) {
+                if (outCmp != nullptr) {
+                    *outCmp = static_cast<int32_t>(ca) - static_cast<int32_t>(cb);
+                }
+                return true;
+            }
+            if (curA == std::numeric_limits<uint32_t>::max() ||
+                curB == std::numeric_limits<uint32_t>::max()) {
+                if (faultAddress != nullptr) *faultAddress = 0U;
+                return false;
+            }
+            ++curA;
+            ++curB;
+        }
+    }
+}
+
+bool NativeA32Memory::StreqGuest(uint32_t a, uint32_t b, uint32_t* outEq,
+                                 uint32_t* faultAddress) const {
+    int32_t cmp = 0;
+    if (!StrcmpGuest(a, b, &cmp, faultAddress)) {
+        return false;
+    }
+    if (outEq != nullptr) {
+        *outEq = (cmp == 0) ? 1U : 0U;
+    }
     return true;
 }
 

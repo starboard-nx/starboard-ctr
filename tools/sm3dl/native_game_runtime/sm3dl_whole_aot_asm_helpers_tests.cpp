@@ -1,4 +1,5 @@
 #include "sm3dl_whole_aot_asm_helpers.h"
+#include "ctr_fast_libc_hle.h"
 #include "ctr_yaz0_hle.h"
 #include "sm3dl_native_a32_memory.h"
 
@@ -449,6 +450,294 @@ void TestNativeYaz0DiscoveryAndExecution() {
     }
 }
 
+void TestNativeFastLibcDiscoveryAndExecution() {
+    // 1. Signature discovery across all RVCT routines (and rejection of backward
+    //    memmove copy loop as memcpy).
+    std::vector<uint32_t> code(128U, 0xE1A00000U); // nop
+    const auto put = [&](size_t idx, std::initializer_list<uint32_t> ws) {
+        size_t p = idx;
+        for (uint32_t w : ws) code[p++] = w;
+    };
+    put(4U, {0xE3520008U, 0x8A00002FU, 0x0A000029U, 0xE3520004U, 0x8A00000DU,
+             0x0A000019U, 0xE3520002U, 0x3A000005U, 0x0A000013U, 0xE0D120B2U});
+    put(16U, {0xE0503001U, 0x21520003U, 0x9AFFFF1AU, 0xE0800002U, 0xE0811002U,
+              0xE3520008U, 0x8A00002FU, 0x0A000029U, 0xE3520004U, 0x8A00000DU,
+              0x0A000019U, 0xE3520002U, 0x3A000005U, 0x0A000013U, 0xE17120B2U});
+    put(34U, {0xE92D47F0U, 0xE2522020U, 0x3A000009U, 0xE8B10078U,
+              0xF5D1F040U, 0xE8B10780U, 0xE8A00078U, 0xE2522020U});
+    put(44U, {0xE3A02000U, 0xE92D4000U, 0xE1A03002U, 0xE1A0C002U,
+              0xE1A0E002U, 0xE2511020U, 0x28A0500CU, 0x28A0500CU});
+    // __aeabi_memset at 54 -> b to _memset at 61 (delta = (61 - (57 + 2)) = +2)
+    put(54U, {0xE20230FFU, 0xE1832403U, 0xE1822802U, 0xEA000002U});
+    // __aeabi_memclr at 60 (+4 = 61 is _memset)
+    put(60U, {0xE3A02000U, 0xE3510004U, 0x3A000007U, 0xE210C003U,
+              0x0A000100U, 0xE26CC004U, 0xE35C0002U, 0x14C02001U});
+    put(70U, {0xE1903001U, 0x4A00004DU, 0xE07130A0U, 0x3A000044U,
+              0xE3B02000U, 0xE0713220U, 0x3A000034U, 0xE0713420U});
+    put(80U, {0xE3B02000U, 0xE0713120U, 0x3AFFFFB3U, 0xE07132A0U,
+              0x3AFFFFA8U, 0xE0713420U, 0x3AFFFF9DU, 0xE0713620U,
+              0x3AFFFF8EU, 0xE0713820U, 0x3AFFFF80U, 0xEAFFFF75U});
+    put(94U, {0xE2803001U, 0xEA000003U, 0xE4D01001U, 0xE3510000U,
+              0x00400003U, 0x01A0F00EU, 0xE3100003U, 0x059F203CU, 0x1AFFFFF8U});
+    put(104U, {0xE3100003U, 0x03110003U, 0x1A00001EU, 0xE92D4000U,
+               0xE59FE0A0U, 0xE4902004U, 0xE4913004U, 0xE042C00EU});
+    put(113U, {0xE0D130D1U, 0xE0D020D1U, 0xE1520003U, 0x1A000005U,
+               0xE3520000U, 0x0A000005U, 0xE0D020D1U, 0xE0D130D1U,
+               0xE1520003U, 0x0AFFFFF9U, 0xE3A00000U, 0xE12FFF1EU,
+               0xE3A00001U, 0xE12FFF1EU});
+    std::vector<uint8_t> codeBytes(code.size() * 4U);
+    std::memcpy(codeBytes.data(), code.data(), codeBytes.size());
+
+    Sm3dlNativeGame::CtrFastLibcFunctions fns{};
+    Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, codeBytes, fns);
+    Require(fns.MemcpyPc == 0x00100000U + 4U * 4U, "memcpy discovery");
+    Require(fns.MemmovePc == 0x00100000U + 16U * 4U, "memmove discovery");
+    Require(fns.Memcpy4Pc == 0x00100000U + 34U * 4U, "memcpy4 discovery");
+    Require(fns.Memclr4Pc == 0x00100000U + 44U * 4U, "memclr4 discovery");
+    Require(fns.MemsetPc == 0x00100000U + 54U * 4U, "memset discovery");
+    Require(fns.MemclrPc == 0x00100000U + 60U * 4U, "memclr discovery");
+    Require(fns.MemsetWordsPc == 0x00100000U + 61U * 4U, "memset_w discovery");
+    Require(fns.IdivmodPc == 0x00100000U + 70U * 4U, "idivmod discovery");
+    Require(fns.UidivmodPc == 0x00100000U + 80U * 4U, "uidivmod discovery");
+    Require(fns.StrlenPc == 0x00100000U + 94U * 4U, "strlen discovery");
+    Require(fns.StrcmpPc == 0x00100000U + 104U * 4U, "strcmp discovery");
+    Require(fns.StreqPc == 0x00100000U + 113U * 4U, "streq discovery");
+    Require(fns.Count() == 12U, "all 12 RVCT functions discovered");
+
+    // 2. Execution tests across single-page, multi-page, overlapping, and fault paths.
+    HelperTestHarness h;
+    auto& mem = h.Memory;
+    std::string err;
+    constexpr uint32_t kBase = 0x08000000U;
+    Require(mem.MapRegion({"ram", kBase, 0x20000U, true, false, {}}, &err), err.c_str());
+    auto& ctx = h.Context;
+    auto& st = h.State;
+    st.R[14] = 0x00123456U;
+
+    // Single-page and multi-page memcpy.
+    std::vector<uint8_t> srcData(10000U);
+    for (size_t i = 0U; i < srcData.size(); ++i) srcData[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+    Require(mem.WriteBytes(kBase + 0x100U, srcData), "write srcData");
+    st.R[0] = kBase + 0x5000U;
+    st.R[1] = kBase + 0x100U;
+    st.R[2] = static_cast<uint32_t>(srcData.size());
+    auto flow = sm3dl_native_memcpy_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned && flow.Pc == 0x00123456U, "memcpy return");
+    Require(st.R[0] == kBase + 0x5000U, "memcpy preserves dst in R[0]");
+    std::vector<uint8_t> dstData(srcData.size(), 0U);
+    Require(mem.ReadBytes(kBase + 0x5000U, dstData) && dstData == srcData, "multi-page memcpy bytes");
+
+    // Overlapping forward & backward memmove (both single-page and multi-page).
+    st.R[0] = kBase + 0x5013U;
+    st.R[1] = kBase + 0x5000U;
+    st.R[2] = 6000U;
+    flow = sm3dl_native_memmove_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned, "memmove overlap fwd");
+    std::vector<uint8_t> moved(6000U, 0U);
+    Require(mem.ReadBytes(kBase + 0x5013U, moved) &&
+            std::equal(moved.begin(), moved.end(), srcData.begin()), "memmove overlap fwd bytes");
+
+    // Memclr and memset (including splatted word in R[2]).
+    st.R[0] = kBase + 0x1000U;
+    st.R[1] = 8500U;
+    st.R[2] = 0x5A5A5A5AU;
+    flow = sm3dl_native_memset_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned, "memset return");
+    std::vector<uint8_t> filled(8500U, 0U);
+    Require(mem.ReadBytes(kBase + 0x1000U, filled), "read memset");
+    for (uint8_t b : filled) Require(b == 0x5AU, "memset byte match");
+
+    st.R[0] = kBase + 0x1000U;
+    st.R[1] = 200U;
+    flow = sm3dl_native_memclr_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned, "memclr return");
+    std::vector<uint8_t> cleared(200U, 0xFFU);
+    Require(mem.ReadBytes(kBase + 0x1000U, cleared), "read memclr");
+    for (uint8_t b : cleared) Require(b == 0U, "memclr zero");
+
+    // Strlen, strcmp, streq across a 4 KiB page boundary (0x08000FF8..0x08001010).
+    const char s1[] = "starboard_page_cross_alpha";
+    const char s2[] = "starboard_page_cross_beta";
+    Require(mem.WriteBytes(kBase + 0x0FF8U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s1), sizeof(s1))), "write s1");
+    Require(mem.WriteBytes(kBase + 0x2FF8U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s1), sizeof(s1))), "write s1 copy");
+    Require(mem.WriteBytes(kBase + 0x4FF8U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s2), sizeof(s2))), "write s2");
+
+    st.R[0] = kBase + 0x0FF8U;
+    flow = sm3dl_native_strlen_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned && st.R[0] == std::strlen(s1), "strlen cross-page");
+
+    st.R[0] = kBase + 0x0FF8U;
+    st.R[1] = kBase + 0x2FF8U;
+    flow = sm3dl_native_strcmp_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned && st.R[0] == 0U, "strcmp equal");
+    st.R[0] = kBase + 0x0FF8U;
+    st.R[1] = kBase + 0x4FF8U;
+    flow = sm3dl_native_strcmp_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned && static_cast<int32_t>(st.R[0]) < 0, "strcmp less");
+
+    st.R[0] = kBase + 0x0FF8U;
+    st.R[1] = kBase + 0x2FF8U;
+    flow = sm3dl_native_streq_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned && st.R[0] == 1U, "streq true");
+    st.R[0] = kBase + 0x0FF8U;
+    st.R[1] = kBase + 0x4FF8U;
+    flow = sm3dl_native_streq_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned && st.R[0] == 0U, "streq false");
+
+    // Unmapped fault reporting.
+    st.R[0] = 0x20000000U;
+    st.R[1] = kBase + 0x100U;
+    st.R[2] = 64U;
+    flow = sm3dl_native_memcpy_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::MemoryFault, "memcpy unmapped fault");
+
+#if defined(__aarch64__) && defined(__ELF__)
+    // 3. Directly exercise the pure AArch64 leaf idivmod / uidivmod trampolines!
+    const auto callFastAsm = [&](void (*fn)() noexcept, uint32_t r0, uint32_t r1, uint32_t lr,
+                                 uint32_t& outR0, uint32_t& outR1, uint32_t& outW4) -> uint64_t {
+        sm3dl::recomp::a32::GuestState gs{};
+        Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+        s.R[0] = r0;
+        s.R[1] = r1;
+        s.R[14] = lr;
+        uint64_t retX0 = 0U;
+        uint64_t retX1 = 0U;
+        uint32_t remBudget = 10U;
+        register uint64_t x0 asm("x0") = 0U;
+        register uint64_t x1 asm("x1") = 0U;
+        register uint64_t x4 asm("x4") = remBudget;
+        register void* x20 asm("x20") = &ctx;
+        register void* x21 asm("x21") = &s;
+        register void* x16 asm("x16") = reinterpret_cast<void*>(fn);
+        asm volatile(
+            "blr x16\n"
+            : "+r"(x0), "+r"(x1), "+r"(x4)
+            : "r"(x20), "r"(x21), "r"(x16)
+            : "x2", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+              "x14", "x15", "x17", "x30", "cc", "memory");
+        retX0 = x0;
+        retX1 = x1;
+        outR0 = s.R[0];
+        outR1 = s.R[1];
+        outW4 = static_cast<uint32_t>(x4);
+        Require(retX1 == 0U, "divmod Detail must be 0");
+        return retX0;
+    };
+    uint32_t q = 0U, r = 0U, w4 = 0U;
+    uint64_t f0 = callFastAsm(&sm3dl_fast_aeabi_idivmod_entry, static_cast<uint32_t>(-100), 7U, 0x0010ABCDU, q, r, w4);
+    Require((f0 & 0xFFFFFFFFULL) == 0U && (f0 >> 32U) == 0x0010ABCDU && w4 == 9U, "idivmod flow & budget");
+    Require(static_cast<int32_t>(q) == -14 && static_cast<int32_t>(r) == -2, "idivmod -100/7");
+    f0 = callFastAsm(&sm3dl_fast_aeabi_idivmod_entry, 0x80000000U, 0xFFFFFFFFU, 0x0010ABCDU, q, r, w4);
+    Require(q == 0x80000000U && r == 0U, "idivmod INT32_MIN/-1");
+    f0 = callFastAsm(&sm3dl_fast_aeabi_idivmod_entry, 42U, 0U, 0x0010ABCDU, q, r, w4);
+    Require(q == 0U && r == 42U, "idivmod div0");
+    f0 = callFastAsm(&sm3dl_fast_aeabi_uidivmod_entry, 0xFFFFFFFDU, 10U, 0x0010BEEFU, q, r, w4);
+    Require((f0 & 0xFFFFFFFFULL) == 0U && (f0 >> 32U) == 0x0010BEEFU && w4 == 9U, "uidivmod flow & budget");
+    Require(q == (0xFFFFFFFDU / 10U) && r == (0xFFFFFFFDU % 10U), "uidivmod unsigned");
+    f0 = callFastAsm(&sm3dl_fast_aeabi_uidivmod_entry, 99U, 0U, 0x0010BEEFU, q, r, w4);
+    Require(q == 0U && r == 99U, "uidivmod div0");
+
+    // 4. Directly exercise the pure-leaf AArch64 memcpy / memmove / memclr /
+    //    memset / strlen / strcmp / streq entry points (single-page leaf +
+    //    multi-page/overlap slow paths, x3 generation sync, fault handling).
+    const auto callFastLibc = [&](void (*fn)() noexcept, uint32_t r0, uint32_t r1, uint32_t r2,
+                                  uint32_t lr, uint32_t& outR0, uint64_t& outX3) -> uint64_t {
+        sm3dl::recomp::a32::GuestState gs{};
+        Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+        s.R[0] = r0;
+        s.R[1] = r1;
+        s.R[2] = r2;
+        s.R[14] = lr;
+        auto* fastGroups = reinterpret_cast<uint8_t*>(&mem) + 88U;
+        uint64_t initGen = 0U;
+        std::memcpy(&initGen, fastGroups - 32U, sizeof(initGen));
+        register uint64_t x0 asm("x0") = 0U;
+        register uint64_t x1 asm("x1") = 0U;
+        register uint64_t x3 asm("x3") = initGen;
+        register uint64_t x4 asm("x4") = 10U;
+        register void* x20 asm("x20") = &ctx;
+        register void* x21 asm("x21") = &s;
+        register void* x22 asm("x22") = fastGroups;
+        register void* x16 asm("x16") = reinterpret_cast<void*>(fn);
+        asm volatile(
+            "blr x16\n"
+            : "+r"(x0), "+r"(x1), "+r"(x3), "+r"(x4)
+            : "r"(x20), "r"(x21), "r"(x22), "r"(x16)
+            : "x2", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+              "x14", "x15", "x17", "x30", "cc", "memory");
+        outR0 = s.R[0];
+        outX3 = x3;
+        Require(x4 == 9U, "leaf libc budget decrement");
+        uint64_t memGen = 0U;
+        std::memcpy(&memGen, fastGroups - 32U, sizeof(memGen));
+        Require(outX3 == memGen, "leaf libc x3 synced with mRangeGeneration");
+        return x0;
+    };
+
+    // Single-page leaf memcpy across sizes 0, 1, 7, 15, 16, 31, 63, 79.
+    uint32_t outR0 = 0U;
+    uint64_t outX3 = 0U;
+    for (uint32_t sz : {0U, 1U, 7U, 15U, 16U, 31U, 63U, 79U}) {
+        std::vector<uint8_t> pat(sz);
+        for (uint32_t i = 0U; i < sz; ++i) pat[i] = static_cast<uint8_t>((i * 29U + sz) & 0xFFU);
+        if (sz != 0U) Require(mem.WriteBytes(kBase + 0x2000U, pat), "leaf write pat");
+        Require(mem.Fill(kBase + 0x2400U, 96U, 0xCCU), "leaf poison dst");
+        const uint64_t genBefore = mem.WriteGeneration();
+        const uint64_t f = callFastLibc(&sm3dl_fast_memcpy_entry, kBase + 0x2400U, kBase + 0x2000U, sz, 0x00109999U, outR0, outX3);
+        Require((f & 0xFFFFFFFFULL) == 0U && (f >> 32U) == 0x00109999U, "leaf memcpy return");
+        if (sz != 0U) {
+            Require(mem.WriteGeneration() == genBefore + 1U, "leaf memcpy gen bump");
+            std::vector<uint8_t> got(sz, 0U);
+            Require(mem.ReadBytes(kBase + 0x2400U, got) && got == pat, "leaf memcpy data match");
+        }
+        uint8_t guard = 0U;
+        Require(mem.Read8(kBase + 0x2400U + sz, &guard) && guard == 0xCCU, "leaf memcpy no overrun");
+    }
+
+    // Leaf memmove backward overlap (slow path) and forward overlap (leaf path).
+    std::vector<uint8_t> mvPat(40U);
+    for (uint32_t i = 0U; i < 40U; ++i) mvPat[i] = static_cast<uint8_t>(i + 1U);
+    Require(mem.WriteBytes(kBase + 0x3100U, mvPat), "leaf mv write");
+    callFastLibc(&sm3dl_fast_memmove_entry, kBase + 0x3108U, kBase + 0x3100U, 40U, 0x0010AAAAU, outR0, outX3);
+    std::vector<uint8_t> mvGot(40U, 0U);
+    Require(mem.ReadBytes(kBase + 0x3108U, mvGot) && mvGot == mvPat, "leaf memmove backward overlap");
+    callFastLibc(&sm3dl_fast_memmove_entry, kBase + 0x3104U, kBase + 0x3108U, 40U, 0x0010AAAAU, outR0, outX3);
+    Require(mem.ReadBytes(kBase + 0x3104U, mvGot) && mvGot == mvPat, "leaf memmove forward overlap");
+
+    // Leaf memclr & memset (single-page + cross-page).
+    callFastLibc(&sm3dl_fast_memset_entry, kBase + 0x3200U, 77U, 0xA5A5A5A5U, 0x0010BBBBU, outR0, outX3);
+    std::vector<uint8_t> msGot(77U, 0U);
+    Require(mem.ReadBytes(kBase + 0x3200U, msGot), "leaf memset read");
+    for (uint8_t b : msGot) Require(b == 0xA5U, "leaf memset byte");
+    callFastLibc(&sm3dl_fast_memclr_entry, kBase + 0x3200U, 35U, 0xFFFFFFFFU, 0x0010BBBBU, outR0, outX3);
+    std::vector<uint8_t> mcGot(35U, 0xFFU);
+    Require(mem.ReadBytes(kBase + 0x3200U, mcGot), "leaf memclr read");
+    for (uint8_t b : mcGot) Require(b == 0U, "leaf memclr zero");
+
+    // Leaf strlen / strcmp / streq (both single-page leaf and cross-page fallback).
+    const char aStr[] = "starboard_leaf_fast";
+    const char bStr[] = "starboard_leaf_fast";
+    const char cStr[] = "starboard_leaf_slow";
+    Require(mem.WriteBytes(kBase + 0x3300U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(aStr), sizeof(aStr))), "leaf aStr");
+    Require(mem.WriteBytes(kBase + 0x3400U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bStr), sizeof(bStr))), "leaf bStr");
+    Require(mem.WriteBytes(kBase + 0x3500U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cStr), sizeof(cStr))), "leaf cStr");
+    callFastLibc(&sm3dl_fast_strlen_entry, kBase + 0x3300U, 0U, 0U, 0x0010CCCCU, outR0, outX3);
+    Require(outR0 == std::strlen(aStr), "leaf strlen single-page");
+    callFastLibc(&sm3dl_fast_strlen_entry, kBase + 0x0FF8U, 0U, 0U, 0x0010CCCCU, outR0, outX3);
+    Require(outR0 == std::strlen(s1), "leaf strlen cross-page");
+    callFastLibc(&sm3dl_fast_strcmp_entry, kBase + 0x3300U, kBase + 0x3400U, 0U, 0x0010CCCCU, outR0, outX3);
+    Require(outR0 == 0U, "leaf strcmp eq");
+    callFastLibc(&sm3dl_fast_strcmp_entry, kBase + 0x3300U, kBase + 0x3500U, 0U, 0x0010CCCCU, outR0, outX3);
+    Require(static_cast<int32_t>(outR0) < 0, "leaf strcmp lt");
+    callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x3300U, kBase + 0x3400U, 0U, 0x0010CCCCU, outR0, outX3);
+    Require(outR0 == 1U, "leaf streq true");
+    callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x3300U, kBase + 0x3500U, 0U, 0x0010CCCCU, outR0, outX3);
+    Require(outR0 == 0U, "leaf streq false");
+    callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x0FF8U, kBase + 0x2FF8U, 0U, 0x0010CCCCU, outR0, outX3);
+    Require(outR0 == 1U, "leaf streq cross-page true");
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -456,6 +745,7 @@ int main() {
     TestUsadAndMulHelpers();
     TestExternalCallPreservesFullStateForGenericTitles();
     TestNativeYaz0DiscoveryAndExecution();
+    TestNativeFastLibcDiscoveryAndExecution();
     std::cout << "sm3dl_whole_aot_asm_helpers_tests: ok\n";
     return 0;
 }

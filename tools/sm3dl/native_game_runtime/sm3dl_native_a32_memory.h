@@ -578,6 +578,20 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
         return true;
     }
 
+    // Native AOT library bulk memory and string helpers. Single-page fast paths
+    // touch only FastPage::Read/Write directly; multi-page, watched, traced, or
+    // deferred spans use the checked region path with exact observation/faults.
+    bool CopyGuestBytes(uint32_t dst, uint32_t src, size_t size, bool allowOverlap,
+                        uint32_t* faultAddress = nullptr);
+    bool FillGuestBytes(uint32_t dst, size_t size, uint8_t value,
+                        uint32_t* faultAddress = nullptr);
+    bool StrlenGuest(uint32_t src, uint32_t* outLen,
+                     uint32_t* faultAddress = nullptr) const;
+    bool StrcmpGuest(uint32_t a, uint32_t b, int32_t* outCmp,
+                     uint32_t* faultAddress = nullptr) const;
+    bool StreqGuest(uint32_t a, uint32_t b, uint32_t* outEq,
+                    uint32_t* faultAddress = nullptr) const;
+
     bool Read8(uint32_t address, uint8_t* value) override;
     bool Read16(uint32_t address, uint16_t* value) override;
     bool Read32(uint32_t address, uint32_t* value) override;

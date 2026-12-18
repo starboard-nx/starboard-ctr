@@ -108,9 +108,41 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_yaz0_stream_fast_c(
     Sm3dlNativeGame::Sm3dlWholeAotContext* context,
     Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
 
+// Fast-ABI native RVCT libc/memory/string/division hooks.
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_memcpy_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_memmove_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_memclr_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_memset_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_strlen_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_strcmp_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_streq_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+
 #if defined(__aarch64__) && defined(__ELF__)
 void sm3dl_fast_yaz0_decomp_entry() noexcept;
 void sm3dl_fast_yaz0_stream_entry() noexcept;
+void sm3dl_fast_aeabi_idivmod_entry() noexcept;
+void sm3dl_fast_aeabi_uidivmod_entry() noexcept;
+void sm3dl_fast_memcpy_entry() noexcept;
+void sm3dl_fast_memmove_entry() noexcept;
+void sm3dl_fast_memclr_entry() noexcept;
+void sm3dl_fast_memset_entry() noexcept;
+void sm3dl_fast_strlen_entry() noexcept;
+void sm3dl_fast_strcmp_entry() noexcept;
+void sm3dl_fast_streq_entry() noexcept;
 #endif
 
 } // extern "C"

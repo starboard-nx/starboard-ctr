@@ -986,6 +986,27 @@ size_t ApplySwitchElfAotProloguePatches(
         const auto fnWord = [&](uint32_t idx) noexcept -> uint32_t {
             return ReadPatchLe32(materializedImage.data() + fnOff + static_cast<uint64_t>(idx) * 4U);
         };
+        if (patch.PatchAtEntry) {
+            // Validate that fnOff is a genuine fast-ABI compiled guest function
+            // entry (contains `tbnz w0, #0, <resume_disp>` within words [1..14])
+            // and patch 16 bytes right at fnOff + 0 before any callee-saved frame.
+            bool hasTbnz = false;
+            for (uint32_t idx = 1U; idx <= 14U; ++idx) {
+                if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
+                    hasTbnz = true;
+                    break;
+                }
+            }
+            if (!hasTbnz) {
+                continue;
+            }
+            uint8_t* const site = materializedImage.data() + fnOff;
+            WritePatchLe32(site + 0U, 0x58000050U);
+            WritePatchLe32(site + 4U, 0xD61F0200U);
+            WritePatchLe64(site + 8U, static_cast<uint64_t>(patch.TargetHostAddress));
+            ++applied;
+            continue;
+        }
         // Strict AArch64 fast-ABI prologue check:
         //   +0: stp x23, x24, [sp, #-48]! (0xA9BD63F7)
         //   +4: stp x25, x26, [sp, #16]   (0xA9016BF9)

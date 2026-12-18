@@ -546,6 +546,24 @@ int main(int argc, char** argv) {
                     "16-byte AArch64 trampoline mismatch at tbnz+4");
             Require(readU32(kFnBadOff + 0U) == 0xD503201FU,
                     "unrecognized prologue must remain untouched");
+
+            // Entry-patching (PatchAtEntry=true) for lightweight leaf prologues
+            // without a 48-byte stp x23..x28 frame.
+            WriteU32(synth, kFnBadOff + 0U, 0x29401EA6U); // ldp w6, w7, [x21]
+            WriteU32(synth, kFnBadOff + 4U, 0x37000E80U); // tbnz w0, #0, #464
+            WriteU32(synth, kFnBadOff + 8U, 0x71000884U);
+            WriteU32(synth, kFnBadOff + 12U, 0x54001323U);
+            constexpr uintptr_t kEntryTarget = 0x72ABCDEF00ULL;
+            const std::array<SwitchElfAotProloguePatch, 1> entryPatches{{
+                {0x00100200U, kEntryTarget, "leaf_entry", true},
+            }};
+            const size_t appliedEntry =
+                ApplySwitchElfAotProloguePatches(synth, kSynthBias, kQueryOff, entryPatches);
+            Require(appliedEntry == 1U, "expected 1 validated PatchAtEntry patch");
+            Require(readU32(kFnBadOff + 0U) == 0x58000050U &&
+                        readU32(kFnBadOff + 4U) == 0xD61F0200U &&
+                        readU64(kFnBadOff + 8U) == kEntryTarget,
+                    "16-byte AArch64 entry trampoline mismatch at fnOff+0");
         }
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: " << ex.what() << '\n';

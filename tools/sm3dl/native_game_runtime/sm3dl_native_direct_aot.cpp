@@ -1,4 +1,5 @@
 #include "sm3dl_native_direct_aot.h"
+#include "ctr_fast_libc_hle.h"
 #include "ctr_yaz0_hle.h"
 
 #include "sm3dl_native_a32_memory.h"
@@ -875,6 +876,17 @@ void UnloadTitlePlugin() noexcept {
                  static_cast<unsigned long long>(yaz0Stats.DecompCalls),
                  static_cast<unsigned long long>(yaz0Stats.StreamCalls),
                  static_cast<unsigned long long>(yaz0Stats.BytesDecompressed));
+  }
+  const auto libcStats = GetCtrFastLibcRuntimeStats();
+  if (libcStats.CopyCalls != 0U || libcStats.FillCalls != 0U ||
+      libcStats.StringCalls != 0U) {
+    std::fprintf(stderr,
+                 "SM3DL_NATIVE_LIBC stats copy=%llu(%lluB) fill=%llu(%lluB) str=%llu\n",
+                 static_cast<unsigned long long>(libcStats.CopyCalls),
+                 static_cast<unsigned long long>(libcStats.CopyBytes),
+                 static_cast<unsigned long long>(libcStats.FillCalls),
+                 static_cast<unsigned long long>(libcStats.FillBytes),
+                 static_cast<unsigned long long>(libcStats.StringCalls));
   }
 #if defined(__SWITCH__) && defined(SM3DL_SWITCH_DYNAMIC_TITLE_PLUGIN)
   if (gSwitchTitleModule != nullptr) {

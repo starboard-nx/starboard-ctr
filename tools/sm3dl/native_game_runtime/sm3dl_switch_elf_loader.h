@@ -118,10 +118,16 @@ struct SwitchElfLayout {
 
 // Load-time AArch64 fast-ABI prologue patch specification (guest ARM32 PC -> host
 // AArch64 fast-ABI trampoline entry). Applied strictly before RX code mapping.
+// When PatchAtEntry is false (default), patches at `tbnz w0, #0` + 4 after the
+// standard 48-byte `stp x23..x28` frame so mid-function resume (`w0 != 0`)
+// remains intact. When PatchAtEntry is true, patches 16 bytes directly at
+// function entry (`fnOff + 0`) for non-suspending leaf/library replacements
+// that preserve all AAPCS64 callee-saved registers without pushing a frame.
 struct SwitchElfAotProloguePatch {
     uint32_t GuestPc = 0U;
     uintptr_t TargetHostAddress = 0U;
     const char* Label = nullptr;
+    bool PatchAtEntry = false;
 };
 
 // Applies validated 16-byte AArch64 fast-ABI trampolines directly inside a

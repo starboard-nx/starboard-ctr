@@ -1,0 +1,338 @@
+#pragma once
+
+// Host-native AArch64 fast-ABI HLE for standard RVCT/ARMCC CTR library routines
+// (memcpy, memmove, __aeabi_memcpy4, __aeabi_memclr, __aeabi_memclr4,
+// __aeabi_memset, __aeabi_idivmod, __aeabi_uidivmod, strlen, strcmp, and
+// string-equality helpers).
+//
+// Discovered strictly by exact ARM32 instruction byte signatures in the
+// guest executable segment (never by title-specific hardcoded addresses) so it
+// works automatically across all regions, revisions, and CTR titles.
+
+#include "sm3dl_native_a32_memory.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+
+namespace Sm3dlNativeGame {
+
+struct CtrFastLibcFunctions {
+    uint32_t MemcpyPc = 0U;      // __aeabi_memcpy (forward copy, r0=dst, r1=src, r2=len)
+    uint32_t Memcpy4Pc = 0U;     // __aeabi_memcpy4 / __aeabi_memcpy8
+    uint32_t MemmovePc = 0U;     // __aeabi_memmove (overlap-safe, r0=dst, r1=src, r2=len)
+    uint32_t MemclrPc = 0U;      // __aeabi_memclr (r0=dst, r1=len)
+    uint32_t Memclr4Pc = 0U;     // __aeabi_memclr4 / __aeabi_memclr8 (r0=dst, r1=len)
+    uint32_t MemsetPc = 0U;      // __aeabi_memset (r0=dst, r1=len, r2=byte)
+    uint32_t MemsetWordsPc = 0U; // _memset (r0=dst, r1=len, r2=splatted 32-bit word)
+    uint32_t IdivmodPc = 0U;     // __aeabi_idivmod (r0=num, r1=den -> r0=q, r1=r)
+    uint32_t UidivmodPc = 0U;    // __aeabi_uidivmod (r0=num, r1=den -> r0=q, r1=r)
+    uint32_t StrlenPc = 0U;      // strlen (r0=s -> r0=len)
+    uint32_t StrcmpPc = 0U;      // strcmp (r0=a, r1=b -> r0=cmp)
+    uint32_t StreqPc = 0U;       // string equality (r0=a, r1=b -> r0=1 if equal else 0)
+
+    [[nodiscard]] bool Any() const noexcept {
+        return MemcpyPc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
+               MemclrPc != 0U || Memclr4Pc != 0U || MemsetPc != 0U ||
+               MemsetWordsPc != 0U || IdivmodPc != 0U || UidivmodPc != 0U ||
+               StrlenPc != 0U || StrcmpPc != 0U || StreqPc != 0U;
+    }
+
+    [[nodiscard]] size_t Count() const noexcept {
+        size_t n = 0U;
+        n += (MemcpyPc != 0U) ? 1U : 0U;
+        n += (Memcpy4Pc != 0U) ? 1U : 0U;
+        n += (MemmovePc != 0U) ? 1U : 0U;
+        n += (MemclrPc != 0U) ? 1U : 0U;
+        n += (Memclr4Pc != 0U) ? 1U : 0U;
+        n += (MemsetPc != 0U) ? 1U : 0U;
+        n += (MemsetWordsPc != 0U) ? 1U : 0U;
+        n += (IdivmodPc != 0U) ? 1U : 0U;
+        n += (UidivmodPc != 0U) ? 1U : 0U;
+        n += (StrlenPc != 0U) ? 1U : 0U;
+        n += (StrcmpPc != 0U) ? 1U : 0U;
+        n += (StreqPc != 0U) ? 1U : 0U;
+        return n;
+    }
+};
+
+struct CtrFastLibcRuntimeStats {
+    uint64_t CopyCalls = 0U;
+    uint64_t CopyBytes = 0U;
+    uint64_t FillCalls = 0U;
+    uint64_t FillBytes = 0U;
+    uint64_t StringCalls = 0U;
+};
+
+namespace detail {
+
+inline std::atomic<uint64_t> gCtrFastLibcCopyCalls{0U};
+inline std::atomic<uint64_t> gCtrFastLibcCopyBytes{0U};
+inline std::atomic<uint64_t> gCtrFastLibcFillCalls{0U};
+inline std::atomic<uint64_t> gCtrFastLibcFillBytes{0U};
+inline std::atomic<uint64_t> gCtrFastLibcStringCalls{0U};
+
+inline uint32_t ReadFastLibcLe32(const uint8_t* p) noexcept {
+    uint32_t v = 0U;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline uint32_t DecodeArmBranchTarget(uint32_t pc, uint32_t word) noexcept {
+    int32_t imm = static_cast<int32_t>(word & 0x00FFFFFFU);
+    if ((imm & 0x00800000) != 0) {
+        imm |= static_cast<int32_t>(0xFF000000U);
+    }
+    return pc + 8U + static_cast<uint32_t>(imm << 2);
+}
+
+} // namespace detail
+
+[[nodiscard]] inline CtrFastLibcRuntimeStats GetCtrFastLibcRuntimeStats() noexcept {
+    return {
+        detail::gCtrFastLibcCopyCalls.load(std::memory_order_relaxed),
+        detail::gCtrFastLibcCopyBytes.load(std::memory_order_relaxed),
+        detail::gCtrFastLibcFillCalls.load(std::memory_order_relaxed),
+        detail::gCtrFastLibcFillBytes.load(std::memory_order_relaxed),
+        detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed),
+    };
+}
+
+inline void ResetCtrFastLibcRuntimeStats() noexcept {
+    detail::gCtrFastLibcCopyCalls.store(0U, std::memory_order_relaxed);
+    detail::gCtrFastLibcCopyBytes.store(0U, std::memory_order_relaxed);
+    detail::gCtrFastLibcFillCalls.store(0U, std::memory_order_relaxed);
+    detail::gCtrFastLibcFillBytes.store(0U, std::memory_order_relaxed);
+    detail::gCtrFastLibcStringCalls.store(0U, std::memory_order_relaxed);
+}
+
+inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
+                                     std::span<const uint8_t> codeBytes,
+                                     CtrFastLibcFunctions& out) noexcept {
+    const size_t nWords = codeBytes.size() / 4U;
+    if (nWords < 14U) {
+        return;
+    }
+    const auto W = [&](size_t idx) noexcept -> uint32_t {
+        return detail::ReadFastLibcLe32(codeBytes.data() + idx * 4U);
+    };
+
+    // Pass 1: discover all self-contained RVCT signatures.
+    for (size_t i = 0U; i + 10U <= nWords; ++i) {
+        const uint32_t w0 = W(i);
+        const uint32_t pc = baseAddress + static_cast<uint32_t>(i * 4U);
+
+        // RVCT __aeabi_memcpy (forward copy; word 9 = 0xE0D120B2 excludes
+        // the backward copy loop inside __aeabi_memmove which uses 0xE17120B2).
+        if (out.MemcpyPc == 0U && w0 == 0xE3520008U &&
+            W(i + 1U) == 0x8A00002FU && W(i + 2U) == 0x0A000029U &&
+            W(i + 3U) == 0xE3520004U && W(i + 4U) == 0x8A00000DU &&
+            W(i + 5U) == 0x0A000019U && W(i + 6U) == 0xE3520002U &&
+            W(i + 7U) == 0x3A000005U && W(i + 8U) == 0x0A000013U &&
+            W(i + 9U) == 0xE0D120B2U) {
+            out.MemcpyPc = pc;
+            continue;
+        }
+
+        // RVCT __aeabi_memmove.
+        if (out.MemmovePc == 0U && w0 == 0xE0503001U &&
+            W(i + 1U) == 0x21520003U &&
+            (W(i + 2U) & 0xFF000000U) == 0x9A000000U &&
+            W(i + 3U) == 0xE0800002U && W(i + 4U) == 0xE0811002U &&
+            W(i + 5U) == 0xE3520008U && W(i + 6U) == 0x8A00002FU &&
+            W(i + 7U) == 0x0A000029U) {
+            out.MemmovePc = pc;
+            continue;
+        }
+
+        // RVCT __aeabi_memcpy4 / __aeabi_memcpy8.
+        if (out.Memcpy4Pc == 0U && w0 == 0xE92D47F0U &&
+            W(i + 1U) == 0xE2522020U && W(i + 2U) == 0x3A000009U &&
+            W(i + 3U) == 0xE8B10078U && W(i + 4U) == 0xF5D1F040U &&
+            W(i + 5U) == 0xE8B10780U && W(i + 6U) == 0xE8A00078U &&
+            W(i + 7U) == 0xE2522020U) {
+            out.Memcpy4Pc = pc;
+            continue;
+        }
+
+        // RVCT __aeabi_memclr4 / __aeabi_memclr8.
+        if (out.Memclr4Pc == 0U && w0 == 0xE3A02000U &&
+            W(i + 1U) == 0xE92D4000U && W(i + 2U) == 0xE1A03002U &&
+            W(i + 3U) == 0xE1A0C002U && W(i + 4U) == 0xE1A0E002U &&
+            W(i + 5U) == 0xE2511020U && W(i + 6U) == 0x28A0500CU &&
+            W(i + 7U) == 0x28A0500CU) {
+            out.Memclr4Pc = pc;
+            continue;
+        }
+
+        // RVCT __aeabi_memclr (+4 is _memset taking r2=splatted 32-bit word).
+        if (out.MemclrPc == 0U && w0 == 0xE3A02000U &&
+            W(i + 1U) == 0xE3510004U && W(i + 2U) == 0x3A000007U &&
+            W(i + 3U) == 0xE210C003U &&
+            (W(i + 4U) & 0xFF000000U) == 0x0A000000U &&
+            W(i + 5U) == 0xE26CC004U && W(i + 6U) == 0xE35C0002U &&
+            W(i + 7U) == 0x14C02001U) {
+            out.MemclrPc = pc;
+            out.MemsetWordsPc = pc + 4U;
+            continue;
+        }
+
+        // RVCT __aeabi_idivmod.
+        if (out.IdivmodPc == 0U && w0 == 0xE1903001U &&
+            W(i + 1U) == 0x4A00004DU && W(i + 2U) == 0xE07130A0U &&
+            W(i + 3U) == 0x3A000044U && W(i + 4U) == 0xE3B02000U &&
+            W(i + 5U) == 0xE0713220U && W(i + 6U) == 0x3A000034U &&
+            W(i + 7U) == 0xE0713420U) {
+            out.IdivmodPc = pc;
+            continue;
+        }
+
+        // RVCT __aeabi_uidivmod (12-word stub branching into unsigned div core).
+        if (out.UidivmodPc == 0U && i + 12U <= nWords && w0 == 0xE3B02000U &&
+            W(i + 1U) == 0xE0713120U &&
+            (W(i + 2U) & 0xFF000000U) == 0x3A000000U &&
+            W(i + 3U) == 0xE07132A0U &&
+            (W(i + 4U) & 0xFF000000U) == 0x3A000000U &&
+            W(i + 5U) == 0xE0713420U &&
+            (W(i + 6U) & 0xFF000000U) == 0x3A000000U &&
+            W(i + 7U) == 0xE0713620U &&
+            (W(i + 8U) & 0xFF000000U) == 0x3A000000U &&
+            W(i + 9U) == 0xE0713820U &&
+            (W(i + 10U) & 0xFF000000U) == 0x3A000000U &&
+            (W(i + 11U) & 0xFF000000U) == 0xEA000000U) {
+            out.UidivmodPc = pc;
+            continue;
+        }
+
+        // RVCT strlen (supports both `bxeq lr` and `moveq pc, lr`).
+        if (out.StrlenPc == 0U && w0 == 0xE2803001U &&
+            W(i + 1U) == 0xEA000003U && W(i + 2U) == 0xE4D01001U &&
+            W(i + 3U) == 0xE3510000U && W(i + 4U) == 0x00400003U &&
+            (W(i + 5U) == 0x012FFF1EU || W(i + 5U) == 0x01A0F00EU) &&
+            W(i + 6U) == 0xE3100003U &&
+            (W(i + 7U) & 0xFFFFF000U) == 0x059F2000U &&
+            W(i + 8U) == 0x1AFFFFF8U) {
+            out.StrlenPc = pc;
+            continue;
+        }
+
+        // RVCT word-accelerated strcmp.
+        if (out.StrcmpPc == 0U && w0 == 0xE3100003U &&
+            W(i + 1U) == 0x03110003U && W(i + 2U) == 0x1A00001EU &&
+            W(i + 3U) == 0xE92D4000U && W(i + 4U) == 0xE59FE0A0U &&
+            W(i + 5U) == 0xE4902004U && W(i + 6U) == 0xE4913004U &&
+            W(i + 7U) == 0xE042C00EU) {
+            out.StrcmpPc = pc;
+            continue;
+        }
+
+        // Common CTR SDK string equality helper (returns 1 if equal, 0 otherwise).
+        if (out.StreqPc == 0U && i + 14U <= nWords && w0 == 0xE0D130D1U &&
+            W(i + 1U) == 0xE0D020D1U && W(i + 2U) == 0xE1520003U &&
+            W(i + 3U) == 0x1A000005U && W(i + 4U) == 0xE3520000U &&
+            W(i + 5U) == 0x0A000005U && W(i + 6U) == 0xE0D020D1U &&
+            W(i + 7U) == 0xE0D130D1U && W(i + 8U) == 0xE1520003U &&
+            W(i + 9U) == 0x0AFFFFF9U && W(i + 10U) == 0xE3A00000U &&
+            W(i + 11U) == 0xE12FFF1EU && W(i + 12U) == 0xE3A00001U &&
+            W(i + 13U) == 0xE12FFF1EU) {
+            out.StreqPc = pc;
+            continue;
+        }
+    }
+
+    // Pass 2: RVCT __aeabi_memset (splats r2 & 0xFF and tail-branches to _memset).
+    if (out.MemsetPc == 0U && out.MemsetWordsPc != 0U) {
+        for (size_t i = 0U; i + 4U <= nWords; ++i) {
+            if (W(i) == 0xE20230FFU && W(i + 1U) == 0xE1832403U &&
+                W(i + 2U) == 0xE1822802U &&
+                (W(i + 3U) & 0xFF000000U) == 0xEA000000U) {
+                const uint32_t pc = baseAddress + static_cast<uint32_t>(i * 4U);
+                if (detail::DecodeArmBranchTarget(pc + 12U, W(i + 3U)) == out.MemsetWordsPc) {
+                    out.MemsetPc = pc;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastMemcpy(NativeA32Memory& memory,
+                                               uint32_t dst,
+                                               uint32_t src,
+                                               uint32_t len,
+                                               bool allowOverlap,
+                                               uint32_t& outFaultAddress) noexcept {
+    if (!memory.CopyGuestBytes(dst, src, len, allowOverlap, &outFaultAddress)) {
+        return false;
+    }
+    detail::gCtrFastLibcCopyCalls.store(
+        detail::gCtrFastLibcCopyCalls.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_relaxed);
+    detail::gCtrFastLibcCopyBytes.store(
+        detail::gCtrFastLibcCopyBytes.load(std::memory_order_relaxed) + len,
+        std::memory_order_relaxed);
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastMemset(NativeA32Memory& memory,
+                                               uint32_t dst,
+                                               uint32_t len,
+                                               uint8_t value,
+                                               uint32_t& outFaultAddress) noexcept {
+    if (!memory.FillGuestBytes(dst, len, value, &outFaultAddress)) {
+        return false;
+    }
+    detail::gCtrFastLibcFillCalls.store(
+        detail::gCtrFastLibcFillCalls.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_relaxed);
+    detail::gCtrFastLibcFillBytes.store(
+        detail::gCtrFastLibcFillBytes.load(std::memory_order_relaxed) + len,
+        std::memory_order_relaxed);
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastStrlen(const NativeA32Memory& memory,
+                                               uint32_t src,
+                                               uint32_t& outLen,
+                                               uint32_t& outFaultAddress) noexcept {
+    if (!memory.StrlenGuest(src, &outLen, &outFaultAddress)) {
+        return false;
+    }
+    detail::gCtrFastLibcStringCalls.store(
+        detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_relaxed);
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastStrcmp(const NativeA32Memory& memory,
+                                               uint32_t a,
+                                               uint32_t b,
+                                               int32_t& outCmp,
+                                               uint32_t& outFaultAddress) noexcept {
+    if (!memory.StrcmpGuest(a, b, &outCmp, &outFaultAddress)) {
+        return false;
+    }
+    detail::gCtrFastLibcStringCalls.store(
+        detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_relaxed);
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastStreq(const NativeA32Memory& memory,
+                                              uint32_t a,
+                                              uint32_t b,
+                                              uint32_t& outEq,
+                                              uint32_t& outFaultAddress) noexcept {
+    if (!memory.StreqGuest(a, b, &outEq, &outFaultAddress)) {
+        return false;
+    }
+    detail::gCtrFastLibcStringCalls.store(
+        detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_relaxed);
+    return true;
+}
+
+} // namespace Sm3dlNativeGame

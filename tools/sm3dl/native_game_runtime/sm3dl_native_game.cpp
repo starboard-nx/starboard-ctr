@@ -55,6 +55,7 @@
 #include "sm3dl_switch_shader_precompile.h"
 #include "sm3dl_whole_aot_asm_helpers.h"
 #include "sm3dl_whole_aot_gcov.h"
+#include "ctr_fast_libc_hle.h"
 #include "ctr_yaz0_hle.h"
 #if defined(SM3DL_ENABLE_SWITCH_UPDATER)
 #include "sm3dl_native_settings_menu_runtime.h"
@@ -615,16 +616,22 @@ int main(int argc, char** argv) {
         Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("loading_title_plugin");
 #if defined(__aarch64__) && defined(__ELF__)
         {
-            bool nativeYaz0Enabled = true;
-            if (std::ifstream cfg(titleId.SwitchPath("config/native_yaz0")); cfg) {
-                std::string text;
-                std::getline(cfg, text);
-                if (!text.empty() && (text[0] == '0' || text[0] == 'n' || text[0] == 'N' ||
-                                      text[0] == 'f' || text[0] == 'F')) {
-                    nativeYaz0Enabled = false;
+            const auto readToggle = [&](const char* relPath) {
+                bool enabled = true;
+                if (std::ifstream cfg(titleId.SwitchPath(relPath)); cfg) {
+                    std::string text;
+                    std::getline(cfg, text);
+                    if (!text.empty() && (text[0] == '0' || text[0] == 'n' || text[0] == 'N' ||
+                                          text[0] == 'f' || text[0] == 'F')) {
+                        enabled = false;
+                    }
                 }
-            }
-            if (nativeYaz0Enabled) {
+                return enabled;
+            };
+            const bool nativeYaz0Enabled = readToggle("config/native_yaz0");
+            const bool nativeLibcEnabled = readToggle("config/native_libc");
+            std::vector<Sm3dlNativeGame::SwitchElfAotProloguePatch> patches;
+            if (nativeYaz0Enabled || nativeLibcEnabled) {
                 const std::filesystem::path gameDir =
                     launch.A32ProcessManifestPath.empty()
                         ? std::filesystem::path(titleId.SwitchPath("game"))
@@ -637,32 +644,68 @@ int main(int argc, char** argv) {
                         codeFile.seekg(0, std::ios::beg);
                         std::vector<uint8_t> codeBytes(static_cast<size_t>(sz));
                         if (codeFile.read(reinterpret_cast<char*>(codeBytes.data()), sz)) {
-                            Sm3dlNativeGame::CtrYaz0Functions yaz0Fns{};
-                            Sm3dlNativeGame::FindCtrYaz0Functions(0x00100000U, codeBytes, yaz0Fns);
-                            if (yaz0Fns.Any()) {
-                                std::vector<Sm3dlNativeGame::SwitchElfAotProloguePatch> patches;
-                                if (yaz0Fns.DecompPc != 0U) {
-                                    patches.push_back({yaz0Fns.DecompPc,
-                                                       reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_decomp_entry),
-                                                       "yaz0_decomp"});
+                            if (nativeYaz0Enabled) {
+                                Sm3dlNativeGame::CtrYaz0Functions yaz0Fns{};
+                                Sm3dlNativeGame::FindCtrYaz0Functions(0x00100000U, codeBytes, yaz0Fns);
+                                if (yaz0Fns.Any()) {
+                                    if (yaz0Fns.DecompPc != 0U) {
+                                        patches.push_back({yaz0Fns.DecompPc,
+                                                           reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_decomp_entry),
+                                                           "yaz0_decomp", false});
+                                    }
+                                    if (yaz0Fns.StreamDecompPc != 0U) {
+                                        patches.push_back({yaz0Fns.StreamDecompPc,
+                                                           reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_stream_entry),
+                                                           "yaz0_stream_decomp", false});
+                                    }
+                                    std::fprintf(stderr,
+                                                 "SM3DL_NATIVE_YAZ0 discovered decomp=0x%08X streamDecomp=0x%08X\n",
+                                                 yaz0Fns.DecompPc, yaz0Fns.StreamDecompPc);
                                 }
-                                if (yaz0Fns.StreamDecompPc != 0U) {
-                                    patches.push_back({yaz0Fns.StreamDecompPc,
-                                                       reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_stream_entry),
-                                                       "yaz0_stream_decomp"});
+                            } else {
+                                std::fprintf(stderr, "SM3DL_NATIVE_YAZ0 disabled by config/native_yaz0\n");
+                            }
+                            if (nativeLibcEnabled) {
+                                Sm3dlNativeGame::CtrFastLibcFunctions libcFns{};
+                                Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, codeBytes, libcFns);
+                                if (libcFns.Any()) {
+                                    const auto addEntry = [&](uint32_t pc, void (*fn)() noexcept, const char* label) {
+                                        if (pc != 0U) {
+                                            patches.push_back({pc, reinterpret_cast<uintptr_t>(fn), label, true});
+                                        }
+                                    };
+                                    addEntry(libcFns.MemcpyPc, &sm3dl_fast_memcpy_entry, "aeabi_memcpy");
+                                    addEntry(libcFns.Memcpy4Pc, &sm3dl_fast_memcpy_entry, "aeabi_memcpy4");
+                                    addEntry(libcFns.MemmovePc, &sm3dl_fast_memmove_entry, "aeabi_memmove");
+                                    addEntry(libcFns.MemclrPc, &sm3dl_fast_memclr_entry, "aeabi_memclr");
+                                    addEntry(libcFns.Memclr4Pc, &sm3dl_fast_memclr_entry, "aeabi_memclr4");
+                                    addEntry(libcFns.MemsetPc, &sm3dl_fast_memset_entry, "aeabi_memset");
+                                    addEntry(libcFns.MemsetWordsPc, &sm3dl_fast_memset_entry, "memset_w");
+                                    addEntry(libcFns.IdivmodPc, &sm3dl_fast_aeabi_idivmod_entry, "aeabi_idivmod");
+                                    addEntry(libcFns.UidivmodPc, &sm3dl_fast_aeabi_uidivmod_entry, "aeabi_uidivmod");
+                                    addEntry(libcFns.StrlenPc, &sm3dl_fast_strlen_entry, "strlen");
+                                    addEntry(libcFns.StrcmpPc, &sm3dl_fast_strcmp_entry, "strcmp");
+                                    addEntry(libcFns.StreqPc, &sm3dl_fast_streq_entry, "streq");
+                                    std::fprintf(
+                                        stderr,
+                                        "SM3DL_NATIVE_LIBC discovered count=%zu memcpy=0x%08X memcpy4=0x%08X "
+                                        "memmove=0x%08X memclr=0x%08X memclr4=0x%08X memset=0x%08X "
+                                        "idiv=0x%08X uidiv=0x%08X strlen=0x%08X strcmp=0x%08X streq=0x%08X\n",
+                                        libcFns.Count(), libcFns.MemcpyPc, libcFns.Memcpy4Pc,
+                                        libcFns.MemmovePc, libcFns.MemclrPc, libcFns.Memclr4Pc,
+                                        libcFns.MemsetPc, libcFns.IdivmodPc, libcFns.UidivmodPc,
+                                        libcFns.StrlenPc, libcFns.StrcmpPc, libcFns.StreqPc);
                                 }
-                                Sm3dlNativeGame::SetSwitchElfAotProloguePatches(patches);
-                                std::fprintf(stderr,
-                                             "SM3DL_NATIVE_YAZ0 discovered decomp=0x%08X streamDecomp=0x%08X\n",
-                                             yaz0Fns.DecompPc, yaz0Fns.StreamDecompPc);
+                            } else {
+                                std::fprintf(stderr, "SM3DL_NATIVE_LIBC disabled by config/native_libc\n");
                             }
                         }
                     }
                 }
             } else {
-                Sm3dlNativeGame::SetSwitchElfAotProloguePatches({});
-                std::fprintf(stderr, "SM3DL_NATIVE_YAZ0 disabled by config/native_yaz0\n");
+                std::fprintf(stderr, "SM3DL_NATIVE_YAZ0 and SM3DL_NATIVE_LIBC disabled by config\n");
             }
+            Sm3dlNativeGame::SetSwitchElfAotProloguePatches(patches);
         }
 #endif
 #endif
