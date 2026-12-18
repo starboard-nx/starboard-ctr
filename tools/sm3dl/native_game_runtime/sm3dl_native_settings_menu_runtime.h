@@ -216,6 +216,7 @@ struct BottomScreenModalChromeSpec {
     float DimAlphaScale = 1.0F;
     bool AutoModalMode = false;
     bool HideTouchCursorHint = false;
+    bool HideFooterLegend = false;
 };
 
 void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);

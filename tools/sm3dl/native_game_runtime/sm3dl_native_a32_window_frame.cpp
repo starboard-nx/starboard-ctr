@@ -298,9 +298,20 @@ struct DualScreenOverlayState {
       (out.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::SuppressOverlay ||
        out.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::SubtitleStrip);
 
+  const bool autoModalExitedMidFrame =
+      tabs.AutoModalOpenedOverlay && !autoModalRuleActive &&
+      !tabs.IsCenteredModalOpen();
+  const bool autoOrBootEmptyFade =
+      widescreenFilter.has_value() &&
+      widescreenFilter->SawNonEmptyLowerTransfer() &&
+      widescreenFilter->EmptyLowerTransferStreak() >= 2U &&
+      ((out.BootPhase && !tabs.IsCenteredModalOpen()) ||
+       (tabs.AutoModalOpenedOverlay && tabs.ActiveTab == 0U));
   out.ModalOpen =
       titleProfile.BottomScreenPictureInPicture &&
       bottomScreenVisible &&
+      !autoModalExitedMidFrame &&
+      !autoOrBootEmptyFade &&
       (out.UseCenteredLayout ||
        tabs.AutoModalOpenedOverlay ||
        (titleProfile.BottomScreenCenteredOverlay && tabs.IsCenteredModalOpen()));
@@ -1695,6 +1706,7 @@ bool NativeA32WindowSession::RunFrame() {
     if (titleProfile.BottomScreenOverlayMinBootDraws > 0U &&
         !bottomScreenBootMenuOpened &&
         widescreenFilterStorage.has_value() &&
+        !widescreenFilterStorage->LowerSubtitleStripActive() &&
         widescreenFilterStorage->LastLowerTexturedDraws() >=
             titleProfile.BottomScreenOverlayMinBootDraws) {
       bottomScreenBootMenuOpened = true;
@@ -1705,18 +1717,35 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
     if (titleProfile.BottomScreenAutoHideAfterBoot &&
-        bottomScreenBootMenuOpened &&
         !bottomScreenAutoHiddenAfterBoot &&
         widescreenFilterStorage.has_value() &&
-        ((widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
-          widescreenFilterStorage->EmptyLowerTransferStreak() >= 15U) ||
-         widescreenFilterStorage->LowerSubtitleStripActive())) {
-      bottomScreenAutoHiddenAfterBoot = true;
-      // Modal-only mode hides the overlay entering gameplay; corner mode
-      // transitions straight to the persistent corner minimap.
-      bottomScreenPictureInPictureVisible = (bottomScreenStyleNow != 0);
-      bottomScreenOverlayTabs.Reset();
-      bottomScreenCursorActive = false;
+        (widescreenFilterStorage->LastMatchedLowerHudMask() != 0U ||
+         (bottomScreenBootMenuOpened &&
+          ((widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
+            widescreenFilterStorage->EmptyLowerTransferStreak() >= 6U) ||
+           widescreenFilterStorage->LowerSubtitleStripActive())))) {
+      const bool preTitleOnlyDialog =
+          widescreenFilterStorage->LastMatchedLowerHudMask() == 0U &&
+          !widescreenFilterStorage->LowerSubtitleStripActive() &&
+          titleProfile.WidescreenUpperScreen &&
+          !widescreenFilterStorage->SawUpper3dSceneDraw();
+      if (preTitleOnlyDialog) {
+        // A pre-title boot dialog (such as first-run save creation) closed
+        // before the 3D title screen appeared: hide the overlay cleanly but
+        // stay in boot phase so the upcoming title/file-select menus retain
+        // boot-phase navigation hints.
+        bottomScreenBootMenuOpened = false;
+        bottomScreenPictureInPictureVisible = !useCenteredOverlayLayout;
+        bottomScreenOverlayTabs.Reset();
+        bottomScreenCursorActive = false;
+      } else {
+        bottomScreenAutoHiddenAfterBoot = true;
+        // Modal-only mode hides the overlay entering gameplay; corner mode
+        // transitions straight to the persistent corner minimap.
+        bottomScreenPictureInPictureVisible = (bottomScreenStyleNow != 0);
+        bottomScreenOverlayTabs.Reset();
+        bottomScreenCursorActive = false;
+      }
     }
     const bool inGameplayAutoPhase =
         !titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot;
@@ -1770,8 +1799,11 @@ bool NativeA32WindowSession::RunFrame() {
     }
     if (widescreenFilterStorage.has_value()) {
       const auto ovPre = computeOverlayVisibility();
+      const bool hideUpperHudForGameplayModal =
+          ovPre.ModalOpen && !ovPre.BootPhase && !ovPre.AutoModalActive;
       widescreenFilterStorage->SetUpperHudRelocateEnabled(hudOverlayOnNow);
       widescreenFilterStorage->SetHideHud(hideHudNow && !ovPre.ModalOpen);
+      widescreenFilterStorage->SetHideUpperHudForModal(hideUpperHudForGameplayModal);
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -1792,16 +1824,46 @@ bool NativeA32WindowSession::RunFrame() {
           ? dockedTouchNav.ActiveFocusVisual()
           : std::nullopt;
   float shortcutHintAlpha = 0.0F;
-  if (!settingsMenuOpen && !miiPickerOpen && !hostGuiVisiblePre &&
-      singleScreenComposerStorage.has_value() &&
-      !singleScreenComposerStorage->CutsceneBarsShown()) {
-    const auto shortcutScene = singleScreenComposerStorage->Scene();
-    if (shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::Title ||
-        shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::TitleMenu ||
-        shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::Pause ||
-        shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause) {
-      shortcutHintAlpha =
-          std::clamp(singleScreenComposerStorage->HintStrength(), 0.0F, 1.0F);
+  if (!settingsMenuOpen && !miiPickerOpen && !hostGuiVisiblePre) {
+    if (singleScreenComposerStorage.has_value() &&
+        !singleScreenComposerStorage->CutsceneBarsShown()) {
+      const auto shortcutScene = singleScreenComposerStorage->Scene();
+      if (shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::Title ||
+          shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::TitleMenu ||
+          shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::Pause ||
+          shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause) {
+        shortcutHintAlpha =
+            std::clamp(singleScreenComposerStorage->HintStrength(), 0.0F, 1.0F);
+      }
+    } else if (!singleScreenComposerStorage.has_value() &&
+               widescreenFilterStorage.has_value()) {
+      static float widescreenShortcutFade = 0.0F;
+      const auto ovShortcut = computeOverlayVisibility();
+      const bool titleOverlayVisible =
+          widescreenFilterStorage->UpperTopDialogActive() ||
+          widescreenFilterStorage->UpperBottomDialogActive();
+      const bool onBootOrAutoModal =
+          ovShortcut.ModalOpen &&
+          (ovShortcut.BootPhase || ovShortcut.AutoModalActive) &&
+          !widescreenFilterStorage->LowerSubtitleStripActive();
+      // Live 3D title scenes keep Upper3dSceneActive() true even when a lower-screen
+      // prompt activates SubtitleStrip, whereas 2D cinema/prologue murals have
+      // Upper3dSceneActive() == false so the shortcut pill stays hidden there.
+      const bool onLiveTitleScreen =
+          !bottomScreenAutoHiddenAfterBoot && !ovShortcut.ModalOpen &&
+          widescreenFilterStorage->LastMatchedLowerHudMask() == 0U &&
+          widescreenFilterStorage->Upper3dSceneActive() &&
+          titleOverlayVisible;
+      const bool onTitleOrBootMenu = onBootOrAutoModal || onLiveTitleScreen;
+      const float dtShortcut =
+          static_cast<float>(std::clamp(presentationElapsedSeconds, 0.001, 0.05));
+      if (onTitleOrBootMenu) {
+        widescreenShortcutFade =
+            std::min(1.0F, widescreenShortcutFade + dtShortcut * 6.0F);
+      } else {
+        widescreenShortcutFade = 0.0F;
+      }
+      shortcutHintAlpha = widescreenShortcutFade;
     }
   }
   const bool showMenuShortcutHint = shortcutHintAlpha > 0.01F;
@@ -2409,7 +2471,10 @@ bool NativeA32WindowSession::RunFrame() {
     }
     const auto ovPostInput = computeOverlayVisibility();
     if (widescreenFilterStorage.has_value()) {
+      const bool hideUpperHudForGameplayModalPost =
+          ovPostInput.ModalOpen && !ovPostInput.BootPhase && !ovPostInput.AutoModalActive;
       widescreenFilterStorage->SetHideHud(hideHudNow && !ovPostInput.ModalOpen);
+      widescreenFilterStorage->SetHideUpperHudForModal(hideUpperHudForGameplayModalPost);
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -2894,6 +2959,25 @@ bool NativeA32WindowSession::RunFrame() {
   CpuProbe::Scope cpuPresent(CpuProbe::Phase::Present);
   Fast::Renderer3ds::SlowStepTrace presentSteps("present");
   {
+    if (titleProfile.BottomScreenPictureInPicture &&
+        widescreenFilterStorage.has_value() &&
+        bottomScreenOverlayTabs.AutoModalOpenedOverlay) {
+      const int autoIdxPost = widescreenFilterStorage->ActiveAutoModeIndex();
+      const bool wantAutoModalPost =
+          autoIdxPost >= 0 &&
+          static_cast<size_t>(autoIdxPost) < titleProfile.LowerAutoModeRuleCount &&
+          titleProfile.LowerAutoModeRules[static_cast<size_t>(autoIdxPost)].Action ==
+              Sm3dlNativeGame::LowerScreenAutoAction::AutoModal;
+      if (!wantAutoModalPost) {
+        bottomScreenPictureInPictureVisible =
+            (bottomScreenStyleNow != 0)
+                ? bottomScreenOverlayTabs.AutoModalRestoreVisible
+                : false;
+        bottomScreenOverlayTabs.AutoModalOpenedOverlay = false;
+        bottomScreenOverlayTabs.BaseModalExpanded = false;
+        bottomScreenCursorActive = false;
+      }
+    }
     const auto ovPost = computeOverlayVisibility();
     const float animDt = static_cast<float>(std::clamp(presentationElapsedSeconds, 0.001, 0.05));
     if (ovPost.ModalOpen && !settingsMenuOpen) {
@@ -2954,7 +3038,12 @@ bool NativeA32WindowSession::RunFrame() {
             spec.DimAlphaScale = activeLayoutPost.DimAlphaScale;
             spec.AutoModalMode = ovPost.AutoModalActive;
             spec.HideTouchCursorHint = titleProfile.OverlayHideTouchCursorHint;
+            spec.HideFooterLegend = activeLayoutPost.HideFooterLegend;
             Sm3dlNativeGame::SettingsMenuRuntime::DrawBottomScreenModalChrome(spec);
+            if (showMenuShortcutHint) {
+              Sm3dlNativeGame::SettingsMenuRuntime::DrawMenuShortcutHint(
+                  width, height, shortcutHintAlpha);
+            }
           } else {
             auto *ovList = ImGui::GetForegroundDrawList();
             const ImVec2 pMin(overlayRect.X, overlayRect.Y);

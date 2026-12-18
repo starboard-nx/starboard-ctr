@@ -8524,7 +8524,7 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
     }
 
     // Bottom control legend pill strip using theme.FooterBg + crisp Switch button badges.
-    {
+    if (!spec.HideFooterLegend) {
         const float stripH = std::clamp(std::round(winH * 0.045F), 24.0F, 48.0F);
         const float capH = std::round(stripH * 0.60F);
         const float lblSz = std::round(stripH * 0.44F);
@@ -8550,8 +8550,10 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
                                   pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Select");
             contentW = selectW;
         } else if (spec.AutoModalMode) {
+            const float selectW = capWFor("D-Pad") + pieceGap + slashW + pieceGap + capWFor("A") +
+                                  pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Select");
             const float backW = capWFor("B") + pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Back");
-            contentW = backW;
+            contentW = selectW + itemGap + backW;
         } else {
             float closeW = capWFor("-");
             if (spec.ClosesOnB) {
@@ -8596,6 +8598,12 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
             x += drawKeyCap(x, fMidY, capH, "A", bBg, bBorder, bInk) + pieceGap * 1.4F;
             drawLabel("Select", lCol);
         } else if (spec.AutoModalMode) {
+            x += drawKeyCap(x, fMidY, capH, "D-Pad", bBg, bBorder, bInk) + pieceGap;
+            drawLabel("/", sepCol);
+            x += pieceGap;
+            x += drawKeyCap(x, fMidY, capH, "A", bBg, bBorder, bInk) + pieceGap * 1.4F;
+            drawLabel("Select", lCol);
+            x += itemGap;
             x += drawKeyCap(x, fMidY, capH, "B", bBg, bBorder, bInk) + pieceGap * 1.4F;
             drawLabel("Back", lCol);
         } else {

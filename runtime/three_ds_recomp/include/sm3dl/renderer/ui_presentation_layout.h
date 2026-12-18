@@ -25,6 +25,7 @@ struct UiOverlayLayoutSpec {
     float EdgeMarginFraction = 0.025F;
     float SplitGapFraction = 0.020F;
     float DimAlphaScale = 1.0F;       // <1.0 lets DockLeft/DockRight keep upper screen bright
+    bool HideFooterLegend = false;    // True when the card has its own close bar or upper screen shows bottom captions
 };
 
 } // namespace Sm3dl::Renderer
