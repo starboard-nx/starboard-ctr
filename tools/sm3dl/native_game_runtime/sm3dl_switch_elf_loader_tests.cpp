@@ -564,6 +564,27 @@ int main(int argc, char** argv) {
                         readU32(kFnBadOff + 4U) == 0xD61F0200U &&
                         readU64(kFnBadOff + 8U) == kEntryTarget,
                     "16-byte AArch64 entry trampoline mismatch at fnOff+0");
+
+            // Entry-patching (PatchAtEntry=true) for single-block fast-ABI
+            // functions that have no `tbnz w0, #0` resume branch, validated by
+            // `ldur x3, [x22, #-32]; cbz w4, ...; sub w4, w4, #1`.
+            WriteU32(synth, kFnBadOff + 0U, 0xA9BE7BFDU);  // stp x29, x30, [sp, #-32]!
+            WriteU32(synth, kFnBadOff + 4U, 0x910003FDU);  // mov x29, sp
+            WriteU32(synth, kFnBadOff + 8U, 0xB94002A6U);  // ldr w6, [x21]
+            WriteU32(synth, kFnBadOff + 12U, 0xF85E02C3U); // ldur x3, [x22, #-32]
+            WriteU32(synth, kFnBadOff + 16U, 0x340008A4U); // cbz w4, ...
+            WriteU32(synth, kFnBadOff + 20U, 0x51000484U); // sub w4, w4, #1
+            constexpr uintptr_t kSingleBlockTarget = 0x72FEDCBA00ULL;
+            const std::array<SwitchElfAotProloguePatch, 1> singleBlockPatches{{
+                {0x00100200U, kSingleBlockTarget, "single_block_entry", true},
+            }};
+            const size_t appliedSingle =
+                ApplySwitchElfAotProloguePatches(synth, kSynthBias, kQueryOff, singleBlockPatches);
+            Require(appliedSingle == 1U, "expected 1 validated single-block PatchAtEntry patch");
+            Require(readU32(kFnBadOff + 0U) == 0x58000050U &&
+                        readU32(kFnBadOff + 4U) == 0xD61F0200U &&
+                        readU64(kFnBadOff + 8U) == kSingleBlockTarget,
+                    "16-byte AArch64 single-block entry trampoline mismatch");
         }
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: " << ex.what() << '\n';

@@ -6692,9 +6692,12 @@ void NativeA32WindowSession::PresentVisualFrame(
               // Direct gameplay modes retain no cross-frame matching
               // history, keeping only the latest frame so live display
               // previews behind the paused Settings menu work in 30 FPS too.
+              // Move the previous latest frame into retiredVisualFrame so its
+              // ~100+ draw plans are destroyed after swap instead of inside
+              // rt_ms_step before the swap deadline.
               preparedVisualTransition.Reset();
               previousVisualFrame.reset();
-              retiredVisualFrame.reset();
+              retiredVisualFrame = std::move(latestVisualFrame);
               latestVisualFrame = std::move(currentVisualFrame);
               latestVisualTransitionContinuous = false;
             } else {

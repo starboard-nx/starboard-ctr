@@ -453,7 +453,7 @@ void TestNativeYaz0DiscoveryAndExecution() {
 void TestNativeFastLibcDiscoveryAndExecution() {
     // 1. Signature discovery across all RVCT routines (and rejection of backward
     //    memmove copy loop as memcpy).
-    std::vector<uint32_t> code(128U, 0xE1A00000U); // nop
+    std::vector<uint32_t> code(160U, 0xE1A00000U); // nop
     const auto put = [&](size_t idx, std::initializer_list<uint32_t> ws) {
         size_t p = idx;
         for (uint32_t w : ws) code[p++] = w;
@@ -485,12 +485,21 @@ void TestNativeFastLibcDiscoveryAndExecution() {
                0xE3520000U, 0x0A000005U, 0xE0D020D1U, 0xE0D130D1U,
                0xE1520003U, 0x0AFFFFF9U, 0xE3A00000U, 0xE12FFF1EU,
                0xE3A00001U, 0xE12FFF1EU});
+    // RVCT rt_memcpy_v6 at 128
+    put(128U, {0xE3520003U, 0x9A000017U, 0xE210C003U, 0x0A000008U,
+               0xE4D13001U, 0xE35C0002U, 0xE082200CU, 0x94D1C001U});
+    // sead::Random::getU32 at 138
+    put(138U, {0xE52D4004U, 0xE8901002U, 0xE590200CU, 0xE5903008U,
+               0xE0211581U, 0xE02249A2U, 0xE0211421U, 0xE0211004U,
+               0xE580100CU, 0xE5802008U, 0xE5803004U, 0xE580C000U,
+               0xE49D4004U, 0xE1A00001U, 0xE12FFF1EU});
     std::vector<uint8_t> codeBytes(code.size() * 4U);
     std::memcpy(codeBytes.data(), code.data(), codeBytes.size());
 
     Sm3dlNativeGame::CtrFastLibcFunctions fns{};
     Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, codeBytes, fns);
     Require(fns.MemcpyPc == 0x00100000U + 4U * 4U, "memcpy discovery");
+    Require(fns.MemcpyV6Pc == 0x00100000U + 128U * 4U, "memcpy_v6 discovery");
     Require(fns.MemmovePc == 0x00100000U + 16U * 4U, "memmove discovery");
     Require(fns.Memcpy4Pc == 0x00100000U + 34U * 4U, "memcpy4 discovery");
     Require(fns.Memclr4Pc == 0x00100000U + 44U * 4U, "memclr4 discovery");
@@ -502,7 +511,8 @@ void TestNativeFastLibcDiscoveryAndExecution() {
     Require(fns.StrlenPc == 0x00100000U + 94U * 4U, "strlen discovery");
     Require(fns.StrcmpPc == 0x00100000U + 104U * 4U, "strcmp discovery");
     Require(fns.StreqPc == 0x00100000U + 113U * 4U, "streq discovery");
-    Require(fns.Count() == 12U, "all 12 RVCT functions discovered");
+    Require(fns.SeadRandomU32Pc == 0x00100000U + 138U * 4U, "sead_rand_u32 discovery");
+    Require(fns.Count() == 14U, "all 14 RVCT/SDK functions discovered");
 
     // 2. Execution tests across single-page, multi-page, overlapping, and fault paths.
     HelperTestHarness h;
@@ -735,6 +745,33 @@ void TestNativeFastLibcDiscoveryAndExecution() {
     Require(outR0 == 0U, "leaf streq false");
     callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x0FF8U, kBase + 0x2FF8U, 0U, 0x0010CCCCU, outR0, outX3);
     Require(outR0 == 1U, "leaf streq cross-page true");
+
+    // Leaf + cross-page sead::Random::getU32 parity check.
+    auto refStep = [](std::array<uint32_t, 4>& s) noexcept -> uint32_t {
+        uint32_t t = s[0] ^ (s[0] << 11U);
+        t ^= t >> 8U;
+        t ^= s[3] ^ (s[3] >> 19U);
+        s = {s[1], s[2], s[3], t};
+        return t;
+    };
+    for (uint32_t addr : {kBase + 0x3600U, kBase + 0x0FF8U}) {
+        std::array<uint32_t, 4> refState{0x12345678U, 0x9ABCDEF0U, 0xCAFEBABEU, 0xDEADBEEFU};
+        Require(mem.WriteBytes(addr, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(refState.data()), 16U)),
+                "write sead_rand seed");
+        for (int iter = 0; iter < 8; ++iter) {
+            const uint32_t expected = refStep(refState);
+            const uint64_t f = callFastLibc(&sm3dl_fast_sead_random_u32_entry, addr, 0U, 0U, 0x0010DDDDU, outR0, outX3);
+            Require((f & 0xFFFFFFFFULL) == 0U && (f >> 32U) == 0x0010DDDDU, "sead_rand return flow");
+            Require(outR0 == expected, "sead_rand exact xorshift128 output");
+            std::array<uint32_t, 4> gotState{};
+            Require(mem.ReadBytes(addr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(gotState.data()), 16U)) &&
+                        gotState == refState,
+                    "sead_rand exact state rotation");
+        }
+    }
+    st.R[0] = 0x20000000U;
+    flow = sm3dl_native_sead_random_u32_fast_c(&ctx, &st);
+    Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::MemoryFault, "sead_rand unmapped fault");
 #endif
 }
 

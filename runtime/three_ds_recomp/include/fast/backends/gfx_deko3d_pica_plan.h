@@ -1210,6 +1210,19 @@ class PicaUniformDedupCache {
                 return {};
             }
         }
+        // O(1) pointer-identity fast hit on the most recently matched external
+        // frame-stable uniform block before touching payload cache lines for
+        // ExtractProbes.
+        if (checkMain && mHasExternalPtr) {
+            const size_t hotIdx = multiSlot ? mLastHit : 0U;
+            if (mExternalPtrs[hotIdx] == bytes.data() && bytes.data() != nullptr) {
+                const SlotMeta& meta = mMeta[hotIdx];
+                if (meta.Frame == frame && meta.Address != invalidAddress && meta.BlockBytes == blockBytes &&
+                    meta.SentBytes >= send && meta.BoundSize >= size) {
+                    return {meta.Address, meta.BoundSize, true};
+                }
+            }
+        }
         const ProbeWords probes = ExtractProbes(bytes.data(), send);
         if (probesOut != nullptr) {
             *probesOut = probes;

@@ -1417,6 +1417,85 @@ void TestPredecodeBurstAndIncrementalPromptness() {
     }
 }
 
+void TestMultiBatchLeadingSwapAndHudLinearPreservation() {
+    Sm3dlPicaVulkanShaderSourceCache shaderCache;
+    Sm3dlPicaDeferredPlanBuilder builder(shaderCache);
+    builder.Configure(true, true);
+
+    constexpr size_t kLeadDraws = 12U;
+    constexpr size_t kTailDraws = 3U;
+    std::vector<Sm3dlPicaDrawSubmission> leadSubs;
+    leadSubs.reserve(kLeadDraws);
+    for (size_t i = 0; i < kLeadDraws; ++i) {
+        leadSubs.push_back(MakeSubmission(6000U + i, static_cast<uint32_t>(i + 1U),
+                                          0x1F000000U, false));
+    }
+    std::vector<Sm3dlPicaDrawSubmission> tailSubs;
+    tailSubs.reserve(kTailDraws);
+    for (size_t i = 0; i < kTailDraws; ++i) {
+        tailSubs.push_back(MakeSubmission(6100U + i, static_cast<uint32_t>(100U + i),
+                                          0x1F000000U, false));
+    }
+
+    auto leadBatch = builder.BeginBatch(leadSubs);
+    auto tailBatch = builder.BeginBatch(tailSubs);
+    Sm3dlPicaVisualFrameAccumulator acc;
+    for (size_t i = 0; i < kLeadDraws; ++i) {
+        auto plan = builder.MakeDeferredPlan(leadBatch, i);
+        if (i == 3U) {
+            plan.HudViewportLinear.Active = true;
+            plan.HudViewportLinear.MaxScale = 1.75F;
+            plan.HudViewportLinear.RefHalfWidth = 120.0F;
+        }
+        acc.Append(std::move(plan));
+    }
+    for (size_t i = 0; i < kTailDraws; ++i) {
+        auto plan = builder.MakeDeferredPlan(tailBatch, i);
+        if (i == 1U) {
+            plan.HudViewportLinear.Active = true;
+            plan.HudViewportLinear.MaxScale = 2.0F;
+        }
+        acc.Append(std::move(plan));
+    }
+    builder.Publish(std::move(leadBatch));
+    builder.Publish(std::move(tailBatch));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (builder.Stats().WorkerBuilds < kLeadDraws + kTailDraws &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    Sm3dlPicaDisplayTransferSubmission top{};
+    top.CompletionId = 6200U;
+    top.AfterDrawSubmissionId = 6100U + kTailDraws;
+    top.InputPhysicalAddress = 0x1F000000U;
+    top.OutputPhysicalAddress = 0x1E000000U;
+    auto frames = acc.FinishFrames(top, {});
+    Require(frames.size() == 1U, "expected one multi-batch frame");
+    std::string error;
+    Require(ResolveSm3dlPicaDeferredVisualFrame(frames[0], &error), error);
+    Require(frames[0].Draws.size() == kLeadDraws + kTailDraws, "multi-batch draw count");
+    Require(frames[0].StrictDrawIdentities.size() == kLeadDraws + kTailDraws,
+            "multi-batch strict identities count");
+    for (size_t i = 0; i < frames[0].Draws.size(); ++i) {
+        const auto& d = frames[0].Draws[i];
+        Require(d.Deferred == nullptr, "multi-batch draw still deferred");
+        Require(frames[0].StrictDrawIdentities[i] == ComputeSm3dlPicaVisualDrawIdentity(d),
+                "multi-batch strict identity mismatch");
+    }
+    Require(frames[0].Draws[3].HudViewportLinear.Active &&
+                frames[0].Draws[3].HudViewportLinear.MaxScale == 1.75F &&
+                frames[0].Draws[3].HudViewportLinear.RefHalfWidth == 120.0F,
+            "leading-batch swap lost HudViewportLinear");
+    Require(!frames[0].Draws[0].HudViewportLinear.Active,
+            "leading-batch swap leaked HudViewportLinear");
+    Require(frames[0].Draws[kLeadDraws + 1U].HudViewportLinear.Active &&
+                frames[0].Draws[kLeadDraws + 1U].HudViewportLinear.MaxScale == 2.0F,
+            "tail-batch resolve lost HudViewportLinear");
+    builder.StopWorker();
+}
+
 int main() {
     TestPlanBuildAllocations();
     TestResolvedFrameOutlivesItsBatch(true);
@@ -1428,6 +1507,7 @@ int main() {
     TestConcurrentBatches();
     TestPrecomputedAndMixedStrictIdentities();
     TestWholeBatchSwapAndFallback();
+    TestMultiBatchLeadingSwapAndHudLinearPreservation();
     TestDeferredMetaTrackingAndCopyInvalidation();
     TestSmallVectorSpillAndFreshPlanAllocations();
     TestPredecodeBurstAndIncrementalPromptness();

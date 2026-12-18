@@ -842,14 +842,18 @@ class DeferredPlanResolver {
         bool mBuiltHere = false;
     };
 
-    // Fast path when every draw in `frame` maps 1:1 to slots [0..N-1] of a
-    // single fully worker-built batch that owns no other placeholders: swaps
-    // `frame.Draws` (and `StrictDrawIdentities`) directly with `batch->Plans`
-    // in O(1), avoiding ~4 KiB/draw MoveResolvedPayloadFrom copies on the
-    // render thread.
-    static bool TryResolveWholeBatch(Sm3dlPicaVisualFrame& frame,
-                                     bool needIdentities) {
+    // Fast path when the leading draws [0..prefixCount) of `frame` map 1:1 to
+    // slots [0..prefixCount-1] of a single fully worker-built batch that owns
+    // no other placeholders: swaps `frame.Draws` (and `StrictDrawIdentities`)
+    // directly with `batch->Plans` in O(1), avoiding ~4 KiB/draw
+    // MoveResolvedPayloadFrom copies on the render thread for both single-batch
+    // frames and multi-batch frames (carrying only the lightweight tail
+    // placeholders across the swap).
+    static bool TryResolveLeadingBatch(Sm3dlPicaVisualFrame& frame,
+                                       bool needIdentities,
+                                       size_t& resolvedPrefixOut) {
         using Status = Sm3dlPicaDeferredPlanBatch::SlotStatus;
+        resolvedPrefixOut = 0U;
         const size_t count = frame.Draws.size();
         if (count == 0U) {
             return false;
@@ -862,24 +866,35 @@ class DeferredPlanResolver {
         if (!batch->WorkerCompleted.load(std::memory_order_acquire)) {
             return false;
         }
-        for (size_t i = 1U; i < count; ++i) {
-            const auto& slot = frame.Draws[i].Deferred;
-            if (slot == nullptr || slot->Batch != batch || slot->Index != i) {
-                return false;
+        size_t prefixCount = 1U;
+        while (prefixCount < count) {
+            const auto& slot = frame.Draws[prefixCount].Deferred;
+            if (slot == nullptr || slot->Batch != batch || slot->Index != prefixCount) {
+                break;
             }
+            ++prefixCount;
+        }
+        // Only pay the tail-placeholder transfer on multi-batch frames when
+        // the leading batch is large enough to beat moving it in place (and
+        // never reallocate batch->Plans unless prefixCount covers at least
+        // half the frame, which warms the recycled pool capacity once).
+        if (prefixCount < count &&
+            (prefixCount < 8U ||
+             (batch->Plans.capacity() < count && prefixCount * 2U < count))) {
+            return false;
         }
         // Keep the batch alive until every aliasing placeholder has been
         // cleared and swapped out. WorkerCompleted (acquire above) guarantees
         // WorkerLoop finished every slot and will never access this batch
-        // again, so whole-batch resolution needs no mBuildMutex lock.
+        // again, so leading-batch resolution needs no mBuildMutex lock.
         std::shared_ptr<const Sm3dlPicaDeferredPlanSlot> keeper = firstSlot;
         bool canSwap =
             batch->Published.load(std::memory_order_acquire) &&
-            batch->PlaceholderCount == count &&
-            batch->Status.size() >= count && batch->Plans.size() >= count &&
-            (!needIdentities || batch->StrictIdentities.size() >= count);
+            batch->PlaceholderCount == prefixCount &&
+            batch->Status.size() >= prefixCount && batch->Plans.size() >= prefixCount &&
+            (!needIdentities || batch->StrictIdentities.size() >= prefixCount);
         if (canSwap) {
-            for (size_t i = 0U; i < count; ++i) {
+            for (size_t i = 0U; i < prefixCount; ++i) {
                 if (batch->Status[i] != Status::Built) {
                     canSwap = false;
                     break;
@@ -887,7 +902,20 @@ class DeferredPlanResolver {
             }
         }
         if (canSwap) {
-            for (size_t i = 0U; i < count; ++i) {
+            if (prefixCount < count) {
+                const size_t reuseEnd = std::min(batch->Plans.size(), count);
+                for (size_t i = prefixCount; i < reuseEnd; ++i) {
+                    batch->Plans[i] = std::move(frame.Draws[i]);
+                }
+                if (reuseEnd < count) {
+                    batch->Plans.reserve(count);
+                    for (size_t i = reuseEnd; i < count; ++i) {
+                        batch->Plans.push_back(std::move(frame.Draws[i]));
+                    }
+                }
+            }
+            for (size_t i = 0U; i < prefixCount; ++i) {
+                batch->Plans[i].HudViewportLinear = frame.Draws[i].HudViewportLinear;
                 batch->Status[i] = Status::Taken;
                 // Break the aliasing reference before swapping placeholders
                 // into batch->Plans so batch never holds a self-reference.
@@ -907,9 +935,10 @@ class DeferredPlanResolver {
         if (frame.Draws.size() > count) {
             frame.Draws.resize(count);
         }
-        if (needIdentities && frame.StrictDrawIdentities.size() > count) {
-            frame.StrictDrawIdentities.resize(count);
+        if (needIdentities) {
+            frame.StrictDrawIdentities.resize(count, 0U);
         }
+        resolvedPrefixOut = prefixCount;
         return true;
     }
 
@@ -986,17 +1015,22 @@ bool ResolveSm3dlPicaDeferredVisualFrame(Sm3dlPicaVisualFrame& frame,
                                          std::string* error) {
     const bool needIdentities =
         frame.StrictDrawIdentities.size() != frame.Draws.size();
-    if (DeferredPlanResolver::TryResolveWholeBatch(frame, needIdentities)) {
-        return true;
-    }
+    size_t startIndex = 0U;
     bool resolved = false;
+    if (DeferredPlanResolver::TryResolveLeadingBatch(frame, needIdentities,
+                                                     startIndex)) {
+        if (startIndex == frame.Draws.size()) {
+            return true;
+        }
+        resolved = true;
+    }
     {
         // Consecutive placeholders of one batch share a lock acquisition
         // (instead of a lock, an unlock and a batch reference per draw).
         // Batches the worker has already completed resolve locklessly without
         // contending with the worker building the next batch.
         DeferredPlanResolver::Run run;
-        for (size_t i = 0; i < frame.Draws.size(); ++i) {
+        for (size_t i = startIndex; i < frame.Draws.size(); ++i) {
             auto& draw = frame.Draws[i];
             if (draw.Deferred == nullptr) {
                 if (resolved && needIdentities) {

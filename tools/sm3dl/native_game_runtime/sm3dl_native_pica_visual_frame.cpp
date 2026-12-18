@@ -11022,7 +11022,10 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                 frag.ProgramRevision = curFrag.ProgramRevision;
             }
             frag.FragmentControl = curFrag.FragmentControl;
-            frag.ProcTexProgram = curFrag.ProcTexProgram;
+            if (!reused || !frag.ProcTexProgram.Lut.SameStorage(curFrag.ProcTexProgram.Lut)) {
+                frag.ProcTexProgram.Lut = curFrag.ProcTexProgram.Lut;
+            }
+            frag.ProcTexProgram.Registers = curFrag.ProcTexProgram.Registers;
             InterpolateVisualFragmentUniforms(
                 previousDraw, currentDraw, alpha, frag, false);
         } else {

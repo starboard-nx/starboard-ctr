@@ -21,29 +21,33 @@
 namespace Sm3dlNativeGame {
 
 struct CtrFastLibcFunctions {
-    uint32_t MemcpyPc = 0U;      // __aeabi_memcpy (forward copy, r0=dst, r1=src, r2=len)
-    uint32_t Memcpy4Pc = 0U;     // __aeabi_memcpy4 / __aeabi_memcpy8
-    uint32_t MemmovePc = 0U;     // __aeabi_memmove (overlap-safe, r0=dst, r1=src, r2=len)
-    uint32_t MemclrPc = 0U;      // __aeabi_memclr (r0=dst, r1=len)
-    uint32_t Memclr4Pc = 0U;     // __aeabi_memclr4 / __aeabi_memclr8 (r0=dst, r1=len)
-    uint32_t MemsetPc = 0U;      // __aeabi_memset (r0=dst, r1=len, r2=byte)
-    uint32_t MemsetWordsPc = 0U; // _memset (r0=dst, r1=len, r2=splatted 32-bit word)
-    uint32_t IdivmodPc = 0U;     // __aeabi_idivmod (r0=num, r1=den -> r0=q, r1=r)
-    uint32_t UidivmodPc = 0U;    // __aeabi_uidivmod (r0=num, r1=den -> r0=q, r1=r)
-    uint32_t StrlenPc = 0U;      // strlen (r0=s -> r0=len)
-    uint32_t StrcmpPc = 0U;      // strcmp (r0=a, r1=b -> r0=cmp)
-    uint32_t StreqPc = 0U;       // string equality (r0=a, r1=b -> r0=1 if equal else 0)
+    uint32_t MemcpyPc = 0U;        // __aeabi_memcpy (forward copy, r0=dst, r1=src, r2=len)
+    uint32_t MemcpyV6Pc = 0U;      // RVCT rt_memcpy_v6 (word-aligning forward copy)
+    uint32_t Memcpy4Pc = 0U;       // __aeabi_memcpy4 / __aeabi_memcpy8
+    uint32_t MemmovePc = 0U;       // __aeabi_memmove (overlap-safe, r0=dst, r1=src, r2=len)
+    uint32_t MemclrPc = 0U;        // __aeabi_memclr (r0=dst, r1=len)
+    uint32_t Memclr4Pc = 0U;       // __aeabi_memclr4 / __aeabi_memclr8 (r0=dst, r1=len)
+    uint32_t MemsetPc = 0U;        // __aeabi_memset (r0=dst, r1=len, r2=byte)
+    uint32_t MemsetWordsPc = 0U;   // _memset (r0=dst, r1=len, r2=splatted 32-bit word)
+    uint32_t IdivmodPc = 0U;       // __aeabi_idivmod (r0=num, r1=den -> r0=q, r1=r)
+    uint32_t UidivmodPc = 0U;      // __aeabi_uidivmod (r0=num, r1=den -> r0=q, r1=r)
+    uint32_t StrlenPc = 0U;        // strlen (r0=s -> r0=len)
+    uint32_t StrcmpPc = 0U;        // strcmp (r0=a, r1=b -> r0=cmp)
+    uint32_t StreqPc = 0U;         // string equality (r0=a, r1=b -> r0=1 if equal else 0)
+    uint32_t SeadRandomU32Pc = 0U; // sead::Random::getU32 (r0=state[4] -> r0=next u32)
 
     [[nodiscard]] bool Any() const noexcept {
-        return MemcpyPc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
+        return MemcpyPc != 0U || MemcpyV6Pc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
                MemclrPc != 0U || Memclr4Pc != 0U || MemsetPc != 0U ||
                MemsetWordsPc != 0U || IdivmodPc != 0U || UidivmodPc != 0U ||
-               StrlenPc != 0U || StrcmpPc != 0U || StreqPc != 0U;
+               StrlenPc != 0U || StrcmpPc != 0U || StreqPc != 0U ||
+               SeadRandomU32Pc != 0U;
     }
 
     [[nodiscard]] size_t Count() const noexcept {
         size_t n = 0U;
         n += (MemcpyPc != 0U) ? 1U : 0U;
+        n += (MemcpyV6Pc != 0U) ? 1U : 0U;
         n += (Memcpy4Pc != 0U) ? 1U : 0U;
         n += (MemmovePc != 0U) ? 1U : 0U;
         n += (MemclrPc != 0U) ? 1U : 0U;
@@ -55,6 +59,7 @@ struct CtrFastLibcFunctions {
         n += (StrlenPc != 0U) ? 1U : 0U;
         n += (StrcmpPc != 0U) ? 1U : 0U;
         n += (StreqPc != 0U) ? 1U : 0U;
+        n += (SeadRandomU32Pc != 0U) ? 1U : 0U;
         return n;
     }
 };
@@ -229,6 +234,16 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             continue;
         }
 
+        // RVCT rt_memcpy_v6 (word-aligning forward copy: cmp r2, #3; bls ...).
+        if (out.MemcpyV6Pc == 0U && w0 == 0xE3520003U &&
+            W(i + 1U) == 0x9A000017U && W(i + 2U) == 0xE210C003U &&
+            W(i + 3U) == 0x0A000008U && W(i + 4U) == 0xE4D13001U &&
+            W(i + 5U) == 0xE35C0002U && W(i + 6U) == 0xE082200CU &&
+            W(i + 7U) == 0x94D1C001U) {
+            out.MemcpyV6Pc = pc;
+            continue;
+        }
+
         // Common CTR SDK string equality helper (returns 1 if equal, 0 otherwise).
         if (out.StreqPc == 0U && i + 14U <= nWords && w0 == 0xE0D130D1U &&
             W(i + 1U) == 0xE0D020D1U && W(i + 2U) == 0xE1520003U &&
@@ -239,6 +254,20 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             W(i + 11U) == 0xE12FFF1EU && W(i + 12U) == 0xE3A00001U &&
             W(i + 13U) == 0xE12FFF1EU) {
             out.StreqPc = pc;
+            continue;
+        }
+
+        // Standard CTR SDK XorShift128 PRNG (sead::Random::getU32).
+        if (out.SeadRandomU32Pc == 0U && i + 15U <= nWords &&
+            w0 == 0xE52D4004U && W(i + 1U) == 0xE8901002U &&
+            W(i + 2U) == 0xE590200CU && W(i + 3U) == 0xE5903008U &&
+            W(i + 4U) == 0xE0211581U && W(i + 5U) == 0xE02249A2U &&
+            W(i + 6U) == 0xE0211421U && W(i + 7U) == 0xE0211004U &&
+            W(i + 8U) == 0xE580100CU && W(i + 9U) == 0xE5802008U &&
+            W(i + 10U) == 0xE5803004U && W(i + 11U) == 0xE580C000U &&
+            W(i + 12U) == 0xE49D4004U && W(i + 13U) == 0xE1A00001U &&
+            W(i + 14U) == 0xE12FFF1EU) {
+            out.SeadRandomU32Pc = pc;
             continue;
         }
     }
@@ -332,6 +361,47 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
     detail::gCtrFastLibcStringCalls.store(
         detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed) + 1U,
         std::memory_order_relaxed);
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastSeadRandomU32(NativeA32Memory& memory,
+                                                      uint32_t statePtr,
+                                                      uint32_t& outT,
+                                                      uint32_t& outY,
+                                                      uint32_t& outZ,
+                                                      uint32_t& outW,
+                                                      uint32_t& outFaultAddress) noexcept {
+    uint32_t words[4]{};
+    if (!memory.ReadWordsFast(statePtr, words, 4U)) {
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            const uint32_t addr = statePtr + i * 4U;
+            if (!memory.ReadFast<uint32_t>(addr, &words[i])) {
+                outFaultAddress = addr;
+                return false;
+            }
+        }
+    }
+    uint32_t t = words[0];
+    const uint32_t y = words[1];
+    const uint32_t z = words[2];
+    const uint32_t w = words[3];
+    t ^= t << 11U;
+    t ^= t >> 8U;
+    t ^= w ^ (w >> 19U);
+    const uint32_t updated[4]{y, z, w, t};
+    if (!memory.WriteWordsFast(statePtr, updated, 4U)) {
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            const uint32_t addr = statePtr + i * 4U;
+            if (!memory.WriteFast<uint32_t>(addr, updated[i])) {
+                outFaultAddress = addr;
+                return false;
+            }
+        }
+    }
+    outT = t;
+    outY = y;
+    outZ = z;
+    outW = w;
     return true;
 }
 

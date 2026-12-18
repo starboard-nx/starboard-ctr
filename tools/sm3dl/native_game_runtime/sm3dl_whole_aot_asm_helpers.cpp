@@ -1386,6 +1386,29 @@ Sm3dlWholeAotFlow sm3dl_native_streq_fast_c(
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_sead_random_u32_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t t = 0U;
+    uint32_t y = 0U;
+    uint32_t z = 0U;
+    uint32_t w = 0U;
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastSeadRandomU32(context->Memory, state->R[0], t, y, z, w, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    state->R[0] = t;
+    state->R[1] = t;
+    state->R[2] = w;
+    state->R[3] = z;
+    state->R[12] = y;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
 } // extern "C"
 
 #if defined(__aarch64__) && defined(__ELF__)
@@ -1757,5 +1780,45 @@ __asm__(
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lse_slow, sm3dl_native_streq_fast_c\n"
     ".size sm3dl_fast_streq_entry, .-sm3dl_fast_streq_entry\n"
+    // Pure-leaf single-page XorShift128 PRNG (sead::Random::getU32, R[0]=state[4]).
+    // Zero host stack frame, zero guest stack push/pop, 1 page-table lookup,
+    // architectural parity for R[0..3] and R[12].
+    ".balign 16\n"
+    ".global sm3dl_fast_sead_random_u32_entry\n"
+    ".type sm3dl_fast_sead_random_u32_entry, %function\n"
+    "sm3dl_fast_sead_random_u32_entry:\n"
+    "  ldr  w8, [x21]\n"
+    "  tst  w8, #3\n"
+    "  b.ne .Lrnd_slow\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4080\n"
+    "  b.hi .Lrnd_slow\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lrnd_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lrnd_slow\n"
+    "  add  x8, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lrnd_slow\n"
+    "  ldp  w9, w10, [x8]\n"
+    "  ldp  w11, w12, [x8, #8]\n"
+    "  eor  w9, w9, w9, lsl #11\n"
+    "  eor  w13, w12, w12, lsr #19\n"
+    "  eor  w9, w9, w9, lsr #8\n"
+    "  eor  w9, w9, w13\n"
+    "  stp  w10, w11, [x8]\n"
+    "  stp  w12, w9, [x8, #8]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  stp  w9, w9, [x21]\n"
+    "  stp  w12, w11, [x21, #8]\n"
+    "  str  w10, [x21, #48]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lrnd_slow, sm3dl_native_sead_random_u32_fast_c\n"
+    ".size sm3dl_fast_sead_random_u32_entry, .-sm3dl_fast_sead_random_u32_entry\n"
 );
 #endif

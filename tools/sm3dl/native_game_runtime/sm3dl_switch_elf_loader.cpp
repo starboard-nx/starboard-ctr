@@ -988,16 +988,28 @@ size_t ApplySwitchElfAotProloguePatches(
         };
         if (patch.PatchAtEntry) {
             // Validate that fnOff is a genuine fast-ABI compiled guest function
-            // entry (contains `tbnz w0, #0, <resume_disp>` within words [1..14])
-            // and patch 16 bytes right at fnOff + 0 before any callee-saved frame.
-            bool hasTbnz = false;
+            // entry (either contains `tbnz w0, #0, <resume_disp>` within words
+            // [1..14] for multi-block functions, or the exact single-block entry
+            // sequence `ldur x3, [x22, #-32]; cbz w4, ...; sub w4, w4, #1`
+            // within words [0..14]) and patch 16 bytes right at fnOff + 0.
+            bool validEntry = false;
             for (uint32_t idx = 1U; idx <= 14U; ++idx) {
                 if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
-                    hasTbnz = true;
+                    validEntry = true;
                     break;
                 }
             }
-            if (!hasTbnz) {
+            if (!validEntry) {
+                for (uint32_t idx = 0U; idx <= 12U; ++idx) {
+                    if (fnWord(idx) == 0xF85E02C3U &&
+                        (fnWord(idx + 1U) & 0xFF00001FU) == 0x34000004U &&
+                        fnWord(idx + 2U) == 0x51000484U) {
+                        validEntry = true;
+                        break;
+                    }
+                }
+            }
+            if (!validEntry) {
                 continue;
             }
             uint8_t* const site = materializedImage.data() + fnOff;
