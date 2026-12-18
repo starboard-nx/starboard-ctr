@@ -319,12 +319,13 @@ private:
   void *mImpl = nullptr;
 };
 
-// config/pacer_vsync: on by default on Switch (absent = on with -2.0 ms
+// config/pacer_vsync: on by default on Switch (absent = on with -1.25 ms
 // pre-vsync offset so completed frames queue just before scanout instead of
-// right after). "0", "off", or "false" disables for A/B comparison. A finite
-// number in [-8.0, 16.0] (e.g. "-2.0", "0.0", "1.0") enables with that offset
-// in milliseconds.
-inline constexpr double kDefaultPacerVsyncOffsetMs = -2.0;
+// right after, while leaving enough acquire/submit margin under GPU spikes).
+// "0", "off", or "false" disables for A/B comparison. A finite number in
+// [-8.0, 16.0] (e.g. "-1.25", "0.0", "1.0") enables with that offset in
+// milliseconds.
+inline constexpr double kDefaultPacerVsyncOffsetMs = -1.25;
 inline constexpr double kMinPacerVsyncOffsetMs = -8.0;
 inline constexpr double kMaxPacerVsyncOffsetMs = 16.0;
 

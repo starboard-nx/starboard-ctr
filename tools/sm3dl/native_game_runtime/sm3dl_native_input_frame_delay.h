@@ -8,19 +8,20 @@
 //   The game thread reads the controller, runs a pass, and blocks at the
 //   frame-ending submit until the render thread finishes frame K-1 at D_{K-1}.
 //   Sleeping before the controller read by the sliding-window minimum slack
-//   minus kMarginMs (1.5 ms, capped at 12.0 ms across all four buckets) moves
+//   minus kMarginMs (2.5 ms, capped at 10.5 ms across all four buckets) moves
 //   the controller poll closer to D_{K-1} with two-tier backoff:
-//   - Hard near-miss (< 0.25 ms): instant drop to 0.0 ms for 30 passes.
-//   - Soft near-miss (0.25..1.25 ms): proportional step-down clamping the
+//   - Hard near-miss (< 0.75 ms): instant drop to 0.0 ms for 30 passes.
+//   - Soft near-miss (0.75..1.75 ms): proportional step-down clamping the
 //     window to the observed slack without oscillating to 0.0 ms.
 //
 // Stage 2 (closed-loop cross-boundary):
 //   When the render thread and GPU have proven spare headroom inside frame K
-//   (TailFence signaled before swap, zero deadline misses, PacerWaitMs >= 1.5
-//   ms, and GpuWallSlackMs >= 1.5 ms across a full window), Stage 2 adds up to
-//   +5.0 ms (total capped at 16.0 ms) so handoff intentionally crosses D_{K-1}
-//   and trims input-to-photon latency further. Any single unsafe render sample
-//   instantly zeroes Stage 2 for 60 passes while keeping Stage 1 intact.
+//   (TailFence signaled before swap, zero deadline misses, PacerWaitMs >= 2.5
+//   ms, and GpuWallSlackMs >= 2.5 ms across a full window), Stage 2 adds up to
+//   +4.0 ms (minus 3.0 ms render margin, total capped at 16.0 ms) so handoff
+//   intentionally crosses D_{K-1} and trims input-to-photon latency further.
+//   Any single unsafe render sample instantly zeroes Stage 2 for 60 passes
+//   while keeping Stage 1 intact.
 
 #include <algorithm>
 #include <array>
@@ -49,17 +50,17 @@ class InputFrameDelay {
 
     static constexpr size_t kBucketCount = 4U;
     static constexpr size_t kWindow = 32U;
-    static constexpr double kMarginMs = 1.5;
-    static constexpr double kCapMs = 12.0;
-    static constexpr double kSingleStepCapMs = 12.0;
-    static constexpr double kHardNearMissMs = 0.25;
-    static constexpr double kSoftNearMissMs = 1.25;
+    static constexpr double kMarginMs = 2.5;
+    static constexpr double kCapMs = 10.5;
+    static constexpr double kSingleStepCapMs = 10.5;
+    static constexpr double kHardNearMissMs = 0.75;
+    static constexpr double kSoftNearMissMs = 1.75;
     static constexpr double kNearMissMs = kHardNearMissMs;
     static constexpr uint32_t kCooldownPasses = 30U;
 
-    static constexpr double kRenderMarginMs = 2.0;
-    static constexpr double kRenderMinSafeSlackMs = 1.5;
-    static constexpr double kMaxCrossBoundaryMs = 5.0;
+    static constexpr double kRenderMarginMs = 3.0;
+    static constexpr double kRenderMinSafeSlackMs = 2.5;
+    static constexpr double kMaxCrossBoundaryMs = 4.0;
     static constexpr double kTotalDelayCapMs = 16.0;
     static constexpr uint32_t kRenderCooldownPasses = 60U;
 

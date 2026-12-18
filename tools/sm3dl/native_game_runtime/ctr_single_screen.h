@@ -89,11 +89,12 @@ struct CtrTitleParallaxConfig {
 //   "<positive float>" -> custom sway amplitude clamped to [0, 1.5]
 [[nodiscard]] CtrTitleParallaxConfig ParseCtrTitleParallaxConfig(std::string_view text) noexcept;
 
-inline constexpr float kStarMedalPulseDurationMs = 260.0F;
+inline constexpr float kStarMedalPulseDurationMs = 280.0F;
+inline constexpr float kStarMedalPulseAttackMs = 75.0F;
 
-// Sub-pixel scale curve for a repeat collectible-medal HUD pulse: peaks at
-// 1.32x with fast attack / smooth settle over 260 ms, clamping to 1.0 outside
-// (0, 260) and on NaN/Inf even under -ffast-math.
+// Sub-pixel scale curve for a repeat collectible-medal HUD pulse: fast 75 ms
+// pop-up to 1.42x peak followed by a smooth 205 ms ease-out settle over 280 ms,
+// clamping to 1.0 outside (0, 280) and on NaN/Inf even under -ffast-math.
 [[nodiscard]] inline float ComputeStarMedalPulseScale(float elapsedMs) noexcept {
     const uint32_t bits = std::bit_cast<uint32_t>(elapsedMs);
     if ((bits & 0x7F800000U) == 0x7F800000U) {
@@ -103,8 +104,14 @@ inline constexpr float kStarMedalPulseDurationMs = 260.0F;
         return 1.0F;
     }
     constexpr float kPi = 3.14159265358979323846F;
-    const float t = elapsedMs / kStarMedalPulseDurationMs;
-    return 1.0F + 0.32F * std::sin(kPi * std::pow(t, 0.75F));
+    constexpr float kPeakGain = 0.42F;
+    if (elapsedMs <= kStarMedalPulseAttackMs) {
+        const float u = elapsedMs / kStarMedalPulseAttackMs;
+        return 1.0F + kPeakGain * std::sin(kPi * 0.5F * u);
+    }
+    const float u = (elapsedMs - kStarMedalPulseAttackMs) /
+                    (kStarMedalPulseDurationMs - kStarMedalPulseAttackMs);
+    return 1.0F + kPeakGain * 0.5F * (1.0F + std::cos(kPi * u));
 }
 
 struct CtrStarMedalSlotRect {
@@ -515,6 +522,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     uint8_t mPauseScrimHoldFrames = 0U;
     CtrSingleScreenScene mPauseScrimOrigin = CtrSingleScreenScene::Unknown;
     bool mPauseScrimSubmittedThisFrame = false;
+    bool mUpperRawCopySeenThisFrame = false;
     void EmitPauseScrimBeforeUpper2d(const Sm3dlPicaDecodedDrawState& upperState);
     void RefineUpperPlacement(const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper,
                               bool hideUpperHud, float hudScale, bool stretched,

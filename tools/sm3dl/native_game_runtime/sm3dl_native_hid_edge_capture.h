@@ -9,10 +9,13 @@
 //    when a host frame completes a guest step, so 30 Hz titles hold edges across
 //    their non-step VBlank automatically while 60 Hz titles commit every VBlank).
 //    - Never drops a brief tap (0 -> 1 -> 0) between steps.
-//    - Never drops a rapid mash (1 -> 0 -> 1) between steps: injects a clean 0
-//      release edge on the current step while keeping the pending rise so the
-//      next step immediately delivers 1 (up to Nyquist 15 Hz on 30 Hz titles
-//      and 30 Hz on 60 Hz titles).
+//    - Never drops a rapid mash (1 -> 0 -> 1) between steps: when hid:USER
+//      emits >= 2 sub-step ring samples per refresh, PendingRePressMask lets
+//      the host inject 0 on earlier ring entries and 1 on the final entry so
+//      every 30 Hz step observes a fresh rising edge (33.3 ms cycle = 30 Hz);
+//      when < 2 ring samples are available, ResolveForRefresh falls back to
+//      injecting a clean 0 release on the current step while keeping the
+//      pending rise armed for the next step (15 Hz on 30 Hz titles).
 //    - Leaves continuous holds (1, 1, 1, ...) and releases (1 -> 0) untouched.
 // 2. ExtractChronologicalFifoEdges:
 //    Scans a newest-first 16-entry hardware FIFO ring (samplingNumber, buttons)
@@ -58,6 +61,17 @@ class StepButtonEdgeLatch {
         // (1 -> 0 -> 1), emit 0 this step so the guest observes the release edge.
         const uint32_t outFromOne = wasOne & physicalNow & ~mPendingFall;
         return passthrough | outFromZero | outFromOne;
+    }
+
+    // Eligible bits last delivered as 1 that are physically pressed again after
+    // an intervening release (1 -> 0 -> 1). When hid:USER writes >= 2 ring
+    // entries in the current refresh, the host injects 0 on earlier entries and
+    // 1 on the final entry, then commits 1 so consecutive 30 Hz steps each
+    // observe a fresh rising edge (33.3 ms cycle instead of 66.7 ms).
+    [[nodiscard]] uint32_t PendingRePressMask(uint32_t physicalNow,
+                                              uint32_t eligibleMask) const noexcept {
+        const uint32_t wasOne = eligibleMask & mLastStepDelivered;
+        return wasOne & physicalNow & mPendingFall;
     }
 
     void CommitStep(uint32_t deliveredMask, uint32_t eligibleMask) noexcept {
@@ -262,6 +276,7 @@ struct HidEdgeCaptureRuntime {
     uint32_t LastRawPhysicalButtons = 0U;
     uint32_t LastNonPadButtons = 0U;
     uint32_t LastDeliveredButtons = 0U;
+    uint32_t LastSubStepRePressMask = 0U;
     uint32_t LastEligibleMask = 0U;
     std::array<uint32_t, FifoEdgeExtractResult::kMaxSubFrameSamples> SubFrameButtons{};
     size_t SubFrameCount = 0U;
@@ -272,6 +287,7 @@ struct HidEdgeCaptureRuntime {
         LastRawPhysicalButtons = physicalNow;
         LastNonPadButtons = 0U;
         LastDeliveredButtons = physicalNow;
+        LastSubStepRePressMask = 0U;
         LastEligibleMask = 0U;
         SubFrameCount = 0U;
         ConsecutiveNonStepRefreshes = 0U;

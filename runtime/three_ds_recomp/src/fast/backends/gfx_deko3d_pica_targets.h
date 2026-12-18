@@ -78,6 +78,14 @@ struct PicaTarget {
     // runs strictly on 3D geometry before 2D HUD/menus/text are drawn on top.
     bool Saw3dDrawSinceClear = false;
     bool FxaaAppliedSinceClear = false;
+    // Lazily allocated alternate colour surface for zero-blit ping-pong FXAA.
+    DkMemBlock FxaaAltMemory = nullptr;
+    DkImage FxaaAltColor{};
+    DkImageView FxaaAltView{};
+    uint32_t FxaaAltSlot = PicaResources::kMaxImages;
+    uint64_t FxaaAltBytes = 0U;
+    uint32_t FxaaAltWidth = 0U;
+    uint32_t FxaaAltHeight = 0U;
 };
 
 struct PicaDepthTarget {
@@ -155,6 +163,7 @@ class PicaTargets {
     // The colour/depth surfaces of a key, created (and cleared like GL: colour
     // 0, depth 1, stencil 0) on first use; nullptr when the memory ran out.
     PicaTarget* Get(const PicaColorTargetKey& key, bool* created);
+    bool EnsureFxaaAlt(PicaTarget& target);
     PicaDepthTarget* GetDepth(const PicaDepthTargetKey& key, bool* created);
     PicaDepthTarget* FindDepth(const PicaDepthTargetKey& key);
     void BumpTargetWrite(PicaTarget& target) noexcept {
@@ -256,6 +265,7 @@ class PicaTargets {
         uint64_t LastUsedFrame = 0;
     };
     void DestroyTarget(PicaTarget& target) noexcept;
+    uint64_t RetireTarget(PicaTarget& target);
     void DestroyDepthTarget(PicaDepthTarget& depth) noexcept;
     void RebuildColorAddressFilter() noexcept;
     void EvictIdleTargets();

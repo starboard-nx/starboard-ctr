@@ -862,6 +862,15 @@ void TestTransferAndScanout() {
   Require(Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(true) reports installed pack");
   Fast::Deko3d::SetTexturePackDetected(false);
   Require(!Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(false) clears installed pack flag");
+  Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost defaults to off");
+  Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 2U, "normal pack resolves/frame is 2");
+  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (4ULL << 20), "normal replacement bytes/frame is 4 MiB");
+  Fast::Deko3d::SetTexturePackLivePreviewBoost(true);
+  Require(Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns on");
+  Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 32U, "boosted pack resolves/frame is 32");
+  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (32ULL << 20), "boosted replacement bytes/frame is 32 MiB");
+  Fast::Deko3d::SetTexturePackLivePreviewBoost(false);
+  Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns off cleanly");
   // Padded 256x416 transfer cropped to (0, 16, 240, 400) at 4x scale (1024x1664).
   const auto croppedFlipUv = PlanPicaScanoutUv(true, 1024, 1664, 1024, 1664, 256, 416, 0, 16, 240, 400);
   Require(croppedFlipUv.Flip == 1.0F && croppedFlipUv.OffsetU == 0.0F && croppedFlipUv.OffsetV == 0.0F &&
@@ -1167,6 +1176,7 @@ void TestUiPlan() {
 // submitted parts left out.
 void TestEarlySubmit() {
   using namespace Fast::Deko3d;
+  Require(kEarlySubmitDefaultDraws == 96U, "default early submit part size is 96 draws");
   Require(ParseEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws,
           "no file: on by default with default part size");
   Require(ParseEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws,
@@ -1234,10 +1244,11 @@ void TestEarlySubmit() {
   // more draws than the parts cover, the parts grow so that they spread over
   // the frame; a frame of the previous frame's size never needs a 13th part.
   Require(EarlySubmitPartDraws(0U, 5000U) == 0U, "off stays off");
-  Require(EarlySubmitPartDraws(32U, 0U) == 32U && EarlySubmitPartDraws(32U, 300U) == 32U,
+  Require(EarlySubmitPartDraws(96U, 0U) == 96U && EarlySubmitPartDraws(96U, 900U) == 96U &&
+              EarlySubmitPartDraws(32U, 0U) == 32U && EarlySubmitPartDraws(32U, 300U) == 32U,
           "the configured size while the parts cover the frame");
-  for (const uint32_t draws : {1U, 31U, 32U, 384U, 415U, 416U, 417U, 1000U, 5000U, 100000U}) {
-    for (const uint32_t configured : {4U, 32U, 512U}) {
+  for (const uint32_t draws : {1U, 31U, 32U, 95U, 96U, 384U, 415U, 416U, 417U, 1000U, 5000U, 100000U}) {
+    for (const uint32_t configured : {4U, 32U, 96U, 512U}) {
       const uint32_t perPart = EarlySubmitPartDraws(configured, draws);
       Require(perPart >= configured, "never smaller than configured");
       Require(draws / perPart <= kEarlySubmitMaxPartsPerFrame, "the parts cover the frame");

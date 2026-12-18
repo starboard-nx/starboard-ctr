@@ -6,6 +6,7 @@
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_a32_dsp_hle.h"
 #include "sm3dl_native_a32_guest_state_dump.h"
+#include "sm3dl_native_hid_edge_capture.h"
 #include "sm3dl_native_pica_frontend.h"
 #include "sm3dl_native_pica_gx_worker.h"
 #include "starboard_title_hooks.h"
@@ -5132,6 +5133,186 @@ int main() {
                     b2 == 0U && a2 == 0U && r2 == 0U &&
                     b3 == 0U && a3 == 0U && r3 == 0U,
                 "empty sub-frame history did not preserve exact legacy HID ring cadence");
+
+        // 60 Hz sub-step HID ring rapid-mash injection: doubles rapid-mash
+        // throughput on 30 Hz titles from 15 Hz (66.7 ms) to 30 Hz (33.3 ms)
+        // by injecting 0 on earlier ring entries and 1 on the final entry
+        // whenever pendingPadSamples >= 2U, while preserving the 2-step
+        // fallback when pendingPadSamples < 2U.
+        const uint32_t aButton =
+            NativeA32HidButtonMask(NativeA32HidButton::A);
+        const uint32_t bButton =
+            NativeA32HidButtonMask(NativeA32HidButton::B);
+        const uint32_t eligibleButtons =
+            ThreeDsRecomp::Input::kStandardHidButtonMask &
+            ~NativeA32HidButtonMask(NativeA32HidButton::Start);
+        StepButtonEdgeLatch mashLatch;
+
+        // Step 1: initial Y press across 2 HID ring samples -> final entry = Y,
+        // additions = Y, committed as 1.
+        mashLatch.ObservePoll(yButton, yButton, 0U);
+        const uint32_t step1Resolved =
+            mashLatch.ResolveForRefresh(yButton, eligibleButtons);
+        Require(step1Resolved == yButton &&
+                    mashLatch.PendingRePressMask(yButton, eligibleButtons) == 0U,
+                "step 1 initial press should resolve Y with zero re-press mask");
+        const uint32_t step1Start = host.HidRuntimeProfile().NextPadIndex;
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks * 2U);
+        NativeA32HidState step1Hid{};
+        step1Hid.Buttons = step1Resolved;
+        const auto step1Update = host.AdvanceHidToCurrentTick(memory, step1Hid);
+        Require(step1Update.Status == NativeA32CtrHidUpdateStatus::Updated &&
+                    step1Update.SamplesWritten == 2U &&
+                    readPadEntry(step1Start + 0U, b0, a0, r0) &&
+                    readPadEntry(step1Start + 1U, b1, a1, r1) &&
+                    memory.Read32(0x1000201CU, &curState) &&
+                    b0 == yButton && a0 == yButton && r0 == 0U &&
+                    b1 == yButton && a1 == 0U && r1 == 0U &&
+                    curState == yButton,
+                "step 1 initial press did not populate HID ring cleanly");
+        mashLatch.CommitStep(step1Resolved, eligibleButtons);
+
+        // Step 2: rapid 1 -> 0 -> 1 mash between steps with 2 ring samples ->
+        // entry 0 carries 0 release (removals = Y), entry 1 carries Y re-press
+        // (additions = Y, curState = Y), and CommitStep commits 1!
+        mashLatch.ObservePoll(yButton, yButton, yButton);
+        const uint32_t step2Repress =
+            mashLatch.PendingRePressMask(yButton, eligibleButtons);
+        const uint32_t step2Early =
+            mashLatch.ResolveForRefresh(yButton, eligibleButtons);
+        const uint32_t step2Final = step2Early | step2Repress;
+        Require(step2Repress == yButton && step2Early == 0U && step2Final == yButton,
+                "step 2 rapid mash must report Y pending re-press");
+        const uint32_t step2Start = host.HidRuntimeProfile().NextPadIndex;
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks * 2U);
+        NativeA32HidState step2Hid{};
+        step2Hid.Buttons = step2Final;
+        const std::array<uint32_t, 1> step2SubHistory{step2Final & ~step2Repress};
+        const auto step2Update = host.AdvanceHidToCurrentTick(
+            memory, step2Hid, {}, step2SubHistory);
+        Require(step2Update.Status == NativeA32CtrHidUpdateStatus::Updated &&
+                    step2Update.SamplesWritten == 2U &&
+                    readPadEntry(step2Start + 0U, b0, a0, r0) &&
+                    readPadEntry(step2Start + 1U, b1, a1, r1) &&
+                    memory.Read32(0x1000201CU, &curState) &&
+                    b0 == 0U && a0 == 0U && r0 == yButton &&
+                    b1 == yButton && a1 == yButton && r1 == 0U &&
+                    curState == yButton,
+                "step 2 rapid mash did not inject 0 then Y rising edge in 60 Hz ring");
+        mashLatch.CommitStep(step2Final, eligibleButtons);
+
+        // Step 3: immediate consecutive 1 -> 0 -> 1 mash on the very next 30 Hz
+        // step, even with a multi-button 200 Hz history where A changes first:
+        // entry 0 MUST still clear Y (removals = Y) and entry 1 MUST emit a
+        // fresh Y rising edge (additions = Y)!
+        mashLatch.ObservePoll(yButton, yButton, yButton);
+        const uint32_t step3Repress =
+            mashLatch.PendingRePressMask(yButton, eligibleButtons);
+        const uint32_t step3Final =
+            mashLatch.ResolveForRefresh(yButton, eligibleButtons) | step3Repress;
+        Require(step3Repress == yButton && step3Final == yButton,
+                "step 3 consecutive rapid mash must again report Y pending re-press");
+        const uint32_t step3Start = host.HidRuntimeProfile().NextPadIndex;
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks * 2U);
+        NativeA32HidState step3Hid{};
+        step3Hid.Buttons = step3Final;
+        const std::array<uint32_t, 4> step3MultiButtonHistory{
+            yButton | aButton, yButton, 0U, yButton};
+        const auto step3Update = host.AdvanceHidToCurrentTick(
+            memory, step3Hid, {}, step3MultiButtonHistory);
+        Require(step3Update.Status == NativeA32CtrHidUpdateStatus::Updated &&
+                    step3Update.SamplesWritten == 2U &&
+                    readPadEntry(step3Start + 0U, b0, a0, r0) &&
+                    readPadEntry(step3Start + 1U, b1, a1, r1) &&
+                    memory.Read32(0x1000201CU, &curState) &&
+                    (b0 & yButton) == 0U && (r0 & yButton) == yButton &&
+                    b1 == yButton && (a1 & yButton) == yButton &&
+                    curState == yButton,
+                "step 3 consecutive rapid mash did not emit fresh 0 -> Y rising edge");
+        mashLatch.CommitStep(step3Final, eligibleButtons);
+
+        // Step 4: 4-sample ring burst while holding B continuously and mashing Y:
+        // B stays 1 across all 4 ring entries while Y drops to 0 on entries 0..2
+        // and rises back to 1 with additions = Y on final entry 3.
+        mashLatch.ObservePoll(yButton | bButton, bButton, 0U);
+        const uint32_t step4Init =
+            mashLatch.ResolveForRefresh(yButton | bButton, eligibleButtons);
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks);
+        NativeA32HidState holdBState{};
+        holdBState.Buttons = step4Init;
+        (void)host.AdvanceHidToCurrentTick(memory, holdBState);
+        mashLatch.CommitStep(step4Init, eligibleButtons);
+
+        mashLatch.ObservePoll(yButton | bButton, yButton, yButton);
+        const uint32_t step4Repress =
+            mashLatch.PendingRePressMask(yButton | bButton, eligibleButtons);
+        const uint32_t step4Final =
+            mashLatch.ResolveForRefresh(yButton | bButton, eligibleButtons) | step4Repress;
+        Require(step4Repress == yButton && step4Final == (yButton | bButton),
+                "mashing Y while holding B must only mark Y for sub-step re-press");
+        const uint32_t step4Start = host.HidRuntimeProfile().NextPadIndex;
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks * 4U);
+        NativeA32HidState step4Hid{};
+        step4Hid.Buttons = step4Final;
+        const std::array<uint32_t, 3> step4History{
+            yButton | bButton, bButton, yButton | bButton};
+        const auto step4Update = host.AdvanceHidToCurrentTick(
+            memory, step4Hid, {}, step4History);
+        Require(step4Update.Status == NativeA32CtrHidUpdateStatus::Updated &&
+                    step4Update.SamplesWritten == 4U &&
+                    readPadEntry(step4Start + 0U, b0, a0, r0) &&
+                    readPadEntry(step4Start + 1U, b1, a1, r1) &&
+                    readPadEntry(step4Start + 2U, b2, a2, r2) &&
+                    readPadEntry(step4Start + 3U, b3, a3, r3) &&
+                    memory.Read32(0x1000201CU, &curState) &&
+                    b0 == bButton && a0 == 0U && r0 == yButton &&
+                    b1 == bButton && a1 == 0U && r1 == 0U &&
+                    b2 == bButton && a2 == 0U && r2 == 0U &&
+                    b3 == (yButton | bButton) && a3 == yButton && r3 == 0U &&
+                    curState == (yButton | bButton),
+                "4-sample rapid mash of Y while holding B disturbed B or missed Y edge");
+        mashLatch.CommitStep(step4Final, eligibleButtons);
+
+        // Step 5-6: single-sample fallback (pendingPadSamples == 1U < 2U) keeps
+        // the 2-step 0 then 1 behavior cleanly without dropping the mash.
+        mashLatch.ObservePoll(yButton | bButton, yButton, yButton);
+        const uint32_t step5Fallback =
+            mashLatch.ResolveForRefresh(yButton | bButton, eligibleButtons);
+        Require(step5Fallback == bButton,
+                "single-sample fallback must emit 0 for mashed Y while keeping B held");
+        const uint32_t step5Start = host.HidRuntimeProfile().NextPadIndex;
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks);
+        NativeA32HidState step5Hid{};
+        step5Hid.Buttons = step5Fallback;
+        const auto step5Update = host.AdvanceHidToCurrentTick(
+            memory, step5Hid, {}, step4History);
+        Require(step5Update.Status == NativeA32CtrHidUpdateStatus::Updated &&
+                    step5Update.SamplesWritten == 1U &&
+                    readPadEntry(step5Start + 0U, b0, a0, r0) &&
+                    b0 == bButton && a0 == 0U && r0 == yButton,
+                "single-sample fallback did not write clean Y release");
+        mashLatch.CommitStep(step5Fallback, eligibleButtons);
+
+        mashLatch.ObservePoll(yButton | bButton, 0U, 0U);
+        const uint32_t step6Recovery =
+            mashLatch.ResolveForRefresh(yButton | bButton, eligibleButtons);
+        Require(step6Recovery == (yButton | bButton),
+                "step after single-sample fallback must immediately restore Y");
+        const uint32_t step6Start = host.HidRuntimeProfile().NextPadIndex;
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks);
+        NativeA32HidState step6Hid{};
+        step6Hid.Buttons = step6Recovery;
+        const auto step6Update = host.AdvanceHidToCurrentTick(memory, step6Hid);
+        Require(step6Update.Status == NativeA32CtrHidUpdateStatus::Updated &&
+                    step6Update.SamplesWritten == 1U &&
+                    readPadEntry(step6Start + 0U, b0, a0, r0) &&
+                    b0 == (yButton | bButton) && a0 == yButton && r0 == 0U,
+                "step after single-sample fallback did not emit Y rising edge");
+        mashLatch.CommitStep(step6Recovery, eligibleButtons);
+
+        // Return HID ring to 0 before subsequent motion/sensor tests.
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks);
+        (void)host.AdvanceHidToCurrentTick(memory, NativeA32HidState{});
     }
 
     Require(memory.Write32(0x1FF82080, 0x00110000),

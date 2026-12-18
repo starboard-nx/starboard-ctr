@@ -1265,6 +1265,7 @@ class AzaharTexturePackRuntime::Impl {
         mHasAutoHashTextures = false;
         mMaterialIndex.clear();
         mReplacementCache.clear();
+        SyncLoadedTexturesLocked();
         mMaterialCache.clear();
         mPendingLoadGenerations.clear();
         mPendingMaterialGenerations.clear();
@@ -1292,6 +1293,7 @@ class AzaharTexturePackRuntime::Impl {
         BumpGenerationLocked();
         ++mMaterialRevision;
         mReplacementCache.clear();
+        SyncLoadedTexturesLocked();
         mMaterialCache.clear();
         mPendingLoadGenerations.clear();
         mPendingMaterialGenerations.clear();
@@ -1325,6 +1327,7 @@ class AzaharTexturePackRuntime::Impl {
         BumpGenerationLocked();
         ++mMaterialRevision;
         mReplacementCache.clear();
+        SyncLoadedTexturesLocked();
         mMaterialCache.clear();
         mPendingLoadGenerations.clear();
         mPendingMaterialGenerations.clear();
@@ -1544,6 +1547,7 @@ class AzaharTexturePackRuntime::Impl {
             job.Texture.UseNewHash = chosenUseNewHash;
             mLoadJobs.push_back(std::move(job));
             ++mPendingLoads;
+            SyncPendingLoadsLocked();
             mWorkAvailable.notify_one();
         }
         return PollLocked(lookupHash);
@@ -1557,6 +1561,7 @@ class AzaharTexturePackRuntime::Impl {
     void ReleaseCachedReplacement(uint64_t hash) {
         std::scoped_lock lock(mMutex);
         mReplacementCache.erase(hash);
+        SyncLoadedTexturesLocked();
     }
 
     AzaharMaterialResolveResult ResolveMaterialOrQueue(uint64_t hash, uint64_t expectedGeneration) {
@@ -1602,6 +1607,7 @@ class AzaharTexturePackRuntime::Impl {
             mPendingMaterialGenerations.emplace(lookupHash, mGeneration);
             mLoadJobs.push_back(std::move(job));
             ++mPendingLoads;
+            SyncPendingLoadsLocked();
             mWorkAvailable.notify_one();
         }
         if (cached != mMaterialCache.end())
@@ -1655,8 +1661,17 @@ class AzaharTexturePackRuntime::Impl {
     bool PackUsesNewHash() const noexcept {
         return mUseNewHashAtomic.load(std::memory_order_acquire);
     }
+    bool PackHasLegacyTextures() const noexcept {
+        return mHasLegacyTexturesAtomic.load(std::memory_order_acquire);
+    }
     bool HasIndexedTextures() const noexcept {
         return mHasIndexedTexturesAtomic.load(std::memory_order_acquire);
+    }
+    uint64_t LoadedTexturesCount() const noexcept {
+        return mLoadedTexturesAtomic.load(std::memory_order_acquire);
+    }
+    bool HasPendingLoads() const noexcept {
+        return mHasPendingLoadsAtomic.load(std::memory_order_acquire);
     }
     std::vector<AzaharMaterialCatalogEntry> MaterialCatalog() const {
         std::scoped_lock lock(mMutex);
@@ -1675,6 +1690,7 @@ class AzaharTexturePackRuntime::Impl {
         std::scoped_lock lock(mMutex);
         mLoadJobs.push_back(std::move(job));
         ++mPendingLoads;
+        SyncPendingLoadsLocked();
         mWorkAvailable.notify_one();
         return result;
     }
@@ -1718,6 +1734,12 @@ class AzaharTexturePackRuntime::Impl {
     void BumpGenerationLocked() noexcept {
         ++mGeneration;
         mGenerationAtomic.store(mGeneration, std::memory_order_release);
+    }
+    void SyncLoadedTexturesLocked() noexcept {
+        mLoadedTexturesAtomic.store(static_cast<uint64_t>(mReplacementCache.size()), std::memory_order_release);
+    }
+    void SyncPendingLoadsLocked() noexcept {
+        mHasPendingLoadsAtomic.store(mPendingLoads != 0U, std::memory_order_release);
     }
 
     void ReorderDiscoveredPacksLocked() {
@@ -1860,6 +1882,7 @@ class AzaharTexturePackRuntime::Impl {
                     }
                     return winner == nullptr || winner->Path != entry.second->SourcePath;
                 });
+                SyncLoadedTexturesLocked();
                 std::erase_if(mMaterialCache, [&](const auto& entry) {
                     const auto it = mMaterialIndex.find(entry.first);
                     return it == mMaterialIndex.end() || it->second.UseNewHash != entry.second->Identity.UseNewHash;
@@ -1909,6 +1932,7 @@ class AzaharTexturePackRuntime::Impl {
             job.EditorImage->set_value(std::move(result));
             std::scoped_lock lock(mMutex);
             --mPendingLoads;
+            SyncPendingLoadsLocked();
             mIdle.notify_all();
             return;
         }
@@ -1953,6 +1977,7 @@ class AzaharTexturePackRuntime::Impl {
                 if (job.Generation == mGeneration && mConfiguration.LoadCustomTextures) {
                     if (material && material->ColorReplacement && job.Material->BaseColorTexture.empty()) {
                         mReplacementCache.insert_or_assign(job.Hash, material->ColorReplacement);
+                        SyncLoadedTexturesLocked();
                     }
                     if (material) {
                         mMaterialCache.insert_or_assign(job.Hash, std::move(material));
@@ -1970,6 +1995,7 @@ class AzaharTexturePackRuntime::Impl {
                 if (job.Generation == mGeneration && mConfiguration.LoadCustomTextures) {
                     if (replacement) {
                         mReplacementCache.insert_or_assign(job.Hash, std::move(replacement));
+                        SyncLoadedTexturesLocked();
                     }
                     if (!failure.empty()) {
                         mFailedLoadHashes.insert_or_assign(job.Hash, job.UseNewHash);
@@ -1980,6 +2006,7 @@ class AzaharTexturePackRuntime::Impl {
             }
         }
         --mPendingLoads;
+        SyncPendingLoadsLocked();
         mIdle.notify_all();
     }
     void WorkerMain() {
@@ -2020,6 +2047,7 @@ class AzaharTexturePackRuntime::Impl {
                     mLoadJobs.pop_front();
                     if (!load.EditorImage && load.Generation != mGeneration) {
                         --mPendingLoads;
+                        SyncPendingLoadsLocked();
                         mIdle.notify_all();
                         continue;
                     }
@@ -2066,6 +2094,8 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<bool> mHasLegacyTexturesAtomic{false};
     std::atomic<bool> mHasIndexedTexturesAtomic{false};
     std::atomic<uint64_t> mGenerationAtomic{1U};
+    std::atomic<uint64_t> mLoadedTexturesAtomic{0U};
+    std::atomic<bool> mHasPendingLoadsAtomic{false};
     std::atomic<bool> mHasHashAliasesAtomic{false};
     std::vector<AzaharTextureHashAlias> mHashAliases;
     uint64_t mGeneration = 1U, mRebuildSerial = 0U;
@@ -2184,12 +2214,24 @@ bool AzaharTexturePackRuntime::PackUsesNewHash() const noexcept {
     return mImpl->PackUsesNewHash();
 }
 
+bool AzaharTexturePackRuntime::PackHasLegacyTextures() const noexcept {
+    return mImpl->PackHasLegacyTextures();
+}
+
 bool AzaharTexturePackRuntime::HasIndexedTextures() const noexcept {
     return mImpl->HasIndexedTextures();
 }
 
 uint64_t AzaharTexturePackRuntime::PackGeneration() const noexcept {
     return mImpl->PackGeneration();
+}
+
+uint64_t AzaharTexturePackRuntime::LoadedTexturesCount() const noexcept {
+    return mImpl->LoadedTexturesCount();
+}
+
+bool AzaharTexturePackRuntime::HasPendingLoads() const noexcept {
+    return mImpl->HasPendingLoads();
 }
 
 void AzaharTexturePackRuntime::WaitForPendingDumps() {

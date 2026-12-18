@@ -476,6 +476,7 @@ NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
             mHidScheduleInitialized = true;
         }
         uint32_t pendingPadSamples = 0U;
+        uint32_t repressMask = 0U;
         if (!subFrameButtonHistory.empty()) {
             for (uint64_t tick = mNextHidPadTick; tick <= mSystemTicks;) {
                 ++pendingPadSamples;
@@ -484,6 +485,15 @@ NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
                     break;
                 }
                 tick += HidPadUpdateTicks;
+            }
+            if (pendingPadSamples >= 2U) {
+                uint32_t subFrameLowMask = 0U;
+                for (const uint32_t sampleButtons : subFrameButtonHistory) {
+                    subFrameLowMask |= ~sampleButtons;
+                }
+                repressMask = mHidRuntimeProfile.LastButtons & state.Buttons &
+                              ThreeDsRecomp::Input::kStandardHidButtonMask &
+                              subFrameLowMask;
             }
         }
         uint32_t sampleIndex = 0U;
@@ -515,6 +525,13 @@ NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
                             }
                         }
                     }
+                }
+                // For any rapid 1 -> 0 -> 1 re-press across >= 2 ring samples,
+                // keep the re-pressed bits cleared in earlier entries (sample 0
+                // emits the release edge) so the final entry cleanly delivers
+                // the 0 -> 1 rising edge in additions and current state.
+                if (repressMask != 0U) {
+                    chosenButtons &= ~repressMask;
                 }
                 prevSubButtons = chosenButtons;
                 subSampleState = state;

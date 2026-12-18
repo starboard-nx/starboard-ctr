@@ -58,11 +58,11 @@ class CtrDockedTouchNav {
     static constexpr int16_t kStickReleaseDeadzone = 40;
 
     // Hardware-calibrated lower-screen focus indicator offsets/clips:
-    // - FileSelect [i] buttons nudge left and up (-2, -2 px) off drop shadow.
+    // - FileSelect [i] buttons are centered (0, 0 px).
     // - FileInfo Copy / Erase / Back nudge up (-2.4 / -2.5 px) off drop shadow.
     // - FileInfo Mii portrait nudges down (+2.5 px) to hug the yellow frame.
-    static constexpr float kFileSlotFocusOffsetX = -2.0F;
-    static constexpr float kFileSlotFocusOffsetY = -2.0F;
+    static constexpr float kFileSlotFocusOffsetX = 0.0F;
+    static constexpr float kFileSlotFocusOffsetY = 0.0F;
     static constexpr CtrLowerScreenRect kFileInfoCopyClipLower{5.0F, 2.6F, 155.0F, 42.6F};
     static constexpr CtrLowerScreenRect kFileInfoEraseClipLower{165.0F, 2.6F, 315.0F, 42.6F};
     static constexpr CtrLowerScreenRect kFileInfoMiiClipLower{32.0F, 65.5F, 113.0F, 146.5F};
@@ -607,6 +607,75 @@ class CtrDockedTouchNav {
         }
     }
 
+    void QueueNativeSlotSync(int targetSlot, int prevTargetSlot, int highlightedSlot) noexcept {
+        if (targetSlot < 0) return;
+        if (mPendingDirSteps != 0) {
+            if (mDirStepGapRemaining > 0U) {
+                const int guestNow =
+                    (prevTargetSlot >= 0) ? (prevTargetSlot - mPendingDirSteps) : highlightedSlot;
+                mDesiredNativeSlot = targetSlot;
+                if (guestNow < 0) {
+                    mPendingDirSteps = 0;
+                    mDirStepHoldRemaining = 0U;
+                    mDirStepGapRemaining = 0U;
+                    return;
+                }
+                mPendingDirSteps = targetSlot - guestNow;
+                if (mPendingDirSteps == 0) {
+                    mDirStepHoldRemaining = 0U;
+                    mDirStepGapRemaining = 0U;
+                    mFileSelectNativeSlot = targetSlot;
+                    mLastKnownFileSelectSlot = targetSlot;
+                }
+                return;
+            }
+            if (mDirStepHoldRemaining > 0U) {
+                const int inFlightDir = (mPendingDirSteps > 0) ? 1 : -1;
+                const int guestAfterHold =
+                    (prevTargetSlot >= 0)
+                        ? (prevTargetSlot - (mPendingDirSteps - inFlightDir))
+                        : ((highlightedSlot >= 0) ? (highlightedSlot + inFlightDir) : -1);
+                mDesiredNativeSlot = targetSlot;
+                if (guestAfterHold < 0) {
+                    mPendingDirSteps = 0;
+                    mDirStepHoldRemaining = 0U;
+                    mDirStepGapRemaining = 0U;
+                    return;
+                }
+                const int remainingAfterHold = targetSlot - guestAfterHold;
+                if (remainingAfterHold == 0) {
+                    mPendingDirSteps = inFlightDir;
+                } else if ((remainingAfterHold > 0) == (inFlightDir > 0)) {
+                    mPendingDirSteps = inFlightDir + remainingAfterHold;
+                } else {
+                    mFileSelectNativeSlot = std::clamp(guestAfterHold, 0, 2);
+                    mPendingDirSteps = remainingAfterHold;
+                    mDirStepHoldRemaining = 0U;
+                    mDirStepGapRemaining = kDirStepGapRefreshes;
+                }
+                return;
+            }
+        }
+        const int nativeNow =
+            (mFileSelectNativeSlot >= 0)
+                ? mFileSelectNativeSlot
+                : ((highlightedSlot >= 0) ? highlightedSlot : mLastKnownFileSelectSlot);
+        mDesiredNativeSlot = targetSlot;
+        if (nativeNow >= 0 && targetSlot != nativeNow) {
+            mPendingDirSteps = targetSlot - nativeNow;
+            mDirStepHoldRemaining = kDirStepHoldRefreshes;
+            mDirStepGapRemaining = 0U;
+        } else {
+            mPendingDirSteps = 0;
+            mDirStepHoldRemaining = 0U;
+            mDirStepGapRemaining = 0U;
+            if (nativeNow >= 0) {
+                mFileSelectNativeSlot = nativeNow;
+                mLastKnownFileSelectSlot = nativeNow;
+            }
+        }
+    }
+
     void EmitPendingDirStep(ThreeDsRecomp::Input::InputFrame& input,
                             int highlightedSlot,
                             bool guestRefreshWillConsume,
@@ -619,6 +688,7 @@ class CtrDockedTouchNav {
                 mPendingDirSteps = 0;
                 mDirStepHoldRemaining = 0U;
                 mDirStepGapRemaining = 0U;
+                mFileSelectNativeSlot = mDesiredNativeSlot;
                 mLastKnownFileSelectSlot = mDesiredNativeSlot;
                 return;
             }
@@ -641,10 +711,15 @@ class CtrDockedTouchNav {
             if (guestRefreshWillConsume) {
                 --mDirStepHoldRemaining;
                 if (mDirStepHoldRemaining == 0U) {
-                    mPendingDirSteps += (mPendingDirSteps > 0) ? -1 : 1;
+                    const int stepDir = (mPendingDirSteps > 0) ? 1 : -1;
+                    if (mFileSelectNativeSlot >= 0) {
+                        mFileSelectNativeSlot = std::clamp(mFileSelectNativeSlot + stepDir, 0, 2);
+                    }
+                    mPendingDirSteps -= stepDir;
                     if (mPendingDirSteps != 0) {
                         mDirStepGapRemaining = kDirStepGapRefreshes;
                     } else {
+                        mFileSelectNativeSlot = mDesiredNativeSlot;
                         mLastKnownFileSelectSlot = mDesiredNativeSlot;
                     }
                 }
@@ -838,6 +913,9 @@ class CtrDockedTouchNav {
             currentSlot = firstPopulated;
             mTarget = FileSlotTarget(currentSlot);
         }
+        if (mPendingDirSteps == 0 && mFileSelectNativeSlot < 0 && highlightedSlot >= 0) {
+            mFileSelectNativeSlot = highlightedSlot;
+        }
 
         if (rightEdge || bEdge) {
             mFileSelectActive = false;
@@ -846,6 +924,9 @@ class CtrDockedTouchNav {
             mPulseSeconds = 0.0F;
             if (bEdge) {
                 mSwallowBUntilRelease = true;
+                mPendingDirSteps = 0;
+                mDirStepHoldRemaining = 0U;
+                mDirStepGapRemaining = 0U;
             }
             if (rightEdge) {
                 mSwallowDirUntilRelease = true;
@@ -854,22 +935,23 @@ class CtrDockedTouchNav {
                 mOpenGuardRefreshes = 0U;
             }
             consumeNav(0U);
-            // Moving Right from the left Details column lands on the vertically
-            // aligned Save slot (Top -> Save A, Middle -> Save B, Bottom -> Save C)
-            // by stepping the native Save cursor from mFileSelectNativeSlot to currentSlot.
+            // Moving Right from the left Details column lands instantaneously on the
+            // aligned Save slot (already live-synced on Up/Down). If a fast Down ->
+            // Right happened mid-sync or Left fell back from an empty row, finish
+            // any remaining synthetic steps cleanly.
             if (rightEdge) {
-                mDesiredNativeSlot = currentSlot;
-                if (mFileSelectNativeSlot >= 0 && currentSlot != mFileSelectNativeSlot) {
-                    mPendingDirSteps = currentSlot - mFileSelectNativeSlot;
-                    mDirStepHoldRemaining = kDirStepHoldRefreshes;
-                    mDirStepGapRemaining = 0U;
-                    EmitPendingDirStep(input, -1, guestRefreshWillConsume,
+                if (mPendingDirSteps == 0 || mDesiredNativeSlot != currentSlot) {
+                    QueueNativeSlotSync(currentSlot, mDesiredNativeSlot, highlightedSlot);
+                }
+                if (mPendingDirSteps != 0) {
+                    EmitPendingDirStep(input, highlightedSlot, guestRefreshWillConsume,
                                        maskUp, maskDown, maskDirections);
                 }
             }
             return EmitPendingTap(input, guestRefreshWillConsume);
         }
 
+        const int prevSlot = currentSlot;
         if (upEdge && !downEdge) {
             for (int s = currentSlot - 1; s >= 0; --s) {
                 if (slots[static_cast<size_t>(s)].Present) {
@@ -887,14 +969,26 @@ class CtrDockedTouchNav {
                 }
             }
         }
+        if (currentSlot != prevSlot) {
+            QueueNativeSlotSync(currentSlot, prevSlot, highlightedSlot);
+        }
 
         if (aEdge) {
             const auto& info = slots[static_cast<size_t>(currentSlot)];
             StartTap(24U, ClampTouchY(info.LowerBounds.CenterY()));
             mOpenGuardRefreshes = kOpenGuardRefreshes;
+            mPendingDirSteps = 0;
+            mDirStepHoldRemaining = 0U;
+            mDirStepGapRemaining = 0U;
         }
 
         consumeNav(0U);
+        // Emit live native bracket sync AFTER consumeNav so the synthetic Up/Down
+        // pulses reach the guest while the maroon cursor stays active in the [i] column.
+        if (mPendingDirSteps != 0 && mTapRemaining == 0U) {
+            EmitPendingDirStep(input, highlightedSlot, guestRefreshWillConsume,
+                               maskUp, maskDown, maskDirections);
+        }
         mFocusRect = slots[static_cast<size_t>(currentSlot)].PresentedRect;
         AdvancePulse(dtSeconds);
         return EmitPendingTap(input, guestRefreshWillConsume);

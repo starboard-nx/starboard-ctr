@@ -277,6 +277,25 @@ int main() {
                 "vtable[3] unpatched when vert/far return to 1.0");
         Require(mem.Words[build.FrustumProjVtableSlot3] == build.DoUpdateDeviceMatrixPc,
                 "original FrustumProjection::vtable[3] restored");
+
+        // Course extended far-clip (4.5x Normal -> 9000, 6.0x zoomed -> 12000) patches mFar cleanly.
+        for (const float extFar : {4.5F, 6.0F}) {
+            mem.Words[kFrustum + CtrWidescreenFrustum::kFrustumFarOffset] = std::bit_cast<uint32_t>(2000.0F);
+            hook.Update(mem, 16.0F / 15.0F, 1.0F, extFar);
+            Require(hook.GetStats().FrustumHookPatched &&
+                        std::fabs(hook.GetStats().FarFactor - extFar) < 1e-4F,
+                    "extended course farFactor accepted");
+            FakeGuestState extJudge{};
+            extJudge.r[13] = kStackTop - 16U;
+            extJudge.r[14] = build.GetDeviceProjRetPc;
+            mem.Words[extJudge.r[13] + 0U] = kClippingJudge;
+            mem.Words[extJudge.r[13] + 12U] = build.JudgeUpdateAfterProjPc;
+            Require(hook.ExecuteHook(CtrWidescreenFrustum::kAfterFrustumUpdatePc, extJudge, mem, &nextPc),
+                    "extended farFactor ClippingJudge call handled");
+            Require(std::fabs(std::bit_cast<float>(mem.Words[kFrustum + CtrWidescreenFrustum::kFrustumFarOffset]) -
+                              2000.0F * extFar) < 1e-1F,
+                    "extended farFactor writes expected mFar");
+        }
     }
 
     if (gFailures == 0) {

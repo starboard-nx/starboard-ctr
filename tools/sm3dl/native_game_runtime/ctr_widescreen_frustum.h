@@ -211,7 +211,7 @@ class CtrWidescreenFrustum {
     void Update(Memory& memory, float wideFactor, float vertFactor = 1.0F, float farFactor = 1.0F) {
         const bool wantHoriz = std::isfinite(wideFactor) && wideFactor > 1.0F && wideFactor <= 2.5F;
         const bool wantVert = std::isfinite(vertFactor) && vertFactor > 1.0F && vertFactor <= 2.5F;
-        const bool wantFar = std::isfinite(farFactor) && farFactor > 1.0F && farFactor <= 4.5F;
+        const bool wantFar = std::isfinite(farFactor) && farFactor > 1.0F && farFactor <= 6.5F;
         const bool wantActive = wantHoriz || wantVert || wantFar;
         const bool wantFrustumHook = wantVert || wantFar;
 

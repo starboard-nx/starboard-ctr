@@ -1187,6 +1187,7 @@ void CtrSingleScreenComposer::ResetPrediction() {
     mPauseScrimHoldFrames = 0U;
     mPauseScrimOrigin = CtrSingleScreenScene::Unknown;
     mPauseScrimSubmittedThisFrame = false;
+    mUpperRawCopySeenThisFrame = false;
     mScopeHudHideProgress = 0.0F;
     mScopeExitHoldFrames = 0U;
     mPublishedScopeHudProgress.store(0.0F, std::memory_order_relaxed);
@@ -1288,6 +1289,7 @@ void CtrSingleScreenComposer::Reset() {
     mPauseScrimHoldFrames = 0U;
     mPauseScrimOrigin = CtrSingleScreenScene::Unknown;
     mPauseScrimSubmittedThisFrame = false;
+    mUpperRawCopySeenThisFrame = false;
 
     ClearLowerElements();
     mLowerFadeMeasured = 0.0F;
@@ -4279,7 +4281,8 @@ bool CtrSingleScreenComposer::SamplesRawCopy(const Sm3dlPicaDecodedDrawState& st
 }
 
 void CtrSingleScreenComposer::EmitPauseScrimBeforeUpper2d(const Sm3dlPicaDecodedDrawState& upperState) {
-    if (mPauseScrimSubmittedThisFrame || !mCachedPauseScrimPacket.has_value() || mLastPauseScrimAlpha <= 0.01F) {
+    if (mPauseScrimSubmittedThisFrame || mUpperRawCopySeenThisFrame ||
+        !mCachedPauseScrimPacket.has_value() || mLastPauseScrimAlpha <= 0.01F) {
         return;
     }
     Sm3dlPicaDecodedDrawState scrimState = mCachedPauseScrimState;
@@ -4517,6 +4520,9 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
                                                 state.Textures[0].Height, coveredByWindow, effectiveScopeActive,
                                                 mResultTransitionFromCourse, hudScale, hideUpperHud,
                                                 state.VertexInput.VertexCount);
+    if (isLayoutRow && SamplesRawCopy(state)) {
+        mUpperRawCopySeenThisFrame = true;
+    }
     if (mUpperScene == CtrSingleScreenScene::Pause || mUpperScene == CtrSingleScreenScene::MapPause ||
         mScene == CtrSingleScreenScene::Window || mPauseScrimHoldFrames > 0U) {
         EmitPauseScrimBeforeUpper2d(state);
@@ -4831,6 +4837,10 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                 }
             }
             if (fillsView) {
+                if (CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) &&
+                    EnsureScratchDecoded(draw) && SamplesRawCopy(mScratchDecodedState)) {
+                    mUpperRawCopySeenThisFrame = true;
+                }
                 if (wide) ++mWideViewFillingQuads;
             } else {
                 bool skipCameraForPostProcess = false;
@@ -4865,8 +4875,9 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
     bool placedPerspective = false;
     if (SamplesRawCopy(state)) {
         // A captured frame (screen wipe): the copy holds the whole widened
-        // picture.
+        // picture (already carrying any hoisted pause scrim baked into it).
         placed.Placement.Stretch = true;
+        mUpperRawCopySeenThisFrame = true;
     } else {
         const NdcBounds bounds = MeasureNdc(draw, state);
         placed.Known = bounds.Known;
@@ -5360,41 +5371,53 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
             if (mWideFactor > 1.0F && !placement.WideStretch) {
                 presentedShift = placement.WideSide * (mWideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F;
             }
-            const float baseTop = std::clamp(element.Bounds.Top - 2.0F, 0.0F, kCtrLowerScreenHeight);
-            const float baseBottom = std::clamp(element.Bounds.Bottom + 2.0F, 0.0F, kCtrLowerScreenHeight);
-            const auto toLowerClip = [](float clipL, float clipT, float clipR, float clipB) noexcept {
-                const auto clampPx = [](float value, float limit) noexcept {
-                    return static_cast<uint16_t>(std::clamp(value, 0.0F, limit));
-                };
-                Sm3dlPicaScissorState clip{};
-                clip.Mode = Sm3dlPicaScissorMode::Include;
-                clip.X1 = clampPx(std::floor(kCtrLowerScreenHeight - clipB), kCtrLowerScreenHeight - 1.0F);
-                clip.X2 = clampPx(std::ceil(kCtrLowerScreenHeight - clipT) - 1.0F, kCtrLowerScreenHeight - 1.0F);
-                clip.Y1 = clampPx(std::floor(kCtrLowerScreenWidth - clipR), kCtrLowerScreenWidth - 1.0F);
-                clip.Y2 = clampPx(std::ceil(kCtrLowerScreenWidth - clipL) - 1.0F, kCtrLowerScreenWidth - 1.0F);
-                if (clip.X2 < clip.X1) clip.X2 = clip.X1;
-                if (clip.Y2 < clip.Y1) clip.Y2 = clip.Y1;
-                return clip;
+            const float baseTop = element.Bounds.Top - 2.0F;
+            const float baseBottom = element.Bounds.Bottom + 2.0F;
+            // Map lower-screen clip bounds directly through the moved upper-screen
+            // viewport and clamp only at the upper-screen target edges (0..239 x 0..399),
+            // never at lower-screen y=0: when a medal pulses upward past lower y=0,
+            // it still sits ~20 px below the top of the upper screen and stays unclipped.
+            const auto toMovedTargetClip = [&](float clipL, float clipT, float clipR, float clipB) noexcept {
+                Sm3dlPicaScissorState moved{};
+                if (!(viewport.HalfWidth > 0.0F) || !(viewport.HalfHeight > 0.0F)) {
+                    return moved;
+                }
+                const float scaleX = viewport.HalfWidth / kCtrTargetHalfWidth;
+                const float scaleY = viewport.HalfHeight / kCtrLowerTargetHalfHeight;
+                const float left = static_cast<float>(viewport.CornerX) + (kCtrLowerScreenHeight - clipB) * scaleX;
+                const float right = static_cast<float>(viewport.CornerX) + (kCtrLowerScreenHeight - clipT) * scaleX;
+                const float top = static_cast<float>(viewport.CornerY) + (kCtrLowerScreenWidth - clipR) * scaleY;
+                const float bottom = static_cast<float>(viewport.CornerY) + (kCtrLowerScreenWidth - clipL) * scaleY;
+                constexpr float kMaxX = kCtrUpperScreenHeight - 1.0F;
+                constexpr float kMaxY = kCtrUpperScreenWidth - 1.0F;
+                if (right <= 0.0F || bottom <= 0.0F ||
+                    left >= kCtrUpperScreenHeight || top >= kCtrUpperScreenWidth) {
+                    return moved;
+                }
+                const float x1 = std::clamp(std::floor(left), 0.0F, kMaxX);
+                const float x2 = std::clamp(std::ceil(right) - 1.0F, 0.0F, kMaxX);
+                const float y1 = std::clamp(std::floor(top), 0.0F, kMaxY);
+                const float y2 = std::clamp(std::ceil(bottom) - 1.0F, 0.0F, kMaxY);
+                if (x2 < x1 || y2 < y1) {
+                    return moved;
+                }
+                moved.Mode = Sm3dlPicaScissorMode::Include;
+                moved.X1 = static_cast<uint16_t>(x1);
+                moved.X2 = static_cast<uint16_t>(x2);
+                moved.Y1 = static_cast<uint16_t>(y1);
+                moved.Y2 = static_cast<uint16_t>(y2);
+                return moved;
             };
             const auto emitSlot = [&](uint8_t s, bool pulsing) -> bool {
                 const auto& slot = slots.Slots[s];
                 const float p = pulsing ? slotScale[s] : 1.0F;
                 const float mx = slot.CenterX;
                 const float my = slot.CenterY;
-                const float clipL = pulsing
-                    ? std::clamp(mx + (slot.ClipLeft - mx) * p, 0.0F, kCtrLowerScreenWidth)
-                    : slot.ClipLeft;
-                const float clipR = pulsing
-                    ? std::clamp(mx + (slot.ClipRight - mx) * p, 0.0F, kCtrLowerScreenWidth)
-                    : slot.ClipRight;
-                const float clipT = pulsing
-                    ? std::clamp(my + (baseTop - my) * p, 0.0F, kCtrLowerScreenHeight)
-                    : baseTop;
-                const float clipB = pulsing
-                    ? std::clamp(my + (baseBottom - my) * p, 0.0F, kCtrLowerScreenHeight)
-                    : baseBottom;
-                const Sm3dlPicaScissorState slotSrcClip = toLowerClip(clipL, clipT, clipR, clipB);
-                const Sm3dlPicaScissorState movedClip = MoveSm3dlPicaScissor(slotSrcClip, state.Viewport, viewport);
+                const float clipL = pulsing ? (mx + (slot.ClipLeft - mx) * p) : slot.ClipLeft;
+                const float clipR = pulsing ? (mx + (slot.ClipRight - mx) * p) : slot.ClipRight;
+                const float clipT = pulsing ? (my + (baseTop - my) * p) : baseTop;
+                const float clipB = pulsing ? (my + (baseBottom - my) * p) : baseBottom;
+                const Sm3dlPicaScissorState movedClip = toMovedTargetClip(clipL, clipT, clipR, clipB);
                 if (movedClip.Mode != Sm3dlPicaScissorMode::Include) {
                     return true;
                 }
@@ -5996,6 +6019,8 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     mFileModeBannerMaxBottomThisFrame = 0.0F;
     constexpr uint8_t kPauseScrimHoldFrames = 3U;
     mPauseScrimSubmittedThisFrame = false;
+    const bool upperRawCopySeen = mUpperRawCopySeenThisFrame;
+    mUpperRawCopySeenThisFrame = false;
     const bool pauseOrModalScene =
         shown == CtrSingleScreenScene::Pause || shown == CtrSingleScreenScene::MapPause ||
         shown == CtrSingleScreenScene::Window || shown == CtrSingleScreenScene::Dialog;
@@ -6005,11 +6030,9 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         if (shown == CtrSingleScreenScene::Pause || shown == CtrSingleScreenScene::MapPause) {
             mPauseScrimOrigin = shown;
         }
-    } else if (mPauseScrimHoldFrames > 0U && mLastPauseScrimAlpha > 0.01F &&
+    } else if (!upperRawCopySeen && mPauseScrimHoldFrames > 0U && mLastPauseScrimAlpha > 0.01F &&
                mCachedPauseScrimPacket.has_value() &&
-               (pauseOrModalScene || shown == CtrSingleScreenScene::Unknown ||
-                (shown == CtrSingleScreenScene::Course && mPauseScrimOrigin != CtrSingleScreenScene::MapPause) ||
-                (shown == CtrSingleScreenScene::Map && mPauseScrimOrigin == CtrSingleScreenScene::MapPause))) {
+               (pauseOrModalScene || shown == CtrSingleScreenScene::Unknown)) {
         --mPauseScrimHoldFrames;
         if (mPauseScrimHoldFrames == 0U) {
             mCachedPauseScrimPacket.reset();

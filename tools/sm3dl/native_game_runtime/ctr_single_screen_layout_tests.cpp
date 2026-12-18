@@ -2046,6 +2046,22 @@ void TestHardwarePolishLayout() {
             CtrSingleScreenScene::FileSelect, logo, 256U, 256U, true, false, false, 1.0F, false, 6U);
         Require(coveredBanner.Hidden && !coveredBanner.Moves && !coveredLogo.Hidden && coveredLogo.Moves,
                 "coveredByWindow must hide COPY/DELETE banner while keeping game logo visible");
+
+        // Individual per-letter COPY glyphs (C at x~138, O, P, Y at x~262) must ALL relocate
+        // together above the right-hand file cards instead of splitting C/Y onto the logo.
+        const std::array<CtrLowerScreenRect, 4> copyLetters{{
+            {124.0F, 92.0F, 152.0F, 128.0F}, // C (width 28, |cx-200|=62)
+            {160.0F, 92.0F, 192.0F, 128.0F}, // O
+            {202.0F, 92.0F, 232.0F, 128.0F}, // P
+            {242.0F, 92.0F, 272.0F, 128.0F}, // Y (width 30, |cx-200|=57)
+        }};
+        for (const auto& glyph : copyLetters) {
+            const auto gp = PlaceCtrUpperScreenElement(
+                CtrSingleScreenScene::FileSelect, glyph, 128U, 128U, false, false, false, 1.0F, false, 6U);
+            Require(gp.Moves && Near(gp.Scale, 0.65F, 0.01F) &&
+                        Near(gp.TargetX, 304.0F, 0.5F) && Near(gp.TargetY, 26.0F, 0.5F),
+                    "per-letter COPY/DELETE glyph split onto logo instead of moving to right header");
+        }
     }
 
     // 7. #3a Hoisted FileInfo classification beats 2-row fallback during slide-in.

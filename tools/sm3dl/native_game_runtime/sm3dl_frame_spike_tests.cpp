@@ -502,10 +502,10 @@ void TestDeko3dPresentFieldsAtTheEnd() {
 
 void TestParsePacerVsyncConfig() {
   double offset = 99.0;
-  Require(ParsePacerVsyncConfig(false, "", &offset) && std::abs(offset - (-2.0)) < 1e-9,
-          "absent pacer_vsync defaults on with -2.0 ms pre-vsync offset");
-  Require(ParsePacerVsyncConfig(true, " \n", &offset) && std::abs(offset - (-2.0)) < 1e-9,
-          "empty pacer_vsync defaults on with -2.0 ms pre-vsync offset");
+  Require(ParsePacerVsyncConfig(false, "", &offset) && std::abs(offset - (-1.25)) < 1e-9,
+          "absent pacer_vsync defaults on with -1.25 ms pre-vsync offset");
+  Require(ParsePacerVsyncConfig(true, " \n", &offset) && std::abs(offset - (-1.25)) < 1e-9,
+          "empty pacer_vsync defaults on with -1.25 ms pre-vsync offset");
   Require(!ParsePacerVsyncConfig(true, "0\n", &offset), "pacer_vsync=0 disables");
   Require(!ParsePacerVsyncConfig(true, " OFF \r\n", &offset), "pacer_vsync=off disables");
   Require(!ParsePacerVsyncConfig(true, "false", &offset), "pacer_vsync=false disables");
@@ -517,10 +517,10 @@ void TestParsePacerVsyncConfig() {
           "pacer_vsync=-8.0 enables at negative lower bound");
   Require(ParsePacerVsyncConfig(true, " 2.5 ", &offset) && std::abs(offset - 2.5) < 1e-9,
           "pacer_vsync=2.5 enables with 2.5 ms positive offset for A/B");
-  Require(ParsePacerVsyncConfig(true, "-9.0", &offset) && std::abs(offset - (-2.0)) < 1e-9,
-          "below-range negative offset falls back to -2.0 ms");
-  Require(ParsePacerVsyncConfig(true, "99", &offset) && std::abs(offset - (-2.0)) < 1e-9,
-          "out-of-range positive offset falls back to -2.0 ms");
+  Require(ParsePacerVsyncConfig(true, "-9.0", &offset) && std::abs(offset - (-1.25)) < 1e-9,
+          "below-range negative offset falls back to -1.25 ms");
+  Require(ParsePacerVsyncConfig(true, "99", &offset) && std::abs(offset - (-1.25)) < 1e-9,
+          "out-of-range positive offset falls back to -1.25 ms");
 }
 
 int main(int argc, char **argv) {

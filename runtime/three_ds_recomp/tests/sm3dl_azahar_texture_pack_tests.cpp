@@ -1581,4 +1581,135 @@ TEST_F(Sm3dlAzaharTexturePackTest, NoPackJsonModernHashPriorityAndReadmeName) {
     EXPECT_EQ(*uiSolo->Rgba8, uiColor);
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, LockFreeProgressAtomicsAndMixedModernPriorityOverLegacy) {
+    using namespace Sm3dl::Renderer;
+
+    const auto loadDir = Root / "lockfree_mixed_packs";
+    const auto modernPackDir = loadDir / "AlphaModern";
+    const auto legacyPackDir = loadDir / "BetaLegacy";
+    std::filesystem::create_directories(modernPackDir);
+    std::filesystem::create_directories(legacyPackDir);
+
+    // AlphaModern has pack.json with use_new_hash: true (priority #1);
+    // BetaLegacy has no pack.json (legacy defaults, priority #2).
+    {
+        std::ofstream packJson(modernPackDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "Modern Priority Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    // Shared texture (format 0 RGBA8): present in both Modern (#1) and Legacy (#2).
+    std::vector<uint8_t> sharedNative(8U * 8U * 4U, 0U);
+    std::vector<uint8_t> sharedRgba(8U * 8U * 4U, 0U);
+    for (size_t i = 0U; i < sharedNative.size(); ++i) {
+        sharedNative[i] = static_cast<uint8_t>((i * 31U + 11U) & 0xFFU);
+        sharedRgba[i] = static_cast<uint8_t>((i * 7U + 5U) & 0xFFU);
+    }
+    const AzaharTextureRequest sharedReq{8U, 8U, 0U, 0U, sharedNative, sharedRgba};
+    const uint64_t sharedModernHash = ComputeAzaharTextureHash(sharedReq, true);
+    const uint64_t sharedLegacyHash = ComputeAzaharTextureHash(sharedReq, false);
+    ASSERT_NE(sharedModernHash, sharedLegacyHash);
+
+    // Legacy-only compressed texture (format 12 ETC1): requires mip-0 NativeRgba8.
+    std::vector<uint8_t> legacyOnlyNative(32U, 0x6CU);
+    std::vector<uint8_t> legacyOnlyRgba(8U * 8U * 4U, 0U);
+    for (size_t i = 0U; i < legacyOnlyRgba.size(); ++i) {
+        legacyOnlyRgba[i] = static_cast<uint8_t>((i * 19U + 13U) & 0xFFU);
+    }
+    const AzaharTextureRequest legacyOnlyReq{8U, 8U, 12U, 0U, legacyOnlyNative, legacyOnlyRgba};
+    const uint64_t legacyOnlyHash = ComputeAzaharTextureHash(legacyOnlyReq, false);
+
+    const auto makeSolid = [](uint8_t r, uint8_t g, uint8_t b) {
+        std::vector<uint8_t> out(8U * 8U * 4U, 0U);
+        for (size_t i = 0U; i < out.size(); i += 4U) {
+            out[i + 0U] = r;
+            out[i + 1U] = g;
+            out[i + 2U] = b;
+            out[i + 3U] = 255U;
+        }
+        return out;
+    };
+    const auto modernColor = makeSolid(40U, 220U, 90U);
+    const auto legacySharedColor = makeSolid(230U, 110U, 30U);
+    const auto legacyOnlyColor = makeSolid(180U, 60U, 240U);
+
+    WriteAzaharTexturePng(modernPackDir / MakeAzaharTextureFilename(8U, 8U, sharedModernHash, 0U, 0U),
+                          8U, 8U, modernColor);
+    WriteAzaharTexturePng(legacyPackDir / MakeAzaharTextureFilename(8U, 8U, sharedLegacyHash, 0U, 0U),
+                          8U, 8U, legacySharedColor);
+    WriteAzaharTexturePng(legacyPackDir / MakeAzaharTextureFilename(8U, 8U, legacyOnlyHash, 12U, 0U),
+                          8U, 8U, legacyOnlyColor);
+
+    AzaharTexturePackRuntime runtime;
+    EXPECT_FALSE(runtime.PackHasLegacyTextures());
+    EXPECT_EQ(runtime.LoadedTexturesCount(), 0U);
+    EXPECT_FALSE(runtime.HasPendingLoads());
+
+    runtime.SetPackPreferences({{"AlphaModern", true}, {"BetaLegacy", true}});
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    runtime.WaitForPendingLoads();
+
+    ASSERT_TRUE(runtime.IsIndexReady());
+    EXPECT_TRUE(runtime.HasIndexedTextures());
+    EXPECT_TRUE(runtime.PackHasLegacyTextures());
+    EXPECT_FALSE(runtime.PackUsesNewHash());
+    // Deko3D fast-path guard must stay false while any legacy pack is active.
+    EXPECT_FALSE(runtime.PackUsesNewHash() && !runtime.PackHasLegacyTextures());
+    EXPECT_EQ(runtime.LoadedTexturesCount(), 0U);
+    EXPECT_FALSE(runtime.HasPendingLoads());
+
+    // Priority #1 (AlphaModern) wins on the shared texture.
+    const auto sharedRepl = runtime.ResolveAndMaybeDump(sharedReq);
+    ASSERT_NE(sharedRepl, nullptr);
+    ASSERT_NE(sharedRepl->Rgba8, nullptr);
+    EXPECT_EQ(*sharedRepl->Rgba8, modernColor);
+    EXPECT_TRUE(sharedRepl->UseNewHash);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), 1U);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), runtime.Snapshot().LoadedTextures);
+    EXPECT_FALSE(runtime.HasPendingLoads());
+
+    // Priority #2 (BetaLegacy) resolves its unique ETC1 texture when NativeRgba8 is provided.
+    const auto legacyRepl = runtime.ResolveAndMaybeDump(legacyOnlyReq);
+    ASSERT_NE(legacyRepl, nullptr);
+    ASSERT_NE(legacyRepl->Rgba8, nullptr);
+    EXPECT_EQ(*legacyRepl->Rgba8, legacyOnlyColor);
+    EXPECT_FALSE(legacyRepl->UseNewHash);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), 2U);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), runtime.Snapshot().LoadedTextures);
+    EXPECT_FALSE(runtime.HasPendingLoads());
+
+    // Releasing a cached replacement updates LoadedTexturesCount() atomically.
+    runtime.ReleaseCachedReplacement(sharedModernHash);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), 1U);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), runtime.Snapshot().LoadedTextures);
+
+    // Live downscale shift clears replacement cache and zeroes LoadedTexturesCount().
+    runtime.SetDownscaleShift(1U);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), 0U);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), runtime.Snapshot().LoadedTextures);
+    EXPECT_FALSE(runtime.HasPendingLoads());
+
+    // Disabling BetaLegacy flips PackHasLegacyTextures() to false and enables
+    // the modern-only fast path (PackUsesNewHash() && !PackHasLegacyTextures()).
+    runtime.SetPackPreferences({{"AlphaModern", true}, {"BetaLegacy", false}});
+    runtime.WaitForPendingLoads();
+    EXPECT_FALSE(runtime.PackHasLegacyTextures());
+    EXPECT_TRUE(runtime.PackUsesNewHash());
+    EXPECT_TRUE(runtime.PackUsesNewHash() && !runtime.PackHasLegacyTextures());
+    EXPECT_EQ(runtime.LoadedTexturesCount(), 0U);
+    EXPECT_FALSE(runtime.HasPendingLoads());
+
+    const auto modernOnlyRepl = runtime.ResolveAndMaybeDump({8U, 8U, 0U, 0U, sharedNative, {}});
+    ASSERT_NE(modernOnlyRepl, nullptr);
+    EXPECT_EQ(*modernOnlyRepl->Rgba8, modernColor);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), 1U);
+    EXPECT_FALSE(runtime.HasPendingLoads());
+}
+
 } // namespace

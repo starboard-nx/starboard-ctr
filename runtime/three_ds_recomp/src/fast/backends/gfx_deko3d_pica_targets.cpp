@@ -122,11 +122,7 @@ bool PicaTargets::SetNamespaceScale(uint64_t targetNamespace, float scale) {
     InvalidateTargetL1();
     for (auto it = mTargets.begin(); it != mTargets.end();) {
         if (it->first.Namespace == targetNamespace) {
-            if (it->second.Memory != nullptr) {
-                mRetired.push_back({{it->second.Memory, {}}, it->second.ColorSlot, mFrame});
-                it->second.Memory = nullptr;
-            }
-            mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, it->second.Bytes);
+            (void)RetireTarget(it->second);
             it = mTargets.erase(it);
         } else {
             ++it;
@@ -193,6 +189,40 @@ void PicaTargets::DestroyTarget(PicaTarget& target) noexcept {
         mResources->FreeImageSlot(target.ColorSlot);
     }
     target.ColorSlot = PicaResources::kMaxImages;
+    if (target.FxaaAltMemory != nullptr) {
+        dkMemBlockDestroy(target.FxaaAltMemory);
+        target.FxaaAltMemory = nullptr;
+    }
+    if (mResources != nullptr) {
+        mResources->FreeImageSlot(target.FxaaAltSlot);
+    }
+    target.FxaaAltSlot = PicaResources::kMaxImages;
+    const uint64_t totalBytes = target.Bytes + target.FxaaAltBytes;
+    mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, totalBytes);
+    target.Bytes = 0U;
+    target.FxaaAltBytes = 0U;
+    target.FxaaAltWidth = 0U;
+    target.FxaaAltHeight = 0U;
+}
+
+uint64_t PicaTargets::RetireTarget(PicaTarget& target) {
+    if (target.Memory != nullptr || target.ColorSlot < PicaResources::kMaxImages) {
+        mRetired.push_back({{target.Memory, {}}, target.ColorSlot, mFrame});
+        target.Memory = nullptr;
+        target.ColorSlot = PicaResources::kMaxImages;
+    }
+    if (target.FxaaAltMemory != nullptr || target.FxaaAltSlot < PicaResources::kMaxImages) {
+        mRetired.push_back({{target.FxaaAltMemory, {}}, target.FxaaAltSlot, mFrame});
+        target.FxaaAltMemory = nullptr;
+        target.FxaaAltSlot = PicaResources::kMaxImages;
+    }
+    const uint64_t totalBytes = target.Bytes + target.FxaaAltBytes;
+    mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, totalBytes);
+    target.Bytes = 0U;
+    target.FxaaAltBytes = 0U;
+    target.FxaaAltWidth = 0U;
+    target.FxaaAltHeight = 0U;
+    return totalBytes;
 }
 
 void PicaTargets::DestroyDepthTarget(PicaDepthTarget& depth) noexcept {
@@ -347,11 +377,7 @@ void PicaTargets::BeginFrame(uint64_t frame) {
         InvalidateTargetL1();
         for (auto it = mTargets.begin(); it != mTargets.end();) {
             if (it->first.Width == Sm3dl::NativeTopScreenTargetWidth() && it->first.Height == kTopScreenPhysicalHeight) {
-                if (it->second.Memory != nullptr) {
-                    mRetired.push_back({{it->second.Memory, {}}, it->second.ColorSlot, mFrame});
-                    it->second.Memory = nullptr;
-                }
-                mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, it->second.Bytes);
+                (void)RetireTarget(it->second);
                 it = mTargets.erase(it);
             } else {
                 ++it;
@@ -387,12 +413,7 @@ void PicaTargets::EvictIdleTargets() {
             continue;
         }
         // Released once the frames in flight that may read it are done.
-        if (found->second.Memory != nullptr) {
-            mRetired.push_back({{found->second.Memory, {}}, found->second.ColorSlot, mFrame});
-            found->second.Memory = nullptr;
-        }
-        freedBytes += found->second.Bytes;
-        mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, found->second.Bytes);
+        freedBytes += RetireTarget(found->second);
         mTargets.erase(found);
         ++mStats.TargetsEvicted;
     }
@@ -493,6 +514,76 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
         *created = true;
     }
     return &stored;
+}
+
+bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
+    if (mDevice == nullptr || mResources == nullptr || target.Memory == nullptr ||
+        target.Alloc.Width == 0U || target.Alloc.Height == 0U) {
+        return false;
+    }
+    if (target.ColorSlot >= PicaResources::kMaxImages) {
+        const uint32_t colorSlot = mResources->AllocateImageSlot();
+        if (colorSlot >= PicaResources::kMaxImages) {
+            if (mStats.Failures++ < 10U) {
+                Log("targets: no descriptor slot for colour target FXAA");
+            }
+            return false;
+        }
+        target.ColorSlot = colorSlot;
+        mResources->WriteImageDescriptor(target.ColorSlot, target.Color);
+    }
+    if (target.FxaaAltMemory != nullptr && target.FxaaAltSlot < PicaResources::kMaxImages &&
+        target.FxaaAltWidth == target.Alloc.Width && target.FxaaAltHeight == target.Alloc.Height) {
+        return true;
+    }
+    if (target.FxaaAltMemory != nullptr || target.FxaaAltSlot < PicaResources::kMaxImages) {
+        mRetired.push_back({{target.FxaaAltMemory, {}}, target.FxaaAltSlot, mFrame});
+        target.FxaaAltMemory = nullptr;
+        target.FxaaAltSlot = PicaResources::kMaxImages;
+        mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, target.FxaaAltBytes);
+        target.FxaaAltBytes = 0U;
+        target.FxaaAltWidth = 0U;
+        target.FxaaAltHeight = 0U;
+    }
+    ImagePlacement alt{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags,
+                                  target.Alloc.Width, target.Alloc.Height)};
+    uint64_t bytes = 0U;
+    if (!Place({&alt}, bytes)) {
+        ++mStats.Failures;
+        return false;
+    }
+    const uint32_t altSlot = mResources->AllocateImageSlot();
+    if (altSlot >= PicaResources::kMaxImages) {
+        if (mStats.Failures++ < 10U) {
+            Log("targets: no descriptor slot for %ux%u FXAA target", target.Alloc.Width, target.Alloc.Height);
+        }
+        return false;
+    }
+    DkMemBlock memory = mDevice->MakeBlock(static_cast<uint32_t>(bytes),
+                                           DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "fxaa alt target");
+    if (memory == nullptr) {
+        mResources->FreeImageSlot(altSlot);
+        if (mStats.Failures++ < 10U) {
+            Log("targets: no memory for a %ux%u FXAA alt target (%zu live, %llu MiB)", target.Alloc.Width,
+                target.Alloc.Height, mTargets.size(),
+                static_cast<unsigned long long>(mStats.LiveTargetBytes >> 20));
+        }
+        return false;
+    }
+    target.FxaaAltMemory = memory;
+    dkImageInitialize(&target.FxaaAltColor, &alt.Layout, target.FxaaAltMemory, alt.Offset);
+    dkImageViewDefaults(&target.FxaaAltView, &target.FxaaAltColor);
+    target.FxaaAltSlot = altSlot;
+    mResources->WriteImageDescriptor(target.FxaaAltSlot, target.FxaaAltColor);
+    target.FxaaAltBytes = bytes;
+    target.FxaaAltWidth = target.Alloc.Width;
+    target.FxaaAltHeight = target.Alloc.Height;
+    mStats.TargetBytes += bytes;
+    mStats.LiveTargetBytes += bytes;
+    mStats.PeakLiveTargetBytes = std::max(mStats.PeakLiveTargetBytes, mStats.LiveTargetBytes);
+    Log("targets: fxaa alt %ux%u, %llu KiB", target.Alloc.Width, target.Alloc.Height,
+        static_cast<unsigned long long>(bytes >> 10));
+    return true;
 }
 
 PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* created) {

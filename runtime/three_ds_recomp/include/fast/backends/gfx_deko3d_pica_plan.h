@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -769,8 +770,8 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
 //
 // The setting's first line: "0" off; empty or "1" on with the default part
 // size; a number from 2 on is the number of draws per part (kept within
-// 4..512). No file: on with the default part size (32 draws).
-constexpr uint32_t kEarlySubmitDefaultDraws = 32U;
+// 4..512). No file: on with the default part size (96 draws).
+constexpr uint32_t kEarlySubmitDefaultDraws = 96U;
 constexpr uint32_t kEarlySubmitMinDraws = 4U;
 constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 
@@ -1370,5 +1371,38 @@ class PicaUniformDedupCache {
     size_t mNext = 0U;
     bool mHasExternalPtr = false;
 };
+
+// ---- texture pack live preview boost --------------------------------------
+
+namespace detail {
+inline std::atomic<bool>& TexturePackLivePreviewBoostFlag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
+} // namespace detail
+
+// When the Settings menu pauses gameplay in live preview, expand the per-frame
+// texture-pack resolve and upload budgets so visible textures swap behind the
+// menu in a few frames instead of pacing slowly at gameplay budgets.
+inline void SetTexturePackLivePreviewBoost(bool active) noexcept {
+    detail::TexturePackLivePreviewBoostFlag().store(active, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool TexturePackLivePreviewBoost() noexcept {
+    return detail::TexturePackLivePreviewBoostFlag().load(std::memory_order_acquire);
+}
+
+constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
+constexpr uint32_t kBoostedPackResolvesPerFrame = 32U;
+constexpr uint64_t kNormalReplacementBytesPerFrame = 4ULL << 20;
+constexpr uint64_t kBoostedReplacementBytesPerFrame = 32ULL << 20;
+
+[[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
+    return boosted ? kBoostedPackResolvesPerFrame : kNormalPackResolvesPerFrame;
+}
+
+[[nodiscard]] inline uint64_t EffectiveReplacementBytesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
+    return boosted ? kBoostedReplacementBytesPerFrame : kNormalReplacementBytesPerFrame;
+}
 
 } // namespace Fast::Deko3d

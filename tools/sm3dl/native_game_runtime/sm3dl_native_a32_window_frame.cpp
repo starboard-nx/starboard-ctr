@@ -39,6 +39,8 @@
 #include "fast/backends/gl_frame_profiler.h"
 #include "fast/backends/gl_pica_dynamic_scale.h"
 #include "fast/backends/gfx_deko3d.h"
+#include "fast/backends/gfx_deko3d_pica_plan.h"
+#include "sm3dl/renderer/azahar_texture_pack.h"
 #include "sm3dl/renderer/ui_presentation_layout.h"
 #if defined(__SWITCH__)
 namespace Fast {
@@ -140,6 +142,38 @@ struct PairedPictureHeadroom {
 thread_local uint64_t gPrevRenderWorkerIdleNs = 0U;
 thread_local bool gHasPrevRenderWorkerIdle = false;
 thread_local PairedPictureHeadroom gLastPairedPictureHeadroom{};
+thread_local Sm3dlNativeGame::SpikeRefreshCounter gHeadroomRefreshCounter{};
+thread_local uint64_t gHeadroomPrevVsyncResets = 0U;
+thread_local bool gHeadroomHasVsyncResets = false;
+
+void ResetRenderHeadroomTiming() noexcept {
+  gHeadroomRefreshCounter.Reset();
+  gHeadroomHasVsyncResets = false;
+}
+
+[[nodiscard]] bool ObserveRenderHeadroomPresentMissed(
+    const Sm3dlNativeGame::VsyncClockSnapshot &vsync,
+    bool pacerVsyncConfigured,
+    uint32_t targetRateHz,
+    bool thirtyStep) noexcept {
+  const int64_t nowNs =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  const uint32_t targetHz = targetRateHz != 0U ? targetRateHz : 60U;
+  const uint32_t perPicture = std::max<uint32_t>(
+      1U, static_cast<uint32_t>(std::lround(60.0 / static_cast<double>(targetHz))));
+  const uint32_t expected = perPicture * (thirtyStep ? 2U : 1U);
+  const uint32_t refreshes = gHeadroomRefreshCounter.Observe(
+      nowNs, vsync.Valid, vsync.LastVsyncNs, vsync.PeriodNs, 1.0e9 / 60.0);
+  const bool vsyncReset =
+      gHeadroomHasVsyncResets && (vsync.Resets != gHeadroomPrevVsyncResets);
+  gHeadroomPrevVsyncResets = vsync.Resets;
+  gHeadroomHasVsyncResets = true;
+  const bool vsyncUnhealthy =
+      pacerVsyncConfigured && (!vsync.Valid || vsyncReset);
+  return refreshes > expected || vsyncUnhealthy;
+}
 
 struct FrameDelaySessionState {
   bool SingleStepParityNext = false;
@@ -147,6 +181,7 @@ struct FrameDelaySessionState {
   uint32_t SingleStepConsecutiveStep = 0U;
   bool LastPassCrossBoundaryActive = false;
   double PrevPassRenderIdleMs = 0.0;
+  double PrevHostFrameInputDelayMs = 0.0;
   uint64_t SubmittedPassToken = 0U;
   bool LastSubmittedEndSerialValid = false;
   uint64_t LastSubmittedEndSerial = 0U;
@@ -161,6 +196,7 @@ struct FrameDelaySessionState {
     SingleStepConsecutiveStep = 0U;
     LastPassCrossBoundaryActive = false;
     PrevPassRenderIdleMs = 0.0;
+    PrevHostFrameInputDelayMs = 0.0;
     LastSubmittedEndSerialValid = false;
     PrevSubmittedEndSerialValid = false;
     gRenderHeadroomQueue.Clear();
@@ -1195,11 +1231,10 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
       Sm3dlNativeGame::SettingsMenuRuntime::CameraZoomFactor();
   const float absPitch =
       enabled ? std::fabs(singleScreenComposerStorage->CourseCameraPitch()) : 0.0F;
-  // Zooming out widens both horizontal and vertical FOV and pushes the visible
-  // top-of-screen ground plane beyond the stock 2000.0 far-clip plane. Scale
-  // all three axes together (Normal ~1.8x, Far ~2.64x, Very far ~3.79x, up to
-  // 4.5x with pitch) so distant platforms, coins, actors, and shadows never
-  // pop in on screen or snap back while paused.
+  // Expand CPU actor far-clip in courses from stock 2000.0 to 9000.0 (4.5x)
+  // at Normal zoom and up to 12000.0 (6.0x) when zoomed out or tilted so
+  // distant coins, blocks, enemies, and shadows visible in vista scenes never
+  // pop in on screen while behind-camera and side frustum culling stay active.
   const float zoomOut = (enabled && cameraZoom < 1.0F) ? (1.0F / cameraZoom) : 1.0F;
   const float horizFactor = enabled ? (baseWideFactor * zoomOut) : 1.0F;
   const float vertFactor = enabled ? (zoomOut * (1.0F + absPitch)) : 1.0F;
@@ -1210,10 +1245,10 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
   const bool inCourseCamera =
       scene == Sm3dlNativeGame::CtrSingleScreenScene::Course ||
       scene == Sm3dlNativeGame::CtrSingleScreenScene::Pause;
-  const float minFar = inCourseCamera ? 2.4F : 1.0F;
+  const float minFar = inCourseCamera ? 4.5F : 1.0F;
   const float farFactor =
       (enabled && (inCourseCamera || zoomOut > 1.0F || absPitch > 0.001F))
-          ? std::clamp(vertFactor * vertFactor * vertFactor * 2.4F, minFar, 4.5F)
+          ? std::clamp(vertFactor * vertFactor * vertFactor * 4.5F, minFar, 6.0F)
           : 1.0F;
   widescreenFrustum.Update(memory, horizFactor, vertFactor, farFactor);
   const auto &stats = widescreenFrustum.GetStats();
@@ -1390,6 +1425,7 @@ bool NativeA32WindowSession::RunFrame() {
     renderStream.Submit([&] {
       window.StartFrame();
       realtimePacer.ResetDeadline();
+      ResetRenderHeadroomTiming();
       vsyncClock.ResetAcquire();
       cadenceGovernor.ResetAfterDiscontinuity();
       if (!window.IsRunning() && !scriptedExit.load()) {
@@ -1465,6 +1501,7 @@ bool NativeA32WindowSession::RunFrame() {
     resetFpsCounterAfterResume = true;
     renderStream.Submit([&] {
       realtimePacer.ResetDeadline();
+      ResetRenderHeadroomTiming();
       vsyncClock.ResetAcquire();
       cadenceGovernor.ResetAfterDiscontinuity();
     });
@@ -1491,7 +1528,8 @@ bool NativeA32WindowSession::RunFrame() {
       const double waitMs =
           static_cast<double>(waitNanoseconds - previous.WaitNanoseconds) /
           1.0e6;
-      const double busyMs = std::max(0.0, frameMs - waitMs);
+      const double inputDelayMs = gFrameDelayState.PrevHostFrameInputDelayMs;
+      const double busyMs = std::max(0.0, frameMs - waitMs - inputDelayMs);
       const double guestMs =
           (phaseTiming.GuestSeconds - previous.GuestSeconds) * 1000.0;
       renderStream.Submit([&, busyMs, guestMs,
@@ -1506,6 +1544,7 @@ bool NativeA32WindowSession::RunFrame() {
     previous.Start = presentationTime;
     previous.GuestSeconds = phaseTiming.GuestSeconds;
     previous.WaitNanoseconds = waitNanoseconds;
+    gFrameDelayState.PrevHostFrameInputDelayMs = 0.0;
     hostFrameCompletedStep = false;
   }
   // adaptive at 60: one refresh per host frame (a refresh of debt instead
@@ -2083,8 +2122,8 @@ bool NativeA32WindowSession::RunFrame() {
   hostStartSteps.Mark("render_start_frame");
   phaseTiming.HostFrameStartSeconds += FastSecondsSince(phaseStart);
   // Late controller read (sm3dl_native_input_frame_delay.h): Stage 1 consumes
-  // proven pre-boundary slack before D_{K-1} (margin 1.5 ms, cap 12.0 ms,
-  // soft/hard two-tier backoff) and closed-loop Stage 2 adds up to +5.0 ms
+  // proven pre-boundary slack before D_{K-1} (margin 2.5 ms, cap 10.5 ms,
+  // soft/hard two-tier backoff) and closed-loop Stage 2 adds up to +4.0 ms
   // cross-boundary delay when GPU TailFence and render headroom prove safe.
   // On Switch: both Stage 1 and Stage 2 are on by default
   // (config/input_frame_delay="0" disables both; config/input_frame_delay_cross="0"
@@ -2178,6 +2217,7 @@ bool NativeA32WindowSession::RunFrame() {
                    ? std::max(0.0, startOffsetPastBoundaryMs - plannedStage1DelayMs)
                    : 0.0);
   inputFrameDelayTotalMs += actualSleptDelayMs;
+  gFrameDelayState.PrevHostFrameInputDelayMs = actualSleptDelayMs;
   const auto inputPhaseStart = std::chrono::steady_clock::now();
   auto stepPollTime = inputPhaseStart;
   gCurrentStepPollTime = stepPollTime;
@@ -2319,6 +2359,7 @@ bool NativeA32WindowSession::RunFrame() {
     resetFpsCounterAfterResume = true;
     renderStream.Submit([&] {
       realtimePacer.ResetDeadline();
+      ResetRenderHeadroomTiming();
       vsyncClock.ResetAcquire();
       cadenceGovernor.ResetAfterDiscontinuity();
     });
@@ -2719,7 +2760,10 @@ bool NativeA32WindowSession::RunFrame() {
     }
     renderStream.Submit([&] { window.EndFrame(); }, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    renderStream.Submit([&] { realtimePacer.ResetDeadline(); });
+    renderStream.Submit([&] {
+      realtimePacer.ResetDeadline();
+      ResetRenderHeadroomTiming();
+    });
     lastPresentationTime = std::chrono::steady_clock::now();
     return true;
   }
@@ -2744,7 +2788,10 @@ bool NativeA32WindowSession::RunFrame() {
     }
     renderStream.Submit([&] { window.EndFrame(); }, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
-    renderStream.Submit([&] { realtimePacer.ResetDeadline(); });
+    renderStream.Submit([&] {
+      realtimePacer.ResetDeadline();
+      ResetRenderHeadroomTiming();
+    });
     lastPresentationTime = std::chrono::steady_clock::now();
     lastCompletedFrameTime = lastPresentationTime;
     return true;
@@ -2857,8 +2904,12 @@ bool NativeA32WindowSession::RunFrame() {
         ++stepsCompletedThisPass;
         if (edgeLatchActiveThisPass) {
           auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
-          edgeRuntime.Latch.CommitStep(edgeRuntime.LastDeliveredButtons,
+          const uint32_t commitDelivered =
+              edgeRuntime.LastDeliveredButtons |
+              edgeRuntime.LastSubStepRePressMask;
+          edgeRuntime.Latch.CommitStep(commitDelivered,
                                        edgeRuntime.LastEligibleMask);
+          edgeRuntime.LastSubStepRePressMask = 0U;
           edgeRuntime.ConsecutiveNonStepRefreshes = 0U;
           committedEdgeStepThisPass = true;
         }
@@ -2869,8 +2920,12 @@ bool NativeA32WindowSession::RunFrame() {
         // static/loading screens with >= 4 consecutive non-step refreshes do
         // we commit so latched taps do not stick across long blackouts.
         if (edgeRuntime.ConsecutiveNonStepRefreshes >= 4U) {
-          edgeRuntime.Latch.CommitStep(edgeRuntime.LastDeliveredButtons,
+          const uint32_t commitDelivered =
+              edgeRuntime.LastDeliveredButtons |
+              edgeRuntime.LastSubStepRePressMask;
+          edgeRuntime.Latch.CommitStep(commitDelivered,
                                        edgeRuntime.LastEligibleMask);
+          edgeRuntime.LastSubStepRePressMask = 0U;
           edgeRuntime.ConsecutiveNonStepRefreshes = 0U;
         }
       }
@@ -2964,8 +3019,11 @@ bool NativeA32WindowSession::RunFrame() {
   }
   if (edgeLatchActiveThisPass && hostFrameCompletedStep && !committedEdgeStepThisPass) {
     auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
-    edgeRuntime.Latch.CommitStep(edgeRuntime.LastDeliveredButtons,
+    const uint32_t commitDelivered =
+        edgeRuntime.LastDeliveredButtons | edgeRuntime.LastSubStepRePressMask;
+    edgeRuntime.Latch.CommitStep(commitDelivered,
                                  edgeRuntime.LastEligibleMask);
+    edgeRuntime.LastSubStepRePressMask = 0U;
     edgeRuntime.ConsecutiveNonStepRefreshes = 0U;
   }
   if (deferredDspAudioFrames != 0U) {
@@ -3268,6 +3326,7 @@ bool NativeA32WindowSession::RunFrame() {
       retiredVisualFrame.reset();
       ClearPrePreparedStep();
       realtimePacer.ResetDeadline();
+      ResetRenderHeadroomTiming();
       ObserveFrameSpike(0U, false, 0.0, spikeGuestFrame, true);
       return;
     }
@@ -3357,7 +3416,15 @@ bool NativeA32WindowSession::RunFrame() {
                                          swapStallPenaltyMs))
             : std::max(0.0, pacerWaitMs - swapStallPenaltyMs);
     gPresentedTimestamps.PushNow();
+    const uint64_t lateStepsBefore = cadenceGovernor.Stats().LateSteps;
     ObservePresentCadence(presentedKind);
+    const bool stepLate = cadenceGovernor.Stats().LateSteps != lateStepsBefore;
+    const bool presentOrVsyncMissed = ObserveRenderHeadroomPresentMissed(
+        vsyncClock.Read(), pacerVsyncConfigured,
+        realtimePacer.Enabled() ? realtimePacer.TargetRateHz() : 60U,
+        thirtyStep);
+    const bool headroomDeadlineMissed =
+        deadlineMissed || presentOrVsyncMissed || stepLate;
     ObserveFrameSpike(presentedKind, thirtyStep, pacerWaitMs,
                       spikeGuestFrame, false);
     retiredVisualFrame.reset();
@@ -3398,7 +3465,7 @@ bool NativeA32WindowSession::RunFrame() {
       sample.PacerWaitMs = pacerWaitMs;
       sample.GpuWallSlackMs = gpuWallSlackMs;
       sample.GpuFinishedBeforeSwap = gpuOnTime;
-      sample.DeadlineMissed = deadlineMissed;
+      sample.DeadlineMissed = headroomDeadlineMissed;
       if (pairing && gLastPairedPictureHeadroom.Valid) {
         sample.PacerWaitMs =
             std::min(sample.PacerWaitMs, gLastPairedPictureHeadroom.PacerWaitMs);
@@ -4882,6 +4949,32 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       }
     }
   }
+  uint32_t subStepRepressMask = 0U;
+  if (liveInputActive) {
+    const uint32_t mutableMask =
+        edgeRuntime.LastEligibleMask & ~gStepInputTransform.LockedBitsMask;
+    const uint32_t rawRepress =
+        edgeRuntime.Latch.PendingRePressMask(
+            edgeRuntime.LastRawPhysicalButtons,
+            edgeRuntime.LastEligibleMask) &
+        mutableMask & ThreeDsRecomp::Input::kStandardHidButtonMask;
+    if (rawRepress != 0U) {
+      const auto hidProfile = hostServices.HidRuntimeProfile();
+      const uint64_t nowTicks = hostServices.SystemTicks();
+      const bool hasSubStepRingSlots =
+          hidProfile.SharedMemoryMapped && hidProfile.SamplesWritten > 0U &&
+          nowTicks >= hidProfile.LastSampleTick &&
+          (nowTicks - hidProfile.LastSampleTick) >=
+              (2ULL * Sm3dlNativeGame::NativeA32CtrHostServices::HidPadUpdateTicks);
+      if (hasSubStepRingSlots) {
+        subStepRepressMask = rawRepress;
+        inputFrame.Hid.Buttons |= subStepRepressMask;
+        if (gStepInputTransform.MirrorZlZr) {
+          Sm3dlNativeGame::MirrorZlZrToShoulders(inputFrame);
+        }
+      }
+    }
+  }
   std::array<uint32_t, Sm3dlNativeGame::FifoEdgeExtractResult::kMaxSubFrameSamples>
       sanitizedSubFrame{};
   std::span<const uint32_t> subFrameSpan{};
@@ -4895,9 +4988,15 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       }
       sub = (sub & ~gStepInputTransform.LockedBitsMask) |
             (inputFrame.Hid.Buttons & gStepInputTransform.LockedBitsMask);
+      if (subStepRepressMask != 0U) {
+        sub &= ~subStepRepressMask;
+      }
       sanitizedSubFrame[i] = sub;
     }
     subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), count);
+  } else if (subStepRepressMask != 0U) {
+    sanitizedSubFrame[0] = inputFrame.Hid.Buttons & ~subStepRepressMask;
+    subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), 1U);
   }
   edgeRuntime.SubFrameCount = 0U;
   const auto extraHid = ThreeDsRecomp::Input::ProjectExtraHid(
@@ -4909,6 +5008,8 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
     throw std::runtime_error(
         "native HID sample could not be written to shared memory");
   }
+  edgeRuntime.LastSubStepRePressMask =
+      (hidUpdate.SamplesWritten >= 2U) ? subStepRepressMask : 0U;
   if (hidUpdate.EventsSignaled &&
       processResult.Kind !=
           Sm3dlNativeGame::NativeA32ProcessRunKind::Terminated) {
@@ -6009,6 +6110,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
     rendererFrameWasInactive.store(true);
     window.EndFrame();
     realtimePacer.ResetDeadline();
+    ResetRenderHeadroomTiming();
     return;
   }
   picaPresentationScheduler.BeginPresentation(presentationSerial);
@@ -6111,14 +6213,22 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
           ? std::min(pacerWaitMs,
                      std::max(0.0, pairedPeriodMs - spikeGpuMs - pairedSwapStallMs))
           : std::max(0.0, pacerWaitMs - pairedSwapStallMs);
+  retiredVisualFrame.reset();
+  gPresentedTimestamps.PushNow();
+  const uint64_t pairedLateStepsBefore = cadenceGovernor.Stats().LateSteps;
+  ObservePresentCadence(presentedKind);
+  const bool pairedStepLate =
+      cadenceGovernor.Stats().LateSteps != pairedLateStepsBefore;
+  const bool pairedPresentOrVsyncMissed = ObserveRenderHeadroomPresentMissed(
+      vsyncClock.Read(), pacerVsyncConfigured,
+      realtimePacer.Enabled() ? realtimePacer.TargetRateHz() : 60U,
+      false);
   gLastPairedPictureHeadroom.Valid = true;
   gLastPairedPictureHeadroom.PacerWaitMs = pacerWaitMs;
   gLastPairedPictureHeadroom.GpuWallSlackMs = pairedGpuWallSlackMs;
   gLastPairedPictureHeadroom.GpuFinishedBeforeSwap = pairedGpuOnTime;
-  gLastPairedPictureHeadroom.DeadlineMissed = deadlineMissed;
-  retiredVisualFrame.reset();
-  gPresentedTimestamps.PushNow();
-  ObservePresentCadence(presentedKind);
+  gLastPairedPictureHeadroom.DeadlineMissed =
+      deadlineMissed || pairedPresentOrVsyncMissed || pairedStepLate;
   ObserveFrameSpike(presentedKind, false, pacerWaitMs,
                     spikeGuestFrame, false);
   pairPresentedPictures.fetch_add(1U, std::memory_order_relaxed);
@@ -6671,25 +6781,81 @@ void NativeA32WindowSession::PresentVisualFrame(
         static float lastPresentedHudScale = -1.0F;
         static bool lastPresentedHideHud = false;
         static bool livePreviewActiveOnCurrentFrame = false;
+        static uint64_t lastPresentedPackGeneration = 0U;
+        static bool lastPresentedPackIndexReady = true;
+        static uint64_t lastPresentedPackLoadedTextures = 0U;
+        static bool livePreviewPackTracked = false;
+        static uint32_t livePreviewPackPumpFrames = 0U;
         if (!latestVisualFrame.has_value()) {
           livePreviewActiveOnCurrentFrame = false;
+          livePreviewPackTracked = false;
+          livePreviewPackPumpFrames = 0U;
+          Fast::Deko3d::SetTexturePackLivePreviewBoost(false);
         }
         if (selectedNewVisualFrame && presentedVisualSample &&
             latestVisualFrame.has_value()) {
+          const auto &packRuntime =
+              ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
           lastPresentedFrameSequence = latestVisualFrame->Sequence;
           lastPresentedLiveDisplayRev = liveDisplayRev;
           lastPresentedHudScale = liveHudScale;
           lastPresentedHideHud = liveHideHud;
+          lastPresentedPackGeneration = packRuntime.PackGeneration();
+          lastPresentedPackIndexReady = packRuntime.IsIndexReady();
           livePreviewActiveOnCurrentFrame = false;
+          livePreviewPackTracked = false;
+          livePreviewPackPumpFrames = 0U;
+          Fast::Deko3d::SetTexturePackLivePreviewBoost(false);
+        }
+        if (!livePreviewMenuPaused) {
+          livePreviewPackTracked = false;
+          livePreviewPackPumpFrames = 0U;
+          Fast::Deko3d::SetTexturePackLivePreviewBoost(false);
         }
         if (!selectedNewVisualFrame && !presentedVisualSample &&
             livePreviewMenuPaused && latestVisualFrame.has_value()) {
+          const auto &packRuntime =
+              ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+          const uint64_t packGen = packRuntime.PackGeneration();
+          const bool packIndexReady = packRuntime.IsIndexReady();
+          const uint64_t packLoadedCount = packRuntime.LoadedTexturesCount();
+          const bool packHasPendingLoads = packRuntime.HasPendingLoads();
+          if (!livePreviewPackTracked) {
+            if (lastPresentedPackGeneration == 0U) {
+              lastPresentedPackGeneration = packGen;
+              lastPresentedPackIndexReady = packIndexReady;
+            }
+            lastPresentedPackLoadedTextures = packLoadedCount;
+            livePreviewPackTracked = true;
+          }
+          const bool packIndexBecameReady =
+              !lastPresentedPackIndexReady && packIndexReady;
+          const bool packStateChanged =
+              packGen != lastPresentedPackGeneration ||
+              packIndexBecameReady ||
+              packLoadedCount != lastPresentedPackLoadedTextures;
           const bool livePreviewSettingsChanged =
               lastPresentedFrameSequence != latestVisualFrame->Sequence ||
               liveDisplayRev != lastPresentedLiveDisplayRev ||
               std::fabs(liveHudScale - lastPresentedHudScale) > 1.0e-4F ||
               liveHideHud != lastPresentedHideHud;
-          if (livePreviewSettingsChanged) {
+          if (livePreviewSettingsChanged || packStateChanged) {
+            livePreviewPackPumpFrames = 18U;
+          }
+          bool packIndexPending = false;
+          if (!packIndexReady) {
+            const auto packStatus = packRuntime.Snapshot();
+            packIndexPending =
+                packStatus.LoadCustomTextures &&
+                (!packIndexReady || packStatus.IndexPending);
+          }
+          const bool packAsyncInFlight =
+              packIndexPending || packHasPendingLoads;
+          const bool shouldReplayLivePreview =
+              livePreviewSettingsChanged || packStateChanged ||
+              packAsyncInFlight || livePreviewPackPumpFrames > 0U;
+          Fast::Deko3d::SetTexturePackLivePreviewBoost(shouldReplayLivePreview);
+          if (shouldReplayLivePreview) {
             static std::vector<std::pair<Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan *,
                                          Sm3dlNativeGame::Sm3dlPicaScissorState>>
                 savedPreviewScissors;
@@ -6726,6 +6892,12 @@ void NativeA32WindowSession::PresentVisualFrame(
               lastPresentedLiveDisplayRev = liveDisplayRev;
               lastPresentedHudScale = liveHudScale;
               lastPresentedHideHud = liveHideHud;
+              lastPresentedPackGeneration = packGen;
+              lastPresentedPackIndexReady = packIndexReady;
+              lastPresentedPackLoadedTextures = packLoadedCount;
+              if (!packAsyncInFlight && livePreviewPackPumpFrames > 0U) {
+                --livePreviewPackPumpFrames;
+              }
               livePreviewActiveOnCurrentFrame = true;
               presentedVisualSample = true;
             }

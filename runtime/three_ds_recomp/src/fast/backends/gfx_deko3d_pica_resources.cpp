@@ -31,10 +31,10 @@ namespace Fast::Deko3d {
 namespace {
 constexpr uint32_t kDescriptorBytes = 32U;
 constexpr uint32_t kStagingAlignment = 256U;
-// Pack images are big (4x a native one); pace uploads at 4 MiB/frame so area
-// transitions never blow the 16.6 ms Switch frame budget (at least one texture
-// still uploads when mReplacementBytesThisFrame == 0).
-constexpr uint64_t kReplacementBytesPerFrame = 4ULL << 20;
+// Pack images are big (4x a native one); upload budgets are paced by
+// EffectiveReplacementBytesPerFrame() (4 MiB/frame during gameplay, expanded
+// to 32 MiB/frame while Settings live preview boost is active; at least one
+// texture still uploads when mReplacementBytesThisFrame == 0).
 constexpr uint64_t kUpscaleBytesPerFrame = 4ULL << 20;
 
 [[nodiscard]] bool UiUpscaleActive() {
@@ -450,6 +450,7 @@ void PicaResources::Shutdown() noexcept {
     mTexturePackDir.clear();
     SetTexturePackDetected(false);
     SetTexturePackDownscaleShift(0U);
+    SetTexturePackLivePreviewBoost(false);
     Sm3dl::PicaUiUpscaleWorker::Instance().Clear();
     mDevice = nullptr;
 }
@@ -951,9 +952,10 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             // Pace deferred texture-pack hashing across frames so finishing
             // background pack indexing never stalls rendering with a burst of
-            // synchronous base-level decodes on one frame.
-            constexpr uint32_t kMaxPackResolvesPerFrame = 2U;
-            if (mPackResolvesThisFrame >= kMaxPackResolvesPerFrame) {
+            // synchronous base-level decodes on one frame (expanded during
+            // paused Settings live preview so visible textures swap quickly).
+            const uint32_t maxPackResolvesPerFrame = EffectivePackResolvesPerFrame();
+            if (mPackResolvesThisFrame >= maxPackResolvesPerFrame) {
                 return 0U;
             }
             ++mPackResolvesThisFrame;
@@ -964,7 +966,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 return 0U;
             }
             ::Sm3dl::Renderer::AzaharTextureResolveResult resolved;
-            if (packRuntime.PackUsesNewHash()) {
+            if (packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures()) {
                 resolved = packRuntime.ResolveOrQueue({
                     .Width = static_cast<uint16_t>(view.Width),
                     .Height = static_cast<uint16_t>(view.Height),
@@ -1160,7 +1162,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         } else if (!packRuntime.HasIndexedTextures()) {
             pack.State = ::Sm3dl::Renderer::AzaharTextureResolveState::Missing;
             packChecked = true;
-        } else if (packRuntime.PackUsesNewHash()) {
+        } else if (packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures()) {
             const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
             if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
                 pack = packRuntime.ResolveOrQueue({
@@ -1489,7 +1491,8 @@ DkResHandle PicaResources::UploadReplacement(const Renderer3ds::PicaTextureView&
             }
         }
     }
-    if (mReplacementBytesThisFrame != 0U && mReplacementBytesThisFrame + stagingBytes > kReplacementBytesPerFrame) {
+    const uint64_t replacementBytesPerFrame = EffectiveReplacementBytesPerFrame();
+    if (mReplacementBytesThisFrame != 0U && mReplacementBytesThisFrame + stagingBytes > replacementBytesPerFrame) {
         return 0U; // the native texture is drawn this frame; the next frames upload it
     }
     const StreamSpan staging = mDevice->Stream(stagingBytes, kStagingAlignment);

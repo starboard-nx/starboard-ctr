@@ -236,8 +236,11 @@ class AzaharTexturePackRuntime final {
     // Lock-free fast-path queries for renderer hot paths.
     [[nodiscard]] bool IsIndexReady() const noexcept;
     [[nodiscard]] bool PackUsesNewHash() const noexcept;
+    [[nodiscard]] bool PackHasLegacyTextures() const noexcept;
     [[nodiscard]] bool HasIndexedTextures() const noexcept;
     [[nodiscard]] uint64_t PackGeneration() const noexcept;
+    [[nodiscard]] uint64_t LoadedTexturesCount() const noexcept;
+    [[nodiscard]] bool HasPendingLoads() const noexcept;
     [[nodiscard]] std::vector<AzaharMaterialCatalogEntry> MaterialCatalog() const;
     // Image imports share the existing pack worker; no file decoding in UI/frame code.
     [[nodiscard]] std::future<AzaharImageLoadResult> LoadEditorImage(std::filesystem::path path);

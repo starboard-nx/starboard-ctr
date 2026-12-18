@@ -6630,24 +6630,36 @@ void TestHardwarePolishComposer() {
                     "overlapping scrims did not composite via Porter-Duff over (0.50 over 0.50 = 0.75)");
         }
 
-        // Frames 5 & 6: 2-frame transition gap (Course with no scrim backdrop) holds scrim without flashing!
+        // Frames 5 & 6: 2-frame transition gap (Unknown with no scrim backdrop) holds scrim without flashing!
+        const std::vector<Sm3dlPicaDrawPacket> unknownGapLower{MakeDraw(Backdrop, Pass::Lower)};
         for (unsigned f = 5U; f <= 6U; ++f) {
-            FeedCustomLowerFrame(stream, courseLower, f, {upperCoins});
+            FeedCustomLowerFrame(stream, unknownGapLower, f, {upperCoins});
             const auto batch = fixture.Queue->TakePendingBatch();
             Require(findHoistedScrim(batch) != nullptr,
-                    "pause scrim dropped during 1-2 frame Pause/Window transition gap");
+                    "pause scrim dropped during 1-2 frame Pause/Window Unknown transition gap");
         }
 
-        // Frame 7: Window opens over Course (mUpperScene is now Course, mScene becomes Window).
+        // Returning to Course with no scrim clears hold immediately so the first Course frame has ZERO scrim!
+        FeedCustomLowerFrame(stream, courseLower, 7U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Course, "Course not restored after transition");
+        FeedCustomLowerFrame(stream, courseLower, 8U, {upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(findHoistedScrim(batch) == nullptr,
+                    "pause scrim flashed on first Course frame after returning from Pause");
+        }
+
+        // Frame 9: Window opens over Course (mUpperScene is Course, mScene becomes Window).
         std::vector<Sm3dlPicaDrawPacket> windowLower = courseLower;
         windowLower.push_back(MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, 0.80F}));
         windowLower.push_back(MakeDraw(WindowFrame, Pass::Lower));
-        FeedCustomLowerFrame(stream, windowLower, 7U, {upperCoins});
+        FeedCustomLowerFrame(stream, windowLower, 9U, {upperCoins});
         (void)fixture.Queue->TakePendingBatch();
         Require(composer.Scene() == CtrSingleScreenScene::Window, "Window scene not classified");
 
-        // Frame 8: Window with mUpperScene == Course STILL emits scrim!
-        FeedCustomLowerFrame(stream, windowLower, 8U, {upperCoins});
+        // Frame 10: Window with mUpperScene == Course STILL emits scrim!
+        FeedCustomLowerFrame(stream, windowLower, 10U, {upperCoins});
         {
             const auto batch = fixture.Queue->TakePendingBatch();
             const auto* scrim = findHoistedScrim(batch);
@@ -6656,16 +6668,104 @@ void TestHardwarePolishComposer() {
                     "Window scene did not emit dim scrim when mUpperScene was not Pause");
         }
 
-        // After 4 plain Course frames (exceeding the 3-frame hold), scrim clears completely.
-        for (unsigned f = 9U; f <= 12U; ++f) {
-            FeedCustomLowerFrame(stream, courseLower, f, {upperCoins});
-            (void)fixture.Queue->TakePendingBatch();
+        // Pause -> Window -> Course regression: as soon as Window closes to Course (no scrim backdrop),
+        // the very first Course frame emits ZERO pause scrim (no 1-frame 0.56x dark flash)!
+        FeedCustomLowerFrame(stream, doubleScrimPause, 11U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, windowLower, 12U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Window, "Pause -> Window not classified");
+        FeedCustomLowerFrame(stream, windowLower, 13U, {upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(findHoistedScrim(batch) != nullptr, "Pause -> Window must keep dim scrim active");
         }
-        FeedCustomLowerFrame(stream, courseLower, 13U, {upperCoins});
+        FeedCustomLowerFrame(stream, courseLower, 14U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Course, "Window -> Course not classified");
+        FeedCustomLowerFrame(stream, courseLower, 15U, {upperCoins});
         {
             const auto batch = fixture.Queue->TakePendingBatch();
             Require(findHoistedScrim(batch) == nullptr,
-                    "pause scrim failed to clear after the 3-frame transition hold expired");
+                    "Pause -> Window -> Course emitted a dark pause scrim flash on the first Course frame");
+        }
+
+        // MapPause -> Window -> Map regression: closing the quit/title modal back to Map
+        // emits ZERO pause scrim on the very first Map frame!
+        const std::vector<Sm3dlPicaDrawPacket> mapLower{
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(MapPanel, Pass::Lower),
+            MakeColoredDraw(MapTab, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+            MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+        };
+        std::vector<Sm3dlPicaDrawPacket> mapPauseLower = mapLower;
+        mapPauseLower.push_back(MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, 1.0F}));
+        mapPauseLower.push_back(MakeDraw(TwoRowA, Pass::Lower));
+        mapPauseLower.push_back(MakeDraw(TwoRowB, Pass::Lower));
+        std::vector<Sm3dlPicaDrawPacket> mapWindowLower = mapLower;
+        mapWindowLower.push_back(MakeColoredDraw(Backdrop, Pass::Lower, {0.0F, 0.0F, 0.0F, 1.0F}));
+        mapWindowLower.push_back(MakeDraw(WindowFrame, Pass::Lower));
+
+        FeedCustomLowerFrame(stream, mapLower, 16U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Map, "Map scene not classified");
+        FeedCustomLowerFrame(stream, mapPauseLower, 17U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::MapPause, "MapPause scene not classified");
+        FeedCustomLowerFrame(stream, mapPauseLower, 18U, {upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(findHoistedScrim(batch) != nullptr, "MapPause must emit dim scrim");
+        }
+        FeedCustomLowerFrame(stream, mapWindowLower, 19U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Window, "MapPause -> Window not classified");
+        FeedCustomLowerFrame(stream, mapWindowLower, 20U, {upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(findHoistedScrim(batch) != nullptr, "MapPause -> Window must keep dim scrim steady");
+        }
+        FeedCustomLowerFrame(stream, mapLower, 21U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Map, "Window -> Map not classified");
+        FeedCustomLowerFrame(stream, mapLower, 22U, {upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(findHoistedScrim(batch) == nullptr,
+                    "MapPause -> Window -> Map emitted a dark pause scrim flash on the first Map frame");
+        }
+
+        // Pause -> Unknown -> RawCopy exit wipe regression (Select Course / Exit Stage):
+        // once a captured framebuffer wipe (SamplesRawCopy) starts on an Unknown hold frame,
+        // the hoisted pause scrim MUST NOT re-apply on top of the already-dimmed capture.
+        FeedCustomLowerFrame(stream, doubleScrimPause, 23U, {upperCoins});
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, doubleScrimPause, 24U, {upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(findHoistedScrim(batch) != nullptr, "Pause before exit wipe must emit dim scrim");
+        }
+        // Record a raw-copy texture capture of the upper target (as WipeFadeWhite does).
+        fixture.Queue->BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+        constexpr uint32_t kWipeCopyOffset = 0x00680000U;
+        constexpr uint32_t kWipeCopyBytes = 256U * 8U * 4U;
+        {
+            bool rawDeferred = false;
+            bool rawSuppressed = false;
+            std::string err;
+            Require(composer.SubmitDisplayTransfer(
+                        {kGuestBase + kColorOffset, kGuestBase + kWipeCopyOffset, 0U, 0U, 0U, kWipeCopyBytes},
+                        &rawDeferred, &err, &rawSuppressed),
+                    "exit wipe raw copy rejected: " + err);
+        }
+        Sm3dlPicaDrawPacket wipeRawCopyDraw = MakeDraw(UpperQuad, Pass::Upper);
+        wipeRawCopyDraw.Registers[0x085U] = (kPhysicalBase + kWipeCopyOffset) >> 3U;
+        const std::vector<Sm3dlPicaDrawPacket> unknownLower{MakeDraw(Backdrop, Pass::Lower)};
+        FeedCustomLowerFrame(stream, unknownLower, 25U, {wipeRawCopyDraw, upperCoins});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(findHoistedScrim(batch) == nullptr,
+                    "Pause -> Unknown raw-copy exit wipe double-dimmed the captured frame");
         }
     }
 
@@ -7221,24 +7321,33 @@ uint64_t PollTestRepeatStarMedalEvent() noexcept {
 void TestStarMedalPulseAndSlots() {
     gSection = "repeat star medal 60 FPS pulse curve, slot geometry, and projection transform";
 
-    // 1. Pulse scale curve edge cases (0 ms, peak ~1.32, >= 260 ms, negative, NaN/Inf).
+    // 1. Pulse scale curve edge cases (0 ms, fast 75 ms pop-up to 1.42x, smooth 205 ms settle to 280 ms,
+    //    negative, NaN/Inf).
+    Require(Near(kStarMedalPulseDurationMs, 280.0F, 1e-6F) &&
+                Near(kStarMedalPulseAttackMs, 75.0F, 1e-6F),
+            "pulse timing constants must be 75 ms attack / 280 ms total");
     Require(Near(ComputeStarMedalPulseScale(0.0F), 1.0F, 1e-6F), "pulse at 0 ms must be 1.0");
     Require(Near(ComputeStarMedalPulseScale(-5.0F), 1.0F, 1e-6F), "pulse at negative ms must be 1.0");
-    Require(Near(ComputeStarMedalPulseScale(260.0F), 1.0F, 1e-6F), "pulse at 260 ms must be 1.0");
-    Require(Near(ComputeStarMedalPulseScale(500.0F), 1.0F, 1e-6F), "pulse past 260 ms must be 1.0");
-    Require(Near(ComputeStarMedalPulseScale(std::numeric_limits<float>::quiet_NaN()), 1.0F, 1e-6F),
+    Require(Near(ComputeStarMedalPulseScale(280.0F), 1.0F, 1e-6F), "pulse at 280 ms must be 1.0");
+    Require(Near(ComputeStarMedalPulseScale(500.0F), 1.0F, 1e-6F), "pulse past 280 ms must be 1.0");
+    const auto bitFloat = [](uint32_t raw) noexcept {
+        const volatile uint32_t bits = raw;
+        return std::bit_cast<float>(static_cast<uint32_t>(bits));
+    };
+    Require(Near(ComputeStarMedalPulseScale(bitFloat(0x7FC00000U)), 1.0F, 1e-6F),
             "pulse on NaN must clamp to 1.0");
-    Require(Near(ComputeStarMedalPulseScale(std::numeric_limits<float>::infinity()), 1.0F, 1e-6F),
+    Require(Near(ComputeStarMedalPulseScale(bitFloat(0x7F800000U)), 1.0F, 1e-6F),
             "pulse on +Inf must clamp to 1.0");
-    Require(Near(ComputeStarMedalPulseScale(-std::numeric_limits<float>::infinity()), 1.0F, 1e-6F),
+    Require(Near(ComputeStarMedalPulseScale(bitFloat(0xFF800000U)), 1.0F, 1e-6F),
             "pulse on -Inf must clamp to 1.0");
-    const float peakMs = kStarMedalPulseDurationMs * std::pow(0.5F, 4.0F / 3.0F);
-    Require(Near(ComputeStarMedalPulseScale(peakMs), 1.32F, 1e-4F), "pulse peak must reach ~1.32");
-    Require(ComputeStarMedalPulseScale(30.0F) > 1.05F &&
-                ComputeStarMedalPulseScale(30.0F) < ComputeStarMedalPulseScale(peakMs) &&
+    Require(Near(ComputeStarMedalPulseScale(75.0F), 1.42F, 1e-4F), "pulse peak at 75 ms must reach 1.42");
+    Require(ComputeStarMedalPulseScale(30.0F) > 1.15F &&
+                ComputeStarMedalPulseScale(30.0F) < ComputeStarMedalPulseScale(75.0F) &&
                 ComputeStarMedalPulseScale(200.0F) > 1.05F &&
-                ComputeStarMedalPulseScale(200.0F) < ComputeStarMedalPulseScale(peakMs),
-            "pulse curve must rise before peak and settle cleanly after peak");
+                ComputeStarMedalPulseScale(200.0F) < ComputeStarMedalPulseScale(75.0F) &&
+                ComputeStarMedalPulseScale(260.0F) > 1.005F &&
+                ComputeStarMedalPulseScale(260.0F) < ComputeStarMedalPulseScale(200.0F),
+            "pulse curve must pop up rapidly to 75 ms and ease out smoothly over 205 ms to 280 ms");
 
     // 2. 1-, 2-, and 3-medal slot geometry bounds and centers.
     {
@@ -7347,18 +7456,19 @@ void TestStarMedalPulseAndSlots() {
                     "idle star_medals projection rows must stay untouched");
         }
 
-        // Trigger repeat Star Medal on slot 1 (center medal, seq=1).
-        gTestRepeatStarMedalEvent.store((1ULL << 2U) | 1U, std::memory_order_relaxed);
+        // Trigger repeat Star Medal on slot 0 (leftmost medal, seq=1) near peak
+        // and verify unclipped top headroom above lower-screen y=0!
+        gTestRepeatStarMedalEvent.store((1ULL << 2U) | 0U, std::memory_order_relaxed);
         FeedCustomLowerFrame(stream, courseLower, 2U);
         (void)fixture.Queue->TakePendingBatch();
-        std::this_thread::sleep_for(std::chrono::milliseconds(45));
+        std::this_thread::sleep_for(std::chrono::milliseconds(65));
         FeedCustomLowerFrame(stream, courseLower, 3U);
         {
             const auto pulseBatch = fixture.Queue->TakePendingBatch();
-            // 2 upper + 3 split star_medals draws (slots 0, 2, then pulsing slot 1 last) + lives + reserve = 7 draws.
+            // 2 upper + 3 split star_medals draws (slots 1, 2, then pulsing slot 0 last) + lives + reserve = 7 draws.
             Require(pulseBatch.Draws.size() == 7U,
                     "pulsing 3-medal Course draw must emit 2 non-pulsing slots + 1 pulsing slot");
-            // Draws[2] and Draws[3]: non-pulsing slots 0 and 2 keep unmodified projection rows.
+            // Draws[2] and Draws[3]: non-pulsing slots 1 and 2 keep unmodified projection rows.
             for (size_t idx : {size_t{2}, size_t{3}}) {
                 const auto& u = pulseBatch.Draws[idx].Packet.VertexShader.FloatUniforms;
                 Require(Near(u[4][1], -1.0F / 120.0F, 1e-5F) && Near(u[4][3], 1.0F, 1e-5F) &&
@@ -7366,24 +7476,55 @@ void TestStarMedalPulseAndSlots() {
                             pulseBatch.Draws[idx].State.Scissor.Mode == Sm3dlPicaScissorMode::Include,
                         "non-pulsing medal slots must emit first with normal projection uniforms and target clip");
             }
-            // Draws[4]: pulsing slot 1 emitted LAST with scaled row0/row1 and bias around (160, 21.5).
+            // Draws[4]: pulsing slot 0 emitted LAST with scaled row0/row1 around (130, 21.5)
+            // and unclipped upper-screen target scissor extending past lower-screen y=0!
+            const auto& pDraw = pulseBatch.Draws[4];
+            const auto& pu = pDraw.Packet.VertexShader.FloatUniforms;
+            const float pRow0 = pu[4][1] / (-1.0F / 120.0F);
+            const float pRow1 = pu[5][0] / (-1.0F / 160.0F);
+            const float ndcX = 1.0F - 21.5F / 120.0F;
+            const float ndcY = 1.0F - 130.0F / 160.0F;
+            const float lowerYZeroTargetX =
+                static_cast<float>(pDraw.State.Viewport.CornerX) +
+                kCtrLowerScreenHeight * (pDraw.State.Viewport.HalfWidth / kCtrTargetHalfWidth);
+            const uint16_t clampedTopX2 = static_cast<uint16_t>(
+                std::clamp(std::ceil(lowerYZeroTargetX) - 1.0F, 0.0F, kCtrUpperScreenHeight - 1.0F));
+            Require(pRow0 > 1.30F && pRow0 <= 1.421F && Near(pRow0, pRow1, 1e-4F) &&
+                        Near(pu[4][3], pRow0 + (1.0F - pRow0) * ndcX, 1e-4F) &&
+                        Near(pu[5][3], pRow1 + (1.0F - pRow1) * ndcY, 1e-4F) &&
+                        pDraw.State.Scissor.Mode == Sm3dlPicaScissorMode::Include &&
+                        pDraw.State.Scissor.X2 > clampedTopX2 &&
+                        pDraw.State.Scissor.X2 <= static_cast<uint16_t>(kCtrUpperScreenHeight - 1.0F),
+                    "pulsing slot 0 must expand above lower-screen y=0 with unclipped upper-screen headroom");
+        }
+
+        // Trigger repeat Star Medal on slot 1 (center medal, seq=2) as well.
+        gTestRepeatStarMedalEvent.store((2ULL << 2U) | 1U, std::memory_order_relaxed);
+        FeedCustomLowerFrame(stream, courseLower, 4U);
+        (void)fixture.Queue->TakePendingBatch();
+        std::this_thread::sleep_for(std::chrono::milliseconds(55));
+        FeedCustomLowerFrame(stream, courseLower, 5U);
+        {
+            const auto pulseBatch = fixture.Queue->TakePendingBatch();
+            // Slot 0 may still be settling alongside slot 1; find slot 1's pulsing draw (emitted last).
             const auto& pu = pulseBatch.Draws[4].Packet.VertexShader.FloatUniforms;
             const float pRow0 = pu[4][1] / (-1.0F / 120.0F);
             const float pRow1 = pu[5][0] / (-1.0F / 160.0F);
             const float ndcX = 1.0F - 21.5F / 120.0F;
             const float ndcY = 1.0F - 160.0F / 160.0F;
-            Require(pRow0 > 1.05F && pRow0 <= 1.321F && Near(pRow0, pRow1, 1e-4F) &&
+            Require(pulseBatch.Draws.size() == 7U &&
+                        pRow0 > 1.20F && pRow0 <= 1.421F && Near(pRow0, pRow1, 1e-4F) &&
                         Near(pu[4][3], pRow0 + (1.0F - pRow0) * ndcX, 1e-4F) &&
                         Near(pu[5][3], pRow1 + (1.0F - pRow1) * ndcY, 1e-4F) &&
                         pulseBatch.Draws[4].State.Scissor.Mode == Sm3dlPicaScissorMode::Include,
                     "pulsing slot 1 must emit last with exact sub-pixel TransformNextDrawProjectionRows scaling");
         }
 
-        // Savestate restore (Reset) with same event seq=1 must NOT re-trigger the pulse!
+        // Savestate restore (Reset) with same event seq=2 must NOT re-trigger the pulse!
         composer.Reset();
-        FeedCustomLowerFrame(stream, courseLower, 4U);
+        FeedCustomLowerFrame(stream, courseLower, 6U);
         (void)fixture.Queue->TakePendingBatch();
-        FeedCustomLowerFrame(stream, courseLower, 5U);
+        FeedCustomLowerFrame(stream, courseLower, 7U);
         {
             const auto restoredBatch = fixture.Queue->TakePendingBatch();
             Require(restoredBatch.Draws.size() == 5U,

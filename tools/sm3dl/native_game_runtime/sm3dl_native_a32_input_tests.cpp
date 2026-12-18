@@ -323,17 +323,20 @@ void TestSingleScreenInput() {
         Require(reset.NextDelayMs() == 0.0, "a pass that is not a pair resets the frame delay");
 
         // Multi-bucket InputFrameDelay Stage 1: all 4 cadence buckets track
-        // independent sliding windows with 1.5 ms margin, 12.0 ms cap, soft
+        // independent sliding windows with 2.5 ms margin, 10.5 ms cap, soft
         // vs hard two-tier backoff, and 30-pass cooldown isolation.
         using Bucket = InputFrameDelay::CadenceBucket;
         using Headroom = InputFrameDelay::RenderHeadroomSample;
-        Require(InputFrameDelay::kMarginMs == 1.5 &&
-                    InputFrameDelay::kCapMs == 12.0 &&
-                    InputFrameDelay::kSingleStepCapMs == 12.0 &&
-                    InputFrameDelay::kHardNearMissMs == 0.25 &&
-                    InputFrameDelay::kSoftNearMissMs == 1.25 &&
-                    InputFrameDelay::kCooldownPasses == 30U,
-                "InputFrameDelay Stage 1 constants mismatch");
+        Require(InputFrameDelay::kMarginMs == 2.5 &&
+                    InputFrameDelay::kCapMs == 10.5 &&
+                    InputFrameDelay::kSingleStepCapMs == 10.5 &&
+                    InputFrameDelay::kHardNearMissMs == 0.75 &&
+                    InputFrameDelay::kSoftNearMissMs == 1.75 &&
+                    InputFrameDelay::kCooldownPasses == 30U &&
+                    InputFrameDelay::kRenderMarginMs == 3.0 &&
+                    InputFrameDelay::kRenderMinSafeSlackMs == 2.5 &&
+                    InputFrameDelay::kMaxCrossBoundaryMs == 4.0,
+                "InputFrameDelay Stage 1/2 constants mismatch");
         InputFrameDelay multi;
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
             multi.Observe(11.0, Bucket::Pair);
@@ -341,16 +344,16 @@ void TestSingleScreenInput() {
             multi.Observe(12.5, Bucket::SingleNonStep);
             multi.Observe(Bucket::Native30, 10.0, 1.0);
         }
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - 9.5) < 1e-9,
-                "Pair bucket reports independent slack minus 1.5 ms margin");
-        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 5.0) < 1e-9,
-                "SingleStep bucket reports slack minus 1.5 ms margin");
-        Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - 11.0) < 1e-9,
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - 8.5) < 1e-9,
+                "Pair bucket reports independent slack minus 2.5 ms margin");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 4.0) < 1e-9,
+                "SingleStep bucket reports slack minus 2.5 ms margin");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - 10.0) < 1e-9,
                 "SingleNonStep bucket tracks independent slack without resetting Pair");
-        Require(std::fabs(multi.DelayMs(Bucket::Native30) - 9.5) < 1e-9,
+        Require(std::fabs(multi.DelayMs(Bucket::Native30) - 8.5) < 1e-9,
                 "Native30 bucket counts applied delay into its independent window");
 
-        // All four cadence buckets cap at 12.0 ms in Stage 1.
+        // All four cadence buckets cap at 10.5 ms in Stage 1.
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
             multi.Observe(30.0, Bucket::Pair);
             multi.Observe(30.0, Bucket::SingleStep);
@@ -358,26 +361,26 @@ void TestSingleScreenInput() {
             multi.Observe(30.0, Bucket::Native30);
         }
         Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
-                "Pair bucket caps at 12 ms");
+                "Pair bucket caps at 10.5 ms");
         Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
                           InputFrameDelay::kSingleStepCapMs) < 1e-9,
-                "SingleStep bucket caps at 12 ms");
+                "SingleStep bucket caps at 10.5 ms");
         Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - InputFrameDelay::kCapMs) < 1e-9,
-                "SingleNonStep bucket caps at 12 ms");
+                "SingleNonStep bucket caps at 10.5 ms");
         Require(std::fabs(multi.DelayMs(Bucket::Native30) - InputFrameDelay::kCapMs) < 1e-9,
-                "Native30 bucket caps at 12 ms");
+                "Native30 bucket caps at 10.5 ms");
 
-        // Soft near-miss (0.25 <= wait < 1.25): proportional step-down clamping
+        // Soft near-miss (0.75 <= wait < 1.75): proportional step-down clamping
         // the window to observed slack without oscillating to 0.0 ms.
-        multi.Observe(Bucket::SingleStep, 0.75, 8.0); // slack = 8.75 -> delay steps down to 7.25 ms
-        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 7.25) < 1e-9,
+        multi.Observe(Bucket::SingleStep, 1.25, 8.0); // slack = 9.25 -> delay steps down to 6.75 ms
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 6.75) < 1e-9,
                 "SingleStep soft near-miss must step down proportionally without dropping to zero");
         Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
                 "SingleStep soft near-miss does not disturb other buckets");
 
-        // Hard near-miss (< 0.25 ms) on SingleStep triggers instant drop to 0.0
+        // Hard near-miss (< 0.75 ms) on SingleStep triggers instant drop to 0.0
         // and cooldown ONLY on SingleStep; all other buckets stay untouched.
-        multi.Observe(0.20, Bucket::SingleStep);
+        multi.Observe(0.70, Bucket::SingleStep);
         Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
                 "SingleStep hard near-miss immediately drops SingleStep delay to zero");
         Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9 &&
@@ -398,7 +401,7 @@ void TestSingleScreenInput() {
                 "SingleStep resumes cleanly once 30-pass cooldown and 32-pass window finish");
 
         // Stage 2 cross-boundary closed-loop controller:
-        // Ramps up to +5.0 ms when TailFence finishes before swap and render
+        // Ramps up to +4.0 ms when TailFence finishes before swap and render
         // headroom exists, does not falsely trip Stage 1 hard-backoff when
         // submitWaitMs == 0 during intentional crossing, and instantly zeroes
         // Stage 2 in 1 frame on any unsafe render sample while keeping Stage 1 intact.
@@ -407,64 +410,64 @@ void TestSingleScreenInput() {
             Require(cross.CrossBoundaryEnabled(), "Stage 2 cross-boundary enabled by default");
             const Headroom healthy{0.0, 9.0, 8.0, true, false};
             for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
-                cross.Observe(Bucket::SingleStep, 11.5, 0.0); // Stage 1 = 10.0 ms
+                cross.Observe(Bucket::SingleStep, 11.5, 0.0); // Stage 1 = 9.0 ms
                 cross.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
             }
-            Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 10.0) < 1e-9,
-                    "Stage 1 reaches 10.0 ms");
-            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 5.0) < 1e-9,
-                    "Stage 2 ramps up to +5.0 ms cap when GPU and render headroom are healthy");
-            Require(std::fabs(cross.DelayMs(Bucket::SingleStep) - 15.0) < 1e-9,
+            Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
+                    "Stage 1 reaches 9.0 ms");
+            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 4.0) < 1e-9,
+                    "Stage 2 ramps up to +4.0 ms cap when GPU and render headroom are healthy");
+            Require(std::fabs(cross.DelayMs(Bucket::SingleStep) - 13.0) < 1e-9,
                     "Total delay combines Stage 1 + Stage 2");
 
-            // Total delay caps cleanly at 16.0 ms when Stage 1 = 12.0 + Stage 2 = 5.0.
+            // Total delay caps cleanly at Stage 1 (10.5) + Stage 2 (4.0) = 14.5 ms.
             InputFrameDelay capped;
             for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
                 capped.Observe(Bucket::Native30, 15.0, 0.0);
                 capped.ObserveRenderHeadroom(Bucket::Native30, healthy);
             }
-            Require(std::fabs(capped.Stage1DelayMs(Bucket::Native30) - 12.0) < 1e-9 &&
-                        std::fabs(capped.CrossBoundaryDelayMs(Bucket::Native30) - 5.0) < 1e-9 &&
-                        std::fabs(capped.DelayMs(Bucket::Native30) - 16.0) < 1e-9,
-                    "Stage 1 + Stage 2 total delay caps at 16.0 ms");
+            Require(std::fabs(capped.Stage1DelayMs(Bucket::Native30) - 10.5) < 1e-9 &&
+                        std::fabs(capped.CrossBoundaryDelayMs(Bucket::Native30) - 4.0) < 1e-9 &&
+                        std::fabs(capped.DelayMs(Bucket::Native30) - 14.5) < 1e-9,
+                    "Stage 1 + Stage 2 total delay respects 10.5 + 4.0 ms caps");
 
             // During normal cross-boundary operation, submitWaitMs == 0.0 while
-            // applied == 15.0, expectedCross == 5.0, renderIdleMs == 3.5:
-            // effectiveWait = 0 + 5.0 - 3.5 = 1.5 >= 1.25 (healthy) and
-            // slack = 0 + 15.0 - 3.5 = 11.5 (Stage 1 stays 10.0 ms, zero false backoff!).
+            // applied == 13.0, expectedCross == 4.0, renderIdleMs == 1.5:
+            // effectiveWait = 0 + 4.0 - 1.5 = 2.5 >= 1.75 (healthy) and
+            // slack = 0 + 13.0 - 1.5 = 11.5 (Stage 1 stays 9.0 ms, zero false backoff!).
             for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
-                cross.Observe(Bucket::SingleStep, 0.0, 15.0, 5.0, 3.5);
-                cross.ObserveRenderHeadroom(Bucket::SingleStep, {3.5, 5.5, 4.5, true, false});
+                cross.Observe(Bucket::SingleStep, 0.0, 13.0, 4.0, 1.5);
+                cross.ObserveRenderHeadroom(Bucket::SingleStep, {1.5, 6.5, 5.5, true, false});
             }
-            Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 10.0) < 1e-9 &&
-                        std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 5.0) < 1e-9 &&
-                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 15.0) < 1e-9,
+            Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
+                        std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 4.0) < 1e-9 &&
+                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 13.0) < 1e-9,
                     "Stage 2 crossing D_{K-1} must not falsely trigger Stage 1 hard-backoff");
 
             // Disabling cross-boundary zeroes Stage 2 immediately while preserving Stage 1.
             cross.SetCrossBoundaryEnabled(false);
             Require(cross.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
-                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 10.0) < 1e-9,
+                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                     "SetCrossBoundaryEnabled(false) disables Stage 2 while keeping Stage 1");
             cross.SetCrossBoundaryEnabled(true);
-            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 5.0) < 1e-9,
+            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 4.0) < 1e-9,
                     "SetCrossBoundaryEnabled(true) restores Stage 2");
 
             // Each unsafe render condition must zero Stage 2 in 1 frame while
             // preserving Stage 1 intact.
             const std::array<Headroom, 4> unsafeSamples{{
-                {3.5, 5.5, 4.5, false, false}, // TailFence late (!GpuFinishedBeforeSwap)
-                {3.5, 5.5, 4.5, true, true},   // DeadlineMissed
-                {3.5, 1.4, 4.5, true, false},  // PacerWaitMs < 1.5
-                {3.5, 5.5, 1.4, true, false},  // GpuWallSlackMs < 1.5
+                {1.5, 6.5, 5.5, false, false}, // TailFence late (!GpuFinishedBeforeSwap)
+                {1.5, 6.5, 5.5, true, true},   // DeadlineMissed
+                {1.5, 2.4, 5.5, true, false},  // PacerWaitMs < 2.5
+                {1.5, 6.5, 2.4, true, false},  // GpuWallSlackMs < 2.5
             }};
             for (const auto& bad : unsafeSamples) {
                 InputFrameDelay testCross = cross;
                 testCross.ObserveRenderHeadroom(Bucket::SingleStep, bad);
                 Require(testCross.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
                         "unsafe render headroom sample must instantly zero Stage 2");
-                Require(std::fabs(testCross.Stage1DelayMs(Bucket::SingleStep) - 10.0) < 1e-9 &&
-                            std::fabs(testCross.DelayMs(Bucket::SingleStep) - 10.0) < 1e-9,
+                Require(std::fabs(testCross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
+                            std::fabs(testCross.DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                         "Stage 2 backoff must preserve Stage 1 intact for zero stutter");
             }
         }
@@ -2275,6 +2278,62 @@ int main(int argc, char** argv) {
             latch.CommitStep(s5, eligible);
             Require(s1 == y && s2 == 0U && s3 == y && s4 == 0U && s5 == y,
                     "15 Hz rapid mash must alternate Y, 0, Y, 0, Y with zero dropped mashes");
+        }
+
+        // 3b. 30 Hz rapid mash via PendingRePressMask + 60 Hz sub-step HID ring
+        //     injection: consecutive 30 Hz steps each observe a fresh 0 -> 1
+        //     rising edge (33.3 ms cycle) while < 2 samples keep the 2-step fallback.
+        {
+            StepButtonEdgeLatch latch;
+            // Step 1: initial press -> delivers Y, PendingRePressMask == 0.
+            latch.ObservePoll(y, y, 0U);
+            Require(latch.PendingRePressMask(y, eligible) == 0U,
+                    "initial press must not report a pending re-press");
+            const uint32_t s1 = latch.ResolveForRefresh(y, eligible);
+            Require(s1 == y, "step 1 delivers initial Y press");
+            latch.CommitStep(s1, eligible);
+
+            // Step 2: 1 -> 0 -> 1 mash between steps with >= 2 sub-step ring samples.
+            latch.ObservePoll(y | start, y | start, y | start);
+            const uint32_t r2 = latch.PendingRePressMask(y | start, eligible);
+            Require(r2 == y,
+                    "step 2 rapid 1 -> 0 -> 1 mash must report eligible Y re-press only");
+            const uint32_t early2 = latch.ResolveForRefresh(y, eligible);
+            const uint32_t final2 = early2 | r2;
+            Require(early2 == 0U && final2 == y,
+                    "step 2 sub-step ring injects 0 release then Y re-press");
+            latch.CommitStep(final2, eligible);
+            Require(latch.LastStepDelivered() == y &&
+                        (latch.PendingRise() & eligible) == 0U &&
+                        (latch.PendingFall() & eligible) == 0U,
+                    "committing sub-step re-press clears pending rise/fall cleanly");
+
+            // Step 3: immediate consecutive 1 -> 0 -> 1 mash -> another 0 -> Y pair!
+            latch.ObservePoll(y, y, y);
+            const uint32_t r3 = latch.PendingRePressMask(y, eligible);
+            const uint32_t early3 = latch.ResolveForRefresh(y, eligible);
+            const uint32_t final3 = early3 | r3;
+            Require(r3 == y && early3 == 0U && final3 == y,
+                    "step 3 consecutive 30 Hz rapid mash injects fresh 0 -> Y rising edge");
+            latch.CommitStep(final3, eligible);
+
+            // Step 4: continuous hold has zero pending re-press.
+            latch.ObservePoll(y, 0U, 0U);
+            Require(latch.PendingRePressMask(y, eligible) == 0U &&
+                        latch.ResolveForRefresh(y, eligible) == y,
+                    "continuous hold after rapid mash reports no spurious re-press");
+            latch.CommitStep(y, eligible);
+
+            // Step 5-6: when < 2 ring samples are available, commit ResolveForRefresh
+            // (0) so the 2-step fallback delivers 0 on step 5 and Y on step 6.
+            latch.ObservePoll(y, y, y);
+            const uint32_t fallback5 = latch.ResolveForRefresh(y, eligible);
+            Require(fallback5 == 0U, "single-sample fallback injects 0 release on step 5");
+            latch.CommitStep(fallback5, eligible);
+            latch.ObservePoll(y, 0U, 0U);
+            const uint32_t fallback6 = latch.ResolveForRefresh(y, eligible);
+            Require(fallback6 == y, "single-sample fallback delivers Y re-press on step 6");
+            latch.CommitStep(fallback6, eligible);
         }
 
         // 4. Continuous hold (1, 1, 1, 1) untouched, zero release lag, Start passthrough.

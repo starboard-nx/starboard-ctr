@@ -1519,7 +1519,6 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
 }
 
 void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
-    constexpr uint64_t kFxaaScratchNamespace = 0xDE0C3DF0AA000001ULL;
     const uint32_t contentW = target.Extent.Width;
     const uint32_t contentH = target.Extent.Height;
     const uint32_t allocW = target.Alloc.Width;
@@ -1527,17 +1526,21 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
     if (contentW == 0U || contentH == 0U || allocW == 0U || allocH == 0U) {
         return;
     }
-    PicaDisplay* scratch = mTargets.GetDisplay(kFxaaScratchNamespace, 0U, allocW, allocH, allocW, allocH);
-    if (scratch == nullptr) {
+    if (!mTargets.EnsureFxaaAlt(target)) {
+        return;
+    }
+    const StreamSpan params = mDevice.Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
+    if (params.Cpu == nullptr) {
         return;
     }
     DkCmdBuf cmd = mDevice.Cmd();
-    dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
-    const DkImageRect rect = {0, 0, 0, contentW, contentH, 1};
-    dkCmdBufBlitImage(cmd, &target.ColorView, &rect, &scratch->View, &rect, DkBlitFlag_FilterNearest, 0);
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    const bool descriptorWritten = mResources.TakeDescriptorWritten();
+    const uint32_t barrierFlags =
+        DkInvalidateFlags_Image | (descriptorWritten ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U);
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, barrierFlags);
 
-    BindPicaTarget(target, nullptr);
+    const DkImageView* colors[] = {&target.FxaaAltView};
+    dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     const DkScissor whole = {0, 0, contentW, contentH};
     dkCmdBufSetScissors(cmd, 0, &whole, 1);
 
@@ -1560,38 +1563,44 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
 
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
 
-    const StreamSpan params = mDevice.Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
-    if (params.Cpu != nullptr) {
-        PicaScanoutUvParams uvParams{};
-        const float rcpW = 1.0F / static_cast<float>(scratch->AllocWidth);
-        const float rcpH = 1.0F / static_cast<float>(scratch->AllocHeight);
-        const float scaleU = static_cast<float>(contentW) * rcpW;
-        const float scaleV = static_cast<float>(contentH) * rcpH;
-        // Identity orientation inside target->Color (Reserved=1 disables portrait/landscape transpose).
-        uvParams.Flip = Deko3d::ClipYSwizzleNegates(mFlipY) ? 1.0F : 0.0F;
-        uvParams.Reserved = 1.0F;
-        uvParams.ScaleU = scaleU;
-        uvParams.ScaleV = scaleV;
-        uvParams.OffsetU = 0.0F;
-        uvParams.OffsetV = 0.0F;
-        uvParams.MinU = 0.5F * rcpW;
-        uvParams.MinV = 0.5F * rcpH;
-        uvParams.MaxU = std::max(0.5F * rcpW, scaleU - 0.5F * rcpW);
-        uvParams.MaxV = std::max(0.5F * rcpH, scaleV - 0.5F * rcpH);
-        uvParams.RcpTexU = rcpW;
-        uvParams.RcpTexV = rcpH;
-        std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
-        const DkShader* shaders[] = {mScanoutVertex, mScanoutFxaaFragment};
-        dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
-        dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
-        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(scratch->ImageSlot, mLinearClampSampler));
-        dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
-        dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
-        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
-        dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
-        mTargets.BumpTargetWrite(target);
-        target.FxaaAppliedSinceClear = true;
-    }
+    PicaScanoutUvParams uvParams{};
+    const float rcpW = 1.0F / static_cast<float>(allocW);
+    const float rcpH = 1.0F / static_cast<float>(allocH);
+    const float scaleU = static_cast<float>(contentW) * rcpW;
+    const float scaleV = static_cast<float>(contentH) * rcpH;
+    // Identity orientation inside target->Color (Reserved=1 disables portrait/landscape transpose).
+    uvParams.Flip = Deko3d::ClipYSwizzleNegates(mFlipY) ? 1.0F : 0.0F;
+    uvParams.Reserved = 1.0F;
+    uvParams.ScaleU = scaleU;
+    uvParams.ScaleV = scaleV;
+    uvParams.OffsetU = 0.0F;
+    uvParams.OffsetV = 0.0F;
+    uvParams.MinU = 0.5F * rcpW;
+    uvParams.MinV = 0.5F * rcpH;
+    uvParams.MaxU = std::max(0.5F * rcpW, scaleU - 0.5F * rcpW);
+    uvParams.MaxV = std::max(0.5F * rcpH, scaleV - 0.5F * rcpH);
+    uvParams.RcpTexU = rcpW;
+    uvParams.RcpTexV = rcpH;
+    std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
+
+    const DkShader* shaders[] = {mScanoutVertex, mScanoutFxaaFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
+    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler));
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+    dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+
+    std::swap(target.Memory, target.FxaaAltMemory);
+    std::swap(target.Color, target.FxaaAltColor);
+    std::swap(target.ColorSlot, target.FxaaAltSlot);
+    std::swap(target.Bytes, target.FxaaAltBytes);
+    // DkImageView holds a pointer to its DkImage; rebind views to the swapped slots.
+    dkImageViewDefaults(&target.ColorView, &target.Color);
+    dkImageViewDefaults(&target.FxaaAltView, &target.FxaaAltColor);
+    mTargets.BumpTargetWrite(target);
+    target.FxaaAppliedSinceClear = true;
+
     const bool swizzleSet = mDrawState.ViewportSwizzleSet;
     mBoundTarget = nullptr;
     mBoundDepth = nullptr;

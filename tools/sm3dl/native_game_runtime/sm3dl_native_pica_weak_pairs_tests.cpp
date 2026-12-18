@@ -3867,6 +3867,119 @@ int main() {
               "RC5 Course Clear: PictureFont20 smooth 16px slide without UV swap still interpolates");
     }
 
+    // RC7 HUD digit split guard:
+    //  0: PictureFont20 draws with identical WideCanvasShift (-1.0) but disjoint
+    //     viewports (e.g. unmoved full-screen vs compact relocated timer) -> SNAP.
+    //  1: Smooth per-step HUD viewport glide (e.g. Course Clear tally) -> INTERPOLATE.
+    //  2: NDC unit-quad digit (basis=0.08, dTrans=1.5 NDC = 300px) -> SNAP.
+    //  3: NDC unit-quad smooth 16px slide (basis=0.08, dTrans=0.08 NDC) -> INTERPOLATE.
+    {
+        const auto makeHudDigit = [&](uint64_t sub, uint64_t key, float basis, float tx,
+                                      int16_t cornerY, float halfH, float wideShift) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 500U;
+            plan.State.Viewport.CornerX = 0;
+            plan.State.Viewport.CornerY = cornerY;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = halfH;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.WideCanvasShift = wideShift;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 32U;
+            tex.State.Height = 256U;
+            tex.State.PhysicalAddress = 0x18700000U;
+            plan.Textures.push_back(tex);
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {basis, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, basis, 0.0F, 0.0F};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 990U;
+        f1.Sequence = 991U;
+        f0.Draws.push_back(makeHudDigit(1U, 9951U, 1.0F, 340.0F, 0, 200.0F, -1.0F));
+        f1.Draws.push_back(makeHudDigit(11U, 9951U, 1.0F, 356.0F, 6, 124.0F, -1.0F));
+        f0.Draws.push_back(makeHudDigit(2U, 9952U, 1.0F, 340.0F, 10, 124.0F, -1.0F));
+        f1.Draws.push_back(makeHudDigit(12U, 9952U, 1.0F, 356.0F, 16, 128.0F, -1.0F));
+        f0.Draws.push_back(makeHudDigit(3U, 9953U, 0.08F, -0.75F, 6, 124.0F, -1.0F));
+        f1.Draws.push_back(makeHudDigit(13U, 9953U, 0.08F, 0.75F, 6, 124.0F, -1.0F));
+        f0.Draws.push_back(makeHudDigit(4U, 9954U, 0.08F, 0.50F, 6, 124.0F, -1.0F));
+        f1.Draws.push_back(makeHudDigit(14U, 9954U, 0.08F, 0.58F, 6, 124.0F, -1.0F));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 4U;
+        const auto rowW = [&](size_t idx, size_t r) {
+            return sample.Draws[idx].VertexUniforms.has_value()
+                       ? sample.Draws[idx].VertexUniforms->Floats[r][3]
+                       : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[r][3];
+        };
+        Check(ok && Near(rowW(0, 4U), 356.0F),
+              "RC7 HUD guard: disjoint flat viewports snap even with matching WideCanvasShift");
+        Check(ok && Near(rowW(1, 4U), 348.0F),
+              "RC7 HUD guard: smooth per-step viewport glide still interpolates");
+        Check(ok && Near(rowW(2, 4U), 0.75F),
+              "RC7 HUD guard: NDC unit-quad cross-screen jump snaps to current");
+        Check(ok && Near(rowW(3, 4U), 0.54F),
+              "RC7 HUD guard: NDC unit-quad smooth 16px slide still interpolates");
+    }
+
+    // RC7 stencil raycast-height snap guard:
+    //  0: StrictUnique stencil shadow volume gliding over flat ground (constant
+    //     Y extrusion) still interpolates smoothly at 60 FPS.
+    //  1: StrictUnique stencil shadow volume whose vertical extrusion jumps
+    //     sharply (ledge/cliff raycast snap, ScaleCost > 12) snaps its own rows
+    //     to current (camera-only) instead of holding a retracted wall streak.
+    {
+        auto snapProg = Program(true, true);
+        snapProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::vector<uint32_t>{
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 25U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 26U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 27U) << 12U),
+            (0x02U << 26U) | ((0x20U + 86U) << 12U),
+            0x22U << 26U,
+        });
+        const Kind snapKind{"rc7 stencil snap", snapProg, 8U, true};
+        auto makeStencilVolume = [&](uint64_t sub, uint64_t key, float x, float yScale, float camX) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, key, snapKind, 0.0F, 0.0F, 0.0F);
+            plan.VertexShader.Uniforms.Floats[90] = {1.0F, 0.0F, 0.0F, camX};
+            plan.VertexShader.Uniforms.Floats[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[92] = {0.0F, 0.0F, 1.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[25] = {25.0F, 0.0F, 0.0F, x};
+            plan.VertexShader.Uniforms.Floats[26] = {0.0F, yScale, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[27] = {0.0F, 0.0F, 25.0F, 0.0F};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 995U;
+        f1.Sequence = 996U;
+        f0.Draws.push_back(makeStencilVolume(1U, 9971U, 10.0F, 100.0F, 0.0F));
+        f1.Draws.push_back(makeStencilVolume(11U, 9971U, 20.0F, 100.0F, 4.0F));
+        f0.Draws.push_back(makeStencilVolume(2U, 9972U, 50.0F, 300.0F, 0.0F));
+        f1.Draws.push_back(makeStencilVolume(12U, 9972U, 56.0F, 60.0F, 4.0F));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 2U;
+        const auto rowComp = [&](size_t idx, size_t r, size_t c) {
+            return sample.Draws[idx].VertexUniforms.has_value()
+                       ? sample.Draws[idx].VertexUniforms->Floats[r][c]
+                       : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[r][c];
+        };
+        Check(ok && Near(rowComp(0, 25U, 3U), 15.0F) && Near(rowComp(0, 90U, 3U), 2.0F),
+              "RC7 stencil snap: flat-ground gliding shadow volume still interpolates at 60 FPS");
+        Check(ok && Near(rowComp(1, 26U, 1U), 60.0F) && Near(rowComp(1, 25U, 3U), 56.0F) &&
+                  Near(rowComp(1, 90U, 3U), 2.0F),
+              "RC7 stencil snap: raycast height snap on StrictUnique shadow volume uses camera-only");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

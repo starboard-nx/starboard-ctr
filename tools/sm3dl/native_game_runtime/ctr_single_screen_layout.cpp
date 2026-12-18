@@ -1535,8 +1535,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         placement.Hidden = true;
     } else if ((scene == CtrSingleScreenScene::FileSelect || scene == CtrSingleScreenScene::FileInfo) &&
                kFileLogoUpperRegion.Contains(upperBounds, 0.0F) &&
-               upperBounds.Width() >= 48.0F && upperBounds.Height() >= 18.0F &&
-               std::fabs(upperBounds.CenterX() - kCtrUpperScreenWidth * 0.5F) <= 45.0F &&
+               upperBounds.Width() >= 16.0F && upperBounds.Height() >= 18.0F &&
+               std::fabs(upperBounds.CenterX() - kCtrUpperScreenWidth * 0.5F) <= 140.0F &&
                ((upperBounds.Height() <= kFileModeBannerMaxHeight &&
                  upperBounds.Width() <= kFileModeBannerMaxWidth) ||
                 (vertexCount > 6U && upperBounds.Height() <= 90.0F))) {

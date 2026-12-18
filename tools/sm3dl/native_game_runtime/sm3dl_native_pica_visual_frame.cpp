@@ -591,6 +591,16 @@ bool CompatibleFlatWidePlacement(const Sm3dlPicaViewportState& previous,
     if (std::fabs(previous.WideCanvasShift - current.WideCanvasShift) > 1.0e-3F) {
         return false;
     }
+    // Refuse cross-pairing 2D draws rendered through disjoint viewports (e.g.
+    // an unmoved full-screen glyph vs a compact relocated HUD counter, or left
+    // vs right HUD anchors when WideCanvasShift is 0). Smooth HUD glides (such
+    // as Course Clear tally) move at most a few pixels per step.
+    if (std::abs(static_cast<int>(previous.CornerX) - static_cast<int>(current.CornerX)) > 32 ||
+        std::abs(static_cast<int>(previous.CornerY) - static_cast<int>(current.CornerY)) > 32 ||
+        std::fabs(previous.HalfWidth - current.HalfWidth) > 24.0F ||
+        std::fabs(previous.HalfHeight - current.HalfHeight) > 24.0F) {
+        return false;
+    }
     if (previous.WidePlacement == current.WidePlacement) {
         return true;
     }
@@ -783,11 +793,15 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             }
             const float basis = std::sqrt(std::max(basisSqFrom, basisSqTo));
             const bool clipScaled = basis > 1.0e-5F && basis < 0.05F;
+            const bool ndcUnitQuad =
+                !clipScaled && basis >= 0.05F && basis < 0.25F &&
+                std::fabs(from[row][3]) <= 2.5F && std::fabs(to[row][3]) <= 2.5F;
             // When a wipe/iris scales toward zero, prevent dividing clip-space
             // translation deltas by a tiny shrinking scale factor.
             const float denom = (clipScaled && anyBasisChange) ? std::max(basis, 0.004F) : basis;
             const float dTrans = std::fabs(to[row][3] - from[row][3]);
-            const float stepUnits = clipScaled ? (dTrans / denom) : dTrans;
+            const float stepUnits =
+                clipScaled ? (dTrans / denom) : (ndcUnitQuad ? (dTrans * 200.0F) : dTrans);
             if (stepUnits > maxFlatStep) {
                 rows = {};
                 return false;
@@ -4725,6 +4739,16 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     confidentStencil = false;
                 }
             }
+            bool stencilScaleSnap = false;
+            if (StencilBlendEnabled() && StencilDraw(currentDraw) && StrictMatchKind(kind)) {
+                const PlaceMove stencilMove =
+                    measuredMove.Known
+                        ? measuredMove
+                        : MeasurePairMove(previousDraw, currentDraw, previousPlaceView, currentPlaceView);
+                if (stencilMove.Known && stencilMove.ScaleCost > 12.0F) {
+                    stencilScaleSnap = true;
+                }
+            }
             const bool dynamicFlatWipe = IsDynamicFlatWipePair(previousDraw, currentDraw, currentMatch);
             const bool weakPair =
                 (kind == VisualDrawMatchKind::StructuralOrdinal &&
@@ -4732,7 +4756,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 kind == VisualDrawMatchKind::PipelineOrdinal || jumps;
             const bool weakParticles = WeakParticleDraw(previousDraw, currentDraw, kind);
             if (RecordArrayDraw(currentDraw)) CountParticlePair(!weakParticles);
-            const bool weakStencil = !confidentStencil && WeakStencilDraw(previousDraw, currentDraw, kind);
+            const bool weakStencil =
+                stencilScaleSnap || (!confidentStencil && WeakStencilDraw(previousDraw, currentDraw, kind));
             const bool records = weakParticles || weakStencil;
             if (FlatLayerDraw(currentDraw) || weakPair || records) {
                 const bool isFlat = FlatLayerDraw(currentDraw);
@@ -10310,13 +10335,23 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                     confidentStencil = false;
                 }
             }
+            bool stencilScaleSnap = false;
+            if (StencilBlendEnabled() && StencilDraw(currentDraw) && StrictMatchKind(match->Kind)) {
+                ensureSampleViews();
+                const PlaceMove stencilMove =
+                    MeasurePairMove(previousDraw, currentDraw, samplePreviousView, sampleCurrentView);
+                if (stencilMove.Known && stencilMove.ScaleCost > 12.0F) {
+                    stencilScaleSnap = true;
+                }
+            }
             const bool dynamicFlatWipe = IsDynamicFlatWipePair(previousDraw, currentDraw, *match);
             const bool flatUnique = match->Kind == VisualDrawMatchKind::StrictUnique || dynamicFlatWipe;
             const bool weakPair =
                 (match->Kind == VisualDrawMatchKind::StructuralOrdinal &&
                  !textureSwapAllowed && !confidentStencil && !dynamicFlatWipe) ||
                 match->Kind == VisualDrawMatchKind::PipelineOrdinal;
-            const bool weakStencil = !confidentStencil && WeakStencilDraw(previousDraw, currentDraw, match->Kind);
+            const bool weakStencil =
+                stencilScaleSnap || (!confidentStencil && WeakStencilDraw(previousDraw, currentDraw, match->Kind));
             const VisualFactoredPalette* palette = palettes.empty() ? nullptr : &palettes.Draws[currentIndex];
             const auto* sharedMotion = palette != nullptr ? palettes.MotionOf(*palette) : nullptr;
             InterpolateCompatibleVisualDraw(previousDraw, currentDraw, alpha, sampled, scenePoints,
