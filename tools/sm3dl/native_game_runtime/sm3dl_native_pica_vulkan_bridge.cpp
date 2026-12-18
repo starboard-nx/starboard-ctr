@@ -892,6 +892,8 @@ bool WithSm3dlPicaVulkanDrawView(
     draw.ViewportHeight = viewport.HalfHeight * 2.0F;
     draw.WidescreenPlacement = viewport.WidePlacement;
     draw.WidescreenCanvasShift = viewport.WideCanvasShift;
+    draw.BottomScrimAlpha = viewport.BottomScrimAlpha;
+    draw.BottomScrimHeightFrac = viewport.BottomScrimHeightFrac;
     draw.DepthRange = viewport.DepthRange;
     draw.NearPlane = viewport.NearPlane;
     draw.WBuffering = !viewport.ZBuffering;

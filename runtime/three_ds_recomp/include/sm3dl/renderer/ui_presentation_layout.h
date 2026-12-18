@@ -26,6 +26,8 @@ struct UiOverlayLayoutSpec {
     float SplitGapFraction = 0.020F;
     float DimAlphaScale = 1.0F;       // <1.0 lets DockLeft/DockRight keep upper screen bright
     bool HideFooterLegend = false;    // True when the card has its own close bar or upper screen shows bottom captions
+    float VerticalBias = 0.5F;        // 0.0 = top-aligned, 0.5 = centred (default), 1.0 = bottom-aligned
+    float UnDimBottomFraction = 0.0F; // Keep bottom fraction of window undimmed (for upper-screen bottom preview bars)
 };
 
 } // namespace Sm3dl::Renderer
@@ -178,6 +180,17 @@ struct UiPresentationPoint {
         return defaultFrac;
     };
 
+    const auto resolveCardY = [&](float presentHeight, float verticalMargin) noexcept {
+        const float bias = std::clamp(
+            std::isfinite(spec.VerticalBias) ? spec.VerticalBias : 0.5F,
+            0.0F, 1.0F);
+        if (std::fabs(bias - 0.5F) <= 1.0e-4F) {
+            return (height - presentHeight) * 0.5F;
+        }
+        const float availY = std::max(0.0F, height - presentHeight - 2.0F * verticalMargin);
+        return verticalMargin + availY * bias;
+    };
+
     switch (spec.Anchor) {
     case UiOverlayAnchor::Center: {
         const float margin = height * 0.04F;
@@ -190,7 +203,7 @@ struct UiPresentationPoint {
         UiSplitPresentation out{};
         out.LowerRect = {
             (width - presentWidth) * 0.5F,
-            (height - presentHeight) * 0.5F,
+            resolveCardY(presentHeight, height * 0.032F),
             presentWidth,
             presentHeight,
         };
@@ -217,7 +230,7 @@ struct UiPresentationPoint {
         UiSplitPresentation out{};
         out.LowerRect = {
             x,
-            (height - presentHeight) * 0.5F,
+            resolveCardY(presentHeight, verticalMargin),
             presentWidth,
             presentHeight,
         };

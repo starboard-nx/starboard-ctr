@@ -786,13 +786,15 @@ void ApplyButtonMappingPreset(State& state, ButtonMappingPreset preset, bool sho
     state.ButtonMapPresetCursor = static_cast<int>(preset);
     StarboardCtr::HdRumble::TriggerPreset(
         StarboardCtr::HdRumblePreset::SettingsConfirm, 0.80F, 0.80F, true);
+    const char* presetLabel = ButtonMappingPresetLabelForSlug(
+        preset, StarboardCtr::GetTitleHooks().Identity.Slug);
     const std::string msg = showResetWord
                                 ? std::string("Button mapping reset")
-                                : (std::string("Preset: ") + ButtonMappingPresetLabel(preset));
+                                : (std::string("Preset: ") + presetLabel);
     SetButtonMapFeedback(state, msg);
     state.LogLines.push_back(
         showResetWord ? std::string("button_mapping=reset")
-                      : (std::string("button_mapping_preset=") + ButtonMappingPresetLabel(preset)));
+                      : (std::string("button_mapping_preset=") + presetLabel));
 }
 
 void ResetSingleButtonBinding(State& state, size_t entryIdx) {
@@ -5648,7 +5650,10 @@ void DrawMenu(State& state, float width, float height) {
             const std::string hdrBadge = showFeedback
                                              ? state.ButtonMapFeedbackText
                                              : (activePreset.has_value()
-                                                    ? (std::string("Preset: ") + ButtonMappingPresetLabel(*activePreset))
+                                                    ? (std::string("Preset: ") +
+                                                       ButtonMappingPresetLabelForSlug(
+                                                           *activePreset,
+                                                           StarboardCtr::GetTitleHooks().Identity.Slug))
                                                     : std::string("Custom layout"));
             const float stSz = std::round(height * 0.0205F);
             const float pillH = std::round(modalHdrH * 0.58F);
@@ -5745,7 +5750,8 @@ void DrawMenu(State& state, float width, float height) {
                 list->AddRect(pMin, pMax, ScaleAlpha(pBorder, presetAlpha), pillRad, 0,
                               (isFocused || isActive) ? 2.0F : 1.0F);
 
-                const char* pLabel = ButtonMappingPresetLabel(preset);
+                const char* pLabel = ButtonMappingPresetLabelForSlug(
+                    preset, StarboardCtr::GetTitleHooks().Identity.Slug);
                 const float dotSpace = isActive ? (pillH * 0.46F) : 0.0F;
                 const float maxTxtW = std::max(36.0F, pillW - pillH * 0.65F - dotSpace);
                 const float rawW = TextWidth(BodyFont(fonts, presetTxtSz), presetTxtSz, pLabel);
@@ -7864,7 +7870,7 @@ void DrawTouchFocusHighlight(uint32_t width,
     drawFourBrackets(0.0F, 0.0F, fillCol);
 }
 
-void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength) {
+void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool topLeft) {
     State& state = Get();
     if (!state.Initialised || width == 0U || height == 0U || state.TheMenu.Open() || state.MiiPickerOpen) {
         state.ShortcutHintBottomLeftStack = 0.0F;
@@ -7957,7 +7963,11 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength) {
     // update/status toasts always stack cleanly above this pill.
     float pMinX = hud.MarginX;
     float pMinY = std::round(h - hud.MarginY - pillH);
-    if (state.FpsCounterPosition == 2) {
+    if (topLeft) {
+        pMinX = hud.MarginX;
+        pMinY = hud.MarginY;
+        state.ShortcutHintBottomLeftStack = 0.0F;
+    } else if (state.FpsCounterPosition == 2) {
         pMinX = std::round(w - hud.MarginX - pillW);
         pMinY = std::round(h - hud.MarginY - hud.PillHeight - hud.Gap - pillH);
         state.ShortcutHintBottomLeftStack = 0.0F;
@@ -8364,25 +8374,88 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
         drawOutsideRing(pMin, pMax, 0.0F, accent, 0.0F, ScaleAlpha(theme.SelectRim, ease),
                         std::max(2.0F, outerRadius * 0.5F));
     } else {
-        // Fullscreen dimmed backdrop split into 4 border rectangles around
-        // overlayRect so the lower-screen scanout inside stays full brightness.
+        // Fullscreen dimmed backdrop split cleanly around overlayRect (and an
+        // optional extracted side detail card cutout) so active UI panels stay
+        // at 100% brightness while the 3D background dims softly.
         const float dimScale = std::clamp(
             std::isfinite(spec.DimAlphaScale) ? spec.DimAlphaScale : 1.0F,
             0.0F, 1.0F);
-        if (dimScale > 0.001F) {
-            const ImU32 dimCol = ScaleAlpha(theme.Dim, ease * dimScale);
-            if (pMin.y > 0.0F) {
-                list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(winW, pMin.y), dimCol);
+        const float unDimBot = std::clamp(
+            std::isfinite(spec.UnDimBottomFraction) ? spec.UnDimBottomFraction : 0.0F,
+            0.0F, 0.60F);
+        const float dimMaxY = std::round(winH * (1.0F - unDimBot));
+        const float dimFadeH = unDimBot > 0.001F ? std::round(winH * 0.055F) : 0.0F;
+        const float dimSolidMaxY = std::max(0.0F, dimMaxY - dimFadeH);
+        const auto addDimRect = [&](float x0, float y0, float x1, float y1) {
+            if (x1 <= x0 || y1 <= y0 || dimScale <= 0.001F) {
+                return;
             }
-            if (pMax.y < winH) {
-                list->AddRectFilled(ImVec2(0.0F, pMax.y), ImVec2(winW, winH), dimCol);
+            const float clippedY1 = std::min(y1, dimMaxY);
+            if (clippedY1 <= y0) {
+                return;
             }
-            if (pMin.x > 0.0F) {
-                list->AddRectFilled(ImVec2(0.0F, pMin.y), ImVec2(pMin.x, pMax.y), dimCol);
+            const float baseAlpha = ease * dimScale;
+            if (dimFadeH <= 0.5F || clippedY1 <= dimSolidMaxY) {
+                list->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, clippedY1), ScaleAlpha(theme.Dim, baseAlpha));
+                return;
             }
-            if (pMax.x < winW) {
-                list->AddRectFilled(ImVec2(pMax.x, pMin.y), ImVec2(winW, pMax.y), dimCol);
+            if (y0 < dimSolidMaxY) {
+                list->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, dimSolidMaxY), ScaleAlpha(theme.Dim, baseAlpha));
             }
+            const float gradY0 = std::max(y0, dimSolidMaxY);
+            if (clippedY1 > gradY0) {
+                const float t0 = std::clamp((dimMaxY - gradY0) / dimFadeH, 0.0F, 1.0F);
+                const float t1 = std::clamp((dimMaxY - clippedY1) / dimFadeH, 0.0F, 1.0F);
+                const ImU32 cTop = ScaleAlpha(theme.Dim, baseAlpha * t0);
+                const ImU32 cBot = ScaleAlpha(theme.Dim, baseAlpha * t1);
+                list->AddRectFilledMultiColor(ImVec2(x0, gradY0), ImVec2(x1, clippedY1), cTop, cTop, cBot, cBot);
+            }
+        };
+        const bool hasSideCutout =
+            spec.HasSideCutout && spec.SideCutoutWidth > 0.0F && spec.SideCutoutHeight > 0.0F;
+        if (hasSideCutout) {
+            const ImVec2 cMin(std::round(spec.SideCutoutX), std::round(spec.SideCutoutY));
+            const ImVec2 cMax(std::round(spec.SideCutoutX + spec.SideCutoutWidth),
+                              std::round(spec.SideCutoutY + spec.SideCutoutHeight));
+            const bool lowerOnLeft = pMin.x <= cMin.x;
+            const ImVec2 leftMin = lowerOnLeft ? pMin : cMin;
+            const ImVec2 leftMax = lowerOnLeft ? pMax : cMax;
+            const ImVec2 rightMin = lowerOnLeft ? cMin : pMin;
+            const ImVec2 rightMax = lowerOnLeft ? cMax : pMax;
+            spanLeft = std::min(leftMin.x, rightMin.x);
+            spanRight = std::max(leftMax.x, rightMax.x);
+            spanTop = std::min(leftMin.y, rightMin.y);
+            spanBottom = std::max(leftMax.y, rightMax.y);
+            if (dimScale > 0.001F) {
+                const float bandBot = std::min(spanBottom, dimMaxY);
+                addDimRect(0.0F, 0.0F, winW, spanTop);
+                addDimRect(0.0F, bandBot, winW, dimMaxY);
+                addDimRect(0.0F, spanTop, leftMin.x, bandBot);
+                addDimRect(leftMax.x, spanTop, rightMin.x, bandBot);
+                addDimRect(rightMax.x, spanTop, winW, bandBot);
+                addDimRect(leftMin.x, spanTop, leftMax.x, std::min(leftMin.y, bandBot));
+                addDimRect(leftMin.x, leftMax.y, leftMax.x, bandBot);
+                addDimRect(rightMin.x, spanTop, rightMax.x, std::min(rightMin.y, bandBot));
+                addDimRect(rightMin.x, rightMax.y, rightMax.x, bandBot);
+                const float chamferFrac = std::clamp(
+                    std::isfinite(spec.SideCutoutCornerChamfer) ? spec.SideCutoutCornerChamfer : 0.0F,
+                    0.0F, 0.25F);
+                const float cLeg = std::round(
+                    std::min(cMax.x - cMin.x, cMax.y - cMin.y) * chamferFrac);
+                if (cLeg >= 2.0F) {
+                    const ImU32 cornerDim = ScaleAlpha(theme.Dim, ease * dimScale);
+                    list->AddTriangleFilled(cMin, ImVec2(cMin.x + cLeg, cMin.y), ImVec2(cMin.x, cMin.y + cLeg), cornerDim);
+                    list->AddTriangleFilled(ImVec2(cMax.x, cMin.y), ImVec2(cMax.x - cLeg, cMin.y), ImVec2(cMax.x, cMin.y + cLeg), cornerDim);
+                    list->AddTriangleFilled(ImVec2(cMin.x, cMax.y), ImVec2(cMin.x + cLeg, cMax.y), ImVec2(cMin.x, cMax.y - cLeg), cornerDim);
+                    list->AddTriangleFilled(cMax, ImVec2(cMax.x - cLeg, cMax.y), ImVec2(cMax.x, cMax.y - cLeg), cornerDim);
+                }
+            }
+        } else if (dimScale > 0.001F) {
+            const float clippedPMaxY = std::min(pMax.y, dimMaxY);
+            addDimRect(0.0F, 0.0F, winW, pMin.y);
+            addDimRect(0.0F, clippedPMaxY, winW, dimMaxY);
+            addDimRect(0.0F, pMin.y, pMin.x, clippedPMaxY);
+            addDimRect(pMax.x, pMin.y, winW, clippedPMaxY);
         }
 
         // Crisp multi-pass elevation shadow and rounded accent border strictly outside overlayRect.
@@ -8485,7 +8558,7 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
             const float barTop = std::max(4.0F, barBottom - pillH);
             const float pillRad = pillH * 0.48F;
             const float maxBarX = std::max(edgePad, winW - edgePad - totalW);
-            float curX = std::clamp(std::round((spanLeft + spanRight - totalW) * 0.5F), edgePad, maxBarX);
+            float curX = std::clamp(std::round((winW - totalW) * 0.5F), edgePad, maxBarX);
             const float midY = (barTop + barTop + pillH) * 0.5F;
             for (size_t i = 0U; i < tabCount; ++i) {
                 const bool active = (tabs[i].Id == spec.ActiveTab);

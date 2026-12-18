@@ -102,7 +102,7 @@ void DrawTouchFocusHighlight(uint32_t width,
 // Corner-pill prompt showing the active Settings menu shortcut combo alongside
 // the FPS counter on the bottom row. No-op when strength <= 0.01F or the
 // Settings menu or Mii picker is open.
-void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength);
+void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool topLeft = false);
 
 // The buttons behind the hints that are held now, one bit per
 // CtrButtonHintKind (1 << kind). A held button's hint is drawn pressed (light
@@ -217,6 +217,17 @@ struct BottomScreenModalChromeSpec {
     bool AutoModalMode = false;
     bool HideTouchCursorHint = false;
     bool HideFooterLegend = false;
+    // Optional second bright cutout (e.g., an extracted upper-screen detail
+    // card placed beside a DockLeft/DockRight modal) excluded from dimming.
+    bool HasSideCutout = false;
+    float SideCutoutX = 0.0F;
+    float SideCutoutY = 0.0F;
+    float SideCutoutWidth = 0.0F;
+    float SideCutoutHeight = 0.0F;
+    float SideCutoutCornerChamfer = 0.0F;
+    // Keep the bottom fraction of the window undimmed (for upper-screen bottom
+    // preview bars visible beneath a top-biased modal).
+    float UnDimBottomFraction = 0.0F;
 };
 
 void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);

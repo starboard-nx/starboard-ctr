@@ -4905,8 +4905,35 @@ void TestCtrWidescreenFilter() {
         Require(subVp.CornerX == expSubVp.CornerX && subVp.CornerY == expSubVp.CornerY &&
                     Near(subVp.HalfWidth, expSubVp.HalfWidth, 1e-3F) &&
                     Near(subVp.HalfHeight, expSubVp.HalfHeight, 1e-3F) &&
-                    subVp.WidePlacement == 2U && Near(subVp.WideCanvasShift, 0.0F, 1e-4F),
-                "lifted subtitle draw did not land centered on 16:9 at TargetCenterX/TargetBottomY/Scale");
+                    subVp.WidePlacement == 2U && Near(subVp.WideCanvasShift, 0.0F, 1e-4F) &&
+                    Near(subVp.BottomScrimAlpha, 0.0F, 1e-4F),
+                "lifted subtitle draw on 3D scene must land centered without 2D-only cinema scrim");
+
+        // 2D upper scene (e.g., story mural with no depth-tested 3D draws):
+        // FIRST lifted caption draw attaches behind-text BottomScrimAlpha > 0,
+        // while the SECOND caption draw on the same frame leaves BottomScrimAlpha == 0.
+        Require(subFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "sub 2d mural");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sub 2d upper xfer");
+        Require(subFilter.SubmitMemoryFill(colorClear, &deferred), "sub 2d lower clear");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(48.0F, 184.0F, 272.0F, 200.0F)), "sub 2d line 1");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(64.0F, 202.0F, 256.0F, 218.0F)), "sub 2d line 2");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sub 2d lower xfer");
+        // First 2D pass updates mUpper3dSceneActive=false at lower transfer; run one
+        // more 2D frame so the behind-text scrim activates cleanly on 2D scenes.
+        (void)queue.TakePendingBatch();
+        Require(subFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "sub 2d mural 2");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sub 2d upper xfer 2");
+        Require(subFilter.SubmitMemoryFill(colorClear, &deferred), "sub 2d lower clear 2");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(48.0F, 184.0F, 272.0F, 200.0F)), "sub 2d2 line 1");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(64.0F, 202.0F, 256.0F, 218.0F)), "sub 2d2 line 2");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sub 2d lower xfer 2");
+        const auto sub2dBatch = queue.TakePendingBatch();
+        Require(sub2dBatch.Draws.size() == 3U &&
+                    sub2dBatch.Draws[1].State.Viewport.BottomScrimAlpha > 0.20F &&
+                    Near(sub2dBatch.Draws[1].State.Viewport.BottomScrimHeightFrac,
+                         subRule.SubtitleSpec.BackdropHeightFrac, 1e-4F) &&
+                    Near(sub2dBatch.Draws[2].State.Viewport.BottomScrimAlpha, 0.0F, 1e-4F),
+                "2D SubtitleStrip must emit behind-text scrim strictly once on the first caption draw");
 
         // Blank frame between caption lines (only full-screen backdrop drawn):
         // SubtitleStrip remains active, but LowerSubtitleHasContent() flips false!
@@ -4924,6 +4951,155 @@ void TestCtrWidescreenFilter() {
         Require(!subFilter.LowerSubtitleStripActive() && !subFilter.LowerSubtitleHasContent(),
                 "Reset() must clear SubtitleStrip active and content flags");
         (void)queue.TakePendingBatch();
+
+        // 14a. BackdropSkipWhenUpperOverlay with Backdrop2dOnly=false (3D-layered
+        // story scenes emit cinema scrim while title screens with an upper 2D
+        // overlay/logo stay scrim-free) + AutoModal preemption guard (SubtitleStrip
+        // cannot steal focus from an active AutoModal during brief transition dips).
+        {
+            CtrWidescreenFilter scrimFilter(queue, mem, kWide);
+            std::array<CtrTitleProfile::LowerScreenAutoModeRule, 2> rules{};
+            rules[0] = subRule;
+            rules[0].MinTexturedDraws = 2U;
+            rules[0].MaxTexturedDraws = 8U;
+            rules[0].SubtitleSpec.Backdrop2dOnly = false;
+            rules[0].SubtitleSpec.BackdropSkipWhenUpperOverlay = true;
+            rules[0].EnterStreak = 2U;
+            rules[0].ExitStreak = 4U;
+
+            rules[1].Action = LowerScreenAutoAction::AutoModal;
+            rules[1].MinTexturedDraws = 9U;
+            rules[1].RequireNoLowerHudMatch = true;
+            rules[1].EnterStreak = 2U;
+            rules[1].ExitStreak = 12U;
+            scrimFilter.SetLowerAutoModeRules(rules.data(), rules.size());
+
+            auto makeUpperDepthlessOverlay = [&](float left, float top, float right, float bottom) {
+                const float x0 = 1.0F - (bottom / 120.0F);
+                const float x1 = 1.0F - (top / 120.0F);
+                const float y0 = 1.0F - (right / 200.0F);
+                const float y1 = 1.0F - (left / 200.0F);
+                auto pkt = makePacket(x0, y0, x1, y1, false, 400U, true);
+                pkt.Registers[0x107U] = 0x0F00U;
+                return pkt;
+            };
+
+            // 1) 3D scene with NO upper overlay -> SubtitleStrip activates & emits behind-text scrim.
+            for (int f = 0; f < 3; ++f) {
+                Require(scrimFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "scrim 3d story");
+                Require(scrimFilter.SubmitDisplayTransfer(upperXfer, &deferred), "scrim story upper");
+                Require(scrimFilter.SubmitMemoryFill(colorClear, &deferred), "scrim story clear");
+                Require(scrimFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "scrim story bg");
+                Require(scrimFilter.SubmitDrawPacket(makeLowerRect(48.0F, 184.0F, 272.0F, 216.0F)), "scrim story cap");
+                Require(scrimFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "scrim story lower");
+            }
+            const auto storyBatch = queue.TakePendingBatch();
+            Require(scrimFilter.ActiveAutoModeIndex() == 0 &&
+                        storyBatch.Draws.size() >= 2U &&
+                        storyBatch.Draws.back().State.Viewport.BottomScrimAlpha > 0.20F,
+                    "BackdropSkipWhenUpperOverlay must emit cinema scrim on 3D scenes with no upper overlay");
+
+            // 2) 3D scene WITH upper title/dialogue overlay -> same caption stays scrim-free.
+            for (int f = 0; f < 2; ++f) {
+                Require(scrimFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "scrim title 3d");
+                Require(scrimFilter.SubmitDrawPacket(makeUpperDepthlessOverlay(60.0F, 30.0F, 340.0F, 150.0F)),
+                        "scrim title logo");
+                Require(scrimFilter.SubmitDisplayTransfer(upperXfer, &deferred), "scrim title upper");
+                Require(scrimFilter.SubmitMemoryFill(colorClear, &deferred), "scrim title clear");
+                Require(scrimFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "scrim title bg");
+                Require(scrimFilter.SubmitDrawPacket(makeLowerRect(120.0F, 184.0F, 200.0F, 210.0F)), "scrim title cap");
+                Require(scrimFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "scrim title lower");
+            }
+            const auto titleBatch = queue.TakePendingBatch();
+            Require(titleBatch.Draws.size() >= 3U &&
+                        Near(titleBatch.Draws.back().State.Viewport.BottomScrimAlpha, 0.0F, 1e-4F),
+                    "BackdropSkipWhenUpperOverlay must suppress cinema scrim when an upper overlay is active");
+
+            // 3) Enter AutoModal (rule 1, >=9 draws), then dip for 6 frames into
+            //    SubtitleStrip range (3 draws): AutoModal must stay active (ExitStreak=12)
+            //    and SubtitleStrip (EnterStreak=2) must NOT preempt it.
+            for (int f = 0; f < 2; ++f) {
+                Require(scrimFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "modal enter upper");
+                Require(scrimFilter.SubmitDisplayTransfer(upperXfer, &deferred), "modal enter upper xfer");
+                Require(scrimFilter.SubmitMemoryFill(colorClear, &deferred), "modal enter clear");
+                for (int d = 0; d < 10; ++d) {
+                    Require(scrimFilter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 120.0F, 60.0F)), "modal draw");
+                }
+                Require(scrimFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "modal enter lower xfer");
+            }
+            (void)queue.TakePendingBatch();
+            Require(scrimFilter.ActiveAutoModeIndex() == 1, "AutoModal must activate with >=9 lower draws");
+            for (int f = 0; f < 6; ++f) {
+                Require(scrimFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "modal dip upper");
+                Require(scrimFilter.SubmitDisplayTransfer(upperXfer, &deferred), "modal dip upper xfer");
+                Require(scrimFilter.SubmitMemoryFill(colorClear, &deferred), "modal dip clear");
+                Require(scrimFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "modal dip bg");
+                Require(scrimFilter.SubmitDrawPacket(makeLowerRect(48.0F, 184.0F, 272.0F, 216.0F)), "modal dip sub");
+                Require(scrimFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "modal dip lower xfer");
+            }
+            (void)queue.TakePendingBatch();
+            Require(scrimFilter.ActiveAutoModeIndex() == 1,
+                    "SubtitleStrip must not preempt active AutoModal during brief transition draw dips");
+        }
+
+        // 14b. Generic UpperModalPanelTransform: relocates upper-screen detail
+        // card cleanly to the right side ONLY while a matching modal tab is active,
+        // publishes UpperModalPanelActive(), and does not touch draws when closed.
+        CtrTitleProfile::UpperModalPanelTransform panelTx{};
+        panelTx.Enabled = true;
+        panelTx.ActiveTabMask = (1U << 1U) | (1U << 2U);
+        panelTx.SrcLeft = 28.0F;
+        panelTx.SrcTop = 0.0F;
+        panelTx.SrcRight = 382.0F;
+        panelTx.SrcBottom = 186.0F;
+        panelTx.MinProbeWidth = 180.0F;
+        panelTx.MinProbeHeight = 70.0F;
+        panelTx.AnchorX = 375.6F;
+        panelTx.AnchorY = 90.55F;
+        panelTx.TargetX = 388.0F;
+        panelTx.TargetY = 120.0F;
+        panelTx.Scale = 0.57F;
+        panelTx.WideSide = 1.0F;
+        panelTx.CutoutX = 0.513F;
+        panelTx.CutoutY = 0.285F;
+        panelTx.CutoutWidth = 0.462F;
+        panelTx.CutoutHeight = 0.430F;
+        Require(panelTx.Valid() && panelTx.HasCutout(), "UpperModalPanelTransform must be valid");
+        subFilter.SetUpperModalPanelTransform(panelTx);
+        subFilter.SetActiveModalTab(2U);
+        auto makeUpperRect = [&](float left, float top, float right, float bottom) {
+            const float x0 = 1.0F - (bottom / 120.0F);
+            const float x1 = 1.0F - (top / 120.0F);
+            const float y0 = 1.0F - (right / 200.0F);
+            const float y1 = 1.0F - (left / 200.0F);
+            auto pkt = makePacket(x0, y0, x1, y1, false, 400U, true);
+            pkt.Registers[0x107U] = 0x0F00U; // depthless color overlay (RGBA write, depth test off)
+            return pkt;
+        };
+        Require(subFilter.SubmitDrawPacket(makeUpperRect(34.3F, 2.2F, 375.6F, 179.9F)), "panel frame");
+        Require(subFilter.SubmitDrawPacket(makeUpperRect(74.7F, 74.6F, 333.2F, 154.4F)), "panel body text");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "panel upper xfer");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "panel lower xfer");
+        const auto panelBatch = queue.TakePendingBatch();
+        Require(subFilter.UpperModalPanelActive() && panelBatch.Draws.size() == 2U &&
+                    panelBatch.Draws[0].State.Viewport.WidePlacement == 2U &&
+                    Near(panelBatch.Draws[0].State.Viewport.WideCanvasShift, -1.0F, 1e-4F) &&
+                    panelBatch.Draws[1].State.Viewport.CornerX == panelBatch.Draws[0].State.Viewport.CornerX &&
+                    panelBatch.Draws[1].State.Viewport.CornerY == panelBatch.Draws[0].State.Viewport.CornerY,
+                "UpperModalPanelTransform must move card frame and body text together to right side");
+        subFilter.SetActiveModalTab(0xFFU);
+        Require(!subFilter.UpperModalPanelActive(),
+                "UpperModalPanelActive must clear immediately when modal tab closes");
+        Require(subFilter.SubmitDrawPacket(makeUpperRect(34.3F, 2.2F, 375.6F, 179.9F)), "panel closed");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "panel closed xfer");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "panel closed lower xfer");
+        (void)queue.TakePendingBatch();
+        Require(!subFilter.UpperModalPanelActive(),
+                "UpperModalPanelActive must remain false once modal tab closes");
     }
 
     // 15. Generic UpperDialogTransform + Frame-1 HideOnBottomDialog/HideOnAnyDialog guard:
@@ -5867,6 +6043,18 @@ void TestComposerReset() {
     Require(composer.Scene() == CtrSingleScreenScene::Course && !composer.LastPlacedElements().empty() &&
                 batch.Draws.size() == 5U,
             "composer did not re-learn Course cleanly after Reset()");
+
+    // ResetForStateLoad() preserves Course scene and stereo cadence calibration so
+    // the VERY FIRST rendered frame after savestate Load composes cleanly without
+    // a 1-frame unrelocated raw-HUD flash.
+    composer.ResetForStateLoad();
+    Require(composer.Scene() == CtrSingleScreenScene::Course && composer.LastPlacedElements().empty(),
+            "ResetForStateLoad() must preserve Course scene while clearing stale elements");
+    FeedFrame(stream, course, 2U);
+    const auto postLoadBatch = fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Course && !composer.LastPlacedElements().empty() &&
+                postLoadBatch.Draws.size() == 5U,
+            "first frame after ResetForStateLoad() must compose Course HUD immediately without 1-frame flash");
 }
 
 void TestHideHudComposer() {

@@ -140,6 +140,15 @@ int main() {
     cache.Put(key, DecodePicaTextureMips(0, 8, 8, 0, Pattern(256, 2)));
     auto retaken = cache.Take(key);
     Require(retaken && retaken->Mips[0].size() == 256U, "take hits after forget");
+    // Render-thread miss while worker job is queued cancels pending decode
+    // and rejects a late Put so dead bytes never pollute the cache budget.
+    const PicaPredecodeKey raced{0x5678, 8, 8, 0, 1};
+    Require(cache.Claim(raced) && cache.IsClaimedPending(raced), "claim marks in-flight");
+    Require(!cache.Take(raced), "render miss while worker pending");
+    Require(!cache.IsClaimedPending(raced), "render miss cancels worker pending state");
+    cache.Put(raced, DecodePicaTextureMips(0, 8, 8, 0, Pattern(256, 3)));
+    Require(cache.Snapshot().Entries == 0U && cache.Snapshot().Bytes == 0U,
+            "late Put after render miss must not retain unreachable bytes");
   }
   {
     // Memory ceiling: the oldest leave first and the accounting adds up.

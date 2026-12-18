@@ -955,6 +955,11 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             ApplyTargetFxaa(target);
         }
     }
+    if (merger.ColorMask != 0U && !draw.DepthOnly &&
+        draw.BottomScrimAlpha > 0.005F && draw.BottomScrimHeightFrac > 0.005F &&
+        mUiSolidVertex != nullptr && mUiSolidFragment != nullptr) [[unlikely]] {
+        DrawTargetBottomScrim(target, draw.BottomScrimAlpha, draw.BottomScrimHeightFrac);
+    }
     DkCmdBuf cmd = mDevice.Cmd();
     FlushPicaInvalidations();
     mDevice.Checkpoint("draw.barrier");
@@ -1587,6 +1592,133 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
         mTargets.BumpTargetWrite(target);
         target.FxaaAppliedSinceClear = true;
     }
+    const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+    mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
+    mDrawState.Reset();
+    mDrawState.ViewportSwizzleSet = swizzleSet;
+}
+
+void GfxRenderingAPIDeko3d::DrawTargetBottomScrim(PicaTarget& target, float alpha, float heightFrac) {
+    const uint32_t contentW = target.Extent.Width;
+    const uint32_t contentH = target.Extent.Height;
+    if (contentW == 0U || contentH == 0U || mUiSolidVertex == nullptr || mUiSolidFragment == nullptr) {
+        return;
+    }
+    const float aMax = std::clamp(alpha, 0.0F, 1.0F);
+    const float hFrac = std::clamp(heightFrac, 0.05F, 0.70F);
+    if (aMax <= 0.005F) {
+        return;
+    }
+    // PICA portrait render targets store landscape screen-bottom at X = 0 (clip x = -1)
+    // and screen-top at X = contentW (clip x = +1), with Y spanning left-to-right.
+    const float x0 = -1.0F;
+    const float x1 = -1.0F + 2.0F * (hFrac * 0.56F);
+    const float x2 = -1.0F + 2.0F * (hFrac * 0.78F);
+    const float x3 = -1.0F + 2.0F * hFrac;
+    const float a0 = aMax;
+    const float a1 = aMax * 0.94F;
+    const float a2 = aMax * 0.64F;
+    const float a3 = 0.0F;
+    constexpr float kR = 0.026F;
+    constexpr float kG = 0.022F;
+    constexpr float kB = 0.020F;
+
+    float verts[18 * 8];
+    float* dst = verts;
+    const auto emitBand = [&](float xa, float aa, float xb, float ab) noexcept {
+        const auto push = [&](float x, float y, float a) noexcept {
+            *dst++ = x;
+            *dst++ = y;
+            *dst++ = 0.0F;
+            *dst++ = 1.0F;
+            *dst++ = kR;
+            *dst++ = kG;
+            *dst++ = kB;
+            *dst++ = a;
+        };
+        push(xa, -1.0F, aa);
+        push(xb, -1.0F, ab);
+        push(xb, 1.0F, ab);
+        push(xa, -1.0F, aa);
+        push(xb, 1.0F, ab);
+        push(xa, 1.0F, aa);
+    };
+    emitBand(x0, a0, x1, a1);
+    emitBand(x1, a1, x2, a2);
+    emitBand(x2, a2, x3, a3);
+
+    constexpr uint32_t kUiParamsBytes = 20U * sizeof(float);
+    const StreamSpan params = mDevice.Stream(AlignUp(kUiParamsBytes, DK_UNIFORM_BUF_ALIGNMENT),
+                                             DK_UNIFORM_BUF_ALIGNMENT);
+    const StreamSpan stream = mDevice.Stream(sizeof(verts), 16U);
+    if (params.Cpu == nullptr || stream.Cpu == nullptr) {
+        return;
+    }
+    const float identityAndParams[20] = {
+        1.0F, 0.0F, 0.0F, 0.0F,
+        0.0F, 1.0F, 0.0F, 0.0F,
+        0.0F, 0.0F, 1.0F, 0.0F,
+        0.0F, 0.0F, 0.0F, 1.0F,
+        1.0F, 0.0F, 0.0F, 0.0F,
+    };
+    std::memcpy(params.Cpu, identityAndParams, sizeof(identityAndParams));
+    std::memcpy(stream.Cpu, verts, sizeof(verts));
+
+    DkCmdBuf cmd = mDevice.Cmd();
+    FlushPicaInvalidations();
+    BindPicaTarget(target, nullptr);
+    const DkScissor whole = {0, 0, contentW, contentH};
+    dkCmdBufSetScissors(cmd, 0, &whole, 1);
+
+    DkRasterizerState rasterizer;
+    dkRasterizerStateDefaults(&rasterizer);
+    rasterizer.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cmd, &rasterizer);
+    DkDepthStencilState depthStencil;
+    dkDepthStencilStateDefaults(&depthStencil);
+    depthStencil.depthTestEnable = 0;
+    depthStencil.depthWriteEnable = 0;
+    depthStencil.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(cmd, &depthStencil);
+    DkColorState colorState;
+    dkColorStateDefaults(&colorState);
+    dkColorStateSetBlendEnable(&colorState, 0, true);
+    DkBlendState blendState;
+    dkBlendStateDefaults(&blendState);
+    dkBlendStateSetOps(&blendState, DkBlendOp_Add, DkBlendOp_Add);
+    dkBlendStateSetFactors(&blendState, DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha,
+                           DkBlendFactor_Zero, DkBlendFactor_One);
+    dkCmdBufBindBlendState(cmd, 0, &blendState);
+    dkCmdBufBindColorState(cmd, &colorState);
+    DkColorWriteState writeState;
+    dkColorWriteStateDefaults(&writeState);
+    dkCmdBufBindColorWriteState(cmd, &writeState);
+
+    ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
+
+    DkVtxAttribState attributes[2] = {};
+    attributes[0].bufferId = 0;
+    attributes[0].offset = 0;
+    attributes[0].size = DkVtxAttribSize_4x32;
+    attributes[0].type = DkVtxAttribType_Float;
+    attributes[1].bufferId = 0;
+    attributes[1].offset = 16;
+    attributes[1].size = DkVtxAttribSize_4x32;
+    attributes[1].type = DkVtxAttribType_Float;
+    const DkVtxBufferState buffer = {8U * sizeof(float), 0U};
+    const DkBufExtents extent = {stream.Gpu, sizeof(verts)};
+    dkCmdBufBindVtxAttribState(cmd, attributes, 2);
+    dkCmdBufBindVtxBufferState(cmd, &buffer, 1);
+    dkCmdBufBindVtxBuffers(cmd, 0, &extent, 1);
+
+    const DkShader* shaders[] = {mUiSolidVertex, mUiSolidFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, params.Gpu,
+                              AlignUp(kUiParamsBytes, DK_UNIFORM_BUF_ALIGNMENT));
+    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 18, 1, 0, 0);
+    mTargets.BumpTargetWrite(target);
+
     const bool swizzleSet = mDrawState.ViewportSwizzleSet;
     mBoundTarget = nullptr;
     mBoundDepth = nullptr;

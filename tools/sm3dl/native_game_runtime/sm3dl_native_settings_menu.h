@@ -1009,6 +1009,15 @@ inline constexpr size_t kButtonMappingPresetCount = 3U;
     return "Default";
 }
 
+[[nodiscard]] inline const char* ButtonMappingPresetLabelForSlug(
+    ButtonMappingPreset preset, std::string_view titleSlug) noexcept {
+    if (preset == ButtonMappingPreset::Switch3dWorld &&
+        !titleSlug.empty() && titleSlug != "sm3dl") {
+        return "Switch / Modern";
+    }
+    return ButtonMappingPresetLabel(preset);
+}
+
 [[nodiscard]] inline const char* ButtonMappingPresetDescription(ButtonMappingPreset preset) noexcept {
     switch (preset) {
     case ButtonMappingPreset::Default:

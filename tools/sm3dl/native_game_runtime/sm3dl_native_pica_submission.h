@@ -678,6 +678,14 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         mNextDrawBlendDim = {r, g, b, 1.0F};
         mNextDrawOverrideMask |= kOverrideBlendDim;
     }
+    // Draws a smooth translucent dark cinema gradient scrim across the bottom
+    // fraction of the active PICA color target strictly BEFORE the next draw
+    // executes, keeping lifted caption glyphs on top at full brightness.
+    void SetNextDrawBottomScrim(float alpha, float heightFrac) noexcept {
+        mNextDrawBottomScrimAlpha = alpha;
+        mNextDrawBottomScrimHeightFrac = heightFrac;
+        mNextDrawOverrideMask |= kOverrideBottomScrim;
+    }
     // The next submitted draw reuses this already-decoded state (produced by
     // the single-screen composer from the exact same registers and Indexed
     // flag) instead of running DecodeSm3dlPicaDrawState a second time.
@@ -991,12 +999,13 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     static constexpr uint16_t kOverrideScaledComponents = 1U << 7U;
     static constexpr uint16_t kOverrideProjectionRows = 1U << 8U;
     static constexpr uint16_t kOverrideBlendDim = 1U << 9U;
+    static constexpr uint16_t kOverrideBottomScrim = 1U << 10U;
     static constexpr uint16_t kOverrideUniformMask =
         kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents |
         kOverrideProjectionRows;
     static constexpr uint16_t kOverrideStateMask =
         kOverrideViewport | kOverrideTargetClip | kOverrideFlatRows |
-        kOverrideWidescreen | kOverrideBlendDim;
+        kOverrideWidescreen | kOverrideBlendDim | kOverrideBottomScrim;
 
     Sm3dlPicaPhysicalMemoryView mMemory;
     mutable std::mutex mQueueMutex;
@@ -1052,6 +1061,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     std::array<std::array<uint64_t, 2>, 4> mNextDrawScaledComponents{};
     float mNextDrawComponentScale = 1.0F;
     std::array<float, 4> mNextDrawBlendDim{1.0F, 1.0F, 1.0F, 1.0F};
+    float mNextDrawBottomScrimAlpha = 0.0F;
+    float mNextDrawBottomScrimHeightFrac = 0.0F;
     const Sm3dlPicaDecodedDrawState* mNextDrawDecodedState = nullptr;
     bool mNextDisplayTransferSilent = false;
     std::optional<uint32_t> mHoldFillGuestStart;

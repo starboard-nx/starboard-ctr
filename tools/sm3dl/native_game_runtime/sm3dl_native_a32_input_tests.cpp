@@ -1759,6 +1759,10 @@ int main(int argc, char** argv) {
             Require(pressed && tx == 160U && ty == 224U, "Close tap holds full duration");
         }
         for (int i = 0; i < CtrCenteredOverlayTabController::kTabSwitchWaitRefreshes; ++i) {
+            const uint8_t expectedTab =
+                (i < CtrCenteredOverlayTabController::kTabCloseHoldRefreshes) ? 1U : 0U;
+            Require(ctrl.DisplayActiveTab() == expectedTab && ctrl.TabTransitionInProgress(),
+                    "DisplayActiveTab holds departing tab briefly while closing, then switches to base tab");
             pressed = false;
             ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
             Require(!pressed, "Gap wait between close tap and open tap emits no touch");
@@ -1766,12 +1770,31 @@ int main(int argc, char** argv) {
         pressed = false;
         ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
         Require(pressed && tx == 240U && ty == 224U, "Chained open tap fires after gap");
+        for (int i = 0; i < CtrCenteredOverlayTabController::kTapHoldRefreshes - 1; ++i) {
+            Require(ctrl.DisplayActiveTab() == 0U && ctrl.TabTransitionInProgress(),
+                    "DisplayActiveTab stays on base tab while chained open tap holds");
+            pressed = false;
+            ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+            Require(pressed && tx == 240U && ty == 224U, "Chained open tap holds full duration");
+        }
+        for (int i = 0; i < CtrCenteredOverlayTabController::kOpenVisualDelayRefreshes; ++i) {
+            Require(ctrl.DisplayActiveTab() == 0U && ctrl.TabTransitionInProgress(),
+                    "DisplayActiveTab stays on base tab during brief post-tap visual slide-in");
+            pressed = false;
+            ctrl.ApplySyntheticTouch(true, pressed, tx, ty);
+            Require(!pressed, "No touch during post-tap visual slide-in delay");
+        }
+        Require(ctrl.DisplayActiveTab() == 2U && !ctrl.TabTransitionInProgress(),
+                "DisplayActiveTab flips to target tab once chained slide-in completes");
 
-        // Pressing B while Tab 2 is active dismisses overlay without synthetic tap.
+        // Pressing B while Tab 2 is active dismisses overlay without synthetic tap
+        // and arms CloseCooldownRefreshes so an immediate reopen waits for close animation.
         ctrl.PendingTapRefreshes = 0U;
         ctrl.ApplyRisingEdges(false, false, false, true, zlTab, zrTab, visible, cursor, manual);
-        Require(!visible && ctrl.ActiveTab == 0U && ctrl.PendingTapRefreshes == 0U,
-                "B dismisses overlay when CloseOverlayOnB is enabled");
+        Require(!visible && ctrl.ActiveTab == 0U && ctrl.PendingTapRefreshes == 0U &&
+                    ctrl.CloseCooldownRefreshes == CtrCenteredOverlayTabController::kCloseCooldownRefreshes,
+                "B dismisses overlay when CloseOverlayOnB is enabled and arms close cooldown");
+        ctrl.CloseCooldownRefreshes = 0U;
 
         // Pressing Minus opens base screen (ActiveTab == 0); B must NOT close base screen.
         ctrl.ApplyRisingEdges(true, false, false, false, zlTab, zrTab, visible, cursor, manual);

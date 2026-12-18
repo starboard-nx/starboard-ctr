@@ -271,6 +271,10 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     // result-transition, map-tab, and held-fill state for savestate restores
     // while preserving configuration settings.
     void Reset();
+    // Like Reset(), but preserves stereo/composition calibration and active
+    // Course/Map scene across in-session savestate loads so the very first
+    // rendered frame after Load does not flash unrelocated 3DS HUD.
+    void ResetForStateLoad();
     // Uses this scene's layout whatever the lower screen shows (layout
     // experiments; the world map has no signature of its own yet).
     void SetForcedScene(std::optional<CtrSingleScreenScene> scene) noexcept { mForcedScene = scene; }

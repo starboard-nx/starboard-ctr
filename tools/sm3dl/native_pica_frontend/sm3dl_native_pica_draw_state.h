@@ -241,7 +241,9 @@ struct Sm3dlPicaViewportState {
           CornerY(0),
           ZBuffering(false),
           WidePlacement(0),
-          WideCanvasShift(0.0F) {}
+          WideCanvasShift(0.0F),
+          BottomScrimAlpha(0.0F),
+          BottomScrimHeightFrac(0.0F) {}
     explicit Sm3dlPicaViewportState(Sm3dlPicaUninitializedTag) noexcept {}
 
     float HalfWidth;
@@ -258,6 +260,11 @@ struct Sm3dlPicaViewportState {
     // Y 0, 0 = centred, +1 = at the end). Not PICA state.
     uint8_t WidePlacement;
     float WideCanvasShift;
+    // Optional pre-draw bottom cinema gradient scrim rendered directly into
+    // the active PICA color target strictly before this draw executes (used
+    // behind lifted lower-screen caption strips so glyphs stay full brightness).
+    float BottomScrimAlpha;
+    float BottomScrimHeightFrac;
 };
 
 struct Sm3dlPicaScissorState {

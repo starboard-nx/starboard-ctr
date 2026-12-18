@@ -327,6 +327,9 @@ void RunPredecodeJobs(std::vector<PredecodeJob>& jobs,
         if (stopRequested.load(std::memory_order_relaxed)) {
             break;
         }
+        if (!cache.IsClaimedPending(job.Key)) {
+            continue;
+        }
         cache.Put(job.Key, ::Fast::Sm3dl::DecodePicaTextureMips(
                                job.Key.Format, job.Key.Width, job.Key.Height,
                                job.MaxMipLevel, *job.Bytes));

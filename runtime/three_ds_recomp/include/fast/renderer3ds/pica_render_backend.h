@@ -86,6 +86,8 @@ struct PicaDrawView {
     // by WidescreenCanvasShift (-1 = at Y 0, 0 = centred, +1 = at the end).
     uint8_t WidescreenPlacement = 0;
     float WidescreenCanvasShift = 0.0F;
+    float BottomScrimAlpha = 0.0F;
+    float BottomScrimHeightFrac = 0.0F;
     float DepthRange = 0.0F;
     float NearPlane = 0.0F;
     bool WBuffering = false;

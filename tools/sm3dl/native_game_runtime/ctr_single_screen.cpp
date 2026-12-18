@@ -1342,6 +1342,23 @@ void CtrSingleScreenComposer::Reset() {
     mLastMeasureHitState = nullptr;
 }
 
+void CtrSingleScreenComposer::ResetForStateLoad() {
+    const CtrSingleScreenScene prevScene = mScene;
+    const uint32_t prevUpperTransfersPerFrame = mUpperTransfersPerFrame;
+    const bool prevLastLowerComposable = mLastLowerPassComposable;
+    Reset();
+    mUpperTransfersPerFrame = prevUpperTransfersPerFrame;
+    mLastLowerPassComposable = prevLastLowerComposable;
+    if (!mForcedScene.has_value() &&
+        (prevScene == CtrSingleScreenScene::Course ||
+         prevScene == CtrSingleScreenScene::Map)) {
+        mScene = prevScene;
+        mUpperScene = prevScene;
+        mStats.Scene = prevScene;
+        mPublishedScene.store(prevScene, std::memory_order_release);
+    }
+}
+
 // Decides what happens to a draw, and settles the held colour clear when this
 // is the first draw into the composed target since it was held.
 CtrSingleScreenComposer::DrawAction CtrSingleScreenComposer::ReceiveDraw(

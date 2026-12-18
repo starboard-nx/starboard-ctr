@@ -777,6 +777,8 @@ struct PicaGlPostState {
     PicaGlPostProgram SmaaBlend;
     PicaGlPostProgram Easu;
     PicaGlPostProgram Rcas;
+    PicaGlPostProgram BottomScrim;
+    bool BottomScrimFailed = false;
     GLuint SmaaArea = 0U;
     GLuint SmaaSearch = 0U;
     // Anti-aliased image, source (render x scale) extent.
@@ -1838,6 +1840,8 @@ void DeletePicaGlPost(PicaGlPostState& post) {
     DeletePicaGlPostProgram(post.SmaaBlend);
     DeletePicaGlPostProgram(post.Easu);
     DeletePicaGlPostProgram(post.Rcas);
+    DeletePicaGlPostProgram(post.BottomScrim);
+    post.BottomScrimFailed = false;
     glDeleteTextures(1, &post.SmaaArea);
     glDeleteTextures(1, &post.SmaaSearch);
     post.SmaaArea = 0U;
@@ -4703,6 +4707,77 @@ bool GfxRenderingAPIOGL::SubmitPicaDraw(
             if (gl.BindFramebuffer(target.Framebuffer)) {
                 glBindFramebuffer(GL_FRAMEBUFFER, target.Framebuffer);
                 glDrawBuffer(GL_COLOR_ATTACHMENT0);
+            }
+        }
+        if (draw.BottomScrimAlpha > 0.005F && draw.BottomScrimHeightFrac > 0.005F &&
+            !draw.DepthOnly && (draw.ColorWriteMask & 0xFU) != 0U &&
+            !mNativePica->Post.BottomScrimFailed) {
+            if (mNativePica->Post.BottomScrim.Handle == 0U) {
+                static constexpr std::string_view kScrimVert = R"glsl(#version 430
+out vec2 pica_uv;
+void main() {
+    const vec2 positions[3] = vec2[3](
+        vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    vec2 position = positions[gl_VertexID];
+    pica_uv = position * 0.5 + 0.5;
+    gl_Position = vec4(position, 0.0, 1.0);
+}
+)glsl";
+                static const std::string kScrimFrag = R"glsl(#version 430
+in vec2 pica_uv;
+out vec4 pica_color;
+uniform vec2 u_scrim_params;
+void main() {
+    float h = max(u_scrim_params.y, 0.001);
+    float t = pica_uv.x / h;
+    if (t >= 1.0) discard;
+    float a = u_scrim_params.x;
+    if (t < 0.56) {
+        a *= mix(1.0, 0.94, t / 0.56);
+    } else if (t < 0.78) {
+        a *= mix(0.94, 0.64, (t - 0.56) / 0.22);
+    } else {
+        a *= mix(0.64, 0.0, (t - 0.78) / 0.22);
+    }
+    pica_color = vec4(0.026, 0.022, 0.020, a);
+}
+)glsl";
+                try {
+                    mNativePica->Post.BottomScrim = CreatePicaGlPostProgram(
+                        kScrimVert, kScrimFrag, {"u_scrim_params"});
+                } catch (...) {
+                    mNativePica->Post.BottomScrimFailed = true;
+                }
+            }
+            if (mNativePica->Post.BottomScrim.Handle != 0U) {
+                const float aMax = std::clamp(draw.BottomScrimAlpha, 0.0F, 1.0F);
+                const float hFrac = std::clamp(draw.BottomScrimHeightFrac, 0.05F, 0.70F);
+                glBindFramebuffer(GL_FRAMEBUFFER, target.Framebuffer);
+                glDrawBuffer(GL_COLOR_ATTACHMENT0);
+                glViewport(0, 0, static_cast<GLsizei>(target.Width),
+                           static_cast<GLsizei>(target.Height));
+                glDisable(GL_SCISSOR_TEST);
+                glDisable(GL_DEPTH_TEST);
+                glDepthMask(GL_FALSE);
+                glDisable(GL_STENCIL_TEST);
+                glDisable(GL_CULL_FACE);
+                glDisable(GL_COLOR_LOGIC_OP);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glEnable(GL_BLEND);
+                glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+                glBindVertexArray(mNativePica->VertexArray);
+                glUseProgram(mNativePica->Post.BottomScrim.Handle);
+                if (mNativePica->Post.BottomScrim.Params[0] >= 0) {
+                    glUniform2f(mNativePica->Post.BottomScrim.Params[0], aMax, hFrac);
+                }
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                gl.Invalidate();
+                if (gl.BindFramebuffer(target.Framebuffer)) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, target.Framebuffer);
+                    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+                }
+                gl.ForgetClearState();
             }
         }
         // Looked up before binding: a new LUT is created (bound) on the

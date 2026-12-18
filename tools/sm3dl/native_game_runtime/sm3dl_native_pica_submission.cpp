@@ -2013,6 +2013,10 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
                 submission.State.Viewport.WidePlacement = 0U;
                 submission.State.Viewport.WideCanvasShift = 0.0F;
             }
+            if ((overrideMask & kOverrideBottomScrim) == 0U) {
+                submission.State.Viewport.BottomScrimAlpha = 0.0F;
+                submission.State.Viewport.BottomScrimHeightFrac = 0.0F;
+            }
             if (moved.Mode == Sm3dlPicaScissorMode::Include) {
                 submission.State.Scissor = moved;
 #if !defined(__SWITCH__)
@@ -2037,6 +2041,10 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         if ((overrideMask & kOverrideWidescreen) != 0U) {
             submission.State.Viewport.WidePlacement = mNextDrawWidePlacement;
             submission.State.Viewport.WideCanvasShift = mNextDrawWideCanvasShift;
+        }
+        if ((overrideMask & kOverrideBottomScrim) != 0U) {
+            submission.State.Viewport.BottomScrimAlpha = mNextDrawBottomScrimAlpha;
+            submission.State.Viewport.BottomScrimHeightFrac = mNextDrawBottomScrimHeightFrac;
         }
         if ((overrideMask & kOverrideFlatRows) != 0U) {
             submission.State.FlatRows = mNextDrawFlatRows;

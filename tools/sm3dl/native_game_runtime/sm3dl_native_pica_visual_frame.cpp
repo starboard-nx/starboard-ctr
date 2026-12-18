@@ -660,6 +660,54 @@ bool IsOnly128x128Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
     return sawEnabled;
 }
 
+bool HasFlatBasisScaleChange(const Sm3dlPicaVulkanDrawPlan& previous,
+                             const Sm3dlPicaVulkanDrawPlan& current) noexcept {
+    const auto& before = previous.State.FlatRows;
+    const auto& after = current.State.FlatRows;
+    if (!before.Known || !after.Known || before.Read != after.Read) {
+        return false;
+    }
+    const auto& from = previous.VertexShader.Uniforms.Floats;
+    const auto& to = current.VertexShader.Uniforms.Floats;
+    const auto isFiniteBits = [](float v) noexcept {
+        uint32_t bits = 0U;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return (bits & 0x7F800000U) != 0x7F800000U;
+    };
+    for (size_t row = 0; row < 96U && row < to.size() && row < from.size(); ++row) {
+        const uint64_t bit = uint64_t{1} << (row % 64U);
+        const size_t word = row / 64U;
+        if ((after.Read[word] & bit) == 0U) continue;
+        if ((before.PositionOnly[word] & after.PositionOnly[word] & bit) == 0U) continue;
+        if (std::memcmp(from[row].data(), to[row].data(), sizeof(to[row])) == 0) continue;
+        float sqFrom = 0.0F;
+        float sqTo = 0.0F;
+        for (size_t c = 0U; c < 3U; ++c) {
+            if (!isFiniteBits(from[row][c]) || !isFiniteBits(to[row][c])) continue;
+            sqFrom += from[row][c] * from[row][c];
+            sqTo += to[row][c] * to[row][c];
+        }
+        const float bFrom = std::sqrt(sqFrom);
+        const float bTo = std::sqrt(sqTo);
+        const float bMax = std::max(bFrom, bTo);
+        if (bMax > 1.0e-5F && std::fabs(bTo - bFrom) > 0.01F * bMax) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsCentered128x128UniformWipe(const Sm3dlPicaVulkanDrawPlan& previous,
+                                  const Sm3dlPicaVulkanDrawPlan& current) noexcept {
+    return current.VertexCount <= 12U &&
+           !IsPictureFont20Texture(current) &&
+           IsOnly128x128Texture(current) &&
+           std::fabs(previous.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
+           std::fabs(current.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
+           FlatSameGeometry(previous, current) &&
+           HasFlatBasisScaleChange(previous, current);
+}
+
 bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current,
                       std::array<uint64_t, 2>& rows, bool strictUnique = false,
                       bool allowPositionPerVertex = false) {
@@ -679,33 +727,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     // is actively scaling its position basis rows so it keeps the 260-unit step
     // allowance even after shrinking below the 398 px WidePlacement 1U->2U boundary,
     // while HUD/font sheets stay strictly guarded at 48 units.
-    bool anyBasisChange = false;
-    for (size_t row = 0; row < 96U && row < to.size(); ++row) {
-        const uint64_t bit = uint64_t{1} << (row % 64U);
-        const size_t word = row / 64U;
-        if ((after.Read[word] & bit) == 0U) continue;
-        if ((before.PositionOnly[word] & after.PositionOnly[word] & bit) == 0U) continue;
-        if (std::memcmp(from[row].data(), to[row].data(), sizeof(to[row])) == 0) continue;
-        float sqFrom = 0.0F;
-        float sqTo = 0.0F;
-        const auto isFiniteBits = [](float v) noexcept {
-            uint32_t bits = 0U;
-            std::memcpy(&bits, &v, sizeof(bits));
-            return (bits & 0x7F800000U) != 0x7F800000U;
-        };
-        for (size_t c = 0U; c < 3U; ++c) {
-            if (!isFiniteBits(from[row][c]) || !isFiniteBits(to[row][c])) continue;
-            sqFrom += from[row][c] * from[row][c];
-            sqTo += to[row][c] * to[row][c];
-        }
-        const float bFrom = std::sqrt(sqFrom);
-        const float bTo = std::sqrt(sqTo);
-        const float bMax = std::max(bFrom, bTo);
-        if (bMax > 1.0e-5F && std::fabs(bTo - bFrom) > 0.01F * bMax) {
-            anyBasisChange = true;
-            break;
-        }
-    }
+    const bool anyBasisChange = HasFlatBasisScaleChange(previous, current);
     const bool wideStretch =
         previous.State.Viewport.WidePlacement == 1U ||
         current.State.Viewport.WidePlacement == 1U;
@@ -715,15 +737,19 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         (allowPositionPerVertex || anyBasisChange);
     const bool isPictureFont20 = IsPictureFont20Texture(current);
     const bool isHudFontSheet = IsHudFontSheetTexture(current);
-    const bool is128x128PerVertexWipe =
-        allowPositionPerVertex && !isPictureFont20 && IsOnly128x128Texture(current);
+    const bool is128x128Wipe =
+        !isPictureFont20 && IsOnly128x128Texture(current) &&
+        (allowPositionPerVertex ||
+         (anyBasisChange && current.VertexCount <= 12U &&
+          std::fabs(previous.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
+          std::fabs(current.State.Viewport.WideCanvasShift) <= 1.0e-3F));
     // Restrict the 260-unit relaxation to untextured draws, non-font wipe
-    // textures (e.g. 8x8 MyBase), or per-vertex 128x128 wipe rings. HUD font
-    // sheets (32x256, 256x32, 64x64, 64x128, 128x64, and non-per-vertex
-    // 128x128) stay strictly capped at 48 units so cross-paired counters never
-    // fly across the screen.
+    // textures (e.g. 8x8 MyBase), or centered 128x128 wipe rings (per-vertex
+    // or actively uniform-scaled quads <=12 verts). Unscaled HUD font sheets
+    // stay strictly capped at 48 units so cross-paired counters never fly
+    // across the screen.
     const bool allowWideStepRelaxation =
-        current.Textures.empty() || !isHudFontSheet || is128x128PerVertexWipe;
+        current.Textures.empty() || !isHudFontSheet || is128x128Wipe;
     const float maxFlatStep =
         (strictUnique && allowWideStepRelaxation && (wideStretch || centeredScalingOrPerVertex))
             ? 260.0F
@@ -2056,7 +2082,9 @@ bool IsDynamicFlatWipePair(const Sm3dlPicaVulkanDrawPlan& previous,
     if (!SameTextureAddresses(previous, current)) return false;
     if (IsPictureFont20Texture(current)) return false;
     if (IsHudFontSheetTexture(current)) {
-        if (!IsOnly128x128Texture(current) || !FlatPerVertexPositionOnly(previous, current)) {
+        if (!IsOnly128x128Texture(current) ||
+            (!FlatPerVertexPositionOnly(previous, current) &&
+             !IsCentered128x128UniformWipe(previous, current))) {
             return false;
         }
     }
@@ -4693,7 +4721,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     measuredMove.Known
                         ? measuredMove
                         : MeasurePairMove(previousDraw, currentDraw, previousPlaceView, currentPlaceView);
-                if (!stencilMove.Known || stencilMove.TranslationDistance > 55.0F || stencilMove.ScaleCost > 45.0F) {
+                if (!stencilMove.Known || stencilMove.TranslationDistance > 35.0F || stencilMove.ScaleCost > 12.0F) {
                     confidentStencil = false;
                 }
             }
@@ -10278,7 +10306,7 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                 ensureSampleViews();
                 const PlaceMove stencilMove =
                     MeasurePairMove(previousDraw, currentDraw, samplePreviousView, sampleCurrentView);
-                if (!stencilMove.Known || stencilMove.TranslationDistance > 55.0F || stencilMove.ScaleCost > 45.0F) {
+                if (!stencilMove.Known || stencilMove.TranslationDistance > 35.0F || stencilMove.ScaleCost > 12.0F) {
                     confidentStencil = false;
                 }
             }

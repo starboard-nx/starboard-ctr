@@ -3777,6 +3777,37 @@ int main() {
                       Near(gotTx(0), 26.0F) && Near(gotTx(1), 26.0F) && Near(gotTx(2), 26.0F),
                   "RC5 dynamic flat wipe: PictureFont20 and MessageFont sheets stay excluded from promotion");
         }
+
+        // 4D: Centered 128x128 uniform-scaled iris ring quad (<=12 verts, basis
+        // scales 1.0 -> 2.0, WideCanvasShift == 0) promotes and interpolates at 60 FPS.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 9791U;
+            f1.Sequence = 9792U;
+            auto q0 = makeDynamicFlat(1U, 9806U, 0U, 0x100U, 0x14000000U,
+                                      128U, 128U, 0x18650000U, 0.0F, 1.0F, 20.0F);
+            auto q1 = makeDynamicFlat(11U, 9806U, 24U, 0x300U, 0x14001000U,
+                                      128U, 128U, 0x18650000U, 0.0F, 2.0F, 140.0F);
+            q0.VertexCount = 6U;
+            q0.VertexBindings[0].Bytes.resize(6U * sizeof(WipeVert));
+            q1.VertexCount = 6U;
+            q1.VertexBindings[0].Bytes.resize(6U * sizeof(WipeVert));
+            f0.Draws.push_back(std::move(q0));
+            f1.Draws.push_back(std::move(q1));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            const float midScale = sample.Draws[0].VertexUniforms.has_value()
+                                       ? sample.Draws[0].VertexUniforms->Floats[4][0]
+                                       : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][0];
+            const float midTx = sample.Draws[0].VertexUniforms.has_value()
+                                    ? sample.Draws[0].VertexUniforms->Floats[4][3]
+                                    : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][3];
+            Check(ok && stats.PipelineOrdinalMatchedDraws == 0U &&
+                      Near(midScale, 1.5F) && Near(midTx, 80.0F),
+                  "Centered 128x128 uniform-scaled iris ring promotes and interpolates at 60 FPS");
+        }
     }
 
     // RC5 regression 5: Course Clear PictureFont20 (32x256) CounterCoin <->

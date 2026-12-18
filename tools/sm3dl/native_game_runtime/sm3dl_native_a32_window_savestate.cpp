@@ -599,10 +599,10 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
         runtime.ProcessRunKind);
     RestoreSavestateTiming(runtime);
     if (singleScreenComposerStorage) {
-      singleScreenComposerStorage->Reset();
+      singleScreenComposerStorage->ResetForStateLoad();
     }
     if (widescreenFilterStorage.has_value()) {
-      widescreenFilterStorage->Reset();
+      widescreenFilterStorage->ResetForStateLoad();
     }
     if (titleProfile.BottomScreenAutoHideAfterBoot) {
       bottomScreenAutoHiddenAfterBoot = true;

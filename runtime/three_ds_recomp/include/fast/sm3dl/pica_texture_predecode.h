@@ -126,7 +126,20 @@ class PicaPredecodeCache {
     // claims it (the next call for the same key returns false).
     bool Claim(const PicaPredecodeKey& key) {
         std::lock_guard lock(mMutex);
-        return ClaimLocked(key);
+        if (!ClaimLocked(key)) {
+            return false;
+        }
+        mInFlight.insert(key);
+        return true;
+    }
+
+    // Worker: true while a previously claimed key has not yet been decoded
+    // or superseded by a render-thread miss. Calling this right before
+    // DecodePicaTextureMips avoids wasting CPU cycles decoding textures the
+    // render thread already decoded synchronously during a scene-load burst.
+    [[nodiscard]] bool IsClaimedPending(const PicaPredecodeKey& key) const {
+        std::lock_guard lock(mMutex);
+        return mInFlight.contains(key);
     }
 
     void Put(const PicaPredecodeKey& key,
@@ -135,6 +148,12 @@ class PicaPredecodeCache {
             return;
         }
         std::lock_guard lock(mMutex);
+        const bool wasInFlight = mInFlight.erase(key) > 0U;
+        if (!wasInFlight && mSeen.contains(key)) {
+            // Render thread already missed and decoded this texture directly;
+            // do not retain an unreachable dead entry in the predecode budget.
+            return;
+        }
         auto [it, inserted] = mEntries.try_emplace(key, std::move(texture));
         if (!inserted) {
             return;
@@ -158,6 +177,7 @@ class PicaPredecodeCache {
     std::shared_ptr<PicaPredecodedTexture> Take(const PicaPredecodeKey& key) {
         std::lock_guard lock(mMutex);
         (void)ClaimLocked(key);
+        mInFlight.erase(key);
         auto it = mEntries.find(key);
         if (it == mEntries.end()) {
             ++mMisses;
@@ -175,6 +195,7 @@ class PicaPredecodeCache {
     void Forget(const PicaPredecodeKey& key) {
         std::lock_guard lock(mMutex);
         mSeen.erase(key);
+        mInFlight.erase(key);
     }
 
     struct Stats {
@@ -194,6 +215,7 @@ class PicaPredecodeCache {
     bool ClaimLocked(const PicaPredecodeKey& key) {
         if (mSeen.size() >= kSeenLimit) {
             mSeen.clear();
+            mInFlight.clear();
         }
         return mSeen.insert(key).second;
     }
@@ -213,6 +235,7 @@ class PicaPredecodeCache {
                        PicaPredecodeKeyHash> mEntries;
     std::deque<PicaPredecodeKey> mOrder; // may hold keys already taken
     std::unordered_set<PicaPredecodeKey, PicaPredecodeKeyHash> mSeen;
+    std::unordered_set<PicaPredecodeKey, PicaPredecodeKeyHash> mInFlight;
     uint64_t mHits = 0U, mMisses = 0U, mEvicted = 0U;
 };
 

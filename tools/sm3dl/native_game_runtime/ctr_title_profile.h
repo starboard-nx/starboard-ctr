@@ -28,6 +28,8 @@ struct UiOverlayLayoutSpec {
     float SplitGapFraction = 0.020F;
     float DimAlphaScale = 1.0F;       // <1.0 lets DockLeft/DockRight keep upper screen bright
     bool HideFooterLegend = false;    // True when the card has its own close bar or upper screen shows bottom captions
+    float VerticalBias = 0.5F;        // 0.0 = top-aligned, 0.5 = centred (default), 1.0 = bottom-aligned
+    float UnDimBottomFraction = 0.0F; // Keep bottom fraction of window undimmed (for upper-screen bottom preview bars)
 };
 
 } // namespace Sm3dl::Renderer
@@ -153,6 +155,10 @@ struct CtrTitleProfile {
         uint16_t CloseHitTop = 0U;
         uint16_t CloseHitRight = 0U;
         uint16_t CloseHitBottom = 0U;
+        // When true, a centered tab automatically docks to DockLeft as soon as
+        // an upper-screen detail panel (ModalPanelTransform) appears, keeping
+        // the modal centered when no detail panel is drawn.
+        bool DockLeftWhenUpperPanelActive = false;
         [[nodiscard]] constexpr bool Enabled() const noexcept { return TouchX != 0U || TouchY != 0U; }
         [[nodiscard]] constexpr bool HasCloseTouch() const noexcept {
             return CloseTouchX != 0U || CloseTouchY != 0U;
@@ -297,6 +303,47 @@ struct CtrTitleProfile {
         }
     };
     UpperDialogTransform DialogTransform{};
+    // Optional extraction transform that relocates an upper-screen detail or
+    // inspection card (which originally sat behind a centered lower-screen
+    // modal) cleanly onto the side of the 16:9 frame while matching modal
+    // tab(s) are open.
+    struct UpperModalPanelTransform {
+        bool Enabled = false;
+        // Bitmask of ActiveTab values (1 << tab: bit 0 = Base, bit 1 = ZL, bit 2 = ZR).
+        uint8_t ActiveTabMask = 0U;
+        // Source region in native 400x240 upper-screen pixels containing the card
+        // and all of its child draws (frame, shadow, icon, title, body text).
+        float SrcLeft = 0.0F;
+        float SrcTop = 0.0F;
+        float SrcRight = 400.0F;
+        float SrcBottom = 240.0F;
+        // Minimum draw dimensions proving the card is currently drawn on screen.
+        float MinProbeWidth = 180.0F;
+        float MinProbeHeight = 70.0F;
+        // Source anchor and 16:9 target placement (WideSide = +1 right, -1 left).
+        float AnchorX = 200.0F;
+        float AnchorY = 120.0F;
+        float TargetX = 388.0F;
+        float TargetY = 120.0F;
+        float Scale = 0.56F;
+        float WideSide = 1.0F;
+        // Normalized window rect [0..1] kept undimmed while the card is active.
+        float CutoutX = 0.0F;
+        float CutoutY = 0.0F;
+        float CutoutWidth = 0.0F;
+        float CutoutHeight = 0.0F;
+        // Optional 45-degree corner chamfer fraction of min(width, height) filled
+        // by the dim scrim inside the cutout corners for bevelled/octagonal cards.
+        float CutoutCornerChamfer = 0.0F;
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return Enabled && ActiveTabMask != 0U &&
+                   SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
+        }
+        [[nodiscard]] constexpr bool HasCutout() const noexcept {
+            return CutoutWidth > 0.0F && CutoutHeight > 0.0F;
+        }
+    };
+    UpperModalPanelTransform ModalPanelTransform{};
     // When true, CtrWidescreenFilter skips the redundant right-eye upper pass
     // whenever 2+ upper passes per frame are calibrated, even if lower HUD
     // composition is disabled or unconfigured.
@@ -377,6 +424,17 @@ struct CtrTitleProfile {
         float TargetBottomY = 230.0F;
         float Scale = 1.0F;
         bool DrawBackdropBar = true;
+        // Behind-the-glyphs cinema gradient scrim rendered into the upper color
+        // target directly before the first lifted caption draw.
+        float BackdropAlpha = 0.88F;
+        float BackdropHeightFrac = 0.42F;
+        // Restrict the dark cinema scrim to 2D scenes (!Upper3dSceneActive) so
+        // 3D title screens with lifted prompts stay scrim-free.
+        bool Backdrop2dOnly = true;
+        // Skip the dark cinema scrim whenever an upper-screen 2D title logo or
+        // dialogue overlay is active (allows 3D-layered story scenes with no
+        // upper overlay to draw the scrim while keeping title prompts scrim-free).
+        bool BackdropSkipWhenUpperOverlay = false;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop &&
                    MaxDrawWidth > 0.0F && MaxDrawHeight > 0.0F &&
@@ -569,9 +627,13 @@ inline CtrTitleProfile SelectCtrTitleProfile(std::optional<uint64_t> titleId) {
 // Kept pure and header-only so host unit tests exercise every transition.
 struct CtrCenteredOverlayTabController {
     static constexpr uint8_t kTapHoldRefreshes = 4U;
-    static constexpr uint8_t kTabSwitchWaitRefreshes = 45U;
+    static constexpr uint8_t kTabSwitchWaitRefreshes = 42U;
+    static constexpr uint8_t kTabCloseHoldRefreshes = 18U;
+    static constexpr uint8_t kCloseCooldownRefreshes = 36U;
+    static constexpr uint8_t kOpenVisualDelayRefreshes = 10U;
 
     uint8_t ActiveTab = 0U; // 0 = base lower screen, 1 = ZL tab, 2 = ZR tab, 3 = native Start modal
+    uint8_t ClosingFromTab = 0U;
     bool BaseModalExpanded = false;
     bool RestoreVisibleAfterTab = false;
     uint16_t PendingTapX = 0U;
@@ -581,6 +643,9 @@ struct CtrCenteredOverlayTabController {
     uint16_t ChainedTapX = 0U;
     uint16_t ChainedTapY = 0U;
     uint8_t ChainedTapRefreshes = 0U;
+    uint8_t CloseCooldownRefreshes = 0U;
+    uint8_t OpenVisualDelayRefreshes = 0U;
+    bool StickySidePanelDock = false;
     bool TouchWasDown = false;
     int8_t ActiveAutoModeRule = -1;
     bool AutoModalOpenedOverlay = false;
@@ -593,11 +658,15 @@ struct CtrCenteredOverlayTabController {
 
     constexpr void Reset() noexcept {
         ActiveTab = 0U;
+        ClosingFromTab = 0U;
         BaseModalExpanded = false;
         RestoreVisibleAfterTab = false;
         PendingTapRefreshes = 0U;
         ChainedWaitRefreshes = 0U;
         ChainedTapRefreshes = 0U;
+        CloseCooldownRefreshes = 0U;
+        OpenVisualDelayRefreshes = 0U;
+        StickySidePanelDock = false;
         TouchWasDown = false;
         ActiveAutoModeRule = -1;
         AutoModalOpenedOverlay = false;
@@ -607,6 +676,30 @@ struct CtrCenteredOverlayTabController {
         QuickTapPillAlpha = 0.0F;
         ModeShortcutHeld = {};
         ModeShortcutRemaining = {};
+    }
+
+    // Visual tab index shown by modal chrome and layout resolution: keeps the
+    // departing tab briefly while its close animation finishes, then holds on
+    // the base tab (0) across the Map gap and brief open slide-in so header and
+    // side-panel layout stay synced with the screen.
+    [[nodiscard]] constexpr uint8_t DisplayActiveTab() const noexcept {
+        if (ChainedWaitRefreshes > 0U && ChainedTapRefreshes > 0U) {
+            if (ClosingFromTab != 0U &&
+                (PendingTapRefreshes > 0U ||
+                 ChainedWaitRefreshes > (kTabSwitchWaitRefreshes - kTabCloseHoldRefreshes))) {
+                return ClosingFromTab;
+            }
+            return 0U;
+        }
+        if (OpenVisualDelayRefreshes > 0U) {
+            return 0U;
+        }
+        return ActiveTab;
+    }
+
+    [[nodiscard]] constexpr bool TabTransitionInProgress() const noexcept {
+        return PendingTapRefreshes > 0U || ChainedWaitRefreshes > 0U ||
+               ChainedTapRefreshes > 0U || OpenVisualDelayRefreshes > 0U;
     }
 
     // Syncs ActiveTab when the player directly taps an on-screen tab button or
@@ -682,9 +775,27 @@ struct CtrCenteredOverlayTabController {
         PendingTapRefreshes = refreshes;
         ChainedWaitRefreshes = 0U;
         ChainedTapRefreshes = 0U;
+        OpenVisualDelayRefreshes = 0U;
+        ClosingFromTab = 0U;
     }
 
-    constexpr void QueueCloseThenOpen(uint16_t closeX, uint16_t closeY, uint16_t openX, uint16_t openY) noexcept {
+    constexpr void QueueOpenTapRespectingCooldown(uint16_t x, uint16_t y) noexcept {
+        if (CloseCooldownRefreshes > 0U) {
+            PendingTapRefreshes = 0U;
+            ChainedWaitRefreshes = CloseCooldownRefreshes;
+            ChainedTapX = x;
+            ChainedTapY = y;
+            ChainedTapRefreshes = kTapHoldRefreshes;
+            CloseCooldownRefreshes = 0U;
+            OpenVisualDelayRefreshes = kOpenVisualDelayRefreshes;
+            ClosingFromTab = 0U;
+        } else {
+            QueueTap(x, y);
+        }
+    }
+
+    constexpr void QueueCloseThenOpen(uint8_t fromTab, uint16_t closeX, uint16_t closeY,
+                                      uint16_t openX, uint16_t openY) noexcept {
         PendingTapX = closeX;
         PendingTapY = closeY;
         PendingTapRefreshes = kTapHoldRefreshes;
@@ -692,6 +803,9 @@ struct CtrCenteredOverlayTabController {
         ChainedTapX = openX;
         ChainedTapY = openY;
         ChainedTapRefreshes = kTapHoldRefreshes;
+        CloseCooldownRefreshes = 0U;
+        OpenVisualDelayRefreshes = kOpenVisualDelayRefreshes;
+        ClosingFromTab = fromTab;
     }
 
     constexpr void ApplyRisingEdges(bool backEdge, bool zlEdge, bool zrEdge, bool bEdge,
@@ -798,17 +912,19 @@ struct CtrCenteredOverlayTabController {
             if (visible && (ActiveTab == 1U || ActiveTab == 3U)) {
                 if (zlTab.HasCloseTouch()) {
                     QueueTap(zlTab.CloseTouchX, zlTab.CloseTouchY);
+                    CloseCooldownRefreshes = kCloseCooldownRefreshes;
                 }
                 visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
                 ActiveTab = 0U;
                 BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
+                StickySidePanelDock = false;
                 AutoModalWaitForClear = true;
                 cursorActive = false;
             } else if (visible && ActiveTab == 2U && zrTab.HasCloseTouch()) {
                 ActiveTab = 1U;
                 BaseModalExpanded = false;
-                QueueCloseThenOpen(zrTab.CloseTouchX, zrTab.CloseTouchY, zlTab.TouchX, zlTab.TouchY);
+                QueueCloseThenOpen(2U, zrTab.CloseTouchX, zrTab.CloseTouchY, zlTab.TouchX, zlTab.TouchY);
             } else {
                 if (ActiveTab == 0U && !BaseModalExpanded) {
                     RestoreVisibleAfterTab = keepBaseVisible && visible;
@@ -816,7 +932,8 @@ struct CtrCenteredOverlayTabController {
                 visible = true;
                 ActiveTab = 1U;
                 BaseModalExpanded = false;
-                QueueTap(zlTab.TouchX, zlTab.TouchY);
+                StickySidePanelDock = false;
+                QueueOpenTapRespectingCooldown(zlTab.TouchX, zlTab.TouchY);
             }
             return;
         }
@@ -825,17 +942,20 @@ struct CtrCenteredOverlayTabController {
             if (visible && ActiveTab == 2U) {
                 if (zrTab.HasCloseTouch()) {
                     QueueTap(zrTab.CloseTouchX, zrTab.CloseTouchY);
+                    CloseCooldownRefreshes = kCloseCooldownRefreshes;
                 }
                 visible = keepBaseVisible ? RestoreVisibleAfterTab : false;
                 ActiveTab = 0U;
                 BaseModalExpanded = false;
                 RestoreVisibleAfterTab = false;
+                StickySidePanelDock = false;
                 AutoModalWaitForClear = true;
                 cursorActive = false;
             } else if (visible && (ActiveTab == 1U || ActiveTab == 3U) && zlTab.HasCloseTouch()) {
+                const uint8_t prevTab = ActiveTab;
                 ActiveTab = 2U;
                 BaseModalExpanded = false;
-                QueueCloseThenOpen(zlTab.CloseTouchX, zlTab.CloseTouchY, zrTab.TouchX, zrTab.TouchY);
+                QueueCloseThenOpen(prevTab, zlTab.CloseTouchX, zlTab.CloseTouchY, zrTab.TouchX, zrTab.TouchY);
             } else {
                 if (ActiveTab == 0U && !BaseModalExpanded) {
                     RestoreVisibleAfterTab = keepBaseVisible && visible;
@@ -843,7 +963,8 @@ struct CtrCenteredOverlayTabController {
                 visible = true;
                 ActiveTab = 2U;
                 BaseModalExpanded = false;
-                QueueTap(zrTab.TouchX, zrTab.TouchY);
+                StickySidePanelDock = false;
+                QueueOpenTapRespectingCooldown(zrTab.TouchX, zrTab.TouchY);
             }
             return;
         }
@@ -853,10 +974,14 @@ struct CtrCenteredOverlayTabController {
             ActiveTab = 0U;
             BaseModalExpanded = false;
             RestoreVisibleAfterTab = false;
+            StickySidePanelDock = false;
             AutoModalWaitForClear = true;
             cursorActive = false;
             ChainedWaitRefreshes = 0U;
             ChainedTapRefreshes = 0U;
+            OpenVisualDelayRefreshes = 0U;
+            ClosingFromTab = 0U;
+            CloseCooldownRefreshes = kCloseCooldownRefreshes;
             return;
         }
         if (visible && bEdge && closeBaseOnB && ActiveTab == 0U && (!keepBaseVisible || BaseModalExpanded)) {
@@ -873,6 +998,9 @@ struct CtrCenteredOverlayTabController {
 
     constexpr void ApplySyntheticTouch(bool guestRefreshDue, bool& touchPressed, uint16_t& touchX,
                                        uint16_t& touchY) noexcept {
+        if (guestRefreshDue && CloseCooldownRefreshes > 0U && PendingTapRefreshes == 0U) {
+            --CloseCooldownRefreshes;
+        }
         if (PendingTapRefreshes > 0U) {
             if (!touchPressed) {
                 touchPressed = true;
@@ -892,12 +1020,15 @@ struct CtrCenteredOverlayTabController {
                 PendingTapY = ChainedTapY;
                 PendingTapRefreshes = ChainedTapRefreshes;
                 ChainedTapRefreshes = 0U;
+                ClosingFromTab = 0U;
                 if (!touchPressed) {
                     touchPressed = true;
                     touchX = PendingTapX;
                     touchY = PendingTapY;
                     --PendingTapRefreshes;
                 }
+            } else if (OpenVisualDelayRefreshes > 0U) {
+                --OpenVisualDelayRefreshes;
             }
         }
     }
@@ -929,15 +1060,27 @@ struct CtrCenteredOverlayTabController {
     const CtrTitleProfile& profile,
     const CtrCenteredOverlayTabController& tabs,
     bool bootPhase,
-    const CtrTitleProfile::LowerScreenAutoModeRule* activeAutoMode = nullptr) noexcept {
+    const CtrTitleProfile::LowerScreenAutoModeRule* activeAutoMode = nullptr,
+    bool sidePanelDocked = false) noexcept {
     if (bootPhase) {
         return profile.OverlayBootLayout;
     }
-    if (tabs.ActiveTab == 1U && profile.OverlayZlTab.Enabled()) {
-        return profile.OverlayZlTab.Layout;
+    const uint8_t tab = tabs.DisplayActiveTab();
+    if (tab == 1U && profile.OverlayZlTab.Enabled()) {
+        auto layout = profile.OverlayZlTab.Layout;
+        if (profile.OverlayZlTab.DockLeftWhenUpperPanelActive &&
+            (sidePanelDocked || tabs.StickySidePanelDock)) {
+            layout.Anchor = Sm3dl::Renderer::UiOverlayAnchor::DockLeft;
+        }
+        return layout;
     }
-    if (tabs.ActiveTab == 2U && profile.OverlayZrTab.Enabled()) {
-        return profile.OverlayZrTab.Layout;
+    if (tab == 2U && profile.OverlayZrTab.Enabled()) {
+        auto layout = profile.OverlayZrTab.Layout;
+        if (profile.OverlayZrTab.DockLeftWhenUpperPanelActive &&
+            (sidePanelDocked || tabs.StickySidePanelDock)) {
+            layout.Anchor = Sm3dl::Renderer::UiOverlayAnchor::DockLeft;
+        }
+        return layout;
     }
     if (activeAutoMode != nullptr &&
         activeAutoMode->Action == LowerScreenAutoAction::AutoModal) {

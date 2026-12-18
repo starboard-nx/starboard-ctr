@@ -1100,6 +1100,9 @@ void NativeA32WindowSession::Setup() {
         if (titleProfile.DialogTransform.Valid()) {
           filter.SetUpperDialogTransform(titleProfile.DialogTransform);
         }
+        if (titleProfile.ModalPanelTransform.Valid()) {
+          filter.SetUpperModalPanelTransform(titleProfile.ModalPanelTransform);
+        }
         if (titleProfile.HasLowerAutoModes()) {
           filter.SetLowerAutoModeRules(titleProfile.LowerAutoModeRules.data(),
                                        titleProfile.LowerAutoModeRuleCount);
@@ -1393,11 +1396,6 @@ void NativeA32WindowSession::Setup() {
   if (programPreparation != nullptr)
     programPreparation->RegisterTitlePassPrograms(
         Sm3dlNativeGame::NativePicaTitlePassPrograms());
-  if (programPreparation != nullptr &&
-      (launch.PicaParametricTev || alwaysAvailablePrograms)) {
-    programPreparation->PrepareNativePicaPrograms(
-        Sm3dlNativeGame::NativePicaVertexProgramFamily());
-  }
   // Initial preparation: from here until the renderer's startup work is ready
   // and the first frames run within budget, the window shows its progress.
   auto &preparationScreen = preparationScreenStorage.emplace(
@@ -1412,17 +1410,10 @@ void NativeA32WindowSession::Setup() {
     throw std::runtime_error("native PICA host has no renderer GUI");
   }
   // In-game settings menu: rows, configured values and the game's own fonts
-  // (added to ImGui's atlas before its first frame).
+  // (added to ImGui's atlas before its first frame). Initialise before shader
+  // pack loading and Mii refresh so Deko3D presents the loading screen right
+  // away instead of sitting black for 350-500 ms.
   StarboardCtr::HdRumble::ConfigureFromEnvironmentAndFiles();
-  if (StarboardCtr::GetTitleHooks().ShowMiiSettings) {
-#if defined(__SWITCH__)
-    if (!throughputRepeatable) {
-      StarboardCtr::MiiBridge::Refresh();
-    }
-#else
-    StarboardCtr::MiiBridge::Refresh();
-#endif
-  }
   {
     uint32_t codeStart = 0U;
     uint32_t codeEnd = 0U;
@@ -1457,11 +1448,6 @@ void NativeA32WindowSession::Setup() {
           Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn());
     }
   }
-#if defined(__SWITCH__)
-  WriteSwitchBootStage("opengl_renderer_initialized");
-#else
-  Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("opengl_renderer_initialized");
-#endif
   const auto drawStartupLoadingFrame = [&](const char* stageKey,
                                            std::string_view detail = {},
                                            float progressOverride = -1.0F) {
@@ -1499,6 +1485,28 @@ void NativeA32WindowSession::Setup() {
     gui->EndDraw();
     window.EndFrame();
   };
+  // Present immediately so the swapchain never sits black while loading
+  // precompiled shader packs or refreshing Mii data.
+  drawStartupLoadingFrame("host_context_initialized", "Loading shaders...");
+  if (programPreparation != nullptr &&
+      (launch.PicaParametricTev || alwaysAvailablePrograms)) {
+    programPreparation->PrepareNativePicaPrograms(
+        Sm3dlNativeGame::NativePicaVertexProgramFamily());
+  }
+  if (StarboardCtr::GetTitleHooks().ShowMiiSettings) {
+#if defined(__SWITCH__)
+    if (!throughputRepeatable) {
+      StarboardCtr::MiiBridge::Refresh();
+    }
+#else
+    StarboardCtr::MiiBridge::Refresh();
+#endif
+  }
+#if defined(__SWITCH__)
+  WriteSwitchBootStage("opengl_renderer_initialized");
+#else
+  Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("opengl_renderer_initialized");
+#endif
   drawStartupLoadingFrame("opengl_renderer_initialized");
   window.SetTextureFilter(Fast::FILTER_LINEAR);
   inputTimeline = Sm3dlNativeGame::NativeA32InputTimeline::LoadFile(

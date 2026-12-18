@@ -1801,9 +1801,18 @@ bool NativeA32WindowSession::RunFrame() {
       const auto ovPre = computeOverlayVisibility();
       const bool hideUpperHudForGameplayModal =
           ovPre.ModalOpen && !ovPre.BootPhase && !ovPre.AutoModalActive;
+      const uint8_t activeModalTabPre =
+          hideUpperHudForGameplayModal ? bottomScreenOverlayTabs.DisplayActiveTab() : 0xFFU;
       widescreenFilterStorage->SetUpperHudRelocateEnabled(hudOverlayOnNow);
       widescreenFilterStorage->SetHideHud(hideHudNow && !ovPre.ModalOpen);
       widescreenFilterStorage->SetHideUpperHudForModal(hideUpperHudForGameplayModal);
+      widescreenFilterStorage->SetActiveModalTab(activeModalTabPre);
+      if (!hideUpperHudForGameplayModal || activeModalTabPre == 0U) {
+        bottomScreenOverlayTabs.StickySidePanelDock = false;
+      } else if (!bottomScreenOverlayTabs.TabTransitionInProgress() &&
+                 widescreenFilterStorage->UpperModalPanelActive()) {
+        bottomScreenOverlayTabs.StickySidePanelDock = true;
+      }
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -2043,8 +2052,11 @@ bool NativeA32WindowSession::RunFrame() {
         width, height, 400.0F * composer.WidescreenFactor(), buttonHints, composer.HintStrength());
   }
   if (guiFrameActive && showMenuShortcutHint) {
-    Sm3dlNativeGame::SettingsMenuRuntime::DrawMenuShortcutHint(
-        width, height, shortcutHintAlpha);
+    const auto ovShortcutPre = computeOverlayVisibility();
+    if (!(ovShortcutPre.ModalOpen && titleProfile.OverlayStyledModalChrome)) {
+      Sm3dlNativeGame::SettingsMenuRuntime::DrawMenuShortcutHint(
+          width, height, shortcutHintAlpha);
+    }
   }
   if (guiFrameActive && dockedFocusVisual.has_value()) {
     const auto &composer = *singleScreenComposerStorage;
@@ -2218,10 +2230,12 @@ bool NativeA32WindowSession::RunFrame() {
   const bool lowerScreenCenteredOverlay = ovPreInput.ModalOpen;
   const bool useCornerCropForInput =
       !lowerScreenCenteredOverlay && activeCornerSpecPre.HasCrop();
+  const bool sidePanelDockedPre =
+      widescreenFilterStorage.has_value() && widescreenFilterStorage->UpperModalPanelActive();
   const auto activeOverlayLayoutPre =
       Sm3dlNativeGame::ResolveActiveOverlayLayout(
           titleProfile, bottomScreenOverlayTabs, ovPreInput.BootPhase,
-          ovPreInput.AutoModeRule);
+          ovPreInput.AutoModeRule, sidePanelDockedPre);
   // One screen: the whole upper image takes touches for the lower screen.
   const bool singleScreenTouch = static_cast<bool>(singleScreenTouchMapper);
   Sm3dlNativeGame::SettingsMenuRuntime::BeginHostFrame(runFrameCount);
@@ -2473,8 +2487,17 @@ bool NativeA32WindowSession::RunFrame() {
     if (widescreenFilterStorage.has_value()) {
       const bool hideUpperHudForGameplayModalPost =
           ovPostInput.ModalOpen && !ovPostInput.BootPhase && !ovPostInput.AutoModalActive;
+      const uint8_t activeModalTabPost =
+          hideUpperHudForGameplayModalPost ? bottomScreenOverlayTabs.DisplayActiveTab() : 0xFFU;
       widescreenFilterStorage->SetHideHud(hideHudNow && !ovPostInput.ModalOpen);
       widescreenFilterStorage->SetHideUpperHudForModal(hideUpperHudForGameplayModalPost);
+      widescreenFilterStorage->SetActiveModalTab(activeModalTabPost);
+      if (!hideUpperHudForGameplayModalPost || activeModalTabPost == 0U) {
+        bottomScreenOverlayTabs.StickySidePanelDock = false;
+      } else if (!bottomScreenOverlayTabs.TabTransitionInProgress() &&
+                 widescreenFilterStorage->UpperModalPanelActive()) {
+        bottomScreenOverlayTabs.StickySidePanelDock = true;
+      }
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -2994,9 +3017,18 @@ bool NativeA32WindowSession::RunFrame() {
     }
     if (guiFrameActive && !settingsMenuOpen) {
       if (ovPost.ModalOpen) {
+        const uint8_t displayTabPost = bottomScreenOverlayTabs.DisplayActiveTab();
+        const bool upperModalPanelNow =
+            widescreenFilterStorage.has_value() &&
+            displayTabPost != 0U &&
+            widescreenFilterStorage->UpperModalPanelActive();
+        if (upperModalPanelNow && !bottomScreenOverlayTabs.TabTransitionInProgress() &&
+            !ovPost.BootPhase && !ovPost.AutoModalActive) {
+          bottomScreenOverlayTabs.StickySidePanelDock = true;
+        }
         const auto activeLayoutPost = Sm3dlNativeGame::ResolveActiveOverlayLayout(
             titleProfile, bottomScreenOverlayTabs, ovPost.BootPhase,
-            ovPost.AutoModeRule);
+            ovPost.AutoModeRule, upperModalPanelNow);
         const auto splitLayout = ::Sm3dl::Renderer::PlaceUiOverlayLayout(
             width, height, 320.0F, 240.0F,
             upperScreenLogicalW, upperScreenLogicalH, activeLayoutPost);
@@ -3007,6 +3039,7 @@ bool NativeA32WindowSession::RunFrame() {
               (bottomScreenOverlayTabs.ClosesOnB(titleProfile.OverlayZlTab, titleProfile.OverlayZrTab) ||
                titleProfile.HasLowerHudRegions());
           if (titleProfile.OverlayStyledModalChrome) {
+            const uint8_t displayTab = bottomScreenOverlayTabs.DisplayActiveTab();
             Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenModalChromeSpec spec{};
             spec.OverlayX = overlayRect.X;
             spec.OverlayY = overlayRect.Y;
@@ -3019,7 +3052,7 @@ bool NativeA32WindowSession::RunFrame() {
             spec.CursorActive = bottomScreenCursorActive;
             spec.CursorX = bottomScreenCursorX;
             spec.CursorY = bottomScreenCursorY;
-            spec.ActiveTab = bottomScreenOverlayTabs.ActiveTab;
+            spec.ActiveTab = displayTab;
             spec.BaseTabLabel = titleProfile.OverlayBaseTabLabel;
             spec.ZlTabLabel = titleProfile.OverlayZlTab.Enabled()
                                   ? titleProfile.OverlayZlTab.Label
@@ -3039,10 +3072,23 @@ bool NativeA32WindowSession::RunFrame() {
             spec.AutoModalMode = ovPost.AutoModalActive;
             spec.HideTouchCursorHint = titleProfile.OverlayHideTouchCursorHint;
             spec.HideFooterLegend = activeLayoutPost.HideFooterLegend;
+            spec.UnDimBottomFraction = activeLayoutPost.UnDimBottomFraction;
+            const auto &mp = titleProfile.ModalPanelTransform;
+            if (upperModalPanelNow && !ovPost.BootPhase && !ovPost.AutoModalActive &&
+                mp.Valid() && mp.HasCutout() && displayTab < 8U &&
+                ((mp.ActiveTabMask & static_cast<uint8_t>(1U << displayTab)) != 0U)) {
+              spec.HasSideCutout = true;
+              spec.SideCutoutX = mp.CutoutX * static_cast<float>(width);
+              spec.SideCutoutY = mp.CutoutY * static_cast<float>(height);
+              spec.SideCutoutWidth = mp.CutoutWidth * static_cast<float>(width);
+              spec.SideCutoutHeight = mp.CutoutHeight * static_cast<float>(height);
+              spec.SideCutoutCornerChamfer = mp.CutoutCornerChamfer;
+            }
             Sm3dlNativeGame::SettingsMenuRuntime::DrawBottomScreenModalChrome(spec);
             if (showMenuShortcutHint) {
               Sm3dlNativeGame::SettingsMenuRuntime::DrawMenuShortcutHint(
-                  width, height, shortcutHintAlpha);
+                  width, height, shortcutHintAlpha,
+                  activeLayoutPost.VerticalBias < 0.35F);
             }
           } else {
             auto *ovList = ImGui::GetForegroundDrawList();
@@ -3127,25 +3173,11 @@ bool NativeA32WindowSession::RunFrame() {
             width, height,
             bottomScreenOverlayTabs.QuickTapPillAlpha);
       }
-      const bool subtitleWantBar =
-          widescreenFilterStorage.has_value() &&
-          widescreenFilterStorage->LowerSubtitleStripActive() &&
-          widescreenFilterStorage->LowerSubtitleHasContent() &&
-          ovPost.AutoModeRule != nullptr &&
-          ovPost.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::SubtitleStrip &&
-          ovPost.AutoModeRule->SubtitleSpec.DrawBackdropBar;
-      const float subtitleTarget = subtitleWantBar ? 1.0F : 0.0F;
-      const float subtitleRate = subtitleWantBar ? 10.0F : 7.0F;
-      if (subtitleStripBackdropAlpha < subtitleTarget) {
-        subtitleStripBackdropAlpha = std::min(subtitleTarget, subtitleStripBackdropAlpha + animDt * subtitleRate);
-      } else if (subtitleStripBackdropAlpha > subtitleTarget) {
-        subtitleStripBackdropAlpha = std::max(subtitleTarget, subtitleStripBackdropAlpha - animDt * subtitleRate);
-      }
-      if (subtitleStripBackdropAlpha > 0.01F && !ovPost.ModalOpen) {
-        Sm3dlNativeGame::SettingsMenuRuntime::DrawSubtitleStripBackdrop(
-            ImGui::GetBackgroundDrawList(), static_cast<float>(width), static_cast<float>(height),
-            subtitleStripBackdropAlpha);
-      }
+      // Behind-the-glyphs cinema subtitle scrim is now rendered directly into
+      // the upper PICA color target before the first lifted caption draw (see
+      // CtrWidescreenFilter::SetNextDrawBottomScrim) so lifted text stays full
+      // brightness instead of being darkened by an overlay quad.
+      subtitleStripBackdropAlpha = 0.0F;
     }
   }
   // The first frames render under the preparation screen.
@@ -3600,7 +3632,8 @@ bool NativeA32WindowSession::RunFrame() {
             perf << " right_eye_skip=" << (eye.Skipping ? 1 : 0) << " right_eye_writes=" << eye.Writes
                  << " right_eye_scans=" << eye.Scans
                  << " frustum_wide=" << (wf.Patched ? 1 : 0)
-                 << " frustum_calls=" << wf.HookCalls;
+                 << " frustum_calls=" << wf.HookCalls
+                 << " frustum_patch_calls=" << wf.FrustumPatchCalls;
           }
           windowGx = gx;
           // Reads that fetched a deferred range (the event the hold guards
@@ -6150,10 +6183,12 @@ void NativeA32WindowSession::PresentVisualFrame(
     NormalizedPresentRect topPresentRect{};
     NormalizedPresentRect bottomModalPresentRect{};
     if (presentModalNow) {
+      const bool sidePanelDockedPresent =
+          widescreenFilterStorage.has_value() && widescreenFilterStorage->UpperModalPanelActive();
       const auto activeLayoutPresent =
           Sm3dlNativeGame::ResolveActiveOverlayLayout(
               titleProfile, bottomScreenOverlayTabs, ovPresent.BootPhase,
-              ovPresent.AutoModeRule);
+              ovPresent.AutoModeRule, sidePanelDockedPresent);
       splitPresent = ::Sm3dl::Renderer::PlaceUiOverlayLayout(
           guestFrameBeginWidth, guestFrameBeginHeight,
           320.0F, 240.0F, upperLogicalW, upperLogicalH,

@@ -1708,6 +1708,12 @@ int main() {
                     "Default preset label");
             Require(std::string(ButtonMappingPresetLabel(ButtonMappingPreset::Switch3dWorld)) == "Switch / 3D World",
                     "Switch / 3D World preset label");
+            Require(std::string(ButtonMappingPresetLabelForSlug(ButtonMappingPreset::Switch3dWorld, "sm3dl")) ==
+                        "Switch / 3D World",
+                    "sm3dl slug keeps Switch / 3D World label");
+            Require(std::string(ButtonMappingPresetLabelForSlug(ButtonMappingPreset::Switch3dWorld, "other_title")) ==
+                        "Switch / Modern",
+                    "non-sm3dl slug displays generic Switch / Modern preset label");
             Require(std::string(ButtonMappingPresetLabel(ButtonMappingPreset::Classic)) == "Classic",
                     "Classic preset label");
 
