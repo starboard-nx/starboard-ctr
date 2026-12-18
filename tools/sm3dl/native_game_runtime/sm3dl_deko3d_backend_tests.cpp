@@ -1614,6 +1614,11 @@ void TestUniformDedupCache() {
     Require(!borrowed.HasOwnedPayloadStorage(), "borrowed entries never allocate owned payload storage");
     const auto hitSamePtr = borrowed.Find(1U, kInvalid, 512U, a, 512U, 512U, true);
     Require(hitSamePtr.Found && hitSamePtr.Address == 0x21000U, "borrowed same-pointer lookup hits");
+    const auto hitAltB = borrowed.Find(1U, kInvalid, 512U, b, 512U, 512U, true);
+    Require(hitAltB.Found && hitAltB.Address == 0x22000U, "borrowed alternating slot B hits by pointer");
+    const auto hitAltA = borrowed.Find(1U, kInvalid, 512U, a, 256U, 256U, true);
+    Require(hitAltA.Found && hitAltA.Address == 0x21000U && hitAltA.BoundSize == 512U,
+            "borrowed alternating slot A shorter prefix hits by pointer");
     const auto aCopy = a;
     const auto hitEqualCopy = borrowed.Find(1U, kInvalid, 512U, aCopy, 512U, 512U, true);
     Require(hitEqualCopy.Found && hitEqualCopy.Address == 0x21000U, "borrowed equal-content copy hits");

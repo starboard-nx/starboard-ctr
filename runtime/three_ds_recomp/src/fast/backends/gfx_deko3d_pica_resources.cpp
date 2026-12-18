@@ -2245,7 +2245,14 @@ bool PicaResources::TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& dr
                                cached.SourceAttributeCount)) {
         return false;
     }
-    if (cached.LastTouchedFrame != mFrame) {
+    // EvictOldest only reclaims entries idle for >= 120 frames under the 64 MiB
+    // budget, so refreshing the registry LRU every 16 frames (or immediately
+    // when the cache grows large) keeps active meshes well within the idle
+    // window while cutting per-frame registry hash/LRU traffic by ~94%.
+    const bool needRegistryTouch =
+        cached.LastTouchedFrame == 0U || mFrame < cached.LastTouchedFrame ||
+        (mFrame - cached.LastTouchedFrame) >= 16U || mGeometryGpu.size() >= 1536U;
+    if (needRegistryTouch) {
         if (!mGeometryRegistry.TouchHit(draw.GeometryIdentity, draw.GeometryContentVersion, mFrame)) {
             return false;
         }

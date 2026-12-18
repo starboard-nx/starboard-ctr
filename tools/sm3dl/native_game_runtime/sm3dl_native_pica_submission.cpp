@@ -549,6 +549,19 @@ void Sm3dlNativePicaSubmissionQueue::AppendGeometryLruTail(
 void Sm3dlNativePicaSubmissionQueue::TouchGeometryLru(
     GeometrySnapshotCacheMap::value_type* node) noexcept {
   node->second.LastUsedSequence = ++mGeometrySnapshotSequence;
+  // While below the eviction limit (typical gameplay holds a few hundred
+  // entries vs the 12,288 cap), avoid relinking doubly-linked LRU pointers
+  // across four cache lines on every geometry hit. If the cache ever reaches
+  // the limit, RebuildGeometryLru restores exact LastUsedSequence order once
+  // before the first eviction.
+  if (mGeometrySnapshotCache.size() < kGeometrySnapshotCacheLimit) [[likely]] {
+    mGeometryLruDirty = true;
+    return;
+  }
+  if (mGeometryLruDirty) [[unlikely]] {
+    RebuildGeometryLru();
+    return;
+  }
   if (mGeometryLruTail == node) {
     return;
   }
@@ -559,6 +572,7 @@ void Sm3dlNativePicaSubmissionQueue::TouchGeometryLru(
 void Sm3dlNativePicaSubmissionQueue::RebuildGeometryLru() {
   mGeometryLruHead = nullptr;
   mGeometryLruTail = nullptr;
+  mGeometryLruDirty = false;
   if (mGeometrySnapshotCache.empty()) {
     return;
   }
@@ -702,6 +716,9 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
   if (!cacheHit) {
     if (cachedNode == nullptr &&
         mGeometrySnapshotCache.size() >= kGeometrySnapshotCacheLimit) {
+      if (mGeometryLruDirty) {
+        RebuildGeometryLru();
+      }
       if (mGeometryLruHead != nullptr) {
         auto* oldestNode = mGeometryLruHead;
         const GeometrySnapshotKey evictedKey = oldestNode->first;
@@ -734,14 +751,20 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
       mNextGeometryContentVersion = 1U;
     }
     if (cachedNode != nullptr) {
-      UnlinkGeometryLru(cachedNode);
-      cachedNode->second = std::move(entry);
-      AppendGeometryLruTail(cachedNode);
+      if (!mGeometryLruDirty) {
+        UnlinkGeometryLru(cachedNode);
+        cachedNode->second = std::move(entry);
+        AppendGeometryLruTail(cachedNode);
+      } else {
+        cachedNode->second = std::move(entry);
+      }
     } else {
       auto [inserted, _] =
           mGeometrySnapshotCache.emplace(key, std::move(entry));
       cachedNode = &*inserted;
-      AppendGeometryLruTail(cachedNode);
+      if (!mGeometryLruDirty) {
+        AppendGeometryLruTail(cachedNode);
+      }
       mGeometrySnapshotL1.Insert(l1Set, cachedNode);
     }
     if (certBefore != 0U && sourceWriteGeneration.has_value()) {

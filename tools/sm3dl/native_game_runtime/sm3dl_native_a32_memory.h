@@ -648,6 +648,7 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
         return group ? &group[(address >> PageShift) & FastGroupPageMask] : nullptr;
     }
     void RebuildPageTable();
+    void RefreshHotRegions() noexcept;
     // Typed entries of one directly addressable page (bytes non-null) under
     // the current trace and observation state.
     void AssignFastPointers(size_t page, FastPage& entry, const uint8_t* bytes,
@@ -819,6 +820,17 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     };
     mutable std::vector<DeferredWrite> mDeferredWrites;
     mutable std::vector<size_t> mDeferredPages;
+    // Top-3 largest mapped regions (sorted descending by byte size) packed into
+    // trailing class alignment padding (30 bytes; sizeof(NativeA32Memory) stays
+    // 33344U) so hot FindRegion/IsMapped/RangeWriteGeneration checks resolve in
+    // registers without touching the 2 MiB mPageRegions table.
+    struct HotRegions {
+        static constexpr size_t kCount = 3U;
+        uint32_t Base[kCount]{};
+        uint32_t Size[kCount]{};
+        uint16_t Index[kCount]{};
+    };
+    HotRegions mHotRegions{};
     bool ResolveDeferredRead(uint32_t address, size_t size) const;
     void DiscardDeferredWrites(uint32_t address, size_t size) const;
     void ReleaseDeferredPageTraps() const;

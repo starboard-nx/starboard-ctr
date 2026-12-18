@@ -9187,15 +9187,33 @@ void InterpolateVisualVertexUniforms(
         const auto& before = previous.VertexShader.Uniforms.Floats;
         const auto& after = current.VertexShader.Uniforms.Floats;
         if (!initializedFromCurrent) {
-            vertexUniforms.Floats = after;
+            if (dstNonZeroPageMask != nullptr && vertexUniforms.Floats.size() == 96U) {
+                const uint32_t curMask =
+                    current.DeferredMetaValid.Value
+                        ? current.VertexFloatUniformNonZeroPageMask
+                        : 0x00FFFFFFU;
+                CopyFloatRowsSparse(vertexUniforms.Floats.data(), after.data(),
+                                    curMask, *dstNonZeroPageMask);
+            } else {
+                vertexUniforms.Floats = after;
+            }
         }
-        for (size_t index = 0; index < vertexUniforms.Floats.size() && index < 96U; ++index) {
-            if (((*rowMask)[index / 64U] & (uint64_t{1} << (index % 64U))) == 0U) continue;
-            if (SameFloatRowBits(before[index], after[index])) continue;
-            for (size_t component = 0; component < 4; ++component)
-                vertexUniforms.Floats[index][component] = alpha == 0.0F ? before[index][component]
-                    : alpha == 1.0F ? after[index][component]
-                    : InterpolateFinite(before[index][component], after[index][component], alpha);
+        const size_t rowLimit = std::min<size_t>(vertexUniforms.Floats.size(), 96U);
+        for (size_t word = 0U; word < 2U; ++word) {
+            uint64_t bits = (*rowMask)[word];
+            const size_t base = word * 64U;
+            while (bits != 0U) {
+                const size_t index = base + static_cast<size_t>(std::countr_zero(bits));
+                bits &= bits - 1U;
+                if (index >= rowLimit) {
+                    break;
+                }
+                if (SameFloatRowBits(before[index], after[index])) continue;
+                for (size_t component = 0; component < 4; ++component)
+                    vertexUniforms.Floats[index][component] = alpha == 0.0F ? before[index][component]
+                        : alpha == 1.0F ? after[index][component]
+                        : InterpolateFinite(before[index][component], after[index][component], alpha);
+            }
         }
         if (dstNonZeroPageMask != nullptr) {
             *dstNonZeroPageMask = ActiveVertexFloatPageMask(previous, current);
@@ -9231,7 +9249,17 @@ void InterpolateVisualVertexUniforms(
         cameraRowsOnly ? (kCameraLastRow + 1U) : (nw4cView ? size_t{0x5DU} : size_t{0x5CU}));
 
     if (cameraRowsOnly && !initializedFromCurrent) {
-        vertexUniforms.Floats = after;
+        if (dstNonZeroPageMask != nullptr && vertexUniforms.Floats.size() == 96U) {
+            const uint32_t curMask =
+                current.DeferredMetaValid.Value
+                    ? current.VertexFloatUniformNonZeroPageMask
+                    : 0x00FFFFFFU;
+            CopyFloatRowsSparse(vertexUniforms.Floats.data(), after.data(),
+                                curMask, *dstNonZeroPageMask);
+            *dstNonZeroPageMask = ActiveVertexFloatPageMask(previous, current);
+        } else {
+            vertexUniforms.Floats = after;
+        }
         initializedFromCurrent = true;
     }
 
@@ -10493,14 +10521,10 @@ void InterpolateVisualFragmentUniforms(
             interpolateRow(fragmentUniforms.TevConstants[slot], prev.TevConstants[slot], cur.TevConstants[slot]);
         }
     }
-    for (size_t component = 0; component < 4U; ++component) {
-        fragmentUniforms.CombinerBufferColor[component] =
-            InterpolateFinite(prev.CombinerBufferColor[component],
-                              cur.CombinerBufferColor[component], alpha);
-        fragmentUniforms.FogColor[component] =
-            InterpolateFinite(prev.FogColor[component],
-                              cur.FogColor[component], alpha);
-    }
+    interpolateRow(fragmentUniforms.CombinerBufferColor,
+                   prev.CombinerBufferColor, cur.CombinerBufferColor);
+    interpolateRow(fragmentUniforms.FogColor,
+                   prev.FogColor, cur.FogColor);
     if ((prev.FogLut.SameStorage(cur.FogLut) &&
          (endpoint || prev.FogLut.IsCleanFinite())) ||
         SameInterpolatedFloatBlock(prev.FogLut.Values(), cur.FogLut.Values(),
@@ -10522,11 +10546,17 @@ void InterpolateVisualFragmentUniforms(
         }
         fragmentUniforms.FogLut = interpolatedFog;
     }
-    for (size_t component = 0;
-         component < fragmentUniforms.TextureLodBias.size(); ++component) {
-        fragmentUniforms.TextureLodBias[component] = InterpolateFinite(
-            prev.TextureLodBias[component],
-            cur.TextureLodBias[component], alpha);
+    if (SameInterpolatedFloatBlock(prev.TextureLodBias, cur.TextureLodBias, endpoint)) {
+        if (!initializedFromCurrent) {
+            fragmentUniforms.TextureLodBias = cur.TextureLodBias;
+        }
+    } else {
+        for (size_t component = 0;
+             component < fragmentUniforms.TextureLodBias.size(); ++component) {
+            fragmentUniforms.TextureLodBias[component] = InterpolateFinite(
+                prev.TextureLodBias[component],
+                cur.TextureLodBias[component], alpha);
+        }
     }
     if (((prev.LightingRevision & cur.LightingRevision &
           kSm3dlPicaLightingRevisionCleanBit) != 0U &&

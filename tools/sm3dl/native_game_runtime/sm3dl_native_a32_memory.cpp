@@ -147,6 +147,8 @@ NativeA32Memory& NativeA32Memory::operator=(NativeA32Memory&& other) noexcept {
     mEscapedReadPointers = std::move(other.mEscapedReadPointers);
     mDeferredWrites = std::move(other.mDeferredWrites);
     mDeferredPages = std::move(other.mDeferredPages);
+    mHotRegions = other.mHotRegions;
+    other.mHotRegions = {};
     // Backing allocations and their fast pointers move together. Only the
     // destination's certificate epoch changes; no page-table allocation.
     for (auto& group : mFastPageGroups) {
@@ -289,7 +291,34 @@ bool NativeA32Memory::MapRegion(const NativeA32MemoryRegionConfig& config,
             }
         }
     }
+    RefreshHotRegions();
     return true;
+}
+
+void NativeA32Memory::RefreshHotRegions() noexcept {
+    mHotRegions = {};
+    for (size_t idx = 0U; idx < mRegions.size(); ++idx) {
+        const auto& r = mRegions[idx];
+        const size_t sz = r.Bytes.size();
+        if (sz == 0U || sz > std::numeric_limits<uint32_t>::max() ||
+            idx > std::numeric_limits<uint16_t>::max()) {
+            continue;
+        }
+        const uint32_t sz32 = static_cast<uint32_t>(sz);
+        for (size_t slot = 0U; slot < HotRegions::kCount; ++slot) {
+            if (sz32 > mHotRegions.Size[slot]) {
+                for (size_t shift = HotRegions::kCount - 1U; shift > slot; --shift) {
+                    mHotRegions.Base[shift] = mHotRegions.Base[shift - 1U];
+                    mHotRegions.Size[shift] = mHotRegions.Size[shift - 1U];
+                    mHotRegions.Index[shift] = mHotRegions.Index[shift - 1U];
+                }
+                mHotRegions.Base[slot] = r.BaseAddress;
+                mHotRegions.Size[slot] = sz32;
+                mHotRegions.Index[slot] = static_cast<uint16_t>(idx);
+                break;
+            }
+        }
+    }
 }
 
 void NativeA32Memory::RebuildPageTable() {
@@ -343,6 +372,7 @@ void NativeA32Memory::RebuildPageTable() {
             }
         }
     }
+    RefreshHotRegions();
 }
 
 bool NativeA32Memory::FlatReadTableConsistent() const noexcept {
@@ -420,14 +450,26 @@ template <typename RegionT>
     return nullptr;
 }
 
-template <typename RegionT>
+template <typename RegionT, typename HotRegionsT>
 [[gnu::always_inline]] inline const RegionT* FindRegionFast(
     const std::vector<RegionT>& regions,
+    const HotRegionsT& hotRegions,
     const std::vector<uint16_t>& pageRegions,
     uint32_t address, size_t size, uint32_t pageShift,
     uint16_t ambiguousPage) noexcept {
     if (!RangeFits(address, size)) [[unlikely]] {
         return nullptr;
+    }
+    for (size_t slot = 0U; slot < HotRegionsT::kCount; ++slot) {
+        const uint32_t hotSize = hotRegions.Size[slot];
+        if (hotSize == 0U) {
+            break;
+        }
+        const uint32_t hotBase = hotRegions.Base[slot];
+        if (address >= hotBase &&
+            static_cast<uint64_t>(address - hotBase) + size <= hotSize) {
+            return &regions[hotRegions.Index[slot]];
+        }
     }
     const uint64_t end = static_cast<uint64_t>(address) + size;
     if (!pageRegions.empty()) [[likely]] {
@@ -451,24 +493,26 @@ template <typename RegionT>
 
 const NativeA32Memory::Region* NativeA32Memory::FindRegion(
     uint32_t address, size_t size) const {
-    return FindRegionFast(mRegions, mPageRegions, address, size, PageShift,
-                          AmbiguousPage);
+    return FindRegionFast(mRegions, mHotRegions, mPageRegions, address, size,
+                          PageShift, AmbiguousPage);
 }
 
 bool NativeA32Memory::IsMapped(uint32_t address, size_t size) const {
-    return FindRegionFast(mRegions, mPageRegions, address, size, PageShift,
-                          AmbiguousPage) != nullptr;
+    return FindRegionFast(mRegions, mHotRegions, mPageRegions, address, size,
+                          PageShift, AmbiguousPage) != nullptr;
 }
 
 bool NativeA32Memory::IsWritable(uint32_t address, size_t size) const {
-    const auto* region = FindRegionFast(mRegions, mPageRegions, address, size,
-                                        PageShift, AmbiguousPage);
+    const auto* region = FindRegionFast(mRegions, mHotRegions, mPageRegions,
+                                        address, size, PageShift,
+                                        AmbiguousPage);
     return region != nullptr && region->Writable;
 }
 
 bool NativeA32Memory::IsExecutable(uint32_t address, size_t size) const {
-    const auto* region = FindRegionFast(mRegions, mPageRegions, address, size,
-                                        PageShift, AmbiguousPage);
+    const auto* region = FindRegionFast(mRegions, mHotRegions, mPageRegions,
+                                        address, size, PageShift,
+                                        AmbiguousPage);
     return region != nullptr && region->Executable;
 }
 
@@ -517,8 +561,8 @@ NativeA32Memory::RangeWriteGeneration(uint32_t address,
               }
           }
       }
-      if (FindRegionFast(mRegions, mPageRegions, address, size, PageShift,
-                         AmbiguousPage) == nullptr ||
+      if (FindRegionFast(mRegions, mHotRegions, mPageRegions, address, size,
+                         PageShift, AmbiguousPage) == nullptr ||
           (!mEscapedWritePointers.empty() &&
            HasEscapedWritePointer(address, size))) {
           return std::nullopt;
@@ -529,8 +573,8 @@ NativeA32Memory::RangeWriteGeneration(uint32_t address,
       const uint64_t wg = pages[firstPage & FastGroupPageMask].WriteGeneration;
       return wg != 0U ? std::optional<uint64_t>(wg) : std::nullopt;
   }
-  if (FindRegionFast(mRegions, mPageRegions, address, size, PageShift,
-                     AmbiguousPage) == nullptr ||
+  if (FindRegionFast(mRegions, mHotRegions, mPageRegions, address, size,
+                     PageShift, AmbiguousPage) == nullptr ||
       (!mEscapedWritePointers.empty() && HasEscapedWritePointer(address, size))) {
       return std::nullopt;
   }
@@ -544,41 +588,34 @@ NativeA32Memory::RangeWriteGeneration(uint32_t address,
       const size_t end = groupIndex == lastGroup ? (lastPage & FastGroupPageMask) : FastGroupPageMask;
       const FastPage* const cur = pages + start;
       const FastPage* const limit = pages + end + 1U;
+      // Single-pass 4-way unrolled branchless min/max scan over FastPage[]
+      // avoids a second pass over the span whenever pages carry differing
+      // write generations (e.g. partial texture/VB pool or render-target writes).
       const uint64_t first = cur->WriteGeneration;
       if (first == 0U) [[unlikely]] return std::nullopt;
-      uint64_t diff0 = 0U;
-      uint64_t diff1 = 0U;
-      const FastPage* p = cur + 1U;
-      for (; p + 4U <= limit; p += 4U) {
-          diff0 |= (p[0].WriteGeneration ^ first) |
-                   (p[1].WriteGeneration ^ first);
-          diff1 |= (p[2].WriteGeneration ^ first) |
-                   (p[3].WriteGeneration ^ first);
-      }
-      for (; p < limit; ++p) {
-          diff0 |= (p->WriteGeneration ^ first);
-      }
-      if ((diff0 | diff1) == 0U) [[likely]] {
-          generation = first > generation ? first : generation;
-          continue;
-      }
       uint64_t min0 = first;
       uint64_t min1 = first;
       uint64_t max0 = first > generation ? first : generation;
       uint64_t max1 = max0;
-      p = cur + 1U;
-      for (; p + 2U <= limit; p += 2U) {
+      const FastPage* p = cur + 1U;
+      for (; p + 4U <= limit; p += 4U) {
           const uint64_t w0 = p[0].WriteGeneration;
           const uint64_t w1 = p[1].WriteGeneration;
-          min0 = w0 < min0 ? w0 : min0;
-          min1 = w1 < min1 ? w1 : min1;
-          max0 = w0 > max0 ? w0 : max0;
-          max1 = w1 > max1 ? w1 : max1;
+          const uint64_t w2 = p[2].WriteGeneration;
+          const uint64_t w3 = p[3].WriteGeneration;
+          const uint64_t lo01 = w0 < w1 ? w0 : w1;
+          const uint64_t hi01 = w0 > w1 ? w0 : w1;
+          const uint64_t lo23 = w2 < w3 ? w2 : w3;
+          const uint64_t hi23 = w2 > w3 ? w2 : w3;
+          min0 = lo01 < min0 ? lo01 : min0;
+          max0 = hi01 > max0 ? hi01 : max0;
+          min1 = lo23 < min1 ? lo23 : min1;
+          max1 = hi23 > max1 ? hi23 : max1;
       }
-      if (p < limit) {
-          const uint64_t w0 = p[0].WriteGeneration;
-          min0 = w0 < min0 ? w0 : min0;
-          max0 = w0 > max0 ? w0 : max0;
+      for (; p < limit; ++p) {
+          const uint64_t w = p->WriteGeneration;
+          min0 = w < min0 ? w : min0;
+          max0 = w > max0 ? w : max0;
       }
       if ((min0 < min1 ? min0 : min1) == 0U) [[unlikely]] return std::nullopt;
       generation = max0 > max1 ? max0 : max1;
@@ -1018,6 +1055,7 @@ bool NativeA32Memory::PrepareInPlaceRestore(
         group.reset();
     }
     mPageRegions.clear();
+    mHotRegions = {};
     std::vector<Region>{}.swap(mRegions);
 
     try {
@@ -1356,7 +1394,7 @@ bool NativeA32Memory::MaterializeDeferredWrites() const {
 
 std::span<const uint8_t> NativeA32Memory::SynchronousReadView(
     uint32_t address, size_t size) const {
-    const auto* region = FindRegionFast(mRegions, mPageRegions, address, size,
+    const auto* region = FindRegionFast(mRegions, mHotRegions, mPageRegions, address, size,
                                         PageShift, AmbiguousPage);
     if (region == nullptr ||
         (!mDeferredWrites.empty() && !ResolveDeferredRead(address, size))) {
@@ -1370,7 +1408,7 @@ bool NativeA32Memory::ReadBytes(uint32_t address,
     if (bytes.empty()) {
         return true;
     }
-    const auto* region = FindRegionFast(mRegions, mPageRegions, address,
+    const auto* region = FindRegionFast(mRegions, mHotRegions, mPageRegions, address,
                                         bytes.size(), PageShift, AmbiguousPage);
     if (region == nullptr) {
         return false;
@@ -1389,7 +1427,7 @@ bool NativeA32Memory::ReadBytes(uint32_t address,
 
 const uint8_t* NativeA32Memory::GetReadPointer(uint32_t address,
                                                size_t size) const {
-    const auto* region = FindRegionFast(mRegions, mPageRegions, address, size,
+    const auto* region = FindRegionFast(mRegions, mHotRegions, mPageRegions, address, size,
                                         PageShift, AmbiguousPage);
     if (region == nullptr) {
         return nullptr;
@@ -1410,7 +1448,7 @@ const uint8_t* NativeA32Memory::GetReadPointer(uint32_t address,
 
 uint8_t* NativeA32Memory::GetWritePointer(uint32_t address, size_t size) {
     auto* region = const_cast<Region*>(FindRegionFast(
-        mRegions, mPageRegions, address, size, PageShift, AmbiguousPage));
+        mRegions, mHotRegions, mPageRegions, address, size, PageShift, AmbiguousPage));
     if (region == nullptr || !region->Writable) {
         return nullptr;
     }
@@ -1469,7 +1507,7 @@ bool NativeA32Memory::WriteBytes(uint32_t address,
         return true;
     }
     auto* region = const_cast<Region*>(FindRegionFast(
-        mRegions, mPageRegions, address, bytes.size(), PageShift,
+        mRegions, mHotRegions, mPageRegions, address, bytes.size(), PageShift,
         AmbiguousPage));
     if (region == nullptr || !region->Writable) {
         return false;
@@ -1501,7 +1539,7 @@ bool NativeA32Memory::RestampUnchangedBytes(uint32_t address, size_t size) {
     if (size == 0U) {
         return true;
     }
-    const auto* region = FindRegionFast(mRegions, mPageRegions, address, size,
+    const auto* region = FindRegionFast(mRegions, mHotRegions, mPageRegions, address, size,
                                         PageShift, AmbiguousPage);
     if (region == nullptr || !region->Writable || mTraceWriteFingerprint ||
         Watches(address, size)) {
@@ -1519,7 +1557,7 @@ bool NativeA32Memory::WriteHostBytes(
         return true;
     }
     auto* region = const_cast<Region*>(FindRegionFast(
-        mRegions, mPageRegions, address, bytes.size(), PageShift,
+        mRegions, mHotRegions, mPageRegions, address, bytes.size(), PageShift,
         AmbiguousPage));
     if (region == nullptr) {
         return false;
@@ -1544,7 +1582,7 @@ bool NativeA32Memory::Fill(uint32_t address, size_t size, uint8_t value) {
         return true;
     }
     auto* region = const_cast<Region*>(FindRegionFast(
-        mRegions, mPageRegions, address, size, PageShift, AmbiguousPage));
+        mRegions, mHotRegions, mPageRegions, address, size, PageShift, AmbiguousPage));
     if (region == nullptr || !region->Writable) {
         return false;
     }
@@ -1612,9 +1650,9 @@ bool NativeA32Memory::CopyGuestBytes(uint32_t dst, uint32_t src, size_t size,
     // Multi-page single-region fast path (covers large bulk transfers at full
     // host memcpy/memmove bandwidth with a single dirty-page range stamp).
     const Region* srcRegion = FindRegionFast(
-        mRegions, mPageRegions, src, size, PageShift, AmbiguousPage);
+        mRegions, mHotRegions, mPageRegions, src, size, PageShift, AmbiguousPage);
     auto* dstRegion = const_cast<Region*>(FindRegionFast(
-        mRegions, mPageRegions, dst, size, PageShift, AmbiguousPage));
+        mRegions, mHotRegions, mPageRegions, dst, size, PageShift, AmbiguousPage));
     if (srcRegion != nullptr && dstRegion != nullptr && dstRegion->Writable) [[likely]] {
         if (!mDeferredWrites.empty() && !ResolveDeferredRead(src, size)) {
             if (faultAddress != nullptr) *faultAddress = src;
@@ -1818,7 +1856,7 @@ bool NativeA32Memory::ReadSized(uint32_t address, uint8_t size,
         }
         return false;
     }
-    const auto* region = FindRegionFast(mRegions, mPageRegions, address, size,
+    const auto* region = FindRegionFast(mRegions, mHotRegions, mPageRegions, address, size,
                                         PageShift, AmbiguousPage);
     if (region == nullptr) {
         if (faultAddress != nullptr) {
@@ -1852,7 +1890,7 @@ bool NativeA32Memory::WriteSized(uint32_t address, uint8_t size,
         return false;
     }
     auto* region = const_cast<Region*>(FindRegionFast(
-        mRegions, mPageRegions, address, size, PageShift, AmbiguousPage));
+        mRegions, mHotRegions, mPageRegions, address, size, PageShift, AmbiguousPage));
     if (region == nullptr || !region->Writable) {
         if (faultAddress != nullptr) {
             *faultAddress = address;

@@ -2295,6 +2295,64 @@ void TestTrueAotNativeCurveType2Scan() {
            "true-AOT native-curve scan state differs");
 }
 
+void TestHotRegionsAndSinglePassRangeGenerations() {
+    Sm3dlNativeGame::NativeA32Memory memory;
+    std::string error;
+    // Map 6 regions of varying sizes so top-3 hot regions and fallback
+    // smaller regions are both exercised across incremental MapRegion calls.
+    Expect(memory.MapRegion({"small_lo", 0x00100000U, 0x00004000U, true, false, {}}, &error),
+           "map small_lo failed");
+    Expect(memory.MapRegion({"heap_big", 0x14000000U, 0x00020000U, true, false, {}}, &error),
+           "map heap_big failed");
+    Expect(memory.MapRegion({"vram", 0x1F000000U, 0x00010000U, true, false, {}}, &error),
+           "map vram failed");
+    Expect(memory.MapRegion({"app_heap", 0x08000000U, 0x00018000U, true, false, {}}, &error),
+           "map app_heap failed");
+    Expect(memory.MapRegion({"code_ro", 0x00200000U, 0x00008000U, false, true, {}}, &error),
+           "map code_ro failed");
+    Expect(memory.MapRegion({"small_hi", 0x30000000U, 0x00002000U, true, false, {}}, &error),
+           "map small_hi failed");
+
+    // Every region (hot top-3 AND fallback 4th/5th/6th) must report exact flags.
+    Expect(memory.IsMapped(0x14000000U, 0x00020000U) && memory.IsWritable(0x14000000U, 0x4000U),
+           "hot region 0 mapped+writable");
+    Expect(memory.IsMapped(0x08000000U, 0x00018000U) && !memory.IsExecutable(0x08000000U, 0x1000U),
+           "hot region 1 mapped+non-exec");
+    Expect(memory.IsMapped(0x1F000000U, 0x00010000U), "hot region 2 mapped");
+    Expect(memory.IsMapped(0x00200000U, 0x00008000U) && memory.IsExecutable(0x00200000U, 0x1000U) &&
+               !memory.IsWritable(0x00200000U, 0x1000U),
+           "fallback region 3 ro+exec");
+    Expect(memory.IsMapped(0x00100000U, 0x00004000U), "fallback small_lo mapped");
+    Expect(memory.IsMapped(0x30000000U, 0x00002000U), "fallback small_hi mapped");
+    Expect(!memory.IsMapped(0x1401F000U, 0x2000U), "range past end of hot region rejected");
+    Expect(!memory.IsMapped(0x13FFF000U, 0x2000U), "range before start of hot region rejected");
+
+    // Single-pass 4-way unrolled RangeWriteGeneration across 1..15 pages:
+    // test max generation landing in every unrolled lane [0..3] and tail.
+    const uint32_t base = 0x14000000U;
+    for (uint32_t pageCount = 1U; pageCount <= 15U; ++pageCount) {
+        const size_t spanBytes = static_cast<size_t>(pageCount) * 4096U;
+        const auto uniform = memory.RangeWriteGeneration(base, spanBytes);
+        Expect(uniform.has_value() && *uniform != 0U, "uniform span has non-zero generation");
+        for (uint32_t targetPage = 0U; targetPage < pageCount; ++targetPage) {
+            Expect(memory.Write32(base + targetPage * 4096U + 16U, 0x12340000U + targetPage),
+                   "write target page");
+            const auto pageGen = memory.RangeWriteGeneration(base + targetPage * 4096U, 4096U);
+            const auto spanGen = memory.RangeWriteGeneration(base, spanBytes);
+            Expect(pageGen.has_value() && spanGen.has_value() && *spanGen == *pageGen,
+                   "single-pass scan finds exact max generation in every lane/tail");
+        }
+    }
+
+    // Move assignment preserves hot-region lookup and range generation semantics.
+    Sm3dlNativeGame::NativeA32Memory moved;
+    moved = std::move(memory);
+    Expect(moved.IsMapped(0x14000000U, 0x00020000U) && moved.IsMapped(0x30000000U, 0x00002000U),
+           "moved memory keeps hot and fallback regions");
+    const auto movedGen = moved.RangeWriteGeneration(0x14000000U, 10U * 4096U);
+    Expect(movedGen.has_value() && *movedGen != 0U, "moved memory range generation valid");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2303,6 +2361,7 @@ int main(int argc, char** argv) {
             TestMemoryContract();
             TestMemoryFastBlockEquivalence();
             TestMemoryRangeGenerations();
+            TestHotRegionsAndSinglePassRangeGenerations();
             TestMemoryFlatReadTable();
             TestMemoryTranslatorOffsets();
             std::cout << "sm3dl_native_a32_process_tests: memory ok\n";
@@ -2316,6 +2375,7 @@ int main(int argc, char** argv) {
         TestMemoryContract();
         TestMemoryFastBlockEquivalence();
         TestMemoryRangeGenerations();
+        TestHotRegionsAndSinglePassRangeGenerations();
         TestMemoryFlatReadTable();
         TestMemoryTranslatorOffsets();
 #if defined(SM3DL_NATIVE_A32_AOT_TESTS)

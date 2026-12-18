@@ -1162,6 +1162,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     GeometrySnapshotCacheMap mGeometrySnapshotCache;
     GeometrySnapshotCacheMap::value_type* mGeometryLruHead = nullptr;
     GeometrySnapshotCacheMap::value_type* mGeometryLruTail = nullptr;
+    bool mGeometryLruDirty = false;
     void UnlinkGeometryLru(GeometrySnapshotCacheMap::value_type* node) noexcept;
     void AppendGeometryLruTail(GeometrySnapshotCacheMap::value_type* node) noexcept;
     void TouchGeometryLru(GeometrySnapshotCacheMap::value_type* node) noexcept;
