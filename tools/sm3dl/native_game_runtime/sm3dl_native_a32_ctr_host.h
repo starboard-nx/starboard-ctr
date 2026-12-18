@@ -498,8 +498,41 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t pathSize, uint32_t pathAddress);
     struct RomFsBackingFile;
 
+    enum class KernelObjectKind : uint8_t {
+        Other = 0,
+        Mutex,
+        Semaphore,
+        Event,
+        Timer,
+        Thread,
+        AddressArbiter,
+        ClientSession,
+    };
+
+    enum class KernelServiceKind : uint8_t {
+        None = 0,
+        GspGpu,
+        DspDsp,
+        HidUser,
+        FileSession,
+        FsUser,
+        AptU,
+        IrRst,
+        Y2rU,
+        CfgU,
+        PtmU,
+        Frd,
+        NdmU,
+        Errf,
+        FsDirectory,
+        Srv,
+        Stub,
+    };
+
     struct KernelObject {
         std::string Type;
+        KernelObjectKind Kind = KernelObjectKind::Other;
+        KernelServiceKind Service = KernelServiceKind::None;
         std::optional<uint32_t> ThreadId;
         std::optional<uint32_t> OwnerThreadId;
         uint32_t RecursionCount = 0;
@@ -596,6 +629,8 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t ShownBuffer = 0;
     };
 
+    static void ClassifyKernelObject(KernelObject& object) noexcept;
+    void RebuildHandleIndex();
     uint32_t CreateHandle(std::string type,
                           std::optional<uint32_t> threadId = std::nullopt);
     uint32_t CreateHandle(const std::shared_ptr<KernelObject>& object);
@@ -688,7 +723,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleHidRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleIrRstRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
@@ -700,7 +735,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleDspRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleRomFsRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
@@ -708,7 +743,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleGspRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleAptRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
@@ -769,6 +804,13 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     NativeA32CtrHostConfig mConfig;
     NativeA32CtrRuntimeProfile mRuntimeProfile;
     std::vector<HandleRecord> mHandles;
+    // Direct slot -> mHandles index table (slot = handle >> 15U) for O(1)
+    // LookupHandle across hot kernel/IPC SVCs; UINT32_MAX means empty and
+    // UINT32_MAX - 1 means two live handles share the slot (linear fallback).
+    static constexpr uint32_t kInvalidHandleIndex = UINT32_MAX;
+    static constexpr uint32_t kAmbiguousHandleIndex = UINT32_MAX - 1U;
+    static constexpr size_t kMaxIndexedHandleSlots = 65536U;
+    std::vector<uint32_t> mHandleSlotToIndex;
     std::vector<ArbiterWaiter> mArbiterWaiters;
     std::vector<SynchronizationWaiter> mSynchronizationWaiters;
     std::vector<SleepWaiter> mSleepWaiters;

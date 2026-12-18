@@ -435,6 +435,7 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
             }
             auto object = std::make_shared<KernelObject>();
             object->Type = encoded.at("type").get<std::string>();
+            ClassifyKernelObject(*object);
             if (object->Type.empty()) {
                 throw std::runtime_error("kernel object type is empty");
             }
@@ -624,6 +625,7 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
             staged.mHandles.push_back(
                 {encoded.at("value").get<uint32_t>(), std::move(referenced)});
         }
+        staged.RebuildHandleIndex();
         for (const auto& encoded : state.at("arbiter_waiters")) {
             const uint32_t threadId = encoded.at("thread_id").get<uint32_t>();
             if (!validThread(threadId)) {

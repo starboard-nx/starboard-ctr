@@ -6,7 +6,7 @@ namespace Sm3dlNativeGame {
 // SendSyncRequest on a client session of dsp::DSP.
 NativeA32HostResult NativeA32CtrHostServices::HandleDspRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     if (event.Detail == kDspLoadComponentRequest) {
         uint32_t size = 0;

@@ -251,7 +251,7 @@ size_t NativeA32CtrHostServices::SynchronizePicaAsync(NativeA32Memory& memory) {
 // SendSyncRequest on a client session of gsp::Gpu.
 NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     const auto* session = LookupHandle(state.r[0]);
     if (event.Detail == kGspFlushDataCacheRequest ||

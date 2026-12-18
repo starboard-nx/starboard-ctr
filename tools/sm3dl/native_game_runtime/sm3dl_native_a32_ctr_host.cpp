@@ -340,11 +340,13 @@ void detail::NativeA32CtrSvcEventHistory::push_back(
         return;
     }
 
-    if (IsFilesystemSummaryEvent(event)) {
-        mFilesystemEvents.Push(sequence, event);
-    }
-    if (IsIpcSummaryEvent(event)) {
-        mIpcEvents.Push(sequence, event);
+    if (event.Immediate == 0x32U) {
+        if (IsFilesystemSummaryEvent(event)) {
+            mFilesystemEvents.Push(sequence, event);
+        }
+        if (IsIpcSummaryEvent(event)) {
+            mIpcEvents.Push(sequence, event);
+        }
     }
 
     EnsureThreadSlot(event.ThreadId);
@@ -511,6 +513,94 @@ bool NativeA32CtrHostServices::TakePicaPendingInterrupts(
     return false;
 }
 
+void NativeA32CtrHostServices::ClassifyKernelObject(
+    KernelObject& object) noexcept {
+    const std::string_view type = object.Type;
+    object.Kind = KernelObjectKind::Other;
+    object.Service = KernelServiceKind::None;
+    if (type.starts_with("client_session:")) {
+        object.Kind = KernelObjectKind::ClientSession;
+        const std::string_view suffix = type.substr(15U);
+        if (suffix == "gsp::Gpu") {
+            object.Service = KernelServiceKind::GspGpu;
+        } else if (suffix == "dsp::DSP") {
+            object.Service = KernelServiceKind::DspDsp;
+        } else if (suffix == "hid:USER") {
+            object.Service = KernelServiceKind::HidUser;
+        } else if (suffix == "file:romfs" || suffix == "file:savedata" ||
+                   type == kCtrSystemArchiveFileType ||
+                   type == kExeFsSectionFileType) {
+            object.Service = KernelServiceKind::FileSession;
+        } else if (suffix == "fs:USER") {
+            object.Service = KernelServiceKind::FsUser;
+        } else if (suffix == "APT:U") {
+            object.Service = KernelServiceKind::AptU;
+        } else if (suffix == "ir:rst") {
+            object.Service = KernelServiceKind::IrRst;
+        } else if (suffix == "y2r:u") {
+            object.Service = KernelServiceKind::Y2rU;
+        } else if (suffix == "cfg:u") {
+            object.Service = KernelServiceKind::CfgU;
+        } else if (suffix == "ptm:u") {
+            object.Service = KernelServiceKind::PtmU;
+        } else if (suffix == "frd:u" || suffix == "frd:a") {
+            object.Service = KernelServiceKind::Frd;
+        } else if (suffix == "ndm:u") {
+            object.Service = KernelServiceKind::NdmU;
+        } else if (suffix == "err:f") {
+            object.Service = KernelServiceKind::Errf;
+        } else if (type == kFsDirectoryType) {
+            object.Service = KernelServiceKind::FsDirectory;
+        } else if (suffix == "srv:") {
+            object.Service = KernelServiceKind::Srv;
+        } else if (suffix.starts_with("stub:")) {
+            object.Service = KernelServiceKind::Stub;
+        }
+    } else if (type.starts_with("mutex:")) {
+        object.Kind = KernelObjectKind::Mutex;
+    } else if (type.starts_with("semaphore:")) {
+        object.Kind = KernelObjectKind::Semaphore;
+    } else if (type.starts_with("event:")) {
+        object.Kind = KernelObjectKind::Event;
+    } else if (type.starts_with("timer:")) {
+        object.Kind = KernelObjectKind::Timer;
+    } else if (type == "thread") {
+        object.Kind = KernelObjectKind::Thread;
+    } else if (type == "address_arbiter") {
+        object.Kind = KernelObjectKind::AddressArbiter;
+    }
+}
+
+void NativeA32CtrHostServices::RebuildHandleIndex() {
+    mHandleSlotToIndex.clear();
+    size_t maxSlot = 0U;
+    bool hasIndexed = false;
+    for (const auto& record : mHandles) {
+        if (record.Object != nullptr) {
+            ClassifyKernelObject(*record.Object);
+        }
+        const size_t slot = static_cast<size_t>(record.Value >> 15U);
+        if (slot < kMaxIndexedHandleSlots) {
+            if (!hasIndexed || slot > maxSlot) {
+                maxSlot = slot;
+                hasIndexed = true;
+            }
+        }
+    }
+    if (hasIndexed) {
+        mHandleSlotToIndex.assign(maxSlot + 1U, kInvalidHandleIndex);
+        for (size_t i = 0U; i < mHandles.size(); ++i) {
+            const size_t slot = static_cast<size_t>(mHandles[i].Value >> 15U);
+            if (slot < mHandleSlotToIndex.size()) {
+                auto& entry = mHandleSlotToIndex[slot];
+                entry = entry == kInvalidHandleIndex
+                            ? static_cast<uint32_t>(i)
+                            : kAmbiguousHandleIndex;
+            }
+        }
+    }
+}
+
 uint32_t
 NativeA32CtrHostServices::CreateHandle(std::string type,
                                        std::optional<uint32_t> threadId) {
@@ -525,6 +615,9 @@ NativeA32CtrHostServices::CreateHandle(std::string type,
 
 uint32_t NativeA32CtrHostServices::CreateHandle(
     const std::shared_ptr<KernelObject>& object) {
+    if (object != nullptr) {
+        ClassifyKernelObject(*object);
+    }
     const uint32_t value = static_cast<uint32_t>(mNextGeneration) |
                            (static_cast<uint32_t>(mNextSlot) << 15U);
     ++mNextSlot;
@@ -532,12 +625,33 @@ uint32_t NativeA32CtrHostServices::CreateHandle(
     if (mNextGeneration >= (1U << 15U)) {
         mNextGeneration = 1;
     }
+    const uint32_t handleIndex = static_cast<uint32_t>(mHandles.size());
     mHandles.push_back({value, object});
+    const size_t slot = static_cast<size_t>(value >> 15U);
+    if (slot < kMaxIndexedHandleSlots) {
+        if (slot >= mHandleSlotToIndex.size()) {
+            mHandleSlotToIndex.resize(slot + 1U, kInvalidHandleIndex);
+        }
+        auto& entry = mHandleSlotToIndex[slot];
+        entry = entry == kInvalidHandleIndex ? handleIndex : kAmbiguousHandleIndex;
+    }
     return value;
 }
 
 const NativeA32CtrHostServices::HandleRecord*
 NativeA32CtrHostServices::LookupHandle(uint32_t handle) const {
+    const size_t slot = static_cast<size_t>(handle >> 15U);
+    if (slot < mHandleSlotToIndex.size()) {
+        const uint32_t index = mHandleSlotToIndex[slot];
+        if (index < mHandles.size()) {
+            return mHandles[index].Value == handle ? &mHandles[index] : nullptr;
+        }
+        if (index == kInvalidHandleIndex) {
+            return nullptr;
+        }
+    } else if (slot < kMaxIndexedHandleSlots) {
+        return nullptr;
+    }
     for (const auto& record : mHandles) {
         if (record.Value == handle) {
             return &record;
@@ -548,20 +662,15 @@ NativeA32CtrHostServices::LookupHandle(uint32_t handle) const {
 
 bool NativeA32CtrHostServices::IsHandleType(uint32_t handle,
                                             const char* type) const {
-    for (const auto& record : mHandles) {
-        if (record.Value == handle && record.Object->Type == type) {
-            return true;
-        }
-    }
-    return false;
+    const auto* record = LookupHandle(handle);
+    return record != nullptr && record->Object->Type == type;
 }
 
 std::optional<std::string>
 NativeA32CtrHostServices::LookupHandleType(uint32_t handle) const {
-    for (const auto& record : mHandles) {
-        if (record.Value == handle) {
-            return record.Object->Type;
-        }
+    const auto* record = LookupHandle(handle);
+    if (record != nullptr) {
+        return record->Object->Type;
     }
     return std::nullopt;
 }
@@ -569,38 +678,50 @@ NativeA32CtrHostServices::LookupHandleType(uint32_t handle) const {
 bool NativeA32CtrHostServices::IsKernelObjectReady(
     const KernelObject& object, uint32_t threadId,
     const NativeA32Process& process) const {
-    if (object.Type.starts_with("mutex:")) {
+    switch (object.Kind) {
+    case KernelObjectKind::Mutex:
         return object.AvailableCount > 0 || object.OwnerThreadId == threadId;
-    }
-    if (object.Type.starts_with("semaphore:") ||
-        object.Type.starts_with("event:") ||
-        object.Type.starts_with("timer:")) {
+    case KernelObjectKind::Semaphore:
+    case KernelObjectKind::Event:
+    case KernelObjectKind::Timer:
         return object.AvailableCount > 0;
+    case KernelObjectKind::Thread:
+        return object.ThreadId.has_value() &&
+               process.ThreadStatus(*object.ThreadId) ==
+                   NativeA32ThreadStatus::Terminated;
+    default:
+        return false;
     }
-    if (object.Type == "thread" && object.ThreadId.has_value()) {
-        return process.ThreadStatus(*object.ThreadId) ==
-               NativeA32ThreadStatus::Terminated;
-    }
-    return false;
 }
 
 void NativeA32CtrHostServices::AcquireKernelObject(KernelObject& object,
                                                    uint32_t threadId) {
-    if (object.Type.starts_with("mutex:")) {
+    switch (object.Kind) {
+    case KernelObjectKind::Mutex:
         if (!object.OwnerThreadId.has_value()) {
             object.AvailableCount = 0;
             object.OwnerThreadId = threadId;
         }
         ++object.RecursionCount;
-    } else if (object.Type.starts_with("semaphore:") &&
-               object.AvailableCount > 0) {
-        --object.AvailableCount;
-    } else if (object.Type.starts_with("event:") && object.AvailableCount > 0 &&
-               object.ResetType == 0) {
-        --object.AvailableCount;
-    } else if (object.Type.starts_with("timer:") && object.ResetType == 0) {
-        // One-shot: the wait that consumes it clears it (sticky and pulse do not).
-        object.AvailableCount = 0;
+        break;
+    case KernelObjectKind::Semaphore:
+        if (object.AvailableCount > 0) {
+            --object.AvailableCount;
+        }
+        break;
+    case KernelObjectKind::Event:
+        if (object.AvailableCount > 0 && object.ResetType == 0) {
+            --object.AvailableCount;
+        }
+        break;
+    case KernelObjectKind::Timer:
+        if (object.ResetType == 0) {
+            // One-shot: the wait that consumes it clears it (sticky and pulse do not).
+            object.AvailableCount = 0;
+        }
+        break;
+    default:
+        break;
     }
 }
 
@@ -790,29 +911,47 @@ bool NativeA32CtrHostServices::ApplyGspFramebufferUpdate(
 }
 
 bool NativeA32CtrHostServices::CloseHandle(uint32_t handle) {
-    for (auto record = mHandles.begin(); record != mHandles.end(); ++record) {
-        if (record->Value == handle) {
-            const auto object = record->Object;
-            mHandles.erase(record);
-            // svcCloseHandle of the last handle of a save file without
-            // FSFILE_Close: counts as Close (commits if it was the last
-            // writer of the transaction; sm3dl_native_a32_ctr_save_safety.h).
-            if (object && object->Type == "client_session:file:savedata" && !object->FileClosed &&
-                object->SaveJournalWriter != 0U &&
-                std::none_of(mHandles.begin(), mHandles.end(),
-                             [&](const HandleRecord& other) { return other.Object == object; })) {
-                if (auto* journal = SaveJournal(); journal != nullptr && journal->Covers(object->FilePath))
-                    journal->Close(object->FilePath, object->SaveJournalWriter);
-                object->FileClosed = true;
+    const auto* found = LookupHandle(handle);
+    if (found == nullptr) {
+        return false;
+    }
+    const size_t erasedIdx = static_cast<size_t>(found - mHandles.data());
+    const auto object = mHandles[erasedIdx].Object;
+    const size_t erasedSlot = static_cast<size_t>(handle >> 15U);
+    const bool wasAmbiguous =
+        erasedSlot < mHandleSlotToIndex.size() &&
+        mHandleSlotToIndex[erasedSlot] == kAmbiguousHandleIndex;
+    mHandles.erase(mHandles.begin() + static_cast<std::ptrdiff_t>(erasedIdx));
+    if (wasAmbiguous) {
+        RebuildHandleIndex();
+    } else {
+        if (erasedSlot < mHandleSlotToIndex.size()) {
+            mHandleSlotToIndex[erasedSlot] = kInvalidHandleIndex;
+        }
+        for (size_t i = erasedIdx; i < mHandles.size(); ++i) {
+            const size_t slot = static_cast<size_t>(mHandles[i].Value >> 15U);
+            if (slot < mHandleSlotToIndex.size() &&
+                mHandleSlotToIndex[slot] != kAmbiguousHandleIndex) {
+                mHandleSlotToIndex[slot] = static_cast<uint32_t>(i);
             }
-            // The last handle of an object without other holders destroys it.
-            if (object && object.use_count() == 1) {
-                ReleaseObjectResource(*object);
-            }
-            return true;
         }
     }
-    return false;
+    // svcCloseHandle of the last handle of a save file without
+    // FSFILE_Close: counts as Close (commits if it was the last
+    // writer of the transaction; sm3dl_native_a32_ctr_save_safety.h).
+    if (object && object->Type == "client_session:file:savedata" && !object->FileClosed &&
+        object->SaveJournalWriter != 0U &&
+        std::none_of(mHandles.begin(), mHandles.end(),
+                     [&](const HandleRecord& other) { return other.Object == object; })) {
+        if (auto* journal = SaveJournal(); journal != nullptr && journal->Covers(object->FilePath))
+            journal->Close(object->FilePath, object->SaveJournalWriter);
+        object->FileClosed = true;
+    }
+    // The last handle of an object without other holders destroys it.
+    if (object && object.use_count() == 1) {
+        ReleaseObjectResource(*object);
+    }
+    return true;
 }
 
 // The kernel gives an object's resource limit count back when the object is
@@ -1530,62 +1669,68 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
         mSvcEvents.push_back(std::move(event));
         return {NativeA32HostAction::Resume};
     case 0x22: {
-        event.Name = "ArbitrateAddress";
         const auto* record = LookupHandle(state.r[0]);
         const uint32_t address = state.r[1];
         const uint32_t type = state.r[2];
         const int32_t value = static_cast<int32_t>(state.r[3]);
         event.Detail = type;
-        event.Name += ":address=0x";
-        AppendHex8(event.Name, address);
-        event.Name += ":type=" + std::to_string(type) +
-                      ":value=" + std::to_string(value);
-        if (record == nullptr || record->Object->Type != "address_arbiter" ||
+        char nameBuf[80];
+        const int nameLen = std::snprintf(
+            nameBuf, sizeof(nameBuf),
+            "ArbitrateAddress:address=0x%08x:type=%u:value=%d",
+            address, type, value);
+        if (nameLen > 0) {
+            event.Name.assign(nameBuf, static_cast<size_t>(nameLen));
+        }
+        if (record == nullptr ||
+            record->Object->Kind != KernelObjectKind::AddressArbiter ||
             type > 4U || !memory.IsMapped(address, sizeof(uint32_t))) {
             mSvcEvents.push_back(std::move(event));
             return {NativeA32HostAction::Wait};
         }
         if (type == 0U) {
-            std::vector<size_t> matches;
-            for (size_t index = 0; index < mArbiterWaiters.size(); ++index) {
-                const auto& waiter = mArbiterWaiters[index];
-                if (waiter.Arbiter == record->Object &&
-                    waiter.Address == address) {
-                    matches.push_back(index);
+            if (!mArbiterWaiters.empty()) {
+                std::vector<size_t> matches;
+                for (size_t index = 0; index < mArbiterWaiters.size(); ++index) {
+                    const auto& waiter = mArbiterWaiters[index];
+                    if (waiter.Arbiter == record->Object &&
+                        waiter.Address == address) {
+                        matches.push_back(index);
+                    }
                 }
-            }
-            const size_t wakeCount =
-                value < 0
-                    ? matches.size()
-                    : std::min(matches.size(), static_cast<size_t>(value));
-            for (size_t count = 0; count < wakeCount; ++count) {
-                auto selected = std::min_element(
-                    matches.begin(), matches.end(),
-                    [&](size_t lhs, size_t rhs) {
-                        const auto lhsPriority =
-                            mArbiterWaiters[lhs]
-                                .Process
-                                ->ThreadPriority(mArbiterWaiters[lhs].ThreadId)
-                                .value_or(UINT32_MAX);
-                        const auto rhsPriority =
-                            mArbiterWaiters[rhs]
-                                .Process
-                                ->ThreadPriority(mArbiterWaiters[rhs].ThreadId)
-                                .value_or(UINT32_MAX);
-                        return lhsPriority < rhsPriority;
-                    });
-                const size_t index = *selected;
-                auto waiter = mArbiterWaiters[index];
-                if (auto* waiterState =
-                        waiter.Process->ThreadState(waiter.ThreadId)) {
-                    waiterState->r[0] = kResultSuccess;
-                    waiter.Process->ResumeThread(waiter.ThreadId);
-                }
-                matches.erase(selected);
-                mArbiterWaiters.erase(mArbiterWaiters.begin() + index);
-                for (auto& remaining : matches) {
-                    if (remaining > index) {
-                        --remaining;
+                const size_t wakeCount =
+                    value < 0
+                        ? matches.size()
+                        : std::min(matches.size(), static_cast<size_t>(value));
+                for (size_t count = 0; count < wakeCount; ++count) {
+                    auto selected = std::min_element(
+                        matches.begin(), matches.end(),
+                        [&](size_t lhs, size_t rhs) {
+                            const auto lhsPriority =
+                                mArbiterWaiters[lhs]
+                                    .Process
+                                    ->ThreadPriority(mArbiterWaiters[lhs].ThreadId)
+                                    .value_or(UINT32_MAX);
+                            const auto rhsPriority =
+                                mArbiterWaiters[rhs]
+                                    .Process
+                                    ->ThreadPriority(mArbiterWaiters[rhs].ThreadId)
+                                    .value_or(UINT32_MAX);
+                            return lhsPriority < rhsPriority;
+                        });
+                    const size_t index = *selected;
+                    auto waiter = mArbiterWaiters[index];
+                    if (auto* waiterState =
+                            waiter.Process->ThreadState(waiter.ThreadId)) {
+                        waiterState->r[0] = kResultSuccess;
+                        waiter.Process->ResumeThread(waiter.ThreadId);
+                    }
+                    matches.erase(selected);
+                    mArbiterWaiters.erase(mArbiterWaiters.begin() + index);
+                    for (auto& remaining : matches) {
+                        if (remaining > index) {
+                            --remaining;
+                        }
                     }
                 }
             }
@@ -1763,84 +1908,97 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
         return {NativeA32HostAction::Resume};
     }
     case 0x32: {
-        const auto sessionType = LookupHandleType(state.r[0]);
-        event.Name = "SendSyncRequest";
-        if (sessionType.has_value() &&
-            sessionType->starts_with("client_session:")) {
-            event.Name += ":" + sessionType->substr(15U);
+        const auto* sessionRecord = LookupHandle(state.r[0]);
+        const std::shared_ptr<KernelObject> sessionObj =
+            sessionRecord != nullptr ? sessionRecord->Object : nullptr;
+        const bool isClientSession =
+            sessionObj != nullptr &&
+            sessionObj->Kind == KernelObjectKind::ClientSession;
+        if (isClientSession) {
+            const std::string& fullType = sessionObj->Type;
+            event.Name.reserve(16U + (fullType.size() - 15U) + 24U);
+            event.Name.assign("SendSyncRequest:", 16U);
+            event.Name.append(fullType.data() + 15U, fullType.size() - 15U);
+        } else {
+            event.Name = "SendSyncRequest";
         }
         const uint32_t commandBuffer = state.thread_pointer + 0x80U;
         const bool headerReadable = state.thread_pointer <= UINT32_MAX - 0x80U &&
                                     memory.Read32(commandBuffer, &event.Detail);
-        if (!sessionType.has_value() || !sessionType->starts_with("client_session:")) {
+        if (!isClientSession) {
+            const std::optional<std::string> sessionType =
+                sessionObj != nullptr ? std::optional<std::string>(sessionObj->Type)
+                                      : std::nullopt;
             return FailFsRequest(state, memory, state.thread_pointer + 0x80U,
                                  sessionType, event, kInvalidSessionHandle, "invalid-session");
         }
         if (!headerReadable) {
+            const std::optional<std::string> sessionType(sessionObj->Type);
             return FailFsRequest(state, memory, state.thread_pointer + 0x80U,
                                  sessionType, event, kInvalidBufferDescriptor, "unreadable-header");
         }
-        if (*sessionType == "client_session:err:f") {
-            return HandleErrfRequest(state, memory, commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:ndm:u") {
-            return HandleNdmRequest(state, memory, context, sessionType,
+        switch (sessionObj->Service) {
+        case KernelServiceKind::GspGpu:
+            return HandleGspRequest(state, memory, context,
                                     commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:frd:u" || *sessionType == "client_session:frd:a") {
-            return HandleFrdRequest(state, memory, commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:ptm:u") {
-            return HandlePtmRequest(state, memory, commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:cfg:u") {
-            return HandleCfgRequest(state, memory, context, sessionType,
+        case KernelServiceKind::DspDsp:
+            return HandleDspRequest(state, memory, context,
                                     commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:hid:USER") {
-            return HandleHidRequest(state, memory, context, sessionType,
+        case KernelServiceKind::HidUser:
+            return HandleHidRequest(state, memory, context,
                                     commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:ir:rst") {
-            return HandleIrRstRequest(state, memory, context, sessionType,
-                                      commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:y2r:u") {
-            return HandleY2rRequest(state, memory, context, sessionType,
-                                    commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:dsp::DSP") {
-            return HandleDspRequest(state, memory, context, sessionType,
-                                    commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:file:romfs" ||
-            *sessionType == "client_session:file:savedata" ||
-            *sessionType == kCtrSystemArchiveFileType ||
-            *sessionType == kExeFsSectionFileType) {
+        case KernelServiceKind::FileSession: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
             return HandleRomFsRequest(state, memory, context, sessionType,
                                       commandBuffer, std::move(event));
         }
-        if (*sessionType == "client_session:gsp::Gpu") {
-            return HandleGspRequest(state, memory, context, sessionType,
-                                    commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:APT:U") {
-            return HandleAptRequest(state, memory, context, sessionType,
-                                    commandBuffer, std::move(event));
-        }
-        if (*sessionType == "client_session:fs:USER") {
+        case KernelServiceKind::FsUser: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
             return HandleFsRequest(state, memory, context, sessionType,
                                    commandBuffer, std::move(event));
         }
-        if (*sessionType == kFsDirectoryType) {
+        case KernelServiceKind::AptU: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
+            return HandleAptRequest(state, memory, context, sessionType,
+                                    commandBuffer, std::move(event));
+        }
+        case KernelServiceKind::IrRst: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
+            return HandleIrRstRequest(state, memory, context, sessionType,
+                                      commandBuffer, std::move(event));
+        }
+        case KernelServiceKind::Y2rU: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
+            return HandleY2rRequest(state, memory, context, sessionType,
+                                    commandBuffer, std::move(event));
+        }
+        case KernelServiceKind::CfgU: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
+            return HandleCfgRequest(state, memory, context, sessionType,
+                                    commandBuffer, std::move(event));
+        }
+        case KernelServiceKind::PtmU:
+            return HandlePtmRequest(state, memory, commandBuffer, std::move(event));
+        case KernelServiceKind::Frd:
+            return HandleFrdRequest(state, memory, commandBuffer, std::move(event));
+        case KernelServiceKind::NdmU: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
+            return HandleNdmRequest(state, memory, context, sessionType,
+                                    commandBuffer, std::move(event));
+        }
+        case KernelServiceKind::Errf:
+            return HandleErrfRequest(state, memory, commandBuffer, std::move(event));
+        case KernelServiceKind::FsDirectory: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
             return HandleDirectoryRequest(state, memory, sessionType,
                                           commandBuffer, std::move(event));
         }
-        if (sessionType->starts_with("client_session:stub:")) {
-            return HandleStubServiceRequest(state, memory, *sessionType,
+        case KernelServiceKind::Stub:
+            return HandleStubServiceRequest(state, memory, sessionObj->Type,
                                             commandBuffer, std::move(event));
-        }
-        if (*sessionType != "client_session:srv:") {
+        case KernelServiceKind::Srv:
+            break;
+        default:
             mSvcEvents.push_back(std::move(event));
             return {NativeA32HostAction::Wait};
         }
@@ -1952,7 +2110,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
         }
         if (mConfig.StubUnknownServices) {
             // Other srv commands: (Subscribe, ReceiveNotification...).
-            return HandleStubServiceRequest(state, memory, *sessionType,
+            return HandleStubServiceRequest(state, memory, sessionObj->Type,
                                             commandBuffer, std::move(event));
         }
         mSvcEvents.push_back(std::move(event));
@@ -2054,7 +2212,6 @@ NativeA32HostResult NativeA32CtrHostServices::HandleWaitSynchronization(
     // timeout r4:r0), as in Azahar's svc.cpp. The path without
     // KernelWaitTimeouts (SM3DL) is the usual one: every wait is infinite.
     const bool single = immediate == 0x24U;
-    event.Name = single ? "WaitSynchronization1" : "WaitSynchronizationN";
     const uint32_t handlesAddress = state.r[1];
     const uint32_t handleCount = single ? 1U : state.r[2];
     const bool waitAll = !single && state.r[3] != 0;
@@ -2064,60 +2221,76 @@ NativeA32HostResult NativeA32CtrHostServices::HandleWaitSynchronization(
                : static_cast<int64_t>(static_cast<uint64_t>(state.r[0]) |
                                       (static_cast<uint64_t>(state.r[4]) << 32U));
     if (handleCount > 0x40U) {
+        event.Name = single ? "WaitSynchronization1" : "WaitSynchronizationN";
         event.Name += ":count=" + std::to_string(handleCount);
         mSvcEvents.push_back(std::move(event));
         return {NativeA32HostAction::Wait};
     }
-    std::vector<const HandleRecord*> handles;
-    handles.reserve(handleCount);
-    std::string detail = single ? "" : (waitAll ? ":all" : ":any");
+    std::array<const HandleRecord*, 0x40U> handles{};
+    size_t resolvedCount = 0U;
+    event.Name.reserve(single ? 56U : (28U + static_cast<size_t>(handleCount) * 28U));
+    if (single) {
+        event.Name.assign("WaitSynchronization1", 20U);
+    } else {
+        event.Name.assign(waitAll ? "WaitSynchronizationN:all" : "WaitSynchronizationN:any", 24U);
+    }
     for (uint32_t index = 0; index < handleCount; ++index) {
         uint32_t handle = 0;
         if (single) {
             handle = state.r[0];
         } else if (!memory.Read32(handlesAddress + index * sizeof(uint32_t),
                                   &handle)) {
-            event.Name += detail + ":handle list not readable";
+            event.Name.append(":handle list not readable");
             mSvcEvents.push_back(std::move(event));
             return {NativeA32HostAction::Wait};
         }
-        detail += index == 0 ? ":0x" : ",0x";
-        AppendHex8(detail, handle);
-        const auto type = LookupHandleType(handle);
-        detail += "=";
-        detail += type.value_or("invalid");
+        event.Name.append(index == 0 ? ":0x" : ",0x", 3U);
+        AppendHex8(event.Name, handle);
         const auto* record = LookupHandle(handle);
+        event.Name.push_back('=');
         if (record == nullptr) {
             // The fault line names the handle: often 0 from the zeroed reply
             // of a service without HLE that should have returned an event.
-            event.Name += detail;
+            event.Name.append("invalid", 7U);
             mSvcEvents.push_back(std::move(event));
             return {NativeA32HostAction::Wait};
         }
-        handles.push_back(record);
+        event.Name.append(record->Object->Type);
+        handles[resolvedCount++] = record;
         // A mutex another thread holds: the thread dump names the owner.
-        if (record->Object->Type.starts_with("mutex:") &&
+        if (record->Object->Kind == KernelObjectKind::Mutex &&
             record->Object->OwnerThreadId.has_value() &&
             *record->Object->OwnerThreadId != context.ThreadId) {
-            detail += ":owner=" + std::to_string(*record->Object->OwnerThreadId);
+            char ownerBuf[24];
+            const int n = std::snprintf(ownerBuf, sizeof(ownerBuf), ":owner=%u",
+                                        *record->Object->OwnerThreadId);
+            if (n > 0) {
+                event.Name.append(ownerBuf, static_cast<size_t>(n));
+            }
         }
         if (index == 0) {
             event.Detail = handle;
         }
     }
-    event.Name += detail;
     const bool timed = mConfig.KernelWaitTimeouts && timeoutNanoseconds >= 0;
     if (timed) {
-        event.Name += ":timeout=" + std::to_string(timeoutNanoseconds);
+        char timeoutBuf[32];
+        const int n = std::snprintf(timeoutBuf, sizeof(timeoutBuf), ":timeout=%lld",
+                                    static_cast<long long>(timeoutNanoseconds));
+        if (n > 0) {
+            event.Name.append(timeoutBuf, static_cast<size_t>(n));
+        }
     }
     const auto isReady = [&](const HandleRecord* record) {
         return IsKernelObjectReady(*record->Object, context.ThreadId,
                                    context.Process);
     };
+    const auto handlesBegin = handles.begin();
+    const auto handlesEnd = handles.begin() + static_cast<std::ptrdiff_t>(resolvedCount);
     if (waitAll) {
-        if (std::all_of(handles.begin(), handles.end(), isReady)) {
-            for (const auto* record : handles) {
-                AcquireKernelObject(*record->Object, context.ThreadId);
+        if (std::all_of(handlesBegin, handlesEnd, isReady)) {
+            for (size_t i = 0U; i < resolvedCount; ++i) {
+                AcquireKernelObject(*handles[i]->Object, context.ThreadId);
             }
             state.r[0] = kResultSuccess;
             event.Handled = true;
@@ -2126,13 +2299,13 @@ NativeA32HostResult NativeA32CtrHostServices::HandleWaitSynchronization(
         }
     } else {
         const auto ready =
-            std::find_if(handles.begin(), handles.end(), isReady);
-        if (ready != handles.end()) {
+            std::find_if(handlesBegin, handlesEnd, isReady);
+        if (ready != handlesEnd) {
             AcquireKernelObject(*(*ready)->Object, context.ThreadId);
             state.r[0] = kResultSuccess;
             if (!single) {
                 state.r[1] = static_cast<uint32_t>(
-                    std::distance(handles.begin(), ready));
+                    std::distance(handlesBegin, ready));
             }
             event.Handled = true;
             mSvcEvents.push_back(std::move(event));
@@ -2145,7 +2318,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleWaitSynchronization(
         if (!single) {
             state.r[1] = 0xFFFFFFFFU;
         }
-        event.Name += ":expired";
+        event.Name.append(":expired", 8U);
         event.Handled = true;
         mSvcEvents.push_back(std::move(event));
         return {NativeA32HostAction::Resume};
@@ -2164,8 +2337,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleWaitSynchronization(
                 : mSystemTicks + ticks;
         ++mTimedSynchronizationWaiters;
     }
-    for (const auto* handle : handles) {
-        waiter.Objects.push_back(handle->Object);
+    waiter.Objects.reserve(resolvedCount);
+    for (size_t i = 0U; i < resolvedCount; ++i) {
+        waiter.Objects.push_back(handles[i]->Object);
     }
     mSynchronizationWaiters.push_back(std::move(waiter));
     event.Handled = true;
