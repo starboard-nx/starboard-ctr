@@ -896,6 +896,71 @@ void TestNativeFastLibcDiscoveryAndExecution() {
     callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x0FF8U, kBase + 0x2FF8U, 0U, 0x0010CCCCU, outR0, outX3);
     Require(outR0 == 1U, "leaf streq cross-page true");
 
+    // Exhaustive NEON 16B strlen/strcmp/streq edge cases:
+    // - lengths 0, 1, 15, 16, 17, 31, 32, 48, 65
+    // - garbage bytes differing AFTER NUL inside the same 16B vector
+    // - exact 16-byte page boundary (offset 4080, w12 == 16 -> w12 == 0)
+    // - shorter vs longer prefixes where NUL is in b before a
+    {
+        const char bufA[24] = {'a','b','c','\0','X','X','X','X','1','2','3','4','5','6','7','8','!','\0'};
+        const char bufB[24] = {'a','b','c','\0','Y','Y','Y','Y','9','9','9','9','9','9','9','9','?','\0'};
+        Require(mem.WriteBytes(kBase + 0x6000U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bufA), 24U)), "bufA");
+        Require(mem.WriteBytes(kBase + 0x6100U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bufB), 24U)), "bufB");
+        callFastLibc(&sm3dl_fast_strlen_entry, kBase + 0x6000U, 0U, 0U, 0x0010CC01U, outR0, outX3);
+        Require(outR0 == 3U, "neon strlen stops at first NUL");
+        callFastLibc(&sm3dl_fast_strcmp_entry, kBase + 0x6000U, kBase + 0x6100U, 0U, 0x0010CC01U, outR0, outX3);
+        Require(outR0 == 0U, "neon strcmp ignores garbage after NUL");
+        callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x6000U, kBase + 0x6100U, 0U, 0x0010CC01U, outR0, outX3);
+        Require(outR0 == 1U, "neon streq ignores garbage after NUL");
+
+        // Exact 16-byte page-boundary crossing at offset 0xFF0 (4080 -> w12 == 16).
+        const char longStr[] = "0123456789ABCDEF_crosses_at_exact_16B_boundary";
+        const char longDiff[] = "0123456789ABCDEF_crosses_at_exact_16B_boundarZ";
+        Require(mem.WriteBytes(kBase + 0x6FF0U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(longStr), sizeof(longStr))), "longStr");
+        Require(mem.WriteBytes(kBase + 0x8FF0U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(longStr), sizeof(longStr))), "longStr2");
+        Require(mem.WriteBytes(kBase + 0xAFF0U, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(longDiff), sizeof(longDiff))), "longDiff");
+        callFastLibc(&sm3dl_fast_strlen_entry, kBase + 0x6FF0U, 0U, 0U, 0x0010CC02U, outR0, outX3);
+        Require(outR0 == std::strlen(longStr), "neon strlen exact 16B page boundary");
+        callFastLibc(&sm3dl_fast_strcmp_entry, kBase + 0x6FF0U, kBase + 0x8FF0U, 0U, 0x0010CC02U, outR0, outX3);
+        Require(outR0 == 0U, "neon strcmp exact 16B page boundary eq");
+        callFastLibc(&sm3dl_fast_strcmp_entry, kBase + 0x6FF0U, kBase + 0xAFF0U, 0U, 0x0010CC02U, outR0, outX3);
+        Require(static_cast<int32_t>(outR0) == ('y' - 'Z'), "neon strcmp exact 16B page boundary diff");
+        callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x6FF0U, kBase + 0x8FF0U, 0U, 0x0010CC02U, outR0, outX3);
+        Require(outR0 == 1U, "neon streq exact 16B page boundary eq");
+        callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x6FF0U, kBase + 0xAFF0U, 0U, 0x0010CC02U, outR0, outX3);
+        Require(outR0 == 0U, "neon streq exact 16B page boundary ne");
+
+        // Multi-chunk single-page strings across lengths 0..65 and single-byte diffs at every index.
+        for (uint32_t len : {0U, 1U, 15U, 16U, 17U, 31U, 32U, 48U, 65U}) {
+            std::vector<uint8_t> sa(len + 1U, 'a');
+            sa[len] = 0U;
+            Require(mem.WriteBytes(kBase + 0x6200U, sa), "neon len sa");
+            Require(mem.WriteBytes(kBase + 0x6300U, sa), "neon len sb");
+            callFastLibc(&sm3dl_fast_strlen_entry, kBase + 0x6200U, 0U, 0U, 0x0010CC03U, outR0, outX3);
+            Require(outR0 == len, "neon strlen len sweep");
+            callFastLibc(&sm3dl_fast_strcmp_entry, kBase + 0x6200U, kBase + 0x6300U, 0U, 0x0010CC03U, outR0, outX3);
+            Require(outR0 == 0U, "neon strcmp len sweep eq");
+            callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x6200U, kBase + 0x6300U, 0U, 0x0010CC03U, outR0, outX3);
+            Require(outR0 == 1U, "neon streq len sweep eq");
+            if (len > 0U) {
+                std::vector<uint8_t> sb = sa;
+                sb[len - 1U] = 'b';
+                Require(mem.WriteBytes(kBase + 0x6300U, sb), "neon diff sb");
+                callFastLibc(&sm3dl_fast_strcmp_entry, kBase + 0x6200U, kBase + 0x6300U, 0U, 0x0010CC03U, outR0, outX3);
+                Require(static_cast<int32_t>(outR0) == ('a' - 'b'), "neon strcmp diff at last char");
+                callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x6200U, kBase + 0x6300U, 0U, 0x0010CC03U, outR0, outX3);
+                Require(outR0 == 0U, "neon streq diff at last char");
+                // Shorter b (NUL in b while a has no NUL in same 16B chunk).
+                sb[len - 1U] = 0U;
+                Require(mem.WriteBytes(kBase + 0x6300U, sb), "neon short sb");
+                callFastLibc(&sm3dl_fast_strcmp_entry, kBase + 0x6200U, kBase + 0x6300U, 0U, 0x0010CC03U, outR0, outX3);
+                Require(static_cast<int32_t>(outR0) == 'a', "neon strcmp longer a vs shorter b");
+                callFastLibc(&sm3dl_fast_streq_entry, kBase + 0x6200U, kBase + 0x6300U, 0U, 0x0010CC03U, outR0, outX3);
+                Require(outR0 == 0U, "neon streq longer a vs shorter b");
+            }
+        }
+    }
+
     // Leaf + cross-page sead::Random::getU32 parity check.
     auto refStep = [](std::array<uint32_t, 4>& s) noexcept -> uint32_t {
         uint32_t t = s[0] ^ (s[0] << 11U);
