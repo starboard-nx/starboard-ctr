@@ -769,14 +769,14 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
 //
 // The setting's first line: "0" off; empty or "1" on with the default part
 // size; a number from 2 on is the number of draws per part (kept within
-// 4..512). No file: off.
+// 4..512). No file: on with the default part size (32 draws).
 constexpr uint32_t kEarlySubmitDefaultDraws = 32U;
 constexpr uint32_t kEarlySubmitMinDraws = 4U;
 constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 
 [[nodiscard]] constexpr uint32_t ParseEarlySubmitDraws(bool present, std::string_view firstLine) noexcept {
     if (!present) {
-        return 0U;
+        return kEarlySubmitDefaultDraws;
     }
     uint64_t value = 0U;
     bool digits = false;

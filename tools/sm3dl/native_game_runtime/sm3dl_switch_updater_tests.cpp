@@ -432,8 +432,10 @@ int main() {
 
             SwitchUpdaterUiController bgAvail({"0.2.0", 2U, 3U}, manifestUrl);
             Require(bgAvail.OnBackgroundCheckCompleted(true, manifest, &toast) &&
-                        toast.find("v0.3.0") != std::string::npos,
-                    "newer compatible release triggers notification toast");
+                        toast == "Update available: v0.3.0" &&
+                        toast.find("L3") == std::string::npos &&
+                        toast.find("hold") == std::string::npos,
+                    "newer compatible release triggers concise notification toast without shortcut hint");
             Require(bgAvail.Snapshot().Phase == SwitchUpdaterUiPhase::UpdateAvailable &&
                         bgAvail.Snapshot().ChipText == "install",
                     "background check transitions directly to UpdateAvailable");

@@ -52,8 +52,21 @@ class CtrDockedTouchNav {
 
     static constexpr uint8_t kTapHoldRefreshes = 3U;
     static constexpr uint8_t kOpenGuardRefreshes = 20U;
+    static constexpr uint8_t kDirStepHoldRefreshes = 3U;
+    static constexpr uint8_t kDirStepGapRefreshes = 3U;
     static constexpr int16_t kStickThreshold = 48;
     static constexpr int16_t kStickReleaseDeadzone = 40;
+
+    // Hardware-calibrated lower-screen focus indicator offsets/clips:
+    // - FileSelect [i] buttons nudge left and up (-2, -2 px) off drop shadow.
+    // - FileInfo Copy / Erase / Back nudge up (-2.4 / -2.5 px) off drop shadow.
+    // - FileInfo Mii portrait nudges down (+2.5 px) to hug the yellow frame.
+    static constexpr float kFileSlotFocusOffsetX = -2.0F;
+    static constexpr float kFileSlotFocusOffsetY = -2.0F;
+    static constexpr CtrLowerScreenRect kFileInfoCopyClipLower{5.0F, 2.6F, 155.0F, 42.6F};
+    static constexpr CtrLowerScreenRect kFileInfoEraseClipLower{165.0F, 2.6F, 315.0F, 42.6F};
+    static constexpr CtrLowerScreenRect kFileInfoMiiClipLower{32.0F, 65.5F, 113.0F, 146.5F};
+    static constexpr CtrLowerScreenRect kFileInfoBackClipLower{2.0F, 190.5F, 49.0F, 235.5F};
 
     void Reset() noexcept {
         mScene = CtrSingleScreenScene::Unknown;
@@ -65,6 +78,13 @@ class CtrDockedTouchNav {
         mSwallowBUntilRelease = false;
         mSwallowDirUntilRelease = false;
         mOpenGuardRefreshes = 0U;
+        mLastKnownFileSelectSlot = -1;
+        mFileSelectNativeSlot = -1;
+        mDesiredNativeSlot = -1;
+        mPendingDirSteps = 0;
+        mDirStepHoldRemaining = 0U;
+        mDirStepGapRemaining = 0U;
+        mPrevTouchPressed = false;
         mPrevLeft = false;
         mPrevRight = false;
         mPrevUp = false;
@@ -78,6 +98,143 @@ class CtrDockedTouchNav {
         mTapY = 0U;
         mFocusRect.reset();
         mPulseSeconds = 0.0F;
+    }
+
+    // Syncs focus immediately on a physical touchscreen tap rising edge when it
+    // lands inside a FileSelect or FileInfo target hit rectangle (dismissing
+    // focus if the tap lands outside interactive targets). Returns true while a
+    // target focus rect remains active after observing the touch sample.
+    bool SyncPhysicalTouch(CtrSingleScreenScene scene,
+                           std::span<const CtrSingleScreenPlacedElement> placed,
+                           float wideFactor,
+                           bool touchPressed,
+                           uint16_t touchX,
+                           uint16_t touchY) noexcept {
+        HandleSceneTransition(scene);
+        if (!touchPressed) {
+            mPrevTouchPressed = false;
+            return false;
+        }
+        const bool risingEdge = !mPrevTouchPressed;
+        mPrevTouchPressed = true;
+
+        // Real physical touch always overrides pending synthetic taps/steps.
+        mTapRemaining = 0U;
+        mPendingDirSteps = 0;
+        mDirStepHoldRemaining = 0U;
+        mDirStepGapRemaining = 0U;
+        mOpenGuardRefreshes = 0U;
+
+        const float tx = static_cast<float>(touchX);
+        const float ty = static_cast<float>(touchY);
+        if (scene == CtrSingleScreenScene::FileSelect) {
+            FileSelectLayout layout{};
+            ExtractFileSelectLayout(placed, wideFactor, layout);
+            if (!mFileSelectActive && layout.HighlightedSlot >= 0) {
+                mLastKnownFileSelectSlot = layout.HighlightedSlot;
+            }
+            if (risingEdge) {
+                int hitSlot = -1;
+                for (int s = 0; s < 3; ++s) {
+                    const auto& info = layout.Slots[static_cast<size_t>(s)];
+                    if (!info.Present) continue;
+                    const CtrLowerScreenRect hitRect{
+                        info.LowerBounds.Left - 4.0F,
+                        info.LowerBounds.Top - 4.0F,
+                        std::min(info.LowerBounds.Right + 2.0F, 44.0F),
+                        info.LowerBounds.Bottom + 4.0F,
+                    };
+                    if (PointInRect(tx, ty, hitRect)) {
+                        hitSlot = s;
+                        break;
+                    }
+                }
+                if (hitSlot >= 0) {
+                    if (!mFileSelectActive) {
+                        mFileSelectNativeSlot = (layout.HighlightedSlot >= 0)
+                                                    ? layout.HighlightedSlot
+                                                    : mLastKnownFileSelectSlot;
+                    }
+                    mFileSelectActive = true;
+                    mDismissedByTouch = false;
+                    mSwallowBUntilRelease = false;
+                    mSwallowDirUntilRelease = false;
+                    mTarget = FileSlotTarget(hitSlot);
+                    mFocusRect = layout.Slots[static_cast<size_t>(hitSlot)].PresentedRect;
+                    mPulseSeconds = 0.0F;
+                    return true;
+                }
+                if (touchX >= 36U && touchY < 208U) {
+                    mLastKnownFileSelectSlot = SlotForFileSelectY(ty);
+                }
+                mFileSelectActive = false;
+                mTarget = Target::None;
+                mDismissedByTouch = true;
+                mSwallowBUntilRelease = false;
+                mSwallowDirUntilRelease = false;
+                mFocusRect.reset();
+                mPulseSeconds = 0.0F;
+                return false;
+            }
+            if (mFileSelectActive) {
+                const int s = TargetToFileSlot(mTarget);
+                if (s >= 0 && layout.Slots[static_cast<size_t>(s)].Present) {
+                    mFocusRect = layout.Slots[static_cast<size_t>(s)].PresentedRect;
+                }
+            }
+            return mFocusRect.has_value();
+        }
+        if (scene == CtrSingleScreenScene::FileInfo) {
+            FileInfoLayout layout{};
+            ExtractFileInfoLayout(placed, wideFactor, layout);
+            if (risingEdge) {
+                Target hit = Target::None;
+                if (layout.HasCopy && touchX < 160U && PointInRect(tx, ty, layout.CopyLower, 4.0F)) {
+                    hit = Target::FileInfoCopy;
+                } else if (layout.HasErase && touchX >= 160U && PointInRect(tx, ty, layout.EraseLower, 4.0F)) {
+                    hit = Target::FileInfoErase;
+                } else if (layout.HasMii && PointInRect(tx, ty, layout.MiiLower, 4.0F)) {
+                    hit = Target::FileInfoMii;
+                } else if (layout.HasBack && PointInRect(tx, ty, kFileInfoBackClipLower, 4.0F)) {
+                    hit = Target::FileInfoBack;
+                }
+                if (hit != Target::None) {
+                    mTarget = hit;
+                    if (hit == Target::FileInfoCopy || hit == Target::FileInfoErase) {
+                        mFileInfoLastTop = hit;
+                    }
+                    if (layout.HasCopy || layout.HasErase) {
+                        mFileInfoHadTopButtons = true;
+                    }
+                    mDismissedByTouch = false;
+                    mSwallowBUntilRelease = false;
+                    mSwallowDirUntilRelease = false;
+                    mFocusRect = layout.RectFor(hit);
+                    mPulseSeconds = 0.0F;
+                    return true;
+                }
+                mTarget = Target::None;
+                mDismissedByTouch = true;
+                mSwallowBUntilRelease = false;
+                mSwallowDirUntilRelease = false;
+                mFocusRect.reset();
+                mPulseSeconds = 0.0F;
+                return false;
+            }
+            if (mTarget != Target::None) {
+                mFocusRect = layout.RectFor(mTarget);
+            }
+            return mFocusRect.has_value();
+        }
+
+        mFileSelectActive = false;
+        mTarget = Target::None;
+        mDismissedByTouch = true;
+        mSwallowBUntilRelease = false;
+        mSwallowDirUntilRelease = false;
+        mFocusRect.reset();
+        mPulseSeconds = 0.0F;
+        return false;
     }
 
     // Updates docked touch-UI navigation for one input sample.
@@ -147,25 +304,7 @@ class CtrDockedTouchNav {
             --mOpenGuardRefreshes;
         }
 
-        if (scene != mScene) {
-            const bool fileMenuTransition =
-                (mScene == CtrSingleScreenScene::FileSelect && scene == CtrSingleScreenScene::FileInfo) ||
-                (mScene == CtrSingleScreenScene::FileInfo && scene == CtrSingleScreenScene::FileSelect);
-            mScene = scene;
-            mTarget = Target::None;
-            mFileInfoLastTop = Target::FileInfoCopy;
-            mFileInfoHadTopButtons = false;
-            mFileSelectActive = false;
-            mDismissedByTouch = false;
-            mSwallowBUntilRelease = false;
-            mSwallowDirUntilRelease = false;
-            if (!fileMenuTransition) {
-                mOpenGuardRefreshes = 0U;
-            }
-            mTapRemaining = 0U;
-            mFocusRect.reset();
-            mPulseSeconds = 0.0F;
-        }
+        HandleSceneTransition(scene);
 
         const bool supportedScene =
             scene == CtrSingleScreenScene::FileSelect ||
@@ -175,25 +314,26 @@ class CtrDockedTouchNav {
             mTarget = Target::None;
             mFileSelectActive = false;
             mOpenGuardRefreshes = 0U;
+            mPendingDirSteps = 0;
+            mDirStepHoldRemaining = 0U;
+            mDirStepGapRemaining = 0U;
             mTapRemaining = 0U;
             mFocusRect.reset();
             mPulseSeconds = 0.0F;
+            if (!input.Hid.TouchPressed) {
+                mPrevTouchPressed = false;
+            }
             return false;
         }
 
-        // Real physical touchscreen input always wins and dismisses controller focus.
+        // Real physical touchscreen input always wins over synthetic taps and
+        // immediately syncs focus onto any tapped FileSelect / FileInfo target.
         if (input.Hid.TouchPressed) {
-            mTapRemaining = 0U;
-            mFileSelectActive = false;
-            mTarget = Target::None;
-            mDismissedByTouch = true;
-            mSwallowBUntilRelease = false;
-            mSwallowDirUntilRelease = false;
-            mOpenGuardRefreshes = 0U;
-            mFocusRect.reset();
-            mPulseSeconds = 0.0F;
+            (void)SyncPhysicalTouch(scene, placed, wideFactor, true,
+                                    input.Hid.TouchX, input.Hid.TouchY);
             return false;
         }
+        mPrevTouchPressed = false;
 
         const auto consumeNav = [&](uint32_t extraMask) noexcept {
             input.Hid.Buttons &= ~(kMaskDirections | kMaskA | kMaskB | extraMask);
@@ -204,7 +344,8 @@ class CtrDockedTouchNav {
         if (scene == CtrSingleScreenScene::FileSelect) {
             return UpdateFileSelect(placed, wideFactor, input, dtSeconds, guestRefreshWillConsume,
                                     leftEdge, rightEdge, upEdge, downEdge, aEdge, bEdge, bHeld,
-                                    kMaskB, kMaskDirections, openGuardActive, consumeNav);
+                                    kMaskB, kMaskUp, kMaskDown, kMaskDirections, openGuardActive,
+                                    consumeNav);
         }
         if (scene == CtrSingleScreenScene::FileInfo) {
             return UpdateFileInfo(placed, wideFactor, input, dtSeconds, guestRefreshWillConsume,
@@ -243,8 +384,273 @@ class CtrDockedTouchNav {
     [[nodiscard]] float PulseSeconds() const noexcept { return mPulseSeconds; }
     [[nodiscard]] bool Active() const noexcept { return mFocusRect.has_value(); }
     [[nodiscard]] Target FocusedTarget() const noexcept { return mTarget; }
+    [[nodiscard]] int DesiredNativeFileSlot() const noexcept { return mDesiredNativeSlot; }
+    [[nodiscard]] int PendingNativeDirSteps() const noexcept { return mPendingDirSteps; }
 
   private:
+    struct FileSelectSlotInfo {
+        bool Present = false;
+        CtrLowerScreenRect LowerBounds{};
+        CtrLowerScreenRect PresentedRect{};
+    };
+
+    struct FileSelectLayout {
+        std::array<FileSelectSlotInfo, 3> Slots{};
+        int FirstPopulated = -1;
+        int HighlightedSlot = -1;
+    };
+
+    struct FileInfoLayout {
+        bool HasCopy = false;
+        bool HasErase = false;
+        bool HasMii = false;
+        bool HasBack = false;
+        CtrLowerScreenRect CopyLower{};
+        CtrLowerScreenRect EraseLower{};
+        CtrLowerScreenRect MiiLower{};
+        CtrLowerScreenRect CopyRect{};
+        CtrLowerScreenRect EraseRect{};
+        CtrLowerScreenRect MiiRect{};
+        CtrLowerScreenRect BackRect{};
+
+        [[nodiscard]] std::optional<CtrLowerScreenRect> RectFor(Target t) const noexcept {
+            switch (t) {
+            case Target::FileInfoCopy: return HasCopy ? std::optional<CtrLowerScreenRect>(CopyRect) : std::nullopt;
+            case Target::FileInfoErase: return HasErase ? std::optional<CtrLowerScreenRect>(EraseRect) : std::nullopt;
+            case Target::FileInfoMii: return HasMii ? std::optional<CtrLowerScreenRect>(MiiRect) : std::nullopt;
+            case Target::FileInfoBack: return HasBack ? std::optional<CtrLowerScreenRect>(BackRect) : std::nullopt;
+            default: return std::nullopt;
+            }
+        }
+    };
+
+    [[nodiscard]] static constexpr bool PointInRect(float x, float y,
+                                                    const CtrLowerScreenRect& r,
+                                                    float pad = 0.0F) noexcept {
+        return r.Valid() && x >= (r.Left - pad) && x <= (r.Right + pad) &&
+               y >= (r.Top - pad) && y <= (r.Bottom + pad);
+    }
+
+    [[nodiscard]] static constexpr int SlotForFileSelectY(float cy) noexcept {
+        if (cy < 72.0F) return 0;
+        if (cy < 136.0F) return 1;
+        return 2;
+    }
+
+    void HandleSceneTransition(CtrSingleScreenScene scene) noexcept {
+        if (scene == mScene) return;
+        const bool fileMenuTransition =
+            (mScene == CtrSingleScreenScene::FileSelect && scene == CtrSingleScreenScene::FileInfo) ||
+            (mScene == CtrSingleScreenScene::FileInfo && scene == CtrSingleScreenScene::FileSelect);
+        mScene = scene;
+        mTarget = Target::None;
+        mFileInfoLastTop = Target::FileInfoCopy;
+        mFileInfoHadTopButtons = false;
+        mFileSelectActive = false;
+        mDismissedByTouch = false;
+        mSwallowBUntilRelease = false;
+        mSwallowDirUntilRelease = false;
+        mLastKnownFileSelectSlot = -1;
+        mFileSelectNativeSlot = -1;
+        mDesiredNativeSlot = -1;
+        mPendingDirSteps = 0;
+        mDirStepHoldRemaining = 0U;
+        mDirStepGapRemaining = 0U;
+        if (!fileMenuTransition) {
+            mOpenGuardRefreshes = 0U;
+        }
+        mTapRemaining = 0U;
+        mFocusRect.reset();
+        mPulseSeconds = 0.0F;
+    }
+
+    static void ExtractFileSelectLayout(std::span<const CtrSingleScreenPlacedElement> placed,
+                                        float wideFactor,
+                                        FileSelectLayout& out) noexcept {
+        out = {};
+        std::array<int, 3> rightBracketCounts{};
+        std::array<int, 3> leftBracketCounts{};
+
+        for (const auto& elem : placed) {
+            if (elem.Rule != "file_rows" || !elem.Bounds.Valid()) continue;
+            const auto& b = elem.Bounds;
+            const float w = b.Width();
+            const float h = b.Height();
+            const float cy = b.CenterY();
+            if (cy < 0.0F || cy > 208.0F) continue;
+            const int slot = SlotForFileSelectY(cy);
+
+            if (b.Left < 20.0F && b.Right <= 46.0F &&
+                w >= 24.0F && w <= 42.0F && h >= 24.0F && h <= 42.0F) {
+                auto& info = out.Slots[static_cast<size_t>(slot)];
+                info.Present = true;
+                IncludeRect(info.LowerBounds, b);
+                const CtrLowerScreenRect shiftedBounds{
+                    b.Left + kFileSlotFocusOffsetX,
+                    b.Top + kFileSlotFocusOffsetY,
+                    b.Right + kFileSlotFocusOffsetX,
+                    b.Bottom + kFileSlotFocusOffsetY,
+                };
+                const CtrSingleScreenPlacedElement projectedSlot{
+                    shiftedBounds, elem.Viewport, elem.Rule, elem.PresentedShift};
+                IncludeRect(info.PresentedRect, CtrPlacedElementPresentedRect(projectedSlot, wideFactor));
+                continue;
+            }
+
+            if (w >= 10.0F && w <= 24.0F && h >= 10.0F && h <= 24.0F) {
+                const float slotTop = 8.0F + static_cast<float>(slot) * 64.0F;
+                const float slotBottom = slotTop + 64.0F;
+                const bool nearVertEdge =
+                    (b.Top <= slotTop + 20.0F) || (b.Bottom >= slotBottom - 20.0F);
+                if (nearVertEdge) {
+                    if (b.Left >= 290.0F && b.Right <= 326.0F) {
+                        ++rightBracketCounts[static_cast<size_t>(slot)];
+                    } else if (b.Left >= 34.0F && b.Right <= 62.0F) {
+                        ++leftBracketCounts[static_cast<size_t>(slot)];
+                    }
+                }
+            }
+        }
+
+        for (int s = 0; s < 3; ++s) {
+            if (out.Slots[static_cast<size_t>(s)].Present) {
+                out.FirstPopulated = s;
+                break;
+            }
+        }
+        int bestCount = 0;
+        for (int s = 0; s < 3; ++s) {
+            if (rightBracketCounts[static_cast<size_t>(s)] > bestCount) {
+                bestCount = rightBracketCounts[static_cast<size_t>(s)];
+                out.HighlightedSlot = s;
+            }
+        }
+        if (out.HighlightedSlot < 0) {
+            for (int s = 0; s < 3; ++s) {
+                if (leftBracketCounts[static_cast<size_t>(s)] > bestCount) {
+                    bestCount = leftBracketCounts[static_cast<size_t>(s)];
+                    out.HighlightedSlot = s;
+                }
+            }
+        }
+    }
+
+    static void ExtractFileInfoLayout(std::span<const CtrSingleScreenPlacedElement> placed,
+                                      float wideFactor,
+                                      FileInfoLayout& out) noexcept {
+        out = {};
+        bool hasCardViewport = false;
+        CtrSingleScreenViewport cardViewport{};
+        float cardPresentedShift = 0.0F;
+
+        for (const auto& elem : placed) {
+            if (!elem.Bounds.Valid()) continue;
+            const auto& b = elem.Bounds;
+            if (elem.Rule == "file_info_card") {
+                hasCardViewport = true;
+                cardViewport = elem.Viewport;
+                cardPresentedShift = elem.PresentedShift;
+                if (b.Bottom <= 54.0F &&
+                    b.Width() >= 150.0F && b.Width() <= 200.0F &&
+                    b.Height() >= 36.0F && b.Height() <= 54.0F) {
+                    const bool isCopy = b.CenterX() < 160.0F;
+                    const CtrLowerScreenRect clipped =
+                        ClipLowerRect(b, isCopy ? kFileInfoCopyClipLower : kFileInfoEraseClipLower);
+                    const CtrSingleScreenPlacedElement projectedElem{
+                        clipped, elem.Viewport, elem.Rule, elem.PresentedShift};
+                    const CtrLowerScreenRect presented =
+                        CtrPlacedElementPresentedRect(projectedElem, wideFactor);
+                    if (isCopy) {
+                        out.HasCopy = true;
+                        IncludeRect(out.CopyLower, clipped);
+                        IncludeRect(out.CopyRect, presented);
+                    } else {
+                        out.HasErase = true;
+                        IncludeRect(out.EraseLower, clipped);
+                        IncludeRect(out.EraseRect, presented);
+                    }
+                } else if (b.Width() >= 115.0F && b.Width() <= 140.0F &&
+                           b.Height() >= 115.0F && b.Height() <= 140.0F &&
+                           std::fabs(b.CenterX() - 74.0F) <= 16.0F &&
+                           std::fabs(b.CenterY() - 94.0F) <= 16.0F) {
+                    const CtrLowerScreenRect clipped = ClipLowerRect(b, kFileInfoMiiClipLower);
+                    const CtrSingleScreenPlacedElement projectedMii{
+                        clipped, elem.Viewport, elem.Rule, elem.PresentedShift};
+                    out.HasMii = true;
+                    IncludeRect(out.MiiLower, clipped);
+                    IncludeRect(out.MiiRect, CtrPlacedElementPresentedRect(projectedMii, wideFactor));
+                }
+            } else if (elem.Rule == "file_back") {
+                const CtrLowerScreenRect clipped = ClipLowerRect(b, kFileInfoBackClipLower);
+                const CtrSingleScreenPlacedElement projectedBack{
+                    clipped, elem.Viewport, elem.Rule, elem.PresentedShift};
+                out.HasBack = true;
+                IncludeRect(out.BackRect, CtrPlacedElementPresentedRect(projectedBack, wideFactor));
+            }
+        }
+
+        if (hasCardViewport) {
+            if (!out.HasCopy) {
+                out.HasCopy = true;
+                out.CopyLower = kFileInfoCopyClipLower;
+                out.CopyRect = CtrPlacedElementPresentedRect(
+                    {kFileInfoCopyClipLower, cardViewport, "file_info_card", cardPresentedShift},
+                    wideFactor);
+            }
+            if (!out.HasErase) {
+                out.HasErase = true;
+                out.EraseLower = kFileInfoEraseClipLower;
+                out.EraseRect = CtrPlacedElementPresentedRect(
+                    {kFileInfoEraseClipLower, cardViewport, "file_info_card", cardPresentedShift},
+                    wideFactor);
+            }
+        }
+    }
+
+    void EmitPendingDirStep(ThreeDsRecomp::Input::InputFrame& input,
+                            int highlightedSlot,
+                            bool guestRefreshWillConsume,
+                            uint32_t maskUp,
+                            uint32_t maskDown,
+                            uint32_t maskDirections) noexcept {
+        if (mPendingDirSteps == 0) return;
+        if (mDirStepGapRemaining > 0U) {
+            if (highlightedSlot >= 0 && highlightedSlot == mDesiredNativeSlot) {
+                mPendingDirSteps = 0;
+                mDirStepHoldRemaining = 0U;
+                mDirStepGapRemaining = 0U;
+                mLastKnownFileSelectSlot = mDesiredNativeSlot;
+                return;
+            }
+            input.Hid.Buttons &= ~maskDirections;
+            input.Hid.CirclePadX = 0;
+            input.Hid.CirclePadY = 0;
+            if (guestRefreshWillConsume) {
+                --mDirStepGapRemaining;
+                if (mDirStepGapRemaining == 0U && mPendingDirSteps != 0) {
+                    mDirStepHoldRemaining = kDirStepHoldRefreshes;
+                }
+            }
+            return;
+        }
+        if (mDirStepHoldRemaining > 0U) {
+            input.Hid.Buttons &= ~maskDirections;
+            input.Hid.Buttons |= (mPendingDirSteps > 0) ? maskDown : maskUp;
+            input.Hid.CirclePadX = 0;
+            input.Hid.CirclePadY = 0;
+            if (guestRefreshWillConsume) {
+                --mDirStepHoldRemaining;
+                if (mDirStepHoldRemaining == 0U) {
+                    mPendingDirSteps += (mPendingDirSteps > 0) ? -1 : 1;
+                    if (mPendingDirSteps != 0) {
+                        mDirStepGapRemaining = kDirStepGapRefreshes;
+                    } else {
+                        mLastKnownFileSelectSlot = mDesiredNativeSlot;
+                    }
+                }
+            }
+        }
+    }
     static void IncludeRect(CtrLowerScreenRect& dst, const CtrLowerScreenRect& src) noexcept {
         if (!src.Valid()) return;
         if (!dst.Valid()) {
@@ -339,70 +745,25 @@ class CtrDockedTouchNav {
                           bool leftEdge, bool rightEdge, bool upEdge, bool downEdge,
                           bool aEdge, bool bEdge, bool bHeld,
                           uint32_t maskB,
+                          uint32_t maskUp,
+                          uint32_t maskDown,
                           uint32_t maskDirections,
                           bool openGuardActive,
                           ConsumeFn&& consumeNav) noexcept {
-        struct SlotInfo {
-            bool Present = false;
-            CtrLowerScreenRect LowerBounds{};
-            CtrLowerScreenRect PresentedRect{};
-        };
-        std::array<SlotInfo, 3> slots{};
-        std::array<int, 3> rightBracketCounts{};
-        std::array<int, 3> leftBracketCounts{};
-
-        const auto slotForY = [](float cy) noexcept -> int {
-            if (cy < 72.0F) return 0;
-            if (cy < 136.0F) return 1;
-            return 2;
-        };
-
-        for (const auto& elem : placed) {
-            if (elem.Rule != "file_rows" || !elem.Bounds.Valid()) continue;
-            const auto& b = elem.Bounds;
-            const float w = b.Width();
-            const float h = b.Height();
-            const float cy = b.CenterY();
-            if (cy < 0.0F || cy > 208.0F) continue;
-            const int slot = slotForY(cy);
-
-            if (b.Left < 20.0F && b.Right <= 46.0F &&
-                w >= 24.0F && w <= 42.0F && h >= 24.0F && h <= 42.0F) {
-                auto& info = slots[static_cast<size_t>(slot)];
-                info.Present = true;
-                IncludeRect(info.LowerBounds, b);
-                IncludeRect(info.PresentedRect, CtrPlacedElementPresentedRect(elem, wideFactor));
-                continue;
-            }
-
-            if (w >= 10.0F && w <= 24.0F && h >= 10.0F && h <= 24.0F) {
-                const float slotTop = 8.0F + static_cast<float>(slot) * 64.0F;
-                const float slotBottom = slotTop + 64.0F;
-                const bool nearVertEdge =
-                    (b.Top <= slotTop + 20.0F) || (b.Bottom >= slotBottom - 20.0F);
-                if (nearVertEdge) {
-                    if (b.Left >= 290.0F && b.Right <= 326.0F) {
-                        ++rightBracketCounts[static_cast<size_t>(slot)];
-                    } else if (b.Left >= 34.0F && b.Right <= 62.0F) {
-                        ++leftBracketCounts[static_cast<size_t>(slot)];
-                    }
-                }
-            }
-        }
-
-        int firstPopulated = -1;
-        for (int s = 0; s < 3; ++s) {
-            if (slots[static_cast<size_t>(s)].Present) {
-                firstPopulated = s;
-                break;
-            }
-        }
+        FileSelectLayout layout{};
+        ExtractFileSelectLayout(placed, wideFactor, layout);
+        const auto& slots = layout.Slots;
+        const int firstPopulated = layout.FirstPopulated;
+        const int highlightedSlot = layout.HighlightedSlot;
 
         if (firstPopulated < 0) {
             mFileSelectActive = false;
             mTarget = Target::None;
             mFocusRect.reset();
             mPulseSeconds = 0.0F;
+            mPendingDirSteps = 0;
+            mDirStepHoldRemaining = 0U;
+            mDirStepGapRemaining = 0U;
             if (openGuardActive) {
                 // During the post-tap open-guard (e.g. Details [i] slide-in or
                 // FileInfo Copy -> Copy-destination transition), swallow nav
@@ -422,24 +783,10 @@ class CtrDockedTouchNav {
             return false;
         }
 
-        int highlightedSlot = -1;
-        int bestCount = 0;
-        for (int s = 0; s < 3; ++s) {
-            if (rightBracketCounts[static_cast<size_t>(s)] > bestCount) {
-                bestCount = rightBracketCounts[static_cast<size_t>(s)];
-                highlightedSlot = s;
-            }
-        }
-        if (highlightedSlot < 0) {
-            for (int s = 0; s < 3; ++s) {
-                if (leftBracketCounts[static_cast<size_t>(s)] > bestCount) {
-                    bestCount = leftBracketCounts[static_cast<size_t>(s)];
-                    highlightedSlot = s;
-                }
-            }
-        }
-
         if (!mFileSelectActive) {
+            if (highlightedSlot >= 0) {
+                mLastKnownFileSelectSlot = highlightedSlot;
+            }
             if (openGuardActive) {
                 consumeNav(0U);
                 mTarget = Target::None;
@@ -455,10 +802,21 @@ class CtrDockedTouchNav {
                 input.Hid.CirclePadX = 0;
                 input.Hid.CirclePadY = 0;
             }
+            if (mPendingDirSteps != 0) {
+                EmitPendingDirStep(input, highlightedSlot, guestRefreshWillConsume,
+                                   maskUp, maskDown, maskDirections);
+                mTarget = Target::None;
+                mFocusRect.reset();
+                mPulseSeconds = 0.0F;
+                return EmitPendingTap(input, guestRefreshWillConsume);
+            }
             if (leftEdge && !rightEdge && !mSwallowDirUntilRelease) {
+                const int nativeSlot =
+                    (highlightedSlot >= 0) ? highlightedSlot : mLastKnownFileSelectSlot;
+                mFileSelectNativeSlot = nativeSlot;
                 const int chosen =
-                    (highlightedSlot >= 0 && slots[static_cast<size_t>(highlightedSlot)].Present)
-                        ? highlightedSlot
+                    (nativeSlot >= 0 && slots[static_cast<size_t>(nativeSlot)].Present)
+                        ? nativeSlot
                         : firstPopulated;
                 mFileSelectActive = true;
                 mDismissedByTouch = false;
@@ -496,6 +854,19 @@ class CtrDockedTouchNav {
                 mOpenGuardRefreshes = 0U;
             }
             consumeNav(0U);
+            // Moving Right from the left Details column lands on the vertically
+            // aligned Save slot (Top -> Save A, Middle -> Save B, Bottom -> Save C)
+            // by stepping the native Save cursor from mFileSelectNativeSlot to currentSlot.
+            if (rightEdge) {
+                mDesiredNativeSlot = currentSlot;
+                if (mFileSelectNativeSlot >= 0 && currentSlot != mFileSelectNativeSlot) {
+                    mPendingDirSteps = currentSlot - mFileSelectNativeSlot;
+                    mDirStepHoldRemaining = kDirStepHoldRefreshes;
+                    mDirStepGapRemaining = 0U;
+                    EmitPendingDirStep(input, -1, guestRefreshWillConsume,
+                                       maskUp, maskDown, maskDirections);
+                }
+            }
             return EmitPendingTap(input, guestRefreshWillConsume);
         }
 
@@ -540,88 +911,15 @@ class CtrDockedTouchNav {
                         ConsumeFn&& consumeNav) noexcept {
         // FileInfo is strictly touch-driven on 3DS: always consume D-pad/stick/
         // A/B on every return path so inputs never leak to FileSelect underneath.
-        constexpr CtrLowerScreenRect kCopyClipLower{5.0F, 5.0F, 155.0F, 45.0F};
-        constexpr CtrLowerScreenRect kEraseClipLower{165.0F, 5.0F, 315.0F, 45.0F};
-        constexpr CtrLowerScreenRect kMiiClipLower{32.0F, 63.0F, 113.0F, 144.0F};
-        constexpr CtrLowerScreenRect kBackClipLower{2.0F, 193.0F, 49.0F, 238.0F};
-
-        bool hasCopy = false;
-        bool hasErase = false;
-        bool hasMii = false;
-        bool hasBack = false;
-        bool hasCardViewport = false;
-        CtrSingleScreenViewport cardViewport{};
-        float cardPresentedShift = 0.0F;
-        CtrLowerScreenRect copyLower{};
-        CtrLowerScreenRect eraseLower{};
-        CtrLowerScreenRect miiLower{};
-        CtrLowerScreenRect copyRect{};
-        CtrLowerScreenRect eraseRect{};
-        CtrLowerScreenRect miiRect{};
-        CtrLowerScreenRect backRect{};
-
-        for (const auto& elem : placed) {
-            if (!elem.Bounds.Valid()) continue;
-            const auto& b = elem.Bounds;
-            if (elem.Rule == "file_info_card") {
-                hasCardViewport = true;
-                cardViewport = elem.Viewport;
-                cardPresentedShift = elem.PresentedShift;
-                if (b.Bottom <= 54.0F &&
-                    b.Width() >= 150.0F && b.Width() <= 200.0F &&
-                    b.Height() >= 36.0F && b.Height() <= 54.0F) {
-                    const bool isCopy = b.CenterX() < 160.0F;
-                    const CtrLowerScreenRect clipped =
-                        ClipLowerRect(b, isCopy ? kCopyClipLower : kEraseClipLower);
-                    const CtrSingleScreenPlacedElement projectedElem{
-                        clipped, elem.Viewport, elem.Rule, elem.PresentedShift};
-                    const CtrLowerScreenRect presented =
-                        CtrPlacedElementPresentedRect(projectedElem, wideFactor);
-                    if (isCopy) {
-                        hasCopy = true;
-                        IncludeRect(copyLower, clipped);
-                        IncludeRect(copyRect, presented);
-                    } else {
-                        hasErase = true;
-                        IncludeRect(eraseLower, clipped);
-                        IncludeRect(eraseRect, presented);
-                    }
-                } else if (b.Width() >= 115.0F && b.Width() <= 140.0F &&
-                           b.Height() >= 115.0F && b.Height() <= 140.0F &&
-                           std::fabs(b.CenterX() - 74.0F) <= 16.0F &&
-                           std::fabs(b.CenterY() - 94.0F) <= 16.0F) {
-                    const CtrLowerScreenRect clipped = ClipLowerRect(b, kMiiClipLower);
-                    const CtrSingleScreenPlacedElement projectedMii{
-                        clipped, elem.Viewport, elem.Rule, elem.PresentedShift};
-                    hasMii = true;
-                    IncludeRect(miiLower, clipped);
-                    IncludeRect(miiRect, CtrPlacedElementPresentedRect(projectedMii, wideFactor));
-                }
-            } else if (elem.Rule == "file_back") {
-                const CtrLowerScreenRect clipped = ClipLowerRect(b, kBackClipLower);
-                const CtrSingleScreenPlacedElement projectedBack{
-                    clipped, elem.Viewport, elem.Rule, elem.PresentedShift};
-                hasBack = true;
-                IncludeRect(backRect, CtrPlacedElementPresentedRect(projectedBack, wideFactor));
-            }
-        }
-
-        if (hasCardViewport) {
-            if (!hasCopy) {
-                hasCopy = true;
-                copyLower = kCopyClipLower;
-                copyRect = CtrPlacedElementPresentedRect(
-                    {kCopyClipLower, cardViewport, "file_info_card", cardPresentedShift},
-                    wideFactor);
-            }
-            if (!hasErase) {
-                hasErase = true;
-                eraseLower = kEraseClipLower;
-                eraseRect = CtrPlacedElementPresentedRect(
-                    {kEraseClipLower, cardViewport, "file_info_card", cardPresentedShift},
-                    wideFactor);
-            }
-        }
+        FileInfoLayout layout{};
+        ExtractFileInfoLayout(placed, wideFactor, layout);
+        const bool hasCopy = layout.HasCopy;
+        const bool hasErase = layout.HasErase;
+        const bool hasMii = layout.HasMii;
+        const bool hasBack = layout.HasBack;
+        const auto& copyLower = layout.CopyLower;
+        const auto& eraseLower = layout.EraseLower;
+        const auto& miiLower = layout.MiiLower;
 
         const bool hasTopButtons = hasCopy || hasErase;
         // Never auto-focus Back before the FileInfo card / top buttons arrive:
@@ -650,13 +948,7 @@ class CtrDockedTouchNav {
         };
 
         const auto rectFor = [&](Target t) noexcept -> std::optional<CtrLowerScreenRect> {
-            switch (t) {
-            case Target::FileInfoCopy: return copyRect;
-            case Target::FileInfoErase: return eraseRect;
-            case Target::FileInfoMii: return miiRect;
-            case Target::FileInfoBack: return backRect;
-            default: return std::nullopt;
-            }
+            return layout.RectFor(t);
         };
 
         if (mDismissedByTouch) {
@@ -947,6 +1239,13 @@ class CtrDockedTouchNav {
     bool mSwallowBUntilRelease = false;
     bool mSwallowDirUntilRelease = false;
     uint8_t mOpenGuardRefreshes = 0U;
+    int mLastKnownFileSelectSlot = -1;
+    int mFileSelectNativeSlot = -1;
+    int mDesiredNativeSlot = -1;
+    int mPendingDirSteps = 0;
+    uint8_t mDirStepHoldRemaining = 0U;
+    uint8_t mDirStepGapRemaining = 0U;
+    bool mPrevTouchPressed = false;
     bool mPrevLeft = false;
     bool mPrevRight = false;
     bool mPrevUp = false;

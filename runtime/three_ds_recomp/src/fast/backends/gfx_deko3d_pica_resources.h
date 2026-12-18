@@ -439,6 +439,11 @@ class PicaResources {
         uint64_t Frame = 0;
     };
 
+    struct RetiredStaging {
+        DkMemBlock Block = nullptr;
+        uint64_t LastUsedFrame = 0;
+    };
+
     void InvalidateGeometryL1() noexcept {
         mGeometryL1.fill({});
     }
@@ -537,6 +542,7 @@ class PicaResources {
     uint64_t mNextGeometryRevision = 1U;
     std::vector<RetiredGeometry> mRetiredGeometry;
     std::vector<RetiredImage> mRetiredImages;
+    std::vector<RetiredStaging> mRetiredStaging;
     uint64_t mDedicatedGeometryBytes = 0;
     std::vector<Sm3dl::PicaNriSourceVertexStream> mScratchStreams;
     std::vector<Sm3dl::PicaNriSourceVertexAttribute> mScratchAttributes;
@@ -581,6 +587,8 @@ class PicaResources {
     std::array<FragmentGenFastEntry, kFragmentGenFastSlots> mFragmentGenFast{};
     PicaResourceStats mStats{};
 };
+
+[[nodiscard]] bool IsPica2dUiOrArtworkDraw(const GfxNativePicaDrawView& draw) noexcept;
 
 } // namespace Fast::Deko3d
 #endif

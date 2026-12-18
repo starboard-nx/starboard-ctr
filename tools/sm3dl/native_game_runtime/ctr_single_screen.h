@@ -44,6 +44,8 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -86,6 +88,57 @@ struct CtrTitleParallaxConfig {
 //   "sway" / "gentle"  -> gentle centered sway (0.35x, latched once per frame)
 //   "<positive float>" -> custom sway amplitude clamped to [0, 1.5]
 [[nodiscard]] CtrTitleParallaxConfig ParseCtrTitleParallaxConfig(std::string_view text) noexcept;
+
+inline constexpr float kStarMedalPulseDurationMs = 260.0F;
+
+// Sub-pixel scale curve for a repeat collectible-medal HUD pulse: peaks at
+// 1.32x with fast attack / smooth settle over 260 ms, clamping to 1.0 outside
+// (0, 260) and on NaN/Inf even under -ffast-math.
+[[nodiscard]] inline float ComputeStarMedalPulseScale(float elapsedMs) noexcept {
+    const uint32_t bits = std::bit_cast<uint32_t>(elapsedMs);
+    if ((bits & 0x7F800000U) == 0x7F800000U) {
+        return 1.0F;
+    }
+    if (elapsedMs <= 0.0F || elapsedMs >= kStarMedalPulseDurationMs) {
+        return 1.0F;
+    }
+    constexpr float kPi = 3.14159265358979323846F;
+    const float t = elapsedMs / kStarMedalPulseDurationMs;
+    return 1.0F + 0.32F * std::sin(kPi * std::pow(t, 0.75F));
+}
+
+struct CtrStarMedalSlotRect {
+    float ClipLeft = 0.0F;
+    float ClipRight = 0.0F;
+    float CenterX = 0.0F;
+    float CenterY = 21.5F;
+};
+
+struct CtrStarMedalSlots {
+    std::array<CtrStarMedalSlotRect, 3> Slots{};
+    uint8_t Count = 0U;
+};
+
+// Computes horizontal slot clips and scale centers in 320x240 lower-screen
+// pixels from the measured width of the medal counter draw (1, 2, or 3 slots).
+[[nodiscard]] constexpr CtrStarMedalSlots ComputeCtrStarMedalSlots(float boundsWidth) noexcept {
+    constexpr float kCenterY = 21.5F;
+    CtrStarMedalSlots out{};
+    if (boundsWidth >= 74.0F) {
+        out.Count = 3U;
+        out.Slots[0] = {105.0F, 145.0F, 130.0F, kCenterY};
+        out.Slots[1] = {145.0F, 175.0F, 160.0F, kCenterY};
+        out.Slots[2] = {175.0F, 213.0F, 190.0F, kCenterY};
+    } else if (boundsWidth > 38.0F) {
+        out.Count = 2U;
+        out.Slots[0] = {105.0F, 160.0F, 145.0F, kCenterY};
+        out.Slots[1] = {160.0F, 213.0F, 175.0F, kCenterY};
+    } else {
+        out.Count = 1U;
+        out.Slots[0] = {105.0F, 213.0F, 160.0F, kCenterY};
+    }
+    return out;
+}
 
 struct CtrHudViewportLinear {
     bool Active = false;
@@ -701,7 +754,14 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     // The projection row of clip y (the presented horizontal axis) of a lower
     // draw's vertex program, for the frame copy of config/fade_capture; false
     // when the program's projection was not found.
+    bool FindLowerProjectionFirstRow(const DrawView& draw, uint8_t& firstRow) const;
     bool FindLowerClipYRow(const DrawView& draw, uint8_t& row) const;
+    void PollStarMedalPulseEvents(std::chrono::steady_clock::time_point now) noexcept;
+    uint64_t mLastStarMedalEvent = 0U;
+    std::array<std::chrono::steady_clock::time_point, 3> mStarMedalPulseStart{};
+    std::array<bool, 3> mStarMedalPulseActive{};
+    std::chrono::steady_clock::time_point mStarMedalPassNow{};
+    bool mStarMedalPolledThisPass = false;
     // Texture memory the title filled with raw copies of a rendered target
     // (screen wipes sample it): start address and byte count.
     std::array<std::pair<uint32_t, uint32_t>, 8> mRawCopyOutputs{};

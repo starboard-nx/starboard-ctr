@@ -638,16 +638,19 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // Transforms a 4-row perspective projection block (firstRow..firstRow+3)
     // in the next submitted draw's vertex float uniforms:
     //   row[firstRow + 0] = row[firstRow + 0] * scaleRow0 + pitchAddRow0FromRow3 * row[firstRow + 3]
-    //   row[firstRow + 1] = row[firstRow + 1] * scaleRow1
-    // Used for optional course camera zoom and vertical frustum tilt while
-    // leaving the single-row fast path untouched at default settings.
+    //   row[firstRow + 1] = row[firstRow + 1] * scaleRow1 + biasAddRow1FromRow3 * row[firstRow + 3]
+    // Used for optional course camera zoom, vertical frustum tilt, and
+    // sub-pixel HUD pulse transforms while leaving the single-row fast path
+    // untouched at default settings.
     void TransformNextDrawProjectionRows(uint8_t firstRow, float scaleRow0,
                                          float pitchAddRow0FromRow3,
-                                         float scaleRow1) noexcept {
+                                         float scaleRow1,
+                                         float biasAddRow1FromRow3 = 0.0F) noexcept {
         mNextDrawProjFirstRow = firstRow;
         mNextDrawProjScaleRow0 = scaleRow0;
         mNextDrawProjPitchRow0 = pitchAddRow0FromRow3;
         mNextDrawProjScaleRow1 = scaleRow1;
+        mNextDrawProjBiasRow1 = biasAddRow1FromRow3;
         mNextDrawOverrideMask |= kOverrideProjectionRows;
     }
     // The next submitted draw has these values added to its vertex shader's
@@ -1045,6 +1048,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     float mNextDrawProjScaleRow0 = 1.0F;
     float mNextDrawProjPitchRow0 = 0.0F;
     float mNextDrawProjScaleRow1 = 1.0F;
+    float mNextDrawProjBiasRow1 = 0.0F;
     std::array<std::array<uint64_t, 2>, 4> mNextDrawScaledComponents{};
     float mNextDrawComponentScale = 1.0F;
     std::array<float, 4> mNextDrawBlendDim{1.0F, 1.0F, 1.0F, 1.0F};

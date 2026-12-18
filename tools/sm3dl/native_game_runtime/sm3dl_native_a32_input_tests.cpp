@@ -1,4 +1,5 @@
 #include "sm3dl_native_controller_tap_latch.h"
+#include "sm3dl_native_hid_edge_capture.h"
 #include "sm3dl_native_a32_input.h"
 #include "sm3dl_native_input_frame_delay.h"
 #include "sm3dl_native_input_latency.h"
@@ -216,25 +217,48 @@ void TestSingleScreenInput() {
         }
     }
     {
-        // Controller tap latch: presses of the selected controller only,
-        // triggers past the threshold, cleared by Take.
+        // Controller tap latch: presses and releases of the selected controller
+        // only, triggers past the threshold with release tracking, cleared by Take.
         ControllerTapLatch taps;
         taps.ObserveButtonDown(3, 1);
-        Require(taps.Peek() == 0U, "tap latch recorded a press before a controller was selected");
+        taps.ObserveButtonUp(3, 1);
+        Require(taps.Peek() == 0U && taps.PeekReleases() == 0U,
+                "tap latch recorded an edge before a controller was selected");
         taps.SetController(3, 6000);
         taps.ObserveButtonDown(4, 1);
-        Require(taps.Peek() == 0U, "tap latch recorded another controller's press");
+        taps.ObserveButtonUp(4, 1);
+        Require(taps.Peek() == 0U && taps.PeekReleases() == 0U,
+                "tap latch recorded another controller's edge");
         taps.ObserveButtonDown(3, 1);
         taps.ObserveButtonDown(3, 15);
         taps.ObserveTrigger(3, true, 5000);
         Require(ControllerTapLatch::Has(taps.Peek(), 1) && !ControllerTapLatch::Has(taps.Peek(), 0) &&
-                    !ControllerTapLatch::Has(taps.Peek(), ControllerTapLatch::kLeftTrigger),
+                    !ControllerTapLatch::Has(taps.Peek(), ControllerTapLatch::kLeftTrigger) &&
+                    taps.PeekReleases() == 0U,
                 "tap latch: B, an invalid button or a light trigger");
         taps.ObserveTrigger(3, false, 7000);
+        taps.ObserveButtonUp(3, 1);
+        taps.ObserveTrigger(3, false, 6500); // still above threshold -> no release
+        Require(ControllerTapLatch::Has(taps.PeekReleases(), 1) &&
+                    !ControllerTapLatch::Has(taps.PeekReleases(), ControllerTapLatch::kRightTrigger),
+                "tap latch release tracking must observe button-up without false trigger release");
+        taps.ObserveTrigger(3, false, 4000); // crossed below threshold -> release recorded
         const uint32_t taken = taps.Take();
-        Require(ControllerTapLatch::Has(taken, 1) && ControllerTapLatch::Has(taken, ControllerTapLatch::kRightTrigger),
+        const uint32_t takenReleases = taps.TakeReleases();
+        Require(ControllerTapLatch::Has(taken, 1) &&
+                    ControllerTapLatch::Has(taken, ControllerTapLatch::kRightTrigger),
                 "tap latch lost a press");
-        Require(taps.Peek() == 0U, "tap latch not cleared by Take");
+        Require(ControllerTapLatch::Has(takenReleases, 1) &&
+                    ControllerTapLatch::Has(takenReleases, ControllerTapLatch::kRightTrigger),
+                "tap latch lost a release");
+        Require(taps.Peek() == 0U && taps.PeekReleases() == 0U,
+                "tap latch not cleared by Take/TakeReleases");
+        // Switching controllers clears stale edges cleanly.
+        taps.ObserveButtonDown(3, 2);
+        taps.ObserveButtonUp(3, 2);
+        taps.SetController(9, 6000);
+        Require(taps.Peek() == 0U && taps.PeekReleases() == 0U,
+                "controller switch must clear stale tap/release edges");
     }
     Require(sm3dl.CrouchJumpBuffer && fallback.CrouchJumpBuffer,
             "crouch-jump buffer must be on for the SM3DL profile");
@@ -298,27 +322,35 @@ void TestSingleScreenInput() {
         reset.Observe(false, 10.0, 0.0);
         Require(reset.NextDelayMs() == 0.0, "a pass that is not a pair resets the frame delay");
 
-        // Multi-bucket InputFrameDelay: all 4 cadence buckets track independent
-        // sliding windows, bucket caps, and isolated 60-pass backoff cooldowns.
+        // Multi-bucket InputFrameDelay Stage 1: all 4 cadence buckets track
+        // independent sliding windows with 1.5 ms margin, 12.0 ms cap, soft
+        // vs hard two-tier backoff, and 30-pass cooldown isolation.
         using Bucket = InputFrameDelay::CadenceBucket;
+        using Headroom = InputFrameDelay::RenderHeadroomSample;
+        Require(InputFrameDelay::kMarginMs == 1.5 &&
+                    InputFrameDelay::kCapMs == 12.0 &&
+                    InputFrameDelay::kSingleStepCapMs == 12.0 &&
+                    InputFrameDelay::kHardNearMissMs == 0.25 &&
+                    InputFrameDelay::kSoftNearMissMs == 1.25 &&
+                    InputFrameDelay::kCooldownPasses == 30U,
+                "InputFrameDelay Stage 1 constants mismatch");
         InputFrameDelay multi;
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
             multi.Observe(11.0, Bucket::Pair);
             multi.Observe(Bucket::SingleStep, 6.5, 0.0);
-            multi.Observe(14.0, Bucket::SingleNonStep);
-            multi.Observe(Bucket::Native30, 12.0, 1.0);
+            multi.Observe(12.5, Bucket::SingleNonStep);
+            multi.Observe(Bucket::Native30, 10.0, 1.0);
         }
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - 8.0) < 1e-9,
-                "Pair bucket reports independent slack minus margin");
-        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 3.5) < 1e-9,
-                "SingleStep bucket reports slack below its conservative cap");
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - 9.5) < 1e-9,
+                "Pair bucket reports independent slack minus 1.5 ms margin");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 5.0) < 1e-9,
+                "SingleStep bucket reports slack minus 1.5 ms margin");
         Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - 11.0) < 1e-9,
                 "SingleNonStep bucket tracks independent slack without resetting Pair");
-        Require(std::fabs(multi.DelayMs(Bucket::Native30) - 10.0) < 1e-9,
+        Require(std::fabs(multi.DelayMs(Bucket::Native30) - 9.5) < 1e-9,
                 "Native30 bucket counts applied delay into its independent window");
 
-        // SingleStep is conservatively capped at 5.0 ms while Pair, SingleNonStep,
-        // and Native30 allow up to 12.0 ms.
+        // All four cadence buckets cap at 12.0 ms in Stage 1.
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
             multi.Observe(30.0, Bucket::Pair);
             multi.Observe(30.0, Bucket::SingleStep);
@@ -328,33 +360,114 @@ void TestSingleScreenInput() {
         Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
                 "Pair bucket caps at 12 ms");
         Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
-                          InputFrameDelay::kSingleStepCapMs) < 1e-9 &&
-                    InputFrameDelay::kSingleStepCapMs == 5.0,
-                "SingleStep bucket caps conservatively at 5 ms");
+                          InputFrameDelay::kSingleStepCapMs) < 1e-9,
+                "SingleStep bucket caps at 12 ms");
         Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - InputFrameDelay::kCapMs) < 1e-9,
                 "SingleNonStep bucket caps at 12 ms");
         Require(std::fabs(multi.DelayMs(Bucket::Native30) - InputFrameDelay::kCapMs) < 1e-9,
                 "Native30 bucket caps at 12 ms");
 
-        // Backoff isolation: a near miss (< 1.0 ms) on SingleStep triggers a
-        // 60-pass cooldown ONLY on SingleStep; all other buckets stay untouched.
-        multi.Observe(0.4, Bucket::SingleStep);
+        // Soft near-miss (0.25 <= wait < 1.25): proportional step-down clamping
+        // the window to observed slack without oscillating to 0.0 ms.
+        multi.Observe(Bucket::SingleStep, 0.75, 8.0); // slack = 8.75 -> delay steps down to 7.25 ms
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 7.25) < 1e-9,
+                "SingleStep soft near-miss must step down proportionally without dropping to zero");
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
+                "SingleStep soft near-miss does not disturb other buckets");
+
+        // Hard near-miss (< 0.25 ms) on SingleStep triggers instant drop to 0.0
+        // and cooldown ONLY on SingleStep; all other buckets stay untouched.
+        multi.Observe(0.20, Bucket::SingleStep);
         Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
-                "SingleStep near miss immediately drops SingleStep delay to zero");
+                "SingleStep hard near-miss immediately drops SingleStep delay to zero");
         Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9 &&
                     std::fabs(multi.DelayMs(Bucket::SingleNonStep) - InputFrameDelay::kCapMs) < 1e-9 &&
                     std::fabs(multi.DelayMs(Bucket::Native30) - InputFrameDelay::kCapMs) < 1e-9,
-                "SingleStep backoff does not disturb Pair, SingleNonStep, or Native30");
+                "SingleStep hard backoff does not disturb Pair, SingleNonStep, or Native30");
 
-        for (uint32_t pass = 0; pass + 1U < InputFrameDelay::kCooldownPasses; ++pass) {
-            multi.Observe(10.0, Bucket::SingleStep);
+        const size_t recoveryPasses =
+            std::max<size_t>(InputFrameDelay::kCooldownPasses, InputFrameDelay::kWindow);
+        for (size_t pass = 0; pass + 1U < recoveryPasses; ++pass) {
+            multi.Observe(14.0, Bucket::SingleStep);
             Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
-                    "SingleStep remains at zero throughout 60-pass cooldown");
+                    "SingleStep remains at zero until cooldown and window recover");
         }
-        multi.Observe(10.0, Bucket::SingleStep);
+        multi.Observe(14.0, Bucket::SingleStep);
         Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
                           InputFrameDelay::kSingleStepCapMs) < 1e-9,
-                "SingleStep resumes cleanly once 60-pass cooldown expires");
+                "SingleStep resumes cleanly once 30-pass cooldown and 32-pass window finish");
+
+        // Stage 2 cross-boundary closed-loop controller:
+        // Ramps up to +5.0 ms when TailFence finishes before swap and render
+        // headroom exists, does not falsely trip Stage 1 hard-backoff when
+        // submitWaitMs == 0 during intentional crossing, and instantly zeroes
+        // Stage 2 in 1 frame on any unsafe render sample while keeping Stage 1 intact.
+        {
+            InputFrameDelay cross;
+            Require(cross.CrossBoundaryEnabled(), "Stage 2 cross-boundary enabled by default");
+            const Headroom healthy{0.0, 9.0, 8.0, true, false};
+            for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+                cross.Observe(Bucket::SingleStep, 11.5, 0.0); // Stage 1 = 10.0 ms
+                cross.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+            }
+            Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 10.0) < 1e-9,
+                    "Stage 1 reaches 10.0 ms");
+            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 5.0) < 1e-9,
+                    "Stage 2 ramps up to +5.0 ms cap when GPU and render headroom are healthy");
+            Require(std::fabs(cross.DelayMs(Bucket::SingleStep) - 15.0) < 1e-9,
+                    "Total delay combines Stage 1 + Stage 2");
+
+            // Total delay caps cleanly at 16.0 ms when Stage 1 = 12.0 + Stage 2 = 5.0.
+            InputFrameDelay capped;
+            for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+                capped.Observe(Bucket::Native30, 15.0, 0.0);
+                capped.ObserveRenderHeadroom(Bucket::Native30, healthy);
+            }
+            Require(std::fabs(capped.Stage1DelayMs(Bucket::Native30) - 12.0) < 1e-9 &&
+                        std::fabs(capped.CrossBoundaryDelayMs(Bucket::Native30) - 5.0) < 1e-9 &&
+                        std::fabs(capped.DelayMs(Bucket::Native30) - 16.0) < 1e-9,
+                    "Stage 1 + Stage 2 total delay caps at 16.0 ms");
+
+            // During normal cross-boundary operation, submitWaitMs == 0.0 while
+            // applied == 15.0, expectedCross == 5.0, renderIdleMs == 3.5:
+            // effectiveWait = 0 + 5.0 - 3.5 = 1.5 >= 1.25 (healthy) and
+            // slack = 0 + 15.0 - 3.5 = 11.5 (Stage 1 stays 10.0 ms, zero false backoff!).
+            for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+                cross.Observe(Bucket::SingleStep, 0.0, 15.0, 5.0, 3.5);
+                cross.ObserveRenderHeadroom(Bucket::SingleStep, {3.5, 5.5, 4.5, true, false});
+            }
+            Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 10.0) < 1e-9 &&
+                        std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 5.0) < 1e-9 &&
+                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 15.0) < 1e-9,
+                    "Stage 2 crossing D_{K-1} must not falsely trigger Stage 1 hard-backoff");
+
+            // Disabling cross-boundary zeroes Stage 2 immediately while preserving Stage 1.
+            cross.SetCrossBoundaryEnabled(false);
+            Require(cross.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 10.0) < 1e-9,
+                    "SetCrossBoundaryEnabled(false) disables Stage 2 while keeping Stage 1");
+            cross.SetCrossBoundaryEnabled(true);
+            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 5.0) < 1e-9,
+                    "SetCrossBoundaryEnabled(true) restores Stage 2");
+
+            // Each unsafe render condition must zero Stage 2 in 1 frame while
+            // preserving Stage 1 intact.
+            const std::array<Headroom, 4> unsafeSamples{{
+                {3.5, 5.5, 4.5, false, false}, // TailFence late (!GpuFinishedBeforeSwap)
+                {3.5, 5.5, 4.5, true, true},   // DeadlineMissed
+                {3.5, 1.4, 4.5, true, false},  // PacerWaitMs < 1.5
+                {3.5, 5.5, 1.4, true, false},  // GpuWallSlackMs < 1.5
+            }};
+            for (const auto& bad : unsafeSamples) {
+                InputFrameDelay testCross = cross;
+                testCross.ObserveRenderHeadroom(Bucket::SingleStep, bad);
+                Require(testCross.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "unsafe render headroom sample must instantly zero Stage 2");
+                Require(std::fabs(testCross.Stage1DelayMs(Bucket::SingleStep) - 10.0) < 1e-9 &&
+                            std::fabs(testCross.DelayMs(Bucket::SingleStep) - 10.0) < 1e-9,
+                        "Stage 2 backoff must preserve Stage 1 intact for zero stutter");
+            }
+        }
 
         // Single-bucket Reset clears only the specified bucket; full Reset clears all.
         multi.Reset(Bucket::Native30);
@@ -2050,6 +2163,175 @@ int main(int argc, char** argv) {
 
         tabs.Reset();
         Require(!tabs.AutoModalWaitForClear, "Reset must clear AutoModalWaitForClear");
+    }
+    {
+        // Zero-drop 200 Hz rapid button-mash capture: StepButtonEdgeLatch,
+        // ExtractChronologicalFifoEdges, and MapSwitchNpadButtonsToGamepadMask.
+        const uint32_t y = NativeA32HidButtonMask(NativeA32HidButton::Y);
+        const uint32_t a = NativeA32HidButtonMask(NativeA32HidButton::A);
+        const uint32_t start = NativeA32HidButtonMask(NativeA32HidButton::Start);
+        const uint32_t eligible =
+            (ThreeDsRecomp::Input::kStandardHidButtonMask |
+             ThreeDsRecomp::Input::kExtraHidButtonMask) &
+            ~start;
+
+        // 1. 10 ms tap arriving on SingleNonStep and already released before
+        //    SingleStep: uncommitted on SingleNonStep -> still delivered on SingleStep!
+        {
+            StepButtonEdgeLatch latch;
+            latch.ObservePoll(y); // SingleNonStep poll sees Y pressed
+            Require(latch.ResolveForRefresh(y, eligible) == y,
+                    "SingleNonStep resolves pressed tap as 1");
+            // Do NOT commit on SingleNonStep!
+            latch.ObservePoll(0U); // SingleStep poll: user already released Y
+            const uint32_t stepDelivered = latch.ResolveForRefresh(0U, eligible);
+            Require(stepDelivered == y,
+                    "SingleStep must still deliver brief 10 ms tap observed on SingleNonStep");
+            latch.CommitStep(stepDelivered, eligible);
+            // Next step with Y still released delivers 0 cleanly.
+            latch.ObservePoll(0U);
+            const uint32_t afterStep = latch.ResolveForRefresh(0U, eligible);
+            Require(afterStep == 0U, "released tap clears cleanly on the step after commit");
+            latch.CommitStep(afterStep, eligible);
+        }
+
+        // 2. Sub-16.7 ms FIFO tap ([0, Y, Y, 0]) where physicalNow == 0 at poll time.
+        {
+            StepButtonEdgeLatch latch;
+            FifoEdgeCursor cursor;
+            const std::array<FifoButtonSample, 1> seed{{{100U, 0U}}};
+            (void)ExtractChronologicalFifoEdges(seed, cursor);
+            // Newest-first 4 samples: 104(0), 103(Y), 102(Y), 101(0).
+            const std::array<FifoButtonSample, 4> tapFifo{{
+                {104U, 0U}, {103U, y}, {102U, y}, {101U, 0U},
+            }};
+            const auto extracted = ExtractChronologicalFifoEdges(tapFifo, cursor);
+            Require(extracted.HasSamples && !extracted.DiscontinuityReset &&
+                        extracted.LatestButtons == 0U &&
+                        extracted.RisingEdges == y && extracted.FallingEdges == y &&
+                        extracted.SubFrameCount == 4U &&
+                        extracted.SubFrameSamples[0] == 0U &&
+                        extracted.SubFrameSamples[1] == y &&
+                        extracted.SubFrameSamples[2] == y &&
+                        extracted.SubFrameSamples[3] == 0U,
+                    "FIFO extractor must recover chronological [0, Y, Y, 0] tap edges");
+            latch.ObservePoll(extracted.LatestButtons, extracted.RisingEdges,
+                              extracted.FallingEdges);
+            const uint32_t step1 = latch.ResolveForRefresh(0U, eligible);
+            Require(step1 == y, "sub-16.7 ms FIFO tap must be delivered on the step");
+            latch.CommitStep(step1, eligible);
+            // Next step with a hold must NOT suffer a stale bounce release from the old tap.
+            latch.ObservePoll(y, 0U, 0U);
+            Require(latch.ResolveForRefresh(y, eligible) == y,
+                    "committing a 1 must clear stale tap fall so a subsequent hold does not bounce");
+        }
+
+        // 3. 15 Hz rapid mash (1 -> 0 -> 1 between every step): delivers clean
+        //    alternating Y, 0, Y, 0, Y across 5 consecutive steps with zero drops!
+        {
+            StepButtonEdgeLatch latch;
+            // Step 1: initial press.
+            latch.ObservePoll(y, y, 0U);
+            const uint32_t s1 = latch.ResolveForRefresh(y, eligible);
+            latch.CommitStep(s1, eligible);
+            // Step 2: user released and re-pressed between steps (physicalNow == Y, fall & rise set).
+            latch.ObservePoll(y, y, y);
+            const uint32_t s2 = latch.ResolveForRefresh(y, eligible);
+            latch.CommitStep(s2, eligible);
+            // Step 3: still held (or mashed again) -> immediately delivers Y!
+            latch.ObservePoll(y, 0U, 0U);
+            const uint32_t s3 = latch.ResolveForRefresh(y, eligible);
+            latch.CommitStep(s3, eligible);
+            // Step 4: another 1 -> 0 -> 1 mash between steps -> injects 0 release.
+            latch.ObservePoll(y, y, y);
+            const uint32_t s4 = latch.ResolveForRefresh(y, eligible);
+            latch.CommitStep(s4, eligible);
+            // Step 5: even if user released by Step 5, pending rise still delivers Y!
+            latch.ObservePoll(0U, 0U, y);
+            const uint32_t s5 = latch.ResolveForRefresh(0U, eligible);
+            latch.CommitStep(s5, eligible);
+            Require(s1 == y && s2 == 0U && s3 == y && s4 == 0U && s5 == y,
+                    "15 Hz rapid mash must alternate Y, 0, Y, 0, Y with zero dropped mashes");
+        }
+
+        // 4. Continuous hold (1, 1, 1, 1) untouched, zero release lag, Start passthrough.
+        {
+            StepButtonEdgeLatch latch;
+            for (int step = 0; step < 6; ++step) {
+                const uint32_t raw = a | ((step % 2 == 0) ? start : 0U);
+                latch.ObservePoll(raw);
+                const uint32_t resolved = latch.ResolveForRefresh(raw, eligible);
+                Require(resolved == raw,
+                        "continuous hold must stay 1 and ineligible Start must pass through verbatim");
+                latch.CommitStep(resolved, eligible);
+            }
+            // Immediate release with zero extra lag.
+            latch.ObservePoll(0U);
+            Require(latch.ResolveForRefresh(0U, eligible) == 0U,
+                    "releasing a continuously held button must clear immediately on the same step");
+        }
+
+        // 5. ExtractChronologicalFifoEdges: >4 sample compression & controller-switch reset.
+        {
+            FifoEdgeCursor cursor;
+            const std::array<FifoButtonSample, 1> seed{{{500U, 0U}}};
+            (void)ExtractChronologicalFifoEdges(seed, cursor);
+            // 6 samples (newest-first): 506(A), 505(A), 504(0), 503(Y), 502(Y), 501(0).
+            const std::array<FifoButtonSample, 6> sixSamples{{
+                {506U, a}, {505U, a}, {504U, 0U}, {503U, y}, {502U, y}, {501U, 0U},
+            }};
+            const auto compressed = ExtractChronologicalFifoEdges(sixSamples, cursor);
+            Require(compressed.SubFrameCount == 4U &&
+                        compressed.SubFrameSamples[0] == 0U &&
+                        compressed.SubFrameSamples[1] == y &&
+                        compressed.SubFrameSamples[2] == 0U &&
+                        compressed.SubFrameSamples[3] == a &&
+                        compressed.LatestButtons == a &&
+                        compressed.RisingEdges == (y | a) &&
+                        compressed.FallingEdges == y,
+                    "FIFO compression of >4 samples must preserve transitions and final state");
+            // Same sampling number -> no duplicate edges.
+            const std::array<FifoButtonSample, 1> sameSample{{{506U, a}}};
+            const auto noNew = ExtractChronologicalFifoEdges(sameSample, cursor);
+            Require(noNew.RisingEdges == 0U && noNew.FallingEdges == 0U &&
+                        noNew.LatestButtons == a && !noNew.DiscontinuityReset,
+                    "unchanged sampling number must emit zero edges");
+            // Controller switch: sampling number resets downwards (506 -> 12).
+            const std::array<FifoButtonSample, 2> switched{{
+                {12U, y}, {11U, 0U},
+            }};
+            const auto afterSwitch = ExtractChronologicalFifoEdges(switched, cursor);
+            Require(afterSwitch.DiscontinuityReset && afterSwitch.LatestButtons == y &&
+                        afterSwitch.RisingEdges == y && afterSwitch.FallingEdges == a &&
+                        cursor.LastSamplingNumber == 12U,
+                    "sampling-number decrease (controller switch) must reset cursor safely");
+        }
+
+        // 6. MapSwitchNpadButtonsToGamepadMask exact libnx -> SDL2 GamepadButton bit mapping
+        //    (including crossed L/R <-> ZL/ZR shoulders).
+        {
+            const auto gb = [](ThreeDsRecomp::Input::GamepadButton b) noexcept -> uint32_t {
+                return uint32_t{1U} << static_cast<unsigned>(b);
+            };
+            using GB = ThreeDsRecomp::Input::GamepadButton;
+            Require(MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 0U) == gb(GB::A) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 1U) == gb(GB::B) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 2U) == gb(GB::X) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 3U) == gb(GB::Y) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 4U) == gb(GB::LeftStick) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 5U) == gb(GB::RightStick) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 6U) == gb(GB::LeftTrigger) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 7U) == gb(GB::RightTrigger) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 8U) == gb(GB::LeftShoulder) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 9U) == gb(GB::RightShoulder) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 10U) == gb(GB::Start) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 11U) == gb(GB::Back) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 12U) == gb(GB::DpadLeft) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 13U) == gb(GB::DpadUp) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 14U) == gb(GB::DpadRight) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 15U) == gb(GB::DpadDown),
+                    "Switch Npad button bit mapping mismatch");
+        }
     }
 
     std::error_code ignored;

@@ -1191,6 +1191,8 @@ void CtrSingleScreenComposer::ResetPrediction() {
     mScopeExitHoldFrames = 0U;
     mPublishedScopeHudProgress.store(0.0F, std::memory_order_relaxed);
     mUpperCurtain = {};
+    mStarMedalPulseActive.fill(false);
+    mStarMedalPolledThisPass = false;
     ++mStats.Resets;
 }
 
@@ -1244,6 +1246,13 @@ void CtrSingleScreenComposer::Reset() {
     mUpperIris = {};
     mPrevUpperIris = {};
     mUpperCurtain = {};
+    mStarMedalPulseActive.fill(false);
+    mStarMedalPulseStart = {};
+    mStarMedalPolledThisPass = false;
+    {
+        const auto repeatFn = StarboardCtr::GetTitleHooks().Cheats.RepeatStarMedalEvent;
+        mLastStarMedalEvent = repeatFn != nullptr ? repeatFn() : 0U;
+    }
     mSuppressFileSelectCursor.store(false, std::memory_order_relaxed);
     mUpperPlaced.clear();
 
@@ -4147,12 +4156,11 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     memo.PreserveC7 = preserveWindowBorderC7;
 }
 
-bool CtrSingleScreenComposer::FindLowerClipYRow(const DrawView& draw, uint8_t& row) const {
+bool CtrSingleScreenComposer::FindLowerProjectionFirstRow(const DrawView& draw, uint8_t& firstRow) const {
     // As PlaceUpperDraw: the position output register from the output map,
-    // then the program's projection rows (FindProjectionRows). Only for the
-    // frame copy of a fade (a few draws per second), so not cached.
+    // then the program's projection rows (FindProjectionRows). Only used for
+    // frame copies and active repeat-medal pulses, so not cached.
     constexpr uint16_t kVertexOutputMaskRegister = 0x2BDU;
-    constexpr uint16_t kVertexMainOffsetRegister = 0x2BAU;
     const auto& registers = draw.Registers;
     const auto& shader = draw.VertexShader;
     uint32_t positionRegister = 0xFFU;
@@ -4168,14 +4176,45 @@ bool CtrSingleScreenComposer::FindLowerClipYRow(const DrawView& draw, uint8_t& r
     }
     const size_t words = shader.ProgramWordCount;
     if (positionRegister == 0xFFU || words == 0U || words > shader.Program.size()) return false;
-    (void)kVertexMainOffsetRegister;
     const auto found = FindProjectionRows(
         {shader.Program.data(), words},
         {shader.Swizzles.data(), std::min<size_t>(shader.SwizzleWordCount, shader.Swizzles.size())},
         positionRegister);
     if (!found.Found) return false;
-    row = static_cast<uint8_t>(found.FirstRow + 1U);
+    firstRow = found.FirstRow;
     return true;
+}
+
+bool CtrSingleScreenComposer::FindLowerClipYRow(const DrawView& draw, uint8_t& row) const {
+    uint8_t firstRow = 0;
+    if (!FindLowerProjectionFirstRow(draw, firstRow)) return false;
+    row = static_cast<uint8_t>(firstRow + 1U);
+    return true;
+}
+
+void CtrSingleScreenComposer::PollStarMedalPulseEvents(std::chrono::steady_clock::time_point now) noexcept {
+    const auto pollFn = StarboardCtr::GetTitleHooks().Cheats.RepeatStarMedalEvent;
+    if (pollFn != nullptr) {
+        const uint64_t ev = pollFn();
+        const uint64_t seq = ev >> 2U;
+        const uint64_t lastSeq = mLastStarMedalEvent >> 2U;
+        if (seq > lastSeq) {
+            mLastStarMedalEvent = ev;
+            const uint8_t slot = static_cast<uint8_t>(ev & 3U);
+            if (slot < mStarMedalPulseActive.size()) {
+                mStarMedalPulseStart[slot] = now;
+                mStarMedalPulseActive[slot] = true;
+            }
+        }
+    }
+    for (size_t i = 0U; i < mStarMedalPulseActive.size(); ++i) {
+        if (!mStarMedalPulseActive[i]) continue;
+        const float elapsedMs =
+            std::chrono::duration<float, std::milli>(now - mStarMedalPulseStart[i]).count();
+        if (elapsedMs < 0.0F || elapsedMs >= kStarMedalPulseDurationMs) {
+            mStarMedalPulseActive[i] = false;
+        }
+    }
 }
 
 // The elements of the lower pass and the running facts about them.
@@ -4185,6 +4224,7 @@ void CtrSingleScreenComposer::ClearLowerElements() noexcept {
     mPassDimOverlay = false;
     mPassWindowPiece = false;
     mPassFrameCapture = false;
+    mStarMedalPolledThisPass = false;
 }
 
 CtrLowerScreenElement CtrSingleScreenComposer::Measure(const DrawView& draw,
@@ -4761,7 +4801,10 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                     if (irisActive && CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) &&
                         st.Textures[0].Enabled && st.Textures[0].Width == 128U &&
                         st.Textures[0].Height == 128U) {
-                        fillsView = true;
+                        // Keep the 128x128 iris ring center unstretched so it matches
+                        // the 24-vertex outer black frame (which always takes 1/mWideFactor)
+                        // at every radius without horizontal overlap bars or ovalizing.
+                        fillsView = false;
                     } else {
                         const NdcBounds bounds = MeasureNdc(draw, st, true);
                         fillsView = bounds.Known && ((bounds.MinY <= -0.995F && bounds.MaxY >= 0.995F) ||
@@ -4978,6 +5021,12 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         if (SamplesWithheldRawCopy(draw.Registers) && !FlushWithheldRawCopies(error)) return false;
         mQueue.SetNextDrawDecodedState(&state);
         return submit(error);
+    }
+
+    if (mScene == CtrSingleScreenScene::Course && !mStarMedalPolledThisPass) {
+        mStarMedalPolledThisPass = true;
+        mStarMedalPassNow = std::chrono::steady_clock::now();
+        PollStarMedalPulseEvents(mStarMedalPassNow);
     }
 
     const bool isDarkScrimBackdrop =
@@ -5227,7 +5276,7 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
             viewport.HalfHeight = placed.HalfHeight * kWiden;
         }
     }
-    mQueue.SetNextDrawViewport(viewport);
+    CtrHudViewportLinear hudTagLinear{};
     if (!frameCapture && rule != nullptr &&
         (mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Pause ||
          mScene == CtrSingleScreenScene::TitleMenu || mScene == CtrSingleScreenScene::Map ||
@@ -5271,9 +5320,109 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
                     : kCtrHudMaxScale;
             const bool hideable =
                 mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Map;
-            StageHudViewportTag(viewport, BuildHudViewportLinear(FloatLowerViewportFor(p1), FloatLowerViewportFor(p0),
-                                                                 hideable, maxScale));
+            hudTagLinear = BuildHudViewportLinear(FloatLowerViewportFor(p1), FloatLowerViewportFor(p0),
+                                                  hideable, maxScale);
         }
+    }
+    if (mScene == CtrSingleScreenScene::Course && !frameCapture &&
+        rule != nullptr && rule->Name == "star_medals" && element.BoundsKnown) {
+        const CtrStarMedalSlots slots = ComputeCtrStarMedalSlots(element.Bounds.Width());
+        bool anySlotActive = false;
+        std::array<float, 3> slotScale{1.0F, 1.0F, 1.0F};
+        for (uint8_t s = 0U; s < slots.Count; ++s) {
+            if (mStarMedalPulseActive[s]) {
+                const float elapsedMs =
+                    std::chrono::duration<float, std::milli>(mStarMedalPassNow - mStarMedalPulseStart[s]).count();
+                slotScale[s] = ComputeStarMedalPulseScale(elapsedMs);
+                anySlotActive = true;
+            }
+        }
+        uint8_t firstRow = 0U;
+        if (anySlotActive && FindLowerProjectionFirstRow(draw, firstRow)) {
+            float presentedShift = 0.0F;
+            if (mWideFactor > 1.0F && !placement.WideStretch) {
+                presentedShift = placement.WideSide * (mWideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F;
+            }
+            const float baseTop = std::clamp(element.Bounds.Top - 2.0F, 0.0F, kCtrLowerScreenHeight);
+            const float baseBottom = std::clamp(element.Bounds.Bottom + 2.0F, 0.0F, kCtrLowerScreenHeight);
+            const auto toLowerClip = [](float clipL, float clipT, float clipR, float clipB) noexcept {
+                const auto clampPx = [](float value, float limit) noexcept {
+                    return static_cast<uint16_t>(std::clamp(value, 0.0F, limit));
+                };
+                Sm3dlPicaScissorState clip{};
+                clip.Mode = Sm3dlPicaScissorMode::Include;
+                clip.X1 = clampPx(std::floor(kCtrLowerScreenHeight - clipB), kCtrLowerScreenHeight - 1.0F);
+                clip.X2 = clampPx(std::ceil(kCtrLowerScreenHeight - clipT) - 1.0F, kCtrLowerScreenHeight - 1.0F);
+                clip.Y1 = clampPx(std::floor(kCtrLowerScreenWidth - clipR), kCtrLowerScreenWidth - 1.0F);
+                clip.Y2 = clampPx(std::ceil(kCtrLowerScreenWidth - clipL) - 1.0F, kCtrLowerScreenWidth - 1.0F);
+                if (clip.X2 < clip.X1) clip.X2 = clip.X1;
+                if (clip.Y2 < clip.Y1) clip.Y2 = clip.Y1;
+                return clip;
+            };
+            const auto emitSlot = [&](uint8_t s, bool pulsing) -> bool {
+                const auto& slot = slots.Slots[s];
+                const float p = pulsing ? slotScale[s] : 1.0F;
+                const float mx = slot.CenterX;
+                const float my = slot.CenterY;
+                const float clipL = pulsing
+                    ? std::clamp(mx + (slot.ClipLeft - mx) * p, 0.0F, kCtrLowerScreenWidth)
+                    : slot.ClipLeft;
+                const float clipR = pulsing
+                    ? std::clamp(mx + (slot.ClipRight - mx) * p, 0.0F, kCtrLowerScreenWidth)
+                    : slot.ClipRight;
+                const float clipT = pulsing
+                    ? std::clamp(my + (baseTop - my) * p, 0.0F, kCtrLowerScreenHeight)
+                    : baseTop;
+                const float clipB = pulsing
+                    ? std::clamp(my + (baseBottom - my) * p, 0.0F, kCtrLowerScreenHeight)
+                    : baseBottom;
+                const Sm3dlPicaScissorState slotSrcClip = toLowerClip(clipL, clipT, clipR, clipB);
+                const Sm3dlPicaScissorState movedClip = MoveSm3dlPicaScissor(slotSrcClip, state.Viewport, viewport);
+                if (movedClip.Mode != Sm3dlPicaScissorMode::Include) {
+                    return true;
+                }
+                mQueue.SetNextDrawViewport(viewport);
+                if (hudTagLinear.Active) {
+                    StageHudViewportTag(viewport, hudTagLinear);
+                }
+                if (mWideFactor > 1.0F) {
+                    if (placement.WideStretch) {
+                        mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                    } else {
+                        mQueue.SetNextDrawWidescreen(2U, -placement.WideSide);
+                    }
+                }
+                NoteFlatRows(draw, state);
+                if (fadeComponents) {
+                    mQueue.ScaleNextDrawVertexUniformComponents(*fadeComponents, 1.0F - fade);
+                }
+                if (pulsing) {
+                    const float ndcX = 1.0F - my / kCtrTargetHalfWidth;
+                    const float ndcY = 1.0F - mx / kCtrLowerTargetHalfHeight;
+                    mQueue.TransformNextDrawProjectionRows(
+                        firstRow, p, (1.0F - p) * ndcX, p, (1.0F - p) * ndcY);
+                }
+                mQueue.SetNextDrawTargetClip(movedClip);
+                mQueue.SetNextDrawDecodedState(&state);
+                if (!submit(error)) return false;
+                ++mStats.RelocatedDraws;
+                return true;
+            };
+            // Emit non-pulsing slots first, then pulsing slot(s) last so an
+            // enlarged pulsing medal renders cleanly over adjacent medals.
+            for (uint8_t s = 0U; s < slots.Count; ++s) {
+                if (!mStarMedalPulseActive[s] && !emitSlot(s, false)) return false;
+            }
+            for (uint8_t s = 0U; s < slots.Count; ++s) {
+                if (mStarMedalPulseActive[s] && !emitSlot(s, true)) return false;
+            }
+            mPlaced.push_back({element.Bounds, placed, rule->Name, presentedShift});
+            return true;
+        }
+    }
+    mQueue.SetNextDrawViewport(viewport);
+    if (hudTagLinear.Active) {
+        StageHudViewportTag(viewport, hudTagLinear);
     }
     if (element.BoundsKnown) {
         // The element's bounds in the lower pass's framebuffer (240 x 320:
@@ -5953,6 +6102,9 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     const CtrSingleScreenScene placedScene = mScene;
     const CtrSingleScreenScene previousUpperScene = mUpperScene;
     mScene = mForcedScene.value_or(shown);
+    if (mScene != CtrSingleScreenScene::Course) {
+        mStarMedalPulseActive.fill(false);
+    }
     // The upper screen's pieces keep the placement of the screen a message
     // window or a notice was opened over (the file select's logo stays on
     // the left behind "You don't have any usable Mii characters").

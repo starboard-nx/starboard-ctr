@@ -30,7 +30,23 @@ inline std::atomic<uint8_t>& TexturePackDownscaleShiftValue() noexcept {
     static std::atomic<uint8_t> shift{0U};
     return shift;
 }
+inline std::atomic<bool>& LastTailFinishedBeforeSwapFlag() noexcept {
+    static std::atomic<bool> finished{false};
+    return finished;
+}
+inline std::atomic<uint32_t>& SwapchainImageCountValue() noexcept {
+    static std::atomic<uint32_t> count{3U};
+    return count;
+}
 } // namespace detail
+
+inline void SetLastTailFinishedBeforeSwap(bool finished) noexcept {
+    detail::LastTailFinishedBeforeSwapFlag().store(finished, std::memory_order_release);
+}
+
+inline void SetSwapchainImageCount(uint32_t count) noexcept {
+    detail::SwapchainImageCountValue().store(count, std::memory_order_release);
+}
 
 inline void SetTexturePackDetected(bool detected) noexcept {
     detail::TexturePackDetectedFlag().store(detected, std::memory_order_release);
@@ -195,6 +211,17 @@ struct Deko3dSwapTimes {
     float QueueBufferMs = 0.0F;
 };
 Deko3dSwapTimes Deko3dLastSwapTimes();
+
+// True when the most recent presented deko3d frame's early-tail fence had
+// already signaled on the GPU before dkQueuePresentImage was issued (lock-free).
+[[nodiscard]] inline bool Deko3dLastTailFinishedBeforeSwap() noexcept {
+    return Deko3d::detail::LastTailFinishedBeforeSwapFlag().load(std::memory_order_acquire);
+}
+
+// Active deko3d swapchain image count (2-4; default 3). Lock-free.
+[[nodiscard]] inline uint32_t Deko3dSwapchainImageCount() noexcept {
+    return Deko3d::detail::SwapchainImageCountValue().load(std::memory_order_acquire);
+}
 
 // config/grass (mod, off without the file): grass sources and placements on
 // the Switch from the Graphics JSON the game hands at start (the product

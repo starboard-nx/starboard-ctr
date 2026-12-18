@@ -74,6 +74,10 @@ struct PicaTarget {
     // outputs or sub-rectangle transfers (e.g. upper 240x400 + lower 240x320
     // sharing the same 240x400 VRAM colour target).
     bool SharedOutput = false;
+    // Tracks 3D scene draws vs 2D UI draws since the last clear/fill so FXAA
+    // runs strictly on 3D geometry before 2D HUD/menus/text are drawn on top.
+    bool Saw3dDrawSinceClear = false;
+    bool FxaaAppliedSinceClear = false;
 };
 
 struct PicaDepthTarget {
@@ -121,6 +125,8 @@ struct PicaDisplay {
     uint32_t ContentHeight = 0;
     uint64_t LastCompletionId = 0;
     PicaDisplayCopy LastCopy;
+    bool Saw3dDraws = false;
+    bool FxaaApplied = false;
 };
 
 struct PicaTargetStats {

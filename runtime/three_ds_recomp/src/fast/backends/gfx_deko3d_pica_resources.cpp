@@ -35,7 +35,7 @@ constexpr uint32_t kStagingAlignment = 256U;
 // transitions never blow the 16.6 ms Switch frame budget (at least one texture
 // still uploads when mReplacementBytesThisFrame == 0).
 constexpr uint64_t kReplacementBytesPerFrame = 4ULL << 20;
-constexpr uint64_t kUpscaleBytesPerFrame = 2ULL << 20;
+constexpr uint64_t kUpscaleBytesPerFrame = 4ULL << 20;
 
 [[nodiscard]] bool UiUpscaleActive() {
     return Sm3dl::PicaUiUpscaleConfigured() != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kUiUpscale);
@@ -59,8 +59,7 @@ bool DecodeBaseLevelForUpscale(uint8_t nativeFormat, uint32_t width, uint32_t he
     }
     // Never upscale textures on explicitly attributed 3D world/atmosphere draws
     // or small offscreen shadow/effect render targets.
-    if (draw.Stencil.Enabled ||
-        draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::OpaqueWorld ||
+    if (draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::OpaqueWorld ||
         draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::TransparentWorld ||
         draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Atmosphere) {
         return false;
@@ -74,7 +73,8 @@ bool DecodeBaseLevelForUpscale(uint8_t nativeFormat, uint32_t width, uint32_t he
         return true;
     }
     // Detect NW4C / 3DS 2D layouts, menus, HUD, title logos, and full-screen
-    // postcards drawn with an orthographic projection in c0-c3 or c4-c7.
+    // postcards drawn with an orthographic projection in c0-c3 or c4-c7
+    // (including stencil-masked 2D UI panes).
     const auto hasOrthoAt = [&](size_t rowOffset) noexcept -> bool {
         const size_t byteOffset = Sm3dl::kPicaPackedVertexFloatOffset + rowOffset * Sm3dl::kPicaPackedVec4Bytes;
         if (draw.VertexUniformBytes.size() < byteOffset + 4U * Sm3dl::kPicaPackedVec4Bytes) {
@@ -86,6 +86,9 @@ bool DecodeBaseLevelForUpscale(uint8_t nativeFormat, uint32_t width, uint32_t he
     };
     if (hasOrthoAt(0U) || hasOrthoAt(4U)) {
         return true;
+    }
+    if (draw.Stencil.Enabled) {
+        return false;
     }
     return !draw.DepthTestEnabled && !draw.DepthWriteEnabled;
 }
@@ -405,6 +408,12 @@ void PicaResources::Shutdown() noexcept {
         FreeImageSlot(retired.ImageSlot);
     }
     mRetiredImages.clear();
+    for (const RetiredStaging& retired : mRetiredStaging) {
+        if (retired.Block != nullptr) {
+            dkMemBlockDestroy(retired.Block);
+        }
+    }
+    mRetiredStaging.clear();
     mSamplers.clear();
     mLastSamplerValid = false;
     mLastSamplerKey = {};
@@ -646,6 +655,17 @@ void PicaResources::CollectRetiredImages(uint64_t frame) {
         }
     }
     mRetiredImages.erase(keep, mRetiredImages.end());
+    auto keepStaging = mRetiredStaging.begin();
+    for (auto it = mRetiredStaging.begin(); it != mRetiredStaging.end(); ++it) {
+        if (it->LastUsedFrame + kFramesInFlight <= frame) {
+            if (it->Block != nullptr) {
+                dkMemBlockDestroy(it->Block);
+            }
+        } else {
+            *keepStaging++ = *it;
+        }
+    }
+    mRetiredStaging.erase(keepStaging, mRetiredStaging.end());
 }
 
 void PicaResources::RetireGeometryEntry(GeometryGpuEntry& entry) {
@@ -878,7 +898,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const uint64_t contentHash = view.NativeContentHashAvailable ? view.NativeContentHash : HashBytes(view.NativeBytes);
     const uint32_t levels = Sm3dl::PicaTextureMipCount(view.Width, view.Height, view.MaxMipLevel);
     const uint32_t upscaleFactor = (allowUiUpscale && UiUpscaleActive())
-                                       ? Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels)
+                                       ? Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat)
                                        : 1U;
     const bool wantUpscale = upscaleFactor > 1U;
     const PicaTextureKey key = MakePicaTextureKey(view, contentHash, wantUpscale);
@@ -1006,6 +1026,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         static_cast<uint16_t>(view.Height),
         static_cast<uint8_t>(upscaleFactor),
         upscaleWrapFlags,
+        view.NativeFormat,
     };
     auto tryTakeReadyUpscale = [&]() -> DkResHandle {
         auto& worker = Sm3dl::PicaUiUpscaleWorker::Instance();
@@ -1037,7 +1058,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 return replaced;
             }
             const PicaSamplerKey upSamplerKey = MakePicaReplacementSamplerKey(
-                view, upscaled.ReplacementWidth, upscaled.ReplacementHeight);
+                view, upscaled.ReplacementWidth, upscaled.ReplacementHeight, upscaled.ReplacementLevels);
             uint32_t samplerSlot = 0U;
             if (upscaled.LastSamplerValid && upscaled.LastSamplerKey == upSamplerKey) {
                 samplerSlot = upscaled.LastSamplerSlot;
@@ -1271,7 +1292,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (const DkResHandle handle = tryTakeReadyUpscale()) {
             return handle;
         }
-        (void)Sm3dl::PicaUiUpscaleWorker::Instance().QueueRgba8(upscaleJobKey, decoded->Mips[0]);
+        (void)Sm3dl::PicaUiUpscaleWorker::Instance().QueueRgba8(upscaleJobKey, decoded->Mips[0], view.NativeFormat);
     }
     // config/gl_etc2 with a legacy-hash pack: after the texture pack had its
     // look (its legacy hash needs the decoded pixels), ETC1 goes as ETC2.
@@ -1556,19 +1577,17 @@ DkResHandle PicaResources::UploadReplacement(const Renderer3ds::PicaTextureView&
 
 DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                                 const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut) {
-    const uint64_t bytes = static_cast<uint64_t>(upscaled.Width) * upscaled.Height * 4ULL;
-    if (bytes == 0U || bytes > UINT32_MAX || upscaled.Rgba8.size() < bytes) {
+    if (upscaled.Width == 0U || upscaled.Height == 0U) {
         return 0U;
     }
-    const StreamSpan staging = mDevice->Stream(static_cast<uint32_t>(bytes), kStagingAlignment);
-    if (staging.Cpu == nullptr) {
-        ++mStats.StreamFailures;
+    const std::span<const uint8_t> baseSpan = upscaled.BasePixelSpan();
+    const uint32_t srcBpp = upscaled.BytesPerPixel();
+    const uint64_t pixelCount = static_cast<uint64_t>(upscaled.Width) * upscaled.Height;
+    const uint64_t srcMip0Bytes = pixelCount * srcBpp;
+    if (srcMip0Bytes == 0U || baseSpan.size() < srcMip0Bytes) {
         return 0U;
     }
-    Texture texture;
-    if (!CreateImage(texture, DkImageFormat_RGBA8_Unorm, upscaled.Width, upscaled.Height, 1U)) {
-        return 0U;
-    }
+
     const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
     ColorTransformMatch ctMatch{};
     if (ct.Active() && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
@@ -1584,16 +1603,152 @@ DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureVi
             ctMatch = MatchColorTransform(view, {});
         }
     }
-    if (ctMatch.Matched) {
-        std::vector<uint8_t> workBuf(upscaled.Rgba8.data(), upscaled.Rgba8.data() + bytes);
-        ct.TransformRgba8(ctMatch.NativeHash, ctMatch.LegacyHash, upscaled.Width, upscaled.Height, workBuf.data());
-        std::memcpy(staging.Cpu, workBuf.data(), bytes);
-        texture.ColorTransformMatched = true;
-    } else {
-        std::memcpy(staging.Cpu, upscaled.Rgba8.data(), bytes);
+
+    const PicaWrap wrapS = MapPicaWrap(view.NativeWrapS);
+    const PicaWrap wrapT = MapPicaWrap(view.NativeWrapT);
+    const bool nonZeroBorder =
+        (wrapS == PicaWrap::ClampToBorder || wrapT == PicaWrap::ClampToBorder) && view.BorderColor != 0U;
+    const bool expandToRgba8 =
+        (upscaled.Format != Sm3dl::PicaUiUpscaleFormat::Rgba8) && (ctMatch.Matched || nonZeroBorder);
+
+    DkImageFormat dkFormat = DkImageFormat_RGBA8_Unorm;
+    uint32_t uploadBpp = 4U;
+    if (!expandToRgba8) {
+        switch (upscaled.Format) {
+            case Sm3dl::PicaUiUpscaleFormat::R8Alpha:
+            case Sm3dl::PicaUiUpscaleFormat::R8Luminance:
+                dkFormat = DkImageFormat_R8_Unorm;
+                uploadBpp = 1U;
+                break;
+            case Sm3dl::PicaUiUpscaleFormat::Rg8LuminanceAlpha:
+                dkFormat = DkImageFormat_RG8_Unorm;
+                uploadBpp = 2U;
+                break;
+            case Sm3dl::PicaUiUpscaleFormat::Rgba8: break;
+        }
     }
-    UploadLevel(texture, 0U, upscaled.Width, upscaled.Height, staging.Gpu);
-    const PicaSamplerKey upSamplerKey = MakePicaReplacementSamplerKey(view, upscaled.Width, upscaled.Height);
+
+    const uint64_t mip0Bytes = pixelCount * uploadBpp;
+    if (mip0Bytes == 0U || mip0Bytes > UINT32_MAX) {
+        return 0U;
+    }
+
+    const uint32_t mip1W = std::max(1U, upscaled.Width >> 1U);
+    const uint32_t mip1H = std::max(1U, upscaled.Height >> 1U);
+    const uint64_t mip1Pixels = static_cast<uint64_t>(mip1W) * mip1H;
+    const uint64_t srcMip1Bytes = mip1Pixels * srcBpp;
+    const uint64_t uploadMip1Bytes = mip1Pixels * uploadBpp;
+    const uint64_t alignedMip1Offset =
+        (mip0Bytes + static_cast<uint64_t>(kStagingAlignment) - 1ULL) & ~(static_cast<uint64_t>(kStagingAlignment) - 1ULL);
+    const uint64_t totalWithMip1 = alignedMip1Offset + uploadMip1Bytes;
+    const bool hasValidMip1 = upscaled.Width >= 2U && upscaled.Height >= 2U && upscaled.Mip1Width == mip1W &&
+                              upscaled.Mip1Height == mip1H && upscaled.Mip1Pixels.size() >= srcMip1Bytes;
+    const bool useMip1 = hasValidMip1 && totalWithMip1 <= kImageSlabMaxAlloc;
+    const uint32_t levels = useMip1 ? 2U : 1U;
+    const uint64_t stagingBytes64 = useMip1 ? totalWithMip1 : mip0Bytes;
+    if (stagingBytes64 == 0U || stagingBytes64 > UINT32_MAX) {
+        return 0U;
+    }
+    const uint32_t stagingBytes = static_cast<uint32_t>(stagingBytes64);
+
+    Texture texture;
+    if (!CreateImage(texture, dkFormat, upscaled.Width, upscaled.Height, levels)) {
+        return 0U;
+    }
+
+    // Use a temporary retired staging block for >2 MiB uploads so large 4x font
+    // sheets never permanently grow per-slot Device::Stream blocks.
+    void* stagingCpu = nullptr;
+    DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
+    DkMemBlock tempStagingBlock = nullptr;
+    if (stagingBytes > (2ULL << 20)) {
+        tempStagingBlock = mDevice->MakeBlock(stagingBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                              "upscale staging");
+        if (tempStagingBlock == nullptr) {
+            Destroy(texture);
+            ++mStats.StreamFailures;
+            return 0U;
+        }
+        stagingCpu = dkMemBlockGetCpuAddr(tempStagingBlock);
+        stagingGpu = dkMemBlockGetGpuAddr(tempStagingBlock);
+    } else {
+        const StreamSpan staging = mDevice->Stream(stagingBytes, kStagingAlignment);
+        if (staging.Cpu == nullptr) {
+            Destroy(texture);
+            ++mStats.StreamFailures;
+            return 0U;
+        }
+        stagingCpu = staging.Cpu;
+        stagingGpu = staging.Gpu;
+    }
+
+    const auto expandCompactToRgba8 = [](Sm3dl::PicaUiUpscaleFormat fmt, const uint8_t* src, uint64_t count,
+                                         uint8_t* dst) noexcept {
+        if (fmt == Sm3dl::PicaUiUpscaleFormat::R8Alpha) {
+            for (uint64_t i = 0U; i < count; ++i) {
+                dst[i * 4U + 0U] = 0U;
+                dst[i * 4U + 1U] = 0U;
+                dst[i * 4U + 2U] = 0U;
+                dst[i * 4U + 3U] = src[i];
+            }
+        } else if (fmt == Sm3dl::PicaUiUpscaleFormat::R8Luminance) {
+            for (uint64_t i = 0U; i < count; ++i) {
+                const uint8_t l = src[i];
+                dst[i * 4U + 0U] = l;
+                dst[i * 4U + 1U] = l;
+                dst[i * 4U + 2U] = l;
+                dst[i * 4U + 3U] = 255U;
+            }
+        } else if (fmt == Sm3dl::PicaUiUpscaleFormat::Rg8LuminanceAlpha) {
+            for (uint64_t i = 0U; i < count; ++i) {
+                const uint8_t l = src[i * 2U + 0U];
+                dst[i * 4U + 0U] = l;
+                dst[i * 4U + 1U] = l;
+                dst[i * 4U + 2U] = l;
+                dst[i * 4U + 3U] = src[i * 2U + 1U];
+            }
+        }
+    };
+
+    auto* stagingBytesPtr = static_cast<uint8_t*>(stagingCpu);
+    if (ctMatch.Matched) {
+        std::vector<uint8_t> workBuf(static_cast<size_t>(mip0Bytes));
+        if (expandToRgba8) {
+            expandCompactToRgba8(upscaled.Format, baseSpan.data(), pixelCount, workBuf.data());
+        } else {
+            std::memcpy(workBuf.data(), baseSpan.data(), static_cast<size_t>(mip0Bytes));
+        }
+        ct.TransformRgba8(ctMatch.NativeHash, ctMatch.LegacyHash, upscaled.Width, upscaled.Height, workBuf.data());
+        std::memcpy(stagingBytesPtr, workBuf.data(), static_cast<size_t>(mip0Bytes));
+        if (useMip1) {
+            std::vector<uint8_t> mip1Work(static_cast<size_t>(uploadMip1Bytes));
+            ::Sm3dl::Renderer::DownscaleRgba8Half(workBuf.data(), upscaled.Width, upscaled.Height, mip1Work.data());
+            std::memcpy(stagingBytesPtr + alignedMip1Offset, mip1Work.data(), static_cast<size_t>(uploadMip1Bytes));
+        }
+        texture.ColorTransformMatched = true;
+    } else if (expandToRgba8) {
+        expandCompactToRgba8(upscaled.Format, baseSpan.data(), pixelCount, stagingBytesPtr);
+        if (useMip1) {
+            expandCompactToRgba8(upscaled.Format, upscaled.Mip1Pixels.data(), mip1Pixels,
+                                 stagingBytesPtr + alignedMip1Offset);
+        }
+    } else {
+        std::memcpy(stagingBytesPtr, baseSpan.data(), static_cast<size_t>(mip0Bytes));
+        if (useMip1) {
+            std::memcpy(stagingBytesPtr + alignedMip1Offset, upscaled.Mip1Pixels.data(),
+                        static_cast<size_t>(uploadMip1Bytes));
+        }
+    }
+
+    UploadLevel(texture, 0U, upscaled.Width, upscaled.Height, stagingGpu);
+    if (useMip1) {
+        UploadLevel(texture, 1U, mip1W, mip1H, stagingGpu + static_cast<uint32_t>(alignedMip1Offset));
+    }
+    if (tempStagingBlock != nullptr) {
+        mRetiredStaging.push_back({tempStagingBlock, mFrame});
+    }
+
+    const PicaSamplerKey upSamplerKey = MakePicaReplacementSamplerKey(view, upscaled.Width, upscaled.Height, levels);
     const uint32_t samplerSlot = SamplerSlot(upSamplerKey);
     texture.SamplerSlot = samplerSlot;
     texture.LastSamplerKey = upSamplerKey;
@@ -1601,17 +1756,43 @@ DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureVi
     texture.LastSamplerValid = true;
     texture.ReplacementWidth = upscaled.Width;
     texture.ReplacementHeight = upscaled.Height;
+    texture.ReplacementLevels = static_cast<uint8_t>(levels);
     DkImageView imageView;
     dkImageViewDefaults(&imageView, &texture.Image);
+    imageView.mipLevelOffset = 0U;
+    imageView.mipLevelCount = static_cast<uint8_t>(levels);
+    if (!expandToRgba8) {
+        switch (upscaled.Format) {
+            case Sm3dl::PicaUiUpscaleFormat::R8Alpha:
+                imageView.swizzle[0] = DkImageSwizzle_Zero;
+                imageView.swizzle[1] = DkImageSwizzle_Zero;
+                imageView.swizzle[2] = DkImageSwizzle_Zero;
+                imageView.swizzle[3] = DkImageSwizzle_Red;
+                break;
+            case Sm3dl::PicaUiUpscaleFormat::R8Luminance:
+                imageView.swizzle[0] = DkImageSwizzle_Red;
+                imageView.swizzle[1] = DkImageSwizzle_Red;
+                imageView.swizzle[2] = DkImageSwizzle_Red;
+                imageView.swizzle[3] = DkImageSwizzle_One;
+                break;
+            case Sm3dl::PicaUiUpscaleFormat::Rg8LuminanceAlpha:
+                imageView.swizzle[0] = DkImageSwizzle_Red;
+                imageView.swizzle[1] = DkImageSwizzle_Red;
+                imageView.swizzle[2] = DkImageSwizzle_Red;
+                imageView.swizzle[3] = DkImageSwizzle_Green;
+                break;
+            case Sm3dl::PicaUiUpscaleFormat::Rgba8: break;
+        }
+    }
     DkImageDescriptor descriptor;
     dkImageDescriptorInitialize(&descriptor, &imageView, false, false);
     std::memcpy(&mImageDescriptors[texture.ImageSlot], &descriptor, sizeof(descriptor));
     mDescriptorWritten = true;
     texture.LastUsedFrame = mFrame;
     mTextureBytes += texture.Bytes;
-    mUpscaleBytesThisFrame += bytes;
+    mUpscaleBytesThisFrame += stagingBytes;
     mStats.TextureBytes = mTextureBytes;
-    mStats.TextureUploadBytes += bytes;
+    mStats.TextureUploadBytes += stagingBytes;
     ++mStats.TexturesCreated;
     const auto inserted = mTextures.emplace(key, texture).first;
     if (storedOut != nullptr) {
@@ -2113,6 +2294,10 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         return fail("deko3d uniform stream memory");
     }
     return true;
+}
+
+bool IsPica2dUiOrArtworkDraw(const GfxNativePicaDrawView& draw) noexcept {
+    return Is2dUiOrArtworkDraw(draw);
 }
 
 } // namespace Fast::Deko3d

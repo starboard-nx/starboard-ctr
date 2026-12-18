@@ -6,7 +6,7 @@
 // padded or dynamic-resolution targets never bleed outside valid pixels.
 layout(binding = 0) uniform sampler2D pica_scanout;
 layout(std140, binding = 0) uniform ScanoutParams {
-    vec4 pica_params; // x: flip (0/1), zw: uv scale
+    vec4 pica_params; // x: flip (0/1), y: 0=transpose scanout, 1=in-target identity UV, zw: uv scale
     vec4 pica_offset; // xy: uv offset, zw: min uv clamp
     vec4 pica_clamp;  // xy: max uv clamp, zw: (1/allocW, 1/allocH)
 };
@@ -22,7 +22,7 @@ vec4 SampleClamped(vec2 uv) {
 }
 
 void main() {
-    vec2 uv = vec2(pica_uv.y, pica_uv.x);
+    vec2 uv = (pica_params.y != 0.0) ? pica_uv : vec2(pica_uv.y, pica_uv.x);
     if (pica_params.x != 0.0) uv.y = 1.0 - uv.y;
     vec2 baseUv = clamp(uv * pica_params.zw + pica_offset.xy, pica_offset.zw, pica_clamp.xy);
     vec2 rcp = pica_clamp.zw;

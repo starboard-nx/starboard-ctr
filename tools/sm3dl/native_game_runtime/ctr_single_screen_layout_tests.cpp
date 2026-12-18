@@ -1671,7 +1671,7 @@ void TestHudScale() {
         Require(Near(timerPlace.Scale, 0.62F * s, 1e-4F) && Near(timerPlace.TargetX, 384.0F) &&
                     Near(timerPlace.TargetY, row1Y),
                 "Course Timer did not scale cleanly on Row 1 right");
-        Require(Near(medalsPlace.Scale, 0.55F * s, 1e-4F) && Near(medalsPlace.TargetX, 384.0F) &&
+        Require(Near(medalsPlace.Scale, 0.58F * s, 1e-4F) && Near(medalsPlace.TargetX, 384.0F) &&
                     Near(medalsPlace.TargetY, row2Y) && Near(medalsNoTimer.TargetY, row1Y),
                 "Course Star Medals did not scale cleanly or lift to Row 1 when timer is hidden");
 

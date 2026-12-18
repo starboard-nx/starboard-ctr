@@ -17,18 +17,22 @@
 #include "pica_vertex_program_cpu.h"
 #include "sm3dl_native_a32_memory.h"
 #include "pica_vertex_program_test_assembler.h"
+#include "starboard_title_hooks.h"
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace Sm3dlNativeGame {
@@ -4826,6 +4830,257 @@ void TestCtrWidescreenFilter() {
                 "Reset() must clear classifier active indices and non-backdrop counters");
         (void)queue.TakePendingBatch();
     }
+
+    // 14. Generic LowerScreenAutoAction::SubtitleStrip: lifts textured foreground
+    // caption draws onto the upper screen centered on 16:9, rejects full-screen
+    // backdrops/untextured fades/oversized quads, and tracks LowerSubtitleHasContent()
+    // cleanly across spoken and blank frames between lines.
+    {
+        CtrWidescreenFilter subFilter(queue, mem, kWide);
+        CtrTitleProfile::LowerScreenAutoModeRule subRule{};
+        subRule.Action = LowerScreenAutoAction::SubtitleStrip;
+        subRule.MinTexturedDraws = 1U;
+        subRule.MaxTexturedDraws = 16U;
+        subRule.RequireNoLowerHudMatch = true;
+        subRule.EnterStreak = 2U;
+        subRule.ExitStreak = 3U;
+        subRule.SubtitleSpec.SrcLeft = 16.0F;
+        subRule.SubtitleSpec.SrcTop = 160.0F;
+        subRule.SubtitleSpec.SrcRight = 304.0F;
+        subRule.SubtitleSpec.SrcBottom = 232.0F;
+        subRule.SubtitleSpec.MaxDrawWidth = 280.0F;
+        subRule.SubtitleSpec.MaxDrawHeight = 72.0F;
+        subRule.SubtitleSpec.TargetCenterX = 200.0F;
+        subRule.SubtitleSpec.TargetBottomY = 230.0F;
+        subRule.SubtitleSpec.Scale = 0.85F;
+        subRule.SubtitleSpec.DrawBackdropBar = true;
+        Require(subRule.Valid() && subRule.SubtitleSpec.Valid(), "SubtitleStrip rule must be valid");
+        subFilter.SetLowerAutoModeRules(&subRule, 1U);
+
+        // Calibrate 1 upper pass + shared lower target while satisfying EnterStreak=2.
+        for (int f = 0; f < 2; ++f) {
+            Require(subFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "sub cal 3d");
+            Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sub cal upper xfer");
+            Require(subFilter.SubmitMemoryFill(colorClear, &deferred), "sub cal lower clear");
+            Require(subFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "sub cal bg");
+            Require(subFilter.SubmitDrawPacket(makeLowerRect(48.0F, 184.0F, 272.0F, 216.0F)), "sub cal caption");
+            Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sub cal lower xfer");
+        }
+        (void)queue.TakePendingBatch();
+        Require(subFilter.ActiveAutoModeIndex() == 0 &&
+                    subFilter.LowerSubtitleStripActive() &&
+                    subFilter.LowerSubtitleHasContent(),
+                "SubtitleStrip rule must activate after EnterStreak=2 and report caption content");
+
+        // Composed frame with captions: backdrop, untextured quad, and oversized panel
+        // are rejected while textured foreground caption draw lifts onto the upper screen.
+        auto makeUntexturedLowerRect = [&](float left, float top, float right, float bottom) {
+            auto pkt = makeLowerRect(left, top, right, bottom);
+            pkt.Registers[0x080U] = 0U;
+            return pkt;
+        };
+        Require(subFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "sub f1 3d");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sub f1 upper xfer");
+        Require(subFilter.SubmitMemoryFill(colorClear, &deferred), "sub f1 lower clear");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "sub f1 bg dropped");
+        Require(subFilter.SubmitDrawPacket(makeUntexturedLowerRect(48.0F, 184.0F, 272.0F, 216.0F)),
+                "sub f1 untextured dropped");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(18.0F, 168.0F, 302.0F, 224.0F)),
+                "sub f1 oversized (284 > 280) dropped");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(48.0F, 184.0F, 272.0F, 216.0F)), "sub f1 caption lifted");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sub f1 lower xfer");
+        const auto subBatch = queue.TakePendingBatch();
+        Require(subBatch.Draws.size() == 2U && subFilter.Stats().LiftedSubtitleDraws == 1U &&
+                    subFilter.LowerSubtitleStripActive() && subFilter.LowerSubtitleHasContent(),
+                "SubtitleStrip must lift only matching textured foreground caption draws");
+        CtrSingleScreenPlacement expSubPlace{};
+        expSubPlace.Scale = 0.85F;
+        expSubPlace.AnchorX = 160.0F;
+        expSubPlace.AnchorY = 232.0F;
+        expSubPlace.TargetX = 200.0F;
+        expSubPlace.TargetY = 230.0F;
+        expSubPlace.WideSide = 0.0F;
+        const auto expSubVp = CtrSingleScreenViewportFor(expSubPlace);
+        const auto& subVp = subBatch.Draws[1].State.Viewport;
+        Require(subVp.CornerX == expSubVp.CornerX && subVp.CornerY == expSubVp.CornerY &&
+                    Near(subVp.HalfWidth, expSubVp.HalfWidth, 1e-3F) &&
+                    Near(subVp.HalfHeight, expSubVp.HalfHeight, 1e-3F) &&
+                    subVp.WidePlacement == 2U && Near(subVp.WideCanvasShift, 0.0F, 1e-4F),
+                "lifted subtitle draw did not land centered on 16:9 at TargetCenterX/TargetBottomY/Scale");
+
+        // Blank frame between caption lines (only full-screen backdrop drawn):
+        // SubtitleStrip remains active, but LowerSubtitleHasContent() flips false!
+        Require(subFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "sub blank 3d");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sub blank upper xfer");
+        Require(subFilter.SubmitMemoryFill(colorClear, &deferred), "sub blank lower clear");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "sub blank bg dropped");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sub blank lower xfer");
+        const auto blankBatch = queue.TakePendingBatch();
+        Require(blankBatch.Draws.size() == 1U && subFilter.LowerSubtitleStripActive() &&
+                    !subFilter.LowerSubtitleHasContent(),
+                "blank frame between subtitle lines must keep SubtitleStrip active with LowerSubtitleHasContent=false");
+
+        subFilter.Reset();
+        Require(!subFilter.LowerSubtitleStripActive() && !subFilter.LowerSubtitleHasContent(),
+                "Reset() must clear SubtitleStrip active and content flags");
+        (void)queue.TakePendingBatch();
+    }
+
+    // 15. Generic UpperDialogTransform + Frame-1 HideOnBottomDialog/HideOnAnyDialog guard:
+    // uniformly scales both dialogue backdrop and subsequent glyph draws on frame 1
+    // (centered on 16:9), ignores depth-tested 3D and full-screen fades, and ensures
+    // UpperHudRegion respects HideOnBottomDialog/HideOnAnyDialog on frame 1 without
+    // stealing line-3 dialogue glyphs.
+    {
+        CtrTitleProfile defaultProfile{};
+        Require(!defaultProfile.DialogTransform.Valid() && !defaultProfile.OverlayHideTouchCursorHint,
+                "UpperDialogTransform and OverlayHideTouchCursorHint must default to off");
+
+        CtrWidescreenFilter dlgTxFilter(queue, mem, kWide);
+        auto makeUpperPerspDepthless = [&](float left, float top, float right, float bottom) {
+            const float minX = 1.0F - bottom / 120.0F;
+            const float maxX = 1.0F - top / 120.0F;
+            const float minY = 1.0F - right / 200.0F;
+            const float maxY = 1.0F - left / 200.0F;
+            auto pkt = makePacket(minX, minY, maxX, maxY, true, 400U, true);
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+            pkt.Registers[0x107U] = 0x1F40U; // depth test off, color write on
+            return pkt;
+        };
+        auto makeUpperOrthoDepthless = [&](float left, float top, float right, float bottom) {
+            const float minX = 1.0F - bottom / 120.0F;
+            const float maxX = 1.0F - top / 120.0F;
+            const float minY = 1.0F - right / 200.0F;
+            const float maxY = 1.0F - left / 200.0F;
+            auto pkt = makePacket(minX, minY, maxX, maxY, false, 400U, true);
+            pkt.Registers[0x107U] = 0x1F40U;
+            return pkt;
+        };
+
+        CtrTitleProfile::UpperDialogTransform tx{};
+        tx.Enabled = true;
+        tx.SrcLeft = 0.0F;
+        tx.SrcTop = 140.0F;
+        tx.SrcRight = 400.0F;
+        tx.SrcBottom = 240.0F;
+        tx.AnchorX = 200.0F;
+        tx.AnchorY = 234.0F;
+        tx.TargetX = 200.0F;
+        tx.TargetY = 232.0F;
+        tx.Scale = 0.78F;
+        tx.ApplyToTopDialog = true;
+        tx.TopSrcTop = 0.0F;
+        tx.TopSrcBottom = 100.0F;
+        tx.TopAnchorY = 8.0F;
+        tx.TopTargetY = 10.0F;
+        Require(tx.Valid(), "configured UpperDialogTransform must be valid");
+        dlgTxFilter.SetUpperDialogTransform(tx);
+
+        // Region 0: bottom-left HUD overlapping line-3 dialogue glyphs (default SuppressDuringWideOverlay=true,
+        // HideOnBottomDialog). Region 1: top-left HUD (SuppressDuringWideOverlay=false, HideOnBottomDialog).
+        // Region 2: top-right HUD (SuppressDuringWideOverlay=false, HideOnAnyDialog).
+        CtrTitleProfile::UpperHudRegion hudRegs[3]{};
+        hudRegs[0].SrcLeft = 0.0F; hudRegs[0].SrcTop = 188.0F; hudRegs[0].SrcRight = 130.0F; hudRegs[0].SrcBottom = 238.0F;
+        hudRegs[0].AnchorX = 8.0F; hudRegs[0].AnchorY = 234.0F; hudRegs[0].TargetX = 16.0F; hudRegs[0].TargetY = 231.0F;
+        hudRegs[0].WideSide = -1.0F; hudRegs[0].SuppressDuringWideOverlay = true;
+        hudRegs[0].DialogReaction = HudDialogReaction::HideOnBottomDialog;
+
+        hudRegs[1].SrcLeft = 8.0F; hudRegs[1].SrcTop = 8.0F; hudRegs[1].SrcRight = 96.0F; hudRegs[1].SrcBottom = 44.0F;
+        hudRegs[1].AnchorX = 8.0F; hudRegs[1].AnchorY = 8.0F; hudRegs[1].TargetX = 16.0F; hudRegs[1].TargetY = 9.0F;
+        hudRegs[1].WideSide = -1.0F; hudRegs[1].SuppressDuringWideOverlay = false;
+        hudRegs[1].DialogReaction = HudDialogReaction::HideOnBottomDialog;
+
+        hudRegs[2].SrcLeft = 304.0F; hudRegs[2].SrcTop = 8.0F; hudRegs[2].SrcRight = 392.0F; hudRegs[2].SrcBottom = 44.0F;
+        hudRegs[2].AnchorX = 392.0F; hudRegs[2].AnchorY = 8.0F; hudRegs[2].TargetX = 384.0F; hudRegs[2].TargetY = 9.0F;
+        hudRegs[2].WideSide = 1.0F; hudRegs[2].SuppressDuringWideOverlay = false;
+        hudRegs[2].DialogReaction = HudDialogReaction::HideOnAnyDialog;
+        dlgTxFilter.SetUpperHudRegions(hudRegs, 3U);
+
+        // Frame 1 (UpperBottomDialogActive starts false!):
+        //  0: depth-tested 3D draw inside bottom region (must NOT transform)
+        //  1: full-screen depthless fade (must stretch, NOT transform)
+        //  2: bottom dialogue box backdrop [30..370, 150..232] (transformed on Frame 1!)
+        //  3: line-3 dialogue glyph [42..66, 206..226] overlapping hudRegs[0] (NOT stolen, transformed on Frame 1!)
+        //  4: top-left HUD [12..88, 12..40] matching hudRegs[1] (dropped on Frame 1 via HideOnBottomDialog!)
+        //  5: top-right HUD [312..388, 12..40] matching hudRegs[2] (dropped on Frame 1 via HideOnAnyDialog!)
+        auto scene3d = makePacket(-0.9F, -0.8F, -0.2F, 0.8F, true, 400U, true);
+        scene3d.Registers[0x107U] = 0x1F41U; // depth test ON
+        Require(dlgTxFilter.SubmitDrawPacket(scene3d), "tx f1 3d");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(0.0F, 0.0F, 400.0F, 240.0F)), "tx f1 fade");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(30.0F, 150.0F, 370.0F, 232.0F)), "tx f1 backdrop");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(42.0F, 206.0F, 66.0F, 226.0F)), "tx f1 line3 glyph");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(12.0F, 12.0F, 88.0F, 40.0F)), "tx f1 hud1 drop");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(312.0F, 12.0F, 388.0F, 40.0F)), "tx f1 hud2 drop");
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "tx f1 xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "tx f1 lower xfer");
+
+        const auto txF1 = queue.TakePendingBatch();
+        Require(dlgTxFilter.UpperBottomDialogActive() &&
+                    txF1.Draws.size() == 4U &&
+                    dlgTxFilter.Stats().TransformedUpperDialogDraws == 2U &&
+                    dlgTxFilter.Stats().RelocatedUpperHudDraws == 0U &&
+                    dlgTxFilter.Stats().SuppressedUpperHudDraws == 2U,
+                "Frame 1 bottom dialogue must transform backdrop + line-3 glyph and drop HideOnBottomDialog/HideOnAnyDialog HUD");
+
+        CtrUpperScreenPlacement expPerspPlace{};
+        expPerspPlace.Moves = true;
+        expPerspPlace.Scale = 0.78F;
+        expPerspPlace.AnchorX = 200.0F;
+        expPerspPlace.AnchorY = 234.0F;
+        expPerspPlace.TargetX = 200.0F;
+        expPerspPlace.TargetY = 232.0F;
+        expPerspPlace.WideSide = 0.0F;
+        const auto expPerspVp = CtrUpperScreenViewportFor(expPerspPlace, kWide);
+        for (size_t idx : {size_t{2}, size_t{3}}) {
+            const auto& vp = txF1.Draws[idx].State.Viewport;
+            Require(vp.CornerX == expPerspVp.CornerX && vp.CornerY == expPerspVp.CornerY &&
+                        Near(vp.HalfWidth, expPerspVp.HalfWidth, 1e-3F) &&
+                        Near(vp.HalfHeight, expPerspVp.HalfHeight, 1e-3F) &&
+                        vp.WidePlacement == 1U && Near(vp.WideCanvasShift, 0.0F, 1e-4F),
+                    "dialogue backdrop and line-3 glyph did not receive identical UpperDialogTransform viewport");
+        }
+
+        // Frame 2: bottom-left HUD drawn BEFORE ortho dialogue backdrop is dropped by
+        // HideOnBottomDialog (via latched UpperBottomDialogActive), while ortho backdrop
+        // + ortho line-3 glyph transform uniformly with WidePlacement=2, Shift=0.
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperOrthoDepthless(12.0F, 198.0F, 88.0F, 230.0F)), "tx f2 hud0 drop");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperOrthoDepthless(30.0F, 150.0F, 370.0F, 232.0F)), "tx f2 ortho bg");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperOrthoDepthless(42.0F, 206.0F, 66.0F, 226.0F)), "tx f2 ortho glyph");
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "tx f2 xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "tx f2 lower xfer");
+        const auto txF2 = queue.TakePendingBatch();
+        Require(txF2.Draws.size() == 2U && dlgTxFilter.Stats().TransformedUpperDialogDraws == 4U &&
+                    dlgTxFilter.Stats().RelocatedUpperHudDraws == 0U,
+                "Frame 2 must hide pre-dialog bottom HUD and uniformly transform ortho dialogue backdrop + glyph");
+        const auto expOrthoVp = CtrUpperScreenViewportFor(expPerspPlace, 1.0F);
+        for (size_t idx : {size_t{0}, size_t{1}}) {
+            const auto& vp = txF2.Draws[idx].State.Viewport;
+            Require(vp.CornerX == expOrthoVp.CornerX && vp.CornerY == expOrthoVp.CornerY &&
+                        Near(vp.HalfWidth, expOrthoVp.HalfWidth, 1e-3F) &&
+                        Near(vp.HalfHeight, expOrthoVp.HalfHeight, 1e-3F) &&
+                        vp.WidePlacement == 2U && Near(vp.WideCanvasShift, 0.0F, 1e-4F),
+                    "ortho dialogue backdrop and glyph did not receive identical centered UpperDialogTransform");
+        }
+
+        // Clear bottom dialog, then verify symmetric ApplyToTopDialog transform.
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "tx clear bottom xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "tx clear bottom lower xfer");
+        Require(!dlgTxFilter.UpperBottomDialogActive(), "bottom dialog must clear");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(30.0F, 12.0F, 370.0F, 92.0F)), "tx top bg");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(140.0F, 28.0F, 170.0F, 44.0F)), "tx top glyph");
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "tx top xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "tx top lower xfer");
+        const auto txTop = queue.TakePendingBatch();
+        CtrUpperScreenPlacement expTopPlace = expPerspPlace;
+        expTopPlace.AnchorY = 8.0F;
+        expTopPlace.TargetY = 10.0F;
+        const auto expTopVp = CtrUpperScreenViewportFor(expTopPlace, kWide);
+        Require(dlgTxFilter.UpperTopDialogActive() && txTop.Draws.size() == 2U &&
+                    txTop.Draws[0].State.Viewport.CornerX == expTopVp.CornerX &&
+                    txTop.Draws[1].State.Viewport.CornerX == expTopVp.CornerX,
+                "ApplyToTopDialog must uniformly transform top dialogue backdrop and glyph");
+        (void)queue.TakePendingBatch();
+    }
 }
 
 void TestMapRevealWipeAndFileSelectFade() {
@@ -6769,6 +7024,186 @@ void TestRc5Worker2ComposerFixes() {
     }
 }
 
+std::atomic<uint64_t> gTestRepeatStarMedalEvent{0U};
+
+uint64_t PollTestRepeatStarMedalEvent() noexcept {
+    return gTestRepeatStarMedalEvent.load(std::memory_order_relaxed);
+}
+
+void TestStarMedalPulseAndSlots() {
+    gSection = "repeat star medal 60 FPS pulse curve, slot geometry, and projection transform";
+
+    // 1. Pulse scale curve edge cases (0 ms, peak ~1.32, >= 260 ms, negative, NaN/Inf).
+    Require(Near(ComputeStarMedalPulseScale(0.0F), 1.0F, 1e-6F), "pulse at 0 ms must be 1.0");
+    Require(Near(ComputeStarMedalPulseScale(-5.0F), 1.0F, 1e-6F), "pulse at negative ms must be 1.0");
+    Require(Near(ComputeStarMedalPulseScale(260.0F), 1.0F, 1e-6F), "pulse at 260 ms must be 1.0");
+    Require(Near(ComputeStarMedalPulseScale(500.0F), 1.0F, 1e-6F), "pulse past 260 ms must be 1.0");
+    Require(Near(ComputeStarMedalPulseScale(std::numeric_limits<float>::quiet_NaN()), 1.0F, 1e-6F),
+            "pulse on NaN must clamp to 1.0");
+    Require(Near(ComputeStarMedalPulseScale(std::numeric_limits<float>::infinity()), 1.0F, 1e-6F),
+            "pulse on +Inf must clamp to 1.0");
+    Require(Near(ComputeStarMedalPulseScale(-std::numeric_limits<float>::infinity()), 1.0F, 1e-6F),
+            "pulse on -Inf must clamp to 1.0");
+    const float peakMs = kStarMedalPulseDurationMs * std::pow(0.5F, 4.0F / 3.0F);
+    Require(Near(ComputeStarMedalPulseScale(peakMs), 1.32F, 1e-4F), "pulse peak must reach ~1.32");
+    Require(ComputeStarMedalPulseScale(30.0F) > 1.05F &&
+                ComputeStarMedalPulseScale(30.0F) < ComputeStarMedalPulseScale(peakMs) &&
+                ComputeStarMedalPulseScale(200.0F) > 1.05F &&
+                ComputeStarMedalPulseScale(200.0F) < ComputeStarMedalPulseScale(peakMs),
+            "pulse curve must rise before peak and settle cleanly after peak");
+
+    // 2. 1-, 2-, and 3-medal slot geometry bounds and centers.
+    {
+        const auto s3 = ComputeCtrStarMedalSlots(90.0F);
+        Require(s3.Count == 3U &&
+                    Near(s3.Slots[0].ClipLeft, 105.0F) && Near(s3.Slots[0].ClipRight, 145.0F) &&
+                    Near(s3.Slots[0].CenterX, 130.0F) && Near(s3.Slots[0].CenterY, 21.5F) &&
+                    Near(s3.Slots[1].ClipLeft, 145.0F) && Near(s3.Slots[1].ClipRight, 175.0F) &&
+                    Near(s3.Slots[1].CenterX, 160.0F) && Near(s3.Slots[1].CenterY, 21.5F) &&
+                    Near(s3.Slots[2].ClipLeft, 175.0F) && Near(s3.Slots[2].ClipRight, 213.0F) &&
+                    Near(s3.Slots[2].CenterX, 190.0F) && Near(s3.Slots[2].CenterY, 21.5F),
+                "3-medal slot geometry mismatch");
+        const auto s2 = ComputeCtrStarMedalSlots(60.0F);
+        Require(s2.Count == 2U &&
+                    Near(s2.Slots[0].ClipLeft, 105.0F) && Near(s2.Slots[0].ClipRight, 160.0F) &&
+                    Near(s2.Slots[0].CenterX, 145.0F) && Near(s2.Slots[0].CenterY, 21.5F) &&
+                    Near(s2.Slots[1].ClipLeft, 160.0F) && Near(s2.Slots[1].ClipRight, 213.0F) &&
+                    Near(s2.Slots[1].CenterX, 175.0F) && Near(s2.Slots[1].CenterY, 21.5F),
+                "2-medal slot geometry mismatch");
+        const auto s1 = ComputeCtrStarMedalSlots(30.0F);
+        Require(s1.Count == 1U &&
+                    Near(s1.Slots[0].ClipLeft, 105.0F) && Near(s1.Slots[0].ClipRight, 213.0F) &&
+                    Near(s1.Slots[0].CenterX, 160.0F) && Near(s1.Slots[0].CenterY, 21.5F),
+                "1-medal slot geometry mismatch");
+        Require(ComputeCtrStarMedalSlots(74.0F).Count == 3U &&
+                    ComputeCtrStarMedalSlots(38.1F).Count == 2U &&
+                    ComputeCtrStarMedalSlots(38.0F).Count == 1U,
+                "medal count width thresholds mismatch");
+    }
+
+    // 3. End-to-end composer test: DP4 Star Medals draw stays single-submit when idle,
+    //    splits into non-pulsing slots first + pulsing slot last with transformed row0/row1
+    //    uniforms when RepeatStarMedalEvent advances, and does not re-trigger across Reset().
+    {
+        const StarboardCtr::TitleHooks savedHooks = StarboardCtr::GetTitleHooks();
+        struct RestoreHooks {
+            StarboardCtr::TitleHooks Prev;
+            ~RestoreHooks() {
+                gTestRepeatStarMedalEvent.store(0U, std::memory_order_relaxed);
+                StarboardCtr::SetTitleHooks(Prev);
+            }
+        } restoreHooks{savedHooks};
+        gTestRepeatStarMedalEvent.store(0U, std::memory_order_relaxed);
+        StarboardCtr::TitleHooks testHooks = savedHooks;
+        testHooks.Cheats.RepeatStarMedalEvent = &PollTestRepeatStarMedalEvent;
+        StarboardCtr::SetTitleHooks(testHooks);
+
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+
+        // Project kSprites[StarMedals] ([112..205, 6..38], 3-medal width=93) with
+        // DP4 rows c4-c7 (same pattern as MakeFrameCaptureCopyDraw) so
+        // FindLowerProjectionFirstRow finds firstRow=4.
+        Sm3dlPicaDrawPacket medalDraw = MakeDraw(StarMedals, Pass::Lower);
+        {
+            using namespace Asm;
+            auto& sh = medalDraw.VertexShader;
+            const std::array<uint32_t, 8> descriptors{
+                Descriptor("x", "zzzz"),
+                Descriptor("xyzw"),
+                Descriptor("xy", "xyzw", "zwzw", "xyzw"),
+                Descriptor("zw"),
+                Descriptor("x", "xyzw", "xyzw"),
+                Descriptor("y", "xyzw", "xyzw"),
+                Descriptor("z", "xyzw", "xyzw"),
+                Descriptor("w", "xyzw", "xyzw"),
+            };
+            const std::array<uint32_t, 9> program{
+                F1(MOVA, 0, V(0), 0, 0),
+                F1(MOV, R(1), C(kSpriteUniformBase), 0, 1, A0X),
+                Mad(R(0), V(0), R(1), R(1), 2),
+                F1(MOV, R(0), C(2), 0, 3),
+                F1(DP4, O(0), C(4), R(0), 4),
+                F1(DP4, O(0), C(5), R(0), 5),
+                F1(DP4, O(0), C(6), R(0), 6),
+                F1(DP4, O(0), C(7), R(0), 7),
+                F2(END, 0, 0),
+            };
+            for (size_t i = 0U; i < program.size(); ++i) sh.Program[i] = program[i];
+            for (size_t i = 0U; i < descriptors.size(); ++i) sh.Swizzles[i] = descriptors[i];
+            sh.ProgramWordCount = program.size();
+            sh.SwizzleWordCount = descriptors.size();
+            sh.FloatUniforms[2] = {0.0F, 0.0F, 0.5F, 1.0F};
+            sh.FloatUniforms[4] = {0.0F, -1.0F / 120.0F, 0.0F, 1.0F};
+            sh.FloatUniforms[5] = {-1.0F / 160.0F, 0.0F, 0.0F, 1.0F};
+            sh.FloatUniforms[6] = {0.0F, 0.0F, 1.0F, 0.0F};
+            sh.FloatUniforms[7] = {0.0F, 0.0F, 0.0F, 1.0F};
+        }
+
+        std::vector<Sm3dlPicaDrawPacket> courseLower;
+        for (const uint32_t sprite : kCourseSprites) {
+            courseLower.push_back(sprite == StarMedals ? medalDraw : MakeDraw(sprite, Pass::Lower));
+        }
+
+        // Calibrate into Course scene; no pulse active -> single submit (2 upper + 3 lower = 5 draws).
+        FeedCustomLowerFrame(stream, courseLower, 0U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, courseLower, 1U);
+        {
+            const auto idleBatch = fixture.Queue->TakePendingBatch();
+            Require(composer.Scene() == CtrSingleScreenScene::Course && idleBatch.Draws.size() == 5U,
+                    "idle Course star_medals must remain a single draw submit");
+            Require(Near(idleBatch.Draws[2].Packet.VertexShader.FloatUniforms[4][1], -1.0F / 120.0F, 1e-5F) &&
+                        Near(idleBatch.Draws[2].Packet.VertexShader.FloatUniforms[5][0], -1.0F / 160.0F, 1e-5F),
+                    "idle star_medals projection rows must stay untouched");
+        }
+
+        // Trigger repeat Star Medal on slot 1 (center medal, seq=1).
+        gTestRepeatStarMedalEvent.store((1ULL << 2U) | 1U, std::memory_order_relaxed);
+        FeedCustomLowerFrame(stream, courseLower, 2U);
+        (void)fixture.Queue->TakePendingBatch();
+        std::this_thread::sleep_for(std::chrono::milliseconds(45));
+        FeedCustomLowerFrame(stream, courseLower, 3U);
+        {
+            const auto pulseBatch = fixture.Queue->TakePendingBatch();
+            // 2 upper + 3 split star_medals draws (slots 0, 2, then pulsing slot 1 last) + lives + reserve = 7 draws.
+            Require(pulseBatch.Draws.size() == 7U,
+                    "pulsing 3-medal Course draw must emit 2 non-pulsing slots + 1 pulsing slot");
+            // Draws[2] and Draws[3]: non-pulsing slots 0 and 2 keep unmodified projection rows.
+            for (size_t idx : {size_t{2}, size_t{3}}) {
+                const auto& u = pulseBatch.Draws[idx].Packet.VertexShader.FloatUniforms;
+                Require(Near(u[4][1], -1.0F / 120.0F, 1e-5F) && Near(u[4][3], 1.0F, 1e-5F) &&
+                            Near(u[5][0], -1.0F / 160.0F, 1e-5F) && Near(u[5][3], 1.0F, 1e-5F) &&
+                            pulseBatch.Draws[idx].State.Scissor.Mode == Sm3dlPicaScissorMode::Include,
+                        "non-pulsing medal slots must emit first with normal projection uniforms and target clip");
+            }
+            // Draws[4]: pulsing slot 1 emitted LAST with scaled row0/row1 and bias around (160, 21.5).
+            const auto& pu = pulseBatch.Draws[4].Packet.VertexShader.FloatUniforms;
+            const float pRow0 = pu[4][1] / (-1.0F / 120.0F);
+            const float pRow1 = pu[5][0] / (-1.0F / 160.0F);
+            const float ndcX = 1.0F - 21.5F / 120.0F;
+            const float ndcY = 1.0F - 160.0F / 160.0F;
+            Require(pRow0 > 1.05F && pRow0 <= 1.321F && Near(pRow0, pRow1, 1e-4F) &&
+                        Near(pu[4][3], pRow0 + (1.0F - pRow0) * ndcX, 1e-4F) &&
+                        Near(pu[5][3], pRow1 + (1.0F - pRow1) * ndcY, 1e-4F) &&
+                        pulseBatch.Draws[4].State.Scissor.Mode == Sm3dlPicaScissorMode::Include,
+                    "pulsing slot 1 must emit last with exact sub-pixel TransformNextDrawProjectionRows scaling");
+        }
+
+        // Savestate restore (Reset) with same event seq=1 must NOT re-trigger the pulse!
+        composer.Reset();
+        FeedCustomLowerFrame(stream, courseLower, 4U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, courseLower, 5U);
+        {
+            const auto restoredBatch = fixture.Queue->TakePendingBatch();
+            Require(restoredBatch.Draws.size() == 5U,
+                    "Reset() must sync mLastStarMedalEvent so unchanged seq does not re-trigger pulse");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -6793,6 +7228,7 @@ int main() {
     TestWorldMapBlueClearRemap();
     TestHardwarePolishComposer();
     TestRc5Worker2ComposerFixes();
+    TestStarMedalPulseAndSlots();
     TestPauseTitleMoves();
     TestUpperIrisHidesLowerPieces();
     TestFarOutsideUpperDraws();

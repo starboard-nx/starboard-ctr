@@ -218,6 +218,8 @@ class Device {
     // frame, or with the switch off.
     bool SubmitTail();
     [[nodiscard]] bool EarlyTail() const noexcept { return mEarlyTail; }
+    [[nodiscard]] bool LastTailFinishedBeforeSwap() const noexcept { return mLastTailFinishedBeforeSwap; }
+    [[nodiscard]] uint32_t SwapchainCount() const noexcept { return mSwapchainCount; }
 
   private:
     void MarkSlow(GpuMark phase);
@@ -239,6 +241,9 @@ class Device {
         uint32_t ActiveStreamSize = 0;
         DkFence Fence{};
         bool Fenced = false;
+        DkFence TailFence{};
+        bool TailFenceArmed = false;
+        bool TailFinishedBeforeSwap = false;
         bool Timed = false; // its frame top and end timestamps were recorded
         bool Split = false; // and the two around the acquire
         // GPU marks of the scene (Mark): the phase each one ended.
@@ -304,6 +309,7 @@ class Device {
     bool mPresentThreaded = false;
     bool mWindowCompression = false; // config/deko3d_window_compression "1": on
     bool mEarlyTail = true; // config/deko3d_early_tail "0": off
+    bool mLastTailFinishedBeforeSwap = false;
     bool mLogAlwaysDirect = false; // config/deko3d_log_sync
     std::thread mPresentThread;
     std::mutex mPresentMutex;

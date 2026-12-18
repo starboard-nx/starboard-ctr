@@ -160,6 +160,46 @@ void TestStageScope() {
             "an unbound thread wrote a slot");
 }
 
+void TestPauseScope() {
+    Require(HangWatch::gPausedDepth.load(std::memory_order_acquire) == 0U && !HangWatch::IsPaused(),
+            "watchdog pause depth starts at 0");
+    StallTracker tracker;
+    Require(tracker.Observe(Observe(0, 1, 1, !HangWatch::IsPaused())).Kind == StallTracker::Verdict::None,
+            "initial active observation");
+    {
+        HangWatch::PauseScope outer;
+        Require(HangWatch::gPausedDepth.load(std::memory_order_acquire) == 1U && HangWatch::IsPaused(),
+                "outer PauseScope increments depth to 1");
+        {
+            HangWatch::PauseScope inner;
+            Require(HangWatch::gPausedDepth.load(std::memory_order_acquire) == 2U && HangWatch::IsPaused(),
+                    "nested PauseScope increments depth to 2");
+            for (uint64_t now = 1000; now <= 6000; now += 1000) {
+                Require(tracker.Observe(Observe(now, 1, 1, !HangWatch::IsPaused())).Kind ==
+                            StallTracker::Verdict::None,
+                        "paused watchdog must suppress hang reports while nested");
+            }
+        }
+        Require(HangWatch::gPausedDepth.load(std::memory_order_acquire) == 1U && HangWatch::IsPaused(),
+                "inner PauseScope exit decrements depth to 1");
+        for (uint64_t now = 7000; now <= 12000; now += 1000) {
+            Require(tracker.Observe(Observe(now, 1, 1, !HangWatch::IsPaused())).Kind ==
+                        StallTracker::Verdict::None,
+                    "paused watchdog must suppress hang reports until outer scope exits");
+        }
+    }
+    Require(HangWatch::gPausedDepth.load(std::memory_order_acquire) == 0U && !HangWatch::IsPaused(),
+            "outer PauseScope exit restores depth to 0");
+    // Re-armed cleanly after pause (last paused tick at 12000 ms): no immediate
+    // hang on first unpaused ticks, then reports at 15000 ms (>= 3000 ms stalled).
+    Require(tracker.Observe(Observe(13000, 1, 1, !HangWatch::IsPaused())).Kind == StallTracker::Verdict::None,
+            "first tick after pause must not count paused time");
+    Require(tracker.Observe(Observe(14000, 1, 1, !HangWatch::IsPaused())).Kind == StallTracker::Verdict::None,
+            "2 s stall after pause");
+    Require(tracker.Observe(Observe(15000, 1, 1, !HangWatch::IsPaused())).Kind == StallTracker::Verdict::Hang,
+            "3 s stall after pause must report hang");
+}
+
 // ---- synthetic heap in the newlib layout ---------------------------------------
 
 struct Chunk {
@@ -395,6 +435,7 @@ int main() {
     TestGuestPointerRegisters();
     TestGuestThreads();
     TestStageScope();
+    TestPauseScope();
     TestHeapWalkMatchesMallinfo();
     TestHeapWalkStopsOnCorruption();
     TestHeapWalkFuzz();

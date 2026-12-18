@@ -3,6 +3,7 @@
 #include "fast/sm3dl/gl_widescreen_menu_policy.h"
 #include "sm3dl_native_settings_menu_runtime.h"
 #include "sm3dl_native_controller_tap_latch.h"
+#include "sm3dl_native_hid_edge_capture.h"
 #include "starboard_title_hooks.h"
 #if defined(__SWITCH__)
 #include "fast/sm3dl/debug_menu.h"
@@ -382,11 +383,163 @@ void ObserveSwitchActiveNpadForRumble() noexcept {
   }
 }
 
+struct SwitchNpadFifoReader {
+  Sm3dlNativeGame::FifoEdgeCursor HandheldCursor{};
+  Sm3dlNativeGame::FifoEdgeCursor No1Cursor{};
+  u32 LastNo1StyleKind = 0U;
+
+  void Reset() noexcept {
+    HandheldCursor.Reset();
+    No1Cursor.Reset();
+    LastNo1StyleKind = 0U;
+  }
+
+  template <typename NpadState>
+  static Sm3dlNativeGame::FifoEdgeExtractResult ExtractStates(
+      const NpadState *states, size_t count, u32 connectedMask,
+      Sm3dlNativeGame::FifoEdgeCursor &cursor) noexcept {
+    if (count == 0U || (states[0].attributes & connectedMask) == 0U) {
+      cursor.Reset();
+      return {};
+    }
+    std::array<Sm3dlNativeGame::FifoButtonSample, 16> samples{};
+    size_t validCount = 0U;
+    const size_t n = std::min(count, samples.size());
+    for (size_t i = 0U; i < n; ++i) {
+      if ((states[i].attributes & connectedMask) == 0U) {
+        break;
+      }
+      samples[validCount++] = {
+          states[i].sampling_number,
+          Sm3dlNativeGame::MapSwitchNpadButtonsToGamepadMask(states[i].buttons),
+      };
+    }
+    if (validCount == 0U) {
+      cursor.Reset();
+      return {};
+    }
+    return Sm3dlNativeGame::ExtractChronologicalFifoEdges(
+        std::span<const Sm3dlNativeGame::FifoButtonSample>(samples.data(), validCount),
+        cursor, true);
+  }
+
+  Sm3dlNativeGame::FifoEdgeExtractResult Sample() noexcept {
+    constexpr u32 kConnectedMask = static_cast<u32>(HidNpadAttribute_IsConnected);
+    constexpr u32 kJoyDualConnectedMask =
+        static_cast<u32>(HidNpadAttribute_IsConnected) |
+        static_cast<u32>(HidNpadAttribute_IsLeftConnected) |
+        static_cast<u32>(HidNpadAttribute_IsRightConnected);
+
+    Sm3dlNativeGame::FifoEdgeExtractResult hhRes{};
+    if ((hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld) != 0U) {
+      std::array<HidNpadHandheldState, 16> hh{};
+      const size_t n = hidGetNpadStatesHandheld(HidNpadIdType_Handheld, hh.data(), hh.size());
+      hhRes = ExtractStates(hh.data(), n, kConnectedMask, HandheldCursor);
+    } else {
+      HandheldCursor.Reset();
+    }
+
+    Sm3dlNativeGame::FifoEdgeExtractResult no1Res{};
+    const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
+    u32 no1Kind = 0U;
+    if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U) {
+      no1Kind = HidNpadStyleTag_NpadFullKey;
+    } else if ((no1Style & HidNpadStyleTag_NpadJoyDual) != 0U) {
+      no1Kind = HidNpadStyleTag_NpadJoyDual;
+    } else if ((no1Style & HidNpadStyleTag_NpadJoyLeft) != 0U) {
+      no1Kind = HidNpadStyleTag_NpadJoyLeft;
+    } else if ((no1Style & HidNpadStyleTag_NpadJoyRight) != 0U) {
+      no1Kind = HidNpadStyleTag_NpadJoyRight;
+    }
+    if (no1Kind != LastNo1StyleKind) {
+      No1Cursor.Reset();
+      LastNo1StyleKind = no1Kind;
+    }
+    if (no1Kind == HidNpadStyleTag_NpadFullKey) {
+      std::array<HidNpadFullKeyState, 16> fk{};
+      const size_t n = hidGetNpadStatesFullKey(HidNpadIdType_No1, fk.data(), fk.size());
+      no1Res = ExtractStates(fk.data(), n, kConnectedMask, No1Cursor);
+    } else if (no1Kind == HidNpadStyleTag_NpadJoyDual) {
+      std::array<HidNpadJoyDualState, 16> jd{};
+      const size_t n = hidGetNpadStatesJoyDual(HidNpadIdType_No1, jd.data(), jd.size());
+      no1Res = ExtractStates(jd.data(), n, kJoyDualConnectedMask, No1Cursor);
+    } else if (no1Kind == HidNpadStyleTag_NpadJoyLeft) {
+      std::array<HidNpadJoyLeftState, 16> jl{};
+      const size_t n = hidGetNpadStatesJoyLeft(HidNpadIdType_No1, jl.data(), jl.size());
+      no1Res = ExtractStates(jl.data(), n, kConnectedMask, No1Cursor);
+    } else if (no1Kind == HidNpadStyleTag_NpadJoyRight) {
+      std::array<HidNpadJoyRightState, 16> jr{};
+      const size_t n = hidGetNpadStatesJoyRight(HidNpadIdType_No1, jr.data(), jr.size());
+      no1Res = ExtractStates(jr.data(), n, kConnectedMask, No1Cursor);
+    }
+
+    if (no1Res.HasSamples && !hhRes.HasSamples) {
+      return no1Res;
+    }
+    if (hhRes.HasSamples && !no1Res.HasSamples) {
+      return hhRes;
+    }
+    if (!hhRes.HasSamples && !no1Res.HasSamples) {
+      return {};
+    }
+    Sm3dlNativeGame::FifoEdgeExtractResult merged{};
+    merged.HasSamples = true;
+    merged.LatestButtons = hhRes.LatestButtons | no1Res.LatestButtons;
+    merged.RisingEdges = hhRes.RisingEdges | no1Res.RisingEdges;
+    merged.FallingEdges = hhRes.FallingEdges | no1Res.FallingEdges;
+    merged.DiscontinuityReset = hhRes.DiscontinuityReset || no1Res.DiscontinuityReset;
+    const bool no1Active =
+        (no1Res.RisingEdges | no1Res.FallingEdges | no1Res.LatestButtons) != 0U;
+    const bool hhActive =
+        (hhRes.RisingEdges | hhRes.FallingEdges | hhRes.LatestButtons) != 0U;
+    if (no1Active && !hhActive) {
+      merged.SubFrameSamples = no1Res.SubFrameSamples;
+      merged.SubFrameCount = no1Res.SubFrameCount;
+    } else if (hhActive && !no1Active) {
+      merged.SubFrameSamples = hhRes.SubFrameSamples;
+      merged.SubFrameCount = hhRes.SubFrameCount;
+    } else {
+      const auto &primary = no1Res.SubFrameCount >= hhRes.SubFrameCount ? no1Res : hhRes;
+      const uint32_t otherLatest =
+          (&primary == &no1Res) ? hhRes.LatestButtons : no1Res.LatestButtons;
+      merged.SubFrameCount = primary.SubFrameCount;
+      for (size_t i = 0U; i < primary.SubFrameCount; ++i) {
+        merged.SubFrameSamples[i] = primary.SubFrameSamples[i] | otherLatest;
+      }
+    }
+    return merged;
+  }
+};
+
+SwitchNpadFifoReader &SwitchNpadFifo() noexcept {
+  static SwitchNpadFifoReader reader;
+  return reader;
+}
+
 } // namespace
 #endif
 
 namespace {
-// config/input_tap_latch (sm3dl_native_controller_tap_latch.h).
+bool DirectPollEnabled() {
+  static const bool directPoll = [] {
+#if defined(__SWITCH__)
+    std::ifstream file(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("input_direct_poll"));
+    char first = '1';
+    if (file) file.get(first);
+    return first != '0';
+#else
+    const char *value = std::getenv("SM3DL_INPUT_DIRECT_POLL");
+    return value == nullptr || value[0] != '0';
+#endif
+  }();
+  return directPoll;
+}
+
+// ControllerTapLatch (sm3dl_native_controller_tap_latch.h):
+// Enabled by default on desktop unless config/controller_tap_latch starts with
+// '0' or SM3DL_INPUT_TAP_LATCH=0. On Switch, SwitchNpadFifoReader provides
+// direct 200 Hz Horizon HID edges by default; config/input_tap_latch opts into
+// SDL event watch as well if requested.
 bool ControllerTapLatchEnabled() {
   static const bool enabled = [] {
 #if defined(__SWITCH__)
@@ -396,8 +549,15 @@ bool ControllerTapLatchEnabled() {
     file.get(first);
     return first != '0';
 #else
-    const char *value = std::getenv("SM3DL_INPUT_TAP_LATCH");
-    return value != nullptr && value[0] == '1';
+    if (const char *value = std::getenv("SM3DL_INPUT_TAP_LATCH")) {
+      return value[0] != '0';
+    }
+    std::ifstream file("config/controller_tap_latch");
+    if (file) {
+      char first = '1';
+      if (file.get(first) && first == '0') return false;
+    }
+    return true;
 #endif
   }();
   return enabled;
@@ -411,6 +571,8 @@ Sm3dlNativeGame::ControllerTapLatch &ControllerTaps() {
 int ObserveControllerTapEvent(void *, SDL_Event *event) {
   if (event->type == SDL_CONTROLLERBUTTONDOWN) {
     ControllerTaps().ObserveButtonDown(event->cbutton.which, event->cbutton.button);
+  } else if (event->type == SDL_CONTROLLERBUTTONUP) {
+    ControllerTaps().ObserveButtonUp(event->cbutton.which, event->cbutton.button);
   } else if (event->type == SDL_CONTROLLERAXISMOTION &&
              (event->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ||
               event->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT)) {
@@ -419,6 +581,70 @@ int ObserveControllerTapEvent(void *, SDL_Event *event) {
                                     event->caxis.value);
   }
   return 0;
+}
+
+// Maps a GamepadButton bitmask (bits 0..16, matching ControllerTapLatch and
+// MapSwitchNpadButtonsToGamepadMask) through config.Bindings into 3DS HID
+// button bits (excluding Start, which uses StartButtonLatch).
+[[nodiscard]] uint32_t MapGamepadMaskToCtrHidButtons(
+    uint32_t gamepadMask,
+    const Sm3dlNativeGame::NativeControlConfig &config) noexcept {
+  if (!config.ControllerEnabled || gamepadMask == 0U) {
+    return 0U;
+  }
+  uint32_t hidMask = 0U;
+  for (size_t idx = 0U; idx < Sm3dlNativeGame::kNativeControlActionCount; ++idx) {
+    const auto action = static_cast<Sm3dlNativeGame::NativeControlAction>(idx);
+    if (action == Sm3dlNativeGame::NativeControlAction::Start) {
+      continue;
+    }
+    const auto padBtn = config.Bindings[idx].Gamepad;
+    if (padBtn == Sm3dlNativeGame::NativeGamepadButton::None) {
+      continue;
+    }
+    const int bit = static_cast<int>(padBtn);
+    if (bit < 0 || bit > Sm3dlNativeGame::ControllerTapLatch::kRightTrigger ||
+        (gamepadMask & (uint32_t{1U} << static_cast<unsigned>(bit))) == 0U) {
+      continue;
+    }
+    ThreeDsRecomp::Input::DigitalControl control{};
+    if (!Sm3dlNativeGame::MapNativeControlActionToThreeDsControl(action, &control)) {
+      continue;
+    }
+    const auto route = ThreeDsRecomp::Input::NativeRouteFor(control);
+    if (route.Channel == ThreeDsRecomp::Input::NativeChannelKind::StandardHidButton ||
+        route.Channel == ThreeDsRecomp::Input::NativeChannelKind::ExtraHidButton) {
+      hidMask |= ThreeDsRecomp::Input::ButtonMask(route.ButtonValue);
+    }
+  }
+  return hidMask;
+}
+
+[[nodiscard]] uint32_t RawSdlButtonsToGamepadMask(uint32_t rawPadButtons) noexcept {
+  // rawPadButtons stores SDL_CONTROLLER_BUTTON_* in bits 0..14 and triggers
+  // in bits 30/31; convert to GamepadButton bitmask 0..16.
+  uint32_t mask = rawPadButtons & 0x7FFFU;
+  if ((rawPadButtons & (uint32_t{1U} << 30)) != 0U) {
+    mask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
+  }
+  if ((rawPadButtons & (uint32_t{1U} << 31)) != 0U) {
+    mask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
+  }
+  return mask;
+}
+
+[[nodiscard]] bool ActionMapsToStepLatchedHidButton(
+    Sm3dlNativeGame::NativeControlAction action) noexcept {
+  if (action == Sm3dlNativeGame::NativeControlAction::Start) {
+    return false;
+  }
+  ThreeDsRecomp::Input::DigitalControl control{};
+  if (!Sm3dlNativeGame::MapNativeControlActionToThreeDsControl(action, &control)) {
+    return false;
+  }
+  const auto route = ThreeDsRecomp::Input::NativeRouteFor(control);
+  return route.Channel == ThreeDsRecomp::Input::NativeChannelKind::StandardHidButton ||
+         route.Channel == ThreeDsRecomp::Input::NativeChannelKind::ExtraHidButton;
 }
 
 struct BindingCaptureTimerState {
@@ -468,18 +694,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   // joystick state with its own lock, so the render thread's pump may run at
   // the same time. Switch: config/input_direct_poll containing "0" turns it
   // off; desktop: SM3DL_INPUT_DIRECT_POLL=0.
-  static const bool directPoll = [] {
-#if defined(__SWITCH__)
-    std::ifstream file(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("input_direct_poll"));
-    char first = '1';
-    if (file) file.get(first);
-    return first != '0';
-#else
-    const char *value = std::getenv("SM3DL_INPUT_DIRECT_POLL");
-    return value == nullptr || value[0] != '0';
-#endif
-  }();
-  if (directPoll) SDL_GameControllerUpdate();
+  if (DirectPollEnabled()) SDL_GameControllerUpdate();
 #if defined(__SWITCH__)
   ObserveSwitchActiveNpadForRumble();
 #endif
@@ -593,10 +808,21 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       menuButtons.B = held(SDL_CONTROLLER_BUTTON_B);
       menuButtons.X = held(SDL_CONTROLLER_BUTTON_X);
       menuButtons.Y = held(SDL_CONTROLLER_BUTTON_Y);
+#if defined(__SWITCH__)
+      // ConnectedPhysicalDeviceManager crosses Switch shoulders in SDL2
+      // (ZL/ZR -> Left/RightShoulder, L/R -> Left/RightTrigger) so 3DS L/R
+      // ergonomics land on ZL/ZR. Translate back to physical Switch labels
+      // for host UI menus (L/R Quality/Presets, L+R+Plus/Minus shortcuts).
+      menuButtons.L = (rawPadButtons & (uint32_t{1U} << 30)) != 0U;
+      menuButtons.R = (rawPadButtons & (uint32_t{1U} << 31)) != 0U;
+      menuButtons.ZL = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+      menuButtons.ZR = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+#else
       menuButtons.L = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
       menuButtons.R = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
       menuButtons.ZL = (rawPadButtons & (uint32_t{1U} << 30)) != 0U;
       menuButtons.ZR = (rawPadButtons & (uint32_t{1U} << 31)) != 0U;
+#endif
       menuButtons.Plus = held(SDL_CONTROLLER_BUTTON_START);
       menuButtons.Minus = held(SDL_CONTROLLER_BUTTON_BACK);
       // The left stick moves the selection (Y) and steps multi-value rows (X):
@@ -662,10 +888,20 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     };
     maskBtn(menuButtons.L3, SDL_CONTROLLER_BUTTON_LEFTSTICK);
     maskBtn(menuButtons.R3, SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+#if defined(__SWITCH__)
+    if (menuButtons.L) {
+      shortcutPadMask |= uint32_t{1U} << 30;
+      shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
+    }
+    if (menuButtons.R) {
+      shortcutPadMask |= uint32_t{1U} << 31;
+      shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
+    }
+    maskBtn(menuButtons.ZL, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+    maskBtn(menuButtons.ZR, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+#else
     maskBtn(menuButtons.L, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
     maskBtn(menuButtons.R, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-    maskBtn(menuButtons.Plus, SDL_CONTROLLER_BUTTON_START);
-    maskBtn(menuButtons.Minus, SDL_CONTROLLER_BUTTON_BACK);
     if (menuButtons.ZL) {
       shortcutPadMask |= uint32_t{1U} << 30;
       shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
@@ -674,6 +910,9 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       shortcutPadMask |= uint32_t{1U} << 31;
       shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
     }
+#endif
+    maskBtn(menuButtons.Plus, SDL_CONTROLLER_BUTTON_START);
+    maskBtn(menuButtons.Minus, SDL_CONTROLLER_BUTTON_BACK);
   }
   if (!hostGuiVisible && menuUsesLRStartSelect && lrOrZlZrHeld) {
     const uint32_t startSelectMask =
@@ -781,24 +1020,46 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
         controls.CancelBindingCapture();
     }
   }
+  uint32_t fifoRisingGamepad = 0U;
+  uint32_t fifoFallingGamepad = 0U;
+  std::array<uint32_t, Sm3dlNativeGame::FifoEdgeExtractResult::kMaxSubFrameSamples>
+      subFrameGamepadSamples{};
+  size_t subFrameGamepadCount = 0U;
+#if defined(__SWITCH__)
+  {
+    const auto switchFifo = SwitchNpadFifo().Sample();
+    if (switchFifo.HasSamples && !hostGuiVisible) {
+      fifoRisingGamepad |= switchFifo.RisingEdges & ~shortcutTapMask;
+      fifoFallingGamepad |= switchFifo.FallingEdges & ~shortcutTapMask;
+      subFrameGamepadCount = switchFifo.SubFrameCount;
+      for (size_t i = 0U; i < subFrameGamepadCount; ++i) {
+        subFrameGamepadSamples[i] = switchFifo.SubFrameSamples[i] & ~shortcutTapMask;
+      }
+    }
+  }
+#endif
   uint32_t tapMask = 0U;
   if (ControllerTapLatchEnabled()) {
     static std::once_flag tapWatchInstalled;
     std::call_once(tapWatchInstalled, [] { SDL_AddEventWatch(&ObserveControllerTapEvent, nullptr); });
     auto &taps = ControllerTaps();
     taps.SetController(selectedInstanceId, triggerThreshold);
-    // Taken (and cleared) only by a poll that a guest refresh consumes; host
-    // UI or an active menu shortcut combo drops latched shortcut buttons.
-    tapMask = (guestRefreshWillConsume || hostGuiVisible || shortcutComboHeld)
-                  ? taps.Take()
-                  : taps.Peek();
-    if (hostGuiVisible) {
-      tapMask = 0U;
-    } else if (shortcutTapMask != 0U) {
-      tapMask &= ~shortcutTapMask;
+    // Drain press and release events on every poll into StepButtonEdgeLatch
+    // (which retains edges across non-step VBlanks until the guest step commits).
+    const uint32_t sdlRising = taps.Take();
+    const uint32_t sdlFalling = taps.TakeReleases();
+    if (!hostGuiVisible) {
+      fifoRisingGamepad |= sdlRising & ~shortcutTapMask;
+      fifoFallingGamepad |= sdlFalling & ~shortcutTapMask;
+      // Keep non-HID page shortcut bindings (Gear/Map/Items) latched via tapMask
+      // when a guest refresh consumes the poll.
+      tapMask = guestRefreshWillConsume ? (sdlRising & ~shortcutTapMask) : 0U;
     }
   }
   LusHostButtonSource buttonSource(
+      window, keyboardCaptured, mouseCaptured,
+      !hostGuiVisible && padAttached, guestPadButtons, 0U);
+  LusHostButtonSource shortcutButtonSource(
       window, keyboardCaptured, mouseCaptured,
       !hostGuiVisible && padAttached, guestPadButtons, tapMask);
   const ThreeDsRecomp::Input::HostDeviceEnablement enabledDevices{
@@ -809,6 +1070,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
 
   for (size_t index = 0; index < kNativeControlActionCount; ++index) {
     const auto action = static_cast<NativeControlAction>(index);
+    const bool stepLatchedHidButton = ActionMapsToStepLatchedHidButton(action);
     const bool suppressActionLatch =
         hostGuiVisible ||
         (shortcutComboHeld &&
@@ -821,17 +1083,21 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
         (menuUsesLRStartSelect && lrOrZlZrHeld &&
          (action == NativeControlAction::Start ||
           action == NativeControlAction::Select));
-    if (suppressActionLatch) pollingState.PendingPressedActions[index] = false;
+    if (suppressActionLatch || stepLatchedHidButton) {
+      pollingState.PendingPressedActions[index] = false;
+    }
     const auto &binding = config.Bindings[index];
     const bool physicalHeld = ThreeDsRecomp::Input::IsHostBindingHeld(
-        binding, enabledDevices, buttonSource);
-    if (physicalHeld && !pollingState.PhysicalActions[index] &&
+        binding, enabledDevices,
+        stepLatchedHidButton ? buttonSource : shortcutButtonSource);
+    if (!stepLatchedHidButton && physicalHeld && !pollingState.PhysicalActions[index] &&
         !suppressActionLatch && action != NativeControlAction::Start) {
       pollingState.PendingPressedActions[index] = true;
     }
     pollingState.PhysicalActions[index] = physicalHeld;
     host.Actions[index] = physicalHeld;
-    if (guestRefreshWillConsume && action != NativeControlAction::Start) {
+    if (!stepLatchedHidButton && guestRefreshWillConsume &&
+        action != NativeControlAction::Start) {
       host.Actions[index] =
           physicalHeld || pollingState.PendingPressedActions[index];
       pollingState.PendingPressedActions[index] = false;
@@ -1075,15 +1341,225 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     }
   }
   ApplyNativeControlShortcutTouch(host, frame);
+  uint32_t suppressedHidMask = 0U;
   if (shortcutComboHeld || (menuUsesLRStartSelect && lrOrZlZrHeld)) {
-    const uint32_t startSelectHid =
+    suppressedHidMask |=
         Sm3dlNativeGame::NativeA32HidButtonMask(
             Sm3dlNativeGame::NativeA32HidButton::Start) |
         Sm3dlNativeGame::NativeA32HidButtonMask(
             Sm3dlNativeGame::NativeA32HidButton::Select);
-    frame.Hid.Buttons &= ~startSelectHid;
+  }
+  if (shortcutTapMask != 0U) {
+    suppressedHidMask |= MapGamepadMaskToCtrHidButtons(shortcutTapMask, config);
+  }
+  frame.Hid.Buttons &= ~suppressedHidMask;
+
+  // StepButtonEdgeLatch: captures every >= 5 ms tap and 15+ Hz rapid mash
+  // (1 -> 0 -> 1) across 200 Hz Switch HID FIFOs and desktop SDL events without
+  // clearing pending edges on non-step VBlanks (committed in window_frame.cpp
+  // only when a guest step completes).
+  auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
+  if (hostGuiVisible) {
+    edgeRuntime.Reset(0U);
+  } else {
+    const uint32_t startMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(
+            Sm3dlNativeGame::NativeA32HidButton::Start);
+    const uint32_t eligibleMask =
+        (ThreeDsRecomp::Input::kStandardHidButtonMask |
+         ThreeDsRecomp::Input::kExtraHidButtonMask) &
+        ~startMask & ~suppressedHidMask;
+    const uint32_t physicalHidButtons = frame.Hid.Buttons;
+    const uint32_t padPhysicalHid =
+        MapGamepadMaskToCtrHidButtons(
+            RawSdlButtonsToGamepadMask(guestPadButtons), config) &
+        eligibleMask;
+    const uint32_t nonPadPhysicalHid = physicalHidButtons & ~padPhysicalHid;
+    const uint32_t fifoRisingHid =
+        MapGamepadMaskToCtrHidButtons(fifoRisingGamepad, config) & eligibleMask;
+    const uint32_t fifoFallingHid =
+        MapGamepadMaskToCtrHidButtons(fifoFallingGamepad, config) & eligibleMask;
+    edgeRuntime.Latch.ObservePoll(physicalHidButtons, fifoRisingHid, fifoFallingHid);
+    const uint32_t resolvedHid =
+        edgeRuntime.Latch.ResolveForRefresh(physicalHidButtons, eligibleMask);
+    frame.Hid.Buttons =
+        (frame.Hid.Buttons & ~eligibleMask) | (resolvedHid & eligibleMask);
+    edgeRuntime.LastRawPhysicalButtons = physicalHidButtons;
+    edgeRuntime.LastNonPadButtons = nonPadPhysicalHid;
+    edgeRuntime.LastDeliveredButtons = frame.Hid.Buttons;
+    edgeRuntime.LastEligibleMask = eligibleMask;
+    if (subFrameGamepadCount > 0U) {
+      edgeRuntime.SubFrameCount = subFrameGamepadCount;
+      for (size_t i = 0U; i < subFrameGamepadCount; ++i) {
+        const uint32_t subHid =
+            (MapGamepadMaskToCtrHidButtons(subFrameGamepadSamples[i], config) &
+             eligibleMask) |
+            (nonPadPhysicalHid & ~suppressedHidMask);
+        edgeRuntime.SubFrameButtons[i] = subHid;
+      }
+    } else {
+      edgeRuntime.SubFrameCount = 0U;
+    }
   }
   return frame;
+}
+
+// Fast late physical pad refresh called after a > 0.4 ms AdvanceGuestClockTo
+// right before AdvanceHidToCurrentTick so button edges that arrived during
+// guest clock work reach the guest in the same VBlank.
+bool RefreshLivePadButtonsForHid(
+    NativeControlPollingState &pollingState,
+    uint32_t *latestResolvedButtonsOut) noexcept {
+  if (latestResolvedButtonsOut == nullptr) {
+    return false;
+  }
+  auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
+  const uint32_t eligibleMask = edgeRuntime.LastEligibleMask;
+  if (eligibleMask == 0U) {
+    return false;
+  }
+  const auto &config = pollingState.CachedEffectiveConfig;
+  if (!config.ControllerEnabled) {
+    return false;
+  }
+  if (DirectPollEnabled()) {
+    SDL_GameControllerUpdate();
+  }
+  uint32_t freshPadGamepadMask = 0U;
+  uint32_t freshRisingGamepad = 0U;
+  uint32_t freshFallingGamepad = 0U;
+  bool gotPadState = false;
+#if defined(__SWITCH__)
+  const auto switchFifo = SwitchNpadFifo().Sample();
+  if (switchFifo.HasSamples) {
+    gotPadState = true;
+    freshPadGamepadMask = switchFifo.LatestButtons;
+    freshRisingGamepad = switchFifo.RisingEdges;
+    freshFallingGamepad = switchFifo.FallingEdges;
+    if (switchFifo.SubFrameCount > 0U) {
+      for (size_t i = 0U; i < switchFifo.SubFrameCount; ++i) {
+        const uint32_t subHid =
+            (MapGamepadMaskToCtrHidButtons(switchFifo.SubFrameSamples[i], config) &
+             eligibleMask) |
+            edgeRuntime.LastNonPadButtons;
+        if (edgeRuntime.SubFrameCount < edgeRuntime.SubFrameButtons.size()) {
+          edgeRuntime.SubFrameButtons[edgeRuntime.SubFrameCount++] = subHid;
+        } else {
+          edgeRuntime.SubFrameButtons[edgeRuntime.SubFrameButtons.size() - 1U] = subHid;
+        }
+      }
+    }
+  }
+#endif
+  if (!gotPadState) {
+    SDL_GameController *pad = pollingState.CachedSdlController;
+    if (pad == nullptr || SDL_GameControllerGetAttached(pad) != SDL_TRUE) {
+      return false;
+    }
+    const int16_t triggerThreshold = static_cast<int16_t>(
+        32767 * std::clamp(config.TriggerDeadZonePercent, 0, 95) / 100);
+    for (int i = 0; i < Sm3dlNativeGame::ControllerTapLatch::kButtonCount; ++i) {
+      if (SDL_GameControllerGetButton(pad, static_cast<SDL_GameControllerButton>(i)) != 0) {
+        freshPadGamepadMask |= uint32_t{1U} << static_cast<unsigned>(i);
+      }
+    }
+    if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > triggerThreshold) {
+      freshPadGamepadMask |=
+          uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
+    }
+    if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > triggerThreshold) {
+      freshPadGamepadMask |=
+          uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
+    }
+    gotPadState = true;
+  }
+  if (ControllerTapLatchEnabled()) {
+    auto &taps = ControllerTaps();
+    freshRisingGamepad |= taps.Take();
+    freshFallingGamepad |= taps.TakeReleases();
+  }
+  const uint32_t freshPhysicalHid =
+      edgeRuntime.LastNonPadButtons |
+      (MapGamepadMaskToCtrHidButtons(freshPadGamepadMask, config) & eligibleMask);
+  const uint32_t freshRisingHid =
+      MapGamepadMaskToCtrHidButtons(freshRisingGamepad, config) & eligibleMask;
+  const uint32_t freshFallingHid =
+      MapGamepadMaskToCtrHidButtons(freshFallingGamepad, config) & eligibleMask;
+  edgeRuntime.Latch.ObservePoll(freshPhysicalHid, freshRisingHid, freshFallingHid);
+  const uint32_t resolved =
+      edgeRuntime.Latch.ResolveForRefresh(freshPhysicalHid, eligibleMask);
+  edgeRuntime.LastRawPhysicalButtons = freshPhysicalHid;
+  edgeRuntime.LastDeliveredButtons =
+      (edgeRuntime.LastDeliveredButtons & ~eligibleMask) | (resolved & eligibleMask);
+  *latestResolvedButtonsOut = resolved;
+  return true;
+}
+
+// Fast fresh input poll right before the second refresh of a Pair pass:
+// updates physical buttons (including Switch 200 Hz FIFO + StepButtonEdgeLatch)
+// and analog sticks without re-entering SettingsMenuRuntime::Sample or touch
+// hold counters.
+bool RefreshLivePadInputForPairStep(
+    NativeControlPollingState &pollingState,
+    const Sm3dlNativeGame::NativeAimProfileTransform &aimTransform,
+    bool allowCStick,
+    Sm3dlNativeGame::NativeA32InputFrame &physicalInputFrame) noexcept {
+  uint32_t freshButtons = 0U;
+  if (!RefreshLivePadButtonsForHid(pollingState, &freshButtons)) {
+    return false;
+  }
+  const auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
+  const uint32_t eligibleMask = edgeRuntime.LastEligibleMask;
+  physicalInputFrame.Hid.Buttons =
+      (physicalInputFrame.Hid.Buttons & ~eligibleMask) |
+      (freshButtons & eligibleMask);
+  const auto &config = pollingState.CachedEffectiveConfig;
+  SDL_GameController *pad = pollingState.CachedSdlController;
+  if (config.ControllerEnabled && pad != nullptr &&
+      SDL_GameControllerGetAttached(pad) == SDL_TRUE) {
+    const auto invertAxis = [](int16_t value) noexcept {
+      return static_cast<int16_t>(
+          std::clamp(-static_cast<int32_t>(value), -32767, 32767));
+    };
+    Sm3dlNativeGame::NativeControlHostInputState stickHost{};
+    stickHost.LeftStickX =
+        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
+    stickHost.LeftStickY = invertAxis(
+        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
+    stickHost.RightStickX =
+        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
+    stickHost.RightStickY = invertAxis(
+        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
+    auto rightStickCopy = pollingState.RightStickProfile;
+    const auto stickFrame = MapNativeControlInput(
+        config, stickHost, aimTransform, &rightStickCopy, false, nullptr);
+    const bool digitalCirclePadHeld =
+        pollingState.PhysicalActions[static_cast<size_t>(
+            Sm3dlNativeGame::NativeControlAction::MoveForward)] ||
+        pollingState.PhysicalActions[static_cast<size_t>(
+            Sm3dlNativeGame::NativeControlAction::MoveBackward)] ||
+        pollingState.PhysicalActions[static_cast<size_t>(
+            Sm3dlNativeGame::NativeControlAction::MoveLeft)] ||
+        pollingState.PhysicalActions[static_cast<size_t>(
+            Sm3dlNativeGame::NativeControlAction::MoveRight)];
+    if (!digitalCirclePadHeld) {
+      physicalInputFrame.Hid.CirclePadX = stickFrame.Hid.CirclePadX;
+      physicalInputFrame.Hid.CirclePadY = stickFrame.Hid.CirclePadY;
+    }
+    const bool digitalCStickHeld =
+        pollingState.PhysicalActions[static_cast<size_t>(
+            Sm3dlNativeGame::NativeControlAction::LookUp)] ||
+        pollingState.PhysicalActions[static_cast<size_t>(
+            Sm3dlNativeGame::NativeControlAction::LookDown)] ||
+        pollingState.PhysicalActions[static_cast<size_t>(
+            Sm3dlNativeGame::NativeControlAction::LookLeft)] ||
+        pollingState.PhysicalActions[static_cast<size_t>(
+            Sm3dlNativeGame::NativeControlAction::LookRight)];
+    if (allowCStick && !digitalCStickHeld) {
+      physicalInputFrame.CStick = stickFrame.CStick;
+    }
+  }
+  return true;
 }
 
 Sm3dlNativeGame::NativeA32InputFrame ResolveNativeA32GuestInput(
@@ -1141,7 +1617,9 @@ Sm3dlNativeGame::NativeA32InputFrame ResolveNativeA32GuestInput(
 
 void ShutdownNativeA32WindowInput() noexcept {
   BindingCaptureTimer() = {};
+  Sm3dlNativeGame::SharedHidEdgeCaptureRuntime().Reset(0U);
 #if defined(__SWITCH__)
+  SwitchNpadFifo().Reset();
   SwitchSixAxis().Shutdown();
 #endif
 }

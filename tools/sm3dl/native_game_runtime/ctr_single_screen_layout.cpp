@@ -72,7 +72,7 @@ constexpr float kCourseLevelLabelGlyphCenterX = 48.0F;
 // 29 px): Row 1 renders at ~18.0 px (7.5% screen height); Row 2 renders at
 // ~15.5 px (6.5%) on both left and right for clean visual symmetry.
 constexpr float kCourseLivesScale = 0.58F;
-constexpr float kCourseStarMedalsScale = 0.55F;
+constexpr float kCourseStarMedalsScale = 0.58F;
 constexpr float kCourseCoinsScale = 0.58F;
 constexpr float kCourseTimerScale = 0.62F;
 constexpr bool kCourseLevelLabelHidden = true;

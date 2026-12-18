@@ -1796,31 +1796,37 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
                 }
             }
         }
-        if ((overrideMask & kOverrideProjectionRows) != 0U &&
-            static_cast<size_t>(mNextDrawProjFirstRow) + 3U <
+        if ((overrideMask & kOverrideProjectionRows) != 0U) {
+            if (static_cast<size_t>(mNextDrawProjFirstRow) + 3U <
                 submission.Packet.VertexShader.FloatUniforms.size()) {
-            auto& floats = submission.Packet.VertexShader.FloatUniforms;
-            const size_t row0Idx = mNextDrawProjFirstRow;
-            const size_t row1Idx = row0Idx + 1U;
-            const size_t row3Idx = row0Idx + 3U;
-            const std::array<float, 4> row3 = floats[row3Idx];
-            {
-                const size_t page0 = row0Idx >> Sm3dlPicaFloatUniformTable::PageShift;
-                auto& pageRows0 = floats.MutablePage(page0);
-                auto& r0 = pageRows0[row0Idx & Sm3dlPicaFloatUniformTable::PageMask];
-                for (size_t c = 0U; c < 4U; ++c) {
-                    r0[c] = r0[c] * mNextDrawProjScaleRow0 +
-                            mNextDrawProjPitchRow0 * row3[c];
+                auto& floats = submission.Packet.VertexShader.FloatUniforms;
+                const size_t row0Idx = mNextDrawProjFirstRow;
+                const size_t row1Idx = row0Idx + 1U;
+                const size_t row3Idx = row0Idx + 3U;
+                const std::array<float, 4> row3 = floats[row3Idx];
+                {
+                    const size_t page0 = row0Idx >> Sm3dlPicaFloatUniformTable::PageShift;
+                    auto& pageRows0 = floats.MutablePage(page0);
+                    auto& r0 = pageRows0[row0Idx & Sm3dlPicaFloatUniformTable::PageMask];
+                    for (size_t c = 0U; c < 4U; ++c) {
+                        r0[c] = r0[c] * mNextDrawProjScaleRow0 +
+                                mNextDrawProjPitchRow0 * row3[c];
+                    }
+                }
+                {
+                    const size_t page1 = row1Idx >> Sm3dlPicaFloatUniformTable::PageShift;
+                    auto& pageRows1 = floats.MutablePage(page1);
+                    auto& r1 = pageRows1[row1Idx & Sm3dlPicaFloatUniformTable::PageMask];
+                    for (size_t c = 0U; c < 4U; ++c) {
+                        r1[c] = r1[c] * mNextDrawProjScaleRow1 +
+                                mNextDrawProjBiasRow1 * row3[c];
+                    }
                 }
             }
-            {
-                const size_t page1 = row1Idx >> Sm3dlPicaFloatUniformTable::PageShift;
-                auto& pageRows1 = floats.MutablePage(page1);
-                auto& r1 = pageRows1[row1Idx & Sm3dlPicaFloatUniformTable::PageMask];
-                for (size_t c = 0U; c < 4U; ++c) {
-                    r1[c] *= mNextDrawProjScaleRow1;
-                }
-            }
+            mNextDrawProjScaleRow0 = 1.0F;
+            mNextDrawProjPitchRow0 = 0.0F;
+            mNextDrawProjScaleRow1 = 1.0F;
+            mNextDrawProjBiasRow1 = 0.0F;
         }
         if ((overrideMask & kOverrideScaledComponents) != 0U) {
             const auto& scaled = mNextDrawScaledComponents;

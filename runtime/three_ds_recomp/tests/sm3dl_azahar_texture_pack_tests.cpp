@@ -1505,4 +1505,80 @@ TEST_F(Sm3dlAzaharTexturePackTest, RootPackWithCategorySubfoldersIsSinglePack) {
     EXPECT_NE(runtime.ResolveAndMaybeDump({8U, 8U, 0U, 0U, worldNative, {}}), nullptr);
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, NoPackJsonModernHashPriorityAndReadmeName) {
+    using namespace Sm3dl::Renderer;
+    const auto loadDir = Root / "no_pack_json_modern_priority";
+    const auto uiPackDir = loadDir / "0004000000053F00";
+    const auto worldPackDir = loadDir / "WorldPack";
+    std::filesystem::create_directories(uiPackDir);
+    std::filesystem::create_directories(worldPackDir);
+
+    // No pack.json in UI pack (only README.txt), yet its PNGs use modern format-9 hashes.
+    {
+        std::ofstream readme(uiPackDir / "README.txt");
+        readme << "Thank you for downloading Super Mario 3D Land HD UI Pack v2.0!\n";
+    }
+    {
+        std::ofstream packJson(worldPackDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "World HD Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    const std::vector<uint8_t> rawLa4(8U * 8U, 0x5AU);
+    const std::vector<uint8_t> decodedRgba(8U * 8U * 4U, 0x77U);
+    const uint64_t modernHash = AzaharCityHash64(rawLa4);
+
+    const std::vector<uint8_t> uiColor(8U * 8U * 4U, 240U);
+    const std::vector<uint8_t> worldColor(8U * 8U * 4U, 60U);
+    WriteAzaharTexturePng(uiPackDir / MakeAzaharTextureFilename(8U, 8U, modernHash, 9U, 0U), 8U, 8U, uiColor);
+    WriteAzaharTexturePng(worldPackDir / MakeAzaharTextureFilename(8U, 8U, modernHash, 9U, 0U), 8U, 8U, worldColor);
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    runtime.WaitForPendingLoads();
+
+    const auto packs = runtime.DiscoveredPacks();
+    ASSERT_EQ(packs.size(), 2U);
+    EXPECT_EQ(packs[0].Id, "0004000000053F00");
+    EXPECT_EQ(packs[0].DisplayName, "Super Mario 3D Land HD UI Pack v2.0");
+    EXPECT_EQ(packs[1].Id, "WorldPack");
+    EXPECT_EQ(packs[1].DisplayName, "World HD Pack");
+
+    const AzaharTextureRequest req{8U, 8U, 9U, 0U, rawLa4, decodedRgba};
+    // Priority 0 (UI pack, no pack.json) overrides Priority 1 (World pack, pack.json use_new_hash:true).
+    const auto uiWins = runtime.ResolveAndMaybeDump(req);
+    ASSERT_NE(uiWins, nullptr);
+    EXPECT_EQ(*uiWins->Rgba8, uiColor);
+    EXPECT_TRUE(uiWins->UseNewHash);
+
+    // Promote WorldPack above UI pack: WorldPack now wins cleanly.
+    runtime.SetPackPreferences({{"WorldPack", true}, {"0004000000053F00", true}});
+    runtime.WaitForPendingLoads();
+    const auto worldWins = runtime.ResolveAndMaybeDump(req);
+    ASSERT_NE(worldWins, nullptr);
+    EXPECT_EQ(*worldWins->Rgba8, worldColor);
+
+    // Promote UI pack (no pack.json) BACK above WorldPack while WorldPack stays enabled:
+    // cached WorldPack entry must be evicted and UI pack must win again.
+    runtime.SetPackPreferences({{"0004000000053F00", true}, {"WorldPack", true}});
+    runtime.WaitForPendingLoads();
+    const auto uiWinsAgain = runtime.ResolveAndMaybeDump(req);
+    ASSERT_NE(uiWinsAgain, nullptr);
+    EXPECT_EQ(*uiWinsAgain->Rgba8, uiColor);
+    EXPECT_TRUE(uiWinsAgain->UseNewHash);
+
+    // Disable WorldPack: UI pack still matches modern hash on its own.
+    runtime.SetPackPreferences({{"WorldPack", false}, {"0004000000053F00", true}});
+    runtime.WaitForPendingLoads();
+    const auto uiSolo = runtime.ResolveAndMaybeDump(req);
+    ASSERT_NE(uiSolo, nullptr);
+    EXPECT_EQ(*uiSolo->Rgba8, uiColor);
+}
+
 } // namespace

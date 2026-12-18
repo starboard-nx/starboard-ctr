@@ -53,6 +53,8 @@ struct CtrWidescreenFilterStats {
     uint64_t SuppressedUpperHudDraws = 0;
     uint64_t HiddenUpperHudDraws = 0;
     uint64_t DroppedRightEyeDraws = 0;
+    uint64_t LiftedSubtitleDraws = 0;
+    uint64_t TransformedUpperDialogDraws = 0;
 };
 
 class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
@@ -60,7 +62,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     CtrWidescreenFilter(Sm3dlNativePicaSubmissionQueue& queue,
                         const Sm3dlPicaPhysicalMemoryView& memory,
                         float wideFactor) noexcept
-        : mQueue(queue), mMemory(memory), mWideFactor(wideFactor > 1.0F ? wideFactor : 1.0F) {}
+        : mQueue(queue), mMemory(memory), mWideFactor(wideFactor > 1.0F ? wideFactor : 1.0F) {
+        mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
+    }
 
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWideFactor; }
     [[nodiscard]] const CtrWidescreenFilterStats& Stats() const noexcept { return mStats; }
@@ -99,6 +103,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mUpperHudRelocateEnabled.store(enabled, std::memory_order_relaxed);
     }
 
+    void SetUpperDialogTransform(const CtrTitleProfile::UpperDialogTransform& transform) noexcept {
+        mUpperDialogTransform = transform;
+    }
+
+    void SetLowerSubtitleComposeEnabled(bool enabled) noexcept {
+        mLowerSubtitleComposeExplicit.store(true, std::memory_order_relaxed);
+        mLowerSubtitleComposeEnabled.store(enabled, std::memory_order_relaxed);
+    }
+
     void SetHideHud(bool enabled) noexcept {
         mHideHud.store(enabled, std::memory_order_relaxed);
     }
@@ -122,7 +135,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mAutoModeEnterStreaks = {};
         mAutoModeExitStreaks = {};
         mCurrentAutoModeProbeHits = 0U;
+        mCurrentSubtitleContentMask = 0U;
+        mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
+        mCurrentSubtitleMaxBottom.fill(0.0F);
         mActiveAutoModeIndex.store(-1, std::memory_order_relaxed);
+        mSubtitleStripHasContent.store(false, std::memory_order_relaxed);
+        mSubtitleStripTopY.store(0.0F, std::memory_order_relaxed);
+        mSubtitleStripBottomY.store(0.0F, std::memory_order_relaxed);
     }
 
     void SetLowerQuickTapRules(const CtrTitleProfile::LowerQuickTapRule* rules,
@@ -179,6 +198,22 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return mActiveQuickTapIndex.load(std::memory_order_relaxed);
     }
 
+    [[nodiscard]] bool LowerSubtitleStripActive() const noexcept {
+        return ActiveSubtitleStripRule() != nullptr;
+    }
+
+    [[nodiscard]] bool LowerSubtitleHasContent() const noexcept {
+        return mSubtitleStripHasContent.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] float LowerSubtitleTopY() const noexcept {
+        return mSubtitleStripTopY.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] float LowerSubtitleBottomY() const noexcept {
+        return mSubtitleStripBottomY.load(std::memory_order_relaxed);
+    }
+
     void SetDebugLog(bool enabled) noexcept { mDebugLog = enabled; }
 
     // Clears transient per-frame and calibration state (e.g. on savestate load)
@@ -213,6 +248,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mCurrentLowerMatchedHudMask = 0U;
         mCurrentAutoModeProbeHits = 0U;
         mCurrentQuickTapProbeHits = 0U;
+        mCurrentSubtitleContentMask = 0U;
+        mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
+        mCurrentSubtitleMaxBottom.fill(0.0F);
         mLastLowerTexturedDraws.store(0U, std::memory_order_relaxed);
         mLastLowerNonBackdropDraws.store(0U, std::memory_order_relaxed);
         mLastMatchedLowerHudMask.store(0U, std::memory_order_relaxed);
@@ -222,6 +260,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mQuickTapExitStreaks = {};
         mActiveAutoModeIndex.store(-1, std::memory_order_relaxed);
         mActiveQuickTapIndex.store(-1, std::memory_order_relaxed);
+        mSubtitleStripHasContent.store(false, std::memory_order_relaxed);
+        mSubtitleStripTopY.store(0.0F, std::memory_order_relaxed);
+        mSubtitleStripBottomY.store(0.0F, std::memory_order_relaxed);
         mLowerHasContent.store(false, std::memory_order_relaxed);
         mSawNonEmptyLowerTransfer.store(false, std::memory_order_relaxed);
         mEmptyLowerTransferStreak.store(0U, std::memory_order_relaxed);
@@ -373,15 +414,24 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mUpperTopDialogSeenThisPass = false;
             }
             mUpperWideOverlaySeenThisPass = false;
+            const bool hudComposeReady =
+                mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
+                mLowerHudRegionCount > 0U &&
+                (mLowerHudMinLowerDraws == 0U ||
+                 mLastLowerTexturedDraws.load(std::memory_order_relaxed) >= mLowerHudMinLowerDraws);
+            const bool subtitleComposeAllowed =
+                mLowerSubtitleComposeExplicit.load(std::memory_order_relaxed)
+                    ? mLowerSubtitleComposeEnabled.load(std::memory_order_relaxed)
+                    : (mLowerHudRegionCount == 0U ||
+                       mLowerHudComposeEnabled.load(std::memory_order_relaxed));
+            const bool subtitleComposeReady =
+                (ActiveSubtitleStripRule() != nullptr) && subtitleComposeAllowed;
             const bool wantCompose =
                 isFirstUpperPass &&
                 mUpperTransfersPerFrame > 0U &&
-                mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
-                mLowerHudRegionCount > 0U &&
+                (hudComposeReady || subtitleComposeReady) &&
                 mSawLowerPassToSameTarget &&
-                mLastUpperColorPhys.has_value() &&
-                (mLowerHudMinLowerDraws == 0U ||
-                 mLastLowerTexturedDraws.load(std::memory_order_relaxed) >= mLowerHudMinLowerDraws);
+                mLastUpperColorPhys.has_value();
             if (wantCompose) {
                 mWithheldUpperTransfer = transfer;
                 mComposedColorPhys = *mLastUpperColorPhys;
@@ -416,6 +466,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             const uint8_t matchedHudMask = mCurrentLowerMatchedHudMask;
             const uint8_t autoProbeHits = mCurrentAutoModeProbeHits;
             const uint8_t quickTapProbeHits = mCurrentQuickTapProbeHits;
+            const uint8_t subtitleContentMask = mCurrentSubtitleContentMask;
+            const auto subtitleMinTop = mCurrentSubtitleMinTop;
+            const auto subtitleMaxBottom = mCurrentSubtitleMaxBottom;
             if (mDebugLog && mDebugDumpThisPass) {
                 std::fprintf(stderr, "SM3DL_LOWER_HUD_DEBUG transfer frame=%llu draws=%u non_bg=%u hud_mask=0x%02x composed=%d lifted=%llu dropped=%llu color_phys=0x%08x upper_phys=0x%08x\n",
                              static_cast<unsigned long long>(mLowerTransferCount),
@@ -437,6 +490,29 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mLastLowerNonBackdropDraws.store(nonBackdropDraws, std::memory_order_relaxed);
             mLastMatchedLowerHudMask.store(matchedHudMask, std::memory_order_relaxed);
             UpdateLowerClassifiers(draws, matchedHudMask, autoProbeHits, quickTapProbeHits);
+            {
+                const int activeAuto = mActiveAutoModeIndex.load(std::memory_order_relaxed);
+                const bool subtitleActiveNow =
+                    activeAuto >= 0 && activeAuto < static_cast<int>(mLowerAutoModeRuleCount) &&
+                    mLowerAutoModeRules[static_cast<size_t>(activeAuto)].Action ==
+                        LowerScreenAutoAction::SubtitleStrip &&
+                    mLowerAutoModeRules[static_cast<size_t>(activeAuto)].SubtitleSpec.Valid();
+                const bool subtitleHasContent =
+                    subtitleActiveNow &&
+                    ((subtitleContentMask & static_cast<uint8_t>(1U << activeAuto)) != 0U);
+                mSubtitleStripHasContent.store(subtitleHasContent, std::memory_order_relaxed);
+                if (subtitleHasContent) {
+                    const float topY = std::clamp(subtitleMinTop[static_cast<size_t>(activeAuto)],
+                                                  0.0F, kCtrUpperScreenHeight);
+                    const float botY = std::clamp(subtitleMaxBottom[static_cast<size_t>(activeAuto)],
+                                                  0.0F, kCtrUpperScreenHeight);
+                    mSubtitleStripTopY.store(topY, std::memory_order_relaxed);
+                    mSubtitleStripBottomY.store(botY, std::memory_order_relaxed);
+                } else {
+                    mSubtitleStripTopY.store(0.0F, std::memory_order_relaxed);
+                    mSubtitleStripBottomY.store(0.0F, std::memory_order_relaxed);
+                }
+            }
             const bool hasContent = draws > 0U;
             mLowerHasContent.store(hasContent, std::memory_order_relaxed);
             if (hasContent) {
@@ -456,6 +532,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mCurrentLowerMatchedHudMask = 0U;
             mCurrentAutoModeProbeHits = 0U;
             mCurrentQuickTapProbeHits = 0U;
+            mCurrentSubtitleContentMask = 0U;
+            mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
+            mCurrentSubtitleMaxBottom.fill(0.0F);
             mLowerPassColorPhys.reset();
 
             if (mHeldFillActive) {
@@ -867,10 +946,24 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                             constexpr float kProbeTol = 2.5F;
                             for (uint8_t i = 0U; i < mLowerAutoModeRuleCount; ++i) {
                                 const uint8_t bit = static_cast<uint8_t>(1U << i);
+                                const auto& rule = mLowerAutoModeRules[i];
+                                if (!isFullscreenBackdrop &&
+                                    rule.Action == LowerScreenAutoAction::SubtitleStrip &&
+                                    rule.SubtitleSpec.Valid()) {
+                                    const auto& sub = rule.SubtitleSpec;
+                                    if (left >= sub.SrcLeft - kProbeTol && right <= sub.SrcRight + kProbeTol &&
+                                        top >= sub.SrcTop - kProbeTol && bottom <= sub.SrcBottom + kProbeTol &&
+                                        drawW <= sub.MaxDrawWidth && drawH <= sub.MaxDrawHeight) {
+                                        mCurrentSubtitleContentMask |= bit;
+                                        const float dstTop = sub.TargetBottomY + (top - sub.SrcBottom) * sub.Scale;
+                                        const float dstBottom = sub.TargetBottomY + (bottom - sub.SrcBottom) * sub.Scale;
+                                        mCurrentSubtitleMinTop[i] = std::min(mCurrentSubtitleMinTop[i], dstTop);
+                                        mCurrentSubtitleMaxBottom[i] = std::max(mCurrentSubtitleMaxBottom[i], dstBottom);
+                                    }
+                                }
                                 if ((mCurrentAutoModeProbeHits & bit) != 0U) {
                                     continue;
                                 }
-                                const auto& rule = mLowerAutoModeRules[i];
                                 if (!rule.HasProbeRect() && rule.RequiredTextureWidth == 0U &&
                                     rule.RequiredTextureHeight == 0U) {
                                     continue;
@@ -957,6 +1050,48 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 }
 
                 if (composingThisDraw) {
+                    if (const auto* activeSubtitleRule = ActiveSubtitleStripRule()) {
+                        const auto& sub = activeSubtitleRule->SubtitleSpec;
+                        const bool isFullscreenBackdrop =
+                            measured && (left <= 4.0F && right >= 316.0F && top <= 4.0F && bottom >= 236.0F);
+                        constexpr float kSubTol = 2.5F;
+                        const bool matchesSubtitle =
+                            textured && measured && !isFullscreenBackdrop &&
+                            drawW > 0.0F && drawH > 0.0F &&
+                            left >= sub.SrcLeft - kSubTol && right <= sub.SrcRight + kSubTol &&
+                            top >= sub.SrcTop - kSubTol && bottom <= sub.SrcBottom + kSubTol &&
+                            drawW <= sub.MaxDrawWidth && drawH <= sub.MaxDrawHeight;
+                        if (!matchesSubtitle) {
+                            ++mStats.DroppedLowerHudDraws;
+                            return false;
+                        }
+                        CtrSingleScreenPlacement placement{};
+                        placement.Scale = sub.Scale;
+                        placement.AnchorX = (sub.SrcLeft + sub.SrcRight) * 0.5F;
+                        placement.AnchorY = sub.SrcBottom;
+                        placement.TargetX = sub.TargetCenterX;
+                        placement.TargetY = sub.TargetBottomY;
+                        placement.WideSide = 0.0F;
+                        const auto placed = CtrSingleScreenViewportFor(placement);
+                        const float scale = placed.Scale;
+                        Sm3dlPicaViewportState viewport = mScratchState.Viewport;
+                        viewport.CornerX = static_cast<int16_t>(std::lround(
+                            static_cast<float>(placed.CornerX) +
+                            scale * static_cast<float>(vpCornerX - mLowerBaseCornerX)));
+                        viewport.CornerY = static_cast<int16_t>(std::lround(
+                            static_cast<float>(placed.CornerY) +
+                            scale * static_cast<float>(vpCornerY - mLowerBaseCornerY)));
+                        viewport.HalfWidth = vpHalfW * scale;
+                        viewport.HalfHeight = vpHalfH * scale;
+                        mQueue.SetNextDrawViewport(viewport);
+                        if (mWideFactor > 1.0F) {
+                            mQueue.SetNextDrawWidescreen(2U, 0.0F);
+                        }
+                        mQueue.SetNextDrawDecodedState(&mScratchState);
+                        ++mStats.LiftedSubtitleDraws;
+                        ++mStats.LiftedLowerHudDraws;
+                        return true;
+                    }
                     if (matched == nullptr) {
                         ++mStats.DroppedLowerHudDraws;
                         return false;
@@ -1144,8 +1279,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                                 true, match.NudgeX, match.NudgeY);
                         return true;
                     }
-                    NoteUpperUiBounds(left, right, top, bottom, 0.0F);
                     NoteUpperPassOverlayBounds(left, right, top, bottom);
+                    if (TryApplyUpperDialogTransform(left, right, top, bottom,
+                                                     static_cast<uint8_t>(rows.FirstRow + 1U), true)) {
+                        return true;
+                    }
+                    NoteUpperUiBounds(left, right, top, bottom, 0.0F);
                 }
             }
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
@@ -1180,6 +1319,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     ApplyUpperHudRelocation(*match.Region, 0U, false, match.NudgeX, match.NudgeY);
                     return true;
                 }
+                NoteUpperPassOverlayBounds(left, right, top, bottom);
+                if (isDepthlessColorOverlay &&
+                    TryApplyUpperDialogTransform(left, right, top, bottom, 0U, false)) {
+                    return true;
+                }
                 float upperWideSide = 0.0F;
                 if (right <= 170.0F && left >= -20.0F) {
                     // High-Y end of rotated 240x400 target = presented left edge (+1).
@@ -1196,7 +1340,6 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     ++mStats.UpperOrthoCenteredDraws;
                 }
                 NoteUpperUiBounds(left, right, top, bottom, upperWideSide);
-                NoteUpperPassOverlayBounds(left, right, top, bottom);
             }
         } else {
             mQueue.SetNextDrawWidescreen(2U, 0.0F);
@@ -1289,8 +1432,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const bool hideHud = mHideHud.load(std::memory_order_relaxed);
         const bool relocateEnabled = mUpperHudRelocateEnabled.load(std::memory_order_relaxed);
         const bool lowerComposed = mLowerHudComposeEnabled.load(std::memory_order_relaxed);
-        const bool topDialog = mUpperTopDialogActive.load(std::memory_order_relaxed);
-        const bool bottomDialog = mUpperBottomDialogActive.load(std::memory_order_relaxed);
+        const bool topDialog = mUpperTopDialogSeenThisPass ||
+                               mUpperTopDialogActive.load(std::memory_order_relaxed);
+        const bool bottomDialog = mUpperBottomDialogSeenThisPass ||
+                                  mUpperBottomDialogActive.load(std::memory_order_relaxed);
         constexpr float kTol = 2.5F;
         for (uint8_t ri = 0U; ri < mUpperHudRegionCount; ++ri) {
             const auto& r = mUpperHudRegions[ri];
@@ -1324,7 +1469,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             if (!relocateEnabled) {
                 continue;
             }
-            if (r.SuppressDuringWideOverlay && mUpperWideOverlaySeenThisPass) {
+            if (r.SuppressDuringWideOverlay &&
+                (mUpperWideOverlaySeenThisPass || mUpperBottomDialogSeenThisPass || mUpperTopDialogSeenThisPass)) {
                 continue;
             }
             float nudgeX = 0.0F;
@@ -1402,6 +1548,86 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         }
         mQueue.SetNextDrawDecodedState(&mScratchState);
         ++mStats.RelocatedUpperHudDraws;
+    }
+
+    [[nodiscard]] const CtrTitleProfile::LowerScreenAutoModeRule* ActiveSubtitleStripRule() const noexcept {
+        const int active = mActiveAutoModeIndex.load(std::memory_order_relaxed);
+        if (active < 0 || active >= static_cast<int>(mLowerAutoModeRuleCount)) {
+            return nullptr;
+        }
+        const auto& rule = mLowerAutoModeRules[static_cast<size_t>(active)];
+        if (rule.Action != LowerScreenAutoAction::SubtitleStrip || !rule.SubtitleSpec.Valid()) {
+            return nullptr;
+        }
+        return &rule;
+    }
+
+    bool TryApplyUpperDialogTransform(float left, float right, float top, float bottom,
+                                      uint8_t projWideRow, bool isPerspective) noexcept {
+        if (!mUpperDialogTransform.Valid()) {
+            return false;
+        }
+        const float drawW = right - left;
+        const float drawH = bottom - top;
+        if (!(drawW > 0.0F && drawH > 0.0F) || (drawW >= 390.0F && drawH >= 230.0F)) {
+            return false;
+        }
+        const auto& cfg = mUpperDialogTransform;
+        constexpr float kTol = 2.5F;
+        const bool bottomActive = mUpperBottomDialogSeenThisPass ||
+                                  mUpperBottomDialogActive.load(std::memory_order_relaxed);
+        const bool topActive = cfg.ApplyToTopDialog && cfg.TopSrcBottom > cfg.TopSrcTop &&
+                               (mUpperTopDialogSeenThisPass ||
+                                mUpperTopDialogActive.load(std::memory_order_relaxed));
+        float anchorY = 0.0F;
+        float targetY = 0.0F;
+        bool matched = false;
+        if (bottomActive &&
+            left >= cfg.SrcLeft - kTol && right <= cfg.SrcRight + kTol &&
+            top >= cfg.SrcTop - kTol && bottom <= cfg.SrcBottom + kTol) {
+            anchorY = cfg.AnchorY;
+            targetY = cfg.TargetY;
+            matched = true;
+        } else if (topActive &&
+                   left >= cfg.SrcLeft - kTol && right <= cfg.SrcRight + kTol &&
+                   top >= cfg.TopSrcTop - kTol && bottom <= cfg.TopSrcBottom + kTol) {
+            anchorY = cfg.TopAnchorY;
+            targetY = cfg.TopTargetY;
+            matched = true;
+        }
+        if (!matched) {
+            return false;
+        }
+        CtrUpperScreenPlacement placement{};
+        placement.Moves = true;
+        placement.Scale = cfg.Scale;
+        placement.AnchorX = cfg.AnchorX;
+        placement.AnchorY = anchorY;
+        placement.TargetX = cfg.TargetX;
+        placement.TargetY = targetY;
+        placement.WideSide = 0.0F;
+        const auto placed = CtrUpperScreenViewportFor(
+            placement, isPerspective ? mWideFactor : 1.0F);
+        Sm3dlPicaViewportState viewport = mScratchState.Viewport;
+        viewport.CornerX = placed.CornerX;
+        viewport.CornerY = placed.CornerY;
+        viewport.HalfWidth = placed.HalfWidth;
+        viewport.HalfHeight = placed.HalfHeight;
+        mQueue.SetNextDrawViewport(viewport);
+        if (isPerspective) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
+        } else {
+            mQueue.SetNextDrawWidescreen(2U, 0.0F);
+        }
+        mQueue.SetNextDrawDecodedState(&mScratchState);
+        const float tLeft = cfg.TargetX + (left - cfg.AnchorX) * cfg.Scale;
+        const float tRight = cfg.TargetX + (right - cfg.AnchorX) * cfg.Scale;
+        const float tTop = targetY + (top - anchorY) * cfg.Scale;
+        const float tBottom = targetY + (bottom - anchorY) * cfg.Scale;
+        NoteUpperUiBounds(tLeft, tRight, tTop, tBottom, 0.0F);
+        ++mStats.TransformedUpperDialogDraws;
+        return true;
     }
 
     // Records overlap between a non-fullscreen upper-screen 2D UI draw and any
@@ -1620,6 +1846,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::array<CtrTitleProfile::UpperHudRegion, CtrTitleProfile::kMaxUpperHudRegions> mUpperHudRegions{};
     uint8_t mUpperHudRegionCount = 0U;
     std::atomic<bool> mUpperHudRelocateEnabled{true};
+    CtrTitleProfile::UpperDialogTransform mUpperDialogTransform{};
+    std::atomic<bool> mLowerSubtitleComposeExplicit{false};
+    std::atomic<bool> mLowerSubtitleComposeEnabled{true};
     std::atomic<bool> mHideHud{false};
     std::array<CtrTitleProfile::LowerScreenAutoModeRule, CtrTitleProfile::kMaxLowerAutoModeRules> mLowerAutoModeRules{};
     uint8_t mLowerAutoModeRuleCount = 0U;
@@ -1656,6 +1885,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint8_t mCurrentLowerMatchedHudMask = 0U;
     uint8_t mCurrentAutoModeProbeHits = 0U;
     uint8_t mCurrentQuickTapProbeHits = 0U;
+    uint8_t mCurrentSubtitleContentMask = 0U;
+    std::array<float, CtrTitleProfile::kMaxLowerAutoModeRules> mCurrentSubtitleMinTop{};
+    std::array<float, CtrTitleProfile::kMaxLowerAutoModeRules> mCurrentSubtitleMaxBottom{};
     std::atomic<uint32_t> mLastLowerTexturedDraws{0U};
     std::atomic<uint32_t> mLastLowerNonBackdropDraws{0U};
     std::atomic<uint8_t> mLastMatchedLowerHudMask{0U};
@@ -1665,6 +1897,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::array<uint8_t, CtrTitleProfile::kMaxLowerQuickTapRules> mQuickTapExitStreaks{};
     std::atomic<int> mActiveAutoModeIndex{-1};
     std::atomic<int> mActiveQuickTapIndex{-1};
+    std::atomic<bool> mSubtitleStripHasContent{false};
+    std::atomic<float> mSubtitleStripTopY{0.0F};
+    std::atomic<float> mSubtitleStripBottomY{0.0F};
     std::atomic<bool> mLowerHasContent{false};
     std::atomic<bool> mSawNonEmptyLowerTransfer{false};
     std::atomic<uint32_t> mEmptyLowerTransferStreak{0U};

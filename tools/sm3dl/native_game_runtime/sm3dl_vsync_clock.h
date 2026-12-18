@@ -162,13 +162,15 @@ private:
 };
 
 // Pacer deadline anchored to the vsync: the time closest to `deadlineNs`
-// on the grid lastVsync + k*period + offset.
+// on the grid lastVsync + k*period + offset. Supports negative pre-vsync
+// offsets (e.g. -2.0 ms) cleanly across 60.00 Hz and 59.94 Hz without
+// double-snapping or 53-bit double precision loss at large timestamps.
 [[nodiscard]] inline int64_t SnapDeadlineToVsync(int64_t deadlineNs, int64_t lastVsyncNs,
                                                  double periodNs, double offsetNs) {
   if (!(periodNs > 0.0)) return deadlineNs;
-  const double grid = static_cast<double>(lastVsyncNs) + offsetNs;
-  const double k = std::round((static_cast<double>(deadlineNs) - grid) / periodNs);
-  return static_cast<int64_t>(std::llround(grid + k * periodNs));
+  const double delta = static_cast<double>(deadlineNs - lastVsyncNs) - offsetNs;
+  const double k = std::round(delta / periodNs);
+  return lastVsyncNs + static_cast<int64_t>(std::llround(offsetNs + k * periodNs));
 }
 
 // Lock-free publication (seqlock) of the snapshot: written by one thread,
@@ -247,6 +249,17 @@ private:
 
 enum class VsyncClockSource : uint8_t { None = 0, DisplayEvent = 1, Acquire = 2 };
 
+// AcquireVsyncFilter only collects blocked-acquire samples once a 3+ image
+// swapchain has filled to 2 queued frames. When the model transitions from
+// unlocked to locked, performing a one-shot +1 period pacer extension drains
+// one frame from the nwindow FIFO so steady-state occupancy drops to 1.
+[[nodiscard]] inline bool ShouldDrainFullSwapchainOnLock(
+    VsyncClockSource source, uint32_t swapchainImages,
+    bool wasValid, bool nowValid) noexcept {
+  return source == VsyncClockSource::Acquire && swapchainImages >= 3U &&
+         !wasValid && nowValid;
+}
+
 // Vsync thread on the Switch (sm3dl_switch_vsync_clock.cpp; on the host, Start()
 // returns false). Times on the std::chrono::steady_clock clock (ns).
 class SwitchVsyncClock {
@@ -306,12 +319,18 @@ private:
   void *mImpl = nullptr;
 };
 
-// config/pacer_vsync: on by default on Switch (absent = on with 1.0 ms offset).
-// "0", "off", or "false" disables for A/B comparison. A finite number in
-// [0.0, 15.0] (e.g. "0.0", "0.5", "2") enables with that offset in milliseconds.
+// config/pacer_vsync: on by default on Switch (absent = on with -2.0 ms
+// pre-vsync offset so completed frames queue just before scanout instead of
+// right after). "0", "off", or "false" disables for A/B comparison. A finite
+// number in [-8.0, 16.0] (e.g. "-2.0", "0.0", "1.0") enables with that offset
+// in milliseconds.
+inline constexpr double kDefaultPacerVsyncOffsetMs = -2.0;
+inline constexpr double kMinPacerVsyncOffsetMs = -8.0;
+inline constexpr double kMaxPacerVsyncOffsetMs = 16.0;
+
 [[nodiscard]] inline bool ParsePacerVsyncConfig(bool filePresent, std::string_view text,
                                                 double *offsetMsOut = nullptr) {
-  if (offsetMsOut != nullptr) *offsetMsOut = 1.0;
+  if (offsetMsOut != nullptr) *offsetMsOut = kDefaultPacerVsyncOffsetMs;
   if (!filePresent) return true;
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
                            text.front() == '\r' || text.front() == '\n')) {
@@ -336,7 +355,7 @@ private:
   char *end = nullptr;
   const double parsed = std::strtod(lower.c_str(), &end);
   if (end != lower.c_str() && *end == '\0' && std::isfinite(parsed) &&
-      parsed >= 0.0 && parsed <= 15.0) {
+      parsed >= kMinPacerVsyncOffsetMs && parsed <= kMaxPacerVsyncOffsetMs) {
     if (offsetMsOut != nullptr) *offsetMsOut = parsed;
   }
   return true;

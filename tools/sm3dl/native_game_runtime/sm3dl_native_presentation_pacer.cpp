@@ -153,13 +153,25 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
     const bool anchored = mVsyncReader != nullptr &&
                           mVsyncReader(mVsyncUser, &vsync) && vsync.Valid &&
                           vsync.PeriodNs > 0.0;
+    const bool wasValid = mVsyncWasValid;
+    mVsyncWasValid = anchored;
+    uint32_t effectivePeriods = std::max(periods, 1U);
+    if (mDrainArmed &&
+        ShouldDrainFullSwapchainOnLock(mVsyncSource, mSwapchainImages,
+                                       wasValid, anchored)) {
+        // One-shot +1 period drain: lets nwindow scan out one queued frame
+        // without enqueueing a replacement, reducing FIFO depth from 2 to 1.
+        effectivePeriods += 1U;
+        mDrainArmed = false;
+        AddRelaxed(mVsyncLockDrains, 1U);
+    }
     std::chrono::nanoseconds period{0};
     if (anchored) {
         // The display's period, and the deadline back on its grid: the
         // CPU clock's 1/60 s drifted against the display (~0.2% slower),
         // and every lap of the phase put one frame past a vsync.
         period = std::chrono::nanoseconds(static_cast<int64_t>(
-            std::llround(vsync.PeriodNs * static_cast<double>(std::max(periods, 1U)))));
+            std::llround(vsync.PeriodNs * static_cast<double>(effectivePeriods))));
         mNextDeadline += period;
         const int64_t deadlineNs =
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -283,6 +295,8 @@ void NativeRealtimeRefreshPacer::ResetDeadline() noexcept {
     mHasPresentationTime = false;
     mNextDeadline = std::chrono::steady_clock::now();
     mNanosecondRemainder = 0;
+    mVsyncWasValid = false;
+    mDrainArmed = true;
 }
 
 void NativeRealtimeRefreshPacer::SetMaximumSpin(
@@ -296,6 +310,12 @@ void NativeRealtimeRefreshPacer::SetVsyncAnchor(
     mVsyncReader = reader;
     mVsyncUser = user;
     mVsyncOffset = offset;
+}
+
+void NativeRealtimeRefreshPacer::ConfigureVsyncLockDrain(
+    VsyncClockSource source, uint32_t swapchainImages) noexcept {
+    mVsyncSource = source;
+    mSwapchainImages = swapchainImages;
 }
 
 NativePacerTailCounters NativeRealtimeRefreshPacer::TailCounters() const noexcept {

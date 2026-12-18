@@ -8,6 +8,7 @@
 #include "sm3dl_native_a32_window_session.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_guest_overrides.h"
+#include "sm3dl_hang_watchdog.h"
 #include "sm3dl_switch_threads.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
@@ -1096,6 +1097,9 @@ void NativeA32WindowSession::Setup() {
           filter.SetUpperHudRegions(titleProfile.UpperHudRegions.data(),
                                     titleProfile.UpperHudRegionCount);
         }
+        if (titleProfile.DialogTransform.Valid()) {
+          filter.SetUpperDialogTransform(titleProfile.DialogTransform);
+        }
         if (titleProfile.HasLowerAutoModes()) {
           filter.SetLowerAutoModeRules(titleProfile.LowerAutoModeRules.data(),
                                        titleProfile.LowerAutoModeRuleCount);
@@ -1601,6 +1605,7 @@ void NativeA32WindowSession::Setup() {
           Sm3dlNativeGame::SetHostAudioMenuPaused(true);
           StarboardCtr::HdRumble::SilenceForBlockingIo();
           StarboardCtr::HdRumble::SetPaused(true);
+          Sm3dlNativeGame::HangWatch::PauseScope watchdogPause;
           renderStream.Drain();
           std::this_thread::sleep_for(std::chrono::milliseconds(45));
           char outUtf8[512] = {};

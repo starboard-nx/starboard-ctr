@@ -1,3 +1,4 @@
+#include "sm3dl_hang_watchdog.h"
 #include "starboard_mii_bridge.h"
 #include "starboard_title_hooks.h"
 
@@ -818,6 +819,7 @@ bool SyncKnownDatabaseFile() {
 
 bool LaunchSwitchMiiEditor() {
 #if defined(__SWITCH__)
+    Sm3dlNativeGame::HangWatch::PauseScope watchdogPause;
     const Result rc = miiLaShowMiiEdit(MiiSpecialKeyCode_Normal);
     std::fprintf(stderr, "STARBOARD_MII miiLaShowMiiEdit rc=0x%x\n", rc);
     Refresh();

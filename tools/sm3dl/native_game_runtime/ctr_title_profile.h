@@ -53,6 +53,7 @@ enum class LowerScreenAutoAction : uint8_t {
     AutoModal = 1,
     AutoCornerCard = 2,
     SuppressOverlay = 3,
+    SubtitleStrip = 4,
 };
 
 enum class CtrTitleKind : uint8_t {
@@ -184,6 +185,9 @@ struct CtrTitleProfile {
     const char* OverlayBaseTabLabel = nullptr;
     const char* OverlayStartTabLabel = nullptr;
     bool OverlayStyledModalChrome = false;
+    // Omit the "R-Stick + A Touch" legend section from the bottom overlay
+    // footer pill for titles that rely primarily on controller navigation.
+    bool OverlayHideTouchCursorHint = false;
     // Compact cropped corner minimap configuration for dual-screen titles
     // when BottomScreenStyle == 1 ("Corner minimap" / "Corner").
     struct CornerMinimapSpec {
@@ -265,6 +269,33 @@ struct CtrTitleProfile {
             UpperHudRegions[UpperHudRegionCount++] = region;
         }
     }
+    // Optional uniform transform for oversized upper-screen 2D dialogue boxes
+    // (and their text glyphs), centered on 16:9 (WideSide = 0.0F).
+    struct UpperDialogTransform {
+        bool Enabled = false;
+        // Region in native 400x240 upper-screen pixels where bottom dialogue
+        // boxes and glyphs live.
+        float SrcLeft = 0.0F;
+        float SrcTop = 140.0F;
+        float SrcRight = 400.0F;
+        float SrcBottom = 240.0F;
+        float AnchorX = 200.0F;
+        float AnchorY = 234.0F;
+        float TargetX = 200.0F;
+        float TargetY = 232.0F;
+        float Scale = 1.0F;
+        // Optional symmetric top-dialogue transform.
+        bool ApplyToTopDialog = false;
+        float TopSrcTop = 0.0F;
+        float TopSrcBottom = 100.0F;
+        float TopAnchorY = 8.0F;
+        float TopTargetY = 10.0F;
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return Enabled && Scale > 0.0F && Scale != 1.0F &&
+                   SrcRight > SrcLeft && SrcBottom > SrcTop;
+        }
+    };
+    UpperDialogTransform DialogTransform{};
     // When true, CtrWidescreenFilter skips the redundant right-eye upper pass
     // whenever 2+ upper passes per frame are calibrated, even if lower HUD
     // composition is disabled or unconfigured.
@@ -324,9 +355,31 @@ struct CtrTitleProfile {
             LowerHudRegions[LowerHudRegionCount++] = region;
         }
     }
+    // Configuration for LowerScreenAutoAction::SubtitleStrip (full-screen
+    // cinema caption extraction from the lower screen onto the upper screen).
+    struct LowerSubtitleStripSpec {
+        // Source caption band in 320x240 lower-screen pixels (origin top-left).
+        float SrcLeft = 0.0F;
+        float SrcTop = 0.0F;
+        float SrcRight = 320.0F;
+        float SrcBottom = 240.0F;
+        // Maximum draw dimensions (lower pixels); rejects full-screen backdrops/fades.
+        float MaxDrawWidth = 310.0F;
+        float MaxDrawHeight = 160.0F;
+        // Target placement in the 400x240 upper coordinate frame (centered on 16:9, WideSide = 0.0F).
+        float TargetCenterX = 200.0F;
+        float TargetBottomY = 230.0F;
+        float Scale = 1.0F;
+        bool DrawBackdropBar = true;
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return SrcRight > SrcLeft && SrcBottom > SrcTop &&
+                   MaxDrawWidth > 0.0F && MaxDrawHeight > 0.0F &&
+                   Scale > 0.0F;
+        }
+    };
     // Data-driven lower-screen mode classifier rule evaluated in priority order
     // by CtrWidescreenFilter to auto-open interactive modals, compact corner
-    // control cards, or suppress blank overlays.
+    // control cards, subtitle strips, or suppress blank overlays.
     struct LowerScreenAutoModeRule {
         LowerScreenAutoAction Action = LowerScreenAutoAction::None;
         uint32_t MinTexturedDraws = 0U;
@@ -342,15 +395,17 @@ struct CtrTitleProfile {
         float MaxProbeDrawHeight = 240.0F;
         uint16_t RequiredTextureWidth = 0U;
         uint16_t RequiredTextureHeight = 0U;
-        // Presentation when Action == AutoModal or AutoCornerCard:
+        // Presentation when Action == AutoModal, AutoCornerCard, or SubtitleStrip:
         Sm3dl::Renderer::UiOverlayLayoutSpec ModalLayout{};
         CornerMinimapSpec CardSpec{};
+        LowerSubtitleStripSpec SubtitleSpec{};
         // Optional controller-to-touch bindings active only while this rule is active.
         std::array<CtrTitleTouchShortcut, 2> ModeShortcuts{};
         uint8_t EnterStreak = 4U;
         uint8_t ExitStreak = 5U;
         [[nodiscard]] constexpr bool Valid() const noexcept {
-            return Action != LowerScreenAutoAction::None;
+            return Action != LowerScreenAutoAction::None &&
+                   (Action != LowerScreenAutoAction::SubtitleStrip || SubtitleSpec.Valid());
         }
         [[nodiscard]] constexpr bool HasProbeRect() const noexcept {
             return ProbeRight > ProbeLeft && ProbeBottom > ProbeTop;
@@ -455,6 +510,8 @@ struct CtrTitleProfile {
     bool CrouchJumpBuffer = false;
 };
 
+using UpperDialogTransform = CtrTitleProfile::UpperDialogTransform;
+using LowerSubtitleStripSpec = CtrTitleProfile::LowerSubtitleStripSpec;
 using LowerScreenAutoModeRule = CtrTitleProfile::LowerScreenAutoModeRule;
 using LowerQuickTapRule = CtrTitleProfile::LowerQuickTapRule;
 

@@ -121,8 +121,10 @@ CpuWait gSubmitWait;
 // per window is the number of parts) and the GPU's waits between parts.
 CpuWait gPartSubmitWait;
 // config/deko3d_early_tail: frames whose scanout went to the GPU before the
-// pacer's wait.
+// pacer's wait, and how many finished on the GPU before the swap vs still late.
 std::atomic<uint64_t> gPerfEarlyTails{0};
+std::atomic<uint64_t> gPerfEarlyTailOnTime{0};
+std::atomic<uint64_t> gPerfEarlyTailLate{0};
 std::atomic<uint64_t> gPerfIdleNs{0};
 // Frames whose scene was not finished when the commands of the swap (scanout,
 // overlay) reached the GPU, i.e. pictures presented before they were done.
@@ -389,6 +391,9 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
         return fail("dkSwapchainCreate");
     }
     dkSwapchainSetSwapInterval(mSwapchain, 1);
+    SetSwapchainImageCount(mSwapchainCount);
+    mLastTailFinishedBeforeSwap = false;
+    SetLastTailFinishedBeforeSwap(false);
     Log("deko3d: swapchain of %u images", mSwapchainCount);
 
     // One queue; zcull off by default (it lost tiles of decals in Aurora's
@@ -537,6 +542,7 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         return false;
     }
     dkSwapchainSetSwapInterval(mSwapchain, 1);
+    SetSwapchainImageCount(mSwapchainCount);
     if (mMailbox && !CreateMailbox(layoutMaker)) {
         if (error != nullptr) *error = "deko3d: resize mailbox";
         return false;
@@ -635,6 +641,8 @@ void Device::Destroy() noexcept {
         mTimestampsGpu = DK_GPU_ADDR_INVALID;
     }
     gPerfLive.store(false, std::memory_order_release);
+    mLastTailFinishedBeforeSwap = false;
+    SetLastTailFinishedBeforeSwap(false);
     if (mDevice != nullptr) {
         dkDeviceDestroy(mDevice);
         mDevice = nullptr;
@@ -742,6 +750,8 @@ void Device::BeginFrame() {
     slot.MarkCount = 0;
     slot.PartSubmits = 0;
     slot.TailStamped = false;
+    slot.TailFenceArmed = false;
+    slot.TailFinishedBeforeSwap = false;
     mWindowSlot = -1;
     mRecorded = false;
     mFrameOpen = true;
@@ -808,6 +818,8 @@ bool Device::SubmitTail() {
         dkCmdBufReportCounter(mCmd, DkCounter_Timestamp,
                               mTimestampsGpu + mSlot * kTimestampSlotBytes + 3U * kTimestampBytes);
     }
+    dkCmdBufSignalFence(mCmd, &slot.TailFence, false);
+    slot.TailFenceArmed = true;
     slot.TailStamped = true;
     Submit();
     gPerfEarlyTails.fetch_add(1, std::memory_order_relaxed);
@@ -900,6 +912,18 @@ void Device::EndFrame(AcquireHook hook) {
     gPerfFrames.fetch_add(1, std::memory_order_relaxed);
     gPerfSubmits.fetch_add(mStats.Submits - mFrameStartSubmits, std::memory_order_relaxed);
     gPerfCommandBytes.fetch_add(slot.CommandUsed, std::memory_order_relaxed);
+    const bool tailOnTime =
+        slot.TailFenceArmed && (dkFenceWait(&slot.TailFence, 0) == DkResult_Success);
+    slot.TailFinishedBeforeSwap = tailOnTime;
+    mLastTailFinishedBeforeSwap = tailOnTime;
+    SetLastTailFinishedBeforeSwap(tailOnTime);
+    if (slot.TailFenceArmed) {
+        if (tailOnTime) {
+            gPerfEarlyTailOnTime.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            gPerfEarlyTailLate.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     const uint64_t presentBegin = NowNanoseconds();
     if (mMailbox) {
         QueueMailbox();
@@ -1255,8 +1279,14 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     const uint64_t ns = GpuTicksToNs(t[3] - t[0]);
     gPerfGpuNs.fetch_add(ns, std::memory_order_relaxed);
     StoreMax(gPerfGpuMaxNs, ns);
-    if (split && t[1] >= t[0] && t[3] >= t[2]) {
-        const bool late = t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks;
+    if (split && t[1] >= t[0] && t[3] >= t[1] && t[3] >= t[2]) {
+        // When SubmitTail() ran before the pacer wait, t[2] is submitted while
+        // the scene may still be running so t[2] - t[1] is naturally near zero;
+        // TailFence polled right before dkQueuePresentImage is the true signal
+        // of whether GPU work finished before the swap.
+        const bool late = slot.TailFenceArmed
+                              ? !slot.TailFinishedBeforeSwap
+                              : (t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks);
         if (late) {
             gPerfLateSceneFrames.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1267,10 +1297,13 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
             gap.GapNs.fetch_add(t[2] > t[1] ? GpuTicksToNs(t[2] - t[1]) : 0U, std::memory_order_relaxed);
         }
     }
-    if (!split || t[1] < t[0] || t[2] < t[1] || t[3] < t[2]) {
+    if (!split || t[1] < t[0] || t[3] < t[1] || t[3] < t[2]) {
         return;
     }
-    const uint64_t tail = GpuTicksToNs(t[3] - t[2]);
+    // With early SubmitTail(), pipeline-top t[2] can be read before bottom-of-pipe
+    // t[1] retires; clamp t[2] to t[1] so tail time is never dropped or double-counted.
+    const uint64_t effectiveT2 = t[2] >= t[1] ? t[2] : t[1];
+    const uint64_t tail = GpuTicksToNs(t[3] - effectiveT2);
     // The scene starts when the previous frame's work ends, if it was queued
     // behind it (NativeGpuFrameBusyTicks on GL).
     const uint64_t previousEnd = std::exchange(mPreviousGpuEnd, t[3]);
@@ -1296,7 +1329,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     const uint64_t sceneAll = GpuTicksToNs(t[1] - t[0]);
     const uint64_t scene = sceneAll > idle ? sceneAll - idle : 0U;
     gPerfSceneNs.fetch_add(scene, std::memory_order_relaxed);
-    gPerfWaitNs.fetch_add(GpuTicksToNs(t[2] - t[1]), std::memory_order_relaxed);
+    gPerfWaitNs.fetch_add(GpuTicksToNs(effectiveT2 - t[1]), std::memory_order_relaxed);
     gPerfTailNs.fetch_add(tail, std::memory_order_relaxed);
     gPerfSplitFrames.fetch_add(1, std::memory_order_relaxed);
     StoreMax(gPerfBusyMaxNs, scene + tail);
@@ -1420,7 +1453,9 @@ std::string Deko3dPerfReport(unsigned long long hostFrames) {
     AppendCpuWaitReport(out, "submit", gSubmitWait);
     out << " part_submits_per_frame=" << static_cast<double>(gPartSubmitWait.Count.load(std::memory_order_relaxed)) / count;
     AppendCpuWaitReport(out, "part_submit", gPartSubmitWait);
-    out << " early_tails=" << gPerfEarlyTails.exchange(0, std::memory_order_relaxed);
+    out << " early_tails=" << gPerfEarlyTails.exchange(0, std::memory_order_relaxed)
+        << " early_tail_on_time=" << gPerfEarlyTailOnTime.exchange(0, std::memory_order_relaxed)
+        << " early_tail_late=" << gPerfEarlyTailLate.exchange(0, std::memory_order_relaxed);
     AppendCpuWaitReport(out, "queue_buffer", gQueueBufferWait);
     out << " swap_acquires=" << gSwapAcquires.exchange(0, std::memory_order_relaxed)
         << " mailbox_copies=" << gMailboxCopies.exchange(0, std::memory_order_relaxed)

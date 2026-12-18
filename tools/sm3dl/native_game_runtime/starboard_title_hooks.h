@@ -288,6 +288,12 @@ struct TitleCheatsProvider {
     bool (*ExecuteHook)(uint32_t pc, TitleCheatGuestState& state,
                         const TitleCheatMemory& memory, uint32_t* nextPc) noexcept = nullptr;
     bool (*IsCourseTimerHidden)() noexcept = nullptr;
+    // Monotonic packed event for repeat collectible-medal HUD pulse:
+    // bits [63:2] = strictly increasing sequence counter (0 = none),
+    // bits [1:0] = 0-based slot index (0..2).
+    uint64_t (*RepeatStarMedalEvent)() noexcept = nullptr;
+    // Optional active stage/scene identifier for diagnostic logs (nullptr or "" when unknown).
+    const char* (*CurrentStageName)() noexcept = nullptr;
 };
 
 struct TitleHooks {

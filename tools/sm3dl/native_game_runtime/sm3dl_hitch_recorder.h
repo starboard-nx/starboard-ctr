@@ -39,6 +39,7 @@ struct HitchSample {
   uint64_t TextureCreateNanoseconds = 0U;
   uint64_t ProgramLoadNanoseconds = 0U;
   uint64_t TexturesDecodedOnRenderThread = 0U;
+  const char *StageName = nullptr;
 };
 
 class HitchRecorder {
@@ -64,10 +65,16 @@ public:
         ++mCounts[static_cast<size_t>(cause)];
         ++mTotal;
         const auto grown = [](uint64_t now, uint64_t before) { return now > before ? now - before : 0U; };
-        char text[288];
+        char text[352];
+        const bool hasStage = sample.StageName != nullptr && sample.StageName[0] != '\0';
         std::snprintf(text, sizeof(text),
-                      "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
-                      "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f tex_rt=%llu\n",
+                      hasStage
+                          ? "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
+                            "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
+                            "tex_rt=%llu stage=%s\n"
+                          : "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
+                            "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
+                            "tex_rt=%llu\n",
                       static_cast<unsigned long long>(hostFrame), nowSeconds, dtMs,
                       dtMs - targetMs, HitchCauseName(cause), sample.GuestMs,
                       sample.GameBusyMs, static_cast<unsigned long long>(textures),
@@ -75,7 +82,8 @@ public:
                       grown(sample.TextureCreateNanoseconds, mPrevious.TextureCreateNanoseconds) / 1.0e6,
                       grown(sample.ProgramLoadNanoseconds, mPrevious.ProgramLoadNanoseconds) / 1.0e6,
                       static_cast<unsigned long long>(
-                          grown(sample.TexturesDecodedOnRenderThread, mPrevious.TexturesDecodedOnRenderThread)));
+                          grown(sample.TexturesDecodedOnRenderThread, mPrevious.TexturesDecodedOnRenderThread)),
+                      hasStage ? sample.StageName : "");
         line.emplace(text);
       }
     }

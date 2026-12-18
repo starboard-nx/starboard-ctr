@@ -452,7 +452,8 @@ bool NativeA32CtrHostServices::WriteIrRstSample(
 
 NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
     NativeA32Memory& memory, const NativeA32HidState& state,
-    const ThreeDsRecomp::Input::ExtraHidState& extraState) {
+    const ThreeDsRecomp::Input::ExtraHidState& extraState,
+    std::span<const uint32_t> subFrameButtonHistory) {
     mHidRuntimeProfile.SharedMemoryMapped =
         mHidSharedMemory && mHidSharedMemory->MappedAddress.has_value();
     const bool hidReady = mHidRuntimeProfile.SharedMemoryMapped &&
@@ -474,11 +475,57 @@ NativeA32CtrHidUpdateResult NativeA32CtrHostServices::AdvanceHidToCurrentTick(
             mNextHidPadTick = mSystemTicks;
             mHidScheduleInitialized = true;
         }
+        uint32_t pendingPadSamples = 0U;
+        if (!subFrameButtonHistory.empty()) {
+            for (uint64_t tick = mNextHidPadTick; tick <= mSystemTicks;) {
+                ++pendingPadSamples;
+                if (tick >
+                    std::numeric_limits<uint64_t>::max() - HidPadUpdateTicks) {
+                    break;
+                }
+                tick += HidPadUpdateTicks;
+            }
+        }
+        uint32_t sampleIndex = 0U;
+        uint32_t prevSubButtons = mHidRuntimeProfile.LastButtons;
         while (mNextHidPadTick <= mSystemTicks) {
-            if (!WriteHidSample(memory, state, mNextHidPadTick)) {
+            const NativeA32HidState* samplePtr = &state;
+            NativeA32HidState subSampleState;
+            if (!subFrameButtonHistory.empty() && pendingPadSamples > 1U &&
+                sampleIndex + 1U < pendingPadSamples) {
+                const size_t historySize = subFrameButtonHistory.size();
+                uint32_t chosenButtons = subFrameButtonHistory[0];
+                if (historySize == pendingPadSamples) {
+                    chosenButtons = subFrameButtonHistory[sampleIndex];
+                } else if (historySize > 1U) {
+                    // Distribute chronological 200 Hz samples across earlier ring
+                    // entries while preserving any transition inside a bucket.
+                    const size_t denom = static_cast<size_t>(pendingPadSamples - 1U);
+                    const size_t startIdx =
+                        (static_cast<size_t>(sampleIndex) * (historySize - 1U)) / denom;
+                    const size_t endIdx = std::min(
+                        historySize - 1U,
+                        (static_cast<size_t>(sampleIndex + 1U) * (historySize - 1U)) / denom);
+                    chosenButtons = subFrameButtonHistory[startIdx];
+                    if (endIdx > startIdx) {
+                        for (size_t h = startIdx; h <= endIdx; ++h) {
+                            if (subFrameButtonHistory[h] != prevSubButtons) {
+                                chosenButtons = subFrameButtonHistory[h];
+                                break;
+                            }
+                        }
+                    }
+                }
+                prevSubButtons = chosenButtons;
+                subSampleState = state;
+                subSampleState.Buttons = chosenButtons;
+                samplePtr = &subSampleState;
+            }
+            if (!WriteHidSample(memory, *samplePtr, mNextHidPadTick)) {
                 result.Status = NativeA32CtrHidUpdateStatus::Failed;
                 return result;
             }
+            ++sampleIndex;
             ++result.SamplesWritten;
             if (mNextHidPadTick >
                 std::numeric_limits<uint64_t>::max() - HidPadUpdateTicks) {

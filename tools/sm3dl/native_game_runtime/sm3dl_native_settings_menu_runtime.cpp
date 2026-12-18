@@ -316,8 +316,6 @@ const char* MiiSourceDisplayLabel(std::string_view sourceTag) noexcept {
     return "Default";
 }
 
-constexpr int kHudScaleHiddenIdx = static_cast<int>(kCtrHudScalePresetCount);
-
 constexpr int kSavestateSlotCount = 5;
 constexpr std::array<const char*, kSavestateSlotCount> kSavestateSlotLabels{
     "Quick", "Slot 1", "Slot 2", "Slot 3", "Slot 4",
@@ -479,6 +477,8 @@ struct State {
     bool ButtonMapPrevR = false;
     bool ButtonMapPrevLeft = false;
     bool ButtonMapPrevRight = false;
+    bool ButtonMapPrevMinus = false;
+    bool ButtonMapShow3dsDiagram = false;
     int ButtonMapMoveDir = 0;
     double ButtonMapMoveSeconds = 0.0;
     int ButtonMapMoveRepeats = 0;
@@ -505,6 +505,8 @@ struct State {
     bool TexPackPrevY = false;
     bool TexPackPrevL = false;
     bool TexPackPrevR = false;
+    bool TexPackPrevLeft = false;
+    bool TexPackPrevRight = false;
     int TexPackMoveDir = 0;
     double TexPackMoveSeconds = 0.0;
     int TexPackMoveRepeats = 0;
@@ -546,6 +548,7 @@ struct State {
     std::string StatusToastText;
     std::chrono::steady_clock::time_point StatusToastStartedAt{};
     std::chrono::steady_clock::time_point StatusToastExpiresAt{};
+    float ShortcutHintBottomLeftStack = 0.0F;
     std::vector<GameLanguage> AvailableLanguages;
     std::string ActiveBootLanguageCode = "en";
     std::string ActiveBootLanguageLabel = "English";
@@ -994,6 +997,8 @@ void OpenTexturePacksScreen(State& state,
     state.TexPackPrevY = false;
     state.TexPackPrevL = false;
     state.TexPackPrevR = false;
+    state.TexPackPrevLeft = false;
+    state.TexPackPrevRight = false;
     state.TexPackMoveDir = 0;
     state.TexPackMoveSeconds = 0.0;
     state.TexPackMoveRepeats = 0;
@@ -1140,12 +1145,10 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("distance_fog", "Distance fog", Applies::Now, on, 0U, std::string("0")));
     }
     {
-        // Hide course and world map HUD (shown when paused). Hidden from the
-        // Settings UI while still honouring manual config/hide_hud files (default off).
+        // Hide in-game HUD during gameplay (default off; shown when paused).
         const auto text = ReadSetting("hide_hud", "SM3DL_HIDE_HUD");
         const bool on = text.has_value() && !IsExplicitOff(text);
         Row row = OnOff("hide_hud", "Hide HUD", Applies::Now, on, 0U);
-        row.Hidden = true;
         rows.push_back(std::move(row));
     }
     {
@@ -1390,16 +1393,13 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("hud_overlay", "HUD overlay", Applies::Now, on, 0U, std::string("0")));
     }
     {
-        // Corner-anchored HUD size multiplier (or Hidden), remembered separately
-        // for handheld (config/hud_scale_handheld) and docked
-        // (config/hud_scale_docked) with fallback to legacy config/hud_scale,
-        // while keeping config/hide_hud 100% backwards-compatible.
+        // Corner-anchored HUD size multiplier, remembered separately for
+        // handheld (config/hud_scale_handheld) and docked
+        // (config/hud_scale_docked) with fallback to legacy config/hud_scale.
         auto& st = Get();
         const auto legacy = ReadSetting("hud_scale", "SM3DL_HUD_SCALE");
         const auto hhText = ReadSetting("hud_scale_handheld", "SM3DL_HUD_SCALE_HANDHELD");
         const auto dockedText = ReadSetting("hud_scale_docked", "SM3DL_HUD_SCALE_DOCKED");
-        const auto hideText = ReadSetting("hide_hud", "SM3DL_HIDE_HUD");
-        const bool hideHudOn = hideText.has_value() && !IsExplicitOff(hideText);
         st.HudScaleHandheldIdx = static_cast<int>(
             hhText.has_value() ? ParseCtrHudScaleIndex(*hhText)
                                : (legacy.has_value() ? ParseCtrHudScaleIndex(*legacy)
@@ -1410,21 +1410,17 @@ std::vector<Row> MakeRows() {
                                                          : kCtrHudDefaultScaleIndex));
         Row row;
         row.Key = "hud_scale";
-        // Persisted manually in Apply() to hud_scale_docked / hud_scale_handheld
-        // and hide_hud.
+        // Persisted manually in Apply() to hud_scale_docked or hud_scale_handheld.
         row.File.clear();
-        row.Label = "HUD";
+        row.Label = "HUD size";
         row.When = Applies::Now;
         row.Values = {
             {"Compact", std::string("compact"), 0U},
             {"Normal", std::nullopt, 0U},
             {"Large", std::string("large"), 0U},
             {"Extra large", std::string("xlarge"), 0U},
-            {"Hidden", std::string("hidden"), 0U},
         };
-        row.Configured = row.Current =
-            hideHudOn ? kHudScaleHiddenIdx
-                      : (st.DockedMode ? st.HudScaleDockedIdx : st.HudScaleHandheldIdx);
+        row.Configured = row.Current = st.DockedMode ? st.HudScaleDockedIdx : st.HudScaleHandheldIdx;
         row.DefaultValue = static_cast<int>(kCtrHudDefaultScaleIndex);
         rows.push_back(std::move(row));
     }
@@ -1489,8 +1485,12 @@ std::vector<Row> MakeRows() {
         int value = 1;
         if (text.has_value()) {
             const char first = text->empty() ? '1' : (*text)[0];
+#if defined(__SWITCH__)
+            // Migrate legacy v0.2.0 "1" (Low) configs back to Balanced (1) since
+            // this row is hidden from Settings; explicit "2" remains opt-in.
+            value = first == '0' ? 0 : first == '2' ? 2 : 1;
+#else
             value = first == 'h' || first == 'H' ? 1 : first == '0' ? 0 : 2;
-#if !defined(__SWITCH__)
             if (text->empty()) value = 1;   // desktop: an empty variable is the default
             if (first != '1' && value == 2) value = 0;  // desktop: only 0, 1 or h
 #endif
@@ -1889,11 +1889,11 @@ std::vector<Row> MakeRows() {
         placements.push_back({"hud_overlay", "Display", "Relocate floating HUD elements onto the wide screen"});
     }
     if (singleScreen || hasHudOverlay) {
-        placements.push_back({"hud_scale", "Display", "Adjust HUD size or hide the HUD during gameplay"});
+        placements.push_back({"hud_scale", "Display", "Adjust on-screen HUD size"});
     }
     placements.push_back({"hide_hud", "Display",
                           singleScreen ? "Hide course and world map HUD (shown when paused)"
-                                       : "Hide gameplay HUD elements"});
+                                       : "Hide in-game HUD during gameplay"});
     if (native60 || (!singleScreen && profile.BottomScreenCenteredOverlay)) {
         placements.push_back({"bottom_screen_style", "Display",
                               hasLowerHud ? "Choose between modal map or corner minimap"
@@ -2601,6 +2601,8 @@ void Apply(State& state, const Change& change) {
             state.ButtonMapPrevR = false;
             state.ButtonMapPrevLeft = false;
             state.ButtonMapPrevRight = false;
+            state.ButtonMapPrevMinus = false;
+            state.ButtonMapShow3dsDiagram = false;
             state.ButtonMapMoveDir = 0;
             state.ButtonMapMoveSeconds = 0.0;
             state.ButtonMapMoveRepeats = 0;
@@ -2719,27 +2721,14 @@ void Apply(State& state, const Change& change) {
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hud_scale") {
-        if (row.Current == kHudScaleHiddenIdx) {
-            state.HideHud = true;
-            (void)state.TheMenu.SyncRowValue("hide_hud", 1);
-            if (!state.ConfigDirectory.empty()) {
-                WriteSettingFile(state.ConfigDirectory + "hide_hud", std::string("1"));
-            }
-            BumpLiveDisplayRevision(state);
-            state.LogLines.push_back("hide_hud=1");
-            return;
-        }
         const int clamped = std::clamp(row.Current, 0, static_cast<int>(kCtrHudScalePresetCount) - 1);
         const char* modeFile = state.DockedMode ? "hud_scale_docked" : "hud_scale_handheld";
-        state.HideHud = false;
-        (void)state.TheMenu.SyncRowValue("hide_hud", 0);
         if (state.DockedMode) {
             state.HudScaleDockedIdx = clamped;
         } else {
             state.HudScaleHandheldIdx = clamped;
         }
         if (!state.ConfigDirectory.empty()) {
-            WriteSettingFile(state.ConfigDirectory + "hide_hud", std::nullopt);
             WriteSettingFile(state.ConfigDirectory + modeFile, state.TheMenu.FileText(change.RowIndex));
         }
         BumpLiveDisplayRevision(state);
@@ -2844,6 +2833,8 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
         state.TexPackPrevY = buttons.Y;
         state.TexPackPrevL = buttons.L;
         state.TexPackPrevR = buttons.R;
+        state.TexPackPrevLeft = buttons.Left;
+        state.TexPackPrevRight = buttons.Right;
         state.TexPackMoveDir = 0;
         state.TexPackMoveSeconds = 0.0;
         state.TexPackMoveRepeats = 0;
@@ -2872,12 +2863,16 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
     const bool yEdge = buttons.Y && !state.TexPackPrevY;
     const bool lEdge = buttons.L && !state.TexPackPrevL;
     const bool rEdge = buttons.R && !state.TexPackPrevR;
+    const bool leftEdge = buttons.Left && !state.TexPackPrevLeft;
+    const bool rightEdge = buttons.Right && !state.TexPackPrevRight;
     state.TexPackPrevA = buttons.A;
     state.TexPackPrevB = buttons.B;
     state.TexPackPrevX = buttons.X;
     state.TexPackPrevY = buttons.Y;
     state.TexPackPrevL = buttons.L;
     state.TexPackPrevR = buttons.R;
+    state.TexPackPrevLeft = buttons.Left;
+    state.TexPackPrevRight = buttons.Right;
 
     state.TexPackSelected = std::clamp(state.TexPackSelected, 0, itemCount - 1);
 
@@ -2930,8 +2925,8 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
         state.TexPackPreGrabOrder.clear();
         state.PrevMenuHdTexturesA = true;
         state.LogLines.push_back("texture_packs=close");
-    } else if (lEdge || rEdge) {
-        CycleTexturePackQuality(state, rEdge ? 1 : -1);
+    } else if (lEdge || rEdge || leftEdge || rightEdge) {
+        CycleTexturePackQuality(state, (rEdge || rightEdge) ? 1 : -1);
     } else if (xEdge) {
         bool anyDisabled = false;
         for (const auto& item : state.TexPackItems) {
@@ -3037,6 +3032,17 @@ void DrawButtonBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, fl
     list->AddCircleFilled(ImVec2(centre.x, centre.y + std::max(1.0F, iconSize * 0.06F)), r, IM_COL32(0, 0, 0, 56), 28);
     list->AddCircleFilled(centre, r, bg, 28);
     list->AddCircle(centre, r - stroke * 0.35F, ink, 28, stroke);
+    if (label != nullptr && (label[0] == '-' || label[0] == '+') && label[1] == '\0') {
+        const float arm = r * 0.46F;
+        const float thick = std::max(1.8F, r * 0.22F);
+        list->AddRectFilled(ImVec2(centre.x - arm, centre.y - thick * 0.5F),
+                            ImVec2(centre.x + arm, centre.y + thick * 0.5F), ink, thick * 0.35F);
+        if (label[0] == '+') {
+            list->AddRectFilled(ImVec2(centre.x - thick * 0.5F, centre.y - arm),
+                                ImVec2(centre.x + thick * 0.5F, centre.y + arm), ink, thick * 0.35F);
+        }
+        return;
+    }
     const float glyphSize = iconSize * 0.58F;
     const float glyphWidth = TextWidth(BodyFont(fonts, glyphSize), glyphSize, label);
     DrawBodyText(list, fonts, glyphSize,
@@ -3274,22 +3280,84 @@ bool IsOnOffBooleanRow(const Row& row) {
            (row.Values[0].Name == "on" && row.Values[1].Name == "off");
 }
 
-// Draws a sleek resolution-independent Nintendo Switch Pro / Joy-Con controller
-// silhouette with live-highlighted physical buttons (selected action's bound
-// button glows in `boundCol`; any physically held button glows in `liveCol`).
-void DrawSwitchControllerDiagram(ImDrawList* list,
-                                 const GameFonts& fonts,
-                                 ImVec2 areaMin,
-                                 ImVec2 areaMax,
-                                 NativeGamepadButton boundHighlight,
-                                 const Buttons& liveButtons,
-                                 ImU32 boundCol,
-                                 ImU32 liveCol,
-                                 bool capturingPulse) {
-    const float availW = std::max(80.0F, (areaMax.x - areaMin.x) * 0.90F);
+enum class ControllerDiagramStyle : uint8_t {
+    SwitchPro = 0,
+    SwitchHandheld = 1,
+    SwitchJoyCon = 2,
+    Nintendo3ds = 3,
+};
+
+ControllerDiagramStyle DetectConnectedSwitchControllerStyle() noexcept {
+#if defined(__SWITCH__)
+    if ((hidGetNpadStyleSet(HidNpadIdType_No1) & HidNpadStyleTag_NpadFullKey) != 0U) {
+        HidNpadFullKeyState st{};
+        if (hidGetNpadStatesFullKey(HidNpadIdType_No1, &st, 1U) > 0U &&
+            (st.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U) {
+            return ControllerDiagramStyle::SwitchPro;
+        }
+    }
+    if ((hidGetNpadStyleSet(HidNpadIdType_No1) & HidNpadStyleTag_NpadJoyDual) != 0U) {
+        HidNpadJoyDualState st{};
+        constexpr u32 kJoyDualConnectedMask =
+            static_cast<u32>(HidNpadAttribute_IsConnected) |
+            static_cast<u32>(HidNpadAttribute_IsLeftConnected) |
+            static_cast<u32>(HidNpadAttribute_IsRightConnected);
+        if (hidGetNpadStatesJoyDual(HidNpadIdType_No1, &st, 1U) > 0U &&
+            (st.attributes & kJoyDualConnectedMask) != 0U) {
+            return ControllerDiagramStyle::SwitchJoyCon;
+        }
+    }
+    if ((hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld) != 0U) {
+        HidNpadHandheldState st{};
+        if (hidGetNpadStatesHandheld(HidNpadIdType_Handheld, &st, 1U) > 0U &&
+            (st.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U) {
+            return ControllerDiagramStyle::SwitchHandheld;
+        }
+    }
+    if (appletGetOperationMode() == AppletOperationMode_Handheld) {
+        return ControllerDiagramStyle::SwitchHandheld;
+    }
+    return ControllerDiagramStyle::SwitchPro;
+#else
+    return ControllerDiagramStyle::SwitchPro;
+#endif
+}
+
+const char* ControllerDiagramStyleLabel(ControllerDiagramStyle style) noexcept {
+    switch (style) {
+    case ControllerDiagramStyle::SwitchHandheld: return "Handheld";
+    case ControllerDiagramStyle::SwitchJoyCon:   return "Joy-Con";
+    case ControllerDiagramStyle::Nintendo3ds:    return "Nintendo 3DS";
+    case ControllerDiagramStyle::SwitchPro:
+    default:                                     return "Pro Controller";
+    }
+}
+
+// Draws a resolution-independent controller silhouette (auto-detected Switch
+// Pro Controller / Handheld / Dual Joy-Con, or Nintendo 3DS) with glowing
+// accent highlights for the selected action and live green highlights for
+// physically pressed buttons.
+void DrawControllerDiagram(ImDrawList* list,
+                           const GameFonts& fonts,
+                           ImVec2 areaMin,
+                           ImVec2 areaMax,
+                           ControllerDiagramStyle style,
+                           NativeGamepadButton boundHighlight,
+                           std::optional<NativeControlAction> selected3dsAction,
+                           const std::array<NativeGamepadButton, kButtonMapEntryCount>& mapped,
+                           const Buttons& liveButtons,
+                           ImU32 boundCol,
+                           ImU32 liveCol,
+                           bool capturingPulse) {
+    const float availW = std::max(80.0F, (areaMax.x - areaMin.x) * 0.92F);
     const float availH = std::max(60.0F, (areaMax.y - areaMin.y) * 0.88F);
-    const float ctrlW = std::min(availW, availH * 1.48F);
-    const float ctrlH = ctrlW / 1.48F;
+    float aspect = 1.48F;
+    if (style == ControllerDiagramStyle::SwitchHandheld) aspect = 1.94F;
+    else if (style == ControllerDiagramStyle::SwitchJoyCon) aspect = 1.38F;
+    else if (style == ControllerDiagramStyle::Nintendo3ds) aspect = 1.62F;
+
+    const float ctrlW = std::min(availW, availH * aspect);
+    const float ctrlH = ctrlW / aspect;
     const float cx = (areaMin.x + areaMax.x) * 0.5F;
     const float cy = (areaMin.y + areaMax.y) * 0.5F + ctrlH * 0.03F;
 
@@ -3300,15 +3368,15 @@ void DrawSwitchControllerDiagram(ImDrawList* list,
     const ImU32 shellShadow = IM_COL32(0, 0, 0, 74);
     const ImU32 shellBody = IM_COL32(36, 42, 54, 255);
     const ImU32 shellInner = IM_COL32(46, 54, 68, 255);
-    const ImU32 shellRim = IM_COL32(255, 255, 255, 36);
+    const ImU32 shellRim = IM_COL32(255, 255, 255, 38);
+    const ImU32 screenFrame = IM_COL32(22, 26, 34, 255);
+    const ImU32 screenGlass = IM_COL32(30, 38, 52, 255);
     const ImU32 capRestFill = IM_COL32(64, 72, 86, 255);
-    const ImU32 capRestRim = IM_COL32(120, 132, 150, 150);
-    const ImU32 capRestInk = IM_COL32(226, 234, 246, 235);
+    const ImU32 capRestRim = IM_COL32(126, 138, 158, 155);
+    const ImU32 capRestInk = IM_COL32(228, 236, 248, 238);
 
-    auto buttonStyle = [&](NativeGamepadButton btn, ImU32& fill, ImU32& rim, ImU32& ink,
-                           bool& glow, ImU32& glowCol) {
-        const bool isBound = (btn != NativeGamepadButton::None && btn == boundHighlight);
-        const bool isHeld = IsLiveMenuButtonHeld(liveButtons, btn);
+    auto resolveStyle = [&](bool isBound, bool isHeld, ImU32& fill, ImU32& rim, ImU32& ink,
+                            bool& glow, ImU32& glowCol) {
         glow = isBound || isHeld;
         if (isHeld) {
             fill = liveCol;
@@ -3318,7 +3386,7 @@ void DrawSwitchControllerDiagram(ImDrawList* list,
         } else if (isBound) {
             const ImU32 col = capturingPulse ? liveCol : boundCol;
             fill = col;
-            rim = IM_COL32(255, 255, 255, 230);
+            rim = IM_COL32(255, 255, 255, 232);
             ink = ContrastTextOn(col);
             glowCol = col;
         } else {
@@ -3329,11 +3397,29 @@ void DrawSwitchControllerDiagram(ImDrawList* list,
         }
     };
 
-    auto drawPillButton = [&](float nx, float ny, float nw, float nh, float radFrac,
-                              NativeGamepadButton btn, const char* label) {
-        ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
-        bool glow = false;
-        buttonStyle(btn, fill, rim, ink, glow, glowCol);
+    auto buttonStyle = [&](NativeGamepadButton btn, ImU32& fill, ImU32& rim, ImU32& ink,
+                           bool& glow, ImU32& glowCol) {
+        const bool isBound = (btn != NativeGamepadButton::None && btn == boundHighlight);
+        const bool isHeld = IsLiveMenuButtonHeld(liveButtons, btn);
+        resolveStyle(isBound, isHeld, fill, rim, ink, glow, glowCol);
+    };
+
+    auto action3dsStyle = [&](NativeControlAction act, ImU32& fill, ImU32& rim, ImU32& ink,
+                              bool& glow, ImU32& glowCol) {
+        const bool isBound = selected3dsAction.has_value() && (*selected3dsAction == act);
+        bool isHeld = false;
+        for (size_t i = 0U; i < kButtonMapEntryCount; ++i) {
+            if (kButtonMapEntries[i].Action == act) {
+                isHeld = IsLiveMenuButtonHeld(liveButtons, mapped[i]);
+                break;
+            }
+        }
+        resolveStyle(isBound, isHeld, fill, rim, ink, glow, glowCol);
+    };
+
+    auto drawPill = [&](float nx, float ny, float nw, float nh, float radFrac,
+                        ImU32 fill, ImU32 rim, ImU32 ink, bool glow, ImU32 glowCol,
+                        const char* label, float lblScale = 0.62F) {
         const float halfW = nw * ctrlW * 0.5F;
         const float halfH = nh * ctrlH * 0.5F;
         const ImVec2 c = pt(nx, ny);
@@ -3344,11 +3430,19 @@ void DrawSwitchControllerDiagram(ImDrawList* list,
             const float g = std::max(3.0F, ctrlW * 0.015F);
             list->AddRectFilled(ImVec2(bMin.x - g, bMin.y - g), ImVec2(bMax.x + g, bMax.y + g),
                                 WithAlpha(glowCol, 88), rad + g);
+            list->AddRect(ImVec2(bMin.x - g * 0.5F, bMin.y - g * 0.5F),
+                          ImVec2(bMax.x + g * 0.5F, bMax.y + g * 0.5F),
+                          WithAlpha(glowCol, 220), rad + g * 0.5F, 0, 1.4F);
         }
         list->AddRectFilled(bMin, bMax, fill, rad);
         list->AddRect(bMin, bMax, rim, rad, 0, glow ? 1.8F : 1.1F);
         if (label != nullptr && label[0] != '\0') {
-            const float lblSz = std::max(10.0F, std::round((bMax.y - bMin.y) * 0.62F));
+            float lblSz = std::max(9.0F, std::round((bMax.y - bMin.y) * lblScale));
+            const float maxW = std::max(12.0F, (bMax.x - bMin.x) - 6.0F);
+            const float rawW = TextWidth(BodyFont(fonts, lblSz), lblSz, label);
+            if (rawW > maxW && rawW > 0.0F) {
+                lblSz = std::max(8.0F, lblSz * (maxW / rawW));
+            }
             const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, label);
             DrawBodyText(list, fonts, lblSz,
                          ImVec2(std::round((bMin.x + bMax.x - tw) * 0.5F),
@@ -3357,64 +3451,28 @@ void DrawSwitchControllerDiagram(ImDrawList* list,
         }
     };
 
-    // 1. Rear Triggers (ZL / ZR) sitting behind top shoulders.
-    drawPillButton(-0.29F, -0.44F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::LeftTrigger, "ZL");
-    drawPillButton(0.29F, -0.44F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::RightTrigger, "ZR");
+    auto drawPillButton = [&](float nx, float ny, float nw, float nh, float radFrac,
+                              NativeGamepadButton btn, const char* label) {
+        ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
+        bool glow = false;
+        buttonStyle(btn, fill, rim, ink, glow, glowCol);
+        drawPill(nx, ny, nw, nh, radFrac, fill, rim, ink, glow, glowCol, label);
+    };
 
-    // 2. Shoulder Bumpers (L / R).
-    drawPillButton(-0.29F, -0.31F, 0.26F, 0.105F, 0.45F, NativeGamepadButton::LeftShoulder, "L");
-    drawPillButton(0.29F, -0.31F, 0.26F, 0.105F, 0.45F, NativeGamepadButton::RightShoulder, "R");
-
-    // 3. Switch Pro / Joy-Con Grip Body Silhouette (ambient shadow + rounded lobes + center bridge).
-    const float lobeRad = std::round(ctrlW * 0.14F);
-    const float bridgeRad = std::round(ctrlW * 0.06F);
-    const ImVec2 lMin = pt(-0.46F, -0.25F);
-    const ImVec2 lMax = pt(-0.12F, 0.45F);
-    const ImVec2 rMin = pt(0.12F, -0.25F);
-    const ImVec2 rMax = pt(0.46F, 0.45F);
-    const ImVec2 cMin = pt(-0.26F, -0.24F);
-    const ImVec2 cMax = pt(0.26F, 0.24F);
-
-    const ImVec2 sh(2.0F, 5.0F);
-    list->AddRectFilled(ImVec2(lMin.x + sh.x, lMin.y + sh.y), ImVec2(lMax.x + sh.x, lMax.y + sh.y),
-                        shellShadow, lobeRad);
-    list->AddRectFilled(ImVec2(rMin.x + sh.x, rMin.y + sh.y), ImVec2(rMax.x + sh.x, rMax.y + sh.y),
-                        shellShadow, lobeRad);
-    list->AddRectFilled(ImVec2(cMin.x + sh.x, cMin.y + sh.y), ImVec2(cMax.x + sh.x, cMax.y + sh.y),
-                        shellShadow, bridgeRad);
-
-    list->AddRectFilled(lMin, lMax, shellBody, lobeRad);
-    list->AddRectFilled(rMin, rMax, shellBody, lobeRad);
-    list->AddRectFilled(cMin, cMax, shellBody, bridgeRad);
-    // Subtle inner deck sheen.
-    list->AddRectFilled(ImVec2(cMin.x + 3.0F, cMin.y + 3.0F), ImVec2(cMax.x - 3.0F, cMax.y - 3.0F),
-                        shellInner, std::max(2.0F, bridgeRad - 2.0F));
-    list->AddRect(lMin, lMax, shellRim, lobeRad, 0, 1.2F);
-    list->AddRect(rMin, rMax, shellRim, lobeRad, 0, 1.2F);
-    // Four tiny player-indicator LED pips along bottom center bridge.
-    const float ledR = std::max(1.5F, ctrlW * 0.008F);
-    const float ledGap = ctrlW * 0.032F;
-    const float ledY = pt(0.0F, 0.17F).y;
-    for (int i = 0; i < 4; ++i) {
-        const float lx = cx + (static_cast<float>(i) - 1.5F) * ledGap;
-        list->AddCircleFilled(ImVec2(std::round(lx), ledY), ledR,
-                              i == 0 ? IM_COL32(92, 232, 134, 220) : IM_COL32(90, 102, 120, 140), 10);
-    }
-
-    // 4. Minus (-) and Plus (+) Center Buttons.
-    auto drawCenterSymbolButton = [&](float nx, float ny, NativeGamepadButton btn, bool isPlus) {
+    auto drawCenterSymbolButton = [&](float nx, float ny, float rFrac,
+                                      NativeGamepadButton btn, bool isPlus) {
         ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
         bool glow = false;
         buttonStyle(btn, fill, rim, ink, glow, glowCol);
         const ImVec2 c = pt(nx, ny);
-        const float r = std::max(7.0F, ctrlW * 0.041F);
+        const float r = std::max(6.0F, ctrlW * rFrac);
         if (glow) {
             list->AddCircleFilled(c, r + std::max(3.0F, ctrlW * 0.015F), WithAlpha(glowCol, 92), 20);
         }
         list->AddCircleFilled(c, r, fill, 20);
         list->AddCircle(c, r, rim, 20, glow ? 1.8F : 1.1F);
         const float arm = r * 0.48F;
-        const float thick = std::max(1.8F, r * 0.22F);
+        const float thick = std::max(1.6F, r * 0.22F);
         list->AddRectFilled(ImVec2(c.x - arm, c.y - thick * 0.5F),
                             ImVec2(c.x + arm, c.y + thick * 0.5F), ink, thick * 0.35F);
         if (isPlus) {
@@ -3422,51 +3480,126 @@ void DrawSwitchControllerDiagram(ImDrawList* list,
                                 ImVec2(c.x + thick * 0.5F, c.y + arm), ink, thick * 0.35F);
         }
     };
-    drawCenterSymbolButton(-0.095F, -0.11F, NativeGamepadButton::Back, false);
-    drawCenterSymbolButton(0.095F, -0.11F, NativeGamepadButton::Start, true);
 
-    // 5. Left & Right Analog Sticks (L3 / R3).
-    auto drawStick = [&](float nx, float ny, NativeGamepadButton btn, const char* label) {
+    auto drawStick = [&](float nx, float ny, float wellFrac,
+                         NativeGamepadButton btn, const char* label) {
         ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
         bool glow = false;
         buttonStyle(btn, fill, rim, ink, glow, glowCol);
         const ImVec2 c = pt(nx, ny);
-        const float wellR = std::max(12.0F, ctrlW * 0.082F);
+        const float wellR = std::max(10.0F, ctrlW * wellFrac);
         const float capR = wellR * 0.78F;
         list->AddCircleFilled(c, wellR, IM_COL32(24, 28, 36, 255), 28);
-        list->AddCircle(c, wellR, IM_COL32(255, 255, 255, 24), 28, 1.0F);
+        list->AddCircle(c, wellR, IM_COL32(255, 255, 255, 26), 28, 1.0F);
         if (glow) {
-            list->AddCircleFilled(c, wellR + std::max(3.0F, ctrlW * 0.014F), WithAlpha(glowCol, 88), 28);
+            const float gR = wellR + std::max(3.0F, ctrlW * 0.014F);
+            list->AddCircleFilled(c, gR, WithAlpha(glowCol, 88), 28);
+            list->AddCircle(c, gR, WithAlpha(glowCol, 220), 28, 1.4F);
         }
         list->AddCircleFilled(c, capR, fill, 24);
         list->AddCircle(c, capR, rim, 24, glow ? 1.8F : 1.1F);
-        const float lblSz = std::max(9.0F, std::round(capR * 0.86F));
+        const float lblSz = std::max(8.5F, std::round(capR * 0.84F));
         const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, label);
         DrawBodyText(list, fonts, lblSz,
                      ImVec2(std::round(c.x - tw * 0.5F), std::round(c.y - lblSz * 0.50F)),
                      ink, label);
     };
-    drawStick(-0.30F, -0.07F, NativeGamepadButton::LeftStick, "L3");
-    drawStick(0.22F, 0.24F, NativeGamepadButton::RightStick, "R3");
 
-    // 6. D-Pad (4 individually highlightable directional arms).
-    {
-        const ImVec2 dc = pt(-0.23F, 0.23F);
-        const float armLen = std::max(12.0F, ctrlW * 0.086F);
-        const float armHalfT = std::max(5.5F, ctrlW * 0.029F);
+    auto drawFaceDiamond = [&](float nx, float ny, float distFrac, float btnRFrac, bool is3ds) {
+        const ImVec2 fc = pt(nx, ny);
+        const float dist = std::max(11.0F, ctrlW * distFrac);
+        const float btnR = std::max(6.0F, ctrlW * btnRFrac);
+        struct FaceSpec {
+            NativeGamepadButton PadBtn;
+            NativeControlAction Act3ds;
+            const char* Label;
+            float Dx;
+            float Dy;
+        };
+        const std::array<FaceSpec, 4> faces{{
+            {NativeGamepadButton::X, NativeControlAction::X, "X", 0.0F, -dist},
+            {NativeGamepadButton::Y, NativeControlAction::Y, "Y", -dist, 0.0F},
+            {NativeGamepadButton::A, NativeControlAction::A, "A", dist, 0.0F},
+            {NativeGamepadButton::B, NativeControlAction::B, "B", 0.0F, dist},
+        }};
+        for (const auto& f : faces) {
+            ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
+            bool glow = false;
+            if (is3ds) {
+                action3dsStyle(f.Act3ds, fill, rim, ink, glow, glowCol);
+            } else {
+                buttonStyle(f.PadBtn, fill, rim, ink, glow, glowCol);
+            }
+            const ImVec2 c(std::round(fc.x + f.Dx), std::round(fc.y + f.Dy));
+            if (glow) {
+                const float gR = btnR + std::max(3.0F, ctrlW * 0.015F);
+                list->AddCircleFilled(c, gR, WithAlpha(glowCol, 96), 24);
+                list->AddCircle(c, gR, WithAlpha(glowCol, 225), 24, 1.4F);
+            }
+            list->AddCircleFilled(c, btnR, fill, 24);
+            list->AddCircle(c, btnR, rim, 24, glow ? 1.8F : 1.1F);
+            const float lblSz = std::max(9.0F, std::round(btnR * 1.18F));
+            const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, f.Label);
+            DrawBodyText(list, fonts, lblSz,
+                         ImVec2(std::round(c.x - tw * 0.5F), std::round(c.y - lblSz * 0.50F)),
+                         ink, f.Label);
+        }
+    };
+
+    auto drawJoyConDpadButtons = [&](float nx, float ny, float distFrac, float btnRFrac) {
+        const ImVec2 dc = pt(nx, ny);
+        const float dist = std::max(11.0F, ctrlW * distFrac);
+        const float btnR = std::max(6.0F, ctrlW * btnRFrac);
+        struct DirSpec {
+            NativeGamepadButton Btn;
+            float Dx;
+            float Dy;
+            float DirX;
+            float DirY;
+        };
+        const std::array<DirSpec, 4> dirs{{
+            {NativeGamepadButton::DpadUp, 0.0F, -dist, 0.0F, -1.0F},
+            {NativeGamepadButton::DpadDown, 0.0F, dist, 0.0F, 1.0F},
+            {NativeGamepadButton::DpadLeft, -dist, 0.0F, -1.0F, 0.0F},
+            {NativeGamepadButton::DpadRight, dist, 0.0F, 1.0F, 0.0F},
+        }};
+        for (const auto& d : dirs) {
+            ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
+            bool glow = false;
+            buttonStyle(d.Btn, fill, rim, ink, glow, glowCol);
+            const ImVec2 c(std::round(dc.x + d.Dx), std::round(dc.y + d.Dy));
+            if (glow) {
+                const float gR = btnR + std::max(3.0F, ctrlW * 0.014F);
+                list->AddCircleFilled(c, gR, WithAlpha(glowCol, 96), 24);
+                list->AddCircle(c, gR, WithAlpha(glowCol, 225), 24, 1.4F);
+            }
+            list->AddCircleFilled(c, btnR, fill, 24);
+            list->AddCircle(c, btnR, rim, 24, glow ? 1.8F : 1.1F);
+            const float ts = btnR * 0.45F;
+            const ImVec2 tip(c.x + d.DirX * ts, c.y + d.DirY * ts);
+            const ImVec2 baseC(c.x - d.DirX * ts * 0.72F, c.y - d.DirY * ts * 0.72F);
+            const ImVec2 perp(-d.DirY * ts * 0.85F, d.DirX * ts * 0.85F);
+            list->AddTriangleFilled(tip, ImVec2(baseC.x + perp.x, baseC.y + perp.y),
+                                    ImVec2(baseC.x - perp.x, baseC.y - perp.y), ink);
+        }
+    };
+
+    auto drawCrossDpad = [&](float nx, float ny, float armLenFrac, float armHalfTFrac, bool is3ds) {
+        const ImVec2 dc = pt(nx, ny);
+        const float armLen = std::max(10.0F, ctrlW * armLenFrac);
+        const float armHalfT = std::max(4.5F, ctrlW * armHalfTFrac);
         const float armRad = std::max(2.0F, armHalfT * 0.35F);
-        // Dark base cross housing.
         list->AddRectFilled(ImVec2(dc.x - armLen - 2.0F, dc.y - armHalfT - 2.0F),
                             ImVec2(dc.x + armLen + 2.0F, dc.y + armHalfT + 2.0F),
                             IM_COL32(24, 28, 36, 255), armRad + 1.5F);
         list->AddRectFilled(ImVec2(dc.x - armHalfT - 2.0F, dc.y - armLen - 2.0F),
                             ImVec2(dc.x + armHalfT + 2.0F, dc.y + armLen + 2.0F),
                             IM_COL32(24, 28, 36, 255), armRad + 1.5F);
-        // Center pivot tile.
         list->AddRectFilled(ImVec2(dc.x - armHalfT, dc.y - armHalfT),
                             ImVec2(dc.x + armHalfT, dc.y + armHalfT), capRestFill, 1.0F);
         struct DpadArm {
-            NativeGamepadButton Btn;
+            NativeGamepadButton PadBtn;
+            NativeControlAction Act3ds;
             ImVec2 Min;
             ImVec2 Max;
             ImVec2 TriA;
@@ -3476,22 +3609,22 @@ void DrawSwitchControllerDiagram(ImDrawList* list,
         const float triS = armHalfT * 0.48F;
         const float triOff = armHalfT + (armLen - armHalfT) * 0.52F;
         const std::array<DpadArm, 4> arms{{
-            {NativeGamepadButton::DpadUp,
+            {NativeGamepadButton::DpadUp, NativeControlAction::DpadUp,
              ImVec2(dc.x - armHalfT, dc.y - armLen), ImVec2(dc.x + armHalfT, dc.y - armHalfT * 0.5F),
              ImVec2(dc.x, dc.y - triOff - triS * 0.65F),
              ImVec2(dc.x - triS, dc.y - triOff + triS * 0.55F),
              ImVec2(dc.x + triS, dc.y - triOff + triS * 0.55F)},
-            {NativeGamepadButton::DpadDown,
+            {NativeGamepadButton::DpadDown, NativeControlAction::DpadDown,
              ImVec2(dc.x - armHalfT, dc.y + armHalfT * 0.5F), ImVec2(dc.x + armHalfT, dc.y + armLen),
              ImVec2(dc.x, dc.y + triOff + triS * 0.65F),
              ImVec2(dc.x - triS, dc.y + triOff - triS * 0.55F),
              ImVec2(dc.x + triS, dc.y + triOff - triS * 0.55F)},
-            {NativeGamepadButton::DpadLeft,
+            {NativeGamepadButton::DpadLeft, NativeControlAction::DpadLeft,
              ImVec2(dc.x - armLen, dc.y - armHalfT), ImVec2(dc.x - armHalfT * 0.5F, dc.y + armHalfT),
              ImVec2(dc.x - triOff - triS * 0.65F, dc.y),
              ImVec2(dc.x - triOff + triS * 0.55F, dc.y - triS),
              ImVec2(dc.x - triOff + triS * 0.55F, dc.y + triS)},
-            {NativeGamepadButton::DpadRight,
+            {NativeGamepadButton::DpadRight, NativeControlAction::DpadRight,
              ImVec2(dc.x + armHalfT * 0.5F, dc.y - armHalfT), ImVec2(dc.x + armLen, dc.y + armHalfT),
              ImVec2(dc.x + triOff + triS * 0.65F, dc.y),
              ImVec2(dc.x + triOff - triS * 0.55F, dc.y - triS),
@@ -3500,7 +3633,11 @@ void DrawSwitchControllerDiagram(ImDrawList* list,
         for (const auto& arm : arms) {
             ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
             bool glow = false;
-            buttonStyle(arm.Btn, fill, rim, ink, glow, glowCol);
+            if (is3ds) {
+                action3dsStyle(arm.Act3ds, fill, rim, ink, glow, glowCol);
+            } else {
+                buttonStyle(arm.PadBtn, fill, rim, ink, glow, glowCol);
+            }
             if (glow) {
                 const float g = std::max(2.5F, ctrlW * 0.012F);
                 list->AddRectFilled(ImVec2(arm.Min.x - g, arm.Min.y - g),
@@ -3511,42 +3648,229 @@ void DrawSwitchControllerDiagram(ImDrawList* list,
             list->AddRect(arm.Min, arm.Max, rim, armRad, 0, glow ? 1.6F : 0.9F);
             list->AddTriangleFilled(arm.TriA, arm.TriB, arm.TriC, ink);
         }
+    };
+
+    const ImVec2 sh(2.0F, 5.0F);
+
+    if (style == ControllerDiagramStyle::SwitchHandheld) {
+        // Nintendo Switch Handheld: console screen + left/right attached Joy-Con rails.
+        drawPillButton(-0.40F, -0.45F, 0.145F, 0.125F, 0.36F, NativeGamepadButton::LeftTrigger, "ZL");
+        drawPillButton(0.40F, -0.45F, 0.145F, 0.125F, 0.36F, NativeGamepadButton::RightTrigger, "ZR");
+        drawPillButton(-0.40F, -0.34F, 0.175F, 0.110F, 0.45F, NativeGamepadButton::LeftShoulder, "L");
+        drawPillButton(0.40F, -0.34F, 0.175F, 0.110F, 0.45F, NativeGamepadButton::RightShoulder, "R");
+
+        const float jcRad = std::round(ctrlH * 0.24F);
+        const ImVec2 lJcMin = pt(-0.49F, -0.28F);
+        const ImVec2 lJcMax = pt(-0.305F, 0.42F);
+        const ImVec2 rJcMin = pt(0.305F, -0.28F);
+        const ImVec2 rJcMax = pt(0.49F, 0.42F);
+        const ImVec2 midMin = pt(-0.31F, -0.28F);
+        const ImVec2 midMax = pt(0.31F, 0.42F);
+
+        // Shadow.
+        list->AddRectFilled(ImVec2(lJcMin.x + sh.x, lJcMin.y + sh.y),
+                            ImVec2(rJcMax.x + sh.x, rJcMax.y + sh.y), shellShadow, jcRad);
+        // Attached Left Joy-Con (subtle cool blue rail accent).
+        list->AddRectFilled(lJcMin, lJcMax, IM_COL32(34, 48, 66, 255), jcRad, ImDrawFlags_RoundCornersLeft);
+        list->AddRect(lJcMin, lJcMax, IM_COL32(84, 178, 240, 150), jcRad, ImDrawFlags_RoundCornersLeft, 1.4F);
+        // Attached Right Joy-Con (subtle warm red rail accent).
+        list->AddRectFilled(rJcMin, rJcMax, IM_COL32(62, 36, 44, 255), jcRad, ImDrawFlags_RoundCornersRight);
+        list->AddRect(rJcMin, rJcMax, IM_COL32(236, 98, 102, 150), jcRad, ImDrawFlags_RoundCornersRight, 1.4F);
+        // Center Switch Console Body + Glossy Screen Bezel.
+        list->AddRectFilled(midMin, midMax, shellBody, 2.0F);
+        list->AddRect(midMin, midMax, shellRim, 2.0F, 0, 1.1F);
+        const ImVec2 scrMin = pt(-0.275F, -0.21F);
+        const ImVec2 scrMax = pt(0.275F, 0.35F);
+        list->AddRectFilled(scrMin, scrMax, screenFrame, 4.0F);
+        const ImVec2 dispMin = pt(-0.250F, -0.17F);
+        const ImVec2 dispMax = pt(0.250F, 0.31F);
+        list->AddRectFilled(dispMin, dispMax, screenGlass, 2.0F);
+        const ImVec2 sheen[4] = {
+            dispMin, ImVec2(dispMin.x + (dispMax.x - dispMin.x) * 0.48F, dispMin.y),
+            ImVec2(dispMin.x + (dispMax.x - dispMin.x) * 0.22F, dispMax.y), ImVec2(dispMin.x, dispMax.y),
+        };
+        list->AddConvexPolyFilled(sheen, 4, IM_COL32(255, 255, 255, 10));
+        // Metallic rail seam lines.
+        list->AddLine(ImVec2(midMin.x, midMin.y), ImVec2(midMin.x, midMax.y), IM_COL32(14, 16, 22, 235), 2.0F);
+        list->AddLine(ImVec2(midMax.x, midMin.y), ImVec2(midMax.x, midMax.y), IM_COL32(14, 16, 22, 235), 2.0F);
+
+        drawCenterSymbolButton(-0.345F, -0.20F, 0.025F, NativeGamepadButton::Back, false);
+        drawCenterSymbolButton(0.345F, -0.20F, 0.025F, NativeGamepadButton::Start, true);
+        drawStick(-0.402F, -0.05F, 0.052F, NativeGamepadButton::LeftStick, "L3");
+        drawJoyConDpadButtons(-0.402F, 0.21F, 0.044F, 0.022F);
+        drawFaceDiamond(0.402F, -0.05F, 0.044F, 0.022F, false);
+        drawStick(0.402F, 0.21F, 0.052F, NativeGamepadButton::RightStick, "R3");
+        return;
     }
 
-    // 7. Nintendo Switch ABXY Face Button Diamond (X top, Y left, A right, B bottom).
-    {
-        const ImVec2 fc = pt(0.31F, -0.07F);
-        const float dist = std::max(14.0F, ctrlW * 0.083F);
-        const float btnR = std::max(7.5F, ctrlW * 0.043F);
-        struct FaceSpec {
-            NativeGamepadButton Btn;
-            const char* Label;
-            float Dx;
-            float Dy;
-        };
-        const std::array<FaceSpec, 4> faces{{
-            {NativeGamepadButton::X, "X", 0.0F, -dist},
-            {NativeGamepadButton::Y, "Y", -dist, 0.0F},
-            {NativeGamepadButton::A, "A", dist, 0.0F},
-            {NativeGamepadButton::B, "B", 0.0F, dist},
-        }};
-        for (const auto& f : faces) {
+    if (style == ControllerDiagramStyle::SwitchJoyCon) {
+        // Paired Detached Dual Joy-Con L + R silhouettes with inner SL/SR rail strips.
+        drawPillButton(-0.26F, -0.45F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::LeftTrigger, "ZL");
+        drawPillButton(0.26F, -0.45F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::RightTrigger, "ZR");
+        drawPillButton(-0.26F, -0.32F, 0.27F, 0.105F, 0.45F, NativeGamepadButton::LeftShoulder, "L");
+        drawPillButton(0.26F, -0.32F, 0.27F, 0.105F, 0.45F, NativeGamepadButton::RightShoulder, "R");
+
+        const float outerRad = std::round(ctrlW * 0.12F);
+        const ImVec2 lMin = pt(-0.41F, -0.26F);
+        const ImVec2 lMax = pt(-0.095F, 0.45F);
+        const ImVec2 rMin = pt(0.095F, -0.26F);
+        const ImVec2 rMax = pt(0.41F, 0.45F);
+
+        list->AddRectFilled(ImVec2(lMin.x + sh.x, lMin.y + sh.y), ImVec2(lMax.x + sh.x, lMax.y + sh.y),
+                            shellShadow, outerRad, ImDrawFlags_RoundCornersLeft);
+        list->AddRectFilled(ImVec2(rMin.x + sh.x, rMin.y + sh.y), ImVec2(rMax.x + sh.x, rMax.y + sh.y),
+                            shellShadow, outerRad, ImDrawFlags_RoundCornersRight);
+
+        // Left Joy-Con body + inner rail bar.
+        list->AddRectFilled(lMin, lMax, IM_COL32(34, 48, 66, 255), outerRad, ImDrawFlags_RoundCornersLeft);
+        list->AddRect(lMin, lMax, IM_COL32(84, 178, 240, 165), outerRad, ImDrawFlags_RoundCornersLeft, 1.5F);
+        const float railW = std::max(4.0F, std::round(ctrlW * 0.018F));
+        list->AddRectFilled(ImVec2(lMax.x - railW, lMin.y + 4.0F), ImVec2(lMax.x, lMax.y - 4.0F),
+                            IM_COL32(20, 24, 32, 245), 1.5F);
+
+        // Right Joy-Con body + inner rail bar.
+        list->AddRectFilled(rMin, rMax, IM_COL32(62, 36, 44, 255), outerRad, ImDrawFlags_RoundCornersRight);
+        list->AddRect(rMin, rMax, IM_COL32(236, 98, 102, 165), outerRad, ImDrawFlags_RoundCornersRight, 1.5F);
+        list->AddRectFilled(ImVec2(rMin.x, rMin.y + 4.0F), ImVec2(rMin.x + railW, rMax.y - 4.0F),
+                            IM_COL32(20, 24, 32, 245), 1.5F);
+
+        drawCenterSymbolButton(-0.155F, -0.17F, 0.032F, NativeGamepadButton::Back, false);
+        drawCenterSymbolButton(0.155F, -0.17F, 0.032F, NativeGamepadButton::Start, true);
+        drawStick(-0.265F, -0.02F, 0.078F, NativeGamepadButton::LeftStick, "L3");
+        drawJoyConDpadButtons(-0.265F, 0.25F, 0.068F, 0.034F);
+        drawFaceDiamond(0.265F, -0.02F, 0.068F, 0.034F, false);
+        drawStick(0.265F, 0.25F, 0.078F, NativeGamepadButton::RightStick, "R3");
+        return;
+    }
+
+    if (style == ControllerDiagramStyle::Nintendo3ds) {
+        // Nintendo 3DS / New 3DS face layout: L / ZL / ZR / R shoulders,
+        // clamshell hinge, Circle Pad, + D-Pad, lower touch screen, ABXY, Start / Select.
+        auto draw3dsPill = [&](float nx, float ny, float nw, float nh, float radFrac,
+                               NativeControlAction act, const char* label, float lblScale = 0.62F) {
             ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
             bool glow = false;
-            buttonStyle(f.Btn, fill, rim, ink, glow, glowCol);
-            const ImVec2 c(std::round(fc.x + f.Dx), std::round(fc.y + f.Dy));
-            if (glow) {
-                list->AddCircleFilled(c, btnR + std::max(3.0F, ctrlW * 0.015F), WithAlpha(glowCol, 96), 24);
-            }
-            list->AddCircleFilled(c, btnR, fill, 24);
-            list->AddCircle(c, btnR, rim, 24, glow ? 1.8F : 1.1F);
-            const float lblSz = std::max(10.0F, std::round(btnR * 1.18F));
-            const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, f.Label);
-            DrawBodyText(list, fonts, lblSz,
-                         ImVec2(std::round(c.x - tw * 0.5F), std::round(c.y - lblSz * 0.50F)),
-                         ink, f.Label);
+            action3dsStyle(act, fill, rim, ink, glow, glowCol);
+            drawPill(nx, ny, nw, nh, radFrac, fill, rim, ink, glow, glowCol, label, lblScale);
+        };
+
+        // Top shoulders: L, ZL, ZR, R.
+        draw3dsPill(-0.37F, -0.37F, 0.20F, 0.12F, 0.45F, NativeControlAction::L, "L");
+        draw3dsPill(-0.16F, -0.37F, 0.16F, 0.11F, 0.40F, NativeControlAction::Zl, "ZL");
+        draw3dsPill(0.16F, -0.37F, 0.16F, 0.11F, 0.40F, NativeControlAction::Zr, "ZR");
+        draw3dsPill(0.37F, -0.37F, 0.20F, 0.12F, 0.45F, NativeControlAction::R, "R");
+
+        // Clamshell lower deck body + hinge barrel.
+        const ImVec2 bodyMin = pt(-0.485F, -0.27F);
+        const ImVec2 bodyMax = pt(0.485F, 0.42F);
+        const float bodyRad = std::round(ctrlW * 0.065F);
+        list->AddRectFilled(ImVec2(bodyMin.x + sh.x, bodyMin.y + sh.y),
+                            ImVec2(bodyMax.x + sh.x, bodyMax.y + sh.y), shellShadow, bodyRad);
+        list->AddRectFilled(bodyMin, bodyMax, shellBody, bodyRad);
+        list->AddRectFilled(ImVec2(bodyMin.x + 3.0F, bodyMin.y + 3.0F),
+                            ImVec2(bodyMax.x - 3.0F, bodyMax.y - 3.0F), shellInner, std::max(2.0F, bodyRad - 2.0F));
+        list->AddRect(bodyMin, bodyMax, shellRim, bodyRad, 0, 1.3F);
+
+        // Top clamshell hinge strip.
+        const ImVec2 hMin = pt(-0.44F, -0.29F);
+        const ImVec2 hMax = pt(0.44F, -0.22F);
+        list->AddRectFilled(hMin, hMax, IM_COL32(28, 34, 44, 255), (hMax.y - hMin.y) * 0.45F);
+        list->AddRect(hMin, hMax, IM_COL32(255, 255, 255, 32), (hMax.y - hMin.y) * 0.45F, 0, 1.0F);
+
+        // Center 4:3 lower touch screen.
+        const ImVec2 tsFrameMin = pt(-0.205F, -0.18F);
+        const ImVec2 tsFrameMax = pt(0.205F, 0.23F);
+        list->AddRectFilled(tsFrameMin, tsFrameMax, screenFrame, 4.0F);
+        list->AddRect(tsFrameMin, tsFrameMax, IM_COL32(255, 255, 255, 28), 4.0F, 0, 1.0F);
+        const ImVec2 tsMin = pt(-0.185F, -0.15F);
+        const ImVec2 tsMax = pt(0.185F, 0.20F);
+        list->AddRectFilled(tsMin, tsMax, screenGlass, 2.0F);
+        const ImVec2 tsSheen[4] = {
+            tsMin, ImVec2(tsMin.x + (tsMax.x - tsMin.x) * 0.45F, tsMin.y),
+            ImVec2(tsMin.x + (tsMax.x - tsMin.x) * 0.18F, tsMax.y), ImVec2(tsMin.x, tsMax.y),
+        };
+        list->AddConvexPolyFilled(tsSheen, 4, IM_COL32(255, 255, 255, 11));
+
+        // Left: Circle Pad (smooth light disc) + classic cross D-Pad.
+        {
+            const ImVec2 cpc = pt(-0.345F, -0.06F);
+            const float wellR = std::max(11.0F, ctrlW * 0.078F);
+            const float padR = wellR * 0.80F;
+            list->AddCircleFilled(cpc, wellR, IM_COL32(24, 28, 36, 255), 28);
+            list->AddCircle(cpc, wellR, IM_COL32(255, 255, 255, 26), 28, 1.0F);
+            list->AddCircleFilled(cpc, padR, IM_COL32(118, 128, 144, 255), 28);
+            list->AddCircle(cpc, padR, IM_COL32(190, 200, 214, 185), 28, 1.1F);
+            list->AddCircle(cpc, padR * 0.68F, IM_COL32(255, 255, 255, 34), 24, 1.0F);
         }
+        drawCrossDpad(-0.345F, 0.205F, 0.078F, 0.026F, true);
+
+        // Right: tiny C-Stick nub + ABXY diamond.
+        {
+            const ImVec2 nub = pt(0.262F, -0.135F);
+            const float nubR = std::max(4.0F, ctrlW * 0.022F);
+            list->AddCircleFilled(nub, nubR + 1.5F, IM_COL32(24, 28, 36, 255), 16);
+            list->AddCircleFilled(nub, nubR, IM_COL32(114, 124, 140, 255), 16);
+        }
+        drawFaceDiamond(0.355F, 0.045F, 0.072F, 0.036F, true);
+
+        // Bottom-center SELECT and START pill buttons under the touchscreen.
+        draw3dsPill(-0.105F, 0.325F, 0.175F, 0.105F, 0.45F, NativeControlAction::Select, "SELECT", 0.54F);
+        draw3dsPill(0.105F, 0.325F, 0.175F, 0.105F, 0.45F, NativeControlAction::Start, "START", 0.54F);
+
+        // Tiny classic 3DS power LED indicator in bottom-right corner.
+        list->AddCircleFilled(pt(0.425F, 0.335F), std::max(2.0F, ctrlW * 0.010F),
+                              IM_COL32(72, 224, 146, 220), 12);
+        return;
     }
+
+    // Default: Nintendo Switch Pro Controller (sculpted grips + offset sticks + cross D-Pad + ABXY).
+    drawPillButton(-0.29F, -0.44F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::LeftTrigger, "ZL");
+    drawPillButton(0.29F, -0.44F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::RightTrigger, "ZR");
+    drawPillButton(-0.29F, -0.31F, 0.26F, 0.105F, 0.45F, NativeGamepadButton::LeftShoulder, "L");
+    drawPillButton(0.29F, -0.31F, 0.26F, 0.105F, 0.45F, NativeGamepadButton::RightShoulder, "R");
+
+    const float lobeRad = std::round(ctrlW * 0.14F);
+    const float bridgeRad = std::round(ctrlW * 0.06F);
+    const ImVec2 lMin = pt(-0.46F, -0.25F);
+    const ImVec2 lMax = pt(-0.12F, 0.45F);
+    const ImVec2 rMin = pt(0.12F, -0.25F);
+    const ImVec2 rMax = pt(0.46F, 0.45F);
+    const ImVec2 cMin = pt(-0.26F, -0.24F);
+    const ImVec2 cMax = pt(0.26F, 0.24F);
+
+    list->AddRectFilled(ImVec2(lMin.x + sh.x, lMin.y + sh.y), ImVec2(lMax.x + sh.x, lMax.y + sh.y),
+                        shellShadow, lobeRad);
+    list->AddRectFilled(ImVec2(rMin.x + sh.x, rMin.y + sh.y), ImVec2(rMax.x + sh.x, rMax.y + sh.y),
+                        shellShadow, lobeRad);
+    list->AddRectFilled(ImVec2(cMin.x + sh.x, cMin.y + sh.y), ImVec2(cMax.x + sh.x, cMax.y + sh.y),
+                        shellShadow, bridgeRad);
+
+    list->AddRectFilled(lMin, lMax, shellBody, lobeRad);
+    list->AddRectFilled(rMin, rMax, shellBody, lobeRad);
+    list->AddRectFilled(cMin, cMax, shellBody, bridgeRad);
+    list->AddRectFilled(ImVec2(cMin.x + 3.0F, cMin.y + 3.0F), ImVec2(cMax.x - 3.0F, cMax.y - 3.0F),
+                        shellInner, std::max(2.0F, bridgeRad - 2.0F));
+    list->AddRect(lMin, lMax, shellRim, lobeRad, 0, 1.2F);
+    list->AddRect(rMin, rMax, shellRim, lobeRad, 0, 1.2F);
+
+    // Subtle Capture & Home pips on center deck + four player LEDs along bottom bridge.
+    list->AddRectFilled(pt(-0.088F, 0.015F), pt(-0.044F, 0.075F), IM_COL32(62, 70, 84, 210), 2.0F);
+    list->AddCircleFilled(pt(0.066F, 0.045F), std::max(3.5F, ctrlW * 0.022F), IM_COL32(62, 70, 84, 210), 14);
+    const float ledR = std::max(1.5F, ctrlW * 0.008F);
+    const float ledGap = ctrlW * 0.032F;
+    const float ledY = pt(0.0F, 0.17F).y;
+    for (int i = 0; i < 4; ++i) {
+        const float lx = cx + (static_cast<float>(i) - 1.5F) * ledGap;
+        list->AddCircleFilled(ImVec2(std::round(lx), ledY), ledR,
+                              i == 0 ? IM_COL32(92, 232, 134, 220) : IM_COL32(90, 102, 120, 140), 10);
+    }
+
+    drawCenterSymbolButton(-0.095F, -0.11F, 0.041F, NativeGamepadButton::Back, false);
+    drawCenterSymbolButton(0.095F, -0.11F, 0.041F, NativeGamepadButton::Start, true);
+    drawStick(-0.30F, -0.07F, 0.082F, NativeGamepadButton::LeftStick, "L3");
+    drawStick(0.22F, 0.24F, 0.082F, NativeGamepadButton::RightStick, "R3");
+    drawCrossDpad(-0.23F, 0.23F, 0.086F, 0.029F, false);
+    drawFaceDiamond(0.31F, -0.07F, 0.083F, 0.043F, false);
 }
 
 void DrawTexturePacksScreen(State& state, float width, float height) {
@@ -3975,9 +4299,9 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
         if (state.TexPackGrabbed) {
             descText = "Move pack up or down in priority, then press A to place";
         } else if (totalItems >= 2) {
-            descText = "Top pack overrides lower packs. Changes apply live.";
+            descText = "Top pack overrides lower packs.";
         } else {
-            descText = "Changes apply live. Add more packs as subfolders in textures/.";
+            descText = "Add more packs as subfolders in textures/.";
         }
         const float noteSz = std::round(height * 0.0205F);
         const float accentW = std::max(3.0F, std::round(height * 0.0032F));
@@ -4676,15 +5000,20 @@ void DrawMenu(State& state, float width, float height) {
                          selected ? kSelectedText : kControlText, chipText);
             continue;
         }
-        if (row.Values.size() == 1U || row.Key == "edit_miis" || row.Key == "check_updates") {
+        const bool hdTexturesSubmenu =
+            (row.Key == "hd_textures" && !discoveredTexturePacks.empty());
+        if (row.Values.size() == 1U || row.Key == "edit_miis" || row.Key == "check_updates" ||
+            hdTexturesSubmenu) {
             ImU32 btnFill = selected ? kOther : kControlSurface;
             ImU32 btnBorder = selected ? WithAlpha(kOther, 220) : kDivider;
             ImU32 btnText = selected ? ContrastTextOn(kOther) : kControlText;
             const bool miiOpening =
                 (row.Key == "edit_miis") && (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested);
             const bool isOpenAction =
-                (row.Key == "edit_miis" || row.Key == "button_mapping") && !miiOpening;
-            const char* btnLabel = miiOpening ? "Opening..." : (isOpenAction ? "Open" : chipText);
+                (row.Key == "edit_miis" || row.Key == "button_mapping" || hdTexturesSubmenu) && !miiOpening;
+            const char* btnLabel =
+                miiOpening ? "Opening..."
+                           : ((row.Key == "edit_miis" || row.Key == "button_mapping") ? "Open" : chipText);
             if (row.Key == "reset_all_settings") {
                 const ImU32 dangerCol = IM_COL32(214, 62, 62, 255);
                 btnFill = selected ? dangerCol : kControlSurface;
@@ -4883,9 +5212,9 @@ void DrawMenu(State& state, float width, float height) {
                 dynamicNote = "No pack found in textures/";
 #endif
             } else if (discoveredTexturePacks.size() >= 2U) {
-                dynamicNote = "Press A to enable/disable packs & set priority (</>: quality)";
+                dynamicNote = "Press A to manage texture packs, quality, and priority";
             } else if (discoveredTexturePacks.size() == 1U) {
-                dynamicNote = "Press A to inspect pack & quality (Half uses less memory)";
+                dynamicNote = "Press A to manage texture pack and quality";
             } else {
                 dynamicNote = "Custom textures from textures/ (Half uses less memory)";
             }
@@ -4904,13 +5233,9 @@ void DrawMenu(State& state, float width, float height) {
             note = dynamicNote.c_str();
         }
         if (rows[selected].Key == "hud_scale") {
-            if (rows[selected].Current == kHudScaleHiddenIdx) {
-                note = "Hide gameplay HUD (still shown when paused)";
-            } else {
-                note = state.DockedMode
-                           ? "HUD size in docked mode (select Hidden to hide)"
-                           : "HUD size in handheld mode (select Hidden to hide)";
-            }
+            note = state.DockedMode
+                       ? "Adjust on-screen HUD size (docked mode)"
+                       : "Adjust on-screen HUD size (handheld mode)";
         }
         if (rows[selected].Key == "language") {
             if (rows[selected].Current != rows[selected].Configured) {
@@ -5067,7 +5392,9 @@ void DrawMenu(State& state, float width, float height) {
         prompts[promptCount++] = {"B", close, false};
     } else if (isHdTexturesManageRow) {
         prompts[promptCount++] = {"A", "Manage", false};
-        prompts[promptCount++] = {"", "Quality", true};
+        if (!sidebarFocused && selectedCanReset) {
+            prompts[promptCount++] = {"Y", "Reset", false};
+        }
         if (!sidebarFocused && anyResettableInTab) {
             prompts[promptCount++] = {"X", "Reset tab", false};
         }
@@ -5343,32 +5670,56 @@ void DrawMenu(State& state, float width, float height) {
                          pInk, hdrBadge.c_str());
         }
 
-        // Top Presets Bar: (L)  [ Default ]  [ Switch / 3D World ]  [ Classic ]  (R)
+        // Dedicated Focusable Presets Strip (visually separated from remappable actions
+        // and dimmed while capturing so L/R never conflict with button remapping).
         {
             const float barTop = mMin.y + modalHdrH;
+            const float barBot = barTop + presetsBarH;
             const float barMidY = barTop + presetsBarH * 0.5F;
             const float barPadX = modalPad * 1.15F;
-            const float shCapH = std::round(presetsBarH * 0.52F);
-            const float shCapW = std::round(shCapH * 1.48F);
+            const float presetAlpha = state.ButtonMapCapturing ? 0.35F : 1.0F;
+            const bool barFocused = state.ButtonMapPresetFocused && !state.ButtonMapCapturing;
+            list->AddRectFilled(ImVec2(mMin.x + 1.0F, barTop + 1.0F),
+                                ImVec2(mMax.x - 1.0F, barBot - 1.0F),
+                                barFocused ? ScaleAlpha(kControlSurfaceSel, 0.55F)
+                                           : ScaleAlpha(kPanelLight, 0.35F));
+            if (barFocused) {
+                const float fBarW = std::max(3.5F, std::round(height * 0.0042F));
+                const float fBarH = std::round(presetsBarH * 0.58F);
+                list->AddRectFilled(ImVec2(mMin.x + 8.0F, std::round(barMidY - fBarH * 0.5F)),
+                                    ImVec2(mMin.x + 8.0F + fBarW, std::round(barMidY + fBarH * 0.5F)),
+                                    kSelectRim, fBarW * 0.5F);
+            }
+
+            const float tagSz = std::round(height * 0.0165F);
+            const char* presetTag = "PRESETS";
+            const float tagW = TextWidth(BodyFont(fonts, tagSz), tagSz, presetTag);
+            const float tagLeft = std::round(mMin.x + barPadX + (barFocused ? 6.0F : 0.0F));
+            DrawBodyText(list, fonts, tagSz,
+                         ImVec2(tagLeft, std::round(barMidY - tagSz * 0.50F)),
+                         ScaleAlpha(barFocused ? kSelectRim : kNoteText, presetAlpha), presetTag);
+
+            const float shCapH = std::round(presetsBarH * 0.50F);
+            const float shCapW = std::round(shCapH * 1.44F);
             const float shFontSz = std::round(shCapH * 0.62F);
             auto drawShoulderPill = [&](float xLeft, const char* txt) {
                 const ImVec2 sMin(std::round(xLeft), std::round(barMidY - shCapH * 0.5F));
                 const ImVec2 sMax(std::round(xLeft + shCapW), std::round(barMidY + shCapH * 0.5F));
-                list->AddRectFilled(sMin, sMax, kBadgeBg, shCapH * 0.45F);
-                list->AddRect(sMin, sMax, kBadgeBorder, shCapH * 0.45F, 0, 1.2F);
+                list->AddRectFilled(sMin, sMax, ScaleAlpha(kBadgeBg, presetAlpha), shCapH * 0.45F);
+                list->AddRect(sMin, sMax, ScaleAlpha(kBadgeBorder, presetAlpha), shCapH * 0.45F, 0, 1.2F);
                 const float tw = TextWidth(BodyFont(fonts, shFontSz), shFontSz, txt);
                 DrawBodyText(list, fonts, shFontSz,
                              ImVec2(std::round((sMin.x + sMax.x - tw) * 0.5F),
                                     std::round(barMidY - shFontSz * 0.50F)),
-                             ContrastTextOn(kBadgeBg), txt);
+                             ScaleAlpha(ContrastTextOn(kBadgeBg), presetAlpha), txt);
             };
-            const float leftL = mMin.x + barPadX;
+            const float leftL = tagLeft + tagW + modalPad * 0.85F;
             const float rightR = mMax.x - barPadX - shCapW;
             drawShoulderPill(leftL, "L");
             drawShoulderPill(rightR, "R");
 
-            const float innerLeft = leftL + shCapW + modalPad * 0.75F;
-            const float innerRight = rightR - modalPad * 0.75F;
+            const float innerLeft = leftL + shCapW + modalPad * 0.70F;
+            const float innerRight = rightR - modalPad * 0.70F;
             const float pillGap = std::round(modalPad * 0.65F);
             const float pillW = std::floor(
                 (innerRight - innerLeft - pillGap * static_cast<float>(kButtonMappingPresetCount - 1U)) /
@@ -5381,8 +5732,7 @@ void DrawMenu(State& state, float width, float height) {
             for (size_t pi = 0U; pi < kButtonMappingPresetCount; ++pi) {
                 const auto preset = static_cast<ButtonMappingPreset>(pi);
                 const bool isActive = activePreset.has_value() && *activePreset == preset;
-                const bool isFocused = state.ButtonMapPresetFocused && !state.ButtonMapCapturing &&
-                                       (static_cast<int>(pi) == hoveredPreset);
+                const bool isFocused = barFocused && (static_cast<int>(pi) == hoveredPreset);
                 const ImVec2 pMin(std::round(innerLeft + static_cast<float>(pi) * (pillW + pillGap)),
                                   std::round(barMidY - pillH * 0.5F));
                 const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
@@ -5391,8 +5741,9 @@ void DrawMenu(State& state, float width, float height) {
                 const ImU32 pBorder = (isFocused || isActive) ? kSelectRim : kDivider;
                 const ImU32 pInk = isFocused ? ContrastTextOn(kSelectRim)
                                              : (isActive ? kSelectedText : kControlText);
-                list->AddRectFilled(pMin, pMax, pFill, pillRad);
-                list->AddRect(pMin, pMax, pBorder, pillRad, 0, (isFocused || isActive) ? 2.0F : 1.0F);
+                list->AddRectFilled(pMin, pMax, ScaleAlpha(pFill, presetAlpha), pillRad);
+                list->AddRect(pMin, pMax, ScaleAlpha(pBorder, presetAlpha), pillRad, 0,
+                              (isFocused || isActive) ? 2.0F : 1.0F);
 
                 const char* pLabel = ButtonMappingPresetLabel(preset);
                 const float dotSpace = isActive ? (pillH * 0.46F) : 0.0F;
@@ -5404,21 +5755,20 @@ void DrawMenu(State& state, float width, float height) {
                 if (isActive) {
                     const float dotR = std::max(3.5F, pillH * 0.14F);
                     list->AddCircleFilled(ImVec2(std::round(startX + dotR), barMidY), dotR,
-                                          isFocused ? ContrastTextOn(kSelectRim) : kOn, 16);
+                                          ScaleAlpha(isFocused ? ContrastTextOn(kSelectRim) : kOn, presetAlpha), 16);
                 }
                 DrawBodyText(list, fonts, drawSz,
                              ImVec2(std::round(startX + dotSpace), std::round(barMidY - drawSz * 0.50F)),
-                             pInk, pLabel);
+                             ScaleAlpha(pInk, presetAlpha), pLabel);
             }
         }
 
-        // Two-Column Body: Left ~38% Switch Controller Diagram, Right ~62% Action List.
+        // Two-Column Body: Left ~40% Interactive Switch/3DS Controller Diagram, Right ~60% Action List.
         const float bodyTop = mMin.y + modalHdrH + presetsBarH + modalPad;
         const float bodyBottom = mMax.y - modalFootH - modalPad;
-        const float bodyH = std::max(120.0F, bodyBottom - bodyTop);
         const float innerW = modalW - modalPad * 2.0F;
         const float colGap = std::round(modalPad * 0.95F);
-        const float leftColW = std::round((innerW - colGap) * 0.38F);
+        const float leftColW = std::round((innerW - colGap) * 0.40F);
         const float leftColMinX = mMin.x + modalPad;
         const float leftColMaxX = leftColMinX + leftColW;
         const float rightColMinX = leftColMaxX + colGap;
@@ -5429,8 +5779,15 @@ void DrawMenu(State& state, float width, float height) {
         const NativeGamepadButton highlightedBound =
             state.ButtonMapPresetFocused ? NativeGamepadButton::None
                                          : mapped[static_cast<size_t>(cursor)];
+        const std::optional<NativeControlAction> selected3dsAction =
+            state.ButtonMapPresetFocused
+                ? std::nullopt
+                : std::optional<NativeControlAction>(kButtonMapEntries[static_cast<size_t>(cursor)].Action);
+        const ControllerDiagramStyle activeDiagramStyle =
+            state.ButtonMapShow3dsDiagram ? ControllerDiagramStyle::Nintendo3ds
+                                          : DetectConnectedSwitchControllerStyle();
 
-        // Left Column Card: Controller Silhouette + Live Highlights + Active Callout.
+        // Left Column Card: Auto-Detected Switch / 3DS Controller Silhouette + Live Highlights + Callout.
         {
             const ImVec2 cMin(leftColMinX, bodyTop);
             const ImVec2 cMax(leftColMaxX, bodyBottom);
@@ -5438,24 +5795,55 @@ void DrawMenu(State& state, float width, float height) {
             list->AddRectFilled(cMin, cMax, ScaleAlpha(kControlSurface, 0.72F), cRad);
             list->AddRect(cMin, cMax, kDivider, cRad, 0, 1.0F);
 
-            const float cardTopHdrH = std::round(height * 0.036F);
+            const float cardTopHdrH = std::round(height * 0.052F);
             const float cardBotCapH = std::round(height * 0.068F);
-            const float capLblSz = std::round(height * 0.0185F);
-            const char* diagTitle = "Switch Controller";
-            const float dtW = TextWidth(BodyFont(fonts, capLblSz), capLblSz, diagTitle);
-            DrawBodyText(list, fonts, capLblSz,
-                         ImVec2(std::round((cMin.x + cMax.x - dtW) * 0.5F),
-                                std::round(cMin.y + (cardTopHdrH - capLblSz) * 0.65F)),
-                         kNoteText, diagTitle);
+            // Interactive view toggle pill: [ - ] View: Pro Controller / Handheld / Joy-Con / Nintendo 3DS
+            {
+                const float viewAlpha = state.ButtonMapCapturing ? 0.45F : 1.0F;
+                const float pillH = std::round(cardTopHdrH * 0.68F);
+                const float pillMidY = cMin.y + cardTopHdrH * 0.54F;
+                const float capD = std::max(14.0F, std::round(pillH * 0.72F));
+                const float lblSz = std::round(height * 0.0175F);
+                const std::string viewText =
+                    std::string("View: ") + ControllerDiagramStyleLabel(activeDiagramStyle);
+                const float capGap = std::round(capD * 0.36F);
+                const float maxTextW = std::max(60.0F, (cMax.x - cMin.x) - modalPad * 1.8F - capD - capGap);
+                const float rawTW = TextWidth(BodyFont(fonts, lblSz), lblSz, viewText.c_str());
+                const float drawSz = rawTW > maxTextW ? std::max(10.0F, lblSz * (maxTextW / rawTW)) : lblSz;
+                const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, viewText.c_str());
+                const float pillW = std::min((cMax.x - cMin.x) - modalPad * 1.1F,
+                                             capD + capGap + txtW + pillH * 0.78F);
+                const ImVec2 vMin(std::round((cMin.x + cMax.x - pillW) * 0.5F),
+                                  std::round(pillMidY - pillH * 0.5F));
+                const ImVec2 vMax(vMin.x + pillW, vMin.y + pillH);
+                list->AddRectFilled(vMin, vMax, ScaleAlpha(kPanelLight, viewAlpha), pillH * 0.48F);
+                list->AddRect(vMin, vMax,
+                              ScaleAlpha(state.ButtonMapShow3dsDiagram ? kSelectRim : kDivider, viewAlpha),
+                              pillH * 0.48F, 0, 1.1F);
+                const float contentX = (vMin.x + vMax.x - (capD + capGap + txtW)) * 0.5F;
+                const ImVec2 capC(std::round(contentX + capD * 0.5F), std::round(pillMidY));
+                const float capR = capD * 0.5F;
+                list->AddCircleFilled(capC, capR, ScaleAlpha(kBadgeBg, viewAlpha), 18);
+                list->AddCircle(capC, capR, ScaleAlpha(kBadgeBorder, viewAlpha), 18, 1.1F);
+                const float arm = capR * 0.48F;
+                const float thick = std::max(1.5F, capR * 0.24F);
+                list->AddRectFilled(ImVec2(capC.x - arm, capC.y - thick * 0.5F),
+                                    ImVec2(capC.x + arm, capC.y + thick * 0.5F),
+                                    ScaleAlpha(ContrastTextOn(kBadgeBg), viewAlpha), thick * 0.35F);
+                DrawBodyText(list, fonts, drawSz,
+                             ImVec2(std::round(contentX + capD + capGap), std::round(pillMidY - drawSz * 0.50F)),
+                             ScaleAlpha(kSelectedText, viewAlpha), viewText.c_str());
+            }
 
             const bool capturingPulse = state.ButtonMapCapturing &&
                 ((static_cast<int>(std::chrono::duration<float>(
                      nowTp - state.ButtonMapCaptureStartedAt).count() * 4.0F) % 2) == 0);
-            DrawSwitchControllerDiagram(list, fonts,
-                                        ImVec2(cMin.x + 8.0F, cMin.y + cardTopHdrH),
-                                        ImVec2(cMax.x - 8.0F, cMax.y - cardBotCapH),
-                                        highlightedBound, state.ButtonMapLiveButtons,
-                                        kSelectRim, kOn, capturingPulse);
+            DrawControllerDiagram(list, fonts,
+                                  ImVec2(cMin.x + 8.0F, cMin.y + cardTopHdrH),
+                                  ImVec2(cMax.x - 8.0F, cMax.y - cardBotCapH),
+                                  activeDiagramStyle, highlightedBound, selected3dsAction,
+                                  mapped, state.ButtonMapLiveButtons,
+                                  kSelectRim, kOn, capturingPulse);
 
             // Bottom callout box inside controller card.
             const ImVec2 callMin(cMin.x + modalPad * 0.65F, cMax.y - cardBotCapH + 4.0F);
@@ -5472,6 +5860,9 @@ void DrawMenu(State& state, float width, float height) {
                 const auto preset = static_cast<ButtonMappingPreset>(
                     std::clamp(state.ButtonMapPresetCursor, 0, static_cast<int>(kButtonMappingPresetCount) - 1));
                 callout = ButtonMappingPresetDescription(preset);
+            } else if (state.ButtonMapShow3dsDiagram) {
+                callout = std::string("3DS ") + kButtonMapEntries[static_cast<size_t>(cursor)].Label +
+                          "  <-  Switch " + SwitchGamepadButtonLabel(highlightedBound);
             } else {
                 callout = std::string("3DS ") + kButtonMapEntries[static_cast<size_t>(cursor)].Label +
                           "  ->  Switch " + SwitchGamepadButtonLabel(highlightedBound);
@@ -5501,9 +5892,28 @@ void DrawMenu(State& state, float width, float height) {
             const float itemLeft = rightColMinX;
             const float itemRight = rightColMaxX - (hasScroll ? (scrollTrackW + modalPad * 0.55F) : 0.0F);
 
+            const float colHdrH = std::round(height * 0.028F);
+            const float colHdrGap = std::max(4.0F, std::round(height * 0.007F));
+            {
+                const float hdrSz = std::round(height * 0.0155F);
+                const float hdrMidY = bodyTop + colHdrH * 0.45F;
+                DrawBodyText(list, fonts, hdrSz,
+                             ImVec2(std::round(itemLeft + 8.0F), std::round(hdrMidY - hdrSz * 0.50F)),
+                             ScaleAlpha(kNoteText, 0.80F), "3DS ACTION");
+                const char* rHdr = "SWITCH BUTTON";
+                const float rhW = TextWidth(BodyFont(fonts, hdrSz), hdrSz, rHdr);
+                DrawBodyText(list, fonts, hdrSz,
+                             ImVec2(std::round(itemRight - rhW - 8.0F), std::round(hdrMidY - hdrSz * 0.50F)),
+                             ScaleAlpha(kNoteText, 0.80F), rHdr);
+                list->AddLine(ImVec2(itemLeft, std::round(bodyTop + colHdrH - 1.0F)),
+                              ImVec2(itemRight, std::round(bodyTop + colHdrH - 1.0F)),
+                              ScaleAlpha(kDivider, 0.75F), 1.0F);
+            }
+
+            const float listTop = bodyTop + colHdrH + colHdrGap;
             const float bannerGap = state.ButtonMapCapturing ? std::round(modalPad * 0.55F) : 0.0F;
             const float bannerH = state.ButtonMapCapturing ? std::round(height * 0.052F) : 0.0F;
-            const float listAvailH = std::max(100.0F, bodyH - bannerH - bannerGap);
+            const float listAvailH = std::max(100.0F, bodyBottom - listTop - bannerH - bannerGap);
             const float itemGap = std::max(4.0F, std::round(height * 0.0075F));
             const float itemH = std::floor((listAvailH - itemGap * static_cast<float>(std::max(0, visCount - 1))) /
                                            static_cast<float>(visCount));
@@ -5513,7 +5923,7 @@ void DrawMenu(State& state, float width, float height) {
             const float pillTextSz = std::round(std::min(itemH * 0.40F, height * 0.0220F));
             const float itemRad = std::round(itemH * 0.24F);
 
-            float iy = bodyTop;
+            float iy = listTop;
             for (int vi = 0; vi < visCount; ++vi) {
                 const int idx = scrollTop + vi;
                 if (idx >= totalItems) break;
@@ -5589,7 +5999,7 @@ void DrawMenu(State& state, float width, float height) {
 
             if (hasScroll) {
                 const float trackX = rightColMaxX - scrollTrackW;
-                const float trackTop = bodyTop;
+                const float trackTop = listTop;
                 const float trackH = listH;
                 list->AddRectFilled(ImVec2(trackX, trackTop), ImVec2(trackX + scrollTrackW, trackTop + trackH),
                                     ScaleAlpha(kDivider, 0.55F), scrollTrackW * 0.5F);
@@ -5641,7 +6051,7 @@ void DrawMenu(State& state, float width, float height) {
             }
         }
 
-        // Footer legend: (A) Rebind/Apply   (Y) Reset button   (X) Reset mapping   (B) Done
+        // Footer legend: (-) 3DS/Switch view   (A) Rebind/Apply   (Y) Reset button   (X) Reset mapping   (B) Done
         {
             const float mFootMidY = mMax.y - modalFootH * 0.5F;
             float mCapSz = std::round(height * 0.0255F);
@@ -5658,8 +6068,9 @@ void DrawMenu(State& state, float width, float height) {
                     const char* Cap;
                     const char* Label;
                 };
-                std::array<MapPrompt, 4> mPrompts{};
+                std::array<MapPrompt, 5> mPrompts{};
                 size_t mCount = 0U;
+                mPrompts[mCount++] = {"-", state.ButtonMapShow3dsDiagram ? "Switch view" : "3DS view"};
                 mPrompts[mCount++] = {"A", state.ButtonMapPresetFocused ? "Apply preset" : "Rebind"};
                 if (!state.ButtonMapPresetFocused) {
                     mPrompts[mCount++] = {"Y", "Reset button"};
@@ -5844,11 +6255,11 @@ void DrawMiiPicker(State& state, float width, float height) {
     const float itemH = std::round(height * 0.070F);
     const float itemGap = std::max(4.0F, std::round(height * 0.008F));
     const float modalPad = std::round(height * 0.020F);
-    const float statusH = openingEditor ? std::round(height * 0.040F) : 0.0F;
     const float modalFootH = std::round(height * 0.058F);
     const float listH = static_cast<float>(visCount) * itemH +
                         static_cast<float>(std::max(0, visCount - 1)) * itemGap;
-    const float modalH = modalHdrH + modalPad + listH + statusH + modalPad + modalFootH;
+    // Fixed dimensions across normal and "Opening Switch Mii Editor..." states.
+    const float modalH = modalHdrH + modalPad + listH + modalPad + modalFootH;
 
     const ImVec2 mMin(std::round((width - modalW) * 0.5F), std::round((height - modalH) * 0.5F));
     const ImVec2 mMax(mMin.x + modalW, mMin.y + modalH);
@@ -6019,63 +6430,71 @@ void DrawMiiPicker(State& state, float width, float height) {
                             kSelectRim, scrollTrackW * 0.5F);
     }
 
-    if (openingEditor) {
-        const char* msg = "Opening Switch Mii Editor...";
-        const float stSz = std::round(height * 0.0205F);
-        const float stW = TextWidth(BodyFont(fonts, stSz), stSz, msg);
-        const float stY = std::round(mMin.y + modalHdrH + modalPad + listH + (statusH - stSz) * 0.55F);
-        DrawBodyText(list, fonts, stSz,
-                     ImVec2(std::round((mMin.x + mMax.x - stW) * 0.5F), stY),
-                     kSelectRim, msg);
-    }
-
-    // Footer legend (ASCII only): (A) Select   [(Y) Mii Editor on Switch]   [(B) Cancel when allowed]
+    // Footer band (ASCII only): fixed-height footer shows either centered
+    // "Opening Switch Mii Editor..." status or action prompts without resizing the modal.
     {
-        struct PickerPrompt {
-            const char* Cap;
-            const char* Label;
-        };
-        std::array<PickerPrompt, 3> pList{};
-        size_t pCount = 0U;
-        pList[pCount++] = {"A", "Select"};
-#if defined(__SWITCH__)
-        pList[pCount++] = {"Y", "Mii Editor"};
-#endif
-        if (state.MiiPickerEnableCancel) {
-            pList[pCount++] = {"B", "Cancel"};
-        }
         const float fMidY = mMax.y - modalFootH * 0.5F;
-        float capSz = std::round(height * 0.0255F);
-        float txtSz = std::round(height * 0.0195F);
-        float capGap = std::round(capSz * 0.34F);
-        float grpGap = std::round(capSz * 1.05F);
-        const auto measure = [&](float cSz, float tSz, float cGap, float gGap) {
-            float total = 0.0F;
-            for (size_t i = 0U; i < pCount; ++i) {
-                total += cSz + cGap + TextWidth(BodyFont(fonts, tSz), tSz, pList[i].Label);
-                if (i + 1U < pCount) total += gGap;
+        if (openingEditor) {
+            const char* msg = "Opening Switch Mii Editor...";
+            const float baseSz = std::round(height * 0.0205F);
+            const float dotR = std::max(3.5F, std::round(modalFootH * 0.11F));
+            const float dotGap = std::round(dotR * 2.2F);
+            const float maxMsgW = std::max(80.0F, modalW - modalPad * 2.4F - (dotR * 2.0F + dotGap));
+            const float rawW = TextWidth(BodyFont(fonts, baseSz), baseSz, msg);
+            const float drawSz = rawW > maxMsgW ? std::max(10.0F, baseSz * (maxMsgW / rawW)) : baseSz;
+            const float stW = TextWidth(BodyFont(fonts, drawSz), drawSz, msg);
+            const float totalW = dotR * 2.0F + dotGap + stW;
+            const float startX = std::round((mMin.x + mMax.x - totalW) * 0.5F);
+            list->AddCircleFilled(ImVec2(std::round(startX + dotR), fMidY), dotR, kSelectRim, 16);
+            DrawBodyText(list, fonts, drawSz,
+                         ImVec2(std::round(startX + dotR * 2.0F + dotGap), std::round(fMidY - drawSz * 0.50F)),
+                         kSelectRim, msg);
+        } else {
+            struct PickerPrompt {
+                const char* Cap;
+                const char* Label;
+            };
+            std::array<PickerPrompt, 3> pList{};
+            size_t pCount = 0U;
+            pList[pCount++] = {"A", "Select"};
+#if defined(__SWITCH__)
+            pList[pCount++] = {"Y", "Mii Editor"};
+#endif
+            if (state.MiiPickerEnableCancel) {
+                pList[pCount++] = {"B", "Cancel"};
             }
-            return total;
-        };
-        float totalW = measure(capSz, txtSz, capGap, grpGap);
-        const float maxW = std::max(140.0F, modalW - modalPad * 2.2F);
-        if (totalW > maxW && totalW > 0.0F) {
-            const float s = std::max(0.72F, maxW / totalW);
-            capSz = std::max(14.0F, std::floor(capSz * s));
-            txtSz = std::max(11.0F, std::floor(txtSz * s));
-            capGap = std::max(4.0F, std::floor(capGap * s));
-            grpGap = std::max(8.0F, std::floor(grpGap * s));
-            totalW = measure(capSz, txtSz, capGap, grpGap);
-        }
-        float fx = std::round(mMax.x - modalPad * 1.1F - totalW);
-        for (size_t i = 0U; i < pCount; ++i) {
-            DrawButtonBadge(list, fonts, ImVec2(fx + capSz * 0.5F, fMidY), capSz, pList[i].Cap,
-                            kBadgeBg, kBadgeBorder);
-            fx += capSz + capGap;
-            const float lw = TextWidth(BodyFont(fonts, txtSz), txtSz, pList[i].Label);
-            DrawBodyText(list, fonts, txtSz,
-                         ImVec2(fx, std::round(fMidY - txtSz * 0.50F)), kNoteText, pList[i].Label);
-            fx += lw + grpGap;
+            float capSz = std::round(height * 0.0255F);
+            float txtSz = std::round(height * 0.0195F);
+            float capGap = std::round(capSz * 0.34F);
+            float grpGap = std::round(capSz * 1.05F);
+            const auto measure = [&](float cSz, float tSz, float cGap, float gGap) {
+                float total = 0.0F;
+                for (size_t i = 0U; i < pCount; ++i) {
+                    total += cSz + cGap + TextWidth(BodyFont(fonts, tSz), tSz, pList[i].Label);
+                    if (i + 1U < pCount) total += gGap;
+                }
+                return total;
+            };
+            float totalW = measure(capSz, txtSz, capGap, grpGap);
+            const float maxW = std::max(140.0F, modalW - modalPad * 2.2F);
+            if (totalW > maxW && totalW > 0.0F) {
+                const float s = std::max(0.72F, maxW / totalW);
+                capSz = std::max(14.0F, std::floor(capSz * s));
+                txtSz = std::max(11.0F, std::floor(txtSz * s));
+                capGap = std::max(4.0F, std::floor(capGap * s));
+                grpGap = std::max(8.0F, std::floor(grpGap * s));
+                totalW = measure(capSz, txtSz, capGap, grpGap);
+            }
+            float fx = std::round(mMax.x - modalPad * 1.1F - totalW);
+            for (size_t i = 0U; i < pCount; ++i) {
+                DrawButtonBadge(list, fonts, ImVec2(fx + capSz * 0.5F, fMidY), capSz, pList[i].Cap,
+                                kBadgeBg, kBadgeBorder);
+                fx += capSz + capGap;
+                const float lw = TextWidth(BodyFont(fonts, txtSz), txtSz, pList[i].Label);
+                DrawBodyText(list, fonts, txtSz,
+                             ImVec2(fx, std::round(fMidY - txtSz * 0.50F)), kNoteText, pList[i].Label);
+                fx += lw + grpGap;
+            }
         }
     }
 }
@@ -6084,7 +6503,7 @@ void DrawMiiPicker(State& state, float width, float height) {
 constexpr float kUpdateToastDurationSeconds = 7.0F;
 
 float DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
-                      bool overlayTopLeft) {
+                      bool overlayTopLeft, float shortcutStackOffset = 0.0F) {
     if (state.TheMenu.Open() || state.MiiPickerOpen) return 0.0F;
     std::string text;
     std::optional<std::chrono::steady_clock::time_point> started;
@@ -6096,8 +6515,8 @@ float DrawUpdateToast(State& state, float width, float height, float bottomHudLi
         text = state.UpdateToastText;
         started = state.UpdateToastStarted;
     }
-    if (const size_t pos = text.find("L3 + R3"); pos != std::string::npos) {
-        text.replace(pos, 7U, ShortcutComboLabel(state.TheMenu.ActiveShortcutCombo()));
+    if (const size_t pos = text.find(" (hold "); pos != std::string::npos) {
+        text.erase(pos);
     }
     const float elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - *started).count();
     if (elapsed < 0.0F || elapsed >= kUpdateToastDurationSeconds) {
@@ -6123,7 +6542,7 @@ float DrawUpdateToast(State& state, float width, float height, float bottomHudLi
     const float pillW = std::min(width - textSize * 2.0F, padX * 2.0F + dotR * 2.0F + dotGap + textW);
     const float pillH = textSize + padY * 2.0F;
     const auto hud = ComputeCornerHudPillMetrics(height);
-    float stack = overlayTopLeft ? 0.0F : bottomHudLift;
+    float stack = overlayTopLeft ? 0.0F : (bottomHudLift + shortcutStackOffset);
     if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
     if (state.GpuTime) stack += hud.PillHeight + hud.Gap;
     const float pMinY = overlayTopLeft
@@ -6453,7 +6872,11 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
                  state.TheMenu.Rows().size(), state.Script.size(), state.ConfigDirectory.empty() ? 0 : 1);
 }
 
-void BeginHostFrame(uint64_t hostFrame) { Get().HostFrame = hostFrame; }
+void BeginHostFrame(uint64_t hostFrame) {
+    State& state = Get();
+    state.HostFrame = hostFrame;
+    state.ShortcutHintBottomLeftStack = 0.0F;
+}
 
 bool Sample(Buttons buttons) {
     State& state = Get();
@@ -6624,12 +7047,9 @@ bool Sample(Buttons buttons) {
                     }
                 }
                 if (resetsHudScale) {
-                    state.HideHud = false;
-                    (void)state.TheMenu.SyncRowValue("hide_hud", 0);
                     state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
                     state.HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
                     if (!state.ConfigDirectory.empty()) {
-                        WriteSettingFile(state.ConfigDirectory + "hide_hud", std::nullopt);
                         WriteSettingFile(state.ConfigDirectory + "hud_scale_docked", std::nullopt);
                         WriteSettingFile(state.ConfigDirectory + "hud_scale_handheld", std::nullopt);
                         WriteSettingFile(state.ConfigDirectory + "hud_scale", std::nullopt);
@@ -6722,6 +7142,7 @@ bool Sample(Buttons buttons) {
         state.ButtonMapLiveButtons = buttons;
         if (state.ControlConfig == nullptr) {
             state.ButtonMapOpen = false;
+            state.ButtonMapShow3dsDiagram = false;
             state.ButtonMapCapturing = false;
             state.ButtonMapPendingB = false;
             state.ButtonMapWaitRelease = false;
@@ -6762,6 +7183,7 @@ bool Sample(Buttons buttons) {
             state.ButtonMapPrevR = buttons.R;
             state.ButtonMapPrevLeft = buttons.Left;
             state.ButtonMapPrevRight = buttons.Right;
+            state.ButtonMapPrevMinus = buttons.Minus;
             return true;
         } else if (state.ButtonMapWaitRelease) {
             const bool anyDown = buttons.A || buttons.B || buttons.X || buttons.Y ||
@@ -6779,6 +7201,7 @@ bool Sample(Buttons buttons) {
             state.ButtonMapPrevR = buttons.R;
             state.ButtonMapPrevLeft = buttons.Left;
             state.ButtonMapPrevRight = buttons.Right;
+            state.ButtonMapPrevMinus = buttons.Minus;
             state.ButtonMapMoveDir = 0;
             state.ButtonMapMoveSeconds = 0.0;
             state.ButtonMapMoveRepeats = 0;
@@ -6807,10 +7230,15 @@ bool Sample(Buttons buttons) {
             const bool rEdge = buttons.R && !state.ButtonMapPrevR;
             const bool leftEdge = buttons.Left && !state.ButtonMapPrevLeft;
             const bool rightEdge = buttons.Right && !state.ButtonMapPrevRight;
+            const bool minusEdge = buttons.Minus && !state.ButtonMapPrevMinus;
             const int entryCount = static_cast<int>(kButtonMapEntryCount);
             const int presetCount = static_cast<int>(kButtonMappingPresetCount);
 
-            if (lEdge || rEdge) {
+            if (minusEdge) {
+                state.ButtonMapShow3dsDiagram = !state.ButtonMapShow3dsDiagram;
+                StarboardCtr::HdRumble::TriggerPreset(
+                    StarboardCtr::HdRumblePreset::SettingsConfirm, 0.45F, 0.45F, true);
+            } else if (lEdge || rEdge) {
                 const int nextPreset =
                     (state.ButtonMapPresetCursor + (rEdge ? 1 : (presetCount - 1))) % presetCount;
                 ApplyButtonMappingPreset(state, static_cast<ButtonMappingPreset>(nextPreset));
@@ -6858,6 +7286,7 @@ bool Sample(Buttons buttons) {
             state.ButtonMapPrevR = buttons.R;
             state.ButtonMapPrevLeft = buttons.Left;
             state.ButtonMapPrevRight = buttons.Right;
+            state.ButtonMapPrevMinus = buttons.Minus;
             return true;
         }
     }
@@ -7003,14 +7432,18 @@ bool Sample(Buttons buttons) {
         if (sel < rows.size() && rows[sel].Key == "hd_textures") {
             const bool aEdge = buttons.A && !state.PrevMenuHdTexturesA;
             state.PrevMenuHdTexturesA = buttons.A;
-            if (aEdge && !buttons.Up && !buttons.Down && !buttons.Left && !buttons.Right) {
-                auto discovered = Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().DiscoveredPacks();
-                if (!discovered.empty()) {
+            auto discovered = Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().DiscoveredPacks();
+            if (!discovered.empty()) {
+                if (aEdge) {
                     OpenTexturePacksScreen(state, std::move(discovered));
                     state.PrevMenuX = buttons.X;
                     state.PrevMenuY = buttons.Y;
                     return true;
                 }
+                // Keep all Texture packs controls (quality, toggles, priority) inside the modal.
+                buttons.Left = false;
+                buttons.Right = false;
+                buttons.A = false;
             }
         } else {
             state.PrevMenuHdTexturesA = buttons.A;
@@ -7123,6 +7556,7 @@ bool Sample(Buttons buttons) {
                 state.ControlConfig->CancelBindingCapture();
             }
             state.ButtonMapOpen = false;
+            state.ButtonMapShow3dsDiagram = false;
             state.ButtonMapCapturing = false;
             state.ButtonMapPendingB = false;
             state.ButtonMapWaitRelease = false;
@@ -7228,7 +7662,8 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
                       IM_COL32(0, 0, 0, 200), text);
         list->AddText(font, hud.FontSize, textPos, IM_COL32(120, 255, 160, 255), text);
     }
-    float extraToastStack = 0.0F;
+    const float shortcutStack = overlayTopLeft ? 0.0F : state.ShortcutHintBottomLeftStack;
+    float extraToastStack = shortcutStack;
     if (state.MiiPickerOpen) {
         state.MenuAnim.Active = false;
         DrawMiiPicker(state, w, h);
@@ -7237,12 +7672,13 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
     } else if (state.Initialised) {
         state.MenuAnim.Active = false;
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-        extraToastStack = DrawUpdateToast(state, w, h, bottomHudLift, overlayTopLeft);
+        extraToastStack += DrawUpdateToast(state, w, h, bottomHudLift, overlayTopLeft, shortcutStack);
 #endif
     }
     if (state.Initialised) {
         DrawStatusToast(state, w, h, bottomHudLift, overlayTopLeft, extraToastStack);
     }
+    state.ShortcutHintBottomLeftStack = 0.0F;
 }
 
 void NoteButtonHintButtons(uint32_t heldKinds) {
@@ -7429,10 +7865,16 @@ void DrawTouchFocusHighlight(uint32_t width,
 }
 
 void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength) {
-    const State& state = Get();
-    if (!state.Initialised || width == 0U || height == 0U || state.TheMenu.Open() || state.MiiPickerOpen) return;
+    State& state = Get();
+    if (!state.Initialised || width == 0U || height == 0U || state.TheMenu.Open() || state.MiiPickerOpen) {
+        state.ShortcutHintBottomLeftStack = 0.0F;
+        return;
+    }
     strength = std::clamp(strength, 0.0F, 1.0F);
-    if (strength <= 0.01F) return;
+    if (strength <= 0.01F) {
+        state.ShortcutHintBottomLeftStack = 0.0F;
+        return;
+    }
 
     const auto scaledAlpha = [strength](int baseAlpha) noexcept {
         return std::clamp(static_cast<int>(std::lround(static_cast<float>(baseAlpha) * strength)), 0, 255);
@@ -7441,60 +7883,227 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength) {
     const float w = static_cast<float>(width);
     const float h = static_cast<float>(height);
     const auto hud = ComputeCornerHudPillMetrics(h);
-    ImFont* font = ImGui::GetFont();
-    if (font == nullptr) return;
-
-    const char* comboText = "L3+R3";
-    switch (state.TheMenu.ActiveShortcutCombo()) {
-    case ShortcutCombo::L3R3:      comboText = "L3+R3"; break;
-    case ShortcutCombo::LRPlus:    comboText = "L+R+Plus"; break;
-    case ShortcutCombo::LRMinus:   comboText = "L+R+Minus"; break;
-    case ShortcutCombo::ZlZrMinus: comboText = "ZL+ZR+Minus"; break;
+    ImFont* font = BodyFont(state.Fonts, hud.FontSize);
+    if (font == nullptr) font = ImGui::GetFont();
+    if (font == nullptr) {
+        state.ShortcutHintBottomLeftStack = 0.0F;
+        return;
     }
-    const char* settingsText = "Settings";
 
-    const ImVec2 comboSz = font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, comboText);
+    const ShortcutCombo combo = state.TheMenu.ActiveShortcutCombo();
+    const bool isStickClick = (combo == ShortcutCombo::L3R3);
+    const char* settingsText = "Settings";
     const ImVec2 settingsSz = font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, settingsText);
+
+    const float plusSz = std::max(12.0F, std::round(hud.FontSize * 0.82F));
+    const ImVec2 plusTxtSz = font->CalcTextSizeA(plusSz, FLT_MAX, 0.0F, "+");
+    const float elemGap = std::max(3.5F, std::round(hud.FontSize * 0.24F));
     const float chevH = std::max(6.0F, std::round(hud.FontSize * 0.44F));
     const float chevW = std::max(4.0F, std::round(chevH * 0.72F));
-    const float chevGap = std::max(4.0F, std::round(hud.FontSize * 0.34F));
-    const float pillW = std::round(hud.PadX * 2.0F + comboSz.x + chevGap + chevW + chevGap + settingsSz.x);
-    const float pillH = hud.PillHeight;
+    const float chevGap = std::max(5.0F, std::round(hud.FontSize * 0.38F));
 
-    // Place cleanly in the bottom corner; when the FPS pill occupies that
-    // corner, stack vertically right above it so we never intrude toward the
-    // centred title prompt ("Press (A)") or copyright notice.
+    // Geometry for either custom analog-stick-click vector icons (L3 + R3)
+    // or clean Switch button caps (L + R + +, L + R + -, ZL + ZR + -).
+    const float stickOuterR = std::max(10.5F, std::round(hud.FontSize * 0.64F));
+    const float stickIconW = stickOuterR * 2.0F + 4.0F;
+    const float capH = std::max(16.0F, std::round(hud.FontSize * 1.12F));
+    const float capFontSz = std::max(10.0F, std::round(capH * 0.62F));
+    const auto capWidthFor = [&](const char* lbl, bool circular) noexcept -> float {
+        if (circular) return capH;
+        const float tw = font->CalcTextSizeA(capFontSz, FLT_MAX, 0.0F, lbl).x;
+        return std::round(std::max(capH * 1.32F, tw + capH * 0.54F));
+    };
+
+    struct ComboCapSpec {
+        const char* Label = "";
+        bool Circular = false;
+        bool IsPlusSymbol = false;
+    };
+    std::array<ComboCapSpec, 3> capSpecs{};
+    size_t capCount = 0U;
+    if (combo == ShortcutCombo::LRPlus) {
+        capSpecs[capCount++] = {"L", false, false};
+        capSpecs[capCount++] = {"R", false, false};
+        capSpecs[capCount++] = {"+", true, true};
+    } else if (combo == ShortcutCombo::LRMinus) {
+        capSpecs[capCount++] = {"L", false, false};
+        capSpecs[capCount++] = {"R", false, false};
+        capSpecs[capCount++] = {"-", true, false};
+    } else if (combo == ShortcutCombo::ZlZrMinus) {
+        capSpecs[capCount++] = {"ZL", false, false};
+        capSpecs[capCount++] = {"ZR", false, false};
+        capSpecs[capCount++] = {"-", true, false};
+    }
+
+    float comboW = 0.0F;
+    if (isStickClick) {
+        comboW = stickIconW + elemGap + plusTxtSz.x + elemGap + stickIconW;
+    } else {
+        for (size_t i = 0U; i < capCount; ++i) {
+            comboW += capWidthFor(capSpecs[i].Label, capSpecs[i].Circular);
+            if (i + 1U < capCount) {
+                comboW += elemGap + plusTxtSz.x + elemGap;
+            }
+        }
+    }
+
+    const float pillH = isStickClick
+                            ? std::max(hud.PillHeight, std::round(stickOuterR * 2.48F + hud.PadY * 1.6F))
+                            : std::max(hud.PillHeight, std::round(capH + hud.PadY * 2.0F));
+    const float pillW = std::round(hud.PadX * 2.0F + comboW + chevGap + chevW + chevGap + settingsSz.x);
+
+    // Place cleanly in the bottom corner; stack vertically above any FPS/GPU
+    // pills occupying that corner and record the bottom-left stack height so
+    // update/status toasts always stack cleanly above this pill.
     float pMinX = hud.MarginX;
     float pMinY = std::round(h - hud.MarginY - pillH);
-    if (state.FpsCounterPosition == 1) {
-        pMinX = hud.MarginX;
-        pMinY = std::round(h - hud.MarginY - pillH * 2.0F - hud.Gap);
-    } else if (state.FpsCounterPosition == 2) {
+    if (state.FpsCounterPosition == 2) {
         pMinX = std::round(w - hud.MarginX - pillW);
-        pMinY = std::round(h - hud.MarginY - pillH * 2.0F - hud.Gap);
+        pMinY = std::round(h - hud.MarginY - hud.PillHeight - hud.Gap - pillH);
+        state.ShortcutHintBottomLeftStack = 0.0F;
+    } else {
+        float blStack = 0.0F;
+        if (state.FpsCounterPosition == 1) blStack += hud.PillHeight + hud.Gap;
+        if (state.GpuTime) blStack += hud.PillHeight + hud.Gap;
+        pMinX = hud.MarginX;
+        pMinY = std::round(h - hud.MarginY - blStack - pillH);
+        state.ShortcutHintBottomLeftStack = pillH + hud.Gap;
     }
     pMinX = std::clamp(pMinX, hud.MarginX, std::max(hud.MarginX, w - hud.MarginX - pillW));
     pMinY = std::max(hud.MarginY, pMinY);
 
     const ImVec2 pMin(pMinX, pMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
-    const float radius = pillH * 0.35F;
+    const float radius = std::min(pillH * 0.42F, hud.PillHeight * 0.42F);
     const float midY = (pMin.y + pMax.y) * 0.5F;
 
     ImDrawList* list = ImGui::GetForegroundDrawList();
     list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, scaledAlpha(196)), radius);
-    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, scaledAlpha(58)), radius, 0, 1.0F);
+    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, scaledAlpha(62)), radius, 0, 1.0F);
 
     const ImU32 shadowCol = IM_COL32(0, 0, 0, scaledAlpha(200));
-    const ImU32 comboCol = IM_COL32(255, 255, 255, scaledAlpha(255));
-    const ImU32 chevCol = IM_COL32(150, 208, 255, scaledAlpha(240));
-    const ImU32 labelCol = IM_COL32(236, 242, 252, scaledAlpha(245));
+    const ImU32 accentCol = IM_COL32(150, 208, 255, scaledAlpha(245));
+    const ImU32 plusCol = IM_COL32(198, 212, 232, scaledAlpha(225));
+    const ImU32 labelCol = IM_COL32(240, 246, 255, scaledAlpha(250));
+
+    auto drawPlusSep = [&](float px) {
+        const float py = std::round(midY - plusSz * 0.50F);
+        list->AddText(font, plusSz, ImVec2(px + 1.0F, py + 1.0F), shadowCol, "+");
+        list->AddText(font, plusSz, ImVec2(px, py), plusCol, "+");
+    };
+
+    auto drawStickClickIcon = [&](float leftX, const char* label) {
+        const float cx = std::round(leftX + stickIconW * 0.5F);
+        const float cy = std::round(midY + stickOuterR * 0.16F);
+        const float capR = std::round(stickOuterR * 0.78F);
+
+        // Downward press chevron + top press-in arc ticks signifying "click stick in".
+        const float triH = std::max(3.5F, std::round(stickOuterR * 0.28F));
+        const float triW = std::max(6.0F, std::round(triH * 1.75F));
+        const float tipY = std::round(cy - stickOuterR - 0.5F);
+        const float baseY = tipY - triH;
+        list->AddTriangleFilled(ImVec2(cx + 0.5F, tipY + 1.0F),
+                                ImVec2(cx - triW * 0.5F + 0.5F, baseY + 1.0F),
+                                ImVec2(cx + triW * 0.5F + 0.5F, baseY + 1.0F),
+                                IM_COL32(0, 0, 0, scaledAlpha(170)));
+        list->AddTriangleFilled(ImVec2(cx, tipY),
+                                ImVec2(cx - triW * 0.5F, baseY),
+                                ImVec2(cx + triW * 0.5F, baseY),
+                                accentCol);
+        const float arcR = stickOuterR + 1.6F;
+        const float arcStroke = std::max(1.1F, stickOuterR * 0.095F);
+        const ImU32 arcCol = IM_COL32(150, 208, 255, scaledAlpha(165));
+        list->PathClear();
+        list->PathArcTo(ImVec2(cx, cy), arcR, -2.58F, -2.02F, 8);
+        list->PathStroke(arcCol, 0, arcStroke);
+        list->PathClear();
+        list->PathArcTo(ImVec2(cx, cy), arcR, -1.12F, -0.56F, 8);
+        list->PathStroke(arcCol, 0, arcStroke);
+
+        // Circular analog stick base rim + subtle drop shadow.
+        list->AddCircleFilled(ImVec2(cx, cy + 1.4F), stickOuterR, IM_COL32(0, 0, 0, scaledAlpha(115)), 24);
+        list->AddCircleFilled(ImVec2(cx, cy), stickOuterR, IM_COL32(26, 33, 46, scaledAlpha(248)), 24);
+        list->AddCircle(ImVec2(cx, cy), stickOuterR, IM_COL32(196, 212, 236, scaledAlpha(215)), 24,
+                        std::max(1.2F, stickOuterR * 0.105F));
+
+        // Raised inner stick cap dome + upper highlight bevel.
+        list->AddCircleFilled(ImVec2(cx, cy), capR, IM_COL32(62, 74, 94, scaledAlpha(255)), 24);
+        list->PathClear();
+        list->PathArcTo(ImVec2(cx, cy), std::max(1.0F, capR - 0.8F), -2.55F, -0.59F, 12);
+        list->PathStroke(IM_COL32(255, 255, 255, scaledAlpha(125)), 0, std::max(1.0F, stickOuterR * 0.085F));
+        list->AddCircle(ImVec2(cx, cy), capR, IM_COL32(236, 244, 255, scaledAlpha(205)), 24,
+                        std::max(1.0F, stickOuterR * 0.085F));
+
+        // Crisp L3 / R3 text centered inside the stick cap.
+        float lblSz = std::max(9.5F, std::round(capR * 1.24F));
+        ImVec2 lSz = font->CalcTextSizeA(lblSz, FLT_MAX, 0.0F, label);
+        const float maxLblW = capR * 1.66F;
+        if (lSz.x > maxLblW && lSz.x > 0.0F) {
+            lblSz = std::max(8.5F, lblSz * (maxLblW / lSz.x));
+            lSz = font->CalcTextSizeA(lblSz, FLT_MAX, 0.0F, label);
+        }
+        const ImVec2 lPos(std::round(cx - lSz.x * 0.5F), std::round(cy - lblSz * 0.50F));
+        list->AddText(font, lblSz, ImVec2(lPos.x + 0.8F, lPos.y + 0.8F), IM_COL32(0, 0, 0, scaledAlpha(200)), label);
+        list->AddText(font, lblSz, lPos, IM_COL32(255, 255, 255, scaledAlpha(255)), label);
+    };
+
+    auto drawComboCap = [&](float leftX, const ComboCapSpec& spec) -> float {
+        const float cw = capWidthFor(spec.Label, spec.Circular);
+        const float cx = std::round(leftX + cw * 0.5F);
+        const float cy = std::round(midY);
+        const ImU32 fillCol = IM_COL32(52, 62, 80, scaledAlpha(245));
+        const ImU32 rimCol = IM_COL32(226, 236, 250, scaledAlpha(220));
+        const ImU32 inkCol = IM_COL32(255, 255, 255, scaledAlpha(255));
+        const float stroke = std::max(1.1F, capH * 0.075F);
+        if (spec.Circular) {
+            const float r = capH * 0.48F;
+            list->AddCircleFilled(ImVec2(cx, cy + 1.2F), r, IM_COL32(0, 0, 0, scaledAlpha(110)), 20);
+            list->AddCircleFilled(ImVec2(cx, cy), r, fillCol, 20);
+            list->AddCircle(ImVec2(cx, cy), r, rimCol, 20, stroke);
+            const float arm = r * 0.46F;
+            const float thick = std::max(1.6F, r * 0.22F);
+            list->AddRectFilled(ImVec2(cx - arm, cy - thick * 0.5F),
+                                ImVec2(cx + arm, cy + thick * 0.5F), inkCol, thick * 0.35F);
+            if (spec.IsPlusSymbol) {
+                list->AddRectFilled(ImVec2(cx - thick * 0.5F, cy - arm),
+                                    ImVec2(cx + thick * 0.5F, cy + arm), inkCol, thick * 0.35F);
+            }
+        } else {
+            const float halfH = capH * 0.46F;
+            const ImVec2 bMin(std::round(leftX), std::round(cy - halfH));
+            const ImVec2 bMax(std::round(leftX + cw), std::round(cy + halfH));
+            const float bRad = halfH * 0.65F;
+            list->AddRectFilled(ImVec2(bMin.x, bMin.y + 1.2F), ImVec2(bMax.x, bMax.y + 1.2F),
+                                IM_COL32(0, 0, 0, scaledAlpha(110)), bRad);
+            list->AddRectFilled(bMin, bMax, fillCol, bRad);
+            list->AddRect(bMin, bMax, rimCol, bRad, 0, stroke);
+            const ImVec2 tSz = font->CalcTextSizeA(capFontSz, FLT_MAX, 0.0F, spec.Label);
+            const ImVec2 tPos(std::round(cx - tSz.x * 0.5F), std::round(cy - capFontSz * 0.50F));
+            list->AddText(font, capFontSz, ImVec2(tPos.x + 0.8F, tPos.y + 0.8F), shadowCol, spec.Label);
+            list->AddText(font, capFontSz, tPos, inkCol, spec.Label);
+        }
+        return cw;
+    };
 
     float x = std::round(pMin.x + hud.PadX);
-    const float textY = std::round(pMin.y + hud.PadY);
-    list->AddText(font, hud.FontSize, ImVec2(x + 1.0F, textY + 1.0F), shadowCol, comboText);
-    list->AddText(font, hud.FontSize, ImVec2(x, textY), comboCol, comboText);
-    x += comboSz.x + chevGap;
+    if (isStickClick) {
+        drawStickClickIcon(x, "L3");
+        x += stickIconW + elemGap;
+        drawPlusSep(x);
+        x += plusTxtSz.x + elemGap;
+        drawStickClickIcon(x, "R3");
+        x += stickIconW + chevGap;
+    } else {
+        for (size_t i = 0U; i < capCount; ++i) {
+            x += drawComboCap(x, capSpecs[i]);
+            if (i + 1U < capCount) {
+                x += elemGap;
+                drawPlusSep(x);
+                x += plusTxtSz.x + elemGap;
+            }
+        }
+        x += chevGap;
+    }
 
     const float cy = std::round(midY);
     list->AddTriangleFilled(ImVec2(x + chevW + 1.0F, cy + 1.0F),
@@ -7504,10 +8113,11 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength) {
     list->AddTriangleFilled(ImVec2(x + chevW, cy),
                             ImVec2(x, cy - chevH * 0.5F),
                             ImVec2(x, cy + chevH * 0.5F),
-                            chevCol);
+                            accentCol);
     x += chevW + chevGap;
 
     const float sx = std::round(x);
+    const float textY = std::round(midY - hud.FontSize * 0.50F);
     list->AddText(font, hud.FontSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsText);
     list->AddText(font, hud.FontSize, ImVec2(sx, textY), labelCol, settingsText);
 }
@@ -7537,6 +8147,7 @@ void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime
     if (state.ControlConfig == nullptr) {
         state.ButtonMapOpen = false;
         state.ButtonMapPresetFocused = false;
+        state.ButtonMapShow3dsDiagram = false;
         state.ButtonMapCapturing = false;
         state.ButtonMapPendingB = false;
         state.ButtonMapWaitRelease = false;
@@ -7604,10 +8215,8 @@ void SetDockedMode(bool docked) {
         return;
     }
     state.DockedMode = docked;
-    if (!state.HideHud) {
-        const int idx = docked ? state.HudScaleDockedIdx : state.HudScaleHandheldIdx;
-        (void)state.TheMenu.SyncRowValue("hud_scale", idx);
-    }
+    const int idx = docked ? state.HudScaleDockedIdx : state.HudScaleHandheldIdx;
+    (void)state.TheMenu.SyncRowValue("hud_scale", idx);
     BumpLiveDisplayRevision(state);
 }
 
@@ -7924,27 +8533,28 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
         const float slashW = TextWidth(lblFont, lblSz, "/");
         const float plusW = TextWidth(lblFont, lblSz, "+");
 
+        const float touchW = spec.HideTouchCursorHint
+                                 ? 0.0F
+                                 : (capWFor("R-Stick") + pieceGap + plusW + pieceGap + capWFor("A") +
+                                    pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Touch"));
         float contentW = 0.0F;
         if (spec.BootPhase) {
             const float selectW = capWFor("D-Pad") + pieceGap + slashW + pieceGap + capWFor("A") +
                                   pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Select");
-            const float touchW = capWFor("R-Stick") + pieceGap + plusW + pieceGap + capWFor("A") +
-                                 pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Touch");
-            contentW = selectW + itemGap + touchW;
+            contentW = selectW;
         } else if (spec.AutoModalMode) {
             const float backW = capWFor("B") + pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Back");
-            const float touchW = capWFor("R-Stick") + pieceGap + plusW + pieceGap + capWFor("A") +
-                                 pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Touch");
-            contentW = backW + itemGap + touchW;
+            contentW = backW;
         } else {
             float closeW = capWFor("-");
             if (spec.ClosesOnB) {
                 closeW += pieceGap + slashW + pieceGap + capWFor("B");
             }
             closeW += pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Close");
-            const float touchW = capWFor("R-Stick") + pieceGap + plusW + pieceGap + capWFor("A") +
-                                 pieceGap * 1.4F + TextWidth(lblFont, lblSz, "Touch");
-            contentW = closeW + itemGap + touchW;
+            contentW = closeW;
+        }
+        if (!spec.HideTouchCursorHint) {
+            contentW += itemGap + touchW;
         }
         const float totalW = contentW + padX * 2.0F;
         const float slideY = (1.0F - ease) * std::round(winH * 0.014F);
@@ -7992,12 +8602,14 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
             x += pieceGap * 1.4F;
             drawLabel("Close", lCol);
         }
-        x += itemGap;
-        x += drawKeyCap(x, fMidY, capH, "R-Stick", bBg, bBorder, bInk) + pieceGap;
-        drawLabel("+", sepCol);
-        x += pieceGap;
-        x += drawKeyCap(x, fMidY, capH, "A", bBg, bBorder, bInk) + pieceGap * 1.4F;
-        drawLabel("Touch", lCol);
+        if (!spec.HideTouchCursorHint) {
+            x += itemGap;
+            x += drawKeyCap(x, fMidY, capH, "R-Stick", bBg, bBorder, bInk) + pieceGap;
+            drawLabel("+", sepCol);
+            x += pieceGap;
+            x += drawKeyCap(x, fMidY, capH, "A", bBg, bBorder, bInk) + pieceGap * 1.4F;
+            drawLabel("Touch", lCol);
+        }
     }
 
     // Virtual right-stick touch cursor tinted with theme.SelectRim + theme.Shadow.
@@ -8081,6 +8693,48 @@ void DrawQuickTapPromptPill(const char* keyLabel, const char* actionLabel,
                      ImVec2(std::round(x), std::round(midY - lblSz * 0.52F)),
                      ScaleAlpha(theme.Text, ease), actionLabel);
     }
+}
+
+void DrawSubtitleStripBackdrop(ImDrawList* list, float winW, float winH, float alpha,
+                               float stripHeightFraction) {
+    if (winW <= 0.0F || winH <= 0.0F) {
+        return;
+    }
+    const float clampedAlpha = std::clamp(alpha, 0.0F, 1.0F);
+    if (clampedAlpha <= 0.01F) {
+        return;
+    }
+    if (list == nullptr) {
+        list = ImGui::GetForegroundDrawList();
+        if (list == nullptr) {
+            return;
+        }
+    }
+    const float frac = std::clamp(stripHeightFraction, 0.04F, 0.45F);
+    const float stripH = std::round(winH * frac);
+    const float topY = std::max(0.0F, winH - stripH);
+    const float midY = std::round(topY + stripH * 0.36F);
+    const auto& theme = StarboardCtr::GetTitleHooks().MenuTheme;
+
+    // Two-band vertical gradient scrim: 0% at top edge easing smoothly into
+    // 72% charcoal at the bottom edge so cinema captions stay legible over
+    // bright scenes without framing them in an opaque box.
+    const ImU32 colTop = IM_COL32(10, 12, 16, 0);
+    const ImU32 colMid = IM_COL32(10, 12, 16, static_cast<int>(std::lround(255.0F * 0.44F * clampedAlpha)));
+    const ImU32 colBot = IM_COL32(10, 12, 16, static_cast<int>(std::lround(255.0F * 0.72F * clampedAlpha)));
+    list->AddRectFilledMultiColor(ImVec2(0.0F, topY), ImVec2(winW, midY), colTop, colTop, colMid, colMid);
+    list->AddRectFilledMultiColor(ImVec2(0.0F, midY), ImVec2(winW, winH), colMid, colMid, colBot, colBot);
+
+    // Subtle tapered hairline accent near the upper portion of the strip.
+    const float lineInset = std::round(winW * 0.14F);
+    const float lineY = std::round(topY + stripH * 0.16F);
+    const ImU32 lineMid = ScaleAlpha(theme.Rim, 0.18F * clampedAlpha);
+    const ImU32 lineEdge = WithAlpha(theme.Rim, 0U);
+    const float midX = winW * 0.5F;
+    list->AddRectFilledMultiColor(ImVec2(lineInset, lineY), ImVec2(midX, lineY + 1.0F),
+                                  lineEdge, lineMid, lineMid, lineEdge);
+    list->AddRectFilledMultiColor(ImVec2(midX, lineY), ImVec2(winW - lineInset, lineY + 1.0F),
+                                  lineMid, lineEdge, lineEdge, lineMid);
 }
 bool ButtonHintsOn() {
     const State& state = Get();

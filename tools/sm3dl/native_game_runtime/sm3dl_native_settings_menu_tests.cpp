@@ -1342,7 +1342,8 @@ int main() {
     }
 
     // Discrete multi-select wrapping, slider clamping & fast 41-step repeat,
-    // hidden hide_hud / fps60_lead rows, single hd_textures default Full (2),
+    // separate visible hud_scale (4 presets, no Hidden) + hide_hud rows,
+    // hidden fps60_lead row, single hd_textures default Full (2),
     // and 0%..40% deadzone slider defaults.
     {
         Require(kDeadzoneMinPercent == 0 && kDeadzoneMaxPercent == 40 &&
@@ -1361,7 +1362,7 @@ int main() {
         {
             Row r;
             r.Key = "hd_textures";
-            r.Label = "HD texture packs";
+            r.Label = "Texture packs";
             r.When = Applies::Now;
             r.Values = {
                 {"Off", std::string("0"), 0U},
@@ -1374,13 +1375,28 @@ int main() {
         }
         {
             Row r;
+            r.Key = "hud_scale";
+            r.Label = "HUD size";
+            r.When = Applies::Now;
+            r.Values = {
+                {"Compact", std::string("compact"), 0U},
+                {"Normal", std::nullopt, 0U},
+                {"Large", std::string("large"), 0U},
+                {"Extra large", std::string("xlarge"), 0U},
+            };
+            r.Configured = r.Current = 1;
+            r.DefaultValue = 1;
+            rawRows.push_back(std::move(r));
+        }
+        {
+            Row r;
             r.Key = r.File = "hide_hud";
             r.Label = "Hide HUD";
             r.When = Applies::Now;
             r.Values = {{"off", std::nullopt, 0U}, {"on", std::string("1"), 0U}};
-            r.Configured = r.Current = 1; // manual config/hide_hud=1 preserved even when hidden
+            r.Configured = r.Current = 1;
             r.DefaultValue = 0;
-            r.Hidden = true;
+            r.Hidden = false;
             rawRows.push_back(std::move(r));
         }
         {
@@ -1397,30 +1413,43 @@ int main() {
         rawRows.push_back(BuildDeadzoneSliderRow("left_stick_deadzone", "Left stick deadzone", 0));
         rawRows.push_back(BuildDeadzoneSliderRow("right_stick_deadzone", "Right stick deadzone", 0));
 
-        const std::array<RowPlacement, 5> placements{{
+        const std::array<RowPlacement, 6> placements{{
             {"hd_textures", "Display", ""},
-            {"hide_hud", "Display", "Hide HUD"},
+            {"hud_scale", "Display", "Adjust on-screen HUD size"},
+            {"hide_hud", "Display", "Hide in-game HUD during gameplay"},
             {"left_stick_deadzone", "Controls", "Left deadzone"},
             {"right_stick_deadzone", "Controls", "Right deadzone"},
             {"fps60_lead", "Controls", "Input latency"},
         }};
 
-        // Verify hide_hud and fps60_lead stay hidden even when listAll == true.
+        // Verify hud_scale and hide_hud are separate visible rows while fps60_lead stays hidden even when listAll == true.
         Menu placedAll(ApplyRowPlacements(rawRows, placements, /*listAll=*/true));
-        Require(placedAll.Find("hide_hud") != nullptr && placedAll.Find("hide_hud")->Hidden &&
+        Require(placedAll.Find("hud_scale") != nullptr && !placedAll.Find("hud_scale")->Hidden &&
+                    placedAll.Find("hud_scale")->Values.size() == Sm3dlNativeGame::kCtrHudScalePresetCount,
+                "hud_scale is visible and holds only the 4 size presets (no Hidden value)");
+        Require(placedAll.Find("hide_hud") != nullptr && !placedAll.Find("hide_hud")->Hidden &&
                     placedAll.Find("hide_hud")->Current == 1,
-                "hide_hud stays hidden from Settings UI while preserving manual config value");
+                "hide_hud is a separate visible Display row preserving its configured value");
         Require(placedAll.Find("fps60_lead") != nullptr && placedAll.Find("fps60_lead")->Hidden &&
                     placedAll.Find("fps60_lead")->Current == 1 && placedAll.Find("fps60_lead")->DefaultValue == 1,
                 "fps60_lead stays hidden from Settings UI with Balanced (1) default");
 
         Menu m(ApplyRowPlacements(std::move(rawRows), placements, /*listAll=*/false));
         const Row* hd = m.Find("hd_textures");
+        const Row* hs = m.Find("hud_scale");
+        const Row* hh = m.Find("hide_hud");
         const Row* ldz = m.Find("left_stick_deadzone");
         const Row* rdz = m.Find("right_stick_deadzone");
         Require(hd != nullptr && !hd->Hidden && !hd->IsSlider && hd->Values.size() == 3U &&
                     hd->Current == 2 && hd->DefaultValue == 2 && hd->Values[2].Name == "Full",
                 "hd_textures is a single visible discrete row defaulting to Full (2)");
+        Require(hs != nullptr && !hs->Hidden && hs->Label == "HUD size" &&
+                    hs->Values.size() == Sm3dlNativeGame::kCtrHudScalePresetCount &&
+                    hs->Values.back().Name == "Extra large",
+                "hud_scale has clean HUD size label and 4 size presets only");
+        Require(hh != nullptr && !hh->Hidden && hh->Label == "Hide HUD" &&
+                    hh->Values.size() == 2U && hh->Current == 1 && hh->DefaultValue == 0,
+                "hide_hud is a separate visible Off/On row in Display");
         Require(ldz != nullptr && !ldz->Hidden && ldz->IsSlider && ldz->Values.size() == 41U &&
                     ldz->Values.front().Name == "0%" && ldz->Values.back().Name == "40%" &&
                     ldz->Current == 0 && ldz->DefaultValue == 0,
@@ -1435,10 +1464,11 @@ int main() {
         Buttons right; right.Right = true;
         std::optional<Change> ch;
 
-        // Open Display -> test discrete multi-select wrapping on hd_textures (Off=0, Half=1, Full=2).
+        // Open Display -> test discrete multi-select wrapping on hd_textures (Off=0, Half=1, Full=2)
+        // and verify Down reaches separate hud_scale and hide_hud rows.
         Step(m, open); Step(m, none);
         Step(m, right); Step(m, none); // enter Display
-        Require(m.Rows()[m.Selected()].Key == "hd_textures", "Display has only hd_textures visible (hide_hud skipped)");
+        Require(m.Rows()[m.Selected()].Key == "hd_textures", "Display starts on hd_textures");
         // Right at last (2 -> Full) wraps to 0 (Off).
         Step(m, right, &ch); Step(m, none);
         Require(ch.has_value() && m.Find("hd_textures")->Current == 0,
@@ -1447,6 +1477,13 @@ int main() {
         Step(m, left, &ch); Step(m, none);
         Require(ch.has_value() && m.Find("hd_textures")->Current == 2,
                 "discrete multi-select Left at 0 wraps to last");
+        // Down steps cleanly through hud_scale -> hide_hud and wraps back to hd_textures.
+        Step(m, down); Step(m, none);
+        Require(m.Rows()[m.Selected()].Key == "hud_scale", "Display row 1 is separate hud_scale");
+        Step(m, down); Step(m, none);
+        Require(m.Rows()[m.Selected()].Key == "hide_hud", "Display row 2 is separate visible hide_hud");
+        Step(m, down); Step(m, none);
+        Require(m.Rows()[m.Selected()].Key == "hd_textures", "Display wraps across all 3 visible rows");
 
         // Navigate to Controls -> left_stick_deadzone slider (41 steps).
         Step(m, b); Step(m, none);
@@ -1495,11 +1532,11 @@ int main() {
                 "slider A at max does not wrap to 0");
         (void)step60(none);
 
-        // ResetAllVisible restores deadzone slider to 0% without touching hidden rows.
+        // ResetAllVisible restores modified deadzone slider and visible hide_hud while skipping hidden fps60_lead.
         const auto resets = m.ResetAllVisible();
-        Require(resets.size() == 1U && m.Find("left_stick_deadzone")->Current == 0 &&
-                    m.Find("hide_hud")->Current == 1 && m.Find("fps60_lead")->Current == 1,
-                "ResetAllVisible resets modified deadzone slider to 0% and skips hidden rows");
+        Require(resets.size() == 2U && m.Find("left_stick_deadzone")->Current == 0 &&
+                    m.Find("hide_hud")->Current == 0 && m.Find("fps60_lead")->Current == 1,
+                "ResetAllVisible resets modified visible rows (deadzone + hide_hud) and skips hidden fps60_lead");
     }
 
     // RC5 polish tests: IsComboHeld, ShortcutComboUsesLRStartSelect,

@@ -1440,7 +1440,7 @@ bool SwitchUpdaterUiController::OnBackgroundCheckCompleted(bool ok,
         mHasPendingManifest = true;
         mErrorMessage.clear();
         if (outToastText != nullptr) {
-            *outToastText = "Update " + FormatVersionTag(manifest.Version) + " available (hold L3 + R3)";
+            *outToastText = "Update available: " + FormatVersionTag(manifest.Version);
         }
         return true;
     case SwitchUpdateStatus::RequiresPcRebuild:
@@ -1449,7 +1449,7 @@ bool SwitchUpdaterUiController::OnBackgroundCheckCompleted(bool ok,
         mHasPendingManifest = false;
         mErrorMessage.clear();
         if (outToastText != nullptr) {
-            *outToastText = "Update " + FormatVersionTag(manifest.Version) + " available (PC setup)";
+            *outToastText = "Update available: " + FormatVersionTag(manifest.Version) + " (PC setup)";
         }
         return true;
     case SwitchUpdateStatus::Invalid:

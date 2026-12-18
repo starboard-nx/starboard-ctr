@@ -1167,8 +1167,10 @@ void TestUiPlan() {
 // submitted parts left out.
 void TestEarlySubmit() {
   using namespace Fast::Deko3d;
-  Require(ParseEarlySubmitDraws(false, "") == 0U, "no file: off");
-  Require(ParseEarlySubmitDraws(false, "32") == 0U, "no file: off whatever the text");
+  Require(ParseEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws,
+          "no file: on by default with default part size");
+  Require(ParseEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws,
+          "no file: ignores text and uses default part size");
   Require(ParseEarlySubmitDraws(true, "") == kEarlySubmitDefaultDraws, "empty file: default part size");
   Require(ParseEarlySubmitDraws(true, "1") == kEarlySubmitDefaultDraws, "1 (the menu's on): default part size");
   Require(ParseEarlySubmitDraws(true, "0") == 0U, "0: off");

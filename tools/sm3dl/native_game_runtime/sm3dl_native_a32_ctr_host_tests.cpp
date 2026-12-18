@@ -5059,6 +5059,81 @@ int main() {
                 hidProfile.NextPadIndex == 2U,
             "native HID runtime profile lost producer state");
 
+    // 200 Hz sub-frame button history: distributing {0, Y, Y, 0} across a
+    // 4-sample VBlank populates authentic additions and removals in the
+    // shared_memory:hid pad ring while guaranteeing the final entry and
+    // kHidPadCurrentStateOffset match state.Buttons verbatim.
+    {
+        const uint32_t yButton =
+            NativeA32HidButtonMask(NativeA32HidButton::Y);
+        const std::array<uint32_t, 4> subFrameTap{0U, yButton, yButton, 0U};
+        const uint32_t startIndex = host.HidRuntimeProfile().NextPadIndex;
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks * 4U);
+        NativeA32HidState releasedFinal{};
+        const auto subUpdate = host.AdvanceHidToCurrentTick(
+            memory, releasedFinal, {}, subFrameTap);
+        Require(subUpdate.Status == NativeA32CtrHidUpdateStatus::Updated &&
+                    subUpdate.SamplesWritten == 4U,
+                "sub-frame HID update did not write all 4 pad ring samples");
+        const auto readPadEntry = [&](uint32_t ringIdx, uint32_t& btns,
+                                      uint32_t& adds, uint32_t& rems) {
+            const uint32_t addr = 0x10002028U + (ringIdx % 8U) * 0x10U;
+            return memory.Read32(addr + 0x00U, &btns) &&
+                   memory.Read32(addr + 0x04U, &adds) &&
+                   memory.Read32(addr + 0x08U, &rems);
+        };
+        uint32_t b0 = 0, a0 = 0, r0 = 0;
+        uint32_t b1 = 0, a1 = 0, r1 = 0;
+        uint32_t b2 = 0, a2 = 0, r2 = 0;
+        uint32_t b3 = 0, a3 = 0, r3 = 0;
+        uint32_t curState = UINT32_MAX;
+        Require(readPadEntry(startIndex + 0U, b0, a0, r0) &&
+                    readPadEntry(startIndex + 1U, b1, a1, r1) &&
+                    readPadEntry(startIndex + 2U, b2, a2, r2) &&
+                    readPadEntry(startIndex + 3U, b3, a3, r3) &&
+                    memory.Read32(0x1000201CU, &curState),
+                "cannot read sub-frame HID pad ring entries");
+        Require(b0 == 0U && a0 == 0U && r0 == 0U &&
+                    b1 == yButton && a1 == yButton && r1 == 0U &&
+                    b2 == yButton && a2 == 0U && r2 == 0U &&
+                    b3 == 0U && a3 == 0U && r3 == yButton &&
+                    curState == 0U,
+                "sub-frame HID history {0, Y, Y, 0} did not produce authentic additions/removals");
+
+        // When StepButtonEdgeLatch holds state.Buttons == Y even though the
+        // raw sub-frame FIFO ended at 0, the final entry and current state MUST
+        // match state.Buttons (Y).
+        const uint32_t latchStartIndex = host.HidRuntimeProfile().NextPadIndex;
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks * 4U);
+        NativeA32HidState latchedFinal{};
+        latchedFinal.Buttons = yButton;
+        const auto latchedUpdate = host.AdvanceHidToCurrentTick(
+            memory, latchedFinal, {}, subFrameTap);
+        Require(latchedUpdate.Status == NativeA32CtrHidUpdateStatus::Updated &&
+                    latchedUpdate.SamplesWritten == 4U &&
+                    readPadEntry(latchStartIndex + 3U, b3, a3, r3) &&
+                    memory.Read32(0x1000201CU, &curState) &&
+                    b3 == yButton && curState == yButton,
+                "final sub-frame HID entry and current state must match latched state.Buttons");
+
+        // Empty sub-frame span preserves exact legacy single-state behavior.
+        const uint32_t legacyStartIndex = host.HidRuntimeProfile().NextPadIndex;
+        host.AdvanceSystemTicks(NativeA32CtrHostServices::HidPadUpdateTicks * 4U);
+        const auto legacyUpdate = host.AdvanceHidToCurrentTick(
+            memory, NativeA32HidState{});
+        Require(legacyUpdate.Status == NativeA32CtrHidUpdateStatus::Updated &&
+                    legacyUpdate.SamplesWritten == 4U &&
+                    readPadEntry(legacyStartIndex + 0U, b0, a0, r0) &&
+                    readPadEntry(legacyStartIndex + 1U, b1, a1, r1) &&
+                    readPadEntry(legacyStartIndex + 2U, b2, a2, r2) &&
+                    readPadEntry(legacyStartIndex + 3U, b3, a3, r3) &&
+                    b0 == 0U && r0 == yButton &&
+                    b1 == 0U && a1 == 0U && r1 == 0U &&
+                    b2 == 0U && a2 == 0U && r2 == 0U &&
+                    b3 == 0U && a3 == 0U && r3 == 0U,
+                "empty sub-frame history did not preserve exact legacy HID ring cadence");
+    }
+
     Require(memory.Write32(0x1FF82080, 0x00110000),
             "cannot write HID:EnableAccelerometer request");
     state.r[0] = hidSession;

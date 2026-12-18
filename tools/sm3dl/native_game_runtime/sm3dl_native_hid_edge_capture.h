@@ -1,0 +1,286 @@
+#pragma once
+
+// Zero-drop 200 Hz rapid button-mash capture and sub-frame FIFO edge extraction
+// shared across all Starboard CTR titles (30 Hz and 60 Hz).
+//
+// Two pure, allocation-free primitives:
+// 1. StepButtonEdgeLatch:
+//    Bit-parallel 32-bit edge latch keyed to guest step commits (committed ONLY
+//    when a host frame completes a guest step, so 30 Hz titles hold edges across
+//    their non-step VBlank automatically while 60 Hz titles commit every VBlank).
+//    - Never drops a brief tap (0 -> 1 -> 0) between steps.
+//    - Never drops a rapid mash (1 -> 0 -> 1) between steps: injects a clean 0
+//      release edge on the current step while keeping the pending rise so the
+//      next step immediately delivers 1 (up to Nyquist 15 Hz on 30 Hz titles
+//      and 30 Hz on 60 Hz titles).
+//    - Leaves continuous holds (1, 1, 1, ...) and releases (1 -> 0) untouched.
+// 2. ExtractChronologicalFifoEdges:
+//    Scans a newest-first 16-entry hardware FIFO ring (samplingNumber, buttons)
+//    chronologically since the previous sampling number, extracting rising/falling
+//    edge masks plus up to 4 chronological sub-frame samples for shared_memory:hid,
+//    while safely resetting on controller switch or sampling-number discontinuities.
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace Sm3dlNativeGame {
+
+class StepButtonEdgeLatch {
+  public:
+    void Reset(uint32_t physicalNow = 0U) noexcept {
+        mPrevPhysical = physicalNow;
+        mLastStepDelivered = physicalNow;
+        mPendingRise = 0U;
+        mPendingFall = 0U;
+    }
+
+    void ObservePoll(uint32_t physicalNow,
+                     uint32_t fifoRising = 0U,
+                     uint32_t fifoFalling = 0U) noexcept {
+        mPendingRise |= fifoRising | (physicalNow & ~mPrevPhysical);
+        mPendingFall |= fifoFalling | (~physicalNow & mPrevPhysical);
+        mPrevPhysical = physicalNow;
+    }
+
+    [[nodiscard]] uint32_t ResolveForRefresh(uint32_t physicalNow,
+                                             uint32_t eligibleMask) const noexcept {
+        const uint32_t passthrough = physicalNow & ~eligibleMask;
+        const uint32_t wasZero = eligibleMask & ~mLastStepDelivered;
+        const uint32_t wasOne = eligibleMask & mLastStepDelivered;
+        // Eligible bits last delivered as 0 deliver 1 if physically held now OR
+        // if a rising edge occurred since the last committed step.
+        const uint32_t outFromZero = wasZero & (physicalNow | mPendingRise);
+        // Eligible bits last delivered as 1 stay 1 only while physically held
+        // with no intervening fall; if a rapid release+repress occurred
+        // (1 -> 0 -> 1), emit 0 this step so the guest observes the release edge.
+        const uint32_t outFromOne = wasOne & physicalNow & ~mPendingFall;
+        return passthrough | outFromZero | outFromOne;
+    }
+
+    void CommitStep(uint32_t deliveredMask, uint32_t eligibleMask) noexcept {
+        const uint32_t deliveredEligible = deliveredMask & eligibleMask;
+        const uint32_t clearedEligible = (~deliveredMask) & eligibleMask;
+        mLastStepDelivered =
+            (mLastStepDelivered & ~eligibleMask) | deliveredEligible;
+        // Committing a 1 clears both pending rise and fall so a short 0->1->0
+        // tap does not leave a stale fall that would bounce the next hold.
+        mPendingRise &= ~deliveredEligible;
+        mPendingFall &= ~deliveredEligible;
+        // Committing a 0 clears pending fall, while keeping pending rise (and
+        // arming it if the button is still physically held after an injected
+        // release) so the very next step immediately delivers the re-press.
+        mPendingFall &= ~clearedEligible;
+        mPendingRise |= (clearedEligible & mPrevPhysical);
+    }
+
+    [[nodiscard]] uint32_t PrevPhysical() const noexcept { return mPrevPhysical; }
+    [[nodiscard]] uint32_t LastStepDelivered() const noexcept { return mLastStepDelivered; }
+    [[nodiscard]] uint32_t PendingRise() const noexcept { return mPendingRise; }
+    [[nodiscard]] uint32_t PendingFall() const noexcept { return mPendingFall; }
+
+  private:
+    uint32_t mPrevPhysical = 0U;
+    uint32_t mLastStepDelivered = 0U;
+    uint32_t mPendingRise = 0U;
+    uint32_t mPendingFall = 0U;
+};
+
+struct FifoButtonSample {
+    uint64_t SamplingNumber = 0U;
+    uint32_t Buttons = 0U;
+};
+
+struct FifoEdgeExtractResult {
+    static constexpr size_t kMaxSubFrameSamples = 4U;
+
+    uint32_t LatestButtons = 0U;
+    uint32_t RisingEdges = 0U;
+    uint32_t FallingEdges = 0U;
+    std::array<uint32_t, kMaxSubFrameSamples> SubFrameSamples{};
+    size_t SubFrameCount = 0U;
+    bool HasSamples = false;
+    bool DiscontinuityReset = false;
+};
+
+struct FifoEdgeCursor {
+    bool HasLast = false;
+    uint64_t LastSamplingNumber = 0U;
+    uint32_t LastButtons = 0U;
+
+    void Reset() noexcept {
+        HasLast = false;
+        LastSamplingNumber = 0U;
+        LastButtons = 0U;
+    }
+};
+
+// Scans a newest-first FIFO ring slice (index 0 = newest, size-1 = oldest)
+// chronologically since cursor.LastSamplingNumber. Safely resets on initial
+// seed, sampling-number wrap/decrease (controller switch), or huge jumps
+// (> 2000 samples, e.g. > 10 s suspend).
+[[nodiscard]] inline FifoEdgeExtractResult ExtractChronologicalFifoEdges(
+    std::span<const FifoButtonSample> newestFirst,
+    FifoEdgeCursor& cursor,
+    bool advanceCursor = true) noexcept {
+    constexpr uint64_t kMaxContinuousSamplingJump = 2000U;
+    FifoEdgeExtractResult result{};
+    if (newestFirst.empty()) {
+        return result;
+    }
+    result.HasSamples = true;
+    const auto& newest = newestFirst[0];
+    if (!cursor.HasLast) {
+        result.LatestButtons = newest.Buttons;
+        result.SubFrameSamples[0] = newest.Buttons;
+        result.SubFrameCount = 1U;
+        if (advanceCursor) {
+            cursor.HasLast = true;
+            cursor.LastSamplingNumber = newest.SamplingNumber;
+            cursor.LastButtons = newest.Buttons;
+        }
+        return result;
+    }
+    if (newest.SamplingNumber < cursor.LastSamplingNumber ||
+        (newest.SamplingNumber - cursor.LastSamplingNumber) > kMaxContinuousSamplingJump) {
+        result.DiscontinuityReset = true;
+        result.LatestButtons = newest.Buttons;
+        result.RisingEdges = newest.Buttons & ~cursor.LastButtons;
+        result.FallingEdges = ~newest.Buttons & cursor.LastButtons;
+        result.SubFrameSamples[0] = newest.Buttons;
+        result.SubFrameCount = 1U;
+        if (advanceCursor) {
+            cursor.LastSamplingNumber = newest.SamplingNumber;
+            cursor.LastButtons = newest.Buttons;
+        }
+        return result;
+    }
+    if (newest.SamplingNumber == cursor.LastSamplingNumber) {
+        result.LatestButtons = newest.Buttons;
+        result.SubFrameSamples[0] = newest.Buttons;
+        result.SubFrameCount = 1U;
+        return result;
+    }
+
+    std::array<uint32_t, 16> chronological{};
+    size_t chronoCount = 0U;
+    uint32_t runningButtons = cursor.LastButtons;
+    uint64_t maxSeenSampling = cursor.LastSamplingNumber;
+    for (size_t i = newestFirst.size(); i-- > 0U;) {
+        const auto& sample = newestFirst[i];
+        if (sample.SamplingNumber <= maxSeenSampling) {
+            continue;
+        }
+        const uint32_t current = sample.Buttons;
+        result.RisingEdges |= current & ~runningButtons;
+        result.FallingEdges |= ~current & runningButtons;
+        if (chronoCount < chronological.size()) {
+            chronological[chronoCount++] = current;
+        }
+        runningButtons = current;
+        maxSeenSampling = sample.SamplingNumber;
+    }
+
+    result.LatestButtons = runningButtons;
+    if (chronoCount == 0U) {
+        result.SubFrameSamples[0] = newest.Buttons;
+        result.SubFrameCount = 1U;
+    } else if (chronoCount <= FifoEdgeExtractResult::kMaxSubFrameSamples) {
+        for (size_t i = 0U; i < chronoCount; ++i) {
+            result.SubFrameSamples[i] = chronological[i];
+        }
+        result.SubFrameCount = chronoCount;
+    } else {
+        // Compress > 4 chronological samples into <= 4 entries while preserving
+        // state transitions and guaranteeing the last entry is the newest state.
+        std::array<uint32_t, 16> transitions{};
+        size_t transCount = 0U;
+        for (size_t i = 0U; i < chronoCount; ++i) {
+            if (transCount == 0U || transitions[transCount - 1U] != chronological[i]) {
+                transitions[transCount++] = chronological[i];
+            }
+        }
+        if (transCount <= FifoEdgeExtractResult::kMaxSubFrameSamples) {
+            for (size_t i = 0U; i < transCount; ++i) {
+                result.SubFrameSamples[i] = transitions[i];
+            }
+            result.SubFrameCount = transCount;
+        } else {
+            for (size_t i = 0U; i + 1U < FifoEdgeExtractResult::kMaxSubFrameSamples; ++i) {
+                result.SubFrameSamples[i] = transitions[i];
+            }
+            result.SubFrameSamples[FifoEdgeExtractResult::kMaxSubFrameSamples - 1U] =
+                chronological[chronoCount - 1U];
+            result.SubFrameCount = FifoEdgeExtractResult::kMaxSubFrameSamples;
+        }
+    }
+
+    if (advanceCursor) {
+        cursor.LastSamplingNumber = maxSeenSampling;
+        cursor.LastButtons = runningButtons;
+    }
+    return result;
+}
+
+// Maps Switch libnx HidNpadButton physical bit positions (bits 0..15) into the
+// ThreeDsRecomp::Input::GamepadButton bitmask (0..16, matching SDL2's label-order
+// Switch controller mapping registered in ConnectedPhysicalDeviceManager.cpp,
+// including crossed L/R <-> ZL/ZR shoulders).
+[[nodiscard]] constexpr uint32_t MapSwitchNpadButtonsToGamepadMask(uint64_t npadButtons) noexcept {
+    // libnx HidNpadButton bits 0..15:
+    //   0=A, 1=B, 2=X, 3=Y, 4=StickL, 5=StickR, 6=L, 7=R,
+    //   8=ZL, 9=ZR, 10=Plus, 11=Minus, 12=Left, 13=Up, 14=Right, 15=Down.
+    // GamepadButton indices 0..16:
+    //   0=A, 1=B, 2=X, 3=Y, 4=Back, 5=Guide, 6=Start, 7=LeftStick, 8=RightStick,
+    //   9=LeftShoulder, 10=RightShoulder, 11=DpadUp, 12=DpadDown,
+    //   13=DpadLeft, 14=DpadRight, 15=LeftTrigger, 16=RightTrigger.
+    uint32_t mask = 0U;
+    if ((npadButtons & (uint64_t{1U} << 0U)) != 0U) mask |= (uint32_t{1U} << 0U);   // A -> A
+    if ((npadButtons & (uint64_t{1U} << 1U)) != 0U) mask |= (uint32_t{1U} << 1U);   // B -> B
+    if ((npadButtons & (uint64_t{1U} << 2U)) != 0U) mask |= (uint32_t{1U} << 2U);   // X -> X
+    if ((npadButtons & (uint64_t{1U} << 3U)) != 0U) mask |= (uint32_t{1U} << 3U);   // Y -> Y
+    if ((npadButtons & (uint64_t{1U} << 4U)) != 0U) mask |= (uint32_t{1U} << 7U);   // StickL -> LeftStick
+    if ((npadButtons & (uint64_t{1U} << 5U)) != 0U) mask |= (uint32_t{1U} << 8U);   // StickR -> RightStick
+    if ((npadButtons & (uint64_t{1U} << 6U)) != 0U) mask |= (uint32_t{1U} << 15U);  // L -> LeftTrigger
+    if ((npadButtons & (uint64_t{1U} << 7U)) != 0U) mask |= (uint32_t{1U} << 16U);  // R -> RightTrigger
+    if ((npadButtons & (uint64_t{1U} << 8U)) != 0U) mask |= (uint32_t{1U} << 9U);   // ZL -> LeftShoulder
+    if ((npadButtons & (uint64_t{1U} << 9U)) != 0U) mask |= (uint32_t{1U} << 10U);  // ZR -> RightShoulder
+    if ((npadButtons & (uint64_t{1U} << 10U)) != 0U) mask |= (uint32_t{1U} << 6U);  // Plus -> Start
+    if ((npadButtons & (uint64_t{1U} << 11U)) != 0U) mask |= (uint32_t{1U} << 4U);  // Minus -> Back
+    if ((npadButtons & (uint64_t{1U} << 12U)) != 0U) mask |= (uint32_t{1U} << 13U); // Left -> DpadLeft
+    if ((npadButtons & (uint64_t{1U} << 13U)) != 0U) mask |= (uint32_t{1U} << 11U); // Up -> DpadUp
+    if ((npadButtons & (uint64_t{1U} << 14U)) != 0U) mask |= (uint32_t{1U} << 14U); // Right -> DpadRight
+    if ((npadButtons & (uint64_t{1U} << 15U)) != 0U) mask |= (uint32_t{1U} << 12U); // Down -> DpadDown
+    return mask;
+}
+
+// Game-thread-only runtime state bridging window_input.cpp and window_frame.cpp.
+struct HidEdgeCaptureRuntime {
+    StepButtonEdgeLatch Latch;
+    uint32_t LastRawPhysicalButtons = 0U;
+    uint32_t LastNonPadButtons = 0U;
+    uint32_t LastDeliveredButtons = 0U;
+    uint32_t LastEligibleMask = 0U;
+    std::array<uint32_t, FifoEdgeExtractResult::kMaxSubFrameSamples> SubFrameButtons{};
+    size_t SubFrameCount = 0U;
+    uint32_t ConsecutiveNonStepRefreshes = 0U;
+
+    void Reset(uint32_t physicalNow = 0U) noexcept {
+        Latch.Reset(physicalNow);
+        LastRawPhysicalButtons = physicalNow;
+        LastNonPadButtons = 0U;
+        LastDeliveredButtons = physicalNow;
+        LastEligibleMask = 0U;
+        SubFrameCount = 0U;
+        ConsecutiveNonStepRefreshes = 0U;
+    }
+};
+
+[[nodiscard]] inline HidEdgeCaptureRuntime& SharedHidEdgeCaptureRuntime() noexcept {
+    static HidEdgeCaptureRuntime runtime;
+    return runtime;
+}
+
+} // namespace Sm3dlNativeGame

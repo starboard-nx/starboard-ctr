@@ -139,6 +139,43 @@ void TestSnap() {
   // Deadline before lastVsync (new vsync published later): still on the grid.
   const int64_t before = SnapDeadlineToVsync(last - 2000000, last, p, 0.0);
   Require(before == last, "snap backwards");
+
+  // Negative pre-vsync offset (-2.0 ms) across both 60.00 Hz and 59.94 Hz,
+  // including large uptime timestamps: consecutive periods must advance by
+  // exactly 1 period with no backward wrap or double-snap.
+  constexpr double kOffsetsNs = -2.0e6;
+  const double periods[] = {1.0e9 / 60.0, 1.0e9 / 59.94005994};
+  for (const double periodNs : periods) {
+    const int64_t baseVsync = 36000LL * 1000000000LL; // 10 hours uptime
+    int64_t prevSnapped = SnapDeadlineToVsync(
+        baseVsync + static_cast<int64_t>(std::llround(periodNs + kOffsetsNs)),
+        baseVsync, periodNs, kOffsetsNs);
+    const int64_t expectedFirst =
+        baseVsync + static_cast<int64_t>(std::llround(periodNs + kOffsetsNs));
+    Require(std::llabs(prevSnapped - expectedFirst) <= 2,
+            "negative -2.0 ms offset lands 2.0 ms before vsync 1");
+    for (int step = 2; step <= 120; ++step) {
+      // Advance by nominal 60.00 Hz step plus slight jitter, then snap.
+      const int64_t candidate = prevSnapped + static_cast<int64_t>(std::llround(kNominalNs)) +
+                                ((step % 3 == 0) ? 250000 : -200000);
+      const int64_t nextSnapped =
+          SnapDeadlineToVsync(candidate, baseVsync, periodNs, kOffsetsNs);
+      const int64_t delta = nextSnapped - prevSnapped;
+      Require(std::abs(static_cast<double>(delta) - periodNs) <= 2.0,
+              "negative -2.0 ms offset advances cleanly by 1 period without double-snap or wrap");
+      prevSnapped = nextSnapped;
+    }
+    // Just after vsync 0 (e.g. +1 ms) snaps to vsync 0 - 2 ms (offset-relative nearest),
+    // while +10 ms snaps forward to vsync 1 - 2 ms.
+    const int64_t nearZero =
+        SnapDeadlineToVsync(baseVsync + 1000000, baseVsync, periodNs, kOffsetsNs);
+    Require(std::llabs(nearZero - (baseVsync + static_cast<int64_t>(kOffsetsNs))) <= 2,
+            "negative offset near vsync 0 snaps to vsync 0 - 2 ms");
+    const int64_t nearNext =
+        SnapDeadlineToVsync(baseVsync + 10000000, baseVsync, periodNs, kOffsetsNs);
+    Require(std::llabs(nearNext - (baseVsync + static_cast<int64_t>(std::llround(periodNs + kOffsetsNs)))) <= 2,
+            "negative offset past midpoint snaps forward to vsync 1 - 2 ms");
+  }
 }
 
 void TestRefreshCounterVsync() {
@@ -376,6 +413,74 @@ void TestPacerAnnouncesDeadlineBeforeWait() {
   pacer.WaitForNextRefresh(1U, false, nullptr, nullptr); // without a callback it does not break
 }
 
+void TestShouldDrainFullSwapchainOnLock() {
+  // Exact trigger matrix: true ONLY for Acquire + swapchain >= 3 + (false -> true).
+  const VsyncClockSource sources[] = {
+      VsyncClockSource::None,
+      VsyncClockSource::DisplayEvent,
+      VsyncClockSource::Acquire,
+  };
+  const uint32_t counts[] = {0U, 1U, 2U, 3U, 4U};
+  for (const auto src : sources) {
+    for (const uint32_t n : counts) {
+      for (const bool wasValid : {false, true}) {
+        for (const bool nowValid : {false, true}) {
+          const bool expected =
+              (src == VsyncClockSource::Acquire) && (n >= 3U) && !wasValid && nowValid;
+          Require(ShouldDrainFullSwapchainOnLock(src, n, wasValid, nowValid) == expected,
+                  "ShouldDrainFullSwapchainOnLock matrix mismatch");
+        }
+      }
+    }
+  }
+
+  // Live pacer check: one-shot +1 period drain fires once on Acquire lock
+  // transition with 3 swapchain images, never repeats while locked, and
+  // re-arms cleanly after ResetDeadline() (e.g. Sleep/HOME resume).
+  struct ToggleVsync {
+    bool Valid = false;
+    int64_t LastNs = 0;
+    double PeriodNs = kNominalNs;
+  } toggle{};
+  const auto readToggle = [](const void *user, VsyncClockSnapshot *snap) -> bool {
+    const auto *t = static_cast<const ToggleVsync *>(user);
+    snap->Valid = t->Valid;
+    snap->LastVsyncNs = t->LastNs;
+    snap->PeriodNs = t->PeriodNs;
+    return t->Valid;
+  };
+  NativeRealtimeRefreshPacer pacer(true, 60U);
+  pacer.SetMaximumSpin(std::chrono::nanoseconds(0));
+  pacer.SetVsyncAnchor(readToggle, &toggle, std::chrono::milliseconds(-2));
+  pacer.ConfigureVsyncLockDrain(VsyncClockSource::Acquire, 3U);
+
+  std::chrono::steady_clock::time_point lastDeadline{};
+  const auto capture = [](void *user, std::chrono::steady_clock::time_point dl) {
+    *static_cast<std::chrono::steady_clock::time_point *>(user) = dl;
+  };
+  pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline); // starts clock while unlocked
+  Require(pacer.VsyncLockDrainCount() == 0U, "no drain while vsync clock is unlocked");
+  toggle.LastNs = SteadyNs();
+  toggle.Valid = true;
+  const auto beforeDrain = lastDeadline;
+  pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline); // false -> true triggers 1 drain
+  Require(pacer.VsyncLockDrainCount() == 1U, "Acquire lock on 3-image swapchain triggers one-shot drain");
+  const double drainIntervalMs =
+      std::chrono::duration<double, std::milli>(lastDeadline - beforeDrain).count();
+  Require(drainIntervalMs > 24.0, "one-shot drain extended interval by ~1 extra period");
+  // Next wait stays locked -> must NOT drain a second time.
+  pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline);
+  Require(pacer.VsyncLockDrainCount() == 1U, "subsequent locked waits do not re-drain");
+  // ResetDeadline (sleep/HOME resume) re-arms drain once vsync re-locks.
+  toggle.Valid = false;
+  pacer.ResetDeadline();
+  pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline);
+  toggle.LastNs = SteadyNs();
+  toggle.Valid = true;
+  pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline);
+  Require(pacer.VsyncLockDrainCount() == 2U, "ResetDeadline re-arms one-shot drain on resume");
+}
+
 } // namespace
 
 // p6v: wait for the present thread, acquire and nwindowQueueBuffer at the end of the
@@ -396,20 +501,26 @@ void TestDeko3dPresentFieldsAtTheEnd() {
 }
 
 void TestParsePacerVsyncConfig() {
-  double offset = -1.0;
-  Require(ParsePacerVsyncConfig(false, "", &offset) && std::abs(offset - 1.0) < 1e-9,
-          "absent pacer_vsync defaults on with 1.0 ms offset");
-  Require(ParsePacerVsyncConfig(true, " \n", &offset) && std::abs(offset - 1.0) < 1e-9,
-          "empty pacer_vsync defaults on with 1.0 ms offset");
+  double offset = 99.0;
+  Require(ParsePacerVsyncConfig(false, "", &offset) && std::abs(offset - (-2.0)) < 1e-9,
+          "absent pacer_vsync defaults on with -2.0 ms pre-vsync offset");
+  Require(ParsePacerVsyncConfig(true, " \n", &offset) && std::abs(offset - (-2.0)) < 1e-9,
+          "empty pacer_vsync defaults on with -2.0 ms pre-vsync offset");
   Require(!ParsePacerVsyncConfig(true, "0\n", &offset), "pacer_vsync=0 disables");
   Require(!ParsePacerVsyncConfig(true, " OFF \r\n", &offset), "pacer_vsync=off disables");
   Require(!ParsePacerVsyncConfig(true, "false", &offset), "pacer_vsync=false disables");
   Require(ParsePacerVsyncConfig(true, "0.0\n", &offset) && std::abs(offset - 0.0) < 1e-9,
           "pacer_vsync=0.0 enables with 0 ms offset");
+  Require(ParsePacerVsyncConfig(true, " -3.5 ", &offset) && std::abs(offset - (-3.5)) < 1e-9,
+          "pacer_vsync=-3.5 enables with -3.5 ms offset");
+  Require(ParsePacerVsyncConfig(true, "-8.0", &offset) && std::abs(offset - (-8.0)) < 1e-9,
+          "pacer_vsync=-8.0 enables at negative lower bound");
   Require(ParsePacerVsyncConfig(true, " 2.5 ", &offset) && std::abs(offset - 2.5) < 1e-9,
-          "pacer_vsync=2.5 enables with 2.5 ms offset");
-  Require(ParsePacerVsyncConfig(true, "99", &offset) && std::abs(offset - 1.0) < 1e-9,
-          "out-of-range offset falls back to 1.0 ms");
+          "pacer_vsync=2.5 enables with 2.5 ms positive offset for A/B");
+  Require(ParsePacerVsyncConfig(true, "-9.0", &offset) && std::abs(offset - (-2.0)) < 1e-9,
+          "below-range negative offset falls back to -2.0 ms");
+  Require(ParsePacerVsyncConfig(true, "99", &offset) && std::abs(offset - (-2.0)) < 1e-9,
+          "out-of-range positive offset falls back to -2.0 ms");
 }
 
 int main(int argc, char **argv) {
@@ -422,6 +533,7 @@ int main(int argc, char **argv) {
   Require(gAcquireVsyncClock.load() == nullptr,
           "destructor releases the fallback pointer");
   TestSnap();
+  TestShouldDrainFullSwapchainOnLock();
   TestRefreshCounterVsync();
   TestRefreshCounterFallback();
   TestClassificationRingAndFormat();

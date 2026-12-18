@@ -421,7 +421,8 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     NativeA32CtrHidUpdateResult
     AdvanceHidToCurrentTick(NativeA32Memory& memory,
                             const NativeA32HidState& state,
-                            const ThreeDsRecomp::Input::ExtraHidState& extraState = {});
+                            const ThreeDsRecomp::Input::ExtraHidState& extraState = {},
+                            std::span<const uint32_t> subFrameButtonHistory = {});
     NativeA32CtrHidRuntimeProfile HidRuntimeProfile() const noexcept;
     uint64_t SystemTicks() const;
     // The CTR RTC (ms since 1900-01-01, local) at the current system tick.

@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+struct ImDrawList;
+
 namespace Sm3dlNativeGame {
 class NativeControlConfigRuntime;
 class SavestateLibrary;
@@ -213,6 +215,7 @@ struct BottomScreenModalChromeSpec {
     float UpperHeight = 0.0F;
     float DimAlphaScale = 1.0F;
     bool AutoModalMode = false;
+    bool HideTouchCursorHint = false;
 };
 
 void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);
@@ -220,6 +223,8 @@ void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha 
 void DrawQuickTapPromptPill(const char* keyLabel, const char* actionLabel,
                             uint32_t windowWidth, uint32_t windowHeight,
                             float openAlpha = 1.0F);
+void DrawSubtitleStripBackdrop(ImDrawList* list, float winW, float winH, float alpha,
+                               float stripHeightFraction = 0.16F);
 [[nodiscard]] bool ButtonHintsAnimating();
 // True while a transient corner notification (such as a launch update toast)
 // is visible so the frame loop keeps ImGui active while it animates.

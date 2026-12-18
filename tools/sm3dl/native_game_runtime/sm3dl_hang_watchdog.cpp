@@ -481,7 +481,7 @@ void WatchdogLoop() {
         if (gStop.load(std::memory_order_acquire)) break;
         StallTracker::Observation observation;
         observation.NowMilliseconds = UptimeMilliseconds();
-        observation.Active = InFocus();
+        observation.Active = InFocus() && !IsPaused();
         for (size_t index = 0; index < static_cast<size_t>(Thread::Count); ++index) {
             const Slot& slot = gSlots[index];
             const bool bound = slot.Bound.load(std::memory_order_acquire) != 0U;

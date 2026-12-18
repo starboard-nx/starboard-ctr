@@ -97,6 +97,15 @@ class NativeRealtimeRefreshPacer final {
     // pacer's period becomes the display's (no drift). nullptr: CPU clock.
     void SetVsyncAnchor(NativePacerVsyncReader reader, const void* user,
                         std::chrono::nanoseconds offset) noexcept;
+    // One-shot swapchain FIFO drain when AcquireVsyncFilter transitions from
+    // unlocked to locked on a >=3-image swapchain. Extends one anchored
+    // interval by +1 display period so queued frames drop from 2 to 1;
+    // ResetDeadline() re-arms the drain cleanly after sleep/HOME resume.
+    void ConfigureVsyncLockDrain(VsyncClockSource source,
+                                 uint32_t swapchainImages) noexcept;
+    [[nodiscard]] uint64_t VsyncLockDrainCount() const noexcept {
+        return mVsyncLockDrains.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] bool VsyncAnchorConfigured() const noexcept {
         return mVsyncReader != nullptr;
     }
@@ -137,6 +146,11 @@ class NativeRealtimeRefreshPacer final {
     NativePacerVsyncReader mVsyncReader = nullptr;
     const void* mVsyncUser = nullptr;
     std::chrono::nanoseconds mVsyncOffset{0};
+    VsyncClockSource mVsyncSource = VsyncClockSource::None;
+    uint32_t mSwapchainImages = 0U;
+    bool mVsyncWasValid = false;
+    bool mDrainArmed = true;
+    std::atomic<uint64_t> mVsyncLockDrains{0};
     std::atomic<uint64_t> mVsyncAnchoredWaits{0};
     std::atomic<uint64_t> mVsyncMaximumSnapNanoseconds{0};
 #ifdef _WIN32

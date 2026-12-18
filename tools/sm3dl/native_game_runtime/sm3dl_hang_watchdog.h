@@ -135,6 +135,27 @@ class StageScope {
     uint8_t mPrevious = 0;
 };
 
+// Depth counter for blocking system applets (software keyboard, Mii editor)
+// where the game thread waits on Horizon UI. While non-zero, the watchdog
+// pauses stall detection and re-arms cleanly on return.
+inline std::atomic<uint32_t> gPausedDepth{0U};
+
+[[nodiscard]] inline bool IsPaused() noexcept {
+    return gPausedDepth.load(std::memory_order_acquire) != 0U;
+}
+
+class PauseScope {
+  public:
+    PauseScope() noexcept {
+        gPausedDepth.fetch_add(1U, std::memory_order_acq_rel);
+    }
+    ~PauseScope() noexcept {
+        gPausedDepth.fetch_sub(1U, std::memory_order_acq_rel);
+    }
+    PauseScope(const PauseScope&) = delete;
+    PauseScope& operator=(const PauseScope&) = delete;
+};
+
 // Watchdog clock: system counter ticks on the Switch (19.2 MHz),
 // nanoseconds on the host.
 uint64_t NowTicks() noexcept;

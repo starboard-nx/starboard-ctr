@@ -261,12 +261,20 @@ int ConfiguredWeakPairPolicyValue() {
 // spaced, and a step is shown in full one display period (16.7 ms) sooner.
 int LeadConfiguredMode() {
     static const int mode = [] {
-        const auto fromText = [](int first) { return first == 'h' || first == 'H' ? 1 : first == '0' ? 0 : 2; };
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("fps60_lead").c_str(), "rb")) {
+        const std::string leadPath = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("fps60_lead");
+        if (std::FILE* file = std::fopen(leadPath.c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
-            return first == EOF ? 2 : fromText(first);
+            // Input latency (fps60_lead) is hidden from Settings since v0.2.1;
+            // migrate legacy v0.2.0 "1" (Low) configs back to Balanced (1) so
+            // upgraders are not silently trapped in 30 FPS bone/menu extrapolation.
+            if (first == '0') return 0;
+            if (first == '2') return 2;
+            if (first == '1' || first == EOF) {
+                std::remove(leadPath.c_str());
+            }
+            return 1;
         }
         // Half lead by default since 2026-11-29 (the owner asked for more
         // responsive controls): 0 in the file turns it off.
