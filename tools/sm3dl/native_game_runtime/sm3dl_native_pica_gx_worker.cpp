@@ -79,6 +79,20 @@ void NativePicaGxWorker::AcquireCompositionSpansBuffer(
     }
 }
 
+void NativePicaGxWorker::AcquireJobBuffers(
+    std::vector<uint32_t>& commandListOut,
+    std::vector<Sm3dlPicaCommandListCompositionSpan>* compositionSpansOut) {
+    std::lock_guard lock(mMutex);
+    if (!mFreeCommandLists.empty()) {
+        commandListOut = std::move(mFreeCommandLists.back());
+        mFreeCommandLists.pop_back();
+    }
+    if (compositionSpansOut != nullptr && !mFreeCompositionSpans.empty()) {
+        *compositionSpansOut = std::move(mFreeCompositionSpans.back());
+        mFreeCompositionSpans.pop_back();
+    }
+}
+
 void NativePicaGxWorker::Submit(NativePicaGxJob job) {
     {
         std::lock_guard lock(mMutex);
@@ -88,6 +102,24 @@ void NativePicaGxWorker::Submit(NativePicaGxJob job) {
         }
         mPending.fetch_add(1U, std::memory_order_release);
         mJobs.push_back(std::move(job));
+    }
+    mWork.notify_one();
+}
+
+void NativePicaGxWorker::SubmitBatch(std::span<NativePicaGxJob> jobs) {
+    if (jobs.empty()) {
+        return;
+    }
+    {
+        std::lock_guard lock(mMutex);
+        if (!mThread.joinable()) {
+            mThread = std::thread([this] { Loop(); });
+            mThreadId = mThread.get_id();
+        }
+        mPending.fetch_add(jobs.size(), std::memory_order_release);
+        for (auto& job : jobs) {
+            mJobs.push_back(std::move(job));
+        }
     }
     mWork.notify_one();
 }
@@ -187,6 +219,16 @@ void NativePicaGxWorker::Loop() {
             (job.Packet.Control & 0xFFU) ==
             static_cast<uint32_t>(Sm3dlGspCommandId::SubmitCommandList);
 
+        const uint32_t finishedCmdId = finished.Packet.Control & 0xFFU;
+        const bool needsHostAttentionNow =
+            !finished.Submitted || finished.InlineInterruptCount != 0U ||
+            !finished.Interrupts.empty() ||
+            (finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::MemoryFill) &&
+             !finished.Result.MemoryFillDeferredToGpu) ||
+            ((finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) ||
+              finishedCmdId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy)) &&
+             !finished.Result.DisplayTransferDeferredToGpu);
+
         lock.lock();
         if (!job.CommandList.empty() &&
             job.CommandList.capacity() <= 262144U &&
@@ -204,7 +246,9 @@ void NativePicaGxWorker::Loop() {
         ++mStats.Jobs;
         mStats.CommandLists += commandList ? 1U : 0U;
         mStats.WorkNanoseconds += nanoseconds;
-        mAttention.store(true, std::memory_order_release);
+        if (needsHostAttentionNow || mJobs.empty()) {
+            mAttention.store(true, std::memory_order_release);
+        }
         if (mPending.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
             mIdle.notify_all();
         }

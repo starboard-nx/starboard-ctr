@@ -225,6 +225,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // Barriers before the next draw: uploads/descriptors/shader code.
     void FlushPicaInvalidations();
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
+                        const Deko3d::PicaOutputMergerPlan& merger,
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
                         bool needFxaaClass, bool is2dUi);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target);
@@ -328,6 +329,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         bool OutputMergerValid = false;
         bool BlendEnable = false;
         bool AlphaZeroDrop = false;
+        bool AlphaRefZeroSet = false;
         uint8_t LogicOp = 0;
         uint8_t ColorMask = 0;
         bool BlendStateValid = false;
@@ -342,6 +344,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         uint8_t StencilCompareMask = 0;
         bool RasterValid = false;
         bool DepthBias = false; // rasterizer state with the depth-only bias bound
+        bool DepthBiasValueSet = false;
         DkFace CullMode = DkFace_None;
         DkFrontFace FrontFace = DkFrontFace_CCW;
         bool ViewportValid = false;

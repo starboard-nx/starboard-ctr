@@ -34,6 +34,7 @@
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -90,7 +91,20 @@ class NativeA32CtrPicaAsync {
         std::vector<Sm3dlPicaCommandListCompositionSpan>& out) {
         (void)out;
     }
+    virtual void AcquireJobBuffers(
+        std::vector<uint32_t>& commandListOut,
+        std::vector<Sm3dlPicaCommandListCompositionSpan>* compositionSpansOut) {
+        AcquireCommandListBuffer(commandListOut);
+        if (compositionSpansOut != nullptr) {
+            AcquireCompositionSpansBuffer(*compositionSpansOut);
+        }
+    }
     virtual void Submit(NativePicaGxJob job) = 0;
+    virtual void SubmitBatch(std::span<NativePicaGxJob> jobs) {
+        for (auto& job : jobs) {
+            Submit(std::move(job));
+        }
+    }
     // Returns when every queued request has been run.
     virtual void WaitIdle() = 0;
     [[nodiscard]] virtual bool Busy() const noexcept = 0;
@@ -178,7 +192,11 @@ class NativePicaGxWorker final : public NativeA32CtrPicaAsync {
     void AcquireCommandListBuffer(std::vector<uint32_t>& out) override;
     void AcquireCompositionSpansBuffer(
         std::vector<Sm3dlPicaCommandListCompositionSpan>& out) override;
+    void AcquireJobBuffers(
+        std::vector<uint32_t>& commandListOut,
+        std::vector<Sm3dlPicaCommandListCompositionSpan>* compositionSpansOut) override;
     void Submit(NativePicaGxJob job) override;
+    void SubmitBatch(std::span<NativePicaGxJob> jobs) override;
     void WaitIdle() override;
     [[nodiscard]] bool Busy() const noexcept override {
         return mPending.load(std::memory_order_acquire) != 0U;

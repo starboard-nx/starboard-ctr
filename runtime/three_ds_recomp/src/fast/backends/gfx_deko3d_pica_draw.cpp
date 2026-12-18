@@ -667,6 +667,19 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         return true;
     }
 
+    // GPU lean of the GL backend: fold identity (One, Zero) and no-op
+    // ((Zero, One) / LogicOp::NoOp) output-merger states before resolving
+    // shaders, textures, geometry, or streaming uniform buffers.
+    const PicaOutputMergerPlan merger = PlanPicaOutputMerger(draw.Blend, draw.LogicOperation, draw.ColorWriteMask);
+    const bool stencilWrites = draw.Stencil.Enabled && draw.Stencil.WriteMask != 0U &&
+                               !(draw.Stencil.Fail == Renderer3ds::PicaStencilAction::Keep &&
+                                 draw.Stencil.DepthFail == Renderer3ds::PicaStencilAction::Keep &&
+                                 draw.Stencil.Pass == Renderer3ds::PicaStencilAction::Keep);
+    if (merger.ColorMask == 0U && !draw.DepthWriteEnabled && !stencilWrites) {
+        ++mCounters.PicaNoEffectSkipped;
+        return true;
+    }
+
     const bool syncCheck = mDevice.SyncCheck();
     const uint64_t shadersLoadedBefore = syncCheck ? mShaders.Stats().Loaded : 0U;
     PicaProgram program;
@@ -769,7 +782,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
-    if (RecordPicaDraw(draw, program, *target, *depth, anyCopyReference, needFxaaClass, is2dUi)) {
+    if (RecordPicaDraw(draw, program, merger, *target, *depth, anyCopyReference, needFxaaClass, is2dUi)) {
         ++mCounters.PicaDrawsIssued;
     }
     mDevice.Checkpoint("draw", mCalls.Draws, draw.VertexCount);
@@ -781,20 +794,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
 }
 
 bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
+                                           const Deko3d::PicaOutputMergerPlan& merger,
                                            PicaTarget& target, PicaDepthTarget& depth, bool anyCopyReference,
                                            bool needFxaaClass, bool is2dUi) {
-    // GPU lean of the GL backend: fold identity (One, Zero) and no-op
-    // ((Zero, One) / LogicOp::NoOp) output-merger states before issuing commands.
-    const PicaOutputMergerPlan merger = PlanPicaOutputMerger(draw.Blend, draw.LogicOperation, draw.ColorWriteMask);
-    const bool stencilWrites = draw.Stencil.Enabled && draw.Stencil.WriteMask != 0U &&
-                               !(draw.Stencil.Fail == Renderer3ds::PicaStencilAction::Keep &&
-                                 draw.Stencil.DepthFail == Renderer3ds::PicaStencilAction::Keep &&
-                                 draw.Stencil.Pass == Renderer3ds::PicaStencilAction::Keep);
-    if (merger.ColorMask == 0U && !draw.DepthWriteEnabled && !stencilWrites) {
-        ++mCounters.PicaNoEffectSkipped;
-        return false;
-    }
-
     // Compute viewport and scissor up front so zero-area draws return before
     // mutating bound GPU state.
     const float scale = target.Extent.Scale;
@@ -1137,7 +1139,10 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         }
         if (alphaZeroDrop) {
             colorState.alphaCompareOp = DkCompareOp_Greater;
-            dkCmdBufSetAlphaRef(cmd, 0.0F);
+            if (!mDrawState.AlphaRefZeroSet) {
+                dkCmdBufSetAlphaRef(cmd, 0.0F);
+                mDrawState.AlphaRefZeroSet = true;
+            }
         }
         dkCmdBufBindColorState(cmd, &colorState);
         mDrawState.BlendEnable = merger.BlendEnable;
@@ -1217,8 +1222,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         rasterizer.frontFace = dkFront;
         rasterizer.depthBiasEnableMask = draw.DepthOnly ? DkPolygonFlag_All : 0U;
         dkCmdBufBindRasterizerState(cmd, &rasterizer);
-        if (draw.DepthOnly) {
+        if (draw.DepthOnly && !mDrawState.DepthBiasValueSet) {
             dkCmdBufSetDepthBias(cmd, Renderer3ds::kPicaDepthOnlyBiasUnits, 0.0F, 0.0F);
+            mDrawState.DepthBiasValueSet = true;
         }
         mDrawState.RasterValid = true;
         mDrawState.CullMode = dkCull;
