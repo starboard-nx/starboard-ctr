@@ -116,11 +116,13 @@ void EmitMouseAimTimeline(const std::filesystem::path& path, std::string_view ax
         {"frame_origin", "run"}, {"segments", segments}}.dump(2));
 }
 
-// ForegroundSpinSlices: off for SM3DL (all three regions) and a run without a
+// ForegroundSpinSlices: off for SM3DL (all five regions) and a run without a
 // title id, on for any other title.
 void TestForegroundSpinSlices() {
-    for (const uint64_t id : {0x0004000000053F00ULL, 0x0004000000054000ULL, 0x0004000000054100ULL}) {
+    for (const uint64_t id : {0x0004000000053F00ULL, 0x0004000000054000ULL, 0x0004000000054100ULL,
+                              0x0004000000089D00ULL, 0x0004000000089E00ULL}) {
         Require(SelectCtrTitleProfile(id).ForegroundSpinSlices == 0U, "SM3DL must run until its threads wait");
+        Require(SelectCtrTitleProfile(id).Name == "sm3dl", "SM3DL region title id must select sm3dl profile");
     }
     Require(SelectCtrTitleProfile(std::nullopt).ForegroundSpinSlices == 0U,
             "a run without a title id must run until its threads wait");

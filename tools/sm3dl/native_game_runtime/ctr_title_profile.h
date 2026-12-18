@@ -591,10 +591,11 @@ using LowerSubtitleStripSpec = CtrTitleProfile::LowerSubtitleStripSpec;
 using LowerScreenAutoModeRule = CtrTitleProfile::LowerScreenAutoModeRule;
 using LowerQuickTapRule = CtrTitleProfile::LowerQuickTapRule;
 
-// Super Mario 3D Land (EU, US, JP).
+// Super Mario 3D Land (EU, US, JP, KR, TW).
 constexpr bool IsSm3dlTitleId(uint64_t titleId) noexcept {
     return titleId == 0x0004000000053F00ULL || titleId == 0x0004000000054000ULL ||
-           titleId == 0x0004000000054100ULL;
+           titleId == 0x0004000000054100ULL || titleId == 0x0004000000089D00ULL ||
+           titleId == 0x0004000000089E00ULL;
 }
 
 inline CtrTitleProfile Sm3dlTitleProfile(std::optional<uint64_t> titleId = std::nullopt) {

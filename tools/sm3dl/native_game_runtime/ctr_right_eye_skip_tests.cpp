@@ -245,6 +245,19 @@ int main() {
         other.Update(neither, 1, true, noScan);
         Require(!other.GetStats().SignatureMatches && neither.Writes == 0U,
                 "written into a build that matches neither signature");
+
+        // Korea / Taiwan: uses its own signature and framework vtable (0x003D595C).
+        const auto& krTw = CtrRightEyeSkip::kSignatures[2];
+        FakeMemory korean = build(krTw);
+        korean.Words[CtrRightEyeSkip::kUsualFrameworkAddress] = CtrRightEyeSkip::kFrameworkVtables[2];
+        CtrRightEyeSkip krSkip;
+        uint32_t scannedVtable = 0U;
+        krSkip.Update(korean, 1, true, [&](uint32_t vt) {
+            scannedVtable = vt;
+            return 0U;
+        });
+        Require(krSkip.GetStats().SignatureMatches && scannedVtable == 0U && RightFlags(korean) == 3U,
+                "Korea/Taiwan build was not switched off using its matched framework vtable");
     }
 
     if (gFailures == 0) std::printf("ctr_right_eye_skip_tests: all passed\n");

@@ -51,8 +51,8 @@ class CtrRightEyeSkip {
 
     // The game's code this was read from, per build: {address, word}.
     using Signature = std::array<std::array<uint32_t, 2>, 5>;
-    static constexpr std::array<Signature, 2> kSignatures{{
-        // Europe v0 (CTR-P-AREP) and Japan v0 (CTR-P-AREJ).
+    static constexpr std::array<Signature, 3> kSignatures{{
+        // Europe (CTR-P-AREP) and Japan (CTR-P-AREJ).
         {{
             {0x001CF4C0U, 0xE1A00005U}, // mov r0, r5 (the director)
             {0x001CF4C4U, 0xEB014984U}, // bl 0x221ADC (the right-eye list)
@@ -60,7 +60,7 @@ class CtrRightEyeSkip {
             {0x00221B20U, 0xE5950044U}, // ldr r0, [r5, #0x44] (the flags)
             {0x00221B24U, 0xE1B00F00U}, // lsls r0, r0, #30 (flags bit 1)
         }},
-        // North America v0.3.0 (CTR-P-AREE): the same words 8 bytes lower.
+        // North America (CTR-P-AREE): the same words 8 bytes lower.
         {{
             {0x001CF4B8U, 0xE1A00005U},
             {0x001CF4BCU, 0xEB014984U}, // bl 0x221AD4
@@ -68,15 +68,28 @@ class CtrRightEyeSkip {
             {0x00221B18U, 0xE5950044U},
             {0x00221B1CU, 0xE1B00F00U},
         }},
+        // Korea (CTR-P-AREK) and Taiwan (CTR-P-AREW).
+        {{
+            {0x001CFAF4U, 0xE1A00005U}, // mov r0, r5 (the director)
+            {0x001CFAF8U, 0xEB0145F9U}, // bl 0x2212E4 (the right-eye list)
+            {0x00221304U, 0xE3100001U}, // tst r0, #1 (flags bit 0)
+            {0x00221328U, 0xE5950044U}, // ldr r0, [r5, #0x44] (the flags)
+            {0x0022132CU, 0xE1B00F00U}, // lsls r0, r0, #30 (flags bit 1)
+        }},
+    }};
+    static constexpr std::array<uint32_t, 3> kFrameworkVtables{{
+        0x003D6724U, // Europe / Japan
+        0x003D6724U, // North America
+        0x003D595CU, // Korea / Taiwan
     }};
     static constexpr const Signature& kSignature = kSignatures[0];
 
-    // Whether every word of one of the known builds' signatures is in memory.
+    // Returns the matching build's framework vtable, or 0 if no known build matches.
     template <typename Memory>
-    [[nodiscard]] static bool MatchesKnownBuild(Memory& memory) {
-        for (const Signature& signature : kSignatures) {
+    [[nodiscard]] static uint32_t MatchFrameworkVtable(Memory& memory) {
+        for (std::size_t idx = 0U; idx < kSignatures.size(); ++idx) {
             bool matches = true;
-            for (const auto& [address, expected] : signature) {
+            for (const auto& [address, expected] : kSignatures[idx]) {
                 uint32_t word = 0;
                 if (!memory.Read32(address, &word) || word != expected) {
                     matches = false;
@@ -84,10 +97,16 @@ class CtrRightEyeSkip {
                 }
             }
             if (matches) {
-                return true;
+                return kFrameworkVtables[idx];
             }
         }
-        return false;
+        return 0U;
+    }
+
+    // Whether every word of one of the known builds' signatures is in memory.
+    template <typename Memory>
+    [[nodiscard]] static bool MatchesKnownBuild(Memory& memory) {
+        return MatchFrameworkVtable(memory) != 0U;
     }
 
     struct Stats {
@@ -125,10 +144,11 @@ class CtrRightEyeSkip {
 
     template <typename Memory>
     [[nodiscard]] static bool LooksLikeFramework(
-        Memory& memory, uint32_t framework) {
+        Memory& memory, uint32_t framework,
+        uint32_t expectedVtable = kFrameworkVtable) {
         uint32_t vtable = 0U;
         if (framework == 0U || (framework & 3U) != 0U ||
-            !memory.Read32(framework, &vtable) || vtable != kFrameworkVtable) {
+            !memory.Read32(framework, &vtable) || vtable != expectedVtable) {
             return false;
         }
         uint32_t director = 0U;
@@ -148,6 +168,7 @@ class CtrRightEyeSkip {
         mStats.Director = 0U;
         mStats.Scans = 0U;
         mStats.Skipping = false;
+        mMatchedFrameworkVtable = kFrameworkVtable;
         mNextScanFrame = 0U;
         mLastFrame = 0U;
         mNeedsUndoCheck = true;
@@ -164,21 +185,22 @@ class CtrRightEyeSkip {
         mLastFrame = frame;
         if (!mStats.SignatureChecked) {
             mStats.SignatureChecked = true;
-            mStats.SignatureMatches = MatchesKnownBuild(memory);
+            mMatchedFrameworkVtable = MatchFrameworkVtable(memory);
+            mStats.SignatureMatches = mMatchedFrameworkVtable != 0U;
         }
         mStats.Skipping = false;
         if (!mStats.SignatureMatches) return;
         // Nothing to undo and nothing asked: the object is not looked for.
         if (!skip && mStats.Writes == 0U && !mNeedsUndoCheck) return;
         uint32_t word = 0;
-        if (mStats.Framework == 0U || !memory.Read32(mStats.Framework, &word) || word != kFrameworkVtable) {
+        if (mStats.Framework == 0U || !memory.Read32(mStats.Framework, &word) || word != mMatchedFrameworkVtable) {
             mStats.Framework = 0U;
-            if (LooksLikeFramework(memory, kUsualFrameworkAddress)) {
+            if (LooksLikeFramework(memory, kUsualFrameworkAddress, mMatchedFrameworkVtable)) {
                 mStats.Framework = kUsualFrameworkAddress;
             } else if (mStats.Scans < kMaximumScans && frame >= mNextScanFrame) {
                 ++mStats.Scans;
                 mNextScanFrame = frame + kFramesBetweenScans;
-                mStats.Framework = scan(kFrameworkVtable);
+                mStats.Framework = scan(mMatchedFrameworkVtable);
             }
             if (mStats.Framework == 0U) return;
         }
@@ -207,6 +229,7 @@ class CtrRightEyeSkip {
 
   private:
     Stats mStats;
+    uint32_t mMatchedFrameworkVtable = kFrameworkVtable;
     uint64_t mNextScanFrame = 0;
     uint64_t mLastFrame = 0;
     bool mNeedsUndoCheck = false;

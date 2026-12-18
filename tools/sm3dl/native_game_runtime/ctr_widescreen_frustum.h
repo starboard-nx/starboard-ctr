@@ -92,8 +92,8 @@ class CtrWidescreenFrustum {
         std::array<std::array<uint32_t, 2>, 12> Signature{};
     };
 
-    static constexpr std::array<BuildInfo, 2> kKnownBuilds{{
-        // Europe v0 (CTR-P-AREP) and Japan v0 (CTR-P-AREJ).
+    static constexpr std::array<BuildInfo, 3> kKnownBuilds{{
+        // Europe (CTR-P-AREP) and Japan (CTR-P-AREJ).
         {
             0x001DC2F8U,
             0x003D6600U,
@@ -119,7 +119,7 @@ class CtrWidescreenFrustum {
                 {0x001C59ACU, 0xE5943000U}, // ClippingJudge::update: ldr r3, [r4, #0] (mFrustum)
             }},
         },
-        // North America v0.3.0 (CTR-P-AREE): code 8 bytes lower, same vtables & global.
+        // North America (CTR-P-AREE): code 8 bytes lower, same vtables & global.
         {
             0x001DC2F0U,
             0x003D6600U,
@@ -143,6 +143,32 @@ class CtrWidescreenFrustum {
                 {0x0024DDE8U, 0xE12FFF3CU},
                 {0x0024DDECU, 0xE5C45005U},
                 {0x001C59A4U, 0xE5943000U},
+            }},
+        },
+        // Korea (CTR-P-AREK) and Taiwan (CTR-P-AREW).
+        {
+            0x001DCAD4U,
+            0x003D5838U,
+            0x0032EC24U,
+            0x003E8D30U,
+            0x003D91E4U,
+            0x003D91F0U,
+            0x0036C158U,
+            0x0024D3ACU,
+            0x001C612CU,
+            {{
+                {0x001DCAD4U, 0xE92D4010U}, // ClippingDirector::execute: push {r4, lr}
+                {0x001DCADCU, 0xE5900004U}, // ldr r0, [r0, #4] (mClippingJudge)
+                {0x001DCAE0U, 0xEBFFA57FU}, // bl ClippingJudge::update
+                {0x003D583CU, 0x0032EC24U}, // ClippingDirector vtable[1] (bx lr)
+                {0x00275DA0U, 0xE92D4010U}, // getTopScreenAspect: push {r4, lr}
+                {0x00275DA4U, 0xEB005E44U}, // bl getTopDisplay
+                {0x00275DA8U, 0xE280001CU}, // add r0, r0, #28
+                {0x00275DC4U, 0xEE800A81U}, // vdiv.f32 s0, s1, s2
+                {0x0028D6C8U, 0x003E8D30U}, // getTopDisplay global pointer
+                {0x0024D3A8U, 0xE12FFF3CU}, // getDeviceProjMatrix: blx r12 (vtable[3])
+                {0x0024D3ACU, 0xE5C45005U}, // strb r5, [r4, #5] (clear mDeviceDirty)
+                {0x001C612CU, 0xE5943000U}, // ClippingJudge::update: ldr r3, [r4, #0] (mFrustum)
             }},
         },
     }};
