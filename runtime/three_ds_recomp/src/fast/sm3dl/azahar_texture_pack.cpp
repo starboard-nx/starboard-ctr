@@ -947,7 +947,8 @@ struct StbiImageDeleter {
 
 std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false,
-    uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U) {
+    uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U,
+    bool compactFormats = false) {
     const auto input = ReadBinaryFile(indexed.Path);
     int width = 0;
     int height = 0;
@@ -998,18 +999,54 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     }
 
 #if defined(__SWITCH__)
-    // Cap oversized HD pack PNGs (e.g. 4096x8192 = 128 MiB font atlases or
-    // 4096x4096 = 64 MiB textures) on Switch so a single texture cannot blow up
-    // staging blocks or exhaust VRAM budget while keeping sharp 1080p detail.
+    // Cap oversized HD pack PNG dimensions first (e.g. 4096x8192 -> 1024x2048)
+    // before compact format classification so pure-alpha / greyscale sheets
+    // keep sharper detail at 2x-4x lower VRAM and upload cost.
     constexpr uint32_t kSwitchMaxDim = 2048U;
     constexpr uint64_t kSwitchMaxBytes = 8ULL << 20;
-    while ((curW > kSwitchMaxDim || curH > kSwitchMaxDim ||
-            static_cast<uint64_t>(curW) * curH * 4ULL > kSwitchMaxBytes) &&
-           curW >= 2U && curH >= 2U) {
+    while ((curW > kSwitchMaxDim || curH > kSwitchMaxDim) && curW >= 2U && curH >= 2U) {
         downscaleHalfOnce();
     }
 #endif
-    if (decoded != nullptr) {
+
+    AzaharTexturePixelFormat pixelFormat = AzaharTexturePixelFormat::Rgba8;
+    std::shared_ptr<std::vector<uint8_t>> compactPixels;
+    if (compactFormats) {
+        const size_t curRgbaBytes = static_cast<size_t>(curW) * curH * 4U;
+        const uint8_t* rgbaPtr = decoded != nullptr ? decoded.get() : pixels->data();
+        pixelFormat = ClassifyRgba8CompactFormat(std::span<const uint8_t>(rgbaPtr, curRgbaBytes));
+        if (pixelFormat != AzaharTexturePixelFormat::Rgba8) {
+            compactPixels = std::make_shared<std::vector<uint8_t>>();
+            CompactRgba8ToFormat(std::span<const uint8_t>(rgbaPtr, curRgbaBytes), pixelFormat, *compactPixels);
+            decoded.reset();
+            pixels.reset();
+        }
+    }
+
+    const uint32_t bpp = pixelFormat == AzaharTexturePixelFormat::Rgba8
+                             ? 4U
+                             : (pixelFormat == AzaharTexturePixelFormat::Rg8LuminanceAlpha ? 2U : 1U);
+
+#if defined(__SWITCH__)
+    while (static_cast<uint64_t>(curW) * curH * bpp > kSwitchMaxBytes && curW >= 2U && curH >= 2U) {
+        if (pixelFormat == AzaharTexturePixelFormat::Rgba8) {
+            downscaleHalfOnce();
+        } else {
+            const uint32_t nextW = curW >> 1U;
+            const uint32_t nextH = curH >> 1U;
+            std::vector<uint8_t> down(static_cast<size_t>(nextW) * nextH * bpp);
+            if (bpp == 1U) {
+                DownscaleR8Half(compactPixels->data(), curW, curH, down.data());
+            } else {
+                DownscaleRg8Half(compactPixels->data(), curW, curH, down.data());
+            }
+            *compactPixels = std::move(down);
+            curW = nextW;
+            curH = nextH;
+        }
+    }
+#endif
+    if (pixelFormat == AzaharTexturePixelFormat::Rgba8 && decoded != nullptr) {
         pixels = std::make_shared<std::vector<uint8_t>>(decoded.get(), decoded.get() + static_cast<size_t>(byteCount));
         decoded.reset();
     }
@@ -1020,25 +1057,42 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     // native NRI/Vulkan decoder already matches the on-disk dump layout,
     // so only packs that explicitly disable Azahar's flip need conversion.
     if (!indexed.FlipPngFiles) {
-        FlipRows(*pixels, curW, curH, 4U);
+        if (pixelFormat == AzaharTexturePixelFormat::Rgba8) {
+            FlipRows(*pixels, curW, curH, 4U);
+        } else {
+            FlipRows(*compactPixels, curW, curH, bpp);
+        }
     }
 
     std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
+    std::shared_ptr<std::vector<std::vector<uint8_t>>> compactExtraMips;
     if (generateMipmaps && (curW > 1U || curH > 1U)) {
         constexpr uint32_t kMaxReplacementMipLevels = 12U;
-        extraMips = std::make_shared<std::vector<std::vector<uint8_t>>>();
-        const uint8_t* prevData = pixels->data();
+        auto mipsOut = std::make_shared<std::vector<std::vector<uint8_t>>>();
+        const uint8_t* prevData =
+            pixelFormat == AzaharTexturePixelFormat::Rgba8 ? pixels->data() : compactPixels->data();
         uint32_t prevW = curW;
         uint32_t prevH = curH;
-        while ((prevW > 1U || prevH > 1U) && (1U + extraMips->size()) < kMaxReplacementMipLevels) {
+        while ((prevW > 1U || prevH > 1U) && (1U + mipsOut->size()) < kMaxReplacementMipLevels) {
             const uint32_t nextW = std::max<uint32_t>(1U, prevW >> 1U);
             const uint32_t nextH = std::max<uint32_t>(1U, prevH >> 1U);
-            std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * 4U);
-            DownscaleRgba8Half(prevData, prevW, prevH, mip.data());
-            extraMips->push_back(std::move(mip));
-            prevData = extraMips->back().data();
+            std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * bpp);
+            if (bpp == 4U) {
+                DownscaleRgba8Half(prevData, prevW, prevH, mip.data());
+            } else if (bpp == 2U) {
+                DownscaleRg8Half(prevData, prevW, prevH, mip.data());
+            } else {
+                DownscaleR8Half(prevData, prevW, prevH, mip.data());
+            }
+            mipsOut->push_back(std::move(mip));
+            prevData = mipsOut->back().data();
             prevW = nextW;
             prevH = nextH;
+        }
+        if (pixelFormat == AzaharTexturePixelFormat::Rgba8) {
+            extraMips = std::move(mipsOut);
+        } else {
+            compactExtraMips = std::move(mipsOut);
         }
     }
 
@@ -1046,16 +1100,21 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     replacement->Width = curW;
     replacement->Height = curH;
     replacement->NativeHash = hash;
+    replacement->Format = pixelFormat;
 #if defined(__SWITCH__)
     // Switch deko3d never inspects PixelContentHash; skip hashing up to 8 MiB per texture.
     replacement->PixelContentHash = 0U;
 #else
-    replacement->PixelContentHash = AzaharCityHash64(*pixels);
+    replacement->PixelContentHash =
+        AzaharCityHash64(pixelFormat == AzaharTexturePixelFormat::Rgba8 ? std::span<const uint8_t>(*pixels)
+                                                                        : std::span<const uint8_t>(*compactPixels));
 #endif
     replacement->Generation = generation;
     replacement->UseNewHash = indexed.UseNewHash;
     replacement->Rgba8 = std::move(pixels);
     replacement->ExtraMipsRgba8 = std::move(extraMips);
+    replacement->CompactPixels = std::move(compactPixels);
+    replacement->CompactExtraMips = std::move(compactExtraMips);
     replacement->SourcePath = indexed.Path;
     return replacement;
 }
@@ -1072,6 +1131,7 @@ struct LoadJob {
     uint64_t Hash = 0;
     uint64_t Generation = 0;
     bool GenerateMipmaps = false;
+    bool CompactFormats = false;
     bool UseNewHash = true;
     uint8_t DownscaleShift = 0U;
     uint16_t NativeWidth = 0U;
@@ -1139,6 +1199,164 @@ void DownscaleRgba8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_
                     (static_cast<uint32_t>(p00[c]) + p10[c] + p01[c] + p11[c] + 2U) >> 2U);
             }
         }
+    }
+}
+
+void DownscaleR8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept {
+    if (src == nullptr || dst == nullptr || srcW == 0U || srcH == 0U) {
+        return;
+    }
+    const uint32_t dstW = std::max<uint32_t>(1U, srcW >> 1U);
+    const uint32_t dstH = std::max<uint32_t>(1U, srcH >> 1U);
+    for (uint32_t y = 0U; y < dstH; ++y) {
+        const uint32_t sy0 = std::min(y * 2U, srcH - 1U);
+        const uint32_t sy1 = std::min(y * 2U + 1U, srcH - 1U);
+        const uint8_t* row0 = src + static_cast<size_t>(sy0) * srcW;
+        const uint8_t* row1 = src + static_cast<size_t>(sy1) * srcW;
+        uint8_t* dstRow = dst + static_cast<size_t>(y) * dstW;
+        uint32_t x = 0U;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (srcW >= 2U) {
+            const uint32_t simdEnd = dstW & ~7U;
+            for (; x < simdEnd; x += 8U) {
+                const uint8x8x2_t r0 = vld2_u8(row0 + static_cast<size_t>(x) * 2U);
+                const uint8x8x2_t r1 = vld2_u8(row1 + static_cast<size_t>(x) * 2U);
+                const uint16x8_t sum = vaddq_u16(
+                    vaddl_u8(r0.val[0], r0.val[1]),
+                    vaddl_u8(r1.val[0], r1.val[1]));
+                vst1_u8(dstRow + x, vrshrn_n_u16(sum, 2));
+            }
+        }
+#endif
+        for (; x < dstW; ++x) {
+            const uint32_t sx0 = std::min(x * 2U, srcW - 1U);
+            const uint32_t sx1 = std::min(x * 2U + 1U, srcW - 1U);
+            dstRow[x] = static_cast<uint8_t>(
+                (static_cast<uint32_t>(row0[sx0]) + row0[sx1] + row1[sx0] + row1[sx1] + 2U) >> 2U);
+        }
+    }
+}
+
+void DownscaleRg8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept {
+    if (src == nullptr || dst == nullptr || srcW == 0U || srcH == 0U) {
+        return;
+    }
+    const uint32_t dstW = std::max<uint32_t>(1U, srcW >> 1U);
+    const uint32_t dstH = std::max<uint32_t>(1U, srcH >> 1U);
+    const size_t srcRowBytes = static_cast<size_t>(srcW) * 2U;
+    const size_t dstRowBytes = static_cast<size_t>(dstW) * 2U;
+    for (uint32_t y = 0U; y < dstH; ++y) {
+        const uint32_t sy0 = std::min(y * 2U, srcH - 1U);
+        const uint32_t sy1 = std::min(y * 2U + 1U, srcH - 1U);
+        const uint8_t* row0 = src + static_cast<size_t>(sy0) * srcRowBytes;
+        const uint8_t* row1 = src + static_cast<size_t>(sy1) * srcRowBytes;
+        uint8_t* dstRow = dst + static_cast<size_t>(y) * dstRowBytes;
+        uint32_t x = 0U;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (srcW >= 2U) {
+            const uint32_t simdEnd = dstW & ~7U;
+            for (; x < simdEnd; x += 8U) {
+                const uint16x8x2_t r0 = vld2q_u16(reinterpret_cast<const uint16_t*>(row0 + static_cast<size_t>(x) * 4U));
+                const uint16x8x2_t r1 = vld2q_u16(reinterpret_cast<const uint16_t*>(row1 + static_cast<size_t>(x) * 4U));
+                const uint8x16_t a0 = vreinterpretq_u8_u16(r0.val[0]);
+                const uint8x16_t a1 = vreinterpretq_u8_u16(r0.val[1]);
+                const uint8x16_t b0 = vreinterpretq_u8_u16(r1.val[0]);
+                const uint8x16_t b1 = vreinterpretq_u8_u16(r1.val[1]);
+                const uint16x8_t sumLo = vaddq_u16(
+                    vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)),
+                    vaddl_u8(vget_low_u8(b0), vget_low_u8(b1)));
+                const uint16x8_t sumHi = vaddq_u16(
+                    vaddl_high_u8(a0, a1),
+                    vaddl_high_u8(b0, b1));
+                vst1q_u8(dstRow + static_cast<size_t>(x) * 2U,
+                         vcombine_u8(vrshrn_n_u16(sumLo, 2), vrshrn_n_u16(sumHi, 2)));
+            }
+        }
+#endif
+        for (; x < dstW; ++x) {
+            const uint32_t sx0 = std::min(x * 2U, srcW - 1U);
+            const uint32_t sx1 = std::min(x * 2U + 1U, srcW - 1U);
+            const uint8_t* p00 = row0 + static_cast<size_t>(sx0) * 2U;
+            const uint8_t* p10 = row0 + static_cast<size_t>(sx1) * 2U;
+            const uint8_t* p01 = row1 + static_cast<size_t>(sx0) * 2U;
+            const uint8_t* p11 = row1 + static_cast<size_t>(sx1) * 2U;
+            uint8_t* out = dstRow + static_cast<size_t>(x) * 2U;
+            out[0] = static_cast<uint8_t>(
+                (static_cast<uint32_t>(p00[0]) + p10[0] + p01[0] + p11[0] + 2U) >> 2U);
+            out[1] = static_cast<uint8_t>(
+                (static_cast<uint32_t>(p00[1]) + p10[1] + p01[1] + p11[1] + 2U) >> 2U);
+        }
+    }
+}
+
+AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgba8) noexcept {
+    if (rgba8.empty() || (rgba8.size() & 3U) != 0U) {
+        return AzaharTexturePixelFormat::Rgba8;
+    }
+    const size_t pixelCount = rgba8.size() >> 2U;
+    const uint8_t* ptr = rgba8.data();
+    bool allRgbZero = true;
+    bool allRgbMax = true;
+    bool allAlphaOpaque = true;
+    for (size_t i = 0U; i < pixelCount; ++i) {
+        const uint8_t r = ptr[0];
+        const uint8_t g = ptr[1];
+        const uint8_t b = ptr[2];
+        const uint8_t a = ptr[3];
+        ptr += 4U;
+        if (r != g || g != b) {
+            return AzaharTexturePixelFormat::Rgba8;
+        }
+        if (r != 0U) {
+            allRgbZero = false;
+        }
+        if (r != 255U) {
+            allRgbMax = false;
+        }
+        if (a != 255U) {
+            allAlphaOpaque = false;
+        }
+    }
+    if (allRgbZero) {
+        return AzaharTexturePixelFormat::R8Alpha;
+    }
+    if (allRgbMax) {
+        return AzaharTexturePixelFormat::R8WhiteAlpha;
+    }
+    if (allAlphaOpaque) {
+        return AzaharTexturePixelFormat::R8Luminance;
+    }
+    return AzaharTexturePixelFormat::Rg8LuminanceAlpha;
+}
+
+void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelFormat format,
+                          std::vector<uint8_t>& out) {
+    const size_t pixelCount = rgba8.size() >> 2U;
+    const uint8_t* src = rgba8.data();
+    switch (format) {
+        case AzaharTexturePixelFormat::R8Alpha:
+        case AzaharTexturePixelFormat::R8WhiteAlpha:
+            out.resize(pixelCount);
+            for (size_t i = 0U; i < pixelCount; ++i) {
+                out[i] = src[i * 4U + 3U];
+            }
+            break;
+        case AzaharTexturePixelFormat::R8Luminance:
+            out.resize(pixelCount);
+            for (size_t i = 0U; i < pixelCount; ++i) {
+                out[i] = src[i * 4U];
+            }
+            break;
+        case AzaharTexturePixelFormat::Rg8LuminanceAlpha:
+            out.resize(pixelCount * 2U);
+            for (size_t i = 0U; i < pixelCount; ++i) {
+                out[i * 2U + 0U] = src[i * 4U];
+                out[i * 2U + 1U] = src[i * 4U + 3U];
+            }
+            break;
+        case AzaharTexturePixelFormat::Rgba8:
+            out.assign(rgba8.begin(), rgba8.end());
+            break;
     }
 }
 
@@ -1539,6 +1757,7 @@ class AzaharTexturePackRuntime::Impl {
             job.Hash = lookupHash;
             job.Generation = mGeneration;
             job.GenerateMipmaps = mConfiguration.GenerateMipmaps;
+            job.CompactFormats = mConfiguration.CompactFormats;
             job.UseNewHash = chosenUseNewHash;
             job.DownscaleShift = mConfiguration.DownscaleShift;
             job.NativeWidth = request.Width;
@@ -1560,8 +1779,34 @@ class AzaharTexturePackRuntime::Impl {
 
     void ReleaseCachedReplacement(uint64_t hash) {
         std::scoped_lock lock(mMutex);
-        mReplacementCache.erase(hash);
-        SyncLoadedTexturesLocked();
+        const auto found = mReplacementCache.find(hash);
+        if (found != mReplacementCache.end()) {
+            mRetiredReplacements.push_back(std::move(found->second));
+            mReplacementCache.erase(found);
+            SyncLoadedTexturesLocked();
+            mWorkAvailable.notify_one();
+        }
+    }
+
+    void RetireReplacement(uint64_t hash, std::shared_ptr<const AzaharTextureReplacement> consumed) {
+        bool wake = false;
+        {
+            std::scoped_lock lock(mMutex);
+            const auto found = mReplacementCache.find(hash);
+            if (found != mReplacementCache.end()) {
+                mRetiredReplacements.push_back(std::move(found->second));
+                mReplacementCache.erase(found);
+                SyncLoadedTexturesLocked();
+                wake = true;
+            }
+            if (consumed != nullptr) {
+                mRetiredReplacements.push_back(std::move(consumed));
+                wake = true;
+            }
+        }
+        if (wake) {
+            mWorkAvailable.notify_one();
+        }
     }
 
     AzaharMaterialResolveResult ResolveMaterialOrQueue(uint64_t hash, uint64_t expectedGeneration) {
@@ -1967,7 +2212,8 @@ class AzaharTexturePackRuntime::Impl {
                 material = std::move(decoded);
             } else {
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
-                                                job.DownscaleShift, job.NativeWidth, job.NativeHeight);
+                                                job.DownscaleShift, job.NativeWidth, job.NativeHeight,
+                                                job.CompactFormats);
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);
@@ -2017,6 +2263,7 @@ class AzaharTexturePackRuntime::Impl {
         for (;;) {
             LoadJob load;
             DumpJob dump;
+            std::vector<std::shared_ptr<const AzaharTextureReplacement>> retired;
             AzaharTexturePackConfiguration configuration;
             std::filesystem::path loadDirectory, dumpDirectory;
             std::vector<AzaharTexturePackPreference> packPreferences;
@@ -2025,13 +2272,19 @@ class AzaharTexturePackRuntime::Impl {
             {
                 std::unique_lock lock(mMutex);
                 mWorkAvailable.wait(lock, [&] {
-                    return mStopping || mRebuildRequested || !mLoadJobs.empty() || !mDumpJobs.empty();
+                    return mStopping || mRebuildRequested || !mLoadJobs.empty() || !mDumpJobs.empty() ||
+                           !mRetiredReplacements.empty();
                 });
+                if (!mRetiredReplacements.empty()) {
+                    retired.swap(mRetiredReplacements);
+                }
                 if (mStopping) {
                     if (!mDumpJobs.empty()) {
                         dump = std::move(mDumpJobs.front());
                         mDumpJobs.pop_front();
                     } else {
+                        lock.unlock();
+                        retired.clear();
                         return;
                     }
                 } else if (mRebuildRequested) {
@@ -2049,6 +2302,8 @@ class AzaharTexturePackRuntime::Impl {
                         --mPendingLoads;
                         SyncPendingLoadsLocked();
                         mIdle.notify_all();
+                        lock.unlock();
+                        retired.clear();
                         continue;
                     }
                     loading = true;
@@ -2056,9 +2311,13 @@ class AzaharTexturePackRuntime::Impl {
                     dump = std::move(mDumpJobs.front());
                     mDumpJobs.pop_front();
                 } else {
+                    lock.unlock();
+                    retired.clear();
                     continue;
                 }
             }
+            // Drop retired large pixel buffers off the render thread and outside mMutex.
+            retired.clear();
             if (rebuild != 0) {
                 Rebuild(configuration, rebuild, loadDirectory, dumpDirectory, packPreferences);
                 continue;
@@ -2114,6 +2373,7 @@ class AzaharTexturePackRuntime::Impl {
     std::unordered_map<uint64_t, IndexedTexture> mLegacyIndex;
     std::unordered_map<uint64_t, IndexedMaterialEntry> mMaterialIndex;
     std::unordered_map<uint64_t, std::shared_ptr<const AzaharTextureReplacement>> mReplacementCache;
+    std::vector<std::shared_ptr<const AzaharTextureReplacement>> mRetiredReplacements;
     std::unordered_map<uint64_t, std::shared_ptr<const AzaharPbrMaterial>> mMaterialCache;
     std::unordered_map<uint64_t, PendingLoadInfo> mPendingLoadGenerations;
     std::unordered_map<uint64_t, uint64_t> mPendingMaterialGenerations;
@@ -2186,6 +2446,11 @@ AzaharTexturePackRuntime::PollQueued(
 
 void AzaharTexturePackRuntime::ReleaseCachedReplacement(uint64_t nativeHash) {
     mImpl->ReleaseCachedReplacement(nativeHash);
+}
+
+void AzaharTexturePackRuntime::RetireReplacement(
+    uint64_t nativeHash, std::shared_ptr<const AzaharTextureReplacement> consumed) {
+    mImpl->RetireReplacement(nativeHash, std::move(consumed));
 }
 
 AzaharMaterialResolveResult AzaharTexturePackRuntime::ResolveMaterialOrQueue(

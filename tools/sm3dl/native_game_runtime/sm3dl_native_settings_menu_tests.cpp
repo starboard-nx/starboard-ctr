@@ -854,6 +854,7 @@ int main() {
                         "partial TextureColorTransform is not active");
 
                 custom.TextureColorTransform.TransformRgba8 = kTransformFn;
+                custom.TextureColorTransform.HasActiveTransform = []() noexcept -> bool { return false; };
                 custom.TextureColorTransform.NeedsLegacyHash = true;
                 StarboardCtr::SetTitleHooks(custom);
 
@@ -868,6 +869,8 @@ int main() {
                             active.TextureHashAliases[1].CanonicalHash == 0xEEEEFFFF00001111ULL,
                         "TitleHooks::TextureHashAliases round-trips cleanly");
                 Require(active.TextureColorTransform.Active() &&
+                            active.TextureColorTransform.HasActiveTransform != nullptr &&
+                            !active.TextureColorTransform.HasActiveTransform() &&
                             active.TextureColorTransform.NeedsLegacyHash &&
                             active.TextureColorTransform.Revision() == 42ULL &&
                             active.TextureColorTransform.MatchesTexture(0x1234ULL, 0ULL) &&

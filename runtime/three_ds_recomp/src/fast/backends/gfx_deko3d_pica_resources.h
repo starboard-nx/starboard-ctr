@@ -441,10 +441,12 @@ class PicaResources {
         uint64_t Frame = 0;
     };
 
-    struct RetiredStaging {
+    struct LargeStagingEntry {
         DkMemBlock Block = nullptr;
+        uint32_t Bytes = 0;
         uint64_t LastUsedFrame = 0;
     };
+    static constexpr size_t kMaxLargeStagingBlocks = kFramesInFlight;
 
     void InvalidateGeometryL1() noexcept {
         mGeometryL1.fill({});
@@ -482,6 +484,7 @@ class PicaResources {
     void UploadLevel(const Texture& texture, uint32_t level, uint32_t width, uint32_t height, DkGpuAddr source);
     void Destroy(Texture& texture) noexcept;
     void RetireImage(Texture& texture, uint64_t retiredFrame);
+    bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu);
     void CollectRetiredImages(uint64_t frame);
     bool TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
     bool PrepareCachedGeometry(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
@@ -493,8 +496,8 @@ class PicaResources {
     DkResHandle UploadEtc2(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                            const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut = nullptr);
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
-                                  const ::Sm3dl::Renderer::AzaharTextureReplacement& replacement, bool is2dUi,
-                                  bool alreadyTimed = false);
+                                  std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacement,
+                                  bool is2dUi, bool alreadyTimed = false);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                      const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
     void Evict();
@@ -545,7 +548,7 @@ class PicaResources {
     uint64_t mNextGeometryRevision = 1U;
     std::vector<RetiredGeometry> mRetiredGeometry;
     std::vector<RetiredImage> mRetiredImages;
-    std::vector<RetiredStaging> mRetiredStaging;
+    std::vector<LargeStagingEntry> mLargeStagingPool;
     uint64_t mDedicatedGeometryBytes = 0;
     std::vector<Sm3dl::PicaNriSourceVertexStream> mScratchStreams;
     std::vector<Sm3dl::PicaNriSourceVertexAttribute> mScratchAttributes;

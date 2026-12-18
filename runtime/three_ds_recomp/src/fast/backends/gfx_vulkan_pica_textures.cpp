@@ -609,21 +609,23 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                             !resolved.UseNewHash ? resolved.NativeHash : 0U,
                             resolved.UseNewHash ? resolved.NativeHash : 0U);
                         if (ctMatch.Matched) {
-                            const size_t expectedBytes =
-                                static_cast<size_t>(resolved.Replacement->Width) *
-                                resolved.Replacement->Height * 4U;
-                            if (replacementPixels.size() >= expectedBytes) {
-                                transformedReplacement.assign(
-                                    replacementPixels.begin(),
-                                    replacementPixels.end());
-                                ct.TransformRgba8(
-                                    ctMatch.NativeHash, ctMatch.LegacyHash,
-                                    resolved.Replacement->Width,
-                                    resolved.Replacement->Height,
-                                    transformedReplacement.data());
-                                replacementPixels = transformedReplacement;
-                            }
                             replacementColorMatched = true;
+                            if (ct.ShouldTransform()) {
+                                const size_t expectedBytes =
+                                    static_cast<size_t>(resolved.Replacement->Width) *
+                                    resolved.Replacement->Height * 4U;
+                                if (replacementPixels.size() >= expectedBytes) {
+                                    transformedReplacement.assign(
+                                        replacementPixels.begin(),
+                                        replacementPixels.end());
+                                    ct.TransformRgba8(
+                                        ctMatch.NativeHash, ctMatch.LegacyHash,
+                                        resolved.Replacement->Width,
+                                        resolved.Replacement->Height,
+                                        transformedReplacement.data());
+                                    replacementPixels = transformedReplacement;
+                                }
+                            }
                         }
                     }
                     bool inserted = false;
@@ -826,22 +828,24 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                                 ? replacementResult.NativeHash
                                 : 0U);
                         if (ctMatch.Matched) {
-                            const size_t expectedBytes =
-                                static_cast<size_t>(
-                                    replacementResult.Replacement->Width) *
-                                replacementResult.Replacement->Height * 4U;
-                            if (replacementPixels.size() >= expectedBytes) {
-                                transformedReplacement.assign(
-                                    replacementPixels.begin(),
-                                    replacementPixels.end());
-                                ct.TransformRgba8(
-                                    ctMatch.NativeHash, ctMatch.LegacyHash,
-                                    replacementResult.Replacement->Width,
-                                    replacementResult.Replacement->Height,
-                                    transformedReplacement.data());
-                                replacementPixels = transformedReplacement;
-                            }
                             replacementColorMatched = true;
+                            if (ct.ShouldTransform()) {
+                                const size_t expectedBytes =
+                                    static_cast<size_t>(
+                                        replacementResult.Replacement->Width) *
+                                    replacementResult.Replacement->Height * 4U;
+                                if (replacementPixels.size() >= expectedBytes) {
+                                    transformedReplacement.assign(
+                                        replacementPixels.begin(),
+                                        replacementPixels.end());
+                                    ct.TransformRgba8(
+                                        ctMatch.NativeHash, ctMatch.LegacyHash,
+                                        replacementResult.Replacement->Width,
+                                        replacementResult.Replacement->Height,
+                                        transformedReplacement.data());
+                                    replacementPixels = transformedReplacement;
+                                }
+                            }
                         }
                     }
                     bool inserted = false;
@@ -893,9 +897,10 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                     std::span<const uint8_t>(pixels).first(baseDecodedBytes),
                     knownModern, knownLegacy, extraHash);
                 if (ctMatch.Matched) {
+                    nativeColorMatched = true;
                     const size_t mip0Bytes =
                         static_cast<size_t>(uploadWidth) * uploadHeight * 4U;
-                    if (pixels.size() >= mip0Bytes) {
+                    if (ct.ShouldTransform() && pixels.size() >= mip0Bytes) {
                         ct.TransformRgba8(ctMatch.NativeHash, ctMatch.LegacyHash,
                                           uploadWidth, uploadHeight,
                                           pixels.data());

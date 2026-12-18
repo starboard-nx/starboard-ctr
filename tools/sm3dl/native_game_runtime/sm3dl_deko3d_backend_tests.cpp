@@ -1843,11 +1843,52 @@ void TestLightingProgramPackHashPin() {
           "PicaLightingUniformProgramBody must match v0.2.0 shader pack hash");
 }
 
+void TestCompactMipPlanAndLargeStagingPool() {
+  using namespace Fast::Deko3d;
+  std::array<PicaMipPlan, kMaxPicaMipLevels> r8Mips{};
+  const uint32_t r8Total = PlanPicaPackedMips(64U, 32U, 3U, 1U, 256U, r8Mips);
+  Require(r8Total == 2048U + 512U + 128U, "R8 3-level mip plan aligns each level to 256 bytes");
+  Require(r8Mips[0].Offset == 0U && r8Mips[0].Bytes == 2048U, "R8 level 0 layout");
+  Require(r8Mips[1].Offset == 2048U && r8Mips[1].Bytes == 512U, "R8 level 1 layout");
+  Require(r8Mips[2].Offset == 2560U && r8Mips[2].Bytes == 128U, "R8 level 2 layout");
+
+  std::array<PicaMipPlan, kMaxPicaMipLevels> rg8Mips{};
+  const uint32_t rg8Total = PlanPicaPackedMips(32U, 32U, 2U, 2U, 256U, rg8Mips);
+  Require(rg8Total == 2048U + 512U, "RG8 2-level mip plan matches 2 bpp");
+  Require(PlanPicaPackedMips(32U, 32U, 1U, 3U, 256U, rg8Mips) == 0U, "unsupported 3 bpp is rejected");
+
+  Require(AllowsLargeTextureUpload(0U, 10ULL << 20, 4ULL << 20), "first upload on empty frame always proceeds");
+  Require(AllowsLargeTextureUpload(2ULL << 20, 2ULL << 20, 4ULL << 20), "combined upload within budget proceeds");
+  Require(!AllowsLargeTextureUpload(2ULL << 20, 3ULL << 20, 4ULL << 20), "combined upload over budget defers");
+
+  Require(RoundLargeStagingAllocationBytes(3U << 20) == (4U << 20), "3 MiB rounds to 4 MiB tier");
+  Require(RoundLargeStagingAllocationBytes(5U << 20) == (6U << 20), "5 MiB rounds to 6 MiB tier");
+  Require(RoundLargeStagingAllocationBytes(10U << 20) == (12U << 20), "10 MiB rounds to 12 MiB tier");
+  Require(RoundLargeStagingAllocationBytes(16U << 20) == (16U << 20), "above 12 MiB preserves aligned size");
+
+  const std::array<PicaLargeStagingSlotMeta, 2> slots{{
+      {6U << 20, 100U},
+      {12U << 20, 99U},
+  }};
+  // Frame 101 with 2 frames in flight: slot 0 (frame 100) still in flight; slot 1 (frame 99) free.
+  Require(SelectReusableLargeStagingSlot(slots, 5U << 20, 101U, 2U) == 1U, "picks GPU-free 12 MiB slot");
+  // Frame 102: both slots GPU-free; picks smallest fitting slot (6 MiB) for a 5 MiB upload.
+  Require(SelectReusableLargeStagingSlot(slots, 5U << 20, 102U, 2U) == 0U, "picks smallest fitting GPU-free slot");
+  Require(SelectReusableLargeStagingSlot(slots, 10U << 20, 102U, 2U) == 1U, "picks 12 MiB slot for 10 MiB upload");
+  Require(SelectReusableLargeStagingSlot(slots, 16U << 20, 102U, 2U) == 2U, "misses when no slot fits");
+  Require(SelectReplaceableLargeStagingSlot(slots, 101U, 2U) == 1U, "replaces only GPU-free slot at frame 101");
+  Require(SelectReplaceableLargeStagingSlot(slots, 102U, 2U) == 0U, "replaces smallest GPU-free slot at frame 102");
+  Require(SelectReplaceableLargeStagingSlot(slots, 100U, 2U) == 2U, "replaces nothing when all slots in flight");
+  Require(!IsLargeStagingSlotIdleExpired(100U, 399U, 300U), "slot stays warm before idle threshold");
+  Require(IsLargeStagingSlotIdleExpired(100U, 400U, 300U), "slot expires at idle threshold");
+}
+
 int main() {
   TestEarlySubmit();
   TestDeko3dLatencyDefaults();
   TestIs2dUiOrArtworkDrawPlan();
   TestCompiledDkshRamCache();
+  TestCompactMipPlanAndLargeStagingPool();
   TestCompileOrder();
   TestRendererConfigSelection();
   TestShaderPack();

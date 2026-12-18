@@ -16,10 +16,19 @@ namespace Sm3dl::Renderer {
 
 inline constexpr uint64_t kSm3dlEuropeanTitleId = 0x0004000000053F00ULL;
 
+enum class AzaharTexturePixelFormat : uint8_t {
+    Rgba8 = 0,
+    R8Alpha = 1,
+    R8Luminance = 2,
+    Rg8LuminanceAlpha = 3,
+    R8WhiteAlpha = 4,
+};
+
 struct AzaharTexturePackConfiguration {
     bool DumpTextures = false;
     bool LoadCustomTextures = false;
     bool GenerateMipmaps = false;
+    bool CompactFormats = false;
     uint8_t DownscaleShift = 0U; // 0 = Full, 1 = Half, 2 = Quarter
     uint64_t TitleId = kSm3dlEuropeanTitleId;
     std::filesystem::path UserDirectory;
@@ -45,13 +54,43 @@ struct AzaharTextureReplacement {
     uint64_t PixelContentHash = 0;
     uint64_t Generation = 0;
     bool UseNewHash = true;
+    AzaharTexturePixelFormat Format = AzaharTexturePixelFormat::Rgba8;
     std::shared_ptr<const std::vector<uint8_t>> Rgba8;
     // Optional pre-generated mip levels 1..N-1 (level 0 is Rgba8).
     std::shared_ptr<const std::vector<std::vector<uint8_t>>> ExtraMipsRgba8;
+    // Compact 1-bpp / 2-bpp storage populated when CompactFormats is enabled
+    // and pixels are pure-alpha or greyscale (Format != Rgba8).
+    std::shared_ptr<const std::vector<uint8_t>> CompactPixels;
+    std::shared_ptr<const std::vector<std::vector<uint8_t>>> CompactExtraMips;
     std::filesystem::path SourcePath;
 
+    [[nodiscard]] uint32_t BytesPerPixel() const noexcept {
+        switch (Format) {
+            case AzaharTexturePixelFormat::R8Alpha:
+            case AzaharTexturePixelFormat::R8Luminance:
+            case AzaharTexturePixelFormat::R8WhiteAlpha: return 1U;
+            case AzaharTexturePixelFormat::Rg8LuminanceAlpha: return 2U;
+            case AzaharTexturePixelFormat::Rgba8: break;
+        }
+        return 4U;
+    }
+
+    [[nodiscard]] std::span<const uint8_t> BasePixelSpan() const noexcept {
+        const auto& pixels = Format == AzaharTexturePixelFormat::Rgba8 ? Rgba8 : CompactPixels;
+        if (pixels == nullptr) {
+            return {};
+        }
+        return std::span<const uint8_t>(*pixels);
+    }
+
+    [[nodiscard]] const std::vector<std::vector<uint8_t>>* ExtraMipsPtr() const noexcept {
+        const auto& mips = Format == AzaharTexturePixelFormat::Rgba8 ? ExtraMipsRgba8 : CompactExtraMips;
+        return mips.get();
+    }
+
     [[nodiscard]] uint32_t MipLevelCount() const noexcept {
-        return 1U + (ExtraMipsRgba8 != nullptr ? static_cast<uint32_t>(ExtraMipsRgba8->size()) : 0U);
+        const auto* mips = ExtraMipsPtr();
+        return 1U + (mips != nullptr ? static_cast<uint32_t>(mips->size()) : 0U);
     }
 };
 
@@ -184,9 +223,17 @@ struct AzaharTextureHashAlias {
 void WriteAzaharTexturePng(const std::filesystem::path& path, uint32_t width,
                           uint32_t height, std::span<const uint8_t> rgba8);
 
-// Halves an RGBA8 image using a rounded 2x2 box filter (NEON-accelerated on
-// AArch64). Output dimensions are max(1, srcW >> 1) by max(1, srcH >> 1).
+// Halves an RGBA8, R8, or RG8 image using a rounded 2x2 box filter.
+// Output dimensions are max(1, srcW >> 1) by max(1, srcH >> 1).
 void DownscaleRgba8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
+void DownscaleR8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
+void DownscaleRg8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
+
+// Classifies an RGBA8 buffer for lossless compact GPU storage (early-exits on
+// the first coloured pixel).
+[[nodiscard]] AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgba8) noexcept;
+void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelFormat format,
+                          std::vector<uint8_t>& out);
 
 class AzaharTexturePackRuntime final {
   public:
@@ -225,9 +272,12 @@ class AzaharTexturePackRuntime final {
     ResolveOrQueue(const AzaharTextureRequest& request);
     [[nodiscard]] AzaharTextureResolveResult
     PollQueued(uint64_t nativeHash) const;
-    // Releases the CPU RGBA8 copy once the GPU backend has uploaded it so
+    // Releases the CPU pixel copy once the GPU backend has uploaded it so
     // memory-constrained targets (Switch) do not hold both CPU and GPU copies.
     void ReleaseCachedReplacement(uint64_t nativeHash);
+    // Same as ReleaseCachedReplacement, also deferring destruction of the
+    // caller's shared_ptr onto the pack worker thread off the render thread.
+    void RetireReplacement(uint64_t nativeHash, std::shared_ptr<const AzaharTextureReplacement> consumed);
     [[nodiscard]] AzaharMaterialResolveResult
     ResolveMaterialOrQueue(uint64_t nativeHash, uint64_t expectedGeneration);
     void ReportMaterialUploadFailure(uint64_t nativeHash, uint64_t generation, std::string error);

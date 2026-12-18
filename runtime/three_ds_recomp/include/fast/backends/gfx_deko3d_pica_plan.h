@@ -370,15 +370,17 @@ enum class PicaTextureUse : uint8_t {
 struct PicaMipPlan {
     uint32_t Width = 0;
     uint32_t Height = 0;
-    uint32_t Offset = 0; // in the RGBA8 staging block
+    uint32_t Offset = 0; // in the staging block
     uint32_t Bytes = 0;
 };
 
-// RGBA8 staging layout of a mip chain, each level `alignment`-aligned.
-// Returns the total bytes (0 for an empty or oversized chain).
-[[nodiscard]] inline uint32_t PlanPicaRgba8Mips(uint32_t width, uint32_t height, uint32_t levels,
-                                                uint32_t alignment, std::array<PicaMipPlan, kMaxPicaMipLevels>& out) {
-    if (width == 0U || height == 0U || levels == 0U || levels > kMaxPicaMipLevels || alignment == 0U) {
+// Packed staging layout of a mip chain with `bytesPerPixel` in {1, 2, 4}, each
+// level `alignment`-aligned. Returns total bytes (0 for invalid or oversized).
+[[nodiscard]] inline uint32_t PlanPicaPackedMips(uint32_t width, uint32_t height, uint32_t levels,
+                                                 uint32_t bytesPerPixel, uint32_t alignment,
+                                                 std::array<PicaMipPlan, kMaxPicaMipLevels>& out) {
+    if (width == 0U || height == 0U || levels == 0U || levels > kMaxPicaMipLevels || alignment == 0U ||
+        (bytesPerPixel != 1U && bytesPerPixel != 2U && bytesPerPixel != 4U)) {
         return 0U;
     }
     uint64_t offset = 0U;
@@ -387,14 +389,22 @@ struct PicaMipPlan {
         mip.Width = std::max(1U, width >> level);
         mip.Height = std::max(1U, height >> level);
         offset = (offset + alignment - 1U) / alignment * alignment;
-        mip.Offset = static_cast<uint32_t>(offset);
-        mip.Bytes = mip.Width * mip.Height * 4U;
-        offset += mip.Bytes;
-        if (offset > 0xFFFFFFFFULL) {
+        const uint64_t levelBytes = static_cast<uint64_t>(mip.Width) * mip.Height * bytesPerPixel;
+        if (offset > 0xFFFFFFFFULL || levelBytes > 0xFFFFFFFFULL || offset + levelBytes > 0xFFFFFFFFULL) {
             return 0U;
         }
+        mip.Offset = static_cast<uint32_t>(offset);
+        mip.Bytes = static_cast<uint32_t>(levelBytes);
+        offset += levelBytes;
     }
     return static_cast<uint32_t>(offset);
+}
+
+// RGBA8 staging layout of a mip chain, each level `alignment`-aligned.
+// Returns the total bytes (0 for an empty or oversized chain).
+[[nodiscard]] inline uint32_t PlanPicaRgba8Mips(uint32_t width, uint32_t height, uint32_t levels,
+                                                uint32_t alignment, std::array<PicaMipPlan, kMaxPicaMipLevels>& out) {
+    return PlanPicaPackedMips(width, height, levels, 4U, alignment, out);
 }
 
 // ---- descriptor slots -----------------------------------------------------
@@ -1420,6 +1430,84 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 32ULL << 20;
 
 [[nodiscard]] inline uint64_t EffectiveReplacementBytesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
     return boosted ? kBoostedReplacementBytesPerFrame : kNormalReplacementBytesPerFrame;
+}
+
+// Combined per-frame byte budget gate for large HD texture uploads (always
+// permits at least one upload when nothing has uploaded on this frame yet).
+[[nodiscard]] constexpr bool AllowsLargeTextureUpload(uint64_t usedBytesThisFrame, uint64_t uploadBytes,
+                                                      uint64_t budgetBytes) noexcept {
+    return usedBytesThisFrame == 0U || usedBytesThisFrame + uploadBytes <= budgetBytes;
+}
+
+// ---- reusable large staging pool policy -----------------------------------
+
+constexpr uint64_t kLargeStagingIdleFrames = 300U;
+
+struct PicaLargeStagingSlotMeta {
+    uint32_t Bytes = 0;
+    uint64_t LastUsedFrame = 0;
+};
+
+// Rounds large staging block sizes into coarse tiers so slightly larger
+// uploads reuse a warm block instead of churning dkMemBlockCreate/Destroy.
+[[nodiscard]] constexpr uint32_t RoundLargeStagingAllocationBytes(uint32_t alignedBytes) noexcept {
+    if (alignedBytes == 0U) {
+        return 0U;
+    }
+    if (alignedBytes <= (4U << 20)) {
+        return 4U << 20;
+    }
+    if (alignedBytes <= (6U << 20)) {
+        return 6U << 20;
+    }
+    if (alignedBytes <= (12U << 20)) {
+        return 12U << 20;
+    }
+    return alignedBytes;
+}
+
+[[nodiscard]] constexpr bool IsLargeStagingSlotGpuFree(uint64_t lastUsedFrame, uint64_t currentFrame,
+                                                       uint64_t framesInFlight) noexcept {
+    return currentFrame >= lastUsedFrame && (currentFrame - lastUsedFrame) >= framesInFlight;
+}
+
+[[nodiscard]] constexpr bool IsLargeStagingSlotIdleExpired(uint64_t lastUsedFrame, uint64_t currentFrame,
+                                                           uint64_t idleFrames = kLargeStagingIdleFrames) noexcept {
+    return currentFrame >= lastUsedFrame && (currentFrame - lastUsedFrame) >= idleFrames;
+}
+
+// Picks the smallest GPU-free slot whose capacity covers `requiredBytes`, or
+// `slots.size()` when none is available.
+[[nodiscard]] inline size_t SelectReusableLargeStagingSlot(std::span<const PicaLargeStagingSlotMeta> slots,
+                                                           uint32_t requiredBytes, uint64_t currentFrame,
+                                                           uint64_t framesInFlight) noexcept {
+    size_t bestIdx = slots.size();
+    uint32_t bestBytes = UINT32_MAX;
+    for (size_t i = 0U; i < slots.size(); ++i) {
+        if (slots[i].Bytes >= requiredBytes &&
+            IsLargeStagingSlotGpuFree(slots[i].LastUsedFrame, currentFrame, framesInFlight) &&
+            slots[i].Bytes < bestBytes) {
+            bestIdx = i;
+            bestBytes = slots[i].Bytes;
+        }
+    }
+    return bestIdx;
+}
+
+// When no slot fits `requiredBytes` and the pool is at capacity, picks the
+// smallest GPU-free slot to replace, or `slots.size()` if all slots are busy.
+[[nodiscard]] inline size_t SelectReplaceableLargeStagingSlot(std::span<const PicaLargeStagingSlotMeta> slots,
+                                                              uint64_t currentFrame, uint64_t framesInFlight) noexcept {
+    size_t bestIdx = slots.size();
+    uint32_t bestBytes = UINT32_MAX;
+    for (size_t i = 0U; i < slots.size(); ++i) {
+        if (IsLargeStagingSlotGpuFree(slots[i].LastUsedFrame, currentFrame, framesInFlight) &&
+            slots[i].Bytes < bestBytes) {
+            bestIdx = i;
+            bestBytes = slots[i].Bytes;
+        }
+    }
+    return bestIdx;
 }
 
 // ---- 2D UI / artwork draw classification ----------------------------------

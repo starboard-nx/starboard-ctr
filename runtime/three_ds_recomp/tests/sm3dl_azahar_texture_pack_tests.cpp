@@ -1712,4 +1712,117 @@ TEST_F(Sm3dlAzaharTexturePackTest, LockFreeProgressAtomicsAndMixedModernPriority
     EXPECT_FALSE(runtime.HasPendingLoads());
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, CompactFormatClassificationDownscaleAndAsyncRetire) {
+    // 1. Direct classifier & packer coverage for all 5 pixel formats.
+    const std::vector<uint8_t> pureAlpha = {
+        0, 0, 0, 12,  0, 0, 0, 200,
+        0, 0, 0, 80,  0, 0, 0, 255,
+    };
+    EXPECT_EQ(ClassifyRgba8CompactFormat(pureAlpha), AzaharTexturePixelFormat::R8Alpha);
+    std::vector<uint8_t> packed;
+    CompactRgba8ToFormat(pureAlpha, AzaharTexturePixelFormat::R8Alpha, packed);
+    EXPECT_EQ(packed, (std::vector<uint8_t>{12, 200, 80, 255}));
+
+    const std::vector<uint8_t> whiteAlpha = {
+        255, 255, 255, 0,   255, 255, 255, 100,
+        255, 255, 255, 200, 255, 255, 255, 255,
+    };
+    EXPECT_EQ(ClassifyRgba8CompactFormat(whiteAlpha), AzaharTexturePixelFormat::R8WhiteAlpha);
+    CompactRgba8ToFormat(whiteAlpha, AzaharTexturePixelFormat::R8WhiteAlpha, packed);
+    EXPECT_EQ(packed, (std::vector<uint8_t>{0, 100, 200, 255}));
+
+    const std::vector<uint8_t> luminance = {
+        10, 10, 10, 255, 50, 50, 50, 255,
+        90, 90, 90, 255, 130, 130, 130, 255,
+    };
+    EXPECT_EQ(ClassifyRgba8CompactFormat(luminance), AzaharTexturePixelFormat::R8Luminance);
+    CompactRgba8ToFormat(luminance, AzaharTexturePixelFormat::R8Luminance, packed);
+    EXPECT_EQ(packed, (std::vector<uint8_t>{10, 50, 90, 130}));
+
+    const std::vector<uint8_t> lumAlpha = {
+        0, 0, 0, 0,       255, 255, 255, 255,
+        128, 128, 128, 64, 64, 64, 64, 192,
+    };
+    EXPECT_EQ(ClassifyRgba8CompactFormat(lumAlpha), AzaharTexturePixelFormat::Rg8LuminanceAlpha);
+    CompactRgba8ToFormat(lumAlpha, AzaharTexturePixelFormat::Rg8LuminanceAlpha, packed);
+    EXPECT_EQ(packed, (std::vector<uint8_t>{0, 0, 255, 255, 128, 64, 64, 192}));
+
+    const std::vector<uint8_t> colored = {
+        10, 20, 30, 255, 10, 10, 10, 255,
+    };
+    EXPECT_EQ(ClassifyRgba8CompactFormat(colored), AzaharTexturePixelFormat::Rgba8);
+
+    // 2. R8 and RG8 rounded 2x2 downscale parity with DownscaleRgba8Half.
+    std::vector<uint8_t> r8Down(1U);
+    DownscaleR8Half(std::vector<uint8_t>{10, 50, 90, 130}.data(), 2U, 2U, r8Down.data());
+    EXPECT_EQ(r8Down[0], 70U);
+
+    std::vector<uint8_t> rg8Down(2U);
+    DownscaleRg8Half(std::vector<uint8_t>{0, 0, 255, 255, 128, 64, 64, 192}.data(), 2U, 2U, rg8Down.data());
+    EXPECT_EQ(rg8Down[0], static_cast<uint8_t>((0 + 255 + 128 + 64 + 2) >> 2));
+    EXPECT_EQ(rg8Down[1], static_cast<uint8_t>((0 + 255 + 64 + 192 + 2) >> 2));
+
+    // 3. End-to-end runtime decode with CompactFormats=true + mipmaps + RetireReplacement.
+    const auto packDir = mRoot / "compact_pack";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const std::vector<uint8_t> nativeAlpha(8U * 8U * 4U, 0x11U);
+    const std::vector<uint8_t> nativeColor(8U * 8U * 4U, 0x22U);
+    const uint64_t alphaHash = ComputeAzaharTextureHash({8U, 8U, 0U, 0U, nativeAlpha, {}}, true);
+    const uint64_t colorHash = ComputeAzaharTextureHash({8U, 8U, 0U, 0U, nativeColor, {}}, true);
+
+    std::vector<uint8_t> pngAlpha(16U * 16U * 4U, 0U);
+    for (size_t i = 0U; i < 16U * 16U; ++i) {
+        pngAlpha[i * 4U + 3U] = static_cast<uint8_t>((i * 7U) & 0xFFU);
+    }
+    std::vector<uint8_t> pngColor(16U * 16U * 4U, 0U);
+    for (size_t i = 0U; i < 16U * 16U; ++i) {
+        pngColor[i * 4U + 0U] = 200U;
+        pngColor[i * 4U + 1U] = 40U;
+        pngColor[i * 4U + 2U] = 10U;
+        pngColor[i * 4U + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, alphaHash, 0U, 0U), 16U, 16U, pngAlpha);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, colorHash, 0U, 0U), 16U, 16U, pngColor);
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .LoadDirectory = packDir,
+    });
+    runtime.WaitForPendingLoads();
+
+    auto alphaRepl = runtime.ResolveAndMaybeDump({8U, 8U, 0U, 0U, nativeAlpha, {}});
+    ASSERT_NE(alphaRepl, nullptr);
+    EXPECT_EQ(alphaRepl->Format, AzaharTexturePixelFormat::R8Alpha);
+    EXPECT_EQ(alphaRepl->BytesPerPixel(), 1U);
+    EXPECT_EQ(alphaRepl->Rgba8, nullptr);
+    EXPECT_EQ(alphaRepl->BasePixelSpan().size(), 16U * 16U);
+    EXPECT_EQ(alphaRepl->MipLevelCount(), 5U);
+    ASSERT_NE(alphaRepl->ExtraMipsPtr(), nullptr);
+    EXPECT_EQ((*alphaRepl->ExtraMipsPtr())[0].size(), 8U * 8U);
+
+    auto colorRepl = runtime.ResolveAndMaybeDump({8U, 8U, 0U, 0U, nativeColor, {}});
+    ASSERT_NE(colorRepl, nullptr);
+    EXPECT_EQ(colorRepl->Format, AzaharTexturePixelFormat::Rgba8);
+    EXPECT_EQ(colorRepl->BytesPerPixel(), 4U);
+    EXPECT_EQ(colorRepl->CompactPixels, nullptr);
+    EXPECT_EQ(colorRepl->BasePixelSpan().size(), 16U * 16U * 4U);
+    EXPECT_EQ(colorRepl->MipLevelCount(), 5U);
+
+    // RetireReplacement evicts cache entry and drops caller shared_ptr on worker.
+    std::weak_ptr<const AzaharTextureReplacement> weakAlpha = alphaRepl;
+    runtime.RetireReplacement(alphaHash, std::move(alphaRepl));
+    EXPECT_EQ(alphaRepl, nullptr);
+    EXPECT_EQ(runtime.LoadedTexturesCount(), 1U);
+    runtime.WaitForPendingLoads();
+    for (int spin = 0; spin < 50 && !weakAlpha.expired(); ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(weakAlpha.expired());
+}
+
 } // namespace

@@ -293,6 +293,7 @@ int main(int argc, char** argv) {
             .Revision = titleHooks.TextureColorTransform.Revision,
             .MatchesTexture = titleHooks.TextureColorTransform.MatchesTexture,
             .TransformRgba8 = titleHooks.TextureColorTransform.TransformRgba8,
+            .HasActiveTransform = titleHooks.TextureColorTransform.HasActiveTransform,
             .NeedsLegacyHash = titleHooks.TextureColorTransform.NeedsLegacyHash,
         });
     }
