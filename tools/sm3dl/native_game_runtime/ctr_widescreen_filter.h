@@ -3171,6 +3171,29 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             [&](std::string* innerError) { return mQueue.SubmitDrawPacketSource(source, innerError); }, error);
     }
 
+    bool SubmitLazyDrawPacketSource(const Sm3dlPicaLazyDrawSource& lazy,
+                                    std::string* error = nullptr) override {
+        mStagedHudViewportTag.reset();
+        mDecodedTracker.BeginDraw();
+        if (lazy.Registers != nullptr && lazy.VertexShader != nullptr &&
+            lazy.VertexFloatUniforms != nullptr && lazy.DefaultAttributes != nullptr) {
+            if (!PrepareDraw(*lazy.Registers, *lazy.VertexShader, *lazy.VertexFloatUniforms,
+                             *lazy.DefaultAttributes, lazy.Indexed, lazy.PagedRegisters, error)) {
+                mStagedHudViewportTag.reset();
+                mDecodedTracker.CancelDraw(mQueue);
+                return true;
+            }
+            if (mDecodedTracker.HasPartialDecode()) {
+                (void)EnsureScratchDecoded(*lazy.Registers, lazy.Indexed, lazy.PagedRegisters);
+            }
+        }
+        return ForwardDrawToQueue(
+            [&](std::string* innerError) {
+                return mQueue.SubmitDrawPacketSource(lazy.MaterializeSource(), innerError);
+            },
+            error);
+    }
+
     bool SubmitInterruptAfterGpuWork(Sm3dlPicaInterruptId interrupt,
                                      std::string* error = nullptr) override {
         return mQueue.SubmitInterruptAfterGpuWork(interrupt, error);

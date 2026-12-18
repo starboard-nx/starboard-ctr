@@ -2197,6 +2197,112 @@ int main(int argc, char** argv) {
                 "ShouldDropDrawEarly failed to bypass draw submission");
     }
 
+    // Verify SubmitLazyDrawPacketSource skips float-uniform page snapshots on
+    // dropped draws while coalescing accumulated dirty float uniform writes
+    // cleanly into the next kept draw, and supports idempotent MaterializeSource.
+    {
+        struct LazyDropSink final : Sm3dlNativeGame::Sm3dlPicaPacketSink {
+            bool DropLazy = false;
+            bool DoubleMaterialize = false;
+            size_t LazyCalls = 0U;
+            std::vector<Sm3dlNativeGame::Sm3dlPicaDrawPacket> Packets;
+
+            bool SubmitHardwareRegisterWrite(const Sm3dlNativeGame::Sm3dlPicaHardwareRegisterWrite&,
+                                             std::string*) override {
+                return true;
+            }
+            bool SubmitDrawPacket(const Sm3dlNativeGame::Sm3dlPicaDrawPacket& packet,
+                                  std::string*) override {
+                Packets.push_back(packet);
+                return true;
+            }
+            bool SubmitDrawPacketSource(const Sm3dlNativeGame::Sm3dlPicaDrawPacketSource& source,
+                                        std::string*) override {
+                Packets.emplace_back(source);
+                return true;
+            }
+            bool SubmitLazyDrawPacketSource(const Sm3dlNativeGame::Sm3dlPicaLazyDrawSource& lazy,
+                                            std::string* error) override {
+                ++LazyCalls;
+                Require(lazy.Registers != nullptr && lazy.PagedRegisters != nullptr &&
+                            lazy.VertexShader != nullptr && lazy.VertexFloatUniforms != nullptr &&
+                            lazy.DefaultAttributes != nullptr,
+                        "lazy draw source pointers must be populated");
+                if (DropLazy) {
+                    return true;
+                }
+                const auto& first = lazy.MaterializeSource();
+                if (DoubleMaterialize) {
+                    const auto& second = lazy.MaterializeSource();
+                    Require(&first == &second, "MaterializeSource must be idempotent");
+                }
+                return SubmitDrawPacketSource(first, error);
+            }
+        };
+
+        LazyDropSink lazySink;
+        Sm3dlNativeGame::Sm3dlNativePicaFrontend lazyFe(&lazySink);
+        lazyFe.SetDiagnosticHistoryEnabled(false);
+        lazyFe.SetInPlaceDrawPackets(true);
+
+        const auto appendWord = [](std::vector<uint32_t>& list, uint16_t reg, uint32_t value) {
+            list.push_back(value);
+            list.push_back(static_cast<uint32_t>(reg) | (0xFU << 16U));
+        };
+        const auto appendFloatUniform = [&](std::vector<uint32_t>& list, uint32_t slot,
+                                            float x, float y, float z, float w) {
+            // 32-bit float uniform mode: bit 31 = 1, bits 0..7 = slot index.
+            appendWord(list, 0x2C0U, 0x80000000U | (slot & 0xFFU));
+            uint32_t wBits = 0U, zBits = 0U, yBits = 0U, xBits = 0U;
+            std::memcpy(&wBits, &w, 4U);
+            std::memcpy(&zBits, &z, 4U);
+            std::memcpy(&yBits, &y, 4U);
+            std::memcpy(&xBits, &x, 4U);
+            // PICA float32 uniform upload order is W, Z, Y, X.
+            appendWord(list, 0x2C1U, wBits);
+            appendWord(list, 0x2C1U, zBits);
+            appendWord(list, 0x2C1U, yBits);
+            appendWord(list, 0x2C1U, xBits);
+        };
+
+        // Drop a draw after writing float uniform c0: zero vertex float page copy bytes.
+        lazySink.DropLazy = true;
+        lazyFe.ResetPagedStateCopyBytes();
+        std::vector<uint32_t> list1;
+        appendFloatUniform(list1, 0U, 1.5F, 2.5F, 3.5F, 4.5F);
+        appendWord(list1, 0x22EU, 1U); // TriggerDraw
+        Sm3dlNativeGame::Sm3dlGspCommandPacket cmd{};
+        cmd.Control = static_cast<uint32_t>(Sm3dlNativeGame::Sm3dlGspCommandId::SubmitCommandList);
+        cmd.Parameters[0] = 0x14000000U;
+        cmd.Parameters[1] = static_cast<uint32_t>(list1.size() * sizeof(uint32_t));
+        std::string error;
+        Require(lazyFe.SubmitGspCommand(cmd, list1, &error), error);
+        Require(lazySink.LazyCalls == 1U && lazySink.Packets.empty(),
+                "lazy dropped draw must invoke sink without emitting a packet");
+        Require(lazyFe.PagedVertexFloatCopyBytes() == 0U,
+                "lazy dropped draw must copy 0 vertex float uniform page bytes");
+
+        // Keep the next draw after writing c8; both dirty c0 (from dropped draw)
+        // and c8 must be snapshotted cleanly, with idempotent MaterializeSource.
+        lazySink.DropLazy = false;
+        lazySink.DoubleMaterialize = true;
+        std::vector<uint32_t> list2;
+        appendFloatUniform(list2, 8U, -1.0F, 0.25F, 5.0F, 9.0F);
+        appendWord(list2, 0x22EU, 1U);
+        cmd.Parameters[1] = static_cast<uint32_t>(list2.size() * sizeof(uint32_t));
+        Require(lazyFe.SubmitGspCommand(cmd, list2, &error), error);
+        Require(lazySink.LazyCalls == 2U && lazySink.Packets.size() == 1U,
+                "kept lazy draw must emit exactly one packet");
+        Require(lazyFe.PagedVertexFloatCopyBytes() > 0U,
+                "kept lazy draw must snapshot accumulated dirty float pages");
+        const auto c0 = lazySink.Packets[0].VertexShader.FloatUniforms[0];
+        const auto c8 = lazySink.Packets[0].VertexShader.FloatUniforms[8];
+        Require(c0[0] == 1.5F && c0[1] == 2.5F && c0[2] == 3.5F && c0[3] == 4.5F,
+                "accumulated dirty float uniform from dropped draw must survive into kept draw");
+        Require(c8[0] == -1.0F && c8[1] == 0.25F && c8[2] == 5.0F && c8[3] == 9.0F,
+                "new float uniform on kept draw mismatch");
+    }
+
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";
     return 0;
 }

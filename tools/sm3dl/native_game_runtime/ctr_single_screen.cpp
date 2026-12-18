@@ -943,8 +943,8 @@ CtrTitleParallaxConfig TitleParallaxConfigured() {
 }
 
 // A 3D draw: c86-c89 hold a perspective projection (its w row has x, y or z).
-bool HasPerspectiveCamera(const Sm3dlPicaShaderState& shader) {
-    const auto& row = shader.FloatUniforms[89];
+bool HasPerspectiveCamera(const std::array<std::array<float, 4>, 96>& floats) {
+    const auto& row = floats[89];
     return row[0] != 0.0F || row[1] != 0.0F || row[2] != 0.0F;
 }
 } // namespace
@@ -1012,13 +1012,13 @@ float CtrSingleScreenComposer::ComputeTitleParallaxWeight(double seconds) const 
     return 0.5F;
 }
 
-void CtrSingleScreenComposer::CaptureStereoCamera(const Sm3dlPicaShaderState& shader,
+void CtrSingleScreenComposer::CaptureStereoCamera(const std::array<std::array<float, 4>, 96>& floats,
                                                   const std::array<uint32_t, 0x300>& registers) {
-    if (!TitleParallaxActive() || ClassifyPass(registers) != DrawPass::Upper || !HasPerspectiveCamera(shader)) return;
+    if (!TitleParallaxActive() || ClassifyPass(registers) != DrawPass::Upper || !HasPerspectiveCamera(floats)) return;
     auto& target = RightEyePassActive() ? mRightCamera : mLeftCamera;
     if (target.has_value()) return;
     CameraRows rows{};
-    for (size_t row = 0; row < rows.size(); ++row) rows[row] = shader.FloatUniforms[86U + row];
+    for (size_t row = 0; row < rows.size(); ++row) rows[row] = floats[86U + row];
     target = rows;
 }
 
@@ -1427,7 +1427,7 @@ namespace {
 // Desktop diagnostics: SM3DL_STEREO_DEBUG=1 prints the camera rows
 // (c86-c92) of the first 3D draw of each upper pass, left eye and dropped
 // right eye, for 40 frames.
-void DebugStereoRows(const Sm3dlPicaShaderState& shader, bool rightEye) {
+void DebugStereoRows(const std::array<std::array<float, 4>, 96>& f, bool rightEye) {
     static const bool on = std::getenv("SM3DL_STEREO_DEBUG") != nullptr;
     static int printed = 0;
     static bool leftDone = false;
@@ -1436,7 +1436,6 @@ void DebugStereoRows(const Sm3dlPicaShaderState& shader, bool rightEye) {
     bool& done = rightEye ? rightDone : leftDone;
     if (done) return;
     // A 3D draw: c86-c89 hold a perspective projection (w row non-zero in x, y or z).
-    const auto& f = shader.FloatUniforms;
     if (f[89][0] == 0.0F && f[89][1] == 0.0F && f[89][2] == 0.0F) return;
     done = true;
     std::fprintf(stderr, "SM3DL_STEREO %s c86=(%.3f %.3f %.3f %.3f) c87=(%.3f %.3f %.3f %.3f) c90=(%.3f %.3f %.3f %.3f) c91w=%.3f c92w=%.3f\n",
@@ -1602,9 +1601,9 @@ bool CtrSingleScreenComposer::SubmitDrawView(const DrawView& view, SubmitFn&& su
     mLastMeasureHitState = nullptr;
     const DrawPass pass = ClassifyPass(view.Registers);
 #if !defined(__SWITCH__)
-    if (pass == DrawPass::Upper) DebugStereoRows(view.VertexShader, RightEyePassActive());
+    if (pass == DrawPass::Upper) DebugStereoRows(view.FloatUniforms, RightEyePassActive());
 #endif
-    CaptureStereoCamera(view.VertexShader, view.Registers);
+    CaptureStereoCamera(view.FloatUniforms, view.Registers);
     switch (ReceiveDraw(view.Registers, pass)) {
     case DrawAction::Drop:
         ++mStats.DroppedRightEyeDraws;
@@ -1663,6 +1662,26 @@ bool CtrSingleScreenComposer::SubmitDrawPacketSource(const Sm3dlPicaDrawPacketSo
         [&](std::string* submitError) {
             return ForwardDrawToQueue(
                 [&](std::string* innerError) { return mQueue.SubmitDrawPacketSource(source, innerError); },
+                submitError);
+        },
+        error);
+}
+
+bool CtrSingleScreenComposer::SubmitLazyDrawPacketSource(const Sm3dlPicaLazyDrawSource& lazy,
+                                                         std::string* error) {
+    if (lazy.Registers == nullptr || lazy.VertexShader == nullptr ||
+        lazy.VertexFloatUniforms == nullptr || lazy.DefaultAttributes == nullptr) {
+        return SubmitDrawPacketSource(lazy.MaterializeSource(), error);
+    }
+    const DrawView view{*lazy.Registers, *lazy.VertexShader, *lazy.VertexFloatUniforms,
+                        *lazy.DefaultAttributes, lazy.Indexed, lazy.PagedRegisters};
+    return SubmitDrawView(
+        view,
+        [&](std::string* submitError) {
+            return ForwardDrawToQueue(
+                [&](std::string* innerError) {
+                    return mQueue.SubmitDrawPacketSource(lazy.MaterializeSource(), innerError);
+                },
                 submitError);
         },
         error);
@@ -4799,10 +4818,10 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                         static_cast<int>(dumped.Scissor.X2), static_cast<int>(dumped.Scissor.Y2),
                         static_cast<int>(rows.FirstRow) +
                             1000 * static_cast<int>(std::lround(
-                                       (shader.FloatUniforms[rows.FirstRow][0] * 7.0F +
-                                        shader.FloatUniforms[rows.FirstRow][3] * 13.0F +
-                                        shader.FloatUniforms[rows.FirstRow + 1U][1] * 17.0F +
-                                        shader.FloatUniforms[rows.FirstRow + 1U][3] * 19.0F) *
+                                       (draw.FloatUniforms[rows.FirstRow][0] * 7.0F +
+                                        draw.FloatUniforms[rows.FirstRow][3] * 13.0F +
+                                        draw.FloatUniforms[rows.FirstRow + 1U][1] * 17.0F +
+                                        draw.FloatUniforms[rows.FirstRow + 1U][3] * 19.0F) *
                                        100.0F))};
                     if (std::find(seen.begin(), seen.end(), key) == seen.end() && seen.size() < 200U) {
                         seen.push_back(key);
@@ -4812,7 +4831,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                      key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], key[8], key[9],
                                      static_cast<unsigned>(dumped.VertexInput.VertexCount));
                         for (unsigned row = 0; row < 4U; ++row) {
-                            const auto& r = shader.FloatUniforms[rows.FirstRow + row];
+                            const auto& r = draw.FloatUniforms[rows.FirstRow + row];
                             std::fprintf(stderr, "    row %u: %.4f %.4f %.4f %.4f\n", row, r[0], r[1], r[2], r[3]);
                         }
                     }

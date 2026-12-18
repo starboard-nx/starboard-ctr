@@ -2058,13 +2058,10 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
     return true;
 }
 
-[[gnu::noinline]] bool Sm3dlNativePicaFrontend::SubmitDrawTriggerFast(
+void Sm3dlNativePicaFrontend::MaterializeDrawPacketSource(
     uint32_t commandListAddress, uint32_t valueOffset, bool indexed,
     std::span<const Sm3dlPicaCommandListCompositionSpan> compositionSpans,
-    std::string* error) {
-    if (mPacketSink->ShouldDropDrawEarly(mPicaRegisters)) {
-        return true;
-    }
+    Sm3dlPicaDrawPacketSource& outSource) {
     if (!mLightingLuts->ContentHashAvailable || !mPendingLutRuns.empty()) {
         HashLightingLuts();
     }
@@ -2139,8 +2136,6 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
         case Sm3dlPicaCompositionLayer::Unknown:
             break;
     }
-    mRegisterWriter.SnapshotInto(mPicaRegisters, mDirtyRegisterPagesMask,
-                                 mPagedRegisters);
     mVertexFloatWriter.SnapshotInto(mVertexFloatUniforms,
                                     mDirtyVertexFloatPagesMask,
                                     mVertexShader.FloatUniforms);
@@ -2157,7 +2152,7 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
             : nullptr;
     const Sm3dlPicaDefaultAttributesState& defaultAttrsSnapshot =
         SnapshotDefaultAttributes();
-    const Sm3dlPicaDrawPacketSource source{
+    outSource = Sm3dlPicaDrawPacketSource{
         commandListAddress,
         valueOffset,
         domain,
@@ -2177,7 +2172,57 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
         &mDefaultAttributes,
         &defaultAttrsSnapshot,
     };
-    return mPacketSink->SubmitDrawPacketSource(source, error);
+}
+
+[[gnu::noinline]] bool Sm3dlNativePicaFrontend::SubmitDrawTriggerFast(
+    uint32_t commandListAddress, uint32_t valueOffset, bool indexed,
+    std::span<const Sm3dlPicaCommandListCompositionSpan> compositionSpans,
+    std::string* error) {
+    if (mPacketSink->ShouldDropDrawEarly(mPicaRegisters)) {
+        return true;
+    }
+    mRegisterWriter.SnapshotInto(mPicaRegisters, mDirtyRegisterPagesMask,
+                                 mPagedRegisters);
+    struct LazyDrawContext {
+        Sm3dlNativePicaFrontend* Frontend = nullptr;
+        uint32_t CommandListAddress = 0;
+        uint32_t ValueOffset = 0;
+        bool Indexed = false;
+        std::span<const Sm3dlPicaCommandListCompositionSpan> CompositionSpans;
+        bool Materialized = false;
+        Sm3dlPicaDrawPacketSource Source{};
+
+        static const Sm3dlPicaDrawPacketSource& Materialize(void* raw) {
+            auto& ctx = *static_cast<LazyDrawContext*>(raw);
+            if (!ctx.Materialized) {
+                ctx.Frontend->MaterializeDrawPacketSource(
+                    ctx.CommandListAddress, ctx.ValueOffset, ctx.Indexed,
+                    ctx.CompositionSpans, ctx.Source);
+                ctx.Materialized = true;
+            }
+            return ctx.Source;
+        }
+    };
+    LazyDrawContext ctx{
+        this,
+        commandListAddress,
+        valueOffset,
+        indexed,
+        compositionSpans,
+        false,
+        {},
+    };
+    const Sm3dlPicaLazyDrawSource lazy{
+        indexed,
+        &mPicaRegisters,
+        &mPagedRegisters,
+        &mVertexShader,
+        &mVertexFloatUniforms,
+        &mDefaultAttributes,
+        &LazyDrawContext::Materialize,
+        &ctx,
+    };
+    return mPacketSink->SubmitLazyDrawPacketSource(lazy, error);
 }
 
 bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
@@ -2669,91 +2714,73 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
             pendingJumpChannel = id - kPicaCommandBufferJump0;
         }
         if (id == kPicaTriggerDraw || id == kPicaTriggerDrawIndexed) {
-            if (!mLightingLuts->ContentHashAvailable ||
-                !mPendingLutRuns.empty()) {
-                HashLightingLuts();
-            }
-            const auto* metadata = resolveComposition(offsetWords);
-            auto composition =
-                metadata != nullptr
-                    ? metadata->Attribution
-                    : (mCommandListCompositionDomain ==
-                               Sm3dlPicaCompositionDomain::Ui
-                           ? Sm3dlPicaCompositionAttribution{
-                                 Sm3dlPicaCompositionLayer::Ui,
-                                 Sm3dlPicaCompositionProvenance::
-                                     NativeUiLifecycle,
-                                 0U, 0U}
-                           : Sm3dlPicaCompositionAttribution{});
-            if (composition.TemporalIdentity.Available()) {
-                const uint64_t address = uint64_t{commandListAddress} +
-                                         uint64_t{offsetWords} * 4U;
-                if (metadata == nullptr ||
-                    composition.TemporalPacketBeginAddress == 0 ||
-                    address < composition.TemporalPacketBeginAddress ||
-                    address >= metadata->EndAddress) {
-                    composition.TemporalIdentity = {};
-                } else {
-                    composition.TemporalIdentity.Slot +=
-                        address - composition.TemporalPacketBeginAddress;
-                }
-            }
-            composition.TemporalPacketBeginAddress = 0;
-            auto domain = mCommandListCompositionDomain;
-            switch (composition.Layer) {
-                case Sm3dlPicaCompositionLayer::OpaqueWorld:
-                case Sm3dlPicaCompositionLayer::TransparentWorld:
-                case Sm3dlPicaCompositionLayer::Atmosphere:
-                    domain = Sm3dlPicaCompositionDomain::Scene;
-                    break;
-                case Sm3dlPicaCompositionLayer::Ui:
-                    domain = Sm3dlPicaCompositionDomain::Ui;
-                    break;
-                case Sm3dlPicaCompositionLayer::Unknown:
-                    break;
-            }
-            mRegisterWriter.SnapshotInto(mPicaRegisters,
-                                         mDirtyRegisterPagesMask,
-                                         mPagedRegisters);
-            mVertexFloatWriter.SnapshotInto(mVertexFloatUniforms,
-                                            mDirtyVertexFloatPagesMask,
-                                            mVertexShader.FloatUniforms);
-            if (!mGeometryShaderMirrored) {
-                mGeometryFloatWriter.SnapshotInto(
-                    mGeometryFloatUniforms, mDirtyGeometryFloatPagesMask,
-                    mGeometryShader.FloatUniforms);
-            }
-            const Sm3dlPicaShaderState& geometryShader =
-                mGeometryShaderMirrored ? mVertexShader : mGeometryShader;
-            const Sm3dlPicaDefaultAttributesState& defaultAttrsSnapshot =
-                SnapshotDefaultAttributes();
             if (mInPlaceDrawPackets && !mDiagnosticHistoryEnabled &&
                 mPacketSink != nullptr) {
-                Sm3dlPicaDrawPacketSource source;
-                source.CommandListAddress = commandListAddress;
-                source.CommandListOffsetWords = offsetWords;
-                source.CompositionDomain = domain;
-                source.Composition = composition;
-                if (metadata != nullptr &&
-                    domain == Sm3dlPicaCompositionDomain::Scene) {
-                    source.SharedLightBinding = ResolveSpanLightBinding(metadata);
-                }
-                source.Indexed = id == kPicaTriggerDrawIndexed;
-                source.Registers = &mPicaRegisters;
-                source.PagedRegisters = &mPagedRegisters;
-                source.VertexShader = &mVertexShader;
-                source.VertexFloatUniforms = &mVertexFloatUniforms;
-                source.GeometryShader = &geometryShader;
-                source.FogLut = &mFogLut;
-                source.ProcTexLuts = &mProcTexLuts;
-                source.LightingLutsRef = &mLightingLuts;
-                source.DefaultAttributes = &mDefaultAttributes;
-                source.DefaultAttributesSnapshot = &defaultAttrsSnapshot;
-                if (!mPacketSink->SubmitDrawPacketSource(source, error)) {
+                if (!SubmitDrawTriggerFast(commandListAddress, offsetWords,
+                                           id == kPicaTriggerDrawIndexed,
+                                           compositionSpans, error)) {
                     return false;
                 }
                 drawSubmitted = true;
             } else {
+                if (!mLightingLuts->ContentHashAvailable ||
+                    !mPendingLutRuns.empty()) {
+                    HashLightingLuts();
+                }
+                const auto* metadata = resolveComposition(offsetWords);
+                auto composition =
+                    metadata != nullptr
+                        ? metadata->Attribution
+                        : (mCommandListCompositionDomain ==
+                                   Sm3dlPicaCompositionDomain::Ui
+                               ? Sm3dlPicaCompositionAttribution{
+                                     Sm3dlPicaCompositionLayer::Ui,
+                                     Sm3dlPicaCompositionProvenance::
+                                         NativeUiLifecycle,
+                                     0U, 0U}
+                               : Sm3dlPicaCompositionAttribution{});
+                if (composition.TemporalIdentity.Available()) {
+                    const uint64_t address = uint64_t{commandListAddress} +
+                                             uint64_t{offsetWords} * 4U;
+                    if (metadata == nullptr ||
+                        composition.TemporalPacketBeginAddress == 0 ||
+                        address < composition.TemporalPacketBeginAddress ||
+                        address >= metadata->EndAddress) {
+                        composition.TemporalIdentity = {};
+                    } else {
+                        composition.TemporalIdentity.Slot +=
+                            address - composition.TemporalPacketBeginAddress;
+                    }
+                }
+                composition.TemporalPacketBeginAddress = 0;
+                auto domain = mCommandListCompositionDomain;
+                switch (composition.Layer) {
+                    case Sm3dlPicaCompositionLayer::OpaqueWorld:
+                    case Sm3dlPicaCompositionLayer::TransparentWorld:
+                    case Sm3dlPicaCompositionLayer::Atmosphere:
+                        domain = Sm3dlPicaCompositionDomain::Scene;
+                        break;
+                    case Sm3dlPicaCompositionLayer::Ui:
+                        domain = Sm3dlPicaCompositionDomain::Ui;
+                        break;
+                    case Sm3dlPicaCompositionLayer::Unknown:
+                        break;
+                }
+                mRegisterWriter.SnapshotInto(mPicaRegisters,
+                                             mDirtyRegisterPagesMask,
+                                             mPagedRegisters);
+                mVertexFloatWriter.SnapshotInto(mVertexFloatUniforms,
+                                                mDirtyVertexFloatPagesMask,
+                                                mVertexShader.FloatUniforms);
+                if (!mGeometryShaderMirrored) {
+                    mGeometryFloatWriter.SnapshotInto(
+                        mGeometryFloatUniforms, mDirtyGeometryFloatPagesMask,
+                        mGeometryShader.FloatUniforms);
+                }
+                const Sm3dlPicaShaderState& geometryShader =
+                    mGeometryShaderMirrored ? mVertexShader : mGeometryShader;
+                const Sm3dlPicaDefaultAttributesState& defaultAttrsSnapshot =
+                    SnapshotDefaultAttributes();
                 Sm3dlPicaDrawPacket draw(
                     commandListAddress, offsetWords, domain, composition,
                     id == kPicaTriggerDrawIndexed, mPagedRegisters,

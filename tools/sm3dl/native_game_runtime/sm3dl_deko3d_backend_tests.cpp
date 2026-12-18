@@ -1268,6 +1268,23 @@ void TestEarlySubmit() {
   Require(EffectiveEarlySubmitDraws(0U, true) == kEarlySubmitDefaultDraws, "turned from off: default part size");
   Require(EffectiveEarlySubmitDraws(40U, true) == 0U, "turned from on: off");
 
+  // Adaptive early-submit cadence: first kick at perPart (64), subsequent
+  // kicks at 2*perPart (128), skipping kicks within perPart/2 of previous end.
+  Require(!ShouldSubmitEarlyScenePart(0U, 64U, 64U, 0U, 200U), "disabled early submit never kicks");
+  Require(!ShouldSubmitEarlyScenePart(64U, 63U, 63U, 0U, 204U), "below first threshold does not kick");
+  Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 204U), "first part kicks at perPart (64)");
+  Require(!ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U), "second part waits for 2*perPart (128)");
+  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 128U, 1U, 204U),
+          "kick within perPart/2 of previous frame end is skipped");
+  Require(ShouldSubmitEarlyScenePart(64U, 192U, 128U, 1U, 380U),
+          "second part kicks at 2*perPart when plenty of draws remain");
+  Require(!ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 80U),
+          "first kick skipped when previous frame ended shortly after perPart");
+  Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 0U),
+          "first frame with unknown previous count still kicks at perPart");
+  Require(!ShouldSubmitEarlyScenePart(64U, 1000U, 128U, kEarlySubmitMaxPartsPerFrame, 2000U),
+          "respects max parts per frame cap");
+
   // No marks: everything is draws.
   {
     const GpuSceneSplit split = SplitGpuScene(100U, 1100U, {});

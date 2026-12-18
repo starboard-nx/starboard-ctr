@@ -332,16 +332,20 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
         mDrawsPreviousFrame = mDrawsThisFrame;
         mDrawsThisFrame = 0U;
         mDrawsSincePart = 0U;
+        mPartsSubmittedThisFrame = 0U;
     }
     ++mDrawsThisFrame;
     const uint32_t perPart = Deko3d::EarlySubmitPartDraws(mFrameEffectiveEarlySubmitDraws, mDrawsPreviousFrame);
     if (perPart == 0U || mDevice.SyncCheck()) {
         return; // off, or the sync check submits after every operation itself
     }
-    if (++mDrawsSincePart < perPart) {
+    ++mDrawsSincePart;
+    if (!Deko3d::ShouldSubmitEarlyScenePart(perPart, mDrawsThisFrame, mDrawsSincePart, mPartsSubmittedThisFrame,
+                                            mDrawsPreviousFrame)) {
         return;
     }
     mDrawsSincePart = 0U;
+    ++mPartsSubmittedThisFrame;
     // The run of draws goes on after the part: its kind is kept.
     mDevice.SubmitScenePart(mDrawRunStencil ? Deko3d::Device::GpuMark::Stencil : Deko3d::Device::GpuMark::Draws);
 }

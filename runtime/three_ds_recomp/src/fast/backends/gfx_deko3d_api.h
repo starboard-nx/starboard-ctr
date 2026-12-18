@@ -418,6 +418,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // draws recorded since the last part, and the device frame they belong to.
     uint32_t mEarlySubmitDraws = 0;
     uint32_t mDrawsSincePart = 0;
+    uint32_t mPartsSubmittedThisFrame = 0;
     uint32_t mDrawsThisFrame = 0;     // recorded draws of the frame mPartFrame
     uint32_t mDrawsPreviousFrame = 0; // and of the frame before it (the parts' spacing)
     uint64_t mPartFrame = ~uint64_t{0};

@@ -904,6 +904,28 @@ constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 12U;
     return std::max(configured, spread);
 }
 
+// Decides whether to submit the current partial scene to the GPU. The first
+// part kicks at `perPart` draws so the GPU begins work early; subsequent parts
+// double the batch interval (2 * perPart) to cut Horizon OS nvgpu IOCTL
+// overhead once the GPU is busy, and any kick within `perPart / 2` draws of
+// the previous frame's end is skipped so the final submit carries the tail.
+[[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(uint32_t perPart, uint32_t drawsThisFrame,
+                                                        uint32_t drawsSincePart,
+                                                        uint32_t partsSubmittedThisFrame,
+                                                        uint32_t previousFrameDraws) noexcept {
+    if (perPart == 0U || partsSubmittedThisFrame >= kEarlySubmitMaxPartsPerFrame) {
+        return false;
+    }
+    const uint32_t threshold = partsSubmittedThisFrame == 0U ? perPart : (perPart * 2U);
+    if (drawsSincePart < threshold) {
+        return false;
+    }
+    if (previousFrameDraws > 0U && drawsThisFrame + (perPart / 2U) >= previousFrameDraws) {
+        return false;
+    }
+    return true;
+}
+
 // A GPU timestamp inside a frame's scene: taken when the work recorded
 // before it has finished, labelled with the kind of work that was.
 struct GpuSceneMark {

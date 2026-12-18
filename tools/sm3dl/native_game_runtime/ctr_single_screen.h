@@ -382,6 +382,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool SubmitDrawPacket(const Sm3dlPicaDrawPacket& packet, std::string* error = nullptr) override;
     bool SubmitDrawPacketSource(const Sm3dlPicaDrawPacketSource& source,
                                 std::string* error = nullptr) override;
+    bool SubmitLazyDrawPacketSource(const Sm3dlPicaLazyDrawSource& lazy,
+                                    std::string* error = nullptr) override;
     bool SubmitInterruptAfterGpuWork(Sm3dlPicaInterruptId interrupt,
                                      std::string* error = nullptr) override;
     bool SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer, bool* deferredToGpu,
@@ -592,7 +594,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::optional<CameraRows> mLeftCamera;
     std::optional<CameraRows> mRightCamera;
     std::optional<CameraRows> mStereoOffset;
-    void CaptureStereoCamera(const Sm3dlPicaShaderState& shader, const std::array<uint32_t, 0x300>& registers);
+    void CaptureStereoCamera(const std::array<std::array<float, 4>, 96>& floats,
+                             const std::array<uint32_t, 0x300>& registers);
 #if !defined(__SWITCH__)
     void DumpParticleRows(const DrawView& draw);
 #endif

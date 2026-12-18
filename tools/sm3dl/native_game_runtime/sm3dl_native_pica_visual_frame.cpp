@@ -1734,6 +1734,49 @@ double NormalizedVertexUniformDeltaMasked(
     return maximum;
 }
 
+inline void HashByteSpanFast(uint64_t& hash, std::span<const uint8_t> bytes) noexcept {
+    constexpr uint64_t kMul1 = 0x9E3779B97F4A7C15ULL;
+    constexpr uint64_t kMul2 = 0xBF58476D1CE4E5B9ULL;
+    constexpr uint64_t kMul3 = 0x94D049BB133111EBULL;
+    const size_t size = bytes.size();
+    hash = (hash ^ size) * kMul1;
+    const uint8_t* p = bytes.data();
+    size_t remaining = size;
+    if (remaining >= 32U) {
+        uint64_t h0 = hash;
+        uint64_t h1 = hash ^ kMul2;
+        uint64_t h2 = hash ^ kMul3;
+        uint64_t h3 = hash ^ (kMul1 ^ kMul2);
+        do {
+            uint64_t w0 = 0U, w1 = 0U, w2 = 0U, w3 = 0U;
+            std::memcpy(&w0, p, 8U);
+            std::memcpy(&w1, p + 8U, 8U);
+            std::memcpy(&w2, p + 16U, 8U);
+            std::memcpy(&w3, p + 24U, 8U);
+            h0 = (h0 ^ w0) * kMul1;
+            h1 = (h1 ^ w1) * kMul2;
+            h2 = (h2 ^ w2) * kMul3;
+            h3 = (h3 ^ w3) * kMul1;
+            p += 32U;
+            remaining -= 32U;
+        } while (remaining >= 32U);
+        hash = ((h0 ^ (h1 >> 17U)) * kMul2) ^ ((h2 ^ (h3 >> 19U)) * kMul3);
+    }
+    while (remaining >= 8U) {
+        uint64_t w = 0U;
+        std::memcpy(&w, p, 8U);
+        hash = (hash ^ w) * kMul1;
+        p += 8U;
+        remaining -= 8U;
+    }
+    if (remaining != 0U) {
+        uint64_t tail = 0U;
+        std::memcpy(&tail, p, remaining);
+        hash = (hash ^ tail) * kMul2;
+    }
+    hash ^= hash >> 29U;
+}
+
 uint64_t ComputeStructuralDrawIdentity(
     const Sm3dlPicaVulkanDrawPlan& plan) {
     uint64_t hash = kFnvOffset;
@@ -1796,9 +1839,7 @@ uint64_t ComputeStructuralDrawIdentity(
         HashValue(hash, attribute.ComponentCount);
         HashValue(hash, attribute.ByteOffset);
     }
-    for (const uint8_t byte : plan.ResolvedIndexBytes()) {
-      HashValue(hash, byte);
-    }
+    HashByteSpanFast(hash, plan.ResolvedIndexBytes());
     for (const auto& texture : plan.Textures) {
         HashValue(hash, texture.Slot);
         HashValue(hash, texture.State.Enabled);
@@ -2126,9 +2167,7 @@ uint64_t ComputeDynamicFlatDrawIdentity(const Sm3dlPicaVulkanDrawPlan& plan) {
         HashValue(hash, attribute.ComponentCount);
         HashValue(hash, attribute.ByteOffset);
     }
-    for (const uint8_t byte : plan.ResolvedIndexBytes()) {
-        HashValue(hash, byte);
-    }
+    HashByteSpanFast(hash, plan.ResolvedIndexBytes());
     for (const auto& texture : plan.Textures) {
         HashValue(hash, texture.Slot);
         HashValue(hash, texture.State.Enabled);
