@@ -1667,6 +1667,303 @@ int main() {
                         fbRt.FrameCount == 912U,
                     "v4 fallback load did not restore mismatched region layout");
         }
+
+        // Compact v4: immutable read-only region omission + hash64 verification,
+        // async background flush, and 1-slot hot in-memory compressed cache.
+        {
+            const auto compactRoot = root / "compact_v4";
+            std::filesystem::create_directories(compactRoot);
+            const auto roPath = compactRoot / "compact-ro.sm3dlsav";
+            const auto asyncPath = compactRoot / "async-flush.sm3dlsav";
+
+            // Pseudo-random incompressible 64 KiB read-only .text segment so
+            // omitting it produces an unmistakably smaller compressed file.
+            std::vector<uint8_t> roBytes(0x10000U);
+            uint32_t prng = 0x13579BDFU;
+            for (auto& b : roBytes) {
+                prng ^= prng << 13U;
+                prng ^= prng >> 17U;
+                prng ^= prng << 5U;
+                b = static_cast<uint8_t>(prng & 0xFFU);
+            }
+
+            Sm3dlNativePicaFrontend roFrontend;
+            NativeA32CtrHostConfig roHostConfig;
+            roHostConfig.LinearHeapBaseAddress = 0x00200000U;
+            roHostConfig.LinearHeapSize = 0x10000U;
+            roHostConfig.HeapBaseAddress = 0x00400000U;
+            roHostConfig.HeapSize = 0x1000U;
+            roHostConfig.PicaFrontend = &roFrontend;
+            NativeA32CtrHostServices roHost(roHostConfig);
+            NativeA32Process roProcess(v4Registry, roHost);
+            Require(roProcess.MapRegion(
+                        {"ro_text", 0x00100000U, roBytes.size(), false, true,
+                         roBytes},
+                        &error),
+                    error);
+            Require(roProcess.MapRegion(
+                        {"rw_heap", 0x00200000U, 0x10000U, true, false, {}},
+                        &error),
+                    error);
+            // Host-updated read-only shared memory (like shared_memory:hid) is
+            // non-writable to the guest yet mutates on every input sample; it
+            // must NEVER be omitted under kStateV4FlagSkipReadOnlyRegions.
+            Require(roProcess.MapRegion(
+                        {"shared_memory:hid", 0x10000000U, 0x2000U, false,
+                         false, {}},
+                        &error),
+                    error);
+            Require(roProcess.CreatePrimaryThread(primaryCfg, &error), error);
+            roProcess.PrimaryThreadState().r[4] = 0x1234ABCDU;
+            Require(roProcess.Memory().Write32(0x00200100U, 0xA1B2C3D4U),
+                    "seed rw_heap word");
+            Require(roProcess.Memory().WriteHost<uint32_t>(0x10000040U,
+                                                           0x55AA1234U),
+                    "seed host-mutable shared_memory:hid word");
+
+            Sm3dlPicaPhysicalMemoryView roPicaMemory(
+                roProcess.Memory(), {{0x20000000U, 0x00200000U, 0x10000U}});
+            Sm3dlNativePicaSubmissionQueue roSubmission(roPicaMemory, true);
+            NativeA32DspHle roDsp({{0x20000000U, 0x00200000U, 0x10000U}});
+
+            NativeA32SavestateRuntimeState roRuntime;
+            roRuntime.FrameCount = 321U;
+            roRuntime.GameplayClockAvailable = true;
+            roRuntime.GameplayTiming = GameplayTimingMode::Native30Interpolated;
+            roRuntime.GameplayClock = {10U, 5.0, 6.0};
+
+            // 1. Save with read-only region skipped (Flags == 3, file much
+            // smaller than the 64 KiB incompressible ro_text payload).
+            NativeA32SavestateIoResult roSaveIo;
+            Require(SaveNativeA32StateFastStreaming(
+                        roPath, compatibility, roRuntime, roProcess, roHost,
+                        roFrontend, roSubmission, roDsp, &roSaveIo, &error),
+                    "compact v4 save failed: " + error);
+            const auto roFileBytes = readBin(roPath);
+            Require(readWordLe(roFileBytes, 8U, 4U) == 4U &&
+                        readWordLe(roFileBytes, 16U, 4U) == 3U &&
+                        roFileBytes.size() < 0x8000U,
+                    "compact v4 must set SkipReadOnlyRegions flag and omit 64 KiB RO bytes");
+
+            // ReadNativeA32StateDocument preserves read_only_omitted + hash64.
+            {
+                nlohmann::json roDoc;
+                Require(ReadNativeA32StateDocument(roPath, roDoc, nullptr,
+                                                   &error),
+                        "ReadNativeA32StateDocument on compact v4 failed: " +
+                            error);
+                const auto& regions = roDoc.at("process").at("memory").at("regions");
+                bool foundOmitted = false;
+                bool hidStored = false;
+                for (const auto& r : regions) {
+                    if (r.at("base_address").get<uint32_t>() == 0x00100000U) {
+                        foundOmitted =
+                            r.value("read_only_omitted", false) &&
+                            r.at("stored_bytes").get<uint64_t>() == 0U &&
+                            r.at("region_hash64").get<uint64_t>() != 0U;
+                    }
+                    if (r.at("base_address").get<uint32_t>() == 0x10000000U) {
+                        hidStored = !r.value("read_only_omitted", false);
+                    }
+                }
+                Require(foundOmitted && hidStored,
+                        "compact v4 must omit ro_text with hash64 while keeping shared_memory:hid");
+            }
+
+            // 2. Hot-cache hit immediately after Save, cold load after Clear,
+            // and hot-cache hit again after cold load, even after host mutates
+            // read-only shared_memory:hid between save and load.
+            Require(roProcess.Memory().Write32(0x00200100U, 0x0U) &&
+                        roProcess.Memory().WriteHost<uint32_t>(0x10000040U,
+                                                               0x99887766U),
+                    "dirty rw_heap and shared_memory:hid before hot load");
+            roProcess.PrimaryThreadState().r[4] = 0U;
+            NativeA32SavestateRuntimeState loadedRt;
+            NativeA32SavestateIoResult hotLoadIo;
+            Require(LoadNativeA32State(
+                        roPath, compatibility, loadedRt, roProcess, roHost,
+                        roFrontend, roSubmission, roDsp, &hotLoadIo, &error),
+                    "compact v4 hot load failed: " + error);
+            uint32_t rwWord = 0U;
+            uint32_t hidWord = 0U;
+            std::vector<uint8_t> roCheck(roBytes.size());
+            Require(hotLoadIo.HotCacheHit &&
+                        roProcess.Memory().Read32(0x00200100U, &rwWord) &&
+                        rwWord == 0xA1B2C3D4U &&
+                        roProcess.Memory().Read32(0x10000040U, &hidWord) &&
+                        hidWord == 0x55AA1234U &&
+                        roProcess.Memory().ReadBytes(0x00100000U, roCheck) &&
+                        roCheck == roBytes &&
+                        roProcess.PrimaryThreadState().r[4] == 0x1234ABCDU &&
+                        loadedRt.FrameCount == 321U,
+                    "compact v4 hot-cache load did not restore exact state");
+
+            ClearHotSavestateCache();
+            Require(roProcess.Memory().Write32(0x00200100U, 0xDEADBEEFU) &&
+                        roProcess.Memory().WriteHost<uint32_t>(0x10000040U,
+                                                               0x11223344U),
+                    "dirty rw_heap and shared_memory:hid before cold load");
+            NativeA32SavestateIoResult coldLoadIo;
+            Require(LoadNativeA32State(
+                        roPath, compatibility, loadedRt, roProcess, roHost,
+                        roFrontend, roSubmission, roDsp, &coldLoadIo, &error) &&
+                        !coldLoadIo.HotCacheHit &&
+                        roProcess.Memory().Read32(0x00200100U, &rwWord) &&
+                        rwWord == 0xA1B2C3D4U &&
+                        roProcess.Memory().Read32(0x10000040U, &hidWord) &&
+                        hidWord == 0x55AA1234U,
+                    "compact v4 cold load after cache clear failed");
+
+            // Next load of same path must hit the cache populated by cold load.
+            NativeA32SavestateIoResult secondHotIo;
+            Require(LoadNativeA32State(
+                        roPath, compatibility, loadedRt, roProcess, roHost,
+                        roFrontend, roSubmission, roDsp, &secondHotIo, &error) &&
+                        secondHotIo.HotCacheHit,
+                    "second load of compact v4 must hit hot cache");
+
+            // Modifying file on disk (size change) must invalidate hot cache.
+            {
+                auto truncated = roFileBytes;
+                truncated.pop_back();
+                writeBin(roPath, truncated);
+                NativeA32SavestateRuntimeState badRt;
+                NativeA32SavestateIoResult badIo;
+                std::string badErr;
+                Require(!LoadNativeA32State(
+                            roPath, compatibility, badRt, roProcess, roHost,
+                            roFrontend, roSubmission, roDsp, &badIo, &badErr) &&
+                            !badIo.HotCacheHit,
+                        "modified savestate file must invalidate hot cache");
+                writeBin(roPath, roFileBytes);
+            }
+
+            // 3. Mismatched dynamic region layout still preserves matching RO
+            // region bytes via PrepareInPlaceRestore.
+            {
+                Sm3dlNativePicaFrontend extraFrontend;
+                NativeA32CtrHostServices extraHost(roHostConfig);
+                NativeA32Process extraProcess(v4Registry, extraHost);
+                Require(extraProcess.MapRegion(
+                            {"ro_text", 0x00100000U, roBytes.size(), false,
+                             true, roBytes},
+                            &error) &&
+                            extraProcess.MapRegion(
+                                {"extra_dyn", 0x00800000U, 0x2000U, true, false,
+                                 {}},
+                                &error),
+                        error);
+                Sm3dlPicaPhysicalMemoryView extraPicaMem(
+                    extraProcess.Memory(),
+                    {{0x20000000U, 0x00200000U, 0x10000U}});
+                Sm3dlNativePicaSubmissionQueue extraSub(extraPicaMem, true);
+                NativeA32DspHle extraDsp(
+                    {{0x20000000U, 0x00200000U, 0x10000U}});
+                NativeA32SavestateRuntimeState extraRt;
+                Require(LoadNativeA32State(
+                            roPath, compatibility, extraRt, extraProcess,
+                            extraHost, extraFrontend, extraSub, extraDsp,
+                            nullptr, &error),
+                        "compact v4 mismatched-layout load failed: " + error);
+                std::vector<uint8_t> extraRoCheck(roBytes.size());
+                uint32_t extraRwWord = 0U;
+                Require(extraProcess.Memory().ReadBytes(0x00100000U,
+                                                        extraRoCheck) &&
+                            extraRoCheck == roBytes &&
+                            extraProcess.Memory().Read32(0x00200100U,
+                                                         &extraRwWord) &&
+                            extraRwWord == 0xA1B2C3D4U,
+                        "compact v4 mismatched-layout load lost RO or RW bytes");
+            }
+
+            // 4. Tampered read-only region in target process must be rejected
+            // in Pass 1 BEFORE mutating writable RAM or calling BeforeRestore.
+            {
+                auto tamperedRo = roBytes;
+                tamperedRo[1234U] ^= 0xFFU;
+                Sm3dlNativePicaFrontend badFrontend;
+                NativeA32CtrHostServices badHost(roHostConfig);
+                NativeA32Process badProcess(v4Registry, badHost);
+                Require(badProcess.MapRegion(
+                            {"ro_text", 0x00100000U, tamperedRo.size(), false,
+                             true, tamperedRo},
+                            &error) &&
+                            badProcess.MapRegion(
+                                {"rw_heap", 0x00200000U, 0x10000U, true, false,
+                                 {}},
+                                &error) &&
+                            badProcess.Memory().Write32(0x00200100U,
+                                                        0x55667788U),
+                        error);
+                Sm3dlPicaPhysicalMemoryView badPicaMem(
+                    badProcess.Memory(),
+                    {{0x20000000U, 0x00200000U, 0x10000U}});
+                Sm3dlNativePicaSubmissionQueue badSub(badPicaMem, true);
+                NativeA32DspHle badDsp({{0x20000000U, 0x00200000U, 0x10000U}});
+                bool beforeCalled = false;
+                NativeA32SavestateLoadHooks guardHooks;
+                guardHooks.BeforeRestore =
+                    [&](const NativeA32SavestateRuntimeState&, std::string*) {
+                        beforeCalled = true;
+                        return true;
+                    };
+                NativeA32SavestateRuntimeState badRt;
+                std::string hashErr;
+                uint32_t sentinelWord = 0U;
+                Require(!LoadNativeA32State(
+                            roPath, compatibility, badRt, badProcess, badHost,
+                            badFrontend, badSub, badDsp, nullptr, &hashErr,
+                            &guardHooks) &&
+                            !beforeCalled &&
+                            badProcess.Memory().Read32(0x00200100U,
+                                                       &sentinelWord) &&
+                            sentinelWord == 0x55667788U,
+                        "compact v4 tampered read-only region must be rejected before mutation");
+            }
+
+            // 5. Async background save flush: mutate live RAM immediately after
+            // async capture returns, then load directly (joins worker + hits
+            // hot cache) and verify pre-mutation RAM is restored bit-exact.
+            Require(roProcess.Memory().Write32(0x00200100U, 0x778899AAU),
+                    "seed rw_heap for async save");
+            roProcess.PrimaryThreadState().r[4] = 0xFEEDFACEU;
+            roRuntime.FrameCount = 777U;
+            NativeA32SavestateIoResult asyncSaveIo;
+            Require(SaveNativeA32StateFastStreamingAsync(
+                        asyncPath, compatibility, roRuntime, roProcess, roHost,
+                        roFrontend, roSubmission, roDsp, &asyncSaveIo, &error),
+                    "async v4 save start failed: " + error);
+            // Immediately overwrite live guest RAM while background worker is
+            // compressing and writing to disk.
+            Require(roProcess.Memory().Write32(0x00200100U, 0x11111111U),
+                    "mutate live RAM right after async save returned");
+            roProcess.PrimaryThreadState().r[4] = 0x22222222U;
+
+            std::string joinErr;
+            Require(JoinPendingAsyncSavestate(&joinErr),
+                    "async savestate worker failed: " + joinErr);
+            bool completedOk = false;
+            std::string completedErr;
+            Require(ConsumeAsyncSavestateCompleted(&completedOk,
+                                                   &completedErr) &&
+                        completedOk &&
+                        !ConsumeAsyncSavestateCompleted(),
+                    "ConsumeAsyncSavestateCompleted must report completion once");
+
+            NativeA32SavestateRuntimeState asyncRestoredRt;
+            NativeA32SavestateIoResult asyncLoadIo;
+            Require(LoadNativeA32State(
+                        asyncPath, compatibility, asyncRestoredRt, roProcess,
+                        roHost, roFrontend, roSubmission, roDsp, &asyncLoadIo,
+                        &error),
+                    "async v4 load failed: " + error);
+            Require(asyncLoadIo.HotCacheHit &&
+                        roProcess.Memory().Read32(0x00200100U, &rwWord) &&
+                        rwWord == 0x778899AAU &&
+                        roProcess.PrimaryThreadState().r[4] == 0xFEEDFACEU &&
+                        asyncRestoredRt.FrameCount == 777U,
+                    "async v4 roundtrip did not isolate snapshot or populate hot cache");
+        }
     }
 
     std::filesystem::remove_all(root, cleanupError);

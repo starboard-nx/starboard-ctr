@@ -15,16 +15,19 @@
 #include "sm3dl_native_settings_menu.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace Sm3dlNativeGame {
 class NativeControlConfigRuntime;
 class SavestateLibrary;
+struct CtrMiiSelectorRequest;
 } // namespace Sm3dlNativeGame
 
 namespace Sm3dlNativeGame::SettingsMenuRuntime {
@@ -91,13 +94,13 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
 void DrawTouchFocusHighlight(uint32_t width,
                              uint32_t height,
                              float presentedWidth,
-                             CtrLowerScreenRect presentedRect,
-                             float strength = 1.0F,
-                             float pulseSeconds = 0.0F);
-// Native-styled bottom-right prompt showing the active Settings menu shortcut
-// combo (e.g. L3 + R3, L + R + Plus, L + R + Minus, ZL + ZR + Minus). No-op
-// when strength <= 0.01F or the Settings menu is already open.
-void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool topLeft = false);
+                             const CtrLowerScreenRect& upperBounds,
+                             float strength,
+                             bool insetBrackets = false);
+// Corner-pill prompt showing the active Settings menu shortcut combo alongside
+// the FPS counter on the bottom row. No-op when strength <= 0.01F or the
+// Settings menu or Mii picker is open.
+void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength);
 
 // The buttons behind the hints that are held now, one bit per
 // CtrButtonHintKind (1 << kind). A held button's hint is drawn pressed (light
@@ -148,6 +151,11 @@ void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart,
 [[nodiscard]] bool SavestateShortcutsOn();
 // Human-readable label of the currently configured Settings menu shortcut combo.
 [[nodiscard]] const char* MenuShortcutLabel();
+// True while every button of the configured Settings menu shortcut combo is held.
+[[nodiscard]] bool IsShortcutComboHeld(const SettingsMenu::Buttons& buttons);
+// True when the configured Settings menu shortcut uses L/R/ZL/ZR + Start/Select
+// rather than L3 + R3.
+[[nodiscard]] bool MenuShortcutUsesLRStartSelect();
 // Monotonic revision bumped whenever a live display-visible setting changes
 // (HUD size, Hide HUD, HUD overlay, Distance fog, FXAA, HD textures, etc.) so
 // the frame loop can refresh the paused background live behind Settings.
@@ -232,6 +240,19 @@ void SetSelfNroPath(const char* argv0);
 [[nodiscard]] bool ConsumeMiiEditorRequest();
 // Rebuilds the "Active Mii" row choices after returning from Switch Mii Editor.
 void RefreshMiiRows();
+
+// Switch-styled in-game Mii Picker modal (invoked when a title opens the 3DS
+// APT MiiSelector LibraryApplet). While open, HoldsGame() and HoldsInput()
+// return true and Draw() renders the centered picker modal.
+struct MiiPickerResult {
+    bool Cancelled = false;
+    std::array<uint8_t, 96> Cfsd{};
+};
+void OpenMiiPicker(const CtrMiiSelectorRequest& request);
+void CloseMiiPicker();
+[[nodiscard]] bool MiiPickerOpen();
+[[nodiscard]] std::optional<MiiPickerResult> ConsumeMiiPickerResult();
+
 // Joins any active background updater worker thread cleanly before exit.
 void Shutdown();
 

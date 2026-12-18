@@ -23,6 +23,7 @@
 #include "starboard_title_hooks.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -93,6 +94,14 @@ enum class ShortcutCombo : uint8_t {
     case ShortcutCombo::ZlZrMinus: return std::string("zl_zr_minus");
     }
     return std::nullopt;
+}
+
+// True when the configured shortcut combo uses shoulder/trigger + Start/Select
+// (L+R+Plus, L+R+Minus, or ZL+ZR+Minus) rather than L3+R3.
+[[nodiscard]] constexpr bool ShortcutComboUsesLRStartSelect(ShortcutCombo combo) noexcept {
+    return combo == ShortcutCombo::LRPlus ||
+           combo == ShortcutCombo::LRMinus ||
+           combo == ShortcutCombo::ZlZrMinus;
 }
 
 // Parses unified HD texture pack setting (0 = Off, 1 = Half, 2 = Full) while
@@ -201,6 +210,7 @@ struct Buttons {
 enum class ConfirmKind : uint8_t {
     None = 0,
     ResetRow,
+    ResetTab,
     ResetAll,
     OverwriteSavestate,
     DeleteSavestate,
@@ -314,6 +324,9 @@ class Menu {
         }
     }
     [[nodiscard]] ShortcutCombo ActiveShortcutCombo() const noexcept { return mShortcutCombo; }
+    [[nodiscard]] bool ShortcutUsesLRStartSelect() const noexcept {
+        return ShortcutComboUsesLRStartSelect(mShortcutCombo);
+    }
     [[nodiscard]] bool IsComboHeld(const Buttons& buttons) const noexcept {
         switch (mShortcutCombo) {
         case ShortcutCombo::L3R3:      return buttons.L3 && buttons.R3;
@@ -322,6 +335,15 @@ class Menu {
         case ShortcutCombo::ZlZrMinus: return buttons.ZL && buttons.ZR && buttons.Minus;
         }
         return buttons.L3 && buttons.R3;
+    }
+    [[nodiscard]] bool AnyComboButtonHeld(const Buttons& buttons) const noexcept {
+        switch (mShortcutCombo) {
+        case ShortcutCombo::L3R3:      return buttons.L3 || buttons.R3;
+        case ShortcutCombo::LRPlus:    return buttons.L || buttons.R || buttons.Plus;
+        case ShortcutCombo::LRMinus:   return buttons.L || buttons.R || buttons.Minus;
+        case ShortcutCombo::ZlZrMinus: return buttons.ZL || buttons.ZR || buttons.Minus;
+        }
+        return buttons.L3 || buttons.R3;
     }
 
     // One sample of the buttons; `seconds` since the previous sample.
@@ -352,16 +374,19 @@ class Menu {
                 mAdjustSeconds = 0.0;
                 mAdjustRepeats = 0;
             } else {
-                mReleaseWait = buttons.A || buttons.B || buttons.X || buttons.Y || combo;
+                mReleaseWait = buttons.A || buttons.B || buttons.X || buttons.Y || AnyComboButtonHeld(buttons);
                 mMoveDirection = 0;
                 mAdjustDirection = 0;
             }
             mPrevious = buttons;
             return change;
         }
-        // After closing, the game gets no input until the buttons that act
-        // in the menu are up: the B that closed it must not reach the game.
-        if (!mOpen && mReleaseWait && !buttons.A && !buttons.B && !buttons.X && !buttons.Y && !combo) {
+        // After closing, the game gets no input until every button that acts
+        // in the menu (and every constituent button of the active shortcut
+        // combo) is up: releasing L one frame before Plus must not leak Plus
+        // into Pause.
+        if (!mOpen && mReleaseWait && !buttons.A && !buttons.B && !buttons.X && !buttons.Y &&
+            !AnyComboButtonHeld(buttons)) {
             mReleaseWait = false;
         }
         if (mOpen && !mRows.empty()) {
@@ -587,6 +612,31 @@ class Menu {
         row.Current = target;
         mTouched |= RowBits(row);
         return Change{rowIndex, row.Current};
+    }
+
+    // True when at least one visible row in the active category is resettable.
+    [[nodiscard]] bool HasResettableInActiveCategory() const noexcept {
+        for (size_t i = 0U; i < mRows.size(); ++i) {
+            if (Listed(i) && mRows[i].CanReset()) return true;
+        }
+        return false;
+    }
+
+    // Resets every visible resettable row in `categoryIndex` to its default.
+    [[nodiscard]] std::vector<Change> ResetCategory(size_t categoryIndex) {
+        std::vector<Change> changes;
+        for (size_t i = 0U; i < mRows.size(); ++i) {
+            if (!ListedInCategory(i, categoryIndex) || !mRows[i].CanReset()) continue;
+            if (auto ch = ResetRow(i); ch.has_value()) {
+                changes.push_back(*ch);
+            }
+        }
+        return changes;
+    }
+
+    // Resets every visible resettable row in the currently active category.
+    [[nodiscard]] std::vector<Change> ResetActiveCategory() {
+        return ResetCategory(mActiveCategory);
     }
 
     // Resets every visible resettable row across all categories to its default.
@@ -939,6 +989,61 @@ inline constexpr int32_t kDeadzoneDefaultPercent = 0;
     row.Configured = row.Current = DeadzoneIndexForPercent(currentPercent);
     row.DefaultValue = DeadzoneIndexForPercent(kDeadzoneDefaultPercent);
     return row;
+}
+
+// Reusable Switch-style controller button mapping presets and conflict auto-swap.
+enum class ButtonMappingPreset : uint8_t {
+    Default = 0,
+    Switch3dWorld = 1,
+    Classic = 2,
+};
+
+inline constexpr size_t kButtonMappingPresetCount = 3U;
+
+[[nodiscard]] inline const char* ButtonMappingPresetLabel(ButtonMappingPreset preset) noexcept {
+    switch (preset) {
+    case ButtonMappingPreset::Default:       return "Default";
+    case ButtonMappingPreset::Switch3dWorld: return "Switch / 3D World";
+    case ButtonMappingPreset::Classic:       return "Classic";
+    }
+    return "Default";
+}
+
+[[nodiscard]] inline const char* ButtonMappingPresetDescription(ButtonMappingPreset preset) noexcept {
+    switch (preset) {
+    case ButtonMappingPreset::Default:
+        return "Standard 1:1 3DS controller layout";
+    case ButtonMappingPreset::Switch3dWorld:
+        return "Ergonomic ZL/ZR triggers for L/R actions";
+    case ButtonMappingPreset::Classic:
+        return "Swapped face buttons (A/B and X/Y)";
+    }
+    return "Standard 1:1 3DS controller layout";
+}
+
+// Assigns `newButton` to `bindings[targetIndex]`. If another entry already uses
+// `newButton`, automatically swaps that entry to receive `targetIndex`'s
+// previous button (Nintendo Switch Change Button Mapping behaviour) and returns
+// the swapped entry's index (or std::nullopt if no conflict occurred).
+template <typename ButtonT, size_t N>
+[[nodiscard]] inline std::optional<size_t> RebindWithAutoSwap(std::array<ButtonT, N>& bindings,
+                                                              size_t targetIndex,
+                                                              ButtonT newButton,
+                                                              ButtonT noneValue) noexcept {
+    if (targetIndex >= N || newButton == noneValue) return std::nullopt;
+    const ButtonT previous = bindings[targetIndex];
+    if (previous == newButton) return std::nullopt;
+    std::optional<size_t> swappedWith;
+    for (size_t i = 0U; i < N; ++i) {
+        if (i == targetIndex) continue;
+        if (bindings[i] == newButton) {
+            bindings[i] = previous;
+            swappedWith = i;
+            break;
+        }
+    }
+    bindings[targetIndex] = newButton;
+    return swappedWith;
 }
 
 } // namespace Sm3dlNativeGame::SettingsMenu

@@ -14,12 +14,43 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <string_view>
 #include <type_traits>
 
 #if defined(__SWITCH__)
 #include "sm3dl_whole_aot_asm_helpers.h"
 #include <cxxabi.h>
 #include <switch.h>
+
+#if defined(__has_include)
+#if __has_include(<zstd.h>)
+#include <zstd.h>
+#define SM3DL_ELF_LOADER_HAVE_ZSTD_HEADER 1
+#endif
+#endif
+#if !defined(SM3DL_ELF_LOADER_HAVE_ZSTD_HEADER)
+extern "C" {
+struct ZSTD_DCtx_s;
+typedef struct ZSTD_DCtx_s ZSTD_DCtx;
+typedef ZSTD_DCtx ZSTD_DStream;
+typedef struct ZSTD_inBuffer_s {
+    const void* src;
+    size_t size;
+    size_t pos;
+} ZSTD_inBuffer;
+typedef struct ZSTD_outBuffer_s {
+    void* dst;
+    size_t size;
+    size_t pos;
+} ZSTD_outBuffer;
+ZSTD_DCtx* ZSTD_createDCtx(void);
+size_t ZSTD_freeDCtx(ZSTD_DCtx* dctx);
+size_t ZSTD_decompressStream(ZSTD_DStream* zds, ZSTD_outBuffer* output, ZSTD_inBuffer* input);
+unsigned ZSTD_isError(size_t code);
+const char* ZSTD_getErrorName(size_t code);
+unsigned long long ZSTD_getFrameContentSize(const void* src, size_t srcSize);
+}
+#endif
 
 extern "C" {
 const void* Sm3dlHostRustAotFindEntry(uint32_t pc) noexcept;
@@ -1127,7 +1158,19 @@ bool SwitchElfModule::LoadFromFile(const char* path,
     std::vector<char> readBuf(512U * 1024U);
     std::ifstream file;
     file.rdbuf()->pubsetbuf(readBuf.data(), static_cast<std::streamsize>(readBuf.size()));
-    file.open(path, std::ios::binary | std::ios::ate);
+    std::string openedPath(path);
+    file.open(openedPath, std::ios::binary | std::ios::ate);
+    if (!file) {
+        const std::string_view sv(openedPath);
+        if (!sv.ends_with(".zst")) {
+            const std::string zstPath = openedPath + ".zst";
+            file.clear();
+            file.open(zstPath, std::ios::binary | std::ios::ate);
+            if (file) {
+                openedPath = zstPath;
+            }
+        }
+    }
     if (!file) {
         return SetError(error, std::string("could not open module: ") + path);
     }
@@ -1136,6 +1179,131 @@ bool SwitchElfModule::LoadFromFile(const char* path,
         return SetError(error, "module file is empty or exceeds size limit");
     }
     const uint64_t fileSize = static_cast<uint64_t>(size);
+
+    // Transparent ZSTD support: detect ZSTD frame magic (0xFD2FB528 LE) on
+    // either an in-place compressed .so or a sibling .so.zst file, decompress
+    // via ZSTD_decompressStream, and load the resulting ELF image.
+    constexpr uint32_t kZstdFrameMagic = 0xFD2FB528U;
+    std::array<uint8_t, 18> probeBytes{};
+    const size_t probeLen = static_cast<size_t>(std::min<uint64_t>(fileSize, probeBytes.size()));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(reinterpret_cast<char*>(probeBytes.data()),
+                   static_cast<std::streamsize>(probeLen))) {
+        return SetError(error, std::string("could not read module header: ") + openedPath);
+    }
+    uint32_t magicLe = 0U;
+    if (probeLen >= 4U) {
+        magicLe = static_cast<uint32_t>(probeBytes[0]) |
+                  (static_cast<uint32_t>(probeBytes[1]) << 8U) |
+                  (static_cast<uint32_t>(probeBytes[2]) << 16U) |
+                  (static_cast<uint32_t>(probeBytes[3]) << 24U);
+    }
+    if (magicLe == kZstdFrameMagic) {
+        constexpr unsigned long long kZstdContentSizeUnknown = 0ULL - 1ULL;
+        constexpr unsigned long long kZstdContentSizeError = 0ULL - 2ULL;
+        const unsigned long long contentSize =
+            ZSTD_getFrameContentSize(probeBytes.data(), probeLen);
+        if (contentSize == kZstdContentSizeError) {
+            return SetError(error, std::string("invalid ZSTD module frame header: ") + openedPath);
+        }
+        const bool hasKnownSize = contentSize != kZstdContentSizeUnknown;
+        if (hasKnownSize && (contentSize == 0ULL || contentSize > kMaxModuleBytes)) {
+            return SetError(error, "decompressed ZSTD module is empty or exceeds size limit");
+        }
+        ZSTD_DCtx* const dctx = ZSTD_createDCtx();
+        if (dctx == nullptr) {
+            return SetError(error, "could not allocate ZSTD decompression context");
+        }
+        struct DctxGuard {
+            ZSTD_DCtx* Ctx = nullptr;
+            ~DctxGuard() {
+                if (Ctx != nullptr) {
+                    ZSTD_freeDCtx(Ctx);
+                }
+            }
+        } dctxGuard{dctx};
+
+        file.clear();
+        file.seekg(0, std::ios::beg);
+        constexpr size_t kZstdInChunk = 256U * 1024U;
+        constexpr size_t kZstdOutChunk = 256U * 1024U;
+        std::vector<uint8_t> inChunk(kZstdInChunk);
+        std::vector<uint8_t> decompressed;
+        size_t decompressedPos = 0U;
+        if (hasKnownSize) {
+            decompressed.resize(static_cast<size_t>(contentSize));
+        } else {
+            decompressed.reserve(static_cast<size_t>(
+                std::min<uint64_t>(fileSize * 2ULL, kMaxModuleBytes)));
+        }
+        std::vector<uint8_t> outScratch(hasKnownSize ? 0U : kZstdOutChunk);
+
+        uint64_t bytesRead = 0U;
+        ZSTD_inBuffer inBuf{inChunk.data(), 0U, 0U};
+        bool finishedFrame = false;
+        while (bytesRead < fileSize || inBuf.pos < inBuf.size || !finishedFrame) {
+            if (inBuf.pos == inBuf.size && bytesRead < fileSize) {
+                const size_t toRead = static_cast<size_t>(
+                    std::min<uint64_t>(inChunk.size(), fileSize - bytesRead));
+                if (!file.read(reinterpret_cast<char*>(inChunk.data()),
+                               static_cast<std::streamsize>(toRead))) {
+                    return SetError(error, std::string("could not read ZSTD module: ") + openedPath);
+                }
+                inBuf.src = inChunk.data();
+                inBuf.size = toRead;
+                inBuf.pos = 0U;
+                bytesRead += toRead;
+            }
+            const size_t prevInPos = inBuf.pos;
+            size_t outProduced = 0U;
+            size_t ret = 0U;
+            if (hasKnownSize) {
+                ZSTD_outBuffer outBuf{decompressed.data(), decompressed.size(), decompressedPos};
+                ret = ZSTD_decompressStream(dctx, &outBuf, &inBuf);
+                if (ZSTD_isError(ret) != 0U) {
+                    return SetError(error, std::string("ZSTD module decompression failed: ") +
+                                               ZSTD_getErrorName(ret));
+                }
+                outProduced = outBuf.pos - decompressedPos;
+                decompressedPos = outBuf.pos;
+                if (ret != 0U && decompressedPos == decompressed.size() &&
+                    inBuf.pos == prevInPos && outProduced == 0U) {
+                    return SetError(error, "ZSTD module exceeded declared content size");
+                }
+            } else {
+                ZSTD_outBuffer outBuf{outScratch.data(), outScratch.size(), 0U};
+                ret = ZSTD_decompressStream(dctx, &outBuf, &inBuf);
+                if (ZSTD_isError(ret) != 0U) {
+                    return SetError(error, std::string("ZSTD module decompression failed: ") +
+                                               ZSTD_getErrorName(ret));
+                }
+                outProduced = outBuf.pos;
+                if (outProduced > 0U) {
+                    if (outProduced > kMaxModuleBytes - decompressed.size()) {
+                        return SetError(error, "decompressed ZSTD module exceeds size limit");
+                    }
+                    decompressed.insert(decompressed.end(), outScratch.data(),
+                                        outScratch.data() + outProduced);
+                    decompressedPos = decompressed.size();
+                }
+            }
+            finishedFrame = (ret == 0U);
+            if (!finishedFrame && inBuf.pos == prevInPos && outProduced == 0U) {
+                return SetError(error, "ZSTD module stream is truncated");
+            }
+        }
+        if (!finishedFrame || decompressedPos == 0U ||
+            (hasKnownSize && decompressedPos != static_cast<size_t>(contentSize))) {
+            return SetError(error, "ZSTD module decompression ended incomplete");
+        }
+        file.close();
+        std::vector<char>().swap(readBuf);
+        std::vector<uint8_t>().swap(inChunk);
+        std::vector<uint8_t>().swap(outScratch);
+        return LoadFromBytes(
+            std::span<const uint8_t>(decompressed.data(), decompressedPos),
+            imports, error);
+    }
 
     SwitchElfLayout layout{};
     if (!ParseAArch64SharedElfStream(file, fileSize, layout, error)) {

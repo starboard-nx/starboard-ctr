@@ -491,6 +491,44 @@ void TestLandingLatchAndFootstepSuppression() {
                 "inaudible jump still arms landing latch");
         Require(m.TriggerDspRule(landRule, 0.85F, 0.85F, 3.30),
                 "landing fires after inaudible jump arm");
+
+        // Same-tick HeavyThud (phase 0) + ArmLanding (phase 3) must NOT leave
+        // mLandingArmed set (prevents phantom Ground Pound landing re-arm).
+        const std::array<DspTickRuleEvent, 2> poundAndArm{{
+            {jumpRule, 0.0F, 0.0F},
+            {heavyRule, 1.0F, 1.0F},
+        }};
+        const size_t firedPoundArm = m.ProcessDspTickBatch(poundAndArm, 4.00);
+        Require(firedPoundArm == 1U && !m.LandingArmed(),
+                "same-tick HeavyThud + ArmLanding suppresses phantom landing re-arm");
+        Require(!m.TriggerDspRule(landRule, 0.85F, 0.85F, 4.35),
+                "follow-up LandS after same-tick HeavyThud + ArmLanding stays silent");
+
+        // Lifted SoftLand preset amplitude reaches crisp felt low/high peaks.
+        {
+            HdRumbleMixer softMixer;
+            softMixer.SetStrength(RumbleStrength::Normal);
+            Require(softMixer.Trigger(HdRumblePreset::SoftLand, 1.0F, 1.0F),
+                    "trigger SoftLand peak check");
+            float maxLow = 0.0F;
+            float maxHigh = 0.0F;
+            for (int step = 0; step < 8; ++step) {
+                const HdRumbleFrame f = softMixer.Advance(0.016F);
+                maxLow = std::max(maxLow, f.Left.AmpLow);
+                maxHigh = std::max(maxHigh, f.Left.AmpHigh);
+            }
+            const float gain = RumbleStrengthGain(RumbleStrength::Normal);
+            Require(maxLow >= 0.38F * gain && maxHigh >= 0.21F * gain,
+                    "lifted SoftLand reaches crisp low and high peak amplitudes");
+        }
+
+        // SilenceForBlockingIo clears pending DSP events and active voices safely.
+        HdRumble::SetStrength(RumbleStrength::Normal);
+        HdRumble::SetPaused(false);
+        HdRumble::SetGameplaySuppressed(false);
+        HdRumble::TriggerPreset(HdRumblePreset::HeavyThud, 1.0F, 1.0F);
+        HdRumble::SilenceForBlockingIo();
+        HdRumble::TickHostFrame(0.016F);
     }
 }
 

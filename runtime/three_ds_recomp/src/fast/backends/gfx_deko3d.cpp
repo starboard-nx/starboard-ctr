@@ -29,7 +29,12 @@ WindowAcquireHook GetWindowAcquireHook();
 namespace {
 std::atomic<uint32_t> gDeko3dWindowWidth{0U};
 std::atomic<uint32_t> gDeko3dWindowHeight{0U};
+std::atomic<uint64_t> gDeko3dShaderCompileEvents{0U};
 } // namespace
+
+uint64_t Deko3dShaderCompileEvents() noexcept {
+    return gDeko3dShaderCompileEvents.load(std::memory_order_relaxed);
+}
 
 bool Deko3dWindowDimensions(uint32_t* width, uint32_t* height) noexcept {
     const uint32_t w = gDeko3dWindowWidth.load(std::memory_order_acquire);
@@ -551,6 +556,7 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
     auto& pendingStages = stage == Deko3d::ShaderStage::Vertex ? mPendingVertexStages : mPendingFragmentStages;
     if (!pendingStages.empty()) {
         if (const auto pending = pendingStages.find(identity); pending != pendingStages.end()) {
+            gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
             bool failed = false;
             const DkShader* shader = nullptr;
             if (block) {
@@ -594,9 +600,16 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
             }
             return {};
         }
+        const auto& beforeStats = mShaders.Stats();
+        const uint64_t compiledBefore = beforeStats.Compiled;
+        const uint64_t failuresBefore = beforeStats.CompileFailures;
         bool pending = false;
         uint64_t key = 0;
         const DkShader* shader = mShaders.Find(stage, translated, block, &pending, &key, waitLimitNs);
+        const auto& afterStats = mShaders.Stats();
+        if (pending || afterStats.Compiled != compiledBefore || afterStats.CompileFailures != failuresBefore) {
+            gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
+        }
         const size_t usedBytes = stage == Deko3d::ShaderStage::Vertex
                                      ? PicaGlUniformTrim::VertexUsedBytes(translated)
                                      : PicaGlUniformTrim::FragmentUsedBytes(translated);
@@ -632,6 +645,25 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     // black patch. Wait synchronously for stencil draws' shader stages.
     const bool mustComplete = draw.Stencil.Enabled;
     if (draw.DepthOnly) {
+        if (!mustComplete && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
+            if (!draw.FragmentShaderSource.empty() &&
+                draw.FragmentShaderSource != Renderer3ds::kPicaDepthOnlyFragmentSource) {
+                const auto fragment = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
+                                                       draw.FragmentShaderSourceIdentity, false);
+                if (fragment.Pending) {
+                    ++mCounters.PicaDrawsSkippedCompiling;
+                    gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
+                    return program;
+                }
+            } else if (!mPendingFragmentStages.empty()) {
+                // Depth-only view uses the placeholder empty fragment source:
+                // skip prepass draws while any fragment stage is compiling so a
+                // skipped color draw cannot leave phantom Z blocking the skybox.
+                ++mCounters.PicaDrawsSkippedCompiling;
+                gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
+                return program;
+            }
+        }
         const auto vertex =
             mustComplete
                 ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
@@ -639,6 +671,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
                 : ResolvePicaVertexStage(draw);
         if (vertex.Pending) {
             ++mCounters.PicaDrawsSkippedCompiling;
+            gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
         }
         program.Vertex = vertex.Shader;
         program.VertexUsedBytes = vertex.UsedUniformBytes;
@@ -681,6 +714,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
                                    draw.FragmentShaderSourceIdentity, false);
         }
         ++mCounters.PicaDrawsSkippedCompiling;
+        gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
         program.Pick = Deko3d::PickPicaProgram(false, false, false);
         mCounters.Programs.Count(program.Pick);
         return program;
@@ -700,6 +734,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         }
         if (specialized.Pending && !mShaders.PendingUsesUber()) {
             ++mCounters.PicaDrawsSkippedCompiling;
+            gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
             program.Pick = Deko3d::PickPicaProgram(true, false, false);
             mCounters.Programs.Count(program.Pick);
             return program;
@@ -853,6 +888,9 @@ bool Deko3dTakeGpuFrame(Deko3dGpuFrame&) {
 }
 Deko3dSwapTimes Deko3dLastSwapTimes() {
     return {};
+}
+uint64_t Deko3dShaderCompileEvents() noexcept {
+    return 0U;
 }
 } // namespace Fast
 

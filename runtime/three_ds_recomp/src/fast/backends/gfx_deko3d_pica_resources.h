@@ -545,6 +545,7 @@ class PicaResources {
     bool mTexturePackRuntimeConfigured = false;
     bool mLastTexturePackActive = false;
     uint8_t mLastTexturePackDownscaleShift = 0U;
+    uint64_t mLastTexturePackGeneration = 0U;
     uint64_t mLastColorTransformRevision = 0U;
     std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)

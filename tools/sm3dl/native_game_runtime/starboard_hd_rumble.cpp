@@ -183,8 +183,8 @@ struct PresetSample {
         const float env = (u < 0.14F)
                               ? (u / 0.14F)
                               : std::pow(1.0F - (u - 0.14F) / 0.86F, 1.35F);
-        return {0.34F * env, Lerp(155.0F, 105.0F, u),
-                0.18F * env, Lerp(290.0F, 180.0F, u)};
+        return {0.42F * env, Lerp(155.0F, 105.0F, u),
+                0.24F * env, Lerp(290.0F, 180.0F, u)};
     }
     }
     return {};
@@ -830,6 +830,7 @@ size_t HdRumbleMixer::ProcessDspTickBatch(std::span<const DspTickRuleEvent> even
         return 0U;
     }
     size_t started = 0U;
+    bool heavyDisarmedThisTick = false;
     const auto dispatchPhase = [&](int phase) noexcept {
         for (size_t i = 0U; i < events.size(); ++i) {
             const auto& ev = events[i];
@@ -852,7 +853,16 @@ size_t HdRumbleMixer::ProcessDspTickBatch(std::span<const DspTickRuleEvent> even
             if (eventPhase != phase) {
                 continue;
             }
-            if (TriggerDspRule(ev.Rule, ev.LeftGain, ev.RightGain, dspTimestampSec)) {
+            if (phase == 0) {
+                heavyDisarmedThisTick = true;
+            }
+            DspHapticRule effectiveRule = ev.Rule;
+            if (phase == 3 && heavyDisarmedThisTick) {
+                // Prevent a Ground Pound / heavy disarm on phase 0 from being
+                // re-armed into a phantom SoftLand by a phase 3 cue on the same tick.
+                effectiveRule.Flags &= static_cast<uint8_t>(~kDspHapticFlagArmLanding);
+            }
+            if (TriggerDspRule(effectiveRule, ev.LeftGain, ev.RightGain, dspTimestampSec)) {
                 ++started;
                 if (outTriggeredMask != nullptr && i < 64U) {
                     *outTriggeredMask |= (uint64_t{1U} << i);
@@ -1302,7 +1312,7 @@ void TickHostFrame(float dtSeconds) noexcept {
 #endif
 }
 
-void Shutdown() noexcept {
+void SilenceForBlockingIo() noexcept {
     auto& st = State();
     {
         std::lock_guard batchLock(st.DspBatchMutex);
@@ -1313,6 +1323,10 @@ void Shutdown() noexcept {
 #if defined(__SWITCH__)
     st.ZeroAllGroupsLocked(true);
 #endif
+}
+
+void Shutdown() noexcept {
+    SilenceForBlockingIo();
 }
 
 } // namespace HdRumble

@@ -15,8 +15,10 @@
 #include "sm3dl_native_pica_presentation_scheduler.h"
 #include "sm3dl_native_pica_vulkan_bridge.h"
 #include "sm3dl_host_audio_stream.h"
+#include "sm3dl_native_a32_ctr_host.h"
 #include "sm3dl_native_a32_dsp_hle.h"
 #include "sm3dl_savestate_library.h"
+#include "sm3dl_native_a32_savestate.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_mii_bridge.h"
 #include "starboard_title_hooks.h"
@@ -144,8 +146,10 @@ constexpr std::array<ButtonMapEntry, 14> kButtonMapEntries{{
     {NativeControlAction::DpadLeft, "D-Pad Left"},
     {NativeControlAction::DpadRight, "D-Pad Right"},
 }};
-constexpr int kButtonMapRowCount = static_cast<int>(kButtonMapEntries.size()) + 1;
+constexpr size_t kButtonMapEntryCount = kButtonMapEntries.size();
 constexpr float kButtonMapCaptureTimeoutSeconds = 5.0F;
+constexpr double kButtonMapCancelHoldSeconds = 0.45;
+constexpr float kButtonMapFeedbackDurationSeconds = 2.4F;
 
 const char* SwitchGamepadButtonLabel(NativeGamepadButton button) noexcept {
     switch (button) {
@@ -170,6 +174,149 @@ const char* SwitchGamepadButtonLabel(NativeGamepadButton button) noexcept {
     default: return "None";
     }
 }
+
+std::array<NativeGamepadButton, kButtonMapEntryCount> PresetGamepadButtons(ButtonMappingPreset preset) noexcept {
+    switch (preset) {
+    case ButtonMappingPreset::Switch3dWorld:
+        return {
+            NativeGamepadButton::A,
+            NativeGamepadButton::B,
+            NativeGamepadButton::X,
+            NativeGamepadButton::Y,
+            NativeGamepadButton::LeftTrigger,
+            NativeGamepadButton::RightTrigger,
+            NativeGamepadButton::LeftShoulder,
+            NativeGamepadButton::RightShoulder,
+            NativeGamepadButton::Start,
+            NativeGamepadButton::Back,
+            NativeGamepadButton::DpadUp,
+            NativeGamepadButton::DpadDown,
+            NativeGamepadButton::DpadLeft,
+            NativeGamepadButton::DpadRight,
+        };
+    case ButtonMappingPreset::Classic:
+        return {
+            NativeGamepadButton::B,
+            NativeGamepadButton::A,
+            NativeGamepadButton::Y,
+            NativeGamepadButton::X,
+            NativeGamepadButton::LeftShoulder,
+            NativeGamepadButton::RightShoulder,
+            NativeGamepadButton::LeftTrigger,
+            NativeGamepadButton::RightTrigger,
+            NativeGamepadButton::Start,
+            NativeGamepadButton::Back,
+            NativeGamepadButton::DpadUp,
+            NativeGamepadButton::DpadDown,
+            NativeGamepadButton::DpadLeft,
+            NativeGamepadButton::DpadRight,
+        };
+    case ButtonMappingPreset::Default:
+    default:
+        return {
+            NativeGamepadButton::A,
+            NativeGamepadButton::B,
+            NativeGamepadButton::X,
+            NativeGamepadButton::Y,
+            NativeGamepadButton::LeftShoulder,
+            NativeGamepadButton::RightShoulder,
+            NativeGamepadButton::LeftTrigger,
+            NativeGamepadButton::RightTrigger,
+            NativeGamepadButton::Start,
+            NativeGamepadButton::Back,
+            NativeGamepadButton::DpadUp,
+            NativeGamepadButton::DpadDown,
+            NativeGamepadButton::DpadLeft,
+            NativeGamepadButton::DpadRight,
+        };
+    }
+}
+
+std::array<NativeGamepadButton, kButtonMapEntryCount> ExtractMappedButtons(
+    const NativeControlConfig& cfg) noexcept {
+    std::array<NativeGamepadButton, kButtonMapEntryCount> out{};
+    for (size_t i = 0U; i < kButtonMapEntryCount; ++i) {
+        const size_t actionIdx = static_cast<size_t>(kButtonMapEntries[i].Action);
+        out[i] = actionIdx < cfg.Bindings.size() ? cfg.Bindings[actionIdx].Gamepad
+                                                 : NativeGamepadButton::None;
+    }
+    return out;
+}
+
+void WriteMappedButtons(NativeControlConfig& cfg,
+                        const std::array<NativeGamepadButton, kButtonMapEntryCount>& mapped) noexcept {
+    for (size_t i = 0U; i < kButtonMapEntryCount; ++i) {
+        const size_t actionIdx = static_cast<size_t>(kButtonMapEntries[i].Action);
+        if (actionIdx < cfg.Bindings.size()) {
+            cfg.Bindings[actionIdx].Gamepad = mapped[i];
+        }
+    }
+}
+
+std::optional<ButtonMappingPreset> DetectActiveButtonMappingPreset(const NativeControlConfig& cfg) noexcept {
+    const auto current = ExtractMappedButtons(cfg);
+    for (size_t i = 0U; i < kButtonMappingPresetCount; ++i) {
+        const auto preset = static_cast<ButtonMappingPreset>(i);
+        if (current == PresetGamepadButtons(preset)) {
+            return preset;
+        }
+    }
+    return std::nullopt;
+}
+
+bool IsLiveMenuButtonHeld(const Buttons& live, NativeGamepadButton button) noexcept {
+    switch (button) {
+    case NativeGamepadButton::A: return live.A;
+    case NativeGamepadButton::B: return live.B;
+    case NativeGamepadButton::X: return live.X;
+    case NativeGamepadButton::Y: return live.Y;
+    case NativeGamepadButton::LeftShoulder: return live.L;
+    case NativeGamepadButton::RightShoulder: return live.R;
+    case NativeGamepadButton::LeftTrigger: return live.ZL;
+    case NativeGamepadButton::RightTrigger: return live.ZR;
+    case NativeGamepadButton::Back: return live.Minus;
+    case NativeGamepadButton::Start: return live.Plus;
+    case NativeGamepadButton::LeftStick: return live.L3;
+    case NativeGamepadButton::RightStick: return live.R3;
+    case NativeGamepadButton::DpadUp: return live.Up;
+    case NativeGamepadButton::DpadDown: return live.Down;
+    case NativeGamepadButton::DpadLeft: return live.Left;
+    case NativeGamepadButton::DpadRight: return live.Right;
+    case NativeGamepadButton::Guide:
+    case NativeGamepadButton::None:
+    default: return false;
+    }
+}
+
+// Standard 3DS/Switch Mii shirt colour palette (index 0..11 from CFLStoreData +0x18 bits 10..13).
+ImU32 MiiShirtAccentColour(const std::array<uint8_t, StarboardCtr::kCtrMiiStoreSize>& cfsd) noexcept {
+    static constexpr std::array<ImU32, 12> kShirtPalette{{
+        IM_COL32(214, 46, 46, 255),   // Red
+        IM_COL32(236, 118, 32, 255),  // Orange
+        IM_COL32(232, 192, 34, 255),  // Yellow
+        IM_COL32(118, 198, 44, 255),  // Lime
+        IM_COL32(34, 146, 68, 255),   // Green
+        IM_COL32(42, 118, 224, 255),  // Blue
+        IM_COL32(58, 182, 230, 255),  // Light Blue
+        IM_COL32(232, 98, 158, 255),  // Pink
+        IM_COL32(138, 72, 208, 255),  // Purple
+        IM_COL32(136, 86, 52, 255),   // Brown
+        IM_COL32(228, 234, 242, 255), // White
+        IM_COL32(48, 54, 66, 255),    // Black
+    }};
+    const uint16_t details = static_cast<uint16_t>(cfsd[0x18U]) |
+                             (static_cast<uint16_t>(cfsd[0x19U]) << 8U);
+    const size_t idx = static_cast<size_t>((details >> 10U) & 0x0FU) % kShirtPalette.size();
+    return kShirtPalette[idx];
+}
+
+const char* MiiSourceDisplayLabel(std::string_view sourceTag) noexcept {
+    if (sourceTag == "switch") return "Switch";
+    if (sourceTag == "file") return "SD";
+    return "Default";
+}
+
+constexpr int kHudScaleHiddenIdx = static_cast<int>(kCtrHudScalePresetCount);
 
 constexpr int kSavestateSlotCount = 5;
 constexpr std::array<const char*, kSavestateSlotCount> kSavestateSlotLabels{
@@ -320,16 +467,63 @@ struct State {
     std::shared_ptr<NativeControlConfigRuntime> ControlConfig;
     bool ButtonMapOpen = false;
     bool ButtonMapWaitRelease = false;
+    bool ButtonMapPresetFocused = false;
+    int ButtonMapPresetCursor = 0;
     int ButtonMapSelected = 0;
     int ButtonMapScroll = 0;
     bool ButtonMapPrevA = false;
     bool ButtonMapPrevB = false;
+    bool ButtonMapPrevX = false;
+    bool ButtonMapPrevY = false;
+    bool ButtonMapPrevL = false;
+    bool ButtonMapPrevR = false;
+    bool ButtonMapPrevLeft = false;
+    bool ButtonMapPrevRight = false;
     int ButtonMapMoveDir = 0;
     double ButtonMapMoveSeconds = 0.0;
     int ButtonMapMoveRepeats = 0;
     bool ButtonMapCapturing = false;
+    bool ButtonMapPendingB = false;
+    double ButtonMapPendingBHoldSec = 0.0;
     NativeControlAction ButtonMapCaptureAction = NativeControlAction::A;
     std::chrono::steady_clock::time_point ButtonMapCaptureStartedAt{};
+    Buttons ButtonMapLiveButtons{};
+    std::string ButtonMapFeedbackText;
+    std::chrono::steady_clock::time_point ButtonMapFeedbackExpiresAt{};
+    bool TexPackOpen = false;
+    bool TexPackWaitRelease = false;
+    bool TexPackGrabbed = false;
+    int TexPackPreGrabSelected = 0;
+    std::vector<Sm3dl::Renderer::AzaharDiscoveredTexturePack> TexPackPreGrabOrder;
+    std::vector<Sm3dl::Renderer::AzaharDiscoveredTexturePack> TexPackItems;
+    std::vector<float> TexPackTogglePos;
+    int TexPackSelected = 0;
+    int TexPackScroll = 0;
+    bool TexPackPrevA = false;
+    bool TexPackPrevB = false;
+    bool TexPackPrevX = false;
+    bool TexPackPrevY = false;
+    bool TexPackPrevL = false;
+    bool TexPackPrevR = false;
+    int TexPackMoveDir = 0;
+    double TexPackMoveSeconds = 0.0;
+    int TexPackMoveRepeats = 0;
+    bool PrevMenuHdTexturesA = false;
+    bool MiiPickerOpen = false;
+    bool MiiPickerEnableCancel = true;
+    bool MiiPickerEnableGuest = false;
+    std::string MiiPickerTitle;
+    std::vector<StarboardCtr::StarboardMiiEntry> MiiPickerEntries;
+    int MiiPickerSelected = 0;
+    int MiiPickerScroll = 0;
+    bool MiiPickerWaitRelease = false;
+    bool MiiPickerPrevA = false;
+    bool MiiPickerPrevB = false;
+    bool MiiPickerPrevY = false;
+    int MiiPickerMoveDir = 0;
+    double MiiPickerMoveSeconds = 0.0;
+    int MiiPickerMoveRepeats = 0;
+    std::optional<MiiPickerResult> PendingMiiPickerResult;
     std::shared_ptr<SavestateLibrary> Savestates;
     struct SavestateSlotInfo {
         bool Occupied = false;
@@ -501,8 +695,6 @@ void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slot
         state.TheMenu.SetOpen(false);
         state.CloseWaitButtonRelease = true;
     }
-    StarboardCtr::HdRumble::TriggerPreset(
-        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
     state.LogLines.push_back(
         std::string(kind == SavestateRequestKind::Save ? "savestate_save=slot_"
                                                        : "savestate_load=slot_") +
@@ -531,10 +723,111 @@ bool ApplyControlConfig(State& state, const NativeControlConfig& cfg, const char
     return state.ControlConfig->Preview(cfg, nullptr);
 }
 
+void SetButtonMapFeedback(State& state, std::string message, bool showCornerToast = true) {
+    state.ButtonMapFeedbackText = message;
+    state.ButtonMapFeedbackExpiresAt =
+        std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<float>(kButtonMapFeedbackDurationSeconds));
+    if (showCornerToast && !message.empty()) {
+        SetStatusToast(state, std::move(message), 2.4F);
+    }
+}
+
+void CommitCapturedGamepadButton(State& state, NativeGamepadButton captured) {
+    if (state.ControlConfig == nullptr || captured == NativeGamepadButton::None) return;
+    size_t targetIdx = kButtonMapEntryCount;
+    for (size_t i = 0U; i < kButtonMapEntryCount; ++i) {
+        if (kButtonMapEntries[i].Action == state.ButtonMapCaptureAction) {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx >= kButtonMapEntryCount) return;
+
+    auto cfg = state.ControlConfig->Snapshot().Config;
+    auto mapped = ExtractMappedButtons(cfg);
+    if (mapped[targetIdx] == captured) {
+        SetButtonMapFeedback(state,
+                             std::string(kButtonMapEntries[targetIdx].Label) + " already uses " +
+                                 SwitchGamepadButtonLabel(captured),
+                             false);
+        return;
+    }
+    const auto swappedWith = RebindWithAutoSwap(mapped, targetIdx, captured, NativeGamepadButton::None);
+    WriteMappedButtons(cfg, mapped);
+    cfg.Profile = NativeControlProfile::Custom;
+    (void)ApplyControlConfig(state, cfg, "button_mapping");
+    if (const auto detected = DetectActiveButtonMappingPreset(cfg); detected.has_value()) {
+        state.ButtonMapPresetCursor = static_cast<int>(*detected);
+    }
+    StarboardCtr::HdRumble::TriggerPreset(
+        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
+    std::string feedback = std::string("Bound ") + kButtonMapEntries[targetIdx].Label + " -> " +
+                           SwitchGamepadButtonLabel(captured);
+    if (swappedWith.has_value() && *swappedWith < kButtonMapEntryCount) {
+        feedback += std::string(" (swapped with ") + kButtonMapEntries[*swappedWith].Label + ")";
+    }
+    SetButtonMapFeedback(state, std::move(feedback));
+    state.LogLines.push_back(
+        std::string("button_map_") + NativeControlActionName(state.ButtonMapCaptureAction) +
+        "=" + NativeGamepadButtonName(captured));
+}
+
+void ApplyButtonMappingPreset(State& state, ButtonMappingPreset preset, bool showResetWord = false) {
+    if (state.ControlConfig == nullptr) return;
+    auto cfg = state.ControlConfig->Snapshot().Config;
+    WriteMappedButtons(cfg, PresetGamepadButtons(preset));
+    cfg.Profile = NativeControlProfile::Custom;
+    (void)ApplyControlConfig(state, cfg, "button_mapping_preset");
+    state.ButtonMapPresetCursor = static_cast<int>(preset);
+    StarboardCtr::HdRumble::TriggerPreset(
+        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.80F, 0.80F, true);
+    const std::string msg = showResetWord
+                                ? std::string("Button mapping reset")
+                                : (std::string("Preset: ") + ButtonMappingPresetLabel(preset));
+    SetButtonMapFeedback(state, msg);
+    state.LogLines.push_back(
+        showResetWord ? std::string("button_mapping=reset")
+                      : (std::string("button_mapping_preset=") + ButtonMappingPresetLabel(preset)));
+}
+
+void ResetSingleButtonBinding(State& state, size_t entryIdx) {
+    if (state.ControlConfig == nullptr || entryIdx >= kButtonMapEntryCount) return;
+    const auto defaults = PresetGamepadButtons(ButtonMappingPreset::Default);
+    const NativeGamepadButton defBtn = defaults[entryIdx];
+    auto cfg = state.ControlConfig->Snapshot().Config;
+    auto mapped = ExtractMappedButtons(cfg);
+    if (mapped[entryIdx] == defBtn) {
+        SetButtonMapFeedback(state,
+                             std::string(kButtonMapEntries[entryIdx].Label) + " is already default",
+                             false);
+        return;
+    }
+    const auto swappedWith = RebindWithAutoSwap(mapped, entryIdx, defBtn, NativeGamepadButton::None);
+    WriteMappedButtons(cfg, mapped);
+    cfg.Profile = NativeControlProfile::Custom;
+    (void)ApplyControlConfig(state, cfg, "button_mapping_reset_one");
+    if (const auto detected = DetectActiveButtonMappingPreset(cfg); detected.has_value()) {
+        state.ButtonMapPresetCursor = static_cast<int>(*detected);
+    }
+    StarboardCtr::HdRumble::TriggerPreset(
+        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
+    std::string msg = std::string("Reset ") + kButtonMapEntries[entryIdx].Label + " -> " +
+                      SwitchGamepadButtonLabel(defBtn);
+    if (swappedWith.has_value() && *swappedWith < kButtonMapEntryCount) {
+        msg += std::string(" (swapped with ") + kButtonMapEntries[*swappedWith].Label + ")";
+    }
+    SetButtonMapFeedback(state, std::move(msg));
+    state.LogLines.push_back(
+        std::string("button_map_reset=") + NativeControlActionName(kButtonMapEntries[entryIdx].Action));
+}
+
 void PollBindingCaptureState(State& state, bool completedOrCancelledHint) {
-    if (!state.ButtonMapCapturing) return;
+    if (!state.ButtonMapCapturing || state.ButtonMapPendingB) return;
     if (state.ControlConfig == nullptr) {
         state.ButtonMapCapturing = false;
+        state.ButtonMapPendingB = false;
         state.ButtonMapWaitRelease = true;
         return;
     }
@@ -543,36 +836,23 @@ void PollBindingCaptureState(State& state, bool completedOrCancelledHint) {
     if (snap.Phase == Phase::Complete) {
         const NativeGamepadButton captured = snap.Binding.Gamepad;
         state.ControlConfig->CancelBindingCapture();
+        if (captured == NativeGamepadButton::B) {
+            // Disambiguate tap B (bind B) vs hold B (cancel capture).
+            state.ButtonMapPendingB = true;
+            state.ButtonMapPendingBHoldSec = 0.0;
+            return;
+        }
         if (captured != NativeGamepadButton::None) {
-            auto cfg = state.ControlConfig->Snapshot().Config;
-            const size_t actionIdx = static_cast<size_t>(state.ButtonMapCaptureAction);
-            if (actionIdx < cfg.Bindings.size()) {
-                const NativeGamepadButton previous = cfg.Bindings[actionIdx].Gamepad;
-                if (previous != captured) {
-                    if (previous != NativeGamepadButton::None) {
-                        ThreeDsRecomp::Input::SwapGamepadSources(cfg.Bindings, previous, captured);
-                    } else {
-                        for (auto& b : cfg.Bindings) {
-                            if (b.Gamepad == captured) b.Gamepad = NativeGamepadButton::None;
-                        }
-                        cfg.Bindings[actionIdx].Gamepad = captured;
-                    }
-                    cfg.Profile = NativeControlProfile::Custom;
-                    (void)ApplyControlConfig(state, cfg, "button_mapping");
-                    StarboardCtr::HdRumble::TriggerPreset(
-                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
-                    state.LogLines.push_back(
-                        std::string("button_map_") + NativeControlActionName(state.ButtonMapCaptureAction) +
-                        "=" + NativeGamepadButtonName(captured));
-                }
-            }
+            CommitCapturedGamepadButton(state, captured);
         }
         state.ButtonMapCapturing = false;
+        state.ButtonMapPendingB = false;
         state.ButtonMapWaitRelease = true;
         return;
     }
     if (snap.Phase == Phase::Cancelled || snap.Phase == Phase::Idle) {
         state.ButtonMapCapturing = false;
+        state.ButtonMapPendingB = false;
         state.ButtonMapWaitRelease = true;
         return;
     }
@@ -581,8 +861,143 @@ void PollBindingCaptureState(State& state, bool completedOrCancelledHint) {
     if (elapsed >= kButtonMapCaptureTimeoutSeconds || completedOrCancelledHint) {
         state.ControlConfig->CancelBindingCapture();
         state.ButtonMapCapturing = false;
+        state.ButtonMapPendingB = false;
         state.ButtonMapWaitRelease = true;
+        SetButtonMapFeedback(state, "Rebind cancelled", false);
     }
+}
+
+bool HasTexturePacksInstalled(
+    const std::vector<Sm3dl::Renderer::AzaharDiscoveredTexturePack>& packs) noexcept {
+#if defined(__SWITCH__)
+    return Fast::Deko3d::HasInstalledTexturePack() || !packs.empty();
+#else
+    return !packs.empty();
+#endif
+}
+
+std::string FormatTexturePackMetaLine(const Sm3dl::Renderer::AzaharDiscoveredTexturePack& entry) {
+    std::string meta;
+    if (!entry.Author.empty()) {
+        meta += "by ";
+        meta += entry.Author;
+    }
+    if (!entry.Version.empty()) {
+        if (!meta.empty()) meta += "  ";
+        const char first = entry.Version.front();
+        if (first != 'v' && first != 'V') {
+            meta.push_back('v');
+        }
+        meta += entry.Version;
+    }
+    if (entry.TextureCount > 0U) {
+        if (!meta.empty()) meta += "  -  ";
+        meta += std::to_string(entry.TextureCount);
+        meta += (entry.TextureCount == 1U ? " texture" : " textures");
+    }
+    if (!entry.UseNewHash) {
+        if (meta.empty()) {
+            meta = "Legacy hash";
+        } else {
+            meta += " (Legacy)";
+        }
+    }
+    if (meta.empty()) {
+        meta = entry.Id;
+    }
+    return meta;
+}
+
+void SaveAndApplyTexturePackPreferences(State& state) {
+    std::vector<Sm3dl::Renderer::AzaharTexturePackPreference> prefs;
+    prefs.reserve(state.TexPackItems.size());
+    std::string summary;
+    for (size_t i = 0U; i < state.TexPackItems.size(); ++i) {
+        const auto& item = state.TexPackItems[i];
+        prefs.push_back({item.Id, item.Enabled});
+        if (i > 0U) summary.push_back(',');
+        summary.push_back(item.Enabled ? '+' : '-');
+        summary += item.Id;
+    }
+    Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPackPreferences(prefs);
+    if (!state.ConfigDirectory.empty()) {
+        const std::string serialized = Sm3dl::Renderer::SerializeTexturePackPreferences(prefs);
+        WriteSettingFile(state.ConfigDirectory + "texture_packs",
+                         serialized.empty() ? std::nullopt : std::optional<std::string>(serialized));
+    }
+    BumpLiveDisplayRevision(state);
+    StarboardCtr::HdRumble::TriggerPreset(
+        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
+    state.LogLines.push_back("texture_packs_updated=" + summary);
+}
+
+void ResetTexturePackPreferences(State& state, bool updateSubscreenState) {
+    if (!state.ConfigDirectory.empty()) {
+        WriteSettingFile(state.ConfigDirectory + "texture_packs", std::nullopt);
+    }
+    Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPackPreferences({});
+    BumpLiveDisplayRevision(state);
+    if (updateSubscreenState) {
+        std::vector<std::pair<std::string, float>> prevToggleById;
+        prevToggleById.reserve(state.TexPackItems.size());
+        for (size_t i = 0U; i < state.TexPackItems.size(); ++i) {
+            const float pos = (i < state.TexPackTogglePos.size())
+                                  ? state.TexPackTogglePos[i]
+                                  : (state.TexPackItems[i].Enabled ? 1.0F : 0.0F);
+            prevToggleById.emplace_back(state.TexPackItems[i].Id, pos);
+            state.TexPackItems[i].Enabled = true;
+        }
+        std::sort(state.TexPackItems.begin(), state.TexPackItems.end(),
+                  [](const Sm3dl::Renderer::AzaharDiscoveredTexturePack& a,
+                     const Sm3dl::Renderer::AzaharDiscoveredTexturePack& b) {
+                      return a.Id < b.Id;
+                  });
+        state.TexPackTogglePos.resize(state.TexPackItems.size());
+        for (size_t i = 0U; i < state.TexPackItems.size(); ++i) {
+            float pos = 1.0F;
+            for (const auto& kv : prevToggleById) {
+                if (kv.first == state.TexPackItems[i].Id) {
+                    pos = kv.second;
+                    break;
+                }
+            }
+            state.TexPackTogglePos[i] = pos;
+        }
+        state.TexPackSelected = 0;
+        state.TexPackScroll = 0;
+        state.TexPackGrabbed = false;
+        state.TexPackPreGrabOrder.clear();
+        StarboardCtr::HdRumble::TriggerPreset(
+            StarboardCtr::HdRumblePreset::SettingsConfirm, 0.80F, 0.80F, true);
+        SetStatusToast(state, "Texture packs reset", 2.4F);
+        state.LogLines.push_back("texture_packs_updated=reset");
+    }
+}
+
+void OpenTexturePacksScreen(State& state,
+                            std::vector<Sm3dl::Renderer::AzaharDiscoveredTexturePack> packs) {
+    state.TexPackItems = std::move(packs);
+    state.TexPackTogglePos.resize(state.TexPackItems.size());
+    for (size_t i = 0U; i < state.TexPackItems.size(); ++i) {
+        state.TexPackTogglePos[i] = state.TexPackItems[i].Enabled ? 1.0F : 0.0F;
+    }
+    state.TexPackSelected = 0;
+    state.TexPackScroll = 0;
+    state.TexPackOpen = true;
+    state.TexPackWaitRelease = true;
+    state.TexPackGrabbed = false;
+    state.TexPackPreGrabSelected = 0;
+    state.TexPackPreGrabOrder.clear();
+    state.TexPackPrevA = true;
+    state.TexPackPrevB = false;
+    state.TexPackPrevX = false;
+    state.TexPackPrevY = false;
+    state.TexPackPrevL = false;
+    state.TexPackPrevR = false;
+    state.TexPackMoveDir = 0;
+    state.TexPackMoveSeconds = 0.0;
+    state.TexPackMoveRepeats = 0;
+    state.LogLines.push_back("texture_packs=open");
 }
 
 std::vector<ScriptStep> ParseScript(const std::string& text) {
@@ -702,7 +1117,7 @@ std::vector<Row> MakeRows() {
         Row row;
         row.Key = "hd_textures";
         row.File.clear(); // Persisted manually in Apply().
-        row.Label = "HD texture packs";
+        row.Label = "Texture packs";
         row.When = Applies::Now;
         row.Values = {
             {"Off", std::string("0"), 0U},
@@ -975,13 +1390,16 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("hud_overlay", "HUD overlay", Applies::Now, on, 0U, std::string("0")));
     }
     {
-        // Corner-anchored HUD size multiplier, remembered separately for
-        // handheld (config/hud_scale_handheld) and docked (config/hud_scale_docked)
-        // with fallback to legacy config/hud_scale.
+        // Corner-anchored HUD size multiplier (or Hidden), remembered separately
+        // for handheld (config/hud_scale_handheld) and docked
+        // (config/hud_scale_docked) with fallback to legacy config/hud_scale,
+        // while keeping config/hide_hud 100% backwards-compatible.
         auto& st = Get();
         const auto legacy = ReadSetting("hud_scale", "SM3DL_HUD_SCALE");
         const auto hhText = ReadSetting("hud_scale_handheld", "SM3DL_HUD_SCALE_HANDHELD");
         const auto dockedText = ReadSetting("hud_scale_docked", "SM3DL_HUD_SCALE_DOCKED");
+        const auto hideText = ReadSetting("hide_hud", "SM3DL_HIDE_HUD");
+        const bool hideHudOn = hideText.has_value() && !IsExplicitOff(hideText);
         st.HudScaleHandheldIdx = static_cast<int>(
             hhText.has_value() ? ParseCtrHudScaleIndex(*hhText)
                                : (legacy.has_value() ? ParseCtrHudScaleIndex(*legacy)
@@ -992,17 +1410,21 @@ std::vector<Row> MakeRows() {
                                                          : kCtrHudDefaultScaleIndex));
         Row row;
         row.Key = "hud_scale";
-        // Persisted manually in Apply() to hud_scale_docked or hud_scale_handheld.
+        // Persisted manually in Apply() to hud_scale_docked / hud_scale_handheld
+        // and hide_hud.
         row.File.clear();
-        row.Label = "HUD size";
+        row.Label = "HUD";
         row.When = Applies::Now;
         row.Values = {
             {"Compact", std::string("compact"), 0U},
             {"Normal", std::nullopt, 0U},
             {"Large", std::string("large"), 0U},
             {"Extra large", std::string("xlarge"), 0U},
+            {"Hidden", std::string("hidden"), 0U},
         };
-        row.Configured = row.Current = st.DockedMode ? st.HudScaleDockedIdx : st.HudScaleHandheldIdx;
+        row.Configured = row.Current =
+            hideHudOn ? kHudScaleHiddenIdx
+                      : (st.DockedMode ? st.HudScaleDockedIdx : st.HudScaleHandheldIdx);
         row.DefaultValue = static_cast<int>(kCtrHudDefaultScaleIndex);
         rows.push_back(std::move(row));
     }
@@ -1422,10 +1844,20 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
 #endif
+    {
+        Row row;
+        row.Key = "reset_all_settings";
+        row.File.clear();
+        row.Label = "Reset all settings";
+        row.When = Applies::Now;
+        row.Values = {{"Reset", std::nullopt, 0U}};
+        row.Resettable = false;
+        rows.push_back(std::move(row));
+    }
     // Categorised player-facing menu: Display, optional Appearance, Controls,
-    // Audio, optional Cheats, System, plus any custom per-title categories.
-    // Every remaining developer/A-B row sits under Advanced (hidden unless
-    // config/settings_menu_all is present).
+    // Camera, Audio, optional Cheats, Save states, System, plus any custom
+    // per-title categories. Every remaining developer/A-B row sits under
+    // Advanced (hidden unless config/settings_menu_all is present).
     const auto& titleHooks = StarboardCtr::GetTitleHooks();
     std::vector<TitleRowPlacement> titleRows =
         AppendTitleHookRows(rows, titleHooks, [](const char* file, const char* env) {
@@ -1433,7 +1865,7 @@ std::vector<Row> MakeRows() {
         });
     const bool native60 = titleHooks.Native60Hz;
     const bool hasRumble = !titleHooks.DspHaptics.empty();
-    const bool showMii = titleHooks.ShowMiiSettings;
+    const bool showMii = titleHooks.ShowMiiSettings && titleHooks.ShowSystemMiiSettings;
     const auto profile =
         titleHooks.SelectProfile != nullptr ? titleHooks.SelectProfile(std::nullopt) : CtrTitleProfile{};
     const bool singleScreen = profile.SingleScreen;
@@ -1457,7 +1889,7 @@ std::vector<Row> MakeRows() {
         placements.push_back({"hud_overlay", "Display", "Relocate floating HUD elements onto the wide screen"});
     }
     if (singleScreen || hasHudOverlay) {
-        placements.push_back({"hud_scale", "Display", "Adjust the size of on-screen HUD elements"});
+        placements.push_back({"hud_scale", "Display", "Adjust HUD size or hide the HUD during gameplay"});
     }
     placements.push_back({"hide_hud", "Display",
                           singleScreen ? "Hide course and world map HUD (shown when paused)"
@@ -1481,18 +1913,21 @@ std::vector<Row> MakeRows() {
     if (hasRumble) {
         placements.push_back({"rumble", "Controls", "Controller vibration strength"});
     }
-    placements.push_back({"fps60_lead", "Controls", "Balanced is default, Low cuts 1 frame of 60 FPS delay"});
-    if (singleScreen) {
-        placements.push_back({"camera_zoom", "Controls", "Adjust how far back the camera sits"});
-        placements.push_back({"invert_camera", "Controls", "Flip the right-stick camera axes"});
-    }
-    placements.push_back({"motion_controls", "Controls", "Use motion controls for aiming"});
-    placements.push_back({"gyro_sensitivity", "Controls", "Adjust motion aiming speed"});
-    placements.push_back({"invert_gyro", "Controls", "Flip the motion aiming axes"});
     if (singleScreen) {
         placements.push_back({"button_hints", "Controls", "Show Switch button icons on HUD shortcuts"});
     }
+    placements.push_back({"fps60_lead", "Controls", "Low cuts 1 frame of 60 FPS input delay"});
     pushTitleRowsForCategory("Controls");
+
+    // --- Camera (automatically omitted if a title has no visible camera/motion rows) ---
+    if (singleScreen) {
+        placements.push_back({"camera_zoom", "Camera", "Adjust how far back the camera sits"});
+        placements.push_back({"invert_camera", "Camera", "Flip the right-stick camera axes"});
+    }
+    placements.push_back({"motion_controls", "Camera", "Use motion controls for aiming"});
+    placements.push_back({"gyro_sensitivity", "Camera", "Adjust motion aiming speed"});
+    placements.push_back({"invert_gyro", "Camera", "Flip the motion aiming axes"});
+    pushTitleRowsForCategory("Camera");
 
     // --- Audio ---
     placements.push_back({"audio_volume", "Audio", "Adjust overall volume"});
@@ -1517,7 +1952,7 @@ std::vector<Row> MakeRows() {
         placements.push_back({kSavestateSlotKeys[static_cast<size_t>(s)], "Save states", ""});
     }
     placements.push_back({"savestate_shortcuts", "Save states",
-                          "Hold L3 + L to quick-save, L3 + R to quick-load (Off by default)"});
+                          "Hold L3 + L to quick-save, L3 + R to quick-load"});
 
     // --- System ---
     if (Get().AvailableLanguages.size() > 1U) {
@@ -1536,6 +1971,8 @@ std::vector<Row> MakeRows() {
     placements.push_back({"check_updates", "System", "Download and install updates on your Switch"});
 #endif
     pushTitleRowsForCategory("System");
+    placements.push_back({"reset_all_settings", "System",
+                          "Reset every setting across all tabs to defaults"});
 
     // Preserve any additional custom non-empty categories registered by a title
     // before sweeping unplaced developer rows into hidden Advanced.
@@ -2129,25 +2566,45 @@ void Apply(State& state, const Change& change) {
         }
         return;
     }
-#if defined(__SWITCH__)
-    if (row.Key == "hd_textures" && !Fast::Deko3d::HasInstalledTexturePack()) {
-        // Keep the setting untouched until the player installs a texture pack.
-        state.TheMenu.OverrideAtStart(row.Key, row.Configured);
+    if (row.Key == "hd_textures") {
+        const auto packs = Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().DiscoveredPacks();
+        if (!HasTexturePacksInstalled(packs)) {
+            // Keep the setting untouched until the player installs a texture pack.
+            state.TheMenu.OverrideAtStart(row.Key, row.Configured);
+            return;
+        }
+    }
+    if (row.Key == "reset_all_settings") {
+        state.ConfirmModal.Show(
+            ConfirmKind::ResetAll, "Reset all settings",
+            "Reset every setting across all tabs to defaults?", "Reset all", true);
         return;
     }
-#endif
     if (row.Key == "button_mapping") {
         if (state.ControlConfig != nullptr) {
+            const auto cfg = state.ControlConfig->Snapshot().Config;
+            const auto activePreset = DetectActiveButtonMappingPreset(cfg);
             state.ButtonMapOpen = true;
             state.ButtonMapWaitRelease = true;
+            state.ButtonMapPresetFocused = false;
+            state.ButtonMapPresetCursor = activePreset.has_value() ? static_cast<int>(*activePreset) : 0;
             state.ButtonMapSelected = 0;
             state.ButtonMapScroll = 0;
             state.ButtonMapCapturing = false;
+            state.ButtonMapPendingB = false;
+            state.ButtonMapPendingBHoldSec = 0.0;
             state.ButtonMapPrevA = true;
             state.ButtonMapPrevB = false;
+            state.ButtonMapPrevX = false;
+            state.ButtonMapPrevY = false;
+            state.ButtonMapPrevL = false;
+            state.ButtonMapPrevR = false;
+            state.ButtonMapPrevLeft = false;
+            state.ButtonMapPrevRight = false;
             state.ButtonMapMoveDir = 0;
             state.ButtonMapMoveSeconds = 0.0;
             state.ButtonMapMoveRepeats = 0;
+            state.ButtonMapFeedbackText.clear();
         }
         return;
     }
@@ -2167,6 +2624,7 @@ void Apply(State& state, const Change& change) {
     }
     if (const int slot = SavestateSlotIndexFromKey(row.Key); slot >= 0) {
         if (state.Savestates != nullptr) {
+            (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
             const auto path = SavestateSlotPath(*state.Savestates, slot);
             std::error_code ec;
             const bool exists = std::filesystem::is_regular_file(path, ec) && !ec;
@@ -2261,14 +2719,27 @@ void Apply(State& state, const Change& change) {
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hud_scale") {
+        if (row.Current == kHudScaleHiddenIdx) {
+            state.HideHud = true;
+            (void)state.TheMenu.SyncRowValue("hide_hud", 1);
+            if (!state.ConfigDirectory.empty()) {
+                WriteSettingFile(state.ConfigDirectory + "hide_hud", std::string("1"));
+            }
+            BumpLiveDisplayRevision(state);
+            state.LogLines.push_back("hide_hud=1");
+            return;
+        }
         const int clamped = std::clamp(row.Current, 0, static_cast<int>(kCtrHudScalePresetCount) - 1);
         const char* modeFile = state.DockedMode ? "hud_scale_docked" : "hud_scale_handheld";
+        state.HideHud = false;
+        (void)state.TheMenu.SyncRowValue("hide_hud", 0);
         if (state.DockedMode) {
             state.HudScaleDockedIdx = clamped;
         } else {
             state.HudScaleHandheldIdx = clamped;
         }
         if (!state.ConfigDirectory.empty()) {
+            WriteSettingFile(state.ConfigDirectory + "hide_hud", std::nullopt);
             WriteSettingFile(state.ConfigDirectory + modeFile, state.TheMenu.FileText(change.RowIndex));
         }
         BumpLiveDisplayRevision(state);
@@ -2329,6 +2800,163 @@ void Apply(State& state, const Change& change) {
     std::string value = row.Values[static_cast<size_t>(row.Current)].Name;
     std::replace(value.begin(), value.end(), ' ', '_');
     state.LogLines.push_back(row.Key + "=" + value);
+}
+
+void CycleTexturePackQuality(State& state, int delta) {
+    const auto& rows = state.TheMenu.Rows();
+    for (size_t i = 0U; i < rows.size(); ++i) {
+        if (rows[i].Key != "hd_textures" || rows[i].Values.empty()) continue;
+        const int count = static_cast<int>(rows[i].Values.size());
+        const int nextMode = (rows[i].Current + delta + count) % count;
+        if (nextMode == rows[i].Current) return;
+        if (!state.TheMenu.OverrideAtStart("hd_textures", nextMode)) return;
+        try {
+            Apply(state, Change{i, nextMode});
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "SM3DL_SETTINGS_MENU hd_textures quality change failed: %s\n", error.what());
+        }
+        StarboardCtr::HdRumble::TriggerPreset(
+            StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
+        return;
+    }
+}
+
+void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
+    const int itemCount = static_cast<int>(state.TexPackItems.size());
+    if (itemCount <= 0) {
+        state.TexPackOpen = false;
+        state.TexPackWaitRelease = false;
+        state.TexPackGrabbed = false;
+        state.TexPackPreGrabOrder.clear();
+        return;
+    }
+    if (state.TexPackWaitRelease) {
+        const bool anyDown = buttons.A || buttons.B || buttons.X || buttons.Y ||
+                             buttons.L || buttons.R || buttons.ZL || buttons.ZR ||
+                             buttons.Up || buttons.Down || buttons.Left || buttons.Right ||
+                             buttons.Key;
+        if (!anyDown) {
+            state.TexPackWaitRelease = false;
+        }
+        state.TexPackPrevA = buttons.A;
+        state.TexPackPrevB = buttons.B;
+        state.TexPackPrevX = buttons.X;
+        state.TexPackPrevY = buttons.Y;
+        state.TexPackPrevL = buttons.L;
+        state.TexPackPrevR = buttons.R;
+        state.TexPackMoveDir = 0;
+        state.TexPackMoveSeconds = 0.0;
+        state.TexPackMoveRepeats = 0;
+        return;
+    }
+
+    const int dir = buttons.Up == buttons.Down ? 0 : (buttons.Up ? -1 : 1);
+    bool moveStep = false;
+    if (dir == 0 || dir != state.TexPackMoveDir) {
+        state.TexPackMoveSeconds = 0.0;
+        state.TexPackMoveRepeats = 0;
+        moveStep = (dir != 0);
+    } else {
+        state.TexPackMoveSeconds += std::min(seconds, 0.25);
+        const double due = Menu::kRepeatDelay + Menu::kRepeatPeriod * state.TexPackMoveRepeats;
+        if (state.TexPackMoveSeconds >= due - 1.0e-6) {
+            ++state.TexPackMoveRepeats;
+            moveStep = true;
+        }
+    }
+    state.TexPackMoveDir = dir;
+
+    const bool aEdge = buttons.A && !state.TexPackPrevA;
+    const bool bEdge = buttons.B && !state.TexPackPrevB;
+    const bool xEdge = buttons.X && !state.TexPackPrevX;
+    const bool yEdge = buttons.Y && !state.TexPackPrevY;
+    const bool lEdge = buttons.L && !state.TexPackPrevL;
+    const bool rEdge = buttons.R && !state.TexPackPrevR;
+    state.TexPackPrevA = buttons.A;
+    state.TexPackPrevB = buttons.B;
+    state.TexPackPrevX = buttons.X;
+    state.TexPackPrevY = buttons.Y;
+    state.TexPackPrevL = buttons.L;
+    state.TexPackPrevR = buttons.R;
+
+    state.TexPackSelected = std::clamp(state.TexPackSelected, 0, itemCount - 1);
+
+    if (state.TexPackGrabbed) {
+        if (bEdge || buttons.Key) {
+            if (!state.TexPackPreGrabOrder.empty()) {
+                state.TexPackItems = state.TexPackPreGrabOrder;
+                state.TexPackSelected = std::clamp(
+                    state.TexPackPreGrabSelected, 0,
+                    std::max(0, static_cast<int>(state.TexPackItems.size()) - 1));
+                state.TexPackTogglePos.resize(state.TexPackItems.size());
+                for (size_t i = 0U; i < state.TexPackItems.size(); ++i) {
+                    state.TexPackTogglePos[i] = state.TexPackItems[i].Enabled ? 1.0F : 0.0F;
+                }
+            }
+            state.TexPackGrabbed = false;
+            state.TexPackPreGrabOrder.clear();
+        } else if (aEdge || yEdge) {
+            const bool orderChanged = (state.TexPackItems != state.TexPackPreGrabOrder);
+            state.TexPackGrabbed = false;
+            state.TexPackPreGrabOrder.clear();
+            if (orderChanged) {
+                SaveAndApplyTexturePackPreferences(state);
+                SetStatusToast(state, "Texture pack order updated", 2.4F);
+            } else {
+                StarboardCtr::HdRumble::TriggerPreset(
+                    StarboardCtr::HdRumblePreset::SettingsConfirm, 0.55F, 0.55F, true);
+            }
+        } else if (moveStep && itemCount > 1) {
+            const int target = state.TexPackSelected + dir;
+            if (target >= 0 && target < itemCount) {
+                const size_t cur = static_cast<size_t>(state.TexPackSelected);
+                const size_t dst = static_cast<size_t>(target);
+                std::swap(state.TexPackItems[cur], state.TexPackItems[dst]);
+                if (state.TexPackTogglePos.size() == state.TexPackItems.size()) {
+                    std::swap(state.TexPackTogglePos[cur], state.TexPackTogglePos[dst]);
+                }
+                state.TexPackSelected = target;
+                StarboardCtr::HdRumble::TriggerPreset(
+                    StarboardCtr::HdRumblePreset::SettingsConfirm, 0.38F, 0.38F, true);
+            }
+        }
+        return;
+    }
+
+    if (bEdge || buttons.Key) {
+        state.TexPackOpen = false;
+        state.TexPackWaitRelease = true;
+        state.TexPackGrabbed = false;
+        state.TexPackPreGrabOrder.clear();
+        state.PrevMenuHdTexturesA = true;
+        state.LogLines.push_back("texture_packs=close");
+    } else if (lEdge || rEdge) {
+        CycleTexturePackQuality(state, rEdge ? 1 : -1);
+    } else if (xEdge) {
+        bool anyDisabled = false;
+        for (const auto& item : state.TexPackItems) {
+            if (!item.Enabled) {
+                anyDisabled = true;
+                break;
+            }
+        }
+        if (itemCount >= 2 || anyDisabled) {
+            ResetTexturePackPreferences(state, true);
+        }
+    } else if (yEdge && itemCount >= 2) {
+        state.TexPackGrabbed = true;
+        state.TexPackPreGrabOrder = state.TexPackItems;
+        state.TexPackPreGrabSelected = state.TexPackSelected;
+        StarboardCtr::HdRumble::TriggerPreset(
+            StarboardCtr::HdRumblePreset::SettingsConfirm, 0.45F, 0.45F, true);
+    } else if (moveStep && itemCount > 1) {
+        state.TexPackSelected =
+            (state.TexPackSelected + (dir > 0 ? 1 : (itemCount - 1))) % itemCount;
+    } else if (aEdge) {
+        const size_t idx = static_cast<size_t>(state.TexPackSelected);
+        state.TexPackItems[idx].Enabled = !state.TexPackItems[idx].Enabled;
+        SaveAndApplyTexturePackPreferences(state);
+    }
 }
 
 // --- Drawing ---------------------------------------------------------------
@@ -2440,6 +3068,54 @@ void DrawSliderStepBadge(ImDrawList* list, ImVec2 centre, float iconSize,
                             ImVec2(rx, centre.y + chevH * 0.5F), ink);
 }
 
+void DrawVerticalStepBadge(ImDrawList* list, ImVec2 centre, float iconSize,
+                           ImU32 bg = IM_COL32(255, 255, 255, 255), ImU32 ink = IM_COL32(36, 30, 24, 255)) {
+    const float halfH = iconSize * 0.46F;
+    const float halfW = iconSize * 0.56F;
+    const float stroke = std::max(1.5F, iconSize * 0.075F);
+    const ImVec2 bMin(std::round(centre.x - halfW), std::round(centre.y - halfH));
+    const ImVec2 bMax(std::round(centre.x + halfW), std::round(centre.y + halfH));
+    const float dropY = std::max(1.0F, iconSize * 0.06F);
+    list->AddRectFilled(ImVec2(bMin.x, bMin.y + dropY), ImVec2(bMax.x, bMax.y + dropY), IM_COL32(0, 0, 0, 56), halfH);
+    list->AddRectFilled(bMin, bMax, bg, halfH);
+    list->AddRect(bMin, bMax, ink, halfH, 0, stroke);
+    const float chevW = iconSize * 0.34F;
+    const float chevH = chevW * 0.64F;
+    const float chevOffset = iconSize * 0.06F;
+    const float uy = centre.y - chevOffset;
+    list->AddTriangleFilled(ImVec2(centre.x, uy - chevH),
+                            ImVec2(centre.x - chevW * 0.5F, uy),
+                            ImVec2(centre.x + chevW * 0.5F, uy), ink);
+    const float dy = centre.y + chevOffset;
+    list->AddTriangleFilled(ImVec2(centre.x, dy + chevH),
+                            ImVec2(centre.x - chevW * 0.5F, dy),
+                            ImVec2(centre.x + chevW * 0.5F, dy), ink);
+}
+
+float WideCapBadgeWidth(const GameFonts& fonts, float iconSize, const char* label) {
+    const float glyphSize = iconSize * 0.54F;
+    const float glyphWidth = TextWidth(BodyFont(fonts, glyphSize), glyphSize, label);
+    return std::round(std::max(iconSize * 1.38F, glyphWidth + iconSize * 0.56F));
+}
+
+void DrawWideCapBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, float iconSize, const char* label,
+                      ImU32 bg = IM_COL32(255, 255, 255, 255), ImU32 ink = IM_COL32(36, 30, 24, 255)) {
+    const float halfH = iconSize * 0.46F;
+    const float halfW = WideCapBadgeWidth(fonts, iconSize, label) * 0.5F;
+    const float stroke = std::max(1.5F, iconSize * 0.075F);
+    const ImVec2 bMin(std::round(centre.x - halfW), std::round(centre.y - halfH));
+    const ImVec2 bMax(std::round(centre.x + halfW), std::round(centre.y + halfH));
+    const float dropY = std::max(1.0F, iconSize * 0.06F);
+    list->AddRectFilled(ImVec2(bMin.x, bMin.y + dropY), ImVec2(bMax.x, bMax.y + dropY), IM_COL32(0, 0, 0, 56), halfH);
+    list->AddRectFilled(bMin, bMax, bg, halfH);
+    list->AddRect(bMin, bMax, ink, halfH, 0, stroke);
+    const float glyphSize = iconSize * 0.54F;
+    const float glyphWidth = TextWidth(BodyFont(fonts, glyphSize), glyphSize, label);
+    DrawBodyText(list, fonts, glyphSize,
+                 ImVec2(std::round(centre.x - glyphWidth * 0.5F), std::round(centre.y - glyphSize * 0.51F)), ink,
+                 label);
+}
+
 // Geometric vector category icons drawn crisply via ImDrawList (zero textures).
 void DrawCategoryIcon(ImDrawList* list, const std::string& category, ImVec2 c, float size, ImU32 colour) {
     const float s = size * 0.5F;
@@ -2483,6 +3159,24 @@ void DrawCategoryIcon(ImDrawList* list, const std::string& category, ImVec2 c, f
         const float dotR = std::max(1.5F, s * 0.13F);
         list->AddCircleFilled(ImVec2(c.x + s * 0.28F, c.y + s * 0.14F), dotR, colour, 12);
         list->AddCircleFilled(ImVec2(c.x + s * 0.54F, c.y - s * 0.14F), dotR, colour, 12);
+        return;
+    }
+    if (category == "Camera") {
+        // Crisp camera body with top viewfinder bump and centered lens ring.
+        const ImVec2 bodyMin(std::round(c.x - s * 0.90F), std::round(c.y - s * 0.44F));
+        const ImVec2 bodyMax(std::round(c.x + s * 0.90F), std::round(c.y + s * 0.68F));
+        list->AddRect(bodyMin, bodyMax, colour, std::max(2.0F, size * 0.12F), 0, stroke);
+        const ImVec2 bumpPts[4] = {
+            ImVec2(std::round(c.x - s * 0.42F), bodyMin.y),
+            ImVec2(std::round(c.x - s * 0.26F), std::round(c.y - s * 0.74F)),
+            ImVec2(std::round(c.x + s * 0.26F), std::round(c.y - s * 0.74F)),
+            ImVec2(std::round(c.x + s * 0.42F), bodyMin.y),
+        };
+        list->AddPolyline(bumpPts, 4, colour, 0, stroke);
+        const float lensY = (bodyMin.y + bodyMax.y) * 0.5F;
+        list->AddCircle(ImVec2(std::round(c.x), std::round(lensY)), std::max(2.6F, s * 0.34F), colour, 18, stroke);
+        list->AddCircleFilled(ImVec2(std::round(c.x + s * 0.56F), std::round(bodyMin.y + (bodyMax.y - bodyMin.y) * 0.28F)),
+                              std::max(1.2F, s * 0.10F), colour, 10);
         return;
     }
     if (category == "Audio") {
@@ -2580,6 +3274,802 @@ bool IsOnOffBooleanRow(const Row& row) {
            (row.Values[0].Name == "on" && row.Values[1].Name == "off");
 }
 
+// Draws a sleek resolution-independent Nintendo Switch Pro / Joy-Con controller
+// silhouette with live-highlighted physical buttons (selected action's bound
+// button glows in `boundCol`; any physically held button glows in `liveCol`).
+void DrawSwitchControllerDiagram(ImDrawList* list,
+                                 const GameFonts& fonts,
+                                 ImVec2 areaMin,
+                                 ImVec2 areaMax,
+                                 NativeGamepadButton boundHighlight,
+                                 const Buttons& liveButtons,
+                                 ImU32 boundCol,
+                                 ImU32 liveCol,
+                                 bool capturingPulse) {
+    const float availW = std::max(80.0F, (areaMax.x - areaMin.x) * 0.90F);
+    const float availH = std::max(60.0F, (areaMax.y - areaMin.y) * 0.88F);
+    const float ctrlW = std::min(availW, availH * 1.48F);
+    const float ctrlH = ctrlW / 1.48F;
+    const float cx = (areaMin.x + areaMax.x) * 0.5F;
+    const float cy = (areaMin.y + areaMax.y) * 0.5F + ctrlH * 0.03F;
+
+    const auto pt = [cx, cy, ctrlW, ctrlH](float nx, float ny) -> ImVec2 {
+        return ImVec2(std::round(cx + nx * ctrlW), std::round(cy + ny * ctrlH));
+    };
+
+    const ImU32 shellShadow = IM_COL32(0, 0, 0, 74);
+    const ImU32 shellBody = IM_COL32(36, 42, 54, 255);
+    const ImU32 shellInner = IM_COL32(46, 54, 68, 255);
+    const ImU32 shellRim = IM_COL32(255, 255, 255, 36);
+    const ImU32 capRestFill = IM_COL32(64, 72, 86, 255);
+    const ImU32 capRestRim = IM_COL32(120, 132, 150, 150);
+    const ImU32 capRestInk = IM_COL32(226, 234, 246, 235);
+
+    auto buttonStyle = [&](NativeGamepadButton btn, ImU32& fill, ImU32& rim, ImU32& ink,
+                           bool& glow, ImU32& glowCol) {
+        const bool isBound = (btn != NativeGamepadButton::None && btn == boundHighlight);
+        const bool isHeld = IsLiveMenuButtonHeld(liveButtons, btn);
+        glow = isBound || isHeld;
+        if (isHeld) {
+            fill = liveCol;
+            rim = IM_COL32(255, 255, 255, 240);
+            ink = ContrastTextOn(liveCol);
+            glowCol = liveCol;
+        } else if (isBound) {
+            const ImU32 col = capturingPulse ? liveCol : boundCol;
+            fill = col;
+            rim = IM_COL32(255, 255, 255, 230);
+            ink = ContrastTextOn(col);
+            glowCol = col;
+        } else {
+            fill = capRestFill;
+            rim = capRestRim;
+            ink = capRestInk;
+            glowCol = 0U;
+        }
+    };
+
+    auto drawPillButton = [&](float nx, float ny, float nw, float nh, float radFrac,
+                              NativeGamepadButton btn, const char* label) {
+        ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
+        bool glow = false;
+        buttonStyle(btn, fill, rim, ink, glow, glowCol);
+        const float halfW = nw * ctrlW * 0.5F;
+        const float halfH = nh * ctrlH * 0.5F;
+        const ImVec2 c = pt(nx, ny);
+        const ImVec2 bMin(std::round(c.x - halfW), std::round(c.y - halfH));
+        const ImVec2 bMax(std::round(c.x + halfW), std::round(c.y + halfH));
+        const float rad = std::max(3.0F, (bMax.y - bMin.y) * radFrac);
+        if (glow) {
+            const float g = std::max(3.0F, ctrlW * 0.015F);
+            list->AddRectFilled(ImVec2(bMin.x - g, bMin.y - g), ImVec2(bMax.x + g, bMax.y + g),
+                                WithAlpha(glowCol, 88), rad + g);
+        }
+        list->AddRectFilled(bMin, bMax, fill, rad);
+        list->AddRect(bMin, bMax, rim, rad, 0, glow ? 1.8F : 1.1F);
+        if (label != nullptr && label[0] != '\0') {
+            const float lblSz = std::max(10.0F, std::round((bMax.y - bMin.y) * 0.62F));
+            const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, label);
+            DrawBodyText(list, fonts, lblSz,
+                         ImVec2(std::round((bMin.x + bMax.x - tw) * 0.5F),
+                                std::round(c.y - lblSz * 0.50F)),
+                         ink, label);
+        }
+    };
+
+    // 1. Rear Triggers (ZL / ZR) sitting behind top shoulders.
+    drawPillButton(-0.29F, -0.44F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::LeftTrigger, "ZL");
+    drawPillButton(0.29F, -0.44F, 0.21F, 0.115F, 0.36F, NativeGamepadButton::RightTrigger, "ZR");
+
+    // 2. Shoulder Bumpers (L / R).
+    drawPillButton(-0.29F, -0.31F, 0.26F, 0.105F, 0.45F, NativeGamepadButton::LeftShoulder, "L");
+    drawPillButton(0.29F, -0.31F, 0.26F, 0.105F, 0.45F, NativeGamepadButton::RightShoulder, "R");
+
+    // 3. Switch Pro / Joy-Con Grip Body Silhouette (ambient shadow + rounded lobes + center bridge).
+    const float lobeRad = std::round(ctrlW * 0.14F);
+    const float bridgeRad = std::round(ctrlW * 0.06F);
+    const ImVec2 lMin = pt(-0.46F, -0.25F);
+    const ImVec2 lMax = pt(-0.12F, 0.45F);
+    const ImVec2 rMin = pt(0.12F, -0.25F);
+    const ImVec2 rMax = pt(0.46F, 0.45F);
+    const ImVec2 cMin = pt(-0.26F, -0.24F);
+    const ImVec2 cMax = pt(0.26F, 0.24F);
+
+    const ImVec2 sh(2.0F, 5.0F);
+    list->AddRectFilled(ImVec2(lMin.x + sh.x, lMin.y + sh.y), ImVec2(lMax.x + sh.x, lMax.y + sh.y),
+                        shellShadow, lobeRad);
+    list->AddRectFilled(ImVec2(rMin.x + sh.x, rMin.y + sh.y), ImVec2(rMax.x + sh.x, rMax.y + sh.y),
+                        shellShadow, lobeRad);
+    list->AddRectFilled(ImVec2(cMin.x + sh.x, cMin.y + sh.y), ImVec2(cMax.x + sh.x, cMax.y + sh.y),
+                        shellShadow, bridgeRad);
+
+    list->AddRectFilled(lMin, lMax, shellBody, lobeRad);
+    list->AddRectFilled(rMin, rMax, shellBody, lobeRad);
+    list->AddRectFilled(cMin, cMax, shellBody, bridgeRad);
+    // Subtle inner deck sheen.
+    list->AddRectFilled(ImVec2(cMin.x + 3.0F, cMin.y + 3.0F), ImVec2(cMax.x - 3.0F, cMax.y - 3.0F),
+                        shellInner, std::max(2.0F, bridgeRad - 2.0F));
+    list->AddRect(lMin, lMax, shellRim, lobeRad, 0, 1.2F);
+    list->AddRect(rMin, rMax, shellRim, lobeRad, 0, 1.2F);
+    // Four tiny player-indicator LED pips along bottom center bridge.
+    const float ledR = std::max(1.5F, ctrlW * 0.008F);
+    const float ledGap = ctrlW * 0.032F;
+    const float ledY = pt(0.0F, 0.17F).y;
+    for (int i = 0; i < 4; ++i) {
+        const float lx = cx + (static_cast<float>(i) - 1.5F) * ledGap;
+        list->AddCircleFilled(ImVec2(std::round(lx), ledY), ledR,
+                              i == 0 ? IM_COL32(92, 232, 134, 220) : IM_COL32(90, 102, 120, 140), 10);
+    }
+
+    // 4. Minus (-) and Plus (+) Center Buttons.
+    auto drawCenterSymbolButton = [&](float nx, float ny, NativeGamepadButton btn, bool isPlus) {
+        ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
+        bool glow = false;
+        buttonStyle(btn, fill, rim, ink, glow, glowCol);
+        const ImVec2 c = pt(nx, ny);
+        const float r = std::max(7.0F, ctrlW * 0.041F);
+        if (glow) {
+            list->AddCircleFilled(c, r + std::max(3.0F, ctrlW * 0.015F), WithAlpha(glowCol, 92), 20);
+        }
+        list->AddCircleFilled(c, r, fill, 20);
+        list->AddCircle(c, r, rim, 20, glow ? 1.8F : 1.1F);
+        const float arm = r * 0.48F;
+        const float thick = std::max(1.8F, r * 0.22F);
+        list->AddRectFilled(ImVec2(c.x - arm, c.y - thick * 0.5F),
+                            ImVec2(c.x + arm, c.y + thick * 0.5F), ink, thick * 0.35F);
+        if (isPlus) {
+            list->AddRectFilled(ImVec2(c.x - thick * 0.5F, c.y - arm),
+                                ImVec2(c.x + thick * 0.5F, c.y + arm), ink, thick * 0.35F);
+        }
+    };
+    drawCenterSymbolButton(-0.095F, -0.11F, NativeGamepadButton::Back, false);
+    drawCenterSymbolButton(0.095F, -0.11F, NativeGamepadButton::Start, true);
+
+    // 5. Left & Right Analog Sticks (L3 / R3).
+    auto drawStick = [&](float nx, float ny, NativeGamepadButton btn, const char* label) {
+        ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
+        bool glow = false;
+        buttonStyle(btn, fill, rim, ink, glow, glowCol);
+        const ImVec2 c = pt(nx, ny);
+        const float wellR = std::max(12.0F, ctrlW * 0.082F);
+        const float capR = wellR * 0.78F;
+        list->AddCircleFilled(c, wellR, IM_COL32(24, 28, 36, 255), 28);
+        list->AddCircle(c, wellR, IM_COL32(255, 255, 255, 24), 28, 1.0F);
+        if (glow) {
+            list->AddCircleFilled(c, wellR + std::max(3.0F, ctrlW * 0.014F), WithAlpha(glowCol, 88), 28);
+        }
+        list->AddCircleFilled(c, capR, fill, 24);
+        list->AddCircle(c, capR, rim, 24, glow ? 1.8F : 1.1F);
+        const float lblSz = std::max(9.0F, std::round(capR * 0.86F));
+        const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, label);
+        DrawBodyText(list, fonts, lblSz,
+                     ImVec2(std::round(c.x - tw * 0.5F), std::round(c.y - lblSz * 0.50F)),
+                     ink, label);
+    };
+    drawStick(-0.30F, -0.07F, NativeGamepadButton::LeftStick, "L3");
+    drawStick(0.22F, 0.24F, NativeGamepadButton::RightStick, "R3");
+
+    // 6. D-Pad (4 individually highlightable directional arms).
+    {
+        const ImVec2 dc = pt(-0.23F, 0.23F);
+        const float armLen = std::max(12.0F, ctrlW * 0.086F);
+        const float armHalfT = std::max(5.5F, ctrlW * 0.029F);
+        const float armRad = std::max(2.0F, armHalfT * 0.35F);
+        // Dark base cross housing.
+        list->AddRectFilled(ImVec2(dc.x - armLen - 2.0F, dc.y - armHalfT - 2.0F),
+                            ImVec2(dc.x + armLen + 2.0F, dc.y + armHalfT + 2.0F),
+                            IM_COL32(24, 28, 36, 255), armRad + 1.5F);
+        list->AddRectFilled(ImVec2(dc.x - armHalfT - 2.0F, dc.y - armLen - 2.0F),
+                            ImVec2(dc.x + armHalfT + 2.0F, dc.y + armLen + 2.0F),
+                            IM_COL32(24, 28, 36, 255), armRad + 1.5F);
+        // Center pivot tile.
+        list->AddRectFilled(ImVec2(dc.x - armHalfT, dc.y - armHalfT),
+                            ImVec2(dc.x + armHalfT, dc.y + armHalfT), capRestFill, 1.0F);
+        struct DpadArm {
+            NativeGamepadButton Btn;
+            ImVec2 Min;
+            ImVec2 Max;
+            ImVec2 TriA;
+            ImVec2 TriB;
+            ImVec2 TriC;
+        };
+        const float triS = armHalfT * 0.48F;
+        const float triOff = armHalfT + (armLen - armHalfT) * 0.52F;
+        const std::array<DpadArm, 4> arms{{
+            {NativeGamepadButton::DpadUp,
+             ImVec2(dc.x - armHalfT, dc.y - armLen), ImVec2(dc.x + armHalfT, dc.y - armHalfT * 0.5F),
+             ImVec2(dc.x, dc.y - triOff - triS * 0.65F),
+             ImVec2(dc.x - triS, dc.y - triOff + triS * 0.55F),
+             ImVec2(dc.x + triS, dc.y - triOff + triS * 0.55F)},
+            {NativeGamepadButton::DpadDown,
+             ImVec2(dc.x - armHalfT, dc.y + armHalfT * 0.5F), ImVec2(dc.x + armHalfT, dc.y + armLen),
+             ImVec2(dc.x, dc.y + triOff + triS * 0.65F),
+             ImVec2(dc.x - triS, dc.y + triOff - triS * 0.55F),
+             ImVec2(dc.x + triS, dc.y + triOff - triS * 0.55F)},
+            {NativeGamepadButton::DpadLeft,
+             ImVec2(dc.x - armLen, dc.y - armHalfT), ImVec2(dc.x - armHalfT * 0.5F, dc.y + armHalfT),
+             ImVec2(dc.x - triOff - triS * 0.65F, dc.y),
+             ImVec2(dc.x - triOff + triS * 0.55F, dc.y - triS),
+             ImVec2(dc.x - triOff + triS * 0.55F, dc.y + triS)},
+            {NativeGamepadButton::DpadRight,
+             ImVec2(dc.x + armHalfT * 0.5F, dc.y - armHalfT), ImVec2(dc.x + armLen, dc.y + armHalfT),
+             ImVec2(dc.x + triOff + triS * 0.65F, dc.y),
+             ImVec2(dc.x + triOff - triS * 0.55F, dc.y - triS),
+             ImVec2(dc.x + triOff - triS * 0.55F, dc.y + triS)},
+        }};
+        for (const auto& arm : arms) {
+            ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
+            bool glow = false;
+            buttonStyle(arm.Btn, fill, rim, ink, glow, glowCol);
+            if (glow) {
+                const float g = std::max(2.5F, ctrlW * 0.012F);
+                list->AddRectFilled(ImVec2(arm.Min.x - g, arm.Min.y - g),
+                                    ImVec2(arm.Max.x + g, arm.Max.y + g),
+                                    WithAlpha(glowCol, 96), armRad + g);
+            }
+            list->AddRectFilled(arm.Min, arm.Max, fill, armRad);
+            list->AddRect(arm.Min, arm.Max, rim, armRad, 0, glow ? 1.6F : 0.9F);
+            list->AddTriangleFilled(arm.TriA, arm.TriB, arm.TriC, ink);
+        }
+    }
+
+    // 7. Nintendo Switch ABXY Face Button Diamond (X top, Y left, A right, B bottom).
+    {
+        const ImVec2 fc = pt(0.31F, -0.07F);
+        const float dist = std::max(14.0F, ctrlW * 0.083F);
+        const float btnR = std::max(7.5F, ctrlW * 0.043F);
+        struct FaceSpec {
+            NativeGamepadButton Btn;
+            const char* Label;
+            float Dx;
+            float Dy;
+        };
+        const std::array<FaceSpec, 4> faces{{
+            {NativeGamepadButton::X, "X", 0.0F, -dist},
+            {NativeGamepadButton::Y, "Y", -dist, 0.0F},
+            {NativeGamepadButton::A, "A", dist, 0.0F},
+            {NativeGamepadButton::B, "B", 0.0F, dist},
+        }};
+        for (const auto& f : faces) {
+            ImU32 fill = 0U, rim = 0U, ink = 0U, glowCol = 0U;
+            bool glow = false;
+            buttonStyle(f.Btn, fill, rim, ink, glow, glowCol);
+            const ImVec2 c(std::round(fc.x + f.Dx), std::round(fc.y + f.Dy));
+            if (glow) {
+                list->AddCircleFilled(c, btnR + std::max(3.0F, ctrlW * 0.015F), WithAlpha(glowCol, 96), 24);
+            }
+            list->AddCircleFilled(c, btnR, fill, 24);
+            list->AddCircle(c, btnR, rim, 24, glow ? 1.8F : 1.1F);
+            const float lblSz = std::max(10.0F, std::round(btnR * 1.18F));
+            const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, f.Label);
+            DrawBodyText(list, fonts, lblSz,
+                         ImVec2(std::round(c.x - tw * 0.5F), std::round(c.y - lblSz * 0.50F)),
+                         ink, f.Label);
+        }
+    }
+}
+
+void DrawTexturePacksScreen(State& state, float width, float height) {
+    if (state.TexPackItems.empty()) return;
+
+    const auto& theme = StarboardCtr::GetTitleHooks().MenuTheme;
+    const ImU32 kShadow = theme.Shadow;
+    const ImU32 kPanel = theme.Panel;
+    const ImU32 kPanelLight = theme.PanelLight;
+    const ImU32 kButtonSelected = theme.ButtonSelected;
+    const ImU32 kSelectRim = theme.SelectRim;
+    const ImU32 kText = theme.Text;
+    const ImU32 kSelectedText = theme.SelectedText;
+    const ImU32 kNoteText = theme.NoteText;
+    const ImU32 kOn = theme.AccentOn;
+    const ImU32 kOff = theme.AccentOff;
+    const ImU32 kDivider = theme.Divider;
+    const ImU32 kFooterBg = theme.FooterBg;
+    const ImU32 kControlSurface = theme.ControlSurface;
+    const ImU32 kControlSurfaceSel = theme.ControlSurfaceSelected;
+    const ImU32 kControlText = theme.ControlText;
+    const ImU32 kBadgeBg = theme.BadgeBg;
+    const ImU32 kBadgeBorder = theme.BadgeBorder;
+    const ImU32 kThumbFill = theme.ThumbFill;
+
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    const GameFonts& fonts = state.Fonts;
+    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0F, 0.05F);
+    const float smooth = dt > 0.0F ? (1.0F - std::exp(-24.0F * dt)) : 1.0F;
+
+    int qualityMode = 2;
+    if (const Row* hdRow = state.TheMenu.Find("hd_textures")) {
+        qualityMode = std::clamp(hdRow->Current, 0, 2);
+    }
+    const bool masterOff = (qualityMode == 0);
+
+    const int totalItems = static_cast<int>(state.TexPackItems.size());
+    int enabledCount = 0;
+    for (const auto& item : state.TexPackItems) {
+        if (item.Enabled) ++enabledCount;
+    }
+
+    constexpr int kMaxVisible = 5;
+    const int visCount = std::max(1, std::min(totalItems, kMaxVisible));
+
+    // Backdrop dim over the underlying Settings menu.
+    list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(width, height), IM_COL32(0, 0, 0, 140));
+
+    const float modalW = std::round(std::min(width * 0.78F, height * 1.38F));
+    const float modalHdrH = std::round(height * 0.068F);
+    const float qualityBarH = std::round(height * 0.064F);
+    const float sectionHdrH = std::round(height * 0.036F);
+    const float modalPad = std::round(height * 0.018F);
+    const float listPadY = std::round(height * 0.012F);
+    const float modalDescH = std::round(height * 0.044F);
+    const float modalHintsH = std::round(height * 0.056F);
+    const float modalFootH = modalDescH + modalHintsH;
+    const float itemGap = std::max(4.0F, std::round(height * 0.008F));
+    const float maxBodyH = std::max(
+        80.0F,
+        std::round(height * 0.88F) - modalHdrH - qualityBarH - sectionHdrH - modalFootH - listPadY * 2.0F);
+    const float idealItemH = std::round(height * 0.094F);
+    const float itemH = std::max(
+        46.0F,
+        std::floor(std::min(idealItemH,
+                            (maxBodyH - itemGap * static_cast<float>(std::max(0, visCount - 1))) /
+                                static_cast<float>(visCount))));
+    const float listH = static_cast<float>(visCount) * itemH +
+                        static_cast<float>(std::max(0, visCount - 1)) * itemGap;
+    const float modalH = modalHdrH + qualityBarH + sectionHdrH + listPadY * 2.0F + listH + modalFootH;
+
+    const ImVec2 mMin(std::round((width - modalW) * 0.5F), std::round((height - modalH) * 0.5F));
+    const ImVec2 mMax(mMin.x + modalW, mMin.y + modalH);
+    const float mRound = std::round(height * 0.020F);
+    const float contentPadX = std::round(modalPad * 1.25F);
+
+    // Elevation shadow + Switch card frame.
+    list->AddRectFilled(ImVec2(mMin.x - 5.0F, mMin.y + 9.0F), ImVec2(mMax.x + 5.0F, mMax.y + 14.0F),
+                        ScaleAlpha(kShadow, 0.62F), mRound + 5.0F);
+    list->AddRectFilled(ImVec2(mMin.x - 2.0F, mMin.y - 2.0F), ImVec2(mMax.x + 2.0F, mMax.y + 2.0F),
+                        WithAlpha(kSelectRim, 224), mRound + 2.0F);
+    list->AddRectFilled(mMin, mMax, kPanel, mRound);
+    list->AddRectFilled(mMin, ImVec2(mMax.x, mMin.y + modalHdrH), kPanelLight, mRound,
+                        ImDrawFlags_RoundCornersTop);
+    list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH), mMax, kFooterBg, mRound,
+                        ImDrawFlags_RoundCornersBottom);
+    list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH - 1.0F),
+                        ImVec2(mMax.x, mMin.y + modalHdrH + 0.5F), kDivider);
+    list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH + qualityBarH - 1.0F),
+                        ImVec2(mMax.x, mMin.y + modalHdrH + qualityBarH + 0.5F), kDivider);
+    list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH - 1.0F),
+                        ImVec2(mMax.x, mMax.y - modalFootH + 0.5F), kDivider);
+
+    // Header: "Texture packs" on left, pack summary pill on right.
+    const float hdrTextSz = std::round(height * 0.0285F);
+    DrawBodyText(list, fonts, hdrTextSz,
+                 ImVec2(std::round(mMin.x + contentPadX),
+                        std::round(mMin.y + (modalHdrH - hdrTextSz) * 0.50F)),
+                 kSelectedText, "Texture packs");
+    {
+        std::string summaryText;
+        if (totalItems == 1 && enabledCount == 1) {
+            summaryText = "1 pack";
+        } else {
+            summaryText = std::to_string(enabledCount) + " / " + std::to_string(totalItems) + " active";
+        }
+        const bool showActiveDot = (!masterOff && enabledCount > 0);
+        const float stSz = std::round(height * 0.0205F);
+        const float pillH = std::round(modalHdrH * 0.58F);
+        const float dotR = showActiveDot ? std::max(3.5F, pillH * 0.14F) : 0.0F;
+        const float dotSpace = showActiveDot ? (dotR * 2.0F + pillH * 0.24F) : 0.0F;
+        const float maxStW = std::max(60.0F, modalW * 0.42F - dotSpace);
+        const float rawW = TextWidth(BodyFont(fonts, stSz), stSz, summaryText.c_str());
+        const float drawSz = rawW > maxStW ? std::max(10.0F, stSz * (maxStW / rawW)) : stSz;
+        const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, summaryText.c_str());
+        const float pillW = txtW + dotSpace + pillH * 0.85F;
+        const float hdrMidY = mMin.y + modalHdrH * 0.5F;
+        const ImVec2 pMax(std::round(mMax.x - contentPadX), std::round(hdrMidY + pillH * 0.5F));
+        const ImVec2 pMin(std::round(pMax.x - pillW), std::round(hdrMidY - pillH * 0.5F));
+        list->AddRectFilled(pMin, pMax, showActiveDot ? WithAlpha(kOn, 32) : kControlSurface, pillH * 0.48F);
+        list->AddRect(pMin, pMax, showActiveDot ? WithAlpha(kOn, 185) : kDivider, pillH * 0.48F, 0, 1.0F);
+        const float startX = (pMin.x + pMax.x - (txtW + dotSpace)) * 0.5F;
+        if (showActiveDot) {
+            list->AddCircleFilled(ImVec2(std::round(startX + dotR), hdrMidY), dotR, kOn, 16);
+        }
+        DrawBodyText(list, fonts, drawSz,
+                     ImVec2(std::round(startX + dotSpace), std::round(hdrMidY - drawSz * 0.50F)),
+                     showActiveDot ? kSelectedText : kNoteText, summaryText.c_str());
+    }
+
+    // Top Quality Bar: [L]  Off  |  Half  |  Full  [R]
+    {
+        const float barTop = mMin.y + modalHdrH;
+        const float barMidY = barTop + qualityBarH * 0.5F;
+        const float barAlpha = state.TexPackGrabbed ? 0.55F : 1.0F;
+        const float shCapH = std::round(qualityBarH * 0.52F);
+        const float shCapW = std::round(shCapH * 1.48F);
+        const float shFontSz = std::round(shCapH * 0.62F);
+        auto drawShoulderPill = [&](float xLeft, const char* txt) {
+            const ImVec2 sMin(std::round(xLeft), std::round(barMidY - shCapH * 0.5F));
+            const ImVec2 sMax(std::round(xLeft + shCapW), std::round(barMidY + shCapH * 0.5F));
+            list->AddRectFilled(sMin, sMax, ScaleAlpha(kBadgeBg, barAlpha), shCapH * 0.45F);
+            list->AddRect(sMin, sMax, ScaleAlpha(kBadgeBorder, barAlpha), shCapH * 0.45F, 0, 1.2F);
+            const float tw = TextWidth(BodyFont(fonts, shFontSz), shFontSz, txt);
+            DrawBodyText(list, fonts, shFontSz,
+                         ImVec2(std::round((sMin.x + sMax.x - tw) * 0.5F),
+                                std::round(barMidY - shFontSz * 0.50F)),
+                         ScaleAlpha(ContrastTextOn(kBadgeBg), barAlpha), txt);
+        };
+        const float leftL = mMin.x + contentPadX;
+        const float rightR = mMax.x - contentPadX - shCapW;
+        drawShoulderPill(leftL, "L");
+        drawShoulderPill(rightR, "R");
+
+        const float innerLeft = leftL + shCapW + modalPad * 0.75F;
+        const float innerRight = rightR - modalPad * 0.75F;
+        const float pillGap = std::round(modalPad * 0.65F);
+        constexpr std::array<const char*, 3> kQualityLabels{"Off", "Half", "Full"};
+        const float pillW = std::floor(
+            (innerRight - innerLeft - pillGap * static_cast<float>(kQualityLabels.size() - 1U)) /
+            static_cast<float>(kQualityLabels.size()));
+        const float pillH = std::round(qualityBarH * 0.66F);
+        const float pillRad = pillH * 0.46F;
+        const float qualTxtSz = std::round(height * 0.0215F);
+        for (size_t qi = 0U; qi < kQualityLabels.size(); ++qi) {
+            const bool isActive = (static_cast<int>(qi) == qualityMode);
+            const ImVec2 pMin(std::round(innerLeft + static_cast<float>(qi) * (pillW + pillGap)),
+                              std::round(barMidY - pillH * 0.5F));
+            const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
+            const ImU32 pFill = isActive ? kControlSurfaceSel : kControlSurface;
+            const ImU32 pBorder = isActive ? kSelectRim : kDivider;
+            const ImU32 pInk = isActive ? kSelectedText : kControlText;
+            list->AddRectFilled(pMin, pMax, ScaleAlpha(pFill, barAlpha), pillRad);
+            list->AddRect(pMin, pMax, ScaleAlpha(pBorder, barAlpha), pillRad, 0, isActive ? 2.0F : 1.0F);
+
+            const char* qLabel = kQualityLabels[qi];
+            const float dotSpace = isActive ? (pillH * 0.46F) : 0.0F;
+            const float maxTxtW = std::max(36.0F, pillW - pillH * 0.65F - dotSpace);
+            const float rawW = TextWidth(BodyFont(fonts, qualTxtSz), qualTxtSz, qLabel);
+            const float drawSz = rawW > maxTxtW ? std::max(10.0F, qualTxtSz * (maxTxtW / rawW)) : qualTxtSz;
+            const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, qLabel);
+            const float startX = (pMin.x + pMax.x - (txtW + dotSpace)) * 0.5F;
+            if (isActive) {
+                const float dotR = std::max(3.5F, pillH * 0.14F);
+                const ImU32 dotCol = (qi == 0U) ? kOff : kOn;
+                list->AddCircleFilled(ImVec2(std::round(startX + dotR), barMidY), dotR,
+                                      ScaleAlpha(dotCol, barAlpha), 16);
+            }
+            DrawBodyText(list, fonts, drawSz,
+                         ImVec2(std::round(startX + dotSpace), std::round(barMidY - drawSz * 0.50F)),
+                         ScaleAlpha(pInk, barAlpha), qLabel);
+        }
+    }
+
+    // Quiet column/section datum strip above the pack sheet.
+    const float sectionTop = mMin.y + modalHdrH + qualityBarH;
+    const float listLeft = mMin.x + contentPadX;
+    const bool hasScroll = totalItems > visCount;
+    const float scrollTrackW = hasScroll ? std::max(4.0F, std::round(height * 0.0045F)) : 0.0F;
+    const float listRight = mMax.x - contentPadX - (hasScroll ? (scrollTrackW + modalPad * 0.55F) : 0.0F);
+    {
+        const float secMidY = sectionTop + sectionHdrH * 0.56F;
+        const float secSz = std::round(height * 0.0165F);
+        DrawBodyText(list, fonts, secSz,
+                     ImVec2(std::round(listLeft), std::round(secMidY - secSz * 0.50F)),
+                     ScaleAlpha(kNoteText, 0.80F), "INSTALLED PACKS");
+        if (totalItems >= 2) {
+            const char* rightHint = state.TexPackGrabbed ? "Reordering priority..." : "Highest priority at top";
+            const float rhW = TextWidth(BodyFont(fonts, secSz), secSz, rightHint);
+            DrawBodyText(list, fonts, secSz,
+                         ImVec2(std::round(listRight - rhW), std::round(secMidY - secSz * 0.50F)),
+                         state.TexPackGrabbed ? kSelectRim : ScaleAlpha(kNoteText, 0.74F), rightHint);
+        }
+        list->AddLine(ImVec2(listLeft, std::round(sectionTop + sectionHdrH - 1.0F)),
+                      ImVec2(listRight, std::round(sectionTop + sectionHdrH - 1.0F)),
+                      ScaleAlpha(kDivider, 0.75F), 1.0F);
+    }
+
+    // Smooth toggle knob animation + scroll window.
+    if (state.TexPackTogglePos.size() != state.TexPackItems.size()) {
+        state.TexPackTogglePos.resize(state.TexPackItems.size());
+        for (size_t i = 0U; i < state.TexPackItems.size(); ++i) {
+            state.TexPackTogglePos[i] = state.TexPackItems[i].Enabled ? 1.0F : 0.0F;
+        }
+    } else {
+        for (size_t i = 0U; i < state.TexPackItems.size(); ++i) {
+            const float target = state.TexPackItems[i].Enabled ? 1.0F : 0.0F;
+            state.TexPackTogglePos[i] += (target - state.TexPackTogglePos[i]) * smooth;
+            if (std::fabs(target - state.TexPackTogglePos[i]) < 0.01F) {
+                state.TexPackTogglePos[i] = target;
+            }
+        }
+    }
+
+    const int cursor = std::clamp(state.TexPackSelected, 0, totalItems - 1);
+    int scrollTop = std::clamp(state.TexPackScroll, 0, std::max(0, totalItems - visCount));
+    if (cursor < scrollTop) scrollTop = cursor;
+    if (cursor >= scrollTop + visCount) scrollTop = cursor - visCount + 1;
+    state.TexPackScroll = scrollTop;
+
+    // Zero-pill-on-pill Pack Priority Sheet (unselected rows sit directly on kPanel
+    // separated by 1px hairline dividers; only the focused/grabbed row lifts).
+    const float listTop = sectionTop + sectionHdrH + listPadY;
+    const float focusPadX = std::round(contentPadX * 0.28F);
+    const float focusBarW = std::max(3.5F, std::round(height * 0.0042F));
+    const float focusBarInset = std::round(itemH * 0.14F);
+    const float cardRad = std::round(itemH * 0.20F);
+    const float nameSz = std::round(std::min(itemH * 0.34F, height * 0.0245F));
+    const float metaSz = std::round(std::min(itemH * 0.245F, height * 0.0185F));
+    const float rankSz = std::round(std::min(itemH * 0.285F, height * 0.0205F));
+    const float stateSz = std::round(std::min(itemH * 0.30F, height * 0.0215F));
+    const float trackH = std::round(std::clamp(itemH * 0.36F, 18.0F, 30.0F));
+    const float trackW = std::round(trackH * 1.88F);
+    const float stateGap = std::round(trackH * 0.45F);
+    const float maxStateLblW = std::max(TextWidth(BodyFont(fonts, stateSz), stateSz, "On"),
+                                        TextWidth(BodyFont(fonts, stateSz), stateSz, "Off"));
+    const float rankColW = std::max(std::round(itemH * 0.72F),
+                                    TextWidth(BodyFont(fonts, rankSz), rankSz, "#99") + std::round(itemH * 0.30F));
+
+    float iy = listTop;
+    for (int vi = 0; vi < visCount; ++vi) {
+        const int idx = scrollTop + vi;
+        if (idx >= totalItems) break;
+        const auto& entry = state.TexPackItems[static_cast<size_t>(idx)];
+        const bool isFocused = (idx == cursor);
+        const bool isGrabbed = isFocused && state.TexPackGrabbed;
+        const float rowY = std::round(iy);
+        const float iMidY = rowY + itemH * 0.5F;
+
+        // Crisp 1px hairline divider between unselected rows (never touching the focused card).
+        if (vi + 1 < visCount && (idx + 1) < totalItems && !isFocused && (idx + 1) != cursor) {
+            const float divY = std::round(rowY + itemH + itemGap * 0.5F);
+            list->AddLine(ImVec2(listLeft, divY), ImVec2(listRight, divY), kDivider, 1.0F);
+        }
+
+        // Focused or lifted grabbed card (drawn behind row content).
+        if (isFocused) {
+            const float liftExpandX = isGrabbed ? 2.0F : 0.0F;
+            const ImVec2 fMin(listLeft - focusPadX - liftExpandX, rowY);
+            const ImVec2 fMax(listRight + focusPadX + liftExpandX, rowY + itemH);
+            if (isGrabbed) {
+                list->AddRectFilled(ImVec2(fMin.x - 2.0F, fMin.y + 6.0F),
+                                    ImVec2(fMax.x + 2.0F, fMax.y + 9.0F),
+                                    ScaleAlpha(kShadow, 0.34F), cardRad + 2.0F);
+                list->AddRectFilled(ImVec2(fMin.x, fMin.y + 3.5F),
+                                    ImVec2(fMax.x, fMax.y + 5.5F),
+                                    ScaleAlpha(kShadow, 0.56F), cardRad);
+                list->AddRectFilled(fMin, fMax, kButtonSelected, cardRad);
+                list->AddRectFilled(fMin, fMax, WithAlpha(kSelectRim, 28), cardRad);
+                list->AddRect(fMin, fMax, kSelectRim, cardRad, 0,
+                              std::max(2.0F, std::round(height * 0.0024F)));
+            } else {
+                list->AddRectFilled(ImVec2(fMin.x, fMin.y + 3.0F), ImVec2(fMax.x, fMax.y + 4.5F),
+                                    ScaleAlpha(kShadow, 0.34F), cardRad);
+                list->AddRectFilled(fMin, fMax, kButtonSelected, cardRad);
+                list->AddRect(fMin, fMax, kSelectRim, cardRad, 0,
+                              std::max(1.8F, std::round(height * 0.0020F)));
+            }
+            const float barH = std::round(itemH * (isGrabbed ? 0.62F : 0.54F));
+            const float barX = fMin.x + focusBarInset;
+            list->AddRectFilled(ImVec2(barX, std::round(iMidY - barH * 0.5F)),
+                                ImVec2(barX + focusBarW, std::round(iMidY + barH * 0.5F)),
+                                kSelectRim, focusBarW * 0.5F);
+        }
+
+        // Left Rank Column (#1, #2, ...; with vector up/down reorder arrows when grabbed).
+        const float rankLeft = std::round(listLeft + std::max(0.0F, focusBarInset + focusBarW + itemH * 0.08F - focusPadX));
+        const float rankCenterX = rankLeft + rankColW * 0.5F;
+        char rankBuf[16];
+        std::snprintf(rankBuf, sizeof(rankBuf), "#%d", idx + 1);
+        const float rankTxtW = TextWidth(BodyFont(fonts, rankSz), rankSz, rankBuf);
+        if (isGrabbed) {
+            const float triH = std::max(5.0F, std::round(itemH * 0.11F));
+            const float triW = triH * 1.45F;
+            const float triGap = std::max(3.5F, std::round(itemH * 0.065F));
+            const bool canUp = (idx > 0);
+            const bool canDown = (idx + 1 < totalItems);
+            const ImU32 upCol = canUp ? kSelectRim : ScaleAlpha(kNoteText, 0.28F);
+            const ImU32 downCol = canDown ? kSelectRim : ScaleAlpha(kNoteText, 0.28F);
+            const float upBaseY = std::round(iMidY - rankSz * 0.52F - triGap);
+            list->AddTriangleFilled(ImVec2(rankCenterX, upBaseY - triH),
+                                    ImVec2(rankCenterX - triW * 0.5F, upBaseY),
+                                    ImVec2(rankCenterX + triW * 0.5F, upBaseY), upCol);
+            DrawBodyText(list, fonts, rankSz,
+                         ImVec2(std::round(rankCenterX - rankTxtW * 0.5F),
+                                std::round(iMidY - rankSz * 0.50F)),
+                         kSelectRim, rankBuf);
+            const float downBaseY = std::round(iMidY + rankSz * 0.52F + triGap);
+            list->AddTriangleFilled(ImVec2(rankCenterX, downBaseY + triH),
+                                    ImVec2(rankCenterX - triW * 0.5F, downBaseY),
+                                    ImVec2(rankCenterX + triW * 0.5F, downBaseY), downCol);
+        } else {
+            const bool isTopActive = (idx == 0 && entry.Enabled && !masterOff);
+            if (isTopActive) {
+                const float badgeH = std::round(itemH * 0.42F);
+                const float badgeW = std::min(rankColW, std::max(badgeH * 1.42F, rankTxtW + badgeH * 0.68F));
+                const ImVec2 bMin(std::round(rankCenterX - badgeW * 0.5F), std::round(iMidY - badgeH * 0.5F));
+                const ImVec2 bMax(std::round(rankCenterX + badgeW * 0.5F), std::round(iMidY + badgeH * 0.5F));
+                list->AddRectFilled(bMin, bMax, kSelectRim, badgeH * 0.45F);
+                DrawBodyText(list, fonts, rankSz,
+                             ImVec2(std::round(rankCenterX - rankTxtW * 0.5F),
+                                    std::round(iMidY - rankSz * 0.50F)),
+                             ContrastTextOn(kSelectRim), rankBuf);
+            } else {
+                const ImU32 rankInk = entry.Enabled
+                                          ? (isFocused ? kSelectedText : ScaleAlpha(kNoteText, 0.88F))
+                                          : ScaleAlpha(kNoteText, 0.48F);
+                DrawBodyText(list, fonts, rankSz,
+                             ImVec2(std::round(rankCenterX - rankTxtW * 0.5F),
+                                    std::round(iMidY - rankSz * 0.50F)),
+                             rankInk, rankBuf);
+            }
+        }
+
+        // Right Column: Tactile Switch Toggle (dimmed gently when master quality is Off).
+        const float toggleAlpha = masterOff ? 0.46F : 1.0F;
+        const float t = state.TexPackTogglePos[static_cast<size_t>(idx)];
+        const ImVec2 tMin(std::round(listRight - trackW), std::round(iMidY - trackH * 0.5F));
+        const ImVec2 tMax(std::round(listRight), std::round(iMidY + trackH * 0.5F));
+        const float tRad = trackH * 0.5F;
+        const ImU32 trackCol = ScaleAlpha(LerpColour(kOff, kOn, t), toggleAlpha);
+        list->AddRectFilled(tMin, tMax, trackCol, tRad);
+        list->AddRect(tMin, tMax,
+                      ScaleAlpha(entry.Enabled ? IM_COL32(255, 255, 255, 42) : WithAlpha(kBadgeBorder, 32), toggleAlpha),
+                      tRad, 0, 1.0F);
+        const float thumbR = trackH * 0.385F;
+        const float thumbX = tMin.x + tRad + t * (trackW - trackH);
+        list->AddCircleFilled(ImVec2(thumbX, iMidY + 1.5F), thumbR,
+                              ScaleAlpha(IM_COL32(0, 0, 0, 58), toggleAlpha), 24);
+        list->AddCircleFilled(ImVec2(thumbX, iMidY), thumbR, ScaleAlpha(kThumbFill, toggleAlpha), 24);
+
+        const char* stateLabel = entry.Enabled ? "On" : "Off";
+        const float stLblW = TextWidth(BodyFont(fonts, stateSz), stateSz, stateLabel);
+        const ImU32 stCol = ScaleAlpha(entry.Enabled ? kOn : kNoteText, toggleAlpha);
+        DrawBodyText(list, fonts, stateSz,
+                     ImVec2(std::round(tMin.x - stateGap - stLblW), std::round(iMidY - stateSz * 0.50F)),
+                     stCol, stateLabel);
+
+        // Main Text Column: Pack DisplayName (primary) over Metadata (secondary).
+        const float textLeft = std::round(rankLeft + rankColW + itemH * 0.22F);
+        const float controlsLeft = tMin.x - stateGap - maxStateLblW;
+        const float maxTextW = std::max(80.0F, controlsLeft - itemH * 0.28F - textLeft);
+
+        const std::string& displayName = entry.DisplayName.empty() ? entry.Id : entry.DisplayName;
+        const float rawNameW = TextWidth(BodyFont(fonts, nameSz), nameSz, displayName.c_str());
+        const float drawNameSz = rawNameW > maxTextW ? std::max(11.0F, nameSz * (maxTextW / rawNameW)) : nameSz;
+        const float nameAlpha = entry.Enabled ? (masterOff ? 0.72F : 1.0F) : 0.52F;
+        const ImU32 nameCol = ScaleAlpha(isFocused ? kSelectedText : kText, nameAlpha);
+        DrawBodyText(list, fonts, drawNameSz,
+                     ImVec2(textLeft, std::round(rowY + itemH * 0.31F - drawNameSz * 0.50F)),
+                     nameCol, displayName.c_str());
+
+        const std::string metaLine = FormatTexturePackMetaLine(entry);
+        const float rawMetaW = TextWidth(BodyFont(fonts, metaSz), metaSz, metaLine.c_str());
+        const float drawMetaSz = rawMetaW > maxTextW ? std::max(10.0F, metaSz * (maxTextW / rawMetaW)) : metaSz;
+        const float metaAlpha = entry.Enabled ? (masterOff ? 0.65F : 0.90F) : 0.48F;
+        DrawBodyText(list, fonts, drawMetaSz,
+                     ImVec2(textLeft, std::round(rowY + itemH * 0.70F - drawMetaSz * 0.50F)),
+                     ScaleAlpha(kNoteText, metaAlpha), metaLine.c_str());
+
+        iy += itemH + itemGap;
+    }
+
+    if (hasScroll) {
+        const float trackX = mMax.x - contentPadX - scrollTrackW;
+        const float trackTop = listTop;
+        const float trackHScroll = listH;
+        list->AddRectFilled(ImVec2(trackX, trackTop), ImVec2(trackX + scrollTrackW, trackTop + trackHScroll),
+                            ScaleAlpha(kDivider, 0.55F), scrollTrackW * 0.5F);
+        const float thumbH = std::max(24.0F, trackHScroll * (static_cast<float>(visCount) /
+                                                             static_cast<float>(totalItems)));
+        const float maxScroll = static_cast<float>(std::max<int>(1, totalItems - visCount));
+        const float thumbY = trackTop + (trackHScroll - thumbH) * (static_cast<float>(scrollTop) / maxScroll);
+        list->AddRectFilled(ImVec2(trackX, thumbY), ImVec2(trackX + scrollTrackW, thumbY + thumbH),
+                            kSelectRim, scrollTrackW * 0.5F);
+    }
+
+    // Footer Band: Context-sensitive description line + hairline + right-aligned action hints.
+    const float footTop = mMax.y - modalFootH;
+    const float descMidY = footTop + modalDescH * 0.52F;
+    const float hintsMidY = footTop + modalDescH + modalHintsH * 0.48F;
+    const float footLeft = mMin.x + contentPadX;
+    const float footRight = mMax.x - contentPadX;
+    {
+        const char* descText = nullptr;
+        if (state.TexPackGrabbed) {
+            descText = "Move pack up or down in priority, then press A to place";
+        } else if (totalItems >= 2) {
+            descText = "Top pack overrides lower packs. Changes apply live.";
+        } else {
+            descText = "Changes apply live. Add more packs as subfolders in textures/.";
+        }
+        const float noteSz = std::round(height * 0.0205F);
+        const float accentW = std::max(3.0F, std::round(height * 0.0032F));
+        const float accentH = std::round(noteSz * 0.92F);
+        list->AddRectFilled(ImVec2(footLeft, std::round(descMidY - accentH * 0.5F)),
+                            ImVec2(footLeft + accentW, std::round(descMidY + accentH * 0.5F)),
+                            kSelectRim, accentW * 0.5F);
+        const float textStartX = footLeft + accentW + std::round(noteSz * 0.55F);
+        const float maxNoteW = std::max(40.0F, footRight - textStartX);
+        const float rawNoteW = TextWidth(BodyFont(fonts, noteSz), noteSz, descText);
+        const float drawNoteSz = rawNoteW > maxNoteW ? std::max(10.0F, noteSz * (maxNoteW / rawNoteW)) : noteSz;
+        DrawBodyText(list, fonts, drawNoteSz,
+                     ImVec2(textStartX, std::round(descMidY - drawNoteSz * 0.50F)),
+                     kNoteText, descText);
+
+        list->AddLine(ImVec2(footLeft, std::round(footTop + modalDescH)),
+                      ImVec2(footRight, std::round(footTop + modalDescH)),
+                      ScaleAlpha(kDivider, 0.55F), 1.0F);
+    }
+
+    {
+        enum class BadgeKind : uint8_t { Circle, WideCap, VerticalStep };
+        struct TexPrompt {
+            const char* Cap = "";
+            const char* Label = "";
+            BadgeKind Kind = BadgeKind::Circle;
+        };
+        std::array<TexPrompt, 5> prompts{};
+        size_t promptCount = 0U;
+        if (state.TexPackGrabbed) {
+            prompts[promptCount++] = {"", "Move", BadgeKind::VerticalStep};
+            prompts[promptCount++] = {"A", "Drop", BadgeKind::Circle};
+            prompts[promptCount++] = {"B", "Cancel", BadgeKind::Circle};
+        } else if (totalItems >= 2) {
+            prompts[promptCount++] = {"A", "Toggle", BadgeKind::Circle};
+            prompts[promptCount++] = {"Y", "Reorder", BadgeKind::Circle};
+            prompts[promptCount++] = {"L/R", "Quality", BadgeKind::WideCap};
+            prompts[promptCount++] = {"X", "Reset", BadgeKind::Circle};
+            prompts[promptCount++] = {"B", "Back", BadgeKind::Circle};
+        } else {
+            prompts[promptCount++] = {"A", "Toggle", BadgeKind::Circle};
+            prompts[promptCount++] = {"L/R", "Quality", BadgeKind::WideCap};
+            prompts[promptCount++] = {"B", "Back", BadgeKind::Circle};
+        }
+
+        float capSz = std::round(height * 0.0255F);
+        float txtSz = std::round(height * 0.0195F);
+        float capGap = std::round(capSz * 0.34F);
+        float grpGap = std::round(capSz * 1.05F);
+        const auto badgeWFor = [&](const TexPrompt& p, float cSz) {
+            if (p.Kind == BadgeKind::VerticalStep) return std::round(cSz * 1.12F);
+            if (p.Kind == BadgeKind::WideCap) return WideCapBadgeWidth(fonts, cSz, p.Cap);
+            return cSz;
+        };
+        const auto measure = [&](float cSz, float tSz, float cGap, float gGap) {
+            float total = 0.0F;
+            for (size_t i = 0U; i < promptCount; ++i) {
+                total += badgeWFor(prompts[i], cSz) + cGap + TextWidth(BodyFont(fonts, tSz), tSz, prompts[i].Label);
+                if (i + 1U < promptCount) total += gGap;
+            }
+            return total;
+        };
+        float totalW = measure(capSz, txtSz, capGap, grpGap);
+        const float maxW = std::max(160.0F, footRight - footLeft);
+        if (totalW > maxW && totalW > 0.0F) {
+            const float s = std::max(0.70F, maxW / totalW);
+            capSz = std::max(14.0F, std::floor(capSz * s));
+            txtSz = std::max(11.0F, std::floor(txtSz * s));
+            capGap = std::max(4.0F, std::floor(capGap * s));
+            grpGap = std::max(8.0F, std::floor(grpGap * s));
+            totalW = measure(capSz, txtSz, capGap, grpGap);
+        }
+        float fx = std::max(footLeft, std::round(footRight - totalW));
+        for (size_t i = 0U; i < promptCount; ++i) {
+            const float bw = badgeWFor(prompts[i], capSz);
+            const ImVec2 c(fx + bw * 0.5F, hintsMidY);
+            if (prompts[i].Kind == BadgeKind::VerticalStep) {
+                DrawVerticalStepBadge(list, c, capSz, kBadgeBg, kBadgeBorder);
+            } else if (prompts[i].Kind == BadgeKind::WideCap) {
+                DrawWideCapBadge(list, fonts, c, capSz, prompts[i].Cap, kBadgeBg, kBadgeBorder);
+            } else {
+                DrawButtonBadge(list, fonts, c, capSz, prompts[i].Cap, kBadgeBg, kBadgeBorder);
+            }
+            fx += bw + capGap;
+            const float lw = TextWidth(BodyFont(fonts, txtSz), txtSz, prompts[i].Label);
+            DrawBodyText(list, fonts, txtSz, ImVec2(fx, std::round(hintsMidY - txtSz * 0.50F)),
+                         kNoteText, prompts[i].Label);
+            fx += lw + grpGap;
+        }
+    }
+}
+
 void DrawMenu(State& state, float width, float height) {
     const auto& hooks = StarboardCtr::GetTitleHooks();
     const auto& theme = hooks.MenuTheme;
@@ -2619,6 +4109,8 @@ void DrawMenu(State& state, float width, float height) {
     const GameFonts& fonts = state.Fonts;
     const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0F, 0.05F);
     const float smooth = dt > 0.0F ? (1.0F - std::exp(-24.0F * dt)) : 1.0F;
+    const auto discoveredTexturePacks =
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().DiscoveredPacks();
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     const std::optional<SwitchUpdaterUiSnapshot> updaterSnap =
@@ -2634,7 +4126,7 @@ void DrawMenu(State& state, float width, float height) {
 #endif
 
     // --- Architectural proportions (consistent across 1080p docked & 720p handheld) ---
-    constexpr size_t kMaxVisibleSlots = 8U;
+    constexpr size_t kMaxVisibleSlots = 9U;
     const size_t maxCatRows = hasTabs ? std::max<size_t>(5U, state.TheMenu.MaxCategoryRowCount())
                                       : std::max<size_t>(1U, state.TheMenu.ListedCount());
     const size_t slotCount = std::min<size_t>(maxCatRows, kMaxVisibleSlots);
@@ -2643,7 +4135,7 @@ void DrawMenu(State& state, float width, float height) {
     const float headerH = std::round(height * 0.082F);
     const float bottomBandH = std::round(height * 0.126F);
     const float listPadY = std::round(height * 0.015F);
-    const float maxPanelH = std::round(height * 0.845F);
+    const float maxPanelH = std::round(height * 0.860F);
     const float availRowsH = std::max(120.0F, maxPanelH - headerH - bottomBandH - listPadY * 2.0F);
     const float idealRowStep = std::round(height * 0.072F);
     const float rowStep = std::floor(std::min(idealRowStep, availRowsH / static_cast<float>(slotCount)));
@@ -2660,16 +4152,8 @@ void DrawMenu(State& state, float width, float height) {
     const float rim = std::max(2.5F, std::round(height * 0.0032F));
 
     // --- Soft dimmed backdrop with subtle top/bottom edge vignette ---
-    // While adjusting HUD visibility / size, keep the backdrop lighter and skip
-    // dark edge vignettes so the live HUD corners remain crisp and readable.
-    const bool liveHudPreview =
-        !sidebarFocused && state.TheMenu.Selected() < rows.size() &&
-        (rows[state.TheMenu.Selected()].Key == "hud_scale" ||
-         rows[state.TheMenu.Selected()].Key == "hide_hud" ||
-         rows[state.TheMenu.Selected()].Key == "hud_overlay");
-    list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(width, height),
-                        liveHudPreview ? ScaleAlpha(kDim, 0.35F) : kDim);
-    if (!liveHudPreview) {
+    list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(width, height), kDim);
+    {
         const float vigH = std::round(height * 0.18F);
         list->AddRectFilledMultiColor(ImVec2(0.0F, 0.0F), ImVec2(width, vigH),
                                       IM_COL32(0, 0, 0, 62), IM_COL32(0, 0, 0, 62),
@@ -3012,14 +4496,27 @@ void DrawMenu(State& state, float width, float height) {
 
         // --- Purpose-Built Native Controls ---
         const Value& value = row.Values[static_cast<size_t>(row.Current)];
+        std::string dynamicChipText;
         const char* chipText = value.Name.c_str();
         bool missingTexturePack = false;
-#if defined(__SWITCH__)
-        if (row.Key == "hd_textures" && !Fast::Deko3d::HasInstalledTexturePack()) {
-            missingTexturePack = true;
-            chipText = "No pack";
+        if (row.Key == "hd_textures") {
+            if (!HasTexturePacksInstalled(discoveredTexturePacks)) {
+                missingTexturePack = true;
+                chipText = "No pack";
+            } else if (!discoveredTexturePacks.empty()) {
+                size_t enabledPacks = 0U;
+                for (const auto& pack : discoveredTexturePacks) {
+                    if (pack.Enabled) ++enabledPacks;
+                }
+                if (enabledPacks == 0U || row.Current == 0) {
+                    chipText = "Off";
+                } else if (discoveredTexturePacks.size() >= 2U) {
+                    dynamicChipText = value.Name + " (" + std::to_string(enabledPacks) + "/" +
+                                      std::to_string(discoveredTexturePacks.size()) + ")";
+                    chipText = dynamicChipText.c_str();
+                }
+            }
         }
-#endif
         if (row.Key == "gw_cheat_mismatch") {
             missingTexturePack = true;
             chipText = "Wrong region";
@@ -3188,6 +4685,12 @@ void DrawMenu(State& state, float width, float height) {
             const bool isOpenAction =
                 (row.Key == "edit_miis" || row.Key == "button_mapping") && !miiOpening;
             const char* btnLabel = miiOpening ? "Opening..." : (isOpenAction ? "Open" : chipText);
+            if (row.Key == "reset_all_settings") {
+                const ImU32 dangerCol = IM_COL32(214, 62, 62, 255);
+                btnFill = selected ? dangerCol : kControlSurface;
+                btnBorder = selected ? dangerCol : WithAlpha(dangerCol, 150);
+                btnText = selected ? IM_COL32(255, 255, 255, 255) : dangerCol;
+            }
             if (const int slotIdx = SavestateSlotIndexFromKey(row.Key); slotIdx >= 0) {
                 const auto& slotInfo = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
                 btnLabel = slotInfo.StatusText.c_str();
@@ -3326,13 +4829,15 @@ void DrawMenu(State& state, float width, float height) {
         const std::string& cat = categories[activeCat];
         const char* catNote = "Press A or Right to adjust settings in this category";
         if (cat == "Display") {
-            catNote = "Resolution, fog, upscaling, HD textures, and overlays";
+            catNote = "Resolution, fog, upscaling, texture packs, and overlays";
         } else if (cat == "Appearance") {
             catNote = "Customise character and visual colour presets";
         } else if (cat == "Controls") {
             catNote = state.ControlConfig != nullptr
-                          ? "Button mapping, deadzones, camera, motion, and HD Rumble"
-                          : "Camera, motion controls, and HD Rumble";
+                          ? "Button mapping, menu shortcut, stick deadzones, and rumble"
+                          : "Menu shortcut, button hints, and HD Rumble";
+        } else if (cat == "Camera") {
+            catNote = "Camera distance, axis inversion, and motion aiming";
         } else if (cat == "Audio") {
             catNote = "Adjust overall, music, and sound effect volume";
         } else if (cat == "Cheats") {
@@ -3340,9 +4845,16 @@ void DrawMenu(State& state, float width, float height) {
         } else if (cat == "Save states") {
             catNote = "Save, load, overwrite, or delete snapshot slots";
         } else if (cat == "System") {
-            catNote = state.AvailableLanguages.size() > 1U
-                          ? "Language, Mii selection, and software updates"
-                          : "Mii selection and software updates";
+            const bool showSysMii = hooks.ShowMiiSettings && hooks.ShowSystemMiiSettings;
+            if (showSysMii) {
+                catNote = state.AvailableLanguages.size() > 1U
+                              ? "Language, Mii selection, updates, and settings reset"
+                              : "Mii selection, updates, and settings reset";
+            } else {
+                catNote = state.AvailableLanguages.size() > 1U
+                              ? "Language, software updates, and settings reset"
+                              : "Software updates and settings reset";
+            }
         }
         const float accentW = std::max(3.0F, std::round(height * 0.0032F));
         const float accentH = std::round(noteSize * 0.92F);
@@ -3364,15 +4876,19 @@ void DrawMenu(State& state, float width, float height) {
             note = "Takes effect the next time the game starts";
         }
         if (rows[selected].Key == "hd_textures") {
+            if (!HasTexturePacksInstalled(discoveredTexturePacks)) {
 #if defined(__SWITCH__)
-            if (Fast::Deko3d::HasInstalledTexturePack()) {
-                dynamicNote = "Custom HD textures from textures/ (Half uses less memory)";
-            } else {
                 dynamicNote = "No pack found in " + hooks.Identity.SwitchPath("textures/");
-            }
 #else
-            dynamicNote = "Custom HD textures from textures/ (Half uses less memory)";
+                dynamicNote = "No pack found in textures/";
 #endif
+            } else if (discoveredTexturePacks.size() >= 2U) {
+                dynamicNote = "Press A to enable/disable packs & set priority (</>: quality)";
+            } else if (discoveredTexturePacks.size() == 1U) {
+                dynamicNote = "Press A to inspect pack & quality (Half uses less memory)";
+            } else {
+                dynamicNote = "Custom textures from textures/ (Half uses less memory)";
+            }
             note = dynamicNote.c_str();
         }
         if (const int slotIdx = SavestateSlotIndexFromKey(rows[selected].Key); slotIdx >= 0) {
@@ -3388,9 +4904,13 @@ void DrawMenu(State& state, float width, float height) {
             note = dynamicNote.c_str();
         }
         if (rows[selected].Key == "hud_scale") {
-            note = state.DockedMode
-                       ? "HUD size in docked mode"
-                       : "HUD size in handheld mode";
+            if (rows[selected].Current == kHudScaleHiddenIdx) {
+                note = "Hide gameplay HUD (still shown when paused)";
+            } else {
+                note = state.DockedMode
+                           ? "HUD size in docked mode (select Hidden to hide)"
+                           : "HUD size in handheld mode (select Hidden to hide)";
+            }
         }
         if (rows[selected].Key == "language") {
             if (rows[selected].Current != rows[selected].Configured) {
@@ -3489,25 +5009,24 @@ void DrawMenu(State& state, float width, float height) {
     const char* close = (hasTabs && !sidebarFocused) ? "Back" : "Close";
     bool isSavestateSlotRow = false;
     bool savestateSlotOccupied = false;
+    bool isHdTexturesManageRow = false;
     bool isSliderRow = false;
     bool selectedCanReset = false;
-    bool anyResettableVisible = false;
-    for (const auto& r : rows) {
-        if (!r.Hidden && r.CanReset()) {
-            anyResettableVisible = true;
-            break;
-        }
-    }
+    const bool anyResettableInTab = state.TheMenu.HasResettableInActiveCategory();
     if (!sidebarFocused) {
         if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
             if (const int slotIdx = SavestateSlotIndexFromKey(rows[selected].Key); slotIdx >= 0) {
                 isSavestateSlotRow = true;
                 savestateSlotOccupied = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)].Occupied;
                 change = savestateSlotOccupied ? "Load" : "Save";
+            } else if (rows[selected].Key == "hd_textures" && !discoveredTexturePacks.empty()) {
+                isHdTexturesManageRow = true;
             } else if (rows[selected].Key == "edit_miis") {
                 change = (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested) ? "Opening..." : "Open";
             } else if (rows[selected].Key == "button_mapping") {
                 change = "Open";
+            } else if (rows[selected].Key == "reset_all_settings") {
+                change = "Reset";
             } else if (rows[selected].Key == "update_version") {
                 change = "Choose";
             } else if (rows[selected].IsSlider) {
@@ -3546,13 +5065,20 @@ void DrawMenu(State& state, float width, float height) {
             prompts[promptCount++] = {"Y", "Delete", false};
         }
         prompts[promptCount++] = {"B", close, false};
+    } else if (isHdTexturesManageRow) {
+        prompts[promptCount++] = {"A", "Manage", false};
+        prompts[promptCount++] = {"", "Quality", true};
+        if (!sidebarFocused && anyResettableInTab) {
+            prompts[promptCount++] = {"X", "Reset tab", false};
+        }
+        prompts[promptCount++] = {"B", close, false};
     } else {
         prompts[promptCount++] = {"A", change, isSliderRow};
         if (!sidebarFocused && selectedCanReset) {
             prompts[promptCount++] = {"Y", "Reset", false};
         }
-        if (!sidebarFocused && anyResettableVisible) {
-            prompts[promptCount++] = {"X", "Reset all", false};
+        if (!sidebarFocused && anyResettableInTab) {
+            prompts[promptCount++] = {"X", "Reset tab", false};
         }
         prompts[promptCount++] = {"B", close, false};
     }
@@ -3748,34 +5274,31 @@ void DrawMenu(State& state, float width, float height) {
     }
 #endif
 
-    // --- Interactive Controller Button Mapping Sub-Modal ---
+    // --- Revamped Two-Column Switch-Style Controller Button Mapping Screen ---
     if (state.ButtonMapOpen && state.ControlConfig != nullptr) {
         const auto cfg = state.ControlConfig->Snapshot().Config;
-        list->AddRectFilled(panelMin, panelMax, IM_COL32(0, 0, 0, 132), rounding);
-        constexpr int kMaxVisible = 7;
-        const int totalItems = kButtonMapRowCount;
-        const int visCount = std::min(totalItems, kMaxVisible);
-        const float modalW = std::round(panelWidth * 0.56F);
-        const float modalHdrH = std::round(height * 0.062F);
-        const float itemH = std::round(height * 0.054F);
-        const float itemGap = std::max(3.0F, std::round(height * 0.006F));
-        const float modalPad = std::round(height * 0.018F);
-        const float bannerGap = state.ButtonMapCapturing ? std::round(modalPad * 0.65F) : 0.0F;
-        const float bannerH = state.ButtonMapCapturing ? std::round(height * 0.044F) : 0.0F;
-        const float modalFootH = std::round(height * 0.052F);
-        const float listH = static_cast<float>(visCount) * itemH +
-                            static_cast<float>(std::max(0, visCount - 1)) * itemGap;
-        const float modalH = modalHdrH + modalPad + listH + bannerGap + bannerH + modalPad + modalFootH;
-        const ImVec2 mMin(std::round(panelMin.x + (panelWidth - modalW) * 0.5F),
-                          std::round(panelMin.y + (panelHeight - modalH) * 0.5F));
-        const ImVec2 mMax(mMin.x + modalW, mMin.y + modalH);
-        const float mRound = std::round(height * 0.018F);
+        const auto mapped = ExtractMappedButtons(cfg);
+        const auto defaultMapped = PresetGamepadButtons(ButtonMappingPreset::Default);
+        const auto activePreset = DetectActiveButtonMappingPreset(cfg);
+        const auto nowTp = std::chrono::steady_clock::now();
+        const bool showFeedback = !state.ButtonMapFeedbackText.empty() && nowTp < state.ButtonMapFeedbackExpiresAt;
 
-        // Elevation shadow + modal card frame.
-        list->AddRectFilled(ImVec2(mMin.x - 4.0F, mMin.y + 8.0F), ImVec2(mMax.x + 4.0F, mMax.y + 12.0F),
-                            ScaleAlpha(kShadow, 0.58F), mRound + 4.0F);
+        list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(width, height), IM_COL32(0, 0, 0, 140));
+        const float modalW = std::round(std::min(width * 0.86F, height * 1.50F));
+        const float modalH = std::round(height * 0.88F);
+        const ImVec2 mMin(std::round((width - modalW) * 0.5F), std::round((height - modalH) * 0.5F));
+        const ImVec2 mMax(mMin.x + modalW, mMin.y + modalH);
+        const float mRound = std::round(height * 0.020F);
+        const float modalHdrH = std::round(height * 0.068F);
+        const float presetsBarH = std::round(height * 0.064F);
+        const float modalFootH = std::round(height * 0.058F);
+        const float modalPad = std::round(height * 0.018F);
+
+        // Elevation shadow + crisp Switch modal frame.
+        list->AddRectFilled(ImVec2(mMin.x - 5.0F, mMin.y + 9.0F), ImVec2(mMax.x + 5.0F, mMax.y + 14.0F),
+                            ScaleAlpha(kShadow, 0.62F), mRound + 5.0F);
         list->AddRectFilled(ImVec2(mMin.x - 2.0F, mMin.y - 2.0F), ImVec2(mMax.x + 2.0F, mMax.y + 2.0F),
-                            WithAlpha(kSelectRim, 220), mRound + 2.0F);
+                            WithAlpha(kSelectRim, 224), mRound + 2.0F);
         list->AddRectFilled(mMin, mMax, kPanel, mRound);
         list->AddRectFilled(mMin, ImVec2(mMax.x, mMin.y + modalHdrH), kPanelLight, mRound,
                             ImDrawFlags_RoundCornersTop);
@@ -3783,174 +5306,405 @@ void DrawMenu(State& state, float width, float height) {
                             ImDrawFlags_RoundCornersBottom);
         list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH - 1.0F),
                             ImVec2(mMax.x, mMin.y + modalHdrH + 0.5F), kDivider);
+        list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH + presetsBarH - 1.0F),
+                            ImVec2(mMax.x, mMin.y + modalHdrH + presetsBarH + 0.5F), kDivider);
         list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH - 1.0F),
                             ImVec2(mMax.x, mMax.y - modalFootH + 0.5F), kDivider);
 
-        const int cursor = std::clamp(state.ButtonMapSelected, 0, totalItems - 1);
-        int scrollTop = std::clamp(state.ButtonMapScroll, 0, std::max(0, totalItems - visCount));
-        if (cursor < scrollTop) scrollTop = cursor;
-        if (cursor >= scrollTop + visCount) scrollTop = cursor - visCount + 1;
-        state.ButtonMapScroll = scrollTop;
-
-        const float hdrTextSz = std::round(height * 0.0265F);
+        // Header: title on left, transient feedback or preset status badge on right.
+        const float hdrTextSz = std::round(height * 0.0285F);
         DrawBodyText(list, fonts, hdrTextSz,
-                     ImVec2(std::round(mMin.x + modalPad * 1.1F),
+                     ImVec2(std::round(mMin.x + modalPad * 1.15F),
                             std::round(mMin.y + (modalHdrH - hdrTextSz) * 0.50F)),
                      kSelectedText, "Button mapping");
-        char cntBuf[24];
-        std::snprintf(cntBuf, sizeof(cntBuf), "%d / %d", cursor + 1, totalItems);
-        const float cntSz = std::round(height * 0.0195F);
-        const float cntW = TextWidth(BodyFont(fonts, cntSz), cntSz, cntBuf);
-        DrawBodyText(list, fonts, cntSz,
-                     ImVec2(std::round(mMax.x - modalPad * 1.1F - cntW),
-                            std::round(mMin.y + (modalHdrH - cntSz) * 0.52F)),
-                     kNoteText, cntBuf);
+        {
+            const std::string hdrBadge = showFeedback
+                                             ? state.ButtonMapFeedbackText
+                                             : (activePreset.has_value()
+                                                    ? (std::string("Preset: ") + ButtonMappingPresetLabel(*activePreset))
+                                                    : std::string("Custom layout"));
+            const float stSz = std::round(height * 0.0205F);
+            const float pillH = std::round(modalHdrH * 0.58F);
+            const float maxStW = std::max(80.0F, modalW * 0.52F);
+            const float rawW = TextWidth(BodyFont(fonts, stSz), stSz, hdrBadge.c_str());
+            const float drawSz = rawW > maxStW ? std::max(10.0F, stSz * (maxStW / rawW)) : stSz;
+            const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, hdrBadge.c_str());
+            const float pillW = txtW + pillH * 0.85F;
+            const float hdrMidY = mMin.y + modalHdrH * 0.5F;
+            const ImVec2 pMax(std::round(mMax.x - modalPad * 1.15F), std::round(hdrMidY + pillH * 0.5F));
+            const ImVec2 pMin(std::round(pMax.x - pillW), std::round(hdrMidY - pillH * 0.5F));
+            const ImU32 pFill = showFeedback ? kOn : kControlSurface;
+            const ImU32 pInk = showFeedback ? ContrastTextOn(kOn) : kNoteText;
+            list->AddRectFilled(pMin, pMax, pFill, pillH * 0.48F);
+            list->AddRect(pMin, pMax, showFeedback ? kOn : kDivider, pillH * 0.48F, 0, 1.0F);
+            DrawBodyText(list, fonts, drawSz,
+                         ImVec2(std::round((pMin.x + pMax.x - txtW) * 0.5F),
+                                std::round(hdrMidY - drawSz * 0.50F)),
+                         pInk, hdrBadge.c_str());
+        }
 
-        const float itemLeft = mMin.x + modalPad;
-        const bool hasScroll = totalItems > visCount;
-        const float scrollTrackW = hasScroll ? std::max(4.0F, std::round(height * 0.0045F)) : 0.0F;
-        const float itemRight = mMax.x - modalPad - (hasScroll ? (scrollTrackW + modalPad * 0.55F) : 0.0F);
-        const float itemTextSz = std::round(height * 0.0235F);
-        const float pillTextSz = std::round(height * 0.0215F);
-        const float itemRad = std::round(itemH * 0.24F);
-        float iy = mMin.y + modalHdrH + modalPad;
-        for (int vi = 0; vi < visCount; ++vi) {
-            const int idx = scrollTop + vi;
-            if (idx >= totalItems) break;
-            const bool isResetRow = (idx == static_cast<int>(kButtonMapEntries.size()));
-            const bool isFocused = (idx == cursor);
-            const bool isCapturingRow =
-                state.ButtonMapCapturing && !isResetRow &&
-                (kButtonMapEntries[static_cast<size_t>(idx)].Action == state.ButtonMapCaptureAction);
-            const ImVec2 iMin(itemLeft, std::round(iy));
-            const ImVec2 iMax(itemRight, std::round(iy + itemH));
-            const float iMidY = (iMin.y + iMax.y) * 0.5F;
-            if (isFocused || isCapturingRow) {
-                list->AddRectFilled(iMin, iMax, kControlSurfaceSel, itemRad);
-                list->AddRect(iMin, iMax, isCapturingRow ? kOn : kSelectRim, itemRad, 0, 1.8F);
-                const float barW = std::max(3.5F, std::round(height * 0.0038F));
-                const float barH = std::round(itemH * 0.54F);
-                list->AddRectFilled(ImVec2(iMin.x + 6.0F, std::round(iMidY - barH * 0.5F)),
-                                    ImVec2(iMin.x + 6.0F + barW, std::round(iMidY + barH * 0.5F)),
-                                    isCapturingRow ? kOn : kSelectRim, barW * 0.5F);
+        // Top Presets Bar: (L)  [ Default ]  [ Switch / 3D World ]  [ Classic ]  (R)
+        {
+            const float barTop = mMin.y + modalHdrH;
+            const float barMidY = barTop + presetsBarH * 0.5F;
+            const float barPadX = modalPad * 1.15F;
+            const float shCapH = std::round(presetsBarH * 0.52F);
+            const float shCapW = std::round(shCapH * 1.48F);
+            const float shFontSz = std::round(shCapH * 0.62F);
+            auto drawShoulderPill = [&](float xLeft, const char* txt) {
+                const ImVec2 sMin(std::round(xLeft), std::round(barMidY - shCapH * 0.5F));
+                const ImVec2 sMax(std::round(xLeft + shCapW), std::round(barMidY + shCapH * 0.5F));
+                list->AddRectFilled(sMin, sMax, kBadgeBg, shCapH * 0.45F);
+                list->AddRect(sMin, sMax, kBadgeBorder, shCapH * 0.45F, 0, 1.2F);
+                const float tw = TextWidth(BodyFont(fonts, shFontSz), shFontSz, txt);
+                DrawBodyText(list, fonts, shFontSz,
+                             ImVec2(std::round((sMin.x + sMax.x - tw) * 0.5F),
+                                    std::round(barMidY - shFontSz * 0.50F)),
+                             ContrastTextOn(kBadgeBg), txt);
+            };
+            const float leftL = mMin.x + barPadX;
+            const float rightR = mMax.x - barPadX - shCapW;
+            drawShoulderPill(leftL, "L");
+            drawShoulderPill(rightR, "R");
+
+            const float innerLeft = leftL + shCapW + modalPad * 0.75F;
+            const float innerRight = rightR - modalPad * 0.75F;
+            const float pillGap = std::round(modalPad * 0.65F);
+            const float pillW = std::floor(
+                (innerRight - innerLeft - pillGap * static_cast<float>(kButtonMappingPresetCount - 1U)) /
+                static_cast<float>(kButtonMappingPresetCount));
+            const float pillH = std::round(presetsBarH * 0.66F);
+            const float pillRad = pillH * 0.46F;
+            const float presetTxtSz = std::round(height * 0.0215F);
+            const int hoveredPreset = std::clamp(state.ButtonMapPresetCursor, 0,
+                                                 static_cast<int>(kButtonMappingPresetCount) - 1);
+            for (size_t pi = 0U; pi < kButtonMappingPresetCount; ++pi) {
+                const auto preset = static_cast<ButtonMappingPreset>(pi);
+                const bool isActive = activePreset.has_value() && *activePreset == preset;
+                const bool isFocused = state.ButtonMapPresetFocused && !state.ButtonMapCapturing &&
+                                       (static_cast<int>(pi) == hoveredPreset);
+                const ImVec2 pMin(std::round(innerLeft + static_cast<float>(pi) * (pillW + pillGap)),
+                                  std::round(barMidY - pillH * 0.5F));
+                const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
+                const ImU32 pFill = isFocused ? kSelectRim
+                                              : (isActive ? kControlSurfaceSel : kControlSurface);
+                const ImU32 pBorder = (isFocused || isActive) ? kSelectRim : kDivider;
+                const ImU32 pInk = isFocused ? ContrastTextOn(kSelectRim)
+                                             : (isActive ? kSelectedText : kControlText);
+                list->AddRectFilled(pMin, pMax, pFill, pillRad);
+                list->AddRect(pMin, pMax, pBorder, pillRad, 0, (isFocused || isActive) ? 2.0F : 1.0F);
+
+                const char* pLabel = ButtonMappingPresetLabel(preset);
+                const float dotSpace = isActive ? (pillH * 0.46F) : 0.0F;
+                const float maxTxtW = std::max(36.0F, pillW - pillH * 0.65F - dotSpace);
+                const float rawW = TextWidth(BodyFont(fonts, presetTxtSz), presetTxtSz, pLabel);
+                const float drawSz = rawW > maxTxtW ? std::max(10.0F, presetTxtSz * (maxTxtW / rawW)) : presetTxtSz;
+                const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, pLabel);
+                const float startX = (pMin.x + pMax.x - (txtW + dotSpace)) * 0.5F;
+                if (isActive) {
+                    const float dotR = std::max(3.5F, pillH * 0.14F);
+                    list->AddCircleFilled(ImVec2(std::round(startX + dotR), barMidY), dotR,
+                                          isFocused ? ContrastTextOn(kSelectRim) : kOn, 16);
+                }
+                DrawBodyText(list, fonts, drawSz,
+                             ImVec2(std::round(startX + dotSpace), std::round(barMidY - drawSz * 0.50F)),
+                             pInk, pLabel);
+            }
+        }
+
+        // Two-Column Body: Left ~38% Switch Controller Diagram, Right ~62% Action List.
+        const float bodyTop = mMin.y + modalHdrH + presetsBarH + modalPad;
+        const float bodyBottom = mMax.y - modalFootH - modalPad;
+        const float bodyH = std::max(120.0F, bodyBottom - bodyTop);
+        const float innerW = modalW - modalPad * 2.0F;
+        const float colGap = std::round(modalPad * 0.95F);
+        const float leftColW = std::round((innerW - colGap) * 0.38F);
+        const float leftColMinX = mMin.x + modalPad;
+        const float leftColMaxX = leftColMinX + leftColW;
+        const float rightColMinX = leftColMaxX + colGap;
+        const float rightColMaxX = mMax.x - modalPad;
+
+        const int totalItems = static_cast<int>(kButtonMapEntryCount);
+        const int cursor = std::clamp(state.ButtonMapSelected, 0, totalItems - 1);
+        const NativeGamepadButton highlightedBound =
+            state.ButtonMapPresetFocused ? NativeGamepadButton::None
+                                         : mapped[static_cast<size_t>(cursor)];
+
+        // Left Column Card: Controller Silhouette + Live Highlights + Active Callout.
+        {
+            const ImVec2 cMin(leftColMinX, bodyTop);
+            const ImVec2 cMax(leftColMaxX, bodyBottom);
+            const float cRad = std::round(height * 0.015F);
+            list->AddRectFilled(cMin, cMax, ScaleAlpha(kControlSurface, 0.72F), cRad);
+            list->AddRect(cMin, cMax, kDivider, cRad, 0, 1.0F);
+
+            const float cardTopHdrH = std::round(height * 0.036F);
+            const float cardBotCapH = std::round(height * 0.068F);
+            const float capLblSz = std::round(height * 0.0185F);
+            const char* diagTitle = "Switch Controller";
+            const float dtW = TextWidth(BodyFont(fonts, capLblSz), capLblSz, diagTitle);
+            DrawBodyText(list, fonts, capLblSz,
+                         ImVec2(std::round((cMin.x + cMax.x - dtW) * 0.5F),
+                                std::round(cMin.y + (cardTopHdrH - capLblSz) * 0.65F)),
+                         kNoteText, diagTitle);
+
+            const bool capturingPulse = state.ButtonMapCapturing &&
+                ((static_cast<int>(std::chrono::duration<float>(
+                     nowTp - state.ButtonMapCaptureStartedAt).count() * 4.0F) % 2) == 0);
+            DrawSwitchControllerDiagram(list, fonts,
+                                        ImVec2(cMin.x + 8.0F, cMin.y + cardTopHdrH),
+                                        ImVec2(cMax.x - 8.0F, cMax.y - cardBotCapH),
+                                        highlightedBound, state.ButtonMapLiveButtons,
+                                        kSelectRim, kOn, capturingPulse);
+
+            // Bottom callout box inside controller card.
+            const ImVec2 callMin(cMin.x + modalPad * 0.65F, cMax.y - cardBotCapH + 4.0F);
+            const ImVec2 callMax(cMax.x - modalPad * 0.65F, cMax.y - modalPad * 0.60F);
+            const float callRad = std::round((callMax.y - callMin.y) * 0.30F);
+            list->AddRectFilled(callMin, callMax, state.ButtonMapCapturing ? kControlSurfaceSel : kPanelLight, callRad);
+            list->AddRect(callMin, callMax, state.ButtonMapCapturing ? kOn : kDivider, callRad, 0,
+                          state.ButtonMapCapturing ? 1.5F : 1.0F);
+
+            std::string callout;
+            if (state.ButtonMapCapturing) {
+                callout = std::string("Rebinding 3DS ") + kButtonMapEntries[static_cast<size_t>(cursor)].Label;
+            } else if (state.ButtonMapPresetFocused) {
+                const auto preset = static_cast<ButtonMappingPreset>(
+                    std::clamp(state.ButtonMapPresetCursor, 0, static_cast<int>(kButtonMappingPresetCount) - 1));
+                callout = ButtonMappingPresetDescription(preset);
             } else {
-                list->AddRectFilled(iMin, iMax, ScaleAlpha(kControlSurface, 0.55F), itemRad);
+                callout = std::string("3DS ") + kButtonMapEntries[static_cast<size_t>(cursor)].Label +
+                          "  ->  Switch " + SwitchGamepadButtonLabel(highlightedBound);
+            }
+            const float callSz = std::round(height * 0.0195F);
+            const float maxCallW = std::max(40.0F, (callMax.x - callMin.x) - 16.0F);
+            const float rawCallW = TextWidth(BodyFont(fonts, callSz), callSz, callout.c_str());
+            const float drawCallSz = rawCallW > maxCallW ? std::max(10.0F, callSz * (maxCallW / rawCallW)) : callSz;
+            const float callW = TextWidth(BodyFont(fonts, drawCallSz), drawCallSz, callout.c_str());
+            DrawBodyText(list, fonts, drawCallSz,
+                         ImVec2(std::round((callMin.x + callMax.x - callW) * 0.5F),
+                                std::round((callMin.y + callMax.y - drawCallSz) * 0.50F)),
+                         state.ButtonMapCapturing ? kSelectedText : kText, callout.c_str());
+        }
+
+        // Right Column: Scrollable 3DS Action -> Bound Switch Button List.
+        {
+            constexpr int kMaxVisible = 7;
+            const int visCount = std::min(totalItems, kMaxVisible);
+            int scrollTop = std::clamp(state.ButtonMapScroll, 0, std::max(0, totalItems - visCount));
+            if (cursor < scrollTop) scrollTop = cursor;
+            if (cursor >= scrollTop + visCount) scrollTop = cursor - visCount + 1;
+            state.ButtonMapScroll = scrollTop;
+
+            const bool hasScroll = totalItems > visCount;
+            const float scrollTrackW = hasScroll ? std::max(4.0F, std::round(height * 0.0045F)) : 0.0F;
+            const float itemLeft = rightColMinX;
+            const float itemRight = rightColMaxX - (hasScroll ? (scrollTrackW + modalPad * 0.55F) : 0.0F);
+
+            const float bannerGap = state.ButtonMapCapturing ? std::round(modalPad * 0.55F) : 0.0F;
+            const float bannerH = state.ButtonMapCapturing ? std::round(height * 0.052F) : 0.0F;
+            const float listAvailH = std::max(100.0F, bodyH - bannerH - bannerGap);
+            const float itemGap = std::max(4.0F, std::round(height * 0.0075F));
+            const float itemH = std::floor((listAvailH - itemGap * static_cast<float>(std::max(0, visCount - 1))) /
+                                           static_cast<float>(visCount));
+            const float listH = static_cast<float>(visCount) * itemH +
+                                static_cast<float>(std::max(0, visCount - 1)) * itemGap;
+            const float itemTextSz = std::round(std::min(itemH * 0.44F, height * 0.0245F));
+            const float pillTextSz = std::round(std::min(itemH * 0.40F, height * 0.0220F));
+            const float itemRad = std::round(itemH * 0.24F);
+
+            float iy = bodyTop;
+            for (int vi = 0; vi < visCount; ++vi) {
+                const int idx = scrollTop + vi;
+                if (idx >= totalItems) break;
+                const bool isFocused = !state.ButtonMapPresetFocused && (idx == cursor);
+                const bool isCapturingRow =
+                    state.ButtonMapCapturing &&
+                    (kButtonMapEntries[static_cast<size_t>(idx)].Action == state.ButtonMapCaptureAction);
+                const NativeGamepadButton bound = mapped[static_cast<size_t>(idx)];
+                const bool isModified = (bound != defaultMapped[static_cast<size_t>(idx)]);
+
+                const ImVec2 iMin(itemLeft, std::round(iy));
+                const ImVec2 iMax(itemRight, std::round(iy + itemH));
+                const float iMidY = (iMin.y + iMax.y) * 0.5F;
+                if (isFocused || isCapturingRow) {
+                    list->AddRectFilled(iMin, iMax, kControlSurfaceSel, itemRad);
+                    list->AddRect(iMin, iMax, isCapturingRow ? kOn : kSelectRim, itemRad, 0, 2.0F);
+                    const float barW = std::max(3.5F, std::round(height * 0.0040F));
+                    const float barH = std::round(itemH * 0.54F);
+                    list->AddRectFilled(ImVec2(iMin.x + 7.0F, std::round(iMidY - barH * 0.5F)),
+                                        ImVec2(iMin.x + 7.0F + barW, std::round(iMidY + barH * 0.5F)),
+                                        isCapturingRow ? kOn : kSelectRim, barW * 0.5F);
+                } else {
+                    list->AddRectFilled(iMin, iMax, ScaleAlpha(kControlSurface, 0.55F), itemRad);
+                }
+
+                // Right-side Switch button pill badge (or glowing capture prompt).
+                const float pillH = std::round(itemH * 0.66F);
+                const char* pillLabel = isCapturingRow ? "Press a button..." : SwitchGamepadButtonLabel(bound);
+                const float pillTxtW = TextWidth(BodyFont(fonts, pillTextSz), pillTextSz, pillLabel);
+                const float minPillW = isCapturingRow ? ((iMax.x - iMin.x) * 0.44F) : (itemH * 1.75F);
+                const float pillW = std::min((iMax.x - iMin.x) * 0.58F,
+                                             std::max(minPillW, pillTxtW + pillH * 0.90F));
+                const ImVec2 pMax(iMax.x - std::round(itemH * 0.24F), std::round(iMidY + pillH * 0.5F));
+                const ImVec2 pMin(pMax.x - pillW, std::round(iMidY - pillH * 0.5F));
+                const float pRad = pillH * 0.46F;
+                const bool liveDown = !isCapturingRow && IsLiveMenuButtonHeld(state.ButtonMapLiveButtons, bound);
+                const ImU32 pFill = isCapturingRow ? kOn
+                                                   : (liveDown ? kOn : (isFocused ? kSelectRim : kPanelLight));
+                const ImU32 pBorder = isCapturingRow ? kOn
+                                                     : (liveDown ? kOn : (isFocused ? kSelectRim : kDivider));
+                const ImU32 pInk = (isCapturingRow || liveDown)
+                                       ? ContrastTextOn(kOn)
+                                       : (isFocused ? ContrastTextOn(kSelectRim) : kControlText);
+                list->AddRectFilled(pMin, pMax, pFill, pRad);
+                list->AddRect(pMin, pMax, pBorder, pRad, 0, (isFocused || isCapturingRow || liveDown) ? 1.5F : 1.0F);
+                const float maxPillTxtW = std::max(24.0F, pillW - pillH * 0.55F);
+                const float drawPillSz =
+                    pillTxtW > maxPillTxtW ? std::max(10.0F, pillTextSz * (maxPillTxtW / pillTxtW)) : pillTextSz;
+                const float drawnPillW = TextWidth(BodyFont(fonts, drawPillSz), drawPillSz, pillLabel);
+                DrawBodyText(list, fonts, drawPillSz,
+                             ImVec2(std::round((pMin.x + pMax.x - drawnPillW) * 0.5F),
+                                    std::round(iMidY - drawPillSz * 0.50F)),
+                             pInk, pillLabel);
+
+                // Left-side 3DS action label + subtle modified indicator dot.
+                const char* actionLabel = kButtonMapEntries[static_cast<size_t>(idx)].Label;
+                const float lblX = std::round(iMin.x + itemH * 0.46F);
+                const float modSpace = isModified ? (itemH * 0.34F) : 0.0F;
+                const float maxLblW = std::max(40.0F, (pMin.x - itemH * 0.30F - modSpace) - lblX);
+                const float rawW = TextWidth(BodyFont(fonts, itemTextSz), itemTextSz, actionLabel);
+                const float drawSz = rawW > maxLblW ? std::max(10.0F, itemTextSz * (maxLblW / rawW)) : itemTextSz;
+                DrawBodyText(list, fonts, drawSz, ImVec2(lblX, std::round(iMidY - drawSz * 0.50F)),
+                             (isFocused || isCapturingRow) ? kSelectedText : kText, actionLabel);
+                if (isModified) {
+                    const float lblW = TextWidth(BodyFont(fonts, drawSz), drawSz, actionLabel);
+                    const float dotR = std::max(3.0F, itemH * 0.085F);
+                    list->AddCircleFilled(ImVec2(std::round(lblX + lblW + itemH * 0.22F), iMidY),
+                                          dotR, kSelectRim, 14);
+                }
+
+                iy += itemH + itemGap;
             }
 
-            const char* actionLabel =
-                isResetRow ? "Reset to defaults" : kButtonMapEntries[static_cast<size_t>(idx)].Label;
-            const char* pillLabel = "Reset";
-            if (!isResetRow) {
-                if (isCapturingRow) {
-                    pillLabel = "...";
+            if (hasScroll) {
+                const float trackX = rightColMaxX - scrollTrackW;
+                const float trackTop = bodyTop;
+                const float trackH = listH;
+                list->AddRectFilled(ImVec2(trackX, trackTop), ImVec2(trackX + scrollTrackW, trackTop + trackH),
+                                    ScaleAlpha(kDivider, 0.55F), scrollTrackW * 0.5F);
+                const float thumbH = std::max(24.0F, trackH * (static_cast<float>(visCount) /
+                                                               static_cast<float>(totalItems)));
+                const float maxScroll = static_cast<float>(std::max<int>(1, totalItems - visCount));
+                const float thumbY = trackTop + (trackH - thumbH) * (static_cast<float>(scrollTop) / maxScroll);
+                list->AddRectFilled(ImVec2(trackX, thumbY), ImVec2(trackX + scrollTrackW, thumbY + thumbH),
+                                    kSelectRim, scrollTrackW * 0.5F);
+            }
+
+            if (state.ButtonMapCapturing) {
+                const float bTop = std::round(bodyBottom - bannerH);
+                const ImVec2 bMin(itemLeft, bTop);
+                const ImVec2 bMax(rightColMaxX, bodyBottom);
+                const float bRad = std::round(bannerH * 0.26F);
+                const ImU32 bannerBorder = state.ButtonMapPendingB ? IM_COL32(236, 152, 48, 255) : kOn;
+                list->AddRectFilled(bMin, bMax, ScaleAlpha(kControlSurfaceSel, 0.96F), bRad);
+                list->AddRect(bMin, bMax, bannerBorder, bRad, 0, 1.6F);
+                const float progH = std::max(3.0F, std::round(bannerH * 0.12F));
+                float progFrac = 0.0F;
+                if (state.ButtonMapPendingB) {
+                    progFrac = std::clamp(
+                        static_cast<float>(state.ButtonMapPendingBHoldSec / kButtonMapCancelHoldSeconds),
+                        0.0F, 1.0F);
                 } else {
-                    const size_t actionIdx =
-                        static_cast<size_t>(kButtonMapEntries[static_cast<size_t>(idx)].Action);
-                    const NativeGamepadButton bound =
-                        actionIdx < cfg.Bindings.size() ? cfg.Bindings[actionIdx].Gamepad
-                                                        : NativeGamepadButton::None;
-                    pillLabel = SwitchGamepadButtonLabel(bound);
+                    const float elapsed =
+                        std::chrono::duration<float>(nowTp - state.ButtonMapCaptureStartedAt).count();
+                    progFrac = std::clamp(1.0F - elapsed / kButtonMapCaptureTimeoutSeconds, 0.0F, 1.0F);
+                }
+                const float progW = std::max(0.0F, (bMax.x - bMin.x - 10.0F) * progFrac);
+                if (progW > 1.0F) {
+                    list->AddRectFilled(ImVec2(bMin.x + 5.0F, bMax.y - progH - 3.0F),
+                                        ImVec2(bMin.x + 5.0F + progW, bMax.y - 3.0F),
+                                        bannerBorder, progH * 0.5F);
+                }
+                const char* capMsg = state.ButtonMapPendingB
+                                         ? "Keep holding B to cancel, or release to bind B"
+                                         : "Press a button... (hold B to cancel)";
+                const float capSz = std::round(height * 0.0205F);
+                const float maxCapW = std::max(40.0F, (bMax.x - bMin.x) - modalPad);
+                const float rawCapW = TextWidth(BodyFont(fonts, capSz), capSz, capMsg);
+                const float drawCapSz = rawCapW > maxCapW ? std::max(10.0F, capSz * (maxCapW / rawCapW)) : capSz;
+                const float capW = TextWidth(BodyFont(fonts, drawCapSz), drawCapSz, capMsg);
+                DrawBodyText(list, fonts, drawCapSz,
+                             ImVec2(std::round((bMin.x + bMax.x - capW) * 0.5F),
+                                    std::round((bMin.y + bMax.y - progH - drawCapSz) * 0.5F)),
+                             kSelectedText, capMsg);
+            }
+        }
+
+        // Footer legend: (A) Rebind/Apply   (Y) Reset button   (X) Reset mapping   (B) Done
+        {
+            const float mFootMidY = mMax.y - modalFootH * 0.5F;
+            float mCapSz = std::round(height * 0.0255F);
+            float mFootSz = std::round(height * 0.0195F);
+            if (state.ButtonMapCapturing) {
+                const char* waitTxt = "Press any Switch button to bind  |  Hold B to cancel";
+                const float wW = TextWidth(BodyFont(fonts, mFootSz), mFootSz, waitTxt);
+                DrawBodyText(list, fonts, mFootSz,
+                             ImVec2(std::round((mMin.x + mMax.x - wW) * 0.5F),
+                                    std::round(mFootMidY - mFootSz * 0.50F)),
+                             kNoteText, waitTxt);
+            } else {
+                struct MapPrompt {
+                    const char* Cap;
+                    const char* Label;
+                };
+                std::array<MapPrompt, 4> mPrompts{};
+                size_t mCount = 0U;
+                mPrompts[mCount++] = {"A", state.ButtonMapPresetFocused ? "Apply preset" : "Rebind"};
+                if (!state.ButtonMapPresetFocused) {
+                    mPrompts[mCount++] = {"Y", "Reset button"};
+                }
+                mPrompts[mCount++] = {"X", "Reset mapping"};
+                mPrompts[mCount++] = {"B", "Done"};
+
+                float mCapGap = std::round(mCapSz * 0.34F);
+                float mGrpGap = std::round(mCapSz * 1.05F);
+                const auto measureMapPrompts = [&](float cSz, float tSz, float cGap, float gGap) {
+                    float total = 0.0F;
+                    for (size_t i = 0U; i < mCount; ++i) {
+                        total += cSz + cGap + TextWidth(BodyFont(fonts, tSz), tSz, mPrompts[i].Label);
+                        if (i + 1U < mCount) total += gGap;
+                    }
+                    return total;
+                };
+                float mPromptW = measureMapPrompts(mCapSz, mFootSz, mCapGap, mGrpGap);
+                const float maxPW = std::max(160.0F, modalW - modalPad * 2.2F);
+                if (mPromptW > maxPW && mPromptW > 0.0F) {
+                    const float s = std::max(0.70F, maxPW / mPromptW);
+                    mCapSz = std::max(14.0F, std::floor(mCapSz * s));
+                    mFootSz = std::max(11.0F, std::floor(mFootSz * s));
+                    mCapGap = std::max(4.0F, std::floor(mCapGap * s));
+                    mGrpGap = std::max(8.0F, std::floor(mGrpGap * s));
+                    mPromptW = measureMapPrompts(mCapSz, mFootSz, mCapGap, mGrpGap);
+                }
+                float mfx = std::round(mMax.x - modalPad * 1.15F - mPromptW);
+                for (size_t i = 0U; i < mCount; ++i) {
+                    DrawButtonBadge(list, fonts, ImVec2(mfx + mCapSz * 0.5F, mFootMidY), mCapSz,
+                                    mPrompts[i].Cap, kBadgeBg, kBadgeBorder);
+                    mfx += mCapSz + mCapGap;
+                    const float lw = TextWidth(BodyFont(fonts, mFootSz), mFootSz, mPrompts[i].Label);
+                    DrawBodyText(list, fonts, mFootSz,
+                                 ImVec2(mfx, std::round(mFootMidY - mFootSz * 0.50F)),
+                                 kNoteText, mPrompts[i].Label);
+                    mfx += lw + mGrpGap;
                 }
             }
-
-            const float pillH = std::round(itemH * 0.64F);
-            const float pillTxtW = TextWidth(BodyFont(fonts, pillTextSz), pillTextSz, pillLabel);
-            const float pillW = std::max(itemH * 1.45F, pillTxtW + pillH * 0.85F);
-            const ImVec2 pMax(iMax.x - std::round(itemH * 0.22F), std::round(iMidY + pillH * 0.5F));
-            const ImVec2 pMin(pMax.x - pillW, std::round(iMidY - pillH * 0.5F));
-            const float pRad = pillH * 0.45F;
-            ImU32 pFill = isCapturingRow ? kOn : (isFocused ? kOther : kControlSurface);
-            ImU32 pBorder = isCapturingRow ? kOn : (isFocused ? WithAlpha(kOther, 220) : kDivider);
-            ImU32 pInk = isCapturingRow ? ContrastTextOn(kOn)
-                                        : (isFocused ? ContrastTextOn(kOther) : kControlText);
-            list->AddRectFilled(pMin, pMax, pFill, pRad);
-            list->AddRect(pMin, pMax, pBorder, pRad, 0, 1.2F);
-            DrawBodyText(list, fonts, pillTextSz,
-                         ImVec2(std::round((pMin.x + pMax.x - pillTxtW) * 0.5F),
-                                std::round(iMidY - pillTextSz * 0.50F)),
-                         pInk, pillLabel);
-
-            const float lblX = std::round(iMin.x + itemH * 0.42F);
-            const float maxLblW = std::max(40.0F, (pMin.x - itemH * 0.28F) - lblX);
-            const float rawW = TextWidth(BodyFont(fonts, itemTextSz), itemTextSz, actionLabel);
-            const float drawSz = rawW > maxLblW ? std::max(10.0F, itemTextSz * (maxLblW / rawW)) : itemTextSz;
-            DrawBodyText(list, fonts, drawSz, ImVec2(lblX, std::round(iMidY - drawSz * 0.50F)),
-                         isFocused ? kSelectedText : kText, actionLabel);
-            iy += itemH + itemGap;
         }
+    }
 
-        if (hasScroll) {
-            const float trackX = mMax.x - modalPad - scrollTrackW;
-            const float trackTop = mMin.y + modalHdrH + modalPad;
-            const float trackH = listH;
-            list->AddRectFilled(ImVec2(trackX, trackTop), ImVec2(trackX + scrollTrackW, trackTop + trackH),
-                                ScaleAlpha(kDivider, 0.55F), scrollTrackW * 0.5F);
-            const float thumbH = std::max(20.0F, trackH * (static_cast<float>(visCount) /
-                                                           static_cast<float>(totalItems)));
-            const float maxScroll = static_cast<float>(std::max<int>(1, totalItems - visCount));
-            const float thumbY = trackTop + (trackH - thumbH) * (static_cast<float>(scrollTop) / maxScroll);
-            list->AddRectFilled(ImVec2(trackX, thumbY), ImVec2(trackX + scrollTrackW, thumbY + thumbH),
-                                kSelectRim, scrollTrackW * 0.5F);
-        }
-
-        if (state.ButtonMapCapturing) {
-            const float bTop = std::round(mMin.y + modalHdrH + modalPad + listH + bannerGap);
-            const ImVec2 bMin(itemLeft, bTop);
-            const ImVec2 bMax(mMax.x - modalPad, bTop + bannerH);
-            const float bRad = std::round(bannerH * 0.26F);
-            list->AddRectFilled(bMin, bMax, ScaleAlpha(kControlSurfaceSel, 0.92F), bRad);
-            list->AddRect(bMin, bMax, kOn, bRad, 0, 1.4F);
-            const float elapsed =
-                std::chrono::duration<float>(std::chrono::steady_clock::now() - state.ButtonMapCaptureStartedAt)
-                    .count();
-            const float remFrac =
-                std::clamp(1.0F - elapsed / kButtonMapCaptureTimeoutSeconds, 0.0F, 1.0F);
-            const float progH = std::max(3.0F, std::round(bannerH * 0.11F));
-            const float progW = std::max(0.0F, (bMax.x - bMin.x - 8.0F) * remFrac);
-            if (progW > 1.0F) {
-                list->AddRectFilled(ImVec2(bMin.x + 4.0F, bMax.y - progH - 2.0F),
-                                    ImVec2(bMin.x + 4.0F + progW, bMax.y - 2.0F), kOn, progH * 0.5F);
-            }
-            const char* capMsg = "Press any button... (wait 5s to cancel)";
-            const float capSz = std::round(height * 0.0205F);
-            const float maxCapW = std::max(40.0F, (bMax.x - bMin.x) - modalPad);
-            const float rawCapW = TextWidth(BodyFont(fonts, capSz), capSz, capMsg);
-            const float drawCapSz = rawCapW > maxCapW ? std::max(10.0F, capSz * (maxCapW / rawCapW)) : capSz;
-            const float capW = TextWidth(BodyFont(fonts, drawCapSz), drawCapSz, capMsg);
-            DrawBodyText(list, fonts, drawCapSz,
-                         ImVec2(std::round((bMin.x + bMax.x - capW) * 0.5F),
-                                std::round((bMin.y + bMax.y - progH - drawCapSz) * 0.5F)),
-                         kSelectedText, capMsg);
-        }
-
-        const float mFootMidY = mMax.y - modalFootH * 0.5F;
-        const float mCapSz = std::round(height * 0.025F);
-        const float mFootSz = std::round(height * 0.0195F);
-        if (state.ButtonMapCapturing) {
-            const char* waitTxt = "Waiting for controller input...";
-            const float wW = TextWidth(BodyFont(fonts, mFootSz), mFootSz, waitTxt);
-            DrawBodyText(list, fonts, mFootSz,
-                         ImVec2(std::round((mMin.x + mMax.x - wW) * 0.5F),
-                                std::round(mFootMidY - mFootSz * 0.50F)),
-                         kNoteText, waitTxt);
-        } else {
-            const char* aAction = (cursor == static_cast<int>(kButtonMapEntries.size())) ? "Reset" : "Rebind";
-            const float mCapGap = std::round(mCapSz * 0.34F);
-            const float mGrpGap = std::round(mCapSz * 1.05F);
-            const float actW = TextWidth(BodyFont(fonts, mFootSz), mFootSz, aAction);
-            const float backW = TextWidth(BodyFont(fonts, mFootSz), mFootSz, "Back");
-            const float mPromptW = mCapSz + mCapGap + actW + mGrpGap + mCapSz + mCapGap + backW;
-            float mfx = std::round(mMax.x - modalPad - mPromptW);
-            DrawButtonBadge(list, fonts, ImVec2(mfx + mCapSz * 0.5F, mFootMidY), mCapSz, "A", kBadgeBg, kBadgeBorder);
-            mfx += mCapSz + mCapGap;
-            DrawBodyText(list, fonts, mFootSz, ImVec2(mfx, std::round(mFootMidY - mFootSz * 0.50F)), kNoteText,
-                         aAction);
-            mfx += actW + mGrpGap;
-            DrawButtonBadge(list, fonts, ImVec2(mfx + mCapSz * 0.5F, mFootMidY), mCapSz, "B", kBadgeBg, kBadgeBorder);
-            mfx += mCapSz + mCapGap;
-            DrawBodyText(list, fonts, mFootSz, ImVec2(mfx, std::round(mFootMidY - mFootSz * 0.50F)), kNoteText,
-                         "Back");
-        }
+    // --- Switch-Style Texture Packs Manager Sub-Screen ---
+    if (state.TexPackOpen) {
+        DrawTexturePacksScreen(state, width, height);
     }
 
     // --- Centered Confirmation Modal (Reset / Reset All / Overwrite / Delete) ---
@@ -4047,12 +5801,291 @@ void DrawMenu(State& state, float width, float height) {
     }
 }
 
+void DrawMiiPicker(State& state, float width, float height) {
+    const auto& theme = StarboardCtr::GetTitleHooks().MenuTheme;
+    const GameFonts& fonts = state.Fonts;
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+
+    const ImU32 kDim = theme.Dim;
+    const ImU32 kShadow = theme.Shadow;
+    const ImU32 kPanel = theme.Panel;
+    const ImU32 kPanelLight = theme.PanelLight;
+    const ImU32 kFooterBg = theme.FooterBg;
+    const ImU32 kSelectRim = theme.SelectRim;
+    const ImU32 kText = theme.Text;
+    const ImU32 kSelectedText = theme.SelectedText;
+    const ImU32 kNoteText = theme.NoteText;
+    const ImU32 kOn = theme.AccentOn;
+    const ImU32 kDivider = theme.Divider;
+    const ImU32 kControlSurface = theme.ControlSurface;
+    const ImU32 kControlSurfaceSel = theme.ControlSurfaceSelected;
+    const ImU32 kBadgeBg = theme.BadgeBg;
+    const ImU32 kBadgeBorder = theme.BadgeBorder;
+
+    // Soft dimmed backdrop with subtle top/bottom edge vignette.
+    list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(width, height), kDim);
+    {
+        const float vigH = std::round(height * 0.16F);
+        list->AddRectFilledMultiColor(ImVec2(0.0F, 0.0F), ImVec2(width, vigH),
+                                      IM_COL32(0, 0, 0, 58), IM_COL32(0, 0, 0, 58),
+                                      IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0));
+        list->AddRectFilledMultiColor(ImVec2(0.0F, height - vigH), ImVec2(width, height),
+                                      IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
+                                      IM_COL32(0, 0, 0, 68), IM_COL32(0, 0, 0, 68));
+    }
+
+    const int totalItems = static_cast<int>(state.MiiPickerEntries.size());
+    constexpr int kMaxVisible = 6;
+    const int visCount = std::max(1, std::min(totalItems, kMaxVisible));
+    const bool openingEditor = (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested);
+
+    const float modalW = std::round(std::clamp(width * 0.50F, 420.0F, height * 0.96F));
+    const float modalHdrH = std::round(height * 0.072F);
+    const float itemH = std::round(height * 0.070F);
+    const float itemGap = std::max(4.0F, std::round(height * 0.008F));
+    const float modalPad = std::round(height * 0.020F);
+    const float statusH = openingEditor ? std::round(height * 0.040F) : 0.0F;
+    const float modalFootH = std::round(height * 0.058F);
+    const float listH = static_cast<float>(visCount) * itemH +
+                        static_cast<float>(std::max(0, visCount - 1)) * itemGap;
+    const float modalH = modalHdrH + modalPad + listH + statusH + modalPad + modalFootH;
+
+    const ImVec2 mMin(std::round((width - modalW) * 0.5F), std::round((height - modalH) * 0.5F));
+    const ImVec2 mMax(mMin.x + modalW, mMin.y + modalH);
+    const float mRound = std::round(height * 0.020F);
+
+    // Elevation shadow + Switch card frame.
+    list->AddRectFilled(ImVec2(mMin.x - 5.0F, mMin.y + 9.0F), ImVec2(mMax.x + 5.0F, mMax.y + 14.0F),
+                        ScaleAlpha(kShadow, 0.62F), mRound + 5.0F);
+    list->AddRectFilled(ImVec2(mMin.x - 2.0F, mMin.y - 2.0F), ImVec2(mMax.x + 2.0F, mMax.y + 2.0F),
+                        WithAlpha(kSelectRim, 224), mRound + 2.0F);
+    list->AddRectFilled(mMin, mMax, kPanel, mRound);
+    list->AddRectFilled(mMin, ImVec2(mMax.x, mMin.y + modalHdrH), kPanelLight, mRound,
+                        ImDrawFlags_RoundCornersTop);
+    list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH), mMax, kFooterBg, mRound,
+                        ImDrawFlags_RoundCornersBottom);
+    list->AddRectFilled(ImVec2(mMin.x, mMin.y + modalHdrH - 1.0F),
+                        ImVec2(mMax.x, mMin.y + modalHdrH + 0.5F), kDivider);
+    list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH - 1.0F),
+                        ImVec2(mMax.x, mMax.y - modalFootH + 0.5F), kDivider);
+
+    const int cursor = totalItems > 0 ? std::clamp(state.MiiPickerSelected, 0, totalItems - 1) : 0;
+    int scrollTop = std::clamp(state.MiiPickerScroll, 0, std::max(0, totalItems - visCount));
+    if (cursor < scrollTop) scrollTop = cursor;
+    if (cursor >= scrollTop + visCount) scrollTop = cursor - visCount + 1;
+    state.MiiPickerScroll = scrollTop;
+
+    // Header: Title + "1 / N" counter.
+    const std::string& title = state.MiiPickerTitle.empty()
+                                   ? std::string("Select a Mii")
+                                   : state.MiiPickerTitle;
+    const float hdrSz = std::round(height * 0.0285F);
+    const float cntSz = std::round(height * 0.0200F);
+    char cntBuf[24]{};
+    if (totalItems > 0) {
+        std::snprintf(cntBuf, sizeof(cntBuf), "%d / %d", cursor + 1, totalItems);
+    }
+    const float cntW = cntBuf[0] != '\0' ? TextWidth(BodyFont(fonts, cntSz), cntSz, cntBuf) : 0.0F;
+    const float maxTitleW = std::max(80.0F, modalW - modalPad * 2.5F - cntW);
+    const float rawTitleW = TextWidth(BodyFont(fonts, hdrSz), hdrSz, title.c_str());
+    const float drawTitleSz = rawTitleW > maxTitleW ? std::max(11.0F, hdrSz * (maxTitleW / rawTitleW)) : hdrSz;
+    DrawBodyText(list, fonts, drawTitleSz,
+                 ImVec2(std::round(mMin.x + modalPad * 1.1F),
+                        std::round(mMin.y + (modalHdrH - drawTitleSz) * 0.50F)),
+                 kSelectedText, title.c_str());
+    if (cntBuf[0] != '\0') {
+        DrawBodyText(list, fonts, cntSz,
+                     ImVec2(std::round(mMax.x - modalPad * 1.1F - cntW),
+                            std::round(mMin.y + (modalHdrH - cntSz) * 0.52F)),
+                     kNoteText, cntBuf);
+    }
+
+    // Scrollable Mii entries.
+    const float itemLeft = mMin.x + modalPad;
+    const bool hasScroll = totalItems > visCount;
+    const float scrollTrackW = hasScroll ? std::max(4.0F, std::round(height * 0.0045F)) : 0.0F;
+    const float itemRight = mMax.x - modalPad - (hasScroll ? (scrollTrackW + modalPad * 0.55F) : 0.0F);
+    const float nameSz = std::round(std::min(itemH * 0.40F, height * 0.0255F));
+    const float tagSz = std::round(std::min(itemH * 0.30F, height * 0.0185F));
+    const float itemRad = std::round(itemH * 0.24F);
+    const std::string activeStableId = StarboardCtr::MiiBridge::ActiveStableId();
+    const size_t activeIdx = StarboardCtr::MiiBridge::ActiveIndex();
+
+    float iy = mMin.y + modalHdrH + modalPad;
+    for (int vi = 0; vi < visCount; ++vi) {
+        const int idx = scrollTop + vi;
+        if (idx >= totalItems) break;
+        const auto& entry = state.MiiPickerEntries[static_cast<size_t>(idx)];
+        const bool isFocused = (idx == cursor);
+        const bool isActive = (!activeStableId.empty() && entry.StableId == activeStableId) ||
+                              (activeStableId.empty() && static_cast<size_t>(idx) == activeIdx);
+
+        const ImVec2 iMin(itemLeft, std::round(iy));
+        const ImVec2 iMax(itemRight, std::round(iy + itemH));
+        const float iMidY = (iMin.y + iMax.y) * 0.5F;
+        if (isFocused) {
+            list->AddRectFilled(iMin, iMax, kControlSurfaceSel, itemRad);
+            list->AddRect(iMin, iMax, kSelectRim, itemRad, 0, 2.0F);
+            const float barW = std::max(3.5F, std::round(height * 0.0040F));
+            const float barH = std::round(itemH * 0.54F);
+            list->AddRectFilled(ImVec2(iMin.x + 7.0F, std::round(iMidY - barH * 0.5F)),
+                                ImVec2(iMin.x + 7.0F + barW, std::round(iMidY + barH * 0.5F)),
+                                kSelectRim, barW * 0.5F);
+        } else {
+            list->AddRectFilled(iMin, iMax, ScaleAlpha(kControlSurface, 0.55F), itemRad);
+        }
+
+        // Coloured shirt-accent initial avatar circle.
+        const float avatarR = std::round(itemH * 0.32F);
+        const ImVec2 avatarC(std::round(iMin.x + itemH * 0.28F + avatarR + 8.0F), iMidY);
+        const ImU32 shirtCol = MiiShirtAccentColour(entry.Cfsd);
+        list->AddCircleFilled(ImVec2(avatarC.x, avatarC.y + 1.5F), avatarR, IM_COL32(0, 0, 0, 56), 24);
+        list->AddCircleFilled(avatarC, avatarR, shirtCol, 24);
+        list->AddCircle(avatarC, avatarR,
+                        isFocused ? IM_COL32(255, 255, 255, 220) : IM_COL32(255, 255, 255, 96),
+                        24, 1.4F);
+        char initialBuf[2] = {'M', '\0'};
+        for (const char ch : entry.DisplayName) {
+            if (ch >= 0x21 && ch <= 0x7E) {
+                initialBuf[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                break;
+            }
+        }
+        const float initSz = std::round(avatarR * 1.15F);
+        const float initW = TextWidth(BodyFont(fonts, initSz), initSz, initialBuf);
+        DrawBodyText(list, fonts, initSz,
+                     ImVec2(std::round(avatarC.x - initW * 0.5F), std::round(avatarC.y - initSz * 0.50F)),
+                     ContrastTextOn(shirtCol), initialBuf);
+
+        // Right-aligned source tag pill ("Switch" / "SD" / "Default") + Active dot.
+        float rightEdge = iMax.x - std::round(itemH * 0.24F);
+        const char* srcLabel = MiiSourceDisplayLabel(entry.SourceTag);
+        const float tagH = std::round(itemH * 0.46F);
+        const float tagTxtW = TextWidth(BodyFont(fonts, tagSz), tagSz, srcLabel);
+        const float tagW = std::max(tagH * 1.9F, tagTxtW + tagH * 0.80F);
+        const ImVec2 tMax(rightEdge, std::round(iMidY + tagH * 0.5F));
+        const ImVec2 tMin(std::round(tMax.x - tagW), std::round(iMidY - tagH * 0.5F));
+        list->AddRectFilled(tMin, tMax, isFocused ? kPanelLight : kControlSurface, tagH * 0.45F);
+        list->AddRect(tMin, tMax, kDivider, tagH * 0.45F, 0, 1.0F);
+        DrawBodyText(list, fonts, tagSz,
+                     ImVec2(std::round((tMin.x + tMax.x - tagTxtW) * 0.5F),
+                            std::round(iMidY - tagSz * 0.50F)),
+                     kNoteText, srcLabel);
+        rightEdge = tMin.x - std::round(itemH * 0.18F);
+
+        if (isActive) {
+            const float actH = tagH;
+            const char* actLbl = "Active";
+            const float actTxtW = TextWidth(BodyFont(fonts, tagSz), tagSz, actLbl);
+            const float dotR = std::max(3.0F, actH * 0.18F);
+            const float actW = dotR * 2.0F + actH * 0.25F + actTxtW + actH * 0.72F;
+            const ImVec2 aMax(rightEdge, std::round(iMidY + actH * 0.5F));
+            const ImVec2 aMin(std::round(aMax.x - actW), std::round(iMidY - actH * 0.5F));
+            list->AddRectFilled(aMin, aMax, WithAlpha(kOn, 36), actH * 0.45F);
+            list->AddRect(aMin, aMax, WithAlpha(kOn, 180), actH * 0.45F, 0, 1.0F);
+            const float contentStart = aMin.x + actH * 0.36F;
+            list->AddCircleFilled(ImVec2(std::round(contentStart + dotR), iMidY), dotR, kOn, 14);
+            DrawBodyText(list, fonts, tagSz,
+                         ImVec2(std::round(contentStart + dotR * 2.0F + actH * 0.22F),
+                                std::round(iMidY - tagSz * 0.50F)),
+                         kOn, actLbl);
+            rightEdge = aMin.x - std::round(itemH * 0.18F);
+        }
+
+        // DisplayName.
+        const float nameX = std::round(avatarC.x + avatarR + itemH * 0.24F);
+        const float maxNameW = std::max(40.0F, rightEdge - nameX);
+        const char* nameStr = entry.DisplayName.empty() ? "Mii" : entry.DisplayName.c_str();
+        const float rawNameW = TextWidth(BodyFont(fonts, nameSz), nameSz, nameStr);
+        const float drawNameSz = rawNameW > maxNameW ? std::max(10.0F, nameSz * (maxNameW / rawNameW)) : nameSz;
+        DrawBodyText(list, fonts, drawNameSz,
+                     ImVec2(nameX, std::round(iMidY - drawNameSz * 0.50F)),
+                     isFocused ? kSelectedText : kText, nameStr);
+
+        iy += itemH + itemGap;
+    }
+
+    if (hasScroll) {
+        const float trackX = mMax.x - modalPad - scrollTrackW;
+        const float trackTop = mMin.y + modalHdrH + modalPad;
+        const float trackH = listH;
+        list->AddRectFilled(ImVec2(trackX, trackTop), ImVec2(trackX + scrollTrackW, trackTop + trackH),
+                            ScaleAlpha(kDivider, 0.55F), scrollTrackW * 0.5F);
+        const float thumbH = std::max(22.0F, trackH * (static_cast<float>(visCount) /
+                                                       static_cast<float>(totalItems)));
+        const float maxScroll = static_cast<float>(std::max<int>(1, totalItems - visCount));
+        const float thumbY = trackTop + (trackH - thumbH) * (static_cast<float>(scrollTop) / maxScroll);
+        list->AddRectFilled(ImVec2(trackX, thumbY), ImVec2(trackX + scrollTrackW, thumbY + thumbH),
+                            kSelectRim, scrollTrackW * 0.5F);
+    }
+
+    if (openingEditor) {
+        const char* msg = "Opening Switch Mii Editor...";
+        const float stSz = std::round(height * 0.0205F);
+        const float stW = TextWidth(BodyFont(fonts, stSz), stSz, msg);
+        const float stY = std::round(mMin.y + modalHdrH + modalPad + listH + (statusH - stSz) * 0.55F);
+        DrawBodyText(list, fonts, stSz,
+                     ImVec2(std::round((mMin.x + mMax.x - stW) * 0.5F), stY),
+                     kSelectRim, msg);
+    }
+
+    // Footer legend (ASCII only): (A) Select   [(Y) Mii Editor on Switch]   [(B) Cancel when allowed]
+    {
+        struct PickerPrompt {
+            const char* Cap;
+            const char* Label;
+        };
+        std::array<PickerPrompt, 3> pList{};
+        size_t pCount = 0U;
+        pList[pCount++] = {"A", "Select"};
+#if defined(__SWITCH__)
+        pList[pCount++] = {"Y", "Mii Editor"};
+#endif
+        if (state.MiiPickerEnableCancel) {
+            pList[pCount++] = {"B", "Cancel"};
+        }
+        const float fMidY = mMax.y - modalFootH * 0.5F;
+        float capSz = std::round(height * 0.0255F);
+        float txtSz = std::round(height * 0.0195F);
+        float capGap = std::round(capSz * 0.34F);
+        float grpGap = std::round(capSz * 1.05F);
+        const auto measure = [&](float cSz, float tSz, float cGap, float gGap) {
+            float total = 0.0F;
+            for (size_t i = 0U; i < pCount; ++i) {
+                total += cSz + cGap + TextWidth(BodyFont(fonts, tSz), tSz, pList[i].Label);
+                if (i + 1U < pCount) total += gGap;
+            }
+            return total;
+        };
+        float totalW = measure(capSz, txtSz, capGap, grpGap);
+        const float maxW = std::max(140.0F, modalW - modalPad * 2.2F);
+        if (totalW > maxW && totalW > 0.0F) {
+            const float s = std::max(0.72F, maxW / totalW);
+            capSz = std::max(14.0F, std::floor(capSz * s));
+            txtSz = std::max(11.0F, std::floor(txtSz * s));
+            capGap = std::max(4.0F, std::floor(capGap * s));
+            grpGap = std::max(8.0F, std::floor(grpGap * s));
+            totalW = measure(capSz, txtSz, capGap, grpGap);
+        }
+        float fx = std::round(mMax.x - modalPad * 1.1F - totalW);
+        for (size_t i = 0U; i < pCount; ++i) {
+            DrawButtonBadge(list, fonts, ImVec2(fx + capSz * 0.5F, fMidY), capSz, pList[i].Cap,
+                            kBadgeBg, kBadgeBorder);
+            fx += capSz + capGap;
+            const float lw = TextWidth(BodyFont(fonts, txtSz), txtSz, pList[i].Label);
+            DrawBodyText(list, fonts, txtSz,
+                         ImVec2(fx, std::round(fMidY - txtSz * 0.50F)), kNoteText, pList[i].Label);
+            fx += lw + grpGap;
+        }
+    }
+}
+
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 constexpr float kUpdateToastDurationSeconds = 7.0F;
 
 float DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
                       bool overlayTopLeft) {
-    if (state.TheMenu.Open()) return 0.0F;
+    if (state.TheMenu.Open() || state.MiiPickerOpen) return 0.0F;
     std::string text;
     std::optional<std::chrono::steady_clock::time_point> started;
     {
@@ -4210,6 +6243,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
 #endif
     {
         const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+        (void)titleId;
         std::filesystem::path cheatsDir;
         std::filesystem::path rootFallback;
 #if defined(__SWITCH__)
@@ -4289,6 +6323,11 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         state.HdTextureScaleShift = shift;
         Fast::Deko3d::SetTexturePackDownscaleShift(shift);
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetDownscaleShift(shift);
+    }
+    if (const auto packPrefsText = ReadMultilineSetting("texture_packs", "SM3DL_TEXTURE_PACKS");
+        packPrefsText.has_value()) {
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPackPreferences(
+            Sm3dl::Renderer::ParseTexturePackPreferences(*packPrefsText));
     }
     if (const Row* row = state.TheMenu.Find("savestate_shortcuts")) {
         state.SavestateShortcuts = row->Current == 1;
@@ -4419,7 +6458,7 @@ void BeginHostFrame(uint64_t hostFrame) { Get().HostFrame = hostFrame; }
 bool Sample(Buttons buttons) {
     State& state = Get();
     const uint64_t hostFrame = state.HostFrame;
-    if (!state.Initialised) return false;
+    if (!state.Initialised && !state.MiiPickerOpen) return false;
     // One scripted press per sample; the next sample releases it.
     if (state.ScriptIndex < state.Script.size() && state.Script[state.ScriptIndex].Frame <= hostFrame) {
         const std::string& action = state.Script[state.ScriptIndex].Action;
@@ -4447,7 +6486,10 @@ bool Sample(Buttons buttons) {
         }
     }
     const auto now = std::chrono::steady_clock::now();
-    const double seconds = std::chrono::duration<double>(now - state.LastSample).count();
+    const double seconds =
+        state.LastSample.time_since_epoch().count() != 0
+            ? std::clamp(std::chrono::duration<double>(now - state.LastSample).count(), 0.0, 0.25)
+            : 0.0;
     state.LastSample = now;
     const bool wasOpen = state.TheMenu.Open();
     if (state.MiiEditorPendingFrames > 0) {
@@ -4455,10 +6497,81 @@ bool Sample(Buttons buttons) {
         if (state.MiiEditorPendingFrames == 0) {
             state.MiiEditorRequested = true;
         }
-        return state.TheMenu.HoldsInput();
+        return state.TheMenu.HoldsInput() || state.MiiPickerOpen;
+    }
+    if (state.MiiPickerOpen) {
+        const int entryCount = static_cast<int>(state.MiiPickerEntries.size());
+        if (state.MiiPickerWaitRelease) {
+            if (!buttons.A && !buttons.B && !buttons.Y && !buttons.Up && !buttons.Down &&
+                !buttons.Left && !buttons.Right) {
+                state.MiiPickerWaitRelease = false;
+            }
+            state.MiiPickerPrevA = buttons.A;
+            state.MiiPickerPrevB = buttons.B;
+            state.MiiPickerPrevY = buttons.Y;
+            state.MiiPickerMoveDir = 0;
+            state.MiiPickerMoveSeconds = 0.0;
+            state.MiiPickerMoveRepeats = 0;
+            return true;
+        }
+        const int dir = buttons.Up == buttons.Down ? 0 : (buttons.Up ? -1 : 1);
+        bool moveStep = false;
+        if (dir == 0 || dir != state.MiiPickerMoveDir) {
+            state.MiiPickerMoveSeconds = 0.0;
+            state.MiiPickerMoveRepeats = 0;
+            moveStep = (dir != 0);
+        } else {
+            state.MiiPickerMoveSeconds += std::min(seconds, 0.25);
+            const double due = Menu::kRepeatDelay + Menu::kRepeatPeriod * state.MiiPickerMoveRepeats;
+            if (state.MiiPickerMoveSeconds >= due - 1.0e-6) {
+                ++state.MiiPickerMoveRepeats;
+                moveStep = true;
+            }
+        }
+        state.MiiPickerMoveDir = dir;
+        const bool aEdge = buttons.A && !state.MiiPickerPrevA;
+        const bool bEdge = buttons.B && !state.MiiPickerPrevB;
+        const bool yEdge = buttons.Y && !state.MiiPickerPrevY;
+        state.MiiPickerPrevA = buttons.A;
+        state.MiiPickerPrevB = buttons.B;
+        state.MiiPickerPrevY = buttons.Y;
+
+        if (moveStep && entryCount > 1) {
+            state.MiiPickerSelected =
+                (state.MiiPickerSelected + (dir > 0 ? 1 : (entryCount - 1))) % entryCount;
+        } else if (aEdge && entryCount > 0) {
+            const size_t idx = static_cast<size_t>(std::clamp(state.MiiPickerSelected, 0, entryCount - 1));
+            const auto entry = state.MiiPickerEntries[idx];
+            StarboardCtr::MiiBridge::SelectByIndex(idx);
+            if (!state.ConfigDirectory.empty() && !entry.StableId.empty()) {
+                WriteSettingFile(state.ConfigDirectory + "mii", entry.StableId);
+            }
+            (void)StarboardCtr::MiiBridge::SyncKnownDatabaseFile();
+            state.PendingMiiPickerResult = MiiPickerResult{false, entry.Cfsd};
+            state.MiiPickerOpen = false;
+            state.CloseWaitButtonRelease = true;
+            StarboardCtr::HdRumble::TriggerPreset(
+                StarboardCtr::HdRumblePreset::SettingsConfirm, 0.80F, 0.80F, true);
+            state.LogLines.push_back("mii_picker=select_" + entry.DisplayName);
+        } else if (yEdge) {
+#if defined(__SWITCH__)
+            if (state.MiiEditorPendingFrames == 0 && !state.MiiEditorRequested) {
+                state.MiiEditorPendingFrames = 2;
+                state.MiiPickerWaitRelease = true;
+                state.LogLines.push_back("mii_picker=edit_miis");
+            }
+#endif
+        } else if ((bEdge || buttons.Key) && state.MiiPickerEnableCancel) {
+            state.PendingMiiPickerResult = MiiPickerResult{true, {}};
+            state.MiiPickerOpen = false;
+            state.CloseWaitButtonRelease = true;
+            state.LogLines.push_back("mii_picker=cancel");
+        }
+        return true;
     }
     if (!wasOpen && state.CloseWaitButtonRelease) {
-        if (!buttons.A && !buttons.B && !buttons.X && !buttons.Y && !state.TheMenu.IsComboHeld(buttons)) {
+        if (!buttons.A && !buttons.B && !buttons.X && !buttons.Y &&
+            !state.TheMenu.AnyComboButtonHeld(buttons)) {
             state.CloseWaitButtonRelease = false;
         } else {
             return true;
@@ -4482,11 +6595,54 @@ bool Sample(Buttons buttons) {
                     } catch (const std::exception& error) {
                         std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset row failed: %s\n", error.what());
                     }
+                    if (state.TheMenu.Rows()[targetRow].Key == "hd_textures") {
+                        ResetTexturePackPreferences(state, false);
+                    }
                     StarboardCtr::HdRumble::TriggerPreset(
                         StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
                     SetStatusToast(state, "Reset to default", 2.4F);
                     state.LogLines.push_back("reset_row=" + state.TheMenu.Rows()[targetRow].Key);
                 }
+            } else if (kind == ConfirmKind::ResetTab) {
+                const size_t catIdx = static_cast<size_t>(std::max(0, targetSlot));
+                const auto& cats = state.TheMenu.Categories();
+                const std::string tabName = catIdx < cats.size() ? cats[catIdx] : std::string("Settings");
+                bool resetsHudScale = false;
+                bool resetsHdTextures = false;
+                const auto& menuRows = state.TheMenu.Rows();
+                for (size_t i = 0U; i < menuRows.size(); ++i) {
+                    if (!state.TheMenu.ListedInCategory(i, catIdx)) continue;
+                    if (menuRows[i].Key == "hud_scale") resetsHudScale = true;
+                    if (menuRows[i].Key == "hd_textures") resetsHdTextures = true;
+                }
+                const auto changes = state.TheMenu.ResetCategory(catIdx);
+                for (const auto& ch : changes) {
+                    try {
+                        Apply(state, ch);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset tab failed: %s\n", error.what());
+                    }
+                }
+                if (resetsHudScale) {
+                    state.HideHud = false;
+                    (void)state.TheMenu.SyncRowValue("hide_hud", 0);
+                    state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+                    state.HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+                    if (!state.ConfigDirectory.empty()) {
+                        WriteSettingFile(state.ConfigDirectory + "hide_hud", std::nullopt);
+                        WriteSettingFile(state.ConfigDirectory + "hud_scale_docked", std::nullopt);
+                        WriteSettingFile(state.ConfigDirectory + "hud_scale_handheld", std::nullopt);
+                        WriteSettingFile(state.ConfigDirectory + "hud_scale", std::nullopt);
+                    }
+                    BumpLiveDisplayRevision(state);
+                }
+                if (resetsHdTextures) {
+                    ResetTexturePackPreferences(state, false);
+                }
+                StarboardCtr::HdRumble::TriggerPreset(
+                    StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+                SetStatusToast(state, tabName + " reset to defaults", 2.6F);
+                state.LogLines.push_back("reset_tab=" + tabName);
             } else if (kind == ConfirmKind::ResetAll) {
                 const auto changes = state.TheMenu.ResetAllVisible();
                 for (const auto& ch : changes) {
@@ -4496,26 +6652,40 @@ bool Sample(Buttons buttons) {
                         std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset all failed: %s\n", error.what());
                     }
                 }
-                // Reset both docked and handheld HUD scales so neither mode retains an override.
+                // Reset both docked and handheld HUD scales and unhide HUD so neither mode retains an override.
+                state.HideHud = false;
+                (void)state.TheMenu.SyncRowValue("hide_hud", 0);
                 state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
                 state.HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
                 if (!state.ConfigDirectory.empty()) {
+                    WriteSettingFile(state.ConfigDirectory + "hide_hud", std::nullopt);
                     WriteSettingFile(state.ConfigDirectory + "hud_scale_docked", std::nullopt);
                     WriteSettingFile(state.ConfigDirectory + "hud_scale_handheld", std::nullopt);
                     WriteSettingFile(state.ConfigDirectory + "hud_scale", std::nullopt);
                 }
+                ResetTexturePackPreferences(state, false);
+                // Restore default controller button mapping alongside deadzones.
+                if (state.ControlConfig != nullptr) {
+                    auto cfg = state.ControlConfig->Snapshot().Config;
+                    WriteMappedButtons(cfg, PresetGamepadButtons(ButtonMappingPreset::Default));
+                    cfg.MovementStickDeadZonePercent = kDeadzoneDefaultPercent;
+                    cfg.LookStickDeadZonePercent = kDeadzoneDefaultPercent;
+                    (void)ApplyControlConfig(state, cfg, "reset_all_controls");
+                }
                 BumpLiveDisplayRevision(state);
                 StarboardCtr::HdRumble::TriggerPreset(
                     StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
-                SetStatusToast(state, "Settings reset to defaults", 2.8F);
+                SetStatusToast(state, "All settings reset to defaults", 2.8F);
                 state.LogLines.push_back("reset_all=1");
             } else if (kind == ConfirmKind::OverwriteSavestate) {
                 QueueInteractiveSavestate(state, SavestateRequestKind::Save, targetSlot);
             } else if (kind == ConfirmKind::DeleteSavestate) {
                 if (state.Savestates != nullptr && targetSlot >= 0 && targetSlot < kSavestateSlotCount) {
+                    (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
                     const auto path = SavestateSlotPath(*state.Savestates, targetSlot);
                     std::error_code ec;
                     const bool removed = std::filesystem::remove(path, ec);
+                    Sm3dlNativeGame::ClearHotSavestateCache();
                     RefreshSavestateSlotCache(state);
                     StarboardCtr::HdRumble::TriggerPreset(
                         StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
@@ -4549,24 +6719,66 @@ bool Sample(Buttons buttons) {
         }
     }
     if (wasOpen && state.ButtonMapOpen) {
+        state.ButtonMapLiveButtons = buttons;
         if (state.ControlConfig == nullptr) {
             state.ButtonMapOpen = false;
             state.ButtonMapCapturing = false;
+            state.ButtonMapPendingB = false;
             state.ButtonMapWaitRelease = false;
             state.ConfirmModal.Close();
             state.ConfirmWaitRelease = false;
         } else if (state.ButtonMapCapturing) {
-            PollBindingCaptureState(state, false);
+            if (state.ButtonMapPendingB) {
+                if (buttons.B) {
+                    state.ButtonMapPendingBHoldSec += std::min(seconds, 0.25);
+                    if (state.ButtonMapPendingBHoldSec >= kButtonMapCancelHoldSeconds) {
+                        state.ButtonMapCapturing = false;
+                        state.ButtonMapPendingB = false;
+                        state.ButtonMapWaitRelease = true;
+                        SetButtonMapFeedback(state, "Rebind cancelled", false);
+                    }
+                } else {
+                    CommitCapturedGamepadButton(state, NativeGamepadButton::B);
+                    state.ButtonMapCapturing = false;
+                    state.ButtonMapPendingB = false;
+                    state.ButtonMapWaitRelease = true;
+                }
+            } else {
+                if (buttons.Key) {
+                    state.ControlConfig->CancelBindingCapture();
+                    state.ButtonMapCapturing = false;
+                    state.ButtonMapPendingB = false;
+                    state.ButtonMapWaitRelease = true;
+                    SetButtonMapFeedback(state, "Rebind cancelled", false);
+                } else {
+                    PollBindingCaptureState(state, false);
+                }
+            }
             state.ButtonMapPrevA = buttons.A;
             state.ButtonMapPrevB = buttons.B;
+            state.ButtonMapPrevX = buttons.X;
+            state.ButtonMapPrevY = buttons.Y;
+            state.ButtonMapPrevL = buttons.L;
+            state.ButtonMapPrevR = buttons.R;
+            state.ButtonMapPrevLeft = buttons.Left;
+            state.ButtonMapPrevRight = buttons.Right;
             return true;
         } else if (state.ButtonMapWaitRelease) {
-            if (!buttons.A && !buttons.B && !buttons.Up && !buttons.Down &&
-                !buttons.Left && !buttons.Right) {
+            const bool anyDown = buttons.A || buttons.B || buttons.X || buttons.Y ||
+                                 buttons.L || buttons.R || buttons.ZL || buttons.ZR ||
+                                 buttons.L3 || buttons.R3 || buttons.Plus || buttons.Minus ||
+                                 buttons.Up || buttons.Down || buttons.Left || buttons.Right;
+            if (!anyDown) {
                 state.ButtonMapWaitRelease = false;
             }
             state.ButtonMapPrevA = buttons.A;
             state.ButtonMapPrevB = buttons.B;
+            state.ButtonMapPrevX = buttons.X;
+            state.ButtonMapPrevY = buttons.Y;
+            state.ButtonMapPrevL = buttons.L;
+            state.ButtonMapPrevR = buttons.R;
+            state.ButtonMapPrevLeft = buttons.Left;
+            state.ButtonMapPrevRight = buttons.Right;
             state.ButtonMapMoveDir = 0;
             state.ButtonMapMoveSeconds = 0.0;
             state.ButtonMapMoveRepeats = 0;
@@ -4589,29 +6801,50 @@ bool Sample(Buttons buttons) {
             state.ButtonMapMoveDir = dir;
             const bool aEdge = buttons.A && !state.ButtonMapPrevA;
             const bool bEdge = buttons.B && !state.ButtonMapPrevB;
-            if (moveStep) {
-                state.ButtonMapSelected =
-                    (state.ButtonMapSelected + (dir > 0 ? 1 : (kButtonMapRowCount - 1))) % kButtonMapRowCount;
+            const bool xEdge = buttons.X && !state.ButtonMapPrevX;
+            const bool yEdge = buttons.Y && !state.ButtonMapPrevY;
+            const bool lEdge = buttons.L && !state.ButtonMapPrevL;
+            const bool rEdge = buttons.R && !state.ButtonMapPrevR;
+            const bool leftEdge = buttons.Left && !state.ButtonMapPrevLeft;
+            const bool rightEdge = buttons.Right && !state.ButtonMapPrevRight;
+            const int entryCount = static_cast<int>(kButtonMapEntryCount);
+            const int presetCount = static_cast<int>(kButtonMappingPresetCount);
+
+            if (lEdge || rEdge) {
+                const int nextPreset =
+                    (state.ButtonMapPresetCursor + (rEdge ? 1 : (presetCount - 1))) % presetCount;
+                ApplyButtonMappingPreset(state, static_cast<ButtonMappingPreset>(nextPreset));
+            } else if (xEdge) {
+                ApplyButtonMappingPreset(state, ButtonMappingPreset::Default, true);
+            } else if (yEdge && !state.ButtonMapPresetFocused) {
+                const size_t idx = static_cast<size_t>(std::clamp(state.ButtonMapSelected, 0, entryCount - 1));
+                ResetSingleButtonBinding(state, idx);
+            } else if (moveStep) {
+                if (state.ButtonMapPresetFocused) {
+                    state.ButtonMapPresetFocused = false;
+                    state.ButtonMapSelected = (dir > 0) ? 0 : (entryCount - 1);
+                } else if (dir < 0 && state.ButtonMapSelected == 0) {
+                    state.ButtonMapPresetFocused = true;
+                } else if (dir > 0 && state.ButtonMapSelected == entryCount - 1) {
+                    state.ButtonMapPresetFocused = true;
+                } else {
+                    state.ButtonMapSelected = std::clamp(state.ButtonMapSelected + dir, 0, entryCount - 1);
+                }
+            } else if (state.ButtonMapPresetFocused && (leftEdge || rightEdge)) {
+                state.ButtonMapPresetCursor =
+                    (state.ButtonMapPresetCursor + (rightEdge ? 1 : (presetCount - 1))) % presetCount;
             } else if (aEdge) {
-                if (state.ButtonMapSelected >= 0 &&
-                    state.ButtonMapSelected < static_cast<int>(kButtonMapEntries.size())) {
+                if (state.ButtonMapPresetFocused) {
+                    const int chosen = std::clamp(state.ButtonMapPresetCursor, 0, presetCount - 1);
+                    ApplyButtonMappingPreset(state, static_cast<ButtonMappingPreset>(chosen));
+                } else if (state.ButtonMapSelected >= 0 && state.ButtonMapSelected < entryCount) {
                     state.ButtonMapCaptureAction =
                         kButtonMapEntries[static_cast<size_t>(state.ButtonMapSelected)].Action;
                     state.ButtonMapCapturing = true;
+                    state.ButtonMapPendingB = false;
+                    state.ButtonMapPendingBHoldSec = 0.0;
                     state.ButtonMapCaptureStartedAt = now;
                     state.ControlConfig->BeginBindingCapture(ThreeDsRecomp::Input::BindingDevice::Gamepad);
-                } else {
-                    auto cfg = state.ControlConfig->Snapshot().Config;
-                    const auto preset = NativeControlPreset(NativeControlProfile::Controller);
-                    for (size_t i = 0U; i < cfg.Bindings.size(); ++i) {
-                        cfg.Bindings[i].Gamepad = preset.Bindings[i].Gamepad;
-                    }
-                    (void)ApplyControlConfig(state, cfg, "button_mapping_reset");
-                    StarboardCtr::HdRumble::TriggerPreset(
-                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
-                    SetStatusToast(state, "Controls reset", 2.6F);
-                    state.LogLines.push_back("button_mapping=reset");
-                    state.ButtonMapWaitRelease = true;
                 }
             } else if (bEdge || buttons.Key) {
                 state.ButtonMapOpen = false;
@@ -4619,15 +6852,46 @@ bool Sample(Buttons buttons) {
             }
             state.ButtonMapPrevA = buttons.A;
             state.ButtonMapPrevB = buttons.B;
+            state.ButtonMapPrevX = buttons.X;
+            state.ButtonMapPrevY = buttons.Y;
+            state.ButtonMapPrevL = buttons.L;
+            state.ButtonMapPrevR = buttons.R;
+            state.ButtonMapPrevLeft = buttons.Left;
+            state.ButtonMapPrevRight = buttons.Right;
             return true;
         }
     }
     if (state.ButtonMapWaitRelease) {
-        if (!buttons.A && !buttons.B && !buttons.Key) {
+        if (!buttons.A && !buttons.B && !buttons.X && !buttons.Y && !buttons.Key) {
             state.ButtonMapWaitRelease = false;
         } else {
             buttons.A = false;
             buttons.B = false;
+            buttons.X = false;
+            buttons.Y = false;
+            buttons.Key = false;
+        }
+    }
+    if (wasOpen && state.TexPackOpen) {
+        UpdateTexturePacks(state, buttons, seconds);
+        return true;
+    }
+    if (state.TexPackWaitRelease) {
+        if (!buttons.A && !buttons.B && !buttons.X && !buttons.Y &&
+            !buttons.L && !buttons.R && !buttons.Left && !buttons.Right &&
+            !buttons.Up && !buttons.Down && !buttons.Key) {
+            state.TexPackWaitRelease = false;
+        } else {
+            buttons.A = false;
+            buttons.B = false;
+            buttons.X = false;
+            buttons.Y = false;
+            buttons.L = false;
+            buttons.R = false;
+            buttons.Left = false;
+            buttons.Right = false;
+            buttons.Up = false;
+            buttons.Down = false;
             buttons.Key = false;
         }
     }
@@ -4734,6 +6998,27 @@ bool Sample(Buttons buttons) {
     }
 #endif
     if (wasOpen && !state.TheMenu.SidebarFocused()) {
+        const size_t sel = state.TheMenu.Selected();
+        const auto& rows = state.TheMenu.Rows();
+        if (sel < rows.size() && rows[sel].Key == "hd_textures") {
+            const bool aEdge = buttons.A && !state.PrevMenuHdTexturesA;
+            state.PrevMenuHdTexturesA = buttons.A;
+            if (aEdge && !buttons.Up && !buttons.Down && !buttons.Left && !buttons.Right) {
+                auto discovered = Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().DiscoveredPacks();
+                if (!discovered.empty()) {
+                    OpenTexturePacksScreen(state, std::move(discovered));
+                    state.PrevMenuX = buttons.X;
+                    state.PrevMenuY = buttons.Y;
+                    return true;
+                }
+            }
+        } else {
+            state.PrevMenuHdTexturesA = buttons.A;
+        }
+    } else {
+        state.PrevMenuHdTexturesA = buttons.A;
+    }
+    if (wasOpen && !state.TheMenu.SidebarFocused()) {
         const bool xEdge = buttons.X && !state.PrevMenuX;
         const bool yEdge = buttons.Y && !state.PrevMenuY;
         state.PrevMenuX = buttons.X;
@@ -4766,20 +7051,16 @@ bool Sample(Buttons buttons) {
                             "Reset '" + rows[sel].Label + "' to default?", "Reset", false, sel);
                         return true;
                     }
-                    if (xEdge) {
-                        bool anyResettable = false;
-                        for (const auto& r : rows) {
-                            if (!r.Hidden && r.CanReset()) {
-                                anyResettable = true;
-                                break;
-                            }
-                        }
-                        if (anyResettable) {
-                            state.ConfirmModal.Show(
-                                ConfirmKind::ResetAll, "Reset all settings",
-                                "Reset all settings to defaults?", "Reset all", true);
-                            return true;
-                        }
+                    if (xEdge && state.TheMenu.HasResettableInActiveCategory()) {
+                        const auto& cats = state.TheMenu.Categories();
+                        const size_t activeCat = state.TheMenu.ActiveCategory();
+                        const std::string tabName =
+                            activeCat < cats.size() ? cats[activeCat] : std::string("tab");
+                        state.ConfirmModal.Show(
+                            ConfirmKind::ResetTab, "Reset " + tabName,
+                            "Reset all " + tabName + " settings to defaults?", "Reset tab", true, 0U,
+                            static_cast<int>(activeCat));
+                        return true;
                     }
                 }
             }
@@ -4843,7 +7124,12 @@ bool Sample(Buttons buttons) {
             }
             state.ButtonMapOpen = false;
             state.ButtonMapCapturing = false;
+            state.ButtonMapPendingB = false;
             state.ButtonMapWaitRelease = false;
+            state.TexPackOpen = false;
+            state.TexPackWaitRelease = false;
+            state.TexPackGrabbed = false;
+            state.TexPackPreGrabOrder.clear();
             state.ConfirmModal.Close();
             state.ConfirmWaitRelease = false;
         }
@@ -4877,6 +7163,7 @@ bool Sample(Buttons buttons) {
         if (quickSaveHeld && !state.PrevQuickSaveCombo) {
             QueueInteractiveSavestate(state, SavestateRequestKind::Save, 0, /*fromMenu=*/false);
         } else if (quickLoadHeld && !state.PrevQuickLoadCombo) {
+            (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
             const auto quickPath = SavestateSlotPath(*state.Savestates, 0);
             std::error_code ec;
             if (std::filesystem::is_regular_file(quickPath, ec) && !ec) {
@@ -4900,21 +7187,23 @@ bool IsOpen() {
 
 bool HoldsInput() {
     const State& state = Get();
-    return state.Initialised && (state.TheMenu.HoldsInput() || state.CloseWaitButtonRelease);
+    return (state.Initialised &&
+            (state.TheMenu.HoldsInput() || state.CloseWaitButtonRelease || state.TexPackOpen)) ||
+           state.MiiPickerOpen;
 }
 
 bool HoldsGame() {
     const State& state = Get();
-    return state.Initialised && state.PauseGame && state.TheMenu.Open();
+    return (state.Initialised && state.PauseGame && state.TheMenu.Open()) || state.MiiPickerOpen;
 }
 
 void Draw(uint32_t width, uint32_t height, float bottomHudLift,
           bool overlayTopLeft) {
     State& state = Get();
-    if (!state.Initialised) return;
+    if (!state.Initialised && !state.MiiPickerOpen) return;
     const float w = static_cast<float>(width);
     const float h = static_cast<float>(height);
-    if (state.GpuTime) {
+    if (state.Initialised && state.GpuTime) {
         // Corner pill stacked cleanly alongside the FPS pill when both are enabled.
         const auto hud = ComputeCornerHudPillMetrics(h);
         char text[32];
@@ -4940,15 +7229,20 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
         list->AddText(font, hud.FontSize, textPos, IM_COL32(120, 255, 160, 255), text);
     }
     float extraToastStack = 0.0F;
-    if (state.TheMenu.Open()) {
+    if (state.MiiPickerOpen) {
+        state.MenuAnim.Active = false;
+        DrawMiiPicker(state, w, h);
+    } else if (state.Initialised && state.TheMenu.Open()) {
         DrawMenu(state, w, h);
-    } else {
+    } else if (state.Initialised) {
         state.MenuAnim.Active = false;
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         extraToastStack = DrawUpdateToast(state, w, h, bottomHudLift, overlayTopLeft);
 #endif
     }
-    DrawStatusToast(state, w, h, bottomHudLift, overlayTopLeft, extraToastStack);
+    if (state.Initialised) {
+        DrawStatusToast(state, w, h, bottomHudLift, overlayTopLeft, extraToastStack);
+    }
 }
 
 void NoteButtonHintButtons(uint32_t heldKinds) {
@@ -4977,7 +7271,7 @@ float HintPressLevel(const State& state, CtrButtonHintKind kind) {
 void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std::span<const CtrButtonHint> hints,
                      float strength) {
     State& state = Get();
-    if (!state.Initialised || !state.ButtonHints || hints.empty() || state.TheMenu.Open()) return;
+    if (!state.Initialised || !state.ButtonHints || hints.empty() || state.TheMenu.Open() || state.MiiPickerOpen) return;
     strength = std::clamp(strength, 0.0F, 1.0F);
     if (strength <= 0.01F) return;
     const auto faded = [strength](int r, int g, int b, int a) {
@@ -5057,10 +7351,10 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
 void DrawTouchFocusHighlight(uint32_t width,
                              uint32_t height,
                              float presentedWidth,
-                             CtrLowerScreenRect presentedRect,
+                             const CtrLowerScreenRect& upperBounds,
                              float strength,
-                             float pulseSeconds) {
-    if (IsOpen() || width == 0U || height == 0U || !presentedRect.Valid()) return;
+                             bool insetBrackets) {
+    if (IsOpen() || MiiPickerOpen() || width == 0U || height == 0U || !upperBounds.Valid()) return;
     strength = std::clamp(strength, 0.0F, 1.0F);
     if (strength <= 0.001F) return;
 
@@ -5074,233 +7368,148 @@ void DrawTouchFocusHighlight(uint32_t width,
     const float top = (h - pictureH) * 0.5F;
     const float scale = pictureH / 240.0F;
 
-    const float x0 = left + presentedRect.Left * scale;
-    const float y0 = top + presentedRect.Top * scale;
-    const float x1 = left + presentedRect.Right * scale;
-    const float y1 = top + presentedRect.Bottom * scale;
+    const float x0 = left + upperBounds.Left * scale;
+    const float y0 = top + upperBounds.Top * scale;
+    const float x1 = left + upperBounds.Right * scale;
+    const float y1 = top + upperBounds.Bottom * scale;
     if (x1 <= x0 || y1 <= y0) return;
 
-    const float wave = 0.5F + 0.5F * std::sin(pulseSeconds * 4.2F);
-    const float expand = std::clamp(scale * (0.30F + 0.14F * wave), 1.0F, 2.2F);
-    const float alphaPulse = (0.80F + 0.20F * wave) * strength;
-    const float rectMinDim = std::min(x1 - x0, y1 - y0);
-    const float rounding = std::clamp(rectMinDim * 0.12F, 3.0F, std::max(4.5F, scale * 2.5F));
+    // Native SM3DL 4-corner maroon Cursor.bclyt L-brackets with 3 Hz radial breathing.
+    static const auto sCursorStart = std::chrono::steady_clock::now();
+    const float elapsed = std::chrono::duration<float>(
+        std::chrono::steady_clock::now() - sCursorStart).count();
+    constexpr float kTwoPi = 6.28318530718F;
+    constexpr float kBreathPeriodSec = 0.33333334F;
+    const float breathPhase = 0.5F - 0.5F * std::cos(elapsed * (kTwoPi / kBreathPeriodSec));
+    const float breathOut = breathPhase * 0.67F * scale;
 
-    const ImVec2 rMin(std::round(x0 - expand), std::round(y0 - expand));
-    const ImVec2 rMax(std::round(x1 + expand), std::round(y1 + expand));
-    const auto rgba = [](int r, int g, int b, float a) {
-        return IM_COL32(r, g, b, std::clamp(static_cast<int>(std::lround(a)), 0, 255));
-    };
+    const float baseOffset = insetBrackets ? (-2.0F * scale) : (1.5F * scale);
+    const float expand = baseOffset + breathOut;
+    const float bx0 = x0 - expand;
+    const float by0 = y0 - expand;
+    const float bx1 = x1 + expand;
+    const float by1 = y1 + expand;
+    if (bx1 <= bx0 || by1 <= by0) return;
+
+    const float minRectDimUpper = std::min(upperBounds.Right - upperBounds.Left,
+                                           upperBounds.Bottom - upperBounds.Top);
+    const float armLen = std::min(4.0F, minRectDimUpper * 0.32F) * scale;
+    const float thickness = std::max(2.0F, armLen * 0.39F);
+    const float cornerRad = thickness * 0.35F;
+
+    const int alpha = std::clamp(static_cast<int>(std::lround(255.0F * strength)), 0, 255);
+    const int aShadow = std::clamp(static_cast<int>(std::lround(118.0F * strength)), 0, 255);
+    const ImU32 fillCol = IM_COL32(102, 2, 0, alpha);
+    const ImU32 shadowCol = IM_COL32(145, 38, 0, aShadow);
+    const float shadowDx = 0.67F * scale;
+    const float shadowDy = 0.67F * scale;
 
     ImDrawList* list = ImGui::GetForegroundDrawList();
-    const float glowOut = std::clamp(scale * 0.30F, 1.0F, 1.5F);
-    list->AddRect(ImVec2(rMin.x - glowOut, rMin.y - glowOut),
-                  ImVec2(rMax.x + glowOut, rMax.y + glowOut),
-                  rgba(255, 214, 92, 62.0F * alphaPulse), rounding + glowOut, 0,
-                  std::clamp(scale * 0.70F, 2.0F, 3.2F));
-    list->AddRect(ImVec2(rMin.x - 1.0F, rMin.y - 1.0F),
-                  ImVec2(rMax.x + 1.0F, rMax.y + 1.0F),
-                  rgba(24, 18, 8, 145.0F * strength), rounding + 1.0F, 0, 1.25F);
-    const float rimThickness = std::clamp(h * 0.0020F, 2.0F, 3.0F);
-    list->AddRect(rMin, rMax, rgba(255, 240, 178, 248.0F * alphaPulse), rounding, 0, rimThickness);
-    list->AddRect(ImVec2(rMin.x + 1.0F, rMin.y + 1.0F),
-                  ImVec2(rMax.x - 1.0F, rMax.y - 1.0F),
-                  rgba(255, 255, 255, 195.0F * alphaPulse), std::max(2.0F, rounding - 1.0F), 0, 1.0F);
+    const auto drawFourBrackets = [&](float dx, float dy, ImU32 col) {
+        const float l = bx0 + dx;
+        const float t = by0 + dy;
+        const float r = bx1 + dx;
+        const float b = by1 + dy;
+        // Top-left L-bracket
+        list->AddRectFilled(ImVec2(l, t), ImVec2(l + armLen, t + thickness), col, cornerRad);
+        list->AddRectFilled(ImVec2(l, t), ImVec2(l + thickness, t + armLen), col, cornerRad);
+        // Top-right L-bracket
+        list->AddRectFilled(ImVec2(r - armLen, t), ImVec2(r, t + thickness), col, cornerRad);
+        list->AddRectFilled(ImVec2(r - thickness, t), ImVec2(r, t + armLen), col, cornerRad);
+        // Bottom-left L-bracket
+        list->AddRectFilled(ImVec2(l, b - thickness), ImVec2(l + armLen, b), col, cornerRad);
+        list->AddRectFilled(ImVec2(l, b - armLen), ImVec2(l + thickness, b), col, cornerRad);
+        // Bottom-right L-bracket
+        list->AddRectFilled(ImVec2(r - armLen, b - thickness), ImVec2(r, b), col, cornerRad);
+        list->AddRectFilled(ImVec2(r - thickness, b - armLen), ImVec2(r, b), col, cornerRad);
+    };
+
+    drawFourBrackets(shadowDx, shadowDy, shadowCol);
+    drawFourBrackets(0.0F, 0.0F, fillCol);
 }
 
-void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool topLeft) {
+void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength) {
     const State& state = Get();
-    if (!state.Initialised || width == 0U || height == 0U || state.TheMenu.Open()) return;
+    if (!state.Initialised || width == 0U || height == 0U || state.TheMenu.Open() || state.MiiPickerOpen) return;
     strength = std::clamp(strength, 0.0F, 1.0F);
     if (strength <= 0.01F) return;
 
-    const auto faded = [strength](int r, int g, int b, int a) {
-        return IM_COL32(r, g, b,
-                        std::clamp(static_cast<int>(std::lround(static_cast<float>(a) * strength)), 0, 255));
+    const auto scaledAlpha = [strength](int baseAlpha) noexcept {
+        return std::clamp(static_cast<int>(std::lround(static_cast<float>(baseAlpha) * strength)), 0, 255);
     };
 
     const float w = static_cast<float>(width);
     const float h = static_cast<float>(height);
-    const float iconH = std::round(std::clamp(h * 0.031F, 21.0F, 34.0F));
-    const float labelSz = std::round(iconH * 0.78F);
-    const float badgeSz = std::round(iconH * 0.58F);
-    const float plusSz = std::round(iconH * 0.34F);
-    const float plusGap = std::round(iconH * 0.22F);
-    const float sectionGap = std::round(iconH * 0.38F);
-    const float padX = std::round(iconH * 0.54F);
-    const float padY = std::round(iconH * 0.26F);
-    const float pillH = iconH + padY * 2.0F;
-
-    ImFont* gameFont = state.Fonts.Text != nullptr ? state.Fonts.Text : BodyFont(state.Fonts, labelSz);
-    if (gameFont == nullptr) gameFont = ImGui::GetFont();
-    ImFont* badgeFont = state.Fonts.Text != nullptr ? state.Fonts.Text : BodyFont(state.Fonts, badgeSz);
-    if (badgeFont == nullptr) badgeFont = ImGui::GetFont();
-    if (gameFont == nullptr || badgeFont == nullptr) return;
-
-    enum class BadgeKind : uint8_t { L3, R3, L, R, ZL, ZR, Plus, Minus };
-    std::array<BadgeKind, 3> badges{};
-    size_t badgeCount = 0U;
-    switch (state.TheMenu.ActiveShortcutCombo()) {
-    case ShortcutCombo::L3R3:
-        badges[0] = BadgeKind::L3;
-        badges[1] = BadgeKind::R3;
-        badgeCount = 2U;
-        break;
-    case ShortcutCombo::LRPlus:
-        badges[0] = BadgeKind::L;
-        badges[1] = BadgeKind::R;
-        badges[2] = BadgeKind::Plus;
-        badgeCount = 3U;
-        break;
-    case ShortcutCombo::LRMinus:
-        badges[0] = BadgeKind::L;
-        badges[1] = BadgeKind::R;
-        badges[2] = BadgeKind::Minus;
-        badgeCount = 3U;
-        break;
-    case ShortcutCombo::ZlZrMinus:
-        badges[0] = BadgeKind::ZL;
-        badges[1] = BadgeKind::ZR;
-        badges[2] = BadgeKind::Minus;
-        badgeCount = 3U;
-        break;
-    }
-
-    const auto badgeText = [](BadgeKind kind) noexcept -> const char* {
-        switch (kind) {
-        case BadgeKind::L3: return "L3";
-        case BadgeKind::R3: return "R3";
-        case BadgeKind::L:  return "L";
-        case BadgeKind::R:  return "R";
-        case BadgeKind::ZL: return "ZL";
-        case BadgeKind::ZR: return "ZR";
-        case BadgeKind::Plus:
-        case BadgeKind::Minus:
-            return nullptr;
-        }
-        return nullptr;
-    };
-    const auto badgeWidth = [&](BadgeKind kind) -> float {
-        if (kind == BadgeKind::Plus || kind == BadgeKind::Minus) {
-            return iconH;
-        }
-        const char* txt = badgeText(kind);
-        const float tw = txt != nullptr ? badgeFont->CalcTextSizeA(badgeSz, FLT_MAX, 0.0F, txt).x : 0.0F;
-        const float minW = (kind == BadgeKind::ZL || kind == BadgeKind::ZR)
-                               ? (iconH * 1.42F)
-                               : (iconH * 1.24F);
-        return std::round(std::max(minW, tw + iconH * 0.48F));
-    };
-
-    const char* prefixText = "Hold";
-    const char* suffixText = "Settings";
-    const ImVec2 prefixExt = gameFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0F, prefixText);
-    const ImVec2 suffixExt = gameFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0F, suffixText);
-    float badgesW = 0.0F;
-    for (size_t i = 0U; i < badgeCount; ++i) {
-        badgesW += badgeWidth(badges[i]);
-        if (i + 1U < badgeCount) {
-            badgesW += plusGap * 2.0F + plusSz;
-        }
-    }
-    const float totalW = std::round(padX * 2.0F + prefixExt.x + sectionGap + badgesW + sectionGap + suffixExt.x);
-
     const auto hud = ComputeCornerHudPillMetrics(h);
-    const float marginX = std::round(h * 0.024F);
-    const float baseMarginY = std::round(h * 0.024F);
-    ImVec2 pMin;
-    if (topLeft) {
-        pMin = ImVec2(marginX, baseMarginY);
-    } else {
-        const float fpsLift = state.FpsCounterPosition == 2 ? (hud.PillHeight + hud.Gap) : 0.0F;
-        const float marginY = baseMarginY + fpsLift;
-        pMin = ImVec2(std::max(marginX, std::round(w - marginX - totalW)),
-                      std::max(marginY, std::round(h - marginY - pillH)));
+    ImFont* font = ImGui::GetFont();
+    if (font == nullptr) return;
+
+    const char* comboText = "L3+R3";
+    switch (state.TheMenu.ActiveShortcutCombo()) {
+    case ShortcutCombo::L3R3:      comboText = "L3+R3"; break;
+    case ShortcutCombo::LRPlus:    comboText = "L+R+Plus"; break;
+    case ShortcutCombo::LRMinus:   comboText = "L+R+Minus"; break;
+    case ShortcutCombo::ZlZrMinus: comboText = "ZL+ZR+Minus"; break;
     }
-    const ImVec2 pMax(std::round(pMin.x + totalW), std::round(pMin.y + pillH));
-    const float pillRad = pillH * 0.5F;
+    const char* settingsText = "Settings";
+
+    const ImVec2 comboSz = font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, comboText);
+    const ImVec2 settingsSz = font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, settingsText);
+    const float chevH = std::max(6.0F, std::round(hud.FontSize * 0.44F));
+    const float chevW = std::max(4.0F, std::round(chevH * 0.72F));
+    const float chevGap = std::max(4.0F, std::round(hud.FontSize * 0.34F));
+    const float pillW = std::round(hud.PadX * 2.0F + comboSz.x + chevGap + chevW + chevGap + settingsSz.x);
+    const float pillH = hud.PillHeight;
+
+    // Place cleanly in the bottom corner; when the FPS pill occupies that
+    // corner, stack vertically right above it so we never intrude toward the
+    // centred title prompt ("Press (A)") or copyright notice.
+    float pMinX = hud.MarginX;
+    float pMinY = std::round(h - hud.MarginY - pillH);
+    if (state.FpsCounterPosition == 1) {
+        pMinX = hud.MarginX;
+        pMinY = std::round(h - hud.MarginY - pillH * 2.0F - hud.Gap);
+    } else if (state.FpsCounterPosition == 2) {
+        pMinX = std::round(w - hud.MarginX - pillW);
+        pMinY = std::round(h - hud.MarginY - pillH * 2.0F - hud.Gap);
+    }
+    pMinX = std::clamp(pMinX, hud.MarginX, std::max(hud.MarginX, w - hud.MarginX - pillW));
+    pMinY = std::max(hud.MarginY, pMinY);
+
+    const ImVec2 pMin(pMinX, pMinY);
+    const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
+    const float radius = pillH * 0.35F;
     const float midY = (pMin.y + pMax.y) * 0.5F;
 
     ImDrawList* list = ImGui::GetForegroundDrawList();
-    const float shadowShift = std::max(1.0F, std::round(h / 720.0F));
-    list->AddRectFilled(ImVec2(pMin.x + shadowShift, pMin.y + shadowShift * 1.5F),
-                        ImVec2(pMax.x + shadowShift, pMax.y + shadowShift * 1.5F),
-                        faded(0, 0, 0, 82), pillRad);
-    list->AddRectFilled(pMin, pMax, faded(20, 24, 34, 174), pillRad);
-    list->AddRect(pMin, pMax, faded(255, 255, 255, 76), pillRad, 0, std::max(1.0F, h * 0.0014F));
+    list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, scaledAlpha(196)), radius);
+    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, scaledAlpha(58)), radius, 0, 1.0F);
 
-    const auto drawLabel = [&](float x, const char* text, const ImVec2& ext, ImU32 inkCol) {
-        const ImVec2 pos(std::round(x), std::round(midY - ext.y * 0.50F));
-        list->AddText(gameFont, labelSz, ImVec2(pos.x + shadowShift, pos.y + shadowShift),
-                      faded(0, 0, 0, 185), text);
-        list->AddText(gameFont, labelSz, pos, inkCol, text);
-    };
+    const ImU32 shadowCol = IM_COL32(0, 0, 0, scaledAlpha(200));
+    const ImU32 comboCol = IM_COL32(255, 255, 255, scaledAlpha(255));
+    const ImU32 chevCol = IM_COL32(150, 208, 255, scaledAlpha(240));
+    const ImU32 labelCol = IM_COL32(236, 242, 252, scaledAlpha(245));
 
-    float x = pMin.x + padX;
-    drawLabel(x, prefixText, prefixExt, faded(230, 235, 246, 232));
-    x += prefixExt.x + sectionGap;
+    float x = std::round(pMin.x + hud.PadX);
+    const float textY = std::round(pMin.y + hud.PadY);
+    list->AddText(font, hud.FontSize, ImVec2(x + 1.0F, textY + 1.0F), shadowCol, comboText);
+    list->AddText(font, hud.FontSize, ImVec2(x, textY), comboCol, comboText);
+    x += comboSz.x + chevGap;
 
-    const ImU32 btnFill = faded(44, 44, 48, 232);
-    const ImU32 btnEdge = faded(255, 255, 255, 242);
-    const ImU32 btnInk = faded(255, 255, 255, 255);
-    const ImU32 btnShadow = faded(0, 0, 0, 90);
-    const ImU32 joinInk = faded(235, 240, 248, 200);
-    const float btnLine = std::max(1.25F, iconH * 0.085F);
-    const ImVec2 btnDrop(std::max(1.0F, iconH * 0.05F), std::max(1.0F, iconH * 0.07F));
-    const float halfH = iconH * 0.5F;
+    const float cy = std::round(midY);
+    list->AddTriangleFilled(ImVec2(x + chevW + 1.0F, cy + 1.0F),
+                            ImVec2(x + 1.0F, cy - chevH * 0.5F + 1.0F),
+                            ImVec2(x + 1.0F, cy + chevH * 0.5F + 1.0F),
+                            IM_COL32(0, 0, 0, scaledAlpha(170)));
+    list->AddTriangleFilled(ImVec2(x + chevW, cy),
+                            ImVec2(x, cy - chevH * 0.5F),
+                            ImVec2(x, cy + chevH * 0.5F),
+                            chevCol);
+    x += chevW + chevGap;
 
-    for (size_t i = 0U; i < badgeCount; ++i) {
-        const BadgeKind kind = badges[i];
-        const float bw = badgeWidth(kind);
-        const float cx = x + bw * 0.5F;
-        if (kind == BadgeKind::Plus || kind == BadgeKind::Minus) {
-            const float r = halfH;
-            list->AddCircleFilled(ImVec2(cx + btnDrop.x, midY + btnDrop.y), r, btnShadow, 24);
-            list->AddCircleFilled(ImVec2(cx, midY), r, btnFill, 24);
-            list->AddCircle(ImVec2(cx, midY), r, btnEdge, 24, btnLine);
-            list->AddRectFilled(ImVec2(cx - r * 0.48F, midY - r * 0.12F),
-                                ImVec2(cx + r * 0.48F, midY + r * 0.12F), btnInk, r * 0.08F);
-            if (kind == BadgeKind::Plus) {
-                list->AddRectFilled(ImVec2(cx - r * 0.12F, midY - r * 0.48F),
-                                    ImVec2(cx + r * 0.12F, midY + r * 0.48F), btnInk, r * 0.08F);
-            }
-        } else {
-            const ImVec2 bMin(std::round(x), std::round(midY - halfH));
-            const ImVec2 bMax(std::round(x + bw), std::round(midY + halfH));
-            const float rad = (kind == BadgeKind::ZL || kind == BadgeKind::ZR) ? (iconH * 0.42F) : halfH;
-            list->AddRectFilled(ImVec2(bMin.x + btnDrop.x, bMin.y + btnDrop.y),
-                                ImVec2(bMax.x + btnDrop.x, bMax.y + btnDrop.y), btnShadow, rad);
-            list->AddRectFilled(bMin, bMax, btnFill, rad);
-            list->AddRect(bMin, bMax, btnEdge, rad, 0, btnLine);
-            if (kind == BadgeKind::L3 || kind == BadgeKind::R3) {
-                const float inset = std::max(2.0F, btnLine * 1.4F);
-                list->AddRect(ImVec2(bMin.x + inset, bMin.y + inset),
-                              ImVec2(bMax.x - inset, bMax.y - inset),
-                              faded(255, 255, 255, 64), std::max(1.0F, rad - inset), 0, 1.0F);
-            }
-            if (const char* txt = badgeText(kind); txt != nullptr) {
-                const ImVec2 ext = badgeFont->CalcTextSizeA(badgeSz, FLT_MAX, 0.0F, txt);
-                list->AddText(badgeFont, badgeSz,
-                              ImVec2(std::round(cx - ext.x * 0.5F), std::round(midY - ext.y * 0.5F)),
-                              btnInk, txt);
-            }
-        }
-        x += bw;
-        if (i + 1U < badgeCount) {
-            x += plusGap;
-            const float jx = x + plusSz * 0.5F;
-            const float arm = plusSz * 0.46F;
-            const float thick = std::max(1.2F, iconH * 0.075F);
-            list->AddRectFilled(ImVec2(jx - arm, midY - thick * 0.5F),
-                                ImVec2(jx + arm, midY + thick * 0.5F), joinInk, thick * 0.4F);
-            list->AddRectFilled(ImVec2(jx - thick * 0.5F, midY - arm),
-                                ImVec2(jx + thick * 0.5F, midY + arm), joinInk, thick * 0.4F);
-            x += plusSz + plusGap;
-        }
-    }
-
-    x += sectionGap;
-    drawLabel(x, suffixText, suffixExt, faded(255, 255, 255, 255));
+    const float sx = std::round(x);
+    list->AddText(font, hud.FontSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsText);
+    list->AddText(font, hud.FontSize, ImVec2(sx, textY), labelCol, settingsText);
 }
 
 int FpsCounterPosition() { return Get().FpsCounterPosition; }
@@ -5327,7 +7536,9 @@ void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime
     state.ControlConfig = std::move(runtime);
     if (state.ControlConfig == nullptr) {
         state.ButtonMapOpen = false;
+        state.ButtonMapPresetFocused = false;
         state.ButtonMapCapturing = false;
+        state.ButtonMapPendingB = false;
         state.ButtonMapWaitRelease = false;
     }
     if (state.Initialised) {
@@ -5354,6 +7565,12 @@ void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library) {
 }
 bool SavestateShortcutsOn() { return Get().SavestateShortcuts; }
 const char* MenuShortcutLabel() { return ShortcutComboLabel(Get().TheMenu.ActiveShortcutCombo()); }
+bool IsShortcutComboHeld(const SettingsMenu::Buttons& buttons) {
+    return Get().TheMenu.IsComboHeld(buttons);
+}
+bool MenuShortcutUsesLRStartSelect() {
+    return Get().TheMenu.ShortcutUsesLRStartSelect();
+}
 uint64_t LiveDisplayRevision() noexcept { return Get().LiveDisplayRevision.load(std::memory_order_acquire); }
 void RefreshSavestateSlots() {
     State& state = Get();
@@ -5361,11 +7578,11 @@ void RefreshSavestateSlots() {
         RefreshSavestateSlotCache(state);
     }
 }
-void MarkSavestateBannerShown() { Get().SavestateBannerShown.store(true, std::memory_order_release); }
-bool ConsumeSavestateBannerShown() { return Get().SavestateBannerShown.exchange(false, std::memory_order_acq_rel); }
+void MarkSavestateBannerShown() noexcept { Get().SavestateBannerShown.store(true, std::memory_order_release); }
+bool ConsumeSavestateBannerShown() noexcept { return Get().SavestateBannerShown.exchange(false, std::memory_order_acq_rel); }
 bool BindingCaptureActive() {
     const State& state = Get();
-    return state.ButtonMapOpen && state.ButtonMapCapturing;
+    return state.ButtonMapOpen && state.ButtonMapCapturing && !state.ButtonMapPendingB;
 }
 void NoteBindingCaptureObserved(bool active, bool completedOrCancelled) {
     State& state = Get();
@@ -5387,8 +7604,10 @@ void SetDockedMode(bool docked) {
         return;
     }
     state.DockedMode = docked;
-    const int idx = docked ? state.HudScaleDockedIdx : state.HudScaleHandheldIdx;
-    (void)state.TheMenu.SyncRowValue("hud_scale", idx);
+    if (!state.HideHud) {
+        const int idx = docked ? state.HudScaleDockedIdx : state.HudScaleHandheldIdx;
+        (void)state.TheMenu.SyncRowValue("hud_scale", idx);
+    }
     BumpLiveDisplayRevision(state);
 }
 
@@ -5882,6 +8101,7 @@ bool ButtonHintsAnimating() {
 }
 bool HasActiveNotification() {
     State& state = Get();
+    if (state.MiiPickerOpen) return true;
     const auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(state.StatusToastMutex);
@@ -5942,16 +8162,106 @@ bool ConsumeMiiEditorRequest() {
 
 void RefreshMiiRows() {
     State& state = Get();
-    if (!state.Initialised) return;
-    int current = 0;
-    auto values = BuildMiiRowValues(&current);
-    (void)state.TheMenu.ReplaceRowValues("mii", std::move(values), current);
-    if (!state.ConfigDirectory.empty()) {
-        const std::string activeId = StarboardCtr::MiiBridge::ActiveStableId();
-        if (!activeId.empty()) {
-            WriteSettingFile(state.ConfigDirectory + "mii", activeId);
+    if (state.Initialised) {
+        int current = 0;
+        auto values = BuildMiiRowValues(&current);
+        (void)state.TheMenu.ReplaceRowValues("mii", std::move(values), current);
+        if (!state.ConfigDirectory.empty()) {
+            const std::string activeId = StarboardCtr::MiiBridge::ActiveStableId();
+            if (!activeId.empty()) {
+                WriteSettingFile(state.ConfigDirectory + "mii", activeId);
+            }
         }
     }
+    if (state.MiiPickerOpen) {
+        state.MiiPickerEntries = StarboardCtr::MiiBridge::Entries();
+        if (state.MiiPickerEntries.empty()) {
+            StarboardCtr::StarboardMiiEntry fallback{};
+            fallback.DisplayName = "Mii";
+            fallback.SourceTag = "default";
+            fallback.Cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(StarboardCtr::SwitchCharInfoRaw{}, 0U);
+            state.MiiPickerEntries.push_back(std::move(fallback));
+        }
+        const size_t activeIdx = StarboardCtr::MiiBridge::ActiveIndex();
+        state.MiiPickerSelected = activeIdx < state.MiiPickerEntries.size()
+                                      ? static_cast<int>(activeIdx)
+                                      : std::clamp(state.MiiPickerSelected, 0,
+                                                   static_cast<int>(state.MiiPickerEntries.size()) - 1);
+        state.MiiPickerWaitRelease = true;
+    }
+}
+
+void OpenMiiPicker(const CtrMiiSelectorRequest& request) {
+    State& state = Get();
+    if (state.TheMenu.Open()) {
+        state.TheMenu.SetOpen(false);
+    }
+    state.TexPackOpen = false;
+    state.TexPackWaitRelease = false;
+    state.TexPackGrabbed = false;
+    state.TexPackPreGrabOrder.clear();
+    state.MiiPickerEntries = StarboardCtr::MiiBridge::Entries();
+    if (state.MiiPickerEntries.empty()) {
+        StarboardCtr::MiiBridge::Refresh();
+        state.MiiPickerEntries = StarboardCtr::MiiBridge::Entries();
+    }
+    if (state.MiiPickerEntries.empty()) {
+        StarboardCtr::StarboardMiiEntry fallback{};
+        fallback.DisplayName = "Mii";
+        fallback.SourceTag = "default";
+        fallback.Cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(StarboardCtr::SwitchCharInfoRaw{}, 0U);
+        state.MiiPickerEntries.push_back(std::move(fallback));
+    }
+    state.MiiPickerOpen = true;
+    state.MiiPickerEnableCancel = request.EnableCancelButton;
+    state.MiiPickerEnableGuest = request.EnableGuestMii;
+    state.MiiPickerTitle = request.Title.empty() ? std::string("Select a Mii") : request.Title;
+    const size_t entryCount = state.MiiPickerEntries.size();
+    const size_t activeIdx = StarboardCtr::MiiBridge::ActiveIndex();
+    if (request.InitialIndex > 0U && static_cast<size_t>(request.InitialIndex) < entryCount) {
+        state.MiiPickerSelected = static_cast<int>(request.InitialIndex);
+    } else if (activeIdx < entryCount) {
+        state.MiiPickerSelected = static_cast<int>(activeIdx);
+    } else {
+        state.MiiPickerSelected = 0;
+    }
+    state.MiiPickerScroll = 0;
+    state.MiiPickerWaitRelease = true;
+    state.MiiPickerPrevA = true;
+    state.MiiPickerPrevB = true;
+    state.MiiPickerPrevY = true;
+    state.MiiPickerMoveDir = 0;
+    state.MiiPickerMoveSeconds = 0.0;
+    state.MiiPickerMoveRepeats = 0;
+    state.PendingMiiPickerResult.reset();
+    state.LogLines.push_back("mii_picker=open");
+}
+
+void CloseMiiPicker() {
+    State& state = Get();
+    const bool wasOpen = state.MiiPickerOpen;
+    state.MiiPickerOpen = false;
+    state.MiiPickerWaitRelease = false;
+    state.PendingMiiPickerResult.reset();
+    if (wasOpen) {
+        state.MiiEditorPendingFrames = 0;
+        state.MiiEditorRequested = false;
+        state.CloseWaitButtonRelease = true;
+    }
+}
+
+bool MiiPickerOpen() {
+    return Get().MiiPickerOpen;
+}
+
+std::optional<MiiPickerResult> ConsumeMiiPickerResult() {
+    State& state = Get();
+    if (!state.PendingMiiPickerResult.has_value()) {
+        return std::nullopt;
+    }
+    auto out = std::move(state.PendingMiiPickerResult);
+    state.PendingMiiPickerResult.reset();
+    return out;
 }
 
 void Shutdown() {
@@ -5965,8 +8275,20 @@ void Shutdown() {
         state.ControlConfig->CancelBindingCapture();
     }
     state.ButtonMapOpen = false;
+    state.ButtonMapPresetFocused = false;
     state.ButtonMapCapturing = false;
+    state.ButtonMapPendingB = false;
     state.ButtonMapWaitRelease = false;
+    state.TexPackOpen = false;
+    state.TexPackWaitRelease = false;
+    state.TexPackGrabbed = false;
+    state.TexPackPreGrabOrder.clear();
+    state.TexPackItems.clear();
+    state.TexPackTogglePos.clear();
+    state.MiiPickerOpen = false;
+    state.MiiPickerWaitRelease = false;
+    state.MiiPickerEntries.clear();
+    state.PendingMiiPickerResult.reset();
     state.ConfirmModal.Close();
     state.ConfirmWaitRelease = false;
     state.PendingSavestateRequest.reset();

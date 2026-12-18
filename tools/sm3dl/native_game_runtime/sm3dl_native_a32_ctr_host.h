@@ -56,6 +56,13 @@ struct CtrSoftwareKeyboardResponse {
 using CtrSoftwareKeyboardHandler =
     std::function<CtrSoftwareKeyboardResponse(const CtrSoftwareKeyboardRequest&)>;
 
+struct CtrMiiSelectorRequest {
+    bool EnableCancelButton = true;
+    bool EnableGuestMii = false;
+    std::string Title;
+    uint32_t InitialIndex = 0U;
+};
+
 namespace detail {
 
 // Keeps the diagnostic views consumed by the runtime status report without
@@ -360,6 +367,21 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     void SetSoftwareKeyboardHandler(CtrSoftwareKeyboardHandler handler) {
         mSoftwareKeyboardHandler = std::move(handler);
     }
+    // Async interactive MiiSelector applet mode: when enabled, StartLibraryApplet
+    // for MiiSelector (0x202/0x402) parses MiiConfig and parks the applet until
+    // CompleteMiiSelector() delivers the chosen CFSD or cancellation reply.
+    // Defaults to false so unit tests and automated input timelines stay
+    // deterministic and non-blocking.
+    void SetInteractiveMiiSelectorEnabled(bool enabled) noexcept {
+        mInteractiveMiiSelectorEnabled = enabled;
+    }
+    [[nodiscard]] bool HasPendingMiiSelector() const noexcept {
+        return mPendingMiiSelector;
+    }
+    [[nodiscard]] const CtrMiiSelectorRequest& PendingMiiSelectorRequest() const noexcept {
+        return mPendingMiiSelectorRequest;
+    }
+    void CompleteMiiSelector(bool cancelled, const std::array<uint8_t, 96>* chosenCfsd);
     // Prepare the session's verified save backup ahead of the game's first
     // save write (no-op when SaveDataDirectory is unset or uses a backend).
     void PrepareSessionSaveBackup();
@@ -866,6 +888,11 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     std::vector<uint8_t> mGspDmaScratch;
     std::vector<uint32_t> mGspSyncCommandListScratch;
     CtrSoftwareKeyboardHandler mSoftwareKeyboardHandler;
+    bool mInteractiveMiiSelectorEnabled = false;
+    bool mPendingMiiSelector = false;
+    uint32_t mPendingMiiSelectorAppletId = 0U;
+    uint32_t mPendingMiiSelectorParent = 0U;
+    CtrMiiSelectorRequest mPendingMiiSelectorRequest{};
 };
 
 // Commands of services without HLE that return an event handle; the stub

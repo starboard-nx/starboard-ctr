@@ -1170,4 +1170,339 @@ TEST(Sm3dlAzaharTexturePack, TextureColorTransformHooksDefaultInactiveAndRoundTr
     EXPECT_FALSE(GetTextureColorTransformHooks().NeedsLegacyHash);
 }
 
+TEST(Sm3dlAzaharTexturePack, ParseAndSerializeTexturePackPreferencesRoundTrip) {
+    using Sm3dl::Renderer::AzaharTexturePackPreference;
+    using Sm3dl::Renderer::ParseTexturePackPreferences;
+    using Sm3dl::Renderer::SerializeTexturePackPreferences;
+
+    const std::string_view input =
+        "# Priority list (highest first)\r\n"
+        "\r\n"
+        "   # Indented comment\n"
+        "  +  HD UI Pack  \r\n"
+        "-0004000000054000\n"
+        "  World Pack\t\r\n"
+        "+.\n"
+        "+\n"
+        "  -  \r\n"
+        "-HD UI Pack\n"
+        "+0004000000054000\n"
+        "World Pack";
+
+    const auto parsed = ParseTexturePackPreferences(input);
+    ASSERT_EQ(parsed.size(), 4U);
+    EXPECT_EQ(parsed[0], (AzaharTexturePackPreference{"HD UI Pack", true}));
+    EXPECT_EQ(parsed[1], (AzaharTexturePackPreference{"0004000000054000", false}));
+    EXPECT_EQ(parsed[2], (AzaharTexturePackPreference{"World Pack", true}));
+    EXPECT_EQ(parsed[3], (AzaharTexturePackPreference{".", true}));
+
+    const std::string serialized = SerializeTexturePackPreferences(parsed);
+    EXPECT_EQ(serialized,
+              "+HD UI Pack\n"
+              "-0004000000054000\n"
+              "+World Pack\n"
+              "+.\n");
+    EXPECT_EQ(ParseTexturePackPreferences(serialized), parsed);
+    EXPECT_TRUE(ParseTexturePackPreferences("").empty());
+    EXPECT_TRUE(SerializeTexturePackPreferences({}).empty());
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, MultiPackPriorityAndToggleLive) {
+    using namespace Sm3dl::Renderer;
+
+    const auto loadDir = Root / "multi_pack";
+    const auto hexPackDir = loadDir / "0004000000054000";
+    const auto uiPackDir = loadDir / "HD UI Pack";
+    std::filesystem::create_directories(hexPackDir);
+    std::filesystem::create_directories(uiPackDir);
+
+    {
+        std::ofstream packJson(hexPackDir / "pack.json");
+        packJson << nlohmann::json{
+            {"author", "Sample Creator"},
+            {"version", "2.1.0"},
+            {"description", "4K HD Texture Pack by Sample Creator"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+    {
+        std::ofstream packJson(uiPackDir / "pack.json");
+        packJson << nlohmann::json{
+            {"author", "citra"},
+            {"version", "1.0.0"},
+            {"description", "A graphics pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    std::vector<uint8_t> native(8U * 8U * 4U, 0U);
+    for (size_t i = 0U; i < native.size(); ++i) {
+        native[i] = static_cast<uint8_t>((i * 23U + 5U) & 0xFFU);
+    }
+    const uint64_t hash = AzaharCityHash64(native);
+    const std::string pngName = MakeAzaharTextureFilename(8U, 8U, hash, 0U, 0U);
+
+    std::vector<uint8_t> redRgba(8U * 8U * 4U, 0U);
+    std::vector<uint8_t> blueRgba(8U * 8U * 4U, 0U);
+    for (size_t i = 0U; i < redRgba.size(); i += 4U) {
+        redRgba[i + 0U] = 220U;
+        redRgba[i + 1U] = 40U;
+        redRgba[i + 2U] = 40U;
+        redRgba[i + 3U] = 255U;
+
+        blueRgba[i + 0U] = 40U;
+        blueRgba[i + 1U] = 80U;
+        blueRgba[i + 2U] = 230U;
+        blueRgba[i + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(hexPackDir / pngName, 8U, 8U, redRgba);
+    WriteAzaharTexturePng(uiPackDir / pngName, 8U, 8U, blueRgba);
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    runtime.WaitForPendingLoads();
+    ASSERT_TRUE(runtime.IsIndexReady());
+    EXPECT_TRUE(runtime.PackUsesNewHash());
+
+    // Default order is alphabetical by Id ("0004000000054000" before "HD UI Pack").
+    const auto initialPacks = runtime.DiscoveredPacks();
+    ASSERT_EQ(initialPacks.size(), 2U);
+    EXPECT_EQ(initialPacks[0].Id, "0004000000054000");
+    EXPECT_EQ(initialPacks[0].DisplayName, "4K HD Texture Pack");
+    EXPECT_EQ(initialPacks[0].Author, "Sample Creator");
+    EXPECT_EQ(initialPacks[0].Version, "2.1.0");
+    EXPECT_EQ(initialPacks[0].TextureCount, 1U);
+    EXPECT_TRUE(initialPacks[0].UseNewHash);
+    EXPECT_TRUE(initialPacks[0].Enabled);
+
+    EXPECT_EQ(initialPacks[1].Id, "HD UI Pack");
+    EXPECT_EQ(initialPacks[1].DisplayName, "HD UI Pack");
+    EXPECT_EQ(initialPacks[1].Author, "");
+    EXPECT_EQ(initialPacks[1].Version, "1.0.0");
+    EXPECT_EQ(initialPacks[1].TextureCount, 1U);
+    EXPECT_TRUE(initialPacks[1].UseNewHash);
+    EXPECT_TRUE(initialPacks[1].Enabled);
+
+    const AzaharTextureRequest request{8U, 8U, 0U, 0U, native, {}};
+    const auto firstRepl = runtime.ResolveAndMaybeDump(request);
+    ASSERT_NE(firstRepl, nullptr);
+    ASSERT_NE(firstRepl->Rgba8, nullptr);
+    EXPECT_EQ(*firstRepl->Rgba8, redRgba);
+    EXPECT_TRUE(firstRepl->UseNewHash);
+
+    // Promote "HD UI Pack" above "0004000000054000" live.
+    const uint64_t genBeforeReorder = runtime.PackGeneration();
+    runtime.SetPackPreferences({{"HD UI Pack", true}, {"0004000000054000", true}});
+    runtime.WaitForPendingLoads();
+    EXPECT_GT(runtime.PackGeneration(), genBeforeReorder);
+
+    const auto reorderedPacks = runtime.DiscoveredPacks();
+    ASSERT_EQ(reorderedPacks.size(), 2U);
+    EXPECT_EQ(reorderedPacks[0].Id, "HD UI Pack");
+    EXPECT_EQ(reorderedPacks[1].Id, "0004000000054000");
+
+    const auto secondRepl = runtime.ResolveAndMaybeDump(request);
+    ASSERT_NE(secondRepl, nullptr);
+    ASSERT_NE(secondRepl->Rgba8, nullptr);
+    EXPECT_EQ(*secondRepl->Rgba8, blueRgba);
+
+    // Disable "HD UI Pack" live; "0004000000054000" wins again while disabled pack remains listed.
+    const uint64_t genBeforeDisable = runtime.PackGeneration();
+    runtime.SetPackPreferences({{"HD UI Pack", false}, {"0004000000054000", true}});
+    runtime.WaitForPendingLoads();
+    EXPECT_GT(runtime.PackGeneration(), genBeforeDisable);
+
+    const auto toggledPacks = runtime.DiscoveredPacks();
+    ASSERT_EQ(toggledPacks.size(), 2U);
+    EXPECT_EQ(toggledPacks[0].Id, "HD UI Pack");
+    EXPECT_FALSE(toggledPacks[0].Enabled);
+    EXPECT_EQ(toggledPacks[0].TextureCount, 1U);
+    EXPECT_EQ(toggledPacks[1].Id, "0004000000054000");
+    EXPECT_TRUE(toggledPacks[1].Enabled);
+
+    const auto thirdRepl = runtime.ResolveAndMaybeDump(request);
+    ASSERT_NE(thirdRepl, nullptr);
+    ASSERT_NE(thirdRepl->Rgba8, nullptr);
+    EXPECT_EQ(*thirdRepl->Rgba8, redRgba);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, MixedModernAndLegacyHashPacksCoexistWithPriority) {
+    using namespace Sm3dl::Renderer;
+
+    const auto loadDir = Root / "mixed_hash_packs";
+    const auto modernPackDir = loadDir / "ModernPack";
+    const auto legacyPackDir = loadDir / "LegacyPack";
+    std::filesystem::create_directories(modernPackDir);
+    std::filesystem::create_directories(legacyPackDir);
+
+    // ModernPack has pack.json with use_new_hash: true; LegacyPack has no pack.json (legacy defaults).
+    {
+        std::ofstream packJson(modernPackDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "Modern HD Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    // T1 (8x8 RGBA8 format 0): overridden by BOTH ModernPack (modern hash) and LegacyPack (legacy hash).
+    std::vector<uint8_t> t1Native(8U * 8U * 4U, 0U);
+    std::vector<uint8_t> t1Rgba(8U * 8U * 4U, 0U);
+    for (size_t i = 0U; i < t1Native.size(); ++i) {
+        t1Native[i] = static_cast<uint8_t>((i * 17U + 3U) & 0xFFU);
+        t1Rgba[i] = static_cast<uint8_t>((i * 11U + 9U) & 0xFFU);
+    }
+    const AzaharTextureRequest t1Req{8U, 8U, 0U, 0U, t1Native, t1Rgba};
+    const uint64_t t1ModernHash = ComputeAzaharTextureHash(t1Req, true);
+    const uint64_t t1LegacyHash = ComputeAzaharTextureHash(t1Req, false);
+    ASSERT_NE(t1ModernHash, t1LegacyHash);
+
+    // T2 (8x8 ETC1 format 12): unique to ModernPack.
+    std::vector<uint8_t> t2Native(32U, 0x5AU);
+    std::vector<uint8_t> t2Rgba(8U * 8U * 4U, 0x22U);
+    const AzaharTextureRequest t2Req{8U, 8U, 12U, 0U, t2Native, t2Rgba};
+    const uint64_t t2ModernHash = ComputeAzaharTextureHash(t2Req, true);
+
+    // T3 (8x8 ETC1 format 12): unique to LegacyPack.
+    std::vector<uint8_t> t3Native(32U, 0xA5U);
+    std::vector<uint8_t> t3Rgba(8U * 8U * 4U, 0U);
+    for (size_t i = 0U; i < t3Rgba.size(); ++i) {
+        t3Rgba[i] = static_cast<uint8_t>((i * 29U + 7U) & 0xFFU);
+    }
+    const AzaharTextureRequest t3Req{8U, 8U, 12U, 0U, t3Native, t3Rgba};
+    const uint64_t t3LegacyHash = ComputeAzaharTextureHash(t3Req, false);
+
+    const auto makeSolid = [](uint8_t r, uint8_t g, uint8_t b) {
+        std::vector<uint8_t> out(8U * 8U * 4U, 0U);
+        for (size_t i = 0U; i < out.size(); i += 4U) {
+            out[i + 0U] = r;
+            out[i + 1U] = g;
+            out[i + 2U] = b;
+            out[i + 3U] = 255U;
+        }
+        return out;
+    };
+    const auto t1ModernColor = makeSolid(30U, 210U, 50U);
+    const auto t1LegacyColor = makeSolid(240U, 140U, 20U);
+    const auto t2Color = makeSolid(20U, 200U, 220U);
+    const auto t3Color = makeSolid(210U, 30U, 190U);
+
+    WriteAzaharTexturePng(modernPackDir / MakeAzaharTextureFilename(8U, 8U, t1ModernHash, 0U, 0U), 8U, 8U,
+                          t1ModernColor);
+    WriteAzaharTexturePng(modernPackDir / MakeAzaharTextureFilename(8U, 8U, t2ModernHash, 12U, 0U), 8U, 8U, t2Color);
+    WriteAzaharTexturePng(legacyPackDir / MakeAzaharTextureFilename(8U, 8U, t1LegacyHash, 0U, 0U), 8U, 8U,
+                          t1LegacyColor);
+    WriteAzaharTexturePng(legacyPackDir / MakeAzaharTextureFilename(8U, 8U, t3LegacyHash, 12U, 0U), 8U, 8U, t3Color);
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    runtime.WaitForPendingLoads();
+    ASSERT_TRUE(runtime.IsIndexReady());
+    // Mixed modern + legacy enabled packs require post-decode RGBA8 bytes.
+    EXPECT_FALSE(runtime.PackUsesNewHash());
+    EXPECT_TRUE(runtime.HasIndexedTextures());
+    EXPECT_EQ(runtime.Snapshot().IndexedTextures, 4U);
+
+    // Default alphabetical order: LegacyPack (priority 0) > ModernPack (priority 1).
+    const auto t1Default = runtime.ResolveAndMaybeDump(t1Req);
+    ASSERT_NE(t1Default, nullptr);
+    EXPECT_EQ(*t1Default->Rgba8, t1LegacyColor);
+    EXPECT_FALSE(t1Default->UseNewHash);
+
+    // Unique textures from both packs resolve simultaneously.
+    const auto t2Repl = runtime.ResolveAndMaybeDump(t2Req);
+    ASSERT_NE(t2Repl, nullptr);
+    EXPECT_EQ(*t2Repl->Rgba8, t2Color);
+    EXPECT_TRUE(t2Repl->UseNewHash);
+
+    const auto t3Repl = runtime.ResolveAndMaybeDump(t3Req);
+    ASSERT_NE(t3Repl, nullptr);
+    EXPECT_EQ(*t3Repl->Rgba8, t3Color);
+    EXPECT_FALSE(t3Repl->UseNewHash);
+
+    // Pre-decode probe without NativeRgba8 on format >= 5 skips legacy without failing
+    // and still resolves modern textures cleanly.
+    const AzaharTextureRequest t2PreDecodeProbe{8U, 8U, 12U, 0U, t2Native, {}};
+    const auto probeRes = runtime.ResolveOrQueue(t2PreDecodeProbe);
+    EXPECT_EQ(probeRes.State, AzaharTextureResolveState::Ready);
+    EXPECT_TRUE(probeRes.UseNewHash);
+
+    // Promote ModernPack above LegacyPack: T1 now resolves from ModernPack while T2 and T3 still coexist.
+    runtime.SetPackPreferences({{"ModernPack", true}, {"LegacyPack", true}});
+    runtime.WaitForPendingLoads();
+    EXPECT_FALSE(runtime.PackUsesNewHash());
+
+    const auto t1ModernWin = runtime.ResolveAndMaybeDump(t1Req);
+    ASSERT_NE(t1ModernWin, nullptr);
+    EXPECT_EQ(*t1ModernWin->Rgba8, t1ModernColor);
+    EXPECT_TRUE(t1ModernWin->UseNewHash);
+
+    const auto t2StillThere = runtime.ResolveAndMaybeDump(t2Req);
+    ASSERT_NE(t2StillThere, nullptr);
+    EXPECT_EQ(*t2StillThere->Rgba8, t2Color);
+
+    const auto t3StillThere = runtime.ResolveAndMaybeDump(t3Req);
+    ASSERT_NE(t3StillThere, nullptr);
+    EXPECT_EQ(*t3StillThere->Rgba8, t3Color);
+    EXPECT_FALSE(t3StillThere->UseNewHash);
+
+    // Disabling LegacyPack restores fast modern-only PackUsesNewHash().
+    runtime.SetPackPreferences({{"ModernPack", true}, {"LegacyPack", false}});
+    runtime.WaitForPendingLoads();
+    EXPECT_TRUE(runtime.PackUsesNewHash());
+    EXPECT_EQ(runtime.ResolveAndMaybeDump(t3Req), nullptr);
+    ASSERT_NE(runtime.ResolveAndMaybeDump(t1Req), nullptr);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, RootPackWithCategorySubfoldersIsSinglePack) {
+    using namespace Sm3dl::Renderer;
+
+    const auto loadDir = Root / "categorized_pack";
+    const auto uiDir = loadDir / "UI";
+    const auto worldDir = loadDir / "World";
+    std::filesystem::create_directories(uiDir);
+    std::filesystem::create_directories(worldDir);
+
+    {
+        std::ofstream packJson(loadDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "Unified Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    const std::vector<uint8_t> uiNative(8U * 8U * 4U, 0x31U);
+    const std::vector<uint8_t> worldNative(8U * 8U * 4U, 0x62U);
+    const uint64_t uiHash = AzaharCityHash64(uiNative);
+    const uint64_t worldHash = AzaharCityHash64(worldNative);
+    const std::vector<uint8_t> rgba(8U * 8U * 4U, 200U);
+
+    WriteAzaharTexturePng(uiDir / MakeAzaharTextureFilename(8U, 8U, uiHash, 0U, 0U), 8U, 8U, rgba);
+    WriteAzaharTexturePng(worldDir / MakeAzaharTextureFilename(8U, 8U, worldHash, 0U, 0U), 8U, 8U, rgba);
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    runtime.WaitForPendingLoads();
+
+    const auto packs = runtime.DiscoveredPacks();
+    ASSERT_EQ(packs.size(), 1U);
+    EXPECT_EQ(packs[0].Id, ".");
+    EXPECT_EQ(packs[0].DisplayName, "Unified Pack");
+    EXPECT_EQ(packs[0].TextureCount, 2U);
+    EXPECT_TRUE(packs[0].Enabled);
+    EXPECT_NE(runtime.ResolveAndMaybeDump({8U, 8U, 0U, 0U, uiNative, {}}), nullptr);
+    EXPECT_NE(runtime.ResolveAndMaybeDump({8U, 8U, 0U, 0U, worldNative, {}}), nullptr);
+}
+
 } // namespace

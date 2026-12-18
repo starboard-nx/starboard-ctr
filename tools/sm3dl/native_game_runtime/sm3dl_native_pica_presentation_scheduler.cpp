@@ -14,6 +14,12 @@
 #include <string_view>
 #include <utility>
 
+#if defined(__SWITCH__)
+namespace Fast {
+uint64_t Deko3dShaderCompileEvents() noexcept;
+} // namespace Fast
+#endif
+
 namespace Sm3dlNativeGame {
 namespace {
 
@@ -450,6 +456,15 @@ GpuVariantTuner &DepthPrepassTuner() {
 // tag its GPU time comes back with). Render thread.
 std::atomic<bool> gLastPictureUsedDepthPrepass{false};
 
+#if defined(__SWITCH__)
+// Suppress DepthPrepassTuner observations while shader compilation or
+// compile-skipped draws are in flight (covering the 2-3 frame GPU timestamp
+// lag plus margin) so compile stalls never poison the prepass benchmark.
+constexpr uint32_t kDepthPrepassCompileCooldownPictures = 6U;
+std::atomic<uint32_t> gDepthPrepassCompileCooldownPictures{0U};
+std::atomic<uint64_t> gLastObservedShaderCompileEvents{0U};
+#endif
+
 // The settings menu's choice for this run (-1: none; else a DepthPrepassMode).
 // The menu's row has three values (auto, off, on), which one cycle bit cannot
 // express, so the row sets the mode itself; the comparison cycle then leaves
@@ -715,6 +730,19 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   if (presentation) {
     gLastPictureUsedDepthPrepass.store(!mDepthPrepassDraws.empty(), std::memory_order_relaxed);
   }
+#if defined(__SWITCH__)
+  struct ShaderCompileActivityGuard {
+    bool Active = false;
+    uint64_t EventsBefore = 0U;
+    ~ShaderCompileActivityGuard() {
+      if (Active && Fast::Deko3dShaderCompileEvents() != EventsBefore) {
+        gDepthPrepassCompileCooldownPictures.store(
+            kDepthPrepassCompileCooldownPictures, std::memory_order_relaxed);
+      }
+    }
+  } shaderCompileGuard{presentation,
+                       presentation ? Fast::Deko3dShaderCompileEvents() : 0U};
+#endif
   if (presentation && depthPrepassAt >= sample.Draws.size() && SkyLastEnabled()) {
     PlanSkyLast(sample, [&](size_t index) { return skipDraw(index); }, order);
   }
@@ -1162,6 +1190,21 @@ void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs) {
   const int menu = gDepthPrepassMenuMode.load(std::memory_order_relaxed);
   const DepthPrepassMode mode = menu >= 0 ? static_cast<DepthPrepassMode>(menu) : ConfiguredDepthPrepassMode();
   if (mode != DepthPrepassMode::Auto) return;
+#if defined(__SWITCH__)
+  const uint64_t compileEvents = Fast::Deko3dShaderCompileEvents();
+  const uint64_t previousCompileEvents =
+      gLastObservedShaderCompileEvents.exchange(compileEvents, std::memory_order_relaxed);
+  if (compileEvents != previousCompileEvents) {
+    gDepthPrepassCompileCooldownPictures.store(
+        kDepthPrepassCompileCooldownPictures, std::memory_order_relaxed);
+  }
+  const uint32_t cooldown =
+      gDepthPrepassCompileCooldownPictures.load(std::memory_order_relaxed);
+  if (cooldown > 0U) {
+    gDepthPrepassCompileCooldownPictures.store(cooldown - 1U, std::memory_order_relaxed);
+    return;
+  }
+#endif
   auto &tuner = DepthPrepassTuner();
   tuner.Observe(usedPrepass, gpuMs);
   auto &snapshot = gDepthPrepassTunerSnapshot;

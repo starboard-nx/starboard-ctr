@@ -9,11 +9,13 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <filesystem>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__SWITCH__) || defined(__ANDROID__)
@@ -243,6 +245,28 @@ NativeGameArguments PrepareNativeGameArguments(int argc, char** argv) {
     return prepared;
 }
 
+#if defined(__SWITCH__)
+class SwitchBootConfigCache {
+  public:
+    explicit SwitchBootConfigCache(std::string_view configDir) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(std::filesystem::path(configDir), ec), end;
+             !ec && it != end; it.increment(ec)) {
+            mEntries.insert(it->path().filename().string());
+        }
+        mValid = !ec;
+    }
+
+    [[nodiscard]] bool Contains(std::string_view name) const {
+        return !mValid || mEntries.contains(std::string(name));
+    }
+
+  private:
+    std::unordered_set<std::string> mEntries;
+    bool mValid = false;
+};
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -274,8 +298,11 @@ int main(int argc, char** argv) {
     ScopedSwitchApm apmGuard;
     ScopedSwitchExitTeardown switchExitTeardown;
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+    const SwitchBootConfigCache bootConfigCache(titleId.SwitchConfigDirNoSlash());
     const bool switchInteractiveLaunch =
-        argc <= 1 && !std::ifstream(titleId.SwitchConfigPath("extra_args.txt")).good();
+        argc <= 1 &&
+        (!bootConfigCache.Contains("extra_args.txt") ||
+         !std::ifstream(titleId.SwitchConfigPath("extra_args.txt")).good());
 #endif
     try {
 #if defined(__ANDROID__)
@@ -337,7 +364,8 @@ int main(int argc, char** argv) {
         // Open with O_SYNC so libnx's fsdev_write calls fsFileFlush after every
         // write(): without O_SYNC, lines written after the last periodic fsync
         // are lost when the process aborts or is closed from the HOME menu.
-        if (std::ifstream(titleId.SwitchConfigPath("stderr_log"))) {
+        if (bootConfigCache.Contains("stderr_log") &&
+            std::ifstream(titleId.SwitchConfigPath("stderr_log"))) {
             const std::string stderrLogPath = titleId.SwitchLogPath("stderr.log");
             const int logFd = open(stderrLogPath.c_str(),
                                    O_WRONLY | O_CREAT | O_TRUNC | O_SYNC, 0644);
@@ -373,7 +401,8 @@ int main(int argc, char** argv) {
         // Refuse low-memory Album applet mode with an on-screen explanation
         // instead of crashing out of memory mid-boot. Title override (hold R
         // while launching any game) and emulators report Application mode.
-        if (!std::ifstream(titleId.SwitchConfigPath("allow_applet_mode")).good() &&
+        if (!(bootConfigCache.Contains("allow_applet_mode") &&
+              std::ifstream(titleId.SwitchConfigPath("allow_applet_mode")).good()) &&
             Sm3dlNativeGame::IsSwitchAppletMode()) {
             std::fprintf(stderr, "SM3DL_APPLET_MODE refused (type=%d); title override required\n",
                          static_cast<int>(appletGetAppletType()));
@@ -387,18 +416,20 @@ int main(int argc, char** argv) {
                 switchInteractiveLaunch);
             return 0;
         }
-        Sm3dlNativeGame::SwitchLoadingScreen::Instance().Start();
-        // Engage official Horizon FastLoad (1785 MHz CPU) through startup and
-        // initial guest boot; NativeA32WindowSession::Setup() releases it
-        // right before the first rendered frame so 3D gameplay always runs at
-        // full GPU clock. config/cpu_boost_load containing '0' disables it.
+        // Engage official Horizon FastLoad (1785 MHz CPU) before starting the
+        // loading screen and keep it active through startup and initial guest
+        // decompression until preparation_done releases it before steady 3D
+        // gameplay. config/cpu_boost_load containing '0' disables it.
         const bool switchBootFastLoad =
+            !bootConfigCache.Contains("cpu_boost_load") ||
             Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(titleId.SwitchConfigPath("cpu_boost_load"));
         Sm3dlNativeGame::ScopedSwitchBootFastLoad bootFastLoadGuard(switchBootFastLoad);
+        Sm3dlNativeGame::SwitchLoadingScreen::Instance().Start();
         // config/exception_selftest (B46, off by default): throw and catch
         // once on the main thread and once on a worker thread and log one line
         // to stderr so the Switch build's unwinding can be verified on demand.
-        if (std::ifstream(titleId.SwitchConfigPath("exception_selftest"))) {
+        if (bootConfigCache.Contains("exception_selftest") &&
+            std::ifstream(titleId.SwitchConfigPath("exception_selftest"))) {
             const auto selfTest = Sm3dlNativeGame::RunExceptionSelfTest();
             std::fprintf(stderr,
                          "SM3DL_EXCEPTION_SELFTEST %s main=%d(dtors=%d) thread=%d(dtors=%d)\n",
@@ -414,10 +445,12 @@ int main(int argc, char** argv) {
         // default (less battery use and heat).
         {
             bool raise = true;
-            if (std::ifstream file(titleId.SwitchConfigPath("apm_perf")); file) {
-                std::string text;
-                std::getline(file, text);
-                raise = text.empty() || text[0] != '0';
+            if (bootConfigCache.Contains("apm_perf")) {
+                if (std::ifstream file(titleId.SwitchConfigPath("apm_perf")); file) {
+                    std::string text;
+                    std::getline(file, text);
+                    raise = text.empty() || text[0] != '0';
+                }
             }
             if (raise) {
                 Result result = apmInitialize();
@@ -442,7 +475,8 @@ int main(int argc, char** argv) {
             const Result query = appletIsGamePlayRecordingSupported(&supported);
             Result init = 0;
             Result state = 0;
-            const bool wanted = std::ifstream(titleId.SwitchConfigPath("video_capture")).good();
+            const bool wanted = bootConfigCache.Contains("video_capture") &&
+                                std::ifstream(titleId.SwitchConfigPath("video_capture")).good();
             if (wanted) {
                 init = appletInitializeGamePlayRecording();
                 if (R_SUCCEEDED(init)) {
@@ -501,10 +535,12 @@ int main(int argc, char** argv) {
             // config/resolution_scale.
             // On without the file since 2026-12-08 (B56: the program's defaults are the kit's); 0 turns it off.
             bool fps60 = true;
-            if (std::ifstream fpsFile(titleId.SwitchConfigPath("fps60")); fpsFile) {
-                std::string fpsText;
-                std::getline(fpsFile, fpsText);
-                fps60 = fpsText.empty() || fpsText[0] != '0';
+            if (bootConfigCache.Contains("fps60")) {
+                if (std::ifstream fpsFile(titleId.SwitchConfigPath("fps60")); fpsFile) {
+                    std::string fpsText;
+                    std::getline(fpsFile, fpsText);
+                    fps60 = fpsText.empty() || fpsText[0] != '0';
+                }
             }
             if (fps60) {
                 homebrewArguments[14] = const_cast<char*>("native30_interpolated");
@@ -526,16 +562,18 @@ int main(int argc, char** argv) {
                     "/. Copy the entire out/sd/switch folder from the build kit onto your SD card.");
             }
             extendedArguments.assign(homebrewArguments.begin(), homebrewArguments.end());
-            if (std::ifstream extra(titleId.SwitchConfigPath("extra_args.txt")); extra) {
-                std::string line;
-                while (std::getline(extra, line)) {
-                    while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
-                        line.pop_back();
-                    if (!line.empty() && line.front() != '#')
-                        extraArgumentStorage.push_back(line);
+            if (bootConfigCache.Contains("extra_args.txt")) {
+                if (std::ifstream extra(titleId.SwitchConfigPath("extra_args.txt")); extra) {
+                    std::string line;
+                    while (std::getline(extra, line)) {
+                        while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+                            line.pop_back();
+                        if (!line.empty() && line.front() != '#')
+                            extraArgumentStorage.push_back(line);
+                    }
+                    for (auto& argument : extraArgumentStorage)
+                        extendedArguments.push_back(argument.data());
                 }
-                for (auto& argument : extraArgumentStorage)
-                    extendedArguments.push_back(argument.data());
             }
             argc = static_cast<int>(extendedArguments.size());
             argv = extendedArguments.data();

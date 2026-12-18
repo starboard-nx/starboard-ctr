@@ -297,6 +297,11 @@ void NotifySwitchResume() noexcept;
 // frame). Safe no-op on desktop builds aside from advancing mixer state.
 void TickHostFrame(float dtSeconds) noexcept;
 
+// Immediately silences all active rumble voices, clears queued DSP cues, and
+// zeroes Switch vibration handles unconditionally before blocking I/O (such as
+// save-state capture or restore) so latching LRA motors never stay stuck on.
+void SilenceForBlockingIo() noexcept;
+
 // Stops all active effects and sends neutral zero values to all Switch motors.
 void Shutdown() noexcept;
 

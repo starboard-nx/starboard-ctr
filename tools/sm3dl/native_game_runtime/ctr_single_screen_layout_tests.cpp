@@ -1956,9 +1956,11 @@ void TestHardwarePolishLayout() {
     }
 
     // 3. #10 "Saving..." / "Save complete" MessageFont text stays centered and is never stolen by Medal Total.
+    //    Includes 64x64 (MessageFont18) and 64x128 (MessageFont14) sheets.
     {
         const CtrLowerScreenRect savingRect{148.0F, 220.0F, 252.0F, 238.0F};
-        for (const auto [tw, th] : {std::pair<uint16_t, uint16_t>{128U, 128U}, {256U, 256U}, {512U, 256U}}) {
+        for (const auto [tw, th] : {std::pair<uint16_t, uint16_t>{64U, 64U}, {64U, 128U}, {128U, 64U},
+                                    {128U, 128U}, {256U, 256U}, {512U, 256U}}) {
             const auto normal = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, savingRect, tw, th);
             const auto hiddenHud = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, savingRect, tw, th,
                                                               false, false, false, 1.0F, true);
@@ -1966,9 +1968,12 @@ void TestHardwarePolishLayout() {
                     "MessageFont Saving.../Save complete text must stay untouched at bottom-centre");
         }
         Require(PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 32U, 256U).Moves &&
+                    PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 256U, 32U).Moves &&
                     PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 32U, 32U).Moves &&
-                    PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 64U, 64U).Moves,
-                "PictureFont20 and small icon Star Medal Total draws must still relocate");
+                    PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 16U, 16U).Moves &&
+                    !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 64U, 64U).Moves &&
+                    !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 64U, 128U).Moves,
+                "PictureFont20 and <=32x32 Star Medal Total draws must relocate while 64x64/64x128 MessageFont stays out");
     }
 
     // 4. #21 Enlarged & lifted Star Medal Total on locked stages stays normalized in top-right Row 2.
@@ -2062,6 +2067,73 @@ void TestHardwarePolishLayout() {
         const auto stopLabel = UpperRect(CtrSingleScreenScene::Map, kMapStopLabel);
         Require(stopLabel.Top - worldLabel.Bottom >= 3.0F,
                 "World Map track gap beneath W1-1 is still too tight");
+    }
+
+    // 9. RC5 3-digit Lives, 3-digit enlarged Map Medal Total, unified FileSelect/FileInfo anchors,
+    //    file_info_zoom catch-all, US TM logo attachment, and IsCtrFileSelectCursorBracket.
+    {
+        // 3-digit Lives (Left = 204.0..207.16, and down to 196.0) matches lives while Star Medals stays separate.
+        const CtrLowerScreenElement threeDigitLives = Element(204.0F, 3.0F, 315.0F, 38.0F);
+        const CtrLowerScreenElement fourDigitLives = Element(196.0F, 3.0F, 315.0F, 38.0F);
+        Require(RuleName(CtrSingleScreenScene::Course, threeDigitLives) == "lives" &&
+                    RuleName(CtrSingleScreenScene::Course, fourDigitLives) == "lives" &&
+                    RuleName(CtrSingleScreenScene::Course, kStarMedals) == "star_medals",
+                "3-digit Lives did not match kCourseLivesRegion or collided with Star Medals");
+
+        // 3-digit enlarged Map Medal Total spanning x = 95..305 stays inside kMapMedalTotalUpperRegion.
+        const CtrLowerScreenRect wideLockedTotal{95.0F, 180.0F, 305.0F, 218.0F};
+        const auto wideLockedPlace =
+            PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, wideLockedTotal, 32U, 256U);
+        Require(wideLockedPlace.Moves && Near(wideLockedPlace.TargetX, 384.0F, 0.5F),
+                "3-digit enlarged Map Medal Total (x=95..305) missed kMapMedalTotalUpperRegion");
+
+        // FileSelect and FileInfo share bit-identical affine anchors (zero top-right jump on open/close).
+        const auto selectRowPlace = PlaceCtrLowerScreenElement(CtrSingleScreenScene::FileSelect, kFileRowA);
+        const auto infoRowPlace = PlaceCtrLowerScreenElement(CtrSingleScreenScene::FileInfo, kFileRowA);
+        const auto selectVp = CtrSingleScreenViewportFor(selectRowPlace);
+        const auto infoVp = CtrSingleScreenViewportFor(infoRowPlace);
+        Require(selectRowPlace.Scale == infoRowPlace.Scale &&
+                    selectRowPlace.AnchorX == infoRowPlace.AnchorX &&
+                    selectRowPlace.AnchorY == infoRowPlace.AnchorY &&
+                    selectRowPlace.TargetX == infoRowPlace.TargetX &&
+                    selectRowPlace.TargetY == infoRowPlace.TargetY &&
+                    selectVp.CornerX == infoVp.CornerX && selectVp.CornerY == infoVp.CornerY,
+                "FileSelect and FileInfo affine placements must be bit-identical");
+
+        // Mid-open FileInfo card pieces drawn during FileSelect take file_info_zoom with identical viewport.
+        const CtrLowerScreenElement midOpenPaper = Element(9.0F, 47.0F, 311.0F, 233.0F);
+        const CtrLowerScreenElement midOpenCopy = Element(-8.6F, 2.6F, 170.6F, 47.4F);
+        Require(RuleName(CtrSingleScreenScene::FileSelect, midOpenPaper) == "file_info_zoom" &&
+                    RuleName(CtrSingleScreenScene::FileSelect, midOpenCopy) == "file_info_zoom",
+                "mid-open FileInfo card pieces must hit file_info_zoom instead of vanishing in FileSelect");
+        const auto zoomVp = CtrSingleScreenViewportFor(
+            PlaceCtrLowerScreenElement(CtrSingleScreenScene::FileSelect, midOpenPaper));
+        Require(zoomVp.CornerX == infoVp.CornerX && zoomVp.CornerY == infoVp.CornerY &&
+                    zoomVp.Scale == infoVp.Scale,
+                "file_info_zoom viewport must match file_info_card identically");
+
+        // US-ROM TM mark (11.3 x 5.6 near logo bottom-right) falls through to the logo rule, not COPY/DELETE banner.
+        const CtrLowerScreenRect usTm{346.0F, 198.0F, 357.3F, 203.6F};
+        const CtrLowerScreenRect logo{53.7F, 11.3F, 362.7F, 211.5F};
+        for (const auto s : {CtrSingleScreenScene::FileSelect, CtrSingleScreenScene::FileInfo}) {
+            const auto tmPlace = PlaceCtrUpperScreenElement(s, usTm, 64U, 32U, false, false, false, 1.0F, false, 6U);
+            const auto logoPlace = PlaceCtrUpperScreenElement(s, logo, 256U, 256U, false, false, false, 1.0F, false, 6U);
+            Require(tmPlace.Moves && !tmPlace.Hidden && Near(tmPlace.Scale, logoPlace.Scale, 1e-4F) &&
+                        Near(tmPlace.TargetX, logoPlace.TargetX, 1e-3F) &&
+                        Near(tmPlace.TargetY, logoPlace.TargetY, 1e-3F),
+                    "US-ROM TM mark was detached from logo by COPY/DELETE banner rule");
+        }
+
+        // Shared FileSelect cursor bracket predicate matches Layer >= 2 slot-edge brackets only.
+        Require(IsCtrFileSelectCursorBracket(Element(36.0F, 13.0F, 52.0F, 29.0F, 2U)) &&
+                    IsCtrFileSelectCursorBracket(Element(297.0F, 51.0F, 313.0F, 67.0F, 2U)) &&
+                    IsCtrFileSelectCursorBracket(Element(297.0F, 115.0F, 313.0F, 131.0F, 2U)),
+                "Layer >= 2 FileSelect cursor brackets must match IsCtrFileSelectCursorBracket");
+        Require(!IsCtrFileSelectCursorBracket(Element(297.0F, 51.0F, 313.0F, 67.0F, 1U)) &&
+                    !IsCtrFileSelectCursorBracket(Element(7.4F, 22.2F, 40.6F, 55.5F, 2U)) &&
+                    !IsCtrFileSelectCursorBracket(Element(-3.0F, 189.0F, 53.0F, 245.0F, 2U)) &&
+                    !IsCtrFileSelectCursorBracket(Element(150.0F, 13.0F, 166.0F, 29.0F, 2U)),
+                "non-bracket FileSelect elements matched IsCtrFileSelectCursorBracket");
     }
 }
 

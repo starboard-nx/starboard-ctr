@@ -330,6 +330,36 @@ int main() try {
                     upright.Accelerometer == std::array<float, 3>{0.0F, 0.0F, -1.0F} &&
                     upright.GyroscopeDegreesPerSecond == std::array<float, 3>{0.0F, 0.0F, 0.0F},
                     "Switch six-axis upright resting pose mismatch");
+            // Handheld upright mode: upright Switch resting (0, -1, 0) maps to 3DS neutral (0, -1, 0);
+            // horizontal yaw around Switch +Y maps to 3DS Y (horizontal aim), while steering-wheel
+            // roll around Switch +Z maps to 3DS Z (not horizontal aim).
+            const auto hhYaw = ConvertSwitchSixAxisMotion(
+                {0.0F, -1.0F, 0.0F}, {0.25F, 0.5F, 0.125F}, true, 22000U, true);
+            Require(hhYaw.AccelerometerValid && hhYaw.GyroscopeValid &&
+                    hhYaw.Accelerometer == std::array<float, 3>{0.0F, -1.0F, 0.0F} &&
+                    std::abs(hhYaw.GyroscopeDegreesPerSecond[0] + 90.0F) < 0.001F &&
+                    std::abs(hhYaw.GyroscopeDegreesPerSecond[1] - 180.0F) < 0.001F &&
+                    std::abs(hhYaw.GyroscopeDegreesPerSecond[2] + 45.0F) < 0.001F,
+                    "Switch handheld upright mode must map Switch Y yaw -> 3DS Y and Switch Z roll -> -3DS Z");
+            // Handheld upright pitched +30 deg up (top edge tilted toward face: gravity = (0, -cos30, +sin30))
+            // must match synthetic 3DS pitch-up gravity (0, -cos30, -sin30).
+            const auto hhPitchUp = ConvertSwitchSixAxisMotion(
+                {0.0F, -0.8660254F, 0.5F}, {0.1F, 0.0F, 0.0F}, true, 23000U, true);
+            Require(NearVector(hhPitchUp.Accelerometer, {0.0F, -0.8660254F, -0.5F}, 1.0e-4F) &&
+                    hhPitchUp.GyroscopeDegreesPerSecond[0] < -35.0F,
+                    "Switch handheld upright pitch-up gravity/gyro sign mismatch");
+            {
+                const std::array<SwitchSixAxisRawSample, 2> hhFifo{{
+                    {202U, 5'000'000U, {0.0F, -1.0F, 0.0F}, {0.0F, 0.25F, 0.0F}, true},
+                    {201U, 5'000'000U, {0.0F, -1.0F, 0.0F}, {0.0F, 0.25F, 0.0F}, true},
+                }};
+                std::uint64_t hhLast = 200U;
+                const auto hhAgg = AggregateSwitchSixAxisSamples(hhFifo, hhLast, true, true);
+                Require(hhLast == 202U && hhAgg.GyroscopeValid &&
+                        std::abs(hhAgg.GyroscopeDegreesPerSecond[1] - 90.0F) < 0.01F &&
+                        std::abs(hhAgg.GyroscopeDegreesPerSecond[2]) < 0.01F,
+                        "AggregateSwitchSixAxisSamples must forward handheldUpright yaw mapping");
+            }
             // Round-trip check against SDL2 -> Horizon -> 3DS (matches ConvertSdlMotion).
             constexpr float g = 9.80665F;
             constexpr float twoPi = 6.2831853071795864769F;

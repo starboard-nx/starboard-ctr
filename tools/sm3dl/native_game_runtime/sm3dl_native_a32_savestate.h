@@ -149,6 +149,7 @@ struct NativeA32SavestateIoResult {
     double IoSeconds = 0.0;
     double DecodeSeconds = 0.0;
     double RestoreSeconds = 0.0;
+    bool HotCacheHit = false;
 };
 
 // The command-line capture frame is zero-based and relative to the current
@@ -187,10 +188,11 @@ bool SaveNativeA32StateStreaming(
     NativeA32SavestateIoResult* result = nullptr,
     std::string* error = nullptr);
 
-// Fast Streaming Zstd v4 savestate writer (two independent Zstd -4 frames with
-// XXH64 checksums, sparse 4 KiB zero-page skipping, 2 MiB buffered I/O, and
-// single-pass RAM restore). Used automatically by SaveNativeA32State on Switch
-// and exposed here for direct testing.
+// Fast Streaming Zstd v4 savestate writer (two independent Zstd frames with
+// XXH64 checksums, sparse 4 KiB zero-page skipping, read-only region omission
+// with FNV-1a-64 hash verification, 2 MiB buffered I/O, hot 1-slot in-memory
+// cache, and single-pass RAM restore). Used automatically by SaveNativeA32State
+// on Switch and exposed here for direct testing.
 bool SaveNativeA32StateFastStreaming(
     const std::filesystem::path& path,
     const NativeA32SavestateCompatibility& compatibility,
@@ -202,6 +204,36 @@ bool SaveNativeA32StateFastStreaming(
     const NativeA32DspHle& dspHle,
     NativeA32SavestateIoResult* result = nullptr,
     std::string* error = nullptr);
+
+// Async variant of SaveNativeA32StateFastStreaming: synchronously captures
+// metadata + sparse non-zero writable RAM pages (skipping verified read-only
+// segments) and releases the caller immediately while a joinable background
+// worker runs Zstd compression, atomic SD write, and 1-slot hot-cache update.
+// Always joins any previously pending async save before starting.
+bool SaveNativeA32StateFastStreamingAsync(
+    const std::filesystem::path& path,
+    const NativeA32SavestateCompatibility& compatibility,
+    const NativeA32SavestateRuntimeState& runtime,
+    const NativeA32Process& process,
+    const NativeA32CtrHostServices& host,
+    const Sm3dlNativePicaFrontend& picaFrontend,
+    const Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    const NativeA32DspHle& dspHle,
+    NativeA32SavestateIoResult* result = nullptr,
+    std::string* error = nullptr);
+
+// Waits for any in-flight async savestate background flush to finish.
+// Returns true if no save was pending or the save succeeded; returns false
+// and populates *error if the background flush failed. Idempotent.
+bool JoinPendingAsyncSavestate(std::string* error = nullptr) noexcept;
+
+// Non-blocking completion poll for interactive UI refresh: returns true once
+// after a background async save finishes, optionally reporting its status.
+bool ConsumeAsyncSavestateCompleted(bool* outSuccess = nullptr,
+                                    std::string* outError = nullptr) noexcept;
+
+// Clears the 1-slot in-memory compressed savestate cache (used by tests).
+void ClearHotSavestateCache() noexcept;
 
 bool LoadNativeA32State(
     const std::filesystem::path& path,

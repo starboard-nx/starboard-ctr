@@ -44,6 +44,7 @@ struct AzaharTextureReplacement {
     uint64_t NativeHash = 0;
     uint64_t PixelContentHash = 0;
     uint64_t Generation = 0;
+    bool UseNewHash = true;
     std::shared_ptr<const std::vector<uint8_t>> Rgba8;
     // Optional pre-generated mip levels 1..N-1 (level 0 is Rgba8).
     std::shared_ptr<const std::vector<std::vector<uint8_t>>> ExtraMipsRgba8;
@@ -53,6 +54,32 @@ struct AzaharTextureReplacement {
         return 1U + (ExtraMipsRgba8 != nullptr ? static_cast<uint32_t>(ExtraMipsRgba8->size()) : 0U);
     }
 };
+
+struct AzaharDiscoveredTexturePack {
+    std::string Id;
+    std::string DisplayName;
+    std::string Author;
+    std::string Version;
+    size_t TextureCount = 0;
+    bool UseNewHash = true;
+    bool Enabled = true;
+
+    bool operator==(const AzaharDiscoveredTexturePack&) const = default;
+};
+
+struct AzaharTexturePackPreference {
+    std::string Id;
+    bool Enabled = true;
+
+    bool operator==(const AzaharTexturePackPreference&) const = default;
+};
+
+// Parses/serializes config/texture_packs (one entry per line, highest priority
+// first: "+id" or "id" = enabled, "-id" = disabled).
+[[nodiscard]] std::vector<AzaharTexturePackPreference>
+ParseTexturePackPreferences(std::string_view text);
+[[nodiscard]] std::string
+SerializeTexturePackPreferences(std::span<const AzaharTexturePackPreference> preferences);
 
 enum class AzaharTextureResolveState : uint8_t {
     Disabled = 0,
@@ -179,6 +206,12 @@ class AzaharTexturePackRuntime final {
     // rescanning the pack directory; bumps generation and clears decoded caches.
     void SetDownscaleShift(uint8_t shift);
     [[nodiscard]] uint8_t DownscaleShift() const;
+    // Sets preferred priority order (highest priority first) and per-pack
+    // enabled/disabled flags by pack ID (as returned by DiscoveredPacks()).
+    // Unlisted packs default to enabled and follow alphabetically.
+    // Triggers a live index rebuild when already configured.
+    void SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences);
+    [[nodiscard]] std::vector<AzaharDiscoveredTexturePack> DiscoveredPacks() const;
     // Registers optional alternate -> canonical 64-bit texture hash aliases.
     // Exact pack entries always take precedence over aliases; dumps stay unaliased.
     void SetHashAliases(std::span<const AzaharTextureHashAlias> aliases);
@@ -204,6 +237,7 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] bool IsIndexReady() const noexcept;
     [[nodiscard]] bool PackUsesNewHash() const noexcept;
     [[nodiscard]] bool HasIndexedTextures() const noexcept;
+    [[nodiscard]] uint64_t PackGeneration() const noexcept;
     [[nodiscard]] std::vector<AzaharMaterialCatalogEntry> MaterialCatalog() const;
     // Image imports share the existing pack worker; no file decoding in UI/frame code.
     [[nodiscard]] std::future<AzaharImageLoadResult> LoadEditorImage(std::filesystem::path path);

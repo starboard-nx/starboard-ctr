@@ -521,8 +521,10 @@ void HostAudioStream::ApplyMenuFade(int16_t* samples, size_t sampleCount, bool f
     }
     constexpr float kPi = 3.14159265358979323846F;
     const uint32_t rate = std::max<uint32_t>(mOptions.OutputRate, 1U);
+    // Keep pause fade-out brief (~35 ms) so EmitPauseTail fades cleanly to
+    // silence without repeating a frozen waveform period into an audible buzz.
     const float fadeFrames =
-        std::max<float>(1.0F, static_cast<float>(rate) * (fadeIn ? 0.180F : 0.160F));
+        std::max<float>(1.0F, static_cast<float>(rate) * (fadeIn ? 0.100F : 0.035F));
     const float delta = (fadeIn ? 1.0F : -1.0F) / fadeFrames;
     const size_t frames = sampleCount / 2U;
     for (size_t i = 0; i < frames; ++i) {

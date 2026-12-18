@@ -195,17 +195,100 @@ bool NativeA32Memory::MapRegion(const NativeA32MemoryRegionConfig& config,
     Region region;
     region.Name = config.Name;
     region.BaseAddress = config.BaseAddress;
-    region.Bytes.assign(config.Size, 0);
-    std::copy(config.InitialBytes.begin(), config.InitialBytes.end(),
-              region.Bytes.begin());
+    if (config.InitialBytes.size() == config.Size) {
+        region.Bytes.assign(config.InitialBytes.begin(),
+                            config.InitialBytes.end());
+    } else {
+        region.Bytes.resize(config.Size);
+        if (!config.InitialBytes.empty()) {
+            std::copy(config.InitialBytes.begin(), config.InitialBytes.end(),
+                      region.Bytes.begin());
+        }
+        std::fill(region.Bytes.begin() +
+                      static_cast<std::ptrdiff_t>(config.InitialBytes.size()),
+                  region.Bytes.end(), uint8_t{0});
+    }
     region.Writable = config.Writable;
     region.Executable = config.Executable;
-    mRegions.push_back(std::move(region));
-    std::sort(mRegions.begin(), mRegions.end(),
-              [](const Region& left, const Region& right) {
-                  return left.BaseAddress < right.BaseAddress;
-              });
-    RebuildPageTable();
+    const auto insertPos = std::lower_bound(
+        mRegions.begin(), mRegions.end(), region.BaseAddress,
+        [](const Region& existing, uint32_t baseAddress) {
+            return existing.BaseAddress < baseAddress;
+        });
+    const size_t insertIndex = static_cast<size_t>(insertPos - mRegions.begin());
+    mRegions.insert(insertPos, std::move(region));
+
+    // Incrementally update mPageRegions / mFastPageGroups / mFlatRead instead
+    // of zeroing the entire 2 MiB page table on every mapped region.
+    if (mPageRegions.size() != PageCount) {
+        if (mRegions.size() > 1U) {
+            RebuildPageTable();
+            return true;
+        }
+        mPageRegions.assign(PageCount, 0U);
+        ClearFlatRead();
+        for (auto& group : mFastPageGroups) {
+            group.reset();
+        }
+    } else if (insertIndex + 1U < mRegions.size()) {
+        // Inserting before existing regions shifts their 1-based page-table
+        // indices up by 1; update only their mapped pages (existing FastPage
+        // pointers remain valid because moving std::vector keeps heap buffers).
+        for (size_t rIdx = insertIndex + 1U; rIdx < mRegions.size(); ++rIdx) {
+            const auto& shifted = mRegions[rIdx];
+            const uint64_t shiftedLast =
+                static_cast<uint64_t>(shifted.BaseAddress) +
+                shifted.Bytes.size() - 1U;
+            const size_t firstPage = shifted.BaseAddress >> PageShift;
+            const size_t lastPage = static_cast<size_t>(shiftedLast >> PageShift);
+            const uint16_t shiftedValue = static_cast<uint16_t>(rIdx + 1U);
+            for (size_t page = firstPage; page <= lastPage; ++page) {
+                if (mPageRegions[page] != AmbiguousPage) {
+                    mPageRegions[page] = shiftedValue;
+                }
+            }
+        }
+    }
+
+    const auto& inserted = mRegions[insertIndex];
+    const uint64_t lastAddress =
+        static_cast<uint64_t>(inserted.BaseAddress) +
+        inserted.Bytes.size() - 1U;
+    const size_t firstPage = inserted.BaseAddress >> PageShift;
+    const size_t lastPage = static_cast<size_t>(lastAddress >> PageShift);
+    const uint16_t pageValue = static_cast<uint16_t>(insertIndex + 1U);
+    const uint64_t regionEnd =
+        static_cast<uint64_t>(inserted.BaseAddress) + inserted.Bytes.size();
+    const uint64_t currentGen = CurrentRangeGeneration();
+    for (size_t page = firstPage; page <= lastPage; ++page) {
+        auto& entry = mPageRegions[page];
+        if (entry == 0U) {
+            entry = pageValue;
+        } else if (entry != pageValue) {
+            entry = AmbiguousPage;
+        }
+        auto& group = mFastPageGroups[page / FastGroupPageCount];
+        if (!group) group = std::make_unique<FastPage[]>(FastGroupPageCount);
+        auto& fastPage = group[page & FastGroupPageMask];
+        fastPage.WriteGeneration = currentGen;
+
+        const uint64_t pageAddress = static_cast<uint64_t>(page) << PageShift;
+        if (pageAddress >= inserted.BaseAddress &&
+            pageAddress + PageSize <= regionEnd) {
+            const size_t offset =
+                static_cast<size_t>(pageAddress - inserted.BaseAddress);
+            const bool trapped =
+                std::binary_search(mTrappedPages.begin(), mTrappedPages.end(),
+                                   page) ||
+                std::binary_search(mDeferredPages.begin(), mDeferredPages.end(),
+                                   page);
+            if (!trapped) {
+                AssignFastPointers(page, fastPage,
+                                   inserted.Bytes.data() + offset,
+                                   inserted.Writable);
+            }
+        }
+    }
     return true;
 }
 
@@ -919,9 +1002,17 @@ bool NativeA32Memory::PrepareInPlaceRestore(
         return true;
     }
 
-    // Fallback path: release the page table and old guest RAM first so two
-    // guest RAM copies never coexist simultaneously while reallocating.
-    // mTraceWriteFingerprint and all access observers remain intact on *this.
+    // Fallback path: preserve immutable read-only regions whose identity
+    // (base, size, executable flag) already matches so compact v4 savestates
+    // that omit read-only segments keep verified .text/.rodata intact even when
+    // dynamic region counts differ. Release writable regions before allocating
+    // replacements so two full guest RAM copies never coexist simultaneously.
+    std::vector<Region> preservedReadOnly;
+    for (auto& existing : mRegions) {
+        if (!existing.Writable) {
+            preservedReadOnly.push_back(std::move(existing));
+        }
+    }
     ClearFlatRead();
     for (auto& group : mFastPageGroups) {
         group.reset();
@@ -935,9 +1026,24 @@ bool NativeA32Memory::PrepareInPlaceRestore(
             Region region;
             region.Name = target.Name;
             region.BaseAddress = target.BaseAddress;
-            region.Bytes.assign(target.Size, 0U);
             region.Writable = target.Writable;
             region.Executable = target.Executable;
+            bool reusedReadOnly = false;
+            if (!target.Writable) {
+                for (auto& candidate : preservedReadOnly) {
+                    if (!candidate.Bytes.empty() &&
+                        candidate.BaseAddress == target.BaseAddress &&
+                        candidate.Bytes.size() == target.Size &&
+                        candidate.Executable == target.Executable) {
+                        region.Bytes = std::move(candidate.Bytes);
+                        reusedReadOnly = true;
+                        break;
+                    }
+                }
+            }
+            if (!reusedReadOnly) {
+                region.Bytes.assign(target.Size, 0U);
+            }
             mRegions.push_back(std::move(region));
         }
         return true;

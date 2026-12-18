@@ -303,8 +303,12 @@ struct TitleHooks {
     bool EnableWidescreenFrustum = false;
     bool Native60Hz = false;
     bool UseNw4cViewMatrixUniforms = true;
-    // Show Mii selection / Switch Mii Editor controls in the L3 + R3 settings menu.
+    // Enable Switch -> 3DS Mii bridge refresh and Mii Picker support.
     bool ShowMiiSettings = true;
+    // Show "Active Mii" and "Switch Mii Editor" rows in Settings -> System.
+    // Off by default because titles using APT MiiSelector open the in-game Mii
+    // Picker directly; titles that never invoke MiiSelector can opt in with true.
+    bool ShowSystemMiiSettings = false;
     // Optional per-title settings rows and change callbacks.
     TitleSettingsProvider Settings{};
     // Optional game-specific cheat hooks registered by the individual game repo.

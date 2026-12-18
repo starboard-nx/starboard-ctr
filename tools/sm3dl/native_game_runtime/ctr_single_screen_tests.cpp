@@ -6279,6 +6279,496 @@ void TestHardwarePolishComposer() {
     }
 }
 
+void TestRc5Worker2ComposerFixes() {
+    gSection = "RC5 worker 2 composer fixes (curtain gate, 3-digit HUD, 64x64/64x128 notice, scope top-bar slide, FileSelect cursor, iris gates B&C)";
+
+    auto makeUpperTexRect = [](Rect rect, uint16_t texW, uint16_t texH, uint32_t vtxCount = 6U,
+                               float clipW = 1.0F) {
+        Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+        const float lx = rect.Left * (320.0F / 400.0F);
+        const float rx = rect.Right * (320.0F / 400.0F);
+        const std::array<float, 4> spriteRect{lx, rect.Top, rx - lx, rect.Bottom - rect.Top};
+        packet.VertexShader.FloatUniforms[kSpriteUniformBase + UpperQuad] = spriteRect;
+        if (vtxCount > 6U) {
+            packet.VertexShader.FloatUniforms[kSpriteUniformBase + PauseTitle] = spriteRect;
+            packet.VertexShader.FloatUniforms[kSpriteUniformBase + WindowFrame] = spriteRect;
+        }
+        packet.VertexShader.FloatUniforms[1] = {
+            -clipW / 120.0F, clipW, -clipW / 160.0F, clipW};
+        packet.VertexShader.FloatUniforms[2][3] = clipW;
+        packet.Registers[0x080U] = 1U;
+        packet.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | static_cast<uint32_t>(texH);
+        packet.Registers[0x228U] = vtxCount;
+        return packet;
+    };
+    auto makeLowerRect = [](Rect r, uint32_t sprite = MapStop, uint32_t tev0 = 0U, uint32_t tev1 = 0U) {
+        Sm3dlPicaDrawPacket p = MakeColoredDraw(sprite, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F});
+        p.VertexShader.FloatUniforms[kSpriteUniformBase + sprite] = {r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top};
+        p.Registers[0x0DBU] = tev0;
+        p.Registers[0x0F3U] = tev1;
+        return p;
+    };
+    auto movedUpperRectOf = [](const Sm3dlPicaViewportState& vpState, Rect rect) {
+        CtrSingleScreenViewport vp{
+            vpState.HalfWidth,
+            vpState.HalfHeight,
+            vpState.CornerX,
+            vpState.CornerY,
+            vpState.HalfHeight / kCtrUpperTargetHalfHeight,
+        };
+        const auto tl = CtrUpperToMovedUpper(vp, {rect.Left, rect.Top});
+        const auto br = CtrUpperToMovedUpper(vp, {rect.Right, rect.Bottom});
+        return Rect{tl.X, tl.Y, br.X, br.Y};
+    };
+
+    // 1. Curtain gating & tightening: 3D perspective 32x32 particles, coinShinePiece,
+    //    and non-curtain 2D quads NEVER trigger NoteUpperCurtain, while real 2D 800x240
+    //    WipeCurtain (both ortho and layout-row perspective) DOES hide covered Course HUD.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+
+        std::vector<Sm3dlPicaDrawPacket> courseLower;
+        for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+
+        FeedCustomLowerFrame(stream, courseLower, 0U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, courseLower, 1U);
+        Require(composer.Scene() == CtrSingleScreenScene::Course &&
+                    fixture.Queue->TakePendingBatch().Draws.size() == 5U,
+                "Course baseline failed for curtain test");
+
+        // (a) 3D perspective 32x32 particle spanning 800x240 (clip.w = 2.0) -> HUD stays visible!
+        const auto perspParticle = makeUpperTexRect({-200.0F, 0.0F, 600.0F, 240.0F}, 32U, 32U, 6U, 2.0F);
+        FeedCustomLowerFrame(stream, courseLower, 2U, {perspParticle});
+        Require(fixture.Queue->TakePendingBatch().Draws.size() == 6U,
+                "3D perspective 32x32 particle falsely triggered NoteUpperCurtain and hid Course HUD");
+
+        // (b) coinShinePiece (row 86, c86[1] == 2.4142, 2 attrs, 32x32, 800x240) -> HUD stays visible!
+        Sm3dlPicaDrawPacket coinShine = MakePerspectiveUpperDraw({-200.0F, 0.0F, 600.0F, 240.0F}, 2.4142135F);
+        {
+            const float ndcMaxX = 1.0F - 0.0F / 120.0F;
+            const float ndcMinX = 1.0F - 240.0F / 120.0F;
+            const float ndcMaxY = 1.0F - (-200.0F) / 200.0F;
+            const float ndcMinY = 1.0F - 600.0F / 200.0F;
+            const float spanX = ndcMaxX - ndcMinX;
+            const float spanY = ndcMaxY - ndcMinY;
+            const float centerX = 0.5F * (ndcMaxX + ndcMinX);
+            const float centerY = 0.5F * (ndcMaxY + ndcMinY);
+            coinShine.VertexShader.FloatUniforms[4] = {-spanY, -spanX, 0.5F * spanY, 0.5F * spanX};
+            coinShine.VertexShader.FloatUniforms[86] = {0.0F, 2.4142135F, -centerX, 0.0F};
+            coinShine.VertexShader.FloatUniforms[87] = {2.4142135F, 0.0F, -centerY, 0.0F};
+            coinShine.Registers[0x202U] = (1U << 28U) | (1U << 17U); // 2 attributes, attr 1 fixed
+            coinShine.Registers[0x2B9U] = 1U;
+            coinShine.Registers[0x2BBU] = 0x10U;
+            coinShine.Registers[0x082U] = (32U << 16U) | 32U;
+        }
+        FeedCustomLowerFrame(stream, courseLower, 3U, {coinShine});
+        Require(fixture.Queue->TakePendingBatch().Draws.size() == 6U,
+                "coinShinePiece falsely triggered NoteUpperCurtain and hid Course HUD");
+
+        // (c) 2D ortho 32x32 draws violating vertex count / width / height / top-bottom gates -> HUD stays visible!
+        const std::array<Sm3dlPicaDrawPacket, 4> nonCurtains{
+            makeUpperTexRect({-200.0F, 0.0F, 600.0F, 240.0F}, 32U, 32U, 18U, 1.0F), // vtx > 12
+            makeUpperTexRect({-125.0F, 0.0F, 525.0F, 240.0F}, 32U, 32U, 6U, 1.0F),  // width 650 < 740
+            makeUpperTexRect({-200.0F, -30.0F, 600.0F, 210.0F}, 32U, 32U, 6U, 1.0F), // top -30 < -14
+            makeUpperTexRect({-200.0F, 0.0F, 600.0F, 260.0F}, 32U, 32U, 6U, 1.0F),  // height 260 > 254
+        };
+        for (size_t i = 0; i < nonCurtains.size(); ++i) {
+            FeedCustomLowerFrame(stream, courseLower, 4U + static_cast<unsigned>(i), {nonCurtains[i]});
+            Require(fixture.Queue->TakePendingBatch().Draws.size() == 6U,
+                    "non-curtain 32x32 2D draw falsely triggered NoteUpperCurtain");
+        }
+
+        // (d) Real 2D ortho 800x240 WipeCurtain (6v, 32x32) DOES hide covered Course HUD!
+        const auto orthoCurtain = makeUpperTexRect({-200.0F, 0.0F, 600.0F, 240.0F}, 32U, 32U, 6U, 1.0F);
+        FeedCustomLowerFrame(stream, courseLower, 8U, {orthoCurtain});
+        Require(fixture.Queue->TakePendingBatch().Draws.size() == 3U,
+                "real 2D ortho 800x240 WipeCurtain failed to hide Course lower HUD");
+
+        // (e) Real 2D layout-row (c4-c7) perspective 800x240 WipeCurtain (6v, 32x32) ALSO hides Course HUD!
+        Sm3dlPicaDrawPacket layoutCurtain = MakeDraw(UpperQuad, Pass::Upper);
+        {
+            using namespace Asm;
+            auto& shader = layoutCurtain.VertexShader;
+            const std::array<uint32_t, 6> descriptors{
+                Descriptor("xyzw"),
+                Descriptor("xy", "yxyx", "xyzw", "zwzw"),
+                Descriptor("x", "xyzw", "xyzw"),
+                Descriptor("y", "xyzw", "xyzw"),
+                Descriptor("z", "xyzw", "xyzw"),
+                Descriptor("w", "xyzw", "xyzw"),
+            };
+            const std::array<uint32_t, 8> program{
+                F1(MOV, R(0), C(8), 0, 0),
+                F1(MOV, R(1), C(9), 0, 0),
+                Mad(R(0), V(0), C(9), R(1), 1),
+                F1(DP4, O(0), C(4), R(0), 2),
+                F1(DP4, O(0), C(5), R(0), 3),
+                F1(DP4, O(0), C(6), R(0), 4),
+                F1(DP4, O(0), C(7), R(0), 5),
+                F2(END, 0, 0),
+            };
+            for (size_t i = 0U; i < program.size(); ++i) shader.Program[i] = program[i];
+            for (size_t i = 0U; i < descriptors.size(); ++i) shader.Swizzles[i] = descriptors[i];
+            shader.ProgramWordCount = program.size();
+            shader.SwizzleWordCount = descriptors.size();
+            const float ndcMaxX = 1.0F - 0.0F / 120.0F;
+            const float ndcMinX = 1.0F - 240.0F / 120.0F;
+            const float ndcMaxY = 1.0F - (-200.0F) / 200.0F;
+            const float ndcMinY = 1.0F - 600.0F / 200.0F;
+            const float spanX = ndcMaxX - ndcMinX;
+            const float spanY = ndcMaxY - ndcMinY;
+            const float centerX = 0.5F * (ndcMaxX + ndcMinX);
+            const float centerY = 0.5F * (ndcMaxY + ndcMinY);
+            shader.FloatUniforms[8] = {0.0F, 0.0F, -1.0F, 1.0F};
+            shader.FloatUniforms[9] = {-spanX, -spanY, 0.5F * spanX, 0.5F * spanY};
+            shader.FloatUniforms[4] = {1.0F, 0.0F, -centerX, 0.0F};
+            shader.FloatUniforms[5] = {0.0F, 1.0F, -centerY, 0.0F};
+            shader.FloatUniforms[6] = {0.0F, 0.0F, -0.5F, 0.0F};
+            shader.FloatUniforms[7] = {0.0F, 0.0F, -1.0F, 0.0F};
+            layoutCurtain.Registers[0x082U] = (32U << 16U) | 32U;
+        }
+        FeedCustomLowerFrame(stream, courseLower, 9U, {layoutCurtain});
+        Require(fixture.Queue->TakePendingBatch().Draws.size() == 3U,
+                "real 2D layout-row 800x240 WipeCurtain failed to hide Course lower HUD");
+
+        // Next frame without curtain: all 3 Course HUD pieces return immediately.
+        FeedCustomLowerFrame(stream, courseLower, 10U);
+        Require(fixture.Queue->TakePendingBatch().Draws.size() == 5U,
+                "Course lower HUD did not return after WipeCurtain cleared");
+    }
+
+    // 2. 3-digit Lives (Left = 204.0) updates mCourseLivesAnchorX, 3-digit enlarged Map Medal
+    //    Total (95..305) stays inside kMapMedalTotalUpperRegion, and 64x64 / 64x128 MessageFont
+    //    notices stay bottom-centre and set mMapBottomNoticeThisFrame.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+
+        std::vector<Sm3dlPicaDrawPacket> courseThreeDigit{
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(StripBackground, Pass::Lower),
+            MakeDraw(LevelLabel, Pass::Lower),
+            MakeDraw(StarMedals, Pass::Lower),
+            makeLowerRect({204.0F, 6.0F, 315.0F, 38.0F}, Lives),
+            MakeDraw(ReserveBox, Pass::Lower),
+        };
+        FeedCustomLowerFrame(stream, courseThreeDigit, 0U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, courseThreeDigit, 1U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, courseThreeDigit, 2U);
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws.size() == 5U, "expected 3-digit Lives to render in Course");
+            const auto& vpState = batch.Draws[3].State.Viewport;
+            const CtrSingleScreenViewport vp{
+                vpState.HalfWidth, vpState.HalfHeight, vpState.CornerX, vpState.CornerY,
+                vpState.HalfHeight / kCtrLowerTargetHalfHeight};
+            const auto upperLives = CtrLowerToUpper(vp, CtrLowerScreenRect{204.0F, 6.0F, 315.0F, 38.0F});
+            Require(Near(upperLives.Left, 16.0F, 0.75F),
+                    "3-digit Lives (Left=204) did not update mCourseLivesAnchorX to align flush at x=16");
+        }
+
+        // Map: 3-digit enlarged Medal Total (95..305) + 64x64 ("Save complete!") and 64x128 ("Saving...") notices.
+        std::vector<Sm3dlPicaDrawPacket> mapLowerFull{
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(MapPanel, Pass::Lower),
+            makeLowerRect({0.0F, 0.0F, 40.0F, 40.0F}),
+            MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+        };
+        for (int t = 0; t < 8; ++t) {
+            const float left = static_cast<float>(t) * 40.0F + 6.0F;
+            mapLowerFull.push_back(makeLowerRect({left, 16.0F, left + 26.0F, 36.0F}, MapStop,
+                                                 t <= 2 ? 0xFF140A00U : 0xFFC8C8C8U, 0x00FFFFFFU));
+        }
+        const auto upperWorld = makeUpperTexRect({9.3F, 4.8F, 87.3F, 33.1F}, 32U, 256U);
+        const auto upperLives = makeUpperTexRect({340.0F, 7.1F, 394.6F, 32.3F}, 32U, 256U);
+        const auto wide3DigitMedals = makeUpperTexRect({95.0F, 180.0F, 305.0F, 218.0F}, 32U, 256U);
+        const auto saveComplete64 = makeUpperTexRect({148.0F, 220.0F, 252.0F, 238.0F}, 64U, 64U);
+        const auto saving64x128 = makeUpperTexRect({148.0F, 220.0F, 252.0F, 238.0F}, 64U, 128U);
+
+        FeedCustomLowerFrame(stream, mapLowerFull, 3U, {upperWorld, upperLives, wide3DigitMedals});
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, mapLowerFull, 4U, {upperWorld, upperLives, wide3DigitMedals});
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, mapLowerFull, 5U, {upperWorld, upperLives, wide3DigitMedals});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            const auto moved = movedUpperRectOf(batch.Draws[4].State.Viewport, {95.0F, 180.0F, 305.0F, 218.0F});
+            Require(composer.Scene() == CtrSingleScreenScene::Map && Near(moved.Right, 384.0F, 2.0F) &&
+                        moved.Top > 22.0F && moved.Bottom < 56.0F,
+                    "3-digit enlarged Map Medal Total (95..305) did not align cleanly in top-right Row 2");
+        }
+
+        for (unsigned idx = 0U; idx < 2U; ++idx) {
+            const auto& notice = idx == 0U ? saveComplete64 : saving64x128;
+            FeedCustomLowerFrame(stream, mapLowerFull, 6U + idx, {upperWorld, upperLives, notice});
+            const auto batch = fixture.Queue->TakePendingBatch();
+            // 2 base upper + upperWorld + upperLives + notice + MapStop (all 9 map_tabs suppressed) = 6 draws.
+            Require(batch.Draws.size() == 6U,
+                    "64x64 or 64x128 MessageFont save notice failed to suppress map_tabs");
+            const auto& vp = batch.Draws[4].State.Viewport;
+            Require(Near(vp.HalfWidth, 120.0F) && Near(vp.HalfHeight, 200.0F) &&
+                        vp.CornerX == 0 && vp.CornerY == 0,
+                    "64x64 or 64x128 MessageFont save notice flashed/relocated away from bottom-centre");
+            Require(composer.UnlockedWorldTabMask() == 0U,
+                    "64x64 or 64x128 MessageFont save notice did not clear UnlockedWorldTabMask");
+        }
+    }
+
+    // 3. Binocular exit unified top-bar slide: upper-screen Timer & Coins hide during
+    //    scope + kScopeExitHoldFrames and glide monotonically down in unison with Lives & Star Medals.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+
+        std::vector<Sm3dlPicaDrawPacket> courseLower;
+        for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+        const auto upperCoins = makeUpperTexRect({5.5F, 2.0F, 66.0F, 31.0F}, 32U, 256U);
+        const auto upperTimer = makeUpperTexRect({315.0F, 2.0F, 397.2F, 31.0F}, 32U, 256U);
+        const auto scopeMask = makeUpperTexRect({-6.0F, -33.0F, 306.0F, 274.0F}, 64U, 64U);
+
+        FeedCustomLowerFrame(stream, courseLower, 0U, {upperCoins, upperTimer});
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, courseLower, 1U, {upperCoins, upperTimer});
+        const auto baseBatch = fixture.Queue->TakePendingBatch();
+        Require(baseBatch.Draws.size() == 7U, "expected 2 base + Coins + Timer + 3 lower Course HUD draws");
+        const int16_t baseCoinsX = baseBatch.Draws[2].State.Viewport.CornerX;
+        const int16_t baseTimerX = baseBatch.Draws[3].State.Viewport.CornerX;
+        const int16_t baseStarX = baseBatch.Draws[4].State.Viewport.CornerX;
+        const int16_t baseLivesX = baseBatch.Draws[5].State.Viewport.CornerX;
+
+        // 5 scope entry frames (PicFilterL precedes Coins & Timer): slide up on 0..3, hide on 4.
+        int16_t prevCoinsX = baseCoinsX;
+        int16_t prevTimerX = baseTimerX;
+        uint32_t frame = 2U;
+        for (int step = 0; step < 4; ++step, ++frame) {
+            FeedCustomLowerFrame(stream, courseLower, frame, {scopeMask, upperCoins, upperTimer});
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws.size() == 8U, "expected sliding Coins/Timer/lower HUD during scope entry");
+            const int16_t coinsX = batch.Draws[3].State.Viewport.CornerX;
+            const int16_t timerX = batch.Draws[4].State.Viewport.CornerX;
+            Require(coinsX > prevCoinsX && timerX > prevTimerX,
+                    "upper-screen Coins and Timer did not slide upward during binocular entry");
+            prevCoinsX = coinsX;
+            prevTimerX = timerX;
+        }
+        FeedCustomLowerFrame(stream, courseLower, frame++, {scopeMask, upperCoins, upperTimer});
+        Require(fixture.Queue->TakePendingBatch().Draws.size() == 3U && composer.ScopeOverlayShown(),
+                "Timer/Coins or lower HUD leaked while binocular scope was settled");
+
+        // 3 exit hold frames (no scopeMask): Timer, Coins, and lower HUD ALL stay hidden.
+        for (int hold = 0; hold < 3; ++hold, ++frame) {
+            FeedCustomLowerFrame(stream, courseLower, frame, {upperCoins, upperTimer});
+            Require(fixture.Queue->TakePendingBatch().Draws.size() == 2U,
+                    "upper-screen Timer/Coins popped prematurely during kScopeExitHoldFrames");
+        }
+
+        // 6 exit slide frames: Timer & Coins glide smoothly down in unison with Lives & Star Medals.
+        prevCoinsX = 32767;
+        prevTimerX = 32767;
+        int16_t prevStarX = 32767;
+        int16_t prevLivesX = 32767;
+        for (int exitStep = 0; exitStep < 6; ++exitStep, ++frame) {
+            FeedCustomLowerFrame(stream, courseLower, frame, {upperCoins, upperTimer});
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws.size() == 7U, "top-bar HUD did not reappear together on binocular exit slide");
+            const int16_t coinsX = batch.Draws[2].State.Viewport.CornerX;
+            const int16_t timerX = batch.Draws[3].State.Viewport.CornerX;
+            const int16_t starX = batch.Draws[4].State.Viewport.CornerX;
+            const int16_t livesX = batch.Draws[5].State.Viewport.CornerX;
+            Require(coinsX <= prevCoinsX && coinsX >= baseCoinsX &&
+                        timerX <= prevTimerX && timerX >= baseTimerX &&
+                        starX <= prevStarX && starX >= baseStarX &&
+                        livesX <= prevLivesX && livesX >= baseLivesX,
+                    "Timer/Coins did not slide monotonically downward with Lives/Star Medals on binocular exit");
+            if (exitStep == 0) {
+                Require(coinsX > baseCoinsX + 20 && timerX > baseTimerX + 15,
+                        "Timer/Coins did not start off-edge on first binocular exit slide frame");
+            }
+            prevCoinsX = coinsX;
+            prevTimerX = timerX;
+            prevStarX = starX;
+            prevLivesX = livesX;
+        }
+        Require(prevCoinsX == baseCoinsX && prevTimerX == baseTimerX &&
+                    prevStarX == baseStarX && prevLivesX == baseLivesX,
+                "unified top-bar HUD did not return to exact resting coordinates after binocular exit");
+    }
+
+    // 4. SetSuppressFileSelectCursor(true) hides Layer-2 World 1 cursor brackets on FileSelect,
+    //    keeps them recorded when false, and always hides them on FileInfo.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        Stream stream(composer);
+
+        const auto infoBtn = makeLowerRect({7.4F, 22.2F, 40.6F, 55.5F});
+        const auto leftBracket = makeLowerRect({36.0F, 13.0F, 52.0F, 29.0F});
+        const auto rightBracket = makeLowerRect({297.0F, 51.0F, 313.0F, 67.0F});
+        const std::vector<Sm3dlPicaDrawPacket> fileSelectWithBrackets{
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(FileRowA, Pass::Lower),
+            MakeDraw(FileRowB, Pass::Lower),
+            MakeDraw(FileRowC, Pass::Lower),
+            infoBtn,
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(FileBackButton, Pass::Lower),
+            leftBracket,
+            rightBracket,
+        };
+
+        FeedCustomLowerFrame(stream, fileSelectWithBrackets, 0U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, fileSelectWithBrackets, 1U);
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            // 2 upper + 3 rows + infoBtn + back + 2 brackets = 9 draws; 7 placed elements.
+            Require(composer.Scene() == CtrSingleScreenScene::FileSelect &&
+                        batch.Draws.size() == 9U && composer.LastPlacedElements().size() == 7U,
+                    "FileSelect cursor brackets must remain drawn and recorded when suppression is off");
+        }
+
+        composer.SetSuppressFileSelectCursor(true);
+        FeedCustomLowerFrame(stream, fileSelectWithBrackets, 2U);
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            // 2 upper + 3 rows + infoBtn + back = 7 draws (both brackets suppressed!).
+            Require(batch.Draws.size() == 7U && composer.LastPlacedElements().size() == 5U,
+                    "SetSuppressFileSelectCursor(true) did not hide FileSelect Layer-2 cursor brackets");
+        }
+
+        composer.SetSuppressFileSelectCursor(false);
+        FeedCustomLowerFrame(stream, fileSelectWithBrackets, 3U);
+        Require(fixture.Queue->TakePendingBatch().Draws.size() == 9U,
+                "SetSuppressFileSelectCursor(false) did not restore FileSelect cursor brackets");
+
+        // FileInfo hides leftover Layer-2 cursor brackets even with SetSuppressFileSelectCursor(false).
+        const std::vector<Sm3dlPicaDrawPacket> fileInfoWithBrackets{
+            MakeDraw(Backdrop, Pass::Lower),
+            makeLowerRect({11.0F, 49.0F, 309.0F, 231.0F}),
+            makeLowerRect({10.0F, 30.0F, 138.0F, 158.0F}),
+            makeLowerRect({-8.6F, 2.6F, 170.6F, 47.4F}),
+            makeLowerRect({149.4F, 2.6F, 328.6F, 47.4F}),
+            MakeDraw(Backdrop, Pass::Lower),
+            MakeDraw(FileBackButton, Pass::Lower),
+            leftBracket,
+            rightBracket,
+        };
+        FeedCustomLowerFrame(stream, fileInfoWithBrackets, 4U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, fileInfoWithBrackets, 5U);
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            // 2 upper + paper + Mii + Copy + Erase + back = 7 draws (2 brackets hidden).
+            Require(composer.Scene() == CtrSingleScreenScene::FileInfo && batch.Draws.size() == 7U,
+                    "FileInfo did not hide leftover Layer-2 FileSelect cursor brackets");
+        }
+    }
+
+    // 5. Iris Wipe Gates B & C:
+    //    Gate B: NoteFlatRows preserves bit 7 (c7) in PositionOnly for 8x8 window-border draws
+    //            (both static taint and dynamic MOVA paths) without polluting 64x64 draws.
+    //    Gate C: WinWipeRingC (128x128 off-center square quad during iris) stays pinned to
+    //            WidePlacement = 1, WideCanvasShift = 0.0 instead of flipping 0 -> +/-1.
+    {
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        composer.SetWidescreenFactor(16.0F / 15.0F);
+        Stream stream(composer);
+
+        auto makeC7BorderDraw = [](bool useMova, uint16_t texW, uint16_t texH) {
+            using namespace Asm;
+            Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+            auto& shader = packet.VertexShader;
+            if (!useMova) {
+                shader.Swizzles[0] = Descriptor("xyzw");
+                shader.Swizzles[1] = Descriptor("zw");
+                shader.Program[0] = F1(MUL, R(0), C(7), V(0), 0);
+                shader.Program[1] = F1(ADD, O(0), C(1), R(0), 0);
+                shader.Program[2] = F1(MOV, O(0), C(2), 0, 1);
+                shader.Program[3] = F1(MOV, O(1), R(0), 0, 0);
+                shader.Program[4] = F2(END, 0, 0);
+                shader.ProgramWordCount = 5U;
+                shader.SwizzleWordCount = 2U;
+                shader.FloatUniforms[1] = {0.0F, 0.0F, 0.0F, 0.0F};
+                shader.FloatUniforms[7] = {0.5F, 0.5F, 0.0F, 0.0F};
+            } else {
+                shader.Program[3] = F1(MUL, R(0), C(7), R(0), 1);
+                shader.Program[4] = F1(MOV, R(3), C(1), 0, 1);
+                shader.Program[5] = Mad(O(0), R(0), C(1), R(3), 3);
+                shader.Program[6] = F1(MOV, O(0), C(2), 0, 4);
+                shader.Program[7] = F1(MOV, O(1), R(0), 0, 1);
+                shader.Program[8] = F2(END, 0, 0);
+                shader.ProgramWordCount = 9U;
+                shader.FloatUniforms[7] = {1.0F, 1.0F, 1.0F, 1.0F};
+            }
+            packet.Registers[0x2BD] = 3U;          // o0 (position) + o1 (texcoord0 -> otherRows)
+            packet.Registers[0x051] = 0x1F1F0D0CU; // semantics 12, 13 = TexCoord0 (non-color)
+            packet.Registers[0x080] = 1U;
+            packet.Registers[0x082] = (static_cast<uint32_t>(texW) << 16U) | static_cast<uint32_t>(texH);
+            return packet;
+        };
+
+        std::vector<Sm3dlPicaDrawPacket> courseLower;
+        for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+
+        FeedCustomLowerFrame(stream, courseLower, 0U);
+        (void)fixture.Queue->TakePendingBatch();
+
+        // Gate B: run 64x64 BEFORE 8x8 and AFTER 8x8 for both static and MOVA shaders.
+        const auto static64 = makeC7BorderDraw(false, 64U, 64U);
+        const auto static8 = makeC7BorderDraw(false, 8U, 8U);
+        const auto mova64 = makeC7BorderDraw(true, 64U, 64U);
+        const auto mova8 = makeC7BorderDraw(true, 8U, 8U);
+        FeedCustomLowerFrame(stream, courseLower, 1U, {static64, static8, static64, mova64, mova8, mova64});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            constexpr uint64_t kBit7 = uint64_t{1} << 7U;
+            Require(batch.Draws[2].State.FlatRows.Known && (batch.Draws[2].State.FlatRows.PositionOnly[0] & kBit7) == 0U &&
+                        batch.Draws[3].State.FlatRows.Known && (batch.Draws[3].State.FlatRows.PositionOnly[0] & kBit7) != 0U &&
+                        batch.Draws[4].State.FlatRows.Known && (batch.Draws[4].State.FlatRows.PositionOnly[0] & kBit7) == 0U,
+                    "Gate B static-taint NoteFlatRows failed to preserve c7 exclusively for 8x8 border draws");
+            Require(batch.Draws[5].State.FlatRows.Known && (batch.Draws[5].State.FlatRows.PositionOnly[0] & kBit7) == 0U &&
+                        batch.Draws[6].State.FlatRows.Known && (batch.Draws[6].State.FlatRows.PositionOnly[0] & kBit7) != 0U &&
+                        batch.Draws[7].State.FlatRows.Known && (batch.Draws[7].State.FlatRows.PositionOnly[0] & kBit7) == 0U,
+                    "Gate B MOVA NoteFlatRows failed to preserve c7 exclusively for 8x8 border draws");
+        }
+
+        // Gate C: off-center 128x128 WinWipeRingC square quad (center x = 60 < 133.33).
+        const auto ringCenter = makeUpperTexRect({20.0F, 80.0F, 100.0F, 160.0F}, 128U, 128U, 6U, 1.0F);
+        // Without iris: gets canvas placement anchored to left side (WidePlacement = 2, WideCanvasShift = +1.0).
+        FeedCustomLowerFrame(stream, courseLower, 2U, {ringCenter});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws[2].State.Viewport.WidePlacement == 2U &&
+                        Near(batch.Draws[2].State.Viewport.WideCanvasShift, 1.0F, 1e-3F),
+                    "expected off-center 128x128 quad without iris to anchor to left canvas side");
+        }
+        // With iris (WinWipeRingLT before WinWipeRingC): pinned to WidePlacement = 1, Shift = 0.0!
+        FeedCustomLowerFrame(stream, courseLower, 3U, {MakeIrisDraw(60.0F), ringCenter});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws[3].State.Viewport.WidePlacement == 1U &&
+                        Near(batch.Draws[3].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
+                    "Gate C failed to pin WinWipeRingC (after WinWipeRingLT) to WidePlacement=1, Shift=0");
+        }
+        // Next frame (WinWipeRingC BEFORE WinWipeRingLT, using mPrevUpperIris): STILL pinned to 1 / 0.0!
+        FeedCustomLowerFrame(stream, courseLower, 4U, {ringCenter, MakeIrisDraw(40.0F)});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws[2].State.Viewport.WidePlacement == 1U &&
+                        Near(batch.Draws[2].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
+                    "Gate C failed to pin WinWipeRingC (before WinWipeRingLT) to WidePlacement=1, Shift=0");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -6302,6 +6792,7 @@ int main() {
     TestHideHudComposer();
     TestWorldMapBlueClearRemap();
     TestHardwarePolishComposer();
+    TestRc5Worker2ComposerFixes();
     TestPauseTitleMoves();
     TestUpperIrisHidesLowerPieces();
     TestFarOutsideUpperDraws();

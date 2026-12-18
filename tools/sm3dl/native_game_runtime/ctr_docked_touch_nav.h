@@ -216,8 +216,28 @@ class CtrDockedTouchNav {
                                 kMaskL | kMaskR, consumeNav);
     }
 
+    struct FocusVisual {
+        CtrLowerScreenRect Rect{};
+        Target FocusTarget = Target::None;
+        bool InsetBrackets = false;
+    };
+
+    [[nodiscard]] static constexpr bool TargetUsesInsetBrackets(Target target) noexcept {
+        return target == Target::FileInfoCopy || target == Target::FileInfoErase ||
+               target == Target::FileInfoMii;
+    }
+
     [[nodiscard]] std::optional<CtrLowerScreenRect> ActiveFocusRect() const noexcept {
         return mFocusRect;
+    }
+
+    [[nodiscard]] std::optional<FocusVisual> ActiveFocusVisual() const noexcept {
+        if (!mFocusRect.has_value()) return std::nullopt;
+        return FocusVisual{*mFocusRect, mTarget, TargetUsesInsetBrackets(mTarget)};
+    }
+
+    [[nodiscard]] bool FocusInsetBrackets() const noexcept {
+        return mFocusRect.has_value() && TargetUsesInsetBrackets(mTarget);
     }
 
     [[nodiscard]] float PulseSeconds() const noexcept { return mPulseSeconds; }
@@ -522,7 +542,7 @@ class CtrDockedTouchNav {
         // A/B on every return path so inputs never leak to FileSelect underneath.
         constexpr CtrLowerScreenRect kCopyClipLower{5.0F, 5.0F, 155.0F, 45.0F};
         constexpr CtrLowerScreenRect kEraseClipLower{165.0F, 5.0F, 315.0F, 45.0F};
-        constexpr CtrLowerScreenRect kMiiClipLower{14.0F, 50.0F, 134.0F, 156.0F};
+        constexpr CtrLowerScreenRect kMiiClipLower{32.0F, 63.0F, 113.0F, 144.0F};
         constexpr CtrLowerScreenRect kBackClipLower{2.0F, 193.0F, 49.0F, 238.0F};
 
         bool hasCopy = false;

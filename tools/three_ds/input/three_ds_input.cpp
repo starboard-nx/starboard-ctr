@@ -83,7 +83,8 @@ MotionObservation ConvertSwitchSixAxisMotion(
     const std::array<float, 3>& accelerationG,
     const std::array<float, 3>& angularVelocityTurnsPerSec,
     bool connected,
-    std::uint64_t timestampMicroseconds) noexcept {
+    std::uint64_t timestampMicroseconds,
+    bool handheldUpright) noexcept {
     MotionObservation result;
     if (!connected) {
         return result;
@@ -107,27 +108,46 @@ MotionObservation ConvertSwitchSixAxisMotion(
         gyroMagSq < kMinGyroMagnitudeSquared) {
         return result;
     }
-    // Proper SO(3) rotation (det = +1) mapping Switch Horizon axes
+    // Proper SO(3) rotations (det = +1) mapping Switch Horizon axes
     // (+X right, +Y top edge, +Z out of screen; gravity-down acceleration and
     // right-handed angular velocity in turns/sec) into 3DS HID coordinates:
-    //   3DS X = -Switch X, 3DS Y = +Switch Z, 3DS Z = +Switch Y.
+    //   - Flat controller (Pro Controller / Joy-Con grip):
+    //       3DS X = -Switch X, 3DS Y = +Switch Z, 3DS Z = +Switch Y.
+    //   - Handheld upright (screen facing player, M_flat * R_x(-90 deg)):
+    //       3DS X = -Switch X, 3DS Y = +Switch Y (yaw), 3DS Z = -Switch Z (roll).
     if (accelFinite && accelMagSq >= kMinAccelMagnitudeSquared) {
-        result.Accelerometer = {
-            -accelerationG[0],
-            accelerationG[2],
-            accelerationG[1],
-        };
+        if (handheldUpright) {
+            result.Accelerometer = {
+                -accelerationG[0],
+                accelerationG[1],
+                -accelerationG[2],
+            };
+        } else {
+            result.Accelerometer = {
+                -accelerationG[0],
+                accelerationG[2],
+                accelerationG[1],
+            };
+        }
         result.AccelerometerValid = FiniteVector(result.Accelerometer);
         if (result.AccelerometerValid) {
             result.AccelerometerTimestampMicroseconds = timestampMicroseconds;
         }
     }
     if (gyroFinite) {
-        result.GyroscopeDegreesPerSecond = {
-            -angularVelocityTurnsPerSec[0] * kDegreesPerTurn,
-            angularVelocityTurnsPerSec[2] * kDegreesPerTurn,
-            angularVelocityTurnsPerSec[1] * kDegreesPerTurn,
-        };
+        if (handheldUpright) {
+            result.GyroscopeDegreesPerSecond = {
+                -angularVelocityTurnsPerSec[0] * kDegreesPerTurn,
+                angularVelocityTurnsPerSec[1] * kDegreesPerTurn,
+                -angularVelocityTurnsPerSec[2] * kDegreesPerTurn,
+            };
+        } else {
+            result.GyroscopeDegreesPerSecond = {
+                -angularVelocityTurnsPerSec[0] * kDegreesPerTurn,
+                angularVelocityTurnsPerSec[2] * kDegreesPerTurn,
+                angularVelocityTurnsPerSec[1] * kDegreesPerTurn,
+            };
+        }
         result.GyroscopeValid = FiniteVector(result.GyroscopeDegreesPerSecond);
         if (result.GyroscopeValid) {
             result.GyroscopeTimestampMicroseconds = timestampMicroseconds;
@@ -139,7 +159,8 @@ MotionObservation ConvertSwitchSixAxisMotion(
 MotionObservation AggregateSwitchSixAxisSamples(
     std::span<const SwitchSixAxisRawSample> newestFirst,
     std::uint64_t& lastSamplingNumber,
-    bool advanceSamplingNumber) noexcept {
+    bool advanceSamplingNumber,
+    bool handheldUpright) noexcept {
     if (newestFirst.empty()) {
         return {};
     }
@@ -192,7 +213,7 @@ MotionObservation AggregateSwitchSixAxisSamples(
             static_cast<float>(gyroSum[2] / weightSum),
         };
         const std::uint64_t timestampUs = newestSampleNumber != 0U ? newestSampleNumber * 5000ULL : 0ULL;
-        return ConvertSwitchSixAxisMotion(avgAccel, avgGyro, true, timestampUs);
+        return ConvertSwitchSixAxisMotion(avgAccel, avgGyro, true, timestampUs, handheldUpright);
     }
 
     if (latestConnected != nullptr) {
@@ -202,7 +223,8 @@ MotionObservation AggregateSwitchSixAxisSamples(
             latestConnected->AccelerationG,
             latestConnected->AngularVelocityTurnsPerSec,
             true,
-            timestampUs);
+            timestampUs,
+            handheldUpright);
     }
     return {};
 }

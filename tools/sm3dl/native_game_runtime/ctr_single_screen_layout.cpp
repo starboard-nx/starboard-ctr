@@ -33,7 +33,7 @@ constexpr float kRegionTolerance = 4.0F;
 // --- in a level: known lower-screen regions -----------------------------------
 constexpr CtrLowerScreenRect kCourseLevelLabelRegion{0.0F, 0.0F, 105.0F, 43.0F};
 constexpr CtrLowerScreenRect kCourseStarMedalsRegion{105.0F, 0.0F, 213.0F, 43.0F};
-constexpr CtrLowerScreenRect kCourseLivesRegion{211.0F, 0.0F, 320.0F, 43.0F};
+constexpr CtrLowerScreenRect kCourseLivesRegion{196.0F, 0.0F, 320.0F, 43.0F};
 // Reserve item box. Its caption (105-215 x 110-144) lies inside it and moves
 // with it.
 constexpr CtrLowerScreenRect kCourseReserveItemRegion{78.0F, 49.0F, 242.0F, 215.0F};
@@ -263,9 +263,10 @@ constexpr CtrScreenPoint kFileModeBannerTarget{304.0F, 26.0F};
 // stays in the bottom-left corner, and the card with its Copy/Erase buttons
 // sits on the right half above the copyright line.
 constexpr CtrLowerScreenRect kFileInfoCardRegion{-9.0F, 0.0F, 329.0F, 236.0F};
+constexpr CtrLowerScreenRect kFileInfoZoomRegion{-12.0F, 0.0F, 332.0F, 236.0F};
 constexpr float kFileInfoCardScale = kFileRowsScale;
-constexpr CtrScreenPoint kFileInfoCardLowerCenter{160.0F, 118.0F};
-constexpr CtrScreenPoint kFileInfoCardUpperCenter{297.0F, 110.0F};
+constexpr CtrScreenPoint kFileInfoCardLowerCenter = kFileRowsLowerCenter;
+constexpr CtrScreenPoint kFileInfoCardUpperCenter = kFileRowsUpperCenter;
 constexpr float kFileInfoPaperMinimumWidth = 285.0F;
 constexpr float kFileInfoPaperMinimumHeight = 175.0F;
 constexpr float kFileInfoPaperMaximumHeight = 195.0F;
@@ -418,9 +419,10 @@ constexpr CtrScreenPoint kMapReserveSlotTarget{kHudMarginX, 212.0F};
 // top-right, matched to Lives' icon/digit scale (0.80) and dynamically
 // left-aligned to a shared right-docked stat rail in ctr_single_screen.cpp so
 // Mario sits directly above the Star Medal and × sits directly above ×.
-// Expanded vertically (y 170..256) to catch the enlarged/lifted counter shown
-// on Star-Medal-locked stages; texture filtering rejects MessageFont notices.
-constexpr CtrLowerScreenRect kMapMedalTotalUpperRegion{110.0F, 170.0F, 290.0F, 256.0F};
+// Expanded vertically (y 170..256) and horizontally (x 90..310) to catch
+// 3-digit enlarged/lifted counters shown on Star-Medal-locked stages;
+// texture filtering rejects MessageFont notices.
+constexpr CtrLowerScreenRect kMapMedalTotalUpperRegion{90.0F, 170.0F, 310.0F, 256.0F};
 constexpr float kMapMedalTotalScale = 0.80F;
 constexpr float kMapMedalTotalNormalHeight = 19.6F;
 constexpr float kMapMedalTotalMinHeightNorm = 0.45F;
@@ -593,7 +595,7 @@ constexpr std::array<CtrSingleScreenRegionRule, 1> kTitleRegions{{
      kPausePanelLayer},
 }};
 
-constexpr std::array<CtrSingleScreenRegionRule, 4> kFileSelectRegions{{
+constexpr std::array<CtrSingleScreenRegionRule, 5> kFileSelectRegions{{
     {"file_back", kFileBackButtonRegion,
      Place(kFileBackButtonScale, kFileBackButtonLowerCenter.X, kFileBackButtonLowerCenter.Y,
            kFileBackButtonUpperCenter.X, kFileBackButtonUpperCenter.Y)},
@@ -602,6 +604,9 @@ constexpr std::array<CtrSingleScreenRegionRule, 4> kFileSelectRegions{{
      Place(kFilePromptScale, kFilePromptLowerRight.X, kFilePromptLowerRight.Y, kFilePromptUpperRight.X,
            kFilePromptUpperRight.Y)},
     {"file_rows", kFileRowsRegion,
+     Place(kFileRowsScale, kFileRowsLowerCenter.X, kFileRowsLowerCenter.Y, kFileRowsUpperCenter.X,
+           kFileRowsUpperCenter.Y)},
+    {"file_info_zoom", kFileInfoZoomRegion,
      Place(kFileRowsScale, kFileRowsLowerCenter.X, kFileRowsLowerCenter.Y, kFileRowsUpperCenter.X,
            kFileRowsUpperCenter.Y)},
 }};
@@ -907,7 +912,7 @@ CtrSingleScreenScene ClassifyCtrSingleScreenScene(std::span<const CtrLowerScreen
         // The three file rows.
         const auto fileRow = [](const CtrLowerScreenElement& element) {
             return IsButtonRow(element) && kFileRowsRegion.Contains(element.Bounds, kRegionTolerance) &&
-                   element.Bounds.Left >= kFileRowsRegion.Left + 20.0F;
+                   element.Bounds.Left >= 24.0F && element.Bounds.Bottom <= 208.0F;
         };
         if (std::count_if(elements.begin(), elements.end(), fileRow) >= static_cast<std::ptrdiff_t>(kFileSelectRows)) {
             return CtrSingleScreenScene::FileSelect;
@@ -1344,8 +1349,12 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
     const bool hudFontTexture = (textureWidth == 32U && textureHeight == 256U) ||
                                 (textureWidth == 256U && textureHeight == 32U);
     const bool mapMedalTotalTexture =
-        hudFontTexture || (textureWidth <= 64U && textureHeight <= 64U);
-    const bool messageFontTexture = textureWidth >= 128U && textureHeight >= 128U;
+        hudFontTexture || (textureWidth <= 32U && textureHeight <= 32U);
+    const bool messageFontTexture =
+        (textureWidth == 64U && textureHeight == 64U) ||
+        (textureWidth == 64U && textureHeight == 128U) ||
+        (textureWidth == 128U && textureHeight == 64U) ||
+        (textureWidth >= 128U && textureHeight >= 128U);
     const bool coinEffectTexture = hudFontTexture || (textureWidth == 32U && textureHeight == 32U) ||
                                    (textureWidth == 16U && textureHeight == 16U);
     const bool gyroArrowTexture = (textureWidth == 8U && textureHeight == 16U) ||
@@ -1526,6 +1535,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         placement.Hidden = true;
     } else if ((scene == CtrSingleScreenScene::FileSelect || scene == CtrSingleScreenScene::FileInfo) &&
                kFileLogoUpperRegion.Contains(upperBounds, 0.0F) &&
+               upperBounds.Width() >= 48.0F && upperBounds.Height() >= 18.0F &&
+               std::fabs(upperBounds.CenterX() - kCtrUpperScreenWidth * 0.5F) <= 45.0F &&
                ((upperBounds.Height() <= kFileModeBannerMaxHeight &&
                  upperBounds.Width() <= kFileModeBannerMaxWidth) ||
                 (vertexCount > 6U && upperBounds.Height() <= 90.0F))) {

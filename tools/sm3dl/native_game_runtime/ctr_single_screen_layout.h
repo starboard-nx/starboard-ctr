@@ -356,6 +356,27 @@ struct CtrSingleScreenSceneLayout {
 // alpha 0 to 1 (the title after A, a level's start). The wipe curtain's
 // layers are wider with a 32x32 texture; the world map's 8x64 layer is not one.
 [[nodiscard]] bool IsCtrLowerScreenFadeLayer(const CtrLowerScreenElement& element) noexcept;
+// One of FileSelect's four animated selection cursor corner brackets on
+// Layer >= 2 around the highlighted file row (10..24 px square near a slot's
+// top or bottom edge on the left [34..62] or right [290..326] rim).
+[[nodiscard]] constexpr bool IsCtrFileSelectCursorBracket(const CtrLowerScreenElement& element) noexcept {
+    if (!element.BoundsKnown || element.Layer < 2U) return false;
+    const auto& b = element.Bounds;
+    if (!b.Valid()) return false;
+    const float w = b.Width();
+    const float h = b.Height();
+    if (w < 10.0F || w > 24.0F || h < 10.0F || h > 24.0F) return false;
+    const float cy = b.CenterY();
+    if (cy < 0.0F || cy > 208.0F) return false;
+    const int slot = cy < 72.0F ? 0 : (cy < 136.0F ? 1 : 2);
+    const float slotTop = 8.0F + static_cast<float>(slot) * 64.0F;
+    const float slotBottom = slotTop + 64.0F;
+    const bool nearVertEdge = (b.Top <= slotTop + 20.0F) || (b.Bottom >= slotBottom - 20.0F);
+    if (!nearVertEdge) return false;
+    const bool onLeftEdge = b.Left >= 34.0F && b.Left <= 62.0F;
+    const bool onRightEdge = b.Left >= 290.0F && b.Left <= 326.0F;
+    return onLeftEdge || onRightEdge;
+}
 // The placement of the scene's item box (the rule named reserve_item), if the
 // scene has one: the stored item's 3D model is placed with it.
 [[nodiscard]] const CtrSingleScreenPlacement* CtrSingleScreenReserveItemPlacement(CtrSingleScreenScene scene) noexcept;

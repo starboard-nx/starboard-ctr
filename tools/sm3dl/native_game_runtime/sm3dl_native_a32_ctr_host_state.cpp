@@ -987,6 +987,14 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                     writers.insert(record.Object->SaveJournalWriter);
             mSaveJournal->RetainWriters(writers);
         }
+        // Preserve host-UI applet hooks across savestate restore while clearing
+        // any in-flight interactive MiiSelector modal state.
+        staged.mSoftwareKeyboardHandler = mSoftwareKeyboardHandler;
+        staged.mInteractiveMiiSelectorEnabled = mInteractiveMiiSelectorEnabled;
+        staged.mPendingMiiSelector = false;
+        staged.mPendingMiiSelectorAppletId = 0U;
+        staged.mPendingMiiSelectorParent = 0U;
+        staged.mPendingMiiSelectorRequest = {};
         *this = std::move(staged);
         return true;
     } catch (const std::exception& exception) {

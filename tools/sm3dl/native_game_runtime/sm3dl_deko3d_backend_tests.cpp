@@ -10,6 +10,7 @@
 #include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/gfx_deko3d_ui_plan.h"
+#include "fast/renderer3ds/pica_lighting_program.h"
 #include "sm3dl/renderer/ui_presentation_layout.h"
 #include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_deko3d_scanout_dksh.h"
 
@@ -1600,12 +1601,33 @@ void TestDeko3dLatencyDefaults() {
           "early tail 0 must disable");
 }
 
+void TestLightingProgramPackHashPin() {
+  using namespace Fast::Deko3d;
+  using namespace Fast::Renderer3ds;
+  // Pin every GLSL lighting helper string from pica_lighting_program.h to its
+  // exact v0.2.0 text hash so minor updates cannot silently invalidate users'
+  // precompiled deko3d shader packs.
+  Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingProgramDeclaration) == 0x53E766EBD2740D83ULL,
+          "PicaLightingProgramDeclaration must match v0.2.0 shader pack hash");
+  Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingArithmeticFunctions) == 0xA41B125C37ABF85BULL,
+          "PicaLightingArithmeticFunctions must match v0.2.0 shader pack hash");
+  Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingProgramFunctions) == 0x7E71F1EC4217E37DULL,
+          "PicaLightingProgramFunctions must match v0.2.0 shader pack hash");
+  Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingProgramBody) == 0x80488A0AC190ABCBULL,
+          "PicaLightingProgramBody must match v0.2.0 shader pack hash");
+  Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingUniformProgramFunctions) == 0xA9208332B4130345ULL,
+          "PicaLightingUniformProgramFunctions must match v0.2.0 shader pack hash");
+  Require(ShaderTextKey(ShaderStage::Fragment, PicaLightingUniformProgramBody) == 0x821EA29C6C9EC023ULL,
+          "PicaLightingUniformProgramBody must match v0.2.0 shader pack hash");
+}
+
 int main() {
   TestEarlySubmit();
   TestDeko3dLatencyDefaults();
   TestCompileOrder();
   TestRendererConfigSelection();
   TestShaderPack();
+  TestLightingProgramPackHashPin();
   TestDkshScratch();
   TestCompiledCacheStamp();
   TestCommandGuard();

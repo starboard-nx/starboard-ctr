@@ -303,9 +303,11 @@ bool PicaResources::Init(Device& device) {
         SetTexturePackDetected(mTexturePack);
         mLastTexturePackActive = TexturePackActive();
         if (mTexturePack) {
-            if (mLastTexturePackActive) {
-                EnsureTexturePackConfigured();
-            }
+            // Always index discovered packs asynchronously on the pack worker
+            // even when hd_textures starts Off so Settings > HD texture packs
+            // can list, toggle, and reorder installed packs immediately. No
+            // PNGs are decoded or uploaded until packActive is true.
+            EnsureTexturePackConfigured();
             Log("resources: texture pack %sfrom %s (%s, scale shift %u)", autoDetected ? "(auto) " : "",
                 mTexturePackDir.string().c_str(), mLastTexturePackActive ? "on" : "off",
                 static_cast<unsigned>(mLastTexturePackDownscaleShift));
@@ -434,6 +436,7 @@ void PicaResources::Shutdown() noexcept {
     mTexturePackRuntimeConfigured = false;
     mLastTexturePackActive = false;
     mLastTexturePackDownscaleShift = 0U;
+    mLastTexturePackGeneration = 0U;
     mLastColorTransformRevision = 0U;
     mTexturePackDir.clear();
     SetTexturePackDetected(false);
@@ -446,12 +449,17 @@ void PicaResources::EnsureTexturePackConfigured() {
     if (!mTexturePack || mTexturePackRuntimeConfigured || mTexturePackDir.empty()) {
         return;
     }
+    auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    if (std::ifstream prefsFile(SwitchPath("config/texture_packs")); prefsFile) {
+        const std::string text((std::istreambuf_iterator<char>(prefsFile)), std::istreambuf_iterator<char>());
+        packRuntime.SetPackPreferences(::Sm3dl::Renderer::ParseTexturePackPreferences(text));
+    }
     ::Sm3dl::Renderer::AzaharTexturePackConfiguration configuration;
     configuration.LoadCustomTextures = true;
     configuration.GenerateMipmaps = true;
     configuration.DownscaleShift = TexturePackDownscaleShift();
     configuration.LoadDirectory = mTexturePackDir;
-    ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().Configure(configuration);
+    packRuntime.Configure(configuration);
     mTexturePackRuntimeConfigured = true;
     mLastTexturePackDownscaleShift = configuration.DownscaleShift;
 }
@@ -703,10 +711,14 @@ void PicaResources::BeginFrame(uint64_t frame) {
         Log("resources: HD texture packs toggled %s at frame %llu", packActive ? "on" : "off",
             static_cast<unsigned long long>(frame));
     }
+    auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const uint8_t downscaleShift = TexturePackDownscaleShift();
     if (packActive && downscaleShift != mLastTexturePackDownscaleShift) {
         mLastTexturePackDownscaleShift = downscaleShift;
-        ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetDownscaleShift(downscaleShift);
+        packRuntime.SetDownscaleShift(downscaleShift);
+        if (packRuntime.IsIndexReady() && mLastTexturePackGeneration != 0U) {
+            mLastTexturePackGeneration = packRuntime.PackGeneration();
+        }
         InvalidateTextureL1();
         for (auto it = mTextures.begin(); it != mTextures.end();) {
             if (it->first.IsReplacement) {
@@ -725,6 +737,30 @@ void PicaResources::BeginFrame(uint64_t frame) {
         mStats.TextureBytes = mTextureBytes;
         Log("resources: HD texture pack scale shift changed to %u at frame %llu",
             static_cast<unsigned>(downscaleShift), static_cast<unsigned long long>(frame));
+    }
+    if (packActive && packRuntime.IsIndexReady()) {
+        const uint64_t packGen = packRuntime.PackGeneration();
+        if (mLastTexturePackGeneration != 0U && packGen != mLastTexturePackGeneration) {
+            InvalidateTextureL1();
+            for (auto it = mTextures.begin(); it != mTextures.end();) {
+                if (it->first.IsReplacement) {
+                    mTextureBytes -= std::min(mTextureBytes, it->second.Bytes);
+                    RetireImage(it->second, std::min(it->second.LastUsedFrame, mFrame));
+                    it = mTextures.erase(it);
+                    ++mStats.TexturesEvicted;
+                } else {
+                    if (it->second.ImageSlot != kFallbackColorImage) {
+                        it->second.PackPending = true;
+                        it->second.PackNeedsResolve = true;
+                    }
+                    ++it;
+                }
+            }
+            mStats.TextureBytes = mTextureBytes;
+            Log("resources: HD texture packs reloaded (gen %llu) at frame %llu",
+                static_cast<unsigned long long>(packGen), static_cast<unsigned long long>(frame));
+        }
+        mLastTexturePackGeneration = packGen;
     }
     const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
     if (ct.Active()) {
@@ -1447,7 +1483,7 @@ DkResHandle PicaResources::UploadReplacement(const Renderer3ds::PicaTextureView&
     const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
     ColorTransformMatch ctMatch{};
     if (ct.Active()) {
-        const bool packUsesNewHash = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PackUsesNewHash();
+        const bool packUsesNewHash = replacement.UseNewHash;
         if (ct.NeedsLegacyHash && packUsesNewHash && view.NativeFormat >= 5U) {
             std::vector<uint8_t> nativeBaseRgba;
             const size_t nativeBaseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);

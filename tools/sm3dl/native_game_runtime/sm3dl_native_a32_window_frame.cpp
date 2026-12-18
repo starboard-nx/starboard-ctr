@@ -15,6 +15,7 @@
 #include <fstream>
 #include <locale>
 #include <sstream>
+#include <string_view>
 #include "fast/renderer3ds/pica_surface_debug.h"
 #include "sm3dl_native_room_shadow_shell.h"
 #include "sm3dl_switch_threads.h"
@@ -64,6 +65,10 @@ extern size_t __malloc_max_sbrked_mem __attribute__((weak));
 }
 
 namespace Sm3dlA32Window {
+
+#if defined(__SWITCH__)
+bool SwitchConfigFilePresent(std::string_view name);
+#endif
 
 namespace {
 
@@ -1360,6 +1365,15 @@ bool NativeA32WindowSession::RunFrame() {
   // The settings menu holds the game (config/menu_pause, on): the game's
   // clock is put back, no refresh runs, and the frame shows the picture of
   // the same moment again (the same in-between weight), under the menu.
+  // Open the in-game Switch-styled Mii picker modal when the guest launches
+  // the 3DS APT MiiSelector library applet in interactive mode.
+  if (hostServicesStorage.has_value() &&
+      hostServicesStorage->HasPendingMiiSelector() &&
+      !Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen()) {
+    StarboardCtr::MiiBridge::Refresh();
+    Sm3dlNativeGame::SettingsMenuRuntime::OpenMiiPicker(
+        hostServicesStorage->PendingMiiSelectorRequest());
+  }
   // Asked before the input poll, so the state is the previous frame's: the
   // frame in which the menu opens still runs, the one in which it closes
   // does not.
@@ -1412,6 +1426,8 @@ bool NativeA32WindowSession::RunFrame() {
       Fast::PicaAbCycle::gState.Running.load(std::memory_order_relaxed);
   const bool settingsMenuOpen =
       Sm3dlNativeGame::SettingsMenuRuntime::IsOpen();
+  const bool miiPickerOpen =
+      Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen();
   const bool gpuTimeOn =
       Sm3dlNativeGame::SettingsMenuRuntime::GpuTimeOn();
 #if defined(__SWITCH__)
@@ -1423,6 +1439,10 @@ bool NativeA32WindowSession::RunFrame() {
   if (singleScreenComposerStorage.has_value()) {
     singleScreenComposerStorage->SetHudScale(hudScaleNow);
     singleScreenComposerStorage->SetHideHud(hideHudNow);
+    singleScreenComposerStorage->SetSuppressFileSelectCursor(
+        dockedTouchNav.Active() &&
+        singleScreenComposerStorage->Scene() ==
+            Sm3dlNativeGame::CtrSingleScreenScene::FileSelect);
   }
   if (widescreenFilterStorage.has_value()) {
     widescreenFilterStorage->SetHudScale(hudScaleNow);
@@ -1437,7 +1457,7 @@ bool NativeA32WindowSession::RunFrame() {
       !singleScreenComposerStorage->ScopeOverlayShown() &&
       singleScreenComposerStorage->PiecesPlaced() &&
       Sm3dlNativeGame::SettingsMenuRuntime::ButtonHintsOn() &&
-      !settingsMenuOpen &&
+      !settingsMenuOpen && !miiPickerOpen &&
       singleScreenComposerStorage->HintStrength() > 0.01F) {
     const auto &composer = *singleScreenComposerStorage;
     buttonHintWideFactor = composer.WidescreenFactor();
@@ -1595,14 +1615,13 @@ bool NativeA32WindowSession::RunFrame() {
   }
   const bool hostGuiVisiblePre =
       gui->GetMenuOrMenubarVisible() || gui->GetAnyGuiWindowVisible();
-  const auto dockedFocusRect =
+  const auto dockedFocusVisual =
       (singleScreenComposerStorage.has_value() && !settingsMenuOpen &&
-       !hostGuiVisiblePre)
-          ? dockedTouchNav.ActiveFocusRect()
+       !miiPickerOpen && !hostGuiVisiblePre)
+          ? dockedTouchNav.ActiveFocusVisual()
           : std::nullopt;
   float shortcutHintAlpha = 0.0F;
-  bool shortcutHintTopLeft = false;
-  if (!settingsMenuOpen && !hostGuiVisiblePre &&
+  if (!settingsMenuOpen && !miiPickerOpen && !hostGuiVisiblePre &&
       singleScreenComposerStorage.has_value() &&
       !singleScreenComposerStorage->CutsceneBarsShown()) {
     const auto shortcutScene = singleScreenComposerStorage->Scene();
@@ -1612,11 +1631,6 @@ bool NativeA32WindowSession::RunFrame() {
         shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause) {
       shortcutHintAlpha =
           std::clamp(singleScreenComposerStorage->HintStrength(), 0.0F, 1.0F);
-      // Place in top-left open sky on Title/TitleMenu so bottom-right copyright
-      // text is never covered; keep bottom-right on Pause/MapPause.
-      shortcutHintTopLeft =
-          (shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::Title ||
-           shortcutScene == Sm3dlNativeGame::CtrSingleScreenScene::TitleMenu);
     }
   }
   const bool showMenuShortcutHint = shortcutHintAlpha > 0.01F;
@@ -1645,12 +1659,13 @@ bool NativeA32WindowSession::RunFrame() {
   const bool otherGuiNeeded =
       !preparationScreen.Done() ||
       width != lastGuiWidth || height != lastGuiHeight ||
-      fpsCounterOn || abCycleVisible || settingsMenuOpen || gpuTimeOn ||
+      fpsCounterOn || abCycleVisible || settingsMenuOpen || miiPickerOpen ||
+      gpuTimeOn ||
       ovGuiPre.ModalOpen ||
       cornerBezelGuiNeeded ||
       quickTapPillGuiNeeded ||
       showMenuShortcutHint || prevShowMenuShortcutHint ||
-      dockedFocusRect.has_value() ||
+      dockedFocusVisual.has_value() ||
       Sm3dlNativeGame::SettingsMenuRuntime::HasActiveNotification() ||
       Fast::Sm3dl::DebugMenuOpen() ||
       hostGuiVisiblePre;
@@ -1790,13 +1805,14 @@ bool NativeA32WindowSession::RunFrame() {
   }
   if (guiFrameActive && showMenuShortcutHint) {
     Sm3dlNativeGame::SettingsMenuRuntime::DrawMenuShortcutHint(
-        width, height, shortcutHintAlpha, shortcutHintTopLeft);
+        width, height, shortcutHintAlpha);
   }
-  if (guiFrameActive && dockedFocusRect.has_value()) {
+  if (guiFrameActive && dockedFocusVisual.has_value()) {
     const auto &composer = *singleScreenComposerStorage;
     Sm3dlNativeGame::SettingsMenuRuntime::DrawTouchFocusHighlight(
-        width, height, 400.0F * composer.WidescreenFactor(), *dockedFocusRect,
-        composer.HintStrength(), dockedTouchNav.PulseSeconds());
+        width, height, 400.0F * composer.WidescreenFactor(),
+        dockedFocusVisual->Rect, composer.HintStrength(),
+        dockedFocusVisual->InsetBrackets);
   }
   if (guiFrameActive) {
     Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
@@ -1822,6 +1838,7 @@ bool NativeA32WindowSession::RunFrame() {
   // with '0' disables); on desktop: opt-in via SM3DL_INPUT_FRAME_DELAY=1.
   static const bool inputFrameDelayConfigured = [] {
 #if defined(__SWITCH__)
+    if (!SwitchConfigFilePresent("input_frame_delay")) return true;
     const std::string delayPath =
         StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("input_frame_delay");
     if (std::FILE *file = std::fopen(delayPath.c_str(), "rb")) {
@@ -1954,17 +1971,27 @@ bool NativeA32WindowSession::RunFrame() {
                          lowerScreenCenteredOverlay ? &activeOverlayLayoutPre : nullptr,
                          upperScreenLogicalW,
                          upperScreenLogicalH);
+  if (auto miiResult = Sm3dlNativeGame::SettingsMenuRuntime::ConsumeMiiPickerResult();
+      miiResult.has_value() && hostServicesStorage.has_value()) {
+    hostServicesStorage->CompleteMiiSelector(
+        miiResult->Cancelled,
+        miiResult->Cancelled ? nullptr : &miiResult->Cfsd);
+  }
 #if defined(__SWITCH__)
   if (Sm3dlNativeGame::SettingsMenuRuntime::ConsumeMiiEditorRequest()) {
-    renderStream.Drain();
+    const bool wasAudioMenuPaused = Sm3dlNativeGame::HostAudioMenuPaused();
+    Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+    StarboardCtr::HdRumble::SilenceForBlockingIo();
     StarboardCtr::HdRumble::SetPaused(true);
-    StarboardCtr::HdRumble::TickHostFrame(0.0F);
+    renderStream.Drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(45));
     (void)StarboardCtr::MiiBridge::LaunchSwitchMiiEditor();
     Sm3dlNativeGame::SettingsMenuRuntime::RefreshMiiRows();
     (void)StarboardCtr::MiiBridge::SyncKnownDatabaseFile();
     StarboardCtr::HdRumble::NotifySwitchResume();
     StarboardCtr::HdRumble::SetPaused(
         Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame());
+    Sm3dlNativeGame::SetHostAudioMenuPaused(wasAudioMenuPaused);
     pairCadence.Reset();
     previousHostFrameCost.Valid = false;
     lastPresentationTime = std::chrono::steady_clock::now();
@@ -3785,6 +3812,7 @@ bool NativeA32WindowSession::RunFrame() {
         completedFrameTime);
     if (preparationScreen.Done()) {
 #if defined(__SWITCH__)
+      Sm3dlNativeGame::EndSwitchBootFastLoad();
       WriteSwitchBootStage("preparation_done");
 #endif
       std::fprintf(stderr,
@@ -3976,6 +4004,7 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
   // SM3DL_ZLZR_AS_LR=0.
   static const bool zlZrAsShoulders = [] {
 #if defined(__SWITCH__)
+    if (!SwitchConfigFilePresent("zlzr_as_lr")) return true;
     const std::string zlzrPath =
         StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("zlzr_as_lr");
     if (std::FILE *file = std::fopen(zlzrPath.c_str(), "rb")) {
@@ -4079,12 +4108,16 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
           singleScreenComposerStorage->WidescreenFactor(), idleInput,
           0.0F, true);
     }
+    singleScreenComposerStorage->SetSuppressFileSelectCursor(
+        dockedTouchNav.Active() &&
+        scene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect);
   }
   // The right stick turns the camera in a level on titles that turn it with
   // D-pad left/right (ctr_title_profile.h). Switch: config/rstick_camera
   // containing 0 turns it off; desktop: SM3DL_RSTICK_CAMERA=0.
   static const bool rightStickCamera = [] {
 #if defined(__SWITCH__)
+    if (!SwitchConfigFilePresent("rstick_camera")) return true;
     const std::string rstickPath =
         StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("rstick_camera");
     if (std::FILE *file = std::fopen(rstickPath.c_str(), "rb")) {
@@ -4135,6 +4168,7 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
   // SM3DL_CROUCH_JUMP_BUFFER=0.
   static const bool crouchJumpBuffer = [] {
 #if defined(__SWITCH__)
+    if (!SwitchConfigFilePresent("crouch_jump_buffer")) return true;
     const std::string cjbPath =
         StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("crouch_jump_buffer");
     if (std::FILE *file = std::fopen(cjbPath.c_str(), "rb")) {

@@ -210,7 +210,8 @@ int main() {
         Require(walking.Selected() == 1U, "fresh down press after release steps normally");
     }
 
-    // The combination closes as it opens.
+    // The combination closes as it opens, and holds input until EVERY
+    // constituent button of the combo is released (!AnyComboButtonHeld).
     for (int i = 0; i < 15; ++i) Step(menu, both);
     Require(menu.Open(), "combination opens again");
     Step(menu, none);
@@ -220,7 +221,9 @@ int main() {
     Buttons one;
     one.L3 = true;
     Step(menu, one);
-    Require(!menu.HoldsInput(), "one stick button up: released");
+    Require(menu.HoldsInput(), "one stick button still down after closing: still held");
+    Step(menu, none);
+    Require(!menu.HoldsInput(), "all combo buttons up: released");
 
     // A start override (the fast pack is missing): the row shows off, its
     // bit is turned and touched, nothing is reported as a change.
@@ -1497,6 +1500,223 @@ int main() {
         Require(resets.size() == 1U && m.Find("left_stick_deadzone")->Current == 0 &&
                     m.Find("hide_hud")->Current == 1 && m.Find("fps60_lead")->Current == 1,
                 "ResetAllVisible resets modified deadzone slider to 0% and skips hidden rows");
+    }
+
+    // RC5 polish tests: IsComboHeld, ShortcutComboUsesLRStartSelect,
+    // !AnyComboButtonHeld release wait, Reset Tab vs Reset All,
+    // ShowSystemMiiSettings default, Controls/Camera split, and
+    // button-mapping conflict auto-swap.
+    {
+        // 1. IsComboHeld & ShortcutComboUsesLRStartSelect across all 4 combos.
+        Require(!ShortcutComboUsesLRStartSelect(ShortcutCombo::L3R3),
+                "L3+R3 does not use L/R/Start/Select");
+        Require(ShortcutComboUsesLRStartSelect(ShortcutCombo::LRPlus),
+                "L+R+Plus uses L/R/Start/Select");
+        Require(ShortcutComboUsesLRStartSelect(ShortcutCombo::LRMinus),
+                "L+R+Minus uses L/R/Start/Select");
+        Require(ShortcutComboUsesLRStartSelect(ShortcutCombo::ZlZrMinus),
+                "ZL+ZR+Minus uses L/R/Start/Select");
+
+        {
+            Menu m = MakeMenu();
+            Buttons lrPlus; lrPlus.L = lrPlus.R = lrPlus.Plus = true;
+            Buttons lrMinus; lrMinus.L = lrMinus.R = lrMinus.Minus = true;
+            Buttons zlZrMinus; zlZrMinus.ZL = zlZrMinus.ZR = zlZrMinus.Minus = true;
+
+            m.SetShortcutCombo(ShortcutCombo::L3R3);
+            Require(!m.ShortcutUsesLRStartSelect(), "Menu::ShortcutUsesLRStartSelect false for L3R3");
+            Require(m.IsComboHeld(both) && !m.IsComboHeld(lrPlus), "IsComboHeld matches L3R3 only");
+
+            m.SetShortcutCombo(ShortcutCombo::LRPlus);
+            Require(m.ShortcutUsesLRStartSelect(), "Menu::ShortcutUsesLRStartSelect true for LRPlus");
+            Require(m.IsComboHeld(lrPlus) && !m.IsComboHeld(both), "IsComboHeld matches LRPlus only");
+
+            // Close with L+R+Plus, release L first, then R, then Plus:
+            // HoldsInput must remain true until Plus is also released so Pause never fires!
+            for (int i = 0; i < 15; ++i) Step(m, lrPlus);
+            Require(m.Open(), "LRPlus opens menu");
+            Step(m, none);
+            for (int i = 0; i < 15; ++i) Step(m, lrPlus);
+            Require(!m.Open() && m.HoldsInput(), "LRPlus closes menu and holds pad");
+            Buttons rPlus; rPlus.R = rPlus.Plus = true;
+            Require(!m.IsComboHeld(rPlus) && m.AnyComboButtonHeld(rPlus),
+                    "releasing L clears IsComboHeld while AnyComboButtonHeld stays true");
+            Step(m, rPlus);
+            Require(m.HoldsInput(), "releasing L 1 frame before Plus still holds pad");
+            Buttons justPlus; justPlus.Plus = true;
+            Step(m, justPlus);
+            Require(m.HoldsInput(), "Plus alone still held keeps pad guarded from Pause");
+            Step(m, none);
+            Require(!m.HoldsInput(), "releasing final combo button releases pad");
+
+            m.SetShortcutCombo(ShortcutCombo::LRMinus);
+            Require(m.ShortcutUsesLRStartSelect(), "Menu::ShortcutUsesLRStartSelect true for LRMinus");
+            Require(m.IsComboHeld(lrMinus) && !m.IsComboHeld(lrPlus), "IsComboHeld matches LRMinus only");
+            for (int i = 0; i < 15; ++i) Step(m, lrMinus);
+            Step(m, none);
+            for (int i = 0; i < 15; ++i) Step(m, lrMinus);
+            Require(!m.Open() && m.HoldsInput(), "LRMinus closes menu and holds pad");
+            Buttons justMinus; justMinus.Minus = true;
+            Step(m, justMinus);
+            Require(m.HoldsInput(), "Minus still held after LRMinus close keeps pad held");
+            Step(m, none);
+            Require(!m.HoldsInput(), "releasing Minus releases pad");
+
+            m.SetShortcutCombo(ShortcutCombo::ZlZrMinus);
+            Require(m.ShortcutUsesLRStartSelect(), "Menu::ShortcutUsesLRStartSelect true for ZlZrMinus");
+            Require(m.IsComboHeld(zlZrMinus) && !m.IsComboHeld(lrMinus), "IsComboHeld matches ZlZrMinus only");
+            for (int i = 0; i < 15; ++i) Step(m, zlZrMinus);
+            Step(m, none);
+            for (int i = 0; i < 15; ++i) Step(m, zlZrMinus);
+            Require(!m.Open() && m.HoldsInput(), "ZlZrMinus closes menu and holds pad");
+            Buttons justZr; justZr.ZR = true;
+            Step(m, justZr);
+            Require(m.HoldsInput(), "ZR still held after ZlZrMinus close keeps pad held");
+            Step(m, none);
+            Require(!m.HoldsInput(), "releasing ZR releases pad");
+        }
+
+        // 2. TitleHooks::ShowSystemMiiSettings defaults to false while ShowMiiSettings stays true.
+        {
+            const auto savedHooks = StarboardCtr::GetTitleHooks();
+            Require(savedHooks.ShowMiiSettings, "ShowMiiSettings stays true by default for Mii Picker");
+            Require(!savedHooks.ShowSystemMiiSettings,
+                    "ShowSystemMiiSettings defaults to false to keep System tab uncluttered");
+        }
+
+        // 3. Reset Tab vs Reset All + Controls/Camera split.
+        {
+            std::vector<Row> rows;
+            auto makeBool = [](const char* key, const char* cat, int cur, int defVal) {
+                Row r;
+                r.Key = r.File = r.Label = key;
+                r.Category = cat;
+                r.Values = {{"off", std::nullopt, 0U}, {"on", std::string("1"), 0U}};
+                r.Configured = r.Current = cur;
+                r.DefaultValue = defVal;
+                r.Resettable = true;
+                return r;
+            };
+            rows.push_back(makeBool("fxaa", "Display", 1, 0));
+            rows.push_back(makeBool("distance_fog", "Display", 0, 1));
+            rows.push_back(makeBool("button_hints", "Controls", 0, 1));
+            rows.push_back(makeBool("motion_controls", "Camera", 0, 1));
+            {
+                Row r;
+                r.Key = "reset_all_settings";
+                r.Label = "Reset all settings";
+                r.Category = "System";
+                r.Values = {{"Reset", std::nullopt, 0U}};
+                r.Resettable = false;
+                rows.push_back(std::move(r));
+            }
+            {
+                Row r = makeBool("dev_flag", "Advanced", 1, 0);
+                r.Hidden = true;
+                rows.push_back(std::move(r));
+            }
+
+            Menu m(std::move(rows));
+            Require(m.Categories().size() == 4U &&
+                        m.Categories()[0] == "Display" &&
+                        m.Categories()[1] == "Controls" &&
+                        m.Categories()[2] == "Camera" &&
+                        m.Categories()[3] == "System",
+                    "Controls and Camera are distinct categories alongside Display and System");
+            Require(m.HasResettableInActiveCategory(), "Display has resettable rows");
+
+            // Reset Tab on Display: resets ONLY Display rows, leaves Controls & Camera untouched.
+            const auto tabResets = m.ResetActiveCategory();
+            Require(tabResets.size() == 2U &&
+                        m.Find("fxaa")->Current == 0 &&
+                        m.Find("distance_fog")->Current == 1 &&
+                        m.Find("button_hints")->Current == 0 &&
+                        m.Find("motion_controls")->Current == 0 &&
+                        m.Find("dev_flag")->Current == 1,
+                    "ResetActiveCategory resets only active tab without touching other tabs or hidden rows");
+
+            // System tab with only non-resettable action row reports HasResettableInActiveCategory() == false.
+            m.SelectCategory(3U);
+            Require(!m.HasResettableInActiveCategory(),
+                    "action-only System tab reports HasResettableInActiveCategory == false");
+
+            // Reset All resets every visible resettable row across Controls & Camera while skipping hidden rows.
+            const auto allResets = m.ResetAllVisible();
+            Require(allResets.size() == 2U &&
+                        m.Find("button_hints")->Current == 1 &&
+                        m.Find("motion_controls")->Current == 1 &&
+                        m.Find("dev_flag")->Current == 1,
+                    "ResetAllVisible resets remaining tabs across menu without touching hidden rows");
+
+            // ConfirmModalState supports ConfirmKind::ResetTab distinctly from ResetAll.
+            ConfirmModalState modal;
+            modal.Show(ConfirmKind::ResetTab, "Reset Display",
+                       "Reset all Display settings to defaults?", "Reset tab", true, 0U, 0);
+            Require(modal.Open() && modal.Kind == ConfirmKind::ResetTab && modal.TargetSlotIndex == 0,
+                    "ConfirmModalState stores ConfirmKind::ResetTab with category slot");
+            modal.Close();
+
+            // Camera category disappears automatically when all Camera rows are hidden.
+            Require(m.SetRowHidden("motion_controls", true), "hide sole Camera row");
+            Require(m.Categories().size() == 3U &&
+                        m.Categories()[0] == "Display" &&
+                        m.Categories()[1] == "Controls" &&
+                        m.Categories()[2] == "System",
+                    "empty Camera category is omitted automatically");
+        }
+
+        // 4. Button-mapping conflict auto-swap and preset labels.
+        {
+            Require(std::string(ButtonMappingPresetLabel(ButtonMappingPreset::Default)) == "Default",
+                    "Default preset label");
+            Require(std::string(ButtonMappingPresetLabel(ButtonMappingPreset::Switch3dWorld)) == "Switch / 3D World",
+                    "Switch / 3D World preset label");
+            Require(std::string(ButtonMappingPresetLabel(ButtonMappingPreset::Classic)) == "Classic",
+                    "Classic preset label");
+
+            enum class PadBtn : int { None = -1, A = 0, B, X, Y, L, R, ZL, ZR, L3, R3 };
+            std::array<PadBtn, 8> bindings = {
+                PadBtn::A, PadBtn::B, PadBtn::X, PadBtn::Y,
+                PadBtn::L, PadBtn::R, PadBtn::ZL, PadBtn::ZR,
+            };
+
+            // Binding L (index 4) to ZL (currently at index 6) auto-swaps index 6 -> L!
+            const auto swap1 = RebindWithAutoSwap(bindings, 4U, PadBtn::ZL, PadBtn::None);
+            Require(swap1.has_value() && *swap1 == 6U &&
+                        bindings[4U] == PadBtn::ZL && bindings[6U] == PadBtn::L,
+                    "RebindWithAutoSwap swaps conflicting button automatically");
+
+            // Binding R (index 5) to unbound L3 binds cleanly with no swap.
+            const auto swap2 = RebindWithAutoSwap(bindings, 5U, PadBtn::L3, PadBtn::None);
+            Require(!swap2.has_value() && bindings[5U] == PadBtn::L3 && bindings[7U] == PadBtn::ZR,
+                    "RebindWithAutoSwap binds unused button without disturbing other actions");
+
+            // Self-rebind and None/out-of-range are safe no-ops.
+            Require(!RebindWithAutoSwap(bindings, 4U, PadBtn::ZL, PadBtn::None).has_value(),
+                    "RebindWithAutoSwap ignores self-rebind");
+            Require(!RebindWithAutoSwap(bindings, 4U, PadBtn::None, PadBtn::None).has_value() &&
+                        bindings[4U] == PadBtn::ZL,
+                    "RebindWithAutoSwap ignores None button");
+            Require(!RebindWithAutoSwap(bindings, 99U, PadBtn::A, PadBtn::None).has_value(),
+                    "RebindWithAutoSwap ignores out-of-range index");
+
+            // Resetting single button L (index 4 -> default L) auto-swaps index 6 back to ZL!
+            const auto swap3 = RebindWithAutoSwap(bindings, 4U, PadBtn::L, PadBtn::None);
+            Require(swap3.has_value() && *swap3 == 6U &&
+                        bindings[4U] == PadBtn::L && bindings[6U] == PadBtn::ZL,
+                    "single-button reset auto-swaps conflicting action back cleanly");
+
+            // Verify zero duplicates invariant across all 8 bindings.
+            bool hasDuplicate = false;
+            for (size_t i = 0U; i < bindings.size(); ++i) {
+                for (size_t j = i + 1U; j < bindings.size(); ++j) {
+                    if (bindings[i] != PadBtn::None && bindings[i] == bindings[j]) {
+                        hasDuplicate = true;
+                    }
+                }
+            }
+            Require(!hasDuplicate, "RebindWithAutoSwap preserves zero-duplicate invariant");
+        }
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

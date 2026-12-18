@@ -434,27 +434,27 @@ void TestFileInfoNavigation() {
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoErase,
                 "held Right must not re-toggle Erase -> Copy");
 
-        // Down from top row focuses the interactive Mii portrait card; A taps (74, 103).
+        // Down from top row focuses the interactive Mii portrait card; A taps (73, 104).
         InputFrame downToMii;
         downToMii.Hid.Buttons = Mask(Button::DpadDown);
         (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, downToMii);
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoMii &&
-                    nav.ActiveFocusRect().has_value(),
-                "Down from top row should focus FileInfoMii");
+                    nav.ActiveFocusRect().has_value() && nav.FocusInsetBrackets(),
+                "Down from top row should focus FileInfoMii with inset brackets");
         const auto expectedMiiRect = CtrPlacedElementPresentedRect(
-            {{14.0F, 50.0F, 134.0F, 156.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
+            {{32.0F, 63.0F, 113.0F, 144.0F}, cardElem.Viewport, "file_info_card", cardElem.PresentedShift},
             1.0F);
         const auto miiFocus = *nav.ActiveFocusRect();
         Require(Near(miiFocus.Left, expectedMiiRect.Left) && Near(miiFocus.Right, expectedMiiRect.Right) &&
                     Near(miiFocus.Top, expectedMiiRect.Top) && Near(miiFocus.Bottom, expectedMiiRect.Bottom) &&
                     miiFocus.Top > expectedCopyRect.Bottom,
-                "FileInfoMii highlight rect must wrap Mii card cleanly below Copy");
+                "FileInfoMii highlight rect must hug the yellow Mii button tightly below Copy");
 
         InputFrame tapMii;
         tapMii.Hid.Buttons = Mask(Button::A);
         Require(nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, tapMii) &&
-                    tapMii.Hid.TouchPressed && tapMii.Hid.TouchX == 74U && tapMii.Hid.TouchY == 103U,
-                "A on FileInfoMii must tap Mii portrait card at (74, 103)");
+                    tapMii.Hid.TouchPressed && tapMii.Hid.TouchX == 73U && tapMii.Hid.TouchY == 104U,
+                "A on FileInfoMii must tap Mii portrait card center at (73, 104)");
         for (int i = 0; i < 3; ++i) {
             InputFrame f;
             (void)nav.Update(CtrSingleScreenScene::FileInfo, placed, 1.0F, f);
@@ -996,6 +996,64 @@ void TestFileInfoPolishAndGuards() {
         (void)nav.Update(CtrSingleScreenScene::FileInfo, noMii, 1.0F, up);
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileInfoErase,
                 "Mii-less FileInfo Up from Back must return to last top button (Erase)");
+    }
+
+    // 5. InsetBrackets / ActiveFocusVisual classification for wide pills/Mii vs small edge buttons.
+    {
+        using T = CtrDockedTouchNav::Target;
+        Require(CtrDockedTouchNav::TargetUsesInsetBrackets(T::FileInfoCopy) &&
+                    CtrDockedTouchNav::TargetUsesInsetBrackets(T::FileInfoErase) &&
+                    CtrDockedTouchNav::TargetUsesInsetBrackets(T::FileInfoMii),
+                "FileInfo Copy, Erase, and Mii must use inset brackets");
+        Require(!CtrDockedTouchNav::TargetUsesInsetBrackets(T::None) &&
+                    !CtrDockedTouchNav::TargetUsesInsetBrackets(T::FileSlot0) &&
+                    !CtrDockedTouchNav::TargetUsesInsetBrackets(T::FileSlot1) &&
+                    !CtrDockedTouchNav::TargetUsesInsetBrackets(T::FileSlot2) &&
+                    !CtrDockedTouchNav::TargetUsesInsetBrackets(T::FileInfoBack) &&
+                    !CtrDockedTouchNav::TargetUsesInsetBrackets(T::AlbumPrev) &&
+                    !CtrDockedTouchNav::TargetUsesInsetBrackets(T::AlbumNext) &&
+                    !CtrDockedTouchNav::TargetUsesInsetBrackets(T::AlbumBack) &&
+                    !CtrDockedTouchNav::TargetUsesInsetBrackets(T::AlbumSave),
+                "FileSelect details, Back, and PhotoAlbum buttons must use outer brackets");
+
+        CtrDockedTouchNav nav;
+        Require(!nav.ActiveFocusVisual().has_value() && !nav.FocusInsetBrackets(),
+                "inactive nav must have no ActiveFocusVisual and FocusInsetBrackets == false");
+
+        // FileSelect slot details icon -> InsetBrackets == false.
+        const auto fileSelect = MakeFileSelectPlaced({true, false, false}, 0);
+        InputFrame left;
+        left.Hid.Buttons = Mask(Button::DpadLeft);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, fileSelect, 1.0F, left);
+        const auto slotVis = nav.ActiveFocusVisual();
+        Require(slotVis.has_value() && slotVis->FocusTarget == T::FileSlot0 && !slotVis->InsetBrackets &&
+                    !nav.FocusInsetBrackets(),
+                "FileSelect slot details focus visual must have InsetBrackets == false");
+
+        // FileInfo Copy -> InsetBrackets == true; Back -> InsetBrackets == false.
+        const auto fullInfo = MakeFileInfoPlaced();
+        InputFrame idle;
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, fullInfo, 1.0F, idle);
+        const auto copyVis = nav.ActiveFocusVisual();
+        Require(copyVis.has_value() && copyVis->FocusTarget == T::FileInfoCopy && copyVis->InsetBrackets &&
+                    nav.FocusInsetBrackets(),
+                "FileInfo Copy focus visual must have InsetBrackets == true");
+
+        InputFrame down1;
+        down1.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, fullInfo, 1.0F, down1);
+        Require(nav.FocusedTarget() == T::FileInfoMii && nav.FocusInsetBrackets(),
+                "FileInfo Mii focus visual must have InsetBrackets == true");
+
+        InputFrame rel;
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, fullInfo, 1.0F, rel);
+        InputFrame down2;
+        down2.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav.Update(CtrSingleScreenScene::FileInfo, fullInfo, 1.0F, down2);
+        const auto backVis = nav.ActiveFocusVisual();
+        Require(backVis.has_value() && backVis->FocusTarget == T::FileInfoBack && !backVis->InsetBrackets &&
+                    !nav.FocusInsetBrackets(),
+                "FileInfo Back focus visual must have InsetBrackets == false");
     }
 }
 

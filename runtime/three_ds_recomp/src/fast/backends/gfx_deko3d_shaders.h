@@ -56,7 +56,7 @@ struct ShaderStoreStats {
 
 class ShaderStore {
   public:
-    static constexpr uint32_t kCodeBytes = 32U << 20;
+    static constexpr uint32_t kCodeBytes = 4U << 20;
 
     bool Init(Device& device);
     void Shutdown() noexcept;

@@ -3,10 +3,13 @@
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_settings_menu_runtime.h"
+#include "starboard_hd_rumble.h"
 #include "fast/renderer3ds/pica_framebuffer_encode.h"
 #include "fast/renderer3ds/pica_guest_extent_snapshot.h"
 
+#include <algorithm>
 #include <optional>
+#include <vector>
 
 namespace Sm3dlA32Window {
 
@@ -23,6 +26,36 @@ Sm3dlNativeGame::CtrSaveJournal *TryGetSaveJournal(Host &host) {
   } else {
     return nullptr;
   }
+}
+
+bool SaveDataSnapshotsEqual(const Sm3dlNativeGame::CtrSaveDataSnapshot &a,
+                            const Sm3dlNativeGame::CtrSaveDataSnapshot &b) {
+  if (a.Present != b.Present || a.FormatText != b.FormatText ||
+      a.Files.size() != b.Files.size()) {
+    return false;
+  }
+  const size_t n = a.Files.size();
+  std::vector<size_t> orderA(n);
+  std::vector<size_t> orderB(n);
+  for (size_t i = 0U; i < n; ++i) {
+    orderA[i] = i;
+    orderB[i] = i;
+  }
+  std::sort(orderA.begin(), orderA.end(), [&](size_t l, size_t r) {
+    return a.Files[l].RelativePath < a.Files[r].RelativePath;
+  });
+  std::sort(orderB.begin(), orderB.end(), [&](size_t l, size_t r) {
+    return b.Files[l].RelativePath < b.Files[r].RelativePath;
+  });
+  for (size_t i = 0U; i < n; ++i) {
+    const auto &fa = a.Files[orderA[i]];
+    const auto &fb = b.Files[orderB[i]];
+    if (fa.RelativePath != fb.RelativePath || fa.Fnv1a64 != fb.Fnv1a64 ||
+        fa.Bytes != fb.Bytes) {
+      return false;
+    }
+  }
+  return true;
 }
 
 } // namespace
@@ -268,6 +301,7 @@ NativeA32WindowSession::FailSave(std::string message) {
 NativeA32WindowSession::SaveStateOutcome
 NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSettings,
                                   const std::string *storedSettings) {
+  StarboardCtr::HdRumble::SilenceForBlockingIo();
   auto &hostServices = *hostServicesStorage;
   auto &frameRatePolicy = *frameRatePolicyStorage;
   auto &process = *processStorage;
@@ -394,9 +428,24 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   }
   Sm3dlNativeGame::HangWatch::Advance();
   Sm3dlNativeGame::NativeA32SavestateIoResult ioResult;
-  if (!Sm3dlNativeGame::SaveNativeA32State(
-          path, savestateCompatibility, runtime, process, hostServices,
-          picaFrontend, submissionQueue, dspHle, &ioResult, &error)) {
+#if defined(__SWITCH__)
+  const bool useAsyncSave =
+      launch.ConvertStatePath.empty() && launch.SavestateActions.empty() &&
+      !launch.SaveStateFrameAvailable;
+  const bool savedOk =
+      useAsyncSave
+          ? Sm3dlNativeGame::SaveNativeA32StateFastStreamingAsync(
+                path, savestateCompatibility, runtime, process, hostServices,
+                picaFrontend, submissionQueue, dspHle, &ioResult, &error)
+          : Sm3dlNativeGame::SaveNativeA32State(
+                path, savestateCompatibility, runtime, process, hostServices,
+                picaFrontend, submissionQueue, dspHle, &ioResult, &error);
+#else
+  const bool savedOk = Sm3dlNativeGame::SaveNativeA32State(
+      path, savestateCompatibility, runtime, process, hostServices, picaFrontend,
+      submissionQueue, dspHle, &ioResult, &error);
+#endif
+  if (!savedOk) {
     return FailSave("savestate save failed: " + error);
   }
   Sm3dlNativeGame::HangWatch::Advance();
@@ -415,6 +464,8 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
 
 bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
                                        bool applySettings) {
+  StarboardCtr::HdRumble::SilenceForBlockingIo();
+  Sm3dlNativeGame::SettingsMenuRuntime::CloseMiiPicker();
   auto &hostServices = *hostServicesStorage;
   auto &process = *processStorage;
   auto &submissionQueue = *submissionQueueStorage;
@@ -443,18 +494,28 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
           std::string *hookError) {
         if (validatedRuntime.SaveDataSnapshot.Present && !saveDataDirectory.empty()) {
           Sm3dlNativeGame::HangWatch::Advance();
-          if (!Sm3dlNativeGame::CreateCtrPreloadSaveBackup(
-                  saveDataDirectory, saveJournal, &preloadBackupDir, hookError)) {
-            return false;
+          Sm3dlNativeGame::CtrSaveDataSnapshot currentDiskSnapshot;
+          std::string inspectError;
+          const bool diskAlreadyMatches =
+              Sm3dlNativeGame::CaptureCtrSaveDataSnapshot(
+                  saveDataDirectory, saveJournal, &currentDiskSnapshot,
+                  &inspectError) &&
+              SaveDataSnapshotsEqual(currentDiskSnapshot,
+                                     validatedRuntime.SaveDataSnapshot);
+          if (!diskAlreadyMatches) {
+            if (!Sm3dlNativeGame::CreateCtrPreloadSaveBackup(
+                    saveDataDirectory, saveJournal, &preloadBackupDir, hookError)) {
+              return false;
+            }
+            Sm3dlNativeGame::HangWatch::Advance();
+            if (!Sm3dlNativeGame::ApplyCtrSaveDataSnapshotAtomically(
+                    saveDataDirectory, validatedRuntime.SaveDataSnapshot,
+                    saveJournal, preloadBackupDir, hookError)) {
+              return false;
+            }
+            saveDataApplied = true;
+            Sm3dlNativeGame::HangWatch::Advance();
           }
-          Sm3dlNativeGame::HangWatch::Advance();
-          if (!Sm3dlNativeGame::ApplyCtrSaveDataSnapshotAtomically(
-                  saveDataDirectory, validatedRuntime.SaveDataSnapshot,
-                  saveJournal, preloadBackupDir, hookError)) {
-            return false;
-          }
-          saveDataApplied = true;
-          Sm3dlNativeGame::HangWatch::Advance();
         }
         return true;
       };
@@ -657,6 +718,20 @@ NativeA32WindowSession::SavestateSettingsOwners() const {
 }
 
 void NativeA32WindowSession::ServiceSavestateRequests() {
+  {
+    bool asyncOk = true;
+    std::string asyncErr;
+    if (Sm3dlNativeGame::ConsumeAsyncSavestateCompleted(&asyncOk, &asyncErr)) {
+      if (!asyncOk) {
+        const std::string msg = "Save state failed: " + asyncErr;
+        std::cerr << "sm3dl_native_game: " << msg << '\n';
+        Fast::Sm3dl::PostHostNotice(msg, true);
+        savestateLibrary->Report(false, msg);
+        Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(msg);
+      }
+      Sm3dlNativeGame::SettingsMenuRuntime::RefreshSavestateSlots();
+    }
+  }
   auto request = savestateLibrary->TakeRequest();
   if (!request.has_value()) return;
   const bool interactive = launch.SavestateActions.empty();
@@ -720,6 +795,15 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
                                           : std::optional(request->Path);
   if (!path.has_value()) {
     report(false, "No save state to load yet");
+    return;
+  }
+  // Ensure any in-flight async savestate background write has finalized on
+  // disk (and populated the hot RAM cache) before checking file existence.
+  (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+  bool asyncOk = true;
+  std::string asyncError;
+  if (Sm3dlNativeGame::ConsumeAsyncSavestateCompleted(&asyncOk, &asyncError) && !asyncOk) {
+    report(false, "Save state failed: " + asyncError);
     return;
   }
   std::error_code existsError;

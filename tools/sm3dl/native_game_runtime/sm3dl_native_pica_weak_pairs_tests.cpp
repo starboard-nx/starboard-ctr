@@ -3358,6 +3358,484 @@ int main() {
         }
     }
 
+    // RC5 regression 1: consensus root selection in runPaletteScan.
+    // On rigs where Slot 0 (c25..c27) is a swinging limb (thigh/arm) rather
+    // than the character root, swinging Slot 0 by 30 deg while Spine/Head stay
+    // level must keep rootRelativeActive OFF so Head stays in clean world space
+    // without dropping or twisting; a genuine 90 deg whole-character turn must
+    // still activate rootRelativeActive and preserve the circular arc.
+    {
+        const auto makeTrs = [](std::array<float, 3> axis, float angleDeg,
+                                std::array<float, 3> scale,
+                                std::array<float, 3> trans) {
+            const double len = std::sqrt(double{axis[0]} * axis[0] +
+                                         double{axis[1]} * axis[1] +
+                                         double{axis[2]} * axis[2]);
+            const double ux = axis[0] / len;
+            const double uy = axis[1] / len;
+            const double uz = axis[2] / len;
+            const double rad = static_cast<double>(angleDeg) * 3.14159265358979323846 / 180.0;
+            const double c = std::cos(rad);
+            const double s = std::sin(rad);
+            const double ic = 1.0 - c;
+            const double r[3][3] = {
+                {c + ux * ux * ic, ux * uy * ic - uz * s, ux * uz * ic + uy * s},
+                {uy * ux * ic + uz * s, c + uy * uy * ic, uy * uz * ic - ux * s},
+                {uz * ux * ic - uy * s, uz * uy * ic + ux * s, c + uz * uz * ic},
+            };
+            std::array<std::array<float, 4>, 3> out{};
+            for (size_t row = 0; row < 3U; ++row) {
+                for (size_t col = 0; col < 3U; ++col) {
+                    out[row][col] = static_cast<float>(r[row][col] * scale[col]);
+                }
+                out[row][3] = trans[row];
+            }
+            return out;
+        };
+        const auto mulAffine = [](const std::array<std::array<float, 4>, 3>& a,
+                                  const std::array<std::array<float, 4>, 3>& b) {
+            std::array<std::array<float, 4>, 3> out{};
+            for (size_t r = 0; r < 3U; ++r) {
+                for (size_t c = 0; c < 4U; ++c) {
+                    double v = double(a[r][0]) * b[0][c] +
+                               double(a[r][1]) * b[1][c] +
+                               double(a[r][2]) * b[2][c];
+                    if (c == 3U) v += a[r][3];
+                    out[r][c] = static_cast<float>(v);
+                }
+            }
+            return out;
+        };
+        const auto putMatrix = [](Sm3dlPicaVulkanDrawPlan& plan, size_t baseRow,
+                                  const std::array<std::array<float, 4>, 3>& m) {
+            for (size_t r = 0; r < 3U; ++r) plan.VertexShader.Uniforms.Floats[baseRow + r] = m[r];
+        };
+        auto skinProg = Program(true, true);
+        skinProg->AffineLayout = {};
+        skinProg->ProgramWords = std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 25U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 26U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 27U) << 12U),
+            (0x02U << 26U) | ((0x20U + 86U) << 12U),
+            0x22U << 26U,
+        });
+        const Kind skinned{"rc5 skinned", skinProg, 8U, false};
+
+        // 1A: Slot 0 swings 30 deg while Hip/Spine/Head stay level -> Head must stay level at (5, 30, 0).
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 960U;
+            f1.Sequence = 961U;
+            auto d0 = Draw(1U, 9601U, skinned, 0.0F, 1.0F, 0.0F);
+            auto d1 = Draw(2U, 9601U, skinned, 0.0F, 1.0F, 0.0F);
+            for (size_t r = 0; r < 0x56U; ++r) {
+                d0.VertexShader.Uniforms.Floats[r] = {};
+                d1.VertexShader.Uniforms.Floats[r] = {};
+            }
+            // Slot 0 (LegL1 / ArmL): swings +30 deg around X.
+            putMatrix(d0, 25U, makeTrs({1.0F, 0.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}));
+            putMatrix(d1, 25U, makeTrs({1.0F, 0.0F, 0.0F}, 30.0F, {1.0F, 1.0F, 1.0F}, {10.0F, 0.0F, 0.0F}));
+            // Slot 1 (LegR1 / ArmR): swings -30 deg around X.
+            putMatrix(d0, 28U, makeTrs({1.0F, 0.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}));
+            putMatrix(d1, 28U, makeTrs({1.0F, 0.0F, 0.0F}, -30.0F, {1.0F, 1.0F, 1.0F}, {10.0F, 0.0F, 0.0F}));
+            // Slot 2 (Hip / JointRoot): slight 2 deg yaw.
+            putMatrix(d0, 31U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 10.0F, 0.0F}));
+            putMatrix(d1, 31U, makeTrs({0.0F, 1.0F, 0.0F}, 2.0F, {1.0F, 1.0F, 1.0F}, {10.0F, 10.0F, 0.0F}));
+            // Slot 3 (Spine): slight 1 deg yaw.
+            putMatrix(d0, 34U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 20.0F, 0.0F}));
+            putMatrix(d1, 34U, makeTrs({0.0F, 1.0F, 0.0F}, 1.0F, {1.0F, 1.0F, 1.0F}, {10.0F, 20.0F, 0.0F}));
+            // Slot 4 (Head): stays completely level at y=30, translating x=0->10.
+            putMatrix(d0, 37U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 30.0F, 0.0F}));
+            putMatrix(d1, 37U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {10.0F, 30.0F, 0.0F}));
+            f0.Draws.push_back(std::move(d0));
+            f1.Draws.push_back(std::move(d1));
+
+            SetSm3dlPicaVisualRigidMatrixBlendOverride(1);
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value();
+            const auto& u = sample.Draws[0].VertexUniforms->Floats;
+            Check(ok && Near(u[37][3], 5.0F) && Near(u[38][3], 30.0F) && Near(u[39][3], 0.0F) &&
+                      Near(u[37][0], 1.0F) && Near(u[38][1], 1.0F) && Near(u[39][2], 1.0F),
+                  "RC5 palette root: swinging Slot-0 limb keeps root-relative OFF so Head does not drop or twist");
+        }
+
+        // 1B: Whole-body 90 deg turn WITH swinging Slot-0 limb -> root-relative stays ON.
+        {
+            constexpr float kHeadOffset = 10.0F;
+            const auto body0 = makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {10.0F, 0.0F, 0.0F});
+            const auto body1 = makeTrs({0.0F, 1.0F, 0.0F}, 90.0F, {1.0F, 1.0F, 1.0F}, {20.0F, 0.0F, 0.0F});
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 962U;
+            f1.Sequence = 963U;
+            auto d0 = Draw(1U, 9602U, skinned, 0.0F, 1.0F, 0.0F);
+            auto d1 = Draw(2U, 9602U, skinned, 0.0F, 1.0F, 0.0F);
+            for (size_t r = 0; r < 0x56U; ++r) {
+                d0.VertexShader.Uniforms.Floats[r] = {};
+                d1.VertexShader.Uniforms.Floats[r] = {};
+            }
+            // Slot 0 (LegL1) swings +20 deg locally while whole body turns 90 deg.
+            putMatrix(d0, 25U, mulAffine(body0, makeTrs({1.0F, 0.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F})));
+            putMatrix(d1, 25U, mulAffine(body1, makeTrs({1.0F, 0.0F, 0.0F}, 20.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F})));
+            // Slot 1 (LegR1) swings -20 deg locally.
+            putMatrix(d0, 28U, mulAffine(body0, makeTrs({1.0F, 0.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F})));
+            putMatrix(d1, 28U, mulAffine(body1, makeTrs({1.0F, 0.0F, 0.0F}, -20.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F})));
+            // Slot 2 (Hip): pure body turn.
+            putMatrix(d0, 31U, body0);
+            putMatrix(d1, 31U, body1);
+            // Slot 3 (Spine): pure body turn at +10 Y.
+            putMatrix(d0, 34U, mulAffine(body0, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 10.0F, 0.0F})));
+            putMatrix(d1, 34U, mulAffine(body1, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 10.0F, 0.0F})));
+            // Slot 4 (Head): offset +10 along body X so chord is 7.07 vs arc 10.0.
+            putMatrix(d0, 37U, mulAffine(body0, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {kHeadOffset, 20.0F, 0.0F})));
+            putMatrix(d1, 37U, mulAffine(body1, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {kHeadOffset, 20.0F, 0.0F})));
+            f0.Draws.push_back(std::move(d0));
+            f1.Draws.push_back(std::move(d1));
+
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value();
+            const auto& u = sample.Draws[0].VertexUniforms->Floats;
+            const float dx = u[37][3] - u[31][3];
+            const float dz = u[39][3] - u[33][3];
+            const float headRadius = std::sqrt(dx * dx + dz * dz);
+            Check(ok && std::fabs(headRadius - kHeadOffset) < 1.0e-2F,
+                  "RC5 palette root: whole-body 90 deg turn keeps root-relative ON and follows full arc");
+        }
+        SetSm3dlPicaVisualRigidMatrixBlendOverride(-1);
+    }
+
+    // RC5 regression 2: 2 -> 1 shrink with frame-global c0..c2 drift and world
+    // positions in c25..c27 must diff strictly within Frame 0 so c0..c2 never
+    // masks c25..c27 and the surviving draw pairs with itself (no midpoint teleport).
+    {
+        auto shrinkProg = Program(true, true);
+        shrinkProg->ProgramWords = std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            (0x02U << 26U) | ((0x20U + 0U) << 12U),
+            (0x02U << 26U) | ((0x20U + 1U) << 12U),
+            (0x02U << 26U) | ((0x20U + 2U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 25U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 26U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 27U) << 12U),
+            (0x02U << 26U) | ((0x20U + 86U) << 12U),
+            0x22U << 26U,
+        });
+        const Kind actorKind{"rc5 2-to-1 actor", shrinkProg, 8U, false};
+        const auto makeActor = [&](uint64_t sub, float envDriftX, float worldX, float staleRow) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 9701U, actorKind, 0.0F, 0.0F, 0.0F);
+            auto& f = plan.VertexShader.Uniforms.Floats;
+            f[90] = {1.0F, 0.0F, 0.0F, 0.0F};
+            f[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            f[92] = {0.0F, 0.0F, 1.0F, 0.0F};
+            // Frame-global invertible matrix at c0..c2 (identical within each frame, drifts across frames).
+            f[0] = {1.0F, 0.0F, 0.0F, envDriftX};
+            f[1] = {0.0F, 1.0F, 0.0F, 0.0F};
+            f[2] = {0.0F, 0.0F, 1.0F, 0.0F};
+            // Per-instance world matrix at c25..c27.
+            f[25] = {1.0F, 0.0F, 0.0F, worldX};
+            f[26] = {0.0F, 1.0F, 0.0F, 0.0F};
+            f[27] = {0.0F, 0.0F, 1.0F, 0.0F};
+            // Stale unread distractor row to ensure fallback uniform delta would mis-pair.
+            f[20] = {staleRow, staleRow, staleRow, 1.0F};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 964U;
+        f1.Sequence = 965U;
+        f0.Draws.push_back(makeActor(1U, 5.0F, 100.0F, 9.0F));  // disappearing
+        f0.Draws.push_back(makeActor(2U, 5.0F, 200.0F, -9.0F)); // surviving
+        f1.Draws.push_back(makeActor(11U, 15.0F, 202.0F, 9.0F));
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 1U;
+        const float gotX = sample.Draws[0].VertexUniforms.has_value()
+                               ? sample.Draws[0].VertexUniforms->Floats[25][3]
+                               : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[25][3];
+        Check(ok && stats.StrictOrdinalMatchedDraws == 1U && Near(gotX, 201.0F),
+              "RC5 2->1 shrink: frame-global c0..c2 drift does not mask c25..c27 world position");
+    }
+
+    // RC5 regression 3: swapped extruded 300x Y-scale stencil shadows [L, R] -> [R, L]
+    // with differing zero-translation NormMtx in c3..c5 and world positions in c25..c27,
+    // plus MeasurePairMove jump detection on MOVA-read 300x extruded stencil volumes.
+    {
+        auto shadowProg = Program(true, true);
+        shadowProg->ProgramWords = std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            (0x02U << 26U) | ((0x20U + 3U) << 12U),
+            (0x02U << 26U) | ((0x20U + 4U) << 12U),
+            (0x02U << 26U) | ((0x20U + 5U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 25U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 26U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 27U) << 12U),
+            (0x02U << 26U) | ((0x20U + 86U) << 12U),
+            0x22U << 26U,
+        });
+        const Kind shadowKind{"rc5 extruded shadow", shadowProg, 8U, true};
+        const auto makeShadow = [&](uint64_t sub, uint64_t key, float worldX, float normDeg) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, key, shadowKind, 0.0F, 0.0F, 0.0F);
+            auto& f = plan.VertexShader.Uniforms.Floats;
+            f[90] = {1.0F, 0.0F, 0.0F, 0.0F};
+            f[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            f[92] = {0.0F, 0.0F, 1.0F, 0.0F};
+            // Differing invertible zero-translation NormMtx at c3..c5.
+            const float rad = normDeg * 3.14159265F / 180.0F;
+            const float cs = std::cos(rad);
+            const float sn = std::sin(rad);
+            f[3] = {cs, 0.0F, sn, 0.0F};
+            f[4] = {0.0F, 1.0F, 0.0F, 0.0F};
+            f[5] = {-sn, 0.0F, cs, 0.0F};
+            // Extruded 300x Y-scale world matrix at c25..c27 (read via MOVA).
+            f[25] = {1.0F, 0.0F, 0.0F, worldX};
+            f[26] = {0.0F, 300.0F, 0.0F, 0.0F};
+            f[27] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return plan;
+        };
+        // 3A: Swapped [L, R] -> [R, L] shadow volumes pair L<->L and R<->R.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 966U;
+            f1.Sequence = 967U;
+            f0.Draws.push_back(makeShadow(1U, 9710U, 100.0F, 5.0F));
+            f0.Draws.push_back(makeShadow(2U, 9710U, 200.0F, 25.0F));
+            f1.Draws.push_back(makeShadow(11U, 9710U, 202.0F, 25.0F));
+            f1.Draws.push_back(makeShadow(12U, 9710U, 102.0F, 5.0F));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 2U;
+            const auto posX = [&](size_t idx) {
+                return sample.Draws[idx].VertexUniforms.has_value()
+                           ? sample.Draws[idx].VertexUniforms->Floats[25][3]
+                           : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[25][3];
+            };
+            Check(ok && Near(posX(0), 201.0F) && Near(posX(1), 101.0F),
+                  "RC5 swapped shadows: ignores zero-translation NormMtx and re-pairs L<->L and R<->R via c25..c27");
+        }
+        // 3B: MeasurePairMove sees a 900-unit jump on an extruded 300x Y-scale MOVA-read stencil draw.
+        {
+            const auto makeFrame = [&](uint64_t seq, float shadowX) {
+                Sm3dlPicaVisualFrame fr;
+                fr.Sequence = seq;
+                fr.Draws.push_back(makeShadow(seq * 10U + 1U, 9711U, 50.0F, 0.0F));
+                fr.Draws.push_back(makeShadow(seq * 10U + 2U, 9712U, shadowX, 10.0F));
+                return fr;
+            };
+            const auto fr0 = makeFrame(970U, 250.0F);
+            const auto fr1 = makeFrame(971U, 250.0F);
+            const auto fr2 = makeFrame(972U, 1150.0F);
+            Sm3dlPicaVisualTransitionStats st0, st1;
+            Sm3dlPicaVisualFrameViewSample sp0, sp1;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(fr0, fr1, 0.5F, st0, sp0) &&
+                            AnalyzeAndSampleSm3dlPicaVisualFrameView(fr1, fr2, 0.5F, st1, sp1) &&
+                            sp1.Draws.size() == 2U;
+            const float jumpedX = sp1.Draws[1].VertexUniforms.has_value()
+                                      ? sp1.Draws[1].VertexUniforms->Floats[25][3]
+                                      : sp1.Draws[1].BasePlan->VertexShader.Uniforms.Floats[25][3];
+            Check(ok && Near(jumpedX, 1150.0F),
+                  "RC5 MeasurePairMove: detects 900-unit jump on MOVA-read 300x extruded stencil volume");
+        }
+    }
+
+    // RC5 regression 4: dynamic-VBO ring-buffer WipeRing flat wipe with rotating
+    // DataOffset/VertexOffset/PhysicalBaseAddress promotes out of PipelineOrdinal
+    // and interpolates at alpha=0.5, while PictureFont20 and MessageFont sheets stay excluded.
+    {
+        struct WipeVert {
+            float Pos[3];
+            float Uv[2];
+        };
+        const auto makeDynamicFlat = [&](uint64_t sub, uint64_t key, uint32_t vtxOffset,
+                                         uint32_t dataOffset, uint32_t physBase,
+                                         uint32_t texW, uint32_t texH, uint32_t texAddr,
+                                         float posX, float scaleX, float uniformTx) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 500U;
+            plan.VertexCount = 24U;
+            plan.BaseVertex = 0U;
+            plan.Indexed = false;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.WideCanvasShift = 0.0F;
+            plan.State.VertexInput.PhysicalBaseAddress = physBase;
+            plan.State.VertexInput.VertexOffset = vtxOffset;
+            plan.State.VertexInput.AttributeCount = 2U;
+            plan.State.VertexInput.Loaders[0].PhysicalAddress = physBase + dataOffset;
+            plan.State.VertexInput.Loaders[0].DataOffset = dataOffset;
+            plan.State.VertexInput.Loaders[0].ByteStride = sizeof(WipeVert);
+            plan.State.VertexInput.Loaders[0].ComponentCount = 2U;
+            Sm3dlPicaVulkanVertexBinding vb;
+            vb.Binding = 0U;
+            vb.ByteStride = sizeof(WipeVert);
+            vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+            vb.Bytes.resize(24U * sizeof(WipeVert));
+            for (size_t i = 0; i < 24U; ++i) {
+                WipeVert v{};
+                v.Pos[0] = posX + static_cast<float>(i);
+                v.Pos[1] = static_cast<float>(i) * 2.0F;
+                v.Pos[2] = 0.0F;
+                v.Uv[0] = static_cast<float>(i) / 24.0F;
+                v.Uv[1] = 0.5F;
+                std::memcpy(vb.Bytes.data() + i * sizeof(WipeVert), &v, sizeof(WipeVert));
+            }
+            plan.VertexBindings.push_back(std::move(vb));
+            plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+            plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 12U});
+            if (texAddr != 0U) {
+                Sm3dlPicaVulkanTextureBinding tex;
+                tex.Slot = 0U;
+                tex.State.Enabled = true;
+                tex.State.Width = texW;
+                tex.State.Height = texH;
+                tex.State.PhysicalAddress = texAddr;
+                plan.Textures.push_back(tex);
+            }
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {scaleX, 0.0F, 0.0F, uniformTx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, scaleX, 0.0F, 0.0F};
+            return plan;
+        };
+
+        // 4A: 128x128 MyWipeRing per-vertex animated dynamic VBO -> interpolates at alpha=0.5.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 974U;
+            f1.Sequence = 975U;
+            f0.Draws.push_back(makeDynamicFlat(1U, 9801U, 0U, 0x100U, 0x14000000U,
+                                               128U, 128U, 0x18600000U, 100.0F, 1.0F, 0.0F));
+            f1.Draws.push_back(makeDynamicFlat(11U, 9801U, 24U, 0x480U, 0x14004000U,
+                                               128U, 128U, 0x18600000U, 200.0F, 1.0F, 0.0F));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            float midPosX = -1.0F;
+            if (ok && sample.Draws[0].HasVertexBindingOverrides && !sample.Draws[0].VertexBindings.empty()) {
+                const auto bytes = sample.Draws[0].VertexBindings[0].ResolvedBytes();
+                if (bytes.size() >= sizeof(WipeVert)) {
+                    WipeVert v{};
+                    std::memcpy(&v, bytes.data(), sizeof(WipeVert));
+                    midPosX = v.Pos[0];
+                }
+            }
+            Check(ok && stats.PipelineOrdinalMatchedDraws == 0U && stats.StructuralOrdinalMatchedDraws == 1U &&
+                      Near(midPosX, 150.0F),
+                  "RC5 dynamic WipeRing: ring-buffer DataOffset/VertexOffset change still interpolates at alpha=0.5");
+        }
+
+        // 4B: 8x8 MyBase uniform-row animated dynamic VBO -> interpolates at alpha=0.5.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 976U;
+            f1.Sequence = 977U;
+            f0.Draws.push_back(makeDynamicFlat(1U, 9802U, 0U, 0x100U, 0x14000000U,
+                                               8U, 8U, 0x18610000U, 0.0F, 1.0F, 10.0F));
+            f1.Draws.push_back(makeDynamicFlat(11U, 9802U, 48U, 0x600U, 0x14008000U,
+                                               8U, 8U, 0x18610000U, 0.0F, 1.2F, 110.0F));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            const float midTx = sample.Draws[0].VertexUniforms.has_value()
+                                    ? sample.Draws[0].VertexUniforms->Floats[4][3]
+                                    : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][3];
+            Check(ok && stats.PipelineOrdinalMatchedDraws == 0U && Near(midTx, 60.0F),
+                  "RC5 dynamic 8x8 wipe: ring-buffer offsets rotate and uniform rows still interpolate at alpha=0.5");
+        }
+
+        // 4C: PictureFont20 (32x256) and MessageFont (64x128, non-per-vertex 128x128) stay excluded.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 978U;
+            f1.Sequence = 979U;
+            f0.Draws.push_back(makeDynamicFlat(1U, 9803U, 0U, 0x100U, 0x14000000U,
+                                               32U, 256U, 0x18620000U, 0.0F, 1.0F, 10.0F));
+            f1.Draws.push_back(makeDynamicFlat(11U, 9803U, 24U, 0x300U, 0x14001000U,
+                                               32U, 256U, 0x18620000U, 0.0F, 1.0F, 26.0F));
+            f0.Draws.push_back(makeDynamicFlat(2U, 9804U, 0U, 0x200U, 0x14000000U,
+                                               64U, 128U, 0x18630000U, 0.0F, 1.0F, 10.0F));
+            f1.Draws.push_back(makeDynamicFlat(12U, 9804U, 24U, 0x400U, 0x14001000U,
+                                               64U, 128U, 0x18630000U, 0.0F, 1.0F, 26.0F));
+            f0.Draws.push_back(makeDynamicFlat(3U, 9805U, 0U, 0x300U, 0x14000000U,
+                                               128U, 128U, 0x18640000U, 0.0F, 1.0F, 10.0F));
+            f1.Draws.push_back(makeDynamicFlat(13U, 9805U, 24U, 0x500U, 0x14001000U,
+                                               128U, 128U, 0x18640000U, 0.0F, 1.0F, 26.0F));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 3U;
+            const auto gotTx = [&](size_t idx) {
+                return sample.Draws[idx].VertexUniforms.has_value()
+                           ? sample.Draws[idx].VertexUniforms->Floats[4][3]
+                           : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[4][3];
+            };
+            Check(ok && stats.PipelineOrdinalMatchedDraws == 3U &&
+                      Near(gotTx(0), 26.0F) && Near(gotTx(1), 26.0F) && Near(gotTx(2), 26.0F),
+                  "RC5 dynamic flat wipe: PictureFont20 and MessageFont sheets stay excluded from promotion");
+        }
+    }
+
+    // RC5 regression 5: Course Clear PictureFont20 (32x256) CounterCoin <->
+    // CounterTimeLimit teleport guard. Even with WideCanvasShift == 0 and a
+    // 1.05x scale delta, a (-72, +32) jump must snap to current; UV-row digit
+    // swaps with > 8 px shift also snap; smooth slides without UV change still blend.
+    {
+        const auto makePicFont20 = [&](uint64_t sub, uint64_t key, float scale,
+                                       float tx, float ty, float uvRowVal) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 500U;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.WideCanvasShift = 0.0F;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 32U;
+            tex.State.Height = 256U;
+            tex.State.PhysicalAddress = 0x18700000U;
+            plan.Textures.push_back(tex);
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U) | (uint64_t{1} << 7U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {scale, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, scale, 0.0F, ty};
+            plan.VertexShader.Uniforms.Floats[7] = {uvRowVal, 0.0F, 0.0F, 0.0F};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 980U;
+        f1.Sequence = 981U;
+        // 0: CounterTimeLimit -> CounterCoin (1.05x scale, (-72, +32) jump, WideCanvasShift == 0) -> SNAP.
+        f0.Draws.push_back(makePicFont20(1U, 9901U, 1.0F, 200.0F, 40.0F, 0.25F));
+        f1.Draws.push_back(makePicFont20(11U, 9901U, 1.05F, 128.0F, 72.0F, 0.25F));
+        // 1: PictureFont20 UV-table digit swap with 20 px shift (> 8 px, < 48 px) -> SNAP.
+        f0.Draws.push_back(makePicFont20(2U, 9902U, 1.0F, 100.0F, 40.0F, 0.25F));
+        f1.Draws.push_back(makePicFont20(12U, 9902U, 1.0F, 120.0F, 40.0F, 0.50F));
+        // 2: PictureFont20 smooth 16 px slide without UV swap -> INTERPOLATE.
+        f0.Draws.push_back(makePicFont20(3U, 9903U, 1.0F, 100.0F, 40.0F, 0.25F));
+        f1.Draws.push_back(makePicFont20(13U, 9903U, 1.0F, 116.0F, 40.0F, 0.25F));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 3U;
+        const auto rowW = [&](size_t idx, size_t r) {
+            return sample.Draws[idx].VertexUniforms.has_value()
+                       ? sample.Draws[idx].VertexUniforms->Floats[r][3]
+                       : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[r][3];
+        };
+        Check(ok && Near(rowW(0, 4U), 128.0F) && Near(rowW(0, 5U), 72.0F),
+              "RC5 Course Clear: PictureFont20 1.05x scale (-72, +32) jump snaps to current");
+        Check(ok && Near(rowW(1, 4U), 120.0F),
+              "RC5 Course Clear: PictureFont20 UV digit swap with >8px shift snaps to current");
+        Check(ok && Near(rowW(2, 4U), 108.0F),
+              "RC5 Course Clear: PictureFont20 smooth 16px slide without UV swap still interpolates");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

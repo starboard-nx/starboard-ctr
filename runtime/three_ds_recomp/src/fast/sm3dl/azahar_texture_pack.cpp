@@ -104,10 +104,63 @@ std::string Hex16(uint64_t value) {
     return output.str();
 }
 
+bool IsAsciiSpace(char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+}
+
+std::string_view TrimAscii(std::string_view text) noexcept {
+    size_t begin = 0U;
+    while (begin < text.size() && IsAsciiSpace(text[begin])) {
+        ++begin;
+    }
+    size_t end = text.size();
+    while (end > begin && IsAsciiSpace(text[end - 1U])) {
+        --end;
+    }
+    return text.substr(begin, end - begin);
+}
+
 std::string Lowercase(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
     return value;
+}
+
+std::string LowercaseView(std::string_view value) {
+    return Lowercase(std::string(value));
+}
+
+bool IsIgnoredPackEntryName(std::string_view name) noexcept {
+    return name.empty() || name[0] == '.' || name == "__MACOSX";
+}
+
+bool IsSupportedTextureExtension(std::string_view lowerExt) noexcept {
+    return lowerExt == ".png" || lowerExt == ".dds" || lowerExt == ".ktx";
+}
+
+bool IsTitleIdHexFolder(std::string_view name) noexcept {
+    if (name.size() != 16U) {
+        return false;
+    }
+    for (const char ch : name) {
+        const bool isHex =
+            (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+        if (!isHex) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsBoilerplateAuthor(std::string_view text) {
+    const std::string lower = LowercaseView(TrimAscii(text));
+    return lower.empty() || lower == "citra";
+}
+
+bool IsBoilerplatePackText(std::string_view text) {
+    const std::string lower = LowercaseView(TrimAscii(text));
+    return lower.empty() || lower == "a graphics pack" || lower == "citra" || lower == "pack" ||
+           lower == "custom textures";
 }
 
 std::filesystem::path ResolveDefaultUserDirectory() {
@@ -268,17 +321,56 @@ struct PackState {
     bool SkipMipmaps = false;
     bool FlipPngFiles = true;
     bool UseNewHash = true;
+    std::string Name;
+    std::string Title;
+    std::string Author;
+    std::string Version;
+    std::string Description;
     std::unordered_map<std::string, std::vector<uint64_t>> MappedHashes;
 };
 
-std::filesystem::path FindPackJsonPath(const std::filesystem::path& loadDirectory) {
-    const auto rootPack = loadDirectory / "pack.json";
+std::string ExtractPackDisplayName(std::string_view id, const PackState& packState) {
+    if (!IsBoilerplatePackText(packState.Name)) {
+        return packState.Name;
+    }
+    if (!IsBoilerplatePackText(packState.Title)) {
+        return packState.Title;
+    }
+    if (!IsBoilerplatePackText(packState.Description)) {
+        std::string description = packState.Description;
+        if (!packState.Author.empty()) {
+            const std::string suffix = " by " + packState.Author;
+            if (description.size() > suffix.size() &&
+                LowercaseView(std::string_view(description).substr(description.size() - suffix.size())) ==
+                    LowercaseView(suffix)) {
+                description = std::string(
+                    TrimAscii(std::string_view(description).substr(0U, description.size() - suffix.size())));
+            }
+        }
+        if (!IsBoilerplatePackText(description)) {
+            return description;
+        }
+    }
+    if (id != "." && !IsTitleIdHexFolder(id)) {
+        return std::string(id);
+    }
+    if (!IsBoilerplatePackText(packState.Author)) {
+        return packState.Author + " Texture Pack";
+    }
+    if (id == ".") {
+        return "Base Texture Pack";
+    }
+    return "Texture Pack (" + std::string(id) + ")";
+}
+
+std::optional<std::filesystem::path> FindExistingPackJsonPath(const std::filesystem::path& directory) {
+    const auto rootPack = directory / "pack.json";
     std::error_code ec;
     if (std::filesystem::is_regular_file(rootPack, ec) && !ec) {
         return rootPack;
     }
-    if (!std::filesystem::is_directory(loadDirectory, ec) || ec) {
-        return rootPack;
+    if (!std::filesystem::is_directory(directory, ec) || ec) {
+        return std::nullopt;
     }
     // Many Citra/Azahar HD texture packs are unpacked with their Title ID
     // directory intact (e.g. textures/0004000000054000/pack.json or
@@ -288,11 +380,11 @@ std::filesystem::path FindPackJsonPath(const std::filesystem::path& loadDirector
     std::vector<std::pair<int, std::filesystem::path>> candidates;
     std::error_code scanEc;
     for (std::filesystem::recursive_directory_iterator
-             it(loadDirectory, std::filesystem::directory_options::skip_permission_denied, scanEc),
+             it(directory, std::filesystem::directory_options::skip_permission_denied, scanEc),
          end;
          it != end && !scanEc; it.increment(scanEc)) {
         const std::string name = it->path().filename().string();
-        if (name.empty() || name[0] == '.' || name == "__MACOSX") {
+        if (IsIgnoredPackEntryName(name)) {
             if (it->is_directory(ec)) {
                 it.disable_recursion_pending();
             }
@@ -305,7 +397,7 @@ std::filesystem::path FindPackJsonPath(const std::filesystem::path& loadDirector
             }
             continue;
         }
-        if (it->is_regular_file(ec) && Lowercase(name) == "pack.json") {
+        if (it->is_regular_file(ec) && !ec && Lowercase(name) == "pack.json") {
             candidates.emplace_back(depth, it->path());
         }
     }
@@ -313,7 +405,7 @@ std::filesystem::path FindPackJsonPath(const std::filesystem::path& loadDirector
         std::sort(candidates.begin(), candidates.end());
         return candidates.front().second;
     }
-    return rootPack;
+    return std::nullopt;
 }
 
 PackState ReadPackState(const std::filesystem::path& packPath, std::string* error) {
@@ -336,6 +428,16 @@ PackState ReadPackState(const std::filesystem::path& packPath, std::string* erro
             throw std::runtime_error("pack.json root is not an object");
         }
         state.ConfigurationFound = true;
+        const auto readTrimmedString = [&](const char* key, std::string& destination) {
+            if (const auto value = document.find(key); value != document.end() && value->is_string()) {
+                destination = std::string(TrimAscii(value->get<std::string>()));
+            }
+        };
+        readTrimmedString("name", state.Name);
+        readTrimmedString("title", state.Title);
+        readTrimmedString("author", state.Author);
+        readTrimmedString("version", state.Version);
+        readTrimmedString("description", state.Description);
         if (const auto options = document.find("options"); options != document.end() && options->is_object()) {
             if (const auto value = options->find("skip_mipmap"); value != options->end() && value->is_boolean()) {
                 state.SkipMipmaps = value->get<bool>();
@@ -422,77 +524,325 @@ void EnsureDumpPack(const std::filesystem::path& dumpDirectory, bool useNewHash)
 struct IndexedTexture {
     std::filesystem::path Path;
     bool FlipPngFiles = true;
+    uint32_t Priority = 0U;
+    bool UseNewHash = true;
 };
 
+struct IndexedMaterialEntry {
+    IndexedAzaharPbrMaterial Definition;
+    bool FlipPngFiles = true;
+    bool UseNewHash = true;
+    uint32_t Priority = 0U;
+};
 
-std::unordered_map<uint64_t, IndexedTexture> IndexTexturePack(const std::filesystem::path& loadDirectory,
-                                                              const PackState& pack, size_t& unsupportedFiles,
-                                                              std::unordered_map<uint64_t, IndexedAzaharPbrMaterial>& materials,
-                                                              std::string* error) {
-    std::unordered_map<uint64_t, IndexedTexture> index;
-    unsupportedFiles = 0U;
+struct MultiPackIndexResult {
+    std::vector<AzaharDiscoveredTexturePack> DiscoveredPacks;
+    std::unordered_map<uint64_t, IndexedTexture> ModernIndex;
+    std::unordered_map<uint64_t, IndexedTexture> LegacyIndex;
+    std::unordered_map<uint64_t, IndexedMaterialEntry> Materials;
+    size_t UnsupportedFiles = 0U;
+    bool AnyConfigurationFound = false;
+    bool EffectiveUseNewHash = false;
+    std::string PackWarning;
+};
+
+void CollectFilesRecursive(const std::filesystem::path& directory,
+                           std::vector<std::filesystem::path>& outFiles,
+                           std::string* error) {
+    std::error_code entryEc;
+    std::error_code scanEc;
+    for (std::filesystem::recursive_directory_iterator
+             iterator(directory, std::filesystem::directory_options::skip_permission_denied, scanEc),
+         end;
+         iterator != end && !scanEc; iterator.increment(scanEc)) {
+        const std::string entryName = iterator->path().filename().string();
+        if (IsIgnoredPackEntryName(entryName)) {
+            if (iterator->is_directory(entryEc)) {
+                iterator.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (iterator->is_regular_file(entryEc) && !entryEc) {
+            outFiles.push_back(iterator->path());
+        }
+    }
+    if (scanEc && error != nullptr && error->empty()) {
+        *error = "unable to scan Azahar texture pack: " + scanEc.message();
+    }
+}
+
+bool HasPackAssetFiles(std::span<const std::filesystem::path> files) {
+    for (const auto& path : files) {
+        const std::string lowerName = Lowercase(path.filename().string());
+        if (lowerName.empty() || lowerName[0] == '.') {
+            continue;
+        }
+        if (lowerName.ends_with(".material.json")) {
+            return true;
+        }
+        const std::string lowerExt = Lowercase(path.extension().string());
+        if (IsSupportedTextureExtension(lowerExt)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDirectory,
+                                           const std::vector<AzaharTexturePackPreference>& preferences,
+                                           std::string* error) {
+    MultiPackIndexResult result;
     std::error_code directoryError;
     if (!std::filesystem::exists(loadDirectory, directoryError) || directoryError) {
         if (directoryError && error != nullptr) {
             *error = "unable to inspect Azahar texture pack: " + directoryError.message();
         }
-        return index;
+        return result;
     }
-    std::vector<std::filesystem::path> files;
+    if (!std::filesystem::is_directory(loadDirectory, directoryError) || directoryError) {
+        return result;
+    }
+
+    std::vector<std::filesystem::path> directFiles;
+    std::vector<std::filesystem::path> directDirs;
+    std::optional<std::filesystem::path> rootPackJson;
     std::error_code scanError;
-    for (std::filesystem::recursive_directory_iterator
+    for (std::filesystem::directory_iterator
              iterator(loadDirectory, std::filesystem::directory_options::skip_permission_denied, scanError),
          end;
          iterator != end && !scanError; iterator.increment(scanError)) {
         const std::string entryName = iterator->path().filename().string();
-        if (entryName.empty() || entryName[0] == '.' || entryName == "__MACOSX") {
-            if (iterator->is_directory(directoryError)) {
-                iterator.disable_recursion_pending();
+        if (IsIgnoredPackEntryName(entryName)) {
+            continue;
+        }
+        std::error_code entryEc;
+        if (iterator->is_directory(entryEc) && !entryEc) {
+            directDirs.push_back(iterator->path());
+        } else if (iterator->is_regular_file(entryEc) && !entryEc) {
+            directFiles.push_back(iterator->path());
+            if (!rootPackJson.has_value() && Lowercase(entryName) == "pack.json") {
+                rootPackJson = iterator->path();
             }
-            continue;
-        }
-        if (iterator->is_regular_file()) {
-            files.push_back(iterator->path());
         }
     }
-    if (scanError && error != nullptr) {
-        *error = "unable to scan Azahar texture pack: " + scanError.message();
+    if (scanError) {
+        if (error != nullptr) {
+            *error = "unable to scan Azahar texture pack: " + scanError.message();
+        }
+        return result;
     }
-    std::sort(files.begin(), files.end());
-    materials = IndexAzaharPbrMaterials(loadDirectory, files, pack.MappedHashes);
-    for (const auto& path : files) {
-        const std::string filename = Lowercase(path.filename().string());
-        if (filename.empty() || filename[0] == '.') {
-            continue;
-        }
-        const std::string extension = Lowercase(path.extension().string());
-        if (extension != ".png" && extension != ".dds" && extension != ".ktx") {
-            continue;
-        }
-        if (IsAzaharPbrSidecar(path)) {
-            continue;
+    std::sort(directFiles.begin(), directFiles.end());
+    std::sort(directDirs.begin(), directDirs.end());
+
+    struct PackCandidate {
+        std::string Id;
+        std::filesystem::path Root;
+        std::filesystem::path PackJsonPath;
+        bool HasPackJson = false;
+        std::vector<std::filesystem::path> Files;
+        PackState State;
+        std::vector<std::pair<uint64_t, std::filesystem::path>> UniqueTextures;
+        std::unordered_map<uint64_t, IndexedAzaharPbrMaterial> Materials;
+        size_t UnsupportedFiles = 0U;
+        bool Enabled = true;
+    };
+
+    const auto indexCandidate = [&](PackCandidate& candidate) {
+        if (candidate.HasPackJson) {
+            std::string packErr;
+            candidate.State = ReadPackState(candidate.PackJsonPath, &packErr);
+            if (!packErr.empty() && result.PackWarning.empty()) {
+                result.PackWarning = std::move(packErr);
+            }
+        } else {
+            // Azahar no-pack legacy defaults.
+            candidate.State.SkipMipmaps = true;
+            candidate.State.FlipPngFiles = true;
+            candidate.State.UseNewHash = false;
         }
 
-        std::vector<uint64_t> hashes;
-        if (const auto mapped = pack.MappedHashes.find(filename); mapped != pack.MappedHashes.end()) {
-            hashes = mapped->second;
+        candidate.Materials = IndexAzaharPbrMaterials(candidate.Root, candidate.Files, candidate.State.MappedHashes);
+        std::unordered_set<uint64_t> seenHashes;
+        for (const auto& path : candidate.Files) {
+            const std::string filename = Lowercase(path.filename().string());
+            if (filename.empty() || filename[0] == '.') {
+                continue;
+            }
+            const std::string extension = Lowercase(path.extension().string());
+            if (!IsSupportedTextureExtension(extension)) {
+                continue;
+            }
+            if (IsAzaharPbrSidecar(path)) {
+                continue;
+            }
+
+            std::vector<uint64_t> hashes;
+            if (const auto mapped = candidate.State.MappedHashes.find(filename);
+                mapped != candidate.State.MappedHashes.end()) {
+                hashes = mapped->second;
+            }
+            if (const auto parsed = ParseAzaharTextureFilenameHash(path);
+                parsed.has_value() && std::find(hashes.begin(), hashes.end(), *parsed) == hashes.end()) {
+                hashes.push_back(*parsed);
+            }
+            if (hashes.empty()) {
+                continue;
+            }
+            if (extension != ".png") {
+                ++candidate.UnsupportedFiles;
+                continue;
+            }
+            for (const uint64_t hash : hashes) {
+                if (seenHashes.insert(hash).second) {
+                    candidate.UniqueTextures.emplace_back(hash, path);
+                }
+            }
         }
-        if (const auto parsed = ParseAzaharTextureFilenameHash(path);
-            parsed.has_value() && std::find(hashes.begin(), hashes.end(), *parsed) == hashes.end()) {
-            hashes.push_back(*parsed);
+    };
+
+    std::vector<PackCandidate> candidates;
+    if (rootPackJson.has_value()) {
+        PackCandidate rootCandidate;
+        rootCandidate.Id = ".";
+        rootCandidate.Root = loadDirectory;
+        rootCandidate.PackJsonPath = *rootPackJson;
+        rootCandidate.HasPackJson = true;
+        rootCandidate.Files = std::move(directFiles);
+
+        std::vector<PackCandidate> childCandidates;
+        for (const auto& childDir : directDirs) {
+            const auto childPackJson = FindExistingPackJsonPath(childDir);
+            if (childPackJson.has_value()) {
+                PackCandidate child;
+                child.Id = childDir.filename().string();
+                child.Root = childDir;
+                child.PackJsonPath = *childPackJson;
+                child.HasPackJson = true;
+                CollectFilesRecursive(childDir, child.Files, error);
+                std::sort(child.Files.begin(), child.Files.end());
+                indexCandidate(child);
+                childCandidates.push_back(std::move(child));
+            } else {
+                CollectFilesRecursive(childDir, rootCandidate.Files, error);
+            }
         }
-        if (hashes.empty()) {
-            continue;
+        std::sort(rootCandidate.Files.begin(), rootCandidate.Files.end());
+        indexCandidate(rootCandidate);
+
+        const bool keepRoot = childCandidates.empty() || !rootCandidate.UniqueTextures.empty() ||
+                              rootCandidate.UnsupportedFiles > 0U || !rootCandidate.Materials.empty();
+        if (keepRoot) {
+            candidates.push_back(std::move(rootCandidate));
         }
-        if (extension != ".png") {
-            ++unsupportedFiles;
-            continue;
+        for (auto& child : childCandidates) {
+            candidates.push_back(std::move(child));
         }
-        for (const uint64_t hash : hashes) {
-            index.try_emplace(hash, IndexedTexture{ path, pack.FlipPngFiles });
+    } else {
+        for (const auto& childDir : directDirs) {
+            std::vector<std::filesystem::path> childFiles;
+            CollectFilesRecursive(childDir, childFiles, error);
+            const auto childPackJson = FindExistingPackJsonPath(childDir);
+            if (childPackJson.has_value() || HasPackAssetFiles(childFiles)) {
+                PackCandidate child;
+                child.Id = childDir.filename().string();
+                child.Root = childDir;
+                if (childPackJson.has_value()) {
+                    child.PackJsonPath = *childPackJson;
+                    child.HasPackJson = true;
+                }
+                std::sort(childFiles.begin(), childFiles.end());
+                child.Files = std::move(childFiles);
+                indexCandidate(child);
+                candidates.push_back(std::move(child));
+            }
+        }
+        if (HasPackAssetFiles(directFiles)) {
+            PackCandidate rootOnly;
+            rootOnly.Id = ".";
+            rootOnly.Root = loadDirectory;
+            rootOnly.HasPackJson = false;
+            rootOnly.Files = std::move(directFiles);
+            indexCandidate(rootOnly);
+            candidates.push_back(std::move(rootOnly));
         }
     }
-    return index;
+
+    if (error != nullptr && !error->empty()) {
+        return result;
+    }
+
+    // Apply user preference order first; remaining discovered packs follow
+    // alphabetically with Enabled = true.
+    std::vector<PackCandidate> ordered;
+    ordered.reserve(candidates.size());
+    std::vector<bool> placed(candidates.size(), false);
+    for (const auto& pref : preferences) {
+        for (size_t idx = 0U; idx < candidates.size(); ++idx) {
+            if (!placed[idx] && candidates[idx].Id == pref.Id) {
+                candidates[idx].Enabled = pref.Enabled;
+                ordered.push_back(std::move(candidates[idx]));
+                placed[idx] = true;
+                break;
+            }
+        }
+    }
+    std::vector<PackCandidate> remaining;
+    for (size_t idx = 0U; idx < candidates.size(); ++idx) {
+        if (!placed[idx]) {
+            candidates[idx].Enabled = true;
+            remaining.push_back(std::move(candidates[idx]));
+        }
+    }
+    std::sort(remaining.begin(), remaining.end(),
+              [](const PackCandidate& a, const PackCandidate& b) { return a.Id < b.Id; });
+    for (auto& pack : remaining) {
+        ordered.push_back(std::move(pack));
+    }
+
+    result.DiscoveredPacks.reserve(ordered.size());
+    bool topPackUsesNewHash = false;
+    bool foundEnabledPack = false;
+    for (size_t idx = 0U; idx < ordered.size(); ++idx) {
+        auto& pack = ordered[idx];
+        const uint32_t priority = static_cast<uint32_t>(idx);
+        result.AnyConfigurationFound |= pack.State.ConfigurationFound;
+
+        AzaharDiscoveredTexturePack info;
+        info.Id = pack.Id;
+        info.DisplayName = ExtractPackDisplayName(pack.Id, pack.State);
+        info.Author = IsBoilerplateAuthor(pack.State.Author) ? std::string{} : pack.State.Author;
+        info.Version = pack.State.Version;
+        info.TextureCount = pack.UniqueTextures.size();
+        info.UseNewHash = pack.State.UseNewHash;
+        info.Enabled = pack.Enabled;
+        result.DiscoveredPacks.push_back(std::move(info));
+
+        if (!pack.Enabled) {
+            continue;
+        }
+        if (!foundEnabledPack) {
+            topPackUsesNewHash = pack.State.UseNewHash;
+            foundEnabledPack = true;
+        }
+        result.UnsupportedFiles += pack.UnsupportedFiles;
+        auto& targetIndex = pack.State.UseNewHash ? result.ModernIndex : result.LegacyIndex;
+        for (const auto& [hash, path] : pack.UniqueTextures) {
+            targetIndex.try_emplace(
+                hash, IndexedTexture{path, pack.State.FlipPngFiles, priority, pack.State.UseNewHash});
+        }
+        for (auto& [hash, material] : pack.Materials) {
+            result.Materials.try_emplace(
+                hash,
+                IndexedMaterialEntry{std::move(material), pack.State.FlipPngFiles, pack.State.UseNewHash, priority});
+        }
+    }
+    if (!foundEnabledPack && !ordered.empty()) {
+        topPackUsesNewHash = ordered.front().State.UseNewHash;
+    }
+    const bool hasModern = !result.ModernIndex.empty();
+    const bool hasLegacy = !result.LegacyIndex.empty();
+    result.EffectiveUseNewHash = hasLegacy ? false : (hasModern ? true : topPackUsesNewHash);
+    return result;
 }
 
 struct StbiImageDeleter {
@@ -607,6 +957,7 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     replacement->PixelContentHash = AzaharCityHash64(*pixels);
 #endif
     replacement->Generation = generation;
+    replacement->UseNewHash = indexed.UseNewHash;
     replacement->Rgba8 = std::move(pixels);
     replacement->ExtraMipsRgba8 = std::move(extraMips);
     replacement->SourcePath = indexed.Path;
@@ -625,10 +976,12 @@ struct LoadJob {
     uint64_t Hash = 0;
     uint64_t Generation = 0;
     bool GenerateMipmaps = false;
+    bool UseNewHash = true;
     uint8_t DownscaleShift = 0U;
     uint16_t NativeWidth = 0U;
     uint16_t NativeHeight = 0U;
     IndexedTexture Texture;
+    bool MaterialFlipPngFiles = true;
     std::optional<IndexedAzaharPbrMaterial> Material;
     AzaharMaterialIdentity Identity;
     std::shared_ptr<std::promise<AzaharImageLoadResult>> EditorImage;
@@ -732,6 +1085,57 @@ std::string MakeAzaharTextureFilename(uint16_t width, uint16_t height, uint64_t 
            std::to_string(nativeFormat) + "_mip" + std::to_string(mipLevel) + ".png";
 }
 
+std::vector<AzaharTexturePackPreference> ParseTexturePackPreferences(std::string_view text) {
+    std::vector<AzaharTexturePackPreference> preferences;
+    std::unordered_set<std::string> seen;
+    size_t pos = 0U;
+    while (pos <= text.size()) {
+        const size_t newline = text.find('\n', pos);
+        const std::string_view rawLine =
+            (newline == std::string_view::npos) ? text.substr(pos) : text.substr(pos, newline - pos);
+        std::string_view line = TrimAscii(rawLine);
+        if (!line.empty() && line.front() != '#') {
+            bool enabled = true;
+            if (line.front() == '-') {
+                enabled = false;
+                line = TrimAscii(line.substr(1U));
+            } else if (line.front() == '+') {
+                enabled = true;
+                line = TrimAscii(line.substr(1U));
+            }
+            if (!line.empty()) {
+                std::string id(line);
+                if (seen.insert(id).second) {
+                    preferences.push_back({std::move(id), enabled});
+                }
+            }
+        }
+        if (newline == std::string_view::npos) {
+            break;
+        }
+        pos = newline + 1U;
+    }
+    return preferences;
+}
+
+std::string SerializeTexturePackPreferences(std::span<const AzaharTexturePackPreference> preferences) {
+    std::string output;
+    std::unordered_set<std::string> seen;
+    for (const auto& pref : preferences) {
+        const std::string_view id = TrimAscii(pref.Id);
+        if (id.empty()) {
+            continue;
+        }
+        if (!seen.emplace(id).second) {
+            continue;
+        }
+        output.push_back(pref.Enabled ? '+' : '-');
+        output.append(id);
+        output.push_back('\n');
+    }
+    return output;
+}
+
 class AzaharTexturePackRuntime::Impl {
   public:
     Impl() { mWorker = std::thread([this] { WorkerMain(); }); }
@@ -750,17 +1154,23 @@ class AzaharTexturePackRuntime::Impl {
         if (mConfigured && configuration == mConfiguration) return;
         mConfiguration = std::move(configuration);
         mConfigured = true;
-        ++mGeneration;
+        BumpGenerationLocked();
         ++mMaterialRevision;
         mPreview.reset();
         mPreviewSeamStatus.clear();
         mIndexReady = false;
         mIndexReadyAtomic.store(false, std::memory_order_release);
+        mHasModernTexturesAtomic.store(false, std::memory_order_release);
+        mHasLegacyTexturesAtomic.store(false, std::memory_order_release);
         mHasIndexedTexturesAtomic.store(false, std::memory_order_release);
-        mIndex.clear();
+        mDiscoveredPacks.clear();
+        mModernIndex.clear();
+        mLegacyIndex.clear();
         mMaterialIndex.clear();
         mReplacementCache.clear();
         mMaterialCache.clear();
+        mPendingLoadGenerations.clear();
+        mPendingMaterialGenerations.clear();
         mFailedLoadHashes.clear();
         mFailedMaterialHashes.clear();
         mDumpedHashes.clear();
@@ -782,7 +1192,7 @@ class AzaharTexturePackRuntime::Impl {
         std::scoped_lock lock(mMutex);
         if (mConfiguration.DownscaleShift == shift) return;
         mConfiguration.DownscaleShift = shift;
-        ++mGeneration;
+        BumpGenerationLocked();
         ++mMaterialRevision;
         mReplacementCache.clear();
         mMaterialCache.clear();
@@ -795,6 +1205,44 @@ class AzaharTexturePackRuntime::Impl {
     uint8_t DownscaleShift() const {
         std::scoped_lock lock(mMutex);
         return mConfiguration.DownscaleShift;
+    }
+
+    void SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {
+        std::vector<AzaharTexturePackPreference> normalized;
+        normalized.reserve(preferences.size());
+        std::unordered_set<std::string> seen;
+        for (auto& pref : preferences) {
+            const std::string_view trimmed = TrimAscii(pref.Id);
+            if (trimmed.empty()) {
+                continue;
+            }
+            std::string id(trimmed);
+            if (seen.insert(id).second) {
+                normalized.push_back({std::move(id), pref.Enabled});
+            }
+        }
+        std::scoped_lock lock(mMutex);
+        if (normalized == mPackPreferences) return;
+        mPackPreferences = std::move(normalized);
+        ReorderDiscoveredPacksLocked();
+        BumpGenerationLocked();
+        ++mMaterialRevision;
+        mReplacementCache.clear();
+        mMaterialCache.clear();
+        mPendingLoadGenerations.clear();
+        mPendingMaterialGenerations.clear();
+        mFailedLoadHashes.clear();
+        mFailedMaterialHashes.clear();
+        if (mConfigured) {
+            mIndexReady = false;
+            mIndexReadyAtomic.store(false, std::memory_order_release);
+            RequestRebuildLocked();
+        }
+    }
+
+    std::vector<AzaharDiscoveredTexturePack> DiscoveredPacks() const {
+        std::scoped_lock lock(mMutex);
+        return mDiscoveredPacks;
     }
 
     void SetHashAliases(std::span<const AzaharTextureHashAlias> aliases) {
@@ -828,13 +1276,24 @@ class AzaharTexturePackRuntime::Impl {
     std::shared_ptr<const AzaharTextureReplacement> ResolveAndMaybeDump(const AzaharTextureRequest& request) {
         WaitForPendingLoads();
         const auto result = ResolveOrQueue(request);
+        if (result.State == AzaharTextureResolveState::Ready) {
+            return result.Replacement;
+        }
+        if (result.State != AzaharTextureResolveState::Pending) {
+            return nullptr;
+        }
         WaitForPendingLoads();
         return PollQueued(result.NativeHash).Replacement;
     }
 
     AzaharTextureResolveResult ResolveOrQueue(const AzaharTextureRequest& request) {
-        bool dumpEnabled, loadEnabled, dumpUsesNewHash, loadUsesNewHash;
-        uint64_t generation;
+        bool dumpEnabled = false;
+        bool loadEnabled = false;
+        bool dumpUsesNewHash = true;
+        bool defaultUseNewHash = true;
+        bool hasModern = false;
+        bool hasLegacy = false;
+        uint64_t generation = 0U;
         std::filesystem::path dumpDirectory;
         {
             std::scoped_lock lock(mMutex);
@@ -843,56 +1302,135 @@ class AzaharTexturePackRuntime::Impl {
             dumpEnabled = mConfiguration.DumpTextures;
             loadEnabled = mConfiguration.LoadCustomTextures;
             dumpUsesNewHash = mDumpUsesNewHash;
-            loadUsesNewHash = mPack.UseNewHash;
+            defaultUseNewHash = mUseNewHash;
+            hasModern = !mModernIndex.empty();
+            hasLegacy = !mLegacyIndex.empty();
             generation = mGeneration;
             if (dumpEnabled) dumpDirectory = mDumpDirectory;
         }
         std::string error;
         std::optional<uint64_t> modern, legacy;
-        const auto hashFor = [&](bool modernMode) {
-            auto& value = modernMode ? modern : legacy;
-            if (!value) value = ComputeAzaharTextureHash(request, modernMode, &error);
-            return *value;
+        const auto computeHash = [&](bool modernMode, std::string* errOut) -> std::optional<uint64_t> {
+            auto& slot = modernMode ? modern : legacy;
+            if (!slot.has_value()) {
+                std::string localError;
+                const uint64_t computed = ComputeAzaharTextureHash(request, modernMode, &localError);
+                if (!localError.empty()) {
+                    if (errOut != nullptr) {
+                        *errOut = std::move(localError);
+                    }
+                    return std::nullopt;
+                }
+                slot = computed;
+            }
+            return slot;
         };
         if (dumpEnabled) {
-            const auto hash = hashFor(dumpUsesNewHash);
-            if (error.empty()) QueueDump(request, hash, generation, dumpDirectory);
+            const auto dumpHash = computeHash(dumpUsesNewHash, &error);
+            if (dumpHash.has_value()) QueueDump(request, *dumpHash, generation, dumpDirectory);
         }
         if (!error.empty()) {
             SetError(std::move(error));
             return {AzaharTextureResolveState::Failed, 0U, nullptr};
         }
-        const auto hash = hashFor(loadUsesNewHash);
-        if (!error.empty()) {
-            SetError(std::move(error));
-            return {AzaharTextureResolveState::Failed, 0U, nullptr};
+        if (!loadEnabled) {
+            const auto hash = computeHash(defaultUseNewHash, &error);
+            if (!error.empty() || !hash.has_value()) {
+                SetError(std::move(error));
+                return {AzaharTextureResolveState::Failed, 0U, nullptr};
+            }
+            return {AzaharTextureResolveState::Disabled, *hash, nullptr, true, defaultUseNewHash};
         }
-        if (!loadEnabled) return {AzaharTextureResolveState::Disabled, hash, nullptr, true, loadUsesNewHash};
-        std::scoped_lock lock(mMutex);
-        if (generation != mGeneration || !mConfiguration.LoadCustomTextures) return {};
-        uint64_t lookupHash = hash;
-        auto indexed = mIndex.find(lookupHash);
-        if (indexed == mIndex.end() && !mHashAliases.empty()) {
-            if (const auto canonical = FindAliasLocked(hash); canonical.has_value()) {
-                indexed = mIndex.find(*canonical);
-                if (indexed != mIndex.end()) {
-                    lookupHash = *canonical;
-                }
+
+        const bool needModern = hasModern || (!hasLegacy && defaultUseNewHash);
+        const bool canLegacy = !(request.NativeFormat >= 5U && request.NativeRgba8.empty());
+        const bool needLegacy = canLegacy && (hasLegacy || (!hasModern && !defaultUseNewHash));
+        if (needModern) {
+            (void)computeHash(true, &error);
+            if (!error.empty()) {
+                SetError(std::move(error));
+                return {AzaharTextureResolveState::Failed, 0U, nullptr};
             }
         }
-        if (indexed == mIndex.end()) return {AzaharTextureResolveState::Missing, hash, nullptr, true, mPack.UseNewHash};
+        if (needLegacy) {
+            std::string legacyError;
+            (void)computeHash(false, &legacyError);
+            if (!legacyError.empty() && !modern.has_value()) {
+                SetError(std::move(legacyError));
+                return {AzaharTextureResolveState::Failed, 0U, nullptr};
+            }
+        }
+
+        std::scoped_lock lock(mMutex);
+        if (generation != mGeneration || !mConfiguration.LoadCustomTextures) return {};
+
+        struct LookupMatch {
+            uint64_t LookupHash = 0U;
+            const IndexedTexture* Indexed = nullptr;
+        };
+        const auto lookupIn = [&](const std::unordered_map<uint64_t, IndexedTexture>& table,
+                                  std::optional<uint64_t> rawHash) -> LookupMatch {
+            if (!rawHash.has_value() || table.empty()) {
+                return {};
+            }
+            if (const auto it = table.find(*rawHash); it != table.end()) {
+                return {*rawHash, &it->second};
+            }
+            if (!mHashAliases.empty()) {
+                if (const auto canonical = FindAliasLocked(*rawHash); canonical.has_value()) {
+                    if (const auto it = table.find(*canonical); it != table.end()) {
+                        return {*canonical, &it->second};
+                    }
+                }
+            }
+            return {};
+        };
+
+        const LookupMatch modernMatch = lookupIn(mModernIndex, modern);
+        const LookupMatch legacyMatch = lookupIn(mLegacyIndex, legacy);
+
+        LookupMatch chosen;
+        if (modernMatch.Indexed != nullptr && legacyMatch.Indexed != nullptr) {
+            chosen = (legacyMatch.Indexed->Priority < modernMatch.Indexed->Priority) ? legacyMatch : modernMatch;
+        } else if (modernMatch.Indexed != nullptr) {
+            chosen = modernMatch;
+        } else if (legacyMatch.Indexed != nullptr) {
+            chosen = legacyMatch;
+        }
+
+        if (chosen.Indexed == nullptr) {
+            if (defaultUseNewHash && modern.has_value()) {
+                return {AzaharTextureResolveState::Missing, *modern, nullptr, true, true};
+            }
+            if (!defaultUseNewHash && legacy.has_value()) {
+                return {AzaharTextureResolveState::Missing, *legacy, nullptr, true, false};
+            }
+            if (modern.has_value()) {
+                return {AzaharTextureResolveState::Missing, *modern, nullptr, true, true};
+            }
+            if (legacy.has_value()) {
+                return {AzaharTextureResolveState::Missing, *legacy, nullptr, true, false};
+            }
+            return {AzaharTextureResolveState::Missing, 0U, nullptr, false, defaultUseNewHash};
+        }
+
+        const uint64_t lookupHash = chosen.LookupHash;
+        const IndexedTexture& chosenTexture = *chosen.Indexed;
         const auto cached = mReplacementCache.find(lookupHash);
-        if ((cached == mReplacementCache.end() || cached->second->Generation != mGeneration) &&
+        if ((cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
+             cached->second->UseNewHash != chosenTexture.UseNewHash ||
+             cached->second->SourcePath != chosenTexture.Path) &&
             !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
-            mPendingLoadGenerations.emplace(lookupHash, mGeneration);
+            mPendingLoadGenerations.emplace(lookupHash, PendingLoadInfo{mGeneration, chosenTexture.UseNewHash});
             LoadJob job;
             job.Hash = lookupHash;
             job.Generation = mGeneration;
             job.GenerateMipmaps = mConfiguration.GenerateMipmaps;
+            job.UseNewHash = chosenTexture.UseNewHash;
             job.DownscaleShift = mConfiguration.DownscaleShift;
             job.NativeWidth = request.Width;
             job.NativeHeight = request.Height;
-            job.Texture = indexed->second;
+            job.Texture = chosenTexture;
             mLoadJobs.push_back(std::move(job));
             ++mPendingLoads;
             mWorkAvailable.notify_one();
@@ -926,21 +1464,30 @@ class AzaharTexturePackRuntime::Impl {
         }
         if (indexed == mMaterialIndex.end()) return {AzaharTextureResolveState::Missing, nullptr};
         const auto cached = mMaterialCache.find(lookupHash);
-        if (!indexed->second.Error.empty()) {
+        if (!indexed->second.Definition.Error.empty()) {
             mFailedMaterialHashes.insert(lookupHash);
         } else if ((cached == mMaterialCache.end() || cached->second->Generation != mGeneration) &&
                    !mFailedMaterialHashes.contains(lookupHash) && !mPendingMaterialGenerations.contains(lookupHash)) {
             LoadJob job;
             job.Hash = lookupHash;
             job.Generation = mGeneration;
+            job.UseNewHash = indexed->second.UseNewHash;
             job.DownscaleShift = mConfiguration.DownscaleShift;
-            job.Texture.FlipPngFiles = mPack.FlipPngFiles;
-            job.Material = indexed->second;
-            job.Identity = {mConfiguration.TitleId, lookupHash, mPack.UseNewHash};
-            if (const auto color = mIndex.find(lookupHash); color != mIndex.end())
+            job.Texture.FlipPngFiles = indexed->second.FlipPngFiles;
+            job.Texture.UseNewHash = indexed->second.UseNewHash;
+            job.Texture.Priority = indexed->second.Priority;
+            job.MaterialFlipPngFiles = indexed->second.FlipPngFiles;
+            job.Material = indexed->second.Definition;
+            job.Identity = {mConfiguration.TitleId, lookupHash, indexed->second.UseNewHash};
+            const auto& colorIndex = indexed->second.UseNewHash ? mModernIndex : mLegacyIndex;
+            if (const auto color = colorIndex.find(lookupHash); color != colorIndex.end()) {
                 job.Texture = color->second;
-            if (!indexed->second.BaseColorTexture.empty())
-                job.Texture.Path = indexed->second.BaseColorTexture;
+            }
+            if (!indexed->second.Definition.BaseColorTexture.empty()) {
+                job.Texture.Path = indexed->second.Definition.BaseColorTexture;
+                job.Texture.FlipPngFiles = indexed->second.FlipPngFiles;
+                job.Texture.UseNewHash = indexed->second.UseNewHash;
+            }
             mPendingMaterialGenerations.emplace(lookupHash, mGeneration);
             mLoadJobs.push_back(std::move(job));
             ++mPendingLoads;
@@ -965,10 +1512,10 @@ class AzaharTexturePackRuntime::Impl {
         AzaharTexturePackStatus status;
         status.DumpTextures = mConfiguration.DumpTextures;
         status.LoadCustomTextures = mConfiguration.LoadCustomTextures;
-        status.PackConfigurationFound = mPack.ConfigurationFound;
-        status.PackUsesNewHash = mPack.UseNewHash;
+        status.PackConfigurationFound = mPackConfigurationFound;
+        status.PackUsesNewHash = mUseNewHash;
         status.Generation = mGeneration;
-        status.IndexedTextures = mIndex.size();
+        status.IndexedTextures = mModernIndex.size() + mLegacyIndex.size();
         status.LoadedTextures = mReplacementCache.size();
         status.DumpedTextures = mDumpedCount;
         status.PendingDumps = mPendingDumps;
@@ -988,6 +1535,9 @@ class AzaharTexturePackRuntime::Impl {
         std::scoped_lock lock(mMutex);
         return mGeneration;
     }
+    uint64_t PackGeneration() const noexcept {
+        return mGenerationAtomic.load(std::memory_order_acquire);
+    }
     bool IsIndexReady() const noexcept {
         return mIndexReadyAtomic.load(std::memory_order_acquire);
     }
@@ -1001,8 +1551,8 @@ class AzaharTexturePackRuntime::Impl {
         std::scoped_lock lock(mMutex);
         std::vector<AzaharMaterialCatalogEntry> result;
         result.reserve(mMaterialIndex.size());
-        for (const auto& [hash, definition] : mMaterialIndex)
-            result.push_back({hash, definition});
+        for (const auto& [hash, entry] : mMaterialIndex)
+            result.push_back({hash, entry.Definition});
         std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.NativeHash < b.NativeHash; });
         return result;
     }
@@ -1049,6 +1599,50 @@ class AzaharTexturePackRuntime::Impl {
     }
 
   private:
+    struct PendingLoadInfo {
+        uint64_t Generation = 0U;
+        bool UseNewHash = true;
+    };
+
+    void BumpGenerationLocked() noexcept {
+        ++mGeneration;
+        mGenerationAtomic.store(mGeneration, std::memory_order_release);
+    }
+
+    void ReorderDiscoveredPacksLocked() {
+        if (mDiscoveredPacks.empty()) {
+            return;
+        }
+        std::vector<AzaharDiscoveredTexturePack> ordered;
+        ordered.reserve(mDiscoveredPacks.size());
+        std::vector<bool> placed(mDiscoveredPacks.size(), false);
+        for (const auto& pref : mPackPreferences) {
+            for (size_t idx = 0U; idx < mDiscoveredPacks.size(); ++idx) {
+                if (!placed[idx] && mDiscoveredPacks[idx].Id == pref.Id) {
+                    mDiscoveredPacks[idx].Enabled = pref.Enabled;
+                    ordered.push_back(std::move(mDiscoveredPacks[idx]));
+                    placed[idx] = true;
+                    break;
+                }
+            }
+        }
+        std::vector<AzaharDiscoveredTexturePack> remaining;
+        for (size_t idx = 0U; idx < mDiscoveredPacks.size(); ++idx) {
+            if (!placed[idx]) {
+                mDiscoveredPacks[idx].Enabled = true;
+                remaining.push_back(std::move(mDiscoveredPacks[idx]));
+            }
+        }
+        std::sort(remaining.begin(), remaining.end(),
+                  [](const AzaharDiscoveredTexturePack& a, const AzaharDiscoveredTexturePack& b) {
+                      return a.Id < b.Id;
+                  });
+        for (auto& pack : remaining) {
+            ordered.push_back(std::move(pack));
+        }
+        mDiscoveredPacks = std::move(ordered);
+    }
+
     std::optional<uint64_t> FindAliasLocked(uint64_t hash) const noexcept {
         if (mHashAliases.empty()) {
             return std::nullopt;
@@ -1067,10 +1661,14 @@ class AzaharTexturePackRuntime::Impl {
     AzaharTextureResolveResult PollLocked(uint64_t hash) const {
         if (!mConfigured || !mConfiguration.LoadCustomTextures) return {};
         if (const auto cached = mReplacementCache.find(hash); cached != mReplacementCache.end())
-            return {AzaharTextureResolveState::Ready, hash, cached->second, true, mPack.UseNewHash};
-        if (mFailedLoadHashes.contains(hash)) return {AzaharTextureResolveState::Failed, hash, nullptr, true, mPack.UseNewHash};
-        if (!mIndexReady || mPendingLoadGenerations.contains(hash)) return {AzaharTextureResolveState::Pending, hash, nullptr, mIndexReady, mPack.UseNewHash};
-        return {AzaharTextureResolveState::Missing, hash, nullptr, true, mPack.UseNewHash};
+            return {AzaharTextureResolveState::Ready, hash, cached->second, true, cached->second->UseNewHash};
+        if (const auto failed = mFailedLoadHashes.find(hash); failed != mFailedLoadHashes.end())
+            return {AzaharTextureResolveState::Failed, hash, nullptr, true, failed->second};
+        if (const auto pending = mPendingLoadGenerations.find(hash); pending != mPendingLoadGenerations.end())
+            return {AzaharTextureResolveState::Pending, hash, nullptr, mIndexReady, pending->second.UseNewHash};
+        if (!mIndexReady)
+            return {AzaharTextureResolveState::Pending, hash, nullptr, false, mUseNewHash};
+        return {AzaharTextureResolveState::Missing, hash, nullptr, true, mUseNewHash};
     }
     void RequestRebuildLocked() {
         ++mRebuildSerial;
@@ -1078,17 +1676,13 @@ class AzaharTexturePackRuntime::Impl {
         mWorkAvailable.notify_one();
     }
     void Rebuild(const AzaharTexturePackConfiguration& configuration, uint64_t serial,
-                 const std::filesystem::path& loadDirectory, const std::filesystem::path& dumpDirectory) {
-        PackState pack;
+                 const std::filesystem::path& loadDirectory, const std::filesystem::path& dumpDirectory,
+                 const std::vector<AzaharTexturePackPreference>& packPreferences) {
+        MultiPackIndexResult indexed;
         bool dumpModern = true;
-        size_t unsupported = 0;
         std::string error;
-        std::unordered_map<uint64_t, IndexedTexture> index;
-        std::unordered_map<uint64_t, IndexedAzaharPbrMaterial> materials;
         try {
-            pack = ReadPackState(FindPackJsonPath(loadDirectory), &error);
-            if (!error.empty()) throw std::runtime_error(error);
-            index = IndexTexturePack(loadDirectory, pack, unsupported, materials, &error);
+            indexed = DiscoverAndIndexPacks(loadDirectory, packPreferences, &error);
             if (!error.empty()) throw std::runtime_error(error);
             if (configuration.DumpTextures) {
                 const auto dumpPack = ReadPackState(dumpDirectory / "pack.json", &error);
@@ -1100,38 +1694,56 @@ class AzaharTexturePackRuntime::Impl {
         std::scoped_lock lock(mMutex);
         mBuilding = false;
         if (serial == mRebuildSerial) {
-            mLastError = error;
+            mLastError = !error.empty() ? error : indexed.PackWarning;
             if (error.empty() || !mIndexReady) {
-                if (!error.empty()) { index.clear(); materials.clear(); }
-                if (mIndexReady && pack.UseNewHash != mPack.UseNewHash) {
+                if (!error.empty()) {
+                    indexed.ModernIndex.clear();
+                    indexed.LegacyIndex.clear();
+                    indexed.Materials.clear();
+                    indexed.DiscoveredPacks.clear();
+                }
+                if (mIndexReady && indexed.EffectiveUseNewHash != mUseNewHash) {
                     mReplacementCache.clear();
                     mMaterialCache.clear();
                 }
-                mPack = std::move(pack);
-                mIndex = std::move(index);
-                mMaterialIndex = std::move(materials);
+                mDiscoveredPacks = std::move(indexed.DiscoveredPacks);
+                mModernIndex = std::move(indexed.ModernIndex);
+                mLegacyIndex = std::move(indexed.LegacyIndex);
+                mMaterialIndex = std::move(indexed.Materials);
+                mPackConfigurationFound = indexed.AnyConfigurationFound;
+                mUseNewHash = indexed.EffectiveUseNewHash;
                 mDumpUsesNewHash = dumpModern;
-                mUnsupportedFiles = unsupported;
+                mUnsupportedFiles = indexed.UnsupportedFiles;
                 mIndexReady = true;
-                mUseNewHashAtomic.store(mPack.UseNewHash, std::memory_order_release);
-                mHasIndexedTexturesAtomic.store(!mIndex.empty(), std::memory_order_release);
+                mHasModernTexturesAtomic.store(!mModernIndex.empty(), std::memory_order_release);
+                mHasLegacyTexturesAtomic.store(!mLegacyIndex.empty(), std::memory_order_release);
+                mHasIndexedTexturesAtomic.store(!mModernIndex.empty() || !mLegacyIndex.empty(),
+                                                std::memory_order_release);
+                mUseNewHashAtomic.store(mUseNewHash, std::memory_order_release);
+                BumpGenerationLocked();
                 mIndexReadyAtomic.store(true, std::memory_order_release);
-                ++mGeneration;
                 mPreviewSeamStatus.clear();
                 ++mMaterialRevision;
                 mFailedLoadHashes.clear();
                 mFailedMaterialHashes.clear();
                 mPendingLoadGenerations.clear();
                 mPendingMaterialGenerations.clear();
-                std::erase_if(mReplacementCache, [&](const auto& entry) { return !mIndex.contains(entry.first); });
-                std::erase_if(mMaterialCache, [&](const auto& entry) { return !mMaterialIndex.contains(entry.first); });
+                std::erase_if(mReplacementCache, [&](const auto& entry) {
+                    const auto& table = entry.second->UseNewHash ? mModernIndex : mLegacyIndex;
+                    const auto it = table.find(entry.first);
+                    return it == table.end() || it->second.Path != entry.second->SourcePath;
+                });
+                std::erase_if(mMaterialCache, [&](const auto& entry) {
+                    const auto it = mMaterialIndex.find(entry.first);
+                    return it == mMaterialIndex.end() || it->second.UseNewHash != entry.second->Identity.UseNewHash;
+                });
                 uint64_t firstError = std::numeric_limits<uint64_t>::max();
                 for (const auto& [hash, material] : mMaterialIndex) {
-                    if (material.Error.empty()) continue;
+                    if (material.Definition.Error.empty()) continue;
                     mFailedMaterialHashes.insert(hash);
                     if (hash <= firstError) {
                         firstError = hash;
-                        mLastError = "PBR material " + Hex16(hash) + ": " + material.Error;
+                        mLastError = "PBR material " + Hex16(hash) + ": " + material.Definition.Error;
                     }
                 }
             }
@@ -1197,8 +1809,9 @@ class AzaharTexturePackRuntime::Impl {
                 for (size_t role = 0; role < decoded->Textures.size(); ++role) {
                     if (job.Material->Textures[role].empty()) continue;
                     decoded->Textures[role] = DecodeReplacement(
-                        {job.Material->Textures[role], job.Texture.FlipPngFiles}, job.Hash, job.Generation, false,
-                        job.DownscaleShift);
+                        {job.Material->Textures[role], job.MaterialFlipPngFiles, job.Texture.Priority,
+                         job.Identity.UseNewHash},
+                        job.Hash, job.Generation, false, job.DownscaleShift);
                 }
                 material = std::move(decoded);
             } else {
@@ -1207,21 +1820,37 @@ class AzaharTexturePackRuntime::Impl {
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);
-        auto& pending = job.Material ? mPendingMaterialGenerations : mPendingLoadGenerations;
-        auto& failed = job.Material ? mFailedMaterialHashes : mFailedLoadHashes;
-        const auto found = pending.find(job.Hash);
-        if (found != pending.end() && found->second == job.Generation) {
-            if (job.Generation == mGeneration && mConfiguration.LoadCustomTextures) {
-                if (material && material->ColorReplacement && job.Material->BaseColorTexture.empty())
-                    mReplacementCache.insert_or_assign(job.Hash, material->ColorReplacement);
-                if (material) mMaterialCache.insert_or_assign(job.Hash, std::move(material));
-                if (replacement) mReplacementCache.insert_or_assign(job.Hash, std::move(replacement));
-                if (!failure.empty()) {
-                    failed.insert(job.Hash);
-                    mLastError = std::move(failure);
+        if (job.Material) {
+            const auto found = mPendingMaterialGenerations.find(job.Hash);
+            if (found != mPendingMaterialGenerations.end() && found->second == job.Generation) {
+                if (job.Generation == mGeneration && mConfiguration.LoadCustomTextures) {
+                    if (material && material->ColorReplacement && job.Material->BaseColorTexture.empty()) {
+                        mReplacementCache.insert_or_assign(job.Hash, material->ColorReplacement);
+                    }
+                    if (material) {
+                        mMaterialCache.insert_or_assign(job.Hash, std::move(material));
+                    }
+                    if (!failure.empty()) {
+                        mFailedMaterialHashes.insert(job.Hash);
+                        mLastError = std::move(failure);
+                    }
                 }
+                mPendingMaterialGenerations.erase(found);
             }
-            pending.erase(found);
+        } else {
+            const auto found = mPendingLoadGenerations.find(job.Hash);
+            if (found != mPendingLoadGenerations.end() && found->second.Generation == job.Generation) {
+                if (job.Generation == mGeneration && mConfiguration.LoadCustomTextures) {
+                    if (replacement) {
+                        mReplacementCache.insert_or_assign(job.Hash, std::move(replacement));
+                    }
+                    if (!failure.empty()) {
+                        mFailedLoadHashes.insert_or_assign(job.Hash, job.UseNewHash);
+                        mLastError = std::move(failure);
+                    }
+                }
+                mPendingLoadGenerations.erase(found);
+            }
         }
         --mPendingLoads;
         mIdle.notify_all();
@@ -1236,6 +1865,7 @@ class AzaharTexturePackRuntime::Impl {
             DumpJob dump;
             AzaharTexturePackConfiguration configuration;
             std::filesystem::path loadDirectory, dumpDirectory;
+            std::vector<AzaharTexturePackPreference> packPreferences;
             uint64_t rebuild = 0;
             bool loading = false;
             {
@@ -1255,6 +1885,7 @@ class AzaharTexturePackRuntime::Impl {
                     configuration = mConfiguration;
                     loadDirectory = mLoadDirectory;
                     dumpDirectory = mDumpDirectory;
+                    packPreferences = mPackPreferences;
                     mRebuildRequested = false;
                     mBuilding = true;
                 } else if (!mLoadJobs.empty()) {
@@ -1273,7 +1904,10 @@ class AzaharTexturePackRuntime::Impl {
                     continue;
                 }
             }
-            if (rebuild != 0) { Rebuild(configuration, rebuild, loadDirectory, dumpDirectory); continue; }
+            if (rebuild != 0) {
+                Rebuild(configuration, rebuild, loadDirectory, dumpDirectory, packPreferences);
+                continue;
+            }
             if (loading) { Load(load); continue; }
             bool written = false;
             std::string failure;
@@ -1301,7 +1935,10 @@ class AzaharTexturePackRuntime::Impl {
     bool mRebuildRequested = false, mBuilding = false;
     std::atomic<bool> mIndexReadyAtomic{false};
     std::atomic<bool> mUseNewHashAtomic{true};
+    std::atomic<bool> mHasModernTexturesAtomic{false};
+    std::atomic<bool> mHasLegacyTexturesAtomic{false};
     std::atomic<bool> mHasIndexedTexturesAtomic{false};
+    std::atomic<uint64_t> mGenerationAtomic{1U};
     std::atomic<bool> mHasHashAliasesAtomic{false};
     std::vector<AzaharTextureHashAlias> mHashAliases;
     uint64_t mGeneration = 1U, mRebuildSerial = 0U;
@@ -1310,14 +1947,20 @@ class AzaharTexturePackRuntime::Impl {
     std::string mPreviewSeamStatus;
     AzaharTexturePackConfiguration mConfiguration;
     std::filesystem::path mLoadDirectory, mDumpDirectory;
-    PackState mPack;
+    std::vector<AzaharTexturePackPreference> mPackPreferences;
+    std::vector<AzaharDiscoveredTexturePack> mDiscoveredPacks;
+    bool mPackConfigurationFound = false;
+    bool mUseNewHash = true;
     bool mDumpUsesNewHash = true;
-    std::unordered_map<uint64_t, IndexedTexture> mIndex;
-    std::unordered_map<uint64_t, IndexedAzaharPbrMaterial> mMaterialIndex;
+    std::unordered_map<uint64_t, IndexedTexture> mModernIndex;
+    std::unordered_map<uint64_t, IndexedTexture> mLegacyIndex;
+    std::unordered_map<uint64_t, IndexedMaterialEntry> mMaterialIndex;
     std::unordered_map<uint64_t, std::shared_ptr<const AzaharTextureReplacement>> mReplacementCache;
     std::unordered_map<uint64_t, std::shared_ptr<const AzaharPbrMaterial>> mMaterialCache;
-    std::unordered_map<uint64_t, uint64_t> mPendingLoadGenerations, mPendingMaterialGenerations;
-    std::unordered_set<uint64_t> mFailedLoadHashes, mFailedMaterialHashes, mDumpedHashes;
+    std::unordered_map<uint64_t, PendingLoadInfo> mPendingLoadGenerations;
+    std::unordered_map<uint64_t, uint64_t> mPendingMaterialGenerations;
+    std::unordered_map<uint64_t, bool> mFailedLoadHashes;
+    std::unordered_set<uint64_t> mFailedMaterialHashes, mDumpedHashes;
     std::deque<LoadJob> mLoadJobs;
     std::deque<DumpJob> mDumpJobs;
     size_t mPendingLoads = 0U, mPendingDumps = 0U, mDumpedCount = 0U, mUnsupportedFiles = 0U;
@@ -1348,6 +1991,14 @@ void AzaharTexturePackRuntime::SetDownscaleShift(uint8_t shift) {
 
 uint8_t AzaharTexturePackRuntime::DownscaleShift() const {
     return mImpl->DownscaleShift();
+}
+
+void AzaharTexturePackRuntime::SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {
+    mImpl->SetPackPreferences(std::move(preferences));
+}
+
+std::vector<AzaharDiscoveredTexturePack> AzaharTexturePackRuntime::DiscoveredPacks() const {
+    return mImpl->DiscoveredPacks();
 }
 
 void AzaharTexturePackRuntime::SetHashAliases(std::span<const AzaharTextureHashAlias> aliases) {
@@ -1407,6 +2058,10 @@ bool AzaharTexturePackRuntime::PackUsesNewHash() const noexcept {
 
 bool AzaharTexturePackRuntime::HasIndexedTextures() const noexcept {
     return mImpl->HasIndexedTextures();
+}
+
+uint64_t AzaharTexturePackRuntime::PackGeneration() const noexcept {
+    return mImpl->PackGeneration();
 }
 
 void AzaharTexturePackRuntime::WaitForPendingDumps() {

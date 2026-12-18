@@ -1,5 +1,6 @@
 // Native A32 window: the session driver (Run, Finish) and the guest-run helpers the session files share.
 #include "sm3dl_native_a32_window.h"
+#include "sm3dl_native_a32_savestate.h"
 #include "sm3dl_native_a32_window_session.h"
 #include "sm3dl_native_a32_window_summary.h"
 #include "sm3dl_hang_watchdog.h"
@@ -17,9 +18,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_set>
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -36,17 +40,60 @@ const uint64_t gSwitchBootStartTick = armGetSystemTick();
 // " stage:ms" for each stage the first time it is written (the owner,
 // 2026-12-06: a long black screen before the preparation screen).
 std::string gSwitchBootTimeline;
+
+bool IsCoalescedIntermediateBootStage(std::string_view stage) noexcept {
+  return stage == "process_image_mounted" ||
+         stage == "host_context_initialized" ||
+         stage == "opengl_renderer_initialized" ||
+         stage == "ui_runtime_initialized" ||
+         stage == "guest_callbacks_initialized" ||
+         stage == "audio_runtime_initialized" ||
+         stage == "initial_savestate_loading" ||
+         stage == "initial_guest_dispatch" ||
+         stage == "initial_guest_wait" ||
+         stage == "runtime_loop";
+}
+
+struct SwitchConfigDirIndex {
+  std::unordered_set<std::string> Entries;
+  bool Valid = false;
+
+  SwitchConfigDirIndex() {
+    std::error_code ec;
+    const auto dir = std::filesystem::path(
+        StarboardCtr::GetTitleHooks().Identity.SwitchConfigDirNoSlash());
+    for (std::filesystem::directory_iterator it(dir, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      Entries.insert(it->path().filename().string());
+    }
+    Valid = !ec;
+  }
+};
 } // namespace
 
+bool SwitchConfigFilePresent(std::string_view name) {
+  static const SwitchConfigDirIndex index;
+  return !index.Valid || index.Entries.contains(std::string(name));
+}
+
 void WriteSwitchBootStage(const char* stage) {
+  const std::string_view stageView = stage != nullptr ? std::string_view(stage) : std::string_view{};
   Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stage != nullptr ? stage : "");
-  const std::string key = std::string(" ") + stage + ":";
+  const std::string key = std::string(" ") + (stage != nullptr ? stage : "") + ":";
   if (gSwitchBootTimeline.find(key) == std::string::npos) {
     const uint64_t milliseconds =
         armTicksToNs(armGetSystemTick() - gSwitchBootStartTick) / 1000000U;
     gSwitchBootTimeline += key + std::to_string(milliseconds);
-    std::fprintf(stderr, "SM3DL_BOOT stage=%s ms=%llu\n", stage,
+    std::fprintf(stderr, "SM3DL_BOOT stage=%s ms=%llu\n",
+                 stage != nullptr ? stage : "",
                  static_cast<unsigned long long>(milliseconds));
+  }
+  // Coalesce SD truncates: record every milestone in gSwitchBootTimeline and
+  // stderr immediately, but only flush boot-status.txt to SD at key milestones
+  // (manifest_loaded, runtime_running, preparation_done, and exit/error) so
+  // cold boot avoids ~10 synchronous microSD truncates.
+  if (IsCoalescedIntermediateBootStage(stageView)) {
+    return;
   }
   const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
   std::ofstream stream(titleId.SwitchPath("boot-status.txt"),
@@ -339,6 +386,7 @@ void NativeA32WindowSession::Run() {
 }
 
 NativeA32WindowSession::~NativeA32WindowSession() {
+  (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
   StarboardCtr::HdRumble::Shutdown();
   Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
@@ -381,6 +429,7 @@ void NativeA32WindowSession::StopRendering() noexcept {
 }
 
 void NativeA32WindowSession::Finish() {
+  (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
   StarboardCtr::HdRumble::Shutdown();
   Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();

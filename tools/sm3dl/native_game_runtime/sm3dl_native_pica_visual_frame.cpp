@@ -614,6 +614,44 @@ bool FlatSameGeometry(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     return true;
 }
 
+bool IsPictureFont20Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    for (const auto& tex : draw.Textures) {
+        if (!tex.State.Enabled) continue;
+        const uint32_t w = tex.State.Width;
+        const uint32_t h = tex.State.Height;
+        if ((w == 32U && h == 256U) || (w == 256U && h == 32U)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsHudFontSheetTexture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    for (const auto& tex : draw.Textures) {
+        if (!tex.State.Enabled) continue;
+        const uint32_t w = tex.State.Width;
+        const uint32_t h = tex.State.Height;
+        if ((w == 32U && h == 256U) || (w == 256U && h == 32U) ||
+            (w == 64U && h == 64U) || (w == 64U && h == 128U) ||
+            (w == 128U && h == 64U) || (w == 128U && h == 128U)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsOnly128x128Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    bool sawEnabled = false;
+    for (const auto& tex : draw.Textures) {
+        if (!tex.State.Enabled) continue;
+        sawEnabled = true;
+        if (tex.State.Width != 128U || tex.State.Height != 128U) {
+            return false;
+        }
+    }
+    return sawEnabled;
+}
+
 bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current,
                       std::array<uint64_t, 2>& rows, bool strictUnique = false,
                       bool allowPositionPerVertex = false) {
@@ -632,7 +670,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     // Detect whether a centered unique 2D draw (e.g. an iris circular mask quad)
     // is actively scaling its position basis rows so it keeps the 260-unit step
     // allowance even after shrinking below the 398 px WidePlacement 1U->2U boundary,
-    // while unscaled HUD/font digit jumps stay strictly guarded at 48 units.
+    // while HUD/font sheets stay strictly guarded at 48 units.
     bool anyBasisChange = false;
     for (size_t row = 0; row < 96U && row < to.size(); ++row) {
         const uint64_t bit = uint64_t{1} << (row % 64U);
@@ -667,12 +705,23 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         std::fabs(previous.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
         std::fabs(current.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
         (allowPositionPerVertex || anyBasisChange);
-    // Canvas-anchored HUD/font draws stay guarded at 48 units/step so
-    // cross-paired widgets never fly across screen; unique fullscreen or
-    // centered scaling/per-vertex wipes and irises allow fast screen-crossing steps.
+    const bool isPictureFont20 = IsPictureFont20Texture(current);
+    const bool isHudFontSheet = IsHudFontSheetTexture(current);
+    const bool is128x128PerVertexWipe =
+        allowPositionPerVertex && !isPictureFont20 && IsOnly128x128Texture(current);
+    // Restrict the 260-unit relaxation to untextured draws, non-font wipe
+    // textures (e.g. 8x8 MyBase), or per-vertex 128x128 wipe rings. HUD font
+    // sheets (32x256, 256x32, 64x64, 64x128, 128x64, and non-per-vertex
+    // 128x128) stay strictly capped at 48 units so cross-paired counters never
+    // fly across the screen.
+    const bool allowWideStepRelaxation =
+        current.Textures.empty() || !isHudFontSheet || is128x128PerVertexWipe;
     const float maxFlatStep =
-        (strictUnique && (wideStretch || centeredScalingOrPerVertex)) ? 260.0F : 48.0F;
+        (strictUnique && allowWideStepRelaxation && (wideStretch || centeredScalingOrPerVertex))
+            ? 260.0F
+            : 48.0F;
     float transJumpSq = 0.0F;
+    bool otherRowsChanged = false;
     for (size_t row = 0; row < 96U && row < to.size(); ++row) {
         const uint64_t bit = uint64_t{1} << (row % 64U);
         const size_t word = row / 64U;
@@ -719,9 +768,15 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
                 }
             }
             rows[word] |= bit;
+        } else {
+            otherRowsChanged = true;
         }
     }
     if (transJumpSq > maxFlatStep * maxFlatStep) {
+        rows = {};
+        return false;
+    }
+    if (isPictureFont20 && otherRowsChanged && transJumpSq > 8.0F * 8.0F) {
         rows = {};
         return false;
     }
@@ -1977,11 +2032,12 @@ struct VisualDrawMatch {
 };
 
 // A 2D flat wipe/iris draw (e.g. dynamic ring-buffered WipeRing or circular
-// iris mask quad) whose per-frame dynamic VBO address rotates each step drops
-// from StrictUnique to StructuralOrdinal in MatchEqualCardinalityGroups.
-// Recognise same-texture equal-cardinality unique (or untextured solid-mask)
-// flat draws so FlatPerVertexPositionOnly and FlatPositionRows stay 60 FPS
-// while texture swaps (glyphs/icons) stay unblended.
+// iris mask quad) whose per-frame dynamic VBO address/offsets rotate each step
+// drops from StrictUnique to StructuralOrdinal (or pre-PipelineOrdinal dynamic
+// flat match). Recognise same-texture equal-cardinality unique (or untextured
+// solid-mask) flat draws while excluding PictureFont20 and MessageFont sheets
+// so FlatPerVertexPositionOnly and FlatPositionRows stay 60 FPS without
+// blending HUD font glyph swaps.
 bool IsDynamicFlatWipePair(const Sm3dlPicaVulkanDrawPlan& previous,
                            const Sm3dlPicaVulkanDrawPlan& current,
                            const VisualDrawMatch& match) noexcept {
@@ -1990,7 +2046,122 @@ bool IsDynamicFlatWipePair(const Sm3dlPicaVulkanDrawPlan& previous,
         return false;
     }
     if (!SameTextureAddresses(previous, current)) return false;
+    if (IsPictureFont20Texture(current)) return false;
+    if (IsHudFontSheetTexture(current)) {
+        if (!IsOnly128x128Texture(current) || !FlatPerVertexPositionOnly(previous, current)) {
+            return false;
+        }
+    }
     return match.Unique || current.Textures.empty();
+}
+
+uint64_t ComputeDynamicFlatDrawIdentity(const Sm3dlPicaVulkanDrawPlan& plan) {
+    uint64_t hash = kFnvOffset;
+    HashValue(hash, plan.VertexShader.StateKey);
+    HashValue(hash, plan.FragmentShader.StateKey);
+    HashValue(hash, plan.Indexed);
+    HashValue(hash, plan.IndicesAre16Bit);
+    HashValue(hash, plan.BaseVertex);
+    HashValue(hash, plan.VertexCount);
+    for (const auto& binding : plan.VertexBindings) {
+        HashValue(hash, binding.Binding);
+        HashValue(hash, binding.ByteStride);
+        HashValue(hash, binding.InputRate);
+        HashValue(hash, binding.ResolvedBytes().size());
+    }
+    for (const auto& attribute : plan.VertexAttributes) {
+        HashValue(hash, attribute.Location);
+        HashValue(hash, attribute.Binding);
+        HashValue(hash, attribute.Format);
+        HashValue(hash, attribute.ComponentCount);
+        HashValue(hash, attribute.ByteOffset);
+    }
+    for (const uint8_t byte : plan.ResolvedIndexBytes()) {
+        HashValue(hash, byte);
+    }
+    for (const auto& texture : plan.Textures) {
+        HashValue(hash, texture.Slot);
+        HashValue(hash, texture.State.Enabled);
+        HashValue(hash, texture.State.Width);
+        HashValue(hash, texture.State.Height);
+        HashValue(hash, texture.State.Format);
+        HashValue(hash, texture.State.Type);
+        HashValue(hash, texture.State.WrapS);
+        HashValue(hash, texture.State.WrapT);
+        HashValue(hash, texture.State.MinLinear);
+        HashValue(hash, texture.State.MagLinear);
+        HashValue(hash, texture.State.PhysicalAddress);
+    }
+    HashValue(hash, plan.State.Framebuffer.Width);
+    HashValue(hash, plan.State.Framebuffer.Height);
+    HashValue(hash, plan.State.Framebuffer.ColorFormat);
+    HashValue(hash, plan.State.Framebuffer.DepthFormat);
+    HashValue(hash, plan.State.Framebuffer.Flipped);
+    HashValue(hash, plan.State.Topology);
+    return hash;
+}
+
+bool HaveMatchingDynamicFlatLayout(const Sm3dlPicaVulkanDrawPlan& previous,
+                                   const Sm3dlPicaVulkanDrawPlan& current) {
+    if (!FlatLayerDraw(previous) || !FlatLayerDraw(current)) {
+        return false;
+    }
+    if (previous.CompositionDomain != current.CompositionDomain ||
+        previous.Composition != current.Composition ||
+        previous.VertexShader.StateKey != current.VertexShader.StateKey ||
+        previous.FragmentShader.StateKey != current.FragmentShader.StateKey ||
+        previous.Indexed != current.Indexed ||
+        previous.IndicesAre16Bit != current.IndicesAre16Bit ||
+        previous.BaseVertex != current.BaseVertex ||
+        previous.VertexCount != current.VertexCount ||
+        previous.VertexBindings.size() != current.VertexBindings.size() ||
+        previous.VertexAttributes.size() != current.VertexAttributes.size() ||
+        previous.Textures.size() != current.Textures.size() ||
+        previous.State.Framebuffer.Width != current.State.Framebuffer.Width ||
+        previous.State.Framebuffer.Height != current.State.Framebuffer.Height ||
+        previous.State.Framebuffer.ColorFormat != current.State.Framebuffer.ColorFormat ||
+        previous.State.Framebuffer.DepthFormat != current.State.Framebuffer.DepthFormat ||
+        previous.State.Framebuffer.Flipped != current.State.Framebuffer.Flipped ||
+        previous.State.Topology != current.State.Topology) {
+        return false;
+    }
+    if (!previous.VertexAttributes.empty()) {
+        const size_t attrCount = previous.VertexAttributes.size();
+        const bool sameAttrs =
+            attrCount == 16U
+                ? Sm3dlPicaBytesEqualFixed16<96U>(
+                      previous.VertexAttributes.data(),
+                      current.VertexAttributes.data())
+                : std::memcmp(previous.VertexAttributes.data(),
+                              current.VertexAttributes.data(),
+                              attrCount * sizeof(Sm3dlPicaVulkanVertexAttribute)) == 0;
+        if (!sameAttrs) {
+            return false;
+        }
+    }
+    for (size_t index = 0; index < previous.VertexBindings.size(); ++index) {
+        const auto& left = previous.VertexBindings[index];
+        const auto& right = current.VertexBindings[index];
+        if (left.Binding != right.Binding ||
+            left.ByteStride != right.ByteStride ||
+            left.InputRate != right.InputRate ||
+            left.ResolvedBytes().size() != right.ResolvedBytes().size()) {
+            return false;
+        }
+    }
+    for (size_t index = 0; index < previous.Textures.size(); ++index) {
+        const auto& left = previous.Textures[index];
+        const auto& right = current.Textures[index];
+        if (left.Slot != right.Slot || left.State.Enabled != right.State.Enabled ||
+            left.State.Width != right.State.Width || left.State.Height != right.State.Height ||
+            left.State.Format != right.State.Format || left.State.Type != right.State.Type ||
+            left.State.WrapS != right.State.WrapS || left.State.WrapT != right.State.WrapT ||
+            left.State.MinLinear != right.State.MinLinear || left.State.MagLinear != right.State.MagLinear ||
+            left.State.PhysicalAddress != right.State.PhysicalAddress) {
+            return false;
+        }
+    }
+    return EqualIndexBytes(previous, current);
 }
 
 struct VisualDrawMatching {
@@ -2667,15 +2838,22 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
     constexpr size_t kRows = 0x56U;
     if (a.size() < 0x5DU || b.size() != a.size()) return move;
     // Three rows whose 3x3 part is a turn with a scale: rows or columns at
-    // right angles, of sizes within a factor of four. Lighting and colour
-    // rows that changed are not taken for a place.
-    const auto transform = [](const auto& m, size_t row) {
+    // right angles, of sizes within a factor of four (relaxed for extruded
+    // stencil shadow volumes whose vertical axis is scaled up to ~1000x).
+    // Lighting and colour rows that changed are not taken for a place.
+    const bool isStencil = StencilDraw(after);
+    const float maxAxisRatioSq = isStencil ? 1.0e6F : 16.0F;
+    const auto transform = [maxAxisRatioSq](const auto& m, size_t row) {
         float v[3][3];
         for (size_t r = 0; r < 3U; ++r)
             for (size_t c = 0; c < 3U; ++c) {
                 if (!PlainFloat(m[row + r][c])) return false;
                 v[r][c] = m[row + r][c];
             }
+        const float det = v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1]) -
+                          v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0]) +
+                          v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0]);
+        if (!PlainFloat(det) || std::fabs(det) <= 1.0e-9F) return false;
         const auto square = [&](bool columns) {
             float norm[3];
             for (size_t i = 0; i < 3U; ++i) {
@@ -2684,7 +2862,7 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
             }
             const float least = std::min({norm[0], norm[1], norm[2]});
             const float most = std::max({norm[0], norm[1], norm[2]});
-            if (!(least > 1.0e-8F) || most > 16.0F * least) return false;
+            if (!(least > 1.0e-8F) || most > maxAxisRatioSq * least) return false;
             for (size_t i = 0; i < 3U; ++i)
                 for (size_t j = i + 1U; j < 3U; ++j) {
                     float dot = 0.0F;
@@ -2719,9 +2897,21 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
     const auto changed = [&](size_t row) noexcept {
         return ((changedMask[row >> 6U] >> (row & 63U)) & 1ULL) != 0ULL;
     };
-    const RowMask read = RowsReadByDraw(after);
-    if (read[0] == 0U && read[1] == 0U) return move;
-    const auto reads = [&](size_t row) { return ((read[row >> 6U] >> (row & 63U)) & 1U) != 0U; };
+    const DrawUniformReads afterReads = UniformReadsByDraw(after);
+    if ((afterReads.Direct[0] | afterReads.Direct[1] |
+         afterReads.Indexed[0] | afterReads.Indexed[1]) == 0ULL) {
+        return move;
+    }
+    size_t minIndexedRow = kRows;
+    if (afterReads.Indexed[0] != 0ULL) {
+        minIndexedRow = static_cast<size_t>(std::countr_zero(afterReads.Indexed[0]));
+    } else if (afterReads.Indexed[1] != 0ULL) {
+        minIndexedRow = 64U + static_cast<size_t>(std::countr_zero(afterReads.Indexed[1]));
+    }
+    const auto reads = [&](size_t row) noexcept {
+        const uint64_t bit = uint64_t{1} << (row & 63U);
+        return ((afterReads.Direct[row >> 6U] & bit) != 0ULL) || row >= minIndexedRow;
+    };
     for (size_t row = 0; row < kRows;) {
         if (!changed(row)) {
             ++row;
@@ -2768,9 +2958,10 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
                 gLastJumpRow = start;
                 gLastJumpCost = cost;
             }
-            // The first matrix of a run is the model's own; the ones behind
-            // it (a palette) move with it.
-            break;
+            // The first matrix of a bone palette (c25+) is the model's own;
+            // the ones behind it move with it. Before c25, keep checking so
+            // c3..c5 is still measured when c0..c5 forms one contiguous run.
+            if (end - row >= 3U && start >= 25U) break;
         }
         row = end;
     }
@@ -2913,119 +3104,162 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
         if (currentDraws[keyed.second].VertexShader.Uniforms.Floats.size() != first.size()) return false;
     for (const auto& keyed : previousIndices)
         if (previousDraws[keyed.second].VertexShader.Uniforms.Floats.size() != first.size()) return false;
+    // Always diff strictly within one multi-draw frame (never across frames)
+    // so frame-global uniform drift (e.g. c0..c2) on a 2 -> 1 shrink never
+    // masquerades as a per-instance spatial matrix.
+    const bool useCurrentSide = currentCount >= 2U;
+    const Sm3dlPicaVulkanDrawPlan* const diffDraws = useCurrentSide ? currentDraws : previousDraws;
+    const std::span<const VisualKeyedDraw> diffIndices = useCurrentSide ? currentIndices : previousIndices;
+    const auto& diffRefDraw = diffDraws[diffIndices[0].second];
+    const auto& diffRefFloats = diffRefDraw.VertexShader.Uniforms.Floats;
     std::array<uint64_t, 2> differsMask{};
     const auto accumulateDiffs = [&](const Sm3dlPicaVulkanDrawPlan& drawN) noexcept {
         const auto& floats = drawN.VertexShader.Uniforms.Floats;
-        const uint32_t activePages = ActiveVertexFloatPageMask(lead, drawN);
+        const uint32_t activePages = ActiveVertexFloatPageMask(diffRefDraw, drawN);
         for (uint32_t pages = activePages & 0x001FFFFFU; pages != 0U; pages &= pages - 1U) {
             const size_t base = static_cast<size_t>(std::countr_zero(pages)) * 4U;
-            const uint32_t diff = DiffFloatRows4Mask(&first[base], &floats[base]);
+            const uint32_t diff = DiffFloatRows4Mask(&diffRefFloats[base], &floats[base]);
             if (diff != 0U) {
                 differsMask[base >> 6U] |= static_cast<uint64_t>(diff) << (base & 63U);
             }
         }
         if ((activePages & (uint32_t{1U} << 21U)) != 0U) {
-            if (!SameFloatRowBits(first[0x54U], floats[0x54U])) {
+            if (!SameFloatRowBits(diffRefFloats[0x54U], floats[0x54U])) {
                 differsMask[1] |= uint64_t{1} << (0x54U - 64U);
             }
-            if (!SameFloatRowBits(first[0x55U], floats[0x55U])) {
+            if (!SameFloatRowBits(diffRefFloats[0x55U], floats[0x55U])) {
                 differsMask[1] |= uint64_t{1} << (0x55U - 64U);
             }
         }
     };
-    for (size_t n = 1U; n < currentCount; ++n) {
-        accumulateDiffs(currentDraws[currentIndices[n].second]);
-    }
-    if (currentCount < 2U) {
-        for (size_t n = 0U; n < previousCount; ++n) {
-            accumulateDiffs(previousDraws[previousIndices[n].second]);
-        }
+    for (size_t n = 1U; n < diffIndices.size(); ++n) {
+        accumulateDiffs(diffDraws[diffIndices[n].second]);
     }
     if ((differsMask[0] | differsMask[1]) == 0ULL) return false;
     const auto rowDiffers = [&](size_t row) noexcept {
         return ((differsMask[row >> 6U] >> (row & 63U)) & 1ULL) != 0ULL;
     };
-    const auto invertible = [&](size_t row) {
-        const auto& m = first;
+    const auto invertibleMatrix = [](const std::array<std::array<float, 4>, 96>& m, size_t row) noexcept {
         for (size_t r = row; r < row + 3U; ++r)
             for (size_t c = 0; c < 3U; ++c)
                 if (!PlainFloat(m[r][c])) return false;
         const float det = m[row][0] * (m[row + 1][1] * m[row + 2][2] - m[row + 1][2] * m[row + 2][1]) -
                           m[row][1] * (m[row + 1][0] * m[row + 2][2] - m[row + 1][2] * m[row + 2][0]) +
                           m[row][2] * (m[row + 1][0] * m[row + 2][1] - m[row + 1][1] * m[row + 2][0]);
-        return std::abs(det) > 1.0e-6F;
+        return PlainFloat(det) && std::abs(det) > 1.0e-6F;
+    };
+    const auto invertible = [&](size_t row) noexcept {
+        return invertibleMatrix(first, row) && (useCurrentSide || invertibleMatrix(diffRefFloats, row));
     };
     const DrawUniformReads leadReads = UniformReadsByDraw(lead);
     const bool haveReads =
         (leadReads.Direct[0] | leadReads.Direct[1] | leadReads.Indexed[0] | leadReads.Indexed[1]) != 0ULL;
+    constexpr size_t kPlaceRows = 0x56U;
+    size_t minIndexedRow = kPlaceRows;
+    if (leadReads.Indexed[0] != 0ULL) {
+        minIndexedRow = static_cast<size_t>(std::countr_zero(leadReads.Indexed[0]));
+    } else if (leadReads.Indexed[1] != 0ULL) {
+        minIndexedRow = 64U + static_cast<size_t>(std::countr_zero(leadReads.Indexed[1]));
+    }
     const auto rowRead = [&](size_t row) noexcept {
         if (!haveReads) return true;
         const uint64_t bit = uint64_t{1} << (row & 63U);
-        if ((leadReads.Direct[row >> 6U] & bit) != 0ULL) return true;
-        for (size_t base = 0; base <= row; ++base) {
-            if ((leadReads.Indexed[base >> 6U] & (uint64_t{1} << (base & 63U))) != 0ULL) return true;
-        }
-        return false;
+        return ((leadReads.Direct[row >> 6U] & bit) != 0ULL) || row >= minIndexedRow;
     };
     const auto matrixRead = [&](size_t start) noexcept {
         return rowRead(start) && rowRead(start + 1U) && rowRead(start + 2U);
     };
-    // A run of one to three differing rows inside three rows whose 3x3 part
-    // can be inverted (blocks in a line differ in one row only).
-    constexpr size_t kPlaceRows = 0x56U;
-    size_t firstRow = kPlaceRows;
-    for (size_t row = 0; row < kPlaceRows && firstRow == kPlaceRows;) {
-        if (!rowDiffers(row)) {
-            ++row;
-            continue;
+    const auto translationSpread = [&](size_t start) noexcept -> float {
+        float minX = std::numeric_limits<float>::infinity();
+        float maxX = -std::numeric_limits<float>::infinity();
+        float minY = minX;
+        float maxY = maxX;
+        float minZ = minX;
+        float maxZ = maxX;
+        for (const auto& keyed : diffIndices) {
+            const auto& m = diffDraws[keyed.second].VertexShader.Uniforms.Floats;
+            const float tx = m[start][3];
+            const float ty = m[start + 1U][3];
+            const float tz = m[start + 2U][3];
+            if (!PlainFloat(tx) || !PlainFloat(ty) || !PlainFloat(tz)) return -1.0F;
+            if (tx < minX) minX = tx;
+            if (tx > maxX) maxX = tx;
+            if (ty < minY) minY = ty;
+            if (ty > maxY) maxY = ty;
+            if (tz < minZ) minZ = tz;
+            if (tz > maxZ) maxZ = tz;
         }
-        size_t end = row;
-        while (end < kPlaceRows && rowDiffers(end)) ++end;
-        // Flat-floor 2D groups (e.g. a square or ring of coins at the same Y
-        // height) differ in matrix rows 0 (X) and 2 (Z) while row 1 (Y) stays
-        // identical; bridge a single-row constant gap inside a 3-row matrix.
-        if (end == row + 1U && row + 2U < kPlaceRows && rowDiffers(row + 2U)) {
-            end = row + 3U;
-            while (end < kPlaceRows && rowDiffers(end)) ++end;
+        const float dx = maxX - minX;
+        const float dy = maxY - minY;
+        const float dz = maxZ - minZ;
+        const float spreadSq = dx * dx + dy * dy + dz * dz;
+        if (!PlainFloat(spreadSq)) return -1.0F;
+        return std::sqrt(spreadSq);
+    };
+    // Scan canonical NW4C 3x4 starts (c0, c3, c25+3k) and pick the invertible
+    // read candidate with the largest spatial translation spread (> 1.0) so a
+    // zero-translation NormMtx at c3..c5 never shadows world positions in c25..c27.
+    constexpr float kMinSpatialSpread = 1.0F;
+    size_t bestSpreadRow = kPlaceRows;
+    float bestSpread = -1.0F;
+    size_t fallbackRow = kPlaceRows;
+    const auto considerCandidate = [&](size_t start) noexcept -> float {
+        if (start + 3U > kPlaceRows) return -1.0F;
+        if (!rowDiffers(start) && !rowDiffers(start + 1U) && !rowDiffers(start + 2U)) return -1.0F;
+        if (!matrixRead(start) || !invertible(start)) return -1.0F;
+        const float spread = translationSpread(start);
+        if (spread < 0.0F) return -1.0F;
+        if (fallbackRow == kPlaceRows) {
+            fallbackRow = start;
         }
-        if (end - row <= 3U) {
-            const auto isValidStart = [&](size_t start) noexcept {
-                if (start + 3U > kPlaceRows) return false;
-                for (size_t k = start; k < start + 3U; ++k) {
-                    if (rowDiffers(k) && (k < row || k >= end)) return false;
-                }
-                return matrixRead(start) && invertible(start);
-            };
-            const auto isCanonicalMatrixStart = [](size_t start) noexcept {
-                return start == 0U || start == 3U || (start >= 25U && (start - 25U) % 3U == 0U);
-            };
-            // Prefer canonical NW4C 3x4 matrix starts (c0, c3, c25+3k) so a
-            // vertical stack (differing only in Y, e.g. c26) or Z-line (c27)
-            // never picks a misaligned cross-bone slice (c26..c28).
-            for (size_t start = row + 1U; start-- > 0U && start + 3U >= end;) {
-                if (isCanonicalMatrixStart(start) && isValidStart(start)) {
-                    firstRow = start;
-                    break;
-                }
+        if (spread > kMinSpatialSpread && spread > bestSpread + 1.0e-3F) {
+            bestSpread = spread;
+            bestSpreadRow = start;
+        }
+        return spread;
+    };
+    (void)considerCandidate(0U);
+    (void)considerCandidate(3U);
+    for (size_t start = 25U; start + 3U <= kPlaceRows; start += 3U) {
+        const float spread = considerCandidate(start);
+        if (spread > kMinSpatialSpread) {
+            break;
+        }
+    }
+    if (bestSpreadRow == kPlaceRows) {
+        for (size_t row = 0U; row < kPlaceRows;) {
+            if (!rowDiffers(row)) {
+                ++row;
+                continue;
             }
-            if (firstRow == kPlaceRows) {
+            size_t end = row;
+            while (end < kPlaceRows && rowDiffers(end)) ++end;
+            if (end == row + 1U && row + 2U < kPlaceRows && rowDiffers(row + 2U)) {
+                end = row + 3U;
+                while (end < kPlaceRows && rowDiffers(end)) ++end;
+            }
+            if (end - row <= 3U) {
                 for (size_t start = row + 1U; start-- > 0U && start + 3U >= end;) {
-                    if (isValidStart(start)) {
-                        firstRow = start;
-                        break;
+                    bool cleanSlice = true;
+                    for (size_t k = start; k < start + 3U; ++k) {
+                        if (k >= kPlaceRows || (rowDiffers(k) && (k < row || k >= end))) {
+                            cleanSlice = false;
+                            break;
+                        }
+                    }
+                    if (cleanSlice) {
+                        (void)considerCandidate(start);
                     }
                 }
+            } else if (LongRunPlaceEnabled()) {
+                for (size_t start = row; start + 3U <= end; start += 3U) {
+                    (void)considerCandidate(start);
+                }
             }
-        } else if (LongRunPlaceEnabled() && matrixRead(row) && invertible(row)) {
-            // Several matrices in a row (a model with a world matrix and a
-            // matrix palette behind it: the moles of World 5-4, c25 on): the
-            // first one gives the place. Two such moles changed their draw
-            // order between two steps and were paired crosswise; both were
-            // drawn half way between their holes for one picture.
-            firstRow = row;
+            row = end;
         }
-        row = end;
     }
+    const size_t firstRow = bestSpreadRow != kPlaceRows ? bestSpreadRow : fallbackRow;
     if (firstRow == kPlaceRows) return false;
     VisualPreparedViews localViews;
     VisualPreparedViews& views = preparedViews != nullptr ? *preparedViews : localViews;
@@ -3846,6 +4080,71 @@ void BuildVisualDrawMatching(
                 HaveMatchingStructuralLayout,
                 VisualDrawMatchKind::StructuralOrdinal,
                 matching.StructuralOrdinalMatches);
+        }
+    }
+
+    // Promote unique flat-layer dynamic-VBO draws (such as ring-buffered
+    // WipeRing / iris wipes whose DataOffset, VertexOffset, or
+    // PhysicalBaseAddress rotates every frame) out of PipelineOrdinal into
+    // unique StructuralOrdinal matches so FlatPerVertexPositionOnly and
+    // FlatPositionRows run at 60 Hz.
+    if (hasUnmatched(scratch.PreviousMatched) && hasUnmatched(scratch.CurrentMatched)) {
+        bool anyUnmatchedPrevFlat = false;
+        for (size_t i = 0; i < previous.Draws.size(); ++i) {
+            if (scratch.PreviousMatched[i] == 0U && FlatLayerDraw(previous.Draws[i])) {
+                anyUnmatchedPrevFlat = true;
+                break;
+            }
+        }
+        bool anyUnmatchedCurrFlat = false;
+        if (anyUnmatchedPrevFlat) {
+            for (size_t i = 0; i < current.Draws.size(); ++i) {
+                if (scratch.CurrentMatched[i] == 0U && FlatLayerDraw(current.Draws[i])) {
+                    anyUnmatchedCurrFlat = true;
+                    break;
+                }
+            }
+        }
+        if (anyUnmatchedPrevFlat && anyUnmatchedCurrFlat) {
+            auto& prevKeys = scratch.PreviousKeys;
+            auto& currKeys = scratch.CurrentKeys;
+            prevKeys.clear();
+            currKeys.clear();
+            for (size_t i = 0; i < previous.Draws.size(); ++i) {
+                if (FlatLayerDraw(previous.Draws[i])) {
+                    prevKeys.push_back(
+                        {ComputeDynamicFlatDrawIdentity(previous.Draws[i]), static_cast<uint32_t>(i)});
+                }
+            }
+            for (size_t i = 0; i < current.Draws.size(); ++i) {
+                if (FlatLayerDraw(current.Draws[i])) {
+                    currKeys.push_back(
+                        {ComputeDynamicFlatDrawIdentity(current.Draws[i]), static_cast<uint32_t>(i)});
+                }
+            }
+            std::sort(prevKeys.begin(), prevKeys.end());
+            std::sort(currKeys.begin(), currKeys.end());
+            ForEachCommonVisualGroup(
+                prevKeys, currKeys,
+                [&](std::span<const VisualKeyedDraw> prevGroup,
+                    std::span<const VisualKeyedDraw> currGroup) {
+                    if (prevGroup.size() != 1U || currGroup.size() != 1U) return;
+                    const size_t prevIdx = prevGroup[0].second;
+                    const size_t currIdx = currGroup[0].second;
+                    if (scratch.PreviousMatched[prevIdx] != 0U || scratch.CurrentMatched[currIdx] != 0U) {
+                        return;
+                    }
+                    const auto& prevDraw = previous.Draws[prevIdx];
+                    const auto& currDraw = current.Draws[currIdx];
+                    if (!HaveMatchingDynamicFlatLayout(prevDraw, currDraw)) return;
+                    const VisualDrawMatch candidate{
+                        prevIdx, VisualDrawMatchKind::StructuralOrdinal, true, true};
+                    if (!IsDynamicFlatWipePair(prevDraw, currDraw, candidate)) return;
+                    matching.PreviousByCurrent[currIdx] = candidate;
+                    scratch.PreviousMatched[prevIdx] = 1U;
+                    scratch.CurrentMatched[currIdx] = 1U;
+                    ++matching.StructuralOrdinalMatches;
+                });
         }
     }
 
@@ -7378,26 +7677,205 @@ void ApplyRigidUniformMatrixGroups(
         bool everSawUnchangedGap = false;
         size_t safePendingCount = 0U;
         size_t safePaletteSlotCount = 0U;
-        bool hasRoot = false;
         bool rootRelativeActive = false;
+        size_t rootStart = limitEnd;
         double rootInvBefore[3][4];
         double rootInvAfter[3][4];
-        std::array<std::array<float, 4>, 3> rootBlended;
+        std::array<std::array<float, 4>, 3> rootBlended{};
 
-        // cos(3 deg): root turned >= ~6 deg; cos(45 deg): relative turn <= 90 deg.
-        constexpr float kMaxRootQuatDotForRootRel = 0.99863F;
+        // cos(6 deg): root turned >= 12 deg; cos(45 deg): relative turn <= 90 deg.
+        constexpr float kMaxRootQuatDotForRootRel = 0.9945219F;
         constexpr float kMinRelativeQuatDot = 0.70710678F;
         constexpr float kMaxRelativeTranslationJump = 120.0F;
+        constexpr float kMinRelRotationGain = 1.0e-4F;
+
+        const auto computeDeltaQuat = [](const float qa[4], const float qb[4], float out[4]) noexcept {
+            // out = qb * conj(qa) in (x, y, z, w) convention; |out[3]| = |dot(qa, qb)|.
+            out[0] = -qb[3] * qa[0] + qb[0] * qa[3] - qb[1] * qa[2] + qb[2] * qa[1];
+            out[1] = -qb[3] * qa[1] + qb[0] * qa[2] + qb[1] * qa[3] - qb[2] * qa[0];
+            out[2] = -qb[3] * qa[2] - qb[0] * qa[1] + qb[1] * qa[0] + qb[2] * qa[3];
+            out[3] = qb[3] * qa[3] + qb[0] * qa[0] + qb[1] * qa[1] + qb[2] * qa[2];
+        };
+
+        // Pre-scan the active palette segment to pick a consensus root instead
+        // of hardcoding Slot 0 (which is a swinging thigh/arm on some rigs).
+        // Pick the changed bone with the smallest world rotation angle (largest
+        // absQuatDot, breaking ties by rigid eligibility and palette consensus)
+        // and activate root-relative blending only when the root itself rotated
+        // >= 12 deg AND transforming into its frame strictly reduces rotation
+        // for a majority of the other valid bones.
+        if (allowRootRelative && limitEnd >= base + 6U) {
+            struct CandidateSlot {
+                size_t Start = 0U;
+                bool Changed = false;
+                bool ValidRigidRoot = false;
+                float Delta[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+                float WorldDot = 1.0F;
+            };
+            std::array<CandidateSlot, 32> candidates{};
+            size_t candidateCount = 0U;
+            size_t safeCandidateCount = 0U;
+            bool preSawAnyValid = false;
+            bool preEverSawGap = false;
+            bool preFailed = false;
+
+            for (size_t start = base; start + 3U <= limitEnd; start += 3U) {
+                if (start + 3U > inspectedEndOut) inspectedEndOut = start + 3U;
+                const bool changed = !Rows3Equal(&before[start], &after[start]);
+                if (!changed) {
+                    if (!HasZeroRow3x3(&before[start]) && IsValidTransform3x4(&before[start])) {
+                        candidates[candidateCount++] = {start, false, false, {0.0F, 0.0F, 0.0F, 1.0F}, 1.0F};
+                        preSawAnyValid = true;
+                        continue;
+                    }
+                    if (preSawAnyValid) {
+                        safeCandidateCount = candidateCount;
+                        preEverSawGap = true;
+                        continue;
+                    }
+                    break;
+                }
+                DecomposedRigid3x4 dA, dB;
+                float cosA = 1.0F, cosB = 1.0F;
+                const bool colOk = TryDecomposeRigid3x4<true>(&before[start], dA, cosA) &&
+                                   TryDecomposeRigid3x4<true>(&after[start], dB, cosB);
+                if (colOk && cosA == 0.0F && cosB == 0.0F && dA.Reflected == dB.Reflected) [[likely]] {
+                    float qa[4], qb[4], delta[4];
+                    MatrixToQuaternion(dA.R, qa[0], qa[1], qa[2], qa[3]);
+                    MatrixToQuaternion(dB.R, qb[0], qb[1], qb[2], qb[3]);
+                    computeDeltaQuat(qa, qb, delta);
+                    const bool rootEligible =
+                        IsRigidRootScaleEligible(dA.Reflected, dA.Scale, dB.Reflected, dB.Scale);
+                    candidates[candidateCount++] = {start, true, rootEligible,
+                                                    {delta[0], delta[1], delta[2], delta[3]},
+                                                    std::fabs(delta[3])};
+                    preSawAnyValid = true;
+                    continue;
+                }
+                bool extracted = false;
+                float qa[4], qb[4];
+                if (colOk && dA.Reflected == dB.Reflected) {
+                    MatrixToQuaternion(dA.R, qa[0], qa[1], qa[2], qa[3]);
+                    MatrixToQuaternion(dB.R, qb[0], qb[1], qb[2], qb[3]);
+                    extracted = true;
+                } else {
+                    DecomposedRigid3x4 rA, rB;
+                    float rCosA = 1.0F, rCosB = 1.0F;
+                    if (TryDecomposeRigid3x4<false>(&before[start], rA, rCosA) &&
+                        TryDecomposeRigid3x4<false>(&after[start], rB, rCosB) &&
+                        rA.Reflected == rB.Reflected) {
+                        MatrixToQuaternion(rA.R, qa[0], qa[1], qa[2], qa[3]);
+                        MatrixToQuaternion(rB.R, qb[0], qb[1], qb[2], qb[3]);
+                        extracted = true;
+                    } else if (!HasZeroRow3x3(&before[start]) && !HasZeroRow3x3(&after[start]) &&
+                               Rows3AllPlain(&before[start]) && Rows3AllPlain(&after[start])) {
+                        const CachedPolar3x3Entry& ea = LookupPolar3x3Cached(&before[start]);
+                        if (ea.Status == 1U) {
+                            const CachedPolar3x3Entry& eb = LookupPolar3x3Cached(&after[start], &ea);
+                            if (eb.Status == 1U && ea.Reflected == eb.Reflected) {
+                                std::memcpy(qa, ea.Q, sizeof(qa));
+                                std::memcpy(qb, eb.Q, sizeof(qb));
+                                extracted = true;
+                            }
+                        }
+                    }
+                }
+                if (extracted) {
+                    float delta[4];
+                    computeDeltaQuat(qa, qb, delta);
+                    candidates[candidateCount++] = {start, true, false,
+                                                    {delta[0], delta[1], delta[2], delta[3]},
+                                                    std::fabs(delta[3])};
+                    preSawAnyValid = true;
+                    continue;
+                }
+                if (preEverSawGap) {
+                    candidateCount = safeCandidateCount;
+                    break;
+                }
+                preFailed = true;
+                break;
+            }
+
+            if (!preFailed && candidateCount >= 2U) {
+                size_t bestIdx = candidateCount;
+                float bestDot = -1.0F;
+                float bestConsensus = -1.0F;
+                const auto consensusOf = [&](size_t idx) noexcept {
+                    float sum = 0.0F;
+                    const float* di = candidates[idx].Delta;
+                    for (size_t j = 0U; j < candidateCount; ++j) {
+                        if (j == idx) continue;
+                        const float* dj = candidates[j].Delta;
+                        sum += std::fabs(di[0] * dj[0] + di[1] * dj[1] +
+                                         di[2] * dj[2] + di[3] * dj[3]);
+                    }
+                    return sum;
+                };
+                for (size_t i = 0U; i < candidateCount; ++i) {
+                    if (!candidates[i].Changed) continue;
+                    const float d = candidates[i].WorldDot;
+                    if (bestIdx == candidateCount || d > bestDot + 1.0e-4F) {
+                        bestIdx = i;
+                        bestDot = d;
+                        bestConsensus = -1.0F;
+                    } else if (std::fabs(d - bestDot) <= 1.0e-4F) {
+                        if (candidates[i].ValidRigidRoot != candidates[bestIdx].ValidRigidRoot) {
+                            if (candidates[i].ValidRigidRoot) {
+                                bestIdx = i;
+                                bestDot = d;
+                                bestConsensus = -1.0F;
+                            }
+                        } else if (candidates[i].ValidRigidRoot) {
+                            if (bestConsensus < 0.0F) bestConsensus = consensusOf(bestIdx);
+                            const float c = consensusOf(i);
+                            if (c > bestConsensus + 1.0e-4F) {
+                                bestIdx = i;
+                                bestDot = d;
+                                bestConsensus = c;
+                            }
+                        }
+                    }
+                }
+                if (bestIdx < candidateCount &&
+                    candidates[bestIdx].ValidRigidRoot &&
+                    candidates[bestIdx].WorldDot <= kMaxRootQuatDotForRootRel) {
+                    const auto& chosen = candidates[bestIdx];
+                    size_t reducedCount = 0U;
+                    const size_t otherCount = candidateCount - 1U;
+                    const float* dr = chosen.Delta;
+                    for (size_t j = 0U; j < candidateCount; ++j) {
+                        if (j == bestIdx) continue;
+                        const float* dj = candidates[j].Delta;
+                        const float relDot = std::fabs(dr[0] * dj[0] + dr[1] * dj[1] +
+                                                       dr[2] * dj[2] + dr[3] * dj[3]);
+                        if (relDot > candidates[j].WorldDot + kMinRelRotationGain) {
+                            ++reducedCount;
+                        }
+                    }
+                    if (reducedCount > otherCount / 2U) {
+                        DecomposedRigid3x4 rootA, rootB;
+                        float cosA = 1.0F, cosB = 1.0F;
+                        if (TryDecomposeRigid3x4<true>(&before[chosen.Start], rootA, cosA) &&
+                            TryDecomposeRigid3x4<true>(&after[chosen.Start], rootB, cosB) &&
+                            cosA == 0.0F && cosB == 0.0F &&
+                            !RootPlaceJumps(before, after, chosen.Start, usedCameraViewOut) &&
+                            TryInvertAffine3x4(&before[chosen.Start], rootInvBefore) &&
+                            TryInvertAffine3x4(&after[chosen.Start], rootInvAfter) &&
+                            BlendDecomposedRigid3x4<true>(rootA, rootB, alpha, rootBlended.data())) {
+                            rootStart = chosen.Start;
+                            rootRelativeActive = true;
+                        }
+                    }
+                }
+            }
+        }
 
         for (size_t start = base; start + 3U <= limitEnd; start += 3U) {
-            inspectedEndOut = start + 3U;
+            if (start + 3U > inspectedEndOut) inspectedEndOut = start + 3U;
             const bool changed = !Rows3Equal(&before[start], &after[start]);
             if (!changed) {
                 if (!HasZeroRow3x3(&before[start]) && IsValidTransform3x4(&before[start])) {
-                    if (!hasRoot) {
-                        hasRoot = true;
-                        rootRelativeActive = false;
-                    }
                     paletteSlots[paletteSlotCount++] = start;
                     sawAnyValidBone = true;
                     continue;
@@ -7419,73 +7897,42 @@ void ApplyRigidUniformMatrixGroups(
 
             auto& dstRows = pendingWrites[pendingCount].Rows;
             bool ok = false;
-            if (!hasRoot) {
-                if (allowRootRelative) {
-                    DecomposedRigid3x4 rootA, rootB;
-                    float cosA = 1.0F, cosB = 1.0F;
-                    const bool colOk = TryDecomposeRigid3x4<true>(&before[start], rootA, cosA) &&
-                                       TryDecomposeRigid3x4<true>(&after[start], rootB, cosB);
-                    if (colOk && cosA == 0.0F && cosB == 0.0F) [[likely]] {
-                        float rootDot = 1.0F;
-                        ok = BlendDecomposedRigid3x4<true>(rootA, rootB, alpha, dstRows.data(), &rootDot);
-                        if (ok) {
-                            hasRoot = true;
-                            rootBlended = dstRows;
-                            rootRelativeActive =
-                                rootDot <= kMaxRootQuatDotForRootRel &&
-                                IsRigidRootScaleEligible(rootA.Reflected, rootA.Scale,
-                                                         rootB.Reflected, rootB.Scale) &&
-                                !RootPlaceJumps(before, after, start, usedCameraViewOut) &&
-                                TryInvertAffine3x4(&before[start], rootInvBefore) &&
-                                TryInvertAffine3x4(&after[start], rootInvAfter);
-                        }
-                    } else {
-                        ok = InterpolateRigidTransform3x4Fallback(
-                                 &before[start], &after[start], alpha, colOk, dstRows.data()) ||
-                             InterpolatePolarTransform3x4(&before[start], &after[start], alpha, dstRows);
-                        if (ok) {
-                            hasRoot = true;
-                            rootRelativeActive = false;
-                        }
-                    }
+            if (rootRelativeActive) {
+                if (start == rootStart) {
+                    dstRows = rootBlended;
+                    ok = true;
                 } else {
-                    ok = blendBone3x4(&before[start], &after[start], dstRows);
-                    if (ok) {
-                        hasRoot = true;
-                        rootRelativeActive = false;
+                    std::array<std::array<float, 4>, 3> relBefore;
+                    std::array<std::array<float, 4>, 3> relAfter;
+                    std::array<std::array<float, 4>, 3> relBlended;
+                    MultiplyAffine3x4(rootInvBefore, &before[start], relBefore);
+                    MultiplyAffine3x4(rootInvAfter, &after[start], relAfter);
+                    const float rdx = relAfter[0][3] - relBefore[0][3];
+                    const float rdy = relAfter[1][3] - relBefore[1][3];
+                    const float rdz = relAfter[2][3] - relBefore[2][3];
+                    const float relTransSq = rdx * rdx + rdy * rdy + rdz * rdz;
+                    float relDot = 0.0F;
+                    if (PlainFloat(relTransSq) &&
+                        relTransSq <= kMaxRelativeTranslationJump * kMaxRelativeTranslationJump &&
+                        blendBone3x4(relBefore.data(), relAfter.data(), relBlended, &relDot) &&
+                        relDot >= kMinRelativeQuatDot) {
+                        ComposeAffine3x4(rootBlended, relBlended, dstRows);
+                        ok = Rows3AllPlain(dstRows.data());
                     }
-                }
-            } else if (rootRelativeActive) {
-                std::array<std::array<float, 4>, 3> relBefore;
-                std::array<std::array<float, 4>, 3> relAfter;
-                std::array<std::array<float, 4>, 3> relBlended;
-                MultiplyAffine3x4(rootInvBefore, &before[start], relBefore);
-                MultiplyAffine3x4(rootInvAfter, &after[start], relAfter);
-                const float rdx = relAfter[0][3] - relBefore[0][3];
-                const float rdy = relAfter[1][3] - relBefore[1][3];
-                const float rdz = relAfter[2][3] - relBefore[2][3];
-                const float relTransSq = rdx * rdx + rdy * rdy + rdz * rdz;
-                float relDot = 0.0F;
-                if (PlainFloat(relTransSq) &&
-                    relTransSq <= kMaxRelativeTranslationJump * kMaxRelativeTranslationJump &&
-                    blendBone3x4(relBefore.data(), relAfter.data(), relBlended, &relDot) &&
-                    relDot >= kMinRelativeQuatDot) {
-                    ComposeAffine3x4(rootBlended, relBlended, dstRows);
-                    ok = Rows3AllPlain(dstRows.data());
-                }
-                if (!ok) {
-                    if (everSawUnchangedGap) {
-                        pendingCount = safePendingCount;
-                        paletteSlotCount = safePaletteSlotCount;
+                    if (!ok) {
+                        if (everSawUnchangedGap) {
+                            pendingCount = safePendingCount;
+                            paletteSlotCount = safePaletteSlotCount;
+                            stoppedEarlyOut = true;
+                            break;
+                        }
+                        // Reject root-relative for this entire palette and retry
+                        // with the per-bone rigid/polar blend so a non-coherent
+                        // child bone never mixes frames or reverts a valid palette.
+                        rootRelativeRejected = true;
                         stoppedEarlyOut = true;
-                        break;
+                        return;
                     }
-                    // Reject root-relative for this entire palette and retry
-                    // with the per-bone rigid/polar blend so a non-coherent
-                    // child bone never mixes frames or reverts a valid palette.
-                    rootRelativeRejected = true;
-                    stoppedEarlyOut = true;
-                    return;
                 }
             } else {
                 ok = blendBone3x4(&before[start], &after[start], dstRows);

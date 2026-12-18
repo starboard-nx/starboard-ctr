@@ -42,16 +42,8 @@ float pica_lighting_dot(vec4 a, vec4 b) {
     precise float r = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
     return r;
 }
-vec3 pica_lighting_normalize(vec3 v) {
-    precise float len_sq = pica_lighting_dot(v, v);
-    if (len_sq > 1.0e-12) { precise vec3 r = v * inversesqrt(len_sq); return r; }
-    return vec3(0.0);
-}
-vec4 pica_lighting_normalize(vec4 v) {
-    precise float len_sq = pica_lighting_dot(v, v);
-    if (len_sq > 1.0e-12) { precise vec4 r = v * inversesqrt(len_sq); return r; }
-    return vec4(0.0, 0.0, 0.0, 1.0);
-}
+vec3 pica_lighting_normalize(vec3 v) { precise vec3 r = v * inversesqrt(pica_lighting_dot(v, v)); return r; }
+vec4 pica_lighting_normalize(vec4 v) { precise vec4 r = v * inversesqrt(pica_lighting_dot(v, v)); return r; }
 float pica_lighting_length(vec3 v) { precise float r = sqrt(pica_lighting_dot(v, v)); return r; }
 vec3 pica_lighting_cross(vec3 a, vec3 b) {
     precise vec3 r = vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);

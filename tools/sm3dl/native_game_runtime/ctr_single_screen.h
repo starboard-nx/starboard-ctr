@@ -206,6 +206,14 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool HideHud() const noexcept {
         return mHideHud.load(std::memory_order_relaxed);
     }
+    // Suppresses FileSelect's native animated cursor brackets on Layer >= 2
+    // while docked controller navigation owns focus on a file details button.
+    void SetSuppressFileSelectCursor(bool suppress) noexcept {
+        mSuppressFileSelectCursor.store(suppress, std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool SuppressFileSelectCursor() const noexcept {
+        return mSuppressFileSelectCursor.load(std::memory_order_relaxed);
+    }
     // Resets transient scene, fade, placed-element, pause-scrim,
     // result-transition, map-tab, and held-fill state for savestate restores
     // while preserving configuration settings.
@@ -370,7 +378,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
             return true;
         }
         if (mUpperScene == CtrSingleScreenScene::Course &&
-            (mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed))) {
+            (mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed) ||
+             mScopeHudHideProgress > 0.001F)) {
             return true;
         }
         constexpr uint16_t kTexture0DimensionsRegister = 0x082U;
@@ -401,6 +410,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     float mScopeHudHideProgress = 0.0F;
     uint8_t mScopeExitHoldFrames = 0U;
     [[nodiscard]] float EffectiveScopeHudHideProgress() const noexcept;
+    [[nodiscard]] float UpperScopeHudHideProgress() const noexcept;
     // Live left-edge anchor (lower pixels) for right-aligned Lives glyphs so
     // 1/2/3/4-digit lives stay flush-left in the top-left HUD stack.
     float mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
@@ -468,6 +478,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         float RadiusY = 0.0F;
     };
     UpperIris mUpperIris;
+    UpperIris mPrevUpperIris;
     [[nodiscard]] bool OutsideUpperIris(float presentedX, float presentedY) const noexcept;
     void NoteUpperIris(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper);
     // Horizontal span of an active fullscreen WipeCurtain (yellow level-card /
@@ -535,6 +546,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         std::array<bool, 16> BooleanUniforms{};
         std::vector<std::array<float, 4>> DiscreteValues;
         Sm3dlPicaFlatRowFacts Facts;
+        bool PreserveC7 = false;
     };
     template <size_t Capacity>
     struct MemoBucketIndex {
@@ -603,7 +615,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
                              const CtrHudViewportLinear& linear) noexcept;
     template <typename RawSubmitFn>
     bool ForwardDrawToQueue(RawSubmitFn&& rawSubmit, std::string* error);
-    bool MoveUpperLayoutDraw(const DrawView& draw, bool wide);
+    bool MoveUpperLayoutDraw(const DrawView& draw, bool wide, bool isLayoutRow);
     void PlaceUpperDraw(const DrawView& draw);
     struct NdcBounds {
         // Clip x / w and y / w of the vertices: y is the presented horizontal
@@ -673,6 +685,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mCourseTimerHidden{false};
     std::atomic<float> mHudScale{1.0F};
     std::atomic<bool> mHideHud{false};
+    std::atomic<bool> mSuppressFileSelectCursor{false};
     // The uniform rows of the matrix that produces the clip position, per
     // vertex program seen (FindProjectionRows), keyed by a fingerprint of
     // the program.
@@ -750,6 +763,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         // Attached NoteFlatRows facts for dynamic MOVA sprites: reused without
         // re-gathering vertices when MeasureNdc takes a zero-gather hit.
         bool FlatValid = false;
+        bool FlatPreserveC7 = false;
         uint8_t FlatPositionRegister = 0;
         uint8_t FlatPositionComponents = 0;
         uint8_t FlatDiscreteCount = 0;
@@ -1003,6 +1017,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         uint64_t BoolLo = 0U;
         uint64_t BoolHi = 0U;
         Sm3dlPicaFlatRowFacts Facts;
+        bool PreserveC7 = false;
     };
     std::array<StaticFlatFactsEntry, kStaticFlatFactsSlots> mStaticFlatFactsCache{};
 };

@@ -357,13 +357,18 @@ struct MotionObservation {
 
 // Nintendo Switch Horizon HID six-axis state (acceleration in G, angular
 // velocity in revolutions/sec) -> native 3DS orientation and units.
+// When handheldUpright is true (Switch held upright in handheld mode with the
+// screen facing the player), applies an extra -90 deg pitch rotation so
+// horizontal left/right turns (yaw around Switch +Y) map to 3DS Y rather than
+// steering-wheel roll (Switch +Z).
 // Returns invalid components when disconnected, non-finite, or zeroed (such as
 // non-IMU controllers or emulators with motion disabled).
 [[nodiscard]] MotionObservation ConvertSwitchSixAxisMotion(
     const std::array<float, 3>& accelerationG,
     const std::array<float, 3>& angularVelocityTurnsPerSec,
     bool connected,
-    std::uint64_t timestampMicroseconds = 0U) noexcept;
+    std::uint64_t timestampMicroseconds = 0U,
+    bool handheldUpright = false) noexcept;
 
 // Raw Horizon 200 Hz six-axis FIFO entry (returned newest-first by
 // hidGetSixAxisSensorStates).
@@ -383,7 +388,8 @@ struct SwitchSixAxisRawSample {
 [[nodiscard]] MotionObservation AggregateSwitchSixAxisSamples(
     std::span<const SwitchSixAxisRawSample> newestFirst,
     std::uint64_t& lastSamplingNumber,
-    bool advanceSamplingNumber = true) noexcept;
+    bool advanceSamplingNumber = true,
+    bool handheldUpright = false) noexcept;
 
 // Tracks tiny stationary DC zero-rate bias on Switch six-axis gyroscopes,
 // suppresses handheld micro-tremor via a soft-knee radial deadzone, and

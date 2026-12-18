@@ -99,14 +99,15 @@ void RunHostAudioVolumeTests() {
         stream.Submit(tone);
         fadeOutSamples.clear();
 
-        // Pause menu opens: stream fades down smoothly over ~160 ms (~7680 frames) and then goes idle.
+        // Pause menu opens: stream fades down cleanly over ~35 ms (~1680 frames) and then goes idle.
         SetHostAudioMenuPaused(true);
         fakeBuffered = 1024;
         for (int i = 0; i < 30; ++i) {
             stream.Pump();
         }
         const size_t afterFadeOut = fadeOutSamples.size();
-        require(afterFadeOut >= 7000U * 2U, "menu pause emitted smooth fade-out tail");
+        require(afterFadeOut >= 1500U * 2U && afterFadeOut <= 3200U * 2U,
+                "menu pause emitted brief smooth fade-out tail");
         require(fadeOutSamples.front() > 9000, "fade-out begins near full amplitude");
         require(fadeOutSamples.back() == 0, "fade-out reaches exact silence");
         // Additional pumps while menu stays open emit nothing and record zero conceal events.
@@ -115,12 +116,12 @@ void RunHostAudioVolumeTests() {
         require(fadeOutSamples.size() == afterFadeOut, "paused stream stops emitting once faded to silence");
         require(stream.GetStats().ConcealEvents == 0U, "menu pause does not count as dropout concealment");
 
-        // Resume: music swells smoothly from 0 back up to 10000 over ~180 ms (~8640 frames).
+        // Resume: music swells smoothly from 0 back up to 10000 over ~100 ms (~4800 frames).
         capturingFadeIn = true;
         SetHostAudioMenuPaused(false);
-        std::vector<int16_t> resumeChunk(12000 * 2, 10000);
+        std::vector<int16_t> resumeChunk(8000 * 2, 10000);
         stream.Submit(resumeChunk);
-        require(fadeInSamples.size() >= 10000U * 2U, "resume emitted fade-in samples");
+        require(fadeInSamples.size() >= 6000U * 2U, "resume emitted fade-in samples");
         require(fadeInSamples.front() < 500, "fade-in starts gently from near silence");
         require(fadeInSamples.back() == 10000, "fade-in recovers to full amplitude");
         require(stream.GetStats().GameSpeed >= 0.99, "game speed resets cleanly after menu pause");

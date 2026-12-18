@@ -216,9 +216,10 @@ struct SwitchSixAxisReader {
         raw[i].Connected =
             (st.attributes & HidSixAxisSensorAttribute_IsConnected) != 0U;
       }
+      const bool handheldUpright = (index == 0U);
       auto obs = ThreeDsRecomp::Input::AggregateSwitchSixAxisSamples(
           std::span<const ThreeDsRecomp::Input::SwitchSixAxisRawSample>(raw.data(), n),
-          LastSamplingNumber[index], consumeSamples);
+          LastSamplingNumber[index], consumeSamples, handheldUpright);
       BiasFilter.Filter(obs, consumeSamples);
       return obs;
     };
@@ -576,8 +577,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   // desktop). It takes the place of the upstream debug-menu toggle, which
   // drew nothing on this port. While it is open the game sees host UI (no
   // buttons, sticks or touch) and the pad drives the menu.
+  Sm3dlNativeGame::SettingsMenu::Buttons menuButtons;
   {
-    Sm3dlNativeGame::SettingsMenu::Buttons menuButtons;
     if (padAttached) {
       const auto held = [rawPadButtons](SDL_GameControllerButton button) noexcept {
         return (rawPadButtons & (uint32_t{1U} << static_cast<int>(button))) != 0U;
@@ -640,6 +641,48 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       window.Close();
     }
   }
+  // Suppress menu-shortcut combo buttons from guest input starting on frame 0
+  // (before the hold threshold opens Settings) so L+R+Plus / L+R+Minus /
+  // ZL+ZR+Minus never leak into the 3DS L+R+Start/Select soft-reset check.
+  const bool shortcutComboHeld =
+      !hostGuiVisible &&
+      Sm3dlNativeGame::SettingsMenuRuntime::IsShortcutComboHeld(menuButtons);
+  const bool menuUsesLRStartSelect =
+      Sm3dlNativeGame::SettingsMenuRuntime::MenuShortcutUsesLRStartSelect();
+  const bool lrOrZlZrHeld =
+      (menuButtons.L && menuButtons.R) || (menuButtons.ZL && menuButtons.ZR);
+  uint32_t shortcutPadMask = 0U;
+  uint32_t shortcutTapMask = 0U;
+  if (shortcutComboHeld) {
+    const auto maskBtn = [&](bool heldNow, SDL_GameControllerButton btn) noexcept {
+      if (!heldNow) return;
+      const uint32_t bit = uint32_t{1U} << static_cast<int>(btn);
+      shortcutPadMask |= bit;
+      shortcutTapMask |= bit;
+    };
+    maskBtn(menuButtons.L3, SDL_CONTROLLER_BUTTON_LEFTSTICK);
+    maskBtn(menuButtons.R3, SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+    maskBtn(menuButtons.L, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+    maskBtn(menuButtons.R, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+    maskBtn(menuButtons.Plus, SDL_CONTROLLER_BUTTON_START);
+    maskBtn(menuButtons.Minus, SDL_CONTROLLER_BUTTON_BACK);
+    if (menuButtons.ZL) {
+      shortcutPadMask |= uint32_t{1U} << 30;
+      shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
+    }
+    if (menuButtons.ZR) {
+      shortcutPadMask |= uint32_t{1U} << 31;
+      shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
+    }
+  }
+  if (!hostGuiVisible && menuUsesLRStartSelect && lrOrZlZrHeld) {
+    const uint32_t startSelectMask =
+        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_START)) |
+        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_BACK));
+    shortcutPadMask |= startSelectMask;
+    shortcutTapMask |= startSelectMask;
+  }
+  const uint32_t guestPadButtons = rawPadButtons & ~shortcutPadMask;
   const auto &io = ImGui::GetIO();
   const bool keyboardCaptured = hostGuiVisible || io.WantCaptureKeyboard;
   const bool mouseCaptured = hostGuiVisible;
@@ -745,13 +788,19 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     auto &taps = ControllerTaps();
     taps.SetController(selectedInstanceId, triggerThreshold);
     // Taken (and cleared) only by a poll that a guest refresh consumes; host
-    // UI drops them.
-    tapMask = guestRefreshWillConsume || hostGuiVisible ? taps.Take() : taps.Peek();
-    if (hostGuiVisible) tapMask = 0U;
+    // UI or an active menu shortcut combo drops latched shortcut buttons.
+    tapMask = (guestRefreshWillConsume || hostGuiVisible || shortcutComboHeld)
+                  ? taps.Take()
+                  : taps.Peek();
+    if (hostGuiVisible) {
+      tapMask = 0U;
+    } else if (shortcutTapMask != 0U) {
+      tapMask &= ~shortcutTapMask;
+    }
   }
   LusHostButtonSource buttonSource(
       window, keyboardCaptured, mouseCaptured,
-      !hostGuiVisible && padAttached, rawPadButtons, tapMask);
+      !hostGuiVisible && padAttached, guestPadButtons, tapMask);
   const ThreeDsRecomp::Input::HostDeviceEnablement enabledDevices{
       config.KeyboardEnabled,
       config.MouseEnabled,
@@ -759,20 +808,30 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   };
 
   for (size_t index = 0; index < kNativeControlActionCount; ++index) {
-    if (hostGuiVisible) pollingState.PendingPressedActions[index] = false;
+    const auto action = static_cast<NativeControlAction>(index);
+    const bool suppressActionLatch =
+        hostGuiVisible ||
+        (shortcutComboHeld &&
+         (action == NativeControlAction::Start ||
+          action == NativeControlAction::Select ||
+          action == NativeControlAction::L ||
+          action == NativeControlAction::R ||
+          action == NativeControlAction::Zl ||
+          action == NativeControlAction::Zr)) ||
+        (menuUsesLRStartSelect && lrOrZlZrHeld &&
+         (action == NativeControlAction::Start ||
+          action == NativeControlAction::Select));
+    if (suppressActionLatch) pollingState.PendingPressedActions[index] = false;
     const auto &binding = config.Bindings[index];
     const bool physicalHeld = ThreeDsRecomp::Input::IsHostBindingHeld(
         binding, enabledDevices, buttonSource);
     if (physicalHeld && !pollingState.PhysicalActions[index] &&
-        static_cast<NativeControlAction>(index) !=
-            NativeControlAction::Start) {
+        !suppressActionLatch && action != NativeControlAction::Start) {
       pollingState.PendingPressedActions[index] = true;
     }
     pollingState.PhysicalActions[index] = physicalHeld;
     host.Actions[index] = physicalHeld;
-    if (guestRefreshWillConsume &&
-        static_cast<NativeControlAction>(index) !=
-            NativeControlAction::Start) {
+    if (guestRefreshWillConsume && action != NativeControlAction::Start) {
       host.Actions[index] =
           physicalHeld || pollingState.PendingPressedActions[index];
       pollingState.PendingPressedActions[index] = false;
@@ -788,7 +847,7 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       const auto invertAxis = [](int16_t value) noexcept {
         return static_cast<int16_t>(std::clamp(-static_cast<int32_t>(value), -32767, 32767));
       };
-      host.ControllerButtons = rawPadButtons;
+      host.ControllerButtons = guestPadButtons;
       host.LeftStickX = rawLeftX;
       host.LeftStickY = invertAxis(rawLeftY);
       host.RightStickX = rawRightX;
@@ -798,6 +857,9 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     ThreeDsRecomp::Input::SampleSdlController(
         config.ControllerEnabled ? selectedPad : nullptr, host, !hostGuiVisible,
         wantTouchpad ? config.ControllerTouchpadIndex : -1, triggerThreshold);
+    if (!hostGuiVisible && shortcutPadMask != 0U) {
+      host.ControllerButtons &= ~shortcutPadMask;
+    }
   }
   const bool motionControlsOn =
       Sm3dlNativeGame::SettingsMenuRuntime::MotionControlsOn();
@@ -1013,6 +1075,14 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     }
   }
   ApplyNativeControlShortcutTouch(host, frame);
+  if (shortcutComboHeld || (menuUsesLRStartSelect && lrOrZlZrHeld)) {
+    const uint32_t startSelectHid =
+        Sm3dlNativeGame::NativeA32HidButtonMask(
+            Sm3dlNativeGame::NativeA32HidButton::Start) |
+        Sm3dlNativeGame::NativeA32HidButtonMask(
+            Sm3dlNativeGame::NativeA32HidButton::Select);
+    frame.Hid.Buttons &= ~startSelectHid;
+  }
   return frame;
 }
 
@@ -1029,14 +1099,33 @@ Sm3dlNativeGame::NativeA32InputFrame ResolveNativeA32GuestInput(
     resolved = timeline.Sample(guestFrameIndex, runFrameIndex);
     resolved.Exit = physical.Exit;
   } else {
+    const uint32_t lMask = Sm3dlNativeGame::NativeA32HidButtonMask(
+        Sm3dlNativeGame::NativeA32HidButton::L);
+    const uint32_t rMask = Sm3dlNativeGame::NativeA32HidButtonMask(
+        Sm3dlNativeGame::NativeA32HidButton::R);
+    const uint32_t zlMask = Sm3dlNativeGame::NativeA32HidButtonMask(
+        Sm3dlNativeGame::NativeA32HidButton::Zl);
+    const uint32_t zrMask = Sm3dlNativeGame::NativeA32HidButtonMask(
+        Sm3dlNativeGame::NativeA32HidButton::Zr);
     const uint32_t start = Sm3dlNativeGame::NativeA32HidButtonMask(
         Sm3dlNativeGame::NativeA32HidButton::Start);
-    const bool physicalStartHeld = (resolved.Hid.Buttons & start) != 0U;
-    if (Sm3dlNativeGame::ResolveNativeA32PolledButton(
-            physicalStartHeld, startButtonLatch)) {
-      resolved.Hid.Buttons |= start;
+    const uint32_t select = Sm3dlNativeGame::NativeA32HidButtonMask(
+        Sm3dlNativeGame::NativeA32HidButton::Select);
+    const bool suppressSoftReset =
+        Sm3dlNativeGame::SettingsMenuRuntime::MenuShortcutUsesLRStartSelect() &&
+        (((resolved.Hid.Buttons & (lMask | rMask)) == (lMask | rMask)) ||
+         ((resolved.Hid.Buttons & (zlMask | zrMask)) == (zlMask | zrMask)));
+    if (suppressSoftReset) {
+      startButtonLatch = {};
+      resolved.Hid.Buttons &= ~(start | select);
     } else {
-      resolved.Hid.Buttons &= ~start;
+      const bool physicalStartHeld = (resolved.Hid.Buttons & start) != 0U;
+      if (Sm3dlNativeGame::ResolveNativeA32PolledButton(
+              physicalStartHeld, startButtonLatch)) {
+        resolved.Hid.Buttons |= start;
+      } else {
+        resolved.Hid.Buttons &= ~start;
+      }
     }
   }
   // A title's pad shortcut for a touch-only action (ctr_title_profile.h).

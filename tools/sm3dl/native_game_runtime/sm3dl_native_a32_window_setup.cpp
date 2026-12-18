@@ -26,8 +26,12 @@
 #include "fast/backends/gfx_pica_raw_texture_copy.h"
 #include "sm3dl_native_pica_program_descriptor.h"
 #include <cstdlib>
+#include <fstream>
+#include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 #include "sm3dl_native_direct_aot.h"
 #include "sm3dl_title_grass_rules.h"
 #include "starboard_title_hooks.h"
@@ -44,7 +48,47 @@ extern char** __system_argv;
 
 namespace Sm3dlA32Window {
 
+#if defined(__SWITCH__)
+bool SwitchConfigFilePresent(std::string_view name);
+#endif
+
 namespace {
+
+#if defined(__SWITCH__)
+std::ifstream OpenSwitchBootConfig(const char* name,
+                                   std::ios::openmode mode = std::ios::in) {
+  if (!SwitchConfigFilePresent(name)) {
+    std::ifstream missing;
+    missing.setstate(std::ios::failbit);
+    return missing;
+  }
+  return std::ifstream(
+      StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(name), mode);
+}
+
+bool HasSwitchBootConfig(const char* name) {
+  if (!SwitchConfigFilePresent(name)) {
+    return false;
+  }
+  std::error_code ec;
+  return std::filesystem::exists(
+      StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(name), ec);
+}
+#endif
+
+struct ScopedThreadJoin {
+  std::thread Thread;
+  ~ScopedThreadJoin() {
+    if (Thread.joinable()) {
+      Thread.join();
+    }
+  }
+  void Join() {
+    if (Thread.joinable()) {
+      Thread.join();
+    }
+  }
+};
 
 std::vector<Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryRegion>
 BuildPicaMemoryRegions(
@@ -82,7 +126,7 @@ constexpr uint32_t kSwitchAudioDeviceFrames = 1024U;
 uint32_t ReadSwitchAudioSampleRate() {
   const std::string path =
       StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("audio_sample_rate");
-  std::ifstream input(path);
+  std::ifstream input = OpenSwitchBootConfig("audio_sample_rate");
   if (!input) {
     return kSwitchDefaultAudioSampleRate;
   }
@@ -98,8 +142,7 @@ uint32_t ReadSwitchAudioSampleRate() {
 // audren backend keeps only two such buffers, so this is the slack the SDL
 // audio thread has before the voice runs dry.
 uint32_t ReadSwitchAudioDeviceFrames() {
-  std::ifstream input(
-      StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("audio_device_frames"));
+  std::ifstream input = OpenSwitchBootConfig("audio_device_frames");
   long long value = 0;
   if (!input || !(input >> value) || value < 256 || value > 4096) {
     return kSwitchAudioDeviceFrames;
@@ -115,8 +158,7 @@ uint32_t ReadSwitchAudioDeviceFrames() {
 // (crackle) when the game delivers its audio in bursts.
 std::optional<int32_t> ReadAudioTargetFrames() {
 #if defined(__SWITCH__)
-  std::ifstream input(
-      StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("audio_target_frames"));
+  std::ifstream input = OpenSwitchBootConfig("audio_target_frames");
   long long value = 0;
   if (!input || !(input >> value) || value < 512 || value > 16384) return std::nullopt;
   return static_cast<int32_t>(value);
@@ -135,8 +177,7 @@ std::optional<int32_t> ReadAudioTargetFrames() {
 bool ReadHostAudioSwitch(const char *configName, const char *environmentName) {
 #if defined(__SWITCH__)
   (void)environmentName;
-  std::ifstream input(
-      StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(configName));
+  std::ifstream input = OpenSwitchBootConfig(configName);
   if (!input) {
     return true;
   }
@@ -196,13 +237,48 @@ void NativeA32WindowSession::Setup() {
 #else
   Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("manifest_loaded");
 #endif
+  // Overlap reading code.bin once into memory on a worker thread with
+  // independent early init (language detection, mod scan, host config).
+  // Both FindCtrLibraryNatives and MountNativeA32ProcessImage consume slices
+  // of this single buffer instead of reading code.bin twice from SD.
+  std::vector<uint8_t> codeBinBytes;
+  bool codeBinReadOk = false;
+  ScopedThreadJoin codeBinReadThread;
+  if (!manifest->CodeBinPath.empty()) {
+    const std::filesystem::path codeBinPath = manifest->CodeBinPath;
+    codeBinReadThread.Thread = std::thread([codeBinPath, &codeBinBytes, &codeBinReadOk] {
+      try {
+        std::vector<char> ioBuf(512U * 1024U);
+        std::ifstream file;
+        file.rdbuf()->pubsetbuf(ioBuf.data(), static_cast<std::streamsize>(ioBuf.size()));
+        file.open(codeBinPath, std::ios::binary | std::ios::ate);
+        if (!file) {
+          return;
+        }
+        const std::streamoff fileSize = file.tellg();
+        if (fileSize <= 0) {
+          return;
+        }
+        file.seekg(0, std::ios::beg);
+        std::vector<uint8_t> bytes(static_cast<size_t>(fileSize));
+        if (!file.read(reinterpret_cast<char*>(bytes.data()),
+                       static_cast<std::streamsize>(bytes.size()))) {
+          return;
+        }
+        codeBinBytes = std::move(bytes);
+        codeBinReadOk = true;
+      } catch (...) {
+        codeBinReadOk = false;
+      }
+    });
+  }
   titleProfile = titleHooks.SelectProfile != nullptr
                      ? titleHooks.SelectProfile(manifest->TitleId)
                      : Sm3dlNativeGame::SelectCtrTitleProfile(manifest->TitleId);
   genericTitle = !titleProfile.LegacyGuestHooks;
   gForegroundSpinSlices = titleProfile.ForegroundSpinSlices;
 #if defined(__SWITCH__)
-  if (std::ifstream file(titleHooks.Identity.SwitchConfigPath("foreground_spin_slices")); file) {
+  if (std::ifstream file = OpenSwitchBootConfig("foreground_spin_slices"); file) {
     file >> gForegroundSpinSlices;
   }
 #else
@@ -254,8 +330,7 @@ void NativeA32WindowSession::Setup() {
   std::string configuredLanguageCode;
 #if defined(__SWITCH__)
   {
-    std::ifstream langFile(titleHooks.Identity.SwitchConfigPath("language"),
-                           std::ios::binary);
+    std::ifstream langFile = OpenSwitchBootConfig("language", std::ios::binary);
     if (langFile) {
       std::getline(langFile, configuredLanguageCode);
     }
@@ -406,7 +481,7 @@ void NativeA32WindowSession::Setup() {
   }
 #if defined(__SWITCH__)
   if (hostConfig.SvcTraceRules.empty()) {
-    std::ifstream svcTraceConfig(titleHooks.Identity.SwitchConfigPath("svc_trace"));
+    std::ifstream svcTraceConfig = OpenSwitchBootConfig("svc_trace");
     if (svcTraceConfig) {
       const std::string text((std::istreambuf_iterator<char>(svcTraceConfig)), std::istreambuf_iterator<char>());
       hostConfig.SvcTraceRules = Sm3dlNativeGame::ParseCtrSvcTraceRules(text);
@@ -436,7 +511,7 @@ void NativeA32WindowSession::Setup() {
 #if defined(__SWITCH__)
   std::string dumpIntervalLine, dumpMemoryLine;
   if (dumpInterval == nullptr) {
-    std::ifstream dumpConfig(titleHooks.Identity.SwitchConfigPath("guest_state_dump"));
+    std::ifstream dumpConfig = OpenSwitchBootConfig("guest_state_dump");
     if (dumpConfig && std::getline(dumpConfig, dumpIntervalLine)) {
       Sm3dlNativeGame::TrimGuestStateDumpLine(dumpIntervalLine);
       dumpInterval = dumpIntervalLine.c_str();
@@ -465,9 +540,16 @@ void NativeA32WindowSession::Setup() {
   }
   hostConfig.BackupSaveDataOnOpen = true;
   auto &hostServices = hostServicesStorage.emplace(std::move(hostConfig));
-  // Make the session's verified save backup before gameplay starts so the
-  // game's first save write does not stall waiting on backup I/O (B35).
-  hostServices.PrepareSessionSaveBackup();
+  // Overlap the session's verified save backup on a background thread with
+  // process mount, renderer, UI, and audio init; joined cleanly before any
+  // initial savestate load or guest execution touches SaveJournal().
+  ScopedThreadJoin saveBackupThread;
+  saveBackupThread.Thread = std::thread([&hostServices] {
+    try {
+      hostServices.PrepareSessionSaveBackup();
+    } catch (...) {
+    }
+  });
   frameRateContract =
       Sm3dlNativeGame::ResolveNativeFrameRateContract(
           launch.GameplayTiming, launch.PresentationRateHz);
@@ -501,14 +583,15 @@ void NativeA32WindowSession::Setup() {
     // Both only read configuration files; without them nothing changes.
     std::filesystem::path guestProfileConfig;
 #if defined(__SWITCH__)
-    guestProfileConfig = titleHooks.Identity.SwitchConfigPath("guest_profile");
+    if (SwitchConfigFilePresent("guest_profile")) {
+      guestProfileConfig = titleHooks.Identity.SwitchConfigPath("guest_profile");
+    }
     const std::filesystem::path guestProfileOutput =
         titleHooks.Identity.SwitchLogPath("guest_profile.txt");
     const std::filesystem::path guestFunctionMap =
         titleHooks.Identity.SwitchConfigPath("guest_functions.txt");
-    std::error_code overridesError;
-    Sm3dlNativeGame::SetSm3dlGuestOverridesActive(!std::filesystem::exists(
-        titleHooks.Identity.SwitchConfigPath("guest_overrides_off"), overridesError));
+    Sm3dlNativeGame::SetSm3dlGuestOverridesActive(
+        !HasSwitchBootConfig("guest_overrides_off"));
 #else
     if (const char *path = std::getenv("SM3DL_GUEST_PROFILE")) {
       guestProfileConfig = path;
@@ -529,7 +612,9 @@ void NativeA32WindowSession::Setup() {
     // logs/guest_spikes_summary.txt (sm3dl_guest_spike_profile.h).
     std::filesystem::path guestSpikeConfig;
 #if defined(__SWITCH__)
-    guestSpikeConfig = titleHooks.Identity.SwitchConfigPath("guest_spike_ms");
+    if (SwitchConfigFilePresent("guest_spike_ms")) {
+      guestSpikeConfig = titleHooks.Identity.SwitchConfigPath("guest_spike_ms");
+    }
     const std::filesystem::path guestSpikeLog =
         titleHooks.Identity.SwitchLogPath("guest_spikes.txt");
     const std::filesystem::path guestSpikeSummary =
@@ -554,9 +639,11 @@ void NativeA32WindowSession::Setup() {
     const bool guestSpikes = guestSpikeFile;
 #endif
     Sm3dlNativeGame::GuestProfileOptions guestProfileOptions;
-    bool guestProfileOn = Sm3dlNativeGame::GuestBlockProfiler::LoadConfig(
-        guestProfileConfig, guestProfileOutput, guestFunctionMap,
-        &guestProfileOptions);
+    bool guestProfileOn =
+        !guestProfileConfig.empty() &&
+        Sm3dlNativeGame::GuestBlockProfiler::LoadConfig(
+            guestProfileConfig, guestProfileOutput, guestFunctionMap,
+            &guestProfileOptions);
     if (!guestProfileOn && guestSpikes) {
       guestProfileOptions = {};
       guestProfileOptions.DumpEveryHostFrames = 0U; // spike profile only
@@ -663,6 +750,14 @@ void NativeA32WindowSession::Setup() {
     if (!titleProfile.ManualCompiledFunctions)
       enableManualCompiledFunctions = false;
   }
+#if defined(SM3DL_WHOLE_AOT_PRODUCT_MODE)
+  // Product mode executes the audited whole-AOT graph directly and never
+  // installs ExecuteNativeCandidate, so skip building/sorting the ~144k
+  // nativeCandidateEntries list (~20 ms saved on Switch cold boot).
+  Sm3dlNativeGame::ResetSm3dlCompiledFunctionStats();
+  Sm3dlNativeGame::SetSm3dlCompiledFunctionProfilingEnabled(
+      launch.ProfileA32Runtime);
+#else
   trueAotEntries = Sm3dlNativeGame::Sm3dlTrueAotBlockEntryPoints();
   compiledFunctionEntries =
       Sm3dlNativeGame::Sm3dlCompiledFunctionEntryPoints(
@@ -687,7 +782,6 @@ void NativeA32WindowSession::Setup() {
                                   trueAotEntries.begin(), trueAotEntries.end());
     Sm3dlNativeGame::ResetSm3dlTrueAotBlockStats();
   }
-#if !defined(SM3DL_WHOLE_AOT_PRODUCT_MODE)
   wholeAotObservableExitBlocks.insert(
       wholeAotObservableExitBlocks.end(), picaCompositionHooks.begin(),
       picaCompositionHooks.end());
@@ -707,36 +801,57 @@ void NativeA32WindowSession::Setup() {
       std::unique(wholeAotObservableExitBlocks.begin(),
                   wholeAotObservableExitBlocks.end()),
       wholeAotObservableExitBlocks.end());
+  // Join background code.bin read before scanning executable segments and
+  // mounting the process image from the same single in-memory buffer.
+  codeBinReadThread.Join();
   // Generic title: RVCT library routines that discovery leaves out
   // (CFG opened by the __fpl helper with a literal after the BL) run
   // natively, found by their bytes in the executable segment.
   std::vector<Sm3dlNativeGame::CtrLibraryNativeEntry> libraryNatives;
   if (genericTitle) {
-    std::ifstream codeBin(manifest->CodeBinPath, std::ios::binary);
-    for (const auto &segment : manifest->Segments) {
-      if (!segment.Executable || segment.FileSize == 0U || !codeBin)
-        continue;
-      std::vector<uint8_t> bytes(segment.FileSize);
-      codeBin.clear();
-      codeBin.seekg(static_cast<std::streamoff>(segment.FileOffset));
-      if (!codeBin.read(reinterpret_cast<char *>(bytes.data()),
-                        static_cast<std::streamsize>(bytes.size())))
-        continue;
-      Sm3dlNativeGame::FindCtrLibraryNatives(segment.Address, bytes,
-                                            libraryNatives);
+    if (codeBinReadOk) {
+      for (const auto &segment : manifest->Segments) {
+        if (!segment.Executable || segment.FileSize == 0U ||
+            segment.FileOffset > codeBinBytes.size() ||
+            segment.FileSize > codeBinBytes.size() - segment.FileOffset) {
+          continue;
+        }
+        const std::span<const uint8_t> bytes(
+            codeBinBytes.data() + segment.FileOffset, segment.FileSize);
+        Sm3dlNativeGame::FindCtrLibraryNatives(segment.Address, bytes,
+                                              libraryNatives);
+      }
+    } else {
+      std::ifstream codeBin(manifest->CodeBinPath, std::ios::binary);
+      for (const auto &segment : manifest->Segments) {
+        if (!segment.Executable || segment.FileSize == 0U || !codeBin)
+          continue;
+        std::vector<uint8_t> bytes(segment.FileSize);
+        codeBin.clear();
+        codeBin.seekg(static_cast<std::streamoff>(segment.FileOffset));
+        if (!codeBin.read(reinterpret_cast<char *>(bytes.data()),
+                          static_cast<std::streamsize>(bytes.size())))
+          continue;
+        Sm3dlNativeGame::FindCtrLibraryNatives(segment.Address, bytes,
+                                              libraryNatives);
+      }
     }
     for (const auto &entry : libraryNatives) {
       std::fprintf(stderr, "SM3DL_LIBRARY_NATIVE pc=0x%08X %s\n", entry.Pc,
                    Sm3dlNativeGame::CtrLibraryNativeName(entry.Kind));
+#if !defined(SM3DL_WHOLE_AOT_PRODUCT_MODE)
       nativeCandidateEntries.push_back(entry.Pc);
+#endif
     }
   }
+#if !defined(SM3DL_WHOLE_AOT_PRODUCT_MODE)
   std::sort(nativeCandidateEntries.begin(), nativeCandidateEntries.end());
   nativeCandidateEntries.erase(
       std::unique(nativeCandidateEntries.begin(), nativeCandidateEntries.end()),
       nativeCandidateEntries.end());
   Sm3dlNativeGame::ConfigureSm3dlNativeA32Candidates(
       nativeCandidateEntries);
+#endif
   auto &process = processStorage.emplace(
       Sm3dlNativeGame::Sm3dlNativeA32Registry(), hostServices);
   process.SetManualCompiledFunctionsEnabled(enableManualCompiledFunctions);
@@ -806,9 +921,15 @@ void NativeA32WindowSession::Setup() {
   process.SetTimingEnabled(launch.ProfileA32Runtime);
   // Guest time per guest thread in logs/perf.txt (config/gpu_timing or
   // config/thread_timing): which thread the audio chain runs on and its cost.
+#if defined(__SWITCH__)
+  process.SetThreadTimingEnabled(
+      OpenSwitchBootConfig("gpu_timing").good() ||
+      OpenSwitchBootConfig("thread_timing").good());
+#else
   process.SetThreadTimingEnabled(
       std::ifstream(titleHooks.Identity.SwitchConfigPath("gpu_timing")).good() ||
       std::ifstream(titleHooks.Identity.SwitchConfigPath("thread_timing")).good());
+#endif
 #if !defined(SM3DL_WHOLE_AOT_PRODUCT_MODE)
   // Native candidates are experimental reconstruction aids.  The product
   // executes the audited whole-AOT graph and never substitutes source-native
@@ -831,8 +952,14 @@ void NativeA32WindowSession::Setup() {
                                    &nativeCandidateDispatch);
   }
 #endif
-  if (!Sm3dlNativeGame::MountNativeA32ProcessImage(
-          process, *manifest, std::filesystem::path{}, &error)) {
+  const bool mountedProcessImage =
+      codeBinReadOk
+          ? Sm3dlNativeGame::MountNativeA32ProcessImage(
+                process, *manifest, std::span<const uint8_t>(codeBinBytes), &error)
+          : Sm3dlNativeGame::MountNativeA32ProcessImage(
+                process, *manifest, std::filesystem::path{}, &error);
+  std::vector<uint8_t>().swap(codeBinBytes);
+  if (!mountedProcessImage) {
     throw std::runtime_error(error);
   }
 #if defined(__SWITCH__)
@@ -877,9 +1004,9 @@ void NativeA32WindowSession::Setup() {
     bool singleScreenDebugUpper = false;
     bool dropRightEye = true;
 #if defined(__SWITCH__)
-    if (std::ifstream(titleHooks.Identity.SwitchConfigPath("single_screen_off"))) singleScreen = false;
-    singleScreenDebug = static_cast<bool>(std::ifstream(titleHooks.Identity.SwitchConfigPath("single_screen_debug")));
-    if (std::ifstream(titleHooks.Identity.SwitchConfigPath("keep_right_eye"))) dropRightEye = false;
+    if (OpenSwitchBootConfig("single_screen_off")) singleScreen = false;
+    singleScreenDebug = static_cast<bool>(OpenSwitchBootConfig("single_screen_debug"));
+    if (OpenSwitchBootConfig("keep_right_eye")) dropRightEye = false;
 #else
     if (const char* value = std::getenv("SM3DL_SINGLE_SCREEN")) singleScreen = singleScreen && value[0] != '0';
     if (const char* value = std::getenv("SM3DL_SINGLE_SCREEN_DEBUG")) {
@@ -894,7 +1021,7 @@ void NativeA32WindowSession::Setup() {
     // map is only reachable this way until it has a signature.
     std::string forcedSceneName;
 #if defined(__SWITCH__)
-    if (std::ifstream sceneFile(titleHooks.Identity.SwitchConfigPath("single_screen_scene")); sceneFile) {
+    if (std::ifstream sceneFile = OpenSwitchBootConfig("single_screen_scene"); sceneFile) {
       sceneFile >> forcedSceneName;
     }
 #else
@@ -980,7 +1107,7 @@ void NativeA32WindowSession::Setup() {
         filter.SetFilterSkipsRightEye(titleProfile.FilterSkipsRightEye);
         bool hudDebug = false;
 #if defined(__SWITCH__)
-        hudDebug = static_cast<bool>(std::ifstream(titleHooks.Identity.SwitchConfigPath("widescreen_hud_debug")));
+        hudDebug = static_cast<bool>(OpenSwitchBootConfig("widescreen_hud_debug"));
 #else
         if (const char* value = std::getenv("SM3DL_WIDESCREEN_HUD_DEBUG")) {
           hudDebug = value[0] != '\0' && value[0] != '0';
@@ -1026,7 +1153,7 @@ void NativeA32WindowSession::Setup() {
 #if defined(__SWITCH__)
     // Without the file: on with deko3d (B56, 2026-12-08: the kit's value), off with OpenGL.
     gpuRawCopies = Fast::Deko3dRendererSelected();
-    if (std::ifstream rawCopiesConfig(titleHooks.Identity.SwitchConfigPath("gpu_raw_copies"));
+    if (std::ifstream rawCopiesConfig = OpenSwitchBootConfig("gpu_raw_copies");
         rawCopiesConfig) {
       std::string text;
       std::getline(rawCopiesConfig, text);
@@ -1048,7 +1175,7 @@ void NativeA32WindowSession::Setup() {
   bool throughputRepeatable = false;
   if (launch.Host.ThroughputBenchmark) {
     std::string text;
-    std::ifstream keepTiming(titleHooks.Identity.SwitchConfigPath("throughput_timing"));
+    std::ifstream keepTiming = OpenSwitchBootConfig("throughput_timing");
     if (keepTiming) std::getline(keepTiming, text);
     throughputRepeatable = text.empty() || text[0] != '1';
     std::fprintf(stderr, "SM3DL_THROUGHPUT_REPEATABLE on=%d (graphics worker, load boost and sound deferral %s)\n",
@@ -1063,7 +1190,7 @@ void NativeA32WindowSession::Setup() {
 #if defined(__SWITCH__)
     gxWorkerRequested = true; // without the file: on (B56, 2026-12-08: the kit's value); "0" turns it off
     {
-      std::ifstream gxWorkerConfig(titleHooks.Identity.SwitchConfigPath("gx_worker"));
+      std::ifstream gxWorkerConfig = OpenSwitchBootConfig("gx_worker");
       if (gxWorkerConfig) {
         std::string text;
         std::getline(gxWorkerConfig, text);
@@ -1093,7 +1220,7 @@ void NativeA32WindowSession::Setup() {
 #if defined(__SWITCH__)
     loadBoostMilliseconds = Sm3dlNativeGame::NativeLoadBoost::kDefaultBudgetMilliseconds;
     {
-      std::ifstream loadBoostConfig(titleHooks.Identity.SwitchConfigPath("load_boost_ms"));
+      std::ifstream loadBoostConfig = OpenSwitchBootConfig("load_boost_ms");
       if (loadBoostConfig) {
         std::string text;
         std::getline(loadBoostConfig, text);
@@ -1114,7 +1241,7 @@ void NativeA32WindowSession::Setup() {
       // (uses load_boost_ms).
       double drawBudgetMilliseconds = -1.0;
 #if defined(__SWITCH__)
-      std::ifstream drawBoostConfig(titleHooks.Identity.SwitchConfigPath("load_boost_draw_ms"));
+      std::ifstream drawBoostConfig = OpenSwitchBootConfig("load_boost_draw_ms");
       if (drawBoostConfig) {
         std::string text;
         std::getline(drawBoostConfig, text);
@@ -1136,8 +1263,9 @@ void NativeA32WindowSession::Setup() {
       // disabled for repeatable B57 benchmarks).
       const bool cpuBoostLoad =
           !throughputRepeatable &&
-          Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(
-              titleHooks.Identity.SwitchConfigPath("cpu_boost_load"));
+          (!SwitchConfigFilePresent("cpu_boost_load") ||
+           Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(
+               titleHooks.Identity.SwitchConfigPath("cpu_boost_load")));
       loadCpuBoost.SetEnabled(cpuBoostLoad && loadBoost.Enabled());
       std::fprintf(stderr, "SM3DL_CPU_BOOST_LOAD enabled=%d\n", loadCpuBoost.Enabled() ? 1 : 0);
     }
@@ -1163,10 +1291,10 @@ void NativeA32WindowSession::Setup() {
     (void)hitchWriter->Push(sessionStart + "\n");
   }
   switchHeapStatsEnabled =
-      std::ifstream(titleHooks.Identity.SwitchConfigPath("heap_stats")).good() ||
-      std::ifstream(titleHooks.Identity.SwitchConfigPath("gpu_timing")).good();
+      OpenSwitchBootConfig("heap_stats").good() ||
+      OpenSwitchBootConfig("gpu_timing").good();
   {
-    std::ifstream input(titleHooks.Identity.SwitchConfigPath("heap_check_windows"));
+    std::ifstream input = OpenSwitchBootConfig("heap_check_windows");
     long long value = 0;
     switchHeapCheckWindows =
         input && (input >> value) && value >= 1 && value <= 1000
@@ -1188,8 +1316,7 @@ void NativeA32WindowSession::Setup() {
   hostArgs.AudioDesiredBuffered = 2048;
   {
     // A/B switch for the hand-written guest functions (no rebuild needed).
-    std::error_code overridesError;
-    if (std::filesystem::exists(titleHooks.Identity.SwitchConfigPath("no_guest_overrides"), overridesError)) {
+    if (HasSwitchBootConfig("no_guest_overrides")) {
       Sm3dlNativeGame::SetSm3dlGuestOverridesEnabled(false);
     }
   }
@@ -1371,6 +1498,23 @@ void NativeA32WindowSession::Setup() {
   window.SetTextureFilter(Fast::FILTER_LINEAR);
   inputTimeline = Sm3dlNativeGame::NativeA32InputTimeline::LoadFile(
       launch.Host.InputTimelinePath);
+  {
+#if defined(__SWITCH__)
+    bool forceInteractiveMiiSelector = false;
+    if (std::ifstream miiOverride = OpenSwitchBootConfig("interactive_mii_selector")) {
+      std::string text;
+      std::getline(miiOverride, text);
+      forceInteractiveMiiSelector = text.empty() || text[0] != '0';
+    }
+    const bool interactiveMiiSelector =
+        (launch.Host.InputTimelinePath.empty() && !throughputRepeatable) ||
+        forceInteractiveMiiSelector;
+#else
+    const bool interactiveMiiSelector =
+        launch.Host.InputTimelinePath.empty() && !launch.Host.ThroughputBenchmark;
+#endif
+    hostServices.SetInteractiveMiiSelectorEnabled(interactiveMiiSelector);
+  }
 #if defined(__SWITCH__)
   // Wire Nintendo Switch's native on-screen keyboard (swkbd) for interactive
   // sessions in application (title-override) mode; automated input timelines
@@ -1453,13 +1597,17 @@ void NativeA32WindowSession::Setup() {
           if (!hintUtf8.empty()) {
             swkbdConfigSetGuideText(&kbd, hintUtf8.c_str());
           }
+          const bool wasAudioMenuPaused = Sm3dlNativeGame::HostAudioMenuPaused();
+          Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+          StarboardCtr::HdRumble::SilenceForBlockingIo();
           StarboardCtr::HdRumble::SetPaused(true);
-          StarboardCtr::HdRumble::TickHostFrame(0.0F);
           renderStream.Drain();
+          std::this_thread::sleep_for(std::chrono::milliseconds(45));
           char outUtf8[512] = {};
           const Result rc = swkbdShow(&kbd, outUtf8, sizeof(outUtf8));
           swkbdClose(&kbd);
           StarboardCtr::HdRumble::SetPaused(false);
+          Sm3dlNativeGame::SetHostAudioMenuPaused(wasAudioMenuPaused);
           if (R_SUCCEEDED(rc)) {
             resp.Handled = true;
             resp.Cancelled = false;
@@ -1570,10 +1718,9 @@ void NativeA32WindowSession::Setup() {
                hostAudioResampler.has_value() ? "game resampler" : "no conversion",
                audioPlayer != nullptr ? audioPlayer->GetSampleLength() : 0);
   {
-    std::error_code dumpError;
     auto *sdlPlayer = dynamic_cast<Ship::SDLAudioPlayer *>(audioPlayer.get());
     if (sdlPlayer != nullptr && audioPlayer->IsInitialized() &&
-        std::filesystem::exists(titleHooks.Identity.SwitchConfigPath("audio_dump"), dumpError)) {
+        HasSwitchBootConfig("audio_dump")) {
       sdlPlayer->StartPcmCapture(titleHooks.Identity.SwitchLogPath("audio_dump.wav"),
                                  kSwitchAudioDumpSeconds);
     }
@@ -1607,6 +1754,9 @@ void NativeA32WindowSession::Setup() {
                    process.Memory().WatchedRangeCount());
     }
   }
+  // Ensure background session save backup finished before any initial
+  // savestate load or guest execution can access hostServices.SaveJournal().
+  saveBackupThread.Join();
   if (!launch.LoadStatePath.empty()) {
 #if defined(__SWITCH__)
     WriteSwitchBootStage("initial_savestate_loading");
@@ -1665,6 +1815,11 @@ void NativeA32WindowSession::Setup() {
     std::cout << "sm3dl_native_game: loaded initial state at frame "
               << frameCount << " from " << launch.LoadStatePath.string()
               << '\n';
+#if defined(__SWITCH__)
+    // An initial --load-state resumes directly into 3D gameplay; drop boot
+    // FastLoad immediately so the first restored frame runs at full GPU clock.
+    Sm3dlNativeGame::EndSwitchBootFastLoad();
+#endif
   } else {
 #if defined(__SWITCH__)
     WriteSwitchBootStage("initial_guest_dispatch");
@@ -1700,11 +1855,9 @@ void NativeA32WindowSession::Setup() {
     phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
     RequireRunnableGuest(processResult);
   }
-#if defined(__SWITCH__)
-  // Drop startup FastLoad before entering the 3D render loop so GPU runs at
-  // full clock from the very first gameplay frame.
-  Sm3dlNativeGame::EndSwitchBootFastLoad();
-#endif
+  // Cold boot keeps ApmCpuBoostMode_FastLoad active past initial_guest_wait
+  // through the heavy initial RomFS/Yaz0 decompression until preparation_done
+  // in RunFrame() releases it right before steady gameplay.
   timing = WindowDemoTimingState{};  // its default members read the clock here
   presentationPacingPolicy =
       Fast::Sm3dl::ResolvePresentationPacingPolicy(EffectiveFrameRateMode());
@@ -1731,7 +1884,7 @@ void NativeA32WindowSession::Setup() {
   // config/audio_deferred: absent = on, "0" = DSP frames before the guest
   // refresh as before (A/B).
   {
-    std::ifstream audioDeferredFile(titleHooks.Identity.SwitchConfigPath("audio_deferred"));
+    std::ifstream audioDeferredFile = OpenSwitchBootConfig("audio_deferred");
     const bool present = audioDeferredFile.good();
     std::string text;
     if (present) std::getline(audioDeferredFile, text);
@@ -1751,12 +1904,12 @@ void NativeA32WindowSession::Setup() {
   // a number in 0..15 (e.g. "0.5") to tune the offset in milliseconds.
   {
     frameSpikesEnabled =
-        std::ifstream(titleHooks.Identity.SwitchConfigPath("frame_spikes")).good() ||
-        std::ifstream(titleHooks.Identity.SwitchConfigPath("gpu_timing")).good();
+        OpenSwitchBootConfig("frame_spikes").good() ||
+        OpenSwitchBootConfig("gpu_timing").good();
     const bool allowVsyncPacer =
         !hostArgs.ThroughputBenchmark && hostArgs.FixedDeltaSeconds <= 0.0;
     if (allowVsyncPacer) {
-      std::ifstream pacerVsyncFile(titleHooks.Identity.SwitchConfigPath("pacer_vsync"));
+      std::ifstream pacerVsyncFile = OpenSwitchBootConfig("pacer_vsync");
       const bool present = pacerVsyncFile.good();
       std::string text;
       if (present) std::getline(pacerVsyncFile, text);
@@ -1923,12 +2076,10 @@ void NativeA32WindowSession::Setup() {
   bool openGlWorker = false;
   if (hostArgs.Renderer == "opengl") {
 #if defined(__SWITCH__)
-    std::error_code optInError;
     // On by default since it moved ~10 ms of GL work off the game thread on
     // the console; config/serial_presentation turns it off.
     openGlWorker = parallelPresentation &&
-        !std::filesystem::exists(titleHooks.Identity.SwitchConfigPath("serial_presentation"),
-                                 optInError);
+        !HasSwitchBootConfig("serial_presentation");
 #endif
     parallelPresentation = openGlWorker;
   }
@@ -1992,9 +2143,7 @@ void NativeA32WindowSession::Setup() {
     // the guest at most one frame ahead of the renderer). The stream supports
     // it (SetMaxFramesInFlight, tested); the session does not yet.
     {
-      std::error_code framesInFlightError;
-      if (std::filesystem::exists(titleHooks.Identity.SwitchConfigPath("frames_in_flight"),
-                                  framesInFlightError)) {
+      if (HasSwitchBootConfig("frames_in_flight")) {
         std::fprintf(stderr, "SM3DL frames_in_flight ignored (1 frame in flight)\n");
       }
       renderStream.SetMaxFramesInFlight(1U);
@@ -2002,13 +2151,12 @@ void NativeA32WindowSession::Setup() {
 #endif
     // config/early_frame_slot: present = on, content "0" = off (A/B).
     {
-      std::ifstream earlySlotFile(
+      std::ifstream earlySlotFile =
 #if defined(__SWITCH__)
-          titleHooks.Identity.SwitchConfigPath("early_frame_slot")
+          OpenSwitchBootConfig("early_frame_slot");
 #else
-          "config/early_frame_slot"
+          std::ifstream("config/early_frame_slot");
 #endif
-      );
       if (earlySlotFile.is_open()) {
         std::string value;
         std::getline(earlySlotFile, value);
@@ -2022,8 +2170,7 @@ void NativeA32WindowSession::Setup() {
     {
       stepPrePrepareEnabled = false;
 #if defined(__SWITCH__)
-      std::ifstream prePrepFile(
-          titleHooks.Identity.SwitchConfigPath("step_preprepare"));
+      std::ifstream prePrepFile = OpenSwitchBootConfig("step_preprepare");
       if (prePrepFile.is_open()) {
         std::string value;
         std::getline(prePrepFile, value);
@@ -2064,11 +2211,8 @@ void NativeA32WindowSession::Setup() {
     bool deferredPicaPlans = false;
     bool picaPlanWorker = true;
 #if defined(__SWITCH__)
-    std::error_code picaPlanError;
-    deferredPicaPlans = !std::filesystem::exists(
-        titleHooks.Identity.SwitchConfigPath("serial_pica"), picaPlanError);
-    picaPlanWorker = !std::filesystem::exists(
-        titleHooks.Identity.SwitchConfigPath("pica_plan_render_thread"), picaPlanError);
+    deferredPicaPlans = !HasSwitchBootConfig("serial_pica");
+    picaPlanWorker = !HasSwitchBootConfig("pica_plan_render_thread");
 #else
     const char* deferredPicaPlanEnvironment =
         std::getenv("SM3DL_DEFERRED_PICA_PLAN");
@@ -2086,8 +2230,7 @@ void NativeA32WindowSession::Setup() {
         std::string_view(apiPointer->GetName()) == "deko3d";
 #ifdef __SWITCH__
     predecodeTextures = predecodeTextures &&
-        !std::filesystem::exists(
-            titleHooks.Identity.SwitchConfigPath("no_texture_predecode"), picaPlanError);
+        !HasSwitchBootConfig("no_texture_predecode");
 #endif
     picaPlanBuilder.SetPredecodeTextures(predecodeTextures);
     picaPlanBuilder.Configure(deferredPicaPlans && parallelPresentation,
@@ -2108,8 +2251,7 @@ void NativeA32WindowSession::Setup() {
         -> std::optional<std::string> {
 #if defined(__SWITCH__)
       (void)environment;
-      std::ifstream input(
-          StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file));
+      std::ifstream input = OpenSwitchBootConfig(file);
       if (!input) return std::nullopt;
       std::string text;
       std::getline(input, text);

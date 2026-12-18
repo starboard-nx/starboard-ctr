@@ -107,6 +107,37 @@ std::u16string ReadUtf16Z(const uint8_t* bytes, size_t maxBytes) {
     return out;
 }
 
+std::string Utf16ToUtf8(std::u16string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0U; i < in.size(); ++i) {
+        uint32_t cp = static_cast<uint32_t>(in[i]);
+        if (cp >= 0xD800U && cp <= 0xDBFFU && i + 1U < in.size()) {
+            const uint32_t low = static_cast<uint32_t>(in[i + 1U]);
+            if (low >= 0xDC00U && low <= 0xDFFFU) {
+                cp = 0x10000U + (((cp - 0xD800U) << 10U) | (low - 0xDC00U));
+                ++i;
+            }
+        }
+        if (cp < 0x80U) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800U) {
+            out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        } else if (cp < 0x10000U) {
+            out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        } else {
+            out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        }
+    }
+    return out;
+}
+
 // Encodes keyboard result text (either from an interactive platform keyboard
 // handler such as Switch swkbd, or the default console username fallback) and
 // updates the 3DS SoftwareKeyboardConfig return fields.
@@ -278,6 +309,38 @@ void NativeA32CtrHostServices::SendAptParameter(AptParameter parameter) {
         mAptParameterEvent->AvailableCount = 1;
         WakeSynchronizationWaiters();
     }
+}
+
+void NativeA32CtrHostServices::CompleteMiiSelector(
+    bool cancelled, const std::array<uint8_t, 96>* chosenCfsd) {
+    if (!mPendingMiiSelector) {
+        return;
+    }
+    const uint32_t appletId = mPendingMiiSelectorAppletId;
+    const uint32_t parent = mPendingMiiSelectorParent;
+    const bool allowCancel = mPendingMiiSelectorRequest.EnableCancelButton;
+    mPendingMiiSelector = false;
+    mPendingMiiSelectorAppletId = 0U;
+    mPendingMiiSelectorParent = 0U;
+    mPendingMiiSelectorRequest = {};
+    mAptLibraryApplet = {};
+
+    std::vector<uint8_t> miiResult(0x84U, 0U);
+    if (cancelled && allowCancel) {
+        PutBe32(miiResult, 0x00U, 1U);           // return_code: cancelled
+        PutBe32(miiResult, 0x04U, 0U);           // is_guest_mii_selected
+        PutBe32(miiResult, 0x08U, 0xFFFFFFFFU);  // selected_guest_mii_index
+    } else if (chosenCfsd != nullptr) {
+        PutBe32(miiResult, 0x00U, 0U);           // return_code: Mii chosen
+        PutBe32(miiResult, 0x04U, 0U);           // is_guest_mii_selected
+        PutBe32(miiResult, 0x08U, 0xFFFFFFFFU);  // selected_guest_mii_index
+        std::copy(chosenCfsd->begin(), chosenCfsd->end(),
+                  miiResult.begin() + 0x0CU);
+    } else {
+        miiResult = StandardMiiResult();
+    }
+    SendAptParameter({appletId, parent, kAptSignalWakeupByExit, nullptr,
+                      std::move(miiResult)});
 }
 
 std::optional<NativeA32HostResult> NativeA32CtrHostServices::HandleAptAppletRequest(
@@ -523,8 +586,37 @@ std::optional<NativeA32HostResult> NativeA32CtrHostServices::HandleAptAppletRequ
             SendAptParameter({appletId, parent, kAptSignalWakeupByExit, nullptr, std::move(config)});
             return result(kResultSuccess, ":StartLibraryApplet" + id + ":SoftwareKeyboard:WakeupByExit");
         }
-        // Wakeup with the MiiConfig -> the selector closes at once (Azahar's
-        // default frontend): WakeupByExit to the launcher, with the MiiResult.
+        if (mInteractiveMiiSelectorEnabled) {
+            std::vector<uint8_t> config(kAptMiiConfigSize, 0U);
+            if (!memory.ReadBytes(bufferAddress, config)) {
+                event.Name += ":StartLibraryApplet" + id + ":MiiSelector:unreadable-config";
+                return std::nullopt;
+            }
+            CtrMiiSelectorRequest req;
+            req.EnableCancelButton = config[0x00U] != 0U;
+            req.EnableGuestMii = config[0x01U] != 0U;
+            // MiiConfig (0x104 bytes, 3dbrew Mii_Selector): UTF-16LE title is
+            // 64 code units at +0x08..+0x87 and initial_index is u32 at +0x90.
+            std::string rawTitle = Utf16ToUtf8(ReadUtf16Z(config.data() + 0x08U, 0x80U));
+            const bool printableTitle = !rawTitle.empty() &&
+                std::all_of(rawTitle.begin(), rawTitle.end(), [](unsigned char ch) {
+                    return ch >= 0x20U && ch != 0x7FU;
+                });
+            if (printableTitle) {
+                req.Title = std::move(rawTitle);
+            }
+            req.InitialIndex = ReadLe32(config, 0x90U);
+            mPendingMiiSelector = true;
+            mPendingMiiSelectorAppletId = appletId;
+            mPendingMiiSelectorParent = slot.Parent;
+            mPendingMiiSelectorRequest = std::move(req);
+            // Leave slot.Registered = true and defer WakeupByExit until
+            // CompleteMiiSelector() is called by the host Mii picker UI.
+            return result(kResultSuccess, ":StartLibraryApplet" + id + ":MiiSelector:Pending");
+        }
+        // Wakeup with the MiiConfig -> the selector closes at once when
+        // interactive mode is disabled (unit tests & deterministic timelines):
+        // WakeupByExit to the launcher, with the MiiResult.
         const uint32_t parent = slot.Parent;
         slot = {};
         SendAptParameter({appletId, parent, kAptSignalWakeupByExit, nullptr, StandardMiiResult()});
