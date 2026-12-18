@@ -1290,8 +1290,11 @@ void NativeA32WindowSession::Setup() {
 #if defined(__SWITCH__)
   if (offload.Perf) {
     // 8 MiB per file during the run too (the start-up rotation's limit), then NAME.old.txt.
+    // Batch up to 15 s of perf windows into a single SD open/write/close (Stop()
+    // flushes immediately on clean exit) to cut Horizon sdmc: lock contention by 6x.
     constexpr uint64_t kLogRotateBytes = 8ULL << 20U;
-    perfWriter.emplace(titleHooks.Identity.SwitchLogPath("perf.txt"), 32U, 0U, kLogRotateBytes);
+    constexpr uint32_t kPerfGatherMs = 15000U;
+    perfWriter.emplace(titleHooks.Identity.SwitchLogPath("perf.txt"), 32U, kPerfGatherMs, kLogRotateBytes);
     // One open of the file per second at most (a line per late picture came to 9 opens a second on the console).
     hitchWriter.emplace(titleHooks.Identity.SwitchLogPath("hitches.txt"), 256U, 1000U, kLogRotateBytes);
     // Each run's first line names the program file that was started, so a console comparison with two programs

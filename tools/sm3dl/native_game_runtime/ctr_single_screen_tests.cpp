@@ -3023,6 +3023,43 @@ void TestMeasureNdcMemoEquivalence() {
             Require(sameBoundsExact(b3, ref0), "post-refresh bounds mismatch");
             Require(CtrSingleScreenMeasureTestHook::VersionHits(composer) == vhAfterRefresh + 1U,
                     "expected version hit immediately after content-hit generation refresh");
+
+            // Shared unit-quad vertex buffer drawn 24 times with 24 distinct float
+            // uniform translations (well past kMaxVersionCandidates) must hit
+            // Layer 1 VersionHits on every single sprite on the next frame!
+            {
+                auto shared = sp;
+                Sm3dlPicaDecodedDrawState sharedSt;
+                Require(DecodeSm3dlPicaDrawState(shared.Registers, shared.Indexed, sharedSt, &error), error);
+                constexpr size_t kSharedQuads = 24U;
+                std::vector<std::remove_const_t<decltype(b0)>> expected(kSharedQuads);
+                for (size_t q = 0U; q < kSharedQuads; ++q) {
+                    shared.Floats[0][3] = -0.8F + 0.06F * static_cast<float>(q);
+                    shared.Floats[1][3] = -0.5F + 0.04F * static_cast<float>(q);
+                    expected[q] = CtrSingleScreenMeasureTestHook::MeasureNdcUncached(
+                        composer, shared.Registers, shared.Shader, shared.Floats, shared.Defaults, shared.Indexed,
+                        sharedSt, false);
+                    const auto bFirst = CtrSingleScreenMeasureTestHook::MeasureNdc(
+                        composer, shared.Registers, shared.Shader, shared.Floats, shared.Defaults, shared.Indexed,
+                        sharedSt, false);
+                    Require(sameBoundsExact(bFirst, expected[q]), "shared quad first-frame bounds mismatch");
+                }
+                const uint64_t vhSharedBefore = CtrSingleScreenMeasureTestHook::VersionHits(composer);
+                const uint64_t missSharedBefore = CtrSingleScreenMeasureTestHook::Misses(composer);
+                for (size_t q = 0U; q < kSharedQuads; ++q) {
+                    shared.Floats[0][3] = -0.8F + 0.06F * static_cast<float>(q);
+                    shared.Floats[1][3] = -0.5F + 0.04F * static_cast<float>(q);
+                    const auto bSecond = CtrSingleScreenMeasureTestHook::MeasureNdc(
+                        composer, shared.Registers, shared.Shader, shared.Floats, shared.Defaults, shared.Indexed,
+                        sharedSt, false);
+                    Require(sameBoundsExact(bSecond, expected[q]), "shared quad second-frame bounds mismatch");
+                    Require(!CtrSingleScreenMeasureTestHook::LastGatheredValid(composer),
+                            "shared quad beyond kMaxVersionCandidates gathered vertices instead of version-hitting");
+                }
+                Require(CtrSingleScreenMeasureTestHook::VersionHits(composer) == vhSharedBefore + kSharedQuads &&
+                            CtrSingleScreenMeasureTestHook::Misses(composer) == missSharedBefore,
+                        "expected all 24 shared-quad sprites to hit Layer-1 VersionHits");
+            }
         }
 
         // Run randomized frames with buffer writes, index changes, default-attribute

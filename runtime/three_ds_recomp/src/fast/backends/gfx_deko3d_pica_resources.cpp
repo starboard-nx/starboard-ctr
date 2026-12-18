@@ -433,6 +433,7 @@ void PicaResources::Shutdown() noexcept {
         }
     }
     mImageSlabs.clear();
+    mImageSlabEmptySince.clear();
     mImageSlabPool.Clear();
     if (mFixed != nullptr) {
         dkMemBlockDestroy(mFixed);
@@ -493,12 +494,21 @@ PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, 
             DkMemBlock slab = mDevice->MakeBlock(kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
                                                  "image slab");
             if (slab != nullptr) {
-                mImageSlabs.push_back(slab);
-                mImageSlabPool.AddSlab(kImageSlabBytes);
+                const uint32_t slabIdx = mImageSlabPool.AddSlab(kImageSlabBytes);
+                if (slabIdx < mImageSlabs.size()) {
+                    mImageSlabs[slabIdx] = slab;
+                    mImageSlabEmptySince[slabIdx] = ~0ULL;
+                } else {
+                    mImageSlabs.push_back(slab);
+                    mImageSlabEmptySince.push_back(~0ULL);
+                }
                 alloc = mImageSlabPool.TryAllocate(bytes, alignment);
             }
         }
         if (alloc.Valid()) {
+            if (alloc.SlabIndex < mImageSlabEmptySince.size()) {
+                mImageSlabEmptySince[alloc.SlabIndex] = ~0ULL;
+            }
             return {mImageSlabs[alloc.SlabIndex], alloc};
         }
     }
@@ -976,6 +986,68 @@ void PicaResources::Evict() {
                 }
             }
             CollectRetiredGeometry(mFrame);
+        }
+    }
+    // Reclaim completely empty 16 MiB slabs after 60 frames (~1 s) hysteresis
+    // while keeping a warm reserve (2 image slabs, 1 geometry slab) so level
+    // transitions never churn dkMemBlockCreate/Destroy and long sessions never
+    // bloat Switch RAM past the eviction budget.
+    constexpr uint64_t kSlabReclaimIdleFrames = 60U;
+    constexpr size_t kWarmImageSlabs = 2U;
+    constexpr size_t kWarmGeometrySlabs = 1U;
+    for (uint32_t i = 0U; i < mImageSlabs.size(); ++i) {
+        if (mImageSlabs[i] == nullptr) {
+            continue;
+        }
+        if (!mImageSlabPool.IsSlabEmpty(i)) {
+            mImageSlabEmptySince[i] = ~0ULL;
+            continue;
+        }
+        if (mImageSlabEmptySince[i] == ~0ULL) {
+            mImageSlabEmptySince[i] = mFrame;
+            continue;
+        }
+        if (mImageSlabPool.ActiveSlabCount() > kWarmImageSlabs &&
+            mFrame >= mImageSlabEmptySince[i] + kSlabReclaimIdleFrames) {
+            bool inRetired = false;
+            for (const RetiredImage& retired : mRetiredImages) {
+                if (retired.Allocation.Slab.Valid() && retired.Allocation.Slab.SlabIndex == i) {
+                    inRetired = true;
+                    break;
+                }
+            }
+            if (!inRetired && mImageSlabPool.ReclaimEmptySlab(i)) {
+                dkMemBlockDestroy(mImageSlabs[i]);
+                mImageSlabs[i] = nullptr;
+                mImageSlabEmptySince[i] = ~0ULL;
+            }
+        }
+    }
+    for (uint32_t i = 0U; i < mGeometrySlabs.size(); ++i) {
+        if (mGeometrySlabs[i].Block == nullptr) {
+            continue;
+        }
+        if (!mGeometrySlabPool.IsSlabEmpty(i)) {
+            mGeometrySlabs[i].EmptySinceFrame = ~0ULL;
+            continue;
+        }
+        if (mGeometrySlabs[i].EmptySinceFrame == ~0ULL) {
+            mGeometrySlabs[i].EmptySinceFrame = mFrame;
+            continue;
+        }
+        if (mGeometrySlabPool.ActiveSlabCount() > kWarmGeometrySlabs &&
+            mFrame >= mGeometrySlabs[i].EmptySinceFrame + kSlabReclaimIdleFrames) {
+            bool inRetired = false;
+            for (const RetiredGeometry& retired : mRetiredGeometry) {
+                if (retired.Slab.Valid() && retired.Slab.SlabIndex == i) {
+                    inRetired = true;
+                    break;
+                }
+            }
+            if (!inRetired && mGeometrySlabPool.ReclaimEmptySlab(i)) {
+                dkMemBlockDestroy(mGeometrySlabs[i].Block);
+                mGeometrySlabs[i] = {};
+            }
         }
     }
     mStats.TextureBytes = mTextureBytes;
@@ -2297,14 +2369,20 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
                 mDevice->MakeBlock(kGeometrySlabBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
                                    "geometry slab");
             if (slab != nullptr) {
-                mGeometrySlabs.push_back(
-                    {slab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(slab)), dkMemBlockGetGpuAddr(slab)});
-                mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
+                const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
+                const GeometrySlabInfo info{
+                    slab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(slab)), dkMemBlockGetGpuAddr(slab), ~0ULL};
+                if (slabIdx < mGeometrySlabs.size()) {
+                    mGeometrySlabs[slabIdx] = info;
+                } else {
+                    mGeometrySlabs.push_back(info);
+                }
                 entry.Slab = mGeometrySlabPool.TryAllocate(payloadBytes, kPicaVertexStreamAlignment);
             }
         }
         if (entry.Slab.Valid()) {
-            const GeometrySlabInfo& slab = mGeometrySlabs[entry.Slab.SlabIndex];
+            GeometrySlabInfo& slab = mGeometrySlabs[entry.Slab.SlabIndex];
+            slab.EmptySinceFrame = ~0ULL;
             dstCpu = slab.Cpu + entry.Slab.Offset;
             entry.BaseGpu = slab.Gpu + entry.Slab.Offset;
         }

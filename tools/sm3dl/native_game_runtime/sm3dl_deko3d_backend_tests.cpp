@@ -594,6 +594,22 @@ void TestSlabPool() {
   Require(pool.AddSlab() == 1U, "second slab");
   const auto second = pool.TryAllocate(64U, 64U);
   Require(second.Valid() && second.SlabIndex == 1U && second.Offset == 0U, "allocates in the second slab");
+  Require(pool.ActiveSlabCount() == 2U, "two active slabs");
+  Require(!pool.IsSlabEmpty(0U) && !pool.IsSlabEmpty(1U), "allocated slabs are not empty");
+  Require(!pool.ReclaimEmptySlab(0U), "cannot reclaim non-empty slab");
+  pool.Free(whole);
+  Require(pool.IsSlabEmpty(0U) && !pool.IsSlabEmpty(1U), "freed slab 0 is empty while slab 1 stays live");
+  Require(pool.ReclaimEmptySlab(0U), "reclaims empty slab 0");
+  Require(!pool.IsSlabActive(0U) && pool.IsSlabActive(1U) && pool.ActiveSlabCount() == 1U,
+          "reclaimed slab marked inactive without shifting live slab 1 index");
+  // Re-adding a slab reuses the inactive slot 0.
+  Require(pool.AddSlab() == 0U && pool.ActiveSlabCount() == 2U && pool.IsSlabActive(0U),
+          "AddSlab reuses reclaimed slot 0");
+  const auto reused = pool.TryAllocate(256U, 256U);
+  Require(reused.Valid() && reused.SlabIndex == 0U && reused.Offset == 0U, "allocates in reused slab 0");
+  pool.Free(second);
+  pool.Free(reused);
+  Require(pool.LiveBytes() == 0U && pool.IsSlabEmpty(0U) && pool.IsSlabEmpty(1U), "all reclaimed and freed");
 }
 
 } // namespace

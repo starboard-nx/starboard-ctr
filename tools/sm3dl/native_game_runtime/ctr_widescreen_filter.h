@@ -1759,6 +1759,7 @@ class NdcBoundsMemoCache {
         mVersionIndex.Reset();
         mContentKeys.fill(0U);
         mVersionKeys.fill(0U);
+        mProgramReadMasks.fill({});
         mNextSlot = 0U;
         for (auto& entry : mEntries) {
             entry.FrameState = 0U;
@@ -1822,6 +1823,76 @@ class NdcBoundsMemoCache {
         const uint64_t hitStamp = (currentFrame << 1U) | 1U;
         static_assert(sizeof(*shaderView.IntegerUniforms) == 16U);
 
+        // Lookup per-program read-uniform mask (2-way 64-set = 128 entries) so
+        // shared unit-quad UI draws with distinct transform uniforms hash to
+        // separate buckets in both Layer 1 (versionKey) and Layer 2 (contentKey).
+        const uint64_t progMaskKeyHash =
+            hasProgramId
+                ? ((((programIdentity ^ (swizCount != 0U ? swizzleIdentity * 0xBF58476D1CE4E5B9ULL : 0ULL)) *
+                     0x9E3779B97F4A7C15ULL) ^
+                    (uint64_t{state.ShaderInterface.VertexMainOffset} << 32U) ^
+                    (uint64_t{boolMask} << 16U) ^ uint64_t{posPacked}) *
+                   0x94D049BB133111EBULL)
+                : 0ULL;
+        const size_t progMaskSet =
+            static_cast<size_t>((progMaskKeyHash ^ (progMaskKeyHash >> 29U)) & (kProgMaskSets - 1U));
+        bool hasProgReadMask = false;
+        std::array<uint64_t, 2> progReadMask{};
+        if (hasProgramId) {
+            const uint64_t swizId = swizCount != 0U ? swizzleIdentity : 0ULL;
+            const auto& set = mProgramReadMasks[progMaskSet];
+            for (size_t w = 0U; w < 2U; ++w) {
+                const auto& e = set.Ways[w];
+                if (e.Valid && e.ProgramIdentity == programIdentity && e.SwizzleIdentity == swizId &&
+                    e.EntryPoint == state.ShaderInterface.VertexMainOffset &&
+                    e.BoolMask == boolMask && e.PosPacked == posPacked) {
+                    hasProgReadMask = true;
+                    progReadMask = e.ReadMask;
+                    break;
+                }
+            }
+        }
+        const auto mixReadUniforms = [&](uint64_t key, const std::array<uint64_t, 2>& mask) noexcept -> uint64_t {
+            if ((mask[0] | mask[1]) == 0U) {
+                return key;
+            }
+            for (uint64_t bits = mask[0]; bits != 0U; bits &= bits - 1U) {
+                const size_t row = static_cast<size_t>(std::countr_zero(bits));
+                uint64_t w0 = 0U, w1 = 0U;
+                std::memcpy(&w0, (*shaderView.FloatUniforms)[row].data(), 8U);
+                std::memcpy(&w1, (*shaderView.FloatUniforms)[row].data() + 2U, 8U);
+                key = (key ^ w0) * 0x9E3779B97F4A7C15ULL;
+                key = (key ^ w1) * 0xBF58476D1CE4E5B9ULL;
+            }
+            for (uint64_t bits = mask[1]; bits != 0U; bits &= bits - 1U) {
+                const size_t row = 64U + static_cast<size_t>(std::countr_zero(bits));
+                if (row < shaderView.FloatUniforms->size()) {
+                    uint64_t w0 = 0U, w1 = 0U;
+                    std::memcpy(&w0, (*shaderView.FloatUniforms)[row].data(), 8U);
+                    std::memcpy(&w1, (*shaderView.FloatUniforms)[row].data() + 2U, 8U);
+                    key = (key ^ w0) * 0x9E3779B97F4A7C15ULL;
+                    key = (key ^ w1) * 0xBF58476D1CE4E5B9ULL;
+                }
+            }
+            return key ^ (key >> 29U);
+        };
+        const auto rememberProgReadMask = [&](const std::array<uint64_t, 2>& mask) noexcept -> std::array<uint64_t, 2> {
+            if (!hasProgramId) {
+                return mask;
+            }
+            if (hasProgReadMask) {
+                return progReadMask;
+            }
+            const uint64_t swizId = swizCount != 0U ? swizzleIdentity : 0ULL;
+            auto& set = mProgramReadMasks[progMaskSet];
+            const size_t way = !set.Ways[0].Valid ? 0U : (!set.Ways[1].Valid ? 1U : (set.NextWay++ & 1U));
+            set.Ways[way] = {true, programIdentity, swizId, state.ShaderInterface.VertexMainOffset,
+                             posPacked, boolMask, mask};
+            hasProgReadMask = true;
+            progReadMask = mask;
+            return mask;
+        };
+
         const auto readUniformsMatch = [&](const MemoEntry& memo) noexcept -> bool {
             if (memo.ReadUniformCount == 0U) {
                 return true;
@@ -1858,6 +1929,7 @@ class NdcBoundsMemoCache {
         uint32_t indexBytes = 0U;
         uint64_t versionMeta0 = 0U;
         uint64_t versionMeta1 = 0U;
+        uint64_t baseVersionKey = 0U;
         uint64_t versionKey = 0U;
 
         if (versionEligible) {
@@ -1915,8 +1987,12 @@ class NdcBoundsMemoCache {
             versionKey = (versionKey ^ intWords[0]) * 0x9E3779B97F4A7C15ULL;
             versionKey = (versionKey ^ intWords[1]) * 0x9E3779B97F4A7C15ULL;
             versionKey ^= versionKey >> 29U;
+            baseVersionKey = versionKey;
+            if (hasProgReadMask) {
+                versionKey = mixReadUniforms(baseVersionKey, progReadMask);
+            }
 
-            constexpr uint32_t kMaxVersionCandidates = 8U;
+            constexpr uint32_t kMaxVersionCandidates = 16U;
             uint32_t versionCandidates = 0U;
             for (uint16_t slot = mVersionIndex.Head[IndexT::BucketOf(versionKey)];
                  slot != IndexT::kEmpty && versionCandidates < kMaxVersionCandidates;
@@ -2159,6 +2235,10 @@ class NdcBoundsMemoCache {
                 canCertifyVersion ? &uniformReads : nullptr,
                 nullptr, &fetcher, &mScratchActiveInputs, evalCountOut);
             if (canCertifyVersion && bounds.Valid) {
+                const auto learnedMask = rememberProgReadMask(uniformReads);
+                if (hasProgramId) {
+                    versionKey = mixReadUniforms(baseVersionKey, learnedMask);
+                }
                 const uint16_t slot = static_cast<uint16_t>(mNextSlot);
                 mNextSlot = (mNextSlot + 1U) & (kMemoEntries - 1U);
                 mContentIndex.Unlink(slot);
@@ -2237,7 +2317,7 @@ class NdcBoundsMemoCache {
                 if ((frameState >> 1U) + 2U <= currentFrame) {
                     staleSameKeySlot = slot;
                 }
-                if ((frameState & 1U) == 0U) {
+                if ((frameState & 1U) == 0U && (frameState >> 1U) < currentFrame) {
                     ++sameKeyUnhitCount;
                     unhitSameKeyOldest = slot;
                 }
@@ -2263,12 +2343,19 @@ class NdcBoundsMemoCache {
             // subsequent frames return to the zero-gather fast hit path without
             // pool reallocation or hash-bucket churn on dynamic UI buffers.
             if (canCertifyVersion) {
+                if (!hasProgReadMask && hasProgramId) {
+                    std::array<uint64_t, 2> fullMask = memo.FloatUniformReads;
+                    if (memo.FirstReadRow != 0xFFU) {
+                        fullMask[memo.FirstReadRow / 64U] |= uint64_t{1} << (memo.FirstReadRow % 64U);
+                    }
+                    const auto learnedMask = rememberProgReadMask(fullMask);
+                    versionKey = mixReadUniforms(baseVersionKey, learnedMask);
+                }
                 if (!memo.VersionValid) {
                     memo.ProgramIdentity = programIdentity;
                     memo.SwizzleIdentity = swizCount != 0U ? swizzleIdentity : 0ULL;
                     storeVersionFields(slot);
-                } else if (mVersionKeys[slot] == versionKey &&
-                           memo.VersionMeta0 == versionMeta0 && memo.VersionMeta1 == versionMeta1 &&
+                } else if (memo.VersionMeta0 == versionMeta0 && memo.VersionMeta1 == versionMeta1 &&
                            memo.VersionIndexOrOffset == indexOrOffset &&
                            memo.AttrFmtRegs == attrFmtRegs && memo.InputMapRegs == inputMapRegs &&
                            memo.DefaultAttrMask == defaultAttrMask) {
@@ -2303,6 +2390,10 @@ class NdcBoundsMemoCache {
                         for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
                             memo.VersionLoaders[k] = sampledLoaders[k];
                         }
+                        if (mVersionKeys[slot] != versionKey) {
+                            mVersionKeys[slot] = versionKey;
+                            mVersionIndex.Relink(slot, versionKey);
+                        }
                     }
                 }
             }
@@ -2328,6 +2419,13 @@ class NdcBoundsMemoCache {
         const NdcBoundsResult bounds = MeasureNdcFastUncached(
             state, memory, shaderView, defaultAttrs, posInfo,
             &uniformReads, &compactView, &fetcher, nullptr, evalCountOut);
+
+        if (!hasProgReadMask && hasProgramId) {
+            const auto learnedMask = rememberProgReadMask(uniformReads);
+            if (versionEligible) {
+                versionKey = mixReadUniforms(baseVersionKey, learnedMask);
+            }
+        }
 
         uint16_t slot = IndexT::kEmpty;
         if (staleSameKeySlot != IndexT::kEmpty) {
@@ -2420,11 +2518,27 @@ class NdcBoundsMemoCache {
         std::array<VersionLoader, kMaxVersionLoaders> VersionLoaders{};
     };
 
+    static constexpr size_t kProgMaskSets = 64U;
+    struct ProgramReadMaskEntry {
+        bool Valid = false;
+        uint64_t ProgramIdentity = 0U;
+        uint64_t SwizzleIdentity = 0U;
+        uint32_t EntryPoint = 0U;
+        uint32_t PosPacked = 0U;
+        uint16_t BoolMask = 0U;
+        std::array<uint64_t, 2> ReadMask{};
+    };
+    struct ProgramReadMaskSet {
+        std::array<ProgramReadMaskEntry, 2> Ways{};
+        uint8_t NextWay = 0U;
+    };
+
     std::array<MemoEntry, kMemoEntries> mEntries{};
     std::array<uint64_t, kMemoEntries> mContentKeys{};
     MemoBucketIndex<kMemoEntries> mContentIndex{};
     std::array<uint64_t, kMemoEntries> mVersionKeys{};
     MemoBucketIndex<kMemoEntries> mVersionIndex{};
+    std::array<ProgramReadMaskSet, kProgMaskSets> mProgramReadMasks{};
     size_t mNextSlot = 0U;
     std::vector<std::array<float, 4>> mReadUniformPool;
     std::vector<std::array<float, 4>> mActiveInputPool;

@@ -288,10 +288,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mLeanBarriers = false;  // config/deko3d_lean_barriers
     bool mBlitBarrier = false;   // config/deko3d_blit_barrier
     bool mDirectScanout = true;  // config/deko3d_direct_scanout ("0": copy to a display image first)
-    // config/deko3d_scanout_barrier: "fragments" orders fragments only before
-    // the scanout samples the target (deko3d's render-to-texture barrier);
-    // default the full barrier the copy path issues after its blit.
-    DkBarrier mScanoutBarrier = DkBarrier_Full;
+    // config/deko3d_scanout_barrier: "fragments" (default) orders prior
+    // fragment/ROP writes before scanout samples the render target without
+    // draining the full pipeline; "full" restores DkBarrier_Full.
+    DkBarrier mScanoutBarrier = DkBarrier_Fragments;
     bool mDepthFillDedupe = true; // config/deko3d_depth_fill_dedupe ("0": every depth fill clears)
     // config/deko3d_alpha_zero_drop: alpha-blended draws without depth write
     // or stencil test run with the alpha test "greater than zero"

@@ -467,14 +467,55 @@ class SlabPool {
 
     [[nodiscard]] uint32_t DefaultSlabBytes() const noexcept { return mDefaultSlabBytes; }
     [[nodiscard]] size_t SlabCount() const noexcept { return mSlabs.size(); }
+    [[nodiscard]] size_t ActiveSlabCount() const noexcept { return mActiveSlabs; }
     [[nodiscard]] uint64_t LiveBytes() const noexcept { return mLiveBytes; }
+
+    [[nodiscard]] bool IsSlabActive(uint32_t slabIndex) const noexcept {
+        return slabIndex < mSlabs.size() && mSlabs[slabIndex].Active;
+    }
+
+    [[nodiscard]] bool IsSlabEmpty(uint32_t slabIndex) const noexcept {
+        if (slabIndex >= mSlabs.size()) {
+            return false;
+        }
+        const Slab& slab = mSlabs[slabIndex];
+        return slab.Active && slab.Free.size() == 1U &&
+               slab.Free[0].Offset == 0U && slab.Free[0].Size == slab.Capacity;
+    }
+
+    bool ReclaimEmptySlab(uint32_t slabIndex) noexcept {
+        if (!IsSlabEmpty(slabIndex)) {
+            return false;
+        }
+        Slab& slab = mSlabs[slabIndex];
+        slab.Active = false;
+        slab.Capacity = 0U;
+        slab.Free.clear();
+        if (mActiveSlabs != 0U) {
+            --mActiveSlabs;
+        }
+        return true;
+    }
 
     uint32_t AddSlab(uint32_t slabBytes = 0U) {
         const uint32_t capacity = slabBytes != 0U ? slabBytes : mDefaultSlabBytes;
+        for (uint32_t slabIndex = 0U; slabIndex < mSlabs.size(); ++slabIndex) {
+            if (!mSlabs[slabIndex].Active) {
+                Slab& slab = mSlabs[slabIndex];
+                slab.Active = true;
+                slab.Capacity = capacity;
+                slab.Free.clear();
+                slab.Free.push_back({0U, capacity});
+                ++mActiveSlabs;
+                return slabIndex;
+            }
+        }
         Slab slab;
+        slab.Active = true;
         slab.Capacity = capacity;
         slab.Free.push_back({0U, capacity});
         mSlabs.push_back(std::move(slab));
+        ++mActiveSlabs;
         return static_cast<uint32_t>(mSlabs.size() - 1U);
     }
 
@@ -484,6 +525,9 @@ class SlabPool {
         }
         alignment = std::max<uint32_t>(alignment, 1U);
         for (uint32_t slabIndex = 0U; slabIndex < mSlabs.size(); ++slabIndex) {
+            if (!mSlabs[slabIndex].Active) {
+                continue;
+            }
             auto& freeList = mSlabs[slabIndex].Free;
             for (size_t i = 0U; i < freeList.size(); ++i) {
                 const Range range = freeList[i];
@@ -541,16 +585,19 @@ class SlabPool {
 
     void Clear() noexcept {
         mSlabs.clear();
+        mActiveSlabs = 0U;
         mLiveBytes = 0U;
     }
 
   private:
     struct Slab {
+        bool Active = false;
         uint32_t Capacity = 0;
         std::vector<Range> Free;
     };
     uint32_t mDefaultSlabBytes = 16U << 20;
     std::vector<Slab> mSlabs;
+    size_t mActiveSlabs = 0U;
     uint64_t mLiveBytes = 0U;
 };
 

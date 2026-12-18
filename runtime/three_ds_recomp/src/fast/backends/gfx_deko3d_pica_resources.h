@@ -266,12 +266,13 @@ class PicaResources {
     }
 
     [[nodiscard]] const PicaResourceStats& Stats() const noexcept { return mStats; }
-    // Image and geometry slabs: made on demand and kept until Shutdown.
-    [[nodiscard]] size_t ImageSlabCount() const noexcept { return mImageSlabs.size(); }
-    [[nodiscard]] size_t GeometrySlabCount() const noexcept { return mGeometrySlabs.size(); }
+    // Image and geometry slabs: made on demand; completely empty slabs beyond
+    // the warm reserve are reclaimed after idle hysteresis.
+    [[nodiscard]] size_t ImageSlabCount() const noexcept { return mImageSlabPool.ActiveSlabCount(); }
+    [[nodiscard]] size_t GeometrySlabCount() const noexcept { return mGeometrySlabPool.ActiveSlabCount(); }
     [[nodiscard]] uint64_t SlabBytes() const noexcept {
-        return static_cast<uint64_t>(mImageSlabs.size()) * kImageSlabBytes +
-               static_cast<uint64_t>(mGeometrySlabs.size()) * kGeometrySlabBytes;
+        return static_cast<uint64_t>(mImageSlabPool.ActiveSlabCount()) * kImageSlabBytes +
+               static_cast<uint64_t>(mGeometrySlabPool.ActiveSlabCount()) * kGeometrySlabBytes;
     }
     [[nodiscard]] Sm3dl::PicaGeometryRegistryStats GeometryStats() const { return mGeometryRegistry.Stats(); }
     [[nodiscard]] size_t LiveTextures() const noexcept { return mTextures.size(); }
@@ -523,11 +524,13 @@ class PicaResources {
     PicaSamplerKey mLastSamplerKey{};
     uint32_t mLastSamplerSlot = kNearestSampler;
     std::vector<DkMemBlock> mImageSlabs;
+    std::vector<uint64_t> mImageSlabEmptySince;
     SlabPool mImageSlabPool{kImageSlabBytes};
     struct GeometrySlabInfo {
         DkMemBlock Block = nullptr;
         uint8_t* Cpu = nullptr;
         DkGpuAddr Gpu = DK_GPU_ADDR_INVALID;
+        uint64_t EmptySinceFrame = ~0ULL;
     };
     std::vector<GeometrySlabInfo> mGeometrySlabs;
     SlabPool mGeometrySlabPool{kGeometrySlabBytes};

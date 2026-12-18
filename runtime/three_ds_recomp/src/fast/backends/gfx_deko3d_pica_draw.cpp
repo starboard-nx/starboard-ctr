@@ -175,7 +175,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mDepthFillDedupe = dedupe->empty() || (*dedupe)[0] != '0';
     }
     if (const auto barrier = ReadFirstLine(SwitchPath("config/deko3d_scanout_barrier"))) {
-        mScanoutBarrier = barrier->find("fragments") != std::string::npos ? DkBarrier_Fragments : DkBarrier_Full;
+        mScanoutBarrier = barrier->find("full") != std::string::npos ? DkBarrier_Full : DkBarrier_Fragments;
     }
     if (const auto vertexMode = ReadFirstLine(SwitchPath("config/shader_compile_vertex"))) {
         mVertexCompile = Deko3d::ParseVertexCompilePolicy(*vertexMode);

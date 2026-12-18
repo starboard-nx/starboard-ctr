@@ -863,6 +863,21 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     mutable MemoBucketIndex<kMeasureMemoEntries> mMeasureMemoIndex;
     mutable std::array<uint64_t, kMeasureMemoEntries> mMeasureVersionKeys{};
     mutable MemoBucketIndex<kMeasureMemoEntries> mMeasureVersionIndex;
+    static constexpr size_t kMeasureProgMaskSets = 64U;
+    struct MeasureProgReadMaskEntry {
+        bool Valid = false;
+        uint64_t ProgramIdentity = 0U;
+        uint64_t SwizzleIdentity = 0U;
+        uint32_t EntryPoint = 0U;
+        uint32_t PosPacked = 0U;
+        uint16_t BoolMask = 0U;
+        std::array<uint64_t, 2> ReadMask{};
+    };
+    struct MeasureProgReadMaskSet {
+        std::array<MeasureProgReadMaskEntry, 2> Ways{};
+        uint8_t NextWay = 0U;
+    };
+    mutable std::array<MeasureProgReadMaskSet, kMeasureProgMaskSets> mMeasureProgReadMasks{};
     mutable size_t mMeasureMemoNext = 0;
     mutable std::vector<std::array<float, 4>> mMeasureReadUniformPool;
     mutable std::vector<std::array<float, 4>> mMeasureActiveInputPool;
