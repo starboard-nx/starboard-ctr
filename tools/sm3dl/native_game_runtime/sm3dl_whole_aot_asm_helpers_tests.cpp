@@ -646,7 +646,7 @@ void TestNativeFastLibcDiscoveryAndExecution() {
             : "+r"(x0), "+r"(x1), "+r"(x4)
             : "r"(x20), "r"(x21), "r"(x16)
             : "x2", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
-              "x14", "x15", "x17", "x30", "cc", "memory");
+              "x14", "x15", "x17", "x30", "v0", "v1", "v2", "v3", "cc", "memory");
         retX0 = x0;
         retX1 = x1;
         outR0 = s.R[0];
@@ -795,7 +795,7 @@ void TestNativeFastLibcDiscoveryAndExecution() {
             : "+r"(x0), "+r"(x1), "+r"(x3), "+r"(x4)
             : "r"(x20), "r"(x21), "r"(x22), "r"(x16)
             : "x2", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
-              "x14", "x15", "x17", "x30", "cc", "memory");
+              "x14", "x15", "x17", "x30", "v0", "v1", "v2", "v3", "cc", "memory");
         outR0 = s.R[0];
         outX3 = x3;
         Require(x4 == 9U, "leaf libc budget decrement");
@@ -805,14 +805,14 @@ void TestNativeFastLibcDiscoveryAndExecution() {
         return x0;
     };
 
-    // Single-page leaf memcpy across sizes 0, 1, 7, 15, 16, 31, 63, 79.
+    // Single-page leaf memcpy across NEON 64B loops and all 32/16/8/4/2/1 tails.
     uint32_t outR0 = 0U;
     uint64_t outX3 = 0U;
-    for (uint32_t sz : {0U, 1U, 7U, 15U, 16U, 31U, 63U, 79U}) {
+    for (uint32_t sz : {0U, 1U, 7U, 15U, 16U, 31U, 32U, 48U, 63U, 64U, 65U, 79U, 127U, 128U, 129U, 255U, 513U}) {
         std::vector<uint8_t> pat(sz);
         for (uint32_t i = 0U; i < sz; ++i) pat[i] = static_cast<uint8_t>((i * 29U + sz) & 0xFFU);
         if (sz != 0U) Require(mem.WriteBytes(kBase + 0x2000U, pat), "leaf write pat");
-        Require(mem.Fill(kBase + 0x2400U, 96U, 0xCCU), "leaf poison dst");
+        Require(mem.Fill(kBase + 0x2400U, sz + 32U, 0xCCU), "leaf poison dst");
         const uint64_t genBefore = mem.WriteGeneration();
         const uint64_t f = callFastLibc(&sm3dl_fast_memcpy_entry, kBase + 0x2400U, kBase + 0x2000U, sz, 0x00109999U, outR0, outX3);
         Require((f & 0xFFFFFFFFULL) == 0U && (f >> 32U) == 0x00109999U, "leaf memcpy return");
@@ -823,6 +823,35 @@ void TestNativeFastLibcDiscoveryAndExecution() {
         }
         uint8_t guard = 0U;
         Require(mem.Read8(kBase + 0x2400U + sz, &guard) && guard == 0xCCU, "leaf memcpy no overrun");
+    }
+    // Single-page leaf memmove forward overlaps (dst < src, shifts 1, 7, 33, 63) across 64B NEON loop.
+    for (uint32_t shift : {1U, 7U, 33U, 63U}) {
+        constexpr uint32_t kLen = 195U;
+        std::vector<uint8_t> ov(kLen);
+        for (uint32_t i = 0U; i < kLen; ++i) ov[i] = static_cast<uint8_t>((i * 17U + shift) & 0xFFU);
+        Require(mem.WriteBytes(kBase + 0x2800U + shift, ov), "leaf ov write");
+        (void)callFastLibc(&sm3dl_fast_memmove_entry, kBase + 0x2800U, kBase + 0x2800U + shift, kLen, 0x0010999AU, outR0, outX3);
+        std::vector<uint8_t> got(kLen, 0U);
+        Require(mem.ReadBytes(kBase + 0x2800U, got) && got == ov, "leaf memmove fwd overlap NEON");
+    }
+    // Single-page leaf memclr & memset across NEON 64B loops and all tails.
+    for (uint32_t sz : {0U, 1U, 15U, 16U, 31U, 48U, 63U, 64U, 65U, 129U, 319U}) {
+        Require(mem.Fill(kBase + 0x2C00U, sz + 16U, 0xEEU), "leaf fill poison");
+        (void)callFastLibc(&sm3dl_fast_memset_entry, kBase + 0x2C00U, sz, 0x37U, 0x0010999BU, outR0, outX3);
+        if (sz != 0U) {
+            std::vector<uint8_t> got(sz, 0U);
+            Require(mem.ReadBytes(kBase + 0x2C00U, got), "leaf memset read");
+            for (uint8_t b : got) Require(b == 0x37U, "leaf memset byte match");
+        }
+        uint8_t guard = 0U;
+        Require(mem.Read8(kBase + 0x2C00U + sz, &guard) && guard == 0xEEU, "leaf memset no overrun");
+        (void)callFastLibc(&sm3dl_fast_memclr_entry, kBase + 0x2C00U, sz, 0U, 0x0010999CU, outR0, outX3);
+        if (sz != 0U) {
+            std::vector<uint8_t> got(sz, 0xFFU);
+            Require(mem.ReadBytes(kBase + 0x2C00U, got), "leaf memclr read");
+            for (uint8_t b : got) Require(b == 0U, "leaf memclr byte zero");
+        }
+        Require(mem.Read8(kBase + 0x2C00U + sz, &guard) && guard == 0xEEU, "leaf memclr no overrun");
     }
 
     // Leaf memmove backward overlap (slow path) and forward overlap (leaf path).
