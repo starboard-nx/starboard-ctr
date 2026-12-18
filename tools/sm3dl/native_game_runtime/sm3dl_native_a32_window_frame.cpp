@@ -1781,7 +1781,7 @@ bool NativeA32WindowSession::RunFrame() {
           !ovPre.ModalOpen &&
           !ovPre.CornerVisible;
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
-      widescreenFilterStorage->SetLowerSubtitleComposeEnabled(!ovPostInput.ModalOpen);
+      widescreenFilterStorage->SetLowerSubtitleComposeEnabled(!ovPre.ModalOpen);
     }
   }
   const bool hostGuiVisiblePre =
