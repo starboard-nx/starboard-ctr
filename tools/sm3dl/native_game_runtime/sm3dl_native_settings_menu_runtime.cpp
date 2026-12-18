@@ -8428,14 +8428,21 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
         };
         std::array<TabPill, 4> tabs{};
         size_t tabCount = 0U;
+#if defined(__SWITCH__)
+        constexpr const char* kLeftTabKey = "L";
+        constexpr const char* kRightTabKey = "R";
+#else
+        constexpr const char* kLeftTabKey = "ZL";
+        constexpr const char* kRightTabKey = "ZR";
+#endif
         if (spec.ZlTabLabel != nullptr && spec.ZlTabLabel[0] != '\0') {
-            tabs[tabCount++] = {1U, "ZL", spec.ZlTabLabel, 0.0F};
+            tabs[tabCount++] = {1U, kLeftTabKey, spec.ZlTabLabel, 0.0F};
         }
         if (spec.BaseTabLabel != nullptr && spec.BaseTabLabel[0] != '\0') {
             tabs[tabCount++] = {0U, "-", spec.BaseTabLabel, 0.0F};
         }
         if (spec.ZrTabLabel != nullptr && spec.ZrTabLabel[0] != '\0') {
-            tabs[tabCount++] = {2U, "ZR", spec.ZrTabLabel, 0.0F};
+            tabs[tabCount++] = {2U, kRightTabKey, spec.ZrTabLabel, 0.0F};
         }
         if (spec.StartTabLabel != nullptr && spec.StartTabLabel[0] != '\0') {
             tabs[tabCount++] = {3U, "+", spec.StartTabLabel, 0.0F};

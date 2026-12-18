@@ -275,12 +275,16 @@ struct DualScreenOverlayState {
       titleProfile, bottomScreenStyle, bottomScreenAutoHiddenAfterBoot);
   const bool inGameplay =
       !titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot;
-  if (inGameplay && widescreenFilter.has_value()) {
+  if (widescreenFilter.has_value()) {
     const int autoIdx = widescreenFilter->ActiveAutoModeIndex();
     if (autoIdx >= 0 &&
         static_cast<size_t>(autoIdx) < titleProfile.LowerAutoModeRuleCount) {
-      out.AutoModeRule =
-          &titleProfile.LowerAutoModeRules[static_cast<size_t>(autoIdx)];
+      const auto &candidate =
+          titleProfile.LowerAutoModeRules[static_cast<size_t>(autoIdx)];
+      if (inGameplay ||
+          candidate.Action == Sm3dlNativeGame::LowerScreenAutoAction::SubtitleStrip) {
+        out.AutoModeRule = &candidate;
+      }
     }
   }
   const bool autoModalRuleActive =
@@ -291,7 +295,8 @@ struct DualScreenOverlayState {
       out.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::AutoCornerCard;
   const bool autoSuppressOverlay =
       out.AutoModeRule != nullptr &&
-      out.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::SuppressOverlay;
+      (out.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::SuppressOverlay ||
+       out.AutoModeRule->Action == Sm3dlNativeGame::LowerScreenAutoAction::SubtitleStrip);
 
   out.ModalOpen =
       titleProfile.BottomScreenPictureInPicture &&
@@ -1703,8 +1708,9 @@ bool NativeA32WindowSession::RunFrame() {
         bottomScreenBootMenuOpened &&
         !bottomScreenAutoHiddenAfterBoot &&
         widescreenFilterStorage.has_value() &&
-        widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
-        widescreenFilterStorage->EmptyLowerTransferStreak() >= 15U) {
+        ((widescreenFilterStorage->SawNonEmptyLowerTransfer() &&
+          widescreenFilterStorage->EmptyLowerTransferStreak() >= 15U) ||
+         widescreenFilterStorage->LowerSubtitleStripActive())) {
       bottomScreenAutoHiddenAfterBoot = true;
       // Modal-only mode hides the overlay entering gameplay; corner mode
       // transitions straight to the persistent corner minimap.
@@ -1775,6 +1781,7 @@ bool NativeA32WindowSession::RunFrame() {
           !ovPre.ModalOpen &&
           !ovPre.CornerVisible;
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
+      widescreenFilterStorage->SetLowerSubtitleComposeEnabled(!ovPostInput.ModalOpen);
     }
   }
   const bool hostGuiVisiblePre =
@@ -2308,10 +2315,21 @@ bool NativeA32WindowSession::RunFrame() {
         (titleProfile.HasLowerHudRegions() ||
          titleProfile.CornerMinimap.HasCrop() ||
          titleProfile.OverlayStyledModalChrome);
+    const bool upperDialogBlocksTabOpen =
+        widescreenFilterStorage.has_value() &&
+        (widescreenFilterStorage->UpperBottomDialogActive() ||
+         widescreenFilterStorage->UpperTopDialogActive());
+    const bool allowQuickTabTrigger =
+        ovPreInput.ModalOpen ||
+        (inGameplayModalMode && !upperDialogBlocksTabOpen &&
+         (!titleProfile.HasLowerHudRegions() || !widescreenFilterStorage.has_value() ||
+          widescreenFilterStorage->LastMatchedLowerHudMask() != 0U));
     bottomScreenOverlayTabs.ApplyRisingEdges(
         !ovPreInput.AutoModalActive && (backDown && !bottomScreenOverlayBackWasDown),
-        !ovPreInput.AutoModalActive && (zlDown && !bottomScreenOverlayZlWasDown),
-        !ovPreInput.AutoModalActive && (zrDown && !bottomScreenOverlayZrWasDown),
+        !ovPreInput.AutoModalActive && allowQuickTabTrigger &&
+            (zlDown && !bottomScreenOverlayZlWasDown),
+        !ovPreInput.AutoModalActive && allowQuickTabTrigger &&
+            (zrDown && !bottomScreenOverlayZrWasDown),
         bDown && !bottomScreenOverlayBWasDown,
         titleProfile.OverlayZlTab,
         titleProfile.OverlayZrTab,
@@ -2401,6 +2419,7 @@ bool NativeA32WindowSession::RunFrame() {
           !ovPostInput.ModalOpen &&
           !ovPostInput.CornerVisible;
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
+      widescreenFilterStorage->SetLowerSubtitleComposeEnabled(!ovPostInput.ModalOpen);
     }
     // Consume Minus/Select when overlay toggle is owned by BottomScreenCenteredOverlay.
     physicalInputFrame.Hid.Buttons &=

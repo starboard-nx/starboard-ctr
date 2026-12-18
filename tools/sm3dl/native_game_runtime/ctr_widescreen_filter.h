@@ -1097,8 +1097,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         return false;
                     }
                     const float hudScale = HudScale();
+                    const float baseTargetY = EffectiveLowerTargetY(*matched);
                     const CtrScreenPoint target = ScaleCtrHudCornerTarget(
-                        matched->TargetX + lowerNudgeX, matched->TargetY + lowerNudgeY,
+                        matched->TargetX + lowerNudgeX, baseTargetY + lowerNudgeY,
                         matched->WideSide, hudScale);
                     CtrSingleScreenPlacement placement{};
                     placement.Scale = matched->Scale * hudScale;
@@ -1122,7 +1123,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     {
                         const auto lowerFloatAt = [&](float s) noexcept {
                             const CtrScreenPoint t = ScaleCtrHudCornerTarget(
-                                matched->TargetX + lowerNudgeX, matched->TargetY + lowerNudgeY,
+                                matched->TargetX + lowerNudgeX, baseTargetY + lowerNudgeY,
                                 matched->WideSide, s);
                             const float sc = matched->Scale * s;
                             const float cx = kCtrUpperScreenHeight - kCtrLowerScreenHeight * sc - t.Y +
@@ -1630,6 +1631,25 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return true;
     }
 
+    [[nodiscard]] float EffectiveLowerTargetY(const CtrTitleProfile::LowerHudRegion& r) const noexcept {
+        if (r.AlignWhenGroupAbsent == 0U) {
+            return r.TargetY;
+        }
+        uint8_t groupMask = 0U;
+        for (uint8_t i = 0U; i < mLowerHudRegionCount; ++i) {
+            if (mLowerHudRegions[i].YieldGroup == r.AlignWhenGroupAbsent) {
+                groupMask |= static_cast<uint8_t>(1U << i);
+            }
+        }
+        if (groupMask == 0U) {
+            return r.TargetY;
+        }
+        const uint8_t activeMask =
+            static_cast<uint8_t>(mCurrentLowerMatchedHudMask |
+                                 mLastMatchedLowerHudMask.load(std::memory_order_relaxed));
+        return (activeMask & groupMask) == 0U ? r.AbsentTargetY : r.TargetY;
+    }
+
     // Records overlap between a non-fullscreen upper-screen 2D UI draw and any
     // lifted LowerHudRegion configured with YieldToUpperUi (propagating across
     // non-zero YieldGroup peers atomically).
@@ -1661,7 +1681,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 continue;
             }
             const CtrScreenPoint target = ScaleCtrHudCornerTarget(
-                r.TargetX + nudgeX, r.TargetY + nudgeY, r.WideSide, hudScale);
+                r.TargetX + nudgeX, EffectiveLowerTargetY(r) + nudgeY, r.WideSide, hudScale);
             const float scale = r.Scale * hudScale;
             const float dstShift = wideMargin * r.WideSide;
             const float dstLeft = target.X + (r.SrcLeft - r.AnchorX) * scale + dstShift;

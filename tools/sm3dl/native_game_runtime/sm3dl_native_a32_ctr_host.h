@@ -894,6 +894,8 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     uint32_t mPendingMiiSelectorAppletId = 0U;
     uint32_t mPendingMiiSelectorParent = 0U;
     CtrMiiSelectorRequest mPendingMiiSelectorRequest{};
+    std::shared_ptr<RomFsBackingFile> SharedRomFsBacking(const std::filesystem::path& path);
+    std::unordered_map<std::string, std::shared_ptr<RomFsBackingFile>> mSharedRomFsBackings;
 };
 
 // Commands of services without HLE that return an event handle; the stub

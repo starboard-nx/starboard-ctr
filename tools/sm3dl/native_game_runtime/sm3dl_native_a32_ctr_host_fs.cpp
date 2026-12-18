@@ -52,6 +52,16 @@ bool ReadExtDataLowPath(NativeA32Memory& memory, uint32_t type, uint32_t size, u
 
 } // namespace
 
+std::shared_ptr<NativeA32CtrHostServices::RomFsBackingFile>
+NativeA32CtrHostServices::SharedRomFsBacking(const std::filesystem::path& path) {
+    const std::string key = path.generic_string();
+    auto& entry = mSharedRomFsBackings[key];
+    if (!entry) {
+        entry = std::make_shared<RomFsBackingFile>(path);
+    }
+    return entry;
+}
+
 CtrSaveJournal* NativeA32CtrHostServices::SaveJournal() {
     if (mConfig.Filesystem != nullptr || mConfig.SaveDataDirectory.empty()) return nullptr;
     if (!mSaveJournal) {
@@ -385,7 +395,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             success = file.FileBackend->Read(file.FileOffset + offset, bytes, &returned) &&
                       returned <= requested;
         } else if (romfs) {
-            if (!file.RomFsBacking) file.RomFsBacking = std::make_shared<RomFsBackingFile>(file.FilePath);
+            if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
             bool opened = false;
             success = file.RomFsBacking->Read(file.FileOffset + offset, bytes, &opened);
             returned = success ? requested : 0U;
@@ -547,7 +557,7 @@ uint32_t NativeA32CtrHostServices::OpenTitleRomFsFile() {
                  file->FileSize <= file->FileBackend->Size() - file->FileOffset;
     } else {
         file->FilePath = mConfig.RomFsImagePath;
-        file->RomFsBacking = std::make_shared<RomFsBackingFile>(file->FilePath);
+        file->RomFsBacking = SharedRomFsBacking(file->FilePath);
         opened = true;
     }
     return opened ? CreateHandle(file) : 0U;

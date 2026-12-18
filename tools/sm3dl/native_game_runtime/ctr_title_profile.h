@@ -337,6 +337,11 @@ struct CtrTitleProfile {
         HudDialogReaction DialogReaction = HudDialogReaction::None;
         float DialogNudgeX = 0.0F;
         float DialogNudgeY = 0.0F;
+        // Optional alternate TargetY used whenever no LowerHudRegion belonging to
+        // YieldGroup == AlignWhenGroupAbsent matched on the lower screen (e.g.
+        // flush top-corner placement before action slots above it are unlocked).
+        uint8_t AlignWhenGroupAbsent = 0U;
+        float AbsentTargetY = 0.0F;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
         }

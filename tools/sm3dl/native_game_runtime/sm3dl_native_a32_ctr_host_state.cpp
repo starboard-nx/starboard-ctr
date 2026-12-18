@@ -587,8 +587,7 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                         "restored RomFS range exceeds its backing file");
                 }
             } else if (isRomFsFile && !object->FileClosed) {
-                object->RomFsBacking =
-                    std::make_shared<RomFsBackingFile>(object->FilePath);
+                object->RomFsBacking = SharedRomFsBacking(object->FilePath);
             }
             if (!encoded.at("mapped_address").is_null()) {
                 object->MappedAddress =

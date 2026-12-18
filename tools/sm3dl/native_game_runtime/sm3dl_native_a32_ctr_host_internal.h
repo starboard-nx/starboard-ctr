@@ -749,6 +749,14 @@ std::optional<std::vector<uint8_t>> ReadCtrExeFsSection(const std::filesystem::p
                                                         std::string_view name);
 
 struct NativeA32CtrHostServices::RomFsBackingFile {
+    static constexpr size_t kBlockShift = 16U;
+    static constexpr size_t kBlockBytes = size_t{1U} << kBlockShift; // 64 KiB aligned blocks
+#if defined(__SWITCH__)
+    static constexpr size_t kMaxCachedBlocks = 512U; // 32 MiB RAM read-ahead + reuse cache
+#else
+    static constexpr size_t kMaxCachedBlocks = 64U; // 4 MiB cache on desktop/tests
+#endif
+
     explicit RomFsBackingFile(std::filesystem::path path)
         : Path(std::move(path)) {}
 
@@ -770,25 +778,118 @@ struct NativeA32CtrHostServices::RomFsBackingFile {
             if (!Stream.is_open()) {
                 return false;
             }
+            StreamCursor = std::numeric_limits<uint64_t>::max();
             if (openedStream != nullptr) {
                 *openedStream = true;
             }
         }
-
-        // A previous short read leaves fail/eof set on the persistent stream.
-        // Clear it before each independent FSFILE offset request.
-        Stream.clear();
-        Stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-        if (!Stream || bytes.empty()) {
-            return static_cast<bool>(Stream);
+        if (bytes.empty()) {
+            return true;
         }
-        Stream.read(reinterpret_cast<char*>(bytes.data()),
-                    static_cast<std::streamsize>(bytes.size()));
-        return static_cast<bool>(Stream);
+
+        // Very large single reads (> half cache capacity) read directly to avoid
+        // thrashing the warm block cache.
+        if (bytes.size() > (kMaxCachedBlocks / 2U) * kBlockBytes) {
+            Stream.clear();
+            Stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!Stream) {
+                StreamCursor = std::numeric_limits<uint64_t>::max();
+                return false;
+            }
+            Stream.read(reinterpret_cast<char*>(bytes.data()),
+                        static_cast<std::streamsize>(bytes.size()));
+            const bool ok = static_cast<bool>(Stream);
+            StreamCursor = ok ? (offset + bytes.size())
+                              : std::numeric_limits<uint64_t>::max();
+            return ok;
+        }
+
+        size_t copied = 0U;
+        uint64_t curOffset = offset;
+        while (copied < bytes.size()) {
+            const uint64_t blockIndex = curOffset >> kBlockShift;
+            const size_t inBlockOffset = static_cast<size_t>(curOffset & (kBlockBytes - 1U));
+            const size_t want = std::min(bytes.size() - copied, kBlockBytes - inBlockOffset);
+
+            size_t slotIndex = 0U;
+            const auto found = BlockIndexToSlot.find(blockIndex);
+            if (found != BlockIndexToSlot.end()) {
+                slotIndex = found->second;
+                Slots[slotIndex].Referenced = true;
+            } else {
+                const uint64_t blockStart = blockIndex << kBlockShift;
+                if (blockStart > static_cast<uint64_t>(
+                                     std::numeric_limits<std::streamoff>::max())) {
+                    return false;
+                }
+                if (Slots.size() < kMaxCachedBlocks) {
+                    slotIndex = Slots.size();
+                    Slots.emplace_back();
+                    Slots[slotIndex].Data.resize(kBlockBytes);
+                } else {
+                    while (Slots[ClockHand].Referenced) {
+                        Slots[ClockHand].Referenced = false;
+                        ClockHand = (ClockHand + 1U) % Slots.size();
+                    }
+                    slotIndex = ClockHand;
+                    ClockHand = (ClockHand + 1U) % Slots.size();
+                    BlockIndexToSlot.erase(Slots[slotIndex].BlockIndex);
+                }
+
+                auto& slot = Slots[slotIndex];
+                Stream.clear();
+                if (StreamCursor != blockStart) {
+                    Stream.seekg(static_cast<std::streamoff>(blockStart), std::ios::beg);
+                    if (!Stream) {
+                        StreamCursor = std::numeric_limits<uint64_t>::max();
+                        if (slot.ValidBytes == 0U && slotIndex + 1U == Slots.size()) {
+                            Slots.pop_back();
+                        }
+                        return false;
+                    }
+                }
+                Stream.read(reinterpret_cast<char*>(slot.Data.data()),
+                            static_cast<std::streamsize>(kBlockBytes));
+                const std::streamsize got = Stream.gcount();
+                if (Stream.bad() || got <= 0) {
+                    StreamCursor = std::numeric_limits<uint64_t>::max();
+                    slot.ValidBytes = 0U;
+                    slot.BlockIndex = std::numeric_limits<uint64_t>::max();
+                    return false;
+                }
+                slot.BlockIndex = blockIndex;
+                slot.ValidBytes = static_cast<size_t>(got);
+                slot.Referenced = true;
+                StreamCursor = (!Stream.eof() && !Stream.fail())
+                                   ? (blockStart + slot.ValidBytes)
+                                   : std::numeric_limits<uint64_t>::max();
+                BlockIndexToSlot.emplace(blockIndex, slotIndex);
+            }
+
+            const auto& slot = Slots[slotIndex];
+            if (inBlockOffset >= slot.ValidBytes || (slot.ValidBytes - inBlockOffset) < want) {
+                return false;
+            }
+            std::memcpy(bytes.data() + copied, slot.Data.data() + inBlockOffset, want);
+            copied += want;
+            curOffset += want;
+        }
+        return true;
     }
+
+    struct CacheSlot {
+        uint64_t BlockIndex = std::numeric_limits<uint64_t>::max();
+        size_t ValidBytes = 0U;
+        bool Referenced = false;
+        std::vector<uint8_t> Data;
+    };
 
     std::filesystem::path Path;
     std::ifstream Stream;
+    uint64_t StreamCursor = std::numeric_limits<uint64_t>::max();
+    std::vector<CacheSlot> Slots;
+    std::unordered_map<uint64_t, size_t> BlockIndexToSlot;
+    size_t ClockHand = 0U;
     std::mutex Mutex;
 };
 
