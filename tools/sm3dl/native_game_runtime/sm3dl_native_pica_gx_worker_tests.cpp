@@ -157,6 +157,36 @@ int main() {
                     finished[1].Submitted && sink.Values.back() == 1500U,
                 "an exception in the sink was not turned into a failed request");
 
+        // Batched submission preserves exact FIFO order and recycles both
+        // command-list and composition-span buffers via AcquireJobBuffers.
+        {
+            std::vector<NativePicaGxJob> batch;
+            batch.reserve(4U);
+            for (uint32_t i = 0U; i < 4U; ++i) {
+                NativePicaGxJob j = FillJob(1600U + i);
+                j.CompositionSpans.resize(2U);
+                batch.push_back(std::move(j));
+            }
+            worker.Attention().store(false, std::memory_order_release);
+            worker.SubmitBatch(batch);
+            worker.WaitIdle();
+            Require(worker.Attention().load(std::memory_order_acquire),
+                    "SubmitBatch did not raise attention when queue drained");
+            finished.clear();
+            worker.TakeFinished(finished);
+            Require(finished.size() == 4U, "SubmitBatch finished count mismatch");
+            for (uint32_t i = 0U; i < 4U; ++i) {
+                Require(finished[i].Submitted &&
+                            sink.Values[sink.Values.size() - 4U + i] == 1600U + i,
+                        "SubmitBatch did not preserve FIFO order");
+            }
+            std::vector<uint32_t> recycledCmd;
+            std::vector<Sm3dlPicaCommandListCompositionSpan> recycledSpans;
+            worker.AcquireJobBuffers(recycledCmd, &recycledSpans);
+            Require(recycledSpans.capacity() >= 2U,
+                    "AcquireJobBuffers did not recycle composition spans");
+        }
+
         // Turned off: nothing is accepted, queued work is still finished.
         worker.Submit(FillJob(2000U));
         worker.SetEnabled(false);
