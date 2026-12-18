@@ -44,10 +44,28 @@ class CtrRightEyeSkip {
     static constexpr uint32_t kLeftListOffset = 0x110U;
     static constexpr uint32_t kLowerListOffset = 0x250U;
     static constexpr uint32_t kRightListOffset = 0x394U;
+    static constexpr uint32_t kRightSysListOffset = 0x3E4U;
+    static constexpr uint32_t kNodeNameOffset = 0x28U;
     static constexpr uint32_t kListFlagsOffset = 0x44U;
     static constexpr uint32_t kSkipBits = 3U;
     static constexpr uint32_t kMaximumScans = 20U;
     static constexpr uint64_t kFramesBetweenScans = 120U;
+
+    // Generic Nintendo sead::DualScreenMethodTreeMgr string-pointer signature:
+    // any CTR title linking sead stores these four static ASCII node names in
+    // its code/rodata image and writes their addresses into each node's mName
+    // field (+0x28) inside the DualScreenMethodTreeMgr object on the heap.
+    struct SeadMethodTreeNames {
+        uint32_t TopRootDraw = 0U;
+        uint32_t BtmRootDraw = 0U;
+        uint32_t RightRootDraw = 0U;
+        uint32_t RightSysDraw = 0U;
+
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return TopRootDraw != 0U && BtmRootDraw != 0U &&
+                   RightRootDraw != 0U && RightSysDraw != 0U;
+        }
+    };
 
     // The game's code this was read from, per build: {address, word}.
     using Signature = std::array<std::array<uint32_t, 2>, 5>;
@@ -158,6 +176,57 @@ class CtrRightEyeSkip {
         return ReadValidatedLists(memory, framework, director, left, lower, right);
     }
 
+    template <typename Memory>
+    [[nodiscard]] static bool LooksLikeSeadDirector(
+        Memory& memory, uint32_t director,
+        const SeadMethodTreeNames& names) {
+        if (!names.Valid() || director < 0x08000000U || director >= 0x18000000U ||
+            (director & 3U) != 0U) {
+            return false;
+        }
+        uint32_t vtable = 0U;
+        uint32_t topName = 0U;
+        uint32_t btmName = 0U;
+        uint32_t rightName = 0U;
+        uint32_t rightSysName = 0U;
+        if (!memory.Read32(director, &vtable) || vtable < 0x00100000U ||
+            vtable >= 0x00C00000U || (vtable & 3U) != 0U) {
+            return false;
+        }
+        if (!memory.Read32(director + kLeftListOffset + kNodeNameOffset, &topName) ||
+            topName != names.TopRootDraw ||
+            !memory.Read32(director + kLowerListOffset + kNodeNameOffset, &btmName) ||
+            btmName != names.BtmRootDraw ||
+            !memory.Read32(director + kRightListOffset + kNodeNameOffset, &rightName) ||
+            rightName != names.RightRootDraw ||
+            !memory.Read32(director + kRightSysListOffset + kNodeNameOffset, &rightSysName) ||
+            rightSysName != names.RightSysDraw) {
+            return false;
+        }
+        uint32_t left = 0U;
+        uint32_t lower = 0U;
+        uint32_t right = 0U;
+        if (!memory.Read32(director + kLeftListOffset + kListFlagsOffset, &left) ||
+            !memory.Read32(director + kLowerListOffset + kListFlagsOffset, &lower) ||
+            !memory.Read32(director + kRightListOffset + kListFlagsOffset, &right)) {
+            return false;
+        }
+        return (left & kSkipBits) == 0U && (lower & kSkipBits) == 0U &&
+               left <= 0xFFU && lower <= 0xFFU && right <= 0xFFU;
+    }
+
+    void SetSeadMethodTreeNames(const SeadMethodTreeNames& names) noexcept {
+        mSeadNames = names;
+    }
+
+    [[nodiscard]] const SeadMethodTreeNames& SeadNames() const noexcept {
+        return mSeadNames;
+    }
+
+    [[nodiscard]] bool UsingSeadDirect() const noexcept {
+        return mUseSeadDirect;
+    }
+
     // Call after guest memory is replaced (savestate load): a restored image
     // may hold skip bits written before the save even if skip is now off, and
     // frame numbers may jump backwards.
@@ -169,14 +238,15 @@ class CtrRightEyeSkip {
         mStats.Scans = 0U;
         mStats.Skipping = false;
         mMatchedFrameworkVtable = kFrameworkVtable;
+        mUseSeadDirect = false;
         mNextScanFrame = 0U;
         mLastFrame = 0U;
         mNeedsUndoCheck = true;
     }
 
     // Once per game refresh, on the game thread. `skip`: the right-eye list
-    // should be off now. `scan(word)` returns the address of a word of the
-    // title's memory with that value, or 0.
+    // should be off now. `scan(word)` returns the address of the framework
+    // object (legacy path) or DualScreenMethodTreeMgr (generic sead path), or 0.
     template <typename Memory, typename Scan>
     void Update(Memory& memory, uint64_t frame, bool skip, Scan&& scan) {
         if (frame < mLastFrame) {
@@ -186,34 +256,68 @@ class CtrRightEyeSkip {
         if (!mStats.SignatureChecked) {
             mStats.SignatureChecked = true;
             mMatchedFrameworkVtable = MatchFrameworkVtable(memory);
-            mStats.SignatureMatches = mMatchedFrameworkVtable != 0U;
+            if (mMatchedFrameworkVtable != 0U) {
+                mUseSeadDirect = false;
+                mStats.SignatureMatches = true;
+            } else if (mSeadNames.Valid()) {
+                mUseSeadDirect = true;
+                mStats.SignatureMatches = true;
+            } else {
+                mUseSeadDirect = false;
+                mStats.SignatureMatches = false;
+            }
         }
         mStats.Skipping = false;
         if (!mStats.SignatureMatches) return;
         // Nothing to undo and nothing asked: the object is not looked for.
         if (!skip && mStats.Writes == 0U && !mNeedsUndoCheck) return;
-        uint32_t word = 0;
-        if (mStats.Framework == 0U || !memory.Read32(mStats.Framework, &word) || word != mMatchedFrameworkVtable) {
-            mStats.Framework = 0U;
-            if (LooksLikeFramework(memory, kUsualFrameworkAddress, mMatchedFrameworkVtable)) {
-                mStats.Framework = kUsualFrameworkAddress;
-            } else if (mStats.Scans < kMaximumScans && frame >= mNextScanFrame) {
-                ++mStats.Scans;
-                mNextScanFrame = frame + kFramesBetweenScans;
-                mStats.Framework = scan(mMatchedFrameworkVtable);
+        uint32_t director = 0U;
+        uint32_t left = 0U;
+        uint32_t lower = 0U;
+        uint32_t right = 0U;
+        if (mUseSeadDirect) {
+            if (mStats.Director == 0U ||
+                !LooksLikeSeadDirector(memory, mStats.Director, mSeadNames)) {
+                mStats.Director = 0U;
+                if (mStats.Scans < kMaximumScans && frame >= mNextScanFrame) {
+                    ++mStats.Scans;
+                    mNextScanFrame = frame + kFramesBetweenScans;
+                    const uint32_t found = scan(mSeadNames.RightRootDraw);
+                    if (LooksLikeSeadDirector(memory, found, mSeadNames)) {
+                        mStats.Director = found;
+                    }
+                }
+                if (mStats.Director == 0U) return;
             }
-            if (mStats.Framework == 0U) return;
+            director = mStats.Director;
+            if (!memory.Read32(director + kLeftListOffset + kListFlagsOffset, &left) ||
+                !memory.Read32(director + kLowerListOffset + kListFlagsOffset, &lower) ||
+                !memory.Read32(director + kRightListOffset + kListFlagsOffset, &right) ||
+                (left & kSkipBits) != 0U || (lower & kSkipBits) != 0U ||
+                left > 0xFFU || lower > 0xFFU || right > 0xFFU) {
+                mStats.Director = 0U;
+                return;
+            }
+        } else {
+            uint32_t word = 0;
+            if (mStats.Framework == 0U || !memory.Read32(mStats.Framework, &word) || word != mMatchedFrameworkVtable) {
+                mStats.Framework = 0U;
+                if (LooksLikeFramework(memory, kUsualFrameworkAddress, mMatchedFrameworkVtable)) {
+                    mStats.Framework = kUsualFrameworkAddress;
+                } else if (mStats.Scans < kMaximumScans && frame >= mNextScanFrame) {
+                    ++mStats.Scans;
+                    mNextScanFrame = frame + kFramesBetweenScans;
+                    mStats.Framework = scan(mMatchedFrameworkVtable);
+                }
+                if (mStats.Framework == 0U) return;
+            }
+            if (!ReadValidatedLists(memory, mStats.Framework, director, left, lower, right)) {
+                mStats.Framework = 0U;
+                mStats.Director = 0U;
+                return;
+            }
+            mStats.Director = director;
         }
-        uint32_t director = 0;
-        uint32_t left = 0;
-        uint32_t lower = 0;
-        uint32_t right = 0;
-        if (!ReadValidatedLists(memory, mStats.Framework, director, left, lower, right)) {
-            mStats.Framework = 0U;
-            mStats.Director = 0U;
-            return;
-        }
-        mStats.Director = director;
         const uint32_t wanted = (right & ~kSkipBits) | (skip ? kSkipBits : 0U);
         if (right != wanted) {
             if (!memory.Write32(director + kRightListOffset + kListFlagsOffset, wanted)) return;
@@ -229,7 +333,9 @@ class CtrRightEyeSkip {
 
   private:
     Stats mStats;
+    SeadMethodTreeNames mSeadNames{};
     uint32_t mMatchedFrameworkVtable = kFrameworkVtable;
+    bool mUseSeadDirect = false;
     uint64_t mNextScanFrame = 0;
     uint64_t mLastFrame = 0;
     bool mNeedsUndoCheck = false;

@@ -198,4 +198,67 @@ TEST(Sm3dlPicaGeometryRegistry, O1LruEvictsOldestAcrossUpdatesHitsAndHighCapacit
     EXPECT_EQ(largeEvicted.back(), 904U);
 }
 
+TEST(Sm3dlPicaGeometryRegistry, ReleasePayloadFreesCpuBytesWhilePreservingMetadataAndIdleEvictionWorks) {
+    const std::array<float, 9> vertexValues{ 0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, 7.0F, 8.0F };
+    const auto vertexBytes =
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(vertexValues.data()), sizeof(vertexValues));
+    const std::array<uint8_t, 3> indices{ 0U, 1U, 2U };
+    const std::array<Fast::Sm3dl::PicaNriSourceVertexStream, 1> streams{ {
+        { { 0U, 3U * sizeof(float), false }, vertexBytes },
+    } };
+    const std::array<Fast::Sm3dl::PicaNriSourceVertexAttribute, 1> attributes{ {
+        { 0U, 0U, Fast::Sm3dl::PicaNriVertexScalar::Float, 3U, 0U },
+    } };
+
+    Fast::Sm3dl::PicaGeometryRegistry registry(8U);
+    auto r1 = BuildRequest(100U, 1U, indices, streams, attributes);
+    r1.FrameId = 10U;
+    r1.BuildPackedStreams = false;
+    const auto res1 = registry.Resolve(r1);
+    ASSERT_NE(res1.Geometry, nullptr);
+    ASSERT_FALSE(res1.Geometry->Payload.empty());
+
+    // ReleasePayload frees CPU staging vector capacity while keeping cache hits working.
+    registry.ReleasePayload(100U);
+    EXPECT_TRUE(res1.Geometry->Payload.empty());
+    EXPECT_EQ(res1.Geometry->Payload.capacity(), 0U);
+    EXPECT_TRUE(registry.TouchHit(100U, 1U, 10U));
+    const auto hitAgain = registry.Resolve(r1);
+    EXPECT_TRUE(hitAgain.CacheHit);
+    EXPECT_EQ(hitAgain.Geometry, res1.Geometry);
+
+    // ContentVersion bump rebuilds Payload cleanly.
+    r1.ContentVersion = 2U;
+    r1.FrameId = 15U;
+    const auto updated = registry.Resolve(r1);
+    EXPECT_FALSE(updated.CacheHit);
+    EXPECT_FALSE(updated.Geometry->Payload.empty());
+    registry.ReleasePayload(100U);
+
+    // Add two more entries at newer frames and test EvictOldest idle threshold.
+    auto r2 = BuildRequest(200U, 1U, indices, streams, attributes);
+    r2.FrameId = 50U;
+    r2.BuildPackedStreams = false;
+    ASSERT_NE(registry.Resolve(r2).Geometry, nullptr);
+    auto r3 = BuildRequest(300U, 1U, indices, streams, attributes);
+    r3.FrameId = 150U;
+    r3.BuildPackedStreams = false;
+    ASSERT_NE(registry.Resolve(r3).Geometry, nullptr);
+
+    // At frame 160 with minIdleFrames=120: id 100 (idle 145) qualifies, id 200 (idle 110) and id 300 (idle 10) do not.
+    EXPECT_EQ(registry.EvictOldest(8U, 160U, 120U), 1U);
+    const auto ev1 = registry.TakeEvictedIdentities();
+    ASSERT_EQ(ev1.size(), 1U);
+    EXPECT_EQ(ev1[0], 100U);
+    EXPECT_EQ(registry.Stats().Entries, 2U);
+
+    // At frame 200 with minIdleFrames=120: id 200 (idle 150) now qualifies, id 300 (idle 50) stays.
+    EXPECT_EQ(registry.EvictOldest(8U, 200U, 120U), 1U);
+    const auto ev2 = registry.TakeEvictedIdentities();
+    ASSERT_EQ(ev2.size(), 1U);
+    EXPECT_EQ(ev2[0], 200U);
+    EXPECT_EQ(registry.Stats().Entries, 1U);
+    EXPECT_TRUE(registry.TouchHit(300U, 1U, 200U));
+}
+
 } // namespace

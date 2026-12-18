@@ -260,6 +260,105 @@ int main() {
                 "Korea/Taiwan build was not switched off using its matched framework vtable");
     }
 
+    // Generic sead::DualScreenMethodTreeMgr discovery (any CTR sead title without
+    // a hardcoded build signature): validates vtable + all four static node name
+    // pointers, skips right-eye draws, re-applies if cleared, and restores cleanly.
+    {
+        constexpr uint32_t kSeadDirector = 0x16201000U;
+        constexpr uint32_t kSeadVtable = 0x004D1234U;
+        const CtrRightEyeSkip::SeadMethodTreeNames names{
+            0x00501000U, // sead::TopRootDraw
+            0x00501020U, // sead::BtmRootDraw
+            0x00501040U, // sead::RightRootDraw
+            0x00501060U, // sead::RightSysDraw
+        };
+        const auto makeSeadMemory = [&](uint32_t director) {
+            FakeMemory memory;
+            memory.Words[director] = kSeadVtable;
+            memory.Words[director + CtrRightEyeSkip::kLeftListOffset + CtrRightEyeSkip::kNodeNameOffset] =
+                names.TopRootDraw;
+            memory.Words[director + CtrRightEyeSkip::kLowerListOffset + CtrRightEyeSkip::kNodeNameOffset] =
+                names.BtmRootDraw;
+            memory.Words[director + CtrRightEyeSkip::kRightListOffset + CtrRightEyeSkip::kNodeNameOffset] =
+                names.RightRootDraw;
+            memory.Words[director + CtrRightEyeSkip::kRightSysListOffset + CtrRightEyeSkip::kNodeNameOffset] =
+                names.RightSysDraw;
+            memory.Words[director + CtrRightEyeSkip::kLeftListOffset + CtrRightEyeSkip::kListFlagsOffset] = 0U;
+            memory.Words[director + CtrRightEyeSkip::kLowerListOffset + CtrRightEyeSkip::kListFlagsOffset] = 0U;
+            memory.Words[director + CtrRightEyeSkip::kRightListOffset + CtrRightEyeSkip::kListFlagsOffset] = 0U;
+            return memory;
+        };
+
+        FakeMemory memory = makeSeadMemory(kSeadDirector);
+        Require(CtrRightEyeSkip::LooksLikeSeadDirector(memory, kSeadDirector, names),
+                "LooksLikeSeadDirector rejected a valid sead director");
+
+        // False-positive rejection: bad vtable, wrong RightSysDraw pointer, or nonzero top flags.
+        {
+            FakeMemory badVt = makeSeadMemory(kSeadDirector);
+            badVt.Words[kSeadDirector] = 0x14000000U;
+            Require(!CtrRightEyeSkip::LooksLikeSeadDirector(badVt, kSeadDirector, names),
+                    "LooksLikeSeadDirector accepted a heap vtable");
+
+            FakeMemory badSys = makeSeadMemory(kSeadDirector);
+            badSys.Words[kSeadDirector + CtrRightEyeSkip::kRightSysListOffset + CtrRightEyeSkip::kNodeNameOffset] =
+                0x00509999U;
+            Require(!CtrRightEyeSkip::LooksLikeSeadDirector(badSys, kSeadDirector, names),
+                    "LooksLikeSeadDirector accepted a mismatched RightSysDraw pointer");
+
+            FakeMemory badFlags = makeSeadMemory(kSeadDirector);
+            badFlags.Words[kSeadDirector + CtrRightEyeSkip::kLeftListOffset + CtrRightEyeSkip::kListFlagsOffset] = 1U;
+            Require(!CtrRightEyeSkip::LooksLikeSeadDirector(badFlags, kSeadDirector, names),
+                    "LooksLikeSeadDirector accepted nonzero TopRootDraw skip bits");
+        }
+
+        CtrRightEyeSkip skip;
+        skip.SetSeadMethodTreeNames(names);
+        unsigned scans = 0U;
+        uint32_t scannedWord = 0U;
+        const auto scan = [&](uint32_t word) {
+            ++scans;
+            scannedWord = word;
+            return word == names.RightRootDraw ? kSeadDirector : 0U;
+        };
+        const auto seadRightFlags = [&]() {
+            return memory.Words.at(kSeadDirector + CtrRightEyeSkip::kRightListOffset +
+                                   CtrRightEyeSkip::kListFlagsOffset);
+        };
+        skip.Update(memory, 1, true, scan);
+        Require(skip.UsingSeadDirect() && skip.GetStats().SignatureMatches && skip.GetStats().Skipping &&
+                    skip.GetStats().Director == kSeadDirector && scans == 1U &&
+                    scannedWord == names.RightRootDraw && seadRightFlags() == 3U && memory.Writes == 1U,
+                "generic sead director was not found and skipped");
+
+        // Steady frame: no extra scan or write.
+        skip.Update(memory, 2, true, scan);
+        Require(scans == 1U && memory.Writes == 1U, "generic sead path rescanned or rewrote unchanged flags");
+
+        // Scene reset clears flags: re-applied without rescanning.
+        memory.Words[kSeadDirector + CtrRightEyeSkip::kRightListOffset + CtrRightEyeSkip::kListFlagsOffset] = 0U;
+        skip.Update(memory, 3, true, scan);
+        Require(scans == 1U && seadRightFlags() == 3U && memory.Writes == 2U,
+                "generic sead path did not re-apply cleared right-eye flags");
+
+        // Turn skip off: restores original flags cleanly.
+        skip.Update(memory, 4, false, scan);
+        Require(seadRightFlags() == 0U && !skip.GetStats().Skipping && memory.Writes == 3U,
+                "generic sead path did not restore right-eye flags");
+
+        // Savestate load with skip bits already set while skip is off clears them.
+        FakeMemory restored = makeSeadMemory(kSeadDirector);
+        restored.Words[kSeadDirector + CtrRightEyeSkip::kRightListOffset + CtrRightEyeSkip::kListFlagsOffset] = 3U;
+        CtrRightEyeSkip restoredSkip;
+        restoredSkip.SetSeadMethodTreeNames(names);
+        restoredSkip.NoteStateRestored();
+        restoredSkip.Update(restored, 50, false, scan);
+        Require(restored.Words.at(kSeadDirector + CtrRightEyeSkip::kRightListOffset +
+                                  CtrRightEyeSkip::kListFlagsOffset) == 0U &&
+                    restored.Writes == 1U && !restoredSkip.GetStats().Skipping,
+                "generic sead path did not undo restored skip bits when skip is off");
+    }
+
     if (gFailures == 0) std::printf("ctr_right_eye_skip_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

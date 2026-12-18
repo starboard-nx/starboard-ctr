@@ -1286,13 +1286,78 @@ void NativeA32WindowSession::UpdateRightEyeSkip(Sm3dlNativeGame::NativeA32Memory
   if (!StarboardCtr::GetTitleHooks().EnableRightEyeSkip) {
     return;
   }
+  if (!rightEyeSkip.GetStats().SignatureChecked && !rightEyeSkip.SeadNames().Valid()) {
+    // Generic sead::DualScreenMethodTreeMgr discovery: locate the four static
+    // node-name ASCII literals once in the guest code/rodata image.
+    constexpr std::string_view kTopName = "sead::TopRootDraw";
+    constexpr std::string_view kBtmName = "sead::BtmRootDraw";
+    constexpr std::string_view kRightName = "sead::RightRootDraw";
+    constexpr std::string_view kRightSysName = "sead::RightSysDraw";
+    Sm3dlNativeGame::CtrRightEyeSkip::SeadMethodTreeNames names{};
+    const auto findInView = [](std::span<const uint8_t> view, uint32_t baseAddr,
+                               std::string_view needle) noexcept -> uint32_t {
+      const size_t needWithNul = needle.size() + 1U;
+      if (view.size() < needWithNul) {
+        return 0U;
+      }
+      const uint8_t first = static_cast<uint8_t>(needle[0]);
+      const size_t limit = view.size() - needWithNul;
+      for (size_t i = 0U; i <= limit; ++i) {
+        if (view[i] == first && view[i + needle.size()] == 0U &&
+            std::memcmp(view.data() + i, needle.data(), needle.size()) == 0) {
+          return baseAddr + static_cast<uint32_t>(i);
+        }
+      }
+      return 0U;
+    };
+    for (uint32_t cursor = 0x00100000U; cursor < 0x00C00000U && !names.Valid();) {
+      if (!memory.IsMapped(cursor, 0x1000U)) {
+        cursor += 0x1000U;
+        continue;
+      }
+      uint32_t step = 0x10000U;
+      auto view = (cursor + step <= 0x00C00000U && memory.IsMapped(cursor, step))
+                      ? memory.SynchronousReadView(cursor, step)
+                      : std::span<const uint8_t>{};
+      if (view.empty()) {
+        step = 0x1000U;
+        view = memory.SynchronousReadView(cursor, step);
+      }
+      if (!view.empty()) {
+        if (names.TopRootDraw == 0U) names.TopRootDraw = findInView(view, cursor, kTopName);
+        if (names.BtmRootDraw == 0U) names.BtmRootDraw = findInView(view, cursor, kBtmName);
+        if (names.RightRootDraw == 0U) names.RightRootDraw = findInView(view, cursor, kRightName);
+        if (names.RightSysDraw == 0U) names.RightSysDraw = findInView(view, cursor, kRightSysName);
+        // Handle the rare case where a node-name literal crosses a chunk boundary.
+        if (!names.Valid() && cursor + step < 0x00C00000U &&
+            memory.IsMapped(cursor + step, 0x1000U)) {
+          uint8_t seam[64]{};
+          const uint32_t seamStart = cursor + step - 32U;
+          if (memory.ReadBytes(seamStart, std::span<uint8_t>(seam, sizeof(seam)))) {
+            const std::span<const uint8_t> seamView(seam, sizeof(seam));
+            if (names.TopRootDraw == 0U) names.TopRootDraw = findInView(seamView, seamStart, kTopName);
+            if (names.BtmRootDraw == 0U) names.BtmRootDraw = findInView(seamView, seamStart, kBtmName);
+            if (names.RightRootDraw == 0U) names.RightRootDraw = findInView(seamView, seamStart, kRightName);
+            if (names.RightSysDraw == 0U) names.RightSysDraw = findInView(seamView, seamStart, kRightSysName);
+          }
+        }
+      }
+      cursor += step;
+    }
+    if (names.Valid()) {
+      rightEyeSkip.SetSeadMethodTreeNames(names);
+    }
+  }
   const bool titleSway = singleScreenComposerStorage.has_value() &&
                          singleScreenComposerStorage->TitleParallaxActive();
   const bool wanted =
       RightEyeSkipConfigured() != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kRightEye);
-  rightEyeSkip.Update(memory, frame, wanted && !titleSway, [&memory](uint32_t word) -> uint32_t {
-    // The linear heap first (where the object is), then the heap and the
-    // title's static data.
+  rightEyeSkip.Update(memory, frame, wanted && !titleSway, [this, &memory](uint32_t word) -> uint32_t {
+    const bool seadDirect = rightEyeSkip.UsingSeadDirect();
+    constexpr uint32_t kRightNameFieldOffset =
+        Sm3dlNativeGame::CtrRightEyeSkip::kRightListOffset +
+        Sm3dlNativeGame::CtrRightEyeSkip::kNodeNameOffset;
+    // The linear heap and main heap (plus static data for legacy builds).
     for (const auto [first, last] : {std::pair<uint32_t, uint32_t>{0x14000000U, 0x18000000U},
                                      std::pair<uint32_t, uint32_t>{0x08000000U, 0x10000000U},
                                      std::pair<uint32_t, uint32_t>{0x003E0000U, 0x00440000U}}) {
@@ -1309,9 +1374,19 @@ void NativeA32WindowSession::UpdateRightEyeSkip(Sm3dlNativeGame::NativeA32Memory
         for (size_t offset = 0; offset + 4U <= bytes.size(); offset += 4U) {
           uint32_t value = 0;
           std::memcpy(&value, bytes.data() + offset, sizeof(value));
+          if (value != word) {
+            continue;
+          }
           const uint32_t candidate = cursor + static_cast<uint32_t>(offset);
-          if (value == word &&
-              Sm3dlNativeGame::CtrRightEyeSkip::LooksLikeFramework(memory, candidate)) {
+          if (seadDirect) {
+            if (candidate >= first + kRightNameFieldOffset) {
+              const uint32_t director = candidate - kRightNameFieldOffset;
+              if (Sm3dlNativeGame::CtrRightEyeSkip::LooksLikeSeadDirector(
+                      memory, director, rightEyeSkip.SeadNames())) {
+                return director;
+              }
+            }
+          } else if (Sm3dlNativeGame::CtrRightEyeSkip::LooksLikeFramework(memory, candidate, word)) {
             return candidate;
           }
         }

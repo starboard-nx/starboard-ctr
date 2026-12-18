@@ -963,6 +963,21 @@ void PicaResources::Evict() {
         mLuts.erase(found);
     }
     CollectRetiredImages(mFrame);
+    // Bound long-session GPU geometry residency (64 MiB soft cap, only evicting
+    // entries idle for >= 120 frames so active scene meshes never thrash).
+    constexpr uint64_t kGeometryLiveBudgetBytes = 64ULL << 20;
+    if (GeometryBufferBytes() > kGeometryLiveBudgetBytes) {
+        if (mGeometryRegistry.EvictOldest(256U, mFrame, 120U) != 0U) {
+            for (const uint64_t evictedId : mGeometryRegistry.TakeEvictedIdentities()) {
+                if (const auto it = mGeometryGpu.find(evictedId); it != mGeometryGpu.end()) {
+                    InvalidateGeometryL1Entry(evictedId);
+                    RetireGeometryEntry(it->second);
+                    mGeometryGpu.erase(it);
+                }
+            }
+            CollectRetiredGeometry(mFrame);
+        }
+    }
     mStats.TextureBytes = mTextureBytes;
 }
 
@@ -2213,8 +2228,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
             mGeometryGpu.erase(it);
         }
     }
-    if (!resolved.Cacheable || resolved.Geometry == nullptr || resolved.Geometry->Payload.empty() ||
-        resolved.Geometry->Payload.size() > 0x7FFFFFFFULL) {
+    if (!resolved.Cacheable || resolved.Geometry == nullptr) {
         return false;
     }
     const auto& prepared = *resolved.Geometry;
@@ -2234,6 +2248,9 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
         }
         ++mStats.GeometryPersistentDraws;
         return true;
+    }
+    if (prepared.Payload.empty() || prepared.Payload.size() > 0x7FFFFFFFULL) {
+        return false;
     }
 
     if (gpuIt != mGeometryGpu.end()) {
@@ -2304,6 +2321,8 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
         entry.BaseGpu = dkMemBlockGetGpuAddr(entry.DedicatedMemory);
     }
     std::memcpy(dstCpu, prepared.Payload.data(), payloadBytes);
+    // Drop the duplicate CPU staging payload now that it is resident in GPU VRAM.
+    mGeometryRegistry.ReleasePayload(draw.GeometryIdentity);
     for (const auto& sourceBinding : prepared.SourceBindings) {
         if (sourceBinding.Binding < kPicaConstantVertexBinding) {
             entry.Vertices.BindingOffset[sourceBinding.Binding] = static_cast<uint32_t>(sourceBinding.Offset);

@@ -49,7 +49,7 @@ namespace CtrWidescreenMeasureDetail {
 
 inline constexpr uint32_t kMaxMeasuredVertices = 1536U;
 inline constexpr uint32_t kMaxContentMemoVertices = 64U;
-inline constexpr size_t kMemoEntries = 256U;
+inline constexpr size_t kMemoEntries = 512U;
 inline constexpr size_t kMaxVersionLoaders = 4U;
 
 inline constexpr uint8_t kVertexFmtSignedByte = 0U;
@@ -2260,28 +2260,50 @@ class NdcBoundsMemoCache {
             if (!sameSwizzles) continue;
 
             // Content hit: refresh version certificate in place when eligible so
-            // subsequent frames return to the zero-gather fast hit path.
+            // subsequent frames return to the zero-gather fast hit path without
+            // pool reallocation or hash-bucket churn on dynamic UI buffers.
             if (canCertifyVersion) {
-                bool sameVersionTarget = !memo.VersionValid;
-                if (!sameVersionTarget &&
-                    mVersionKeys[slot] == versionKey &&
-                    memo.VersionMeta0 == versionMeta0 && memo.VersionMeta1 == versionMeta1 &&
-                    memo.VersionIndexOrOffset == indexOrOffset &&
-                    memo.AttrFmtRegs == attrFmtRegs && memo.InputMapRegs == inputMapRegs &&
-                    memo.DefaultAttrMask == defaultAttrMask) {
-                    sameVersionTarget = true;
-                    for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
-                        if (memo.VersionLoaders[k].PhysicalAddress != curLoaderPhys[k] ||
-                            memo.VersionLoaders[k].Layout64 != curLoaderLayout[k]) {
-                            sameVersionTarget = false;
-                            break;
-                        }
-                    }
-                }
-                if (sameVersionTarget) {
+                if (!memo.VersionValid) {
                     memo.ProgramIdentity = programIdentity;
                     memo.SwizzleIdentity = swizCount != 0U ? swizzleIdentity : 0ULL;
                     storeVersionFields(slot);
+                } else if (mVersionKeys[slot] == versionKey &&
+                           memo.VersionMeta0 == versionMeta0 && memo.VersionMeta1 == versionMeta1 &&
+                           memo.VersionIndexOrOffset == indexOrOffset &&
+                           memo.AttrFmtRegs == attrFmtRegs && memo.InputMapRegs == inputMapRegs &&
+                           memo.DefaultAttrMask == defaultAttrMask) {
+                    bool sameLoaders = true;
+                    for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                        if (memo.VersionLoaders[k].PhysicalAddress != curLoaderPhys[k] ||
+                            memo.VersionLoaders[k].Layout64 != curLoaderLayout[k]) {
+                            sameLoaders = false;
+                            break;
+                        }
+                    }
+                    bool sameDefaults = sameLoaders;
+                    if (sameDefaults && defaultAttrMask != 0U) {
+                        const auto* storedDef = mDefaultAttrPool.data() + memo.DefaultAttrOffset;
+                        size_t d = 0U;
+                        for (uint16_t bits = defaultAttrMask; bits != 0U;
+                             bits &= static_cast<uint16_t>(bits - 1U)) {
+                            const size_t attrIdx = static_cast<size_t>(std::countr_zero(bits));
+                            if (!SameBytes16(&storedDef[d++], &defaultAttrs[attrIdx])) {
+                                sameDefaults = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (sameDefaults) {
+                        memo.VersionIndexGen = input.Indexed ? *sampledIndexGen : 0U;
+                        memo.LastVerifiedGlobalCert =
+                            (sampledGlobalCert != 0U &&
+                             memory.GlobalWriteCertificateAcquire() == sampledGlobalCert)
+                                ? sampledGlobalCert
+                                : 0U;
+                        for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                            memo.VersionLoaders[k] = sampledLoaders[k];
+                        }
+                    }
                 }
             }
             if (memo.FrameState != hitStamp) {
@@ -2428,24 +2450,31 @@ class DecodedStateTracker {
   public:
     void Reset() noexcept {
         mCurrentValid = false;
+        mCurrentPartial = false;
         mCacheValid = false;
+        mCachedGroupsMask = 0U;
         mPageIds = {};
     }
 
     void BeginDraw() noexcept {
         mCurrentValid = false;
+        mCurrentPartial = false;
     }
 
     void InvalidateCurrentDraw() noexcept {
         mCurrentValid = false;
+        mCurrentPartial = false;
     }
 
     void InvalidateAll() noexcept {
         mCurrentValid = false;
+        mCurrentPartial = false;
         mCacheValid = false;
+        mCachedGroupsMask = 0U;
     }
 
     [[nodiscard]] bool CurrentValid() const noexcept { return mCurrentValid; }
+    [[nodiscard]] bool HasPartialDecode() const noexcept { return mCurrentPartial && !mCurrentValid; }
     [[nodiscard]] bool CacheValid() const noexcept { return mCacheValid; }
     [[nodiscard]] StateT& State() noexcept { return mState; }
     [[nodiscard]] const StateT& State() const noexcept { return mState; }
@@ -2482,10 +2511,11 @@ class DecodedStateTracker {
     }
 
     template <typename PagedRegsT, typename DecodeFullFn, typename DecodePartialFn>
-    bool EnsureDecoded(const PagedRegsT* pagedRegisters,
-                       bool indexed,
-                       DecodeFullFn&& decodeFull,
-                       DecodePartialFn&& decodePartial) {
+    bool EnsureGroupsDecoded(uint8_t requiredGroups,
+                             const PagedRegsT* pagedRegisters,
+                             bool indexed,
+                             DecodeFullFn&& decodeFull,
+                             DecodePartialFn&& decodePartial) {
         if (mCurrentValid) {
             return true;
         }
@@ -2500,32 +2530,78 @@ class DecodedStateTracker {
                 const std::array<uint64_t, 8> curPages{
                     pageId(2U), pageId(3U), pageId(4U), pageId(8U),
                     pageId(16U), pageId(17U), pageId(18U), pageId(21U)};
-                const uint8_t dirtyGroups =
-                    ComputeDirtyGroups(mCacheValid, mPageIds, curPages);
-                if (dirtyGroups == 0U) {
+                uint8_t dirtyGroups =
+                    ComputeDirtyGroups(mCachedGroupsMask != 0U, mPageIds, curPages);
+                // Any group not yet cached in mState must be treated as dirty.
+                dirtyGroups |= static_cast<uint8_t>(kDirtyAll & ~mCachedGroupsMask);
+                if ((dirtyGroups & kDirtyVertexPage16) != 0U) {
+                    dirtyGroups |= kDirtyVertexInput;
+                }
+                const uint8_t toDecode = static_cast<uint8_t>(dirtyGroups & requiredGroups);
+                if (toDecode != 0U) {
+                    if (!decodePartial(toDecode, mState)) {
+                        mCacheValid = false;
+                        mCachedGroupsMask = 0U;
+                        mCurrentValid = false;
+                        mCurrentPartial = false;
+                        return false;
+                    }
+                    if ((toDecode & kDirtyViewportScissor) != 0U) {
+                        mPageIds[0] = curPages[0];
+                        mPageIds[1] = curPages[1];
+                    }
+                    if ((toDecode & kDirtyTextures) != 0U) {
+                        mPageIds[2] = curPages[2];
+                    }
+                    if ((toDecode & kDirtyFramebufferOutput) != 0U) {
+                        mPageIds[3] = curPages[3];
+                    }
+                    if ((toDecode & kDirtyVertexPage16) != 0U) {
+                        mPageIds[4] = curPages[4];
+                    }
+                    if ((toDecode & kDirtyVertexPage17) != 0U) {
+                        mPageIds[5] = curPages[5];
+                    }
+                    if ((toDecode & kDirtyTopology) != 0U) {
+                        mPageIds[6] = curPages[6];
+                    }
+                    if ((toDecode & kDirtyShaderInterface) != 0U) {
+                        mPageIds[7] = curPages[7];
+                    }
+                    mCachedGroupsMask |= toDecode;
+                } else {
                     mState.VertexInput.Indexed = indexed;
-                    mCurrentValid = true;
-                    return true;
                 }
-                if (!decodePartial(dirtyGroups, mState)) {
-                    mCacheValid = false;
-                    mCurrentValid = false;
-                    return false;
-                }
-                mPageIds = curPages;
-                mCacheValid = true;
-                mCurrentValid = true;
+                const bool allFresh =
+                    (mCachedGroupsMask == kDirtyAll) &&
+                    (ComputeDirtyGroups(true, mPageIds, curPages) == 0U);
+                mCacheValid = (mCachedGroupsMask == kDirtyAll);
+                mCurrentValid = allFresh;
+                mCurrentPartial = !allFresh;
                 return true;
             }
         }
         mCacheValid = false;
+        mCachedGroupsMask = 0U;
+        mCurrentPartial = false;
         mCurrentValid = decodeFull(mState);
         return mCurrentValid;
+    }
+
+    template <typename PagedRegsT, typename DecodeFullFn, typename DecodePartialFn>
+    bool EnsureDecoded(const PagedRegsT* pagedRegisters,
+                       bool indexed,
+                       DecodeFullFn&& decodeFull,
+                       DecodePartialFn&& decodePartial) {
+        return EnsureGroupsDecoded(kDirtyAll, pagedRegisters, indexed,
+                                   std::forward<DecodeFullFn>(decodeFull),
+                                   std::forward<DecodePartialFn>(decodePartial));
     }
 
     template <typename QueueT>
     void CancelDraw(QueueT& queue) noexcept {
         mCurrentValid = false;
+        mCurrentPartial = false;
         queue.SetNextDrawDecodedState(nullptr);
     }
 
@@ -2534,7 +2610,9 @@ class DecodedStateTracker {
         if (mCurrentValid) {
             queue.SetNextDrawDecodedState(&mState);
             mCurrentValid = false;
+            mCurrentPartial = false;
         } else {
+            mCurrentPartial = false;
             queue.SetNextDrawDecodedState(nullptr);
         }
     }
@@ -2542,8 +2620,10 @@ class DecodedStateTracker {
   private:
     StateT mState{};
     std::array<uint64_t, 8> mPageIds{};
+    uint8_t mCachedGroupsMask = 0U;
     bool mCacheValid = false;
     bool mCurrentValid = false;
+    bool mCurrentPartial = false;
 };
 
 } // namespace CtrWidescreenMeasureDetail
@@ -2605,6 +2685,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
     }
 
+    ~CtrWidescreenFilter() override = default;
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWideFactor; }
     [[nodiscard]] const CtrWidescreenFilterStats& Stats() const noexcept { return mStats; }
     [[nodiscard]] const CtrWidescreenMeasureDetail::MemoStats& MeasureMemoStats() const noexcept {
@@ -2910,7 +2991,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     }
 
     bool ShouldDropDrawEarly(const std::array<uint32_t, 0x300>& registers) noexcept override {
-        if (mHeldFillActive || !mSkippingRightEye) {
+        if (!mSkippingRightEye) {
             return false;
         }
         const bool skipRightEye =
@@ -2929,6 +3010,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         if (isLowerDraw) {
             return false;
         }
+        if (mHeldFillActive) {
+            mQueue.DiscardHeldColorFill();
+            mHeldFillActive = false;
+        }
         ++mStats.DroppedRightEyeDraws;
         return true;
     }
@@ -2945,6 +3030,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mDecodedTracker.CancelDraw(mQueue);
             return true;
         }
+        if (mDecodedTracker.HasPartialDecode()) {
+            (void)EnsureScratchDecoded(mScratchRegisters, packet.Indexed, &packet.Registers);
+        }
         return ForwardDrawToQueue(
             [&](std::string* innerError) { return mQueue.SubmitDrawPacket(packet, innerError); }, error);
     }
@@ -2960,6 +3048,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mStagedHudViewportTag.reset();
                 mDecodedTracker.CancelDraw(mQueue);
                 return true;
+            }
+            if (mDecodedTracker.HasPartialDecode()) {
+                (void)EnsureScratchDecoded(*source.Registers, source.Indexed, source.PagedRegisters);
             }
         }
         return ForwardDrawToQueue(
@@ -3373,8 +3464,24 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             });
     }
 
+    bool EnsureScratchGroupsDecoded(uint8_t requiredGroups,
+                                    const std::array<uint32_t, 0x300>& registers,
+                                    bool indexed,
+                                    const Sm3dlPicaRegisterFile* pagedRegisters) {
+        return mDecodedTracker.EnsureGroupsDecoded(
+            requiredGroups, pagedRegisters, indexed,
+            [&](Sm3dlPicaDecodedDrawState& state) {
+                return DecodeSm3dlPicaDrawState(registers, indexed, state, nullptr);
+            },
+            [&](uint8_t dirtyGroups, Sm3dlPicaDecodedDrawState& state) {
+                return DecodeSm3dlPicaDrawStatePartial(registers, indexed, dirtyGroups, state,
+                                                       nullptr);
+            });
+    }
+
     // Measures clip-space NDC bounds [outMinX, outMaxX] and [outMinY, outMaxY]
-    // for a draw (incrementally decoding mDecodedTracker.State() in the process).
+    // for a draw (decoding only vertex input + shader interface groups so
+    // dropped lower-screen draws skip fragment/texture/viewport/scissor decode).
     bool MeasureDrawNdcBounds(const std::array<uint32_t, 0x300>& registers,
                               const Sm3dlPicaShaderState& shader,
                               const std::array<std::array<float, 4>, 96>& floatUniforms,
@@ -3384,7 +3491,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                               const PositionRegInfo& posInfo,
                               float& outMinX, float& outMaxX,
                               float& outMinY, float& outMaxY) {
-        if (!EnsureScratchDecoded(registers, indexed, pagedRegisters)) {
+        constexpr uint8_t kMeasureGroups =
+            CtrWidescreenMeasureDetail::kDirtyVertexInput |
+            CtrWidescreenMeasureDetail::kDirtyShaderInterface;
+        if (!EnsureScratchGroupsDecoded(kMeasureGroups, registers, indexed, pagedRegisters)) {
             return false;
         }
         const auto& state = mDecodedTracker.State();
@@ -3653,6 +3763,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         placement.WideSide = 0.0F;
                         const auto placed = CtrSingleScreenViewportFor(placement);
                         const float scale = placed.Scale;
+                        (void)EnsureScratchGroupsDecoded(
+                            CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+                            registers, indexed, pagedRegisters);
                         Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
                         viewport.CornerX = static_cast<int16_t>(std::lround(
                             static_cast<float>(placed.CornerX) +
@@ -3703,6 +3816,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     placement.WideSide = matched->WideSide;
                     const auto placed = CtrSingleScreenViewportFor(placement);
                     const float scale = placed.Scale;
+                    (void)EnsureScratchGroupsDecoded(
+                        CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+                        registers, indexed, pagedRegisters);
                     Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
                     viewport.CornerX = static_cast<int16_t>(std::lround(
                         static_cast<float>(placed.CornerX) +
@@ -3871,10 +3987,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         return false;
                     }
                     if (match.Outcome == UpperHudMatchOutcome::Relocate && match.Region != nullptr) {
+                        (void)EnsureScratchGroupsDecoded(
+                            CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+                            registers, indexed, pagedRegisters);
                         ApplyUpperHudRelocation(*match.Region, static_cast<uint8_t>(rows.FirstRow + 1U),
                                                 true, match.NudgeX, match.NudgeY);
                         return true;
                     }
+                    (void)EnsureScratchGroupsDecoded(
+                        CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+                        registers, indexed, pagedRegisters);
                     const UpperModalPanelOutcome panelOutcome = TryApplyUpperModalPanelTransform(
                         left, right, top, bottom, static_cast<uint8_t>(rows.FirstRow + 1U), true);
                     if (panelOutcome == UpperModalPanelOutcome::Drop) {
@@ -3929,10 +4051,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     return false;
                 }
                 if (match.Outcome == UpperHudMatchOutcome::Relocate && match.Region != nullptr) {
+                    (void)EnsureScratchGroupsDecoded(
+                        CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+                        registers, indexed, pagedRegisters);
                     ApplyUpperHudRelocation(*match.Region, 0U, false, match.NudgeX, match.NudgeY);
                     return true;
                 }
                 if (isDepthlessColorOverlay) {
+                    (void)EnsureScratchGroupsDecoded(
+                        CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+                        registers, indexed, pagedRegisters);
                     const UpperModalPanelOutcome panelOutcome =
                         TryApplyUpperModalPanelTransform(left, right, top, bottom, 0U, false);
                     if (panelOutcome == UpperModalPanelOutcome::Drop) {

@@ -379,6 +379,63 @@ bool PicaGeometryRegistry::TouchHit(uint64_t identity, uint64_t contentVersion, 
     return true;
 }
 
+void PicaGeometryRegistry::ReleasePayload(uint64_t identity) {
+    if (identity == 0U) {
+        return;
+    }
+    const auto found = mImpl->Entries.find(identity);
+    if (found != mImpl->Entries.end() && !found->second.Geometry.Payload.empty()) {
+        std::vector<uint8_t>().swap(found->second.Geometry.Payload);
+    }
+}
+
+size_t PicaGeometryRegistry::EvictOldest(size_t maxCount, uint64_t currentFrame, uint64_t minIdleFrames) {
+    size_t evicted = 0U;
+    if (maxCount == 0U || mImpl->Entries.empty()) {
+        return 0U;
+    }
+    if (mImpl->LruMonotonic) {
+        while (evicted < maxCount && mImpl->LruHead != nullptr) {
+            Impl::EntryNode* oldest = mImpl->LruHead;
+            const uint64_t idle = currentFrame > oldest->Geometry.LastUsedFrame
+                                      ? (currentFrame - oldest->Geometry.LastUsedFrame)
+                                      : 0U;
+            if (idle < minIdleFrames) {
+                break;
+            }
+            const uint64_t evictedId = oldest->Identity;
+            mImpl->UnlinkLru(oldest);
+            mImpl->InvalidateL1Entry(evictedId);
+            mImpl->EvictedIdentities.push_back(evictedId);
+            mImpl->Entries.erase(evictedId);
+            ++mImpl->Statistics.Evictions;
+            ++evicted;
+        }
+    } else {
+        while (evicted < maxCount && !mImpl->Entries.empty()) {
+            const auto oldest = std::min_element(
+                mImpl->Entries.begin(), mImpl->Entries.end(), [](const auto& left, const auto& right) {
+                    return left.second.Geometry.LastUsedFrame < right.second.Geometry.LastUsedFrame;
+                });
+            const uint64_t idle = currentFrame > oldest->second.Geometry.LastUsedFrame
+                                      ? (currentFrame - oldest->second.Geometry.LastUsedFrame)
+                                      : 0U;
+            if (idle < minIdleFrames) {
+                break;
+            }
+            const uint64_t evictedId = oldest->first;
+            mImpl->UnlinkLru(&oldest->second);
+            mImpl->InvalidateL1Entry(evictedId);
+            mImpl->EvictedIdentities.push_back(evictedId);
+            mImpl->Entries.erase(oldest);
+            ++mImpl->Statistics.Evictions;
+            ++evicted;
+        }
+    }
+    mImpl->Statistics.Entries = mImpl->Entries.size();
+    return evicted;
+}
+
 std::vector<uint64_t> PicaGeometryRegistry::TakeEvictedIdentities() {
     auto evicted = std::move(mImpl->EvictedIdentities);
     mImpl->EvictedIdentities.clear();

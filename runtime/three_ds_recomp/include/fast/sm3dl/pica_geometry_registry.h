@@ -75,6 +75,12 @@ class PicaGeometryRegistry final {
     // scratch arrays or recomputing the structural hash. Returns false if the
     // entry is absent or has a different ContentVersion.
     bool TouchHit(uint64_t identity, uint64_t contentVersion, uint64_t frameId);
+    // Frees the CPU staging payload of a cached entry once uploaded to GPU VRAM
+    // while keeping its identity, version, structural signature, and LRU entry.
+    void ReleasePayload(uint64_t identity);
+    // Evicts up to `maxCount` least-recently-used entries idle for at least
+    // `minIdleFrames` frames and queues their identities for TakeEvictedIdentities().
+    size_t EvictOldest(size_t maxCount, uint64_t currentFrame, uint64_t minIdleFrames);
     std::vector<uint64_t> TakeEvictedIdentities();
     [[nodiscard]] PicaGeometryRegistryStats Stats() const;
     void Clear();
