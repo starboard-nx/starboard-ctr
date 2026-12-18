@@ -1662,20 +1662,20 @@ std::vector<Row> MakeRows() {
     }
     {
         // config/audio_target_frames: frames the sound queue is held at
-        // (48 kHz). Shorter (2048 frames = ~42.7 ms) is the default on Switch;
+        // (48 kHz). Shorter (2880 frames = 60 ms) is the default on Switch;
         // normal (4800 frames = 100 ms) adds extra headroom for slow cards.
         Row row;
         row.Key = row.File = "audio_target_frames";
         row.Label = "Sound delay";
         row.When = Applies::Now;
         row.Values = {{"Normal", std::string("4800"), 0U}, {"Shorter", std::nullopt, 0U},
-                      {"Shortest", std::string("1280"), 0U}};
+                      {"Shortest", std::string("1920"), 0U}};
         const auto text = ReadSetting("audio_target_frames", "SM3DL_AUDIO_TARGET_FRAMES");
         int value = 1;
         if (text.has_value()) {
             const long frames = std::strtol(text->c_str(), nullptr, 10);
-            if (frames >= 512 && frames <= 1664) value = 2;
-            else if (frames > 3072) value = 0;
+            if (frames >= 512 && frames <= 2200) value = 2;
+            else if (frames > 3600) value = 0;
             else value = 1;
         }
         row.Configured = row.Current = value;
@@ -2754,8 +2754,8 @@ void Apply(State& state, const Change& change) {
     }
     if (row.Key == "audio_target_frames") {
         SetHostAudioTargetFramesOverride(row.Current == 0   ? 4800
-                                         : row.Current == 1 ? 2048
-                                                            : 1280);
+                                         : row.Current == 1 ? 2880
+                                                            : 1920);
     }
     if (row.Key == "gw_cheat_mismatch") {
         return;

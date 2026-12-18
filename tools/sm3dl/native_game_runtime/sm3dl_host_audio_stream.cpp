@@ -483,10 +483,13 @@ int32_t HostAudioStream::TargetFrames() const {
 }
 
 int32_t HostAudioStream::CriticalFrames() const {
-    // Below this the device is about to run dry: one device buffer (what the
-    // SDL thread pulls at once) plus a pump period of margin, or a fifth of
-    // the target.
-    return std::max(mOptions.DeviceFrames + 256, TargetFrames() / 5);
+    // Below this the device is about to run dry: keep at least one full device
+    // buffer plus one poll period of margin (> DeviceFrames so an atomic SDL
+    // callback pull never drains the queue to 0 before concealment fires).
+    const int32_t target = TargetFrames();
+    const int32_t minSafe = mOptions.DeviceFrames + 128;
+    const int32_t desired = std::max(minSafe, target / 5);
+    return std::min(desired, std::max(minSafe, target / 2));
 }
 
 double HostAudioStream::StretchRatio(double level) const {

@@ -1314,10 +1314,11 @@ void NativeA32WindowSession::Setup() {
 #if defined(__SWITCH__)
   hostArgs.AudioSampleRate = ReadSwitchAudioSampleRate();
   hostArgs.AudioSampleLength = ReadSwitchAudioDeviceFrames();
-  // Shorter audio buffer (2048 frames = ~42.7 ms at 48 kHz) by default; the
-  // console's steady-60 FPS queue dips stayed <= 1796 frames across 230
-  // windows while config/audio_target_frames ("normal" = 4800) remains available.
-  hostArgs.AudioDesiredBuffered = 2048;
+  // Shorter audio buffer (2880 frames = 60.0 ms at 48 kHz) by default: leaves
+  // 36 ms of headroom above CriticalFrames (1152) across 1024-frame SDL pulls
+  // beating against 60 Hz submits, eliminating steady-60 FPS false concealments
+  // while keeping config/audio_target_frames ("normal" = 4800) available.
+  hostArgs.AudioDesiredBuffered = 2880;
   {
     // A/B switch for the hand-written guest functions (no rebuild needed).
     if (HasSwitchBootConfig("no_guest_overrides")) {

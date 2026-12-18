@@ -129,6 +129,118 @@ void RunHostAudioVolumeTests() {
     SetHostAudioMenuPaused(false);
 }
 
+void RunSwitchAudioCadenceHeadroomTests() {
+    using namespace Sm3dlNativeGame;
+    const auto require = [](bool cond, const char* msg) {
+        if (!cond) {
+            throw std::runtime_error(msg);
+        }
+    };
+
+    // Simulate Switch 48 kHz SDL audio (1024-frame atomic pulls every 21.333 ms)
+    // beating against 60 Hz 3DS DSP submits (32728 Hz, ~545.47 frames every 16.667 ms)
+    // plus 4 ms audio-worker polls. At the default 2560-frame target, steady 60 FPS
+    // playback and brief <=35 ms hitches must never trigger false concealments or WSOLA edits.
+    auto simulate = [&](int32_t targetFrames, bool injectShortHitch, bool injectLongStall) {
+        double nowSec = 0.0;
+        int32_t deviceQueued = targetFrames;
+        HostAudioStream::Options opts;
+        opts.InputRate = 32728;
+        opts.OutputRate = 48000;
+        opts.TargetFrames = targetFrames;
+        opts.DeviceFrames = 1024;
+        opts.Thread = false;
+        opts.Stretch = true;
+        opts.Clock = [&nowSec]() -> double { return nowSec; };
+
+        HostAudioStream::Sink sink;
+        sink.Buffered = [&deviceQueued]() -> int32_t { return deviceQueued; };
+        sink.Play = [&deviceQueued](const int16_t*, size_t sampleCount) {
+            deviceQueued += static_cast<int32_t>(sampleCount / 2U);
+        };
+
+        SetHostAudioTargetFramesOverride(0);
+        SetHostAudioMenuPaused(false);
+        SetHostAudioVolumePercent(100);
+        HostAudioStream stream(opts, std::move(sink));
+
+        // Deterministic periodic stereo waveform (period 80 frames) so WSOLA has clean pitch.
+        auto makeChunk = [](size_t frames, size_t startPhase) {
+            std::vector<int16_t> buf(frames * 2U);
+            for (size_t i = 0; i < frames; ++i) {
+                const size_t p = (startPhase + i) % 80U;
+                const int16_t v = (p < 40U) ? 8000 : -8000;
+                buf[i * 2U] = v;
+                buf[i * 2U + 1U] = v;
+            }
+            return buf;
+        };
+
+        // Prime the stream with one initial chunk.
+        size_t phase = 0U;
+        stream.Submit(makeChunk(640U, phase));
+        phase += 640U;
+
+        const double sdlPeriod = 1024.0 / 48000.0;
+        const double gamePeriod = 1.0 / 60.0;
+        const double pollPeriod = 0.004;
+        double nextSdl = sdlPeriod;
+        double nextGame = gamePeriod;
+        double nextPoll = pollPeriod;
+        double fracInput = 0.0;
+        bool hitchDone = false;
+        bool stallDone = false;
+
+        for (int step = 0; step < 3000; ++step) {
+            const double nextEvent = std::min({nextSdl, nextGame, nextPoll});
+            nowSec = nextEvent;
+            if (nextEvent == nextSdl) {
+                deviceQueued = std::max(0, deviceQueued - 1024);
+                nextSdl += sdlPeriod;
+            } else if (nextEvent == nextGame) {
+                const double exactFrames = 32728.0 / 60.0 + fracInput;
+                const size_t frames = static_cast<size_t>(exactFrames);
+                fracInput = exactFrames - static_cast<double>(frames);
+                stream.Submit(makeChunk(frames, phase));
+                phase += frames;
+                if (injectShortHitch && !hitchDone && nowSec >= 3.0) {
+                    hitchDone = true;
+                    nextGame += 0.035; // 35 ms single-frame hitch
+                } else if (injectLongStall && !stallDone && nowSec >= 3.0) {
+                    stallDone = true;
+                    nextGame += 0.160; // 160 ms genuine stall
+                } else {
+                    nextGame += gamePeriod;
+                }
+            } else {
+                stream.Pump();
+                nextPoll += pollPeriod;
+            }
+        }
+        return stream.GetStats();
+    };
+
+    const auto steady2880 = simulate(2880, false, false);
+    require(steady2880.ConcealEvents == 0U && steady2880.ConcealedFrames == 0U,
+            "2880-frame Switch target must have 0 concealments at steady 60 FPS");
+    require(steady2880.InsertedFrames == 0U && steady2880.RemovedFrames == 0U,
+            "2880-frame Switch target must perform 0 WSOLA edits at steady 60 FPS");
+    require(steady2880.DeviceStarvations == 0U,
+            "2880-frame Switch target must have 0 device starvations at steady 60 FPS");
+
+    const auto hitch2880 = simulate(2880, true, false);
+    require(hitch2880.ConcealEvents == 0U && hitch2880.DeviceStarvations == 0U,
+            "2880-frame Switch target must absorb a 35 ms hitch with 0 concealments and 0 starvations");
+
+    const auto stall2880 = simulate(2880, false, true);
+    require(stall2880.ConcealEvents >= 1U && stall2880.DeviceStarvations == 0U,
+            "2880-frame Switch target must conceal a 160 ms stall cleanly without starving the device");
+
+    const auto steady1920 = simulate(1920, false, false);
+    require(steady1920.DeviceStarvations == 0U && steady1920.ConcealEvents == 0U,
+            "1920-frame Shortest Switch target must hold steady 60 FPS without concealment loops");
+}
+
 } // namespace
 
 int main() {
@@ -138,6 +250,7 @@ int main() {
         RunNativeA32TimingProbeTests();
         RunNativeTemporalEventLedgerTests();
         RunHostAudioVolumeTests();
+        RunSwitchAudioCadenceHeadroomTests();
         std::cout << "sm3dl native game runtime tests passed\n";
         return 0;
     } catch (const std::exception& ex) {
