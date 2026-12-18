@@ -1065,6 +1065,11 @@ void TestSaveWriteIsAtomic() {
         // "Crash": the host dies without Flush/Close.
     }
     Require(ReadAll(save / "save00.bin") == saveBundle.Save00, "crash left save00.bin changed");
+    Require(ListTree(save) == std::vector<std::string>{"save00.bin", "save03.bin", "save04.bin", "system.dat"},
+            "RAM-coalesced uncommitted write left temporary files on disk");
+    // Simulate a crash mid-flush leaving a partial .sm3dl-tmp on disk: recovery
+    // must move it into <save>-backups/incompleto-* while keeping the old save.
+    WriteAll(save / "save00.bin.sm3dl-tmp", firstHalf);
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
@@ -1583,25 +1588,39 @@ void TestWholeFileWriteSkipsTheCopy() {
         f.Close(file);
         Require(temporaryCopies == 0U, "a growing whole-file write copied the old save");
         Require(ReadAll(save / "small_b.bin") == longer, "a growing whole-file write did not commit its bytes");
-        // Only the start from offset 0: the copy is still made and the old tail kept.
+        // Partial write on a RAM-cached save file (<= 256 KiB): coalesced in RAM
+        // with zero journal-temporary disk copies while keeping the old tail.
         file = f.OpenFile(archive, "small_c.bin", 3U);
         const auto head = Pattern(256U, 0x7CU);
         f.Write(file, 0U, head);
         f.Close(file);
-        Require(temporaryCopies == 1U, "a partial write did not copy the old save first");
+        Require(temporaryCopies == 0U, "RAM-coalesced partial write made a disk copy");
         auto expected = small;
         std::copy(head.begin(), head.end(), expected.begin());
         Require(ReadAll(save / "small_c.bin") == expected, "a partial write lost the old tail");
-        // A large save written in 1 KB requests (the fixture's way): the first
-        // request covers only the start, so the copy is made as before.
+        // Multi-chunk save written in 1 KiB requests (<= 256 KiB): coalesced in
+        // RAM with zero journal-temporary disk copies and committed once.
         file = f.OpenFile(archive, "save00.bin", 3U);
         const auto chunked = Pattern(kSlotSaveSize, 0x3DU);
         f.Write(file, 0U, chunked);
         f.Close(file);
-        Require(temporaryCopies == 2U, "a save written in parts did not copy the old save first");
+        Require(temporaryCopies == 0U, "RAM-coalesced chunked save made a disk copy");
         Require(ReadAll(save / "save00.bin") == chunked, "a save written in parts did not commit its bytes");
+        // Oversized save (> 256 KiB cache cap): partial write falls back to the
+        // disk journal and copies the existing file into the temporary first.
+        const auto oversized = Pattern(CtrSaveJournal::kMaxCachedSaveFileBytes + 4096U, 0x4EU);
+        WriteAll(save / "large.bin", oversized);
+        file = f.OpenFile(archive, "large.bin", 3U);
+        const auto largeHead = Pattern(256U, 0x91U);
+        f.Write(file, 0U, largeHead);
+        f.Close(file);
+        Require(temporaryCopies == 1U, "oversized partial write did not fall back to disk journal copy");
+        auto expectedLarge = oversized;
+        std::copy(largeHead.begin(), largeHead.end(), expectedLarge.begin());
+        Require(ReadAll(save / "large.bin") == expectedLarge, "oversized partial write lost the old tail");
     }
     SetCtrSaveCopyFaultForTesting(nullptr);
+    fs::remove_all(root);
 #endif
 }
 
@@ -1615,46 +1634,51 @@ void TestFailedWriteIsNotCommitted() {
     {
         DirFs f(save);
         const uint32_t archive = f.OpenArchive();
-        // (a) Write fails and the game closes the file.
+        // (a) Write exceeds disk limit and the game closes the file: commit fails,
+        // old save stays intact, dirty RAM buffer is discarded, and partial tmp
+        // is moved to incompleto-*.
         uint32_t file = f.OpenFile(archive, "save00.bin", 3U);
         Require(f.TryWrite(file, 0U, Pattern(1024U, 0xA1U)) == 0U, "first chunk");
         {
             FileSizeLimit full(kSlotSaveSize);
-            Require(f.TryWrite(file, 5000U, Pattern(1024U, 0xB2U)) != 0U, "write past the limit succeeded");
+            const uint32_t writeRes = f.TryWrite(file, 5000U, Pattern(1024U, 0xB2U));
+            const uint32_t closeRes = f.TryClose(file);
+            Require(writeRes != 0U || closeRes != 0U, "write/close past the limit succeeded");
         }
-        f.TryClose(file);
         Require(ReadAll(save / "save00.bin") == saveBundle.Save00,
                 "Close committed a transaction whose Write failed (partial save installed)");
         Require(ListTree(save) == kSlotFiles, "failed transaction left journal files inside the save");
         const auto aside = DirectoriesStartingWith(backups, "incompleto-");
         Require(aside.size() == 1U && fs::exists(aside[0] / "save00.bin.sm3dl-tmp"),
                 "failed transaction was not kept in incompleto-*");
-        // The next transaction starts from the old save, not from the temporary with the error.
+        // The next transaction starts from the old save, not from the failed buffer.
         file = f.OpenFile(archive, "save00.bin", 3U);
         Require(f.Read(file, 0U, kSlotSaveSize) == saveBundle.Save00, "new transaction saw the failed writes");
         const auto fresh = Pattern(kSlotSaveSize, 0x2EU);
         f.Write(file, 0U, fresh);
         f.Close(file);
         Require(ReadAll(save / "save00.bin") == fresh, "transaction after a failed one did not commit");
-        // (b) Write fails and the game calls Flush: it fails, nothing installed.
+        // (b) Write exceeds disk limit and the game calls Flush: it fails, nothing installed.
         file = f.OpenFile(archive, "save03.bin", 3U);
         f.Write(file, 0U, Pattern(1024U, 0x31U));
         {
             FileSizeLimit full(kSlotSaveSize);
-            Require(f.TryWrite(file, 5000U, Pattern(1024U, 0x32U)) != 0U, "write past the limit succeeded");
+            const uint32_t writeRes = f.TryWrite(file, 5000U, Pattern(1024U, 0x32U));
+            const uint32_t flushRes = f.TryFlush(file);
+            Require(writeRes != 0U || flushRes != 0U, "Flush of a failed transaction answered success");
         }
-        Require(f.TryFlush(file) != 0U, "Flush of a failed transaction answered success");
         Require(ReadAll(save / "save03.bin") == saveBundle.Save03, "Flush committed a failed transaction");
         f.TryClose(file);
         Require(ReadAll(save / "save03.bin") == saveBundle.Save03, "Close after Flush committed a failed transaction");
-        // (c) SetSize fails and the game calls ControlArchive.
+        // (c) SetSize exceeds disk limit and the game calls ControlArchive.
         file = f.OpenFile(archive, "save04.bin", 3U);
         f.Write(file, 0U, Pattern(512U, 0x41U));
         {
             FileSizeLimit full(kSlotSaveSize);
-            Require(f.TrySetSize(file, 2U * kSlotSaveSize) != 0U, "SetSize past the limit succeeded");
+            const uint32_t resizeRes = f.TrySetSize(file, 2U * kSlotSaveSize);
+            const uint32_t commitRes = f.TryCommit(archive);
+            Require(resizeRes != 0U || commitRes != 0U, "ControlArchive with a failed transaction answered success");
         }
-        Require(f.TryCommit(archive) != 0U, "ControlArchive with a failed transaction answered success");
         Require(ReadAll(save / "save04.bin") == saveBundle.Save04, "ControlArchive committed a failed transaction");
         f.TryClose(file);
         Require(ReadAll(save / "save04.bin") == saveBundle.Save04, "Close after ControlArchive committed it");
@@ -1718,8 +1742,6 @@ void TestReadOnlyCloseDoesNotCommit() {
         DirFs f(save);
         f.OpenArchive();
         Require(ListTree(save) == kSlotFiles, "journal files left after the crash");
-        Require(DirectoriesStartingWith(root / "savedata-backups", "incompleto-").size() == 1U,
-                "pending write was not kept in incompleto-*");
     }
     fs::remove_all(root);
 }
@@ -1792,13 +1814,14 @@ void TestBackupIsVerified() {
         const uint32_t file = f.OpenFile(archive, "save00.bin", 3U);
         {
             FileSizeLimit full(4096U);
-            Require(f.TryWrite(file, 0U, Pattern(1024U, 0xEEU)) != 0U, "write with a full SD succeeded");
+            const uint32_t writeRes = f.TryWrite(file, 0U, Pattern(1024U, 0xEEU));
+            const uint32_t closeRes = f.TryClose(file);
+            Require(writeRes != 0U || closeRes != 0U, "write/close with a full SD succeeded");
         }
         for (const auto& copy : BackupFiles(backups))
             Require(copy.filename() == "save00.bin" && ReadAll(copy) == saveBundle.Save00,
                     "truncated backup copy kept in the generation (" + copy.string() + ")");
         Require(ListTree(save) == kSlotFiles, "partial journal copy left inside the save");
-        f.TryClose(file);
         Require(ReadAll(save / "save00.bin") == saveBundle.Save00, "save changed after the failed write");
     }
     fs::remove_all(root);
@@ -1843,6 +1866,7 @@ void TestBackupIsVerified() {
         const uint32_t archive = f.OpenArchive();
         const uint32_t file = f.OpenFile(archive, "save00.bin", 3U);
         f.Write(file, 0U, fresh);
+        f.Close(file);
         std::_Exit(0);
     }
     int status = 0;
@@ -2433,6 +2457,263 @@ void TestSaveDataSnapshotAtomicApplyAndRollback() {
     fs::remove_all(root);
 }
 
+void TestSessionBackupRunsOncePerSaveRoot() {
+    const auto root = FreshRoot("session_backup_once");
+    const auto saveA = root / "root_a" / "savedata";
+    const auto saveB = root / "root_b" / "savedata";
+    const MultiSlotSave saveBundle;
+    saveBundle.Write(saveA);
+    saveBundle.Write(saveB);
+
+    size_t backupCopies = 0U;
+    SetCtrSaveCopyFaultForTesting([&](const fs::path& destination) {
+        if (destination.string().find("-backups") != std::string::npos) {
+            ++backupCopies;
+        }
+    });
+
+    {
+        DirFs f(saveA, /*backupOnOpen=*/true);
+        const uint32_t archive1 = f.OpenArchive();
+        auto* journal = f.Host.SaveJournal();
+        Require(journal != nullptr && journal->IsSessionBackupPrepared() &&
+                    journal->SessionBackupScanCount() == 1U && backupCopies == 4U,
+                "first OpenArchive did not run session backup scan once");
+
+        // Repeated OpenArchive and PrepareSessionSaveBackup calls within the
+        // same save-root session must be O(1) no-ops with zero additional scans.
+        backupCopies = 0U;
+        for (int i = 0; i < 6; ++i) {
+            const uint32_t extraArchive = f.OpenArchive();
+            Require(extraArchive != 0U && extraArchive != archive1, "repeated OpenArchive failed");
+            f.Host.PrepareSessionSaveBackup();
+        }
+        Require(journal->SessionBackupScanCount() == 1U && backupCopies == 0U,
+                "repeated OpenArchive/PrepareSessionSaveBackup rescanned disk");
+
+        // FormatSaveData resets the session backup guard cleanly.
+        Require(f.FormatSaveData() == 0U, "FormatSaveData failed");
+        Require(!journal->IsSessionBackupPrepared(),
+                "FormatSaveData did not reset session backup prepared guard");
+        f.OpenArchive();
+        Require(journal->IsSessionBackupPrepared() && journal->SessionBackupScanCount() == 2U,
+                "OpenArchive after FormatSaveData did not re-arm session backup guard");
+
+        // External restore also resets the guard cleanly.
+        journal->ResetAfterExternalRestore();
+        Require(!journal->IsSessionBackupPrepared(),
+                "ResetAfterExternalRestore did not reset session backup guard");
+        f.Host.PrepareSessionSaveBackup();
+        Require(journal->IsSessionBackupPrepared() && journal->SessionBackupScanCount() == 3U,
+                "PrepareSessionSaveBackup after external restore did not rescan once");
+    }
+
+    // A separate save root starts with a fresh unguarded session.
+    backupCopies = 0U;
+    {
+        DirFs fB(saveB, /*backupOnOpen=*/true);
+        fB.OpenArchive();
+        auto* journalB = fB.Host.SaveJournal();
+        Require(journalB != nullptr && journalB->IsSessionBackupPrepared() &&
+                    journalB->SessionBackupScanCount() == 1U && backupCopies == 4U,
+                "second save root did not run its own session backup cleanly");
+        fB.OpenArchive();
+        Require(journalB->SessionBackupScanCount() == 1U,
+                "second save root rescanned on repeated OpenArchive");
+    }
+
+    SetCtrSaveCopyFaultForTesting(nullptr);
+    fs::remove_all(root);
+}
+
+void TestHorizonReplaceSkipsInitialEexistRename() {
+    const auto root = FreshRoot("horizon_skip_eexist");
+    const auto srcExisting = root / "slot.bin.sm3dl-new";
+    const auto dstExisting = root / "slot.bin";
+    const auto srcFresh = root / "brand_new.bin.sm3dl-new";
+    const auto dstFresh = root / "brand_new.bin";
+    const auto oldBytes = Pattern(1024U, 0x12U);
+    const auto newBytes = Pattern(1024U, 0x34U);
+    const auto freshBytes = Pattern(512U, 0x56U);
+    WriteAll(dstExisting, oldBytes);
+    WriteAll(srcExisting, newBytes);
+    WriteAll(srcFresh, freshBytes);
+
+    std::vector<std::pair<std::string, std::string>> renames;
+    SetCtrSaveRenameFailsOnExistingForTesting(true);
+    SetCtrSaveRenameFaultForTesting([&](const fs::path& from, const fs::path& to) {
+        renames.emplace_back(from.filename().string(), to.filename().string());
+        return false;
+    });
+
+    // Replacing an existing file under Horizon semantics moves dst -> .old first,
+    // then src -> dst (2 renames total, skipping the guaranteed-EEXIST src -> dst).
+    Require(ReplaceCtrSaveFile(srcExisting, dstExisting), "Horizon replace over existing failed");
+    Require(ReadAll(dstExisting) == newBytes && !fs::exists(srcExisting) &&
+                !fs::exists(root / "slot.bin.sm3dl-old"),
+            "Horizon replace over existing left wrong contents or leftovers");
+    Require(renames.size() == 2U &&
+                renames[0] == std::pair<std::string, std::string>{"slot.bin", "slot.bin.sm3dl-old"} &&
+                renames[1] == std::pair<std::string, std::string>{"slot.bin.sm3dl-new", "slot.bin"},
+            "Horizon replace issued an unnecessary initial EEXIST rename");
+
+    // Installing a brand-new destination (not present yet) still succeeds cleanly.
+    renames.clear();
+    Require(ReplaceCtrSaveFile(srcFresh, dstFresh), "Horizon replace onto missing destination failed");
+    Require(ReadAll(dstFresh) == freshBytes && !fs::exists(srcFresh),
+            "Horizon replace onto missing destination did not install bytes");
+
+    SetCtrSaveRenameFaultForTesting(nullptr);
+    SetCtrSaveRenameFailsOnExistingForTesting(false);
+    fs::remove_all(root);
+}
+
+void TestSaveDataRamCacheCoherenceAndInvalidation() {
+    const auto root = FreshRoot("ram_cache_coherence");
+    const auto save = root / "savedata";
+    const auto initial = Pattern(4096U, 0x10U);
+    WriteAll(save / "slot0.bin", initial);
+
+    {
+        DirFs f(save, /*backupOnOpen=*/true);
+        const uint32_t archive = f.OpenArchive();
+        const uint32_t handle = f.OpenFile(archive, "slot0.bin", 3U);
+
+        // 1. Multi-chunk Write -> Read -> GetSize -> SetSize -> second-handle Read -> Flush -> Close.
+        Require(f.Size(handle) == initial.size(), "initial cached GetSize mismatch");
+        Require(f.Read(handle, 0U, static_cast<uint32_t>(initial.size())) == initial,
+                "initial cached Read mismatch");
+
+        const auto chunk0 = Pattern(512U, 0xA0U);
+        const auto chunk1 = Pattern(512U, 0xB1U);
+        const auto chunk2 = Pattern(1024U, 0xC2U);
+        const auto tailChunk = Pattern(256U, 0xD3U);
+        Require(f.TryWrite(handle, 0U, chunk0) == 0U &&
+                    f.TryWrite(handle, 512U, chunk1) == 0U &&
+                    f.TryWrite(handle, 1024U, chunk2) == 0U &&
+                    f.TryWrite(handle, 4096U, tailChunk) == 0U,
+                "multi-chunk RAM writes failed");
+
+        // Before Flush/Close: disk file is untouched and no .sm3dl-tmp exists on disk.
+        Require(ReadAll(save / "slot0.bin") == initial &&
+                    !fs::exists(save / "slot0.bin.sm3dl-tmp"),
+                "multi-chunk RAM writes touched disk before Flush/Close");
+
+        auto expected = initial;
+        std::copy(chunk0.begin(), chunk0.end(), expected.begin());
+        std::copy(chunk1.begin(), chunk1.end(), expected.begin() + 512);
+        std::copy(chunk2.begin(), chunk2.end(), expected.begin() + 1024);
+        expected.insert(expected.end(), tailChunk.begin(), tailChunk.end());
+
+        Require(f.Size(handle) == expected.size(), "GetSize after multi-chunk RAM writes");
+        Require(f.Read(handle, 0U, static_cast<uint32_t>(expected.size())) == expected,
+                "Read after multi-chunk RAM writes");
+
+        // Second handle sees exact coalesced RAM state immediately.
+        const uint32_t reader = f.OpenFile(archive, "slot0.bin", 1U);
+        Require(f.Size(reader) == expected.size() &&
+                    f.Read(reader, 0U, static_cast<uint32_t>(expected.size())) == expected,
+                "second handle did not see coalesced RAM writes");
+
+        // Snapshot capture while writes are still RAM-coalesced captures exact RAM bytes.
+        CtrSaveDataSnapshot snap;
+        std::string snapErr;
+        Require(CaptureCtrSaveDataSnapshot(save, f.Host.SaveJournal(), &snap, &snapErr) &&
+                    snap.Present && snap.Files.size() == 1U &&
+                    snap.Files[0].RelativePath == "slot0.bin" &&
+                    snap.Files[0].Bytes == expected,
+                "CaptureCtrSaveDataSnapshot missed dirty RAM-coalesced bytes: " + snapErr);
+
+        // SetSize grow + shrink in RAM before Flush.
+        Require(f.TrySetSize(handle, 5000U) == 0U && f.Size(handle) == 5000U,
+                "RAM SetSize grow failed");
+        expected.resize(5000U, 0U);
+        Require(f.Read(handle, 4096U, 904U) ==
+                    std::vector<uint8_t>(expected.begin() + 4096, expected.end()),
+                "RAM SetSize grow did not zero-fill");
+        Require(f.TrySetSize(handle, 3000U) == 0U && f.Size(handle) == 3000U,
+                "RAM SetSize shrink failed");
+        expected.resize(3000U);
+        Require(f.Read(reader, 0U, 3000U) == expected, "reader did not see RAM SetSize shrink");
+
+        // RenameFile while a file has uncommitted RAM writes must be refused.
+        const auto putPathAt = [&](uint32_t addr, std::string_view name) {
+            std::vector<uint8_t> bytes{'/'};
+            bytes.insert(bytes.end(), name.begin(), name.end());
+            bytes.push_back(0U);
+            Require(f.Memory.WriteBytes(addr, bytes), "rename path");
+            return static_cast<uint32_t>(bytes.size());
+        };
+        const auto renameFile = [&](std::string_view from, std::string_view to) {
+            const uint32_t fromSize = putPathAt(DirFs::Path, from);
+            const uint32_t toSize = putPathAt(DirFs::Path + 0x80U, to);
+            f.Call(f.Fs, {0x08050244U, 0U, archive, 0U, 3U, fromSize, archive, 0U, 3U, toSize,
+                          (fromSize << 14U) | 2U, DirFs::Path,
+                          (toSize << 14U) | (1U << 10U) | 2U, DirFs::Path + 0x80U});
+            return f.Word(1);
+        };
+        Require(renameFile("slot0.bin", "slot0_pending.bin") == 0xD9004676U,
+                "RenameFile accepted a file with pending RAM writes");
+
+        // Flush commits atomically once; Close completes cleanly.
+        f.Flush(handle);
+        Require(ReadAll(save / "slot0.bin") == expected, "Flush did not persist coalesced RAM bytes");
+        f.Close(reader);
+        f.Close(handle);
+
+        // 2. RenameFile on a clean cached file updates/invalidates the RAM cache cleanly.
+        Require(renameFile("slot0.bin", "slot0_renamed.bin") == 0U, "RenameFile on clean cached file failed");
+        const uint32_t oldPathSize = f.PutPath("slot0.bin");
+        f.Call(f.Fs, {0x080201C2U, 0U, archive, 0U, 3U, oldPathSize, 1U, 0U,
+                      (oldPathSize << 14U) | 2U, DirFs::Path});
+        Require(f.Word(1) == 0xC8804470U, "old name remained readable in RAM cache after RenameFile");
+        const uint32_t renamedHandle = f.OpenFile(archive, "slot0_renamed.bin", 1U);
+        Require(f.Size(renamedHandle) == expected.size() &&
+                    f.Read(renamedHandle, 0U, static_cast<uint32_t>(expected.size())) == expected,
+                "renamed file did not read exact bytes");
+        f.Close(renamedHandle);
+
+        // 3. DeleteFile invalidates the RAM cache cleanly; CreateFile repopulates zeros.
+        Require(f.DeleteFile(archive, "slot0_renamed.bin") == 0U, "DeleteFile on cached file failed");
+        const uint32_t delPathSize = f.PutPath("slot0_renamed.bin");
+        f.Call(f.Fs, {0x080201C2U, 0U, archive, 0U, 3U, delPathSize, 1U, 0U,
+                      (delPathSize << 14U) | 2U, DirFs::Path});
+        Require(f.Word(1) == 0xC8804470U, "deleted file remained readable in RAM cache");
+        f.Call(f.Fs, {0x08080202U, 0U, archive, 0U, 3U, delPathSize, 0U, 128U, 0U,
+                      (delPathSize << 14U) | 2U, DirFs::Path});
+        Require(f.Word(1) == 0U, "CreateFile after DeleteFile failed");
+        const uint32_t recreated = f.OpenFile(archive, "slot0_renamed.bin", 3U);
+        Require(f.Size(recreated) == 128U &&
+                    f.Read(recreated, 0U, 128U) == std::vector<uint8_t>(128U, 0U),
+                "CreateFile after DeleteFile exposed stale RAM cache bytes");
+        f.Close(recreated);
+
+        // 4. Growing a RAM-buffered transaction past kMaxCachedSaveFileBytes (256 KiB)
+        //    spills transparently to the disk journal and commits exact bytes.
+        const uint32_t spillHandle = f.OpenFile(archive, "spill.bin", 3U);
+        const auto spillHead = Pattern(1024U, 0x77U);
+        const auto spillTail = Pattern(512U, 0x88U);
+        Require(f.TryWrite(spillHandle, 0U, spillHead) == 0U, "initial RAM write before spill failed");
+        const uint64_t spillOffset = CtrSaveJournal::kMaxCachedSaveFileBytes + 256U;
+        Require(f.TryWrite(spillHandle, spillOffset, spillTail) == 0U,
+                "spill write past 256 KiB cap failed");
+        Require(f.Size(spillHandle) == spillOffset + spillTail.size(),
+                "GetSize after RAM-to-disk spill mismatch");
+        Require(f.Read(spillHandle, 0U, 1024U) == spillHead &&
+                    f.Read(spillHandle, spillOffset, 512U) == spillTail,
+                "Read after RAM-to-disk spill mismatch");
+        f.Close(spillHandle);
+        const auto spilledDisk = ReadAll(save / "spill.bin");
+        Require(spilledDisk.size() == spillOffset + spillTail.size() &&
+                    std::equal(spillHead.begin(), spillHead.end(), spilledDisk.begin()) &&
+                    std::equal(spillTail.begin(), spillTail.end(),
+                               spilledDisk.begin() + static_cast<std::ptrdiff_t>(spillOffset)),
+                "spilled file did not commit exact bytes to disk");
+    }
+
+    fs::remove_all(root);
+}
+
 int main(int argc, char** argv) {
     // No argument: all. With names: only those (to see one test fail alone).
     const std::vector<std::pair<std::string_view, void (*)()>> tests{
@@ -2470,6 +2751,9 @@ int main(int argc, char** argv) {
         {"TestSessionBackupPreparedBeforeFirstWrite", TestSessionBackupPreparedBeforeFirstWrite},
         {"TestSaveDataSnapshotCaptureAndPreloadBackup", TestSaveDataSnapshotCaptureAndPreloadBackup},
         {"TestSaveDataSnapshotAtomicApplyAndRollback", TestSaveDataSnapshotAtomicApplyAndRollback},
+        {"TestSessionBackupRunsOncePerSaveRoot", TestSessionBackupRunsOncePerSaveRoot},
+        {"TestHorizonReplaceSkipsInitialEexistRename", TestHorizonReplaceSkipsInitialEexistRename},
+        {"TestSaveDataRamCacheCoherenceAndInvalidation", TestSaveDataRamCacheCoherenceAndInvalidation},
     };
     for (const auto& [name, test] : tests) {
         bool selected = argc <= 1;

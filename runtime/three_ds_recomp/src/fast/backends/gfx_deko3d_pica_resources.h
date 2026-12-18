@@ -233,6 +233,7 @@ class PicaResources {
     void BeginFrame(uint64_t frame);
     void ClearExternalUniformPointers() noexcept {
         mLastVertexUniforms.ClearExternalPointers();
+        mLastFragmentUniforms.ClearExternalPointers();
     }
 
     // Everything a draw reads, recorded into the frame (uploads included).
@@ -491,7 +492,8 @@ class PicaResources {
     DkResHandle UploadEtc2(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                            const PicaSamplerKey& samplerKey, uint32_t levels, Texture** storedOut = nullptr);
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
-                                  const ::Sm3dl::Renderer::AzaharTextureReplacement& replacement, bool is2dUi);
+                                  const ::Sm3dl::Renderer::AzaharTextureReplacement& replacement, bool is2dUi,
+                                  bool alreadyTimed = false);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                      const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
     void Evict();
@@ -573,7 +575,7 @@ class PicaResources {
     bool mImageUploaded = false;
     bool mDescriptorWritten = false;
     bool mFallbacksUploaded = false;
-    PicaUniformDedupCache<16U, 1664U> mLastVertexUniforms;
+    PicaUniformDedupCache<64U, 1664U> mLastVertexUniforms;
     PicaUniformDedupCache<64U, 2560U, 6144U> mLastFragmentUniforms;
     struct FragmentGenFastEntry {
         uint64_t Frame = ~0ULL;

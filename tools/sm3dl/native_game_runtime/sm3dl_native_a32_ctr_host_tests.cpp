@@ -3,6 +3,7 @@
 #include "ctr_title_profile.h"
 #include "ctr_library_natives.h"
 #include "sm3dl_native_a32_ctr_host.h"
+#include "sm3dl_native_a32_ctr_host_internal.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_a32_dsp_hle.h"
 #include "sm3dl_native_a32_guest_state_dump.h"
@@ -3100,9 +3101,9 @@ void TestFsOpenDirectory() {
     Require(memory.WriteBytes(data, std::vector<uint8_t>(4U, 0x55U)), "cannot write the file data");
     call(file, {0x08030102U, 5U, 0U, 4U, 0U, (4U << 4U) | 0xAU, data});
     Require(word(0) == 0x08030082U && word(1) == 0U && word(2) == 4U, "File:Write failed");
-    Require(std::filesystem::exists(save / "b.bin.sm3dl-tmp") &&
+    Require(!std::filesystem::exists(save / "b.bin.sm3dl-tmp") &&
                 std::filesystem::file_size(save / "b.bin") == 5U,
-            "the pending write did not go through the save journal");
+            "the pending write touched disk before Flush/Close");
     Require(openDirectory("/nope") == 0xC8804471U, "OpenDirectory of a missing path is not PathNotFound");
     Require(openDirectory("/b.bin") == 0xE0C04702U,
             "OpenDirectory of a file is not UnexpectedFileOrDirectory");
@@ -3153,12 +3154,16 @@ void TestFsOpenDirectory() {
             "the first directory entries are wrong (b.bin has the size the game sees)");
     // Savestate in the middle of the listing: resumes from the same point.
     const auto saved = host.CaptureState();
+    // Adding a file on disk after OpenDirectory must not alter the cached
+    // snapshot of the already-open directory handle during subsequent Read batches.
+    writeFile(save / "z_added_later.bin", 11);
     auto second = read(4);
     Require(second.size() == 2 && second[0].Name == u"c.sav" && second[0].Size == 7 &&
                 second[1].Name == u"zz" && second[1].Directory && !second[1].Archive &&
                 second[1].Extension == "   " && second[1].Size == 0,
-            "the remaining directory entries are wrong (journal files must stay hidden)");
+            "the remaining directory entries are wrong (snapshot must stay cached and hide journal files)");
     Require(read(4).empty(), "a finished directory listing returned more entries");
+    std::filesystem::remove(save / "z_added_later.bin", ignored);
     std::string error;
     Require(host.RestoreState(saved, process, &error),
             "a savestate with an open directory did not restore: " + error);
@@ -3167,6 +3172,183 @@ void TestFsOpenDirectory() {
             "the restored directory listing did not resume at its cursor");
     call(session, {0x08020000U});
     Require(word(0) == 0x08020040U && word(1) == 0U, "Directory:Close failed");
+    std::filesystem::remove_all(directory, ignored);
+}
+
+void TestRomFsCoalescedBlockReadsAndZeroCopy() {
+    const auto directory = std::filesystem::temp_directory_path() /
+                           "sm3dl_native_a32_ctr_host_test_romfs_coalesce";
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    std::filesystem::create_directories(directory, ignored);
+
+    // 9 full 64 KiB blocks + a 12345-byte partial final block.
+    constexpr size_t kTotalSize = 9U * CtrRomFsBlockCache::kBlockBytes + 12345U;
+    std::vector<uint8_t> image(kTotalSize);
+    for (size_t i = 0U; i < image.size(); ++i) {
+        image[i] = static_cast<uint8_t>((i * 73U + (i >> 9U) + 19U) & 0xFFU);
+    }
+    const auto romfsPath = directory / "coalesce.romfs";
+    {
+        std::ofstream out(romfsPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(image.data()),
+                  static_cast<std::streamsize>(image.size()));
+        Require(out.good(), "failed to write RomFS coalesce test image");
+    }
+
+    // 1. Direct CtrRomFsBlockCache coalesced multi-block read + sequential read-ahead + EOF clamping.
+    {
+        CtrRomFsBlockCache cache(romfsPath);
+        constexpr uint64_t kFirstOff = 5000U;
+        constexpr size_t kFirstLen = 150U * 1024U; // spans blocks 0, 1, 2
+        std::vector<uint8_t> got(kFirstLen, 0xEEU);
+        bool opened = false;
+        Require(cache.Read(kFirstOff, got, &opened) && opened,
+                "first multi-block coalesced RomFS read failed");
+        Require(std::equal(got.begin(), got.end(), image.begin() + kFirstOff),
+                "first multi-block coalesced RomFS bytes mismatch");
+        Require(cache.StreamReadCallCount() == 1U && cache.CachedBlockCount() == 3U,
+                "3-block missing read was not coalesced into a single stream read");
+
+        // Re-reading overlapping subranges across cached blocks via ReadWithSink issues 0 reads.
+        constexpr uint64_t kSubOff = 60000U;
+        constexpr size_t kSubLen = 80000U;
+        std::vector<uint8_t> sinkOut(kSubLen, 0xCCU);
+        size_t sinkChunks = 0U;
+        bool openedAgain = true;
+        Require(cache.ReadWithSink(
+                    kSubOff, kSubLen,
+                    [&](size_t dstOffset, std::span<const uint8_t> chunk) {
+                        ++sinkChunks;
+                        std::memcpy(sinkOut.data() + dstOffset, chunk.data(), chunk.size());
+                        return true;
+                    },
+                    &openedAgain) &&
+                    !openedAgain,
+                "cached ReadWithSink failed");
+        Require(sinkChunks >= 2U && cache.StreamReadCallCount() == 1U &&
+                    std::equal(sinkOut.begin(), sinkOut.end(), image.begin() + kSubOff),
+                "cached ReadWithSink did not deliver exact block spans without extra I/O");
+
+        // Restore sequential cursor by reading right where kFirstOff + kFirstLen ended:
+        // first establish LastReadEnd at kFirstOff + kFirstLen via a hit inside block 2,
+        // then issue a sequential read crossing into blocks 3..4 to trigger read-ahead.
+        constexpr uint64_t kSeqStart = kFirstOff + kFirstLen; // inside block 2
+        std::array<uint8_t, 16> prime{};
+        Require(cache.Read(kSeqStart - prime.size(), prime) &&
+                    cache.StreamReadCallCount() == 1U,
+                "priming sequential cursor hit disk unexpectedly");
+        constexpr size_t kSeqLen = 70U * 1024U; // finishes block 2 + reads blocks 3..4 + read-ahead 5..8
+        std::vector<uint8_t> seqBuf(kSeqLen, 0xDDU);
+        Require(cache.Read(kSeqStart, seqBuf) &&
+                    std::equal(seqBuf.begin(), seqBuf.end(), image.begin() + kSeqStart),
+                "sequential coalesced read failed or mismatched");
+        Require(cache.StreamReadCallCount() == 2U && cache.CachedBlockCount() >= 6U,
+                "sequential read did not coalesce missing run + read-ahead into one stream read");
+
+        // Reading sequentially into blocks 5..7 should be served from read-ahead with 0 extra reads.
+        constexpr uint64_t kAheadOff = 5U * CtrRomFsBlockCache::kBlockBytes + 123U;
+        constexpr size_t kAheadLen = 2U * CtrRomFsBlockCache::kBlockBytes;
+        std::vector<uint8_t> aheadBuf(kAheadLen, 0xBBU);
+        Require(cache.Read(kAheadOff, aheadBuf) &&
+                    std::equal(aheadBuf.begin(), aheadBuf.end(), image.begin() + kAheadOff) &&
+                    cache.StreamReadCallCount() == 2U,
+                "read-ahead blocks were not served from RAM cache");
+
+        // Read straddling into the final partial block right up to exact EOF.
+        constexpr size_t kTailLen = 20000U;
+        const uint64_t tailOff = kTotalSize - kTailLen;
+        std::vector<uint8_t> tailBuf(kTailLen, 0xAAU);
+        Require(cache.Read(tailOff, tailBuf) &&
+                    std::equal(tailBuf.begin(), tailBuf.end(), image.begin() + tailOff),
+                "read up to exact partial-block EOF failed");
+
+        // Past-EOF non-zero read must fail cleanly; zero-length reads at/past EOF succeed.
+        std::array<uint8_t, 16> oobBuf{};
+        Require(!cache.Read(kTotalSize - 4U, oobBuf),
+                "read past EOF succeeded unexpectedly");
+        Require(cache.Read(kTotalSize, std::span<uint8_t>{}) &&
+                    cache.Read(kTotalSize + 1024U, std::span<uint8_t>{}),
+                "zero-length EOF/past-EOF read failed");
+    }
+
+    // 2. End-to-end FSFILE_Read zero-copy path into NativeA32Memory across block boundaries.
+    {
+        NativeA32CtrHostConfig config = MakeConfig();
+        config.RomFsImagePath = romfsPath;
+        config.RomFsImageOffset = 100U;
+        config.RomFsImageSize = kTotalSize - 100U;
+        config.ProfileRuntime = true;
+        NativeA32CtrHostServices host(std::move(config));
+        const sm3dl::recomp::a32::Registry registry{};
+        NativeA32Process process(registry, host);
+        std::string memError;
+        constexpr uint32_t kGuestBuf = 0x10000000U;
+        constexpr size_t kGuestBufSize = 256U * 1024U;
+        Require(process.MapRegion({"romfs_buf", kGuestBuf, kGuestBufSize, true, false, {}}, &memError),
+                memError);
+        MakeGuestThreads(process);
+        GuestThreads guest{host, process};
+        auto& memory = process.Memory();
+        const uint32_t srv = OpenSrv(guest);
+        uint32_t fs = 0U;
+        Require(GetServiceHandle(guest, srv, "fs:USER", &fs) == NativeA32HostAction::Resume && fs != 0U,
+                "fs:USER open failed");
+        constexpr uint32_t cmd = 0x1FF82080U;
+        constexpr uint32_t pathBuf = 0x0FF00200U;
+        const auto call = [&](uint32_t session, std::initializer_list<uint32_t> words) {
+            uint32_t addr = cmd;
+            for (const uint32_t w : words) {
+                Require(memory.Write32(addr, w), "write cmd word");
+                addr += 4U;
+            }
+            guest.State(0).r[0] = session;
+            Require(guest.Svc(0, 0x32) == NativeA32HostAction::Resume, "FS SVC failed");
+        };
+        const auto word = [&](uint32_t idx) {
+            uint32_t v = 0U;
+            Require(memory.Read32(cmd + idx * 4U, &v), "read reply word");
+            return v;
+        };
+        Require(memory.Fill(pathBuf, 16U, 0U), "zero path");
+        call(fs, {0x08030204U, 0U, 3U, 1U, 1U, 2U, 12U, 1U, 0U,
+                  (1U << 14U) | 2U, pathBuf, (12U << 14U) | 2U, pathBuf});
+        const uint32_t rom = word(3);
+        Require(word(1) == 0U && rom != 0U, "OpenFileDirectly(RomFS) failed");
+
+        constexpr uint64_t kIpcOff = 4900U;
+        constexpr uint32_t kIpcLen = 150U * 1024U;
+        call(rom, {0x080200C2U, static_cast<uint32_t>(kIpcOff), 0U, kIpcLen,
+                   (kIpcLen << 4U) | 0xCU, kGuestBuf});
+        Require(word(0) == 0x08020082U && word(1) == 0U && word(2) == kIpcLen,
+                "zero-copy multi-block FSFILE_Read failed");
+        std::vector<uint8_t> guestBytes(kIpcLen);
+        Require(memory.ReadBytes(kGuestBuf, guestBytes) &&
+                    std::equal(guestBytes.begin(), guestBytes.end(),
+                               image.begin() + 100U + kIpcOff),
+                "zero-copy FSFILE_Read bytes in guest memory mismatch");
+
+        // EOF-clamped short read must preserve untouched sentinel bytes past EOF.
+        constexpr uint32_t kSentinelLen = 1024U;
+        Require(memory.Fill(kGuestBuf, kSentinelLen, 0x5AU), "fill sentinel");
+        const uint64_t shortOff = (kTotalSize - 100U) - 333U;
+        call(rom, {0x080200C2U, static_cast<uint32_t>(shortOff),
+                   static_cast<uint32_t>(shortOff >> 32U), kSentinelLen,
+                   (kSentinelLen << 4U) | 0xCU, kGuestBuf});
+        Require(word(1) == 0U && word(2) == 333U, "EOF-clamped short FSFILE_Read returned wrong size");
+        std::vector<uint8_t> shortBytes(kSentinelLen);
+        Require(memory.ReadBytes(kGuestBuf, shortBytes) &&
+                    std::equal(shortBytes.begin(), shortBytes.begin() + 333,
+                               image.begin() + 100U + shortOff) &&
+                    std::all_of(shortBytes.begin() + 333, shortBytes.end(),
+                                [](uint8_t b) { return b == 0x5AU; }),
+                "EOF-clamped short FSFILE_Read corrupted bytes or overwrote tail");
+        const auto prof = host.RuntimeProfile();
+        Require(prof.RomFsStreamOpenCalls == 1U && prof.RomFsReadCalls == 2U &&
+                    prof.RomFsReadBytes == kIpcLen + 333U,
+                "zero-copy RomFS read profile counters mismatch");
+    }
+
     std::filesystem::remove_all(directory, ignored);
 }
 
@@ -3841,6 +4023,7 @@ int main() {
     TestAptLibraryAppletMiiSelector();
     TestAptSoftwareKeyboard();
     TestFsOpenDirectory();
+    TestRomFsCoalescedBlockReadsAndZeroCopy();
     TestFsCreateDirectory();
     TestFsGetFreeBytes();
     TestFsOtherSaveData();

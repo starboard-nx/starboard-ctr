@@ -576,21 +576,14 @@ void HostAudioStream::Pump() {
             mLastQueuedAfter = queued;
             return;
         }
-        mStretched.clear();
-        if (!mWork.empty()) {
-            mStretcher.Process(mWork, 1.0, 0U, mStretched);
-        } else if (queued < TargetFrames()) {
-            const size_t outChunk = static_cast<size_t>(std::max<int32_t>(mOptions.DeviceFrames, 256));
-            const size_t inChunk = static_cast<size_t>(std::ceil(
-                static_cast<double>(outChunk) * mOptions.InputRate /
-                static_cast<double>(std::max<uint32_t>(mOptions.OutputRate, 1U))));
-            mStretcher.EmitPauseTail(inChunk, mStretched);
-        }
-        if (!mStretched.empty()) {
-            std::vector<int16_t>* output = &mStretched;
+        const auto emitPaused = [&](std::vector<int16_t>& stretched) {
+            if (stretched.empty()) {
+                return;
+            }
+            std::vector<int16_t>* output = &stretched;
             if (mResampler.has_value()) {
                 mResampled.clear();
-                mResampler->Process(mStretched, mResampled);
+                mResampler->Process(stretched, mResampled);
                 output = &mResampled;
             }
             if (!output->empty() && mSink.Play) {
@@ -598,6 +591,28 @@ void HostAudioStream::Pump() {
                 ScaleHostAudioSamples(output->data(), output->size(), HostAudioVolumePercent());
                 mSink.Play(output->data(), output->size());
             }
+        };
+        if (!mWork.empty()) {
+            mStretched.clear();
+            mStretcher.Process(mWork, 1.0, 0U, mStretched);
+            emitPaused(mStretched);
+        }
+        if (mMenuFadeProgress > 0.0F) {
+            // Queue the complete remaining fade-out tail immediately without
+            // waiting for queued < TargetFrames(), so opening a blocking OS
+            // applet (such as swkbd) or pausing in-game always fades cleanly
+            // to digital silence instead of stalling mid-waveform.
+            const uint32_t outRate = std::max<uint32_t>(mOptions.OutputRate, 1U);
+            const size_t remainingOutFrames = static_cast<size_t>(
+                std::ceil(static_cast<double>(mMenuFadeProgress) *
+                          static_cast<double>(outRate) * 0.035));
+            const size_t outTailFrames = remainingOutFrames + 64U;
+            const size_t inTailFrames = static_cast<size_t>(std::ceil(
+                static_cast<double>(outTailFrames) * static_cast<double>(mOptions.InputRate) /
+                static_cast<double>(outRate)));
+            mStretched.clear();
+            mStretcher.EmitPauseTail(inTailFrames, mStretched);
+            emitPaused(mStretched);
         }
         if (mMenuFadeProgress <= 0.0F) {
             mMenuFadeOutDone = true;

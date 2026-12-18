@@ -744,14 +744,13 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   };
   timer.Poll(onGpuResult);
   for (Fast::Deko3dGpuFrame frame; deko3dTiming && Fast::Deko3dTakeGpuFrame(frame);) {
-    // config/depth_prepass = auto: step and in-between pictures, with the way
-    // each was drawn. The cost of a picture is the larger of its GPU time and
-    // its render-thread time (as the pacing governor counts it): the pass adds
-    // draws, and must not win on the GPU by moving the limit to the CPU.
-    if (frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step) ||
-        frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full)) {
+    // config/depth_prepass = auto: feed pure GPU time so step-frame
+    // Prepare+Sample CPU time never masks a GPU depth-prepass win.
+    if ((frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step) ||
+         frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full)) &&
+        frame.Milliseconds > 0.0) {
       Sm3dlNativeGame::ObserveSm3dlPicaDepthPrepassGpuTime(
-          frame.Variant != 0U, std::max(frame.Milliseconds, frame.CpuMilliseconds));
+          frame.Variant != 0U, frame.Milliseconds);
     }
     Sm3dlNativeGame::NativeGpuFrameTime result;
     result.Kind = frame.Kind;
@@ -1046,6 +1045,9 @@ void NativeA32WindowSession::CancelPendingPrePrepare() noexcept {
 }
 
 void NativeA32WindowSession::ClearPrePreparedStep() noexcept {
+  if (prePreparedStep.Frame != nullptr) {
+    preparedVisualTransition.Reset();
+  }
   prePreparedStep = {};
   std::lock_guard lock(prePrepareMutex);
   pendingPrePrepareFrame.reset();
@@ -1054,7 +1056,8 @@ void NativeA32WindowSession::ClearPrePreparedStep() noexcept {
 void NativeA32WindowSession::TryPrePrepareNextStepDuringPacerWait(
     std::chrono::steady_clock::time_point deadline) {
   if (!stepPrePrepareEnabled || !visualInterpolationEnabled ||
-      !latestVisualFrame.has_value() || renderStream.ShutdownRequested()) {
+      !latestVisualFrame.has_value() || prePreparedStep.Frame != nullptr ||
+      renderStream.ShutdownRequested()) {
     return;
   }
   const auto wakeCutoff = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -1119,7 +1122,8 @@ void NativeA32WindowSession::TryPrePrepareNextStepDuringPacerWait(
   prePreparedStep.SampleReady = false;
   prePreparedStep.SampleAlpha = 0.0F;
 
-  if (transitionPrepared && !renderStream.ShutdownRequested() &&
+  if (prePreparePolicy.Stage2SampleEnabled() && transitionPrepared &&
+      !renderStream.ShutdownRequested() &&
       !preparedVisualTransition.SampleViewsWholeFrame(0.0F)) {
     const double afterPrepRemainingMs =
         std::chrono::duration<double, std::milli>(
@@ -2340,10 +2344,26 @@ bool NativeA32WindowSession::RunFrame() {
   if (Sm3dlNativeGame::SettingsMenuRuntime::ConsumeMiiEditorRequest()) {
     const bool wasAudioMenuPaused = Sm3dlNativeGame::HostAudioMenuPaused();
     Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+    if (hostAudioStream != nullptr) {
+      hostAudioStream->Pump();
+    }
     StarboardCtr::HdRumble::SilenceForBlockingIo();
     StarboardCtr::HdRumble::SetPaused(true);
     renderStream.Drain();
-    std::this_thread::sleep_for(std::chrono::milliseconds(45));
+    if (audioPlayer != nullptr && audioPlayer->IsInitialized()) {
+      const bool hadQueuedAudio = audioPlayer->Buffered() > 0;
+      const auto drainStart = std::chrono::steady_clock::now();
+      while (audioPlayer->Buffered() > 0 &&
+             std::chrono::steady_clock::now() - drainStart <
+                 std::chrono::milliseconds(140)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      if (hadQueuedAudio) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(45));
+    }
     (void)StarboardCtr::MiiBridge::LaunchSwitchMiiEditor();
     Sm3dlNativeGame::SettingsMenuRuntime::RefreshMiiRows();
     (void)StarboardCtr::MiiBridge::SyncKnownDatabaseFile();
@@ -3355,10 +3375,15 @@ bool NativeA32WindowSession::RunFrame() {
     {
       Sm3dlNativeGame::HangWatch::StageScope hangPacer(
           Sm3dlNativeGame::HangWatch::Stage::RenderPacer);
+      const bool isInBetweenPicture =
+          presentedKind ==
+              static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full) ||
+          presentedKind ==
+              static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced) ||
+          presentedKind ==
+              static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Dropped);
       const bool allowStepPrePrepare =
-          stepPrePrepareEnabled && !cadenceThirtyPair &&
-          presentedKind !=
-              static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step);
+          stepPrePrepareEnabled && !cadenceThirtyPair && isInBetweenPicture;
       struct PacerBeforeWait {
         NativeA32WindowSession* Session;
         uint64_t Serial;
@@ -5279,6 +5304,7 @@ void NativeA32WindowSession::RunGuestRefresh(
   unsigned boostSlices = 0;
   const auto boostLowPriorityThreads = [&]() -> bool {
     constexpr unsigned kSlicesPerBatch = 8U;
+    const bool native60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
     bool ran = false;
     for (unsigned slice = 0; slice < kSlicesPerBatch; ++slice) {
       const bool lowPriorityReady =
@@ -5290,9 +5316,19 @@ void NativeA32WindowSession::RunGuestRefresh(
                             loadBoostCatchingUp, refreshHadNativeDraws)) {
         break;
       }
+      const uint32_t boostBlockBudget = loadBoost.SliceBlockBudget(
+          launch.WholeAotBlockBudget, refreshHadNativeDraws, native60Hz);
+      const uint32_t boostQuantum =
+          refreshHadNativeDraws
+              ? Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum
+              : Sm3dlNativeGame::NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum;
       const auto sliceStart = FastClockNow();
-      processResult =
-          RunUntilGuestWait(process, launch.WholeAotBlockBudget, gxAttention);
+      {
+        Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
+            boostQuantum);
+        processResult =
+            RunUntilGuestWait(process, boostBlockBudget, gxAttention);
+      }
       const double boostSliceSeconds = FastSecondsSince(sliceStart);
       phaseTiming.GuestSeconds += boostSliceSeconds;
       phaseTiming.GuestInsidePicaSubmitSeconds += boostSliceSeconds;
@@ -5945,18 +5981,21 @@ void NativeA32WindowSession::RunGuestRefresh(
   picaStats.MaximumPicaDrainPassesPerRefresh = std::max<uint64_t>(
       picaStats.MaximumPicaDrainPassesPerRefresh, drainPassesThisRefresh);
   picaStats.RefreshesWithNativeDraws += refreshHadNativeDraws ? 1U : 0U;
-  halfStepPresents.ObserveRefresh(interruptedRefreshSeconds +
-                                  FastSecondsSince(guestRefreshStart));
-  loadBoost.FinishRefresh(
-      refreshBoosted,
+  const double refreshTotalSeconds =
+      interruptedRefreshSeconds + FastSecondsSince(guestRefreshStart);
+  halfStepPresents.ObserveRefresh(refreshTotalSeconds);
+  const bool lowPriorityStillReady =
       processResult.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
-          process.OnlyBackgroundThreadsReady());
+      process.OnlyBackgroundThreadsReady();
+  loadBoost.FinishRefresh(refreshBoosted, lowPriorityStillReady);
 #if defined(__SWITCH__)
   // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to
   // 76.8 MHz (10x slower when docked), so only activate it during genuinely
-  // dark zero-draw loading refreshes, never during animated 2D screen wipes.
-  const bool pureLoadingRefresh = refreshBoosted && refreshTraceDraws == 0U;
-  if (const bool wanted = loadCpuBoost.Observe(pureLoadingRefresh);
+  // dark zero-draw loading refreshes, never during frames with active draws.
+  if (const bool wanted = loadCpuBoost.ObserveRefresh(
+          refreshTraceDraws > 0U, refreshBoosted, lowPriorityStillReady,
+          refreshTotalSeconds,
+          loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0);
       wanted != loadCpuBoostApplied) {
     if (wanted) {
       Sm3dlNativeGame::AcquireSwitchFastLoadBoost();
@@ -5997,6 +6036,7 @@ void NativeA32WindowSession::RunGuestRefresh(
 bool NativeA32WindowSession::InBetweenVisualSampleReady() const {
   return visualInterpolationEnabled && latestVisualTransitionContinuous &&
          previousVisualFrame.has_value() && latestVisualFrame.has_value() &&
+         prePreparedStep.Frame == nullptr &&
          preparedVisualTransition.Ready();
 }
 
@@ -6435,6 +6475,7 @@ void NativeA32WindowSession::PresentVisualFrame(
         } else if (completedFrame != nullptr) {
           if (prePreparedStep.Frame != nullptr) {
             ++prePreparePolicy.Stats.DiscardedMismatch;
+            preparedVisualTransition.Reset();
             prePreparedStep = {};
           }
           // Consume any unpicked pending slot for this frame so the next

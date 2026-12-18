@@ -3980,6 +3980,216 @@ int main() {
               "RC7 stencil snap: raycast height snap on StrictUnique shadow volume uses camera-only");
     }
 
+    // Zero-drop sprint: verify bit-exact caching in ResolveConstantIndexedUniformReads
+    // (1A: discrete attribute and discrete float uniform taint), runPaletteScan
+    // Pass-1-to-Pass-2 decomposition reuse (1B: normal + translation-only + root-rel
+    // rejection retry), and DirectRigidMemoTable (1C: repeated 3x4 matrices + alpha).
+    {
+        // 1A: MOVA from PerInstance attribute v1 vs from discrete float uniform c0.
+        // Swizzle descriptor 0: identity xyzw, write mask 0xF (0x1B << 5 | 0xF = 0x36F ->
+        // in PICA operand descriptor: mask=bits[0..3]=0xF, src1 neg=bit4=0, swz=bits[5..12]=0x1B).
+        // Wait: MOVA write mask 0xC writes a0.x and a0.y; desc=0x0000036F has mask=0xF,
+        // src1 identity pos (selectors=0x1B, neg=0), src2 identity pos (selectors=0x1B, neg=0).
+        const uint32_t kDescIdentity = 0x0000036FU | (0x1BU << 14U);
+        auto makeMovaProg = [&](uint32_t movaSrcReg) {
+            auto prog = Program(true, true);
+            prog->InstanceId = 0U;
+            // MOVA a0.xy, srcReg ; DP4 o0, c25[a0.x], v0 ; DP4 o0, c26[a0.x], v0 ;
+            // DP4 o0, c27[a0.x], v0 ; DP4 o0, c86, v0 ; END
+            prog->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::vector<uint32_t>{
+                (0x12U << 26U) | (movaSrcReg << 12U) | 0U,
+                (0x02U << 26U) | (1U << 19U) | ((0x20U + 25U) << 12U) | 0U,
+                (0x02U << 26U) | (1U << 19U) | ((0x20U + 26U) << 12U) | 0U,
+                (0x02U << 26U) | (1U << 19U) | ((0x20U + 27U) << 12U) | 0U,
+                (0x02U << 26U) | ((0x20U + 86U) << 12U) | 0U,
+                0x22U << 26U,
+            });
+            prog->SwizzleWords = std::make_shared<std::vector<uint32_t>>(std::vector<uint32_t>{kDescIdentity});
+            return prog;
+        };
+        auto setRotZ = [](Sm3dlPicaVertexUniformState& u, size_t row, float deg, float tx) {
+            const float rad = deg * 3.14159265358979323846F / 180.0F;
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            u.Floats[row + 0U] = {c, -s, 0.0F, tx};
+            u.Floats[row + 1U] = {s, c, 0.0F, 0.0F};
+            u.Floats[row + 2U] = {0.0F, 0.0F, 1.0F, 0.0F};
+        };
+        auto makeIndexedDraw = [&](uint64_t sub, uint64_t key, const Kind& k,
+                                   float fixedBoneIdx, float c0Index,
+                                   bool activeSlot28, float deg, float tx,
+                                   float poisonW) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, key, k, 0.0F, 0.0F, 0.0F);
+            // Binding 0: PerVertex v0; Binding 1: PerInstance v1 (float bone index).
+            Sm3dlPicaVulkanVertexBinding b0;
+            b0.Binding = 0U;
+            b0.ByteStride = 16U;
+            b0.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+            b0.Bytes.assign(16U, 0U);
+            Sm3dlPicaVulkanVertexBinding b1;
+            b1.Binding = 1U;
+            b1.ByteStride = 16U;
+            b1.InputRate = Sm3dlPicaVertexInputRate::PerInstance;
+            b1.Bytes.resize(16U, 0U);
+            std::memcpy(b1.Bytes.data(), &fixedBoneIdx, sizeof(float));
+            plan.VertexBindings.push_back(std::move(b0));
+            plan.VertexBindings.push_back(std::move(b1));
+            Sm3dlPicaVulkanVertexAttribute a0;
+            a0.Location = 0U;
+            a0.Binding = 0U;
+            a0.Format = Sm3dlPicaVertexFormat::Float;
+            a0.ComponentCount = 4U;
+            Sm3dlPicaVulkanVertexAttribute a1;
+            a1.Location = 1U;
+            a1.Binding = 1U;
+            a1.Format = Sm3dlPicaVertexFormat::Float;
+            a1.ComponentCount = 4U;
+            plan.VertexAttributes.push_back(a0);
+            plan.VertexAttributes.push_back(a1);
+            plan.VertexShader.Uniforms.Floats[0] = {c0Index, 0.0F, 0.0F, 1.0F};
+            const size_t activeRow = activeSlot28 ? 28U : 25U;
+            const size_t poisonRow = activeSlot28 ? 25U : 28U;
+            setRotZ(plan.VertexShader.Uniforms, activeRow, deg, tx);
+            // Put a changing singular matrix in the unread neighbour slot so any
+            // cache collision or fallback to unpruned palette scan fails slerp
+            // (falling back to linear 0.5 instead of cos(45 deg) = 0.7071).
+            plan.VertexShader.Uniforms.Floats[poisonRow + 0U] = {1.0F, 0.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[poisonRow + 1U] = {0.0F, 0.0F, 0.0F, poisonW};
+            plan.VertexShader.Uniforms.Floats[poisonRow + 2U] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return plan;
+        };
+
+        // 1A-i: PerInstance attribute controls MOVA (draws 0 & 1 share v1=0 -> cache hit;
+        // draw 2 uses v1=3 -> distinct cached entry targeting c28..c30).
+        const Kind attrMovaKind{"1A attr mova", makeMovaProg(1U), 8U, false};
+        // 1A-ii: Discrete float uniform c0 controls MOVA (draw 3 uses c0=0, draw 4 uses c0=3).
+        const Kind uniMovaKind{"1A uni mova", makeMovaProg(0x20U + 0U), 8U, false};
+        Sm3dlPicaVisualFrame fA0, fA1;
+        fA0.Sequence = 1001U;
+        fA1.Sequence = 1002U;
+        fA0.Draws.push_back(makeIndexedDraw(1U, 10001U, attrMovaKind, 0.0F, 0.0F, false, 0.0F, 10.0F, 0.0F));
+        fA1.Draws.push_back(makeIndexedDraw(11U, 10001U, attrMovaKind, 0.0F, 0.0F, false, 90.0F, 20.0F, 5.0F));
+        fA0.Draws.push_back(makeIndexedDraw(2U, 10002U, attrMovaKind, 0.0F, 0.0F, false, 0.0F, 10.0F, 0.0F));
+        fA1.Draws.push_back(makeIndexedDraw(12U, 10002U, attrMovaKind, 0.0F, 0.0F, false, 90.0F, 20.0F, 5.0F));
+        fA0.Draws.push_back(makeIndexedDraw(3U, 10003U, attrMovaKind, 3.0F, 0.0F, true, 0.0F, 30.0F, 0.0F));
+        fA1.Draws.push_back(makeIndexedDraw(13U, 10003U, attrMovaKind, 3.0F, 0.0F, true, 90.0F, 40.0F, 5.0F));
+        fA0.Draws.push_back(makeIndexedDraw(4U, 10004U, uniMovaKind, 0.0F, 0.0F, false, 0.0F, 50.0F, 0.0F));
+        fA1.Draws.push_back(makeIndexedDraw(14U, 10004U, uniMovaKind, 0.0F, 0.0F, false, 90.0F, 60.0F, 5.0F));
+        fA0.Draws.push_back(makeIndexedDraw(5U, 10005U, uniMovaKind, 0.0F, 3.0F, true, 0.0F, 70.0F, 0.0F));
+        fA1.Draws.push_back(makeIndexedDraw(15U, 10005U, uniMovaKind, 0.0F, 3.0F, true, 90.0F, 80.0F, 5.0F));
+
+        Sm3dlPicaVisualTransitionStats stats1A;
+        Sm3dlPicaVisualFrameViewSample sample1A;
+        const bool ok1A =
+            AnalyzeAndSampleSm3dlPicaVisualFrameView(fA0, fA1, 0.5F, stats1A, sample1A) &&
+            sample1A.Draws.size() == 5U;
+        const float kCos45 = std::sqrt(0.5F);
+        const auto getRow = [](const Sm3dlPicaVisualFrameViewSample& s, size_t idx, size_t r) {
+            return s.Draws[idx].VertexUniforms.has_value()
+                       ? s.Draws[idx].VertexUniforms->Floats[r]
+                       : s.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[r];
+        };
+        Check(ok1A && Near(getRow(sample1A, 0, 25U)[0], kCos45) && Near(getRow(sample1A, 0, 25U)[3], 15.0F) &&
+                  Near(getRow(sample1A, 1, 25U)[0], kCos45) && Near(getRow(sample1A, 1, 25U)[3], 15.0F),
+              "1A/1C cache: repeated constant-indexed rigid draws slerp identically");
+        Check(ok1A && Near(getRow(sample1A, 2, 28U)[0], kCos45) && Near(getRow(sample1A, 2, 28U)[3], 35.0F),
+              "1A cache: distinct PerInstance MOVA attribute resolves distinct uniform rows");
+        Check(ok1A && Near(getRow(sample1A, 3, 25U)[0], kCos45) && Near(getRow(sample1A, 3, 25U)[3], 55.0F) &&
+                  Near(getRow(sample1A, 4, 28U)[0], kCos45) && Near(getRow(sample1A, 4, 28U)[3], 75.0F),
+              "1A cache: discrete float uniform taint distinguishes c0=0 vs c0=3");
+
+        // 1B: Multi-bone palette Pass-1-to-Pass-2 reuse (small rotation < 12 deg ->
+        // direct Pass 2 reuse with translation-only bone + unchanged bone, and large
+        // rotation with incoherent child -> root-relative rejection retry reusing preSlots).
+        auto palProg = Program(true, true);
+        palProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::vector<uint32_t>{
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 25U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 26U) << 12U),
+            (0x02U << 26U) | (1U << 19U) | ((0x20U + 27U) << 12U),
+            (0x02U << 26U) | ((0x20U + 86U) << 12U),
+            0x22U << 26U,
+        });
+        const Kind palKind{"1B palette", palProg, 12U, false};
+        Sm3dlPicaVisualFrame fB0, fB1;
+        fB0.Sequence = 1011U;
+        fB1.Sequence = 1012U;
+        // Draw 0: small-angle multi-bone palette (bone 0 rotates 8 deg, bone 1 translates only,
+        // bone 2 unchanged rigid).
+        auto b0Prev = Draw(1U, 10011U, palKind, 0.0F, 0.0F, 0.0F);
+        auto b0Cur = Draw(11U, 10011U, palKind, 0.0F, 0.0F, 0.0F);
+        setRotZ(b0Prev.VertexShader.Uniforms, 25U, 0.0F, 0.0F);
+        setRotZ(b0Cur.VertexShader.Uniforms, 25U, 8.0F, 4.0F);
+        setRotZ(b0Prev.VertexShader.Uniforms, 28U, 30.0F, 10.0F);
+        setRotZ(b0Cur.VertexShader.Uniforms, 28U, 30.0F, 22.0F);
+        setRotZ(b0Prev.VertexShader.Uniforms, 31U, 45.0F, 5.0F);
+        setRotZ(b0Cur.VertexShader.Uniforms, 31U, 45.0F, 5.0F);
+        fB0.Draws.push_back(std::move(b0Prev));
+        fB1.Draws.push_back(std::move(b0Cur));
+        // Draw 1: root turns 20 deg, two children follow root (activating root-relative),
+        // third child jumps 200 units relative to root (forcing rootRelativeRejected retry
+        // that reuses Pass 1 cached decompositions).
+        auto b1Prev = Draw(2U, 10012U, palKind, 0.0F, 0.0F, 0.0F);
+        auto b1Cur = Draw(12U, 10012U, palKind, 0.0F, 0.0F, 0.0F);
+        setRotZ(b1Prev.VertexShader.Uniforms, 25U, 0.0F, 0.0F);
+        setRotZ(b1Cur.VertexShader.Uniforms, 25U, 20.0F, 0.0F);
+        setRotZ(b1Prev.VertexShader.Uniforms, 28U, 0.0F, 10.0F);
+        setRotZ(b1Cur.VertexShader.Uniforms, 28U, 22.0F, 10.0F);
+        setRotZ(b1Prev.VertexShader.Uniforms, 31U, 0.0F, 20.0F);
+        setRotZ(b1Cur.VertexShader.Uniforms, 31U, 24.0F, 20.0F);
+        setRotZ(b1Prev.VertexShader.Uniforms, 34U, 0.0F, 0.0F);
+        setRotZ(b1Cur.VertexShader.Uniforms, 34U, 20.0F, 200.0F);
+        fB0.Draws.push_back(std::move(b1Prev));
+        fB1.Draws.push_back(std::move(b1Cur));
+
+        Sm3dlPicaVisualTransitionStats stats1B;
+        Sm3dlPicaVisualFrameViewSample sample1B;
+        const bool ok1B =
+            AnalyzeAndSampleSm3dlPicaVisualFrameView(fB0, fB1, 0.5F, stats1B, sample1B) &&
+            sample1B.Draws.size() == 2U;
+        const float kCos4 = std::cos(4.0F * 3.14159265358979323846F / 180.0F);
+        const float kCos10 = std::cos(10.0F * 3.14159265358979323846F / 180.0F);
+        Check(ok1B && Near(getRow(sample1B, 0, 25U)[0], kCos4) && Near(getRow(sample1B, 0, 25U)[3], 2.0F) &&
+                  Near(getRow(sample1B, 0, 28U)[3], 16.0F) && Near(getRow(sample1B, 0, 31U)[3], 5.0F),
+              "1B cache: Pass-1-to-Pass-2 palette reuse blends rigid + translation-only + unchanged bones");
+        Check(ok1B && Near(getRow(sample1B, 1, 25U)[0], kCos10) && Near(getRow(sample1B, 1, 34U)[3], 100.0F),
+              "1B cache: root-relative rejection retry reuses Pass 1 cached bone decompositions");
+
+        // 1C: Direct rigid uniform matrix memo distinguishes alpha (0.25 vs 0.50).
+        auto dirProg = Program(true, false);
+        dirProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::vector<uint32_t>{
+            (0x02U << 26U) | ((0x20U + 25U) << 12U),
+            (0x02U << 26U) | ((0x20U + 26U) << 12U),
+            (0x02U << 26U) | ((0x20U + 27U) << 12U),
+            (0x02U << 26U) | ((0x20U + 86U) << 12U),
+            0x22U << 26U,
+        });
+        const Kind dirKind{"1C direct", dirProg, 12U, false};
+        Sm3dlPicaVisualFrame fC0, fC1;
+        fC0.Sequence = 1021U;
+        fC1.Sequence = 1022U;
+        for (uint64_t i = 0; i < 3U; ++i) {
+            auto dp = Draw(1U + i, 10021U + i, dirKind, 0.0F, 0.0F, 0.0F);
+            auto dc = Draw(11U + i, 10021U + i, dirKind, 0.0F, 0.0F, 0.0F);
+            setRotZ(dp.VertexShader.Uniforms, 25U, 0.0F, 10.0F);
+            setRotZ(dc.VertexShader.Uniforms, 25U, 90.0F, 50.0F);
+            fC0.Draws.push_back(std::move(dp));
+            fC1.Draws.push_back(std::move(dc));
+        }
+        Sm3dlPicaVisualTransitionStats stats1C;
+        Sm3dlPicaVisualFrameViewSample sample1C50, sample1C25;
+        const bool ok1C50 =
+            AnalyzeAndSampleSm3dlPicaVisualFrameView(fC0, fC1, 0.5F, stats1C, sample1C50) &&
+            sample1C50.Draws.size() == 3U;
+        const bool ok1C25 =
+            AnalyzeAndSampleSm3dlPicaVisualFrameView(fC0, fC1, 0.25F, stats1C, sample1C25) &&
+            sample1C25.Draws.size() == 3U;
+        const float kCos225 = std::cos(22.5F * 3.14159265358979323846F / 180.0F);
+        Check(ok1C50 && ok1C25 &&
+                  Near(getRow(sample1C50, 0, 25U)[0], kCos45) && Near(getRow(sample1C50, 2, 25U)[3], 30.0F) &&
+                  Near(getRow(sample1C25, 0, 25U)[0], kCos225) && Near(getRow(sample1C25, 2, 25U)[3], 20.0F),
+              "1C memo: repeated direct 3x4 rigid matrices hit memo and stay exact across alpha values");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

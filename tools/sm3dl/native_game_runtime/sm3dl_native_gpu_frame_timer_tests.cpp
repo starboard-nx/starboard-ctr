@@ -4,10 +4,12 @@
 // the interpolation governor dropped almost every in-between frame.
 
 #include "sm3dl_native_gpu_frame_timer.h"
+#include "sm3dl_native_gpu_variant_tuner.h"
 #include "sm3dl_native_interpolation_pacing.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <vector>
 
 namespace {
 
@@ -137,6 +139,49 @@ void TestGovernorKeepsInBetweenWithoutTheRenderWait() {
   CHECK(decide(gpuStep, gpuFull, false) == InterpolatedSampleLevel::Dropped);
 }
 
+void TestDepthPrepassDefaultTunerThresholds() {
+  using Sm3dlNativeGame::GpuVariantTuner;
+  GpuVariantTuner::Config defaults;
+  CHECK(defaults.EnterMs == 8.5);
+  CHECK(defaults.ExitMs == 6.0);
+
+  const auto runWithLag = [](GpuVariantTuner &tuner, double msA, double msB,
+                             int pictures) {
+    std::vector<bool> pending;
+    for (int i = 0; i < pictures; ++i) {
+      pending.push_back(tuner.NextPicture());
+      if (pending.size() > 3U) {
+        const bool usedB = pending.front();
+        pending.erase(pending.begin());
+        tuner.Observe(usedB, usedB ? msB : msA);
+      }
+    }
+  };
+
+  // A heavy GPU scene just below the old 12.0 ms EnterMs (11.84 ms -> 6.66 ms
+  // with depth prepass) engages immediately and stays in Hold/Check instead of
+  // reverting to Idle when B drops below 8.0 ms.
+  {
+    GpuVariantTuner tuner;
+    runWithLag(tuner, 11.84, 6.66, 200);
+    CHECK(tuner.Trials() == 1U && tuner.ChosenB());
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold);
+    // Run past the long hold (3 * 1800 = 5400 pictures) to confirm Check keeps B.
+    runWithLag(tuner, 11.84, 6.66, 6000);
+    CHECK(tuner.ChosenB() && tuner.Checks() >= 1U &&
+          tuner.ChecksConfirmed() == tuner.Checks());
+    CHECK(tuner.CurrentState() != GpuVariantTuner::State::Idle);
+  }
+
+  // Light scenes (< 6.0 ms) stay Idle and never run a trial.
+  {
+    GpuVariantTuner tuner;
+    runWithLag(tuner, 5.0, 5.0, 400);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle &&
+          tuner.Trials() == 0U);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -145,6 +190,7 @@ int main() {
   TestWithoutAcquire();
   TestAcquireGapIsNotGpuWork();
   TestGovernorKeepsInBetweenWithoutTheGap();
+  TestDepthPrepassDefaultTunerThresholds();
   if (gFailures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", gFailures);
     return 1;

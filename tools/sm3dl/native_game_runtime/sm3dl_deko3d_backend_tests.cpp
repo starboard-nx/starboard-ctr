@@ -673,6 +673,31 @@ void TestPipelineEnums() {
     alpha.DestRgb = F::One;
     alpha.EquationRgb = Fast::Renderer3ds::NativeBlendEquation::Subtract;
     Require(!PlanPicaOutputMerger(alpha, L::Copy, 0xFU).AlphaZeroKeepsDestination, "only the Add equation");
+    alpha.EquationRgb = Fast::Renderer3ds::NativeBlendEquation::ReverseSubtract;
+    Require(!PlanPicaOutputMerger(alpha, L::Copy, 0xFU).AlphaZeroKeepsDestination, "ReverseSubtract rejected");
+    alpha.EquationRgb = Fast::Renderer3ds::NativeBlendEquation::Min;
+    Require(!PlanPicaOutputMerger(alpha, L::Copy, 0xFU).AlphaZeroKeepsDestination, "Min equation rejected");
+    alpha.EquationRgb = Fast::Renderer3ds::NativeBlendEquation::Max;
+    Require(!PlanPicaOutputMerger(alpha, L::Copy, 0xFU).AlphaZeroKeepsDestination, "Max equation rejected");
+    alpha.EquationRgb = Fast::Renderer3ds::NativeBlendEquation::Add;
+    alpha.EquationAlpha = Fast::Renderer3ds::NativeBlendEquation::Subtract;
+    Require(!PlanPicaOutputMerger(alpha, L::Copy, 0xFU).AlphaZeroKeepsDestination, "alpha Subtract rejected");
+    alpha.EquationAlpha = Fast::Renderer3ds::NativeBlendEquation::Add;
+    alpha.DestRgb = F::DestColor;
+    Require(!PlanPicaOutputMerger(alpha, L::Copy, 0xFU).AlphaZeroKeepsDestination, "DestColor does not preserve dst");
+    alpha.DestRgb = F::OneMinusSourceAlpha;
+    alpha.DestAlpha = F::OneMinusDestAlpha;
+    Require(!PlanPicaOutputMerger(alpha, L::Copy, 0xFU).AlphaZeroKeepsDestination,
+            "OneMinusDestAlpha does not preserve dst alpha");
+    alpha.DestAlpha = F::OneMinusSourceAlpha;
+    alpha.SourceAlpha = F::One;
+    Require(PlanPicaOutputMerger(alpha, L::Copy, 0xFU).AlphaZeroKeepsDestination,
+            "src_a=0 multiplied by One still yields 0 + dst_a");
+    alpha.SourceAlpha = F::ConstantAlpha;
+    Require(PlanPicaOutputMerger(alpha, L::Copy, 0xFU).AlphaZeroKeepsDestination,
+            "src_a=0 multiplied by ConstantAlpha still yields 0 + dst_a");
+    Require(!PlanPicaOutputMerger(alpha, L::Copy, 0x0U).AlphaZeroKeepsDestination,
+            "zero color mask skips blend and alpha-zero drop");
   }
   blend.SourceRgb = Fast::Renderer3ds::NativeBlendFactor::ConstantAlpha;
   const auto constantBlend = PlanPicaOutputMerger(blend, L::Copy, 0xFU);
@@ -833,7 +858,7 @@ void TestTransferAndScanout() {
   Require(PlanPicaTransfer(transfer, 240, 400, 1.0F, 1.0F, 240, 400).Flip, "default flip as in GL");
   transfer.Flags = 1U;
   Require(!PlanPicaTransfer(transfer, 240, 400, 1.0F, 1.0F, 240, 400).Flip, "bit 0 undoes the flip");
-  // Dynamic resolution (p6m): target allocated at 3x, drawn at 2x — the display
+  // Dynamic resolution (p6m): target allocated at 3x, drawn at 2x - the display
   // image keeps the allocation size and the content is the 2x corner.
   transfer.Flags = 0;
   plan = PlanPicaTransfer(transfer, 240, 400, 2.0F, 2.0F, 480, 800, 3.0F, 3.0F);
@@ -1116,6 +1141,29 @@ void TestUiPlan() {
           "IM_COL32 is ABGR: red in the low byte");
   const auto bottomRight = ImGuiVertexToUi(1280.0F, 720.0F, 0.0F, 0.0F, 0U, 0.0F, 0.0F, 1280.0F, 720.0F);
   Require(bottomRight[0] == 1.0F && bottomRight[1] == -1.0F, "bottom-right corner");
+  {
+    // Indexed ImGui path uses MakeImGuiOrthoTransform + UiClipYScale(false) in
+    // the vertex shader (`ui_position * ui_transform`), which must match ImGuiVertexToUi.
+    const auto evalOrtho = [](const std::array<float, 16>& m, float px, float py) {
+      const float x = px * m[0] + py * m[1] + m[3];
+      const float y = px * m[4] + py * m[5] + m[7];
+      return std::array<float, 2>{x, y * UiClipYScale(false)};
+    };
+    const auto m0 = MakeImGuiOrthoTransform(0.0F, 0.0F, 1280.0F, 720.0F);
+    const auto pTopLeft = evalOrtho(m0, 0.0F, 0.0F);
+    const auto pBottomRight = evalOrtho(m0, 1280.0F, 720.0F);
+    Require(std::abs(pTopLeft[0] - topLeft[0]) < 1e-6F &&
+                std::abs(pTopLeft[1] - topLeft[1] * UiClipYScale(false)) < 1e-6F,
+            "MakeImGuiOrthoTransform matches top-left ImGuiVertexToUi");
+    Require(std::abs(pBottomRight[0] - bottomRight[0]) < 1e-6F &&
+                std::abs(pBottomRight[1] - bottomRight[1] * UiClipYScale(false)) < 1e-6F,
+            "MakeImGuiOrthoTransform matches bottom-right ImGuiVertexToUi");
+    const auto mOff = MakeImGuiOrthoTransform(100.0F, 50.0F, 800.0F, 600.0F);
+    const auto ref = ImGuiVertexToUi(300.0F, 200.0F, 0.0F, 0.0F, 0U, 100.0F, 50.0F, 800.0F, 600.0F);
+    const auto got = evalOrtho(mOff, 300.0F, 200.0F);
+    Require(std::abs(got[0] - ref[0]) < 1e-6F && std::abs(got[1] - ref[1] * UiClipYScale(false)) < 1e-6F,
+            "MakeImGuiOrthoTransform matches ImGuiVertexToUi with non-zero DisplayPos");
+  }
   Require(ImGuiClipToScissor(10.0F, 20.0F, 110.0F, 70.0F, 0.0F, 0.0F, 1280U, 720U) == UiRect{10, 20, 100, 50},
           "ImGui clip becomes the scissor directly");
   Require(ImGuiClipToScissor(-5.0F, 700.0F, 2000.0F, 900.0F, 0.0F, 0.0F, 1280U, 720U) == UiRect{0, 700, 1280, 20},
@@ -1137,7 +1185,7 @@ void TestUiPlan() {
   Require(!legacy.MinLinear && legacy.WrapS == PicaWrap::ClampToEdge && legacy.WrapT == PicaWrap::MirroredRepeat,
           "N64 cms/cmt: 2 clamp, 1 mirror");
   Require(UiLegacySamplerKey(true, 0U, 0U).WrapS == PicaWrap::Repeat, "0 = repeat");
-  // p6 on the console: NDC -1 landed on the last row (UI upside down, scene rotated 180°).
+  // p6 on the console: NDC -1 landed on the last row (UI upside down, scene rotated 180 deg).
   // p6b (negative height) gave a black screen: the flip is the NegativeY swizzle.
   Require(ClipYSwizzleNegates(true) && !ClipYSwizzleNegates(false), "NegativeY swizzle only with deko3d_flip_y");
   // Centered lower-screen overlay layout (76% height, 4:3 centered, 1:1 touch mapping).
@@ -1176,7 +1224,7 @@ void TestUiPlan() {
 // submitted parts left out.
 void TestEarlySubmit() {
   using namespace Fast::Deko3d;
-  Require(kEarlySubmitDefaultDraws == 96U, "default early submit part size is 96 draws");
+  Require(kEarlySubmitDefaultDraws == 64U, "default early submit part size is 64 draws");
   Require(ParseEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws,
           "no file: on by default with default part size");
   Require(ParseEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws,
@@ -1244,11 +1292,12 @@ void TestEarlySubmit() {
   // more draws than the parts cover, the parts grow so that they spread over
   // the frame; a frame of the previous frame's size never needs a 13th part.
   Require(EarlySubmitPartDraws(0U, 5000U) == 0U, "off stays off");
-  Require(EarlySubmitPartDraws(96U, 0U) == 96U && EarlySubmitPartDraws(96U, 900U) == 96U &&
+  Require(EarlySubmitPartDraws(64U, 0U) == 64U && EarlySubmitPartDraws(64U, 100U) == 64U &&
+              EarlySubmitPartDraws(96U, 0U) == 96U && EarlySubmitPartDraws(96U, 900U) == 96U &&
               EarlySubmitPartDraws(32U, 0U) == 32U && EarlySubmitPartDraws(32U, 300U) == 32U,
           "the configured size while the parts cover the frame");
-  for (const uint32_t draws : {1U, 31U, 32U, 95U, 96U, 384U, 415U, 416U, 417U, 1000U, 5000U, 100000U}) {
-    for (const uint32_t configured : {4U, 32U, 96U, 512U}) {
+  for (const uint32_t draws : {1U, 31U, 32U, 63U, 64U, 95U, 96U, 384U, 415U, 416U, 417U, 1000U, 5000U, 100000U}) {
+    for (const uint32_t configured : {4U, 32U, 64U, 96U, 512U}) {
       const uint32_t perPart = EarlySubmitPartDraws(configured, draws);
       Require(perPart >= configured, "never smaller than configured");
       Require(draws / perPart <= kEarlySubmitMaxPartsPerFrame, "the parts cover the frame");
@@ -1362,6 +1411,25 @@ void TestUniformDedupCache() {
       const auto movedProbe = PicaUniformDedupCache<64U, 1664U>::ExtractProbes(moved.data(), 1664U);
       Require(movedProbe.Mid != baseProbe.Mid, "c4..c6 model-view offsets differentiate vertex Mid probe");
     }
+    // Heavy 64-slot eviction stress (256 hash buckets): exercises bucket 255
+    // (0xFF) without colliding with empty-slot sentinel in backward-shift delete.
+    PicaUniformDedupCache<64U, 512U> hash64;
+    std::vector<std::array<uint8_t, 512U>> churn64(500U);
+    for (size_t k = 0U; k < churn64.size(); ++k) {
+      for (size_t i = 0U; i < 512U; ++i) {
+        churn64[k][i] = static_cast<uint8_t>((i * 13U + k * 37U + (k >> 2U)) & 0xFFU);
+      }
+      churn64[k][0U] = static_cast<uint8_t>(k & 0xFFU);
+      churn64[k][1U] = static_cast<uint8_t>((k >> 8U) & 0xFFU);
+      hash64.Remember(1U, 0x200000U + k * 0x200U, 512U, 512U, churn64[k], 512U, true);
+    }
+    for (size_t k = churn64.size() - 63U; k < churn64.size(); ++k) {
+      const auto h = hash64.Find(1U, kInvalid, 512U, churn64[k], 512U, 512U, true);
+      Require(h.Found && h.Address == 0x200000U + k * 0x200U,
+              "64-slot hash-indexed cache retained recent 63 entries across bucket 255");
+    }
+    Require(!hash64.Find(1U, kInvalid, 512U, churn64[0], 512U, 512U, true).Found,
+            "64-slot hash-indexed cache evicted oldest churn entry cleanly");
   }
   {
     std::array<uint8_t, 2496U> frag{};
@@ -1612,6 +1680,137 @@ void TestDeko3dLatencyDefaults() {
           "early tail 1 must stay on");
   Require(!ResolveDeko3dEarlyTail(true, " 0\n"),
           "early tail 0 must disable");
+
+  Require(ResolveDeko3dAlphaZeroDrop(false, ""),
+          "alpha zero drop must default on");
+  Require(ResolveDeko3dAlphaZeroDrop(true, ""),
+          "empty alpha zero drop file must stay on");
+  Require(ResolveDeko3dAlphaZeroDrop(true, "1\n"),
+          "alpha zero drop 1 must stay on");
+  Require(!ResolveDeko3dAlphaZeroDrop(true, " 0\n"),
+          "alpha zero drop 0 must disable");
+}
+
+void TestIs2dUiOrArtworkDrawPlan() {
+  using namespace Fast::Deko3d;
+  using Domain = Fast::Renderer3ds::PicaCompositionDomain;
+  using Layer = Fast::Renderer3ds::PicaCompositionLayer;
+
+  auto makeDraw = []() {
+    Fast::Renderer3ds::PicaDrawView draw{};
+    draw.FramebufferWidth = 240U;
+    draw.FramebufferHeight = 400U;
+    draw.CompositionDomain = Domain::Scene;
+    draw.Composition.Layer = Layer::Unknown;
+    return draw;
+  };
+
+  // WidescreenPlacement == 2 is always 2D UI/HUD regardless of depth state.
+  {
+    auto d = makeDraw();
+    d.WidescreenPlacement = 2U;
+    d.DepthTestEnabled = true;
+    d.DepthWriteEnabled = true;
+    Require(IsPica2dUiOrArtworkDrawPlan(d), "placement 2 with depth enabled is 2D UI");
+  }
+
+  // WidescreenPlacement == 1: 3D world draws have depth test or write enabled
+  // and must classify as 3D (false), while depthless 2D text/logos/fades with
+  // placement 1 remain 2D (true).
+  {
+    auto d = makeDraw();
+    d.WidescreenPlacement = 1U;
+    d.DepthTestEnabled = true;
+    d.DepthWriteEnabled = true;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 1 with DepthTestEnabled and DepthWriteEnabled is 3D");
+    d.DepthWriteEnabled = false;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 1 with DepthTestEnabled only is 3D");
+    // Even if c4-c7 carries an affine 4x4 modelview matrix (w-row 0,0,0,1),
+    // placement 1 with depth test enabled must still classify as 3D.
+    std::array<uint8_t, Fast::Sm3dl::kPicaPackedVertexFloatOffset + 8U * Fast::Sm3dl::kPicaPackedVec4Bytes> vtxUbo{};
+    const std::array<float, 16> affineRows = {
+        1.0F, 0.0F, 0.0F, 0.0F,
+        0.0F, 1.0F, 0.0F, 0.0F,
+        0.0F, 0.0F, 1.0F, 0.0F,
+        0.0F, 0.0F, 0.0F, 1.0F,
+    };
+    std::memcpy(vtxUbo.data() + Fast::Sm3dl::kPicaPackedVertexFloatOffset + 4U * Fast::Sm3dl::kPicaPackedVec4Bytes,
+                affineRows.data(), sizeof(affineRows));
+    d.VertexUniformBytes = vtxUbo;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 1 with DepthTestEnabled stays 3D even with affine c4-c7");
+
+    d.DepthTestEnabled = false;
+    d.DepthWriteEnabled = true;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 1 with DepthWriteEnabled only is 3D");
+
+    d.DepthTestEnabled = false;
+    d.DepthWriteEnabled = false;
+    Require(IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 1 with DepthTestEnabled=false and DepthWriteEnabled=false is 2D artwork");
+  }
+
+  // Explicit layers/domains and small offscreen targets still take precedence.
+  {
+    auto d = makeDraw();
+    d.Composition.Layer = Layer::OpaqueWorld;
+    d.WidescreenPlacement = 2U;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d), "explicit OpaqueWorld layer is never 2D UI");
+
+    d.Composition.Layer = Layer::Ui;
+    d.DepthTestEnabled = true;
+    Require(IsPica2dUiOrArtworkDrawPlan(d), "explicit Ui layer is always 2D UI");
+
+    auto small = makeDraw();
+    small.FramebufferWidth = 128U;
+    small.FramebufferHeight = 128U;
+    small.WidescreenPlacement = 2U;
+    Require(!IsPica2dUiOrArtworkDrawPlan(small), "small offscreen target is never 2D UI");
+  }
+
+  // WidescreenPlacement == 0 retains orthographic projection and stencil checks.
+  {
+    auto d = makeDraw();
+    d.WidescreenPlacement = 0U;
+    d.DepthTestEnabled = true;
+    d.DepthWriteEnabled = true;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d), "placement 0 with depth enabled and no ortho is 3D");
+    d.DepthTestEnabled = false;
+    d.DepthWriteEnabled = false;
+    d.Stencil.Enabled = true;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d), "placement 0 with stencil and no ortho is not 2D UI");
+    d.Stencil.Enabled = false;
+    Require(IsPica2dUiOrArtworkDrawPlan(d), "placement 0 depthless without stencil is 2D");
+  }
+}
+
+void TestCompiledDkshRamCache() {
+  using namespace Fast::Deko3d;
+  CompiledDkshRamCache cache(64U);
+  Require(cache.MaxBytes() == 64U && cache.Count() == 0U && cache.TotalBytes() == 0U,
+          "fresh RAM cache starts empty with configured cap");
+  Require(!cache.Put(1U, {}), "empty DKSH blob is rejected");
+  Require(!cache.Put(2U, std::vector<uint8_t>(65U, 0xABU)), "blob larger than cap is rejected");
+  Require(cache.Put(10U, std::vector<uint8_t>{1U, 2U, 3U, 4U}), "inserts first DKSH blob");
+  Require(cache.Put(20U, std::vector<uint8_t>(40U, 0x55U)), "inserts second DKSH blob");
+  Require(cache.Count() == 2U && cache.TotalBytes() == 44U, "tracks entry count and total bytes");
+  // Updating an existing key adjusts TotalBytes cleanly.
+  Require(cache.Put(10U, std::vector<uint8_t>(24U, 0x77U)), "overwrites existing key within cap");
+  Require(cache.Count() == 2U && cache.TotalBytes() == 64U, "overwrite updates total bytes exactly");
+  Require(!cache.Put(30U, std::vector<uint8_t>{9U}), "insert past cap is rejected cleanly");
+  std::vector<uint8_t> taken;
+  Require(cache.Take(10U, taken) && taken.size() == 24U && taken[0] == 0x77U,
+          "Take returns updated bytes and removes entry");
+  Require(cache.Count() == 1U && cache.TotalBytes() == 40U, "Take decrements count and bytes");
+  Require(!cache.Take(10U, taken), "second Take for same key misses");
+  Require(cache.Put(30U, std::vector<uint8_t>(20U, 0x33U)), "freed capacity allows new insert");
+  cache.Erase(20U);
+  Require(cache.Count() == 1U && cache.TotalBytes() == 20U, "Erase removes entry and reclaims bytes");
+  cache.Clear();
+  Require(cache.Count() == 0U && cache.TotalBytes() == 0U, "Clear empties RAM cache");
 }
 
 void TestLightingProgramPackHashPin() {
@@ -1637,6 +1836,8 @@ void TestLightingProgramPackHashPin() {
 int main() {
   TestEarlySubmit();
   TestDeko3dLatencyDefaults();
+  TestIs2dUiOrArtworkDrawPlan();
+  TestCompiledDkshRamCache();
   TestCompileOrder();
   TestRendererConfigSelection();
   TestShaderPack();

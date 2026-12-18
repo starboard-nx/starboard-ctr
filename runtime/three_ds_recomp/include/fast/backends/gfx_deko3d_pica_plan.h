@@ -12,6 +12,9 @@
 // normalized = false.
 
 #include "fast/renderer3ds/pica_native_state.h"
+#include "fast/renderer3ds/pica_render_backend.h"
+#include "fast/sm3dl/gl_widescreen_menu_policy.h"
+#include "fast/sm3dl/pica_uniform_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -21,9 +24,11 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -759,6 +764,17 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
     return trimmed.empty() || trimmed.front() != '0';
 }
 
+// config/deko3d_alpha_zero_drop: on by default so alpha-blended draws that
+// write neither depth nor stencil drop alpha==0 fragments before blending;
+// "0" disables for A/B comparison.
+[[nodiscard]] constexpr bool ResolveDeko3dAlphaZeroDrop(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return true;
+    }
+    const std::string_view trimmed = TrimAsciiWhitespace(text);
+    return trimmed.empty() || trimmed.front() != '0';
+}
+
 // ---- early submit and the scene's GPU marks -------------------------------
 
 // config/deko3d_early_submit: the scene of a picture is handed to the GPU in
@@ -770,8 +786,8 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
 //
 // The setting's first line: "0" off; empty or "1" on with the default part
 // size; a number from 2 on is the number of draws per part (kept within
-// 4..512). No file: on with the default part size (96 draws).
-constexpr uint32_t kEarlySubmitDefaultDraws = 96U;
+// 4..512). No file: on with the default part size (64 draws).
+constexpr uint32_t kEarlySubmitDefaultDraws = 64U;
 constexpr uint32_t kEarlySubmitMinDraws = 4U;
 constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 
@@ -1024,7 +1040,7 @@ class PicaUniformDedupCache {
 
     PicaUniformDedupCache() noexcept {
         mHash.fill(kEmptyBucket);
-        mSlotPos.fill(kEmptyBucket);
+        mSlotPos.fill(kEmptySlotPos);
     }
 
     void Reset() noexcept {
@@ -1041,7 +1057,7 @@ class PicaUniformDedupCache {
         mExternalPtrs.fill(nullptr);
         mHasExternalPtr = false;
         mHash.fill(kEmptyBucket);
-        mSlotPos.fill(kEmptyBucket);
+        mSlotPos.fill(kEmptySlotPos);
         mHashFrame = ~0ULL;
         mFrameMaxSentBytes = 0U;
         mLastHit = 0U;
@@ -1066,7 +1082,7 @@ class PicaUniformDedupCache {
         mHasExternalPtr = false;
         if constexpr (Slots > 4U) {
             mHash.fill(kEmptyBucket);
-            mSlotPos.fill(kEmptyBucket);
+            mSlotPos.fill(kEmptySlotPos);
             if (!anyOwnedLive) {
                 mHashFrame = ~0ULL;
             } else {
@@ -1082,8 +1098,8 @@ class PicaUniformDedupCache {
                         pos = (pos + 1U) & (kHashBuckets - 1U);
                     }
                     mHash[pos] = static_cast<uint8_t>(i);
-                    mSlotPos[i] = static_cast<uint8_t>(pos);
-                    mSlotNaturalBucket[i] = static_cast<uint8_t>(nat);
+                    mSlotPos[i] = static_cast<uint16_t>(pos);
+                    mSlotNaturalBucket[i] = static_cast<uint16_t>(nat);
                 }
             }
         }
@@ -1250,7 +1266,7 @@ class PicaUniformDedupCache {
                 }
                 if constexpr (Slots > 4U) {
                     mHash.fill(kEmptyBucket);
-                    mSlotPos.fill(kEmptyBucket);
+                    mSlotPos.fill(kEmptySlotPos);
                 }
                 mHashFrame = frame;
                 mFrameMaxSentBytes = 0U;
@@ -1272,7 +1288,7 @@ class PicaUniformDedupCache {
             if constexpr (Slots > 4U) {
                 // Backward-shift remove the previous hash entry for `idx` (if live this frame)
                 // so the open-addressed table never accumulates tombstones.
-                if (mSlotPos[idx] != kEmptyBucket) {
+                if (mSlotPos[idx] != kEmptySlotPos) {
                     size_t hole = mSlotPos[idx];
                     size_t scan = (hole + 1U) & (kHashBuckets - 1U);
                     while (mHash[scan] != kEmptyBucket) {
@@ -1280,13 +1296,13 @@ class PicaUniformDedupCache {
                         const size_t nat = mSlotNaturalBucket[s];
                         if (((hole - nat) & (kHashBuckets - 1U)) < ((scan - nat) & (kHashBuckets - 1U))) {
                             mHash[hole] = s;
-                            mSlotPos[s] = static_cast<uint8_t>(hole);
+                            mSlotPos[s] = static_cast<uint16_t>(hole);
                             hole = scan;
                         }
                         scan = (scan + 1U) & (kHashBuckets - 1U);
                     }
                     mHash[hole] = kEmptyBucket;
-                    mSlotPos[idx] = kEmptyBucket;
+                    mSlotPos[idx] = kEmptySlotPos;
                 }
             }
             SlotMeta& meta = mMeta[idx];
@@ -1308,8 +1324,8 @@ class PicaUniformDedupCache {
                     pos = (pos + 1U) & (kHashBuckets - 1U);
                 }
                 mHash[pos] = static_cast<uint8_t>(idx);
-                mSlotPos[idx] = static_cast<uint8_t>(pos);
-                mSlotNaturalBucket[idx] = static_cast<uint8_t>(nat);
+                mSlotPos[idx] = static_cast<uint16_t>(pos);
+                mSlotNaturalBucket[idx] = static_cast<uint16_t>(nat);
             }
             mLastHit = idx;
             return;
@@ -1328,7 +1344,8 @@ class PicaUniformDedupCache {
   private:
     static constexpr size_t kHashBuckets = Slots > 4U ? (Slots * 4U) : 8U;
     static constexpr uint8_t kEmptyBucket = 0xFFU;
-    static_assert(kHashBuckets <= 256U);
+    static constexpr uint16_t kEmptySlotPos = 0xFFFFU;
+    static_assert(kHashBuckets <= 512U);
 
     [[nodiscard]] static size_t ExactBucket(size_t blockBytes, size_t send, uint64_t headB, uint64_t probeB,
                                             uint64_t midB, uint64_t tailB) noexcept {
@@ -1361,8 +1378,8 @@ class PicaUniformDedupCache {
     std::array<SlotMeta, Slots> mMeta{};
     std::array<const uint8_t*, Slots> mExternalPtrs{};
     std::array<uint8_t, kHashBuckets> mHash{};
-    std::array<uint8_t, Slots> mSlotPos{};
-    std::array<uint8_t, Slots> mSlotNaturalBucket{};
+    std::array<uint16_t, Slots> mSlotPos{};
+    std::array<uint16_t, Slots> mSlotNaturalBucket{};
     std::unique_ptr<std::array<std::array<uint8_t, MaxBytes>, Slots>> mPayloads;
     std::unique_ptr<OverflowSlot> mOverflow;
     uint64_t mHashFrame = ~0ULL;
@@ -1403,6 +1420,151 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 32ULL << 20;
 
 [[nodiscard]] inline uint64_t EffectiveReplacementBytesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
     return boosted ? kBoostedReplacementBytesPerFrame : kNormalReplacementBytesPerFrame;
+}
+
+// ---- 2D UI / artwork draw classification ----------------------------------
+
+// Pure classification shared between 3D-only FXAA boundary detection and built-in
+// 2D UI texture upscaling. WidescreenPlacement == 2 always marks a native-aspect
+// 2D UI canvas; WidescreenPlacement == 1 stretches across the widened axis for
+// both perspective 3D world draws and full-width 2D artwork/text, so placement 1
+// counts as 2D only when both depth testing and depth writing are disabled.
+[[nodiscard]] inline bool IsPica2dUiOrArtworkDrawPlan(const Renderer3ds::PicaDrawView& draw) noexcept {
+    if (draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Ui ||
+        draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Screen ||
+        draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Ui) {
+        return true;
+    }
+    if (draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::OpaqueWorld ||
+        draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::TransparentWorld ||
+        draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Atmosphere) {
+        return false;
+    }
+    if (draw.FramebufferWidth < 240U || draw.FramebufferHeight < 320U) {
+        return false;
+    }
+    if (draw.WidescreenPlacement == 2U) {
+        return true;
+    }
+    if (draw.WidescreenPlacement == 1U) {
+        return !draw.DepthTestEnabled && !draw.DepthWriteEnabled;
+    }
+    const auto hasOrthoAt = [&](size_t rowOffset) noexcept -> bool {
+        const size_t byteOffset = Sm3dl::kPicaPackedVertexFloatOffset + rowOffset * Sm3dl::kPicaPackedVec4Bytes;
+        if (draw.VertexUniformBytes.size() < byteOffset + 4U * Sm3dl::kPicaPackedVec4Bytes) {
+            return false;
+        }
+        std::array<float, 16> rows{};
+        std::memcpy(rows.data(), draw.VertexUniformBytes.data() + byteOffset, sizeof(rows));
+        return Sm3dl::DecodeGlProjection(rows).Shape == Sm3dl::GlProjectionShape::Orthographic;
+    };
+    if (hasOrthoAt(0U) || hasOrthoAt(4U)) {
+        return true;
+    }
+    if (draw.Stencil.Enabled) {
+        return false;
+    }
+    return !draw.DepthTestEnabled && !draw.DepthWriteEnabled;
+}
+
+// ---- compiled DKSH RAM preload cache --------------------------------------
+
+// Thread-safe bounded in-memory cache for precompiled shadercache/compiled/*.dksh
+// binaries preloaded at boot so first-draw shader loads hit RAM without
+// synchronous microSD I/O stalls on the render thread.
+class CompiledDkshRamCache {
+  public:
+    static constexpr size_t kDefaultMaxBytes = 24U << 20;
+
+    explicit CompiledDkshRamCache(size_t maxBytes = kDefaultMaxBytes) noexcept : mMaxBytes(maxBytes) {}
+
+    [[nodiscard]] size_t MaxBytes() const noexcept { return mMaxBytes; }
+
+    [[nodiscard]] size_t TotalBytes() const noexcept {
+        std::lock_guard lock(mMutex);
+        return mTotalBytes;
+    }
+
+    [[nodiscard]] size_t Count() const noexcept {
+        std::lock_guard lock(mMutex);
+        return mEntries.size();
+    }
+
+    void Clear() noexcept {
+        std::lock_guard lock(mMutex);
+        mEntries.clear();
+        mTotalBytes = 0U;
+    }
+
+    bool Put(uint64_t key, std::vector<uint8_t> bytes) {
+        if (bytes.empty() || bytes.size() > mMaxBytes) {
+            return false;
+        }
+        std::lock_guard lock(mMutex);
+        if (const auto it = mEntries.find(key); it != mEntries.end()) {
+            const size_t oldSize = it->second.size();
+            const size_t baseBytes = mTotalBytes >= oldSize ? (mTotalBytes - oldSize) : 0U;
+            if (bytes.size() > mMaxBytes - baseBytes) {
+                return false;
+            }
+            mTotalBytes = baseBytes + bytes.size();
+            it->second = std::move(bytes);
+            return true;
+        }
+        if (bytes.size() > mMaxBytes - mTotalBytes) {
+            return false;
+        }
+        mTotalBytes += bytes.size();
+        mEntries.emplace(key, std::move(bytes));
+        return true;
+    }
+
+    bool Take(uint64_t key, std::vector<uint8_t>& out) {
+        std::lock_guard lock(mMutex);
+        const auto it = mEntries.find(key);
+        if (it == mEntries.end()) {
+            return false;
+        }
+        mTotalBytes -= std::min(mTotalBytes, it->second.size());
+        out = std::move(it->second);
+        mEntries.erase(it);
+        return true;
+    }
+
+    void Erase(uint64_t key) noexcept {
+        std::lock_guard lock(mMutex);
+        const auto it = mEntries.find(key);
+        if (it != mEntries.end()) {
+            mTotalBytes -= std::min(mTotalBytes, it->second.size());
+            mEntries.erase(it);
+        }
+    }
+
+  private:
+    size_t mMaxBytes = kDefaultMaxBytes;
+    mutable std::mutex mMutex;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> mEntries;
+    size_t mTotalBytes = 0U;
+};
+
+// ---- ImGui ortho projection transform -------------------------------------
+
+// Row-major 4x4 projection matrix for the deko3d textured UI vertex shader
+// (`ui_position * ui_transform`), mapping ImGui display-space pixel coordinates
+// (origin upper-left at DisplayPos) into GL clip space before `ui_params.x`
+// (`UiClipYScale(false) = -1.0F`) flips Y for OriginUpperLeft.
+[[nodiscard]] constexpr std::array<float, 16> MakeImGuiOrthoTransform(
+    float displayX, float displayY, float displayWidth, float displayHeight) noexcept {
+    const float w = displayWidth > 0.0F ? displayWidth : 1.0F;
+    const float h = displayHeight > 0.0F ? displayHeight : 1.0F;
+    const float sx = 2.0F / w;
+    const float sy = -2.0F / h;
+    return {
+        sx,   0.0F, 0.0F, -1.0F - displayX * sx,
+        0.0F, sy,   0.0F,  1.0F - displayY * sy,
+        0.0F, 0.0F, 1.0F,  0.0F,
+        0.0F, 0.0F, 0.0F,  1.0F,
+    };
 }
 
 } // namespace Fast::Deko3d

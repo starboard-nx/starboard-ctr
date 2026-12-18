@@ -45,8 +45,8 @@ namespace Sm3dlNativeGame {
 class GpuVariantTuner {
   public:
     struct Config {
-        double EnterMs = 12.0;
-        double ExitMs = 8.0;
+        double EnterMs = 8.5;
+        double ExitMs = 6.0;
         uint32_t BlockPictures = 4U;
         uint32_t TrialPictures = 60U;
         uint32_t HoldPictures = 1800U;

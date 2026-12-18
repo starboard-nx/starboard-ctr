@@ -1,4 +1,5 @@
 #include "sm3dl_whole_aot_asm_helpers.h"
+#include "ctr_yaz0_hle.h"
 #include "sm3dl_native_a32_memory.h"
 
 #include <atomic>
@@ -1247,4 +1248,89 @@ Sm3dlWholeAotFlow sm3dl_asm_exec_misc(uint32_t raw,
     return {Sm3dlWholeAotFlowKind::Unsupported, pc, raw};
 }
 
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_yaz0_decomp_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t retVal = 0U;
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrYaz0Decomp(context->Memory, state->R[0], state->R[1], retVal, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    state->R[0] = retVal;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_yaz0_stream_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t retVal = 0U;
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrYaz0StreamDecomp(context->Memory, state->R[0], state->R[1], state->R[2], retVal, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    state->R[0] = retVal;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
 } // extern "C"
+
+#if defined(__aarch64__) && defined(__ELF__)
+// Fast-ABI trampolines invoked from validated load-time patches placed right
+// after `stp x23..x28, [sp, #-48]!` and `tbnz w0, #0, <resume_disp>`.
+// Preserves all AAPCS64 callee-saved registers, restores the caller's saved
+// x23..x28 frame, decrements remaining block budget `w4` by 1 if non-zero,
+// refreshes cached `x3` write generation, and returns Sm3dlWholeAotFlow in x0/x1.
+__asm__(
+    ".text\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_yaz0_decomp_entry\n"
+    ".type sm3dl_fast_yaz0_decomp_entry, %function\n"
+    "sm3dl_fast_yaz0_decomp_entry:\n"
+    "  stp x29, x30, [sp, #-32]!\n"
+    "  mov x29, sp\n"
+    "  str x4, [sp, #16]\n"
+    "  mov x0, x20\n"
+    "  mov x1, x21\n"
+    "  bl  sm3dl_native_yaz0_decomp_fast_c\n"
+    "  ldr x4, [sp, #16]\n"
+    "  cbz w4, 1f\n"
+    "  sub w4, w4, #1\n"
+    "1:\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp x29, x30, [sp], #32\n"
+    "  ldp x27, x28, [sp, #32]\n"
+    "  ldp x25, x26, [sp, #16]\n"
+    "  ldp x23, x24, [sp], #48\n"
+    "  ret\n"
+    ".size sm3dl_fast_yaz0_decomp_entry, .-sm3dl_fast_yaz0_decomp_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_yaz0_stream_entry\n"
+    ".type sm3dl_fast_yaz0_stream_entry, %function\n"
+    "sm3dl_fast_yaz0_stream_entry:\n"
+    "  stp x29, x30, [sp, #-32]!\n"
+    "  mov x29, sp\n"
+    "  str x4, [sp, #16]\n"
+    "  mov x0, x20\n"
+    "  mov x1, x21\n"
+    "  bl  sm3dl_native_yaz0_stream_fast_c\n"
+    "  ldr x4, [sp, #16]\n"
+    "  cbz w4, 2f\n"
+    "  sub w4, w4, #1\n"
+    "2:\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp x29, x30, [sp], #32\n"
+    "  ldp x27, x28, [sp, #32]\n"
+    "  ldp x25, x26, [sp, #16]\n"
+    "  ldp x23, x24, [sp], #48\n"
+    "  ret\n"
+    ".size sm3dl_fast_yaz0_stream_entry, .-sm3dl_fast_yaz0_stream_entry\n"
+);
+#endif

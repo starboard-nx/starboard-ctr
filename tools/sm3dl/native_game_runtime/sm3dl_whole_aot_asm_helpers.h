@@ -100,4 +100,17 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_asm_exec_misc(
     Sm3dlNativeGame::Sm3dlWholeAotContext* context,
     Sm3dlNativeGame::Sm3dlAotArchitecturalState* state);
 
+// Fast-ABI native Yaz0/SZS decompressor hooks (C++ implementation + AArch64 fast-ABI trampolines).
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_yaz0_decomp_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_yaz0_stream_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+
+#if defined(__aarch64__) && defined(__ELF__)
+void sm3dl_fast_yaz0_decomp_entry() noexcept;
+void sm3dl_fast_yaz0_stream_entry() noexcept;
+#endif
+
 } // extern "C"

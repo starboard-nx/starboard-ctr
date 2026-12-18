@@ -320,22 +320,136 @@ void CollectPredecodeJobs(const Sm3dlPicaVulkanDrawPlan& plan,
     }
 }
 
-void RunPredecodeJobs(std::vector<PredecodeJob>& jobs,
-                      const std::atomic<bool>& stopRequested) {
+void RunPredecodeJob(const PredecodeJob& job) {
     auto& cache = ::Fast::Sm3dl::SharedPicaPredecodeCache();
-    for (auto& job : jobs) {
-        if (stopRequested.load(std::memory_order_relaxed)) {
-            break;
-        }
-        if (!cache.IsClaimedPending(job.Key)) {
-            continue;
-        }
-        cache.Put(job.Key, ::Fast::Sm3dl::DecodePicaTextureMips(
-                               job.Key.Format, job.Key.Width, job.Key.Height,
-                               job.MaxMipLevel, *job.Bytes));
+    if (!cache.IsClaimedPending(job.Key)) {
+        return;
     }
-    jobs.clear();
+    cache.Put(job.Key, ::Fast::Sm3dl::DecodePicaTextureMips(
+                           job.Key.Format, job.Key.Width, job.Key.Height,
+                           job.MaxMipLevel, *job.Bytes));
 }
+
+// Dedicated asynchronous texture predecode runner scoped to WorkerLoop().
+// Starts lazily on the first predecode chunk so builders without texture
+// predecoding spawn no extra thread, decodes chunks incrementally as soon as
+// early draws are built (instead of waiting for the entire batch to finish),
+// and joins cleanly when WorkerLoop() exits.
+class PredecodeRunner {
+  public:
+    explicit PredecodeRunner(const std::atomic<bool>& stopRequested) noexcept
+        : mStopRequested(stopRequested) {}
+
+    PredecodeRunner(const PredecodeRunner&) = delete;
+    PredecodeRunner& operator=(const PredecodeRunner&) = delete;
+
+    ~PredecodeRunner() { Stop(); }
+
+    void Enqueue(std::vector<PredecodeJob>& jobs) {
+        if (jobs.empty()) {
+            return;
+        }
+        {
+            std::lock_guard lock(mMutex);
+            if (mStop) {
+                jobs.clear();
+                return;
+            }
+            if (!mThread.joinable()) {
+                mThread = std::thread([this] { WorkerMain(); });
+            }
+            if (mHead > 0U && mHead == mJobs.size()) {
+                mJobs.clear();
+                mHead = 0U;
+            }
+            mJobs.reserve(mJobs.size() + jobs.size());
+            for (auto& job : jobs) {
+                mJobs.push_back(std::move(job));
+            }
+            jobs.clear();
+            mHasQueued.store(true, std::memory_order_release);
+        }
+        mReady.notify_one();
+    }
+
+    bool TryPopOne(PredecodeJob& out) {
+        if (!mHasQueued.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::lock_guard lock(mMutex);
+        if (mHead >= mJobs.size()) {
+            mJobs.clear();
+            mHead = 0U;
+            mHasQueued.store(false, std::memory_order_release);
+            return false;
+        }
+        out = std::move(mJobs[mHead++]);
+        if (mHead == mJobs.size()) {
+            mJobs.clear();
+            mHead = 0U;
+            mHasQueued.store(false, std::memory_order_release);
+        }
+        return true;
+    }
+
+    void Stop() {
+        if (!mThread.joinable()) {
+            return;
+        }
+        {
+            std::lock_guard lock(mMutex);
+            mStop = true;
+        }
+        mReady.notify_all();
+        mThread.join();
+        std::lock_guard lock(mMutex);
+        mJobs.clear();
+        mHead = 0U;
+        mHasQueued.store(false, std::memory_order_release);
+    }
+
+  private:
+    void WorkerMain() {
+#if defined(__SWITCH__)
+        // Prefer core 1 (mask 1|2) below Render (0x2D), Game (0x2C), and Audio
+        // (0x2B) so texture bursts decode promptly in parallel with plan builds
+        // and rendering without preempting latency-critical threads.
+        (void)svcSetThreadCoreMask(threadGetCurHandle(), 1, 0x6U);
+        (void)svcSetThreadPriority(threadGetCurHandle(), kSwitchPicaPlanPriority);
+#endif
+        for (;;) {
+            PredecodeJob job;
+            {
+                std::unique_lock lock(mMutex);
+                mReady.wait(lock, [&] {
+                    return mStop || mHead < mJobs.size();
+                });
+                if (mStop) {
+                    return;
+                }
+                job = std::move(mJobs[mHead++]);
+                if (mHead == mJobs.size()) {
+                    mJobs.clear();
+                    mHead = 0U;
+                    mHasQueued.store(false, std::memory_order_release);
+                }
+            }
+            if (mStopRequested.load(std::memory_order_relaxed)) {
+                return;
+            }
+            RunPredecodeJob(job);
+        }
+    }
+
+    const std::atomic<bool>& mStopRequested;
+    std::mutex mMutex;
+    std::condition_variable mReady;
+    std::vector<PredecodeJob> mJobs;
+    size_t mHead = 0U;
+    bool mStop = false;
+    std::atomic<bool> mHasQueued{false};
+    std::thread mThread;
+};
 
 // Maximum consecutive slots the worker builds per mBuildMutex acquisition when
 // no consumer thread is waiting. Cuts lock/clock overhead while yielding after
@@ -411,7 +525,40 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
     // predecode job lists avoid per-batch heap allocation/destruction on hot paths.
     std::vector<Sm3dlPicaDrawSubmission> discardSubmissions;
     std::vector<PredecodeJob> predecode;
+    PredecodeRunner predecodeRunner(mStopRequested);
     for (;;) {
+        // Help drain any remaining predecode backlog while no plan batch is
+        // queued (parallel decode during scene-load texture bursts), yielding
+        // immediately if a new batch arrives or shutdown is requested.
+        bool loweredForSteal = false;
+        while (!mStopRequested.load(std::memory_order_relaxed)) {
+            {
+                std::lock_guard lock(mQueueMutex);
+                if (mStop || !mQueue.empty()) {
+                    break;
+                }
+            }
+            PredecodeJob stolen;
+            if (!predecodeRunner.TryPopOne(stolen)) {
+                break;
+            }
+#if defined(__SWITCH__)
+            if (!loweredForSteal) {
+                (void)svcSetThreadPriority(threadGetCurHandle(),
+                                           kSwitchPicaPlanPriority);
+                loweredForSteal = true;
+            }
+#else
+            (void)loweredForSteal;
+#endif
+            RunPredecodeJob(stolen);
+        }
+#if defined(__SWITCH__)
+        if (loweredForSteal) {
+            (void)svcSetThreadPriority(threadGetCurHandle(),
+                                       kSwitchRenderPriority);
+        }
+#endif
         std::shared_ptr<Sm3dlPicaDeferredPlanBatch> batch;
         {
             std::unique_lock lock(mQueueMutex);
@@ -434,6 +581,7 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
         uint64_t nanoseconds = 0U;
         bool stopping = false;
         bool storageReady = false;
+        bool workerCompletedBatch = false;
         predecode.clear();
         const size_t slotCount = batch->Status.size();
         const bool predecodeEnabled =
@@ -478,6 +626,7 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
                     }
                     batch->WorkerCompleted.store(true,
                                                  std::memory_order_release);
+                    workerCompletedBatch = true;
                     break;
                 }
                 if (mConsumerWaiting.load(std::memory_order_relaxed) != 0U ||
@@ -492,6 +641,17 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
                 nanoseconds += spent >= chunkBuilds ? spent : chunkBuilds;
             }
             buildLock.unlock();
+            // Dispatch newly discovered textures immediately after each chunk
+            // so decoding starts promptly while remaining draws are still being
+            // planned instead of waiting for the entire batch to complete.
+            if (!predecode.empty()) {
+                if (!mStopRequested.load(std::memory_order_relaxed) &&
+                    (workerCompletedBatch || batch.use_count() > 2)) {
+                    predecodeRunner.Enqueue(predecode);
+                } else {
+                    predecode.clear();
+                }
+            }
         }
         mWorkerBuilds.fetch_add(builds, std::memory_order_relaxed);
         mWorkerNanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
@@ -504,23 +664,8 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
                 mQueue.pop_front();
             }
         }
-        const bool abandoned = batch && batch.use_count() <= 2;
         batch.reset();
         discardSubmissions.clear();
-        // Outside all locks and after every slot in the batch has been built
-        // (enabling O(1) whole-batch resolution on the render thread): decode
-        // all collected textures for the batch ahead of GPU upload at slightly
-        // lower priority (0x2E) on Horizon so Render/Shader compiles on core 2
-        // are never starved during heavy bursts.
-        if (!abandoned && !predecode.empty()) {
-#if defined(__SWITCH__)
-            (void)svcSetThreadPriority(threadGetCurHandle(), 0x2E);
-#endif
-            RunPredecodeJobs(predecode, mStopRequested);
-#if defined(__SWITCH__)
-            (void)svcSetThreadPriority(threadGetCurHandle(), 0x2D);
-#endif
-        }
         predecode.clear();
     }
 }

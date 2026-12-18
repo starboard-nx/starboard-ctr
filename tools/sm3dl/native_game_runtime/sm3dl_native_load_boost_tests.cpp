@@ -101,6 +101,62 @@ int main() {
     Require(!boost.HasDrawBudget() && boost.DrawBudgetSeconds() == boost.BudgetSeconds(),
             "ClearDrawBudget did not restore default");
 
+    // Native60Hz draw budget & block-slice budget + zero-draw background quantum.
+    {
+        Require(NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds == 4.5,
+                "60 Hz native draw budget default mismatch");
+        Require(NativeLoadBoost::kNative60HzActiveDrawBlockBudget == 4096U,
+                "60 Hz native active draw block budget mismatch");
+        Require(NativeLoadBoost::kDefaultBackgroundBlockQuantum == 10'000U &&
+                    NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum == 100'000U,
+                "background block quantum constants mismatch");
+
+        NativeLoadBoost native60Boost;
+        native60Boost.SetBudgetMilliseconds(NativeLoadBoost::kDefaultBudgetMilliseconds);
+        native60Boost.SetDrawBudgetMilliseconds(
+            NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds);
+        Require(native60Boost.Allows(true, 0.004, false, /*hadDraws=*/true),
+                "60 Hz draw refresh inside 4.5 ms budget was blocked");
+        Require(!native60Boost.Allows(true, 0.0046, false, /*hadDraws=*/true),
+                "60 Hz draw refresh past 4.5 ms budget was boosted");
+        Require(native60Boost.Allows(true, 0.010, false, /*hadDraws=*/false),
+                "60 Hz zero-draw loading screen was capped by draw budget");
+
+        // Slice block budget: capped at 4096 during active 60 Hz draws,
+        // preserved on 30 Hz draws, enlarged to 100,000 on zero-draw loads.
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/true) == 4096U,
+                "60 Hz active draw slice was not capped to 4096");
+        Require(native60Boost.SliceBlockBudget(2048U, /*hadDraws=*/true, /*native60Hz=*/true) == 2048U,
+                "60 Hz active draw slice enlarged smaller caller budget");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false) == 16384U,
+                "30 Hz active draw slice changed requested budget");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/true) == 100'000U,
+                "zero-draw loading slice did not raise block budget to 100,000");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/false) == 100'000U,
+                "zero-draw loading slice on 30 Hz did not raise block budget to 100,000");
+        Require(native60Boost.SliceBlockBudget(0U, /*hadDraws=*/false, /*native60Hz=*/false) == 0U,
+                "zero requested budget must remain zero");
+
+        // ScopedNativeBackgroundBlockQuantum raises quantum cleanly and restores on exit.
+        Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 10'000U,
+                "default background block quantum must be 10,000");
+        {
+            Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum loadScope(
+                NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum);
+            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 100'000U,
+                    "scoped zero-draw quantum did not apply");
+            {
+                Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum innerScope(4096U);
+                Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 4096U,
+                        "nested quantum scope did not apply");
+            }
+            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 100'000U,
+                    "nested quantum scope did not restore outer quantum");
+        }
+        Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 10'000U,
+                "quantum scope did not restore default 10,000");
+    }
+
     // Config text.
     Require(ParseLoadBoostMilliseconds("0", 11.0) == 0.0, "\"0\" does not turn the boost off");
     Require(ParseLoadBoostMilliseconds("8\n", 11.0) == 8.0 && ParseLoadBoostMilliseconds(" 14 ", 11.0) == 14.0,

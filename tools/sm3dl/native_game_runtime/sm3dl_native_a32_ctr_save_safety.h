@@ -33,10 +33,12 @@
 //   <save>-backups/format-<YYYYMMDD-HHMMSS>/ before recreating it.
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -223,6 +225,12 @@ void SetCtrSaveCopyFaultForTesting(std::function<void(const std::filesystem::pat
 // passes the same object on).
 class CtrSaveJournal {
   public:
+    static constexpr size_t kMaxCachedSaveFileBytes = 256U * 1024U;
+    static constexpr size_t kMaxTotalCachedSaveBytes = 4U * 1024U * 1024U;
+
+    using ReadSinkFn = bool (*)(void* context, size_t dstOffset,
+                                std::span<const uint8_t> chunk);
+
     explicit CtrSaveJournal(std::filesystem::path saveDirectory);
 
     const std::filesystem::path& Directory() const noexcept { return mDirectory; }
@@ -236,10 +244,45 @@ class CtrSaveJournal {
     // game's first write (e.g. at startup or when the save archive opens, B35),
     // skipping files whose exact bytes are already preserved in the latest
     // backup generation so read-only runs do not churn backup history.
+    // Guarded once per save-root session so repeated OpenArchive calls do not
+    // re-scan disk.
     void PrepareSessionBackup();
+    bool IsSessionBackupPrepared() const noexcept {
+        return mSessionBackupPrepared.load(std::memory_order_acquire);
+    }
+    uint64_t SessionBackupScanCount() const noexcept {
+        return mSessionBackupScans.load(std::memory_order_acquire);
+    }
     // Where to read/write now: the temporary if there is a pending write; the
     // .sm3dl-new if this run's swap could not install it.
     std::filesystem::path ActivePath(const std::filesystem::path& file) const;
+    // True if file exists in the RAM mirror, active journal state, or on disk.
+    bool HasFile(const std::filesystem::path& file);
+    // Fast RAM-only size lookup (0 disk I/O); returns false on cache miss.
+    bool TryGetCachedFileSize(const std::filesystem::path& file, uint64_t* outSize) const;
+    // Returns the active file size, served from the RAM mirror when cached.
+    bool FileSize(const std::filesystem::path& file, uint64_t* outSize);
+    bool HasCachedFile(const std::filesystem::path& file) const;
+    bool TryReadCachedBytes(const std::filesystem::path& file,
+                            std::vector<uint8_t>* outBytes) const;
+    // Zero-copy read into a caller sink. Populates the RAM mirror for files
+    // <= kMaxCachedSaveFileBytes on first read so subsequent reads hit RAM.
+    bool ReadFile(const std::filesystem::path& file, uint64_t offset, uint32_t length,
+                  ReadSinkFn sink, void* context, uint32_t* bytesRead,
+                  bool* sinkFailed = nullptr);
+    // Coalesces writes in the RAM mirror for files <= kMaxCachedSaveFileBytes
+    // and flushes atomically on Flush/Close/CommitAll; spills transparently to
+    // the disk journal when a file exceeds kMaxCachedSaveFileBytes.
+    bool WriteFile(const std::filesystem::path& file, uint64_t& writer, uint64_t offset,
+                   std::span<const uint8_t> data, uint64_t* outNewSize);
+    // Resizes in the RAM mirror when within kMaxCachedSaveFileBytes, or spills
+    // to the disk journal when larger.
+    bool ResizeFile(const std::filesystem::path& file, uint64_t& writer, uint64_t size);
+    // Cache coherence notifications for host archive file operations.
+    void NotifyFileCreated(const std::filesystem::path& file, uint64_t size);
+    void NotifyFileRenamed(const std::filesystem::path& source,
+                           const std::filesystem::path& destination);
+    void InvalidateUnder(const std::filesystem::path& directory);
     // Before writing/resizing: backup (1x per run), copy to the temporary (1x
     // per transaction) and registration of the handle as a writer.
     // writer = handle identifier (0: the journal assigns a new one).
@@ -281,8 +324,24 @@ class CtrSaveJournal {
     struct Transaction {
         std::set<uint64_t> Writers;
         bool Failed = false;
+        bool BufferedInRam = false;
+    };
+    struct CachedFile {
+        std::vector<uint8_t> Bytes;
+        uint64_t LastAccess = 0U;
+        bool Dirty = false;
     };
     std::string Key(const std::filesystem::path& file) const;
+    std::filesystem::path DiskCommittedPathLocked(const std::filesystem::path& file) const;
+    void EraseCacheEntryLocked(std::map<std::string, CachedFile>::iterator it);
+    void EvictCleanCacheIfNeededLocked(size_t incomingBytes, const std::string& keepKey);
+    void StoreCleanCacheLocked(const std::string& key, std::vector<uint8_t> bytes);
+    bool SpillBufferedTransactionToDiskLocked(const std::filesystem::path& file,
+                                              Transaction& transaction,
+                                              std::map<std::string, CachedFile>::iterator cacheIt);
+    bool WriteDiskStreamLocked(const std::filesystem::path& target, bool truncateTarget,
+                               uint64_t offset, std::span<const uint8_t> data,
+                               uint64_t* outNewSize);
     bool Backup(const std::filesystem::path& file, bool beforeDelete);
     std::filesystem::path Generation();
     // Commits the transaction (or, if it failed, puts the temporary aside).
@@ -290,6 +349,7 @@ class CtrSaveJournal {
     // Finishes the installation of a .sm3dl-new that was left behind.
     bool InstallStranded(const std::string& key);
 
+    mutable std::recursive_mutex mMutex;
     std::filesystem::path mDirectory;
     std::filesystem::path mBackupRoot;
     std::filesystem::path mGeneration;
@@ -297,8 +357,14 @@ class CtrSaveJournal {
     std::map<std::string, Transaction> mPending;
     std::set<std::string> mStranded;
     std::set<std::string> mBackedUp;
+    std::map<std::string, CachedFile> mRamCache;
+    size_t mTotalCachedBytes = 0U;
+    uint64_t mCacheClock = 0U;
     uint64_t mNextWriter = 1U;
     bool mRecovered = false;
+    std::atomic<bool> mSessionBackupPrepared{false};
+    std::filesystem::path mPreparedSaveRoot;
+    std::atomic<uint64_t> mSessionBackupScans{0U};
 };
 
 } // namespace Sm3dlNativeGame

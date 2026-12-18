@@ -17,6 +17,7 @@
 #include <imgui.h>
 #include <switch.h>
 
+#include <cstddef>
 #include <cstring>
 
 namespace Fast {
@@ -390,7 +391,10 @@ bool GfxRenderingAPIDeko3d::RecordUiDraw(const float* vertices, size_t floats, s
 // ---- ImGui ----------------------------------------------------------------------
 
 void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
-    if (!mDeviceReady || data == nullptr || data->TotalVtxCount <= 0) {
+    if (!mDeviceReady || data == nullptr || data->TotalVtxCount <= 0 || data->TotalIdxCount <= 0) {
+        return;
+    }
+    if (mUiTexturedVertex == nullptr || mUiTexturedFragment == nullptr) {
         return;
     }
     if (mImGuiFontTexture == 0U) {
@@ -413,20 +417,37 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
         Log("ui: imgui font atlas %dx%d", atlasWidth, atlasHeight);
     }
     const auto atlas = mUiTextures.find(mImGuiFontTexture);
-    if (atlas == mUiTextures.end()) {
+    if (atlas == mUiTextures.end() || atlas->second.Memory == nullptr) {
         return;
     }
     ++mCounters.ImGuiFrames;
     const uint32_t width = mDevice.Width();
     const uint32_t height = mDevice.Height();
+    if (width == 0U || height == 0U) {
+        return;
+    }
     const float displayWidth = data->DisplaySize.x > 0.0F ? data->DisplaySize.x : static_cast<float>(width);
     const float displayHeight = data->DisplaySize.y > 0.0F ? data->DisplaySize.y : static_cast<float>(height);
     const float scaleX = static_cast<float>(width) / displayWidth;
     const float scaleY = static_cast<float>(height) / displayHeight;
-    static constexpr float kIdentity[16] = {1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F,
-                                            0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
-    const UiRect whole = {0U, 0U, width, height};
+
+    // Pre-scan draw lists to compute combined vertex/index buffer sizes and
+    // avoid binding/uploading when all commands are clipped or empty.
+    uint64_t totalVtx = 0U;
+    uint64_t totalIdx = 0U;
+    uint64_t skippedCommands = 0U;
+    bool hasDrawableCommand = false;
     for (const ImDrawList* list : data->CmdLists) {
+        if (list == nullptr) {
+            continue;
+        }
+        const bool hasGeometry = list->VtxBuffer.Size > 0 && list->IdxBuffer.Size > 0;
+        if (hasGeometry) {
+            totalVtx += static_cast<uint64_t>(list->VtxBuffer.Size);
+            totalIdx += static_cast<uint64_t>(list->IdxBuffer.Size);
+        }
+        const uint32_t vtxCount = hasGeometry ? static_cast<uint32_t>(list->VtxBuffer.Size) : 0U;
+        const uint32_t idxCount = hasGeometry ? static_cast<uint32_t>(list->IdxBuffer.Size) : 0U;
         for (const ImDrawCmd& command : list->CmdBuffer) {
             if (command.UserCallback != nullptr || command.ElemCount == 0U) {
                 continue;
@@ -435,7 +456,11 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
             // a pointer in the Switch build and an integer elsewhere.
             const auto texture = (uintptr_t)command.GetTexID();
             if (texture != 0U && texture != mImGuiFontTexture) {
-                ++mCounters.ImGuiCommandsSkipped;
+                ++skippedCommands;
+                continue;
+            }
+            if (!hasGeometry || command.IdxOffset > idxCount || command.ElemCount > idxCount - command.IdxOffset ||
+                command.VtxOffset >= vtxCount) {
                 continue;
             }
             const UiRect scissor =
@@ -445,24 +470,177 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
             if (scissor.Width == 0U || scissor.Height == 0U) {
                 continue;
             }
-            const size_t floatCount = static_cast<size_t>(command.ElemCount) * kUiTexturedFloats;
-            mImGuiVertices.resize(floatCount);
-            float* dst = mImGuiVertices.data();
-            for (uint32_t element = 0U; element < command.ElemCount; ++element) {
-                const ImDrawIdx index = list->IdxBuffer[static_cast<int>(command.IdxOffset + element)];
-                const ImDrawVert& vertex = list->VtxBuffer[static_cast<int>(command.VtxOffset + index)];
-                const auto packed =
-                    ImGuiVertexToUi(vertex.pos.x, vertex.pos.y, vertex.uv.x, vertex.uv.y, vertex.col,
-                                    data->DisplayPos.x, data->DisplayPos.y, displayWidth, displayHeight);
-                std::memcpy(dst, packed.data(), sizeof(packed));
-                dst += kUiTexturedFloats;
-            }
-            if (RecordUiDraw(mImGuiVertices.data(), mImGuiVertices.size(), command.ElemCount, UiVertexLayout::Textured,
-                             &atlas->second, whole, scissor, UiClipYScale(false), true, kIdentity)) {
-                ++mCounters.ImGuiCommands;
-            }
+            hasDrawableCommand = true;
         }
     }
+    mCounters.ImGuiCommandsSkipped += skippedCommands;
+    if (!hasDrawableCommand || totalVtx == 0U || totalIdx == 0U) {
+        return;
+    }
+
+    static_assert(sizeof(ImDrawVert) == 20U &&
+                  offsetof(ImDrawVert, pos) == 0U &&
+                  offsetof(ImDrawVert, uv) == 8U &&
+                  offsetof(ImDrawVert, col) == 16U);
+    static_assert(sizeof(ImDrawIdx) == 2U || sizeof(ImDrawIdx) == 4U);
+    constexpr DkIdxFormat kImGuiIdxFormat = sizeof(ImDrawIdx) == 2U ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32;
+
+    const uint64_t vtxBytes64 = totalVtx * sizeof(ImDrawVert);
+    const uint64_t idxBytes64 = totalIdx * sizeof(ImDrawIdx);
+    if (vtxBytes64 > UINT32_MAX || idxBytes64 > UINT32_MAX) {
+        return;
+    }
+    BindWindowTarget();
+    if (!mWindowBound) {
+        return;
+    }
+
+    const uint32_t paramsAligned = AlignUp(kUiParamsBytes, DK_UNIFORM_BUF_ALIGNMENT);
+    const StreamSpan params = mDevice.Stream(paramsAligned, DK_UNIFORM_BUF_ALIGNMENT);
+    const StreamSpan vtxStream = mDevice.Stream(static_cast<uint32_t>(vtxBytes64), 16U);
+    const StreamSpan idxStream = mDevice.Stream(static_cast<uint32_t>(idxBytes64), 4U);
+    if (params.Cpu == nullptr || vtxStream.Cpu == nullptr || idxStream.Cpu == nullptr) {
+        return;
+    }
+
+    const std::array<float, 16> ortho =
+        MakeImGuiOrthoTransform(data->DisplayPos.x, data->DisplayPos.y, displayWidth, displayHeight);
+    float values[20];
+    std::memcpy(values, ortho.data(), sizeof(ortho));
+    values[16] = UiClipYScale(false);
+    values[17] = 0.0F;
+    values[18] = 0.0F;
+    values[19] = 0.0F;
+    std::memcpy(params.Cpu, values, sizeof(values));
+
+    // Resolve the sampler slot before FlushPicaInvalidations so any freshly
+    // written sampler descriptor is visible to the GPU before drawing.
+    const DkResHandle atlasHandle =
+        dkMakeTextureHandle(atlas->second.ImageSlot, mResources.SamplerSlot(atlas->second.Sampler));
+
+    // Hoist all invariant Deko3D pipeline state once for the entire ImGui frame
+    // and stream native 20-byte ImDrawVert + index buffers directly for indexed
+    // draws (avoiding per-index CPU expansion and per-command state rebinds).
+    DkCmdBuf cmd = mDevice.Cmd();
+    FlushPicaInvalidations();
+    DkRasterizerState rasterizer;
+    dkRasterizerStateDefaults(&rasterizer);
+    rasterizer.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cmd, &rasterizer);
+    DkDepthStencilState depthStencil;
+    dkDepthStencilStateDefaults(&depthStencil);
+    depthStencil.depthTestEnable = 0;
+    depthStencil.depthWriteEnable = 0;
+    depthStencil.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(cmd, &depthStencil);
+    DkColorState colorState;
+    dkColorStateDefaults(&colorState);
+    dkColorStateSetBlendEnable(&colorState, 0, true);
+    DkBlendState blendState;
+    dkBlendStateDefaults(&blendState);
+    dkBlendStateSetOps(&blendState, DkBlendOp_Add, DkBlendOp_Add);
+    dkBlendStateSetFactors(&blendState, DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha,
+                           DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha);
+    dkCmdBufBindBlendState(cmd, 0, &blendState);
+    dkCmdBufBindColorState(cmd, &colorState);
+    DkColorWriteState writeState;
+    dkColorWriteStateDefaults(&writeState);
+    dkCmdBufBindColorWriteState(cmd, &writeState);
+
+    ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height));
+
+    DkVtxAttribState attributes[3] = {};
+    attributes[0].bufferId = 0;
+    attributes[0].isFixed = 0;
+    attributes[0].offset = static_cast<uint32_t>(offsetof(ImDrawVert, pos));
+    attributes[0].size = DkVtxAttribSize_2x32;
+    attributes[0].type = DkVtxAttribType_Float;
+    attributes[0].isBgra = 0;
+
+    attributes[1].bufferId = 0;
+    attributes[1].isFixed = 0;
+    attributes[1].offset = static_cast<uint32_t>(offsetof(ImDrawVert, uv));
+    attributes[1].size = DkVtxAttribSize_2x32;
+    attributes[1].type = DkVtxAttribType_Float;
+    attributes[1].isBgra = 0;
+
+    attributes[2].bufferId = 0;
+    attributes[2].isFixed = 0;
+    attributes[2].offset = static_cast<uint32_t>(offsetof(ImDrawVert, col));
+    attributes[2].size = DkVtxAttribSize_4x8;
+    attributes[2].type = DkVtxAttribType_Unorm;
+    attributes[2].isBgra = 0;
+
+    const DkVtxBufferState buffer = {sizeof(ImDrawVert), 0U};
+    const DkBufExtents extent = {vtxStream.Gpu, static_cast<uint32_t>(vtxBytes64)};
+    dkCmdBufBindVtxAttribState(cmd, attributes, 3);
+    dkCmdBufBindVtxBufferState(cmd, &buffer, 1);
+    dkCmdBufBindVtxBuffers(cmd, 0, &extent, 1);
+    dkCmdBufBindIdxBuffer(cmd, kImGuiIdxFormat, idxStream.Gpu);
+
+    const DkShader* shaders[] = {mUiTexturedVertex, mUiTexturedFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, params.Gpu, paramsAligned);
+
+    auto* vtxDst = static_cast<ImDrawVert*>(vtxStream.Cpu);
+    auto* idxDst = static_cast<ImDrawIdx*>(idxStream.Cpu);
+    uint32_t listVtxBase = 0U;
+    uint32_t listIdxBase = 0U;
+    DkResHandle boundTexture = 0U;
+    bool scissorBound = false;
+    UiRect lastScissor{};
+
+    for (const ImDrawList* list : data->CmdLists) {
+        if (list == nullptr || list->VtxBuffer.Size <= 0 || list->IdxBuffer.Size <= 0) {
+            continue;
+        }
+        const uint32_t vtxCount = static_cast<uint32_t>(list->VtxBuffer.Size);
+        const uint32_t idxCount = static_cast<uint32_t>(list->IdxBuffer.Size);
+        std::memcpy(vtxDst + listVtxBase, list->VtxBuffer.Data, static_cast<size_t>(vtxCount) * sizeof(ImDrawVert));
+        std::memcpy(idxDst + listIdxBase, list->IdxBuffer.Data, static_cast<size_t>(idxCount) * sizeof(ImDrawIdx));
+
+        for (const ImDrawCmd& command : list->CmdBuffer) {
+            if (command.UserCallback != nullptr || command.ElemCount == 0U) {
+                continue;
+            }
+            const auto texture = (uintptr_t)command.GetTexID();
+            if (texture != 0U && texture != mImGuiFontTexture) {
+                continue;
+            }
+            if (command.IdxOffset > idxCount || command.ElemCount > idxCount - command.IdxOffset ||
+                command.VtxOffset >= vtxCount) {
+                continue;
+            }
+            const UiRect scissor =
+                ImGuiClipToScissor(command.ClipRect.x * scaleX, command.ClipRect.y * scaleY,
+                                   command.ClipRect.z * scaleX, command.ClipRect.w * scaleY,
+                                   data->DisplayPos.x * scaleX, data->DisplayPos.y * scaleY, width, height);
+            if (scissor.Width == 0U || scissor.Height == 0U) {
+                continue;
+            }
+            if (boundTexture != atlasHandle) {
+                dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, atlasHandle);
+                boundTexture = atlasHandle;
+            }
+            if (!scissorBound || !(lastScissor == scissor)) {
+                const DkScissor dkScissor = {scissor.X, scissor.Y, scissor.Width, scissor.Height};
+                dkCmdBufSetScissors(cmd, 0, &dkScissor, 1);
+                lastScissor = scissor;
+                scissorBound = true;
+            }
+            const uint32_t firstIndex = listIdxBase + command.IdxOffset;
+            const int32_t vertexOffset = static_cast<int32_t>(listVtxBase + command.VtxOffset);
+            dkCmdBufDrawIndexed(cmd, DkPrimitive_Triangles, command.ElemCount, 1U, firstIndex, vertexOffset, 0U);
+            ++mCounters.ImGuiCommands;
+        }
+        listVtxBase += vtxCount;
+        listIdxBase += idxCount;
+    }
+
+    const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+    mDrawState.Reset();
+    mDrawState.ViewportSwizzleSet = swizzleSet;
+    mDevice.Checkpoint("imgui", totalIdx, atlas->second.ImageSlot);
 }
 
 void GfxRenderingAPIDeko3d::LogUiCounters(const char* when) {

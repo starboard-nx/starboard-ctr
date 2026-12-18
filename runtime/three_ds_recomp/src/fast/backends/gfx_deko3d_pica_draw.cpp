@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -193,7 +194,12 @@ void GfxRenderingAPIDeko3d::InitPica() {
         break;
     }
     if (const auto drop = ReadFirstLine(SwitchPath("config/deko3d_alpha_zero_drop"))) {
-        mAlphaZeroDrop = drop->empty() || (*drop)[0] != '0';
+        mAlphaZeroDrop = Deko3d::ResolveDeko3dAlphaZeroDrop(true, *drop);
+    } else if (const char* envDrop = std::getenv("SM3DL_GL_ALPHA_ZERO_DROP");
+               envDrop != nullptr && *envDrop != '\0') {
+        mAlphaZeroDrop = Deko3d::ResolveDeko3dAlphaZeroDrop(true, envDrop);
+    } else {
+        mAlphaZeroDrop = Deko3d::ResolveDeko3dAlphaZeroDrop(false, {});
     }
     {
         // ReadFirstLine gives nothing for an empty file (the switches above

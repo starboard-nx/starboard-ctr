@@ -6,11 +6,12 @@
 // folder backend (save and extdata); with NativeA32CtrFilesystem the request
 // is a named failure.
 //
-// The directory is read again on each Read, in name order, and FileOffset
-// holds how many entries were already delivered: the savestate only needs the
-// path and the cursor. Save journal files (sm3dl_native_a32_ctr_save_safety.h)
-// belong to the host and do not appear; the size is that of the journal's
-// active file, the same one that File:GetSize returns.
+// The directory is snapshotted once in name order when opened (or lazily on the
+// first Read after a savestate restore), and FileOffset holds how many entries
+// were already delivered: the savestate only needs the path and the cursor.
+// Save journal files (sm3dl_native_a32_ctr_save_safety.h) belong to the host
+// and do not appear; the size is that of the journal's active file (including
+// RAM-coalesced writes), the same one that File:GetSize returns.
 
 #include "sm3dl_native_a32_ctr_host.h"
 
@@ -36,6 +37,18 @@ struct DirectoryEntry {
     uint64_t Size = 0;
 };
 
+class DirectorySnapshotBackend final : public NativeA32CtrFile {
+  public:
+    explicit DirectorySnapshotBackend(std::vector<DirectoryEntry> entries)
+        : Entries(std::move(entries)) {}
+    bool Read(uint64_t, std::span<uint8_t>, uint32_t*) override { return false; }
+    bool Write(uint64_t, std::span<const uint8_t>, uint32_t*) override { return false; }
+    bool Resize(uint64_t) override { return false; }
+    uint64_t Size() const noexcept override { return Entries.size(); }
+
+    std::vector<DirectoryEntry> Entries;
+};
+
 bool IsSaveJournalName(std::string_view name) {
     for (const auto suffix : {kCtrSaveJournalTemporarySuffix, kCtrSaveJournalCommittedSuffix,
                               kCtrSaveJournalPreviousSuffix}) {
@@ -58,9 +71,12 @@ std::vector<DirectoryEntry> ListDirectory(const std::filesystem::path& directory
         DirectoryEntry entry{name, std::filesystem::is_directory(status), 0U};
         if (!entry.Directory) {
             if (!std::filesystem::is_regular_file(status)) continue;
-            const auto active = journal != nullptr ? journal->ActivePath(it->path()) : it->path();
-            entry.Size = std::filesystem::file_size(active, typeError);
-            if (typeError) continue;
+            if (journal != nullptr) {
+                if (!journal->FileSize(it->path(), &entry.Size)) continue;
+            } else {
+                entry.Size = std::filesystem::file_size(it->path(), typeError);
+                if (typeError) continue;
+            }
         }
         entries.push_back(std::move(entry));
     }
@@ -175,6 +191,14 @@ NativeA32HostResult NativeA32CtrHostServices::OpenFsDirectory(
                 directory->Type = std::string(kFsDirectoryType);
                 directory->FilePath = target;
                 directory->FileOffset = 0;
+                auto* journal = archive->Id == kFsSaveDataArchiveId ? SaveJournal() : nullptr;
+                if (journal != nullptr &&
+                    journal->Directory() != CtrLexicalDirectory(target) &&
+                    !journal->Covers(target)) {
+                    journal = nullptr;
+                }
+                directory->FileBackend =
+                    std::make_shared<DirectorySnapshotBackend>(ListDirectory(target, journal));
                 session = CreateHandle(directory);
                 result = kResultSuccess;
             } else {
@@ -310,6 +334,11 @@ NativeA32HostResult NativeA32CtrHostServices::DeleteFsDirectory(
             } else {
                 std::error_code removeError;
                 const bool removed = std::filesystem::remove(target, removeError);
+                if (removed && !removeError && archive->Id == kFsSaveDataArchiveId) {
+                    if (auto* journal = SaveJournal(); journal != nullptr) {
+                        journal->InvalidateUnder(target);
+                    }
+                }
                 result = removed && !removeError ? kResultSuccess : kFsDirectoryNotEmpty;
             }
         }
@@ -401,6 +430,9 @@ NativeA32HostResult NativeA32CtrHostServices::RenameFsFile(
             } else {
                 std::error_code renameError;
                 std::filesystem::rename(source, destination, renameError);
+                if (!renameError && journal != nullptr) {
+                    journal->NotifyFileRenamed(source, destination);
+                }
                 result = renameError ? kFsCommandNotAllowed : kResultSuccess;
             }
         }
@@ -432,6 +464,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleDirectoryRequest(
             !memory.Write32(commandBuffer + 4U, kResultSuccess)) {
             return {NativeA32HostAction::Fault, std::nullopt, 0U, "Directory:Close reply write failed"};
         }
+        directory.FileBackend.reset();
         directory.FileClosed = true;
         state.r[0] = kResultSuccess;
         event.Name += ":Directory:Close";
@@ -457,12 +490,17 @@ NativeA32HostResult NativeA32CtrHostServices::HandleDirectoryRequest(
         return FailFsRequest(state, memory, commandBuffer, sessionType, event,
                              kInvalidBufferDescriptor, "directory-read-buffer");
     }
-    auto* journal = SaveJournal();
-    // Covers() is only for what lies inside the save; the root also belongs to it.
-    if (journal != nullptr && journal->Directory() != CtrLexicalDirectory(directory.FilePath) &&
-        !journal->Covers(directory.FilePath))
-        journal = nullptr;
-    const auto entries = ListDirectory(directory.FilePath, journal);
+    if (!directory.FileBackend) {
+        auto* journal = SaveJournal();
+        // Covers() is only for what lies inside the save; the root also belongs to it.
+        if (journal != nullptr && journal->Directory() != CtrLexicalDirectory(directory.FilePath) &&
+            !journal->Covers(directory.FilePath))
+            journal = nullptr;
+        directory.FileBackend = std::make_shared<DirectorySnapshotBackend>(
+            ListDirectory(directory.FilePath, journal));
+    }
+    const auto& entries =
+        static_cast<const DirectorySnapshotBackend*>(directory.FileBackend.get())->Entries;
     uint32_t read = 0;
     for (uint64_t index = directory.FileOffset; index < entries.size() && read < count; ++index, ++read) {
         const auto raw = EncodeEntry(entries[index]);

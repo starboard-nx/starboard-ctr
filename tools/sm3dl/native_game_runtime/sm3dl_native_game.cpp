@@ -51,8 +51,11 @@
 #include <switch.h>
 #include "sm3dl_exception_selftest.h"
 #include "sm3dl_switch_clocks.h"
+#include "sm3dl_switch_elf_loader.h"
 #include "sm3dl_switch_shader_precompile.h"
+#include "sm3dl_whole_aot_asm_helpers.h"
 #include "sm3dl_whole_aot_gcov.h"
+#include "ctr_yaz0_hle.h"
 #if defined(SM3DL_ENABLE_SWITCH_UPDATER)
 #include "sm3dl_native_settings_menu_runtime.h"
 #endif
@@ -609,6 +612,58 @@ int main(int argc, char** argv) {
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
 #if defined(__SWITCH__)
         Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("loading_title_plugin");
+#if defined(__aarch64__) && defined(__ELF__)
+        {
+            bool nativeYaz0Enabled = true;
+            if (std::ifstream cfg(titleId.SwitchPath("config/native_yaz0")); cfg) {
+                std::string text;
+                std::getline(cfg, text);
+                if (!text.empty() && (text[0] == '0' || text[0] == 'n' || text[0] == 'N' ||
+                                      text[0] == 'f' || text[0] == 'F')) {
+                    nativeYaz0Enabled = false;
+                }
+            }
+            if (nativeYaz0Enabled) {
+                const std::filesystem::path gameDir =
+                    launch.A32ProcessManifestPath.empty()
+                        ? std::filesystem::path(titleId.SwitchPath("game"))
+                        : launch.A32ProcessManifestPath.parent_path();
+                const std::filesystem::path codeBinPath = gameDir / "code.bin";
+                std::ifstream codeFile(codeBinPath, std::ios::binary | std::ios::ate);
+                if (codeFile) {
+                    const std::streamoff sz = codeFile.tellg();
+                    if (sz > 0 && sz <= 32 * 1024 * 1024) {
+                        codeFile.seekg(0, std::ios::beg);
+                        std::vector<uint8_t> codeBytes(static_cast<size_t>(sz));
+                        if (codeFile.read(reinterpret_cast<char*>(codeBytes.data()), sz)) {
+                            Sm3dlNativeGame::CtrYaz0Functions yaz0Fns{};
+                            Sm3dlNativeGame::FindCtrYaz0Functions(0x00100000U, codeBytes, yaz0Fns);
+                            if (yaz0Fns.Any()) {
+                                std::vector<Sm3dlNativeGame::SwitchElfAotProloguePatch> patches;
+                                if (yaz0Fns.DecompPc != 0U) {
+                                    patches.push_back({yaz0Fns.DecompPc,
+                                                       reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_decomp_entry),
+                                                       "yaz0_decomp"});
+                                }
+                                if (yaz0Fns.StreamDecompPc != 0U) {
+                                    patches.push_back({yaz0Fns.StreamDecompPc,
+                                                       reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_stream_entry),
+                                                       "yaz0_stream_decomp"});
+                                }
+                                Sm3dlNativeGame::SetSwitchElfAotProloguePatches(patches);
+                                std::fprintf(stderr,
+                                             "SM3DL_NATIVE_YAZ0 discovered decomp=0x%08X streamDecomp=0x%08X\n",
+                                             yaz0Fns.DecompPc, yaz0Fns.StreamDecompPc);
+                            }
+                        }
+                    }
+                }
+            } else {
+                Sm3dlNativeGame::SetSwitchElfAotProloguePatches({});
+                std::fprintf(stderr, "SM3DL_NATIVE_YAZ0 disabled by config/native_yaz0\n");
+            }
+        }
+#endif
 #endif
         if (!Sm3dlNativeGame::Sm3dlWholeAotPluginV2Available()) {
             const std::string& detail = Sm3dlNativeGame::SwitchTitlePluginLoadError();

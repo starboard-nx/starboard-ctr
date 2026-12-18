@@ -1,4 +1,5 @@
 #include "ctr_layered_romfs.h"
+#include "sm3dl_native_a32_ctr_host_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -1056,6 +1057,74 @@ void TestChainedPatchesAcrossModsAndBadConfig() {
             "Malformed mods.json returns nullptr with error");
 }
 
+void TestBaseRomFsUsesCachedCoalescedBacking() {
+    TempDirGuard tmp("cached_backing");
+    const auto bigBaseA = MakePattern(160U * 1024U + 37U, 0x21U);    // spans 3 x 64 KiB blocks
+    const auto bigBaseB = MakePattern(100U * 1024U + 19U, 0x63U);    // spans 2 more blocks
+    const auto baseOverride = MakePattern(64U, 0x99U);
+    const auto modOverride = MakePattern(96U, 0x42U);
+
+    SyntheticRomFsBuilder builder;
+    builder.AddFile("Assets/big_a.bin", bigBaseA);
+    builder.AddFile("Assets/big_b.bin", bigBaseB);
+    builder.AddFile("Assets/override_me.bin", baseOverride);
+
+    const auto romfsPath = tmp.Path / "base_large.romfs";
+    WriteBytes(romfsPath, builder.Build(/*wrapIvfc=*/true));
+
+    const auto modsDir = tmp.Path / "mods";
+    WriteBytes(modsDir / "01_mod" / "romfs" / "Assets" / "override_me.bin", modOverride);
+
+    // 1. Default path-based build auto-wraps base image with CtrRomFsBlockCache.
+    std::string err;
+    auto pathLayered = Sm3dlNativeGame::DiscoverAndBuildCtrLayeredRomFs(
+        romfsPath, 0U, 0U, modsDir, {}, &err);
+    Require(pathLayered != nullptr && err.empty(),
+            "Layered RomFS build over large base image failed");
+    {
+        Level3RomFsVerifier v(*pathLayered);
+        Require(v.ReadVerified("Assets/big_a.bin") == bigBaseA,
+                "Path-backed layered RomFS big_a.bin mismatch");
+        Require(v.ReadVerified("Assets/big_b.bin") == bigBaseB,
+                "Path-backed layered RomFS big_b.bin mismatch");
+        Require(v.ReadVerified("Assets/override_me.bin") == modOverride,
+                "Path-backed layered RomFS override_me.bin mismatch");
+        // Second pass exercises pure cache hits across all base extents.
+        Require(v.ReadByHash("Assets/big_a.bin") == bigBaseA &&
+                    v.ReadByHash("Assets/big_b.bin") == bigBaseB,
+                "Repeated cached reads through layered RomFS mismatched");
+    }
+
+    // 2. Explicit CtrRomFsBlockCache verifies coalesced reads + zero-I/O cache hits.
+    auto blockCache = std::make_shared<Sm3dlNativeGame::CtrRomFsBlockCache>(romfsPath);
+    Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts;
+    opts.BaseRomFsPath = romfsPath;
+    opts.BaseRomFsFile = Sm3dlNativeGame::WrapCtrRomFsBackingFile(blockCache);
+    opts.ModsDirectory = modsDir;
+    Require(opts.BaseRomFsFile != nullptr, "WrapCtrRomFsBackingFile failed");
+    auto discovered = Sm3dlNativeGame::DiscoverAndBuildCtrMods(opts, &err);
+    Require(discovered.RomFs != nullptr && err.empty(),
+            "DiscoverAndBuildCtrMods with wrapped CtrRomFsBlockCache failed");
+
+    Level3RomFsVerifier verifier(*discovered.RomFs);
+    const uint64_t readsBeforeBigA = blockCache->StreamReadCallCount();
+    const auto gotBigA = verifier.ReadByHash("Assets/big_a.bin");
+    Require(gotBigA.has_value() && *gotBigA == bigBaseA,
+            "Wrapped cached layered RomFS big_a.bin mismatch");
+    const uint64_t readsAfterBigA = blockCache->StreamReadCallCount();
+    Require(readsAfterBigA <= readsBeforeBigA + 1U,
+            "Multi-block base RomFS read through CtrLayeredRomFs was not coalesced");
+
+    // Repeated reads of big_a.bin must hit the block cache with 0 extra disk reads.
+    for (int pass = 0; pass < 3; ++pass) {
+        const auto repeat = verifier.ReadVerified("Assets/big_a.bin");
+        Require(repeat.has_value() && *repeat == bigBaseA,
+                "Repeated wrapped cached read mismatch");
+    }
+    Require(blockCache->StreamReadCallCount() == readsAfterBigA,
+            "Repeated base RomFS reads through CtrLayeredRomFs bypassed the block cache");
+}
+
 } // namespace
 
 int main() {
@@ -1066,6 +1135,7 @@ int main() {
     TestHostFileLruCacheEviction();
     TestDeleteOnlyModDoesNotBypass();
     TestChainedPatchesAcrossModsAndBadConfig();
+    TestBaseRomFsUsesCachedCoalescedBacking();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "ctr_layered_romfs_tests: %d failure(s)\n", gFailures);

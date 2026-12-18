@@ -830,6 +830,205 @@ uintptr_t LookupAArch64ElfExport(const SwitchElfLayout& layout,
         layout.TotalMemorySize, runtimeLoadBias, symbolName);
 }
 
+namespace {
+
+inline uint32_t ReadPatchLe32(const uint8_t* p) noexcept {
+    uint32_t v = 0U;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline uint64_t ReadPatchLe64(const uint8_t* p) noexcept {
+    uint64_t v = 0U;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline void WritePatchLe32(uint8_t* p, uint32_t v) noexcept {
+    std::memcpy(p, &v, sizeof(v));
+}
+
+inline void WritePatchLe64(uint8_t* p, uint64_t v) noexcept {
+    std::memcpy(p, &v, sizeof(v));
+}
+
+std::mutex gPendingProloguePatchMutex;
+std::vector<SwitchElfAotProloguePatch> gPendingProloguePatches;
+
+} // namespace
+
+void SetSwitchElfAotProloguePatches(std::span<const SwitchElfAotProloguePatch> patches) {
+    std::lock_guard<std::mutex> lock(gPendingProloguePatchMutex);
+    gPendingProloguePatches.assign(patches.begin(), patches.end());
+}
+
+size_t ApplySwitchElfAotProloguePatches(
+    std::span<uint8_t> materializedImage,
+    uintptr_t runtimeLoadBias,
+    uint64_t queryExportOffset,
+    std::span<const SwitchElfAotProloguePatch> patches) noexcept {
+    constexpr uint32_t kRustPluginAbiV1 = 1U;
+    constexpr uint32_t kRustPluginStructSize = 160U;
+    if (patches.empty() || queryExportOffset + 32U > materializedImage.size() ||
+        (queryExportOffset & 3U) != 0U) {
+        return 0U;
+    }
+
+    // Decode `adrp x0, ...; add x0, x0, ...` in `sm3dl_title_rust_aot_query`
+    // to locate the Sm3dlRustAotPluginV1 descriptor without executing plugin code.
+    uint64_t descOffset = 0U;
+    for (uint32_t idx = 0U; idx + 1U < 8U; ++idx) {
+        const uint32_t w = ReadPatchLe32(materializedImage.data() + queryExportOffset + idx * 4U);
+        if ((w & 0x9F00001FU) == 0x90000000U) { // ADRP x0, #imm
+            const uint32_t immlo = (w >> 29U) & 3U;
+            const uint32_t immhi = (w >> 5U) & 0x7FFFFU;
+            int64_t imm = static_cast<int64_t>((immhi << 2U) | immlo);
+            if ((imm & (1LL << 20U)) != 0) {
+                imm -= (1LL << 21U);
+            }
+            const int64_t page =
+                static_cast<int64_t>((queryExportOffset + idx * 4U) & ~uint64_t{0xFFFU}) +
+                (imm << 12U);
+            const uint32_t nw = ReadPatchLe32(materializedImage.data() + queryExportOffset + (idx + 1U) * 4U);
+            if ((nw & 0xFFC003FFU) == 0x91000000U) { // ADD x0, x0, #imm12
+                const uint64_t addImm = (nw >> 10U) & 0xFFFU;
+                const int64_t target = page + static_cast<int64_t>(addImm);
+                if (target > 0 &&
+                    static_cast<uint64_t>(target) + kRustPluginStructSize <= materializedImage.size()) {
+                    descOffset = static_cast<uint64_t>(target);
+                }
+                break;
+            }
+        }
+    }
+    if (descOffset == 0U) {
+        return 0U;
+    }
+
+    const uint8_t* const desc = materializedImage.data() + descOffset;
+    const uint32_t abiVersion = ReadPatchLe32(desc + 0U);
+    const uint32_t structSize = ReadPatchLe32(desc + 4U);
+    const uint32_t dispatchPageShift = ReadPatchLe32(desc + 20U);
+    const uint32_t dispatchBasePage = ReadPatchLe32(desc + 24U);
+    const uint32_t dispatchLastPage = ReadPatchLe32(desc + 28U);
+    const uint64_t dispPtr = ReadPatchLe64(desc + 56U);
+    const uint64_t pagePtr = ReadPatchLe64(desc + 64U);
+    const uint64_t pageCount = ReadPatchLe64(desc + 72U);
+
+    if (abiVersion != kRustPluginAbiV1 || structSize < kRustPluginStructSize ||
+        dispatchPageShift >= 32U || pageCount < 2U) {
+        return 0U;
+    }
+    const uint64_t biasU64 = static_cast<uint64_t>(runtimeLoadBias);
+    if (dispPtr < biasU64 || pagePtr < biasU64) {
+        return 0U;
+    }
+    const uint64_t dispOff = dispPtr - biasU64;
+    const uint64_t pageOff = pagePtr - biasU64;
+    const uint64_t pageBytes = pageCount * sizeof(uint32_t);
+    if (pageOff > materializedImage.size() || pageBytes > materializedImage.size() - pageOff) {
+        return 0U;
+    }
+    const uint32_t totalEntries =
+        ReadPatchLe32(materializedImage.data() + pageOff + (pageCount - 1U) * sizeof(uint32_t));
+    const uint64_t dispBytes = static_cast<uint64_t>(totalEntries) * 12U;
+    if (dispOff > materializedImage.size() || dispBytes > materializedImage.size() - dispOff) {
+        return 0U;
+    }
+
+    const auto findDispatchEntry = [&](uint32_t pc, uint32_t& outOwner, uint32_t& outExecOff) noexcept -> bool {
+        const uint32_t page = pc >> dispatchPageShift;
+        if (page < dispatchBasePage || page > dispatchLastPage) {
+            return false;
+        }
+        const uint64_t pageIdx = static_cast<uint64_t>(page - dispatchBasePage);
+        if (pageIdx + 1U >= pageCount) {
+            return false;
+        }
+        const uint32_t lo = ReadPatchLe32(materializedImage.data() + pageOff + pageIdx * sizeof(uint32_t));
+        const uint32_t hi = ReadPatchLe32(materializedImage.data() + pageOff + (pageIdx + 1U) * sizeof(uint32_t));
+        if (lo > hi || hi > totalEntries) {
+            return false;
+        }
+        uint32_t l = lo;
+        uint32_t r = hi;
+        while (l < r) {
+            const uint32_t mid = l + ((r - l) >> 1U);
+            const uint8_t* const ep = materializedImage.data() + dispOff + static_cast<uint64_t>(mid) * 12U;
+            const uint32_t entryPc = ReadPatchLe32(ep + 0U);
+            if (entryPc < pc) {
+                l = mid + 1U;
+            } else if (entryPc > pc) {
+                r = mid;
+            } else {
+                outOwner = ReadPatchLe32(ep + 4U);
+                outExecOff = ReadPatchLe32(ep + 8U);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    size_t applied = 0U;
+    for (const SwitchElfAotProloguePatch& patch : patches) {
+        if (patch.GuestPc == 0U || patch.TargetHostAddress == 0U) {
+            continue;
+        }
+        uint32_t ownerEntry = 0U;
+        uint32_t execOff = 0U;
+        if (!findDispatchEntry(patch.GuestPc, ownerEntry, execOff) || ownerEntry != patch.GuestPc) {
+            continue;
+        }
+        const uint64_t fnOff = execOff;
+        if ((fnOff & 3U) != 0U || fnOff + 64U > materializedImage.size()) {
+            continue;
+        }
+        const auto fnWord = [&](uint32_t idx) noexcept -> uint32_t {
+            return ReadPatchLe32(materializedImage.data() + fnOff + static_cast<uint64_t>(idx) * 4U);
+        };
+        // Strict AArch64 fast-ABI prologue check:
+        //   +0: stp x23, x24, [sp, #-48]! (0xA9BD63F7)
+        //   +4: stp x25, x26, [sp, #16]   (0xA9016BF9)
+        //   +8: stp x27, x28, [sp, #32]   (0xA90273FB)
+        if (fnWord(0U) != 0xA9BD63F7U ||
+            fnWord(1U) != 0xA9016BF9U ||
+            fnWord(2U) != 0xA90273FBU) {
+            continue;
+        }
+        // Locate `tbnz w0, #0, <resume_disp>` within words [3..12].
+        uint32_t tbnzIdx = 0U;
+        for (uint32_t idx = 3U; idx <= 12U; ++idx) {
+            if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
+                tbnzIdx = idx;
+                break;
+            }
+        }
+        if (tbnzIdx == 0U || fnOff + static_cast<uint64_t>(tbnzIdx + 5U) * 4U > materializedImage.size()) {
+            continue;
+        }
+        // Verify exact non-loop entry sequence right after `tbnz`:
+        //   +4:  ldur x3, [x22, #-32]  (0xF85E02C3)
+        //   +8:  cbz  w4, <blim>       ((w & 0xFF00001F) == 0x34000004)
+        //   +12: sub  w4, w4, #1       (0x51000484)
+        if (fnWord(tbnzIdx + 1U) != 0xF85E02C3U ||
+            (fnWord(tbnzIdx + 2U) & 0xFF00001FU) != 0x34000004U ||
+            fnWord(tbnzIdx + 3U) != 0x51000484U) {
+            continue;
+        }
+        // Emit 16-byte trampoline at `tbnz_off + 4` so mid-function resume (`w0 != 0`)
+        // continues executing original compiled code untouched:
+        //   ldr x16, #8            (0x58000050)
+        //   br  x16                (0xD61F0200)
+        //   .quad TargetHostAddress
+        uint8_t* const site = materializedImage.data() + fnOff + static_cast<uint64_t>(tbnzIdx + 1U) * 4U;
+        WritePatchLe32(site + 0U, 0x58000050U);
+        WritePatchLe32(site + 4U, 0xD61F0200U);
+        WritePatchLe64(site + 8U, static_cast<uint64_t>(patch.TargetHostAddress));
+        ++applied;
+    }
+    return applied;
+}
+
 #if defined(__SWITCH__)
 namespace {
 
@@ -1457,6 +1656,25 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
         return false;
     }
     copySymbolTables(backingSpan, symCopy, strCopy);
+
+    {
+        std::vector<SwitchElfAotProloguePatch> pendingPatches;
+        {
+            std::lock_guard<std::mutex> lock(gPendingProloguePatchMutex);
+            pendingPatches = gPendingProloguePatches;
+        }
+        if (!pendingPatches.empty()) {
+            const uintptr_t queryAddr =
+                LookupAArch64ElfExport(layout, backingSpan, loadBias, "sm3dl_title_rust_aot_query");
+            if (queryAddr >= loadBias) {
+                const uint64_t queryOff = static_cast<uint64_t>(queryAddr - loadBias);
+                const size_t applied =
+                    ApplySwitchElfAotProloguePatches(backingSpan, loadBias, queryOff, pendingPatches);
+                std::fprintf(stderr, "SM3DL_SWITCH_ELF applied %zu/%zu native AOT prologue patches\n",
+                             applied, pendingPatches.size());
+            }
+        }
+    }
 
     bool mappedProcessCodeMem = false;
     if (hasProcessCodeMem) {

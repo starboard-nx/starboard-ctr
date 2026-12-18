@@ -3,6 +3,7 @@
 #include "gfx_deko3d_shaders.h"
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_compile_order.h"
+#include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/pica_ab_cycle.h"
 
@@ -42,10 +43,29 @@ std::string CompiledPath(uint64_t key) {
     return CompiledDirectory() + name;
 }
 
+// In-memory preload cache for shadercache/compiled/*.dksh (capped at 24 MiB) so
+// runtime first-draw shader loads hit RAM without synchronous microSD stalls.
+CompiledDkshRamCache gCompiledRamCache;
+
+[[maybe_unused]] bool IsHexKeyPrefix(std::string_view text) noexcept {
+    if (text.size() != 16U) {
+        return false;
+    }
+    for (const char c : text) {
+        const bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!isHex) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::vector<uint8_t> ReadWholeFile(const std::string& path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return {};
-    std::vector<uint8_t> bytes(static_cast<size_t>(file.tellg()));
+    const auto size = file.tellg();
+    if (size <= 0) return {};
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
     file.seekg(0);
     if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) return {};
     return bytes;
@@ -53,12 +73,12 @@ std::vector<uint8_t> ReadWholeFile(const std::string& path) {
 
 // Written under a temporary name and renamed, so a stop while writing never
 // leaves a short file that would be read as a shader.
-void WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
+bool WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
     const std::string path = CompiledPath(key);
     const std::string temporary = path + ".tmp";
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-        if (!file) return;
+        if (!file) return false;
         file.write(reinterpret_cast<const char*>(dksh.data()), static_cast<std::streamsize>(dksh.size()));
         // The last bytes reach the card at close: a full card fails there,
         // and a short file must never be renamed into place.
@@ -66,7 +86,7 @@ void WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
         if (!file) {
             std::error_code removeError;
             std::filesystem::remove(temporary, removeError);
-            return;
+            return false;
         }
     }
     std::error_code error;
@@ -83,7 +103,9 @@ void WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
     if (error) {
         std::error_code removeError;
         std::filesystem::remove(temporary, removeError);
+        return false;
     }
+    return true;
 }
 
 void LoadPack(const char* path, ShaderPackIndex& pack) {
@@ -208,6 +230,7 @@ bool ShaderStore::Init(Device& device) {
         mCompileMostAwaitedFirst = !(word == "fifo" || word == "0");
     }
     Log("shaders: compile order %s", mCompileMostAwaitedFirst ? "most awaited first" : "first in, first out");
+    gCompiledRamCache.Clear();
     if (mCompileEnabled) {
         const std::string compiledDir = CompiledDirectory();
         std::error_code error;
@@ -217,6 +240,10 @@ bool ShaderStore::Init(Device& device) {
             Log("shaders: compiler %s: removed %zu stages another compiler made", SM3DL_UAM_IDENTITY, reset.Removed);
         }
 #endif
+        const auto preloadStart = std::chrono::steady_clock::now();
+        size_t preloadedCount = 0U;
+        size_t preloadedBytes = 0U;
+        const size_t maxPreloadBytes = gCompiledRamCache.MaxBytes();
         std::vector<std::filesystem::path> leftovers;
         for (const auto& entry : std::filesystem::directory_iterator(compiledDir, error)) {
             const std::string name = entry.path().filename().string();
@@ -226,8 +253,25 @@ bool ShaderStore::Init(Device& device) {
                 leftovers.push_back(entry.path());
                 continue;
             }
-            if (name.size() != 21U || name.substr(16) != ".dksh") continue;
-            mCachedKeys.insert(std::strtoull(name.substr(0, 16).c_str(), nullptr, 16));
+            if (name.size() != 21U || name.substr(16) != ".dksh" || !IsHexKeyPrefix(std::string_view(name).substr(0, 16))) {
+                continue;
+            }
+            const uint64_t key = std::strtoull(name.substr(0, 16).c_str(), nullptr, 16);
+            mCachedKeys.insert(key);
+            if (preloadedBytes < maxPreloadBytes) {
+                std::error_code sizeError;
+                const uintmax_t fileBytes = entry.file_size(sizeError);
+                const bool sizeFits =
+                    sizeError || (fileBytes > 0U && fileBytes <= maxPreloadBytes - preloadedBytes);
+                if (sizeFits) {
+                    std::vector<uint8_t> bytes = ReadWholeFile(entry.path().string());
+                    const size_t readBytes = bytes.size();
+                    if (!bytes.empty() && gCompiledRamCache.Put(key, std::move(bytes))) {
+                        ++preloadedCount;
+                        preloadedBytes += readBytes;
+                    }
+                }
+            }
         }
         for (const auto& leftover : leftovers) {
             std::error_code removeError;
@@ -235,6 +279,12 @@ bool ShaderStore::Init(Device& device) {
         }
         if (!leftovers.empty()) {
             Log("shaders: removed %zu unfinished cache files", leftovers.size());
+        }
+        if (preloadedCount != 0U) {
+            const double preloadMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preloadStart).count();
+            Log("shaders: preloaded %zu/%zu cached stages into RAM (%.2f MiB) in %.0f ms", preloadedCount,
+                mCachedKeys.size(), static_cast<double>(preloadedBytes) / (1024.0 * 1024.0), preloadMs);
         }
         auto* thread = new Thread{};
         // Priority 0x3B (the game's threads run at 0x2B-0x2E and Horizon does
@@ -291,6 +341,7 @@ void ShaderStore::Shutdown() noexcept {
         mWorkerStarted = false;
     }
 #endif
+    gCompiledRamCache.Clear();
     mLoaded.clear();
     if (mCode != nullptr) {
         dkMemBlockDestroy(mCode);
@@ -357,7 +408,10 @@ const DkShader* ShaderStore::CompileOrQueue(ShaderStage stage, uint64_t key, std
         waitLimitNs = kUnlimitedWaitNs;
     }
     if (mCachedKeys.count(key) != 0U) {
-        const std::vector<uint8_t> cached = ReadWholeFile(CompiledPath(key));
+        std::vector<uint8_t> cached;
+        if (!gCompiledRamCache.Take(key, cached)) {
+            cached = ReadWholeFile(CompiledPath(key));
+        }
         if (const DkShader* shader = cached.empty() ? nullptr : Load(key, cached); shader != nullptr) {
             ++mStats.CachedLoads;
             return shader;
@@ -618,7 +672,11 @@ void ShaderStore::CompileWorker() {
             }
         }
         if (doDiskWrite) {
-            WriteCompiled(diskWrite.Key, diskWrite.Dksh);
+            if (WriteCompiled(diskWrite.Key, diskWrite.Dksh)) {
+                gCompiledRamCache.Put(diskWrite.Key, std::move(diskWrite.Dksh));
+            } else {
+                gCompiledRamCache.Erase(diskWrite.Key);
+            }
             continue;
         }
         std::vector<uint8_t> dksh;

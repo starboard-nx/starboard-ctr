@@ -1,4 +1,5 @@
 #include "ctr_layered_romfs.h"
+#include "sm3dl_native_a32_ctr_host_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -349,6 +350,11 @@ struct BaseRomFsReader {
         if (ec) {
             SetError(error, "Cannot inspect base RomFS file size");
             return false;
+        }
+        File = CreateCachedCtrRomFsBackingFile(Path);
+        if (File != nullptr) {
+            TotalFileSize = File->Size();
+            return true;
         }
         Stream.open(Path, std::ios::binary);
         if (!Stream) {
@@ -1566,7 +1572,7 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
     // Assign 16-byte-aligned virtual extents and compact host paths / patched buffers.
     std::shared_ptr<CtrLayeredRomFs> instance(new CtrLayeredRomFs());
     instance->mBaseRomFsPath = options.BaseRomFsPath;
-    instance->mBaseRomFsFile = options.BaseRomFsFile;
+    instance->mBaseRomFsFile = baseReader.File;
     instance->mFingerprint = hasher.Hash;
     instance->mOverriddenFileCount = overriddenCount;
     instance->mAddedFileCount = addedCount;
@@ -1672,6 +1678,12 @@ bool CtrLayeredRomFs::ReadBaseRomFsBytes(uint64_t absoluteOffset,
                                          std::span<uint8_t> dst) {
     if (dst.empty()) {
         return true;
+    }
+    if (mBaseRomFsFile == nullptr && !mBaseRomFsPath.empty()) {
+        std::scoped_lock lock(mBaseStreamMutex);
+        if (mBaseRomFsFile == nullptr) {
+            mBaseRomFsFile = CreateCachedCtrRomFsBackingFile(mBaseRomFsPath);
+        }
     }
     if (mBaseRomFsFile != nullptr) {
         uint32_t returned = 0U;

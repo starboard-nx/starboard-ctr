@@ -50,7 +50,73 @@ bool ReadExtDataLowPath(NativeA32Memory& memory, uint32_t type, uint32_t size, u
            memory.Read32(address + 4U, low) && memory.Read32(address + 8U, high);
 }
 
+class CachedRomFsCtrFile final : public NativeA32CtrFile {
+  public:
+    CachedRomFsCtrFile(std::shared_ptr<CtrRomFsBlockCache> backing, uint64_t size)
+        : mBacking(std::move(backing)), mSize(size) {}
+
+    bool Read(uint64_t offset, std::span<uint8_t> destination,
+              uint32_t* returnedSize) override {
+        if (returnedSize != nullptr) {
+            *returnedSize = 0U;
+        }
+        if (!mBacking) {
+            return false;
+        }
+        if (offset >= mSize) {
+            return true;
+        }
+        const uint64_t available = mSize - offset;
+        const size_t toRead = static_cast<size_t>(
+            std::min<uint64_t>(destination.size(), available));
+        if (toRead == 0U) {
+            return true;
+        }
+        bool opened = false;
+        if (!mBacking->Read(offset, destination.first(toRead), &opened)) {
+            return false;
+        }
+        if (returnedSize != nullptr) {
+            *returnedSize = static_cast<uint32_t>(toRead);
+        }
+        return true;
+    }
+
+    bool Write(uint64_t, std::span<const uint8_t>,
+               uint32_t* writtenSize) override {
+        if (writtenSize != nullptr) {
+            *writtenSize = 0U;
+        }
+        return false;
+    }
+
+    bool Resize(uint64_t) override { return false; }
+
+    uint64_t Size() const noexcept override { return mSize; }
+
+  private:
+    std::shared_ptr<CtrRomFsBlockCache> mBacking;
+    uint64_t mSize = 0U;
+};
+
 } // namespace
+
+std::shared_ptr<NativeA32CtrFile>
+WrapCtrRomFsBackingFile(std::shared_ptr<CtrRomFsBlockCache> backing) {
+    if (!backing || !backing->EnsureOpen()) {
+        return nullptr;
+    }
+    const uint64_t fileSize = backing->FileSizeBytes();
+    return std::make_shared<CachedRomFsCtrFile>(std::move(backing), fileSize);
+}
+
+std::shared_ptr<NativeA32CtrFile>
+CreateCachedCtrRomFsBackingFile(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return nullptr;
+    }
+    return WrapCtrRomFsBackingFile(std::make_shared<CtrRomFsBlockCache>(path));
+}
 
 std::shared_ptr<NativeA32CtrHostServices::RomFsBackingFile>
 NativeA32CtrHostServices::SharedRomFsBacking(const std::filesystem::path& path) {
@@ -64,7 +130,8 @@ NativeA32CtrHostServices::SharedRomFsBacking(const std::filesystem::path& path) 
 
 CtrSaveJournal* NativeA32CtrHostServices::SaveJournal() {
     if (mConfig.Filesystem != nullptr || mConfig.SaveDataDirectory.empty()) return nullptr;
-    if (!mSaveJournal) {
+    const auto lexicalRoot = CtrLexicalDirectory(mConfig.SaveDataDirectory);
+    if (!mSaveJournal || mSaveJournal->Directory() != lexicalRoot) {
         mSaveJournal = std::make_shared<CtrSaveJournal>(mConfig.SaveDataDirectory);
         // First access to the save in this run (OpenArchive, OpenFile, I/O,
         // GetFormatInfo, savestate restore): finishes an interrupted swap
@@ -275,14 +342,18 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
     }
     const bool needsCurrentSize =
         event.Detail != kFileFlushRequest && event.Detail != kFileCloseRequest;
-    std::filesystem::path initialDiskPath;
     if (!romfs && needsCurrentSize) {
         if (file.FileBackend) {
             file.FileSize = file.FileBackend->Size();
+        } else if (journal != nullptr) {
+            uint64_t size = 0U;
+            if (!journal->FileSize(file.FilePath, &size)) {
+                return fail(kFsBackendFailure, "stat-failed");
+            }
+            file.FileSize = size;
         } else {
             std::error_code error;
-            initialDiskPath = diskPath();
-            const auto size = std::filesystem::file_size(initialDiskPath, error);
+            const auto size = std::filesystem::file_size(file.FilePath, error);
             if (error) return fail(kFsBackendFailure, "stat-failed");
             file.FileSize = size;
         }
@@ -329,53 +400,54 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             return fail(kFsOutOfRange, "offset-overflow", offset, length);
         }
         if (writing) {
-            std::vector<uint8_t> bytes(length);
-            if (length && !memory.ReadBytes(address, bytes)) {
+            std::array<uint8_t, 4096> stackWriteBuf{};
+            std::vector<uint8_t> heapWriteBuf;
+            std::span<uint8_t> writeStorage;
+            if (length <= stackWriteBuf.size()) {
+                writeStorage = std::span<uint8_t>(stackWriteBuf.data(), length);
+            } else {
+                heapWriteBuf.resize(length);
+                writeStorage = heapWriteBuf;
+            }
+            if (length && !memory.ReadBytes(address, writeStorage)) {
                 return fail(kInvalidBufferDescriptor, "source-read-failed", offset, length);
             }
+            const std::span<const uint8_t> writeBytes(writeStorage.data(), writeStorage.size());
             bool success = false;
             uint32_t written = 0U;
             if (file.FileBackend) {
-                success = file.FileBackend->Write(offset, bytes, &written) && written == length;
+                success = file.FileBackend->Write(offset, writeBytes, &written) && written == length;
                 if (success) file.FileSize = file.FileBackend->Size();
-            } else {
-                // A save write (journal != nullptr) is timed for the perf line (B35).
+            } else if (journal != nullptr) {
+                // SaveData writes coalesce in CtrSaveJournal's RAM mirror and
+                // commit atomically on Flush/Close/ControlArchive.
                 const auto saveWriteStart = std::chrono::steady_clock::now();
-                bool truncateTarget = false;
-                const std::optional<uint64_t> knownSize =
-                    (journal != nullptr && initialDiskPath == file.FilePath)
-                        ? std::optional<uint64_t>(file.FileSize)
-                        : std::nullopt;
-                if (journal != nullptr &&
-                    !journal->BeginWrite(file.FilePath, file.SaveJournalWriter,
-                                         offset == 0U ? std::optional<uint64_t>(length) : std::nullopt,
-                                         &truncateTarget, knownSize))
-                    return fail(kFsBackendFailure, "save-journal-begin-failed", offset, length);
-                const auto target = diskPath();
-                std::fstream stream(target, truncateTarget
-                                                ? (std::ios::binary | std::ios::out | std::ios::trunc)
-                                                : (std::ios::binary | std::ios::in | std::ios::out));
-                if (!truncateTarget) stream.seekp(static_cast<std::streamoff>(offset));
-                if (length) stream.write(reinterpret_cast<const char*>(bytes.data()), length);
-                // Each write reaches the file it targets before replying. For
-                // save files that is the journal copy (<name>.sm3dl-tmp);
-                // Flush/Close/ControlArchive swap it in. Extdata is direct.
+                uint64_t newSize = file.FileSize;
+                success = journal->WriteFile(file.FilePath, file.SaveJournalWriter,
+                                             offset, writeBytes, &newSize);
+                if (success) {
+                    file.FileSize = newSize;
+                    written = length;
+                }
+                RecordCtrSaveWrite(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - saveWriteStart)
+                        .count()));
+            } else {
+                // Non-journal folder archive (extdata / SDMC): write directly.
+                std::fstream stream(file.FilePath, std::ios::binary | std::ios::in | std::ios::out);
+                stream.seekp(static_cast<std::streamoff>(offset));
+                if (length) {
+                    stream.write(reinterpret_cast<const char*>(writeBytes.data()),
+                                 static_cast<std::streamsize>(length));
+                }
                 stream.flush();
-                // Take the resulting size from the open stream instead of an
-                // extra filesystem stat on the card (B35).
                 stream.seekp(0, std::ios::end);
                 const auto endPos = stream.tellp();
                 success = static_cast<bool>(stream) && endPos >= std::streampos(0);
                 stream.close();
                 success = success && !stream.fail();
                 if (success) { file.FileSize = static_cast<uint64_t>(endPos); written = length; }
-                if (!success && journal != nullptr) journal->MarkFailed(file.FilePath);
-                if (journal != nullptr) {
-                    RecordCtrSaveWrite(static_cast<uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - saveWriteStart)
-                            .count()));
-                }
             }
             if (!success) return fail(kFsBackendFailure, "backend-write-failed", offset, length);
             return reply(kFileWriteResponse, "Write", written, descriptor, address);
@@ -385,39 +457,74 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
         const uint32_t requested = romfs
             ? static_cast<uint32_t>(offset >= file.FileSize ? 0U :
                   std::min<uint64_t>(length, file.FileSize - offset)) : length;
-        std::vector<uint8_t> bytes(requested);
         uint32_t returned = 0U;
         bool success = false;
+        bool targetWriteFailed = false;
         const auto start = mConfig.ProfileRuntime && romfs ? RuntimeProfileClock::now()
                                                          : RuntimeProfileClock::time_point{};
         if (mConfig.ProfileRuntime && romfs) ++mRuntimeProfile.RomFsReadCalls;
-        if (file.FileBackend) {
-            success = file.FileBackend->Read(file.FileOffset + offset, bytes, &returned) &&
-                      returned <= requested;
-        } else if (romfs) {
+        if (!file.FileBackend && romfs) {
             if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
             bool opened = false;
-            success = file.RomFsBacking->Read(file.FileOffset + offset, bytes, &opened);
+            success = file.RomFsBacking->ReadWithSink(
+                file.FileOffset + offset, requested,
+                [&](size_t dstOffset, std::span<const uint8_t> chunk) {
+                    return memory.WriteBytes(address + static_cast<uint32_t>(dstOffset), chunk);
+                },
+                &opened, &targetWriteFailed);
             returned = success ? requested : 0U;
             if (mConfig.ProfileRuntime && opened) ++mRuntimeProfile.RomFsStreamOpenCalls;
+        } else if (!file.FileBackend && journal != nullptr) {
+            struct MemorySinkContext {
+                NativeA32Memory* Memory = nullptr;
+                uint32_t BaseAddress = 0U;
+            } sinkCtx{&memory, address};
+            const auto writeSink = [](void* rawCtx, size_t dstOffset,
+                                      std::span<const uint8_t> chunk) -> bool {
+                auto* ctx = static_cast<MemorySinkContext*>(rawCtx);
+                return ctx->Memory->WriteBytes(
+                    ctx->BaseAddress + static_cast<uint32_t>(dstOffset), chunk);
+            };
+            success = journal->ReadFile(file.FilePath, file.FileOffset + offset, requested,
+                                        writeSink, &sinkCtx, &returned, &targetWriteFailed);
         } else {
-            std::ifstream stream(diskPath(), std::ios::binary);
-            stream.seekg(static_cast<std::streamoff>(file.FileOffset + offset));
-            success = static_cast<bool>(stream);
-            if (success && requested) {
-                stream.read(reinterpret_cast<char*>(bytes.data()), requested);
-                returned = static_cast<uint32_t>(stream.gcount());
-                success = !stream.bad() && (stream.good() || stream.eof());
+            std::array<uint8_t, 4096> stackReadBuf{};
+            std::vector<uint8_t> heapReadBuf;
+            std::span<uint8_t> readStorage;
+            if (requested <= stackReadBuf.size()) {
+                readStorage = std::span<uint8_t>(stackReadBuf.data(), requested);
+            } else {
+                heapReadBuf.resize(requested);
+                readStorage = heapReadBuf;
+            }
+            if (file.FileBackend) {
+                success = file.FileBackend->Read(file.FileOffset + offset, readStorage, &returned) &&
+                          returned <= requested;
+            } else {
+                std::ifstream stream(diskPath(), std::ios::binary);
+                stream.seekg(static_cast<std::streamoff>(file.FileOffset + offset));
+                success = static_cast<bool>(stream);
+                if (success && requested) {
+                    stream.read(reinterpret_cast<char*>(readStorage.data()),
+                                static_cast<std::streamsize>(requested));
+                    returned = static_cast<uint32_t>(stream.gcount());
+                    success = !stream.bad() && (stream.good() || stream.eof());
+                }
+            }
+            if (success && returned != 0U &&
+                !memory.WriteBytes(address, std::span<const uint8_t>(readStorage.data(), returned))) {
+                targetWriteFailed = true;
+                success = false;
             }
         }
         if (mConfig.ProfileRuntime && romfs) {
             mRuntimeProfile.RomFsReadBytes += success ? returned : 0U;
             mRuntimeProfile.RomFsReadNanoseconds += RuntimeProfileElapsedNanoseconds(start);
         }
-        if (!success) return fail(kFsBackendFailure, "backend-read-failed", offset, length);
-        if (returned && !memory.WriteBytes(address, std::span<const uint8_t>(bytes.data(), returned))) {
+        if (targetWriteFailed) {
             return fail(kInvalidBufferDescriptor, "target-write-failed", offset, length);
         }
+        if (!success) return fail(kFsBackendFailure, "backend-read-failed", offset, length);
         return reply(kFileReadResponse, "Read", returned, descriptor, address);
     }
     if (event.Detail == kFileSetSizeRequest) {
@@ -429,12 +536,14 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
         if (size > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
             return fail(kFsOutOfRange, "size-overflow", 0U, size);
         bool resized = false;
-        if (file.FileBackend) resized = file.FileBackend->Resize(size);
-        else if (journal == nullptr || journal->BeginWrite(file.FilePath, file.SaveJournalWriter)) {
+        if (file.FileBackend) {
+            resized = file.FileBackend->Resize(size);
+        } else if (journal != nullptr) {
+            resized = journal->ResizeFile(file.FilePath, file.SaveJournalWriter, size);
+        } else {
             std::error_code error;
-            std::filesystem::resize_file(diskPath(), size, error);
+            std::filesystem::resize_file(file.FilePath, size, error);
             resized = !error;
-            if (!resized && journal != nullptr) journal->MarkFailed(file.FilePath);
         }
         if (!resized) return fail(kFsBackendFailure, "backend-resize-failed", 0U, size);
         file.FileSize = size;
@@ -569,10 +678,18 @@ std::optional<std::vector<uint8_t>> ReadCtrExeFsSection(const std::filesystem::p
     const auto filePath = directory / std::string(name);
     std::error_code error;
     if (!std::filesystem::is_regular_file(filePath, error) || error) return std::nullopt;
-    std::ifstream input(filePath, std::ios::binary);
+    std::ifstream input(filePath, std::ios::binary | std::ios::ate);
     if (!input) return std::nullopt;
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),
-                               std::istreambuf_iterator<char>());
+    const std::streampos endPos = input.tellg();
+    if (endPos < std::streampos(0)) return std::nullopt;
+    const size_t size = static_cast<size_t>(endPos);
+    std::vector<uint8_t> bytes(size);
+    input.seekg(0, std::ios::beg);
+    if (!input) return std::nullopt;
+    if (size > 0U && !input.read(reinterpret_cast<char*>(bytes.data()),
+                                 static_cast<std::streamsize>(size))) {
+        return std::nullopt;
+    }
     if (input.bad()) return std::nullopt;
     return bytes;
 }
@@ -916,7 +1033,14 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                         auto* journal = archive->Id == kFsSaveDataArchiveId ? SaveJournal() : nullptr;
                         if (status.type() == std::filesystem::file_type::not_found &&
                             (!error || error == std::errc::no_such_file_or_directory)) {
-                            success = true;
+                            if (journal != nullptr && journal->HasFile(target)) {
+                                if (journal->PrepareDelete(target)) {
+                                    removed = true;
+                                    success = true;
+                                }
+                            } else {
+                                success = true;
+                            }
                         } else if (!error && std::filesystem::is_regular_file(status) &&
                                    (journal == nullptr || journal->PrepareDelete(target))) {
                             // The deleted file is kept in <save>-backups (PrepareDelete).
@@ -1003,8 +1127,13 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                     }
                 } else {
                     const auto filePath = archive->Root / *relativePath;
+                    auto* journal = archive->Id == kFsSaveDataArchiveId ? SaveJournal() : nullptr;
+                    if (journal != nullptr && !journal->Covers(filePath)) journal = nullptr;
                     std::error_code fileError;
-                    if (std::filesystem::exists(filePath, fileError)) {
+                    const bool alreadyExists =
+                        journal != nullptr ? journal->HasFile(filePath)
+                                           : std::filesystem::exists(filePath, fileError);
+                    if (alreadyExists) {
                         result = kFsFileAlreadyExists;
                     } else if (!fileError &&
                                fileSize <=
@@ -1019,6 +1148,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                             std::filesystem::resize_file(
                                 filePath, fileSize, fileError);
                             if (!fileError) {
+                                if (journal != nullptr) {
+                                    journal->NotifyFileCreated(filePath, fileSize);
+                                }
                                 result = kResultSuccess;
                             }
                         }
@@ -1133,33 +1265,47 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                     // in place yet (never recreates the empty file over it).
                     auto* journal = archive->Id == kFsSaveDataArchiveId ? SaveJournal() : nullptr;
                     if (journal != nullptr && !journal->Covers(filePath)) journal = nullptr;
-                    const auto diskPath = journal != nullptr ? journal->ActivePath(filePath) : filePath;
+                    uint64_t openedSize = 0U;
+                    bool haveSize = false;
                     std::error_code fileError;
-                    bool exists = std::filesystem::is_regular_file(
-                        diskPath, fileError);
-                    if (!exists &&
-                        fileError ==
-                            std::errc::no_such_file_or_directory) {
-                        fileError.clear();
+                    bool exists = false;
+                    if (journal != nullptr && journal->TryGetCachedFileSize(filePath, &openedSize)) {
+                        exists = true;
+                        haveSize = true;
+                    } else {
+                        const auto diskPath =
+                            journal != nullptr ? journal->ActivePath(filePath) : filePath;
+                        exists = std::filesystem::is_regular_file(diskPath, fileError);
+                        if (!exists &&
+                            fileError == std::errc::no_such_file_or_directory) {
+                            fileError.clear();
+                        }
+                        if (!exists && !fileError &&
+                            ((openMode & 4U) != 0U || establishWritableSaveFile)) {
+                            std::ofstream create(filePath, std::ios::binary | std::ios::app);
+                            exists = create.good();
+                            if (exists) {
+                                openedSize = 0U;
+                                haveSize = true;
+                                if (journal != nullptr) {
+                                    journal->NotifyFileCreated(filePath, 0U);
+                                }
+                            }
+                        }
+                        if (exists && !fileError && !haveSize) {
+                            openedSize = std::filesystem::file_size(diskPath, fileError);
+                            haveSize = !fileError;
+                        }
                     }
-                    if (!exists && !fileError &&
-                        ((openMode & 4U) != 0U ||
-                         establishWritableSaveFile)) {
-                        std::ofstream create(
-                            filePath, std::ios::binary | std::ios::app);
-                        exists = create.good();
-                    }
-                    if (exists && !fileError) {
+                    if (exists && !fileError && haveSize) {
                         auto file = std::make_shared<KernelObject>();
                         file->Type = "client_session:file:savedata";
                         file->FilePath = filePath;
                         file->FileOffset = 0;
-                        file->FileSize = std::filesystem::file_size(diskPath, fileError);
+                        file->FileSize = openedSize;
                         file->FileOpenMode = openMode;
-                        if (!fileError) {
-                            fileSession = CreateHandle(file);
-                            result = kResultSuccess;
-                        }
+                        fileSession = CreateHandle(file);
+                        result = kResultSuccess;
                     }
                 }
                 if (fileSession == 0U &&

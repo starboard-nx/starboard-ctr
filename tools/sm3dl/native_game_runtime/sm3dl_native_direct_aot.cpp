@@ -1,4 +1,5 @@
 #include "sm3dl_native_direct_aot.h"
+#include "ctr_yaz0_hle.h"
 
 #include "sm3dl_native_a32_memory.h"
 #include "recomp/a32_runtime.h"
@@ -867,6 +868,14 @@ size_t SwitchTitlePluginFunctionCount() noexcept {
 void UnloadTitlePlugin() noexcept {
   RustSampler().StopAndJoin();
   gActiveRustAotPlugin = nullptr;
+  const auto yaz0Stats = GetCtrYaz0RuntimeStats();
+  if (yaz0Stats.DecompCalls != 0U || yaz0Stats.StreamCalls != 0U) {
+    std::fprintf(stderr,
+                 "SM3DL_NATIVE_YAZ0 stats decomp=%llu stream=%llu bytes=%llu\n",
+                 static_cast<unsigned long long>(yaz0Stats.DecompCalls),
+                 static_cast<unsigned long long>(yaz0Stats.StreamCalls),
+                 static_cast<unsigned long long>(yaz0Stats.BytesDecompressed));
+  }
 #if defined(__SWITCH__) && defined(SM3DL_SWITCH_DYNAMIC_TITLE_PLUGIN)
   if (gSwitchTitleModule != nullptr) {
     HangWatch::SetTitlePluginRange(0U, 0U, "unloaded");

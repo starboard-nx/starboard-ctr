@@ -748,68 +748,147 @@ std::vector<uint8_t> CtrStandardMiiData();
 std::optional<std::vector<uint8_t>> ReadCtrExeFsSection(const std::filesystem::path& directory,
                                                         std::string_view name);
 
-struct NativeA32CtrHostServices::RomFsBackingFile {
+struct CtrRomFsBlockCache {
     static constexpr size_t kBlockShift = 16U;
     static constexpr size_t kBlockBytes = size_t{1U} << kBlockShift; // 64 KiB aligned blocks
 #if defined(__SWITCH__)
-    static constexpr size_t kMaxCachedBlocks = 512U; // 32 MiB RAM read-ahead + reuse cache
+    static constexpr size_t kMaxCachedBlocks = 1024U; // 64 MiB RAM read-ahead + reuse cache
 #else
     static constexpr size_t kMaxCachedBlocks = 64U; // 4 MiB cache on desktop/tests
 #endif
+    static constexpr size_t kMaxCoalescedBlocks = 16U; // up to 1 MiB per coalesced read
+    static constexpr size_t kMaxReadAheadBlocks = 4U;  // up to 256 KiB sequential read-ahead
 
-    explicit RomFsBackingFile(std::filesystem::path path)
+    explicit CtrRomFsBlockCache(std::filesystem::path path)
         : Path(std::move(path)) {}
 
-    bool Read(uint64_t offset, std::span<uint8_t> bytes, bool* openedStream) {
+    bool EnsureOpen(bool* openedStream = nullptr) {
         if (openedStream != nullptr) {
             *openedStream = false;
         }
-        if (offset > static_cast<uint64_t>(
-                         std::numeric_limits<std::streamoff>::max()) ||
-            bytes.size() > static_cast<size_t>(
-                               std::numeric_limits<std::streamsize>::max())) {
+        std::scoped_lock lock(Mutex);
+        return EnsureOpenLocked(openedStream);
+    }
+
+    uint64_t FileSizeBytes() const {
+        std::scoped_lock lock(Mutex);
+        return FileSize;
+    }
+
+    uint64_t StreamReadCallCount() const {
+        std::scoped_lock lock(Mutex);
+        return StreamReadCalls;
+    }
+
+    size_t CachedBlockCount() const {
+        std::scoped_lock lock(Mutex);
+        return BlockIndexToSlot.size();
+    }
+
+    bool Read(uint64_t offset, std::span<uint8_t> bytes, bool* openedStream = nullptr) {
+        return ReadInto(offset, bytes.data(), bytes.size(), openedStream);
+    }
+
+    bool ReadInto(uint64_t offset, uint8_t* dst, size_t size,
+                  bool* openedStream = nullptr) {
+        if (size > (kMaxCachedBlocks / 2U) * kBlockBytes && dst != nullptr) {
+            return ReadDirectBypass(offset, dst, size, openedStream);
+        }
+        return ReadWithSink(
+            offset, size,
+            [dst](size_t dstOffset, std::span<const uint8_t> chunk) noexcept {
+                std::memcpy(dst + dstOffset, chunk.data(), chunk.size());
+                return true;
+            },
+            openedStream);
+    }
+
+    // Delivers requested byte ranges directly from cached block spans to `sink`
+    // (signature: bool(size_t dstOffset, std::span<const uint8_t> chunk)) with
+    // zero per-read heap allocations and zero intermediate buffer copies.
+    template <typename Sink>
+    bool ReadWithSink(uint64_t offset, size_t size, Sink&& sink,
+                      bool* openedStream = nullptr,
+                      bool* sinkFailed = nullptr) {
+        if (openedStream != nullptr) {
+            *openedStream = false;
+        }
+        if (sinkFailed != nullptr) {
+            *sinkFailed = false;
+        }
+        const uint64_t maxOff =
+            static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+        if (offset > maxOff ||
+            size > static_cast<size_t>(std::numeric_limits<std::streamsize>::max()) ||
+            size > maxOff - offset) {
             return false;
         }
 
         std::scoped_lock lock(Mutex);
-        if (!Stream.is_open()) {
-            Stream.clear();
-            Stream.open(Path, std::ios::binary);
-            if (!Stream.is_open()) {
-                return false;
-            }
-            StreamCursor = std::numeric_limits<uint64_t>::max();
-            if (openedStream != nullptr) {
-                *openedStream = true;
-            }
+        if (!EnsureOpenLocked(openedStream)) {
+            return false;
         }
-        if (bytes.empty()) {
+        if (size == 0U) {
+            return true;
+        }
+        if (offset > FileSize || size > FileSize - offset) {
+            return false;
+        }
+
+        // Very large single reads (> half cache capacity) stream directly to avoid
+        // thrashing the warm block cache while reusing CoalesceBuffer.
+        if (size > (kMaxCachedBlocks / 2U) * kBlockBytes) {
+            constexpr size_t kDirectChunkBytes = 4U * kBlockBytes; // 256 KiB reusable scratch
+            if (CoalesceBuffer.size() < kDirectChunkBytes) {
+                CoalesceBuffer.resize(kDirectChunkBytes);
+            }
+            Stream.clear();
+            if (StreamCursor != offset) {
+                Stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+                if (!Stream) {
+                    StreamCursor = std::numeric_limits<uint64_t>::max();
+                    return false;
+                }
+            }
+            size_t copied = 0U;
+            while (copied < size) {
+                const size_t chunk = std::min(size - copied, kDirectChunkBytes);
+                Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
+                            static_cast<std::streamsize>(chunk));
+                const std::streamsize got = Stream.gcount();
+                ++StreamReadCalls;
+                if (Stream.bad() || static_cast<size_t>(got) != chunk) {
+                    StreamCursor = std::numeric_limits<uint64_t>::max();
+                    return false;
+                }
+                if (!sink(copied, std::span<const uint8_t>(CoalesceBuffer.data(), chunk))) {
+                    StreamCursor = offset + copied + chunk;
+                    if (sinkFailed != nullptr) {
+                        *sinkFailed = true;
+                    }
+                    return false;
+                }
+                copied += chunk;
+            }
+            StreamCursor = offset + size;
+            LastReadEnd = offset + size;
             return true;
         }
 
-        // Very large single reads (> half cache capacity) read directly to avoid
-        // thrashing the warm block cache.
-        if (bytes.size() > (kMaxCachedBlocks / 2U) * kBlockBytes) {
-            Stream.clear();
-            Stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-            if (!Stream) {
-                StreamCursor = std::numeric_limits<uint64_t>::max();
-                return false;
-            }
-            Stream.read(reinterpret_cast<char*>(bytes.data()),
-                        static_cast<std::streamsize>(bytes.size()));
-            const bool ok = static_cast<bool>(Stream);
-            StreamCursor = ok ? (offset + bytes.size())
-                              : std::numeric_limits<uint64_t>::max();
-            return ok;
-        }
+        const uint64_t firstBlock = offset >> kBlockShift;
+        const uint64_t lastBlock = (offset + size - 1U) >> kBlockShift;
+        const uint64_t totalFileBlocks = (FileSize + kBlockBytes - 1U) >> kBlockShift;
+        const bool isSequential =
+            (LastReadEnd != std::numeric_limits<uint64_t>::max()) &&
+            (offset >= LastReadEnd) &&
+            ((offset - LastReadEnd) <= kBlockBytes);
 
         size_t copied = 0U;
         uint64_t curOffset = offset;
-        while (copied < bytes.size()) {
+        while (copied < size) {
             const uint64_t blockIndex = curOffset >> kBlockShift;
             const size_t inBlockOffset = static_cast<size_t>(curOffset & (kBlockBytes - 1U));
-            const size_t want = std::min(bytes.size() - copied, kBlockBytes - inBlockOffset);
+            const size_t want = std::min(size - copied, kBlockBytes - inBlockOffset);
 
             size_t slotIndex = 0U;
             const auto found = BlockIndexToSlot.find(blockIndex);
@@ -817,64 +896,223 @@ struct NativeA32CtrHostServices::RomFsBackingFile {
                 slotIndex = found->second;
                 Slots[slotIndex].Referenced = true;
             } else {
-                const uint64_t blockStart = blockIndex << kBlockShift;
-                if (blockStart > static_cast<uint64_t>(
-                                     std::numeric_limits<std::streamoff>::max())) {
-                    return false;
+                // Coalesce contiguous missing blocks for this request into one
+                // Stream.read(), plus optional sequential read-ahead up to
+                // kMaxReadAheadBlocks (256 KiB), capped to FileSize.
+                size_t runCount = 1U;
+                while (runCount < kMaxCoalescedBlocks &&
+                       (blockIndex + runCount) <= lastBlock &&
+                       !BlockIndexToSlot.contains(blockIndex + runCount)) {
+                    ++runCount;
                 }
-                if (Slots.size() < kMaxCachedBlocks) {
-                    slotIndex = Slots.size();
-                    Slots.emplace_back();
-                    Slots[slotIndex].Data.resize(kBlockBytes);
-                } else {
-                    while (Slots[ClockHand].Referenced) {
-                        Slots[ClockHand].Referenced = false;
-                        ClockHand = (ClockHand + 1U) % Slots.size();
+                if (isSequential && (blockIndex + runCount) > lastBlock) {
+                    size_t readAhead = 0U;
+                    while (readAhead < kMaxReadAheadBlocks &&
+                           runCount < kMaxCoalescedBlocks &&
+                           (blockIndex + runCount) < totalFileBlocks &&
+                           !BlockIndexToSlot.contains(blockIndex + runCount)) {
+                        ++runCount;
+                        ++readAhead;
                     }
-                    slotIndex = ClockHand;
-                    ClockHand = (ClockHand + 1U) % Slots.size();
-                    BlockIndexToSlot.erase(Slots[slotIndex].BlockIndex);
                 }
 
-                auto& slot = Slots[slotIndex];
-                Stream.clear();
-                if (StreamCursor != blockStart) {
-                    Stream.seekg(static_cast<std::streamoff>(blockStart), std::ios::beg);
-                    if (!Stream) {
-                        StreamCursor = std::numeric_limits<uint64_t>::max();
-                        if (slot.ValidBytes == 0U && slotIndex + 1U == Slots.size()) {
-                            Slots.pop_back();
+                const uint64_t runStartOffset = blockIndex << kBlockShift;
+                if (runStartOffset > maxOff || runStartOffset >= FileSize) {
+                    return false;
+                }
+                const uint64_t availableFromRun = FileSize - runStartOffset;
+                const size_t readBytes = static_cast<size_t>(std::min<uint64_t>(
+                    static_cast<uint64_t>(runCount) * kBlockBytes, availableFromRun));
+                const uint64_t protectStart = firstBlock;
+                const uint64_t protectEnd = std::max(lastBlock, blockIndex + runCount - 1U);
+
+                if (runCount == 1U) {
+                    slotIndex = AllocateSlotLocked(protectStart, protectEnd);
+                    auto& slot = Slots[slotIndex];
+                    Stream.clear();
+                    if (StreamCursor != runStartOffset) {
+                        Stream.seekg(static_cast<std::streamoff>(runStartOffset), std::ios::beg);
+                        if (!Stream) {
+                            StreamCursor = std::numeric_limits<uint64_t>::max();
+                            return false;
                         }
+                    }
+                    Stream.read(reinterpret_cast<char*>(slot.Data.data()),
+                                static_cast<std::streamsize>(readBytes));
+                    const std::streamsize got = Stream.gcount();
+                    ++StreamReadCalls;
+                    if (Stream.bad() || got <= 0) {
+                        StreamCursor = std::numeric_limits<uint64_t>::max();
+                        slot.ValidBytes = 0U;
+                        slot.BlockIndex = std::numeric_limits<uint64_t>::max();
+                        return false;
+                    }
+                    slot.BlockIndex = blockIndex;
+                    slot.ValidBytes = static_cast<size_t>(got);
+                    slot.Referenced = true;
+                    StreamCursor = (!Stream.eof() && !Stream.fail())
+                                       ? (runStartOffset + slot.ValidBytes)
+                                       : std::numeric_limits<uint64_t>::max();
+                    BlockIndexToSlot.emplace(blockIndex, slotIndex);
+                } else {
+                    if (CoalesceBuffer.size() < readBytes) {
+                        CoalesceBuffer.resize(readBytes);
+                    }
+                    Stream.clear();
+                    if (StreamCursor != runStartOffset) {
+                        Stream.seekg(static_cast<std::streamoff>(runStartOffset), std::ios::beg);
+                        if (!Stream) {
+                            StreamCursor = std::numeric_limits<uint64_t>::max();
+                            return false;
+                        }
+                    }
+                    Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
+                                static_cast<std::streamsize>(readBytes));
+                    const std::streamsize got = Stream.gcount();
+                    ++StreamReadCalls;
+                    if (Stream.bad() || got <= 0) {
+                        StreamCursor = std::numeric_limits<uint64_t>::max();
+                        return false;
+                    }
+                    const size_t totalGot = static_cast<size_t>(got);
+                    StreamCursor = (!Stream.eof() && !Stream.fail())
+                                       ? (runStartOffset + totalGot)
+                                       : std::numeric_limits<uint64_t>::max();
+                    for (size_t b = 0U; b < runCount; ++b) {
+                        const size_t sliceStart = b * kBlockBytes;
+                        if (sliceStart >= totalGot) {
+                            break;
+                        }
+                        const size_t sliceLen = std::min(kBlockBytes, totalGot - sliceStart);
+                        const uint64_t curBlockIdx = blockIndex + b;
+                        const size_t dstSlotIdx = AllocateSlotLocked(protectStart, protectEnd);
+                        auto& dstSlot = Slots[dstSlotIdx];
+                        std::memcpy(dstSlot.Data.data(),
+                                    CoalesceBuffer.data() + sliceStart, sliceLen);
+                        dstSlot.BlockIndex = curBlockIdx;
+                        dstSlot.ValidBytes = sliceLen;
+                        dstSlot.Referenced = (curBlockIdx <= lastBlock);
+                        BlockIndexToSlot.emplace(curBlockIdx, dstSlotIdx);
+                        if (b == 0U) {
+                            slotIndex = dstSlotIdx;
+                        }
+                    }
+                    if (!BlockIndexToSlot.contains(blockIndex)) {
                         return false;
                     }
                 }
-                Stream.read(reinterpret_cast<char*>(slot.Data.data()),
-                            static_cast<std::streamsize>(kBlockBytes));
-                const std::streamsize got = Stream.gcount();
-                if (Stream.bad() || got <= 0) {
-                    StreamCursor = std::numeric_limits<uint64_t>::max();
-                    slot.ValidBytes = 0U;
-                    slot.BlockIndex = std::numeric_limits<uint64_t>::max();
-                    return false;
-                }
-                slot.BlockIndex = blockIndex;
-                slot.ValidBytes = static_cast<size_t>(got);
-                slot.Referenced = true;
-                StreamCursor = (!Stream.eof() && !Stream.fail())
-                                   ? (blockStart + slot.ValidBytes)
-                                   : std::numeric_limits<uint64_t>::max();
-                BlockIndexToSlot.emplace(blockIndex, slotIndex);
             }
 
             const auto& slot = Slots[slotIndex];
             if (inBlockOffset >= slot.ValidBytes || (slot.ValidBytes - inBlockOffset) < want) {
                 return false;
             }
-            std::memcpy(bytes.data() + copied, slot.Data.data() + inBlockOffset, want);
+            if (!sink(copied,
+                      std::span<const uint8_t>(slot.Data.data() + inBlockOffset, want))) {
+                if (sinkFailed != nullptr) {
+                    *sinkFailed = true;
+                }
+                return false;
+            }
             copied += want;
             curOffset += want;
         }
+        LastReadEnd = offset + size;
         return true;
+    }
+
+  private:
+    bool EnsureOpenLocked(bool* openedStream) {
+        if (Stream.is_open()) {
+            return true;
+        }
+        Stream.clear();
+        Stream.open(Path, std::ios::binary | std::ios::ate);
+        if (!Stream.is_open()) {
+            return false;
+        }
+        const std::streampos endPos = Stream.tellg();
+        if (endPos < std::streampos(0)) {
+            Stream.close();
+            return false;
+        }
+        FileSize = static_cast<uint64_t>(endPos);
+        StreamCursor = FileSize;
+        if (openedStream != nullptr) {
+            *openedStream = true;
+        }
+        return true;
+    }
+
+    bool ReadDirectBypass(uint64_t offset, uint8_t* dst, size_t size,
+                          bool* openedStream) {
+        if (openedStream != nullptr) {
+            *openedStream = false;
+        }
+        const uint64_t maxOff =
+            static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+        if (offset > maxOff ||
+            size > static_cast<size_t>(std::numeric_limits<std::streamsize>::max()) ||
+            size > maxOff - offset) {
+            return false;
+        }
+        std::scoped_lock lock(Mutex);
+        if (!EnsureOpenLocked(openedStream)) {
+            return false;
+        }
+        if (size == 0U) {
+            return true;
+        }
+        if (offset > FileSize || size > FileSize - offset) {
+            return false;
+        }
+        Stream.clear();
+        if (StreamCursor != offset) {
+            Stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!Stream) {
+                StreamCursor = std::numeric_limits<uint64_t>::max();
+                return false;
+            }
+        }
+        Stream.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(size));
+        const std::streamsize got = Stream.gcount();
+        ++StreamReadCalls;
+        const bool ok = !Stream.bad() && static_cast<size_t>(got) == size;
+        StreamCursor = ok ? (offset + size) : std::numeric_limits<uint64_t>::max();
+        if (ok) {
+            LastReadEnd = offset + size;
+        }
+        return ok;
+    }
+
+    size_t AllocateSlotLocked(uint64_t protectStart, uint64_t protectEnd) {
+        if (Slots.size() < kMaxCachedBlocks) {
+            const size_t idx = Slots.size();
+            Slots.emplace_back();
+            Slots[idx].Data.resize(kBlockBytes);
+            return idx;
+        }
+        while (true) {
+            auto& candidate = Slots[ClockHand];
+            const bool validBlock =
+                candidate.BlockIndex != std::numeric_limits<uint64_t>::max();
+            const bool protectedBlock =
+                validBlock && candidate.BlockIndex >= protectStart &&
+                candidate.BlockIndex <= protectEnd;
+            if (candidate.Referenced || protectedBlock) {
+                candidate.Referenced = false;
+                ClockHand = (ClockHand + 1U) % Slots.size();
+                continue;
+            }
+            const size_t idx = ClockHand;
+            ClockHand = (ClockHand + 1U) % Slots.size();
+            if (validBlock) {
+                BlockIndexToSlot.erase(candidate.BlockIndex);
+            }
+            candidate.BlockIndex = std::numeric_limits<uint64_t>::max();
+            candidate.ValidBytes = 0U;
+            return idx;
+        }
     }
 
     struct CacheSlot {
@@ -886,11 +1124,27 @@ struct NativeA32CtrHostServices::RomFsBackingFile {
 
     std::filesystem::path Path;
     std::ifstream Stream;
+    uint64_t FileSize = 0U;
     uint64_t StreamCursor = std::numeric_limits<uint64_t>::max();
+    uint64_t LastReadEnd = std::numeric_limits<uint64_t>::max();
+    uint64_t StreamReadCalls = 0U;
+    std::vector<uint8_t> CoalesceBuffer;
     std::vector<CacheSlot> Slots;
     std::unordered_map<uint64_t, size_t> BlockIndexToSlot;
     size_t ClockHand = 0U;
-    std::mutex Mutex;
+    mutable std::mutex Mutex;
 };
+
+struct NativeA32CtrHostServices::RomFsBackingFile : public CtrRomFsBlockCache {
+    using CtrRomFsBlockCache::CtrRomFsBlockCache;
+};
+
+// Wraps a cached CtrRomFsBlockCache as a read-only NativeA32CtrFile so
+// CtrLayeredRomFs base-image reads share the same coalesced 64 KiB block cache
+// and sequential read-ahead as direct RomFS reads.
+std::shared_ptr<NativeA32CtrFile>
+CreateCachedCtrRomFsBackingFile(const std::filesystem::path& path);
+std::shared_ptr<NativeA32CtrFile>
+WrapCtrRomFsBackingFile(std::shared_ptr<CtrRomFsBlockCache> backing);
 
 } // namespace Sm3dlNativeGame

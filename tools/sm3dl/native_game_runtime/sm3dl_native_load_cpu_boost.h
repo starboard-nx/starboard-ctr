@@ -19,8 +19,8 @@ namespace Sm3dlNativeGame {
 
 class NativeLoadCpuBoost {
   public:
-    // 0.4 s of consecutive zero-draw loading before lowering GPU clocks for FastLoad.
-    static constexpr uint32_t kOnAfterRefreshes = 24U;
+    // ~133 ms (8 consecutive zero-draw loading refreshes) before lowering GPU clocks for FastLoad.
+    static constexpr uint32_t kOnAfterRefreshes = 8U;
     // 30 s: longer than any load; then off until a refresh without loading.
     static constexpr uint32_t kMaximumRefreshes = 1800U;
 
@@ -45,6 +45,28 @@ class NativeLoadCpuBoost {
         if (mRun <= kMaximumRefreshes) ++mRun;
         mWanted = mRun >= kOnAfterRefreshes && mRun <= kMaximumRefreshes;
         return mWanted;
+    }
+
+    // Hardware-safe refresh observation: Horizon OS throttles the GPU to
+    // 76.8 MHz in FastLoad mode, so any refresh with active native draws
+    // (hadDraws == true) must immediately cancel/forbid FastLoad. On pure
+    // zero-draw refreshes, engage FastLoad after kOnAfterRefreshes consecutive
+    // refreshes when either load boost ran slices, a low-priority loader
+    // remained ready (even on a catch-up or over-budget pass), or the zero-draw
+    // refresh itself stalled >= loadBoostBudgetSeconds (avoiding the 11 ms
+    // catch-22 when a loader runs past the budget before load boost is polled).
+    bool ObserveRefresh(bool hadDraws, bool refreshBoosted,
+                        bool lowPriorityReady,
+                        double refreshElapsedSeconds,
+                        double loadBoostBudgetSeconds) noexcept {
+        if (hadDraws) {
+            return Observe(false);
+        }
+        const bool zeroDrawLoading =
+            refreshBoosted || lowPriorityReady ||
+            (loadBoostBudgetSeconds > 0.0 &&
+             refreshElapsedSeconds >= loadBoostBudgetSeconds);
+        return Observe(zeroDrawLoading);
     }
 
   private:

@@ -2628,6 +2628,7 @@ struct DrawUniformReads {
     RowMask Direct{};
     RowMask Indexed{};
     uint16_t MovaAttrMask = 0U;
+    uint16_t DiscreteAttrMask = 0U;
     bool HasLoop = false;
 };
 struct WalkTaintState {
@@ -2673,7 +2674,9 @@ void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t li
                 if (addrReg == 3U) {
                     reads.HasLoop = true;
                 } else {
-                    reads.MovaAttrMask |= static_cast<uint16_t>(taint.Mova | ctrlTaint);
+                    const uint16_t mask = static_cast<uint16_t>(taint.Mova | ctrlTaint);
+                    reads.MovaAttrMask |= mask;
+                    reads.DiscreteAttrMask |= mask;
                 }
             }
         }
@@ -2751,6 +2754,7 @@ void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t li
             if (opcode == 0x12U) {  // MOVA
                 taint.Mova |= srcMask;
                 reads.MovaAttrMask |= taint.Mova;
+                reads.DiscreteAttrMask |= taint.Mova;
             } else {
                 writeDst(dst, srcMask);
             }
@@ -2759,11 +2763,15 @@ void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t li
         } else if (opcode == 0x24U || opcode == 0x25U || (opcode == 0x26U && boolean)) {  // CALL, CALLC, CALLU
             bool calleeEnded = false;
             const uint16_t childCtrl = opcode == 0x25U ? static_cast<uint16_t>(ctrlTaint | taint.Cmp) : ctrlTaint;
+            if (opcode == 0x25U) {
+                reads.DiscreteAttrMask |= childCtrl;
+            }
             WalkProgramRows(words, destination, destination + count, booleans, visited, reads, taint, childCtrl,
                             calleeEnded, depth + 1);
         } else if (opcode == 0x27U || opcode == 0x28U) {  // IFU, IFC
             const uint16_t childCtrl = opcode == 0x28U ? static_cast<uint16_t>(ctrlTaint | taint.Cmp) : ctrlTaint;
             if (opcode == 0x28U) {
+                reads.DiscreteAttrMask |= childCtrl;
                 WalkTaintState thenTaint = taint;
                 WalkTaintState elseTaint = taint;
                 bool thenEnded = false;
@@ -2793,6 +2801,7 @@ void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t li
             bool branchEnded = false;
             WalkTaintState jumpTaint = taint;
             const uint16_t childCtrl = static_cast<uint16_t>(ctrlTaint | taint.Cmp);
+            reads.DiscreteAttrMask |= childCtrl;
             WalkProgramRows(words, destination, limit, booleans, visited, reads, jumpTaint, childCtrl,
                             branchEnded, depth + 1);
             taint.Mova |= jumpTaint.Mova;
@@ -7489,9 +7498,110 @@ bool DecodeParticleVertexAttribute(Sm3dlPicaVertexFormat format, std::span<const
     return true;
 }
 
+// Per-thread 4-way set-associative cache of single-vertex exact uniform read
+// masks resolved by EvaluatePicaVertexProgramOnCpu. Each entry records the
+// exact discrete float uniform rows (MOVA/CMP->branch taint) and discrete
+// attribute values observed during evaluation, guaranteeing bit-exact reuse
+// across hundreds of rigid draws sharing the same skinned shader per step.
+struct ConstantIndexedReadsCacheEntry {
+    static constexpr size_t kMaxAttrs = 8U;
+    static constexpr size_t kMaxDiscreteRows = 8U;
+    std::shared_ptr<const std::vector<uint32_t>> ProgramWords;
+    std::shared_ptr<const std::vector<uint32_t>> SwizzleWords;
+    uint32_t MainOffset = 0U;
+    uint32_t BooleanMask = 0U;
+    uint16_t DiscreteAttrMask = 0U;
+    uint8_t AttrCount = 0U;
+    uint8_t DiscreteRowCount = 0U;
+    uint8_t Valid = 0U;
+    uint8_t Completed = 0U;
+    std::array<std::array<uint8_t, 4>, 4> Integers{};
+    std::array<uint8_t, kMaxAttrs> AttrIdx{};
+    std::array<std::array<float, 4>, kMaxAttrs> AttrVal{};
+    std::array<uint8_t, kMaxDiscreteRows> DiscreteRowIdx{};
+    std::array<std::array<float, 4>, kMaxDiscreteRows> DiscreteRowVal{};
+    RowMask ExactReads{};
+};
+
+struct ConstantIndexedReadsCacheSet {
+    static constexpr size_t kWays = 4U;
+    std::array<ConstantIndexedReadsCacheEntry, kWays> Ways{};
+    uint8_t NextEvict = 0U;
+};
+
+struct ConstantIndexedReadsCacheTable {
+    static constexpr size_t kSets = 32U;
+    std::array<ConstantIndexedReadsCacheSet, kSets> Sets{};
+};
+
+// Small L1-resident 32-entry (16x2-way LRU) memo for repeated 3x4 rigid model
+// and world uniform matrix blends across draws within a step (e.g. static world
+// chunks sharing the moving camera view matrix or multi-submesh rigid props).
+struct DirectRigidMemoEntry {
+    uint32_t AlphaBits = 0U;
+    uint8_t Status = 0U;  // 0=Empty, 1=Success, 2=Fail
+    std::array<std::array<float, 4>, 3> Before{};
+    std::array<std::array<float, 4>, 3> After{};
+    std::array<std::array<float, 4>, 3> Output{};
+};
+
+struct DirectRigidMemoSet {
+    DirectRigidMemoEntry Ways[2]{};
+    uint8_t NextEvict = 0U;
+};
+
+struct DirectRigidMemoTable {
+    static constexpr size_t kSets = 16U;
+    std::array<DirectRigidMemoSet, kSets> Sets{};
+};
+
+inline bool InterpolateRigidTransform3x4Cached(
+    const std::array<float, 4>* before,
+    const std::array<float, 4>* after,
+    float alpha, uint32_t alphaBits,
+    std::array<float, 4>* output) noexcept {
+    thread_local std::unique_ptr<DirectRigidMemoTable> table;
+    if (!table) [[unlikely]] table = std::make_unique<DirectRigidMemoTable>();
+    const uint64_t tag = HashPaletteRootTag(0U, alphaBits, before, after);
+    DirectRigidMemoSet& set =
+        table->Sets[static_cast<size_t>(tag & (DirectRigidMemoTable::kSets - 1U))];
+    for (uint8_t way = 0U; way < 2U; ++way) {
+        const DirectRigidMemoEntry& entry = set.Ways[way];
+        if (entry.Status != 0U && entry.AlphaBits == alphaBits &&
+            Sm3dlPicaBytesEqualFixed16<48>(entry.Before.data(), before) &&
+            Sm3dlPicaBytesEqualFixed16<48>(entry.After.data(), after)) {
+            set.NextEvict = way ^ 1U;
+            if (entry.Status == 1U) {
+                output[0] = entry.Output[0];
+                output[1] = entry.Output[1];
+                output[2] = entry.Output[2];
+                return true;
+            }
+            return false;
+        }
+    }
+    const uint8_t victim = (set.Ways[0].Status == 0U)
+                               ? 0U
+                               : ((set.Ways[1].Status == 0U) ? 1U : set.NextEvict);
+    set.NextEvict = victim ^ 1U;
+    DirectRigidMemoEntry& slot = set.Ways[victim];
+    slot.AlphaBits = alphaBits;
+    std::memcpy(slot.Before.data(), before, 48U);
+    std::memcpy(slot.After.data(), after, 48U);
+    if (InterpolateRigidTransform3x4(before, after, alpha, output)) {
+        slot.Status = 1U;
+        slot.Output[0] = output[0];
+        slot.Output[1] = output[1];
+        slot.Output[2] = output[2];
+        return true;
+    }
+    slot.Status = 2U;
+    return false;
+}
+
 // When every MOVA and dynamic branch controlling indexed uniform reads depends
-// only on uniforms and PerInstance (fixed) vertex attributes — never on any
-// PerVertex attribute — every vertex in the draw reads the exact same float
+// only on uniforms and PerInstance (fixed) vertex attributes -- never on any
+// PerVertex attribute -- every vertex in the draw reads the exact same float
 // uniform rows. Evaluating one vertex recovers that exact row mask so single-
 // bone rigid draws using a shared skinned shader do not scan stale leftover
 // palette registers from earlier draws in the frame.
@@ -7556,17 +7666,94 @@ bool ResolveConstantIndexedUniformReads(
 
     const auto evalOne = [](const Sm3dlPicaVulkanDrawPlan& draw,
                             const std::array<std::array<float, 4>, 16>& attrs,
+                            const DrawUniformReads& drawReads,
                             RowMask& readsOut) -> bool {
         const auto& prog = *draw.VertexShader.TemporalProgram;
-        std::array<bool, 16> bools{};
-        for (size_t i = 0; i < 16U; ++i) {
-            bools[i] = ((draw.VertexShader.Uniforms.BooleanMask >> i) & 1U) != 0U;
-        }
         std::array<std::array<uint8_t, 4>, 4> ints{};
         for (size_t i = 0; i < 4U; ++i) {
             for (size_t c = 0; c < 4U; ++c) {
                 ints[i][c] = static_cast<uint8_t>(draw.VertexShader.Uniforms.Integers[i][c] & 0xFFU);
             }
+        }
+        uint8_t attrIndices[ConstantIndexedReadsCacheEntry::kMaxAttrs];
+        uint8_t attrCount = 0U;
+        bool cacheable = true;
+        {
+            uint16_t mask = drawReads.DiscreteAttrMask;
+            while (mask != 0U) {
+                if (attrCount >= ConstantIndexedReadsCacheEntry::kMaxAttrs) {
+                    cacheable = false;
+                    break;
+                }
+                const uint8_t idx = static_cast<uint8_t>(std::countr_zero(mask));
+                attrIndices[attrCount++] = idx;
+                mask &= static_cast<uint16_t>(mask - 1U);
+            }
+        }
+
+        ConstantIndexedReadsCacheSet* cacheSet = nullptr;
+        const uint32_t boolMask = draw.VertexShader.Uniforms.BooleanMask;
+        if (cacheable) {
+            thread_local std::unique_ptr<ConstantIndexedReadsCacheTable> table;
+            if (!table) [[unlikely]] table = std::make_unique<ConstantIndexedReadsCacheTable>();
+            uint64_t h = (reinterpret_cast<uintptr_t>(prog.ProgramWords.get()) >> 4U) *
+                         0x9e3779b97f4a7c15ULL;
+            h ^= (reinterpret_cast<uintptr_t>(prog.SwizzleWords.get()) >> 4U) *
+                 0xbf58476d1ce4e5b9ULL;
+            h ^= (static_cast<uint64_t>(prog.MainOffset) |
+                  (static_cast<uint64_t>(boolMask) << 16U) |
+                  (static_cast<uint64_t>(drawReads.DiscreteAttrMask) << 32U)) *
+                 0x94d049bb133111ebULL;
+            uint64_t i0 = 0U, i1 = 0U;
+            std::memcpy(&i0, &ints, 8U);
+            std::memcpy(&i1, reinterpret_cast<const uint8_t*>(&ints) + 8U, 8U);
+            h = (h ^ i0) * 0x9e3779b97f4a7c15ULL;
+            h = (h ^ i1) * 0xbf58476d1ce4e5b9ULL;
+            for (uint8_t i = 0U; i < attrCount; ++i) {
+                uint64_t a0 = 0U, a1 = 0U;
+                std::memcpy(&a0, attrs[attrIndices[i]].data(), 8U);
+                std::memcpy(&a1, attrs[attrIndices[i]].data() + 2U, 8U);
+                h = (h ^ a0) * 0x9e3779b97f4a7c15ULL;
+                h = (h ^ a1) * 0x94d049bb133111ebULL;
+            }
+            h ^= h >> 32U;
+            cacheSet = &table->Sets[static_cast<size_t>(h & (ConstantIndexedReadsCacheTable::kSets - 1U))];
+            for (size_t way = 0U; way < ConstantIndexedReadsCacheSet::kWays; ++way) {
+                const auto& entry = cacheSet->Ways[way];
+                if (entry.Valid == 0U ||
+                    entry.ProgramWords.get() != prog.ProgramWords.get() ||
+                    entry.SwizzleWords.get() != prog.SwizzleWords.get() ||
+                    entry.MainOffset != prog.MainOffset ||
+                    entry.BooleanMask != boolMask ||
+                    entry.DiscreteAttrMask != drawReads.DiscreteAttrMask ||
+                    std::memcmp(&entry.Integers, &ints, sizeof(ints)) != 0) {
+                    continue;
+                }
+                bool match = true;
+                for (uint8_t i = 0U; i < entry.AttrCount; ++i) {
+                    if (!SameFloatRowBits(attrs[entry.AttrIdx[i]], entry.AttrVal[i])) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (!match) continue;
+                const auto& floats = draw.VertexShader.Uniforms.Floats;
+                for (uint8_t i = 0U; i < entry.DiscreteRowCount; ++i) {
+                    if (!SameFloatRowBits(floats[entry.DiscreteRowIdx[i]], entry.DiscreteRowVal[i])) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    readsOut = entry.ExactReads;
+                    return entry.Completed != 0U;
+                }
+            }
+        }
+
+        std::array<bool, 16> bools{};
+        for (size_t i = 0; i < 16U; ++i) {
+            bools[i] = ((boolMask >> i) & 1U) != 0U;
         }
         PicaVertexProgramCpuInput cpuIn{};
         cpuIn.Program = *prog.ProgramWords;
@@ -7580,13 +7767,70 @@ bool ResolveConstantIndexedUniformReads(
         cpuIn.EntryPoint = prog.MainOffset;
         readsOut = {0ULL, 0ULL};
         cpuIn.FloatUniformReads = &readsOut;
-        return EvaluatePicaVertexProgramOnCpu(cpuIn, attrs).Completed;
+        PicaVertexProgramCpuTaint taint{};
+        if (cacheable) {
+            cpuIn.Taint = &taint;
+        }
+        const bool completed = EvaluatePicaVertexProgramOnCpu(cpuIn, attrs).Completed;
+
+        if (cacheable && cacheSet != nullptr) {
+            uint8_t discIndices[ConstantIndexedReadsCacheEntry::kMaxDiscreteRows];
+            uint8_t discCount = 0U;
+            bool discFits = true;
+            for (size_t w = 0U; w < 2U && discFits; ++w) {
+                uint64_t bits = taint.Discrete[w];
+                if (w == 1U) bits &= (uint64_t{1} << 32U) - 1U;
+                while (bits != 0U) {
+                    if (discCount >= ConstantIndexedReadsCacheEntry::kMaxDiscreteRows) {
+                        discFits = false;
+                        break;
+                    }
+                    const uint8_t row =
+                        static_cast<uint8_t>(w * 64U + static_cast<size_t>(std::countr_zero(bits)));
+                    discIndices[discCount++] = row;
+                    bits &= bits - 1U;
+                }
+            }
+            if (discFits) {
+                uint8_t victim = cacheSet->NextEvict;
+                for (uint8_t way = 0U; way < ConstantIndexedReadsCacheSet::kWays; ++way) {
+                    if (cacheSet->Ways[way].Valid == 0U) {
+                        victim = way;
+                        break;
+                    }
+                }
+                cacheSet->NextEvict =
+                    static_cast<uint8_t>((victim + 1U) & (ConstantIndexedReadsCacheSet::kWays - 1U));
+                auto& dst = cacheSet->Ways[victim];
+                dst.ProgramWords = prog.ProgramWords;
+                dst.SwizzleWords = prog.SwizzleWords;
+                dst.MainOffset = prog.MainOffset;
+                dst.BooleanMask = boolMask;
+                dst.DiscreteAttrMask = drawReads.DiscreteAttrMask;
+                dst.AttrCount = attrCount;
+                dst.DiscreteRowCount = discCount;
+                dst.Valid = 1U;
+                dst.Completed = completed ? 1U : 0U;
+                dst.Integers = ints;
+                for (uint8_t i = 0U; i < attrCount; ++i) {
+                    dst.AttrIdx[i] = attrIndices[i];
+                    dst.AttrVal[i] = attrs[attrIndices[i]];
+                }
+                const auto& floats = draw.VertexShader.Uniforms.Floats;
+                for (uint8_t i = 0U; i < discCount; ++i) {
+                    dst.DiscreteRowIdx[i] = discIndices[i];
+                    dst.DiscreteRowVal[i] = floats[discIndices[i]];
+                }
+                dst.ExactReads = readsOut;
+            }
+        }
+        return completed;
     };
 
     RowMask curExact{};
     RowMask prevExact{};
-    if (!evalOne(current, curAttrs, curExact) ||
-        !evalOne(previous, prevAttrs, prevExact) ||
+    if (!evalOne(current, curAttrs, currentReads, curExact) ||
+        !evalOne(previous, prevAttrs, prevReads, prevExact) ||
         curExact != prevExact) {
         return false;
     }
@@ -7653,6 +7897,7 @@ void ApplyRigidUniformMatrixGroups(
             handled1 |= uint64_t{7} >> (64U - start);
         }
     };
+    const uint32_t alphaBits = std::bit_cast<uint32_t>(alpha);
     const auto processDirectGroup = [&](size_t start) noexcept -> bool {
         if (!isFree3(start)) return false;
         const bool changed = !Rows3Equal(&before[start], &after[start]);
@@ -7673,8 +7918,8 @@ void ApplyRigidUniformMatrixGroups(
             }
             return false;
         }
-        if (InterpolateRigidTransform3x4(&before[start], &after[start], alpha,
-                                         &vertexUniforms.Floats[start])) {
+        if (InterpolateRigidTransform3x4Cached(&before[start], &after[start], alpha, alphaBits,
+                                               &vertexUniforms.Floats[start])) {
             markHandled3(start);
             return true;
         }
@@ -7695,6 +7940,26 @@ void ApplyRigidUniformMatrixGroups(
     struct PendingBoneWrite {
         size_t Start;
         std::array<std::array<float, 4>, 3> Rows;
+    };
+    enum class PreScanSlotKind : uint8_t {
+        UnchangedValid,
+        UnchangedGap,
+        UnchangedStopEarly,
+        ChangedTightColRigid,
+        ChangedRowRigid,
+        ChangedPolarOnly,
+        ChangedSlowFallback,
+        ChangedFailed,
+    };
+    struct PreScanSlot {
+        PreScanSlotKind Kind;
+        bool Reflected;
+        float Qa[4];
+        float Qb[4];
+        float ScaleA[3];
+        float ScaleB[3];
+        float TransA[3];
+        float TransB[3];
     };
     const auto blendBone3x4 = [&](const std::array<float, 4>* a,
                                   const std::array<float, 4>* b,
@@ -7718,6 +7983,8 @@ void ApplyRigidUniformMatrixGroups(
         return InterpolatePolarTransform3x4(a, b, alpha, out, absQuatDotOut);
     };
     const auto runPaletteScan = [&](size_t base, size_t limitEnd, bool allowRootRelative,
+                                    std::array<PreScanSlot, 32>& preSlots,
+                                    size_t& preScannedCount,
                                     std::array<PendingBoneWrite, 32>& pendingWrites,
                                     size_t& pendingCount,
                                     std::array<size_t, 32>& paletteSlots,
@@ -7760,14 +8027,14 @@ void ApplyRigidUniformMatrixGroups(
 
         // Pre-scan the active palette segment to pick a consensus root instead
         // of hardcoding Slot 0 (which is a swinging thigh/arm on some rigs).
-        // Pick the changed bone with the smallest world rotation angle (largest
-        // absQuatDot, breaking ties by rigid eligibility and palette consensus)
-        // and activate root-relative blending only when the root itself rotated
-        // >= 12 deg AND transforming into its frame strictly reduces rotation
-        // for a majority of the other valid bones.
+        // Cache each slot's classification and rigid decomposition in preSlots
+        // so Pass 2 (and any root-relative fallback retry) writes blended bones
+        // directly without decomposing every bone a second time.
         if (allowRootRelative && limitEnd >= base + 6U) {
+            preScannedCount = 0U;
             struct CandidateSlot {
                 size_t Start = 0U;
+                size_t PreSlotIdx = 0U;
                 bool Changed = false;
                 bool ValidRigidRoot = false;
                 float Delta[4] = {0.0F, 0.0F, 0.0F, 1.0F};
@@ -7782,32 +8049,78 @@ void ApplyRigidUniformMatrixGroups(
 
             for (size_t start = base; start + 3U <= limitEnd; start += 3U) {
                 if (start + 3U > inspectedEndOut) inspectedEndOut = start + 3U;
+                const size_t psIdx = preScannedCount++;
+                PreScanSlot& ps = preSlots[psIdx];
                 const bool changed = !Rows3Equal(&before[start], &after[start]);
                 if (!changed) {
                     if (!HasZeroRow3x3(&before[start]) && IsValidTransform3x4(&before[start])) {
-                        candidates[candidateCount++] = {start, false, false, {0.0F, 0.0F, 0.0F, 1.0F}, 1.0F};
+                        ps.Kind = PreScanSlotKind::UnchangedValid;
+                        candidates[candidateCount++] = {start, psIdx, false, false, {0.0F, 0.0F, 0.0F, 1.0F}, 1.0F};
                         preSawAnyValid = true;
                         continue;
                     }
                     if (preSawAnyValid) {
+                        ps.Kind = PreScanSlotKind::UnchangedGap;
                         safeCandidateCount = candidateCount;
                         preEverSawGap = true;
                         continue;
                     }
+                    ps.Kind = PreScanSlotKind::UnchangedStopEarly;
                     break;
                 }
                 DecomposedRigid3x4 dA, dB;
                 float cosA = 1.0F, cosB = 1.0F;
-                const bool colOk = TryDecomposeRigid3x4<true>(&before[start], dA, cosA) &&
-                                   TryDecomposeRigid3x4<true>(&after[start], dB, cosB);
+                const bool colOkA = TryDecomposeRigid3x4<true>(&before[start], dA, cosA);
+                bool colOk = false;
+                bool colSame3x3Tight = false;
+                if (colOkA && cosA == 0.0F && Matrix3x3RowsEqual(&before[start], &after[start])) {
+                    const float n0 = after[start][0] * after[start][0] +
+                                     after[start + 1U][0] * after[start + 1U][0] +
+                                     after[start + 2U][0] * after[start + 2U][0];
+                    const float n1 = after[start][1] * after[start][1] +
+                                     after[start + 1U][1] * after[start + 1U][1] +
+                                     after[start + 2U][1] * after[start + 2U][1];
+                    const float n2 = after[start][2] * after[start][2] +
+                                     after[start + 1U][2] * after[start + 1U][2] +
+                                     after[start + 2U][2] * after[start + 2U][2];
+                    const float tSqB = after[start][3] * after[start][3] +
+                                       after[start + 1U][3] * after[start + 1U][3] +
+                                       after[start + 2U][3] * after[start + 2U][3];
+                    if ((n0 + n1 + n2 + tSqB) < 1.0e36F) [[likely]] {
+                        colOk = true;
+                        colSame3x3Tight = true;
+                        cosB = 0.0F;
+                        dB.Scale[0] = dA.Scale[0];
+                        dB.Scale[1] = dA.Scale[1];
+                        dB.Scale[2] = dA.Scale[2];
+                        dB.Translation[0] = after[start][3];
+                        dB.Translation[1] = after[start + 1U][3];
+                        dB.Translation[2] = after[start + 2U][3];
+                        dB.Reflected = dA.Reflected;
+                    }
+                } else if (colOkA) {
+                    colOk = TryDecomposeRigid3x4<true>(&after[start], dB, cosB);
+                }
                 if (colOk && cosA == 0.0F && cosB == 0.0F && dA.Reflected == dB.Reflected) [[likely]] {
                     float qa[4], qb[4], delta[4];
                     MatrixToQuaternion(dA.R, qa[0], qa[1], qa[2], qa[3]);
-                    MatrixToQuaternion(dB.R, qb[0], qb[1], qb[2], qb[3]);
+                    if (colSame3x3Tight) {
+                        qb[0] = qa[0]; qb[1] = qa[1]; qb[2] = qa[2]; qb[3] = qa[3];
+                    } else {
+                        MatrixToQuaternion(dB.R, qb[0], qb[1], qb[2], qb[3]);
+                    }
+                    ps.Kind = PreScanSlotKind::ChangedTightColRigid;
+                    ps.Reflected = dA.Reflected;
+                    std::memcpy(ps.Qa, qa, sizeof(qa));
+                    std::memcpy(ps.Qb, qb, sizeof(qb));
+                    std::memcpy(ps.ScaleA, dA.Scale, sizeof(dA.Scale));
+                    std::memcpy(ps.ScaleB, dB.Scale, sizeof(dB.Scale));
+                    std::memcpy(ps.TransA, dA.Translation, sizeof(dA.Translation));
+                    std::memcpy(ps.TransB, dB.Translation, sizeof(dB.Translation));
                     computeDeltaQuat(qa, qb, delta);
                     const bool rootEligible =
                         IsRigidRootScaleEligible(dA.Reflected, dA.Scale, dB.Reflected, dB.Scale);
-                    candidates[candidateCount++] = {start, true, rootEligible,
+                    candidates[candidateCount++] = {start, psIdx, true, rootEligible,
                                                     {delta[0], delta[1], delta[2], delta[3]},
                                                     std::fabs(delta[3])};
                     preSawAnyValid = true;
@@ -7818,15 +8131,28 @@ void ApplyRigidUniformMatrixGroups(
                 if (colOk && dA.Reflected == dB.Reflected) {
                     MatrixToQuaternion(dA.R, qa[0], qa[1], qa[2], qa[3]);
                     MatrixToQuaternion(dB.R, qb[0], qb[1], qb[2], qb[3]);
+                    ps.Kind = PreScanSlotKind::ChangedSlowFallback;
                     extracted = true;
                 } else {
                     DecomposedRigid3x4 rA, rB;
                     float rCosA = 1.0F, rCosB = 1.0F;
-                    if (TryDecomposeRigid3x4<false>(&before[start], rA, rCosA) &&
-                        TryDecomposeRigid3x4<false>(&after[start], rB, rCosB) &&
-                        rA.Reflected == rB.Reflected) {
+                    const bool rowOk = TryDecomposeRigid3x4<false>(&before[start], rA, rCosA) &&
+                                       TryDecomposeRigid3x4<false>(&after[start], rB, rCosB);
+                    if (rowOk && rA.Reflected == rB.Reflected) {
                         MatrixToQuaternion(rA.R, qa[0], qa[1], qa[2], qa[3]);
                         MatrixToQuaternion(rB.R, qb[0], qb[1], qb[2], qb[3]);
+                        if (!colOk) {
+                            ps.Kind = PreScanSlotKind::ChangedRowRigid;
+                            ps.Reflected = rA.Reflected;
+                            std::memcpy(ps.Qa, qa, sizeof(qa));
+                            std::memcpy(ps.Qb, qb, sizeof(qb));
+                            std::memcpy(ps.ScaleA, rA.Scale, sizeof(rA.Scale));
+                            std::memcpy(ps.ScaleB, rB.Scale, sizeof(rB.Scale));
+                            std::memcpy(ps.TransA, rA.Translation, sizeof(rA.Translation));
+                            std::memcpy(ps.TransB, rB.Translation, sizeof(rB.Translation));
+                        } else {
+                            ps.Kind = PreScanSlotKind::ChangedSlowFallback;
+                        }
                         extracted = true;
                     } else if (!HasZeroRow3x3(&before[start]) && !HasZeroRow3x3(&after[start]) &&
                                Rows3AllPlain(&before[start]) && Rows3AllPlain(&after[start])) {
@@ -7836,6 +8162,9 @@ void ApplyRigidUniformMatrixGroups(
                             if (eb.Status == 1U && ea.Reflected == eb.Reflected) {
                                 std::memcpy(qa, ea.Q, sizeof(qa));
                                 std::memcpy(qb, eb.Q, sizeof(qb));
+                                ps.Kind = (!colOk && !rowOk)
+                                              ? PreScanSlotKind::ChangedPolarOnly
+                                              : PreScanSlotKind::ChangedSlowFallback;
                                 extracted = true;
                             }
                         }
@@ -7844,12 +8173,13 @@ void ApplyRigidUniformMatrixGroups(
                 if (extracted) {
                     float delta[4];
                     computeDeltaQuat(qa, qb, delta);
-                    candidates[candidateCount++] = {start, true, false,
+                    candidates[candidateCount++] = {start, psIdx, true, false,
                                                     {delta[0], delta[1], delta[2], delta[3]},
                                                     std::fabs(delta[3])};
                     preSawAnyValid = true;
                     continue;
                 }
+                ps.Kind = PreScanSlotKind::ChangedFailed;
                 if (preEverSawGap) {
                     candidateCount = safeCandidateCount;
                     break;
@@ -7915,15 +8245,14 @@ void ApplyRigidUniformMatrixGroups(
                         }
                     }
                     if (reducedCount > otherCount / 2U) {
-                        DecomposedRigid3x4 rootA, rootB;
-                        float cosA = 1.0F, cosB = 1.0F;
-                        if (TryDecomposeRigid3x4<true>(&before[chosen.Start], rootA, cosA) &&
-                            TryDecomposeRigid3x4<true>(&after[chosen.Start], rootB, cosB) &&
-                            cosA == 0.0F && cosB == 0.0F &&
-                            !RootPlaceJumps(before, after, chosen.Start, usedCameraViewOut) &&
+                        const PreScanSlot& rps = preSlots[chosen.PreSlotIdx];
+                        if (!RootPlaceJumps(before, after, chosen.Start, usedCameraViewOut) &&
                             TryInvertAffine3x4(&before[chosen.Start], rootInvBefore) &&
                             TryInvertAffine3x4(&after[chosen.Start], rootInvAfter) &&
-                            BlendDecomposedRigid3x4<true>(rootA, rootB, alpha, rootBlended.data())) {
+                            BlendQuatScaleRigid3x4<true>(
+                                rps.Qa, rps.ScaleA, rps.TransA, rps.Reflected,
+                                rps.Qb, rps.ScaleB, rps.TransB, rps.Reflected,
+                                alpha, rootBlended.data())) {
                             rootStart = chosen.Start;
                             rootRelativeActive = true;
                         }
@@ -7932,28 +8261,47 @@ void ApplyRigidUniformMatrixGroups(
             }
         }
 
-        for (size_t start = base; start + 3U <= limitEnd; start += 3U) {
+        for (size_t start = base, slotIdx = 0U; start + 3U <= limitEnd; start += 3U, ++slotIdx) {
             if (start + 3U > inspectedEndOut) inspectedEndOut = start + 3U;
-            const bool changed = !Rows3Equal(&before[start], &after[start]);
-            if (!changed) {
-                if (!HasZeroRow3x3(&before[start]) && IsValidTransform3x4(&before[start])) {
+            const PreScanSlot* cached = (slotIdx < preScannedCount) ? &preSlots[slotIdx] : nullptr;
+            if (cached != nullptr) {
+                if (cached->Kind == PreScanSlotKind::UnchangedValid) {
                     paletteSlots[paletteSlotCount++] = start;
                     sawAnyValidBone = true;
                     continue;
                 }
-                if (sawAnyValidBone) {
-                    // Unchanged non-transform slot (for example an unused zero
-                    // slot like c70 after the active bones): checkpoint valid
-                    // bones seen so far and keep scanning in case of a sparse
-                    // palette. Any later failure drops only the trailing segment
-                    // after this gap, never invalidating prior valid bones.
+                if (cached->Kind == PreScanSlotKind::UnchangedGap) {
                     safePendingCount = pendingCount;
                     safePaletteSlotCount = paletteSlotCount;
                     everSawUnchangedGap = true;
                     continue;
                 }
-                stoppedEarlyOut = true;
-                break;
+                if (cached->Kind == PreScanSlotKind::UnchangedStopEarly) {
+                    stoppedEarlyOut = true;
+                    break;
+                }
+            } else {
+                const bool changed = !Rows3Equal(&before[start], &after[start]);
+                if (!changed) {
+                    if (!HasZeroRow3x3(&before[start]) && IsValidTransform3x4(&before[start])) {
+                        paletteSlots[paletteSlotCount++] = start;
+                        sawAnyValidBone = true;
+                        continue;
+                    }
+                    if (sawAnyValidBone) {
+                        // Unchanged non-transform slot (for example an unused zero
+                        // slot like c70 after the active bones): checkpoint valid
+                        // bones seen so far and keep scanning in case of a sparse
+                        // palette. Any later failure drops only the trailing segment
+                        // after this gap, never invalidating prior valid bones.
+                        safePendingCount = pendingCount;
+                        safePaletteSlotCount = paletteSlotCount;
+                        everSawUnchangedGap = true;
+                        continue;
+                    }
+                    stoppedEarlyOut = true;
+                    break;
+                }
             }
 
             auto& dstRows = pendingWrites[pendingCount].Rows;
@@ -7995,6 +8343,32 @@ void ApplyRigidUniformMatrixGroups(
                         return;
                     }
                 }
+            } else if (cached != nullptr) {
+                switch (cached->Kind) {
+                case PreScanSlotKind::ChangedTightColRigid:
+                    ok = BlendQuatScaleRigid3x4<true>(
+                             cached->Qa, cached->ScaleA, cached->TransA, cached->Reflected,
+                             cached->Qb, cached->ScaleB, cached->TransB, cached->Reflected,
+                             alpha, dstRows.data()) ||
+                         InterpolatePolarTransform3x4(&before[start], &after[start], alpha, dstRows);
+                    break;
+                case PreScanSlotKind::ChangedRowRigid:
+                    ok = BlendQuatScaleRigid3x4<false>(
+                             cached->Qa, cached->ScaleA, cached->TransA, cached->Reflected,
+                             cached->Qb, cached->ScaleB, cached->TransB, cached->Reflected,
+                             alpha, dstRows.data()) ||
+                         InterpolatePolarTransform3x4(&before[start], &after[start], alpha, dstRows);
+                    break;
+                case PreScanSlotKind::ChangedPolarOnly:
+                    ok = InterpolatePolarTransform3x4(&before[start], &after[start], alpha, dstRows);
+                    break;
+                case PreScanSlotKind::ChangedSlowFallback:
+                    ok = blendBone3x4(&before[start], &after[start], dstRows);
+                    break;
+                default:
+                    ok = false;
+                    break;
+                }
             } else {
                 ok = blendBone3x4(&before[start], &after[start], dstRows);
             }
@@ -8020,7 +8394,6 @@ void ApplyRigidUniformMatrixGroups(
             break;
         }
     };
-    const uint32_t alphaBits = std::bit_cast<uint32_t>(alpha);
     const auto processPaletteAt = [&](size_t base) noexcept -> bool {
         // Compute the contiguous scan bound [base, scanEnd) in O(1) via the
         // first blocked row (already handled or strictly-direct), then tighten
@@ -8150,6 +8523,8 @@ void ApplyRigidUniformMatrixGroups(
             }
         }
 
+        std::array<PreScanSlot, 32> preSlots;
+        size_t preScannedCount = 0U;
         std::array<PendingBoneWrite, 32> pendingWrites;
         std::array<size_t, 32> paletteSlots;
         size_t pendingCount = 0U;
@@ -8161,7 +8536,7 @@ void ApplyRigidUniformMatrixGroups(
         bool stoppedEarly1 = false;
         bool usedCameraView = false;
 
-        runPaletteScan(base, trimmedEnd, true, pendingWrites, pendingCount, paletteSlots, paletteSlotCount,
+        runPaletteScan(base, trimmedEnd, true, preSlots, preScannedCount, pendingWrites, pendingCount, paletteSlots, paletteSlotCount,
                        sawAnyValidBone, paletteFailed, rootRelativeRejected,
                        inspectedEnd1, stoppedEarly1, usedCameraView);
         size_t inspectedEnd = inspectedEnd1;
@@ -8169,7 +8544,7 @@ void ApplyRigidUniformMatrixGroups(
         if (rootRelativeRejected) {
             size_t inspectedEnd2 = base;
             bool stoppedEarly2 = false;
-            runPaletteScan(base, trimmedEnd, false, pendingWrites, pendingCount, paletteSlots, paletteSlotCount,
+            runPaletteScan(base, trimmedEnd, false, preSlots, preScannedCount, pendingWrites, pendingCount, paletteSlots, paletteSlotCount,
                            sawAnyValidBone, paletteFailed, rootRelativeRejected,
                            inspectedEnd2, stoppedEarly2, usedCameraView);
             inspectedEnd = std::max(inspectedEnd1, inspectedEnd2);
@@ -8265,7 +8640,9 @@ void ApplyRigidUniformMatrixGroups(
                         }
                         continue;
                     }
-                    if (blendBone3x4(&before[s], &after[s], writes[writeCount].Rows)) {
+                    if (InterpolateRigidTransform3x4Cached(&before[s], &after[s], alpha, alphaBits,
+                                                           writes[writeCount].Rows.data()) ||
+                        InterpolatePolarTransform3x4(&before[s], &after[s], alpha, writes[writeCount].Rows)) {
                         writes[writeCount++].Start = s;
                         anyValid = true;
                     } else {

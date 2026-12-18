@@ -38,12 +38,22 @@ class VisualStepPrePreparePolicy final {
     static constexpr double kMaxObservedMs = 8.0;
     static constexpr double kDefaultPrepareMs = 2.5;
     static constexpr double kDefaultSampleMs = 3.5;
-    static constexpr double kDefaultSafetyMarginMs = 1.5;
+    static constexpr double kDefaultSafetyMarginMs = 2.0;
     static constexpr double kEmaAlpha = 0.2;
 
     explicit VisualStepPrePreparePolicy(
-        double safetyMarginMs = kDefaultSafetyMarginMs) noexcept
-        : mSafetyMarginMs(std::clamp(safetyMarginMs, 0.25, 6.0)) {}
+        double safetyMarginMs = kDefaultSafetyMarginMs,
+        bool stage2SampleEnabled = false) noexcept
+        : mSafetyMarginMs(std::clamp(safetyMarginMs, 0.25, 6.0)),
+          mStage2SampleEnabled(stage2SampleEnabled) {}
+
+    [[nodiscard]] bool Stage2SampleEnabled() const noexcept {
+        return mStage2SampleEnabled;
+    }
+
+    void SetStage2SampleEnabled(bool enabled) noexcept {
+        mStage2SampleEnabled = enabled;
+    }
 
     [[nodiscard]] double PrepareEstimateMs() const noexcept {
         return mPrepareMsEma;
@@ -69,7 +79,7 @@ class VisualStepPrePreparePolicy final {
     }
 
     [[nodiscard]] bool CanStartSample(double remainingMs) const noexcept {
-        return std::isfinite(remainingMs) &&
+        return mStage2SampleEnabled && std::isfinite(remainingMs) &&
                remainingMs >= mSampleMsEma + mSafetyMarginMs;
     }
 
@@ -116,6 +126,7 @@ class VisualStepPrePreparePolicy final {
     double mPrepareMsEma = kDefaultPrepareMs;
     double mSampleMsEma = kDefaultSampleMs;
     double mSafetyMarginMs = kDefaultSafetyMarginMs;
+    bool mStage2SampleEnabled = false;
     bool mHasPrepareSample = false;
     bool mHasSampleSample = false;
 };

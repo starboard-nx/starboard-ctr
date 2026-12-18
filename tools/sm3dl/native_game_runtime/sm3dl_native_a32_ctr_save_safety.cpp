@@ -8,9 +8,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <fstream>
-#include <iterator>
+#include <limits>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -149,9 +150,51 @@ uint64_t Checksum(const std::vector<char>& bytes) {
 }
 
 bool ReadBytes(const std::filesystem::path& path, std::vector<char>& bytes) {
-    std::ifstream input(path, std::ios::binary);
+    bytes.clear();
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) return false;
-    bytes.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    const std::streampos endPos = input.tellg();
+    if (endPos < std::streampos(0)) return false;
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
+    if (fileSize > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+        return false;
+    }
+    const size_t size = static_cast<size_t>(fileSize);
+    bytes.resize(size);
+    input.seekg(0, std::ios::beg);
+    if (!input) {
+        bytes.clear();
+        return false;
+    }
+    if (size > 0U && !input.read(bytes.data(), static_cast<std::streamsize>(size))) {
+        bytes.clear();
+        return false;
+    }
+    return !input.bad();
+}
+
+bool ReadUint8Bytes(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
+    bytes.clear();
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) return false;
+    const std::streampos endPos = input.tellg();
+    if (endPos < std::streampos(0)) return false;
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
+    if (fileSize > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+        return false;
+    }
+    const size_t size = static_cast<size_t>(fileSize);
+    bytes.resize(size);
+    input.seekg(0, std::ios::beg);
+    if (!input) {
+        bytes.clear();
+        return false;
+    }
+    if (size > 0U && !input.read(reinterpret_cast<char*>(bytes.data()),
+                                 static_cast<std::streamsize>(size))) {
+        bytes.clear();
+        return false;
+    }
     return !input.bad();
 }
 
@@ -210,6 +253,39 @@ bool CopyBackup(const std::filesystem::path& source, std::filesystem::path desti
         destination = UnusedPath(destination.parent_path(), destination.filename().string());
     const auto partial = WithSuffix(destination, kCtrSaveJournalTemporarySuffix);
     if (!CopyBytes(source, partial)) return false;
+    RenamePath(partial, destination, error);
+    if (error) {
+        std::filesystem::remove(partial, error);
+        return false;
+    }
+    return true;
+}
+
+bool CopyBackupBytes(std::span<const uint8_t> bytes, std::filesystem::path destination) {
+    std::error_code error;
+    if (std::filesystem::exists(destination, error))
+        destination = UnusedPath(destination.parent_path(), destination.filename().string());
+    const auto partial = WithSuffix(destination, kCtrSaveJournalTemporarySuffix);
+    std::filesystem::create_directories(partial.parent_path(), error);
+    {
+        std::ofstream output(partial, std::ios::binary | std::ios::trunc);
+        if (!bytes.empty()) {
+            output.write(reinterpret_cast<const char*>(bytes.data()),
+                         static_cast<std::streamsize>(bytes.size()));
+        }
+        output.close();
+    }
+    if (gCopyFault) gCopyFault(partial);
+    std::vector<char> copy;
+    const uint64_t expectedHash = CtrSaveFnv1a64(bytes);
+    const bool verified = ReadBytes(partial, copy) && copy.size() == bytes.size() &&
+                          Checksum(copy) == expectedHash;
+    if (!verified) {
+        std::fprintf(stderr, "SM3DL_SAVE_COPY_MISMATCH <ram> -> %s (%zu of %zu bytes; copy discarded)\n",
+                     partial.string().c_str(), copy.size(), bytes.size());
+        std::filesystem::remove(partial, error);
+        return false;
+    }
     RenamePath(partial, destination, error);
     if (error) {
         std::filesystem::remove(partial, error);
@@ -651,8 +727,7 @@ void PruneCtrSaveBackups(const std::filesystem::path& backupRoot, size_t keep,
 
 bool ReplaceCtrSaveFile(const std::filesystem::path& source, const std::filesystem::path& destination) {
     std::error_code error;
-    RenamePath(source, destination, error);
-    if (error == std::errc::file_exists) {
+    const auto swapOverExisting = [&](bool skipInitialRename) -> bool {
         // Horizon: rename over an existing file gives EEXIST. Never remove
         // the destination before the new file is in: it becomes
         // <destination>.sm3dl-old and is removed only afterwards; if the
@@ -667,6 +742,11 @@ bool ReplaceCtrSaveFile(const std::filesystem::path& source, const std::filesyst
             std::filesystem::remove(previous, staleError);
             RenamePath(destination, previous, asideError);
         }
+        if (skipInitialRename && asideError == std::errc::no_such_file_or_directory) {
+            // Destination did not exist yet: install source directly.
+            RenamePath(source, destination, error);
+            return !error;
+        }
         if (asideError) return false;  // destination and source intact
         RenamePath(source, destination, error);
         if (error) {
@@ -679,9 +759,28 @@ bool ReplaceCtrSaveFile(const std::filesystem::path& source, const std::filesyst
         }
         std::error_code removeError;
         std::filesystem::remove(previous, removeError);
+        return true;
+    };
+
+#if defined(__SWITCH__)
+    // On Horizon SDMC, rename(tmp, existing) always returns EEXIST; move the
+    // existing destination to .sm3dl-old first to avoid a wasted metadata IPC.
+    const bool ok = swapOverExisting(/*skipInitialRename=*/true);
+#else
+    bool ok = false;
+    if (gRenameFailsOnExisting) {
+        ok = swapOverExisting(/*skipInitialRename=*/true);
+    } else {
+        RenamePath(source, destination, error);
+        if (error == std::errc::file_exists) {
+            ok = swapOverExisting(/*skipInitialRename=*/false);
+        } else {
+            ok = !error;
+        }
     }
-    if (!error) SyncToDisk(CtrLexicalDirectory(destination.parent_path()), true);
-    return !error;
+#endif
+    if (ok) SyncToDisk(CtrLexicalDirectory(destination.parent_path()), true);
+    return ok;
 }
 
 void SetCtrSaveRenameFailsOnExistingForTesting(bool enabled) noexcept {
@@ -709,6 +808,7 @@ bool CtrSaveJournal::Covers(const std::filesystem::path& file) const {
 }
 
 void CtrSaveJournal::RecoverOnce() {
+    std::scoped_lock lock(mMutex);
     if (mRecovered) return;
     mRecovered = true;
     std::vector<std::filesystem::path> committed, temporary, previous;
@@ -750,36 +850,604 @@ void CtrSaveJournal::RecoverOnce() {
 }
 
 void CtrSaveJournal::PrepareSessionBackup() {
+    if (mSessionBackupPrepared.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lock(mMutex);
+    if (mSessionBackupPrepared.load(std::memory_order_relaxed) &&
+        mPreparedSaveRoot == mDirectory) {
+        return;
+    }
     RecoverOnce();
+    mSessionBackupScans.fetch_add(1U, std::memory_order_relaxed);
     const auto files = FilesIn(mDirectory, false);
-    if (files.empty()) return;
-    const auto latestGeneration = FindLatestBackupGeneration(mBackupRoot);
-    for (const auto& relative : files) {
-        const auto file = mDirectory / relative;
-        const auto key = Key(file);
-        if (mBackedUp.contains(key)) continue;
-        if (latestGeneration.has_value()) {
-            const auto existingBackup = *latestGeneration / relative;
-            std::error_code backupError;
-            if (std::filesystem::is_regular_file(existingBackup, backupError) && !backupError) {
-                std::vector<char> sourceBytes, backupBytes;
-                if (ReadBytes(ActivePath(file), sourceBytes) &&
-                    ReadBytes(existingBackup, backupBytes) &&
-                    sourceBytes == backupBytes) {
-                    mBackedUp.insert(key);
-                    continue;
+    if (!files.empty()) {
+        const auto latestGeneration = FindLatestBackupGeneration(mBackupRoot);
+        for (const auto& relative : files) {
+            const auto file = mDirectory / relative;
+            const auto key = Key(file);
+            if (mBackedUp.contains(key)) continue;
+            if (latestGeneration.has_value()) {
+                const auto existingBackup = *latestGeneration / relative;
+                std::error_code backupError;
+                if (std::filesystem::is_regular_file(existingBackup, backupError) && !backupError) {
+                    std::vector<char> sourceBytes, backupBytes;
+                    if (ReadBytes(DiskCommittedPathLocked(file), sourceBytes) &&
+                        ReadBytes(existingBackup, backupBytes) &&
+                        sourceBytes == backupBytes) {
+                        mBackedUp.insert(key);
+                        if (sourceBytes.size() <= kMaxCachedSaveFileBytes &&
+                            !mPending.contains(key)) {
+                            std::vector<uint8_t> cached(sourceBytes.size());
+                            if (!sourceBytes.empty()) {
+                                std::memcpy(cached.data(), sourceBytes.data(), sourceBytes.size());
+                            }
+                            StoreCleanCacheLocked(key, std::move(cached));
+                        }
+                        continue;
+                    }
                 }
             }
+            Backup(file, false);
         }
-        Backup(file, false);
     }
+    mPreparedSaveRoot = mDirectory;
+    mSessionBackupPrepared.store(true, std::memory_order_release);
+}
+
+std::filesystem::path CtrSaveJournal::DiskCommittedPathLocked(const std::filesystem::path& file) const {
+    const auto key = Key(file);
+    if (mStranded.contains(key)) return WithSuffix(file, kCtrSaveJournalCommittedSuffix);
+    return file;
 }
 
 std::filesystem::path CtrSaveJournal::ActivePath(const std::filesystem::path& file) const {
+    std::scoped_lock lock(mMutex);
     const auto key = Key(file);
     if (mPending.contains(key)) return WithSuffix(file, kCtrSaveJournalTemporarySuffix);
     if (mStranded.contains(key)) return WithSuffix(file, kCtrSaveJournalCommittedSuffix);
     return file;
+}
+
+void CtrSaveJournal::EraseCacheEntryLocked(std::map<std::string, CachedFile>::iterator it) {
+    if (it == mRamCache.end()) return;
+    const size_t bytes = it->second.Bytes.size();
+    mTotalCachedBytes = mTotalCachedBytes >= bytes ? (mTotalCachedBytes - bytes) : 0U;
+    mRamCache.erase(it);
+}
+
+void CtrSaveJournal::EvictCleanCacheIfNeededLocked(size_t incomingBytes,
+                                                   const std::string& keepKey) {
+    while (mTotalCachedBytes + incomingBytes > kMaxTotalCachedSaveBytes) {
+        auto victim = mRamCache.end();
+        for (auto it = mRamCache.begin(); it != mRamCache.end(); ++it) {
+            if (it->second.Dirty || it->first == keepKey) continue;
+            if (victim == mRamCache.end() || it->second.LastAccess < victim->second.LastAccess) {
+                victim = it;
+            }
+        }
+        if (victim == mRamCache.end()) break;
+        EraseCacheEntryLocked(victim);
+    }
+}
+
+void CtrSaveJournal::StoreCleanCacheLocked(const std::string& key, std::vector<uint8_t> bytes) {
+    if (bytes.size() > kMaxCachedSaveFileBytes || mPending.contains(key)) return;
+    if (auto existing = mRamCache.find(key); existing != mRamCache.end()) {
+        if (existing->second.Dirty) return;
+        EraseCacheEntryLocked(existing);
+    }
+    EvictCleanCacheIfNeededLocked(bytes.size(), key);
+    const size_t added = bytes.size();
+    auto& entry = mRamCache[key];
+    entry.Bytes = std::move(bytes);
+    entry.Dirty = false;
+    entry.LastAccess = ++mCacheClock;
+    mTotalCachedBytes += added;
+}
+
+bool CtrSaveJournal::WriteDiskStreamLocked(const std::filesystem::path& target,
+                                           bool truncateTarget, uint64_t offset,
+                                           std::span<const uint8_t> data,
+                                           uint64_t* outNewSize) {
+    std::fstream stream(target, truncateTarget
+                                    ? (std::ios::binary | std::ios::out | std::ios::trunc)
+                                    : (std::ios::binary | std::ios::in | std::ios::out));
+    if (!truncateTarget) stream.seekp(static_cast<std::streamoff>(offset));
+    if (!data.empty()) {
+        stream.write(reinterpret_cast<const char*>(data.data()),
+                     static_cast<std::streamsize>(data.size()));
+    }
+    stream.flush();
+    stream.seekp(0, std::ios::end);
+    const auto endPos = stream.tellp();
+    bool success = static_cast<bool>(stream) && endPos >= std::streampos(0);
+    stream.close();
+    success = success && !stream.fail();
+    if (success && outNewSize != nullptr) {
+        *outNewSize = static_cast<uint64_t>(endPos);
+    }
+    return success;
+}
+
+bool CtrSaveJournal::SpillBufferedTransactionToDiskLocked(
+    const std::filesystem::path& file, Transaction& transaction,
+    std::map<std::string, CachedFile>::iterator cacheIt) {
+    // Ensure pre-session backup exists before touching disk.
+    Backup(file, false);
+    const auto temporary = WithSuffix(file, kCtrSaveJournalTemporarySuffix);
+    if (!file.parent_path().empty() && CtrLexicalDirectory(file.parent_path()) != mDirectory) {
+        std::error_code dirError;
+        std::filesystem::create_directories(file.parent_path(), dirError);
+    }
+    bool writeOk = false;
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (output) {
+            if (!cacheIt->second.Bytes.empty()) {
+                output.write(reinterpret_cast<const char*>(cacheIt->second.Bytes.data()),
+                             static_cast<std::streamsize>(cacheIt->second.Bytes.size()));
+            }
+            output.flush();
+            const std::streampos endPos = output.tellp();
+            output.close();
+            writeOk = static_cast<bool>(output) && !output.fail() &&
+                      endPos == static_cast<std::streampos>(cacheIt->second.Bytes.size());
+        }
+    }
+    transaction.BufferedInRam = false;
+    EraseCacheEntryLocked(cacheIt);
+    if (!writeOk) {
+        transaction.Failed = true;
+        return false;
+    }
+    return true;
+}
+
+bool CtrSaveJournal::HasFile(const std::filesystem::path& file) {
+    std::scoped_lock lock(mMutex);
+    RecoverOnce();
+    const auto key = Key(file);
+    if (mRamCache.contains(key) || mPending.contains(key) || mStranded.contains(key)) {
+        return true;
+    }
+    std::error_code error;
+    return std::filesystem::exists(file, error);
+}
+
+bool CtrSaveJournal::TryGetCachedFileSize(const std::filesystem::path& file,
+                                          uint64_t* outSize) const {
+    if (outSize == nullptr) return false;
+    std::scoped_lock lock(mMutex);
+    const auto it = mRamCache.find(Key(file));
+    if (it == mRamCache.end()) return false;
+    *outSize = it->second.Bytes.size();
+    return true;
+}
+
+bool CtrSaveJournal::FileSize(const std::filesystem::path& file, uint64_t* outSize) {
+    if (outSize == nullptr) return false;
+    std::scoped_lock lock(mMutex);
+    RecoverOnce();
+    const auto key = Key(file);
+    if (const auto it = mRamCache.find(key); it != mRamCache.end()) {
+        it->second.LastAccess = ++mCacheClock;
+        *outSize = it->second.Bytes.size();
+        return true;
+    }
+    std::error_code error;
+    const auto size = std::filesystem::file_size(ActivePath(file), error);
+    if (error) return false;
+    *outSize = size;
+    return true;
+}
+
+bool CtrSaveJournal::HasCachedFile(const std::filesystem::path& file) const {
+    std::scoped_lock lock(mMutex);
+    return mRamCache.contains(Key(file));
+}
+
+bool CtrSaveJournal::TryReadCachedBytes(const std::filesystem::path& file,
+                                        std::vector<uint8_t>* outBytes) const {
+    if (outBytes == nullptr) return false;
+    std::scoped_lock lock(mMutex);
+    const auto it = mRamCache.find(Key(file));
+    if (it == mRamCache.end()) return false;
+    *outBytes = it->second.Bytes;
+    return true;
+}
+
+bool CtrSaveJournal::ReadFile(const std::filesystem::path& file, uint64_t offset,
+                              uint32_t length, ReadSinkFn sink, void* context,
+                              uint32_t* bytesRead, bool* sinkFailed) {
+    if (bytesRead != nullptr) *bytesRead = 0U;
+    if (sinkFailed != nullptr) *sinkFailed = false;
+    if (sink == nullptr) return false;
+    std::scoped_lock lock(mMutex);
+    RecoverOnce();
+    const auto key = Key(file);
+    auto cacheIt = mRamCache.find(key);
+    if (cacheIt == mRamCache.end() && !mPending.contains(key)) {
+        const auto active = DiskCommittedPathLocked(file);
+        std::ifstream stream(active, std::ios::binary | std::ios::ate);
+        if (!stream) return false;
+        const std::streampos endPos = stream.tellg();
+        if (endPos < std::streampos(0)) return false;
+        const uint64_t fileSize = static_cast<uint64_t>(endPos);
+        if (fileSize <= kMaxCachedSaveFileBytes) {
+            std::vector<uint8_t> full(static_cast<size_t>(fileSize));
+            stream.seekg(0, std::ios::beg);
+            if (!stream) return false;
+            if (fileSize > 0U &&
+                !stream.read(reinterpret_cast<char*>(full.data()),
+                             static_cast<std::streamsize>(fileSize))) {
+                return false;
+            }
+            if (stream.bad()) return false;
+            StoreCleanCacheLocked(key, std::move(full));
+            cacheIt = mRamCache.find(key);
+        } else {
+            // Large save file (> kMaxCachedSaveFileBytes): stream directly without caching.
+            if (offset >= fileSize || length == 0U) {
+                return true;
+            }
+            stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!stream) return false;
+            std::array<uint8_t, 4096> chunkBuf{};
+            uint32_t totalRead = 0U;
+            const uint32_t remainingLimit = static_cast<uint32_t>(
+                std::min<uint64_t>(length, fileSize - offset));
+            while (totalRead < remainingLimit) {
+                const size_t want = std::min<size_t>(chunkBuf.size(), remainingLimit - totalRead);
+                stream.read(reinterpret_cast<char*>(chunkBuf.data()),
+                            static_cast<std::streamsize>(want));
+                const std::streamsize got = stream.gcount();
+                if (stream.bad() || (!stream.good() && !stream.eof())) return false;
+                if (got <= 0) break;
+                if (!sink(context, totalRead,
+                          std::span<const uint8_t>(chunkBuf.data(), static_cast<size_t>(got)))) {
+                    if (sinkFailed != nullptr) *sinkFailed = true;
+                    return false;
+                }
+                totalRead += static_cast<uint32_t>(got);
+                if (static_cast<size_t>(got) < want) break;
+            }
+            if (bytesRead != nullptr) *bytesRead = totalRead;
+            return true;
+        }
+    }
+    if (cacheIt != mRamCache.end()) {
+        cacheIt->second.LastAccess = ++mCacheClock;
+        const size_t fileSize = cacheIt->second.Bytes.size();
+        if (offset >= fileSize || length == 0U) {
+            return true;
+        }
+        const size_t toCopy = std::min<size_t>(length, fileSize - static_cast<size_t>(offset));
+        if (!sink(context, 0U,
+                  std::span<const uint8_t>(cacheIt->second.Bytes.data() + static_cast<size_t>(offset),
+                                           toCopy))) {
+            if (sinkFailed != nullptr) *sinkFailed = true;
+            return false;
+        }
+        if (bytesRead != nullptr) *bytesRead = static_cast<uint32_t>(toCopy);
+        return true;
+    }
+    // Disk-backed pending transaction (> kMaxCachedSaveFileBytes): stream from ActivePath.
+    std::ifstream stream(ActivePath(file), std::ios::binary);
+    stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!stream) return false;
+    if (length == 0U) return true;
+    std::array<uint8_t, 4096> chunkBuf{};
+    uint32_t totalRead = 0U;
+    while (totalRead < length) {
+        const size_t want = std::min<size_t>(chunkBuf.size(), length - totalRead);
+        stream.read(reinterpret_cast<char*>(chunkBuf.data()),
+                    static_cast<std::streamsize>(want));
+        const std::streamsize got = stream.gcount();
+        if (stream.bad() || (!stream.good() && !stream.eof())) return false;
+        if (got <= 0) break;
+        if (!sink(context, totalRead,
+                  std::span<const uint8_t>(chunkBuf.data(), static_cast<size_t>(got)))) {
+            if (sinkFailed != nullptr) *sinkFailed = true;
+            return false;
+        }
+        totalRead += static_cast<uint32_t>(got);
+        if (static_cast<size_t>(got) < want) break;
+    }
+    if (bytesRead != nullptr) *bytesRead = totalRead;
+    return true;
+}
+
+bool CtrSaveJournal::WriteFile(const std::filesystem::path& file, uint64_t& writer,
+                               uint64_t offset, std::span<const uint8_t> data,
+                               uint64_t* outNewSize) {
+    std::scoped_lock lock(mMutex);
+    RecoverOnce();
+    if (writer == 0U) writer = mNextWriter++;
+    const auto key = Key(file);
+    if (auto pending = mPending.find(key); pending != mPending.end()) {
+        if (!pending->second.BufferedInRam) {
+            pending->second.Writers.insert(writer);
+            const bool ok = WriteDiskStreamLocked(WithSuffix(file, kCtrSaveJournalTemporarySuffix),
+                                                  false, offset, data, outNewSize);
+            if (!ok) pending->second.Failed = true;
+            return ok;
+        }
+        auto cacheIt = mRamCache.find(key);
+        if (cacheIt == mRamCache.end()) {
+            pending->second.Failed = true;
+            return false;
+        }
+        const uint64_t curSize = cacheIt->second.Bytes.size();
+        const uint64_t finalSize =
+            data.empty() ? curSize : std::max<uint64_t>(curSize, offset + data.size());
+        if (finalSize <= kMaxCachedSaveFileBytes) {
+            pending->second.Writers.insert(writer);
+            if (!data.empty()) {
+                if (finalSize > curSize) {
+                    const size_t growth = static_cast<size_t>(finalSize - curSize);
+                    EvictCleanCacheIfNeededLocked(growth, key);
+                    cacheIt->second.Bytes.resize(static_cast<size_t>(finalSize), 0U);
+                    mTotalCachedBytes += growth;
+                }
+                std::memcpy(cacheIt->second.Bytes.data() + static_cast<size_t>(offset),
+                            data.data(), data.size());
+            }
+            cacheIt->second.Dirty = true;
+            cacheIt->second.LastAccess = ++mCacheClock;
+            if (outNewSize != nullptr) *outNewSize = cacheIt->second.Bytes.size();
+            return true;
+        }
+        // Exceeded RAM cache cap: spill buffered transaction to .sm3dl-tmp and continue on disk.
+        if (!SpillBufferedTransactionToDiskLocked(file, pending->second, cacheIt)) {
+            return false;
+        }
+        pending->second.Writers.insert(writer);
+        const bool ok = WriteDiskStreamLocked(WithSuffix(file, kCtrSaveJournalTemporarySuffix),
+                                              false, offset, data, outNewSize);
+        if (!ok) pending->second.Failed = true;
+        return ok;
+    }
+
+    // Starting a new transaction: install any stranded .sm3dl-new first.
+    if (mStranded.contains(key) && !InstallStranded(key)) return false;
+
+    auto cacheIt = mRamCache.find(key);
+    bool haveInRam = (cacheIt != mRamCache.end());
+    uint64_t existingSize = 0U;
+    bool haveKnownSize = false;
+    if (haveInRam) {
+        existingSize = cacheIt->second.Bytes.size();
+        haveKnownSize = true;
+    } else {
+        std::error_code sizeError;
+        const auto diskSize = std::filesystem::file_size(file, sizeError);
+        if (!sizeError) {
+            existingSize = static_cast<uint64_t>(diskSize);
+            haveKnownSize = true;
+        } else if (sizeError == std::errc::no_such_file_or_directory) {
+            existingSize = 0U;
+            haveKnownSize = true;
+        }
+    }
+
+    const uint64_t finalSize =
+        data.empty() ? existingSize : std::max<uint64_t>(existingSize, offset + data.size());
+    if (haveKnownSize && finalSize <= kMaxCachedSaveFileBytes) {
+        if (!haveInRam) {
+            const bool coversAll =
+                existingSize == 0U ||
+                (!data.empty() && offset == 0U && data.size() >= existingSize);
+            std::vector<uint8_t> initialBytes;
+            if (!coversAll) {
+                if (!ReadUint8Bytes(file, initialBytes)) return false;
+            }
+            EvictCleanCacheIfNeededLocked(static_cast<size_t>(finalSize), key);
+            auto& entry = mRamCache[key];
+            entry.Bytes = std::move(initialBytes);
+            entry.Dirty = true;
+            entry.LastAccess = ++mCacheClock;
+            mTotalCachedBytes += entry.Bytes.size();
+            cacheIt = mRamCache.find(key);
+        }
+        if (!data.empty()) {
+            const size_t oldSize = cacheIt->second.Bytes.size();
+            if (finalSize > oldSize) {
+                const size_t growth = static_cast<size_t>(finalSize - oldSize);
+                EvictCleanCacheIfNeededLocked(growth, key);
+                cacheIt->second.Bytes.resize(static_cast<size_t>(finalSize), 0U);
+                mTotalCachedBytes += growth;
+            }
+            std::memcpy(cacheIt->second.Bytes.data() + static_cast<size_t>(offset),
+                        data.data(), data.size());
+        }
+        cacheIt->second.Dirty = true;
+        cacheIt->second.LastAccess = ++mCacheClock;
+        auto& txn = mPending[key];
+        txn.Writers.insert(writer);
+        txn.BufferedInRam = true;
+        txn.Failed = false;
+        if (outNewSize != nullptr) *outNewSize = cacheIt->second.Bytes.size();
+        return true;
+    }
+
+    // Large file (> kMaxCachedSaveFileBytes) or stat uncertainty: disk-backed journal path.
+    if (haveInRam) EraseCacheEntryLocked(cacheIt);
+    bool truncateTarget = false;
+    const std::optional<uint64_t> knownSize =
+        haveKnownSize ? std::optional<uint64_t>(existingSize) : std::nullopt;
+    if (!BeginWrite(file, writer,
+                    offset == 0U ? std::optional<uint64_t>(data.size()) : std::nullopt,
+                    &truncateTarget, knownSize)) {
+        return false;
+    }
+    const bool ok = WriteDiskStreamLocked(WithSuffix(file, kCtrSaveJournalTemporarySuffix),
+                                          truncateTarget, offset, data, outNewSize);
+    if (!ok) MarkFailed(file);
+    return ok;
+}
+
+bool CtrSaveJournal::ResizeFile(const std::filesystem::path& file, uint64_t& writer,
+                                uint64_t size) {
+    std::scoped_lock lock(mMutex);
+    RecoverOnce();
+    if (writer == 0U) writer = mNextWriter++;
+    const auto key = Key(file);
+    if (auto pending = mPending.find(key); pending != mPending.end()) {
+        if (!pending->second.BufferedInRam) {
+            pending->second.Writers.insert(writer);
+            std::error_code error;
+            std::filesystem::resize_file(WithSuffix(file, kCtrSaveJournalTemporarySuffix),
+                                         size, error);
+            if (error) {
+                pending->second.Failed = true;
+                return false;
+            }
+            return true;
+        }
+        auto cacheIt = mRamCache.find(key);
+        if (cacheIt == mRamCache.end()) {
+            pending->second.Failed = true;
+            return false;
+        }
+        if (size <= kMaxCachedSaveFileBytes) {
+            pending->second.Writers.insert(writer);
+            const size_t oldSize = cacheIt->second.Bytes.size();
+            const size_t newSize = static_cast<size_t>(size);
+            if (newSize > oldSize) {
+                EvictCleanCacheIfNeededLocked(newSize - oldSize, key);
+                mTotalCachedBytes += (newSize - oldSize);
+            } else {
+                const size_t shrink = oldSize - newSize;
+                mTotalCachedBytes = mTotalCachedBytes >= shrink ? (mTotalCachedBytes - shrink) : 0U;
+            }
+            cacheIt->second.Bytes.resize(newSize, 0U);
+            cacheIt->second.Dirty = true;
+            cacheIt->second.LastAccess = ++mCacheClock;
+            return true;
+        }
+        if (!SpillBufferedTransactionToDiskLocked(file, pending->second, cacheIt)) {
+            return false;
+        }
+        pending->second.Writers.insert(writer);
+        std::error_code error;
+        std::filesystem::resize_file(WithSuffix(file, kCtrSaveJournalTemporarySuffix),
+                                     size, error);
+        if (error) {
+            pending->second.Failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    if (mStranded.contains(key) && !InstallStranded(key)) return false;
+
+    auto cacheIt = mRamCache.find(key);
+    if (size <= kMaxCachedSaveFileBytes) {
+        bool canBuffer = (cacheIt != mRamCache.end());
+        if (!canBuffer) {
+            if (size == 0U) {
+                auto& entry = mRamCache[key];
+                entry.Bytes.clear();
+                entry.Dirty = true;
+                entry.LastAccess = ++mCacheClock;
+                cacheIt = mRamCache.find(key);
+                canBuffer = true;
+            } else {
+                std::error_code sizeError;
+                const auto diskSize = std::filesystem::file_size(file, sizeError);
+                if (!sizeError && diskSize <= kMaxCachedSaveFileBytes) {
+                    std::vector<uint8_t> initialBytes;
+                    if (!ReadUint8Bytes(file, initialBytes)) return false;
+                    EvictCleanCacheIfNeededLocked(
+                        std::max<size_t>(initialBytes.size(), static_cast<size_t>(size)), key);
+                    auto& entry = mRamCache[key];
+                    entry.Bytes = std::move(initialBytes);
+                    entry.Dirty = true;
+                    entry.LastAccess = ++mCacheClock;
+                    mTotalCachedBytes += entry.Bytes.size();
+                    cacheIt = mRamCache.find(key);
+                    canBuffer = true;
+                } else if (sizeError == std::errc::no_such_file_or_directory) {
+                    EvictCleanCacheIfNeededLocked(static_cast<size_t>(size), key);
+                    auto& entry = mRamCache[key];
+                    entry.Bytes.clear();
+                    entry.Dirty = true;
+                    entry.LastAccess = ++mCacheClock;
+                    cacheIt = mRamCache.find(key);
+                    canBuffer = true;
+                }
+            }
+        }
+        if (canBuffer && cacheIt != mRamCache.end()) {
+            const size_t oldSize = cacheIt->second.Bytes.size();
+            const size_t newSize = static_cast<size_t>(size);
+            if (newSize > oldSize) {
+                EvictCleanCacheIfNeededLocked(newSize - oldSize, key);
+                mTotalCachedBytes += (newSize - oldSize);
+            } else {
+                const size_t shrink = oldSize - newSize;
+                mTotalCachedBytes = mTotalCachedBytes >= shrink ? (mTotalCachedBytes - shrink) : 0U;
+            }
+            cacheIt->second.Bytes.resize(newSize, 0U);
+            cacheIt->second.Dirty = true;
+            cacheIt->second.LastAccess = ++mCacheClock;
+            auto& txn = mPending[key];
+            txn.Writers.insert(writer);
+            txn.BufferedInRam = true;
+            txn.Failed = false;
+            return true;
+        }
+    }
+
+    if (cacheIt != mRamCache.end()) EraseCacheEntryLocked(cacheIt);
+    if (!BeginWrite(file, writer)) return false;
+    std::error_code error;
+    std::filesystem::resize_file(WithSuffix(file, kCtrSaveJournalTemporarySuffix), size, error);
+    if (error) {
+        MarkFailed(file);
+        return false;
+    }
+    return true;
+}
+
+void CtrSaveJournal::NotifyFileCreated(const std::filesystem::path& file, uint64_t size) {
+    std::scoped_lock lock(mMutex);
+    const auto key = Key(file);
+    if (mPending.contains(key)) return;
+    if (size <= kMaxCachedSaveFileBytes) {
+        StoreCleanCacheLocked(key, std::vector<uint8_t>(static_cast<size_t>(size), 0U));
+    } else if (auto it = mRamCache.find(key); it != mRamCache.end()) {
+        EraseCacheEntryLocked(it);
+    }
+}
+
+void CtrSaveJournal::NotifyFileRenamed(const std::filesystem::path& source,
+                                       const std::filesystem::path& destination) {
+    std::scoped_lock lock(mMutex);
+    const auto srcKey = Key(source);
+    const auto dstKey = Key(destination);
+    if (auto dstIt = mRamCache.find(dstKey); dstIt != mRamCache.end()) {
+        EraseCacheEntryLocked(dstIt);
+    }
+    if (auto srcIt = mRamCache.find(srcKey); srcIt != mRamCache.end()) {
+        std::vector<uint8_t> bytes = std::move(srcIt->second.Bytes);
+        EraseCacheEntryLocked(srcIt);
+        StoreCleanCacheLocked(dstKey, std::move(bytes));
+    }
+}
+
+void CtrSaveJournal::InvalidateUnder(const std::filesystem::path& directory) {
+    std::scoped_lock lock(mMutex);
+    for (auto it = mRamCache.begin(); it != mRamCache.end();) {
+        if (!it->second.Dirty && CtrPathWithin(directory, std::filesystem::path(it->first))) {
+            auto next = std::next(it);
+            EraseCacheEntryLocked(it);
+            it = next;
+        } else {
+            ++it;
+        }
+    }
 }
 
 std::filesystem::path CtrSaveJournal::Generation() {
@@ -788,25 +1456,47 @@ std::filesystem::path CtrSaveJournal::Generation() {
 }
 
 bool CtrSaveJournal::Backup(const std::filesystem::path& file, bool beforeDelete) {
+    std::scoped_lock lock(mMutex);
     const auto key = Key(file);
     const bool already = mBackedUp.contains(key);
     if (already && !beforeDelete) return true;
-    const auto source = ActivePath(file);
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(source, error)) {
-        mBackedUp.insert(key);  // file new in this run: nothing to keep
-        return true;
-    }
     auto destination = Generation() / file.lexically_normal().lexically_relative(mDirectory);
     // Deleting after having already written in this run: the generation has
     // the version from before the run; the current one (with the session's
     // progress) goes along with it.
     if (already) destination = WithSuffix(destination, ".apagado");
-    if (!CopyBackup(source, destination)) {
-        std::fprintf(stderr, "SM3DL_SAVE_BACKUP_FAILED %s -> %s\n", source.string().c_str(),
-                     destination.string().c_str());
-        if (std::filesystem::is_empty(mGeneration, error) && !error) std::filesystem::remove(mGeneration, error);
-        return false;
+
+    std::error_code error;
+    bool backedUp = false;
+    if (beforeDelete && already) {
+        if (const auto pendingIt = mPending.find(key);
+            pendingIt != mPending.end() && pendingIt->second.BufferedInRam) {
+            if (const auto cacheIt = mRamCache.find(key); cacheIt != mRamCache.end()) {
+                backedUp = CopyBackupBytes(cacheIt->second.Bytes, destination);
+                if (!backedUp) {
+                    std::fprintf(stderr, "SM3DL_SAVE_BACKUP_FAILED <ram:%s> -> %s\n",
+                                 file.string().c_str(), destination.string().c_str());
+                    if (std::filesystem::is_empty(mGeneration, error) && !error)
+                        std::filesystem::remove(mGeneration, error);
+                    return false;
+                }
+            }
+        }
+    }
+    if (!backedUp) {
+        const auto source = beforeDelete && already ? ActivePath(file)
+                                                    : DiskCommittedPathLocked(file);
+        if (!std::filesystem::is_regular_file(source, error)) {
+            mBackedUp.insert(key);  // file new in this run: nothing to keep
+            return true;
+        }
+        if (!CopyBackup(source, destination)) {
+            std::fprintf(stderr, "SM3DL_SAVE_BACKUP_FAILED %s -> %s\n", source.string().c_str(),
+                         destination.string().c_str());
+            if (std::filesystem::is_empty(mGeneration, error) && !error)
+                std::filesystem::remove(mGeneration, error);
+            return false;
+        }
     }
     mBackedUp.insert(key);
     if (!mGenerationRegistered) {
@@ -820,6 +1510,7 @@ bool CtrSaveJournal::Backup(const std::filesystem::path& file, bool beforeDelete
 }
 
 bool CtrSaveJournal::InstallStranded(const std::string& key) {
+    std::scoped_lock lock(mMutex);
     const std::filesystem::path file(key);
     if (!ReplaceCtrSaveFile(WithSuffix(file, kCtrSaveJournalCommittedSuffix), file)) return false;
     mStranded.erase(key);
@@ -830,13 +1521,27 @@ bool CtrSaveJournal::BeginWrite(const std::filesystem::path& file, uint64_t& wri
                                 std::optional<uint64_t> coversFromStartTo,
                                 bool* truncateOnOpen,
                                 std::optional<uint64_t> knownExistingSize) {
+    std::scoped_lock lock(mMutex);
     if (truncateOnOpen != nullptr) *truncateOnOpen = false;
     RecoverOnce();
     if (writer == 0U) writer = mNextWriter++;
     const auto key = Key(file);
     if (auto pending = mPending.find(key); pending != mPending.end()) {
+        if (pending->second.BufferedInRam) {
+            if (auto cacheIt = mRamCache.find(key); cacheIt != mRamCache.end()) {
+                if (!SpillBufferedTransactionToDiskLocked(file, pending->second, cacheIt)) {
+                    return false;
+                }
+            } else {
+                pending->second.BufferedInRam = false;
+            }
+        }
         pending->second.Writers.insert(writer);
         return true;
+    }
+    // Direct disk-journal caller will mutate .sm3dl-tmp externally: drop clean RAM cache.
+    if (auto cacheIt = mRamCache.find(key); cacheIt != mRamCache.end()) {
+        EraseCacheEntryLocked(cacheIt);
     }
     // Committed version that is not in place yet (rename failed): finish it
     // first, otherwise the new transaction would start from the old file and
@@ -884,10 +1589,12 @@ bool CtrSaveJournal::BeginWrite(const std::filesystem::path& file, uint64_t& wri
 }
 
 void CtrSaveJournal::MarkFailed(const std::filesystem::path& file) {
+    std::scoped_lock lock(mMutex);
     if (auto pending = mPending.find(Key(file)); pending != mPending.end()) pending->second.Failed = true;
 }
 
 bool CtrSaveJournal::CommitNow(const std::string& key) {
+    std::scoped_lock lock(mMutex);
     const auto pending = mPending.find(key);
     if (pending == mPending.end()) return true;
     // Every return below has touched the card: timed for the perf line (B35).
@@ -897,6 +1604,73 @@ bool CtrSaveJournal::CommitNow(const std::string& key) {
     } commitTimer;
     const std::filesystem::path file(key);
     const auto temporary = WithSuffix(file, kCtrSaveJournalTemporarySuffix);
+    const auto committed = WithSuffix(file, kCtrSaveJournalCommittedSuffix);
+
+    if (pending->second.BufferedInRam) {
+        if (pending->second.Failed) {
+            mPending.erase(pending);
+            if (auto cacheIt = mRamCache.find(key); cacheIt != mRamCache.end()) {
+                EraseCacheEntryLocked(cacheIt);
+            }
+            std::error_code existsError;
+            if (std::filesystem::exists(temporary, existsError))
+                MoveAside(mDirectory, mBackupRoot, {temporary}, "transaction with a failed write");
+            return false;
+        }
+        const auto cacheIt = mRamCache.find(key);
+        if (cacheIt == mRamCache.end()) {
+            mPending.erase(pending);
+            return false;
+        }
+        // Without a backup the save stays protected by the atomic swap: does not block.
+        Backup(file, false);
+        if (!file.parent_path().empty() &&
+            CtrLexicalDirectory(file.parent_path()) != mDirectory) {
+            std::error_code dirError;
+            std::filesystem::create_directories(file.parent_path(), dirError);
+        }
+        bool writeOk = false;
+        {
+            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+            if (output) {
+                if (!cacheIt->second.Bytes.empty()) {
+                    output.write(reinterpret_cast<const char*>(cacheIt->second.Bytes.data()),
+                                 static_cast<std::streamsize>(cacheIt->second.Bytes.size()));
+                }
+                output.flush();
+                const std::streampos endPos = output.tellp();
+                output.close();
+                writeOk = static_cast<bool>(output) && !output.fail() &&
+                          endPos == static_cast<std::streampos>(cacheIt->second.Bytes.size());
+            }
+        }
+        if (!writeOk || !SyncToDisk(temporary, false)) {
+            mPending.erase(pending);
+            EraseCacheEntryLocked(cacheIt);
+            std::error_code existsError;
+            if (std::filesystem::exists(temporary, existsError))
+                MoveAside(mDirectory, mBackupRoot, {temporary}, "transaction with a failed write");
+            return false;
+        }
+        std::error_code error;
+        RenamePath(temporary, committed, error);  // destination does not exist: works on Horizon
+        if (error) {
+            std::error_code rmErr;
+            std::filesystem::remove(temporary, rmErr);
+            return false;
+        }
+        mPending.erase(pending);
+        if (!ReplaceCtrSaveFile(committed, file)) {
+            mStranded.insert(key);
+            cacheIt->second.Dirty = false;
+            std::fprintf(stderr, "SM3DL_SAVE_COMMIT_FAILED %s (kept in %s until it is installed)\n",
+                         file.string().c_str(), committed.string().c_str());
+            return false;
+        }
+        cacheIt->second.Dirty = false;
+        return true;
+    }
+
     if (pending->second.Failed) {
         // Write/SetSize failed: the temporary has a hole or the wrong size.
         // It is never installed; the save stays the previous one.
@@ -906,7 +1680,6 @@ bool CtrSaveJournal::CommitNow(const std::string& key) {
             MoveAside(mDirectory, mBackupRoot, {temporary}, "transaction with a failed write");
         return false;
     }
-    const auto committed = WithSuffix(file, kCtrSaveJournalCommittedSuffix);
     if (!SyncToDisk(temporary, false)) return false;
     std::error_code error;
     RenamePath(temporary, committed, error);  // destination does not exist: works on Horizon
@@ -922,6 +1695,7 @@ bool CtrSaveJournal::CommitNow(const std::string& key) {
 }
 
 bool CtrSaveJournal::Flush(const std::filesystem::path& file, uint64_t writer) {
+    std::scoped_lock lock(mMutex);
     const auto key = Key(file);
     const auto pending = mPending.find(key);
     if (pending == mPending.end() || !pending->second.Writers.contains(writer)) return true;
@@ -930,6 +1704,7 @@ bool CtrSaveJournal::Flush(const std::filesystem::path& file, uint64_t writer) {
 }
 
 bool CtrSaveJournal::Close(const std::filesystem::path& file, uint64_t writer) {
+    std::scoped_lock lock(mMutex);
     const auto key = Key(file);
     const auto pending = mPending.find(key);
     if (pending == mPending.end() || pending->second.Writers.erase(writer) == 0U) return true;
@@ -938,6 +1713,7 @@ bool CtrSaveJournal::Close(const std::filesystem::path& file, uint64_t writer) {
 }
 
 bool CtrSaveJournal::CommitAll() {
+    std::scoped_lock lock(mMutex);
     bool ok = true;
     std::vector<std::string> keys;
     for (const auto& [key, transaction] : mPending) keys.push_back(key);
@@ -946,12 +1722,25 @@ bool CtrSaveJournal::CommitAll() {
 }
 
 void CtrSaveJournal::RetainWriters(const std::set<uint64_t>& writers) {
+    std::scoped_lock lock(mMutex);
     for (auto& [key, transaction] : mPending)
         std::erase_if(transaction.Writers, [&](uint64_t writer) { return !writers.contains(writer); });
     if (!writers.empty()) mNextWriter = std::max(mNextWriter, *writers.rbegin() + 1U);
+    // Drop clean RAM cache entries on savestate restore while retaining any
+    // active dirty transactions.
+    for (auto it = mRamCache.begin(); it != mRamCache.end();) {
+        if (!it->second.Dirty) {
+            auto next = std::next(it);
+            EraseCacheEntryLocked(it);
+            it = next;
+        } else {
+            ++it;
+        }
+    }
 }
 
 bool CtrSaveJournal::PrepareDelete(const std::filesystem::path& file) {
+    std::scoped_lock lock(mMutex);
     RecoverOnce();
     if (!Backup(file, true)) return false;
     const auto key = Key(file);
@@ -960,14 +1749,25 @@ bool CtrSaveJournal::PrepareDelete(const std::filesystem::path& file) {
     // .new that did not go in: it is already in the backup (.apagado); it
     // must not come back in recovery after DeleteFile.
     if (mStranded.erase(key) != 0U) std::filesystem::remove(WithSuffix(file, kCtrSaveJournalCommittedSuffix), error);
+    if (auto cacheIt = mRamCache.find(key); cacheIt != mRamCache.end()) {
+        EraseCacheEntryLocked(cacheIt);
+    }
     return true;
 }
 
 bool CtrSaveJournal::MoveSaveAsideForFormat() {
+    std::scoped_lock lock(mMutex);
     RecoverOnce();
     CommitAll();
     std::error_code error;
     if (!std::filesystem::exists(mDirectory, error) || std::filesystem::is_empty(mDirectory, error)) {
+        mPending.clear();
+        mStranded.clear();
+        mBackedUp.clear();
+        mRamCache.clear();
+        mTotalCachedBytes = 0U;
+        mPreparedSaveRoot.clear();
+        mSessionBackupPrepared.store(false, std::memory_order_release);
         return !error;
     }
     std::filesystem::create_directories(mBackupRoot, error);
@@ -989,10 +1789,15 @@ bool CtrSaveJournal::MoveSaveAsideForFormat() {
     mPending.clear();
     mStranded.clear();
     mBackedUp.clear();
+    mRamCache.clear();
+    mTotalCachedBytes = 0U;
+    mPreparedSaveRoot.clear();
+    mSessionBackupPrepared.store(false, std::memory_order_release);
     return true;
 }
 
 std::set<std::string> CtrSaveJournal::PendingAndStrandedRelativePaths() const {
+    std::scoped_lock lock(mMutex);
     std::set<std::string> relatives;
     const auto collect = [&](const std::string& key) {
         const std::filesystem::path full(key);
@@ -1013,11 +1818,16 @@ std::set<std::string> CtrSaveJournal::PendingAndStrandedRelativePaths() const {
 }
 
 void CtrSaveJournal::ResetAfterExternalRestore() {
+    std::scoped_lock lock(mMutex);
     mPending.clear();
     mStranded.clear();
     mBackedUp.clear();
+    mRamCache.clear();
+    mTotalCachedBytes = 0U;
     mGeneration.clear();
     mGenerationRegistered = false;
+    mPreparedSaveRoot.clear();
+    mSessionBackupPrepared.store(false, std::memory_order_release);
     mRecovered = true;
 }
 
@@ -1027,20 +1837,6 @@ void SetSaveSafetyError(std::string* error, const std::string& message) {
     if (error != nullptr) {
         *error = message;
     }
-}
-
-bool ReadUint8Bytes(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    if (!input) return false;
-    const std::streamsize size = input.tellg();
-    if (size < 0) return false;
-    bytes.resize(static_cast<size_t>(size));
-    input.seekg(0, std::ios::beg);
-    if (size > 0 && !input.read(reinterpret_cast<char*>(bytes.data()), size)) {
-        bytes.clear();
-        return false;
-    }
-    return !input.bad();
 }
 
 bool WriteAndVerifyBytes(const std::filesystem::path& destination,
@@ -1282,7 +2078,8 @@ bool CaptureCtrSaveDataSnapshot(const std::filesystem::path& saveDir,
             const auto canonical = root / std::filesystem::path(relative);
             const auto active = journal->Covers(canonical) ? journal->ActivePath(canonical) : canonical;
             std::error_code activeError;
-            if (std::filesystem::is_regular_file(active, activeError) && !activeError) {
+            if ((journal->Covers(canonical) && journal->HasCachedFile(canonical)) ||
+                (std::filesystem::is_regular_file(active, activeError) && !activeError)) {
                 relativePaths.insert(relative);
             }
         }
@@ -1305,7 +2102,10 @@ bool CaptureCtrSaveDataSnapshot(const std::filesystem::path& saveDir,
             (journal != nullptr && journal->Covers(canonical)) ? journal->ActivePath(canonical) : canonical;
         CtrSaveFileEntry entry;
         entry.RelativePath = relative;
-        if (!ReadUint8Bytes(active, entry.Bytes)) {
+        const bool fromRamCache =
+            journal != nullptr && journal->Covers(canonical) &&
+            journal->TryReadCachedBytes(canonical, &entry.Bytes);
+        if (!fromRamCache && !ReadUint8Bytes(active, entry.Bytes)) {
             SetSaveSafetyError(error, "cannot read save file for snapshot: " + active.string());
             return false;
         }

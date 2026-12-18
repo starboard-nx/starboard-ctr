@@ -36,6 +36,13 @@ class NativeLoadBoost {
     // of them; this leaves a third of each for presenting and sound.
     static constexpr double kDefaultBudgetMilliseconds = 11.0;
     static constexpr double kMaximumBudgetMilliseconds = 15.0;
+    // Tighter draw-refresh cap for 60 Hz native titles so active gameplay
+    // frames stay inside 16.67 ms while zero-draw black loading screens keep
+    // the full budget.
+    static constexpr double kDefaultNative60HzDrawBudgetMilliseconds = 4.5;
+    static constexpr uint32_t kNative60HzActiveDrawBlockBudget = 4096U;
+    static constexpr uint32_t kDefaultBackgroundBlockQuantum = 10'000U;
+    static constexpr uint32_t kZeroDrawLoadBackgroundBlockQuantum = 100'000U;
 
     // 0: off.
     void SetBudgetMilliseconds(double milliseconds) noexcept {
@@ -76,6 +83,25 @@ class NativeLoadBoost {
         return Enabled() && lowPriorityReady && !mSuspended && !catchingUp && elapsedSeconds < limit;
     }
 
+    // Per-slice block budget for load-boost execution:
+    // - Zero-draw loading screens enlarge to kZeroDrawLoadBackgroundBlockQuantum
+    //   so compressed archive decompression avoids excessive BlockLimit exits.
+    // - Active gameplay draws on 60 Hz native titles cap to 4096 blocks so a
+    //   background worker slice cannot overrun a 16.67 ms frame.
+    // - Active gameplay draws on 30 Hz interpolated titles keep requested.
+    [[nodiscard]] uint32_t SliceBlockBudget(uint32_t requested,
+                                            bool hadDraws,
+                                            bool native60Hz) const noexcept {
+        if (requested == 0U) return 0U;
+        if (!hadDraws) {
+            return std::max(requested, kZeroDrawLoadBackgroundBlockQuantum);
+        }
+        if (native60Hz) {
+            return std::min(requested, kNative60HzActiveDrawBlockBudget);
+        }
+        return requested;
+    }
+
     // Once at the end of every refresh. boosted: Allows was true at least
     // once in it; lowPriorityReady: such a thread is still ready.
     void FinishRefresh(bool boosted, bool lowPriorityReady) noexcept {
@@ -112,5 +138,33 @@ class NativeLoadBoost {
     if (error != std::errc{} || end != text.data() + text.size()) return fallback;
     return static_cast<double>(whole);
 }
+
+// Thread-local background-thread block quantum read by
+// NativeA32Process::DispatchBlockBudget. Stays at 10,000 during normal
+// gameplay for responsive frame pacing, and temporarily rises to 100,000
+// while NativeLoadBoost runs pure zero-draw loading slices.
+inline thread_local uint32_t gNativeBackgroundBlockQuantum =
+    NativeLoadBoost::kDefaultBackgroundBlockQuantum;
+
+[[nodiscard]] inline uint32_t NativeBackgroundBlockQuantum() noexcept {
+    return gNativeBackgroundBlockQuantum;
+}
+
+class ScopedNativeBackgroundBlockQuantum final {
+  public:
+    explicit ScopedNativeBackgroundBlockQuantum(uint32_t quantum) noexcept
+        : mPrevious(gNativeBackgroundBlockQuantum) {
+        gNativeBackgroundBlockQuantum =
+            quantum != 0U ? quantum : NativeLoadBoost::kDefaultBackgroundBlockQuantum;
+    }
+    ~ScopedNativeBackgroundBlockQuantum() noexcept {
+        gNativeBackgroundBlockQuantum = mPrevious;
+    }
+    ScopedNativeBackgroundBlockQuantum(const ScopedNativeBackgroundBlockQuantum&) = delete;
+    ScopedNativeBackgroundBlockQuantum& operator=(const ScopedNativeBackgroundBlockQuantum&) = delete;
+
+  private:
+    uint32_t mPrevious;
+};
 
 } // namespace Sm3dlNativeGame

@@ -1,6 +1,7 @@
 #include "sm3dl_native_a32_process.h"
 #include "ctr_thumb_interpreter.h"
 #include "sm3dl_cpu_phase_probe.h"
+#include "sm3dl_native_load_boost.h"
 
 #include "sm3dl_native_compiled_functions.h"
 
@@ -451,7 +452,9 @@ uint32_t NativeA32Process::DispatchBlockBudget(uint32_t requested) const {
     // Polling workers must not consume a foreground-sized quantum while all
     // foreground work waits on host events. Preserve their PC and resume them
     // after event delivery; this changes no guest clocks or thread priorities.
-    constexpr uint32_t backgroundQuantum = 10'000U;
+    // Pure zero-draw loading slices temporarily raise the quantum to 100,000
+    // via ScopedNativeBackgroundBlockQuantum while gameplay draws keep 10,000.
+    const uint32_t backgroundQuantum = NativeBackgroundBlockQuantum();
     return OnlyBackgroundThreadsReady() ? std::min(requested, backgroundQuantum)
                                        : requested;
 }

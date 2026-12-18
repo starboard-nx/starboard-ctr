@@ -116,6 +116,26 @@ struct SwitchElfLayout {
                                                uintptr_t runtimeLoadBias,
                                                std::string_view symbolName) noexcept;
 
+// Load-time AArch64 fast-ABI prologue patch specification (guest ARM32 PC -> host
+// AArch64 fast-ABI trampoline entry). Applied strictly before RX code mapping.
+struct SwitchElfAotProloguePatch {
+    uint32_t GuestPc = 0U;
+    uintptr_t TargetHostAddress = 0U;
+    const char* Label = nullptr;
+};
+
+// Applies validated 16-byte AArch64 fast-ABI trampolines directly inside a
+// materialized writable plugin ELF image before it is mapped RX.
+[[nodiscard]] size_t ApplySwitchElfAotProloguePatches(
+    std::span<uint8_t> materializedImage,
+    uintptr_t runtimeLoadBias,
+    uint64_t queryExportOffset,
+    std::span<const SwitchElfAotProloguePatch> patches) noexcept;
+
+// Registers load-time AOT prologue patches applied when the Switch title plugin
+// is materialized (must be called before the title plugin is loaded).
+void SetSwitchElfAotProloguePatches(std::span<const SwitchElfAotProloguePatch> patches);
+
 #if defined(__SWITCH__)
 // Default host C/C++ ABI import table for Switch AArch64 whole-AOT title plugins.
 [[nodiscard]] std::span<const SwitchElfImport> DefaultSwitchElfHostImports() noexcept;

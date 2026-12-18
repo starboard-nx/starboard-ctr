@@ -2,6 +2,7 @@
 // whoever builds them (plan worker, render thread, dependency flush).
 #include "sm3dl_native_pica_deferred_plan.h"
 #include "fast/backends/pica_ab_cycle.h"
+#include "fast/sm3dl/pica_texture_predecode.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1212,6 +1213,210 @@ void TestSmallVectorSpillAndFreshPlanAllocations() {
             "ReleasePayloads should shrink spilled SmallVectors back to inline storage");
 }
 
+void TestPredecodeBurstAndIncrementalPromptness() {
+    auto& cache = Fast::Sm3dl::SharedPicaPredecodeCache();
+    const auto makeTexturedSub = [](uint64_t id, uint64_t textureHash, uint8_t fillByte) {
+        auto sub = MakeSubmission(id, static_cast<uint32_t>(id % 5U), 0x1F000000U, false);
+        sub.State.Textures[0].Enabled = true;
+        sub.State.Textures[0].Width = 16U;
+        sub.State.Textures[0].Height = 16U;
+        sub.State.Textures[0].Format = 0U; // RGBA8
+        sub.State.Textures[0].Type = 0U;
+        sub.State.Textures[0].MaxMipLevel = 0U;
+        sub.State.Textures[0].PhysicalAddress =
+            0x18100000U + static_cast<uint32_t>((id & 0xFFU) * 0x400U);
+        auto bytes = std::make_shared<std::vector<uint8_t>>(1024U, fillByte);
+        Sm3dlPicaResourceSnapshot texture(
+            Sm3dlPicaResourceKind::Texture, 0U,
+            sub.State.Textures[0].PhysicalAddress, bytes, textureHash, textureHash);
+        sub.Resources.push_back(std::move(texture));
+        return sub;
+    };
+
+    // 1. 48-texture scene burst with incremental predecode enabled: every unique
+    // non-copy texture must be predecoded promptly into SharedPicaPredecodeCache.
+    {
+        constexpr size_t kBurst = 48U;
+        constexpr uint64_t kHashBase = 0x9100000000000000ULL;
+        Sm3dlPicaVulkanShaderSourceCache shaderCache;
+        Sm3dlPicaDeferredPlanBuilder builder(shaderCache);
+        builder.SetPredecodeTextures(true);
+        builder.Configure(true, true);
+
+        const size_t beforeEntries = cache.Snapshot().Entries;
+        std::vector<Sm3dlPicaDrawSubmission> subs;
+        subs.reserve(kBurst);
+        for (size_t i = 0; i < kBurst; ++i) {
+            subs.push_back(makeTexturedSub(5000U + i, kHashBase + i,
+                                           static_cast<uint8_t>(0x20U + i)));
+        }
+        auto batch = builder.BeginBatch(subs);
+        Sm3dlPicaVisualFrameAccumulator acc;
+        for (size_t i = 0; i < kBurst; ++i) {
+            acc.Append(builder.MakeDeferredPlan(batch, i));
+        }
+        builder.Publish(std::move(batch));
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (cache.Snapshot().Entries < beforeEntries + kBurst &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(cache.Snapshot().Entries >= beforeEntries + kBurst,
+                "incremental predecode worker did not decode all 48 burst textures");
+
+        for (size_t i = 0; i < kBurst; ++i) {
+            const Fast::Sm3dl::PicaPredecodeKey key{
+                kHashBase + i, 16U, 16U, 0U, 1U};
+            auto decoded = cache.Take(key);
+            Require(decoded != nullptr && decoded->Mips.size() == 1U &&
+                        decoded->Mips[0].size() == 1024U,
+                    "missing or invalid predecoded texture in 48-texture burst");
+        }
+
+        Sm3dlPicaDisplayTransferSubmission top{};
+        top.CompletionId = 5001U;
+        top.AfterDrawSubmissionId = 5000U + kBurst;
+        top.InputPhysicalAddress = 0x1F000000U;
+        top.OutputPhysicalAddress = 0x1E000000U;
+        auto frames = acc.FinishFrames(top, {});
+        Require(frames.size() == 1U, "expected one frame for predecode burst");
+        std::string error;
+        Require(ResolveSm3dlPicaDeferredVisualFrame(frames[0], &error), error);
+        Require(frames[0].Draws.size() == kBurst, "burst frame draw count mismatch");
+        builder.StopWorker();
+    }
+
+    // 2. Immediate resolution after WorkerCompleted must not drop predecode jobs
+    // even when placeholders release their batch references immediately.
+    {
+        constexpr size_t kDraws = 16U;
+        constexpr uint64_t kHashBase = 0x9200000000000000ULL;
+        Sm3dlPicaVulkanShaderSourceCache shaderCache;
+        Sm3dlPicaDeferredPlanBuilder builder(shaderCache);
+        builder.SetPredecodeTextures(true);
+        builder.Configure(true, true);
+
+        const size_t beforeEntries = cache.Snapshot().Entries;
+        std::vector<Sm3dlPicaDrawSubmission> subs;
+        subs.reserve(kDraws);
+        for (size_t i = 0; i < kDraws; ++i) {
+            subs.push_back(makeTexturedSub(5200U + i, kHashBase + i,
+                                           static_cast<uint8_t>(0x60U + i)));
+        }
+        auto batch = builder.BeginBatch(subs);
+        Sm3dlPicaVisualFrameAccumulator acc;
+        for (size_t i = 0; i < kDraws; ++i) {
+            acc.Append(builder.MakeDeferredPlan(batch, i));
+        }
+        builder.Publish(std::move(batch));
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (builder.Stats().WorkerBuilds < kDraws &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Sm3dlPicaDisplayTransferSubmission top{};
+        top.CompletionId = 5201U;
+        top.AfterDrawSubmissionId = 5200U + kDraws;
+        top.InputPhysicalAddress = 0x1F000000U;
+        top.OutputPhysicalAddress = 0x1E000000U;
+        auto frames = acc.FinishFrames(top, {});
+        std::string error;
+        Require(ResolveSm3dlPicaDeferredVisualFrame(frames[0], &error), error);
+        frames.clear();
+
+        while (cache.Snapshot().Entries < beforeEntries + kDraws &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(cache.Snapshot().Entries >= beforeEntries + kDraws,
+                "completed batch dropped predecode jobs after immediate resolution");
+        for (size_t i = 0; i < kDraws; ++i) {
+            const Fast::Sm3dl::PicaPredecodeKey key{
+                kHashBase + i, 16U, 16U, 0U, 1U};
+            Require(cache.Take(key) != nullptr,
+                    "completed batch texture missing from predecode cache");
+        }
+        builder.StopWorker();
+    }
+
+    // 3. With predecode disabled, worker builds plans without predecoding textures.
+    {
+        constexpr size_t kDraws = 8U;
+        constexpr uint64_t kHashBase = 0x9300000000000000ULL;
+        Sm3dlPicaVulkanShaderSourceCache shaderCache;
+        Sm3dlPicaDeferredPlanBuilder builder(shaderCache);
+        builder.SetPredecodeTextures(false);
+        builder.Configure(true, true);
+
+        std::vector<Sm3dlPicaDrawSubmission> subs;
+        for (size_t i = 0; i < kDraws; ++i) {
+            subs.push_back(makeTexturedSub(5400U + i, kHashBase + i,
+                                           static_cast<uint8_t>(0x80U + i)));
+        }
+        auto batch = builder.BeginBatch(subs);
+        std::vector<Sm3dlPicaVulkanDrawPlan> plans;
+        for (size_t i = 0; i < kDraws; ++i) {
+            plans.push_back(builder.MakeDeferredPlan(batch, i));
+        }
+        builder.Publish(std::move(batch));
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (builder.Stats().WorkerBuilds < kDraws &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        builder.StopWorker();
+        for (size_t i = 0; i < kDraws; ++i) {
+            const Fast::Sm3dl::PicaPredecodeKey key{
+                kHashBase + i, 16U, 16U, 0U, 1U};
+            Require(cache.Take(key) == nullptr,
+                    "predecode disabled unexpectedly populated cache");
+        }
+    }
+
+    // 4. Stopping the worker mid-burst joins cleanly without deadlock and lets
+    // remaining placeholders resolve on the consumer thread.
+    {
+        constexpr size_t kBurst = 64U;
+        constexpr uint64_t kHashBase = 0x9400000000000000ULL;
+        Sm3dlPicaVulkanShaderSourceCache shaderCache;
+        Sm3dlPicaDeferredPlanBuilder builder(shaderCache);
+        builder.SetPredecodeTextures(true);
+        builder.Configure(true, true);
+
+        std::vector<Sm3dlPicaDrawSubmission> subs;
+        subs.reserve(kBurst);
+        for (size_t i = 0; i < kBurst; ++i) {
+            subs.push_back(makeTexturedSub(5600U + i, kHashBase + i,
+                                           static_cast<uint8_t>(0xA0U + (i & 0x3FU))));
+        }
+        auto batch = builder.BeginBatch(subs);
+        std::vector<Sm3dlPicaVulkanDrawPlan> plans;
+        plans.reserve(kBurst);
+        for (size_t i = 0; i < kBurst; ++i) {
+            plans.push_back(builder.MakeDeferredPlan(batch, i));
+        }
+        builder.Publish(std::move(batch));
+        builder.StopWorker();
+        std::string error;
+        for (auto& plan : plans) {
+            Require(ResolveSm3dlPicaDeferredDrawPlan(plan, &error), error);
+            Require(plan.Deferred == nullptr && plan.Textures.size() == 1U,
+                    "mid-burst stopped plan failed consumer resolution");
+        }
+        for (size_t i = 0; i < kBurst; ++i) {
+            const Fast::Sm3dl::PicaPredecodeKey key{
+                kHashBase + i, 16U, 16U, 0U, 1U};
+            (void)cache.Take(key);
+            cache.Forget(key);
+        }
+    }
+}
+
 int main() {
     TestPlanBuildAllocations();
     TestResolvedFrameOutlivesItsBatch(true);
@@ -1225,6 +1430,7 @@ int main() {
     TestWholeBatchSwapAndFallback();
     TestDeferredMetaTrackingAndCopyInvalidation();
     TestSmallVectorSpillAndFreshPlanAllocations();
+    TestPredecodeBurstAndIncrementalPromptness();
     std::cout << "sm3dl_native_pica_deferred_plan_tests: ok\n";
     return 0;
 }

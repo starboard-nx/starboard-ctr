@@ -465,6 +465,88 @@ int main(int argc, char** argv) {
             Require(rustQuery >= kBias && rustQuery < kBias + pLayout.RxSpan,
                     "sm3dl_title_rust_aot_query export lookup failed on real plugin");
         }
+
+        // 7. Load-time AArch64 fast-ABI prologue patch verifier & emitter.
+        {
+            std::vector<uint8_t> synth(0x4000U, 0U);
+            constexpr uintptr_t kSynthBias = 0x7100000000ULL;
+            constexpr uint64_t kQueryOff = 0x0100U;
+            constexpr uint64_t kDescOff = 0x2080U; // page delta = +2 pages from 0x0000, addImm = 0x80
+            constexpr uint64_t kDispOff = 0x2200U;
+            constexpr uint64_t kPageOff = 0x2300U;
+            constexpr uint64_t kFnGoodOff = 0x0400U;
+            constexpr uint64_t kFnBadOff = 0x0500U;
+
+            // sm3dl_title_rust_aot_query: adrp x0, #0x2000; add x0, x0, #0x80; ret
+            WriteU32(synth, kQueryOff + 0U, 0x90000000U | (2U << 29U)); // immlo=2 -> +2 pages = 0x2000
+            WriteU32(synth, kQueryOff + 4U, 0x91000000U | (0x80U << 10U)); // add x0, x0, #0x80
+            WriteU32(synth, kQueryOff + 8U, 0xD65F03C0U); // ret
+
+            // Sm3dlRustAotPluginV1 at kDescOff (160 bytes).
+            WriteU32(synth, kDescOff + 0U, 1U);   // AbiVersion
+            WriteU32(synth, kDescOff + 4U, 160U); // StructSize
+            WriteU32(synth, kDescOff + 20U, 12U); // DispatchPageShift
+            WriteU32(synth, kDescOff + 24U, 0x100U); // DispatchBasePage
+            WriteU32(synth, kDescOff + 28U, 0x100U); // DispatchLastPage
+            WriteU64(synth, kDescOff + 56U, kSynthBias + kDispOff);
+            WriteU64(synth, kDescOff + 64U, kSynthBias + kPageOff);
+            WriteU64(synth, kDescOff + 72U, 2U);  // DispatchPageOffsetCount
+
+            // Page offsets [0, 2]
+            WriteU32(synth, kPageOff + 0U, 0U);
+            WriteU32(synth, kPageOff + 4U, 2U);
+
+            // Dispatch entries: 0x00100100 -> kFnGoodOff, 0x00100200 -> kFnBadOff
+            WriteU32(synth, kDispOff + 0U, 0x00100100U);
+            WriteU32(synth, kDispOff + 4U, 0x00100100U);
+            WriteU32(synth, kDispOff + 8U, static_cast<uint32_t>(kFnGoodOff));
+            WriteU32(synth, kDispOff + 12U, 0x00100200U);
+            WriteU32(synth, kDispOff + 16U, 0x00100200U);
+            WriteU32(synth, kDispOff + 20U, static_cast<uint32_t>(kFnBadOff));
+
+            // Valid fast-ABI prologue at kFnGoodOff.
+            WriteU32(synth, kFnGoodOff + 0U, 0xA9BD63F7U);  // stp x23, x24, [sp, #-48]!
+            WriteU32(synth, kFnGoodOff + 4U, 0xA9016BF9U);  // stp x25, x26, [sp, #16]
+            WriteU32(synth, kFnGoodOff + 8U, 0xA90273FBU);  // stp x27, x28, [sp, #32]
+            WriteU32(synth, kFnGoodOff + 12U, 0x29406AA6U); // ldp w6, w26, [x21]
+            WriteU32(synth, kFnGoodOff + 16U, 0x370008E0U); // tbnz w0, #0, #284
+            WriteU32(synth, kFnGoodOff + 20U, 0xF85E02C3U); // ldur x3, [x22, #-32]
+            WriteU32(synth, kFnGoodOff + 24U, 0x34000BE4U); // cbz w4, #380
+            WriteU32(synth, kFnGoodOff + 28U, 0x51000484U); // sub w4, w4, #1
+            WriteU32(synth, kFnGoodOff + 32U, 0xB94036A9U); // ldr w9, [x21, #52]
+
+            // Unexpected prologue at kFnBadOff must NOT be patched.
+            WriteU32(synth, kFnBadOff + 0U, 0xD503201FU); // nop
+
+            constexpr uintptr_t kFakeTarget = 0x7212345678ULL;
+            const std::array<SwitchElfAotProloguePatch, 2> patches{{
+                {0x00100100U, kFakeTarget, "good"},
+                {0x00100200U, kFakeTarget, "bad"},
+            }};
+            const size_t applied =
+                ApplySwitchElfAotProloguePatches(synth, kSynthBias, kQueryOff, patches);
+            Require(applied == 1U, "expected exactly 1 validated prologue patch");
+            // Prologue + tbnz untouched; patch lands at +20..+35.
+            const auto readU32 = [&](size_t off) {
+                uint32_t v = 0U;
+                std::memcpy(&v, synth.data() + off, sizeof(v));
+                return v;
+            };
+            const auto readU64 = [&](size_t off) {
+                uint64_t v = 0U;
+                std::memcpy(&v, synth.data() + off, sizeof(v));
+                return v;
+            };
+            Require(readU32(kFnGoodOff + 0U) == 0xA9BD63F7U &&
+                        readU32(kFnGoodOff + 16U) == 0x370008E0U,
+                    "prologue and tbnz w0, #0 must stay untouched for mid-function resume");
+            Require(readU32(kFnGoodOff + 20U) == 0x58000050U &&
+                        readU32(kFnGoodOff + 24U) == 0xD61F0200U &&
+                        readU64(kFnGoodOff + 28U) == kFakeTarget,
+                    "16-byte AArch64 trampoline mismatch at tbnz+4");
+            Require(readU32(kFnBadOff + 0U) == 0xD503201FU,
+                    "unrecognized prologue must remain untouched");
+        }
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: " << ex.what() << '\n';
         return 1;

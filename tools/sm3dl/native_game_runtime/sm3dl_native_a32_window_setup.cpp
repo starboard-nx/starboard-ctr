@@ -1261,6 +1261,12 @@ void NativeA32WindowSession::Setup() {
 #endif
       if (drawBudgetMilliseconds >= 0.0) {
         loadBoost.SetDrawBudgetMilliseconds(drawBudgetMilliseconds);
+      } else if (titleHooks.Native60Hz) {
+        // 60 Hz native titles render every refresh inside 16.67 ms, so cap
+        // background worker boost during active-draw refreshes while keeping
+        // the full budget on zero-draw black loading screens.
+        loadBoost.SetDrawBudgetMilliseconds(
+            Sm3dlNativeGame::NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds);
       }
     }
 #if defined(__SWITCH__)
@@ -1277,7 +1283,7 @@ void NativeA32WindowSession::Setup() {
       std::fprintf(stderr, "SM3DL_CPU_BOOST_LOAD enabled=%d\n", loadCpuBoost.Enabled() ? 1 : 0);
     }
 #endif
-    std::fprintf(stderr, "SM3DL_LOAD_BOOST budget_ms=%.0f draw_ms=%.0f\n",
+    std::fprintf(stderr, "SM3DL_LOAD_BOOST budget_ms=%.1f draw_ms=%.1f\n",
                  loadBoost.BudgetSeconds() * 1000.0,
                  loadBoost.DrawBudgetSeconds() * 1000.0);
   }
@@ -1612,11 +1618,27 @@ void NativeA32WindowSession::Setup() {
           }
           const bool wasAudioMenuPaused = Sm3dlNativeGame::HostAudioMenuPaused();
           Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+          if (hostAudioStream != nullptr) {
+            hostAudioStream->Pump();
+          }
           StarboardCtr::HdRumble::SilenceForBlockingIo();
           StarboardCtr::HdRumble::SetPaused(true);
           Sm3dlNativeGame::HangWatch::PauseScope watchdogPause;
           renderStream.Drain();
-          std::this_thread::sleep_for(std::chrono::milliseconds(45));
+          if (audioPlayer != nullptr && audioPlayer->IsInitialized()) {
+            const bool hadQueuedAudio = audioPlayer->Buffered() > 0;
+            const auto drainStart = std::chrono::steady_clock::now();
+            while (audioPlayer->Buffered() > 0 &&
+                   std::chrono::steady_clock::now() - drainStart <
+                       std::chrono::milliseconds(140)) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (hadQueuedAudio) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+          } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(45));
+          }
           char outUtf8[512] = {};
           const Result rc = swkbdShow(&kbd, outUtf8, sizeof(outUtf8));
           swkbdClose(&kbd);
@@ -2180,28 +2202,43 @@ void NativeA32WindowSession::Setup() {
       std::fprintf(stderr, "SM3DL early_frame_slot=%d\n",
                    earlyFrameSlot ? 1 : 0);
     }
-    // config/step_preprepare: default off; content "1" (or SM3DL_STEP_PREPREPARE=1)
-    // enables pacer-wait pre-preparation of the next interpolated step frame.
+    // config/step_preprepare: Stage-1-only (Resolve + Prepare during the
+    // in-between pacer wait) is enabled by default on Switch real-time runs;
+    // content "0" disables it, "1" forces Stage-1-only, "2" opts into Stage 2
+    // Sample as well. Desktop keeps default off unless SM3DL_STEP_PREPREPARE=1/2.
     {
-      stepPrePrepareEnabled = false;
+      bool stage2Requested = false;
 #if defined(__SWITCH__)
+      stepPrePrepareEnabled =
+          !launch.Host.ThroughputBenchmark && hostArgs.FixedDeltaSeconds <= 0.0;
       std::ifstream prePrepFile = OpenSwitchBootConfig("step_preprepare");
       if (prePrepFile.is_open()) {
         std::string value;
         std::getline(prePrepFile, value);
-        if (!value.empty() && value[0] == '1') {
+        if (!value.empty() && value[0] == '0') {
+          stepPrePrepareEnabled = false;
+        } else if (!value.empty() && value[0] == '2') {
           stepPrePrepareEnabled = true;
+          stage2Requested = true;
+        } else if (!value.empty() && value[0] == '1') {
+          stepPrePrepareEnabled = true;
+          stage2Requested = false;
         }
       }
 #else
+      stepPrePrepareEnabled = false;
       if (const char* env = std::getenv("SM3DL_STEP_PREPREPARE")) {
         if (env[0] == '1') {
           stepPrePrepareEnabled = true;
+        } else if (env[0] == '2') {
+          stepPrePrepareEnabled = true;
+          stage2Requested = true;
         }
       }
 #endif
-      std::fprintf(stderr, "SM3DL step_preprepare=%d\n",
-                   stepPrePrepareEnabled ? 1 : 0);
+      prePreparePolicy.SetStage2SampleEnabled(stage2Requested);
+      std::fprintf(stderr, "SM3DL step_preprepare=%d stage2=%d\n",
+                   stepPrePrepareEnabled ? 1 : 0, stage2Requested ? 1 : 0);
     }
     // The ImGui overlay (and the display composition it triggers) renders
     // in renderer order, from a copy of each frame's draw data.
