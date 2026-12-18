@@ -241,7 +241,8 @@ class PicaResources {
     bool Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources& out, std::string* error,
                  const std::array<DkResHandle, 3>* preResolvedTextures = nullptr, bool geometryCacheEnabled = true,
                  size_t vertexUsedBytes = static_cast<size_t>(-1),
-                 size_t fragmentUsedBytes = static_cast<size_t>(-1));
+                 size_t fragmentUsedBytes = static_cast<size_t>(-1), bool need2dUiClass = false,
+                 bool* is2dUiOut = nullptr);
 
     // Separated invalidations so steady-state frames without copy-engine image
     // uploads never stall command-list prefetch behind DkBarrier_Full.
@@ -334,12 +335,12 @@ class PicaResources {
         std::array<uint64_t, kTextureL1Ways> Hashes{};
         std::array<TextureL1Entry, kTextureL1Ways> Ways{};
     };
-    static size_t TextureL1Index(uint64_t contentHash, const PicaTextureKey& key) noexcept {
+    size_t TextureL1Index(uint64_t contentHash, const PicaTextureKey& key) const noexcept {
         uint64_t h = contentHash ^ (contentHash >> 16U) ^
                      (static_cast<uint64_t>(key.PhysicalAddress) * 0x9E3779B97F4A7C15ULL) ^
                      (static_cast<uint64_t>(key.WrapS) << 2U) ^ key.WrapT;
         h = (h ^ (h >> 29U)) * 0x9E3779B97F4A7C15ULL;
-        const size_t mask = PicaAbCycle::UseNewCaches() ? (kTextureL1Sets - 1U) : (kTextureL1LegacySets - 1U);
+        const size_t mask = mFrameUseNewCaches ? (kTextureL1Sets - 1U) : (kTextureL1LegacySets - 1U);
         return static_cast<size_t>((h >> 54U) & mask);
     }
     void InsertTextureL1(size_t setIdx, uint64_t contentHash, const PicaTextureKey& key, DkResHandle handle,
@@ -391,8 +392,8 @@ class PicaResources {
     static size_t GeometryL1RawHash(uint64_t identity) noexcept {
         return static_cast<size_t>(identity ^ (identity >> 16U) ^ (identity >> 32U));
     }
-    static size_t GeometryL1Index(uint64_t identity) noexcept {
-        const size_t mask = PicaAbCycle::UseNewCaches() ? (kGeometryL1Sets - 1U) : (kGeometryL1LegacySets - 1U);
+    size_t GeometryL1Index(uint64_t identity) const noexcept {
+        const size_t mask = mFrameUseNewCaches ? (kGeometryL1Sets - 1U) : (kGeometryL1LegacySets - 1U);
         return GeometryL1RawHash(identity) & mask;
     }
     void InsertGeometryL1(size_t setIdx, uint64_t identity, const GeometryGpuEntry* entry) noexcept {
@@ -552,6 +553,9 @@ class PicaResources {
     bool mTexturePackConfigured = true;        // config/hd_textures ("0" disables)
     bool mTexturePackRuntimeConfigured = false;
     bool mLastTexturePackActive = false;
+    bool mFrameUseNewCaches = true;            // per-frame snapshot of PicaAbCycle::UseNewCaches()
+    bool mFrameUiUpscaleActive = false;        // per-frame snapshot of UiUpscaleActive()
+    bool mFrameTexturePackActive = false;      // per-frame snapshot of TexturePackActive()
     uint8_t mLastTexturePackDownscaleShift = 0U;
     uint64_t mLastTexturePackGeneration = 0U;
     uint64_t mLastColorTransformRevision = 0U;

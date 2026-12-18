@@ -151,6 +151,15 @@ public:
   [[nodiscard]] bool SkipBottomScreen() const noexcept {
     return mSkipBottomScreen;
   }
+  // Whether non-primary display transfers (e.g. an off-screen lower display
+  // whose output is not presented via a modal or corner overlay this frame)
+  // need their display snapshot updated during presentation execution.
+  void SetBottomDisplayTransferNeeded(bool needed) noexcept {
+    mBottomDisplayTransferNeeded = needed;
+  }
+  [[nodiscard]] bool BottomDisplayTransferNeeded() const noexcept {
+    return mBottomDisplayTransferNeeded;
+  }
   // Cumulative, readable from any thread (perf.txt bottom_skip:): samples by
   // BottomSkipReason, lower draws skipped, transfers left out for a
   // missing source.
@@ -217,6 +226,7 @@ private:
       mCompositionDrawScratch;
   std::map<SnapshotTarget, uint64_t> mSnapshotCompletions;
   bool mSkipBottomScreen = false;
+  bool mBottomDisplayTransferNeeded = true;
   std::vector<BottomSkipDraw> mBottomSkipDraws;
   std::vector<BottomSkipRange> mBottomSkipFills;
   std::vector<BottomSkipTransfer> mBottomSkipTransfers;

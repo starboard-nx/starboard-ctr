@@ -35,6 +35,7 @@ struct PicaPendingDirectSnapshot {
     uint64_t CompletionId = 0;
     uint64_t CapturedVersion = 0;
     PicaTransferPlan Plan{};
+    bool AfterPrimaryPresent = false;
 };
 
 struct PicaTarget {
@@ -72,8 +73,9 @@ struct PicaTarget {
     std::optional<PicaPendingDirectSnapshot> PendingDirectSnapshot;
     // True once this colour target has been shared across multiple screen
     // outputs or sub-rectangle transfers (e.g. upper 240x400 + lower 240x320
-    // sharing the same 240x400 VRAM colour target).
+    // sharing the same 240x400 VRAM colour target); auto-expires once inactive.
     bool SharedOutput = false;
+    uint64_t SharedOutputLastFrame = 0;
     // Tracks 3D scene draws vs 2D UI draws since the last clear/fill so FXAA
     // runs strictly on 3D geometry before 2D HUD/menus/text are drawn on top.
     bool Saw3dDrawSinceClear = false;

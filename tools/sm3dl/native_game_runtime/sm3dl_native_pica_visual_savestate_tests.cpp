@@ -323,6 +323,97 @@ int main() {
     encoded.pop_back();
     Require(!DecodeSm3dlPicaVisualReplayState(encoded, decoded, &error),
             "truncated visual replay state was accepted");
+    {
+        // Verify BottomDisplayTransferNeeded=false skips unused secondary
+        // display transfers (clearing stale snapshot entries) and present=true
+        // notifies the backend to discard superseded post-present snapshots.
+        struct MinimalBackend final : Sm3dl::Renderer::PicaRenderBackend {
+            bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView&, std::string*) override {
+                ++Draws;
+                return true;
+            }
+            bool SubmitPicaDisplayTransfer(
+                const Sm3dl::Renderer::PicaDisplayTransferView& transfer, std::string*) override {
+                Transfers.push_back(
+                    (transfer.Present ? "present:" : "transfer:") +
+                    std::to_string(transfer.CompletionId));
+                return true;
+            }
+            bool ClearPicaRenderTarget(uint64_t, uint32_t, std::string*) override { return true; }
+            void DiscardSupersededPrimarySnapshot(uint64_t ns, uint32_t addr) noexcept override {
+                ++DiscardCalls;
+                LastDiscardNs = ns;
+                LastDiscardAddr = addr;
+            }
+            bool SubmitPicaMemoryFill(const Sm3dl::Renderer::PicaMemoryFillView&, std::string*) override {
+                return true;
+            }
+            uint64_t Draws = 0;
+            uint64_t DiscardCalls = 0;
+            uint64_t LastDiscardNs = 0;
+            uint32_t LastDiscardAddr = 0;
+            std::vector<std::string> Transfers;
+        } backend;
+
+        Sm3dlPicaPresentationScheduler sched;
+        auto drawA = draw;
+        drawA.SubmissionId = 101U;
+        drawA.State.Framebuffer.ColorPhysicalAddress = 0x18000000U;
+        drawA.State.Framebuffer.Width = 240U;
+        drawA.State.Framebuffer.Height = 400U;
+        auto drawB = drawA;
+        drawB.SubmissionId = 102U;
+        Sm3dlPicaDisplayTransferSubmission bottomXfer;
+        bottomXfer.CompletionId = 201U;
+        bottomXfer.AfterDrawSubmissionId = drawA.SubmissionId;
+        bottomXfer.InputPhysicalAddress = 0x18000000U;
+        bottomXfer.OutputPhysicalAddress = 0x1835DC00U;
+        bottomXfer.Transfer.InputSize = 240U | (320U << 16U);
+        bottomXfer.Transfer.OutputSize = 240U | (320U << 16U);
+        bottomXfer.SignalInterrupt = true;
+        auto topXfer = bottomXfer;
+        topXfer.CompletionId = 202U;
+        topXfer.AfterDrawSubmissionId = drawB.SubmissionId;
+        topXfer.OutputPhysicalAddress = 0x1802EE00U;
+        topXfer.Transfer.InputSize = 240U | (400U << 16U);
+        topXfer.Transfer.OutputSize = 240U | (400U << 16U);
+        sched.Capture(drawA);
+        sched.Capture(bottomXfer);
+        sched.Capture(drawB);
+        sched.Capture(topXfer);
+        auto frame = sched.FinishFrame(topXfer);
+        Require(frame.has_value(), "secondary transfer skip fixture failed to close frame");
+        Sm3dlPicaVisualFrameViewSample sample;
+        Require(ViewSm3dlPicaVisualFrame(*frame, sample), "secondary transfer skip sample missing");
+
+        sched.SetBottomDisplayTransferNeeded(true);
+        sched.BeginPresentation(1U);
+        Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                error);
+        Require(sched.HasSnapshot(bottomXfer, 2U) && sched.HasSnapshot(topXfer, 2U) &&
+                    backend.Transfers == std::vector<std::string>({"transfer:201", "transfer:202", "present:202"}) &&
+                    backend.DiscardCalls == 1U && backend.LastDiscardNs == 2U &&
+                    backend.LastDiscardAddr == 0x18000000U,
+                "needed bottom transfer must execute and present=true must discard superseded primary snapshot");
+
+        backend.Transfers.clear();
+        sched.SetBottomDisplayTransferNeeded(false);
+        sched.BeginPresentation(2U);
+        Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                error);
+        Require(!sched.HasSnapshot(bottomXfer, 2U) && !sched.LatestSnapshotCompletion(bottomXfer, 2U).has_value() &&
+                    sched.HasSnapshot(topXfer, 2U) &&
+                    backend.Transfers == std::vector<std::string>({"transfer:202", "present:202"}) &&
+                    backend.DiscardCalls == 2U,
+                "unneeded secondary transfer must be skipped and stale snapshot cleared");
+
+        backend.Transfers.clear();
+        sched.BeginPresentation(3U);
+        Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::DependencyFlush, false, &error),
+                error);
+        Require(sched.HasSnapshot(bottomXfer, 2U) && backend.DiscardCalls == 2U,
+                "DependencyFlush must still run secondary transfers and never discard primary snapshots");
+    }
     std::cout << "sm3dl_native_pica_visual_savestate_tests: ok\n";
     return 0;
 }

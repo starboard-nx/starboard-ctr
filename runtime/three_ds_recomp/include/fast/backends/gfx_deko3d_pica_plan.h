@@ -1454,8 +1454,19 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 32ULL << 20;
         if (draw.VertexUniformBytes.size() < byteOffset + 4U * Sm3dl::kPicaPackedVec4Bytes) {
             return false;
         }
+        const uint8_t* matPtr = draw.VertexUniformBytes.data() + byteOffset;
+        // Fast reject on row 3 (w-row) before copying all 64 bytes or calling std::hypot:
+        // DecodeGlProjection classifies a matrix as Orthographic only when
+        // |r12| <= 1e-6, |r13| <= 1e-6, |r14| <= 1e-6, and r15 > 1e-6.
+        float wRow[4]{};
+        std::memcpy(wRow, matPtr + 48U, sizeof(wRow));
+        constexpr float kOrthoEpsilon = 1.0e-6F;
+        if (!(std::abs(wRow[0]) <= kOrthoEpsilon && std::abs(wRow[1]) <= kOrthoEpsilon &&
+              std::abs(wRow[2]) <= kOrthoEpsilon && wRow[3] > kOrthoEpsilon)) {
+            return false;
+        }
         std::array<float, 16> rows{};
-        std::memcpy(rows.data(), draw.VertexUniformBytes.data() + byteOffset, sizeof(rows));
+        std::memcpy(rows.data(), matPtr, sizeof(rows));
         return Sm3dl::DecodeGlProjection(rows).Shape == Sm3dl::GlProjectionShape::Orthographic;
     };
     if (hasOrthoAt(0U) || hasOrthoAt(4U)) {

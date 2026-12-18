@@ -345,6 +345,7 @@ uint64_t NextFragmentScratchTag() noexcept {
 struct PackedFragmentSlot {
     alignas(16) std::array<uint8_t, Fast::Sm3dl::kPicaPackedFragmentUniformSize>
         Bytes{};
+    uint64_t LastSlotKey = 0U;
     uint64_t LastFogLutIdentity = 0U;
     uint64_t LastLightingRevision = 0U;
     uint64_t LastProgramRevision = 0U;
@@ -494,12 +495,15 @@ bool WithSm3dlPicaVulkanDrawView(
             lastSlot.LastLightingRevision == lightRev &&
             lastSlot.LastFogLutIdentity == fogId &&
             lastSlot.LastProcTexLutIdentity == procTexId &&
-            BytesEqualFixed<kPackedTevHeaderBytes>(
-                lastPtr + Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
-                &fragmentUniformState.TevConstants) &&
+            BytesEqualFixed<sizeof(effectiveFragmentControl)>(
+                lastPtr + Fast::Sm3dl::kPicaPackedFragmentControlOffset,
+                effectiveFragmentControl.data()) &&
             BytesEqualFixed<sizeof(vf)>(
                 lastPtr + Fast::Sm3dl::kPicaPackedFragmentDepthScaleOffset,
                 &vf) &&
+            BytesEqualFixed<kPackedTevHeaderBytes>(
+                lastPtr + Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                &fragmentUniformState.TevConstants) &&
             BytesEqualFixed<sizeof(fragmentUniformState.TextureLodBias)>(
                 lastPtr + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset,
                 fragmentUniformState.TextureLodBias.data()) &&
@@ -507,9 +511,6 @@ bool WithSm3dlPicaVulkanDrawView(
                 lastPtr +
                     Fast::Sm3dl::kPicaPackedFragmentShadowTextureBiasOffset,
                 &fragmentUniformState.ShadowTextureBias) &&
-            BytesEqualFixed<sizeof(effectiveFragmentControl)>(
-                lastPtr + Fast::Sm3dl::kPicaPackedFragmentControlOffset,
-                effectiveFragmentControl.data()) &&
             BytesEqualFixed<sizeof(fragmentUniformState.ProcTexProgram.Registers)>(
                 lastPtr + Fast::Sm3dl::kPicaPackedFragmentProcTexOffset,
                 fragmentUniformState.ProcTexProgram.Registers.data());
@@ -573,13 +574,19 @@ bool WithSm3dlPicaVulkanDrawView(
             const size_t slotIdx = static_cast<size_t>(slotKey) & fragmentSlotMask;
             auto& fragmentSlot = scratch.FragmentSlots[slotIdx];
             uint8_t* fragmentPtr = fragmentSlot.Bytes.data();
+            // Skip redundant pre-copy byte comparisons when the 64-bit slot key
+            // mismatches (eviction / distinct material); exact byte comparison
+            // still runs whenever LastSlotKey == slotKey so reuse is collision-proof.
+            const bool slotMayMatch =
+                fragmentSlot.Generation != 0U && fragmentSlot.LastSlotKey == slotKey;
             const bool slotChanged = PackFragmentUniformsInto(
                 fragmentUniformState, effectiveFragmentControl, vf, fogId,
-                procTexId, fragmentPtr, fragmentSlot.Generation != 0U,
+                procTexId, fragmentPtr, slotMayMatch,
                 fragmentSlot.LastProcTexLutIdentity,
                 fragmentSlot.LastFogLutIdentity,
                 fragmentSlot.LastLightingRevision,
                 fragmentSlot.LastProgramRevision);
+            fragmentSlot.LastSlotKey = slotKey;
             if (slotChanged) {
                 const uint64_t localGen = scratch.NextFragmentGeneration++;
                 if ((localGen & ((uint64_t{1} << 48U) - 1U)) == 0U) [[unlikely]] {

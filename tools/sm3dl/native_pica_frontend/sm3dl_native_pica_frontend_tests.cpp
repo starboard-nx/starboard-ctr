@@ -2093,6 +2093,110 @@ int main(int argc, char** argv) {
         }
     }
 
+    {
+        // Fast command-list handlers for vertex bool/int uniforms (0x2B0..0x2B4),
+        // Fog LUT batch + unchanged MutationIdentity preservation, ProcTex LUT
+        // batch, and ShouldDropDrawEarly skipping draw packet submission.
+        struct FastCmdSink final : Sm3dlNativeGame::Sm3dlPicaPacketSink {
+            std::vector<Sm3dlNativeGame::Sm3dlPicaDrawPacket> Packets;
+            bool DropNext = false;
+            size_t EarlyDropCalls = 0U;
+            bool ShouldDropDrawEarly(const std::array<uint32_t, 0x300>&) noexcept override {
+                if (DropNext) {
+                    ++EarlyDropCalls;
+                    return true;
+                }
+                return false;
+            }
+            bool SubmitHardwareRegisterWrite(
+                const Sm3dlNativeGame::Sm3dlPicaHardwareRegisterWrite&,
+                std::string*) override {
+                return true;
+            }
+            bool SubmitDrawPacket(const Sm3dlNativeGame::Sm3dlPicaDrawPacket& p,
+                                  std::string*) override {
+                Packets.push_back(p);
+                return true;
+            }
+            bool SubmitDrawPacketSource(
+                const Sm3dlNativeGame::Sm3dlPicaDrawPacketSource& src,
+                std::string*) override {
+                Packets.emplace_back(src);
+                return true;
+            }
+        };
+
+        auto appendFastCmd = [](std::vector<uint32_t>& out, uint16_t reg, uint32_t first,
+                                std::span<const uint32_t> extras = {}, bool grouped = false) {
+            if ((out.size() & 1U) != 0U) out.push_back(0U);
+            const uint32_t header = uint32_t{reg} | (0xFU << 16U) |
+                                    (static_cast<uint32_t>(extras.size()) << 20U) |
+                                    (grouped ? (1U << 31U) : 0U);
+            out.push_back(first);
+            out.push_back(header);
+            for (uint32_t w : extras) out.push_back(w);
+        };
+
+        FastCmdSink sink;
+        auto feStorage = std::make_unique<Sm3dlNativeGame::Sm3dlNativePicaFrontend>(&sink);
+        auto& fe = *feStorage;
+        fe.SetDiagnosticHistoryEnabled(false);
+        fe.SetInPlaceDrawPackets(true);
+
+        std::vector<uint32_t> list;
+        // Grouped 0x2B0..0x2B4 (bool mask + 4 int uniforms).
+        const std::array<uint32_t, 4> ints{0x04030201U, 0x14131211U, 0x24232221U, 0x34333231U};
+        appendFastCmd(list, 0x2B0U, 0xA55AU, ints, true);
+        // Fog LUT upload of 4 entries starting at offset 2.
+        const std::array<uint32_t, 3> fogRest{0x00112233U, 0x00445566U, 0x00778899U};
+        appendFastCmd(list, 0x0E6U, 2U);
+        appendFastCmd(list, 0x0E8U, 0x00AABBCCU, fogRest, false);
+        // ProcTex LUT upload to Color table (table 4, index 1).
+        const std::array<uint32_t, 2> ptRest{0xDEADBEEFU, 0xCAFEBABEU};
+        appendFastCmd(list, 0x0AFU, (4U << 8U) | 1U);
+        appendFastCmd(list, 0x0B0U, 0x11223344U, ptRest, false);
+        appendFastCmd(list, 0x22EU, 1U);
+
+        // Second draw re-uploads identical Fog & ProcTex LUTs (must preserve MutationIdentity!).
+        appendFastCmd(list, 0x0E6U, 2U);
+        appendFastCmd(list, 0x0E8U, 0x00AABBCCU, fogRest, false);
+        appendFastCmd(list, 0x0AFU, (4U << 8U) | 1U);
+        appendFastCmd(list, 0x0B0U, 0x11223344U, ptRest, false);
+        appendFastCmd(list, 0x22EU, 1U);
+
+        Sm3dlNativeGame::Sm3dlGspCommandPacket cmd{};
+        cmd.Control = static_cast<uint32_t>(Sm3dlNativeGame::Sm3dlGspCommandId::SubmitCommandList);
+        cmd.Parameters[0] = 0x14030000U;
+        cmd.Parameters[1] = static_cast<uint32_t>(list.size() * sizeof(uint32_t));
+        Require(fe.SubmitGspCommand(cmd, list, &error), error);
+        Require(sink.Packets.size() == 2U, "fast cmdlist test expected 2 packets");
+        const auto& p0 = sink.Packets[0];
+        const auto& p1 = sink.Packets[1];
+        for (size_t b = 0; b < 16U; ++b) {
+            Require(p0.VertexShader.BooleanUniforms[b] == ((0xA55AU & (1U << b)) != 0U),
+                    "fast 0x2B0 boolean uniform mismatch");
+        }
+        Require(p0.VertexShader.IntegerUniforms[0] == std::array<uint8_t, 4>{1, 2, 3, 4} &&
+                    p0.VertexShader.IntegerUniforms[3] == std::array<uint8_t, 4>{0x31, 0x32, 0x33, 0x34},
+                "fast 0x2B1..0x2B4 integer uniform mismatch");
+        Require(p0.FogLut.Values()[2] == 0x00AABBCCU && p0.FogLut.Values()[5] == 0x00778899U &&
+                    p0.FogLut.MutationIdentity() == p1.FogLut.MutationIdentity(),
+                "fast Fog LUT batch upload or unchanged MutationIdentity mismatch");
+        Require(p0.ProcTexLuts.Color.Values()[1] == 0x11223344U &&
+                    p0.ProcTexLuts.Color.Values()[3] == 0xCAFEBABEU &&
+                    p0.ProcTexLuts.Color.MutationIdentity() == p1.ProcTexLuts.Color.MutationIdentity(),
+                "fast ProcTex LUT batch upload or unchanged MutationIdentity mismatch");
+
+        // Early drop must drop the draw without calling SubmitDrawPacketSource.
+        sink.DropNext = true;
+        std::vector<uint32_t> dropList;
+        appendFastCmd(dropList, 0x22EU, 1U);
+        cmd.Parameters[1] = static_cast<uint32_t>(dropList.size() * sizeof(uint32_t));
+        Require(fe.SubmitGspCommand(cmd, dropList, &error), error);
+        Require(sink.EarlyDropCalls == 1U && sink.Packets.size() == 2U,
+                "ShouldDropDrawEarly failed to bypass draw submission");
+    }
+
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";
     return 0;
 }

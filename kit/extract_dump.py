@@ -193,8 +193,20 @@ def _verify_supported_hashes(code_hash: str, exheader_hash: str, regions: str = 
                              program_id: int | None = None) -> dict:
     # A game repo's own list (--supported, or kit/build.sh's STARBOARD_SUPPORTED_JSON); this kit's otherwise.
     supported_path = SUPPORTED_OVERRIDE or Path(os.environ.get("STARBOARD_SUPPORTED_JSON") or HERE / "supported.json")
-    supported = json.loads(supported_path.read_text())["versions"]
-    match = [v for v in supported if v["code_sha256"] == code_hash and v["exheader_sha256"] == exheader_hash]
+    supported_doc = json.loads(supported_path.read_text())
+    supported = supported_doc.get("versions") or supported_doc.get("supported_versions") or []
+    match = [
+        v for v in supported
+        if v["code_sha256"].lower() == code_hash.lower()
+        and v["exheader_sha256"].lower() == exheader_hash.lower()
+    ]
+    if not match and program_id is not None and non_game_title_kind(program_id) is None:
+        pid_hex = f"{program_id:016X}"
+        match = [
+            v for v in supported
+            if v["code_sha256"].lower() == code_hash.lower()
+            and pid_hex in v["name"].upper()
+        ]
     if not match:
         names = "supported: " + "; ".join(v["name"] for v in supported)
         kind = non_game_title_kind(program_id) if program_id is not None else None
@@ -204,7 +216,7 @@ def _verify_supported_hashes(code_hash: str, exheader_hash: str, regions: str = 
         which = f"the release for {regions}" if regions else "this release"
         title = f", title {program_id:016X}" if program_id is not None else ""
         raise SystemExit(f"this copy of the game is {which}{title}, which is not supported yet "
-                         f"(code.bin sha256 {code_hash});\n{names}")
+                         f"(code.bin sha256 {code_hash}, exheader.bin sha256 {exheader_hash});\n{names}")
     return match[0]
 
 
@@ -332,11 +344,12 @@ def _can_reuse_extraction(dump: Path, out: Path, fp: dict) -> dict | None:
         return None
     code_hash = stamp.get("code_sha256", "")
     exheader_hash = stamp.get("exheader_sha256", "")
-    try:
-        match = _verify_supported_hashes(code_hash, exheader_hash)
-    except SystemExit:
-        return None
     if sha256(out / "code.bin") != code_hash or sha256(out / "exheader.bin") != exheader_hash:
+        return None
+    program_id = program_id_from_exheader((out / "exheader.bin").read_bytes())
+    try:
+        match = _verify_supported_hashes(code_hash, exheader_hash, program_id=program_id)
+    except SystemExit:
         return None
     return match
 

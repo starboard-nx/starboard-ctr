@@ -1528,6 +1528,14 @@ class Sm3dlPicaPacketSink {
         (void)error;
         return true;
     }
+    // Optional fast check before SubmitDrawTriggerFast snapshots register/uniform
+    // pages and hashes lighting LUTs. Returning true drops the draw immediately
+    // with zero page-slab or LUT work.
+    virtual bool ShouldDropDrawEarly(
+        const std::array<uint32_t, 0x300>& registers) noexcept {
+        (void)registers;
+        return false;
+    }
     // Optional scope around a single SubmitCommandList execution so a sink can
     // coalesce per-target bookkeeping across consecutive draws in one list.
     virtual void BeginCommandListBatch() {}

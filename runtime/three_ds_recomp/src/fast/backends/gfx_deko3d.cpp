@@ -151,7 +151,9 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         for (auto& slot : mProgramL1) {
             slot.Valid = false;
         }
-        mWideViewportCache.Valid = false;
+        for (auto& entry : mWideViewportCache) {
+            entry.Valid = false;
+        }
         mLastProjectionValid = false;
         mTargets.Shutdown();
         mPendingFills.clear();
@@ -250,6 +252,11 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         // Right after the slot's fence wait: evictions are safe here.
         mResourcesFrame = mDevice.Frame();
         mVertexWaitSpentNs = 0;
+        mFrameGrassEnabled = Deko3d::gGrassEnabled.load(std::memory_order_relaxed);
+        mFrameFxaaActive = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
+        mFrameAlphaZeroDropActive = mAlphaZeroDrop != PicaAbCycle::Toggled(PicaAbCycle::kAlphaZero);
+        mFrameEffectiveEarlySubmitDraws =
+            Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));
         mResources.BeginFrame(mResourcesFrame);
         mTargets.BeginFrame(mResourcesFrame);
         CollectUiRetired();

@@ -335,12 +335,24 @@ struct CtrTitleProfile {
         // Optional 45-degree corner chamfer fraction of min(width, height) filled
         // by the dim scrim inside the cutout corners for bevelled/octagonal cards.
         float CutoutCornerChamfer = 0.0F;
+        // Optional upper-screen region (native 400x240 pixels) suppressed while
+        // an ActiveTabMask modal tab is open (and for SuppressExitGracePasses
+        // upper passes after closing), e.g. a 3DS dual-screen footer instruction
+        // banner pointing down toward the lower LCD.
+        float SuppressLeft = 0.0F;
+        float SuppressTop = 0.0F;
+        float SuppressRight = 0.0F;
+        float SuppressBottom = 0.0F;
+        uint8_t SuppressExitGracePasses = 0U;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return Enabled && ActiveTabMask != 0U &&
                    SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
         }
         [[nodiscard]] constexpr bool HasCutout() const noexcept {
             return CutoutWidth > 0.0F && CutoutHeight > 0.0F;
+        }
+        [[nodiscard]] constexpr bool HasSuppressRect() const noexcept {
+            return SuppressRight > SuppressLeft && SuppressBottom > SuppressTop;
         }
     };
     UpperModalPanelTransform ModalPanelTransform{};

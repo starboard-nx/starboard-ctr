@@ -951,6 +951,16 @@ void TestTransferAndScanout() {
           "sub-rectangle shared framebuffer slice latches SharedOutput");
   Require(ShouldLatchSharedOutputTarget(Fast::Renderer3ds::PicaPresentationMode::PictureInPicture, 0U),
           "PiP secondary presentation latches SharedOutput");
+  Require(!IsSharedOutputTargetActive(false, 100U, 100U),
+          "unlatched SharedOutput is inactive");
+  Require(IsSharedOutputTargetActive(true, 100U, 100U),
+          "latched SharedOutput is active on same frame");
+  Require(IsSharedOutputTargetActive(true, 102U, 100U),
+          "latched SharedOutput remains active through 2 frames");
+  Require(!IsSharedOutputTargetActive(true, 103U, 100U),
+          "latched SharedOutput auto-expires after 2 primary-only frames");
+  Require(!IsSharedOutputTargetActive(true, 99U, 100U),
+          "SharedOutput rejects non-monotonic frame stamps");
   transfer.Flags = 0;
   transfer.OutputWidth = 240;
   plan = PlanPicaTransfer(transfer, 240, 400, 3.0F, 3.0F, 720, 1200);

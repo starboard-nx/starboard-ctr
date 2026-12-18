@@ -125,6 +125,14 @@ class RecordingBackend final : public Sm3dl::Renderer::PicaRenderBackend {
         return true;
     }
 
+    void DiscardSupersededPrimarySnapshot(
+        uint64_t renderTargetNamespace,
+        uint32_t colorPhysicalAddress) noexcept override {
+        ++DiscardSupersededCalls;
+        LastDiscardNamespace = renderTargetNamespace;
+        LastDiscardAddress = colorPhysicalAddress;
+    }
+
     bool SubmitPicaMemoryFill(
         const Sm3dl::Renderer::PicaMemoryFillView& fill,
         std::string*) override {
@@ -176,6 +184,9 @@ class RecordingBackend final : public Sm3dl::Renderer::PicaRenderBackend {
     bool ClearCalled = false;
     uint64_t ClearNamespace = 0;
     uint32_t ClearAddress = 0;
+    uint64_t DiscardSupersededCalls = 0;
+    uint64_t LastDiscardNamespace = 0;
+    uint32_t LastDiscardAddress = 0;
     bool FillCalled = false;
     Sm3dl::Renderer::PicaMemoryFillView Fill;
     std::vector<std::string> Operations;
@@ -1584,6 +1595,93 @@ int main() {
         Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, lightPlanA, &error), error);
         Require(minCap.FsUboGeneration == genZeroAgain,
                 "repeated zero LUTs must reuse generation without clearing");
+    }
+    {
+        // Unused secondary display transfers (e.g. off-screen lower display on
+        // a single-screen frame with no modal or corner overlay active) are
+        // skipped when BottomDisplayTransferNeeded is false, invalidating any
+        // older snapshot; top transfers, read-back outputs, and DependencyFlush
+        // transfers remain untouched, and present=true notifies the backend to
+        // discard superseded post-present primary snapshots.
+        RecordingBackend skipBackend;
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler skipScheduler;
+        auto drawBottom = plan;
+        drawBottom.SubmissionId = 901U;
+        auto drawTop = plan;
+        drawTop.SubmissionId = 902U;
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission bottomTransfer;
+        bottomTransfer.CompletionId = 940U;
+        bottomTransfer.AfterDrawSubmissionId = drawBottom.SubmissionId;
+        bottomTransfer.InputPhysicalAddress = 0x18000000U;
+        bottomTransfer.OutputPhysicalAddress = 0x18550000U;
+        bottomTransfer.Transfer.InputSize = 240U | (320U << 16U);
+        bottomTransfer.Transfer.OutputSize = 240U | (320U << 16U);
+        bottomTransfer.SignalInterrupt = true;
+        auto topTr = bottomTransfer;
+        topTr.CompletionId = 941U;
+        topTr.AfterDrawSubmissionId = drawTop.SubmissionId;
+        topTr.OutputPhysicalAddress = 0x18660000U;
+        topTr.Transfer.InputSize = 240U | (400U << 16U);
+        topTr.Transfer.OutputSize = 240U | (400U << 16U);
+        skipScheduler.Capture(drawBottom);
+        skipScheduler.Capture(bottomTransfer);
+        skipScheduler.Capture(drawTop);
+        skipScheduler.Capture(topTr);
+        auto frame1 = skipScheduler.FinishFrame(topTr);
+        Require(frame1.has_value(), "skip test frame1 missing");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sample1;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*frame1, sample1),
+                "skip test sample1 missing");
+
+        // 1) Needed=true executes both transfers and discards superseded primary snapshot.
+        skipScheduler.SetBottomDisplayTransferNeeded(true);
+        skipScheduler.BeginPresentation(900U);
+        Require(skipScheduler.Execute(
+                    skipBackend, sample1, 11U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error),
+                error);
+        Require(skipScheduler.HasSnapshot(bottomTransfer, 11U) &&
+                    skipScheduler.HasSnapshot(topTr, 11U),
+                "when bottom display is needed, bottom snapshot must be captured");
+        Require(skipBackend.DiscardSupersededCalls == 1U &&
+                    skipBackend.LastDiscardNamespace == 11U &&
+                    skipBackend.LastDiscardAddress == 0x18000000U,
+                "present=true presentation must notify backend to discard superseded primary snapshot");
+
+        // 2) Needed=false skips bottom display transfer and erases stale snapshot.
+        skipBackend.Operations.clear();
+        skipScheduler.SetBottomDisplayTransferNeeded(false);
+        skipScheduler.BeginPresentation(901U);
+        Require(skipScheduler.Execute(
+                    skipBackend, sample1, 11U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error),
+                error);
+        const std::vector<std::string> expectedSkippedOps{
+            "composition:2:2", "draw:901", "draw:902", "transfer:941", "present:941"};
+        Require(skipBackend.Operations == expectedSkippedOps,
+                "when bottom display is unneeded, secondary display transfer must be skipped");
+        Require(!skipScheduler.HasSnapshot(bottomTransfer, 11U) &&
+                    !skipScheduler.LatestSnapshotCompletion(bottomTransfer, 11U).has_value() &&
+                    skipScheduler.HasSnapshot(topTr, 11U),
+                "skipping secondary display transfer must clear stale snapshot entries");
+        Require(skipBackend.DiscardSupersededCalls == 2U,
+                "second present=true presentation must discard superseded primary snapshot");
+
+        // 3) DependencyFlush / present=false must NOT discard superseded primary snapshot
+        //    and MUST still execute secondary transfers.
+        skipBackend.Operations.clear();
+        skipScheduler.BeginPresentation(902U);
+        Require(skipScheduler.Execute(
+                    skipBackend, sample1, 11U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::DependencyFlush,
+                    false, &error),
+                error);
+        Require(skipBackend.DiscardSupersededCalls == 2U,
+                "DependencyFlush must never discard a post-present primary snapshot");
+        Require(skipScheduler.HasSnapshot(bottomTransfer, 11U),
+                "DependencyFlush must still execute non-primary transfers");
     }
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";
     return 0;

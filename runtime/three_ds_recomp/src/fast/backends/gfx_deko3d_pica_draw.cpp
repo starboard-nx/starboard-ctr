@@ -334,9 +334,7 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
         mDrawsSincePart = 0U;
     }
     ++mDrawsThisFrame;
-    const uint32_t perPart = Deko3d::EarlySubmitPartDraws(
-        Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit)),
-        mDrawsPreviousFrame);
+    const uint32_t perPart = Deko3d::EarlySubmitPartDraws(mFrameEffectiveEarlySubmitDraws, mDrawsPreviousFrame);
     if (perPart == 0U || mDevice.SyncCheck()) {
         return; // off, or the sync check submits after every operation itself
     }
@@ -611,7 +609,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         return reject("PICA framebuffer has zero extent");
     }
     EnsureFrame();
-    if (!draw.DepthOnly && Deko3d::gGrassEnabled.load(std::memory_order_relaxed)) [[unlikely]] {
+    if (!draw.DepthOnly && mFrameGrassEnabled) [[unlikely]] {
         Deko3d::GrassObserveDraw(draw, mDevice.Frame()); // config/grass
     }
 
@@ -723,24 +721,26 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     bool hasCopiedTextures = false;
     bool anyCopyReference = false;
     bool targetRebound = false;
-    for (const auto& texture : draw.Textures) {
-        if (!texture.CopyReferences.empty()) {
-            anyCopyReference = true;
-            if (texture.Slot < copiedTextures.size() && ClassifyPicaTexture(texture) == PicaTextureUse::Color) {
-                const DkResHandle resolved = mTargets.ResolveCopyTexture(texture, draw.RenderTargetNamespace,
-                                                                         &targetRebound);
+    if (!draw.DepthOnly && !draw.Textures.empty()) {
+        for (const auto& texture : draw.Textures) {
+            if (!texture.CopyReferences.empty()) {
+                anyCopyReference = true;
+                if (texture.Slot < copiedTextures.size() && ClassifyPicaTexture(texture) == PicaTextureUse::Color) {
+                    const DkResHandle resolved = mTargets.ResolveCopyTexture(texture, draw.RenderTargetNamespace,
+                                                                             &targetRebound);
+                    if (resolved != 0U) {
+                        copiedTextures[texture.Slot] = resolved;
+                        hasCopiedTextures = true;
+                    }
+                }
+            } else if (texture.Slot < copiedTextures.size() && ClassifyPicaTexture(texture) == PicaTextureUse::Color &&
+                       mTargets.MayHaveColorAddress(texture.PhysicalAddress)) {
+                const DkResHandle resolved = mTargets.ResolveDirectTargetTexture(texture, draw.RenderTargetNamespace);
                 if (resolved != 0U) {
                     copiedTextures[texture.Slot] = resolved;
                     hasCopiedTextures = true;
+                    anyCopyReference = true;
                 }
-            }
-        } else if (texture.Slot < copiedTextures.size() && ClassifyPicaTexture(texture) == PicaTextureUse::Color &&
-                   mTargets.MayHaveColorAddress(texture.PhysicalAddress)) {
-            const DkResHandle resolved = mTargets.ResolveDirectTargetTexture(texture, draw.RenderTargetNamespace);
-            if (resolved != 0U) {
-                copiedTextures[texture.Slot] = resolved;
-                hasCopiedTextures = true;
-                anyCopyReference = true;
             }
         }
     }
@@ -749,8 +749,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         mBoundDepth = nullptr;
         mDrawState.ScissorValid = false;
     }
+    const bool needFxaaClass =
+        !draw.DepthOnly && draw.ColorWriteMask != 0U && target->Extent.Height > target->Extent.Width &&
+        (!target->Saw3dDrawSinceClear ||
+         (!target->FxaaAppliedSinceClear && mFrameFxaaActive && mScanoutVertex != nullptr &&
+          mScanoutFxaaFragment != nullptr));
+    bool is2dUi = false;
     if (!mResources.Prepare(draw, mDrawResources, &mDrawPrepareError, hasCopiedTextures ? &copiedTextures : nullptr,
-                            mGeometryCacheEnabled, program.VertexUsedBytes, program.FragmentUsedBytes)) {
+                            mGeometryCacheEnabled, program.VertexUsedBytes, program.FragmentUsedBytes, needFxaaClass,
+                            &is2dUi)) {
         if (mCounters.PicaDrawsRejected++ < 10U) {
             Deko3d::Log("draw rejected: %s", mDrawPrepareError.c_str());
         }
@@ -758,7 +765,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
-    if (RecordPicaDraw(draw, program, *target, *depth, anyCopyReference)) {
+    if (RecordPicaDraw(draw, program, *target, *depth, anyCopyReference, needFxaaClass, is2dUi)) {
         ++mCounters.PicaDrawsIssued;
     }
     mDevice.Checkpoint("draw", mCalls.Draws, draw.VertexCount);
@@ -770,7 +777,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
 }
 
 bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
-                                           PicaTarget& target, PicaDepthTarget& depth, bool anyCopyReference) {
+                                           PicaTarget& target, PicaDepthTarget& depth, bool anyCopyReference,
+                                           bool needFxaaClass, bool is2dUi) {
     // GPU lean of the GL backend: fold identity (One, Zero) and no-op
     // ((Zero, One) / LogicOp::NoOp) output-merger states before issuing commands.
     const PicaOutputMergerPlan merger = PlanPicaOutputMerger(draw.Blend, draw.LogicOperation, draw.ColorWriteMask);
@@ -801,58 +809,66 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         const bool texturesEmpty = draw.Textures.empty();
         const uint8_t compDomain = static_cast<uint8_t>(draw.CompositionDomain);
         const uint8_t compLayer = static_cast<uint8_t>(draw.Composition.Layer);
-        const bool wideHit =
-            mWideViewportCache.Valid && mWideViewportCache.UniformsAvailable == uniformsAvailable &&
-            mWideViewportCache.HasProj == hasProj &&
-            mWideViewportCache.AnyCopyReference == anyCopyReference &&
-            mWideViewportCache.TexturesEmpty == texturesEmpty &&
-            mWideViewportCache.WidescreenPlacement == draw.WidescreenPlacement &&
-            mWideViewportCache.CompositionDomain == compDomain &&
-            mWideViewportCache.CompositionLayer == compLayer &&
-            mWideViewportCache.ScissorMode == draw.ScissorMode &&
-            mWideViewportCache.WidescreenCanvasShift == draw.WidescreenCanvasShift &&
-            mWideViewportCache.ViewportX == draw.ViewportX &&
-            mWideViewportCache.ViewportY == draw.ViewportY &&
-            mWideViewportCache.ViewportWidth == draw.ViewportWidth &&
-            mWideViewportCache.ViewportHeight == draw.ViewportHeight &&
-            (draw.ScissorMode != 3U ||
-             (mWideViewportCache.ScissorX1 == draw.ScissorX1 && mWideViewportCache.ScissorY1 == draw.ScissorY1 &&
-              mWideViewportCache.ScissorX2 == draw.ScissorX2 && mWideViewportCache.ScissorY2 == draw.ScissorY2)) &&
-            mWideViewportCache.FramebufferWidth == draw.FramebufferWidth &&
-            mWideViewportCache.FramebufferHeight == draw.FramebufferHeight &&
-            mWideViewportCache.TargetWidth == target.Extent.Width &&
-            mWideViewportCache.TargetHeight == target.Extent.Height &&
-            mWideViewportCache.Scale == scale && mWideViewportCache.ScaleY == target.Extent.ScaleY &&
-            (!hasProj || [&]() noexcept {
-                if (mWideViewportCache.ProjUnknown) {
-                    float r12 = 0.0F;
-                    float r13 = 0.0F;
-                    std::memcpy(&r12, rawProj + 48U, sizeof(r12));
-                    std::memcpy(&r13, rawProj + 52U, sizeof(r13));
-                    constexpr float kEpsilon = 1.0e-6F;
-                    if (!(std::abs(r12) <= kEpsilon && std::abs(r13) <= kEpsilon)) {
-                        return true;
-                    }
-                }
-                const uint8_t* a = mWideViewportCache.ProjBytes.data();
-                const uint8_t* b = rawProj;
+        const auto matchesWideEntry = [&](const WideViewportCache& entry) noexcept -> bool {
+            return entry.Valid && entry.UniformsAvailable == uniformsAvailable && entry.HasProj == hasProj &&
+                   entry.AnyCopyReference == anyCopyReference && entry.TexturesEmpty == texturesEmpty &&
+                   entry.WidescreenPlacement == draw.WidescreenPlacement && entry.CompositionDomain == compDomain &&
+                   entry.CompositionLayer == compLayer && entry.ScissorMode == draw.ScissorMode &&
+                   entry.WidescreenCanvasShift == draw.WidescreenCanvasShift && entry.ViewportX == draw.ViewportX &&
+                   entry.ViewportY == draw.ViewportY && entry.ViewportWidth == draw.ViewportWidth &&
+                   entry.ViewportHeight == draw.ViewportHeight &&
+                   (draw.ScissorMode != 3U ||
+                    (entry.ScissorX1 == draw.ScissorX1 && entry.ScissorY1 == draw.ScissorY1 &&
+                     entry.ScissorX2 == draw.ScissorX2 && entry.ScissorY2 == draw.ScissorY2)) &&
+                   entry.FramebufferWidth == draw.FramebufferWidth &&
+                   entry.FramebufferHeight == draw.FramebufferHeight && entry.TargetWidth == target.Extent.Width &&
+                   entry.TargetHeight == target.Extent.Height && entry.Scale == scale &&
+                   entry.ScaleY == target.Extent.ScaleY &&
+                   (!hasProj || [&]() noexcept {
+                       if (entry.ProjUnknown) {
+                           float r12 = 0.0F;
+                           float r13 = 0.0F;
+                           std::memcpy(&r12, rawProj + 48U, sizeof(r12));
+                           std::memcpy(&r13, rawProj + 52U, sizeof(r13));
+                           constexpr float kEpsilon = 1.0e-6F;
+                           if (!(std::abs(r12) <= kEpsilon && std::abs(r13) <= kEpsilon)) {
+                               return true;
+                           }
+                       }
+                       const uint8_t* a = entry.ProjBytes.data();
+                       const uint8_t* b = rawProj;
 #if defined(__aarch64__) && defined(__ARM_NEON)
-                const uint32x4_t d0 = veorq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(a)),
-                                                vld1q_u32(reinterpret_cast<const uint32_t*>(b)));
-                const uint32x4_t d1 = veorq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(a + 16U)),
-                                                vld1q_u32(reinterpret_cast<const uint32_t*>(b + 16U)));
-                const uint32x4_t d2 = veorq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(a + 32U)),
-                                                vld1q_u32(reinterpret_cast<const uint32_t*>(b + 32U)));
-                const uint32x4_t d3 = veorq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(a + 48U)),
-                                                vld1q_u32(reinterpret_cast<const uint32_t*>(b + 48U)));
-                return vmaxvq_u32(vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3))) == 0U;
+                       const uint32x4_t d0 = veorq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(a)),
+                                                       vld1q_u32(reinterpret_cast<const uint32_t*>(b)));
+                       const uint32x4_t d1 = veorq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(a + 16U)),
+                                                       vld1q_u32(reinterpret_cast<const uint32_t*>(b + 16U)));
+                       const uint32x4_t d2 = veorq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(a + 32U)),
+                                                       vld1q_u32(reinterpret_cast<const uint32_t*>(b + 32U)));
+                       const uint32x4_t d3 = veorq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(a + 48U)),
+                                                       vld1q_u32(reinterpret_cast<const uint32_t*>(b + 48U)));
+                       return vmaxvq_u32(vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3))) == 0U;
 #else
-                return std::memcmp(a, b, 64U) == 0;
+                       return std::memcmp(a, b, 64U) == 0;
 #endif
-            }());
-        if (wideHit) {
-            viewport = mWideViewportCache.Viewport;
-            scissor = mWideViewportCache.Scissor;
+                   }());
+        };
+        size_t hitIdx = kWideViewportCacheSlots;
+        for (size_t idx = 0U; idx < kWideViewportCacheSlots; ++idx) {
+            if (matchesWideEntry(mWideViewportCache[idx])) {
+                hitIdx = idx;
+                break;
+            }
+        }
+        if (hitIdx < kWideViewportCacheSlots) {
+            viewport = mWideViewportCache[hitIdx].Viewport;
+            scissor = mWideViewportCache[hitIdx].Scissor;
+            if (hitIdx != 0U) {
+                const WideViewportCache promoted = mWideViewportCache[hitIdx];
+                for (size_t j = hitIdx; j > 0U; --j) {
+                    mWideViewportCache[j] = mWideViewportCache[j - 1U];
+                }
+                mWideViewportCache[0] = promoted;
+            }
         } else {
             const auto wideResult = ResolvePicaWidescreenPlacement(
                 draw, target.Extent.ScaleY / scale,
@@ -889,38 +905,42 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             scissor = {scissorX0, axis.ScissorBegin, std::max<int32_t>(0, scissorX1 - scissorX0),
                        axis.ScissorEnd - axis.ScissorBegin};
             if (!needsCoverage) {
-                mWideViewportCache.Valid = true;
-                mWideViewportCache.UniformsAvailable = uniformsAvailable;
-                mWideViewportCache.HasProj = hasProj;
-                mWideViewportCache.ProjUnknown =
+                for (size_t j = kWideViewportCacheSlots - 1U; j > 0U; --j) {
+                    mWideViewportCache[j] = mWideViewportCache[j - 1U];
+                }
+                WideViewportCache& dst = mWideViewportCache[0];
+                dst.Valid = true;
+                dst.UniformsAvailable = uniformsAvailable;
+                dst.HasProj = hasProj;
+                dst.ProjUnknown =
                     hasProj && mLastProjectionValid &&
                     mLastProjectionScales.Shape == Sm3dl::GlProjectionShape::Unknown;
-                mWideViewportCache.AnyCopyReference = anyCopyReference;
-                mWideViewportCache.TexturesEmpty = texturesEmpty;
-                mWideViewportCache.WidescreenPlacement = draw.WidescreenPlacement;
-                mWideViewportCache.CompositionDomain = compDomain;
-                mWideViewportCache.CompositionLayer = compLayer;
-                mWideViewportCache.ScissorMode = draw.ScissorMode;
-                mWideViewportCache.WidescreenCanvasShift = draw.WidescreenCanvasShift;
-                mWideViewportCache.ViewportX = draw.ViewportX;
-                mWideViewportCache.ViewportY = draw.ViewportY;
-                mWideViewportCache.ViewportWidth = draw.ViewportWidth;
-                mWideViewportCache.ViewportHeight = draw.ViewportHeight;
-                mWideViewportCache.ScissorX1 = draw.ScissorX1;
-                mWideViewportCache.ScissorY1 = draw.ScissorY1;
-                mWideViewportCache.ScissorX2 = draw.ScissorX2;
-                mWideViewportCache.ScissorY2 = draw.ScissorY2;
-                mWideViewportCache.FramebufferWidth = draw.FramebufferWidth;
-                mWideViewportCache.FramebufferHeight = draw.FramebufferHeight;
-                mWideViewportCache.TargetWidth = target.Extent.Width;
-                mWideViewportCache.TargetHeight = target.Extent.Height;
-                mWideViewportCache.Scale = scale;
-                mWideViewportCache.ScaleY = target.Extent.ScaleY;
+                dst.AnyCopyReference = anyCopyReference;
+                dst.TexturesEmpty = texturesEmpty;
+                dst.WidescreenPlacement = draw.WidescreenPlacement;
+                dst.CompositionDomain = compDomain;
+                dst.CompositionLayer = compLayer;
+                dst.ScissorMode = draw.ScissorMode;
+                dst.WidescreenCanvasShift = draw.WidescreenCanvasShift;
+                dst.ViewportX = draw.ViewportX;
+                dst.ViewportY = draw.ViewportY;
+                dst.ViewportWidth = draw.ViewportWidth;
+                dst.ViewportHeight = draw.ViewportHeight;
+                dst.ScissorX1 = draw.ScissorX1;
+                dst.ScissorY1 = draw.ScissorY1;
+                dst.ScissorX2 = draw.ScissorX2;
+                dst.ScissorY2 = draw.ScissorY2;
+                dst.FramebufferWidth = draw.FramebufferWidth;
+                dst.FramebufferHeight = draw.FramebufferHeight;
+                dst.TargetWidth = target.Extent.Width;
+                dst.TargetHeight = target.Extent.Height;
+                dst.Scale = scale;
+                dst.ScaleY = target.Extent.ScaleY;
                 if (hasProj) {
-                    std::memcpy(mWideViewportCache.ProjBytes.data(), rawProj, 64U);
+                    std::memcpy(dst.ProjBytes.data(), rawProj, 64U);
                 }
-                mWideViewportCache.Viewport = viewport;
-                mWideViewportCache.Scissor = scissor;
+                dst.Viewport = viewport;
+                dst.Scissor = scissor;
             }
         }
     }
@@ -945,8 +965,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     if (merger.ColorMask != 0U && target.PendingDirectSnapshot.has_value()) [[unlikely]] {
         PreservePicaDirectSnapshot(target);
     }
-    if (merger.ColorMask != 0U && !draw.DepthOnly && target.Extent.Height > target.Extent.Width) {
-        const bool is2dUi = Deko3d::IsPica2dUiOrArtworkDraw(draw);
+    if (needFxaaClass && merger.ColorMask != 0U) {
         const bool is3dWorld =
             !is2dUi &&
             (draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::OpaqueWorld ||
@@ -956,8 +975,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         if (is3dWorld) {
             target.Saw3dDrawSinceClear = true;
         } else if (is2dUi && target.Saw3dDrawSinceClear && !target.FxaaAppliedSinceClear &&
-                   mScanoutVertex != nullptr && mScanoutFxaaFragment != nullptr &&
-                   (mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa))) {
+                   mScanoutVertex != nullptr && mScanoutFxaaFragment != nullptr && mFrameFxaaActive) {
             ApplyTargetFxaa(target);
         }
     }
@@ -1099,7 +1117,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     // Fragments with alpha zero of an alpha-blended draw that writes neither
     // depth nor stencil change nothing; the alpha test drops them before the
     // blend touches the target.
-    const bool alphaZeroDrop = (mAlphaZeroDrop != PicaAbCycle::Toggled(PicaAbCycle::kAlphaZero)) && merger.BlendEnable && merger.AlphaZeroKeepsDestination &&
+    const bool alphaZeroDrop = mFrameAlphaZeroDropActive && merger.BlendEnable && merger.AlphaZeroKeepsDestination &&
                                !draw.DepthWriteEnabled && !draw.Stencil.Enabled && draw.FragmentOperationMode == 0U;
     if (alphaZeroDrop) {
         ++mCounters.PicaDrawsAlphaZeroDrop;
@@ -1355,9 +1373,12 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     if (ShouldLatchSharedOutputTarget(transfer.PresentationMode, transfer.InputLineOffset)) {
         source->SharedOutput = true;
+        source->SharedOutputLastFrame = mDevice.Frame();
     }
+    const bool sharedOutputRecent =
+        IsSharedOutputTargetActive(source->SharedOutput, mDevice.Frame(), source->SharedOutputLastFrame);
     const bool sharedColorTarget =
-        transfer.SharedColorTarget || source->SharedOutput ||
+        transfer.SharedColorTarget || sharedOutputRecent ||
         mTargets.ColorAddressShared(key->Namespace, key->ColorAddress);
     // Direct scanout samples the target itself without copying into a
     // PicaDisplay image, arming a copy-on-write guard so any later fill/clear
@@ -1397,6 +1418,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                     transfer.CompletionId,
                     source->Version,
                     plan,
+                    false,
                 };
             }
             return true;
@@ -1444,6 +1466,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 transfer.CompletionId,
                 source->Version,
                 plan,
+                transfer.PresentationMode == Renderer3ds::PicaPresentationMode::Replace,
             };
         } else if (source->PendingDirectSnapshot.has_value() &&
                    source->PendingDirectSnapshot->OutputAddress == transfer.OutputPhysicalAddress &&
@@ -1909,6 +1932,19 @@ bool GfxRenderingAPIDeko3d::ClearPicaRenderTarget(uint64_t renderTargetNamespace
         mDevice.Checkpoint("clear", key.ColorAddress, target.LastDepthKey ? target.LastDepthKey->DepthAddress : 0U);
     });
     return true;
+}
+
+void GfxRenderingAPIDeko3d::DiscardSupersededPrimarySnapshot(uint64_t renderTargetNamespace,
+                                                             uint32_t colorPhysicalAddress) noexcept {
+    if (!mDeviceReady || colorPhysicalAddress == 0U) {
+        return;
+    }
+    mTargets.ForEach([&](const PicaColorTargetKey& key, PicaTarget& target) {
+        if (key.Namespace == renderTargetNamespace && key.ColorAddress == colorPhysicalAddress &&
+            target.PendingDirectSnapshot.has_value() && target.PendingDirectSnapshot->AfterPrimaryPresent) {
+            target.PendingDirectSnapshot.reset();
+        }
+    });
 }
 
 bool GfxRenderingAPIDeko3d::SubmitPicaMemoryFill(const GfxNativePicaMemoryFillView& fill, std::string* error) {

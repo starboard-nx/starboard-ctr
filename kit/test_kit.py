@@ -514,6 +514,43 @@ class ExtractDumpTests(unittest.TestCase):
                 self.assertIn(expect, str(ctx.exception))
                 self.assertIn("supported: ", str(ctx.exception))
 
+    def test_container_agnostic_exheader_match_for_matching_code_and_title_id(self) -> None:
+        mod = self.mod
+        code, exheader, romfs, icon = self._make_inputs()
+        code_sha = hashlib.sha256(code).hexdigest()
+        cart_exh = bytearray(exheader)
+        struct.pack_into("<Q", cart_exh, 0x200, 0x0004000000053F00)
+        cia_exh = bytearray(cart_exh)
+        cia_exh[0x0D] |= 0x02  # SDApplication flag differs between .3ds and .cia
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sup = tmp / "supported.json"
+            sup.write_text(json.dumps({"versions": [{
+                "name": "Europe, v0 (CTR-P-AREP, title 0004000000053F00)",
+                "code_sha256": code_sha,
+                "exheader_sha256": hashlib.sha256(bytes(cart_exh)).hexdigest(),
+            }]}))
+            dump = tmp / "cia_dump"
+            (dump / "exefs").mkdir(parents=True)
+            (dump / "code.bin").write_bytes(code)
+            (dump / "exheader.bin").write_bytes(bytes(cia_exh))
+            (dump / "romfs.bin").write_bytes(romfs)
+            (dump / "exefs" / "icon").write_bytes(icon)
+            mod.SUPPORTED_OVERRIDE = None
+            with mock.patch.object(sys, "argv", ["extract_dump.py", "--supported", str(sup), "--check-only", str(dump)]):
+                self.assertEqual(mod.main(), 0)
+            # Mismatched title ID with identical code.bin must still be rejected.
+            wrong_exh = bytearray(cia_exh)
+            struct.pack_into("<Q", wrong_exh, 0x200, 0x0004000000F00001)
+            (dump / "exheader.bin").write_bytes(bytes(wrong_exh))
+            mod.SUPPORTED_OVERRIDE = None
+            with mock.patch.object(sys, "argv", ["extract_dump.py", "--supported", str(sup), "--check-only", str(dump)]):
+                with self.assertRaises(SystemExit) as ctx:
+                    mod.main()
+            self.assertIn("not supported yet", str(ctx.exception))
+            self.assertIn("exheader.bin sha256", str(ctx.exception))
+            mod.SUPPORTED_OVERRIDE = None
+
     def test_extract_dump_reuses_unchanged_and_reextracts_on_change(self) -> None:
         if not self.has_pil:
             self.skipTest("Pillow (PIL) not installed in host Python; run inside sm3dl-kit:2")

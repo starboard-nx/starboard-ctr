@@ -151,6 +151,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                                    std::string* error = nullptr) override;
     bool ClearPicaRenderTarget(uint64_t renderTargetNamespace, uint32_t colorPhysicalAddress,
                                std::string* error = nullptr) override;
+    void DiscardSupersededPrimarySnapshot(uint64_t renderTargetNamespace,
+                                          uint32_t colorPhysicalAddress) noexcept override;
     bool SubmitPicaMemoryFill(const GfxNativePicaMemoryFillView& fill, std::string* error = nullptr) override;
     bool SetPinnedPicaTextureCopies(std::span<const Renderer3ds::PicaTextureCopyReference> copies,
                                     std::string* error = nullptr) override;
@@ -223,7 +225,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // Barriers before the next draw: uploads/descriptors/shader code.
     void FlushPicaInvalidations();
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
-                        Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference);
+                        Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
+                        bool needFxaaClass, bool is2dUi);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target);
     void DrawTargetBottomScrim(Deko3d::PicaTarget& target, float alpha, float heightFrac);
     void DrawPicaScanout(const GfxNativePicaDisplayTransferView& transfer, const Deko3d::PicaDisplay& display,
@@ -295,6 +298,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // (PicaOutputMergerPlan::AlphaZeroKeepsDestination). Off by default.
     bool mAlphaZeroDrop = false;
     bool mFxaa = false;          // config/fxaa ("1": FXAA edge smoothing in scanout)
+    // Per-frame snapshots of atomic / A/B toggle states so the per-draw hot
+    // path avoids repeated atomic loads on every draw call.
+    bool mFrameGrassEnabled = false;
+    bool mFrameFxaaActive = false;
+    bool mFrameAlphaZeroDropActive = false;
+    uint32_t mFrameEffectiveEarlySubmitDraws = 0;
     bool mLastDocked = false;
     uint32_t mDockPollCalls = 0; // StartFrame calls since the dock state was last asked
     struct Deko3dDrawStateCache {
@@ -379,7 +388,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         std::array<uint8_t, 64> ProjBytes{};
         Deko3d::PicaRect Viewport{};
         Deko3d::PicaRect Scissor{};
-    } mWideViewportCache;
+    };
+    static constexpr size_t kWideViewportCacheSlots = 4U;
+    std::array<WideViewportCache, kWideViewportCacheSlots> mWideViewportCache{};
     struct LastProgramCache {
         bool Valid = false;
         bool DepthOnly = false;

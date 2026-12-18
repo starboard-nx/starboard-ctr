@@ -376,6 +376,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     // The scene whose layout is in use. Safe to call from another thread.
     [[nodiscard]] CtrSingleScreenScene Scene() const noexcept { return mPublishedScene.load(std::memory_order_acquire); }
 
+    bool ShouldDropDrawEarly(const std::array<uint32_t, 0x300>& registers) noexcept override;
     bool SubmitHardwareRegisterWrite(const Sm3dlPicaHardwareRegisterWrite& write,
                                      std::string* error = nullptr) override;
     bool SubmitDrawPacket(const Sm3dlPicaDrawPacket& packet, std::string* error = nullptr) override;

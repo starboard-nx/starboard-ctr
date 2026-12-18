@@ -447,6 +447,12 @@ class PicaRenderBackend {
     virtual bool ClearPicaRenderTarget(
         uint64_t renderTargetNamespace, uint32_t colorPhysicalAddress,
         std::string* error = nullptr) = 0;
+    // Notifies the backend that a new primary presentation is about to overwrite
+    // and present the given colour target in the current execution list, so any
+    // post-present copy-on-write snapshot guarding the superseded primary frame
+    // on that colour target can be discarded without blitting.
+    virtual void DiscardSupersededPrimarySnapshot(
+        uint64_t, uint32_t) noexcept {}
     virtual bool SubmitPicaMemoryFill(
         const PicaMemoryFillView& fill, std::string* error = nullptr) = 0;
     // Copy versions a retained plan can still replay. The backend keeps those

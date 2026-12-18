@@ -919,6 +919,21 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         topSourceSkipped = true;
       return true;
     }
+    // Non-primary display transfers (e.g. an off-screen lower display on a
+    // single-screen frame with no modal or corner overlay active) have no GPU
+    // consumer when their output VRAM is not read by any draw in the sample.
+    // Skipping them eliminates a full-resolution blit + DkBarrier_Full every
+    // frame and prevents shared colour targets from latching unnecessary CoW
+    // snapshots. Invalidate any older snapshot for that output so stale
+    // frames never flash if the lower screen opens on a later frame.
+    if (presentation && !mBottomDisplayTransferNeeded &&
+        transfer.Transfer.TextureCopyBytes == 0U &&
+        !SameTransfer(transfer, sample.TopTransfer) &&
+        !TransferOutputRead(sample, transfer)) {
+      mSnapshotCompletions.erase(
+          MakeSnapshotTarget(transfer, renderTargetNamespace));
+      return true;
+    }
     OptionalTimer timer(mTimings.Enabled, mTimings.SnapshotTransferSeconds);
     // Real execution publishes byte visibility and discharges PPF, including
     // guarded deferred RAM. Replayed/interpolated/restored transfers recreate
@@ -949,6 +964,15 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       Backend.ReleaseFrameStableUniformPointers();
     }
   } releaseFrameStableUniforms{backend};
+
+  // This execution list will draw and present a fresh TopTransfer at the end,
+  // superseding the previous frame's post-present primary snapshot on that
+  // colour target (avoiding a wasted CoW blit on the first draw/fill).
+  if (present && presentation && !mSkipBottomScreen &&
+      sample.TopTransfer.InputPhysicalAddress != 0U) {
+    backend.DiscardSupersededPrimarySnapshot(
+        renderTargetNamespace, sample.TopTransfer.InputPhysicalAddress);
+  }
 
   for (size_t position = 0; position < sample.Draws.size(); ++position) {
     const size_t drawIndex = order[position];

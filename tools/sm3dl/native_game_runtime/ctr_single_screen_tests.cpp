@@ -5068,7 +5068,13 @@ void TestCtrWidescreenFilter() {
         panelTx.CutoutY = 0.285F;
         panelTx.CutoutWidth = 0.462F;
         panelTx.CutoutHeight = 0.430F;
-        Require(panelTx.Valid() && panelTx.HasCutout(), "UpperModalPanelTransform must be valid");
+        panelTx.SuppressLeft = -16.0F;
+        panelTx.SuppressTop = 196.0F;
+        panelTx.SuppressRight = 416.0F;
+        panelTx.SuppressBottom = 292.0F;
+        panelTx.SuppressExitGracePasses = 2U;
+        Require(panelTx.Valid() && panelTx.HasCutout() && panelTx.HasSuppressRect(),
+                "UpperModalPanelTransform must be valid with suppress rect");
         subFilter.SetUpperModalPanelTransform(panelTx);
         subFilter.SetActiveModalTab(2U);
         auto makeUpperRect = [&](float left, float top, float right, float bottom) {
@@ -5082,6 +5088,8 @@ void TestCtrWidescreenFilter() {
         };
         Require(subFilter.SubmitDrawPacket(makeUpperRect(34.3F, 2.2F, 375.6F, 179.9F)), "panel frame");
         Require(subFilter.SubmitDrawPacket(makeUpperRect(74.7F, 74.6F, 333.2F, 154.4F)), "panel body text");
+        // Dual-screen bottom footer instruction banner inside SuppressRect must be dropped while modal is open.
+        Require(subFilter.SubmitDrawPacket(makeUpperRect(0.0F, 208.0F, 400.0F, 240.0F)), "panel footer drop");
         Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "panel upper xfer");
         Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "panel lower xfer");
         const auto panelBatch = queue.TakePendingBatch();
@@ -5090,14 +5098,29 @@ void TestCtrWidescreenFilter() {
                     Near(panelBatch.Draws[0].State.Viewport.WideCanvasShift, -1.0F, 1e-4F) &&
                     panelBatch.Draws[1].State.Viewport.CornerX == panelBatch.Draws[0].State.Viewport.CornerX &&
                     panelBatch.Draws[1].State.Viewport.CornerY == panelBatch.Draws[0].State.Viewport.CornerY,
-                "UpperModalPanelTransform must move card frame and body text together to right side");
+                "UpperModalPanelTransform must move card frame and body text together and drop footer banner");
         subFilter.SetActiveModalTab(0xFFU);
         Require(!subFilter.UpperModalPanelActive(),
                 "UpperModalPanelActive must clear immediately when modal tab closes");
-        Require(subFilter.SubmitDrawPacket(makeUpperRect(34.3F, 2.2F, 375.6F, 179.9F)), "panel closed");
-        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "panel closed xfer");
-        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "panel closed lower xfer");
-        (void)queue.TakePendingBatch();
+        // Pass 1 & 2 after close: footer banner slide-out stays suppressed during exit grace window,
+        // while non-footer card draws pass through normally.
+        Require(subFilter.SubmitDrawPacket(makeUpperRect(34.3F, 2.2F, 375.6F, 179.9F)), "panel closed 1");
+        Require(subFilter.SubmitDrawPacket(makeUpperRect(0.0F, 224.0F, 400.0F, 256.0F)), "footer slide-out 1");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "panel closed xfer 1");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "panel closed lower xfer 1");
+        const auto graceBatch1 = queue.TakePendingBatch();
+        Require(graceBatch1.Draws.size() == 1U, "footer slide-out must stay suppressed during grace pass 1");
+        Require(subFilter.SubmitDrawPacket(makeUpperRect(0.0F, 232.0F, 400.0F, 264.0F)), "footer slide-out 2");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "panel closed xfer 2");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "panel closed lower xfer 2");
+        const auto graceBatch2 = queue.TakePendingBatch();
+        Require(graceBatch2.Draws.size() == 0U, "footer slide-out must stay suppressed during grace pass 2");
+        // Pass 3 after close: grace expired, normal bottom-edge draws pass through again.
+        Require(subFilter.SubmitDrawPacket(makeUpperRect(0.0F, 208.0F, 400.0F, 240.0F)), "post-grace bottom draw");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "panel closed xfer 3");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "panel closed lower xfer 3");
+        const auto postGraceBatch = queue.TakePendingBatch();
+        Require(postGraceBatch.Draws.size() == 1U, "bottom draws must pass through once exit grace expires");
         Require(!subFilter.UpperModalPanelActive(),
                 "UpperModalPanelActive must remain false once modal tab closes");
     }

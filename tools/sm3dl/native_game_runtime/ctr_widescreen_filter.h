@@ -2798,6 +2798,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mUpperBottomDialogSeenThisPass = false;
         mUpperTopDialogSeenThisPass = false;
         mUpperModalPanelSeenThisPass = false;
+        mUpperModalSuppressGracePasses = 0U;
         mUpperDimScrimSeenThisPass = false;
         mUpperPauseMenuSeenThisPass = false;
         mUpperBottomDialogActive.store(false, std::memory_order_relaxed);
@@ -2906,6 +2907,30 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool SubmitHardwareRegisterWrite(const Sm3dlPicaHardwareRegisterWrite& write,
                                      std::string* error = nullptr) override {
         return mQueue.SubmitHardwareRegisterWrite(write, error);
+    }
+
+    bool ShouldDropDrawEarly(const std::array<uint32_t, 0x300>& registers) noexcept override {
+        if (mHeldFillActive || !mSkippingRightEye) {
+            return false;
+        }
+        const bool skipRightEye =
+            mWithheldUpperTransfer.has_value() ||
+            (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
+             mUpperTransfersThisFrame == 1U && mUpperTransfersPerFrame >= 2U);
+        if (!skipRightEye) {
+            return false;
+        }
+        const uint32_t fbDims = registers[0x11EU];
+        const uint32_t fbW = fbDims & 0x7FFU;
+        const uint32_t fbH = ((fbDims >> 12U) & 0x3FFU) + 1U;
+        const float vpHeight = Float24(registers[0x043U]) * 2.0F;
+        const bool isLowerDraw = (fbW == 240U && fbH == 320U) ||
+                                 (fbW == 240U && fbH == 400U && vpHeight > 0.0F && vpHeight <= 322.0F);
+        if (isLowerDraw) {
+            return false;
+        }
+        ++mStats.DroppedRightEyeDraws;
+        return true;
     }
 
     bool SubmitDrawPacket(const Sm3dlPicaDrawPacket& packet,
@@ -3017,6 +3042,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mUpperModalPanelActive.store(mUpperModalPanelSeenThisPass,
                                              std::memory_order_relaxed);
                 mUpperModalPanelSeenThisPass = false;
+                const uint8_t activeTab = mActiveModalTab.load(std::memory_order_relaxed);
+                const bool inModalPanelTab =
+                    mUpperModalPanelTransform.Valid() && activeTab < 8U &&
+                    (mUpperModalPanelTransform.ActiveTabMask & static_cast<uint8_t>(1U << activeTab)) != 0U;
+                if (inModalPanelTab) {
+                    mUpperModalSuppressGracePasses = mUpperModalPanelTransform.SuppressExitGracePasses;
+                } else if (mUpperModalSuppressGracePasses > 0U) {
+                    --mUpperModalSuppressGracePasses;
+                }
                 mUpperPauseDimActive.store(
                     mUpperDimScrimSeenThisPass && mUpperPauseMenuSeenThisPass,
                     std::memory_order_relaxed);
@@ -3841,8 +3875,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                                 true, match.NudgeX, match.NudgeY);
                         return true;
                     }
-                    if (TryApplyUpperModalPanelTransform(left, right, top, bottom,
-                                                         static_cast<uint8_t>(rows.FirstRow + 1U), true)) {
+                    const UpperModalPanelOutcome panelOutcome = TryApplyUpperModalPanelTransform(
+                        left, right, top, bottom, static_cast<uint8_t>(rows.FirstRow + 1U), true);
+                    if (panelOutcome == UpperModalPanelOutcome::Drop) {
+                        ++mStats.SuppressedUpperHudDraws;
+                        return false;
+                    }
+                    if (panelOutcome == UpperModalPanelOutcome::Relocated) {
                         return true;
                     }
                     NoteUpperPassOverlayBounds(left, right, top, bottom);
@@ -3893,9 +3932,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     ApplyUpperHudRelocation(*match.Region, 0U, false, match.NudgeX, match.NudgeY);
                     return true;
                 }
-                if (isDepthlessColorOverlay &&
-                    TryApplyUpperModalPanelTransform(left, right, top, bottom, 0U, false)) {
-                    return true;
+                if (isDepthlessColorOverlay) {
+                    const UpperModalPanelOutcome panelOutcome =
+                        TryApplyUpperModalPanelTransform(left, right, top, bottom, 0U, false);
+                    if (panelOutcome == UpperModalPanelOutcome::Drop) {
+                        ++mStats.SuppressedUpperHudDraws;
+                        return false;
+                    }
+                    if (panelOutcome == UpperModalPanelOutcome::Relocated) {
+                        return true;
+                    }
                 }
                 NoteUpperPassOverlayBounds(left, right, top, bottom);
                 if (isDepthlessColorOverlay &&
@@ -4164,25 +4210,46 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return &rule;
     }
 
-    bool TryApplyUpperModalPanelTransform(float left, float right, float top, float bottom,
-                                          uint8_t projWideRow, bool isPerspective) noexcept {
+    enum class UpperModalPanelOutcome : uint8_t {
+        NoMatch = 0,
+        Relocated = 1,
+        Drop = 2,
+    };
+
+    UpperModalPanelOutcome TryApplyUpperModalPanelTransform(
+        float left, float right, float top, float bottom,
+        uint8_t projWideRow, bool isPerspective) noexcept {
         if (!mUpperModalPanelTransform.Valid()) {
-            return false;
+            return UpperModalPanelOutcome::NoMatch;
         }
         const uint8_t tab = mActiveModalTab.load(std::memory_order_relaxed);
-        if (tab >= 8U || (mUpperModalPanelTransform.ActiveTabMask & static_cast<uint8_t>(1U << tab)) == 0U) {
-            return false;
-        }
+        const bool tabMatches =
+            tab < 8U && (mUpperModalPanelTransform.ActiveTabMask & static_cast<uint8_t>(1U << tab)) != 0U;
         const float drawW = right - left;
         const float drawH = bottom - top;
         if (!(drawW > 0.0F && drawH > 0.0F) || (drawW >= 390.0F && drawH >= 230.0F)) {
-            return false;
+            return UpperModalPanelOutcome::NoMatch;
         }
         const auto& cfg = mUpperModalPanelTransform;
         constexpr float kTol = 2.5F;
+        if (cfg.HasSuppressRect() &&
+            (tabMatches ||
+             (mUpperModalSuppressGracePasses > 0U && !mUpperBottomDialogSeenThisPass &&
+              !mUpperBottomDialogActive.load(std::memory_order_relaxed)))) {
+            if (left >= cfg.SuppressLeft - kTol && right <= cfg.SuppressRight + kTol &&
+                top >= cfg.SuppressTop - kTol && bottom <= cfg.SuppressBottom + kTol) {
+                if (tabMatches) {
+                    mUpperModalSuppressGracePasses = cfg.SuppressExitGracePasses;
+                }
+                return UpperModalPanelOutcome::Drop;
+            }
+        }
+        if (!tabMatches) {
+            return UpperModalPanelOutcome::NoMatch;
+        }
         if (left < cfg.SrcLeft - kTol || right > cfg.SrcRight + kTol ||
             top < cfg.SrcTop - kTol || bottom > cfg.SrcBottom + kTol) {
-            return false;
+            return UpperModalPanelOutcome::NoMatch;
         }
         if (mUpperTransfersThisFrame == 0U &&
             drawW >= cfg.MinProbeWidth && drawH >= cfg.MinProbeHeight) {
@@ -4211,7 +4278,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mQueue.SetNextDrawWidescreen(2U, -cfg.WideSide);
         }
         ++mStats.TransformedUpperDialogDraws;
-        return true;
+        return UpperModalPanelOutcome::Relocated;
     }
 
     bool TryApplyUpperDialogTransform(float left, float right, float top, float bottom,
@@ -4566,6 +4633,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperBottomDialogSeenThisPass = false;
     bool mUpperTopDialogSeenThisPass = false;
     bool mUpperModalPanelSeenThisPass = false;
+    uint8_t mUpperModalSuppressGracePasses = 0U;
     bool mUpperDimScrimSeenThisPass = false;
     bool mUpperPauseMenuSeenThisPass = false;
     std::atomic<bool> mUpperBottomDialogActive{false};

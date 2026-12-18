@@ -799,6 +799,20 @@ enum class PicaDirectSnapshotAction : uint8_t {
     return mode != Renderer3ds::PicaPresentationMode::Replace || inputLineOffset != 0U;
 }
 
+// Keep a latched shared-output target active only while non-primary or
+// sub-rectangle transfers are actively occurring on it (within the last 2
+// frames). Once a title switches back to exclusive single-screen presentation,
+// auto-expiring the latch avoids a wasted full-screen CoW blit + DkBarrier_Full
+// on every subsequent colour clear, while explicit per-frame SharedColorTarget
+// hints still arm CoW protection immediately if sharing resumes.
+constexpr uint64_t kSharedOutputTargetExpiryFrames = 2U;
+
+[[nodiscard]] constexpr bool IsSharedOutputTargetActive(
+    bool latched, uint64_t currentFrame, uint64_t lastSharedFrame) noexcept {
+    return latched && currentFrame >= lastSharedFrame &&
+           (currentFrame - lastSharedFrame) <= kSharedOutputTargetExpiryFrames;
+}
+
 struct PicaScanoutUvParams {
     float Flip = 0.0F;
     float Reserved = 0.0F;

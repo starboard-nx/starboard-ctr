@@ -1052,6 +1052,22 @@ bool CtrSingleScreenComposer::RightEyePassActive() const noexcept {
     return mDropRightEye && mUpperTransfersPerFrame == 2U && mUpperTransfers == 1U;
 }
 
+bool CtrSingleScreenComposer::ShouldDropDrawEarly(
+    const std::array<uint32_t, 0x300>& registers) noexcept {
+    if (mHeldFill != HeldFill::None || mLowerPassMispredicted || !RightEyePassActive()) {
+        return false;
+    }
+    if (TitleParallaxActive() && !mRightCamera.has_value()) {
+        return false;
+    }
+    if (ClassifyPass(registers) != DrawPass::Upper) {
+        return false;
+    }
+    mDroppedDrawsThisPass = true;
+    ++mStats.DroppedRightEyeDraws;
+    return true;
+}
+
 bool CtrSingleScreenComposer::SubmitHardwareRegisterWrite(const Sm3dlPicaHardwareRegisterWrite& write,
                                                           std::string* error) {
     return mQueue.SubmitHardwareRegisterWrite(write, error);

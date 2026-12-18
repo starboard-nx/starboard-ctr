@@ -6324,6 +6324,8 @@ void NativeA32WindowSession::PresentVisualFrame(
         !guiFrameActiveThisFrame;
     const bool presentModalNow =
         ovPresent.ModalOpen && !skipUnframedSwitchModalFrame;
+    const bool bottomDisplayNeeded =
+        ovPresent.ModalOpen || ovPresent.CornerVisible;
     const float upperLogicalW =
         widescreenFilterStorage.has_value()
             ? 400.0F * widescreenFilterStorage->WidescreenFactor()
@@ -6443,12 +6445,15 @@ void NativeA32WindowSession::PresentVisualFrame(
             Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn();
         renderStream.Submit([&, topSelection, topPresentRect, completedFrame, supersededFrames,
                              frameActors,
+                             bottomDisplayNeeded,
                              livePreviewMenuPaused, liveDisplayRev, liveHudScale, liveHideHud,
                              presentationElapsedSeconds,
                              visualInterpolationAlpha, frameCount = frameCount,
                              guestReferences =
                                  CollectGuestCopyReferences()] {
         if (rendererFrameSkipped) return;
+        picaPresentationScheduler.SetBottomDisplayTransferNeeded(
+            bottomDisplayNeeded);
         gLastStepTopPresentRect = topPresentRect;
         ScopedTopPresentRect topRectScope(topPresentRect);
         struct RenderCost {

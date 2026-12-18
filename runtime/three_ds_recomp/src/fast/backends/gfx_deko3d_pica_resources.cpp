@@ -678,7 +678,10 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mReplacementBytesThisFrame = 0U;
     mUpscaleBytesThisFrame = 0U;
     mPackResolvesThisFrame = 0U;
+    mFrameUseNewCaches = PicaAbCycle::UseNewCaches();
+    mFrameUiUpscaleActive = UiUpscaleActive();
     const bool packActive = TexturePackActive();
+    mFrameTexturePackActive = packActive;
     if (packActive != mLastTexturePackActive) {
         mLastTexturePackActive = packActive;
         InvalidateTextureL1();
@@ -874,7 +877,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const DkResHandle fallback = dkMakeTextureHandle(kFallbackColorImage, kNearestSampler);
     const uint64_t contentHash = view.NativeContentHashAvailable ? view.NativeContentHash : HashBytes(view.NativeBytes);
     const uint32_t levels = Sm3dl::PicaTextureMipCount(view.Width, view.Height, view.MaxMipLevel);
-    const uint32_t upscaleFactor = (allowUiUpscale && UiUpscaleActive())
+    const uint32_t upscaleFactor = (allowUiUpscale && mFrameUiUpscaleActive)
                                        ? Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat)
                                        : 1U;
     const bool wantUpscale = upscaleFactor > 1U;
@@ -889,7 +892,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
         }
     }
-    const bool packActive = TexturePackActive();
+    const bool packActive = mFrameTexturePackActive;
     const PicaSamplerKey samplerKey = MakePicaSamplerKey(view, levels);
     const PicaImageKey imageKey = MakePicaImageKey(view, contentHash, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
     if (packActive) {
@@ -2170,7 +2173,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
 
 bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources& out, std::string* error,
                             const std::array<DkResHandle, 3>* preResolvedTextures, bool geometryCacheEnabled,
-                            size_t vertexUsedBytes, size_t fragmentUsedBytes) {
+                            size_t vertexUsedBytes, size_t fragmentUsedBytes, bool need2dUiClass, bool* is2dUiOut) {
     const auto fail = [&](const char* why) {
         if (error != nullptr) {
             *error = why;
@@ -2193,11 +2196,19 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
     }
     // Textures first: an unsupported one rejects the draw before any upload.
     if (!draw.DepthOnly) {
-        const bool allowUiUpscale = Is2dUiOrArtworkDraw(draw);
+        const bool allowUiUpscale =
+            (need2dUiClass || (mFrameUiUpscaleActive && !draw.Textures.empty())) ? Is2dUiOrArtworkDraw(draw) : false;
+        if (is2dUiOut != nullptr) {
+            *is2dUiOut = allowUiUpscale;
+        }
         out.Textures.fill(dkMakeTextureHandle(kFallbackColorImage, kNearestSampler));
         for (const auto& texture : draw.Textures) {
             if (texture.Slot >= out.Textures.size()) {
                 return fail("PICA texture slot is invalid");
+            }
+            if (preResolvedTextures != nullptr && (*preResolvedTextures)[texture.Slot] != 0U) {
+                out.Textures[texture.Slot] = (*preResolvedTextures)[texture.Slot];
+                continue;
             }
             switch (ClassifyPicaTexture(texture)) {
                 case PicaTextureUse::Unsupported: return fail("PICA texture type is unsupported");
@@ -2207,17 +2218,15 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                     out.Textures[texture.Slot] = dkMakeTextureHandle(kFallbackIntegerImage, kNearestSampler);
                     break;
                 case PicaTextureUse::Color:
-                    if (preResolvedTextures != nullptr && (*preResolvedTextures)[texture.Slot] != 0U) {
-                        out.Textures[texture.Slot] = (*preResolvedTextures)[texture.Slot];
-                    } else {
-                        out.Textures[texture.Slot] = TextureHandle(texture, allowUiUpscale);
-                    }
+                    out.Textures[texture.Slot] = TextureHandle(texture, allowUiUpscale);
                     break;
             }
         }
         out.LightingLut = draw.LightingLut.PackedEntries.empty()
                               ? dkMakeTextureHandle(kFallbackIntegerImage, kNearestSampler)
                               : LightingLutHandle(draw.LightingLut);
+    } else if (is2dUiOut != nullptr) {
+        *is2dUiOut = false;
     }
 
     // Persistent geometry cache first; dynamic/transient draws stream per frame.

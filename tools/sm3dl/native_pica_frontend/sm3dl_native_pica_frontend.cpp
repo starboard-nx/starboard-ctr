@@ -100,7 +100,10 @@ constexpr std::array<bool, kPicaRegisterCount> kRegisterWriteHasEffect = [] {
 //   251..254: fast command handlers (VertexProgram, VertexFloatUniform,
 //             DefaultAttribute, LightingLut)
 constexpr uint8_t kRegDispatchSlow = 0U;
-constexpr uint8_t kRegDispatchMaxPureRun = 250U;
+constexpr uint8_t kRegDispatchMaxPureRun = 247U;
+constexpr uint8_t kRegDispatchVertexBoolIntUniform = 248U;
+constexpr uint8_t kRegDispatchProcTexLut = 249U;
+constexpr uint8_t kRegDispatchFogLut = 250U;
 constexpr uint8_t kRegDispatchVertexProgram = 251U;
 constexpr uint8_t kRegDispatchVertexFloatUniform = 252U;
 constexpr uint8_t kRegDispatchDefaultAttribute = 253U;
@@ -123,6 +126,12 @@ constexpr std::array<uint8_t, kPicaRegisterCount> kRegDispatch = [] {
     const auto range = [&](size_t first, size_t last, uint8_t value) {
         for (size_t id = first; id <= last; ++id) table[id] = value;
     };
+    range(kPicaVertexShaderBase + 0x00U, kPicaVertexShaderBase + 0x04U,
+          kRegDispatchVertexBoolIntUniform);
+    range(kPicaProcTexLutDataBegin, kPicaProcTexLutDataEnd,
+          kRegDispatchProcTexLut);
+    range(kPicaFogLutDataBegin, kPicaFogLutDataEnd,
+          kRegDispatchFogLut);
     range(kPicaVertexShaderBase + 0x11U, kPicaVertexShaderBase + 0x18U,
           kRegDispatchVertexFloatUniform);
     range(kPicaVertexShaderBase + 0x1CU, kPicaVertexShaderBase + 0x23U,
@@ -1695,7 +1704,10 @@ void Sm3dlNativePicaFrontend::ApplyShaderRegisterSideEffects(
         registerId <= kPicaFogLutDataEnd) {
         const uint32_t offset =
             mPicaRegisters[kPicaFogLutOffset] & 0xFFFFU;
-        mFogLut[offset % mFogLut.size()] = writeValue;
+        const size_t slot = offset % mFogLut.size();
+        if (mFogLut.Values()[slot] != writeValue) {
+            mFogLut[slot] = writeValue;
+        }
         SetPicaRegister(kPicaFogLutOffset,
                         (mPicaRegisters[kPicaFogLutOffset] & 0xFFFF0000U) |
                             ((offset + 1U) & 0xFFFFU));
@@ -2050,6 +2062,9 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
     uint32_t commandListAddress, uint32_t valueOffset, bool indexed,
     std::span<const Sm3dlPicaCommandListCompositionSpan> compositionSpans,
     std::string* error) {
+    if (mPacketSink->ShouldDropDrawEarly(mPicaRegisters)) {
+        return true;
+    }
     if (!mLightingLuts->ContentHashAvailable || !mPendingLutRuns.empty()) {
         HashLightingLuts();
     }
@@ -2266,6 +2281,180 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
                 const std::span<const uint32_t> commandExtras(p, extraDataLength);
                 bool handled = false;
                 switch (disp) {
+                case kRegDispatchVertexBoolIntUniform:
+                    if (parameterMask == 0xFU &&
+                        (!grouped || registerId + extraDataLength <=
+                                         kPicaVertexShaderBase + 0x04U)) {
+                        const bool mirror =
+                            (regs[kPicaGeometryShaderExclusiveConfiguration] &
+                             1U) == 0U &&
+                            (regs[kPicaPipelineUseGeometryShader] & 3U) == 0U;
+                        if (!mirror) {
+                            MaterializeGeometryShaderIfMirrored();
+                        }
+                        const bool mirrorNow = mirror && !mGeometryShaderMirrored;
+                        const auto applyBoolInt = [&](uint16_t id, uint32_t val) {
+                            const uint16_t off = id - kPicaVertexShaderBase;
+                            if (off == 0U) {
+                                for (size_t b = 0U;
+                                     b < mVertexShader.BooleanUniforms.size();
+                                     ++b) {
+                                    mVertexShader.BooleanUniforms[b] =
+                                        (val & (1U << b)) != 0U;
+                                }
+                                if (mirrorNow) {
+                                    mGeometryShader.BooleanUniforms =
+                                        mVertexShader.BooleanUniforms;
+                                }
+                            } else {
+                                const size_t idx = off - 1U;
+                                mVertexShader.IntegerUniforms[idx] = {
+                                    static_cast<uint8_t>(val),
+                                    static_cast<uint8_t>(val >> 8U),
+                                    static_cast<uint8_t>(val >> 16U),
+                                    static_cast<uint8_t>(val >> 24U),
+                                };
+                                if (mirrorNow) {
+                                    mGeometryShader.IntegerUniforms[idx] =
+                                        mVertexShader.IntegerUniforms[idx];
+                                }
+                            }
+                        };
+                        if (!grouped) {
+                            const uint32_t lastVal = extraDataLength == 0U
+                                                         ? value
+                                                         : commandExtras.back();
+                            applyBoolInt(registerId, lastVal);
+                            SetPicaRegister(registerId, lastVal);
+                        } else {
+                            uint32_t dirtyPages = mDirtyRegisterPagesMask;
+                            const auto writeReg = [&](size_t id, uint32_t val) {
+                                const uint32_t old = regs[id];
+                                regs[id] = val;
+                                dirtyPages |=
+                                    static_cast<uint32_t>(val != old)
+                                    << (id >> Sm3dlPicaRegisterFile::PageShift);
+                            };
+                            applyBoolInt(registerId, value);
+                            writeReg(registerId, value);
+                            for (size_t i = 0; i < extraDataLength; ++i) {
+                                const auto id = static_cast<uint16_t>(
+                                    registerId + 1U + i);
+                                applyBoolInt(id, commandExtras[i]);
+                                writeReg(id, commandExtras[i]);
+                            }
+                            mDirtyRegisterPagesMask = dirtyPages;
+                        }
+                        handled = true;
+                    }
+                    break;
+                case kRegDispatchFogLut:
+                    if (parameterMask == 0xFU &&
+                        (!grouped || registerId + extraDataLength <=
+                                         kPicaFogLutDataEnd)) {
+                        uint32_t offset = regs[kPicaFogLutOffset] & 0xFFFFU;
+                        const auto writeFog = [&](uint32_t w) {
+                            const size_t slot = offset % mFogLut.size();
+                            if (mFogLut.Values()[slot] != w) {
+                                mFogLut[slot] = w;
+                            }
+                            offset = (offset + 1U) & 0xFFFFU;
+                        };
+                        writeFog(value);
+                        for (uint32_t i = 0; i < extraDataLength; ++i) {
+                            writeFog(commandExtras[i]);
+                        }
+                        SetPicaRegister(
+                            kPicaFogLutOffset,
+                            (regs[kPicaFogLutOffset] & 0xFFFF0000U) | offset);
+                        if (!grouped) {
+                            SetPicaRegister(registerId,
+                                            extraDataLength == 0U
+                                                ? value
+                                                : commandExtras.back());
+                        } else {
+                            uint32_t dirtyPages = mDirtyRegisterPagesMask;
+                            const auto writeReg = [&](size_t id, uint32_t val) {
+                                const uint32_t old = regs[id];
+                                regs[id] = val;
+                                dirtyPages |=
+                                    static_cast<uint32_t>(val != old)
+                                    << (id >> Sm3dlPicaRegisterFile::PageShift);
+                            };
+                            writeReg(registerId, value);
+                            for (size_t i = 0; i < extraDataLength; ++i) {
+                                writeReg(registerId + 1U + i, commandExtras[i]);
+                            }
+                            mDirtyRegisterPagesMask = dirtyPages;
+                        }
+                        handled = true;
+                    }
+                    break;
+                case kRegDispatchProcTexLut:
+                    if (parameterMask == 0xFU &&
+                        (!grouped || registerId + extraDataLength <=
+                                         kPicaProcTexLutDataEnd)) {
+                        const uint32_t config = regs[kPicaProcTexLutConfig];
+                        uint32_t index = config & 0xFFU;
+                        const uint32_t table = (config >> 8U) & 0xFU;
+                        const auto writeAll = [&](auto& lut) {
+                            auto writeOne = [&](uint32_t w) {
+                                const size_t slot = index % lut.size();
+                                if (lut.Values()[slot] != w) {
+                                    lut[slot] = w;
+                                }
+                                index = (index + 1U) & 0xFFU;
+                            };
+                            writeOne(value);
+                            for (uint32_t i = 0; i < extraDataLength; ++i) {
+                                writeOne(commandExtras[i]);
+                            }
+                        };
+                        switch (table) {
+                        case 0U:
+                            writeAll(mProcTexLuts.Noise);
+                            break;
+                        case 2U:
+                            writeAll(mProcTexLuts.ColorMap);
+                            break;
+                        case 3U:
+                            writeAll(mProcTexLuts.AlphaMap);
+                            break;
+                        case 4U:
+                            writeAll(mProcTexLuts.Color);
+                            break;
+                        case 5U:
+                            writeAll(mProcTexLuts.ColorDifference);
+                            break;
+                        default:
+                            index = (index + 1U + extraDataLength) & 0xFFU;
+                            break;
+                        }
+                        SetPicaRegister(kPicaProcTexLutConfig,
+                                        (config & 0xFFFFFF00U) | index);
+                        if (!grouped) {
+                            SetPicaRegister(registerId,
+                                            extraDataLength == 0U
+                                                ? value
+                                                : commandExtras.back());
+                        } else {
+                            uint32_t dirtyPages = mDirtyRegisterPagesMask;
+                            const auto writeReg = [&](size_t id, uint32_t val) {
+                                const uint32_t old = regs[id];
+                                regs[id] = val;
+                                dirtyPages |=
+                                    static_cast<uint32_t>(val != old)
+                                    << (id >> Sm3dlPicaRegisterFile::PageShift);
+                            };
+                            writeReg(registerId, value);
+                            for (size_t i = 0; i < extraDataLength; ++i) {
+                                writeReg(registerId + 1U + i, commandExtras[i]);
+                            }
+                            mDirtyRegisterPagesMask = dirtyPages;
+                        }
+                        handled = true;
+                    }
+                    break;
                 case kRegDispatchVertexFloatUniform:
                     if (parameterMask == 0xFU &&
                         (!grouped || registerId + extraDataLength <=
