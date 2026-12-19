@@ -839,6 +839,7 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                                 ? 30U
                                 : std::max<uint32_t>(interpolationPacingRateHz, 1U);
     // The game never steps more often than 30 times a second.
+    const auto &hitchFileReads = Sm3dlNativeGame::GetHitchFileReadCounters();
     const Sm3dlNativeGame::HitchSample sample{hitchGuestMs,
                                               hitchGameBusyMs,
                                               gpu.TexturesCreated,
@@ -847,7 +848,10 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                                               gpu.TextureCreateNanoseconds,
                                               gpu.ProgramLoadNanoseconds,
                                               gpu.TexturesDecodedOnRenderThread,
-                                              activeStageName};
+                                              activeStageName,
+                                              hitchFileReads.Calls.load(std::memory_order_relaxed),
+                                              hitchFileReads.Bytes.load(std::memory_order_relaxed),
+                                              hitchFileReads.Nanoseconds.load(std::memory_order_relaxed)};
     if (auto line = hitchRecorder.Observe(now, hitchPresents, 1000.0 / rateHz, sample)) {
       (void)hitchWriter->Push(std::move(*line));
       for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)

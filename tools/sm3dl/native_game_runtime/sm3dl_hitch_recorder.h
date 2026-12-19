@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -25,6 +26,21 @@ inline const char *HitchCauseName(HitchCause cause) {
   }
 }
 
+// File reads the game made from its own data (the read-only file system),
+// running totals from whichever thread served them. Always on: two clock
+// reads per read. A hitch line gives their growth since the previous
+// picture, which tells a load that waits on storage from one that computes.
+struct HitchFileReadCounters {
+  std::atomic<uint64_t> Calls{0U};
+  std::atomic<uint64_t> Bytes{0U};
+  std::atomic<uint64_t> Nanoseconds{0U};
+};
+
+inline HitchFileReadCounters &GetHitchFileReadCounters() noexcept {
+  static HitchFileReadCounters counters;
+  return counters;
+}
+
 struct HitchSample {
   double GuestMs = 0.0;    // game logic in the last game frame
   double GameBusyMs = 0.0; // game thread busy (without waiting for the renderer)
@@ -40,6 +56,10 @@ struct HitchSample {
   uint64_t ProgramLoadNanoseconds = 0U;
   uint64_t TexturesDecodedOnRenderThread = 0U;
   const char *StageName = nullptr;
+  // GetHitchFileReadCounters() at this picture (running totals).
+  uint64_t FileReadCalls = 0U;
+  uint64_t FileReadBytes = 0U;
+  uint64_t FileReadNanoseconds = 0U;
 };
 
 class HitchRecorder {
@@ -65,16 +85,16 @@ public:
         ++mCounts[static_cast<size_t>(cause)];
         ++mTotal;
         const auto grown = [](uint64_t now, uint64_t before) { return now > before ? now - before : 0U; };
-        char text[352];
+        char text[448];
         const bool hasStage = sample.StageName != nullptr && sample.StageName[0] != '\0';
         std::snprintf(text, sizeof(text),
                       hasStage
                           ? "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
                             "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
-                            "tex_rt=%llu stage=%s\n"
+                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f stage=%s\n"
                           : "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
                             "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
-                            "tex_rt=%llu\n",
+                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f\n",
                       static_cast<unsigned long long>(hostFrame), nowSeconds, dtMs,
                       dtMs - targetMs, HitchCauseName(cause), sample.GuestMs,
                       sample.GameBusyMs, static_cast<unsigned long long>(textures),
@@ -83,6 +103,10 @@ public:
                       grown(sample.ProgramLoadNanoseconds, mPrevious.ProgramLoadNanoseconds) / 1.0e6,
                       static_cast<unsigned long long>(
                           grown(sample.TexturesDecodedOnRenderThread, mPrevious.TexturesDecodedOnRenderThread)),
+                      static_cast<unsigned long long>(grown(sample.FileReadCalls, mPrevious.FileReadCalls)),
+                      static_cast<unsigned long long>(
+                          grown(sample.FileReadBytes, mPrevious.FileReadBytes) / 1024U),
+                      grown(sample.FileReadNanoseconds, mPrevious.FileReadNanoseconds) / 1.0e6,
                       hasStage ? sample.StageName : "");
         line.emplace(text);
       }

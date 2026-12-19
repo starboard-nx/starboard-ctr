@@ -46,9 +46,14 @@ int main() {
     Require(line->find("tex_ms=25.5") != std::string::npos && line->find("tex_rt=7") != std::string::npos &&
                 line->find("prog_ms=0.0") != std::string::npos,
             "texture creation time and render-thread decodes since the previous picture");
+    Require(line->find("fs_n=0 fs_kb=0 fs_ms=0.0") != std::string::npos, "no file reads in that picture");
     now += 0.060; sample.GameBusyMs = 45.0;
+    sample.FileReadCalls += 12U; sample.FileReadBytes += 3U * 1024U * 1024U;
+    sample.FileReadNanoseconds += 41500000U;
     line = recorder.Observe(now, 3, kTarget, sample);
     Require(line && line->find("cause=logica") != std::string::npos, "logic");
+    Require(line->find("fs_n=12 fs_kb=3072 fs_ms=41.5") != std::string::npos,
+            "file reads since the previous picture");
     now += 0.055; sample.GameBusyMs = 10.0;
     line = recorder.Observe(now, 4, kTarget, sample);
     Require(line && line->find("cause=render") != std::string::npos, "render");

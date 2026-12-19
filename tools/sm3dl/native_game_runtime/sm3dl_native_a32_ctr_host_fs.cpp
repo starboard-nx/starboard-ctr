@@ -1,5 +1,6 @@
 // CTR host services: the fs:USER session and RomFS files.
 #include "sm3dl_native_a32_ctr_host_internal.h"
+#include "sm3dl_hitch_recorder.h"
 #include "sm3dl_native_a32_ctr_system_archives.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "starboard_mii_bridge.h"
@@ -460,8 +461,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
         uint32_t returned = 0U;
         bool success = false;
         bool targetWriteFailed = false;
-        const auto start = mConfig.ProfileRuntime && romfs ? RuntimeProfileClock::now()
-                                                         : RuntimeProfileClock::time_point{};
+        const auto start = romfs ? RuntimeProfileClock::now() : RuntimeProfileClock::time_point{};
         if (mConfig.ProfileRuntime && romfs) ++mRuntimeProfile.RomFsReadCalls;
         if (!file.FileBackend && romfs) {
             if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
@@ -517,9 +517,16 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 success = false;
             }
         }
-        if (mConfig.ProfileRuntime && romfs) {
-            mRuntimeProfile.RomFsReadBytes += success ? returned : 0U;
-            mRuntimeProfile.RomFsReadNanoseconds += RuntimeProfileElapsedNanoseconds(start);
+        if (romfs) {
+            const uint64_t readNanoseconds = RuntimeProfileElapsedNanoseconds(start);
+            auto& hitchReads = GetHitchFileReadCounters();
+            hitchReads.Calls.fetch_add(1U, std::memory_order_relaxed);
+            hitchReads.Bytes.fetch_add(success ? returned : 0U, std::memory_order_relaxed);
+            hitchReads.Nanoseconds.fetch_add(readNanoseconds, std::memory_order_relaxed);
+            if (mConfig.ProfileRuntime) {
+                mRuntimeProfile.RomFsReadBytes += success ? returned : 0U;
+                mRuntimeProfile.RomFsReadNanoseconds += readNanoseconds;
+            }
         }
         if (targetWriteFailed) {
             return fail(kInvalidBufferDescriptor, "target-write-failed", offset, length);
