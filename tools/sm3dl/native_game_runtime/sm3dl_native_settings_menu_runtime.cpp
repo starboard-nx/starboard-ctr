@@ -21,7 +21,6 @@
 #include "sm3dl_native_a32_savestate.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_mii_bridge.h"
-#include "starboard_mii_portrait.h"
 #include "starboard_title_hooks.h"
 
 #include <imgui.h>
@@ -6438,138 +6437,29 @@ void DrawMenu(State& state, float width, float height) {
 
 namespace {
 
-// ImDrawList adapter matching StarboardCtr::MiiPortraitDetail::Rgba8Canvas so
-// the Switch-style Mii picker renders the exact same Mii faces at native UI sharpness.
-struct ImGuiMiiCanvas {
-    ImDrawList* List = nullptr;
-    ImVec2 Origin{};
-    float Size = 128.0F;
-
-    static inline ImU32 ToCol(StarboardCtr::MiiRgb c, float alpha = 1.0F) noexcept {
-        const int a = std::clamp(static_cast<int>(std::lround(alpha * 255.0F)), 0, 255);
-        return IM_COL32(c.R, c.G, c.B, a);
-    }
-
-    inline ImVec2 Pt(float nx, float ny) const noexcept {
-        return ImVec2(Origin.x + nx * Size, Origin.y + ny * Size);
-    }
-
-    void FillEllipseRot(float cx, float cy, float rx, float ry, float angleRad,
-                        StarboardCtr::MiiRgb fill, float alpha = 1.0F,
-                        StarboardCtr::MiiRgb shade = {0, 0, 0}, float shadeStrength = 0.0F) const {
-        if (rx <= 0.0005F || ry <= 0.0005F) return;
-        constexpr int kSegs = 28;
-        ImVec2 pts[kSegs];
-        const float cs = std::cos(angleRad), sn = std::sin(angleRad);
-        const float prx = rx * Size, pry = ry * Size;
-        const ImVec2 c = Pt(cx, cy);
-        for (int i = 0; i < kSegs; ++i) {
-            const float a = static_cast<float>(i) * (2.0F * 3.14159265F / static_cast<float>(kSegs));
-            const float lx = std::cos(a) * prx;
-            const float ly = std::sin(a) * pry;
-            pts[i] = ImVec2(c.x + lx * cs - ly * sn, c.y + lx * sn + ly * cs);
-        }
-        const StarboardCtr::MiiRgb blended =
-            shadeStrength > 0.001F ? StarboardCtr::MiiPortraitDetail::MixRgb(fill, shade, shadeStrength * 0.35F) : fill;
-        List->AddConvexPolyFilled(pts, kSegs, ToCol(blended, alpha));
-    }
-
-    void StrokeEllipseRot(float cx, float cy, float rx, float ry, float angleRad,
-                          float thickness, StarboardCtr::MiiRgb stroke, float alpha = 1.0F) const {
-        if (rx <= 0.0005F || ry <= 0.0005F) return;
-        constexpr int kSegs = 28;
-        ImVec2 pts[kSegs];
-        const float cs = std::cos(angleRad), sn = std::sin(angleRad);
-        const float prx = rx * Size, pry = ry * Size;
-        const ImVec2 c = Pt(cx, cy);
-        for (int i = 0; i < kSegs; ++i) {
-            const float a = static_cast<float>(i) * (2.0F * 3.14159265F / static_cast<float>(kSegs));
-            const float lx = std::cos(a) * prx;
-            const float ly = std::sin(a) * pry;
-            pts[i] = ImVec2(c.x + lx * cs - ly * sn, c.y + lx * sn + ly * cs);
-        }
-        List->AddPolyline(pts, kSegs, ToCol(stroke, alpha), ImDrawFlags_Closed, std::max(1.2F, thickness * Size));
-    }
-
-    void FillHead(float cx, float cy, float rx, float ry, float jawTaper,
-                  StarboardCtr::MiiRgb skin, StarboardCtr::MiiRgb outline) const {
-        constexpr int kSegs = 36;
-        ImVec2 pts[kSegs];
-        const ImVec2 c = Pt(cx, cy);
-        const float prx = rx * Size, pry = ry * Size;
-        for (int i = 0; i < kSegs; ++i) {
-            const float a = static_cast<float>(i) * (2.0F * 3.14159265F / static_cast<float>(kSegs));
-            const float ny = std::sin(a);
-            const float widthMod = 1.0F - std::max(0.0F, ny) * jawTaper;
-            pts[i] = ImVec2(c.x + std::cos(a) * prx * widthMod, c.y + ny * pry);
-        }
-        List->AddConvexPolyFilled(pts, kSegs, ToCol(skin));
-        // Soft warm upper-left skin highlight.
-        FillEllipseRot(cx - rx * 0.22F, cy - ry * 0.26F, rx * 0.52F, ry * 0.42F, -0.30F,
-                       StarboardCtr::MiiPortraitDetail::MixRgb(skin, {255, 252, 246}, 0.22F), 0.35F);
-        List->AddPolyline(pts, kSegs, ToCol(outline), ImDrawFlags_Closed, std::max(1.4F, Size * 0.015F));
-    }
-
-    void FillCapsule(float x0, float y0, float x1, float y1, float radius,
-                     StarboardCtr::MiiRgb color, float alpha = 1.0F) const {
-        const ImVec2 a = Pt(x0, y0), b = Pt(x1, y1);
-        const float w = std::max(1.3F, radius * Size * 2.0F);
-        const ImU32 col = ToCol(color, alpha);
-        List->AddLine(a, b, col, w);
-        List->AddCircleFilled(a, w * 0.5F, col, 10);
-        List->AddCircleFilled(b, w * 0.5F, col, 10);
-    }
-
-    void StrokeQuadCurve(float x0, float y0, float cx, float cy, float x1, float y1,
-                         float radius, StarboardCtr::MiiRgb color, float alpha = 1.0F) const {
-        constexpr int kSegs = 14;
-        ImVec2 pts[kSegs + 1];
-        for (int i = 0; i <= kSegs; ++i) {
-            const float t = static_cast<float>(i) / static_cast<float>(kSegs);
-            const float u = 1.0F - t;
-            pts[i] = Pt(u * u * x0 + 2.0F * u * t * cx + t * t * x1,
-                        u * u * y0 + 2.0F * u * t * cy + t * t * y1);
-        }
-        const float w = std::max(1.3F, radius * Size * 2.0F);
-        const ImU32 col = ToCol(color, alpha);
-        List->AddPolyline(pts, kSegs + 1, col, 0, w);
-        List->AddCircleFilled(pts[0], w * 0.5F, col, 10);
-        List->AddCircleFilled(pts[kSegs], w * 0.5F, col, 10);
-    }
-
-    void FillRoundedRect(float x0, float y0, float x1, float y1, float rad,
-                         StarboardCtr::MiiRgb fill, float alpha = 1.0F) const {
-        List->AddRectFilled(Pt(x0, y0), Pt(x1, y1), ToCol(fill, alpha), rad * Size);
-    }
-
-    void StrokeRoundedRect(float x0, float y0, float x1, float y1, float rad,
-                           float thickness, StarboardCtr::MiiRgb stroke, float alpha = 1.0F) const {
-        List->AddRect(Pt(x0, y0), Pt(x1, y1), ToCol(stroke, alpha), rad * Size, 0,
-                      std::max(1.2F, thickness * Size));
-    }
-
-    void FillSmileHalf(float cx, float cy, float rx, float ry, bool teeth,
-                       StarboardCtr::MiiRgb interior, StarboardCtr::MiiRgb rim) const {
-        constexpr int kArc = 16;
-        ImVec2 pts[kArc + 1];
-        const ImVec2 c = Pt(cx, cy);
-        const float prx = rx * Size, pry = ry * Size;
-        for (int i = 0; i <= kArc; ++i) {
-            const float a = static_cast<float>(i) * (3.14159265F / static_cast<float>(kArc));
-            pts[i] = ImVec2(c.x + std::cos(a) * prx, c.y + std::sin(a) * pry);
-        }
-        List->AddConvexPolyFilled(pts, kArc + 1, ToCol(interior));
-        if (teeth) {
-            ImVec2 tPts[kArc + 1];
-            for (int i = 0; i <= kArc; ++i) {
-                const float a = static_cast<float>(i) * (3.14159265F / static_cast<float>(kArc));
-                tPts[i] = ImVec2(c.x + std::cos(a) * prx * 0.92F, c.y + std::sin(a) * pry * 0.45F);
-            }
-            List->AddConvexPolyFilled(tPts, kArc + 1, IM_COL32(252, 252, 255, 255));
-        }
-        List->AddPolyline(pts, kArc + 1, ToCol(rim), ImDrawFlags_Closed, std::max(1.2F, Size * 0.014F));
-    }
+struct MiiFavRgb {
+    uint8_t R;
+    uint8_t G;
+    uint8_t B;
 };
+
+constexpr MiiFavRgb kMiiFavouriteRgb[12] = {
+    {210, 30, 20},   {255, 110, 25},  {255, 216, 31},  {120, 210, 32},
+    {0, 120, 48},    {10, 72, 180},   {58, 170, 226},  {246, 92, 125},
+    {115, 40, 173},  {72, 56, 24},    {224, 224, 224}, {24, 24, 20},
+};
+
+inline MiiFavRgb MiiEntryFavRgb(const StarboardCtr::StarboardMiiEntry& entry) noexcept {
+    uint8_t fav = 0U;
+    if (entry.SwitchInfo.has_value()) {
+        fav = entry.SwitchInfo->FavouriteColour;
+    } else if (entry.Cfsd.size() >= 0x1AU) {
+        const uint16_t details = static_cast<uint16_t>(
+            entry.Cfsd[0x18U] | (static_cast<uint16_t>(entry.Cfsd[0x19U]) << 8U));
+        fav = static_cast<uint8_t>((details >> 10U) & 0x0FU);
+    }
+    return kMiiFavouriteRgb[fav % 12U];
+}
 
 constexpr int kMiiPickerCols = 4;
 constexpr int kMiiPickerVisibleRows = 2;
@@ -6580,9 +6470,7 @@ void RebuildMiiPickerAtlasIfNeeded(State& state) {
     if (!state.MiiPickerAtlasDirty) return;
     state.MiiPickerAtlasDirty = false;
 
-    const uint32_t count = static_cast<uint32_t>(
-        std::min<size_t>(state.MiiPickerEntries.size(), kMiiPickerAtlasMaxEntries));
-    if (count == 0U) {
+    const auto clearAtlas = [&]() {
         if (state.MiiPickerAtlasTexId != 0U) {
             Fast::Deko3dUnregisterImGuiTexture(state.MiiPickerAtlasTexId);
             state.MiiPickerAtlasTexId = 0U;
@@ -6590,6 +6478,12 @@ void RebuildMiiPickerAtlasIfNeeded(State& state) {
         state.MiiPickerAtlasCols = 0U;
         state.MiiPickerAtlasRows = 0U;
         state.MiiPickerAtlasCount = 0U;
+    };
+
+    const uint32_t count = static_cast<uint32_t>(
+        std::min<size_t>(state.MiiPickerEntries.size(), kMiiPickerAtlasMaxEntries));
+    if (count == 0U) {
+        clearAtlas();
         return;
     }
 
@@ -6605,10 +6499,11 @@ void RebuildMiiPickerAtlasIfNeeded(State& state) {
         bool usedReal = false;
         if (!StarboardCtr::MiiBridge::RenderEntryPortraitRgba8(
                 state.MiiPickerEntries[i], kMiiPickerAtlasCellSize, cell, &usedReal) ||
+            !usedReal ||
             cell.size() != static_cast<size_t>(kMiiPickerAtlasCellSize) * kMiiPickerAtlasCellSize * 4U) {
             continue;
         }
-        anyRealModel = anyRealModel || usedReal;
+        anyRealModel = true;
         const uint32_t dstCol = i % cols;
         const uint32_t dstRow = i / cols;
         for (uint32_t y = 0U; y < kMiiPickerAtlasCellSize; ++y) {
@@ -6621,13 +6516,19 @@ void RebuildMiiPickerAtlasIfNeeded(State& state) {
         }
     }
 
+    if (!anyRealModel) {
+        clearAtlas();
+        std::fprintf(stderr, "STARBOARD_MII picker_atlas unavailable (count=%u, no MiiModel archive)\n", count);
+        return;
+    }
+
     state.MiiPickerAtlasTexId = Fast::Deko3dRegisterImGuiRgba8Texture(
         state.MiiPickerAtlasTexId, atlas.data(), atlasW, atlasH);
     state.MiiPickerAtlasCols = cols;
     state.MiiPickerAtlasRows = rows;
     state.MiiPickerAtlasCount = count;
-    std::fprintf(stderr, "STARBOARD_MII picker_atlas count=%u size=%ux%u real=%d tex=0x%x\n",
-                 count, atlasW, atlasH, anyRealModel ? 1 : 0, state.MiiPickerAtlasTexId);
+    std::fprintf(stderr, "STARBOARD_MII picker_atlas count=%u size=%ux%u real=1 tex=0x%x\n",
+                 count, atlasW, atlasH, state.MiiPickerAtlasTexId);
 }
 
 } // namespace
@@ -6767,20 +6668,18 @@ void DrawMiiPicker(State& state, float width, float height) {
             const ImU32 tileBg = isFocused ? IM_COL32(252, 253, 255, 255) : IM_COL32(240, 242, 247, 255);
             list->AddRectFilled(sqMin, sqMax, tileBg, sqRad);
 
-            // Soft subtle bottom shirt-colour tint gradient inside the Switch portrait square.
-            const StarboardCtr::MiiPortraitSpec spec =
-                entry.SwitchInfo.has_value()
-                    ? StarboardCtr::DecodeMiiPortraitFromSwitch(*entry.SwitchInfo)
-                    : StarboardCtr::DecodeMiiPortraitFromCfsd(entry.Cfsd);
+            // Soft subtle bottom favourite-colour tint gradient inside the Switch portrait square.
+            const MiiFavRgb favRgb = MiiEntryFavRgb(entry);
             list->AddRectFilledMultiColor(
                 ImVec2(sqMin.x + 2.0F, sqMin.y + sqSize * 0.45F),
                 ImVec2(sqMax.x - 2.0F, sqMax.y - 2.0F),
-                IM_COL32(spec.Shirt.R, spec.Shirt.G, spec.Shirt.B, 0),
-                IM_COL32(spec.Shirt.R, spec.Shirt.G, spec.Shirt.B, 0),
-                IM_COL32(spec.Shirt.R, spec.Shirt.G, spec.Shirt.B, 28),
-                IM_COL32(spec.Shirt.R, spec.Shirt.G, spec.Shirt.B, 28));
+                IM_COL32(favRgb.R, favRgb.G, favRgb.B, 0),
+                IM_COL32(favRgb.R, favRgb.G, favRgb.B, 0),
+                IM_COL32(favRgb.R, favRgb.G, favRgb.B, 28),
+                IM_COL32(favRgb.R, favRgb.G, favRgb.B, 28));
 
-            // Render big crisp Mii face portrait clipped cleanly inside the square tile.
+            // Render real 3D Switch Mii portrait from the console MiiModel atlas when available,
+            // or a clean monogram badge on firmwareless emulators without the system archive.
             list->PushClipRect(ImVec2(sqMin.x + 2.0F, sqMin.y + 2.0F),
                                ImVec2(sqMax.x - 2.0F, sqMax.y - 2.0F), true);
             if (state.MiiPickerAtlasTexId != 0U &&
@@ -6803,9 +6702,23 @@ void DrawMiiPicker(State& state, float width, float height) {
                                ImVec2(sqMax.x - padX, sqMax.y - 1.0F),
                                ImVec2(u0, v0), ImVec2(u1, v1), IM_COL32(255, 255, 255, 255));
             } else {
-                const float inset = std::round(sqSize * 0.04F);
-                ImGuiMiiCanvas canvas{list, ImVec2(sqMin.x + inset, sqMin.y + inset), sqSize - inset * 2.0F};
-                StarboardCtr::MiiPortraitDetail::RenderMiiPortraitOnCanvas(canvas, spec);
+                const ImVec2 center(std::round(sqMin.x + sqSize * 0.5F),
+                                    std::round(sqMin.y + sqSize * 0.5F));
+                const float badgeR = std::round(sqSize * 0.30F);
+                const ImU32 favCol = IM_COL32(favRgb.R, favRgb.G, favRgb.B, 235);
+                list->AddCircleFilled(center, badgeR, favCol, 32);
+                char initial[2] = {'M', '\0'};
+                if (!entry.DisplayName.empty()) {
+                    unsigned char ch = static_cast<unsigned char>(entry.DisplayName[0]);
+                    if (ch >= 'a' && ch <= 'z') ch = static_cast<unsigned char>(ch - 'a' + 'A');
+                    if (ch >= 0x20U && ch <= 0x7EU) initial[0] = static_cast<char>(ch);
+                }
+                const float initSz = std::round(badgeR * 1.10F);
+                const float initW = TextWidth(BodyFont(fonts, initSz), initSz, initial);
+                DrawBodyText(list, fonts, initSz,
+                             ImVec2(std::round(center.x - initW * 0.5F),
+                                    std::round(center.y - initSz * 0.52F)),
+                             ContrastTextOn(favCol), initial);
             }
             list->PopClipRect();
 

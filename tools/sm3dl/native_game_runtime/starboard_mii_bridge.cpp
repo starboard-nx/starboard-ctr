@@ -1,7 +1,6 @@
 #include "sm3dl_hang_watchdog.h"
 #include "starboard_mii_bridge.h"
 #include "starboard_mii_model_renderer.h"
-#include "starboard_mii_portrait.h"
 #include "starboard_title_hooks.h"
 
 #include <algorithm>
@@ -884,12 +883,13 @@ uint64_t CfsdPortraitKey(const std::array<uint8_t, kCtrMiiStoreSize>& cfsd) noex
 
 SwitchCharInfoRaw ResolveSwitchInfoLocked(const MiiRuntimeState& st,
                                           const std::array<uint8_t, kCtrMiiStoreSize>& cfsd) noexcept {
-    // If this 3DS CFSD corresponds to one of the loaded Switch Miis (same Mii ID
-    // and name), use its lossless SwitchCharInfoRaw for full 100-colour fidelity.
+    // If this 3DS CFSD corresponds to one of the loaded Switch Miis (matching
+    // Mii ID, name, and appearance bytes), use its lossless SwitchCharInfoRaw
+    // for full 100-colour fidelity.
+    const uint64_t wantKey = CfsdPortraitKey(cfsd);
     for (const auto& entry : st.Entries) {
         if (!entry.SwitchInfo.has_value()) continue;
-        if (std::memcmp(entry.Cfsd.data() + 0x0CU, cfsd.data() + 0x0CU, 4U) == 0 &&
-            std::memcmp(entry.Cfsd.data() + 0x1AU, cfsd.data() + 0x1AU, 20U) == 0) {
+        if (CfsdPortraitKey(entry.Cfsd) == wantKey) {
             return *entry.SwitchInfo;
         }
     }
@@ -910,32 +910,30 @@ bool RenderPortraitBytesLocked(MiiRuntimeState& st,
                                uint32_t size,
                                std::vector<uint8_t>& outRgba8,
                                bool* outUsedRealModel) {
-    const bool realAvail = MiiModelRenderer::IsAvailable();
-    const uint64_t cacheKey = SwitchInfoPortraitHash(info, size, realAvail);
+    if (outUsedRealModel != nullptr) *outUsedRealModel = false;
+    if (!MiiModelRenderer::IsAvailable()) {
+        return false;
+    }
+    const uint64_t cacheKey = SwitchInfoPortraitHash(info, size, true);
     if (const auto it = st.RenderedPortraitCache.find(cacheKey);
         it != st.RenderedPortraitCache.end()) {
         outRgba8 = it->second;
-        if (outUsedRealModel != nullptr) *outUsedRealModel = realAvail;
+        if (outUsedRealModel != nullptr) *outUsedRealModel = true;
         return true;
     }
 
     std::vector<uint8_t> pixels;
-    bool usedReal = false;
-    if (realAvail && MiiModelRenderer::RenderPortraitRgba8(info, size, pixels) &&
-        pixels.size() == static_cast<size_t>(size) * size * 4U) {
-        usedReal = true;
-    } else {
-        const MiiPortraitSpec spec = DecodeMiiPortraitFromSwitch(info);
-        RenderMiiPortraitRgba8(spec, size, /*transparentBg=*/true, pixels, {0, 0, 0}, /*flipY=*/false);
+    if (!MiiModelRenderer::RenderPortraitRgba8(info, size, pixels) ||
+        pixels.size() != static_cast<size_t>(size) * size * 4U) {
+        return false;
     }
 
     if (st.RenderedPortraitCache.size() >= 32U) {
         st.RenderedPortraitCache.clear();
     }
-    const uint64_t storeKey = SwitchInfoPortraitHash(info, size, usedReal);
-    st.RenderedPortraitCache[storeKey] = pixels;
+    st.RenderedPortraitCache[cacheKey] = pixels;
     outRgba8 = std::move(pixels);
-    if (outUsedRealModel != nullptr) *outUsedRealModel = usedReal;
+    if (outUsedRealModel != nullptr) *outUsedRealModel = true;
     return true;
 }
 
@@ -1038,10 +1036,13 @@ bool ResolveDirectRttPortrait(uint32_t colorAddress,
         return false;
     }
 
+    if (!MiiModelRenderer::IsAvailable()) {
+        return false;
+    }
+
     const SwitchCharInfoRaw swInfo = ResolveSwitchInfoLocked(st, *cfsdPtr);
-    const bool realAvail = MiiModelRenderer::IsAvailable();
     const uint64_t gen =
-        SwitchInfoPortraitHash(swInfo, kInGameMiiPortraitSize, realAvail) ^ (keyHash * 1315423911ULL);
+        SwitchInfoPortraitHash(swInfo, kInGameMiiPortraitSize, true) ^ (keyHash * 1315423911ULL);
     const uint64_t finalGen = gen != 0ULL ? gen : 1ULL;
 
     *outSize = kInGameMiiPortraitSize;

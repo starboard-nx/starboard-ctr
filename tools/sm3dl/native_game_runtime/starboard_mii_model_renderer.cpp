@@ -20,6 +20,7 @@
 
 #if defined(__SWITCH__)
 #include <dirent.h>
+#include <sys/stat.h>
 #include <switch.h>
 #endif
 
@@ -237,6 +238,7 @@ struct ResourceShapeHeader {
     ResourceShapeHairTransform HairTransform[132];
     ResourceShapeFacelineTransform FaceLineTransform[12];
 };
+static_assert(sizeof(ResourceShapeHeader) == 0x14DD4U);
 
 struct ResourceTextureAttribute {
     uint32_t Alignment;
@@ -687,7 +689,14 @@ void FindDatFilesRecursive(const std::string& dirPath,
         }
         full += ent->d_name;
         const std::string low = LowerAscii(ent->d_name);
-        if (ent->d_type == DT_DIR) {
+        bool isDir = (ent->d_type == DT_DIR);
+        if (!isDir && ent->d_type == DT_UNKNOWN) {
+            struct stat st{};
+            if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                isDir = true;
+            }
+        }
+        if (isDir) {
             FindDatFilesRecursive(full, shapePath, shapePriority, texPath, texPriority,
                                   texIsLinear, depth + 1);
             continue;
@@ -777,6 +786,42 @@ bool TryOpenDirectoryLocked(MiiModelArchiveState& st, const std::string& root) {
     int texPrio = 0;
     bool texIsLinear = false;
     FindDatFilesRecursive(root, shapePath, shapePrio, texPath, texPrio, texIsLinear);
+    if (shapePath.empty() || texPath.empty()) {
+        // Direct filename probe fallback (handles RomFS mounts where readdir omits entries).
+        const auto probeFile = [](const std::string& p) -> bool {
+            FILE* f = std::fopen(p.c_str(), "rb");
+            if (f == nullptr) return false;
+            std::fclose(f);
+            return true;
+        };
+        std::string prefix = root;
+        if (!prefix.empty() && prefix.back() != '/' && prefix.back() != ':') {
+            prefix.push_back('/');
+        }
+        if (shapePath.empty()) {
+            for (const char* cand : {"ShapeMid.dat", "ShapeHigh.dat"}) {
+                if (probeFile(prefix + cand)) {
+                    shapePath = prefix + cand;
+                    break;
+                }
+            }
+        }
+        if (texPath.empty()) {
+            const struct { const char* Name; bool Linear; } kTexCands[] = {
+                {"NXTextureMidSRGB.dat", false},
+                {"NXTextureLowSRGB.dat", false},
+                {"NXTextureMidLinear.dat", true},
+                {"NXTextureLowLinear.dat", true},
+            };
+            for (const auto& cand : kTexCands) {
+                if (probeFile(prefix + cand.Name)) {
+                    texPath = prefix + cand.Name;
+                    texIsLinear = cand.Linear;
+                    break;
+                }
+            }
+        }
+    }
     if (shapePath.empty() || texPath.empty()) return false;
 
     std::vector<uint8_t> shapeHdrBytes;
@@ -1159,13 +1204,26 @@ Vec4 ApplyModulation(Vec4 texSample,
             }
             return texSample;
         }
-        case ModulationMode::LayeredRgbTexture:
+        case ModulationMode::LayeredRgbTexture: {
+            float tr = texSample.r;
+            float tg = texSample.g;
+            float tb = texSample.b;
+            if (srgbDirectDecode) {
+                const auto toLin = [](float s) noexcept {
+                    s = Clamp01(s);
+                    return s <= 0.04045f ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
+                };
+                tr = toLin(tr);
+                tg = toLin(tg);
+                tb = toLin(tb);
+            }
             return {
-                texSample.r * colorR.x + texSample.g * colorG.x + texSample.b * colorB.x,
-                texSample.r * colorR.y + texSample.g * colorG.y + texSample.b * colorB.y,
-                texSample.r * colorR.z + texSample.g * colorG.z + texSample.b * colorB.z,
+                tr * colorR.x + tg * colorG.x + tb * colorB.x,
+                tr * colorR.y + tg * colorG.y + tb * colorB.y,
+                tr * colorR.z + tg * colorG.z + tb * colorB.z,
                 texSample.a,
             };
+        }
         case ModulationMode::AlphaTexture:
             return {colorR.x, colorR.y, colorR.z, texSample.r};
         case ModulationMode::LuminanceAlphaTexture:
@@ -1258,10 +1316,11 @@ void BuildFacelineTexture(const MiiModelArchiveState& st,
         DecodedTexRgba8 dec;
         if (DecodeTextureElement(st.TexturePath, st.TextureHeader.Wrinkle[info.Wrinkles], dec)) {
             const bool singleChannel = (dec.Format == 0U || dec.Format == 3U);
+            const Vec3 wrinkleCol{skin.x * 0.35f, skin.y * 0.25f, skin.z * 0.20f};
             CompositeFullTexture(
                 out, dec,
                 singleChannel ? ModulationMode::AlphaTexture : ModulationMode::DirectTexture,
-                kBlackLinear, kBlackLinear, kBlackLinear, !st.TexIsLinear);
+                wrinkleCol, kBlackLinear, kBlackLinear, !st.TexIsLinear);
         }
     }
     if (info.Makeup != 0U && info.Makeup < 12U) {
@@ -1301,7 +1360,8 @@ void DrawMaskQuadPremul(FloatImage& mask,
                         ModulationMode mode,
                         Vec3 colorR,
                         Vec3 colorG,
-                        Vec3 colorB) {
+                        Vec3 colorB,
+                        bool srgbDecode) {
     if (tex.Width == 0U || tex.Height == 0U || spec.Width <= 0.0f || spec.Height <= 0.0f) {
         return;
     }
@@ -1372,7 +1432,7 @@ void DrawMaskQuadPremul(FloatImage& mask,
             const float vSrc = 1.0f - ty;
 
             const Vec4 raw = SampleRgba8Bilinear(tex, uSrc, vSrc);
-            const Vec4 mod = ApplyModulation(raw, mode, colorR, colorG, colorB, false);
+            const Vec4 mod = ApplyModulation(raw, mode, colorR, colorG, colorB, srgbDecode);
             const float a = Clamp01(mod.a);
             if (a <= 1e-5f) continue;
 
@@ -1435,9 +1495,9 @@ void BuildMaskTexture(const MiiModelArchiveState& st,
                 baseScale * (32.0f - espX), eyeY * baseScale,
                 eyeW * baseScale, eyeH * baseScale, eyeAng, MaskOrigin::Right};
             DrawMaskQuadPremul(out, eyeTex, eyeL, ModulationMode::LayeredRgbTexture,
-                               kBlackLinear, kWhiteLinear, irisCol);
+                               kBlackLinear, kWhiteLinear, irisCol, !st.TexIsLinear);
             DrawMaskQuadPremul(out, eyeTex, eyeR, ModulationMode::LayeredRgbTexture,
-                               kBlackLinear, kWhiteLinear, irisCol);
+                               kBlackLinear, kWhiteLinear, irisCol, !st.TexIsLinear);
         }
     }
 
@@ -1464,9 +1524,9 @@ void BuildMaskTexture(const MiiModelArchiveState& st,
                 baseScale * (32.0f - bspX), browY * baseScale,
                 browW * baseScale, browH * baseScale, browAng, MaskOrigin::Right};
             DrawMaskQuadPremul(out, browTex, browL, ModulationMode::AlphaTexture,
-                               browCol, kBlackLinear, kBlackLinear);
+                               browCol, kBlackLinear, kBlackLinear, false);
             DrawMaskQuadPremul(out, browTex, browR, ModulationMode::AlphaTexture,
-                               browCol, kBlackLinear, kBlackLinear);
+                               browCol, kBlackLinear, kBlackLinear, false);
         }
     }
 
@@ -1486,7 +1546,7 @@ void BuildMaskTexture(const MiiModelArchiveState& st,
                 baseScale * 32.0f, mouthY * baseScale,
                 mouthW * baseScale, mouthH * baseScale, 0.0f, MaskOrigin::Center};
             DrawMaskQuadPremul(out, mouthTex, mouthQ, ModulationMode::LayeredRgbTexture,
-                               kCommonColorLinear[mc], kUpperLipColorLinear[mc], kWhiteLinear);
+                               kCommonColorLinear[mc], kUpperLipColorLinear[mc], kWhiteLinear, !st.TexIsLinear);
         }
     }
 
@@ -1509,9 +1569,9 @@ void BuildMaskTexture(const MiiModelArchiveState& st,
                 baseScale * 32.0f, musY * baseScale,
                 musW * baseScale, musH * baseScale, 0.0f, MaskOrigin::Right};
             DrawMaskQuadPremul(out, musTex, musL, ModulationMode::AlphaTexture,
-                               beardCol, kBlackLinear, kBlackLinear);
+                               beardCol, kBlackLinear, kBlackLinear, false);
             DrawMaskQuadPremul(out, musTex, musR, ModulationMode::AlphaTexture,
-                               beardCol, kBlackLinear, kBlackLinear);
+                               beardCol, kBlackLinear, kBlackLinear, false);
         }
     }
 
@@ -1528,7 +1588,7 @@ void BuildMaskTexture(const MiiModelArchiveState& st,
                 moleX * baseScale, moleY * baseScale,
                 ms * baseScale, ms * baseScale, 0.0f, MaskOrigin::Center};
             DrawMaskQuadPremul(out, moleTex, moleQ, ModulationMode::AlphaTexture,
-                               kMoleLinear, kBlackLinear, kBlackLinear);
+                               kMoleLinear, kBlackLinear, kBlackLinear, false);
         }
     }
 }
