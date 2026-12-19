@@ -423,6 +423,7 @@ add_library(sm3dl_native_game_window STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_input.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_runtime.cpp
     tools/sm3dl/native_game_runtime/ctr_game_font.cpp
+    tools/sm3dl/native_game_runtime/ctr_layout_image.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_summary.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_preparation_screen.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_render_command_stream.cpp

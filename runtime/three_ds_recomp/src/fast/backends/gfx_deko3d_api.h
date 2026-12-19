@@ -279,6 +279,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutVertex = nullptr;
     const DkShader* mScanoutFragment = nullptr;
     const DkShader* mScanoutFxaaFragment = nullptr;
+    const DkShader* mScanoutRoundFragment = nullptr; // PresentRoundMask
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     bool mCullInvert = false;    // config/deko3d_cull_invert

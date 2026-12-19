@@ -1,0 +1,282 @@
+#pragma once
+
+// Optional native single-screen overlay seam for dual-screen titles.
+//
+// A title that keeps part of its interface on the guest's second screen can
+// register a provider here and draw that interface itself, on the one host
+// screen, from state it reads out of guest memory. The runtime gives it:
+//  - the pad, as plain held/pressed masks (no guest input is produced),
+//  - a small drawing surface (shapes, text in the title fonts, images, button
+//    glyphs, and sub-rectangles of the guest's lower screen picture),
+//  - the option to hold guest frames while the overlay is open.
+//
+// Nothing here synthesises guest input. Everything title-specific (memory
+// layout, what to draw, how navigation works) lives in the title's own
+// repository; this header is title-agnostic.
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace StarboardCtr {
+
+// Host pad buttons, independent of the guest's own pad layout.
+namespace TitleOverlayButton {
+inline constexpr uint32_t A = 1U << 0U;
+inline constexpr uint32_t B = 1U << 1U;
+inline constexpr uint32_t X = 1U << 2U;
+inline constexpr uint32_t Y = 1U << 3U;
+inline constexpr uint32_t L = 1U << 4U;
+inline constexpr uint32_t R = 1U << 5U;
+inline constexpr uint32_t ZL = 1U << 6U;
+inline constexpr uint32_t ZR = 1U << 7U;
+inline constexpr uint32_t Plus = 1U << 8U;
+inline constexpr uint32_t Minus = 1U << 9U;
+inline constexpr uint32_t Up = 1U << 10U;
+inline constexpr uint32_t Down = 1U << 11U;
+inline constexpr uint32_t Left = 1U << 12U;
+inline constexpr uint32_t Right = 1U << 13U;
+inline constexpr uint32_t Directions = Up | Down | Left | Right;
+} // namespace TitleOverlayButton
+
+struct TitleOverlayInput {
+    uint32_t Held = 0U;
+    // Rising edges of this host frame.
+    uint32_t Pressed = 0U;
+    // Rising edges plus auto-repeat while a direction stays held.
+    uint32_t Repeated = 0U;
+    // Monotonic host seconds.
+    double Seconds = 0.0;
+    // Another host interface (settings menu, picker) owns the pad this frame.
+    bool Blocked = false;
+    // The guest shows a dialogue box (where the runtime can tell).
+    bool DialogVisible = false;
+    // The runtime shows the guest's lower screen as a panel of its own (a
+    // screen the guest needs touch or its second screen for).
+    bool LowerScreenShown = false;
+};
+
+struct TitleOverlayInputResult {
+    // Guest frames are not run while true (the picture under the overlay
+    // stays, audio fades out, the guest sees no input).
+    bool HoldsGuest = false;
+    // TitleOverlayButton bits the guest must not see this frame. A swallowed
+    // button stays hidden from the guest until it is released.
+    uint32_t SwallowButtons = 0U;
+};
+
+// Direction auto-repeat: the first repeat after kFirstDelay, then every
+// kInterval, while the same direction stays held.
+class TitleOverlayRepeat {
+  public:
+    static constexpr double kFirstDelay = 0.38;
+    static constexpr double kInterval = 0.11;
+
+    // Returns the Repeated mask for this frame.
+    [[nodiscard]] uint32_t Update(uint32_t held, uint32_t pressed, double seconds) noexcept {
+        const uint32_t directions = held & TitleOverlayButton::Directions;
+        uint32_t repeated = pressed;
+        if (directions == 0U || directions != mDirections) {
+            mDirections = directions;
+            mNext = seconds + kFirstDelay;
+            return repeated;
+        }
+        if (seconds >= mNext) {
+            repeated |= directions;
+            mNext = seconds + kInterval;
+        }
+        return repeated;
+    }
+
+    void Reset() noexcept {
+        mDirections = 0U;
+        mNext = 0.0;
+    }
+
+  private:
+    uint32_t mDirections = 0U;
+    double mNext = 0.0;
+};
+
+// Hides a swallowed button from the guest until it is released, so the press
+// that closed an overlay never reaches the game.
+class TitleOverlaySwallowLatch {
+  public:
+    // `swallow` are the buttons the provider asked to hide this frame;
+    // returns every button to hide from the guest this frame.
+    [[nodiscard]] uint32_t Update(uint32_t held, uint32_t swallow) noexcept {
+        mLatched = (mLatched | swallow) & held;
+        return mLatched | swallow;
+    }
+
+    void Reset() noexcept { mLatched = 0U; }
+
+  private:
+    uint32_t mLatched = 0U;
+};
+
+enum class TitleOverlayFont : uint8_t {
+    Title,
+    Text,
+};
+
+struct TitleOverlayRect {
+    float X = 0.0F;
+    float Y = 0.0F;
+    float W = 0.0F;
+    float H = 0.0F;
+
+    [[nodiscard]] constexpr bool Valid() const noexcept { return W > 0.0F && H > 0.0F; }
+};
+
+struct TitleOverlaySize {
+    float W = 0.0F;
+    float H = 0.0F;
+};
+
+// A sub-rectangle of the guest's lower screen picture (320x240 logical
+// pixels, origin top-left) shown at `Target` (host pixels). `Round` shows it
+// through a circle inscribed in `Target`.
+struct TitleOverlayScreenRegion {
+    TitleOverlayRect Target{};
+    uint16_t SourceLeft = 0U;
+    uint16_t SourceTop = 0U;
+    uint16_t SourceRight = 320U;
+    uint16_t SourceBottom = 240U;
+    bool Round = false;
+
+    [[nodiscard]] constexpr bool Valid() const noexcept {
+        return Target.Valid() && SourceLeft < SourceRight && SourceTop < SourceBottom &&
+               SourceRight <= 320U && SourceBottom <= 240U;
+    }
+};
+
+// The drawing surface a provider gets in Draw. Colours are packed RGBA8888
+// with R in the low byte (PackRgba32). Coordinates are host pixels.
+class TitleOverlayCanvas {
+  public:
+    virtual ~TitleOverlayCanvas() = default;
+
+    [[nodiscard]] virtual float Width() const noexcept = 0;
+    [[nodiscard]] virtual float Height() const noexcept = 0;
+
+    virtual void FillRect(const TitleOverlayRect& rect, uint32_t colour, float rounding = 0.0F) = 0;
+    virtual void StrokeRect(const TitleOverlayRect& rect, uint32_t colour, float rounding = 0.0F,
+                            float thickness = 1.0F) = 0;
+    virtual void FillCircle(float cx, float cy, float radius, uint32_t colour) = 0;
+    virtual void StrokeCircle(float cx, float cy, float radius, uint32_t colour, float thickness = 1.0F) = 0;
+    virtual void FillTriangle(float ax, float ay, float bx, float by, float cx, float cy, uint32_t colour) = 0;
+
+    [[nodiscard]] virtual TitleOverlaySize MeasureText(TitleOverlayFont font, float size,
+                                                      std::string_view text) = 0;
+    // `wrapWidth` > 0 wraps at that width.
+    virtual void Text(TitleOverlayFont font, float size, float x, float y, uint32_t colour,
+                      std::string_view text, float wrapWidth = 0.0F) = 0;
+
+    // A texture registered with RegisterTitleOverlayTexture; uv in [0..1].
+    virtual void Image(uint32_t texture, const TitleOverlayRect& rect, float u0, float v0, float u1, float v1,
+                       uint32_t tint = 0xFFFFFFFFU) = 0;
+
+    // The host pad's glyph for one TitleOverlayButton bit, centred at (cx, cy).
+    virtual void ButtonGlyph(uint32_t button, float cx, float cy, float size, float alpha = 1.0F) = 0;
+
+    // Shows part of the guest's lower screen picture. It is drawn under
+    // everything else the canvas draws, so leave `Target` unpainted. At most
+    // kMaxScreenRegions per frame.
+    virtual void ScreenRegion(const TitleOverlayScreenRegion& region) = 0;
+
+    static constexpr size_t kMaxScreenRegions = 2U;
+};
+
+// All three callbacks run on the host's frame thread. Guest memory is not
+// theirs to touch: a provider reads and writes guest state from the title's
+// own game-thread callback and hands it over itself.
+struct TitleNativeOverlayProvider {
+    // Once per host frame, before the guest's input for the frame is final.
+    // What it returns applies from this frame's guest input on.
+    TitleOverlayInputResult (*HandleInput)(const TitleOverlayInput& input) noexcept = nullptr;
+    // Once per host frame inside the host interface pass (before that
+    // frame's HandleInput), while Visible says so.
+    void (*Draw)(TitleOverlayCanvas& canvas, double seconds) noexcept = nullptr;
+
+    // Whether Draw has anything to show this frame (null: always).
+    bool (*Visible)() noexcept = nullptr;
+
+    [[nodiscard]] constexpr bool Enabled() const noexcept {
+        return HandleInput != nullptr && Draw != nullptr;
+    }
+};
+
+// The guest pad (standard handheld HID bit layout, circle pad range +-156)
+// as TitleOverlayButton bits; the circle pad counts as directions.
+[[nodiscard]] constexpr uint32_t TitleOverlayButtonsFromGuestPad(uint32_t hidButtons, int32_t circleX,
+                                                                 int32_t circleY) noexcept {
+    namespace B = TitleOverlayButton;
+    constexpr int32_t kStick = 78;
+    uint32_t out = 0U;
+    if ((hidButtons & (1U << 0U)) != 0U) out |= B::A;
+    if ((hidButtons & (1U << 1U)) != 0U) out |= B::B;
+    if ((hidButtons & (1U << 2U)) != 0U) out |= B::Minus;
+    if ((hidButtons & (1U << 3U)) != 0U) out |= B::Plus;
+    if ((hidButtons & (1U << 4U)) != 0U || circleX >= kStick) out |= B::Right;
+    if ((hidButtons & (1U << 5U)) != 0U || circleX <= -kStick) out |= B::Left;
+    if ((hidButtons & (1U << 6U)) != 0U || circleY >= kStick) out |= B::Up;
+    if ((hidButtons & (1U << 7U)) != 0U || circleY <= -kStick) out |= B::Down;
+    if ((hidButtons & (1U << 8U)) != 0U) out |= B::R;
+    if ((hidButtons & (1U << 9U)) != 0U) out |= B::L;
+    if ((hidButtons & (1U << 10U)) != 0U) out |= B::X;
+    if ((hidButtons & (1U << 11U)) != 0U) out |= B::Y;
+    if ((hidButtons & (1U << 14U)) != 0U) out |= B::ZL;
+    if ((hidButtons & (1U << 15U)) != 0U) out |= B::ZR;
+    return out;
+}
+
+// The guest pad bits behind a TitleOverlayButton mask (buttons only).
+[[nodiscard]] constexpr uint32_t GuestPadMaskFromTitleOverlayButtons(uint32_t buttons) noexcept {
+    namespace B = TitleOverlayButton;
+    uint32_t out = 0U;
+    if ((buttons & B::A) != 0U) out |= 1U << 0U;
+    if ((buttons & B::B) != 0U) out |= 1U << 1U;
+    if ((buttons & B::Minus) != 0U) out |= 1U << 2U;
+    if ((buttons & B::Plus) != 0U) out |= 1U << 3U;
+    if ((buttons & B::Right) != 0U) out |= 1U << 4U;
+    if ((buttons & B::Left) != 0U) out |= 1U << 5U;
+    if ((buttons & B::Up) != 0U) out |= 1U << 6U;
+    if ((buttons & B::Down) != 0U) out |= 1U << 7U;
+    if ((buttons & B::R) != 0U) out |= 1U << 8U;
+    if ((buttons & B::L) != 0U) out |= 1U << 9U;
+    if ((buttons & B::X) != 0U) out |= 1U << 10U;
+    if ((buttons & B::Y) != 0U) out |= 1U << 11U;
+    if ((buttons & B::ZL) != 0U) out |= 1U << 14U;
+    if ((buttons & B::ZR) != 0U) out |= 1U << 15U;
+    return out;
+}
+
+// RGBA8 texture for TitleOverlayCanvas::Image. Pass the key of an earlier
+// registration to replace its pixels. Returns 0 when the host cannot show
+// images (the provider then draws without them).
+[[nodiscard]] uint32_t RegisterTitleOverlayTexture(uint32_t existingKey, std::span<const uint8_t> rgba8,
+                                                   uint32_t width, uint32_t height);
+void UnregisterTitleOverlayTexture(uint32_t key);
+
+// A file of the running title's own game data ("Dir/name.ext"), read from
+// the user's installed copy. Empty when there is none.
+[[nodiscard]] std::optional<std::vector<uint8_t>> ReadTitleGameFile(std::string_view path);
+
+struct TitleOverlayPixels {
+    uint32_t Width = 0U;
+    uint32_t Height = 0U;
+    std::vector<uint8_t> Rgba8; // Width * Height * 4, rows top to bottom
+};
+
+// One image ("timg/name.bflim") out of a layout archive ("Dir/name.arc",
+// compressed or not) of the title's game data, decoded. The archive read
+// last stays in memory until ReleaseTitleLayoutArchive, so a run of images
+// from one archive reads it once.
+[[nodiscard]] std::optional<TitleOverlayPixels> ReadTitleLayoutImage(std::string_view archivePath,
+                                                                     std::string_view imageName);
+void ReleaseTitleLayoutArchive();
+
+} // namespace StarboardCtr

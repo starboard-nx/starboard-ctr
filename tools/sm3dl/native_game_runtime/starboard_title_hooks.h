@@ -9,6 +9,7 @@
 
 #include "ctr_title_profile.h"
 #include "starboard_hd_rumble.h"
+#include "starboard_title_overlay.h"
 
 #include <array>
 #include <cstdint>
@@ -145,7 +146,7 @@ struct TitleIdentity {
 }
 
 struct SettingsMenuTheme {
-    // Packed RGBA8888 (R in low byte, A in high byte — matches IM_COL32).
+    // Packed RGBA8888 (R in low byte, A in high byte - matches IM_COL32).
     // Defaults: neutral Starboard slate-and-cyan palette with the crisp Switch
     // system font; individual game repositories override this with their own
     // themed palette.
@@ -335,6 +336,8 @@ struct TitleHooks {
     std::span<const TextureHashAlias> TextureHashAliases{};
     // Optional upload-time RGBA8 colour transform hooks for matched textures.
     TextureColorTransformHooks TextureColorTransform{};
+    // Optional native single-screen overlay (starboard_title_overlay.h).
+    TitleNativeOverlayProvider NativeOverlay{};
 };
 
 namespace detail {

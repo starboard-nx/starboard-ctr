@@ -217,6 +217,9 @@ struct PicaDisplayTransferView {
     float PresentRectY = 0.0F;
     float PresentRectWidth = 0.0F;
     float PresentRectHeight = 0.0F;
+    // > 0: the picture shows through a circle inscribed in the presentation
+    // rectangle (soft edge), blended over what is already presented.
+    float PresentRoundMask = 0.0F;
     // True when the colour target at InputPhysicalAddress will be overwritten
     // later in the same frame (e.g. a shared upper/lower VRAM colour target),
     // signalling backends to arm copy-on-write snapshot protection immediately.

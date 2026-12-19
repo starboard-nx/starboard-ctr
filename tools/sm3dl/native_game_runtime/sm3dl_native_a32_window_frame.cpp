@@ -1866,10 +1866,16 @@ bool NativeA32WindowSession::RunFrame() {
   // Asked before the input poll, so the state is the previous frame's: the
   // frame in which the menu opens still runs, the one in which it closes
   // does not.
+  // The title's native overlay (starboard_title_overlay.h): what its
+  // HandleInput answered on the previous host frame.
+  const auto &titleNativeOverlay = StarboardCtr::GetTitleHooks().NativeOverlay;
+  const double titleOverlaySeconds =
+      std::chrono::duration<double>(presentationTime.time_since_epoch()).count();
   {
     static double heldAlpha = 0.0;
     const bool menuHoldsGame =
-        Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() && !guestRefreshInterrupted;
+        (Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() || titleOverlayHoldsGuest) &&
+        !guestRefreshInterrupted;
     Sm3dlNativeGame::SetHostAudioMenuPaused(menuHoldsGame);
     if (menuHoldsGame) {
       std::string holdError;
@@ -2129,6 +2135,8 @@ bool NativeA32WindowSession::RunFrame() {
           !ovPre.ModalOpen &&
           !ovPre.CornerVisible;
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
+      widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
+          titleNativeOverlay.Enabled());
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(!ovPre.ModalOpen);
     }
   }
@@ -2210,6 +2218,9 @@ bool NativeA32WindowSession::RunFrame() {
       widescreenFilterStorage.has_value() && widescreenFilterStorage->LowerSubtitleStripActive();
   const bool subtitleStripGuiNeeded =
       subtitleStripActive || subtitleStripBackdropAlpha > 0.01F;
+  const bool titleOverlayVisible =
+      titleNativeOverlay.Enabled() && preparationScreen.Done() &&
+      (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible());
   const bool otherGuiNeeded =
       !preparationScreen.Done() ||
       width != lastGuiWidth || height != lastGuiHeight ||
@@ -2223,6 +2234,7 @@ bool NativeA32WindowSession::RunFrame() {
       dockedFocusVisual.has_value() ||
       Sm3dlNativeGame::SettingsMenuRuntime::HasActiveNotification() ||
       Fast::Sm3dl::DebugMenuOpen() ||
+      titleOverlayVisible ||
       hostGuiVisiblePre;
   prevShowMenuShortcutHint = showMenuShortcutHint;
   const bool staticHintsCandidate =
@@ -2371,6 +2383,11 @@ bool NativeA32WindowSession::RunFrame() {
         width, height, 400.0F * composer.WidescreenFactor(),
         dockedFocusVisual->Rect, composer.HintStrength(),
         dockedFocusVisual->InsetBrackets);
+  }
+  if (guiFrameActive && titleOverlayVisible) {
+    Sm3dlNativeGame::SettingsMenuRuntime::DrawTitleOverlay(width, height, titleOverlaySeconds);
+  } else {
+    Sm3dlNativeGame::SettingsMenuRuntime::ClearTitleOverlayScreenRegions();
   }
   if (guiFrameActive) {
     Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
@@ -2654,6 +2671,33 @@ bool NativeA32WindowSession::RunFrame() {
     });
   }
 #endif
+  if (titleNativeOverlay.Enabled()) {
+    const auto overlayPad =
+        inputTimeline.Enabled()
+            ? inputTimeline.Sample(frameCount, runFrameCount).Hid
+            : physicalInputFrame.Hid;
+    StarboardCtr::TitleOverlayInput overlayInput{};
+    overlayInput.Held = StarboardCtr::TitleOverlayButtonsFromGuestPad(
+        overlayPad.Buttons, overlayPad.CirclePadX, overlayPad.CirclePadY);
+    overlayInput.Pressed = overlayInput.Held & ~titleOverlayPrevHeld;
+    overlayInput.Seconds = titleOverlaySeconds;
+    overlayInput.Repeated = titleOverlayRepeat.Update(
+        overlayInput.Held, overlayInput.Pressed, overlayInput.Seconds);
+    overlayInput.Blocked =
+        hostGuiVisible || Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput() ||
+        !preparationScreen.Done();
+    overlayInput.DialogVisible =
+        widescreenFilterStorage.has_value() &&
+        (widescreenFilterStorage->UpperBottomDialogActive() ||
+         widescreenFilterStorage->UpperTopDialogActive());
+    overlayInput.LowerScreenShown = ovPreInput.ModalOpen || ovPreInput.AutoModalActive;
+    titleOverlayPrevHeld = overlayInput.Held;
+    const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
+    titleOverlayHoldsGuest = overlayResult.HoldsGuest;
+    titleOverlaySwallowHidMask = StarboardCtr::GuestPadMaskFromTitleOverlayButtons(
+        titleOverlaySwallowLatch.Update(overlayInput.Held, overlayResult.SwallowButtons));
+    physicalInputFrame.Hid.Buttons &= ~titleOverlaySwallowHidMask;
+  }
   bottomScreenOverlayInputActive = false;
   bottomScreenOverlayConsumeB = false;
   bottomScreenOverlaySyntheticTouch = false;
@@ -2713,6 +2757,9 @@ bool NativeA32WindowSession::RunFrame() {
         ((effectiveHidButtons & zrMask) != 0U);
     const bool bDown = (effectiveHidButtons & bMask) != 0U;
     const bool startDown = (effectiveHidButtons & startMask) != 0U;
+    // A title that draws this interface itself (starboard_title_overlay.h)
+    // owns these buttons: the lower screen is not opened by hand.
+    const bool manualLowerModal = !titleNativeOverlay.Enabled();
     const bool inGameplayModalMode =
         !titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot;
     bool consumeB = false;
@@ -2731,10 +2778,11 @@ bool NativeA32WindowSession::RunFrame() {
          (!titleProfile.HasLowerHudRegions() || !widescreenFilterStorage.has_value() ||
           widescreenFilterStorage->LastMatchedLowerHudMask() != 0U));
     bottomScreenOverlayTabs.ApplyRisingEdges(
-        !ovPreInput.AutoModalActive && (backDown && !bottomScreenOverlayBackWasDown),
-        !ovPreInput.AutoModalActive && allowQuickTabTrigger &&
+        manualLowerModal && !ovPreInput.AutoModalActive &&
+            (backDown && !bottomScreenOverlayBackWasDown),
+        manualLowerModal && !ovPreInput.AutoModalActive && allowQuickTabTrigger &&
             (zlDown && !bottomScreenOverlayZlWasDown),
-        !ovPreInput.AutoModalActive && allowQuickTabTrigger &&
+        manualLowerModal && !ovPreInput.AutoModalActive && allowQuickTabTrigger &&
             (zrDown && !bottomScreenOverlayZrWasDown),
         bDown && !bottomScreenOverlayBWasDown,
         titleProfile.OverlayZlTab,
@@ -2744,7 +2792,7 @@ bool NativeA32WindowSession::RunFrame() {
         bottomScreenManualToggled,
         !ovPreInput.UseCenteredLayout,
         titleProfile.OverlayStartOpensModal && inGameplayModalMode && !ovPreInput.AutoModalActive,
-        startDown && !bottomScreenOverlayStartWasDown,
+        manualLowerModal && startDown && !bottomScreenOverlayStartWasDown,
         titleProfile.HasLowerHudRegions() && inGameplayModalMode && !ovPreInput.AutoModalActive,
         &consumeB,
         backOpensBaseModal);
@@ -2837,6 +2885,8 @@ bool NativeA32WindowSession::RunFrame() {
           !ovPostInput.ModalOpen &&
           !ovPostInput.CornerVisible;
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
+      widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
+          titleNativeOverlay.Enabled());
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(!ovPostInput.ModalOpen);
     }
     // Consume Minus/Select when overlay toggle is owned by BottomScreenCenteredOverlay.
@@ -4930,6 +4980,8 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
            singleScreenComposerStorage->Scene() ==
                Sm3dlNativeGame::CtrSingleScreenScene::Map),
       &reserveItemShortcutState);
+  // Buttons the title's native overlay took this frame never reach the game.
+  inputFrame.Hid.Buttons &= ~titleOverlaySwallowHidMask;
   if (inputTimeline.Enabled() && bottomScreenOverlayInputActive) {
     inputFrame.Hid.Buttons &=
         ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Select);
@@ -6619,8 +6671,15 @@ void NativeA32WindowSession::PresentVisualFrame(
         !guiFrameActiveThisFrame;
     const bool presentModalNow =
         ovPresent.ModalOpen && !skipUnframedSwitchModalFrame;
+    const auto &titleNativeOverlay = StarboardCtr::GetTitleHooks().NativeOverlay;
+    const auto titleOverlayRegions =
+        Sm3dlNativeGame::SettingsMenuRuntime::TitleOverlayScreenRegions();
+    const bool titleOverlayWantsLowerScreen =
+        !titleOverlayRegions.empty() ||
+        (titleNativeOverlay.Enabled() &&
+         (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible()));
     const bool bottomDisplayNeeded =
-        ovPresent.ModalOpen || ovPresent.CornerVisible;
+        ovPresent.ModalOpen || ovPresent.CornerVisible || titleOverlayWantsLowerScreen;
     const float upperLogicalW =
         widescreenFilterStorage.has_value()
             ? 400.0F * widescreenFilterStorage->WidescreenFactor()
@@ -7570,6 +7629,82 @@ void NativeA32WindowSession::PresentVisualFrame(
                     api.SetViewport(0, 0, static_cast<int>(winWidth),
                                     static_cast<int>(winHeight));
                   }
+                }
+              });
+        }
+      }
+    }
+
+    // Parts of the lower screen the title's native overlay shows
+    // (starboard_title_overlay.h), under the host interface.
+    static std::optional<std::pair<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission, uint32_t>>
+        lastTitleOverlayBottomTransfer;
+    static std::optional<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission>
+        lastExecutedTitleOverlayBottomTransfer;
+    if (!titleOverlayRegions.empty() && bottomFramebuffer.has_value()) {
+      uint32_t matchedRegionAddress = 0U;
+      auto regionBottom = findBottomTransfer(&matchedRegionAddress);
+      std::optional<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission> chosenBottom;
+      if (regionBottom != displayTransfersByOutput.end()) {
+        chosenBottom = regionBottom->second;
+        lastTitleOverlayBottomTransfer = {*chosenBottom, matchedRegionAddress};
+      } else if (lastTitleOverlayBottomTransfer.has_value()) {
+        chosenBottom = lastTitleOverlayBottomTransfer->first;
+        matchedRegionAddress = lastTitleOverlayBottomTransfer->second;
+      }
+      if (chosenBottom.has_value()) {
+        for (const auto &region : titleOverlayRegions) {
+          auto regionTransfer = *chosenBottom;
+          Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(
+              regionTransfer, matchedRegionAddress, 240U, 320U);
+          Sm3dlNativeGame::ApplyCornerMinimapScanoutCrop(
+              regionTransfer, region.SourceLeft, region.SourceTop,
+              region.SourceRight, region.SourceBottom);
+          NormalizedPresentRect regionRect{};
+          regionRect.X = region.Target.X / static_cast<float>(guestFrameBeginWidth);
+          regionRect.Y = region.Target.Y / static_cast<float>(guestFrameBeginHeight);
+          regionRect.W = region.Target.W / static_cast<float>(guestFrameBeginWidth);
+          regionRect.H = region.Target.H / static_cast<float>(guestFrameBeginHeight);
+          ApplyPresentRect(regionTransfer, regionRect);
+          regionTransfer.PresentRoundMask = region.Round ? 1.0F : 0.0F;
+          renderStream.Submit(
+              [&, regionSelection = std::move(regionTransfer)]() mutable {
+                if (rendererFrameSkipped) {
+                  return;
+                }
+                auto executed =
+                    picaPresentationScheduler.LatestSnapshotCompletion(
+                        regionSelection, presentationRenderTargetNamespace);
+                if (!executed.has_value() &&
+                    lastExecutedTitleOverlayBottomTransfer.has_value()) {
+                  auto fallback = *lastExecutedTitleOverlayBottomTransfer;
+                  fallback.ScanoutCropX = regionSelection.ScanoutCropX;
+                  fallback.ScanoutCropY = regionSelection.ScanoutCropY;
+                  fallback.ScanoutCropWidth = regionSelection.ScanoutCropWidth;
+                  fallback.ScanoutCropHeight = regionSelection.ScanoutCropHeight;
+                  fallback.PresentRectX = regionSelection.PresentRectX;
+                  fallback.PresentRectY = regionSelection.PresentRectY;
+                  fallback.PresentRectWidth = regionSelection.PresentRectWidth;
+                  fallback.PresentRectHeight = regionSelection.PresentRectHeight;
+                  fallback.PresentRoundMask = regionSelection.PresentRoundMask;
+                  executed = picaPresentationScheduler.LatestSnapshotCompletion(
+                      fallback, presentationRenderTargetNamespace);
+                  if (executed.has_value()) {
+                    regionSelection = std::move(fallback);
+                  }
+                }
+                if (!executed.has_value()) {
+                  return;
+                }
+                regionSelection.CompletionId = *executed;
+                lastExecutedTitleOverlayBottomTransfer = regionSelection;
+                if (!picaPresentationScheduler.PresentExisting(
+                        api, regionSelection,
+                        presentationRenderTargetNamespace, &renderError,
+                        Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay)) {
+                  throw std::runtime_error(
+                      "title overlay lower-screen region presentation "
+                      "failed: " + renderError);
                 }
               });
         }

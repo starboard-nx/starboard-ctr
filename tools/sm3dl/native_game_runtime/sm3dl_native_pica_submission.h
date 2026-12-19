@@ -503,6 +503,9 @@ struct Sm3dlPicaDisplayTransferSubmission {
     float PresentRectY = 0.0F;
     float PresentRectWidth = 0.0F;
     float PresentRectHeight = 0.0F;
+    // > 0: the picture shows through a circle inscribed in the presentation
+    // rectangle (soft edge), blended over what is already presented.
+    float PresentRoundMask = 0.0F;
 };
 
 struct Sm3dlPicaMemoryFillSubmission {
@@ -686,6 +689,13 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         mNextDrawBottomScrimHeightFrac = heightFrac;
         mNextDrawOverrideMask |= kOverrideBottomScrim;
     }
+    // Redirects the next submitted draw to write into a different physical
+    // colour target address (used when preserving a secondary screen into a
+    // dedicated target while lifting HUD widgets onto a shared primary target).
+    void SetNextDrawColorTarget(uint32_t colorPhysicalAddress) noexcept {
+        mNextDrawColorTarget = colorPhysicalAddress;
+        mNextDrawOverrideMask |= kOverrideColorTarget;
+    }
     // The next submitted draw reuses this already-decoded state (produced by
     // the single-screen composer from the exact same registers and Indexed
     // flag) instead of running DecodeSm3dlPicaDrawState a second time.
@@ -697,6 +707,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // the guest already had one for it (a transfer the single-screen composer
     // withheld and then submitted after all). Covers exactly one call.
     void SetNextDisplayTransferSilent() noexcept { mNextDisplayTransferSilent = true; }
+    // Overrides the source physical address of the next display transfer
+    // (paired with SetNextDrawColorTarget when preserving a secondary screen
+    // into a dedicated target). Covers exactly one call.
+    void SetNextDisplayTransferInputPhysical(uint32_t inputPhysicalAddress) noexcept {
+        mNextDisplayTransferInputPhysical = inputPhysicalAddress;
+    }
     // The next memory fill command does not queue the clear of the buffer that
     // starts at this guest address. The queue holds that clear instead and
     // queues the interrupt it would have raised, so the guest sees the fill
@@ -709,6 +725,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool HasHeldColorFill() const;
     void DiscardHeldColorFill();
     void RestoreHeldColorFill();
+    void RedirectHeldColorFill(uint32_t newStartPhysicalAddress);
     [[nodiscard]] bool LeanCapture() const noexcept { return mLeanCapture; }
     // Always counted, cumulative (logs/perf.txt): time inside the draw
     // submissions (the guest's GX command, on the guest thread) and the bytes
@@ -1000,12 +1017,14 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     static constexpr uint16_t kOverrideProjectionRows = 1U << 8U;
     static constexpr uint16_t kOverrideBlendDim = 1U << 9U;
     static constexpr uint16_t kOverrideBottomScrim = 1U << 10U;
+    static constexpr uint16_t kOverrideColorTarget = 1U << 11U;
     static constexpr uint16_t kOverrideUniformMask =
         kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents |
         kOverrideProjectionRows;
     static constexpr uint16_t kOverrideStateMask =
         kOverrideViewport | kOverrideTargetClip | kOverrideFlatRows |
-        kOverrideWidescreen | kOverrideBlendDim | kOverrideBottomScrim;
+        kOverrideWidescreen | kOverrideBlendDim | kOverrideBottomScrim |
+        kOverrideColorTarget;
 
     Sm3dlPicaPhysicalMemoryView mMemory;
     mutable std::mutex mQueueMutex;
@@ -1063,8 +1082,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     std::array<float, 4> mNextDrawBlendDim{1.0F, 1.0F, 1.0F, 1.0F};
     float mNextDrawBottomScrimAlpha = 0.0F;
     float mNextDrawBottomScrimHeightFrac = 0.0F;
+    uint32_t mNextDrawColorTarget = 0U;
     const Sm3dlPicaDecodedDrawState* mNextDrawDecodedState = nullptr;
     bool mNextDisplayTransferSilent = false;
+    uint32_t mNextDisplayTransferInputPhysical = 0U;
     std::optional<uint32_t> mHoldFillGuestStart;
     std::optional<Sm3dlPicaMemoryFillSubmission> mHeldColorFill;
     bool mRuntimeProfilingEnabled = false;

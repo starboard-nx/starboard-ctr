@@ -3,6 +3,7 @@
 #include "ctr_gateway_cheats.h"
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_game_language.h"
+#include "starboard_title_overlay.h"
 
 #include <span>
 
@@ -231,6 +232,12 @@ struct BottomScreenModalChromeSpec {
 };
 
 void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);
+// The title's native overlay (starboard_title_overlay.h), drawn under the
+// rest of the host interface. The lower-screen regions it asked for stay
+// readable until the next call.
+void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds);
+void ClearTitleOverlayScreenRegions();
+[[nodiscard]] std::span<const StarboardCtr::TitleOverlayScreenRegion> TitleOverlayScreenRegions();
 void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha = 1.0F);
 void DrawQuickTapPromptPill(const char* keyLabel, const char* actionLabel,
                             uint32_t windowWidth, uint32_t windowHeight,

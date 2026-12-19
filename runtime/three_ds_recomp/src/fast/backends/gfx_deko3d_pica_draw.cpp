@@ -61,6 +61,7 @@ constexpr uint64_t kScanoutVertexKey = 0xDE0C3D5CA0000001ULL;
 constexpr uint64_t kScanoutFragmentKey = 0xDE0C3D5CA0000002ULL;
 constexpr uint64_t kDepthOnlyFragmentKey = 0xDE0C3D5CA0000003ULL;
 constexpr uint64_t kScanoutFxaaFragmentKey = 0xDE0C3D5CA0000004ULL;
+constexpr uint64_t kScanoutRoundFragmentKey = 0xDE0C3D5CA0000006ULL;
 
 std::optional<std::string> ReadFirstLine(const std::string& path) {
     std::ifstream file(path);
@@ -245,6 +246,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
     mScanoutFxaaFragment =
         mShaders.Embedded(kScanoutFxaaFragmentKey, std::span<const uint8_t>(kScanoutFxaaFragmentDksh));
     mDepthOnlyFragment = mShaders.Embedded(kDepthOnlyFragmentKey, std::span<const uint8_t>(kDepthOnlyFragmentDksh));
+    mScanoutRoundFragment =
+        mShaders.Embedded(kScanoutRoundFragmentKey, std::span<const uint8_t>(kScanoutRoundFragmentDksh));
     Deko3d::Log("pica: scanout shaders %s (fxaa %s, configured %d), cull invert %d, flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
                 mScanoutFxaaFragment != nullptr ? "ready" : "MISSING", mFxaa ? 1 : 0,
@@ -1800,6 +1803,9 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const bool pip =
         transfer.PresentationMode == GfxNativePicaPresentationMode::PictureInPicture || pipTopRight;
     const bool centeredOverlay = transfer.PresentationMode == GfxNativePicaPresentationMode::CenteredOverlay;
+    // Shown through a circle (PresentRoundMask): blended, never the frame's base.
+    const bool roundMask = transfer.PresentRoundMask > 0.0F && mScanoutRoundFragment != nullptr &&
+                           (pip || centeredOverlay);
     const bool hasCrop =
         transfer.ScanoutCropWidth > 0U && transfer.ScanoutCropHeight > 0U &&
         static_cast<uint32_t>(transfer.ScanoutCropX) + transfer.ScanoutCropWidth <= plan.OutputWidth &&
@@ -1869,7 +1875,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     dkCmdBufBindDepthStencilState(cmd, &depthStencil);
     DkColorState colorState;
     dkColorStateDefaults(&colorState);
-    if (overlay) {
+    if (overlay || roundMask) {
         dkColorStateSetBlendEnable(&colorState, 0, true);
         DkBlendState blend;
         dkBlendStateDefaults(&blend);
@@ -1890,15 +1896,22 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     if (params.Cpu == nullptr) {
         return;
     }
-    const PicaScanoutUvParams uvParams = PlanPicaScanoutUv(
+    PicaScanoutUvParams uvParams = PlanPicaScanoutUv(
         plan.Flip, display.ContentWidth, display.ContentHeight, display.AllocWidth, display.AllocHeight,
         plan.OutputWidth, plan.OutputHeight, transfer.ScanoutCropX, transfer.ScanoutCropY,
         transfer.ScanoutCropWidth, transfer.ScanoutCropHeight);
+    if (roundMask) {
+        // Soft edge about two window pixels wide (scanout_round_fsh.glsl).
+        uvParams.Reserved = 4.0F / static_cast<float>(std::max(8, std::min(placement.Viewport.Width,
+                                                                          placement.Viewport.Height)));
+    }
     std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
     const bool fxaaEnabled = !overlay && !pip && !centeredOverlay && display.Saw3dDraws && !display.FxaaApplied &&
                              mScanoutFxaaFragment != nullptr &&
                              (mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa));
-    const DkShader* shaders[] = {mScanoutVertex, fxaaEnabled ? mScanoutFxaaFragment : mScanoutFragment};
+    const DkShader* shaders[] = {mScanoutVertex, roundMask     ? mScanoutRoundFragment
+                                                 : fxaaEnabled ? mScanoutFxaaFragment
+                                                               : mScanoutFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(display.ImageSlot, mLinearClampSampler));

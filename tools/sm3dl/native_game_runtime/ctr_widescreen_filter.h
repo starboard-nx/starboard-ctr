@@ -2825,6 +2825,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mLowerHudComposeEnabled.store(enabled, std::memory_order_relaxed);
     }
 
+    // When true alongside LowerHudCompose, non-HUD lower-screen draws are
+    // redirected into a dedicated colour target and transferred silently ahead
+    // of the withheld upper transfer so native overlays (e.g. a live minimap
+    // or map page) always sample up-to-date lower-screen contents without
+    // clobbering the shared primary target.
+    void SetPreserveLowerScreenDuringCompose(bool enabled) noexcept {
+        mPreserveLowerScreenDuringCompose.store(enabled, std::memory_order_relaxed);
+    }
+
     void SetUpperHudRegions(const CtrTitleProfile::UpperHudRegion* regions, size_t count) noexcept {
         mUpperHudRegionCount = 0U;
         if (regions != nullptr) {
@@ -3252,6 +3261,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 ReleaseWithheldUpperTransfer(error);
             }
             mComposingLowerPass = false;
+            mComposedLowerScratchDrawn = false;
             mSkippingRightEye = false;
             mRightEyeSkipInputAddr = 0U;
             ++mUpperTransfersThisFrame;
@@ -3428,6 +3438,21 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mHeldFillActive = false;
             }
             if (mWithheldUpperTransfer.has_value()) {
+                if (mComposedLowerScratchDrawn) {
+                    mComposedLowerScratchDrawn = false;
+                    const auto guestInputPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
+                    const uint32_t inputOffset =
+                        (guestInputPhys.has_value() && *guestInputPhys >= mComposedColorPhys)
+                            ? (*guestInputPhys - mComposedColorPhys)
+                            : 0U;
+                    mQueue.SetNextDisplayTransferSilent();
+                    mQueue.SetNextDisplayTransferInputPhysical(
+                        kComposedLowerScratchColorPhys + inputOffset);
+                    bool ignoredLowerDeferred = false;
+                    bool ignoredLowerSuppressed = false;
+                    (void)mQueue.SubmitDisplayTransfer(transfer, &ignoredLowerDeferred, error,
+                                                       &ignoredLowerSuppressed);
+                }
                 const Sm3dlPicaDisplayTransfer upper = *mWithheldUpperTransfer;
                 mWithheldUpperTransfer.reset();
                 mComposingLowerPass = false;
@@ -3436,6 +3461,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 return mQueue.SubmitDisplayTransfer(upper, deferredToGpu, error, cpuCopySuppressed);
             }
             mComposingLowerPass = false;
+            mComposedLowerScratchDrawn = false;
             mEmittedSubtitleScrimThisPass = false;
         }
         return mQueue.SubmitDisplayTransfer(transfer, deferredToGpu, error, cpuCopySuppressed);
@@ -3733,7 +3759,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             const bool composingThisDraw =
                 mWithheldUpperTransfer.has_value() && colorPhys == mComposedColorPhys;
             if (composingThisDraw && mHeldFillActive) {
-                mQueue.DiscardHeldColorFill();
+                if (mPreserveLowerScreenDuringCompose.load(std::memory_order_relaxed) &&
+                    ActiveSubtitleStripRule() == nullptr) {
+                    mQueue.RedirectHeldColorFill(kComposedLowerScratchColorPhys);
+                    mComposedLowerScratchDrawn = true;
+                } else {
+                    mQueue.DiscardHeldColorFill();
+                }
                 mHeldFillActive = false;
                 mComposingLowerPass = true;
             }
@@ -3941,6 +3973,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         return true;
                     }
                     if (matched == nullptr) {
+                        if (mPreserveLowerScreenDuringCompose.load(std::memory_order_relaxed)) {
+                            mQueue.SetNextDrawColorTarget(kComposedLowerScratchColorPhys);
+                            if (mWideFactor > 1.0F && fbH == 400U) {
+                                mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                            }
+                            mComposedLowerScratchDrawn = true;
+                            return true;
+                        }
                         ++mStats.DroppedLowerHudDraws;
                         return false;
                     }
@@ -4873,7 +4913,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::array<CtrTitleProfile::LowerHudRegion, CtrTitleProfile::kMaxLowerHudRegions> mLowerHudRegions{};
     uint8_t mLowerHudRegionCount = 0U;
     uint32_t mLowerHudMinLowerDraws = 0U;
+    static constexpr uint32_t kComposedLowerScratchColorPhys = 0x18600000U;
     std::atomic<bool> mLowerHudComposeEnabled{false};
+    std::atomic<bool> mPreserveLowerScreenDuringCompose{false};
     std::array<CtrTitleProfile::UpperHudRegion, CtrTitleProfile::kMaxUpperHudRegions> mUpperHudRegions{};
     uint8_t mUpperHudRegionCount = 0U;
     std::atomic<bool> mUpperHudRelocateEnabled{true};
@@ -4905,6 +4947,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint32_t mComposedColorPhys = 0U;
     bool mHeldFillActive = false;
     bool mComposingLowerPass = false;
+    bool mComposedLowerScratchDrawn = false;
     bool mEmittedSubtitleScrimThisPass = false;
     float mSubtitleScrimFade = 0.0F;
     bool mSkippingRightEye = false;

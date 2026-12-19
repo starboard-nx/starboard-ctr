@@ -4,6 +4,7 @@
 // runtime summary. Methods: sm3dl_native_a32_window.cpp (driver and guest-run helpers), _setup.cpp,
 // _frame.cpp (frame loop and renderer side) and _savestate.cpp.
 
+#include "starboard_title_overlay.h"
 #include "sm3dl_native_input_latency.h"
 #include "sm3dl_native_pair_cadence.h"
 #include "three_ds_sdl_controller.h"
@@ -883,6 +884,13 @@ private:
   int bottomScreenStyleLast = -1;
   Sm3dlNativeGame::CtrCenteredOverlayTabController bottomScreenOverlayTabs{};
   bool bottomScreenOverlayInputActive = false;
+  // The title's native overlay (starboard_title_overlay.h): what its
+  // HandleInput answered on the latest host frame.
+  bool titleOverlayHoldsGuest = false;
+  uint32_t titleOverlaySwallowHidMask = 0U;
+  uint32_t titleOverlayPrevHeld = 0U;
+  StarboardCtr::TitleOverlayRepeat titleOverlayRepeat{};
+  StarboardCtr::TitleOverlaySwallowLatch titleOverlaySwallowLatch{};
   bool bottomScreenOverlayConsumeB = false;
   bool bottomScreenOverlaySyntheticTouch = false;
   uint16_t bottomScreenOverlaySyntheticTouchX = 0U;

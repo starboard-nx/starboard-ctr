@@ -5,6 +5,7 @@
 #endif
 
 #include "ctr_game_font.h"
+#include "ctr_layout_image.h"
 #include "ctr_single_screen.h"
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
@@ -415,6 +416,19 @@ struct ScriptStep {
     std::string Action;
 };
 
+// Where the running title's game data is (Init), for ReadTitleGameFile.
+struct TitleGameDataLocation {
+    std::mutex Mutex;
+    std::filesystem::path Image;
+    uint64_t Offset = 0U;
+    uint64_t Size = 0U;
+};
+
+TitleGameDataLocation& TitleGameData() noexcept {
+    static TitleGameDataLocation* location = new TitleGameDataLocation();
+    return *location;
+}
+
 struct GameFonts {
     ImFont* Title = nullptr; // MarioFont32: the game's big outlined letters
     ImFont* Text = nullptr;  // MessageFont18 (with the letters it lacks from MessageFont14)
@@ -581,6 +595,10 @@ struct State {
     double GpuMs = 0.0;
     std::chrono::steady_clock::time_point LastSample{};
     GameFonts Fonts;
+    // The lower-screen regions the title overlay asked for in its last Draw.
+    std::array<StarboardCtr::TitleOverlayScreenRegion, StarboardCtr::TitleOverlayCanvas::kMaxScreenRegions>
+        TitleOverlayRegions{};
+    size_t TitleOverlayRegionCount = 0U;
     struct MenuUiAnim {
         bool Active = false;
         size_t LastCategory = 0;
@@ -7025,6 +7043,12 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     State& state = Get();
     if (state.Initialised) return;
     state.Initialised = true;
+    {
+        std::lock_guard<std::mutex> lock(TitleGameData().Mutex);
+        TitleGameData().Image = romfsImage;
+        TitleGameData().Offset = romfsOffset;
+        TitleGameData().Size = romfsSize;
+    }
 #if defined(__SWITCH__)
     state.DockedMode = (appletGetOperationMode() == AppletOperationMode_Console);
 #else
@@ -8676,6 +8700,137 @@ void SetDockedMode(bool docked) {
     BumpLiveDisplayRevision(state);
 }
 
+namespace {
+
+// TitleOverlayCanvas over the host interface's background draw list: under
+// the settings menu, toasts and hints, over the game picture.
+class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
+  public:
+    ImGuiTitleOverlayCanvas(State& state, float width, float height)
+        : mState(state), mList(ImGui::GetBackgroundDrawList()), mWidth(width), mHeight(height) {}
+
+    [[nodiscard]] float Width() const noexcept override { return mWidth; }
+    [[nodiscard]] float Height() const noexcept override { return mHeight; }
+
+    void FillRect(const StarboardCtr::TitleOverlayRect& rect, uint32_t colour, float rounding) override {
+        if (!rect.Valid()) return;
+        mList->AddRectFilled(ImVec2(rect.X, rect.Y), ImVec2(rect.X + rect.W, rect.Y + rect.H), colour, rounding);
+    }
+    void StrokeRect(const StarboardCtr::TitleOverlayRect& rect, uint32_t colour, float rounding,
+                    float thickness) override {
+        if (!rect.Valid()) return;
+        mList->AddRect(ImVec2(rect.X, rect.Y), ImVec2(rect.X + rect.W, rect.Y + rect.H), colour, rounding, 0,
+                       thickness);
+    }
+    void FillCircle(float cx, float cy, float radius, uint32_t colour) override {
+        if (radius > 0.0F) mList->AddCircleFilled(ImVec2(cx, cy), radius, colour, 48);
+    }
+    void StrokeCircle(float cx, float cy, float radius, uint32_t colour, float thickness) override {
+        if (radius > 0.0F) mList->AddCircle(ImVec2(cx, cy), radius, colour, 64, thickness);
+    }
+    void FillTriangle(float ax, float ay, float bx, float by, float cx, float cy, uint32_t colour) override {
+        mList->AddTriangleFilled(ImVec2(ax, ay), ImVec2(bx, by), ImVec2(cx, cy), colour);
+    }
+
+    [[nodiscard]] StarboardCtr::TitleOverlaySize MeasureText(StarboardCtr::TitleOverlayFont font, float size,
+                                                             std::string_view text) override {
+        ImFont* used = Font(font, size);
+        if (used == nullptr || text.empty()) return {0.0F, size};
+        const ImVec2 measured = used->CalcTextSizeA(size, 1.0e9F, 0.0F, text.data(), text.data() + text.size());
+        return {measured.x, measured.y};
+    }
+    void Text(StarboardCtr::TitleOverlayFont font, float size, float x, float y, uint32_t colour,
+              std::string_view text, float wrapWidth) override {
+        ImFont* used = Font(font, size);
+        if (used == nullptr || text.empty()) return;
+        mList->AddText(used, size, ImVec2(std::round(x), std::round(y)), colour, text.data(),
+                       text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
+    }
+
+    void Image(uint32_t texture, const StarboardCtr::TitleOverlayRect& rect, float u0, float v0, float u1,
+               float v1, uint32_t tint) override {
+        if (texture == 0U || !rect.Valid()) return;
+        mList->AddImage((ImTextureID)(uintptr_t)texture, ImVec2(rect.X, rect.Y),
+                        ImVec2(rect.X + rect.W, rect.Y + rect.H), ImVec2(u0, v0), ImVec2(u1, v1), tint);
+    }
+
+    void ButtonGlyph(uint32_t button, float cx, float cy, float size, float alpha) override {
+        namespace B = StarboardCtr::TitleOverlayButton;
+        const ImU32 bg = ScaleAlpha(IM_COL32(255, 255, 255, 255), alpha);
+        const ImU32 ink = ScaleAlpha(IM_COL32(36, 30, 24, 255), alpha);
+        const ImVec2 centre(std::round(cx), std::round(cy));
+        const char* round = button == B::A ? "A" : button == B::B ? "B" : button == B::X ? "X"
+                            : button == B::Y ? "Y" : button == B::Plus ? "+" : button == B::Minus ? "-" : nullptr;
+        if (round != nullptr) {
+            DrawButtonBadge(mList, mState.Fonts, centre, size, round, bg, ink);
+            return;
+        }
+        const char* cap = button == B::L ? "L" : button == B::R ? "R" : button == B::ZL ? "ZL"
+                          : button == B::ZR ? "ZR" : nullptr;
+        if (cap != nullptr) {
+            DrawWideCapBadge(mList, mState.Fonts, centre, size, cap, bg, ink);
+            return;
+        }
+        // Directions: a round badge with an arrow head.
+        const float r = size * 0.46F;
+        mList->AddCircleFilled(centre, r, bg, 28);
+        mList->AddCircle(centre, r - std::max(1.5F, size * 0.075F) * 0.35F, ink, 28, std::max(1.5F, size * 0.075F));
+        const float a = r * 0.5F;
+        float dx = 0.0F;
+        float dy = 0.0F;
+        if (button == B::Up) dy = -1.0F;
+        else if (button == B::Down) dy = 1.0F;
+        else if (button == B::Left) dx = -1.0F;
+        else if (button == B::Right) dx = 1.0F;
+        else return;
+        const ImVec2 tip(centre.x + dx * a, centre.y + dy * a);
+        const ImVec2 left(centre.x - dx * a * 0.6F - dy * a, centre.y - dy * a * 0.6F - dx * a);
+        const ImVec2 right(centre.x - dx * a * 0.6F + dy * a, centre.y - dy * a * 0.6F + dx * a);
+        mList->AddTriangleFilled(tip, left, right, ink);
+    }
+
+    void ScreenRegion(const StarboardCtr::TitleOverlayScreenRegion& region) override {
+        if (!region.Valid() || mState.TitleOverlayRegionCount >= mState.TitleOverlayRegions.size()) return;
+        mState.TitleOverlayRegions[mState.TitleOverlayRegionCount++] = region;
+    }
+
+  private:
+    [[nodiscard]] ImFont* Font(StarboardCtr::TitleOverlayFont font, float size) const {
+        const GameFonts& fonts = mState.Fonts;
+        if (font == StarboardCtr::TitleOverlayFont::Title) {
+            if (fonts.Title != nullptr) return fonts.Title;
+            if (fonts.Text != nullptr) return fonts.Text;
+        }
+        ImFont* body = BodyFont(fonts, size);
+        return body != nullptr ? body : ImGui::GetFont();
+    }
+
+    State& mState;
+    ImDrawList* mList;
+    float mWidth;
+    float mHeight;
+};
+
+} // namespace
+
+void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds) {
+    State& state = Get();
+    state.TitleOverlayRegionCount = 0U;
+    const auto& provider = StarboardCtr::GetTitleHooks().NativeOverlay;
+    if (!provider.Enabled() || width == 0U || height == 0U) return;
+    ImGuiTitleOverlayCanvas canvas(state, static_cast<float>(width), static_cast<float>(height));
+    provider.Draw(canvas, seconds);
+}
+
+void ClearTitleOverlayScreenRegions() {
+    Get().TitleOverlayRegionCount = 0U;
+}
+
+std::span<const StarboardCtr::TitleOverlayScreenRegion> TitleOverlayScreenRegions() {
+    const State& state = Get();
+    return {state.TitleOverlayRegions.data(), state.TitleOverlayRegionCount};
+}
+
 void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha) {
     if (w <= 0.0F || h <= 0.0F) {
         return;
@@ -9510,3 +9665,94 @@ void Shutdown() {
 }
 
 } // namespace Sm3dlNativeGame::SettingsMenuRuntime
+
+namespace StarboardCtr {
+
+uint32_t RegisterTitleOverlayTexture(uint32_t existingKey, std::span<const uint8_t> rgba8, uint32_t width,
+                                     uint32_t height) {
+    if (width == 0U || height == 0U || rgba8.size() < static_cast<size_t>(width) * height * 4U) {
+        return 0U;
+    }
+    return Fast::Deko3dRegisterImGuiRgba8Texture(existingKey, rgba8.data(), width, height);
+}
+
+void UnregisterTitleOverlayTexture(uint32_t key) {
+    if (key != 0U) {
+        Fast::Deko3dUnregisterImGuiTexture(key);
+    }
+}
+
+std::optional<std::vector<uint8_t>> ReadTitleGameFile(std::string_view path) {
+    std::filesystem::path image;
+    uint64_t offset = 0U;
+    uint64_t size = 0U;
+    {
+        auto& location = Sm3dlNativeGame::SettingsMenuRuntime::TitleGameData();
+        std::lock_guard<std::mutex> lock(location.Mutex);
+        image = location.Image;
+        offset = location.Offset;
+        size = location.Size;
+    }
+    if (image.empty() || path.empty()) {
+        return std::nullopt;
+    }
+    return Sm3dlNativeGame::ReadCtrRomFsFile(image, offset, size, path);
+}
+
+namespace {
+
+struct TitleLayoutArchiveCache {
+    std::mutex Mutex;
+    std::string Path;
+    std::vector<uint8_t> Archive;
+};
+
+TitleLayoutArchiveCache& TitleLayoutArchive() noexcept {
+    static TitleLayoutArchiveCache* cache = new TitleLayoutArchiveCache();
+    return *cache;
+}
+
+} // namespace
+
+std::optional<TitleOverlayPixels> ReadTitleLayoutImage(std::string_view archivePath,
+                                                       std::string_view imageName) {
+    auto& cache = TitleLayoutArchive();
+    std::lock_guard<std::mutex> lock(cache.Mutex);
+    if (cache.Path != archivePath || cache.Archive.empty()) {
+        cache.Path.clear();
+        cache.Archive.clear();
+        const auto packed = ReadTitleGameFile(archivePath);
+        if (!packed.has_value()) {
+            return std::nullopt;
+        }
+        auto archive = Sm3dlNativeGame::DecompressCtrYaz0(*packed);
+        if (!archive.has_value() || archive->empty()) {
+            return std::nullopt;
+        }
+        cache.Archive = std::move(*archive);
+        cache.Path.assign(archivePath);
+    }
+    const auto file = Sm3dlNativeGame::FindCtrSarcFile(cache.Archive, imageName);
+    if (!file.has_value()) {
+        return std::nullopt;
+    }
+    auto image = Sm3dlNativeGame::DecodeCtrLayoutImage(*file);
+    if (!image.has_value()) {
+        return std::nullopt;
+    }
+    TitleOverlayPixels pixels;
+    pixels.Width = image->Width;
+    pixels.Height = image->Height;
+    pixels.Rgba8 = std::move(image->Rgba8);
+    return pixels;
+}
+
+void ReleaseTitleLayoutArchive() {
+    auto& cache = TitleLayoutArchive();
+    std::lock_guard<std::mutex> lock(cache.Mutex);
+    cache.Path.clear();
+    cache.Archive.clear();
+    cache.Archive.shrink_to_fit();
+}
+
+} // namespace StarboardCtr

@@ -2088,6 +2088,9 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
             om.Blend.DestinationAlpha = Sm3dlPicaBlendFactor::One;
             om.Blend.ConstantColor = mNextDrawBlendDim;
         }
+        if ((overrideMask & kOverrideColorTarget) != 0U && mNextDrawColorTarget != 0U) {
+            submission.State.Framebuffer.ColorPhysicalAddress = mNextDrawColorTarget;
+        }
     }
     if (mRuntimeProfilingEnabled) {
         mRuntimeProfile.DecodeNanoseconds +=
@@ -2260,7 +2263,12 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDisplayTransfer(
     }
     const bool silent = mNextDisplayTransferSilent;
     mNextDisplayTransferSilent = false;
-    const auto inputPhysical = mMemory.TranslateGuest(transfer.InputAddress, 1U);
+    const uint32_t inputPhysicalOverride = mNextDisplayTransferInputPhysical;
+    mNextDisplayTransferInputPhysical = 0U;
+    const std::optional<uint32_t> inputPhysical =
+        inputPhysicalOverride != 0U
+            ? std::optional<uint32_t>(inputPhysicalOverride)
+            : mMemory.TranslateGuest(transfer.InputAddress, 1U);
     Sm3dlPicaTextureCopyPlan copyPlan;
     std::vector<RawCopySpan> rawCopyDestinations;
     if (transfer.TextureCopyBytes != 0U) {
@@ -2299,7 +2307,8 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDisplayTransfer(
             rawCopyDestinations.push_back({*destinationPhysical, span.Size});
         }
     }
-    if (mDeferGpuBackedDisplayTransfers && inputPhysical.has_value() &&
+    if (mDeferGpuBackedDisplayTransfers && inputPhysicalOverride == 0U &&
+        inputPhysical.has_value() &&
         mInvalidatedColorRenderTargets.contains(*inputPhysical) && transfer.TextureCopyBytes == 0U) {
         const auto outputPhysical =
             mMemory.TranslateGuest(transfer.OutputAddress, 1U);
@@ -2513,6 +2522,29 @@ void Sm3dlNativePicaSubmissionQueue::RestoreHeldColorFill() {
         mHasPending.store(true, std::memory_order_release);
     }
     mHeldColorFill.reset();
+}
+
+void Sm3dlNativePicaSubmissionQueue::RedirectHeldColorFill(
+    uint32_t newStartPhysicalAddress) {
+    std::lock_guard guard(mQueueMutex);
+    if (!mHeldColorFill.has_value()) {
+        return;
+    }
+    auto fill = *mHeldColorFill;
+    mHeldColorFill.reset();
+    const uint32_t length =
+        fill.EndPhysicalAddress >= fill.StartPhysicalAddress
+            ? (fill.EndPhysicalAddress - fill.StartPhysicalAddress)
+            : 0U;
+    fill.BeforeDrawSubmissionId = mNextSubmissionId;
+    fill.StartPhysicalAddress = newStartPhysicalAddress;
+    fill.EndPhysicalAddress = newStartPhysicalAddress + length;
+    {
+        std::lock_guard pendingGuard(mPendingMutex);
+        MoveStagedDrawsToPendingLocked();
+        mPendingMemoryFills.push_back(fill);
+        mHasPending.store(true, std::memory_order_release);
+    }
 }
 
 bool Sm3dlNativePicaSubmissionQueue::SubmitInterruptAfterGpuWork(

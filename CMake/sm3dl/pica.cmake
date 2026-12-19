@@ -370,6 +370,19 @@ add_executable(ctr_game_font_tests EXCLUDE_FROM_ALL
 target_compile_features(ctr_game_font_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(ctr_game_font_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
+# Layout image decoder (FLIM: icons and interface art in layout archives).
+add_executable(ctr_layout_image_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/ctr_layout_image_tests.cpp
+    tools/sm3dl/native_game_runtime/ctr_layout_image.cpp)
+target_compile_features(ctr_layout_image_tests PRIVATE cxx_std_20)
+sm3dl_target_defaults(ctr_layout_image_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
+# Title overlay input helpers (starboard_title_overlay.h).
+add_executable(starboard_title_overlay_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/starboard_title_overlay_tests.cpp)
+target_compile_features(starboard_title_overlay_tests PRIVATE cxx_std_20)
+sm3dl_target_defaults(starboard_title_overlay_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
 add_executable(sm3dl_debug_menu_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_debug_menu_tests.cpp)
 target_link_libraries(sm3dl_debug_menu_tests PRIVATE sm3dl_renderer_contracts)
