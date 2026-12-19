@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <utility>
+#include <vector>
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #elif defined(__SSE2__)
@@ -203,7 +205,7 @@ void Source::MixIntoReference(QuadFrame32& dest, std::size_t intermediate_mix_id
     }
 }
 
-nlohmann::json Source::CaptureState() const {
+nlohmann::json Source::CaptureState(bool binaryCurrentBuffer) const {
     const auto captureBuffer = [](const Buffer& buffer) {
         return nlohmann::json{
             {"physical_address", buffer.physical_address},
@@ -219,6 +221,25 @@ nlohmann::json Source::CaptureState() const {
             {"play_position", buffer.play_position},
             {"has_played", buffer.has_played},
         };
+    };
+    const auto captureCurrentBuffer =
+        [binaryCurrentBuffer](const AudioInterp::StereoBuffer16& buffer) -> nlohmann::json {
+        if (!binaryCurrentBuffer) {
+            return buffer.CopyRemaining();
+        }
+        const auto remaining = buffer.Remaining();
+        nlohmann::json::binary_t packed;
+        packed.resize(remaining.size() * 4U);
+        for (std::size_t i = 0; i < remaining.size(); ++i) {
+            const uint16_t left = static_cast<uint16_t>(remaining[i][0]);
+            const uint16_t right = static_cast<uint16_t>(remaining[i][1]);
+            const std::size_t off = i * 4U;
+            packed[off + 0U] = static_cast<uint8_t>(left & 0xFFU);
+            packed[off + 1U] = static_cast<uint8_t>((left >> 8U) & 0xFFU);
+            packed[off + 2U] = static_cast<uint8_t>(right & 0xFFU);
+            packed[off + 3U] = static_cast<uint8_t>((right >> 8U) & 0xFFU);
+        }
+        return nlohmann::json::binary(std::move(packed));
     };
     const auto captureSourceState = [&](const SourceState& sourceState) {
         nlohmann::json queue = nlohmann::json::array();
@@ -238,7 +259,7 @@ nlohmann::json Source::CaptureState() const {
             {"current_sample_number", sourceState.current_sample_number},
             {"current_buffer_physical_address",
              sourceState.current_buffer_physical_address},
-            {"current_buffer", sourceState.current_buffer.CopyRemaining()},
+            {"current_buffer", captureCurrentBuffer(sourceState.current_buffer)},
             {"buffer_update", sourceState.buffer_update},
             {"last_buffer_id", sourceState.last_buffer_id},
             {"current_buffer_id", sourceState.current_buffer_id},
@@ -349,9 +370,19 @@ bool Source::RestoreState(const nlohmann::json& snapshot,
             const auto& queue = encoded.at("input_queue");
             const auto& currentBuffer = encoded.at("current_buffer");
             if (!queue.is_array() ||
-                queue.size() > kMaximumSerializedSourceBuffers ||
-                !currentBuffer.is_array() ||
-                currentBuffer.size() > kMaximumSerializedSourceSamples) {
+                queue.size() > kMaximumSerializedSourceBuffers) {
+                SetStateError(error, "HLE source state exceeds size limits");
+                return false;
+            }
+            if (currentBuffer.is_binary()) {
+                const auto& packed = currentBuffer.get_binary();
+                if ((packed.size() % 4U) != 0U ||
+                    (packed.size() / 4U) > kMaximumSerializedSourceSamples) {
+                    SetStateError(error, "HLE source binary buffer exceeds size limits");
+                    return false;
+                }
+            } else if (!currentBuffer.is_array() ||
+                       currentBuffer.size() > kMaximumSerializedSourceSamples) {
                 SetStateError(error, "HLE source state exceeds size limits");
                 return false;
             }
@@ -371,8 +402,24 @@ bool Source::RestoreState(const nlohmann::json& snapshot,
                 encoded.at("current_sample_number").get<u32>();
             restored.current_buffer_physical_address =
                 encoded.at("current_buffer_physical_address").get<PAddr>();
-            restored.current_buffer =
-                currentBuffer.get<AudioCore::StereoBuffer16>();
+            if (currentBuffer.is_binary()) {
+                const auto& packed = currentBuffer.get_binary();
+                const std::size_t sampleCount = packed.size() / 4U;
+                auto* dst = restored.current_buffer.Overwrite(sampleCount);
+                for (std::size_t i = 0; i < sampleCount; ++i) {
+                    const std::size_t off = i * 4U;
+                    const uint16_t left =
+                        static_cast<uint16_t>(packed[off + 0U]) |
+                        (static_cast<uint16_t>(packed[off + 1U]) << 8U);
+                    const uint16_t right =
+                        static_cast<uint16_t>(packed[off + 2U]) |
+                        (static_cast<uint16_t>(packed[off + 3U]) << 8U);
+                    dst[i] = {static_cast<s16>(left), static_cast<s16>(right)};
+                }
+            } else {
+                restored.current_buffer =
+                    currentBuffer.get<AudioCore::StereoBuffer16>();
+            }
             restored.buffer_update = encoded.at("buffer_update").get<bool>();
             restored.last_buffer_id = encoded.at("last_buffer_id").get<u16>();
             restored.current_buffer_id =

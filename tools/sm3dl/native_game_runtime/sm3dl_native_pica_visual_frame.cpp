@@ -590,25 +590,37 @@ bool FlatBlendEnabled() {
 // to still be one element in motion. The anchors are a whole unit apart
 // (-1 left, 0 centre, +1 right), so a draw paired with one of another anchor
 // is far outside this; an eased glide between two anchors (the Course Clear
-// tally moving the timer and the coin counter to the centre) moves a
-// fraction of it per step.
-constexpr float kMaximumGlideCanvasShiftStep = 0.25F;
+// tally moving the timer and the coin counter to the centre) moves up to ~0.35
+// of it per step at peak ease velocity while keeping the same sign.
+constexpr float kMaximumGlideCanvasShiftStep = 0.45F;
 
 bool CompatibleFlatWidePlacement(const Sm3dlPicaViewportState& previous,
                                  const Sm3dlPicaViewportState& current) noexcept {
     const float canvasShiftStep = std::fabs(previous.WideCanvasShift - current.WideCanvasShift);
-    if (!(canvasShiftStep <= 1.0e-3F) &&
-        !(previous.WidePlacement == current.WidePlacement && canvasShiftStep <= kMaximumGlideCanvasShiftStep)) {
+    const bool sameCanvasShift = canvasShiftStep <= 1.0e-3F;
+    const bool activelyGliding =
+        !sameCanvasShift &&
+        previous.WidePlacement == current.WidePlacement &&
+        canvasShiftStep <= kMaximumGlideCanvasShiftStep &&
+        (previous.WideCanvasShift * current.WideCanvasShift) >= -1.0e-3F;
+    if (!sameCanvasShift && !activelyGliding) {
         return false;
     }
     // Refuse cross-pairing 2D draws rendered through disjoint viewports (e.g.
     // an unmoved full-screen glyph vs a compact relocated HUD counter, or left
-    // vs right HUD anchors when WideCanvasShift is 0). Smooth HUD glides (such
-    // as Course Clear tally) move at most a few pixels per step.
-    if (std::abs(static_cast<int>(previous.CornerX) - static_cast<int>(current.CornerX)) > 32 ||
-        std::abs(static_cast<int>(previous.CornerY) - static_cast<int>(current.CornerY)) > 32 ||
-        std::fabs(previous.HalfWidth - current.HalfWidth) > 24.0F ||
-        std::fabs(previous.HalfHeight - current.HalfHeight) > 24.0F) {
+    // vs right HUD anchors when WideCanvasShift is 0). During an active HUD
+    // glide (Course Clear coin/timer tally), the compact coin counter changes
+    // scale from 0.435..0.58 to 1.0 while crossing to the centre, moving up to
+    // ~63 px in rotated CornerY and ~34 px in HalfHeight at the peak 30 Hz
+    // ease step.
+    const int maxCornerX = activelyGliding ? 48 : 32;
+    const int maxCornerY = activelyGliding ? 80 : 32;
+    const float maxHalfWidth = activelyGliding ? 40.0F : 24.0F;
+    const float maxHalfHeight = activelyGliding ? 56.0F : 24.0F;
+    if (std::abs(static_cast<int>(previous.CornerX) - static_cast<int>(current.CornerX)) > maxCornerX ||
+        std::abs(static_cast<int>(previous.CornerY) - static_cast<int>(current.CornerY)) > maxCornerY ||
+        std::fabs(previous.HalfWidth - current.HalfWidth) > maxHalfWidth ||
+        std::fabs(previous.HalfHeight - current.HalfHeight) > maxHalfHeight) {
         return false;
     }
     if (previous.WidePlacement == current.WidePlacement) {

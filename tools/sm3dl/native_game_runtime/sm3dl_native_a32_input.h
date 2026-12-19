@@ -461,6 +461,42 @@ inline void ApplyCrouchJumpBuffer(NativeA32InputFrame& frame,
     }
 }
 
+// Keeps CrouchJumpBufferState coherent when a late mid-refresh pad poll updates
+// the current refresh's button mask after ApplyCrouchJumpBuffer already ran for
+// this refresh. Never increments state.Refresh. Returns any jump bits masked
+// out so the caller can lock them across sub-frame HID samples as well.
+inline uint32_t ReconcileLateCrouchJumpBuffer(uint32_t& buttons,
+                                              CrouchJumpBufferState& state,
+                                              bool allowed) noexcept {
+    const uint32_t crouchMask = NativeA32HidButtonMask(NativeA32HidButton::L) |
+                                NativeA32HidButtonMask(NativeA32HidButton::R);
+    const uint32_t jumpMask = NativeA32HidButtonMask(NativeA32HidButton::A) |
+                              NativeA32HidButtonMask(NativeA32HidButton::B);
+    const bool crouch = (buttons & crouchMask) != 0U;
+    if (crouch && !state.CrouchHeld) {
+        state.CrouchRoseAt = state.Refresh;
+    }
+    state.CrouchHeld = crouch;
+    const uint32_t jump = buttons & jumpMask;
+    const uint32_t rose = jump & ~state.JumpPrevious;
+    state.JumpPrevious = jump;
+    if (!allowed) {
+        return 0U;
+    }
+    if (rose != 0U && state.Waiting == 0U && crouch &&
+        state.Refresh - state.CrouchRoseAt < 2U) {
+        state.Waiting = rose;
+        state.ReleaseAt = state.CrouchRoseAt + 2U;
+        ++state.Buffered;
+    }
+    if (state.Waiting != 0U && state.Refresh < state.ReleaseAt) {
+        const uint32_t suppressed = buttons & state.Waiting;
+        buttons &= ~state.Waiting;
+        return suppressed;
+    }
+    return 0U;
+}
+
 struct NativeA32InputDiagnostics {
     uint32_t SampledFrameCount = 0;
     uint32_t ScriptedFrameCount = 0;

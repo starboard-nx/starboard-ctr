@@ -3994,7 +3994,12 @@ int main() {
     //  0: eased glide (shift -1.0 -> -0.875, corner +4/+6, size -4) -> all of
     //     it lands half way in the in-between frame.
     //  1: a draw paired across two anchors (shift -1 -> 0) -> current.
-    //  2: a glide faster than one element moves (shift step 0.4) -> current.
+    //  2: a glide faster than one element moves (shift step 0.55) -> current.
+    //  3: peak Normal-HUD coin counter ease step (shift -1.0 -> -0.72,
+    //     dCornerY=-44, dHalfH=+26) -> lands half way.
+    //  4: peak Small-HUD coin counter ease step (shift -1.0 -> -0.68,
+    //     dCornerY=-62, dHalfH=+34) -> lands half way.
+    //  5: opposite-sign shift within 0.45 (-0.2 -> +0.2, step 0.4) -> current.
     {
         const auto makeTallyDigit = [&](uint64_t sub, uint64_t key, float tx, int16_t cornerX, int16_t cornerY,
                                         float halfW, float halfH, float wideShift) {
@@ -4029,12 +4034,18 @@ int main() {
         f0.Draws.push_back(makeTallyDigit(2U, 9962U, 340.0F, 10, 20, 120.0F, 124.0F, -1.0F));
         f1.Draws.push_back(makeTallyDigit(12U, 9962U, 344.0F, 14, 26, 116.0F, 120.0F, 0.0F));
         f0.Draws.push_back(makeTallyDigit(3U, 9963U, 340.0F, 10, 20, 120.0F, 124.0F, -1.0F));
-        f1.Draws.push_back(makeTallyDigit(13U, 9963U, 344.0F, 14, 26, 116.0F, 120.0F, -0.6F));
+        f1.Draws.push_back(makeTallyDigit(13U, 9963U, 344.0F, 14, 26, 116.0F, 120.0F, -0.45F));
+        f0.Draws.push_back(makeTallyDigit(4U, 9964U, 340.0F, 120, 160, 72.0F, 116.0F, -1.0F));
+        f1.Draws.push_back(makeTallyDigit(14U, 9964U, 344.0F, 100, 116, 86.0F, 142.0F, -0.72F));
+        f0.Draws.push_back(makeTallyDigit(5U, 9965U, 340.0F, 140, 190, 56.0F, 88.0F, -1.0F));
+        f1.Draws.push_back(makeTallyDigit(15U, 9965U, 344.0F, 112, 128, 76.0F, 122.0F, -0.68F));
+        f0.Draws.push_back(makeTallyDigit(6U, 9966U, 340.0F, 10, 20, 120.0F, 124.0F, -0.2F));
+        f1.Draws.push_back(makeTallyDigit(16U, 9966U, 344.0F, 14, 26, 116.0F, 120.0F, 0.2F));
 
         Sm3dlPicaVisualTransitionStats stats;
         Sm3dlPicaVisualFrameViewSample sample;
         const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
-                        sample.Draws.size() == 3U;
+                        sample.Draws.size() == 6U;
         const auto rowW = [&](size_t idx) {
             return sample.Draws[idx].VertexUniforms.has_value()
                        ? sample.Draws[idx].VertexUniforms->Floats[4][3]
@@ -4056,8 +4067,24 @@ int main() {
               "v0.3.1 Course Clear tally: corner, size and canvas shift land half way");
         Check(ok && Near(rowW(1), 344.0F) && placedAtCurrent(1, 0.0F),
               "v0.3.1 Course Clear tally: a pair across two anchors snaps to current");
-        Check(ok && Near(rowW(2), 344.0F) && placedAtCurrent(2, -0.6F),
+        Check(ok && Near(rowW(2), 344.0F) && placedAtCurrent(2, -0.45F),
               "v0.3.1 Course Clear tally: a canvas shift step past one element's glide snaps to current");
+        Check(ok && Near(rowW(3), 342.0F) && sample.Draws[3].Viewport.has_value() &&
+                  sample.Draws[3].Viewport->CornerX == 110 &&
+                  sample.Draws[3].Viewport->CornerY == 138 &&
+                  Near(sample.Draws[3].Viewport->HalfWidth, 79.0F) &&
+                  Near(sample.Draws[3].Viewport->HalfHeight, 129.0F) &&
+                  Near(sample.Draws[3].Viewport->WideCanvasShift, -0.86F),
+              "v0.3.1 Course Clear tally: Normal-HUD peak coin counter glide lands half way");
+        Check(ok && Near(rowW(4), 342.0F) && sample.Draws[4].Viewport.has_value() &&
+                  sample.Draws[4].Viewport->CornerX == 126 &&
+                  sample.Draws[4].Viewport->CornerY == 159 &&
+                  Near(sample.Draws[4].Viewport->HalfWidth, 66.0F) &&
+                  Near(sample.Draws[4].Viewport->HalfHeight, 105.0F) &&
+                  Near(sample.Draws[4].Viewport->WideCanvasShift, -0.84F),
+              "v0.3.1 Course Clear tally: Small-HUD peak coin counter glide lands half way");
+        Check(ok && Near(rowW(5), 344.0F) && placedAtCurrent(5, 0.2F),
+              "v0.3.1 Course Clear tally: opposite-sign shift across centre snaps to current");
     }
 
     // RC7 stencil raycast-height snap guard:

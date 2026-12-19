@@ -71,7 +71,7 @@ public:
     /// Sm3dl test-only reference: original 4-channel MixInto loop.
     void MixIntoReference(QuadFrame32& dest, std::size_t intermediate_mix_id) const;
 
-    nlohmann::json CaptureState() const;
+    nlohmann::json CaptureState(bool binaryCurrentBuffer = false) const;
     bool RestoreState(const nlohmann::json& snapshot,
                       std::string* error = nullptr);
 

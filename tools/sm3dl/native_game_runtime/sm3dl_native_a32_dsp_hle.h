@@ -74,7 +74,7 @@ class NativeA32DspHle {
                       std::vector<int16_t>& interleavedStereo,
                       std::string* error = nullptr);
 
-    nlohmann::json CaptureState() const;
+    nlohmann::json CaptureState(bool binaryCurrentBuffer = false) const;
     bool RestoreState(const nlohmann::json& state,
                       std::string* error = nullptr);
 

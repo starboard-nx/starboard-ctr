@@ -2416,6 +2416,74 @@ int main(int argc, char** argv) {
                         MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 15U) == gb(GB::DpadDown),
                     "Switch Npad button bit mapping mismatch");
         }
+
+        // 7. ReconcileLateCrouchJumpBuffer: late mid-refresh crouch+jump edges
+        //    must not bypass ApplyCrouchJumpBuffer into a normal jump, and must
+        //    never drop a quick jump tap released before ReleaseAt.
+        {
+            const uint32_t lBtn = NativeA32HidButtonMask(NativeA32HidButton::L);
+            const uint32_t aBtn = NativeA32HidButtonMask(NativeA32HidButton::A);
+            // Case A: simultaneous late crouch + jump on refresh 1 -> jump held
+            // back on refresh 1 and 2, delivered on refresh 3 even if released.
+            {
+                CrouchJumpBufferState cj{};
+                NativeA32InputFrame f{};
+                ApplyCrouchJumpBuffer(f, cj, true); // Refresh 1: idle
+                uint32_t late = lBtn | aBtn;
+                const uint32_t suppressed = ReconcileLateCrouchJumpBuffer(late, cj, true);
+                Require(suppressed == aBtn && late == lBtn && cj.CrouchHeld && cj.CrouchRoseAt == 1U &&
+                            cj.Waiting == aBtn && cj.ReleaseAt == 3U && cj.Buffered == 1U,
+                        "late simultaneous crouch+jump must suppress jump and arm buffer on refresh 1");
+                f.Hid.Buttons = lBtn; // Refresh 2: player released jump quickly, still crouching
+                ApplyCrouchJumpBuffer(f, cj, true);
+                Require(f.Hid.Buttons == lBtn, "buffered jump must still wait on refresh 2");
+                f.Hid.Buttons = lBtn; // Refresh 3: ReleaseAt reached -> forced jump delivered
+                ApplyCrouchJumpBuffer(f, cj, true);
+                Require(f.Hid.Buttons == (lBtn | aBtn),
+                        "buffered quick jump tap must fire on refresh 3");
+            }
+            // Case B: late crouch-only on refresh 1, then jump on refresh 2 ->
+            // jump buffered until refresh 3.
+            {
+                CrouchJumpBufferState cj{};
+                NativeA32InputFrame f{};
+                ApplyCrouchJumpBuffer(f, cj, true); // Refresh 1: idle
+                uint32_t late = lBtn;
+                Require(ReconcileLateCrouchJumpBuffer(late, cj, true) == 0U && late == lBtn &&
+                            cj.CrouchHeld && cj.CrouchRoseAt == 1U,
+                        "late crouch-only must record CrouchRoseAt without suppressing");
+                f.Hid.Buttons = lBtn | aBtn; // Refresh 2
+                ApplyCrouchJumpBuffer(f, cj, true);
+                Require(f.Hid.Buttons == lBtn,
+                        "jump on refresh 2 after late refresh-1 crouch must wait until refresh 3");
+                f.Hid.Buttons = lBtn | aBtn; // Refresh 3
+                ApplyCrouchJumpBuffer(f, cj, true);
+                Require(f.Hid.Buttons == (lBtn | aBtn),
+                        "jump must release on refresh 3");
+            }
+            // Case C: already crouching for >= 2 refreshes -> late jump fires immediately.
+            {
+                CrouchJumpBufferState cj{};
+                NativeA32InputFrame f{};
+                f.Hid.Buttons = lBtn;
+                ApplyCrouchJumpBuffer(f, cj, true); // Refresh 1: crouch rises
+                ApplyCrouchJumpBuffer(f, cj, true); // Refresh 2
+                ApplyCrouchJumpBuffer(f, cj, true); // Refresh 3
+                uint32_t late = lBtn | aBtn;
+                Require(ReconcileLateCrouchJumpBuffer(late, cj, true) == 0U &&
+                            late == (lBtn | aBtn) && cj.Buffered == 0U,
+                        "late jump while already crouching >= 2 refreshes must pass immediately");
+            }
+            // Case D: normal late jump without crouch -> fires immediately.
+            {
+                CrouchJumpBufferState cj{};
+                NativeA32InputFrame f{};
+                ApplyCrouchJumpBuffer(f, cj, true);
+                uint32_t late = aBtn;
+                Require(ReconcileLateCrouchJumpBuffer(late, cj, true) == 0U && late == aBtn,
+                        "normal late jump without crouch must pass immediately");
+            }
+        }
     }
 
     std::error_code ignored;

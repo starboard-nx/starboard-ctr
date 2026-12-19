@@ -210,6 +210,7 @@ FrameDelaySessionState gFrameDelayState{};
 struct StepInputTransformTracking {
   bool Valid = false;
   bool MirrorZlZr = false;
+  bool CrouchJumpBufferActive = false;
   uint32_t LockedBitsMask = 0U;
 };
 
@@ -2682,12 +2683,6 @@ bool NativeA32WindowSession::RunFrame() {
                          lowerScreenCenteredOverlay ? &activeOverlayLayoutPre : nullptr,
                          upperScreenLogicalW,
                          upperScreenLogicalH);
-  if (Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
-    using Button = Sm3dlNativeGame::NativeA32HidButton;
-    physicalInputFrame.Hid.Buttons &=
-        ~(Sm3dlNativeGame::NativeA32HidButtonMask(Button::L) |
-          Sm3dlNativeGame::NativeA32HidButtonMask(Button::R));
-  }
   if (guestRefreshesDue == 0U && singleScreenComposerStorage.has_value() &&
       !hostGuiVisible && !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput()) {
     const auto touchScene = singleScreenComposerStorage->Scene();
@@ -5252,12 +5247,6 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
   if (mirrorZlZr) {
     Sm3dlNativeGame::MirrorZlZrToShoulders(inputFrame);
   }
-  if (Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
-    using Button = Sm3dlNativeGame::NativeA32HidButton;
-    inputFrame.Hid.Buttons &=
-        ~(Sm3dlNativeGame::NativeA32HidButtonMask(Button::L) |
-          Sm3dlNativeGame::NativeA32HidButtonMask(Button::R));
-  }
   // Title demo parallax: the 3D slider at 1 while the title is shown, so the
   // game draws its right-eye pass with a stereo offset (ctr_single_screen.h).
   // The game takes the slider when a scene sets up its camera, and the title
@@ -5396,13 +5385,15 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
     return value == nullptr || value[0] != '0';
 #endif
   }();
+  const bool crouchJumpCourseAllowed =
+      titleProfile.CrouchJumpBuffer && crouchJumpBuffer &&
+      singleScreenComposerStorage.has_value() &&
+      singleScreenComposerStorage->Scene() ==
+          Sm3dlNativeGame::CtrSingleScreenScene::Course;
   if (titleProfile.CrouchJumpBuffer && crouchJumpBuffer) {
     const uint64_t bufferedBefore = crouchJumpBufferState.Buffered;
     Sm3dlNativeGame::ApplyCrouchJumpBuffer(
-        inputFrame, crouchJumpBufferState,
-        singleScreenComposerStorage.has_value() &&
-            singleScreenComposerStorage->Scene() ==
-                Sm3dlNativeGame::CtrSingleScreenScene::Course);
+        inputFrame, crouchJumpBufferState, crouchJumpCourseAllowed);
     static const bool crouchJumpLog =
         std::getenv("SM3DL_CROUCH_JUMP_LOG") != nullptr;
     if (crouchJumpLog && crouchJumpBufferState.Buffered != bufferedBefore) {
@@ -5417,6 +5408,18 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
         (edgeRuntime.LastDeliveredButtons ^ inputFrame.Hid.Buttons) |
         Sm3dlNativeGame::NativeA32HidButtonMask(
             Sm3dlNativeGame::NativeA32HidButton::Start);
+    if (crouchJumpCourseAllowed &&
+        (crouchJumpBufferState.Waiting != 0U ||
+         (crouchJumpBufferState.CrouchHeld &&
+          (crouchJumpBufferState.Refresh - crouchJumpBufferState.CrouchRoseAt) < 2U))) {
+      // Keep late mid-step pad refresh from injecting A/B into the same 30 Hz
+      // guest step where crouch just rose, which would turn a long jump into a
+      // normal jump.
+      lockedBits |= Sm3dlNativeGame::NativeA32HidButtonMask(
+                        Sm3dlNativeGame::NativeA32HidButton::A) |
+                    Sm3dlNativeGame::NativeA32HidButtonMask(
+                        Sm3dlNativeGame::NativeA32HidButton::B);
+    }
     if (bottomScreenOverlayInputActive) {
       lockedBits |= Sm3dlNativeGame::NativeA32HidButtonMask(
           Sm3dlNativeGame::NativeA32HidButton::Select);
@@ -5437,6 +5440,7 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
         !inputTimeline.Enabled() &&
         !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput();
     gStepInputTransform.MirrorZlZr = mirrorZlZr;
+    gStepInputTransform.CrouchJumpBufferActive = crouchJumpCourseAllowed;
     gStepInputTransform.LockedBitsMask = lockedBits;
   }
   inputDiagnostics.Observe(inputFrame);
@@ -5502,12 +5506,25 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       const uint32_t mutableMask =
           edgeRuntime.LastEligibleMask & ~gStepInputTransform.LockedBitsMask;
       if (mutableMask != 0U) {
-        inputFrame.Hid.Buttons =
+        uint32_t nextButtons =
             (inputFrame.Hid.Buttons & ~mutableMask) |
             (freshResolved & mutableMask);
         if (gStepInputTransform.MirrorZlZr) {
-          Sm3dlNativeGame::MirrorZlZrToShoulders(inputFrame);
+          nextButtons = ApplyZlZrMirrorMask(nextButtons);
         }
+        // Keep CrouchJumpBufferState coherent when the late clock refresh brings
+        // in fresh crouch/jump edges on this same refresh, so simultaneous crouch
+        // + jump never bypasses ApplyCrouchJumpBuffer into a normal jump.
+        if (gStepInputTransform.CrouchJumpBufferActive) {
+          const uint32_t suppressedJump =
+              Sm3dlNativeGame::ReconcileLateCrouchJumpBuffer(
+                  nextButtons, crouchJumpBufferState, true);
+          if (suppressedJump != 0U) {
+            edgeRuntime.LastDeliveredButtons &= ~suppressedJump;
+            gStepInputTransform.LockedBitsMask |= suppressedJump;
+          }
+        }
+        inputFrame.Hid.Buttons = nextButtons;
         gCurrentStepPollTime = std::chrono::steady_clock::now();
       }
     }
@@ -5516,11 +5533,19 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
   if (liveInputActive) {
     const uint32_t mutableMask =
         edgeRuntime.LastEligibleMask & ~gStepInputTransform.LockedBitsMask;
+    const uint32_t repressEligibleMask =
+        ThreeDsRecomp::Input::kStandardHidButtonMask |
+        (gStepInputTransform.MirrorZlZr
+             ? (Sm3dlNativeGame::NativeA32HidButtonMask(
+                    Sm3dlNativeGame::NativeA32HidButton::Zl) |
+                Sm3dlNativeGame::NativeA32HidButtonMask(
+                    Sm3dlNativeGame::NativeA32HidButton::Zr))
+             : 0U);
     const uint32_t rawRepress =
         edgeRuntime.Latch.PendingRePressMask(
             edgeRuntime.LastRawPhysicalButtons,
             edgeRuntime.LastEligibleMask) &
-        mutableMask & ThreeDsRecomp::Input::kStandardHidButtonMask;
+        mutableMask & repressEligibleMask;
     if (rawRepress != 0U) {
       const auto hidProfile = hostServices.HidRuntimeProfile();
       const uint64_t nowTicks = hostServices.SystemTicks();
@@ -5538,41 +5563,30 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       }
     }
   }
-  if (Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
-    using Button = Sm3dlNativeGame::NativeA32HidButton;
-    inputFrame.Hid.Buttons &=
-        ~(Sm3dlNativeGame::NativeA32HidButtonMask(Button::L) |
-          Sm3dlNativeGame::NativeA32HidButtonMask(Button::R));
-  }
+  const uint32_t subStepRepressClearMask =
+      gStepInputTransform.MirrorZlZr ? ApplyZlZrMirrorMask(subStepRepressMask)
+                                     : subStepRepressMask;
   std::array<uint32_t, Sm3dlNativeGame::FifoEdgeExtractResult::kMaxSubFrameSamples>
       sanitizedSubFrame{};
   std::span<const uint32_t> subFrameSpan{};
   if (liveInputActive && edgeRuntime.SubFrameCount > 0U) {
     const size_t count =
         std::min(edgeRuntime.SubFrameCount, sanitizedSubFrame.size());
-    const bool suppressLrSub =
-        Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons();
-    const uint32_t suppressLrMask =
-        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::L) |
-        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::R);
     for (size_t i = 0U; i < count; ++i) {
       uint32_t sub = edgeRuntime.SubFrameButtons[i];
       if (gStepInputTransform.MirrorZlZr) {
         sub = ApplyZlZrMirrorMask(sub);
       }
-      if (suppressLrSub) {
-        sub &= ~suppressLrMask;
-      }
       sub = (sub & ~gStepInputTransform.LockedBitsMask) |
             (inputFrame.Hid.Buttons & gStepInputTransform.LockedBitsMask);
-      if (subStepRepressMask != 0U) {
-        sub &= ~subStepRepressMask;
+      if (subStepRepressClearMask != 0U) {
+        sub &= ~subStepRepressClearMask;
       }
       sanitizedSubFrame[i] = sub;
     }
     subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), count);
-  } else if (subStepRepressMask != 0U) {
-    sanitizedSubFrame[0] = inputFrame.Hid.Buttons & ~subStepRepressMask;
+  } else if (subStepRepressClearMask != 0U) {
+    sanitizedSubFrame[0] = inputFrame.Hid.Buttons & ~subStepRepressClearMask;
     subFrameSpan = std::span<const uint32_t>(sanitizedSubFrame.data(), 1U);
   }
   edgeRuntime.SubFrameCount = 0U;

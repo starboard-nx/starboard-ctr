@@ -42,6 +42,9 @@
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
 
 namespace Sm3dlNativeGame {
 namespace {
@@ -629,6 +632,9 @@ struct AsyncSavestateManager {
     std::string LastError;
     std::atomic<bool> Active{false};
     std::atomic<bool> CompletedPending{false};
+#if defined(__SWITCH__)
+    Handle WorkerHandle = INVALID_HANDLE;
+#endif
 
     [[nodiscard]] bool IsPending() const noexcept {
         return Active.load(std::memory_order_acquire);
@@ -641,7 +647,20 @@ struct AsyncSavestateManager {
     bool Join(std::string* error) noexcept {
         std::scoped_lock lifeLock(LifecycleMutex);
         if (Worker.joinable()) {
+#if defined(__SWITCH__)
+            // Boost the background worker to game-thread priority while we
+            // synchronously wait for it so a queued save never priority-inverts
+            // behind render/GX/pre-prep workers during load or shutdown.
+            {
+                std::scoped_lock statusLock(StatusMutex);
+                if (WorkerHandle != INVALID_HANDLE) {
+                    (void)svcSetThreadPriority(WorkerHandle, 0x2C);
+                }
+            }
+#endif
+            HangWatch::Advance();
             Worker.join();
+            HangWatch::Advance();
         }
         std::scoped_lock statusLock(StatusMutex);
         if (!LastSuccess && error != nullptr && error->empty()) {
@@ -656,7 +675,17 @@ struct AsyncSavestateManager {
     void Launch(std::function<bool(std::string*)> task) {
         std::scoped_lock lifeLock(LifecycleMutex);
         if (Worker.joinable()) {
+#if defined(__SWITCH__)
+            {
+                std::scoped_lock statusLock(StatusMutex);
+                if (WorkerHandle != INVALID_HANDLE) {
+                    (void)svcSetThreadPriority(WorkerHandle, 0x2C);
+                }
+            }
+#endif
+            HangWatch::Advance();
             Worker.join();
+            HangWatch::Advance();
         }
         {
             std::scoped_lock statusLock(StatusMutex);
@@ -666,6 +695,19 @@ struct AsyncSavestateManager {
         CompletedPending.store(false, std::memory_order_release);
         Active.store(true, std::memory_order_release);
         Worker = std::thread([this, task = std::move(task)]() mutable {
+#if defined(__SWITCH__)
+            // Allow Horizon to schedule async zstd compression and SD writes
+            // across all three application cores (including Core 0's idle
+            // headroom) at priority 0x39, strictly below game (0x2C), render
+            // (0x2D), PICA plan (0x2E), and audio (0x2A).
+            const Handle self = threadGetCurHandle();
+            (void)svcSetThreadCoreMask(self, -1, 0x7U);
+            (void)svcSetThreadPriority(self, 0x39);
+            {
+                std::scoped_lock statusLock(StatusMutex);
+                WorkerHandle = self;
+            }
+#endif
             std::string workerError;
             bool ok = false;
             try {
@@ -679,6 +721,9 @@ struct AsyncSavestateManager {
             }
             {
                 std::scoped_lock statusLock(StatusMutex);
+#if defined(__SWITCH__)
+                WorkerHandle = INVALID_HANDLE;
+#endif
                 LastSuccess = ok;
                 LastError = std::move(workerError);
             }
@@ -1919,7 +1964,7 @@ bool BuildSavestateDocument(
             {"ctr_host", host.CaptureState()},
             {"pica_frontend", picaFrontend.CaptureState()},
             {"pica_submission", submissionQueue.CaptureState()},
-            {"dsp_hle", dspHle.CaptureState()},
+            {"dsp_hle", dspHle.CaptureState(/*binaryCurrentBuffer=*/true)},
         };
         if (runtime.HostSettingsAvailable) {
             auto settings = nlohmann::json::parse(
@@ -2513,18 +2558,14 @@ struct CapturedV4SavestateSnapshot {
     std::vector<CapturedV4RegionSnapshot> Regions;
 };
 
+// Pages per unit of work: a multiple of 8, so that every unit owns whole
+// bytes of the page bitset and no two threads write the same byte.
+constexpr size_t kParallelCaptureChunkPages = 256U;
+#if !defined(__SWITCH__)
 // Regions at least this large are scanned and copied by the calling thread
 // plus helper threads (CaptureNonZeroPagesParallel). Smaller ones keep the
 // single L1-hot pass: starting threads would cost more than it saves.
 constexpr size_t kParallelCaptureMinimumBytes = size_t{8U} * 1024U * 1024U;
-// Pages per unit of work: a multiple of 8, so that every unit owns whole
-// bytes of the page bitset and no two threads write the same byte.
-constexpr size_t kParallelCaptureChunkPages = 256U;
-#if defined(__SWITCH__)
-// The game thread plus two service threads (cores 1|2, idle while the game
-// thread is not producing frames).
-constexpr unsigned kParallelCaptureHelperThreads = 2U;
-#else
 constexpr unsigned kParallelCaptureHelperThreads = 3U;
 #endif
 
@@ -2781,15 +2822,20 @@ bool CaptureV4SavestateSnapshot(
                 return false;
             }
             size_t writeCursor = 0U;
+#if !defined(__SWITCH__)
             if (!regionHasOverlay && bytes.size() >= kParallelCaptureMinimumBytes) {
-                // A large region nothing is patched into (the heaps): the
-                // same bitset and packed pages, on several cores.
+                // On desktop, split large non-overlaid regions across helper
+                // cores. On Switch, spawning 0x3B pthreads allocates 4 MiB
+                // stacks and priority-inverts the 0x2C game thread in join(),
+                // while the single-pass L1-hot NEON scan+copy below runs in a
+                // single DRAM read pass.
                 writeCursor = CaptureNonZeroPagesParallel(
                     bytes, dst.Bitset, dst.NonZeroPageBytes.data(),
                     kParallelCaptureHelperThreads);
                 dst.NonZeroPageBytes.Truncate(writeCursor);
                 return true;
             }
+#endif
             for (size_t p = 0U; p < pageCount; ++p) {
                 const size_t pageStart = p * pageSize;
                 const size_t pageLen =
@@ -4763,7 +4809,7 @@ bool LoadNativeA32StateStreaming(
     const auto rollbackHost = host.CaptureState();
     const auto rollbackFrontend = picaFrontend.CaptureState();
     const auto rollbackSubmission = submissionQueue.CaptureState();
-    const auto rollbackDsp = dspHle.CaptureState();
+    const auto rollbackDsp = dspHle.CaptureState(/*binaryCurrentBuffer=*/true);
     if (!picaFrontend.RestoreState(document.at("pica_frontend"), error)) {
         std::string ignored;
         picaFrontend.RestoreState(rollbackFrontend, &ignored);
@@ -5261,7 +5307,7 @@ bool LoadNativeA32State(
         const auto rollbackHost = host.CaptureState();
         const auto rollbackFrontend = picaFrontend.CaptureState();
         const auto rollbackSubmission = submissionQueue.CaptureState();
-        const auto rollbackDsp = dspHle.CaptureState();
+        const auto rollbackDsp = dspHle.CaptureState(/*binaryCurrentBuffer=*/true);
         if (!picaFrontend.RestoreState(document.at("pica_frontend"), error)) {
             std::string ignored;
             picaFrontend.RestoreState(rollbackFrontend, &ignored);
@@ -5316,7 +5362,7 @@ bool LoadNativeA32State(
         const auto rollbackHost = host.CaptureState();
         const auto rollbackFrontend = picaFrontend.CaptureState();
         const auto rollbackSubmission = submissionQueue.CaptureState();
-        const auto rollbackDsp = dspHle.CaptureState();
+        const auto rollbackDsp = dspHle.CaptureState(/*binaryCurrentBuffer=*/true);
         const auto rollback = [&]() {
             std::string ignored;
             process.RestoreState(rollbackProcess, &ignored);

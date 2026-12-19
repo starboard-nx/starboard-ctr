@@ -624,7 +624,7 @@ bool NativeA32DspHle::ProcessFrame(
     return true;
 }
 
-nlohmann::json NativeA32DspHle::CaptureState() const {
+nlohmann::json NativeA32DspHle::CaptureState(bool binaryCurrentBuffer) const {
     nlohmann::json regions = nlohmann::json::array();
     for (const auto& region : mImpl->PhysicalRegions) {
         regions.push_back({
@@ -635,7 +635,7 @@ nlohmann::json NativeA32DspHle::CaptureState() const {
     }
     nlohmann::json sources = nlohmann::json::array();
     for (const auto& source : mImpl->Sources) {
-        sources.push_back(source.CaptureState());
+        sources.push_back(source.CaptureState(binaryCurrentBuffer));
     }
     return {
         {"schema", "sm3dl_native_dsp_hle_v1"},

@@ -578,6 +578,8 @@ struct State {
     bool CopyQuickModalPrevB = false;
     bool PrevQuickSaveCombo = false;
     bool PrevQuickLoadCombo = false;
+    bool PrevSavestateL3 = false;
+    bool SavestateShortcutArmed = false;
     bool SavestateShortcutSuppressActive = false;
     bool SavestateShortcutWaitRelease = false;
     bool CloseWaitButtonRelease = false;
@@ -3478,7 +3480,7 @@ void DrawControllerDiagram(ImDrawList* list,
                            bool capturingPulse) {
     const float availW = std::max(80.0F, (areaMax.x - areaMin.x) * 0.92F);
     const float availH = std::max(60.0F, (areaMax.y - areaMin.y) * 0.88F);
-    float aspect = 1.48F;
+    float aspect = 1.60F;
     if (style == ControllerDiagramStyle::SwitchHandheld) aspect = 1.94F;
     else if (style == ControllerDiagramStyle::SwitchJoyCon) aspect = 1.38F;
     else if (style == ControllerDiagramStyle::Nintendo3ds) aspect = 1.62F;
@@ -6692,8 +6694,6 @@ void DrawMiiPicker(State& state, float width, float height) {
     const float gridTop = std::round(mMin.y + modalHdrH + modalPad);
     const float sqRad = std::round(sqSize * 0.10F);
     const float nameSz = std::round(height * 0.0225F);
-    const std::string activeStableId = StarboardCtr::MiiBridge::ActiveStableId();
-    const size_t activeIdx = StarboardCtr::MiiBridge::ActiveIndex();
 
     for (int vr = 0; vr < visRows; ++vr) {
         const int rowIdx = scrollRow + vr;
@@ -6703,8 +6703,6 @@ void DrawMiiPicker(State& state, float width, float height) {
             if (idx >= totalItems) break;
             const auto& entry = state.MiiPickerEntries[static_cast<size_t>(idx)];
             const bool isFocused = (idx == cursor);
-            const bool isActive = (!activeStableId.empty() && entry.StableId == activeStableId) ||
-                                  (activeStableId.empty() && static_cast<size_t>(idx) == activeIdx);
 
             const float cxLeft = std::round(gridLeft + static_cast<float>(col) * (sqSize + colGap));
             const ImVec2 sqMin(cxLeft, cyTop);
@@ -6775,21 +6773,6 @@ void DrawMiiPicker(State& state, float width, float height) {
                              ContrastTextOn(favCol), initial);
             }
             list->PopClipRect();
-
-            // Active checkmark indicator pill in top-right corner of the square.
-            if (isActive) {
-                const float badgeR = std::max(7.0F, std::round(sqSize * 0.075F));
-                const ImVec2 bc(sqMax.x - badgeR - 6.0F, sqMin.y + badgeR + 6.0F);
-                list->AddCircleFilled(bc, badgeR + 1.5F, IM_COL32(255, 255, 255, 240), 18);
-                list->AddCircleFilled(bc, badgeR, kOn, 18);
-                const float s = badgeR * 0.48F;
-                list->AddLine(ImVec2(bc.x - s * 0.85F, bc.y + s * 0.05F),
-                              ImVec2(bc.x - s * 0.15F, bc.y + s * 0.72F),
-                              ContrastTextOn(kOn), 2.0F);
-                list->AddLine(ImVec2(bc.x - s * 0.15F, bc.y + s * 0.72F),
-                              ImVec2(bc.x + s * 0.90F, bc.y - s * 0.62F),
-                              ContrastTextOn(kOn), 2.0F);
-            }
 
             // Crisp Switch-style border around the square tile.
             if (isFocused) {
@@ -8055,9 +8038,22 @@ bool Sample(Buttons buttons) {
     }
     // Optional controller quick-save / quick-load shortcuts (L3 + L / L3 + R).
     // OFF by default (config/savestate_shortcuts == 0 or absent) so normal
-    // gameplay inputs never accidentally trigger savestates.
-    const bool quickSaveHeld = buttons.L3 && buttons.L && !buttons.R3 && !buttons.R;
-    const bool quickLoadHeld = buttons.L3 && buttons.R && !buttons.R3 && !buttons.L;
+    // gameplay inputs never accidentally trigger savestates. Require L3 to be
+    // pressed BEFORE L/R (with R3 released) so an accidental L3 stick-click
+    // while already holding L/ZL to crouch never cancels crouch or triggers a
+    // quick save.
+    const bool l3Rising = buttons.L3 && !state.PrevSavestateL3;
+    if (!state.SavestateShortcuts || !buttons.L3 || buttons.R3 ||
+        wasOpen || state.TheMenu.Open() || state.TheMenu.HoldsInput() ||
+        state.CloseWaitButtonRelease) {
+        state.SavestateShortcutArmed = false;
+    } else if (l3Rising && !buttons.L && !buttons.R) {
+        state.SavestateShortcutArmed = true;
+    }
+    const bool quickSaveHeld =
+        state.SavestateShortcutArmed && buttons.L3 && buttons.L && !buttons.R3 && !buttons.R;
+    const bool quickLoadHeld =
+        state.SavestateShortcutArmed && buttons.L3 && buttons.R && !buttons.R3 && !buttons.L;
     if (!buttons.L && !buttons.R) {
         state.SavestateShortcutWaitRelease = false;
     }
@@ -8080,7 +8076,9 @@ bool Sample(Buttons buttons) {
         }
     }
     state.SavestateShortcutSuppressActive =
-        state.SavestateShortcuts && (buttons.L3 || state.SavestateShortcutWaitRelease);
+        state.SavestateShortcuts &&
+        (state.SavestateShortcutArmed || state.SavestateShortcutWaitRelease);
+    state.PrevSavestateL3 = buttons.L3;
     state.PrevQuickSaveCombo = quickSaveHeld;
     state.PrevQuickLoadCombo = quickLoadHeld;
     // Also true just after closing while the closing button is still down
@@ -9701,6 +9699,8 @@ void Shutdown() {
     state.SavestateBannerShown.store(false, std::memory_order_release);
     state.PrevQuickSaveCombo = false;
     state.PrevQuickLoadCombo = false;
+    state.PrevSavestateL3 = false;
+    state.SavestateShortcutArmed = false;
     state.SavestateShortcutSuppressActive = false;
     state.SavestateShortcutWaitRelease = false;
     state.CloseWaitButtonRelease = false;

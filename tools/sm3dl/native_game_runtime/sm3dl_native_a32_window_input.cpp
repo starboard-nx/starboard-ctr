@@ -978,6 +978,25 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     shortcutPadMask |= startSelectMask;
     shortcutTapMask |= startSelectMask;
   }
+  // Quick savestate shortcuts (L3 + L / L3 + R): suppress ONLY the physical L
+  // and R buttons BEFORE StepButtonEdgeLatch and ZL/ZR mirroring, so ZL/ZR
+  // crouch is never interrupted by an L3 stick click and L/R never leak into
+  // gameplay during an intentional quick-save/load.
+  if (!hostGuiVisible &&
+      Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
+#if defined(__SWITCH__)
+    shortcutPadMask |= (uint32_t{1U} << 30) | (uint32_t{1U} << 31);
+    shortcutTapMask |=
+        (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger) |
+        (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger);
+#else
+    const uint32_t lrMask =
+        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) |
+        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER));
+    shortcutPadMask |= lrMask;
+    shortcutTapMask |= lrMask;
+#endif
+  }
   const uint32_t guestPadButtons = rawPadButtons & ~shortcutPadMask;
   const auto &io = ImGui::GetIO();
   const bool keyboardCaptured = hostGuiVisible || io.WantCaptureKeyboard;
@@ -1522,17 +1541,30 @@ bool RefreshLivePadButtonsForHid(
   uint32_t freshRisingGamepad = 0U;
   uint32_t freshFallingGamepad = 0U;
   bool gotPadState = false;
+  uint32_t savestateShortcutGamepadMask = 0U;
+  if (Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
+#if defined(__SWITCH__)
+    savestateShortcutGamepadMask =
+        (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger) |
+        (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger);
+#else
+    savestateShortcutGamepadMask =
+        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) |
+        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER));
+#endif
+  }
 #if defined(__SWITCH__)
   const auto switchFifo = SwitchNpadFifo().Sample();
   if (switchFifo.HasSamples) {
     gotPadState = true;
-    freshPadGamepadMask = switchFifo.LatestButtons;
-    freshRisingGamepad = switchFifo.RisingEdges;
-    freshFallingGamepad = switchFifo.FallingEdges;
+    freshPadGamepadMask = switchFifo.LatestButtons & ~savestateShortcutGamepadMask;
+    freshRisingGamepad = switchFifo.RisingEdges & ~savestateShortcutGamepadMask;
+    freshFallingGamepad = switchFifo.FallingEdges & ~savestateShortcutGamepadMask;
     if (switchFifo.SubFrameCount > 0U) {
       for (size_t i = 0U; i < switchFifo.SubFrameCount; ++i) {
         const uint32_t subHid =
-            (MapGamepadMaskToCtrHidButtons(switchFifo.SubFrameSamples[i], config) &
+            (MapGamepadMaskToCtrHidButtons(
+                 switchFifo.SubFrameSamples[i] & ~savestateShortcutGamepadMask, config) &
              eligibleMask) |
             edgeRuntime.LastNonPadButtons;
         if (edgeRuntime.SubFrameCount < edgeRuntime.SubFrameButtons.size()) {
@@ -1564,12 +1596,13 @@ bool RefreshLivePadButtonsForHid(
       freshPadGamepadMask |=
           uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
     }
+    freshPadGamepadMask &= ~savestateShortcutGamepadMask;
     gotPadState = true;
   }
   if (ControllerTapLatchEnabled()) {
     auto &taps = ControllerTaps();
-    freshRisingGamepad |= taps.Take();
-    freshFallingGamepad |= taps.TakeReleases();
+    freshRisingGamepad |= taps.Take() & ~savestateShortcutGamepadMask;
+    freshFallingGamepad |= taps.TakeReleases() & ~savestateShortcutGamepadMask;
   }
   const uint32_t freshPhysicalHid =
       edgeRuntime.LastNonPadButtons |

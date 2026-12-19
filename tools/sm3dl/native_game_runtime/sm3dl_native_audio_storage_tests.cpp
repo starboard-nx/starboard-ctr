@@ -167,6 +167,19 @@ void SourceStateTest() {
         Require(current["state"]["current_buffer"].get<std::deque<Sample>>() == reference, "source serialized consumed samples");
         Require(restored.RestoreState(nlohmann::json::from_msgpack(nlohmann::json::to_msgpack(current)), &error), "source round trip rejected");
         Require(restored.CaptureState() == current, "source round trip differs");
+        // Compact binary current_buffer encoding used by savestates must
+        // round-trip through MessagePack identically to the legacy array format.
+        const auto binaryCurrent = original.CaptureState(/*binaryCurrentBuffer=*/true);
+        Require(binaryCurrent["state"]["current_buffer"].is_binary(),
+                "binary source capture did not encode current_buffer as binary");
+        Require(binaryCurrent["state"]["current_buffer"].get_binary().size() == reference.size() * 4U,
+                "binary source current_buffer byte length mismatch");
+        Source binaryRestored(0);
+        Require(binaryRestored.RestoreState(
+                    nlohmann::json::from_msgpack(nlohmann::json::to_msgpack(binaryCurrent)), &error),
+                "binary source round trip rejected");
+        Require(binaryRestored.CaptureState() == current,
+                "binary source round trip differs from array capture");
         original.Sleep();
         original.Wakeup();
         Require(original.CaptureState() == current, "sleep/wakeup changed unread cursor");
@@ -242,6 +255,15 @@ void DeferredDspBufferTest() {
         Require(expected.ProcessFrame(eager, expectedOutput, &error), "decode eager DSP buffer");
         Require(actualOutput == expectedOutput && actual.CaptureState() == expected.CaptureState(),
                 "device-owned DSP bytes changed decoded playback state");
+        const auto binaryDsp = actual.CaptureState(/*binaryCurrentBuffer=*/true);
+        Require(binaryDsp.at("sources").at(0).at("state").at("current_buffer").is_binary(),
+                "NativeA32DspHle binary capture did not encode source current_buffer as binary");
+        NativeA32DspHle restoredFromBinary({{0x20000000U, 0x14000000U, 4096}});
+        Require(restoredFromBinary.RestoreState(
+                    nlohmann::json::from_msgpack(nlohmann::json::to_msgpack(binaryDsp)), &error),
+                "NativeA32DspHle binary round trip rejected");
+        Require(restoredFromBinary.CaptureState() == expected.CaptureState(),
+                "NativeA32DspHle binary round trip differs from array capture");
         Require(fetched == test.Bytes - 1, "DSP did not observe its exact encoded range");
         Require(deferred.DeferWrites(ranges, [](uint32_t, std::span<uint8_t>) { return false; }),
                 "synchronous DSP decoder leaked a persistent raw pointer");

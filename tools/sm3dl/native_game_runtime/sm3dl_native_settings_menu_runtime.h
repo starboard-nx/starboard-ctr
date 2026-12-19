@@ -282,8 +282,9 @@ void CloseMiiPicker();
 [[nodiscard]] bool MiiPickerOpen();
 [[nodiscard]] std::optional<MiiPickerResult> ConsumeMiiPickerResult();
 
-// True while quick-save / quick-load modifier (L3) is held or L/R haven't been
-// released after firing a shortcut, so L/R never leak into gameplay (e.g. crouch).
+// True while quick-save / quick-load modifier (L3 pressed before L/R) is armed
+// or physical L/R haven't been released after firing a shortcut, so only the
+// physical L/R shortcut buttons are suppressed (never ZL/ZR crouch).
 [[nodiscard]] bool SuppressesSavestateShortcutButtons();
 
 // Joins any active background updater worker thread cleanly before exit.
