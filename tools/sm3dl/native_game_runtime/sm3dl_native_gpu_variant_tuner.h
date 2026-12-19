@@ -51,7 +51,7 @@ class GpuVariantTuner {
         uint32_t TrialPictures = 60U;
         uint32_t HoldPictures = 1800U;
         double MinGain = 0.03;
-        uint32_t EarlyPictures = 8U;
+        uint32_t EarlyPictures = 6U;
         double EarlyGain = 0.15;
         uint32_t LongHoldFactor = 3U;
         uint32_t MinimumHoldPictures = 600U;
@@ -98,12 +98,12 @@ class GpuVariantTuner {
         switch (mState) {
         case State::Idle:
             if (!usedB) {
-                if (gpuMs >= std::max(mConfig.EnterMs, 13.5)) {
+                if (gpuMs >= std::max(mConfig.EnterMs, 12.0)) {
                     ++mOverBudgetStreak;
                 } else {
                     mOverBudgetStreak = 0U;
                 }
-                if (mMeanMs > mConfig.EnterMs || mOverBudgetStreak >= 3U) {
+                if (mMeanMs > mConfig.EnterMs || mOverBudgetStreak >= 2U) {
                     StartTrial();
                 }
             }
@@ -139,9 +139,9 @@ class GpuVariantTuner {
         case State::Hold:
             if (usedB != mChosenB) break; // a late result of the trial
             ++mHeld;
-            if (!mChosenB && gpuMs >= 14.0 && mHoldMeanMs > 0.0 &&
-                gpuMs >= mHoldMeanMs * (1.0 + mConfig.DriftRetrial)) {
-                if (++mOverBudgetStreak >= 4U) {
+            if (!mChosenB && mHeld >= 24U && gpuMs >= 12.5 &&
+                (mLastMeanA <= 0.0 || gpuMs >= mLastMeanA * 1.15 || gpuMs >= 15.0)) {
+                if (++mOverBudgetStreak >= 2U) {
                     StartTrial();
                     break;
                 }
@@ -213,6 +213,21 @@ class GpuVariantTuner {
             }
             break;
         }
+        }
+    }
+
+    // Resets a stale light-stage Hold(off) or Check when entering a new stage
+    // so heavy open stages evaluate depth prepass immediately without waiting
+    // out the previous stage's hold window. Keeps Hold(on) active across heavy
+    // stage transitions so already-protected scenes never drop frames.
+    void NotifySceneTransition() noexcept {
+        mOverBudgetStreak = 0U;
+        if ((mState == State::Hold && !mChosenB) || mState == State::Check) {
+            mState = State::Idle;
+            mChosenB = false;
+            mHeld = 0U;
+            mHaveMean = false;
+            mMeanMs = 0.0;
         }
     }
 

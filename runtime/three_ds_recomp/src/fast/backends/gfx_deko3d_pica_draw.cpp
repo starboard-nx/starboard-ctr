@@ -680,18 +680,27 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         return true;
     }
 
+    // Colour-mask-zero stencil/depth passes (such as stencil shadow volume
+    // extrusions) without alpha test or fragment side effects never write colour
+    // or discard pixels: bind the empty depth-only fragment shader and skip
+    // fragment uniform streaming and texture binds completely.
+    const bool noColorShader =
+        draw.DepthOnly ||
+        (merger.ColorMask == 0U && !draw.AlphaTestEnabled &&
+         mDepthOnlyFragment != nullptr && IsPlainNoSideEffectFragment(draw));
+
     const bool syncCheck = mDevice.SyncCheck();
     const uint64_t shadersLoadedBefore = syncCheck ? mShaders.Stats().Loaded : 0U;
     PicaProgram program;
     const bool stagesSteady = mPendingVertexStages.empty() && mPendingFragmentStages.empty();
     const bool hasIds = stagesSteady && !draw.VertexShaderSource.empty() &&
                         draw.VertexShaderSourceIdentity.Available() &&
-                        (draw.DepthOnly ||
+                        (noColorShader ||
                          (!draw.FragmentShaderSource.empty() && draw.FragmentShaderSourceIdentity.Available()));
     const auto matchesProgramEntry = [&](const LastProgramCache& entry) noexcept {
-        return entry.Valid && entry.DepthOnly == draw.DepthOnly &&
+        return entry.Valid && entry.DepthOnly == noColorShader &&
                entry.VertexId == draw.VertexShaderSourceIdentity &&
-               (draw.DepthOnly || entry.FragmentId == draw.FragmentShaderSourceIdentity);
+               (noColorShader || entry.FragmentId == draw.FragmentShaderSourceIdentity);
     };
     bool programCached = false;
     if (hasIds) {
@@ -701,7 +710,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         } else {
             const size_t l1Idx = ProgramL1Index(
                 draw.VertexShaderSourceIdentity.Id,
-                draw.DepthOnly ? 0ULL : draw.FragmentShaderSourceIdentity.Id, draw.DepthOnly);
+                noColorShader ? 0ULL : draw.FragmentShaderSourceIdentity.Id, noColorShader);
             const auto& slot = mProgramL1[l1Idx];
             if (matchesProgramEntry(slot)) {
                 program = slot.Program;
@@ -714,19 +723,19 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         if (draw.DepthOnly) {
             ++mCounters.PicaDepthOnlyDraws;
         } else {
-            mCounters.Programs.Count(program.Pick);
+            mCounters.Programs.Count(noColorShader ? Deko3d::PicaProgramPick::Specialized : program.Pick);
         }
     } else {
-        program = ResolvePicaProgram(draw);
+        program = ResolvePicaProgram(draw, noColorShader);
         if (program.Vertex != nullptr && program.Fragment != nullptr && hasIds &&
-            (draw.DepthOnly || program.Pick == Deko3d::PicaProgramPick::Specialized)) {
-            const LastProgramCache entry{true, draw.DepthOnly, draw.VertexShaderSourceIdentity,
-                                         draw.DepthOnly ? Renderer3ds::PicaShaderSourceIdentity{}
-                                                        : draw.FragmentShaderSourceIdentity,
+            (noColorShader || program.Pick == Deko3d::PicaProgramPick::Specialized)) {
+            const LastProgramCache entry{true, noColorShader, draw.VertexShaderSourceIdentity,
+                                         noColorShader ? Renderer3ds::PicaShaderSourceIdentity{}
+                                                       : draw.FragmentShaderSourceIdentity,
                                          program};
             mLastProgramCache = entry;
             const size_t l1Idx = ProgramL1Index(
-                entry.VertexId.Id, draw.DepthOnly ? 0ULL : entry.FragmentId.Id, draw.DepthOnly);
+                entry.VertexId.Id, noColorShader ? 0ULL : entry.FragmentId.Id, noColorShader);
             mProgramL1[l1Idx] = entry;
         }
     }
@@ -738,7 +747,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     bool hasCopiedTextures = false;
     bool anyCopyReference = false;
     bool targetRebound = false;
-    if (!draw.DepthOnly && !draw.Textures.empty()) {
+    if (!noColorShader && !draw.Textures.empty()) {
         for (const auto& texture : draw.Textures) {
             if (!texture.CopyReferences.empty()) {
                 anyCopyReference = true;
@@ -774,7 +783,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     bool is2dUi = false;
     if (!mResources.Prepare(draw, mDrawResources, &mDrawPrepareError, hasCopiedTextures ? &copiedTextures : nullptr,
                             mGeometryCacheEnabled, program.VertexUsedBytes, program.FragmentUsedBytes, needFxaaClass,
-                            &is2dUi)) {
+                            &is2dUi, noColorShader)) {
         if (mCounters.PicaDrawsRejected++ < 10U) {
             Deko3d::Log("draw rejected: %s", mDrawPrepareError.c_str());
         }
@@ -782,7 +791,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
-    if (RecordPicaDraw(draw, program, merger, *target, *depth, anyCopyReference, needFxaaClass, is2dUi)) {
+    if (RecordPicaDraw(draw, program, merger, *target, *depth, anyCopyReference, needFxaaClass, is2dUi,
+                       noColorShader)) {
         ++mCounters.PicaDrawsIssued;
     }
     mDevice.Checkpoint("draw", mCalls.Draws, draw.VertexCount);
@@ -796,7 +806,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
 bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
                                            const Deko3d::PicaOutputMergerPlan& merger,
                                            PicaTarget& target, PicaDepthTarget& depth, bool anyCopyReference,
-                                           bool needFxaaClass, bool is2dUi) {
+                                           bool needFxaaClass, bool is2dUi, bool noColorShader) {
     // Compute viewport and scissor up front so zero-area draws return before
     // mutating bound GPU state.
     const float scale = target.Extent.Scale;
@@ -1018,7 +1028,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         mDrawState.VertexUboGpu = res.VertexUniforms;
         mDrawState.VertexUboBytes = res.VertexUniformBytes;
     }
-    if (!draw.DepthOnly) {
+    if (!noColorShader) {
         if (res.FragmentUniforms != DK_GPU_ADDR_INVALID &&
             (!mDrawState.FragmentUboValid || mDrawState.FragmentUboGpu != res.FragmentUniforms ||
              mDrawState.FragmentUboBytes != res.FragmentUniformBytes)) {

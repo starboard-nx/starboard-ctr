@@ -257,6 +257,7 @@ private:
 // with and without it (sm3dl_native_gpu_variant_tuner.h). Render thread.
 [[nodiscard]] bool Sm3dlPicaLastPictureUsedDepthPrepass() noexcept;
 void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs);
+void NotifySm3dlPicaDepthPrepassSceneChange() noexcept;
 [[nodiscard]] std::string Sm3dlPicaDepthPrepassAutoReport();
 // The settings menu's row "Depth-only pass first": 0 auto, 1 off, 2 on.
 [[nodiscard]] int Sm3dlPicaConfiguredDepthPrepassMenuValue();

@@ -813,17 +813,28 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                          Sm3dlNativeGame::InterpolatedSampleLevel::Full)
           : 0.0;
   cadenceGovernor.ObservePresent(picture, now, gpuPairMs);
+  const auto &hitchTitleHooks = StarboardCtr::GetTitleHooks();
+  const char *activeStageName =
+      hitchTitleHooks.Cheats.CurrentStageName != nullptr
+          ? hitchTitleHooks.Cheats.CurrentStageName()
+          : nullptr;
+  {
+    static thread_local std::string lastObservedStageName;
+    const std::string_view currentStageView =
+        activeStageName != nullptr ? std::string_view(activeStageName) : std::string_view{};
+    if (currentStageView != lastObservedStageName) {
+      lastObservedStageName.assign(currentStageView);
+      if (!currentStageView.empty()) {
+        Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
+      }
+    }
+  }
   if (hitchWriter.has_value()) {
     const auto gpu = apiPointer->GetNativePicaBackendStats();
     const uint32_t rateHz = cadenceGovernor.DropsInBetween()
                                 ? 30U
                                 : std::max<uint32_t>(interpolationPacingRateHz, 1U);
     // The game never steps more often than 30 times a second.
-    const auto &hitchTitleHooks = StarboardCtr::GetTitleHooks();
-    const char *activeStageName =
-        hitchTitleHooks.Cheats.CurrentStageName != nullptr
-            ? hitchTitleHooks.Cheats.CurrentStageName()
-            : nullptr;
     const Sm3dlNativeGame::HitchSample sample{hitchGuestMs,
                                               hitchGameBusyMs,
                                               gpu.TexturesCreated,
@@ -1029,12 +1040,7 @@ void NativeA32WindowSession::StartAsyncPrePrepareWorker() {
 
 void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
   Sm3dlNativeGame::PlaceSwitchThread(
-      Sm3dlNativeGame::SwitchThreadRole::PicaPlan);
-#if defined(__SWITCH__)
-  // Run on Core 1 (mask 0x6) at 0x2D so Prepare + Sample(0.5) runs in parallel
-  // with Core 2's swap/pacer/StartFrame without preempting Game (0x2C) or Audio (0x2B).
-  (void)svcSetThreadPriority(threadGetCurHandle(), 0x2D);
-#endif
+      Sm3dlNativeGame::SwitchThreadRole::StepPrePrepare);
   for (;;) {
     std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame> prev;
     std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> cur;
@@ -1046,7 +1052,7 @@ void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
         return prePrepareClosed ||
                (pendingPrePrepareFrame != nullptr &&
                 asyncPrePrepareLatestFrame != nullptr &&
-                Sm3dlNativeGame::Sm3dlPicaVisualLeadMode() == 1 &&
+                Sm3dlNativeGame::Sm3dlPicaVisualLeadMode() <= 1 &&
                 pendingPrePrepareFrame->Sequence >
                     asyncPrePrepareLatestFrame->Sequence &&
                 asyncCompletedStep.Frame.get() !=
@@ -1061,6 +1067,7 @@ void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
       asyncPrePrepareRunning = true;
     }
 
+    Sm3dlNativeGame::NoteSwitchThreadCore();
     asyncInterpolationTiming = {};
     std::string prepError;
     const auto prepStart = FastClockNow();

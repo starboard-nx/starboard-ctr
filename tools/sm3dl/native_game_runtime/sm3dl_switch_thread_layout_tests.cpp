@@ -78,6 +78,7 @@ void TestInvariants() {
         const auto render = Place(layout, SwitchThreadRole::Render);
         const auto plan = Place(layout, SwitchThreadRole::PicaPlan);
         const auto gx = Place(layout, SwitchThreadRole::PicaFrontend);
+        const auto preprep = Place(layout, SwitchThreadRole::StepPrePrepare);
         const auto audio = Place(layout, SwitchThreadRole::HostAudio);
         const auto sdlAudio = Place(layout, SwitchThreadRole::SdlAudio);
         const auto service = Place(layout, SwitchThreadRole::Service);
@@ -101,6 +102,13 @@ void TestInvariants() {
                     (render.CoreMask & (1U << render.IdealCore)) != 0U,
                 "render ideal core inside its mask");
         if (layout != SwitchThreadLayout::Legacy) {
+            Require(preprep.Priority == kSwitchRenderPriority &&
+                        preprep.Priority > game.Priority &&
+                        preprep.Priority > audio.Priority &&
+                        preprep.Priority < plan.Priority,
+                    "StepPrePrepare runs at render priority, below game/audio and above plan");
+            Require(preprep.CoreMask == 0x3U && preprep.IdealCore == 1,
+                    "StepPrePrepare prefers core 1, borrows idle core 0, and stays off render core 2");
             Require(service.Priority == kSwitchServicePriority &&
                         service.Priority > plan.Priority,
                     "service threads below every thread that matters");

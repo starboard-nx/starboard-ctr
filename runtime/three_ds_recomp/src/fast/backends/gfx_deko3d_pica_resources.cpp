@@ -2476,7 +2476,8 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
 
 bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources& out, std::string* error,
                             const std::array<DkResHandle, 3>* preResolvedTextures, bool geometryCacheEnabled,
-                            size_t vertexUsedBytes, size_t fragmentUsedBytes, bool need2dUiClass, bool* is2dUiOut) {
+                            size_t vertexUsedBytes, size_t fragmentUsedBytes, bool need2dUiClass, bool* is2dUiOut,
+                            bool skipFragment) {
     const auto fail = [&](const char* why) {
         if (error != nullptr) {
             *error = why;
@@ -2498,7 +2499,8 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         return fail(out.Vertices.Error);
     }
     // Textures first: an unsupported one rejects the draw before any upload.
-    if (!draw.DepthOnly) {
+    const bool noFragment = draw.DepthOnly || skipFragment;
+    if (!noFragment) {
         const bool allowUiUpscale =
             (need2dUiClass || (mFrameUiUpscaleActive && !draw.Textures.empty())) ? Is2dUiOrArtworkDraw(draw) : false;
         if (is2dUiOut != nullptr) {
@@ -2579,6 +2581,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         const uint32_t maxBind = PicaUniformBindBytes(bytes.size());
         size = std::min<uint32_t>(maxBind, PicaUniformBindBytes(std::max<size_t>(send, 1U)));
         FragmentGenFastEntry* fastEntry = nullptr;
+        VertexPtrFastEntry* vertexFastEntry = nullptr;
         if (contentGen != 0U) {
             fastEntry = &mFragmentGenFast[contentGen & (kFragmentGenFastSlots - 1U)];
             if (fastEntry->Frame == mFrame && fastEntry->Generation == contentGen &&
@@ -2586,6 +2589,22 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                 fastEntry->BoundSize >= size) [[likely]] {
                 address = fastEntry->Address;
                 size = fastEntry->BoundSize;
+                ++mStats.UniformReuses;
+                return true;
+            }
+        } else if (borrowExternalPtr) {
+            const uintptr_t ptrKey = reinterpret_cast<uintptr_t>(bytes.data());
+            const size_t slot =
+                ((ptrKey >> 6U) ^ (ptrKey >> 15U)) & (kVertexPtrFastSlots - 1U);
+            vertexFastEntry = &mVertexPtrFast[slot];
+            if (vertexFastEntry->Frame == mFrame &&
+                vertexFastEntry->Epoch == mVertexPtrEpoch &&
+                vertexFastEntry->Data == bytes.data() &&
+                vertexFastEntry->BlockBytes == bytes.size() &&
+                vertexFastEntry->SentBytes >= send &&
+                vertexFastEntry->BoundSize >= size) [[likely]] {
+                address = vertexFastEntry->Address;
+                size = vertexFastEntry->BoundSize;
                 ++mStats.UniformReuses;
                 return true;
             }
@@ -2598,6 +2617,9 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             size = hit.BoundSize;
             if (fastEntry != nullptr) {
                 *fastEntry = {mFrame, contentGen, address, bytes.size(), static_cast<uint32_t>(send), size};
+            } else if (vertexFastEntry != nullptr) {
+                *vertexFastEntry = {mFrame, mVertexPtrEpoch, bytes.data(), address,
+                                    bytes.size(), static_cast<uint32_t>(send), size};
             }
             ++mStats.UniformReuses;
             return true;
@@ -2616,6 +2638,9 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                        copy == send ? &probes : nullptr, borrowExternalPtr);
         if (fastEntry != nullptr) {
             *fastEntry = {mFrame, contentGen, address, bytes.size(), static_cast<uint32_t>(copy), size};
+        } else if (vertexFastEntry != nullptr) {
+            *vertexFastEntry = {mFrame, mVertexPtrEpoch, bytes.data(), address,
+                                bytes.size(), static_cast<uint32_t>(copy), size};
         }
         ++mStats.UniformUploads;
         mStats.UniformBytes += copy;
@@ -2623,7 +2648,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
     };
     if (!uniforms(draw.VertexUniformBytes, vertexUsedBytes, mLastVertexUniforms, out.VertexUniforms,
                   out.VertexUniformBytes, /*multiSlot=*/true, 0U, draw.VertexUniformBytesFrameStable) ||
-        (!draw.DepthOnly &&
+        (!noFragment &&
          !uniforms(draw.FragmentUniformBytes, fragmentUsedBytes, mLastFragmentUniforms, out.FragmentUniforms,
                    out.FragmentUniformBytes, /*multiSlot=*/true, draw.FragmentUniformGeneration,
                    DrawFragmentUniformBytesFrameStable(draw)))) {

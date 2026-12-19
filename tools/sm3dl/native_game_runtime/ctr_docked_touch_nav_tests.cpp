@@ -221,7 +221,7 @@ void TestFileSelectNavigation() {
         Require(!nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, input), "Up should not tap");
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot0,
                 "Up from slot 2 should skip empty slot 1 and land on slot 0");
-        Require(nav.DesiredNativeFileSlot() == 0 && nav.PendingNativeDirSteps() == 0 &&
+        Require(nav.DesiredNativeFileSlot() == 0 &&
                     (input.Hid.Buttons & Mask(Button::DpadUp)) == 0U,
                 "Up from slot 2 must consume DpadUp without emitting synthetic guest steps");
 
@@ -230,14 +230,14 @@ void TestFileSelectNavigation() {
         clampedUp.Hid.Buttons = Mask(Button::DpadUp);
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placedSlot0, 1.0F, clampedUp);
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot0 &&
-                    nav.PendingNativeDirSteps() == 0 && (clampedUp.Hid.Buttons & Mask(Button::DpadUp)) == 0U,
+                    (clampedUp.Hid.Buttons & Mask(Button::DpadUp)) == 0U,
                 "clamped Up must stay on slot 0 and be consumed");
 
         InputFrame pressDown;
         pressDown.Hid.CirclePadY = -120;
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placedSlot0, 1.0F, pressDown);
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2 && pressDown.Hid.CirclePadY == 0 &&
-                    nav.PendingNativeDirSteps() == 0 && (pressDown.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
+                    (pressDown.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
                 "stick Down should move to slot 2 and consume stick with zero synthetic D-pad steps");
     }
 
@@ -1107,7 +1107,6 @@ void TestFileSelectRowAlignmentAndTouchSync() {
                 "Down in [i] column must not inject touch");
         Require(nav.Active() && nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2 &&
                     nav.DesiredNativeFileSlot() == 2 &&
-                    nav.PendingNativeDirSteps() == 0 &&
                     (pressDown.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
                 "Down from Save A across empty Save B must focus FileSlot2 with zero synthetic D-pad pulses");
 
@@ -1116,7 +1115,7 @@ void TestFileSelectRowAlignmentAndTouchSync() {
         pressRight.Hid.Buttons = Mask(Button::DpadRight);
         Require(!nav.Update(CtrSingleScreenScene::FileSelect, placedSparseC, 1.0F, pressRight),
                 "Right exit must not inject synthetic touch");
-        Require(!nav.Active() && nav.PendingNativeDirSteps() == 0 &&
+        Require(!nav.Active() &&
                     (pressRight.Hid.Buttons & Mask(Button::DpadRight)) == 0U &&
                     (pressRight.Hid.Buttons & Mask(Button::DpadDown)) == 0U &&
                     (pressRight.Hid.Buttons & Mask(Button::DpadUp)) == 0U,

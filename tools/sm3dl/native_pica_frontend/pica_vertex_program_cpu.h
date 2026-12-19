@@ -54,7 +54,9 @@ struct PicaVertexProgramCpuTaint {
     using Rows = std::array<uint64_t, 2>;
     std::array<std::array<Rows, 4>, 16> Outputs{};
     Rows Discrete{};
+    Rows MovaDiscrete{};
     Rows Read{};
+    Rows IndexedRead{};
 };
 
 struct PicaVertexProgramCpuInput {
@@ -76,6 +78,12 @@ struct PicaVertexProgramCpuInput {
     // cache slot with the same identities and word counts skips memcmp.
     uint64_t ProgramIdentity = 0;
     uint64_t SwizzleIdentity = 0;
+    // Optional per-PC filter for Taint->MovaDiscrete: when active, conditional
+    // branches (IFC/CALLC/JMPC/BREAKC) add their compare rows to MovaDiscrete
+    // only when `pc` matches one of IndexedBranchPcs[0..IndexedBranchPcCount-1].
+    const uint16_t* IndexedBranchPcs = nullptr;
+    uint8_t IndexedBranchPcCount = 0;
+    bool IndexedBranchFilterActive = false;
 };
 
 struct PicaVertexProgramCpuResult {
@@ -2342,6 +2350,10 @@ inline bool EvaluateWithTaint(const PicaVertexProgramCpuInput& input, const Deco
             int32_t offset = ctx.Address[op.AddrReg - 1U];
             if (offset < -128 || offset > 127) offset = 0;
             index = (index + offset) & 0x7F;
+            if (index < 96) {
+                outTaint.IndexedRead[static_cast<size_t>(index) >> 6U] |=
+                    uint64_t{1} << (static_cast<size_t>(index) & 63U);
+            }
         }
         if (index < 96) {
             rows[static_cast<size_t>(index) >> 6U] |= uint64_t{1} << (static_cast<size_t>(index) & 63U);
@@ -2358,10 +2370,18 @@ inline bool EvaluateWithTaint(const PicaVertexProgramCpuInput& input, const Deco
         }
     };
 
-    const auto conditionUsed = [&]() noexcept {
+    const auto conditionUsed = [&](uint32_t branchPc) noexcept {
         const Rows rows = Union(cmpRows[0], cmpRows[1]);
         controlRows = Union(controlRows, rows);
         outTaint.Discrete = Union(outTaint.Discrete, rows);
+        if (input.IndexedBranchFilterActive && input.IndexedBranchPcs != nullptr) {
+            for (uint8_t bi = 0U; bi < input.IndexedBranchPcCount; ++bi) {
+                if (input.IndexedBranchPcs[bi] == branchPc) {
+                    outTaint.MovaDiscrete = Union(outTaint.MovaDiscrete, rows);
+                    break;
+                }
+            }
+        }
     };
 
     RingStack<CallEntry, 4> calls;
@@ -2392,6 +2412,7 @@ inline bool EvaluateWithTaint(const PicaVertexProgramCpuInput& input, const Deco
                 if ((inst.WriteMask & (0x8U >> i)) == 0U) continue;
                 addrRows[i] = Union(ra[i], controlRows);
                 outTaint.Discrete = Union(outTaint.Discrete, addrRows[i]);
+                outTaint.MovaDiscrete = Union(outTaint.MovaDiscrete, addrRows[i]);
                 outTaint.Read = Union(outTaint.Read, ra[i]);
             }
         } else if (inst.Op == DecodedOp::Cmp) {
@@ -2461,7 +2482,7 @@ inline bool EvaluateWithTaint(const PicaVertexProgramCpuInput& input, const Deco
                 break;
             case DecodedOp::Breakc:
                 breakLoop = EvalCondition(inst.WriteMask, ctx.Compare);
-                conditionUsed();
+                conditionUsed(pc);
                 break;
             case DecodedOp::Call:
                 calls.Push({inst.EndOrCount, next});
@@ -2469,7 +2490,7 @@ inline bool EvaluateWithTaint(const PicaVertexProgramCpuInput& input, const Deco
                 target = inst.Target;
                 break;
             case DecodedOp::Callc:
-                conditionUsed();
+                conditionUsed(pc);
                 if (EvalCondition(inst.WriteMask, ctx.Compare)) {
                     calls.Push({inst.EndOrCount, next});
                     activeScopes |= 1U;
@@ -2492,7 +2513,7 @@ inline bool EvaluateWithTaint(const PicaVertexProgramCpuInput& input, const Deco
                 }
                 break;
             case DecodedOp::Ifc:
-                conditionUsed();
+                conditionUsed(pc);
                 if (EvalCondition(inst.WriteMask, ctx.Compare)) {
                     ifs.Push({inst.Target, inst.EndOrCount});
                     activeScopes |= 2U;
@@ -2509,7 +2530,7 @@ inline bool EvaluateWithTaint(const PicaVertexProgramCpuInput& input, const Deco
                 break;
             }
             case DecodedOp::Jmpc:
-                conditionUsed();
+                conditionUsed(pc);
                 if (EvalCondition(inst.WriteMask, ctx.Compare)) target = inst.Target;
                 break;
             case DecodedOp::Jmpu:
@@ -2702,6 +2723,10 @@ inline bool EvaluateWithTaintStraightLine(const PicaVertexProgramCpuInput& input
             int32_t offset = ctx.Address[op.AddrReg - 1U];
             if (offset < -128 || offset > 127) offset = 0;
             index = (index + offset) & 0x7F;
+            if (index < 96) {
+                outTaint.IndexedRead[static_cast<size_t>(index) >> 6U] |=
+                    uint64_t{1} << (static_cast<size_t>(index) & 63U);
+            }
         }
         if (index < 96) {
             rows[static_cast<size_t>(index) >> 6U] |= uint64_t{1} << (static_cast<size_t>(index) & 63U);
@@ -2731,6 +2756,7 @@ inline bool EvaluateWithTaintStraightLine(const PicaVertexProgramCpuInput& input
                 if ((inst.WriteMask & (0x8U >> i)) == 0U) continue;
                 addrRows[i] = ra[i];
                 outTaint.Discrete = Union(outTaint.Discrete, addrRows[i]);
+                outTaint.MovaDiscrete = Union(outTaint.MovaDiscrete, addrRows[i]);
                 outTaint.Read = Union(outTaint.Read, ra[i]);
             }
         } else if (inst.Op == DecodedOp::Cmp) {

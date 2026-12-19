@@ -2669,11 +2669,33 @@ float PlaceCost(const DrawPlace& x, const DrawPlace& y) {
 // skinned models: which matrices a draw reads depends on its booleans.
 using RowMask = std::array<uint64_t, 2>;
 struct DrawUniformReads {
+    static constexpr size_t kMaxIndexedBranchPcs = 8U;
     RowMask Direct{};
     RowMask Indexed{};
     uint16_t MovaAttrMask = 0U;
     uint16_t DiscreteAttrMask = 0U;
+    uint16_t IndexedAttrMask = 0U;
+    uint8_t IndexedBranchCount = 0U;
     bool HasLoop = false;
+    bool IndexedBranchOverflow = false;
+    std::array<uint16_t, kMaxIndexedBranchPcs> IndexedBranchPcs{};
+
+    void AddIndexedBranch(uint32_t pc, uint16_t ctrlAttrs) noexcept {
+        IndexedAttrMask |= ctrlAttrs;
+        if (pc > 0xFFFFU) {
+            IndexedBranchOverflow = true;
+            return;
+        }
+        const uint16_t pc16 = static_cast<uint16_t>(pc);
+        for (uint8_t i = 0U; i < IndexedBranchCount; ++i) {
+            if (IndexedBranchPcs[i] == pc16) return;
+        }
+        if (IndexedBranchCount >= kMaxIndexedBranchPcs) {
+            IndexedBranchOverflow = true;
+            return;
+        }
+        IndexedBranchPcs[IndexedBranchCount++] = pc16;
+    }
 };
 struct WalkTaintState {
     std::array<uint16_t, 16> Temp{};
@@ -2687,6 +2709,64 @@ struct WalkVisitState {
     uint16_t Cmp = 0U;
     std::array<uint16_t, 16> Temp{};
 };
+bool BranchBodyHasIndexedOp(const std::vector<uint32_t>& words, size_t start, size_t limit,
+                            uint32_t booleans, int depth) noexcept {
+    if (depth >= 12) return true;
+    limit = std::min(limit, words.size());
+    for (size_t offset = start; offset < limit;) {
+        const uint32_t word = words[offset];
+        const uint32_t opcode = word >> 26U;
+        if (opcode == 0x12U || opcode == 0x20U || opcode == 0x22U ||
+            opcode == 0x23U || opcode == 0x29U) {
+            return true;
+        }
+        const size_t destination = (word >> 10U) & 0xFFFU;
+        const size_t count = word & 0xFFU;
+        const bool boolean = (booleans >> ((word >> 22U) & 0xFU)) & 1U;
+        if (opcode >= 0x30U) {
+            if (((word >> 22U) & 3U) != 0U) return true;
+        } else if (opcode == 0x2EU || opcode == 0x2FU ||
+                   (opcode >= 0x18U && opcode <= 0x1BU) || opcode <= 0x13U) {
+            if (((word >> 19U) & 3U) != 0U) return true;
+        } else if (opcode == 0x24U || opcode == 0x25U || (opcode == 0x26U && boolean)) {
+            if (BranchBodyHasIndexedOp(words, destination, destination + count, booleans, depth + 1)) {
+                return true;
+            }
+        } else if (opcode == 0x27U || opcode == 0x28U) {
+            if (opcode == 0x28U) {
+                if (BranchBodyHasIndexedOp(words, offset + 1U, destination, booleans, depth + 1) ||
+                    BranchBodyHasIndexedOp(words, destination, destination + count, booleans, depth + 1)) {
+                    return true;
+                }
+            } else if (boolean) {
+                if (BranchBodyHasIndexedOp(words, offset + 1U, destination, booleans, depth + 1)) {
+                    return true;
+                }
+            } else {
+                if (BranchBodyHasIndexedOp(words, destination, destination + count, booleans, depth + 1)) {
+                    return true;
+                }
+            }
+            offset = destination + count;
+            continue;
+        } else if (opcode == 0x2CU) {
+            if (!(destination > offset && destination <= limit)) return true;
+            if (BranchBodyHasIndexedOp(words, offset + 1U, destination, booleans, depth + 1)) {
+                return true;
+            }
+            offset = destination;
+            continue;
+        } else if (opcode == 0x2DU) {
+            if (boolean == ((count & 1U) == 0U)) {
+                if (destination <= offset || destination >= limit) return true;
+                offset = destination;
+                continue;
+            }
+        }
+        ++offset;
+    }
+    return false;
+}
 void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t limit, uint32_t booleans,
                      std::vector<WalkVisitState>& visited, DrawUniformReads& reads,
                      WalkTaintState& taint, uint16_t ctrlTaint, bool& ended, int depth) {
@@ -2809,6 +2889,9 @@ void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t li
             const uint16_t childCtrl = opcode == 0x25U ? static_cast<uint16_t>(ctrlTaint | taint.Cmp) : ctrlTaint;
             if (opcode == 0x25U) {
                 reads.DiscreteAttrMask |= childCtrl;
+                if (BranchBodyHasIndexedOp(words, destination, destination + count, booleans, 0)) {
+                    reads.AddIndexedBranch(static_cast<uint32_t>(offset), childCtrl);
+                }
             }
             WalkProgramRows(words, destination, destination + count, booleans, visited, reads, taint, childCtrl,
                             calleeEnded, depth + 1);
@@ -2816,6 +2899,10 @@ void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t li
             const uint16_t childCtrl = opcode == 0x28U ? static_cast<uint16_t>(ctrlTaint | taint.Cmp) : ctrlTaint;
             if (opcode == 0x28U) {
                 reads.DiscreteAttrMask |= childCtrl;
+                if (BranchBodyHasIndexedOp(words, offset + 1U, destination, booleans, 0) ||
+                    BranchBodyHasIndexedOp(words, destination, destination + count, booleans, 0)) {
+                    reads.AddIndexedBranch(static_cast<uint32_t>(offset), childCtrl);
+                }
                 WalkTaintState thenTaint = taint;
                 WalkTaintState elseTaint = taint;
                 bool thenEnded = false;
@@ -2842,10 +2929,14 @@ void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t li
             offset = destination + count;
             continue;
         } else if (opcode == 0x2CU) {  // JMPC: both ways
-            bool branchEnded = false;
-            WalkTaintState jumpTaint = taint;
             const uint16_t childCtrl = static_cast<uint16_t>(ctrlTaint | taint.Cmp);
             reads.DiscreteAttrMask |= childCtrl;
+            if (!(destination > offset && destination <= limit) ||
+                BranchBodyHasIndexedOp(words, offset + 1U, destination, booleans, 0)) {
+                reads.AddIndexedBranch(static_cast<uint32_t>(offset), childCtrl);
+            }
+            bool branchEnded = false;
+            WalkTaintState jumpTaint = taint;
             WalkProgramRows(words, destination, limit, booleans, visited, reads, jumpTaint, childCtrl,
                             branchEnded, depth + 1);
             taint.Mova |= jumpTaint.Mova;
@@ -4469,6 +4560,36 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         std::array<std::array<float, 4>, 4> PrevProj{}, CurProj{};
         std::optional<Fast::Renderer3ds::PicaCameraTemporalDelta> Result;
     } cameraMemo;
+    struct StaticViewCameraDeltaMemo {
+        bool Valid = false;
+        Fast::Renderer3ds::PicaVertexTransformLayout Layout{};
+        std::array<std::array<float, 4>, 3> PrevView{}, CurView{};
+        std::array<std::array<float, 4>, 4> PrevProj{}, CurProj{};
+        std::optional<Fast::Renderer3ds::PicaCameraTemporalDelta> Result;
+    } staticViewMemo;
+    const auto isUniformScaledRigid3x4 = [](const std::array<float, 4>* rows) noexcept -> bool {
+        double d00 = 0.0, d11 = 0.0, d22 = 0.0, d01 = 0.0, d02 = 0.0, d12 = 0.0;
+        for (size_t r = 0; r < 3U; ++r) {
+            for (size_t c = 0; c < 4U; ++c) {
+                if (!std::isfinite(rows[r][c])) return false;
+            }
+        }
+        for (size_t c = 0; c < 3U; ++c) {
+            const double r0 = rows[0][c];
+            const double r1 = rows[1][c];
+            const double r2 = rows[2][c];
+            d00 += r0 * r0;
+            d11 += r1 * r1;
+            d22 += r2 * r2;
+            d01 += r0 * r1;
+            d02 += r0 * r2;
+            d12 += r1 * r2;
+        }
+        if (!(d00 > 1.0e-8)) return false;
+        const double tol = 1.0e-4 * d00;
+        return std::abs(d11 - d00) <= tol && std::abs(d22 - d00) <= tol &&
+               std::abs(d01) <= tol && std::abs(d02) <= tol && std::abs(d12) <= tol;
+    };
 
     // config/interp_place_jump: pairs whose place jumps (MeasurePairMove,
     // PlaceMoveHistory).
@@ -4897,7 +5018,18 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                                       layout.ViewFirstUniform + 3U <= prevFloats.size() &&
                                       layout.ModelFirstUniform + 3U <= prevFloats.size() &&
                                       layout.ProjectionFirstUniform + 4U <= prevFloats.size();
-                if (inBounds && cameraMemo.Valid && cameraMemo.Layout == layout &&
+                const bool staticRigidModel =
+                    inBounds &&
+                    Sm3dlPicaBytesEqualFixed16<48U>(&prevFloats[layout.ModelFirstUniform],
+                                                    &curFloats[layout.ModelFirstUniform]) &&
+                    isUniformScaledRigid3x4(&prevFloats[layout.ModelFirstUniform]);
+                if (staticRigidModel && staticViewMemo.Valid && staticViewMemo.Layout == layout &&
+                    Sm3dlPicaBytesEqualFixed16<48U>(staticViewMemo.PrevView.data(), &prevFloats[layout.ViewFirstUniform]) &&
+                    Sm3dlPicaBytesEqualFixed16<48U>(staticViewMemo.CurView.data(), &curFloats[layout.ViewFirstUniform]) &&
+                    Sm3dlPicaBytesEqualFixed16<64U>(staticViewMemo.PrevProj.data(), &prevFloats[layout.ProjectionFirstUniform]) &&
+                    Sm3dlPicaBytesEqualFixed16<64U>(staticViewMemo.CurProj.data(), &curFloats[layout.ProjectionFirstUniform])) {
+                    camera = staticViewMemo.Result;
+                } else if (inBounds && cameraMemo.Valid && cameraMemo.Layout == layout &&
                     Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo.PrevView.data(), &prevFloats[layout.ViewFirstUniform]) &&
                     Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo.PrevModel.data(), &prevFloats[layout.ModelFirstUniform]) &&
                     Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo.CurView.data(), &curFloats[layout.ViewFirstUniform]) &&
@@ -4907,6 +5039,15 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     camera = cameraMemo.Result;
                 } else {
                     camera = Fast::Renderer3ds::MeasurePicaRigidViewTemporalDelta(layout, prevFloats, curFloats);
+                    if (staticRigidModel) {
+                        staticViewMemo.Valid = true;
+                        staticViewMemo.Layout = layout;
+                        std::memcpy(staticViewMemo.PrevView.data(), &prevFloats[layout.ViewFirstUniform], 3U * 16U);
+                        std::memcpy(staticViewMemo.CurView.data(), &curFloats[layout.ViewFirstUniform], 3U * 16U);
+                        std::memcpy(staticViewMemo.PrevProj.data(), &prevFloats[layout.ProjectionFirstUniform], 4U * 16U);
+                        std::memcpy(staticViewMemo.CurProj.data(), &curFloats[layout.ProjectionFirstUniform], 4U * 16U);
+                        staticViewMemo.Result = camera;
+                    }
                     if (inBounds) {
                         cameraMemo.Valid = true;
                         cameraMemo.Layout = layout;
@@ -7595,7 +7736,7 @@ bool DecodeParticleVertexAttribute(Sm3dlPicaVertexFormat format, std::span<const
 // across hundreds of rigid draws sharing the same skinned shader per step.
 struct ConstantIndexedReadsCacheEntry {
     static constexpr size_t kMaxAttrs = 8U;
-    static constexpr size_t kMaxDiscreteRows = 8U;
+    static constexpr size_t kMaxDiscreteRows = 16U;
     std::shared_ptr<const std::vector<uint32_t>> ProgramWords;
     std::shared_ptr<const std::vector<uint32_t>> SwizzleWords;
     uint32_t MainOffset = 0U;
@@ -7605,6 +7746,7 @@ struct ConstantIndexedReadsCacheEntry {
     uint8_t DiscreteRowCount = 0U;
     uint8_t Valid = 0U;
     uint8_t Completed = 0U;
+    uint8_t IndexedOnly = 0U;
     std::array<std::array<uint8_t, 4>, 4> Integers{};
     std::array<uint8_t, kMaxAttrs> AttrIdx{};
     std::array<std::array<float, 4>, kMaxAttrs> AttrVal{};
@@ -7624,15 +7766,22 @@ struct ConstantIndexedReadsCacheTable {
     std::array<ConstantIndexedReadsCacheSet, kSets> Sets{};
 };
 
-// Small L1-resident 32-entry (16x2-way LRU) memo for repeated 3x4 rigid model
-// and world uniform matrix blends across draws within a step (e.g. static world
-// chunks sharing the moving camera view matrix or multi-submesh rigid props).
+// L1-resident 128-entry (64x2-way LRU) memo for repeated 3x3 rigid rotation/scale
+// matrix blends across draws within a step (e.g. static world chunks sharing the
+// moving camera view orientation with distinct world-space translations). Keying
+// strictly on (alpha, before_3x3, after_3x3) lets dozens of axis-aligned chunks
+// reuse the exact quaternion/SLERP/scale blend while still blending each draw's
+// own translation column inline and preserving the exact < 1e36 Frobenius guard.
 struct DirectRigidMemoEntry {
     uint32_t AlphaBits = 0U;
-    uint8_t Status = 0U;  // 0=Empty, 1=Success, 2=Fail
-    std::array<std::array<float, 4>, 3> Before{};
-    std::array<std::array<float, 4>, 3> After{};
-    std::array<std::array<float, 4>, 3> Output{};
+    uint8_t Status = 0U;   // 0=Empty, 1=Success, 2=Fail
+    uint8_t Same3x3 = 0U;  // 1 when before_3x3 == after_3x3
+    uint8_t Pad[2]{};
+    float FrobA = 0.0F;
+    float FrobB = 0.0F;
+    uint32_t Before3x3[9]{};
+    uint32_t After3x3[9]{};
+    float Out3x3[3][3]{};
 };
 
 struct DirectRigidMemoSet {
@@ -7641,7 +7790,7 @@ struct DirectRigidMemoSet {
 };
 
 struct DirectRigidMemoTable {
-    static constexpr size_t kSets = 16U;
+    static constexpr size_t kSets = 64U;
     std::array<DirectRigidMemoSet, kSets> Sets{};
 };
 
@@ -7652,41 +7801,86 @@ inline bool InterpolateRigidTransform3x4Cached(
     std::array<float, 4>* output) noexcept {
     thread_local std::unique_ptr<DirectRigidMemoTable> table;
     if (!table) [[unlikely]] table = std::make_unique<DirectRigidMemoTable>();
-    const uint64_t tag = HashPaletteRootTag(0U, alphaBits, before, after);
+    uint32_t beforeBits[9];
+    uint32_t afterBits[9];
+    LoadMatrix3x3Bits(before, beforeBits);
+    LoadMatrix3x3Bits(after, afterBits);
+    const bool same3x3 = Matrix3x3BitsEqual(beforeBits, afterBits);
+    const uint64_t hA = HashMatrix3x3Bits(beforeBits);
+    const uint64_t hB = same3x3 ? hA : HashMatrix3x3Bits(afterBits);
+    const uint64_t tag =
+        ((hA ^ (hB * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(alphaBits) * 0xBF58476D1CE4E5B9ULL)) *
+         0x94D049BB133111EBULL);
     DirectRigidMemoSet& set =
-        table->Sets[static_cast<size_t>(tag & (DirectRigidMemoTable::kSets - 1U))];
+        table->Sets[static_cast<size_t>((tag ^ (tag >> 32U)) & (DirectRigidMemoTable::kSets - 1U))];
+    const float tSqA =
+        before[0][3] * before[0][3] + before[1][3] * before[1][3] + before[2][3] * before[2][3];
+    const float tSqB =
+        after[0][3] * after[0][3] + after[1][3] * after[1][3] + after[2][3] * after[2][3];
     for (uint8_t way = 0U; way < 2U; ++way) {
         const DirectRigidMemoEntry& entry = set.Ways[way];
         if (entry.Status != 0U && entry.AlphaBits == alphaBits &&
-            Sm3dlPicaBytesEqualFixed16<48>(entry.Before.data(), before) &&
-            Sm3dlPicaBytesEqualFixed16<48>(entry.After.data(), after)) {
+            Matrix3x3BitsEqual(entry.Before3x3, beforeBits) &&
+            Matrix3x3BitsEqual(entry.After3x3, afterBits)) {
             set.NextEvict = way ^ 1U;
-            if (entry.Status == 1U) {
-                output[0] = entry.Output[0];
-                output[1] = entry.Output[1];
-                output[2] = entry.Output[2];
+            const bool transOk =
+                entry.Same3x3 != 0U
+                    ? ((entry.FrobA + tSqA + tSqB) < 1.0e36F)
+                    : ((entry.FrobA + tSqA) < 1.0e36F && (entry.FrobB + tSqB) < 1.0e36F);
+            if (!transOk) [[unlikely]] {
+                return false;
+            }
+            if (entry.Status == 1U) [[likely]] {
+                const float oneMinusT = 1.0F - alpha;
+                for (int r = 0; r < 3; ++r) {
+                    output[r][0] = entry.Out3x3[r][0];
+                    output[r][1] = entry.Out3x3[r][1];
+                    output[r][2] = entry.Out3x3[r][2];
+                    output[r][3] =
+                        entry.Same3x3 != 0U
+                            ? (before[r][3] + (after[r][3] - before[r][3]) * alpha)
+                            : (oneMinusT * before[r][3] + alpha * after[r][3]);
+                }
                 return true;
             }
             return false;
         }
     }
-    const uint8_t victim = (set.Ways[0].Status == 0U)
-                               ? 0U
-                               : ((set.Ways[1].Status == 0U) ? 1U : set.NextEvict);
-    set.NextEvict = victim ^ 1U;
-    DirectRigidMemoEntry& slot = set.Ways[victim];
-    slot.AlphaBits = alphaBits;
-    std::memcpy(slot.Before.data(), before, 48U);
-    std::memcpy(slot.After.data(), after, 48U);
-    if (InterpolateRigidTransform3x4(before, after, alpha, output)) {
-        slot.Status = 1U;
-        slot.Output[0] = output[0];
-        slot.Output[1] = output[1];
-        slot.Output[2] = output[2];
-        return true;
+    const auto frob3x3 = [](const std::array<float, 4>* m) noexcept -> float {
+        return m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2] +
+               m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2] +
+               m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2];
+    };
+    const float frobA = frob3x3(before);
+    const float frobB = same3x3 ? frobA : frob3x3(after);
+    const bool ok = InterpolateRigidTransform3x4(before, after, alpha, output);
+    const bool transValid =
+        same3x3 ? ((frobA + tSqA + tSqB) < 1.0e36F)
+                : ((frobA + tSqA) < 1.0e36F && (frobB + tSqB) < 1.0e36F);
+    if (ok || transValid) {
+        const uint8_t victim = (set.Ways[0].Status == 0U)
+                                   ? 0U
+                                   : ((set.Ways[1].Status == 0U) ? 1U : set.NextEvict);
+        set.NextEvict = victim ^ 1U;
+        DirectRigidMemoEntry& slot = set.Ways[victim];
+        slot.AlphaBits = alphaBits;
+        slot.Same3x3 = same3x3 ? 1U : 0U;
+        slot.FrobA = frobA;
+        slot.FrobB = frobB;
+        std::memcpy(slot.Before3x3, beforeBits, sizeof(beforeBits));
+        std::memcpy(slot.After3x3, afterBits, sizeof(afterBits));
+        if (ok) {
+            slot.Status = 1U;
+            for (int r = 0; r < 3; ++r) {
+                slot.Out3x3[r][0] = output[r][0];
+                slot.Out3x3[r][1] = output[r][1];
+                slot.Out3x3[r][2] = output[r][2];
+            }
+        } else {
+            slot.Status = 2U;
+        }
     }
-    slot.Status = 2U;
-    return false;
+    return ok;
 }
 
 // When every MOVA and dynamic branch controlling indexed uniform reads depends
@@ -7715,22 +7909,84 @@ bool ResolveConstantIndexedUniformReads(
     }
     const bool sameVariant =
         prevProg->ProgramWords.get() == curProg->ProgramWords.get() &&
+        prevProg->SwizzleWords.get() == curProg->SwizzleWords.get() &&
         prevProg->MainOffset == curProg->MainOffset &&
         previous.VertexShader.Uniforms.BooleanMask == current.VertexShader.Uniforms.BooleanMask;
     const DrawUniformReads prevReads = sameVariant ? currentReads : UniformReadsByDraw(previous);
     if (prevReads.HasLoop) return false;
 
-    const auto collectAttrs = [](const Sm3dlPicaVulkanDrawPlan& draw, uint16_t movaAttrMask,
-                                 std::array<std::array<float, 4>, 16>& fixedAttrs) -> bool {
+    // Fast discrete-only attribute collector: validates that no MOVA-tainted
+    // attribute is PerVertex and decodes only attributes in `decodeMask` (the
+    // discrete attributes inspected by the cache key). On a cold cache miss we
+    // decode the remaining PerInstance attributes before running the CPU eval.
+    const auto collectDiscreteAttrs =
+        [](const Sm3dlPicaVulkanDrawPlan& draw, uint16_t movaAttrMask, uint16_t decodeMask,
+           std::array<std::array<float, 4>, 16>& fixedAttrs) noexcept -> bool {
+        const Sm3dlPicaVulkanVertexBinding* bindingById[16]{};
+        for (const auto& binding : draw.VertexBindings) {
+            if (binding.Binding < 16U) {
+                bindingById[binding.Binding] = &binding;
+            }
+        }
+        uint16_t perVertexMask = 0U;
+        uint16_t decodedMask = 0U;
+        for (const auto& attr : draw.VertexAttributes) {
+            if (attr.Location >= 16U) continue;
+            const Sm3dlPicaVulkanVertexBinding* matched =
+                attr.Binding < 16U ? bindingById[attr.Binding] : nullptr;
+            if (matched == nullptr) {
+                for (const auto& binding : draw.VertexBindings) {
+                    if (binding.Binding == attr.Binding) {
+                        matched = &binding;
+                        break;
+                    }
+                }
+            }
+            if (matched == nullptr) return false;
+            const uint16_t locBit = static_cast<uint16_t>(1U << attr.Location);
+            if (matched->InputRate == Sm3dlPicaVertexInputRate::PerVertex) {
+                perVertexMask |= locBit;
+                if ((movaAttrMask & locBit) != 0U) return false;
+            } else if ((decodeMask & locBit) != 0U) {
+                if (!DecodeParticleVertexAttribute(attr.Format, matched->ResolvedBytes(),
+                                                   attr.ByteOffset, attr.ComponentCount,
+                                                   fixedAttrs[attr.Location])) {
+                    return false;
+                }
+                decodedMask |= locBit;
+            }
+        }
+        if ((movaAttrMask & perVertexMask) != 0U) return false;
+        uint16_t missing = static_cast<uint16_t>(decodeMask & ~decodedMask);
+        while (missing != 0U) {
+            const uint8_t idx = static_cast<uint8_t>(std::countr_zero(missing));
+            fixedAttrs[idx] = {0.0F, 0.0F, 0.0F, 1.0F};
+            missing &= static_cast<uint16_t>(missing - 1U);
+        }
+        return true;
+    };
+
+    const auto collectAllAttrs =
+        [](const Sm3dlPicaVulkanDrawPlan& draw, uint16_t movaAttrMask,
+           std::array<std::array<float, 4>, 16>& fixedAttrs) noexcept -> bool {
+        const Sm3dlPicaVulkanVertexBinding* bindingById[16]{};
+        for (const auto& binding : draw.VertexBindings) {
+            if (binding.Binding < 16U) {
+                bindingById[binding.Binding] = &binding;
+            }
+        }
         uint16_t perVertexMask = 0U;
         for (auto& vec : fixedAttrs) vec = {0.0F, 0.0F, 0.0F, 1.0F};
         for (const auto& attr : draw.VertexAttributes) {
             if (attr.Location >= 16U) continue;
-            const Sm3dlPicaVulkanVertexBinding* matched = nullptr;
-            for (const auto& binding : draw.VertexBindings) {
-                if (binding.Binding == attr.Binding) {
-                    matched = &binding;
-                    break;
+            const Sm3dlPicaVulkanVertexBinding* matched =
+                attr.Binding < 16U ? bindingById[attr.Binding] : nullptr;
+            if (matched == nullptr) {
+                for (const auto& binding : draw.VertexBindings) {
+                    if (binding.Binding == attr.Binding) {
+                        matched = &binding;
+                        break;
+                    }
                 }
             }
             if (matched == nullptr) return false;
@@ -7747,17 +8003,18 @@ bool ResolveConstantIndexedUniformReads(
         return (movaAttrMask & perVertexMask) == 0U;
     };
 
-    std::array<std::array<float, 4>, 16> curAttrs{};
-    std::array<std::array<float, 4>, 16> prevAttrs{};
-    if (!collectAttrs(current, currentReads.MovaAttrMask, curAttrs) ||
-        !collectAttrs(previous, prevReads.MovaAttrMask, prevAttrs)) {
-        return false;
-    }
+    // Filter dynamic branch taint to ONLY the specific IFC/CALLC/JMPC PCs whose
+    // bodies statically reach MOVA, an indexed float uniform read, or END. Later
+    // unrelated lighting/fog branches comparing per-object matrices (c25..c27)
+    // cannot alter IndexedRead and are excluded from the cache key.
+    const bool useIndexedOnly =
+        !currentReads.IndexedBranchOverflow && !prevReads.IndexedBranchOverflow;
 
-    const auto evalOne = [](const Sm3dlPicaVulkanDrawPlan& draw,
-                            const std::array<std::array<float, 4>, 16>& attrs,
-                            const DrawUniformReads& drawReads,
-                            RowMask& readsOut) -> bool {
+    const auto evalOne = [&](const Sm3dlPicaVulkanDrawPlan& draw,
+                             const DrawUniformReads& drawReads,
+                             RowMask& readsOut,
+                             const ConstantIndexedReadsCacheEntry*& hitEntryOut) -> bool {
+        hitEntryOut = nullptr;
         const auto& prog = *draw.VertexShader.TemporalProgram;
         std::array<std::array<uint8_t, 4>, 4> ints{};
         for (size_t i = 0; i < 4U; ++i) {
@@ -7765,11 +8022,15 @@ bool ResolveConstantIndexedUniformReads(
                 ints[i][c] = static_cast<uint8_t>(draw.VertexShader.Uniforms.Integers[i][c] & 0xFFU);
             }
         }
+        const uint16_t keyAttrMask =
+            useIndexedOnly ? static_cast<uint16_t>(drawReads.MovaAttrMask | drawReads.IndexedAttrMask)
+                           : drawReads.DiscreteAttrMask;
+        const uint8_t indexedOnlyFlag = useIndexedOnly ? 1U : 0U;
         uint8_t attrIndices[ConstantIndexedReadsCacheEntry::kMaxAttrs];
         uint8_t attrCount = 0U;
         bool cacheable = true;
         {
-            uint16_t mask = drawReads.DiscreteAttrMask;
+            uint16_t mask = keyAttrMask;
             while (mask != 0U) {
                 if (attrCount >= ConstantIndexedReadsCacheEntry::kMaxAttrs) {
                     cacheable = false;
@@ -7778,6 +8039,17 @@ bool ResolveConstantIndexedUniformReads(
                 const uint8_t idx = static_cast<uint8_t>(std::countr_zero(mask));
                 attrIndices[attrCount++] = idx;
                 mask &= static_cast<uint16_t>(mask - 1U);
+            }
+        }
+
+        std::array<std::array<float, 4>, 16> attrs;
+        if (cacheable) {
+            if (!collectDiscreteAttrs(draw, drawReads.MovaAttrMask, keyAttrMask, attrs)) {
+                return false;
+            }
+        } else {
+            if (!collectAllAttrs(draw, drawReads.MovaAttrMask, attrs)) {
+                return false;
             }
         }
 
@@ -7792,7 +8064,8 @@ bool ResolveConstantIndexedUniformReads(
                  0xbf58476d1ce4e5b9ULL;
             h ^= (static_cast<uint64_t>(prog.MainOffset) |
                   (static_cast<uint64_t>(boolMask) << 16U) |
-                  (static_cast<uint64_t>(drawReads.DiscreteAttrMask) << 32U)) *
+                  (static_cast<uint64_t>(keyAttrMask) << 32U) |
+                  (static_cast<uint64_t>(indexedOnlyFlag) << 48U)) *
                  0x94d049bb133111ebULL;
             uint64_t i0 = 0U, i1 = 0U;
             std::memcpy(&i0, &ints, 8U);
@@ -7811,11 +8084,12 @@ bool ResolveConstantIndexedUniformReads(
             for (size_t way = 0U; way < ConstantIndexedReadsCacheSet::kWays; ++way) {
                 const auto& entry = cacheSet->Ways[way];
                 if (entry.Valid == 0U ||
+                    entry.IndexedOnly != indexedOnlyFlag ||
                     entry.ProgramWords.get() != prog.ProgramWords.get() ||
                     entry.SwizzleWords.get() != prog.SwizzleWords.get() ||
                     entry.MainOffset != prog.MainOffset ||
                     entry.BooleanMask != boolMask ||
-                    entry.DiscreteAttrMask != drawReads.DiscreteAttrMask ||
+                    entry.DiscreteAttrMask != keyAttrMask ||
                     std::memcmp(&entry.Integers, &ints, sizeof(ints)) != 0) {
                     continue;
                 }
@@ -7836,8 +8110,13 @@ bool ResolveConstantIndexedUniformReads(
                 }
                 if (match) {
                     readsOut = entry.ExactReads;
+                    hitEntryOut = &entry;
                     return entry.Completed != 0U;
                 }
+            }
+            // Cache miss: decode all PerInstance attributes for the CPU evaluator.
+            if (!collectAllAttrs(draw, drawReads.MovaAttrMask, attrs)) {
+                return false;
             }
         }
 
@@ -7858,17 +8137,26 @@ bool ResolveConstantIndexedUniformReads(
         readsOut = {0ULL, 0ULL};
         cpuIn.FloatUniformReads = &readsOut;
         PicaVertexProgramCpuTaint taint{};
-        if (cacheable) {
+        if (cacheable || useIndexedOnly) {
             cpuIn.Taint = &taint;
         }
+        if (useIndexedOnly) {
+            cpuIn.IndexedBranchFilterActive = true;
+            cpuIn.IndexedBranchPcs = drawReads.IndexedBranchPcs.data();
+            cpuIn.IndexedBranchPcCount = drawReads.IndexedBranchCount;
+        }
         const bool completed = EvaluatePicaVertexProgramOnCpu(cpuIn, attrs).Completed;
+        if (useIndexedOnly) {
+            readsOut = taint.IndexedRead;
+        }
 
         if (cacheable && cacheSet != nullptr) {
+            const auto& keyDisc = useIndexedOnly ? taint.MovaDiscrete : taint.Discrete;
             uint8_t discIndices[ConstantIndexedReadsCacheEntry::kMaxDiscreteRows];
             uint8_t discCount = 0U;
             bool discFits = true;
             for (size_t w = 0U; w < 2U && discFits; ++w) {
-                uint64_t bits = taint.Discrete[w];
+                uint64_t bits = keyDisc[w];
                 if (w == 1U) bits &= (uint64_t{1} << 32U) - 1U;
                 while (bits != 0U) {
                     if (discCount >= ConstantIndexedReadsCacheEntry::kMaxDiscreteRows) {
@@ -7896,11 +8184,12 @@ bool ResolveConstantIndexedUniformReads(
                 dst.SwizzleWords = prog.SwizzleWords;
                 dst.MainOffset = prog.MainOffset;
                 dst.BooleanMask = boolMask;
-                dst.DiscreteAttrMask = drawReads.DiscreteAttrMask;
+                dst.DiscreteAttrMask = keyAttrMask;
                 dst.AttrCount = attrCount;
                 dst.DiscreteRowCount = discCount;
                 dst.Valid = 1U;
                 dst.Completed = completed ? 1U : 0U;
+                dst.IndexedOnly = indexedOnlyFlag;
                 dst.Integers = ints;
                 for (uint8_t i = 0U; i < attrCount; ++i) {
                     dst.AttrIdx[i] = attrIndices[i];
@@ -7912,16 +8201,50 @@ bool ResolveConstantIndexedUniformReads(
                     dst.DiscreteRowVal[i] = floats[discIndices[i]];
                 }
                 dst.ExactReads = readsOut;
+                hitEntryOut = &dst;
             }
         }
         return completed;
     };
 
     RowMask curExact{};
+    const ConstantIndexedReadsCacheEntry* curEntry = nullptr;
+    if (!evalOne(current, currentReads, curExact, curEntry)) {
+        return false;
+    }
+    // Fast verification for `previous`: when both steps share the same shader
+    // variant, booleans, and integers, verify `previous` directly against
+    // `curEntry` without hashing or scanning the cache a second time.
+    if (sameVariant && curEntry != nullptr &&
+        previous.VertexShader.Uniforms.Integers == current.VertexShader.Uniforms.Integers) {
+        std::array<std::array<float, 4>, 16> prevDiscrete;
+        if (!collectDiscreteAttrs(previous, prevReads.MovaAttrMask, curEntry->DiscreteAttrMask, prevDiscrete)) {
+            return false;
+        }
+        bool sameAsCur = true;
+        for (uint8_t i = 0U; i < curEntry->AttrCount; ++i) {
+            if (!SameFloatRowBits(prevDiscrete[curEntry->AttrIdx[i]], curEntry->AttrVal[i])) {
+                sameAsCur = false;
+                break;
+            }
+        }
+        if (sameAsCur) {
+            const auto& prevFloats = previous.VertexShader.Uniforms.Floats;
+            for (uint8_t i = 0U; i < curEntry->DiscreteRowCount; ++i) {
+                if (!SameFloatRowBits(prevFloats[curEntry->DiscreteRowIdx[i]], curEntry->DiscreteRowVal[i])) {
+                    sameAsCur = false;
+                    break;
+                }
+            }
+        }
+        if (sameAsCur) [[likely]] {
+            exactReadsOut = curExact;
+            return true;
+        }
+    }
     RowMask prevExact{};
-    if (!evalOne(current, curAttrs, currentReads, curExact) ||
-        !evalOne(previous, prevAttrs, prevReads, prevExact) ||
-        curExact != prevExact) {
+    const ConstantIndexedReadsCacheEntry* prevEntry = nullptr;
+    if (!evalOne(previous, prevReads, prevExact, prevEntry) || curExact != prevExact) {
         return false;
     }
     exactReadsOut = curExact;
@@ -7932,7 +8255,8 @@ void ApplyRigidUniformMatrixGroups(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current, float alpha,
     Sm3dlPicaVertexUniformState& vertexUniforms,
-    const std::array<bool, 96>* leadMoves) {
+    const std::array<bool, 96>* leadMoves,
+    const std::array<uint64_t, 2>* changedRows = nullptr) {
     if (!RigidMatrixBlendEnabled()) return;
     if (!(alpha > 0.0F) || alpha == 1.0F) return;
     const auto& program = current.VertexShader.TemporalProgram;
@@ -8839,17 +9163,34 @@ void ApplyRigidUniformMatrixGroups(
 
     // 2. Directly read 3-row transforms (e.g. a rigid model matrix).
     if (hasDirect) {
-        for (size_t wordIdx = 0; wordIdx < 2U; ++wordIdx) {
-            uint64_t bits = wordIdx == 0U ? directOnly0 : directOnly1;
-            while (bits != 0U) {
-                const size_t row = wordIdx * 64U + static_cast<size_t>(std::countr_zero(bits));
-                bits &= bits - 1U;
-                if (row + 3U > kRows || isHandled(row) ||
-                    !maskBit(directOnly0, directOnly1, row + 1U) ||
-                    !maskBit(directOnly0, directOnly1, row + 2U)) {
-                    continue;
+        const uint64_t chg0 = changedRows != nullptr ? (*changedRows)[0] : ~0ULL;
+        const uint64_t chg1 = changedRows != nullptr ? ((*changedRows)[1] & kHighMask) : kHighMask;
+        if (((chg0 & directOnly0) | (chg1 & directOnly1)) != 0U) {
+            const auto anyBitInSpan = [](uint64_t w0, uint64_t w1, size_t start, size_t count) noexcept -> bool {
+                const uint64_t mask = (uint64_t{1} << count) - 1U;
+                if (start + count <= 64U) [[likely]] return (w0 & (mask << start)) != 0U;
+                if (start >= 64U) return (w1 & (mask << (start - 64U))) != 0U;
+                const uint64_t lo = mask << start;
+                const uint64_t hi = mask >> (64U - start);
+                return ((w0 & lo) | (w1 & hi)) != 0U;
+            };
+            for (size_t wordIdx = 0; wordIdx < 2U; ++wordIdx) {
+                uint64_t bits = wordIdx == 0U ? directOnly0 : directOnly1;
+                while (bits != 0U) {
+                    const size_t row = wordIdx * 64U + static_cast<size_t>(std::countr_zero(bits));
+                    bits &= bits - 1U;
+                    if (row + 3U > kRows || isHandled(row) ||
+                        !maskBit(directOnly0, directOnly1, row + 1U) ||
+                        !maskBit(directOnly0, directOnly1, row + 2U)) {
+                        continue;
+                    }
+                    // Skip unchanged 3-row direct groups whose rows neither changed
+                    // themselves nor can block an overlapping changed group at row+1/row+2.
+                    if (changedRows != nullptr && !anyBitInSpan(chg0, chg1, row, 5U)) {
+                        continue;
+                    }
+                    (void)processDirectGroup(row);
                 }
-                (void)processDirectGroup(row);
             }
         }
     }
@@ -9569,6 +9910,16 @@ void InterpolateVisualVertexUniforms(
         return;
     }
     if (!(alpha > 0.0F && alpha < 1.0F)) return;
+    // Fast-out for static NW4C world chunks where only the camera rows (c86..c92)
+    // changed: zero model, bone, or texture-scroll uniforms moved, so skip both
+    // the texture-unwrap L1/taint probe and rigid matrix decomposition completely.
+    if (nw4cView && changedRows != nullptr) {
+        constexpr uint64_t kNonCameraHighMask = (uint64_t{1} << (0x56U - 64U)) - 1U;
+        if (((*changedRows)[0] | ((*changedRows)[1] & kNonCameraHighMask)) == 0U &&
+            !CmbAffineLayouts(previous, current)) {
+            return;
+        }
+    }
     const auto& previousProgram = previous.VertexShader.TemporalProgram;
     const auto& currentProgram = current.VertexShader.TemporalProgram;
     if (previousProgram && currentProgram) {
@@ -9611,17 +9962,15 @@ void InterpolateVisualVertexUniforms(
             // distinct vertices with +/-delta to prove a constant vertex-
             // independent UV translation derivative (unit or non-unit scale).
             const auto hasPeriodicTexture = [](const Sm3dlPicaDecodedDrawState& s) noexcept {
+                bool periodic = false;
                 for (const auto& tex : s.Textures) {
                     if (!tex.Enabled) continue;
                     if (tex.Type != 0U) return false;
-                }
-                for (const auto& tex : s.Textures) {
-                    if (!tex.Enabled) continue;
                     if (tex.WrapS == 2U || tex.WrapS == 3U || tex.WrapT == 2U || tex.WrapT == 3U) {
-                        return true;
+                        periodic = true;
                     }
                 }
-                return false;
+                return periodic;
             };
             const bool sameProgram =
                 previousProgram->MainOffset == currentProgram->MainOffset &&
@@ -9651,6 +10000,7 @@ void InterpolateVisualVertexUniforms(
                     std::array<std::array<uint8_t, 2>, 24> Semantics{};
                     std::array<uint64_t, 2> PureRows{};
                     std::array<uint64_t, 2> TexRows{};
+                    std::array<std::array<uint64_t, 2>, 6> TexCoordRows{};
                     std::array<bool, 6> TexAliased{};
                     std::array<uint8_t, 6> TexOutRegs{};
                     uint8_t TexOutRegCount = 0U;
@@ -9666,6 +10016,7 @@ void InterpolateVisualVertexUniforms(
                     std::array<std::array<uint8_t, 2>, 24> Sem{};
                     std::array<uint64_t, 2> PureRows{};
                     std::array<uint64_t, 2> TexRows{};
+                    std::array<std::array<uint64_t, 2>, 6> TexCoordRows{};
                     std::array<bool, 6> TexAliased{};
                     std::array<uint8_t, 6> TexOutRegs{};
                     uint8_t TexOutRegCount = 0U;
@@ -9677,6 +10028,7 @@ void InterpolateVisualVertexUniforms(
 
                 std::array<uint64_t, 2> pureRows{};
                 std::array<uint64_t, 2> texRowsMask{};
+                std::array<std::array<uint64_t, 2>, 6> texCoordRows{};
                 std::array<bool, 6> texAliased{};
                 std::array<uint8_t, 6> texOutRegs{};
                 uint8_t texOutRegCount = 0U;
@@ -9694,13 +10046,22 @@ void InterpolateVisualVertexUniforms(
                     l1Slot.Entry == currentProgram->MainOffset &&
                     l1Slot.Bools == current.VertexShader.Uniforms.BooleanMask &&
                     l1Slot.RawInts == rawInts && l1Slot.Sem == outSem) [[likely]] {
-                    pureRows = l1Slot.PureRows;
-                    texRowsMask = l1Slot.TexRows;
-                    texAliased = l1Slot.TexAliased;
-                    texOutRegs = l1Slot.TexOutRegs;
-                    texOutRegCount = l1Slot.TexOutRegCount;
-                    staticTaint = l1Slot.StaticTaint;
-                    anyTexMapped = l1Slot.AnyTexMapped;
+                    if (!l1Slot.AnyTexMapped ||
+                        (changedRows != nullptr &&
+                         ((l1Slot.PureRows[0] & (*changedRows)[0]) |
+                          (l1Slot.PureRows[1] & (*changedRows)[1])) == 0U)) [[likely]] {
+                        pureRows = {0ULL, 0ULL};
+                        anyTexMapped = false;
+                    } else {
+                        pureRows = l1Slot.PureRows;
+                        texRowsMask = l1Slot.TexRows;
+                        texCoordRows = l1Slot.TexCoordRows;
+                        texAliased = l1Slot.TexAliased;
+                        texOutRegs = l1Slot.TexOutRegs;
+                        texOutRegCount = l1Slot.TexOutRegCount;
+                        staticTaint = l1Slot.StaticTaint;
+                        anyTexMapped = l1Slot.AnyTexMapped;
+                    }
                 } else {
                     std::array<std::array<uint8_t, 4>, 4> ints{};
                     for (size_t i = 0; i < 4U; ++i) {
@@ -9717,6 +10078,7 @@ void InterpolateVisualVertexUniforms(
                             entry.Integers == ints && entry.Semantics == outSem) {
                             pureRows = entry.PureRows;
                             texRowsMask = entry.TexRows;
+                            texCoordRows = entry.TexCoordRows;
                             texAliased = entry.TexAliased;
                             texOutRegs = entry.TexOutRegs;
                             texOutRegCount = entry.TexOutRegCount;
@@ -9794,6 +10156,12 @@ void InterpolateVisualVertexUniforms(
                                     }
                                 }
                                 constexpr uint64_t kHighRowMask = (uint64_t{1} << (96U - 64U)) - 1U;
+                                for (size_t tc = 0; tc < 6U; ++tc) {
+                                    const auto [reg, comp] = outSem[kTexSemantics[tc]];
+                                    if (reg >= 16U || comp >= 4U) continue;
+                                    texCoordRows[tc][0] = resolvedTaint->Outputs[reg][comp][0];
+                                    texCoordRows[tc][1] = resolvedTaint->Outputs[reg][comp][1] & kHighRowMask;
+                                }
                                 texRowsMask[0] = texRows[0];
                                 texRowsMask[1] = texRows[1] & kHighRowMask;
                                 pureRows[0] = texRows[0] & ~nonTexRows[0];
@@ -9803,7 +10171,7 @@ void InterpolateVisualVertexUniforms(
                         if (taintMemo.size() >= 64U) taintMemo.clear();
                         taintMemo.push_back({currentProgram->ProgramWords, currentProgram->SwizzleWords,
                                              currentProgram->MainOffset, current.VertexShader.Uniforms.BooleanMask,
-                                             ints, outSem, pureRows, texRowsMask, texAliased,
+                                             ints, outSem, pureRows, texRowsMask, texCoordRows, texAliased,
                                              texOutRegs, texOutRegCount, staticTaint, anyTexMapped});
                     }
                     l1Slot.ProgPtr = progPtr;
@@ -9814,6 +10182,7 @@ void InterpolateVisualVertexUniforms(
                     l1Slot.Sem = outSem;
                     l1Slot.PureRows = pureRows;
                     l1Slot.TexRows = texRowsMask;
+                    l1Slot.TexCoordRows = texCoordRows;
                     l1Slot.TexAliased = texAliased;
                     l1Slot.TexOutRegs = texOutRegs;
                     l1Slot.TexOutRegCount = texOutRegCount;
@@ -10027,7 +10396,7 @@ void InterpolateVisualVertexUniforms(
                             std::array<bool, 16> AttrConstant{};
                             std::array<std::array<float, 4>, 16> AttrConstantValues{};
                             std::array<uint64_t, 2> TexRows{};
-                            std::array<uint32_t, 32> UnchangedTexBits{};
+                            std::array<uint32_t, 96> UnchangedTexBits{};
                             uint8_t UnchangedTexCount = 0U;
                             uint8_t ProvenCount = 0U;
                             bool Valid = false;
@@ -10038,13 +10407,25 @@ void InterpolateVisualVertexUniforms(
                         static thread_local uint32_t probeMemoValidMask = 0U;
                         static thread_local uint32_t probeMemoCursor = 0U;
 
-                        // Fingerprint unchanged components of texRows (all rows that can affect UV)
-                        // so any scale/matrix change in texRows misses cleanly.
-                        std::array<uint32_t, 32> curUnchangedBits{};
+                        // Fingerprint unchanged components of only the texcoords
+                        // reached by `activePure` so unrelated changing rows on
+                        // another texcoord (e.g. environment-map View*Model on
+                        // texcoord2) do not invalidate scrolling UV memo hits.
+                        std::array<uint64_t, 2> memoTexRows{};
+                        for (size_t tc = 0; tc < 6U; ++tc) {
+                            if (((texCoordRows[tc][0] & activePure0) | (texCoordRows[tc][1] & activePure1)) != 0U) {
+                                memoTexRows[0] |= texCoordRows[tc][0];
+                                memoTexRows[1] |= texCoordRows[tc][1];
+                            }
+                        }
+                        if ((memoTexRows[0] | memoTexRows[1]) == 0U) {
+                            memoTexRows = texRowsMask;
+                        }
+                        std::array<uint32_t, 96> curUnchangedBits{};
                         uint8_t curUnchangedCount = 0U;
                         bool canMemoProbe = (changedCount <= 16U);
                         for (size_t w = 0; w < 2U && canMemoProbe; ++w) {
-                            uint64_t bits = texRowsMask[w];
+                            uint64_t bits = memoTexRows[w];
                             while (bits != 0U && canMemoProbe) {
                                 const size_t row = w * 64U + static_cast<size_t>(std::countr_zero(bits));
                                 bits &= bits - 1U;
@@ -10074,8 +10455,8 @@ void InterpolateVisualVertexUniforms(
                             probeKeyHash = progId ^
                                 (uint64_t{currentProgram->MainOffset} << 32U) ^
                                 uint64_t{current.VertexShader.Uniforms.BooleanMask};
-                            probeKeyHash = (probeKeyHash ^ texRowsMask[0]) * 1099511628211ULL;
-                            probeKeyHash = (probeKeyHash ^ texRowsMask[1]) * 1099511628211ULL;
+                            probeKeyHash = (probeKeyHash ^ memoTexRows[0]) * 1099511628211ULL;
+                            probeKeyHash = (probeKeyHash ^ memoTexRows[1]) * 1099511628211ULL;
                             probeKeyHash =
                                 (probeKeyHash ^
                                  ((uint64_t{curUnchangedCount} << 8U) | uint64_t{changedCount})) *
@@ -10106,7 +10487,7 @@ void InterpolateVisualVertexUniforms(
                                     entry.ProgId != progId ||
                                     entry.MainOffset != currentProgram->MainOffset ||
                                     entry.BooleanMask != current.VertexShader.Uniforms.BooleanMask ||
-                                    entry.TexRows != texRowsMask ||
+                                    entry.TexRows != memoTexRows ||
                                     entry.UnchangedTexCount != curUnchangedCount ||
                                     entry.Integers != ints ||
                                     entry.Semantics != outSem ||
@@ -10419,7 +10800,7 @@ void InterpolateVisualVertexUniforms(
                                         dst.AttrArity = attrArity;
                                         dst.AttrConstant = attrConstant;
                                         dst.AttrConstantValues = attrConstantValues;
-                                        dst.TexRows = texRowsMask;
+                                        dst.TexRows = memoTexRows;
                                         dst.UnchangedTexBits = curUnchangedBits;
                                         dst.UnchangedTexCount = curUnchangedCount;
                                         dst.ProvenCount = static_cast<uint8_t>(provenCount);
@@ -10517,7 +10898,7 @@ void InterpolateVisualVertexUniforms(
         constexpr uint64_t kRigidHighMask = (uint64_t{1} << (0x56U - 64U)) - 1U;
         if (changedRows == nullptr ||
             ((*changedRows)[0] | ((*changedRows)[1] & kRigidHighMask)) != 0U) {
-            ApplyRigidUniformMatrixGroups(previous, current, alpha, vertexUniforms, nullptr);
+            ApplyRigidUniformMatrixGroups(previous, current, alpha, vertexUniforms, nullptr, changedRows);
         }
         return;
     }

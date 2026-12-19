@@ -554,6 +554,9 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
         fb.DepthPhysicalAddress != planA.State.Framebuffer.DepthPhysicalAddress) {
       continue;
     }
+    if (plan.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere) {
+      continue;
+    }
     if (!merger.Depth.TestEnabled || !merger.Depth.WriteEnabled ||
         (merger.Depth.Compare != Sm3dlPicaCompareFunction::Less &&
          merger.Depth.Compare != Sm3dlPicaCompareFunction::LessOrEqual) ||
@@ -565,6 +568,21 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
       continue;
     }
     prepass.push_back(static_cast<uint32_t>(index));
+  }
+  // Depth-only prepass writes only min(z) with colour writes disabled, no
+  // stencil, and one shared empty fragment shader, so draw order produces the
+  // exact same depth buffer. Grouping by (VertexShader, GeometryIdentity) cuts
+  // redundant shader, vertex-layout, and VBO/IBO binds across wide scenes.
+  if (prepass.size() > 1U) {
+    std::stable_sort(prepass.begin(), prepass.end(),
+                     [&](uint32_t lhsIdx, uint32_t rhsIdx) noexcept {
+                       const auto &lhs = *draws[lhsIdx].BasePlan;
+                       const auto &rhs = *draws[rhsIdx].BasePlan;
+                       if (lhs.VertexShader.StateKey != rhs.VertexShader.StateKey) {
+                         return lhs.VertexShader.StateKey < rhs.VertexShader.StateKey;
+                       }
+                       return lhs.GeometryIdentity < rhs.GeometryIdentity;
+                     });
   }
 #if !defined(__SWITCH__)
   // SM3DL_DEPTH_PREPASS_RANGE=from:to (desktop bisection): only the
@@ -1240,6 +1258,14 @@ void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs) {
   snapshot.ChecksConfirmed.store(tuner.ChecksConfirmed(), std::memory_order_relaxed);
   snapshot.LastMeanA.store(tuner.LastMeanA(), std::memory_order_relaxed);
   snapshot.LastMeanB.store(tuner.LastMeanB(), std::memory_order_relaxed);
+}
+
+void NotifySm3dlPicaDepthPrepassSceneChange() noexcept {
+  auto &tuner = DepthPrepassTuner();
+  tuner.NotifySceneTransition();
+  auto &snapshot = gDepthPrepassTunerSnapshot;
+  snapshot.State.store(static_cast<uint32_t>(tuner.CurrentState()), std::memory_order_relaxed);
+  snapshot.ChosenB.store(tuner.ChosenB(), std::memory_order_relaxed);
 }
 
 int Sm3dlPicaConfiguredDepthPrepassMenuValue() {

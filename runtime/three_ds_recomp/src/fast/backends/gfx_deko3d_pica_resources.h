@@ -234,6 +234,7 @@ class PicaResources {
     void ClearExternalUniformPointers() noexcept {
         mLastVertexUniforms.ClearExternalPointers();
         mLastFragmentUniforms.ClearExternalPointers();
+        ++mVertexPtrEpoch;
     }
 
     // Everything a draw reads, recorded into the frame (uploads included).
@@ -242,7 +243,7 @@ class PicaResources {
                  const std::array<DkResHandle, 3>* preResolvedTextures = nullptr, bool geometryCacheEnabled = true,
                  size_t vertexUsedBytes = static_cast<size_t>(-1),
                  size_t fragmentUsedBytes = static_cast<size_t>(-1), bool need2dUiClass = false,
-                 bool* is2dUiOut = nullptr);
+                 bool* is2dUiOut = nullptr, bool skipFragment = false);
 
     // Separated invalidations so steady-state frames without copy-engine image
     // uploads never stall command-list prefetch behind DkBarrier_Full.
@@ -601,6 +602,18 @@ class PicaResources {
     };
     static constexpr size_t kFragmentGenFastSlots = 256U;
     std::array<FragmentGenFastEntry, kFragmentGenFastSlots> mFragmentGenFast{};
+    struct VertexPtrFastEntry {
+        uint64_t Frame = ~0ULL;
+        uint64_t Epoch = 0U;
+        const uint8_t* Data = nullptr;
+        DkGpuAddr Address = DK_GPU_ADDR_INVALID;
+        size_t BlockBytes = 0U;
+        uint32_t SentBytes = 0U;
+        uint32_t BoundSize = 0U;
+    };
+    static constexpr size_t kVertexPtrFastSlots = 512U;
+    uint64_t mVertexPtrEpoch = 1U;
+    std::array<VertexPtrFastEntry, kVertexPtrFastSlots> mVertexPtrFast{};
     PicaResourceStats mStats{};
 };
 

@@ -197,8 +197,33 @@ void TestDepthPrepassDefaultTunerThresholds() {
     GpuVariantTuner tuner;
     runWithLag(tuner, 9.0, 9.2, 200);
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && !tuner.ChosenB());
-    runWithLag(tuner, 17.5, 11.7, 48);
+    runWithLag(tuner, 17.5, 11.7, 36);
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+  }
+
+  // Stage transition clears stale Hold(off) back to Idle immediately, while
+  // keeping Hold(on) active across heavy stages.
+  {
+    GpuVariantTuner tuner;
+    runWithLag(tuner, 9.0, 9.2, 200);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && !tuner.ChosenB());
+    tuner.NotifySceneTransition();
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle && !tuner.ChosenB());
+    runWithLag(tuner, 16.5, 11.2, 32);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+    tuner.NotifySceneTransition();
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+  }
+
+  // Thrash guard: if plain A (13.0 ms) genuinely beat prepass B (14.5 ms),
+  // staying at 13.0 ms must NOT repeatedly re-trigger trials.
+  {
+    GpuVariantTuner tuner;
+    runWithLag(tuner, 13.0, 14.5, 160);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && !tuner.ChosenB());
+    const uint64_t trialsBefore = tuner.Trials();
+    runWithLag(tuner, 13.0, 14.5, 200);
+    CHECK(tuner.Trials() == trialsBefore);
   }
 }
 

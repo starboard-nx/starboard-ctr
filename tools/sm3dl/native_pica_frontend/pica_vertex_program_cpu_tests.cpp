@@ -915,6 +915,58 @@ void TestRowTracking() {
     }
 }
 
+void TestIndexedBranchFilter() {
+    gSection = "indexed branch filter";
+    using Rows = Sm3dlNativeGame::PicaVertexProgramCpuTaint::Rows;
+    const auto rows = [](std::initializer_list<unsigned> list) {
+        Rows result{};
+        for (const unsigned row : list) result[row / 64U] |= uint64_t{1} << (row % 64U);
+        return result;
+    };
+    for (const bool preTaken : {false, true}) {
+        Shader shader;
+        shader.Floats[7] = {0.0F, 3.0F, 0.0F, 0.0F};
+        shader.Floats[10] = {preTaken ? 5.0F : -5.0F, 0.0F, 0.0F, 0.0F};
+        shader.Floats[25] = {5.0F, 0.0F, 0.0F, 0.0F};
+        shader.Inputs[0] = {1.0F, 0.0F, 0.0F, 0.0F};
+        const uint32_t all = shader.Desc("xyzw");
+        const uint32_t xOnly = shader.Desc("x");
+        const uint32_t ay = shader.Desc("y", "yyyy");
+        shader.Code = {
+            Cmp(C(10), V(2), GT, GT, all),       // 0: pre-MOVA compare
+            F2(IFC, 6, 0, CondX, true, false),   // 1: branch guarding MOVA + indexed reads
+            F1(MOVA, 0, V(0), 0, xOnly),         // 2: a0.x = 1
+            F1(MOV, R(0), C(6), 0, all, A0X),    // 3: r0 = c7 (indexed)
+            F1(MOVA, 0, R(0), 0, ay),            // 4: a0.y = 3
+            F1(MOV, O(0), C(64), 0, all, A0Y),   // 5: o0 = c67 (indexed)
+            Cmp(C(25), V(2), GT, GT, all),       // 6: post-MOVA unrelated lighting compare
+            F2(IFC, 9, 0, CondX, true, false),   // 7: unrelated branch
+            F1(MOV, O(1), C(11), 0, all),        // 8
+            F2(END, 0, 0),                       // 9
+        };
+        PicaVertexProgramCpuInput input;
+        input.Program = shader.Code;
+        input.Swizzles = shader.Descriptors;
+        input.FloatUniforms = &shader.Floats;
+        input.IntegerUniforms = &shader.Integers;
+        input.BooleanUniforms = &shader.Booleans;
+        const uint16_t indexedPcs[1] = {1U};
+        input.IndexedBranchFilterActive = true;
+        input.IndexedBranchPcs = indexedPcs;
+        input.IndexedBranchPcCount = 1U;
+        Sm3dlNativeGame::PicaVertexProgramCpuTaint taint;
+        input.Taint = &taint;
+        const auto result = EvaluatePicaVertexProgramOnCpu(input, shader.Inputs);
+        Require(result.Completed, "filtered program did not complete");
+        Require(taint.Discrete == (preTaken ? rows({7, 10, 25}) : rows({10, 25})),
+                "full Discrete must still record both branch conditions");
+        Require(taint.MovaDiscrete == (preTaken ? rows({7, 10}) : rows({10})),
+                "MovaDiscrete must include pre-MOVA IFC (c10) and exclude unrelated post-MOVA IFC (c25)");
+        Require(taint.IndexedRead == (preTaken ? rows({7, 67}) : Rows{}),
+                "IndexedRead must record only dynamically indexed uniform reads");
+    }
+}
+
 #include <optional>
 #include "pica_vertex_program_cpu_bench_programs.h"
 
@@ -971,7 +1023,9 @@ struct TaintState {
     std::array<Rows, 2> Compare{};
     Rows Control{};
     Rows Discrete{};
+    Rows MovaDiscrete{};
     Rows Read{};
+    Rows IndexedRead{};
 };
 
 struct Machine {
@@ -994,6 +1048,10 @@ struct Machine {
             int32_t offset = Address[addressRegister - 1U];
             if (offset < -128 || offset > 127) offset = 0;
             index = (index + offset) & 0x7F;
+            if (index < 96) {
+                Taint->IndexedRead[static_cast<size_t>(index) >> 6U] |=
+                    uint64_t{1} << (static_cast<size_t>(index) & 63U);
+            }
         }
         if (index < 96) rows[static_cast<size_t>(index) >> 6U] |= uint64_t{1} << (static_cast<size_t>(index) & 63U);
         return rows;
@@ -1170,6 +1228,7 @@ struct Machine {
                     if ((descriptor & (0x8U >> i)) == 0U) continue;
                     Taint->Address[i] = Union(ra[i], Taint->Control);
                     Taint->Discrete = Union(Taint->Discrete, Taint->Address[i]);
+                    Taint->MovaDiscrete = Union(Taint->MovaDiscrete, Taint->Address[i]);
                     Taint->Read = Union(Taint->Read, ra[i]);
                 }
             }
@@ -1318,7 +1377,9 @@ struct Machine {
     if (input.Taint != nullptr) {
         input.Taint->Outputs = taint->Outputs;
         input.Taint->Discrete = taint->Discrete;
+        input.Taint->MovaDiscrete = taint->MovaDiscrete;
         input.Taint->Read = taint->Read;
+        input.Taint->IndexedRead = taint->IndexedRead;
     }
     return result;
 }
@@ -2237,6 +2298,7 @@ int main() {
     TestEntryPointAndFailures();
     TestFloatRules();
     TestRowTracking();
+    TestIndexedBranchFilter();
     TestRandomEquivalenceAgainstReference();
     TestProgramIdentityCache();
     TestStaticFlatteningAndOutputSlice();

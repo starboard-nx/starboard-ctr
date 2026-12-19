@@ -644,15 +644,42 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaVertexStage(c
     return entry;
 }
 
-GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(const GfxNativePicaDrawView& draw) {
+bool GfxRenderingAPIDeko3d::IsPlainNoSideEffectFragment(const GfxNativePicaDrawView& draw) noexcept {
+    if (draw.FragmentShaderSource.empty()) {
+        return false;
+    }
+    const auto& id = draw.FragmentShaderSourceIdentity;
+    if (id.Available()) {
+        const size_t slot = static_cast<size_t>((id.Id ^ (id.Id >> 17U)) & (kPlainNoSideEffectFragSlots - 1U));
+        auto& entry = mPlainNoSideEffectFragL1[slot];
+        if (entry.Valid && entry.Id == id.Id) [[likely]] {
+            return entry.Plain;
+        }
+        const std::string_view src = draw.FragmentShaderSource;
+        const bool plain = src.find("discard") == std::string_view::npos &&
+                           src.find("gl_FragDepth") == std::string_view::npos &&
+                           src.find("imageStore") == std::string_view::npos &&
+                           src.find("imageAtomic") == std::string_view::npos;
+        entry = {true, plain, id.Id};
+        return plain;
+    }
+    const std::string_view src = draw.FragmentShaderSource;
+    return src.find("discard") == std::string_view::npos &&
+           src.find("gl_FragDepth") == std::string_view::npos &&
+           src.find("imageStore") == std::string_view::npos &&
+           src.find("imageAtomic") == std::string_view::npos;
+}
+
+GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(const GfxNativePicaDrawView& draw,
+                                                                             bool noColorShader) {
     PicaProgram program;
     // Coupled stencil-write / stencil-test passes (e.g. shadow volumes and
     // their darkening pass) must not be half-skipped while a stage compiles:
     // dropping one pass leaves unbalanced stencil bits and renders a solid
     // black patch. Wait synchronously for stencil draws' shader stages.
     const bool mustComplete = draw.Stencil.Enabled;
-    if (draw.DepthOnly) {
-        if (!mustComplete && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
+    if (draw.DepthOnly || noColorShader) {
+        if (draw.DepthOnly && !mustComplete && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
             if (!draw.FragmentShaderSource.empty() &&
                 draw.FragmentShaderSource != Renderer3ds::kPicaDepthOnlyFragmentSource) {
                 const auto fragment = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
@@ -682,11 +709,18 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         }
         program.Vertex = vertex.Shader;
         program.VertexUsedBytes = vertex.UsedUniformBytes;
-        // Depth-only copy (config/depth_prepass): the embedded stage without
-        // outputs; not counted with the draws' own programs.
+        // Depth-only copy (config/depth_prepass) or colour-mask-zero
+        // stencil/depth pass without discard/gl_FragDepth: bind the empty
+        // embedded fragment shader so Maxwell rasterises depth/stencil without
+        // executing unused TEV/texture/lighting instructions.
         program.Fragment = program.Vertex != nullptr ? mDepthOnlyFragment : nullptr;
         program.FragmentUsedBytes = 0U;
-        ++mCounters.PicaDepthOnlyDraws;
+        if (draw.DepthOnly) {
+            ++mCounters.PicaDepthOnlyDraws;
+        } else {
+            program.Pick = Deko3d::PickPicaProgram(program.Vertex != nullptr, program.Fragment != nullptr, false);
+            mCounters.Programs.Count(program.Pick);
+        }
         return program;
     }
 

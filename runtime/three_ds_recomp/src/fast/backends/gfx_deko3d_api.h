@@ -205,7 +205,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         size_t FragmentUsedBytes = static_cast<size_t>(-1);
     };
     // The shaders of a draw (package 3); no draw ever compiles.
-    PicaProgram ResolvePicaProgram(const GfxNativePicaDrawView& draw);
+    PicaProgram ResolvePicaProgram(const GfxNativePicaDrawView& draw, bool noColorShader = false);
+    [[nodiscard]] bool IsPlainNoSideEffectFragment(const GfxNativePicaDrawView& draw) noexcept;
     Deko3d::PicaStageEntry<DkShader> ResolvePicaStage(Deko3d::ShaderStage stage, std::string_view canonical,
                                                       Renderer3ds::PicaShaderSourceIdentity identity, bool block = true,
                                                       uint64_t waitLimitNs = Deko3d::kUnlimitedWaitNs);
@@ -227,7 +228,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
                         const Deko3d::PicaOutputMergerPlan& merger,
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
-                        bool needFxaaClass, bool is2dUi);
+                        bool needFxaaClass, bool is2dUi, bool noColorShader = false);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target);
     void DrawTargetBottomScrim(Deko3d::PicaTarget& target, float alpha, float heightFrac);
     void DrawPicaScanout(const GfxNativePicaDisplayTransferView& transfer, const Deko3d::PicaDisplay& display,
@@ -403,6 +404,13 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     } mLastProgramCache;
     static constexpr size_t kProgramL1Slots = 64U;
     std::array<LastProgramCache, kProgramL1Slots> mProgramL1{};
+    struct PlainNoSideEffectFragL1 {
+        bool Valid = false;
+        bool Plain = false;
+        uint64_t Id = 0;
+    };
+    static constexpr size_t kPlainNoSideEffectFragSlots = 32U;
+    std::array<PlainNoSideEffectFragL1, kPlainNoSideEffectFragSlots> mPlainNoSideEffectFragL1{};
     static size_t ProgramL1Index(uint64_t vertexId, uint64_t fragmentId, bool depthOnly) noexcept {
         uint64_t h = vertexId ^ (fragmentId * 0x9E3779B97F4A7C15ULL) ^ (depthOnly ? 0x517CC1B727220A95ULL : 0ULL);
         h ^= h >> 33U;

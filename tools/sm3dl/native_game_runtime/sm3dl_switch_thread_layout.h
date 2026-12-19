@@ -42,6 +42,7 @@ enum class SwitchThreadRole : uint8_t {
     Render,     // NativeRenderCommandStream: all of GL
     PicaPlan,   // pre-assembly of the PICA plans
     PicaFrontend, // GX requests off the game thread (sm3dl_native_pica_gx_worker.h)
+    StepPrePrepare, // async Resolve + Prepare + Sample(0.5) off the render thread
     HostAudio,  // HostAudioStream: stretch, resampling, SDL queue
     SdlAudio,   // SDL audio thread (audren)
     Service,    // any other pthread (log, Mesa, resources, loaders)
@@ -88,6 +89,7 @@ struct SwitchThreadLayoutConfig {
     case SwitchThreadRole::Render: return "render";
     case SwitchThreadRole::PicaPlan: return "plan";
     case SwitchThreadRole::PicaFrontend: return "gx";
+    case SwitchThreadRole::StepPrePrepare: return "preprep";
     case SwitchThreadRole::HostAudio: return "audio";
     case SwitchThreadRole::SdlAudio: return "sdl_audio";
     case SwitchThreadRole::Service: return "service";
@@ -197,6 +199,15 @@ struct SwitchThreadLayoutConfig {
         // core 2 while the render thread waits for the display.
         placement = legacy ? SwitchThreadPlacement{kSwitchGamePriority, -2, 0U}
                            : SwitchThreadPlacement{kSwitchRenderPriority, 1, 0x6U};
+        break;
+    case SwitchThreadRole::StepPrePrepare:
+        // Async visual transition worker (Resolve + Prepare + Sample): prefers
+        // core 1 and can borrow core 0 while the game thread sleeps between
+        // 30 Hz steps, strictly below Game (0x2C) and Audio (0x2B), above
+        // PicaPlan (0x2E), and excluded from core 2 so it never contends with
+        // the non-timesliced render thread (0x2D) on core 2.
+        placement = legacy ? SwitchThreadPlacement{kSwitchGamePriority, -2, 0U}
+                           : SwitchThreadPlacement{kSwitchRenderPriority, 1, 0x3U};
         break;
     case SwitchThreadRole::HostAudio:
         placement = {kSwitchAudioPriority, 1, 0x2U};
