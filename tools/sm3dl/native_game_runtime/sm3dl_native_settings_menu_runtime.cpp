@@ -8716,6 +8716,21 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
         if (!rect.Valid()) return;
         mList->AddRectFilled(ImVec2(rect.X, rect.Y), ImVec2(rect.X + rect.W, rect.Y + rect.H), colour, rounding);
     }
+    void FillRectCorners(const StarboardCtr::TitleOverlayRect& rect, uint32_t colour, float rounding,
+                         uint32_t corners) override {
+        if (!rect.Valid()) return;
+        namespace Corner = StarboardCtr::TitleOverlayCorner;
+        ImDrawFlags flags = ImDrawFlags_RoundCornersNone;
+        if ((corners & Corner::All) != 0U) {
+            flags = 0;
+            if ((corners & Corner::TopLeft) != 0U) flags |= ImDrawFlags_RoundCornersTopLeft;
+            if ((corners & Corner::TopRight) != 0U) flags |= ImDrawFlags_RoundCornersTopRight;
+            if ((corners & Corner::BottomLeft) != 0U) flags |= ImDrawFlags_RoundCornersBottomLeft;
+            if ((corners & Corner::BottomRight) != 0U) flags |= ImDrawFlags_RoundCornersBottomRight;
+        }
+        mList->AddRectFilled(ImVec2(rect.X, rect.Y), ImVec2(rect.X + rect.W, rect.Y + rect.H), colour, rounding,
+                             flags);
+    }
     void StrokeRect(const StarboardCtr::TitleOverlayRect& rect, uint32_t colour, float rounding,
                     float thickness) override {
         if (!rect.Valid()) return;
@@ -8737,7 +8752,7 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
         ImFont* used = Font(font, size);
         if (used == nullptr || text.empty()) return {0.0F, size};
         const ImVec2 measured = used->CalcTextSizeA(size, 1.0e9F, 0.0F, text.data(), text.data() + text.size());
-        return {measured.x, measured.y};
+        return {measured.x + (HeadingInBodyFont(font) ? HeadingShift(size) : 0.0F), measured.y};
     }
     void Text(StarboardCtr::TitleOverlayFont font, float size, float x, float y, uint32_t colour,
               std::string_view text, float wrapWidth) override {
@@ -8745,6 +8760,11 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
         if (used == nullptr || text.empty()) return;
         mList->AddText(used, size, ImVec2(std::round(x), std::round(y)), colour, text.data(),
                        text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
+        if (HeadingInBodyFont(font)) {
+            // The body face has one weight: a second pass makes the heading.
+            mList->AddText(used, size, ImVec2(std::round(x) + HeadingShift(size), std::round(y)), colour,
+                           text.data(), text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
+        }
     }
 
     void Image(uint32_t texture, const StarboardCtr::TitleOverlayRect& rect, float u0, float v0, float u1,
@@ -8795,9 +8815,18 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
     }
 
   private:
+    // Headings follow the menu theme, like the settings menu's own title:
+    // the game's big bitmap letters only where the theme asks for them, else
+    // the sharp body face drawn as a heading.
+    [[nodiscard]] bool HeadingInBodyFont(StarboardCtr::TitleOverlayFont font) const {
+        return font == StarboardCtr::TitleOverlayFont::Title && mState.Fonts.Body != nullptr &&
+               !StarboardCtr::GetTitleHooks().MenuTheme.UseGameTitleFont;
+    }
+    [[nodiscard]] static float HeadingShift(float size) { return std::max(1.0F, std::round(size * 0.04F)); }
+
     [[nodiscard]] ImFont* Font(StarboardCtr::TitleOverlayFont font, float size) const {
         const GameFonts& fonts = mState.Fonts;
-        if (font == StarboardCtr::TitleOverlayFont::Title) {
+        if (font == StarboardCtr::TitleOverlayFont::Title && !HeadingInBodyFont(font)) {
             if (fonts.Title != nullptr) return fonts.Title;
             if (fonts.Text != nullptr) return fonts.Text;
         }

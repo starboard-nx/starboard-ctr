@@ -146,6 +146,16 @@ struct TitleOverlayRect {
     [[nodiscard]] constexpr bool Valid() const noexcept { return W > 0.0F && H > 0.0F; }
 };
 
+namespace TitleOverlayCorner {
+inline constexpr uint32_t TopLeft = 1U << 0U;
+inline constexpr uint32_t TopRight = 1U << 1U;
+inline constexpr uint32_t BottomLeft = 1U << 2U;
+inline constexpr uint32_t BottomRight = 1U << 3U;
+inline constexpr uint32_t Top = TopLeft | TopRight;
+inline constexpr uint32_t Bottom = BottomLeft | BottomRight;
+inline constexpr uint32_t All = Top | Bottom;
+} // namespace TitleOverlayCorner
+
 struct TitleOverlaySize {
     float W = 0.0F;
     float H = 0.0F;
@@ -178,6 +188,15 @@ class TitleOverlayCanvas {
     [[nodiscard]] virtual float Height() const noexcept = 0;
 
     virtual void FillRect(const TitleOverlayRect& rect, uint32_t colour, float rounding = 0.0F) = 0;
+    // FillRect with only the TitleOverlayCorner bits in `corners` rounded
+    // (a band that carries one end of a rounded panel). A canvas that cannot
+    // do this fills the plain rectangle.
+    virtual void FillRectCorners(const TitleOverlayRect& rect, uint32_t colour, float rounding,
+                                 uint32_t corners) {
+        (void)rounding;
+        (void)corners;
+        FillRect(rect, colour, 0.0F);
+    }
     virtual void StrokeRect(const TitleOverlayRect& rect, uint32_t colour, float rounding = 0.0F,
                             float thickness = 1.0F) = 0;
     virtual void FillCircle(float cx, float cy, float radius, uint32_t colour) = 0;
