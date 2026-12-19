@@ -47,6 +47,10 @@ void TestSwallowLatch() {
     // Asked for a button that is not held: hidden this frame, not latched.
     Require(latch.Update(0U, B::Minus) == B::Minus, "swallow of an unheld button applies this frame");
     Require(latch.Update(B::Minus, 0U) == 0U, "and does not latch");
+    // A latched hold handed back to the guest.
+    Require(latch.Update(B::Plus, B::Plus) == B::Plus, "held and swallowed again");
+    latch.Release(B::Plus);
+    Require(latch.Update(B::Plus, 0U) == 0U, "released hold reaches the guest while still held");
 }
 
 void TestPadMapping() {

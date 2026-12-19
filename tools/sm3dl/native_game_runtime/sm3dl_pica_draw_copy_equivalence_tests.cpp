@@ -499,6 +499,7 @@ bool SameDrawState(const Sm3dlPicaDecodedDrawState& a,
         a.Viewport.WidePlacement != b.Viewport.WidePlacement ||
         !SameFloatBits(a.Viewport.WideCanvasShift, b.Viewport.WideCanvasShift) ||
         !SameFloatBits(a.Viewport.BottomScrimAlpha, b.Viewport.BottomScrimAlpha) ||
+        !SameFloatBits(a.Viewport.GlyphOutline, b.Viewport.GlyphOutline) ||
         !SameFloatBits(a.Viewport.BottomScrimHeightFrac, b.Viewport.BottomScrimHeightFrac))
         return false;
     if (a.Scissor.Mode != b.Scissor.Mode || a.Scissor.X1 != b.Scissor.X1 ||

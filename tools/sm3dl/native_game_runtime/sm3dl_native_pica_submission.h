@@ -689,6 +689,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         mNextDrawBottomScrimHeightFrac = heightFrac;
         mNextDrawOverrideMask |= kOverrideBottomScrim;
     }
+    // The next submitted draw gets a dark outline of `guestPixels` drawn
+    // under it from its own alpha (see Sm3dlPicaViewportState::GlyphOutline).
+    void SetNextDrawGlyphOutline(float guestPixels) noexcept {
+        mNextDrawGlyphOutline = guestPixels;
+        mNextDrawOverrideMask |= kOverrideGlyphOutline;
+    }
     // Redirects the next submitted draw to write into a different physical
     // colour target address (used when preserving a secondary screen into a
     // dedicated target while lifting HUD widgets onto a shared primary target).
@@ -1018,13 +1024,14 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     static constexpr uint16_t kOverrideBlendDim = 1U << 9U;
     static constexpr uint16_t kOverrideBottomScrim = 1U << 10U;
     static constexpr uint16_t kOverrideColorTarget = 1U << 11U;
+    static constexpr uint16_t kOverrideGlyphOutline = 1U << 12U;
     static constexpr uint16_t kOverrideUniformMask =
         kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents |
         kOverrideProjectionRows;
     static constexpr uint16_t kOverrideStateMask =
         kOverrideViewport | kOverrideTargetClip | kOverrideFlatRows |
         kOverrideWidescreen | kOverrideBlendDim | kOverrideBottomScrim |
-        kOverrideColorTarget;
+        kOverrideColorTarget | kOverrideGlyphOutline;
 
     Sm3dlPicaPhysicalMemoryView mMemory;
     mutable std::mutex mQueueMutex;
@@ -1082,6 +1089,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     std::array<float, 4> mNextDrawBlendDim{1.0F, 1.0F, 1.0F, 1.0F};
     float mNextDrawBottomScrimAlpha = 0.0F;
     float mNextDrawBottomScrimHeightFrac = 0.0F;
+    float mNextDrawGlyphOutline = 0.0F;
     uint32_t mNextDrawColorTarget = 0U;
     const Sm3dlPicaDecodedDrawState* mNextDrawDecodedState = nullptr;
     bool mNextDisplayTransferSilent = false;

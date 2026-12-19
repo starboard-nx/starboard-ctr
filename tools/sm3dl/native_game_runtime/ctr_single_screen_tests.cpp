@@ -4891,6 +4891,7 @@ void TestCtrWidescreenFilter() {
         subRule.SubtitleSpec.TargetBottomY = 230.0F;
         subRule.SubtitleSpec.Scale = 0.85F;
         subRule.SubtitleSpec.DrawBackdropBar = true;
+        subRule.SubtitleSpec.OutlinePixels = 1.5F;
         Require(subRule.Valid() && subRule.SubtitleSpec.Valid(), "SubtitleStrip rule must be valid");
         subFilter.SetLowerAutoModeRules(&subRule, 1U);
 
@@ -4971,6 +4972,14 @@ void TestCtrWidescreenFilter() {
                          subRule.SubtitleSpec.BackdropHeightFrac, 1e-4F) &&
                     Near(sub2dBatch.Draws[2].State.Viewport.BottomScrimAlpha, 0.0F, 1e-4F),
                 "2D SubtitleStrip must emit behind-text scrim strictly once on the first caption draw");
+        // Every lifted caption draw carries the outline (scaled with the
+        // caption); the picture under it does not.
+        Require(Near(sub2dBatch.Draws[0].State.Viewport.GlyphOutline, 0.0F, 1e-6F) &&
+                    Near(sub2dBatch.Draws[1].State.Viewport.GlyphOutline,
+                         subRule.SubtitleSpec.OutlinePixels * subRule.SubtitleSpec.Scale, 1e-4F) &&
+                    Near(sub2dBatch.Draws[2].State.Viewport.GlyphOutline,
+                         subRule.SubtitleSpec.OutlinePixels * subRule.SubtitleSpec.Scale, 1e-4F),
+                "lifted caption draws carry the glyph outline, other draws none");
 
         // Blank frame between caption lines (only full-screen backdrop drawn):
         // SubtitleStrip remains active, but LowerSubtitleHasContent() flips false!
@@ -5398,6 +5407,39 @@ void TestCtrWidescreenFilter() {
             pkt.Registers[0x107U] = 0x1F40U;
             return pkt;
         };
+
+        // 0. A rule with RequireUpperOverlay (a prompt that belongs to the
+        //    title logo) is active only while the wide upper overlay is up.
+        {
+            CtrTitleProfile::LowerScreenAutoModeRule promptRule = subRule;
+            promptRule.RequireNoUpperOverlay = false;
+            promptRule.RequireUpperOverlay = true;
+            guardFilter.SetLowerAutoModeRules(&promptRule, 1U);
+            for (int f = 0; f < 4; ++f) {
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "prompt no-logo upper");
+                Require(guardFilter.SubmitDrawPacket(makeLowerRect(80.0F, 110.0F, 260.0F, 128.0F)), "prompt no-logo text");
+                Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "prompt no-logo lower");
+                (void)queue.TakePendingBatch();
+            }
+            Require(!guardFilter.LowerSubtitleStripActive(),
+                    "RequireUpperOverlay must block SubtitleStrip without a wide upper overlay");
+            for (int f = 0; f < 4; ++f) {
+                Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "prompt logo");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "prompt logo upper");
+                Require(guardFilter.SubmitDrawPacket(makeLowerRect(80.0F, 110.0F, 260.0F, 128.0F)), "prompt logo text");
+                Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "prompt logo lower");
+                (void)queue.TakePendingBatch();
+            }
+            Require(guardFilter.LowerSubtitleStripActive(),
+                    "RequireUpperOverlay must allow SubtitleStrip while the wide upper overlay is active");
+            guardFilter.SetLowerAutoModeRules(&subRule, 1U);
+            for (int f = 0; f < 8; ++f) {
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "prompt reset upper");
+                Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "prompt reset lower");
+                (void)queue.TakePendingBatch();
+            }
+            Require(!guardFilter.LowerSubtitleStripActive(), "SubtitleStrip must exit on empty lower frames");
+        }
 
         // 1. Wide upper overlay active (e.g. title logo): SubtitleStrip with
         //    RequireNoUpperOverlay must NOT activate, and RequireLowerHudPresent

@@ -374,6 +374,10 @@ struct DualScreenOverlayState {
       titleProfile.BottomScreenPictureInPicture &&
       bottomScreenVisible &&
       !out.ModalOpen &&
+      // The centred layout has no corner picture: while its modal fades out
+      // on an empty lower screen (boot menu closing into a load) nothing is
+      // shown, instead of one empty framed corner picture for a few frames.
+      !out.UseCenteredLayout &&
       !hideHudNow &&
       !autoSuppressOverlay &&
       !upperDialogSuppressesCorner &&
@@ -2757,7 +2761,8 @@ bool NativeA32WindowSession::RunFrame() {
     overlayInput.DialogVisible =
         widescreenFilterStorage.has_value() &&
         (widescreenFilterStorage->UpperBottomDialogActive() ||
-         widescreenFilterStorage->UpperTopDialogActive());
+         widescreenFilterStorage->UpperTopDialogActive() ||
+         widescreenFilterStorage->UpperCenterModalActive());
     overlayInput.LowerScreenShown = ovPreInput.ModalOpen || ovPreInput.AutoModalActive;
     overlayInput.LowerHudPresent =
         (!widescreenFilterStorage.has_value() || !titleProfile.HasLowerHudRegions())
@@ -2766,6 +2771,7 @@ bool NativeA32WindowSession::RunFrame() {
     titleOverlayPrevHeld = overlayInput.Held;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
     titleOverlayHoldsGuest = overlayResult.HoldsGuest;
+    titleOverlaySwallowLatch.Release(overlayResult.ReleaseButtons);
     titleOverlaySwallowHidMask = StarboardCtr::GuestPadMaskFromTitleOverlayButtons(
         titleOverlaySwallowLatch.Update(overlayInput.Held, overlayResult.SwallowButtons));
     physicalInputFrame.Hid.Buttons &= ~titleOverlaySwallowHidMask;

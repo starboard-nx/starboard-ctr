@@ -1275,10 +1275,74 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             mDrawState.IndexFormat = idxFormat;
             mDrawState.IndexStream = res.IndexStream;
         }
-        dkCmdBufDrawIndexed(cmd, primitive, res.IndexBytes / indexSize, 1, 0, draw.BaseVertex, 0);
-    } else {
-        dkCmdBufDraw(cmd, primitive, draw.VertexCount, 1, 0, 0);
     }
+    // Source alpha above which a draw's glyph outline is drawn.
+    static constexpr float kGlyphOutlineAlphaFloor = 0.6F;
+    const auto issueDraw = [&]() {
+        if (draw.Indexed) {
+            dkCmdBufDrawIndexed(cmd, primitive, res.IndexBytes / indexSize, 1, 0, draw.BaseVertex, 0);
+        } else {
+            dkCmdBufDraw(cmd, primitive, draw.VertexCount, 1, 0, 0);
+        }
+    };
+    if (draw.GlyphOutline > 0.0F && merger.BlendEnable && merger.ColorMask != 0U && !draw.DepthOnly) [[unlikely]] {
+        // The draw's own coverage, repeated around its position, darkens the
+        // target (destination * (1 - source alpha)); the draw itself follows
+        // on top. Viewport and blend state go back to this draw's afterwards.
+        DkBlendState outline{};
+        dkBlendStateDefaults(&outline);
+        outline.colorBlendOp = DkBlendOp_Add;
+        outline.alphaBlendOp = DkBlendOp_Add;
+        outline.srcColorBlendFactor = DkBlendFactor_Zero;
+        outline.dstColorBlendFactor = DkBlendFactor_InvSrcAlpha;
+        outline.srcAlphaBlendFactor = DkBlendFactor_Zero;
+        outline.dstAlphaBlendFactor = DkBlendFactor_One;
+        dkCmdBufBindBlendState(cmd, 0, &outline);
+        // Only where the draw is mostly opaque: text that is still fading in
+        // or out gets no outline, instead of a dark shape ahead of the text.
+        DkColorState outlineColor;
+        dkColorStateDefaults(&outlineColor);
+        dkColorStateSetBlendEnable(&outlineColor, 0, true);
+        outlineColor.alphaCompareOp = DkCompareOp_Greater;
+        dkCmdBufSetAlphaRef(cmd, kGlyphOutlineAlphaFloor);
+        dkCmdBufBindColorState(cmd, &outlineColor);
+        const float reach = std::max(1.0F, draw.GlyphOutline * scale);
+        static constexpr std::array<std::array<float, 2>, 8> kRing{{{1.0F, 0.0F},
+                                                                    {-1.0F, 0.0F},
+                                                                    {0.0F, 1.0F},
+                                                                    {0.0F, -1.0F},
+                                                                    {0.7071F, 0.7071F},
+                                                                    {-0.7071F, 0.7071F},
+                                                                    {0.7071F, -0.7071F},
+                                                                    {-0.7071F, -0.7071F}}};
+        for (const auto& step : kRing) {
+            ApplyDkViewport(cmd, static_cast<float>(viewport.X) + step[0] * reach,
+                            static_cast<float>(viewport.Y) + step[1] * reach, static_cast<float>(viewport.Width),
+                            static_cast<float>(viewport.Height));
+            issueDraw();
+        }
+        ApplyDkViewport(cmd, static_cast<float>(viewport.X), static_cast<float>(viewport.Y),
+                        static_cast<float>(viewport.Width), static_cast<float>(viewport.Height));
+        DkBlendState blend{};
+        dkBlendStateDefaults(&blend);
+        blend.colorBlendOp = static_cast<DkBlendOp>(DekoBlendOp(draw.Blend.EquationRgb));
+        blend.alphaBlendOp = static_cast<DkBlendOp>(DekoBlendOp(draw.Blend.EquationAlpha));
+        blend.srcColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.SourceRgb));
+        blend.dstColorBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.DestRgb));
+        blend.srcAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.SourceAlpha));
+        blend.dstAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.DestAlpha));
+        dkCmdBufBindBlendState(cmd, 0, &blend);
+        DkColorState colorState;
+        dkColorStateDefaults(&colorState);
+        dkColorStateSetBlendEnable(&colorState, 0, true);
+        if (alphaZeroDrop) {
+            colorState.alphaCompareOp = DkCompareOp_Greater;
+        }
+        dkCmdBufSetAlphaRef(cmd, 0.0F);
+        mDrawState.AlphaRefZeroSet = true;
+        dkCmdBufBindColorState(cmd, &colorState);
+    }
+    issueDraw();
     return true;
 }
 

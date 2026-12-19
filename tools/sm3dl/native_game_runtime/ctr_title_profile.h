@@ -457,6 +457,10 @@ struct CtrTitleProfile {
         // dialogue overlay is active (allows 3D-layered story scenes with no
         // upper overlay to draw the scrim while keeping title prompts scrim-free).
         bool BackdropSkipWhenUpperOverlay = false;
+        // Dark outline (lower-screen pixels, before Scale) drawn under the
+        // lifted caption glyphs from their own coverage; 0 = none. Keeps text
+        // readable over any picture without a backdrop.
+        float OutlinePixels = 0.0F;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop &&
                    MaxDrawWidth > 0.0F && MaxDrawHeight > 0.0F &&
@@ -475,6 +479,9 @@ struct CtrTitleProfile {
         // dialogue banner is active (prevents subtitle rules from matching
         // title or save-select transitions).
         bool RequireNoUpperOverlay = false;
+        // When true, match only while a wide 2D upper-screen overlay (a title
+        // logo) is active: for a prompt that belongs to that screen.
+        bool RequireUpperOverlay = false;
         // Optional probe rect (all zeros = skip spatial probe; matches if >=1
         // textured draw fits inside within MaxProbeDrawWidth/Height).
         float ProbeLeft = 0.0F;

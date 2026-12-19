@@ -69,6 +69,9 @@ struct TitleOverlayInputResult {
     // TitleOverlayButton bits the guest must not see this frame. A swallowed
     // button stays hidden from the guest until it is released.
     uint32_t SwallowButtons = 0U;
+    // TitleOverlayButton bits handed back to the guest although still held
+    // (a hold the overlay first took for itself and now passes on).
+    uint32_t ReleaseButtons = 0U;
 };
 
 // Direction auto-repeat: the first repeat after kFirstDelay, then every
@@ -114,6 +117,9 @@ class TitleOverlaySwallowLatch {
         mLatched = (mLatched | swallow) & held;
         return mLatched | swallow;
     }
+
+    // Hands still-held buttons back to the guest.
+    void Release(uint32_t buttons) noexcept { mLatched &= ~buttons; }
 
     void Reset() noexcept { mLatched = 0U; }
 

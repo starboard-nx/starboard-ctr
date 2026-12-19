@@ -88,6 +88,9 @@ struct PicaDrawView {
     float WidescreenCanvasShift = 0.0F;
     float BottomScrimAlpha = 0.0F;
     float BottomScrimHeightFrac = 0.0F;
+    // Dark outline, in guest pixels, drawn under the draw from its own alpha
+    // (0 = none).
+    float GlyphOutline = 0.0F;
     float DepthRange = 0.0F;
     float NearPlane = 0.0F;
     bool WBuffering = false;

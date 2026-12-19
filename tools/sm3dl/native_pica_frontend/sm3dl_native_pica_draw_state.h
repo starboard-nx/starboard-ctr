@@ -243,7 +243,8 @@ struct Sm3dlPicaViewportState {
           WidePlacement(0),
           WideCanvasShift(0.0F),
           BottomScrimAlpha(0.0F),
-          BottomScrimHeightFrac(0.0F) {}
+          BottomScrimHeightFrac(0.0F),
+          GlyphOutline(0.0F) {}
     explicit Sm3dlPicaViewportState(Sm3dlPicaUninitializedTag) noexcept {}
 
     float HalfWidth;
@@ -265,6 +266,11 @@ struct Sm3dlPicaViewportState {
     // behind lifted lower-screen caption strips so glyphs stay full brightness).
     float BottomScrimAlpha;
     float BottomScrimHeightFrac;
+    // Width, in guest pixels, of a dark outline drawn under this draw from
+    // its own coverage (0 = none): the draw is repeated around its position
+    // darkening the target by its alpha. For alpha-blended text lifted onto
+    // a picture it was not designed to sit on.
+    float GlyphOutline;
 };
 
 struct Sm3dlPicaScissorState {

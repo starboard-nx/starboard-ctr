@@ -2870,6 +2870,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return mUpperModalPanelActive.load(std::memory_order_relaxed);
     }
 
+    // A centred confirmation box or the pause scrim is on the upper screen.
+    [[nodiscard]] bool UpperCenterModalActive() const noexcept {
+        return mUpperCenterModalActive.load(std::memory_order_relaxed) ||
+               mUpperPauseDimActive.load(std::memory_order_relaxed);
+    }
+
     void SetLowerSubtitleComposeEnabled(bool enabled) noexcept {
         mLowerSubtitleComposeExplicit.store(true, std::memory_order_relaxed);
         mLowerSubtitleComposeEnabled.store(enabled, std::memory_order_relaxed);
@@ -3995,6 +4001,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                 std::clamp(sub.BackdropHeightFrac, 0.05F, 0.70F));
                             mEmittedSubtitleScrimThisPass = true;
                         }
+                        if (sub.OutlinePixels > 0.0F) {
+                            mQueue.SetNextDrawGlyphOutline(sub.OutlinePixels * scale);
+                        }
                         ++mStats.LiftedSubtitleDraws;
                         ++mStats.LiftedLowerHudDraws;
                         return true;
@@ -4799,7 +4808,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                      !mUpperBottomDialogActive.load(std::memory_order_relaxed) &&
                      !mUpperTopDialogActive.load(std::memory_order_relaxed));
                 const bool countOk = draws >= rule.MinTexturedDraws && draws <= rule.MaxTexturedDraws;
-                if (rule.Valid() && probeOk && hudOk && upperOverlayOk && countOk) {
+                const bool upperOverlayPresentOk =
+                    !rule.RequireUpperOverlay || mUpperWideOverlayActive.load(std::memory_order_relaxed);
+                if (rule.Valid() && probeOk && hudOk && upperOverlayOk && upperOverlayPresentOk && countOk) {
                     rawWinner = static_cast<int>(i);
                     break;
                 }
