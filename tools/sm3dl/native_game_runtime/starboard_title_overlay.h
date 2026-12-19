@@ -72,6 +72,11 @@ struct TitleOverlayInputResult {
     // TitleOverlayButton bits handed back to the guest although still held
     // (a hold the overlay first took for itself and now passes on).
     uint32_t ReleaseButtons = 0U;
+    // The player asked to see (or put away) the title's lower screen as the
+    // interactive centred picture: the same toggle a title without an
+    // overlay has on its own button. Ignored while the title shows the
+    // lower screen by itself.
+    bool ToggleLowerScreen = false;
 };
 
 // Direction auto-repeat: the first repeat after kFirstDelay, then every

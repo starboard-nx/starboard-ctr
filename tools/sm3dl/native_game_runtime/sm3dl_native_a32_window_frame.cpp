@@ -2743,6 +2743,7 @@ bool NativeA32WindowSession::RunFrame() {
     });
   }
 #endif
+  bool titleOverlayToggleLowerScreen = false;
   if (titleNativeOverlay.Enabled()) {
     const auto overlayPad =
         inputTimeline.Enabled()
@@ -2771,6 +2772,7 @@ bool NativeA32WindowSession::RunFrame() {
     titleOverlayPrevHeld = overlayInput.Held;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
     titleOverlayHoldsGuest = overlayResult.HoldsGuest;
+    titleOverlayToggleLowerScreen = overlayResult.ToggleLowerScreen;
     titleOverlaySwallowLatch.Release(overlayResult.ReleaseButtons);
     titleOverlaySwallowHidMask = StarboardCtr::GuestPadMaskFromTitleOverlayButtons(
         titleOverlaySwallowLatch.Update(overlayInput.Held, overlayResult.SwallowButtons));
@@ -2856,8 +2858,9 @@ bool NativeA32WindowSession::RunFrame() {
          (!titleProfile.HasLowerHudRegions() || !widescreenFilterStorage.has_value() ||
           widescreenFilterStorage->LastMatchedLowerHudMask() != 0U));
     bottomScreenOverlayTabs.ApplyRisingEdges(
-        manualLowerModal && !ovPreInput.AutoModalActive &&
-            (backDown && !bottomScreenOverlayBackWasDown),
+        !ovPreInput.AutoModalActive &&
+            ((manualLowerModal && backDown && !bottomScreenOverlayBackWasDown) ||
+             titleOverlayToggleLowerScreen),
         manualLowerModal && !ovPreInput.AutoModalActive && allowQuickTabTrigger &&
             (zlDown && !bottomScreenOverlayZlWasDown),
         manualLowerModal && !ovPreInput.AutoModalActive && allowQuickTabTrigger &&
