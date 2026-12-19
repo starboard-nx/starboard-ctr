@@ -315,6 +315,9 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     bool WriteInPlaceRestoreSlice(size_t regionIndex, size_t offset,
                                   std::span<const uint8_t> bytes,
                                   std::string* error = nullptr);
+    bool ZeroInPlaceRestoreSlice(size_t regionIndex, size_t offset,
+                                 size_t byteCount,
+                                 std::string* error = nullptr);
     bool FinishInPlaceRestore(uint64_t writeGeneration,
                               std::string* error = nullptr);
 

@@ -624,6 +624,9 @@ HotSavestateCache& GlobalHotSavestateCache() noexcept {
     return cache;
 }
 
+void InvalidateHotRawSavestateCache(const std::filesystem::path& path);
+void ClearHotRawSavestateCache() noexcept;
+
 struct AsyncSavestateManager {
     std::mutex LifecycleMutex;
     std::thread Worker;
@@ -1475,7 +1478,8 @@ bool BuildSavestateDocument(
     const NativeA32DspHle& dspHle,
     bool includeMemoryBytes,
     nlohmann::json& outDocument,
-    std::string* error) {
+    std::string* error,
+    bool includeSubmissionSoftCaches = true) {
         // A thread waiting for a file read that a host worker is making has
         // no wake source inside a state: the caller completes those reads
         // first (NativeA32CtrHostServices::DrainParkedFileReads).
@@ -1963,7 +1967,8 @@ bool BuildSavestateDocument(
                                            : process.CaptureStateWithoutMemory()},
             {"ctr_host", host.CaptureState()},
             {"pica_frontend", picaFrontend.CaptureState()},
-            {"pica_submission", submissionQueue.CaptureState()},
+            {"pica_submission",
+             submissionQueue.CaptureState(includeSubmissionSoftCaches)},
             {"dsp_hle", dspHle.CaptureState(/*binaryCurrentBuffer=*/true)},
         };
         if (runtime.HostSettingsAvailable) {
@@ -2039,6 +2044,7 @@ bool SaveNativeA32StateStreaming(
     const ScopedSwitchFastLoadBoost fastLoadBoost(true);
     (void)JoinPendingAsyncSavestate();
     GlobalHotSavestateCache().Invalidate(path);
+    InvalidateHotRawSavestateCache(path);
     std::filesystem::path temporary;
     bool temporaryCreated = false;
     const auto cleanupTemporary = [&]() {
@@ -2558,6 +2564,148 @@ struct CapturedV4SavestateSnapshot {
     std::vector<CapturedV4RegionSnapshot> Regions;
 };
 
+constexpr size_t kMaxHotRawSavestateBytes = size_t{72U} << 20U;
+
+size_t SnapshotStoredRamBytes(
+    const CapturedV4SavestateSnapshot& snapshot) noexcept {
+    size_t total = snapshot.MetaBytes.size();
+    for (const auto& region : snapshot.Regions) {
+        total += region.Bitset.size() + region.NonZeroPageBytes.size();
+    }
+    return total;
+}
+
+struct HotRawSavestateCacheEntry {
+    std::filesystem::path NormalizedPath;
+    bool FlushPending = false;
+    uint64_t FileSize = 0U;
+    int64_t LastWriteTimeTicks = 0;
+    std::shared_ptr<const CapturedV4SavestateSnapshot> Snapshot;
+};
+
+struct HotRawSavestateCache {
+    std::mutex Mutex;
+    std::optional<HotRawSavestateCacheEntry> Slot;
+
+    bool StorePending(
+        const std::filesystem::path& path,
+        std::shared_ptr<const CapturedV4SavestateSnapshot> snapshot) {
+        if (!snapshot ||
+            SnapshotStoredRamBytes(*snapshot) > kMaxHotRawSavestateBytes) {
+            return false;
+        }
+        auto norm = path.lexically_normal();
+        std::scoped_lock lock(Mutex);
+        Slot = HotRawSavestateCacheEntry{
+            std::move(norm),
+            true,
+            0U,
+            0,
+            std::move(snapshot),
+        };
+        return true;
+    }
+
+    bool StoreFlushed(
+        const std::filesystem::path& path,
+        std::shared_ptr<const CapturedV4SavestateSnapshot> snapshot,
+        bool onlyIfMatchingPending) {
+        if (!snapshot ||
+            SnapshotStoredRamBytes(*snapshot) > kMaxHotRawSavestateBytes) {
+            return false;
+        }
+        std::filesystem::path norm;
+        uint64_t sz = 0U;
+        int64_t mtimeTicks = 0;
+        if (!HotSavestateCache::StatFileKey(path, norm, sz, mtimeTicks)) {
+            return false;
+        }
+        std::scoped_lock lock(Mutex);
+        if (onlyIfMatchingPending) {
+            if (!Slot.has_value() || Slot->Snapshot.get() != snapshot.get() ||
+                Slot->NormalizedPath != norm) {
+                return false;
+            }
+        }
+        Slot = HotRawSavestateCacheEntry{
+            std::move(norm),
+            false,
+            sz,
+            mtimeTicks,
+            std::move(snapshot),
+        };
+        return true;
+    }
+
+    void InvalidateIfMatching(
+        const std::filesystem::path& path,
+        const std::shared_ptr<const CapturedV4SavestateSnapshot>& snapshot) {
+        const auto norm = path.lexically_normal();
+        std::scoped_lock lock(Mutex);
+        if (Slot.has_value() && Slot->NormalizedPath == norm &&
+            Slot->Snapshot.get() == snapshot.get()) {
+            Slot.reset();
+        }
+    }
+
+    std::shared_ptr<const CapturedV4SavestateSnapshot> LookupPending(
+        const std::filesystem::path& path) {
+        const auto norm = path.lexically_normal();
+        std::scoped_lock lock(Mutex);
+        if (!Slot.has_value() || !Slot->FlushPending ||
+            Slot->NormalizedPath != norm || !Slot->Snapshot) {
+            return nullptr;
+        }
+        return Slot->Snapshot;
+    }
+
+    std::shared_ptr<const CapturedV4SavestateSnapshot> Lookup(
+        const std::filesystem::path& path, uint64_t* outFileSize = nullptr) {
+        std::filesystem::path norm;
+        uint64_t sz = 0U;
+        int64_t mtimeTicks = 0;
+        if (!HotSavestateCache::StatFileKey(path, norm, sz, mtimeTicks)) {
+            return nullptr;
+        }
+        std::scoped_lock lock(Mutex);
+        if (!Slot.has_value() || Slot->FlushPending ||
+            Slot->NormalizedPath != norm || Slot->FileSize != sz ||
+            Slot->LastWriteTimeTicks != mtimeTicks || !Slot->Snapshot) {
+            return nullptr;
+        }
+        if (outFileSize != nullptr) {
+            *outFileSize = sz;
+        }
+        return Slot->Snapshot;
+    }
+
+    void Invalidate(const std::filesystem::path& path) {
+        const auto norm = path.lexically_normal();
+        std::scoped_lock lock(Mutex);
+        if (Slot.has_value() && Slot->NormalizedPath == norm) {
+            Slot.reset();
+        }
+    }
+
+    void Clear() {
+        std::scoped_lock lock(Mutex);
+        Slot.reset();
+    }
+};
+
+HotRawSavestateCache& GlobalHotRawSavestateCache() noexcept {
+    static HotRawSavestateCache cache;
+    return cache;
+}
+
+void InvalidateHotRawSavestateCache(const std::filesystem::path& path) {
+    GlobalHotRawSavestateCache().Invalidate(path);
+}
+
+void ClearHotRawSavestateCache() noexcept {
+    GlobalHotRawSavestateCache().Clear();
+}
+
 // Pages per unit of work: a multiple of 8, so that every unit owns whole
 // bytes of the page bitset and no two threads write the same byte.
 constexpr size_t kParallelCaptureChunkPages = 256U;
@@ -2670,9 +2818,15 @@ bool CaptureV4SavestateSnapshot(
     bool deferMetaEncode = false) {
     outSnapshot = {};
     nlohmann::json document;
+#if defined(__SWITCH__)
+    constexpr bool kIncludeSubmissionSoftCaches = false;
+#else
+    constexpr bool kIncludeSubmissionSoftCaches = true;
+#endif
     if (!BuildSavestateDocument(compatibility, runtime, process, host,
                                 picaFrontend, submissionQueue, dspHle,
-                                /*includeMemoryBytes=*/false, document, error)) {
+                                /*includeMemoryBytes=*/false, document, error,
+                                kIncludeSubmissionSoftCaches)) {
         return false;
     }
     const auto regionsInfo = process.Memory().Regions();
@@ -2837,6 +2991,15 @@ bool CaptureV4SavestateSnapshot(
             }
 #endif
             for (size_t p = 0U; p < pageCount; ++p) {
+#if defined(__GNUC__) || defined(__clang__)
+                if (p + 1U < pageCount) {
+                    const size_t nextStart = (p + 1U) * pageSize;
+                    __builtin_prefetch(bytes.data() + nextStart, 0, 0);
+                    if (nextStart + 512U < bytes.size()) {
+                        __builtin_prefetch(bytes.data() + nextStart + 512U, 0, 0);
+                    }
+                }
+#endif
                 const size_t pageStart = p * pageSize;
                 const size_t pageLen =
                     std::min(pageSize, bytes.size() - pageStart);
@@ -2873,12 +3036,12 @@ bool CaptureV4SavestateSnapshot(
     }
     HangWatch::Advance();
     outSnapshot.MetaBytes = nlohmann::json::to_msgpack(document);
-    document = nlohmann::json();
     if (outSnapshot.MetaBytes.empty() ||
         outSnapshot.MetaBytes.size() > kMaximumStreamingMetadataBytes) {
         SetError(error, "savestate metadata exceeds the supported size");
         return false;
     }
+    outSnapshot.DeferredDocument = std::move(document);
     outSnapshot.MetaRawSize = outSnapshot.MetaBytes.size();
     outSnapshot.MetaHash64 = Fnv1a64(outSnapshot.MetaBytes);
     return true;
@@ -2886,8 +3049,9 @@ bool CaptureV4SavestateSnapshot(
 
 bool FlushV4SavestateSnapshotToDisk(
     const std::filesystem::path& path,
-    CapturedV4SavestateSnapshot&& snapshot,
+    const CapturedV4SavestateSnapshot& snapshot,
     bool tickHangWatch,
+    bool cacheCompressedFile,
     uint64_t* outFileBytes,
     uint64_t* outSemanticFingerprint,
     double* outEncodeSeconds,
@@ -2904,16 +3068,20 @@ bool FlushV4SavestateSnapshotToDisk(
     };
     const auto encodeStarted = std::chrono::steady_clock::now();
 
-    if (snapshot.MetaBytes.empty() && !snapshot.DeferredDocument.is_null()) {
-        snapshot.MetaBytes = nlohmann::json::to_msgpack(snapshot.DeferredDocument);
-        snapshot.DeferredDocument = nlohmann::json();
-        if (snapshot.MetaBytes.empty() ||
-            snapshot.MetaBytes.size() > kMaximumStreamingMetadataBytes) {
+    std::vector<uint8_t> encodedMetaStorage;
+    std::span<const uint8_t> metaSpan = snapshot.MetaBytes;
+    uint64_t metaRawSize = snapshot.MetaRawSize;
+    uint64_t metaHash64 = snapshot.MetaHash64;
+    if (metaSpan.empty() && !snapshot.DeferredDocument.is_null()) {
+        encodedMetaStorage = nlohmann::json::to_msgpack(snapshot.DeferredDocument);
+        if (encodedMetaStorage.empty() ||
+            encodedMetaStorage.size() > kMaximumStreamingMetadataBytes) {
             SetError(error, "savestate metadata exceeds the supported size");
             return false;
         }
-        snapshot.MetaRawSize = snapshot.MetaBytes.size();
-        snapshot.MetaHash64 = Fnv1a64(snapshot.MetaBytes);
+        metaSpan = encodedMetaStorage;
+        metaRawSize = encodedMetaStorage.size();
+        metaHash64 = Fnv1a64(encodedMetaStorage);
     }
 
     UniqueZstdCCtx cctx(ZSTD_createCCtx());
@@ -3006,21 +3174,19 @@ bool FlushV4SavestateSnapshotToDisk(
     };
 
     // Frame 1: independent Zstd frame for metadata (with XXH64 checksum).
-    for (size_t offset = 0U; offset < snapshot.MetaBytes.size();
+    for (size_t offset = 0U; offset < metaSpan.size();
          offset += kStreamingChunkBytes) {
         const size_t chunkLen =
-            std::min(kStreamingChunkBytes, snapshot.MetaBytes.size() - offset);
-        if (!streamToBuffer(
-                std::span<const uint8_t>(snapshot.MetaBytes.data() + offset,
-                                         chunkLen),
-                ZSTD_e_continue, metaCompSize, false)) {
+            std::min(kStreamingChunkBytes, metaSpan.size() - offset);
+        if (!streamToBuffer(metaSpan.subspan(offset, chunkLen),
+                            ZSTD_e_continue, metaCompSize, false)) {
             return false;
         }
     }
     if (!streamToBuffer({}, ZSTD_e_end, metaCompSize, false)) {
         return false;
     }
-    std::vector<uint8_t>{}.swap(snapshot.MetaBytes);
+    std::vector<uint8_t>{}.swap(encodedMetaStorage);
 
     if (const size_t resetErr =
             ZSTD_CCtx_reset(cctx.get(), ZSTD_reset_session_only);
@@ -3031,7 +3197,7 @@ bool FlushV4SavestateSnapshotToDisk(
     }
 
     // Frame 2: sparse 4 KiB-paged writable guest RAM (skipping verified RO).
-    for (auto& region : snapshot.Regions) {
+    for (const auto& region : snapshot.Regions) {
         if (region.ReadOnlyOmitted || region.RegionSize == 0U) {
             continue;
         }
@@ -3050,10 +3216,7 @@ bool FlushV4SavestateSnapshotToDisk(
                 return false;
             }
         }
-        std::vector<uint8_t>{}.swap(region.Bitset);
-        region.NonZeroPageBytes.Reset();
     }
-    std::vector<CapturedV4RegionSnapshot>{}.swap(snapshot.Regions);
 
     if (!streamToBuffer({}, ZSTD_e_end, ramCompSize, true)) {
         return false;
@@ -3075,7 +3238,7 @@ bool FlushV4SavestateSnapshotToDisk(
     finalHdr.PageSize = kStateV4PageSize;
     finalHdr.RamRegionCount = snapshot.RamRegionCount;
     finalHdr.Reserved = 0U;
-    finalHdr.MetaRawSize = snapshot.MetaRawSize;
+    finalHdr.MetaRawSize = metaRawSize;
     finalHdr.MetaCompSize = metaCompSize;
     finalHdr.RamCompSize = ramCompSize;
     finalHdr.TotalRawRamBytes = snapshot.TotalRawRamBytes;
@@ -3135,9 +3298,11 @@ bool FlushV4SavestateSnapshotToDisk(
     const double ioSeconds = SecondsSince(ioStarted);
 
     const uint64_t finalFileBytes = compressedFile->size();
-    GlobalHotSavestateCache().Store(path, std::move(compressedFile));
+    if (cacheCompressedFile) {
+        GlobalHotSavestateCache().Store(path, std::move(compressedFile));
+    }
 
-    uint64_t semanticFingerprint = snapshot.MetaHash64;
+    uint64_t semanticFingerprint = metaHash64;
     UpdateFnv1a64(semanticFingerprint, ramTrailer);
     if (outFileBytes != nullptr) {
         *outFileBytes = finalFileBytes;
@@ -3171,6 +3336,7 @@ bool ConsumeAsyncSavestateCompleted(bool* outSuccess,
 
 void ClearHotSavestateCache() noexcept {
     GlobalHotSavestateCache().Clear();
+    ClearHotRawSavestateCache();
 }
 
 size_t CaptureSavestateNonZeroPagesForTest(std::span<const uint8_t> bytes,
@@ -3213,6 +3379,7 @@ bool SaveNativeA32StateFastStreaming(
     const ScopedSwitchFastLoadBoost fastLoadBoost(true);
     (void)JoinPendingAsyncSavestate();
     GlobalHotSavestateCache().Invalidate(path);
+    InvalidateHotRawSavestateCache(path);
     try {
         if (result != nullptr) {
             *result = {};
@@ -3237,14 +3404,26 @@ bool SaveNativeA32StateFastStreaming(
         const uint64_t payloadBytes =
             snapshot.MetaRawSize + snapshot.TotalRawRamBytes;
 
+        auto sharedSnapshot = std::make_shared<const CapturedV4SavestateSnapshot>(
+            std::move(snapshot));
+        const bool canRawCache =
+            SnapshotStoredRamBytes(*sharedSnapshot) <= kMaxHotRawSavestateBytes;
+
         uint64_t fileBytes = 0U;
         uint64_t semanticFingerprint = 0U;
         double encodeSeconds = 0.0;
         double ioSeconds = 0.0;
         if (!FlushV4SavestateSnapshotToDisk(
-                path, std::move(snapshot), /*tickHangWatch=*/true, &fileBytes,
+                path, *sharedSnapshot, /*tickHangWatch=*/true,
+                /*cacheCompressedFile=*/!canRawCache, &fileBytes,
                 &semanticFingerprint, &encodeSeconds, &ioSeconds, error)) {
             return false;
+        }
+        if (canRawCache) {
+            GlobalHotRawSavestateCache().StoreFlushed(
+                path, std::move(sharedSnapshot),
+                /*onlyIfMatchingPending=*/false);
+            GlobalHotSavestateCache().Invalidate(path);
         }
         HangWatch::Advance();
         if (result != nullptr) {
@@ -3274,8 +3453,10 @@ bool SaveNativeA32StateFastStreamingAsync(
     const NativeA32DspHle& dspHle,
     NativeA32SavestateIoResult* result,
     std::string* error) {
+    const ScopedSwitchFastLoadBoost fastLoadBoost(true);
     (void)JoinPendingAsyncSavestate();
     GlobalHotSavestateCache().Invalidate(path);
+    InvalidateHotRawSavestateCache(path);
     try {
         if (result != nullptr) {
             *result = {};
@@ -3302,13 +3483,28 @@ bool SaveNativeA32StateFastStreamingAsync(
             snapshot.MetaRawSize + snapshot.TotalRawRamBytes;
         const uint64_t initialFingerprint = snapshot.MetaHash64;
 
-        auto sharedSnapshot =
-            std::make_shared<CapturedV4SavestateSnapshot>(std::move(snapshot));
+        auto sharedSnapshot = std::make_shared<const CapturedV4SavestateSnapshot>(
+            std::move(snapshot));
+        const bool rawCached =
+            GlobalHotRawSavestateCache().StorePending(path, sharedSnapshot);
         GlobalAsyncSavestate().Launch(
-            [path, sharedSnapshot](std::string* workerError) -> bool {
-                return FlushV4SavestateSnapshotToDisk(
-                    path, std::move(*sharedSnapshot), /*tickHangWatch=*/false,
-                    nullptr, nullptr, nullptr, nullptr, workerError);
+            [path, sharedSnapshot, rawCached](std::string* workerError) -> bool {
+                const bool flushed = FlushV4SavestateSnapshotToDisk(
+                    path, *sharedSnapshot, /*tickHangWatch=*/false,
+                    /*cacheCompressedFile=*/!rawCached, nullptr, nullptr,
+                    nullptr, nullptr, workerError);
+                if (flushed) {
+                    if (rawCached) {
+                        (void)GlobalHotRawSavestateCache().StoreFlushed(
+                            path, sharedSnapshot,
+                            /*onlyIfMatchingPending=*/true);
+                        GlobalHotSavestateCache().Invalidate(path);
+                    }
+                } else if (rawCached) {
+                    GlobalHotRawSavestateCache().InvalidateIfMatching(
+                        path, sharedSnapshot);
+                }
+                return flushed;
             });
         if (result != nullptr) {
             result->PayloadBytes = payloadBytes;
@@ -3343,6 +3539,7 @@ bool SaveNativeA32State(
 #else
     (void)JoinPendingAsyncSavestate();
     GlobalHotSavestateCache().Invalidate(path);
+    InvalidateHotRawSavestateCache(path);
     try {
         if (result != nullptr) {
             *result = {};
@@ -5095,25 +5292,13 @@ bool LoadNativeA32StateFastStreaming(
         return false;
     }
 
-    alignas(64) static constexpr std::array<uint8_t, 64U * 1024U> kZeroSlice{};
     const bool ramOk = DecodeSparseRamStreamV4(
         source, header, memoryRegions, omittedReadOnly, dctx.get(), inStorage,
         outStorage,
         [&](size_t regionIdx, size_t offset, size_t byteCount,
             std::string* err) -> bool {
-            size_t pos = 0U;
-            while (pos < byteCount) {
-                const size_t chunkLen =
-                    std::min(kZeroSlice.size(), byteCount - pos);
-                if (!process.Memory().WriteInPlaceRestoreSlice(
-                        regionIdx, offset + pos,
-                        std::span<const uint8_t>(kZeroSlice.data(), chunkLen),
-                        err)) {
-                    return false;
-                }
-                pos += chunkLen;
-            }
-            return true;
+            return process.Memory().ZeroInPlaceRestoreSlice(regionIdx, offset,
+                                                            byteCount, err);
         },
         [&](size_t regionIdx, size_t offset, std::span<const uint8_t> data,
             std::string* err) -> bool {
@@ -5171,6 +5356,209 @@ bool LoadNativeA32StateFastStreaming(
     return true;
 }
 
+bool LoadNativeA32StateFromRawSnapshot(
+    const CapturedV4SavestateSnapshot& snapshot,
+    uint64_t fileBytes,
+    std::chrono::steady_clock::time_point ioStarted,
+    const NativeA32SavestateCompatibility& compatibility,
+    NativeA32SavestateRuntimeState& runtime,
+    NativeA32Process& process,
+    NativeA32CtrHostServices& host,
+    Sm3dlNativePicaFrontend& picaFrontend,
+    Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    NativeA32DspHle& dspHle,
+    NativeA32SavestateIoResult* result,
+    std::string* error,
+    const NativeA32SavestateLoadHooks* hooks) {
+    const double ioSeconds = SecondsSince(ioStarted);
+    const auto decodeStarted = std::chrono::steady_clock::now();
+
+    nlohmann::json parsedDocument;
+    const nlohmann::json* docPtr = nullptr;
+    if (!snapshot.DeferredDocument.is_null()) {
+        docPtr = &snapshot.DeferredDocument;
+    } else if (!snapshot.MetaBytes.empty()) {
+        parsedDocument = nlohmann::json::from_msgpack(snapshot.MetaBytes);
+        docPtr = &parsedDocument;
+    } else {
+        SetError(error, "cached savestate snapshot metadata is empty");
+        return false;
+    }
+    const nlohmann::json& document = *docPtr;
+    if (!document.is_object() ||
+        document.value("format", std::string{}) !=
+            "sm3dl_native_a32_savestate_v1") {
+        SetError(error, "savestate document format is not supported");
+        return false;
+    }
+    if (!CompatibilityMatches(document.at("compatibility"), compatibility,
+                              error)) {
+        return false;
+    }
+    NativeA32SavestateRuntimeState restoredRuntime;
+    if (!DecodeAndValidateSavestateRuntime(document, compatibility,
+                                           restoredRuntime, error)) {
+        return false;
+    }
+    if (!ValidateSavestateSubsystemSections(document, error)) {
+        return false;
+    }
+    if (!document.contains("process") || !document.at("process").is_object() ||
+        !document.at("process").contains("memory")) {
+        SetError(error, "native A32 process state format is invalid");
+        return false;
+    }
+    std::vector<NativeA32MemoryRegionMeta> memoryRegions;
+    uint64_t writeGeneration = 0U;
+    if (!NativeA32Memory::ValidateMetadata(
+            document.at("process").at("memory"), &memoryRegions,
+            &writeGeneration, error) ||
+        !NativeA32Process::ValidateMetadataWithoutMemory(
+            document.at("process"), memoryRegions, error)) {
+        return false;
+    }
+    uint64_t expectedRamBytes = 0U;
+    for (const auto& region : memoryRegions) {
+        if (region.Size > kMaximumStatePayloadBytes - expectedRamBytes) {
+            SetError(error, "savestate memory region sizes overflow stream");
+            return false;
+        }
+        expectedRamBytes += region.Size;
+    }
+    if (memoryRegions.size() != snapshot.RamRegionCount ||
+        memoryRegions.size() != snapshot.Regions.size() ||
+        expectedRamBytes != snapshot.TotalRawRamBytes) {
+        SetError(error,
+                 "cached savestate does not match memory region metadata");
+        return false;
+    }
+    std::vector<uint8_t> omittedReadOnly(memoryRegions.size(), 0U);
+    std::vector<uint64_t> readOnlyHashes(memoryRegions.size(), 0U);
+    for (size_t i = 0U; i < snapshot.Regions.size(); ++i) {
+        if (snapshot.Regions[i].RegionSize != memoryRegions[i].Size) {
+            SetError(error, "cached savestate region size mismatch");
+            return false;
+        }
+        if (snapshot.Regions[i].ReadOnlyOmitted) {
+            omittedReadOnly[i] = 1U;
+            readOnlyHashes[i] = snapshot.Regions[i].RegionHash64;
+        }
+    }
+    if (!VerifyOmittedReadOnlyRegions(process.Memory(), memoryRegions,
+                                      omittedReadOnly, readOnlyHashes, error)) {
+        return false;
+    }
+    const double decodeSeconds = SecondsSince(decodeStarted);
+
+    if (hooks != nullptr && hooks->BeforeRestore) {
+        HangWatch::Advance();
+        if (!hooks->BeforeRestore(restoredRuntime, error)) {
+            return false;
+        }
+    }
+
+    const auto restoreStarted = std::chrono::steady_clock::now();
+    HangWatch::Advance();
+    if (!process.Memory().PrepareInPlaceRestore(memoryRegions, error)) {
+        return false;
+    }
+    const size_t pageSize = kStateV4PageSize;
+    for (size_t r = 0U; r < snapshot.Regions.size(); ++r) {
+        const auto& regSnap = snapshot.Regions[r];
+        if (regSnap.ReadOnlyOmitted || regSnap.RegionSize == 0U) {
+            continue;
+        }
+        const size_t pageCount = ((regSnap.RegionSize - 1U) / pageSize) + 1U;
+        const size_t expectedBitsetBytes = (pageCount + 7U) / 8U;
+        if (regSnap.Bitset.size() != expectedBitsetBytes) {
+            SetError(error, "cached savestate bitset size mismatch");
+            return false;
+        }
+        size_t srcCursor = 0U;
+        size_t p = 0U;
+        while (p < pageCount) {
+            const bool isNonZero =
+                (regSnap.Bitset[p >> 3U] &
+                 static_cast<uint8_t>(1U << (p & 7U))) != 0U;
+            const size_t runStartPage = p;
+            size_t runBytes = 0U;
+            while (p < pageCount) {
+                const bool bit =
+                    (regSnap.Bitset[p >> 3U] &
+                     static_cast<uint8_t>(1U << (p & 7U))) != 0U;
+                if (bit != isNonZero) {
+                    break;
+                }
+                const size_t pageStart = p * pageSize;
+                runBytes += std::min(pageSize, regSnap.RegionSize - pageStart);
+                ++p;
+            }
+            const size_t regionOffset = runStartPage * pageSize;
+            if (!isNonZero) {
+                if (!process.Memory().ZeroInPlaceRestoreSlice(
+                        r, regionOffset, runBytes, error)) {
+                    return false;
+                }
+            } else {
+                if (runBytes > regSnap.NonZeroPageBytes.size() - srcCursor) {
+                    SetError(error, "cached savestate page data truncated");
+                    return false;
+                }
+                if (!process.Memory().WriteInPlaceRestoreSlice(
+                        r, regionOffset,
+                        std::span<const uint8_t>(
+                            regSnap.NonZeroPageBytes.data() + srcCursor,
+                            runBytes),
+                        error)) {
+                    return false;
+                }
+                srcCursor += runBytes;
+            }
+        }
+        if (srcCursor != regSnap.NonZeroPageBytes.size()) {
+            SetError(error, "cached savestate page data length mismatch");
+            return false;
+        }
+    }
+
+    HangWatch::Advance();
+    if (!process.Memory().FinishInPlaceRestore(writeGeneration, error) ||
+        !process.RestoreStateWithoutMemory(document.at("process"), error)) {
+        return false;
+    }
+    HangWatch::Advance();
+    if (!picaFrontend.RestoreState(document.at("pica_frontend"), error)) {
+        return false;
+    }
+    if (!dspHle.RestoreState(document.at("dsp_hle"), error)) {
+        return false;
+    }
+    HangWatch::Advance();
+    if (!host.RestoreState(document.at("ctr_host"), process, error)) {
+        return false;
+    }
+    HangWatch::Advance();
+    if (!submissionQueue.RestoreState(document.at("pica_submission"), error)) {
+        return false;
+    }
+    HangWatch::Advance();
+    if (hooks != nullptr && hooks->AfterRestore &&
+        !hooks->AfterRestore(restoredRuntime, error)) {
+        return false;
+    }
+    runtime = std::move(restoredRuntime);
+    HangWatch::Advance();
+    if (result != nullptr) {
+        result->PayloadBytes = snapshot.MetaRawSize + snapshot.TotalRawRamBytes;
+        result->FileBytes = fileBytes;
+        result->IoSeconds = ioSeconds;
+        result->DecodeSeconds = decodeSeconds;
+        result->RestoreSeconds = SecondsSince(restoreStarted);
+        result->HotCacheHit = true;
+    }
+    return true;
+}
+
 } // namespace
 
 bool LoadNativeA32State(
@@ -5186,7 +5574,11 @@ bool LoadNativeA32State(
     std::string* error,
     const NativeA32SavestateLoadHooks* hooks) {
     const ScopedSwitchFastLoadBoost fastLoadBoost(true);
-    (void)JoinPendingAsyncSavestate();
+    std::shared_ptr<const CapturedV4SavestateSnapshot> pendingRawSnapshot =
+        GlobalHotRawSavestateCache().LookupPending(path);
+    if (!pendingRawSnapshot) {
+        (void)JoinPendingAsyncSavestate();
+    }
     // The rollback copies taken below must not hold a thread that waits for
     // a file read on the host worker.
     host.DrainParkedFileReads();
@@ -5201,6 +5593,20 @@ bool LoadNativeA32State(
         }
         const auto ioStarted = std::chrono::steady_clock::now();
         HangWatch::Advance();
+        if (pendingRawSnapshot) {
+            return LoadNativeA32StateFromRawSnapshot(
+                *pendingRawSnapshot, 0U, ioStarted, compatibility, runtime,
+                process, host, picaFrontend, submissionQueue, dspHle, result,
+                error, hooks);
+        }
+        uint64_t rawCachedFileBytes = 0U;
+        if (auto rawSnapshot = GlobalHotRawSavestateCache().Lookup(
+                path, &rawCachedFileBytes)) {
+            return LoadNativeA32StateFromRawSnapshot(
+                *rawSnapshot, rawCachedFileBytes, ioStarted, compatibility,
+                runtime, process, host, picaFrontend, submissionQueue, dspHle,
+                result, error, hooks);
+        }
         if (auto cachedBytes = GlobalHotSavestateCache().Lookup(path)) {
             StateContainerHeader cachedHeader;
             if (ParseStateHeaderV4(*cachedBytes, cachedBytes->size(),

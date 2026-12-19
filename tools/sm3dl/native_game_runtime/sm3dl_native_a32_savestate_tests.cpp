@@ -2156,6 +2156,60 @@ int main() {
                         roProcess.PrimaryThreadState().r[4] == 0xFEEDFACEU &&
                         asyncRestoredRt.FrameCount == 777U,
                     "async v4 roundtrip did not isolate snapshot or populate hot cache");
+
+            // 6. Immediate raw hot-cache Quick Load while async save is still
+            // in flight (no explicit JoinPendingAsyncSavestate beforehand), plus
+            // ZeroInPlaceRestoreSlice boundary verification.
+            const auto asyncInstantPath = root / "state_v4_async_instant.sm3dlstate";
+            Require(roProcess.Memory().Write32(0x00200100U, 0xCAFEBABEU) &&
+                        roProcess.Memory().Write32(0x00204000U, 0x0U),
+                    "seed rw_heap for immediate raw hot-cache async load");
+            roProcess.PrimaryThreadState().r[4] = 0x13579BDFU;
+            roRuntime.FrameCount = 888U;
+            Require(SaveNativeA32StateFastStreamingAsync(
+                        asyncInstantPath, compatibility, roRuntime, roProcess,
+                        roHost, roFrontend, roSubmission, roDsp, nullptr, &error),
+                    "async instant save start failed: " + error);
+            // Dirty both a non-zero page and a previously-zero page, then load
+            // immediately without waiting for disk flush.
+            Require(roProcess.Memory().Write32(0x00200100U, 0x0U) &&
+                        roProcess.Memory().Write32(0x00204000U, 0xDEADBEEFU),
+                    "dirty rw_heap before immediate raw hot-cache load");
+            roProcess.PrimaryThreadState().r[4] = 0U;
+            NativeA32SavestateRuntimeState instantRt;
+            NativeA32SavestateIoResult instantIo;
+            Require(LoadNativeA32State(
+                        asyncInstantPath, compatibility, instantRt, roProcess,
+                        roHost, roFrontend, roSubmission, roDsp, &instantIo,
+                        &error),
+                    "immediate raw hot-cache load failed: " + error);
+            uint32_t zeroPageWord = 0xFFFFFFFFU;
+            Require(instantIo.HotCacheHit &&
+                        roProcess.Memory().Read32(0x00200100U, &rwWord) &&
+                        rwWord == 0xCAFEBABEU &&
+                        roProcess.Memory().Read32(0x00204000U, &zeroPageWord) &&
+                        zeroPageWord == 0x0U &&
+                        roProcess.PrimaryThreadState().r[4] == 0x13579BDFU &&
+                        instantRt.FrameCount == 888U,
+                    "immediate raw hot-cache load did not restore non-zero and zero pages bit-exact");
+            Require(JoinPendingAsyncSavestate(&joinErr),
+                    "background flush after immediate raw load failed: " + joinErr);
+            (void)ConsumeAsyncSavestateCompleted();
+            // After flush, truncating the file on disk must invalidate the raw cache.
+            {
+                auto diskBytes = readBin(asyncInstantPath);
+                diskBytes.pop_back();
+                writeBin(asyncInstantPath, diskBytes);
+                NativeA32SavestateRuntimeState badInstantRt;
+                NativeA32SavestateIoResult badInstantIo;
+                std::string badInstantErr;
+                Require(!LoadNativeA32State(
+                            asyncInstantPath, compatibility, badInstantRt,
+                            roProcess, roHost, roFrontend, roSubmission, roDsp,
+                            &badInstantIo, &badInstantErr) &&
+                            !badInstantIo.HotCacheHit,
+                        "modified on-disk file must invalidate raw hot savestate cache");
+            }
         }
     }
 

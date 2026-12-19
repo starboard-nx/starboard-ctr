@@ -744,8 +744,15 @@ bool IsCentered128x128UniformWipe(const Sm3dlPicaVulkanDrawPlan& previous,
 
 bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current,
                       std::array<uint64_t, 2>& rows, bool strictUnique = false,
-                      bool allowPositionPerVertex = false) {
+                      bool allowPositionPerVertex = false,
+                      bool* outRejected = nullptr) {
     rows = {};
+    if (outRejected != nullptr) *outRejected = false;
+    const auto reject = [&]() noexcept {
+        rows = {};
+        if (outRejected != nullptr) *outRejected = true;
+        return false;
+    };
     if (!FlatBlendEnabled()) return false;
     const auto& before = previous.State.FlatRows;
     const auto& after = current.State.FlatRows;
@@ -787,7 +794,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     const float maxFlatStep =
         (strictUnique && allowWideStepRelaxation && (wideStretch || centeredScalingOrPerVertex))
             ? 260.0F
-            : ((!strictUnique && isHudFontSheet) ? 24.0F : 48.0F);
+            : (isHudFontSheet ? 24.0F : 48.0F);
     float transJumpSq = 0.0F;
     bool otherRowsChanged = false;
     for (size_t row = 0; row < 96U && row < to.size(); ++row) {
@@ -796,8 +803,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         if ((after.Read[word] & bit) == 0U) continue;
         if (std::memcmp(from[row].data(), to[row].data(), sizeof(to[row])) == 0) continue;
         if (((before.Discrete[word] | after.Discrete[word]) & bit) != 0U) {
-            rows = {};
-            return false;
+            return reject();
         }
         if ((before.PositionOnly[word] & after.PositionOnly[word] & bit) != 0U) {
             // Guard against large single-step jumps on 2D position rows when
@@ -807,8 +813,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             float basisSqTo = 0.0F;
             for (size_t c = 0U; c < 4U; ++c) {
                 if (!std::isfinite(from[row][c]) || !std::isfinite(to[row][c])) {
-                    rows = {};
-                    return false;
+                    return reject();
                 }
                 if (c < 3U) {
                     basisSqFrom += from[row][c] * from[row][c];
@@ -825,18 +830,18 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             const float denom = (clipScaled && anyBasisChange) ? std::max(basis, 0.004F) : basis;
             const float dTrans = std::fabs(to[row][3] - from[row][3]);
             const float stepUnits =
-                clipScaled ? (dTrans / denom) : (ndcUnitQuad ? (dTrans * 200.0F) : dTrans);
+                clipScaled
+                    ? (isHudFontSheet ? std::max(dTrans / denom, dTrans * 200.0F) : (dTrans / denom))
+                    : (ndcUnitQuad ? (dTrans * 200.0F) : dTrans);
             if (stepUnits > maxFlatStep) {
-                rows = {};
-                return false;
+                return reject();
             }
             transJumpSq += stepUnits * stepUnits;
             rows[word] |= bit;
         } else if ((before.ColorOnly[word] & after.ColorOnly[word] & bit) != 0U) {
             for (size_t c = 0U; c < 4U; ++c) {
                 if (!std::isfinite(from[row][c]) || !std::isfinite(to[row][c])) {
-                    rows = {};
-                    return false;
+                    return reject();
                 }
             }
             rows[word] |= bit;
@@ -845,13 +850,10 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         }
     }
     if (transJumpSq > maxFlatStep * maxFlatStep) {
-        rows = {};
-        return false;
+        return reject();
     }
-    if ((isPictureFont20 || (!strictUnique && isHudFontSheet)) &&
-        otherRowsChanged && transJumpSq > 6.0F * 6.0F) {
-        rows = {};
-        return false;
+    if (isHudFontSheet && otherRowsChanged && transJumpSq > 6.0F * 6.0F) {
+        return reject();
     }
     return rows[0] != 0U || rows[1] != 0U;
 }
@@ -4993,15 +4995,17 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 const bool flatPerVertex = flatStrict && flatUnique && FlatPerVertexPositionOnly(previousDraw, currentDraw);
                 const bool flatCompat = flatPerVertex || (flatStrict && FlatSameGeometry(previousDraw, currentDraw));
                 std::array<uint64_t, 2> flatRows{};
+                bool flatPositionRejected = false;
                 const bool positionRows =
-                    flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex);
+                    flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex,
+                                                   &flatPositionRejected);
                 const bool keepFrag = flatCompat && delta.FragmentUniforms;
                 const bool keepBlend = flatCompat && delta.BlendConstantColor;
                 // The same piece of the 2D layer, placed elsewhere by the
                 // single-screen composer this step (its viewport moved or
                 // changed size within CompatibleFlatWidePlacement): the
                 // in-between frame places it part of the way, like its rows.
-                const bool keepViewport = flatCompat && delta.Viewport;
+                const bool keepViewport = flatCompat && delta.Viewport && !flatPositionRejected;
                 delta = {};
                 delta.VertexUniforms = cameraRows || positionRows;
                 delta.VertexUniformsCameraOnly = cameraRows;
@@ -11371,11 +11375,13 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                         flatStrict && flatUnique && FlatPerVertexPositionOnly(previousDraw, currentDraw);
                     const bool flatCompat = flatPerVertex || (flatStrict && FlatSameGeometry(previousDraw, currentDraw));
                     std::array<uint64_t, 2> flatRows{};
+                    bool flatPositionRejected = false;
                     const bool positionRows =
-                        flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex);
+                        flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex,
+                                                       &flatPositionRejected);
                     const bool keepFrag = flatCompat && delta.FragmentUniforms;
                     const bool keepBlend = flatCompat && delta.BlendConstantColor;
-                    const bool keepViewport = flatCompat && delta.Viewport;
+                    const bool keepViewport = flatCompat && delta.Viewport && !flatPositionRejected;
                     delta = {};
                     delta.VertexUniforms = cameraRows || positionRows;
                     delta.VertexUniformsCameraOnly = cameraRows;

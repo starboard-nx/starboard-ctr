@@ -662,12 +662,17 @@ void TestReal3dMiiModelPipeline() {
             "3D MiiModel portrait renders opaque face centre");
     Require(pxA != pxB, "distinct hair/shirt colours produce distinct 3D MiiModel renders");
 
-    // Also verify GameData.bin save-slot parsing, caching, and instant selector override on real 3D MiiModel.
+    // Also verify GameData.bin save-slot parsing, background portrait pre-warm,
+    // caching, and instant selector override on real 3D MiiModel.
     StarboardCtr::MiiBridge::ResetForTesting();
     StarboardCtr::MiiBridge::SetEntriesForTesting({entryA, entryB}, 0U);
     std::vector<uint8_t> fakeSave(0x480CU, 0U);
     std::memcpy(fakeSave.data() + 0x2B90U, entryA.Cfsd.data(), entryA.Cfsd.size());
+    std::memcpy(fakeSave.data() + 0x2B90U + 0x0983U, entryB.Cfsd.data(), entryB.Cfsd.size());
     StarboardCtr::MiiBridge::SyncSaveSlotMiisFromBytes(fakeSave);
+    StarboardCtr::MiiBridge::WaitForPortraitPrewarmForTesting();
+    Require(StarboardCtr::MiiBridge::CachedPortraitCountForTesting() == 2U,
+            "SyncSaveSlotMiisFromBytes pre-warms distinct save-slot 3D portraits asynchronously");
 
     uint32_t outSize = 0U;
     uint64_t gen0 = 0ULL;

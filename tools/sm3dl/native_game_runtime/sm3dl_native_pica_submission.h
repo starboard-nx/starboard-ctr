@@ -828,7 +828,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     void RestoreGpuColorRenderTargetOwnership(
         std::span<const uint32_t> colorPhysicalAddresses);
     bool RenderTargetWrittenSinceDraw(uint32_t physicalAddress) const;
-    nlohmann::json CaptureState() const;
+    nlohmann::json CaptureState(bool includeSoftCaches = true) const;
     bool RestoreState(const nlohmann::json& state,
                       std::string* error = nullptr);
 
@@ -867,10 +867,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
 
     struct GeometrySnapshotCacheEntry {
       std::shared_ptr<const std::vector<uint8_t>> Bytes;
-      uint64_t ContentHash = 0;
+      mutable uint64_t ContentHash = 0;
       // Lean capture: the hash of Bytes is computed when first needed
       // (savestate); a restored entry without bytes always has it.
-      bool ContentHashValid = true;
+      mutable bool ContentHashValid = true;
       // Index range of Bytes read as 8- or 16-bit indices (lean capture):
       // 0 = not computed, 1 = 8-bit, 2 = 16-bit.
       uint8_t IndexRangeKind = 0;

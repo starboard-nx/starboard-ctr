@@ -1114,6 +1114,24 @@ bool NativeA32Memory::WriteInPlaceRestoreSlice(
     return true;
 }
 
+bool NativeA32Memory::ZeroInPlaceRestoreSlice(
+    size_t regionIndex, size_t offset, size_t byteCount, std::string* error) {
+    if (regionIndex >= mRegions.size()) {
+        SetError(error, "guest memory restore region index is out of range");
+        return false;
+    }
+    auto& region = mRegions[regionIndex];
+    if (offset > region.Bytes.size() ||
+        byteCount > region.Bytes.size() - offset) {
+        SetError(error, "guest memory restore zero slice exceeds region bounds");
+        return false;
+    }
+    if (byteCount != 0U) {
+        std::memset(region.Bytes.data() + offset, 0, byteCount);
+    }
+    return true;
+}
+
 bool NativeA32Memory::FinishInPlaceRestore(uint64_t writeGeneration,
                                            std::string* error) {
     if (writeGeneration == 0U) {

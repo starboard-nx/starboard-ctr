@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -253,6 +255,9 @@ struct MiiRuntimeState {
     std::map<uint32_t, uint64_t> LastTargetWriteSerial;
     std::map<uint32_t, SlotPortraitMii> DirectTargetOverride;
     std::map<uint64_t, std::vector<uint8_t>> RenderedPortraitCache;
+    std::mutex PrewarmLifecycleMutex;
+    std::thread PrewarmThread;
+    std::atomic<uint64_t> PrewarmGeneration{0ULL};
 };
 
 MiiRuntimeState& State() noexcept {
@@ -763,72 +768,75 @@ namespace MiiBridge {
 
 void Refresh() {
     auto& st = State();
-    std::lock_guard lock(st.Mutex);
-    if (st.TestingOverride) return;
+    {
+        std::lock_guard lock(st.Mutex);
+        if (st.TestingOverride) return;
 
-    std::string previousId;
-    if (st.ActiveIndex < st.Entries.size()) {
-        previousId = st.Entries[st.ActiveIndex].StableId;
-    }
-    if (previousId.empty()) {
-        previousId = ReadPersistedMiiSelection();
-    }
+        std::string previousId;
+        if (st.ActiveIndex < st.Entries.size()) {
+            previousId = st.Entries[st.ActiveIndex].StableId;
+        }
+        if (previousId.empty()) {
+            previousId = ReadPersistedMiiSelection();
+        }
 
-    std::vector<StarboardMiiEntry> collected;
-    std::set<std::string> seenIds;
-
-#if defined(__SWITCH__)
-    // 1. User-created Switch Miis from Horizon OS `mii:u`.
-    AppendUniqueEntries(collected, seenIds,
-                        ReadSwitchDatabaseMiis(MiiSourceFlag_Database, "switch"));
-#endif
-
-    // 2. Optional user-dropped `.charinfo` / `.cfsd` / `.ffsd` files.
-    const auto importDir = SharedMiiImportDirectory();
-    if (!importDir.empty()) {
-        AppendUniqueEntries(collected, seenIds, LoadMiisFromDirectory(importDir));
-    }
+        std::vector<StarboardMiiEntry> collected;
+        std::set<std::string> seenIds;
 
 #if defined(__SWITCH__)
-    // 3. Fallback to Switch default console Miis if the user has created none yet.
-    if (collected.empty()) {
+        // 1. User-created Switch Miis from Horizon OS `mii:u`.
         AppendUniqueEntries(collected, seenIds,
-                            ReadSwitchDatabaseMiis(MiiSourceFlag_Default, "default"));
-    }
+                            ReadSwitchDatabaseMiis(MiiSourceFlag_Database, "switch"));
 #endif
 
-    st.Entries = std::move(collected);
-    st.ActiveIndex = 0U;
-    if (!previousId.empty()) {
-        for (size_t i = 0U; i < st.Entries.size(); ++i) {
-            if (st.Entries[i].StableId == previousId ||
-                st.Entries[i].DisplayName == previousId) {
-                st.ActiveIndex = i;
-                break;
+        // 2. Optional user-dropped `.charinfo` / `.cfsd` / `.ffsd` files.
+        const auto importDir = SharedMiiImportDirectory();
+        if (!importDir.empty()) {
+            AppendUniqueEntries(collected, seenIds, LoadMiisFromDirectory(importDir));
+        }
+
+#if defined(__SWITCH__)
+        // 3. Fallback to Switch default console Miis if the user has created none yet.
+        if (collected.empty()) {
+            AppendUniqueEntries(collected, seenIds,
+                                ReadSwitchDatabaseMiis(MiiSourceFlag_Default, "default"));
+        }
+#endif
+
+        st.Entries = std::move(collected);
+        st.ActiveIndex = 0U;
+        if (!previousId.empty()) {
+            for (size_t i = 0U; i < st.Entries.size(); ++i) {
+                if (st.Entries[i].StableId == previousId ||
+                    st.Entries[i].DisplayName == previousId) {
+                    st.ActiveIndex = i;
+                    break;
+                }
+            }
+        }
+        st.Refreshed = true;
+        // Pre-mount Horizon OS's MiiModel archive on the main thread so the first
+        // File Select / Mii Picker portrait renders without mounting on the render thread.
+        (void)MiiModelRenderer::IsAvailable();
+
+        std::fprintf(stderr, "STARBOARD_MII refreshed count=%zu active=%zu (%s)\n",
+                     st.Entries.size(), st.ActiveIndex,
+                     st.ActiveIndex < st.Entries.size()
+                         ? st.Entries[st.ActiveIndex].DisplayName.c_str()
+                         : "fallback");
+        for (size_t i = 0U; i < std::min<size_t>(st.Entries.size(), 8U); ++i) {
+            const auto& e = st.Entries[i];
+            if (e.SwitchInfo.has_value()) {
+                const auto& si = *e.SwitchInfo;
+                std::fprintf(stderr,
+                             "STARBOARD_MII entry[%zu] name=%s face=%u/%u wr=%u mk=%u hair=%u/%u/%u eye=%u/%u brow=%u/y=%u shirt=%u\n",
+                             i, e.DisplayName.c_str(), si.FaceShape, si.FaceColour, si.Wrinkles, si.Makeup,
+                             si.HairStyle, si.HairColour, si.HairFlip, si.EyeStyle, si.EyeColour,
+                             si.EyebrowStyle, si.EyebrowPosY, si.FavouriteColour);
             }
         }
     }
-    st.Refreshed = true;
-    // Pre-mount Horizon OS's MiiModel archive on the main thread so the first
-    // File Select / Mii Picker portrait renders without mounting on the render thread.
-    (void)MiiModelRenderer::IsAvailable();
-
-    std::fprintf(stderr, "STARBOARD_MII refreshed count=%zu active=%zu (%s)\n",
-                 st.Entries.size(), st.ActiveIndex,
-                 st.ActiveIndex < st.Entries.size()
-                     ? st.Entries[st.ActiveIndex].DisplayName.c_str()
-                     : "fallback");
-    for (size_t i = 0U; i < std::min<size_t>(st.Entries.size(), 8U); ++i) {
-        const auto& e = st.Entries[i];
-        if (e.SwitchInfo.has_value()) {
-            const auto& si = *e.SwitchInfo;
-            std::fprintf(stderr,
-                         "STARBOARD_MII entry[%zu] name=%s face=%u/%u wr=%u mk=%u hair=%u/%u/%u eye=%u/%u brow=%u/y=%u shirt=%u\n",
-                         i, e.DisplayName.c_str(), si.FaceShape, si.FaceColour, si.Wrinkles, si.Makeup,
-                         si.HairStyle, si.HairColour, si.HairFlip, si.EyeStyle, si.EyeColour,
-                         si.EyebrowStyle, si.EyebrowPosY, si.FavouriteColour);
-        }
-    }
+    PrewarmSaveSlotPortraitsAsync();
 }
 
 bool HasBridgeMiis() noexcept {
@@ -982,11 +990,12 @@ uint64_t SwitchInfoPortraitHash(const SwitchCharInfoRaw& info, uint32_t size, bo
     return h != 0ULL ? h : 1ULL;
 }
 
-bool RenderPortraitBytesLocked(MiiRuntimeState& st,
-                               const SwitchCharInfoRaw& info,
-                               uint32_t size,
-                               std::vector<uint8_t>& outRgba8,
-                               bool* outUsedRealModel) {
+bool RenderPortraitBytes(MiiRuntimeState& st,
+                         std::unique_lock<std::mutex>& lock,
+                         const SwitchCharInfoRaw& info,
+                         uint32_t size,
+                         std::vector<uint8_t>& outRgba8,
+                         bool* outUsedRealModel) {
     if (outUsedRealModel != nullptr) *outUsedRealModel = false;
     if (!MiiModelRenderer::IsAvailable()) {
         return false;
@@ -999,9 +1008,15 @@ bool RenderPortraitBytesLocked(MiiRuntimeState& st,
         return true;
     }
 
+    // Release MiiBridge mutex during CPU rasterisation so background portrait
+    // pre-warming never stalls queries or other callers on the render thread.
+    lock.unlock();
     std::vector<uint8_t> pixels;
-    if (!MiiModelRenderer::RenderPortraitRgba8(info, size, pixels) ||
-        pixels.size() != static_cast<size_t>(size) * size * 4U) {
+    const bool rendered =
+        MiiModelRenderer::RenderPortraitRgba8(info, size, pixels) &&
+        pixels.size() == static_cast<size_t>(size) * size * 4U;
+    lock.lock();
+    if (!rendered) {
         return false;
     }
 
@@ -1016,28 +1031,95 @@ bool RenderPortraitBytesLocked(MiiRuntimeState& st,
 
 } // namespace
 
+void PrewarmSaveSlotPortraitsAsync() {
+    if (!MiiModelRenderer::IsAvailable()) return;
+    auto& st = State();
+    std::vector<SwitchCharInfoRaw> targets;
+    std::set<uint64_t> seenKeys;
+    {
+        std::lock_guard lock(st.Mutex);
+        auto enqueue = [&](const SwitchCharInfoRaw& swInfo) {
+            const uint64_t key = SwitchInfoPortraitHash(swInfo, kInGameMiiPortraitSize, true);
+            if (st.RenderedPortraitCache.contains(key)) return;
+            if (seenKeys.insert(key).second) {
+                targets.push_back(swInfo);
+            }
+        };
+        for (const auto& slot : st.SaveSlots) {
+            if (!slot.Valid) continue;
+            enqueue(ResolveSwitchInfoLocked(st, slot.Cfsd));
+        }
+        if (targets.empty() && st.ActiveIndex < st.Entries.size()) {
+            const auto& entry = st.Entries[st.ActiveIndex];
+            enqueue(entry.SwitchInfo.has_value()
+                        ? *entry.SwitchInfo
+                        : ConvertCtrMiiToSwitchCharInfo(entry.Cfsd));
+        }
+    }
+    if (targets.empty()) return;
+
+    std::lock_guard lifeLock(st.PrewarmLifecycleMutex);
+    const uint64_t gen = st.PrewarmGeneration.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+    if (st.PrewarmThread.joinable()) {
+        st.PrewarmThread.join();
+    }
+    st.PrewarmThread = std::thread([targets = std::move(targets), gen]() {
+#if defined(__SWITCH__)
+        const Handle self = threadGetCurHandle();
+        (void)svcSetThreadCoreMask(self, -1, 0x7U);
+        (void)svcSetThreadPriority(self, 0x39);
+#endif
+        auto& state = State();
+        std::vector<uint8_t> scratch;
+        for (const auto& swInfo : targets) {
+            if (state.PrewarmGeneration.load(std::memory_order_acquire) != gen) {
+                return;
+            }
+            std::unique_lock lock(state.Mutex);
+            (void)RenderPortraitBytes(state, lock, swInfo, kInGameMiiPortraitSize, scratch, nullptr);
+        }
+    });
+}
+
+void WaitForPortraitPrewarmForTesting() {
+    auto& st = State();
+    std::lock_guard lifeLock(st.PrewarmLifecycleMutex);
+    if (st.PrewarmThread.joinable()) {
+        st.PrewarmThread.join();
+    }
+}
+
+size_t CachedPortraitCountForTesting() noexcept {
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    return st.RenderedPortraitCache.size();
+}
+
 void SyncSaveSlotMiisFromBytes(std::span<const uint8_t> gameDataBytes) {
     if (gameDataBytes.size() < kSm3dlGameDataMiiSlot0Offset + 2U * kSm3dlGameDataMiiSlotStride + kCtrMiiStoreSize) {
         return;
     }
     auto& st = State();
-    std::lock_guard lock(st.Mutex);
-    for (size_t slot = 0U; slot < 3U; ++slot) {
-        const size_t off = kSm3dlGameDataMiiSlot0Offset + slot * kSm3dlGameDataMiiSlotStride;
-        const auto slice = gameDataBytes.subspan(off, kCtrMiiStoreSize);
-        if (ValidateCtrMiiStoreData(slice)) {
-            std::array<uint8_t, kCtrMiiStoreSize> cfsd{};
-            std::memcpy(cfsd.data(), slice.data(), kCtrMiiStoreSize);
-            st.SaveSlots[slot].Valid = true;
-            st.SaveSlots[slot].Cfsd = cfsd;
-            st.SaveSlots[slot].Hash = CfsdPortraitKey(cfsd);
-        } else {
-            st.SaveSlots[slot].Valid = false;
-            st.SaveSlots[slot].Hash = 0ULL;
+    {
+        std::lock_guard lock(st.Mutex);
+        for (size_t slot = 0U; slot < 3U; ++slot) {
+            const size_t off = kSm3dlGameDataMiiSlot0Offset + slot * kSm3dlGameDataMiiSlotStride;
+            const auto slice = gameDataBytes.subspan(off, kCtrMiiStoreSize);
+            if (ValidateCtrMiiStoreData(slice)) {
+                std::array<uint8_t, kCtrMiiStoreSize> cfsd{};
+                std::memcpy(cfsd.data(), slice.data(), kCtrMiiStoreSize);
+                st.SaveSlots[slot].Valid = true;
+                st.SaveSlots[slot].Cfsd = cfsd;
+                st.SaveSlots[slot].Hash = CfsdPortraitKey(cfsd);
+            } else {
+                st.SaveSlots[slot].Valid = false;
+                st.SaveSlots[slot].Hash = 0ULL;
+            }
         }
+        // Clear stale direct target overrides once GameData.bin itself has synced.
+        st.DirectTargetOverride.clear();
     }
-    // Clear stale direct target overrides once GameData.bin itself has synced.
-    st.DirectTargetOverride.clear();
+    PrewarmSaveSlotPortraitsAsync();
 }
 
 void SyncSaveSlotMiisFromFile(const std::filesystem::path& gameDataPath) {
@@ -1073,7 +1155,7 @@ bool ResolveDirectRttPortrait(uint32_t colorAddress,
                               std::vector<uint8_t>* outRgba8) {
     if (outSize == nullptr || outGeneration == nullptr || outRgba8 == nullptr) return false;
     auto& st = State();
-    std::lock_guard lock(st.Mutex);
+    std::unique_lock lock(st.Mutex);
 
     const auto prevIt = st.LastTargetWriteSerial.find(colorAddress);
     const bool serialAdvanced = (prevIt != st.LastTargetWriteSerial.end() && prevIt->second != writeSerial);
@@ -1128,7 +1210,7 @@ bool ResolveDirectRttPortrait(uint32_t colorAddress,
         return true;
     }
 
-    return RenderPortraitBytesLocked(st, swInfo, kInGameMiiPortraitSize, *outRgba8, nullptr);
+    return RenderPortraitBytes(st, lock, swInfo, kInGameMiiPortraitSize, *outRgba8, nullptr);
 }
 
 bool RenderEntryPortraitRgba8(const StarboardMiiEntry& entry,
@@ -1137,10 +1219,10 @@ bool RenderEntryPortraitRgba8(const StarboardMiiEntry& entry,
                               bool* outUsedRealMiiModel) {
     if (size == 0U || size > 512U) return false;
     auto& st = State();
-    std::lock_guard lock(st.Mutex);
+    std::unique_lock lock(st.Mutex);
     const SwitchCharInfoRaw swInfo =
         entry.SwitchInfo.has_value() ? *entry.SwitchInfo : ConvertCtrMiiToSwitchCharInfo(entry.Cfsd);
-    return RenderPortraitBytesLocked(st, swInfo, size, outRgba8, outUsedRealMiiModel);
+    return RenderPortraitBytes(st, lock, swInfo, size, outRgba8, outUsedRealMiiModel);
 }
 
 void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeIndex) {
@@ -1157,6 +1239,13 @@ void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeI
 
 void ResetForTesting() {
     auto& st = State();
+    {
+        std::lock_guard lifeLock(st.PrewarmLifecycleMutex);
+        st.PrewarmGeneration.fetch_add(1ULL, std::memory_order_acq_rel);
+        if (st.PrewarmThread.joinable()) {
+            st.PrewarmThread.join();
+        }
+    }
     std::lock_guard lock(st.Mutex);
     st.TestingOverride = false;
     st.Refreshed = false;

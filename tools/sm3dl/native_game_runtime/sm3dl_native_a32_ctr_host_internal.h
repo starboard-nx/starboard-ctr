@@ -759,8 +759,10 @@ struct CtrRomFsBlockCache {
     static constexpr size_t kBlockBytes = size_t{1U} << kBlockShift; // 64 KiB aligned blocks
 #if defined(__SWITCH__)
     static constexpr size_t kMaxCachedBlocks = 1024U; // 64 MiB RAM read-ahead + reuse cache
+    static constexpr size_t kMinMissReadBlocks = 2U;  // 128 KiB cold read grabs sibling RomFS archives
 #else
     static constexpr size_t kMaxCachedBlocks = 64U; // 4 MiB cache on desktop/tests
+    static constexpr size_t kMinMissReadBlocks = 1U;
 #endif
     static constexpr size_t kMaxCoalescedBlocks = 16U; // up to 1 MiB per coalesced read
     static constexpr size_t kMaxReadAheadBlocks = 4U;  // up to 256 KiB sequential read-ahead
@@ -1021,6 +1023,12 @@ struct CtrRomFsBlockCache {
                 size_t runCount = 1U;
                 while (runCount < kMaxCoalescedBlocks &&
                        (blockIndex + runCount) <= lastBlock &&
+                       !BlockIndexToSlot.contains(blockIndex + runCount)) {
+                    ++runCount;
+                }
+                while (runCount < kMinMissReadBlocks &&
+                       runCount < kMaxCoalescedBlocks &&
+                       (blockIndex + runCount) < totalFileBlocks &&
                        !BlockIndexToSlot.contains(blockIndex + runCount)) {
                     ++runCount;
                 }

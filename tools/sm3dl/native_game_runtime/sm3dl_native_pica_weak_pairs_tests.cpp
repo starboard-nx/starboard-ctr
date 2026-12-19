@@ -4347,6 +4347,66 @@ int main() {
               "1C memo: repeated direct 3x4 rigid matrices hit memo and stay exact across alpha values");
     }
 
+    // v0.3.1-rc.4 Course Clear stationary countdown 184 -> 177 regression:
+    // A 1.5x-scaled clip-space HUD font digit (basis=0.0075, strictUnique=true)
+    // cross-pairing from the timer row down-left to the coin row (~52 px = 0.26 NDC)
+    // previously gave dTrans/basis = 34.7 < 48 and blended to half-way down-left.
+    // It must snap to current (both VertexUniforms and Viewport), while a smooth
+    // 10 px (0.05 NDC) 1.5x-scaled glide still interpolates cleanly.
+    {
+        const auto makeScaledDigit = [&](uint64_t sub, uint64_t key, float tx, float ty, int16_t cornerY) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 500U;
+            plan.State.Viewport.CornerX = 0;
+            plan.State.Viewport.CornerY = cornerY;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = 200.0F;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.WideCanvasShift = 0.0F;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 32U;
+            tex.State.Height = 256U;
+            tex.State.PhysicalAddress = 0x18740000U;
+            plan.Textures.push_back(tex);
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {0.0075F, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, 0.0075F, 0.0F, ty};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 1030U;
+        f1.Sequence = 1031U;
+        // Draw 0: 1.5x-scaled 52 px cross-row jump (dTrans=(-0.223, +0.133)) + viewport shift -> SNAP BOTH.
+        f0.Draws.push_back(makeScaledDigit(1U, 10041U, 0.100F, 0.050F, 10));
+        f1.Draws.push_back(makeScaledDigit(11U, 10041U, -0.123F, 0.183F, 16));
+        // Draw 1: 1.5x-scaled smooth 10 px slide (dTrans=0.050) -> INTERPOLATE.
+        f0.Draws.push_back(makeScaledDigit(2U, 10042U, 0.100F, 0.050F, 10));
+        f1.Draws.push_back(makeScaledDigit(12U, 10042U, 0.150F, 0.050F, 14));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 2U;
+        const auto rowW = [&](size_t idx, size_t r) {
+            return sample.Draws[idx].VertexUniforms.has_value()
+                       ? sample.Draws[idx].VertexUniforms->Floats[r][3]
+                       : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[r][3];
+        };
+        const int16_t vp0Y = sample.Draws[0].Viewport.has_value()
+                                 ? sample.Draws[0].Viewport->CornerY
+                                 : sample.Draws[0].BasePlan->State.Viewport.CornerY;
+        Check(ok && Near(rowW(0, 4U), -0.123F) && Near(rowW(0, 5U), 0.183F) && vp0Y == 16,
+              "v0.3.1-rc.4 Course Clear: 1.5x-scaled 52px digit jump snaps both uniforms and viewport");
+        Check(ok && Near(rowW(1, 4U), 0.125F) && sample.Draws[1].Viewport.has_value() &&
+                  sample.Draws[1].Viewport->CornerY == 12,
+              "v0.3.1-rc.4 Course Clear: 1.5x-scaled smooth 10px digit slide still interpolates");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

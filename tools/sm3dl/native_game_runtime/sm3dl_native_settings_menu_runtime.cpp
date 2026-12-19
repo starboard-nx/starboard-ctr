@@ -3497,7 +3497,7 @@ void DrawControllerDiagram(ImDrawList* list,
                            bool capturingPulse) {
     const float availW = std::max(80.0F, (areaMax.x - areaMin.x) * 0.92F);
     const float availH = std::max(60.0F, (areaMax.y - areaMin.y) * 0.88F);
-    float aspect = 1.60F;
+    float aspect = 1.24F;
     if (style == ControllerDiagramStyle::SwitchHandheld) aspect = 1.94F;
     else if (style == ControllerDiagramStyle::SwitchJoyCon) aspect = 1.38F;
     else if (style == ControllerDiagramStyle::Nintendo3ds) aspect = 1.62F;
@@ -4031,19 +4031,19 @@ void DrawControllerDiagram(ImDrawList* list,
         std::vector<ImVec2> outerArc;
         std::vector<ImVec2> innerArc;
         if (isTrigger) {
-            const ImVec2 o0 = pt(side * 0.188F, -0.454F);
-            const ImVec2 o3 = pt(side * 0.382F, -0.422F);
+            const ImVec2 o0 = pt(side * 0.188F, -0.436F);
+            const ImVec2 o3 = pt(side * 0.382F, -0.406F);
             outerArc.push_back(o0);
-            appendCubic(outerArc, o0, pt(side * 0.246F, -0.488F), pt(side * 0.336F, -0.480F), o3, 12);
-            const ImVec2 i0 = pt(side * 0.184F, -0.394F);
-            const ImVec2 i3 = pt(side * 0.376F, -0.368F);
+            appendCubic(outerArc, o0, pt(side * 0.246F, -0.466F), pt(side * 0.336F, -0.458F), o3, 12);
+            const ImVec2 i0 = pt(side * 0.184F, -0.382F);
+            const ImVec2 i3 = pt(side * 0.376F, -0.358F);
             innerArc.push_back(i0);
-            appendCubic(innerArc, i0, pt(side * 0.252F, -0.412F), pt(side * 0.330F, -0.404F), i3, 12);
+            appendCubic(innerArc, i0, pt(side * 0.252F, -0.398F), pt(side * 0.330F, -0.392F), i3, 12);
         } else {
-            const ImVec2 o0 = pt(side * 0.170F, -0.378F);
-            const ImVec2 o3 = pt(side * 0.435F, -0.272F);
+            const ImVec2 o0 = pt(side * 0.170F, -0.368F);
+            const ImVec2 o3 = pt(side * 0.435F, -0.268F);
             outerArc.push_back(o0);
-            appendCubic(outerArc, o0, pt(side * 0.268F, -0.398F), pt(side * 0.378F, -0.370F), o3, 12);
+            appendCubic(outerArc, o0, pt(side * 0.268F, -0.386F), pt(side * 0.378F, -0.360F), o3, 12);
             const ImVec2 i0 = pt(side * 0.172F, -0.295F);
             const ImVec2 i3 = pt(side * 0.402F, -0.220F);
             innerArc.push_back(i0);
@@ -4052,7 +4052,7 @@ void DrawControllerDiagram(ImDrawList* list,
         fillQuadStrip(outerArc, innerArc, fill, rim, glow, glowCol);
         const float lblSz = std::max(9.0F, std::round(ctrlW * 0.042F));
         const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, label);
-        const ImVec2 lc = isTrigger ? pt(side * 0.285F, -0.434F) : pt(side * 0.300F, -0.338F);
+        const ImVec2 lc = isTrigger ? pt(side * 0.285F, -0.418F) : pt(side * 0.300F, -0.332F);
         DrawBodyText(list, fonts, lblSz,
                      ImVec2(std::round(lc.x - tw * 0.5F), std::round(lc.y - lblSz * 0.50F)),
                      ink, label);
@@ -4206,8 +4206,8 @@ void DrawControllerDiagram(ImDrawList* list,
 
     // Capture (rounded square) & Home (ringed circle) below - and +, plus 4 player LEDs.
     {
-        const ImVec2 capMin = pt(-0.084F, -0.056F);
-        const ImVec2 capMax = pt(-0.042F, 0.002F);
+        const ImVec2 capMin = pt(-0.084F, -0.052F);
+        const ImVec2 capMax = pt(-0.042F, 0.000F);
         list->AddRectFilled(capMin, capMax, IM_COL32(42, 46, 56, 240), 2.5F);
         list->AddRect(capMin, capMax, IM_COL32(110, 118, 134, 150), 2.5F, 0, 1.0F);
         list->AddCircleFilled(ImVec2((capMin.x + capMax.x) * 0.5F, (capMin.y + capMax.y) * 0.5F),

@@ -1040,5 +1040,79 @@ void RunNativeFrameRateTests() {
                 throw std::runtime_error("split 2-refresh pass lost odd-parity tracking");
             }
         }
+
+        // Regression test (v0.3.1-rc.4 W1-3 proactive slow-step pair entry):
+        // When a heavy 30 Hz stage takes 20.4 ms/step (3.5 + 16.9 ms) with fdel=0,
+        // single-mode elapsed stays below 1.85 refreshes, so wall-clock catch-up
+        // alone would trap it in Single mode. Proactive slow-step detection must
+        // enter Pair mode cleanly on slow step #2 (zero skips, zero duplicates),
+        // ignore 60 Hz consecutive-step screens and loading stretches, and exit
+        // cleanly back to Single mode after 15 fast steps.
+        {
+            Sm3dlNativeGame::NativePairCadenceController slowCtrl;
+            // Step 1: slow 30 Hz step (3.5 + 17.0 = 20.5 ms >= 16.5 ms) -> streak=1, no pair yet.
+            if (slowCtrl.DecidePairPass(true, 1U, false, 0U, false, 3.5) || slowCtrl.InPairMode()) {
+                throw std::runtime_error("non-step refresh must not enter pair mode");
+            }
+            if (slowCtrl.DecidePairPass(true, 1U, true, 1U, true, 17.0) || slowCtrl.InPairMode() ||
+                slowCtrl.SlowStreak() != 1U) {
+                throw std::runtime_error("first slow step should set slowStreak=1 without entering pair mode");
+            }
+            // Step 2: slow 30 Hz step (3.5 + 17.0 = 20.5 ms) -> enters pair mode on step-complete!
+            if (slowCtrl.DecidePairPass(true, 1U, false, 0U, false, 3.5) || slowCtrl.InPairMode()) {
+                throw std::runtime_error("second non-step refresh must keep streak and stay single");
+            }
+            if (!slowCtrl.DecidePairPass(true, 1U, true, 1U, true, 17.0) || !slowCtrl.InPairMode()) {
+                throw std::runtime_error("second consecutive slow 30 Hz step must proactively enter pair mode");
+            }
+            // Next frame must plan even-parity due=2 with mid-bucket phase 0.5.
+            const auto pairPlan = slowCtrl.PlanRefresh(true, 1.0, 0.5);
+            if (!pairPlan.Active || pairPlan.Due != 2U || pairPlan.NextPhase != 0.5) {
+                throw std::runtime_error("proactive pair mode must immediately plan due=2 at phase 0.5");
+            }
+            // Stay in pair mode while heavy, then cleanly exit after 15 fast steps.
+            if (!slowCtrl.DecidePairPass(true, 2U, true, 1U, true, 20.5) || !slowCtrl.InPairMode()) {
+                throw std::runtime_error("heavy pair step must stay in pair mode");
+            }
+            for (uint32_t i = 0U; i < Sm3dlNativeGame::NativePairCadenceController::kDefaultFastStreakToExit; ++i) {
+                const bool paired = slowCtrl.DecidePairPass(true, 2U, true, 1U, true, 10.0);
+                if (i + 1U < Sm3dlNativeGame::NativePairCadenceController::kDefaultFastStreakToExit) {
+                    if (!paired || slowCtrl.ExitPending()) {
+                        throw std::runtime_error("proactive pair mode exited prematurely");
+                    }
+                } else {
+                    if (paired || !slowCtrl.ExitPending()) {
+                        throw std::runtime_error("proactive pair mode did not request clean exit after fast streak");
+                    }
+                }
+            }
+            const auto exitPlan = slowCtrl.PlanRefresh(true, 1.0, 0.5);
+            if (!exitPlan.Active || exitPlan.Due != 1U || exitPlan.NextPhase != 0.5) {
+                throw std::runtime_error("proactive pair exit must return due=1 at phase 0.5");
+            }
+            slowCtrl.ConsumePlannedOverride();
+            if (slowCtrl.InPairMode() || slowCtrl.ExitPending()) {
+                throw std::runtime_error("proactive pair exit did not clear pair state");
+            }
+
+            // 60 Hz consecutive-step screen (every single refresh completes a step):
+            // even with 20 ms work, must never enter 30 Hz pair mode.
+            Sm3dlNativeGame::NativePairCadenceController sixtyCtrl;
+            for (int i = 0; i < 10; ++i) {
+                if (sixtyCtrl.DecidePairPass(true, 1U, true, 1U, true, 20.0) || sixtyCtrl.InPairMode()) {
+                    throw std::runtime_error("60 Hz consecutive-step screen falsely entered 30 Hz pair mode");
+                }
+            }
+
+            // Loading stretch (2+ consecutive non-step refreshes) must clear slow accumulator.
+            Sm3dlNativeGame::NativePairCadenceController loadCtrl;
+            (void)loadCtrl.DecidePairPass(true, 1U, false, 0U, false, 4.0);
+            (void)loadCtrl.DecidePairPass(true, 1U, true, 1U, true, 17.0); // streak=1
+            (void)loadCtrl.DecidePairPass(true, 1U, false, 0U, false, 20.0);
+            (void)loadCtrl.DecidePairPass(true, 1U, false, 0U, false, 20.0); // loading stretch resets streak
+            if (loadCtrl.DecidePairPass(true, 1U, true, 1U, true, 20.0) || loadCtrl.InPairMode()) {
+                throw std::runtime_error("loading stretch falsely triggered proactive pair mode");
+            }
+        }
     }
 }

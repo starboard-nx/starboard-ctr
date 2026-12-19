@@ -2701,7 +2701,8 @@ void Sm3dlNativePicaSubmissionQueue::RestoreGpuColorRenderTargetOwnership(
     }
 }
 
-nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState() const {
+nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
+    bool includeSoftCaches) const {
     std::lock_guard guard(mQueueMutex);
     std::vector<uint32_t> knownColorRenderTargets(
         mKnownColorRenderTargets.begin(), mKnownColorRenderTargets.end());
@@ -2724,73 +2725,77 @@ nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState() const {
              {"output_size", transfer.Transfer.OutputSize},
              {"flags", transfer.Transfer.Flags}});
     }
-    std::vector<std::pair<GeometrySnapshotKey,
-                          const GeometrySnapshotCacheEntry*>>
-        geometryEntries;
-    geometryEntries.reserve(mGeometrySnapshotCache.size());
-    for (const auto& [key, entry] : mGeometrySnapshotCache) {
-        geometryEntries.emplace_back(key, &entry);
-    }
-    std::sort(geometryEntries.begin(), geometryEntries.end(),
-              [](const auto& left, const auto& right) {
-                  const auto& a = left.first;
-                  const auto& b = right.first;
-                  return std::tie(a.Kind, a.Slot, a.PhysicalAddress, a.Size) <
-                         std::tie(b.Kind, b.Slot, b.PhysicalAddress, b.Size);
-              });
     nlohmann::json geometrySnapshotCache = nlohmann::json::array();
-    for (const auto& [key, entry] : geometryEntries) {
-        geometrySnapshotCache.push_back(
-            {{"kind", static_cast<uint8_t>(key.Kind)},
-             {"slot", key.Slot},
-             {"physical_address", key.PhysicalAddress},
-             {"size", key.Size},
-             {"content_hash", entry->ContentHashValid || entry->Bytes == nullptr
-                                  ? entry->ContentHash
-                                  : HashSnapshotBytes(*entry->Bytes)},
-             {"content_version", entry->ContentVersion},
-             {"last_used_sequence", entry->LastUsedSequence}});
-    }
-    std::vector<std::pair<TextureSnapshotKey,
-                          const TextureSnapshotCacheEntry*>>
-        textureEntries;
-    textureEntries.reserve(mTextureSnapshotCache.size());
-    for (const auto& [key, entry] : mTextureSnapshotCache) {
-        textureEntries.emplace_back(key, &entry);
-    }
-    std::sort(textureEntries.begin(), textureEntries.end(),
-              [](const auto& left, const auto& right) {
-                  const auto& a = left.first;
-                  const auto& b = right.first;
-                  return std::tie(a.PhysicalAddress, a.Width, a.Height,
-                                  a.Format, a.Type, a.WrapS, a.WrapT,
-                                  a.MinLinear, a.MagLinear, a.MipLinear,
-                                  a.LodBiasRaw, a.MinMipLevel,
-                                  a.MaxMipLevel) <
-                         std::tie(b.PhysicalAddress, b.Width, b.Height,
-                                  b.Format, b.Type, b.WrapS, b.WrapT,
-                                  b.MinLinear, b.MagLinear, b.MipLinear,
-                                  b.LodBiasRaw, b.MinMipLevel,
-                                  b.MaxMipLevel);
-              });
     nlohmann::json textureSnapshotCache = nlohmann::json::array();
-    for (const auto& [key, entry] : textureEntries) {
-        textureSnapshotCache.push_back(
-            {{"physical_address", key.PhysicalAddress},
-             {"width", key.Width},
-             {"height", key.Height},
-             {"format", key.Format},
-             {"type", key.Type},
-             {"wrap_s", key.WrapS},
-             {"wrap_t", key.WrapT},
-             {"min_linear", key.MinLinear},
-             {"mag_linear", key.MagLinear},
-             {"mip_linear", key.MipLinear},
-             {"lod_bias_raw", key.LodBiasRaw},
-             {"min_mip_level", key.MinMipLevel},
-             {"max_mip_level", key.MaxMipLevel},
-             {"source_hash", entry->SourceHash},
-             {"content_hash", entry->ContentHash}});
+    if (includeSoftCaches) {
+        std::vector<std::pair<GeometrySnapshotKey,
+                              const GeometrySnapshotCacheEntry*>>
+            geometryEntries;
+        geometryEntries.reserve(mGeometrySnapshotCache.size());
+        for (const auto& [key, entry] : mGeometrySnapshotCache) {
+            geometryEntries.emplace_back(key, &entry);
+        }
+        std::sort(geometryEntries.begin(), geometryEntries.end(),
+                  [](const auto& left, const auto& right) {
+                      const auto& a = left.first;
+                      const auto& b = right.first;
+                      return std::tie(a.Kind, a.Slot, a.PhysicalAddress, a.Size) <
+                             std::tie(b.Kind, b.Slot, b.PhysicalAddress, b.Size);
+                  });
+        for (const auto& [key, entry] : geometryEntries) {
+            if (!entry->ContentHashValid && entry->Bytes != nullptr) {
+                entry->ContentHash = HashSnapshotBytes(*entry->Bytes);
+                entry->ContentHashValid = true;
+            }
+            geometrySnapshotCache.push_back(
+                {{"kind", static_cast<uint8_t>(key.Kind)},
+                 {"slot", key.Slot},
+                 {"physical_address", key.PhysicalAddress},
+                 {"size", key.Size},
+                 {"content_hash", entry->ContentHash},
+                 {"content_version", entry->ContentVersion},
+                 {"last_used_sequence", entry->LastUsedSequence}});
+        }
+        std::vector<std::pair<TextureSnapshotKey,
+                              const TextureSnapshotCacheEntry*>>
+            textureEntries;
+        textureEntries.reserve(mTextureSnapshotCache.size());
+        for (const auto& [key, entry] : mTextureSnapshotCache) {
+            textureEntries.emplace_back(key, &entry);
+        }
+        std::sort(textureEntries.begin(), textureEntries.end(),
+                  [](const auto& left, const auto& right) {
+                      const auto& a = left.first;
+                      const auto& b = right.first;
+                      return std::tie(a.PhysicalAddress, a.Width, a.Height,
+                                      a.Format, a.Type, a.WrapS, a.WrapT,
+                                      a.MinLinear, a.MagLinear, a.MipLinear,
+                                      a.LodBiasRaw, a.MinMipLevel,
+                                      a.MaxMipLevel) <
+                             std::tie(b.PhysicalAddress, b.Width, b.Height,
+                                      b.Format, b.Type, b.WrapS, b.WrapT,
+                                      b.MinLinear, b.MagLinear, b.MipLinear,
+                                      b.LodBiasRaw, b.MinMipLevel,
+                                      b.MaxMipLevel);
+                  });
+        for (const auto& [key, entry] : textureEntries) {
+            textureSnapshotCache.push_back(
+                {{"physical_address", key.PhysicalAddress},
+                 {"width", key.Width},
+                 {"height", key.Height},
+                 {"format", key.Format},
+                 {"type", key.Type},
+                 {"wrap_s", key.WrapS},
+                 {"wrap_t", key.WrapT},
+                 {"min_linear", key.MinLinear},
+                 {"mag_linear", key.MagLinear},
+                 {"mip_linear", key.MipLinear},
+                 {"lod_bias_raw", key.LodBiasRaw},
+                 {"min_mip_level", key.MinMipLevel},
+                 {"max_mip_level", key.MaxMipLevel},
+                 {"source_hash", entry->SourceHash},
+                 {"content_hash", entry->ContentHash}});
+        }
     }
     nlohmann::json rawCopyProducers = nlohmann::json::array();
     for (const auto& producer : mRawCopyProducers) {

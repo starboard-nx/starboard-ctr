@@ -202,6 +202,12 @@ void NoteSelectorMiiChosen(const std::array<uint8_t, kCtrMiiStoreSize>& cfsd);
                                             std::vector<uint8_t>& outRgba8,
                                             bool* outUsedRealMiiModel = nullptr);
 
+// Pre-renders cached save-slot 3D Mii portraits on a low-priority background
+// worker so opening Save File Select hits the portrait cache with zero hitch.
+void PrewarmSaveSlotPortraitsAsync();
+void WaitForPortraitPrewarmForTesting();
+[[nodiscard]] size_t CachedPortraitCountForTesting() noexcept;
+
 // Test helper: override loaded entries directly without touching Switch services.
 void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeIndex = 0U);
 void ResetForTesting();

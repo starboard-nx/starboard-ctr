@@ -29,6 +29,8 @@ class NativePairCadenceController {
 public:
     static constexpr double kDefaultFastStepMs = 13.5;
     static constexpr uint32_t kDefaultFastStreakToExit = 15U;
+    static constexpr double kDefaultSlowStepMs = 16.5;
+    static constexpr uint32_t kDefaultSlowStreakToEnter = 2U;
     static constexpr double kMidBucketPhase = 0.5;
     static constexpr double kCatchUpThreshold = 1.85;
     static constexpr double kMinSteadyElapsed = 0.85;
@@ -41,6 +43,8 @@ public:
     struct Config {
         double FastStepMs = kDefaultFastStepMs;
         uint32_t FastStreakToExit = kDefaultFastStreakToExit;
+        double SlowStepMs = kDefaultSlowStepMs;
+        uint32_t SlowStreakToEnter = kDefaultSlowStreakToEnter;
     };
 
     NativePairCadenceController() noexcept = default;
@@ -117,10 +121,14 @@ public:
             Reset();
             return false;
         }
+        const bool hadPendingNonStep = mPendingSingleStepHasNonStep;
+        const double pendingNonStepMs = mPendingSingleStepWorkMs;
         if (guestRefreshesRun > 0U) {
             if (lastRefreshCompletedStep) {
                 mConsecutiveNonStepRefreshes = 0U;
                 mNextRefreshCompletesStep = false;
+                mPendingSingleStepHasNonStep = false;
+                mPendingSingleStepWorkMs = 0.0;
             } else {
                 mConsecutiveNonStepRefreshes =
                     (stepsCompletedThisPass > 0U)
@@ -129,19 +137,61 @@ public:
                 // In 30 Hz gameplay, exactly one non-step refresh precedes the
                 // step-completing refresh. Two or more consecutive non-step
                 // refreshes indicate a loading/blanking stretch, so never hold
-                // parity deferral there.
+                // parity deferral or accumulate slow-step timing there.
                 mNextRefreshCompletesStep = (mConsecutiveNonStepRefreshes == 1U);
+                if (guestRefreshesRun == 1U && mConsecutiveNonStepRefreshes == 1U) {
+                    mPendingSingleStepHasNonStep = true;
+                    mPendingSingleStepWorkMs = std::max(0.0, passStepWorkMs);
+                } else {
+                    mPendingSingleStepHasNonStep = false;
+                    mPendingSingleStepWorkMs = 0.0;
+                    mSlowStreak = 0U;
+                }
             }
         }
         const bool evenWholeStep =
             guestRefreshesRun == 2U && hostFrameCompletedStep &&
             stepsCompletedThisPass == 1U && lastRefreshCompletedStep;
         if (!evenWholeStep) {
+            const bool wasInPairMode = mInPairMode;
+            const bool wasExitPending = mExitPending;
             mInPairMode = false;
             mExitPending = false;
             mFastStreak = 0U;
+            // Proactive slow-step entry: in 30 Hz single mode, a heavy stage
+            // whose 2-refresh step exceeds one display period (wholeStepMs >=
+            // SlowStepMs) cannot finish within a 16.67 ms single-refresh window
+            // even after frame delay backs off to 0. Returning true on this
+            // step-completing refresh presents both pictures of the step (Step
+            // + In-Between, zero skip/dup) and moves the next pass cleanly onto
+            // even-parity due=2 pair mode (33.33 ms budget).
+            if (!wasInPairMode && !wasExitPending &&
+                guestRefreshesRun == 1U && hostFrameCompletedStep &&
+                stepsCompletedThisPass == 1U && lastRefreshCompletedStep) {
+                if (hadPendingNonStep) {
+                    const double wholeStepMs =
+                        pendingNonStepMs + std::max(0.0, passStepWorkMs);
+                    if (wholeStepMs >= mConfig.SlowStepMs) {
+                        ++mSlowStreak;
+                        if (mSlowStreak >= mConfig.SlowStreakToEnter) {
+                            mInPairMode = true;
+                            mSlowStreak = 0U;
+                            return true;
+                        }
+                    } else {
+                        mSlowStreak = 0U;
+                    }
+                } else {
+                    // Consecutive single-refresh steps (60 Hz native screens)
+                    // must never enter 30 Hz pair mode.
+                    mSlowStreak = 0U;
+                }
+            } else if (guestRefreshesRun != 1U || lastRefreshCompletedStep) {
+                mSlowStreak = 0U;
+            }
             return false;
         }
+        mSlowStreak = 0U;
         if (mInPairMode) {
             if (passStepWorkMs <= mConfig.FastStepMs) {
                 ++mFastStreak;
@@ -165,13 +215,17 @@ public:
         mInPairMode = false;
         mExitPending = false;
         mFastStreak = 0U;
+        mSlowStreak = 0U;
         mNextRefreshCompletesStep = false;
         mConsecutiveNonStepRefreshes = 0U;
+        mPendingSingleStepHasNonStep = false;
+        mPendingSingleStepWorkMs = 0.0;
     }
 
     [[nodiscard]] bool InPairMode() const noexcept { return mInPairMode; }
     [[nodiscard]] bool ExitPending() const noexcept { return mExitPending; }
     [[nodiscard]] uint32_t FastStreak() const noexcept { return mFastStreak; }
+    [[nodiscard]] uint32_t SlowStreak() const noexcept { return mSlowStreak; }
     [[nodiscard]] bool NextRefreshCompletesStep() const noexcept {
         return mNextRefreshCompletesStep;
     }
@@ -181,8 +235,11 @@ private:
     bool mInPairMode = false;
     bool mExitPending = false;
     uint32_t mFastStreak = 0U;
+    uint32_t mSlowStreak = 0U;
     bool mNextRefreshCompletesStep = false;
     uint32_t mConsecutiveNonStepRefreshes = 0U;
+    bool mPendingSingleStepHasNonStep = false;
+    double mPendingSingleStepWorkMs = 0.0;
 };
 
 } // namespace Sm3dlNativeGame
