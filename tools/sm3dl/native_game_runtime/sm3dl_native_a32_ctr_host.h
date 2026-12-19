@@ -306,6 +306,17 @@ struct NativeA32CtrHostConfig {
     float GyroscopeRawToDpsCoefficient = 14.375F;
     bool DetailedSvcDiagnostics = false;
     bool ProfileRuntime = false;
+    // A read of the game's own data by a guest thread other than the main
+    // one, of at least AsyncBackgroundFileReadMinimumBytes and not yet in the
+    // host's block cache, is read from the card by a host worker while only
+    // that guest thread waits (as on the console, where the file service is
+    // another process). Without it the read blocks every guest thread, the
+    // main loop included, for as long as the card takes. Off: the read is
+    // made in place, as before.
+    bool AsyncBackgroundFileReads = false;
+    uint32_t AsyncBackgroundFileReadMinimumBytes = 64U * 1024U;
+    // Extra time per card read (diagnostics and tests: a slow card).
+    uint32_t FileReadDelayMicroseconds = 0U;
     // IPC count per name without the rest of the runtime profile (the
     // SM3DL_GUEST_STATE_DUMP dump, sm3dl_native_a32_guest_state_dump.h).
     bool CollectIpcNameCounts = false;
@@ -352,6 +363,9 @@ struct CtrMemoryRange {
     uint32_t Permissions = 0;
     uint32_t State = 0;
 };
+
+struct CtrRomFsWarmJob;
+class CtrRomFsWarmWorker;
 
 class NativeA32CtrHostServices final : public NativeA32HostServices {
   public:
@@ -412,6 +426,16 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     }
     uint64_t SvcEventCount() const noexcept;
     void AdvanceSystemTicks(uint64_t ticks);
+    // Guest threads parked on a file read (AsyncBackgroundFileReads).
+    size_t ParkedFileReadCount() const noexcept { return mParkedFileReads.size(); }
+    // Completes the parked reads whose data has arrived: copies it to the
+    // guest, writes the reply and makes the thread ready. Called whenever the
+    // guest clock advances.
+    void CompleteParkedFileReads();
+    // Waits for the worker and completes every parked read, so no guest
+    // thread is left waiting on the host. Before a save state is captured or
+    // loaded.
+    void DrainParkedFileReads();
     // Next tick at which the host wakes something: SleepThread, kernel timer
     // (CreateTimer/SetTimer) or a WaitSynchronization deadline with timeout.
     std::optional<uint64_t> NextSleepWakeTick() const;
@@ -497,6 +521,23 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t commandBuffer, NativeA32CtrSvcEvent event, uint32_t pathType,
         uint32_t pathSize, uint32_t pathAddress);
     struct RomFsBackingFile;
+    // A guest thread waiting for the worker to bring its file range in.
+    struct ParkedFileRead {
+        NativeA32Process* Process = nullptr;
+        uint32_t ThreadId = 0U;
+        std::shared_ptr<RomFsBackingFile> Backing;
+        std::shared_ptr<CtrRomFsWarmJob> Job;
+        uint64_t BackingOffset = 0U;
+        uint64_t FileOffset = 0U;
+        uint32_t Requested = 0U;
+        uint32_t Length = 0U;
+        uint32_t CommandBuffer = 0U;
+        uint32_t Descriptor = 0U;
+        uint32_t Address = 0U;
+        std::optional<std::string> SessionType;
+        NativeA32CtrSvcEvent Event;
+    };
+    void CompleteParkedFileRead(ParkedFileRead& read);
 
     enum class KernelObjectKind : uint8_t {
         Other = 0,
@@ -814,6 +855,8 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     std::vector<ArbiterWaiter> mArbiterWaiters;
     std::vector<SynchronizationWaiter> mSynchronizationWaiters;
     std::vector<SleepWaiter> mSleepWaiters;
+    std::vector<ParkedFileRead> mParkedFileReads;
+    std::shared_ptr<CtrRomFsWarmWorker> mRomFsWarmWorker;
     // Kernel timers created by the guest (empty in SM3DL).
     std::vector<std::shared_ptr<KernelObject>> mKernelTimers;
     // Pending waits with a deadline (0 in SM3DL: nothing to scan per tick).

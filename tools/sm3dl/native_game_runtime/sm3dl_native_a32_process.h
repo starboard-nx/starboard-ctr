@@ -18,6 +18,11 @@ class NativeA32Process;
 struct NativeA32HostContext {
     NativeA32Process& Process;
     uint32_t ThreadId = 0;
+    // The call comes from the scheduler (Run), which runs another thread when
+    // this one waits: a service may leave the thread waiting and complete the
+    // request later. Not set when the caller is on the native stack
+    // (InvokeFunction*), where a wait has to complete at once.
+    bool CanPark = false;
 };
 
 enum class NativeA32HostAction : uint8_t {

@@ -709,7 +709,7 @@ NativeA32ProcessRunResult NativeA32Process::Run(
         }
 
         if (exit.kind == sm3dl::recomp::a32::ExitKind::Svc) {
-            NativeA32HostContext context{*this, mCurrentThreadId};
+            NativeA32HostContext context{*this, mCurrentThreadId, true};
             const auto svcStart = timed ? TimingClock::now()
                                         : TimingClock::time_point{};
             CpuPhaseProbe::Scope cpuSvc(CpuPhaseProbe::Phase::Svc);

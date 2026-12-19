@@ -474,6 +474,39 @@ void NativeA32WindowSession::Setup() {
   };
   hostConfig.StubUnknownServices = titleProfile.StubUnknownServices;
   hostConfig.KernelWaitTimeouts = titleProfile.KernelWaitTimeouts;
+  // Background file reads on a host worker: the title's choice, or "0"/"1" in
+  // config/async_file_reads (SM3DL_ASYNC_FILE_READS on the desktop).
+  // config/file_read_delay_ms (SM3DL_FILE_READ_DELAY_MS): extra milliseconds
+  // per card read, to see what a slow card does.
+  hostConfig.AsyncBackgroundFileReads = titleProfile.AsyncBackgroundFileReads;
+  {
+    std::string asyncText;
+    std::string delayText;
+#if defined(__SWITCH__)
+    if (std::ifstream input = OpenSwitchBootConfig("async_file_reads")) {
+      std::getline(input, asyncText);
+    }
+    if (std::ifstream input = OpenSwitchBootConfig("file_read_delay_ms")) {
+      std::getline(input, delayText);
+    }
+#else
+    if (const char *value = std::getenv("SM3DL_ASYNC_FILE_READS")) {
+      asyncText = value;
+    }
+    if (const char *value = std::getenv("SM3DL_FILE_READ_DELAY_MS")) {
+      delayText = value;
+    }
+#endif
+    while (!asyncText.empty() && (asyncText.back() == '\r' || asyncText.back() == ' ')) {
+      asyncText.pop_back();
+    }
+    if (asyncText == "0" || asyncText == "1") {
+      hostConfig.AsyncBackgroundFileReads = asyncText == "1";
+    }
+    const unsigned long delayMilliseconds = std::strtoul(delayText.c_str(), nullptr, 10);
+    hostConfig.FileReadDelayMicroseconds =
+        static_cast<uint32_t>(std::min<unsigned long>(delayMilliseconds, 1000UL) * 1000UL);
+  }
   // SVC trace for bringing up a title (ParseCtrSvcTraceRules): the rules come
   // from SM3DL_SVC_TRACE, or on the Switch from config/svc_trace, e.g.
   // "SendSyncRequest:APT" and "-SendSyncRequest:gsp::Gpu:TriggerCmdReqQueue".

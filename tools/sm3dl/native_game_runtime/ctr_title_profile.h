@@ -100,6 +100,13 @@ struct CtrTitleProfile {
     bool StubUnknownServices = true;
     // WaitSynchronization1/N honour real timeouts (0 = poll, >0 = deadline).
     bool KernelWaitTimeouts = true;
+    // A large read of game data still on the card by a guest thread other
+    // than the main one is made by a host worker while only that thread
+    // waits (NativeA32CtrHostConfig::AsyncBackgroundFileReads): for a title
+    // that streams data on a loader thread during play. Each such read
+    // completes at the next refresh at the earliest, so a title that loads
+    // behind a loading screen gains nothing from it.
+    bool AsyncBackgroundFileReads = false;
     // Fixed probe RTC (ms since CTR epoch "1900"; see
     // NativeA32CtrHostConfig::FixedDateTimeMilliseconds).
     uint64_t ProbeDateTimeMilliseconds = 3530649600000ULL; // 2011-11-18

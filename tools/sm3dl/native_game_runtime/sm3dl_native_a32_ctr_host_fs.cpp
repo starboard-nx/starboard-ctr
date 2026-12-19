@@ -125,8 +125,73 @@ NativeA32CtrHostServices::SharedRomFsBacking(const std::filesystem::path& path) 
     auto& entry = mSharedRomFsBackings[key];
     if (!entry) {
         entry = std::make_shared<RomFsBackingFile>(path);
+        entry->SetCardReadDelay(std::chrono::microseconds(mConfig.FileReadDelayMicroseconds));
     }
     return entry;
+}
+
+void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
+    auto* state = read.Process->ThreadState(read.ThreadId);
+    const auto status = read.Process->ThreadStatus(read.ThreadId);
+    if (state == nullptr || status == NativeA32ThreadStatus::Empty ||
+        status == NativeA32ThreadStatus::Terminated || status == NativeA32ThreadStatus::Faulted) {
+        return; // the thread is gone: nothing to answer
+    }
+    auto& memory = read.Process->Memory();
+    const auto start = RuntimeProfileClock::now();
+    bool targetWriteFailed = false;
+    const bool success = read.Backing->ReadWithSink(
+        read.BackingOffset, read.Requested,
+        [&](size_t dstOffset, std::span<const uint8_t> chunk) {
+            return memory.WriteBytes(read.Address + static_cast<uint32_t>(dstOffset), chunk);
+        },
+        nullptr, &targetWriteFailed);
+    auto& hitchReads = GetHitchFileReadCounters();
+    hitchReads.Calls.fetch_add(1U, std::memory_order_relaxed);
+    hitchReads.Bytes.fetch_add(success ? read.Requested : 0U, std::memory_order_relaxed);
+    hitchReads.Nanoseconds.fetch_add(RuntimeProfileElapsedNanoseconds(start),
+                                     std::memory_order_relaxed);
+    if (!success) {
+        static_cast<void>(FailFsRequest(
+            *state, memory, read.CommandBuffer, read.SessionType, std::move(read.Event),
+            targetWriteFailed ? kInvalidBufferDescriptor : kFsBackendFailure,
+            targetWriteFailed ? "target-write-failed" : "backend-read-failed",
+            read.FileOffset, read.Length));
+    } else if (memory.Write32(read.CommandBuffer, kFileReadResponse) &&
+               memory.Write32(read.CommandBuffer + 4U, kResultSuccess) &&
+               memory.Write32(read.CommandBuffer + 8U, read.Requested) &&
+               memory.Write32(read.CommandBuffer + 12U, read.Descriptor) &&
+               memory.Write32(read.CommandBuffer + 16U, read.Address)) {
+        state->r[0] = kResultSuccess;
+        read.Event.Name += ":Read:completed";
+        read.Event.Handled = true;
+        mSvcEvents.push_back(std::move(read.Event));
+    } else {
+        static_cast<void>(FailFsRequest(*state, memory, read.CommandBuffer, read.SessionType,
+                                        std::move(read.Event), kFsBackendFailure,
+                                        "reply-write-failed", read.FileOffset, read.Length));
+    }
+    if (status == NativeA32ThreadStatus::Waiting) {
+        read.Process->ResumeThread(read.ThreadId);
+    }
+}
+
+void NativeA32CtrHostServices::CompleteParkedFileReads() {
+    for (auto read = mParkedFileReads.begin(); read != mParkedFileReads.end();) {
+        if (!read->Job->Done.load(std::memory_order_acquire)) {
+            ++read;
+            continue;
+        }
+        CompleteParkedFileRead(*read);
+        read = mParkedFileReads.erase(read);
+    }
+}
+
+void NativeA32CtrHostServices::DrainParkedFileReads() {
+    if (mRomFsWarmWorker) {
+        mRomFsWarmWorker->Drain();
+    }
+    CompleteParkedFileReads();
 }
 
 CtrSaveJournal* NativeA32CtrHostServices::SaveJournal() {
@@ -248,7 +313,6 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
     NativeA32HostContext& context, const std::optional<std::string>& sessionType,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
-    static_cast<void>(context);
     const auto* fileHandle = LookupHandle(state.r[0]);
     const auto fail = [&](uint32_t result, std::string_view reason,
                           uint64_t offset = 0U, uint64_t length = 0U) {
@@ -461,6 +525,36 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
         uint32_t returned = 0U;
         bool success = false;
         bool targetWriteFailed = false;
+        // A large read of data that is still on the card, by a thread other
+        // than the main one: the worker reads it and only this thread waits
+        // (NativeA32CtrHostConfig::AsyncBackgroundFileReads). The reply is
+        // written by CompleteParkedFileRead; nothing of the guest changes
+        // here.
+        if (mConfig.AsyncBackgroundFileReads && context.CanPark && context.ThreadId != 0U &&
+            romfs && !exefs && !file.FileBackend &&
+            requested >= mConfig.AsyncBackgroundFileReadMinimumBytes) {
+            if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
+            if (file.RomFsBacking->NeedsWarm(file.FileOffset + offset, requested)) {
+                if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                ParkedFileRead parked;
+                parked.Process = &context.Process;
+                parked.ThreadId = context.ThreadId;
+                parked.Backing = file.RomFsBacking;
+                parked.Job = mRomFsWarmWorker->Submit(file.RomFsBacking,
+                                                      file.FileOffset + offset, requested);
+                parked.BackingOffset = file.FileOffset + offset;
+                parked.FileOffset = offset;
+                parked.Requested = requested;
+                parked.Length = length;
+                parked.CommandBuffer = commandBuffer;
+                parked.Descriptor = descriptor;
+                parked.Address = address;
+                parked.SessionType = sessionType;
+                parked.Event = std::move(event);
+                mParkedFileReads.push_back(std::move(parked));
+                return {NativeA32HostAction::Wait};
+            }
+        }
         const auto start = romfs ? RuntimeProfileClock::now() : RuntimeProfileClock::time_point{};
         if (mConfig.ProfileRuntime && romfs) ++mRuntimeProfile.RomFsReadCalls;
         if (!file.FileBackend && romfs) {

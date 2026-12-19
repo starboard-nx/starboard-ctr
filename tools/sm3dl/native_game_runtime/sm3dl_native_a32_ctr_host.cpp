@@ -2774,6 +2774,9 @@ void NativeA32CtrHostServices::AdvanceSystemTicks(uint64_t ticks) {
                        ? std::numeric_limits<uint64_t>::max()
                        : mSystemTicks + ticks;
     WakeSleepWaiters();
+    if (!mParkedFileReads.empty()) {
+        CompleteParkedFileReads();
+    }
     // Both are no-ops without timers/deadlines (SM3DL creates none).
     FireKernelTimers();
     ExpireSynchronizationTimeouts();

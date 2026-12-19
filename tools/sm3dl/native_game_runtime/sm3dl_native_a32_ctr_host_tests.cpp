@@ -3988,6 +3988,222 @@ void TestExitedThreadReleasesItsMutexes() {
             "the mutex kept a lock count of the exited thread");
 }
 
+// AsyncBackgroundFileReads: a large read of data still on the card by a
+// thread other than the main one parks that thread only; a host worker reads
+// the card and the reply is completed when the guest clock next advances.
+void TestAsyncBackgroundFileReads() {
+    const auto directory = std::filesystem::temp_directory_path() /
+                           "sm3dl_native_a32_ctr_host_test_async_file_reads";
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    std::filesystem::create_directories(directory, ignored);
+    constexpr size_t kTotalSize = 24U * CtrRomFsBlockCache::kBlockBytes + 777U;
+    std::vector<uint8_t> image(kTotalSize);
+    for (size_t i = 0U; i < image.size(); ++i) {
+        image[i] = static_cast<uint8_t>((i * 131U + (i >> 7U) + 5U) & 0xFFU);
+    }
+    const auto romfsPath = directory / "async.romfs";
+    {
+        std::ofstream out(romfsPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(image.data()),
+                  static_cast<std::streamsize>(image.size()));
+        Require(out.good(), "failed to write async file read test image");
+    }
+    constexpr uint32_t kDelayMicroseconds = 60'000U; // a slow card: 60 ms per read
+    constexpr double kDelayMs = 60.0;
+    constexpr uint32_t kGuestBuf = 0x10000000U;
+    constexpr size_t kGuestBufSize = 1024U * 1024U;
+    constexpr uint32_t kReadLen = 300U * 1024U;
+    constexpr uint64_t kRefreshTicks = kCtrArm11TicksPerSecond / 60U;
+    const auto elapsedMs = [](std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+            .count();
+    };
+
+    struct Fixture {
+        NativeA32CtrHostServices Host;
+        sm3dl::recomp::a32::Registry Registry{};
+        NativeA32Process Process;
+        GuestThreads Guest;
+        uint32_t Rom = 0U;
+        explicit Fixture(NativeA32CtrHostConfig config)
+            : Host(std::move(config)), Process(Registry, Host), Guest{Host, Process} {}
+    };
+    const auto makeFixture = [&](bool async) {
+        NativeA32CtrHostConfig config = MakeConfig();
+        config.RomFsImagePath = romfsPath;
+        config.RomFsImageOffset = 0U;
+        config.RomFsImageSize = kTotalSize;
+        config.AsyncBackgroundFileReads = async;
+        config.FileReadDelayMicroseconds = kDelayMicroseconds;
+        auto fixture = std::make_unique<Fixture>(std::move(config));
+        std::string memError;
+        Require(fixture->Process.MapRegion({"romfs_buf", kGuestBuf, kGuestBufSize, true, false, {}},
+                                           &memError),
+                memError);
+        MakeGuestThreads(fixture->Process);
+        auto& memory = fixture->Process.Memory();
+        const uint32_t srv = OpenSrv(fixture->Guest);
+        uint32_t fs = 0U;
+        Require(GetServiceHandle(fixture->Guest, srv, "fs:USER", &fs) ==
+                        NativeA32HostAction::Resume &&
+                    fs != 0U,
+                "fs:USER open failed");
+        constexpr uint32_t cmd = 0x1FF82080U;
+        constexpr uint32_t pathBuf = 0x0FF00200U;
+        Require(memory.Fill(pathBuf, 16U, 0U), "zero path");
+        uint32_t addr = cmd;
+        for (const uint32_t w : {0x08030204U, 0U, 3U, 1U, 1U, 2U, 12U, 1U, 0U, (1U << 14U) | 2U,
+                                 pathBuf, (12U << 14U) | 2U, pathBuf}) {
+            Require(memory.Write32(addr, w), "write open word");
+            addr += 4U;
+        }
+        fixture->Guest.State(0).r[0] = fs;
+        Require(fixture->Guest.Svc(0, 0x32) == NativeA32HostAction::Resume, "open SVC failed");
+        uint32_t result = 1U;
+        Require(memory.Read32(cmd + 4U, &result) && result == 0U &&
+                    memory.Read32(cmd + 12U, &fixture->Rom) && fixture->Rom != 0U,
+                "OpenFileDirectly(RomFS) failed");
+        return fixture;
+    };
+    // FSFILE_Read(offset, length) into guestAddress by `thread`; canPark as the scheduler passes it.
+    const auto read = [&](Fixture& f, uint32_t thread, bool canPark, uint64_t offset, uint32_t length,
+                          uint32_t guestAddress) {
+        auto& memory = f.Process.Memory();
+        const uint32_t cmd = f.Guest.State(thread).thread_pointer + 0x80U;
+        uint32_t addr = cmd;
+        for (const uint32_t w : {0x080200C2U, static_cast<uint32_t>(offset),
+                                 static_cast<uint32_t>(offset >> 32U), length,
+                                 (length << 4U) | 0xCU, guestAddress}) {
+            Require(memory.Write32(addr, w), "write read word");
+            addr += 4U;
+        }
+        f.Guest.State(thread).r[0] = f.Rom;
+        NativeA32HostContext context{f.Process, thread, canPark};
+        return f.Host.HandleSvc(0x32, f.Guest.State(thread), memory, context).Action;
+    };
+    const auto replied = [&](Fixture& f, uint32_t thread, uint32_t length, uint64_t offset,
+                             uint32_t guestAddress) {
+        auto& memory = f.Process.Memory();
+        const uint32_t cmd = f.Guest.State(thread).thread_pointer + 0x80U;
+        uint32_t header = 0U, result = 1U, size = 0U;
+        std::vector<uint8_t> bytes(length);
+        return memory.Read32(cmd, &header) && memory.Read32(cmd + 4U, &result) &&
+               memory.Read32(cmd + 8U, &size) && header == 0x08020082U && result == 0U &&
+               size == length && f.Guest.State(thread).r[0] == 0U &&
+               memory.ReadBytes(guestAddress, bytes) &&
+               std::equal(bytes.begin(), bytes.end(), image.begin() + static_cast<size_t>(offset));
+    };
+
+    // 1. Off (the default): the read is made in place and takes the card's time.
+    {
+        auto f = makeFixture(false);
+        const auto start = std::chrono::steady_clock::now();
+        Require(read(*f, 1U, true, 70'000U, kReadLen, kGuestBuf) == NativeA32HostAction::Resume &&
+                    elapsedMs(start) >= kDelayMs * 0.8 && f->Host.ParkedFileReadCount() == 0U &&
+                    replied(*f, 1U, kReadLen, 70'000U, kGuestBuf),
+                "a file read with the option off did not complete in place");
+    }
+
+    // 2. On: the background thread parks at once, the main thread's cached
+    //    reads and the clock keep going with no wait, and the reply arrives
+    //    with the exact bytes.
+    {
+        auto f = makeFixture(true);
+        auto& memory = f->Process.Memory();
+        const uint64_t backgroundBefore =
+            GetHitchFileReadCounters().BackgroundCalls.load(std::memory_order_relaxed);
+        // The main thread reads in place (and warms block 0 for its later reads).
+        auto start = std::chrono::steady_clock::now();
+        Require(read(*f, 0U, true, 100U, 4096U, kGuestBuf + 0x80000U) == NativeA32HostAction::Resume &&
+                    elapsedMs(start) >= kDelayMs * 0.8 && f->Host.ParkedFileReadCount() == 0U,
+                "the main thread's read was parked");
+        Require(memory.Fill(kGuestBuf, kReadLen, 0x5AU), "fill sentinel");
+        const uint32_t cmd1 = f->Guest.State(1).thread_pointer + 0x80U;
+        start = std::chrono::steady_clock::now();
+        Require(read(*f, 1U, true, 70'000U, kReadLen, kGuestBuf) == NativeA32HostAction::Wait,
+                "a large cold background read was not parked");
+        const double parkMs = elapsedMs(start);
+        uint32_t header = 0U;
+        std::vector<uint8_t> untouched(kReadLen);
+        Require(parkMs < kDelayMs * 0.5 && f->Host.ParkedFileReadCount() == 1U &&
+                    memory.Read32(cmd1, &header) && header == 0x080200C2U &&
+                    f->Guest.State(1).r[0] == f->Rom && memory.ReadBytes(kGuestBuf, untouched) &&
+                    std::all_of(untouched.begin(), untouched.end(),
+                                [](uint8_t b) { return b == 0x5AU; }),
+                "parking a file read waited for the card or changed the guest");
+        // "Frames": the main thread reads cached data and the clock advances
+        // while the worker is at the card.
+        uint32_t frames = 0U;
+        double worstFrameMs = 0.0;
+        while (f->Host.ParkedFileReadCount() != 0U && frames < 5000U) {
+            const auto frameStart = std::chrono::steady_clock::now();
+            Require(read(*f, 0U, true, 200U, 2048U, kGuestBuf + 0x80000U) ==
+                        NativeA32HostAction::Resume,
+                    "the main thread's cached read failed while a read was parked");
+            f->Host.AdvanceSystemTicks(kRefreshTicks);
+            worstFrameMs = std::max(worstFrameMs, elapsedMs(frameStart));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ++frames;
+        }
+        Require(frames >= 3U && worstFrameMs < kDelayMs * 0.5,
+                "the main thread waited for the card while a background read was parked");
+        Require(f->Host.ParkedFileReadCount() == 0U && replied(*f, 1U, kReadLen, 70'000U, kGuestBuf),
+                "a parked file read was not completed with the exact bytes");
+        Require(GetHitchFileReadCounters().BackgroundCalls.load(std::memory_order_relaxed) >
+                    backgroundBefore,
+                "the worker's card read was not counted");
+        // The same range again is in memory: no park, no card.
+        start = std::chrono::steady_clock::now();
+        Require(read(*f, 1U, true, 70'000U, kReadLen, kGuestBuf) == NativeA32HostAction::Resume &&
+                    elapsedMs(start) < kDelayMs * 0.5 && replied(*f, 1U, kReadLen, 70'000U, kGuestBuf),
+                "a cached background read was parked or went to the card");
+        // In place: a small read, and a caller that cannot wait (native stack).
+        Require(read(*f, 1U, true, 900'000U, 4096U, kGuestBuf) == NativeA32HostAction::Resume &&
+                    replied(*f, 1U, 4096U, 900'000U, kGuestBuf) &&
+                    read(*f, 1U, false, 1'000'000U, kReadLen, kGuestBuf) ==
+                        NativeA32HostAction::Resume &&
+                    replied(*f, 1U, kReadLen, 1'000'000U, kGuestBuf) &&
+                    f->Host.ParkedFileReadCount() == 0U,
+                "a small read or a caller that cannot wait was parked");
+        // A read across the end of the file parks and returns the short size.
+        const uint64_t tailOffset = kTotalSize - 100'000U;
+        Require(read(*f, 2U, true, tailOffset, kReadLen, kGuestBuf) == NativeA32HostAction::Wait,
+                "a cold read across the end of the file was not parked");
+        f->Host.DrainParkedFileReads();
+        Require(f->Host.ParkedFileReadCount() == 0U && replied(*f, 2U, 100'000U, tailOffset, kGuestBuf),
+                "a parked read across the end of the file returned the wrong bytes");
+    }
+
+    // 3. Save states: the drain finishes a read that is still at the card, so
+    //    a captured state has no thread waiting on the host; loading a state
+    //    drops the reads of the threads it replaces.
+    {
+        auto f = makeFixture(true);
+        const auto cleanState = f->Host.CaptureState();
+        Require(read(*f, 2U, true, 400'000U, kReadLen, kGuestBuf) == NativeA32HostAction::Wait &&
+                    f->Host.ParkedFileReadCount() == 1U,
+                "a background read was not parked before the drain");
+        const auto start = std::chrono::steady_clock::now();
+        f->Host.DrainParkedFileReads();
+        Require(elapsedMs(start) >= kDelayMs * 0.5 && f->Host.ParkedFileReadCount() == 0U &&
+                    replied(*f, 2U, kReadLen, 400'000U, kGuestBuf),
+                "the drain did not finish the read that was at the card");
+        const auto drainedState = f->Host.CaptureState();
+        Require(drainedState.is_object(), "capture after the drain failed");
+
+        Require(read(*f, 1U, true, 800'000U, kReadLen, kGuestBuf) == NativeA32HostAction::Wait &&
+                    f->Host.ParkedFileReadCount() == 1U,
+                "a background read was not parked before the state load");
+        std::string error;
+        Require(f->Host.RestoreState(cleanState, f->Process, &error), error);
+        Require(f->Host.ParkedFileReadCount() == 0U,
+                "a state load kept a parked read of the replaced threads");
+        f->Host.AdvanceSystemTicks(kRefreshTicks);
+    }
+    std::filesystem::remove_all(directory, ignored);
+}
+
 int main() {
     TestCfgAzaharDefaultBlocks();
     TestFrdUser();
@@ -4024,6 +4240,7 @@ int main() {
     TestAptSoftwareKeyboard();
     TestFsOpenDirectory();
     TestRomFsCoalescedBlockReadsAndZeroCopy();
+    TestAsyncBackgroundFileReads();
     TestFsCreateDirectory();
     TestFsGetFreeBytes();
     TestFsOtherSaveData();

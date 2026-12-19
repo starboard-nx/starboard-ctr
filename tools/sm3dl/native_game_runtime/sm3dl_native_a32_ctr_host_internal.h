@@ -5,6 +5,7 @@
 #include "sm3dl_native_a32_ctr_host.h"
 #include "ctr_frame_boundary.h"
 #include "sm3dl_cpu_phase_probe.h"
+#include "sm3dl_hitch_recorder.h"
 
 #if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
 #include "sm3dl_native_pica_frontend.h"
@@ -12,8 +13,13 @@
 #include "sm3dl_native_pica_transfer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -789,6 +795,118 @@ struct CtrRomFsBlockCache {
         return ReadInto(offset, bytes.data(), bytes.size(), openedStream);
     }
 
+    // Extra time every card read takes (diagnostics and tests: a slow card).
+    void SetCardReadDelay(std::chrono::microseconds delay) noexcept {
+        CardReadDelayMicroseconds.store(static_cast<int64_t>(delay.count()),
+                                        std::memory_order_relaxed);
+    }
+
+    // True when a read of [offset, offset + size) would go to the card and
+    // Warm can fill it: the range is valid, small enough for the cache and
+    // at least one of its blocks is missing.
+    bool NeedsWarm(uint64_t offset, size_t size) {
+        std::scoped_lock lock(Mutex);
+        if (size == 0U || !EnsureOpenLocked(nullptr) || offset > FileSize ||
+            size > FileSize - offset || size > (kMaxCachedBlocks / 2U) * kBlockBytes) {
+            return false;
+        }
+        const uint64_t lastBlock = (offset + size - 1U) >> kBlockShift;
+        for (uint64_t block = offset >> kBlockShift; block <= lastBlock; ++block) {
+            if (!BlockIndexToSlot.contains(block)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Fills the missing blocks of [offset, offset + size) through a second
+    // stream of the same file. The card read runs without the cache lock (a
+    // reader of cached blocks on another thread is not held up); the lock is
+    // taken only to copy the blocks in. One warm at a time.
+    bool Warm(uint64_t offset, size_t size) {
+        uint64_t fileSize = 0U;
+        {
+            std::scoped_lock lock(Mutex);
+            if (!EnsureOpenLocked(nullptr)) {
+                return false;
+            }
+            fileSize = FileSize;
+        }
+        if (size == 0U || offset >= fileSize) {
+            return true;
+        }
+        size = static_cast<size_t>(std::min<uint64_t>(size, fileSize - offset));
+        std::scoped_lock warmLock(WarmMutex);
+        if (!WarmStream.is_open()) {
+            WarmStream.clear();
+            WarmStream.open(Path, std::ios::binary);
+            if (!WarmStream.is_open()) {
+                return false;
+            }
+        }
+        const uint64_t firstBlock = offset >> kBlockShift;
+        const uint64_t lastBlock = (offset + size - 1U) >> kBlockShift;
+        uint64_t block = firstBlock;
+        while (block <= lastBlock) {
+            size_t runCount = 0U;
+            {
+                std::scoped_lock lock(Mutex);
+                while (block <= lastBlock && BlockIndexToSlot.contains(block)) {
+                    ++block;
+                }
+                while (runCount < kMaxCoalescedBlocks && block + runCount <= lastBlock &&
+                       !BlockIndexToSlot.contains(block + runCount)) {
+                    ++runCount;
+                }
+            }
+            if (runCount == 0U) {
+                break;
+            }
+            const uint64_t runStart = block << kBlockShift;
+            const size_t readBytes = static_cast<size_t>(std::min<uint64_t>(
+                static_cast<uint64_t>(runCount) * kBlockBytes, fileSize - runStart));
+            if (WarmBuffer.size() < readBytes) {
+                WarmBuffer.resize(readBytes);
+            }
+            DelayCardRead();
+            WarmStream.clear();
+            WarmStream.seekg(static_cast<std::streamoff>(runStart), std::ios::beg);
+            if (!WarmStream) {
+                return false;
+            }
+            WarmStream.read(reinterpret_cast<char*>(WarmBuffer.data()),
+                            static_cast<std::streamsize>(readBytes));
+            const std::streamsize got = WarmStream.gcount();
+            if (WarmStream.bad() || got <= 0) {
+                return false;
+            }
+            const size_t totalGot = static_cast<size_t>(got);
+            {
+                std::scoped_lock lock(Mutex);
+                ++StreamReadCalls;
+                for (size_t b = 0U; b < runCount; ++b) {
+                    const size_t sliceStart = b * kBlockBytes;
+                    if (sliceStart >= totalGot) {
+                        break;
+                    }
+                    if (BlockIndexToSlot.contains(block + b)) {
+                        continue; // read meanwhile by the guest's own thread
+                    }
+                    const size_t sliceLen = std::min(kBlockBytes, totalGot - sliceStart);
+                    const size_t slotIndex = AllocateSlotLocked(firstBlock, lastBlock);
+                    auto& slot = Slots[slotIndex];
+                    std::memcpy(slot.Data.data(), WarmBuffer.data() + sliceStart, sliceLen);
+                    slot.BlockIndex = block + b;
+                    slot.ValidBytes = sliceLen;
+                    slot.Referenced = true;
+                    BlockIndexToSlot.emplace(block + b, slotIndex);
+                }
+            }
+            block += runCount;
+        }
+        return true;
+    }
+
     bool ReadInto(uint64_t offset, uint8_t* dst, size_t size,
                   bool* openedStream = nullptr) {
         if (size > (kMaxCachedBlocks / 2U) * kBlockBytes && dst != nullptr) {
@@ -853,7 +971,8 @@ struct CtrRomFsBlockCache {
             size_t copied = 0U;
             while (copied < size) {
                 const size_t chunk = std::min(size - copied, kDirectChunkBytes);
-                Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
+                DelayCardRead();
+                    Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
                             static_cast<std::streamsize>(chunk));
                 const std::streamsize got = Stream.gcount();
                 ++StreamReadCalls;
@@ -937,6 +1056,7 @@ struct CtrRomFsBlockCache {
                             return false;
                         }
                     }
+                    DelayCardRead();
                     Stream.read(reinterpret_cast<char*>(slot.Data.data()),
                                 static_cast<std::streamsize>(readBytes));
                     const std::streamsize got = Stream.gcount();
@@ -966,6 +1086,7 @@ struct CtrRomFsBlockCache {
                             return false;
                         }
                     }
+                    DelayCardRead();
                     Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
                                 static_cast<std::streamsize>(readBytes));
                     const std::streamsize got = Stream.gcount();
@@ -1022,6 +1143,13 @@ struct CtrRomFsBlockCache {
     }
 
   private:
+    void DelayCardRead() const {
+        const int64_t delay = CardReadDelayMicroseconds.load(std::memory_order_relaxed);
+        if (delay > 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(delay));
+        }
+    }
+
     bool EnsureOpenLocked(bool* openedStream) {
         if (Stream.is_open()) {
             return true;
@@ -1074,7 +1202,8 @@ struct CtrRomFsBlockCache {
                 return false;
             }
         }
-        Stream.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(size));
+        DelayCardRead();
+                    Stream.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(size));
         const std::streamsize got = Stream.gcount();
         ++StreamReadCalls;
         const bool ok = !Stream.bad() && static_cast<size_t>(got) == size;
@@ -1133,6 +1262,98 @@ struct CtrRomFsBlockCache {
     std::unordered_map<uint64_t, size_t> BlockIndexToSlot;
     size_t ClockHand = 0U;
     mutable std::mutex Mutex;
+    // Warm: its own stream and buffer, so the card read needs no cache lock.
+    std::mutex WarmMutex;
+    std::ifstream WarmStream;
+    std::vector<uint8_t> WarmBuffer;
+    std::atomic<int64_t> CardReadDelayMicroseconds{0};
+};
+
+// One job of the warm worker: fill a range of a backing file's cache.
+struct CtrRomFsWarmJob {
+    std::shared_ptr<CtrRomFsBlockCache> Cache;
+    uint64_t Offset = 0U;
+    size_t Size = 0U;
+    std::atomic<bool> Done{false};
+};
+
+// Host thread that reads from the card for guest threads that are parked on
+// a file read (NativeA32CtrHostConfig::AsyncBackgroundFileReads), so the
+// other guest threads keep running meanwhile. Started on the first job.
+class CtrRomFsWarmWorker {
+  public:
+    CtrRomFsWarmWorker() = default;
+    CtrRomFsWarmWorker(const CtrRomFsWarmWorker&) = delete;
+    CtrRomFsWarmWorker& operator=(const CtrRomFsWarmWorker&) = delete;
+    ~CtrRomFsWarmWorker() {
+        {
+            std::scoped_lock lock(mMutex);
+            mStop = true;
+        }
+        mWake.notify_all();
+        if (mThread.joinable()) {
+            mThread.join();
+        }
+    }
+
+    std::shared_ptr<CtrRomFsWarmJob> Submit(std::shared_ptr<CtrRomFsBlockCache> cache,
+                                            uint64_t offset, size_t size) {
+        auto job = std::make_shared<CtrRomFsWarmJob>();
+        job->Cache = std::move(cache);
+        job->Offset = offset;
+        job->Size = size;
+        {
+            std::scoped_lock lock(mMutex);
+            mJobs.push_back(job);
+            if (!mThread.joinable()) {
+                mThread = std::thread([this] { Loop(); });
+            }
+        }
+        mWake.notify_all();
+        return job;
+    }
+
+    // Returns once no job is queued or running.
+    void Drain() {
+        std::unique_lock lock(mMutex);
+        mIdle.wait(lock, [this] { return mJobs.empty() && !mBusy; });
+    }
+
+  private:
+    void Loop() {
+        std::unique_lock lock(mMutex);
+        for (;;) {
+            mWake.wait(lock, [this] { return mStop || !mJobs.empty(); });
+            if (mStop) {
+                return;
+            }
+            const auto job = std::move(mJobs.front());
+            mJobs.pop_front();
+            mBusy = true;
+            lock.unlock();
+            const auto start = std::chrono::steady_clock::now();
+            static_cast<void>(job->Cache->Warm(job->Offset, job->Size));
+            auto& counters = GetHitchFileReadCounters();
+            counters.BackgroundCalls.fetch_add(1U, std::memory_order_relaxed);
+            counters.BackgroundNanoseconds.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - start)
+                                          .count()),
+                std::memory_order_relaxed);
+            job->Done.store(true, std::memory_order_release);
+            lock.lock();
+            mBusy = false;
+            mIdle.notify_all();
+        }
+    }
+
+    std::mutex mMutex;
+    std::condition_variable mWake;
+    std::condition_variable mIdle;
+    std::deque<std::shared_ptr<CtrRomFsWarmJob>> mJobs;
+    std::thread mThread;
+    bool mBusy = false;
+    bool mStop = false;
 };
 
 struct NativeA32CtrHostServices::RomFsBackingFile : public CtrRomFsBlockCache {

@@ -851,7 +851,10 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                                               activeStageName,
                                               hitchFileReads.Calls.load(std::memory_order_relaxed),
                                               hitchFileReads.Bytes.load(std::memory_order_relaxed),
-                                              hitchFileReads.Nanoseconds.load(std::memory_order_relaxed)};
+                                              hitchFileReads.Nanoseconds.load(std::memory_order_relaxed),
+                                              hitchFileReads.BackgroundCalls.load(std::memory_order_relaxed),
+                                              hitchFileReads.BackgroundNanoseconds.load(
+                                                  std::memory_order_relaxed)};
     if (auto line = hitchRecorder.Observe(now, hitchPresents, 1000.0 / rateHz, sample)) {
       (void)hitchWriter->Push(std::move(*line));
       for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)

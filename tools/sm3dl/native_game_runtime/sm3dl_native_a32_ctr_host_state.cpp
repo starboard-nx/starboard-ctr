@@ -382,6 +382,11 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
 bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                                             NativeA32Process& process,
                                             std::string* error) {
+    // The threads of the state being replaced: their parked reads end here.
+    if (mRomFsWarmWorker) {
+        mRomFsWarmWorker->Drain();
+    }
+    mParkedFileReads.clear();
     try {
         if (!state.is_object() || state.value("format", std::string{}) !=
                                       "sm3dl_native_a32_ctr_host_state_v1") {

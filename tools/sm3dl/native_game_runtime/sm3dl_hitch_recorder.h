@@ -34,6 +34,10 @@ struct HitchFileReadCounters {
   std::atomic<uint64_t> Calls{0U};
   std::atomic<uint64_t> Bytes{0U};
   std::atomic<uint64_t> Nanoseconds{0U};
+  // Card reads made for a parked guest thread on the host's warm worker:
+  // time the game loop did not wait for.
+  std::atomic<uint64_t> BackgroundCalls{0U};
+  std::atomic<uint64_t> BackgroundNanoseconds{0U};
 };
 
 inline HitchFileReadCounters &GetHitchFileReadCounters() noexcept {
@@ -60,6 +64,8 @@ struct HitchSample {
   uint64_t FileReadCalls = 0U;
   uint64_t FileReadBytes = 0U;
   uint64_t FileReadNanoseconds = 0U;
+  uint64_t BackgroundFileReadCalls = 0U;
+  uint64_t BackgroundFileReadNanoseconds = 0U;
 };
 
 class HitchRecorder {
@@ -85,16 +91,16 @@ public:
         ++mCounts[static_cast<size_t>(cause)];
         ++mTotal;
         const auto grown = [](uint64_t now, uint64_t before) { return now > before ? now - before : 0U; };
-        char text[448];
+        char text[512];
         const bool hasStage = sample.StageName != nullptr && sample.StageName[0] != '\0';
         std::snprintf(text, sizeof(text),
                       hasStage
                           ? "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
                             "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
-                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f stage=%s\n"
+                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f stage=%s\n"
                           : "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
                             "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
-                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f\n",
+                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f\n",
                       static_cast<unsigned long long>(hostFrame), nowSeconds, dtMs,
                       dtMs - targetMs, HitchCauseName(cause), sample.GuestMs,
                       sample.GameBusyMs, static_cast<unsigned long long>(textures),
@@ -107,6 +113,10 @@ public:
                       static_cast<unsigned long long>(
                           grown(sample.FileReadBytes, mPrevious.FileReadBytes) / 1024U),
                       grown(sample.FileReadNanoseconds, mPrevious.FileReadNanoseconds) / 1.0e6,
+                      static_cast<unsigned long long>(
+                          grown(sample.BackgroundFileReadCalls, mPrevious.BackgroundFileReadCalls)),
+                      grown(sample.BackgroundFileReadNanoseconds, mPrevious.BackgroundFileReadNanoseconds) /
+                          1.0e6,
                       hasStage ? sample.StageName : "");
         line.emplace(text);
       }
