@@ -19,6 +19,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -39,9 +40,198 @@ void Require(bool condition, std::string_view message) {
     }
 }
 
+// Save states and file reads that a host worker is making for a waiting
+// guest thread (AsyncBackgroundFileReads): a capture is refused while such a
+// read is in flight, the drain completes it so the state holds the reply and
+// a runnable thread, and a load completes or drops the reads in flight.
+void TestSaveStateWithParkedFileRead() {
+    const auto root = std::filesystem::temp_directory_path() /
+                      "sm3dl_native_a32_savestate_test_parked_read";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root, ignored);
+    constexpr size_t kImageSize = 24U * 64U * 1024U + 777U;
+    std::vector<uint8_t> image(kImageSize);
+    for (size_t i = 0U; i < image.size(); ++i) {
+        image[i] = static_cast<uint8_t>((i * 197U + (i >> 9U) + 11U) & 0xFFU);
+    }
+    const auto romfsPath = root / "parked.romfs";
+    {
+        std::ofstream out(romfsPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(image.data()),
+                  static_cast<std::streamsize>(image.size()));
+        Require(out.good(), "cannot write the parked read test image");
+    }
+    constexpr uint32_t kGuestBuf = 0x10000000U;
+    constexpr uint32_t kReadLen = 300U * 1024U;
+    constexpr uint64_t kRefreshTicks = 268111856ULL / 60U;
+
+    Sm3dlNativePicaFrontend picaFrontend;
+    NativeA32CtrHostConfig hostConfig;
+    hostConfig.LinearHeapBaseAddress = 0x14000000U;
+    hostConfig.LinearHeapSize = 0x04000000U;
+    hostConfig.HeapBaseAddress = 0x08000000U;
+    hostConfig.HeapSize = 0x08000000U;
+    hostConfig.PicaFrontend = &picaFrontend;
+    hostConfig.SaveDataDirectory = root / "savedata";
+    hostConfig.RomFsImagePath = romfsPath;
+    hostConfig.RomFsImageOffset = 0U;
+    hostConfig.RomFsImageSize = kImageSize;
+    hostConfig.AsyncBackgroundFileReads = true;
+    hostConfig.FileReadDelayMicroseconds = 40'000U; // a slow card
+    NativeA32CtrHostServices host(hostConfig);
+    const sm3dl::recomp::a32::Registry registry{};
+    NativeA32Process process(registry, host);
+    std::string error;
+    Require(process.MapRegion({"text", 0x00100000U, 0x1000U, true, true, {}}, &error) &&
+                process.MapRegion({"stacks", 0x0FF00000U, 0x00010000U, true, false, {}}, &error) &&
+                process.MapRegion({"file_buf", kGuestBuf, 0x00100000U, true, false, {}}, &error),
+            error);
+    NativeA32PrimaryThreadConfig primary;
+    primary.EntryAddress = 0x00100000U;
+    primary.StackBaseAddress = 0x0FF10000U;
+    primary.StackSize = 0x4000U;
+    primary.TlsBaseAddress = 0x1FF82000U;
+    primary.TlsSize = 0x1000U;
+    primary.ThreadPointer = 0x1FF82000U;
+    primary.InitialCpsr = 0x10U;
+    primary.Priority = 0x30U;
+    Require(process.CreatePrimaryThread(primary, &error), error);
+    Require(process.CreateThread({0x00100000U, 1U, 0x0FF08000U, 0x10U, 0U, 0x20U}, &error) == 1U &&
+                process.CreateThread({0x00100000U, 2U, 0x0FF0C000U, 0x10U, 0U, 0x31U}, &error) == 2U,
+            "cannot create the guest threads: " + error);
+    auto& memory = process.Memory();
+    const auto state = [&](uint32_t thread) -> auto& {
+        auto* found = process.ThreadState(thread);
+        Require(found != nullptr, "guest thread does not exist");
+        return *found;
+    };
+    const auto svc = [&](uint32_t thread, uint32_t immediate, bool canPark = false) {
+        NativeA32HostContext context{process, thread, canPark};
+        return host.HandleSvc(immediate, state(thread), memory, context).Action;
+    };
+    // srv: -> fs:USER -> OpenFileDirectly(RomFS).
+    constexpr std::array<uint8_t, 5> portName{'s', 'r', 'v', ':', 0};
+    Require(memory.WriteBytes(0x0FF00100U, portName), "cannot write the port name");
+    state(0).r[1] = 0x0FF00100U;
+    Require(svc(0, 0x2D) == NativeA32HostAction::Resume, "ConnectToPort(srv:) failed");
+    const uint32_t srv = state(0).r[1];
+    constexpr uint32_t kCmd0 = 0x1FF82080U;
+    uint32_t addr = kCmd0;
+    for (const uint32_t w : {0x00050100U, 0x553A7366U /* "fs:U" */, 0x00524553U /* "SER" */, 7U}) {
+        Require(memory.Write32(addr, w), "cannot write GetServiceHandle");
+        addr += 4U;
+    }
+    state(0).r[0] = srv;
+    uint32_t fs = 0U;
+    Require(svc(0, 0x32) == NativeA32HostAction::Resume && memory.Read32(kCmd0 + 12U, &fs) &&
+                fs != 0U,
+            "fs:USER open failed");
+    constexpr uint32_t kPathBuf = 0x0FF00200U;
+    Require(memory.Fill(kPathBuf, 16U, 0U), "cannot clear the path");
+    addr = kCmd0;
+    for (const uint32_t w : {0x08030204U, 0U, 3U, 1U, 1U, 2U, 12U, 1U, 0U, (1U << 14U) | 2U,
+                             kPathBuf, (12U << 14U) | 2U, kPathBuf}) {
+        Require(memory.Write32(addr, w), "cannot write OpenFileDirectly");
+        addr += 4U;
+    }
+    state(0).r[0] = fs;
+    uint32_t result = 1U;
+    uint32_t rom = 0U;
+    Require(svc(0, 0x32) == NativeA32HostAction::Resume && memory.Read32(kCmd0 + 4U, &result) &&
+                result == 0U && memory.Read32(kCmd0 + 12U, &rom) && rom != 0U,
+            "OpenFileDirectly(RomFS) failed");
+    // FSFILE_Read as the scheduler passes it (the thread may wait).
+    const auto read = [&](uint32_t thread, uint64_t offset, uint32_t guestAddress) {
+        uint32_t at = state(thread).thread_pointer + 0x80U;
+        for (const uint32_t w : {0x080200C2U, static_cast<uint32_t>(offset),
+                                 static_cast<uint32_t>(offset >> 32U), kReadLen,
+                                 (kReadLen << 4U) | 0xCU, guestAddress}) {
+            Require(memory.Write32(at, w), "cannot write FSFILE_Read");
+            at += 4U;
+        }
+        state(thread).r[0] = rom;
+        return svc(thread, 0x32, true);
+    };
+    const auto replied = [&](uint32_t thread, uint64_t offset, uint32_t guestAddress) {
+        const uint32_t cmd = state(thread).thread_pointer + 0x80U;
+        uint32_t header = 0U, code = 1U, size = 0U;
+        std::vector<uint8_t> bytes(kReadLen);
+        return memory.Read32(cmd, &header) && memory.Read32(cmd + 4U, &code) &&
+               memory.Read32(cmd + 8U, &size) && header == 0x08020082U && code == 0U &&
+               size == kReadLen && state(thread).r[0] == 0U &&
+               memory.ReadBytes(guestAddress, bytes) &&
+               std::equal(bytes.begin(), bytes.end(), image.begin() + static_cast<size_t>(offset));
+    };
+
+    Sm3dlPicaPhysicalMemoryView picaMemory(memory, {{0x20000000U, 0x00100000U, 0x1000U}});
+    Sm3dlNativePicaSubmissionQueue submissionQueue(picaMemory, true);
+    NativeA32DspHle dspHle({{0x20000000U, 0x00100000U, 0x1000U}});
+    const NativeA32SavestateCompatibility compatibility{"code-sha", "sm3dl", "source-snapshot"};
+    const NativeA32SavestateRuntimeState runtime{
+        321U, 17U, 0x123456789ULL, static_cast<uint32_t>(NativeA32ProcessRunKind::Waiting)};
+    const auto statePath = root / "parked.sm3dlsav";
+
+    // 1. A capture while the read is with the worker is refused, on every
+    //    capture path, and leaves the read where it is.
+    Require(read(1U, 70'000U, kGuestBuf) == NativeA32HostAction::Wait &&
+                host.ParkedFileReadCount() == 1U,
+            "the background read was not parked");
+    error.clear();
+    Require(!SaveNativeA32State(statePath, compatibility, runtime, process, host, picaFrontend,
+                                submissionQueue, dspHle, nullptr, &error) &&
+                error.find("file read in flight") != std::string::npos &&
+                host.ParkedFileReadCount() == 1U,
+            "a state was captured while a file read was in flight: " + error);
+    error.clear();
+    Require(!SaveNativeA32StateFastStreaming(statePath, compatibility, runtime, process, host,
+                                             picaFrontend, submissionQueue, dspHle, nullptr,
+                                             &error) &&
+                error.find("file read in flight") != std::string::npos,
+            "the fast capture path took a state while a file read was in flight: " + error);
+
+    // 2. After the drain the state has the reply and a thread that can run.
+    host.DrainParkedFileReads();
+    Require(host.ParkedFileReadCount() == 0U && replied(1U, 70'000U, kGuestBuf) &&
+                process.ThreadStatus(1U) != NativeA32ThreadStatus::Waiting,
+            "the drain did not complete the parked read");
+    error.clear();
+    Require(SaveNativeA32State(statePath, compatibility, runtime, process, host, picaFrontend,
+                               submissionQueue, dspHle, nullptr, &error),
+            "capture after the drain failed: " + error);
+
+    // 3. Loading while another read is in flight: no read is left parked, the
+    //    loaded state is the drained one (reply, bytes, runnable thread) and
+    //    the worker still serves the next read.
+    Require(memory.Fill(kGuestBuf, kReadLen, 0xEEU), "cannot clear the file buffer");
+    state(1U).r[0] = 0xDEADBEEFU;
+    Require(read(2U, 800'000U, kGuestBuf + 0x80000U) == NativeA32HostAction::Wait &&
+                host.ParkedFileReadCount() == 1U,
+            "the second background read was not parked");
+    NativeA32SavestateRuntimeState restored;
+    error.clear();
+    Require(LoadNativeA32State(statePath, compatibility, restored, process, host, picaFrontend,
+                               submissionQueue, dspHle, nullptr, &error),
+            "load with a file read in flight failed: " + error);
+    Require(host.ParkedFileReadCount() == 0U && replied(1U, 70'000U, kGuestBuf) &&
+                process.ThreadStatus(1U) != NativeA32ThreadStatus::Waiting &&
+                process.ThreadStatus(2U) != NativeA32ThreadStatus::Waiting,
+            "the loaded state has a thread waiting for a file read");
+    Require(read(2U, 1'200'000U, kGuestBuf + 0x80000U) == NativeA32HostAction::Wait,
+            "a background read after the load was not parked");
+    for (uint32_t frame = 0U; frame < 5000U && host.ParkedFileReadCount() != 0U; ++frame) {
+        host.AdvanceSystemTicks(kRefreshTicks);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(host.ParkedFileReadCount() == 0U && replied(2U, 1'200'000U, kGuestBuf + 0x80000U),
+            "a background read after the load was not completed");
+    std::filesystem::remove_all(root, ignored);
+}
+
 } // namespace
 
 int main() {
+    TestSaveStateWithParkedFileRead();
     Require(!ShouldCaptureNativeA32AutomatedState(false, false, 100U, 0U),
             "automated capture ignored an unavailable frame contract");
     Require(!ShouldCaptureNativeA32AutomatedState(true, true, 100U, 0U),

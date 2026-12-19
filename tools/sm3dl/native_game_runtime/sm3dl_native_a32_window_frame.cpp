@@ -2502,6 +2502,11 @@ bool NativeA32WindowSession::RunFrame() {
       // Donate idle input-delay sleep time to ready background threads (e.g.
       // async region/asset streamers) using small slices, stopping with >=0.8 ms
       // margin before wakeDeadline so live input polling keeps identical phase.
+      // A file read that the host worker finished since the last clock tick
+      // is completed here, so its thread can use this window.
+      if (hostServicesStorage->ParkedFileReadCount() != 0U) {
+        hostServicesStorage->CompleteParkedFileReads();
+      }
       if (!guestRefreshInterrupted && guestRefreshesDue == 1U &&
           !hostGuiVisiblePre && loadBoost.HasPostPresentBudget() &&
           targetSleepMs >= 1.5 && process.OnlyBackgroundThreadsReady()) {
@@ -3463,6 +3468,11 @@ bool NativeA32WindowSession::RunFrame() {
   // visual frame and DSP audio are already submitted, donate remaining safe
   // wall-clock headroom (accounting for inputFrameDelay) to ready background
   // streaming threads without delaying rendering or input polling.
+  // A file read that the host worker finished during this frame is completed
+  // first, so its thread starts in this frame's headroom.
+  if (hostServicesStorage->ParkedFileReadCount() != 0U) {
+    hostServicesStorage->CompleteParkedFileReads();
+  }
   if (guestRefreshesRunThisPass > 0U && !guestRefreshInterrupted &&
       !loadBoostCatchingUp && !hostGuiVisible &&
       loadBoost.HasPostPresentBudget() && process.OnlyBackgroundThreadsReady()) {

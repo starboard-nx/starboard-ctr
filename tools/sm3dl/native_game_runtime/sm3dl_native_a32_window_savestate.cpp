@@ -354,6 +354,10 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   auto &api = *apiPointer;
   auto &dspHle = *dspHleStorage;
   auto &presentationScheduler = *presentationSchedulerStorage;
+  // File reads that a host worker is making for waiting guest threads are
+  // completed first: their replies and the woken threads belong in the state
+  // (a thread saved while it waits for the worker would never wake again).
+  hostServices.DrainParkedFileReads();
   // The GX worker has nothing left and its finished requests are delivered:
   // the frontend, the queue and guest memory are the game thread's alone.
   (void)hostServices.SynchronizePicaAsync(process.Memory());

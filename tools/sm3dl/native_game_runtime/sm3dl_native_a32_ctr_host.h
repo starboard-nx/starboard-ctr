@@ -430,11 +430,11 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     size_t ParkedFileReadCount() const noexcept { return mParkedFileReads.size(); }
     // Completes the parked reads whose data has arrived: copies it to the
     // guest, writes the reply and makes the thread ready. Called whenever the
-    // guest clock advances.
+    // guest clock advances and before the frame loop's background windows.
     void CompleteParkedFileReads();
     // Waits for the worker and completes every parked read, so no guest
-    // thread is left waiting on the host. Before a save state is captured or
-    // loaded.
+    // thread is left waiting on the host. Before a save state is captured
+    // (a capture with a read in flight is refused) or loaded.
     void DrainParkedFileReads();
     // Next tick at which the host wakes something: SleepThread, kernel timer
     // (CreateTimer/SetTimer) or a WaitSynchronization deadline with timeout.

@@ -1431,6 +1431,13 @@ bool BuildSavestateDocument(
     bool includeMemoryBytes,
     nlohmann::json& outDocument,
     std::string* error) {
+        // A thread waiting for a file read that a host worker is making has
+        // no wake source inside a state: the caller completes those reads
+        // first (NativeA32CtrHostServices::DrainParkedFileReads).
+        if (host.ParkedFileReadCount() != 0U) {
+            SetError(error, "savestate capture requires no file read in flight");
+            return false;
+        }
         if (runtime.PicaVisualReplayState.size() >
                 kMaximumPicaVisualReplayStateBytes ||
             runtime.PicaVisualReplayStateAvailable !=
@@ -5134,6 +5141,9 @@ bool LoadNativeA32State(
     const NativeA32SavestateLoadHooks* hooks) {
     const ScopedSwitchFastLoadBoost fastLoadBoost(true);
     (void)JoinPendingAsyncSavestate();
+    // The rollback copies taken below must not hold a thread that waits for
+    // a file read on the host worker.
+    host.DrainParkedFileReads();
     try {
         if (result != nullptr) {
             *result = {};

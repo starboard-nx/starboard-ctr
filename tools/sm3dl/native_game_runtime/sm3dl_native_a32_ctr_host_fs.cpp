@@ -550,6 +550,12 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 parked.Descriptor = descriptor;
                 parked.Address = address;
                 parked.SessionType = sessionType;
+                // The dispatcher lets a thread wait only for a request with a
+                // handled event of its own (not whatever came before it).
+                auto parkedEvent = event;
+                parkedEvent.Name += ":Read:parked";
+                parkedEvent.Handled = true;
+                mSvcEvents.push_back(std::move(parkedEvent));
                 parked.Event = std::move(event);
                 mParkedFileReads.push_back(std::move(parked));
                 return {NativeA32HostAction::Wait};
