@@ -4407,6 +4407,130 @@ int main() {
               "v0.3.1-rc.4 Course Clear: 1.5x-scaled smooth 10px digit slide still interpolates");
     }
 
+    // v0.3.1 Course Clear countdown basis-rotation, fragment-uniform, and
+    // per-vertex HUD font guards:
+    //  0: PictureFont20 digit cross-pair with 15-deg rotation + 0.75x scale jump
+    //     and dark->white FragmentUniforms + BlendConstantColor change must snap
+    //     vertex uniforms, viewport, fragment uniforms, and blend color together.
+    //  1: PictureFont20 digit with glyph UV swap (otherRowsChanged) + 3% scale
+    //     change must snap instead of blending mid-swap.
+    //  2: PictureFont20 digit with per-vertex position shift and identical UVs
+    //     must be rejected by FlatPerVertexPositionOnly and snap to current.
+    {
+        struct HudVert {
+            float Pos[3];
+            float Uv[2];
+        };
+        const auto makePicDigit = [&](uint64_t sub, uint64_t key, float r00, float r01,
+                                      float r10, float r11, float tx, float ty, float uvRow,
+                                      int16_t cornerY, std::array<float, 4> fragColor,
+                                      std::array<float, 4> blendColor, float vertShiftX) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 500U;
+            plan.State.Viewport.CornerX = 0;
+            plan.State.Viewport.CornerY = cornerY;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = 200.0F;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.WideCanvasShift = 0.0F;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 32U;
+            tex.State.Height = 256U;
+            tex.State.PhysicalAddress = 0x18740000U;
+            plan.Textures.push_back(tex);
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U) | (uint64_t{1} << 7U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {r00, r01, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[5] = {r10, r11, 0.0F, ty};
+            plan.VertexShader.Uniforms.Floats[7] = {uvRow, 0.0F, 0.0F, 0.0F};
+            plan.FragmentShader.Uniforms.TevConstants[0] = fragColor;
+            plan.State.OutputMerger.Blend.ConstantColor = blendColor;
+            const std::array<HudVert, 6> verts{{
+                {{0.0F + vertShiftX, 0.0F, 0.0F}, {0.0F, 0.0F}},
+                {{16.0F + vertShiftX, 0.0F, 0.0F}, {1.0F, 0.0F}},
+                {{16.0F + vertShiftX, 16.0F, 0.0F}, {1.0F, 1.0F}},
+                {{0.0F + vertShiftX, 0.0F, 0.0F}, {0.0F, 0.0F}},
+                {{16.0F + vertShiftX, 16.0F, 0.0F}, {1.0F, 1.0F}},
+                {{0.0F + vertShiftX, 16.0F, 0.0F}, {0.0F, 1.0F}},
+            }};
+            Sm3dlPicaVulkanVertexBinding vb;
+            vb.Binding = 0U;
+            vb.ByteStride = sizeof(HudVert);
+            vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+            vb.Bytes.resize(sizeof(verts));
+            std::memcpy(vb.Bytes.data(), verts.data(), sizeof(verts));
+            plan.VertexBindings.clear();
+            plan.VertexBindings.push_back(std::move(vb));
+            plan.VertexAttributes.clear();
+            plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+            plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 12U});
+            return plan;
+        };
+
+        const float rad15 = 15.0F * 3.14159265358979323846F / 180.0F;
+        const float c15 = 0.75F * std::cos(rad15);
+        const float s15 = 0.75F * std::sin(rad15);
+        const std::array<float, 4> kDarkGold{0.25F, 0.12F, 0.0F, 1.0F};
+        const std::array<float, 4> kDimBlend{0.12F, 0.12F, 0.12F, 0.5F};
+        const std::array<float, 4> kWhite{1.0F, 1.0F, 1.0F, 1.0F};
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 1032U;
+        f1.Sequence = 1033U;
+        // 0: 15-deg rotated + 0.75x shrunk -> upright 1.0x + dark->white color -> SNAP ALL.
+        f0.Draws.push_back(makePicDigit(1U, 10051U, c15, -s15, s15, c15, 100.0F, 40.0F, 0.25F, 10,
+                                        kDarkGold, kDimBlend, 0.0F));
+        f1.Draws.push_back(makePicDigit(11U, 10051U, 1.0F, 0.0F, 0.0F, 1.0F, 106.0F, 42.0F, 0.25F, 14,
+                                        kWhite, kWhite, 0.0F));
+        // 1: UV swap + 3% basis change -> SNAP ALL.
+        f0.Draws.push_back(makePicDigit(2U, 10052U, 1.0F, 0.0F, 0.0F, 1.0F, 100.0F, 40.0F, 0.25F, 10,
+                                        kDarkGold, kDimBlend, 0.0F));
+        f1.Draws.push_back(makePicDigit(12U, 10052U, 1.03F, 0.0F, 0.0F, 1.03F, 101.0F, 40.0F, 0.50F, 12,
+                                        kWhite, kWhite, 0.0F));
+        // 2: Per-vertex position shift with identical UVs -> rejected, snaps vertex bytes to current.
+        f0.Draws.push_back(makePicDigit(3U, 10053U, 1.0F, 0.0F, 0.0F, 1.0F, 100.0F, 40.0F, 0.25F, 10,
+                                        kWhite, kWhite, 0.0F));
+        f1.Draws.push_back(makePicDigit(13U, 10053U, 1.0F, 0.0F, 0.0F, 1.0F, 100.0F, 40.0F, 0.25F, 10,
+                                        kWhite, kWhite, 12.0F));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 3U;
+        const auto rowComp = [&](size_t idx, size_t r, size_t c) {
+            return sample.Draws[idx].VertexUniforms.has_value()
+                       ? sample.Draws[idx].VertexUniforms->Floats[r][c]
+                       : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[r][c];
+        };
+        const auto fragR = [&](size_t idx) {
+            return sample.Draws[idx].FragmentUniforms.has_value()
+                       ? sample.Draws[idx].FragmentUniforms->TevConstants[0][0]
+                       : sample.Draws[idx].BasePlan->FragmentShader.Uniforms.TevConstants[0][0];
+        };
+        const auto blendR = [&](size_t idx) {
+            return sample.Draws[idx].BlendConstantColor.has_value()
+                       ? (*sample.Draws[idx].BlendConstantColor)[0]
+                       : sample.Draws[idx].BasePlan->State.OutputMerger.Blend.ConstantColor[0];
+        };
+        const auto vpY = [&](size_t idx) {
+            return sample.Draws[idx].Viewport.has_value()
+                       ? sample.Draws[idx].Viewport->CornerY
+                       : sample.Draws[idx].BasePlan->State.Viewport.CornerY;
+        };
+        Check(ok && Near(rowComp(0, 4U, 0U), 1.0F) && Near(rowComp(0, 4U, 1U), 0.0F) &&
+                  Near(rowComp(0, 4U, 3U), 106.0F) && vpY(0) == 14 &&
+                  Near(fragR(0), 1.0F) && Near(blendR(0), 1.0F),
+              "v0.3.1 Course Clear: PictureFont20 15-deg rotation + 0.75x scale jump snaps uniforms, viewport, and colors");
+        Check(ok && Near(rowComp(1, 4U, 0U), 1.03F) && Near(rowComp(1, 4U, 3U), 101.0F) &&
+                  vpY(1) == 12 && Near(fragR(1), 1.0F) && Near(blendR(1), 1.0F),
+              "v0.3.1 Course Clear: PictureFont20 UV swap + 3% basis change snaps uniforms, viewport, and colors");
+        Check(ok && !sample.Draws[2].HasVertexBindingOverrides,
+              "v0.3.1 Course Clear: PictureFont20 per-vertex position shift is rejected and snaps");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

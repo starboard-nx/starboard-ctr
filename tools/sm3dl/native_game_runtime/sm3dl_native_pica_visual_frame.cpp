@@ -797,6 +797,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             : (isHudFontSheet ? 24.0F : 48.0F);
     float transJumpSq = 0.0F;
     bool otherRowsChanged = false;
+    bool pictureFontBasisChanged = false;
     for (size_t row = 0; row < 96U && row < to.size(); ++row) {
         const uint64_t bit = uint64_t{1} << (row % 64U);
         const size_t word = row / 64U;
@@ -811,6 +812,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             // digits) shift ordinals and cross-pair across separate HUD pieces.
             float basisSqFrom = 0.0F;
             float basisSqTo = 0.0F;
+            float basisDeltaSq = 0.0F;
             for (size_t c = 0U; c < 4U; ++c) {
                 if (!std::isfinite(from[row][c]) || !std::isfinite(to[row][c])) {
                     return reject();
@@ -818,9 +820,19 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
                 if (c < 3U) {
                     basisSqFrom += from[row][c] * from[row][c];
                     basisSqTo += to[row][c] * to[row][c];
+                    const float bd = to[row][c] - from[row][c];
+                    basisDeltaSq += bd * bd;
                 }
             }
             const float basis = std::sqrt(std::max(basisSqFrom, basisSqTo));
+            if (isPictureFont20 && basis > 1.0e-5F) {
+                if (basisDeltaSq > (0.12F * basis) * (0.12F * basis)) {
+                    return reject();
+                }
+                if (basisDeltaSq > (0.02F * basis) * (0.02F * basis)) {
+                    pictureFontBasisChanged = true;
+                }
+            }
             const bool clipScaled = basis > 1.0e-5F && basis < 0.05F;
             const bool ndcUnitQuad =
                 !clipScaled && basis >= 0.05F && basis < 0.25F &&
@@ -850,6 +862,10 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         }
     }
     if (transJumpSq > maxFlatStep * maxFlatStep) {
+        return reject();
+    }
+    if (isPictureFont20 && otherRowsChanged &&
+        (transJumpSq > 4.0F * 4.0F || pictureFontBasisChanged)) {
         return reject();
     }
     if (isHudFontSheet && otherRowsChanged && transJumpSq > 6.0F * 6.0F) {
@@ -1015,7 +1031,8 @@ const Sm3dlPicaVulkanVertexBinding* FindVertexBindingHint(
 // and index bytes identical. Allow 60fps per-vertex blending only when every
 // non-position attribute is byte-identical so font/atlas UV swaps never blend.
 bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current) {
-    if (!FlatBlendEnabled() || previous.VertexShader.StateKey != current.VertexShader.StateKey ||
+    if (!FlatBlendEnabled() || IsPictureFont20Texture(current) ||
+        previous.VertexShader.StateKey != current.VertexShader.StateKey ||
         previous.VertexCount != current.VertexCount || previous.BaseVertex != current.BaseVertex ||
         previous.VertexBindings.size() != current.VertexBindings.size() ||
         previous.VertexAttributes.size() != current.VertexAttributes.size() ||
@@ -4999,8 +5016,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 const bool positionRows =
                     flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex,
                                                    &flatPositionRejected);
-                const bool keepFrag = flatCompat && delta.FragmentUniforms;
-                const bool keepBlend = flatCompat && delta.BlendConstantColor;
+                const bool keepFrag = flatCompat && delta.FragmentUniforms && !flatPositionRejected;
+                const bool keepBlend = flatCompat && delta.BlendConstantColor && !flatPositionRejected;
                 // The same piece of the 2D layer, placed elsewhere by the
                 // single-screen composer this step (its viewport moved or
                 // changed size within CompatibleFlatWidePlacement): the
@@ -5013,7 +5030,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 delta.FragmentUniforms = keepFrag;
                 delta.BlendConstantColor = keepBlend;
                 delta.Viewport = keepViewport;
-                delta.PerVertex = flatPerVertex;
+                delta.PerVertex = flatPerVertex && !flatPositionRejected;
             }
         }
         if (disableMask != 0U) {
@@ -11379,8 +11396,8 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                     const bool positionRows =
                         flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex,
                                                        &flatPositionRejected);
-                    const bool keepFrag = flatCompat && delta.FragmentUniforms;
-                    const bool keepBlend = flatCompat && delta.BlendConstantColor;
+                    const bool keepFrag = flatCompat && delta.FragmentUniforms && !flatPositionRejected;
+                    const bool keepBlend = flatCompat && delta.BlendConstantColor && !flatPositionRejected;
                     const bool keepViewport = flatCompat && delta.Viewport && !flatPositionRejected;
                     delta = {};
                     delta.VertexUniforms = cameraRows || positionRows;
@@ -11389,7 +11406,7 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                     delta.FragmentUniforms = keepFrag;
                     delta.BlendConstantColor = keepBlend;
                     delta.Viewport = keepViewport;
-                    delta.PerVertex = flatPerVertex;
+                    delta.PerVertex = flatPerVertex && !flatPositionRejected;
                 }
                 delta.Continuous =
                     delta.PerInstanceVertex || delta.PerVertex ||
