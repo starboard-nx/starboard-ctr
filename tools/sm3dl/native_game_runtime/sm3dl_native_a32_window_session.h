@@ -741,6 +741,11 @@ private:
   Sm3dlNativeGame::HitchRecorder hitchRecorder;
   uint64_t hitchPresents = 0U;
   double hitchGameBusyMs = 0.0;
+  Sm3dlNativeGame::ThinFrameWatch thinFrameWatch;
+  // Refreshes given to the guest and sound frames delivered, for the hitch
+  // log (HitchSample::Refreshes / SoundFrames).
+  std::atomic<uint64_t> hitchRefreshes{0U};
+  std::atomic<uint64_t> hitchSoundFrames{0U};
   double hitchGuestMs = 0.0;
   std::array<std::atomic<uint64_t>, static_cast<size_t>(Sm3dlNativeGame::HitchCause::Count)>
       hitchCounts{};
@@ -880,6 +885,7 @@ private:
   bool bottomScreenOverlayStartWasDown = false;
   bool bottomScreenAutoHiddenAfterBoot = false;
   bool bottomScreenBootMenuOpened = false;
+  uint32_t bottomScreenBootMenuReadyFrames = 0U;
   bool bottomScreenManualToggled = false;
   int bottomScreenStyleLast = -1;
   Sm3dlNativeGame::CtrCenteredOverlayTabController bottomScreenOverlayTabs{};

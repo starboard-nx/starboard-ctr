@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -166,6 +167,86 @@ inline bool FindFirstUnwritableAddress(NativeA32Memory& memory,
 inline thread_local std::vector<uint8_t> gYaz0Scratch;
 
 } // namespace detail
+
+// Optional title hook, run once over every fully decompressed buffer before
+// the game reads it. It may replace bytes in place (the size is fixed) and
+// returns whether it changed any.
+using CtrYaz0OutputPatchFn = bool (*)(std::span<uint8_t> data) noexcept;
+
+namespace detail {
+
+inline std::atomic<CtrYaz0OutputPatchFn> gCtrYaz0OutputPatch{nullptr};
+// Outputs the hook changed (for the statistics line at exit).
+inline std::atomic<uint64_t> gCtrYaz0OutputsPatched{0U};
+
+// A stream's output is patched when its last chunk lands, never earlier: a
+// later chunk copies from output already written, and must copy what the
+// file holds. The start and size of each open stream are kept here from the
+// call that finished its header.
+struct Yaz0OpenStream {
+    uint32_t CtxAddr = 0U;
+    uint32_t Start = 0U;
+    uint32_t Size = 0U;
+};
+inline constexpr uint32_t kYaz0MaxPatchedBytes = 64U * 1024U * 1024U;
+inline std::mutex gYaz0OpenStreamsMutex;
+inline std::array<Yaz0OpenStream, 8U> gYaz0OpenStreams{};
+inline uint32_t gYaz0OpenStreamsNext = 0U;
+inline thread_local std::vector<uint8_t> gYaz0PatchScratch;
+
+inline void NoteYaz0StreamOpened(uint32_t ctxAddr, uint32_t start, uint32_t size) noexcept {
+    if (gCtrYaz0OutputPatch.load(std::memory_order_relaxed) == nullptr) {
+        return;
+    }
+    const std::lock_guard lock(gYaz0OpenStreamsMutex);
+    for (auto& open : gYaz0OpenStreams) {
+        if (open.Size != 0U && open.CtxAddr == ctxAddr) {
+            open = {ctxAddr, start, size};
+            return;
+        }
+    }
+    gYaz0OpenStreams[gYaz0OpenStreamsNext] = {ctxAddr, start, size};
+    gYaz0OpenStreamsNext = (gYaz0OpenStreamsNext + 1U) % static_cast<uint32_t>(gYaz0OpenStreams.size());
+}
+
+[[nodiscard]] inline Yaz0OpenStream TakeYaz0OpenStream(uint32_t ctxAddr) noexcept {
+    const std::lock_guard lock(gYaz0OpenStreamsMutex);
+    for (auto& open : gYaz0OpenStreams) {
+        if (open.Size != 0U && open.CtxAddr == ctxAddr) {
+            const Yaz0OpenStream taken = open;
+            open = {};
+            return taken;
+        }
+    }
+    return {};
+}
+
+// Runs the title hook over output that is already in guest memory.
+inline void PatchYaz0GuestOutput(NativeA32Memory& memory, uint32_t start, uint32_t size) noexcept {
+    const CtrYaz0OutputPatchFn patch = gCtrYaz0OutputPatch.load(std::memory_order_relaxed);
+    if (patch == nullptr || size == 0U || size > kYaz0MaxPatchedBytes) {
+        return;
+    }
+    auto& buffer = gYaz0PatchScratch;
+    if (buffer.size() < size) {
+        buffer.resize(size);
+    }
+    const std::span<uint8_t> data(buffer.data(), size);
+    if (memory.ReadBytes(start, data) && patch(data)) {
+        (void)memory.WriteBytes(start, data);
+        gCtrYaz0OutputsPatched.fetch_add(1U, std::memory_order_relaxed);
+    }
+}
+
+} // namespace detail
+
+inline void SetCtrYaz0OutputPatch(CtrYaz0OutputPatchFn patch) noexcept {
+    detail::gCtrYaz0OutputPatch.store(patch, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline uint64_t CtrYaz0OutputsPatched() noexcept {
+    return detail::gCtrYaz0OutputsPatched.load(std::memory_order_relaxed);
+}
 
 [[nodiscard]] inline CtrYaz0RuntimeStats GetCtrYaz0RuntimeStats() noexcept {
     return {
@@ -364,6 +445,10 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
                 }
             }
         }
+        if (const CtrYaz0OutputPatchFn patch = detail::gCtrYaz0OutputPatch.load(std::memory_order_relaxed);
+            patch != nullptr && patch(std::span<uint8_t>(outData, decompSize))) {
+            detail::gCtrYaz0OutputsPatched.fetch_add(1U, std::memory_order_relaxed);
+        }
         if (!memory.WriteBytes(dstAddr, std::span<const uint8_t>(outData, decompSize))) {
             detail::FindFirstUnwritableAddress(memory, dstAddr, decompSize, outFaultAddress);
             return false;
@@ -429,6 +514,7 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
             }
         }
     }
+    detail::PatchYaz0GuestOutput(memory, dstAddr, decompSize);
     detail::gCtrYaz0DecompCalls.fetch_add(1U, std::memory_order_relaxed);
     detail::gCtrYaz0BytesOut.fetch_add(decompSize, std::memory_order_relaxed);
     outReturnValue = decompSize;
@@ -532,6 +618,9 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         }
         if (headerSize == 0U && forceDestSize > 0 && destCount > forceDestSize) {
             destCount = forceDestSize;
+        }
+        if (headerSize == 0U && destCount > 0) {
+            detail::NoteYaz0StreamOpened(ctxAddr, destp, static_cast<uint32_t>(destCount));
         }
         if (remSrc == 0U) {
             if (!writeBackContext()) {
@@ -704,6 +793,12 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
 
     if (!writeBackContext()) {
         return false;
+    }
+    if (destCount == 0) {
+        if (const detail::Yaz0OpenStream open = detail::TakeYaz0OpenStream(ctxAddr);
+            open.Size != 0U && open.Start + open.Size == destp) {
+            detail::PatchYaz0GuestOutput(memory, open.Start, open.Size);
+        }
     }
 
     detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);

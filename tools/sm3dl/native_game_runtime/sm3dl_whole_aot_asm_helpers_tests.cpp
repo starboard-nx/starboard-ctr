@@ -407,6 +407,67 @@ void TestNativeYaz0DiscoveryAndExecution() {
                 "streamDecomp output mismatch for chunk split");
     }
 
+    // 4b. The title's output patch: runs once per finished buffer, on both
+    // paths, and a stream's later chunks still copy the file's own bytes.
+    {
+        static int sPatchCalls = 0;
+        static size_t sPatchSize = 0U;
+        sPatchCalls = 0;
+        // Bytes 64..463 are one run; the 300 bytes after it and the far copy
+        // later on are built from earlier output.
+        Sm3dlNativeGame::SetCtrYaz0OutputPatch([](std::span<uint8_t> data) noexcept -> bool {
+            ++sPatchCalls;
+            sPatchSize = data.size();
+            data[0] = 0xA1U;
+            data[70] = 0xA2U;
+            return true;
+        });
+        auto patched = expected;
+        patched[0] = 0xA1U;
+        patched[70] = 0xA2U;
+
+        Require(mem.Fill(kDstBase, expected.size(), 0xEEU), "clear dst for patch");
+        st.R[0] = kDstBase;
+        st.R[1] = kSrcBase;
+        st.R[14] = 0x00492F88U;
+        flow = sm3dl_native_yaz0_decomp_fast_c(&ctx, &st);
+        std::fill(actual.begin(), actual.end(), 0U);
+        Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned && sPatchCalls == 1 &&
+                    sPatchSize == expected.size() && mem.ReadBytes(kDstBase, actual) && actual == patched,
+                "whole-buffer output must be patched once");
+
+        for (const size_t chunkSize : {size_t{1U}, size_t{17U}, size_t{4096U}}) {
+            sPatchCalls = 0;
+            Require(mem.Fill(kDstBase, expected.size(), 0xEEU), "clear dst for stream patch");
+            initCtx(kDstBase, 0);
+            for (size_t off = 0U; off < compressed.size();) {
+                const size_t n = std::min(chunkSize, compressed.size() - off);
+                st.R[0] = kCtxBase;
+                st.R[1] = kSrcBase + static_cast<uint32_t>(off);
+                st.R[2] = static_cast<uint32_t>(n);
+                flow = sm3dl_native_yaz0_stream_fast_c(&ctx, &st);
+                off += n;
+                Require(off == compressed.size() || sPatchCalls == 0,
+                        "a stream must not be patched before its last chunk");
+            }
+            std::fill(actual.begin(), actual.end(), 0U);
+            Require(st.R[0] == 0U && sPatchCalls == 1 && sPatchSize == expected.size() &&
+                        mem.ReadBytes(kDstBase, actual) && actual == patched,
+                    "stream output must be patched once, when it is complete");
+        }
+
+        // A hook that changes nothing leaves the output as decoded.
+        Sm3dlNativeGame::SetCtrYaz0OutputPatch([](std::span<uint8_t>) noexcept -> bool { return false; });
+        initCtx(kDstBase, 0);
+        st.R[0] = kCtxBase;
+        st.R[1] = kSrcBase;
+        st.R[2] = static_cast<uint32_t>(compressed.size());
+        flow = sm3dl_native_yaz0_stream_fast_c(&ctx, &st);
+        std::fill(actual.begin(), actual.end(), 0U);
+        Require(mem.ReadBytes(kDstBase, actual) && actual == expected, "an idle patch hook must not change output");
+        Sm3dlNativeGame::SetCtrYaz0OutputPatch(nullptr);
+    }
+
     // 5. Edge cases: forceDestSize clamp, invalid magic (-1), trailing >32 bytes (-2).
     {
         constexpr int32_t kClamp = 512;

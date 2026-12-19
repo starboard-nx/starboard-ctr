@@ -944,6 +944,16 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     // frame and prevents shared colour targets from latching unnecessary CoW
     // snapshots. Invalidate any older snapshot for that output so stale
     // frames never flash if the lower screen opens on a later frame.
+    // The same transfers while the lower display is held
+    // (SetBottomDisplayHeld): left out, and the snapshot stays.
+    if (presentation && mBottomDisplayHeld && mBottomDisplayTransferNeeded &&
+        transfer.Transfer.TextureCopyBytes == 0U &&
+        !SameTransfer(transfer, sample.TopTransfer) &&
+        !TransferOutputRead(sample, transfer) &&
+        mSnapshotCompletions.find(MakeSnapshotTarget(
+            transfer, renderTargetNamespace)) != mSnapshotCompletions.end()) {
+      return true;
+    }
     if (presentation && !mBottomDisplayTransferNeeded &&
         transfer.Transfer.TextureCopyBytes == 0U &&
         !SameTransfer(transfer, sample.TopTransfer) &&

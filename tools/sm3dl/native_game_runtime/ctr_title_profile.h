@@ -137,6 +137,10 @@ struct CtrTitleProfile {
     // full-screen 3D title logo above a minimal bottom prompt can set a
     // threshold so the title logo plays unobstructed before File Select opens.
     uint32_t BottomScreenOverlayMinBootDraws = 0U;
+    // Frames in a row the lower screen must hold that many draws before the
+    // boot menu opens: a menu that builds up over its first frames (a bare
+    // panel, then its contents) opens complete instead of flickering.
+    uint32_t BottomScreenOverlayBootEnterFrames = 1U;
     // Optional quick-open bottom-screen tab shortcuts (320x240 touch coordinates)
     // triggered by ZL and ZR when BottomScreenCenteredOverlay is enabled.
     struct OverlayTabShortcut {
@@ -200,6 +204,10 @@ struct CtrTitleProfile {
     const char* OverlayBaseTabLabel = nullptr;
     const char* OverlayStartTabLabel = nullptr;
     bool OverlayStyledModalChrome = false;
+    // Draw the frame around a boot or automatic modal in the shadow colour
+    // instead of the bright rim: the game's own fade darkens the picture
+    // inside it, and a bright frame would be left standing on black.
+    bool OverlayModalDarkRim = false;
     // Omit the "R-Stick + A Touch" legend section from the bottom overlay
     // footer pill for titles that rely primarily on controller navigation.
     bool OverlayHideTouchCursorHint = false;

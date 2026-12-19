@@ -872,10 +872,11 @@ void UnloadTitlePlugin() noexcept {
   const auto yaz0Stats = GetCtrYaz0RuntimeStats();
   if (yaz0Stats.DecompCalls != 0U || yaz0Stats.StreamCalls != 0U) {
     std::fprintf(stderr,
-                 "SM3DL_NATIVE_YAZ0 stats decomp=%llu stream=%llu bytes=%llu\n",
+                 "SM3DL_NATIVE_YAZ0 stats decomp=%llu stream=%llu bytes=%llu patched=%llu\n",
                  static_cast<unsigned long long>(yaz0Stats.DecompCalls),
                  static_cast<unsigned long long>(yaz0Stats.StreamCalls),
-                 static_cast<unsigned long long>(yaz0Stats.BytesDecompressed));
+                 static_cast<unsigned long long>(yaz0Stats.BytesDecompressed),
+                 static_cast<unsigned long long>(CtrYaz0OutputsPatched()));
   }
   const auto libcStats = GetCtrFastLibcRuntimeStats();
   if (libcStats.CopyCalls != 0U || libcStats.FillCalls != 0U ||

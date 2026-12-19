@@ -64,9 +64,11 @@ int main() {
     // 40 ms (1.2× the target) is not a hitch yet; few textures are not a burst.
     now += 0.040; sample.TexturesCreated += 3;
     Require(!recorder.Observe(now, 5, kTarget, sample), "below the threshold");
-    Require(recorder.Total() == 4U, "4 hitches");
+    // (The picture with the worker's card reads still had the logic over
+    // budget: two "logic" hitches.)
+    Require(recorder.Total() == 5U, "5 hitches");
     Require(recorder.Count(HitchCause::Shader) == 1U && recorder.Count(HitchCause::Textures) == 1U &&
-                recorder.Count(HitchCause::Logic) == 1U && recorder.Count(HitchCause::Render) == 1U,
+                recorder.Count(HitchCause::Logic) == 2U && recorder.Count(HitchCause::Render) == 1U,
             "count per cause");
   }
   {
@@ -78,6 +80,52 @@ int main() {
     sample.ProgramsLive = 40;
     auto line = recorder.Observe(0.1, 1, kTarget, sample);
     Require(line && line->find("cause=render") != std::string::npos, "program count drop");
+  }
+  {
+    // A hitch line carries the picture's own render, GPU and swap times.
+    HitchRecorder recorder;
+    HitchSample sample;
+    recorder.Observe(0.0, 0, kTarget, sample);
+    sample.RenderBusyMs = 21.5;
+    sample.GpuMs = 9.25;
+    sample.SwapMs = 30.0;
+    sample.Refreshes = 6U;
+    sample.SoundFrames = 19U;
+    auto line = recorder.Observe(0.1, 1, kTarget, sample);
+    Require(line && line->find("fs_bg_ms=0.0 rt_ms=21.5 gpu_ms=9.2 swap_ms=30.0 vblanks=6 snd=19") !=
+                        std::string::npos,
+            "render, GPU and swap times of the picture, refreshes and sound frames since the last one");
+  }
+  {
+    // One game frame with far fewer draws than its neighbours is noted once.
+    ThinFrameWatch watch;
+    const auto frame = [](uint64_t sequence, uint32_t draws, uint32_t superseded = 0U) {
+      SceneFrameNote note;
+      note.Sequence = sequence;
+      note.Draws = draws;
+      note.Fills = 2U;
+      note.Transfers = 1U;
+      note.InputAddress = 0x18000000U;
+      note.OutputAddress = 0x18100000U;
+      note.Superseded = superseded;
+      return note;
+    };
+    Require(!watch.Observe(frame(1, 300)) && !watch.Observe(frame(2, 310)) && !watch.Observe(frame(3, 295)),
+            "steady scene: nothing noted");
+    Require(!watch.Observe(frame(4, 120, 1U)), "the thin frame itself is not judged before the next one");
+    auto line = watch.Observe(frame(5, 305));
+    Require(line && line->find("thin_frame seq=4 draws=295/120/305") != std::string::npos, "thin frame noted");
+    Require(line->find("superseded=0/1/0") != std::string::npos &&
+                line->find("in=18000000/18000000/18000000") != std::string::npos,
+            "with what was dropped before it and where it went");
+    Require(!watch.Observe(frame(6, 300)) && watch.Total() == 1U, "noted once");
+    // A scene that ends (a cut to a menu) is a step down, not a thin frame.
+    Require(!watch.Observe(frame(7, 30)) && !watch.Observe(frame(8, 28)) && !watch.Observe(frame(9, 300)),
+            "a step down and back up over two frames is not noted");
+    // Screens with few draws on both sides are not a scene.
+    ThinFrameWatch quiet;
+    Require(!quiet.Observe(frame(1, 30)) && !quiet.Observe(frame(2, 5)) && !quiet.Observe(frame(3, 30)),
+            "small frames are ignored");
   }
   std::puts("hitch recorder: PASS");
   return 0;

@@ -866,7 +866,12 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                                               hitchFileReads.Nanoseconds.load(std::memory_order_relaxed),
                                               hitchFileReads.BackgroundCalls.load(std::memory_order_relaxed),
                                               hitchFileReads.BackgroundNanoseconds.load(
-                                                  std::memory_order_relaxed)};
+                                                  std::memory_order_relaxed),
+                                              spikeRenderBusyMs,
+                                              spikeGpuMs,
+                                              lastSwapMs,
+                                              hitchRefreshes.load(std::memory_order_relaxed),
+                                              hitchSoundFrames.load(std::memory_order_relaxed)};
     if (auto line = hitchRecorder.Observe(now, hitchPresents, 1000.0 / rateHz, sample)) {
       (void)hitchWriter->Push(std::move(*line));
       for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)
@@ -2039,12 +2044,18 @@ bool NativeA32WindowSession::RunFrame() {
       bottomScreenCursorActive = false;
       bottomScreenStyleLast = bottomScreenStyleNow;
     }
-    if (titleProfile.BottomScreenOverlayMinBootDraws > 0U &&
+    const bool bootMenuReady =
+        titleProfile.BottomScreenOverlayMinBootDraws > 0U &&
         !bottomScreenBootMenuOpened &&
         widescreenFilterStorage.has_value() &&
         !widescreenFilterStorage->LowerSubtitleStripActive() &&
         widescreenFilterStorage->LastLowerTexturedDraws() >=
-            titleProfile.BottomScreenOverlayMinBootDraws) {
+            titleProfile.BottomScreenOverlayMinBootDraws;
+    bottomScreenBootMenuReadyFrames =
+        bootMenuReady ? bottomScreenBootMenuReadyFrames + 1U : 0U;
+    if (bootMenuReady &&
+        bottomScreenBootMenuReadyFrames >=
+            std::max<uint32_t>(1U, titleProfile.BottomScreenOverlayBootEnterFrames)) {
       bottomScreenBootMenuOpened = true;
       if (useCenteredOverlayLayout && !bottomScreenManualToggled) {
         bottomScreenPictureInPictureVisible = true;
@@ -2207,6 +2218,13 @@ bool NativeA32WindowSession::RunFrame() {
       if (onTitleOrBootMenu) {
         widescreenShortcutFade =
             std::min(1.0F, widescreenShortcutFade + dtShortcut * 6.0F);
+      } else if (!bottomScreenAutoHiddenAfterBoot &&
+                 widescreenFilterStorage->Upper3dSceneActive()) {
+        // Between the title and its menu the hint is off for a few
+        // frames: it fades out as it fades in instead of blinking. (On a
+        // screen with no scene behind it, a loading screen, it just goes.)
+        widescreenShortcutFade =
+            std::max(0.0F, widescreenShortcutFade - dtShortcut * 6.0F);
       } else {
         widescreenShortcutFade = 0.0F;
       }
@@ -3673,6 +3691,8 @@ bool NativeA32WindowSession::RunFrame() {
             spec.UpperHeight = splitLayout.UpperRect.Height;
             spec.DimAlphaScale = activeLayoutPost.DimAlphaScale;
             spec.AutoModalMode = ovPost.AutoModalActive;
+            spec.DarkRim = titleProfile.OverlayModalDarkRim &&
+                           (ovPost.BootPhase || ovPost.AutoModalActive);
             spec.HideTouchCursorHint = titleProfile.OverlayHideTouchCursorHint;
             spec.HideFooterLegend = activeLayoutPost.HideFooterLegend;
             spec.UnDimBottomFraction = activeLayoutPost.UnDimBottomFraction;
@@ -5667,6 +5687,7 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
     frameBoundaryProvider->ObserveVBlank();
   }
   ++vblankCount;
+  hitchRefreshes.fetch_add(1U, std::memory_order_relaxed);
   // SM3DL_GUEST_STATE_DUMP=<N>: threads, last SVC and IPC every N VBlanks.
   if (guestStateDumper != nullptr && guestStateDumper->Due(vblankCount)) {
     const std::string dump = guestStateDumper->Format(
@@ -5680,6 +5701,7 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
 // One DSP audio frame at a time: HLE mix, then the DSP interrupt and the
 // guest threads it wakes (the sound thread), then the host audio output.
 void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
+  hitchSoundFrames.fetch_add(dspAudioFrames, std::memory_order_relaxed);
   // Half-step presents: while a refresh is paused the main guest thread is
   // ready in the middle of its step, and running the guest for the sound
   // thread here would run it on to the end of the step. The frames wait for
@@ -6924,12 +6946,22 @@ void NativeA32WindowSession::PresentVisualFrame(
     const auto &titleNativeOverlay = StarboardCtr::GetTitleHooks().NativeOverlay;
     const auto titleOverlayRegions =
         Sm3dlNativeGame::SettingsMenuRuntime::TitleOverlayScreenRegions();
+    const StarboardCtr::TitleOverlayLowerPicture titleLowerPicture =
+        titleNativeOverlay.Enabled() && titleNativeOverlay.LowerPicture != nullptr
+            ? titleNativeOverlay.LowerPicture()
+            : StarboardCtr::TitleOverlayLowerPicture::AsShown;
     const bool titleOverlayWantsLowerScreen =
         !titleOverlayRegions.empty() ||
+        titleLowerPicture != StarboardCtr::TitleOverlayLowerPicture::AsShown ||
         (titleNativeOverlay.Enabled() &&
          (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible()));
     const bool bottomDisplayNeeded =
         ovPresent.ModalOpen || ovPresent.CornerVisible || titleOverlayWantsLowerScreen;
+    // The title's overlay keeps the lower screen's last picture
+    // (TitleOverlayLowerPicture::Held).
+    const bool holdLowerPicture =
+        titleLowerPicture == StarboardCtr::TitleOverlayLowerPicture::Held &&
+        !ovPresent.ModalOpen && !ovPresent.CornerVisible;
     const float upperLogicalW =
         widescreenFilterStorage.has_value()
             ? 400.0F * widescreenFilterStorage->WidescreenFactor()
@@ -7030,6 +7062,20 @@ void NativeA32WindowSession::PresentVisualFrame(
                 std::make_shared<Sm3dlNativeGame::Sm3dlPicaVisualFrame>(
                     std::move(*finished));
             hostFrameCompletedStep = true;
+            if (hitchWriter.has_value()) {
+              Sm3dlNativeGame::SceneFrameNote note;
+              note.Sequence = completedFrame->Sequence;
+              note.Draws = static_cast<uint32_t>(completedFrame->Draws.size());
+              note.Fills = static_cast<uint32_t>(completedFrame->MemoryFills.size());
+              note.Transfers = static_cast<uint32_t>(completedFrame->DisplayTransfers.size());
+              note.InputAddress = completedFrame->TopTransfer.InputPhysicalAddress;
+              note.OutputAddress = completedFrame->TopTransfer.OutputPhysicalAddress;
+              note.Superseded = supersededFrames != nullptr
+                                    ? static_cast<uint32_t>(supersededFrames->size())
+                                    : 0U;
+              if (auto line = thinFrameWatch.Observe(note))
+                (void)hitchWriter->Push(std::move(*line));
+            }
           }
         }
         if (completedFrame != nullptr && supersededFrames == nullptr &&
@@ -7049,7 +7095,7 @@ void NativeA32WindowSession::PresentVisualFrame(
             Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn();
         renderStream.Submit([&, topSelection, topPresentRect, completedFrame, supersededFrames,
                              frameActors,
-                             bottomDisplayNeeded,
+                             bottomDisplayNeeded, holdLowerPicture,
                              livePreviewMenuPaused, liveDisplayRev, liveHudScale, liveHideHud,
                              presentationElapsedSeconds,
                              visualInterpolationAlpha, frameCount = frameCount,
@@ -7058,6 +7104,7 @@ void NativeA32WindowSession::PresentVisualFrame(
         if (rendererFrameSkipped) return;
         picaPresentationScheduler.SetBottomDisplayTransferNeeded(
             bottomDisplayNeeded);
+        picaPresentationScheduler.SetBottomDisplayHeld(holdLowerPicture);
         gLastStepTopPresentRect = topPresentRect;
         ScopedTopPresentRect topRectScope(topPresentRect);
         struct RenderCost {
@@ -7891,6 +7938,21 @@ void NativeA32WindowSession::PresentVisualFrame(
         lastTitleOverlayBottomTransfer;
     static std::optional<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission>
         lastExecutedTitleOverlayBottomTransfer;
+    // While the picture is held, the regions show one output only: the
+    // first one whose transfer was left out. A guest that takes turns
+    // between two outputs last wrote that one two frames before, so a hold
+    // asked for one frame late still keeps a picture from before the change.
+    static std::optional<std::pair<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission, uint32_t>>
+        heldTitleOverlayBottomTransfer;
+    if (!holdLowerPicture) {
+      heldTitleOverlayBottomTransfer.reset();
+    } else if (!heldTitleOverlayBottomTransfer.has_value() &&
+               bottomFramebuffer.has_value()) {
+      uint32_t firstHeldAddress = 0U;
+      const auto firstHeld = findBottomTransfer(&firstHeldAddress);
+      if (firstHeld != displayTransfersByOutput.end())
+        heldTitleOverlayBottomTransfer = {firstHeld->second, firstHeldAddress};
+    }
     if (!titleOverlayRegions.empty() && bottomFramebuffer.has_value()) {
       uint32_t matchedRegionAddress = 0U;
       auto regionBottom = findBottomTransfer(&matchedRegionAddress);
@@ -7901,6 +7963,10 @@ void NativeA32WindowSession::PresentVisualFrame(
       } else if (lastTitleOverlayBottomTransfer.has_value()) {
         chosenBottom = lastTitleOverlayBottomTransfer->first;
         matchedRegionAddress = lastTitleOverlayBottomTransfer->second;
+      }
+      if (heldTitleOverlayBottomTransfer.has_value()) {
+        chosenBottom = heldTitleOverlayBottomTransfer->first;
+        matchedRegionAddress = heldTitleOverlayBottomTransfer->second;
       }
       if (chosenBottom.has_value()) {
         for (const auto &region : titleOverlayRegions) {

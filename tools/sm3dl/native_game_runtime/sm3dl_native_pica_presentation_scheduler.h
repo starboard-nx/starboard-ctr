@@ -160,6 +160,11 @@ public:
   [[nodiscard]] bool BottomDisplayTransferNeeded() const noexcept {
     return mBottomDisplayTransferNeeded;
   }
+  // The lower display's picture is held: while it is needed, its transfers
+  // are left out and the snapshot each output already has stays the one
+  // presented (an output with no snapshot yet still gets its first).
+  void SetBottomDisplayHeld(bool held) noexcept { mBottomDisplayHeld = held; }
+  [[nodiscard]] bool BottomDisplayHeld() const noexcept { return mBottomDisplayHeld; }
   // Cumulative, readable from any thread (perf.txt bottom_skip:): samples by
   // BottomSkipReason, lower draws skipped, transfers left out for a
   // missing source.
@@ -227,6 +232,7 @@ private:
   std::map<SnapshotTarget, uint64_t> mSnapshotCompletions;
   bool mSkipBottomScreen = false;
   bool mBottomDisplayTransferNeeded = true;
+  bool mBottomDisplayHeld = false;
   std::vector<BottomSkipDraw> mBottomSkipDraws;
   std::vector<BottomSkipRange> mBottomSkipFills;
   std::vector<BottomSkipTransfer> mBottomSkipTransfers;

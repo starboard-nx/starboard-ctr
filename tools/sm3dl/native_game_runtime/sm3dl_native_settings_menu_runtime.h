@@ -221,6 +221,7 @@ struct BottomScreenModalChromeSpec {
     float UpperHeight = 0.0F;
     float DimAlphaScale = 1.0F;
     bool AutoModalMode = false;
+    bool DarkRim = false; // frame in the shadow colour (the picture inside fades with the game)
     bool HideTouchCursorHint = false;
     bool HideFooterLegend = false;
     // Optional second bright cutout (e.g., an extracted upper-screen detail

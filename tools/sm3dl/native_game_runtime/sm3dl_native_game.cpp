@@ -297,6 +297,7 @@ int main(int argc, char** argv) {
             .HasActiveTransform = titleHooks.TextureColorTransform.HasActiveTransform,
             .NeedsLegacyHash = titleHooks.TextureColorTransform.NeedsLegacyHash,
         });
+        Sm3dlNativeGame::SetCtrYaz0OutputPatch(titleHooks.PatchDecompressedData);
     }
 #if defined(__SWITCH__)
     ScopedStderrFlushThread stderrFlushThread;

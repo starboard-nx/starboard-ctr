@@ -413,6 +413,33 @@ int main() {
                 error);
         Require(sched.HasSnapshot(bottomXfer, 2U) && backend.DiscardCalls == 2U,
                 "DependencyFlush must still run secondary transfers and never discard primary snapshots");
+
+        // Held (SetBottomDisplayHeld): the secondary transfer is left out and
+        // the snapshot it already has stays; with none yet it runs once.
+        const auto heldCompletion = sched.LatestSnapshotCompletion(bottomXfer, 2U);
+        backend.Transfers.clear();
+        sched.SetBottomDisplayTransferNeeded(true);
+        sched.SetBottomDisplayHeld(true);
+        sched.BeginPresentation(4U);
+        Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                error);
+        Require(heldCompletion.has_value() && sched.LatestSnapshotCompletion(bottomXfer, 2U) == heldCompletion &&
+                    backend.Transfers == std::vector<std::string>({"transfer:202", "present:202"}),
+                "a held secondary transfer must be left out and keep its snapshot");
+        sched.SetBottomDisplayTransferNeeded(false);
+        sched.BeginPresentation(5U);
+        Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                error);
+        Require(!sched.HasSnapshot(bottomXfer, 2U), "an unneeded lower display drops its snapshot even while held");
+        backend.Transfers.clear();
+        sched.SetBottomDisplayTransferNeeded(true);
+        sched.BeginPresentation(6U);
+        Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                error);
+        Require(sched.HasSnapshot(bottomXfer, 2U) &&
+                    backend.Transfers == std::vector<std::string>({"transfer:201", "transfer:202", "present:202"}),
+                "a held lower display with no snapshot still gets its first one");
+        sched.SetBottomDisplayHeld(false);
     }
     std::cout << "sm3dl_native_pica_visual_savestate_tests: ok\n";
     return 0;

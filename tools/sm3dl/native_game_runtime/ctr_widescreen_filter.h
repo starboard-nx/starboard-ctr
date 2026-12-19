@@ -3102,6 +3102,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mUpperCenterModalSeenThisPass = false;
         mUpperBandDialogSeenThisPass = false;
         mUpperBandDialogActive.store(false, std::memory_order_relaxed);
+        mUpperDialogTransformHeldThisPass = false;
+        mUpperDialogTransformHeldLastPass = false;
+        mLowerMenuShown.store(false, std::memory_order_relaxed);
         mUpperWideOverlayActive.store(false, std::memory_order_relaxed);
         mUpperBottomDialogActive.store(false, std::memory_order_relaxed);
         mUpperTopDialogActive.store(false, std::memory_order_relaxed);
@@ -3401,6 +3404,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     std::memory_order_relaxed);
                 mUpperBandDialogActive.store(mUpperBandDialogSeenThisPass, std::memory_order_relaxed);
                 mUpperBandDialogSeenThisPass = false;
+                mUpperDialogTransformHeldLastPass = mUpperDialogTransformHeldThisPass;
+                mUpperDialogTransformHeldThisPass = false;
                 mUpperWideOverlayActive.store(mUpperWideOverlaySeenThisPass,
                                               std::memory_order_relaxed);
                 mUpperCenterModalActive.store(mUpperCenterModalSeenThisPass,
@@ -4878,12 +4883,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         // scrim or straddling the middle gap between top and bottom dialog bands.
         // A dialogue box as wide as the screen stays a dialogue over a
         // blended full-screen quad.
-        const bool bandDialog = mUpperBandDialogSeenThisPass ||
-                                mUpperBandDialogActive.load(std::memory_order_relaxed);
+        // While the lower screen is a menu of its own (a file list, a
+        // save prompt), a bar along the bottom belongs to that menu.
+        const bool bandDialog = (mUpperBandDialogSeenThisPass ||
+                                 mUpperBandDialogActive.load(std::memory_order_relaxed)) &&
+                                !mLowerMenuShown.load(std::memory_order_relaxed);
         if (mUpperCenterModalSeenThisPass ||
             mUpperCenterModalActive.load(std::memory_order_relaxed) ||
             (!bandDialog && (mUpperDimScrimSeenThisPass ||
                              mUpperPauseDimActive.load(std::memory_order_relaxed)))) {
+            mUpperDialogTransformHeldThisPass = true;
             return false;
         }
         const float drawW = right - left;
@@ -4893,11 +4902,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         }
         const auto& cfg = mUpperDialogTransform;
         constexpr float kTol = 2.5F;
+        // A box of the pass before counts only when that pass was free to
+        // move it: a bar that was held in place (under a menu's scrim) must
+        // not shrink whatever is drawn in its area the frame after it goes.
+        const bool carried = !mUpperDialogTransformHeldLastPass;
         const bool bottomActive = mUpperBottomDialogSeenThisPass ||
-                                  mUpperBottomDialogActive.load(std::memory_order_relaxed);
+                                  (carried && mUpperBottomDialogActive.load(std::memory_order_relaxed));
         const bool topActive = cfg.ApplyToTopDialog && cfg.TopSrcBottom > cfg.TopSrcTop &&
                                (mUpperTopDialogSeenThisPass ||
-                                mUpperTopDialogActive.load(std::memory_order_relaxed));
+                                (carried && mUpperTopDialogActive.load(std::memory_order_relaxed)));
         float anchorY = 0.0F;
         float targetY = 0.0F;
         bool matched = false;
@@ -5087,6 +5100,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 }
             }
             mActiveAutoModeIndex.store(active, std::memory_order_relaxed);
+            const auto isModalRule = [&](int index) noexcept {
+                return index >= 0 && index < static_cast<int>(mLowerAutoModeRuleCount) &&
+                       mLowerAutoModeRules[index].Action == LowerScreenAutoAction::AutoModal;
+            };
+            mLowerMenuShown.store(isModalRule(rawWinner) || isModalRule(active), std::memory_order_relaxed);
         }
 
         if (mLowerQuickTapRuleCount > 0U) {
@@ -5263,6 +5281,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperCenterModalSeenThisPass = false;
     bool mUpperBandDialogSeenThisPass = false;
     std::atomic<bool> mUpperBandDialogActive{false};
+    bool mUpperDialogTransformHeldThisPass = false;
+    bool mUpperDialogTransformHeldLastPass = false;
+    // The lower screen fits (or is shown by) an AutoModal rule.
+    std::atomic<bool> mLowerMenuShown{false};
     std::atomic<bool> mUpperWideOverlayActive{false};
     std::atomic<bool> mUpperBottomDialogActive{false};
     std::atomic<bool> mUpperTopDialogActive{false};

@@ -386,6 +386,11 @@ struct TitleHooks {
     TextureColorTransformHooks TextureColorTransform{};
     // Optional native single-screen overlay (starboard_title_overlay.h).
     TitleNativeOverlayProvider NativeOverlay{};
+    // Optional edit of every archive the game decompresses, before the game
+    // reads it: replace bytes in place (the size is fixed), and return
+    // whether any changed. For wording that names hardware the title no
+    // longer runs on.
+    bool (*PatchDecompressedData)(std::span<uint8_t> data) noexcept = nullptr;
 };
 
 namespace detail {

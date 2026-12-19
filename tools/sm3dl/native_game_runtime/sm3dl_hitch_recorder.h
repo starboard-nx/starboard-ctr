@@ -66,6 +66,76 @@ struct HitchSample {
   uint64_t FileReadNanoseconds = 0U;
   uint64_t BackgroundFileReadCalls = 0U;
   uint64_t BackgroundFileReadNanoseconds = 0U;
+  // This picture's own cost (not running totals): the render thread busy
+  // with it, the GPU's newest measured picture and the swap call. They tell
+  // a "render" hitch made on the processor from one made on the GPU or in
+  // the wait for the display.
+  double RenderBusyMs = 0.0;
+  double GpuMs = 0.0;
+  double SwapMs = 0.0;
+  // Refreshes the host gave the guest and sound frames it delivered
+  // (running totals). In a long game frame they tell whether the sound
+  // went on (about three sound frames a refresh) or waited for the game.
+  uint64_t Refreshes = 0U;
+  uint64_t SoundFrames = 0U;
+};
+
+// A game frame with far fewer draws than the frames on either side of it:
+// one picture with part of the scene missing. The line tells a frame the
+// game sent short from one that was whole and lost on the way to the screen
+// (the counts are those the game sent), and whether it went to the usual
+// target, which a capture of the screen cannot tell.
+struct SceneFrameNote {
+  uint64_t Sequence = 0U;
+  uint32_t Draws = 0U;
+  uint32_t Fills = 0U;
+  uint32_t Transfers = 0U;
+  uint32_t InputAddress = 0U;
+  uint32_t OutputAddress = 0U;
+  // Game frames finished before this one and never shown.
+  uint32_t Superseded = 0U;
+};
+
+class ThinFrameWatch {
+public:
+  // Frames with fewer draws than this on both sides are not a scene.
+  static constexpr uint32_t kMinDraws = 40U;
+
+  // The next shown game frame. Returns a line when the one before it had
+  // less than 60% of the draws of both its neighbours.
+  std::optional<std::string> Observe(const SceneFrameNote &frame) {
+    std::optional<std::string> line;
+    if (mCount == 2U) {
+      const SceneFrameNote &before = mHistory[0];
+      const SceneFrameNote &thin = mHistory[1];
+      const uint32_t around = before.Draws < frame.Draws ? before.Draws : frame.Draws;
+      if (around >= kMinDraws && static_cast<uint64_t>(thin.Draws) * 10U < static_cast<uint64_t>(around) * 6U) {
+        char text[384];
+        std::snprintf(text, sizeof(text),
+                      "thin_frame seq=%llu draws=%u/%u/%u fills=%u/%u/%u transfers=%u/%u/%u "
+                      "in=%08x/%08x/%08x out=%08x/%08x/%08x superseded=%u/%u/%u\n",
+                      static_cast<unsigned long long>(thin.Sequence), before.Draws, thin.Draws, frame.Draws,
+                      before.Fills, thin.Fills, frame.Fills, before.Transfers, thin.Transfers, frame.Transfers,
+                      before.InputAddress, thin.InputAddress, frame.InputAddress, before.OutputAddress,
+                      thin.OutputAddress, frame.OutputAddress, before.Superseded, thin.Superseded,
+                      frame.Superseded);
+        line.emplace(text);
+        ++mTotal;
+      }
+      mHistory[0] = mHistory[1];
+      mHistory[1] = frame;
+    } else {
+      mHistory[mCount++] = frame;
+    }
+    return line;
+  }
+
+  uint64_t Total() const { return mTotal; }
+
+private:
+  std::array<SceneFrameNote, 2U> mHistory{};
+  uint8_t mCount = 0U;
+  uint64_t mTotal = 0U;
 };
 
 class HitchRecorder {
@@ -97,10 +167,12 @@ public:
                       hasStage
                           ? "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
                             "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
-                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f stage=%s\n"
+                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f "
+                            "rt_ms=%.1f gpu_ms=%.1f swap_ms=%.1f vblanks=%llu snd=%llu stage=%s\n"
                           : "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
                             "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
-                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f\n",
+                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f "
+                            "rt_ms=%.1f gpu_ms=%.1f swap_ms=%.1f vblanks=%llu snd=%llu\n",
                       static_cast<unsigned long long>(hostFrame), nowSeconds, dtMs,
                       dtMs - targetMs, HitchCauseName(cause), sample.GuestMs,
                       sample.GameBusyMs, static_cast<unsigned long long>(textures),
@@ -117,6 +189,9 @@ public:
                           grown(sample.BackgroundFileReadCalls, mPrevious.BackgroundFileReadCalls)),
                       grown(sample.BackgroundFileReadNanoseconds, mPrevious.BackgroundFileReadNanoseconds) /
                           1.0e6,
+                      sample.RenderBusyMs, sample.GpuMs, sample.SwapMs,
+                      static_cast<unsigned long long>(grown(sample.Refreshes, mPrevious.Refreshes)),
+                      static_cast<unsigned long long>(grown(sample.SoundFrames, mPrevious.SoundFrames)),
                       hasStage ? sample.StageName : "");
         line.emplace(text);
       }

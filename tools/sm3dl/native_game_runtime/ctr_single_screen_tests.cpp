@@ -5372,10 +5372,18 @@ void TestCtrWidescreenFilter() {
         Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "tx clear top xfer");
         Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "tx clear top lower xfer");
         (void)queue.TakePendingBatch();
-        auto dimScrim = makeUpperPerspDepthless(0.0F, 0.0F, 400.0F, 240.0F);
-        dimScrim.Registers[0x100U] = 0x100U; // blend enabled
-        dimScrim.Registers[0x101U] = 0x00500000U; // non-zero dst RGB blend factor
-        Require(dlgTxFilter.SubmitDrawPacket(dimScrim), "modal dim scrim");
+        // A blended full-screen quad through a stereo (perspective)
+        // projection, as layout fades and dims are drawn. A packet's
+        // vertices are written when it is made: make it right before use.
+        const auto makeDimScrim = [&]() {
+            auto pkt = makePacket(-1.0F, -1.0F, 1.0F, 1.0F, true, 400U, true);
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+            pkt.Registers[0x107U] = 0x1F40U;
+            pkt.Registers[0x100U] = 0x100U; // blend enabled
+            pkt.Registers[0x101U] = 0x00500000U; // non-zero dst RGB blend factor
+            return pkt;
+        };
+        Require(dlgTxFilter.SubmitDrawPacket(makeDimScrim()), "modal dim scrim");
         Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(60.0F, 42.0F, 340.0F, 56.0F)), "modal top border");
         Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(50.0F, 56.0F, 350.0F, 148.0F)), "modal body");
         Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(60.0F, 148.0F, 340.0F, 162.0F)), "modal bottom border");
@@ -5392,7 +5400,7 @@ void TestCtrWidescreenFilter() {
         (void)queue.TakePendingBatch();
         const uint64_t txCountBeforeBand = dlgTxFilter.Stats().TransformedUpperDialogDraws;
         for (int frame = 0; frame < 2; ++frame) {
-            Require(dlgTxFilter.SubmitDrawPacket(dimScrim), "band dim quad");
+            Require(dlgTxFilter.SubmitDrawPacket(makeDimScrim()), "band dim quad");
             Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(4.0F, 162.0F, 396.0F, 236.0F)), "band box");
             Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 170.0F, 360.0F, 230.0F)), "band inner");
             Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(42.0F, 206.0F, 66.0F, 226.0F)), "band glyph");
@@ -5403,6 +5411,74 @@ void TestCtrWidescreenFilter() {
         Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountBeforeBand + 6U &&
                     !dlgTxFilter.UpperCenterModalActive(),
                 "a screen-wide dialogue box over a blended full-screen quad must still transform");
+
+        // A bar that was held in place under a scrim does not shrink what
+        // is drawn in its area the frame after it goes (a loading icon).
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "held clear xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "held clear lower xfer");
+        (void)queue.TakePendingBatch();
+        const uint64_t txCountBeforeHeld = dlgTxFilter.Stats().TransformedUpperDialogDraws;
+        Require(dlgTxFilter.SubmitDrawPacket(makeDimScrim()), "held dim quad");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(50.0F, 170.0F, 350.0F, 236.0F)), "held bar");
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "held upper xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "held lower xfer");
+        Require(dlgTxFilter.UpperBottomDialogActive(), "the bar counts as a box along the bottom");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 190.0F, 390.0F, 235.0F)), "icon after bar");
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "icon upper xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "icon lower xfer");
+        (void)queue.TakePendingBatch();
+        Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountBeforeHeld,
+                "what follows a bar that was held in place must not be transformed");
+        // A box that was free to move still carries over to the next frame.
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "carry clear xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "carry clear lower xfer");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(50.0F, 170.0F, 350.0F, 236.0F)), "free box");
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "free upper xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "free lower xfer");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 190.0F, 390.0F, 235.0F)), "arrow after box");
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "arrow upper xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "arrow lower xfer");
+        (void)queue.TakePendingBatch();
+        Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountBeforeHeld + 2U,
+                "a box that was free to move carries over to the frame after it");
+
+        // While the lower screen is a menu of its own (it fits an AutoModal
+        // rule), a screen-wide bar over the scrim belongs to that menu.
+        std::array<CtrTitleProfile::LowerScreenAutoModeRule, 1> menuRules{};
+        menuRules[0].Action = LowerScreenAutoAction::AutoModal;
+        menuRules[0].MinTexturedDraws = 9U;
+        menuRules[0].EnterStreak = 4U;
+        menuRules[0].ExitStreak = 12U;
+        dlgTxFilter.SetLowerAutoModeRules(menuRules.data(), menuRules.size());
+        const auto menuFrame = [&](bool lowerMenu) {
+            Require(dlgTxFilter.SubmitDrawPacket(makeDimScrim()), "menu dim quad");
+            Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(4.0F, 162.0F, 396.0F, 236.0F)), "menu bar");
+            Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(42.0F, 206.0F, 66.0F, 226.0F)), "menu bar text");
+            Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "menu upper xfer");
+            for (int d = 0; lowerMenu && d < 10; ++d) {
+                Require(dlgTxFilter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 120.0F, 60.0F)), "menu lower draw");
+            }
+            Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "menu lower xfer");
+            (void)queue.TakePendingBatch();
+        };
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "menu clear xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "menu clear lower xfer");
+        menuFrame(true);
+        const uint64_t txCountBeforeMenu = dlgTxFilter.Stats().TransformedUpperDialogDraws;
+        for (int f = 0; f < 4; ++f) {
+            menuFrame(true);
+        }
+        Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountBeforeMenu,
+                "a bar along the bottom of a lower-screen menu is not a dialogue");
+        // Back in play (the lower screen no longer a menu), it is one again.
+        for (int f = 0; f < 14; ++f) {
+            menuFrame(false);
+        }
+        const uint64_t txCountAfterMenu = dlgTxFilter.Stats().TransformedUpperDialogDraws;
+        menuFrame(false);
+        Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountAfterMenu + 2U,
+                "once the lower-screen menu is gone the screen-wide box is a dialogue again");
+        dlgTxFilter.SetLowerAutoModeRules(nullptr, 0U);
     }
 
     // Verify LowerHudRegion::CountsForHudPresence / RequireHudPresence,

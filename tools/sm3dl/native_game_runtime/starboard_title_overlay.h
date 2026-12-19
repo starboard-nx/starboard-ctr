@@ -298,7 +298,22 @@ class TitleOverlayCanvas {
     static constexpr size_t kMaxScreenRegions = 2U;
 };
 
-// All three callbacks run on the host's frame thread. Guest memory is not
+// The lower screen's picture, as screen regions show it.
+enum class TitleOverlayLowerPicture : uint8_t {
+    // Brought up to date only in the frames something shows it.
+    AsShown,
+    // Brought up to date every frame, shown or not, so that a hold that
+    // starts while the overlay is away has a picture from before.
+    Fresh,
+    // Stays as it was: screen regions go on showing the picture from
+    // before, while the guest has something on its lower screen that the
+    // overlay does not show. It holds only while the runtime shows the
+    // lower screen nowhere else, and the picture kept is at most two guest
+    // frames older than the first one left out.
+    Held,
+};
+
+// The callbacks run on the host's frame thread. Guest memory is not
 // theirs to touch: a provider reads and writes guest state from the title's
 // own game-thread callback and hands it over itself.
 struct TitleNativeOverlayProvider {
@@ -311,6 +326,10 @@ struct TitleNativeOverlayProvider {
 
     // Whether Draw has anything to show this frame (null: always).
     bool (*Visible)() noexcept = nullptr;
+
+    // What happens to the lower screen's picture this frame (null:
+    // AsShown). See TitleOverlayLowerPicture.
+    TitleOverlayLowerPicture (*LowerPicture)() noexcept = nullptr;
 
     [[nodiscard]] constexpr bool Enabled() const noexcept {
         return HandleInput != nullptr && Draw != nullptr;

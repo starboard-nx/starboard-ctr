@@ -9139,9 +9139,11 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
                         outerRadius + rim + s2 * 0.5F);
         drawOutsideRing(pMin, pMax, rim, s3, std::min(1.5F, rim), ScaleAlpha(theme.Shadow, 0.64F * ease),
                         outerRadius + rim + s3 * 0.5F);
-        drawOutsideRing(pMin, pMax, accent, rim, 0.0F, ScaleAlpha(theme.Rim, ease),
+        drawOutsideRing(pMin, pMax, accent, rim, 0.0F,
+                        spec.DarkRim ? ScaleAlpha(theme.Shadow, 0.80F * ease) : ScaleAlpha(theme.Rim, ease),
                         outerRadius + rim * 0.5F);
-        drawOutsideRing(pMin, pMax, 0.0F, accent, 0.0F, ScaleAlpha(theme.SelectRim, ease),
+        drawOutsideRing(pMin, pMax, 0.0F, accent, 0.0F,
+                        spec.DarkRim ? ScaleAlpha(theme.Shadow, 0.90F * ease) : ScaleAlpha(theme.SelectRim, ease),
                         std::max(2.0F, outerRadius * 0.5F));
     }
 
