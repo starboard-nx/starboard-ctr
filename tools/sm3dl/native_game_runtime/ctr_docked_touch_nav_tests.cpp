@@ -213,19 +213,34 @@ void TestFileSelectNavigation() {
                 "activation should consume stick and advance pulse");
     }
 
-    // 3. Up moves across empty slot 1 directly to populated slot 0 (edge-triggered)
-    //    with zero synthetic D-pad pulses (no double SFX, no self-moving native UI).
+    // 3. Up/Down in [i] stays 1:1 in lockstep with the native row by forwarding
+    //    the player's real Up/Down press directly (zero synthetic injection):
+    //    moving onto an empty adjacent row smoothly exits [i] onto that row,
+    //    while moving between populated adjacent rows advances both [i] and native.
     {
-        InputFrame input;
-        input.Hid.Buttons = Mask(Button::DpadUp);
-        Require(!nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, input), "Up should not tap");
-        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot0,
-                "Up from slot 2 should skip empty slot 1 and land on slot 0");
-        Require(nav.DesiredNativeFileSlot() == 0 &&
-                    (input.Hid.Buttons & Mask(Button::DpadUp)) == 0U,
-                "Up from slot 2 must consume DpadUp without emitting synthetic guest steps");
+        const auto placedAll = MakeFileSelectPlaced({true, true, true}, /*highlightedSlot=*/2);
+        InputFrame upPop;
+        upPop.Hid.Buttons = Mask(Button::DpadUp);
+        Require(!nav.Update(CtrSingleScreenScene::FileSelect, placedAll, 1.0F, upPop), "Up should not tap");
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot1 &&
+                    nav.DesiredNativeFileSlot() == 1 &&
+                    (upPop.Hid.Buttons & Mask(Button::DpadUp)) != 0U,
+                "Up onto populated adjacent slot 1 must move [i] and forward real DpadUp");
 
-        const auto placedSlot0 = MakeFileSelectPlaced({true, false, true}, /*highlightedSlot=*/0);
+        InputFrame relUp1;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedAll, 1.0F, relUp1);
+
+        InputFrame upPop0;
+        upPop0.Hid.Buttons = Mask(Button::DpadUp);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedAll, 1.0F, upPop0);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot0 &&
+                    (upPop0.Hid.Buttons & Mask(Button::DpadUp)) != 0U,
+                "Up onto populated slot 0 must move [i] to slot 0");
+
+        InputFrame relUp0;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedAll, 1.0F, relUp0);
+
+        const auto placedSlot0 = MakeFileSelectPlaced({true, true, true}, /*highlightedSlot=*/0);
         InputFrame clampedUp;
         clampedUp.Hid.Buttons = Mask(Button::DpadUp);
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placedSlot0, 1.0F, clampedUp);
@@ -233,12 +248,22 @@ void TestFileSelectNavigation() {
                     (clampedUp.Hid.Buttons & Mask(Button::DpadUp)) == 0U,
                 "clamped Up must stay on slot 0 and be consumed");
 
-        InputFrame pressDown;
-        pressDown.Hid.CirclePadY = -120;
-        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedSlot0, 1.0F, pressDown);
-        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2 && pressDown.Hid.CirclePadY == 0 &&
-                    (pressDown.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
-                "stick Down should move to slot 2 and consume stick with zero synthetic D-pad steps");
+        InputFrame pressDown1;
+        pressDown1.Hid.CirclePadY = -120;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedSlot0, 1.0F, pressDown1);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot1 && pressDown1.Hid.CirclePadY == 0 &&
+                    (pressDown1.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
+                "stick Down onto populated slot 1 must move [i] to slot 1 and forward DpadDown");
+
+        InputFrame relDown1;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedAll, 1.0F, relDown1);
+
+        InputFrame pressDown2;
+        pressDown2.Hid.CirclePadY = -120;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedAll, 1.0F, pressDown2);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2 &&
+                    (pressDown2.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
+                "stick Down onto populated slot 2 must move [i] to slot 2");
     }
 
     // 4. A triggers a 3-refresh synthetic touch at (24, slot2CenterY) and consumes A.
@@ -301,20 +326,30 @@ void TestFileSelectNavigation() {
                 "subsequent B press while inactive must reach the game");
     }
 
-    // 6. Bracket on empty slot falls back to first populated slot; Right also exits cleanly.
+    // 6. Bracket on empty slot does NOT jump out of sync onto another slot's [i];
+    //    populated slot enters [i] and Right exits cleanly with residual swallow.
     {
         const auto placedEmptyCursor = MakeFileSelectPlaced({false, true, true}, /*highlightedSlot=*/0);
         InputFrame idle;
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, idle);
+        InputFrame pressLeftEmpty;
+        pressLeftEmpty.Hid.Buttons = Mask(Button::DpadLeft);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, pressLeftEmpty);
+        Require(!nav.ActiveFocusRect().has_value(),
+                "Left on an empty NEW GAME slot must not jump out of sync onto another slot's [i]");
+
+        const auto placedPopCursor = MakeFileSelectPlaced({false, true, true}, /*highlightedSlot=*/1);
+        InputFrame releaseLeft;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedPopCursor, 1.0F, releaseLeft);
         InputFrame pressLeft;
         pressLeft.Hid.Buttons = Mask(Button::DpadLeft);
-        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, pressLeft);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedPopCursor, 1.0F, pressLeft);
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot1,
-                "empty highlighted slot must fall back to first populated slot (slot 1)");
+                "Left on populated slot 1 must focus FileSlot1");
 
         InputFrame pressRight;
         pressRight.Hid.Buttons = Mask(Button::DpadRight);
-        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, pressRight);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedPopCursor, 1.0F, pressRight);
         Require(!nav.ActiveFocusRect().has_value() && (pressRight.Hid.Buttons & Mask(Button::DpadRight)) == 0U,
                 "Right must exit FileSelect focus cleanly");
 
@@ -323,17 +358,17 @@ void TestFileSelectNavigation() {
         heldRight.Hid.Buttons = Mask(Button::DpadRight);
         heldRight.Hid.CirclePadX = 55;
         heldRight.Hid.CirclePadY = -45;
-        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, heldRight);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedPopCursor, 1.0F, heldRight);
         Require((heldRight.Hid.Buttons & Mask(Button::DpadRight)) == 0U &&
                     heldRight.Hid.CirclePadX == 0 && heldRight.Hid.CirclePadY == 0,
                 "held directions after Right-exit must be swallowed until release");
 
         InputFrame releaseDir;
-        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, releaseDir);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedPopCursor, 1.0F, releaseDir);
 
         InputFrame afterReleaseDown;
         afterReleaseDown.Hid.Buttons = Mask(Button::DpadDown);
-        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedEmptyCursor, 1.0F, afterReleaseDown);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedPopCursor, 1.0F, afterReleaseDown);
         Require((afterReleaseDown.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
                 "normal FileSelect directions must resume after Right-exit release");
     }
@@ -1098,28 +1133,16 @@ void TestFileSelectRowAlignmentAndTouchSync() {
                     Near(slot0Focus.Right, centeredIcon0.Right) && Near(slot0Focus.Bottom, centeredIcon0.Bottom),
                 "FileSlot0 focus rect must be dead-centered with (0, 0) lower-screen offset");
 
-        // Save A -> Left -> Down (skipping empty Save B -> Save C):
-        // moves maroon focus directly to FileSlot2 with ZERO synthetic D-pad pulses
-        // (no double SFX, no self-moving native highlight).
+        // Save A -> Left -> Down onto empty Save B: forwards real Down and cleanly
+        // exits [i] onto native Save B so [i] and native row never desync!
         InputFrame pressDown;
         pressDown.Hid.Buttons = Mask(Button::DpadDown);
         Require(!nav.Update(CtrSingleScreenScene::FileSelect, placedSparseA, 1.0F, pressDown),
                 "Down in [i] column must not inject touch");
-        Require(nav.Active() && nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2 &&
-                    nav.DesiredNativeFileSlot() == 2 &&
-                    (pressDown.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
-                "Down from Save A across empty Save B must focus FileSlot2 with zero synthetic D-pad pulses");
-
-        // Pressing Right exits [i] focus immediately on frame 0 with ZERO delayed steps!
-        InputFrame pressRight;
-        pressRight.Hid.Buttons = Mask(Button::DpadRight);
-        Require(!nav.Update(CtrSingleScreenScene::FileSelect, placedSparseC, 1.0F, pressRight),
-                "Right exit must not inject synthetic touch");
         Require(!nav.Active() &&
-                    (pressRight.Hid.Buttons & Mask(Button::DpadRight)) == 0U &&
-                    (pressRight.Hid.Buttons & Mask(Button::DpadDown)) == 0U &&
-                    (pressRight.Hid.Buttons & Mask(Button::DpadUp)) == 0U,
-                "Right must exit instantaneously on frame 0 with zero delayed steps");
+                    nav.DesiredNativeFileSlot() == 1 &&
+                    (pressDown.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
+                "Down from Save A onto empty Save B must forward real Down and exit onto native Save B");
 
         // Diagonal Up-Left while on native File Select (e.g. empty Save B -> Up+Left)
         // must let Up pass cleanly to the native list instead of jumping out of sync into [i].
@@ -1132,15 +1155,17 @@ void TestFileSelectRowAlignmentAndTouchSync() {
         Require(!nav.Active() && (diagUpLeft.Hid.Buttons & Mask(Button::DpadUp)) != 0U,
                 "diagonal Up+Left on native File Select must preserve Up without hijacking [i]");
 
-        // Pressing A on FileSlot2 -> FileInfo -> B (Back) -> FileSelect must restore
-        // focus onto FileSlot2 instead of jumping elsewhere!
+        // Pressing A on FileSlot2 -> FileInfo -> B (Back) -> FileSelect must keep
+        // native FileSelect cursor suppressed throughout FileInfo and restore
+        // focus onto FileSlot2 with zero 1-frame maroon flash on the save row!
         InputFrame relDiag;
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placedSaveC, 1.0F, relDiag);
         InputFrame enterLeftC;
         enterLeftC.Hid.Buttons = Mask(Button::DpadLeft);
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placedSaveC, 1.0F, enterLeftC);
-        Require(nav.Active() && nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2,
-                "Save C -> Left must focus FileSlot2");
+        Require(nav.Active() && nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2 &&
+                    nav.ShouldSuppressFileSelectCursor(),
+                "Save C -> Left must focus FileSlot2 and suppress native cursor");
         InputFrame pressAEdit;
         pressAEdit.Hid.Buttons = Mask(Button::A);
         Require(nav.Update(CtrSingleScreenScene::FileSelect, placedSaveC, 1.0F, pressAEdit),
@@ -1149,15 +1174,20 @@ void TestFileSelectRowAlignmentAndTouchSync() {
         for (int i = 0; i < 4; ++i) {
             InputFrame idleInfo;
             (void)nav.Update(CtrSingleScreenScene::FileInfo, infoCard, 1.0F, idleInfo);
+            Require(nav.ShouldSuppressFileSelectCursor(),
+                    "native FileSelect cursor must stay suppressed while FileInfo is open from [i]");
         }
         InputFrame pressBack;
         pressBack.Hid.Buttons = Mask(Button::B);
         Require(nav.Update(CtrSingleScreenScene::FileInfo, infoCard, 1.0F, pressBack),
                 "B in FileInfo must tap Back");
+        Require(nav.ShouldSuppressFileSelectCursor(),
+                "native FileSelect cursor must stay suppressed on B-exit before FileSelect resumes");
         InputFrame returnedSelect;
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placedSaveA, 1.0F, returnedSelect);
-        Require(nav.Active() && nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2,
-                "returning from FileInfo via Back must restore focus to the edited FileSlot2");
+        Require(nav.Active() && nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2 &&
+                    nav.ShouldSuppressFileSelectCursor(),
+                "returning from FileInfo via Back must restore focus to FileSlot2 with zero flash");
     }
 
     // 2. Touchscreen tap sync + drag-off cancellation on FileSelect & FileInfo.

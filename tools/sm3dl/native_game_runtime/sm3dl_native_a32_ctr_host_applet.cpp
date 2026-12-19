@@ -331,6 +331,7 @@ void NativeA32CtrHostServices::CompleteMiiSelector(
         PutBe32(miiResult, 0x04U, 0U);           // is_guest_mii_selected
         PutBe32(miiResult, 0x08U, 0xFFFFFFFFU);  // selected_guest_mii_index
     } else if (chosenCfsd != nullptr) {
+        StarboardCtr::MiiBridge::NoteSelectorMiiChosen(*chosenCfsd);
         PutBe32(miiResult, 0x00U, 0U);           // return_code: Mii chosen
         PutBe32(miiResult, 0x04U, 0U);           // is_guest_mii_selected
         PutBe32(miiResult, 0x08U, 0xFFFFFFFFU);  // selected_guest_mii_index

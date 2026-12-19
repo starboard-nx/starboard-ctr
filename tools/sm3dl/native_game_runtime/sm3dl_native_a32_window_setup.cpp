@@ -1507,6 +1507,8 @@ void NativeA32WindowSession::Setup() {
     if (!throughputRepeatable) {
       StarboardCtr::MiiBridge::Refresh();
     }
+    Fast::Deko3d::SetDirectRttPortraitOverride(
+        &StarboardCtr::MiiBridge::ResolveDirectRttPortrait);
 #else
     StarboardCtr::MiiBridge::Refresh();
 #endif

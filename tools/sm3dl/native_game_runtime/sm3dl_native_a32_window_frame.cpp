@@ -1923,9 +1923,7 @@ bool NativeA32WindowSession::RunFrame() {
     singleScreenComposerStorage->SetHudScale(hudScaleNow);
     singleScreenComposerStorage->SetHideHud(hideHudNow);
     singleScreenComposerStorage->SetSuppressFileSelectCursor(
-        dockedTouchNav.Active() &&
-        singleScreenComposerStorage->Scene() ==
-            Sm3dlNativeGame::CtrSingleScreenScene::FileSelect);
+        dockedTouchNav.ShouldSuppressFileSelectCursor());
   }
   if (widescreenFilterStorage.has_value()) {
     widescreenFilterStorage->SetHudScale(hudScaleNow);
@@ -2577,6 +2575,12 @@ bool NativeA32WindowSession::RunFrame() {
                          lowerScreenCenteredOverlay ? &activeOverlayLayoutPre : nullptr,
                          upperScreenLogicalW,
                          upperScreenLogicalH);
+  if (Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
+    using Button = Sm3dlNativeGame::NativeA32HidButton;
+    physicalInputFrame.Hid.Buttons &=
+        ~(Sm3dlNativeGame::NativeA32HidButtonMask(Button::L) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Button::R));
+  }
   if (guestRefreshesDue == 0U && singleScreenComposerStorage.has_value() &&
       !hostGuiVisible && !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput()) {
     const auto touchScene = singleScreenComposerStorage->Scene();
@@ -2590,8 +2594,7 @@ bool NativeA32WindowSession::RunFrame() {
           physicalInputFrame.Hid.TouchX,
           physicalInputFrame.Hid.TouchY);
       singleScreenComposerStorage->SetSuppressFileSelectCursor(
-          dockedTouchNav.Active() &&
-          touchScene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect);
+          dockedTouchNav.ShouldSuppressFileSelectCursor());
     }
   }
   if (auto miiResult = Sm3dlNativeGame::SettingsMenuRuntime::ConsumeMiiPickerResult();
@@ -4983,6 +4986,12 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
   if (mirrorZlZr) {
     Sm3dlNativeGame::MirrorZlZrToShoulders(inputFrame);
   }
+  if (Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
+    using Button = Sm3dlNativeGame::NativeA32HidButton;
+    inputFrame.Hid.Buttons &=
+        ~(Sm3dlNativeGame::NativeA32HidButtonMask(Button::L) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Button::R));
+  }
   // Title demo parallax: the 3D slider at 1 while the title is shown, so the
   // game draws its right-eye pass with a stereo offset (ctr_single_screen.h).
   // The game takes the slider when a scene sets up its camera, and the title
@@ -5049,8 +5058,7 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
           0.0F, true);
     }
     singleScreenComposerStorage->SetSuppressFileSelectCursor(
-        dockedTouchNav.Active() &&
-        scene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect);
+        dockedTouchNav.ShouldSuppressFileSelectCursor());
   }
   // The right stick turns the camera in a level on titles that turn it with
   // D-pad left/right (ctr_title_profile.h). Switch: config/rstick_camera
@@ -5264,16 +5272,30 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       }
     }
   }
+  if (Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
+    using Button = Sm3dlNativeGame::NativeA32HidButton;
+    inputFrame.Hid.Buttons &=
+        ~(Sm3dlNativeGame::NativeA32HidButtonMask(Button::L) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Button::R));
+  }
   std::array<uint32_t, Sm3dlNativeGame::FifoEdgeExtractResult::kMaxSubFrameSamples>
       sanitizedSubFrame{};
   std::span<const uint32_t> subFrameSpan{};
   if (liveInputActive && edgeRuntime.SubFrameCount > 0U) {
     const size_t count =
         std::min(edgeRuntime.SubFrameCount, sanitizedSubFrame.size());
+    const bool suppressLrSub =
+        Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons();
+    const uint32_t suppressLrMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::L) |
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::R);
     for (size_t i = 0U; i < count; ++i) {
       uint32_t sub = edgeRuntime.SubFrameButtons[i];
       if (gStepInputTransform.MirrorZlZr) {
         sub = ApplyZlZrMirrorMask(sub);
+      }
+      if (suppressLrSub) {
+        sub &= ~suppressLrMask;
       }
       sub = (sub & ~gStepInputTransform.LockedBitsMask) |
             (inputFrame.Hid.Buttons & gStepInputTransform.LockedBitsMask);

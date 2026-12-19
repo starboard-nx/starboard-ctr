@@ -1499,6 +1499,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                     auto* journal = SaveJournal();
                     journal->RecoverOnce();
                     if (mConfig.BackupSaveDataOnOpen) journal->PrepareSessionBackup();
+                    StarboardCtr::MiiBridge::SyncSaveSlotMiisFromFile(
+                        mConfig.SaveDataDirectory / "GameData.bin");
                 }
             }
             if (openedSaveRoot) {
@@ -1589,8 +1591,30 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
             // ControlArchive on the save (SM3DL calls it when saving): commits
             // the journal's pending writes.
             if (archive != mArchives.end() && archive->Id == kFsSaveDataArchiveId) {
-                if (auto* journal = SaveJournal(); journal != nullptr && !journal->CommitAll())
-                    result = kFsBackendFailure;
+                if (auto* journal = SaveJournal(); journal != nullptr) {
+                    if (!journal->CommitAll()) {
+                        result = kFsBackendFailure;
+                    } else if (!mConfig.SaveDataDirectory.empty()) {
+                        const auto gameDataPath = mConfig.SaveDataDirectory / "GameData.bin";
+                        std::vector<uint8_t> mirrored;
+                        uint32_t readBytes = 0U;
+                        bool sinkErr = false;
+                        const auto sink = [](void* rawCtx, size_t dstOff,
+                                             std::span<const uint8_t> chunk) -> bool {
+                            auto* vec = static_cast<std::vector<uint8_t>*>(rawCtx);
+                            if (dstOff + chunk.size() > vec->size()) {
+                                vec->resize(dstOff + chunk.size());
+                            }
+                            std::memcpy(vec->data() + dstOff, chunk.data(), chunk.size());
+                            return true;
+                        };
+                        if (journal->ReadFile(gameDataPath, 0U, 65536U, sink, &mirrored, &readBytes, &sinkErr) &&
+                            readBytes > 0U) {
+                            StarboardCtr::MiiBridge::SyncSaveSlotMiisFromBytes(
+                                std::span<const uint8_t>(mirrored.data(), readBytes));
+                        }
+                    }
+                }
             }
             const bool outputInitialized =
                 result != kResultSuccess || outputSize == 0U ||

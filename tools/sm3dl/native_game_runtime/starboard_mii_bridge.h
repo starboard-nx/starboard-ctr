@@ -88,6 +88,7 @@ struct StarboardMiiEntry {
     std::string SourceTag; // "switch", "file", "default"
     std::string StableId;  // Deterministic hex ID persisted in config/mii
     std::array<uint8_t, kCtrMiiStoreSize> Cfsd{};
+    std::optional<SwitchCharInfoRaw> SwitchInfo;
 };
 
 // CRC-16/XMODEM (poly 0x1021, init 0, no reflection) used by 3DS Mii & CFL_DB.dat.
@@ -165,6 +166,21 @@ void SetDatabasePath(const std::filesystem::path& cflDbPath);
 // and refreshes the Mii list upon return. Returns false on non-Switch hosts or if
 // the applet could not be launched.
 [[nodiscard]] bool LaunchSwitchMiiEditor();
+
+// Tracks per-save-slot Miis parsed from SM3DL GameData.bin (slots 0..2 at
+// 0x2B90 + slot * 0x983, CRC-16 verified) and recent MiiSelector choices so
+// in-game 64x64 Mii portrait render targets can display clean-room rendered
+// Mii faces instead of the open-source archive's red-slash placeholder.
+void SyncSaveSlotMiisFromBytes(std::span<const uint8_t> gameDataBytes);
+void SyncSaveSlotMiisFromFile(const std::filesystem::path& gameDataPath);
+void NoteSelectorMiiChosen(const std::array<uint8_t, kCtrMiiStoreSize>& cfsd);
+[[nodiscard]] bool ResolveDirectRttPortrait(uint32_t colorAddress,
+                                            uint32_t sortedSlotIndex,
+                                            uint64_t writeSerial,
+                                            uint64_t cachedGeneration,
+                                            uint32_t* outSize,
+                                            uint64_t* outGeneration,
+                                            std::vector<uint8_t>* outRgba8);
 
 // Test helper: override loaded entries directly without touching Switch services.
 void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeIndex = 0U);

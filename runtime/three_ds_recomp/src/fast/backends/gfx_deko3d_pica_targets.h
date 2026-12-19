@@ -265,6 +265,8 @@ class PicaTargets {
         uint64_t TargetId = 0;
         uint64_t WriteSerial = 0;
         uint64_t LastUsedFrame = 0;
+        bool IsOverride = false;
+        uint64_t OverrideGeneration = 0;
     };
     void DestroyTarget(PicaTarget& target) noexcept;
     uint64_t RetireTarget(PicaTarget& target);

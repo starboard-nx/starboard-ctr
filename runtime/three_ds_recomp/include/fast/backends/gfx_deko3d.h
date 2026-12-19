@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct ImDrawData;
 
@@ -38,7 +39,28 @@ inline std::atomic<uint32_t>& SwapchainImageCountValue() noexcept {
     static std::atomic<uint32_t> count{3U};
     return count;
 }
+using DirectRttPortraitOverrideFn = bool (*)(uint32_t colorAddress,
+                                             uint32_t sortedSlotIndex,
+                                             uint64_t writeSerial,
+                                             uint64_t cachedGeneration,
+                                             uint32_t* outSize,
+                                             uint64_t* outGeneration,
+                                             std::vector<uint8_t>* outRgba8);
+inline std::atomic<DirectRttPortraitOverrideFn>& DirectRttPortraitOverrideSlot() noexcept {
+    static std::atomic<DirectRttPortraitOverrideFn> fn{nullptr};
+    return fn;
+}
 } // namespace detail
+
+using DirectRttPortraitOverrideFn = detail::DirectRttPortraitOverrideFn;
+
+inline void SetDirectRttPortraitOverride(DirectRttPortraitOverrideFn fn) noexcept {
+    detail::DirectRttPortraitOverrideSlot().store(fn, std::memory_order_release);
+}
+
+[[nodiscard]] inline DirectRttPortraitOverrideFn GetDirectRttPortraitOverride() noexcept {
+    return detail::DirectRttPortraitOverrideSlot().load(std::memory_order_acquire);
+}
 
 inline void SetLastTailFinishedBeforeSwap(bool finished) noexcept {
     detail::LastTailFinishedBeforeSwapFlag().store(finished, std::memory_order_release);

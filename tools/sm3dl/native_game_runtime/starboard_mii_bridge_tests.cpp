@@ -1,5 +1,6 @@
 // Unit tests for the Switch -> 3DS Mii bridge (starboard_mii_bridge.{h,cpp}).
 #include "starboard_mii_bridge.h"
+#include "starboard_mii_portrait.h"
 #include "sm3dl_native_a32_ctr_host_internal.h"
 
 #include <array>
@@ -293,6 +294,74 @@ void TestCharInfoStableIdAndDeduplication() {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void TestMiiPortraitRenderingAndDirectRttSync() {
+    auto sam = MakeSampleSwitchMii("sam", 0x31U);
+    sam.FavouriteColour = 0U; // Red
+    sam.FaceColour = 3U;      // Tan
+    sam.HairStyle = 87U;
+    sam.HairColour = 1U;
+    sam.EyeStyle = 49U;
+    sam.EyeColour = 5U;
+
+    auto dean = MakeSampleSwitchMii("dean", 0x77U);
+    dean.FavouriteColour = 9U; // Brown
+    dean.FaceColour = 0U;      // Pale
+    dean.HairStyle = 33U;
+    dean.HairColour = 6U;      // Blonde
+    dean.GlassesStyle = 2U;    // Rectangular glasses
+
+    const auto samSpec = StarboardCtr::DecodeMiiPortraitFromSwitch(sam);
+    const auto deanSpec = StarboardCtr::DecodeMiiPortraitFromSwitch(dean);
+    std::vector<uint8_t> samPx;
+    std::vector<uint8_t> deanPx;
+    StarboardCtr::RenderMiiPortraitRgba8(samSpec, 128U, /*transparentBg=*/true, samPx);
+    StarboardCtr::RenderMiiPortraitRgba8(deanSpec, 128U, /*transparentBg=*/true, deanPx);
+    Require(samPx.size() == 128U * 128U * 4U, "sam portrait is 128x128 RGBA8");
+    Require(deanPx.size() == 128U * 128U * 4U, "dean portrait is 128x128 RGBA8");
+    Require(samPx[3] == 0U, "transparentBg keeps top-left corner transparent");
+    Require(samPx[(64U * 128U + 64U) * 4U + 3U] == 255U, "face centre pixel is opaque");
+    Require(samPx != deanPx, "distinct Miis render distinct RGBA8 portraits");
+
+    // Verify GameData.bin save-slot parsing and instant selector override on writeSerial bump.
+    StarboardCtr::MiiBridge::ResetForTesting();
+    const auto samCfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(sam, 0U);
+    const auto deanCfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(dean, 1U);
+    StarboardCtr::StarboardMiiEntry eSam{"sam", "switch", "id_sam", samCfsd, sam};
+    StarboardCtr::StarboardMiiEntry eDean{"dean", "switch", "id_dean", deanCfsd, dean};
+    StarboardCtr::MiiBridge::SetEntriesForTesting({eSam, eDean}, 0U);
+
+    std::vector<uint8_t> fakeSave(0x480CU, 0U);
+    std::memcpy(fakeSave.data() + 0x2B90U, samCfsd.data(), samCfsd.size());
+    StarboardCtr::MiiBridge::SyncSaveSlotMiisFromBytes(fakeSave);
+
+    uint32_t outSize = 0U;
+    uint64_t gen0 = 0ULL;
+    std::vector<uint8_t> rgba0;
+    Require(StarboardCtr::MiiBridge::ResolveDirectRttPortrait(0x23502500U, 0U, 1U, 0ULL, &outSize, &gen0, &rgba0),
+            "slot 0 resolves portrait from GameData.bin");
+    Require(outSize == 128U && gen0 != 0ULL && rgba0.size() == 128U * 128U * 4U,
+            "slot 0 returns 128x128 RGBA8 pixels");
+
+    // Cached generation skips copying pixels.
+    std::vector<uint8_t> rgbaCached;
+    uint64_t genCached = 0ULL;
+    Require(StarboardCtr::MiiBridge::ResolveDirectRttPortrait(0x23502500U, 0U, 1U, gen0, &outSize, &genCached, &rgbaCached),
+            "cached slot 0 lookup succeeds");
+    Require(genCached == gen0 && rgbaCached.empty(),
+            "cached generation skips redundant pixel copy");
+
+    // Picking dean via MiiSelector immediately updates slot 0 on the next writeSerial bump.
+    StarboardCtr::MiiBridge::NoteSelectorMiiChosen(deanCfsd);
+    uint64_t gen1 = 0ULL;
+    std::vector<uint8_t> rgba1;
+    Require(StarboardCtr::MiiBridge::ResolveDirectRttPortrait(0x23502500U, 0U, 2U, gen0, &outSize, &gen1, &rgba1),
+            "slot 0 resolves newly chosen selector Mii on writeSerial bump");
+    Require(gen1 != gen0 && rgba1.size() == 128U * 128U * 4U && rgba1 != rgba0,
+            "selecting dean changes portrait generation and pixels immediately");
+
+    StarboardCtr::MiiBridge::ResetForTesting();
+}
+
 } // namespace
 
 int main() {
@@ -300,6 +369,7 @@ int main() {
     TestCflDatabaseSyncAndRoundTrip();
     TestDirectoryLoadingAndHostIntegration();
     TestCharInfoStableIdAndDeduplication();
+    TestMiiPortraitRenderingAndDirectRttSync();
     if (gFailures == 0) {
         std::printf("starboard_mii_bridge_tests: all passed\n");
     }

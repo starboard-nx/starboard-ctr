@@ -1148,9 +1148,115 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
     const uint32_t width = best->Extent.Width;
     const uint32_t height = best->Extent.Height;
     auto& snapshot = mDirectRttSnapshots[*bestKey];
-    const bool needsAlloc = !snapshot.Allocation.Valid() || snapshot.ImageSlot >= PicaResources::kMaxImages ||
+
+    // Optional clean-room portrait replacement for 64x64 Mii icon RTTs (replaces
+    // the open-source archive's red-slash placeholder without affecting gameplay).
+    if (bestKey->Width == 64U && bestKey->Height == 64U) {
+        if (const auto overrideFn = GetDirectRttPortraitOverride(); overrideFn != nullptr) {
+            std::vector<uint32_t> addrs64;
+            addrs64.reserve(4U);
+            for (const auto& [k, t] : mTargets) {
+                if (k.Width == 64U && k.Height == 64U && k.Namespace == bestKey->Namespace &&
+                    t.WriteSerial != 0U) {
+                    const uint32_t dist = (k.ColorAddress >= bestKey->ColorAddress)
+                                              ? (k.ColorAddress - bestKey->ColorAddress)
+                                              : (bestKey->ColorAddress - k.ColorAddress);
+                    if (dist <= 0x10000U &&
+                        std::find(addrs64.begin(), addrs64.end(), k.ColorAddress) == addrs64.end()) {
+                        addrs64.push_back(k.ColorAddress);
+                    }
+                }
+            }
+            std::sort(addrs64.begin(), addrs64.end());
+            uint32_t sortedSlot = 0U;
+            for (size_t i = 0U; i < addrs64.size(); ++i) {
+                if (addrs64[i] == bestKey->ColorAddress) {
+                    sortedSlot = static_cast<uint32_t>(i);
+                    break;
+                }
+            }
+            uint32_t overrideSize = 0U;
+            uint64_t overrideGen = 0ULL;
+            std::vector<uint8_t> overrideRgba;
+            const uint64_t cachedGen =
+                (snapshot.IsOverride && snapshot.Allocation.Valid() && snapshot.ImageSlot < PicaResources::kMaxImages)
+                    ? snapshot.OverrideGeneration
+                    : 0ULL;
+            if (overrideFn(bestKey->ColorAddress, sortedSlot, best->WriteSerial, cachedGen,
+                           &overrideSize, &overrideGen, &overrideRgba) &&
+                overrideSize > 0U && overrideGen != 0ULL) {
+                const bool needsAlloc = !snapshot.IsOverride || !snapshot.Allocation.Valid() ||
+                                        snapshot.ImageSlot >= PicaResources::kMaxImages ||
+                                        snapshot.Width != overrideSize || snapshot.Height != overrideSize;
+                if (needsAlloc) {
+                    if (snapshot.Allocation.Valid()) {
+                        mRetired.push_back({snapshot.Allocation, snapshot.ImageSlot, mFrame});
+                        snapshot.Allocation = {};
+                        snapshot.ImageSlot = PicaResources::kMaxImages;
+                    }
+                    // Plain uncompressed sampled RGBA8 image for dkCmdBufCopyBufferToImage.
+                    const DkImageLayout layout =
+                        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, 0U, overrideSize, overrideSize);
+                    const uint64_t bytes = dkImageLayoutGetSize(&layout);
+                    const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
+                    const uint32_t slot = mResources->AllocateImageSlot();
+                    PicaResources::ImageSlabBlock alloc;
+                    if (slot >= PicaResources::kMaxImages || bytes > 0x7FFFFFFFULL ||
+                        !(alloc = mResources->AllocateImageBlock(static_cast<uint32_t>(bytes), alignment,
+                                                                 "mii portrait rtt"))
+                             .Valid()) {
+                        if (slot < PicaResources::kMaxImages) {
+                            mResources->FreeImageSlot(slot);
+                        }
+                        ++mStats.Failures;
+                        return 0U;
+                    }
+                    snapshot.Allocation = alloc;
+                    snapshot.ImageSlot = slot;
+                    snapshot.Width = overrideSize;
+                    snapshot.Height = overrideSize;
+                    snapshot.TargetId = best->Id;
+                    snapshot.WriteSerial = best->WriteSerial;
+                    snapshot.IsOverride = true;
+                    snapshot.OverrideGeneration = 0ULL;
+                    dkImageInitialize(&snapshot.Image, &layout, snapshot.Allocation.Memory,
+                                      snapshot.Allocation.Offset());
+                    dkImageViewDefaults(&snapshot.View, &snapshot.Image);
+                    mResources->WriteImageDescriptor(slot, snapshot.Image, /*opaqueAlpha=*/false);
+                }
+                const uint64_t uploadBytes = static_cast<uint64_t>(overrideSize) * overrideSize * 4ULL;
+                if (snapshot.OverrideGeneration != overrideGen && overrideRgba.size() >= uploadBytes &&
+                    uploadBytes <= UINT32_MAX) {
+                    const StreamSpan staging = mDevice->Stream(static_cast<uint32_t>(uploadBytes), 16U);
+                    if (staging.Cpu != nullptr) {
+                        std::memcpy(staging.Cpu, overrideRgba.data(), static_cast<size_t>(uploadBytes));
+                        DkCmdBuf cmd = mDevice->Cmd();
+                        const DkCopyBuf copyBuf = {staging.Gpu, 0U, 0U};
+                        const DkImageRect dstRect = {0U, 0U, 0U, overrideSize, overrideSize, 1U};
+                        dkCmdBufCopyBufferToImage(cmd, &copyBuf, &snapshot.View, &dstRect, 0);
+                        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+                        snapshot.OverrideGeneration = overrideGen;
+                        snapshot.TargetId = best->Id;
+                        snapshot.WriteSerial = best->WriteSerial;
+                    }
+                }
+                snapshot.LastUsedFrame = mFrame;
+                PicaSamplerKey linearKey = MakePicaSamplerKey(texture, 1U);
+                linearKey.MagLinear = true;
+                linearKey.MinLinear = true;
+                const uint32_t samplerSlot = mResources->SamplerSlot(linearKey);
+                return dkMakeTextureHandle(snapshot.ImageSlot, samplerSlot);
+            }
+        }
+    }
+
+    const bool needsAlloc = snapshot.IsOverride || !snapshot.Allocation.Valid() ||
+                            snapshot.ImageSlot >= PicaResources::kMaxImages ||
                             snapshot.Width != width || snapshot.Height != height;
     if (needsAlloc) {
+        snapshot.IsOverride = false;
+        snapshot.OverrideGeneration = 0ULL;
         if (snapshot.Allocation.Valid()) {
             mRetired.push_back({snapshot.Allocation, snapshot.ImageSlot, mFrame});
             snapshot.Allocation = {};

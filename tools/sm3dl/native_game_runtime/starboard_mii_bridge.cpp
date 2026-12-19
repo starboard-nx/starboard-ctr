@@ -1,5 +1,6 @@
 #include "sm3dl_hang_watchdog.h"
 #include "starboard_mii_bridge.h"
+#include "starboard_mii_portrait.h"
 #include "starboard_title_hooks.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -238,6 +240,19 @@ struct MiiRuntimeState {
     std::filesystem::path KnownCflDbPath;
     bool Refreshed = false;
     bool TestingOverride = false;
+
+    // In-game 64x64 portrait replacement state (Save Slots 0..2 + recent selector pick).
+    struct SlotPortraitMii {
+        bool Valid = false;
+        std::array<uint8_t, kCtrMiiStoreSize> Cfsd{};
+        uint64_t Hash = 0ULL;
+    };
+    std::array<SlotPortraitMii, 3> SaveSlots{};
+    bool HasPendingSelectorPick = false;
+    std::array<uint8_t, kCtrMiiStoreSize> PendingSelectorCfsd{};
+    std::map<uint32_t, uint64_t> LastTargetWriteSerial;
+    std::map<uint32_t, SlotPortraitMii> DirectTargetOverride;
+    std::map<uint64_t, std::vector<uint8_t>> RenderedPortraitCache;
 };
 
 MiiRuntimeState& State() noexcept {
@@ -295,6 +310,7 @@ std::vector<StarboardMiiEntry> ReadSwitchDatabaseMiis(MiiSourceFlag flag,
                     std::memcpy(&raw, &infos[i], sizeof(raw));
                     StarboardMiiEntry entry;
                     entry.SourceTag = std::string(sourceTag);
+                    entry.SwitchInfo = raw;
                     entry.Cfsd = ConvertSwitchCharInfoToCtrMii(raw, static_cast<uint8_t>(i));
                     entry.DisplayName = SanitiseDisplayName(
                         ExtractCtrMiiNameUtf8(entry.Cfsd), "Switch Mii");
@@ -517,6 +533,7 @@ std::vector<StarboardMiiEntry> LoadMiisFromBytes(
         std::memcpy(&raw, bytes.data(), sizeof(raw));
         StarboardMiiEntry entry;
         entry.SourceTag = std::string(sourceTag);
+        entry.SwitchInfo = raw;
         entry.Cfsd = ConvertSwitchCharInfoToCtrMii(raw, 0U);
         entry.DisplayName = SanitiseDisplayName(
             ExtractCtrMiiNameUtf8(entry.Cfsd), fallbackName);
@@ -829,6 +846,169 @@ bool LaunchSwitchMiiEditor() {
 #endif
 }
 
+namespace {
+
+constexpr size_t kSm3dlGameDataMiiSlot0Offset = 0x2B90U;
+constexpr size_t kSm3dlGameDataMiiSlotStride = 0x0983U;
+constexpr uint32_t kInGameMiiPortraitSize = 128U;
+
+uint64_t CfsdPortraitKey(const std::array<uint8_t, kCtrMiiStoreSize>& cfsd) noexcept {
+    // Hash facial feature bytes + shirt/gender + Mii ID + name (ignore slot byte 0x02).
+    uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&](size_t off, size_t len) noexcept {
+        for (size_t i = 0U; i < len; ++i) {
+            h ^= static_cast<uint64_t>(cfsd[off + i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    mix(0x0CU, 4U);  // Mii ID
+    mix(0x18U, 22U); // details + name
+    mix(0x30U, 24U); // face, hair, eyes, brows, nose, mouth, beard, glasses, mole
+    return h != 0ULL ? h : 1ULL;
+}
+
+MiiPortraitSpec ResolveSpecLocked(const MiiRuntimeState& st,
+                                  const std::array<uint8_t, kCtrMiiStoreSize>& cfsd) noexcept {
+    // If this 3DS CFSD corresponds to one of the loaded Switch Miis (same Mii ID
+    // and name), decode from its lossless SwitchCharInfoRaw for full 100-colour fidelity.
+    for (const auto& entry : st.Entries) {
+        if (!entry.SwitchInfo.has_value()) continue;
+        if (std::memcmp(entry.Cfsd.data() + 0x0CU, cfsd.data() + 0x0CU, 4U) == 0 &&
+            std::memcmp(entry.Cfsd.data() + 0x1AU, cfsd.data() + 0x1AU, 20U) == 0) {
+            return DecodeMiiPortraitFromSwitch(*entry.SwitchInfo);
+        }
+    }
+    return DecodeMiiPortraitFromCfsd(cfsd);
+}
+
+} // namespace
+
+void SyncSaveSlotMiisFromBytes(std::span<const uint8_t> gameDataBytes) {
+    if (gameDataBytes.size() < kSm3dlGameDataMiiSlot0Offset + 2U * kSm3dlGameDataMiiSlotStride + kCtrMiiStoreSize) {
+        return;
+    }
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    for (size_t slot = 0U; slot < 3U; ++slot) {
+        const size_t off = kSm3dlGameDataMiiSlot0Offset + slot * kSm3dlGameDataMiiSlotStride;
+        const auto slice = gameDataBytes.subspan(off, kCtrMiiStoreSize);
+        if (ValidateCtrMiiStoreData(slice)) {
+            std::array<uint8_t, kCtrMiiStoreSize> cfsd{};
+            std::memcpy(cfsd.data(), slice.data(), kCtrMiiStoreSize);
+            st.SaveSlots[slot].Valid = true;
+            st.SaveSlots[slot].Cfsd = cfsd;
+            st.SaveSlots[slot].Hash = CfsdPortraitKey(cfsd);
+        } else {
+            st.SaveSlots[slot].Valid = false;
+            st.SaveSlots[slot].Hash = 0ULL;
+        }
+    }
+    // Clear stale direct target overrides once GameData.bin itself has synced.
+    st.DirectTargetOverride.clear();
+}
+
+void SyncSaveSlotMiisFromFile(const std::filesystem::path& gameDataPath) {
+    if (gameDataPath.empty()) return;
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(gameDataPath, ec);
+    if (ec || sz < kSm3dlGameDataMiiSlot0Offset + 2U * kSm3dlGameDataMiiSlotStride + kCtrMiiStoreSize ||
+        sz > 262144U) {
+        return;
+    }
+    std::ifstream in(gameDataPath, std::ios::binary);
+    if (!in) return;
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    if (!in) return;
+    SyncSaveSlotMiisFromBytes(buf);
+}
+
+void NoteSelectorMiiChosen(const std::array<uint8_t, kCtrMiiStoreSize>& cfsd) {
+    if (!ValidateCtrMiiStoreData(cfsd)) return;
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    st.HasPendingSelectorPick = true;
+    st.PendingSelectorCfsd = cfsd;
+}
+
+bool ResolveDirectRttPortrait(uint32_t colorAddress,
+                              uint32_t sortedSlotIndex,
+                              uint64_t writeSerial,
+                              uint64_t cachedGeneration,
+                              uint32_t* outSize,
+                              uint64_t* outGeneration,
+                              std::vector<uint8_t>* outRgba8) {
+    if (outSize == nullptr || outGeneration == nullptr || outRgba8 == nullptr) return false;
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+
+    const auto prevIt = st.LastTargetWriteSerial.find(colorAddress);
+    const bool serialAdvanced = (prevIt != st.LastTargetWriteSerial.end() && prevIt->second != writeSerial);
+    st.LastTargetWriteSerial[colorAddress] = writeSerial;
+
+    if (st.HasPendingSelectorPick && serialAdvanced) {
+        MiiRuntimeState::SlotPortraitMii picked{};
+        picked.Valid = true;
+        picked.Cfsd = st.PendingSelectorCfsd;
+        picked.Hash = CfsdPortraitKey(picked.Cfsd);
+        st.DirectTargetOverride[colorAddress] = picked;
+        if (sortedSlotIndex < st.SaveSlots.size()) {
+            st.SaveSlots[sortedSlotIndex] = picked;
+        }
+        st.HasPendingSelectorPick = false;
+    }
+
+    const MiiRuntimeState::SlotPortraitMii* chosen = nullptr;
+    if (const auto ovIt = st.DirectTargetOverride.find(colorAddress);
+        ovIt != st.DirectTargetOverride.end() && ovIt->second.Valid) {
+        chosen = &ovIt->second;
+    } else if (sortedSlotIndex < st.SaveSlots.size() && st.SaveSlots[sortedSlotIndex].Valid) {
+        chosen = &st.SaveSlots[sortedSlotIndex];
+    }
+
+    std::array<uint8_t, kCtrMiiStoreSize> fallbackCfsd{};
+    uint64_t keyHash = 0ULL;
+    const std::array<uint8_t, kCtrMiiStoreSize>* cfsdPtr = nullptr;
+    if (chosen != nullptr) {
+        cfsdPtr = &chosen->Cfsd;
+        keyHash = chosen->Hash;
+    } else if (st.ActiveIndex < st.Entries.size()) {
+        fallbackCfsd = st.Entries[st.ActiveIndex].Cfsd;
+        cfsdPtr = &fallbackCfsd;
+        keyHash = CfsdPortraitKey(fallbackCfsd);
+    } else {
+        return false;
+    }
+
+    // Mix in SwitchInfo presence/hash so refreshing Switch Miis invalidates the cache.
+    const MiiPortraitSpec spec = ResolveSpecLocked(st, *cfsdPtr);
+    const uint64_t specHash =
+        Fnv1a64(reinterpret_cast<const uint8_t*>(&spec), sizeof(spec)) ^ (keyHash * 1315423911ULL);
+    const uint64_t gen = specHash != 0ULL ? specHash : 1ULL;
+
+    *outSize = kInGameMiiPortraitSize;
+    *outGeneration = gen;
+    if (cachedGeneration == gen) {
+        return true;
+    }
+
+    auto cacheIt = st.RenderedPortraitCache.find(gen);
+    if (cacheIt == st.RenderedPortraitCache.end()) {
+        if (st.RenderedPortraitCache.size() >= 16U) {
+            st.RenderedPortraitCache.clear();
+        }
+        std::vector<uint8_t> pixels;
+        // Transparent background (alpha=0) so the Mii head sits cleanly over SM3DL's yellow cards.
+        // PICA 2D UI textures sample top-to-bottom directly (flipY=false).
+        RenderMiiPortraitRgba8(spec, kInGameMiiPortraitSize, /*transparentBg=*/true, pixels,
+                               {0, 0, 0}, /*flipY=*/false);
+        cacheIt = st.RenderedPortraitCache.emplace(gen, std::move(pixels)).first;
+    }
+
+    *outRgba8 = cacheIt->second;
+    return true;
+}
+
 void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeIndex) {
     auto& st = State();
     std::lock_guard lock(st.Mutex);
@@ -846,6 +1026,11 @@ void ResetForTesting() {
     st.Entries.clear();
     st.ActiveIndex = 0U;
     st.KnownCflDbPath.clear();
+    st.SaveSlots = {};
+    st.HasPendingSelectorPick = false;
+    st.LastTargetWriteSerial.clear();
+    st.DirectTargetOverride.clear();
+    st.RenderedPortraitCache.clear();
 }
 
 } // namespace MiiBridge
