@@ -103,6 +103,11 @@ class NativeRealtimeRefreshPacer final {
     // ResetDeadline() re-arms the drain cleanly after sleep/HOME resume.
     void ConfigureVsyncLockDrain(VsyncClockSource source,
                                  uint32_t swapchainImages) noexcept;
+    // Schedules a single +1 period drain on the next anchored wait to clear a
+    // sustained 2-deep swapchain FIFO backlog (cleared by ResetDeadline()).
+    void RequestSwapchainBacklogDrain() noexcept {
+        mBacklogDrainPending = true;
+    }
     [[nodiscard]] uint64_t VsyncLockDrainCount() const noexcept {
         return mVsyncLockDrains.load(std::memory_order_relaxed);
     }
@@ -150,6 +155,7 @@ class NativeRealtimeRefreshPacer final {
     uint32_t mSwapchainImages = 0U;
     bool mVsyncWasValid = false;
     bool mDrainArmed = true;
+    bool mBacklogDrainPending = false;
     std::atomic<uint64_t> mVsyncLockDrains{0};
     std::atomic<uint64_t> mVsyncAnchoredWaits{0};
     std::atomic<uint64_t> mVsyncMaximumSnapNanoseconds{0};

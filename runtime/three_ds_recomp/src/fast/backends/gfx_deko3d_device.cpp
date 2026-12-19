@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstddef>
@@ -643,6 +644,7 @@ void Device::Destroy() noexcept {
     gPerfLive.store(false, std::memory_order_release);
     mLastTailFinishedBeforeSwap = false;
     SetLastTailFinishedBeforeSwap(false);
+    SetLastGpuAcquireWaitMs(0.0);
     if (mDevice != nullptr) {
         dkDeviceDestroy(mDevice);
         mDevice = nullptr;
@@ -752,6 +754,9 @@ void Device::BeginFrame() {
     slot.TailStamped = false;
     slot.TailFenceArmed = false;
     slot.TailFinishedBeforeSwap = false;
+    slot.CpuAcquireReturnNs = 0;
+    slot.CpuAcquireWaitMs = 0.0;
+    slot.TailSubmitGpuTicks = 0;
     mWindowSlot = -1;
     mRecorded = false;
     mFrameOpen = true;
@@ -821,6 +826,9 @@ bool Device::SubmitTail() {
     dkCmdBufSignalFence(mCmd, &slot.TailFence, false);
     slot.TailFenceArmed = true;
     slot.TailStamped = true;
+    if (mTimestamps != nullptr && !mMailbox) {
+        slot.TailSubmitGpuTicks = dkDeviceGetCurrentTimestamp(mDevice);
+    }
     Submit();
     gPerfEarlyTails.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -870,6 +878,13 @@ const DkImageView& Device::AcquireWindow(AcquireHook hook) {
         const uint64_t acquireNs = NowNanoseconds() - begin;
         mStats.AcquireNanoseconds += acquireNs;
         NoteCpuWait(gAcquireWait, acquireNs);
+        if (!mMailbox) {
+            mSlots[mSlot].CpuAcquireWaitMs = static_cast<double>(acquireNs) / 1.0e6;
+            mSlots[mSlot].CpuAcquireReturnNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+        }
         if (hook != nullptr) {
             hook(true);
         }
@@ -1261,7 +1276,19 @@ void Device::CountSwapAcquire() {
 // After the slot's fence: its frame's timestamps are written.
 void Device::CollectTimestamps(uint32_t slotIndex) {
     FrameSlot& slot = mSlots[slotIndex];
+    const auto gpuAcquireCb = GetGpuAcquireVsyncCallback();
+    const double cpuAcquireWaitMs = std::exchange(slot.CpuAcquireWaitMs, 0.0);
+    const int64_t cpuAcquireReturnNs = std::exchange(slot.CpuAcquireReturnNs, 0);
+    const uint64_t tailSubmitGpuTicks = std::exchange(slot.TailSubmitGpuTicks, 0ULL);
+    const auto feedCpuAcquireFallback = [&]() {
+        if (gpuAcquireCb != nullptr && cpuAcquireWaitMs >= 1.5 &&
+            cpuAcquireWaitMs <= 40.0 && cpuAcquireReturnNs > 0) {
+            gpuAcquireCb(cpuAcquireReturnNs, cpuAcquireWaitMs);
+        }
+    };
     if (!slot.Timed || mTimestamps == nullptr) {
+        SetLastGpuAcquireWaitMs(0.0);
+        feedCpuAcquireFallback();
         return;
     }
     slot.Timed = false;
@@ -1274,7 +1301,44 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     slot.Split = false;
     slot.Tag.Set = slot.Tag.Set && split;
     if (t[3] <= t[0]) {
+        SetLastGpuAcquireWaitMs(0.0);
+        feedCpuAcquireFallback();
         return;
+    }
+    // On Switch with early-tail enabled, dkQueueAcquireImage queues an async
+    // NVN display-release fence on the GPU rather than blocking the CPU. When
+    // the swapchain FIFO is full, t[2] - t[1] measures that GPU acquire wait
+    // and t[2] marks the exact hardware VSync release. Convert t[2] to
+    // steady_clock via dkDeviceGetCurrentTimestamp so AcquireVsyncFilter can
+    // lock in strict FIFO frame order even when CPU acquire_ms stays ~0.2 ms.
+    bool fedGpuAcquire = false;
+    if (split && slot.TailFenceArmed && !mMailbox && t[1] >= t[0] && t[2] > t[1] && t[3] >= t[2]) {
+        // Subtract any CPU tail-recording idle gap (between t[1] and SubmitTail)
+        // so light scenes or ImGui menus never masquerade as a hardware VSync wait.
+        const uint64_t readyTicks =
+            (tailSubmitGpuTicks != 0ULL && tailSubmitGpuTicks > t[1]) ? tailSubmitGpuTicks : t[1];
+        const double gpuAcquireWaitMs =
+            t[2] > readyTicks ? static_cast<double>(GpuTicksToNs(t[2] - readyTicks)) / 1.0e6 : 0.0;
+        SetLastGpuAcquireWaitMs(gpuAcquireWaitMs);
+        if (gpuAcquireCb != nullptr && gpuAcquireWaitMs >= 1.5 && gpuAcquireWaitMs <= 40.0) {
+            const uint64_t gpuNowTicks = dkDeviceGetCurrentTimestamp(mDevice);
+            const int64_t steadyNowNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            if (gpuNowTicks >= t[2]) {
+                const uint64_t ageNs = GpuTicksToNs(gpuNowTicks - t[2]);
+                if (ageNs <= 200'000'000ULL) {
+                    gpuAcquireCb(steadyNowNs - static_cast<int64_t>(ageNs), gpuAcquireWaitMs);
+                    fedGpuAcquire = true;
+                }
+            }
+        }
+    } else {
+        SetLastGpuAcquireWaitMs(0.0);
+    }
+    if (!fedGpuAcquire) {
+        feedCpuAcquireFallback();
     }
     const uint64_t ns = GpuTicksToNs(t[3] - t[0]);
     gPerfGpuNs.fetch_add(ns, std::memory_order_relaxed);

@@ -260,6 +260,67 @@ enum class VsyncClockSource : uint8_t { None = 0, DisplayEvent = 1, Acquire = 2 
          !wasValid && nowValid;
 }
 
+// Detects a sustained 2-deep swapchain FIFO backlog while already anchored on
+// the Acquire vsync source (e.g. after a brief mid-gameplay hitch queues an
+// extra frame into a 3-image swapchain). When GPU acquire-fence waits stay
+// elevated for kConsecutiveFrames while GPU busy time is well within budget,
+// requests a single +1 period drain with a cooldown so FIFO depth returns to 1.
+class SwapchainBacklogDrainTracker {
+public:
+  static constexpr double kMinAcquireWaitMs = 2.5;
+  static constexpr double kMaxAcquireWaitMs = 20.0;
+  static constexpr double kMaxGpuBusyMs = 14.0;
+  static constexpr uint32_t kConsecutiveFrames = 16U;
+  static constexpr uint32_t kCooldownFrames = 120U;
+
+  [[nodiscard]] bool Observe(bool anchored, VsyncClockSource source,
+                             uint32_t swapchainImages,
+                             double gpuAcquireWaitMs,
+                             double gpuBusyMs) noexcept {
+    if (!anchored || source != VsyncClockSource::Acquire ||
+        swapchainImages < 3U) {
+      mStreak = 0U;
+      mCooldown = 0U;
+      return false;
+    }
+    if (mCooldown > 0U) {
+      --mCooldown;
+      mStreak = 0U;
+      return false;
+    }
+    const bool validAcquire =
+        std::isfinite(gpuAcquireWaitMs) &&
+        gpuAcquireWaitMs >= kMinAcquireWaitMs &&
+        gpuAcquireWaitMs <= kMaxAcquireWaitMs;
+    const bool gpuWithinBudget =
+        std::isfinite(gpuBusyMs) && gpuBusyMs >= 0.0 &&
+        gpuBusyMs < kMaxGpuBusyMs;
+    if (validAcquire && gpuWithinBudget) {
+      ++mStreak;
+      if (mStreak >= kConsecutiveFrames) {
+        mStreak = 0U;
+        mCooldown = kCooldownFrames;
+        return true;
+      }
+      return false;
+    }
+    mStreak = 0U;
+    return false;
+  }
+
+  void Reset() noexcept {
+    mStreak = 0U;
+    mCooldown = 0U;
+  }
+
+  [[nodiscard]] uint32_t Streak() const noexcept { return mStreak; }
+  [[nodiscard]] uint32_t Cooldown() const noexcept { return mCooldown; }
+
+private:
+  uint32_t mStreak = 0U;
+  uint32_t mCooldown = 0U;
+};
+
 // Vsync thread on the Switch (sm3dl_switch_vsync_clock.cpp; on the host, Start()
 // returns false). Times on the std::chrono::steady_clock clock (ns).
 class SwitchVsyncClock {

@@ -145,10 +145,16 @@ thread_local PairedPictureHeadroom gLastPairedPictureHeadroom{};
 thread_local Sm3dlNativeGame::SpikeRefreshCounter gHeadroomRefreshCounter{};
 thread_local uint64_t gHeadroomPrevVsyncResets = 0U;
 thread_local bool gHeadroomHasVsyncResets = false;
+#if defined(__SWITCH__)
+thread_local Sm3dlNativeGame::SwapchainBacklogDrainTracker gSwapchainBacklogDrainTracker{};
+#endif
 
 void ResetRenderHeadroomTiming() noexcept {
   gHeadroomRefreshCounter.Reset();
   gHeadroomHasVsyncResets = false;
+#if defined(__SWITCH__)
+  gSwapchainBacklogDrainTracker.Reset();
+#endif
 }
 
 [[nodiscard]] bool ObserveRenderHeadroomPresentMissed(
@@ -500,16 +506,21 @@ void MarkGpuFrameAcquire(bool after) {
     RenderWaitClock().End(tick);
     // tour19: without the display's vsync event, an acquire that blocked
     // returned at a vsync (sm3dl_vsync_clock.h, AcquireVsyncFilter).
-    if (auto *clock =
-            Sm3dlNativeGame::gAcquireVsyncClock.load(std::memory_order_relaxed);
-        clock != nullptr && beginTick != 0U && tick > beginTick) {
-      const double waitMs =
-          static_cast<double>(armTicksToNs(tick - beginTick)) / 1.0e6;
-      const int64_t nowNs =
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now().time_since_epoch())
-              .count();
-      clock->ObserveAcquire(nowNs, waitMs);
+    // On deko3d, Device::CollectTimestamps feeds both GPU-side acquire fence
+    // waits and CPU-blocked acquires in strict FIFO frame order, so skip the
+    // direct CPU observation here to avoid out-of-order timestamp mixing.
+    if (!Fast::Deko3dRendererSelected()) {
+      if (auto *clock =
+              Sm3dlNativeGame::gAcquireVsyncClock.load(std::memory_order_acquire);
+          clock != nullptr && beginTick != 0U && tick > beginTick) {
+        const double waitMs =
+            static_cast<double>(armTicksToNs(tick - beginTick)) / 1.0e6;
+        const int64_t nowNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        clock->ObserveAcquire(nowNs, waitMs);
+      }
     }
   } else {
     RenderWaitClock().Begin(tick);
@@ -3864,10 +3875,24 @@ bool NativeA32WindowSession::RunFrame() {
     capturedTemporalSample.reset();
     const uint8_t presentedKind = renderFrameKind;
     FinishRenderFrameCost();
+    const bool thirtyStep =
+        cadenceThirtyPair &&
+        presentedKind ==
+            static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step);
 #if defined(__SWITCH__)
-    realtimePacer.ConfigureVsyncLockDrain(
-        vsyncClock.Source(),
-        Fast::Deko3dRendererSelected() ? Fast::Deko3dSwapchainImageCount() : 3U);
+    if (Fast::Deko3dRendererSelected()) {
+      const uint32_t swapImages = Fast::Deko3dSwapchainImageCount();
+      realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), swapImages);
+      const auto vsyncSnap = vsyncClock.Read();
+      if (!thirtyStep &&
+          gSwapchainBacklogDrainTracker.Observe(
+              vsyncSnap.Valid, vsyncClock.Source(), swapImages,
+              Fast::Deko3dLastGpuAcquireWaitMs(), spikeGpuMs)) {
+        realtimePacer.RequestSwapchainBacklogDrain();
+      }
+    } else {
+      realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), 3U);
+    }
 #endif
     const uint64_t deadlineMissesBefore = realtimePacer.Stats().DeadlineMisses;
     const auto waitStart = FastClockNow();
@@ -3875,10 +3900,6 @@ bool NativeA32WindowSession::RunFrame() {
     Fast::GlPerf::Mark(Fast::GlPerf::Stage::Pacing);
     // Locked 30: a step two periods after the previous picture, and a late
     // one rebases the clock (hold 3 then 2, 2... instead of 3 then 1).
-    const bool thirtyStep =
-        cadenceThirtyPair &&
-        presentedKind ==
-            static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step);
     {
       Sm3dlNativeGame::HangWatch::StageScope hangPacer(
           Sm3dlNativeGame::HangWatch::Stage::RenderPacer);
@@ -3940,13 +3961,9 @@ bool NativeA32WindowSession::RunFrame() {
              ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
              : 1000.0 / 60.0) *
         (thirtyStep ? 2.0 : 1.0);
-    const double swapStallPenaltyMs = std::max(0.0, lastSwapMs - 1.5);
-    const double gpuWallSlackMs =
-        spikeGpuMs > 0.0
-            ? std::min(pacerWaitMs,
-                       std::max(0.0, periodMs - renderIdleMs - spikeGpuMs -
-                                         swapStallPenaltyMs))
-            : std::max(0.0, pacerWaitMs - swapStallPenaltyMs);
+    const double gpuWallSlackMs = Sm3dlNativeGame::ComputeRenderGpuWallSlackMs(
+        periodMs, renderIdleMs, spikeRenderBusyMs, spikeGpuMs, pacerWaitMs,
+        lastSwapMs);
     gPresentedTimestamps.PushNow();
     const uint64_t lateStepsBefore = cadenceGovernor.Stats().LateSteps;
     ObservePresentCadence(presentedKind);
@@ -6762,9 +6779,18 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
   const uint8_t presentedKind = renderFrameKind;
   FinishRenderFrameCost();
 #if defined(__SWITCH__)
-  realtimePacer.ConfigureVsyncLockDrain(
-      vsyncClock.Source(),
-      Fast::Deko3dRendererSelected() ? Fast::Deko3dSwapchainImageCount() : 3U);
+  if (Fast::Deko3dRendererSelected()) {
+    const uint32_t swapImages = Fast::Deko3dSwapchainImageCount();
+    realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), swapImages);
+    const auto vsyncSnap = vsyncClock.Read();
+    if (gSwapchainBacklogDrainTracker.Observe(
+            vsyncSnap.Valid, vsyncClock.Source(), swapImages,
+            Fast::Deko3dLastGpuAcquireWaitMs(), spikeGpuMs)) {
+      realtimePacer.RequestSwapchainBacklogDrain();
+    }
+  } else {
+    realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), 3U);
+  }
 #endif
   const uint64_t deadlineMissesBefore = realtimePacer.Stats().DeadlineMisses;
   const auto waitStart = FastClockNow();
@@ -6813,12 +6839,10 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
       realtimePacer.TargetRateHz() > 0U
           ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
           : 1000.0 / 60.0;
-  const double pairedSwapStallMs = std::max(0.0, pairedSwapMs - 1.5);
   const double pairedGpuWallSlackMs =
-      spikeGpuMs > 0.0
-          ? std::min(pacerWaitMs,
-                     std::max(0.0, pairedPeriodMs - spikeGpuMs - pairedSwapStallMs))
-          : std::max(0.0, pacerWaitMs - pairedSwapStallMs);
+      Sm3dlNativeGame::ComputeRenderGpuWallSlackMs(
+          pairedPeriodMs, 0.0, spikeRenderBusyMs, spikeGpuMs, pacerWaitMs,
+          pairedSwapMs);
   retiredVisualFrame.reset();
   gPresentedTimestamps.PushNow();
   const uint64_t pairedLateStepsBefore = cadenceGovernor.Stats().LateSteps;

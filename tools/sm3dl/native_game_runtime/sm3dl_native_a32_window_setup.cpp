@@ -2010,7 +2010,17 @@ void NativeA32WindowSession::Setup() {
       // until then the pacer keeps the CPU clock.
       if (!vsyncStarted && vsyncClock.StartAcquireFallback()) {
         Sm3dlNativeGame::gAcquireVsyncClock.store(&vsyncClock,
-                                                   std::memory_order_relaxed);
+                                                   std::memory_order_release);
+        if (Fast::Deko3dRendererSelected()) {
+          Fast::Deko3d::SetGpuAcquireVsyncCallback(
+              [](int64_t vsyncSteadyNs, double waitMs) noexcept {
+                if (auto *clock = Sm3dlNativeGame::gAcquireVsyncClock.load(
+                        std::memory_order_acquire);
+                    clock != nullptr) {
+                  clock->ObserveAcquire(vsyncSteadyNs, waitMs);
+                }
+              });
+        }
         vsyncStarted = true;
       }
     }

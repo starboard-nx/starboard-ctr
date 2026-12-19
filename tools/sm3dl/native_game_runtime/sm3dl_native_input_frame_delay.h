@@ -31,6 +31,35 @@
 
 namespace Sm3dlNativeGame {
 
+// Estimates remaining GPU-wall slack inside a presentation period, accounting
+// for render-thread CPU lead time before the GPU starts/completes the scanout
+// tail so Stage 2 cross-boundary delay never pushes a ~10 ms GPU frame past
+// the pre-vsync swap deadline.
+[[nodiscard]] inline double ComputeRenderGpuWallSlackMs(
+    double periodMs,
+    double renderIdleMs,
+    double renderBusyMs,
+    double gpuMs,
+    double pacerWaitMs,
+    double swapMs) noexcept {
+    const double swapStallPenaltyMs = std::max(0.0, swapMs - 1.5);
+    const double pacerSlack = std::max(0.0, pacerWaitMs - swapStallPenaltyMs);
+    if (!(gpuMs > 0.0) || !std::isfinite(gpuMs)) {
+        return pacerSlack;
+    }
+    const double idle = (std::isfinite(renderIdleMs) && renderIdleMs > 0.0) ? renderIdleMs : 0.0;
+    const double busy = (std::isfinite(renderBusyMs) && renderBusyMs > 0.0) ? renderBusyMs : 0.0;
+    // With early scene-part submits the GPU overlaps part of render-thread
+    // recording, but cannot start before the first submit (~half of render CPU,
+    // capped at 4 ms) and cannot run the ~1.5 ms scanout tail until recording
+    // ends. Take the tighter of both physical bounds.
+    const double renderLeadMs = std::min(busy * 0.5, 4.0);
+    const double gpuFinishBoundMs =
+        std::max(idle + renderLeadMs + gpuMs, idle + busy + 1.5);
+    const double wallSlack = std::max(0.0, periodMs - gpuFinishBoundMs - swapStallPenaltyMs);
+    return std::min(pacerSlack, wallSlack);
+}
+
 class InputFrameDelay {
   public:
     enum class CadenceBucket : uint8_t {
@@ -63,6 +92,9 @@ class InputFrameDelay {
     static constexpr double kMaxCrossBoundaryMs = 4.0;
     static constexpr double kTotalDelayCapMs = 16.0;
     static constexpr uint32_t kRenderCooldownPasses = 60U;
+    static constexpr double kStage1RenderStepDownMs = 1.5;
+    static constexpr double kStage1RenderRecoveryStepMs = 0.5;
+    static constexpr uint32_t kStage1RenderRecoveryPasses = 45U;
 
     [[nodiscard]] static constexpr double CapMsForBucket(CadenceBucket bucket) noexcept {
         return bucket == CadenceBucket::SingleStep ? kSingleStepCapMs : kCapMs;
@@ -164,8 +196,12 @@ class InputFrameDelay {
     }
 
     // Closed-loop Stage 2 render/GPU headroom observation from the render thread.
-    // Any single late GPU fence, missed deadline, or tight pacer/GPU wall slack
-    // instantly zeroes Stage 2 for kRenderCooldownPasses while keeping Stage 1 intact.
+    // The first unsafe render sample instantly zeroes Stage 2 for
+    // kRenderCooldownPasses while keeping Stage 1 intact. If actual late GPU
+    // tails or deadline misses persist while Stage 2 is already off (e.g.
+    // Stage 1 starving Core-1 async pre-prepare on heavy scenes), Stage 1
+    // steps down smoothly by kStage1RenderStepDownMs until GPU frames finish
+    // on time, then slowly recovers after clean headroom returns.
     void ObserveRenderHeadroom(CadenceBucket bucket,
                                const RenderHeadroomSample& sample) noexcept {
         BucketState& state = mBuckets[BucketIndex(bucket)];
@@ -173,12 +209,31 @@ class InputFrameDelay {
             !std::isfinite(sample.RenderIdleMs) ||
             !std::isfinite(sample.PacerWaitMs) ||
             !std::isfinite(sample.GpuWallSlackMs);
-        if (invalid || !sample.GpuFinishedBeforeSwap || sample.DeadlineMissed ||
-            sample.PacerWaitMs < kRenderMinSafeSlackMs ||
-            sample.GpuWallSlackMs < kRenderMinSafeSlackMs) {
+        const bool gpuOrDeadlineLate =
+            invalid || !sample.GpuFinishedBeforeSwap || sample.DeadlineMissed;
+        const bool tightSlack =
+            !invalid && (sample.PacerWaitMs < kRenderMinSafeSlackMs ||
+                         sample.GpuWallSlackMs < kRenderMinSafeSlackMs);
+        if (gpuOrDeadlineLate || tightSlack) {
+            const bool stage2AlreadyOff =
+                state.RenderCooldown > 0U || !mCrossBoundaryEnabled;
             state.RenderCooldown = kRenderCooldownPasses;
             state.RenderCount = 0U;
+            state.Stage1RenderCleanStreak = 0U;
+            if (stage2AlreadyOff && gpuOrDeadlineLate) {
+                state.Stage1RenderPenaltyMs = std::min(
+                    CapMsForBucket(bucket),
+                    state.Stage1RenderPenaltyMs + kStage1RenderStepDownMs);
+            }
             return;
+        }
+        if (state.Stage1RenderPenaltyMs > 0.0) {
+            ++state.Stage1RenderCleanStreak;
+            if (state.Stage1RenderCleanStreak >= kStage1RenderRecoveryPasses) {
+                state.Stage1RenderCleanStreak = 0U;
+                state.Stage1RenderPenaltyMs = std::max(
+                    0.0, state.Stage1RenderPenaltyMs - kStage1RenderRecoveryStepMs);
+            }
         }
         if (state.RenderCooldown > 0U) --state.RenderCooldown;
         const double idle = std::max(0.0, sample.RenderIdleMs);
@@ -197,7 +252,8 @@ class InputFrameDelay {
         for (size_t index = 1U; index < kWindow; ++index) {
             smallest = std::min(smallest, state.Slack[index]);
         }
-        return std::clamp(smallest - kMarginMs, 0.0, CapMsForBucket(bucket));
+        const double raw = std::clamp(smallest - kMarginMs, 0.0, CapMsForBucket(bucket));
+        return std::max(0.0, raw - state.Stage1RenderPenaltyMs);
     }
 
     // Stage 2 cross-boundary delay only (requires healthy warmed-up Stage 1 + render windows).
@@ -205,6 +261,7 @@ class InputFrameDelay {
         if (!mCrossBoundaryEnabled) return 0.0;
         const BucketState& state = mBuckets[BucketIndex(bucket)];
         if (state.Cooldown > 0U || state.Count < kWindow) return 0.0;
+        if (state.Stage1RenderPenaltyMs > 0.0) return 0.0;
         if (state.RenderCooldown > 0U || state.RenderCount < kWindow) return 0.0;
         double smallest = state.RenderHeadroom[0];
         for (size_t index = 1U; index < kWindow; ++index) {
@@ -248,6 +305,8 @@ class InputFrameDelay {
         size_t RenderNext = 0U;
         size_t RenderCount = 0U;
         uint32_t RenderCooldown = 0U;
+        double Stage1RenderPenaltyMs = 0.0;
+        uint32_t Stage1RenderCleanStreak = 0U;
     };
 
     [[nodiscard]] static constexpr size_t BucketIndex(CadenceBucket bucket) noexcept {

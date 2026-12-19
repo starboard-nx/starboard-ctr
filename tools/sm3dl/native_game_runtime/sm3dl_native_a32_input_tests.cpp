@@ -472,6 +472,63 @@ void TestSingleScreenInput() {
                             std::fabs(testCross.DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                         "Stage 2 backoff must preserve Stage 1 intact for zero stutter");
             }
+
+            // ComputeRenderGpuWallSlackMs must subtract render-thread CPU lead
+            // time so Stage 2 does not push ~10 ms GPU frames over 16.67 ms.
+            const double lightSlack =
+                ComputeRenderGpuWallSlackMs(16.67, 0.0, 1.5, 6.5, 14.0, 0.3);
+            Require(std::fabs(lightSlack - (16.67 - 7.25)) < 1e-6,
+                    "light stage keeps full GPU wall slack");
+            const double medSlack =
+                ComputeRenderGpuWallSlackMs(16.67, 0.0, 3.0, 10.0, 13.0, 0.3);
+            Require(std::fabs(medSlack - (16.67 - 11.5)) < 1e-6,
+                    "medium stage subtracts half of render CPU lead time");
+            const double heavyCpuSlack =
+                ComputeRenderGpuWallSlackMs(16.67, 0.0, 12.0, 4.0, 10.0, 0.3);
+            Require(std::fabs(heavyCpuSlack - (16.67 - 13.5)) < 1e-6,
+                    "heavy render CPU enforces renderBusy + 1.5 ms tail bound");
+
+            // Closed-loop Stage 1 render backoff: persistent late GPU tails
+            // AFTER Stage 2 is already cooling smoothly step Stage 1 down by
+            // kStage1RenderStepDownMs until frames finish on time, while tight
+            // slack alone leaves Stage 1 untouched, and clean streaks recover.
+            {
+                InputFrameDelay backoff = cross;
+                const Headroom lateGpu{0.0, 5.0, 4.0, false, false};
+                const Headroom tightOnly{0.0, 2.0, 4.0, true, false};
+                // 1st late GPU sample: zeroes Stage 2, keeps Stage 1 at 9.0 ms.
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, lateGpu);
+                Require(backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
+                        "first late GPU sample only zeroes Stage 2");
+                // Tight slack alone while Stage 2 is cooling does NOT penalise Stage 1.
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, tightOnly);
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
+                        "tight slack alone must not penalise Stage 1");
+                // 2nd & 3rd late GPU samples while Stage 2 is off step Stage 1 down by 1.5 ms each.
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, lateGpu);
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.5) < 1e-9,
+                        "persistent late GPU while Stage 2 is off steps Stage 1 down by 1.5 ms");
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, lateGpu);
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 6.0) < 1e-9,
+                        "continued late GPU keeps stepping Stage 1 down smoothly");
+                // Clean passes recover Stage 1 by 0.5 ms every kStage1RenderRecoveryPasses,
+                // keeping Stage 2 disabled until penalty fully clears.
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                }
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 6.5) < 1e-9 &&
+                            backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "45 clean passes recover 0.5 ms of Stage 1 while keeping Stage 2 off");
+                for (uint32_t step = 0U; step < 5U; ++step) {
+                    for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                        backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                    }
+                }
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
+                            backoff.CrossBoundaryDelayMs(Bucket::SingleStep) > 0.0,
+                        "full recovery restores Stage 1 and allows Stage 2 to resume");
+            }
         }
 
         // Single-bucket Reset clears only the specified bucket; full Reset clears all.

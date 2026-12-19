@@ -155,6 +155,13 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
                           vsync.PeriodNs > 0.0;
     const bool wasValid = mVsyncWasValid;
     mVsyncWasValid = anchored;
+    if (!anchored) {
+        // Re-arm the one-shot lock drain whenever the vsync clock drops out of
+        // lock (e.g. phase reset after dock/undock or Album/HOME) so the next
+        // re-lock automatically drains the full swapchain back down to 1.
+        mDrainArmed = true;
+        mBacklogDrainPending = false;
+    }
     uint32_t effectivePeriods = std::max(periods, 1U);
     if (mDrainArmed &&
         ShouldDrainFullSwapchainOnLock(mVsyncSource, mSwapchainImages,
@@ -163,6 +170,13 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
         // without enqueueing a replacement, reducing FIFO depth from 2 to 1.
         effectivePeriods += 1U;
         mDrainArmed = false;
+        mBacklogDrainPending = false;
+        AddRelaxed(mVsyncLockDrains, 1U);
+    } else if (anchored && mBacklogDrainPending &&
+               mVsyncSource == VsyncClockSource::Acquire &&
+               mSwapchainImages >= 3U) {
+        effectivePeriods += 1U;
+        mBacklogDrainPending = false;
         AddRelaxed(mVsyncLockDrains, 1U);
     }
     std::chrono::nanoseconds period{0};
@@ -297,6 +311,7 @@ void NativeRealtimeRefreshPacer::ResetDeadline() noexcept {
     mNanosecondRemainder = 0;
     mVsyncWasValid = false;
     mDrainArmed = true;
+    mBacklogDrainPending = false;
 }
 
 void NativeRealtimeRefreshPacer::SetMaximumSpin(

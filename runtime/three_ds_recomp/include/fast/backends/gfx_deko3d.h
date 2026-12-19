@@ -35,6 +35,15 @@ inline std::atomic<bool>& LastTailFinishedBeforeSwapFlag() noexcept {
     static std::atomic<bool> finished{false};
     return finished;
 }
+inline std::atomic<double>& LastGpuAcquireWaitMsValue() noexcept {
+    static std::atomic<double> waitMs{0.0};
+    return waitMs;
+}
+using GpuAcquireVsyncCallbackFn = void (*)(int64_t vsyncSteadyNs, double waitMs) noexcept;
+inline std::atomic<GpuAcquireVsyncCallbackFn>& GpuAcquireVsyncCallbackSlot() noexcept {
+    static std::atomic<GpuAcquireVsyncCallbackFn> fn{nullptr};
+    return fn;
+}
 inline std::atomic<uint32_t>& SwapchainImageCountValue() noexcept {
     static std::atomic<uint32_t> count{3U};
     return count;
@@ -64,6 +73,20 @@ inline void SetDirectRttPortraitOverride(DirectRttPortraitOverrideFn fn) noexcep
 
 inline void SetLastTailFinishedBeforeSwap(bool finished) noexcept {
     detail::LastTailFinishedBeforeSwapFlag().store(finished, std::memory_order_release);
+}
+
+inline void SetLastGpuAcquireWaitMs(double waitMs) noexcept {
+    detail::LastGpuAcquireWaitMsValue().store(waitMs, std::memory_order_release);
+}
+
+using GpuAcquireVsyncCallbackFn = detail::GpuAcquireVsyncCallbackFn;
+
+inline void SetGpuAcquireVsyncCallback(GpuAcquireVsyncCallbackFn fn) noexcept {
+    detail::GpuAcquireVsyncCallbackSlot().store(fn, std::memory_order_release);
+}
+
+[[nodiscard]] inline GpuAcquireVsyncCallbackFn GetGpuAcquireVsyncCallback() noexcept {
+    return detail::GpuAcquireVsyncCallbackSlot().load(std::memory_order_acquire);
 }
 
 inline void SetSwapchainImageCount(uint32_t count) noexcept {
@@ -247,6 +270,12 @@ Deko3dSwapTimes Deko3dLastSwapTimes();
 // already signaled on the GPU before dkQueuePresentImage was issued (lock-free).
 [[nodiscard]] inline bool Deko3dLastTailFinishedBeforeSwap() noexcept {
     return Deko3d::detail::LastTailFinishedBeforeSwapFlag().load(std::memory_order_acquire);
+}
+
+// Most recent GPU-side swapchain acquire fence wait in milliseconds (early-tail
+// frames only, 0.0 when no GPU acquire stall occurred or early-tail is off).
+[[nodiscard]] inline double Deko3dLastGpuAcquireWaitMs() noexcept {
+    return Deko3d::detail::LastGpuAcquireWaitMsValue().load(std::memory_order_acquire);
 }
 
 // Active deko3d swapchain image count (2-4; default 3). Lock-free.

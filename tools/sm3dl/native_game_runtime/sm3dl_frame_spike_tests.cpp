@@ -360,17 +360,29 @@ void TestPacerAnchorsToVsyncGrid() {
   FakeVsync fake;
   fake.LastNs = SteadyNs() + static_cast<int64_t>(kDisplayNs / 2.0);
   pacer.SetVsyncAnchor(&ReadFakeVsync, &fake, std::chrono::nanoseconds(0));
-  pacer.WaitForNextRefresh(); // starts the clock (now, off the grid)
+  std::chrono::steady_clock::time_point announced{};
+  const auto capture = [](void *user, std::chrono::steady_clock::time_point dl) {
+    *static_cast<std::chrono::steady_clock::time_point *>(user) = dl;
+  };
+  pacer.WaitForNextRefresh(1U, false, capture, &announced); // starts the clock (now, off the grid)
   int onGrid = 0;
+  int sleptToDeadline = 0;
   constexpr int kWaits = 24;
   for (int index = 0; index < kWaits; ++index) {
-    pacer.WaitForNextRefresh();
-    const double since = static_cast<double>(SteadyNs() - fake.LastNs);
+    pacer.WaitForNextRefresh(1U, false, capture, &announced);
+    const int64_t wokeNs = SteadyNs();
+    const int64_t dlNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            announced.time_since_epoch())
+            .count();
+    const double since = static_cast<double>(dlNs - fake.LastNs);
     const double phase = since - std::floor(since / kDisplayNs) * kDisplayNs;
-    // Woke up at most 3 ms after a vsync of the grid (host: scheduler).
-    if (phase < 3.0e6) ++onGrid;
+    const double gridDist = std::min(phase, kDisplayNs - phase);
+    if (gridDist < 1.0e3) ++onGrid;
+    if (wokeNs >= dlNs) ++sleptToDeadline;
   }
-  Require(onGrid >= kWaits - 3, "anchored pacer wakes up on the vsync grid");
+  Require(onGrid == kWaits, "anchored pacer deadlines land on the vsync grid");
+  Require(sleptToDeadline == kWaits, "anchored pacer waits until the vsync deadline");
   const auto tail = pacer.TailCounters();
   Require(tail.VsyncAnchoredWaits == static_cast<uint64_t>(kWaits),
           "anchored waits counted");
@@ -479,6 +491,79 @@ void TestShouldDrainFullSwapchainOnLock() {
   toggle.Valid = true;
   pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline);
   Require(pacer.VsyncLockDrainCount() == 2U, "ResetDeadline re-arms one-shot drain on resume");
+
+  // Unlock -> re-lock WITHOUT ResetDeadline (e.g. internal phase-jump reset)
+  // must also re-arm drain automatically.
+  toggle.Valid = false;
+  pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline);
+  toggle.LastNs = SteadyNs();
+  toggle.Valid = true;
+  pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline);
+  Require(pacer.VsyncLockDrainCount() == 3U,
+          "unlock -> re-lock without ResetDeadline re-arms swapchain lock drain");
+
+  // Explicit sustained-backlog drain while already locked fires once and does
+  // not repeat on the following locked wait.
+  pacer.RequestSwapchainBacklogDrain();
+  const auto beforeBacklogDrain = lastDeadline;
+  pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline);
+  Require(pacer.VsyncLockDrainCount() == 4U,
+          "RequestSwapchainBacklogDrain fires one +1 period drain while locked");
+  const double backlogDrainMs =
+      std::chrono::duration<double, std::milli>(lastDeadline - beforeBacklogDrain).count();
+  Require(backlogDrainMs > 24.0, "backlog drain extended interval by ~1 extra period");
+  pacer.WaitForNextRefresh(1U, false, capture, &lastDeadline);
+  Require(pacer.VsyncLockDrainCount() == 4U,
+          "backlog drain does not repeat after firing once");
+
+  // SwapchainBacklogDrainTracker policy checks.
+  {
+    SwapchainBacklogDrainTracker tracker;
+    // Ignored when unlocked, non-Acquire, or < 3 swapchain images.
+    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kConsecutiveFrames + 5U; ++i) {
+      Require(!tracker.Observe(false, VsyncClockSource::Acquire, 3U, 6.7, 9.0),
+              "backlog tracker must not fire when unlocked");
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 6.7, 9.0),
+              "backlog tracker must not fire on DisplayEvent source");
+      Require(!tracker.Observe(true, VsyncClockSource::Acquire, 2U, 6.7, 9.0),
+              "backlog tracker must not fire on <3 image swapchain");
+    }
+    tracker.Reset();
+    // Overloaded GPU (>= 14 ms) or suspend stall (> 20 ms) never drains.
+    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kConsecutiveFrames + 5U; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::Acquire, 3U, 6.7, 14.5),
+              "backlog tracker must not fire when GPU busy >= 14 ms");
+      Require(!tracker.Observe(true, VsyncClockSource::Acquire, 3U, 25.0, 9.0),
+              "backlog tracker must not fire on abnormal >20 ms stall");
+    }
+    tracker.Reset();
+    // A clean frame resets streak before threshold.
+    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kConsecutiveFrames; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::Acquire, 3U, 6.7, 9.0),
+              "backlog tracker must wait for full consecutive streak");
+    }
+    Require(!tracker.Observe(true, VsyncClockSource::Acquire, 3U, 0.2, 9.0) &&
+                tracker.Streak() == 0U,
+            "clean frame must reset backlog streak");
+    // Exact kConsecutiveFrames triggers once, then honours kCooldownFrames.
+    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kConsecutiveFrames; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::Acquire, 3U, 7.5, 6.3),
+              "streak must reach kConsecutiveFrames before draining");
+    }
+    Require(tracker.Observe(true, VsyncClockSource::Acquire, 3U, 7.5, 6.3) &&
+                tracker.Cooldown() == SwapchainBacklogDrainTracker::kCooldownFrames,
+            "kConsecutiveFrames of sustained GPU acquire wait must trigger backlog drain");
+    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kCooldownFrames; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::Acquire, 3U, 7.5, 6.3),
+              "backlog tracker must stay quiet during cooldown");
+    }
+    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kConsecutiveFrames; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::Acquire, 3U, 7.5, 6.3),
+              "streak restarts cleanly after cooldown");
+    }
+    Require(tracker.Observe(true, VsyncClockSource::Acquire, 3U, 7.5, 6.3),
+            "backlog tracker can fire again after cooldown + fresh streak");
+  }
 }
 
 } // namespace

@@ -246,6 +246,9 @@ class Device {
         bool TailFinishedBeforeSwap = false;
         bool Timed = false; // its frame top and end timestamps were recorded
         bool Split = false; // and the two around the acquire
+        int64_t CpuAcquireReturnNs = 0;
+        double CpuAcquireWaitMs = 0.0;
+        uint64_t TailSubmitGpuTicks = 0;
         // GPU marks of the scene (Mark): the phase each one ended.
         uint8_t MarkKinds[kMaxGpuMarks] = {};
         uint32_t MarkCount = 0;
