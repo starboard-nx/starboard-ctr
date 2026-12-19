@@ -5,6 +5,7 @@
 // boundary detection, and host service policies.
 
 #include <array>
+#include <span>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -436,6 +437,96 @@ struct CtrTitleProfile {
         if (LowerHudRegionCount < kMaxLowerHudRegions && region.Valid()) {
             LowerHudRegions[LowerHudRegionCount++] = region;
         }
+    }
+    // Reports where the lower screen draws sprites of one kind (told apart
+    // by texture size and drawn size), so a native overlay can follow markers
+    // the title draws there. A draw that batches several sprites reports each
+    // of them. The probe's index is its order of addition.
+    struct LowerDrawProbe {
+        // Texture 0 size in texels; 0 = any.
+        uint16_t TextureWidth = 0U;
+        uint16_t TextureHeight = 0U;
+        // Drawn size of one sprite in lower-screen pixels (320x240).
+        float MinWidth = 0.0F;
+        float MaxWidth = 0.0F;
+        float MinHeight = 0.0F;
+        float MaxHeight = 0.0F;
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return MinWidth >= 0.0F && MinHeight >= 0.0F && MaxWidth >= MinWidth &&
+                   MaxHeight >= MinHeight && MaxWidth > 0.0F && MaxHeight > 0.0F;
+        }
+        [[nodiscard]] constexpr bool AcceptsTexture(uint32_t width, uint32_t height) const noexcept {
+            return (TextureWidth == 0U || TextureWidth == width) &&
+                   (TextureHeight == 0U || TextureHeight == height);
+        }
+        [[nodiscard]] constexpr bool AcceptsSize(float width, float height) const noexcept {
+            return width >= MinWidth && width <= MaxWidth && height >= MinHeight && height <= MaxHeight;
+        }
+    };
+    static constexpr size_t kMaxLowerDrawProbes = 4U;
+    std::array<LowerDrawProbe, kMaxLowerDrawProbes> LowerDrawProbes{};
+    uint8_t LowerDrawProbeCount = 0U;
+    constexpr void AddLowerDrawProbe(const LowerDrawProbe& probe) noexcept {
+        if (LowerDrawProbeCount < kMaxLowerDrawProbes && probe.Valid()) {
+            LowerDrawProbes[LowerDrawProbeCount++] = probe;
+        }
+    }
+    // One sprite a probe found, in lower-screen pixels (origin top-left).
+    struct LowerProbeQuad {
+        uint8_t Probe = 0U;
+        float Left = 0.0F;
+        float Top = 0.0F;
+        float Right = 0.0F;
+        float Bottom = 0.0F;
+    };
+    static constexpr size_t kMaxLowerProbeQuads = 32U;
+    // A sprite is two triangles: six vertices in draw order.
+    static constexpr uint32_t kLowerProbeSpriteVertices = 6U;
+    // A quad as one word (probe in the top 4 bits, then four coordinates in
+    // eighths of a pixel, +-2048 px), so a frame's quads can be handed from
+    // the drawing thread to the host without a lock.
+    [[nodiscard]] static constexpr uint64_t PackLowerProbeQuad(const LowerProbeQuad& quad) noexcept {
+        const auto field = [](float value) constexpr noexcept -> uint64_t {
+            const float scaled = value * 8.0F;
+            const float clamped = scaled < -16384.0F ? -16384.0F : (scaled > 16383.0F ? 16383.0F : scaled);
+            const auto fixed = static_cast<int32_t>(clamped < 0.0F ? clamped - 0.5F : clamped + 0.5F);
+            const int32_t bounded = fixed < -16384 ? -16384 : (fixed > 16383 ? 16383 : fixed);
+            return static_cast<uint64_t>(static_cast<uint32_t>(bounded + 16384) & 0x7FFFU);
+        };
+        return (static_cast<uint64_t>(quad.Probe & 0xFU) << 60U) | (field(quad.Left) << 45U) |
+               (field(quad.Top) << 30U) | (field(quad.Right) << 15U) | field(quad.Bottom);
+    }
+    [[nodiscard]] static constexpr LowerProbeQuad UnpackLowerProbeQuad(uint64_t packed) noexcept {
+        const auto field = [packed](uint32_t shift) constexpr noexcept -> float {
+            const auto raw = static_cast<int32_t>((packed >> shift) & 0x7FFFU) - 16384;
+            return static_cast<float>(raw) / 8.0F;
+        };
+        LowerProbeQuad quad;
+        quad.Probe = static_cast<uint8_t>((packed >> 60U) & 0xFU);
+        quad.Left = field(45U);
+        quad.Top = field(30U);
+        quad.Right = field(15U);
+        quad.Bottom = field(0U);
+        return quad;
+    }
+    // The bounds of sprite `sprite` among a draw's points (lower-screen
+    // pixels, kLowerProbeSpriteVertices per sprite, in draw order).
+    [[nodiscard]] static constexpr LowerProbeQuad LowerProbeSpriteBounds(
+        std::span<const std::array<float, 2>> points, size_t sprite) noexcept {
+        LowerProbeQuad quad;
+        const size_t first = sprite * kLowerProbeSpriteVertices;
+        if (first + kLowerProbeSpriteVertices > points.size()) {
+            return quad;
+        }
+        quad.Left = quad.Right = points[first][0];
+        quad.Top = quad.Bottom = points[first][1];
+        for (size_t i = first + 1U; i < first + kLowerProbeSpriteVertices; ++i) {
+            quad.Left = points[i][0] < quad.Left ? points[i][0] : quad.Left;
+            quad.Right = points[i][0] > quad.Right ? points[i][0] : quad.Right;
+            quad.Top = points[i][1] < quad.Top ? points[i][1] : quad.Top;
+            quad.Bottom = points[i][1] > quad.Bottom ? points[i][1] : quad.Bottom;
+        }
+        return quad;
     }
     // Configuration for LowerScreenAutoAction::SubtitleStrip (full-screen
     // cinema caption extraction from the lower screen onto the upper screen).

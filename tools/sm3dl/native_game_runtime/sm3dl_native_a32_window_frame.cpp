@@ -2782,8 +2782,26 @@ bool NativeA32WindowSession::RunFrame() {
             ? true
             : widescreenFilterStorage->LowerHudPresent();
     overlayInput.HideHud = hideHudNow;
+    if (widescreenFilterStorage.has_value()) {
+      std::array<Sm3dlNativeGame::CtrTitleProfile::LowerProbeQuad,
+                 StarboardCtr::TitleOverlayInput::kMaxLowerMarks> probeQuads{};
+      const size_t probeQuadCount = widescreenFilterStorage->LowerProbeQuads(probeQuads);
+      for (size_t i = 0U; i < probeQuadCount; ++i) {
+        overlayInput.LowerMarks[i] = {probeQuads[i].Probe, probeQuads[i].Left, probeQuads[i].Top,
+                                      probeQuads[i].Right, probeQuads[i].Bottom};
+      }
+      overlayInput.LowerMarkCount = static_cast<uint8_t>(probeQuadCount);
+    }
+    overlayInput.StickX = StarboardCtr::TitleOverlayStickFromCirclePad(overlayPad.CirclePadX);
+    overlayInput.StickY = StarboardCtr::TitleOverlayStickFromCirclePad(overlayPad.CirclePadY);
+    if (!inputTimeline.Enabled()) {
+      overlayInput.PointerDown = nativeControlPollingState.HostPointerDown;
+      overlayInput.PointerX = nativeControlPollingState.HostPointerX;
+      overlayInput.PointerY = nativeControlPollingState.HostPointerY;
+    }
     titleOverlayPrevHeld = overlayInput.Held;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
+    titleOverlayLastResult = overlayResult;
     if (!overlayResult.SettingKey.empty()) {
       (void)Sm3dlNativeGame::SettingsMenuRuntime::SetTitleSetting(
           overlayResult.SettingKey, overlayResult.SettingValue);
@@ -2794,6 +2812,19 @@ bool NativeA32WindowSession::RunFrame() {
     titleOverlaySwallowHidMask = StarboardCtr::GuestPadMaskFromTitleOverlayButtons(
         titleOverlaySwallowLatch.Update(overlayInput.Held, overlayResult.SwallowButtons));
     physicalInputFrame.Hid.Buttons &= ~titleOverlaySwallowHidMask;
+    if (overlayResult.SwallowSticks) {
+      physicalInputFrame.Hid.CirclePadX = 0;
+      physicalInputFrame.Hid.CirclePadY = 0;
+      physicalInputFrame.CStick = {};
+    }
+    const auto overlayTouch = StarboardCtr::ApplyTitleOverlayGuestTouch(
+        overlayResult, physicalInputFrame.Hid.TouchPressed,
+        physicalInputFrame.Hid.TouchX, physicalInputFrame.Hid.TouchY);
+    physicalInputFrame.Hid.TouchPressed = overlayTouch.Pressed;
+    physicalInputFrame.Hid.TouchX = overlayTouch.X;
+    physicalInputFrame.Hid.TouchY = overlayTouch.Y;
+  } else {
+    titleOverlayLastResult = {};
   }
   bottomScreenOverlayInputActive = false;
   bottomScreenOverlayConsumeB = false;
@@ -5142,6 +5173,20 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
       &reserveItemShortcutState);
   // Buttons the title's native overlay took this frame never reach the game.
   inputFrame.Hid.Buttons &= ~titleOverlaySwallowHidMask;
+  // The same for the sticks and the touch screen (a timeline's as well).
+  if (titleOverlayLastResult.SwallowSticks) {
+    inputFrame.Hid.CirclePadX = 0;
+    inputFrame.Hid.CirclePadY = 0;
+    inputFrame.CStick = {};
+  }
+  if (titleOverlayLastResult.GuestTouch || titleOverlayLastResult.SwallowPointer) {
+    const auto overlayTouch = StarboardCtr::ApplyTitleOverlayGuestTouch(
+        titleOverlayLastResult, inputFrame.Hid.TouchPressed,
+        inputFrame.Hid.TouchX, inputFrame.Hid.TouchY);
+    inputFrame.Hid.TouchPressed = overlayTouch.Pressed;
+    inputFrame.Hid.TouchX = overlayTouch.X;
+    inputFrame.Hid.TouchY = overlayTouch.Y;
+  }
   if (inputTimeline.Enabled() && bottomScreenOverlayInputActive) {
     inputFrame.Hid.Buttons &=
         ~Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Select);

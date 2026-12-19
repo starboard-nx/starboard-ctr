@@ -14,6 +14,7 @@
 // layout, what to draw, how navigation works) lives in the title's own
 // repository; this header is title-agnostic.
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -62,6 +63,27 @@ struct TitleOverlayInput {
     bool LowerHudPresent = true;
     // The player turned the gameplay HUD off in the settings menu.
     bool HideHud = false;
+    // The left stick after its dead zone, -1..1 (X to the right, Y up).
+    float StickX = 0.0F;
+    float StickY = 0.0F;
+    // A finger on the touch screen (the mouse on a desktop): where on the
+    // picture it is, 0..1 across and down. PointerDown is false while the
+    // screen is not touched.
+    bool PointerDown = false;
+    float PointerX = 0.0F;
+    float PointerY = 0.0F;
+    // Sprites the runtime found on the guest's lower screen for the title's
+    // draw probes (lower-screen pixels, origin top-left), in draw order.
+    struct LowerMark {
+        uint8_t Probe = 0U;
+        float Left = 0.0F;
+        float Top = 0.0F;
+        float Right = 0.0F;
+        float Bottom = 0.0F;
+    };
+    static constexpr size_t kMaxLowerMarks = 32U;
+    std::array<LowerMark, kMaxLowerMarks> LowerMarks{};
+    uint8_t LowerMarkCount = 0U;
 };
 
 struct TitleOverlayInputResult {
@@ -85,7 +107,47 @@ struct TitleOverlayInputResult {
     // so both places stay the same.
     std::string_view SettingKey{};
     int SettingValue = 0;
+    // The guest must not see the sticks this frame (the overlay moves a
+    // pointer of its own with them while the guest runs).
+    bool SwallowSticks = false;
+    // The guest must not see the touch screen this frame, except for a
+    // GuestTouch below (the finger is on the overlay's own picture).
+    bool SwallowPointer = false;
+    // The player touches the guest's lower screen through the overlay: a
+    // part of that screen the overlay shows itself (ScreenRegion), under the
+    // player's finger or under a pointer they hold a button on. The point is
+    // in lower-screen pixels (320 x 240). The guest must run to see it.
+    bool GuestTouch = false;
+    uint16_t GuestTouchX = 0U;
+    uint16_t GuestTouchY = 0U;
 };
+
+// The left stick of a guest pad as TitleOverlayInput::StickX / StickY (the
+// circle pad reaches about 156 either way).
+[[nodiscard]] constexpr float TitleOverlayStickFromCirclePad(int32_t circle) noexcept {
+    constexpr float kFull = 156.0F;
+    const float value = static_cast<float>(circle) / kFull;
+    return value < -1.0F ? -1.0F : value > 1.0F ? 1.0F : value;
+}
+
+// What the guest's touch screen reads after an overlay's result: the
+// overlay's own touch, nothing at all, or what the host found.
+struct TitleOverlayGuestTouch {
+    bool Pressed = false;
+    uint16_t X = 0U;
+    uint16_t Y = 0U;
+};
+[[nodiscard]] constexpr TitleOverlayGuestTouch ApplyTitleOverlayGuestTouch(
+    const TitleOverlayInputResult& result, bool pressed, uint16_t x, uint16_t y) noexcept {
+    if (result.GuestTouch) {
+        return {true, static_cast<uint16_t>(result.GuestTouchX > 319U ? 319U : result.GuestTouchX),
+                static_cast<uint16_t>(result.GuestTouchY > 239U ? 239U : result.GuestTouchY)};
+    }
+    if (result.SwallowPointer) {
+        return {false, 0U, 0U};
+    }
+    return {pressed, x, y};
+}
 
 // Direction auto-repeat: the first repeat after kFirstDelay, then every
 // kInterval, while the same direction stays held.

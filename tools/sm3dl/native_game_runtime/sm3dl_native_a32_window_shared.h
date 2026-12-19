@@ -439,6 +439,11 @@ struct NativeControlPollingState {
   bool DevMouseRightHeld = false;
   std::array<float, 2> DevPadLeftStick{};
   std::array<float, 2> DevPadRightStick{};
+  // The finger on the touch screen (the left mouse button on a desktop) as
+  // a fraction of the window, whatever the page does with touches.
+  bool HostPointerDown = false;
+  float HostPointerX = 0.0F;
+  float HostPointerY = 0.0F;
   bool DevPadLeftShoulder = false;
   bool DevPadRightShoulder = false;
   uint64_t CachedConfigRevision = 0U;

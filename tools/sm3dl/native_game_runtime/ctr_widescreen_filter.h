@@ -1735,6 +1735,67 @@ template <typename StateT, typename MemoryT>
     return bounds;
 }
 
+// The NDC position of every vertex of a draw, in draw order (a vertex shared
+// by index is repeated). For the few small draws whose sprites are wanted
+// one by one; nothing is cached.
+template <typename StateT, typename MemoryT>
+[[nodiscard]] bool MeasureNdcPointsUncached(
+    const StateT& state,
+    const MemoryT& memory,
+    const ShaderProgramView& shaderView,
+    const std::array<std::array<float, 4>, 16>& defaultAttrs,
+    const PositionRegInfo& posInfo,
+    std::vector<std::array<float, 2>>& points) {
+    points.clear();
+    const uint32_t vertexCount = state.VertexInput.VertexCount;
+    if (!posInfo.Found || vertexCount == 0U || vertexCount > kMaxMeasuredVertices ||
+        shaderView.FloatUniforms == nullptr || shaderView.IntegerUniforms == nullptr ||
+        shaderView.BooleanUniforms == nullptr || shaderView.Program.empty()) {
+        return false;
+    }
+    PicaVertexProgramCpuInput cpuIn{};
+    cpuIn.Program = shaderView.Program;
+    cpuIn.Swizzles = shaderView.Swizzles;
+    cpuIn.FloatUniforms = shaderView.FloatUniforms;
+    cpuIn.IntegerUniforms = shaderView.IntegerUniforms;
+    cpuIn.BooleanUniforms = shaderView.BooleanUniforms;
+    cpuIn.EntryPoint = state.ShaderInterface.VertexMainOffset;
+    cpuIn.ProgramIdentity = shaderView.ProgramIdentity;
+    cpuIn.SwizzleIdentity = shaderView.SwizzleIdentity;
+    PicaVertexProgramOutputSession session;
+    if (!session.Init(cpuIn, posInfo.Register)) {
+        return false;
+    }
+    DrawVertexFetcher fetcher;
+    fetcher.Init(defaultAttrs, state, /*needFullBase=*/true);
+    if (fetcher.InvalidLayout) {
+        return false;
+    }
+    fetcher.PrepareBatch(state, memory, vertexCount);
+    std::array<std::array<float, 4>, 16> evalInputs{};
+    for (auto& reg : evalInputs) reg = {0.0F, 0.0F, 0.0F, 1.0F};
+    points.reserve(vertexCount);
+    for (uint32_t index = 0U; index < vertexCount; ++index) {
+        uint32_t vertex = 0U;
+        std::array<float, 4> clip{};
+        if (!fetcher.VertexIndex(state, memory, index, vertex) ||
+            !fetcher.Fetch(defaultAttrs, state, memory, vertex, evalInputs) ||
+            !session.Eval(evalInputs, clip)) {
+            points.clear();
+            return false;
+        }
+        const float w = clip[posInfo.Component[3]];
+        const float x = clip[posInfo.Component[0]];
+        const float y = clip[posInfo.Component[1]];
+        if (!IsFiniteBits(w) || !IsFiniteBits(x) || !IsFiniteBits(y) || std::fabs(w) < 1.0e-6F) {
+            points.clear();
+            return false;
+        }
+        points.push_back({x / w, y / w});
+    }
+    return true;
+}
+
 // Bounded, zero-allocation-in-steady-state per-draw NDC bounds cache.
 // Layer 1 (zero-gather version hit): when native memory has no physical aliases
 // and program/swizzle mutation identities are tracked, verifies registers,
@@ -2819,6 +2880,28 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mLowerHudMinLowerDraws = minLowerDraws;
     }
 
+    void SetLowerDrawProbes(const CtrTitleProfile::LowerDrawProbe* probes, size_t count) noexcept {
+        mLowerDrawProbeCount = 0U;
+        if (probes != nullptr) {
+            for (size_t i = 0U; i < count && mLowerDrawProbeCount < CtrTitleProfile::kMaxLowerDrawProbes; ++i) {
+                if (probes[i].Valid()) {
+                    mLowerDrawProbes[mLowerDrawProbeCount++] = probes[i];
+                }
+            }
+        }
+    }
+
+    // The sprites the draw probes found in the last finished lower-screen
+    // pass, in draw order. Safe to call from the host thread.
+    [[nodiscard]] size_t LowerProbeQuads(std::span<CtrTitleProfile::LowerProbeQuad> out) const noexcept {
+        const size_t count = std::min<size_t>(
+            {mLastLowerProbeQuadCount.load(std::memory_order_relaxed), out.size(), mLastLowerProbeQuads.size()});
+        for (size_t i = 0U; i < count; ++i) {
+            out[i] = CtrTitleProfile::UnpackLowerProbeQuad(mLastLowerProbeQuads[i].load(std::memory_order_relaxed));
+        }
+        return count;
+    }
+
     // Safe to call from the host thread every frame; latched on the guest
     // thread at each upper display transfer so a frame is never half-composed.
     void SetLowerHudComposeEnabled(bool enabled) noexcept {
@@ -3035,6 +3118,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mCurrentLowerTexturedDraws = 0U;
         mCurrentLowerNonBackdropDraws = 0U;
         mCurrentLowerMatchedHudMask = 0U;
+        mCurrentLowerProbeQuadCount = 0U;
+        mLastLowerProbeQuadCount.store(0U, std::memory_order_relaxed);
         mCurrentLowerHudPresenceMask = 0U;
         mCurrentAutoModeProbeHits = 0U;
         mCurrentQuickTapProbeHits = 0U;
@@ -3402,6 +3487,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mLastLowerNonBackdropDraws.store(nonBackdropDraws, std::memory_order_relaxed);
             mLastMatchedLowerHudMask.store(matchedHudMask, std::memory_order_relaxed);
             mLastLowerHudPresenceMask.store(presenceHudMask, std::memory_order_relaxed);
+            for (uint8_t i = 0U; i < mCurrentLowerProbeQuadCount; ++i) {
+                mLastLowerProbeQuads[i].store(mCurrentLowerProbeQuads[i], std::memory_order_relaxed);
+            }
+            mLastLowerProbeQuadCount.store(mCurrentLowerProbeQuadCount, std::memory_order_relaxed);
+            mCurrentLowerProbeQuadCount = 0U;
             UpdateLowerClassifiers(draws, presenceHudMask, autoProbeHits, quickTapProbeHits);
             {
                 const int activeAuto = mActiveAutoModeIndex.load(std::memory_order_relaxed);
@@ -3721,6 +3811,117 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return true;
     }
 
+    // The NDC position of each vertex of a small draw, in draw order.
+    bool MeasureDrawNdcPoints(const std::array<uint32_t, 0x300>& registers,
+                              const Sm3dlPicaShaderState& shader,
+                              const std::array<std::array<float, 4>, 96>& floatUniforms,
+                              const std::array<std::array<float, 4>, 16>& defaultAttrs,
+                              bool indexed,
+                              const Sm3dlPicaRegisterFile* pagedRegisters,
+                              const PositionRegInfo& posInfo,
+                              std::vector<std::array<float, 2>>& points) {
+        points.clear();
+        constexpr uint8_t kMeasureGroups =
+            CtrWidescreenMeasureDetail::kDirtyVertexInput |
+            CtrWidescreenMeasureDetail::kDirtyShaderInterface;
+        if (!EnsureScratchGroupsDecoded(kMeasureGroups, registers, indexed, pagedRegisters)) {
+            return false;
+        }
+        const auto& state = mDecodedTracker.State();
+        CtrWidescreenMeasureDetail::ShaderProgramView shaderView{};
+        shaderView.Program = std::span<const uint32_t>(
+            shader.Program.data(),
+            std::min<size_t>(shader.ProgramWordCount, shader.Program.size()));
+        shaderView.Swizzles = std::span<const uint32_t>(
+            shader.Swizzles.data(),
+            std::min<size_t>(shader.SwizzleWordCount, shader.Swizzles.size()));
+        shaderView.ProgramIdentity = shader.Program.MutationIdentity();
+        shaderView.SwizzleIdentity = shader.Swizzles.MutationIdentity();
+        shaderView.FloatUniforms = &floatUniforms;
+        shaderView.IntegerUniforms = &shader.IntegerUniforms;
+        shaderView.BooleanUniforms = &shader.BooleanUniforms;
+        return CtrWidescreenMeasureDetail::MeasureNdcPointsUncached(
+            state, mMemory, shaderView, defaultAttrs, posInfo, points);
+    }
+
+    void PushLowerProbeQuad(uint8_t probe, float left, float top, float right, float bottom) noexcept {
+        if (mCurrentLowerProbeQuadCount >= mCurrentLowerProbeQuads.size()) {
+            return;
+        }
+        const uint64_t packed = CtrTitleProfile::PackLowerProbeQuad({probe, left, top, right, bottom});
+        for (uint8_t i = 0U; i < mCurrentLowerProbeQuadCount; ++i) {
+            if (mCurrentLowerProbeQuads[i] == packed) {
+                return;
+            }
+        }
+        mCurrentLowerProbeQuads[mCurrentLowerProbeQuadCount++] = packed;
+    }
+
+    // Notes the sprites of a measured, textured lower-screen draw that a
+    // draw probe asks for. [left..right, top..bottom] are the draw's bounds
+    // in lower-screen pixels.
+    void RecordLowerDrawProbes(const std::array<uint32_t, 0x300>& registers,
+                               const Sm3dlPicaShaderState& shader,
+                               const std::array<std::array<float, 4>, 96>& floatUniforms,
+                               const std::array<std::array<float, 4>, 16>& defaultAttrs,
+                               bool indexed,
+                               const Sm3dlPicaRegisterFile* pagedRegisters,
+                               const PositionRegInfo& posInfo,
+                               float left, float top, float right, float bottom,
+                               float vpHalfW, float vpHalfH, int32_t vpCornerX, int32_t vpCornerY) {
+        const uint32_t tex0Dim = registers[0x082U];
+        const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
+        const uint32_t tex0H = tex0Dim & 0x7FFU;
+        const uint32_t vertexCount = mDecodedTracker.State().VertexInput.VertexCount;
+        constexpr uint32_t kSpriteVertices = CtrTitleProfile::kLowerProbeSpriteVertices;
+        if (vertexCount < kSpriteVertices || (vertexCount % kSpriteVertices) != 0U) {
+            return;
+        }
+        const uint32_t sprites = vertexCount / kSpriteVertices;
+        bool pointsTried = false;
+        bool pointsOk = false;
+        for (uint8_t i = 0U; i < mLowerDrawProbeCount; ++i) {
+            const auto& probe = mLowerDrawProbes[i];
+            if (!probe.AcceptsTexture(tex0W, tex0H)) {
+                continue;
+            }
+            if (sprites == 1U) {
+                if (probe.AcceptsSize(right - left, bottom - top)) {
+                    PushLowerProbeQuad(i, left, top, right, bottom);
+                }
+                continue;
+            }
+            if (sprites > CtrTitleProfile::kMaxLowerProbeQuads || (right - left) < probe.MinWidth ||
+                (bottom - top) < probe.MinHeight) {
+                continue;
+            }
+            if (!pointsTried) {
+                pointsTried = true;
+                pointsOk = MeasureDrawNdcPoints(registers, shader, floatUniforms, defaultAttrs, indexed,
+                                                pagedRegisters, posInfo, mLowerProbePoints);
+                if (pointsOk) {
+                    for (auto& point : mLowerProbePoints) {
+                        const float ndcX = point[0];
+                        const float ndcY = point[1];
+                        point[0] = kCtrLowerScreenWidth -
+                                   (static_cast<float>(vpCornerY - mLowerBaseCornerY) + (ndcY + 1.0F) * vpHalfH);
+                        point[1] = kCtrLowerScreenHeight -
+                                   (static_cast<float>(vpCornerX - mLowerBaseCornerX) + (ndcX + 1.0F) * vpHalfW);
+                    }
+                }
+            }
+            if (!pointsOk) {
+                continue;
+            }
+            for (uint32_t sprite = 0U; sprite < sprites; ++sprite) {
+                const auto quad = CtrTitleProfile::LowerProbeSpriteBounds(mLowerProbePoints, sprite);
+                if (probe.AcceptsSize(quad.Right - quad.Left, quad.Bottom - quad.Top)) {
+                    PushLowerProbeQuad(i, quad.Left, quad.Top, quad.Right, quad.Bottom);
+                }
+            }
+        }
+    }
+
     // Measures presented screen bounds [outLeft, outRight] in 0..400 and
     // [outTop, outBottom] in 0..240 upper-screen pixels for a 2D draw.
     bool MeasureOrthoScreenBounds(const std::array<uint32_t, 0x300>& registers,
@@ -3816,6 +4017,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 }
                 const float drawW = right - left;
                 const float drawH = bottom - top;
+
+                if (textured && measured && mLowerDrawProbeCount > 0U) {
+                    RecordLowerDrawProbes(registers, shader, floatUniforms, defaultAttrs, indexed,
+                                          pagedRegisters, posInfo, left, top, right, bottom,
+                                          vpHalfW, vpHalfH, vpCornerX, vpCornerY);
+                }
 
                 if (textured) {
                     if (!measured) {
@@ -4973,6 +5180,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::array<CtrTitleProfile::LowerHudRegion, CtrTitleProfile::kMaxLowerHudRegions> mLowerHudRegions{};
     uint8_t mLowerHudRegionCount = 0U;
     uint32_t mLowerHudMinLowerDraws = 0U;
+    std::array<CtrTitleProfile::LowerDrawProbe, CtrTitleProfile::kMaxLowerDrawProbes> mLowerDrawProbes{};
+    uint8_t mLowerDrawProbeCount = 0U;
+    std::array<uint64_t, CtrTitleProfile::kMaxLowerProbeQuads> mCurrentLowerProbeQuads{};
+    uint8_t mCurrentLowerProbeQuadCount = 0U;
+    std::array<std::atomic<uint64_t>, CtrTitleProfile::kMaxLowerProbeQuads> mLastLowerProbeQuads{};
+    std::atomic<uint8_t> mLastLowerProbeQuadCount{0U};
+    std::vector<std::array<float, 2>> mLowerProbePoints;
     static constexpr uint32_t kComposedLowerScratchColorPhys = 0x18600000U;
     std::atomic<bool> mLowerHudComposeEnabled{false};
     std::atomic<bool> mPreserveLowerScreenDuringCompose{false};

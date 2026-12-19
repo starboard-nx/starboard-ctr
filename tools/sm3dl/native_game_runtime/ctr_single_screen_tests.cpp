@@ -7765,7 +7765,69 @@ void TestStarMedalPulseAndSlots() {
 
 } // namespace
 
+void TestLowerDrawProbeHelpers() {
+    using Profile = CtrTitleProfile;
+    Profile::LowerDrawProbe probe;
+    probe.TextureWidth = 32U;
+    probe.TextureHeight = 16U;
+    probe.MinWidth = 14.0F;
+    probe.MaxWidth = 18.0F;
+    probe.MinHeight = 30.0F;
+    probe.MaxHeight = 34.0F;
+    Require(probe.Valid(), "a probe with a size range is valid");
+    Require(!Profile::LowerDrawProbe{}.Valid(), "an empty probe is not valid");
+    Require(probe.AcceptsTexture(32U, 16U) && !probe.AcceptsTexture(16U, 16U),
+            "a probe takes only its own texture size");
+    Require(probe.AcceptsSize(16.0F, 32.0F) && !probe.AcceptsSize(16.0F, 16.0F) &&
+                !probe.AcceptsSize(47.0F, 75.0F),
+            "a probe takes only sprites of its own drawn size");
+    Profile::LowerDrawProbe anyTexture;
+    anyTexture.MinWidth = 250.0F;
+    anyTexture.MaxWidth = 520.0F;
+    anyTexture.MinHeight = 250.0F;
+    anyTexture.MaxHeight = 520.0F;
+    Require(anyTexture.AcceptsTexture(256U, 256U) && anyTexture.AcceptsTexture(512U, 512U),
+            "a probe without a texture size takes any texture");
+
+    Profile profile;
+    profile.AddLowerDrawProbe(Profile::LowerDrawProbe{});
+    profile.AddLowerDrawProbe(probe);
+    Require(profile.LowerDrawProbeCount == 1U && profile.LowerDrawProbes[0].TextureWidth == 32U,
+            "only valid probes are kept, in order");
+
+    const Profile::LowerProbeQuad quad{3U, -134.0F, -248.0F, 378.0F, 264.5F};
+    const Profile::LowerProbeQuad back = Profile::UnpackLowerProbeQuad(Profile::PackLowerProbeQuad(quad));
+    Require(back.Probe == 3U && Near(back.Left, -134.0F, 0.07F) && Near(back.Top, -248.0F, 0.07F) &&
+                Near(back.Right, 378.0F, 0.07F) && Near(back.Bottom, 264.5F, 0.07F),
+            "a quad survives packing to within an eighth of a pixel");
+    const Profile::LowerProbeQuad far =
+        Profile::UnpackLowerProbeQuad(Profile::PackLowerProbeQuad({1U, -9000.0F, 0.0F, 9000.0F, 12.8F}));
+    Require(far.Probe == 1U && Near(far.Left, -2048.0F, 0.2F) && Near(far.Right, 2047.9F, 0.2F) &&
+                Near(far.Bottom, 12.8F, 0.07F),
+            "coordinates far off the screen are clamped, not wrapped");
+
+    // Two sprites in one draw: each is found by its own six vertices.
+    const std::array<std::array<float, 2>, 12> points{{
+        {144.0F, 119.0F}, {160.0F, 119.0F}, {144.0F, 151.0F}, {144.0F, 151.0F}, {160.0F, 119.0F}, {160.0F, 151.0F},
+        {175.0F, 76.0F},  {191.0F, 76.0F},  {175.0F, 108.0F}, {175.0F, 108.0F}, {191.0F, 76.0F},  {191.0F, 108.0F},
+    }};
+    const Profile::LowerProbeQuad first = Profile::LowerProbeSpriteBounds(points, 0U);
+    const Profile::LowerProbeQuad second = Profile::LowerProbeSpriteBounds(points, 1U);
+    Require(Near(first.Left, 144.0F) && Near(first.Top, 119.0F) && Near(first.Right, 160.0F) &&
+                Near(first.Bottom, 151.0F),
+            "the first sprite of a batched draw has its own bounds");
+    Require(Near(second.Left, 175.0F) && Near(second.Top, 76.0F) && Near(second.Right, 191.0F) &&
+                Near(second.Bottom, 108.0F),
+            "the second sprite of a batched draw has its own bounds");
+    Require(probe.AcceptsSize(first.Right - first.Left, first.Bottom - first.Top) &&
+                probe.AcceptsSize(second.Right - second.Left, second.Bottom - second.Top),
+            "each sprite of a batched draw passes the probe on its own");
+    const Profile::LowerProbeQuad none = Profile::LowerProbeSpriteBounds(points, 2U);
+    Require(none.Right == none.Left && none.Bottom == none.Top, "a sprite past the draw's end is empty");
+}
+
 int main() {
+    TestLowerDrawProbeHelpers();
     // The withheld raw copy is opt-in (ctr_single_screen.cpp); its tests run
     // with it on.
     setenv("SM3DL_WITHHOLD_RAW_COPIES", "1", 1);

@@ -1330,6 +1330,18 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   // Sampled every poll so a press latched outside a touch-enabled page is
   // consumed (and so never replayed when one opens).
   const auto switchTouch = SampleSwitchTouch(guestRefreshWillConsume);
+  pollingState.HostPointerDown = switchTouch.Pressed;
+  pollingState.HostPointerX = switchTouch.X;
+  pollingState.HostPointerY = switchTouch.Y;
+#else
+  {
+    const auto hostPointer = window.GetMousePos();
+    const float hostWidth = std::max(static_cast<float>(window.GetWidth()), 1.0F);
+    const float hostHeight = std::max(static_cast<float>(window.GetHeight()), 1.0F);
+    pollingState.HostPointerDown = !hostGuiVisible && window.GetMouseState(Ship::LUS_MOUSE_BTN_LEFT);
+    pollingState.HostPointerX = std::clamp(static_cast<float>(hostPointer.x) / hostWidth, 0.0F, 1.0F);
+    pollingState.HostPointerY = std::clamp(static_cast<float>(hostPointer.y) / hostHeight, 0.0F, 1.0F);
+  }
 #endif
   if (nativeFrontendTouchEnabled && !hostGuiVisible) {
     if (window.IsMouseCaptured()) {

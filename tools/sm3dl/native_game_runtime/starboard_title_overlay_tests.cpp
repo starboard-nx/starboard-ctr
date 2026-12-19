@@ -88,9 +88,44 @@ void TestRegion() {
     Require(!provider.Enabled(), "empty provider is off");
 }
 
+void TestStickAndGuestTouch() {
+    Require(TitleOverlayStickFromCirclePad(0) == 0.0F, "A resting stick reads zero");
+    Require(TitleOverlayStickFromCirclePad(156) == 1.0F && TitleOverlayStickFromCirclePad(-156) == -1.0F,
+            "The full circle pad reads one either way");
+    Require(TitleOverlayStickFromCirclePad(400) == 1.0F && TitleOverlayStickFromCirclePad(-400) == -1.0F,
+            "A value past the pad's reach is clamped");
+    Require(TitleOverlayStickFromCirclePad(78) == 0.5F, "Half the reach reads a half");
+
+    TitleOverlayInputResult none{};
+    auto touch = ApplyTitleOverlayGuestTouch(none, true, 100U, 50U);
+    Require(touch.Pressed && touch.X == 100U && touch.Y == 50U, "Without an overlay touch the host's touch stays");
+    touch = ApplyTitleOverlayGuestTouch(none, false, 0U, 0U);
+    Require(!touch.Pressed, "Without any touch the guest sees none");
+
+    TitleOverlayInputResult swallow{};
+    swallow.SwallowPointer = true;
+    touch = ApplyTitleOverlayGuestTouch(swallow, true, 100U, 50U);
+    Require(!touch.Pressed, "A swallowed pointer never reaches the guest");
+
+    TitleOverlayInputResult own{};
+    own.SwallowPointer = true;
+    own.GuestTouch = true;
+    own.GuestTouchX = 20U;
+    own.GuestTouchY = 30U;
+    touch = ApplyTitleOverlayGuestTouch(own, false, 0U, 0U);
+    Require(touch.Pressed && touch.X == 20U && touch.Y == 30U, "The overlay's own touch reaches the guest");
+    touch = ApplyTitleOverlayGuestTouch(own, true, 300U, 200U);
+    Require(touch.Pressed && touch.X == 20U && touch.Y == 30U, "The overlay's touch wins over the host's");
+    own.GuestTouchX = 900U;
+    own.GuestTouchY = 900U;
+    touch = ApplyTitleOverlayGuestTouch(own, false, 0U, 0U);
+    Require(touch.X == 319U && touch.Y == 239U, "A point past the lower screen is kept on it");
+}
+
 } // namespace
 
 int main() {
+    TestStickAndGuestTouch();
     TestRepeat();
     TestSwallowLatch();
     TestPadMapping();

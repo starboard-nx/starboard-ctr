@@ -1126,6 +1126,7 @@ void NativeA32WindowSession::Setup() {
                                     titleProfile.LowerHudRegionCount,
                                     titleProfile.LowerHudMinLowerDraws);
         }
+        filter.SetLowerDrawProbes(titleProfile.LowerDrawProbes.data(), titleProfile.LowerDrawProbeCount);
         if (titleProfile.HasUpperHudRegions()) {
           filter.SetUpperHudRegions(titleProfile.UpperHudRegions.data(),
                                     titleProfile.UpperHudRegionCount);
