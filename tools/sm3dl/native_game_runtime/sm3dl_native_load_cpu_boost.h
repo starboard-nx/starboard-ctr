@@ -19,8 +19,11 @@ namespace Sm3dlNativeGame {
 
 class NativeLoadCpuBoost {
   public:
-    // ~133 ms (8 consecutive zero-draw loading refreshes) before lowering GPU clocks for FastLoad.
-    static constexpr uint32_t kOnAfterRefreshes = 8U;
+    // ~50 ms (3 consecutive zero-draw loading refreshes) before lowering GPU clocks for FastLoad.
+    static constexpr uint32_t kOnAfterRefreshes = 3U;
+    // A single zero-draw refresh that already stalled >= 35 ms is a genuine
+    // synchronous area/room load: engage FastLoad immediately for the next refresh.
+    static constexpr double kSlowZeroDrawImmediateSeconds = 0.035;
     // 30 s: longer than any load; then off until a refresh without loading.
     static constexpr uint32_t kMaximumRefreshes = 1800U;
 
@@ -62,8 +65,14 @@ class NativeLoadCpuBoost {
         if (hadDraws) {
             return Observe(false);
         }
+        const bool slowZeroDrawStall =
+            loadBoostBudgetSeconds > 0.0 &&
+            refreshElapsedSeconds >= kSlowZeroDrawImmediateSeconds;
+        if (mEnabled && slowZeroDrawStall && mRun + 1U < kOnAfterRefreshes) {
+            mRun = kOnAfterRefreshes - 1U;
+        }
         const bool zeroDrawLoading =
-            refreshBoosted || lowPriorityReady ||
+            refreshBoosted || lowPriorityReady || slowZeroDrawStall ||
             (loadBoostBudgetSeconds > 0.0 &&
              refreshElapsedSeconds >= loadBoostBudgetSeconds);
         return Observe(zeroDrawLoading);

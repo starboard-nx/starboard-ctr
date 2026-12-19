@@ -56,6 +56,10 @@ struct TitleOverlayInput {
     // The runtime shows the guest's lower screen as a panel of its own (a
     // screen the guest needs touch or its second screen for).
     bool LowerScreenShown = false;
+    // True when the runtime's lower-screen HUD detector sees an active
+    // gameplay HUD (or when the title does not configure lower HUD regions).
+    // False on boot, title, and loading screens where gameplay HUD is absent.
+    bool LowerHudPresent = true;
 };
 
 struct TitleOverlayInputResult {

@@ -2485,8 +2485,76 @@ bool NativeA32WindowSession::RunFrame() {
         std::max(0.0, plannedTotalDelayMs - startOffsetPastBoundaryMs);
     if (targetSleepMs >= 0.5) {
       const auto sleepStart = std::chrono::steady_clock::now();
-      std::this_thread::sleep_for(
-          std::chrono::microseconds(static_cast<int64_t>(targetSleepMs * 1000.0)));
+      const auto wakeDeadline =
+          sleepStart +
+          std::chrono::microseconds(static_cast<int64_t>(targetSleepMs * 1000.0));
+      // Donate idle input-delay sleep time to ready background threads (e.g.
+      // async region/asset streamers) using small slices, stopping with >=0.8 ms
+      // margin before wakeDeadline so live input polling keeps identical phase.
+      if (!guestRefreshInterrupted && guestRefreshesDue == 1U &&
+          !hostGuiVisiblePre && loadBoost.HasPostPresentBudget() &&
+          targetSleepMs >= 1.5 && process.OnlyBackgroundThreadsReady()) {
+        auto *const idleGxWorker =
+            gxWorkerStorage.has_value() ? &*gxWorkerStorage : nullptr;
+        const std::atomic<bool> *const idleGxAttention =
+            idleGxWorker != nullptr ? &idleGxWorker->Attention() : nullptr;
+        const auto boostStop = wakeDeadline - std::chrono::microseconds(800);
+        constexpr unsigned kMaxIdleSlices = 16U;
+        bool ranIdleBoost = false;
+        for (unsigned slice = 0U; slice < kMaxIdleSlices; ++slice) {
+          if (std::chrono::steady_clock::now() >= boostStop) {
+            break;
+          }
+          const double elapsedFromBoundarySec =
+              (startOffsetPastBoundaryMs +
+               std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - sleepStart)
+                   .count()) /
+              1000.0;
+          if (!loadBoost.AllowsPostPresent(process.OnlyBackgroundThreadsReady(),
+                                           elapsedFromBoundarySec, false)) {
+            break;
+          }
+          if ((idleGxWorker != nullptr &&
+               (idleGxWorker->Busy() || idleGxWorker->FinishedPending())) ||
+              (submissionQueueStorage.has_value() &&
+               (!submissionQueueStorage->PendingDraws().empty() ||
+                !submissionQueueStorage->PendingCompletions().empty() ||
+                !submissionQueueStorage->PendingDisplayTransfers().empty() ||
+                !submissionQueueStorage->PendingMemoryFills().empty()))) {
+            break;
+          }
+          const auto sliceStart = FastClockNow();
+          Sm3dlNativeGame::NativeA32ProcessRunResult idleResult{};
+          {
+            Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
+                Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum);
+            idleResult = RunUntilGuestWait(
+                process,
+                Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget,
+                idleGxAttention);
+          }
+          const double sliceSec = FastSecondsSince(sliceStart);
+          phaseTiming.GuestSeconds += sliceSec;
+          phaseTiming.PicaSubmitBoostSeconds += sliceSec;
+          RequireRunnableGuest(idleResult);
+          ranIdleBoost = true;
+          if (idleResult.Kind !=
+                  Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded ||
+              !process.OnlyBackgroundThreadsReady() ||
+              (idleGxAttention != nullptr &&
+               idleGxAttention->load(std::memory_order_acquire))) {
+            break;
+          }
+        }
+        if (ranIdleBoost) {
+          loadBoost.RecordPostPresentBoost(process.OnlyBackgroundThreadsReady());
+        }
+      }
+      const auto nowAfterBoost = std::chrono::steady_clock::now();
+      if (nowAfterBoost < wakeDeadline) {
+        std::this_thread::sleep_until(wakeDeadline);
+      }
       actualSleptDelayMs = std::max(
           0.0,
           std::chrono::duration<double, std::milli>(
@@ -2691,6 +2759,10 @@ bool NativeA32WindowSession::RunFrame() {
         (widescreenFilterStorage->UpperBottomDialogActive() ||
          widescreenFilterStorage->UpperTopDialogActive());
     overlayInput.LowerScreenShown = ovPreInput.ModalOpen || ovPreInput.AutoModalActive;
+    overlayInput.LowerHudPresent =
+        (!widescreenFilterStorage.has_value() || !titleProfile.HasLowerHudRegions())
+            ? true
+            : widescreenFilterStorage->LowerHudPresent();
     titleOverlayPrevHeld = overlayInput.Held;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
     titleOverlayHoldsGuest = overlayResult.HoldsGuest;
@@ -3370,6 +3442,63 @@ bool NativeA32WindowSession::RunFrame() {
   if (deferredDspAudioFrames != 0U) {
     Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::GuestRefresh);
     DeliverDspAudioFrames(std::exchange(deferredDspAudioFrames, 0U));
+  }
+  // Post-present background load boost for 60 Hz native titles: after the
+  // visual frame and DSP audio are already submitted, donate remaining safe
+  // wall-clock headroom (accounting for inputFrameDelay) to ready background
+  // streaming threads without delaying rendering or input polling.
+  if (guestRefreshesRunThisPass > 0U && !guestRefreshInterrupted &&
+      !loadBoostCatchingUp && !hostGuiVisible &&
+      loadBoost.HasPostPresentBudget() && process.OnlyBackgroundThreadsReady()) {
+    auto *const postGxWorker =
+        gxWorkerStorage.has_value() ? &*gxWorkerStorage : nullptr;
+    const std::atomic<bool> *const postGxAttention =
+        postGxWorker != nullptr ? &postGxWorker->Attention() : nullptr;
+    constexpr unsigned kMaxPostSlices = 16U;
+    bool ranPostBoost = false;
+    for (unsigned slice = 0U; slice < kMaxPostSlices; ++slice) {
+      const double totalElapsedSec =
+          (effectiveDelayFromBoundaryMs / 1000.0) +
+          FastSecondsSince(hostFrameGuestStart);
+      if (!loadBoost.AllowsPostPresent(process.OnlyBackgroundThreadsReady(),
+                                       totalElapsedSec, loadBoostCatchingUp)) {
+        break;
+      }
+      if ((postGxWorker != nullptr &&
+           (postGxWorker->Busy() || postGxWorker->FinishedPending())) ||
+          (submissionQueueStorage.has_value() &&
+           (!submissionQueueStorage->PendingDraws().empty() ||
+            !submissionQueueStorage->PendingCompletions().empty() ||
+            !submissionQueueStorage->PendingDisplayTransfers().empty() ||
+            !submissionQueueStorage->PendingMemoryFills().empty()))) {
+        break;
+      }
+      const auto sliceStart = FastClockNow();
+      Sm3dlNativeGame::NativeA32ProcessRunResult postResult{};
+      {
+        Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
+            Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum);
+        postResult = RunUntilGuestWait(
+            process,
+            Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget,
+            postGxAttention);
+      }
+      const double sliceSec = FastSecondsSince(sliceStart);
+      phaseTiming.GuestSeconds += sliceSec;
+      phaseTiming.PicaSubmitBoostSeconds += sliceSec;
+      RequireRunnableGuest(postResult);
+      ranPostBoost = true;
+      if (postResult.Kind !=
+              Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded ||
+          !process.OnlyBackgroundThreadsReady() ||
+          (postGxAttention != nullptr &&
+           postGxAttention->load(std::memory_order_acquire))) {
+        break;
+      }
+    }
+    if (ranPostBoost) {
+      loadBoost.RecordPostPresentBoost(process.OnlyBackgroundThreadsReady());
+    }
   }
 
   if (launch.ExtendedDiagnostics) {

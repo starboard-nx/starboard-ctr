@@ -1261,12 +1261,19 @@ void NativeA32WindowSession::Setup() {
 #endif
       if (drawBudgetMilliseconds >= 0.0) {
         loadBoost.SetDrawBudgetMilliseconds(drawBudgetMilliseconds);
+        if (titleHooks.Native60Hz && drawBudgetMilliseconds > 0.0) {
+          loadBoost.SetPostPresentBudgetMilliseconds(
+              Sm3dlNativeGame::NativeLoadBoost::kDefaultNative60HzPostPresentBudgetMilliseconds);
+        }
       } else if (titleHooks.Native60Hz) {
         // 60 Hz native titles render every refresh inside 16.67 ms, so cap
-        // background worker boost during active-draw refreshes while keeping
-        // the full budget on zero-draw black loading screens.
+        // pre-present background worker boost during active-draw refreshes
+        // while letting background streaming threads use idle input-delay /
+        // post-present headroom up to kDefaultNative60HzPostPresentBudgetMilliseconds.
         loadBoost.SetDrawBudgetMilliseconds(
             Sm3dlNativeGame::NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds);
+        loadBoost.SetPostPresentBudgetMilliseconds(
+            Sm3dlNativeGame::NativeLoadBoost::kDefaultNative60HzPostPresentBudgetMilliseconds);
       }
     }
 #if defined(__SWITCH__)
@@ -1283,9 +1290,10 @@ void NativeA32WindowSession::Setup() {
       std::fprintf(stderr, "SM3DL_CPU_BOOST_LOAD enabled=%d\n", loadCpuBoost.Enabled() ? 1 : 0);
     }
 #endif
-    std::fprintf(stderr, "SM3DL_LOAD_BOOST budget_ms=%.1f draw_ms=%.1f\n",
+    std::fprintf(stderr, "SM3DL_LOAD_BOOST budget_ms=%.1f draw_ms=%.1f post_present_ms=%.1f\n",
                  loadBoost.BudgetSeconds() * 1000.0,
-                 loadBoost.DrawBudgetSeconds() * 1000.0);
+                 loadBoost.DrawBudgetSeconds() * 1000.0,
+                 loadBoost.PostPresentBudgetSeconds() * 1000.0);
   }
 #if defined(__SWITCH__)
   if (offload.Perf) {

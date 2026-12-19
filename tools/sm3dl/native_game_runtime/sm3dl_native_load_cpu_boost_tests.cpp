@@ -46,9 +46,9 @@ int main() {
     boost.SetEnabled(false);
     Require(!boost.Wanted() && !boost.Observe(true), "turned off: still wanted");
 
-    // Verify lowered 8-refresh engagement threshold (~133 ms at 60 Hz).
-    Require(NativeLoadCpuBoost::kOnAfterRefreshes == 8U,
-            "kOnAfterRefreshes must be 8 refreshes (~133 ms)");
+    // Verify lowered 3-refresh engagement threshold (~50 ms at 60 Hz).
+    Require(NativeLoadCpuBoost::kOnAfterRefreshes == 3U,
+            "kOnAfterRefreshes must be 3 refreshes (~50 ms)");
 
     // Hardware safety gate: ObserveRefresh must NEVER activate FastLoad when
     // hadDraws == true, even under sustained loader activity or CPU stalls.
@@ -61,9 +61,15 @@ int main() {
                 "FastLoad must never activate during refreshes with active draws");
     }
 
+    // Immediate engagement on a genuine >= 35 ms zero-draw synchronous stall.
+    Require(boost.ObserveRefresh(false, false, false, 0.040, 0.011) && boost.Wanted(),
+            "zero-draw >= 35 ms stall must engage FastLoad immediately");
+    Require(!boost.ObserveRefresh(true, false, false, 0.016, 0.011) && !boost.Wanted(),
+            "first draw refresh after slow stall did not immediately drop FastLoad");
+
     // 11 ms catch-22 fix: pure zero-draw loading refreshes that stalled >= 11 ms
-    // before load boost ran (refreshBoosted == false, lowPriorityReady == false)
-    // still engage FastLoad after kOnAfterRefreshes consecutive refreshes.
+    // (but < 35 ms) before load boost ran still engage FastLoad after
+    // kOnAfterRefreshes consecutive refreshes.
     for (uint32_t i = 0; i + 1U < NativeLoadCpuBoost::kOnAfterRefreshes; ++i) {
         Require(!boost.ObserveRefresh(false, false, false, 0.012, 0.011),
                 "zero-draw stall activated too early");

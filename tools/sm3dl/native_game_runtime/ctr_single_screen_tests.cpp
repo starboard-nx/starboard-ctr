@@ -5316,6 +5316,134 @@ void TestCtrWidescreenFilter() {
                     txTop.Draws[1].State.Viewport.CornerX == expTopVp.CornerX,
                 "ApplyToTopDialog must uniformly transform top dialogue backdrop and glyph");
         (void)queue.TakePendingBatch();
+
+        // Centered confirmation modal over a full-screen alpha-blended dim scrim
+        // (and spanning the middle gap y=42..165) must NOT be sheared into top/
+        // middle/bottom bands by UpperDialogTransform.
+        const uint64_t txCountBeforeModal = dlgTxFilter.Stats().TransformedUpperDialogDraws;
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "tx clear top xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "tx clear top lower xfer");
+        (void)queue.TakePendingBatch();
+        auto dimScrim = makeUpperPerspDepthless(0.0F, 0.0F, 400.0F, 240.0F);
+        dimScrim.Registers[0x100U] = 0x100U; // blend enabled
+        dimScrim.Registers[0x101U] = 0x00500000U; // non-zero dst RGB blend factor
+        Require(dlgTxFilter.SubmitDrawPacket(dimScrim), "modal dim scrim");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(60.0F, 42.0F, 340.0F, 56.0F)), "modal top border");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(50.0F, 56.0F, 350.0F, 148.0F)), "modal body");
+        Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(60.0F, 148.0F, 340.0F, 162.0F)), "modal bottom border");
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "modal upper xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "modal lower xfer");
+        Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountBeforeModal,
+                "centered confirmation modal over dim scrim must not be sliced by UpperDialogTransform");
+        (void)queue.TakePendingBatch();
+    }
+
+    // Verify LowerHudRegion::CountsForHudPresence / RequireHudPresence,
+    // UpperHudRegion::RequireLowerHudPresent, and LowerScreenAutoModeRule::RequireNoUpperOverlay.
+    {
+        CtrWidescreenFilter guardFilter(queue, mem, kWide);
+        CtrTitleProfile::LowerHudRegion lowerRegs[2]{};
+        // Region 0: secondary slot (does not establish HUD presence on its own, requires presence).
+        lowerRegs[0].SrcLeft = 252.0F; lowerRegs[0].SrcTop = 104.0F;
+        lowerRegs[0].SrcRight = 326.0F; lowerRegs[0].SrcBottom = 173.0F;
+        lowerRegs[0].AnchorX = 317.5F; lowerRegs[0].AnchorY = 107.0F;
+        lowerRegs[0].TargetX = 384.0F; lowerRegs[0].TargetY = 9.0F;
+        lowerRegs[0].Scale = 0.48F; lowerRegs[0].WideSide = 1.0F;
+        lowerRegs[0].CountsForHudPresence = false;
+        lowerRegs[0].RequireHudPresence = true;
+        // Region 1: anchor counter (establishes HUD presence).
+        lowerRegs[1].SrcLeft = 252.0F; lowerRegs[1].SrcTop = 0.0F;
+        lowerRegs[1].SrcRight = 320.0F; lowerRegs[1].SrcBottom = 34.0F;
+        lowerRegs[1].AnchorX = 320.0F; lowerRegs[1].AnchorY = 2.0F;
+        lowerRegs[1].TargetX = 384.0F; lowerRegs[1].TargetY = 40.5F;
+        lowerRegs[1].Scale = 0.65F; lowerRegs[1].WideSide = 1.0F;
+        lowerRegs[1].CountsForHudPresence = true;
+        lowerRegs[1].RequireHudPresence = false;
+        guardFilter.SetLowerHudRegions(lowerRegs, 2U, 0U);
+        guardFilter.SetLowerHudComposeEnabled(true);
+
+        CtrTitleProfile::UpperHudRegion upperReg{};
+        upperReg.SrcLeft = 324.0F; upperReg.SrcTop = 180.0F;
+        upperReg.SrcRight = 398.0F; upperReg.SrcBottom = 240.0F;
+        upperReg.AnchorX = 387.0F; upperReg.AnchorY = 233.0F;
+        upperReg.TargetX = 388.0F; upperReg.TargetY = 231.0F;
+        upperReg.Scale = 0.66F; upperReg.WideSide = 1.0F;
+        upperReg.SuppressDuringWideOverlay = true;
+        upperReg.RequireLowerHudPresent = true;
+        guardFilter.SetUpperHudRegions(&upperReg, 1U);
+
+        CtrTitleProfile::LowerScreenAutoModeRule subRule{};
+        subRule.Action = LowerScreenAutoAction::SubtitleStrip;
+        subRule.MinTexturedDraws = 1U; subRule.MaxTexturedDraws = 12U;
+        subRule.RequireNoLowerHudMatch = true;
+        subRule.RequireNoUpperOverlay = true;
+        subRule.ProbeLeft = 2.0F; subRule.ProbeTop = 48.0F;
+        subRule.ProbeRight = 318.0F; subRule.ProbeBottom = 188.0F;
+        subRule.MaxProbeDrawWidth = 316.0F; subRule.MaxProbeDrawHeight = 36.0F;
+        subRule.SubtitleSpec.SrcLeft = 2.0F; subRule.SubtitleSpec.SrcTop = 48.0F;
+        subRule.SubtitleSpec.SrcRight = 318.0F; subRule.SubtitleSpec.SrcBottom = 188.0F;
+        subRule.SubtitleSpec.MaxDrawWidth = 316.0F; subRule.SubtitleSpec.MaxDrawHeight = 36.0F;
+        subRule.SubtitleSpec.Scale = 0.62F;
+        subRule.SubtitleSpec.DrawBackdropBar = false;
+        subRule.EnterStreak = 2U; subRule.ExitStreak = 4U;
+        guardFilter.SetLowerAutoModeRules(&subRule, 1U);
+
+        const auto makeUpperPerspDepthless = [&](float l, float t, float r, float b) {
+            const float minX = 1.0F - b / 120.0F;
+            const float maxX = 1.0F - t / 120.0F;
+            const float minY = 1.0F - r / 200.0F;
+            const float maxY = 1.0F - l / 200.0F;
+            auto pkt = makePacket(minX, minY, maxX, maxY, true, 400U, true);
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+            pkt.Registers[0x107U] = 0x1F40U;
+            return pkt;
+        };
+
+        // 1. Wide upper overlay active (e.g. title logo): SubtitleStrip with
+        //    RequireNoUpperOverlay must NOT activate, and RequireLowerHudPresent
+        //    must NOT relocate a bottom-right 2D loading icon when lower HUD is absent.
+        for (int f = 0; f < 3; ++f) {
+            Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "guard title logo");
+            Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 190.0F, 385.0F, 232.0F)), "guard load icon");
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "guard f upper");
+            Require(guardFilter.SubmitDrawPacket(makeLowerRect(80.0F, 110.0F, 260.0F, 128.0F)), "guard lower text");
+            Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "guard f lower");
+            (void)queue.TakePendingBatch();
+        }
+        Require(!guardFilter.LowerSubtitleStripActive(),
+                "RequireNoUpperOverlay must block SubtitleStrip while wide upper overlay is active");
+        Require(guardFilter.Stats().RelocatedUpperHudDraws == 0U,
+                "RequireLowerHudPresent must block bottom-right relocation when lower HUD is absent");
+
+        // 2. No wide upper overlay (story scene): trailing glyph batch inside
+        //    secondary slot [252..326, 104..173] must NOT satisfy HUD presence,
+        //    must NOT break SubtitleStrip, and must NOT be lifted as HUD.
+        for (int f = 0; f < 3; ++f) {
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "story upper");
+            Require(guardFilter.SubmitDrawPacket(makeLowerRect(40.0F, 118.0F, 250.0F, 134.0F)), "story main text");
+            Require(guardFilter.SubmitDrawPacket(makeLowerRect(254.0F, 118.0F, 276.0F, 134.0F)), "story trailing glyphs");
+            Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "story lower");
+            (void)queue.TakePendingBatch();
+        }
+        Require(guardFilter.LowerSubtitleStripActive(),
+                "trailing subtitle glyphs inside secondary slot must not break SubtitleStrip");
+
+        // 3. Gameplay HUD anchor counter arrives: SubtitleStrip exits cleanly,
+        //    secondary slot starts lifting, and RequireLowerHudPresent unlocks.
+        Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "play1 upper");
+        Require(guardFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "play1 anchor");
+        Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "play1 lower");
+        (void)queue.TakePendingBatch();
+        Require(!guardFilter.LowerSubtitleStripActive(),
+                "anchor HUD presence must immediately exit SubtitleStrip");
+        Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 190.0F, 385.0F, 232.0F)), "play2 action");
+        Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "play2 upper");
+        Require(guardFilter.SubmitDrawPacket(makeLowerRect(260.0F, 110.0F, 318.0F, 168.0F)), "play2 secondary");
+        Require(guardFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "play2 anchor");
+        Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "play2 lower");
+        (void)queue.TakePendingBatch();
+        Require(guardFilter.Stats().RelocatedUpperHudDraws == 1U,
+                "RequireLowerHudPresent must relocate once lower HUD presence is active");
     }
 }
 

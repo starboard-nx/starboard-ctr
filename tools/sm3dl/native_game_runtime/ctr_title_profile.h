@@ -254,6 +254,9 @@ struct CtrTitleProfile {
         // For Suppress: only suppress when lower-screen HUD composition is active
         // (turning HUD overlay off restores the native upper-screen widget).
         bool RequiresLowerHudComposed = false;
+        // Only match when at least one lower-screen HUD presence region was
+        // observed (prevents matching non-gameplay loading/transition elements).
+        bool RequireLowerHudPresent = false;
         // When true, Hide HUD drops matching draws during gameplay.
         bool HideWithHud = true;
         // Automatic reaction while a top or bottom upper-screen dialogue box is active.
@@ -402,6 +405,13 @@ struct CtrTitleProfile {
         // flush top-corner placement before action slots above it are unlocked).
         uint8_t AlignWhenGroupAbsent = 0U;
         float AbsentTargetY = 0.0F;
+        // When true (default), matching this region counts toward lower-screen
+        // gameplay HUD presence (used for RequireNoLowerHudMatch auto-mode exits
+        // and RequireHudPresence / RequireLowerHudPresent gating).
+        bool CountsForHudPresence = true;
+        // When true, skip matching/lifting this region unless at least one
+        // CountsForHudPresence region was observed on the current or previous pass.
+        bool RequireHudPresence = false;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
         }
@@ -461,6 +471,10 @@ struct CtrTitleProfile {
         uint32_t MinTexturedDraws = 0U;
         uint32_t MaxTexturedDraws = 0xFFFFFFFFU;
         bool RequireNoLowerHudMatch = true;
+        // When true, block matching while a wide 2D upper-screen overlay or
+        // dialogue banner is active (prevents subtitle rules from matching
+        // title or save-select transitions).
+        bool RequireNoUpperOverlay = false;
         // Optional probe rect (all zeros = skip spatial probe; matches if >=1
         // textured draw fits inside within MaxProbeDrawWidth/Height).
         float ProbeLeft = 0.0F;

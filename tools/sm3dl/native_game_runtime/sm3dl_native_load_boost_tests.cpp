@@ -105,6 +105,8 @@ int main() {
     {
         Require(NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds == 4.5,
                 "60 Hz native draw budget default mismatch");
+        Require(NativeLoadBoost::kDefaultNative60HzPostPresentBudgetMilliseconds == 10.5,
+                "60 Hz native post-present budget default mismatch");
         Require(NativeLoadBoost::kNative60HzActiveDrawBlockBudget == 4096U,
                 "60 Hz native active draw block budget mismatch");
         Require(NativeLoadBoost::kDefaultBackgroundBlockQuantum == 10'000U &&
@@ -115,10 +117,36 @@ int main() {
         native60Boost.SetBudgetMilliseconds(NativeLoadBoost::kDefaultBudgetMilliseconds);
         native60Boost.SetDrawBudgetMilliseconds(
             NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds);
+        Require(!native60Boost.HasPostPresentBudget() &&
+                    !native60Boost.AllowsPostPresent(true, 0.006, false),
+                "post-present boost active before budget is set");
+        native60Boost.SetPostPresentBudgetMilliseconds(
+            NativeLoadBoost::kDefaultNative60HzPostPresentBudgetMilliseconds);
+        Require(native60Boost.HasPostPresentBudget() &&
+                    native60Boost.PostPresentBudgetSeconds() == 0.0105,
+                "post-present budget not stored");
         Require(native60Boost.Allows(true, 0.004, false, /*hadDraws=*/true),
                 "60 Hz draw refresh inside 4.5 ms budget was blocked");
         Require(!native60Boost.Allows(true, 0.0046, false, /*hadDraws=*/true),
                 "60 Hz draw refresh past 4.5 ms budget was boosted");
+        Require(native60Boost.AllowsPostPresent(true, 0.007, false),
+                "60 Hz post-present boost inside 10.5 ms budget was blocked");
+        Require(!native60Boost.AllowsPostPresent(true, 0.0106, false),
+                "60 Hz post-present boost past 10.5 ms budget was allowed");
+        Require(!native60Boost.AllowsPostPresent(true, 0.005, /*catchingUp=*/true),
+                "60 Hz post-present boost allowed during catch-up");
+        Require(!native60Boost.AllowsPostPresent(false, 0.005, false),
+                "60 Hz post-present boost allowed without background thread ready");
+        native60Boost.RecordPostPresentBoost(true);
+        Require(native60Boost.TotalBoostedRefreshes() == 1U,
+                "RecordPostPresentBoost did not increment total count");
+        native60Boost.RecordPostPresentBoost(false);
+        Require(!native60Boost.Suspended(),
+                "RecordPostPresentBoost(false) did not keep boost unsuspended");
+        native60Boost.ClearPostPresentBudget();
+        Require(!native60Boost.HasPostPresentBudget() &&
+                    !native60Boost.AllowsPostPresent(true, 0.005, false),
+                "ClearPostPresentBudget did not disable post-present boost");
         Require(native60Boost.Allows(true, 0.010, false, /*hadDraws=*/false),
                 "60 Hz zero-draw loading screen was capped by draw budget");
 

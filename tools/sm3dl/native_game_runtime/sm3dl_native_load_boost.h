@@ -40,6 +40,11 @@ class NativeLoadBoost {
     // frames stay inside 16.67 ms while zero-draw black loading screens keep
     // the full budget.
     static constexpr double kDefaultNative60HzDrawBudgetMilliseconds = 4.5;
+    // Post-present / input-delay idle window ceiling (total frame wall time
+    // from the VSync boundary) for 60 Hz native titles: leaves >6 ms before
+    // the 16.67 ms deadline while letting background streaming threads use
+    // idle Core 0 time without adding render or input latency.
+    static constexpr double kDefaultNative60HzPostPresentBudgetMilliseconds = 10.5;
     static constexpr uint32_t kNative60HzActiveDrawBlockBudget = 4096U;
     static constexpr uint32_t kDefaultBackgroundBlockQuantum = 10'000U;
     static constexpr uint32_t kZeroDrawLoadBackgroundBlockQuantum = 100'000U;
@@ -63,10 +68,26 @@ class NativeLoadBoost {
         mDrawBudgetSeconds = 0.0;
         mHasDrawBudget = false;
     }
+    // Optional budget for background-only slices run during idle frame-delay
+    // or post-present headroom on 60 Hz native titles. Never exceeds BudgetSeconds().
+    void SetPostPresentBudgetMilliseconds(double milliseconds) noexcept {
+        if (!(milliseconds > 0.0)) milliseconds = 0.0;
+        if (milliseconds > kMaximumBudgetMilliseconds) milliseconds = kMaximumBudgetMilliseconds;
+        mPostPresentBudgetSeconds = milliseconds / 1000.0;
+        mHasPostPresentBudget = true;
+    }
+    void ClearPostPresentBudget() noexcept {
+        mPostPresentBudgetSeconds = 0.0;
+        mHasPostPresentBudget = false;
+    }
     [[nodiscard]] double BudgetSeconds() const noexcept { return mBudgetSeconds; }
     [[nodiscard]] bool HasDrawBudget() const noexcept { return mHasDrawBudget; }
     [[nodiscard]] double DrawBudgetSeconds() const noexcept {
         return mHasDrawBudget ? std::min(mDrawBudgetSeconds, mBudgetSeconds) : mBudgetSeconds;
+    }
+    [[nodiscard]] bool HasPostPresentBudget() const noexcept { return mHasPostPresentBudget; }
+    [[nodiscard]] double PostPresentBudgetSeconds() const noexcept {
+        return mHasPostPresentBudget ? std::min(mPostPresentBudgetSeconds, mBudgetSeconds) : 0.0;
     }
     [[nodiscard]] bool Enabled() const noexcept { return mBudgetSeconds > 0.0; }
 
@@ -81,6 +102,24 @@ class NativeLoadBoost {
                               bool hadDraws = false) const noexcept {
         const double limit = hadDraws ? DrawBudgetSeconds() : mBudgetSeconds;
         return Enabled() && lowPriorityReady && !mSuspended && !catchingUp && elapsedSeconds < limit;
+    }
+
+    // Idle-window (input-delay sleep or post-present) background slice gate.
+    [[nodiscard]] bool AllowsPostPresent(bool lowPriorityReady, double frameElapsedSeconds,
+                                         bool catchingUp = false) const noexcept {
+        return Enabled() && mHasPostPresentBudget && lowPriorityReady && !mSuspended &&
+               !catchingUp && frameElapsedSeconds < PostPresentBudgetSeconds();
+    }
+
+    // Bookkeeping for idle-window background slices run outside RunGuestRefresh.
+    void RecordPostPresentBoost(bool lowPriorityStillReady) noexcept {
+        if (!lowPriorityStillReady) {
+            mBoostedInARow = 0;
+            mSuspended = false;
+            return;
+        }
+        ++mTotalBoostedRefreshes;
+        if (++mBoostedInARow >= kMaximumBoostedRefreshes) mSuspended = true;
     }
 
     // Per-slice block budget for load-boost execution:
@@ -121,9 +160,11 @@ class NativeLoadBoost {
   private:
     double mBudgetSeconds = 0.0;
     double mDrawBudgetSeconds = 0.0;
+    double mPostPresentBudgetSeconds = 0.0;
     uint32_t mBoostedInARow = 0;
     uint64_t mTotalBoostedRefreshes = 0;
     bool mHasDrawBudget = false;
+    bool mHasPostPresentBudget = false;
     bool mSuspended = false;
 };
 
