@@ -3100,6 +3100,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mUpperDimScrimSeenThisPass = false;
         mUpperPauseMenuSeenThisPass = false;
         mUpperCenterModalSeenThisPass = false;
+        mUpperBandDialogSeenThisPass = false;
+        mUpperBandDialogActive.store(false, std::memory_order_relaxed);
         mUpperWideOverlayActive.store(false, std::memory_order_relaxed);
         mUpperBottomDialogActive.store(false, std::memory_order_relaxed);
         mUpperTopDialogActive.store(false, std::memory_order_relaxed);
@@ -3390,9 +3392,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 } else if (mUpperModalSuppressGracePasses > 0U) {
                     --mUpperModalSuppressGracePasses;
                 }
+                // A box as wide as the screen along its bottom or top is a
+                // dialogue, also over a blended full-screen quad (a title
+                // may draw one behind every dialogue): not the pause scrim.
                 mUpperPauseDimActive.store(
-                    mUpperDimScrimSeenThisPass && mUpperPauseMenuSeenThisPass,
+                    mUpperDimScrimSeenThisPass && mUpperPauseMenuSeenThisPass &&
+                        !mUpperBandDialogSeenThisPass,
                     std::memory_order_relaxed);
+                mUpperBandDialogActive.store(mUpperBandDialogSeenThisPass, std::memory_order_relaxed);
+                mUpperBandDialogSeenThisPass = false;
                 mUpperWideOverlayActive.store(mUpperWideOverlaySeenThisPass,
                                               std::memory_order_relaxed);
                 mUpperCenterModalActive.store(mUpperCenterModalSeenThisPass,
@@ -4393,7 +4401,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         const bool textured = (registers[0x080U] & 0x07U) != 0U;
                         std::fprintf(stderr,
                                      "SM3DL_UPPER_HUD_DEBUG persp rect=[%.1f,%.1f..%.1f,%.1f] sz=%.1fx%.1f "
-                                     "tex0=%08x(%ux%u) tex=%d wide_ov=%d top_dlg=%d bot_dlg=%d match=%u\n",
+                                     "tex0=%08x(%ux%u) tex=%d wide_ov=%d top_dlg=%d bot_dlg=%d match=%u "
+                                     "scrim=%d pause=%d centre=%d dlg_cfg=%d\n",
                                      static_cast<double>(left), static_cast<double>(top),
                                      static_cast<double>(right), static_cast<double>(bottom),
                                      static_cast<double>(right - left), static_cast<double>(bottom - top),
@@ -4401,7 +4410,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                      mUpperWideOverlaySeenThisPass ? 1 : 0,
                                      mUpperTopDialogActive.load(std::memory_order_relaxed) ? 1 : 0,
                                      mUpperBottomDialogActive.load(std::memory_order_relaxed) ? 1 : 0,
-                                     static_cast<unsigned>(match.Outcome));
+                                     static_cast<unsigned>(match.Outcome),
+                                     mUpperDimScrimSeenThisPass ? 1 : 0,
+                                     mUpperPauseDimActive.load(std::memory_order_relaxed) ? 1 : 0,
+                                     (mUpperCenterModalSeenThisPass ||
+                                      mUpperCenterModalActive.load(std::memory_order_relaxed))
+                                         ? 1
+                                         : 0,
+                                     mUpperDialogTransform.Valid() ? 1 : 0);
                     }
                     if (match.Outcome == UpperHudMatchOutcome::Drop) {
                         if (match.FromHideHud) {
@@ -4602,6 +4618,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             }
             if (top <= 75.0F && bottom <= 190.0F) {
                 mUpperTopDialogSeenThisPass = true;
+            }
+            if (drawW >= 385.0F && (top >= 120.0F || bottom <= 120.0F)) {
+                mUpperBandDialogSeenThisPass = true;
             }
         }
     }
@@ -4857,10 +4876,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         }
         // Never slice centered confirmation / pause modals sitting over a dim
         // scrim or straddling the middle gap between top and bottom dialog bands.
-        if (mUpperDimScrimSeenThisPass ||
-            mUpperPauseDimActive.load(std::memory_order_relaxed) ||
-            mUpperCenterModalSeenThisPass ||
-            mUpperCenterModalActive.load(std::memory_order_relaxed)) {
+        // A dialogue box as wide as the screen stays a dialogue over a
+        // blended full-screen quad.
+        const bool bandDialog = mUpperBandDialogSeenThisPass ||
+                                mUpperBandDialogActive.load(std::memory_order_relaxed);
+        if (mUpperCenterModalSeenThisPass ||
+            mUpperCenterModalActive.load(std::memory_order_relaxed) ||
+            (!bandDialog && (mUpperDimScrimSeenThisPass ||
+                             mUpperPauseDimActive.load(std::memory_order_relaxed)))) {
             return false;
         }
         const float drawW = right - left;
@@ -5049,7 +5072,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     active >= 0 &&
                     mLowerAutoModeRules[active].Action == LowerScreenAutoAction::AutoModal &&
                     mLowerAutoModeRules[rawWinner].Action == LowerScreenAutoAction::SubtitleStrip;
-                if (!blockedSubtitlePreempt) {
+                const bool blockedModalPreempt =
+                    active >= 0 && mLowerAutoModeRules[active].HoldsOffAutoModal &&
+                    mLowerAutoModeRules[active].Action == LowerScreenAutoAction::SubtitleStrip &&
+                    mLowerAutoModeRules[rawWinner].Action == LowerScreenAutoAction::AutoModal;
+                if (!blockedSubtitlePreempt && !blockedModalPreempt) {
                     const uint8_t enterNeed = std::max<uint8_t>(1U, mLowerAutoModeRules[rawWinner].EnterStreak);
                     if (mAutoModeEnterStreaks[rawWinner] >= enterNeed) {
                         if (active >= 0) {
@@ -5234,6 +5261,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperDimScrimSeenThisPass = false;
     bool mUpperPauseMenuSeenThisPass = false;
     bool mUpperCenterModalSeenThisPass = false;
+    bool mUpperBandDialogSeenThisPass = false;
+    std::atomic<bool> mUpperBandDialogActive{false};
     std::atomic<bool> mUpperWideOverlayActive{false};
     std::atomic<bool> mUpperBottomDialogActive{false};
     std::atomic<bool> mUpperTopDialogActive{false};

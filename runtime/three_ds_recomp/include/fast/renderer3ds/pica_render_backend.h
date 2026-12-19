@@ -212,6 +212,15 @@ struct PicaDisplayTransferView {
     uint16_t ScanoutCropY = 0;
     uint16_t ScanoutCropWidth = 0;
     uint16_t ScanoutCropHeight = 0;
+    // The shown rectangle again, in parts of a pixel (same coordinates as
+    // ScanoutCrop*; unused while the width or height is zero). It may reach
+    // past the transfer, where the edge pixels repeat. A presenter that
+    // reads it lets a region that follows something glide instead of
+    // stepping a pixel at a time; one that does not shows ScanoutCrop*.
+    float ScanoutSourceX = 0.0F;
+    float ScanoutSourceY = 0.0F;
+    float ScanoutSourceWidth = 0.0F;
+    float ScanoutSourceHeight = 0.0F;
     // Optional PiP height fraction (0 = default 1/3 of window height).
     float PictureInPictureHeightFraction = 0.0F;
     // Optional normalized [0..1] window presentation rectangle (origin top-left).

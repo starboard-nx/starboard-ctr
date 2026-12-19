@@ -2770,6 +2770,13 @@ bool NativeA32WindowSession::RunFrame() {
     StarboardCtr::TitleOverlayInput overlayInput{};
     overlayInput.Held = StarboardCtr::TitleOverlayButtonsFromGuestPad(
         overlayPad.Buttons, overlayPad.CirclePadX, overlayPad.CirclePadY);
+    // What the guest pad itself still holds (a tap can outlast the finger):
+    // a swallowed button stays swallowed until both have let go.
+    const uint32_t overlayGuestHeld = overlayInput.Held;
+    if (!inputTimeline.Enabled() && nativeControlPollingState.HostPadButtonsValid) {
+      overlayInput.Held = StarboardCtr::TitleOverlayButtonsWithHostPad(
+          overlayInput.Held, nativeControlPollingState.HostPadButtons);
+    }
     overlayInput.Pressed = overlayInput.Held & ~titleOverlayPrevHeld;
     overlayInput.Seconds = titleOverlaySeconds;
     overlayInput.Repeated = titleOverlayRepeat.Update(
@@ -2816,7 +2823,7 @@ bool NativeA32WindowSession::RunFrame() {
     titleOverlayToggleLowerScreen = overlayResult.ToggleLowerScreen;
     titleOverlaySwallowLatch.Release(overlayResult.ReleaseButtons);
     titleOverlaySwallowHidMask = StarboardCtr::GuestPadMaskFromTitleOverlayButtons(
-        titleOverlaySwallowLatch.Update(overlayInput.Held, overlayResult.SwallowButtons));
+        titleOverlaySwallowLatch.Update(overlayInput.Held | overlayGuestHeld, overlayResult.SwallowButtons));
     physicalInputFrame.Hid.Buttons &= ~titleOverlaySwallowHidMask;
     if (overlayResult.SwallowSticks) {
       physicalInputFrame.Hid.CirclePadX = 0;
@@ -7900,7 +7907,7 @@ void NativeA32WindowSession::PresentVisualFrame(
           auto regionTransfer = *chosenBottom;
           Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(
               regionTransfer, matchedRegionAddress, 240U, 320U);
-          Sm3dlNativeGame::ApplyCornerMinimapScanoutCrop(
+          Sm3dlNativeGame::ApplyGlidingScanoutCrop(
               regionTransfer, region.SourceLeft, region.SourceTop,
               region.SourceRight, region.SourceBottom);
           NormalizedPresentRect regionRect{};
@@ -7925,6 +7932,10 @@ void NativeA32WindowSession::PresentVisualFrame(
                   fallback.ScanoutCropY = regionSelection.ScanoutCropY;
                   fallback.ScanoutCropWidth = regionSelection.ScanoutCropWidth;
                   fallback.ScanoutCropHeight = regionSelection.ScanoutCropHeight;
+                  fallback.ScanoutSourceX = regionSelection.ScanoutSourceX;
+                  fallback.ScanoutSourceY = regionSelection.ScanoutSourceY;
+                  fallback.ScanoutSourceWidth = regionSelection.ScanoutSourceWidth;
+                  fallback.ScanoutSourceHeight = regionSelection.ScanoutSourceHeight;
                   fallback.PresentRectX = regionSelection.PresentRectX;
                   fallback.PresentRectY = regionSelection.PresentRectY;
                   fallback.PresentRectWidth = regionSelection.PresentRectWidth;

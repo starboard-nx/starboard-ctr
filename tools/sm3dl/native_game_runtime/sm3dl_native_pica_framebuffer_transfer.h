@@ -138,6 +138,40 @@ inline void ApplyCornerMinimapScanoutCrop(Sm3dlPicaDisplayTransferSubmission& su
     submission.ScanoutCropHeight = static_cast<uint16_t>(std::max<uint32_t>(1U, py1 - py0));
 }
 
+// The same for a rectangle given in parts of a pixel, which may reach past
+// the lower screen (the edge pixels repeat there): the exact rectangle goes
+// to ScanoutSource*, and the whole pixels of the part on the screen to
+// ScanoutCrop* for presenters that show only those. Nothing is applied to a
+// rectangle that misses the screen.
+inline void ApplyGlidingScanoutCrop(Sm3dlPicaDisplayTransferSubmission& submission,
+                                    float cropLeft, float cropTop,
+                                    float cropRight, float cropBottom) noexcept {
+    if (!(cropRight > cropLeft) || !(cropBottom > cropTop) || !(cropLeft < 320.0F) || !(cropTop < 240.0F) ||
+        !(cropRight > 0.0F) || !(cropBottom > 0.0F)) {
+        return;
+    }
+    uint32_t outWidth = submission.Transfer.OutputSize & 0xFFFFU;
+    uint32_t outHeight = submission.Transfer.OutputSize >> 16U;
+    const uint32_t scaling = (submission.Transfer.Flags >> 24U) & 3U;
+    if (scaling != 0U) outWidth /= 2U;
+    if (scaling == 2U) outHeight /= 2U;
+    const bool hasBase = submission.ScanoutCropWidth > 0U && submission.ScanoutCropHeight > 0U;
+    const auto baseX = static_cast<float>(hasBase ? submission.ScanoutCropX : 0U);
+    const auto baseY = static_cast<float>(hasBase ? submission.ScanoutCropY : 0U);
+    const auto baseW = static_cast<float>(hasBase ? submission.ScanoutCropWidth : (outWidth > 0U ? outWidth : 240U));
+    const auto baseH = static_cast<float>(hasBase ? submission.ScanoutCropHeight : (outHeight > 0U ? outHeight : 320U));
+    submission.ScanoutSourceX = baseX + (240.0F - cropBottom) * baseW / 240.0F;
+    submission.ScanoutSourceY = baseY + cropLeft * baseH / 320.0F;
+    submission.ScanoutSourceWidth = (cropBottom - cropTop) * baseW / 240.0F;
+    submission.ScanoutSourceHeight = (cropRight - cropLeft) * baseH / 320.0F;
+    const float left = std::clamp(cropLeft, 0.0F, 319.0F);
+    const float top = std::clamp(cropTop, 0.0F, 239.0F);
+    const float right = std::clamp(cropRight, left + 1.0F, 320.0F);
+    const float bottom = std::clamp(cropBottom, top + 1.0F, 240.0F);
+    ApplyCornerMinimapScanoutCrop(submission, static_cast<uint16_t>(left + 0.5F), static_cast<uint16_t>(top + 0.5F),
+                                  static_cast<uint16_t>(right + 0.5F), static_cast<uint16_t>(bottom + 0.5F));
+}
+
 // Bytes a display transfer writes: the output extent (halved by the 2:1
 // scaling modes, flags bits 24-25) times the output format's pixel size
 // (flags bits 12-14). 0 for a TextureCopy, whose extent is not a picture.

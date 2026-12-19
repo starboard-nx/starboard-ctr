@@ -444,6 +444,11 @@ struct NativeControlPollingState {
   bool HostPointerDown = false;
   float HostPointerX = 0.0F;
   float HostPointerY = 0.0F;
+  // The controller's own buttons by the names printed on them, before any
+  // button mapping (bits as StarboardCtr::TitleOverlayHostPad). Valid only
+  // while a controller is attached.
+  uint16_t HostPadButtons = 0U;
+  bool HostPadButtonsValid = false;
   bool DevPadLeftShoulder = false;
   bool DevPadRightShoulder = false;
   uint64_t CachedConfigRevision = 0U;

@@ -1276,8 +1276,6 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             mDrawState.IndexStream = res.IndexStream;
         }
     }
-    // Source alpha above which a draw's glyph outline is drawn.
-    static constexpr float kGlyphOutlineAlphaFloor = 0.6F;
     const auto issueDraw = [&]() {
         if (draw.Indexed) {
             dkCmdBufDrawIndexed(cmd, primitive, res.IndexBytes / indexSize, 1, 0, draw.BaseVertex, 0);
@@ -1287,27 +1285,15 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     };
     if (draw.GlyphOutline > 0.0F && merger.BlendEnable && merger.ColorMask != 0U && !draw.DepthOnly) [[unlikely]] {
         // The draw's own coverage, repeated around its position, darkens the
-        // target (destination * (1 - source alpha)); the draw itself follows
-        // on top. Viewport and blend state go back to this draw's afterwards.
-        DkBlendState outline{};
-        dkBlendStateDefaults(&outline);
-        outline.colorBlendOp = DkBlendOp_Add;
-        outline.alphaBlendOp = DkBlendOp_Add;
-        outline.srcColorBlendFactor = DkBlendFactor_Zero;
-        outline.dstColorBlendFactor = DkBlendFactor_InvSrcAlpha;
-        outline.srcAlphaBlendFactor = DkBlendFactor_Zero;
-        outline.dstAlphaBlendFactor = DkBlendFactor_One;
-        dkCmdBufBindBlendState(cmd, 0, &outline);
-        // Only where the draw is mostly opaque: text that is still fading in
-        // or out gets no outline, instead of a dark shape ahead of the text.
-        DkColorState outlineColor;
-        dkColorStateDefaults(&outlineColor);
-        dkColorStateSetBlendEnable(&outlineColor, 0, true);
-        outlineColor.alphaCompareOp = DkCompareOp_Greater;
-        dkCmdBufSetAlphaRef(cmd, kGlyphOutlineAlphaFloor);
-        dkCmdBufBindColorState(cmd, &outlineColor);
-        const float reach = std::max(1.0F, draw.GlyphOutline * scale);
-        static constexpr std::array<std::array<float, 2>, 8> kRing{{{1.0F, 0.0F},
+        // target, as much as the draw is opaque there: text that fades in or
+        // out takes its outline with it. The widest coverage is gathered in
+        // the target's alpha (emptied first, then the largest source alpha
+        // of the ring), and the target is darkened by it once per pixel
+        // (destination * (1 - gathered alpha), which empties that alpha
+        // again). The draw itself follows on top. Viewport, write mask and
+        // blend state go back to this draw's afterwards.
+        static constexpr std::array<std::array<float, 2>, 9> kRing{{{0.0F, 0.0F},
+                                                                    {1.0F, 0.0F},
                                                                     {-1.0F, 0.0F},
                                                                     {0.0F, 1.0F},
                                                                     {0.0F, -1.0F},
@@ -1315,12 +1301,48 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                                                                     {-0.7071F, 0.7071F},
                                                                     {0.7071F, -0.7071F},
                                                                     {-0.7071F, -0.7071F}}};
-        for (const auto& step : kRing) {
-            ApplyDkViewport(cmd, static_cast<float>(viewport.X) + step[0] * reach,
-                            static_cast<float>(viewport.Y) + step[1] * reach, static_cast<float>(viewport.Width),
-                            static_cast<float>(viewport.Height));
-            issueDraw();
-        }
+        const float reach = std::max(1.0F, draw.GlyphOutline * scale);
+        const auto ring = [&](size_t first) {
+            for (size_t i = first; i < kRing.size(); ++i) {
+                ApplyDkViewport(cmd, static_cast<float>(viewport.X) + kRing[i][0] * reach,
+                                static_cast<float>(viewport.Y) + kRing[i][1] * reach,
+                                static_cast<float>(viewport.Width), static_cast<float>(viewport.Height));
+                issueDraw();
+            }
+        };
+        DkColorState outlineColor;
+        dkColorStateDefaults(&outlineColor);
+        dkColorStateSetBlendEnable(&outlineColor, 0, true);
+        dkCmdBufBindColorState(cmd, &outlineColor);
+        DkColorWriteState alphaOnly;
+        dkColorWriteStateDefaults(&alphaOnly);
+        dkColorWriteStateSetMask(&alphaOnly, 0, DkColorMask_A);
+        dkCmdBufBindColorWriteState(cmd, &alphaOnly);
+        DkBlendState outline{};
+        dkBlendStateDefaults(&outline);
+        outline.colorBlendOp = DkBlendOp_Add;
+        outline.srcColorBlendFactor = DkBlendFactor_Zero;
+        outline.dstColorBlendFactor = DkBlendFactor_One;
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_A, 0.0F, 0.0F, 0.0F, 0.0F);
+        outline.alphaBlendOp = DkBlendOp_Max;
+        outline.srcAlphaBlendFactor = DkBlendFactor_One;
+        outline.dstAlphaBlendFactor = DkBlendFactor_One;
+        dkCmdBufBindBlendState(cmd, 0, &outline);
+        ring(1U);
+        DkColorWriteState allChannels;
+        dkColorWriteStateDefaults(&allChannels);
+        dkColorWriteStateSetMask(&allChannels, 0, DkColorMask_RGBA);
+        dkCmdBufBindColorWriteState(cmd, &allChannels);
+        outline.dstColorBlendFactor = DkBlendFactor_InvDstAlpha;
+        outline.alphaBlendOp = DkBlendOp_Add;
+        outline.srcAlphaBlendFactor = DkBlendFactor_Zero;
+        outline.dstAlphaBlendFactor = DkBlendFactor_Zero;
+        dkCmdBufBindBlendState(cmd, 0, &outline);
+        ring(0U);
+        DkColorWriteState writeState;
+        dkColorWriteStateDefaults(&writeState);
+        dkColorWriteStateSetMask(&writeState, 0, merger.ColorMask);
+        dkCmdBufBindColorWriteState(cmd, &writeState);
         ApplyDkViewport(cmd, static_cast<float>(viewport.X), static_cast<float>(viewport.Y),
                         static_cast<float>(viewport.Width), static_cast<float>(viewport.Height));
         DkBlendState blend{};
@@ -1963,7 +1985,8 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     PicaScanoutUvParams uvParams = PlanPicaScanoutUv(
         plan.Flip, display.ContentWidth, display.ContentHeight, display.AllocWidth, display.AllocHeight,
         plan.OutputWidth, plan.OutputHeight, transfer.ScanoutCropX, transfer.ScanoutCropY,
-        transfer.ScanoutCropWidth, transfer.ScanoutCropHeight);
+        transfer.ScanoutCropWidth, transfer.ScanoutCropHeight, transfer.ScanoutSourceX,
+        transfer.ScanoutSourceY, transfer.ScanoutSourceWidth, transfer.ScanoutSourceHeight);
     if (roundMask) {
         // Soft edge about two window pixels wide (scanout_round_fsh.glsl).
         uvParams.Reserved = 4.0F / static_cast<float>(std::max(8, std::min(placement.Viewport.Width,

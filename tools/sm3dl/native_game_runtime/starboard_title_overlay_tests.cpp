@@ -79,13 +79,36 @@ void TestRegion() {
     Require(!region.Valid(), "no target: invalid");
     region.Target = {10.0F, 10.0F, 100.0F, 100.0F};
     Require(region.Valid(), "whole lower screen");
-    region.SourceRight = 321U;
-    Require(!region.Valid(), "source outside the lower screen");
-    region.SourceRight = 100U;
-    region.SourceLeft = 100U;
+    region.SourceRight = 100.0F;
+    region.SourceLeft = 100.0F;
     Require(!region.Valid(), "empty source");
+    region.SourceLeft = 57.25F;
+    region.SourceRight = 141.25F;
+    Require(region.Valid(), "a source may start and end on parts of a pixel");
+    region.SourceLeft = -20.5F;
+    region.SourceRight = 63.5F;
+    Require(region.Valid(), "a source may reach past the lower screen");
+    region.SourceLeft = 320.0F;
+    region.SourceRight = 400.0F;
+    Require(!region.Valid(), "a source that misses the lower screen");
     TitleNativeOverlayProvider provider;
     Require(!provider.Enabled(), "empty provider is off");
+}
+
+void TestHostPad() {
+    namespace B = TitleOverlayButton;
+    namespace H = TitleOverlayHostPad;
+    // A game whose mapping crosses the shoulders: the guest pad reads ZL for
+    // the controller's L. The overlay goes by the controller.
+    const uint32_t fromGuest = B::ZL | B::A | B::Up;
+    Require(TitleOverlayButtonsWithHostPad(fromGuest, H::L) == (B::L | B::Up),
+            "Named buttons are the controller's own; directions stay the guest pad's");
+    Require(TitleOverlayButtonsWithHostPad(B::L | B::R, 0U) == 0U,
+            "A button the guest pad still holds for the game is not held on the controller");
+    const uint16_t all = H::A | H::B | H::X | H::Y | H::L | H::R | H::ZL | H::ZR | H::Plus | H::Minus;
+    Require(TitleOverlayButtonsWithHostPad(0U, all) ==
+                (B::A | B::B | B::X | B::Y | B::L | B::R | B::ZL | B::ZR | B::Plus | B::Minus),
+            "Every named button maps to its own");
 }
 
 void TestStickAndGuestTouch() {
@@ -126,6 +149,7 @@ void TestStickAndGuestTouch() {
 
 int main() {
     TestStickAndGuestTouch();
+    TestHostPad();
     TestRepeat();
     TestSwallowLatch();
     TestPadMapping();

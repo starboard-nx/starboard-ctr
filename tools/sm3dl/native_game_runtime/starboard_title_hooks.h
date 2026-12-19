@@ -257,10 +257,55 @@ struct TitleSettingRowSpec {
 using TitleCheatOption = TitleSettingOption;
 using TitleCheatRowSpec = TitleSettingRowSpec;
 
+// One line or shape of a settings category icon: x, y pairs in a square from
+// -1 to 1 (y down). A filled path must be convex; any other is a line of the
+// menu's own stroke.
+struct TitleIconPath {
+    std::span<const float> Points{};
+    bool Closed = false;
+    bool Filled = false;
+};
+
+// How this title presents one of the settings categories: another name on
+// its tab, another line under it, another icon. An empty field keeps the
+// host's.
+struct TitleSettingCategoryStyle {
+    std::string_view Category{};
+    std::string_view Label{};
+    std::string_view Note{};
+    std::span<const TitleIconPath> Icon{};
+};
+
 struct TitleSettingsProvider {
     std::span<const TitleSettingRowSpec> Rows{};
     void (*OnSettingChanged)(std::string_view key, int valueIndex) noexcept = nullptr;
+    std::span<const TitleSettingCategoryStyle> CategoryStyles{};
 };
+
+[[nodiscard]] constexpr const TitleSettingCategoryStyle* FindTitleSettingCategoryStyle(
+    const TitleSettingsProvider& provider, std::string_view category) noexcept {
+    for (const TitleSettingCategoryStyle& style : provider.CategoryStyles) {
+        if (!style.Category.empty() && style.Category == category) {
+            return &style;
+        }
+    }
+    return nullptr;
+}
+
+// The name a settings category goes by for this title.
+[[nodiscard]] constexpr std::string_view TitleSettingCategoryLabel(const TitleSettingsProvider& provider,
+                                                                   std::string_view category) noexcept {
+    const TitleSettingCategoryStyle* style = FindTitleSettingCategoryStyle(provider, category);
+    return style != nullptr && !style->Label.empty() ? style->Label : category;
+}
+
+// The line under a settings category for this title, or `fallback`.
+[[nodiscard]] constexpr std::string_view TitleSettingCategoryNote(const TitleSettingsProvider& provider,
+                                                                  std::string_view category,
+                                                                  std::string_view fallback) noexcept {
+    const TitleSettingCategoryStyle* style = FindTitleSettingCategoryStyle(provider, category);
+    return style != nullptr && !style->Note.empty() ? style->Note : fallback;
+}
 
 struct TextureHashAlias {
     uint64_t SourceHash = 0;

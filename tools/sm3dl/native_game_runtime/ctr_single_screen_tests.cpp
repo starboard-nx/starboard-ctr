@@ -5090,6 +5090,45 @@ void TestCtrWidescreenFilter() {
             (void)queue.TakePendingBatch();
             Require(scrimFilter.ActiveAutoModeIndex() == 1,
                     "SubtitleStrip must not preempt active AutoModal during brief transition draw dips");
+
+            // 4) A caption rule that holds off the modal: a lower screen that
+            //    fits the modal for fewer frames than the caption rule's
+            //    ExitStreak does not open it; one that stays does.
+            CtrWidescreenFilter holdFilter(queue, mem, kWide);
+            rules[0].HoldsOffAutoModal = true;
+            holdFilter.SetLowerAutoModeRules(rules.data(), rules.size());
+            const auto holdFrame = [&](int lowerDraws) {
+                Require(holdFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "hold upper");
+                Require(holdFilter.SubmitDisplayTransfer(upperXfer, &deferred), "hold upper xfer");
+                Require(holdFilter.SubmitMemoryFill(colorClear, &deferred), "hold clear");
+                if (lowerDraws <= 2) {
+                    Require(holdFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "hold bg");
+                    Require(holdFilter.SubmitDrawPacket(makeLowerRect(48.0F, 184.0F, 272.0F, 216.0F)), "hold cap");
+                } else {
+                    for (int d = 0; d < lowerDraws; ++d) {
+                        Require(holdFilter.SubmitDrawPacket(makeLowerRect(20.0F, 20.0F, 120.0F, 60.0F)), "hold draw");
+                    }
+                }
+                Require(holdFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "hold lower xfer");
+                (void)queue.TakePendingBatch();
+            };
+            for (int f = 0; f < 3; ++f) {
+                holdFrame(2);
+            }
+            Require(holdFilter.ActiveAutoModeIndex() == 0, "the caption rule is active");
+            for (int f = 0; f < 3; ++f) {
+                holdFrame(10);
+            }
+            Require(holdFilter.ActiveAutoModeIndex() == 0,
+                    "a caption rule that holds off the modal keeps it out for a few frames");
+            holdFrame(2);
+            Require(holdFilter.ActiveAutoModeIndex() == 0, "and carries on with the next caption");
+            for (int f = 0; f < 6; ++f) {
+                holdFrame(10);
+            }
+            Require(holdFilter.ActiveAutoModeIndex() == 1,
+                    "the modal opens once the caption rule has run out");
         }
 
         // 14b. Generic UpperModalPanelTransform: relocates upper-screen detail
@@ -5345,6 +5384,25 @@ void TestCtrWidescreenFilter() {
         Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountBeforeModal,
                 "centered confirmation modal over dim scrim must not be sliced by UpperDialogTransform");
         (void)queue.TakePendingBatch();
+
+        // A dialogue box as wide as the screen along its bottom is a dialogue
+        // also over a blended full-screen quad: it and its text transform.
+        Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "band clear xfer");
+        Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "band clear lower xfer");
+        (void)queue.TakePendingBatch();
+        const uint64_t txCountBeforeBand = dlgTxFilter.Stats().TransformedUpperDialogDraws;
+        for (int frame = 0; frame < 2; ++frame) {
+            Require(dlgTxFilter.SubmitDrawPacket(dimScrim), "band dim quad");
+            Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(4.0F, 162.0F, 396.0F, 236.0F)), "band box");
+            Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 170.0F, 360.0F, 230.0F)), "band inner");
+            Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(42.0F, 206.0F, 66.0F, 226.0F)), "band glyph");
+            Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "band upper xfer");
+            Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "band lower xfer");
+            (void)queue.TakePendingBatch();
+        }
+        Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountBeforeBand + 6U &&
+                    !dlgTxFilter.UpperCenterModalActive(),
+                "a screen-wide dialogue box over a blended full-screen quad must still transform");
     }
 
     // Verify LowerHudRegion::CountsForHudPresence / RequireHudPresence,

@@ -929,6 +929,33 @@ void TestTransferAndScanout() {
   Require(croppedDrsUv.ScaleU == 480.0F / 1024.0F && croppedDrsUv.ScaleV == 800.0F / 1664.0F &&
               croppedDrsUv.MaxU == 479.5F / 1024.0F && croppedDrsUv.MaxV == 799.5F / 1664.0F,
           "cropped scanout composes cleanly with dynamic resolution content sub-rectangles");
+  // A source rectangle in parts of a pixel (4 texels a pixel here): on whole
+  // pixels it is the crop; moved by part of a pixel it glides by that much
+  // and keeps its size.
+  const auto wholeUv = PlanPicaScanoutUv(false, 1024, 1664, 1024, 1664, 256, 416, 40, 100, 84, 84);
+  const auto sameUv =
+      PlanPicaScanoutUv(false, 1024, 1664, 1024, 1664, 256, 416, 40, 100, 84, 84, 40.0F, 100.0F, 84.0F, 84.0F);
+  Require(sameUv.OffsetU == wholeUv.OffsetU && sameUv.OffsetV == wholeUv.OffsetV && sameUv.ScaleU == wholeUv.ScaleU &&
+              sameUv.ScaleV == wholeUv.ScaleV && sameUv.MinU == wholeUv.MinU && sameUv.MaxV == wholeUv.MaxV,
+          "a source rectangle on whole pixels is the whole-pixel crop");
+  const auto glideUv =
+      PlanPicaScanoutUv(false, 1024, 1664, 1024, 1664, 256, 416, 40, 100, 84, 84, 40.5F, 100.25F, 84.0F, 84.0F);
+  Require(glideUv.ScaleU == wholeUv.ScaleU && glideUv.ScaleV == wholeUv.ScaleV &&
+              glideUv.OffsetU == wholeUv.OffsetU + 2.0F / 1024.0F &&
+              glideUv.OffsetV == wholeUv.OffsetV + 1.0F / 1664.0F,
+          "a source rectangle glides by parts of a pixel without changing size");
+  const auto glideFlipUv =
+      PlanPicaScanoutUv(true, 1024, 1664, 1024, 1664, 256, 416, 40, 100, 84, 84, 40.0F, 100.25F, 84.0F, 84.0F);
+  const auto wholeFlipUv = PlanPicaScanoutUv(true, 1024, 1664, 1024, 1664, 256, 416, 40, 100, 84, 84);
+  Require(glideFlipUv.OffsetV == wholeFlipUv.OffsetV - 1.0F / 1664.0F && glideFlipUv.ScaleV == wholeFlipUv.ScaleV,
+          "on a flipped scanout the source rectangle moves the other way in V");
+  // Reaching past the content: the mapping is unchanged and the clamp stops
+  // at the outer texels, so the edge repeats.
+  const auto pastUv =
+      PlanPicaScanoutUv(false, 1024, 1664, 1024, 1664, 256, 416, 0, 100, 64, 84, -20.0F, 100.0F, 84.0F, 84.0F);
+  Require(pastUv.OffsetU == -80.0F / 1024.0F && pastUv.ScaleU == 336.0F / 1024.0F &&
+              pastUv.MinU == 0.5F / 1024.0F && pastUv.MaxU == 255.5F / 1024.0F,
+          "a source rectangle past the content keeps its mapping and repeats the edge texels");
   transfer.Flags = 1U << 24U;
   transfer.OutputWidth = 120;
   const auto linearPlan = PlanPicaTransfer(transfer, 240, 400, 2.0F, 2.0F, 480, 800);

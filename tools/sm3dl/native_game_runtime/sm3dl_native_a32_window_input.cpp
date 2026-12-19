@@ -850,6 +850,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   // drew nothing on this port. While it is open the game sees host UI (no
   // buttons, sticks or touch) and the pad drives the menu.
   Sm3dlNativeGame::SettingsMenu::Buttons menuButtons;
+  pollingState.HostPadButtons = 0U;
+  pollingState.HostPadButtonsValid = padAttached;
   {
     if (padAttached) {
       const auto held = [rawPadButtons](SDL_GameControllerButton button) noexcept {
@@ -882,6 +884,14 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
 #endif
       menuButtons.Plus = held(SDL_CONTROLLER_BUTTON_START);
       menuButtons.Minus = held(SDL_CONTROLLER_BUTTON_BACK);
+      // The same buttons for the title's native overlay, which names them
+      // as the controller does whatever the game's button mapping is.
+      pollingState.HostPadButtons = static_cast<uint16_t>(
+          (menuButtons.A ? 1U << 0U : 0U) | (menuButtons.B ? 1U << 1U : 0U) |
+          (menuButtons.X ? 1U << 2U : 0U) | (menuButtons.Y ? 1U << 3U : 0U) |
+          (menuButtons.L ? 1U << 4U : 0U) | (menuButtons.R ? 1U << 5U : 0U) |
+          (menuButtons.ZL ? 1U << 6U : 0U) | (menuButtons.ZR ? 1U << 7U : 0U) |
+          (menuButtons.Plus ? 1U << 8U : 0U) | (menuButtons.Minus ? 1U << 9U : 0U));
       // The left stick moves the selection (Y) and steps multi-value rows (X):
       // past half of its travel, released under 30%.
       static int stickDirectionY = 0;

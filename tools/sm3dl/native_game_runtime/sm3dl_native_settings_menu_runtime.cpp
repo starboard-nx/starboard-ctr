@@ -3255,6 +3255,23 @@ void DrawWideCapBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, f
 void DrawCategoryIcon(ImDrawList* list, const std::string& category, ImVec2 c, float size, ImU32 colour) {
     const float s = size * 0.5F;
     const float stroke = std::max(1.6F, std::round(size * 0.105F));
+    // A title's own icon for the category, from its paths.
+    if (const auto* style = StarboardCtr::FindTitleSettingCategoryStyle(StarboardCtr::GetTitleHooks().Settings,
+                                                                        category);
+        style != nullptr && !style->Icon.empty()) {
+        for (const StarboardCtr::TitleIconPath& path : style->Icon) {
+            list->PathClear();
+            for (size_t i = 0U; i + 1U < path.Points.size(); i += 2U) {
+                list->PathLineTo(ImVec2(c.x + path.Points[i] * s, c.y + path.Points[i + 1U] * s));
+            }
+            if (path.Filled) {
+                list->PathFillConvex(colour);
+            } else {
+                list->PathStroke(colour, path.Closed ? ImDrawFlags_Closed : 0, stroke);
+            }
+        }
+        return;
+    }
     if (category == "Display") {
         // Widescreen monitor frame + stand.
         const ImVec2 scrMin(std::round(c.x - s * 0.94F), std::round(c.y - s * 0.72F));
@@ -4966,7 +4983,9 @@ void DrawMenu(State& state, float width, float height) {
                                          : ScaleAlpha(kSidebarText, 0.80F);
             DrawCategoryIcon(list, categories[c], ImVec2(iconCenterX, midY), iconSz, iconCol);
 
-            const char* catLabel = categories[c].c_str();
+            const std::string catLabelText(StarboardCtr::TitleSettingCategoryLabel(
+                StarboardCtr::GetTitleHooks().Settings, categories[c]));
+            const char* catLabel = catLabelText.c_str();
             const float rawW = TextWidth(BodyFont(fonts, catTextSize), catTextSize, catLabel);
             const float drawSz = rawW > maxCatLabelW ? std::max(10.0F, catTextSize * (maxCatLabelW / rawW)) : catTextSize;
             DrawBodyText(list, fonts, drawSz, ImVec2(labelX, std::round(midY - drawSz * 0.50F)),
@@ -5024,9 +5043,11 @@ void DrawMenu(State& state, float width, float height) {
 
     if (hasTabs && activeCat < categories.size()) {
         const float catHdrSz = std::round(height * 0.034F);
+        const std::string catHeader(StarboardCtr::TitleSettingCategoryLabel(
+            StarboardCtr::GetTitleHooks().Settings, categories[activeCat]));
         DrawBodyText(list, fonts, catHdrSz,
                      ImVec2(rowLeft, std::round(panelMin.y + (headerH - catHdrSz) * 0.50F)),
-                     kSelectedText, categories[activeCat].c_str());
+                     kSelectedText, catHeader.c_str());
     } else {
         const char* title = "SETTINGS";
         const float titleSize = std::round(height * 0.048F);
@@ -5512,6 +5533,10 @@ void DrawMenu(State& state, float width, float height) {
                             kSelectRim, accentW * 0.5F);
         const float textStartX = rowLeft + accentW + std::round(noteSize * 0.55F);
         const float maxNoteW = std::max(40.0F, rowRight - textStartX);
+        // A title may word the line for its own category.
+        const std::string titleNote(StarboardCtr::TitleSettingCategoryNote(
+            StarboardCtr::GetTitleHooks().Settings, cat, catNote));
+        catNote = titleNote.c_str();
         const float rawNoteW = TextWidth(BodyFont(fonts, noteSize), noteSize, catNote);
         const float drawNoteSz = rawNoteW > maxNoteW ? std::max(10.0F, noteSize * (maxNoteW / rawNoteW)) : noteSize;
         DrawBodyText(list, fonts, drawNoteSz,

@@ -598,6 +598,11 @@ struct CtrTitleProfile {
         std::array<CtrTitleTouchShortcut, 2> ModeShortcuts{};
         uint8_t EnterStreak = 4U;
         uint8_t ExitStreak = 5U;
+        // SubtitleStrip only: while this rule is active (until its
+        // ExitStreak runs out) an AutoModal rule does not take over, so a
+        // lower screen that fits the modal for a few frames between two
+        // captions does not flash up.
+        bool HoldsOffAutoModal = false;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return Action != LowerScreenAutoAction::None &&
                    (Action != LowerScreenAutoAction::SubtitleStrip || SubtitleSpec.Valid());

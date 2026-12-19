@@ -213,7 +213,48 @@ void TestCpuFramebufferDecodeAndPlacement() {
             "RGBA4 CPU framebuffer decode mismatch");
 }
 
+void TestGlidingScanoutCrop() {
+    // A rectangle in parts of a pixel: the exact rectangle is kept beside
+    // the whole-pixel crop, in the transfer's portrait coordinates.
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission whole{};
+    whole.Transfer.OutputSize = 240U | (320U << 16U);
+    Sm3dlNativeGame::ApplyGlidingScanoutCrop(whole, 100.0F, 60.0F, 200.0F, 140.0F);
+    Require(whole.ScanoutCropX == 100U && whole.ScanoutCropY == 100U && whole.ScanoutCropWidth == 80U &&
+                whole.ScanoutCropHeight == 100U && whole.ScanoutSourceX == 100.0F && whole.ScanoutSourceY == 100.0F &&
+                whole.ScanoutSourceWidth == 80.0F && whole.ScanoutSourceHeight == 100.0F,
+            "a gliding crop on whole pixels is the plain crop");
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission half{};
+    half.Transfer.OutputSize = 240U | (320U << 16U);
+    Sm3dlNativeGame::ApplyGlidingScanoutCrop(half, 100.5F, 60.25F, 200.5F, 140.25F);
+    Require(half.ScanoutSourceX == 99.75F && half.ScanoutSourceY == 100.5F && half.ScanoutSourceWidth == 80.0F &&
+                half.ScanoutSourceHeight == 100.0F && half.ScanoutCropWidth == 80U && half.ScanoutCropHeight == 100U,
+            "a gliding crop keeps its size wherever it starts");
+    // Reaching past the screen: the exact rectangle is kept, the whole-pixel
+    // crop is the part on the screen.
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission past{};
+    past.Transfer.OutputSize = 240U | (320U << 16U);
+    Sm3dlNativeGame::ApplyGlidingScanoutCrop(past, 100.0F, -26.0F, 184.0F, 58.0F);
+    Require(past.ScanoutSourceX == 182.0F && past.ScanoutSourceWidth == 84.0F && past.ScanoutSourceY == 100.0F &&
+                past.ScanoutSourceHeight == 84.0F && past.ScanoutCropX == 182U && past.ScanoutCropWidth == 58U,
+            "a gliding crop past the screen keeps its rectangle and crops the part on the screen");
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission padded{};
+    padded.Transfer.OutputSize = 256U | (416U << 16U);
+    padded.ScanoutCropX = 0U;
+    padded.ScanoutCropY = 16U;
+    padded.ScanoutCropWidth = 240U;
+    padded.ScanoutCropHeight = 320U;
+    Sm3dlNativeGame::ApplyGlidingScanoutCrop(padded, 100.5F, 60.0F, 200.5F, 140.0F);
+    Require(padded.ScanoutSourceY == 116.5F && padded.ScanoutSourceX == 100.0F && padded.ScanoutCropY == 117U,
+            "a gliding crop composes with a padded transfer's own crop");
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission missed{};
+    missed.Transfer.OutputSize = 240U | (320U << 16U);
+    Sm3dlNativeGame::ApplyGlidingScanoutCrop(missed, 330.0F, 60.0F, 400.0F, 140.0F);
+    Require(missed.ScanoutCropWidth == 0U && missed.ScanoutSourceWidth == 0.0F,
+            "a rectangle that misses the lower screen is not applied");
+}
+
 int main() {
+    TestGlidingScanoutCrop();
     TestMovedScissor();
     TestFramebufferTransfer();
     TestCpuFramebufferDecodeAndPlacement();

@@ -236,15 +236,19 @@ struct TitleOverlaySize {
 // through a circle inscribed in `Target`.
 struct TitleOverlayScreenRegion {
     TitleOverlayRect Target{};
-    uint16_t SourceLeft = 0U;
-    uint16_t SourceTop = 0U;
-    uint16_t SourceRight = 320U;
-    uint16_t SourceBottom = 240U;
+    // The part of the lower screen shown, in its pixels (320 x 240). Parts
+    // of a pixel are allowed, so a region that follows something can glide,
+    // and the rectangle may reach past the screen: its edge pixels repeat
+    // there, for the overlay to draw over.
+    float SourceLeft = 0.0F;
+    float SourceTop = 0.0F;
+    float SourceRight = 320.0F;
+    float SourceBottom = 240.0F;
     bool Round = false;
 
     [[nodiscard]] constexpr bool Valid() const noexcept {
-        return Target.Valid() && SourceLeft < SourceRight && SourceTop < SourceBottom &&
-               SourceRight <= 320U && SourceBottom <= 240U;
+        return Target.Valid() && SourceLeft < SourceRight && SourceTop < SourceBottom && SourceLeft < 320.0F &&
+               SourceTop < 240.0F && SourceRight > 0.0F && SourceBottom > 0.0F;
     }
 };
 
@@ -334,6 +338,42 @@ struct TitleNativeOverlayProvider {
     if ((hidButtons & (1U << 11U)) != 0U) out |= B::Y;
     if ((hidButtons & (1U << 14U)) != 0U) out |= B::ZL;
     if ((hidButtons & (1U << 15U)) != 0U) out |= B::ZR;
+    return out;
+}
+
+// The controller's own buttons as the host reads them, by the names printed
+// on them: one bit each, in this order.
+namespace TitleOverlayHostPad {
+inline constexpr uint16_t A = 1U << 0U;
+inline constexpr uint16_t B = 1U << 1U;
+inline constexpr uint16_t X = 1U << 2U;
+inline constexpr uint16_t Y = 1U << 3U;
+inline constexpr uint16_t L = 1U << 4U;
+inline constexpr uint16_t R = 1U << 5U;
+inline constexpr uint16_t ZL = 1U << 6U;
+inline constexpr uint16_t ZR = 1U << 7U;
+inline constexpr uint16_t Plus = 1U << 8U;
+inline constexpr uint16_t Minus = 1U << 9U;
+} // namespace TitleOverlayHostPad
+
+// An overlay's buttons with a controller attached: the named buttons are the
+// controller's own (a game's button mapping may move or cross them, and a
+// tap may be held for the game to see), the directions stay as the guest
+// pad gives them (D-pad and stick).
+[[nodiscard]] constexpr uint32_t TitleOverlayButtonsWithHostPad(uint32_t fromGuestPad, uint16_t hostPad) noexcept {
+    namespace B = TitleOverlayButton;
+    namespace H = TitleOverlayHostPad;
+    uint32_t out = fromGuestPad & B::Directions;
+    if ((hostPad & H::A) != 0U) out |= B::A;
+    if ((hostPad & H::B) != 0U) out |= B::B;
+    if ((hostPad & H::X) != 0U) out |= B::X;
+    if ((hostPad & H::Y) != 0U) out |= B::Y;
+    if ((hostPad & H::L) != 0U) out |= B::L;
+    if ((hostPad & H::R) != 0U) out |= B::R;
+    if ((hostPad & H::ZL) != 0U) out |= B::ZL;
+    if ((hostPad & H::ZR) != 0U) out |= B::ZR;
+    if ((hostPad & H::Plus) != 0U) out |= B::Plus;
+    if ((hostPad & H::Minus) != 0U) out |= B::Minus;
     return out;
 }
 

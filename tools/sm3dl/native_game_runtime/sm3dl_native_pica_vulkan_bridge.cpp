@@ -1081,6 +1081,10 @@ bool SubmitSm3dlPicaVulkanDisplayTransfer(
     view.ScanoutCropY = submission.ScanoutCropY;
     view.ScanoutCropWidth = submission.ScanoutCropWidth;
     view.ScanoutCropHeight = submission.ScanoutCropHeight;
+    view.ScanoutSourceX = submission.ScanoutSourceX;
+    view.ScanoutSourceY = submission.ScanoutSourceY;
+    view.ScanoutSourceWidth = submission.ScanoutSourceWidth;
+    view.ScanoutSourceHeight = submission.ScanoutSourceHeight;
     view.PictureInPictureHeightFraction = submission.PictureInPictureHeightFraction;
     view.PresentRectX = submission.PresentRectX;
     view.PresentRectY = submission.PresentRectY;

@@ -54,6 +54,33 @@ int main() {
     {
         // A title toggle that is on by default: an Off/On row (the switch
         // pill, not a selector), on with no file, "0" when turned off.
+        {
+            // A title may present a category under its own name, note and icon.
+            static constexpr std::array<float, 6> kTriangle{-1.0F, 1.0F, 0.0F, -1.0F, 1.0F, 1.0F};
+            static constexpr std::array<StarboardCtr::TitleIconPath, 1> kIcon{{{kTriangle, true, false}}};
+            static constexpr std::array<StarboardCtr::TitleSettingCategoryStyle, 2> kStyles{{
+                {"Appearance", "Hero", "Choose the hero's colours", kIcon},
+                {"Audio", "", "", {}},
+            }};
+            StarboardCtr::TitleSettingsProvider styled{};
+            Require(StarboardCtr::TitleSettingCategoryLabel(styled, "Appearance") == "Appearance" &&
+                        StarboardCtr::FindTitleSettingCategoryStyle(styled, "Appearance") == nullptr,
+                    "without styles a category keeps its name");
+            styled.CategoryStyles = kStyles;
+            const auto* style = StarboardCtr::FindTitleSettingCategoryStyle(styled, "Appearance");
+            Require(style != nullptr && style->Icon.size() == 1U && style->Icon[0].Closed &&
+                        style->Icon[0].Points.size() == 6U,
+                    "a styled category carries its icon paths");
+            Require(StarboardCtr::TitleSettingCategoryLabel(styled, "Appearance") == "Hero" &&
+                        StarboardCtr::TitleSettingCategoryNote(styled, "Appearance", "host") ==
+                            "Choose the hero's colours",
+                    "a styled category goes by the title's name and note");
+            Require(StarboardCtr::TitleSettingCategoryLabel(styled, "Audio") == "Audio" &&
+                        StarboardCtr::TitleSettingCategoryNote(styled, "Audio", "host") == "host" &&
+                        StarboardCtr::TitleSettingCategoryLabel(styled, "Display") == "Display" &&
+                        StarboardCtr::FindTitleSettingCategoryStyle(styled, "") == nullptr,
+                    "empty fields and other categories keep the host's");
+        }
         static constexpr std::array<StarboardCtr::TitleSettingRowSpec, 1> kDefaultOnRows{{
             {"corner_map", "corner_map", "TEST_CORNER_MAP", "Corner map", "Map in a corner", {}, "Display", true},
         }};

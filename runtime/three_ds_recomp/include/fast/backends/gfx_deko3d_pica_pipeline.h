@@ -838,7 +838,9 @@ static_assert(sizeof(PicaScanoutUvParams) == 48);
     uint32_t allocWidth, uint32_t allocHeight,
     uint32_t outputWidth = 0U, uint32_t outputHeight = 0U,
     uint32_t cropX = 0U, uint32_t cropY = 0U,
-    uint32_t cropWidth = 0U, uint32_t cropHeight = 0U) noexcept {
+    uint32_t cropWidth = 0U, uint32_t cropHeight = 0U,
+    float sourceX = 0.0F, float sourceY = 0.0F,
+    float sourceWidth = 0.0F, float sourceHeight = 0.0F) noexcept {
     PicaScanoutUvParams out;
     out.Flip = flip ? 1.0F : 0.0F;
     if (allocWidth != 0U && allocHeight != 0U) {
@@ -856,6 +858,31 @@ static_assert(sizeof(PicaScanoutUvParams) == 48);
                              cropY + cropHeight <= outputHeight &&
                              (cropX != 0U || cropY != 0U ||
                               cropWidth != outputWidth || cropHeight != outputHeight);
+        // A source rectangle in parts of a pixel (output coordinates) takes
+        // the place of the whole-pixel crop. It may reach past the content:
+        // the mapping stays exact and the clamp repeats the edge texels.
+        const bool hasSource = outputWidth != 0U && outputHeight != 0U && sourceWidth > 0.0F && sourceHeight > 0.0F;
+        if (hasSource) {
+            const float firstV = flip ? static_cast<float>(outputHeight) - sourceY - sourceHeight : sourceY;
+            const float startTexelU = (sourceX / static_cast<float>(outputWidth)) * contentW;
+            const float endTexelU = ((sourceX + sourceWidth) / static_cast<float>(outputWidth)) * contentW;
+            const float startTexelV = (firstV / static_cast<float>(outputHeight)) * contentH;
+            const float endTexelV = ((firstV + sourceHeight) / static_cast<float>(outputHeight)) * contentH;
+            const auto inside = [](float texel, float limit) constexpr noexcept {
+                return texel < 0.0F ? 0.0F : (texel > limit ? limit : texel);
+            };
+            out.OffsetU = startTexelU / allocW;
+            out.OffsetV = startTexelV / allocH;
+            out.ScaleU = (endTexelU - startTexelU) / allocW;
+            out.ScaleV = (endTexelV - startTexelV) / allocH;
+            out.MinU = (inside(startTexelU, contentW - 1.0F) + 0.5F) / allocW;
+            out.MinV = (inside(startTexelV, contentH - 1.0F) + 0.5F) / allocH;
+            out.MaxU = (inside(endTexelU, contentW) - 0.5F) / allocW;
+            out.MaxV = (inside(endTexelV, contentH) - 0.5F) / allocH;
+            if (out.MaxU < out.MinU) out.MaxU = out.MinU;
+            if (out.MaxV < out.MinV) out.MaxV = out.MinV;
+            return out;
+        }
         if (hasCrop) {
             const uint32_t vFirst = flip ? (outputHeight - cropY - cropHeight) : cropY;
             const float startTexelU =
