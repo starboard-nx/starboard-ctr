@@ -1540,9 +1540,14 @@ std::vector<Row> MakeRows() {
         // Bottom screen layout for dual-screen titles with CenteredOverlay:
         // - Titles with native LowerHudRegions: "Map display" ("Modal only" / "Corner minimap").
         // - Other dual-screen titles: "Bottom screen" ("Overlay" / "Corner").
+        // A title that draws a map of its own (a native overlay) and gives no
+        // crop for the corner picture has no use for the row: the corner
+        // picture would sit over that map. The layout stays at the default.
         const auto& hooks = StarboardCtr::GetTitleHooks();
-        const bool nativeHud =
-            hooks.SelectProfile != nullptr && hooks.SelectProfile(std::nullopt).HasLowerHudRegions();
+        const auto styleProfile =
+            hooks.SelectProfile != nullptr ? hooks.SelectProfile(std::nullopt) : CtrTitleProfile{};
+        const bool nativeHud = styleProfile.HasLowerHudRegions();
+        const bool nativeMapOnly = hooks.NativeOverlay.Enabled() && !styleProfile.CornerMinimap.HasCrop();
         Row row;
         row.Key = row.File = "bottom_screen_style";
         row.Label = nativeHud ? "Map display" : "Bottom screen";
@@ -1561,7 +1566,9 @@ std::vector<Row> MakeRows() {
             }
         }
         row.Configured = row.Current = value;
-        rows.push_back(std::move(row));
+        if (!nativeMapOnly) {
+            rows.push_back(std::move(row));
+        }
     }
     {
         // The fast pack is read when the file says so; the other pack is
@@ -2009,7 +2016,8 @@ std::vector<Row> MakeRows() {
     placements.push_back({"hide_hud", "Display",
                           singleScreen ? "Hide course and world map HUD (shown when paused)"
                                        : "Hide in-game HUD during gameplay"});
-    if (native60 || (!singleScreen && profile.BottomScreenCenteredOverlay)) {
+    const bool nativeMapOnly = titleHooks.NativeOverlay.Enabled() && !profile.CornerMinimap.HasCrop();
+    if (!nativeMapOnly && (native60 || (!singleScreen && profile.BottomScreenCenteredOverlay))) {
         placements.push_back({"bottom_screen_style", "Display",
                               hasLowerHud ? "Choose between modal map or corner minimap"
                                           : "Choose how the lower screen is shown"});
@@ -8616,6 +8624,19 @@ bool InvertGyroY() { return Get().InvertGyroY; }
 int BottomScreenStyle() { return Get().BottomScreenStyle; }
 bool HudOverlayOn() { return Get().HudOverlay; }
 bool HideHudOn() { return Get().HideHud; }
+bool SetTitleSetting(std::string_view key, int valueIndex) {
+    State& state = Get();
+    const Row* row = state.TheMenu.Find(key);
+    if (row == nullptr || row->Source != RowSource::TitleSetting) {
+        return false;
+    }
+    const auto change = state.TheMenu.SetRowValue(key, valueIndex);
+    if (!change.has_value()) {
+        return false;
+    }
+    Apply(state, *change);
+    return true;
+}
 bool DistanceFogOn() { return Get().DistanceFog; }
 uint8_t HdTextureScaleShift() { return Get().HdTextureScaleShift; }
 void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime) {

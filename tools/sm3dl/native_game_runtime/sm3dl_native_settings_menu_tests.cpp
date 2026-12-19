@@ -51,6 +51,42 @@ void Step(Menu& menu, Buttons buttons, std::optional<Change>* change = nullptr) 
 } // namespace
 
 int main() {
+    {
+        // A title toggle that is on by default: an Off/On row (the switch
+        // pill, not a selector), on with no file, "0" when turned off.
+        static constexpr std::array<StarboardCtr::TitleSettingRowSpec, 1> kDefaultOnRows{{
+            {"corner_map", "corner_map", "TEST_CORNER_MAP", "Corner map", "Map in a corner", {}, "Display", true},
+        }};
+        const Row fresh = BuildTitleSettingRow(kDefaultOnRows[0], std::nullopt);
+        Require(fresh.Values.size() == 2U && fresh.Values[0].Name == "off" && fresh.Values[1].Name == "on",
+                "a default-on title toggle is an off/on row");
+        Require(fresh.Current == 1 && fresh.Configured == 1 && fresh.DefaultValue == 1 && fresh.Resettable,
+                "with no file it is on, and reset puts it back on");
+        Require(!fresh.Values[1].FileText.has_value() && fresh.Values[0].FileText == std::string("0"),
+                "on removes the file, off writes 0");
+        Require(BuildTitleSettingRow(kDefaultOnRows[0], std::string("0")).Current == 0 &&
+                    BuildTitleSettingRow(kDefaultOnRows[0], std::string("off\n")).Current == 0 &&
+                    BuildTitleSettingRow(kDefaultOnRows[0], std::string("1")).Current == 1 &&
+                    BuildTitleSettingRow(kDefaultOnRows[0], std::string("")).Current == 1,
+                "a stored 0 or off turns it off, anything else leaves it on");
+        const StarboardCtr::TitleSettingRowSpec plain{"flag", "flag", "TEST_FLAG", "Flag", "A flag", {}, "Display"};
+        Require(!plain.DefaultOn && BuildTitleSettingRow(plain, std::nullopt).Current == 0 &&
+                    BuildTitleSettingRow(plain, std::nullopt).DefaultValue == 0,
+                "a plain title toggle stays off by default");
+
+        // A value set from outside the menu's own controls.
+        std::vector<Row> rows;
+        rows.push_back(fresh);
+        Menu m(std::move(rows));
+        Require(!m.SetRowValue("corner_map", 1).has_value(), "setting the value a row already has is no change");
+        Require(!m.SetRowValue("corner_map", 2).has_value() && !m.SetRowValue("corner_map", -1).has_value() &&
+                    !m.SetRowValue("no_such_row", 0).has_value(),
+                "a value out of range or an unknown key is refused");
+        const auto change = m.SetRowValue("corner_map", 0);
+        Require(change.has_value() && change->RowIndex == 0U && change->Value == 0 &&
+                    m.Find("corner_map")->Current == 0 && m.FileText(0U) == std::string("0"),
+                "a new value is taken and reported as a change with its file text");
+    }
     Menu menu = MakeMenu();
     Buttons none;
     Buttons both;

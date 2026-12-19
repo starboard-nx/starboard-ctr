@@ -249,6 +249,9 @@ struct TitleSettingRowSpec {
     // Settings category (e.g. "Display", "Appearance", "Controls", "Audio", "Cheats", "System").
     // Empty defaults to "Display" for TitleHooks::Settings and "Cheats" for TitleHooks::Cheats.
     std::string_view Category{};
+    // Off/On toggle only (no Options): on until the player turns it off.
+    // Off is stored as "0"; the file is removed again when it goes back on.
+    bool DefaultOn = false;
 };
 
 using TitleCheatOption = TitleSettingOption;

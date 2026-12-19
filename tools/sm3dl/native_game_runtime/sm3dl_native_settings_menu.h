@@ -602,6 +602,23 @@ class Menu {
         return nullptr;
     }
 
+    // Sets the row with this key to one of its values (a change that did not
+    // come from the menu's own controls). Returns a Change when the value
+    // actually changed.
+    std::optional<Change> SetRowValue(std::string_view key, int value) noexcept {
+        for (size_t i = 0U; i < mRows.size(); ++i) {
+            Row& row = mRows[i];
+            if (row.Key != key) continue;
+            if (value < 0 || static_cast<size_t>(value) >= row.Values.size() || row.Current == value) {
+                return std::nullopt;
+            }
+            row.Current = value;
+            mTouched |= RowBits(row);
+            return Change{i, row.Current};
+        }
+        return std::nullopt;
+    }
+
     // Resets a single resettable row to its DefaultValue. Returns a Change
     // when the value actually changed (or when forceEmit is true).
     std::optional<Change> ResetRow(size_t rowIndex, bool forceEmit = false) noexcept {
@@ -760,6 +777,19 @@ struct TitleRowPlacement {
     row.Description = std::string(spec.Description);
     row.Source = source;
     row.When = Applies::Now;
+    if (spec.Options.empty() && spec.DefaultOn) {
+        const bool configuredOff =
+            savedText.has_value() && !savedText->empty() &&
+            ((*savedText)[0] == '0' || savedText->starts_with("off") || savedText->starts_with("false"));
+        row.Values = {
+            Value{"off", std::string("0"), 0U, 0U},
+            Value{"on", std::nullopt, 0U, 0U},
+        };
+        row.Configured = row.Current = configuredOff ? 0 : 1;
+        row.DefaultValue = 1;
+        row.Resettable = true;
+        return row;
+    }
     if (spec.Options.empty()) {
         const bool configuredOn = savedText.has_value() && (savedText->empty() || (*savedText)[0] != '0');
         row.Values = {

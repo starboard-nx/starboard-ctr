@@ -146,6 +146,11 @@ void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart,
 [[nodiscard]] float HudScale();
 // Live toggle to hide course and world map HUD elements (shown when paused).
 [[nodiscard]] bool HideHudOn();
+// Sets one of the title's own setting rows (TitleHooks::Settings) from
+// outside the menu: the row shows the value, its file is written and the
+// title's OnSettingChanged runs, as for a change made in the menu. Returns
+// false for an unknown key, a value out of range or no change.
+bool SetTitleSetting(std::string_view key, int valueIndex);
 // Live toggle for in-game PICA distance fog (on by default).
 [[nodiscard]] bool DistanceFogOn();
 // Live HD texture pack decode downscale shift (0 = Full, 1 = Half, 2 = Quarter).

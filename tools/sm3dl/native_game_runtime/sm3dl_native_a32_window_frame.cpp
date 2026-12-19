@@ -2781,8 +2781,13 @@ bool NativeA32WindowSession::RunFrame() {
         (!widescreenFilterStorage.has_value() || !titleProfile.HasLowerHudRegions())
             ? true
             : widescreenFilterStorage->LowerHudPresent();
+    overlayInput.HideHud = hideHudNow;
     titleOverlayPrevHeld = overlayInput.Held;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
+    if (!overlayResult.SettingKey.empty()) {
+      (void)Sm3dlNativeGame::SettingsMenuRuntime::SetTitleSetting(
+          overlayResult.SettingKey, overlayResult.SettingValue);
+    }
     titleOverlayHoldsGuest = overlayResult.HoldsGuest;
     titleOverlayToggleLowerScreen = overlayResult.ToggleLowerScreen;
     titleOverlaySwallowLatch.Release(overlayResult.ReleaseButtons);

@@ -60,6 +60,8 @@ struct TitleOverlayInput {
     // gameplay HUD (or when the title does not configure lower HUD regions).
     // False on boot, title, and loading screens where gameplay HUD is absent.
     bool LowerHudPresent = true;
+    // The player turned the gameplay HUD off in the settings menu.
+    bool HideHud = false;
 };
 
 struct TitleOverlayInputResult {
@@ -77,6 +79,12 @@ struct TitleOverlayInputResult {
     // overlay has on its own button. Ignored while the title shows the
     // lower screen by itself.
     bool ToggleLowerScreen = false;
+    // The overlay changed one of the title's own settings (the key of a row
+    // of TitleHooks::Settings; empty = none). The runtime stores the value,
+    // shows it in the settings menu and reports it through OnSettingChanged,
+    // so both places stay the same.
+    std::string_view SettingKey{};
+    int SettingValue = 0;
 };
 
 // Direction auto-repeat: the first repeat after kFirstDelay, then every
