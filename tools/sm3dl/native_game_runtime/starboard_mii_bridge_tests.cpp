@@ -1,9 +1,12 @@
 // Unit tests for the Switch -> 3DS Mii bridge (starboard_mii_bridge.{h,cpp}).
 #include "starboard_mii_bridge.h"
+#include "starboard_mii_model_renderer.h"
 #include "starboard_mii_portrait.h"
 #include "sm3dl_native_a32_ctr_host_internal.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -69,7 +72,7 @@ StarboardCtr::SwitchCharInfoRaw MakeSampleSwitchMii(std::string_view asciiName, 
     info.EyebrowAspect = 2U;
     info.EyebrowAngle = 7U;
     info.EyebrowPosX = 3U;
-    info.EyebrowPosY = 9U; // Switch [0..15] -> 3DS [3..18] = 12
+    info.EyebrowPosY = 12U; // Switch CharInfo stores [3..18] (same as 3DS)
     info.NoseStyle = 3U;
     info.NoseSize = 3U;
     info.NosePosY = 10U;
@@ -118,7 +121,7 @@ void TestSwitchCharInfoConversion() {
 
     const uint32_t browWord = ReadLe32(cfsd.data() + 0x38U);
     Require((browWord & 0x1FU) == 8U, "eyebrow style preserved");
-    Require(((browWord >> 25U) & 0x1FU) == 12U, "eyebrow Y applies +3 Switch->3DS offset");
+    Require(((browWord >> 25U) & 0x1FU) == 12U, "eyebrow Y preserved in [3..18]");
 
     const uint16_t glassWord = ReadLe16(cfsd.data() + 0x44U);
     Require((glassWord & 0xFU) == 2U, "glasses style preserved");
@@ -362,6 +365,271 @@ void TestMiiPortraitRenderingAndDirectRttSync() {
     StarboardCtr::MiiBridge::ResetForTesting();
 }
 
+uint16_t FloatToFp16(float f) {
+    uint32_t bits = 0U;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = (bits >> 16U) & 0x8000U;
+    const int32_t exp = static_cast<int32_t>((bits >> 23U) & 0xFFU) - 127 + 15;
+    const uint32_t mant = (bits >> 13U) & 0x03FFU;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00U);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10U) | mant);
+}
+
+uint32_t PackSnorm10_10_10_2(float x, float y, float z) {
+    const auto enc = [](float v) -> uint32_t {
+        int32_t iv = static_cast<int32_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 511.0f));
+        return static_cast<uint32_t>(iv) & 0x3FFU;
+    };
+    return enc(x) | (enc(y) << 10U) | (enc(z) << 20U);
+}
+
+std::vector<uint8_t> ZlibStoreBytes(std::span<const uint8_t> src) {
+    // Valid RFC 1950 zlib stream with RFC 1951 stored block(s) + Adler-32.
+    std::vector<uint8_t> dst;
+    dst.push_back(0x78U);
+    dst.push_back(0x01U);
+    size_t pos = 0U;
+    uint32_t s1 = 1U;
+    uint32_t s2 = 0U;
+    for (uint8_t b : src) {
+        s1 = (s1 + b) % 65521U;
+        s2 = (s2 + s1) % 65521U;
+    }
+    do {
+        const size_t chunk = std::min<size_t>(src.size() - pos, 65535U);
+        const bool last = (pos + chunk == src.size());
+        dst.push_back(last ? 0x01U : 0x00U);
+        const uint16_t len = static_cast<uint16_t>(chunk);
+        const uint16_t nlen = static_cast<uint16_t>(~len);
+        dst.push_back(static_cast<uint8_t>(len & 0xFFU));
+        dst.push_back(static_cast<uint8_t>(len >> 8U));
+        dst.push_back(static_cast<uint8_t>(nlen & 0xFFU));
+        dst.push_back(static_cast<uint8_t>(nlen >> 8U));
+        dst.insert(dst.end(), src.begin() + static_cast<ptrdiff_t>(pos),
+                   src.begin() + static_cast<ptrdiff_t>(pos + chunk));
+        pos += chunk;
+    } while (pos < src.size());
+    const uint32_t adler = (s2 << 16U) | s1;
+    dst.push_back(static_cast<uint8_t>((adler >> 24U) & 0xFFU));
+    dst.push_back(static_cast<uint8_t>((adler >> 16U) & 0xFFU));
+    dst.push_back(static_cast<uint8_t>((adler >> 8U) & 0xFFU));
+    dst.push_back(static_cast<uint8_t>(adler & 0xFFU));
+    return dst;
+}
+
+std::vector<uint8_t> BuildSyntheticQuadMeshBytes(float x0, float y0, float x1, float y1, float z) {
+    // 4 vertices: pos (4*8=32B), normal (4*4=16B), uv (4*4=16B), indices (6*2=12B) = 76B
+    std::vector<uint8_t> buf(76U, 0U);
+    const float pos[4][3] = {
+        {x0, y0, z}, {x1, y0, z}, {x1, y1, z}, {x0, y1, z}};
+    const float uvs[4][2] = {
+        {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}};
+    for (int i = 0; i < 4; ++i) {
+        const uint16_t hp[4] = {
+            FloatToFp16(pos[i][0]), FloatToFp16(pos[i][1]), FloatToFp16(pos[i][2]), FloatToFp16(1.0f)};
+        std::memcpy(buf.data() + i * 8U, hp, 8U);
+        const uint32_t n = PackSnorm10_10_10_2(0.0f, 0.0f, 1.0f);
+        std::memcpy(buf.data() + 32U + i * 4U, &n, 4U);
+        const uint16_t hu[2] = {FloatToFp16(uvs[i][0]), FloatToFp16(uvs[i][1])};
+        std::memcpy(buf.data() + 48U + i * 4U, hu, 4U);
+    }
+    const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+    std::memcpy(buf.data() + 64U, idx, 12U);
+    return buf;
+}
+
+void TestReal3dMiiModelPipeline() {
+    // 0. Verify RFC 1950/1951 inflater on BOTH fixed (BTYPE=1) and dynamic (BTYPE=2) Huffman streams.
+    {
+        // Real Python zlib.compress(b"Starboard MiiModel 3D! " * 16) (BTYPE=1 fixed Huffman + LZ77).
+        static constexpr uint8_t kZlibFixed[] = {
+            0x78, 0x9c, 0x0b, 0x2e, 0x49, 0x2c, 0x4a, 0xca, 0x4f, 0x2c, 0x4a, 0x51,
+            0xf0, 0xcd, 0xcc, 0xf4, 0xcd, 0x4f, 0x49, 0xcd, 0x51, 0x30, 0x76, 0x51,
+            0x54, 0x08, 0x1e, 0x15, 0xa6, 0x8d, 0x30, 0x00, 0x04, 0x87, 0x7a, 0xa1};
+        std::vector<uint8_t> inflated;
+        Require(StarboardCtr::InflateZlibOrDeflateBytes(kZlibFixed, 4096U, inflated),
+                "InflateZlibOrDeflateBytes decodes real fixed-Huffman zlib stream");
+        const std::string expected = [] {
+            std::string s;
+            for (int i = 0; i < 16; ++i) s += "Starboard MiiModel 3D! ";
+            return s;
+        }();
+        Require(inflated.size() == expected.size() &&
+                    std::memcmp(inflated.data(), expected.data(), expected.size()) == 0,
+                "fixed-Huffman inflated payload matches original byte-for-byte");
+
+        // Real Python zlib.compress(..., 9) (BTYPE=2 dynamic Huffman + LZ77).
+        static constexpr uint8_t kZlibDynamic[] = {
+            0x78, 0xda, 0xed, 0xcb, 0xc7, 0x11, 0x80, 0x30, 0x10, 0x43, 0xd1, 0x56, 0xb6, 0x04,
+            0x72, 0x28, 0xc7, 0x99, 0x6c, 0x30, 0x36, 0xa9, 0x7a, 0x34, 0xdc, 0x28, 0x80, 0x1b,
+            0xef, 0x28, 0xcd, 0xf7, 0x8d, 0xa2, 0x25, 0xb4, 0xa2, 0x27, 0xee, 0xec, 0x3e, 0x91,
+            0xb6, 0x07, 0x75, 0x61, 0x9c, 0x57, 0xb2, 0x9b, 0x72, 0xe4, 0x71, 0x0f, 0xec, 0x3a,
+            0x49, 0x5a, 0x43, 0x51, 0x9c, 0xa4, 0x59, 0x5e, 0x94, 0x55, 0xfd, 0xec, 0x7f, 0xf6,
+            0xca, 0x18, 0x70, 0x10, 0x20, 0x41, 0x81, 0x06, 0x03, 0x0d, 0x7c, 0xfd, 0xdf, 0x7a,
+            0x05, 0x9f, 0xe5};
+        std::vector<uint8_t> inflatedDyn;
+        Require(StarboardCtr::InflateZlibOrDeflateBytes(kZlibDynamic, 4096U, inflatedDyn),
+                "InflateZlibOrDeflateBytes decodes real dynamic-Huffman zlib stream");
+        const std::string expectedDyn = [] {
+            std::string s;
+            for (int i = 0; i < 6; ++i) s += "the quick brown fox jumps over the lazy dog 0123456789 ";
+            for (int i = 0; i < 4; ++i) s += "aaaabbbbccccddddeeeeffffgggghhhh";
+            return s;
+        }();
+        Require(inflatedDyn.size() == expectedDyn.size() &&
+                    std::memcmp(inflatedDyn.data(), expectedDyn.data(), expectedDyn.size()) == 0,
+                "dynamic-Huffman inflated payload matches original byte-for-byte");
+    }
+
+    // 1. Verify Tegra X1 block-linear block height & deswizzle round-trip.
+    Require(StarboardCtr::TegraBlockHeightMip0(4U) == 1U, "bh(4) == 1");
+    Require(StarboardCtr::TegraBlockHeightMip0(16U) == 2U, "bh(16) == 2");
+    Require(StarboardCtr::TegraBlockHeightMip0(32U) == 4U, "bh(32) == 4");
+    Require(StarboardCtr::TegraBlockHeightMip0(64U) == 8U, "bh(64) == 8");
+    Require(StarboardCtr::TegraBlockHeightMip0(128U) == 16U, "bh(128) == 16");
+
+    // Swizzle a 16x16 R8 block-linear surface (1 GOB = 512B, bh=1) and deswizzle back.
+    std::vector<uint8_t> swizzled(1024U, 0U);
+    for (uint32_t y = 0U; y < 16U; ++y) {
+        for (uint32_t x = 0U; x < 16U; ++x) {
+            const uint32_t gobAddr = (y / 8U) * 512U;
+            const uint32_t gobOff = ((x % 64U) / 32U) * 256U + ((y % 8U) / 2U) * 64U +
+                                    ((x % 32U) / 16U) * 32U + (y % 2U) * 16U + (x % 16U);
+            swizzled[gobAddr + gobOff] = static_cast<uint8_t>((y << 4U) | x);
+        }
+    }
+    std::vector<uint8_t> linear;
+    Require(StarboardCtr::TegraDeswizzleBlockLinear(16U, 16U, 1U, swizzled, linear),
+            "TegraDeswizzleBlockLinear succeeds on 16x16 R8");
+    Require(linear.size() == 256U && linear[0] == 0x00U && linear[0x5AU] == 0x5AU &&
+                linear[0xFFU] == 0xFFU,
+            "TegraDeswizzleBlockLinear restores exact linear pixel order");
+
+    // 2. Verify lossless 3DS CFSD -> SwitchCharInfoRaw colour mapping.
+    const auto samRaw = MakeSampleSwitchMii("sam", 0x31U);
+    const auto samCfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(samRaw, 0U);
+    const auto roundTrip = StarboardCtr::ConvertCtrMiiToSwitchCharInfo(samCfsd);
+    Require(roundTrip.HairStyle == samRaw.HairStyle && roundTrip.EyeStyle == samRaw.EyeStyle &&
+                roundTrip.EyebrowPosY == samRaw.EyebrowPosY &&
+                roundTrip.FavouriteColour == samRaw.FavouriteColour &&
+                roundTrip.GlassesStyle == samRaw.GlassesStyle,
+            "ConvertCtrMiiToSwitchCharInfo preserves geometry & features");
+
+    // 3. Synthesise a valid NFSR ShapeMid.dat + NFTR NXTextureMidSRGB.dat archive
+    //    and exercise the full 3D software rasteriser + MiiBridge integration.
+    const auto tmpDir = std::filesystem::temp_directory_path() / "starboard_miimodel_test_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // Header sizes: NFSR = 108 + (4+12+12+132*6+1+18+18)*88 + 132*72 + 12*36 = 85396 bytes.
+    // NFTR = 0x2428 = 9256 bytes.
+    constexpr size_t kShapeHdrSize = 108U + (4U + 12U + 12U + 132U * 6U + 1U + 18U + 18U) * 88U +
+                                     132U * 72U + 12U * 36U;
+    std::vector<uint8_t> shapeFile(kShapeHdrSize, 0U);
+    std::memcpy(shapeFile.data(), "NFSR", 4U);
+
+    auto appendShape = [&](size_t elemOffset, float x0, float y0, float x1, float y1, float z) {
+        const auto meshRaw = BuildSyntheticQuadMeshBytes(x0, y0, x1, y1, z);
+        const auto meshComp = ZlibStoreBytes(meshRaw);
+        const uint32_t fileOff = static_cast<uint32_t>(shapeFile.size());
+        shapeFile.insert(shapeFile.end(), meshComp.begin(), meshComp.end());
+
+        auto putU32 = [&](size_t off, uint32_t v) { std::memcpy(shapeFile.data() + off, &v, 4U); };
+        putU32(elemOffset + 0U, fileOff);
+        putU32(elemOffset + 4U, static_cast<uint32_t>(meshRaw.size()));
+        putU32(elemOffset + 8U, static_cast<uint32_t>(meshComp.size()));
+        shapeFile[elemOffset + 12U] = 6U; // Z_DEFAULT_COMPRESSION
+        // AttrOffset: pos=0, nrm=32, uv=48
+        putU32(elemOffset + 16U + 0U, 0U);
+        putU32(elemOffset + 16U + 4U, 32U);
+        putU32(elemOffset + 16U + 8U, 48U);
+        // AttrSize: pos=32, nrm=16, uv=16
+        putU32(elemOffset + 36U + 0U, 32U);
+        putU32(elemOffset + 36U + 4U, 16U);
+        putU32(elemOffset + 36U + 8U, 16U);
+        // IndexOffset=64, IndexSize=12
+        putU32(elemOffset + 56U, 64U);
+        putU32(elemOffset + 60U, 12U);
+    };
+
+    // FaceLine[2] (samRaw.FaceShape == 2), Mask[2], HairNormal[41] (samRaw.HairStyle == 41).
+    const size_t faceLineBase = 108U + 4U * 88U;
+    const size_t maskBase = faceLineBase + 12U * 88U;
+    const size_t hairNormalBase = maskBase + 12U * 88U + (132U * 4U) * 88U;
+    appendShape(faceLineBase + 2U * 88U, -26.0f, -20.0f, 26.0f, 36.0f, 0.0f);
+    appendShape(maskBase + 2U * 88U, -24.0f, -18.0f, 24.0f, 34.0f, 2.0f);
+    appendShape(hairNormalBase + 41U * 88U, -30.0f, 16.0f, 30.0f, 44.0f, 4.0f);
+
+    {
+        std::ofstream out(tmpDir / "ShapeMid.dat", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(shapeFile.data()),
+                  static_cast<std::streamsize>(shapeFile.size()));
+    }
+
+    constexpr size_t kTexHdrSize = 0x2428U;
+    std::vector<uint8_t> texFile(kTexHdrSize, 0U);
+    std::memcpy(texFile.data(), "NFTR", 4U);
+    // Add a linear RGBA8 eye texture (16x16, blue iris B=255, A=255) at Eye[5].
+    {
+        std::vector<uint8_t> eyeRaw(16U * 16U * 4U, 0U);
+        for (size_t i = 0U; i < 16U * 16U; ++i) {
+            eyeRaw[i * 4U + 2U] = 255U; // iris channel B
+            eyeRaw[i * 4U + 3U] = 255U; // alpha
+        }
+        const auto eyeComp = ZlibStoreBytes(eyeRaw);
+        const uint32_t fileOff = static_cast<uint32_t>(texFile.size());
+        texFile.insert(texFile.end(), eyeComp.begin(), eyeComp.end());
+
+        // NFTR layout: 100B header + Hat[132]*28 + Eye[5]*28.
+        const size_t eyeElemOff = 100U + 132U * 28U + 5U * 28U;
+        auto putU32 = [&](size_t off, uint32_t v) { std::memcpy(texFile.data() + off, &v, 4U); };
+        auto putU16 = [&](size_t off, uint16_t v) { std::memcpy(texFile.data() + off, &v, 2U); };
+        putU32(eyeElemOff + 0U, fileOff);
+        putU32(eyeElemOff + 4U, static_cast<uint32_t>(eyeRaw.size()));
+        putU32(eyeElemOff + 8U, static_cast<uint32_t>(eyeComp.size()));
+        texFile[eyeElemOff + 12U] = 6U;
+        putU16(eyeElemOff + 20U, 16U); // width
+        putU16(eyeElemOff + 22U, 16U); // height
+        texFile[eyeElemOff + 24U] = 2U; // RGBA8
+        texFile[eyeElemOff + 25U] = 1U; // mipCount
+        texFile[eyeElemOff + 26U] = 1U; // Linear tile_mode
+    }
+    {
+        std::ofstream out(tmpDir / "NXTextureMidSRGB.dat", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(texFile.data()),
+                  static_cast<std::streamsize>(texFile.size()));
+    }
+
+    StarboardCtr::MiiModelRenderer::SetArchiveDirectoryForTesting(tmpDir);
+    Require(StarboardCtr::MiiModelRenderer::IsAvailable(),
+            "MiiModelRenderer detects synthetic NFSR + NFTR archive");
+
+    StarboardCtr::StarboardMiiEntry entryA{"sam", "switch", "id_a", samCfsd, samRaw};
+    auto rawB = samRaw;
+    rawB.HairColour = 7U; // blonde
+    rawB.FavouriteColour = 5U; // blue shirt
+    StarboardCtr::StarboardMiiEntry entryB{
+        "dean", "switch", "id_b", StarboardCtr::ConvertSwitchCharInfoToCtrMii(rawB, 1U), rawB};
+
+    std::vector<uint8_t> pxA, pxB;
+    bool realA = false, realB = false;
+    Require(StarboardCtr::MiiBridge::RenderEntryPortraitRgba8(entryA, 128U, pxA, &realA) && realA,
+            "MiiBridge renders entryA via real 3D MiiModel pipeline");
+    Require(StarboardCtr::MiiBridge::RenderEntryPortraitRgba8(entryB, 128U, pxB, &realB) && realB,
+            "MiiBridge renders entryB via real 3D MiiModel pipeline");
+    Require(pxA.size() == 128U * 128U * 4U && pxA[3] == 0U,
+            "3D MiiModel portrait has transparent corner background");
+    Require(pxA[(64U * 128U + 64U) * 4U + 3U] == 255U,
+            "3D MiiModel portrait renders opaque face centre");
+    Require(pxA != pxB, "distinct hair/shirt colours produce distinct 3D MiiModel renders");
+
+    StarboardCtr::MiiModelRenderer::SetArchiveDirectoryForTesting({});
+    StarboardCtr::MiiBridge::ResetForTesting();
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -370,6 +638,7 @@ int main() {
     TestDirectoryLoadingAndHostIntegration();
     TestCharInfoStableIdAndDeduplication();
     TestMiiPortraitRenderingAndDirectRttSync();
+    TestReal3dMiiModelPipeline();
     if (gFailures == 0) {
         std::printf("starboard_mii_bridge_tests: all passed\n");
     }

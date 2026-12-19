@@ -252,6 +252,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     };
     void InitUi();
     void ShutdownUi();
+    void SyncCustomImGuiTextures();
     // Frees what the GPU can no longer read (BeginFrame of a device frame).
     void CollectUiRetired();
     void RetireUi(DkMemBlock memory, uint32_t imageSlot);

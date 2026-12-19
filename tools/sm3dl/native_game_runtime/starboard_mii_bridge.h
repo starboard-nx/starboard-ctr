@@ -57,7 +57,7 @@ struct SwitchCharInfoRaw {
     uint8_t EyebrowAspect = 3U;
     uint8_t EyebrowAngle = 6U;
     uint8_t EyebrowPosX = 2U;
-    uint8_t EyebrowPosY = 7U; // Switch stores [0..15] (= 3DS [3..18] - 3)
+    uint8_t EyebrowPosY = 10U; // Switch CharInfo stores [3..18] (same as 3DS)
     uint8_t NoseStyle = 1U;
     uint8_t NoseSize = 4U;
     uint8_t NosePosY = 9U;
@@ -181,6 +181,14 @@ void NoteSelectorMiiChosen(const std::array<uint8_t, kCtrMiiStoreSize>& cfsd);
                                             uint32_t* outSize,
                                             uint64_t* outGeneration,
                                             std::vector<uint8_t>* outRgba8);
+
+// Renders (and caches) a 128x128 RGBA8 portrait for a Mii Picker entry using
+// Switch's 3D MiiModel archive when available (transparent background A=0).
+// Returns false if neither MiiModel nor fallback could render.
+[[nodiscard]] bool RenderEntryPortraitRgba8(const StarboardMiiEntry& entry,
+                                            uint32_t size,
+                                            std::vector<uint8_t>& outRgba8,
+                                            bool* outUsedRealMiiModel = nullptr);
 
 // Test helper: override loaded entries directly without touching Switch services.
 void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeIndex = 0U);

@@ -1030,7 +1030,7 @@ void RenderMiiPortraitOnCanvas(Canvas& c, const MiiPortraitSpec& spec, bool comp
     s.EyebrowAspect = info.EyebrowAspect;
     s.EyebrowAngle = info.EyebrowAngle;
     s.EyebrowPosX = info.EyebrowPosX;
-    s.EyebrowPosY = static_cast<uint8_t>(std::min<uint32_t>(static_cast<uint32_t>(info.EyebrowPosY) + 3U, 18U));
+    s.EyebrowPosY = static_cast<uint8_t>(std::clamp<uint32_t>(info.EyebrowPosY, 3U, 18U));
 
     s.NoseStyle = info.NoseStyle;
     s.NoseSize = info.NoseSize;

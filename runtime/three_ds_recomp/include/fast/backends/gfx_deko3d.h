@@ -191,6 +191,15 @@ GfxRenderingAPI* CreateDeko3dRenderingApi();
 // data. Does nothing without an initialized deko3d backend.
 void Deko3dRenderImGuiDrawData(const ImDrawData* data);
 
+// Thread-safe custom RGBA8 texture registration for ImGui (e.g. Mii Picker
+// portrait atlas). Call from any thread; actual GPU upload happens on the
+// render thread at the start of the next ImGui draw. Returns 0 on non-Switch.
+uint32_t Deko3dRegisterImGuiRgba8Texture(uint32_t existingKey,
+                                         const uint8_t* rgba8,
+                                         uint32_t width,
+                                         uint32_t height);
+void Deko3dUnregisterImGuiTexture(uint32_t key);
+
 // Live deko3d swapchain dimensions (updated on Init and docked/handheld
 // OnResize). Lock-free so the game thread's window/ImGui queries stay in sync
 // with live dock transitions when SDL has no native window (mNoWindow).

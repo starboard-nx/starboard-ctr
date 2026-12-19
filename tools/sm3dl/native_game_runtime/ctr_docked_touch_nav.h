@@ -40,6 +40,9 @@ class CtrDockedTouchNav {
         FileSlot0,
         FileSlot1,
         FileSlot2,
+        FileRow0,
+        FileRow1,
+        FileRow2,
         FileInfoCopy,
         FileInfoErase,
         FileInfoMii,
@@ -388,8 +391,9 @@ class CtrDockedTouchNav {
     };
 
     [[nodiscard]] static constexpr bool TargetUsesInsetBrackets(Target target) noexcept {
-        return target == Target::FileInfoCopy || target == Target::FileInfoErase ||
-               target == Target::FileInfoMii;
+        return target == Target::FileRow0 || target == Target::FileRow1 ||
+               target == Target::FileRow2 || target == Target::FileInfoCopy ||
+               target == Target::FileInfoErase || target == Target::FileInfoMii;
     }
 
     [[nodiscard]] std::optional<CtrLowerScreenRect> ActiveFocusRect() const noexcept {
@@ -429,6 +433,7 @@ class CtrDockedTouchNav {
 
     struct FileSelectLayout {
         std::array<FileSelectSlotInfo, 3> Slots{};
+        std::array<FileSelectSlotInfo, 3> Rows{};
         int FirstPopulated = -1;
         int HighlightedSlot = -1;
     };
@@ -507,9 +512,17 @@ class CtrDockedTouchNav {
         out = {};
         std::array<int, 3> rightBracketCounts{};
         std::array<int, 3> leftBracketCounts{};
+        bool hasFileRowsViewport = false;
+        CtrSingleScreenViewport fileRowsViewport{};
+        float fileRowsPresentedShift = 0.0F;
 
         for (const auto& elem : placed) {
             if (elem.Rule != "file_rows" || !elem.Bounds.Valid()) continue;
+            if (!hasFileRowsViewport) {
+                hasFileRowsViewport = true;
+                fileRowsViewport = elem.Viewport;
+                fileRowsPresentedShift = elem.PresentedShift;
+            }
             const auto& b = elem.Bounds;
             const float w = b.Width();
             const float h = b.Height();
@@ -546,6 +559,22 @@ class CtrDockedTouchNav {
                         ++leftBracketCounts[static_cast<size_t>(slot)];
                     }
                 }
+            }
+        }
+
+        if (hasFileRowsViewport) {
+            for (int s = 0; s < 3; ++s) {
+                const float rowTop = 8.0F + static_cast<float>(s) * 64.0F;
+                auto& rowInfo = out.Rows[static_cast<size_t>(s)];
+                rowInfo.Present = true;
+                rowInfo.LowerBounds = {48.0F, rowTop + 3.0F, 312.0F, rowTop + 56.0F};
+                // Hardware-measured inset bracket bounds matching SM3DL's native
+                // Layer-2 maroon cursor on each yellow File Select save pill.
+                const CtrLowerScreenRect bracketBounds{
+                    52.8F, rowTop + 5.2F, 308.0F, rowTop + 53.5F};
+                const CtrSingleScreenPlacedElement projectedRow{
+                    bracketBounds, fileRowsViewport, "file_rows", fileRowsPresentedShift};
+                rowInfo.PresentedRect = CtrPlacedElementPresentedRect(projectedRow, wideFactor);
             }
         }
 
@@ -688,11 +717,29 @@ class CtrDockedTouchNav {
         }
     }
 
+    static Target FileRowTarget(int row) noexcept {
+        switch (row) {
+        case 0: return Target::FileRow0;
+        case 1: return Target::FileRow1;
+        case 2: return Target::FileRow2;
+        default: return Target::None;
+        }
+    }
+
     static int TargetToFileSlot(Target target) noexcept {
         switch (target) {
         case Target::FileSlot0: return 0;
         case Target::FileSlot1: return 1;
         case Target::FileSlot2: return 2;
+        default: return -1;
+        }
+    }
+
+    static int TargetToFileRow(Target target) noexcept {
+        switch (target) {
+        case Target::FileRow0: return 0;
+        case Target::FileRow1: return 1;
+        case Target::FileRow2: return 2;
         default: return -1;
         }
     }
@@ -746,18 +793,18 @@ class CtrDockedTouchNav {
         FileSelectLayout layout{};
         ExtractFileSelectLayout(placed, wideFactor, layout);
         const auto& slots = layout.Slots;
+        const auto& rows = layout.Rows;
         const int firstPopulated = layout.FirstPopulated;
         const int highlightedSlot = layout.HighlightedSlot;
 
         if (firstPopulated < 0) {
+            // Brand-new 0-save File Select or Copy-destination mode (no [i] icons):
+            // yield completely to SM3DL's native list.
             mFileSelectActive = false;
             mTarget = Target::None;
             mFocusRect.reset();
             mPulseSeconds = 0.0F;
             if (openGuardActive) {
-                // During the post-tap open-guard (e.g. Details [i] slide-in or
-                // FileInfo Copy -> Copy-destination transition), swallow nav
-                // inputs so residual stick/D-pad motion cannot shift the list.
                 consumeNav(0U);
                 return EmitPendingTap(input, guestRefreshWillConsume);
             }
@@ -773,21 +820,47 @@ class CtrDockedTouchNav {
             return false;
         }
 
+        const auto rectForGrid = [&](int row, int col) noexcept -> std::optional<CtrLowerScreenRect> {
+            const size_t r = static_cast<size_t>(std::clamp(row, 0, 2));
+            if (col == 0 && slots[r].Present) {
+                return slots[r].PresentedRect;
+            }
+            if (rows[r].Present) {
+                return rows[r].PresentedRect;
+            }
+            return std::nullopt;
+        };
+
+        // Strict 3x2 grid ownership for normal File Select:
+        //   Column 0 = populated Save Edit [i] icons (rows 0..2)
+        //   Column 1 = Save Bars A / B / C (rows 0..2)
+        // Golden rule: 1 directional input produces at most 1 single-axis movement
+        // (never diagonal, never delayed synthetic D-pad injection).
+        if (mDismissedByTouch && !mFileSelectActive) {
+            const bool anyEdge = leftEdge || rightEdge || upEdge || downEdge || aEdge || bEdge;
+            if (!anyEdge) {
+                mTarget = Target::None;
+                mFocusRect.reset();
+                mPulseSeconds = 0.0F;
+                return EmitPendingTap(input, guestRefreshWillConsume);
+            }
+            mDismissedByTouch = false;
+        }
+
         if (!mFileSelectActive) {
             if (highlightedSlot >= 0) {
                 mLastKnownFileSelectSlot = highlightedSlot;
             }
-            // Returning from FileInfo (via B/Back) restores focus onto the exact
-            // save editor [i] icon the player opened so selection never jumps away.
             if (mReturningFromFileInfo && mReturnFileSelectSlot >= 0) {
-                const int returnSlot = mReturnFileSelectSlot;
+                const int returnSlot = std::clamp(mReturnFileSelectSlot, 0, 2);
                 if (slots[static_cast<size_t>(returnSlot)].Present) {
                     mFileSelectActive = true;
                     mDismissedByTouch = false;
                     mTarget = FileSlotTarget(returnSlot);
                     mDesiredNativeSlot = returnSlot;
+                    mLastKnownFileSelectSlot = returnSlot;
                     mFileSelectNativeSlot = (highlightedSlot >= 0) ? highlightedSlot : returnSlot;
-                    mFocusRect = slots[static_cast<size_t>(returnSlot)].PresentedRect;
+                    mFocusRect = rectForGrid(returnSlot, 0);
                     mPulseSeconds = 0.0F;
                     mReturnFileSelectSlot = -1;
                     mReturningFromFileInfo = false;
@@ -795,12 +868,30 @@ class CtrDockedTouchNav {
                     consumeNav(0U);
                     return EmitPendingTap(input, guestRefreshWillConsume);
                 }
-                if (!openGuardActive) {
-                    // Slot was erased in FileInfo so its [i] button no longer exists.
-                    mReturnFileSelectSlot = -1;
-                    mReturningFromFileInfo = false;
+                if (openGuardActive) {
+                    consumeNav(0U);
+                    mTarget = Target::None;
+                    mFocusRect.reset();
+                    mPulseSeconds = 0.0F;
+                    return EmitPendingTap(input, guestRefreshWillConsume);
                 }
+                // Save slot was erased in FileInfo: keep focus on the SAME row
+                // in Column 1 (now an empty NEW GAME bar) rather than jumping rows.
+                mFileSelectActive = true;
+                mDismissedByTouch = false;
+                mTarget = FileRowTarget(returnSlot);
+                mDesiredNativeSlot = returnSlot;
+                mLastKnownFileSelectSlot = returnSlot;
+                mFileSelectNativeSlot = (highlightedSlot >= 0) ? highlightedSlot : returnSlot;
+                mFocusRect = rectForGrid(returnSlot, 1);
+                mPulseSeconds = 0.0F;
+                mReturnFileSelectSlot = -1;
+                mReturningFromFileInfo = false;
+                AdvancePulse(dtSeconds);
+                consumeNav(0U);
+                return EmitPendingTap(input, guestRefreshWillConsume);
             }
+
             if (openGuardActive) {
                 consumeNav(0U);
                 mTarget = Target::None;
@@ -808,136 +899,157 @@ class CtrDockedTouchNav {
                 mPulseSeconds = 0.0F;
                 return EmitPendingTap(input, guestRefreshWillConsume);
             }
-            if (mSwallowBUntilRelease && bHeld) {
-                input.Hid.Buttons &= ~maskB;
-            }
-            if (mSwallowDirUntilRelease) {
-                input.Hid.Buttons &= ~maskDirections;
-                input.Hid.CirclePadX = 0;
-                input.Hid.CirclePadY = 0;
-            }
-            // Require a clean horizontal Left press on a row that actually has an
-            // edit [i] icon so [i] focus never desyncs from SM3DL's native row.
-            if (leftEdge && !rightEdge && !upEdge && !downEdge && !mSwallowDirUntilRelease) {
-                const int nativeSlot =
-                    (highlightedSlot >= 0) ? highlightedSlot : mLastKnownFileSelectSlot;
-                if (nativeSlot >= 0 && nativeSlot < 3 &&
-                    slots[static_cast<size_t>(nativeSlot)].Present) {
-                    mFileSelectNativeSlot = nativeSlot;
-                    mFileSelectActive = true;
-                    mDismissedByTouch = false;
-                    mTarget = FileSlotTarget(nativeSlot);
-                    mDesiredNativeSlot = nativeSlot;
-                    mFocusRect = slots[static_cast<size_t>(nativeSlot)].PresentedRect;
-                    mPulseSeconds = 0.0F;
-                    AdvancePulse(dtSeconds);
-                    consumeNav(0U);
-                    return EmitPendingTap(input, guestRefreshWillConsume);
-                }
-            }
-            mTarget = Target::None;
-            mFocusRect.reset();
+
+            const int startRow =
+                (highlightedSlot >= 0)
+                    ? highlightedSlot
+                    : ((mLastKnownFileSelectSlot >= 0) ? mLastKnownFileSelectSlot : 0);
+            mFileSelectActive = true;
+            mDismissedByTouch = false;
+            mTarget = FileRowTarget(startRow);
+            mDesiredNativeSlot = startRow;
+            mLastKnownFileSelectSlot = startRow;
+            mFileSelectNativeSlot = startRow;
+            mFocusRect = rectForGrid(startRow, 1);
             mPulseSeconds = 0.0F;
-            return EmitPendingTap(input, guestRefreshWillConsume);
+            // Fall through so an input pressed on the very first frame (e.g. Left
+            // onto [i] or Down onto Save B) responds immediately with zero lag.
         }
 
-        int currentSlot = TargetToFileSlot(mTarget);
-        if (currentSlot < 0 || !slots[static_cast<size_t>(currentSlot)].Present) {
-            currentSlot = firstPopulated;
-            mTarget = FileSlotTarget(currentSlot);
+        int currentCol = 1;
+        int currentRow = TargetToFileRow(mTarget);
+        if (currentRow < 0) {
+            currentRow = TargetToFileSlot(mTarget);
+            if (currentRow >= 0) {
+                currentCol = 0;
+            }
         }
-        if (mFileSelectNativeSlot < 0 && highlightedSlot >= 0) {
-            mFileSelectNativeSlot = highlightedSlot;
+        if (currentRow < 0) {
+            currentRow = (mLastKnownFileSelectSlot >= 0) ? mLastKnownFileSelectSlot : 0;
+            currentCol = 1;
+            mTarget = FileRowTarget(currentRow);
+        }
+        if (currentCol == 0 && !slots[static_cast<size_t>(currentRow)].Present) {
+            currentCol = 1;
+            mTarget = FileRowTarget(currentRow);
+        }
+        if (mFileSelectNativeSlot < 0) {
+            mFileSelectNativeSlot = (highlightedSlot >= 0) ? highlightedSlot : currentRow;
         }
 
-        if (rightEdge || bEdge) {
-            mFileSelectActive = false;
-            mTarget = Target::None;
-            mReturnFileSelectSlot = -1;
-            mReturningFromFileInfo = false;
-            mFocusRect.reset();
-            mPulseSeconds = 0.0F;
-            if (bEdge) {
-                mSwallowBUntilRelease = true;
-            }
-            if (rightEdge) {
-                mSwallowDirUntilRelease = true;
-            }
-            if (mTapRemaining == 0U) {
-                mOpenGuardRefreshes = 0U;
-            }
+        if (openGuardActive) {
             consumeNav(0U);
-            // Never inject delayed synthetic D-pad steps on exit: the native
-            // File Select UI must never move on its own after user input.
+            mFocusRect = rectForGrid(currentRow, currentCol);
+            AdvancePulse(dtSeconds);
             return EmitPendingTap(input, guestRefreshWillConsume);
         }
 
-        // Forward the user's real Up/Down press directly to SM3DL on step moves
-        // so the native selected row stays 1:1 in lockstep with [i] focus with
-        // zero synthetic D-pad injection and zero double noise. If the adjacent
-        // row has no [i] icon (e.g. an empty NEW GAME slot), smoothly exit [i]
-        // focus onto that native row instead of desyncing across it.
-        if (upEdge && !downEdge) {
-            if (currentSlot > 0) {
-                const int nextSlot = currentSlot - 1;
-                mFileSelectNativeSlot = nextSlot;
-                mLastKnownFileSelectSlot = nextSlot;
-                mDesiredNativeSlot = nextSlot;
-                if (slots[static_cast<size_t>(nextSlot)].Present) {
-                    currentSlot = nextSlot;
-                    mTarget = FileSlotTarget(currentSlot);
-                    consumeNav(0U);
-                    input.Hid.Buttons |= maskUp;
-                    mFocusRect = slots[static_cast<size_t>(currentSlot)].PresentedRect;
-                    AdvancePulse(dtSeconds);
-                    return EmitPendingTap(input, guestRefreshWillConsume);
+        // B on Column 0 ([i] edit icon): step strictly horizontally right to the
+        // same row's Save Bar and swallow B until released so it never exits to Title.
+        // B on Column 1 (Save Bar): pass B straight through to SM3DL (back to Title).
+        if (currentCol == 0 && bEdge) {
+            currentCol = 1;
+            mTarget = FileRowTarget(currentRow);
+            mSwallowBUntilRelease = true;
+            mFocusRect = rectForGrid(currentRow, currentCol);
+            mPulseSeconds = 0.0F;
+            consumeNav(0U);
+            AdvancePulse(dtSeconds);
+            return EmitPendingTap(input, guestRefreshWillConsume);
+        }
+        if (currentCol == 1 && !mSwallowBUntilRelease && (bEdge || bHeld)) {
+            const uint32_t keepB = input.Hid.Buttons & maskB;
+            consumeNav(0U);
+            input.Hid.Buttons |= keepB;
+            mFocusRect = rectForGrid(currentRow, currentCol);
+            AdvancePulse(dtSeconds);
+            return EmitPendingTap(input, guestRefreshWillConsume);
+        }
+
+        // Single-axis 3x2 grid movement (vertical takes precedence on diagonal
+        // edges so 1 user input never produces 2 movements).
+        int nextRow = currentRow;
+        int nextCol = currentCol;
+        if (!mSwallowDirUntilRelease) {
+            if (upEdge && !downEdge) {
+                if (currentCol == 0) {
+                    for (int r = currentRow - 1; r >= 0; --r) {
+                        if (slots[static_cast<size_t>(r)].Present) {
+                            nextRow = r;
+                            break;
+                        }
+                    }
+                } else if (currentRow > 0) {
+                    nextRow = currentRow - 1;
                 }
-                mFileSelectActive = false;
-                mTarget = Target::None;
-                mReturnFileSelectSlot = -1;
-                mReturningFromFileInfo = false;
-                mFocusRect.reset();
-                mPulseSeconds = 0.0F;
-                consumeNav(0U);
-                input.Hid.Buttons |= maskUp;
-                return EmitPendingTap(input, guestRefreshWillConsume);
+            } else if (downEdge && !upEdge) {
+                if (currentCol == 0) {
+                    for (int r = currentRow + 1; r <= 2; ++r) {
+                        if (slots[static_cast<size_t>(r)].Present) {
+                            nextRow = r;
+                            break;
+                        }
+                    }
+                } else if (currentRow < 2) {
+                    nextRow = currentRow + 1;
+                }
+            } else if (leftEdge && !rightEdge) {
+                if (currentCol == 1 && slots[static_cast<size_t>(currentRow)].Present) {
+                    nextCol = 0;
+                }
+            } else if (rightEdge && !leftEdge) {
+                if (currentCol == 0) {
+                    nextCol = 1;
+                }
             }
-        } else if (downEdge && !upEdge) {
-            if (currentSlot < 2) {
-                const int nextSlot = currentSlot + 1;
-                mFileSelectNativeSlot = nextSlot;
-                mLastKnownFileSelectSlot = nextSlot;
-                mDesiredNativeSlot = nextSlot;
-                if (slots[static_cast<size_t>(nextSlot)].Present) {
-                    currentSlot = nextSlot;
-                    mTarget = FileSlotTarget(currentSlot);
-                    consumeNav(0U);
-                    input.Hid.Buttons |= maskDown;
-                    mFocusRect = slots[static_cast<size_t>(currentSlot)].PresentedRect;
-                    AdvancePulse(dtSeconds);
-                    return EmitPendingTap(input, guestRefreshWillConsume);
-                }
-                mFileSelectActive = false;
-                mTarget = Target::None;
-                mReturnFileSelectSlot = -1;
-                mReturningFromFileInfo = false;
-                mFocusRect.reset();
-                mPulseSeconds = 0.0F;
-                consumeNav(0U);
-                input.Hid.Buttons |= maskDown;
-                return EmitPendingTap(input, guestRefreshWillConsume);
+        }
+
+        const bool moved = (nextRow != currentRow) || (nextCol != currentCol);
+        uint32_t sfxMask = 0U;
+        if (moved) {
+            currentRow = nextRow;
+            currentCol = nextCol;
+            mTarget = (currentCol == 0) ? FileSlotTarget(currentRow) : FileRowTarget(currentRow);
+            mLastKnownFileSelectSlot = currentRow;
+            mDesiredNativeSlot = currentRow;
+            // Forward one native Up/Down pulse while SM3DL's native brackets stay
+            // hidden so every valid grid step plays one crisp native menu-tick SFX.
+            if (mFileSelectNativeSlot < currentRow && mFileSelectNativeSlot < 2) {
+                sfxMask = maskDown;
+                ++mFileSelectNativeSlot;
+            } else if (mFileSelectNativeSlot > currentRow && mFileSelectNativeSlot > 0) {
+                sfxMask = maskUp;
+                --mFileSelectNativeSlot;
+            } else if (mFileSelectNativeSlot < 2) {
+                sfxMask = maskDown;
+                ++mFileSelectNativeSlot;
+            } else if (mFileSelectNativeSlot > 0) {
+                sfxMask = maskUp;
+                --mFileSelectNativeSlot;
             }
         }
 
         if (aEdge) {
-            const auto& info = slots[static_cast<size_t>(currentSlot)];
-            mReturnFileSelectSlot = currentSlot;
-            StartTap(24U, ClampTouchY(info.LowerBounds.CenterY()));
-            mOpenGuardRefreshes = kOpenGuardRefreshes;
+            if (currentCol == 0) {
+                const auto& info = slots[static_cast<size_t>(currentRow)];
+                mReturnFileSelectSlot = currentRow;
+                StartTap(24U, ClampTouchY(info.LowerBounds.CenterY()));
+                mOpenGuardRefreshes = kOpenGuardRefreshes;
+            } else {
+                const auto& rowInfo = rows[static_cast<size_t>(currentRow)];
+                const float tapY = rowInfo.Present
+                                       ? rowInfo.LowerBounds.CenterY()
+                                       : (37.5F + static_cast<float>(currentRow) * 64.0F);
+                StartTap(180U, ClampTouchY(tapY));
+                mOpenGuardRefreshes = kOpenGuardRefreshes;
+            }
         }
 
         consumeNav(0U);
-        mFocusRect = slots[static_cast<size_t>(currentSlot)].PresentedRect;
+        if (sfxMask != 0U) {
+            input.Hid.Buttons |= sfxMask;
+        }
+        mFocusRect = rectForGrid(currentRow, currentCol);
         AdvancePulse(dtSeconds);
         return EmitPendingTap(input, guestRefreshWillConsume);
     }

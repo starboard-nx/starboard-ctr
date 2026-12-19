@@ -1,5 +1,6 @@
 #include "sm3dl_hang_watchdog.h"
 #include "starboard_mii_bridge.h"
+#include "starboard_mii_model_renderer.h"
 #include "starboard_mii_portrait.h"
 #include "starboard_title_hooks.h"
 
@@ -431,11 +432,11 @@ std::array<uint8_t, kCtrMiiStoreSize> ConvertSwitchCharInfoToCtrMii(
         ((static_cast<uint32_t>(info.EyePosY & 0x1FU)) << 25U);
     PutLe32(out.data() + 0x34U, eyeWord);
 
-    // Eyebrows (32-bit bitfield at 0x38). Switch stores Y in [0..15]; 3DS expects [3..18].
+    // Eyebrows (32-bit bitfield at 0x38). Switch CharInfo already stores [3..18].
     const uint32_t browColour = info.EyebrowColour < kToVer3HairColour.size()
                                     ? kToVer3HairColour[info.EyebrowColour]
                                     : 0U;
-    const uint32_t browPosY = std::min<uint32_t>(static_cast<uint32_t>(info.EyebrowPosY) + 3U, 18U);
+    const uint32_t browPosY = std::clamp<uint32_t>(static_cast<uint32_t>(info.EyebrowPosY), 3U, 18U);
     const uint32_t browWord =
         (static_cast<uint32_t>(info.EyebrowStyle & 0x1FU)) |
         ((browColour & 0x07U) << 5U) |
@@ -732,12 +733,26 @@ void Refresh() {
         }
     }
     st.Refreshed = true;
+    // Pre-mount Horizon OS's MiiModel archive on the main thread so the first
+    // File Select / Mii Picker portrait renders without mounting on the render thread.
+    (void)MiiModelRenderer::IsAvailable();
 
     std::fprintf(stderr, "STARBOARD_MII refreshed count=%zu active=%zu (%s)\n",
                  st.Entries.size(), st.ActiveIndex,
                  st.ActiveIndex < st.Entries.size()
                      ? st.Entries[st.ActiveIndex].DisplayName.c_str()
                      : "fallback");
+    for (size_t i = 0U; i < std::min<size_t>(st.Entries.size(), 8U); ++i) {
+        const auto& e = st.Entries[i];
+        if (e.SwitchInfo.has_value()) {
+            const auto& si = *e.SwitchInfo;
+            std::fprintf(stderr,
+                         "STARBOARD_MII entry[%zu] name=%s face=%u/%u wr=%u mk=%u hair=%u/%u/%u eye=%u/%u brow=%u/y=%u shirt=%u\n",
+                         i, e.DisplayName.c_str(), si.FaceShape, si.FaceColour, si.Wrinkles, si.Makeup,
+                         si.HairStyle, si.HairColour, si.HairFlip, si.EyeStyle, si.EyeColour,
+                         si.EyebrowStyle, si.EyebrowPosY, si.FavouriteColour);
+        }
+    }
 }
 
 bool HasBridgeMiis() noexcept {
@@ -867,18 +882,61 @@ uint64_t CfsdPortraitKey(const std::array<uint8_t, kCtrMiiStoreSize>& cfsd) noex
     return h != 0ULL ? h : 1ULL;
 }
 
-MiiPortraitSpec ResolveSpecLocked(const MiiRuntimeState& st,
-                                  const std::array<uint8_t, kCtrMiiStoreSize>& cfsd) noexcept {
+SwitchCharInfoRaw ResolveSwitchInfoLocked(const MiiRuntimeState& st,
+                                          const std::array<uint8_t, kCtrMiiStoreSize>& cfsd) noexcept {
     // If this 3DS CFSD corresponds to one of the loaded Switch Miis (same Mii ID
-    // and name), decode from its lossless SwitchCharInfoRaw for full 100-colour fidelity.
+    // and name), use its lossless SwitchCharInfoRaw for full 100-colour fidelity.
     for (const auto& entry : st.Entries) {
         if (!entry.SwitchInfo.has_value()) continue;
         if (std::memcmp(entry.Cfsd.data() + 0x0CU, cfsd.data() + 0x0CU, 4U) == 0 &&
             std::memcmp(entry.Cfsd.data() + 0x1AU, cfsd.data() + 0x1AU, 20U) == 0) {
-            return DecodeMiiPortraitFromSwitch(*entry.SwitchInfo);
+            return *entry.SwitchInfo;
         }
     }
-    return DecodeMiiPortraitFromCfsd(cfsd);
+    return ConvertCtrMiiToSwitchCharInfo(cfsd);
+}
+
+uint64_t SwitchInfoPortraitHash(const SwitchCharInfoRaw& info, uint32_t size, bool realModel) noexcept {
+    // Hash all appearance fields (offset 0x26..0x57, skipping CreateId & Name).
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&info);
+    uint64_t h = Fnv1a64(bytes + 0x26U, kSwitchCharInfoSize - 0x26U);
+    h ^= static_cast<uint64_t>(size) * 1099511628211ULL;
+    h ^= realModel ? 0x9E3779B97F4A7C15ULL : 0x517CC1B727220A95ULL;
+    return h != 0ULL ? h : 1ULL;
+}
+
+bool RenderPortraitBytesLocked(MiiRuntimeState& st,
+                               const SwitchCharInfoRaw& info,
+                               uint32_t size,
+                               std::vector<uint8_t>& outRgba8,
+                               bool* outUsedRealModel) {
+    const bool realAvail = MiiModelRenderer::IsAvailable();
+    const uint64_t cacheKey = SwitchInfoPortraitHash(info, size, realAvail);
+    if (const auto it = st.RenderedPortraitCache.find(cacheKey);
+        it != st.RenderedPortraitCache.end()) {
+        outRgba8 = it->second;
+        if (outUsedRealModel != nullptr) *outUsedRealModel = realAvail;
+        return true;
+    }
+
+    std::vector<uint8_t> pixels;
+    bool usedReal = false;
+    if (realAvail && MiiModelRenderer::RenderPortraitRgba8(info, size, pixels) &&
+        pixels.size() == static_cast<size_t>(size) * size * 4U) {
+        usedReal = true;
+    } else {
+        const MiiPortraitSpec spec = DecodeMiiPortraitFromSwitch(info);
+        RenderMiiPortraitRgba8(spec, size, /*transparentBg=*/true, pixels, {0, 0, 0}, /*flipY=*/false);
+    }
+
+    if (st.RenderedPortraitCache.size() >= 32U) {
+        st.RenderedPortraitCache.clear();
+    }
+    const uint64_t storeKey = SwitchInfoPortraitHash(info, size, usedReal);
+    st.RenderedPortraitCache[storeKey] = pixels;
+    outRgba8 = std::move(pixels);
+    if (outUsedRealModel != nullptr) *outUsedRealModel = usedReal;
+    return true;
 }
 
 } // namespace
@@ -980,33 +1038,31 @@ bool ResolveDirectRttPortrait(uint32_t colorAddress,
         return false;
     }
 
-    // Mix in SwitchInfo presence/hash so refreshing Switch Miis invalidates the cache.
-    const MiiPortraitSpec spec = ResolveSpecLocked(st, *cfsdPtr);
-    const uint64_t specHash =
-        Fnv1a64(reinterpret_cast<const uint8_t*>(&spec), sizeof(spec)) ^ (keyHash * 1315423911ULL);
-    const uint64_t gen = specHash != 0ULL ? specHash : 1ULL;
+    const SwitchCharInfoRaw swInfo = ResolveSwitchInfoLocked(st, *cfsdPtr);
+    const bool realAvail = MiiModelRenderer::IsAvailable();
+    const uint64_t gen =
+        SwitchInfoPortraitHash(swInfo, kInGameMiiPortraitSize, realAvail) ^ (keyHash * 1315423911ULL);
+    const uint64_t finalGen = gen != 0ULL ? gen : 1ULL;
 
     *outSize = kInGameMiiPortraitSize;
-    *outGeneration = gen;
-    if (cachedGeneration == gen) {
+    *outGeneration = finalGen;
+    if (cachedGeneration == finalGen) {
         return true;
     }
 
-    auto cacheIt = st.RenderedPortraitCache.find(gen);
-    if (cacheIt == st.RenderedPortraitCache.end()) {
-        if (st.RenderedPortraitCache.size() >= 16U) {
-            st.RenderedPortraitCache.clear();
-        }
-        std::vector<uint8_t> pixels;
-        // Transparent background (alpha=0) so the Mii head sits cleanly over SM3DL's yellow cards.
-        // PICA 2D UI textures sample top-to-bottom directly (flipY=false).
-        RenderMiiPortraitRgba8(spec, kInGameMiiPortraitSize, /*transparentBg=*/true, pixels,
-                               {0, 0, 0}, /*flipY=*/false);
-        cacheIt = st.RenderedPortraitCache.emplace(gen, std::move(pixels)).first;
-    }
+    return RenderPortraitBytesLocked(st, swInfo, kInGameMiiPortraitSize, *outRgba8, nullptr);
+}
 
-    *outRgba8 = cacheIt->second;
-    return true;
+bool RenderEntryPortraitRgba8(const StarboardMiiEntry& entry,
+                              uint32_t size,
+                              std::vector<uint8_t>& outRgba8,
+                              bool* outUsedRealMiiModel) {
+    if (size == 0U || size > 512U) return false;
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    const SwitchCharInfoRaw swInfo =
+        entry.SwitchInfo.has_value() ? *entry.SwitchInfo : ConvertCtrMiiToSwitchCharInfo(entry.Cfsd);
+    return RenderPortraitBytesLocked(st, swInfo, size, outRgba8, outUsedRealMiiModel);
 }
 
 void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeIndex) {
@@ -1014,6 +1070,9 @@ void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeI
     std::lock_guard lock(st.Mutex);
     st.TestingOverride = true;
     st.Refreshed = true;
+    // Pre-mount Horizon OS's MiiModel archive on the main thread so the first
+    // File Select / Mii Picker portrait renders without mounting on the render thread.
+    (void)MiiModelRenderer::IsAvailable();
     st.Entries = std::move(entries);
     st.ActiveIndex = (!st.Entries.empty() && activeIndex < st.Entries.size()) ? activeIndex : 0U;
 }

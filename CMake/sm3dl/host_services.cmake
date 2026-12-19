@@ -32,6 +32,16 @@ add_custom_command(
 # A single producer of the .cpp for the two libraries below (VS/Make generators).
 add_custom_target(ctr_open_source_archives_data DEPENDS ${_ctr_open_source_archives_cpp})
 
+# MIT Texture2DDecoder (BC4/BC5/BC7 + ASTC4x4) for runtime Switch MiiModel decoding.
+add_library(sm3dl_texture2ddecoder STATIC EXCLUDE_FROM_ALL
+    tools/sm3dl/third_party/texture2ddecoder/bcn.cpp
+    tools/sm3dl/third_party/texture2ddecoder/astc.cpp
+)
+target_include_directories(sm3dl_texture2ddecoder PUBLIC
+    tools/sm3dl/third_party/texture2ddecoder
+)
+sm3dl_target_defaults(sm3dl_texture2ddecoder NO_WARNING_OVERRIDE FOLDER Tools)
+
 set(_sm3dl_native_a32_ctr_host_sources
     tools/sm3dl/native_game_runtime/ctr_aes_ccm.cpp
     tools/sm3dl/native_game_runtime/ctr_layered_romfs.cpp
@@ -53,6 +63,7 @@ set(_sm3dl_native_a32_ctr_host_sources
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_dsp_memory_adapter.cpp
     tools/sm3dl/native_game_runtime/starboard_hd_rumble.cpp
     tools/sm3dl/native_game_runtime/starboard_mii_bridge.cpp
+    tools/sm3dl/native_game_runtime/starboard_mii_model_renderer.cpp
     tools/sm3dl/third_party/azahar_audio/audio_core/codec.cpp
     tools/sm3dl/third_party/azahar_audio/audio_core/interpolate.cpp
     tools/sm3dl/third_party/azahar_audio/audio_core/hle/filter.cpp
@@ -74,6 +85,8 @@ target_link_libraries(sm3dl_native_a32_ctr_host PUBLIC
     sm3dl_native_a32_process
     sm3dl_native_pica_frontend
     sm3dl_native_pica_transfer)
+target_link_libraries(sm3dl_native_a32_ctr_host PRIVATE
+    sm3dl_texture2ddecoder)
 sm3dl_target_defaults(sm3dl_native_a32_ctr_host FOLDER Tools)
 
 add_executable(sm3dl_native_audio_storage_tests EXCLUDE_FROM_ALL
@@ -141,6 +154,8 @@ target_link_libraries(sm3dl_native_a32_ctr_service_host PUBLIC
     three_ds_recomp_input
     sm3dl_native_a32_process
     sm3dl_native_pica_transfer)
+target_link_libraries(sm3dl_native_a32_ctr_service_host PRIVATE
+    sm3dl_texture2ddecoder)
 target_compile_definitions(sm3dl_native_a32_ctr_service_host PRIVATE
     SM3DL_CTR_HOST_SERVICE_PICA_ONLY=1)
 target_compile_options(sm3dl_native_a32_ctr_service_host PRIVATE

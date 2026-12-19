@@ -19,6 +19,9 @@
 
 #include <cstddef>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace Fast {
 
@@ -35,11 +38,97 @@ constexpr uint32_t kUiParamsBytes = 20U * sizeof(float); // mat4 + vec4
 // The backend ImGui draws on (one window, one backend).
 GfxRenderingAPIDeko3d* sImGuiBackend = nullptr;
 
+// Thread-safe custom ImGui RGBA8 texture staging (keys live in 0x40000001..).
+struct CustomImGuiTexEntry {
+    uint32_t UiTexId = 0U;
+    uint32_t Width = 0U;
+    uint32_t Height = 0U;
+    std::vector<uint8_t> PendingRgba8;
+    bool Dirty = false;
+    bool Deleted = false;
+};
+
+struct CustomImGuiTexStore {
+    std::mutex Mutex;
+    uint32_t NextKey = 0x40000001U;
+    std::unordered_map<uint32_t, CustomImGuiTexEntry> Entries;
+};
+
+CustomImGuiTexStore& CustomImGuiTextures() noexcept {
+    static CustomImGuiTexStore* s = new CustomImGuiTexStore();
+    return *s;
+}
+
 } // namespace
+
+uint32_t Deko3dRegisterImGuiRgba8Texture(uint32_t existingKey,
+                                         const uint8_t* rgba8,
+                                         uint32_t width,
+                                         uint32_t height) {
+    if (rgba8 == nullptr || width == 0U || height == 0U || width > 2048U || height > 2048U) {
+        return 0U;
+    }
+    auto& store = CustomImGuiTextures();
+    std::lock_guard<std::mutex> lock(store.Mutex);
+    uint32_t key = existingKey;
+    if (key == 0U || store.Entries.find(key) == store.Entries.end()) {
+        key = store.NextKey++;
+        if (key == 0U) key = store.NextKey++;
+    }
+    auto& entry = store.Entries[key];
+    entry.Width = width;
+    entry.Height = height;
+    const size_t bytes = static_cast<size_t>(width) * height * 4U;
+    entry.PendingRgba8.assign(rgba8, rgba8 + bytes);
+    entry.Dirty = true;
+    entry.Deleted = false;
+    return key;
+}
+
+void Deko3dUnregisterImGuiTexture(uint32_t key) {
+    if (key == 0U) return;
+    auto& store = CustomImGuiTextures();
+    std::lock_guard<std::mutex> lock(store.Mutex);
+    if (const auto it = store.Entries.find(key); it != store.Entries.end()) {
+        it->second.PendingRgba8.clear();
+        it->second.Dirty = false;
+        it->second.Deleted = true;
+    }
+}
 
 void Deko3dRenderImGuiDrawData(const ImDrawData* data) {
     if (sImGuiBackend != nullptr) {
         sImGuiBackend->RenderImGui(data);
+    }
+}
+
+void GfxRenderingAPIDeko3d::SyncCustomImGuiTextures() {
+    auto& store = CustomImGuiTextures();
+    std::lock_guard<std::mutex> lock(store.Mutex);
+    for (auto it = store.Entries.begin(); it != store.Entries.end();) {
+        auto& entry = it->second;
+        if (entry.Deleted) {
+            if (entry.UiTexId != 0U) {
+                DeleteTexture(entry.UiTexId);
+                entry.UiTexId = 0U;
+            }
+            it = store.Entries.erase(it);
+            continue;
+        }
+        if (entry.Dirty && !entry.PendingRgba8.empty()) {
+            if (entry.UiTexId == 0U) {
+                entry.UiTexId = NewTexture();
+            }
+            UiTexture& tex = mUiTextures[entry.UiTexId];
+            tex.Sampler.MinLinear = true;
+            tex.Sampler.MagLinear = true;
+            if (UploadUiTexture(tex, entry.PendingRgba8.data(), entry.Width, entry.Height)) {
+                entry.PendingRgba8.clear();
+                entry.PendingRgba8.shrink_to_fit();
+                entry.Dirty = false;
+            }
+        }
+        ++it;
     }
 }
 
@@ -75,6 +164,14 @@ void GfxRenderingAPIDeko3d::ShutdownUi() {
     mImGuiVertices.clear();
     mImGuiVertices.shrink_to_fit();
     mImGuiFontTexture = 0;
+    {
+        auto& store = CustomImGuiTextures();
+        std::lock_guard<std::mutex> lock(store.Mutex);
+        for (auto& [key, entry] : store.Entries) {
+            entry.UiTexId = 0U;
+            if (!entry.PendingRgba8.empty()) entry.Dirty = true;
+        }
+    }
 }
 
 void GfxRenderingAPIDeko3d::RetireUi(DkMemBlock memory, uint32_t imageSlot) {
@@ -420,6 +517,34 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
     if (atlas == mUiTextures.end() || atlas->second.Memory == nullptr) {
         return;
     }
+    SyncCustomImGuiTextures();
+
+    // Snapshot key -> UiTexId map once for this frame's ImGui commands.
+    std::unordered_map<uint32_t, DkResHandle> customHandles;
+    {
+        auto& store = CustomImGuiTextures();
+        std::lock_guard<std::mutex> lock(store.Mutex);
+        for (const auto& [key, entry] : store.Entries) {
+            if (entry.Deleted || entry.UiTexId == 0U) continue;
+            const auto texIt = mUiTextures.find(entry.UiTexId);
+            if (texIt != mUiTextures.end() && texIt->second.Memory != nullptr) {
+                customHandles[key] =
+                    dkMakeTextureHandle(texIt->second.ImageSlot, mResources.SamplerSlot(texIt->second.Sampler));
+            }
+        }
+    }
+    const auto resolveCmdHandle = [&](uintptr_t texture, DkResHandle defaultHandle) -> DkResHandle {
+        if (texture == 0U || texture == mImGuiFontTexture) {
+            return defaultHandle;
+        }
+        if (texture <= UINT32_MAX) {
+            if (const auto it = customHandles.find(static_cast<uint32_t>(texture));
+                it != customHandles.end()) {
+                return it->second;
+            }
+        }
+        return ~0U;
+    };
     ++mCounters.ImGuiFrames;
     const uint32_t width = mDevice.Width();
     const uint32_t height = mDevice.Height();
@@ -452,10 +577,9 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
             if (command.UserCallback != nullptr || command.ElemCount == 0U) {
                 continue;
             }
-            // Only the font atlas (TexID 0: no backend set one). ImTextureID is
-            // a pointer in the Switch build and an integer elsewhere.
+            // Font atlas (TexID 0 or mImGuiFontTexture) or registered custom RGBA8 texture.
             const auto texture = (uintptr_t)command.GetTexID();
-            if (texture != 0U && texture != mImGuiFontTexture) {
+            if (resolveCmdHandle(texture, 0U) == ~0U) {
                 ++skippedCommands;
                 continue;
             }
@@ -586,6 +710,7 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
     auto* idxDst = static_cast<ImDrawIdx*>(idxStream.Cpu);
     uint32_t listVtxBase = 0U;
     uint32_t listIdxBase = 0U;
+    bool textureBound = false;
     DkResHandle boundTexture = 0U;
     bool scissorBound = false;
     UiRect lastScissor{};
@@ -604,7 +729,8 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
                 continue;
             }
             const auto texture = (uintptr_t)command.GetTexID();
-            if (texture != 0U && texture != mImGuiFontTexture) {
+            const DkResHandle cmdHandle = resolveCmdHandle(texture, atlasHandle);
+            if (cmdHandle == ~0U) {
                 continue;
             }
             if (command.IdxOffset > idxCount || command.ElemCount > idxCount - command.IdxOffset ||
@@ -618,9 +744,10 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
             if (scissor.Width == 0U || scissor.Height == 0U) {
                 continue;
             }
-            if (boundTexture != atlasHandle) {
-                dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, atlasHandle);
-                boundTexture = atlasHandle;
+            if (!textureBound || boundTexture != cmdHandle) {
+                dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, cmdHandle);
+                boundTexture = cmdHandle;
+                textureBound = true;
             }
             if (!scissorBound || !(lastScissor == scissor)) {
                 const DkScissor dkScissor = {scissor.X, scissor.Y, scissor.Width, scissor.Height};

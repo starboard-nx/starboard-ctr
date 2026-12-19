@@ -517,6 +517,11 @@ struct State {
     bool MiiPickerEnableGuest = false;
     std::string MiiPickerTitle;
     std::vector<StarboardCtr::StarboardMiiEntry> MiiPickerEntries;
+    bool MiiPickerAtlasDirty = false;
+    uint32_t MiiPickerAtlasTexId = 0U;
+    uint32_t MiiPickerAtlasCols = 0U;
+    uint32_t MiiPickerAtlasRows = 0U;
+    uint32_t MiiPickerAtlasCount = 0U;
     int MiiPickerSelected = 0;
     int MiiPickerScroll = 0;
     bool MiiPickerWaitRelease = false;
@@ -6568,10 +6573,67 @@ struct ImGuiMiiCanvas {
 
 constexpr int kMiiPickerCols = 4;
 constexpr int kMiiPickerVisibleRows = 2;
+constexpr uint32_t kMiiPickerAtlasCellSize = 128U;
+constexpr uint32_t kMiiPickerAtlasMaxEntries = 64U;
+
+void RebuildMiiPickerAtlasIfNeeded(State& state) {
+    if (!state.MiiPickerAtlasDirty) return;
+    state.MiiPickerAtlasDirty = false;
+
+    const uint32_t count = static_cast<uint32_t>(
+        std::min<size_t>(state.MiiPickerEntries.size(), kMiiPickerAtlasMaxEntries));
+    if (count == 0U) {
+        if (state.MiiPickerAtlasTexId != 0U) {
+            Fast::Deko3dUnregisterImGuiTexture(state.MiiPickerAtlasTexId);
+            state.MiiPickerAtlasTexId = 0U;
+        }
+        state.MiiPickerAtlasCols = 0U;
+        state.MiiPickerAtlasRows = 0U;
+        state.MiiPickerAtlasCount = 0U;
+        return;
+    }
+
+    const uint32_t cols = std::min<uint32_t>(count, 8U);
+    const uint32_t rows = (count + cols - 1U) / cols;
+    const uint32_t atlasW = cols * kMiiPickerAtlasCellSize;
+    const uint32_t atlasH = rows * kMiiPickerAtlasCellSize;
+    std::vector<uint8_t> atlas(static_cast<size_t>(atlasW) * atlasH * 4U, 0U);
+
+    bool anyRealModel = false;
+    std::vector<uint8_t> cell;
+    for (uint32_t i = 0U; i < count; ++i) {
+        bool usedReal = false;
+        if (!StarboardCtr::MiiBridge::RenderEntryPortraitRgba8(
+                state.MiiPickerEntries[i], kMiiPickerAtlasCellSize, cell, &usedReal) ||
+            cell.size() != static_cast<size_t>(kMiiPickerAtlasCellSize) * kMiiPickerAtlasCellSize * 4U) {
+            continue;
+        }
+        anyRealModel = anyRealModel || usedReal;
+        const uint32_t dstCol = i % cols;
+        const uint32_t dstRow = i / cols;
+        for (uint32_t y = 0U; y < kMiiPickerAtlasCellSize; ++y) {
+            const size_t srcOff = static_cast<size_t>(y) * kMiiPickerAtlasCellSize * 4U;
+            const size_t dstOff =
+                (static_cast<size_t>(dstRow * kMiiPickerAtlasCellSize + y) * atlasW +
+                 dstCol * kMiiPickerAtlasCellSize) * 4U;
+            std::memcpy(atlas.data() + dstOff, cell.data() + srcOff,
+                        static_cast<size_t>(kMiiPickerAtlasCellSize) * 4U);
+        }
+    }
+
+    state.MiiPickerAtlasTexId = Fast::Deko3dRegisterImGuiRgba8Texture(
+        state.MiiPickerAtlasTexId, atlas.data(), atlasW, atlasH);
+    state.MiiPickerAtlasCols = cols;
+    state.MiiPickerAtlasRows = rows;
+    state.MiiPickerAtlasCount = count;
+    std::fprintf(stderr, "STARBOARD_MII picker_atlas count=%u size=%ux%u real=%d tex=0x%x\n",
+                 count, atlasW, atlasH, anyRealModel ? 1 : 0, state.MiiPickerAtlasTexId);
+}
 
 } // namespace
 
 void DrawMiiPicker(State& state, float width, float height) {
+    RebuildMiiPickerAtlasIfNeeded(state);
     const auto& theme = StarboardCtr::GetTitleHooks().MenuTheme;
     const GameFonts& fonts = state.Fonts;
     ImDrawList* list = ImGui::GetForegroundDrawList();
@@ -6721,7 +6783,26 @@ void DrawMiiPicker(State& state, float width, float height) {
             // Render big crisp Mii face portrait clipped cleanly inside the square tile.
             list->PushClipRect(ImVec2(sqMin.x + 2.0F, sqMin.y + 2.0F),
                                ImVec2(sqMax.x - 2.0F, sqMax.y - 2.0F), true);
-            {
+            if (state.MiiPickerAtlasTexId != 0U &&
+                state.MiiPickerAtlasCols > 0U &&
+                state.MiiPickerAtlasRows > 0U &&
+                static_cast<uint32_t>(idx) < state.MiiPickerAtlasCount) {
+                const uint32_t aCol = static_cast<uint32_t>(idx) % state.MiiPickerAtlasCols;
+                const uint32_t aRow = static_cast<uint32_t>(idx) / state.MiiPickerAtlasCols;
+                const float atlasW = static_cast<float>(state.MiiPickerAtlasCols * kMiiPickerAtlasCellSize);
+                const float atlasH = static_cast<float>(state.MiiPickerAtlasRows * kMiiPickerAtlasCellSize);
+                const float cellF = static_cast<float>(kMiiPickerAtlasCellSize);
+                const float u0 = (static_cast<float>(aCol) * cellF + 0.5F) / atlasW;
+                const float u1 = (static_cast<float>(aCol + 1U) * cellF - 0.5F) / atlasW;
+                const float v0 = (static_cast<float>(aRow) * cellF + 0.5F) / atlasH;
+                const float v1 = (static_cast<float>(aRow + 1U) * cellF - 0.5F) / atlasH;
+                const float padX = std::round(sqSize * 0.02F);
+                const float padTop = std::round(sqSize * 0.03F);
+                list->AddImage((ImTextureID)(uintptr_t)state.MiiPickerAtlasTexId,
+                               ImVec2(sqMin.x + padX, sqMin.y + padTop),
+                               ImVec2(sqMax.x - padX, sqMax.y - 1.0F),
+                               ImVec2(u0, v0), ImVec2(u1, v1), IM_COL32(255, 255, 255, 255));
+            } else {
                 const float inset = std::round(sqSize * 0.04F);
                 ImGuiMiiCanvas canvas{list, ImVec2(sqMin.x + inset, sqMin.y + inset), sqSize - inset * 2.0F};
                 StarboardCtr::MiiPortraitDetail::RenderMiiPortraitOnCanvas(canvas, spec);
@@ -9353,6 +9434,7 @@ void RefreshMiiRows() {
                                       : std::clamp(state.MiiPickerSelected, 0,
                                                    static_cast<int>(state.MiiPickerEntries.size()) - 1);
         state.MiiPickerWaitRelease = true;
+        state.MiiPickerAtlasDirty = true;
     }
 }
 
@@ -9378,6 +9460,7 @@ void OpenMiiPicker(const CtrMiiSelectorRequest& request) {
         state.MiiPickerEntries.push_back(std::move(fallback));
     }
     state.MiiPickerOpen = true;
+    state.MiiPickerAtlasDirty = true;
     state.MiiPickerEnableCancel = request.EnableCancelButton;
     state.MiiPickerEnableGuest = request.EnableGuestMii;
     state.MiiPickerTitle = request.Title.empty() ? std::string("Select a Mii") : request.Title;
@@ -9454,6 +9537,14 @@ void Shutdown() {
     state.MiiPickerOpen = false;
     state.MiiPickerWaitRelease = false;
     state.MiiPickerEntries.clear();
+    state.MiiPickerAtlasDirty = false;
+    if (state.MiiPickerAtlasTexId != 0U) {
+        Fast::Deko3dUnregisterImGuiTexture(state.MiiPickerAtlasTexId);
+        state.MiiPickerAtlasTexId = 0U;
+    }
+    state.MiiPickerAtlasCols = 0U;
+    state.MiiPickerAtlasRows = 0U;
+    state.MiiPickerAtlasCount = 0U;
     state.PendingMiiPickerResult.reset();
     state.ConfirmModal.Close();
     state.ConfirmWaitRelease = false;
