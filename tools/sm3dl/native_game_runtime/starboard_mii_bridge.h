@@ -125,11 +125,23 @@ struct StarboardMiiEntry {
     std::span<const StarboardMiiEntry> miis,
     size_t activeIndex) noexcept;
 
-// Reads (or creates) `cflDbPath`, syncs slots with `miis`, and writes back.
+// What a `SyncCtrCflDatabaseFile` call did with the file.
+enum class CflDatabaseSyncAction : uint8_t {
+    Failed,          // nothing usable was written
+    Written,         // the file was created or its slots changed: rewritten
+    UnchangedOnDisk, // the file was read and already held these Miis: not written
+    UnchangedCached, // same Miis as the last sync of this untouched file: not read
+};
+
+// Reads (or creates) `cflDbPath`, syncs slots with `miis`, and writes back
+// only when the file does not hold them yet. The game opens this file every
+// time it shows Miis, so a sync that changes nothing must not touch the disk:
+// rewriting 310 KB on an SD card stalls the game thread for several frames.
 [[nodiscard]] bool SyncCtrCflDatabaseFile(
     const std::filesystem::path& cflDbPath,
     std::span<const StarboardMiiEntry> miis,
-    size_t activeIndex);
+    size_t activeIndex,
+    CflDatabaseSyncAction* outAction = nullptr);
 
 namespace MiiBridge {
 

@@ -4407,6 +4407,15 @@ void CtrSingleScreenComposer::EmitPauseScrimBeforeUpper2d(const Sm3dlPicaDecoded
         !mCachedPauseScrimPacket.has_value() || mLastPauseScrimAlpha <= 0.01F) {
         return;
     }
+    // The scrim goes in front of the first piece of the 2D layer, so that it
+    // dims the whole scene and nothing of the layer. A draw that tests the
+    // stencil is not such a piece: it is the scene's shadow pass (the quad
+    // that darkens what the shadow volumes marked), and the scene goes on
+    // after it with enemies, coins and blocks, which a scrim put here left at
+    // full brightness on a dimmed course.
+    if (upperState.OutputMerger.Stencil.Enabled) {
+        return;
+    }
     Sm3dlPicaDecodedDrawState scrimState = mCachedPauseScrimState;
     scrimState.Framebuffer = upperState.Framebuffer;
     CtrSingleScreenPlacement scrimPlacement;
@@ -4426,6 +4435,24 @@ void CtrSingleScreenComposer::EmitPauseScrimBeforeUpper2d(const Sm3dlPicaDecoded
     mQueue.SetNextDrawBlendDim(1.0F - dim * 1.05F, 1.0F - dim * 1.00F, 1.0F - dim * 0.88F);
     mQueue.SetNextDrawDecodedState(&scrimState);
     if (mQueue.SubmitDrawPacket(*mCachedPauseScrimPacket)) {
+        if (mDebug && (mStats.Frames % kDebugReportInterval) == 1U) {
+            // What the scrim went in front of: everything drawn after it
+            // keeps its full brightness.
+            std::fprintf(stderr,
+                         "SM3DL_SINGLE_SCREEN pause scrim frame=%llu before_draw=%llu alpha=%.2f trigger: vertices=%u "
+                         "tex0=%d:%ux%u depth_test=%d depth_write=%d depth_compare=%d stencil=%d blend=%d\n",
+                         static_cast<unsigned long long>(mStats.Frames),
+                         static_cast<unsigned long long>(mSubmittedDrawOrdinal),
+                         static_cast<double>(mLastPauseScrimAlpha),
+                         static_cast<unsigned>(upperState.VertexInput.VertexCount),
+                         upperState.Textures[0].Enabled ? 1 : 0, static_cast<unsigned>(upperState.Textures[0].Width),
+                         static_cast<unsigned>(upperState.Textures[0].Height),
+                         upperState.OutputMerger.Depth.TestEnabled ? 1 : 0,
+                         upperState.OutputMerger.Depth.WriteEnabled ? 1 : 0,
+                         static_cast<int>(upperState.OutputMerger.Depth.Compare),
+                         upperState.OutputMerger.Stencil.Enabled ? 1 : 0,
+                         upperState.OutputMerger.Blend.Enabled ? 1 : 0);
+        }
         ++mSubmittedDrawOrdinal;
         mPauseScrimSubmittedThisFrame = true;
     }
@@ -6191,6 +6218,9 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     }
     mUpperPlaced.clear();
     if (mDebug && (mStats.Frames % kDebugReportInterval) == 1U) {
+        std::fprintf(stderr, "SM3DL_SINGLE_SCREEN frame=%llu submitted_draws=%llu\n",
+                     static_cast<unsigned long long>(mStats.Frames),
+                     static_cast<unsigned long long>(mSubmittedDrawOrdinal));
         const std::string_view sceneName = CtrSingleScreenSceneName(mScene);
         const std::string_view shownName = CtrSingleScreenSceneName(shown);
         std::fprintf(stderr,

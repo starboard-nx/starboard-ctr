@@ -1528,7 +1528,7 @@ int main() {
         Require(nextPc == build.DoUpdateDeviceMatrixPc && hook.GetStats().FrustumPatchCalls == 1U,
                 "ClippingJudge caller patches mFrustum and tail-branches to DoUpdateDeviceMatrix");
         const float expectedTanX = 0.55F * horiz * CtrWidescreenFrustum::kShadowOverscanFactor;
-        const float expectedTanY = 0.33F * vert * CtrWidescreenFrustum::kShadowOverscanFactor;
+        const float expectedTanY = 0.33F * vert * CtrWidescreenFrustum::kVerticalShadowOverscanFactor;
         Require(std::fabs(std::bit_cast<float>(mem.Words[kFrustum + CtrWidescreenFrustum::kFrustumTanHalfFovXOffset]) - expectedTanX) < 1e-4F,
                 "tanHalfFovX scaled");
         Require(std::fabs(std::bit_cast<float>(mem.Words[kFrustum + CtrWidescreenFrustum::kFrustumSecHalfFovXOffset]) - std::sqrt(1.0F + expectedTanX * expectedTanX)) < 1e-4F,
@@ -1550,6 +1550,7 @@ int main() {
         // Course extended far-clip (4.5x Normal -> 9000, 6.0x zoomed -> 12000) patches mFar cleanly.
         for (const float extFar : {4.5F, 6.0F}) {
             mem.Words[kFrustum + CtrWidescreenFrustum::kFrustumFarOffset] = std::bit_cast<uint32_t>(2000.0F);
+            mem.Words[kFrustum + CtrWidescreenFrustum::kFrustumTanHalfFovYOffset] = std::bit_cast<uint32_t>(0.33F);
             hook.Update(mem, 16.0F / 15.0F, 1.0F, extFar);
             Require(hook.GetStats().FrustumHookPatched &&
                         std::fabs(hook.GetStats().FarFactor - extFar) < 1e-4F,
@@ -1564,7 +1565,76 @@ int main() {
             Require(std::fabs(std::bit_cast<float>(mem.Words[kFrustum + CtrWidescreenFrustum::kFrustumFarOffset]) -
                               2000.0F * extFar) < 1e-1F,
                     "extended farFactor writes expected mFar");
+            // Normal camera distance, no tilt: the view still gets the margin
+            // above and below that keeps floor shadows of actors just off the
+            // top or bottom edge drawn.
+            const float overscanTanY = 0.33F * CtrWidescreenFrustum::kVerticalShadowOverscanFactor;
+            Require(std::fabs(std::bit_cast<float>(mem.Words[kFrustum + CtrWidescreenFrustum::kFrustumTanHalfFovYOffset]) -
+                              overscanTanY) < 1e-4F,
+                    "course frustum hook applies the vertical shadow overscan at vertFactor 1");
+            Require(std::fabs(std::bit_cast<float>(mem.Words[kFrustum + CtrWidescreenFrustum::kFrustumSecHalfFovYOffset]) -
+                              std::sqrt(1.0F + overscanTanY * overscanTanY)) < 1e-4F,
+                    "vertical shadow overscan recomputes secHalfFovY");
         }
+        // Outside the frustum hook (menus, world map) the vertical extent is native.
+        hook.Update(mem, 16.0F / 15.0F, 1.0F, 1.0F);
+        Require(hook.GetStats().VertFactor == 1.0F, "no vertical overscan without the frustum hook");
+        // Heavy scene (shadow margin gate closed): exactly the v0.3.0 extents.
+        hook.Update(mem, 16.0F / 15.0F, 1.0F, 6.5F, false);
+        Require(hook.GetStats().FrustumHookPatched && hook.GetStats().VertFactor == 1.0F,
+                "gate closed: native vertical extent at normal camera distance");
+        hook.Update(mem, 16.0F / 15.0F, 1.25F, 6.5F, false);
+        Require(std::fabs(hook.GetStats().VertFactor - 1.25F * CtrWidescreenFrustum::kShadowOverscanFactor) < 1e-5F,
+                "gate closed: a zoomed-out camera keeps its own margin");
+        hook.Update(mem, 16.0F / 15.0F, 1.25F, 6.5F, true);
+        Require(std::fabs(hook.GetStats().VertFactor - 1.25F * CtrWidescreenFrustum::kVerticalShadowOverscanFactor) < 1e-5F,
+                "gate open: the larger shadow margin applies to a zoomed-out camera");
+        hook.Update(mem, 16.0F / 15.0F, 1.0F, 1.0F);
+    }
+
+    // v0.3.1 shadow margin gate: on in light scenes, off in heavy vistas, no flutter.
+    {
+        using Sm3dlNativeGame::CtrShadowMarginGate;
+        CtrShadowMarginGate gate;
+        Require(gate.Enabled(), "shadow margin starts enabled");
+        uint64_t total = 0U;
+        const auto run = [&](uint32_t refreshes, uint32_t drawsPerRefresh) {
+            for (uint32_t i = 0U; i < refreshes; ++i) {
+                total += drawsPerRefresh;
+                gate.Observe(total);
+            }
+        };
+        run(240U, 180U);
+        Require(gate.Enabled() && gate.Switches() == 0U, "light scene keeps the margin");
+        // 30 fps game: draws arrive every other refresh; the window mean is what counts.
+        for (uint32_t i = 0U; i < 240U; ++i) {
+            total += (i & 1U) != 0U ? 700U : 0U;
+            gate.Observe(total);
+        }
+        Require(gate.Enabled(), "350 draws per refresh on average stays under the off threshold");
+        run(64U, 520U);
+        Require(!gate.Enabled() && gate.Switches() == 1U, "heavy vista drops the margin");
+        // Without the margin the same view draws ~14% less: still above the on threshold.
+        run(600U, 450U);
+        Require(!gate.Enabled() && gate.Switches() == 1U, "no flutter: the lighter picture does not re-enable it");
+        run(16U, 100U);
+        Require(gate.Enabled() && gate.Switches() == 2U, "a light picture re-enables the margin");
+        run(16U, 520U);
+        Require(gate.Enabled() && gate.Switches() == 2U, "no second switch inside the hold time");
+        run(120U, 520U);
+        Require(!gate.Enabled() && gate.Switches() == 3U, "a lasting heavy picture drops it again");
+        run(600U, 250U);
+        Require(gate.Enabled(), "a light scene gets the margin back");
+        const uint64_t switchesBefore = gate.Switches();
+        // With the margin the same view draws ~14% more: still under the off threshold.
+        run(600U, 290U);
+        Require(gate.Enabled() && gate.Switches() == switchesBefore, "no flutter after re-enabling");
+        // A state load rewinds the counter: the window restarts, nothing switches.
+        gate.Observe(5U);
+        run(7U, 9000U);
+        Require(gate.Enabled(), "a rewound counter restarts the window");
+        gate.Reset();
+        Require(gate.Enabled() && gate.Switches() == 0U, "reset returns to the initial state");
     }
 
     WidescreenMeasureTests::RunFastNdcEquivalenceTests();

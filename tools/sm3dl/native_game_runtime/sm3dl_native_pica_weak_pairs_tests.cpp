@@ -3975,6 +3975,89 @@ int main() {
               "RC7 HUD guard: NDC unit-quad cross-screen jump snaps to current");
         Check(ok && Near(rowW(3, 4U), 0.54F),
               "RC7 HUD guard: NDC unit-quad smooth 16px slide still interpolates");
+        // The glide moved the corner by 6 px with the size: the in-between
+        // frame sits between the two, not at the current step's corner.
+        Check(ok && sample.Draws[1].Viewport.has_value() && sample.Draws[1].Viewport->CornerY == 13 &&
+                  Near(sample.Draws[1].Viewport->HalfHeight, 126.0F) &&
+                  Near(sample.Draws[1].Viewport->WideCanvasShift, -1.0F),
+              "v0.3.1 HUD glide: the in-between frame blends the viewport corner with its size");
+        // The two disjoint viewports keep the current step's placement.
+        Check(ok && (!sample.Draws[0].Viewport.has_value() ||
+                     (sample.Draws[0].Viewport->CornerY == 6 &&
+                      Near(sample.Draws[0].Viewport->WideCanvasShift, -1.0F))),
+              "v0.3.1 HUD glide: disjoint viewports keep the current corner");
+    }
+
+    // v0.3.1 Course Clear tally: the timer and the coin counter leave their
+    // corners for the centre, so every step changes the canvas shift, the
+    // corner and the size of their digits together with the guest's own rows.
+    //  0: eased glide (shift -1.0 -> -0.875, corner +4/+6, size -4) -> all of
+    //     it lands half way in the in-between frame.
+    //  1: a draw paired across two anchors (shift -1 -> 0) -> current.
+    //  2: a glide faster than one element moves (shift step 0.4) -> current.
+    {
+        const auto makeTallyDigit = [&](uint64_t sub, uint64_t key, float tx, int16_t cornerX, int16_t cornerY,
+                                        float halfW, float halfH, float wideShift) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 500U;
+            plan.State.Viewport.CornerX = cornerX;
+            plan.State.Viewport.CornerY = cornerY;
+            plan.State.Viewport.HalfWidth = halfW;
+            plan.State.Viewport.HalfHeight = halfH;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.WideCanvasShift = wideShift;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 32U;
+            tex.State.Height = 256U;
+            tex.State.PhysicalAddress = 0x18720000U;
+            plan.Textures.push_back(tex);
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {1.0F, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 994U;
+        f1.Sequence = 995U;
+        f0.Draws.push_back(makeTallyDigit(1U, 9961U, 340.0F, 10, 20, 120.0F, 124.0F, -1.0F));
+        f1.Draws.push_back(makeTallyDigit(11U, 9961U, 344.0F, 14, 26, 116.0F, 120.0F, -0.875F));
+        f0.Draws.push_back(makeTallyDigit(2U, 9962U, 340.0F, 10, 20, 120.0F, 124.0F, -1.0F));
+        f1.Draws.push_back(makeTallyDigit(12U, 9962U, 344.0F, 14, 26, 116.0F, 120.0F, 0.0F));
+        f0.Draws.push_back(makeTallyDigit(3U, 9963U, 340.0F, 10, 20, 120.0F, 124.0F, -1.0F));
+        f1.Draws.push_back(makeTallyDigit(13U, 9963U, 344.0F, 14, 26, 116.0F, 120.0F, -0.6F));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                        sample.Draws.size() == 3U;
+        const auto rowW = [&](size_t idx) {
+            return sample.Draws[idx].VertexUniforms.has_value()
+                       ? sample.Draws[idx].VertexUniforms->Floats[4][3]
+                       : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[4][3];
+        };
+        const auto placedAtCurrent = [&](size_t idx, float shift) {
+            const Sm3dlPicaViewportState& viewport = sample.Draws[idx].Viewport.has_value()
+                                                         ? *sample.Draws[idx].Viewport
+                                                         : sample.Draws[idx].BasePlan->State.Viewport;
+            return viewport.CornerX == 14 && viewport.CornerY == 26 && Near(viewport.WideCanvasShift, shift);
+        };
+        Check(ok && Near(rowW(0), 342.0F),
+              "v0.3.1 Course Clear tally: the guest's own rows blend during the eased glide");
+        Check(ok && sample.Draws[0].Viewport.has_value() && sample.Draws[0].Viewport->CornerX == 12 &&
+                  sample.Draws[0].Viewport->CornerY == 23 &&
+                  Near(sample.Draws[0].Viewport->HalfWidth, 118.0F) &&
+                  Near(sample.Draws[0].Viewport->HalfHeight, 122.0F) &&
+                  Near(sample.Draws[0].Viewport->WideCanvasShift, -0.9375F),
+              "v0.3.1 Course Clear tally: corner, size and canvas shift land half way");
+        Check(ok && Near(rowW(1), 344.0F) && placedAtCurrent(1, 0.0F),
+              "v0.3.1 Course Clear tally: a pair across two anchors snaps to current");
+        Check(ok && Near(rowW(2), 344.0F) && placedAtCurrent(2, -0.6F),
+              "v0.3.1 Course Clear tally: a canvas shift step past one element's glide snaps to current");
     }
 
     // RC7 stencil raycast-height snap guard:

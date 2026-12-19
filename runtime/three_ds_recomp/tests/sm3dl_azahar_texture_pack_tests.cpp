@@ -1581,6 +1581,126 @@ TEST_F(Sm3dlAzaharTexturePackTest, NoPackJsonModernHashPriorityAndReadmeName) {
     EXPECT_EQ(*uiSolo->Rgba8, uiColor);
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, PackToggleReusesScanAndKeepsUnchangedSources) {
+    using namespace Sm3dl::Renderer;
+    const auto loadDir = Root / "toggle_reuses_scan";
+    const auto uiPackDir = loadDir / "UiPack";
+    const auto worldPackDir = loadDir / "WorldPack";
+    std::filesystem::create_directories(uiPackDir);
+    std::filesystem::create_directories(worldPackDir);
+    for (const auto& dir : {uiPackDir, worldPackDir}) {
+        std::ofstream packJson(dir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", dir.filename().string()},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+    // world: only in WorldPack. shared: in both (UiPack listed first wins).
+    const std::vector<uint8_t> worldNative(8U * 8U, 0x11U);
+    const std::vector<uint8_t> sharedNative(8U * 8U, 0x22U);
+    const std::vector<uint8_t> worldColor(8U * 8U * 4U, 60U);
+    const std::vector<uint8_t> sharedUiColor(8U * 8U * 4U, 240U);
+    const std::vector<uint8_t> sharedWorldColor(8U * 8U * 4U, 120U);
+    const uint64_t worldHash = AzaharCityHash64(worldNative);
+    const uint64_t sharedHash = AzaharCityHash64(sharedNative);
+    WriteAzaharTexturePng(worldPackDir / MakeAzaharTextureFilename(8U, 8U, worldHash, 9U, 0U), 8U, 8U, worldColor);
+    WriteAzaharTexturePng(uiPackDir / MakeAzaharTextureFilename(8U, 8U, sharedHash, 9U, 0U), 8U, 8U, sharedUiColor);
+    WriteAzaharTexturePng(worldPackDir / MakeAzaharTextureFilename(8U, 8U, sharedHash, 9U, 0U), 8U, 8U,
+                          sharedWorldColor);
+
+    AzaharTexturePackRuntime runtime;
+    runtime.SetPackPreferences({{"UiPack", true}, {"WorldPack", true}});
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    runtime.WaitForPendingLoads();
+    EXPECT_EQ(runtime.Snapshot().IndexScanReuses, 0U);
+
+    AzaharTextureRequest worldReq{8U, 8U, 9U, 0U, worldNative, {}};
+    AzaharTextureRequest sharedReq{8U, 8U, 9U, 0U, sharedNative, {}};
+    const auto world = runtime.ResolveAndMaybeDump(worldReq);
+    const auto sharedUi = runtime.ResolveAndMaybeDump(sharedReq);
+    ASSERT_NE(world, nullptr);
+    ASSERT_NE(sharedUi, nullptr);
+    EXPECT_EQ(*world->Rgba8, worldColor);
+    EXPECT_EQ(*sharedUi->Rgba8, sharedUiColor);
+    EXPECT_NE(world->SourceId, 0U);
+    EXPECT_NE(sharedUi->SourceId, 0U);
+    EXPECT_NE(world->SourceId, sharedUi->SourceId);
+
+    // A request that names no loaded source is never answered Unchanged.
+    EXPECT_NE(runtime.ResolveOrQueue(worldReq).State, AzaharTextureResolveState::Unchanged);
+
+    // Turn UiPack off: the folder is not walked again, the texture that only
+    // WorldPack has keeps its source, and the shared one changes source.
+    runtime.SetPackPreferences({{"UiPack", false}, {"WorldPack", true}});
+    runtime.WaitForPendingLoads();
+    EXPECT_EQ(runtime.Snapshot().IndexScanReuses, 1U);
+    const size_t pendingBefore = runtime.Snapshot().PendingLoads;
+    worldReq.LoadedSourceId = world->SourceId;
+    const auto worldKept = runtime.ResolveOrQueue(worldReq);
+    EXPECT_EQ(worldKept.State, AzaharTextureResolveState::Unchanged);
+    EXPECT_EQ(worldKept.Replacement, nullptr);
+    EXPECT_EQ(runtime.Snapshot().PendingLoads, pendingBefore);
+    sharedReq.LoadedSourceId = sharedUi->SourceId;
+    EXPECT_NE(runtime.ResolveOrQueue(sharedReq).State, AzaharTextureResolveState::Unchanged);
+    runtime.WaitForPendingLoads();
+    const auto sharedWorld = runtime.ResolveOrQueue(sharedReq);
+    ASSERT_EQ(sharedWorld.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(sharedWorld.Replacement, nullptr);
+    EXPECT_EQ(*sharedWorld.Replacement->Rgba8, sharedWorldColor);
+    EXPECT_NE(sharedWorld.Replacement->SourceId, sharedUi->SourceId);
+
+    // Turn UiPack back on: again no walk, and the shared texture returns to
+    // the source it had at first (the same id as before).
+    runtime.SetPackPreferences({{"UiPack", true}, {"WorldPack", true}});
+    runtime.WaitForPendingLoads();
+    EXPECT_EQ(runtime.Snapshot().IndexScanReuses, 2U);
+    sharedReq.LoadedSourceId = sharedUi->SourceId;
+    EXPECT_EQ(runtime.ResolveOrQueue(sharedReq).State, AzaharTextureResolveState::Unchanged);
+    EXPECT_EQ(runtime.ResolveOrQueue(worldReq).State, AzaharTextureResolveState::Unchanged);
+
+    // Another downscale is another decode of the same file.
+    runtime.SetDownscaleShift(1U);
+    EXPECT_NE(runtime.ResolveOrQueue(worldReq).State, AzaharTextureResolveState::Unchanged);
+    runtime.WaitForPendingLoads();
+    runtime.SetDownscaleShift(0U);
+    EXPECT_EQ(runtime.ResolveOrQueue(worldReq).State, AzaharTextureResolveState::Unchanged);
+
+    // Reload walks the folder again (the files may have changed): a pack
+    // added since is found, and nothing passes as unchanged against the scan
+    // before it.
+    const auto extraPackDir = loadDir / "ExtraPack";
+    std::filesystem::create_directories(extraPackDir);
+    {
+        std::ofstream packJson(extraPackDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "ExtraPack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+    const std::vector<uint8_t> extraNative(8U * 8U, 0x33U);
+    WriteAzaharTexturePng(extraPackDir / MakeAzaharTextureFilename(8U, 8U, AzaharCityHash64(extraNative), 9U, 0U),
+                          8U, 8U, worldColor);
+    runtime.SetPackPreferences({{"WorldPack", true}, {"UiPack", true}});
+    runtime.WaitForPendingLoads();
+    EXPECT_EQ(runtime.DiscoveredPacks().size(), 2U);
+    const size_t reusesBeforeReload = runtime.Snapshot().IndexScanReuses;
+    runtime.Reload();
+    runtime.WaitForPendingLoads();
+    EXPECT_EQ(runtime.Snapshot().IndexScanReuses, reusesBeforeReload);
+    EXPECT_EQ(runtime.DiscoveredPacks().size(), 3U);
+    EXPECT_NE(runtime.ResolveOrQueue(worldReq).State, AzaharTextureResolveState::Unchanged);
+    runtime.WaitForPendingLoads();
+    const auto worldReloaded = runtime.ResolveOrQueue(worldReq);
+    ASSERT_EQ(worldReloaded.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(worldReloaded.Replacement, nullptr);
+    EXPECT_NE(worldReloaded.Replacement->SourceId, world->SourceId);
+    EXPECT_EQ(*worldReloaded.Replacement->Rgba8, worldColor);
+}
+
 TEST_F(Sm3dlAzaharTexturePackTest, LockFreeProgressAtomicsAndMixedModernPriorityOverLegacy) {
     using namespace Sm3dl::Renderer;
 
@@ -1713,6 +1833,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, LockFreeProgressAtomicsAndMixedModernPriority
 }
 
 TEST_F(Sm3dlAzaharTexturePackTest, CompactFormatClassificationDownscaleAndAsyncRetire) {
+    using namespace Sm3dl::Renderer;
     // 1. Direct classifier & packer coverage for all 5 pixel formats.
     const std::vector<uint8_t> pureAlpha = {
         0, 0, 0, 12,  0, 0, 0, 200,
@@ -1763,9 +1884,12 @@ TEST_F(Sm3dlAzaharTexturePackTest, CompactFormatClassificationDownscaleAndAsyncR
     EXPECT_EQ(rg8Down[1], static_cast<uint8_t>((0 + 255 + 64 + 192 + 2) >> 2));
 
     // 3. End-to-end runtime decode with CompactFormats=true + mipmaps + RetireReplacement.
-    const auto packDir = mRoot / "compact_pack";
+    const auto packDir = Root / "compact_pack";
     std::filesystem::create_directories(packDir);
-    WriteTextFile(packDir / "pack.json", R"({"options":{"use_new_hash":true,"flip_png_files":true}})");
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << R"({"options":{"use_new_hash":true,"flip_png_files":true}})";
+    }
 
     const std::vector<uint8_t> nativeAlpha(8U * 8U * 4U, 0x11U);
     const std::vector<uint8_t> nativeColor(8U * 8U * 4U, 0x22U);

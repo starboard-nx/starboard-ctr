@@ -586,9 +586,19 @@ bool FlatBlendEnabled() {
     return FlatPositionBlendConfigured() != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kFlat);
 }
 
+// The most the canvas shift of one 2D draw may change in a step for the two
+// to still be one element in motion. The anchors are a whole unit apart
+// (-1 left, 0 centre, +1 right), so a draw paired with one of another anchor
+// is far outside this; an eased glide between two anchors (the Course Clear
+// tally moving the timer and the coin counter to the centre) moves a
+// fraction of it per step.
+constexpr float kMaximumGlideCanvasShiftStep = 0.25F;
+
 bool CompatibleFlatWidePlacement(const Sm3dlPicaViewportState& previous,
                                  const Sm3dlPicaViewportState& current) noexcept {
-    if (std::fabs(previous.WideCanvasShift - current.WideCanvasShift) > 1.0e-3F) {
+    const float canvasShiftStep = std::fabs(previous.WideCanvasShift - current.WideCanvasShift);
+    if (!(canvasShiftStep <= 1.0e-3F) &&
+        !(previous.WidePlacement == current.WidePlacement && canvasShiftStep <= kMaximumGlideCanvasShiftStep)) {
         return false;
     }
     // Refuse cross-pairing 2D draws rendered through disjoint viewports (e.g.
@@ -1615,6 +1625,19 @@ bool ContinuousFragmentUniformValuesDiffer(
     return false;
 }
 
+// The placement of one draw moved a little between two steps: its corner or
+// its canvas shift changed, within what CompatibleFlatWidePlacement takes for
+// one element in motion. An in-between frame then places it part of the way,
+// like its size; otherwise the corner and the shift are the current step's
+// (two unrelated placements have no in-between).
+bool ViewportPlacementGlides(const Sm3dlPicaViewportState& previous,
+                             const Sm3dlPicaViewportState& current) noexcept {
+    return (previous.CornerX != current.CornerX || previous.CornerY != current.CornerY ||
+            previous.WideCanvasShift != current.WideCanvasShift) &&
+           previous.WidePlacement == current.WidePlacement && previous.ZBuffering == current.ZBuffering &&
+           CompatibleFlatWidePlacement(previous, current);
+}
+
 bool ContinuousViewportValuesDiffer(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current) {
@@ -1625,7 +1648,8 @@ bool ContinuousViewportValuesDiffer(
            previous.State.Viewport.DepthRange !=
                current.State.Viewport.DepthRange ||
            previous.State.Viewport.NearPlane !=
-               current.State.Viewport.NearPlane;
+               current.State.Viewport.NearPlane ||
+           ViewportPlacementGlides(previous.State.Viewport, current.State.Viewport);
 }
 
 inline void UpdateRowNormalizedDelta(const std::array<float, 4>& beforeRow,
@@ -4961,12 +4985,18 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex);
                 const bool keepFrag = flatCompat && delta.FragmentUniforms;
                 const bool keepBlend = flatCompat && delta.BlendConstantColor;
+                // The same piece of the 2D layer, placed elsewhere by the
+                // single-screen composer this step (its viewport moved or
+                // changed size within CompatibleFlatWidePlacement): the
+                // in-between frame places it part of the way, like its rows.
+                const bool keepViewport = flatCompat && delta.Viewport;
                 delta = {};
                 delta.VertexUniforms = cameraRows || positionRows;
                 delta.VertexUniformsCameraOnly = cameraRows;
                 delta.VertexUniformsPositionOnly = positionRows;
                 delta.FragmentUniforms = keepFrag;
                 delta.BlendConstantColor = keepBlend;
+                delta.Viewport = keepViewport;
                 delta.PerVertex = flatPerVertex;
             }
         }
@@ -11080,6 +11110,18 @@ void InterpolateVisualViewport(
     viewport.DepthRange =
         InterpolateFinite(previous.State.Viewport.DepthRange, current.State.Viewport.DepthRange, alpha);
     viewport.NearPlane = InterpolateFinite(previous.State.Viewport.NearPlane, current.State.Viewport.NearPlane, alpha);
+    if (ViewportPlacementGlides(previous.State.Viewport, current.State.Viewport)) {
+        // The corner is whole pixels of the guest's target: the in-between
+        // frame lands on the nearest one.
+        const auto blendCorner = [alpha](int16_t before, int16_t after) {
+            const float blended = InterpolateFinite(static_cast<float>(before), static_cast<float>(after), alpha);
+            return static_cast<int16_t>(std::lround(blended));
+        };
+        viewport.CornerX = blendCorner(previous.State.Viewport.CornerX, current.State.Viewport.CornerX);
+        viewport.CornerY = blendCorner(previous.State.Viewport.CornerY, current.State.Viewport.CornerY);
+        viewport.WideCanvasShift = InterpolateFinite(previous.State.Viewport.WideCanvasShift,
+                                                     current.State.Viewport.WideCanvasShift, alpha);
+    }
 }
 
 void InterpolateVisualBlendConstantColor(
@@ -11321,12 +11363,14 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                         flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex);
                     const bool keepFrag = flatCompat && delta.FragmentUniforms;
                     const bool keepBlend = flatCompat && delta.BlendConstantColor;
+                    const bool keepViewport = flatCompat && delta.Viewport;
                     delta = {};
                     delta.VertexUniforms = cameraRows || positionRows;
                     delta.VertexUniformsCameraOnly = cameraRows;
                     delta.VertexUniformsPositionOnly = positionRows;
                     delta.FragmentUniforms = keepFrag;
                     delta.BlendConstantColor = keepBlend;
+                    delta.Viewport = keepViewport;
                     delta.PerVertex = flatPerVertex;
                 }
                 delta.Continuous =

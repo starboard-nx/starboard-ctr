@@ -45,6 +45,10 @@ struct AzaharTextureRequest {
     uint32_t MipLevel = 0;
     std::span<const uint8_t> NativeBytes;
     std::span<const uint8_t> NativeRgba8;
+    // AzaharTextureReplacement::SourceId of the replacement the caller still
+    // shows for this texture (0 = none). When the packs now choose that same
+    // source, ResolveOrQueue answers Unchanged and decodes nothing.
+    uint64_t LoadedSourceId = 0;
 };
 
 struct AzaharTextureReplacement {
@@ -63,6 +67,10 @@ struct AzaharTextureReplacement {
     std::shared_ptr<const std::vector<uint8_t>> CompactPixels;
     std::shared_ptr<const std::vector<std::vector<uint8_t>>> CompactExtraMips;
     std::filesystem::path SourcePath;
+    // Identity of what was decoded: the file, how it was read (flip, hash
+    // mode) and how it was processed (mipmaps, compact formats, downscale),
+    // within one scan of the pack folder. Never 0 for a pack texture.
+    uint64_t SourceId = 0;
 
     [[nodiscard]] uint32_t BytesPerPixel() const noexcept {
         switch (Format) {
@@ -126,6 +134,9 @@ enum class AzaharTextureResolveState : uint8_t {
     Pending,
     Ready,
     Failed,
+    // The request named the source it already shows (LoadedSourceId) and the
+    // packs still choose it: the caller keeps its image.
+    Unchanged,
 };
 
 struct AzaharTextureResolveResult {
@@ -195,6 +206,9 @@ struct AzaharTexturePackStatus {
     size_t FailedLoads = 0;
     size_t UnsupportedTextureFiles = 0;
     bool IndexPending = false;
+    // Index rebuilds that merged the previous walk of the load directory
+    // (a change of pack order or of enabled packs) instead of walking it.
+    size_t IndexScanReuses = 0;
     size_t IndexedMaterials = 0;
     size_t LoadedMaterials = 0;
     size_t FailedMaterials = 0;

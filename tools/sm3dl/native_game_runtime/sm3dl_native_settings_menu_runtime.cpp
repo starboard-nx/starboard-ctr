@@ -541,6 +541,13 @@ struct State {
     bool SavestateShortcuts = false;
     std::optional<SavestateRequest> PendingSavestateRequest;
     int PendingSavestateFrames = 0;
+    // config/texture_packs as it should be written (nullopt in the optional:
+    // the file is removed), held back while the player is still toggling or
+    // reordering packs: every write to the card held the frame for 40-70 ms.
+    // Written once the list has been quiet for kTexturePackWriteQuietFrames,
+    // when the pack screen or the menu closes, and at shutdown.
+    std::optional<std::optional<std::string>> PendingTexturePackFile;
+    int PendingTexturePackFileFrames = 0;
     std::atomic<bool> SavestateBannerShown{false};
     std::atomic<uint64_t> LiveDisplayRevision{0U};
     ConfirmModalState ConfirmModal{};
@@ -978,6 +985,24 @@ std::string FormatTexturePackMetaLine(const Sm3dl::Renderer::AzaharDiscoveredTex
     return meta;
 }
 
+constexpr int kTexturePackWriteQuietFrames = 45;
+
+void FlushPendingTexturePackFile(State& state) {
+    if (!state.PendingTexturePackFile.has_value()) return;
+    if (!state.ConfigDirectory.empty()) {
+        WriteSettingFile(state.ConfigDirectory + "texture_packs", *state.PendingTexturePackFile);
+    }
+    state.PendingTexturePackFile.reset();
+    state.PendingTexturePackFileFrames = 0;
+    state.LogLines.push_back("texture_packs_written=1");
+}
+
+void TickPendingTexturePackFile(State& state) {
+    if (!state.PendingTexturePackFile.has_value()) return;
+    if (state.PendingTexturePackFileFrames > 0) --state.PendingTexturePackFileFrames;
+    if (state.PendingTexturePackFileFrames == 0 || !state.TexPackOpen) FlushPendingTexturePackFile(state);
+}
+
 void SaveAndApplyTexturePackPreferences(State& state) {
     std::vector<Sm3dl::Renderer::AzaharTexturePackPreference> prefs;
     prefs.reserve(state.TexPackItems.size());
@@ -992,8 +1017,8 @@ void SaveAndApplyTexturePackPreferences(State& state) {
     Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPackPreferences(prefs);
     if (!state.ConfigDirectory.empty()) {
         const std::string serialized = Sm3dl::Renderer::SerializeTexturePackPreferences(prefs);
-        WriteSettingFile(state.ConfigDirectory + "texture_packs",
-                         serialized.empty() ? std::nullopt : std::optional<std::string>(serialized));
+        state.PendingTexturePackFile = serialized.empty() ? std::nullopt : std::optional<std::string>(serialized);
+        state.PendingTexturePackFileFrames = kTexturePackWriteQuietFrames;
     }
     BumpLiveDisplayRevision(state);
     StarboardCtr::HdRumble::TriggerPreset(
@@ -1002,6 +1027,8 @@ void SaveAndApplyTexturePackPreferences(State& state) {
 }
 
 void ResetTexturePackPreferences(State& state, bool updateSubscreenState) {
+    state.PendingTexturePackFile.reset();
+    state.PendingTexturePackFileFrames = 0;
     if (!state.ConfigDirectory.empty()) {
         WriteSettingFile(state.ConfigDirectory + "texture_packs", std::nullopt);
     }
@@ -2998,6 +3025,7 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
         state.TexPackPreGrabOrder.clear();
         state.PrevMenuHdTexturesA = true;
         state.LogLines.push_back("texture_packs=close");
+        FlushPendingTexturePackFile(state);
     } else if (lEdge || rEdge || leftEdge || rightEdge) {
         CycleTexturePackQuality(state, (rEdge || rightEdge) ? 1 : -1);
     } else if (xEdge) {
@@ -7218,6 +7246,7 @@ void BeginHostFrame(uint64_t hostFrame) {
     State& state = Get();
     state.HostFrame = hostFrame;
     state.ShortcutHintBottomLeftStack = 0.0F;
+    TickPendingTexturePackFile(state);
 }
 
 bool Sample(Buttons buttons) {
@@ -9428,6 +9457,7 @@ std::optional<MiiPickerResult> ConsumeMiiPickerResult() {
 
 void Shutdown() {
     State& state = Get();
+    FlushPendingTexturePackFile(state);
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     state.UpdaterCancel.store(true, std::memory_order_release);
     JoinUpdaterThread(state);

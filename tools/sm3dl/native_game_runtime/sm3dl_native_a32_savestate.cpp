@@ -2506,6 +2506,109 @@ struct CapturedV4SavestateSnapshot {
     std::vector<CapturedV4RegionSnapshot> Regions;
 };
 
+// Regions at least this large are scanned and copied by the calling thread
+// plus helper threads (CaptureNonZeroPagesParallel). Smaller ones keep the
+// single L1-hot pass: starting threads would cost more than it saves.
+constexpr size_t kParallelCaptureMinimumBytes = size_t{8U} * 1024U * 1024U;
+// Pages per unit of work: a multiple of 8, so that every unit owns whole
+// bytes of the page bitset and no two threads write the same byte.
+constexpr size_t kParallelCaptureChunkPages = 256U;
+#if defined(__SWITCH__)
+// The game thread plus two service threads (cores 1|2, idle while the game
+// thread is not producing frames).
+constexpr unsigned kParallelCaptureHelperThreads = 2U;
+#else
+constexpr unsigned kParallelCaptureHelperThreads = 3U;
+#endif
+
+// Runs work() on the calling thread and on up to `helpers` more threads, and
+// returns once all of them are done. A thread that cannot be started is
+// simply not used: work() claims its units from a shared counter, so the
+// threads that do run finish everything.
+template <typename Work>
+void RunOnCallerAndHelpers(unsigned helpers, const Work& work) {
+    std::vector<std::thread> threads;
+    threads.reserve(helpers);
+    for (unsigned index = 0U; index < helpers; ++index) {
+        try {
+            threads.emplace_back([&work]() { work(); });
+        } catch (const std::exception&) {
+            break;
+        }
+    }
+    work();
+    for (auto& thread : threads) {
+        thread.join();
+    }
+}
+
+// The page bitset and the packed non-zero pages of `bytes`, exactly as the
+// serial pass produces them: bit p of `bitset` is set when page p has a
+// non-zero byte, and `out` holds those pages in order (the last page of the
+// region may be short). `out` must hold bytes.size() bytes. Pass 1 marks the
+// pages and counts each unit's packed size; pass 2 copies every unit to the
+// offset its predecessors add up to.
+size_t CaptureNonZeroPagesParallel(std::span<const uint8_t> bytes,
+                                   std::vector<uint8_t>& bitset,
+                                   uint8_t* out, unsigned helpers) {
+    const size_t pageSize = kStateV4PageSize;
+    const size_t pageCount = bytes.empty() ? 0U : ((bytes.size() - 1U) / pageSize) + 1U;
+    bitset.assign((pageCount + 7U) / 8U, 0U);
+    if (pageCount == 0U) {
+        return 0U;
+    }
+    const size_t chunkCount = ((pageCount - 1U) / kParallelCaptureChunkPages) + 1U;
+    std::vector<size_t> chunkOffsets(chunkCount + 1U, 0U);
+    std::atomic<size_t> nextChunk{0U};
+    const auto markChunks = [&]() {
+        for (;;) {
+            const size_t chunk = nextChunk.fetch_add(1U, std::memory_order_relaxed);
+            if (chunk >= chunkCount) {
+                return;
+            }
+            const size_t firstPage = chunk * kParallelCaptureChunkPages;
+            const size_t endPage = std::min(pageCount, firstPage + kParallelCaptureChunkPages);
+            size_t packed = 0U;
+            for (size_t page = firstPage; page < endPage; ++page) {
+                const size_t pageStart = page * pageSize;
+                const size_t pageLen = std::min(pageSize, bytes.size() - pageStart);
+                if (!IsAllZeroPage(bytes.subspan(pageStart, pageLen))) {
+                    bitset[page >> 3U] |= static_cast<uint8_t>(1U << (page & 7U));
+                    packed += pageLen;
+                }
+            }
+            chunkOffsets[chunk + 1U] = packed;
+        }
+    };
+    RunOnCallerAndHelpers(helpers, markChunks);
+    for (size_t chunk = 0U; chunk < chunkCount; ++chunk) {
+        chunkOffsets[chunk + 1U] += chunkOffsets[chunk];
+    }
+    nextChunk.store(0U, std::memory_order_relaxed);
+    const auto copyChunks = [&]() {
+        for (;;) {
+            const size_t chunk = nextChunk.fetch_add(1U, std::memory_order_relaxed);
+            if (chunk >= chunkCount) {
+                return;
+            }
+            const size_t firstPage = chunk * kParallelCaptureChunkPages;
+            const size_t endPage = std::min(pageCount, firstPage + kParallelCaptureChunkPages);
+            size_t cursor = chunkOffsets[chunk];
+            for (size_t page = firstPage; page < endPage; ++page) {
+                if ((bitset[page >> 3U] & static_cast<uint8_t>(1U << (page & 7U))) == 0U) {
+                    continue;
+                }
+                const size_t pageStart = page * pageSize;
+                const size_t pageLen = std::min(pageSize, bytes.size() - pageStart);
+                std::memcpy(out + cursor, bytes.data() + pageStart, pageLen);
+                cursor += pageLen;
+            }
+        }
+    };
+    RunOnCallerAndHelpers(helpers, copyChunks);
+    return chunkOffsets[chunkCount];
+}
+
 bool CaptureV4SavestateSnapshot(
     const NativeA32SavestateCompatibility& compatibility,
     const NativeA32SavestateRuntimeState& runtime,
@@ -2671,6 +2774,15 @@ bool CaptureV4SavestateSnapshot(
                 return false;
             }
             size_t writeCursor = 0U;
+            if (!regionHasOverlay && bytes.size() >= kParallelCaptureMinimumBytes) {
+                // A large region nothing is patched into (the heaps): the
+                // same bitset and packed pages, on several cores.
+                writeCursor = CaptureNonZeroPagesParallel(
+                    bytes, dst.Bitset, dst.NonZeroPageBytes.data(),
+                    kParallelCaptureHelperThreads);
+                dst.NonZeroPageBytes.Truncate(writeCursor);
+                return true;
+            }
             for (size_t p = 0U; p < pageCount; ++p) {
                 const size_t pageStart = p * pageSize;
                 const size_t pageLen =
@@ -3006,6 +3118,32 @@ bool ConsumeAsyncSavestateCompleted(bool* outSuccess,
 
 void ClearHotSavestateCache() noexcept {
     GlobalHotSavestateCache().Clear();
+}
+
+size_t CaptureSavestateNonZeroPagesForTest(std::span<const uint8_t> bytes,
+                                           bool parallel, unsigned helpers,
+                                           std::vector<uint8_t>& bitset,
+                                           std::vector<uint8_t>& packed) {
+    packed.assign(bytes.size(), 0xA5U);
+    size_t written = 0U;
+    if (parallel) {
+        written = CaptureNonZeroPagesParallel(bytes, bitset, packed.data(), helpers);
+    } else {
+        const size_t pageSize = kStateV4PageSize;
+        const size_t pageCount = bytes.empty() ? 0U : ((bytes.size() - 1U) / pageSize) + 1U;
+        bitset.assign((pageCount + 7U) / 8U, 0U);
+        for (size_t page = 0U; page < pageCount; ++page) {
+            const size_t pageStart = page * pageSize;
+            const size_t pageLen = std::min(pageSize, bytes.size() - pageStart);
+            if (!IsAllZeroPage(bytes.subspan(pageStart, pageLen))) {
+                bitset[page >> 3U] |= static_cast<uint8_t>(1U << (page & 7U));
+                std::memcpy(packed.data() + written, bytes.data() + pageStart, pageLen);
+                written += pageLen;
+            }
+        }
+    }
+    packed.resize(written);
+    return written;
 }
 
 bool SaveNativeA32StateFastStreaming(
@@ -4482,7 +4620,7 @@ bool LoadNativeA32StateStreaming(
     NativeA32SavestateIoResult* result,
     std::string* error,
     const NativeA32SavestateLoadHooks* hooks) {
-    // Pass 1 (Verify & Validate — ZERO live mutation, ~1.5 MiB extra RAM).
+    // Pass 1 (Verify & Validate - ZERO live mutation, ~1.5 MiB extra RAM).
     const double ioSeconds = SecondsSince(ioStarted);
     const auto decodeStarted = std::chrono::steady_clock::now();
     UniqueZstdDCtx dctx(ZSTD_createDCtx());
@@ -4605,7 +4743,7 @@ bool LoadNativeA32StateStreaming(
     }
     const double decodeSeconds = SecondsSince(decodeStarted);
 
-    // Pass 2 (Commit — ~1.5 MiB extra RAM, zero full-RAM duplicate).
+    // Pass 2 (Commit - ~1.5 MiB extra RAM, zero full-RAM duplicate).
     if (hooks != nullptr && hooks->BeforeRestore) {
         HangWatch::Advance();
         if (!hooks->BeforeRestore(restoredRuntime, error)) {

@@ -651,14 +651,79 @@ bool SyncCtrCflDatabaseBytes(std::vector<uint8_t>& dbBytes,
     return true;
 }
 
+namespace {
+
+// The last sync of the database file that is known to be on disk.
+struct CflSyncMemo {
+    std::mutex Mutex;
+    bool Valid = false;
+    std::filesystem::path Path;
+    uint64_t Signature = 0U;
+    std::filesystem::file_time_type WriteTime{};
+};
+
+CflSyncMemo& SyncMemo() noexcept {
+    static CflSyncMemo memo;
+    return memo;
+}
+
+// Identifies the slots a sync would write: the Miis in slot order.
+uint64_t CflSyncSignature(std::span<const StarboardMiiEntry> miis, size_t activeIndex) noexcept {
+    const size_t primary = activeIndex < miis.size() ? activeIndex : 0U;
+    uint64_t hash = Fnv1a64(miis[primary].Cfsd.data(), miis[primary].Cfsd.size());
+    size_t placed = 1U;
+    for (size_t i = 0U; i < miis.size() && placed < kCflDatabaseOwnedSlots; ++i) {
+        if (i == primary) continue;
+        hash = (hash * 0x100000001B3ULL) ^ Fnv1a64(miis[i].Cfsd.data(), miis[i].Cfsd.size());
+        ++placed;
+    }
+    return (hash * 0x100000001B3ULL) ^ static_cast<uint64_t>(placed);
+}
+
+// The file's size and time when it is a whole database file.
+bool ReadCflFileStamp(const std::filesystem::path& path,
+                      std::filesystem::file_time_type& outTime) noexcept {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size != kCflDatabaseFileSize) return false;
+    outTime = std::filesystem::last_write_time(path, ec);
+    return !ec;
+}
+
+void RememberCflSync(const std::filesystem::path& path, uint64_t signature) {
+    auto& memo = SyncMemo();
+    std::lock_guard lock(memo.Mutex);
+    std::filesystem::file_time_type time{};
+    memo.Valid = ReadCflFileStamp(path, time);
+    memo.Path = path;
+    memo.Signature = signature;
+    memo.WriteTime = time;
+}
+
+} // namespace
+
 bool SyncCtrCflDatabaseFile(const std::filesystem::path& cflDbPath,
                             std::span<const StarboardMiiEntry> miis,
-                            size_t activeIndex) {
-    if (cflDbPath.empty() || miis.empty()) return false;
-    std::error_code ec;
-    std::filesystem::create_directories(cflDbPath.parent_path(), ec);
-    if (ec) return false;
+                            size_t activeIndex,
+                            CflDatabaseSyncAction* outAction) {
+    const auto finish = [outAction](CflDatabaseSyncAction action) {
+        if (outAction != nullptr) *outAction = action;
+        return action != CflDatabaseSyncAction::Failed;
+    };
+    if (cflDbPath.empty() || miis.empty()) return finish(CflDatabaseSyncAction::Failed);
+    const uint64_t signature = CflSyncSignature(miis, activeIndex);
+    {
+        // Same Miis as the last sync, and nothing wrote the file since.
+        auto& memo = SyncMemo();
+        std::lock_guard lock(memo.Mutex);
+        std::filesystem::file_time_type time{};
+        if (memo.Valid && memo.Signature == signature && memo.Path == cflDbPath &&
+            ReadCflFileStamp(cflDbPath, time) && time == memo.WriteTime) {
+            return finish(CflDatabaseSyncAction::UnchangedCached);
+        }
+    }
 
+    std::error_code ec;
     std::vector<uint8_t> dbBytes;
     if (std::filesystem::exists(cflDbPath, ec) && !ec) {
         const auto sz = std::filesystem::file_size(cflDbPath, ec);
@@ -672,14 +737,26 @@ bool SyncCtrCflDatabaseFile(const std::filesystem::path& cflDbPath,
             }
         }
     }
+    const std::vector<uint8_t> onDisk = dbBytes;
     if (!SyncCtrCflDatabaseBytes(dbBytes, miis, activeIndex)) {
-        return false;
+        return finish(CflDatabaseSyncAction::Failed);
     }
-    std::ofstream out(cflDbPath, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out.write(reinterpret_cast<const char*>(dbBytes.data()),
-              static_cast<std::streamsize>(dbBytes.size()));
-    return static_cast<bool>(out);
+    if (!onDisk.empty() && onDisk == dbBytes) {
+        RememberCflSync(cflDbPath, signature);
+        return finish(CflDatabaseSyncAction::UnchangedOnDisk);
+    }
+    std::filesystem::create_directories(cflDbPath.parent_path(), ec);
+    if (ec) return finish(CflDatabaseSyncAction::Failed);
+    {
+        std::ofstream out(cflDbPath, std::ios::binary | std::ios::trunc);
+        if (!out) return finish(CflDatabaseSyncAction::Failed);
+        out.write(reinterpret_cast<const char*>(dbBytes.data()),
+                  static_cast<std::streamsize>(dbBytes.size()));
+        out.flush();
+        if (!out) return finish(CflDatabaseSyncAction::Failed);
+    }
+    RememberCflSync(cflDbPath, signature);
+    return finish(CflDatabaseSyncAction::Written);
 }
 
 namespace MiiBridge {
