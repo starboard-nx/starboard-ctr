@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -237,6 +238,15 @@ bool ConsumeAsyncSavestateCompleted(bool* outSuccess = nullptr,
 
 // Clears the 1-slot in-memory compressed savestate cache (used by tests).
 void ClearHotSavestateCache() noexcept;
+
+// Test hook for the v4 capture's page packing: the page bitset and the packed
+// non-zero 4 KiB pages of `bytes`, by the serial pass or by the pass that
+// large regions take on the calling thread plus `helpers` threads. Both must
+// give the same bytes. Returns the packed size.
+size_t CaptureSavestateNonZeroPagesForTest(std::span<const uint8_t> bytes,
+                                           bool parallel, unsigned helpers,
+                                           std::vector<uint8_t>& bitset,
+                                           std::vector<uint8_t>& packed);
 
 bool LoadNativeA32State(
     const std::filesystem::path& path,

@@ -845,8 +845,9 @@ void PicaResources::BeginFrame(uint64_t frame) {
                     tex.PackNeedsResolve = true;
                 }
             }
-            Log("resources: HD texture packs reloaded (gen %llu) at frame %llu",
-                static_cast<unsigned long long>(packGen), static_cast<unsigned long long>(frame));
+            Log("resources: HD texture packs reloaded (gen %llu) at frame %llu, %llu unchanged images kept so far",
+                static_cast<unsigned long long>(packGen), static_cast<unsigned long long>(frame),
+                static_cast<unsigned long long>(mStats.TexturePackUnchangedKeeps));
         }
         mLastTexturePackGeneration = packGen;
     }
@@ -1060,6 +1061,21 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool packActive = mFrameTexturePackActive;
     const PicaSamplerKey samplerKey = MakePicaSamplerKey(view, levels);
     const PicaImageKey imageKey = MakePicaImageKey(view, contentHash, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
+    // The handle of an entry that already holds a pack replacement.
+    auto replacementEntryHandle = [&](Texture& entry) -> DkResHandle {
+        const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
+            view, entry.ReplacementWidth, entry.ReplacementHeight, entry.ReplacementLevels);
+        uint32_t samplerSlot = 0U;
+        if (entry.LastSamplerValid && entry.LastSamplerKey == replSamplerKey) {
+            samplerSlot = entry.LastSamplerSlot;
+        } else {
+            samplerSlot = SamplerSlot(replSamplerKey);
+            entry.LastSamplerKey = replSamplerKey;
+            entry.LastSamplerSlot = samplerSlot;
+            entry.LastSamplerValid = true;
+        }
+        return dkMakeTextureHandle(entry.ImageSlot, samplerSlot);
+    };
     auto tryResolvePendingPack = [&](Texture& entry) -> DkResHandle {
         if (!packActive || !entry.PackPending) {
             return 0U;
@@ -1098,6 +1114,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .MipLevel = 0U,
                     .NativeBytes = view.NativeBytes.first(baseBytes),
                     .NativeRgba8 = {},
+                    .LoadedSourceId = entry.PackSourceId,
                 });
             } else {
                 auto baseDecoded =
@@ -1110,11 +1127,19 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                         .MipLevel = 0U,
                         .NativeBytes = view.NativeBytes.first(baseBytes),
                         .NativeRgba8 = std::span<const uint8_t>(baseDecoded->Mips[0]),
+                        .LoadedSourceId = entry.PackSourceId,
                     });
                 }
             }
             entry.PackNeedsResolve = false;
             entry.PackHash = resolved.NativeHash;
+            if (resolved.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Unchanged) {
+                // Packs were toggled or reordered and this texture still comes
+                // from the file this image was made from: keep the image.
+                entry.PackPending = false;
+                ++mStats.TexturePackUnchangedKeeps;
+                return replacementEntryHandle(entry);
+            }
             if (resolved.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
                 resolved.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
@@ -1843,6 +1868,7 @@ DkResHandle PicaResources::UploadReplacement(
     texture.ReplacementWidth = replacement.Width;
     texture.ReplacementHeight = replacement.Height;
     texture.ReplacementLevels = static_cast<uint8_t>(levels);
+    texture.PackSourceId = replacement.SourceId;
     DkImageView imageView;
     dkImageViewDefaults(&imageView, &texture.Image);
     imageView.mipLevelOffset = 0U;

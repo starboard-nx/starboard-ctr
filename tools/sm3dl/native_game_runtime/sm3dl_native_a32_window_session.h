@@ -378,6 +378,7 @@ private:
   void UpdateRightEyeSkip(Sm3dlNativeGame::NativeA32Memory &memory, uint64_t frame);
   // 16:9 CPU frustum culling hook (ctr_widescreen_frustum.h).
   Sm3dlNativeGame::CtrWidescreenFrustum widescreenFrustum;
+  Sm3dlNativeGame::CtrShadowMarginGate shadowMarginGate;
   void UpdateWidescreenFrustum(Sm3dlNativeGame::NativeA32Memory &memory);
   // Optional opt-in per-title cheats registered via TitleHooks::Cheats.
   void UpdateTitleCheats(Sm3dlNativeGame::NativeA32Memory &memory);

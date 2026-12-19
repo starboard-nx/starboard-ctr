@@ -1439,7 +1439,13 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
       (enabled && (inCourseCamera || zoomOut > 1.0F || absPitch > 0.001F))
           ? std::clamp(vertFactor * vertFactor * vertFactor * 6.5F, minFar, 8.5F)
           : 1.0F;
-  widescreenFrustum.Update(memory, horizFactor, vertFactor, farFactor);
+  // The vertical shadow margin is dropped while the scene is heavy
+  // (CtrShadowMarginGate): the draws it adds must never cost the 60 fps lock.
+  if (submissionQueueStorage.has_value()) {
+    shadowMarginGate.Observe(submissionQueueStorage->Counters().Draws);
+  }
+  widescreenFrustum.Update(memory, horizFactor, vertFactor, farFactor,
+                           shadowMarginGate.Enabled());
   const auto &stats = widescreenFrustum.GetStats();
   if ((stats.Patched && !wasPatched) ||
       (stats.FrustumHookPatched && !wasFrustumHook)) {
@@ -3990,6 +3996,9 @@ bool NativeA32WindowSession::RunFrame() {
             const auto &wf = widescreenFrustum.GetStats();
             perf << " right_eye_skip=" << (eye.Skipping ? 1 : 0) << " right_eye_writes=" << eye.Writes
                  << " right_eye_scans=" << eye.Scans
+                 << " shadow_margin=" << (shadowMarginGate.Enabled() ? 1 : 0)
+                 << " shadow_margin_draws=" << shadowMarginGate.LastMeanDraws()
+                 << " shadow_margin_switches=" << shadowMarginGate.Switches()
                  << " frustum_wide=" << (wf.Patched ? 1 : 0)
                  << " frustum_calls=" << wf.HookCalls
                  << " frustum_patch_calls=" << wf.FrustumPatchCalls;

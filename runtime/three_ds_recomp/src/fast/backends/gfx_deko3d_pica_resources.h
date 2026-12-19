@@ -35,6 +35,7 @@ namespace Fast::Deko3d {
 struct PicaResourceStats {
     uint64_t TexturesCreated = 0;
     uint64_t TexturesEvicted = 0;
+    uint64_t TexturePackUnchangedKeeps = 0; // pack images kept across a pack toggle/reorder (same source file)
     uint64_t TextureBytes = 0;     // live
     uint64_t TextureUploadBytes = 0;
     uint64_t TexturesPredecoded = 0; // mips from the plan worker
@@ -316,6 +317,7 @@ class PicaResources {
         uint64_t PackHash = 0;          // texture pack identity while its image is still being decoded
         bool PackPending = false;
         bool PackNeedsResolve = false;  // texture arrived before pack index finished scanning
+        uint64_t PackSourceId = 0;      // AzaharTextureReplacement::SourceId of the pack image held (0 = none)
         uint64_t UpscalePollFrame = ~0ULL; // rate-limit async UI upscale polls to once per frame
         bool UpscaleFailed = false;
         PicaSamplerKey LastSamplerKey{};

@@ -5,12 +5,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -175,6 +177,83 @@ void TestCflDatabaseSyncAndRoundTrip() {
         Require(parsed[1].DisplayName == "Alice", "secondary Mii placed at slot 1");
         Require(StarboardCtr::ValidateCtrMiiStoreData(parsed[0].Cfsd), "slot 0 CFSD checksum valid");
     }
+}
+
+// v0.3.1: the game opens CFL_DB.dat each time it shows Miis (File Select).
+// A sync that changes nothing must leave the file alone: rewriting it on an
+// SD card stalled the game thread for several frames at every File Select.
+void TestCflDatabaseFileSyncSkipsUnchangedWrites() {
+    using StarboardCtr::CflDatabaseSyncAction;
+    const auto tmpDir = std::filesystem::temp_directory_path() / "starboard_mii_bridge_sync_test_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    const auto dbPath = tmpDir / "ext" / "CFL_DB.dat";
+
+    std::vector<StarboardCtr::StarboardMiiEntry> list(2U);
+    list[0].DisplayName = "Alice";
+    list[0].Cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(MakeSampleSwitchMii("Alice", 1U), 0U);
+    list[1].DisplayName = "Bob";
+    list[1].Cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(MakeSampleSwitchMii("Bob", 2U), 1U);
+
+    const auto readAll = [&dbPath] {
+        std::ifstream in(dbPath, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    auto action = CflDatabaseSyncAction::Failed;
+    Require(StarboardCtr::SyncCtrCflDatabaseFile(dbPath, list, 0U, &action) &&
+                action == CflDatabaseSyncAction::Written,
+            "first sync creates the database file");
+    const auto first = readAll();
+    Require(first.size() == StarboardCtr::kCflDatabaseFileSize, "created database file has the full size");
+
+    Require(StarboardCtr::SyncCtrCflDatabaseFile(dbPath, list, 0U, &action) &&
+                action == CflDatabaseSyncAction::UnchangedCached,
+            "repeated sync of the same Miis does not touch the disk");
+    Require(readAll() == first, "repeated sync leaves the file bytes alone");
+
+    // Another active Mii changes slot order: the file is rewritten once.
+    Require(StarboardCtr::SyncCtrCflDatabaseFile(dbPath, list, 1U, &action) &&
+                action == CflDatabaseSyncAction::Written,
+            "a changed active Mii rewrites the file");
+    const auto second = readAll();
+    Require(second != first, "changed active Mii changes the file bytes");
+    Require(StarboardCtr::SyncCtrCflDatabaseFile(dbPath, list, 1U, &action) &&
+                action == CflDatabaseSyncAction::UnchangedCached,
+            "repeated sync after the change is cached again");
+
+    // Something else rewrote the file with the old Miis: the memo must not hide it.
+    {
+        std::ofstream out(dbPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(first.data()), static_cast<std::streamsize>(first.size()));
+    }
+    std::filesystem::last_write_time(dbPath, std::filesystem::file_time_type::clock::now() +
+                                                 std::chrono::seconds(5), ec);
+    Require(StarboardCtr::SyncCtrCflDatabaseFile(dbPath, list, 1U, &action) &&
+                action == CflDatabaseSyncAction::Written,
+            "a file changed behind the bridge is synced again");
+    Require(readAll() == second, "resync restores the bridged slots");
+
+    // Same content on disk but an unknown file time (touched): read, compare, no write.
+    std::filesystem::last_write_time(dbPath, std::filesystem::file_time_type::clock::now() +
+                                                 std::chrono::seconds(9), ec);
+    Require(StarboardCtr::SyncCtrCflDatabaseFile(dbPath, list, 1U, &action) &&
+                action == CflDatabaseSyncAction::UnchangedOnDisk,
+            "a touched file with the same slots is compared and not rewritten");
+    Require(StarboardCtr::SyncCtrCflDatabaseFile(dbPath, list, 1U, &action) &&
+                action == CflDatabaseSyncAction::UnchangedCached,
+            "the comparison refreshes the memo");
+
+    // A truncated file is rebuilt.
+    std::filesystem::resize_file(dbPath, 128U, ec);
+    Require(StarboardCtr::SyncCtrCflDatabaseFile(dbPath, list, 1U, &action) &&
+                action == CflDatabaseSyncAction::Written && readAll() == second,
+            "a truncated database file is rebuilt");
+
+    Require(!StarboardCtr::SyncCtrCflDatabaseFile(dbPath, {}, 0U, &action) &&
+                action == CflDatabaseSyncAction::Failed,
+            "no Miis: nothing is synced");
+    std::filesystem::remove_all(tmpDir, ec);
 }
 
 void TestDirectoryLoadingAndHostIntegration() {
@@ -623,6 +702,7 @@ void TestReal3dMiiModelPipeline() {
 int main() {
     TestSwitchCharInfoConversion();
     TestCflDatabaseSyncAndRoundTrip();
+    TestCflDatabaseFileSyncSkipsUnchangedWrites();
     TestDirectoryLoadingAndHostIntegration();
     TestCharInfoStableIdAndDeduplication();
     TestDirectRttUnavailableWithoutMiiModel();

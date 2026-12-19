@@ -680,19 +680,38 @@ bool HasPackAssetFiles(std::span<const std::filesystem::path> files) {
     return false;
 }
 
-MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDirectory,
-                                           const std::vector<AzaharTexturePackPreference>& preferences,
-                                           std::string* error) {
-    MultiPackIndexResult result;
+// One pack found in the load directory, with its files read into hashes.
+struct PackCandidate {
+    std::string Id;
+    std::filesystem::path Root;
+    std::filesystem::path PackJsonPath;
+    bool HasPackJson = false;
+    std::vector<std::filesystem::path> Files;
+    PackState State;
+    std::vector<std::pair<uint64_t, std::filesystem::path>> UniqueTextures;
+    std::unordered_map<uint64_t, IndexedAzaharPbrMaterial> Materials;
+    size_t UnsupportedFiles = 0U;
+};
+
+// What one walk of the load directory found. It does not depend on the
+// user's pack order or on which packs are enabled, so changing those merges
+// the same scan again (IndexScannedPacks) without touching the storage.
+struct PackScan {
+    std::vector<PackCandidate> Candidates;
+    std::string PackWarning;
+};
+
+PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::string* error) {
+    PackScan scan;
     std::error_code directoryError;
     if (!std::filesystem::exists(loadDirectory, directoryError) || directoryError) {
         if (directoryError && error != nullptr) {
             *error = "unable to inspect Azahar texture pack: " + directoryError.message();
         }
-        return result;
+        return scan;
     }
     if (!std::filesystem::is_directory(loadDirectory, directoryError) || directoryError) {
-        return result;
+        return scan;
     }
 
     std::vector<std::filesystem::path> directFiles;
@@ -721,30 +740,17 @@ MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDire
         if (error != nullptr) {
             *error = "unable to scan Azahar texture pack: " + scanError.message();
         }
-        return result;
+        return scan;
     }
     std::sort(directFiles.begin(), directFiles.end());
     std::sort(directDirs.begin(), directDirs.end());
-
-    struct PackCandidate {
-        std::string Id;
-        std::filesystem::path Root;
-        std::filesystem::path PackJsonPath;
-        bool HasPackJson = false;
-        std::vector<std::filesystem::path> Files;
-        PackState State;
-        std::vector<std::pair<uint64_t, std::filesystem::path>> UniqueTextures;
-        std::unordered_map<uint64_t, IndexedAzaharPbrMaterial> Materials;
-        size_t UnsupportedFiles = 0U;
-        bool Enabled = true;
-    };
 
     const auto indexCandidate = [&](PackCandidate& candidate) {
         if (candidate.HasPackJson) {
             std::string packErr;
             candidate.State = ReadPackState(candidate.PackJsonPath, &packErr);
-            if (!packErr.empty() && result.PackWarning.empty()) {
-                result.PackWarning = std::move(packErr);
+            if (!packErr.empty() && scan.PackWarning.empty()) {
+                scan.PackWarning = std::move(packErr);
             }
         } else {
             // Azahar no-pack legacy defaults.
@@ -792,7 +798,7 @@ MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDire
         }
     };
 
-    std::vector<PackCandidate> candidates;
+    auto& candidates = scan.Candidates;
     if (rootPackJson.has_value()) {
         PackCandidate rootCandidate;
         rootCandidate.Id = ".";
@@ -858,44 +864,57 @@ MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDire
             candidates.push_back(std::move(rootOnly));
         }
     }
-
-    if (error != nullptr && !error->empty()) {
-        return result;
+    // Only the hashes are kept: the file lists are not needed again.
+    for (auto& candidate : candidates) {
+        candidate.Files.clear();
+        candidate.Files.shrink_to_fit();
     }
+    return scan;
+}
+
+// The index of a scan under the user's pack order and enabled flags. Pure:
+// the same scan can be merged again whenever the preferences change.
+MultiPackIndexResult IndexScannedPacks(const PackScan& scan,
+                                       const std::vector<AzaharTexturePackPreference>& preferences) {
+    MultiPackIndexResult result;
+    result.PackWarning = scan.PackWarning;
+    const auto& candidates = scan.Candidates;
 
     // Apply user preference order first; remaining discovered packs follow
     // alphabetically with Enabled = true.
-    std::vector<PackCandidate> ordered;
+    struct OrderedPack {
+        const PackCandidate* Pack = nullptr;
+        bool Enabled = true;
+    };
+    std::vector<OrderedPack> ordered;
     ordered.reserve(candidates.size());
     std::vector<bool> placed(candidates.size(), false);
     for (const auto& pref : preferences) {
         for (size_t idx = 0U; idx < candidates.size(); ++idx) {
             if (!placed[idx] && candidates[idx].Id == pref.Id) {
-                candidates[idx].Enabled = pref.Enabled;
-                ordered.push_back(std::move(candidates[idx]));
+                ordered.push_back({&candidates[idx], pref.Enabled});
                 placed[idx] = true;
                 break;
             }
         }
     }
-    std::vector<PackCandidate> remaining;
+    std::vector<OrderedPack> remaining;
     for (size_t idx = 0U; idx < candidates.size(); ++idx) {
         if (!placed[idx]) {
-            candidates[idx].Enabled = true;
-            remaining.push_back(std::move(candidates[idx]));
+            remaining.push_back({&candidates[idx], true});
         }
     }
     std::sort(remaining.begin(), remaining.end(),
-              [](const PackCandidate& a, const PackCandidate& b) { return a.Id < b.Id; });
-    for (auto& pack : remaining) {
-        ordered.push_back(std::move(pack));
+              [](const OrderedPack& a, const OrderedPack& b) { return a.Pack->Id < b.Pack->Id; });
+    for (const auto& pack : remaining) {
+        ordered.push_back(pack);
     }
 
     result.DiscoveredPacks.reserve(ordered.size());
     bool topPackUsesNewHash = false;
     bool foundEnabledPack = false;
     for (size_t idx = 0U; idx < ordered.size(); ++idx) {
-        auto& pack = ordered[idx];
+        const PackCandidate& pack = *ordered[idx].Pack;
         const uint32_t priority = static_cast<uint32_t>(idx);
         result.AnyConfigurationFound |= pack.State.ConfigurationFound;
 
@@ -906,10 +925,10 @@ MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDire
         info.Version = pack.State.Version;
         info.TextureCount = pack.UniqueTextures.size();
         info.UseNewHash = pack.State.UseNewHash;
-        info.Enabled = pack.Enabled;
+        info.Enabled = ordered[idx].Enabled;
         result.DiscoveredPacks.push_back(std::move(info));
 
-        if (!pack.Enabled) {
+        if (!ordered[idx].Enabled) {
             continue;
         }
         if (!foundEnabledPack) {
@@ -926,19 +945,61 @@ MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDire
             targetIndex.try_emplace(
                 hash, IndexedTexture{path, pack.State.FlipPngFiles, priority, pack.State.UseNewHash, autoHash});
         }
-        for (auto& [hash, material] : pack.Materials) {
+        for (const auto& [hash, material] : pack.Materials) {
             result.Materials.try_emplace(
-                hash,
-                IndexedMaterialEntry{std::move(material), pack.State.FlipPngFiles, pack.State.UseNewHash, priority});
+                hash, IndexedMaterialEntry{material, pack.State.FlipPngFiles, pack.State.UseNewHash, priority});
         }
     }
     if (!foundEnabledPack && !ordered.empty()) {
-        topPackUsesNewHash = ordered.front().State.UseNewHash;
+        topPackUsesNewHash = ordered.front().Pack->State.UseNewHash;
     }
     const bool hasModern = !result.ModernIndex.empty();
     const bool hasLegacy = !result.LegacyIndex.empty();
     result.EffectiveUseNewHash = hasLegacy ? false : (hasModern ? true : topPackUsesNewHash);
     return result;
+}
+
+// Scans the load directory, or reuses *cachedScan when it is set, and merges
+// it under the preferences. A fresh scan is stored into *cachedScan (when
+// given) only if it succeeded.
+MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDirectory,
+                                           const std::vector<AzaharTexturePackPreference>& preferences,
+                                           std::string* error,
+                                           std::shared_ptr<const PackScan>* cachedScan = nullptr) {
+    if (cachedScan != nullptr && *cachedScan != nullptr) {
+        return IndexScannedPacks(**cachedScan, preferences);
+    }
+    auto scan = std::make_shared<PackScan>(ScanPackCandidates(loadDirectory, error));
+    if (error != nullptr && !error->empty()) {
+        MultiPackIndexResult failed;
+        failed.PackWarning = scan->PackWarning;
+        return failed;
+    }
+    MultiPackIndexResult result = IndexScannedPacks(*scan, preferences);
+    if (cachedScan != nullptr) {
+        *cachedScan = std::move(scan);
+    }
+    return result;
+}
+
+// AzaharTextureReplacement::SourceId: never 0.
+uint64_t ReplacementSourceId(const std::filesystem::path& path, bool flipPng, bool useNewHash,
+                             bool generateMipmaps, bool compactFormats, uint8_t downscaleShift,
+                             uint64_t scanEpoch) noexcept {
+    uint64_t hash = 0xCBF29CE484222325ULL;
+    const auto mix = [&hash](uint64_t value, unsigned bytes) noexcept {
+        for (unsigned index = 0U; index < bytes; ++index) {
+            hash = (hash ^ ((value >> (index * 8U)) & 0xFFU)) * 0x100000001B3ULL;
+        }
+    };
+    for (const auto unit : path.native()) {
+        mix(static_cast<uint64_t>(unit), static_cast<unsigned>(sizeof(unit)));
+    }
+    mix((flipPng ? 1U : 0U) | (useNewHash ? 2U : 0U) | (generateMipmaps ? 4U : 0U) | (compactFormats ? 8U : 0U),
+        1U);
+    mix(downscaleShift, 1U);
+    mix(scanEpoch, 8U);
+    return hash | 1ULL;
 }
 
 struct StbiImageDeleter {
@@ -948,7 +1009,7 @@ struct StbiImageDeleter {
 std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false,
     uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U,
-    bool compactFormats = false) {
+    bool compactFormats = false, uint64_t sourceId = 0U) {
     const auto input = ReadBinaryFile(indexed.Path);
     int width = 0;
     int height = 0;
@@ -1116,6 +1177,7 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     replacement->CompactPixels = std::move(compactPixels);
     replacement->CompactExtraMips = std::move(compactExtraMips);
     replacement->SourcePath = indexed.Path;
+    replacement->SourceId = sourceId;
     return replacement;
 }
 
@@ -1136,6 +1198,7 @@ struct LoadJob {
     uint8_t DownscaleShift = 0U;
     uint16_t NativeWidth = 0U;
     uint16_t NativeHeight = 0U;
+    uint64_t SourceId = 0U;
     IndexedTexture Texture;
     bool MaterialFlipPngFiles = true;
     std::optional<IndexedAzaharPbrMaterial> Material;
@@ -1495,12 +1558,18 @@ class AzaharTexturePackRuntime::Impl {
             ? mConfiguration.UserDirectory / "load" / "textures" / title : mConfiguration.LoadDirectory;
         mDumpDirectory = mConfiguration.DumpDirectory.empty()
             ? mConfiguration.UserDirectory / "dump" / "textures" / title : mConfiguration.DumpDirectory;
+        InvalidateScanLocked();
         RequestRebuildLocked();
     }
 
     void Reload() {
         std::scoped_lock lock(mMutex);
-        if (mConfigured) RequestRebuildLocked();
+        if (mConfigured) {
+            // The files may have changed: walk the folder again, and let no
+            // texture pass as unchanged against the scan before.
+            InvalidateScanLocked();
+            RequestRebuildLocked();
+        }
     }
 
     void SetDownscaleShift(uint8_t shift) {
@@ -1747,6 +1816,14 @@ class AzaharTexturePackRuntime::Impl {
 
         const uint64_t lookupHash = chosen.LookupHash;
         const IndexedTexture& chosenTexture = *chosen.Indexed;
+        const uint64_t sourceId = ReplacementSourceId(
+            chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash, mConfiguration.GenerateMipmaps,
+            mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch);
+        if (request.LoadedSourceId != 0U && request.LoadedSourceId == sourceId) {
+            // The packs were reordered or toggled, and this texture still
+            // comes from the file the caller shows: nothing to decode.
+            return {AzaharTextureResolveState::Unchanged, lookupHash, nullptr, true, chosenUseNewHash};
+        }
         const auto cached = mReplacementCache.find(lookupHash);
         if ((cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
              cached->second->UseNewHash != chosenUseNewHash ||
@@ -1762,6 +1839,7 @@ class AzaharTexturePackRuntime::Impl {
             job.DownscaleShift = mConfiguration.DownscaleShift;
             job.NativeWidth = request.Width;
             job.NativeHeight = request.Height;
+            job.SourceId = sourceId;
             job.Texture = chosenTexture;
             job.Texture.UseNewHash = chosenUseNewHash;
             mLoadJobs.push_back(std::move(job));
@@ -1885,6 +1963,7 @@ class AzaharTexturePackRuntime::Impl {
         status.FailedLoads = mFailedLoadHashes.size();
         status.UnsupportedTextureFiles = mUnsupportedFiles;
         status.IndexPending = mRebuildRequested || mBuilding;
+        status.IndexScanReuses = static_cast<size_t>(mScanReuses);
         status.IndexedMaterials = mMaterialIndex.size();
         status.LoadedMaterials = mMaterialCache.size();
         status.FailedMaterials = mFailedMaterialHashes.size();
@@ -2053,14 +2132,23 @@ class AzaharTexturePackRuntime::Impl {
         mRebuildRequested = true;
         mWorkAvailable.notify_one();
     }
+    // The next rebuild walks the load directory again (Configure, Reload).
+    // A change of pack order or of enabled packs keeps the scan: its rebuild
+    // only merges it again, without reading the storage.
+    void InvalidateScanLocked() noexcept {
+        mCachedScan.reset();
+        ++mScanEpoch;
+    }
     void Rebuild(const AzaharTexturePackConfiguration& configuration, uint64_t serial,
                  const std::filesystem::path& loadDirectory, const std::filesystem::path& dumpDirectory,
-                 const std::vector<AzaharTexturePackPreference>& packPreferences) {
+                 const std::vector<AzaharTexturePackPreference>& packPreferences,
+                 std::shared_ptr<const PackScan> scan, uint64_t scanEpoch) {
         MultiPackIndexResult indexed;
         bool dumpModern = true;
         std::string error;
+        const bool reusedScan = scan != nullptr;
         try {
-            indexed = DiscoverAndIndexPacks(loadDirectory, packPreferences, &error);
+            indexed = DiscoverAndIndexPacks(loadDirectory, packPreferences, &error, &scan);
             if (!error.empty()) throw std::runtime_error(error);
             if (configuration.DumpTextures) {
                 const auto dumpPack = ReadPackState(dumpDirectory / "pack.json", &error);
@@ -2071,6 +2159,11 @@ class AzaharTexturePackRuntime::Impl {
         } catch (const std::exception& exception) { error = exception.what(); }
         std::scoped_lock lock(mMutex);
         mBuilding = false;
+        if (reusedScan) {
+            ++mScanReuses;
+        } else if (error.empty() && scan != nullptr && scanEpoch == mScanEpoch) {
+            mCachedScan = std::move(scan);
+        }
         if (serial == mRebuildSerial) {
             mLastError = !error.empty() ? error : indexed.PackWarning;
             if (error.empty() || !mIndexReady) {
@@ -2213,7 +2306,7 @@ class AzaharTexturePackRuntime::Impl {
             } else {
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
                                                 job.DownscaleShift, job.NativeWidth, job.NativeHeight,
-                                                job.CompactFormats);
+                                                job.CompactFormats, job.SourceId);
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);
@@ -2267,6 +2360,8 @@ class AzaharTexturePackRuntime::Impl {
             AzaharTexturePackConfiguration configuration;
             std::filesystem::path loadDirectory, dumpDirectory;
             std::vector<AzaharTexturePackPreference> packPreferences;
+            std::shared_ptr<const PackScan> scan;
+            uint64_t scanEpoch = 0;
             uint64_t rebuild = 0;
             bool loading = false;
             {
@@ -2293,6 +2388,8 @@ class AzaharTexturePackRuntime::Impl {
                     loadDirectory = mLoadDirectory;
                     dumpDirectory = mDumpDirectory;
                     packPreferences = mPackPreferences;
+                    scan = mCachedScan;
+                    scanEpoch = mScanEpoch;
                     mRebuildRequested = false;
                     mBuilding = true;
                 } else if (!mLoadJobs.empty()) {
@@ -2319,7 +2416,8 @@ class AzaharTexturePackRuntime::Impl {
             // Drop retired large pixel buffers off the render thread and outside mMutex.
             retired.clear();
             if (rebuild != 0) {
-                Rebuild(configuration, rebuild, loadDirectory, dumpDirectory, packPreferences);
+                Rebuild(configuration, rebuild, loadDirectory, dumpDirectory, packPreferences, std::move(scan),
+                        scanEpoch);
                 continue;
             }
             if (loading) { Load(load); continue; }
@@ -2347,6 +2445,11 @@ class AzaharTexturePackRuntime::Impl {
     std::thread mWorker;
     bool mStopping = false, mConfigured = false, mIndexReady = false;
     bool mRebuildRequested = false, mBuilding = false;
+    // The last successful walk of the load directory (null: walk it again),
+    // which walk it was, and how many rebuilds merged it without walking.
+    std::shared_ptr<const PackScan> mCachedScan;
+    uint64_t mScanEpoch = 1U;
+    uint64_t mScanReuses = 0U;
     std::atomic<bool> mIndexReadyAtomic{false};
     std::atomic<bool> mUseNewHashAtomic{true};
     std::atomic<bool> mHasModernTexturesAtomic{false};

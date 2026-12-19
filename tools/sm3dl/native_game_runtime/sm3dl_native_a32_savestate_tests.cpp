@@ -8,6 +8,8 @@
 #include "sm3dl_savestate_library.h"
 #include "fast/renderer3ds/pica_guest_extent_snapshot.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 
@@ -15,6 +17,7 @@
 #include <filesystem>
 #include <iostream>
 #include <iterator>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -1964,6 +1967,55 @@ int main() {
                         asyncRestoredRt.FrameCount == 777U,
                     "async v4 roundtrip did not isolate snapshot or populate hot cache");
         }
+    }
+
+    // The v4 capture's page packing: the pass large regions take on several
+    // threads gives the bitset and the packed bytes of the serial pass, for
+    // sizes around the unit of work (256 pages), a short last page, runs of
+    // zero pages and any number of helpers (0 = the calling thread alone).
+    {
+        const size_t page = 4096U;
+        const std::array<size_t, 7> sizes = {
+            1U, page - 1U, page * 255U + 17U, page * 256U, page * 257U + 1U,
+            page * 1024U + 2048U, page * 3000U + 123U};
+        uint32_t seed = 0x1234ABCDU;
+        const auto next = [&seed]() {
+            seed = seed * 1664525U + 1013904223U;
+            return seed >> 8U;
+        };
+        for (const size_t size : sizes) {
+            std::vector<uint8_t> region(size, 0U);
+            const size_t pages = ((size - 1U) / page) + 1U;
+            for (size_t index = 0U; index < pages; ++index) {
+                // Runs of zero pages between pages with one or many bytes set.
+                const uint32_t kind = next() % 5U;
+                if (kind < 2U) continue;
+                const size_t start = index * page;
+                const size_t length = std::min(page, size - start);
+                if (kind == 2U) {
+                    region[start + next() % length] = static_cast<uint8_t>(1U + next() % 255U);
+                } else {
+                    for (size_t byte = 0U; byte < length; ++byte) {
+                        region[start + byte] = static_cast<uint8_t>(next());
+                    }
+                }
+            }
+            std::vector<uint8_t> serialBits, serialBytes;
+            const size_t serialSize = CaptureSavestateNonZeroPagesForTest(
+                region, false, 0U, serialBits, serialBytes);
+            for (const unsigned helpers : {0U, 1U, 2U, 5U}) {
+                std::vector<uint8_t> bits, bytes;
+                const size_t packedSize = CaptureSavestateNonZeroPagesForTest(
+                    region, true, helpers, bits, bytes);
+                Require(packedSize == serialSize && bits == serialBits && bytes == serialBytes,
+                        "parallel page capture differs from the serial pass (size " +
+                            std::to_string(size) + ", helpers " + std::to_string(helpers) + ")");
+            }
+        }
+        std::vector<uint8_t> emptyBits{1U}, emptyBytes{1U};
+        Require(CaptureSavestateNonZeroPagesForTest({}, true, 2U, emptyBits, emptyBytes) == 0U &&
+                    emptyBits.empty() && emptyBytes.empty(),
+                "parallel page capture of an empty region must be empty");
     }
 
     std::filesystem::remove_all(root, cleanupError);

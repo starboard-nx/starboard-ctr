@@ -37,6 +37,72 @@
 
 namespace Sm3dlNativeGame {
 
+// Decides whether a scene is light enough for the vertical shadow margin
+// (CtrWidescreenFrustum::kVerticalShadowOverscanFactor). The margin makes the
+// game draw actors just above and below the screen, which costs render-thread
+// time in proportion to the draws it adds. The widest vistas already sit close
+// to the frame budget on the console (about 518 draws per refresh at 14.6 ms
+// of 16.7 ms), so there the margin is dropped and culling is the game's own;
+// everywhere else floor shadows of actors just off screen stay drawn.
+//
+// Fed once per guest refresh with the running total of captured draws. It
+// looks at the mean over a short window and switches with a wide gap between
+// the two thresholds (the margin itself adds up to ~14% draws, far less than
+// the gap) and a minimum time between switches, so it cannot flutter.
+class CtrShadowMarginGate {
+public:
+    static constexpr uint32_t kWindowRefreshes = 8U;
+    static constexpr uint32_t kMinimumHoldRefreshes = 60U;
+    static constexpr float kDisableAboveDrawsPerRefresh = 400.0F;
+    static constexpr float kEnableBelowDrawsPerRefresh = 300.0F;
+
+    void Reset() noexcept { *this = CtrShadowMarginGate{}; }
+
+    // `totalDraws`: draws captured since launch (monotonic; a smaller value
+    // than the last one restarts the window, e.g. after a state load).
+    void Observe(uint64_t totalDraws) noexcept {
+        if (!mHasLast || totalDraws < mLastTotal) {
+            mHasLast = true;
+            mLastTotal = totalDraws;
+            mWindowDraws = 0U;
+            mWindowRefreshes = 0U;
+            return;
+        }
+        mWindowDraws += totalDraws - mLastTotal;
+        mLastTotal = totalDraws;
+        if (mHold != 0U) --mHold;
+        if (++mWindowRefreshes < kWindowRefreshes) return;
+        const float mean = static_cast<float>(mWindowDraws) / static_cast<float>(kWindowRefreshes);
+        mWindowDraws = 0U;
+        mWindowRefreshes = 0U;
+        mLastMean = mean;
+        if (mHold != 0U) return;
+        if (mEnabled && mean > kDisableAboveDrawsPerRefresh) {
+            mEnabled = false;
+            mHold = kMinimumHoldRefreshes;
+            ++mSwitches;
+        } else if (!mEnabled && mean < kEnableBelowDrawsPerRefresh) {
+            mEnabled = true;
+            mHold = kMinimumHoldRefreshes;
+            ++mSwitches;
+        }
+    }
+
+    [[nodiscard]] bool Enabled() const noexcept { return mEnabled; }
+    [[nodiscard]] float LastMeanDraws() const noexcept { return mLastMean; }
+    [[nodiscard]] uint64_t Switches() const noexcept { return mSwitches; }
+
+private:
+    bool mEnabled = true;
+    bool mHasLast = false;
+    uint64_t mLastTotal = 0U;
+    uint64_t mWindowDraws = 0U;
+    uint32_t mWindowRefreshes = 0U;
+    uint32_t mHold = 0U;
+    float mLastMean = 0.0F;
+    uint64_t mSwitches = 0U;
+};
+
 class CtrWidescreenFrustum {
   public:
     // Synthetic hook PCs far outside valid 3DS code/RAM ranges.
@@ -58,6 +124,20 @@ class CtrWidescreenFrustum {
     // actor's clipping sphere under downward-pitched cameras; 1.12x gives +6%
     // headroom on each side so shadows never pop out at the screen edge.
     static constexpr float kShadowOverscanFactor = 1.12F;
+    // A margin above and below the view, applied whenever the frustum hook is
+    // active (every course: the far plane is always pushed out there). A
+    // floating block seen from a steep overhead camera leaves the top edge of
+    // the screen before the shadow it draws on the floor does, and the game
+    // stops drawing both when the block's clipping sphere leaves the view.
+    // Without this the vertical extent was the native one whenever the camera
+    // sat at its normal distance with no tilt, so those shadows blinked out
+    // while still on screen. Measured on a 720p capture: a row of blocks 62 px
+    // above its shadow (of 180 px half height) needs 1.11x for the shadow to
+    // stay until it leaves the screen. Kept small on purpose: every extra
+    // percent also draws more of the distant course above the screen (+14%
+    // draws at the widest vista with 1.18), so it is only applied while the
+    // scene is light enough (CtrShadowMarginGate).
+    static constexpr float kVerticalShadowOverscanFactor = 1.18F;
 
     // Offsets inside the TopDisplay / GraphicsSystem singleton (*TopDisplayGlobalPtr):
     //   +0x1C = viewport rect base
@@ -233,8 +313,11 @@ class CtrWidescreenFrustum {
     // Enables or disables the vtable hooks according to horizontal, vertical, and
     // far-clip expansion factors (> 1.0 enables). When `vertFactor == 1.0` and
     // `farFactor == 1.0`, only the lightweight `TopDisplay.right` path is active.
+    // `verticalShadowMargin` off keeps the vertical extent the game's own at
+    // normal camera distance (see CtrShadowMarginGate: heavy scenes).
     template <typename Memory>
-    void Update(Memory& memory, float wideFactor, float vertFactor = 1.0F, float farFactor = 1.0F) {
+    void Update(Memory& memory, float wideFactor, float vertFactor = 1.0F, float farFactor = 1.0F,
+                bool verticalShadowMargin = true) {
         const bool wantHoriz = std::isfinite(wideFactor) && wideFactor > 1.0F && wideFactor <= 2.5F;
         const bool wantVert = std::isfinite(vertFactor) && vertFactor > 1.0F && vertFactor <= 2.5F;
         const bool wantFar = std::isfinite(farFactor) && farFactor > 1.0F && farFactor <= 10.0F;
@@ -242,7 +325,12 @@ class CtrWidescreenFrustum {
         const bool wantFrustumHook = wantVert || wantFar;
 
         mStats.WideFactor = wantHoriz ? (wideFactor * kShadowOverscanFactor) : 1.0F;
-        mStats.VertFactor = wantVert ? (vertFactor * kShadowOverscanFactor) : 1.0F;
+        // The camera's own vertical growth (zoomed out, tilted) always keeps
+        // its small margin; the shadow margin is added on top when allowed.
+        const float cameraVert = wantVert ? (vertFactor * kShadowOverscanFactor) : 1.0F;
+        const float marginVert = (wantVert ? vertFactor : 1.0F) * kVerticalShadowOverscanFactor;
+        mStats.VertFactor =
+            (wantFrustumHook && verticalShadowMargin) ? std::max(cameraVert, marginVert) : cameraVert;
         mStats.FarFactor = wantFar ? farFactor : 1.0F;
 
         if (!mStats.SignatureChecked) {

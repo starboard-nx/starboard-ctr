@@ -308,14 +308,22 @@ NativeA32WindowSession::FailSave(std::string message) {
 NativeA32WindowSession::SaveStateOutcome
 NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSettings,
                                   const std::string *storedSettings) {
-  StarboardCtr::HdRumble::SilenceForBlockingIo();
 #if defined(__SWITCH__)
   const bool useAsyncSave =
       launch.ConvertStatePath.empty() && launch.SavestateActions.empty() &&
       !launch.SaveStateFrameAvailable;
-  const bool willBlockForAudioFade =
-      !useAsyncSave || Sm3dlNativeGame::IsAsyncSavestatePending();
+  // The previous interactive save is still being compressed and written by
+  // its worker. Capturing now would have to wait for it on the game thread
+  // (up to a second of frozen picture and faded audio for a second quick
+  // save in a row); the request is retried at the next frame boundary, and
+  // the game keeps running until the worker is done.
+  if (useAsyncSave && Sm3dlNativeGame::IsAsyncSavestatePending()) {
+    return SaveStateOutcome::Deferred;
+  }
+  StarboardCtr::HdRumble::SilenceForBlockingIo();
+  const bool willBlockForAudioFade = !useAsyncSave;
 #else
+  StarboardCtr::HdRumble::SilenceForBlockingIo();
   const bool willBlockForAudioFade = true;
 #endif
   struct ScopedAudioFadeGuard {
