@@ -67,6 +67,11 @@ struct AzaharTextureReplacement {
     uint64_t PixelContentHash = 0;
     uint64_t Generation = 0;
     bool UseNewHash = true;
+    // True when an alpha/LA atlas was boot-prewarmed before guest VRAM bytes
+    // were available, so the first live Resolve() applies missing-glyph patching.
+    bool PendingAlphaGlyphPatch = false;
+    bool GenerateMipmaps = false;
+    bool CompactFormats = false;
     AzaharTexturePixelFormat Format = AzaharTexturePixelFormat::Rgba8;
     std::shared_ptr<const std::vector<uint8_t>> Rgba8;
     // Optional pre-generated mip levels 1..N-1 (level 0 is Rgba8).

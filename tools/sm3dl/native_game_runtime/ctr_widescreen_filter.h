@@ -3511,6 +3511,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mSawUpper3dSceneDraw.store(false, std::memory_order_relaxed);
         mUpper3dSceneActive.store(false, std::memory_order_relaxed);
         mCurrentUpper3dSceneSeen = false;
+        mUpper3dSceneGracePasses = 0U;
         mEmptyLowerTransferStreak.store(0U, std::memory_order_relaxed);
         {
             std::lock_guard guard(mHudTagMutex);
@@ -3856,6 +3857,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mUpperDimScrimSeenThisPass = false;
             mUpperPauseMenuSeenThisPass = false;
             mUpperCenterModalSeenThisPass = false;
+            if (mCurrentUpper3dSceneSeen) {
+                mUpper3dSceneGracePasses = 16U;
+            } else if (mUpper3dSceneGracePasses > 0U) {
+                --mUpper3dSceneGracePasses;
+            }
             mUpper3dSceneActive.store(mCurrentUpper3dSceneSeen, std::memory_order_relaxed);
             mCurrentUpper3dSceneSeen = false;
             const uint32_t draws = mCurrentLowerTexturedDraws;
@@ -5687,13 +5693,19 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             }
             return false;
         }
-        // Keep bottom-band preview/status bars (top >= 150) compactly scaled
-        // through full-screen 3D flyover crossfades while a boot or file-select
-        // lower menu is active over a live 3D scene.
+        // Keep bottom-band preview/status bars (top >= 120) compactly scaled
+        // through full-screen 3D flyover crossfades and fade-in/out gaps while
+        // a boot or file-select lower menu is active or warming up.
+        const bool lowerMenuOrBootActive =
+            mLowerMenuShown.load(std::memory_order_relaxed) ||
+            mLowerAutoModalPending.load(std::memory_order_relaxed) ||
+            mLastLowerTexturedDraws.load(std::memory_order_relaxed) >= 10U;
+        const bool upper3dSceneRecent =
+            mCurrentUpper3dSceneSeen ||
+            mUpper3dSceneActive.load(std::memory_order_relaxed) ||
+            mUpper3dSceneGracePasses > 0U;
         const bool keepLowerMenuBottomBar =
-            mLowerMenuShown.load(std::memory_order_relaxed) &&
-            (mCurrentUpper3dSceneSeen || mUpper3dSceneActive.load(std::memory_order_relaxed)) &&
-            top >= 150.0F;
+            lowerMenuOrBootActive && upper3dSceneRecent && top >= 120.0F;
         if (!bandDialog && !keepLowerMenuBottomBar &&
             (mUpperDimScrimSeenThisPass ||
              mUpperPauseDimActive.load(std::memory_order_relaxed))) {
@@ -6277,6 +6289,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mSawUpper3dSceneDraw{false};
     std::atomic<bool> mUpper3dSceneActive{false};
     bool mCurrentUpper3dSceneSeen = false;
+    uint8_t mUpper3dSceneGracePasses = 0U;
     std::atomic<uint32_t> mEmptyLowerTransferStreak{0U};
     std::atomic<uint64_t> mHudTagEpoch{1U};
     uint64_t mSubmittedDrawOrdinal = 0U;

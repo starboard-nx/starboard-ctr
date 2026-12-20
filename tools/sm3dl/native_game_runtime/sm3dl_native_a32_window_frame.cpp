@@ -2221,7 +2221,7 @@ bool NativeA32WindowSession::RunFrame() {
           widescreenFilterStorage->UpperBottomDialogActive();
       const bool onBootOrAutoModal =
           ovShortcut.ModalOpen &&
-          (ovShortcut.BootPhase || ovShortcut.AutoModalActive) &&
+          ovShortcut.BootPhase &&
           !widescreenFilterStorage->LowerSubtitleStripActive();
       // Live 3D title scenes keep Upper3dSceneActive() true even when a lower-screen
       // prompt activates SubtitleStrip, whereas 2D cinema/prologue murals have
@@ -2287,6 +2287,7 @@ bool NativeA32WindowSession::RunFrame() {
       fpsCounterOn || abCycleVisible || settingsMenuOpen || miiPickerOpen ||
       gpuTimeOn ||
       ovGuiPre.ModalOpen ||
+      (centeredOverlayWasAutoModal && centeredOverlayOpenProgress > 0.01F) ||
       cornerBezelGuiNeeded ||
       quickTapPillGuiNeeded ||
       subtitleStripGuiNeeded ||
@@ -3728,12 +3729,25 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
     const auto ovPost = computeOverlayVisibility();
+    const bool autoModalWarmPost =
+        !ovPost.AutoModalActive || bottomScreenNonSkippedWarmFrames >= 2U;
+    const bool modalChromeVisible = ovPost.ModalOpen && autoModalWarmPost;
     const float animDt = static_cast<float>(std::clamp(presentationElapsedSeconds, 0.001, 0.05));
-    if (ovPost.ModalOpen && !settingsMenuOpen) {
+    if (modalChromeVisible && !settingsMenuOpen) {
       centeredOverlayOpenProgress =
           std::min(1.0F, centeredOverlayOpenProgress + animDt * 9.0F);
+      centeredOverlayWasAutoModal = ovPost.AutoModalActive;
+    } else if (!settingsMenuOpen && centeredOverlayWasAutoModal &&
+               centeredOverlayOpenProgress > 0.01F) {
+      centeredOverlayOpenProgress =
+          std::max(0.0F, centeredOverlayOpenProgress - animDt * 8.5F);
+      if (centeredOverlayOpenProgress <= 0.01F) {
+        centeredOverlayOpenProgress = 0.0F;
+        centeredOverlayWasAutoModal = false;
+      }
     } else {
       centeredOverlayOpenProgress = 0.0F;
+      centeredOverlayWasAutoModal = false;
     }
     if (ovPost.QuickTapRule != nullptr && !settingsMenuOpen) {
       bottomScreenOverlayTabs.QuickTapPillAlpha =
@@ -3742,7 +3756,7 @@ bool NativeA32WindowSession::RunFrame() {
       bottomScreenOverlayTabs.QuickTapPillAlpha = 0.0F;
     }
     if (guiFrameActive && !settingsMenuOpen) {
-      if (ovPost.ModalOpen) {
+      if (modalChromeVisible) {
         const uint8_t displayTabPost = bottomScreenOverlayTabs.DisplayActiveTab();
         const bool upperModalPanelNow =
             widescreenFilterStorage.has_value() &&
@@ -3813,6 +3827,9 @@ bool NativeA32WindowSession::RunFrame() {
               spec.SideCutoutCornerChamfer = mp.CutoutCornerChamfer;
             }
             Sm3dlNativeGame::SettingsMenuRuntime::DrawBottomScreenModalChrome(spec);
+            if (ovPost.AutoModalActive) {
+              lastAutoModalChromeSpec = spec;
+            }
             if (showMenuShortcutHint) {
               Sm3dlNativeGame::SettingsMenuRuntime::DrawMenuShortcutHint(
                   width, height, shortcutHintAlpha,
@@ -3876,6 +3893,14 @@ bool NativeA32WindowSession::RunFrame() {
             ovList->AddText(hintFont, hintSize, ImVec2(hx, hy), IM_COL32(242, 238, 224, 245), hintText);
           }
         }
+      } else if (centeredOverlayWasAutoModal && centeredOverlayOpenProgress > 0.01F &&
+                 titleProfile.OverlayStyledModalChrome) {
+        auto fadeSpec = lastAutoModalChromeSpec;
+        fadeSpec.WindowWidth = width;
+        fadeSpec.WindowHeight = height;
+        fadeSpec.OpenProgress = centeredOverlayOpenProgress;
+        fadeSpec.CursorActive = false;
+        Sm3dlNativeGame::SettingsMenuRuntime::DrawBottomScreenModalChrome(fadeSpec);
       } else if (ovPost.CornerVisible && titleProfile.OverlayStyledModalChrome) {
         const auto &mm =
             ovPost.AutoCornerCardActive && ovPost.AutoModeRule != nullptr
@@ -7045,12 +7070,6 @@ void NativeA32WindowSession::PresentVisualFrame(
         bottomScreenPictureInPictureVisible,
         bottomScreenAutoHiddenAfterBoot,
         Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn());
-    const bool skipUnframedSwitchModalFrame =
-        ovPresent.ModalOpen &&
-        titleProfile.OverlayStyledModalChrome &&
-        !guiFrameActiveThisFrame;
-    const bool presentModalNow =
-        ovPresent.ModalOpen && !skipUnframedSwitchModalFrame;
     const auto &titleNativeOverlay = StarboardCtr::GetTitleHooks().NativeOverlay;
     const auto titleOverlayRegions =
         Sm3dlNativeGame::SettingsMenuRuntime::TitleOverlayScreenRegions();
@@ -7069,6 +7088,21 @@ void NativeA32WindowSession::PresentVisualFrame(
     const bool bottomDisplayNeeded =
         ovPresent.ModalOpen || ovPresent.CornerVisible || titleOverlayWantsLowerScreen ||
         lowerOverlayPrewarm;
+    if (bottomDisplayNeeded) {
+      if (bottomScreenNonSkippedWarmFrames < 4U) {
+        ++bottomScreenNonSkippedWarmFrames;
+      }
+    } else {
+      bottomScreenNonSkippedWarmFrames = 0U;
+    }
+    const bool skipUnframedSwitchModalFrame =
+        ovPresent.ModalOpen &&
+        titleProfile.OverlayStyledModalChrome &&
+        !guiFrameActiveThisFrame;
+    const bool autoModalWarmPresent =
+        !ovPresent.AutoModalActive || bottomScreenNonSkippedWarmFrames >= 2U;
+    const bool presentModalNow =
+        ovPresent.ModalOpen && autoModalWarmPresent && !skipUnframedSwitchModalFrame;
     // The title's overlay keeps the lower screen's last picture
     // (TitleOverlayLowerPicture::Held).
     const bool holdLowerPicture =

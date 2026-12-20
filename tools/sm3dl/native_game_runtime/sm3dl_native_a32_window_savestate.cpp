@@ -685,7 +685,9 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     }
     bottomScreenOverlayTabs.Reset();
     bottomScreenCursorActive = false;
+    bottomScreenNonSkippedWarmFrames = 0U;
     centeredOverlayOpenProgress = 0.0F;
+    centeredOverlayWasAutoModal = false;
     if (titleProfile.BottomScreenPictureInPicture &&
         titleProfile.BottomScreenCenteredOverlay) {
       const int styleNow =

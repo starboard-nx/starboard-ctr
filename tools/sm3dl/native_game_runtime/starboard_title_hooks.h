@@ -183,6 +183,9 @@ struct SettingsMenuTheme {
     // Title-specific bitmap font styling (off by default for generic ports).
     bool UseMarioFontIcons = false;
     bool UseGameTitleFont = false;
+    // Keeps native title-overlay headings in crisp system body font unless a
+    // title explicitly opts in to bitmap title letters for overlay headings too.
+    bool UseGameOverlayTitleFont = false;
     bool PreferGameBodyFont = false;
     bool BoldGameBodyFont = false;
     bool TitleDropShadow = false;

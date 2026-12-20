@@ -128,18 +128,19 @@ bool DecodeNativeAlphaAtlas(uint8_t nativeFormat, uint16_t width, uint16_t heigh
 // Restores any individual glyphs or symbols that exist in the native 3DS
 // alpha/LA atlas but were left blank in a custom HD texture pack. Operates
 // strictly in memory on the decoded RGBA8 replacement; never alters pack files.
-void PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
+// Returns true when at least one missing glyph was restored.
+bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
                                   uint8_t nativeFormat, uint16_t nativeW, uint16_t nativeH,
                                   std::span<const uint8_t> nativeBytes, bool flipPngFiles) {
     if (hdRgba == nullptr || nativeW < 32U || nativeH < 32U || nativeBytes.empty() ||
         !IsAlphaAtlasNativeFormat(nativeFormat) || hdW < static_cast<uint32_t>(nativeW) * 2U ||
         hdH < static_cast<uint32_t>(nativeH) * 2U || (hdW % nativeW) != 0U || (hdH % nativeH) != 0U) {
-        return;
+        return false;
     }
     std::vector<uint8_t> nativeLum;
     std::vector<uint8_t> nativeAlpha;
     if (!DecodeNativeAlphaAtlas(nativeFormat, nativeW, nativeH, nativeBytes, nativeLum, nativeAlpha)) {
-        return;
+        return false;
     }
     const uint32_t sx = hdW / nativeW;
     const uint32_t sy = hdH / nativeH;
@@ -258,7 +259,7 @@ void PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
         }
     }
     if (!anyMissing) {
-        return;
+        return false;
     }
 
     const bool alphaOnlyFormat = (nativeFormat == 8U || nativeFormat == 11U);
@@ -326,6 +327,111 @@ void PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
             }
         }
     }
+    return true;
+}
+
+std::shared_ptr<AzaharTextureReplacement> ApplyDeferredAlphaAtlasPatch(
+    const AzaharTextureReplacement& base, uint8_t nativeFormat, uint16_t nativeW, uint16_t nativeH,
+    std::span<const uint8_t> nativeBytes) {
+    auto updated = std::make_shared<AzaharTextureReplacement>(base);
+    updated->PendingAlphaGlyphPatch = false;
+    if (base.Width == 0U || base.Height == 0U || nativeBytes.empty() ||
+        !IsAlphaAtlasNativeFormat(nativeFormat) || nativeW < 32U || nativeH < 32U ||
+        base.Width < static_cast<uint32_t>(nativeW) * 2U ||
+        base.Height < static_cast<uint32_t>(nativeH) * 2U ||
+        (base.Width % nativeW) != 0U || (base.Height % nativeH) != 0U) {
+        return updated;
+    }
+    const size_t pixelCount = static_cast<size_t>(base.Width) * base.Height;
+    std::vector<uint8_t> rgba(pixelCount * 4U, 0U);
+    if (base.Format == AzaharTexturePixelFormat::Rgba8) {
+        if (base.Rgba8 == nullptr || base.Rgba8->size() != rgba.size()) {
+            return updated;
+        }
+        std::memcpy(rgba.data(), base.Rgba8->data(), rgba.size());
+    } else {
+        const uint32_t bpp = base.BytesPerPixel();
+        if (base.CompactPixels == nullptr || base.CompactPixels->size() != pixelCount * bpp) {
+            return updated;
+        }
+        const uint8_t* src = base.CompactPixels->data();
+        for (size_t i = 0U; i < pixelCount; ++i) {
+            uint8_t* dst = rgba.data() + i * 4U;
+            switch (base.Format) {
+                case AzaharTexturePixelFormat::R8Alpha:
+                    dst[0] = 0U; dst[1] = 0U; dst[2] = 0U; dst[3] = src[i];
+                    break;
+                case AzaharTexturePixelFormat::R8WhiteAlpha:
+                    dst[0] = 255U; dst[1] = 255U; dst[2] = 255U; dst[3] = src[i];
+                    break;
+                case AzaharTexturePixelFormat::R8Luminance:
+                    dst[0] = src[i]; dst[1] = src[i]; dst[2] = src[i]; dst[3] = 255U;
+                    break;
+                case AzaharTexturePixelFormat::Rg8LuminanceAlpha:
+                    dst[0] = src[i * 2U]; dst[1] = src[i * 2U]; dst[2] = src[i * 2U]; dst[3] = src[i * 2U + 1U];
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    // Stored pixels are already in top-down orientation (FlipRows ran if !FlipPngFiles).
+    if (!PatchMissingAlphaAtlasGlyphs(rgba.data(), base.Width, base.Height, nativeFormat, nativeW, nativeH,
+                                      nativeBytes, true)) {
+        return updated;
+    }
+    const bool alphaOnlyNative = (nativeFormat == 8U || nativeFormat == 11U);
+    AzaharTexturePixelFormat pixelFormat = AzaharTexturePixelFormat::Rgba8;
+    std::shared_ptr<std::vector<uint8_t>> rgbaOut;
+    std::shared_ptr<std::vector<uint8_t>> compactOut;
+    if (base.CompactFormats) {
+        pixelFormat = ClassifyRgba8CompactFormat(std::span<const uint8_t>(rgba), alphaOnlyNative);
+    }
+    if (pixelFormat != AzaharTexturePixelFormat::Rgba8) {
+        compactOut = std::make_shared<std::vector<uint8_t>>();
+        CompactRgba8ToFormat(std::span<const uint8_t>(rgba), pixelFormat, *compactOut);
+    } else {
+        rgbaOut = std::make_shared<std::vector<uint8_t>>(std::move(rgba));
+    }
+    const uint32_t bpp = pixelFormat == AzaharTexturePixelFormat::Rgba8
+                             ? 4U
+                             : (pixelFormat == AzaharTexturePixelFormat::Rg8LuminanceAlpha ? 2U : 1U);
+    std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
+    std::shared_ptr<std::vector<std::vector<uint8_t>>> compactExtraMips;
+    if (base.GenerateMipmaps && (base.Width > 1U || base.Height > 1U)) {
+        constexpr uint32_t kMaxReplacementMipLevels = 12U;
+        auto mipsOut = std::make_shared<std::vector<std::vector<uint8_t>>>();
+        const uint8_t* prevData = pixelFormat == AzaharTexturePixelFormat::Rgba8 ? rgbaOut->data() : compactOut->data();
+        uint32_t prevW = base.Width;
+        uint32_t prevH = base.Height;
+        while ((prevW > 1U || prevH > 1U) && (1U + mipsOut->size()) < kMaxReplacementMipLevels) {
+            const uint32_t nextW = std::max<uint32_t>(1U, prevW >> 1U);
+            const uint32_t nextH = std::max<uint32_t>(1U, prevH >> 1U);
+            std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * bpp);
+            if (bpp == 4U) {
+                DownscaleRgba8Half(prevData, prevW, prevH, mip.data());
+            } else if (bpp == 2U) {
+                DownscaleRg8Half(prevData, prevW, prevH, mip.data());
+            } else {
+                DownscaleR8Half(prevData, prevW, prevH, mip.data());
+            }
+            mipsOut->push_back(std::move(mip));
+            prevData = mipsOut->back().data();
+            prevW = nextW;
+            prevH = nextH;
+        }
+        if (pixelFormat == AzaharTexturePixelFormat::Rgba8) {
+            extraMips = std::move(mipsOut);
+        } else {
+            compactExtraMips = std::move(mipsOut);
+        }
+    }
+    updated->Format = pixelFormat;
+    updated->Rgba8 = std::move(rgbaOut);
+    updated->ExtraMipsRgba8 = std::move(extraMips);
+    updated->CompactPixels = std::move(compactOut);
+    updated->CompactExtraMips = std::move(compactExtraMips);
+    return updated;
 }
 
 std::vector<uint8_t> MakeLegacyHashBytes(const AzaharTextureRequest& request) {
@@ -1554,6 +1660,9 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
 #endif
     replacement->Generation = generation;
     replacement->UseNewHash = indexed.UseNewHash;
+    replacement->PendingAlphaGlyphPatch = IsAlphaAtlasNativeFormat(nativeFormat) && nativeBytes.empty();
+    replacement->GenerateMipmaps = generateMipmaps;
+    replacement->CompactFormats = compactFormats;
     replacement->Rgba8 = std::move(pixels);
     replacement->ExtraMipsRgba8 = std::move(extraMips);
     replacement->CompactPixels = std::move(compactPixels);
@@ -2488,7 +2597,6 @@ class AzaharTexturePackRuntime::Impl {
         const IndexedTexture& chosenTexture = *chosen.Indexed;
         if (mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire) &&
             !mPrewarmCachePath.empty() &&
-            !IsAlphaAtlasNativeFormat(request.NativeFormat) &&
             mObservedBootPrewarm.size() < kMaxBootPrewarmEntries) {
             bool alreadySeen = false;
             for (const BootPrewarmEntry& existing : mObservedBootPrewarm) {
@@ -2562,6 +2670,25 @@ class AzaharTexturePackRuntime::Impl {
             mIdle.wait_until(lock, deadline, [&] {
                 return mStopping || mGeneration != generation || !mPendingLoadGenerations.contains(lookupHash);
             });
+        }
+        if (const auto readyIt = mReplacementCache.find(lookupHash);
+            readyIt != mReplacementCache.end() && readyIt->second != nullptr &&
+            readyIt->second->PendingAlphaGlyphPatch && request.MipLevel == 0U &&
+            !request.NativeBytes.empty() && IsAlphaAtlasNativeFormat(request.NativeFormat)) {
+            const auto base = readyIt->second;
+            const uint8_t nativeFmt = request.NativeFormat;
+            const uint16_t nativeW = request.Width;
+            const uint16_t nativeH = request.Height;
+            const std::vector<uint8_t> nativeCopy(request.NativeBytes.begin(), request.NativeBytes.end());
+            lock.unlock();
+            auto patched = ApplyDeferredAlphaAtlasPatch(*base, nativeFmt, nativeW, nativeH, nativeCopy);
+            lock.lock();
+            if (mGeneration == generation) {
+                if (const auto cur = mReplacementCache.find(lookupHash);
+                    cur != mReplacementCache.end() && cur->second == base) {
+                    cur->second = std::move(patched);
+                }
+            }
         }
         return PollLocked(lookupHash);
     }
@@ -3034,9 +3161,6 @@ class AzaharTexturePackRuntime::Impl {
                     if (!merged.empty()) {
                         mSavedBootPrewarm = prewarmEntries;
                         for (const BootPrewarmEntry& e : merged) {
-                            if (IsAlphaAtlasNativeFormat(e.NativeFormat)) {
-                                continue;
-                            }
                             const IndexedTexture* foundTex = nullptr;
                             if (e.UseNewHash) {
                                 if (const auto it = mModernIndex.find(e.Hash); it != mModernIndex.end()) {

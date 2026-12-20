@@ -306,7 +306,11 @@ public:
                              uint32_t swapchainImages,
                              double gpuAcquireWaitMs,
                              double gpuBusyMs) noexcept {
-    if (!anchored || source == VsyncClockSource::None ||
+    // Only drain an Acquire-clock backlog: DisplayEvent hardware vsync
+    // already locks presentation to the display refresh, and healthy 2-deep
+    // pipelining on high-scale docked frames naturally shows 2-10 ms GPU
+    // acquire-fence waits with zero CPU stall.
+    if (!anchored || source != VsyncClockSource::Acquire ||
         swapchainImages < 3U) {
       mStreak = 0U;
       mCooldown = 0U;

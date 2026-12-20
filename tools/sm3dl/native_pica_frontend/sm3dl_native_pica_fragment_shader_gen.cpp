@@ -503,7 +503,7 @@ uint64_t ComputeSm3dlPicaFragmentShaderStateKey(
     key = HashWord(key, static_cast<uint32_t>(mode));
     if (Sm3dlPicaFragmentDepthIsRasterDepth(state, mode))
         key = HashWord(key, 0x5A524153U);
-    key = HashWord(key, packet.Registers[0x08FU]);
+    key = HashWord(key, packet.Registers[0x08FU] & 1U);
     const bool lightingEnabled = Sm3dlPicaFragmentLightingEnabled(packet);
     if (lightingEnabled) {
         const uint64_t lightingKey =
@@ -511,7 +511,7 @@ uint64_t ComputeSm3dlPicaFragmentShaderStateKey(
         key = HashWord(key, static_cast<uint32_t>(lightingKey));
         key = HashWord(key, static_cast<uint32_t>(lightingKey >> 32U));
     }
-    key = HashWord(key, packet.Registers[0x0E0U]);
+    key = HashWord(key, packet.Registers[0x0E0U] & 0x0001FF07U);
     key = HashWord(key, packet.Registers[0x104U] & 0x71U);
     key = HashWord(key, packet.Registers[0x100U] & 3U);
     for (uint16_t base : kTevStageRegisters) {

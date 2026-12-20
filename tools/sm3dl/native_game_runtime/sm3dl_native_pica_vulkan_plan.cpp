@@ -1152,10 +1152,13 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         const uint32_t* page14 = packet.Registers.PageData(0x1C0U >> 5U);
 
         const uint32_t reg080 = page4[0x080U & 31U];
+        const uint32_t reg08F = page4[0x08FU & 31U] & 1U;
+        const uint32_t reg1C6 = page14[0x1C6U & 31U];
+        const bool lightingEnabled = (reg08F != 0U) && ((reg1C6 & 1U) == 0U);
         key.StateFlags = flags;
         key.Reg080 = reg080;
-        key.Reg08F = page4[0x08FU & 31U];
-        key.Reg0E0 = page7[0x0E0U & 31U];
+        key.Reg08F = reg08F;
+        key.Reg0E0 = page7[0x0E0U & 31U] & 0x0001FF07U;
         key.Reg100Low = page8[0x100U & 31U] & 3U;
         key.Reg104Mask = page8[0x104U & 31U] & 0x71U;
 
@@ -1173,20 +1176,53 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             key.TevWords[(4U + s) * 4U + 2U] = page7[base + 2U];
             key.TevWords[(4U + s) * 4U + 3U] = page7[base + 4U];
         }
-        key.LightingWords[0] = page14[0x1C2U & 31U];
-        key.LightingWords[1] = page14[0x1C3U & 31U];
-        key.LightingWords[2] = page14[0x1C4U & 31U];
-        key.LightingWords[3] = page14[0x1C6U & 31U];
-        key.LightingWords[4] = page14[0x1D0U & 31U];
-        key.LightingWords[5] = page14[0x1D1U & 31U];
-        key.LightingWords[6] = page14[0x1D2U & 31U];
-        key.LightingWords[7] = page14[0x1D9U & 31U];
-        for (size_t pageIdx = 0; pageIdx < 4U; ++pageIdx) {
-            const uint32_t* lPage = packet.Registers.PageData((0x140U >> 5U) + pageIdx);
-            key.LightingWords[8U + pageIdx * 2U + 0U] = lPage[0x09U];
-            key.LightingWords[8U + pageIdx * 2U + 1U] = lPage[0x19U];
+        key.LightingWords.fill(0U);
+        if (lightingEnabled) {
+            const uint32_t reg1C2 = page14[0x1C2U & 31U];
+            const uint32_t reg1D9 = page14[0x1D9U & 31U];
+            key.LightingWords[0] = reg1C2;
+            key.LightingWords[1] = page14[0x1C3U & 31U];
+            key.LightingWords[2] = page14[0x1C4U & 31U];
+            key.LightingWords[3] = reg1C6;
+            key.LightingWords[4] = page14[0x1D0U & 31U];
+            key.LightingWords[5] = page14[0x1D1U & 31U];
+            key.LightingWords[6] = page14[0x1D2U & 31U];
+            key.LightingWords[7] = reg1D9;
+            const uint32_t numLights = std::min<uint32_t>((reg1C2 & 7U) + 1U, 8U);
+            uint8_t activeLightMask = 0U;
+            for (uint32_t slot = 0U; slot < numLights; ++slot) {
+                const uint32_t idx = (reg1D9 >> (slot * 4U)) & 7U;
+                activeLightMask |= static_cast<uint8_t>(1U << idx);
+            }
+            for (size_t pageIdx = 0; pageIdx < 4U; ++pageIdx) {
+                const bool need0 = (activeLightMask & (1U << (pageIdx * 2U))) != 0U;
+                const bool need1 = (activeLightMask & (1U << (pageIdx * 2U + 1U))) != 0U;
+                if (!need0 && !need1) {
+                    continue;
+                }
+                const uint32_t* lPage = packet.Registers.PageData((0x140U >> 5U) + pageIdx);
+                if (need0) {
+                    key.LightingWords[8U + pageIdx * 2U + 0U] = lPage[0x09U];
+                }
+                if (need1) {
+                    key.LightingWords[8U + pageIdx * 2U + 1U] = lPage[0x19U];
+                }
+            }
         }
+        bool procTexReferenced = false;
         if ((reg080 & (1U << 10U)) != 0U) {
+            bool shadowProcTexReferenced = false;
+            if (lightingEnabled) {
+                const auto& lighting =
+                    Fast::Sm3dl::DecodePicaFragmentLighting(packet.Registers);
+                shadowProcTexReferenced =
+                    lighting.ShadowFactorEnabled && lighting.ShadowTextureUnit == 3U;
+            }
+            procTexReferenced =
+                Sm3dlPicaReferencesProceduralTexture(packet) ||
+                shadowProcTexReferenced;
+        }
+        if (procTexReferenced) {
             std::memcpy(key.ProcTexWords.data(), page5 + (0x0A8U & 31U),
                         6U * sizeof(uint32_t));
             key.ProcTexWords[6] = 0U;

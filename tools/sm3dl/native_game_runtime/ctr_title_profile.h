@@ -307,7 +307,7 @@ struct CtrTitleProfile {
                    (Action == UpperHudAction::Suppress || Scale > 0.0F);
         }
     };
-    static constexpr size_t kMaxUpperHudRegions = 12U;
+    static constexpr size_t kMaxUpperHudRegions = 16U;
     std::array<UpperHudRegion, kMaxUpperHudRegions> UpperHudRegions{};
     uint8_t UpperHudRegionCount = 0U;
     [[nodiscard]] constexpr bool HasUpperHudRegions() const noexcept {

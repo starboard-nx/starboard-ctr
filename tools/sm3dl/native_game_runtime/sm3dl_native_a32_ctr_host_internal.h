@@ -758,14 +758,15 @@ struct CtrRomFsBlockCache {
     static constexpr size_t kBlockShift = 16U;
     static constexpr size_t kBlockBytes = size_t{1U} << kBlockShift; // 64 KiB aligned blocks
 #if defined(__SWITCH__)
-    static constexpr size_t kMaxCachedBlocks = 1024U; // 64 MiB RAM read-ahead + reuse cache
-    static constexpr size_t kMinMissReadBlocks = 2U;  // 128 KiB cold read grabs sibling RomFS archives
+    static constexpr size_t kMaxCachedBlocks = 2048U; // 128 MiB RAM read-ahead + reuse cache
+    static constexpr size_t kMinMissReadBlocks = 4U;  // 256 KiB cold read grabs sibling RomFS archives
+    static constexpr size_t kMaxReadAheadBlocks = 8U; // up to 512 KiB sequential read-ahead
 #else
     static constexpr size_t kMaxCachedBlocks = 64U; // 4 MiB cache on desktop/tests
     static constexpr size_t kMinMissReadBlocks = 1U;
+    static constexpr size_t kMaxReadAheadBlocks = 4U; // up to 256 KiB sequential read-ahead
 #endif
     static constexpr size_t kMaxCoalescedBlocks = 16U; // up to 1 MiB per coalesced read
-    static constexpr size_t kMaxReadAheadBlocks = 4U;  // up to 256 KiB sequential read-ahead
 
     explicit CtrRomFsBlockCache(std::filesystem::path path)
         : Path(std::move(path)) {}
@@ -846,6 +847,7 @@ struct CtrRomFsBlockCache {
                 return false;
             }
         }
+        const uint64_t totalFileBlocks = (fileSize + kBlockBytes - 1U) >> kBlockShift;
         const uint64_t firstBlock = offset >> kBlockShift;
         const uint64_t lastBlock = (offset + size - 1U) >> kBlockShift;
         uint64_t block = firstBlock;
@@ -859,6 +861,13 @@ struct CtrRomFsBlockCache {
                 while (runCount < kMaxCoalescedBlocks && block + runCount <= lastBlock &&
                        !BlockIndexToSlot.contains(block + runCount)) {
                     ++runCount;
+                }
+                if (runCount > 0U && runCount < kMinMissReadBlocks) {
+                    const size_t minRun = std::min(kMinMissReadBlocks, kMaxCoalescedBlocks);
+                    while (runCount < minRun && block + runCount < totalFileBlocks &&
+                           !BlockIndexToSlot.contains(block + runCount)) {
+                        ++runCount;
+                    }
                 }
             }
             if (runCount == 0U) {

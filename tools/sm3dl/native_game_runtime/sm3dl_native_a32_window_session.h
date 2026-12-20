@@ -22,6 +22,7 @@
 #include "sm3dl_savestate_library.h"
 #include "sm3dl_savestate_panel.h"
 #include "sm3dl_savestate_settings.h"
+#include "sm3dl_native_settings_menu_runtime.h"
 #ifdef SM3DL_WHOLE_AOT_PRODUCT_MODE
 #include "sm3dl_native_crash_diagnostics.h"
 #endif
@@ -886,6 +887,7 @@ private:
   bool bottomScreenAutoHiddenAfterBoot = false;
   bool bottomScreenBootMenuOpened = false;
   uint32_t bottomScreenBootMenuReadyFrames = 0U;
+  uint32_t bottomScreenNonSkippedWarmFrames = 0U;
   bool bottomScreenManualToggled = false;
   int bottomScreenStyleLast = -1;
   Sm3dlNativeGame::CtrCenteredOverlayTabController bottomScreenOverlayTabs{};
@@ -908,6 +910,8 @@ private:
   float bottomScreenCursorX = 160.0F;
   float bottomScreenCursorY = 120.0F;
   float centeredOverlayOpenProgress = 0.0F;
+  bool centeredOverlayWasAutoModal = false;
+  Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenModalChromeSpec lastAutoModalChromeSpec{};
   bool guiFrameActiveThisFrame = false;
   bool automatedStateSaved = false;
   bool automatedStateSaveFailed = false;

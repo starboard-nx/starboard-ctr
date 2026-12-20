@@ -4918,25 +4918,34 @@ void DrawMenu(State& state, float width, float height) {
     // --- Left Navigation Rail ---
     const float railPadX = std::round(sidebarW * 0.085F);
     if (hasTabs) {
-        // Title ("SETTINGS") centred cleanly inside the rail header.
-        const char* title = "SETTINGS";
+        // Title ("Settings") centred cleanly inside the rail header.
+        const char* title = "Settings";
         ImFont* titleFont = (theme.UseGameTitleFont && fonts.Title != nullptr)
                                 ? fonts.Title
                                 : (fonts.Body != nullptr ? fonts.Body : fonts.Title);
-        const float baseTitleSz = std::round(height * (titleFont == fonts.Body ? 0.036F : 0.044F));
-        const float maxTitleW = std::max(40.0F, sidebarW - railPadX * 2.1F);
+        const bool usingGameTitle = (titleFont != nullptr && titleFont == fonts.Title && fonts.Title != fonts.Body);
+        const float baseTitleSz = std::round(height * (usingGameTitle ? 0.042F : 0.036F));
+        const float maxTitleW = std::max(40.0F, sidebarW - railPadX * 2.2F);
         const float rawTitleW = TextWidth(titleFont, baseTitleSz, title);
         const float titleSize =
             rawTitleW > maxTitleW ? std::max(14.0F, std::floor(baseTitleSz * (maxTitleW / rawTitleW))) : baseTitleSz;
         const float titleW = TextWidth(titleFont, titleSize, title);
         const ImVec2 titlePos(std::round(panelMin.x + (sidebarW - titleW) * 0.5F),
-                              std::round(panelMin.y + (headerH - titleSize) * 0.50F));
+                              std::round(panelMin.y + (headerH - titleSize) * 0.48F));
         if (theme.TitleDropShadow) {
             const float drop = std::max(1.5F, std::round(titleSize * 0.055F));
             DrawText(list, titleFont, titleSize, ImVec2(titlePos.x + drop, titlePos.y + drop),
-                     IM_COL32(0, 0, 0, 155), title);
+                     IM_COL32(0, 0, 0, 175), title);
         }
         DrawText(list, titleFont, titleSize, titlePos, titleFont != nullptr ? kTitleText : kSidebarText, title);
+        if (usingGameTitle) {
+            // Subtle accent underline anchors the title lettering inside the rail header.
+            const float ruleW = std::min(sidebarW - railPadX * 2.4F, titleW * 0.92F);
+            const float ruleX = std::round(panelMin.x + (sidebarW - ruleW) * 0.5F);
+            const float ruleY = std::round(std::min(headerEndY - 6.0F, titlePos.y + titleSize + 5.0F));
+            const ImU32 ruleCol = ScaleAlpha(kSelectRim, 0.72F);
+            list->AddRectFilled(ImVec2(ruleX, ruleY), ImVec2(ruleX + ruleW, ruleY + 2.0F), ruleCol, 1.0F);
+        }
 
         // Vertical category items with custom crisp vector icons.
         const float railBodyTop = headerEndY + listPadY;
@@ -8900,7 +8909,7 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
     // the sharp body face drawn as a heading.
     [[nodiscard]] bool HeadingInBodyFont(StarboardCtr::TitleOverlayFont font) const {
         return font == StarboardCtr::TitleOverlayFont::Title && mState.Fonts.Body != nullptr &&
-               !StarboardCtr::GetTitleHooks().MenuTheme.UseGameTitleFont;
+               !StarboardCtr::GetTitleHooks().MenuTheme.UseGameOverlayTitleFont;
     }
     [[nodiscard]] static float HeadingShift(float size) { return std::max(1.0F, std::round(size * 0.04F)); }
 
