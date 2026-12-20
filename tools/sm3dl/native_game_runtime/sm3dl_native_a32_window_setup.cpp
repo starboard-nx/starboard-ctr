@@ -276,6 +276,8 @@ void NativeA32WindowSession::Setup() {
   titleProfile = titleHooks.SelectProfile != nullptr
                      ? titleHooks.SelectProfile(manifest->TitleId)
                      : Sm3dlNativeGame::SelectCtrTitleProfile(manifest->TitleId);
+  Ship::ConnectedPhysicalDeviceManager::SetSwitchCrossedShoulders(
+      titleProfile.ZlZrAsShoulders);
   genericTitle = !titleProfile.LegacyGuestHooks;
   gForegroundSpinSlices = titleProfile.ForegroundSpinSlices;
 #if defined(__SWITCH__)

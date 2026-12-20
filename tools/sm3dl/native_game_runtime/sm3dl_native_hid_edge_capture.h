@@ -240,9 +240,11 @@ struct FifoEdgeCursor {
 
 // Maps Switch libnx HidNpadButton physical bit positions (bits 0..15) into the
 // ThreeDsRecomp::Input::GamepadButton bitmask (0..16, matching SDL2's label-order
-// Switch controller mapping registered in ConnectedPhysicalDeviceManager.cpp,
-// including crossed L/R <-> ZL/ZR shoulders).
-[[nodiscard]] constexpr uint32_t MapSwitchNpadButtonsToGamepadMask(uint64_t npadButtons) noexcept {
+// Switch controller mapping registered in ConnectedPhysicalDeviceManager.cpp).
+// When crossShoulders is true, physical L/R map to Triggers and ZL/ZR to Shoulders;
+// when false, L/R map to Shoulders and ZL/ZR to Triggers 1:1 by label.
+[[nodiscard]] constexpr uint32_t MapSwitchNpadButtonsToGamepadMask(
+    uint64_t npadButtons, bool crossShoulders = true) noexcept {
     // libnx HidNpadButton bits 0..15:
     //   0=A, 1=B, 2=X, 3=Y, 4=StickL, 5=StickR, 6=L, 7=R,
     //   8=ZL, 9=ZR, 10=Plus, 11=Minus, 12=Left, 13=Up, 14=Right, 15=Down.
@@ -257,10 +259,17 @@ struct FifoEdgeCursor {
     if ((npadButtons & (uint64_t{1U} << 3U)) != 0U) mask |= (uint32_t{1U} << 3U);   // Y -> Y
     if ((npadButtons & (uint64_t{1U} << 4U)) != 0U) mask |= (uint32_t{1U} << 7U);   // StickL -> LeftStick
     if ((npadButtons & (uint64_t{1U} << 5U)) != 0U) mask |= (uint32_t{1U} << 8U);   // StickR -> RightStick
-    if ((npadButtons & (uint64_t{1U} << 6U)) != 0U) mask |= (uint32_t{1U} << 15U);  // L -> LeftTrigger
-    if ((npadButtons & (uint64_t{1U} << 7U)) != 0U) mask |= (uint32_t{1U} << 16U);  // R -> RightTrigger
-    if ((npadButtons & (uint64_t{1U} << 8U)) != 0U) mask |= (uint32_t{1U} << 9U);   // ZL -> LeftShoulder
-    if ((npadButtons & (uint64_t{1U} << 9U)) != 0U) mask |= (uint32_t{1U} << 10U);  // ZR -> RightShoulder
+    if (crossShoulders) {
+        if ((npadButtons & (uint64_t{1U} << 6U)) != 0U) mask |= (uint32_t{1U} << 15U);  // L -> LeftTrigger
+        if ((npadButtons & (uint64_t{1U} << 7U)) != 0U) mask |= (uint32_t{1U} << 16U);  // R -> RightTrigger
+        if ((npadButtons & (uint64_t{1U} << 8U)) != 0U) mask |= (uint32_t{1U} << 9U);   // ZL -> LeftShoulder
+        if ((npadButtons & (uint64_t{1U} << 9U)) != 0U) mask |= (uint32_t{1U} << 10U);  // ZR -> RightShoulder
+    } else {
+        if ((npadButtons & (uint64_t{1U} << 6U)) != 0U) mask |= (uint32_t{1U} << 9U);   // L -> LeftShoulder
+        if ((npadButtons & (uint64_t{1U} << 7U)) != 0U) mask |= (uint32_t{1U} << 10U);  // R -> RightShoulder
+        if ((npadButtons & (uint64_t{1U} << 8U)) != 0U) mask |= (uint32_t{1U} << 15U);  // ZL -> LeftTrigger
+        if ((npadButtons & (uint64_t{1U} << 9U)) != 0U) mask |= (uint32_t{1U} << 16U);  // ZR -> RightTrigger
+    }
     if ((npadButtons & (uint64_t{1U} << 10U)) != 0U) mask |= (uint32_t{1U} << 6U);  // Plus -> Start
     if ((npadButtons & (uint64_t{1U} << 11U)) != 0U) mask |= (uint32_t{1U} << 4U);  // Minus -> Back
     if ((npadButtons & (uint64_t{1U} << 12U)) != 0U) mask |= (uint32_t{1U} << 13U); // Left -> DpadLeft

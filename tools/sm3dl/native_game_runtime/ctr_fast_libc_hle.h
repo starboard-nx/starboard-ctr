@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <span>
 
@@ -107,6 +108,11 @@ struct CtrFastLibcFunctions {
     uint32_t ThumbWcslenPc = 0U;                // Thumb wcslen(s) (UTF-16)
     uint32_t ThumbWcsncmpPc = 0U;               // Thumb wcsncmp(a, b, n) (UTF-16)
     uint32_t ThumbPtrNullOrZeroPc = 0U;         // Thumb null-or-zero pointer guard
+    uint32_t ThumbVsnprintfPc = 0U;             // Thumb vsnprintf(dst, n, fmt, ap)
+    uint32_t ThumbVswprintfPc = 0U;             // Thumb vswprintf(dst, n, fmt, ap)
+    uint32_t ThumbMbrlenPc = 0U;                // Thumb mbrlen(s, n, ps)
+    uint32_t ThumbMbrtowcPc = 0U;               // Thumb mbrtowc(pwc, s, n, ps)
+    uint32_t ThumbLcCtypePtrAddr = 0U;          // Guest pointer slot to active RVCT _lc_ctype table
 
     [[nodiscard]] bool Any() const noexcept {
         return MemcpyPc != 0U || MemcpyV6Pc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
@@ -129,7 +135,9 @@ struct CtrFastLibcFunctions {
                CritSecEnterPc != 0U || CritSecEnterOffset16Pc != 0U || CritSecLeavePc != 0U ||
                CxaGuardAcquirePc != 0U || AeabiVecCtorNoCookieNoDtorPc != 0U ||
                AeabiVecDtorPc != 0U || ThumbMemcmpPc != 0U || ThumbWcslenPc != 0U ||
-               ThumbWcsncmpPc != 0U || ThumbPtrNullOrZeroPc != 0U;
+               ThumbWcsncmpPc != 0U || ThumbPtrNullOrZeroPc != 0U ||
+               ThumbVsnprintfPc != 0U || ThumbVswprintfPc != 0U ||
+               ThumbMbrlenPc != 0U || ThumbMbrtowcPc != 0U;
     }
 
     [[nodiscard]] size_t Count() const noexcept {
@@ -192,6 +200,10 @@ struct CtrFastLibcFunctions {
         n += (ThumbWcslenPc != 0U) ? 1U : 0U;
         n += (ThumbWcsncmpPc != 0U) ? 1U : 0U;
         n += (ThumbPtrNullOrZeroPc != 0U) ? 1U : 0U;
+        n += (ThumbVsnprintfPc != 0U) ? 1U : 0U;
+        n += (ThumbVswprintfPc != 0U) ? 1U : 0U;
+        n += (ThumbMbrlenPc != 0U) ? 1U : 0U;
+        n += (ThumbMbrtowcPc != 0U) ? 1U : 0U;
         return n;
     }
 };
@@ -224,6 +236,20 @@ inline uint32_t DecodeArmBranchTarget(uint32_t pc, uint32_t word) noexcept {
         imm |= static_cast<int32_t>(0xFF000000U);
     }
     return pc + 8U + static_cast<uint32_t>(imm << 2);
+}
+
+inline uint32_t DecodeThumbBlTarget(uint32_t pc, uint16_t h1, uint16_t h2, bool& outIsBlx) noexcept {
+    int32_t offHi = static_cast<int32_t>(h1 & 0x07FFU);
+    if ((offHi & 0x0400) != 0) {
+        offHi -= 0x0800;
+    }
+    const uint32_t offLo = static_cast<uint32_t>(h2 & 0x07FFU);
+    outIsBlx = (h2 & 0xF800U) == 0xE800U;
+    uint32_t target = pc + 4U + static_cast<uint32_t>(offHi << 12) + (offLo << 1);
+    if (outIsBlx) {
+        target &= ~3U;
+    }
+    return target;
 }
 
 } // namespace detail
@@ -1065,6 +1091,94 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             out.ThumbMemcmpPc = baseAddress + static_cast<uint32_t>(h * 2U);
             continue;
         }
+        // Standard RVCT/ARMCC Thumb vsnprintf(dst, size, fmt, ap):
+        //   push {r2-r6, lr}; movs r5,r2; movs r4,r1; movs r2,r3; cmp r1,#0;
+        //   str r0,[sp,#0]; beq +2; adds r0,r0,r4; subs r0,r0,#1; ... pop {r2-r6, pc}
+        if (out.ThumbVsnprintfPc == 0U && h0 == 0xB57CU && h + 25U <= nHalfs &&
+            H(h + 1U) == 0x0015U && H(h + 2U) == 0x000CU && H(h + 3U) == 0x001AU &&
+            H(h + 4U) == 0x2900U && H(h + 5U) == 0x9000U && H(h + 6U) == 0xD001U &&
+            H(h + 7U) == 0x1900U && H(h + 8U) == 0x1E40U && H(h + 10U) == 0x447BU &&
+            H(h + 11U) == 0x4669U && H(h + 12U) == 0x9001U && H(h + 13U) == 0x0028U &&
+            H(h + 23U) == 0x0028U && H(h + 24U) == 0xBD7CU) {
+            out.ThumbVsnprintfPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
+        }
+        // Standard RVCT/ARMCC Thumb vswprintf(dst, count, fmt, ap):
+        //   push {r2-r6, lr}; movs r5,r2; movs r4,r1; movs r2,r3; cmp r1,#0;
+        //   str r0,[sp,#0]; beq +4; lsls r1,r4,#1; adds r0,r1,r0; subs r0,r0,#2; ...
+        if (out.ThumbVswprintfPc == 0U && h0 == 0xB57CU && h + 34U <= nHalfs &&
+            H(h + 1U) == 0x0015U && H(h + 2U) == 0x000CU && H(h + 3U) == 0x001AU &&
+            H(h + 4U) == 0x2900U && H(h + 5U) == 0x9000U && H(h + 6U) == 0xD002U &&
+            H(h + 7U) == 0x0061U && H(h + 8U) == 0x1808U && H(h + 9U) == 0x1E80U &&
+            H(h + 11U) == 0x447BU && H(h + 12U) == 0x4669U && H(h + 13U) == 0x9001U &&
+            H(h + 14U) == 0x0028U && H(h + 31U) == 0xBD7CU && H(h + 33U) == 0xBD7CU) {
+            out.ThumbVswprintfPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
+        }
+        // Standard RVCT/ARMCC Thumb mbrlen(s, n, ps) -> tail calls mbrtowc(NULL, s, n, ps).
+        if (out.ThumbMbrlenPc == 0U && h0 == 0xB570U && h + 15U <= nHalfs &&
+            H(h + 1U) == 0x0004U && H(h + 2U) == 0x000DU && H(h + 3U) == 0x0010U &&
+            H(h + 4U) == 0xD102U && H(h + 5U) == 0x2104U && H(h + 8U) == 0x0003U &&
+            H(h + 9U) == 0x002AU && H(h + 10U) == 0x0021U && H(h + 11U) == 0x2000U &&
+            (H(h + 12U) & 0xF800U) == 0xF000U && (H(h + 13U) & 0xF800U) == 0xF800U &&
+            H(h + 14U) == 0xBD70U) {
+            out.ThumbMbrlenPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
+        }
+        // Standard RVCT/ARMCC Thumb mbrtowc(pwc, s, n, ps):
+        // Follow its internal single-byte locale helper -> __rt_lc_ctype_ptr -> locale base
+        // to discover the guest _lc_ctype pointer slot dynamically with zero hardcoded addresses.
+        if (out.ThumbMbrtowcPc == 0U && h0 == 0xB5FFU && h + 46U <= nHalfs &&
+            H(h + 1U) == 0x000CU && H(h + 2U) == 0x0017U && H(h + 3U) == 0x2600U &&
+            H(h + 4U) == 0x2900U && H(h + 5U) == 0xB081U && H(h + 6U) == 0xD103U &&
+            H(h + 7U) == 0x2000U && H(h + 8U) == 0x2701U && H(h + 10U) == 0x9001U &&
+            H(h + 11U) == 0x9804U && H(h + 12U) == 0x2800U && H(h + 19U) == 0x7821U &&
+            H(h + 20U) == 0x4668U && H(h + 21U) == 0x9A04U && H(h + 22U) == 0x1C64U &&
+            (H(h + 23U) & 0xF800U) == 0xF000U && (H(h + 24U) & 0xF800U) == 0xF800U &&
+            H(h + 25U) == 0x0005U && H(h + 26U) == 0x1C76U && H(h + 27U) == 0x1C40U &&
+            H(h + 29U) == 0x1CADU) {
+            const uint32_t mbrPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            bool blxHelper = false;
+            const uint32_t helperPc =
+                detail::DecodeThumbBlTarget(mbrPc + 46U, H(h + 23U), H(h + 24U), blxHelper);
+            if (!blxHelper && helperPc >= baseAddress &&
+                static_cast<size_t>(helperPc - baseAddress) + 36U <= codeBytes.size()) {
+                const size_t hh = static_cast<size_t>(helperPc - baseAddress) / 2U;
+                if (H(hh) == 0xB570U && H(hh + 1U) == 0x0005U && H(hh + 2U) == 0x000CU &&
+                    H(hh + 3U) == 0x0016U && (H(hh + 4U) & 0xF800U) == 0xF000U &&
+                    (H(hh + 5U) & 0xF800U) == 0xE800U && H(hh + 6U) == 0x6803U &&
+                    H(hh + 7U) == 0x20FFU && H(hh + 8U) == 0x3002U && H(hh + 9U) == 0x5CC0U &&
+                    H(hh + 10U) == 0x2801U && H(hh + 11U) == 0xD005U && H(hh + 12U) == 0x5D18U &&
+                    H(hh + 13U) == 0x2800U && H(hh + 14U) == 0xD00DU && H(hh + 15U) == 0x2001U &&
+                    H(hh + 16U) == 0x802CU && H(hh + 17U) == 0xBD70U) {
+                    bool blxLc = false;
+                    const uint32_t lcFnPc =
+                        detail::DecodeThumbBlTarget(helperPc + 8U, H(hh + 4U), H(hh + 5U), blxLc);
+                    if (blxLc && lcFnPc >= baseAddress && (lcFnPc & 3U) == 0U &&
+                        static_cast<size_t>(lcFnPc - baseAddress) + 16U <= codeBytes.size()) {
+                        const size_t li = static_cast<size_t>(lcFnPc - baseAddress) / 4U;
+                        const uint32_t lw0 = W(li);
+                        const uint32_t lw1 = W(li + 1U);
+                        const uint32_t lw2 = W(li + 2U);
+                        const uint32_t lw3 = W(li + 3U);
+                        if (lw0 == 0xE92D4010U && (lw1 & 0xFF000000U) == 0xEB000000U &&
+                            (lw2 & 0xFFFFF000U) == 0xE2900000U && lw3 == 0xE8BD8010U) {
+                            const uint32_t rtLocalePc =
+                                detail::DecodeArmBranchTarget(lcFnPc + 4U, lw1);
+                            if (rtLocalePc >= baseAddress && (rtLocalePc & 3U) == 0U &&
+                                static_cast<size_t>(rtLocalePc - baseAddress) + 12U <= codeBytes.size()) {
+                                const size_t ri = static_cast<size_t>(rtLocalePc - baseAddress) / 4U;
+                                if (W(ri) == 0xE59F0000U && W(ri + 1U) == 0xE12FFF1EU) {
+                                    out.ThumbMbrtowcPc = mbrPc;
+                                    out.ThumbLcCtypePtrAddr = W(ri + 2U) + (lw2 & 0xFFU);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1738,18 +1852,33 @@ struct CtrFastThumbTargets {
     uint32_t CxaGuardAcquirePc = 0U;
     uint32_t AeabiVecCtorNoCookieNoDtorPc = 0U;
     uint32_t AeabiVecDtorPc = 0U;
+    uint32_t ThumbVsnprintfPc = 0U;
+    uint32_t ThumbVswprintfPc = 0U;
+    uint32_t ThumbMbrlenPc = 0U;
+    uint32_t ThumbMbrtowcPc = 0U;
+    uint32_t ThumbLcCtypePtrAddr = 0U;
 };
 
 namespace detail {
 inline std::atomic<uint32_t> gCtrFastCxaGuardAcquirePc{0U};
 inline std::atomic<uint32_t> gCtrFastAeabiVecCtorPc{0U};
 inline std::atomic<uint32_t> gCtrFastAeabiVecDtorPc{0U};
+inline std::atomic<uint32_t> gCtrFastThumbVsnprintfPc{0U};
+inline std::atomic<uint32_t> gCtrFastThumbVswprintfPc{0U};
+inline std::atomic<uint32_t> gCtrFastThumbMbrlenPc{0U};
+inline std::atomic<uint32_t> gCtrFastThumbMbrtowcPc{0U};
+inline std::atomic<uint32_t> gCtrFastThumbLcCtypePtrAddr{0U};
 } // namespace detail
 
 inline void SetCtrFastThumbTargets(const CtrFastThumbTargets& targets) noexcept {
     detail::gCtrFastCxaGuardAcquirePc.store(targets.CxaGuardAcquirePc, std::memory_order_relaxed);
     detail::gCtrFastAeabiVecCtorPc.store(targets.AeabiVecCtorNoCookieNoDtorPc, std::memory_order_relaxed);
     detail::gCtrFastAeabiVecDtorPc.store(targets.AeabiVecDtorPc, std::memory_order_relaxed);
+    detail::gCtrFastThumbVsnprintfPc.store(targets.ThumbVsnprintfPc, std::memory_order_relaxed);
+    detail::gCtrFastThumbVswprintfPc.store(targets.ThumbVswprintfPc, std::memory_order_relaxed);
+    detail::gCtrFastThumbMbrlenPc.store(targets.ThumbMbrlenPc, std::memory_order_relaxed);
+    detail::gCtrFastThumbMbrtowcPc.store(targets.ThumbMbrtowcPc, std::memory_order_relaxed);
+    detail::gCtrFastThumbLcCtypePtrAddr.store(targets.ThumbLcCtypePtrAddr, std::memory_order_relaxed);
 }
 
 [[nodiscard]] inline CtrFastThumbTargets GetCtrFastThumbTargets() noexcept {
@@ -1757,6 +1886,11 @@ inline void SetCtrFastThumbTargets(const CtrFastThumbTargets& targets) noexcept 
         detail::gCtrFastCxaGuardAcquirePc.load(std::memory_order_relaxed),
         detail::gCtrFastAeabiVecCtorPc.load(std::memory_order_relaxed),
         detail::gCtrFastAeabiVecDtorPc.load(std::memory_order_relaxed),
+        detail::gCtrFastThumbVsnprintfPc.load(std::memory_order_relaxed),
+        detail::gCtrFastThumbVswprintfPc.load(std::memory_order_relaxed),
+        detail::gCtrFastThumbMbrlenPc.load(std::memory_order_relaxed),
+        detail::gCtrFastThumbMbrtowcPc.load(std::memory_order_relaxed),
+        detail::gCtrFastThumbLcCtypePtrAddr.load(std::memory_order_relaxed),
     };
 }
 
@@ -2416,6 +2550,946 @@ inline void SetCtrFastNestedLoopRunner(CtrFastNestedLoopFn runner) noexcept {
         outFaultAddress = outCosAddr;
         return false;
     }
+    return true;
+}
+
+// Host-native C99 vsnprintf(dst, size, fmt, va_list) for RVCT ARM32 EABI.
+// Returns false without modifying guest `dst` if any format specifier is
+// unsupported or any guest pointer is unreadable, so the caller can fall back
+// cleanly to the guest Thumb routine.
+[[nodiscard]] inline bool ExecuteCtrFastVsnprintf(NativeA32Memory& memory,
+                                                  uint32_t dstAddr,
+                                                  uint32_t dstSize,
+                                                  uint32_t fmtAddr,
+                                                  uint32_t vaPtr,
+                                                  uint32_t& outReturnLen) noexcept {
+    constexpr size_t kMaxFmtLen = 1024U;
+    constexpr size_t kMaxOutLen = 2048U;
+    constexpr size_t kMaxStrArgLen = 1024U;
+    if (fmtAddr == 0U || (dstSize != 0U && dstAddr == 0U)) {
+        return false;
+    }
+    char fmtBuf[kMaxFmtLen + 1U];
+    size_t fmtLen = 0U;
+    while (fmtLen < kMaxFmtLen) {
+        uint8_t ch = 0U;
+        if (!memory.ReadFast<uint8_t>(fmtAddr + static_cast<uint32_t>(fmtLen), &ch)) {
+            return false;
+        }
+        fmtBuf[fmtLen] = static_cast<char>(ch);
+        if (ch == 0U) {
+            break;
+        }
+        ++fmtLen;
+    }
+    if (fmtLen >= kMaxFmtLen) {
+        return false;
+    }
+
+    auto readVa32 = [&](uint32_t& out) noexcept -> bool {
+        if ((vaPtr & 3U) != 0U || vaPtr == 0U) {
+            return false;
+        }
+        if (!memory.ReadFast<uint32_t>(vaPtr, &out)) {
+            return false;
+        }
+        vaPtr += 4U;
+        return true;
+    };
+    auto readVa64 = [&](uint64_t& out) noexcept -> bool {
+        if ((vaPtr & 3U) != 0U || vaPtr == 0U) {
+            return false;
+        }
+        vaPtr = (vaPtr + 7U) & ~7U;
+        uint32_t lo = 0U;
+        uint32_t hi = 0U;
+        if (!memory.ReadFast<uint32_t>(vaPtr, &lo) || !memory.ReadFast<uint32_t>(vaPtr + 4U, &hi)) {
+            return false;
+        }
+        vaPtr += 8U;
+        out = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32U);
+        return true;
+    };
+
+    char outBuf[kMaxOutLen];
+    size_t outLen = 0U;
+    const auto appendBytes = [&](const char* src, size_t n) noexcept -> bool {
+        if (n > kMaxOutLen - outLen) {
+            return false;
+        }
+        if (n != 0U) {
+            std::memcpy(outBuf + outLen, src, n);
+            outLen += n;
+        }
+        return true;
+    };
+
+    size_t pos = 0U;
+    while (pos < fmtLen) {
+        const size_t litStart = pos;
+        while (pos < fmtLen && fmtBuf[pos] != '%') {
+            ++pos;
+        }
+        if (pos > litStart && !appendBytes(fmtBuf + litStart, pos - litStart)) {
+            return false;
+        }
+        if (pos >= fmtLen) {
+            break;
+        }
+        ++pos; // skip '%'
+        if (pos >= fmtLen) {
+            return false;
+        }
+        if (fmtBuf[pos] == '%') {
+            if (!appendBytes("%", 1U)) {
+                return false;
+            }
+            ++pos;
+            continue;
+        }
+
+        // Parse flags.
+        char spec[64];
+        size_t sp = 0U;
+        spec[sp++] = '%';
+        while (pos < fmtLen && (fmtBuf[pos] == '-' || fmtBuf[pos] == '+' ||
+                                fmtBuf[pos] == ' ' || fmtBuf[pos] == '#' || fmtBuf[pos] == '0')) {
+            if (sp >= 16U) {
+                return false;
+            }
+            spec[sp++] = fmtBuf[pos++];
+        }
+
+        // Parse width.
+        bool hasWidth = false;
+        int32_t dynWidth = 0;
+        if (pos < fmtLen && fmtBuf[pos] == '*') {
+            uint32_t rawW = 0U;
+            if (!readVa32(rawW)) {
+                return false;
+            }
+            dynWidth = static_cast<int32_t>(rawW);
+            hasWidth = true;
+            ++pos;
+            if (sp + 2U >= sizeof(spec)) {
+                return false;
+            }
+            spec[sp++] = '*';
+        } else {
+            while (pos < fmtLen && fmtBuf[pos] >= '0' && fmtBuf[pos] <= '9') {
+                if (sp + 2U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = fmtBuf[pos++];
+            }
+        }
+
+        // Parse precision.
+        bool hasDynPrec = false;
+        int32_t dynPrec = 0;
+        bool hasStaticPrec = false;
+        int32_t staticPrec = 0;
+        if (pos < fmtLen && fmtBuf[pos] == '.') {
+            ++pos;
+            if (sp + 2U >= sizeof(spec)) {
+                return false;
+            }
+            spec[sp++] = '.';
+            if (pos < fmtLen && fmtBuf[pos] == '*') {
+                uint32_t rawP = 0U;
+                if (!readVa32(rawP)) {
+                    return false;
+                }
+                dynPrec = static_cast<int32_t>(rawP);
+                hasDynPrec = true;
+                ++pos;
+                if (sp + 2U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = '*';
+            } else {
+                hasStaticPrec = true;
+                while (pos < fmtLen && fmtBuf[pos] >= '0' && fmtBuf[pos] <= '9') {
+                    if (sp + 2U >= sizeof(spec)) {
+                        return false;
+                    }
+                    if (staticPrec < 100000) {
+                        staticPrec = staticPrec * 10 + (fmtBuf[pos] - '0');
+                    }
+                    spec[sp++] = fmtBuf[pos++];
+                }
+            }
+        }
+
+        // Parse length modifier (ARM32: int=long=size_t=ptrdiff_t=32-bit; long long/intmax_t=64-bit).
+        enum class LenMod : uint8_t { None, Hh, H, L, Ll };
+        LenMod lenMod = LenMod::None;
+        if (pos < fmtLen) {
+            if (fmtBuf[pos] == 'h') {
+                ++pos;
+                if (pos < fmtLen && fmtBuf[pos] == 'h') {
+                    lenMod = LenMod::Hh;
+                    ++pos;
+                } else {
+                    lenMod = LenMod::H;
+                }
+            } else if (fmtBuf[pos] == 'l') {
+                ++pos;
+                if (pos < fmtLen && fmtBuf[pos] == 'l') {
+                    lenMod = LenMod::Ll;
+                    ++pos;
+                } else {
+                    lenMod = LenMod::L;
+                }
+            } else if (fmtBuf[pos] == 'z' || fmtBuf[pos] == 't') {
+                ++pos;
+                lenMod = LenMod::None; // 32-bit on ARM32
+            } else if (fmtBuf[pos] == 'j') {
+                ++pos;
+                lenMod = LenMod::Ll; // 64-bit on ARM32
+            }
+        }
+        if (pos >= fmtLen) {
+            return false;
+        }
+        const char conv = fmtBuf[pos++];
+
+        auto runHostSnprintf = [&](auto value) noexcept -> bool {
+            char tmp[256];
+            int n = -1;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
+            if (hasWidth && hasDynPrec) {
+                n = std::snprintf(tmp, sizeof(tmp), spec, dynWidth, dynPrec, value);
+            } else if (hasWidth) {
+                n = std::snprintf(tmp, sizeof(tmp), spec, dynWidth, value);
+            } else if (hasDynPrec) {
+                n = std::snprintf(tmp, sizeof(tmp), spec, dynPrec, value);
+            } else {
+                n = std::snprintf(tmp, sizeof(tmp), spec, value);
+            }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+            if (n < 0 || static_cast<size_t>(n) >= sizeof(tmp)) {
+                return false;
+            }
+            return appendBytes(tmp, static_cast<size_t>(n));
+        };
+
+        if (conv == 's') {
+            if (lenMod != LenMod::None) {
+                return false; // %ls: fallback
+            }
+            uint32_t strAddr = 0U;
+            if (!readVa32(strAddr) || strAddr == 0U) {
+                return false;
+            }
+            size_t maxRead = kMaxStrArgLen;
+            if (hasDynPrec && dynPrec >= 0) {
+                maxRead = std::min<size_t>(maxRead, static_cast<size_t>(dynPrec));
+            } else if (hasStaticPrec) {
+                maxRead = std::min<size_t>(maxRead, static_cast<size_t>(staticPrec));
+            }
+            char argStr[kMaxStrArgLen + 1U];
+            size_t argLen = 0U;
+            while (argLen < maxRead) {
+                uint8_t ch = 0U;
+                if (!memory.ReadFast<uint8_t>(strAddr + static_cast<uint32_t>(argLen), &ch)) {
+                    return false;
+                }
+                if (ch == 0U) {
+                    break;
+                }
+                argStr[argLen++] = static_cast<char>(ch);
+            }
+            if (argLen == kMaxStrArgLen && !(hasStaticPrec || (hasDynPrec && dynPrec >= 0))) {
+                return false;
+            }
+            argStr[argLen] = '\0';
+            // Fast path for plain "%s" (most common in resource path builders).
+            if (sp == 1U) {
+                if (!appendBytes(argStr, argLen)) {
+                    return false;
+                }
+            } else {
+                if (sp + 2U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = 's';
+                spec[sp] = '\0';
+                // Safe bounded formatting for padded/truncated %s.
+                char tmp[kMaxStrArgLen + 128U];
+                int n = -1;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
+                if (hasWidth && hasDynPrec) {
+                    n = std::snprintf(tmp, sizeof(tmp), spec, dynWidth, dynPrec, argStr);
+                } else if (hasWidth) {
+                    n = std::snprintf(tmp, sizeof(tmp), spec, dynWidth, argStr);
+                } else if (hasDynPrec) {
+                    n = std::snprintf(tmp, sizeof(tmp), spec, dynPrec, argStr);
+                } else {
+                    n = std::snprintf(tmp, sizeof(tmp), spec, argStr);
+                }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+                if (n < 0 || static_cast<size_t>(n) >= sizeof(tmp)) {
+                    return false;
+                }
+                if (!appendBytes(tmp, static_cast<size_t>(n))) {
+                    return false;
+                }
+            }
+        } else if (conv == 'c') {
+            if (lenMod != LenMod::None) {
+                return false; // %lc: fallback
+            }
+            uint32_t rawC = 0U;
+            if (!readVa32(rawC)) {
+                return false;
+            }
+            if (sp == 1U) {
+                const char c = static_cast<char>(rawC & 0xFFU);
+                if (!appendBytes(&c, 1U)) {
+                    return false;
+                }
+            } else {
+                if (sp + 2U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = 'c';
+                spec[sp] = '\0';
+                if (!runHostSnprintf(static_cast<int>(rawC & 0xFFU))) {
+                    return false;
+                }
+            }
+        } else if (conv == 'd' || conv == 'i') {
+            if (lenMod == LenMod::Ll) {
+                uint64_t raw64 = 0U;
+                if (!readVa64(raw64) || sp + 4U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = 'l';
+                spec[sp++] = 'l';
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                if (!runHostSnprintf(static_cast<long long>(static_cast<int64_t>(raw64)))) {
+                    return false;
+                }
+            } else {
+                uint32_t raw32 = 0U;
+                if (!readVa32(raw32) || sp + 3U >= sizeof(spec)) {
+                    return false;
+                }
+                int32_t val = static_cast<int32_t>(raw32);
+                if (lenMod == LenMod::Hh) {
+                    val = static_cast<int8_t>(raw32);
+                } else if (lenMod == LenMod::H) {
+                    val = static_cast<int16_t>(raw32);
+                }
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                if (!runHostSnprintf(static_cast<int>(val))) {
+                    return false;
+                }
+            }
+        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            if (lenMod == LenMod::Ll) {
+                uint64_t raw64 = 0U;
+                if (!readVa64(raw64) || sp + 4U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = 'l';
+                spec[sp++] = 'l';
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                if (!runHostSnprintf(static_cast<unsigned long long>(raw64))) {
+                    return false;
+                }
+            } else {
+                uint32_t raw32 = 0U;
+                if (!readVa32(raw32) || sp + 3U >= sizeof(spec)) {
+                    return false;
+                }
+                if (lenMod == LenMod::Hh) {
+                    raw32 &= 0xFFU;
+                } else if (lenMod == LenMod::H) {
+                    raw32 &= 0xFFFFU;
+                }
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                if (!runHostSnprintf(static_cast<unsigned int>(raw32))) {
+                    return false;
+                }
+            }
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+                   conv == 'g' || conv == 'G') {
+            if (lenMod != LenMod::None && lenMod != LenMod::L) {
+                return false;
+            }
+            uint64_t raw64 = 0U;
+            if (!readVa64(raw64) || sp + 3U >= sizeof(spec)) {
+                return false;
+            }
+            double val = 0.0;
+            std::memcpy(&val, &raw64, sizeof(val));
+            if (!std::isfinite(val)) {
+                return false; // let guest RVCT format inf/nan identically
+            }
+            spec[sp++] = conv;
+            spec[sp] = '\0';
+            if (!runHostSnprintf(val)) {
+                return false;
+            }
+        } else {
+            return false; // %n, %p, %a, etc.: exact guest Thumb fallback
+        }
+    }
+
+    if (dstSize != 0U) {
+        const size_t toWrite = std::min<size_t>(outLen, static_cast<size_t>(dstSize) - 1U);
+        for (size_t i = 0U; i < toWrite; ++i) {
+            if (!memory.WriteFast<uint8_t>(dstAddr + static_cast<uint32_t>(i),
+                                           static_cast<uint8_t>(outBuf[i]))) {
+                return false;
+            }
+        }
+        if (!memory.WriteFast<uint8_t>(dstAddr + static_cast<uint32_t>(toWrite), 0U)) {
+            return false;
+        }
+    }
+    outReturnLen = static_cast<uint32_t>(outLen);
+    detail::gCtrFastLibcStringCalls.store(
+        detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_relaxed);
+    return true;
+}
+
+// Host-native C99 vswprintf(dst, count, fmt, va_list) for RVCT ARM32 UTF-16LE wchar_t.
+// Returns false without modifying guest `dst` on unsupported specifiers or unreadable pointers.
+[[nodiscard]] inline bool ExecuteCtrFastVswprintf(NativeA32Memory& memory,
+                                                  uint32_t dstAddr,
+                                                  uint32_t dstCount,
+                                                  uint32_t fmtAddr,
+                                                  uint32_t vaPtr,
+                                                  uint32_t& outReturnLen) noexcept {
+    constexpr size_t kMaxFmtLen = 1024U;
+    constexpr size_t kMaxOutLen = 2048U;
+    constexpr size_t kMaxStrArgLen = 1024U;
+    if (fmtAddr == 0U || (dstCount != 0U && dstAddr == 0U)) {
+        return false;
+    }
+    uint16_t fmtBuf[kMaxFmtLen + 1U];
+    size_t fmtLen = 0U;
+    while (fmtLen < kMaxFmtLen) {
+        uint16_t ch = 0U;
+        if (!memory.ReadFast<uint16_t>(fmtAddr + static_cast<uint32_t>(fmtLen * 2U), &ch)) {
+            return false;
+        }
+        fmtBuf[fmtLen] = ch;
+        if (ch == 0U) {
+            break;
+        }
+        ++fmtLen;
+    }
+    if (fmtLen >= kMaxFmtLen) {
+        return false;
+    }
+
+    auto readVa32 = [&](uint32_t& out) noexcept -> bool {
+        if ((vaPtr & 3U) != 0U || vaPtr == 0U) {
+            return false;
+        }
+        if (!memory.ReadFast<uint32_t>(vaPtr, &out)) {
+            return false;
+        }
+        vaPtr += 4U;
+        return true;
+    };
+    auto readVa64 = [&](uint64_t& out) noexcept -> bool {
+        if ((vaPtr & 3U) != 0U || vaPtr == 0U) {
+            return false;
+        }
+        vaPtr = (vaPtr + 7U) & ~7U;
+        uint32_t lo = 0U;
+        uint32_t hi = 0U;
+        if (!memory.ReadFast<uint32_t>(vaPtr, &lo) || !memory.ReadFast<uint32_t>(vaPtr + 4U, &hi)) {
+            return false;
+        }
+        vaPtr += 8U;
+        out = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32U);
+        return true;
+    };
+
+    uint16_t outBuf[kMaxOutLen];
+    size_t outLen = 0U;
+    const auto appendWide = [&](const uint16_t* src, size_t n) noexcept -> bool {
+        if (n > kMaxOutLen - outLen) {
+            return false;
+        }
+        if (n != 0U) {
+            std::memcpy(outBuf + outLen, src, n * sizeof(uint16_t));
+            outLen += n;
+        }
+        return true;
+    };
+    const auto appendAscii = [&](const char* src, size_t n) noexcept -> bool {
+        if (n > kMaxOutLen - outLen) {
+            return false;
+        }
+        for (size_t i = 0U; i < n; ++i) {
+            outBuf[outLen++] = static_cast<uint8_t>(src[i]);
+        }
+        return true;
+    };
+
+    size_t pos = 0U;
+    while (pos < fmtLen) {
+        const size_t litStart = pos;
+        while (pos < fmtLen && fmtBuf[pos] != static_cast<uint16_t>('%')) {
+            ++pos;
+        }
+        if (pos > litStart && !appendWide(fmtBuf + litStart, pos - litStart)) {
+            return false;
+        }
+        if (pos >= fmtLen) {
+            break;
+        }
+        ++pos; // skip '%'
+        if (pos >= fmtLen) {
+            return false;
+        }
+        if (fmtBuf[pos] == static_cast<uint16_t>('%')) {
+            const uint16_t pct = static_cast<uint16_t>('%');
+            if (!appendWide(&pct, 1U)) {
+                return false;
+            }
+            ++pos;
+            continue;
+        }
+
+        auto isAscii = [](uint16_t u) noexcept -> bool { return u < 0x80U; };
+        char spec[64];
+        size_t sp = 0U;
+        spec[sp++] = '%';
+        while (pos < fmtLen && isAscii(fmtBuf[pos])) {
+            const char c = static_cast<char>(fmtBuf[pos]);
+            if (c != '-' && c != '+' && c != ' ' && c != '#' && c != '0') {
+                break;
+            }
+            if (sp >= 16U) {
+                return false;
+            }
+            spec[sp++] = c;
+            ++pos;
+        }
+
+        bool hasWidth = false;
+        int32_t dynWidth = 0;
+        if (pos < fmtLen && fmtBuf[pos] == static_cast<uint16_t>('*')) {
+            uint32_t rawW = 0U;
+            if (!readVa32(rawW)) {
+                return false;
+            }
+            dynWidth = static_cast<int32_t>(rawW);
+            hasWidth = true;
+            ++pos;
+            if (sp + 2U >= sizeof(spec)) {
+                return false;
+            }
+            spec[sp++] = '*';
+        } else {
+            while (pos < fmtLen && fmtBuf[pos] >= static_cast<uint16_t>('0') &&
+                   fmtBuf[pos] <= static_cast<uint16_t>('9')) {
+                if (sp + 2U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = static_cast<char>(fmtBuf[pos++]);
+            }
+        }
+
+        bool hasDynPrec = false;
+        int32_t dynPrec = 0;
+        bool hasStaticPrec = false;
+        int32_t staticPrec = 0;
+        if (pos < fmtLen && fmtBuf[pos] == static_cast<uint16_t>('.')) {
+            ++pos;
+            if (sp + 2U >= sizeof(spec)) {
+                return false;
+            }
+            spec[sp++] = '.';
+            if (pos < fmtLen && fmtBuf[pos] == static_cast<uint16_t>('*')) {
+                uint32_t rawP = 0U;
+                if (!readVa32(rawP)) {
+                    return false;
+                }
+                dynPrec = static_cast<int32_t>(rawP);
+                hasDynPrec = true;
+                ++pos;
+                if (sp + 2U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = '*';
+            } else {
+                hasStaticPrec = true;
+                while (pos < fmtLen && fmtBuf[pos] >= static_cast<uint16_t>('0') &&
+                       fmtBuf[pos] <= static_cast<uint16_t>('9')) {
+                    if (sp + 2U >= sizeof(spec)) {
+                        return false;
+                    }
+                    if (staticPrec < 100000) {
+                        staticPrec = staticPrec * 10 + static_cast<int32_t>(fmtBuf[pos] - '0');
+                    }
+                    spec[sp++] = static_cast<char>(fmtBuf[pos++]);
+                }
+            }
+        }
+
+        enum class LenMod : uint8_t { None, Hh, H, L, Ll };
+        LenMod lenMod = LenMod::None;
+        if (pos < fmtLen && isAscii(fmtBuf[pos])) {
+            const char c = static_cast<char>(fmtBuf[pos]);
+            if (c == 'h') {
+                ++pos;
+                if (pos < fmtLen && fmtBuf[pos] == static_cast<uint16_t>('h')) {
+                    lenMod = LenMod::Hh;
+                    ++pos;
+                } else {
+                    lenMod = LenMod::H;
+                }
+            } else if (c == 'l') {
+                ++pos;
+                if (pos < fmtLen && fmtBuf[pos] == static_cast<uint16_t>('l')) {
+                    lenMod = LenMod::Ll;
+                    ++pos;
+                } else {
+                    lenMod = LenMod::L;
+                }
+            } else if (c == 'z' || c == 't') {
+                ++pos;
+                lenMod = LenMod::None;
+            } else if (c == 'j') {
+                ++pos;
+                lenMod = LenMod::Ll;
+            }
+        }
+        if (pos >= fmtLen || !isAscii(fmtBuf[pos])) {
+            return false;
+        }
+        const char conv = static_cast<char>(fmtBuf[pos++]);
+
+        auto runHostSnprintfWide = [&](auto value) noexcept -> bool {
+            char tmp[256];
+            int n = -1;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
+            if (hasWidth && hasDynPrec) {
+                n = std::snprintf(tmp, sizeof(tmp), spec, dynWidth, dynPrec, value);
+            } else if (hasWidth) {
+                n = std::snprintf(tmp, sizeof(tmp), spec, dynWidth, value);
+            } else if (hasDynPrec) {
+                n = std::snprintf(tmp, sizeof(tmp), spec, dynPrec, value);
+            } else {
+                n = std::snprintf(tmp, sizeof(tmp), spec, value);
+            }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+            if (n < 0 || static_cast<size_t>(n) >= sizeof(tmp)) {
+                return false;
+            }
+            return appendAscii(tmp, static_cast<size_t>(n));
+        };
+
+        if (conv == 's') {
+            if (lenMod == LenMod::L) {
+                // %ls: UTF-16LE wide string argument.
+                if (sp != 1U) {
+                    return false; // padded/precision %ls: fallback
+                }
+                uint32_t wstrAddr = 0U;
+                if (!readVa32(wstrAddr) || wstrAddr == 0U) {
+                    return false;
+                }
+                uint16_t argW[kMaxStrArgLen];
+                size_t argLen = 0U;
+                while (argLen < kMaxStrArgLen) {
+                    uint16_t ch = 0U;
+                    if (!memory.ReadFast<uint16_t>(wstrAddr + static_cast<uint32_t>(argLen * 2U), &ch)) {
+                        return false;
+                    }
+                    if (ch == 0U) {
+                        break;
+                    }
+                    argW[argLen++] = ch;
+                }
+                if (argLen == kMaxStrArgLen) {
+                    return false;
+                }
+                if (!appendWide(argW, argLen)) {
+                    return false;
+                }
+            } else if (lenMod == LenMod::None) {
+                // %s: narrow multibyte string; accelerate pure ASCII bytes.
+                uint32_t strAddr = 0U;
+                if (!readVa32(strAddr) || strAddr == 0U) {
+                    return false;
+                }
+                size_t maxRead = kMaxStrArgLen;
+                if (hasDynPrec && dynPrec >= 0) {
+                    maxRead = std::min<size_t>(maxRead, static_cast<size_t>(dynPrec));
+                } else if (hasStaticPrec) {
+                    maxRead = std::min<size_t>(maxRead, static_cast<size_t>(staticPrec));
+                }
+                char argStr[kMaxStrArgLen + 1U];
+                size_t argLen = 0U;
+                while (argLen < maxRead) {
+                    uint8_t ch = 0U;
+                    if (!memory.ReadFast<uint8_t>(strAddr + static_cast<uint32_t>(argLen), &ch)) {
+                        return false;
+                    }
+                    if (ch == 0U) {
+                        break;
+                    }
+                    if (ch >= 0x80U) {
+                        return false; // non-ASCII byte: let guest locale convert
+                    }
+                    argStr[argLen++] = static_cast<char>(ch);
+                }
+                if (argLen == kMaxStrArgLen && !(hasStaticPrec || (hasDynPrec && dynPrec >= 0))) {
+                    return false;
+                }
+                argStr[argLen] = '\0';
+                if (sp == 1U) {
+                    if (!appendAscii(argStr, argLen)) {
+                        return false;
+                    }
+                } else {
+                    if (sp + 2U >= sizeof(spec)) {
+                        return false;
+                    }
+                    spec[sp++] = 's';
+                    spec[sp] = '\0';
+                    char tmp[kMaxStrArgLen + 128U];
+                    int n = -1;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
+                    if (hasWidth && hasDynPrec) {
+                        n = std::snprintf(tmp, sizeof(tmp), spec, dynWidth, dynPrec, argStr);
+                    } else if (hasWidth) {
+                        n = std::snprintf(tmp, sizeof(tmp), spec, dynWidth, argStr);
+                    } else if (hasDynPrec) {
+                        n = std::snprintf(tmp, sizeof(tmp), spec, dynPrec, argStr);
+                    } else {
+                        n = std::snprintf(tmp, sizeof(tmp), spec, argStr);
+                    }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+                    if (n < 0 || static_cast<size_t>(n) >= sizeof(tmp)) {
+                        return false;
+                    }
+                    if (!appendAscii(tmp, static_cast<size_t>(n))) {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        } else if (conv == 'c') {
+            uint32_t rawC = 0U;
+            if (!readVa32(rawC)) {
+                return false;
+            }
+            if (lenMod == LenMod::L) {
+                if (sp != 1U) {
+                    return false;
+                }
+                const uint16_t wc = static_cast<uint16_t>(rawC & 0xFFFFU);
+                if (!appendWide(&wc, 1U)) {
+                    return false;
+                }
+            } else if (lenMod == LenMod::None) {
+                if ((rawC & 0xFFU) >= 0x80U) {
+                    return false;
+                }
+                if (sp == 1U) {
+                    const uint16_t wc = static_cast<uint16_t>(rawC & 0x7FU);
+                    if (!appendWide(&wc, 1U)) {
+                        return false;
+                    }
+                } else {
+                    if (sp + 2U >= sizeof(spec)) {
+                        return false;
+                    }
+                    spec[sp++] = 'c';
+                    spec[sp] = '\0';
+                    if (!runHostSnprintfWide(static_cast<int>(rawC & 0x7FU))) {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        } else if (conv == 'd' || conv == 'i') {
+            if (lenMod == LenMod::Ll) {
+                uint64_t raw64 = 0U;
+                if (!readVa64(raw64) || sp + 4U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = 'l';
+                spec[sp++] = 'l';
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                if (!runHostSnprintfWide(static_cast<long long>(static_cast<int64_t>(raw64)))) {
+                    return false;
+                }
+            } else {
+                uint32_t raw32 = 0U;
+                if (!readVa32(raw32) || sp + 3U >= sizeof(spec)) {
+                    return false;
+                }
+                int32_t val = static_cast<int32_t>(raw32);
+                if (lenMod == LenMod::Hh) {
+                    val = static_cast<int8_t>(raw32);
+                } else if (lenMod == LenMod::H) {
+                    val = static_cast<int16_t>(raw32);
+                }
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                if (!runHostSnprintfWide(static_cast<int>(val))) {
+                    return false;
+                }
+            }
+        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            if (lenMod == LenMod::Ll) {
+                uint64_t raw64 = 0U;
+                if (!readVa64(raw64) || sp + 4U >= sizeof(spec)) {
+                    return false;
+                }
+                spec[sp++] = 'l';
+                spec[sp++] = 'l';
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                if (!runHostSnprintfWide(static_cast<unsigned long long>(raw64))) {
+                    return false;
+                }
+            } else {
+                uint32_t raw32 = 0U;
+                if (!readVa32(raw32) || sp + 3U >= sizeof(spec)) {
+                    return false;
+                }
+                if (lenMod == LenMod::Hh) {
+                    raw32 &= 0xFFU;
+                } else if (lenMod == LenMod::H) {
+                    raw32 &= 0xFFFFU;
+                }
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                if (!runHostSnprintfWide(static_cast<unsigned int>(raw32))) {
+                    return false;
+                }
+            }
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+                   conv == 'g' || conv == 'G') {
+            if (lenMod != LenMod::None && lenMod != LenMod::L) {
+                return false;
+            }
+            uint64_t raw64 = 0U;
+            if (!readVa64(raw64) || sp + 3U >= sizeof(spec)) {
+                return false;
+            }
+            double val = 0.0;
+            std::memcpy(&val, &raw64, sizeof(val));
+            if (!std::isfinite(val)) {
+                return false;
+            }
+            spec[sp++] = conv;
+            spec[sp] = '\0';
+            if (!runHostSnprintfWide(val)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    if (dstCount != 0U) {
+        const size_t toWrite = std::min<size_t>(outLen, static_cast<size_t>(dstCount) - 1U);
+        for (size_t i = 0U; i < toWrite; ++i) {
+            if (!memory.WriteFast<uint16_t>(dstAddr + static_cast<uint32_t>(i * 2U), outBuf[i])) {
+                return false;
+            }
+        }
+        if (!memory.WriteFast<uint16_t>(dstAddr + static_cast<uint32_t>(toWrite * 2U), 0U)) {
+            return false;
+        }
+    }
+    outReturnLen = (outLen < static_cast<size_t>(dstCount))
+                       ? static_cast<uint32_t>(outLen)
+                       : 0xFFFFFFFFU;
+    detail::gCtrFastLibcStringCalls.store(
+        detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_relaxed);
+    return true;
+}
+
+// Host-native RVCT single-byte-locale fast path for mbrtowc(pwc, s, n, ps) and mbrlen(s, n, ps).
+// Returns false without modifying guest memory if multibyte state/locale is active,
+// the byte fails the active guest _lc_ctype table check, or any pointer is null/unreadable.
+[[nodiscard]] inline bool ExecuteCtrFastMbrtowc(NativeA32Memory& memory,
+                                                uint32_t lcCtypePtrAddr,
+                                                uint32_t pwcAddr,
+                                                uint32_t sAddr,
+                                                uint32_t n,
+                                                uint32_t psAddr,
+                                                uint32_t& outResult) noexcept {
+    if (lcCtypePtrAddr == 0U || psAddr == 0U) {
+        return false;
+    }
+    if (sAddr == 0U) {
+        pwcAddr = 0U;
+        n = 1U;
+    }
+    if (n == 0U) {
+        outResult = 0xFFFFFFFEU; // (size_t)-2
+        detail::gCtrFastLibcStringCalls.store(
+            detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed) + 1U,
+            std::memory_order_relaxed);
+        return true;
+    }
+    uint32_t lcTableAddr = 0U;
+    uint8_t mbFlag = 0U;
+    if (!memory.ReadFast<uint32_t>(lcCtypePtrAddr, &lcTableAddr) || lcTableAddr == 0U ||
+        !memory.ReadFast<uint8_t>(lcTableAddr + 257U, &mbFlag) || mbFlag == 1U) {
+        return false;
+    }
+    uint8_t ch = 0U;
+    if (sAddr != 0U && !memory.ReadFast<uint8_t>(sAddr, &ch)) {
+        return false;
+    }
+    uint8_t ctype = 0U;
+    if (!memory.ReadFast<uint8_t>(lcTableAddr + static_cast<uint32_t>(ch), &ctype) ||
+        ctype == 0U) {
+        return false; // invalid byte: let guest Thumb set errno = EILSEQ
+    }
+    if (pwcAddr != 0U && !memory.WriteFast<uint16_t>(pwcAddr, static_cast<uint16_t>(ch))) {
+        return false;
+    }
+    outResult = (ch == 0U) ? 0U : 1U;
+    detail::gCtrFastLibcStringCalls.store(
+        detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_relaxed);
     return true;
 }
 

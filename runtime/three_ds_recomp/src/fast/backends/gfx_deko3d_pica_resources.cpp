@@ -488,6 +488,7 @@ void PicaResources::EnsureTexturePackConfigured() {
     configuration.CompactFormats = true;
     configuration.DownscaleShift = TexturePackDownscaleShift();
     configuration.LoadDirectory = mTexturePackDir;
+    configuration.PrewarmCachePath = SwitchPath("shadercache/pack_boot_prewarm.txt");
     packRuntime.Configure(configuration);
     mTexturePackRuntimeConfigured = true;
     mLastTexturePackDownscaleShift = configuration.DownscaleShift;
@@ -1129,10 +1130,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 entry.PackPending = false;
                 return 0U;
             }
-            constexpr uint32_t kSyncPackWaitFrameBudgetMs = 95U;
+            constexpr uint32_t kSyncPackWaitFrameBudgetMs = 2500U;
+            constexpr uint32_t kSyncPackWaitPerTexMs = 1500U;
             const uint32_t syncWaitMs =
                 (preferSyncPack && mSyncPackWaitUsedMsThisFrame < kSyncPackWaitFrameBudgetMs)
-                    ? std::min<uint32_t>(65U, kSyncPackWaitFrameBudgetMs - mSyncPackWaitUsedMsThisFrame)
+                    ? std::min<uint32_t>(kSyncPackWaitPerTexMs, kSyncPackWaitFrameBudgetMs - mSyncPackWaitUsedMsThisFrame)
                     : 0U;
             const auto waitStart =
                 syncWaitMs > 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1193,9 +1195,22 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             return 0U;
         }
-        // The pack worker was still decoding the image when the entry was created.
-        // Keep subsequent polls strictly non-blocking so opening/menu animations stay smooth.
-        auto polled = packRuntime.PollQueued(entry.PackHash, 0U);
+        // During non-gameplay boot/title/file-select, wait for pending pack decodes
+        // so large 4K PNGs never pop in mid-animation; keep gameplay strictly non-blocking.
+        constexpr uint32_t kSyncPackWaitFrameBudgetMs = 2500U;
+        constexpr uint32_t kSyncPackWaitPerTexMs = 1500U;
+        const uint32_t pollSyncWaitMs =
+            (preferSyncPack && mSyncPackWaitUsedMsThisFrame < kSyncPackWaitFrameBudgetMs)
+                ? std::min<uint32_t>(kSyncPackWaitPerTexMs, kSyncPackWaitFrameBudgetMs - mSyncPackWaitUsedMsThisFrame)
+                : 0U;
+        const auto pollWaitStart =
+            pollSyncWaitMs > 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto polled = packRuntime.PollQueued(entry.PackHash, pollSyncWaitMs);
+        if (pollSyncWaitMs > 0U) {
+            const auto waitedMs = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - pollWaitStart).count());
+            mSyncPackWaitUsedMsThisFrame += waitedMs;
+        }
         if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && polled.Replacement != nullptr) {
             const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
             if (const DkResHandle handle =
@@ -1420,10 +1435,12 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         } else if (packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures()) {
             const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
             if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
-                constexpr uint32_t kSyncPackWaitFrameBudgetMs = 95U;
+                constexpr uint32_t kSyncPackWaitFrameBudgetMs = 2500U;
+                constexpr uint32_t kSyncPackWaitPerTexMs = 1500U;
                 const uint32_t syncWaitMs =
                     (preferSyncPack && mSyncPackWaitUsedMsThisFrame < kSyncPackWaitFrameBudgetMs)
-                        ? std::min<uint32_t>(65U, kSyncPackWaitFrameBudgetMs - mSyncPackWaitUsedMsThisFrame)
+                        ? std::min<uint32_t>(kSyncPackWaitPerTexMs,
+                                             kSyncPackWaitFrameBudgetMs - mSyncPackWaitUsedMsThisFrame)
                         : 0U;
                 const auto waitStart =
                     syncWaitMs > 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1518,10 +1535,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
             auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
             const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-            constexpr uint32_t kSyncPackWaitFrameBudgetMs = 95U;
+            constexpr uint32_t kSyncPackWaitFrameBudgetMs = 2500U;
+            constexpr uint32_t kSyncPackWaitPerTexMs = 1500U;
             const uint32_t syncWaitMs =
                 (preferSyncPack && mSyncPackWaitUsedMsThisFrame < kSyncPackWaitFrameBudgetMs)
-                    ? std::min<uint32_t>(65U, kSyncPackWaitFrameBudgetMs - mSyncPackWaitUsedMsThisFrame)
+                    ? std::min<uint32_t>(kSyncPackWaitPerTexMs, kSyncPackWaitFrameBudgetMs - mSyncPackWaitUsedMsThisFrame)
                     : 0U;
             const auto waitStart =
                 syncWaitMs > 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

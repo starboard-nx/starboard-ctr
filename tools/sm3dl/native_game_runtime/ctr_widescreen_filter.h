@@ -115,6 +115,7 @@ struct NdcBoundsResult {
     float MinY = 0.0F;
     float MaxY = 0.0F;
     bool Valid = false;
+    bool ConstantW = true;
 };
 
 struct ShaderProgramView {
@@ -807,8 +808,10 @@ template <typename StateT, typename MemoryT>
         const float w = clip[posW];
         const float x = clip[posX];
         const float y = clip[posY];
+        // PICA200 clip space requires w > 0; vertices with w <= 0 lie behind
+        // the camera and would invert onto the screen if divided by negative w.
         if (!IsFiniteBits(w) || !IsFiniteBits(x) || !IsFiniteBits(y) ||
-            std::fabs(w) < 1.0e-6F) {
+            !(w > 1.0e-6F)) {
             return false;
         }
         ndcX = x / w;
@@ -865,6 +868,8 @@ template <typename StateT, typename MemoryT>
                                       NdcBoundsResult& outBounds) noexcept -> bool {
         NdcBoundsResult b{};
         bool anyPt = false;
+        float minW = 0.0F;
+        float maxW = 0.0F;
         for (size_t i = 0U; i < count; ++i) {
             loadCompactIntoEval(*activeCompact, indices[i]);
             std::array<float, 4> clip{};
@@ -872,18 +877,23 @@ template <typename StateT, typename MemoryT>
             float ndcX = 0.0F;
             float ndcY = 0.0F;
             if (!evalClipNdc(clip, ndcX, ndcY)) return false;
+            const float w = clip[posW];
             if (!anyPt) {
                 b.MinX = b.MaxX = ndcX;
                 b.MinY = b.MaxY = ndcY;
+                minW = maxW = w;
                 anyPt = true;
             } else {
                 b.MinX = std::min(b.MinX, ndcX);
                 b.MaxX = std::max(b.MaxX, ndcX);
                 b.MinY = std::min(b.MinY, ndcY);
                 b.MaxY = std::max(b.MaxY, ndcY);
+                minW = std::min(minW, w);
+                maxW = std::max(maxW, w);
             }
         }
         b.Valid = anyPt;
+        b.ConstantW = anyPt && ((maxW - minW) <= 1.0e-3F * std::max(1.0F, maxW));
         outBounds = b;
         return anyPt;
     };
@@ -1043,7 +1053,7 @@ template <typename StateT, typename MemoryT>
                                         IsFiniteBits(clip0[posX]) &&
                                         IsFiniteBits(clip0[posY]) &&
                                         IsFiniteBits(clip0[posW]) &&
-                                        std::fabs(clip0[posW]) >= 1.0e-6F;
+                                        clip0[posW] > 1.0e-6F;
                         if (probesOk) {
                             std::array<double, 4> gx{};
                             std::array<double, 4> gy{};
@@ -1224,7 +1234,7 @@ template <typename StateT, typename MemoryT>
                                         IsFiniteBits(clip0[posX]) &&
                                         IsFiniteBits(clip0[posY]) &&
                                         IsFiniteBits(clip0[posW]) &&
-                                        std::fabs(clip0[posW]) >= 1.0e-6F;
+                                        clip0[posW] > 1.0e-6F;
                         if (probesOk) {
                             std::array<double, 4> gx{};
                             std::array<double, 4> gy{};
@@ -1284,6 +1294,8 @@ template <typename StateT, typename MemoryT>
                                 double bestLoMaxX = -1.0e300;
                                 double bestHiMinY = 1.0e300;
                                 double bestLoMaxY = -1.0e300;
+                                double minProjW = c0w;
+                                double maxProjW = c0w;
                                 bool projectiveOk = true;
                                 for (uint32_t v = 0U; v < vertexCount; ++v) {
                                     const auto* row = compactData + static_cast<size_t>(v) * strideRegs;
@@ -1299,11 +1311,13 @@ template <typename StateT, typename MemoryT>
                                         py += gy[k] * dv;
                                         pw += gw[k] * dv;
                                     }
-                                    const double absW = std::fabs(pw);
-                                    if (!(absW > minSafeAbsW)) {
+                                    if (!(pw > minSafeAbsW)) {
                                         projectiveOk = false;
                                         break;
                                     }
+                                    minProjW = std::min(minProjW, pw);
+                                    maxProjW = std::max(maxProjW, pw);
+                                    const double absW = pw;
                                     const double invW = 1.0 / pw;
                                     const double nx = px * invW;
                                     const double ny = py * invW;
@@ -1431,6 +1445,8 @@ template <typename StateT, typename MemoryT>
                                         }
                                         if (evalOk && anyPt) {
                                             b.Valid = true;
+                                            b.ConstantW =
+                                                (maxProjW - minProjW) <= 1.0e-3 * std::max(1.0, maxProjW);
                                             return b;
                                         }
                                     }
@@ -1642,6 +1658,8 @@ template <typename StateT, typename MemoryT>
         size_t uniqueCount = 0U;
         NdcBoundsResult bounds{};
         bool any = false;
+        float minW = 0.0F;
+        float maxW = 0.0F;
         for (uint32_t index = 0U; index < vertexCount; ++index) {
             const auto* row = compactData + static_cast<size_t>(index) * strideRegs;
             const size_t known = std::min(uniqueCount, size_t{64U});
@@ -1693,18 +1711,23 @@ template <typename StateT, typename MemoryT>
             float ndcX = 0.0F;
             float ndcY = 0.0F;
             if (!evalClipNdc(clip, ndcX, ndcY)) return empty;
+            const float w = clip[posW];
             if (!any) {
                 bounds.MinX = bounds.MaxX = ndcX;
                 bounds.MinY = bounds.MaxY = ndcY;
+                minW = maxW = w;
                 any = true;
             } else {
                 bounds.MinX = std::min(bounds.MinX, ndcX);
                 bounds.MaxX = std::max(bounds.MaxX, ndcX);
                 bounds.MinY = std::min(bounds.MinY, ndcY);
                 bounds.MaxY = std::max(bounds.MaxY, ndcY);
+                minW = std::min(minW, w);
+                maxW = std::max(maxW, w);
             }
         }
         bounds.Valid = any;
+        bounds.ConstantW = any && ((maxW - minW) <= 1.0e-3F * std::max(1.0F, maxW));
         return bounds;
     }
 
@@ -1714,6 +1737,8 @@ template <typename StateT, typename MemoryT>
     size_t recentCount = 0U;
     NdcBoundsResult bounds{};
     bool any = false;
+    float minW = 0.0F;
+    float maxW = 0.0F;
     for (uint32_t index = 0U; index < vertexCount; ++index) {
         uint32_t vertex = 0U;
         if (!fetcherPtr->VertexIndex(state, memory, index, vertex) ||
@@ -1736,18 +1761,23 @@ template <typename StateT, typename MemoryT>
         float ndcX = 0.0F;
         float ndcY = 0.0F;
         if (!evalClipNdc(clip, ndcX, ndcY)) return empty;
+        const float w = clip[posW];
         if (!any) {
             bounds.MinX = bounds.MaxX = ndcX;
             bounds.MinY = bounds.MaxY = ndcY;
+            minW = maxW = w;
             any = true;
         } else {
             bounds.MinX = std::min(bounds.MinX, ndcX);
             bounds.MaxX = std::max(bounds.MaxX, ndcX);
             bounds.MinY = std::min(bounds.MinY, ndcY);
             bounds.MaxY = std::max(bounds.MaxY, ndcY);
+            minW = std::min(minW, w);
+            maxW = std::max(maxW, w);
         }
     }
     bounds.Valid = any;
+    bounds.ConstantW = any && ((maxW - minW) <= 1.0e-3F * std::max(1.0F, maxW));
     return bounds;
 }
 
@@ -1803,7 +1833,7 @@ template <typename StateT, typename MemoryT>
         const float w = clip[posInfo.Component[3]];
         const float x = clip[posInfo.Component[0]];
         const float y = clip[posInfo.Component[1]];
-        if (!IsFiniteBits(w) || !IsFiniteBits(x) || !IsFiniteBits(y) || std::fabs(w) < 1.0e-6F) {
+        if (!IsFiniteBits(w) || !IsFiniteBits(x) || !IsFiniteBits(y) || !(w > 1.0e-6F)) {
             points.clear();
             return false;
         }
@@ -3418,9 +3448,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mUpperBandDialogActive.store(false, std::memory_order_relaxed);
         mUpperDialogTransformHeldThisPass = false;
         mUpperDialogTransformHeldLastPass = false;
+        mUpperBottomDialogGracePasses = 0U;
+        mUpperTopDialogGracePasses = 0U;
         mCurrentUpperProbeMask = 0U;
         mLastUpperProbeMask = 0U;
         mCurrentLowerPopupActive = false;
+        mPrevLowerPopupActive = false;
         mLastLowerPopupSrcPacked.store(0U, std::memory_order_relaxed);
         mLastLowerPopupDstPacked.store(0U, std::memory_order_relaxed);
         mLowerHudAbsentFrames.store(255U, std::memory_order_relaxed);
@@ -3432,6 +3465,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mUpperPauseDimActive.store(false, std::memory_order_relaxed);
         mUpperPauseDimStreak = 0U;
         mUpperCenterModalActive.store(false, std::memory_order_relaxed);
+        mCurrentUpper3dProjectionCount = 0U;
+        mPrevUpper3dProjectionCount = 0U;
         mCurrentUpperUiOverlapMask = 0U;
         mPrevUpperUiOverlapMask = 0U;
         mComposedUpperUiOverlapMask = 0U;
@@ -3702,6 +3737,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             const bool isFirstUpperPass = (mUpperTransfersThisFrame == 1U);
             if (isFirstUpperPass) {
                 ++mMemoFrameCounter;
+                mPrevUpper3dProjections = mCurrentUpper3dProjections;
+                mPrevUpper3dProjectionCount = mCurrentUpper3dProjectionCount;
+                mCurrentUpper3dProjectionCount = 0U;
                 mComposedUpperUiOverlapMask = mCurrentUpperUiOverlapMask;
                 mComposedUpperUiSustainedMask =
                     static_cast<uint8_t>(mCurrentUpperUiOverlapMask & mPrevUpperUiOverlapMask);
@@ -3709,9 +3747,23 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mCurrentUpperUiOverlapMask = 0U;
                 mUpperBottomDialogActive.store(mUpperBottomDialogSeenThisPass,
                                                std::memory_order_relaxed);
+                if (mUpperBottomDialogSeenThisPass && !mUpperDialogTransformHeldThisPass) {
+                    mUpperBottomDialogGracePasses = 6U;
+                } else if (mUpperDialogTransformHeldThisPass) {
+                    mUpperBottomDialogGracePasses = 0U;
+                } else if (mUpperBottomDialogGracePasses > 0U) {
+                    --mUpperBottomDialogGracePasses;
+                }
                 mUpperBottomDialogSeenThisPass = false;
                 mUpperTopDialogActive.store(mUpperTopDialogSeenThisPass,
                                             std::memory_order_relaxed);
+                if (mUpperTopDialogSeenThisPass && !mUpperDialogTransformHeldThisPass) {
+                    mUpperTopDialogGracePasses = 6U;
+                } else if (mUpperDialogTransformHeldThisPass) {
+                    mUpperTopDialogGracePasses = 0U;
+                } else if (mUpperTopDialogGracePasses > 0U) {
+                    --mUpperTopDialogGracePasses;
+                }
                 mUpperTopDialogSeenThisPass = false;
                 mUpperModalPanelActive.store(mUpperModalPanelSeenThisPass,
                                              std::memory_order_relaxed);
@@ -3845,7 +3897,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                                 std::memory_order_relaxed);
                 }
             }
+            mPrevLowerPopupActive = mCurrentLowerPopupActive;
             if (mCurrentLowerPopupActive) {
+                mPrevLowerPopupSrcLeft = mCurrentLowerPopupSrcLeft;
+                mPrevLowerPopupSrcTop = mCurrentLowerPopupSrcTop;
+                mPrevLowerPopupSrcRight = mCurrentLowerPopupSrcRight;
+                mPrevLowerPopupSrcBottom = mCurrentLowerPopupSrcBottom;
+                mPrevLowerPopupDstLeft = mCurrentLowerPopupDstLeft;
+                mPrevLowerPopupDstTop = mCurrentLowerPopupDstTop;
+                mPrevLowerPopupDstRight = mCurrentLowerPopupDstRight;
+                mPrevLowerPopupDstBottom = mCurrentLowerPopupDstBottom;
                 const uint64_t packedDst = CtrTitleProfile::PackLowerProbeQuad(
                     {1U, mCurrentLowerPopupDstLeft, mCurrentLowerPopupDstTop,
                      mCurrentLowerPopupDstRight, mCurrentLowerPopupDstBottom});
@@ -4148,7 +4209,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                               const Sm3dlPicaRegisterFile* pagedRegisters,
                               const PositionRegInfo& posInfo,
                               float& outMinX, float& outMaxX,
-                              float& outMinY, float& outMaxY) {
+                              float& outMinY, float& outMaxY,
+                              bool* outConstantW = nullptr) {
         const uint32_t rawVertexCount = registers[0x228U];
         if (rawVertexCount == 0U ||
             rawVertexCount > CtrWidescreenMeasureDetail::kMaxMeasuredVertices) {
@@ -4188,6 +4250,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         outMaxX = bounds.MaxX;
         outMinY = bounds.MinY;
         outMaxY = bounds.MaxY;
+        if (outConstantW != nullptr) {
+            *outConstantW = bounds.ConstantW;
+        }
         return true;
     }
 
@@ -4312,10 +4377,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                   const Sm3dlPicaRegisterFile* pagedRegisters,
                                   const PositionRegInfo& posInfo,
                                   float& outLeft, float& outRight,
-                                  float& outTop, float& outBottom) {
+                                  float& outTop, float& outBottom,
+                                  bool* outConstantW = nullptr) {
         float minX = 0.0F, maxX = 0.0F, minY = 0.0F, maxY = 0.0F;
         if (!MeasureDrawNdcBounds(registers, shader, floatUniforms, defaultAttrs, indexed,
-                                  pagedRegisters, posInfo, minX, maxX, minY, maxY)) {
+                                  pagedRegisters, posInfo, minX, maxX, minY, maxY, outConstantW)) {
             return false;
         }
         outLeft = (1.0F - maxY) * 200.0F;
@@ -4650,9 +4716,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         return false;
                     }
                     const float hudScale = HudScale();
+                    const float baseTargetX = EffectiveLowerTargetX(*matched);
                     const float baseTargetY = EffectiveLowerTargetY(*matched);
                     const CtrScreenPoint target = ScaleCtrHudCornerTarget(
-                        matched->TargetX + lowerNudgeX, baseTargetY + lowerNudgeY,
+                        baseTargetX + lowerNudgeX, baseTargetY + lowerNudgeY,
                         matched->WideSide, hudScale);
                     CtrSingleScreenPlacement placement{};
                     placement.Scale = matched->Scale * hudScale;
@@ -4679,7 +4746,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     {
                         const auto lowerFloatAt = [&](float s) noexcept {
                             const CtrScreenPoint t = ScaleCtrHudCornerTarget(
-                                matched->TargetX + lowerNudgeX, baseTargetY + lowerNudgeY,
+                                baseTargetX + lowerNudgeX, baseTargetY + lowerNudgeY,
                                 matched->WideSide, s);
                             const float sc = matched->Scale * s;
                             const float cx = kCtrUpperScreenHeight - kCtrLowerScreenHeight * sc - t.Y +
@@ -4797,11 +4864,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const bool isDepthlessColorOverlay =
             ((depthColorMask & 0x0001U) == 0U) && ((depthColorMask & 0x0F00U) != 0U);
         if (isPerspective) {
-            if (isDepthlessColorOverlay) {
+            if (!isDepthlessColorOverlay) {
+                RecordUpper3dSceneProjection(rows.FirstRow, floatUniforms);
+            } else if (!IsUpper3dSceneProjection(rows.FirstRow, floatUniforms)) {
                 float left = 0.0F, right = 400.0F, top = 0.0F, bottom = 240.0F;
+                bool constantW = false;
                 if (MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
                                              indexed, pagedRegisters, posInfo,
-                                             left, right, top, bottom)) {
+                                             left, right, top, bottom, &constantW) &&
+                    constantW) {
                     if (left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
                         if (mUpperTransfersThisFrame == 0U && IsAlphaBlendedDimQuad(registers)) {
                             mUpperDimScrimSeenThisPass = true;
@@ -4865,7 +4936,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     if (panelOutcome == UpperModalPanelOutcome::Relocated) {
                         return true;
                     }
-                    NoteUpperPassOverlayBounds(left, right, top, bottom);
+                    NoteUpperPassOverlayBounds(registers, left, right, top, bottom, true);
                     if (TryApplyUpperDialogTransform(registers, indexed, pagedRegisters,
                                                      left, right, top, bottom,
                                                      static_cast<uint8_t>(rows.FirstRow + 1U), true)) {
@@ -4876,7 +4947,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                                        static_cast<uint8_t>(rows.FirstRow + 1U), true)) {
                         return true;
                     }
-                    NoteUpperUiBounds(left, right, top, bottom, 0.0F);
+                    if (!IsAdditiveBlendQuad(registers)) {
+                        NoteUpperUiBounds(left, right, top, bottom, 0.0F);
+                    }
                 }
             }
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
@@ -4935,7 +5008,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         return true;
                     }
                 }
-                NoteUpperPassOverlayBounds(left, right, top, bottom);
+                NoteUpperPassOverlayBounds(registers, left, right, top, bottom, isDepthlessColorOverlay);
                 if (isDepthlessColorOverlay &&
                     TryApplyUpperDialogTransform(registers, indexed, pagedRegisters,
                                                  left, right, top, bottom, 0U, false)) {
@@ -4962,7 +5035,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                     mQueue.SetNextDrawWidescreen(2U, 0.0F);
                     ++mStats.UpperOrthoCenteredDraws;
                 }
-                NoteUpperUiBounds(left, right, top, bottom, upperWideSide);
+                if (isDepthlessColorOverlay && !IsAdditiveBlendQuad(registers)) {
+                    NoteUpperUiBounds(left, right, top, bottom, upperWideSide);
+                }
             }
         } else {
             mQueue.SetNextDrawWidescreen(2U, 0.0F);
@@ -5016,19 +5091,100 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return true;
     }
 
+    [[nodiscard]] static bool IsAdditiveBlendQuad(
+        const std::array<uint32_t, 0x300>& registers) noexcept {
+        // PICA 0x100 bit 8 = alpha blend enabled; 0x101 bits 20..23 = dst RGB
+        // blend factor (1 = One = additive glow/bloom/sparkle VFX).
+        const bool blendEnabled = (registers[0x100U] & 0x100U) != 0U;
+        const uint32_t dstRgb = (registers[0x101U] >> 20U) & 0xFU;
+        return blendEnabled && dstRgb == 1U;
+    }
+
     [[nodiscard]] static bool IsAlphaBlendedDimQuad(
         const std::array<uint32_t, 0x300>& registers) noexcept {
         // PICA 0x100 bit 8 = alpha blend enabled (vs logic op);
-        // 0x101 bits 20..23 = dst RGB blend factor (0 = Zero = opaque overwrite).
+        // 0x101 bits 20..23 = dst RGB blend factor (0 = Zero = opaque overwrite,
+        // 1 = One = additive glow/bloom, never a dark dim scrim).
         const bool blendEnabled = (registers[0x100U] & 0x100U) != 0U;
         const uint32_t dstRgb = (registers[0x101U] >> 20U) & 0xFU;
-        return blendEnabled && dstRgb != 0U;
+        return blendEnabled && dstRgb != 0U && dstRgb != 1U;
     }
 
-    void NoteUpperPassOverlayBounds(float left, float right, float top, float bottom) noexcept {
+    struct Upper3dSceneProjection {
+        uint8_t FirstRow = 0U;
+        std::array<std::array<float, 4>, 4> Rows{};
+    };
+
+    [[nodiscard]] static bool MatchesUpper3dProjection(
+        const Upper3dSceneProjection& entry, uint8_t firstRow,
+        const std::array<std::array<float, 4>, 96>& floatUniforms) noexcept {
+        if (entry.FirstRow != firstRow) {
+            return false;
+        }
+        for (size_t r = 0U; r < 4U; ++r) {
+            const auto& actual = floatUniforms[firstRow + r];
+            const auto& expected = entry.Rows[r];
+            for (size_t c = 0U; c < 4U; ++c) {
+                const float tol = 1.0e-3F * std::max(1.0F, std::fabs(expected[c]));
+                if (std::fabs(actual[c] - expected[c]) > tol) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    void RecordUpper3dSceneProjection(
+        uint8_t firstRow,
+        const std::array<std::array<float, 4>, 96>& floatUniforms) noexcept {
+        if (mUpperTransfersThisFrame != 0U || static_cast<size_t>(firstRow) + 3U >= floatUniforms.size()) {
+            return;
+        }
+        for (uint8_t i = 0U; i < mCurrentUpper3dProjectionCount; ++i) {
+            if (MatchesUpper3dProjection(mCurrentUpper3dProjections[i], firstRow, floatUniforms)) {
+                return;
+            }
+        }
+        if (mCurrentUpper3dProjectionCount >= mCurrentUpper3dProjections.size()) {
+            return;
+        }
+        auto& dst = mCurrentUpper3dProjections[mCurrentUpper3dProjectionCount++];
+        dst.FirstRow = firstRow;
+        for (size_t r = 0U; r < 4U; ++r) {
+            dst.Rows[r] = floatUniforms[firstRow + r];
+        }
+    }
+
+    [[nodiscard]] bool IsUpper3dSceneProjection(
+        uint8_t firstRow,
+        const std::array<std::array<float, 4>, 96>& floatUniforms) const noexcept {
+        if (static_cast<size_t>(firstRow) + 3U >= floatUniforms.size()) {
+            return false;
+        }
+        for (uint8_t i = 0U; i < mCurrentUpper3dProjectionCount; ++i) {
+            if (MatchesUpper3dProjection(mCurrentUpper3dProjections[i], firstRow, floatUniforms)) {
+                return true;
+            }
+        }
+        for (uint8_t i = 0U; i < mPrevUpper3dProjectionCount; ++i) {
+            if (MatchesUpper3dProjection(mPrevUpper3dProjections[i], firstRow, floatUniforms)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void NoteUpperPassOverlayBounds(const std::array<uint32_t, 0x300>& registers,
+                                    float left, float right, float top, float bottom,
+                                    bool isDepthlessColorOverlay) noexcept {
         const float drawW = right - left;
         const float drawH = bottom - top;
         if (!(drawW > 0.0F && drawH > 0.0F)) {
+            return;
+        }
+        // Depth-tested draws and additive glow/ring VFX (dstRgb == One) are
+        // never UI modals, wide overlays, or dialogue banners.
+        if (!isDepthlessColorOverlay || IsAdditiveBlendQuad(registers)) {
             return;
         }
         if (mUpperTransfersThisFrame == 0U && mUpperDimScrimSeenThisPass &&
@@ -5041,17 +5197,21 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         if (mUpperTransfersThisFrame == 0U && mUpperDimScrimSeenThisPass &&
             drawW >= 210.0F && drawH >= 48.0F && drawH < 180.0F &&
             drawW >= drawH * 1.4F &&
-            top < 105.0F && bottom > 135.0F && bottom < 220.0F) {
+            top >= 18.0F && top < 105.0F && bottom > 128.0F && bottom < 220.0F) {
             mUpperCenterModalSeenThisPass = true;
         }
         // Standard dialogue boxes (>= 42 px tall) plus wide bottom-band stacked
         // planks (such as wooden signpost boards whose individual rows are ~34 px).
+        // Require a depthless, textured, horizontally centred draw so off-centre
+        // or untextured gameplay effects never mimic a dialogue banner.
+        const bool isTextured = (registers[0x080U] & 0x07U) != 0U;
+        const bool dialogCentered = std::fabs((left + right) * 0.5F - 200.0F) <= 44.0F;
         const bool gameplayLowerHudActive =
             mLastLowerHudPresenceMask.load(std::memory_order_relaxed) != 0U;
         const bool isWideBottomBandPlank =
             drawW >= (gameplayLowerHudActive ? 240.0F : 300.0F) &&
             drawH >= 24.0F && drawH < 42.0F && top >= 108.0F && bottom >= 165.0F;
-        if (mUpperTransfersThisFrame == 0U &&
+        if (mUpperTransfersThisFrame == 0U && isDepthlessColorOverlay && isTextured && dialogCentered &&
             ((drawW >= 180.0F && drawH >= 42.0F && drawH < 210.0F) || isWideBottomBandPlank)) {
             if (top >= 40.0F && bottom >= 165.0F) {
                 mUpperBottomDialogSeenThisPass = true;
@@ -5060,12 +5220,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 top <= 75.0F && bottom <= 155.0F) {
                 mUpperTopDialogSeenThisPass = true;
             }
-            const bool inDialogBand = (top >= 108.0F || bottom <= 120.0F);
+            const bool inBottomBand = (top >= 108.0F && bottom >= 165.0F);
+            const bool inDialogBand = (top >= 108.0F || bottom <= 136.0F);
             const bool allowNarrowBand =
                 (gameplayLowerHudActive || mUpperBandDialogActive.load(std::memory_order_relaxed)) &&
                 !mLowerMenuShown.load(std::memory_order_relaxed) &&
-                !mUpperCenterModalSeenThisPass &&
-                !mUpperCenterModalActive.load(std::memory_order_relaxed);
+                (inBottomBand || (!mUpperCenterModalSeenThisPass &&
+                                  !mUpperCenterModalActive.load(std::memory_order_relaxed)));
             const float bandMinWidth = allowNarrowBand ? 240.0F : 320.0F;
             if (inDialogBand && (drawW >= bandMinWidth || isWideBottomBandPlank)) {
                 mUpperBandDialogSeenThisPass = true;
@@ -5125,6 +5286,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                      bool inCompose) noexcept {
         if (!mLowerPopupTransform.Valid() ||
             mLowerPopupTransformSuppressed.load(std::memory_order_relaxed)) {
+            mPrevLowerPopupActive = false;
             return;
         }
         const auto& cfg = mLowerPopupTransform;
@@ -5139,6 +5301,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             return;
         }
         bool apply = false;
+        float refSrcLeft = mCurrentLowerPopupSrcLeft;
+        float refSrcTop = mCurrentLowerPopupSrcTop;
+        float refDstLeft = mCurrentLowerPopupDstLeft;
+        float refDstTop = mCurrentLowerPopupDstTop;
         if (!mCurrentLowerPopupActive) {
             const uint32_t tex0Dim = registers[0x082U];
             const uint16_t tex0W = static_cast<uint16_t>((tex0Dim >> 16U) & 0x7FFU);
@@ -5180,6 +5346,22 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mCurrentLowerPopupDstTop = std::clamp(targetTop, cfg.ClampTop, maxDstTop);
                 mCurrentLowerPopupDstRight = mCurrentLowerPopupDstLeft + dstW;
                 mCurrentLowerPopupDstBottom = mCurrentLowerPopupDstTop + dstH;
+                refSrcLeft = mCurrentLowerPopupSrcLeft;
+                refSrcTop = mCurrentLowerPopupSrcTop;
+                refDstLeft = mCurrentLowerPopupDstLeft;
+                refDstTop = mCurrentLowerPopupDstTop;
+                apply = true;
+            } else if (mPrevLowerPopupActive &&
+                       left >= mPrevLowerPopupSrcLeft - cfg.ChildPadLeft &&
+                       right <= mPrevLowerPopupSrcRight + cfg.ChildPadRight &&
+                       top >= mPrevLowerPopupSrcTop - cfg.ChildPadTop &&
+                       bottom <= mPrevLowerPopupSrcBottom + cfg.ChildPadBottom &&
+                       drawW <= cfg.ProbeMaxWidth + 16.0F &&
+                       drawH <= cfg.ProbeMaxHeight + 80.0F) {
+                refSrcLeft = mPrevLowerPopupSrcLeft;
+                refSrcTop = mPrevLowerPopupSrcTop;
+                refDstLeft = mPrevLowerPopupDstLeft;
+                refDstTop = mPrevLowerPopupDstTop;
                 apply = true;
             }
         } else {
@@ -5198,10 +5380,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const float s = cfg.Scale;
         const float relX = static_cast<float>(vpCornerX - mLowerBaseCornerX);
         const float relY = static_cast<float>(vpCornerY - mLowerBaseCornerY);
-        const float newRelX = (kCtrLowerScreenHeight - mCurrentLowerPopupDstTop) -
-                              s * (kCtrLowerScreenHeight - mCurrentLowerPopupSrcTop) + s * relX;
-        const float newRelY = (kCtrLowerScreenWidth - mCurrentLowerPopupDstLeft) -
-                              s * (kCtrLowerScreenWidth - mCurrentLowerPopupSrcLeft) + s * relY;
+        const float newRelX = (kCtrLowerScreenHeight - refDstTop) -
+                              s * (kCtrLowerScreenHeight - refSrcTop) + s * relX;
+        const float newRelY = (kCtrLowerScreenWidth - refDstLeft) -
+                              s * (kCtrLowerScreenWidth - refSrcLeft) + s * relY;
         (void)EnsureScratchGroupsDecoded(
             CtrWidescreenMeasureDetail::kDirtyViewportScissor,
             registers, indexed, pagedRegisters);
@@ -5494,10 +5676,19 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const bool bandDialog = (mUpperBandDialogSeenThisPass ||
                                  mUpperBandDialogActive.load(std::memory_order_relaxed)) &&
                                 !mLowerMenuShown.load(std::memory_order_relaxed);
-        if (mUpperCenterModalSeenThisPass ||
-            mUpperCenterModalActive.load(std::memory_order_relaxed) ||
-            (!bandDialog && (mUpperDimScrimSeenThisPass ||
-                             mUpperPauseDimActive.load(std::memory_order_relaxed)))) {
+        const bool centerModal = mUpperCenterModalSeenThisPass ||
+                                 mUpperCenterModalActive.load(std::memory_order_relaxed);
+        // When a centre popup (such as a map-unlock card) opens above an active
+        // bottom dialogue banner, leave the centre card untransformed while
+        // keeping the bottom dialogue band (top >= 108) compactly scaled.
+        if (centerModal && !(bandDialog && top >= 108.0F)) {
+            if (!bandDialog) {
+                mUpperDialogTransformHeldThisPass = true;
+            }
+            return false;
+        }
+        if (!bandDialog && (mUpperDimScrimSeenThisPass ||
+                            mUpperPauseDimActive.load(std::memory_order_relaxed))) {
             mUpperDialogTransformHeldThisPass = true;
             return false;
         }
@@ -5512,11 +5703,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         // move it: a bar that was held in place (under a menu's scrim) must
         // not shrink whatever is drawn in its area the frame after it goes.
         const bool carried = !mUpperDialogTransformHeldLastPass;
-        const bool bottomActive = mUpperBottomDialogSeenThisPass ||
-                                  (carried && mUpperBottomDialogActive.load(std::memory_order_relaxed));
-        const bool topActive = cfg.ApplyToTopDialog && cfg.TopSrcBottom > cfg.TopSrcTop &&
-                               (mUpperTopDialogSeenThisPass ||
-                                (carried && mUpperTopDialogActive.load(std::memory_order_relaxed)));
+        const bool bottomActive =
+            mUpperBottomDialogSeenThisPass ||
+            (carried && (mUpperBottomDialogActive.load(std::memory_order_relaxed) ||
+                         mUpperBottomDialogGracePasses > 0U));
+        const bool topActive =
+            cfg.ApplyToTopDialog && cfg.TopSrcBottom > cfg.TopSrcTop &&
+            (mUpperTopDialogSeenThisPass ||
+             (carried && (mUpperTopDialogActive.load(std::memory_order_relaxed) ||
+                          mUpperTopDialogGracePasses > 0U)));
         float anchorY = 0.0F;
         float targetY = 0.0F;
         bool matched = false;
@@ -5533,8 +5728,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             targetY = cfg.TargetY;
             matched = true;
         } else if (topActive &&
-                   left >= cfg.SrcLeft - kTol && right <= cfg.SrcRight + kTol &&
-                   top >= cfg.TopSrcTop - kTol && bottom <= cfg.TopSrcBottom + kTol) {
+                   ((left >= cfg.SrcLeft - kTol && right <= cfg.SrcRight + kTol &&
+                     top >= cfg.TopSrcTop - kTol && bottom <= cfg.TopSrcBottom + kTol) ||
+                    inChoiceBand)) {
             anchorY = cfg.TopAnchorY;
             targetY = cfg.TopTargetY;
             matched = true;
@@ -5577,10 +5773,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     }
 
     [[nodiscard]] bool IsUpperDimModalActive() const noexcept {
-        // Only scale gameplay centred confirmation modals (never Title Screen
-        // fades/logos, File Select, or top-aligned minigame timers).
-        if (!mLowerHudComposeEnabled.load(std::memory_order_relaxed) ||
-            mLowerMenuShown.load(std::memory_order_relaxed)) {
+        // Only scale gameplay centred confirmation modals over a live 3D scene
+        // (never 2D menus such as File Select, or screens with an active
+        // upper/lower dialogue banner).
+        const bool hasUpper3d =
+            mCurrentUpper3dSceneSeen || mUpper3dSceneActive.load(std::memory_order_relaxed);
+        if (!hasUpper3d) {
             return false;
         }
         const bool upperBandDialog =
@@ -5607,6 +5805,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const float drawW = right - left;
         const float drawH = bottom - top;
         if (!(drawW > 0.0F && drawH > 0.0F) || (drawW >= 390.0F && drawH >= 230.0F)) {
+            return false;
+        }
+        // Keep narrow top-edge minigame timers and status counters pinned in
+        // their steady top position during start-countdown banners.
+        if (bottom <= 58.0F && drawW < 180.0F) {
             return false;
         }
         const float s = mUpperDimModalScale;
@@ -5642,6 +5845,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         NoteUpperUiBounds(cx + (left - cx) * s, cx + (right - cx) * s,
                           cy + (top - cy) * s, cy + (bottom - cy) * s, 0.0F);
         return true;
+    }
+
+    [[nodiscard]] float EffectiveLowerTargetX(const CtrTitleProfile::LowerHudRegion& r) const noexcept {
+        if (r.AlignXWhenRegionMask == 0U) {
+            return r.TargetX;
+        }
+        const uint8_t activeMask =
+            static_cast<uint8_t>(mCurrentLowerMatchedHudMask |
+                                 mLastMatchedLowerHudMask.load(std::memory_order_relaxed));
+        return (activeMask & r.AlignXWhenRegionMask) == 0U ? r.AbsentTargetX : r.TargetX;
     }
 
     [[nodiscard]] float EffectiveLowerTargetY(const CtrTitleProfile::LowerHudRegion& r) const noexcept {
@@ -5694,7 +5907,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 continue;
             }
             const CtrScreenPoint target = ScaleCtrHudCornerTarget(
-                r.TargetX + nudgeX, EffectiveLowerTargetY(r) + nudgeY, r.WideSide, hudScale);
+                EffectiveLowerTargetX(r) + nudgeX, EffectiveLowerTargetY(r) + nudgeY, r.WideSide, hudScale);
             const float scale = r.Scale * hudScale;
             const float dstShift = wideMargin * r.WideSide;
             const float dstLeft = target.X + (r.SrcLeft - r.AnchorX) * scale + dstShift;
@@ -5948,6 +6161,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     float mCurrentLowerPopupDstTop = 0.0F;
     float mCurrentLowerPopupDstRight = 0.0F;
     float mCurrentLowerPopupDstBottom = 0.0F;
+    bool mPrevLowerPopupActive = false;
+    float mPrevLowerPopupSrcLeft = 0.0F;
+    float mPrevLowerPopupSrcTop = 0.0F;
+    float mPrevLowerPopupSrcRight = 0.0F;
+    float mPrevLowerPopupSrcBottom = 0.0F;
+    float mPrevLowerPopupDstLeft = 0.0F;
+    float mPrevLowerPopupDstTop = 0.0F;
+    float mPrevLowerPopupDstRight = 0.0F;
+    float mPrevLowerPopupDstBottom = 0.0F;
     std::atomic<uint64_t> mLastLowerPopupSrcPacked{0U};
     std::atomic<uint64_t> mLastLowerPopupDstPacked{0U};
     std::atomic<uint8_t> mLowerHudAbsentFrames{255U};
@@ -5997,6 +6219,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mUpperBandDialogActive{false};
     bool mUpperDialogTransformHeldThisPass = false;
     bool mUpperDialogTransformHeldLastPass = false;
+    uint8_t mUpperBottomDialogGracePasses = 0U;
+    uint8_t mUpperTopDialogGracePasses = 0U;
     // The lower screen fits (or is shown by) an AutoModal rule.
     std::atomic<bool> mLowerMenuShown{false};
     std::atomic<bool> mUpperWideOverlayActive{false};
@@ -6006,6 +6230,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mUpperPauseDimActive{false};
     uint8_t mUpperPauseDimStreak = 0U;
     std::atomic<bool> mUpperCenterModalActive{false};
+    std::array<Upper3dSceneProjection, 8> mCurrentUpper3dProjections{};
+    uint8_t mCurrentUpper3dProjectionCount = 0U;
+    std::array<Upper3dSceneProjection, 8> mPrevUpper3dProjections{};
+    uint8_t mPrevUpper3dProjectionCount = 0U;
     uint8_t mCurrentUpperUiOverlapMask = 0U;
     uint8_t mPrevUpperUiOverlapMask = 0U;
     uint8_t mComposedUpperUiOverlapMask = 0U;

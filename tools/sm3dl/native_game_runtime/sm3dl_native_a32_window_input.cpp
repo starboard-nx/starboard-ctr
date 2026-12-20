@@ -468,7 +468,9 @@ struct SwitchNpadFifoReader {
       }
       samples[validCount++] = {
           states[i].sampling_number,
-          Sm3dlNativeGame::MapSwitchNpadButtonsToGamepadMask(states[i].buttons),
+          Sm3dlNativeGame::MapSwitchNpadButtonsToGamepadMask(
+              states[i].buttons,
+              Ship::ConnectedPhysicalDeviceManager::SwitchCrossedShoulders()),
       };
     }
     if (validCount == 0U) {
@@ -868,20 +870,26 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       menuButtons.X = held(SDL_CONTROLLER_BUTTON_X);
       menuButtons.Y = held(SDL_CONTROLLER_BUTTON_Y);
 #if defined(__SWITCH__)
-      // ConnectedPhysicalDeviceManager crosses Switch shoulders in SDL2
-      // (ZL/ZR -> Left/RightShoulder, L/R -> Left/RightTrigger) so 3DS L/R
-      // ergonomics land on ZL/ZR. Translate back to physical Switch labels
-      // for host UI menus (L/R Quality/Presets, L+R+Plus/Minus shortcuts).
-      menuButtons.L = (rawPadButtons & (uint32_t{1U} << 30)) != 0U;
-      menuButtons.R = (rawPadButtons & (uint32_t{1U} << 31)) != 0U;
-      menuButtons.ZL = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-      menuButtons.ZR = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+      const bool crossShoulders =
+          Ship::ConnectedPhysicalDeviceManager::SwitchCrossedShoulders();
 #else
-      menuButtons.L = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-      menuButtons.R = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-      menuButtons.ZL = (rawPadButtons & (uint32_t{1U} << 30)) != 0U;
-      menuButtons.ZR = (rawPadButtons & (uint32_t{1U} << 31)) != 0U;
+      constexpr bool crossShoulders = false;
 #endif
+      if (crossShoulders) {
+        // ConnectedPhysicalDeviceManager crosses Switch shoulders in SDL2
+        // (ZL/ZR -> Left/RightShoulder, L/R -> Left/RightTrigger) when the
+        // title mirrors ZL/ZR onto L/R. Translate back to physical Switch
+        // labels for host UI menus and title overlays.
+        menuButtons.L = (rawPadButtons & (uint32_t{1U} << 30)) != 0U;
+        menuButtons.R = (rawPadButtons & (uint32_t{1U} << 31)) != 0U;
+        menuButtons.ZL = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+        menuButtons.ZR = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+      } else {
+        menuButtons.L = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+        menuButtons.R = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+        menuButtons.ZL = (rawPadButtons & (uint32_t{1U} << 30)) != 0U;
+        menuButtons.ZR = (rawPadButtons & (uint32_t{1U} << 31)) != 0U;
+      }
       menuButtons.Plus = held(SDL_CONTROLLER_BUTTON_START);
       menuButtons.Minus = held(SDL_CONTROLLER_BUTTON_BACK);
       // The same buttons for the title's native overlay, which names them
@@ -956,28 +964,34 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
     maskBtn(menuButtons.L3, SDL_CONTROLLER_BUTTON_LEFTSTICK);
     maskBtn(menuButtons.R3, SDL_CONTROLLER_BUTTON_RIGHTSTICK);
 #if defined(__SWITCH__)
-    if (menuButtons.L) {
-      shortcutPadMask |= uint32_t{1U} << 30;
-      shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
-    }
-    if (menuButtons.R) {
-      shortcutPadMask |= uint32_t{1U} << 31;
-      shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
-    }
-    maskBtn(menuButtons.ZL, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-    maskBtn(menuButtons.ZR, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+    const bool crossShoulders =
+        Ship::ConnectedPhysicalDeviceManager::SwitchCrossedShoulders();
 #else
-    maskBtn(menuButtons.L, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-    maskBtn(menuButtons.R, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-    if (menuButtons.ZL) {
-      shortcutPadMask |= uint32_t{1U} << 30;
-      shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
-    }
-    if (menuButtons.ZR) {
-      shortcutPadMask |= uint32_t{1U} << 31;
-      shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
-    }
+    constexpr bool crossShoulders = false;
 #endif
+    if (crossShoulders) {
+      if (menuButtons.L) {
+        shortcutPadMask |= uint32_t{1U} << 30;
+        shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
+      }
+      if (menuButtons.R) {
+        shortcutPadMask |= uint32_t{1U} << 31;
+        shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
+      }
+      maskBtn(menuButtons.ZL, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+      maskBtn(menuButtons.ZR, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+    } else {
+      maskBtn(menuButtons.L, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+      maskBtn(menuButtons.R, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+      if (menuButtons.ZL) {
+        shortcutPadMask |= uint32_t{1U} << 30;
+        shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger;
+      }
+      if (menuButtons.ZR) {
+        shortcutPadMask |= uint32_t{1U} << 31;
+        shortcutTapMask |= uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger;
+      }
+    }
     maskBtn(menuButtons.Plus, SDL_CONTROLLER_BUTTON_START);
     maskBtn(menuButtons.Minus, SDL_CONTROLLER_BUTTON_BACK);
   }
@@ -995,17 +1009,23 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   if (!hostGuiVisible &&
       Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
 #if defined(__SWITCH__)
-    shortcutPadMask |= (uint32_t{1U} << 30) | (uint32_t{1U} << 31);
-    shortcutTapMask |=
-        (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger) |
-        (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger);
+    const bool crossShoulders =
+        Ship::ConnectedPhysicalDeviceManager::SwitchCrossedShoulders();
 #else
-    const uint32_t lrMask =
-        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) |
-        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER));
-    shortcutPadMask |= lrMask;
-    shortcutTapMask |= lrMask;
+    constexpr bool crossShoulders = false;
 #endif
+    if (crossShoulders) {
+      shortcutPadMask |= (uint32_t{1U} << 30) | (uint32_t{1U} << 31);
+      shortcutTapMask |=
+          (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger) |
+          (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger);
+    } else {
+      const uint32_t lrMask =
+          (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) |
+          (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER));
+      shortcutPadMask |= lrMask;
+      shortcutTapMask |= lrMask;
+    }
   }
   const uint32_t guestPadButtons = rawPadButtons & ~shortcutPadMask;
   const auto &io = ImGui::GetIO();
@@ -1554,14 +1574,20 @@ bool RefreshLivePadButtonsForHid(
   uint32_t savestateShortcutGamepadMask = 0U;
   if (Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
 #if defined(__SWITCH__)
-    savestateShortcutGamepadMask =
-        (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger) |
-        (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger);
+    const bool crossShoulders =
+        Ship::ConnectedPhysicalDeviceManager::SwitchCrossedShoulders();
 #else
-    savestateShortcutGamepadMask =
-        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) |
-        (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER));
+    constexpr bool crossShoulders = false;
 #endif
+    if (crossShoulders) {
+      savestateShortcutGamepadMask =
+          (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kLeftTrigger) |
+          (uint32_t{1U} << Sm3dlNativeGame::ControllerTapLatch::kRightTrigger);
+    } else {
+      savestateShortcutGamepadMask =
+          (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) |
+          (uint32_t{1U} << static_cast<int>(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER));
+    }
   }
 #if defined(__SWITCH__)
   const auto switchFifo = SwitchNpadFifo().Sample();

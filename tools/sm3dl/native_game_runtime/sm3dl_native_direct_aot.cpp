@@ -453,13 +453,38 @@ const Sm3dlRustAotDispatchEntryV1 *FindRustDispatchEntry(
   return entry;
 }
 
-constexpr size_t kMaxRustAotThumbFastEntries = 16U;
+constexpr size_t kMaxRustAotThumbFastEntries = 32U;
 std::array<RustAotThumbFastEntry, kMaxRustAotThumbFastEntries> gRustAotThumbFastEntries{};
 std::atomic<size_t> gRustAotThumbFastEntryCount{0U};
-thread_local bool gRustAotBlockHooksActive = false;
+struct RustAotThumbHookMask {
+  bool Unfiltered = false;
+  const uint32_t *Pcs = nullptr;
+  size_t PcCount = 0U;
+  const Sm3dlAotBlockEntryFilter *Filter = nullptr;
+};
+thread_local RustAotThumbHookMask gRustAotThumbHookMask{};
+
+[[nodiscard]] bool RustAotThumbPcHooked(uint32_t pc) noexcept {
+  const auto &mask = gRustAotThumbHookMask;
+  if (mask.Unfiltered) {
+    return true;
+  }
+  if (mask.PcCount == 0U) {
+    return false;
+  }
+  if (mask.Filter != nullptr && !mask.Filter->MayContain(pc)) {
+    return false;
+  }
+  for (size_t i = 0U; i < mask.PcCount; ++i) {
+    if (mask.Pcs[i] == pc) {
+      return true;
+    }
+  }
+  return false;
+}
 
 [[nodiscard]] const void *FindRustAotThumbFastEntry(uint32_t pc) noexcept {
-  if (gRustAotBlockHooksActive) {
+  if (RustAotThumbPcHooked(pc)) {
     return nullptr;
   }
   const size_t count = gRustAotThumbFastEntryCount.load(std::memory_order_acquire);
@@ -632,13 +657,26 @@ bool ExecuteRustAotPlugin(
   a32::GuestState observableExitState{};
   bool restoreObservableExitState = false;
   const bool nativeVfp = (plugin->Flags & kSm3dlRustAotFlagNativeVfp) != 0U;
-  struct ScopedBlockHooksFlag {
-    bool Previous = false;
-    explicit ScopedBlockHooksFlag(bool active) noexcept : Previous(gRustAotBlockHooksActive) {
-      gRustAotBlockHooksActive = active;
+  struct ScopedThumbHookMask {
+    RustAotThumbHookMask Previous{};
+    ScopedThumbHookMask(a32::BlockEntryCallback entry,
+                        const uint32_t *pcs,
+                        size_t pcCount,
+                        const Sm3dlAotBlockEntryFilter *filter) noexcept
+        : Previous(gRustAotThumbHookMask) {
+      if (entry != nullptr) {
+        gRustAotThumbHookMask = {
+            (pcCount == 0U && filter == nullptr),
+            pcs,
+            pcCount,
+            filter,
+        };
+      } else {
+        gRustAotThumbHookMask = {};
+      }
     }
-    ~ScopedBlockHooksFlag() { gRustAotBlockHooksActive = Previous; }
-  } blockHooksGuard(blockEntry != nullptr);
+    ~ScopedThumbHookMask() { gRustAotThumbHookMask = Previous; }
+  } thumbHookMaskGuard(blockEntry, blockEntryPcs, blockEntryPcCount, blockEntryFilter);
   try {
     Sm3dlWholeAotExecutionScope executionScope;
     const uint32_t prevSamplePc = sampleProfile ? *plugin->SamplePc : 0U;

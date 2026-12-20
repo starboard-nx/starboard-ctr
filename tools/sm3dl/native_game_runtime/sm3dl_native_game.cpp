@@ -746,6 +746,11 @@ int main(int argc, char** argv) {
                                         libcFns.CxaGuardAcquirePc,
                                         libcFns.AeabiVecCtorNoCookieNoDtorPc,
                                         libcFns.AeabiVecDtorPc,
+                                        libcFns.ThumbVsnprintfPc,
+                                        libcFns.ThumbVswprintfPc,
+                                        libcFns.ThumbMbrlenPc,
+                                        libcFns.ThumbMbrtowcPc,
+                                        libcFns.ThumbLcCtypePtrAddr,
                                     });
                                     std::vector<Sm3dlNativeGame::RustAotThumbFastEntry> thumbFastEntries;
                                     const auto addThumbEntry = [&](uint32_t pc, void (*fn)() noexcept) {
@@ -758,11 +763,25 @@ int main(int argc, char** argv) {
                                     };
                                     addThumbEntry(libcFns.CxaGuardAcquirePc, &sm3dl_fast_cxa_guard_acquire_entry);
                                     addThumbEntry(libcFns.AeabiVecCtorNoCookieNoDtorPc, &sm3dl_fast_aeabi_vec_ctor_entry);
+                                    if (libcFns.AeabiVecCtorNoCookieNoDtorPc != 0U) {
+                                        addThumbEntry(libcFns.AeabiVecCtorNoCookieNoDtorPc + 0x16U, &sm3dl_fast_aeabi_vec_ctor_resume_entry);
+                                        addThumbEntry(libcFns.AeabiVecCtorNoCookieNoDtorPc + 0x18U, &sm3dl_fast_aeabi_vec_ctor_resume_step_entry);
+                                    }
                                     addThumbEntry(libcFns.AeabiVecDtorPc, &sm3dl_fast_aeabi_vec_dtor_entry);
+                                    if (libcFns.AeabiVecDtorPc != 0U) {
+                                        addThumbEntry(libcFns.AeabiVecDtorPc + 0x18U, &sm3dl_fast_aeabi_vec_dtor_resume_entry);
+                                        addThumbEntry(libcFns.AeabiVecDtorPc + 0x12U, &sm3dl_fast_aeabi_vec_dtor_resume_step_entry);
+                                    }
                                     addThumbEntry(libcFns.ThumbPtrNullOrZeroPc, &sm3dl_fast_thumb_ptr_null_or_zero_entry);
                                     addThumbEntry(libcFns.ThumbMemcmpPc, &sm3dl_fast_thumb_memcmp_entry);
                                     addThumbEntry(libcFns.ThumbWcslenPc, &sm3dl_fast_thumb_wcslen_entry);
                                     addThumbEntry(libcFns.ThumbWcsncmpPc, &sm3dl_fast_thumb_wcsncmp_entry);
+                                    addThumbEntry(libcFns.ThumbVsnprintfPc, &sm3dl_fast_thumb_vsnprintf_entry);
+                                    addThumbEntry(libcFns.ThumbVswprintfPc, &sm3dl_fast_thumb_vswprintf_entry);
+                                    if (libcFns.ThumbLcCtypePtrAddr != 0U) {
+                                        addThumbEntry(libcFns.ThumbMbrlenPc, &sm3dl_fast_thumb_mbrlen_entry);
+                                        addThumbEntry(libcFns.ThumbMbrtowcPc, &sm3dl_fast_thumb_mbrtowc_entry);
+                                    }
                                     Sm3dlNativeGame::SetRustAotThumbFastEntries(thumbFastEntries);
                                     std::fprintf(
                                         stderr,

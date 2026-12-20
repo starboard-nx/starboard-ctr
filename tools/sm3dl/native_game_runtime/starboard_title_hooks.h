@@ -183,6 +183,7 @@ struct SettingsMenuTheme {
     // Title-specific bitmap font styling (off by default for generic ports).
     bool UseMarioFontIcons = false;
     bool UseGameTitleFont = false;
+    bool PreferGameBodyFont = false;
     bool BoldGameBodyFont = false;
     bool TitleDropShadow = false;
 };

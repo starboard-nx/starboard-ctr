@@ -2078,6 +2078,195 @@ Sm3dlWholeAotFlow sm3dl_native_aeabi_vec_dtor_fast_c(
     return {Sm3dlWholeAotFlowKind::Returned, origLr, 0U};
 }
 
+static Sm3dlWholeAotFlow RunAeabiVecCtorFromFrame(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state,
+    uint32_t basePc,
+    bool advanceElemFirst) noexcept {
+    const uint32_t resumeThumbPc = (basePc + 0x16U) | 1U;
+    const uint32_t stepThumbPc = (basePc + 0x18U) | 1U;
+    uint32_t rem = state->R[4];
+    uint32_t elem = state->R[5];
+    const uint32_t ctorPc = state->R[6];
+    const uint32_t elemSize = state->R[7];
+    if (advanceElemFirst) {
+        elem += elemSize;
+    }
+    const CtrFastNestedLoopFn runNested = GetCtrFastNestedLoopRunner();
+    while (rem > 0U) {
+        if (context->BlocksRemaining == 0U) {
+            state->R[4] = rem;
+            state->R[5] = elem;
+            return {Sm3dlWholeAotFlowKind::BlockLimit, stepThumbPc, 0U};
+        }
+        --rem;
+        state->R[0] = elem;
+        state->R[4] = rem;
+        state->R[5] = elem;
+        state->R[14] = resumeThumbPc;
+        uint32_t flowKind = 0U;
+        uint32_t flowPc = 0U;
+        uint32_t flowDetail = 0U;
+        if (runNested == nullptr || (ctorPc & 1U) != 0U ||
+            !runNested(guest, context, state, ctorPc, resumeThumbPc,
+                       &flowKind, &flowPc, &flowDetail)) {
+            return {Sm3dlWholeAotFlowKind::Branch, ctorPc, 0U};
+        }
+        const auto kind = static_cast<Sm3dlWholeAotFlowKind>(flowKind);
+        if ((kind == Sm3dlWholeAotFlowKind::Returned ||
+             kind == Sm3dlWholeAotFlowKind::Branch) &&
+            flowPc == resumeThumbPc) {
+            elem += elemSize;
+            continue;
+        }
+        return {kind, flowPc, flowDetail};
+    }
+    // Loop complete: pop the 40-byte Thumb frame (`ldr r0,[sp,#4]; add sp,#20; pop {r4-r7,pc}`).
+    const uint32_t sp = state->R[13];
+    uint32_t frameWords[10]{};
+    NativeA32Memory& memory = context->Memory;
+    if (!memory.ReadWordsFast(sp, frameWords, 10U)) {
+        for (uint32_t i = 0U; i < 10U; ++i) {
+            if (!memory.ReadFast<uint32_t>(sp + i * 4U, &frameWords[i])) {
+                return sm3dl_asm_memory_fault(context, resumeThumbPc, sp + i * 4U);
+            }
+        }
+    }
+    state->R[0] = frameWords[1];
+    state->R[4] = frameWords[5];
+    state->R[5] = frameWords[6];
+    state->R[6] = frameWords[7];
+    state->R[7] = frameWords[8];
+    state->R[13] = sp + 40U;
+    state->R[14] = frameWords[9];
+    return {Sm3dlWholeAotFlowKind::Returned, frameWords[9], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_aeabi_vec_ctor_resume_fast_c(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (guest == nullptr || context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    const uint32_t basePc = GetCtrFastThumbTargets().AeabiVecCtorNoCookieNoDtorPc;
+    if (basePc == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, state->R[14], 0U};
+    }
+    return RunAeabiVecCtorFromFrame(guest, context, state, basePc, true);
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_aeabi_vec_ctor_resume_step_fast_c(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (guest == nullptr || context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    const uint32_t basePc = GetCtrFastThumbTargets().AeabiVecCtorNoCookieNoDtorPc;
+    if (basePc == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, state->R[14], 0U};
+    }
+    return RunAeabiVecCtorFromFrame(guest, context, state, basePc, false);
+}
+
+static Sm3dlWholeAotFlow RunAeabiVecDtorFromFrame(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state,
+    uint32_t basePc,
+    bool checkDoneFirst) noexcept {
+    const uint32_t resumeThumbPc = (basePc + 0x18U) | 1U;
+    const uint32_t stepThumbPc = (basePc + 0x12U) | 1U;
+    uint32_t elem = state->R[4];
+    const uint32_t arrayPtr = state->R[5];
+    const uint32_t dtorPc = state->R[6];
+    const uint32_t elemSize = state->R[7];
+    const CtrFastNestedLoopFn runNested = GetCtrFastNestedLoopRunner();
+    bool checkDone = checkDoneFirst;
+    for (;;) {
+        if (checkDone && elem == arrayPtr) {
+            break;
+        }
+        checkDone = true;
+        if (context->BlocksRemaining == 0U) {
+            state->R[4] = elem;
+            return {Sm3dlWholeAotFlowKind::BlockLimit, stepThumbPc, 0U};
+        }
+        elem -= elemSize;
+        state->R[0] = elem;
+        state->R[4] = elem;
+        state->R[14] = resumeThumbPc;
+        uint32_t flowKind = 0U;
+        uint32_t flowPc = 0U;
+        uint32_t flowDetail = 0U;
+        if (runNested == nullptr || (dtorPc & 1U) != 0U ||
+            !runNested(guest, context, state, dtorPc, resumeThumbPc,
+                       &flowKind, &flowPc, &flowDetail)) {
+            return {Sm3dlWholeAotFlowKind::Branch, dtorPc, 0U};
+        }
+        const auto kind = static_cast<Sm3dlWholeAotFlowKind>(flowKind);
+        if ((kind == Sm3dlWholeAotFlowKind::Returned ||
+             kind == Sm3dlWholeAotFlowKind::Branch) &&
+            flowPc == resumeThumbPc) {
+            continue;
+        }
+        return {kind, flowPc, flowDetail};
+    }
+    const uint32_t sp = state->R[13];
+    uint32_t frameWords[6]{};
+    NativeA32Memory& memory = context->Memory;
+    if (!memory.ReadWordsFast(sp, frameWords, 6U)) {
+        for (uint32_t i = 0U; i < 6U; ++i) {
+            if (!memory.ReadFast<uint32_t>(sp + i * 4U, &frameWords[i])) {
+                return sm3dl_asm_memory_fault(context, resumeThumbPc, sp + i * 4U);
+            }
+        }
+    }
+    state->R[0] = arrayPtr - 8U;
+    state->R[3] = frameWords[0];
+    state->R[4] = frameWords[1];
+    state->R[5] = frameWords[2];
+    state->R[6] = frameWords[3];
+    state->R[7] = frameWords[4];
+    state->R[13] = sp + 24U;
+    state->R[14] = frameWords[5];
+    return {Sm3dlWholeAotFlowKind::Returned, frameWords[5], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_aeabi_vec_dtor_resume_fast_c(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (guest == nullptr || context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    const uint32_t basePc = GetCtrFastThumbTargets().AeabiVecDtorPc;
+    if (basePc == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, state->R[14], 0U};
+    }
+    return RunAeabiVecDtorFromFrame(guest, context, state, basePc, true);
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_aeabi_vec_dtor_resume_step_fast_c(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (guest == nullptr || context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    const uint32_t basePc = GetCtrFastThumbTargets().AeabiVecDtorPc;
+    if (basePc == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, state->R[14], 0U};
+    }
+    return RunAeabiVecDtorFromFrame(guest, context, state, basePc, false);
+}
+
 __attribute__((used))
 Sm3dlWholeAotFlow sm3dl_native_vec3_div_scalar_fast_c(
     a32::GuestState* guest,
@@ -2208,6 +2397,86 @@ Sm3dlWholeAotFlow sm3dl_native_thumb_wcsncmp_fast_c(
     }
     state->R[0] = static_cast<uint32_t>(cmp);
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_thumb_vsnprintf_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t written = 0U;
+    if (ExecuteCtrFastVsnprintf(context->Memory, state->R[0], state->R[1],
+                                state->R[2], state->R[3], written)) {
+        state->R[0] = written;
+        return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+    }
+    const uint32_t basePc = GetCtrFastThumbTargets().ThumbVsnprintfPc;
+    if (basePc != 0U) {
+        return {Sm3dlWholeAotFlowKind::BlockLimit, basePc | 1U, 0U};
+    }
+    return {Sm3dlWholeAotFlowKind::Unsupported, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_thumb_vswprintf_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t written = 0U;
+    if (ExecuteCtrFastVswprintf(context->Memory, state->R[0], state->R[1],
+                                state->R[2], state->R[3], written)) {
+        state->R[0] = written;
+        return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+    }
+    const uint32_t basePc = GetCtrFastThumbTargets().ThumbVswprintfPc;
+    if (basePc != 0U) {
+        return {Sm3dlWholeAotFlowKind::BlockLimit, basePc | 1U, 0U};
+    }
+    return {Sm3dlWholeAotFlowKind::Unsupported, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_thumb_mbrlen_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    const CtrFastThumbTargets targets = GetCtrFastThumbTargets();
+    uint32_t res = 0U;
+    if (ExecuteCtrFastMbrtowc(context->Memory, targets.ThumbLcCtypePtrAddr,
+                              0U, state->R[0], state->R[1], state->R[2], res)) {
+        state->R[0] = res;
+        return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+    }
+    if (targets.ThumbMbrlenPc != 0U) {
+        return {Sm3dlWholeAotFlowKind::BlockLimit, targets.ThumbMbrlenPc | 1U, 0U};
+    }
+    return {Sm3dlWholeAotFlowKind::Unsupported, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_thumb_mbrtowc_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    const CtrFastThumbTargets targets = GetCtrFastThumbTargets();
+    uint32_t res = 0U;
+    if (ExecuteCtrFastMbrtowc(context->Memory, targets.ThumbLcCtypePtrAddr,
+                              state->R[0], state->R[1], state->R[2], state->R[3], res)) {
+        state->R[0] = res;
+        return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+    }
+    if (targets.ThumbMbrtowcPc != 0U) {
+        return {Sm3dlWholeAotFlowKind::BlockLimit, targets.ThumbMbrtowcPc | 1U, 0U};
+    }
+    return {Sm3dlWholeAotFlowKind::Unsupported, state->R[14], 0U};
 }
 
 __attribute__((used, visibility("hidden"))) uint32_t gSm3dlFastAtanIdxTableAddr = 0U;
@@ -4011,6 +4280,39 @@ __asm__(
     "  ldp  x29, x30, [sp], #16\n"
     "  ret\n"
     ".size sm3dl_fast_aeabi_vec_ctor_entry, .-sm3dl_fast_aeabi_vec_ctor_entry\n"
+    // Resume entries for __aeabi_vec_ctor_nocookie_nodtor after mid-array BlockLimit/SVC.
+    ".balign 16\n"
+    ".global sm3dl_fast_aeabi_vec_ctor_resume_entry\n"
+    ".type sm3dl_fast_aeabi_vec_ctor_resume_entry, %function\n"
+    "sm3dl_fast_aeabi_vec_ctor_resume_entry:\n"
+    "  stp  x29, x30, [sp, #-16]!\n"
+    "  mov  x29, sp\n"
+    "  str  w4, [x20, #76]\n"
+    "  mov  x0, x23\n"
+    "  mov  x1, x20\n"
+    "  mov  x2, x21\n"
+    "  bl   sm3dl_native_aeabi_vec_ctor_resume_fast_c\n"
+    "  ldr  w4, [x20, #76]\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp  x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size sm3dl_fast_aeabi_vec_ctor_resume_entry, .-sm3dl_fast_aeabi_vec_ctor_resume_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_aeabi_vec_ctor_resume_step_entry\n"
+    ".type sm3dl_fast_aeabi_vec_ctor_resume_step_entry, %function\n"
+    "sm3dl_fast_aeabi_vec_ctor_resume_step_entry:\n"
+    "  stp  x29, x30, [sp, #-16]!\n"
+    "  mov  x29, sp\n"
+    "  str  w4, [x20, #76]\n"
+    "  mov  x0, x23\n"
+    "  mov  x1, x20\n"
+    "  mov  x2, x21\n"
+    "  bl   sm3dl_native_aeabi_vec_ctor_resume_step_fast_c\n"
+    "  ldr  w4, [x20, #76]\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp  x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size sm3dl_fast_aeabi_vec_ctor_resume_step_entry, .-sm3dl_fast_aeabi_vec_ctor_resume_step_entry\n"
     // Thumb CRT __aeabi_vec_dtor (R[0]=arr, R[1]=dtor, R[2]=sz, R[3]=n -> R[0]=arr-8).
     ".balign 16\n"
     ".global sm3dl_fast_aeabi_vec_dtor_entry\n"
@@ -4035,6 +4337,39 @@ __asm__(
     "  ldp  x29, x30, [sp], #16\n"
     "  ret\n"
     ".size sm3dl_fast_aeabi_vec_dtor_entry, .-sm3dl_fast_aeabi_vec_dtor_entry\n"
+    // Resume entries for __aeabi_vec_dtor after mid-array BlockLimit/SVC.
+    ".balign 16\n"
+    ".global sm3dl_fast_aeabi_vec_dtor_resume_entry\n"
+    ".type sm3dl_fast_aeabi_vec_dtor_resume_entry, %function\n"
+    "sm3dl_fast_aeabi_vec_dtor_resume_entry:\n"
+    "  stp  x29, x30, [sp, #-16]!\n"
+    "  mov  x29, sp\n"
+    "  str  w4, [x20, #76]\n"
+    "  mov  x0, x23\n"
+    "  mov  x1, x20\n"
+    "  mov  x2, x21\n"
+    "  bl   sm3dl_native_aeabi_vec_dtor_resume_fast_c\n"
+    "  ldr  w4, [x20, #76]\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp  x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size sm3dl_fast_aeabi_vec_dtor_resume_entry, .-sm3dl_fast_aeabi_vec_dtor_resume_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_aeabi_vec_dtor_resume_step_entry\n"
+    ".type sm3dl_fast_aeabi_vec_dtor_resume_step_entry, %function\n"
+    "sm3dl_fast_aeabi_vec_dtor_resume_step_entry:\n"
+    "  stp  x29, x30, [sp, #-16]!\n"
+    "  mov  x29, sp\n"
+    "  str  w4, [x20, #76]\n"
+    "  mov  x0, x23\n"
+    "  mov  x1, x20\n"
+    "  mov  x2, x21\n"
+    "  bl   sm3dl_native_aeabi_vec_dtor_resume_step_fast_c\n"
+    "  ldr  w4, [x20, #76]\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp  x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size sm3dl_fast_aeabi_vec_dtor_resume_step_entry, .-sm3dl_fast_aeabi_vec_dtor_resume_step_entry\n"
     // Pure-leaf wrapper adding +16 to R[0] before CTR OS CriticalSection::Enter.
     ".balign 16\n"
     ".global sm3dl_fast_critsec_enter_off16_entry\n"
@@ -4425,6 +4760,34 @@ __asm__(
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Ltwncmp_slow, sm3dl_native_thumb_wcsncmp_fast_c\n"
     ".size sm3dl_fast_thumb_wcsncmp_entry, .-sm3dl_fast_thumb_wcsncmp_entry\n"
+    // Thumb CRT vsnprintf(dst, size, fmt, ap) -> host-native C99 fast path with exact fallback.
+    ".balign 16\n"
+    ".global sm3dl_fast_thumb_vsnprintf_entry\n"
+    ".type sm3dl_fast_thumb_vsnprintf_entry, %function\n"
+    "sm3dl_fast_thumb_vsnprintf_entry:\n"
+    "SM3DL_FAST_SLOW_TRAMP .Ltvsnp_body, sm3dl_native_thumb_vsnprintf_fast_c\n"
+    ".size sm3dl_fast_thumb_vsnprintf_entry, .-sm3dl_fast_thumb_vsnprintf_entry\n"
+    // Thumb CRT vswprintf(dst, count, fmt, ap) -> host-native UTF-16 C99 fast path.
+    ".balign 16\n"
+    ".global sm3dl_fast_thumb_vswprintf_entry\n"
+    ".type sm3dl_fast_thumb_vswprintf_entry, %function\n"
+    "sm3dl_fast_thumb_vswprintf_entry:\n"
+    "SM3DL_FAST_SLOW_TRAMP .Ltvswp_body, sm3dl_native_thumb_vswprintf_fast_c\n"
+    ".size sm3dl_fast_thumb_vswprintf_entry, .-sm3dl_fast_thumb_vswprintf_entry\n"
+    // Thumb CRT mbrlen(s, n, ps) -> host-native RVCT single-byte-locale fast path.
+    ".balign 16\n"
+    ".global sm3dl_fast_thumb_mbrlen_entry\n"
+    ".type sm3dl_fast_thumb_mbrlen_entry, %function\n"
+    "sm3dl_fast_thumb_mbrlen_entry:\n"
+    "SM3DL_FAST_SLOW_TRAMP .Ltmbrlen_body, sm3dl_native_thumb_mbrlen_fast_c\n"
+    ".size sm3dl_fast_thumb_mbrlen_entry, .-sm3dl_fast_thumb_mbrlen_entry\n"
+    // Thumb CRT mbrtowc(pwc, s, n, ps) -> host-native RVCT single-byte-locale fast path.
+    ".balign 16\n"
+    ".global sm3dl_fast_thumb_mbrtowc_entry\n"
+    ".type sm3dl_fast_thumb_mbrtowc_entry, %function\n"
+    "sm3dl_fast_thumb_mbrtowc_entry:\n"
+    "SM3DL_FAST_SLOW_TRAMP .Ltmbrtowc_body, sm3dl_native_thumb_mbrtowc_fast_c\n"
+    ".size sm3dl_fast_thumb_mbrtowc_entry, .-sm3dl_fast_thumb_mbrtowc_entry\n"
     // Pure-leaf single-page MTX33Copy (36 bytes, overlap-safe).
     ".balign 16\n"
     ".global sm3dl_fast_mtx33_copy_entry\n"

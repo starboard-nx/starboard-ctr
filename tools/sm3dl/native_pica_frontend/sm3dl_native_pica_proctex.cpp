@@ -1,11 +1,12 @@
 #include "sm3dl_native_pica_proctex.h"
+#include "sm3dl_native_pica_source_builder.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstring>
-#include <iomanip>
 #include <limits>
 #include <sstream>
 
@@ -131,15 +132,20 @@ bool ValidateProcTexConfig(const ProcTexConfig& config, std::string* error) {
     return true;
 }
 
-std::string FloatLiteral(float value) {
+void AppendFloatLiteral(PicaShaderSourceBuilder& source, float value) {
     if (!std::isfinite(value)) {
-        return value < 0.0F ? "-3.402823466e+38" : "3.402823466e+38";
+        source << (value < 0.0F ? "-3.402823466e+38" : "3.402823466e+38");
+        return;
     }
-    std::ostringstream literal;
-    literal << std::scientific
-            << std::setprecision(std::numeric_limits<float>::max_digits10)
-            << value;
-    return literal.str();
+    char buf[32];
+    const auto [ptr, ec] = std::to_chars(
+        buf, buf + sizeof(buf), value, std::chars_format::scientific,
+        std::numeric_limits<float>::max_digits10);
+    if (ec == std::errc{}) {
+        source << std::string_view(buf, static_cast<size_t>(ptr - buf));
+    } else {
+        source << "0.000000000e+00";
+    }
 }
 
 std::array<float, 2> DecodeProcTexValue(uint32_t raw) {
@@ -170,15 +176,18 @@ std::array<float, 4> DecodeColorDifference(uint32_t raw) {
     return result;
 }
 
-void AppendValueLuts(std::ostringstream& source,
+void AppendValueLuts(PicaShaderSourceBuilder& source,
                      const Sm3dlPicaProcTexLutState& luts) {
     source << "const vec2 pica_proctex_value_lut[384] = vec2[384](\n";
     size_t emitted = 0;
     const auto appendTable = [&](const auto& table) {
         for (const uint32_t raw : table) {
             const auto value = DecodeProcTexValue(raw);
-            source << "vec2(" << FloatLiteral(value[0]) << ','
-                   << FloatLiteral(value[1]) << ')';
+            source << "vec2(";
+            AppendFloatLiteral(source, value[0]);
+            source << ',';
+            AppendFloatLiteral(source, value[1]);
+            source << ')';
             if (++emitted != 384U) {
                 source << ',';
             }
@@ -191,16 +200,22 @@ void AppendValueLuts(std::ostringstream& source,
     source << ");\n";
 }
 
-void AppendColorLuts(std::ostringstream& source,
+void AppendColorLuts(PicaShaderSourceBuilder& source,
                      const Sm3dlPicaProcTexLutState& luts) {
     const auto append = [&](const char* name, const auto& table,
                             const auto& decode) {
         source << "const vec4 " << name << "[256] = vec4[256](\n";
         for (size_t index = 0; index < table.size(); ++index) {
             const auto value = decode(table[index]);
-            source << "vec4(" << FloatLiteral(value[0]) << ','
-                   << FloatLiteral(value[1]) << ',' << FloatLiteral(value[2])
-                   << ',' << FloatLiteral(value[3]) << ')';
+            source << "vec4(";
+            AppendFloatLiteral(source, value[0]);
+            source << ',';
+            AppendFloatLiteral(source, value[1]);
+            source << ',';
+            AppendFloatLiteral(source, value[2]);
+            source << ',';
+            AppendFloatLiteral(source, value[3]);
+            source << ')';
             if (index + 1U != table.size()) {
                 source << ',';
             }
@@ -214,21 +229,23 @@ void AppendColorLuts(std::ostringstream& source,
            [](uint32_t raw) { return DecodeColorDifference(raw); });
 }
 
-std::string ShiftExpression(const char* coordinate, uint8_t mode,
-                            uint8_t clamp) {
+void AppendShiftExpression(PicaShaderSourceBuilder& source,
+                           const char* coordinate, uint8_t mode,
+                           uint8_t clamp) {
     if (mode == 0U) {
-        return "0.0";
+        source << "0.0";
+        return;
     }
     const char* offset = clamp == 3U ? "1.0" : "0.5";
     if (mode == 1U) {
-        return std::string(offset) + " * float((int(" + coordinate +
-               ") / 2) % 2)";
+        source << offset << " * float((int(" << coordinate << ") / 2) % 2)";
+    } else {
+        source << offset << " * float(((int(" << coordinate
+               << ") + 1) / 2) % 2)";
     }
-    return std::string(offset) + " * float(((int(" + coordinate +
-           ") + 1) / 2) % 2)";
 }
 
-void AppendClamp(std::ostringstream& source, const char* value,
+void AppendClamp(PicaShaderSourceBuilder& source, const char* value,
                  uint8_t mode) {
     switch (mode) {
     case 0U:
@@ -251,7 +268,7 @@ void AppendClamp(std::ostringstream& source, const char* value,
     }
 }
 
-std::string CombinedCoordinate(uint8_t combiner) {
+const char* CombinedCoordinate(uint8_t combiner) noexcept {
     switch (combiner) {
     case 0U:
         return "u";
@@ -278,16 +295,20 @@ std::string CombinedCoordinate(uint8_t combiner) {
     }
 }
 
-void AppendNoise(std::ostringstream& source, const ProcTexConfig& config) {
-    source << "const vec2 pica_proctex_noise_f = vec2("
-           << FloatLiteral(config.NoiseFrequency[0]) << ','
-           << FloatLiteral(config.NoiseFrequency[1]) << ");\n"
-           << "const vec2 pica_proctex_noise_a = vec2("
-           << FloatLiteral(config.NoiseAmplitude[0]) << ','
-           << FloatLiteral(config.NoiseAmplitude[1]) << ");\n"
-           << "const vec2 pica_proctex_noise_p = vec2("
-           << FloatLiteral(config.NoisePhase[0]) << ','
-           << FloatLiteral(config.NoisePhase[1]) << ");\n"
+void AppendNoise(PicaShaderSourceBuilder& source, const ProcTexConfig& config) {
+    source << "const vec2 pica_proctex_noise_f = vec2(";
+    AppendFloatLiteral(source, config.NoiseFrequency[0]);
+    source << ',';
+    AppendFloatLiteral(source, config.NoiseFrequency[1]);
+    source << ");\nconst vec2 pica_proctex_noise_a = vec2(";
+    AppendFloatLiteral(source, config.NoiseAmplitude[0]);
+    source << ',';
+    AppendFloatLiteral(source, config.NoiseAmplitude[1]);
+    source << ");\nconst vec2 pica_proctex_noise_p = vec2(";
+    AppendFloatLiteral(source, config.NoisePhase[0]);
+    source << ',';
+    AppendFloatLiteral(source, config.NoisePhase[1]);
+    source << ");\n"
            << R"(
 int pica_proctex_noise_rand_1d(int v) {
     const int table[16] = int[16](0,4,10,8,4,9,7,12,5,15,13,14,11,15,2,11);
@@ -319,7 +340,7 @@ float pica_proctex_noise_coef(vec2 x) {
 )";
 }
 
-void AppendColorSampler(std::ostringstream& source,
+void AppendColorSampler(PicaShaderSourceBuilder& source,
                         const ProcTexConfig& config) {
     source << "vec4 pica_sample_proctex_color(float lut_coord, int level) {\n"
            << "    int lut_width = " << static_cast<uint32_t>(config.Width)
@@ -344,7 +365,7 @@ void AppendColorSampler(std::ostringstream& source,
     source << "}\n";
 }
 
-void AppendMainSampler(std::ostringstream& source,
+void AppendMainSampler(PicaShaderSourceBuilder& source,
                        const ProcTexConfig& config) {
     source << "vec4 pica_sample_proctex() {\n"
            << "    vec2 uv = abs(pica_texcoord"
@@ -353,21 +374,25 @@ void AppendMainSampler(std::ostringstream& source,
                                         : 0U)
            << ");\n"
               "    vec2 duv = max(abs(dFdx(uv)), abs(dFdy(uv)));\n"
-           << "    const float proctex_bias = " << FloatLiteral(config.Bias)
-           << ";\n"
+           << "    const float proctex_bias = ";
+    AppendFloatLiteral(source, config.Bias);
+    source << ";\n"
            << "    float lod = log2(abs(float("
            << static_cast<uint32_t>(config.Width)
            << ") * proctex_bias) * (duv.x + duv.y));\n"
               "    if (proctex_bias == 0.0) lod = 0.0;\n"
-           << "    lod = clamp(lod, "
-           << FloatLiteral(static_cast<float>(config.LodMin)) << ", "
-           << FloatLiteral(static_cast<float>(
-                  std::min<uint8_t>(config.LodMax, 7U)))
-           << ");\n"
-           << "    float u_shift = "
-           << ShiftExpression("uv.y", config.UShift, config.UClamp) << ";\n"
-           << "    float v_shift = "
-           << ShiftExpression("uv.x", config.VShift, config.VClamp) << ";\n";
+           << "    lod = clamp(lod, ";
+    AppendFloatLiteral(source, static_cast<float>(config.LodMin));
+    source << ", ";
+    AppendFloatLiteral(source,
+                       static_cast<float>(std::min<uint8_t>(config.LodMax, 7U)));
+    source << ");\n"
+           << "    float u_shift = ";
+    AppendShiftExpression(source, "uv.y", config.UShift, config.UClamp);
+    source << ";\n"
+           << "    float v_shift = ";
+    AppendShiftExpression(source, "uv.x", config.VShift, config.VClamp);
+    source << ";\n";
     if (config.NoiseEnabled) {
         source << "    uv += pica_proctex_noise_a * "
                   "pica_proctex_noise_coef(uv);\n"
@@ -512,7 +537,7 @@ bool GenerateSm3dlPicaProceduralTextureSampler(
         return false;
     }
 
-    std::ostringstream source;
+    PicaShaderSourceBuilder source(65536U);
     AppendValueLuts(source, packet.ProcTexLuts);
     AppendColorLuts(source, packet.ProcTexLuts);
     source << R"(
@@ -529,7 +554,7 @@ float pica_proctex_lookup_value(int offset, float coord) {
     }
     AppendColorSampler(source, config);
     AppendMainSampler(source, config);
-    generated = source.str();
+    generated = source.Take();
     return true;
 }
 

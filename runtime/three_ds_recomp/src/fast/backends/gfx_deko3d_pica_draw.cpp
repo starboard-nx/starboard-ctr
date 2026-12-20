@@ -1521,7 +1521,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // or draw (e.g. a shared colour VRAM clear) snapshots the target first.
     // When that snapshot already captured this exact CompletionId, reuse it.
     // config/deko3d_direct_scanout "0" forces copies on every transfer.
-    if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
+    if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace && plan.OutputHeight > 320U) {
         source->HasPrimaryTopTransfer = true;
         if (source->SecondaryLowerScreen) {
             source->SecondaryLowerScreen = false;

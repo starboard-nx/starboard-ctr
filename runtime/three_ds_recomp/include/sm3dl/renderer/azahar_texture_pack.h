@@ -34,6 +34,10 @@ struct AzaharTexturePackConfiguration {
     std::filesystem::path UserDirectory;
     std::filesystem::path LoadDirectory;
     std::filesystem::path DumpDirectory;
+    // Optional path for persisting hashes observed while PreferSyncUiPackDecode()
+    // is active so subsequent boots pre-decode intro/title/menu textures in the
+    // background as soon as the pack index is ready.
+    std::filesystem::path PrewarmCachePath;
 
     bool operator==(const AzaharTexturePackConfiguration&) const = default;
 };

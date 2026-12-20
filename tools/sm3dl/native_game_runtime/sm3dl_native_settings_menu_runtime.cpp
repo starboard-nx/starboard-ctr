@@ -2230,11 +2230,11 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     auto& data = BodyFontData();
     const char* source = "none";
 #if defined(__SWITCH__)
-    // config/menu_system_font containing 0: the game's font (the emulator's
-    // test runs set it: Ryujinx without the console's firmware ends at the
-    // shared font request).
-    bool wanted = true;
-    const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+    // config/menu_system_font containing 0 forces the game's font; 1 forces
+    // the Switch system font. When absent, follow the title theme preference.
+    const auto& hooks = StarboardCtr::GetTitleHooks();
+    bool wanted = !hooks.MenuTheme.PreferGameBodyFont;
+    const auto& titleId = hooks.Identity;
     if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_system_font").c_str(), "rb")) {
         wanted = std::fgetc(file) != '0';
         std::fclose(file);
@@ -2251,7 +2251,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     }
     // Without the system font: a TTF file on the card, config/menu_font.ttf
     // (how the emulator's runs check this path; the console has the system font).
-    if (data.empty()) {
+    if (wanted && data.empty()) {
         if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_font.ttf").c_str(), "rb")) {
             unsigned char buffer[16384];
             size_t got = 0;
@@ -2261,8 +2261,12 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         }
     }
 #else
+    bool wanted = !StarboardCtr::GetTitleHooks().MenuTheme.PreferGameBodyFont;
     const char* wantedText = std::getenv("SM3DL_MENU_SYSTEM_FONT");
-    if (wantedText != nullptr && wantedText[0] == '0') {
+    if (wantedText != nullptr && wantedText[0] != '\0') {
+        wanted = wantedText[0] != '0';
+    }
+    if (!wanted) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: off (the game's message font)\n");
         return;
     }

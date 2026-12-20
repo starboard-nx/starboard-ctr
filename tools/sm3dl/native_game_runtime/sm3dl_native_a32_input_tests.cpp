@@ -2472,6 +2472,11 @@ int main(int argc, char** argv) {
                         MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 14U) == gb(GB::DpadRight) &&
                         MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 15U) == gb(GB::DpadDown),
                     "Switch Npad button bit mapping mismatch");
+            Require(MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 6U, false) == gb(GB::LeftShoulder) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 7U, false) == gb(GB::RightShoulder) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 8U, false) == gb(GB::LeftTrigger) &&
+                        MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 9U, false) == gb(GB::RightTrigger),
+                    "Uncrossed Switch Npad shoulder mapping must map L/R and ZL/ZR 1:1 by label");
         }
 
         // 7. ReconcileLateCrouchJumpBuffer: late mid-refresh crouch+jump edges

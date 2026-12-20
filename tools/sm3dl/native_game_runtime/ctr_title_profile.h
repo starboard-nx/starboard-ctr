@@ -485,6 +485,11 @@ struct CtrTitleProfile {
         // flush top-corner placement before action slots above it are unlocked).
         uint8_t AlignWhenGroupAbsent = 0U;
         float AbsentTargetY = 0.0F;
+        // Optional alternate TargetX used whenever none of the LowerHudRegions in
+        // AlignXWhenRegionMask matched on the lower screen (e.g. a single slot
+        // sitting flush to a corner before a neighbouring slot unlocks).
+        uint8_t AlignXWhenRegionMask = 0U;
+        float AbsentTargetX = 0.0F;
         // When true (default), matching this region counts toward lower-screen
         // gameplay HUD presence (used for RequireNoLowerHudMatch auto-mode exits
         // and RequireHudPresence / RequireLowerHudPresent gating).

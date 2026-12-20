@@ -574,7 +574,7 @@ class PicaResources {
     uint64_t mLastColorTransformRevision = 0U;
     std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
-    bool mAnisotropic = false;                 // config/deko3d_aniso enables 4x AF
+    bool mAnisotropic = true;                  // 4x AF default (config/deko3d_aniso "0" disables)
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames
     uint64_t mUpscaleBytesThisFrame = 0;       // built-in 2D UI upscales are spread over frames
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames

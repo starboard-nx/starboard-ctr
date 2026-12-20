@@ -478,6 +478,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     uint64_t mVertexWaitSpentNs = 0;
     // A vertex lookup of this frame: how long it may wait, and the wait added to mVertexWaitSpentNs.
     Deko3d::PicaStageEntry<DkShader> ResolvePicaVertexStage(const GfxNativePicaDrawView& draw);
+    void DrainCompletedPendingStages();
     std::unordered_map<Renderer3ds::PicaShaderSourceIdentity, PendingStage, Deko3d::PicaShaderIdentityHash>
         mPendingVertexStages;
     uint64_t mTranslationFailures = 0;

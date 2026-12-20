@@ -28,6 +28,10 @@ class ConnectedPhysicalDeviceManager {
     bool Initialize(const std::string& mappingDatabasePath);
     void Shutdown();
 
+    /** @brief Control whether Switch physical L/R and ZL/ZR shoulders are crossed in SDL2. */
+    static void SetSwitchCrossedShoulders(bool crossed) noexcept;
+    [[nodiscard]] static bool SwitchCrossedShoulders() noexcept;
+
     /**
      * @brief Returns the connected SDL gamepads available for the given port.
      *

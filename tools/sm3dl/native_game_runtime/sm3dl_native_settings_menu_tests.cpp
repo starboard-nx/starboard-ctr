@@ -331,6 +331,7 @@ int main() {
         Require(savedHooks.Identity.UiProfile == "sm3dl", "default hook ui profile is sm3dl");
         Require(!savedHooks.MenuTheme.UseMarioFontIcons, "default theme stays game-agnostic (no MarioFont32 icons)");
         Require(!savedHooks.MenuTheme.UseGameTitleFont, "default theme uses crisp Switch system font");
+        Require(!savedHooks.MenuTheme.PreferGameBodyFont, "default theme prefers Switch system body font");
         Require(!savedHooks.MenuTheme.BoldGameBodyFont, "default theme does not double-draw body font");
         Require(savedHooks.Cheats.Rows.empty() && savedHooks.Cheats.Update == nullptr,
                 "default hooks have no hardcoded game cheats");
@@ -340,12 +341,14 @@ int main() {
         custom.Identity.UiProfile = "custom_title";
         custom.Native60Hz = true;
         custom.MenuTheme.UseMarioFontIcons = false;
+        custom.MenuTheme.PreferGameBodyFont = true;
         custom.MenuTheme.BoldGameBodyFont = false;
         custom.MenuTheme.Panel = StarboardCtr::PackRgba32(22, 54, 34, 246);
         StarboardCtr::SetTitleHooks(custom);
         Require(StarboardCtr::GetTitleHooks().Identity.UiProfile == "custom_title", "custom ui profile stored");
         Require(StarboardCtr::GetTitleHooks().Native60Hz, "custom Native60Hz stored");
         Require(!StarboardCtr::GetTitleHooks().MenuTheme.UseMarioFontIcons, "custom icon flag stored");
+        Require(StarboardCtr::GetTitleHooks().MenuTheme.PreferGameBodyFont, "custom game body font flag stored");
         Require(StarboardCtr::GetTitleHooks().MenuTheme.Panel == StarboardCtr::PackRgba32(22, 54, 34, 246),
                 "custom menu theme color round-trips");
         StarboardCtr::SetTitleHooks(savedHooks);

@@ -260,6 +260,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mResources.BeginFrame(mResourcesFrame);
         mTargets.BeginFrame(mResourcesFrame);
         CollectUiRetired();
+        DrainCompletedPendingStages();
         // A new command list: nothing is known to be bound.
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
@@ -547,6 +548,27 @@ void GfxRenderingAPIDeko3d::PrepareNativePicaPrograms(std::span<const Renderer3d
     // first time a card meets it (gfx_deko3d_shaders.h).
     Deko3d::Log("programs: hybrid preparation, %zu vertex artifacts, %llu stages in the pack", vertices.size(),
                 static_cast<unsigned long long>(mShaders.Stats().PackEntries));
+}
+
+void GfxRenderingAPIDeko3d::DrainCompletedPendingStages() {
+    auto drain = [&](auto& pendingMap, auto& stageCache) {
+        for (auto it = pendingMap.begin(); it != pendingMap.end();) {
+            bool failed = false;
+            const DkShader* shader = mShaders.TakeCompiled(it->second.Key, &failed);
+            if (shader != nullptr || failed) {
+                stageCache.Insert(it->first, {shader, it->second.UsedUniformBytes, false});
+                it = pendingMap.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    if (!mPendingVertexStages.empty()) {
+        drain(mPendingVertexStages, mVertexStages);
+    }
+    if (!mPendingFragmentStages.empty()) {
+        drain(mPendingFragmentStages, mFragmentStages);
+    }
 }
 
 Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(

@@ -3773,6 +3773,7 @@ void TestCtrWidescreenFilter() {
         pkt.Registers[0x2BDU] = 1U; // output reg 0 enabled
         pkt.Registers[0x050U] = 0x03020100U; // o0 = position.xyzw
         pkt.Registers[0x080U] = textured ? 1U : 0U;
+        pkt.Registers[0x107U] = perspective ? 0x1F01U : 0x0F00U; // 3D depth-tested vs 2D depthless RGBA
         // 1 vertex attribute (v0 = float4 at physical kPhysicalBase + kVertexOffset)
         pkt.Registers[0x200U] = (kPhysicalBase / 16U) << 1U;
         pkt.Registers[0x201U] = 0x0000000FU; // 4 floats for attr 0
@@ -4157,9 +4158,11 @@ void TestCtrWidescreenFilter() {
 
         // Calibration pass 1: test filters on Region 0 (perspective depthless overlay):
         // (a) Depth-tested 3D scene draw inside box -> skipped by DepthlessOnly.
-        Require(upperFilter.SubmitDrawPacket(
-                    makeUpperPerspRect(10.0F, 8.0F, 90.0F, 48.0F, true, 0x1F41U, 128U, 64U)),
-                "depth-tested draw");
+        {
+            auto depthTested3d = makeUpperPerspRect(10.0F, 8.0F, 90.0F, 48.0F, true, 0x1F41U, 128U, 64U);
+            depthTested3d.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -1.0F, 0.0F};
+            Require(upperFilter.SubmitDrawPacket(depthTested3d), "depth-tested draw");
+        }
         // (b) Untextured depthless overlay inside box -> skipped by TexturedOnly.
         Require(upperFilter.SubmitDrawPacket(
                     makeUpperPerspRect(10.0F, 8.0F, 90.0F, 48.0F, false, 0x1F40U, 128U, 64U)),
@@ -5610,6 +5613,110 @@ void TestCtrWidescreenFilter() {
         Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountAfterMenu + 2U,
                 "once the lower-screen menu is gone the screen-wide box is a dialogue again");
         dlgTxFilter.SetLowerAutoModeRules(nullptr, 0U);
+
+        // RC4 dialogue & modal fixes:
+        // (1) Top dialogue choice pills (inChoiceBand) transform with TopAnchorY/TopTargetY.
+        {
+            CtrWidescreenFilter rc4Filter(queue, mem, kWide);
+            CtrTitleProfile::UpperDialogTransform tx{};
+            tx.Enabled = true;
+            tx.SrcLeft = -96.0F;
+            tx.SrcTop = 56.0F;
+            tx.SrcRight = 496.0F;
+            tx.SrcBottom = 312.0F;
+            tx.AnchorX = 200.0F;
+            tx.AnchorY = 236.0F;
+            tx.TargetX = 200.0F;
+            tx.TargetY = 228.0F;
+            tx.Scale = 0.66F;
+            tx.ApplyToTopDialog = true;
+            tx.TopSrcTop = -64.0F;
+            tx.TopSrcBottom = 136.0F;
+            tx.TopAnchorY = 6.0F;
+            tx.TopTargetY = 10.0F;
+            tx.ChoiceSrcLeft = 185.0F;
+            tx.ChoiceSrcTop = 24.0F;
+            tx.ChoiceSrcRight = 420.0F;
+            tx.ChoiceSrcBottom = 196.0F;
+            tx.ChoiceMaxDrawHeight = 44.0F;
+            rc4Filter.SetUpperDialogTransform(tx);
+            rc4Filter.SetUpperDimModalScale(0.66F);
+
+            // Top dialogue box (128px padded height, top=-6..122) + Yes/No choice pill below it (y=118..154)
+            // over a dim scrim must both transform and must NOT trip UpperCenterModalActive.
+            Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "rc4 top dim");
+            Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(-56.0F, -6.0F, 456.0F, 122.0F)), "rc4 top box");
+            Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(224.0F, 118.0F, 376.0F, 152.0F)), "rc4 top choice");
+            Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 top xfer");
+            Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 top lower");
+            (void)queue.TakePendingBatch();
+            Require(rc4Filter.Stats().TransformedUpperDialogDraws == 2U &&
+                        rc4Filter.UpperTopDialogActive() && !rc4Filter.UpperCenterModalActive(),
+                    "tall top cutscene dialogue and its choice pills must transform without tripping center modal");
+
+            // (2) Dialogue close-animation grace: shrinking close frame (drawW=110 < 180)
+            //     still transforms cleanly while UpperTopDialogActive clears immediately.
+            const uint64_t txBeforeClose = rc4Filter.Stats().TransformedUpperDialogDraws;
+            Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(145.0F, 20.0F, 255.0F, 72.0F)), "rc4 top shrink");
+            Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 shrink xfer");
+            Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 shrink lower");
+            (void)queue.TakePendingBatch();
+            Require(rc4Filter.Stats().TransformedUpperDialogDraws == txBeforeClose + 1U &&
+                        !rc4Filter.UpperTopDialogActive(),
+                    "shrinking dialogue close animation must stay transformed while Active clears immediately");
+
+            // Drain grace passes, then test (3) Weather Vane coexistence: center map popup
+            // (top=30..145) + bottom dialogue (top=158..236) -> center popup untouched, bottom box scales.
+            for (int f = 0; f < 6; ++f) {
+                Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 drain u");
+                Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 drain l");
+                (void)queue.TakePendingBatch();
+            }
+            const uint64_t txBeforeWv = rc4Filter.Stats().TransformedUpperDialogDraws;
+            Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "rc4 wv dim");
+            Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(10.0F, 158.0F, 390.0F, 236.0F)), "rc4 wv bottom");
+            Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 wv f1 u");
+            Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 wv f1 l");
+            (void)queue.TakePendingBatch();
+            Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "rc4 wv f2 dim");
+            Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(50.0F, 30.0F, 350.0F, 145.0F)), "rc4 wv popup");
+            Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(10.0F, 158.0F, 390.0F, 236.0F)), "rc4 wv bottom f2");
+            Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 wv f2 u");
+            Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 wv f2 l");
+            (void)queue.TakePendingBatch();
+            Require(rc4Filter.Stats().TransformedUpperDialogDraws == txBeforeWv + 2U,
+                    "bottom dialogue must stay scaled when a center popup opens above it");
+
+            // (4) Additive VFX quad (dstRgb == 1, e.g. pickup ring) must never set UpperBottomDialogActive.
+            for (int f = 0; f < 8; ++f) {
+                Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 drain2 u");
+                Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 drain2 l");
+                (void)queue.TakePendingBatch();
+            }
+            auto vfxPkt = makeUpperPerspDepthless(60.0F, 160.0F, 340.0F, 230.0F);
+            vfxPkt.Registers[0x100U] = 0x00000100U;
+            vfxPkt.Registers[0x101U] = (6U << 16U) | (1U << 20U) | (6U << 24U) | (1U << 28U); // additive dstRgb=1
+            Require(rc4Filter.SubmitDrawPacket(vfxPkt), "rc4 additive vfx");
+            Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 vfx u");
+            Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 vfx l");
+            (void)queue.TakePendingBatch();
+            Require(!rc4Filter.UpperBottomDialogActive(),
+                    "additive glow/ring VFX must never falsely trigger UpperBottomDialogActive");
+
+            // (5) UpperDimModalScale scales center confirmation modals over a live 3D scene
+            //     while skipping narrow top-edge minigame timers (bottom <= 58, drawW < 180).
+            Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "rc4 3d scene");
+            Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "rc4 modal dim");
+            Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(50.0F, 40.0F, 350.0F, 150.0F)), "rc4 modal card");
+            Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(150.0F, 8.0F, 250.0F, 44.0F)), "rc4 top timer");
+            Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 modal u");
+            Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 modal l");
+            const auto modalBatch = queue.TakePendingBatch();
+            Require(modalBatch.Draws.size() == 4U &&
+                        modalBatch.Draws[2].State.Viewport.HalfWidth < 100.0F &&
+                        modalBatch.Draws[3].State.Viewport.HalfWidth > 110.0F,
+                    "UpperDimModalScale must scale centered confirmation modal while leaving top-edge timer unscaled");
+        }
     }
 
     // Verify LowerHudRegion::CountsForHudPresence / RequireHudPresence,
@@ -5851,6 +5958,124 @@ void TestCtrWidescreenFilter() {
                     Near(popBatch.Draws[0].State.Viewport.HalfWidth, 120.0F * 0.60F, 0.5F) &&
                     Near(popBatch.Draws[1].State.Viewport.HalfWidth, 120.0F * 0.60F, 0.5F),
                 "LowerPopupTransform must scale container + child, clamp inside bounds, and export Src/Dst");
+    }
+
+    // 14. Starboard-wide 3D depthless VFX rejection & AlignXWhenRegionMask:
+    // Depthless perspective 3D world effects (matching the 3D scene camera
+    // projection, using a pitched 3D camera wRow, having non-constant clip w,
+    // or lying behind the camera with w < 0) and additive full-screen blooms
+    // must NEVER trigger dim scrims, wide overlays, top/bottom dialogs, or
+    // YieldToUpperUi suppression. Real stereo 2D UI overlays must still work.
+    {
+        CtrWidescreenFilter vfxFilter(queue, mem, kWide);
+        CtrTitleProfile::UpperHudRegion upperHud{};
+        upperHud.SrcLeft = 4.0F; upperHud.SrcTop = 180.0F;
+        upperHud.SrcRight = 140.0F; upperHud.SrcBottom = 236.0F;
+        upperHud.AnchorX = 8.0F; upperHud.AnchorY = 230.0F;
+        upperHud.TargetX = 16.0F; upperHud.TargetY = 9.0F;
+        upperHud.Scale = 0.75F; upperHud.WideSide = -1.0F;
+        upperHud.SuppressDuringWideOverlay = true;
+        upperHud.DialogReaction = HudDialogReaction::HideOnAnyDialog;
+        vfxFilter.SetUpperHudRegions(&upperHud, 1U);
+
+        CtrTitleProfile::LowerHudRegion lowerRegs[3]{};
+        lowerRegs[0] = {250.0F, 0.0F, 326.0F, 35.0F, 76.0F, 36.0F, 0.0F, 0.0F,
+                        320.0F, 2.0F, 384.0F, 40.5F, 0.65F, 1.0F, false, false, 0U, 0U,
+                        HudDialogReaction::NudgeOnTopDialog, 0.0F, 168.0F, 1U, 9.0F};
+        lowerRegs[1] = {252.0F, 36.0F, 326.0F, 107.0F, 74.0F, 72.0F, 0.0F, 0.0F,
+                        317.5F, 42.0F, 384.0F, 9.0F, 0.48F, 1.0F, false, true, 1U, 0U,
+                        HudDialogReaction::HideOnTopDialog};
+        lowerRegs[1].CountsForHudPresence = false;
+        lowerRegs[2] = {252.0F, 104.0F, 326.0F, 173.0F, 74.0F, 72.0F, 0.0F, 0.0F,
+                        317.5F, 107.0F, 356.0F, 9.0F, 0.48F, 1.0F, false, true, 1U, 0U,
+                        HudDialogReaction::HideOnTopDialog};
+        lowerRegs[2].AlignXWhenRegionMask = static_cast<uint8_t>(1U << 1U);
+        lowerRegs[2].AbsentTargetX = 384.0F;
+        lowerRegs[2].CountsForHudPresence = false;
+        vfxFilter.SetLowerHudRegions(lowerRegs, 3U, 1U);
+        vfxFilter.SetLowerHudComposeEnabled(true);
+
+        auto makeScene3d = [&](float left, float top, float right, float bottom, uint32_t depthColorMask) {
+            const float minX = 1.0F - bottom / 120.0F;
+            const float maxX = 1.0F - top / 120.0F;
+            const float minY = 1.0F - right / 200.0F;
+            const float maxY = 1.0F - left / 200.0F;
+            auto pkt = makePacket(minX, minY, maxX, maxY, true, 400U, true);
+            pkt.VertexShader.FloatUniforms[86] = {1.5F, 0.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[87] = {0.0F, 1.5F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[88] = {0.0F, 0.0F, -1.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -1.0F, 0.0F};
+            const float verts[12] = {
+                minX, minY, -1.5F, 1.0F,
+                maxX, minY, -1.5F, 1.0F,
+                maxX, maxY, -1.5F, 1.0F,
+            };
+            Require(memory.WriteBytes(kGuestBase + kVertexOffset,
+                                      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts))),
+                    "write 3d scene verts");
+            pkt.Registers[0x107U] = depthColorMask;
+            pkt.Registers[0x100U] = 0x100U;
+            pkt.Registers[0x101U] = 7U << 20U;
+            return pkt;
+        };
+
+        Require(vfxFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "3d terrain");
+        Require(vfxFilter.SubmitDrawPacket(makeScene3d(0.0F, 0.0F, 400.0F, 240.0F, 0x0F00U)), "3d depthless fullscreen barrier");
+        Require(vfxFilter.SubmitDrawPacket(makeScene3d(30.0F, 10.0F, 370.0F, 110.0F, 0x0F00U)), "3d depthless top-band aura");
+        {
+            auto pitched = makeScene3d(30.0F, 10.0F, 370.0F, 110.0F, 0x0F00U);
+            pitched.VertexShader.FloatUniforms[89] = {0.0F, 0.5F, -0.866F, 2.0F};
+            Require(vfxFilter.SubmitDrawPacket(pitched), "3d pitched depthless particle");
+        }
+        {
+            auto bloom = makeUpperOrthoRect(0.0F, 0.0F, 400.0F, 240.0F);
+            bloom.Registers[0x100U] = 0x100U;
+            bloom.Registers[0x101U] = 1U << 20U;
+            Require(vfxFilter.SubmitDrawPacket(bloom), "additive fullscreen bloom");
+        }
+        {
+            auto hud = makePacket(1.0F - 232.0F / 120.0F, 1.0F - 130.0F / 200.0F,
+                                  1.0F - 190.0F / 120.0F, 1.0F - 10.0F / 200.0F, true, 400U, true);
+            hud.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+            hud.Registers[0x107U] = 0x1F40U;
+            Require(vfxFilter.SubmitDrawPacket(hud), "upper hud during 3d depthless vfx");
+        }
+        Require(vfxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "vfx upper1");
+        Require(!vfxFilter.UpperTopDialogActive() && !vfxFilter.UpperBottomDialogActive() &&
+                    !vfxFilter.UpperCenterModalActive(),
+                "3D depthless VFX and additive blooms must never trip dialog/center-modal flags");
+        Require(vfxFilter.Stats().RelocatedUpperHudDraws == 1U,
+                "upper HUD must remain relocated when 3D depthless VFX cover the upper screen");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "lower rupees");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 108.0F, 316.0F, 168.0F)), "lower Y only");
+        Require(vfxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "vfx lower1");
+        (void)queue.TakePendingBatch();
+
+        // Frame 2: composition active with X absent -> Y sits flush at AbsentTargetX=384.
+        Require(vfxFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "vfx f2 3d");
+        Require(vfxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "vfx f2 upper");
+        Require(vfxFilter.SubmitMemoryFill(colorClear, &deferred), "vfx f2 lower clear");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f2 rupees");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 108.0F, 316.0F, 168.0F)), "vfx f2 Y absent-X");
+        Require(vfxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "vfx f2 lower");
+        const auto batchYOnly = queue.TakePendingBatch();
+        Require(batchYOnly.Draws.size() == 3U, "vfx f2 composed draws");
+        const int16_t yCornerWhenXAbsent = batchYOnly.Draws[2].State.Viewport.CornerY;
+
+        // Frame 3: X present alongside Y -> Y shifts left to TargetX=356 while X sits at 384.
+        Require(vfxFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "vfx f3 3d");
+        Require(vfxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "vfx f3 upper");
+        Require(vfxFilter.SubmitMemoryFill(colorClear, &deferred), "vfx f3 lower clear");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f3 rupees");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 42.0F, 316.0F, 102.0F)), "vfx f3 X present");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 108.0F, 316.0F, 168.0F)), "vfx f3 Y with X");
+        Require(vfxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "vfx f3 lower");
+        const auto batchXY = queue.TakePendingBatch();
+        Require(batchXY.Draws.size() == 4U, "vfx f3 composed draws");
+        const int16_t xCorner = batchXY.Draws[2].State.Viewport.CornerY;
+        const int16_t yCornerWhenXPresent = batchXY.Draws[3].State.Viewport.CornerY;
+        Require(xCorner == yCornerWhenXAbsent && yCornerWhenXPresent > xCorner + 20,
+                "Y slot must sit flush at 384 when X is absent and shift cleanly left of X (356) once X unlocks");
     }
 }
 

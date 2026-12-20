@@ -1478,6 +1478,104 @@ struct LoadJob {
     std::shared_ptr<std::promise<AzaharImageLoadResult>> EditorImage;
 };
 
+struct BootPrewarmEntry {
+    uint64_t Hash = 0U;
+    bool UseNewHash = true;
+    uint16_t Width = 0U;
+    uint16_t Height = 0U;
+    uint8_t NativeFormat = 0xFFU;
+
+    bool operator==(const BootPrewarmEntry&) const = default;
+};
+
+constexpr size_t kMaxBootPrewarmEntries = 64U;
+
+std::vector<BootPrewarmEntry> ReadBootPrewarmManifest(const std::filesystem::path& path) noexcept {
+    std::vector<BootPrewarmEntry> entries;
+    if (path.empty()) {
+        return entries;
+    }
+    try {
+        std::ifstream in(path);
+        if (!in) {
+            return entries;
+        }
+        std::string header;
+        if (!std::getline(in, header) || TrimAscii(header) != "v1") {
+            return entries;
+        }
+        std::unordered_set<uint64_t> seen;
+        std::string line;
+        while (entries.size() < kMaxBootPrewarmEntries && std::getline(in, line)) {
+            uint64_t hash = 0U;
+            unsigned useNew = 1U;
+            unsigned width = 0U;
+            unsigned height = 0U;
+            unsigned fmt = 0xFFU;
+            if (std::sscanf(line.c_str(), "%llx %u %u %u %u",
+                            reinterpret_cast<unsigned long long*>(&hash),
+                            &useNew, &width, &height, &fmt) == 5 &&
+                hash != 0U && seen.insert(hash).second) {
+                entries.push_back({
+                    hash,
+                    useNew != 0U,
+                    static_cast<uint16_t>(std::min<unsigned>(width, 65535U)),
+                    static_cast<uint16_t>(std::min<unsigned>(height, 65535U)),
+                    static_cast<uint8_t>(std::min<unsigned>(fmt, 255U)),
+                });
+            }
+        }
+    } catch (...) {
+        entries.clear();
+    }
+    return entries;
+}
+
+void WriteBootPrewarmManifest(const std::filesystem::path& path,
+                              const std::vector<BootPrewarmEntry>& entries) noexcept {
+    if (path.empty() || entries.empty()) {
+        return;
+    }
+    try {
+        std::error_code ec;
+        if (path.has_parent_path()) {
+            std::filesystem::create_directories(path.parent_path(), ec);
+        }
+        std::filesystem::path tmp = path;
+        tmp += ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                return;
+            }
+            out << "v1\n";
+            char buf[96];
+            for (const BootPrewarmEntry& e : entries) {
+                const int n = std::snprintf(buf, sizeof(buf), "%016llx %u %u %u %u\n",
+                                            static_cast<unsigned long long>(e.Hash),
+                                            e.UseNewHash ? 1U : 0U,
+                                            static_cast<unsigned>(e.Width),
+                                            static_cast<unsigned>(e.Height),
+                                            static_cast<unsigned>(e.NativeFormat));
+                if (n > 0) {
+                    out.write(buf, n);
+                }
+            }
+            out.flush();
+            if (!out) {
+                return;
+            }
+        }
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::filesystem::remove(path, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, path, ec);
+        }
+    } catch (...) {
+    }
+}
+
 TextureColorTransformHooks& MutableTextureColorTransformHooks() noexcept {
     static TextureColorTransformHooks hooks{};
     return hooks;
@@ -1863,6 +1961,12 @@ class AzaharTexturePackRuntime::Impl {
             ? mConfiguration.UserDirectory / "load" / "textures" / title : mConfiguration.LoadDirectory;
         mDumpDirectory = mConfiguration.DumpDirectory.empty()
             ? mConfiguration.UserDirectory / "dump" / "textures" / title : mConfiguration.DumpDirectory;
+        if (mPrewarmCachePath != mConfiguration.PrewarmCachePath) {
+            mPrewarmCachePath = mConfiguration.PrewarmCachePath;
+            mObservedBootPrewarm.clear();
+            mSavedBootPrewarm.clear();
+            mBootPrewarmQueued = false;
+        }
         InvalidateScanLocked();
         RequestRebuildLocked();
     }
@@ -2212,6 +2316,27 @@ class AzaharTexturePackRuntime::Impl {
 
         const uint64_t lookupHash = chosen.LookupHash;
         const IndexedTexture& chosenTexture = *chosen.Indexed;
+        if (mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire) &&
+            !mPrewarmCachePath.empty() &&
+            !IsAlphaAtlasNativeFormat(request.NativeFormat) &&
+            mObservedBootPrewarm.size() < kMaxBootPrewarmEntries) {
+            bool alreadySeen = false;
+            for (const BootPrewarmEntry& existing : mObservedBootPrewarm) {
+                if (existing.Hash == lookupHash) {
+                    alreadySeen = true;
+                    break;
+                }
+            }
+            if (!alreadySeen) {
+                mObservedBootPrewarm.push_back({
+                    lookupHash,
+                    chosenUseNewHash,
+                    request.Width,
+                    request.Height,
+                    request.NativeFormat,
+                });
+            }
+        }
         const uint64_t sourceId = ReplacementSourceId(
             chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash, mConfiguration.GenerateMipmaps,
             mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch);
@@ -2254,6 +2379,15 @@ class AzaharTexturePackRuntime::Impl {
             mWorkAvailable.notify_one();
         }
         if (request.SyncWaitMs > 0U && mPendingLoadGenerations.contains(lookupHash)) {
+            struct ScopedSyncWaiter {
+                std::atomic<uint32_t>& Counter;
+                explicit ScopedSyncWaiter(std::atomic<uint32_t>& c) noexcept : Counter(c) {
+                    Counter.fetch_add(1U, std::memory_order_acq_rel);
+                }
+                ~ScopedSyncWaiter() noexcept {
+                    Counter.fetch_sub(1U, std::memory_order_acq_rel);
+                }
+            } syncWaiter(mSyncWaiters);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(request.SyncWaitMs);
             mIdle.wait_until(lock, deadline, [&] {
                 return mStopping || mGeneration != generation || !mPendingLoadGenerations.contains(lookupHash);
@@ -2276,6 +2410,15 @@ class AzaharTexturePackRuntime::Impl {
                     break;
                 }
             }
+            struct ScopedSyncWaiter {
+                std::atomic<uint32_t>& Counter;
+                explicit ScopedSyncWaiter(std::atomic<uint32_t>& c) noexcept : Counter(c) {
+                    Counter.fetch_add(1U, std::memory_order_acq_rel);
+                }
+                ~ScopedSyncWaiter() noexcept {
+                    Counter.fetch_sub(1U, std::memory_order_acq_rel);
+                }
+            } syncWaiter(mSyncWaiters);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(syncWaitMs);
             mIdle.wait_until(lock, deadline, [&] {
                 return mStopping || mGeneration != generation || !mPendingLoadGenerations.contains(hash);
@@ -2438,7 +2581,17 @@ class AzaharTexturePackRuntime::Impl {
         return mLoadedTexturesAtomic.load(std::memory_order_acquire);
     }
     void SetPreferSyncUiPackDecode(bool enabled) noexcept {
-        mPreferSyncUiDecodeAtomic.store(enabled, std::memory_order_release);
+        const bool prev = mPreferSyncUiDecodeAtomic.exchange(enabled, std::memory_order_acq_rel);
+        if (prev && !enabled) {
+            std::scoped_lock lock(mMutex);
+            if (!mPrewarmCachePath.empty() && !mObservedBootPrewarm.empty() &&
+                mObservedBootPrewarm != mSavedBootPrewarm) {
+                mPendingPrewarmWrite = mObservedBootPrewarm;
+                mSavedBootPrewarm = mObservedBootPrewarm;
+                mPrewarmWriteRequested = true;
+                mWorkAvailable.notify_one();
+            }
+        }
     }
     bool PreferSyncUiPackDecode() const noexcept {
         return mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
@@ -2591,11 +2744,13 @@ class AzaharTexturePackRuntime::Impl {
     void Rebuild(const AzaharTexturePackConfiguration& configuration, uint64_t serial,
                  const std::filesystem::path& loadDirectory, const std::filesystem::path& dumpDirectory,
                  const std::vector<AzaharTexturePackPreference>& packPreferences,
-                 std::shared_ptr<const PackScan> scan, uint64_t scanEpoch) {
+                 std::shared_ptr<const PackScan> scan, uint64_t scanEpoch,
+                 const std::filesystem::path& prewarmCachePath, bool shouldLoadPrewarm) {
         MultiPackIndexResult indexed;
         bool dumpModern = true;
         std::string error;
         const bool reusedScan = scan != nullptr;
+        std::vector<BootPrewarmEntry> prewarmEntries;
         try {
             indexed = DiscoverAndIndexPacks(loadDirectory, packPreferences, &error, &scan);
             if (!error.empty()) throw std::runtime_error(error);
@@ -2604,6 +2759,9 @@ class AzaharTexturePackRuntime::Impl {
                 if (!error.empty()) throw std::runtime_error(error);
                 dumpModern = dumpPack.ConfigurationFound ? dumpPack.UseNewHash : true;
                 EnsureDumpPack(dumpDirectory, dumpModern);
+            }
+            if (shouldLoadPrewarm && configuration.LoadCustomTextures && !prewarmCachePath.empty()) {
+                prewarmEntries = ReadBootPrewarmManifest(prewarmCachePath);
             }
         } catch (const std::exception& exception) { error = exception.what(); }
         std::scoped_lock lock(mMutex);
@@ -2681,6 +2839,47 @@ class AzaharTexturePackRuntime::Impl {
                     if (hash <= firstError) {
                         firstError = hash;
                         mLastError = "PBR material " + Hex16(hash) + ": " + material.Definition.Error;
+                    }
+                }
+                if (shouldLoadPrewarm && error.empty() && mConfiguration.LoadCustomTextures && !mBootPrewarmQueued) {
+                    mBootPrewarmQueued = true;
+                    if (!prewarmEntries.empty()) {
+                        mSavedBootPrewarm = prewarmEntries;
+                        for (const BootPrewarmEntry& e : prewarmEntries) {
+                            if (IsAlphaAtlasNativeFormat(e.NativeFormat)) {
+                                continue;
+                            }
+                            const auto& table = e.UseNewHash ? mModernIndex : mLegacyIndex;
+                            const auto it = table.find(e.Hash);
+                            if (it == table.end()) {
+                                continue;
+                            }
+                            if (mReplacementCache.contains(e.Hash) || mPendingLoadGenerations.contains(e.Hash) ||
+                                mFailedLoadHashes.contains(e.Hash)) {
+                                continue;
+                            }
+                            const IndexedTexture& tex = it->second;
+                            const uint64_t srcId = ReplacementSourceId(
+                                tex.Path, tex.FlipPngFiles, e.UseNewHash, mConfiguration.GenerateMipmaps,
+                                mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch);
+                            mPendingLoadGenerations.emplace(e.Hash, PendingLoadInfo{mGeneration, e.UseNewHash});
+                            LoadJob job;
+                            job.Hash = e.Hash;
+                            job.Generation = mGeneration;
+                            job.GenerateMipmaps = mConfiguration.GenerateMipmaps;
+                            job.CompactFormats = mConfiguration.CompactFormats;
+                            job.UseNewHash = e.UseNewHash;
+                            job.DownscaleShift = mConfiguration.DownscaleShift;
+                            job.NativeWidth = e.Width;
+                            job.NativeHeight = e.Height;
+                            job.NativeFormat = e.NativeFormat;
+                            job.SourceId = srcId;
+                            job.Texture = tex;
+                            job.Texture.UseNewHash = e.UseNewHash;
+                            mLoadJobs.push_back(std::move(job));
+                            ++mPendingLoads;
+                        }
+                        SyncPendingLoadsLocked();
                     }
                 }
             }
@@ -2804,29 +3003,38 @@ class AzaharTexturePackRuntime::Impl {
         // Stay off core 0 so the game thread (0x2C) cannot preempt this worker
         // while it holds newlib's global malloc lock during PNG/BC3 decoding.
         (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
+        bool priorityBoosted = false;
 #endif
         for (;;) {
             LoadJob load;
             DumpJob dump;
             std::vector<std::shared_ptr<const AzaharTextureReplacement>> retired;
             AzaharTexturePackConfiguration configuration;
-            std::filesystem::path loadDirectory, dumpDirectory;
+            std::filesystem::path loadDirectory, dumpDirectory, prewarmCachePath;
             std::vector<AzaharTexturePackPreference> packPreferences;
+            std::vector<BootPrewarmEntry> prewarmToWrite;
             std::shared_ptr<const PackScan> scan;
             uint64_t scanEpoch = 0;
             uint64_t rebuild = 0;
+            bool shouldLoadPrewarm = false;
+            bool writingPrewarm = false;
             bool loading = false;
             {
                 std::unique_lock lock(mMutex);
                 mWorkAvailable.wait(lock, [&] {
-                    return mStopping || mRebuildRequested || !mLoadJobs.empty() || !mDumpJobs.empty() ||
-                           !mRetiredReplacements.empty();
+                    return mStopping || mRebuildRequested || mPrewarmWriteRequested || !mLoadJobs.empty() ||
+                           !mDumpJobs.empty() || !mRetiredReplacements.empty();
                 });
                 if (!mRetiredReplacements.empty()) {
                     retired.swap(mRetiredReplacements);
                 }
                 if (mStopping) {
-                    if (!mDumpJobs.empty()) {
+                    if (mPrewarmWriteRequested) {
+                        prewarmCachePath = mPrewarmCachePath;
+                        prewarmToWrite.swap(mPendingPrewarmWrite);
+                        mPrewarmWriteRequested = false;
+                        writingPrewarm = true;
+                    } else if (!mDumpJobs.empty()) {
                         dump = std::move(mDumpJobs.front());
                         mDumpJobs.pop_front();
                     } else {
@@ -2839,6 +3047,8 @@ class AzaharTexturePackRuntime::Impl {
                     configuration = mConfiguration;
                     loadDirectory = mLoadDirectory;
                     dumpDirectory = mDumpDirectory;
+                    prewarmCachePath = mPrewarmCachePath;
+                    shouldLoadPrewarm = !mBootPrewarmQueued;
                     packPreferences = mPackPreferences;
                     scan = mCachedScan;
                     scanEpoch = mScanEpoch;
@@ -2856,6 +3066,11 @@ class AzaharTexturePackRuntime::Impl {
                         continue;
                     }
                     loading = true;
+                } else if (mPrewarmWriteRequested) {
+                    prewarmCachePath = mPrewarmCachePath;
+                    prewarmToWrite.swap(mPendingPrewarmWrite);
+                    mPrewarmWriteRequested = false;
+                    writingPrewarm = true;
                 } else if (!mDumpJobs.empty()) {
                     dump = std::move(mDumpJobs.front());
                     mDumpJobs.pop_front();
@@ -2867,12 +3082,27 @@ class AzaharTexturePackRuntime::Impl {
             }
             // Drop retired large pixel buffers off the render thread and outside mMutex.
             retired.clear();
+#if defined(__SWITCH__)
+            {
+                const bool wantBoost =
+                    mSyncWaiters.load(std::memory_order_acquire) > 0U ||
+                    mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
+                if (wantBoost != priorityBoosted) {
+                    (void)svcSetThreadPriority(CUR_THREAD_HANDLE, wantBoost ? 0x2C : 0x3B);
+                    priorityBoosted = wantBoost;
+                }
+            }
+#endif
             if (rebuild != 0) {
                 Rebuild(configuration, rebuild, loadDirectory, dumpDirectory, packPreferences, std::move(scan),
-                        scanEpoch);
+                        scanEpoch, prewarmCachePath, shouldLoadPrewarm);
                 continue;
             }
             if (loading) { Load(load); continue; }
+            if (writingPrewarm) {
+                WriteBootPrewarmManifest(prewarmCachePath, prewarmToWrite);
+                continue;
+            }
             bool written = false;
             std::string failure;
             try {
@@ -2911,6 +3141,7 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<uint64_t> mLoadedTexturesAtomic{0U};
     std::atomic<bool> mHasPendingLoadsAtomic{false};
     std::atomic<bool> mPreferSyncUiDecodeAtomic{false};
+    mutable std::atomic<uint32_t> mSyncWaiters{0U};
     std::atomic<bool> mHasHashAliasesAtomic{false};
     std::vector<AzaharTextureHashAlias> mHashAliases;
     uint64_t mGeneration = 1U, mRebuildSerial = 0U;
@@ -2918,7 +3149,12 @@ class AzaharTexturePackRuntime::Impl {
     std::optional<AzaharMaterialParameterPreview> mPreview;
     std::string mPreviewSeamStatus;
     AzaharTexturePackConfiguration mConfiguration;
-    std::filesystem::path mLoadDirectory, mDumpDirectory;
+    std::filesystem::path mLoadDirectory, mDumpDirectory, mPrewarmCachePath;
+    std::vector<BootPrewarmEntry> mObservedBootPrewarm;
+    std::vector<BootPrewarmEntry> mSavedBootPrewarm;
+    std::vector<BootPrewarmEntry> mPendingPrewarmWrite;
+    bool mBootPrewarmQueued = false;
+    bool mPrewarmWriteRequested = false;
     std::vector<AzaharTexturePackPreference> mPackPreferences;
     std::vector<AzaharDiscoveredTexturePack> mDiscoveredPacks;
     bool mPackConfigurationFound = false;

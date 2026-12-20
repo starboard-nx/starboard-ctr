@@ -1186,9 +1186,11 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             key.LightingWords[8U + pageIdx * 2U + 0U] = lPage[0x09U];
             key.LightingWords[8U + pageIdx * 2U + 1U] = lPage[0x19U];
         }
-        std::memcpy(key.ProcTexWords.data(), page5 + (0x0A8U & 31U),
-                    8U * sizeof(uint32_t));
         if ((reg080 & (1U << 10U)) != 0U) {
+            std::memcpy(key.ProcTexWords.data(), page5 + (0x0A8U & 31U),
+                        6U * sizeof(uint32_t));
+            key.ProcTexWords[6] = 0U;
+            key.ProcTexWords[7] = 0U;
             const auto lutId = [](const auto& lut, uint64_t& out) -> bool {
                 if (lut.IsZero()) {
                     out = 0U;
@@ -1207,6 +1209,9 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                        key.ProcTexLutIdentities[4])) {
                 return false;
             }
+        } else {
+            key.ProcTexWords.fill(0U);
+            key.ProcTexLutIdentities.fill(0U);
         }
         return true;
     };
