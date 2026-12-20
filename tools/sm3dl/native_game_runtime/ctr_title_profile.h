@@ -367,6 +367,13 @@ struct CtrTitleProfile {
         float TopSrcBottom = 100.0F;
         float TopAnchorY = 8.0F;
         float TopTargetY = 10.0F;
+        // Optional narrow right-side choice-pill band above SrcTop (e.g. 4-choice
+        // dialogue option 1) so centred item-get effects above SrcTop stay untouched.
+        float ChoiceSrcLeft = 0.0F;
+        float ChoiceSrcTop = 0.0F;
+        float ChoiceSrcRight = 0.0F;
+        float ChoiceSrcBottom = 0.0F;
+        float ChoiceMaxDrawHeight = 0.0F;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return Enabled && Scale > 0.0F && Scale != 1.0F &&
                    SrcRight > SrcLeft && SrcBottom > SrcTop;

@@ -5038,7 +5038,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         if (drawW >= 200.0F && drawH >= 48.0F && drawH < 210.0F) {
             mUpperWideOverlaySeenThisPass = true;
         }
-        if (mUpperTransfersThisFrame == 0U &&
+        if (mUpperTransfersThisFrame == 0U && mUpperDimScrimSeenThisPass &&
             drawW >= 210.0F && drawH >= 48.0F && drawH < 180.0F &&
             drawW >= drawH * 1.4F &&
             top < 105.0F && bottom > 135.0F && bottom < 220.0F) {
@@ -5520,9 +5520,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         float anchorY = 0.0F;
         float targetY = 0.0F;
         bool matched = false;
+        const bool inChoiceBand =
+            cfg.ChoiceSrcRight > cfg.ChoiceSrcLeft && cfg.ChoiceSrcBottom > cfg.ChoiceSrcTop &&
+            left >= cfg.ChoiceSrcLeft - kTol && right <= cfg.ChoiceSrcRight + kTol &&
+            top >= cfg.ChoiceSrcTop - kTol && bottom <= cfg.ChoiceSrcBottom + kTol &&
+            (cfg.ChoiceMaxDrawHeight <= 0.0F || drawH <= cfg.ChoiceMaxDrawHeight);
         if (bottomActive &&
-            left >= cfg.SrcLeft - kTol && right <= cfg.SrcRight + kTol &&
-            top >= cfg.SrcTop - kTol && bottom <= cfg.SrcBottom + kTol) {
+            ((left >= cfg.SrcLeft - kTol && right <= cfg.SrcRight + kTol &&
+              top >= cfg.SrcTop - kTol && bottom <= cfg.SrcBottom + kTol) ||
+             inChoiceBand)) {
             anchorY = cfg.AnchorY;
             targetY = cfg.TargetY;
             matched = true;
@@ -5571,15 +5577,23 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     }
 
     [[nodiscard]] bool IsUpperDimModalActive() const noexcept {
-        if (mLowerMenuShown.load(std::memory_order_relaxed)) {
+        // Only scale gameplay centred confirmation modals (never Title Screen
+        // fades/logos, File Select, or top-aligned minigame timers).
+        if (!mLowerHudComposeEnabled.load(std::memory_order_relaxed) ||
+            mLowerMenuShown.load(std::memory_order_relaxed)) {
             return false;
         }
         const bool upperBandDialog =
             mUpperBandDialogSeenThisPass || mUpperBandDialogActive.load(std::memory_order_relaxed);
-        return mUpperCenterModalSeenThisPass ||
-               mUpperCenterModalActive.load(std::memory_order_relaxed) ||
-               (!upperBandDialog &&
-                (mUpperDimScrimSeenThisPass || mUpperPauseDimActive.load(std::memory_order_relaxed)));
+        if (upperBandDialog) {
+            return false;
+        }
+        const bool dimScrim =
+            mUpperDimScrimSeenThisPass || mUpperPauseDimActive.load(std::memory_order_relaxed);
+        const bool centerModal =
+            mUpperCenterModalSeenThisPass ||
+            mUpperCenterModalActive.load(std::memory_order_relaxed);
+        return dimScrim && centerModal;
     }
 
     bool TryApplyUpperDimModalTransform(const std::array<uint32_t, 0x300>& registers,

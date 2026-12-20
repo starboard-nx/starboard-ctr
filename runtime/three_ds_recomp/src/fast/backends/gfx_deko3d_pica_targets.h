@@ -52,6 +52,8 @@ struct PicaTarget {
     // Dedicated secondary lower-screen target (e.g. 240x320 transferred out of
     // a 240x400 target): scaled down inside Alloc while shown only as a compact
     // corner/PiP widget, and restored to full Alloc.Scale for full overlays.
+    // Never set on shared top+bottom targets (HasPrimaryTopTransfer == true).
+    bool HasPrimaryTopTransfer = false;
     bool SecondaryLowerScreen = false;
     float SecondaryDesiredScale = 0.0F;
     uint32_t ScaleSerial = 0;

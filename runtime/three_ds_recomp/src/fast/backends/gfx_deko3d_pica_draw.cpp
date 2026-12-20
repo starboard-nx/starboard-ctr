@@ -1521,8 +1521,17 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // or draw (e.g. a shared colour VRAM clear) snapshots the target first.
     // When that snapshot already captured this exact CompletionId, reuse it.
     // config/deko3d_direct_scanout "0" forces copies on every transfer.
-    if (plan.OutputHeight <= 320U && key->Height > plan.OutputHeight &&
-        transfer.PresentationMode != GfxNativePicaPresentationMode::Replace) {
+    if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
+        source->HasPrimaryTopTransfer = true;
+        if (source->SecondaryLowerScreen) {
+            source->SecondaryLowerScreen = false;
+            source->SecondaryDesiredScale = 0.0F;
+            if (std::abs(source->Extent.Scale - source->Alloc.Scale) > 0.01F) {
+                source->Extent = source->Alloc;
+            }
+        }
+    } else if (!source->HasPrimaryTopTransfer &&
+               plan.OutputHeight <= 320U && key->Height > plan.OutputHeight) {
         source->SecondaryLowerScreen = true;
         source->DynamicEligible = false;
     }
@@ -1534,9 +1543,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         source->SecondaryDesiredScale =
             compactView ? std::min<float>(source->Alloc.Scale, 2.0F) : source->Alloc.Scale;
     }
-    const bool canDirect = CanDirectScanoutPicaTransfer(
-        mDirectScanout, source->ColorSlot < PicaResources::kMaxImages, plan,
-        source->Alloc.Width, source->Alloc.Height);
+    const bool allowSubRectDirect =
+        source->SecondaryLowerScreen && !source->HasPrimaryTopTransfer;
+    const bool canDirect =
+        CanDirectScanoutPicaTransfer(mDirectScanout, source->ColorSlot < PicaResources::kMaxImages, plan,
+                                     source->Alloc.Width, source->Alloc.Height) &&
+        (allowSubRectDirect ||
+         (plan.AllocWidth == source->Alloc.Width && plan.AllocHeight == source->Alloc.Height));
     PicaDisplay* capturedDisplay = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
     const PicaDirectSnapshotAction action = PlanPicaDirectSnapshot(
         canDirect, transfer.Present, transfer.CompletionId,
