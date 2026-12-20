@@ -162,6 +162,39 @@ void TestRejects() {
     Require(!Sm3dlNativeGame::DecodeCtrLayoutImage(bad).has_value(), "bad magic refused");
 }
 
+void TestScaledStoredExtraction() {
+    // Header parses PICA format and stored dimensions without decoding.
+    auto flim = StoredRgba8(16U, 8U);
+    AppendFooter(flim, 6U, 12U, 9U, 4U);
+    const auto header = Sm3dlNativeGame::ParseCtrLayoutImageHeader(flim);
+    Require(header.has_value() && header->Width == 6U && header->Height == 12U &&
+                header->StoredWidth == 16U && header->StoredHeight == 8U &&
+                header->PicaFormat == 0U && header->Orientation == 4U,
+            "header parsed");
+    // 2x HD stored replacement (32x16) un-rotates to 12x24.
+    std::vector<uint8_t> hd(32U * 16U * 4U, 0U);
+    for (uint32_t sy = 0U; sy < 16U; ++sy) {
+        for (uint32_t sx = 0U; sx < 32U; ++sx) {
+            uint8_t* p = hd.data() + (sy * 32U + sx) * 4U;
+            p[0] = static_cast<uint8_t>(sx);
+            p[1] = static_cast<uint8_t>(sy);
+            p[2] = 200U;
+            p[3] = 255U;
+        }
+    }
+    const auto extracted = Sm3dlNativeGame::ExtractCtrLayoutImageFromStoredRgba8(*header, hd, 32U, 16U);
+    Require(extracted.has_value() && extracted->Width == 12U && extracted->Height == 24U, "2x quarter turn size");
+    for (uint32_t y = 0U; y < 24U; ++y) {
+        for (uint32_t x = 0U; x < 12U; ++x) {
+            const uint8_t* p = extracted->Rgba8.data() + (y * 12U + x) * 4U;
+            Require(p[0] == 23U - y && p[1] == x, "2x quarter turn pixel");
+        }
+    }
+    // maxExtent downscales repeatedly until both axes fit.
+    const auto capped = Sm3dlNativeGame::ExtractCtrLayoutImageFromStoredRgba8(*header, hd, 32U, 16U, 12U);
+    Require(capped.has_value() && capped->Width == 6U && capped->Height == 12U, "maxExtent downscale");
+}
+
 } // namespace
 
 int main() {
@@ -170,6 +203,7 @@ int main() {
     TestEtc1A4();
     TestFourBit();
     TestRejects();
+    TestScaledStoredExtraction();
     std::cout << "ctr_layout_image_tests: all passed\n";
     return 0;
 }

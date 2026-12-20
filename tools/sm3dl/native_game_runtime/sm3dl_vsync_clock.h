@@ -78,7 +78,24 @@ public:
       return;
     }
     const double residual = since - steps * mPeriodNs;
-    if (std::abs(residual) > 0.25 * mPeriodNs || steps > 600.0) {
+    if (steps > 600.0) {
+      if (mValid) {
+        // Long quiet gap while already locked (for example healthy 1-deep
+        // Acquire FIFO with no blocked acquires for >10 s): keep the learned
+        // period valid and re-anchor only phase and the regression window.
+        mPhaseNs = vsyncNs;
+        mIndex = 0;
+        mFitIndex0 = 0;
+        mFitT0 = vsyncNs;
+        mSx = mSy = mSxx = mSxy = 0.0;
+        mN = 0U;
+        return;
+      }
+      ++mResets;
+      Restart(vsyncNs);
+      return;
+    }
+    if (std::abs(residual) > 0.25 * mPeriodNs) {
       ++mResets;
       Restart(vsyncNs);
       return;
@@ -170,6 +187,17 @@ private:
   if (!(periodNs > 0.0)) return deadlineNs;
   const double delta = static_cast<double>(deadlineNs - lastVsyncNs) - offsetNs;
   const double k = std::round(delta / periodNs);
+  return lastVsyncNs + static_cast<int64_t>(std::llround(offsetNs + k * periodNs));
+}
+
+// Earliest vsync grid point (lastVsync + k*period + offset) at or after nowNs.
+// Used when resyncing a late presentation so the next frame's deadline lands
+// in the following scanout interval rather than doubling into the same vsync.
+[[nodiscard]] inline int64_t SnapDeadlineToNextVsync(int64_t nowNs, int64_t lastVsyncNs,
+                                                     double periodNs, double offsetNs) {
+  if (!(periodNs > 0.0)) return nowNs;
+  const double delta = static_cast<double>(nowNs - lastVsyncNs) - offsetNs;
+  const double k = std::ceil(delta / periodNs);
   return lastVsyncNs + static_cast<int64_t>(std::llround(offsetNs + k * periodNs));
 }
 
@@ -267,7 +295,7 @@ enum class VsyncClockSource : uint8_t { None = 0, DisplayEvent = 1, Acquire = 2 
 // requests a single +1 period drain with a cooldown so FIFO depth returns to 1.
 class SwapchainBacklogDrainTracker {
 public:
-  static constexpr double kMinAcquireWaitMs = 2.5;
+  static constexpr double kMinAcquireWaitMs = 1.6;
   static constexpr double kMaxAcquireWaitMs = 20.0;
   static constexpr double kMaxGpuBusyMs = 14.0;
   static constexpr uint32_t kConsecutiveFrames = 16U;

@@ -1327,7 +1327,7 @@ void TestWindowProfileGatesSm3dlHooks() {
         Require(profile.MapWorldTabShortcut == sm3dl &&
                     profile.RightStickTurnsCamera == sm3dl &&
                     profile.CrouchJumpBuffer == sm3dl &&
-                    profile.ForegroundSpinSlices == (sm3dl ? 0U : 8U),
+                    profile.ForegroundSpinSlices == (sm3dl ? 0U : 64U),
                 "SM3DL gameplay shortcuts/spin slices leaked into generic profile");
         Require(profile.Name == (sm3dl ? std::string_view{"sm3dl"} : std::string_view{"generic"}),
                 "title profile name does not match the title");
@@ -1339,7 +1339,7 @@ void TestWindowProfileGatesSm3dlHooks() {
                 generic.ReserveItemShortcut.ButtonMask == 0U &&
                 generic.MapCharacterShortcut.ButtonMask == 0U &&
                 !generic.MapWorldTabShortcut && !generic.RightStickTurnsCamera &&
-                !generic.CrouchJumpBuffer && generic.ForegroundSpinSlices == 8U &&
+                !generic.CrouchJumpBuffer && generic.ForegroundSpinSlices == 64U &&
                 !generic.ManualCompiledFunctions,
             "GenericTitleProfile must return clean defaults for new 3DS titles");
 

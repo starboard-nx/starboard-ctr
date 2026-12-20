@@ -1421,6 +1421,29 @@ std::span<const uint8_t> NativeA32Memory::SynchronousReadView(
     return {region->Bytes.data() + (address - region->BaseAddress), size};
 }
 
+std::span<uint8_t> NativeA32Memory::SynchronousWriteView(
+    uint32_t address, size_t size) {
+    if (size == 0U || mTraceWriteFingerprint) {
+        return {};
+    }
+    auto* region = const_cast<Region*>(FindRegionFast(
+        mRegions, mHotRegions, mPageRegions, address, size, PageShift, AmbiguousPage));
+    if (region == nullptr || !region->Writable || Watches(address, size) ||
+        (!mDeferredWrites.empty() && !ResolveDeferredRead(address, size))) {
+        return {};
+    }
+    return {region->Bytes.data() + (address - region->BaseAddress), size};
+}
+
+void NativeA32Memory::CommitSynchronousWrite(uint32_t address, size_t size) {
+    if (size == 0U) {
+        return;
+    }
+    ++mRangeGeneration;
+    MarkRangeWritten(address, size, CurrentRangeGeneration());
+    NotifyObservedWrite(address, size);
+}
+
 bool NativeA32Memory::ReadBytes(uint32_t address,
                                 std::span<uint8_t> bytes) const {
     if (bytes.empty()) {

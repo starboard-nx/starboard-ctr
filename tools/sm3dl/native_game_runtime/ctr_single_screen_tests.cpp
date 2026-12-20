@@ -5664,6 +5664,106 @@ void TestCtrWidescreenFilter() {
         (void)queue.TakePendingBatch();
         Require(guardFilter.Stats().RelocatedUpperHudDraws == 1U,
                 "RequireLowerHudPresent must relocate once lower HUD presence is active");
+
+        // 4. OffscreenSlideMargin & LowerHudGraceFrames keep relocated widgets
+        //    locked while sliding partly offscreen or across a brief lower HUD gap.
+        upperReg.OffscreenSlideMargin = 64.0F;
+        upperReg.LowerHudGraceFrames = 2U;
+        guardFilter.SetUpperHudRegions(&upperReg, 1U);
+        // Sliding up from bottom edge (bottom = 268 > 240) must still relocate.
+        Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 224.0F, 385.0F, 268.0F)),
+                "slide offscreen");
+        Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "slide upper");
+        // Drop lower HUD presence for 2 frames (within LowerHudGraceFrames=2).
+        Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "grace lower 1");
+        (void)queue.TakePendingBatch();
+        Require(guardFilter.Stats().RelocatedUpperHudDraws == 2U,
+                "OffscreenSlideMargin must keep sliding widget relocated past screen edge");
+        Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 190.0F, 385.0F, 232.0F)),
+                "grace draw 1");
+        Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "grace upper 1");
+        Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "grace lower 2");
+        (void)queue.TakePendingBatch();
+        Require(guardFilter.Stats().RelocatedUpperHudDraws == 3U,
+                "LowerHudGraceFrames must keep widget relocated during brief lower HUD gap");
+        // After 3 empty lower transfers (> LowerHudGraceFrames=2), RequireLowerHudPresent stops matching.
+        Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "grace lower 3");
+        Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(340.0F, 190.0F, 385.0F, 232.0F)),
+                "post-grace draw");
+        Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "post-grace upper");
+        (void)queue.TakePendingBatch();
+        Require(guardFilter.Stats().RelocatedUpperHudDraws == 3U,
+                "RequireLowerHudPresent must stop matching once LowerHudGraceFrames expires");
+
+        // 5. UpperDrawProbe gates RequireUpperProbeMask vs ExcludeUpperProbeMask.
+        CtrWidescreenFilter probeFilter(queue, mem, kWide);
+        CtrTitleProfile::UpperDrawProbe coinProbe{};
+        coinProbe.SrcLeft = 270.0F; coinProbe.SrcTop = -64.0F;
+        coinProbe.SrcRight = 404.0F; coinProbe.SrcBottom = 40.0F;
+        coinProbe.RequiredTextureWidth = 16U; coinProbe.RequiredTextureHeight = 32U;
+        probeFilter.SetUpperDrawProbes(&coinProbe, 1U);
+        CtrTitleProfile::UpperHudRegion probeRegs[2]{};
+        // Region 0: suppress when probe 0 (16x32 primary icon) is seen.
+        probeRegs[0].SrcLeft = 270.0F; probeRegs[0].SrcTop = -64.0F;
+        probeRegs[0].SrcRight = 404.0F; probeRegs[0].SrcBottom = 40.0F;
+        probeRegs[0].Action = UpperHudAction::Suppress;
+        probeRegs[0].RequireUpperProbeMask = 1U;
+        // Region 1: relocate secondary currency when probe 0 is NOT seen.
+        probeRegs[1].SrcLeft = 270.0F; probeRegs[1].SrcTop = -64.0F;
+        probeRegs[1].SrcRight = 404.0F; probeRegs[1].SrcBottom = 40.0F;
+        probeRegs[1].AnchorX = 394.0F; probeRegs[1].AnchorY = 8.0F;
+        probeRegs[1].TargetX = 384.0F; probeRegs[1].TargetY = 62.0F;
+        probeRegs[1].Scale = 0.68F; probeRegs[1].WideSide = 1.0F;
+        probeRegs[1].ExcludeUpperProbeMask = 1U;
+        probeFilter.SetUpperHudRegions(probeRegs, 2U);
+        auto makeUpperTexBox = [&](float l, float t, float r, float b, uint16_t tw, uint16_t th) {
+            auto pkt = makeUpperPerspDepthless(l, t, r, b);
+            pkt.Registers[0x082U] = (static_cast<uint32_t>(tw) << 16U) | static_cast<uint32_t>(th);
+            return pkt;
+        };
+        // Secondary currency (32x32 icon, probe 0 absent) -> relocated!
+        Require(probeFilter.SubmitDrawPacket(makeUpperTexBox(300.0F, 6.0F, 332.0F, 38.0F, 32U, 32U)),
+                "secondary icon");
+        Require(probeFilter.SubmitDisplayTransfer(upperXfer, &deferred), "secondary xfer");
+        Require(probeFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "secondary lower xfer");
+        (void)queue.TakePendingBatch();
+        Require(probeFilter.Stats().RelocatedUpperHudDraws == 1U &&
+                    probeFilter.Stats().SuppressedUpperHudDraws == 0U,
+                "ExcludeUpperProbeMask must relocate secondary counter when primary probe is absent");
+        // Primary currency (16x32 icon, probe 0 hit) -> suppressed!
+        Require(probeFilter.SubmitDrawPacket(makeUpperTexBox(300.0F, 6.0F, 316.0F, 38.0F, 16U, 32U)),
+                "primary icon suppressed");
+        Require(probeFilter.SubmitDisplayTransfer(upperXfer, &deferred), "primary xfer");
+        Require(probeFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "primary lower xfer");
+        (void)queue.TakePendingBatch();
+        Require(probeFilter.Stats().SuppressedUpperHudDraws == 1U,
+                "RequireUpperProbeMask must suppress primary counter when probe matches");
+
+        // 6. LowerPopupTransform compacts oversized lower popup, clamps inside bounds,
+        //    and reports exact Src/Dst rectangles for inverse touch mapping.
+        CtrWidescreenFilter popFilter(queue, mem, kWide);
+        CtrTitleProfile::LowerPopupTransform popCfg{};
+        popCfg.Enabled = true;
+        popCfg.ProbeMinWidth = 140.0F; popCfg.ProbeMaxWidth = 220.0F;
+        popCfg.ProbeMinHeight = 36.0F; popCfg.ProbeMaxHeight = 70.0F;
+        popCfg.Scale = 0.60F;
+        popCfg.ClampLeft = 58.0F; popCfg.ClampTop = 10.0F;
+        popCfg.ClampRight = 246.0F; popCfg.ClampBottom = 202.0F;
+        popCfg.ActiveOnlyDuringCompose = false;
+        popFilter.SetLowerPopupTransform(popCfg);
+        Require(popFilter.SubmitDrawPacket(makeLowerRect(110.0F, 80.0F, 300.0F, 130.0F)), "popup bg");
+        Require(popFilter.SubmitDrawPacket(makeLowerRect(120.0F, 90.0F, 150.0F, 120.0F)), "popup icon");
+        Require(popFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "popup xfer");
+        const auto popBatch = queue.TakePendingBatch();
+        const auto popBounds = popFilter.LastLowerPopupBounds();
+        Require(popBounds.Active && Near(popBounds.SrcLeft, 110.0F, 0.2F) &&
+                    Near(popBounds.SrcRight, 300.0F, 0.2F) &&
+                    Near(popBounds.DstRight - popBounds.DstLeft, 190.0F * 0.60F, 0.3F) &&
+                    popBounds.DstRight <= 246.2F && popBounds.DstLeft >= 57.8F &&
+                    popBatch.Draws.size() == 2U &&
+                    Near(popBatch.Draws[0].State.Viewport.HalfWidth, 120.0F * 0.60F, 0.5F) &&
+                    Near(popBatch.Draws[1].State.Viewport.HalfWidth, 120.0F * 0.60F, 0.5F),
+                "LowerPopupTransform must scale container + child, clamp inside bounds, and export Src/Dst");
     }
 }
 

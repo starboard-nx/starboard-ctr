@@ -853,10 +853,14 @@ void TestNativeFastLibcDiscoveryAndExecution() {
         register void* x16 asm("x16") = reinterpret_cast<void*>(fn);
         asm volatile(
             "blr x16\n"
-            : "+r"(x0), "+r"(x1), "+r"(x3), "+r"(x4)
-            : "r"(x20), "r"(x21), "r"(x22), "r"(x16)
+            : "+r"(x0), "+r"(x1), "+r"(x3), "+r"(x4), "+r"(x16)
+            : "r"(x20), "r"(x21), "r"(x22)
             : "x2", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
-              "x14", "x15", "x17", "x30", "v0", "v1", "v2", "v3", "cc", "memory");
+              "x14", "x15", "x17", "x30",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+              "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+              "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+              "cc", "memory");
         outR0 = s.R[0];
         outX3 = x3;
         Require(x4 == 9U, "leaf libc budget decrement");
@@ -1048,6 +1052,213 @@ void TestNativeFastLibcDiscoveryAndExecution() {
     st.R[0] = 0x20000000U;
     flow = sm3dl_native_sead_random_u32_fast_c(&ctx, &st);
     Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::MemoryFault, "sead_rand unmapped fault");
+
+    // 12 standard CTR SDK OS/math/GX leaf HLEs: discovery + bit-exact execution
+    // across single-page leaf, cross-page slow path, aliasing, and boundary values.
+    {
+        std::vector<uint32_t> sdkWords;
+        auto pushFn = [&](std::initializer_list<uint32_t> words) -> uint32_t {
+            const uint32_t pc = 0x00100000U + static_cast<uint32_t>(sdkWords.size() * 4U);
+            sdkWords.insert(sdkWords.end(), words.begin(), words.end());
+            sdkWords.push_back(0xE1A00000U);
+            return pc;
+        };
+        const uint32_t pPhys1 = pushFn({
+            0xE1A00000U, 0xE280133BU, 0xE3510302U, 0xE3A01000U, 0x32801303U, 0x3A000006U,
+            0xE28024E1U, 0xE3520606U, 0x3A000002U, 0xE280220FU, 0xE25226F6U, 0x1A000000U,
+            0xE28014F9U, 0xE1A00001U, 0xE12FFF1EU,
+        });
+        const uint32_t pVecAdd = pushFn({
+            0xEC910A03U, 0xECD21A03U, 0xEE303A21U, 0xEE703A82U, 0xEE314A22U, 0xEC803A03U, 0xE12FFF1EU,
+        });
+        const uint32_t pVecSub = pushFn({
+            0xEC910A03U, 0xECD21A03U, 0xEE303A61U, 0xEE703AC2U, 0xEE314A62U, 0xEC803A03U, 0xE12FFF1EU,
+        });
+        const uint32_t pVecMul = pushFn({
+            0xEC910A03U, 0xECD21A03U, 0xEE203A21U, 0xEE603A82U, 0xEE214A22U, 0xEC803A03U, 0xE12FFF1EU,
+        });
+        const uint32_t pVecDiv = pushFn({
+            0xEC910A03U, 0xECD21A03U, 0xEE803A21U, 0xEEC03A82U, 0xEE814A22U, 0xEC803A03U, 0xE12FFF1EU,
+        });
+        const uint32_t pM34V1 = pushFn({
+            0xEC910A0CU, 0xEC926A03U, 0xEE401A06U, 0xEE423A06U, 0xEE445A06U,
+            0xEE401AA6U, 0xEE423AA6U, 0xEE445AA6U, 0xEE411A07U, 0xEE433A07U,
+            0xEE455A07U, 0xEDC01A00U, 0xEDC03A01U, 0xEDC05A02U, 0xE12FFF1EU,
+        });
+        const uint32_t pM34V2 = pushFn({
+            0xEC910A0CU, 0xEC926A03U, 0xEE401A06U, 0xEE423A06U, 0xEE445A06U,
+            0xEE401AA6U, 0xEE423AA6U, 0xEE445AA6U, 0xEE411A07U, 0xEE433A07U,
+            0xEE455A07U, 0xEDC01A00U, 0xEDC03A01U, 0xEDC05A02U, 0xE12FFF1EU,
+        });
+        const uint32_t pM33V = pushFn({
+            0xEC910A09U, 0xECD24A03U, 0xEE206A24U, 0xEE616AA4U, 0xEE237A24U,
+            0xEE006A85U, 0xEE426A05U, 0xEE037A85U, 0xEE016A25U, 0xEE426AA5U,
+            0xEE047A25U, 0xEC806A03U, 0xE12FFF1EU,
+        });
+        const uint32_t pM34VSr = pushFn({
+            0xEC910A0CU, 0xEDD21A00U, 0xEDD23A01U, 0xEDD25A02U, 0xEE206A21U,
+            0xEE626A21U, 0xEE247A21U, 0xEE006AA3U, 0xEE426AA3U, 0xEE047AA3U,
+            0xEE016A25U, 0xEE436A25U, 0xEE057A25U, 0xEC806A03U, 0xE12FFF1EU,
+        });
+        const uint32_t pM34M = pushFn({
+            0xED2D8B06U, 0xEDD11A03U, 0xEDD13A07U, 0xEDD15A0BU, 0xECB26A04U,
+            0xED91AA00U, 0xEDD1AA04U, 0xEE260A0AU, 0xEE660A8AU, 0xEE271A0AU,
+            0xEE471A8AU, 0xED91AA08U, 0xEE262A2AU, 0xEE662AAAU, 0xEE273A2AU,
+            0xEE473AAAU, 0xECB28A04U, 0xEDD1AA01U, 0xEE264A0AU, 0xEE664A8AU,
+            0xEE275A0AU, 0xEE475A8AU, 0xEC926A04U, 0xED91AA05U, 0xEE080A2AU,
+            0xEE480AAAU, 0xEE091A2AU, 0xEE491AAAU, 0xEDD1AA09U, 0xEE082A0AU,
+            0xEE482A8AU, 0xEE093A0AU, 0xEE493A8AU, 0xED91AA02U, 0xEE084A2AU,
+            0xEE484AAAU, 0xEE095A2AU, 0xEE495AAAU, 0xEDD1AA06U, 0xEE060A0AU,
+            0xEE460A8AU, 0xEE071A0AU, 0xEE471A8AU, 0xED91AA0AU, 0xEE062A2AU,
+            0xEE462AAAU, 0xEE073A2AU, 0xEE473AAAU, 0xEE064A0AU, 0xEE464A8AU,
+            0xEE075A0AU, 0xEE475A8AU, 0xECBD8B06U, 0xE1A01000U, 0xECA10A04U,
+            0xEC812A08U, 0xE12FFF1EU,
+        });
+        const uint32_t pM44C = pushFn({
+            0xE1510000U, 0x012FFF1EU, 0xEC910A10U, 0xEC800A10U, 0xE12FFF1EU,
+        });
+        const uint32_t pSM34 = pushFn({
+            0xECB10A0CU, 0xE5802004U, 0xED800A04U, 0xEDC00A03U, 0xED801A02U,
+            0xEDC01A00U, 0xED802A08U, 0xEDC02A07U, 0xED803A06U, 0xEDC03A05U,
+            0xED804A0CU, 0xEDC04A0BU, 0xED805A0AU, 0xEDC05A09U, 0xE12FFF1EU,
+        });
+        const uint32_t pSM44 = pushFn({
+            0xECB10A10U, 0xE5802004U, 0xED800A04U, 0xEDC00A03U, 0xED801A02U,
+            0xEDC01A00U, 0xED802A08U, 0xEDC02A07U, 0xED803A06U, 0xEDC03A05U,
+            0xED804A0CU, 0xEDC04A0BU, 0xED805A0AU, 0xEDC05A09U, 0xED806A10U,
+            0xEDC06A0FU, 0xED807A0EU, 0xEDC07A0DU, 0xE12FFF1EU,
+        });
+        Sm3dlNativeGame::CtrFastLibcFunctions sdkFound{};
+        Sm3dlNativeGame::FindCtrFastLibcFunctions(
+            0x00100000U,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sdkWords.data()),
+                                     sdkWords.size() * 4U),
+            sdkFound);
+        Require(sdkFound.GetPhysicalAddressPcs.Count == 1U && sdkFound.GetPhysicalAddressPcs.Pcs[0] == pPhys1 &&
+                    sdkFound.Vec3AddPcs.First() == pVecAdd && sdkFound.Vec3SubPcs.First() == pVecSub &&
+                    sdkFound.Vec3MulPcs.First() == pVecMul && sdkFound.Vec3DivPcs.First() == pVecDiv &&
+                    sdkFound.Mtx34MultVecPcs.Count == 2U && sdkFound.Mtx34MultVecPcs.Pcs[0] == pM34V1 &&
+                    sdkFound.Mtx34MultVecPcs.Pcs[1] == pM34V2 &&
+                    sdkFound.Mtx33MultVecPcs.First() == pM33V && sdkFound.Mtx34MultVecSrPcs.First() == pM34VSr &&
+                    sdkFound.Mtx34MultPcs.First() == pM34M && sdkFound.Mtx44CopyPcs.First() == pM44C &&
+                    sdkFound.SetMtx34Pcs.First() == pSM34 && sdkFound.SetMtx44Pcs.First() == pSM44,
+                "FindCtrFastLibcFunctions must discover all 12 CTR SDK OS/math/GX routines and duplicate copies");
+
+        // GetPhysicalAddress boundary verification.
+        for (const std::pair<uint32_t, uint32_t> tc : {
+                 std::pair<uint32_t, uint32_t>{0x13FFFFFFU, 0U},
+                 std::pair<uint32_t, uint32_t>{0x14000000U, 0x20000000U},
+                 std::pair<uint32_t, uint32_t>{0x1BFFFFFFU, 0x27FFFFFFU},
+                 std::pair<uint32_t, uint32_t>{0x1C000000U, 0U},
+                 std::pair<uint32_t, uint32_t>{0x1EFFFFFFU, 0U},
+                 std::pair<uint32_t, uint32_t>{0x1F000000U, 0x18000000U},
+                 std::pair<uint32_t, uint32_t>{0x1F600000U, 0x18600000U},
+                 std::pair<uint32_t, uint32_t>{0x1F600001U, 0U}}) {
+            callFastLibc(&sm3dl_fast_get_phys_addr_entry, tc.first, 0U, 0U, 0x0010EE00U, outR0, outX3);
+            Require(outR0 == tc.second &&
+                        outR0 == Sm3dlNativeGame::ExecuteCtrFastGetPhysicalAddress(tc.first),
+                    "leaf GetPhysicalAddress boundary parity");
+        }
+
+        auto writeFloats = [&](uint32_t addr, const float* vals, size_t n) {
+            Require(mem.WriteBytes(addr, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(vals), n * 4U)),
+                    "write floats");
+        };
+        auto readU32s = [&](uint32_t addr, size_t n) {
+            std::vector<uint32_t> out(n, 0U);
+            Require(mem.ReadBytes(addr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(out.data()), n * 4U)),
+                    "read u32s");
+            return out;
+        };
+
+        // Non-trivial floats that distinguish fused FMA from ARMv6 non-fused vmla.f32.
+        const float vA[3] = {1.00000012F, -0.0F, 3.1415927F};
+        const float vB[3] = {1.00000024F, -0.0F, -2.7182818F};
+        const float mA[12] = {
+            1.00000012F, -0.33333334F, 0.7777778F, -1.00000024F,
+            0.25F,       -1.4142135F,  0.57735026F, 2.5F,
+            -0.8660254F,  0.12345679F, -0.0F,      -3.125F,
+        };
+        const float mB[12] = {
+            0.99999994F,  0.6666667F, -0.11111111F, 4.125F,
+            -0.5F,        0.70710677F, 0.8164966F, -0.0F,
+            0.4472136F,  -0.9876543F,  1.7320508F,  0.0625F,
+        };
+        const float m44[16] = {
+            1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, 7.0F, 8.0F,
+            9.0F, 10.0F, 11.0F, 12.0F, 13.0F, 14.0F, 15.0F, 16.0F,
+        };
+
+        // Test single-page, cross-page, and aliased dst==a for VEC3 ops.
+        for (const uint32_t baseOff : {0x4000U, 0x0FF8U}) {
+            const uint32_t addrA = kBase + baseOff;
+            const uint32_t addrB = kBase + baseOff + 0x100U;
+            const uint32_t addrRef = kBase + baseOff + 0x200U;
+            const uint32_t addrGot = kBase + baseOff + 0x300U;
+            uint32_t fault = 0U;
+            struct VecCase { void (*fn)() noexcept; Sm3dlNativeGame::CtrVec3Op op; };
+            for (const VecCase vc : {
+                     VecCase{&sm3dl_fast_vec3_add_entry, Sm3dlNativeGame::CtrVec3Op::Add},
+                     VecCase{&sm3dl_fast_vec3_sub_entry, Sm3dlNativeGame::CtrVec3Op::Sub},
+                     VecCase{&sm3dl_fast_vec3_mul_entry, Sm3dlNativeGame::CtrVec3Op::Mul},
+                     VecCase{&sm3dl_fast_vec3_div_entry, Sm3dlNativeGame::CtrVec3Op::Div}}) {
+                writeFloats(addrA, vA, 3U);
+                writeFloats(addrB, vB, 3U);
+                Require(Sm3dlNativeGame::ExecuteCtrFastVec3Op(mem, addrRef, addrA, addrB, vc.op, fault), "ref vec3");
+                callFastLibc(vc.fn, addrGot, addrA, addrB, 0x0010EE01U, outR0, outX3);
+                Require(readU32s(addrGot, 3U) == readU32s(addrRef, 3U), "leaf vec3 bit-exact parity");
+                // Aliasing dst == a.
+                callFastLibc(vc.fn, addrA, addrA, addrB, 0x0010EE01U, outR0, outX3);
+                Require(readU32s(addrA, 3U) == readU32s(addrRef, 3U), "leaf vec3 alias dst==a");
+            }
+
+            // MTX34MultVec, MTX33MultVec, MTX34MultVecSR.
+            writeFloats(addrA, mA, 12U);
+            writeFloats(addrB, vA, 3U);
+            Require(Sm3dlNativeGame::ExecuteCtrFastMtx34MultVec(mem, addrRef, addrA, addrB, fault), "ref m34v");
+            callFastLibc(&sm3dl_fast_mtx34_mult_vec_entry, addrGot, addrA, addrB, 0x0010EE02U, outR0, outX3);
+            Require(readU32s(addrGot, 3U) == readU32s(addrRef, 3U), "leaf mtx34_mult_vec bit-exact");
+            callFastLibc(&sm3dl_fast_mtx34_mult_vec_entry, addrB, addrA, addrB, 0x0010EE02U, outR0, outX3);
+            Require(readU32s(addrB, 3U) == readU32s(addrRef, 3U), "leaf mtx34_mult_vec alias dst==v");
+
+            writeFloats(addrB, vA, 3U);
+            Require(Sm3dlNativeGame::ExecuteCtrFastMtx33MultVec(mem, addrRef, addrA, addrB, fault), "ref m33v");
+            callFastLibc(&sm3dl_fast_mtx33_mult_vec_entry, addrGot, addrA, addrB, 0x0010EE03U, outR0, outX3);
+            Require(readU32s(addrGot, 3U) == readU32s(addrRef, 3U), "leaf mtx33_mult_vec bit-exact");
+
+            Require(Sm3dlNativeGame::ExecuteCtrFastMtx34MultVecSr(mem, addrRef, addrA, addrB, fault), "ref m34sr");
+            callFastLibc(&sm3dl_fast_mtx34_mult_vec_sr_entry, addrGot, addrA, addrB, 0x0010EE04U, outR0, outX3);
+            Require(readU32s(addrGot, 3U) == readU32s(addrRef, 3U), "leaf mtx34_mult_vec_sr bit-exact");
+
+            // MTX34Mult (distinct + aliased dst==a and dst==b).
+            writeFloats(addrA, mA, 12U);
+            writeFloats(addrB, mB, 12U);
+            Require(Sm3dlNativeGame::ExecuteCtrFastMtx34Mult(mem, addrRef, addrA, addrB, fault), "ref m34m");
+            callFastLibc(&sm3dl_fast_mtx34_mult_entry, addrGot, addrA, addrB, 0x0010EE05U, outR0, outX3);
+            Require(readU32s(addrGot, 12U) == readU32s(addrRef, 12U), "leaf mtx34_mult bit-exact");
+            callFastLibc(&sm3dl_fast_mtx34_mult_entry, addrA, addrA, addrB, 0x0010EE05U, outR0, outX3);
+            Require(readU32s(addrA, 12U) == readU32s(addrRef, 12U), "leaf mtx34_mult alias dst==a");
+            writeFloats(addrA, mA, 12U);
+            callFastLibc(&sm3dl_fast_mtx34_mult_entry, addrB, addrA, addrB, 0x0010EE05U, outR0, outX3);
+            Require(readU32s(addrB, 12U) == readU32s(addrRef, 12U), "leaf mtx34_mult alias dst==b");
+
+            // MTX44Copy + SetMtx34 + SetMtx44.
+            writeFloats(addrA, m44, 16U);
+            callFastLibc(&sm3dl_fast_mtx44_copy_entry, addrGot, addrA, 0U, 0x0010EE06U, outR0, outX3);
+            Require(readU32s(addrGot, 16U) == readU32s(addrA, 16U), "leaf mtx44_copy bit-exact");
+            callFastLibc(&sm3dl_fast_mtx44_copy_entry, addrA, addrA, 0U, 0x0010EE06U, outR0, outX3);
+            Require(readU32s(addrA, 16U) == readU32s(addrGot, 16U), "leaf mtx44_copy self no-op");
+
+            constexpr uint32_t kCmdHdr = 0x000B02C1U;
+            Require(Sm3dlNativeGame::ExecuteCtrFastSetMtx(mem, addrRef, addrA, kCmdHdr, 3U, fault), "ref set_mtx34");
+            callFastLibc(&sm3dl_fast_set_mtx34_entry, addrGot, addrA, kCmdHdr, 0x0010EE07U, outR0, outX3);
+            Require(readU32s(addrGot, 13U) == readU32s(addrRef, 13U), "leaf set_mtx34 bit-exact");
+
+            Require(Sm3dlNativeGame::ExecuteCtrFastSetMtx(mem, addrRef, addrA, kCmdHdr, 4U, fault), "ref set_mtx44");
+            callFastLibc(&sm3dl_fast_set_mtx44_entry, addrGot, addrA, kCmdHdr, 0x0010EE08U, outR0, outX3);
+            Require(readU32s(addrGot, 17U) == readU32s(addrRef, 17U), "leaf set_mtx44 bit-exact");
+        }
+    }
 #endif
 }
 

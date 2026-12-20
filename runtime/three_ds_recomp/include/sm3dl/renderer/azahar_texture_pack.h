@@ -280,6 +280,12 @@ class AzaharTexturePackRuntime final {
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
     ResolveAndMaybeDump(const AzaharTextureRequest& request);
+    // Synchronous RGBA8 lookup for title-overlay icons and UI atlases: resolves
+    // directly from the active pack index without queueing worker loads or
+    // compacting formats. Returns nullptr when packs are disabled, indexing, or
+    // have no replacement for this texture.
+    [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
+    ResolveOverlayRgba8(const AzaharTextureRequest& request) const;
     // The renderer uses the non-blocking path: native SM3DL pixels remain
     // valid while a matching replacement is decoded by the pack worker.
     [[nodiscard]] AzaharTextureResolveResult

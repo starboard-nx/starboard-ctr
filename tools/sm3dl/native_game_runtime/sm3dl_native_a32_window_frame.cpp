@@ -1765,11 +1765,13 @@ bool NativeA32WindowSession::RunFrame() {
       refreshClock = *deadline;
       ++earlySlotClockFrames;
     }
-  } else if (!earlyFrameSlot && gFrameDelayState.LastPassCrossBoundaryActive &&
+  } else if (!earlyFrameSlot && realtimePacer.Enabled() &&
+             renderStream.MaxFramesInFlight() == 1U &&
              gFrameDelayState.PrevSubmittedEndSerialValid) {
-    // Stage 2 cross-boundary intentionally lets handoff cross D_{K-1}: anchor
-    // refreshClock to that frame's published presentation deadline so
-    // presentationElapsedSeconds stays locked at 1.000 without phase drift.
+    // Anchor refreshClock to the previously submitted frame's published
+    // presentation deadline whenever 1-frame-in-flight pacing is active so
+    // small handoff crossings past D_{K-1} stay locked to 1.000 refresh
+    // without inducing 2-then-0 cadence oscillations.
     auto deadline =
         PublishedPresentationDeadline(gFrameDelayState.PrevSubmittedEndSerial);
     if (!deadline.has_value() && gFrameDelayState.PrevSubmittedWasPair &&
@@ -2828,6 +2830,16 @@ bool NativeA32WindowSession::RunFrame() {
                                       probeQuads[i].Right, probeQuads[i].Bottom};
       }
       overlayInput.LowerMarkCount = static_cast<uint8_t>(probeQuadCount);
+      const auto popup = widescreenFilterStorage->LastLowerPopupBounds();
+      overlayInput.LowerPopupActive = popup.Active;
+      overlayInput.LowerPopupSrcLeft = popup.SrcLeft;
+      overlayInput.LowerPopupSrcTop = popup.SrcTop;
+      overlayInput.LowerPopupSrcRight = popup.SrcRight;
+      overlayInput.LowerPopupSrcBottom = popup.SrcBottom;
+      overlayInput.LowerPopupDstLeft = popup.DstLeft;
+      overlayInput.LowerPopupDstTop = popup.DstTop;
+      overlayInput.LowerPopupDstRight = popup.DstRight;
+      overlayInput.LowerPopupDstBottom = popup.DstBottom;
     }
     overlayInput.StickX = StarboardCtr::TitleOverlayStickFromCirclePad(overlayPad.CirclePadX);
     overlayInput.StickY = StarboardCtr::TitleOverlayStickFromCirclePad(overlayPad.CirclePadY);
@@ -2843,12 +2855,19 @@ bool NativeA32WindowSession::RunFrame() {
       (void)Sm3dlNativeGame::SettingsMenuRuntime::SetTitleSetting(
           overlayResult.SettingKey, overlayResult.SettingValue);
     }
+    if (overlayResult.OpenSettingsMenu) {
+      Sm3dlNativeGame::SettingsMenuRuntime::RequestOpen();
+    }
     titleOverlayHoldsGuest = overlayResult.HoldsGuest;
     titleOverlayToggleLowerScreen = overlayResult.ToggleLowerScreen;
     titleOverlaySwallowLatch.Release(overlayResult.ReleaseButtons);
     titleOverlaySwallowHidMask = StarboardCtr::GuestPadMaskFromTitleOverlayButtons(
         titleOverlaySwallowLatch.Update(overlayInput.Held | overlayGuestHeld, overlayResult.SwallowButtons));
     physicalInputFrame.Hid.Buttons &= ~titleOverlaySwallowHidMask;
+    if (overlayResult.PressButtons != 0U) {
+      physicalInputFrame.Hid.Buttons |=
+          StarboardCtr::GuestPadMaskFromTitleOverlayButtons(overlayResult.PressButtons);
+    }
     if (overlayResult.SwallowSticks) {
       physicalInputFrame.Hid.CirclePadX = 0;
       physicalInputFrame.Hid.CirclePadY = 0;
@@ -3951,8 +3970,11 @@ bool NativeA32WindowSession::RunFrame() {
         bool ReleaseSlot;
         bool PrePrepare;
       } ctx{this, presentationSerial, earlyFrameSlot, allowStepPrePrepare};
+      const bool resyncLateRefresh =
+          thirtyStep ||
+          (!guestInterpolationEnabled && realtimePacer.TargetRateHz() >= 60U);
       realtimePacer.WaitForNextRefresh(
-          thirtyStep ? 2U : 1U, thirtyStep,
+          thirtyStep ? 2U : 1U, resyncLateRefresh,
           [](void* user, std::chrono::steady_clock::time_point deadline) {
             auto& c = *static_cast<PacerBeforeWait*>(user);
             c.Session->PublishPresentationDeadline(c.Serial, deadline);
@@ -6961,8 +6983,12 @@ void NativeA32WindowSession::PresentVisualFrame(
         titleLowerPicture != StarboardCtr::TitleOverlayLowerPicture::AsShown ||
         (titleNativeOverlay.Enabled() &&
          (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible()));
+    const bool lowerOverlayPrewarm =
+        bottomScreenBootMenuReadyFrames > 0U ||
+        (widescreenFilterStorage.has_value() && widescreenFilterStorage->LowerAutoModalPending());
     const bool bottomDisplayNeeded =
-        ovPresent.ModalOpen || ovPresent.CornerVisible || titleOverlayWantsLowerScreen;
+        ovPresent.ModalOpen || ovPresent.CornerVisible || titleOverlayWantsLowerScreen ||
+        lowerOverlayPrewarm;
     // The title's overlay keeps the lower screen's last picture
     // (TitleOverlayLowerPicture::Held).
     const bool holdLowerPicture =

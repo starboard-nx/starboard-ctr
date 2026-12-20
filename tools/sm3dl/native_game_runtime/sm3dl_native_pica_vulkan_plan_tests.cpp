@@ -1864,6 +1864,105 @@ int main() {
                     frames[1].Draws.back().SubmissionId == 403U &&
                     behind.PendingDrawCount() == 0U,
                 "an earlier guest frame lost its relocated menu");
+
+        // Shared color render target across top (240x400) and bottom (240x320)
+        // passes: top-first titles keep their trailing 240x320 bottom pass in
+        // the same frame, while the next 240x400 top draw starts the next frame.
+        {
+            const auto sizedDraw = [&](uint64_t id, uint16_t width, uint16_t height) {
+                auto draw = cachedPlan;
+                draw.SubmissionId = id;
+                draw.State.Framebuffer.ColorPhysicalAddress = firstTop.InputPhysicalAddress;
+                draw.State.Framebuffer.Width = width;
+                draw.State.Framebuffer.Height = height;
+                return draw;
+            };
+            const auto sizedTransfer = [&](uint32_t completion, uint32_t output,
+                                           uint64_t afterDraw, uint16_t width, uint16_t height) {
+                auto transfer = firstTop;
+                transfer.CompletionId = completion;
+                transfer.OutputPhysicalAddress = output;
+                transfer.AfterDrawSubmissionId = afterDraw;
+                transfer.Transfer.InputSize =
+                    static_cast<uint32_t>(width) | (static_cast<uint32_t>(height) << 16U);
+                return transfer;
+            };
+            // Single frame with trailing bottom pass + started next frame.
+            const auto t1 = sizedTransfer(40U, outputs[0], 500U, 240U, 400U);
+            const auto b1 = sizedTransfer(41U, 0x18800000U, 501U, 240U, 320U);
+            behind.Append(sizedDraw(500U, 240U, 400U));
+            behind.Append(t1);
+            behind.Append(sizedDraw(501U, 240U, 320U));
+            behind.Append(b1);
+            behind.Append(sizedDraw(502U, 240U, 400U));
+            frames = behind.FinishFrames(t1, outputs);
+            Require(frames.size() == 1U && frames[0].Draws.size() == 2U &&
+                        frames[0].Draws[0].SubmissionId == 500U &&
+                        frames[0].Draws[1].SubmissionId == 501U &&
+                        frames[0].DisplayTransfers.size() == 2U &&
+                        behind.PendingDrawCount() == 1U,
+                    "top-first shared color target split trailing bottom pass into next frame");
+            const auto t2 = sizedTransfer(42U, outputs[1], 502U, 240U, 400U);
+            behind.Append(t2);
+            frames = behind.FinishFrames(t2, outputs);
+            Require(frames.size() == 1U && frames[0].Draws.size() == 1U &&
+                        frames[0].Draws[0].SubmissionId == 502U &&
+                        behind.PendingDrawCount() == 0U,
+                    "next top-first frame did not start at its 240x400 draw");
+
+            // Two accumulated top-first frames on the same shared color target.
+            const auto s1 = sizedTransfer(50U, outputs[0], 600U, 240U, 400U);
+            const auto sb1 = sizedTransfer(51U, 0x18800000U, 601U, 240U, 320U);
+            const auto s2 = sizedTransfer(52U, outputs[1], 602U, 240U, 400U);
+            const auto sb2 = sizedTransfer(53U, 0x18800000U, 603U, 240U, 320U);
+            behind.Append(sizedDraw(600U, 240U, 400U));
+            behind.Append(s1);
+            behind.Append(sizedDraw(601U, 240U, 320U));
+            behind.Append(sb1);
+            behind.Append(sizedDraw(602U, 240U, 400U));
+            behind.Append(s2);
+            behind.Append(sizedDraw(603U, 240U, 320U));
+            behind.Append(sb2);
+            frames = behind.FinishFrames(s2, outputs);
+            Require(frames.size() == 2U && frames[0].Draws.size() == 2U &&
+                        frames[0].Draws[0].SubmissionId == 600U &&
+                        frames[0].Draws[1].SubmissionId == 601U &&
+                        frames[0].DisplayTransfers.size() == 2U &&
+                        frames[1].Draws.size() == 2U &&
+                        frames[1].Draws[0].SubmissionId == 602U &&
+                        frames[1].Draws[1].SubmissionId == 603U &&
+                        frames[1].DisplayTransfers.size() == 2U &&
+                        behind.PendingDrawCount() == 0U,
+                    "accumulated top-first shared target frames were not separated cleanly");
+
+            // Bottom-first title sharing the same color target: a trailing
+            // 240x320 bottom pass after the top snapshot starts the next frame.
+            const auto bfB1 = sizedTransfer(60U, 0x18800000U, 700U, 240U, 320U);
+            const auto bfT1 = sizedTransfer(61U, outputs[0], 701U, 240U, 400U);
+            const auto bfB2 = sizedTransfer(62U, 0x18800000U, 702U, 240U, 320U);
+            const auto bfT2 = sizedTransfer(63U, outputs[1], 703U, 240U, 400U);
+            behind.Append(sizedDraw(700U, 240U, 320U));
+            behind.Append(bfB1);
+            behind.Append(sizedDraw(701U, 240U, 400U));
+            behind.Append(bfT1);
+            behind.Append(sizedDraw(702U, 240U, 320U));
+            behind.Append(bfB2);
+            frames = behind.FinishFrames(bfT1, outputs);
+            Require(frames.size() == 1U && frames[0].Draws.size() == 2U &&
+                        frames[0].Draws[0].SubmissionId == 700U &&
+                        frames[0].Draws[1].SubmissionId == 701U &&
+                        frames[0].DisplayTransfers.size() == 2U &&
+                        behind.PendingDrawCount() == 1U,
+                    "bottom-first shared target merged next frame bottom pass into current frame");
+            behind.Append(sizedDraw(703U, 240U, 400U));
+            behind.Append(bfT2);
+            frames = behind.FinishFrames(bfT2, outputs);
+            Require(frames.size() == 1U && frames[0].Draws.size() == 2U &&
+                        frames[0].Draws[0].SubmissionId == 702U &&
+                        frames[0].Draws[1].SubmissionId == 703U &&
+                        behind.PendingDrawCount() == 0U,
+                    "retained bottom-first next frame did not close cleanly");
+        }
     }
     const auto transition =
         Sm3dlNativeGame::AnalyzeSm3dlPicaVisualTransition(

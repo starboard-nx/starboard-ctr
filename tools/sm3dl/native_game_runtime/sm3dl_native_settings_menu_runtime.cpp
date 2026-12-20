@@ -10,6 +10,7 @@
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/backends/pica_ab_cycle.h"
+#include "fast/sm3dl/pica_ui_upscale.h"
 #include "sm3dl/renderer/azahar_texture_pack.h"
 #include "sm3dl_native_control_config.h"
 #include "sm3dl_native_pica_visual_frame.h"
@@ -583,6 +584,7 @@ struct State {
     bool SavestateShortcutSuppressActive = false;
     bool SavestateShortcutWaitRelease = false;
     bool CloseWaitButtonRelease = false;
+    bool PendingOpenRequest = false;
     std::mutex StatusToastMutex;
     std::string StatusToastText;
     std::chrono::steady_clock::time_point StatusToastStartedAt{};
@@ -7289,10 +7291,22 @@ void BeginHostFrame(uint64_t hostFrame) {
     TickPendingTexturePackFile(state);
 }
 
+void RequestOpen() {
+    State& state = Get();
+    if (!state.Initialised) return;
+    state.PendingOpenRequest = true;
+}
+
 bool Sample(Buttons buttons) {
     State& state = Get();
     const uint64_t hostFrame = state.HostFrame;
     if (!state.Initialised && !state.MiiPickerOpen) return false;
+    if (state.PendingOpenRequest) {
+        state.PendingOpenRequest = false;
+        if (!state.TheMenu.Open() && !state.MiiPickerOpen) {
+            buttons.Key = true;
+        }
+    }
     // One scripted press per sample; the next sample releases it.
     if (state.ScriptIndex < state.Script.size() && state.Script[state.ScriptIndex].Frame <= hostFrame) {
         const std::string& action = state.Script[state.ScriptIndex].Action;
@@ -9776,6 +9790,27 @@ std::optional<std::vector<uint8_t>> ReadTitleGameFile(std::string_view path) {
     return Sm3dlNativeGame::ReadCtrRomFsFile(image, offset, size, path);
 }
 
+std::optional<std::vector<uint8_t>> ReadTitleGameArchive(std::string_view path) {
+    const auto packed = ReadTitleGameFile(path);
+    if (!packed.has_value() || packed->empty()) {
+        return std::nullopt;
+    }
+    return Sm3dlNativeGame::DecompressCtrYaz0(*packed);
+}
+
+std::string TitleActiveLanguageCode() {
+    const auto& state = Sm3dlNativeGame::SettingsMenuRuntime::Get();
+    return state.ActiveBootLanguageCode.empty() ? std::string("en") : state.ActiveBootLanguageCode;
+}
+
+uint64_t TitleOverlayAssetGeneration() noexcept {
+    const auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    const uint64_t gen = pack.PackGeneration();
+    const uint64_t ready = pack.IsIndexReady() ? 1ULL : 0ULL;
+    const uint64_t upscale = Fast::Sm3dl::PicaUiUpscaleConfigured() ? 1ULL : 0ULL;
+    return (gen << 2U) | (ready << 1U) | upscale;
+}
+
 namespace {
 
 struct TitleLayoutArchiveCache {
@@ -9792,7 +9827,8 @@ TitleLayoutArchiveCache& TitleLayoutArchive() noexcept {
 } // namespace
 
 std::optional<TitleOverlayPixels> ReadTitleLayoutImage(std::string_view archivePath,
-                                                       std::string_view imageName) {
+                                                       std::string_view imageName,
+                                                       uint32_t maxExtent) {
     auto& cache = TitleLayoutArchive();
     std::lock_guard<std::mutex> lock(cache.Mutex);
     if (cache.Path != archivePath || cache.Archive.empty()) {
@@ -9812,6 +9848,70 @@ std::optional<TitleOverlayPixels> ReadTitleLayoutImage(std::string_view archiveP
     const auto file = Sm3dlNativeGame::FindCtrSarcFile(cache.Archive, imageName);
     if (!file.has_value()) {
         return std::nullopt;
+    }
+    if (maxExtent > 0U) {
+        if (const auto header = Sm3dlNativeGame::ParseCtrLayoutImageHeader(*file); header.has_value()) {
+            const auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+            std::optional<Sm3dlNativeGame::CtrLayoutImage> storedNative;
+            if (pack.IsIndexReady() && pack.HasIndexedTextures()) {
+                ::Sm3dl::Renderer::AzaharTextureRequest req{};
+                req.Width = static_cast<uint16_t>(header->StoredWidth);
+                req.Height = static_cast<uint16_t>(header->StoredHeight);
+                req.NativeFormat = header->PicaFormat;
+                req.NativeBytes = std::span<const uint8_t>(file->data(), header->StoredBytes);
+                if (pack.PackHasLegacyTextures() && header->PicaFormat >= 5U) {
+                    storedNative = Sm3dlNativeGame::DecodeCtrLayoutImageStored(*file);
+                    if (storedNative.has_value()) {
+                        req.NativeRgba8 = storedNative->Rgba8;
+                    }
+                }
+                if (const auto rep = pack.ResolveOverlayRgba8(req);
+                    rep != nullptr && rep->Width > 0U && rep->Height > 0U &&
+                    rep->Rgba8 != nullptr && !rep->Rgba8->empty()) {
+                    if (auto extracted = Sm3dlNativeGame::ExtractCtrLayoutImageFromStoredRgba8(
+                            *header, *rep->Rgba8, rep->Width, rep->Height, maxExtent);
+                        extracted.has_value()) {
+                        TitleOverlayPixels pixels;
+                        pixels.Width = extracted->Width;
+                        pixels.Height = extracted->Height;
+                        pixels.Rgba8 = std::move(extracted->Rgba8);
+                        return pixels;
+                    }
+                }
+            }
+            if (!storedNative.has_value()) {
+                storedNative = Sm3dlNativeGame::DecodeCtrLayoutImageStored(*file);
+            }
+            if (storedNative.has_value()) {
+                const uint32_t maxStored = std::max(storedNative->Width, storedNative->Height);
+                if (Fast::Sm3dl::PicaUiUpscaleConfigured() && maxStored < maxExtent && maxStored <= 128U) {
+                    const uint32_t scale = (maxStored * 4U <= maxExtent * 2U && maxStored <= 64U) ? 4U : 2U;
+                    Fast::Sm3dl::PicaUiUpscaleResult upscaled;
+                    if (Fast::Sm3dl::UpscalePicaUiRgba8(storedNative->Rgba8, storedNative->Width, storedNative->Height,
+                                                        scale, false, false, upscaled) &&
+                        !upscaled.Rgba8.empty()) {
+                        if (auto extracted = Sm3dlNativeGame::ExtractCtrLayoutImageFromStoredRgba8(
+                                *header, upscaled.Rgba8, upscaled.Width, upscaled.Height, maxExtent);
+                            extracted.has_value()) {
+                            TitleOverlayPixels pixels;
+                            pixels.Width = extracted->Width;
+                            pixels.Height = extracted->Height;
+                            pixels.Rgba8 = std::move(extracted->Rgba8);
+                            return pixels;
+                        }
+                    }
+                }
+                if (auto extracted = Sm3dlNativeGame::ExtractCtrLayoutImageFromStoredRgba8(
+                        *header, storedNative->Rgba8, storedNative->Width, storedNative->Height, maxExtent);
+                    extracted.has_value()) {
+                    TitleOverlayPixels pixels;
+                    pixels.Width = extracted->Width;
+                    pixels.Height = extracted->Height;
+                    pixels.Rgba8 = std::move(extracted->Rgba8);
+                    return pixels;
+                }
+            }
+        }
     }
     auto image = Sm3dlNativeGame::DecodeCtrLayoutImage(*file);
     if (!image.has_value()) {

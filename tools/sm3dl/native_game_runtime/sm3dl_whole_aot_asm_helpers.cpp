@@ -1409,6 +1409,172 @@ Sm3dlWholeAotFlow sm3dl_native_sead_random_u32_fast_c(
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_vec3_add_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastVec3Op(context->Memory, state->R[0], state->R[1], state->R[2],
+                              CtrVec3Op::Add, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_vec3_sub_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastVec3Op(context->Memory, state->R[0], state->R[1], state->R[2],
+                              CtrVec3Op::Sub, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_vec3_mul_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastVec3Op(context->Memory, state->R[0], state->R[1], state->R[2],
+                              CtrVec3Op::Mul, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_vec3_div_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastVec3Op(context->Memory, state->R[0], state->R[1], state->R[2],
+                              CtrVec3Op::Div, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_mtx34_mult_vec_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastMtx34MultVec(context->Memory, state->R[0], state->R[1], state->R[2],
+                                    faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_mtx33_mult_vec_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastMtx33MultVec(context->Memory, state->R[0], state->R[1], state->R[2],
+                                    faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_mtx34_mult_vec_sr_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastMtx34MultVecSr(context->Memory, state->R[0], state->R[1], state->R[2],
+                                      faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_mtx34_mult_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastMtx34Mult(context->Memory, state->R[0], state->R[1], state->R[2],
+                                 faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_mtx44_copy_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastMtx44Copy(context->Memory, state->R[0], state->R[1], faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_set_mtx34_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastSetMtx(context->Memory, state->R[0], state->R[1], state->R[2], 3U,
+                              faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    state->R[1] += 48U;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_set_mtx44_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastSetMtx(context->Memory, state->R[0], state->R[1], state->R[2], 4U,
+                              faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    state->R[1] += 64U;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
 } // extern "C"
 
 #if defined(__aarch64__) && defined(__ELF__)
@@ -1941,5 +2107,512 @@ __asm__(
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lrnd_slow, sm3dl_native_sead_random_u32_fast_c\n"
     ".size sm3dl_fast_sead_random_u32_entry, .-sm3dl_fast_sead_random_u32_entry\n"
+    // Pure-leaf OS GetPhysicalAddress (zero memory accesses).
+    ".balign 16\n"
+    ".global sm3dl_fast_get_phys_addr_entry\n"
+    ".type sm3dl_fast_get_phys_addr_entry, %function\n"
+    "sm3dl_fast_get_phys_addr_entry:\n"
+    "  ldr  w8, [x21]\n"
+    "  movz w9, #0x1400, lsl #16\n"
+    "  sub  w9, w8, w9\n"
+    "  movz w10, #0x0800, lsl #16\n"
+    "  cmp  w9, w10\n"
+    "  b.hs 70f\n"
+    "  movz w10, #0x0C00, lsl #16\n"
+    "  add  w8, w8, w10\n"
+    "  b    72f\n"
+    "70:\n"
+    "  movz w9, #0x1F00, lsl #16\n"
+    "  sub  w9, w8, w9\n"
+    "  cmp  w9, #0x600, lsl #12\n"
+    "  b.hi 71f\n"
+    "  movz w10, #0x0700, lsl #16\n"
+    "  sub  w8, w8, w10\n"
+    "  b    72f\n"
+    "71:\n"
+    "  mov  w8, #0\n"
+    "72:\n"
+    "  stp  w8, w8, [x21]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    ".size sm3dl_fast_get_phys_addr_entry, .-sm3dl_fast_get_phys_addr_entry\n"
+    // Pure-leaf single-page VEC3Add/Sub/Mul/Div (R[0]=out, R[1]=a, R[2]=b).
+    ".macro SM3DL_FAST_VEC3_OP sym, fpop, slowlbl, cfunc\n"
+    ".balign 16\n"
+    ".global \\sym\n"
+    ".type \\sym, %function\n"
+    "\\sym:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4084\n"
+    "  b.hi \\slowlbl\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4084\n"
+    "  b.hi \\slowlbl\n"
+    "  and  w13, w10, #4095\n"
+    "  cmp  w13, #4084\n"
+    "  b.hi \\slowlbl\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, \\slowlbl\n"
+    "  add  x9, x15, x9\n"
+    "  lsr  x15, x10, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, \\slowlbl\n"
+    "  add  x10, x15, x10\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, \\slowlbl\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, \\slowlbl\n"
+    "  add  x8, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq \\slowlbl\n"
+    "  ldp  s0, s1, [x9]\n"
+    "  ldr  s2, [x9, #8]\n"
+    "  ldp  s3, s4, [x10]\n"
+    "  ldr  s5, [x10, #8]\n"
+    "  \\fpop s0, s0, s3\n"
+    "  \\fpop s1, s1, s4\n"
+    "  \\fpop s2, s2, s5\n"
+    "  stp  s0, s1, [x8]\n"
+    "  str  s2, [x8, #8]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP \\slowlbl, \\cfunc\n"
+    ".size \\sym, .-\\sym\n"
+    ".endm\n"
+    "SM3DL_FAST_VEC3_OP sm3dl_fast_vec3_add_entry, fadd, .Lv3a_slow, sm3dl_native_vec3_add_fast_c\n"
+    "SM3DL_FAST_VEC3_OP sm3dl_fast_vec3_sub_entry, fsub, .Lv3s_slow, sm3dl_native_vec3_sub_fast_c\n"
+    "SM3DL_FAST_VEC3_OP sm3dl_fast_vec3_mul_entry, fmul, .Lv3m_slow, sm3dl_native_vec3_mul_fast_c\n"
+    "SM3DL_FAST_VEC3_OP sm3dl_fast_vec3_div_entry, fdiv, .Lv3d_slow, sm3dl_native_vec3_div_fast_c\n"
+    // Pure-leaf single-page MTX34MultVec (R[0]=out, R[1]=mtx34, R[2]=vec3, non-fused).
+    ".balign 16\n"
+    ".global sm3dl_fast_mtx34_mult_vec_entry\n"
+    ".type sm3dl_fast_mtx34_mult_vec_entry, %function\n"
+    "sm3dl_fast_mtx34_mult_vec_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4084\n"
+    "  b.hi .Lm34v_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4048\n"
+    "  b.hi .Lm34v_slow\n"
+    "  and  w13, w10, #4095\n"
+    "  cmp  w13, #4084\n"
+    "  b.hi .Lm34v_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm34v_slow\n"
+    "  add  x9, x15, x9\n"
+    "  lsr  x15, x10, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm34v_slow\n"
+    "  add  x10, x15, x10\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lm34v_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lm34v_slow\n"
+    "  add  x8, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lm34v_slow\n"
+    "  ldp  s0, s1, [x9]\n"
+    "  ldp  s2, s3, [x9, #8]\n"
+    "  ldp  s4, s5, [x9, #16]\n"
+    "  ldp  s6, s7, [x9, #24]\n"
+    "  ldp  s16, s17, [x9, #32]\n"
+    "  ldp  s18, s19, [x9, #40]\n"
+    "  ldp  s20, s21, [x10]\n"
+    "  ldr  s22, [x10, #8]\n"
+    "  fmul s23, s0, s20\n"
+    "  fmul s24, s4, s20\n"
+    "  fmul s25, s16, s20\n"
+    "  fadd s3, s3, s23\n"
+    "  fadd s7, s7, s24\n"
+    "  fadd s19, s19, s25\n"
+    "  fmul s23, s1, s21\n"
+    "  fmul s24, s5, s21\n"
+    "  fmul s25, s17, s21\n"
+    "  fadd s3, s3, s23\n"
+    "  fadd s7, s7, s24\n"
+    "  fadd s19, s19, s25\n"
+    "  fmul s23, s2, s22\n"
+    "  fmul s24, s6, s22\n"
+    "  fmul s25, s18, s22\n"
+    "  fadd s3, s3, s23\n"
+    "  fadd s7, s7, s24\n"
+    "  fadd s19, s19, s25\n"
+    "  stp  s3, s7, [x8]\n"
+    "  str  s19, [x8, #8]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lm34v_slow, sm3dl_native_mtx34_mult_vec_fast_c\n"
+    ".size sm3dl_fast_mtx34_mult_vec_entry, .-sm3dl_fast_mtx34_mult_vec_entry\n"
+    // Pure-leaf single-page MTX33MultVec (R[0]=out, R[1]=mtx33, R[2]=vec3, non-fused).
+    ".balign 16\n"
+    ".global sm3dl_fast_mtx33_mult_vec_entry\n"
+    ".type sm3dl_fast_mtx33_mult_vec_entry, %function\n"
+    "sm3dl_fast_mtx33_mult_vec_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4084\n"
+    "  b.hi .Lm33v_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4060\n"
+    "  b.hi .Lm33v_slow\n"
+    "  and  w13, w10, #4095\n"
+    "  cmp  w13, #4084\n"
+    "  b.hi .Lm33v_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm33v_slow\n"
+    "  add  x9, x15, x9\n"
+    "  lsr  x15, x10, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm33v_slow\n"
+    "  add  x10, x15, x10\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lm33v_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lm33v_slow\n"
+    "  add  x8, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lm33v_slow\n"
+    "  ldp  s0, s1, [x9]\n"
+    "  ldp  s2, s3, [x9, #8]\n"
+    "  ldp  s4, s5, [x9, #16]\n"
+    "  ldp  s6, s7, [x9, #24]\n"
+    "  ldr  s16, [x9, #32]\n"
+    "  ldp  s20, s21, [x10]\n"
+    "  ldr  s22, [x10, #8]\n"
+    "  fmul s17, s0, s20\n"
+    "  fmul s18, s3, s20\n"
+    "  fmul s19, s6, s20\n"
+    "  fmul s23, s1, s21\n"
+    "  fmul s24, s4, s21\n"
+    "  fmul s25, s7, s21\n"
+    "  fadd s17, s17, s23\n"
+    "  fadd s18, s18, s24\n"
+    "  fadd s19, s19, s25\n"
+    "  fmul s23, s2, s22\n"
+    "  fmul s24, s5, s22\n"
+    "  fmul s25, s16, s22\n"
+    "  fadd s17, s17, s23\n"
+    "  fadd s18, s18, s24\n"
+    "  fadd s19, s19, s25\n"
+    "  stp  s17, s18, [x8]\n"
+    "  str  s19, [x8, #8]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lm33v_slow, sm3dl_native_mtx33_mult_vec_fast_c\n"
+    ".size sm3dl_fast_mtx33_mult_vec_entry, .-sm3dl_fast_mtx33_mult_vec_entry\n"
+    // Pure-leaf single-page MTX34MultVecSR (R[0]=out, R[1]=mtx34, R[2]=vec3, non-fused).
+    ".balign 16\n"
+    ".global sm3dl_fast_mtx34_mult_vec_sr_entry\n"
+    ".type sm3dl_fast_mtx34_mult_vec_sr_entry, %function\n"
+    "sm3dl_fast_mtx34_mult_vec_sr_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4084\n"
+    "  b.hi .Lm34sr_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4048\n"
+    "  b.hi .Lm34sr_slow\n"
+    "  and  w13, w10, #4095\n"
+    "  cmp  w13, #4084\n"
+    "  b.hi .Lm34sr_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm34sr_slow\n"
+    "  add  x9, x15, x9\n"
+    "  lsr  x15, x10, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm34sr_slow\n"
+    "  add  x10, x15, x10\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lm34sr_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lm34sr_slow\n"
+    "  add  x8, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lm34sr_slow\n"
+    "  ldp  s0, s1, [x9]\n"
+    "  ldr  s2, [x9, #8]\n"
+    "  ldp  s4, s5, [x9, #16]\n"
+    "  ldr  s6, [x9, #24]\n"
+    "  ldp  s16, s17, [x9, #32]\n"
+    "  ldr  s18, [x9, #40]\n"
+    "  ldp  s20, s21, [x10]\n"
+    "  ldr  s22, [x10, #8]\n"
+    "  fmul s3, s0, s20\n"
+    "  fmul s7, s4, s20\n"
+    "  fmul s19, s16, s20\n"
+    "  fmul s23, s1, s21\n"
+    "  fmul s24, s5, s21\n"
+    "  fmul s25, s17, s21\n"
+    "  fadd s3, s3, s23\n"
+    "  fadd s7, s7, s24\n"
+    "  fadd s19, s19, s25\n"
+    "  fmul s23, s2, s22\n"
+    "  fmul s24, s6, s22\n"
+    "  fmul s25, s18, s22\n"
+    "  fadd s3, s3, s23\n"
+    "  fadd s7, s7, s24\n"
+    "  fadd s19, s19, s25\n"
+    "  stp  s3, s7, [x8]\n"
+    "  str  s19, [x8, #8]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lm34sr_slow, sm3dl_native_mtx34_mult_vec_sr_fast_c\n"
+    ".size sm3dl_fast_mtx34_mult_vec_sr_entry, .-sm3dl_fast_mtx34_mult_vec_sr_entry\n"
+    // Pure-leaf single-page NEON MTX34Mult (R[0]=out, R[1]=a, R[2]=b, non-fused, aliasing-safe).
+    ".balign 16\n"
+    ".global sm3dl_fast_mtx34_mult_entry\n"
+    ".type sm3dl_fast_mtx34_mult_entry, %function\n"
+    "sm3dl_fast_mtx34_mult_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4048\n"
+    "  b.hi .Lm34m_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4048\n"
+    "  b.hi .Lm34m_slow\n"
+    "  and  w13, w10, #4095\n"
+    "  cmp  w13, #4048\n"
+    "  b.hi .Lm34m_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm34m_slow\n"
+    "  add  x9, x15, x9\n"
+    "  lsr  x15, x10, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm34m_slow\n"
+    "  add  x10, x15, x10\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lm34m_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lm34m_slow\n"
+    "  add  x8, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lm34m_slow\n"
+    "  ldp  q0, q1, [x9]\n"
+    "  ldr  q2, [x9, #32]\n"
+    "  ldp  q3, q4, [x10]\n"
+    "  ldr  q5, [x10, #32]\n"
+    // Row 0
+    "  fmul v16.4s, v3.4s, v0.s[0]\n"
+    "  dup  s20, v16.s[3]\n"
+    "  dup  s21, v0.s[3]\n"
+    "  fadd s20, s21, s20\n"
+    "  mov  v16.s[3], v20.s[0]\n"
+    "  fmul v22.4s, v4.4s, v0.s[1]\n"
+    "  fadd v16.4s, v16.4s, v22.4s\n"
+    "  fmul v23.4s, v5.4s, v0.s[2]\n"
+    "  fadd v16.4s, v16.4s, v23.4s\n"
+    // Row 1
+    "  fmul v17.4s, v3.4s, v1.s[0]\n"
+    "  dup  s20, v17.s[3]\n"
+    "  dup  s21, v1.s[3]\n"
+    "  fadd s20, s21, s20\n"
+    "  mov  v17.s[3], v20.s[0]\n"
+    "  fmul v22.4s, v4.4s, v1.s[1]\n"
+    "  fadd v17.4s, v17.4s, v22.4s\n"
+    "  fmul v23.4s, v5.4s, v1.s[2]\n"
+    "  fadd v17.4s, v17.4s, v23.4s\n"
+    // Row 2
+    "  fmul v18.4s, v3.4s, v2.s[0]\n"
+    "  dup  s20, v18.s[3]\n"
+    "  dup  s21, v2.s[3]\n"
+    "  fadd s20, s21, s20\n"
+    "  mov  v18.s[3], v20.s[0]\n"
+    "  fmul v22.4s, v4.4s, v2.s[1]\n"
+    "  fadd v18.4s, v18.4s, v22.4s\n"
+    "  fmul v23.4s, v5.4s, v2.s[2]\n"
+    "  fadd v18.4s, v18.4s, v23.4s\n"
+    "  stp  q16, q17, [x8]\n"
+    "  str  q18, [x8, #32]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lm34m_slow, sm3dl_native_mtx34_mult_fast_c\n"
+    ".size sm3dl_fast_mtx34_mult_entry, .-sm3dl_fast_mtx34_mult_entry\n"
+    // Pure-leaf single-page MTX44Copy (R[0]=dst, R[1]=src, 64 bytes).
+    ".balign 16\n"
+    ".global sm3dl_fast_mtx44_copy_entry\n"
+    ".type sm3dl_fast_mtx44_copy_entry, %function\n"
+    "sm3dl_fast_mtx44_copy_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  cmp  w8, w9\n"
+    "  b.eq .Lfast_libc_leaf_ret\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4032\n"
+    "  b.hi .Lm44c_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4032\n"
+    "  b.hi .Lm44c_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm44c_slow\n"
+    "  add  x9, x15, x9\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lm44c_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lm44c_slow\n"
+    "  add  x8, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lm44c_slow\n"
+    "  ldp  q0, q1, [x9]\n"
+    "  ldp  q2, q3, [x9, #32]\n"
+    "  stp  q0, q1, [x8]\n"
+    "  stp  q2, q3, [x8, #32]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lm44c_slow, sm3dl_native_mtx44_copy_fast_c\n"
+    ".size sm3dl_fast_mtx44_copy_entry, .-sm3dl_fast_mtx44_copy_entry\n"
+    // Pure-leaf single-page SetMtx34 (R[0]=cmd, R[1]=mtx34, R[2]=hdr).
+    ".balign 16\n"
+    ".global sm3dl_fast_set_mtx34_entry\n"
+    ".type sm3dl_fast_set_mtx34_entry, %function\n"
+    "sm3dl_fast_set_mtx34_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4044\n"
+    "  b.hi .Lsm34_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4048\n"
+    "  b.hi .Lsm34_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lsm34_slow\n"
+    "  add  x13, x15, x9\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lsm34_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lsm34_slow\n"
+    "  add  x8, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lsm34_slow\n"
+    "  ldp  q0, q1, [x13]\n"
+    "  ldr  q2, [x13, #32]\n"
+    "  rev64 v0.4s, v0.4s\n"
+    "  ext   v0.16b, v0.16b, v0.16b, #8\n"
+    "  rev64 v1.4s, v1.4s\n"
+    "  ext   v1.16b, v1.16b, v1.16b, #8\n"
+    "  rev64 v2.4s, v2.4s\n"
+    "  ext   v2.16b, v2.16b, v2.16b, #8\n"
+    "  str   s0, [x8]\n"
+    "  str   w10, [x8, #4]\n"
+    "  ext   v4.16b, v0.16b, v0.16b, #4\n"
+    "  str   d4, [x8, #8]\n"
+    "  mov   w12, v0.s[3]\n"
+    "  str   w12, [x8, #16]\n"
+    "  stur  q1, [x8, #20]\n"
+    "  stur  q2, [x8, #36]\n"
+    "  add   w9, w9, #48\n"
+    "  str   w9, [x21, #4]\n"
+    "  mov   x3, x15\n"
+    "  stur  x3, [x22, #-32]\n"
+    "  str   x3, [x14, #16]\n"
+    "  b     .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lsm34_slow, sm3dl_native_set_mtx34_fast_c\n"
+    ".size sm3dl_fast_set_mtx34_entry, .-sm3dl_fast_set_mtx34_entry\n"
+    // Pure-leaf single-page SetMtx44 (R[0]=cmd, R[1]=mtx44, R[2]=hdr).
+    ".balign 16\n"
+    ".global sm3dl_fast_set_mtx44_entry\n"
+    ".type sm3dl_fast_set_mtx44_entry, %function\n"
+    "sm3dl_fast_set_mtx44_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4028\n"
+    "  b.hi .Lsm44_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4032\n"
+    "  b.hi .Lsm44_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lsm44_slow\n"
+    "  add  x13, x15, x9\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lsm44_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lsm44_slow\n"
+    "  add  x8, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lsm44_slow\n"
+    "  ldp  q0, q1, [x13]\n"
+    "  ldp  q2, q3, [x13, #32]\n"
+    "  rev64 v0.4s, v0.4s\n"
+    "  ext   v0.16b, v0.16b, v0.16b, #8\n"
+    "  rev64 v1.4s, v1.4s\n"
+    "  ext   v1.16b, v1.16b, v1.16b, #8\n"
+    "  rev64 v2.4s, v2.4s\n"
+    "  ext   v2.16b, v2.16b, v2.16b, #8\n"
+    "  rev64 v3.4s, v3.4s\n"
+    "  ext   v3.16b, v3.16b, v3.16b, #8\n"
+    "  str   s0, [x8]\n"
+    "  str   w10, [x8, #4]\n"
+    "  ext   v4.16b, v0.16b, v0.16b, #4\n"
+    "  str   d4, [x8, #8]\n"
+    "  mov   w12, v0.s[3]\n"
+    "  str   w12, [x8, #16]\n"
+    "  stur  q1, [x8, #20]\n"
+    "  stur  q2, [x8, #36]\n"
+    "  stur  q3, [x8, #52]\n"
+    "  add   w9, w9, #64\n"
+    "  str   w9, [x21, #4]\n"
+    "  mov   x3, x15\n"
+    "  stur  x3, [x22, #-32]\n"
+    "  str   x3, [x14, #16]\n"
+    "  b     .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lsm44_slow, sm3dl_native_set_mtx44_fast_c\n"
+    ".size sm3dl_fast_set_mtx44_entry, .-sm3dl_fast_set_mtx44_entry\n"
 );
 #endif

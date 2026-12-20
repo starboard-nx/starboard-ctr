@@ -393,6 +393,24 @@ void RunNativeFrameRateTests() {
             "30 Hz presentation did not preserve both CTR refreshes");
     }
 
+    // Native 60 Hz presentation capped to 1 refresh per host frame never
+    // batches 2 refreshes into one frame on a stall, then resumes steady 1s.
+    Sm3dlNativeGame::NativePresentationScheduler native60SingleRefresh(
+        60U, Sm3dlNativeGame::NativeSimulationCatchUpPolicy::DropExcess, 1U);
+    (void)native60SingleRefresh.Advance(0.0);
+    presentationStep = native60SingleRefresh.Advance(0.035);
+    if (presentationStep.GuestRefreshesDue != 1U ||
+        presentationStep.DroppedGuestRefreshes != 1U) {
+        throw std::runtime_error(
+            "native 60 Hz single-refresh scheduler did not cap stall at 1 refresh");
+    }
+    presentationStep = native60SingleRefresh.Advance(1.0 / 60.0);
+    if (presentationStep.GuestRefreshesDue != 1U ||
+        presentationStep.DroppedGuestRefreshes != 0U) {
+        throw std::runtime_error(
+            "native 60 Hz single-refresh scheduler did not resume steady 1-refresh cadence");
+    }
+
     Sm3dlNativeGame::NativePresentationScheduler native30Presentation(30U);
     presentationStep = native30Presentation.Advance(0.0);
     ExpectNear(presentationStep.InterpolationAlpha, 1.0,

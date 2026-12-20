@@ -221,10 +221,29 @@ inline void NoteYaz0StreamOpened(uint32_t ctxAddr, uint32_t start, uint32_t size
     return {};
 }
 
+inline bool RangesOverlap(uint32_t aStart, size_t aSize, uint32_t bStart, size_t bSize) noexcept {
+    if (aSize == 0U || bSize == 0U) {
+        return false;
+    }
+    const uint64_t a0 = aStart;
+    const uint64_t a1 = a0 + aSize;
+    const uint64_t b0 = bStart;
+    const uint64_t b1 = b0 + bSize;
+    return a0 < b1 && b0 < a1;
+}
+
 // Runs the title hook over output that is already in guest memory.
 inline void PatchYaz0GuestOutput(NativeA32Memory& memory, uint32_t start, uint32_t size) noexcept {
     const CtrYaz0OutputPatchFn patch = gCtrYaz0OutputPatch.load(std::memory_order_relaxed);
     if (patch == nullptr || size == 0U || size > kYaz0MaxPatchedBytes) {
+        return;
+    }
+    if (const std::span<uint8_t> direct = memory.SynchronousWriteView(start, size);
+        direct.size() == size) {
+        if (patch(direct)) {
+            memory.CommitSynchronousWrite(start, size);
+            gCtrYaz0OutputsPatched.fetch_add(1U, std::memory_order_relaxed);
+        }
         return;
     }
     auto& buffer = gYaz0PatchScratch;
@@ -368,17 +387,32 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
         srcContig > 0U ? memory.SynchronousReadView(dataStart, srcContig) : std::span<const uint8_t>{};
 
     if (decompSize <= kMaxFastScratchBytes && !srcView.empty()) {
-        auto& outBuf = detail::gYaz0Scratch;
-        if (outBuf.size() < decompSize) {
-            outBuf.resize(decompSize);
+        const bool srcDstOverlap =
+            detail::RangesOverlap(dstAddr, decompSize, dataStart, srcView.size());
+        const std::span<uint8_t> directDst =
+            !srcDstOverlap ? memory.SynchronousWriteView(dstAddr, decompSize) : std::span<uint8_t>{};
+        const bool directWrite = (directDst.size() == decompSize);
+        uint8_t* outData = directDst.data();
+        if (!directWrite) {
+            auto& outBuf = detail::gYaz0Scratch;
+            if (outBuf.size() < decompSize) {
+                outBuf.resize(decompSize);
+            }
+            outData = outBuf.data();
         }
-        uint8_t* const outData = outBuf.data();
         const uint8_t* const srcPtr = srcView.data();
         const size_t srcSize = srcView.size();
         size_t srcPos = 0U;
         uint32_t outPos = 0U;
         uint32_t mask = 0U;
         uint8_t flags = 0U;
+
+        const auto finishFault = [&]() noexcept -> bool {
+            if (directWrite && outPos > 0U) {
+                memory.CommitSynchronousWrite(dstAddr, outPos);
+            }
+            return false;
+        };
 
         const auto readSrcByte = [&](uint8_t& b) noexcept -> bool {
             if (srcPos < srcSize) [[likely]] {
@@ -397,21 +431,21 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
             mask >>= 1U;
             if (mask == 0U) {
                 if (!readSrcByte(flags)) {
-                    return false;
+                    return finishFault();
                 }
                 mask = 0x80U;
             }
             if ((flags & mask) != 0U) {
                 uint8_t lit = 0U;
                 if (!readSrcByte(lit)) {
-                    return false;
+                    return finishFault();
                 }
                 outData[outPos++] = lit;
             } else {
                 uint8_t b0 = 0U;
                 uint8_t b1 = 0U;
                 if (!readSrcByte(b0) || !readSrcByte(b1)) {
-                    return false;
+                    return finishFault();
                 }
                 const uint32_t pair = (static_cast<uint32_t>(b0) << 8U) | b1;
                 const uint32_t dist = (pair & 0x0FFFU) + 1U;
@@ -419,7 +453,7 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
                 if (len == 0U) {
                     uint8_t b2 = 0U;
                     if (!readSrcByte(b2)) {
-                        return false;
+                        return finishFault();
                     }
                     len = static_cast<uint32_t>(b2) + 18U;
                 } else {
@@ -438,7 +472,7 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
                         if (dist <= outPos) {
                             v = outData[outPos - dist];
                         } else if (!memory.ReadFast<uint8_t>(dstAddr + outPos - dist, &v, &outFaultAddress)) {
-                            return false;
+                            return finishFault();
                         }
                         outData[outPos++] = v;
                     }
@@ -449,7 +483,9 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
             patch != nullptr && patch(std::span<uint8_t>(outData, decompSize))) {
             detail::gCtrYaz0OutputsPatched.fetch_add(1U, std::memory_order_relaxed);
         }
-        if (!memory.WriteBytes(dstAddr, std::span<const uint8_t>(outData, decompSize))) {
+        if (directWrite) {
+            memory.CommitSynchronousWrite(dstAddr, decompSize);
+        } else if (!memory.WriteBytes(dstAddr, std::span<const uint8_t>(outData, decompSize))) {
             detail::FindFirstUnwritableAddress(memory, dstAddr, decompSize, outFaultAddress);
             return false;
         }
@@ -661,6 +697,137 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
 
     const uint32_t dstStart = destp;
     const size_t lookbackAvail = detail::ContiguousReadableLookback(memory, dstStart, 4096U);
+    const size_t maxDstBytes = static_cast<size_t>(destCount);
+    const bool srcDstOverlap = detail::RangesOverlap(dstStart, maxDstBytes, srcCur, remSrc);
+    const std::span<uint8_t> directDst =
+        !srcDstOverlap ? memory.SynchronousWriteView(dstStart, maxDstBytes) : std::span<uint8_t>{};
+    if (directDst.size() == maxDstBytes) {
+        size_t directLookback = 0U;
+        if (lookbackAvail > 0U) {
+            const std::span<const uint8_t> winView =
+                memory.SynchronousReadView(dstStart - static_cast<uint32_t>(lookbackAvail), lookbackAvail);
+            if (winView.size() == lookbackAvail && winView.data() + lookbackAvail == directDst.data()) {
+                directLookback = lookbackAvail;
+            }
+        }
+        uint8_t* const outData = directDst.data();
+        size_t srcIdx = 0U;
+        size_t outPos = 0U;
+        const auto emitDirectBackref = [&](uint32_t dist, uint32_t count) noexcept -> bool {
+            if (dist <= outPos + directLookback) [[likely]] {
+                detail::CopyOverlapBackref(outData + outPos, dist, count);
+                outPos += count;
+                return true;
+            }
+            for (uint32_t k = 0U; k < count; ++k) {
+                uint8_t v = 0U;
+                if (dist <= outPos + directLookback) {
+                    v = outData[static_cast<std::ptrdiff_t>(outPos) - static_cast<std::ptrdiff_t>(dist)];
+                } else if (!memory.ReadFast<uint8_t>(dstStart + static_cast<uint32_t>(outPos) - dist,
+                                                     &v, &outFaultAddress)) {
+                    if (outPos > 0U) {
+                        memory.CommitSynchronousWrite(dstStart, outPos);
+                    }
+                    return false;
+                }
+                outData[outPos++] = v;
+            }
+            return true;
+        };
+
+        while (remSrc > 0U && destCount > 0) {
+            if (step == 2U) {
+                const uint8_t b = srcPtr[srcIdx++];
+                --remSrc;
+                uint32_t n = static_cast<uint32_t>(b) + 18U;
+                if (static_cast<int32_t>(n) > destCount) {
+                    if (forceDestSize == 0) {
+                        if (outPos > 0U) {
+                            memory.CommitSynchronousWrite(dstStart, outPos);
+                        }
+                        outReturnValue = 0xFFFFFFFEU;
+                        detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
+                        return true;
+                    }
+                    n = static_cast<uint16_t>(destCount);
+                }
+                if (!emitDirectBackref(lzOffset, n)) {
+                    return false;
+                }
+                destCount -= static_cast<int32_t>(n);
+                step = 0U;
+            } else if (step == 1U) {
+                const uint8_t b = srcPtr[srcIdx++];
+                --remSrc;
+                const uint32_t pair = (static_cast<uint32_t>(packHigh) << 8U) | b;
+                lzOffset = static_cast<uint16_t>((pair & 0x0FFFU) + 1U);
+                const uint32_t hi = pair >> 12U;
+                if (hi == 0U) {
+                    step = 2U;
+                    continue;
+                }
+                uint32_t n = hi + 2U;
+                if (static_cast<int32_t>(n) > destCount) {
+                    if (forceDestSize == 0) {
+                        if (outPos > 0U) {
+                            memory.CommitSynchronousWrite(dstStart, outPos);
+                        }
+                        outReturnValue = 0xFFFFFFFEU;
+                        detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
+                        return true;
+                    }
+                    n = static_cast<uint16_t>(destCount);
+                }
+                if (!emitDirectBackref(lzOffset, n)) {
+                    return false;
+                }
+                destCount -= static_cast<int32_t>(n);
+                step = 0U;
+            } else {
+                if (flagMask == 0U) {
+                    flags = srcPtr[srcIdx++];
+                    --remSrc;
+                    flagMask = 0x80U;
+                    if (remSrc == 0U) {
+                        break;
+                    }
+                }
+                if ((flags & flagMask) != 0U) {
+                    outData[outPos++] = srcPtr[srcIdx++];
+                    --remSrc;
+                    --destCount;
+                } else {
+                    packHigh = srcPtr[srcIdx++];
+                    --remSrc;
+                    step = 1U;
+                }
+                flagMask >>= 1U;
+            }
+        }
+
+        if (outPos > 0U) {
+            memory.CommitSynchronousWrite(dstStart, outPos);
+            destp = dstStart + static_cast<uint32_t>(outPos);
+        }
+        if (!writeBackContext()) {
+            return false;
+        }
+        if (destCount == 0) {
+            if (const detail::Yaz0OpenStream open = detail::TakeYaz0OpenStream(ctxAddr);
+                open.Size != 0U && open.Start + open.Size == destp) {
+                detail::PatchYaz0GuestOutput(memory, open.Start, open.Size);
+            }
+        }
+        detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
+        detail::gCtrYaz0BytesOut.fetch_add(outPos, std::memory_order_relaxed);
+        if (destCount == 0 && forceDestSize == 0 && remSrc > 32U) {
+            outReturnValue = 0xFFFFFFFEU;
+        } else {
+            outReturnValue = static_cast<uint32_t>(destCount);
+        }
+        return true;
+    }
+
     auto& outBuf = detail::gYaz0Scratch;
     const size_t initialReserve =
         lookbackAvail +

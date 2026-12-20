@@ -257,9 +257,12 @@ NativeVisualSampleCadence::Stats() const noexcept {
 
 NativePresentationScheduler::NativePresentationScheduler(
     uint32_t visualSampleRateHz,
-    NativeSimulationCatchUpPolicy catchUpPolicy)
+    NativeSimulationCatchUpPolicy catchUpPolicy,
+    uint32_t maxGuestRefreshesPerPresentation)
     : mVisualSampleRateHz(visualSampleRateHz),
-      mCatchUpPolicy(catchUpPolicy) {
+      mCatchUpPolicy(catchUpPolicy),
+      mMaxGuestRefreshesPerPresentation(
+          std::max<uint32_t>(1U, maxGuestRefreshesPerPresentation)) {
     if (mVisualSampleRateHz == 0U) {
         throw std::invalid_argument(
             "visual sample rate must be positive");
@@ -297,7 +300,7 @@ NativePresentationScheduler::Advance(double elapsedSeconds) {
     if (elapsedGuestRefreshes != 0U) {
         step.GuestRefreshesDue = std::min(
             elapsedGuestRefreshes,
-            kMaximumGuestRefreshesPerPresentation);
+            mMaxGuestRefreshesPerPresentation);
         if (mCatchUpPolicy ==
             NativeSimulationCatchUpPolicy::PreserveBoundedDebt) {
             mGuestRefreshPhase -=

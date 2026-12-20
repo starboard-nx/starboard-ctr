@@ -84,6 +84,18 @@ struct TitleOverlayInput {
     static constexpr size_t kMaxLowerMarks = 32U;
     std::array<LowerMark, kMaxLowerMarks> LowerMarks{};
     uint8_t LowerMarkCount = 0U;
+    // Active lower-screen popup transform bounds (in 320x240 lower-screen
+    // pixels), when a configured LowerPopupTransform matched on the last
+    // lower-screen pass. Overlays can invert Dst -> Src for exact touch mapping.
+    bool LowerPopupActive = false;
+    float LowerPopupSrcLeft = 0.0F;
+    float LowerPopupSrcTop = 0.0F;
+    float LowerPopupSrcRight = 0.0F;
+    float LowerPopupSrcBottom = 0.0F;
+    float LowerPopupDstLeft = 0.0F;
+    float LowerPopupDstTop = 0.0F;
+    float LowerPopupDstRight = 0.0F;
+    float LowerPopupDstBottom = 0.0F;
 };
 
 struct TitleOverlayInputResult {
@@ -120,6 +132,10 @@ struct TitleOverlayInputResult {
     bool GuestTouch = false;
     uint16_t GuestTouchX = 0U;
     uint16_t GuestTouchY = 0U;
+    // TitleOverlayButton bits injected as pressed into the guest pad this frame.
+    uint32_t PressButtons = 0U;
+    // Ask the runtime to open the host Settings menu on the next input sample.
+    bool OpenSettingsMenu = false;
 };
 
 // The left stick of a guest pad as TitleOverlayInput::StickX / StickY (the
@@ -428,6 +444,16 @@ void UnregisterTitleOverlayTexture(uint32_t key);
 // the user's installed copy. Empty when there is none.
 [[nodiscard]] std::optional<std::vector<uint8_t>> ReadTitleGameFile(std::string_view path);
 
+// Same as ReadTitleGameFile, transparently decompressing Yaz0 when present.
+[[nodiscard]] std::optional<std::vector<uint8_t>> ReadTitleGameArchive(std::string_view path);
+
+// Active language code selected at boot (e.g. "en", "fr", "de", "es", "it", "ja").
+[[nodiscard]] std::string TitleActiveLanguageCode();
+
+// Monotonic generation bumped when active texture packs or overlay image
+// settings change so cached overlay atlases can rebuild with HD replacements.
+[[nodiscard]] uint64_t TitleOverlayAssetGeneration() noexcept;
+
 struct TitleOverlayPixels {
     uint32_t Width = 0U;
     uint32_t Height = 0U;
@@ -435,11 +461,14 @@ struct TitleOverlayPixels {
 };
 
 // One image ("timg/name.bflim") out of a layout archive ("Dir/name.arc",
-// compressed or not) of the title's game data, decoded. The archive read
-// last stays in memory until ReleaseTitleLayoutArchive, so a run of images
-// from one archive reads it once.
+// compressed or not) of the title's game data, decoded. When `maxExtent > 0`,
+// resolves active HD texture-pack replacements first and falls back to 2x/4x
+// UI upscaling up to `maxExtent` pixels. The archive read last stays in memory
+// until ReleaseTitleLayoutArchive, so a run of images from one archive reads
+// it once.
 [[nodiscard]] std::optional<TitleOverlayPixels> ReadTitleLayoutImage(std::string_view archivePath,
-                                                                     std::string_view imageName);
+                                                                     std::string_view imageName,
+                                                                     uint32_t maxExtent = 0U);
 void ReleaseTitleLayoutArchive();
 
 } // namespace StarboardCtr

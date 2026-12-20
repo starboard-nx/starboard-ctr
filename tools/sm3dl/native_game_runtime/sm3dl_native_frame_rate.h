@@ -194,7 +194,9 @@ class NativePresentationScheduler {
     explicit NativePresentationScheduler(
         uint32_t visualSampleRateHz = kSm3dlNativeTimeUnitsPerSecond,
         NativeSimulationCatchUpPolicy catchUpPolicy =
-            NativeSimulationCatchUpPolicy::DropExcess);
+            NativeSimulationCatchUpPolicy::DropExcess,
+        uint32_t maxGuestRefreshesPerPresentation =
+            kMaximumGuestRefreshesPerPresentation);
 
     NativePresentationStep Advance(double elapsedSeconds);
     // config/fps60_mode (sm3dl_native_cadence_governor.h): the refreshes of
@@ -219,6 +221,8 @@ class NativePresentationScheduler {
     uint32_t mVisualSampleRateHz = kSm3dlNativeTimeUnitsPerSecond;
     NativeSimulationCatchUpPolicy mCatchUpPolicy =
         NativeSimulationCatchUpPolicy::DropExcess;
+    uint32_t mMaxGuestRefreshesPerPresentation =
+        kMaximumGuestRefreshesPerPresentation;
     double mGuestRefreshPhase = 0.0;
     double mVisualSamplePhase = 0.0;
     bool mStarted = false;

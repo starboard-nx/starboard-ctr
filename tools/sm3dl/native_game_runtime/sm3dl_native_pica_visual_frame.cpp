@@ -14184,7 +14184,32 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
     // selected frame's later draws into other targets, such as the bottom
     // screen, remain in it). Draws into the source on a continuation canvas
     // (a lower-screen menu relocated onto the upper target after the upper
-    // snapshot) still complete the frame that snapshot belongs to.
+    // snapshot), or an other-screen pass reusing the same color address with
+    // different dimensions (such as a 240x320 bottom pass following a 240x400
+    // top snapshot when that frame has not already drawn one before the top
+    // snapshot), still complete the frame that snapshot belongs to.
+    const uint16_t topInputWidth =
+        static_cast<uint16_t>(topTransfer.Transfer.InputSize & 0xFFFFU);
+    const uint16_t topInputHeight =
+        static_cast<uint16_t>(topTransfer.Transfer.InputSize >> 16U);
+    const auto matchesTopTargetGeometry = [&](const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+        if (topInputWidth == 0U || topInputHeight == 0U ||
+            draw.State.Framebuffer.Width == 0U || draw.State.Framebuffer.Height == 0U) {
+            return true;
+        }
+        return draw.State.Framebuffer.Width == topInputWidth &&
+               draw.State.Framebuffer.Height == topInputHeight;
+    };
+    const auto hasOtherGeometryInSegment = [&](uint64_t afterId, uint64_t throughId) {
+        if (topInputWidth == 0U || topInputHeight == 0U) {
+            return false;
+        }
+        return std::any_of(mPendingDraws.begin(), mPendingDraws.end(), [&](const auto& draw) {
+            return draw.SubmissionId > afterId && draw.SubmissionId <= throughId &&
+                   draw.State.Framebuffer.ColorPhysicalAddress == topTransfer.InputPhysicalAddress &&
+                   !matchesTopTargetGeometry(draw);
+        });
+    };
     const auto continuesFrame = [&](const Sm3dlPicaVulkanDrawPlan& draw) {
         const auto& viewport = draw.State.Viewport;
         return std::any_of(continuationViewports.begin(), continuationViewports.end(),
@@ -14195,16 +14220,43 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
                                       viewport.HalfHeight == canvas.HalfHeight;
                            });
     };
-    const auto startsNextFrame = [&](const Sm3dlPicaVulkanDrawPlan& draw, uint64_t snapshotDraw) {
-        return draw.SubmissionId > snapshotDraw &&
-               draw.State.Framebuffer.ColorPhysicalAddress == topTransfer.InputPhysicalAddress &&
-               !continuesFrame(draw);
+    const auto startsNextFrame = [&](const Sm3dlPicaVulkanDrawPlan& draw,
+                                     uint64_t snapshotDraw,
+                                     bool allowOtherGeometryContinuation) {
+        if (draw.SubmissionId <= snapshotDraw ||
+            draw.State.Framebuffer.ColorPhysicalAddress != topTransfer.InputPhysicalAddress ||
+            continuesFrame(draw)) {
+            return false;
+        }
+        if (allowOtherGeometryContinuation && !matchesTopTargetGeometry(draw)) {
+            return false;
+        }
+        return true;
     };
+    // Find the earliest display-framebuffer snapshot in the pending queue so we
+    // can tell whether this stream draws the other screen before its top
+    // snapshot (bottom-first titles) or after it (top-first titles). Checking
+    // before the earliest snapshot prevents an earlier frame's trailing bottom
+    // pass from making a later accumulated top-first frame look bottom-first.
+    uint64_t earliestSnapshotDraw = topTransfer.AfterDrawSubmissionId;
+    for (const auto& transfer : mPendingDisplayTransfers) {
+        if (transfer.Transfer.TextureCopyBytes == 0U &&
+            transfer.CompletionId != topTransfer.CompletionId &&
+            transfer.InputPhysicalAddress == topTransfer.InputPhysicalAddress &&
+            transfer.AfterDrawSubmissionId < earliestSnapshotDraw &&
+            std::find(displayOutputs.begin(), displayOutputs.end(),
+                      transfer.OutputPhysicalAddress) != displayOutputs.end()) {
+            earliestSnapshotDraw = transfer.AfterDrawSubmissionId;
+        }
+    }
+    const bool streamAllowsOtherGeometryContinuation =
+        !hasOtherGeometryInSegment(0U, earliestSnapshotDraw);
     Sm3dlPicaPlanVector nextDraws;
     std::vector<Sm3dlPicaMemoryFillSubmission> nextFills;
     std::vector<Sm3dlPicaDisplayTransferSubmission> nextTransfers;
     const auto next = std::find_if(mPendingDraws.begin(), mPendingDraws.end(), [&](const auto& draw) {
-        return startsNextFrame(draw, topTransfer.AfterDrawSubmissionId);
+        return startsNextFrame(draw, topTransfer.AfterDrawSubmissionId,
+                               streamAllowsOtherGeometryContinuation);
     });
     if (next != mPendingDraws.begin() && next != mPendingDraws.end()) {
         const uint64_t nextStart = next->SubmissionId;
@@ -14249,14 +14301,27 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
         boundaries.clear();
         ends.clear();
     }
-    // An earlier guest frame likewise keeps its continuation-canvas work, up
-    // to the following frame's first draw into the source.
-    if (!continuationViewports.empty()) {
-        for (auto& end : ends) {
+    // An earlier guest frame likewise keeps its continuation-canvas work and
+    // any other-screen pass sharing the same color address (such as a 240x320
+    // bottom pass after a 240x400 top snapshot), up to the following frame's
+    // first draw into the top target (never crossing the next snapshot).
+    if (!continuationViewports.empty() ||
+        (topInputWidth != 0U && topInputHeight != 0U)) {
+        for (size_t i = 0U; i < ends.size(); ++i) {
+            const uint64_t boundaryEnd = ends[i];
+            const uint64_t nextLimit =
+                (i + 1U < ends.size()) ? ends[i + 1U] : topTransfer.AfterDrawSubmissionId;
             const auto following = std::find_if(mPendingDraws.begin(), mPendingDraws.end(),
-                                                [&](const auto& draw) { return startsNextFrame(draw, end); });
+                                                [&](const auto& draw) {
+                                                    return startsNextFrame(
+                                                        draw, boundaryEnd,
+                                                        streamAllowsOtherGeometryContinuation);
+                                                });
             if (following != mPendingDraws.begin() && following != mPendingDraws.end()) {
-                end = std::max(end, std::prev(following)->SubmissionId);
+                const uint64_t beforeFollowing = std::prev(following)->SubmissionId;
+                if (beforeFollowing < nextLimit) {
+                    ends[i] = std::max(boundaryEnd, beforeFollowing);
+                }
             }
         }
     }

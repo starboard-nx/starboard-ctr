@@ -1284,31 +1284,26 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         }
     };
     if (draw.GlyphOutline > 0.0F && merger.BlendEnable && merger.ColorMask != 0U && !draw.DepthOnly) [[unlikely]] {
-        // The draw's own coverage, repeated around its position, darkens the
-        // target, as much as the draw is opaque there: text that fades in or
-        // out takes its outline with it. The widest coverage is gathered in
-        // the target's alpha (emptied first, then the largest source alpha
-        // of the ring), and the target is darkened by it once per pixel
-        // (destination * (1 - gathered alpha), which empties that alpha
-        // again). The draw itself follows on top. Viewport, write mask and
-        // blend state go back to this draw's afterwards.
-        static constexpr std::array<std::array<float, 2>, 9> kRing{{{0.0F, 0.0F},
-                                                                    {1.0F, 0.0F},
-                                                                    {-1.0F, 0.0F},
-                                                                    {0.0F, 1.0F},
-                                                                    {0.0F, -1.0F},
-                                                                    {0.7071F, 0.7071F},
-                                                                    {-0.7071F, 0.7071F},
-                                                                    {0.7071F, -0.7071F},
-                                                                    {-0.7071F, -0.7071F}}};
+        // Two-tier feathered outline: gather an outer 16-point halo at softer
+        // opacity and an inner 8-point core at higher opacity into target alpha
+        // (via Max blend), then darken target RGB once by (1 - gathered alpha)
+        // before drawing the glyph itself on top.
+        static constexpr std::array<std::array<float, 2>, 16> kOuterRing{{
+            {1.0000F, 0.0000F},  {0.9239F, 0.3827F},  {0.7071F, 0.7071F},  {0.3827F, 0.9239F},
+            {0.0000F, 1.0000F},  {-0.3827F, 0.9239F}, {-0.7071F, 0.7071F}, {-0.9239F, 0.3827F},
+            {-1.0000F, 0.0000F}, {-0.9239F, -0.3827F}, {-0.7071F, -0.7071F}, {-0.3827F, -0.9239F},
+            {0.0000F, -1.0000F}, {0.3827F, -0.9239F}, {0.7071F, -0.7071F}, {0.9239F, -0.3827F},
+        }};
+        static constexpr std::array<std::array<float, 2>, 8> kInnerRing{{
+            {0.5000F, 0.0000F},  {0.3536F, 0.3536F},  {0.0000F, 0.5000F},  {-0.3536F, 0.3536F},
+            {-0.5000F, 0.0000F}, {-0.3536F, -0.3536F}, {0.0000F, -0.5000F}, {0.3536F, -0.3536F},
+        }};
         const float reach = std::max(1.0F, draw.GlyphOutline * scale);
-        const auto ring = [&](size_t first) {
-            for (size_t i = first; i < kRing.size(); ++i) {
-                ApplyDkViewport(cmd, static_cast<float>(viewport.X) + kRing[i][0] * reach,
-                                static_cast<float>(viewport.Y) + kRing[i][1] * reach,
-                                static_cast<float>(viewport.Width), static_cast<float>(viewport.Height));
-                issueDraw();
-            }
+        const auto drawAt = [&](float dx, float dy) {
+            ApplyDkViewport(cmd, static_cast<float>(viewport.X) + dx * reach,
+                            static_cast<float>(viewport.Y) + dy * reach,
+                            static_cast<float>(viewport.Width), static_cast<float>(viewport.Height));
+            issueDraw();
         };
         DkColorState outlineColor;
         dkColorStateDefaults(&outlineColor);
@@ -1325,10 +1320,18 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         outline.dstColorBlendFactor = DkBlendFactor_One;
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_A, 0.0F, 0.0F, 0.0F, 0.0F);
         outline.alphaBlendOp = DkBlendOp_Max;
-        outline.srcAlphaBlendFactor = DkBlendFactor_One;
+        outline.srcAlphaBlendFactor = DkBlendFactor_ConstAlpha;
         outline.dstAlphaBlendFactor = DkBlendFactor_One;
         dkCmdBufBindBlendState(cmd, 0, &outline);
-        ring(1U);
+        dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, 0.48F);
+        for (const auto& pt : kOuterRing) {
+            drawAt(pt[0], pt[1]);
+        }
+        dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, 0.88F);
+        for (const auto& pt : kInnerRing) {
+            drawAt(pt[0], pt[1]);
+        }
+        mDrawState.BlendConstValid = false;
         DkColorWriteState allChannels;
         dkColorWriteStateDefaults(&allChannels);
         dkColorWriteStateSetMask(&allChannels, 0, DkColorMask_RGBA);
@@ -1338,7 +1341,13 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         outline.srcAlphaBlendFactor = DkBlendFactor_Zero;
         outline.dstAlphaBlendFactor = DkBlendFactor_Zero;
         dkCmdBufBindBlendState(cmd, 0, &outline);
-        ring(0U);
+        drawAt(0.0F, 0.0F);
+        for (const auto& pt : kInnerRing) {
+            drawAt(pt[0], pt[1]);
+        }
+        for (const auto& pt : kOuterRing) {
+            drawAt(pt[0], pt[1]);
+        }
         DkColorWriteState writeState;
         dkColorWriteStateDefaults(&writeState);
         dkColorWriteStateSetMask(&writeState, 0, merger.ColorMask);

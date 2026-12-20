@@ -65,9 +65,10 @@ int main() {
     Check(PicaUiUpscaleFactor(512U, 512U, 1U, 7U) == 4U, "512x512 L8 mask sheet upscales 4x");
     Check(PicaUiUpscaleFactor(512U, 512U, 1U, 9U) == 4U, "512x512 LA4 outlined font sheet upscales 4x");
     Check(PicaUiUpscaleFactor(512U, 512U, 1U, 5U) == 4U, "512x512 LA8 outlined font sheet upscales 4x");
-    Check(PicaUiUpscaleFactor(1024U, 512U, 1U, 11U) == 2U, "1024x512 A4 sheet upscales 2x");
+    Check(PicaUiUpscaleFactor(1024U, 512U, 1U, 11U) == 4U, "1024x512 A4 sheet upscales 4x");
+    Check(PicaUiUpscaleFactor(512U, 1024U, 1U, 11U) == 4U, "512x1024 A4 sheet upscales 4x");
     Check(PicaUiUpscaleFactor(1024U, 512U, 1U, 9U) == 2U, "1024x512 LA4 sheet upscales 2x");
-    Check(PicaUiUpscaleFactor(1024U, 1024U, 1U, 11U) == 1U, "1024x1024 A4 sheet stays 1x");
+    Check(PicaUiUpscaleFactor(1024U, 1024U, 1U, 11U) == 2U, "1024x1024 A4 sheet upscales 2x");
     Check(PicaUiUpscaleFactor(1024U, 1024U, 1U, 9U) == 1U, "1024x1024 LA4 sheet stays 1x");
 
     {

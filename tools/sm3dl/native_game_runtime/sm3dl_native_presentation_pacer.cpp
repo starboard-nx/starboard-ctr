@@ -228,7 +228,20 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
                 latenessDuration, period) ==
             NativePacerDeadlineAction::Resync) {
             ++mStats.DeadlineResyncs;
-            mNextDeadline = now;
+            if (anchored) {
+                const int64_t nowNs =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        now.time_since_epoch())
+                        .count();
+                const int64_t nextGridNs = SnapDeadlineToNextVsync(
+                    nowNs, vsync.LastVsyncNs, vsync.PeriodNs,
+                    static_cast<double>(mVsyncOffset.count()));
+                mNextDeadline = std::chrono::steady_clock::time_point(
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::nanoseconds(nextGridNs)));
+            } else {
+                mNextDeadline = now;
+            }
             mNanosecondRemainder = 0;
         } else {
             ++mStats.CarriedDeadlineDebt;

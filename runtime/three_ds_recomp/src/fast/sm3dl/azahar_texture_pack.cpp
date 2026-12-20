@@ -1660,6 +1660,97 @@ class AzaharTexturePackRuntime::Impl {
         return hash;
     }
 
+    std::shared_ptr<const AzaharTextureReplacement> ResolveOverlayRgba8(const AzaharTextureRequest& request) const {
+        bool hasModern = false;
+        bool hasLegacy = false;
+        bool hasAutoHash = false;
+        bool defaultUseNewHash = true;
+        uint64_t generation = 0U;
+        {
+            std::scoped_lock lock(mMutex);
+            if (!mConfigured || !mIndexReady || !mConfiguration.LoadCustomTextures) {
+                return nullptr;
+            }
+            hasModern = !mModernIndex.empty();
+            hasLegacy = !mLegacyIndex.empty();
+            hasAutoHash = mHasAutoHashTextures;
+            defaultUseNewHash = mUseNewHash;
+            generation = mGeneration;
+        }
+        std::optional<uint64_t> modern;
+        std::optional<uint64_t> legacy;
+        const bool needModern = hasModern || hasAutoHash || (!hasLegacy && defaultUseNewHash);
+        const bool canLegacy = !(request.NativeFormat >= 5U && request.NativeRgba8.empty());
+        const bool needLegacy = canLegacy && (hasLegacy || (!hasModern && !defaultUseNewHash));
+        if (needModern) {
+            std::string err;
+            const uint64_t h = ComputeAzaharTextureHash(request, true, &err);
+            if (err.empty()) {
+                modern = h;
+            }
+        }
+        if (needLegacy) {
+            std::string err;
+            const uint64_t h = ComputeAzaharTextureHash(request, false, &err);
+            if (err.empty()) {
+                legacy = h;
+            }
+        }
+        IndexedTexture chosenTexture{};
+        uint64_t chosenHash = 0U;
+        bool found = false;
+        {
+            std::scoped_lock lock(mMutex);
+            if (generation != mGeneration || !mConfiguration.LoadCustomTextures) {
+                return nullptr;
+            }
+            const auto lookupIn = [&](const std::unordered_map<uint64_t, IndexedTexture>& table,
+                                      std::optional<uint64_t> rawHash) -> std::pair<uint64_t, const IndexedTexture*> {
+                if (!rawHash.has_value() || table.empty()) {
+                    return {0U, nullptr};
+                }
+                if (const auto it = table.find(*rawHash); it != table.end()) {
+                    return {*rawHash, &it->second};
+                }
+                if (!mHashAliases.empty()) {
+                    if (const auto canonical = FindAliasLocked(*rawHash); canonical.has_value()) {
+                        if (const auto it = table.find(*canonical); it != table.end()) {
+                            return {*canonical, &it->second};
+                        }
+                    }
+                }
+                return {0U, nullptr};
+            };
+            const auto consider = [&](std::pair<uint64_t, const IndexedTexture*> cand) {
+                if (cand.second == nullptr) {
+                    return;
+                }
+                if (!found || cand.second->Priority < chosenTexture.Priority) {
+                    chosenHash = cand.first;
+                    chosenTexture = *cand.second;
+                    found = true;
+                }
+            };
+            consider(lookupIn(mLegacyIndex, legacy));
+            consider(lookupIn(mModernIndex, modern));
+            if (hasAutoHash && modern.has_value()) {
+                const auto cand = lookupIn(mLegacyIndex, modern);
+                if (cand.second != nullptr && cand.second->AcceptsModernHash) {
+                    consider(cand);
+                }
+            }
+        }
+        if (!found) {
+            return nullptr;
+        }
+        try {
+            return DecodeReplacement(chosenTexture, chosenHash, generation, false, 0U, request.Width, request.Height,
+                                     false, 0U);
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
     std::shared_ptr<const AzaharTextureReplacement> ResolveAndMaybeDump(const AzaharTextureRequest& request) {
         WaitForPendingLoads();
         const auto result = ResolveOrQueue(request);
@@ -2533,6 +2624,11 @@ uint64_t AzaharTexturePackRuntime::ResolveHashAlias(uint64_t hash) const noexcep
 std::shared_ptr<const AzaharTextureReplacement>
 AzaharTexturePackRuntime::ResolveAndMaybeDump(const AzaharTextureRequest& request) {
     return mImpl->ResolveAndMaybeDump(request);
+}
+
+std::shared_ptr<const AzaharTextureReplacement>
+AzaharTexturePackRuntime::ResolveOverlayRgba8(const AzaharTextureRequest& request) const {
+    return mImpl->ResolveOverlayRgba8(request);
 }
 
 AzaharTextureResolveResult

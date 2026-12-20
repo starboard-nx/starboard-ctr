@@ -1131,6 +1131,13 @@ void NativeA32WindowSession::Setup() {
           filter.SetUpperHudRegions(titleProfile.UpperHudRegions.data(),
                                     titleProfile.UpperHudRegionCount);
         }
+        if (titleProfile.HasUpperDrawProbes()) {
+          filter.SetUpperDrawProbes(titleProfile.UpperDrawProbes.data(),
+                                    titleProfile.UpperDrawProbeCount);
+        }
+        if (titleProfile.PopupTransform.Valid()) {
+          filter.SetLowerPopupTransform(titleProfile.PopupTransform);
+        }
         if (titleProfile.DialogTransform.Valid()) {
           filter.SetUpperDialogTransform(titleProfile.DialogTransform);
         }
@@ -1814,13 +1821,19 @@ void NativeA32WindowSession::Setup() {
 #endif
   Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("audio_runtime_initialized");
   phaseStart = FastClockNow();
+  const bool native60At60Hz =
+      !guestInterpolationEnabled && frameRateContract.PresentationRateHz >= 60U;
   auto &presentationScheduler = presentationSchedulerStorage.emplace(
       frameRateContract.SimulationRateHz,
-      frameRateContract.Mode ==
-              Sm3dlNativeGame::GameplayTimingMode::Enhanced60
+      (frameRateContract.Mode ==
+           Sm3dlNativeGame::GameplayTimingMode::Enhanced60 &&
+       !native60At60Hz)
           ? Sm3dlNativeGame::NativeSimulationCatchUpPolicy::
                 PreserveBoundedDebt
-          : Sm3dlNativeGame::NativeSimulationCatchUpPolicy::DropExcess);
+          : Sm3dlNativeGame::NativeSimulationCatchUpPolicy::DropExcess,
+      native60At60Hz
+          ? 1U
+          : Sm3dlNativeGame::kMaximumGuestRefreshesPerPresentation);
   if (const char* watchRange = std::getenv("SM3DL_WATCH_GUEST_RANGE")) {
     unsigned long long start = 0, size = 0;
     const int parsed = std::sscanf(watchRange, "%llx:%llx", &start, &size);

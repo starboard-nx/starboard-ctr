@@ -958,8 +958,16 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         transfer.Transfer.TextureCopyBytes == 0U &&
         !SameTransfer(transfer, sample.TopTransfer) &&
         !TransferOutputRead(sample, transfer)) {
-      mSnapshotCompletions.erase(
-          MakeSnapshotTarget(transfer, renderTargetNamespace));
+      // Purge all non-primary snapshots in this namespace so neither lower
+      // double-buffer can keep a stale frame when the lower overlay opens.
+      const SnapshotTarget topTarget = MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace);
+      for (auto it = mSnapshotCompletions.begin(); it != mSnapshotCompletions.end();) {
+        if (it->first.first == renderTargetNamespace && it->first != topTarget) {
+          it = mSnapshotCompletions.erase(it);
+        } else {
+          ++it;
+        }
+      }
       return true;
     }
     OptionalTimer timer(mTimings.Enabled, mTimings.SnapshotTransferSeconds);

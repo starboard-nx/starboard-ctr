@@ -128,6 +128,60 @@ void TestVsyncModelResetsOnModeChange() {
           "period again after the restart");
 }
 
+void TestVsyncModelPreservesLockAcrossQuietGap() {
+  AcquireVsyncFilter filter;
+  // Lock on 50 blocked acquires.
+  for (int i = 0; i < 50; ++i) {
+    Require(filter.Observe(static_cast<int64_t>(1.0e9 + i * kDisplayNs), 4.0),
+            "initial acquire sample accepted");
+  }
+  const auto locked = filter.Snapshot();
+  Require(locked.Valid && locked.Resets == 0U &&
+              std::abs(locked.PeriodNs - kDisplayNs) < 5.0,
+          "filter locked on initial samples");
+  // Simulate 60 seconds (3600 vsyncs) of healthy 1-deep FIFO with zero samples,
+  // then a single blocked acquire (slightly phase-shifted).
+  const int64_t afterGap =
+      static_cast<int64_t>(1.0e9 + 3650.0 * kDisplayNs + 0.3e6);
+  Require(filter.Observe(afterGap, 2.2), "post-gap acquire sample accepted");
+  const auto postGap = filter.Snapshot();
+  Require(postGap.Valid && postGap.Resets == 0U,
+          "quiet gap (>600 vsyncs) must preserve lock without resetting");
+  Require(std::abs(postGap.PeriodNs - locked.PeriodNs) < 20.0,
+          "quiet gap must keep learned period");
+  Require(postGap.LastVsyncNs == afterGap,
+          "quiet gap must re-anchor phase to fresh vsync");
+  // Genuine mode-change phase jump immediately afterward still resets.
+  Require(filter.Observe(afterGap + static_cast<int64_t>(1.5 * kDisplayNs), 2.2),
+          "mode-change sample accepted");
+  const auto afterModeChange = filter.Snapshot();
+  Require(afterModeChange.Resets == 1U && !afterModeChange.Valid,
+          "genuine half-period phase jump must still reset lock");
+}
+
+void TestSnapDeadlineToNextVsync() {
+  const double periods[] = {1.0e9 / 60.0, 1.0e9 / 59.94005994};
+  const double offsets[] = {-1.25e6, 0.0, 1.0e6};
+  const int64_t base = 5000000000LL;
+  for (const double p : periods) {
+    for (const double off : offsets) {
+      // Late frame finishing 2 ms past vsync_n: next grid point must be >= now
+      // and strictly within 1 period ahead, so adding +period lands in the
+      // following scanout interval (never the same vsync).
+      const int64_t nowNs = base + static_cast<int64_t>(std::llround(10.0 * p + 2.0e6));
+      const int64_t nextGrid = SnapDeadlineToNextVsync(nowNs, base, p, off);
+      Require(nextGrid >= nowNs - 1,
+              "SnapDeadlineToNextVsync must not land before nowNs");
+      Require(nextGrid <= nowNs + static_cast<int64_t>(std::ceil(p)) + 1,
+              "SnapDeadlineToNextVsync must stay within one period ahead");
+      const int64_t following = SnapDeadlineToVsync(
+          nextGrid + static_cast<int64_t>(std::llround(p)), base, p, off);
+      Require(std::llabs((following - nextGrid) - static_cast<int64_t>(std::llround(p))) <= 2,
+              "following snapped deadline must advance by one full period");
+    }
+  }
+}
+
 void TestSnap() {
   const double p = kDisplayNs;
   // Deadline 3 ms after vsync 10: goes to vsync 10 + 1 ms.
@@ -613,11 +667,13 @@ int main(int argc, char **argv) {
   TestParsePacerVsyncConfig();
   TestVsyncModelPeriodAndPhase();
   TestVsyncModelResetsOnModeChange();
+  TestVsyncModelPreservesLockAcrossQuietGap();
   TestAcquireFallbackFindsVsync();
   TestSwitchClockFallbackOnHost();
   Require(gAcquireVsyncClock.load() == nullptr,
           "destructor releases the fallback pointer");
   TestSnap();
+  TestSnapDeadlineToNextVsync();
   TestShouldDrainFullSwapchainOnLock();
   TestRefreshCounterVsync();
   TestRefreshCounterFallback();

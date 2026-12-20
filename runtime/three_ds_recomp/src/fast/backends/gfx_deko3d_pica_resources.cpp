@@ -1733,12 +1733,12 @@ DkResHandle PicaResources::UploadReplacement(
 
     // Upload the full worker-generated mipmap chain for 3D textures to improve
     // Tegra X1 texture cache hit rates and eliminate distance shimmer. For 2D
-    // UI atlases, cap at 2 levels (and 1 level for >4 MiB font sheets) so
-    // handheld downscaling stays smooth without sprite-sheet gutter bleed.
+    // UI atlases, cap at 2 levels (up to 8 MiB base so 4x 2048x4096 R8 font
+    // sheets keep Mip1) so downscaled text stays smooth without gutter bleed.
     const uint32_t availableLevels = std::min<uint32_t>(replacement.MipLevelCount(), kMaxPicaMipLevels);
     uint32_t levels = availableLevels;
     if (is2dUi) {
-        levels = uploadBaseBytes <= (4ULL << 20) ? std::min<uint32_t>(availableLevels, 2U) : 1U;
+        levels = uploadBaseBytes <= (8ULL << 20) ? std::min<uint32_t>(availableLevels, 2U) : 1U;
     }
     std::array<PicaMipPlan, kMaxPicaMipLevels> mips{};
     uint32_t stagingBytes =
@@ -2000,7 +2000,9 @@ DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureVi
     const uint64_t totalWithMip1 = alignedMip1Offset + uploadMip1Bytes;
     const bool hasValidMip1 = upscaled.Width >= 2U && upscaled.Height >= 2U && upscaled.Mip1Width == mip1W &&
                               upscaled.Mip1Height == mip1H && upscaled.Mip1Pixels.size() >= srcMip1Bytes;
-    const bool useMip1 = hasValidMip1 && totalWithMip1 <= kImageSlabMaxAlloc;
+    // Allow up to 12 MiB packed mip0+mip1 so 4x 2048x4096 R8 font sheets
+    // (8 MiB + 2 MiB) retain Mip1 and minify cleanly without aliasing.
+    const bool useMip1 = hasValidMip1 && totalWithMip1 <= (12ULL << 20);
     const uint32_t levels = useMip1 ? 2U : 1U;
     const uint64_t stagingBytes64 = useMip1 ? totalWithMip1 : mip0Bytes;
     if (stagingBytes64 == 0U || stagingBytes64 > UINT32_MAX) {

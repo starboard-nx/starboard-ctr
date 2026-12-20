@@ -126,9 +126,9 @@ void TestForegroundSpinSlices() {
     }
     Require(SelectCtrTitleProfile(std::nullopt).ForegroundSpinSlices == 0U,
             "a run without a title id must run until its threads wait");
-    Require(SelectCtrTitleProfile(0x0004000000099800ULL).ForegroundSpinSlices == 8U &&
-                SelectCtrTitleProfile(0x0004000000099900ULL).ForegroundSpinSlices == 8U,
-            "other titles give the host its turn after 8 slices");
+    Require(SelectCtrTitleProfile(0x0004000000099800ULL).ForegroundSpinSlices == 64U &&
+                SelectCtrTitleProfile(0x0004000000099900ULL).ForegroundSpinSlices == 64U,
+            "other titles give the host its turn after 64 slices");
 }
 
 // Single-screen input defaults from ctr_title_profile.h.
@@ -139,7 +139,7 @@ void TestSingleScreenInput() {
                 generic.ReserveItemShortcut.ButtonMask == 0U &&
                 generic.MapCharacterShortcut.ButtonMask == 0U &&
                 !generic.MapWorldTabShortcut && !generic.RightStickTurnsCamera &&
-                !generic.CrouchJumpBuffer && generic.ForegroundSpinSlices == 8U,
+                !generic.CrouchJumpBuffer && generic.ForegroundSpinSlices == 64U,
             "GenericTitleProfile must keep SM3DL-specific input shortcuts off");
     const auto fallback = SelectCtrTitleProfile(std::nullopt);
     const auto sm3dl = SelectCtrTitleProfile(0x0004000000053F00ULL);

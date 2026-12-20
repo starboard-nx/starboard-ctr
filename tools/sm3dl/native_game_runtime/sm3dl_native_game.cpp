@@ -692,19 +692,48 @@ int main(int argc, char** argv) {
                                     addEntry(libcFns.StrlenPc, &sm3dl_fast_strlen_entry, "strlen");
                                     addEntry(libcFns.StrcmpPc, &sm3dl_fast_strcmp_entry, "strcmp");
                                     addEntry(libcFns.StreqPc, &sm3dl_fast_streq_entry, "streq");
+                                    const auto addList = [&](const Sm3dlNativeGame::CtrFastPcList& list,
+                                                             void (*fn)() noexcept, const char* label) {
+                                        for (uint8_t idx = 0U; idx < list.Count; ++idx) {
+                                            addEntry(list.Pcs[idx], fn, label);
+                                        }
+                                    };
                                     addEntry(libcFns.SeadRandomU32Pc, &sm3dl_fast_sead_random_u32_entry, "sead_rand_u32");
+                                    addList(libcFns.GetPhysicalAddressPcs, &sm3dl_fast_get_phys_addr_entry, "get_phys_addr");
+                                    addList(libcFns.Vec3AddPcs, &sm3dl_fast_vec3_add_entry, "vec3_add");
+                                    addList(libcFns.Vec3SubPcs, &sm3dl_fast_vec3_sub_entry, "vec3_sub");
+                                    addList(libcFns.Vec3MulPcs, &sm3dl_fast_vec3_mul_entry, "vec3_mul");
+                                    addList(libcFns.Vec3DivPcs, &sm3dl_fast_vec3_div_entry, "vec3_div");
+                                    addList(libcFns.Mtx34MultVecPcs, &sm3dl_fast_mtx34_mult_vec_entry, "mtx34_mult_vec");
+                                    addList(libcFns.Mtx33MultVecPcs, &sm3dl_fast_mtx33_mult_vec_entry, "mtx33_mult_vec");
+                                    addList(libcFns.Mtx34MultVecSrPcs, &sm3dl_fast_mtx34_mult_vec_sr_entry, "mtx34_mult_vec_sr");
+                                    addList(libcFns.Mtx34MultPcs, &sm3dl_fast_mtx34_mult_entry, "mtx34_mult");
+                                    addList(libcFns.Mtx44CopyPcs, &sm3dl_fast_mtx44_copy_entry, "mtx44_copy");
+                                    addList(libcFns.SetMtx34Pcs, &sm3dl_fast_set_mtx34_entry, "set_mtx34");
+                                    addList(libcFns.SetMtx44Pcs, &sm3dl_fast_set_mtx44_entry, "set_mtx44");
                                     std::fprintf(
                                         stderr,
                                         "SM3DL_NATIVE_LIBC discovered count=%zu memcpy=0x%08X memcpyv6=0x%08X memcpy4=0x%08X "
                                         "memmove=0x%08X memclr=0x%08X memclr4=0x%08X memset=0x%08X "
                                         "idiv=0x%08X uidiv=0x%08X ldiv=0x%08X uldiv=0x%08X f2lz=0x%08X f2ulz=0x%08X "
-                                        "strlen=0x%08X strcmp=0x%08X streq=0x%08X rand32=0x%08X\n",
+                                        "strlen=0x%08X strcmp=0x%08X streq=0x%08X rand32=0x%08X "
+                                        "phys=0x%08X(%u) v3add=0x%08X v3sub=0x%08X v3mul=0x%08X v3div=0x%08X "
+                                        "m34v=0x%08X(%u) m33v=0x%08X m34sr=0x%08X m34m=0x%08X(%u) "
+                                        "m44c=0x%08X sm34=0x%08X sm44=0x%08X\n",
                                         libcFns.Count(), libcFns.MemcpyPc, libcFns.MemcpyV6Pc, libcFns.Memcpy4Pc,
                                         libcFns.MemmovePc, libcFns.MemclrPc, libcFns.Memclr4Pc,
                                         libcFns.MemsetPc, libcFns.IdivmodPc, libcFns.UidivmodPc,
                                         libcFns.LdivmodPc, libcFns.UldivmodPc, libcFns.F2lzPc, libcFns.F2ulzPc,
                                         libcFns.StrlenPc, libcFns.StrcmpPc, libcFns.StreqPc,
-                                        libcFns.SeadRandomU32Pc);
+                                        libcFns.SeadRandomU32Pc,
+                                        libcFns.GetPhysicalAddressPcs.First(), libcFns.GetPhysicalAddressPcs.Count,
+                                        libcFns.Vec3AddPcs.First(), libcFns.Vec3SubPcs.First(),
+                                        libcFns.Vec3MulPcs.First(), libcFns.Vec3DivPcs.First(),
+                                        libcFns.Mtx34MultVecPcs.First(), libcFns.Mtx34MultVecPcs.Count,
+                                        libcFns.Mtx33MultVecPcs.First(), libcFns.Mtx34MultVecSrPcs.First(),
+                                        libcFns.Mtx34MultPcs.First(), libcFns.Mtx34MultPcs.Count,
+                                        libcFns.Mtx44CopyPcs.First(), libcFns.SetMtx34Pcs.First(),
+                                        libcFns.SetMtx44Pcs.First());
                                 }
                             } else {
                                 std::fprintf(stderr, "SM3DL_NATIVE_LIBC disabled by config/native_libc\n");

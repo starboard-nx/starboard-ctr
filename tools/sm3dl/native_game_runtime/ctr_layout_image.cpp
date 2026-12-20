@@ -150,9 +150,36 @@ void DecodeEtc1Block(uint64_t block, std::array<Rgba, 16>& out) noexcept {
     }
 }
 
-} // namespace
+// Maps FLIM format byte to the corresponding PICA200 texture format (0..13),
+// or 0xFF when unknown.
+[[nodiscard]] constexpr uint8_t FlimFormatToPicaFormat(uint8_t format) noexcept {
+    switch (format) {
+    case kRgba8: return 0U;
+    case kRgb8: return 1U;
+    case kRgb5A1: return 2U;
+    case kRgb565: return 3U;
+    case kRgba4: return 4U;
+    case kLa8: return 5U;
+    case kHilo8: return 6U;
+    case kL8: return 7U;
+    case kA8: return 8U;
+    case kLa4: return 9U;
+    case kL4:
+    case kL4Alt: return 10U;
+    case kA4:
+    case kA4Alt: return 11U;
+    case kEtc1: return 12U;
+    case kEtc1A4: return 13U;
+    default: return 0xFFU;
+    }
+}
 
-std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim) {
+struct ParsedFlimInternal {
+    CtrLayoutImageHeader Header;
+    uint8_t FlimFormat = 0U;
+};
+
+[[nodiscard]] std::optional<ParsedFlimInternal> ParseFlimInternal(std::span<const uint8_t> flim) noexcept {
     if (flim.size() < kFooterSize) {
         return std::nullopt;
     }
@@ -165,7 +192,7 @@ std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim
     if (image[0] != 'i' || image[1] != 'm' || image[2] != 'a' || image[3] != 'g') {
         return std::nullopt;
     }
-    const auto read16 = [little](const uint8_t* p) {
+    const auto read16 = [little](const uint8_t* p) noexcept {
         return little ? static_cast<uint32_t>(p[0] | (p[1] << 8U)) : static_cast<uint32_t>(p[1] | (p[0] << 8U));
     };
     const uint32_t width = read16(image + 8U);
@@ -173,8 +200,9 @@ std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim
     const uint8_t format = image[14U];
     const uint8_t orientation = image[15U];
     const uint32_t bits = BitsPerPixel(format);
+    const uint8_t picaFormat = FlimFormatToPicaFormat(format);
     if (width == 0U || height == 0U || width > kMaxDimension || height > kMaxDimension || bits == 0U ||
-        (orientation != 0U && orientation != 4U && orientation != 8U)) {
+        picaFormat == 0xFFU || (orientation != 0U && orientation != 4U && orientation != 8U)) {
         return std::nullopt;
     }
     // Orientation 4 (quarter turn) and 8 (transposed) store the picture with
@@ -186,8 +214,84 @@ std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim
     if (flim.size() - kFooterSize < storedBytes) {
         return std::nullopt;
     }
+    ParsedFlimInternal parsed{};
+    parsed.Header.Width = width;
+    parsed.Header.Height = height;
+    parsed.Header.StoredWidth = storedWidth;
+    parsed.Header.StoredHeight = storedHeight;
+    parsed.Header.StoredBytes = storedBytes;
+    parsed.Header.PicaFormat = picaFormat;
+    parsed.Header.Orientation = orientation;
+    parsed.FlimFormat = format;
+    return parsed;
+}
 
-    std::vector<Rgba> stored(static_cast<size_t>(storedWidth) * storedHeight);
+void DownscaleHalfRgba8(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
+    const uint32_t nextW = std::max<uint32_t>(1U, width >> 1U);
+    const uint32_t nextH = std::max<uint32_t>(1U, height >> 1U);
+    std::vector<uint8_t> out(static_cast<size_t>(nextW) * nextH * 4U);
+    for (uint32_t y = 0U; y < nextH; ++y) {
+        const uint32_t sy0 = std::min(y * 2U, height - 1U);
+        const uint32_t sy1 = std::min(sy0 + 1U, height - 1U);
+        for (uint32_t x = 0U; x < nextW; ++x) {
+            const uint32_t sx0 = std::min(x * 2U, width - 1U);
+            const uint32_t sx1 = std::min(sx0 + 1U, width - 1U);
+            const uint8_t* p00 = rgba.data() + (static_cast<size_t>(sy0) * width + sx0) * 4U;
+            const uint8_t* p10 = rgba.data() + (static_cast<size_t>(sy0) * width + sx1) * 4U;
+            const uint8_t* p01 = rgba.data() + (static_cast<size_t>(sy1) * width + sx0) * 4U;
+            const uint8_t* p11 = rgba.data() + (static_cast<size_t>(sy1) * width + sx1) * 4U;
+            uint8_t* dst = out.data() + (static_cast<size_t>(y) * nextW + x) * 4U;
+            const uint32_t aSum = static_cast<uint32_t>(p00[3]) + p10[3] + p01[3] + p11[3];
+            dst[3] = static_cast<uint8_t>((aSum + 2U) >> 2U);
+            if (aSum == 0U) {
+                dst[0] = dst[1] = dst[2] = 0U;
+            } else {
+                // Alpha-weighted average preserves crisp edges around transparent icons.
+                for (uint32_t c = 0U; c < 3U; ++c) {
+                    const uint32_t sum = static_cast<uint32_t>(p00[c]) * p00[3] +
+                                         static_cast<uint32_t>(p10[c]) * p10[3] +
+                                         static_cast<uint32_t>(p01[c]) * p01[3] +
+                                         static_cast<uint32_t>(p11[c]) * p11[3];
+                    dst[c] = static_cast<uint8_t>((sum + aSum / 2U) / aSum);
+                }
+            }
+        }
+    }
+    rgba = std::move(out);
+    width = nextW;
+    height = nextH;
+}
+
+} // namespace
+
+std::optional<CtrLayoutImageHeader> ParseCtrLayoutImageHeader(std::span<const uint8_t> flim) noexcept {
+    const auto parsed = ParseFlimInternal(flim);
+    if (!parsed.has_value()) {
+        return std::nullopt;
+    }
+    return parsed->Header;
+}
+
+std::optional<CtrLayoutImage> DecodeCtrLayoutImageStored(std::span<const uint8_t> flim) {
+    const auto parsed = ParseFlimInternal(flim);
+    if (!parsed.has_value()) {
+        return std::nullopt;
+    }
+    const uint8_t format = parsed->FlimFormat;
+    const uint32_t storedWidth = parsed->Header.StoredWidth;
+    const uint32_t storedHeight = parsed->Header.StoredHeight;
+
+    CtrLayoutImage stored;
+    stored.Width = storedWidth;
+    stored.Height = storedHeight;
+    stored.Rgba8.resize(static_cast<size_t>(storedWidth) * storedHeight * 4U);
+    const auto putPixel = [&](uint32_t px, uint32_t py, const Rgba& pixel) noexcept {
+        uint8_t* dst = stored.Rgba8.data() + (static_cast<size_t>(py) * storedWidth + px) * 4U;
+        dst[0] = pixel.R;
+        dst[1] = pixel.G;
+        dst[2] = pixel.B;
+        dst[3] = pixel.A;
+    };
     const uint8_t* p = flim.data();
     std::array<Rgba, 16> block{};
     for (uint32_t tileY = 0U; tileY < storedHeight; tileY += 8U) {
@@ -207,7 +311,7 @@ std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim
                         for (uint32_t x = 0U; x < 4U; ++x) {
                             Rgba pixel = block[y * 4U + x];
                             pixel.A = Expand4(static_cast<uint32_t>(alpha >> ((x * 4U + y) * 4U)));
-                            stored[static_cast<size_t>(subY + y) * storedWidth + subX + x] = pixel;
+                            putPixel(subX + x, subY + y, pixel);
                         }
                     }
                 }
@@ -275,35 +379,78 @@ std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim
                     break;
                 }
                 }
-                stored[static_cast<size_t>(tileY + MortonY(i)) * storedWidth + tileX + MortonX(i)] = pixel;
+                putPixel(tileX + MortonX(i), tileY + MortonY(i), pixel);
             }
         }
     }
+    return stored;
+}
 
+std::optional<CtrLayoutImage> ExtractCtrLayoutImageFromStoredRgba8(
+    const CtrLayoutImageHeader& header, std::span<const uint8_t> storedRgba8,
+    uint32_t storedWidth, uint32_t storedHeight, uint32_t maxExtent) {
+    if (header.Width == 0U || header.Height == 0U || header.StoredWidth == 0U || header.StoredHeight == 0U ||
+        storedWidth == 0U || storedHeight == 0U ||
+        (header.Orientation != 0U && header.Orientation != 4U && header.Orientation != 8U) ||
+        storedRgba8.size() < static_cast<size_t>(storedWidth) * storedHeight * 4U) {
+        return std::nullopt;
+    }
+    const bool swapped = header.Orientation != 0U;
+    const uint32_t usedStoredW =
+        std::clamp(static_cast<uint32_t>((static_cast<uint64_t>(swapped ? header.Height : header.Width) * storedWidth +
+                                          header.StoredWidth / 2U) /
+                                         header.StoredWidth),
+                   1U, storedWidth);
+    const uint32_t usedStoredH =
+        std::clamp(static_cast<uint32_t>((static_cast<uint64_t>(swapped ? header.Width : header.Height) * storedHeight +
+                                          header.StoredHeight / 2U) /
+                                         header.StoredHeight),
+                   1U, storedHeight);
+    const uint32_t outW = swapped ? usedStoredH : usedStoredW;
+    const uint32_t outH = swapped ? usedStoredW : usedStoredH;
+    if (outW == 0U || outH == 0U) {
+        return std::nullopt;
+    }
     CtrLayoutImage out;
-    out.Width = width;
-    out.Height = height;
-    out.Rgba8.resize(static_cast<size_t>(width) * height * 4U);
-    const uint32_t storedColumns = swapped ? height : width;
-    for (uint32_t y = 0U; y < height; ++y) {
-        for (uint32_t x = 0U; x < width; ++x) {
+    out.Width = outW;
+    out.Height = outH;
+    out.Rgba8.resize(static_cast<size_t>(outW) * outH * 4U);
+    for (uint32_t y = 0U; y < outH; ++y) {
+        for (uint32_t x = 0U; x < outW; ++x) {
             size_t source = 0U;
-            if (orientation == 4U) {
-                source = static_cast<size_t>(x) * storedWidth + (storedColumns - 1U - y);
-            } else if (orientation == 8U) {
+            if (header.Orientation == 4U) {
+                source = static_cast<size_t>(x) * storedWidth + (usedStoredW - 1U - y);
+            } else if (header.Orientation == 8U) {
                 source = static_cast<size_t>(x) * storedWidth + y;
             } else {
                 source = static_cast<size_t>(y) * storedWidth + x;
             }
-            const Rgba& pixel = stored[source];
-            uint8_t* target = out.Rgba8.data() + (static_cast<size_t>(y) * width + x) * 4U;
-            target[0] = pixel.R;
-            target[1] = pixel.G;
-            target[2] = pixel.B;
-            target[3] = pixel.A;
+            const uint8_t* src = storedRgba8.data() + source * 4U;
+            uint8_t* dst = out.Rgba8.data() + (static_cast<size_t>(y) * outW + x) * 4U;
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            dst[3] = src[3];
+        }
+    }
+    if (maxExtent > 0U) {
+        while ((out.Width > maxExtent || out.Height > maxExtent) && (out.Width > 1U || out.Height > 1U)) {
+            DownscaleHalfRgba8(out.Rgba8, out.Width, out.Height);
         }
     }
     return out;
+}
+
+std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim) {
+    const auto header = ParseCtrLayoutImageHeader(flim);
+    if (!header.has_value()) {
+        return std::nullopt;
+    }
+    const auto stored = DecodeCtrLayoutImageStored(flim);
+    if (!stored.has_value()) {
+        return std::nullopt;
+    }
+    return ExtractCtrLayoutImageFromStoredRgba8(*header, stored->Rgba8, stored->Width, stored->Height);
 }
 
 } // namespace Sm3dlNativeGame

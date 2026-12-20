@@ -232,6 +232,13 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     // Synchronous, read-only view: callers must finish consuming it before
     // executing guest code, device work, or another memory operation.
     std::span<const uint8_t> SynchronousReadView(uint32_t address, size_t size) const;
+    // Synchronous, writable view for zero-copy HLE bulk writes (e.g. Yaz0).
+    // Returns empty if the range is not a single writable region, is traced or
+    // watched, or cannot materialize deferred writes. Callers MUST finish
+    // writing before any other memory/guest/device operation and call
+    // CommitSynchronousWrite(address, bytesWritten) for the written prefix.
+    std::span<uint8_t> SynchronousWriteView(uint32_t address, size_t size);
+    void CommitSynchronousWrite(uint32_t address, size_t size);
     bool AllowsUnobservedAccess() const noexcept {
         return !mTraceWriteFingerprint && !mWatchActive &&
                mObservedWriteRanges.empty() && mDeferredWrites.empty();

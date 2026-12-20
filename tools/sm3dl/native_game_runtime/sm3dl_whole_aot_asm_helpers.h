@@ -133,6 +133,39 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_streq_fast_c(
 Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_sead_random_u32_fast_c(
     Sm3dlNativeGame::Sm3dlWholeAotContext* context,
     Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_vec3_add_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_vec3_sub_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_vec3_mul_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_vec3_div_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_mtx34_mult_vec_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_mtx33_mult_vec_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_mtx34_mult_vec_sr_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_mtx34_mult_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_mtx44_copy_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_set_mtx34_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_set_mtx44_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
 
 #if defined(__aarch64__) && defined(__ELF__)
 void sm3dl_fast_yaz0_decomp_entry() noexcept;
@@ -151,6 +184,18 @@ void sm3dl_fast_strlen_entry() noexcept;
 void sm3dl_fast_strcmp_entry() noexcept;
 void sm3dl_fast_streq_entry() noexcept;
 void sm3dl_fast_sead_random_u32_entry() noexcept;
+void sm3dl_fast_get_phys_addr_entry() noexcept;
+void sm3dl_fast_vec3_add_entry() noexcept;
+void sm3dl_fast_vec3_sub_entry() noexcept;
+void sm3dl_fast_vec3_mul_entry() noexcept;
+void sm3dl_fast_vec3_div_entry() noexcept;
+void sm3dl_fast_mtx34_mult_vec_entry() noexcept;
+void sm3dl_fast_mtx33_mult_vec_entry() noexcept;
+void sm3dl_fast_mtx34_mult_vec_sr_entry() noexcept;
+void sm3dl_fast_mtx34_mult_entry() noexcept;
+void sm3dl_fast_mtx44_copy_entry() noexcept;
+void sm3dl_fast_set_mtx34_entry() noexcept;
+void sm3dl_fast_set_mtx44_entry() noexcept;
 #endif
 
 } // extern "C"

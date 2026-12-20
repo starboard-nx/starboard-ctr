@@ -273,6 +273,20 @@ struct CtrTitleProfile {
         // Only match when at least one lower-screen HUD presence region was
         // observed (prevents matching non-gameplay loading/transition elements).
         bool RequireLowerHudPresent = false;
+        // Grace frames after lower-screen HUD presence clears before
+        // RequireLowerHudPresent stops matching (avoids 1-frame snap-backs
+        // during dialogue/menu transitions).
+        uint8_t LowerHudGraceFrames = 0U;
+        // Extra margin outside SrcLeft/Top/Right/Bottom permitted when a draw
+        // is sliding partly off the 400x240 screen edge (keeps relocated HUD
+        // elements anchored throughout slide-in / slide-out animations).
+        float OffscreenSlideMargin = 0.0F;
+        // Optional bitmask of UpperDrawProbes (bit i = probe i observed on
+        // the current or previous upper pass). RequireUpperProbeMask requires
+        // all set bits to be present; ExcludeUpperProbeMask requires none of
+        // its set bits to be present.
+        uint8_t RequireUpperProbeMask = 0U;
+        uint8_t ExcludeUpperProbeMask = 0U;
         // When true, Hide HUD drops matching draws during gameplay.
         bool HideWithHud = true;
         // Automatic reaction while a top or bottom upper-screen dialogue box is active.
@@ -293,6 +307,38 @@ struct CtrTitleProfile {
     constexpr void AddUpperHudRegion(const UpperHudRegion& region) noexcept {
         if (UpperHudRegionCount < kMaxUpperHudRegions && region.Valid()) {
             UpperHudRegions[UpperHudRegionCount++] = region;
+        }
+    }
+    // Lightweight presence probe for upper-screen 2D draws, used to gate
+    // UpperHudRegions (RequireUpperProbeMask / ExcludeUpperProbeMask) when
+    // multiple widgets share the same screen corner.
+    struct UpperDrawProbe {
+        float SrcLeft = 0.0F;
+        float SrcTop = 0.0F;
+        float SrcRight = 0.0F;
+        float SrcBottom = 0.0F;
+        float MaxDrawWidth = 200.0F;
+        float MaxDrawHeight = 120.0F;
+        float MinDrawWidth = 0.0F;
+        float MinDrawHeight = 0.0F;
+        uint16_t RequiredTextureWidth = 0U;
+        uint16_t RequiredTextureHeight = 0U;
+        bool DepthlessOnly = true;
+        bool TexturedOnly = true;
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return SrcRight > SrcLeft && SrcBottom > SrcTop &&
+                   MaxDrawWidth > 0.0F && MaxDrawHeight > 0.0F;
+        }
+    };
+    static constexpr size_t kMaxUpperDrawProbes = 4U;
+    std::array<UpperDrawProbe, kMaxUpperDrawProbes> UpperDrawProbes{};
+    uint8_t UpperDrawProbeCount = 0U;
+    [[nodiscard]] constexpr bool HasUpperDrawProbes() const noexcept {
+        return UpperDrawProbeCount > 0U;
+    }
+    constexpr void AddUpperDrawProbe(const UpperDrawProbe& probe) noexcept {
+        if (UpperDrawProbeCount < kMaxUpperDrawProbes && probe.Valid()) {
+            UpperDrawProbes[UpperDrawProbeCount++] = probe;
         }
     }
     // Optional uniform transform for oversized upper-screen 2D dialogue boxes
@@ -428,6 +474,9 @@ struct CtrTitleProfile {
         // When true, skip matching/lifting this region unless at least one
         // CountsForHudPresence region was observed on the current or previous pass.
         bool RequireHudPresence = false;
+        // Extra margin outside SrcLeft/Top/Right/Bottom permitted when a draw
+        // is sliding partly off the 320x240 lower screen edge.
+        float OffscreenSlideMargin = 0.0F;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
         }
@@ -479,6 +528,40 @@ struct CtrTitleProfile {
             LowerDrawProbes[LowerDrawProbeCount++] = probe;
         }
     }
+    // Optional compact transform for oversized lower-screen popup menus
+    // (such as touch callout pickers magnified inside a large native map view).
+    // When a lower draw matches the container probe, the container and
+    // subsequent child draws inside its padded bounds are scaled around
+    // bottom-center and clamped inside [ClampLeft..ClampRight, ClampTop..ClampBottom].
+    struct LowerPopupTransform {
+        bool Enabled = false;
+        float ProbeMinWidth = 100.0F;
+        float ProbeMaxWidth = 240.0F;
+        float ProbeMinHeight = 32.0F;
+        float ProbeMaxHeight = 100.0F;
+        float ProbeMinLeft = 0.0F;
+        float ProbeMaxRight = 320.0F;
+        float ProbeMinTop = 0.0F;
+        float ProbeMaxBottom = 220.0F;
+        uint16_t ProbeTextureWidth = 0U;
+        uint16_t ProbeTextureHeight = 0U;
+        float ChildPadLeft = 8.0F;
+        float ChildPadRight = 8.0F;
+        float ChildPadTop = 12.0F;
+        float ChildPadBottom = 64.0F;
+        float Scale = 0.62F;
+        float ClampLeft = 58.0F;
+        float ClampTop = 10.0F;
+        float ClampRight = 246.0F;
+        float ClampBottom = 202.0F;
+        bool ActiveOnlyDuringCompose = true;
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return Enabled && Scale > 0.0F && Scale < 1.0F &&
+                   ProbeMaxWidth >= ProbeMinWidth && ProbeMaxHeight >= ProbeMinHeight &&
+                   ClampRight > ClampLeft && ClampBottom > ClampTop;
+        }
+    };
+    LowerPopupTransform PopupTransform{};
     // One sprite a probe found, in lower-screen pixels (origin top-left).
     struct LowerProbeQuad {
         uint8_t Probe = 0U;
@@ -563,6 +646,14 @@ struct CtrTitleProfile {
         // dialogue overlay is active (allows 3D-layered story scenes with no
         // upper overlay to draw the scrim while keeping title prompts scrim-free).
         bool BackdropSkipWhenUpperOverlay = false;
+        // Optional content anchor Y in lower-screen pixels (0 = use SrcBottom).
+        // When AlignBottomToContent is true, aligns the actual measured bottom
+        // of the caption draws on the pass to TargetBottomY instead of SrcBottom.
+        float AnchorBottomY = 0.0F;
+        bool AlignBottomToContent = false;
+        // Optional texture 0 dimensions required on lifted subtitle draws (0 = any).
+        uint16_t RequiredTextureWidth = 0U;
+        uint16_t RequiredTextureHeight = 0U;
         // Dark outline (lower-screen pixels, before Scale) drawn under the
         // lifted caption glyphs from their own coverage; 0 = none. Keeps text
         // readable over any picture without a backdrop.
@@ -709,7 +800,7 @@ struct CtrTitleProfile {
     // polling a flag set by interrupt-driven threads after saving.
     // 0: the run goes on until the threads wait (SM3DL, whose timing
     // is tuned to that). config/foreground_spin_slices overrides it.
-    uint32_t ForegroundSpinSlices = 8U;
+    uint32_t ForegroundSpinSlices = 64U;
     // The title reads the pad once per game step and makes a long jump only
     // when the crouch was seen a step before the jump: a jump pressed with a
     // fresh crouch is passed up to two refreshes later, in the next step
@@ -756,7 +847,7 @@ inline CtrTitleProfile GenericTitleProfile(std::optional<uint64_t> titleId = std
     profile.MapCharacterShortcut = {};
     profile.MapWorldTabShortcut = false;
     profile.RightStickTurnsCamera = false;
-    profile.ForegroundSpinSlices = 8U;
+    profile.ForegroundSpinSlices = 64U;
     profile.CrouchJumpBuffer = false;
     return profile;
 }

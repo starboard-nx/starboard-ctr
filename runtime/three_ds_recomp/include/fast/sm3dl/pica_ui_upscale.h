@@ -123,10 +123,20 @@ constexpr uint64_t kPicaUiMaxOutputBytes = 8ULL << 20;
         return 1U;
     }
     const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
-    if (IsPicaUiSingleChannelFormat(nativeFormat) || IsPicaUiTwoChannelFormat(nativeFormat)) {
-        // 1-channel font/mask (A4/A8/L4/L8 -> R8) and 2-channel outlined font/mask
-        // (LA4/LA8 -> RG8): up to 512x512 at 4x (<= 4 MiB R8 or 8 MiB RG8), and
-        // up to 1024x512 / 512x1024 at 2x (<= 2 MiB R8 or 4 MiB RG8).
+    if (IsPicaUiSingleChannelFormat(nativeFormat)) {
+        // 1-channel font/mask (A4/A8/L4/L8 -> R8, 1 Bpp): up to 512x1024 /
+        // 1024x512 at 4x (<= 8 MiB R8 mip0), and up to 1024x1024 at 2x (<= 4 MiB).
+        if (width <= 1024U && height <= 1024U && pixels <= 524288ULL) {
+            return 4U;
+        }
+        if (width <= 1024U && height <= 1024U && pixels <= 1048576ULL) {
+            return 2U;
+        }
+        return 1U;
+    }
+    if (IsPicaUiTwoChannelFormat(nativeFormat)) {
+        // 2-channel outlined font/mask (LA4/LA8 -> RG8, 2 Bpp): up to 512x512
+        // at 4x (<= 8 MiB RG8), and up to 1024x512 / 512x1024 at 2x (<= 4 MiB).
         if (width <= 512U && height <= 512U && pixels <= 262144ULL) {
             return 4U;
         }

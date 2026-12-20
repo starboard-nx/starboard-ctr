@@ -73,6 +73,7 @@ void BeginHostFrame(uint64_t hostFrame);
 // One sample of the controller per host frame (the input poll). True while
 // the menu is open: the game then gets neutral input.
 bool Sample(SettingsMenu::Buttons buttons);
+void RequestOpen();
 [[nodiscard]] bool IsOpen();
 [[nodiscard]] bool HoldsInput();
 // The game stands still while the menu is open (the owner's request of
