@@ -1495,6 +1495,181 @@ void TestNativeFastLibcDiscoveryAndExecution() {
                 }
             }
         }
+
+        // CTR OS CriticalSection::Enter and Leave discovery + fast/slow/resume tests.
+        {
+            std::vector<uint32_t> csWords;
+            const auto appendCs = [&](std::initializer_list<uint32_t> insns) -> uint32_t {
+                const uint32_t pc = 0x00100000U + static_cast<uint32_t>(csWords.size() * 4U);
+                csWords.insert(csWords.end(), insns.begin(), insns.end());
+                csWords.push_back(0xE1A00000U);
+                return pc;
+            };
+            const auto encodeBr = [](uint32_t op, uint32_t pc, uint32_t target) -> uint32_t {
+                const int32_t disp = (static_cast<int32_t>(target) - static_cast<int32_t>(pc + 8U)) >> 2;
+                return op | (static_cast<uint32_t>(disp) & 0x00FFFFFFU);
+            };
+            const uint32_t pLock = appendCs({
+                0xE1902F9FU, 0xE3520000U, 0xDA000004U, 0xE2622000U, 0xE1801F92U, 0xE3510000U,
+            });
+            const uint32_t pUnlock = appendCs({
+                0xE92D4010U, 0xE24DD008U, 0xE1902F9FU, 0xE2622000U, 0xE1801F92U, 0xE3510000U,
+            });
+            const uint32_t pEnter = 0x00100000U + static_cast<uint32_t>(csWords.size() * 4U);
+            const uint32_t blLock = encodeBr(0xEB000000U, pEnter + 28U, pLock);
+            appendCs({
+                0xE92D4010U, 0xE1A04000U, 0xEE1D0F70U, 0xE5941004U,
+                0xE1500001U, 0x0A000003U, 0xE1A00004U, blLock,
+                0xEE1D0F70U, 0xE5840004U, 0xE5940008U, 0xE2800001U,
+                0xE5840008U, 0xE8BD8010U,
+            });
+            const uint32_t pLeave = 0x00100000U + static_cast<uint32_t>(csWords.size() * 4U);
+            const uint32_t bUnlock = encodeBr(0xEA000000U, pLeave + 24U, pUnlock);
+            appendCs({
+                0xE5901008U, 0xE2511001U, 0xE5801008U, 0x1A000002U,
+                0xE3A01000U, 0xE5801004U, bUnlock, 0xE12FFF1EU,
+                0xE1A00000U, 0xE1A00000U, 0xE1A00000U, 0xE1A00000U,
+            });
+            std::vector<uint8_t> csBytes(csWords.size() * 4U);
+            std::memcpy(csBytes.data(), csWords.data(), csBytes.size());
+            Sm3dlNativeGame::CtrFastLibcFunctions csDisc{};
+            Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, csBytes, csDisc);
+            Require(csDisc.CritSecEnterPc == pEnter && csDisc.CritSecEnterLockTargetPc == pLock &&
+                        csDisc.CritSecLeavePc == pLeave && csDisc.CritSecLeaveUnlockTargetPc == pUnlock,
+                    "discover CTR OS CriticalSection::Enter/Leave");
+
+            Sm3dlNativeGame::SetCtrFastCritSecTargets({pEnter, pLock, pLeave, pUnlock});
+
+            const auto callCritSec = [&](void (*fn)() noexcept,
+                                         sm3dl::recomp::a32::GuestState& gs,
+                                         Sm3dlNativeGame::Sm3dlAotArchitecturalState& s,
+                                         uint32_t isResume,
+                                         uint32_t resumePc) -> uint64_t {
+                auto* fastGroups = reinterpret_cast<uint8_t*>(&mem) + 88U;
+                uint64_t initGen = 0U;
+                std::memcpy(&initGen, fastGroups - 32U, sizeof(initGen));
+                register uint64_t x0 asm("x0") = isResume;
+                register uint64_t x1 asm("x1") = 0U;
+                register uint64_t x3 asm("x3") = (isResume != 0U) ? uint64_t{resumePc} : initGen;
+                register uint64_t x4 asm("x4") = 10U;
+                register void* x20 asm("x20") = &ctx;
+                register void* x21 asm("x21") = &s;
+                register void* x22 asm("x22") = fastGroups;
+                register void* x23 asm("x23") = &gs;
+                register void* x16 asm("x16") = reinterpret_cast<void*>(fn);
+                asm volatile(
+                    "blr x16\n"
+                    : "+r"(x0), "+r"(x1), "+r"(x3), "+r"(x4), "+r"(x16)
+                    : "r"(x20), "r"(x21), "r"(x22), "r"(x23)
+                    : "x2", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+                      "x14", "x15", "x17", "x30", "cc", "memory");
+                Require(x1 == 0U && x4 == 9U, "critsec flow detail/budget");
+                return x0;
+            };
+
+            const auto writeU32sCs = [&](uint32_t addr, std::initializer_list<uint32_t> vals) {
+                std::vector<uint32_t> v(vals);
+                Require(mem.WriteBytes(addr, std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t*>(v.data()), v.size() * 4U)),
+                        "write cs");
+            };
+
+            // Exercise both single-page pure leaf (0x4100) and cross-page slow path (0x0FF8).
+            for (const uint32_t off : {0x4100U, 0x0FF8U}) {
+                const uint32_t csAddr = kBase + off;
+                const uint32_t spInit = kBase + 0x4800U;
+                constexpr uint32_t kTpA = 0x1FF82000U;
+                constexpr uint32_t kTpB = 0x1FF82400U;
+                constexpr uint32_t kLr = 0x00223344U;
+
+                // 1. Uncontended Enter -> lock=-1, owner=kTpA, count=1, exclusive cleared.
+                writeU32sCs(csAddr, {1U, 0U, 0U});
+                sm3dl::recomp::a32::GuestState gs{};
+                gs.thread_pointer = kTpA;
+                gs.exclusive_address = csAddr;
+                gs.exclusive_token = 99U;
+                gs.exclusive_size = 4U;
+                gs.exclusive_valid = true;
+                Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                s.R[0] = csAddr;
+                s.R[4] = 0xDEADBEEFU;
+                s.R[13] = spInit;
+                s.R[14] = kLr;
+                uint64_t fl = callCritSec(&sm3dl_fast_critsec_enter_entry, gs, s, 0U, 0U);
+                auto csWordsNow = readU32s(csAddr, 3U);
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                            csWordsNow[0] == 0xFFFFFFFFU && csWordsNow[1] == kTpA && csWordsNow[2] == 1U &&
+                            s.R[0] == 1U && s.R[4] == 0xDEADBEEFU && s.R[13] == spInit &&
+                            !gs.exclusive_valid && gs.exclusive_address == 0U && gs.exclusive_token == 0U,
+                        "critsec uncontended enter");
+
+                // 2. Recursive Enter -> count=2.
+                s.R[0] = csAddr;
+                s.R[14] = kLr;
+                fl = callCritSec(&sm3dl_fast_critsec_enter_entry, gs, s, 0U, 0U);
+                csWordsNow = readU32s(csAddr, 3U);
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                            csWordsNow[0] == 0xFFFFFFFFU && csWordsNow[1] == kTpA && csWordsNow[2] == 2U,
+                        "critsec recursive enter");
+
+                // 3. Recursive Leave -> count=1, lock and owner unchanged.
+                s.R[0] = csAddr;
+                s.R[14] = kLr;
+                fl = callCritSec(&sm3dl_fast_critsec_leave_entry, gs, s, 0U, 0U);
+                csWordsNow = readU32s(csAddr, 3U);
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                            csWordsNow[0] == 0xFFFFFFFFU && csWordsNow[1] == kTpA && csWordsNow[2] == 1U,
+                        "critsec recursive leave");
+
+                // 4. Final uncontended Leave -> lock=1, owner=0, count=0, exclusive cleared.
+                gs.exclusive_valid = true;
+                gs.exclusive_address = csAddr;
+                s.R[0] = csAddr;
+                s.R[14] = kLr;
+                fl = callCritSec(&sm3dl_fast_critsec_leave_entry, gs, s, 0U, 0U);
+                csWordsNow = readU32s(csAddr, 3U);
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                            csWordsNow[0] == 1U && csWordsNow[1] == 0U && csWordsNow[2] == 0U &&
+                            !gs.exclusive_valid,
+                        "critsec uncontended final leave");
+
+                // 5. Contended Enter (held by kTpA, entered by kTpB) -> pushes {r4,lr}, branches to SimpleLock::Lock.
+                writeU32sCs(csAddr, {0xFFFFFFFFU, kTpA, 1U});
+                gs.thread_pointer = kTpB;
+                s.R[0] = csAddr;
+                s.R[4] = 0xCAFEBABEU;
+                s.R[13] = spInit;
+                s.R[14] = kLr;
+                fl = callCritSec(&sm3dl_fast_critsec_enter_entry, gs, s, 0U, 0U);
+                auto pushed = readU32s(spInit - 8U, 2U);
+                Require((fl & 0xFFU) == static_cast<uint64_t>(Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Branch) &&
+                            (fl >> 32U) == pLock &&
+                            s.R[13] == spInit - 8U && s.R[4] == csAddr && s.R[0] == csAddr &&
+                            s.R[14] == pEnter + 0x20U &&
+                            pushed[0] == 0xCAFEBABEU && pushed[1] == kLr,
+                        "critsec contended enter branch");
+
+                // 6. Mid-function resume at pEnter + 0x20 after SimpleLock::Lock acquired lock.
+                writeU32sCs(csAddr, {0xFFFFFFFFU, 0U, 0U});
+                fl = callCritSec(&sm3dl_fast_critsec_enter_entry, gs, s, 1U, pEnter + 0x20U);
+                csWordsNow = readU32s(csAddr, 3U);
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                            csWordsNow[1] == kTpB && csWordsNow[2] == 1U &&
+                            s.R[4] == 0xCAFEBABEU && s.R[13] == spInit,
+                        "critsec enter resume +0x20");
+
+                // 7. Contended final Leave (lock == -2, waiters present) -> count=0, owner=0, branches to SimpleLock::Unlock.
+                writeU32sCs(csAddr, {0xFFFFFFFEU, kTpB, 1U});
+                s.R[0] = csAddr;
+                s.R[14] = kLr;
+                fl = callCritSec(&sm3dl_fast_critsec_leave_entry, gs, s, 0U, 0U);
+                csWordsNow = readU32s(csAddr, 3U);
+                Require((fl & 0xFFU) == static_cast<uint64_t>(Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Branch) &&
+                            (fl >> 32U) == pUnlock &&
+                            csWordsNow[0] == 0xFFFFFFFEU && csWordsNow[1] == 0U && csWordsNow[2] == 0U,
+                        "critsec contended final leave branch");
+            }
+        }
     }
 #endif
 }

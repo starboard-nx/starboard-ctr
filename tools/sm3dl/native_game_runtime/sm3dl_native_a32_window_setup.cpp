@@ -1739,7 +1739,10 @@ void NativeA32WindowSession::Setup() {
   shaderSourceCache.TevMode = launch.PicaParametricTev
       ? Sm3dlNativeGame::Sm3dlPicaTevMode::Parametric
       : Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized;
-  shaderSourceCache.UberFragments = alwaysAvailablePrograms;
+  shaderSourceCache.UberFragments =
+      programPreparation != nullptr
+          ? programPreparation->PrefersUberFallback()
+          : alwaysAvailablePrograms;
   {
     // Only Vulkan and the semantic trace read the per-draw dynamic-state and
     // register-file ids (sm3dl_native_pica_program_descriptor.h).

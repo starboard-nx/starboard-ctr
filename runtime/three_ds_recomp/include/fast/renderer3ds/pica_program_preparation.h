@@ -29,6 +29,13 @@ class PicaProgramPreparationBackend {
     // True when draws should carry their always-available (parametric)
     // fragment program next to the specialized one (hybrid preparation).
     [[nodiscard]] virtual bool UsesAlwaysAvailablePrograms() const { return false; }
+    // True when the backend actually falls back to parametric (uber) fragment
+    // programs during gameplay. Backends that skip or block on pending
+    // specialized compiles return false so the planner skips parametric-only
+    // fragment uniform work (offsets >= 2112).
+    [[nodiscard]] virtual bool PrefersUberFallback() const {
+        return UsesAlwaysAvailablePrograms();
+    }
     // Pass programs a title derives from its own programs (shadow casters,
     // surface lighting), built with its vertex family at development time.
     virtual void RegisterTitlePassPrograms(std::span<const Renderer::PassShaderArtifact> programs) { (void)programs; }

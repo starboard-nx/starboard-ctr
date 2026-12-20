@@ -64,6 +64,15 @@ struct Sm3dlPicaFragmentUniformState {
 };
 
 inline constexpr uint64_t kSm3dlPicaLightingRevisionCleanBit = 1ULL << 63U;
+// Sentinel LightingRevision when fragment lighting is disabled for the draw
+// and the shader never reads uniforms.Lighting (carries CleanBit so frame
+// interpolation treats matching unlit draws as identically clean).
+inline constexpr uint64_t kSm3dlPicaLightingDisabledRevision =
+    (1ULL << 63U) | (1ULL << 62U);
+// Sentinel ProgramRevision when a specialized draw has no parametric/uber
+// shader attached and never reads TevProgram, LightingProgram, FragmentControl,
+// or ProcTexProgram (offsets >= 2112).
+inline constexpr uint64_t kSm3dlPicaProgramUnusedRevision = 1ULL << 62U;
 
 struct Sm3dlPicaGeneratedFragmentShader {
     Sm3dlPicaGeneratedFragmentShader()
@@ -104,7 +113,9 @@ void PopulateSm3dlPicaFragmentUniformState(
     Sm3dlPicaFragmentUniformState& uniforms,
     const Fast::Renderer3ds::PicaTevProgram* cachedTevProgram,
     const Fast::Renderer3ds::PicaLightingProgram* cachedLightingProgram,
-    uint64_t cachedProgramRevision = 0U);
+    uint64_t cachedProgramRevision = 0U,
+    bool skipDisabledLighting = false,
+    bool skipProgramUniforms = false);
 
 Sm3dlPicaFragmentUniformState BuildSm3dlPicaFragmentUniformState(
     const Sm3dlPicaDrawPacket& packet);

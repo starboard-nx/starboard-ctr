@@ -560,7 +560,9 @@ void PopulateSm3dlPicaFragmentUniformState(
     Sm3dlPicaFragmentUniformState& uniforms,
     const Fast::Renderer3ds::PicaTevProgram* cachedTevProgram,
     const Fast::Renderer3ds::PicaLightingProgram* cachedLightingProgram,
-    uint64_t cachedProgramRevision) {
+    uint64_t cachedProgramRevision,
+    bool skipDisabledLighting,
+    bool skipProgramUniforms) {
     const uint32_t* page4 = packet.Registers.PageData(0x080U >> 5U);
     const uint32_t* page5 = packet.Registers.PageData(0x0A0U >> 5U);
     const uint32_t* page6 = packet.Registers.PageData(0x0C0U >> 5U);
@@ -644,39 +646,52 @@ void PopulateSm3dlPicaFragmentUniformState(
             uniforms.FogLut = std::move(decoded);
         }
     }
-    uint64_t lightingRevision = 0U;
-    bool lightingFloatsClean = false;
-    const auto& lighting = Fast::Sm3dl::DecodePicaFragmentLighting(
-        packet.Registers, lightingRevision, &lightingFloatsClean);
-    if (lightingRevision != 0U) {
-        if ((uniforms.LightingRevision & ~kSm3dlPicaLightingRevisionCleanBit) !=
-            lightingRevision) {
-            struct PackedLightingSlot {
-                uint64_t Revision = 0U;
-                Sm3dlPicaFragmentLightingUniformState Packed{};
-            };
-            thread_local std::unique_ptr<std::array<PackedLightingSlot, 32U>>
-                lightingMemo;
-            if (lightingMemo == nullptr) [[unlikely]] {
-                lightingMemo =
-                    std::make_unique<std::array<PackedLightingSlot, 32U>>();
-            }
-            auto& slot = (*lightingMemo)[lightingRevision & 31U];
-            if (slot.Revision != lightingRevision) {
-                PopulateSm3dlPicaFragmentLightingUniformState(lighting, slot.Packed);
-                slot.Revision = lightingRevision;
-            }
-            static_assert(std::is_trivially_copyable_v<
-                          Sm3dlPicaFragmentLightingUniformState>);
-            std::memcpy(&uniforms.Lighting, &slot.Packed,
-                        sizeof(uniforms.Lighting));
-            uniforms.LightingRevision =
-                lightingRevision |
-                (lightingFloatsClean ? kSm3dlPicaLightingRevisionCleanBit : 0U);
-        }
+    const bool lightingDisabled =
+        skipDisabledLighting &&
+        !Fast::Sm3dl::IsPicaFragmentLightingEnabled(packet.Registers);
+    const Fast::Sm3dl::PicaFragmentLightingState* decodedLighting = nullptr;
+    if (lightingDisabled) {
+        uniforms.LightingRevision = kSm3dlPicaLightingDisabledRevision;
     } else {
-        uniforms.LightingRevision = 0U;
-        PopulateSm3dlPicaFragmentLightingUniformState(lighting, uniforms.Lighting);
+        uint64_t lightingRevision = 0U;
+        bool lightingFloatsClean = false;
+        const auto& lighting = Fast::Sm3dl::DecodePicaFragmentLighting(
+            packet.Registers, lightingRevision, &lightingFloatsClean);
+        decodedLighting = &lighting;
+        if (lightingRevision != 0U) {
+            if ((uniforms.LightingRevision & ~kSm3dlPicaLightingRevisionCleanBit) !=
+                lightingRevision) {
+                struct PackedLightingSlot {
+                    uint64_t Revision = 0U;
+                    Sm3dlPicaFragmentLightingUniformState Packed{};
+                };
+                thread_local std::unique_ptr<std::array<PackedLightingSlot, 32U>>
+                    lightingMemo;
+                if (lightingMemo == nullptr) [[unlikely]] {
+                    lightingMemo =
+                        std::make_unique<std::array<PackedLightingSlot, 32U>>();
+                }
+                auto& slot = (*lightingMemo)[lightingRevision & 31U];
+                if (slot.Revision != lightingRevision) {
+                    PopulateSm3dlPicaFragmentLightingUniformState(lighting, slot.Packed);
+                    slot.Revision = lightingRevision;
+                }
+                static_assert(std::is_trivially_copyable_v<
+                              Sm3dlPicaFragmentLightingUniformState>);
+                std::memcpy(&uniforms.Lighting, &slot.Packed,
+                            sizeof(uniforms.Lighting));
+                uniforms.LightingRevision =
+                    lightingRevision |
+                    (lightingFloatsClean ? kSm3dlPicaLightingRevisionCleanBit : 0U);
+            }
+        } else {
+            uniforms.LightingRevision = 0U;
+            PopulateSm3dlPicaFragmentLightingUniformState(lighting, uniforms.Lighting);
+        }
+    }
+    if (skipProgramUniforms) {
+        uniforms.ProgramRevision = kSm3dlPicaProgramUnusedRevision;
+        return;
     }
     const uint64_t newProgramRevision =
         (cachedTevProgram != nullptr && cachedLightingProgram != nullptr)
@@ -688,8 +703,8 @@ void PopulateSm3dlPicaFragmentUniformState(
         uniforms.ProgramRevision = newProgramRevision;
         if (cachedLightingProgram != nullptr) {
             uniforms.LightingProgram = *cachedLightingProgram;
-        } else {
-            Fast::Sm3dl::PopulatePicaLightingProgram(lighting, uniforms.LightingProgram);
+        } else if (decodedLighting != nullptr) {
+            Fast::Sm3dl::PopulatePicaLightingProgram(*decodedLighting, uniforms.LightingProgram);
         }
     }
     const uint32_t reg080 = page4[0x080U & 31U];

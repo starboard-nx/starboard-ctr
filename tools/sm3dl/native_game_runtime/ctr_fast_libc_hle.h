@@ -74,9 +74,13 @@ struct CtrFastLibcFunctions {
     CtrFastPcList SetMtx34Pcs{};           // PICA 3x4 uniform command writer (cmd, mtx, hdr)
     CtrFastPcList SetMtx44Pcs{};           // PICA 4x4 uniform command writer (cmd, mtx, hdr)
     CtrFastPcList GrMakePaddingCmdPcs{};   // CTR graphics command-buffer 16B alignment padding
-    CtrFastPcList GrMakeJumpCmdPcs{};      // CTR graphics command-buffer jump packet writer
-    CtrFastPcList GrJumpHelperPutPcs{};    // CTR graphics command-buffer jump helper Put
+    CtrFastPcList GrMakeJumpCmdPcs{};        // CTR graphics command-buffer jump packet writer
+    CtrFastPcList GrJumpHelperPutPcs{};      // CTR graphics command-buffer jump helper Put
     CtrFastPcList GrUniformMakeLoadCmdPcs{}; // CTR graphics shader float-uniform burst writer
+    uint32_t CritSecEnterPc = 0U;            // CTR OS CriticalSection::Enter(cs)
+    uint32_t CritSecEnterLockTargetPc = 0U;  // SimpleLock::Lock called on Enter contention
+    uint32_t CritSecLeavePc = 0U;            // CTR OS CriticalSection::Leave(cs)
+    uint32_t CritSecLeaveUnlockTargetPc = 0U; // SimpleLock::Unlock tail-called on Leave contention
 
     [[nodiscard]] bool Any() const noexcept {
         return MemcpyPc != 0U || MemcpyV6Pc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
@@ -89,7 +93,8 @@ struct CtrFastLibcFunctions {
                Mtx34MultVecPcs.Any() || Mtx33MultVecPcs.Any() || Mtx34MultVecSrPcs.Any() ||
                Mtx34MultPcs.Any() || Mtx44CopyPcs.Any() || SetMtx34Pcs.Any() || SetMtx44Pcs.Any() ||
                GrMakePaddingCmdPcs.Any() || GrMakeJumpCmdPcs.Any() ||
-               GrJumpHelperPutPcs.Any() || GrUniformMakeLoadCmdPcs.Any();
+               GrJumpHelperPutPcs.Any() || GrUniformMakeLoadCmdPcs.Any() ||
+               CritSecEnterPc != 0U || CritSecLeavePc != 0U;
     }
 
     [[nodiscard]] size_t Count() const noexcept {
@@ -128,6 +133,8 @@ struct CtrFastLibcFunctions {
         n += GrMakeJumpCmdPcs.Count;
         n += GrJumpHelperPutPcs.Count;
         n += GrUniformMakeLoadCmdPcs.Count;
+        n += (CritSecEnterPc != 0U) ? 1U : 0U;
+        n += (CritSecLeavePc != 0U) ? 1U : 0U;
         return n;
     }
 };
@@ -562,6 +569,60 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             W(i + 17U) == 0xE080010CU && W(i + 18U) == 0xE12FFF1EU) {
             out.GrMakePaddingCmdPcs.Add(pc);
             continue;
+        }
+
+        // CTR OS CriticalSection::Enter (14-word body calling signed SimpleLock::Lock).
+        if (out.CritSecEnterPc == 0U && w0 == 0xE92D4010U && i + 14U <= nWords &&
+            W(i + 1U) == 0xE1A04000U && W(i + 2U) == 0xEE1D0F70U &&
+            W(i + 3U) == 0xE5941004U && W(i + 4U) == 0xE1500001U &&
+            W(i + 5U) == 0x0A000003U && W(i + 6U) == 0xE1A00004U &&
+            (W(i + 7U) & 0xFF000000U) == 0xEB000000U &&
+            W(i + 8U) == 0xEE1D0F70U && W(i + 9U) == 0xE5840004U &&
+            W(i + 10U) == 0xE5940008U && W(i + 11U) == 0xE2800001U &&
+            W(i + 12U) == 0xE5840008U && W(i + 13U) == 0xE8BD8010U) {
+            const uint32_t lockPc = detail::DecodeArmBranchTarget(pc + 28U, W(i + 7U));
+            if (lockPc >= baseAddress && ((lockPc - baseAddress) & 3U) == 0U) {
+                const size_t ti = (lockPc - baseAddress) / 4U;
+                const bool matchLockA = ti + 6U <= nWords &&
+                    W(ti) == 0xE1902F9FU && W(ti + 1U) == 0xE3520000U &&
+                    W(ti + 2U) == 0xDA000004U && W(ti + 3U) == 0xE2622000U &&
+                    W(ti + 4U) == 0xE1801F92U && W(ti + 5U) == 0xE3510000U;
+                const bool matchLockB = ti + 6U <= nWords &&
+                    W(ti) == 0xE1A02000U && W(ti + 1U) == 0xE1901F9FU &&
+                    W(ti + 2U) == 0xE3510000U && W(ti + 3U) == 0xDA000004U &&
+                    W(ti + 4U) == 0xE2611000U && W(ti + 5U) == 0xE1803F91U;
+                if (matchLockA || matchLockB) {
+                    out.CritSecEnterPc = pc;
+                    out.CritSecEnterLockTargetPc = lockPc;
+                    continue;
+                }
+            }
+        }
+
+        // CTR OS CriticalSection::Leave (8-word body tail-calling signed SimpleLock::Unlock).
+        if (out.CritSecLeavePc == 0U && w0 == 0xE5901008U && i + 8U <= nWords &&
+            W(i + 1U) == 0xE2511001U && W(i + 2U) == 0xE5801008U &&
+            W(i + 3U) == 0x1A000002U && W(i + 4U) == 0xE3A01000U &&
+            W(i + 5U) == 0xE5801004U &&
+            (W(i + 6U) & 0xFF000000U) == 0xEA000000U &&
+            W(i + 7U) == 0xE12FFF1EU) {
+            const uint32_t unlockPc = detail::DecodeArmBranchTarget(pc + 24U, W(i + 6U));
+            if (unlockPc >= baseAddress && ((unlockPc - baseAddress) & 3U) == 0U) {
+                const size_t ti = (unlockPc - baseAddress) / 4U;
+                const bool matchUnlockA = ti + 6U <= nWords &&
+                    W(ti) == 0xE92D4010U && W(ti + 1U) == 0xE24DD008U &&
+                    W(ti + 2U) == 0xE1902F9FU && W(ti + 3U) == 0xE2622000U &&
+                    W(ti + 4U) == 0xE1801F92U && W(ti + 5U) == 0xE3510000U;
+                const bool matchUnlockB = ti + 6U <= nWords &&
+                    W(ti) == 0xE92D4010U && W(ti + 1U) == 0xE24DD008U &&
+                    W(ti + 2U) == 0xE1901F9FU && W(ti + 3U) == 0xE2612000U &&
+                    W(ti + 4U) == 0xE1801F92U && W(ti + 5U) == 0xE3510000U;
+                if (matchUnlockA || matchUnlockB) {
+                    out.CritSecLeavePc = pc;
+                    out.CritSecLeaveUnlockTargetPc = unlockPc;
+                    continue;
+                }
+            }
         }
     }
 
@@ -1316,6 +1377,36 @@ enum class CtrVec3Op : uint8_t { Add = 0, Sub = 1, Mul = 2, Div = 3 };
     }
     outNextCmd = padAddr + 4U;
     return true;
+}
+
+struct CtrFastCritSecTargets {
+    uint32_t EnterPc = 0U;
+    uint32_t EnterLockTargetPc = 0U;
+    uint32_t LeavePc = 0U;
+    uint32_t LeaveUnlockTargetPc = 0U;
+};
+
+namespace detail {
+inline std::atomic<uint32_t> gCtrFastCritSecEnterPc{0U};
+inline std::atomic<uint32_t> gCtrFastCritSecEnterLockTargetPc{0U};
+inline std::atomic<uint32_t> gCtrFastCritSecLeavePc{0U};
+inline std::atomic<uint32_t> gCtrFastCritSecLeaveUnlockTargetPc{0U};
+} // namespace detail
+
+inline void SetCtrFastCritSecTargets(const CtrFastCritSecTargets& targets) noexcept {
+    detail::gCtrFastCritSecEnterPc.store(targets.EnterPc, std::memory_order_relaxed);
+    detail::gCtrFastCritSecEnterLockTargetPc.store(targets.EnterLockTargetPc, std::memory_order_relaxed);
+    detail::gCtrFastCritSecLeavePc.store(targets.LeavePc, std::memory_order_relaxed);
+    detail::gCtrFastCritSecLeaveUnlockTargetPc.store(targets.LeaveUnlockTargetPc, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline CtrFastCritSecTargets GetCtrFastCritSecTargets() noexcept {
+    return {
+        detail::gCtrFastCritSecEnterPc.load(std::memory_order_relaxed),
+        detail::gCtrFastCritSecEnterLockTargetPc.load(std::memory_order_relaxed),
+        detail::gCtrFastCritSecLeavePc.load(std::memory_order_relaxed),
+        detail::gCtrFastCritSecLeaveUnlockTargetPc.load(std::memory_order_relaxed),
+    };
 }
 
 } // namespace Sm3dlNativeGame

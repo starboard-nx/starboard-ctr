@@ -715,6 +715,14 @@ int main(int argc, char** argv) {
                                     addList(libcFns.GrMakeJumpCmdPcs, &sm3dl_fast_gr_make_jump_entry, "gr_jmp");
                                     addList(libcFns.GrJumpHelperPutPcs, &sm3dl_fast_gr_jump_helper_put_entry, "gr_put");
                                     addList(libcFns.GrUniformMakeLoadCmdPcs, &sm3dl_fast_gr_uniform_load_entry, "gr_uni");
+                                    Sm3dlNativeGame::SetCtrFastCritSecTargets({
+                                        libcFns.CritSecEnterPc,
+                                        libcFns.CritSecEnterLockTargetPc,
+                                        libcFns.CritSecLeavePc,
+                                        libcFns.CritSecLeaveUnlockTargetPc,
+                                    });
+                                    addEntry(libcFns.CritSecEnterPc, &sm3dl_fast_critsec_enter_entry, "critsec_enter");
+                                    addEntry(libcFns.CritSecLeavePc, &sm3dl_fast_critsec_leave_entry, "critsec_leave");
                                     std::fprintf(
                                         stderr,
                                         "SM3DL_NATIVE_LIBC discovered count=%zu memcpy=0x%08X memcpyv6=0x%08X memcpy4=0x%08X "
@@ -723,7 +731,8 @@ int main(int argc, char** argv) {
                                         "strlen=0x%08X strcmp=0x%08X streq=0x%08X rand32=0x%08X "
                                         "phys=0x%08X(%u) v3add=0x%08X v3sub=0x%08X v3mul=0x%08X v3div=0x%08X "
                                         "m34v=0x%08X(%u) m33v=0x%08X m34sr=0x%08X m34m=0x%08X(%u) "
-                                        "m44c=0x%08X sm34=0x%08X sm44=0x%08X grpad=0x%08X grjmp=0x%08X grput=0x%08X gruni=0x%08X\n",
+                                        "m44c=0x%08X sm34=0x%08X sm44=0x%08X grpad=0x%08X grjmp=0x%08X grput=0x%08X gruni=0x%08X "
+                                        "csent=0x%08X cslev=0x%08X\n",
                                         libcFns.Count(), libcFns.MemcpyPc, libcFns.MemcpyV6Pc, libcFns.Memcpy4Pc,
                                         libcFns.MemmovePc, libcFns.MemclrPc, libcFns.Memclr4Pc,
                                         libcFns.MemsetPc, libcFns.IdivmodPc, libcFns.UidivmodPc,
@@ -739,7 +748,8 @@ int main(int argc, char** argv) {
                                         libcFns.Mtx44CopyPcs.First(), libcFns.SetMtx34Pcs.First(),
                                         libcFns.SetMtx44Pcs.First(), libcFns.GrMakePaddingCmdPcs.First(),
                                         libcFns.GrMakeJumpCmdPcs.First(), libcFns.GrJumpHelperPutPcs.First(),
-                                        libcFns.GrUniformMakeLoadCmdPcs.First());
+                                        libcFns.GrUniformMakeLoadCmdPcs.First(),
+                                        libcFns.CritSecEnterPc, libcFns.CritSecLeavePc);
                                 }
                             } else {
                                 std::fprintf(stderr, "SM3DL_NATIVE_LIBC disabled by config/native_libc\n");

@@ -1595,6 +1595,66 @@ int main() {
         Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, lightPlanA, &error), error);
         Require(minCap.FsUboGeneration == genZeroAgain,
                 "repeated zero LUTs must reuse generation without clearing");
+
+        // Dead fragment uniform sentinels (kSm3dlPicaProgramUnusedRevision and
+        // kSm3dlPicaLightingDisabledRevision): specialized draws across distinct
+        // shaders share a single FragmentUniformGeneration while preserving
+        // exact bytes whenever parametric or lit draws follow.
+        auto spec1 = lightPlanA;
+        spec1.FragmentShader.Uniforms.ProgramRevision =
+            Sm3dlNativeGame::kSm3dlPicaProgramUnusedRevision;
+        spec1.FragmentShader.Uniforms.LightingRevision = 9101U;
+        spec1.FragmentShader.Uniforms.Lighting.GlobalAmbient = {0.25F, 0.5F, 0.75F, 1.0F};
+        spec1.FragmentShader.Uniforms.FragmentControl = {0x1111U, 0x2222U, 0x3333U, 0x4444U};
+        spec1.FragmentShader.Uniforms.ProcTexProgram.Registers[0][0] = 0x3333U;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, spec1, &error), error);
+        const uint64_t genSpec1 = minCap.FsUboGeneration;
+        const std::vector<uint8_t> spec1Prefix(
+            minCap.FsUbo.begin(),
+            minCap.FsUbo.begin() + Fast::Sm3dl::kPicaPackedFragmentLegacyUniformSize);
+
+        auto spec2 = spec1;
+        spec2.FragmentShader.Uniforms.FragmentControl = {0xAAAAU, 0xBBBBU, 0xCCCCU, 0xDDDDU};
+        spec2.FragmentShader.Uniforms.TevProgram.Stages[0] = {9U, 8U, 7U, 6U};
+        spec2.FragmentShader.Uniforms.ProcTexProgram.Registers[0][0] = 0xCCCCU;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, spec2, &error), error);
+        Require(minCap.FsUboGeneration == genSpec1,
+                "specialized draws with ProgramUnused must share FragmentUniformGeneration across shader changes");
+
+        // Unlit specialized draw reuses preceding lit specialized draw's generation
+        // without clobbering Lighting bytes, and a subsequent lit draw with the
+        // same LightingRevision still sees exact lighting bytes.
+        auto unlit = spec2;
+        unlit.FragmentShader.Uniforms.LightingRevision =
+            Sm3dlNativeGame::kSm3dlPicaLightingDisabledRevision;
+        unlit.FragmentShader.Uniforms.Lighting.GlobalAmbient = {99.0F, 99.0F, 99.0F, 99.0F};
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, unlit, &error), error);
+        Require(minCap.FsUboGeneration == genSpec1,
+                "unlit draw with LightingDisabled must reuse preceding lit generation");
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, spec1, &error), error);
+        const std::vector<uint8_t> spec1AgainPrefix(
+            minCap.FsUbo.begin(),
+            minCap.FsUbo.begin() + Fast::Sm3dl::kPicaPackedFragmentLegacyUniformSize);
+        Require(minCap.FsUboGeneration == genSpec1 && spec1AgainPrefix == spec1Prefix,
+                "lit draw after unlit must retain exact lighting bytes and generation");
+
+        // Transitioning from ProgramUnused to a real parametric ProgramRevision must
+        // pack the full parametric tail and mint a new generation.
+        auto paramDraw = spec1;
+        paramDraw.FragmentShader.Uniforms.ProgramRevision = 7777U;
+        paramDraw.FragmentShader.Uniforms.TevProgram.Stages[0] = {1U, 2U, 3U, 4U};
+        paramDraw.FragmentShader.Uniforms.FragmentControl = {0x1234U, 0x5678U, 0x9ABCU, 0xDEF0U};
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, paramDraw, &error), error);
+        const uint64_t genParam = minCap.FsUboGeneration;
+        const std::vector<uint8_t> paramBytes = minCap.FsUbo;
+        Require(genParam != genSpec1,
+                "parametric draw after ProgramUnused must advance generation");
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, spec2, &error), error);
+        Require(minCap.FsUboGeneration == genParam,
+                "specialized draw after parametric with matching prefix reuses parametric generation");
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, paramDraw, &error), error);
+        Require(minCap.FsUboGeneration == genParam && minCap.FsUbo == paramBytes,
+                "parametric draw after specialized must keep exact tail bytes");
     }
     {
         // Unused secondary display transfers (e.g. off-screen lower display on

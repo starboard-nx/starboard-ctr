@@ -1641,7 +1641,9 @@ bool ContinuousFragmentUniformValuesDiffer(
         return true;
     }
     static_assert(sizeof(Sm3dlPicaFragmentLightingUniformState) == 228U * sizeof(float));
-    if (!((prev.LightingRevision & cur.LightingRevision &
+    if (cur.LightingRevision != kSm3dlPicaLightingDisabledRevision &&
+        prev.LightingRevision != kSm3dlPicaLightingDisabledRevision &&
+        !((prev.LightingRevision & cur.LightingRevision &
            kSm3dlPicaLightingRevisionCleanBit) != 0U &&
           prev.LightingRevision == cur.LightingRevision) &&
         FloatArraysDiffer(prev.Lighting.Specular0[0].data(), cur.Lighting.Specular0[0].data(),
@@ -11079,10 +11081,12 @@ void InterpolateVisualFragmentUniforms(
                 cur.TextureLodBias[component], alpha);
         }
     }
-    if (((prev.LightingRevision & cur.LightingRevision &
-          kSm3dlPicaLightingRevisionCleanBit) != 0U &&
-         prev.LightingRevision == cur.LightingRevision) ||
-        SameInterpolatedFloatBlock(prev.Lighting, cur.Lighting, endpoint)) {
+    if (cur.LightingRevision == kSm3dlPicaLightingDisabledRevision) {
+        fragmentUniforms.LightingRevision = kSm3dlPicaLightingDisabledRevision;
+    } else if (((prev.LightingRevision & cur.LightingRevision &
+                 kSm3dlPicaLightingRevisionCleanBit) != 0U &&
+                prev.LightingRevision == cur.LightingRevision) ||
+               SameInterpolatedFloatBlock(prev.Lighting, cur.Lighting, endpoint)) {
         if (!initializedFromCurrent &&
             (cur.LightingRevision == 0U ||
              fragmentUniforms.LightingRevision != cur.LightingRevision)) {
@@ -11583,17 +11587,21 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
             frag.AlphaReference = curFrag.AlphaReference;
             frag.ShadowTextureBias = curFrag.ShadowTextureBias;
             frag.ShadowOrthographic = curFrag.ShadowOrthographic;
-            if (!reused || curFrag.ProgramRevision == 0U ||
-                frag.ProgramRevision != curFrag.ProgramRevision) {
-                frag.TevProgram = curFrag.TevProgram;
-                frag.LightingProgram = curFrag.LightingProgram;
-                frag.ProgramRevision = curFrag.ProgramRevision;
+            if (curFrag.ProgramRevision == kSm3dlPicaProgramUnusedRevision) {
+                frag.ProgramRevision = kSm3dlPicaProgramUnusedRevision;
+            } else {
+                if (!reused || curFrag.ProgramRevision == 0U ||
+                    frag.ProgramRevision != curFrag.ProgramRevision) {
+                    frag.TevProgram = curFrag.TevProgram;
+                    frag.LightingProgram = curFrag.LightingProgram;
+                    frag.ProgramRevision = curFrag.ProgramRevision;
+                }
+                frag.FragmentControl = curFrag.FragmentControl;
+                if (!reused || !frag.ProcTexProgram.Lut.SameStorage(curFrag.ProcTexProgram.Lut)) {
+                    frag.ProcTexProgram.Lut = curFrag.ProcTexProgram.Lut;
+                }
+                frag.ProcTexProgram.Registers = curFrag.ProcTexProgram.Registers;
             }
-            frag.FragmentControl = curFrag.FragmentControl;
-            if (!reused || !frag.ProcTexProgram.Lut.SameStorage(curFrag.ProcTexProgram.Lut)) {
-                frag.ProcTexProgram.Lut = curFrag.ProcTexProgram.Lut;
-            }
-            frag.ProcTexProgram.Registers = curFrag.ProcTexProgram.Registers;
             InterpolateVisualFragmentUniforms(
                 previousDraw, currentDraw, alpha, frag, false);
         } else {

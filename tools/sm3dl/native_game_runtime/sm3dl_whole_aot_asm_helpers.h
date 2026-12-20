@@ -178,6 +178,18 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_gr_jump_helper_put_fast_c(
 Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_gr_uniform_load_fast_c(
     Sm3dlNativeGame::Sm3dlWholeAotContext* context,
     Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_critsec_enter_fast_c(
+    sm3dl::recomp::a32::GuestState* guest,
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state,
+    uint32_t isResume,
+    uint32_t resumePc) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_critsec_leave_fast_c(
+    sm3dl::recomp::a32::GuestState* guest,
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state,
+    uint32_t isResume,
+    uint32_t resumePc) noexcept;
 
 #if defined(__aarch64__) && defined(__ELF__)
 void sm3dl_fast_yaz0_decomp_entry() noexcept;
@@ -212,6 +224,8 @@ void sm3dl_fast_gr_make_padding_entry() noexcept;
 void sm3dl_fast_gr_make_jump_entry() noexcept;
 void sm3dl_fast_gr_jump_helper_put_entry() noexcept;
 void sm3dl_fast_gr_uniform_load_entry() noexcept;
+void sm3dl_fast_critsec_enter_entry() noexcept;
+void sm3dl_fast_critsec_leave_entry() noexcept;
 #endif
 
 } // extern "C"

@@ -1647,6 +1647,198 @@ Sm3dlWholeAotFlow sm3dl_native_gr_uniform_load_fast_c(
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
+static_assert(offsetof(a32::GuestState, thread_pointer) == 72U);
+static_assert(offsetof(a32::GuestState, exclusive_address) == 204U);
+static_assert(offsetof(a32::GuestState, exclusive_token) == 208U);
+static_assert(offsetof(a32::GuestState, exclusive_size) == 216U);
+static_assert(offsetof(a32::GuestState, exclusive_valid) == 217U);
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_critsec_enter_fast_c(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state,
+    uint32_t isResume,
+    uint32_t resumePc) noexcept {
+    if (guest == nullptr || context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, resumePc, 0U};
+    }
+    const CtrFastCritSecTargets targets = GetCtrFastCritSecTargets();
+    NativeA32Memory& memory = context->Memory;
+    if (isResume != 0U) {
+        const uint32_t cs = state->R[4];
+        if (targets.EnterPc == 0U) {
+            return {Sm3dlWholeAotFlowKind::Unsupported, resumePc, 0U};
+        }
+        if (resumePc == targets.EnterPc + 0x18U) {
+            if (targets.EnterLockTargetPc == 0U) {
+                return {Sm3dlWholeAotFlowKind::Unsupported, resumePc, 0U};
+            }
+            state->R[0] = cs;
+            state->R[14] = targets.EnterPc + 0x20U;
+            return {Sm3dlWholeAotFlowKind::Branch, targets.EnterLockTargetPc, 0U};
+        }
+        if (resumePc == targets.EnterPc + 0x20U) {
+            if (!memory.WriteFast<uint32_t>(cs + 4U, guest->thread_pointer)) {
+                return sm3dl_asm_memory_fault(context, resumePc, cs + 4U);
+            }
+        } else if (resumePc != targets.EnterPc + 0x28U) {
+            return {Sm3dlWholeAotFlowKind::Unsupported, resumePc, 0U};
+        }
+        uint32_t count = 0U;
+        if (!memory.ReadFast<uint32_t>(cs + 8U, &count)) {
+            return sm3dl_asm_memory_fault(context, resumePc, cs + 8U);
+        }
+        count += 1U;
+        if (!memory.WriteFast<uint32_t>(cs + 8U, count)) {
+            return sm3dl_asm_memory_fault(context, resumePc, cs + 8U);
+        }
+        state->R[0] = count;
+        const uint32_t sp = state->R[13];
+        uint32_t savedR4 = 0U;
+        uint32_t retPc = 0U;
+        if (!memory.ReadFast<uint32_t>(sp, &savedR4)) {
+            return sm3dl_asm_memory_fault(context, resumePc, sp);
+        }
+        if (!memory.ReadFast<uint32_t>(sp + 4U, &retPc)) {
+            return sm3dl_asm_memory_fault(context, resumePc, sp + 4U);
+        }
+        state->R[4] = savedR4;
+        state->R[13] = sp + 8U;
+        return {Sm3dlWholeAotFlowKind::Returned, retPc, 0U};
+    }
+
+    const uint32_t cs = state->R[0];
+    uint32_t owner = 0U;
+    if (!memory.ReadFast<uint32_t>(cs + 4U, &owner)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], cs + 4U);
+    }
+    if (owner == guest->thread_pointer) {
+        uint32_t count = 0U;
+        if (!memory.ReadFast<uint32_t>(cs + 8U, &count)) {
+            return sm3dl_asm_memory_fault(context, state->R[14], cs + 8U);
+        }
+        count += 1U;
+        if (!memory.WriteFast<uint32_t>(cs + 8U, count)) {
+            return sm3dl_asm_memory_fault(context, state->R[14], cs + 8U);
+        }
+        state->R[0] = count;
+        return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+    }
+
+    uint32_t lockRaw = 0U;
+    if (!memory.ReadFast<uint32_t>(cs, &lockRaw)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], cs);
+    }
+    const int32_t lockSigned = static_cast<int32_t>(lockRaw);
+    if (lockSigned > 0) {
+        const uint32_t negLock = 0U - lockRaw;
+        if (!memory.WriteFast<uint32_t>(cs, negLock)) {
+            return sm3dl_asm_memory_fault(context, state->R[14], cs);
+        }
+        if (!memory.WriteFast<uint32_t>(cs + 4U, guest->thread_pointer)) {
+            return sm3dl_asm_memory_fault(context, state->R[14], cs + 4U);
+        }
+        uint32_t count = 0U;
+        if (!memory.ReadFast<uint32_t>(cs + 8U, &count)) {
+            return sm3dl_asm_memory_fault(context, state->R[14], cs + 8U);
+        }
+        count += 1U;
+        if (!memory.WriteFast<uint32_t>(cs + 8U, count)) {
+            return sm3dl_asm_memory_fault(context, state->R[14], cs + 8U);
+        }
+        guest->exclusive_address = 0U;
+        guest->exclusive_token = 0U;
+        guest->exclusive_size = 0U;
+        guest->exclusive_valid = false;
+        state->R[0] = count;
+        return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+    }
+
+    if (targets.EnterPc == 0U || targets.EnterLockTargetPc == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, targets.EnterPc, 0U};
+    }
+    const uint32_t newSp = state->R[13] - 8U;
+    if (!memory.WriteFast<uint32_t>(newSp, state->R[4])) {
+        return sm3dl_asm_memory_fault(context, targets.EnterPc, newSp);
+    }
+    if (!memory.WriteFast<uint32_t>(newSp + 4U, state->R[14])) {
+        return sm3dl_asm_memory_fault(context, targets.EnterPc, newSp + 4U);
+    }
+    state->R[13] = newSp;
+    state->R[4] = cs;
+    state->R[0] = cs;
+    state->R[14] = targets.EnterPc + 0x20U;
+    return {Sm3dlWholeAotFlowKind::Branch, targets.EnterLockTargetPc, 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_critsec_leave_fast_c(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state,
+    uint32_t isResume,
+    uint32_t resumePc) noexcept {
+    if (guest == nullptr || context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, resumePc, 0U};
+    }
+    const CtrFastCritSecTargets targets = GetCtrFastCritSecTargets();
+    NativeA32Memory& memory = context->Memory;
+    const uint32_t cs = state->R[0];
+    if (isResume != 0U) {
+        if (targets.LeavePc == 0U) {
+            return {Sm3dlWholeAotFlowKind::Unsupported, resumePc, 0U};
+        }
+        if (resumePc == targets.LeavePc + 0x10U) {
+            if (!memory.WriteFast<uint32_t>(cs + 4U, 0U)) {
+                return sm3dl_asm_memory_fault(context, resumePc, cs + 4U);
+            }
+            if (targets.LeaveUnlockTargetPc == 0U) {
+                return {Sm3dlWholeAotFlowKind::Unsupported, resumePc, 0U};
+            }
+            return {Sm3dlWholeAotFlowKind::Branch, targets.LeaveUnlockTargetPc, 0U};
+        }
+        if (resumePc == targets.LeavePc + 0x1CU) {
+            return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+        }
+        return {Sm3dlWholeAotFlowKind::Unsupported, resumePc, 0U};
+    }
+
+    uint32_t count = 0U;
+    if (!memory.ReadFast<uint32_t>(cs + 8U, &count)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], cs + 8U);
+    }
+    count -= 1U;
+    if (!memory.WriteFast<uint32_t>(cs + 8U, count)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], cs + 8U);
+    }
+    if (count != 0U) {
+        return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+    }
+    if (!memory.WriteFast<uint32_t>(cs + 4U, 0U)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], cs + 4U);
+    }
+    uint32_t lockRaw = 0U;
+    if (!memory.ReadFast<uint32_t>(cs, &lockRaw)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], cs);
+    }
+    const uint32_t negRaw = 0U - lockRaw;
+    if (static_cast<int32_t>(negRaw) <= 1) {
+        if (!memory.WriteFast<uint32_t>(cs, negRaw)) {
+            return sm3dl_asm_memory_fault(context, state->R[14], cs);
+        }
+        guest->exclusive_address = 0U;
+        guest->exclusive_token = 0U;
+        guest->exclusive_size = 0U;
+        guest->exclusive_valid = false;
+        return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+    }
+    if (targets.LeaveUnlockTargetPc == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, targets.LeavePc, 0U};
+    }
+    return {Sm3dlWholeAotFlowKind::Branch, targets.LeaveUnlockTargetPc, 0U};
+}
+
 } // extern "C"
 
 #if defined(__aarch64__) && defined(__ELF__)
@@ -3016,5 +3208,138 @@ __asm__(
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lgruni_slow, sm3dl_native_gr_uniform_load_fast_c\n"
     ".size sm3dl_fast_gr_uniform_load_entry, .-sm3dl_fast_gr_uniform_load_entry\n"
+    // Pure-leaf single-page CTR OS CriticalSection::Enter (R[0]=cs).
+    // Handles recursive and uncontended locks without touching the guest stack;
+    // falls back to C for contended locks (branching to SimpleLock::Lock),
+    // mid-function resumes (w0 != 0), cross-page, or watched pages.
+    ".balign 16\n"
+    ".global sm3dl_fast_critsec_enter_entry\n"
+    ".type sm3dl_fast_critsec_enter_entry, %function\n"
+    "sm3dl_fast_critsec_enter_entry:\n"
+    "  cbnz w0, .Lcsent_slow\n"
+    "  ldr  w8, [x21]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4084\n"
+    "  b.hi .Lcsent_slow\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lcsent_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lcsent_slow\n"
+    "  add  x5, x15, x11\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lcsent_slow\n"
+    "  ldr  w9, [x23, #72]\n"
+    "  ldp  w10, w11, [x5, #4]\n"
+    "  cmp  w9, w10\n"
+    "  b.eq 93f\n"
+    "  ldr  w12, [x5]\n"
+    "  cmp  w12, #0\n"
+    "  b.le .Lcsent_slow\n"
+    "  neg  w12, w12\n"
+    "  add  w11, w11, #1\n"
+    "  str  w12, [x5]\n"
+    "  stp  w9, w11, [x5, #4]\n"
+    "  str  wzr, [x23, #204]\n"
+    "  str  xzr, [x23, #208]\n"
+    "  strh wzr, [x23, #216]\n"
+    "  str  w11, [x21]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "93:\n"
+    "  add  w11, w11, #1\n"
+    "  str  w11, [x5, #8]\n"
+    "  str  w11, [x21]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    ".Lcsent_slow:\n"
+    "  stp  x29, x30, [sp, #-32]!\n"
+    "  mov  x29, sp\n"
+    "  str  x4, [sp, #16]\n"
+    "  mov  w4, w3\n"
+    "  mov  w3, w0\n"
+    "  mov  x0, x23\n"
+    "  mov  x1, x20\n"
+    "  mov  x2, x21\n"
+    "  bl   sm3dl_native_critsec_enter_fast_c\n"
+    "  ldr  x4, [sp, #16]\n"
+    "  cbz  w4, 94f\n"
+    "  sub  w4, w4, #1\n"
+    "94:\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp  x29, x30, [sp], #32\n"
+    "  ret\n"
+    ".size sm3dl_fast_critsec_enter_entry, .-sm3dl_fast_critsec_enter_entry\n"
+    // Pure-leaf single-page CTR OS CriticalSection::Leave (R[0]=cs).
+    // Handles recursive and uncontended final unlocks inline; falls back to C
+    // when waiters are queued (-lock > 1, branching to SimpleLock::Unlock),
+    // on mid-function resumes (w0 != 0), cross-page, or watched pages.
+    ".balign 16\n"
+    ".global sm3dl_fast_critsec_leave_entry\n"
+    ".type sm3dl_fast_critsec_leave_entry, %function\n"
+    "sm3dl_fast_critsec_leave_entry:\n"
+    "  cbnz w0, .Lcslev_slow\n"
+    "  ldr  w8, [x21]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4084\n"
+    "  b.hi .Lcslev_slow\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lcslev_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lcslev_slow\n"
+    "  add  x5, x15, x11\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lcslev_slow\n"
+    "  ldr  w11, [x5, #8]\n"
+    "  subs w11, w11, #1\n"
+    "  b.ne 95f\n"
+    "  ldr  w12, [x5]\n"
+    "  neg  w12, w12\n"
+    "  cmp  w12, #1\n"
+    "  b.gt .Lcslev_slow\n"
+    "  str  w12, [x5]\n"
+    "  stp  wzr, wzr, [x5, #4]\n"
+    "  str  wzr, [x23, #204]\n"
+    "  str  xzr, [x23, #208]\n"
+    "  strh wzr, [x23, #216]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "95:\n"
+    "  str  w11, [x5, #8]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    ".Lcslev_slow:\n"
+    "  stp  x29, x30, [sp, #-32]!\n"
+    "  mov  x29, sp\n"
+    "  str  x4, [sp, #16]\n"
+    "  mov  w4, w3\n"
+    "  mov  w3, w0\n"
+    "  mov  x0, x23\n"
+    "  mov  x1, x20\n"
+    "  mov  x2, x21\n"
+    "  bl   sm3dl_native_critsec_leave_fast_c\n"
+    "  ldr  x4, [sp, #16]\n"
+    "  cbz  w4, 96f\n"
+    "  sub  w4, w4, #1\n"
+    "96:\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp  x29, x30, [sp], #32\n"
+    "  ret\n"
+    ".size sm3dl_fast_critsec_leave_entry, .-sm3dl_fast_critsec_leave_entry\n"
 );
 #endif

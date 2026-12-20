@@ -98,6 +98,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     [[nodiscard]] bool UsesAlwaysAvailablePrograms() const override {
         return true;
     }
+    [[nodiscard]] bool PrefersUberFallback() const override {
+        return mShaders.PendingUsesUber();
+    }
 
     GfxRenderingAPIDeko3d();
     ~GfxRenderingAPIDeko3d() override;

@@ -1368,10 +1368,15 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         plan.SharedUberFragmentShaderSource.reset();
                     }
                 }
+                const bool skipDisabledLighting = minimalPlan;
+                const bool skipProgramUniforms =
+                    minimalPlan && !(cached.HasUber && cached.Uber.Available) &&
+                    shaderCache->TevMode == Sm3dlPicaTevMode::Specialized;
                 PopulateSm3dlPicaFragmentUniformState(
                     submission.Packet, plan.FragmentShader.Uniforms,
                     &cached.TevProgram, &cached.LightingProgram,
-                    cached.ProgramRevision);
+                    cached.ProgramRevision, skipDisabledLighting,
+                    skipProgramUniforms);
                 ++shaderCache->FragmentHits;
                 fragmentStructuralHit = true;
             }
@@ -1515,7 +1520,17 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             entry.Hooks = plan.FragmentShader.Hooks;
             entry.HasUber = hasUber;
             entry.Uber = std::move(cachedUber);
-            plan.FragmentShader.Uniforms.ProgramRevision = entry.ProgramRevision;
+            plan.FragmentShader.Uniforms.ProgramRevision =
+                (minimalPlan && !uberAttached &&
+                 shaderCache->TevMode == Sm3dlPicaTevMode::Specialized)
+                    ? kSm3dlPicaProgramUnusedRevision
+                    : entry.ProgramRevision;
+            if (minimalPlan &&
+                !Fast::Sm3dl::IsPicaFragmentLightingEnabled(
+                    submission.Packet.Registers)) {
+                plan.FragmentShader.Uniforms.LightingRevision =
+                    kSm3dlPicaLightingDisabledRevision;
+            }
             const bool noProcTex =
                 (fragStructuralKey.Reg080 & (1U << 10U)) == 0U;
             if (noProcTex) {
