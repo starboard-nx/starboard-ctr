@@ -245,7 +245,8 @@ void DownscaleRg8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t*
 
 // Classifies an RGBA8 buffer for lossless compact GPU storage (early-exits on
 // the first coloured pixel).
-[[nodiscard]] AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgba8) noexcept;
+[[nodiscard]] AzaharTexturePixelFormat ClassifyRgba8CompactFormat(
+    std::span<const uint8_t> rgba8, bool alphaOnlyNative = false) noexcept;
 void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelFormat format,
                           std::vector<uint8_t>& out);
 

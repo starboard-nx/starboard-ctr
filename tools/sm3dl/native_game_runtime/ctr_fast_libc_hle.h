@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -66,6 +67,8 @@ struct CtrFastLibcFunctions {
     CtrFastPcList Vec3SubPcs{};            // VEC3Sub(out, a, b)
     CtrFastPcList Vec3MulPcs{};            // VEC3Mul(out, a, b)
     CtrFastPcList Vec3DivPcs{};            // VEC3Div(out, a, b)
+    CtrFastPcList Vec3ScalePcs{};          // VEC3Scale(out, a, s0)
+    CtrFastPcList Vec3NormalizePcs{};      // VEC3Normalize(v) -> s0=len
     CtrFastPcList Mtx34MultVecPcs{};       // MTX34MultVec(out, m, v)
     CtrFastPcList Mtx33MultVecPcs{};       // MTX33MultVec(out, m, v)
     CtrFastPcList Mtx34MultVecSrPcs{};     // MTX34MultVecSR(out, m, v)
@@ -81,6 +84,10 @@ struct CtrFastLibcFunctions {
     uint32_t CritSecEnterLockTargetPc = 0U;  // SimpleLock::Lock called on Enter contention
     uint32_t CritSecLeavePc = 0U;            // CTR OS CriticalSection::Leave(cs)
     uint32_t CritSecLeaveUnlockTargetPc = 0U; // SimpleLock::Unlock tail-called on Leave contention
+    // Standard RVCT/ARMCC Thumb C++ runtime helpers (even base addresses; bit 0 set on entry).
+    uint32_t CxaGuardAcquirePc = 0U;            // __cxa_guard_acquire(uint32_t* guard)
+    uint32_t AeabiVecCtorNoCookieNoDtorPc = 0U; // __aeabi_vec_ctor_nocookie_nodtor
+    uint32_t AeabiVecDtorPc = 0U;               // __aeabi_vec_dtor
 
     [[nodiscard]] bool Any() const noexcept {
         return MemcpyPc != 0U || MemcpyV6Pc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
@@ -90,11 +97,14 @@ struct CtrFastLibcFunctions {
                StrlenPc != 0U || StrcmpPc != 0U || StreqPc != 0U ||
                SeadRandomU32Pc != 0U || GetPhysicalAddressPcs.Any() ||
                Vec3AddPcs.Any() || Vec3SubPcs.Any() || Vec3MulPcs.Any() || Vec3DivPcs.Any() ||
+               Vec3ScalePcs.Any() || Vec3NormalizePcs.Any() ||
                Mtx34MultVecPcs.Any() || Mtx33MultVecPcs.Any() || Mtx34MultVecSrPcs.Any() ||
                Mtx34MultPcs.Any() || Mtx44CopyPcs.Any() || SetMtx34Pcs.Any() || SetMtx44Pcs.Any() ||
                GrMakePaddingCmdPcs.Any() || GrMakeJumpCmdPcs.Any() ||
                GrJumpHelperPutPcs.Any() || GrUniformMakeLoadCmdPcs.Any() ||
-               CritSecEnterPc != 0U || CritSecLeavePc != 0U;
+               CritSecEnterPc != 0U || CritSecLeavePc != 0U ||
+               CxaGuardAcquirePc != 0U || AeabiVecCtorNoCookieNoDtorPc != 0U ||
+               AeabiVecDtorPc != 0U;
     }
 
     [[nodiscard]] size_t Count() const noexcept {
@@ -122,6 +132,8 @@ struct CtrFastLibcFunctions {
         n += Vec3SubPcs.Count;
         n += Vec3MulPcs.Count;
         n += Vec3DivPcs.Count;
+        n += Vec3ScalePcs.Count;
+        n += Vec3NormalizePcs.Count;
         n += Mtx34MultVecPcs.Count;
         n += Mtx33MultVecPcs.Count;
         n += Mtx34MultVecSrPcs.Count;
@@ -135,6 +147,9 @@ struct CtrFastLibcFunctions {
         n += GrUniformMakeLoadCmdPcs.Count;
         n += (CritSecEnterPc != 0U) ? 1U : 0U;
         n += (CritSecLeavePc != 0U) ? 1U : 0U;
+        n += (CxaGuardAcquirePc != 0U) ? 1U : 0U;
+        n += (AeabiVecCtorNoCookieNoDtorPc != 0U) ? 1U : 0U;
+        n += (AeabiVecDtorPc != 0U) ? 1U : 0U;
         return n;
     }
 };
@@ -520,6 +535,30 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             }
         }
 
+        // Standard CTR SDK ARMv6 VEC3Scale(out, a, s0) (6 words).
+        if (w0 == 0xECD10A03U && i + 6U <= nWords &&
+            W(i + 1U) == 0xEE202A80U && W(i + 2U) == 0xEE612A00U &&
+            W(i + 3U) == 0xEE213A80U && W(i + 4U) == 0xEC802A03U &&
+            W(i + 5U) == 0xE12FFF1EU) {
+            out.Vec3ScalePcs.Add(pc);
+            continue;
+        }
+
+        // Standard CTR SDK ARMv6 VEC3Normalize(v) -> s0=len (16 words + 1.0f/0.0f literals).
+        if (w0 == 0xEC901A03U && i + 18U <= nWords &&
+            W(i + 1U) == 0xEE613A01U && W(i + 2U) == 0xEE413AA1U &&
+            W(i + 3U) == 0xEE423A02U && W(i + 4U) == 0xEEB10AE3U &&
+            W(i + 5U) == 0xEDDF0A0AU && W(i + 6U) == 0xEEB40AE0U &&
+            W(i + 7U) == 0xEEF1FA10U && W(i + 8U) == 0xD12FFF1EU &&
+            W(i + 9U) == 0xEDDF3A05U && W(i + 10U) == 0xEE833A80U &&
+            W(i + 11U) == 0xEE214A03U && W(i + 12U) == 0xEE614A83U &&
+            W(i + 13U) == 0xEE225A03U && W(i + 14U) == 0xEC804A03U &&
+            W(i + 15U) == 0xE12FFF1EU && W(i + 16U) == 0x3F800000U &&
+            W(i + 17U) == 0x00000000U) {
+            out.Vec3NormalizePcs.Add(pc);
+            continue;
+        }
+
         // Standard CTR SDK ARMv6 MTX44Copy (5 words).
         if (w0 == 0xE1510000U && W(i + 1U) == 0x012FFF1EU &&
             W(i + 2U) == 0xEC910A10U && W(i + 3U) == 0xEC800A10U &&
@@ -739,6 +778,44 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
                     continue;
                 }
             }
+        }
+    }
+
+    // Pass 4: Standard RVCT/ARMCC Thumb-16 C++ runtime helpers (2-byte aligned scan).
+    const size_t nHalfs = codeBytes.size() / 2U;
+    const auto H = [&](size_t idx) noexcept -> uint16_t {
+        uint16_t v = 0U;
+        std::memcpy(&v, codeBytes.data() + idx * 2U, sizeof(v));
+        return v;
+    };
+    for (size_t h = 0U; h + 9U <= nHalfs; ++h) {
+        const uint16_t h0 = H(h);
+        if (out.CxaGuardAcquirePc == 0U && h0 == 0x6801U &&
+            H(h + 1U) == 0x2900U && H(h + 2U) == 0xD001U && H(h + 3U) == 0x2000U &&
+            H(h + 4U) == 0x4770U && H(h + 5U) == 0x2101U && H(h + 6U) == 0x6001U &&
+            H(h + 7U) == 0x0008U && H(h + 8U) == 0x4770U) {
+            out.CxaGuardAcquirePc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
+        }
+        if (out.AeabiVecCtorNoCookieNoDtorPc == 0U && h0 == 0xB5FFU && h + 17U <= nHalfs &&
+            H(h + 1U) == 0xB081U && H(h + 2U) == 0x001CU && H(h + 3U) == 0x000EU &&
+            H(h + 4U) == 0x0017U && H(h + 5U) == 0x2900U && H(h + 6U) == 0xD006U &&
+            H(h + 7U) == 0x9D01U && H(h + 8U) == 0xE002U && H(h + 9U) == 0x0028U &&
+            H(h + 10U) == 0x47B0U && H(h + 11U) == 0x19EDU && H(h + 12U) == 0x1E64U &&
+            H(h + 13U) == 0xD2FAU && H(h + 14U) == 0x9801U && H(h + 15U) == 0xB005U &&
+            H(h + 16U) == 0xBDF0U) {
+            out.AeabiVecCtorNoCookieNoDtorPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
+        }
+        if (out.AeabiVecDtorPc == 0U && h0 == 0xB5F8U && h + 17U <= nHalfs &&
+            H(h + 1U) == 0x0005U && H(h + 2U) == 0x000EU && H(h + 3U) == 0x0017U &&
+            H(h + 4U) == 0x2B00U && H(h + 5U) == 0xD007U && H(h + 6U) == 0x0038U &&
+            H(h + 7U) == 0x4358U && H(h + 8U) == 0x1944U && H(h + 9U) == 0x1BE4U &&
+            H(h + 10U) == 0x0020U && H(h + 11U) == 0x47B0U && H(h + 12U) == 0x42A5U &&
+            H(h + 13U) == 0xD1FAU && H(h + 14U) == 0x0028U && H(h + 15U) == 0x3808U &&
+            H(h + 16U) == 0xBDF8U) {
+            out.AeabiVecDtorPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
         }
     }
 }
@@ -1407,6 +1484,127 @@ inline void SetCtrFastCritSecTargets(const CtrFastCritSecTargets& targets) noexc
         detail::gCtrFastCritSecLeavePc.load(std::memory_order_relaxed),
         detail::gCtrFastCritSecLeaveUnlockTargetPc.load(std::memory_order_relaxed),
     };
+}
+
+struct CtrFastThumbTargets {
+    uint32_t CxaGuardAcquirePc = 0U;
+    uint32_t AeabiVecCtorNoCookieNoDtorPc = 0U;
+    uint32_t AeabiVecDtorPc = 0U;
+};
+
+namespace detail {
+inline std::atomic<uint32_t> gCtrFastCxaGuardAcquirePc{0U};
+inline std::atomic<uint32_t> gCtrFastAeabiVecCtorPc{0U};
+inline std::atomic<uint32_t> gCtrFastAeabiVecDtorPc{0U};
+} // namespace detail
+
+inline void SetCtrFastThumbTargets(const CtrFastThumbTargets& targets) noexcept {
+    detail::gCtrFastCxaGuardAcquirePc.store(targets.CxaGuardAcquirePc, std::memory_order_relaxed);
+    detail::gCtrFastAeabiVecCtorPc.store(targets.AeabiVecCtorNoCookieNoDtorPc, std::memory_order_relaxed);
+    detail::gCtrFastAeabiVecDtorPc.store(targets.AeabiVecDtorPc, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline CtrFastThumbTargets GetCtrFastThumbTargets() noexcept {
+    return {
+        detail::gCtrFastCxaGuardAcquirePc.load(std::memory_order_relaxed),
+        detail::gCtrFastAeabiVecCtorPc.load(std::memory_order_relaxed),
+        detail::gCtrFastAeabiVecDtorPc.load(std::memory_order_relaxed),
+    };
+}
+
+// Callback registered by the active AOT plugin runtime so array ctor/dtor
+// Thumb CRT fast-ABI HLEs can run ARM element constructors/destructors
+// directly inside the AOT loop without exiting to the Thumb interpreter.
+using CtrFastNestedLoopFn = bool (*)(void* guest,
+                                     void* context,
+                                     void* state,
+                                     uint32_t targetPc,
+                                     uint32_t stopPc,
+                                     uint32_t* outFlowKind,
+                                     uint32_t* outFlowPc,
+                                     uint32_t* outFlowDetail) noexcept;
+
+namespace detail {
+inline std::atomic<CtrFastNestedLoopFn> gCtrFastNestedLoopRunner{nullptr};
+} // namespace detail
+
+inline void SetCtrFastNestedLoopRunner(CtrFastNestedLoopFn runner) noexcept {
+    detail::gCtrFastNestedLoopRunner.store(runner, std::memory_order_release);
+}
+
+[[nodiscard]] inline CtrFastNestedLoopFn GetCtrFastNestedLoopRunner() noexcept {
+    return detail::gCtrFastNestedLoopRunner.load(std::memory_order_acquire);
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastVec3Scale(NativeA32Memory& memory,
+                                                  uint32_t outAddr,
+                                                  uint32_t aAddr,
+                                                  uint32_t scaleBits,
+                                                  uint32_t& outFaultAddress) noexcept {
+    float a[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        uint32_t bits = 0U;
+        if (!memory.ReadFast<uint32_t>(aAddr + i * 4U, &bits)) {
+            outFaultAddress = aAddr + i * 4U;
+            return false;
+        }
+        std::memcpy(&a[i], &bits, sizeof(float));
+    }
+    float scale = 0.0F;
+    std::memcpy(&scale, &scaleBits, sizeof(float));
+    uint32_t outWords[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        const float r = a[i] * scale;
+        std::memcpy(&outWords[i], &r, sizeof(float));
+    }
+    if (!memory.WriteWordsFast(outAddr, outWords, 3U)) {
+        for (uint32_t i = 0U; i < 3U; ++i) {
+            if (!memory.WriteFast<uint32_t>(outAddr + i * 4U, outWords[i])) {
+                outFaultAddress = outAddr + i * 4U;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastVec3Normalize(NativeA32Memory& memory,
+                                                      uint32_t vecAddr,
+                                                      uint32_t& outLenBits,
+                                                      uint32_t& outFaultAddress) noexcept {
+    float v[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        uint32_t bits = 0U;
+        if (!memory.ReadFast<uint32_t>(vecAddr + i * 4U, &bits)) {
+            outFaultAddress = vecAddr + i * 4U;
+            return false;
+        }
+        std::memcpy(&v[i], &bits, sizeof(float));
+    }
+    const float xx = v[0] * v[0];
+    const float yy = v[1] * v[1];
+    const float zz = v[2] * v[2];
+    const float lenSq = (xx + yy) + zz;
+    const float len = std::sqrt(lenSq);
+    std::memcpy(&outLenBits, &len, sizeof(float));
+    if (!(len > 0.0F)) {
+        return true;
+    }
+    const float inv = 1.0F / len;
+    uint32_t outWords[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        const float r = v[i] * inv;
+        std::memcpy(&outWords[i], &r, sizeof(float));
+    }
+    if (!memory.WriteWordsFast(vecAddr, outWords, 3U)) {
+        for (uint32_t i = 0U; i < 3U; ++i) {
+            if (!memory.WriteFast<uint32_t>(vecAddr + i * 4U, outWords[i])) {
+                outFaultAddress = vecAddr + i * 4U;
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace Sm3dlNativeGame

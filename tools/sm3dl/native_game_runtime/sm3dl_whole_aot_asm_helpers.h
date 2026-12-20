@@ -190,6 +190,25 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_critsec_leave_fast_c(
     Sm3dlNativeGame::Sm3dlAotArchitecturalState* state,
     uint32_t isResume,
     uint32_t resumePc) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_vec3_scale_fast_c(
+    sm3dl::recomp::a32::GuestState* guest,
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_vec3_normalize_fast_c(
+    sm3dl::recomp::a32::GuestState* guest,
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_cxa_guard_acquire_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_aeabi_vec_ctor_fast_c(
+    sm3dl::recomp::a32::GuestState* guest,
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_aeabi_vec_dtor_fast_c(
+    sm3dl::recomp::a32::GuestState* guest,
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
 
 #if defined(__aarch64__) && defined(__ELF__)
 void sm3dl_fast_yaz0_decomp_entry() noexcept;
@@ -226,6 +245,11 @@ void sm3dl_fast_gr_jump_helper_put_entry() noexcept;
 void sm3dl_fast_gr_uniform_load_entry() noexcept;
 void sm3dl_fast_critsec_enter_entry() noexcept;
 void sm3dl_fast_critsec_leave_entry() noexcept;
+void sm3dl_fast_vec3_scale_entry() noexcept;
+void sm3dl_fast_vec3_normalize_entry() noexcept;
+void sm3dl_fast_cxa_guard_acquire_entry() noexcept;
+void sm3dl_fast_aeabi_vec_ctor_entry() noexcept;
+void sm3dl_fast_aeabi_vec_dtor_entry() noexcept;
 #endif
 
 } // extern "C"

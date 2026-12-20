@@ -704,6 +704,8 @@ int main(int argc, char** argv) {
                                     addList(libcFns.Vec3SubPcs, &sm3dl_fast_vec3_sub_entry, "vec3_sub");
                                     addList(libcFns.Vec3MulPcs, &sm3dl_fast_vec3_mul_entry, "vec3_mul");
                                     addList(libcFns.Vec3DivPcs, &sm3dl_fast_vec3_div_entry, "vec3_div");
+                                    addList(libcFns.Vec3ScalePcs, &sm3dl_fast_vec3_scale_entry, "vec3_scale");
+                                    addList(libcFns.Vec3NormalizePcs, &sm3dl_fast_vec3_normalize_entry, "vec3_norm");
                                     addList(libcFns.Mtx34MultVecPcs, &sm3dl_fast_mtx34_mult_vec_entry, "mtx34_mult_vec");
                                     addList(libcFns.Mtx33MultVecPcs, &sm3dl_fast_mtx33_mult_vec_entry, "mtx33_mult_vec");
                                     addList(libcFns.Mtx34MultVecSrPcs, &sm3dl_fast_mtx34_mult_vec_sr_entry, "mtx34_mult_vec_sr");
@@ -723,6 +725,31 @@ int main(int argc, char** argv) {
                                     });
                                     addEntry(libcFns.CritSecEnterPc, &sm3dl_fast_critsec_enter_entry, "critsec_enter");
                                     addEntry(libcFns.CritSecLeavePc, &sm3dl_fast_critsec_leave_entry, "critsec_leave");
+                                    Sm3dlNativeGame::SetCtrFastThumbTargets({
+                                        libcFns.CxaGuardAcquirePc,
+                                        libcFns.AeabiVecCtorNoCookieNoDtorPc,
+                                        libcFns.AeabiVecDtorPc,
+                                    });
+                                    std::vector<Sm3dlNativeGame::RustAotThumbFastEntry> thumbFastEntries;
+                                    if (libcFns.CxaGuardAcquirePc != 0U) {
+                                        thumbFastEntries.push_back({
+                                            libcFns.CxaGuardAcquirePc | 1U,
+                                            reinterpret_cast<const void*>(&sm3dl_fast_cxa_guard_acquire_entry),
+                                        });
+                                    }
+                                    if (libcFns.AeabiVecCtorNoCookieNoDtorPc != 0U) {
+                                        thumbFastEntries.push_back({
+                                            libcFns.AeabiVecCtorNoCookieNoDtorPc | 1U,
+                                            reinterpret_cast<const void*>(&sm3dl_fast_aeabi_vec_ctor_entry),
+                                        });
+                                    }
+                                    if (libcFns.AeabiVecDtorPc != 0U) {
+                                        thumbFastEntries.push_back({
+                                            libcFns.AeabiVecDtorPc | 1U,
+                                            reinterpret_cast<const void*>(&sm3dl_fast_aeabi_vec_dtor_entry),
+                                        });
+                                    }
+                                    Sm3dlNativeGame::SetRustAotThumbFastEntries(thumbFastEntries);
                                     std::fprintf(
                                         stderr,
                                         "SM3DL_NATIVE_LIBC discovered count=%zu memcpy=0x%08X memcpyv6=0x%08X memcpy4=0x%08X "
@@ -730,9 +757,10 @@ int main(int argc, char** argv) {
                                         "idiv=0x%08X uidiv=0x%08X ldiv=0x%08X uldiv=0x%08X f2lz=0x%08X f2ulz=0x%08X "
                                         "strlen=0x%08X strcmp=0x%08X streq=0x%08X rand32=0x%08X "
                                         "phys=0x%08X(%u) v3add=0x%08X v3sub=0x%08X v3mul=0x%08X v3div=0x%08X "
+                                        "v3sc=0x%08X v3nm=0x%08X "
                                         "m34v=0x%08X(%u) m33v=0x%08X m34sr=0x%08X m34m=0x%08X(%u) "
                                         "m44c=0x%08X sm34=0x%08X sm44=0x%08X grpad=0x%08X grjmp=0x%08X grput=0x%08X gruni=0x%08X "
-                                        "csent=0x%08X cslev=0x%08X\n",
+                                        "csent=0x%08X cslev=0x%08X cxa=0x%08X vct=0x%08X vdt=0x%08X\n",
                                         libcFns.Count(), libcFns.MemcpyPc, libcFns.MemcpyV6Pc, libcFns.Memcpy4Pc,
                                         libcFns.MemmovePc, libcFns.MemclrPc, libcFns.Memclr4Pc,
                                         libcFns.MemsetPc, libcFns.IdivmodPc, libcFns.UidivmodPc,
@@ -742,6 +770,7 @@ int main(int argc, char** argv) {
                                         libcFns.GetPhysicalAddressPcs.First(), libcFns.GetPhysicalAddressPcs.Count,
                                         libcFns.Vec3AddPcs.First(), libcFns.Vec3SubPcs.First(),
                                         libcFns.Vec3MulPcs.First(), libcFns.Vec3DivPcs.First(),
+                                        libcFns.Vec3ScalePcs.First(), libcFns.Vec3NormalizePcs.First(),
                                         libcFns.Mtx34MultVecPcs.First(), libcFns.Mtx34MultVecPcs.Count,
                                         libcFns.Mtx33MultVecPcs.First(), libcFns.Mtx34MultVecSrPcs.First(),
                                         libcFns.Mtx34MultPcs.First(), libcFns.Mtx34MultPcs.Count,
@@ -749,7 +778,9 @@ int main(int argc, char** argv) {
                                         libcFns.SetMtx44Pcs.First(), libcFns.GrMakePaddingCmdPcs.First(),
                                         libcFns.GrMakeJumpCmdPcs.First(), libcFns.GrJumpHelperPutPcs.First(),
                                         libcFns.GrUniformMakeLoadCmdPcs.First(),
-                                        libcFns.CritSecEnterPc, libcFns.CritSecLeavePc);
+                                        libcFns.CritSecEnterPc, libcFns.CritSecLeavePc,
+                                        libcFns.CxaGuardAcquirePc, libcFns.AeabiVecCtorNoCookieNoDtorPc,
+                                        libcFns.AeabiVecDtorPc);
                                 }
                             } else {
                                 std::fprintf(stderr, "SM3DL_NATIVE_LIBC disabled by config/native_libc\n");

@@ -1873,6 +1873,21 @@ TEST_F(Sm3dlAzaharTexturePackTest, CompactFormatClassificationDownscaleAndAsyncR
     };
     EXPECT_EQ(ClassifyRgba8CompactFormat(colored), AzaharTexturePixelFormat::Rgba8);
 
+    // Alpha-only native textures (A4/A8) ignore RGB on fully transparent pixels (a==0)
+    // so white-glyph font PNGs exported with black transparent background compact to R8WhiteAlpha.
+    const std::vector<uint8_t> alphaOnlyWhiteOnBlackBg = {
+        0, 0, 0, 0, 255, 255, 255, 128, 255, 255, 255, 255,
+    };
+    EXPECT_EQ(ClassifyRgba8CompactFormat(alphaOnlyWhiteOnBlackBg, false),
+              AzaharTexturePixelFormat::Rg8LuminanceAlpha);
+    EXPECT_EQ(ClassifyRgba8CompactFormat(alphaOnlyWhiteOnBlackBg, true),
+              AzaharTexturePixelFormat::R8WhiteAlpha);
+    const std::vector<uint8_t> alphaOnlyColoredGlyph = {
+        0, 0, 0, 0, 255, 200, 0, 255,
+    };
+    EXPECT_EQ(ClassifyRgba8CompactFormat(alphaOnlyColoredGlyph, true),
+              AzaharTexturePixelFormat::Rgba8);
+
     // 2. R8 and RG8 rounded 2x2 downscale parity with DownscaleRgba8Half.
     std::vector<uint8_t> r8Down(1U);
     DownscaleR8Half(std::vector<uint8_t>{10, 50, 90, 130}.data(), 2U, 2U, r8Down.data());

@@ -1670,6 +1670,267 @@ void TestNativeFastLibcDiscoveryAndExecution() {
                         "critsec contended final leave branch");
             }
         }
+        {
+            // VEC3Scale, VEC3Normalize, and Thumb CRT (__cxa_guard_acquire,
+            // __aeabi_vec_ctor_nocookie_nodtor, __aeabi_vec_dtor) discovery & execution.
+            std::vector<uint8_t> code;
+            const auto pushWord = [&](uint32_t w) {
+                uint8_t b[4];
+                std::memcpy(b, &w, 4U);
+                code.insert(code.end(), b, b + 4U);
+            };
+            const auto pushHalf = [&](uint16_t h) {
+                uint8_t b[2];
+                std::memcpy(b, &h, 2U);
+                code.insert(code.end(), b, b + 2U);
+            };
+            const uint32_t pV3Scale = 0x00100000U;
+            for (uint32_t w : {0xECD10A03U, 0xEE202A80U, 0xEE612A00U,
+                               0xEE213A80U, 0xEC802A03U, 0xE12FFF1EU}) {
+                pushWord(w);
+            }
+            const uint32_t pV3Norm = 0x00100000U + static_cast<uint32_t>(code.size());
+            for (uint32_t w : {0xEC901A03U, 0xEE613A01U, 0xEE413AA1U, 0xEE423A02U,
+                               0xEEB10AE3U, 0xEDDF0A0AU, 0xEEB40AE0U, 0xEEF1FA10U,
+                               0xD12FFF1EU, 0xEDDF3A05U, 0xEE833A80U, 0xEE214A03U,
+                               0xEE614A83U, 0xEE225A03U, 0xEC804A03U, 0xE12FFF1EU,
+                               0x3F800000U, 0x00000000U}) {
+                pushWord(w);
+            }
+            // Deliberately put __cxa_guard_acquire at a 2-byte aligned (halfword-odd) offset.
+            pushHalf(0x46C0U);
+            const uint32_t pCxaGuard = 0x00100000U + static_cast<uint32_t>(code.size());
+            for (uint16_t h : {uint16_t{0x6801U}, uint16_t{0x2900U}, uint16_t{0xD001U},
+                               uint16_t{0x2000U}, uint16_t{0x4770U}, uint16_t{0x2101U},
+                               uint16_t{0x6001U}, uint16_t{0x0008U}, uint16_t{0x4770U}}) {
+                pushHalf(h);
+            }
+            const uint32_t pVecCtor = 0x00100000U + static_cast<uint32_t>(code.size());
+            for (uint16_t h : {uint16_t{0xB5FFU}, uint16_t{0xB081U}, uint16_t{0x001CU},
+                               uint16_t{0x000EU}, uint16_t{0x0017U}, uint16_t{0x2900U},
+                               uint16_t{0xD006U}, uint16_t{0x9D01U}, uint16_t{0xE002U},
+                               uint16_t{0x0028U}, uint16_t{0x47B0U}, uint16_t{0x19EDU},
+                               uint16_t{0x1E64U}, uint16_t{0xD2FAU}, uint16_t{0x9801U},
+                               uint16_t{0xB005U}, uint16_t{0xBDF0U}}) {
+                pushHalf(h);
+            }
+            const uint32_t pVecDtor = 0x00100000U + static_cast<uint32_t>(code.size());
+            for (uint16_t h : {uint16_t{0xB5F8U}, uint16_t{0x0005U}, uint16_t{0x000EU},
+                               uint16_t{0x0017U}, uint16_t{0x2B00U}, uint16_t{0xD007U},
+                               uint16_t{0x0038U}, uint16_t{0x4358U}, uint16_t{0x1944U},
+                               uint16_t{0x1BE4U}, uint16_t{0x0020U}, uint16_t{0x47B0U},
+                               uint16_t{0x42A5U}, uint16_t{0xD1FAU}, uint16_t{0x0028U},
+                               uint16_t{0x3808U}, uint16_t{0xBDF8U}}) {
+                pushHalf(h);
+            }
+            pushWord(0U);
+            Sm3dlNativeGame::CtrFastLibcFunctions disc{};
+            Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, code, disc);
+            Require(disc.Vec3ScalePcs.First() == pV3Scale &&
+                        disc.Vec3NormalizePcs.First() == pV3Norm &&
+                        disc.CxaGuardAcquirePc == pCxaGuard &&
+                        disc.AeabiVecCtorNoCookieNoDtorPc == pVecCtor &&
+                        disc.AeabiVecDtorPc == pVecDtor,
+                    "discover VEC3Scale, VEC3Normalize, and Thumb CRT routines");
+
+            Sm3dlNativeGame::SetCtrFastThumbTargets({pCxaGuard, pVecCtor, pVecDtor});
+
+            const auto callThumbLeaf = [&](void (*fn)() noexcept,
+                                           sm3dl::recomp::a32::GuestState& gs,
+                                           Sm3dlNativeGame::Sm3dlAotArchitecturalState& s,
+                                           uint32_t& budget) -> uint64_t {
+                auto* fastGroups = reinterpret_cast<uint8_t*>(&mem) + 88U;
+                register uint64_t x0 asm("x0") = 0U;
+                register uint64_t x1 asm("x1") = 0U;
+                register uint64_t x3 asm("x3") = 0x12345U;
+                register uint64_t x4 asm("x4") = budget;
+                register void* x20 asm("x20") = &ctx;
+                register void* x21 asm("x21") = &s;
+                register void* x22 asm("x22") = fastGroups;
+                register void* x23 asm("x23") = &gs;
+                register void* x16 asm("x16") = reinterpret_cast<void*>(fn);
+                asm volatile(
+                    "blr x16\n"
+                    : "+r"(x0), "+r"(x1), "+r"(x3), "+r"(x4), "+r"(x16)
+                    : "r"(x20), "r"(x21), "r"(x22), "r"(x23)
+                    : "x2", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+                      "x14", "x15", "x17", "x30", "cc", "memory");
+                budget = static_cast<uint32_t>(x4);
+                return x0;
+            };
+
+            constexpr uint32_t kLr = 0x002468ACU;
+            // VEC3Scale (single-page + cross-page).
+            for (const uint32_t off : {0x4200U, 0x0FF8U}) {
+                const float inV[3] = {1.5F, -2.0F, 4.0F};
+                const float scale = 2.5F;
+                uint32_t scaleBits = 0U;
+                std::memcpy(&scaleBits, &scale, sizeof(scale));
+                Require(mem.WriteBytes(kBase + off, std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t*>(inV), sizeof(inV))), "write v3scale in");
+                sm3dl::recomp::a32::GuestState gs{};
+                gs.vfp[0] = scaleBits;
+                Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                s.R[0] = kBase + off + 0x40U;
+                s.R[1] = kBase + off;
+                s.R[14] = kLr;
+                uint32_t bud = 10U;
+                const uint64_t fl = callThumbLeaf(&sm3dl_fast_vec3_scale_entry, gs, s, bud);
+                float outV[3]{};
+                Require(mem.ReadBytes(kBase + off + 0x40U, std::span<uint8_t>(
+                            reinterpret_cast<uint8_t*>(outV), sizeof(outV))), "read v3scale out");
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U &&
+                            outV[0] == 3.75F && outV[1] == -5.0F && outV[2] == 10.0F,
+                        "vec3_scale values");
+            }
+
+            // VEC3Normalize (normal + zero-length preservation).
+            {
+                const float inV[3] = {3.0F, 4.0F, 0.0F};
+                Require(mem.WriteBytes(kBase + 0x4300U, std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t*>(inV), sizeof(inV))), "write v3norm");
+                sm3dl::recomp::a32::GuestState gs{};
+                Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                s.R[0] = kBase + 0x4300U;
+                s.R[14] = kLr;
+                uint32_t bud = 10U;
+                const uint64_t fl = callThumbLeaf(&sm3dl_fast_vec3_normalize_entry, gs, s, bud);
+                float outV[3]{};
+                float lenOut = 0.0F;
+                std::memcpy(&lenOut, &gs.vfp[0], sizeof(float));
+                Require(mem.ReadBytes(kBase + 0x4300U, std::span<uint8_t>(
+                            reinterpret_cast<uint8_t*>(outV), sizeof(outV))), "read v3norm");
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && lenOut == 5.0F &&
+                            std::abs(outV[0] - 0.6F) < 1e-6F && std::abs(outV[1] - 0.8F) < 1e-6F &&
+                            outV[2] == 0.0F,
+                        "vec3_normalize 3-4-0");
+
+                const float zeroV[3] = {0.0F, 0.0F, 0.0F};
+                Require(mem.WriteBytes(kBase + 0x4320U, std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t*>(zeroV), sizeof(zeroV))), "write zero");
+                s.R[0] = kBase + 0x4320U;
+                s.R[14] = kLr;
+                (void)callThumbLeaf(&sm3dl_fast_vec3_normalize_entry, gs, s, bud);
+                std::memcpy(&lenOut, &gs.vfp[0], sizeof(float));
+                Require(lenOut == 0.0F, "vec3_normalize zero len");
+            }
+
+            // __cxa_guard_acquire: first init sets guard=1 and returns 1; repeat returns 0.
+            {
+                const uint32_t guardAddr = kBase + 0x4400U;
+                const uint32_t zero = 0U;
+                Require(mem.WriteBytes(guardAddr, std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t*>(&zero), 4U)), "write guard 0");
+                sm3dl::recomp::a32::GuestState gs{};
+                Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                s.R[0] = guardAddr;
+                s.R[14] = kLr;
+                uint32_t bud = 10U;
+                uint64_t fl = callThumbLeaf(&sm3dl_fast_cxa_guard_acquire_entry, gs, s, bud);
+                uint32_t gAfter = 0U;
+                Require(mem.ReadFast<uint32_t>(guardAddr, &gAfter), "read guard");
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                            s.R[0] == 1U && s.R[1] == 1U && gAfter == 1U && bud == 9U,
+                        "cxa_guard_acquire first init");
+                s.R[0] = guardAddr;
+                s.R[14] = kLr;
+                fl = callThumbLeaf(&sm3dl_fast_cxa_guard_acquire_entry, gs, s, bud);
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                            s.R[0] == 0U && s.R[1] == 1U && bud == 8U,
+                        "cxa_guard_acquire initialized fast path");
+            }
+
+            // __aeabi_vec_ctor_nocookie_nodtor and __aeabi_vec_dtor with mock nested loop runner.
+            {
+                static std::vector<uint32_t> visitedElems;
+                static uint32_t failAfterCount = 0U;
+                visitedElems.clear();
+                failAfterCount = 100U;
+                const auto mockRunner = [](void*, void* ctxPtr, void* statePtr,
+                                           uint32_t targetPc, uint32_t stopPc,
+                                           uint32_t* outKind, uint32_t* outPc,
+                                           uint32_t* outDetail) noexcept -> bool {
+                    auto* c = static_cast<Sm3dlNativeGame::Sm3dlWholeAotContext*>(ctxPtr);
+                    auto* st = static_cast<Sm3dlNativeGame::Sm3dlAotArchitecturalState*>(statePtr);
+                    if (c->BlocksRemaining > 0U) {
+                        --c->BlocksRemaining;
+                    }
+                    visitedElems.push_back(st->R[0]);
+                    if (visitedElems.size() == failAfterCount) {
+                        *outKind = static_cast<uint32_t>(Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Svc);
+                        *outPc = targetPc + 4U;
+                        *outDetail = 0x22U;
+                        return true;
+                    }
+                    *outKind = static_cast<uint32_t>(Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned);
+                    *outPc = stopPc;
+                    *outDetail = 0U;
+                    return true;
+                };
+                Sm3dlNativeGame::SetCtrFastNestedLoopRunner(mockRunner);
+                const uint32_t spInit = kBase + 0x4900U;
+                sm3dl::recomp::a32::GuestState gs{};
+                Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                s.R[0] = kBase + 0x4500U;
+                s.R[1] = 0x00123400U;
+                s.R[2] = 16U;
+                s.R[3] = 3U;
+                s.R[4] = 0x11111111U;
+                s.R[13] = spInit;
+                s.R[14] = kLr;
+                uint32_t bud = 20U;
+                uint64_t fl = callThumbLeaf(&sm3dl_fast_aeabi_vec_ctor_entry, gs, s, bud);
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                            s.R[0] == kBase + 0x4500U && s.R[4] == 0x11111111U &&
+                            s.R[13] == spInit && bud == 17U &&
+                            visitedElems.size() == 3U &&
+                            visitedElems[0] == kBase + 0x4500U &&
+                            visitedElems[1] == kBase + 0x4510U &&
+                            visitedElems[2] == kBase + 0x4520U,
+                        "aeabi_vec_ctor full loop");
+
+                visitedElems.clear();
+                s.R[0] = kBase + 0x4500U;
+                s.R[1] = 0x00123500U;
+                s.R[2] = 16U;
+                s.R[3] = 3U;
+                s.R[13] = spInit;
+                s.R[14] = kLr;
+                bud = 20U;
+                fl = callThumbLeaf(&sm3dl_fast_aeabi_vec_dtor_entry, gs, s, bud);
+                Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                            s.R[0] == kBase + 0x44F8U && s.R[13] == spInit && bud == 17U &&
+                            visitedElems.size() == 3U &&
+                            visitedElems[0] == kBase + 0x4520U &&
+                            visitedElems[1] == kBase + 0x4510U &&
+                            visitedElems[2] == kBase + 0x4500U,
+                        "aeabi_vec_dtor reverse loop");
+
+                // Mid-ctor SVC leaves authentic 40-byte Thumb stack frame and lr = pVecCtor+0x16|1.
+                visitedElems.clear();
+                failAfterCount = 2U;
+                s.R[0] = kBase + 0x4500U;
+                s.R[1] = 0x00123400U;
+                s.R[2] = 16U;
+                s.R[3] = 3U;
+                s.R[4] = 0x22222222U;
+                s.R[13] = spInit;
+                s.R[14] = kLr;
+                bud = 20U;
+                fl = callThumbLeaf(&sm3dl_fast_aeabi_vec_ctor_entry, gs, s, bud);
+                uint32_t savedArr = 0U, savedR4 = 0U, savedLr = 0U;
+                Require(mem.ReadFast<uint32_t>(spInit - 36U, &savedArr) &&
+                            mem.ReadFast<uint32_t>(spInit - 20U, &savedR4) &&
+                            mem.ReadFast<uint32_t>(spInit - 4U, &savedLr),
+                        "read ctor thumb stack frame");
+                Require((fl & 0xFFU) == static_cast<uint64_t>(Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Svc) &&
+                            s.R[13] == spInit - 40U && s.R[4] == 1U &&
+                            s.R[5] == kBase + 0x4510U && s.R[14] == ((pVecCtor + 0x16U) | 1U) &&
+                            savedArr == kBase + 0x4500U && savedR4 == 0x22222222U && savedLr == kLr,
+                        "aeabi_vec_ctor mid-loop svc stack frame");
+                Sm3dlNativeGame::SetCtrFastNestedLoopRunner(nullptr);
+            }
+        }
     }
 #endif
 }

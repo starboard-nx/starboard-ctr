@@ -1,5 +1,6 @@
 #include "sm3dl_native_direct_aot.h"
 #include "ctr_fast_libc_hle.h"
+#include "ctr_fast_libc_hle.h"
 #include "ctr_yaz0_hle.h"
 
 #include "sm3dl_native_a32_memory.h"
@@ -452,10 +453,92 @@ const Sm3dlRustAotDispatchEntryV1 *FindRustDispatchEntry(
   return entry;
 }
 
+constexpr size_t kMaxRustAotThumbFastEntries = 8U;
+std::array<RustAotThumbFastEntry, kMaxRustAotThumbFastEntries> gRustAotThumbFastEntries{};
+std::atomic<size_t> gRustAotThumbFastEntryCount{0U};
+thread_local bool gRustAotBlockHooksActive = false;
+
+[[nodiscard]] const void *FindRustAotThumbFastEntry(uint32_t pc) noexcept {
+  if (gRustAotBlockHooksActive) {
+    return nullptr;
+  }
+  const size_t count = gRustAotThumbFastEntryCount.load(std::memory_order_acquire);
+  for (size_t i = 0U; i < count; ++i) {
+    if (gRustAotThumbFastEntries[i].ThumbPc == pc) {
+      return gRustAotThumbFastEntries[i].Execute;
+    }
+  }
+  return nullptr;
+}
+
+bool RustAotRunNestedLoop(void *guestPtr,
+                          void *contextPtr,
+                          void *statePtr,
+                          uint32_t targetPc,
+                          uint32_t stopPc,
+                          uint32_t *outFlowKind,
+                          uint32_t *outFlowPc,
+                          uint32_t *outFlowDetail) noexcept {
+  const Sm3dlRustAotPluginV1 *const plugin = gActiveRustAotPlugin;
+  if (plugin == nullptr || guestPtr == nullptr || contextPtr == nullptr ||
+      statePtr == nullptr || (targetPc & 1U) != 0U) {
+    return false;
+  }
+  const Sm3dlRustAotDispatchEntryV1 *const entry = FindRustDispatchEntry(plugin, targetPc);
+  if (entry == nullptr) {
+    return false;
+  }
+  const Sm3dlResolvedDispatchEntry entryCopy{
+      entry->Pc,
+      entry->OwnerEntry,
+      static_cast<const void *>(plugin->PluginBase + entry->ExecuteOffset),
+  };
+  auto *const guest = static_cast<a32::GuestState *>(guestPtr);
+  auto *const context = static_cast<Sm3dlWholeAotContext *>(contextPtr);
+  auto *const state = static_cast<Sm3dlAotArchitecturalState *>(statePtr);
+  Sm3dlWholeAotFrame nestedFrame(*guest);
+  const Sm3dlWholeAotFlow flow =
+      plugin->RunLoop(&nestedFrame, context, state, targetPc, stopPc, &entryCopy);
+  if (outFlowKind != nullptr) *outFlowKind = static_cast<uint32_t>(flow.Kind);
+  if (outFlowPc != nullptr) *outFlowPc = flow.Pc;
+  if (outFlowDetail != nullptr) *outFlowDetail = flow.Detail;
+  return true;
+}
+
 extern "C" const void *Sm3dlHostRustAotFindEntry(uint32_t pc) noexcept {
   const Sm3dlRustAotPluginV1 *const plugin = gActiveRustAotPlugin;
   if (plugin == nullptr) {
     return nullptr;
+  }
+  if ((pc & 1U) != 0U) [[unlikely]] {
+    const void *const thumbExec = FindRustAotThumbFastEntry(pc);
+    if (thumbExec == nullptr) {
+      return nullptr;
+    }
+    if (plugin->FastEntryCache != nullptr) {
+      const intptr_t delta =
+          reinterpret_cast<intptr_t>(thumbExec) -
+          reinterpret_cast<intptr_t>(plugin->FastEntryCache);
+      if (delta != 0 && (delta & 3) == 0 &&
+          delta >= static_cast<intptr_t>(INT32_MIN) &&
+          delta <= static_cast<intptr_t>(INT32_MAX)) {
+        const uint32_t lo = static_cast<uint32_t>(static_cast<int32_t>(delta));
+        auto *fcache = static_cast<RustDispatchCacheSet *>(plugin->FastEntryCache);
+        RustDispatchCacheSet &fset = fcache[
+            ((pc ^ (pc >> 11U)) >> 2U) & ((1U << kRustDispatchCacheSetBits) - 1U)];
+        const uint64_t f0 = fset.Way[0].load(std::memory_order_relaxed);
+        const uint64_t packed = (static_cast<uint64_t>(pc) << 32U) | lo;
+        if (f0 != packed) {
+          fset.Way[1].store(f0, std::memory_order_relaxed);
+          fset.Way[0].store(packed, std::memory_order_relaxed);
+        }
+      }
+    }
+    thread_local Sm3dlResolvedDispatchEntry tlsThumbResolved{};
+    tlsThumbResolved.Pc = pc;
+    tlsThumbResolved.OwnerEntry = pc;
+    tlsThumbResolved.Execute = thumbExec;
+    return &tlsThumbResolved;
   }
   const Sm3dlRustAotDispatchEntryV1 *const entry = FindRustDispatchEntry(plugin, pc);
   if (entry == nullptr) {
@@ -549,6 +632,13 @@ bool ExecuteRustAotPlugin(
   a32::GuestState observableExitState{};
   bool restoreObservableExitState = false;
   const bool nativeVfp = (plugin->Flags & kSm3dlRustAotFlagNativeVfp) != 0U;
+  struct ScopedBlockHooksFlag {
+    bool Previous = false;
+    explicit ScopedBlockHooksFlag(bool active) noexcept : Previous(gRustAotBlockHooksActive) {
+      gRustAotBlockHooksActive = active;
+    }
+    ~ScopedBlockHooksFlag() { gRustAotBlockHooksActive = Previous; }
+  } blockHooksGuard(blockEntry != nullptr);
   try {
     Sm3dlWholeAotExecutionScope executionScope;
     const uint32_t prevSamplePc = sampleProfile ? *plugin->SamplePc : 0U;
@@ -1021,6 +1111,23 @@ bool ExecuteSm3dlWholeAotFunction(
     return true;
   }
   return false;
+}
+
+void SetRustAotThumbFastEntries(
+    std::span<const RustAotThumbFastEntry> entries) noexcept {
+  gRustAotThumbFastEntryCount.store(0U, std::memory_order_release);
+  size_t count = 0U;
+  for (const RustAotThumbFastEntry &entry : entries) {
+    if (count >= kMaxRustAotThumbFastEntries) {
+      break;
+    }
+    if ((entry.ThumbPc & 1U) == 0U || entry.Execute == nullptr) {
+      continue;
+    }
+    gRustAotThumbFastEntries[count++] = entry;
+  }
+  gRustAotThumbFastEntryCount.store(count, std::memory_order_release);
+  SetCtrFastNestedLoopRunner(count != 0U ? &RustAotRunNestedLoop : nullptr);
 }
 
 } // namespace Sm3dlNativeGame

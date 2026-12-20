@@ -19,6 +19,14 @@ bool Sm3dlWholeAotPluginExecutionActive() noexcept;
 [[noreturn]] void Sm3dlWholeAotPluginObservableExit(
     uint32_t pc, const sm3dl::recomp::a32::GuestState &state);
 
+struct RustAotThumbFastEntry {
+    uint32_t ThumbPc = 0U; // Odd guest PC (base | 1U)
+    const void* Execute = nullptr;
+};
+
+void SetRustAotThumbFastEntries(
+    std::span<const RustAotThumbFastEntry> entries) noexcept;
+
 bool ExecuteSm3dlWholeAotFunction(
     uint32_t pc, sm3dl::recomp::a32::GuestState &state, NativeA32Memory &memory,
     sm3dl::recomp::a32::ExecutionResult *result, Sm3dlWholeAotStats *stats,

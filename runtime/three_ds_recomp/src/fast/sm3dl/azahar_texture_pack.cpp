@@ -1343,7 +1343,9 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     if (compactFormats) {
         const size_t curRgbaBytes = static_cast<size_t>(curW) * curH * 4U;
         const uint8_t* rgbaPtr = decoded != nullptr ? decoded.get() : pixels->data();
-        pixelFormat = ClassifyRgba8CompactFormat(std::span<const uint8_t>(rgbaPtr, curRgbaBytes));
+        const bool alphaOnlyNative = (nativeFormat == 8U || nativeFormat == 11U);
+        pixelFormat = ClassifyRgba8CompactFormat(
+            std::span<const uint8_t>(rgbaPtr, curRgbaBytes), alphaOnlyNative);
         if (pixelFormat != AzaharTexturePixelFormat::Rgba8) {
             compactPixels = std::make_shared<std::vector<uint8_t>>();
             CompactRgba8ToFormat(std::span<const uint8_t>(rgbaPtr, curRgbaBytes), pixelFormat, *compactPixels);
@@ -1622,7 +1624,8 @@ void DownscaleRg8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t*
     }
 }
 
-AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgba8) noexcept {
+AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgba8,
+                                                    bool alphaOnlyNative) noexcept {
     if (rgba8.empty() || (rgba8.size() & 3U) != 0U) {
         return AzaharTexturePixelFormat::Rgba8;
     }
@@ -1631,12 +1634,20 @@ AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgb
     bool allRgbZero = true;
     bool allRgbMax = true;
     bool allAlphaOpaque = true;
+    bool sawVisiblePixel = false;
     for (size_t i = 0U; i < pixelCount; ++i) {
         const uint8_t r = ptr[0];
         const uint8_t g = ptr[1];
         const uint8_t b = ptr[2];
         const uint8_t a = ptr[3];
         ptr += 4U;
+        if (a != 255U) {
+            allAlphaOpaque = false;
+        }
+        if (alphaOnlyNative && a == 0U) {
+            continue;
+        }
+        sawVisiblePixel = true;
         if (r != g || g != b) {
             return AzaharTexturePixelFormat::Rgba8;
         }
@@ -1646,11 +1657,8 @@ AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgb
         if (r != 255U) {
             allRgbMax = false;
         }
-        if (a != 255U) {
-            allAlphaOpaque = false;
-        }
     }
-    if (allRgbZero) {
+    if (!sawVisiblePixel || allRgbZero) {
         return AzaharTexturePixelFormat::R8Alpha;
     }
     if (allRgbMax) {
