@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace Sm3dlNativeGame {
@@ -126,5 +127,29 @@ bool GenerateSm3dlPicaParametricBaseFragmentShader(
     bool fragmentLighting, bool integerTexture0,
     Sm3dlPicaGeneratedFragmentShader& shader, std::string* error = nullptr,
     bool procTex = true, bool lightingUsesLuts = true);
+
+// Cached immutable template for one of the 128 structural parametric fragment
+// variants (7 boolean flags: fragmentLighting, lightingUsesLuts,
+// integerTexture0, procTexEnabled, shadowOutput, rasterDepth, fastMath).
+struct Sm3dlPicaParametricFragmentTemplate {
+    bool Valid = false;
+    std::shared_ptr<const std::string> Source;
+    Sm3dl::Renderer::PicaShaderSourceIdentity Identity{};
+    Sm3dl::Renderer::PicaShaderHookLayout BaseHooks{};
+};
+
+// Builds or reuses a cached parametric fragment program template for the draw,
+// returning shared Source + SourceIdentity + draw-specific StateKey and Hooks
+// without regenerating or rehashing GLSL text or populating unused uniforms.
+bool BuildSm3dlPicaParametricFragmentShaderCached(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    std::array<Sm3dlPicaParametricFragmentTemplate, 128>& templateCache,
+    uint64_t& outStateKey,
+    std::shared_ptr<const std::string>& outSource,
+    Sm3dl::Renderer::PicaShaderSourceIdentity& outIdentity,
+    Sm3dl::Renderer::PicaShaderHookLayout& outHooks,
+    std::string* error = nullptr,
+    Sm3dlPicaShaderBuildPurpose purpose = Sm3dlPicaShaderBuildPurpose::RuntimeDraw);
 
 } // namespace Sm3dlNativeGame

@@ -166,6 +166,18 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_set_mtx34_fast_c(
 Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_set_mtx44_fast_c(
     Sm3dlNativeGame::Sm3dlWholeAotContext* context,
     Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_gr_make_padding_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_gr_make_jump_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_gr_jump_helper_put_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_gr_uniform_load_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
 
 #if defined(__aarch64__) && defined(__ELF__)
 void sm3dl_fast_yaz0_decomp_entry() noexcept;
@@ -196,6 +208,10 @@ void sm3dl_fast_mtx34_mult_entry() noexcept;
 void sm3dl_fast_mtx44_copy_entry() noexcept;
 void sm3dl_fast_set_mtx34_entry() noexcept;
 void sm3dl_fast_set_mtx44_entry() noexcept;
+void sm3dl_fast_gr_make_padding_entry() noexcept;
+void sm3dl_fast_gr_make_jump_entry() noexcept;
+void sm3dl_fast_gr_jump_helper_put_entry() noexcept;
+void sm3dl_fast_gr_uniform_load_entry() noexcept;
 #endif
 
 } // extern "C"

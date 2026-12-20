@@ -1,4 +1,5 @@
 #include "sm3dl_native_pica_fragment_shader_gen.h"
+#include "sm3dl_native_pica_source_builder.h"
 #include "sm3dl_native_pica_tev_expressions.h"
 #include "sm3dl_native_pica_proctex.h"
 #include "fast/backends/pica_ab_cycle.h"
@@ -413,9 +414,71 @@ bool InputMaskReferencesSource(
     return false;
 }
 
-size_t StreamOffset(std::ostringstream& stream) {
-    return static_cast<size_t>(
-        static_cast<std::streamoff>(stream.tellp()));
+size_t StreamOffset(const PicaShaderSourceBuilder& stream) noexcept {
+    return stream.Offset();
+}
+
+bool IsSourceSupported(uint8_t source, const Sm3dlPicaDecodedDrawState& state) noexcept {
+    switch (source) {
+    case 0x0:
+    case 0x1:
+    case 0x2:
+    case 0x6:
+    case 0xD:
+    case 0xE:
+    case 0xF:
+        return true;
+    case 0x3:
+    case 0x4:
+    case 0x5: {
+        const size_t texture = source - 0x3U;
+        if (texture >= state.Textures.size()) {
+            return false;
+        }
+        if (!state.Textures[texture].Enabled) {
+            return true;
+        }
+        if (texture == 0U && state.Textures[0].Type != 0U &&
+            state.Textures[0].Type != 2U && state.Textures[0].Type != 3U &&
+            state.Textures[0].Type < 5U) {
+            return false;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+bool IsColorModifierSupported(uint8_t modifier) noexcept {
+    return modifier < 16U && ((0x333FU >> modifier) & 1U) != 0U;
+}
+
+bool IsAlphaModifierSupported(uint8_t modifier) noexcept {
+    return modifier <= 7U;
+}
+
+bool IsColorOperationSupported(uint8_t operation) noexcept {
+    return operation <= 9U;
+}
+
+bool IsAlphaOperationSupported(uint8_t operation) noexcept {
+    return operation <= 9U && operation != 6U && operation != 7U;
+}
+
+bool IsTextureUnitSupported(size_t texture, const Sm3dlPicaDecodedDrawState& state) noexcept {
+    if (texture >= state.Textures.size()) {
+        return false;
+    }
+    if (!state.Textures[texture].Enabled) {
+        return true;
+    }
+    if (texture == 0U && state.Textures[0].Type != 0U &&
+        state.Textures[0].Type != 2U && state.Textures[0].Type != 3U &&
+        state.Textures[0].Type < 5U) {
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -764,7 +827,7 @@ bool GenerateSm3dlPicaFragmentShader(
                             : "PICA fog mode is invalid");
         return false;
     }
-    std::ostringstream source;
+    PicaShaderSourceBuilder source(parametric ? 28672U : 12288U);
     auto& hooks = shader.Hooks;
     hooks.SchemaVersion =
         Sm3dl::Renderer::kPicaShaderHookSchemaVersion;
@@ -914,97 +977,150 @@ bool GenerateSm3dlPicaFragmentShader(
 
     bool supported = true;
     std::array<SpecializedStagePlan, 6> stages{};
-    for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
-        auto& sp = stages[stage];
-        const uint16_t base = kTevStageRegisters[stage];
-        const uint32_t sources = packet.Registers[base];
-        const uint32_t modifiers = packet.Registers[base + 1U];
-        const uint32_t operations = packet.Registers[base + 2U];
-        const uint32_t scales = packet.Registers[base + 4U];
-        sp.ColorSources = {
-            static_cast<uint8_t>(sources & 0xFU),
-            static_cast<uint8_t>((sources >> 4U) & 0xFU),
-            static_cast<uint8_t>((sources >> 8U) & 0xFU)};
-        sp.AlphaSources = {
-            static_cast<uint8_t>((sources >> 16U) & 0xFU),
-            static_cast<uint8_t>((sources >> 20U) & 0xFU),
-            static_cast<uint8_t>((sources >> 24U) & 0xFU)};
-        if (stage == 0U) {
-            for (size_t input = 0; input < 2U; ++input) {
-                if (sp.ColorSources[input] == 0xFU) {
-                    sp.ColorSources[input] = sp.ColorSources[2];
-                }
-                if (sp.AlphaSources[input] == 0xFU) {
-                    sp.AlphaSources[input] = sp.AlphaSources[2];
+    if (parametric) {
+        for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
+            const uint16_t base = kTevStageRegisters[stage];
+            const uint32_t sources = packet.Registers[base];
+            const uint32_t modifiers = packet.Registers[base + 1U];
+            const uint32_t operations = packet.Registers[base + 2U];
+            std::array<uint8_t, 3> colorSources = {
+                static_cast<uint8_t>(sources & 0xFU),
+                static_cast<uint8_t>((sources >> 4U) & 0xFU),
+                static_cast<uint8_t>((sources >> 8U) & 0xFU)};
+            std::array<uint8_t, 3> alphaSources = {
+                static_cast<uint8_t>((sources >> 16U) & 0xFU),
+                static_cast<uint8_t>((sources >> 20U) & 0xFU),
+                static_cast<uint8_t>((sources >> 24U) & 0xFU)};
+            if (stage == 0U) {
+                for (size_t input = 0; input < 2U; ++input) {
+                    if (colorSources[input] == 0xFU) colorSources[input] = colorSources[2];
+                    if (alphaSources[input] == 0xFU) alphaSources[input] = alphaSources[2];
                 }
             }
+            for (size_t input = 0; input < 3U; ++input) {
+                const uint8_t colorMod = static_cast<uint8_t>((modifiers >> (input * 4U)) & 0xFU);
+                const uint8_t alphaMod = static_cast<uint8_t>((modifiers >> (12U + input * 4U)) & 7U);
+                if (!IsSourceSupported(colorSources[input], state) ||
+                    !IsSourceSupported(alphaSources[input], state) ||
+                    !IsColorModifierSupported(colorMod) ||
+                    !IsAlphaModifierSupported(alphaMod)) {
+                    supported = false;
+                }
+            }
+            const uint8_t colorOp = static_cast<uint8_t>(operations & 0xFU);
+            const uint8_t colorMask = TevOperationInputMask(colorOp);
+            hooks.SampledTextureMask |= SampledTextureMask(colorSources, colorMask, state);
+            const uint8_t alphaOp = static_cast<uint8_t>((operations >> 16U) & 0xFU);
+            const uint8_t alphaMask = colorOp == 7U ? 0U : TevOperationInputMask(alphaOp);
+            if (colorOp != 7U) {
+                hooks.SampledTextureMask |= SampledTextureMask(alphaSources, alphaMask, state);
+            }
+            if (InputMaskReferencesSource(colorSources, colorMask, 0U) ||
+                InputMaskReferencesSource(alphaSources, alphaMask, 0U)) {
+                hooks.Semantics |= Sm3dl::Renderer::PicaShaderSemantic::PrimaryColorConsumed;
+            }
+            if (InputMaskReferencesSource(colorSources, colorMask, 2U) ||
+                InputMaskReferencesSource(alphaSources, alphaMask, 2U)) {
+                hooks.Semantics |= Sm3dl::Renderer::PicaShaderSemantic::SecondaryFragmentColorConsumed;
+            }
+            if (!IsColorOperationSupported(colorOp) ||
+                (colorOp != 7U && !IsAlphaOperationSupported(alphaOp))) {
+                supported = false;
+            }
         }
-        std::array<std::string, 3> colorValues;
-        std::array<std::string, 3> alphaValues;
-        for (size_t input = 0; input < 3U; ++input) {
-            sp.ColorModifiers[input] =
-                static_cast<uint8_t>((modifiers >> (input * 4U)) & 0xFU);
-            sp.AlphaModifiers[input] =
-                static_cast<uint8_t>((modifiers >> (12U + input * 4U)) & 7U);
-            const auto colorSource = SourceExpression(
-                sp.ColorSources[input], stage, state, procTexEnabled,
-                supported, !parametric);
-            const auto alphaSource = SourceExpression(
-                sp.AlphaSources[input], stage, state, procTexEnabled,
-                supported, !parametric);
-            colorValues[input] = ColorModifier(
-                colorSource, sp.ColorModifiers[input], supported);
-            alphaValues[input] = AlphaModifier(
-                alphaSource, sp.AlphaModifiers[input], supported);
-        }
-        sp.ColorOperation = static_cast<uint8_t>(operations & 0xFU);
-        sp.ColorInputMask = TevOperationInputMask(sp.ColorOperation);
-        hooks.SampledTextureMask |= SampledTextureMask(
-            sp.ColorSources, sp.ColorInputMask, state);
-        sp.AlphaOperation =
-            static_cast<uint8_t>((operations >> 16U) & 0xFU);
-        sp.AlphaInputMask = sp.ColorOperation == 7U
-            ? 0U
-            : TevOperationInputMask(sp.AlphaOperation);
-        if (sp.ColorOperation != 7U) {
+    } else {
+        for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
+            auto& sp = stages[stage];
+            const uint16_t base = kTevStageRegisters[stage];
+            const uint32_t sources = packet.Registers[base];
+            const uint32_t modifiers = packet.Registers[base + 1U];
+            const uint32_t operations = packet.Registers[base + 2U];
+            const uint32_t scales = packet.Registers[base + 4U];
+            sp.ColorSources = {
+                static_cast<uint8_t>(sources & 0xFU),
+                static_cast<uint8_t>((sources >> 4U) & 0xFU),
+                static_cast<uint8_t>((sources >> 8U) & 0xFU)};
+            sp.AlphaSources = {
+                static_cast<uint8_t>((sources >> 16U) & 0xFU),
+                static_cast<uint8_t>((sources >> 20U) & 0xFU),
+                static_cast<uint8_t>((sources >> 24U) & 0xFU)};
+            if (stage == 0U) {
+                for (size_t input = 0; input < 2U; ++input) {
+                    if (sp.ColorSources[input] == 0xFU) {
+                        sp.ColorSources[input] = sp.ColorSources[2];
+                    }
+                    if (sp.AlphaSources[input] == 0xFU) {
+                        sp.AlphaSources[input] = sp.AlphaSources[2];
+                    }
+                }
+            }
+            std::array<std::string, 3> colorValues;
+            std::array<std::string, 3> alphaValues;
+            for (size_t input = 0; input < 3U; ++input) {
+                sp.ColorModifiers[input] =
+                    static_cast<uint8_t>((modifiers >> (input * 4U)) & 0xFU);
+                sp.AlphaModifiers[input] =
+                    static_cast<uint8_t>((modifiers >> (12U + input * 4U)) & 7U);
+                const auto colorSource = SourceExpression(
+                    sp.ColorSources[input], stage, state, procTexEnabled,
+                    supported, true);
+                const auto alphaSource = SourceExpression(
+                    sp.AlphaSources[input], stage, state, procTexEnabled,
+                    supported, true);
+                colorValues[input] = ColorModifier(
+                    colorSource, sp.ColorModifiers[input], supported);
+                alphaValues[input] = AlphaModifier(
+                    alphaSource, sp.AlphaModifiers[input], supported);
+            }
+            sp.ColorOperation = static_cast<uint8_t>(operations & 0xFU);
+            sp.ColorInputMask = TevOperationInputMask(sp.ColorOperation);
             hooks.SampledTextureMask |= SampledTextureMask(
-                sp.AlphaSources, sp.AlphaInputMask, state);
+                sp.ColorSources, sp.ColorInputMask, state);
+            sp.AlphaOperation =
+                static_cast<uint8_t>((operations >> 16U) & 0xFU);
+            sp.AlphaInputMask = sp.ColorOperation == 7U
+                ? 0U
+                : TevOperationInputMask(sp.AlphaOperation);
+            if (sp.ColorOperation != 7U) {
+                hooks.SampledTextureMask |= SampledTextureMask(
+                    sp.AlphaSources, sp.AlphaInputMask, state);
+            }
+            if (InputMaskReferencesSource(sp.ColorSources, sp.ColorInputMask, 0U) ||
+                InputMaskReferencesSource(sp.AlphaSources, sp.AlphaInputMask, 0U)) {
+                hooks.Semantics |=
+                    Sm3dl::Renderer::PicaShaderSemantic::PrimaryColorConsumed;
+            }
+            if (InputMaskReferencesSource(sp.ColorSources, sp.ColorInputMask, 2U) ||
+                InputMaskReferencesSource(sp.AlphaSources, sp.AlphaInputMask, 2U)) {
+                hooks.Semantics |=
+                    Sm3dl::Renderer::PicaShaderSemantic::SecondaryFragmentColorConsumed;
+            }
+            sp.ColorResult = ColorOperation(
+                sp.ColorOperation, colorValues[0], colorValues[1], colorValues[2],
+                supported);
+            sp.AlphaResult =
+                sp.ColorOperation == 7U
+                    ? "color_output_" + std::to_string(stage) + ".r"
+                    : AlphaOperation(sp.AlphaOperation,
+                                     alphaValues[0], alphaValues[1], alphaValues[2],
+                                     supported);
+            const uint32_t colorScaleBits = scales & 3U;
+            const uint32_t alphaScaleBits = (scales >> 16U) & 3U;
+            sp.ColorScale = colorScaleBits < 3U ? 1U << colorScaleBits : 1U;
+            sp.AlphaScale = alphaScaleBits < 3U ? 1U << alphaScaleBits : 1U;
+            sp.RawWriteBufRgb =
+                stage < 4U && (packet.Registers[0x0E0U] & (1U << (8U + stage))) != 0U;
+            sp.RawWriteBufAlpha =
+                stage < 4U && (packet.Registers[0x0E0U] & (1U << (12U + stage))) != 0U;
+            sp.PassThroughRgb =
+                stage >= 1U && sp.ColorOperation == 0U &&
+                sp.ColorSources[0] == 0xFU && sp.ColorModifiers[0] == 0U &&
+                sp.ColorScale == 1U;
+            sp.PassThroughAlpha =
+                stage >= 1U && sp.ColorOperation != 7U && sp.AlphaOperation == 0U &&
+                sp.AlphaSources[0] == 0xFU && sp.AlphaModifiers[0] == 0U &&
+                sp.AlphaScale == 1U;
         }
-        if (InputMaskReferencesSource(sp.ColorSources, sp.ColorInputMask, 0U) ||
-            InputMaskReferencesSource(sp.AlphaSources, sp.AlphaInputMask, 0U)) {
-            hooks.Semantics |=
-                Sm3dl::Renderer::PicaShaderSemantic::PrimaryColorConsumed;
-        }
-        if (InputMaskReferencesSource(sp.ColorSources, sp.ColorInputMask, 2U) ||
-            InputMaskReferencesSource(sp.AlphaSources, sp.AlphaInputMask, 2U)) {
-            hooks.Semantics |=
-                Sm3dl::Renderer::PicaShaderSemantic::SecondaryFragmentColorConsumed;
-        }
-        sp.ColorResult = ColorOperation(
-            sp.ColorOperation, colorValues[0], colorValues[1], colorValues[2],
-            supported);
-        sp.AlphaResult =
-            sp.ColorOperation == 7U
-                ? "color_output_" + std::to_string(stage) + ".r"
-                : AlphaOperation(sp.AlphaOperation,
-                                 alphaValues[0], alphaValues[1], alphaValues[2],
-                                 supported);
-        const uint32_t colorScaleBits = scales & 3U;
-        const uint32_t alphaScaleBits = (scales >> 16U) & 3U;
-        sp.ColorScale = colorScaleBits < 3U ? 1U << colorScaleBits : 1U;
-        sp.AlphaScale = alphaScaleBits < 3U ? 1U << alphaScaleBits : 1U;
-        sp.RawWriteBufRgb =
-            stage < 4U && (packet.Registers[0x0E0U] & (1U << (8U + stage))) != 0U;
-        sp.RawWriteBufAlpha =
-            stage < 4U && (packet.Registers[0x0E0U] & (1U << (12U + stage))) != 0U;
-        sp.PassThroughRgb =
-            stage >= 1U && sp.ColorOperation == 0U &&
-            sp.ColorSources[0] == 0xFU && sp.ColorModifiers[0] == 0U &&
-            sp.ColorScale == 1U;
-        sp.PassThroughAlpha =
-            stage >= 1U && sp.ColorOperation != 7U && sp.AlphaOperation == 0U &&
-            sp.AlphaSources[0] == 0xFU && sp.AlphaModifiers[0] == 0U &&
-            sp.AlphaScale == 1U;
     }
     if (!supported) {
         SetError(error, DescribeUnsupportedTev(packet, state));
@@ -1401,7 +1517,7 @@ bool GenerateSm3dlPicaFragmentShader(
         uniformGuard.Populated = true;
     }
     shader.StateKey = ComputeSm3dlPicaFragmentShaderStateKey(packet, state, mode);
-    shader.Source = source.str();
+    shader.Source = source.Take();
     shader.SourceIdentity =
         Sm3dl::Renderer::IdentifyPicaShaderSource(shader.Source);
     hooks.SourceSize = shader.Source.size();
@@ -1425,6 +1541,204 @@ bool GenerateSm3dlPicaParametricBaseFragmentShader(
     return GenerateSm3dlPicaFragmentShader(*packet, state, shader, error,
                                            Sm3dlPicaShaderBuildPurpose::OfflineSource,
                                            Sm3dlPicaTevMode::Parametric);
+}
+
+bool BuildSm3dlPicaParametricFragmentShaderCached(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    std::array<Sm3dlPicaParametricFragmentTemplate, 128>& templateCache,
+    uint64_t& outStateKey,
+    std::shared_ptr<const std::string>& outSource,
+    Sm3dl::Renderer::PicaShaderSourceIdentity& outIdentity,
+    Sm3dl::Renderer::PicaShaderHookLayout& outHooks,
+    std::string* error,
+    Sm3dlPicaShaderBuildPurpose purpose) {
+    outStateKey = 0U;
+    outSource.reset();
+    outIdentity = {};
+    outHooks = {};
+
+    Fast::Renderer3ds::PicaTevProgram program(
+        Fast::Renderer3ds::PicaUninitializedTag{});
+    if (Fast::Renderer3ds::DecodePicaTevProgram(packet.Registers, program) !=
+        Fast::Renderer3ds::PicaTevDecodeError::None) {
+        SetError(error, DescribeUnsupportedTev(packet, state));
+        return false;
+    }
+    const auto& lighting =
+        Fast::Sm3dl::DecodePicaFragmentLighting(packet.Registers);
+    const bool procTexEnabled =
+        (packet.Registers[0x080U] & (1U << 10U)) != 0U;
+    const bool shadowProcTexReferenced =
+        lighting.Enabled && lighting.ShadowFactorEnabled &&
+        lighting.ShadowTextureUnit == 3U;
+    const bool procTexReferenced =
+        Sm3dlPicaReferencesProceduralTexture(packet) ||
+        shadowProcTexReferenced;
+    if (procTexReferenced && procTexEnabled &&
+        !Sm3dlPicaProceduralTextureConfigurationSupported(packet)) {
+        SetError(error, "invalid native procedural texture configuration");
+        return false;
+    }
+    if (lighting.Enabled &&
+        lighting.BumpMode != Fast::Sm3dl::PicaLightingBumpMode::None &&
+        !IsTextureUnitSupported(lighting.BumpTextureUnit, state)) {
+        SetError(error, "PICA fragment-lighting bump texture type is not supported");
+        return false;
+    }
+    if (lighting.Enabled && lighting.ShadowFactorEnabled &&
+        lighting.ShadowTextureUnit < 3U &&
+        !IsTextureUnitSupported(lighting.ShadowTextureUnit, state)) {
+        SetError(error, "PICA fragment-lighting shadow texture type is not supported");
+        return false;
+    }
+    if (!Sm3dlPicaFragmentLightingConfigurationSupported(packet, error, purpose)) {
+        return false;
+    }
+    const uint32_t fogMode = packet.Registers[0x0E0U] & 7U;
+    if (fogMode != 0U && fogMode != 5U) {
+        SetError(error, fogMode == 7U
+                            ? "PICA gas fragment shader path is not connected"
+                            : "PICA fog mode is invalid");
+        return false;
+    }
+
+    const bool fragmentLighting = Sm3dlPicaFragmentLightingEnabled(packet);
+    const bool lightingUsesLuts =
+        fragmentLighting && Sm3dlPicaFragmentLightingUsesLuts(packet);
+    const bool integerTexture0 =
+        state.Textures[0].Type == 2U && state.Textures[0].Enabled;
+    const bool shadowOutput = state.OutputMerger.FragmentOperationMode == 3U;
+    const bool rasterDepth =
+        Sm3dlPicaFragmentDepthIsRasterDepth(state, Sm3dlPicaTevMode::Parametric);
+    const bool fastMath = TevExpressions::FragmentFastMath();
+
+    uint8_t sampledTextureMask = 0U;
+    Sm3dl::Renderer::PicaShaderSemantic drawSemantics =
+        Sm3dl::Renderer::PicaShaderSemantic::None;
+    bool supported = true;
+    for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
+        const uint16_t base = kTevStageRegisters[stage];
+        const uint32_t sources = packet.Registers[base];
+        const uint32_t modifiers = packet.Registers[base + 1U];
+        const uint32_t operations = packet.Registers[base + 2U];
+        std::array<uint8_t, 3> colorSources = {
+            static_cast<uint8_t>(sources & 0xFU),
+            static_cast<uint8_t>((sources >> 4U) & 0xFU),
+            static_cast<uint8_t>((sources >> 8U) & 0xFU)};
+        std::array<uint8_t, 3> alphaSources = {
+            static_cast<uint8_t>((sources >> 16U) & 0xFU),
+            static_cast<uint8_t>((sources >> 20U) & 0xFU),
+            static_cast<uint8_t>((sources >> 24U) & 0xFU)};
+        if (stage == 0U) {
+            for (size_t input = 0; input < 2U; ++input) {
+                if (colorSources[input] == 0xFU) colorSources[input] = colorSources[2];
+                if (alphaSources[input] == 0xFU) alphaSources[input] = alphaSources[2];
+            }
+        }
+        for (size_t input = 0; input < 3U; ++input) {
+            const uint8_t colorMod = static_cast<uint8_t>((modifiers >> (input * 4U)) & 0xFU);
+            const uint8_t alphaMod = static_cast<uint8_t>((modifiers >> (12U + input * 4U)) & 7U);
+            if (!IsSourceSupported(colorSources[input], state) ||
+                !IsSourceSupported(alphaSources[input], state) ||
+                !IsColorModifierSupported(colorMod) ||
+                !IsAlphaModifierSupported(alphaMod)) {
+                supported = false;
+            }
+        }
+        const uint8_t colorOp = static_cast<uint8_t>(operations & 0xFU);
+        const uint8_t colorMask = TevOperationInputMask(colorOp);
+        sampledTextureMask |= SampledTextureMask(colorSources, colorMask, state);
+        const uint8_t alphaOp = static_cast<uint8_t>((operations >> 16U) & 0xFU);
+        const uint8_t alphaMask = colorOp == 7U ? 0U : TevOperationInputMask(alphaOp);
+        if (colorOp != 7U) {
+            sampledTextureMask |= SampledTextureMask(alphaSources, alphaMask, state);
+        }
+        if (InputMaskReferencesSource(colorSources, colorMask, 0U) ||
+            InputMaskReferencesSource(alphaSources, alphaMask, 0U)) {
+            drawSemantics |= Sm3dl::Renderer::PicaShaderSemantic::PrimaryColorConsumed;
+        }
+        if (InputMaskReferencesSource(colorSources, colorMask, 2U) ||
+            InputMaskReferencesSource(alphaSources, alphaMask, 2U)) {
+            drawSemantics |= Sm3dl::Renderer::PicaShaderSemantic::SecondaryFragmentColorConsumed;
+        }
+        if (!IsColorOperationSupported(colorOp) ||
+            (colorOp != 7U && !IsAlphaOperationSupported(alphaOp))) {
+            supported = false;
+        }
+    }
+    if (!supported) {
+        SetError(error, DescribeUnsupportedTev(packet, state));
+        return false;
+    }
+
+    if (fragmentLighting) {
+        if (lighting.BumpMode != Fast::Sm3dl::PicaLightingBumpMode::None &&
+            lighting.BumpTextureUnit < outHooks.TextureSamples.size() &&
+            state.Textures[lighting.BumpTextureUnit].Enabled) {
+            sampledTextureMask |= static_cast<uint8_t>(1U << lighting.BumpTextureUnit);
+        }
+        if (lighting.ShadowFactorEnabled &&
+            lighting.ShadowTextureUnit < outHooks.TextureSamples.size() &&
+            state.Textures[lighting.ShadowTextureUnit].Enabled &&
+            !(lighting.ShadowTextureUnit == 0U && state.Textures[0].Type >= 5U)) {
+            sampledTextureMask |= static_cast<uint8_t>(1U << lighting.ShadowTextureUnit);
+        }
+    }
+
+    const uint32_t variantKey =
+        (fragmentLighting ? 1U : 0U) |
+        (lightingUsesLuts ? 2U : 0U) |
+        (integerTexture0 ? 4U : 0U) |
+        (procTexEnabled ? 8U : 0U) |
+        (shadowOutput ? 16U : 0U) |
+        (rasterDepth ? 32U : 0U) |
+        (fastMath ? 64U : 0U);
+
+    auto& tmpl = templateCache[variantKey];
+    if (!tmpl.Valid) {
+        Sm3dlPicaGeneratedFragmentShader generated(Sm3dlPicaUninitializedTag{});
+        if (!GenerateSm3dlPicaFragmentShader(
+                packet, state, generated, error,
+                Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                Sm3dlPicaTevMode::Parametric)) {
+            return false;
+        }
+        tmpl.Source = std::make_shared<const std::string>(std::move(generated.Source));
+        tmpl.Identity = generated.SourceIdentity;
+        tmpl.BaseHooks = generated.Hooks;
+        tmpl.BaseHooks.SampledTextureMask = 0U;
+        tmpl.BaseHooks.TextureSamples = {};
+        const uint32_t clearBits =
+            static_cast<uint32_t>(Sm3dl::Renderer::PicaShaderSemantic::PrimaryColorConsumed) |
+            static_cast<uint32_t>(Sm3dl::Renderer::PicaShaderSemantic::SecondaryFragmentColorConsumed);
+        tmpl.BaseHooks.Semantics = static_cast<Sm3dl::Renderer::PicaShaderSemantic>(
+            static_cast<uint32_t>(tmpl.BaseHooks.Semantics) & ~clearBits);
+        tmpl.Valid = true;
+    }
+
+    outStateKey = ComputeSm3dlPicaFragmentShaderStateKey(
+        packet, state, Sm3dlPicaTevMode::Parametric);
+    outSource = tmpl.Source;
+    outIdentity = tmpl.Identity;
+    outHooks = tmpl.BaseHooks;
+    outHooks.Semantics |= drawSemantics;
+    outHooks.SampledTextureMask = sampledTextureMask;
+    for (uint8_t texture = 0U; texture < outHooks.TextureSamples.size(); ++texture) {
+        if (!outHooks.SamplesTexture(texture)) {
+            continue;
+        }
+        auto& sample = outHooks.TextureSamples[texture];
+        sample.Coordinate =
+            texture == 2U && state.Texture2UsesCoordinate1 ? 1U : texture;
+        sample.Operation =
+            texture == 0U && state.Textures[texture].Type == 2U
+                ? Sm3dl::Renderer::PicaTextureCoordinateOperation::Shadow2DNative
+            : texture == 0U && state.Textures[texture].Type == 3U
+                ? Sm3dl::Renderer::PicaTextureCoordinateOperation::ProjectedNativeVFlip
+                : Sm3dl::Renderer::PicaTextureCoordinateOperation::NativeVFlip;
+    }
+    return true;
 }
 
 } // namespace Sm3dlNativeGame

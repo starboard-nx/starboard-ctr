@@ -73,6 +73,10 @@ struct CtrFastLibcFunctions {
     CtrFastPcList Mtx44CopyPcs{};          // MTX44Copy(dst, src)
     CtrFastPcList SetMtx34Pcs{};           // PICA 3x4 uniform command writer (cmd, mtx, hdr)
     CtrFastPcList SetMtx44Pcs{};           // PICA 4x4 uniform command writer (cmd, mtx, hdr)
+    CtrFastPcList GrMakePaddingCmdPcs{};   // CTR graphics command-buffer 16B alignment padding
+    CtrFastPcList GrMakeJumpCmdPcs{};      // CTR graphics command-buffer jump packet writer
+    CtrFastPcList GrJumpHelperPutPcs{};    // CTR graphics command-buffer jump helper Put
+    CtrFastPcList GrUniformMakeLoadCmdPcs{}; // CTR graphics shader float-uniform burst writer
 
     [[nodiscard]] bool Any() const noexcept {
         return MemcpyPc != 0U || MemcpyV6Pc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
@@ -83,7 +87,9 @@ struct CtrFastLibcFunctions {
                SeadRandomU32Pc != 0U || GetPhysicalAddressPcs.Any() ||
                Vec3AddPcs.Any() || Vec3SubPcs.Any() || Vec3MulPcs.Any() || Vec3DivPcs.Any() ||
                Mtx34MultVecPcs.Any() || Mtx33MultVecPcs.Any() || Mtx34MultVecSrPcs.Any() ||
-               Mtx34MultPcs.Any() || Mtx44CopyPcs.Any() || SetMtx34Pcs.Any() || SetMtx44Pcs.Any();
+               Mtx34MultPcs.Any() || Mtx44CopyPcs.Any() || SetMtx34Pcs.Any() || SetMtx44Pcs.Any() ||
+               GrMakePaddingCmdPcs.Any() || GrMakeJumpCmdPcs.Any() ||
+               GrJumpHelperPutPcs.Any() || GrUniformMakeLoadCmdPcs.Any();
     }
 
     [[nodiscard]] size_t Count() const noexcept {
@@ -118,6 +124,10 @@ struct CtrFastLibcFunctions {
         n += Mtx44CopyPcs.Count;
         n += SetMtx34Pcs.Count;
         n += SetMtx44Pcs.Count;
+        n += GrMakePaddingCmdPcs.Count;
+        n += GrMakeJumpCmdPcs.Count;
+        n += GrJumpHelperPutPcs.Count;
+        n += GrUniformMakeLoadCmdPcs.Count;
         return n;
     }
 };
@@ -538,7 +548,31 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             out.SetMtx44Pcs.Add(pc);
             continue;
         }
+
+        // Standard CTR SDK command-buffer 16-byte padding writer (19 words).
+        if (w0 == 0xE311000FU && i + 19U <= nWords &&
+            W(i + 1U) == 0x0A00000FU && W(i + 2U) == 0xE1A01E01U &&
+            W(i + 3U) == 0xE1A01F21U && W(i + 4U) == 0xE261C004U &&
+            W(i + 5U) == 0xE35C0000U && W(i + 6U) == 0xDA00000AU &&
+            W(i + 7U) == 0xE2401004U && W(i + 8U) == 0xE31C0001U &&
+            W(i + 9U) == 0xE3A03000U && W(i + 10U) == 0x15A13004U &&
+            W(i + 11U) == 0xE1B020CCU && W(i + 12U) == 0x0A000003U &&
+            W(i + 13U) == 0xE5813004U && W(i + 14U) == 0xE2522001U &&
+            W(i + 15U) == 0xE5A13008U && W(i + 16U) == 0x1AFFFFFBU &&
+            W(i + 17U) == 0xE080010CU && W(i + 18U) == 0xE12FFF1EU) {
+            out.GrMakePaddingCmdPcs.Add(pc);
+            continue;
+        }
     }
+
+    const auto containsPc = [](const CtrFastPcList& list, uint32_t target) noexcept -> bool {
+        for (uint8_t k = 0U; k < list.Count; ++k) {
+            if (list.Pcs[k] == target) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     // Pass 2: RVCT __aeabi_memset (splats r2 & 0xFF and tail-branches to _memset).
     if (out.MemsetPc == 0U && out.MemsetWordsPc != 0U) {
@@ -550,6 +584,98 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
                 if (detail::DecodeArmBranchTarget(pc + 12U, W(i + 3U)) == out.MemsetWordsPc) {
                     out.MemsetPc = pc;
                     break;
+                }
+            }
+        }
+    }
+
+    // Pass 2b: CTR SDK command-buffer jump writer (calls GetPhysicalAddress twice,
+    // writes PICA 0x804F0238 jump packet) and shader float-uniform burst writer
+    // (calls __aeabi_memcpy4, writes PICA 0x000F02C0/0x000F02C1 burst).
+    if (out.GetPhysicalAddressPcs.Any() || out.Memcpy4Pc != 0U) {
+        for (size_t i = 0U; i + 22U <= nWords; ++i) {
+            const uint32_t w0 = W(i);
+            const uint32_t pc = baseAddress + static_cast<uint32_t>(i * 4U);
+
+            if (out.GetPhysicalAddressPcs.Any() && w0 == 0xE59FC04CU &&
+                W(i + 1U) == 0xE1A031A3U && W(i + 2U) == 0xE92D4010U &&
+                W(i + 3U) == 0xE4803004U && W(i + 4U) == 0xE3A03000U &&
+                W(i + 5U) == 0xE480C004U && W(i + 6U) == 0xE5810000U &&
+                W(i + 7U) == 0xE2804004U && W(i + 8U) == 0xE5803000U &&
+                W(i + 9U) == 0xE1A00002U &&
+                (W(i + 10U) & 0xFF000000U) == 0xEB000000U &&
+                W(i + 11U) == 0xE1A001A0U && W(i + 12U) == 0xE4840004U &&
+                W(i + 13U) == 0xE2840008U &&
+                (W(i + 14U) & 0xFF000000U) == 0xEB000000U &&
+                W(i + 15U) == 0xE1A001A0U && W(i + 16U) == 0xE3A01001U &&
+                W(i + 17U) == 0xE1C400F0U && W(i + 18U) == 0xE2844004U &&
+                W(i + 19U) == 0xE2840004U && W(i + 20U) == 0xE8BD8010U &&
+                W(i + 21U) == 0x804F0238U) {
+                const uint32_t t0 = detail::DecodeArmBranchTarget(pc + 40U, W(i + 10U));
+                const uint32_t t1 = detail::DecodeArmBranchTarget(pc + 56U, W(i + 14U));
+                if (containsPc(out.GetPhysicalAddressPcs, t0) &&
+                    containsPc(out.GetPhysicalAddressPcs, t1)) {
+                    out.GrMakeJumpCmdPcs.Add(pc);
+                    continue;
+                }
+            }
+
+            if (out.Memcpy4Pc != 0U && w0 == 0xE92D4070U && i + 31U <= nWords &&
+                W(i + 1U) == 0xE1A00002U && W(i + 2U) == 0xE59F5068U &&
+                W(i + 3U) == 0xE20320FFU && W(i + 4U) == 0xE59D4010U &&
+                W(i + 5U) == 0xE1A0C001U && W(i + 6U) == 0xE3822102U &&
+                W(i + 7U) == 0xE88C0024U && W(i + 8U) == 0xE1A02104U &&
+                W(i + 9U) == 0xE18539C5U && W(i + 10U) == 0xE1A05A02U &&
+                W(i + 11U) == 0xE490C004U && W(i + 12U) == 0xE2811008U &&
+                W(i + 13U) == 0xE2455601U && W(i + 14U) == 0xE1833005U &&
+                W(i + 15U) == 0xE5813004U && W(i + 16U) == 0xE2814008U &&
+                W(i + 17U) == 0xE581C000U && W(i + 18U) == 0xE1A01102U &&
+                W(i + 19U) == 0xE2415004U && W(i + 20U) == 0xE1A01000U &&
+                W(i + 21U) == 0xE1A02005U && W(i + 22U) == 0xE1A00004U &&
+                (W(i + 23U) & 0xFF000000U) == 0xEB000000U &&
+                W(i + 24U) == 0xE3C50003U && W(i + 25U) == 0xE0801004U &&
+                W(i + 26U) == 0xE3A02000U && W(i + 27U) == 0xE2810004U &&
+                W(i + 28U) == 0xE5812000U && W(i + 29U) == 0xE8BD8070U &&
+                W(i + 30U) == 0x000F02C0U) {
+                const uint32_t tMem = detail::DecodeArmBranchTarget(pc + 92U, W(i + 23U));
+                if (tMem == out.Memcpy4Pc) {
+                    out.GrUniformMakeLoadCmdPcs.Add(pc);
+                    continue;
+                }
+            }
+        }
+    }
+
+    // Pass 3: CTR SDK CommandBufferJumpHelper::Put (calls MakePaddingCommand + MakeJumpCommand).
+    if (out.GrMakePaddingCmdPcs.Any() && out.GrMakeJumpCmdPcs.Any()) {
+        for (size_t i = 0U; i + 37U <= nWords; ++i) {
+            if (W(i) == 0xE3510000U && W(i + 1U) == 0x012FFF1EU &&
+                W(i + 2U) == 0xE92D40F8U && W(i + 3U) == 0xE1A05001U &&
+                W(i + 4U) == 0xE1A04000U && W(i + 5U) == 0xE5901008U &&
+                W(i + 6U) == 0xE5900000U && W(i + 7U) == 0xE1A06002U &&
+                W(i + 8U) == 0xE0401001U && W(i + 9U) == 0xE3C11003U &&
+                W(i + 10U) == 0xE2811018U &&
+                (W(i + 11U) & 0xFF000000U) == 0xEB000000U &&
+                W(i + 12U) == 0xE1A03006U && W(i + 13U) == 0xE1A02005U &&
+                W(i + 14U) == 0xE1A0100DU && W(i + 15U) == 0xE5840000U &&
+                (W(i + 16U) & 0xFF000000U) == 0xEB000000U &&
+                W(i + 17U) == 0xE594100CU && W(i + 18U) == 0xE5840000U &&
+                W(i + 19U) == 0xE3510000U && W(i + 20U) == 0x0A000003U &&
+                W(i + 21U) == 0xE5942008U && W(i + 22U) == 0xE0400002U &&
+                W(i + 23U) == 0xE1A001A0U && W(i + 24U) == 0xE5810000U &&
+                W(i + 25U) == 0xE5941010U && W(i + 26U) == 0xE5940000U &&
+                W(i + 27U) == 0xE59D2000U && W(i + 28U) == 0xE3510000U &&
+                W(i + 29U) == 0xE2841008U && W(i + 30U) == 0xE8810005U &&
+                W(i + 31U) == 0x1A000003U && W(i + 32U) == 0xE5941004U &&
+                W(i + 33U) == 0xE0400001U && W(i + 34U) == 0xE3C00003U &&
+                W(i + 35U) == 0xE5840010U && W(i + 36U) == 0xE8BD80F8U) {
+                const uint32_t pc = baseAddress + static_cast<uint32_t>(i * 4U);
+                const uint32_t tPad = detail::DecodeArmBranchTarget(pc + 44U, W(i + 11U));
+                const uint32_t tJmp = detail::DecodeArmBranchTarget(pc + 64U, W(i + 16U));
+                if (containsPc(out.GrMakePaddingCmdPcs, tPad) &&
+                    containsPc(out.GrMakeJumpCmdPcs, tJmp)) {
+                    out.GrJumpHelperPutPcs.Add(pc);
+                    continue;
                 }
             }
         }
@@ -947,6 +1073,248 @@ enum class CtrVec3Op : uint8_t { Add = 0, Sub = 1, Mul = 2, Div = 3 };
             }
         }
     }
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastGrMakePaddingCmd(NativeA32Memory& memory,
+                                                         uint32_t cmdAddr,
+                                                         uint32_t byteSize,
+                                                         uint32_t& outNextCmd,
+                                                         uint32_t& outFaultAddress) noexcept {
+    const uint32_t rem = byteSize & 0xFU;
+    if (rem == 0U) {
+        outNextCmd = cmdAddr;
+        return true;
+    }
+    const uint32_t count = 4U - (rem >> 2U);
+    static constexpr uint32_t kZeros[4] = {0U, 0U, 0U, 0U};
+    if (!memory.WriteWordsFast(cmdAddr, kZeros, count)) {
+        for (uint32_t i = 0U; i < count; ++i) {
+            const uint32_t cur = cmdAddr + i * 4U;
+            if (!memory.WriteFast<uint32_t>(cur, 0U)) {
+                outFaultAddress = cur;
+                return false;
+            }
+        }
+    }
+    outNextCmd = cmdAddr + count * 4U;
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastGrMakeJumpCmd(NativeA32Memory& memory,
+                                                      uint32_t cmdAddr,
+                                                      uint32_t outSizePtrAddr,
+                                                      uint32_t targetCmd,
+                                                      uint32_t targetBytes,
+                                                      uint32_t& outNextCmd,
+                                                      uint32_t& outFaultAddress) noexcept {
+    const uint32_t sizeSlotAddr = cmdAddr + 8U;
+    const uint32_t nextCmd = cmdAddr + 24U;
+    const uint32_t words[6] = {
+        targetBytes >> 3U,
+        0x804F0238U,
+        0U,
+        ExecuteCtrFastGetPhysicalAddress(targetCmd) >> 3U,
+        ExecuteCtrFastGetPhysicalAddress(nextCmd) >> 3U,
+        1U,
+    };
+    const bool overlaps =
+        static_cast<uint32_t>(outSizePtrAddr - (cmdAddr - 3U)) < 27U;
+    if (!overlaps) {
+        if (!memory.WriteWordsFast(cmdAddr, words, 6U)) {
+            for (uint32_t i = 0U; i < 6U; ++i) {
+                const uint32_t cur = cmdAddr + i * 4U;
+                if (!memory.WriteFast<uint32_t>(cur, words[i])) {
+                    outFaultAddress = cur;
+                    return false;
+                }
+            }
+        }
+        if (!memory.WriteFast<uint32_t>(outSizePtrAddr, sizeSlotAddr)) {
+            outFaultAddress = outSizePtrAddr;
+            return false;
+        }
+    } else {
+        for (uint32_t i = 0U; i < 2U; ++i) {
+            if (!memory.WriteFast<uint32_t>(cmdAddr + i * 4U, words[i])) {
+                outFaultAddress = cmdAddr + i * 4U;
+                return false;
+            }
+        }
+        if (!memory.WriteFast<uint32_t>(outSizePtrAddr, sizeSlotAddr)) {
+            outFaultAddress = outSizePtrAddr;
+            return false;
+        }
+        for (uint32_t i = 2U; i < 6U; ++i) {
+            if (!memory.WriteFast<uint32_t>(cmdAddr + i * 4U, words[i])) {
+                outFaultAddress = cmdAddr + i * 4U;
+                return false;
+            }
+        }
+    }
+    outNextCmd = nextCmd;
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastGrJumpHelperPut(NativeA32Memory& memory,
+                                                        uint32_t helperAddr,
+                                                        uint32_t targetCmd,
+                                                        uint32_t targetBytes,
+                                                        uint32_t& outR0,
+                                                        uint32_t& outFaultAddress) noexcept {
+    if (targetCmd == 0U) {
+        outR0 = helperAddr;
+        return true;
+    }
+    uint32_t helper[5]{};
+    if (!memory.ReadWordsFast(helperAddr, helper, 5U)) {
+        for (uint32_t i = 0U; i < 5U; ++i) {
+            const uint32_t cur = helperAddr + i * 4U;
+            if (!memory.ReadFast<uint32_t>(cur, &helper[i])) {
+                outFaultAddress = cur;
+                return false;
+            }
+        }
+    }
+    const uint32_t curPtr = helper[0];
+    const uint32_t secStart = helper[2];
+    const uint32_t padSizeArg = ((curPtr - secStart) & ~3U) + 24U;
+    uint32_t paddedPtr = 0U;
+    if (!ExecuteCtrFastGrMakePaddingCmd(memory, curPtr, padSizeArg, paddedPtr, outFaultAddress)) {
+        return false;
+    }
+    if (!memory.WriteFast<uint32_t>(helperAddr, paddedPtr)) {
+        outFaultAddress = helperAddr;
+        return false;
+    }
+    const uint32_t sizeSlotAddr = paddedPtr + 8U;
+    const uint32_t nextPtr = paddedPtr + 24U;
+    const uint32_t jmpWords[6] = {
+        targetBytes >> 3U,
+        0x804F0238U,
+        0U,
+        ExecuteCtrFastGetPhysicalAddress(targetCmd) >> 3U,
+        ExecuteCtrFastGetPhysicalAddress(nextPtr) >> 3U,
+        1U,
+    };
+    if (!memory.WriteWordsFast(paddedPtr, jmpWords, 6U)) {
+        for (uint32_t i = 0U; i < 6U; ++i) {
+            const uint32_t cur = paddedPtr + i * 4U;
+            if (!memory.WriteFast<uint32_t>(cur, jmpWords[i])) {
+                outFaultAddress = cur;
+                return false;
+            }
+        }
+    }
+    uint32_t prevSizePtr = 0U;
+    if (!memory.ReadFast<uint32_t>(helperAddr + 12U, &prevSizePtr)) {
+        outFaultAddress = helperAddr + 12U;
+        return false;
+    }
+    if (!memory.WriteFast<uint32_t>(helperAddr, nextPtr)) {
+        outFaultAddress = helperAddr;
+        return false;
+    }
+    if (prevSizePtr != 0U) {
+        uint32_t curSecStart = 0U;
+        if (!memory.ReadFast<uint32_t>(helperAddr + 8U, &curSecStart)) {
+            outFaultAddress = helperAddr + 8U;
+            return false;
+        }
+        const uint32_t secWords8 = (nextPtr - curSecStart) >> 3U;
+        if (!memory.WriteFast<uint32_t>(prevSizePtr, secWords8)) {
+            outFaultAddress = prevSizePtr;
+            return false;
+        }
+    }
+    uint32_t firstSecSize = 0U;
+    uint32_t latestCur = 0U;
+    if (!memory.ReadFast<uint32_t>(helperAddr + 16U, &firstSecSize)) {
+        outFaultAddress = helperAddr + 16U;
+        return false;
+    }
+    if (!memory.ReadFast<uint32_t>(helperAddr, &latestCur)) {
+        outFaultAddress = helperAddr;
+        return false;
+    }
+    const uint32_t secPair[2] = {latestCur, sizeSlotAddr};
+    if (!memory.WriteWordsFast(helperAddr + 8U, secPair, 2U)) {
+        for (uint32_t i = 0U; i < 2U; ++i) {
+            const uint32_t cur = helperAddr + 8U + i * 4U;
+            if (!memory.WriteFast<uint32_t>(cur, secPair[i])) {
+                outFaultAddress = cur;
+                return false;
+            }
+        }
+    }
+    if (firstSecSize == 0U) {
+        uint32_t startPtr = 0U;
+        if (!memory.ReadFast<uint32_t>(helperAddr + 4U, &startPtr)) {
+            outFaultAddress = helperAddr + 4U;
+            return false;
+        }
+        const uint32_t firstBytes = (latestCur - startPtr) & ~3U;
+        if (!memory.WriteFast<uint32_t>(helperAddr + 16U, firstBytes)) {
+            outFaultAddress = helperAddr + 16U;
+            return false;
+        }
+        outR0 = firstBytes;
+    } else {
+        outR0 = latestCur;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastGrUniformMakeLoadCmd(NativeA32Memory& memory,
+                                                             uint32_t cmdAddr,
+                                                             uint32_t srcAddr,
+                                                             uint32_t startReg,
+                                                             uint32_t vec4Count,
+                                                             uint32_t& outNextCmd,
+                                                             uint32_t& outFaultAddress) noexcept {
+    if (vec4Count == 0U || vec4Count > 256U) {
+        outFaultAddress = cmdAddr;
+        return false;
+    }
+    const uint32_t addrHdr[2] = {
+        0x80000000U | (startReg & 0xFFU),
+        0x000F02C0U,
+    };
+    if (!memory.WriteWordsFast(cmdAddr, addrHdr, 2U)) {
+        for (uint32_t i = 0U; i < 2U; ++i) {
+            if (!memory.WriteFast<uint32_t>(cmdAddr + i * 4U, addrHdr[i])) {
+                outFaultAddress = cmdAddr + i * 4U;
+                return false;
+            }
+        }
+    }
+    uint32_t firstWord = 0U;
+    if (!memory.ReadFast<uint32_t>(srcAddr, &firstWord)) {
+        outFaultAddress = srcAddr;
+        return false;
+    }
+    const uint32_t dataHdr[2] = {
+        firstWord,
+        0x000F02C1U | ((vec4Count << 22U) - 0x00100000U),
+    };
+    if (!memory.WriteWordsFast(cmdAddr + 8U, dataHdr, 2U)) {
+        for (uint32_t i = 0U; i < 2U; ++i) {
+            if (!memory.WriteFast<uint32_t>(cmdAddr + 8U + i * 4U, dataHdr[i])) {
+                outFaultAddress = cmdAddr + 8U + i * 4U;
+                return false;
+            }
+        }
+    }
+    const uint32_t remBytes = vec4Count * 16U - 4U;
+    if (!ExecuteCtrFastMemcpy(memory, cmdAddr + 16U, srcAddr + 4U, remBytes, false, outFaultAddress)) {
+        return false;
+    }
+    const uint32_t padAddr = cmdAddr + 16U + remBytes;
+    if (!memory.WriteFast<uint32_t>(padAddr, 0U)) {
+        outFaultAddress = padAddr;
+        return false;
+    }
+    outNextCmd = padAddr + 4U;
     return true;
 }
 

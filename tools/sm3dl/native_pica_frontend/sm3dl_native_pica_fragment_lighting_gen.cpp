@@ -1,4 +1,5 @@
 #include "sm3dl_native_pica_fragment_lighting_gen.h"
+#include "sm3dl_native_pica_source_builder.h"
 
 #include "fast/sm3dl/pica_fragment_lighting.h"
 #include "fast/renderer3ds/pica_lighting_program.h"
@@ -369,7 +370,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
                       "float pica_lighting_lut_signed(int t, float p) { return 1.0; }\n";
     }
     declarations += Fast::Renderer3ds::PicaLightingUniformProgramFunctions;
-    std::ostringstream source;
+    PicaShaderSourceBuilder source(4096U);
     source << "    precise vec4 pica_diffuse_sum = vec4(0.0, 0.0, 0.0, 1.0);\n"
               "    precise vec4 pica_specular_sum = vec4(0.0, 0.0, 0.0, 1.0);\n"
               "    vec3 pica_surface_normal, pica_surface_tangent;\n"
@@ -393,7 +394,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
               "vec4(1.0));\n"
               "    secondary_fragment_color = clamp(pica_specular_sum, "
               "vec4(0.0), vec4(1.0));\n";
-    mainBody = source.str();
+    mainBody = source.Take();
     return true;
   }
 
@@ -460,7 +461,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
   const bool needShadowFactor = shadowFactorEnabled &&
       (((shadowPrimary || shadowSecondary) && anyShadowLight) || shadowAlpha);
 
-  std::ostringstream source;
+  PicaShaderSourceBuilder source(4096U);
   source << "    precise vec4 pica_diffuse_sum = vec4(0.0, 0.0, 0.0, 1.0);\n"
             "    precise vec4 pica_specular_sum = vec4(0.0, 0.0, 0.0, 1.0);\n";
   if (bumpMode == 1U) {
@@ -688,7 +689,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
             "vec4(1.0));\n"
             "    secondary_fragment_color = clamp(pica_specular_sum, "
             "vec4(0.0), vec4(1.0));\n";
-  mainBody = source.str();
+  mainBody = source.Take();
   return true;
 }
 

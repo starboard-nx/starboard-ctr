@@ -351,6 +351,7 @@ struct DrawVertexFetcher {
     size_t FieldCount = 0U;
     size_t ActiveRegCount = 0U;
     uint16_t ActiveRegMask = 0U;
+    uint16_t UsedLoaderMask = 0U;
     std::span<const uint8_t> IndexSpan{};
     uint32_t BatchMinVertex = 0U;
     uint32_t BatchMaxVertex = 0U;
@@ -363,7 +364,8 @@ struct DrawVertexFetcher {
     template <typename StateT>
     void Init(const std::array<std::array<float, 4>, 16>& defaultAttrs,
               const StateT& state,
-              bool needFullBase = true) noexcept {
+              bool needFullBase = true,
+              uint16_t liveRegFilter = 0xFFFFU) noexcept {
         const auto& input = state.VertexInput;
         const size_t attrLimit = std::min<size_t>(input.AttributeCount, 16U);
         uint16_t regMask = 0U;
@@ -377,9 +379,10 @@ struct DrawVertexFetcher {
             }
             regMask |= bit;
         }
-        ActiveRegMask = regMask;
+        const uint16_t activeMask = needFullBase ? regMask : static_cast<uint16_t>(regMask & liveRegFilter);
+        ActiveRegMask = activeMask;
         ActiveRegCount = 0U;
-        for (uint16_t bits = regMask; bits != 0U; bits &= static_cast<uint16_t>(bits - 1U)) {
+        for (uint16_t bits = activeMask; bits != 0U; bits &= static_cast<uint16_t>(bits - 1U)) {
             const uint8_t reg = static_cast<uint8_t>(std::countr_zero(bits));
             RegToActiveSlot[reg] = static_cast<uint8_t>(ActiveRegCount);
             ActiveRegs[ActiveRegCount++] = reg;
@@ -403,7 +406,9 @@ struct DrawVertexFetcher {
             if (input.Attributes[index].Default) {
                 const uint8_t reg = static_cast<uint8_t>(
                     state.ShaderInterface.InputRegisterByAttribute[index] & 0xFU);
-                ActiveBase[RegToActiveSlot[reg]] = defaultAttrs[index];
+                if ((activeMask & (1U << reg)) != 0U) {
+                    ActiveBase[RegToActiveSlot[reg]] = defaultAttrs[index];
+                }
                 if (needFullBase) {
                     BaseInputs[reg] = defaultAttrs[index];
                 }
@@ -411,6 +416,7 @@ struct DrawVertexFetcher {
         }
         LoaderCount = 0U;
         FieldCount = 0U;
+        UsedLoaderMask = 0U;
         for (const auto& loader : input.Loaders) {
             if (loader.ComponentCount == 0U || loader.ByteStride == 0U) continue;
             const uint8_t loaderSlot = static_cast<uint8_t>(LoaderCount);
@@ -438,20 +444,23 @@ struct DrawVertexFetcher {
                     return;
                 }
                 if (id < attrLimit) {
-                    if (FieldCount >= Fields.size()) {
-                        FastLayout = false;
-                        return;
-                    }
                     const uint8_t reg = static_cast<uint8_t>(
                         state.ShaderInterface.InputRegisterByAttribute[id] & 0xFU);
-                    Fields[FieldCount++] = {
-                        loaderSlot,
-                        reg,
-                        RegToActiveSlot[reg],
-                        static_cast<uint8_t>(elementCount),
-                        fmt,
-                        static_cast<uint16_t>(offset),
-                    };
+                    if ((activeMask & (1U << reg)) != 0U) {
+                        if (FieldCount >= Fields.size()) {
+                            FastLayout = false;
+                            return;
+                        }
+                        Fields[FieldCount++] = {
+                            loaderSlot,
+                            reg,
+                            RegToActiveSlot[reg],
+                            static_cast<uint8_t>(elementCount),
+                            fmt,
+                            static_cast<uint16_t>(offset),
+                        };
+                        UsedLoaderMask |= static_cast<uint16_t>(1U << loaderSlot);
+                    }
                 }
                 offset += elementSize * attr.ComponentCount;
             }
@@ -501,6 +510,7 @@ struct DrawVertexFetcher {
         }
         const uint64_t spanCount = static_cast<uint64_t>(maxV) - minV + 1U;
         for (size_t l = 0U; l < LoaderCount; ++l) {
+            if ((UsedLoaderMask & (1U << l)) == 0U) continue;
             const uint64_t startByte =
                 static_cast<uint64_t>(Loaders[l].PhysicalAddress) +
                 static_cast<uint64_t>(minV) * Loaders[l].ByteStride;
@@ -623,6 +633,7 @@ struct DrawVertexFetcher {
         if (FastLayout) {
             std::array<const uint8_t*, 12> loaderPtrs{};
             for (size_t l = 0U; l < LoaderCount; ++l) {
+                if ((UsedLoaderMask & (1U << l)) == 0U) continue;
                 const uint64_t base64 =
                     static_cast<uint64_t>(Loaders[l].PhysicalAddress) +
                     static_cast<uint64_t>(Loaders[l].ByteStride) * vertex;
@@ -709,7 +720,8 @@ template <typename StateT, typename MemoryT>
     const CompactActiveInputsView* compactInputs = nullptr,
     const DrawVertexFetcher* prebuiltFetcher = nullptr,
     std::vector<std::array<float, 4>>* scratchActiveInputs = nullptr,
-    uint32_t* evalCountOut = nullptr) {
+    uint32_t* evalCountOut = nullptr,
+    uint16_t* liveInputMaskOut = nullptr) {
     NdcBoundsResult empty{};
     const auto& input = state.VertexInput;
     const uint32_t vertexCount = input.VertexCount;
@@ -752,6 +764,9 @@ template <typename StateT, typename MemoryT>
     const uint8_t posY = posInfo.Component[1];
     const uint8_t posW = posInfo.Component[3];
     const uint16_t sliceInputMask = session.LiveInputRegMask();
+    if (liveInputMaskOut != nullptr) {
+        *liveInputMaskOut = session.SliceUsesLoopInts() ? uint16_t{0xFFFFU} : sliceInputMask;
+    }
 
     std::array<std::array<float, 4>, 16> evalInputs{};
     for (auto& reg : evalInputs) reg = {0.0F, 0.0F, 0.0F, 1.0F};
@@ -1466,7 +1481,7 @@ template <typename StateT, typename MemoryT>
             ++depCount;
         }
         if (depOk && depCount > 0U) {
-            constexpr size_t kMaxAddrGroups = 8U;
+            constexpr size_t kMaxAddrGroups = 16U;
             struct AddrGroup {
                 uint64_t Key = 0U;
                 uint32_t FirstIdx = 0U;
@@ -1899,6 +1914,7 @@ class NdcBoundsMemoCache {
             static_cast<size_t>((progMaskKeyHash ^ (progMaskKeyHash >> 29U)) & (kProgMaskSets - 1U));
         bool hasProgReadMask = false;
         std::array<uint64_t, 2> progReadMask{};
+        uint16_t progLiveInputMask = 0xFFFFU;
         if (hasProgramId) {
             const uint64_t swizId = swizCount != 0U ? swizzleIdentity : 0ULL;
             const auto& set = mProgramReadMasks[progMaskSet];
@@ -1909,6 +1925,7 @@ class NdcBoundsMemoCache {
                     e.BoolMask == boolMask && e.PosPacked == posPacked) {
                     hasProgReadMask = true;
                     progReadMask = e.ReadMask;
+                    progLiveInputMask = e.LiveInputMask;
                     break;
                 }
             }
@@ -1937,20 +1954,34 @@ class NdcBoundsMemoCache {
             }
             return key ^ (key >> 29U);
         };
-        const auto rememberProgReadMask = [&](const std::array<uint64_t, 2>& mask) noexcept -> std::array<uint64_t, 2> {
+        const auto rememberProgReadMask = [&](const std::array<uint64_t, 2>& mask,
+                                              uint16_t liveInMask = 0xFFFFU) noexcept -> std::array<uint64_t, 2> {
             if (!hasProgramId) {
                 return mask;
             }
-            if (hasProgReadMask) {
-                return progReadMask;
-            }
             const uint64_t swizId = swizCount != 0U ? swizzleIdentity : 0ULL;
             auto& set = mProgramReadMasks[progMaskSet];
+            if (hasProgReadMask) {
+                if (liveInMask != 0xFFFFU && progLiveInputMask == 0xFFFFU) {
+                    for (size_t w = 0U; w < 2U; ++w) {
+                        auto& e = set.Ways[w];
+                        if (e.Valid && e.ProgramIdentity == programIdentity && e.SwizzleIdentity == swizId &&
+                            e.EntryPoint == state.ShaderInterface.VertexMainOffset &&
+                            e.BoolMask == boolMask && e.PosPacked == posPacked) {
+                            e.LiveInputMask = liveInMask;
+                            progLiveInputMask = liveInMask;
+                            break;
+                        }
+                    }
+                }
+                return progReadMask;
+            }
             const size_t way = !set.Ways[0].Valid ? 0U : (!set.Ways[1].Valid ? 1U : (set.NextWay++ & 1U));
             set.Ways[way] = {true, programIdentity, swizId, state.ShaderInterface.VertexMainOffset,
-                             posPacked, boolMask, mask};
+                             posPacked, boolMask, liveInMask, mask};
             hasProgReadMask = true;
             progReadMask = mask;
+            progLiveInputMask = liveInMask;
             return mask;
         };
 
@@ -1992,6 +2023,13 @@ class NdcBoundsMemoCache {
         uint64_t versionMeta1 = 0U;
         uint64_t baseVersionKey = 0U;
         uint64_t versionKey = 0U;
+
+        const bool smallDraw = input.VertexCount <= kMaxContentMemoVertices;
+        uint16_t genMismatchSlot = IndexT::kEmpty;
+        uint64_t genMismatchCert = 0U;
+        uint64_t genMismatchIdxGen = 0U;
+        std::array<uint64_t, kMaxVersionLoaders> genMismatchLoaderGens{};
+        bool genMismatchCertifiable = false;
 
         if (versionEligible) {
             const uint32_t* loaderRegs = &registers[0x203U];
@@ -2102,23 +2140,43 @@ class NdcBoundsMemoCache {
                 const uint64_t globalCert = memory.GlobalWriteCertificate();
                 if (globalCert == 0U || memo.LastVerifiedGlobalCert != globalCert) {
                     const uint64_t certBefore = memory.GlobalWriteCertificateAcquire();
+                    bool idxMatched = true;
+                    std::optional<uint64_t> curIdxGen;
                     if (input.Indexed) {
-                        const auto curIdxGen =
-                            memory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
+                        curIdxGen = memory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
                         if (!curIdxGen.has_value() || *curIdxGen != memo.VersionIndexGen) {
-                            continue;
+                            idxMatched = false;
                         }
                     }
-                    bool gensMatch = true;
+                    bool gensMatch = idxMatched;
+                    bool allGensValid = !input.Indexed || (curIdxGen.has_value() && *curIdxGen != 0U);
+                    std::array<uint64_t, kMaxVersionLoaders> curGens{};
+                    const bool wantSaveCandidate =
+                        genMismatchSlot == IndexT::kEmpty && smallDraw && memo.HasContent;
                     for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                        if (!gensMatch && !wantSaveCandidate) break;
                         const auto curGen = memory.RangeWriteGeneration(
                             memo.VersionLoaders[k].SpanStart, memo.VersionLoaders[k].SpanBytes);
-                        if (!curGen.has_value() || *curGen != memo.VersionLoaders[k].WriteGen) {
+                        if (!curGen.has_value() || *curGen == 0U) {
                             gensMatch = false;
-                            break;
+                            allGensValid = false;
+                        } else {
+                            curGens[k] = *curGen;
+                            if (*curGen != memo.VersionLoaders[k].WriteGen) {
+                                gensMatch = false;
+                            }
                         }
                     }
-                    if (!gensMatch) continue;
+                    if (!gensMatch) {
+                        if (wantSaveCandidate) {
+                            genMismatchSlot = slot;
+                            genMismatchCert = certBefore;
+                            genMismatchIdxGen = input.Indexed && curIdxGen.has_value() ? *curIdxGen : 0U;
+                            genMismatchLoaderGens = curGens;
+                            genMismatchCertifiable = allGensValid;
+                        }
+                        continue;
+                    }
                     if (certBefore != 0U && memory.GlobalWriteCertificateAcquire() == certBefore) {
                         memo.LastVerifiedGlobalCert = certBefore;
                     }
@@ -2132,31 +2190,144 @@ class NdcBoundsMemoCache {
             }
         }
 
+        // Direct gen-mismatch content verify: Layer 1 already proved shader,
+        // registers, default attributes, and all read uniforms match `cand`;
+        // compare only the live vertex inputs in place before hashing/walking
+        // Layer 2 (covers dynamic UI ring buffers whose 4 KiB page bumps gen
+        // every frame without changing this draw's vertex bytes).
+        DrawVertexFetcher fetcher;
+        bool fetcherInitialized = false;
+        bool activeInputsPrefetched = false;
+        if (genMismatchSlot != IndexT::kEmpty) {
+            MemoEntry& cand = mEntries[genMismatchSlot];
+            const uint16_t liveFilter = hasProgReadMask ? progLiveInputMask : uint16_t{0xFFFFU};
+            fetcher.Init(defaultAttrs, state, /*needFullBase=*/false, liveFilter);
+            if (fetcher.InvalidLayout) {
+                return {};
+            }
+            fetcher.PrepareBatch(state, memory, input.VertexCount);
+            fetcherInitialized = true;
+            const size_t activeRegCount = fetcher.ActiveRegCount;
+            const size_t totalVecs = static_cast<size_t>(input.VertexCount) * activeRegCount;
+            if (cand.ActiveRegMask == fetcher.ActiveRegMask && cand.ActiveInputCount == totalVecs) {
+                const auto* stored = mActiveInputPool.data() + cand.ActiveInputOffset;
+                std::array<std::array<float, 4>, 16> rowBuf{};
+                bool allSame = true;
+                uint32_t diffIdx = 0U;
+                for (uint32_t index = 0U; index < input.VertexCount; ++index) {
+                    uint32_t vertex = 0U;
+                    if (!fetcher.VertexIndex(state, memory, index, vertex) ||
+                        !fetcher.FetchActive(defaultAttrs, state, memory, vertex, rowBuf.data())) {
+                        return {};
+                    }
+                    const auto* expRow = stored + static_cast<size_t>(index) * activeRegCount;
+                    for (size_t s = 0U; s < activeRegCount; ++s) {
+                        if (!SameBytes16(&rowBuf[s], &expRow[s])) {
+                            allSame = false;
+                            diffIdx = index;
+                            break;
+                        }
+                    }
+                    if (!allSame) break;
+                }
+                if (allSame) {
+                    if (genMismatchCertifiable && fetcher.FastLayout && fetcher.BatchReady &&
+                        fetcher.LoaderCount == activeLoaderCount) {
+                        bool sameSpans = true;
+                        const uint64_t spanCount =
+                            static_cast<uint64_t>(fetcher.BatchMaxVertex) - fetcher.BatchMinVertex + 1U;
+                        for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                            const uint64_t spanStart64 =
+                                uint64_t{curLoaderPhys[k]} +
+                                uint64_t{fetcher.BatchMinVertex} * curLoaderStride[k];
+                            const uint64_t spanBytes64 = spanCount * curLoaderStride[k];
+                            if (spanStart64 != cand.VersionLoaders[k].SpanStart ||
+                                spanBytes64 != cand.VersionLoaders[k].SpanBytes) {
+                                sameSpans = false;
+                                break;
+                            }
+                        }
+                        if (sameSpans) {
+                            cand.VersionIndexGen = input.Indexed ? genMismatchIdxGen : 0U;
+                            for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
+                                cand.VersionLoaders[k].WriteGen = genMismatchLoaderGens[k];
+                            }
+                            cand.LastVerifiedGlobalCert =
+                                (genMismatchCert != 0U &&
+                                 memory.GlobalWriteCertificateAcquire() == genMismatchCert)
+                                    ? genMismatchCert
+                                    : 0U;
+                        }
+                    }
+                    if (cand.FrameState != hitStamp) {
+                        cand.FrameState = hitStamp;
+                    }
+                    ++mStats.Hits;
+                    ++mStats.ContentHits;
+                    return cand.Bounds;
+                }
+                // Vertex bytes actually changed: keep the already-decoded prefix
+                // and finish gathering into mScratchActiveInputs for Layer 2.
+                auto& activeInputs = mScratchActiveInputs;
+                activeInputs.resize(totalVecs);
+                if (diffIdx > 0U && activeRegCount > 0U) {
+                    std::memcpy(activeInputs.data(), stored,
+                                static_cast<size_t>(diffIdx) * activeRegCount * sizeof(activeInputs[0]));
+                }
+                if (activeRegCount > 0U) {
+                    std::memcpy(activeInputs.data() + static_cast<size_t>(diffIdx) * activeRegCount,
+                                rowBuf.data(), activeRegCount * sizeof(activeInputs[0]));
+                }
+                for (uint32_t index = diffIdx + 1U; index < input.VertexCount; ++index) {
+                    uint32_t vertex = 0U;
+                    if (!fetcher.VertexIndex(state, memory, index, vertex) ||
+                        !fetcher.FetchActive(defaultAttrs, state, memory, vertex,
+                                             activeInputs.data() +
+                                                 static_cast<size_t>(index) * activeRegCount)) {
+                        return {};
+                    }
+                }
+                activeInputsPrefetched = true;
+            }
+        }
+
         // Sample global certificate and index write generation strictly before
         // reading indices, then loader write generations before reading vertices.
         const uint64_t sampledGlobalCert =
-            versionEligible ? memory.GlobalWriteCertificateAcquire() : 0U;
+            fetcherInitialized ? genMismatchCert
+                               : (versionEligible ? memory.GlobalWriteCertificateAcquire() : 0U);
         std::optional<uint64_t> sampledIndexGen;
         if (versionEligible && input.Indexed) {
-            sampledIndexGen = memory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
+            if (fetcherInitialized) {
+                if (genMismatchCertifiable && genMismatchIdxGen != 0U) {
+                    sampledIndexGen = genMismatchIdxGen;
+                }
+            } else {
+                sampledIndexGen = memory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
+            }
         }
 
-        const bool smallDraw = input.VertexCount <= kMaxContentMemoVertices;
-        DrawVertexFetcher fetcher;
-        fetcher.Init(defaultAttrs, state, /*needFullBase=*/!smallDraw);
-        if (fetcher.InvalidLayout) {
-            return {};
+        if (!fetcherInitialized) {
+            const uint16_t liveFilter =
+                (!smallDraw || !hasProgReadMask) ? uint16_t{0xFFFFU} : progLiveInputMask;
+            fetcher.Init(defaultAttrs, state, /*needFullBase=*/!smallDraw, liveFilter);
+            if (fetcher.InvalidLayout) {
+                return {};
+            }
+            fetcher.PrepareBatch(state, memory, input.VertexCount);
         }
-        fetcher.PrepareBatch(state, memory, input.VertexCount);
 
         bool canCertifyVersion =
             versionEligible && fetcher.FastLayout && fetcher.BatchReady &&
             fetcher.LoaderCount == activeLoaderCount &&
+            (!activeInputsPrefetched || genMismatchCertifiable) &&
             (!input.Indexed || (sampledIndexGen.has_value() && *sampledIndexGen != 0U));
         std::array<VersionLoader, kMaxVersionLoaders> sampledLoaders{};
         if (canCertifyVersion) {
             const uint64_t spanCount =
                 static_cast<uint64_t>(fetcher.BatchMaxVertex) - fetcher.BatchMinVertex + 1U;
+            const MemoEntry* candEntry =
+                activeInputsPrefetched ? &mEntries[genMismatchSlot] : nullptr;
             for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
                 const uint64_t spanStart64 =
                     uint64_t{curLoaderPhys[k]} +
@@ -2169,12 +2340,24 @@ class NdcBoundsMemoCache {
                 }
                 const uint32_t spanStart = static_cast<uint32_t>(spanStart64);
                 const uint32_t spanBytes = static_cast<uint32_t>(spanBytes64);
-                const auto gen = memory.RangeWriteGeneration(spanStart, spanBytes);
-                if (!gen.has_value() || *gen == 0U) {
-                    canCertifyVersion = false;
-                    break;
+                uint64_t genVal = 0U;
+                if (candEntry != nullptr) {
+                    if (spanStart != candEntry->VersionLoaders[k].SpanStart ||
+                        spanBytes != candEntry->VersionLoaders[k].SpanBytes ||
+                        genMismatchLoaderGens[k] == 0U) {
+                        canCertifyVersion = false;
+                        break;
+                    }
+                    genVal = genMismatchLoaderGens[k];
+                } else {
+                    const auto gen = memory.RangeWriteGeneration(spanStart, spanBytes);
+                    if (!gen.has_value() || *gen == 0U) {
+                        canCertifyVersion = false;
+                        break;
+                    }
+                    genVal = *gen;
                 }
-                sampledLoaders[k] = {curLoaderLayout[k], *gen, curLoaderPhys[k], spanStart, spanBytes, 0U};
+                sampledLoaders[k] = {curLoaderLayout[k], genVal, curLoaderPhys[k], spanStart, spanBytes, 0U};
             }
         }
 
@@ -2291,12 +2474,13 @@ class NdcBoundsMemoCache {
             ++mStats.Misses;
             ++mStats.LargeDraws;
             std::array<uint64_t, 2> uniformReads{};
+            uint16_t learnedLiveMask = 0xFFFFU;
             const NdcBoundsResult bounds = MeasureNdcFastUncached(
                 state, memory, shaderView, defaultAttrs, posInfo,
                 canCertifyVersion ? &uniformReads : nullptr,
-                nullptr, &fetcher, &mScratchActiveInputs, evalCountOut);
+                nullptr, &fetcher, &mScratchActiveInputs, evalCountOut, &learnedLiveMask);
             if (canCertifyVersion && bounds.Valid) {
-                const auto learnedMask = rememberProgReadMask(uniformReads);
+                const auto learnedMask = rememberProgReadMask(uniformReads, learnedLiveMask);
                 if (hasProgramId) {
                     versionKey = mixReadUniforms(baseVersionKey, learnedMask);
                 }
@@ -2318,14 +2502,16 @@ class NdcBoundsMemoCache {
         const size_t activeRegCount = fetcher.ActiveRegCount;
         const uint16_t activeMask = fetcher.ActiveRegMask;
         auto& activeInputs = mScratchActiveInputs;
-        activeInputs.resize(static_cast<size_t>(input.VertexCount) * activeRegCount);
-        for (uint32_t index = 0U; index < input.VertexCount; ++index) {
-            uint32_t vertex = 0U;
-            if (!fetcher.VertexIndex(state, memory, index, vertex) ||
-                !fetcher.FetchActive(defaultAttrs, state, memory, vertex,
-                                     activeInputs.data() +
-                                         static_cast<size_t>(index) * activeRegCount)) {
-                return {};
+        if (!activeInputsPrefetched) {
+            activeInputs.resize(static_cast<size_t>(input.VertexCount) * activeRegCount);
+            for (uint32_t index = 0U; index < input.VertexCount; ++index) {
+                uint32_t vertex = 0U;
+                if (!fetcher.VertexIndex(state, memory, index, vertex) ||
+                    !fetcher.FetchActive(defaultAttrs, state, memory, vertex,
+                                         activeInputs.data() +
+                                             static_cast<size_t>(index) * activeRegCount)) {
+                    return {};
+                }
             }
         }
 
@@ -2477,15 +2663,62 @@ class NdcBoundsMemoCache {
             static_cast<uint8_t>(activeRegCount),
         };
         std::array<uint64_t, 2> uniformReads{};
+        uint16_t learnedLiveMask = 0xFFFFU;
         const NdcBoundsResult bounds = MeasureNdcFastUncached(
             state, memory, shaderView, defaultAttrs, posInfo,
-            &uniformReads, &compactView, &fetcher, nullptr, evalCountOut);
+            &uniformReads, &compactView, &fetcher, nullptr, evalCountOut, &learnedLiveMask);
 
-        if (!hasProgReadMask && hasProgramId) {
-            const auto learnedMask = rememberProgReadMask(uniformReads);
+        if (hasProgramId && (!hasProgReadMask || (learnedLiveMask != 0xFFFFU && progLiveInputMask == 0xFFFFU))) {
+            const auto learnedMask = rememberProgReadMask(uniformReads, learnedLiveMask);
             if (versionEligible) {
                 versionKey = mixReadUniforms(baseVersionKey, learnedMask);
             }
+        }
+
+        // Compact activeInputs to learnedLiveMask on a shader's first miss so
+        // the very next draw (which fetches with liveFilter = progLiveInputMask)
+        // matches ActiveRegMask and contentKey on the first try without an
+        // extra miss or wasted active-input pool space.
+        uint16_t storedActiveMask = activeMask;
+        uint64_t storedContentKey = contentKey;
+        if (hasProgramId && learnedLiveMask != 0xFFFFU &&
+            (activeMask & ~learnedLiveMask) != 0U) {
+            const uint16_t liveMask = static_cast<uint16_t>(activeMask & learnedLiveMask);
+            std::array<uint8_t, 16> keepSlots{};
+            size_t keepCount = 0U;
+            for (uint16_t bits = liveMask; bits != 0U; bits &= static_cast<uint16_t>(bits - 1U)) {
+                const uint8_t reg = static_cast<uint8_t>(std::countr_zero(bits));
+                keepSlots[keepCount++] = fetcher.RegToActiveSlot[reg];
+            }
+            const size_t vCount = input.VertexCount;
+            for (size_t v = 0U; v < vCount; ++v) {
+                const size_t srcBase = v * activeRegCount;
+                const size_t dstBase = v * keepCount;
+                for (size_t k = 0U; k < keepCount; ++k) {
+                    activeInputs[dstBase + k] = activeInputs[srcBase + keepSlots[k]];
+                }
+            }
+            activeInputs.resize(vCount * keepCount);
+            storedActiveMask = liveMask;
+            storedContentKey = (uint64_t{input.VertexCount} << 40U) ^
+                               (uint64_t{state.ShaderInterface.VertexMainOffset} << 20U) ^
+                               static_cast<uint64_t>(progCount) ^
+                               (uint64_t{posInfo.Register} << 58U) ^
+                               (uint64_t{storedActiveMask} << 44U) ^
+                               (uint64_t{boolMask} << 28U);
+            if (!activeInputs.empty()) {
+                const auto* cursor = reinterpret_cast<const uint8_t*>(activeInputs.data());
+                for (size_t bytes = activeInputs.size() * sizeof(activeInputs[0]); bytes >= 8U;
+                     bytes -= 8U, cursor += 8U) {
+                    uint64_t word = 0U;
+                    std::memcpy(&word, cursor, 8U);
+                    storedContentKey = (storedContentKey ^ word) * 0x9E3779B97F4A7C15ULL;
+                    storedContentKey ^= storedContentKey >> 29U;
+                }
+            }
+            // Don't reuse a stale/unhit slot keyed to the pre-compaction key.
+            staleSameKeySlot = IndexT::kEmpty;
+            unhitSameKeyOldest = IndexT::kEmpty;
         }
 
         uint16_t slot = IndexT::kEmpty;
@@ -2496,13 +2729,13 @@ class NdcBoundsMemoCache {
         } else {
             slot = static_cast<uint16_t>(mNextSlot);
             mNextSlot = (mNextSlot + 1U) & (kMemoEntries - 1U);
-            mContentKeys[slot] = contentKey;
-            mContentIndex.Relink(slot, contentKey);
+            mContentKeys[slot] = storedContentKey;
+            mContentIndex.Relink(slot, storedContentKey);
         }
 
         MemoEntry& memo = mEntries[slot];
         memo.HasContent = true;
-        memo.ActiveRegMask = activeMask;
+        memo.ActiveRegMask = storedActiveMask;
         storeCommonUniformAndProgram(slot, uniformReads, bounds);
         StorePoolSlice(mEntries, slot,
                        &MemoEntry::ActiveInputOffset,
@@ -2587,6 +2820,7 @@ class NdcBoundsMemoCache {
         uint32_t EntryPoint = 0U;
         uint32_t PosPacked = 0U;
         uint16_t BoolMask = 0U;
+        uint16_t LiveInputMask = 0xFFFFU;
         std::array<uint64_t, 2> ReadMask{};
     };
     struct ProgramReadMaskSet {
@@ -4747,7 +4981,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         // Standard dialogue boxes (>= 42 px tall) plus wide bottom-band stacked
         // planks (such as wooden signpost boards whose individual rows are ~34 px).
         const bool isWideBottomBandPlank =
-            drawW >= 300.0F && drawH >= 24.0F && drawH < 42.0F && top >= 120.0F && bottom >= 165.0F;
+            drawW >= 300.0F && drawH >= 24.0F && drawH < 42.0F && top >= 108.0F && bottom >= 165.0F;
         if (mUpperTransfersThisFrame == 0U &&
             ((drawW >= 180.0F && drawH >= 42.0F && drawH < 210.0F) || isWideBottomBandPlank)) {
             if (top >= 40.0F && bottom >= 165.0F) {
@@ -4756,7 +4990,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             if (!isWideBottomBandPlank && top <= 75.0F && bottom <= 190.0F) {
                 mUpperTopDialogSeenThisPass = true;
             }
-            const bool inDialogBand = (top >= 120.0F || bottom <= 120.0F);
+            const bool inDialogBand = (top >= 108.0F || bottom <= 120.0F);
             const bool continuingBand =
                 mUpperBandDialogActive.load(std::memory_order_relaxed) &&
                 !mLowerMenuShown.load(std::memory_order_relaxed) &&

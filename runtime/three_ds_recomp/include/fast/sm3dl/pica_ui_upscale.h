@@ -1719,7 +1719,9 @@ class PicaUiUpscaleWorker {
     void WorkerMain() {
 #if defined(__SWITCH__)
         (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
-        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, 0x7);
+        // Stay off core 0 so the game thread (0x2C) cannot preempt this worker
+        // while it holds newlib's global malloc lock during image upscaling.
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
 #endif
         for (;;) {
             Job job;

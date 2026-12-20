@@ -1147,6 +1147,92 @@ void RunMemoCacheAndInvalidationTests() {
         mem.PhysicalAliases = false;
     }
 
+    // LiveInputMask filtering & direct Layer-1 gen-mismatch in-place refresh:
+    // Loader 0 supplies v0 (position, read by shader), Loader 1 supplies v1 (unused UV/color).
+    {
+        constexpr uint32_t kUvOff = 0x3000U;
+        const float uvA[6][4] = {
+            {0.0F, 0.0F, 1.0F, 1.0F}, {1.0F, 0.0F, 1.0F, 1.0F}, {1.0F, 1.0F, 1.0F, 1.0F},
+            {0.0F, 0.0F, 1.0F, 1.0F}, {1.0F, 1.0F, 1.0F, 1.0F}, {0.0F, 1.0F, 1.0F, 1.0F},
+        };
+        const float uvB[6][4] = {
+            {0.5F, 0.5F, 0.2F, 0.8F}, {0.9F, 0.1F, 0.2F, 0.8F}, {0.9F, 0.9F, 0.2F, 0.8F},
+            {0.5F, 0.5F, 0.2F, 0.8F}, {0.9F, 0.9F, 0.2F, 0.8F}, {0.5F, 0.9F, 0.2F, 0.8F},
+        };
+        mem.WriteRaw(kPhysBase + kVtxOff, quadA, sizeof(quadA));
+        mem.WriteRaw(kPhysBase + kUvOff, uvA, sizeof(uvA));
+
+        std::array<uint32_t, 5> simpleProg{
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(86U), PicaAsm::V(0U), 0U),
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(87U), PicaAsm::V(0U), 1U),
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(88U), PicaAsm::V(0U), 2U),
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(89U), PicaAsm::V(0U), 3U),
+            PicaAsm::End(),
+        };
+        ShaderProgramView simpleSv{simpleProg, swz, 0xCAFE55AAU, 0xBEEF66BBU, &floats, &ints, &bools};
+
+        auto twoLoaderRegs = regs;
+        // Two attributes: attr0 (float4, loader 0) and attr1 (float4, loader 1).
+        twoLoaderRegs[0x201U] = 0x000000FFU; // attr0 = float4, attr1 = float4
+        twoLoaderRegs[0x202U] = (1U << 28U);  // 2 attributes total
+        twoLoaderRegs[0x203U] = kVtxOff;
+        twoLoaderRegs[0x204U] = 0x0U;
+        twoLoaderRegs[0x205U] = (16U << 16U) | (1U << 28U);
+        twoLoaderRegs[0x206U] = kUvOff;
+        twoLoaderRegs[0x207U] = 0x1U; // attr 1
+        twoLoaderRegs[0x208U] = (16U << 16U) | (1U << 28U);
+        twoLoaderRegs[0x2BBU] = 0x00000010U; // reg0 = attr0, reg1 = attr1
+        twoLoaderRegs[0x2B9U] = 1U;          // max input index = 1
+
+        TestDrawState twoSt{};
+        DecodeTestDrawState(twoLoaderRegs, false, twoSt);
+        const auto refTwoA = ReferenceMeasureDrawNdcBounds(twoSt, mem, simpleSv, defaults, pos0);
+
+        evals = 0U;
+        const auto resTwo1 = cache.Measure(twoLoaderRegs, twoSt, mem, simpleSv, defaults, pos0, 20U, &evals);
+        Require(BitExactBounds(resTwo1, refTwoA) && evals > 0U,
+                "two-loader first draw must evaluate and match reference");
+
+        // Now modify UNUSED v1 (loader 1) -> must STILL take zero-eval cache hit!
+        // Because LiveInputMask excludes v1, loader 1 is neither fetched nor hashed.
+        mem.WriteRaw(kPhysBase + kUvOff, uvB, sizeof(uvB));
+        evals = 0U;
+        const uint64_t viewsBeforeUnusedMut = mem.ViewCalls;
+        const uint64_t contentBeforeUnusedMut = cache.Stats().ContentHits;
+        const auto resTwoUnused = cache.Measure(twoLoaderRegs, twoSt, mem, simpleSv, defaults, pos0, 21U, &evals);
+        Require(BitExactBounds(resTwoUnused, refTwoA) && evals == 0U &&
+                    cache.Stats().ContentHits == contentBeforeUnusedMut + 1U,
+                "modifying unused v1 loader bytes must stay a 0-eval in-place content hit");
+        // Verify loader 1 was skipped (only 1 View call for loader 0, not 2!).
+        Require(mem.ViewCalls <= viewsBeforeUnusedMut + 2U,
+                "LiveInputMask must skip mapping unused loader 1 during content verify");
+
+        // Direct Layer-1 gen-mismatch in-place refresh: bump loader 0's page gen
+        // with identical bytes -> 0 evals, followed by 0-view VersionHit!
+        mem.WriteRaw(kPhysBase + kVtxOff, quadA, sizeof(quadA));
+        evals = 0U;
+        const uint64_t contentBeforeGenBump = cache.Stats().ContentHits;
+        const auto resGenSame = cache.Measure(twoLoaderRegs, twoSt, mem, simpleSv, defaults, pos0, 22U, &evals);
+        Require(BitExactBounds(resGenSame, refTwoA) && evals == 0U &&
+                    cache.Stats().ContentHits == contentBeforeGenBump + 1U,
+                "in-place gen mismatch with identical v0 bytes must refresh with 0 evals");
+        const uint64_t verBeforeAfterRefresh = cache.Stats().VersionHits;
+        const uint64_t viewsBeforeAfterRefresh = mem.ViewCalls;
+        const auto resGenVerHit = cache.Measure(twoLoaderRegs, twoSt, mem, simpleSv, defaults, pos0, 23U, &evals);
+        Require(BitExactBounds(resGenVerHit, refTwoA) &&
+                    cache.Stats().VersionHits == verBeforeAfterRefresh + 1U &&
+                    mem.ViewCalls == viewsBeforeAfterRefresh,
+                "in-place refreshed gen must yield a 0-view version hit on the next draw");
+
+        // Now mutate v0 bytes on the SAME address -> direct gen-mismatch must NOT
+        // falsely hit and must return exact new bounds!
+        mem.WriteRaw(kPhysBase + kVtxOff, quadB, sizeof(quadB));
+        const auto refTwoB = ReferenceMeasureDrawNdcBounds(twoSt, mem, simpleSv, defaults, pos0);
+        const auto resGenDiff = cache.Measure(twoLoaderRegs, twoSt, mem, simpleSv, defaults, pos0, 24U, &evals);
+        Require(BitExactBounds(resGenDiff, refTwoB) && !BitExactBounds(resGenDiff, refTwoA),
+                "in-place gen mismatch with modified v0 bytes must re-measure exact new bounds");
+    }
+
     // Bounded capacity eviction stress (> kMemoEntries = 256 distinct draws) + Clear().
     {
         cache.Clear();

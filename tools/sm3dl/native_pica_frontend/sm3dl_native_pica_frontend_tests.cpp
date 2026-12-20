@@ -2303,6 +2303,76 @@ int main(int argc, char** argv) {
                 "new float uniform on kept draw mismatch");
     }
 
+    // Parametric fragment template cache parity: cached builds must produce
+    // byte-exact Source, SourceIdentity, StateKey, and Hooks across distinct
+    // TEV/lighting/texture variants while sharing the immutable template string.
+    {
+        std::array<Sm3dlNativeGame::Sm3dlPicaParametricFragmentTemplate, 128> tmplCache{};
+        const auto checkCase = [&](uint32_t reg80, uint32_t reg8f, uint32_t reg1c4,
+                                   uint32_t tev0Src, uint32_t tev0Op, uint8_t tex0Type,
+                                   uint8_t fragOpMode, bool tex2Uses1) {
+            auto pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>();
+            pkt->Registers[0x080U] = reg80;
+            pkt->Registers[0x08FU] = reg8f;
+            pkt->Registers[0x0ACU] = 16U << 11U;
+            pkt->Registers[0x1C4U] = reg1c4;
+            pkt->Registers[0x0C0U] = tev0Src;
+            pkt->Registers[0x0C2U] = tev0Op;
+            pkt->Registers[0x0E0U] = 0U;
+            pkt->Registers[0x104U] = 0x00000011U;
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState st{};
+            st.Textures[0].Enabled = (reg80 & 1U) != 0U;
+            st.Textures[0].Type = tex0Type;
+            st.Textures[1].Enabled = (reg80 & 2U) != 0U;
+            st.Textures[2].Enabled = (reg80 & 4U) != 0U;
+            st.Texture2UsesCoordinate1 = tex2Uses1;
+            st.OutputMerger.FragmentOperationMode = fragOpMode;
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader ref{};
+            std::string refErr;
+            const bool refOk = Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                *pkt, st, ref, &refErr,
+                Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                Sm3dlNativeGame::Sm3dlPicaTevMode::Parametric);
+            uint64_t cachedKey = 0U;
+            std::shared_ptr<const std::string> cachedSrc;
+            Sm3dl::Renderer::PicaShaderSourceIdentity cachedId{};
+            Sm3dl::Renderer::PicaShaderHookLayout cachedHooks{};
+            std::string cachedErr;
+            const bool cachedOk = Sm3dlNativeGame::BuildSm3dlPicaParametricFragmentShaderCached(
+                *pkt, st, tmplCache, cachedKey, cachedSrc, cachedId, cachedHooks, &cachedErr,
+                Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource);
+            Require(refOk && cachedOk, "parametric template parity build failed: " + refErr + " / " + cachedErr);
+            Require(cachedKey == ref.StateKey && cachedSrc != nullptr && *cachedSrc == ref.Source &&
+                        cachedId == ref.SourceIdentity &&
+                        cachedHooks.SchemaVersion == ref.Hooks.SchemaVersion &&
+                        cachedHooks.Semantics == ref.Hooks.Semantics &&
+                        cachedHooks.SampledTextureMask == ref.Hooks.SampledTextureMask &&
+                        cachedHooks.SourceSize == ref.Hooks.SourceSize &&
+                        cachedHooks.Offsets == ref.Hooks.Offsets &&
+                        cachedHooks.Outputs.Depth == ref.Hooks.Outputs.Depth &&
+                        cachedHooks.TextureSamples == ref.Hooks.TextureSamples,
+                    "parametric template build diverged from GenerateSm3dlPicaFragmentShader");
+            return cachedSrc;
+        };
+
+        // Two distinct TEV materials sharing the same structural variant must
+        // share the exact same std::string allocation (zero regeneration!).
+        const auto sA = checkCase(0x1U, 0U, 0U, 0x00030003U, 0x00000000U, 0U, 0U, false);
+        const auto sB = checkCase(0x3U, 0U, 0U, 0x00040000U, 0x00010001U, 0U, 0U, true);
+        Require(sA.get() == sB.get(),
+                "distinct TEV materials with same parametric structural flags must share template Source");
+        // Fragment lighting with LUTs vs without LUTs, procTex on, shadow2D, shadow write.
+        const auto sLitLuts = checkCase(0x1U, 1U, 0U, 0x00030001U, 0x00010001U, 0U, 0U, false);
+        const auto sLitNoLuts = checkCase(0x1U, 1U, 0xFFFFFFFFU, 0x00030002U, 0x00010001U, 0U, 0U, false);
+        const auto sProc = checkCase(0x401U, 0U, 0U, 0x00060006U, 0x00000000U, 0U, 0U, false);
+        const auto sShadow2d = checkCase(0x1U, 0U, 0U, 0x00030003U, 0x00000000U, 2U, 0U, false);
+        const auto sShadowOut = checkCase(0x1U, 0U, 0U, 0x00000000U, 0x00000000U, 0U, 3U, false);
+        Require(sLitLuts.get() != sLitNoLuts.get() && sProc.get() != sA.get() &&
+                    sShadow2d.get() != sA.get() && sShadowOut.get() != sA.get(),
+                "distinct structural parametric variants must not alias templates");
+    }
+
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";
     return 0;
 }

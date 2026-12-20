@@ -2203,6 +2203,247 @@ void TestLoopUnrollingDeadBranchSlicingAndAffine() {
     }
 }
 
+void TestBoundedCallEarlyExitAndInlineConditionalSlices() {
+    gSection = "bounded call early exit and inline conditional slices";
+    using Sm3dlNativeGame::PicaVertexProgramOutputSession;
+
+    // 1. Uber-shader with nested CALL and dead trailing cyclic/unbounded code
+    //    after END: early-exit analysis must stay bounded to each CALL range
+    //    and ignore dead code past END.
+    {
+        Shader sh;
+        const uint32_t all = sh.Desc("xyzw");
+        sh.Floats[0] = {1.0F, 0.0F, 0.0F, 0.25F};
+        sh.Floats[1] = {0.0F, 1.0F, 0.0F, -0.5F};
+        sh.Floats[2] = {0.0F, 0.0F, 1.0F, 0.0F};
+        sh.Floats[3] = {0.0F, 0.0F, 0.0F, 1.0F};
+        sh.Floats[4] = {0.5F, 0.5F, 0.0F, 0.0F};
+        // Entry = 0:
+        // 0: CALL 4, num=2 (outer subroutine: PC 4..5)
+        // 1: MOV o1, v1 (after o0 complete -> early exit!)
+        // 2: END
+        // 3: NOP
+        // 4: CALL 7, num=4 (inner subroutine: PC 7..10)
+        // 5: ADD o0, r0, c4
+        // 6: NOP
+        // 7: DP4 r0.x, c0, v0
+        // 8: DP4 r0.y, c1, v0
+        // 9: DP4 r0.z, c2, v0
+        // 10: DP4 r0.w, c3, v0
+        // 11: END
+        // 12..14: dead trailing unrelated shader with a LOOP and backward JMP
+        //         (must NOT poison CanEarlyExitOutput for Entry=0!)
+        const uint32_t dx = sh.Desc("x");
+        const uint32_t dy = sh.Desc("y");
+        const uint32_t dz = sh.Desc("z");
+        const uint32_t dw = sh.Desc("w");
+        sh.Code = {
+            F2(CALL, 4, 2),
+            F1(MOV, O(1), V(1), 0, all),
+            F2(END, 0, 0),
+            F2(NOP, 0, 0),
+            F2(CALL, 7, 4),
+            F1(ADD, O(0), C(4), R(0), all),
+            F2(NOP, 0, 0),
+            F1(DP4, R(0), C(0), V(0), dx),
+            F1(DP4, R(0), C(1), V(0), dy),
+            F1(DP4, R(0), C(2), V(0), dz),
+            F1(DP4, R(0), C(3), V(0), dw),
+            F2(END, 0, 0),
+            F3(LOOP, 13, 0, 0),
+            F1(ADD, R(2), R(2), C(0), all),
+            F2(JMPC, 12, 0, CondOr, true, true),
+        };
+        PicaVertexProgramCpuInput inp;
+        inp.Program = sh.Code;
+        inp.Swizzles = sh.Descriptors;
+        inp.FloatUniforms = &sh.Floats;
+        inp.IntegerUniforms = &sh.Integers;
+        inp.BooleanUniforms = &sh.Booleans;
+        inp.EntryPoint = 0U;
+
+        PicaVertexProgramOutputSession sess;
+        Require(sess.Init(inp, 0U) && sess.HasStraightLineSlice(),
+                "nested CALL with dead trailing loop must build straight-line output slice");
+        Require(sess.CanUseAffineBounds({0U, 1U, 2U, 3U}),
+                "nested CALL DP4+ADD shader must be affine-eligible");
+        Require(sess.LiveInputRegMask() == 0x1U,
+                "early exit after o0 must exclude unused v1 from LiveInputMask");
+        sh.Inputs[0] = {0.2F, -0.4F, 0.6F, 1.0F};
+        sh.Inputs[1] = {9.0F, 9.0F, 9.0F, 9.0F};
+        Vec4 out{};
+        Require(sess.Eval(sh.Inputs, out), "nested CALL session eval failed");
+        const auto ref = sh.Run();
+        Require(ref.Completed, "nested CALL reference failed");
+        RequireVector(out, ref.Outputs[0], "nested CALL slice output mismatch");
+    }
+
+    // 2. MOVA + uniform/fixed-addr CMP + forward JMPC modifying live reg:
+    //    must keep HasStraightLineSlice=true and CanUseFixedAddrAffineBounds=true,
+    //    matching reference on both taken and untaken branches.
+    {
+        Shader sh;
+        const uint32_t all = sh.Desc("xyzw");
+        const uint32_t dm0 = sh.Desc("x", "zzzz");
+        const uint32_t dCmp = sh.Desc("xyzw", "xxxx", "xxxx");
+        sh.Floats[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+        sh.Floats[1] = {10.0F, 20.0F, 0.0F, 1.0F};
+        sh.Floats[2] = {0.5F, 0.25F, 0.0F, 0.0F};
+        sh.Floats[8] = {1.0F, 2.0F, 0.0F, 0.0F}; // c8.x = 1.0 (> 0 -> skip override)
+        sh.Floats[9] = {0.0F, 3.0F, 0.0F, 0.0F}; // c9.x = 0.0 (== 0 -> apply override)
+        sh.Code = {
+            F1(MOVA, 0, V(0), 0, dm0),
+            F1(MOV, R(1), C(8), 0, all, A0X),
+            Cmp(C(0), R(1), LT, LT, dCmp),
+            F2(JMPC, 5, 0, CondX, true, false), // if 0 < r1.x (r1.x > 0) jump to PC 5
+            F1(ADD, R(1), C(1), R(1), all),      // override when r1.x <= 0
+            F1(ADD, O(0), V(0), R(1), all),
+            F1(MOV, O(1), V(2), 0, all),         // dead for o0
+            F2(END, 0, 0),
+        };
+        PicaVertexProgramCpuInput inp;
+        inp.Program = sh.Code;
+        inp.Swizzles = sh.Descriptors;
+        inp.FloatUniforms = &sh.Floats;
+        inp.IntegerUniforms = &sh.Integers;
+        inp.BooleanUniforms = &sh.Booleans;
+        inp.EntryPoint = 0U;
+
+        PicaVertexProgramOutputSession sess;
+        Require(sess.Init(inp, 0U) && sess.HasStraightLineSlice(),
+                "MOVA + forward JMPC shader must build inline output slice");
+        Require(!sess.CanUseAffineBounds({0U, 1U, 2U, 3U}) &&
+                    sess.CanUseFixedAddrAffineBounds({0U, 1U, 2U, 3U}),
+                "MOVA + fixed-addr CMP/JMPC must be FixedAddr affine-eligible");
+        Require(sess.LiveInputRegMask() == 0x1U,
+                "MOVA + forward JMPC slice must only keep live v0 in LiveInputMask");
+
+        // Test both a0.x = 0 (JMPC taken -> skips ADD c1) and a0.x = 1 (JMPC not taken -> adds c1).
+        for (const float zAddr : {0.0F, 1.0F}) {
+            sh.Inputs[0] = {0.25F, -0.75F, zAddr, 1.0F};
+            sh.Inputs[2] = {42.0F, 43.0F, 44.0F, 45.0F};
+            Vec4 out{};
+            Require(sess.Eval(sh.Inputs, out), "MOVA + JMPC eval failed");
+            const auto ref = sh.Run();
+            Require(ref.Completed, "MOVA + JMPC reference failed");
+            RequireVector(out, ref.Outputs[0], "MOVA + JMPC output mismatch");
+        }
+    }
+
+    // 3. Vertex-varying CMP + forward JMPC modifying live reg:
+    //    must build inline slice (HasStraightLineSlice=true) and match reference,
+    //    but MUST NOT be classified Affine or FixedAddrAffine!
+    {
+        Shader sh;
+        const uint32_t all = sh.Desc("xyzw");
+        sh.Floats[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+        sh.Floats[1] = {5.0F, 0.0F, 0.0F, 0.0F};
+        sh.Code = {
+            F1(MOV, R(0), V(0), 0, all),
+            Cmp(C(0), V(0), GT, GT, all),
+            F2(JMPC, 4, 0, CondX, true, false),
+            F1(ADD, R(0), C(1), R(0), all),
+            F1(MOV, O(0), R(0), 0, all),
+            F2(END, 0, 0),
+        };
+        PicaVertexProgramCpuInput inp;
+        inp.Program = sh.Code;
+        inp.Swizzles = sh.Descriptors;
+        inp.FloatUniforms = &sh.Floats;
+        inp.IntegerUniforms = &sh.Integers;
+        inp.BooleanUniforms = &sh.Booleans;
+        inp.EntryPoint = 0U;
+
+        PicaVertexProgramOutputSession sess;
+        Require(sess.Init(inp, 0U) && sess.HasStraightLineSlice(),
+                "vertex-varying CMP/JMPC must still build inline slice");
+        Require(!sess.CanUseAffineBounds({0U, 1U, 2U, 3U}) &&
+                    !sess.CanUseFixedAddrAffineBounds({0U, 1U, 2U, 3U}),
+                "vertex-varying CMP/JMPC modifying live reg must not be affine");
+        for (const float vx : {-1.0F, 1.0F}) {
+            sh.Inputs[0] = {vx, 0.5F, 0.0F, 1.0F};
+            Vec4 out{};
+            Require(sess.Eval(sh.Inputs, out), "vertex-varying JMPC eval failed");
+            const auto ref = sh.Run();
+            Require(ref.Completed, "vertex-varying JMPC reference failed");
+            RequireVector(out, ref.Outputs[0], "vertex-varying JMPC output mismatch");
+        }
+    }
+
+    // 4. Forward no-else IFC modifying live reg + WritesCmp guard on a
+    //    skipped dynamic IFC region whose CMP affects a later live JMPC.
+    {
+        Shader sh;
+        const uint32_t all = sh.Desc("xyzw");
+        sh.Floats[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+        sh.Floats[1] = {2.0F, -1.0F, 0.0F, 0.0F};
+        sh.Floats[2] = {10.0F, 0.0F, 0.0F, 0.0F};
+        sh.Code = {
+            F1(MOV, R(0), V(0), 0, all),
+            F1(MOV, R(2), C(0), 0, all),
+            Cmp(C(1), R(2), GT, GT, all),       // c1.x > 0 (true), c1.y > 0 (false)
+            F2(IFC, 5, 0, CondX, true, false),  // no-else IFC (dst=5, num=0): body is PC 4
+            F1(ADD, R(0), C(2), R(0), all),     // executed when c1.x > 0
+            F1(MOV, O(0), R(0), 0, all),
+            F2(END, 0, 0),
+        };
+        PicaVertexProgramCpuInput inp;
+        inp.Program = sh.Code;
+        inp.Swizzles = sh.Descriptors;
+        inp.FloatUniforms = &sh.Floats;
+        inp.IntegerUniforms = &sh.Integers;
+        inp.BooleanUniforms = &sh.Booleans;
+        inp.EntryPoint = 0U;
+
+        PicaVertexProgramOutputSession sess;
+        Require(sess.Init(inp, 0U) && sess.HasStraightLineSlice() &&
+                    sess.CanUseAffineBounds({0U, 1U, 2U, 3U}),
+                "uniform CMP + no-else IFC must build affine inline slice");
+        for (const float c1x : {2.0F, -2.0F}) {
+            sh.Floats[1][0] = c1x;
+            sh.Inputs[0] = {0.5F, 0.25F, 0.0F, 1.0F};
+            Vec4 out{};
+            Require(sess.Eval(sh.Inputs, out), "no-else IFC eval failed");
+            const auto ref = sh.Run();
+            Require(ref.Completed, "no-else IFC reference failed");
+            RequireVector(out, ref.Outputs[0], "no-else IFC output mismatch");
+        }
+
+        // Skipped IFC region that writes ONLY CMP (no live reg writes) followed
+        // by a live JMPC depending on CMP: WritesCmp guard must keep the slice
+        // sound (never silently drop the CMP inside the skipped IFC!).
+        Shader cmpGuard;
+        const uint32_t gAll = cmpGuard.Desc("xyzw");
+        cmpGuard.Floats[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+        cmpGuard.Floats[1] = {1.0F, 0.0F, 0.0F, 0.0F};
+        cmpGuard.Floats[2] = {7.0F, 0.0F, 0.0F, 0.0F};
+        cmpGuard.Code = {
+            F1(MOV, R(0), V(0), 0, gAll),
+            F1(MOV, R(2), C(1), 0, gAll),
+            Cmp(C(0), V(0), LT, LT, gAll),         // cmp.x = (0 < v0.x) = (v0.x > 0)
+            F2(IFC, 5, 0, CondX, true, false),     // if (v0.x > 0) {
+            Cmp(C(0), R(2), GT, GT, gAll),         //   cmp.x = (0 > c1.x) = false (modifies CMP!)
+            // } (PC 5)
+            F2(JMPC, 7, 0, CondX, true, false),    // if (cmp.x) jump to PC 7
+            F1(ADD, R(0), C(2), R(0), gAll),       // runs when cmp.x == false
+            F1(MOV, O(0), R(0), 0, gAll),
+            F2(END, 0, 0),
+        };
+        inp.Program = cmpGuard.Code;
+        inp.Swizzles = cmpGuard.Descriptors;
+        inp.FloatUniforms = &cmpGuard.Floats;
+        Require(sess.Init(inp, 0U), "WritesCmp guard session init failed");
+        for (const float vx : {-1.0F, 1.0F}) {
+            cmpGuard.Inputs[0] = {vx, 0.0F, 0.0F, 1.0F};
+            Vec4 out{};
+            Require(sess.Eval(cmpGuard.Inputs, out), "WritesCmp guard eval failed");
+            const auto ref = cmpGuard.Run();
+            Require(ref.Completed, "WritesCmp guard reference failed");
+            RequireVector(out, ref.Outputs[0], "WritesCmp guard output mismatch");
+        }
+    }
+}
+
 void TestGeometryEmitAndSetEmit() {
     gSection = "geometry emit and setemit";
     constexpr uint32_t kOpEmit = 0x2AU;
@@ -2303,6 +2544,7 @@ int main() {
     TestProgramIdentityCache();
     TestStaticFlatteningAndOutputSlice();
     TestLoopUnrollingDeadBranchSlicingAndAffine();
+    TestBoundedCallEarlyExitAndInlineConditionalSlices();
     TestGeometryEmitAndSetEmit();
     std::cout << "sm3dl_pica_vertex_program_cpu_tests: ok\n";
     return 0;

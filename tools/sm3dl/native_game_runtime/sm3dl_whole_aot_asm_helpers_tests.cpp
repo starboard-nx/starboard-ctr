@@ -1258,6 +1258,243 @@ void TestNativeFastLibcDiscoveryAndExecution() {
             callFastLibc(&sm3dl_fast_set_mtx44_entry, addrGot, addrA, kCmdHdr, 0x0010EE08U, outR0, outX3);
             Require(readU32s(addrGot, 17U) == readU32s(addrRef, 17U), "leaf set_mtx44 bit-exact");
         }
+
+        // CTR SDK graphics command-buffer routines: MakePaddingCommand,
+        // MakeJumpCommand, CommandBufferJumpHelper::Put, Uniform::MakeLoadCommand.
+        {
+            std::vector<uint32_t> grWords;
+            const auto appendGr = [&](std::initializer_list<uint32_t> insns) -> uint32_t {
+                const uint32_t pc = 0x00100000U + static_cast<uint32_t>(grWords.size() * 4U);
+                grWords.insert(grWords.end(), insns.begin(), insns.end());
+                grWords.push_back(0xE1A00000U);
+                return pc;
+            };
+            const auto encodeBl = [](uint32_t blPc, uint32_t targetPc) -> uint32_t {
+                const int32_t disp = (static_cast<int32_t>(targetPc) - static_cast<int32_t>(blPc + 8U)) >> 2;
+                return 0xEB000000U | (static_cast<uint32_t>(disp) & 0x00FFFFFFU);
+            };
+            // Embed GetPhysicalAddress + __aeabi_memcpy4 so Pass 2/3 can validate BL targets.
+            const uint32_t pPhys = appendGr({
+                0xE1A00000U, 0xE280133BU, 0xE3510302U, 0xE3A01000U, 0x32801303U, 0x3A000006U,
+                0xE28024E1U, 0xE3520606U, 0x3A000002U, 0xE280220FU, 0xE25226F6U, 0x1A000000U,
+                0xE28014F9U, 0xE1A00001U, 0xE12FFF1EU,
+            });
+            const uint32_t pMc4 = appendGr({
+                0xE92D47F0U, 0xE2522020U, 0x3A000009U, 0xE8B10078U,
+                0xF5D1F040U, 0xE8B10780U, 0xE8A00078U, 0xE2522020U,
+                0xE8BD87F0U,
+            });
+            const uint32_t pPad = appendGr({
+                0xE311000FU, 0x0A00000FU, 0xE1A01E01U, 0xE1A01F21U, 0xE261C004U, 0xE35C0000U,
+                0xDA00000AU, 0xE2401004U, 0xE31C0001U, 0xE3A03000U, 0x15A13004U, 0xE1B020CCU,
+                0x0A000003U, 0xE5813004U, 0xE2522001U, 0xE5A13008U, 0x1AFFFFFBU, 0xE080010CU,
+                0xE12FFF1EU,
+            });
+            const uint32_t pJmp = 0x00100000U + static_cast<uint32_t>(grWords.size() * 4U);
+            appendGr({
+                0xE59FC04CU, 0xE1A031A3U, 0xE92D4010U, 0xE4803004U, 0xE3A03000U, 0xE480C004U,
+                0xE5810000U, 0xE2804004U, 0xE5803000U, 0xE1A00002U,
+                encodeBl(pJmp + 40U, pPhys),
+                0xE1A001A0U, 0xE4840004U, 0xE2840008U,
+                encodeBl(pJmp + 56U, pPhys),
+                0xE1A001A0U, 0xE3A01001U, 0xE1C400F0U, 0xE2844004U, 0xE2840004U, 0xE8BD8010U,
+                0x804F0238U,
+            });
+            const uint32_t pPut = 0x00100000U + static_cast<uint32_t>(grWords.size() * 4U);
+            appendGr({
+                0xE3510000U, 0x012FFF1EU, 0xE92D40F8U, 0xE1A05001U, 0xE1A04000U, 0xE5901008U,
+                0xE5900000U, 0xE1A06002U, 0xE0401001U, 0xE3C11003U, 0xE2811018U,
+                encodeBl(pPut + 44U, pPad),
+                0xE1A03006U, 0xE1A02005U, 0xE1A0100DU, 0xE5840000U,
+                encodeBl(pPut + 64U, pJmp),
+                0xE594100CU, 0xE5840000U, 0xE3510000U, 0x0A000003U, 0xE5942008U, 0xE0400002U,
+                0xE1A001A0U, 0xE5810000U, 0xE5941010U, 0xE5940000U, 0xE59D2000U, 0xE3510000U,
+                0xE2841008U, 0xE8810005U, 0x1A000003U, 0xE5941004U, 0xE0400001U, 0xE3C00003U,
+                0xE5840010U, 0xE8BD80F8U,
+            });
+            const uint32_t pUni = 0x00100000U + static_cast<uint32_t>(grWords.size() * 4U);
+            appendGr({
+                0xE92D4070U, 0xE1A00002U, 0xE59F5068U, 0xE20320FFU, 0xE59D4010U, 0xE1A0C001U,
+                0xE3822102U, 0xE88C0024U, 0xE1A02104U, 0xE18539C5U, 0xE1A05A02U, 0xE490C004U,
+                0xE2811008U, 0xE2455601U, 0xE1833005U, 0xE5813004U, 0xE2814008U, 0xE581C000U,
+                0xE1A01102U, 0xE2415004U, 0xE1A01000U, 0xE1A02005U, 0xE1A00004U,
+                encodeBl(pUni + 92U, pMc4),
+                0xE3C50003U, 0xE0801004U, 0xE3A02000U, 0xE2810004U, 0xE5812000U, 0xE8BD8070U,
+                0x000F02C0U,
+            });
+            Sm3dlNativeGame::CtrFastLibcFunctions grFound{};
+            Sm3dlNativeGame::FindCtrFastLibcFunctions(
+                0x00100000U,
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(grWords.data()),
+                                         grWords.size() * 4U),
+                grFound);
+            Require(grFound.GrMakePaddingCmdPcs.First() == pPad &&
+                        grFound.GrMakeJumpCmdPcs.First() == pJmp &&
+                        grFound.GrJumpHelperPutPcs.First() == pPut &&
+                        grFound.GrUniformMakeLoadCmdPcs.First() == pUni,
+                    "FindCtrFastLibcFunctions must discover all 4 CTR graphics command routines");
+
+            const auto callFastLibcEx = [&](void (*fn)() noexcept, uint32_t r0, uint32_t r1,
+                                            uint32_t r2, uint32_t r3, uint32_t sp,
+                                            uint32_t lr, uint32_t& resR0, uint64_t& resX3) {
+                sm3dl::recomp::a32::GuestState gs{};
+                Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                s.R[0] = r0;
+                s.R[1] = r1;
+                s.R[2] = r2;
+                s.R[3] = r3;
+                s.R[13] = sp;
+                s.R[14] = lr;
+                auto* fastGroups = reinterpret_cast<uint8_t*>(&mem) + 88U;
+                uint64_t initGen = 0U;
+                std::memcpy(&initGen, fastGroups - 32U, sizeof(initGen));
+                register uint64_t x0 asm("x0") = 0U;
+                register uint64_t x1 asm("x1") = 0U;
+                register uint64_t x3 asm("x3") = initGen;
+                register uint64_t x4 asm("x4") = 10U;
+                register void* x20 asm("x20") = &ctx;
+                register void* x21 asm("x21") = &s;
+                register void* x22 asm("x22") = fastGroups;
+                register void* x16 asm("x16") = reinterpret_cast<void*>(fn);
+                asm volatile(
+                    "blr x16\n"
+                    : "+r"(x0), "+r"(x1), "+r"(x3), "+r"(x4), "+r"(x16)
+                    : "r"(x20), "r"(x21), "r"(x22)
+                    : "x2", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+                      "x14", "x15", "x17", "x30",
+                      "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                      "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                      "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+                      "cc", "memory");
+                resR0 = s.R[0];
+                resX3 = x3;
+                Require(x4 == 9U, "gr fast-ABI budget decrement");
+                uint64_t memGen = 0U;
+                std::memcpy(&memGen, fastGroups - 32U, sizeof(memGen));
+                Require(resX3 == memGen, "gr fast-ABI x3 synced with mRangeGeneration");
+            };
+
+            auto writeU32s = [&](uint32_t addr, const std::vector<uint32_t>& vals) {
+                Require(mem.WriteBytes(addr, std::span<const uint8_t>(
+                                                 reinterpret_cast<const uint8_t*>(vals.data()),
+                                                 vals.size() * 4U)),
+                        "write u32s");
+            };
+
+            // Test both single-page (0x4000) and page-crossing (0x0FF8) addresses!
+            for (const uint32_t off : {0x4000U, 0x0FF8U}) {
+                const uint32_t cmdRef = kBase + off;
+                const uint32_t cmdGot = kBase + off + 0x400U;
+                const uint32_t slotRef = kBase + off + 0x800U;
+                const uint32_t slotGot = kBase + off + 0x804U;
+                const uint32_t spAddr = kBase + 0x5000U;
+                uint32_t fault = 0U;
+
+                // 1. MakePaddingCommand across all alignment residues.
+                for (const uint32_t byteSz : {0U, 16U, 1U, 4U, 8U, 12U, 20U, 28U}) {
+                    const std::vector<uint32_t> sentinel(6U, 0xDEADBEEFU);
+                    writeU32s(cmdRef, sentinel);
+                    writeU32s(cmdGot, sentinel);
+                    uint32_t refNext = 0U;
+                    Require(Sm3dlNativeGame::ExecuteCtrFastGrMakePaddingCmd(
+                                mem, cmdRef, byteSz, refNext, fault),
+                            "ref gr_pad");
+                    callFastLibcEx(&sm3dl_fast_gr_make_padding_entry, cmdGot, byteSz, 0U, 0U, spAddr,
+                                   0x0010EF01U, outR0, outX3);
+                    Require((outR0 - cmdGot) == (refNext - cmdRef) &&
+                                readU32s(cmdGot, 6U) == readU32s(cmdRef, 6U),
+                            "leaf gr_pad parity");
+                }
+
+                // 2. MakeJumpCommand with FCRAM, VRAM, and unmapped target VAs.
+                for (const uint32_t targetVa : {0x14004000U, 0x1F200080U, 0x00100000U}) {
+                    uint32_t refNext = 0U;
+                    Require(Sm3dlNativeGame::ExecuteCtrFastGrMakeJumpCmd(
+                                mem, cmdRef, slotRef, targetVa, 0x180U, refNext, fault),
+                            "ref gr_jmp");
+                    callFastLibcEx(&sm3dl_fast_gr_make_jump_entry, cmdGot, slotGot, targetVa,
+                                   0x180U, spAddr, 0x0010EF02U, outR0, outX3);
+                    Require(outR0 == cmdGot + 24U && refNext == cmdRef + 24U, "gr_jmp return ptr");
+                    const auto wRef = readU32s(cmdRef, 6U);
+                    const auto wGot = readU32s(cmdGot, 6U);
+                    // Words 0..3 and 5 must be identical; word 4 is VA2PA(nextCmd)>>3.
+                    Require(wGot[0] == wRef[0] && wGot[1] == wRef[1] && wGot[2] == wRef[2] &&
+                                wGot[3] == wRef[3] && wGot[5] == wRef[5] &&
+                                wGot[4] == (Sm3dlNativeGame::ExecuteCtrFastGetPhysicalAddress(cmdGot + 24U) >> 3U),
+                            "gr_jmp packet words parity");
+                    Require(readU32s(slotGot, 1U)[0] == cmdGot + 8U &&
+                                readU32s(slotRef, 1U)[0] == cmdRef + 8U,
+                            "gr_jmp outSizePtr parity");
+                }
+
+                // 3. CommandBufferJumpHelper::Put (target==0, 1st call unaligned, 2nd call with prevSizePtr).
+                const uint32_t hRef = kBase + off + 0x900U;
+                const uint32_t hGot = kBase + off + 0x940U;
+                // Initial state: cur = cmd + 4 (needs padding!), start = cmd, secStart = cmd, prevSizePtr = 0, firstSecSize = 0.
+                writeU32s(hRef, {cmdRef + 4U, cmdRef, cmdRef, 0U, 0U});
+                writeU32s(hGot, {cmdGot + 4U, cmdGot, cmdGot, 0U, 0U});
+                writeU32s(cmdRef, std::vector<uint32_t>(32U, 0xCAFEBABEU));
+                writeU32s(cmdGot, std::vector<uint32_t>(32U, 0xCAFEBABEU));
+                // targetCmd == 0 -> no-op.
+                callFastLibcEx(&sm3dl_fast_gr_jump_helper_put_entry, hGot, 0U, 0x40U, 0U, spAddr,
+                               0x0010EF03U, outR0, outX3);
+                Require(outR0 == hGot && readU32s(hGot, 5U)[0] == cmdGot + 4U, "gr_put null target noop");
+                // Call 1: mPrevSizePtr == 0, mFirstSectionByteSize == 0 -> pads & sets firstSecSize.
+                uint32_t refR0 = 0U;
+                Require(Sm3dlNativeGame::ExecuteCtrFastGrJumpHelperPut(
+                            mem, hRef, 0x14080000U, 0x200U, refR0, fault),
+                        "ref gr_put 1");
+                callFastLibcEx(&sm3dl_fast_gr_jump_helper_put_entry, hGot, 0x14080000U, 0x200U, 0U,
+                               spAddr, 0x0010EF04U, outR0, outX3);
+                const auto hr1 = readU32s(hRef, 5U);
+                const auto hg1 = readU32s(hGot, 5U);
+                Require(outR0 == refR0 && (hg1[0] - cmdGot) == (hr1[0] - cmdRef) &&
+                            (hg1[2] - cmdGot) == (hr1[2] - cmdRef) &&
+                            (hg1[3] - cmdGot) == (hr1[3] - cmdRef) &&
+                            hg1[4] == hr1[4] && hg1[4] != 0U,
+                        "gr_put 1st call helper state parity");
+                // Advance current pointer by 12 bytes, then Call 2: patches *mPrevSizePtr, keeps firstSecSize.
+                writeU32s(hRef, {hr1[0] + 12U});
+                writeU32s(hGot, {hg1[0] + 12U});
+                Require(Sm3dlNativeGame::ExecuteCtrFastGrJumpHelperPut(
+                            mem, hRef, 0x1F100000U, 0x80U, refR0, fault),
+                        "ref gr_put 2");
+                callFastLibcEx(&sm3dl_fast_gr_jump_helper_put_entry, hGot, 0x1F100000U, 0x80U, 0U,
+                               spAddr, 0x0010EF05U, outR0, outX3);
+                const auto hr2 = readU32s(hRef, 5U);
+                const auto hg2 = readU32s(hGot, 5U);
+                Require((outR0 - cmdGot) == (refR0 - cmdRef) &&
+                            (hg2[0] - cmdGot) == (hr2[0] - cmdRef) &&
+                            (hg2[2] - cmdGot) == (hr2[2] - cmdRef) &&
+                            (hg2[3] - cmdGot) == (hr2[3] - cmdRef) &&
+                            hg2[4] == hr2[4] &&
+                            readU32s(hg1[3], 1U)[0] == readU32s(hr1[3], 1U)[0] &&
+                            readU32s(hg1[3], 1U)[0] != 0U,
+                        "gr_put 2nd call patched prevSizePtr and helper parity");
+
+                // 4. Uniform::MakeLoadCommand for vec4Count = 1, 3, 16.
+                const uint32_t srcAddr = kBase + off + 0xB00U;
+                std::vector<uint32_t> srcWords(64U);
+                for (uint32_t idx = 0U; idx < 64U; ++idx) {
+                    srcWords[idx] = 0x3F800000U + idx * 0x00010101U;
+                }
+                writeU32s(srcAddr, srcWords);
+                for (const uint32_t vec4Count : {1U, 3U, 16U}) {
+                    writeU32s(spAddr, {vec4Count});
+                    uint32_t refNext = 0U;
+                    Require(Sm3dlNativeGame::ExecuteCtrFastGrUniformMakeLoadCmd(
+                                mem, cmdRef, srcAddr, 86U, vec4Count, refNext, fault),
+                            "ref gr_uni");
+                    callFastLibcEx(&sm3dl_fast_gr_uniform_load_entry, 0x12345678U, cmdGot, srcAddr,
+                                   86U, spAddr, 0x0010EF06U, outR0, outX3);
+                    const uint32_t totalWords = 4U + vec4Count * 4U;
+                    Require((outR0 - cmdGot) == totalWords * 4U &&
+                                (refNext - cmdRef) == totalWords * 4U &&
+                                readU32s(cmdGot, totalWords) == readU32s(cmdRef, totalWords),
+                            "gr_uni packet words and return ptr parity");
+                }
+            }
+        }
     }
 #endif
 }

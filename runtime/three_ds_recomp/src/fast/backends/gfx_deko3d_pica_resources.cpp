@@ -327,7 +327,17 @@ bool PicaResources::Init(Device& device) {
     }
     std::ifstream budget(SwitchPath("config/gl_texture_budget_mb"));
     const std::string text((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
-    const uint64_t defaultBudgetBytes = mTexturePack ? (256ULL << 20) : PicaGlResidency::Policy{}.BudgetBytes;
+    uint64_t packDefaultBudgetBytes = 256ULL << 20;
+    uint64_t totalProcessMemory = 0U;
+    if (mTexturePack &&
+        R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
+        totalProcessMemory >= (2560ULL << 20)) {
+        // Full title-override RAM (~3.2 GiB): give HD texture packs a 512 MiB
+        // residency budget so large overworld packs stay resident across area
+        // transitions instead of evicting and re-uploading every region change.
+        packDefaultBudgetBytes = 512ULL << 20;
+    }
+    const uint64_t defaultBudgetBytes = mTexturePack ? packDefaultBudgetBytes : PicaGlResidency::Policy{}.BudgetBytes;
     mBudgetBytes = PicaGlResidency::ParseBudgetBytes(text, defaultBudgetBytes);
     if (std::ifstream trim(SwitchPath("config/gl_uniform_trim")); trim) {
         std::string line;

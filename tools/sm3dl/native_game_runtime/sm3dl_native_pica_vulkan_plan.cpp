@@ -1452,16 +1452,15 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 fragmentCacheKey);
             if (uber == shaderCache->UberFragmentsBySpecializedKey.end()) {
                 Sm3dlPicaVulkanCachedUberFragment entry;
-                Sm3dlPicaGeneratedFragmentShader generated(
-                    Sm3dlPicaUninitializedTag{});
                 // A draw the parametric program cannot express keeps only its
                 // specialized program; that is reported by the backend.
                 std::string uberError;
                 const auto uberGenStarted = std::chrono::steady_clock::now();
-                entry.Available = GenerateSm3dlPicaFragmentShader(
-                    submission.Packet, submission.State, generated, &uberError,
-                    Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
-                    Sm3dlPicaTevMode::Parametric);
+                entry.Available = BuildSm3dlPicaParametricFragmentShaderCached(
+                    submission.Packet, submission.State,
+                    shaderCache->ParametricFragmentTemplates,
+                    entry.StateKey, entry.Source, entry.Identity, entry.Hooks,
+                    &uberError, Sm3dlPicaShaderBuildPurpose::RuntimeDraw);
                 RecordShaderGenElapsed(uberGenStarted);
                 static const bool diagnostics = [] {
                     const char* value = std::getenv("SM3DL_UBER_DIAGNOSTICS");
@@ -1470,13 +1469,6 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 if (!entry.Available && diagnostics)
                     std::fprintf(stderr, "SM3DL_UBER_NO_PARAMETRIC key=%016llx error=%s\n",
                                  static_cast<unsigned long long>(fragmentShaderKey), uberError.c_str());
-                if (entry.Available) {
-                    entry.StateKey = generated.StateKey;
-                    entry.Identity = generated.SourceIdentity;
-                    entry.Hooks = generated.Hooks;
-                    entry.Source = std::make_shared<const std::string>(
-                        std::move(generated.Source));
-                }
                 uber = shaderCache->UberFragmentsBySpecializedKey.emplace(
                     fragmentCacheKey, std::move(entry)).first;
             }

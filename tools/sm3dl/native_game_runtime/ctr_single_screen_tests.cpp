@@ -5432,6 +5432,49 @@ void TestCtrWidescreenFilter() {
         Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountBeforeAnim + 4U,
                 "closing fade of band dialogue over dim quad must keep transforming");
 
+        // Tall bottom-band signage panel (e.g. top=117, bottom=245, width>320)
+        // over a blended full-screen dim scrim must stay classified as a bottom
+        // band dialogue rather than a centered confirmation modal, so both the
+        // plank and its text receive UpperDialogTransform when Src bounds cover it.
+        {
+            CtrWidescreenFilter signFilter(queue, mem, kWide);
+            CtrTitleProfile::UpperDialogTransform signTx = tx;
+            signTx.SrcLeft = -80.0F;
+            signTx.SrcTop = 80.0F;
+            signTx.SrcRight = 480.0F;
+            signTx.SrcBottom = 264.0F;
+            signFilter.SetUpperDialogTransform(signTx);
+            const uint64_t txCountBeforeSign = signFilter.Stats().TransformedUpperDialogDraws;
+            for (int frame = 0; frame < 2; ++frame) {
+                Require(signFilter.SubmitDrawPacket(makeDimScrim()), "sign dim quad");
+                Require(signFilter.SubmitDrawPacket(makeUpperPerspDepthless(-56.0F, 117.0F, 456.0F, 245.0F)),
+                        "sign backdrop");
+                Require(signFilter.SubmitDrawPacket(makeUpperPerspDepthless(60.0F, 148.0F, 340.0F, 212.0F)),
+                        "sign inner text");
+                Require(signFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sign upper xfer");
+                Require(signFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sign lower xfer");
+                (void)queue.TakePendingBatch();
+            }
+            Require(signFilter.Stats().TransformedUpperDialogDraws == txCountBeforeSign + 4U &&
+                        !signFilter.UpperCenterModalActive(),
+                    "tall bottom-band signage over dim scrim must transform without tripping center modal");
+            // A centered modal straddling the middle gap (top=56 < 105, bottom=148 > 135)
+            // must still NOT transform even with wide Src bounds.
+            Require(signFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sign modal clear upper");
+            Require(signFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sign modal clear lower");
+            (void)queue.TakePendingBatch();
+            const uint64_t txBeforeModal = signFilter.Stats().TransformedUpperDialogDraws;
+            Require(signFilter.SubmitDrawPacket(makeDimScrim()), "sign modal dim");
+            Require(signFilter.SubmitDrawPacket(makeUpperPerspDepthless(50.0F, 56.0F, 350.0F, 148.0F)),
+                    "sign modal body");
+            Require(signFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sign modal upper");
+            Require(signFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sign modal lower");
+            (void)queue.TakePendingBatch();
+            Require(signFilter.Stats().TransformedUpperDialogDraws == txBeforeModal &&
+                        signFilter.UpperCenterModalActive(),
+                    "centered modal over dim scrim must remain untransformed even with wide Src bounds");
+        }
+
         // UpperHudAction::Suppress with SuppressDuringWideOverlay=true drops
         // off-bottom sliding HUD draws during gameplay while yielding when a
         // wide dialogue overlay is present.

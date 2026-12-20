@@ -1,4 +1,5 @@
 #include "sm3dl_native_pica_shader_gen.h"
+#include "sm3dl_native_pica_source_builder.h"
 #include "sm3dl_native_pica_affine_layout.h"
 
 #include "nihstro/shader_bytecode.h"
@@ -51,8 +52,8 @@ std::string OutputRegisterName(uint32_t index) {
     return "pica_output" + std::to_string(index);
 }
 
-size_t StreamOffset(std::ostringstream& stream) {
-    return static_cast<size_t>(stream.tellp());
+size_t StreamOffset(const PicaShaderSourceBuilder& stream) noexcept {
+    return stream.Offset();
 }
 
 bool PreviousScopedIdentifier(std::string_view token) {
@@ -1465,7 +1466,7 @@ bool GenerateSm3dlPicaVertexShader(
         hooks.Semantics |= PicaVertexShaderSemantic::SurfaceProgram;
     }
 
-    std::ostringstream source;
+    PicaShaderSourceBuilder source(body.size() + 4096U);
     source << "#version 450\n";
     for (size_t index = 0; index < 16U; ++index) {
         source << "layout(location=" << index << ") in vec4 "
@@ -1543,7 +1544,7 @@ bool GenerateSm3dlPicaVertexShader(
     source << "}\n";
 
     shader.StateKey = ComputeSm3dlPicaVertexShaderStateKey(packet);
-    shader.Source = source.str();
+    shader.Source = source.Take();
     shader.SourceIdentity =
         Sm3dl::Renderer::IdentifyPicaShaderSource(shader.Source);
     hooks.SourceSize = shader.Source.size();

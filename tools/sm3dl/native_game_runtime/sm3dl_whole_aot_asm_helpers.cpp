@@ -1575,6 +1575,78 @@ Sm3dlWholeAotFlow sm3dl_native_set_mtx44_fast_c(
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_gr_make_padding_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t nextCmd = state->R[0];
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastGrMakePaddingCmd(context->Memory, state->R[0], state->R[1],
+                                        nextCmd, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    state->R[0] = nextCmd;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_gr_make_jump_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t nextCmd = state->R[0];
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastGrMakeJumpCmd(context->Memory, state->R[0], state->R[1],
+                                     state->R[2], state->R[3], nextCmd, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    state->R[0] = nextCmd;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_gr_jump_helper_put_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t outR0 = state->R[0];
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastGrJumpHelperPut(context->Memory, state->R[0], state->R[1],
+                                       state->R[2], outR0, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    state->R[0] = outR0;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_gr_uniform_load_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t vec4Count = 0U;
+    if (!context->Memory.ReadFast<uint32_t>(state->R[13], &vec4Count)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], state->R[13]);
+    }
+    uint32_t nextCmd = state->R[1];
+    uint32_t faultAddr = 0U;
+    if (!ExecuteCtrFastGrUniformMakeLoadCmd(context->Memory, state->R[1], state->R[2],
+                                            state->R[3], vec4Count, nextCmd, faultAddr)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
+    }
+    state->R[0] = nextCmd;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
 } // extern "C"
 
 #if defined(__aarch64__) && defined(__ELF__)
@@ -2614,5 +2686,335 @@ __asm__(
     "  b     .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lsm44_slow, sm3dl_native_set_mtx44_fast_c\n"
     ".size sm3dl_fast_set_mtx44_entry, .-sm3dl_fast_set_mtx44_entry\n"
+    // Helper macro: inline CTR VA->PA shifted right by 3 (8-byte PICA units).
+    ".macro SM3DL_FAST_VA2PA_SHR3 in, out, tmp1, tmp2\n"
+    "  movz \\tmp1, #0x1400, lsl #16\n"
+    "  sub  \\tmp1, \\in, \\tmp1\n"
+    "  movz \\tmp2, #0x0800, lsl #16\n"
+    "  cmp  \\tmp1, \\tmp2\n"
+    "  b.hs 90f\n"
+    "  movz \\tmp2, #0x0C00, lsl #16\n"
+    "  add  \\out, \\in, \\tmp2\n"
+    "  b    92f\n"
+    "90:\n"
+    "  movz \\tmp1, #0x1F00, lsl #16\n"
+    "  sub  \\tmp1, \\in, \\tmp1\n"
+    "  cmp  \\tmp1, #0x600, lsl #12\n"
+    "  b.hi 91f\n"
+    "  movz \\tmp2, #0x0700, lsl #16\n"
+    "  sub  \\out, \\in, \\tmp2\n"
+    "  b    92f\n"
+    "91:\n"
+    "  mov  \\out, #0\n"
+    "92:\n"
+    "  lsr  \\out, \\out, #3\n"
+    ".endm\n"
+    // Pure-leaf single-page CTR MakePaddingCommand (R[0]=cmd, R[1]=byteSize -> R[0]=nextCmd).
+    ".balign 16\n"
+    ".global sm3dl_fast_gr_make_padding_entry\n"
+    ".type sm3dl_fast_gr_make_padding_entry, %function\n"
+    "sm3dl_fast_gr_make_padding_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  and  w9, w9, #15\n"
+    "  cbz  w9, .Lfast_libc_leaf_ret\n"
+    "  lsr  w9, w9, #2\n"
+    "  mov  w10, #4\n"
+    "  sub  w10, w10, w9\n"
+    "  lsl  w11, w10, #2\n"
+    "  and  w12, w8, #4095\n"
+    "  add  w13, w12, w11\n"
+    "  cmp  w13, #4096\n"
+    "  b.hi .Lgrpad_slow\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lgrpad_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lgrpad_slow\n"
+    "  add  x13, x15, x12\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lgrpad_slow\n"
+    "  str  wzr, [x13]\n"
+    "  cmp  w10, #1\n"
+    "  b.eq 73f\n"
+    "  str  wzr, [x13, #4]\n"
+    "  cmp  w10, #2\n"
+    "  b.eq 73f\n"
+    "  str  wzr, [x13, #8]\n"
+    "  cmp  w10, #3\n"
+    "  b.eq 73f\n"
+    "  str  wzr, [x13, #12]\n"
+    "73:\n"
+    "  add  w8, w8, w11\n"
+    "  str  w8, [x21]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lgrpad_slow, sm3dl_native_gr_make_padding_fast_c\n"
+    ".size sm3dl_fast_gr_make_padding_entry, .-sm3dl_fast_gr_make_padding_entry\n"
+    // Pure-leaf single-page CTR MakeJumpCommand (R[0]=cmd, R[1]=outSizePtr, R[2]=targetCmd, R[3]=targetBytes).
+    ".balign 16\n"
+    ".global sm3dl_fast_gr_make_jump_entry\n"
+    ".type sm3dl_fast_gr_make_jump_entry, %function\n"
+    "sm3dl_fast_gr_make_jump_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldp  w10, w11, [x21, #8]\n"
+    "  and  w12, w8, #4095\n"
+    "  cmp  w12, #4072\n"
+    "  b.hi .Lgrjmp_slow\n"
+    "  and  w13, w9, #4095\n"
+    "  cmp  w13, #4092\n"
+    "  b.hi .Lgrjmp_slow\n"
+    "  sub  w17, w8, #3\n"
+    "  sub  w17, w9, w17\n"
+    "  cmp  w17, #27\n"
+    "  b.lo .Lgrjmp_slow\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lgrjmp_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lgrjmp_slow\n"
+    "  add  x5, x15, x12\n"
+    "  lsr  x15, x9, #20\n"
+    "  ldr  x16, [x22, x15, lsl #3]\n"
+    "  cbz  x16, .Lgrjmp_slow\n"
+    "  ubfx x15, x9, #12, #8\n"
+    "  add  x16, x16, x15, lsl #5\n"
+    "  ldr  x15, [x16, #8]\n"
+    "  cbz  x15, .Lgrjmp_slow\n"
+    "  add  x6, x15, x13\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lgrjmp_slow\n"
+    "  lsr  w0, w11, #3\n"
+    "  movz w1, #0x0238\n"
+    "  movk w1, #0x804F, lsl #16\n"
+    "  stp  w0, w1, [x5]\n"
+    "  add  w2, w8, #8\n"
+    "  str  w2, [x6]\n"
+    "  SM3DL_FAST_VA2PA_SHR3 w10, w0, w1, w17\n"
+    "  stp  wzr, w0, [x5, #8]\n"
+    "  add  w7, w8, #24\n"
+    "  SM3DL_FAST_VA2PA_SHR3 w7, w0, w1, w17\n"
+    "  mov  w1, #1\n"
+    "  stp  w0, w1, [x5, #16]\n"
+    "  str  w7, [x21]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  str  x3, [x16, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lgrjmp_slow, sm3dl_native_gr_make_jump_fast_c\n"
+    ".size sm3dl_fast_gr_make_jump_entry, .-sm3dl_fast_gr_make_jump_entry\n"
+    // Pure-leaf single-page CTR CommandBufferJumpHelper::Put (R[0]=this, R[1]=targetCmd, R[2]=targetBytes).
+    ".balign 16\n"
+    ".global sm3dl_fast_gr_jump_helper_put_entry\n"
+    ".type sm3dl_fast_gr_jump_helper_put_entry, %function\n"
+    "sm3dl_fast_gr_jump_helper_put_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  cbz  w9, .Lfast_libc_leaf_ret\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4076\n"
+    "  b.hi .Lgrput_slow\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lgrput_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lgrput_slow\n"
+    "  add  x5, x15, x11\n"
+    "  ldr  w12, [x5]\n"
+    "  ldp  w13, w6, [x5, #8]\n"
+    "  sub  w0, w12, w13\n"
+    "  bic  w0, w0, #3\n"
+    "  add  w0, w0, #24\n"
+    "  and  w0, w0, #15\n"
+    "  mov  w1, #0\n"
+    "  cbz  w0, 80f\n"
+    "  lsr  w0, w0, #2\n"
+    "  mov  w1, #4\n"
+    "  sub  w1, w1, w0\n"
+    "80:\n"
+    "  lsl  w0, w1, #2\n"
+    "  add  w2, w0, #24\n"
+    "  and  w11, w12, #4095\n"
+    "  add  w17, w11, w2\n"
+    "  cmp  w17, #4096\n"
+    "  b.hi .Lgrput_slow\n"
+    "  sub  w17, w12, w8\n"
+    "  cmp  w17, #20\n"
+    "  b.lo .Lgrput_slow\n"
+    "  sub  w17, w8, w12\n"
+    "  cmp  w17, w2\n"
+    "  b.lo .Lgrput_slow\n"
+    "  lsr  x15, x12, #20\n"
+    "  ldr  x16, [x22, x15, lsl #3]\n"
+    "  cbz  x16, .Lgrput_slow\n"
+    "  ubfx x15, x12, #12, #8\n"
+    "  add  x16, x16, x15, lsl #5\n"
+    "  ldr  x15, [x16, #8]\n"
+    "  cbz  x15, .Lgrput_slow\n"
+    "  add  x7, x15, x11\n"
+    "  mov  x17, #0\n"
+    "  cbz  w6, 81f\n"
+    "  sub  w11, w8, #3\n"
+    "  sub  w11, w6, w11\n"
+    "  cmp  w11, #23\n"
+    "  b.lo .Lgrput_slow\n"
+    "  sub  w11, w6, w12\n"
+    "  cmp  w11, w2\n"
+    "  b.lo .Lgrput_slow\n"
+    "  sub  w11, w12, w6\n"
+    "  cmp  w11, #4\n"
+    "  b.lo .Lgrput_slow\n"
+    "  and  w11, w6, #4095\n"
+    "  cmp  w11, #4092\n"
+    "  b.hi .Lgrput_slow\n"
+    "  lsr  x15, x6, #20\n"
+    "  ldr  x17, [x22, x15, lsl #3]\n"
+    "  cbz  x17, .Lgrput_slow\n"
+    "  ubfx x15, x6, #12, #8\n"
+    "  add  x17, x17, x15, lsl #5\n"
+    "  ldr  x15, [x17, #8]\n"
+    "  cbz  x15, .Lgrput_slow\n"
+    "  add  x2, x15, x11\n"
+    "81:\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lgrput_slow\n"
+    "  cbz  w1, 83f\n"
+    "  str  wzr, [x7]\n"
+    "  cmp  w1, #1\n"
+    "  b.eq 82f\n"
+    "  str  wzr, [x7, #4]\n"
+    "  cmp  w1, #2\n"
+    "  b.eq 82f\n"
+    "  str  wzr, [x7, #8]\n"
+    "  cmp  w1, #3\n"
+    "  b.eq 82f\n"
+    "  str  wzr, [x7, #12]\n"
+    "82:\n"
+    "  add  x7, x7, x0\n"
+    "  add  w12, w12, w0\n"
+    "83:\n"
+    "  lsr  w0, w10, #3\n"
+    "  movz w1, #0x0238\n"
+    "  movk w1, #0x804F, lsl #16\n"
+    "  stp  w0, w1, [x7]\n"
+    "  SM3DL_FAST_VA2PA_SHR3 w9, w0, w1, w11\n"
+    "  stp  wzr, w0, [x7, #8]\n"
+    "  add  w9, w12, #24\n"
+    "  SM3DL_FAST_VA2PA_SHR3 w9, w0, w1, w11\n"
+    "  mov  w1, #1\n"
+    "  stp  w0, w1, [x7, #16]\n"
+    "  cbz  x17, 84f\n"
+    "  sub  w0, w9, w13\n"
+    "  lsr  w0, w0, #3\n"
+    "  str  w0, [x2]\n"
+    "  str  x15, [x17, #16]\n"
+    "84:\n"
+    "  str  w9, [x5]\n"
+    "  add  w0, w12, #8\n"
+    "  stp  w9, w0, [x5, #8]\n"
+    "  ldr  w0, [x5, #16]\n"
+    "  cbnz w0, 85f\n"
+    "  ldr  w0, [x5, #4]\n"
+    "  sub  w9, w9, w0\n"
+    "  bic  w9, w9, #3\n"
+    "  str  w9, [x5, #16]\n"
+    "85:\n"
+    "  str  w9, [x21]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  str  x3, [x16, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lgrput_slow, sm3dl_native_gr_jump_helper_put_fast_c\n"
+    ".size sm3dl_fast_gr_jump_helper_put_entry, .-sm3dl_fast_gr_jump_helper_put_entry\n"
+    // Pure-leaf single-page CTR Uniform::MakeLoadCommand (R[1]=cmd, R[2]=src, R[3]=startReg, [SP]=vec4Count).
+    ".balign 16\n"
+    ".global sm3dl_fast_gr_uniform_load_entry\n"
+    ".type sm3dl_fast_gr_uniform_load_entry, %function\n"
+    "sm3dl_fast_gr_uniform_load_entry:\n"
+    "  ldp  w8, w9, [x21, #4]\n"
+    "  ldr  w10, [x21, #12]\n"
+    "  ldr  w11, [x21, #52]\n"
+    "  and  w12, w11, #4095\n"
+    "  cmp  w12, #4092\n"
+    "  b.hi .Lgruni_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x11, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lgruni_slow\n"
+    "  ldr  w12, [x15, x11]\n"
+    "  cbz  w12, .Lgruni_slow\n"
+    "  cmp  w12, #64\n"
+    "  b.hi .Lgruni_slow\n"
+    "  lsl  w13, w12, #4\n"
+    "  add  w5, w13, #16\n"
+    "  and  w0, w9, #4095\n"
+    "  add  w0, w0, w13\n"
+    "  cmp  w0, #4096\n"
+    "  b.hi .Lgruni_slow\n"
+    "  and  w11, w8, #4095\n"
+    "  add  w0, w11, w5\n"
+    "  cmp  w0, #4096\n"
+    "  b.hi .Lgruni_slow\n"
+    "  sub  w0, w9, w8\n"
+    "  cmp  w0, w5\n"
+    "  b.lo .Lgruni_slow\n"
+    "  sub  w0, w8, w9\n"
+    "  cmp  w0, w13\n"
+    "  b.lo .Lgruni_slow\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lgruni_slow\n"
+    "  add  x9, x15, x9\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lgruni_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lgruni_slow\n"
+    "  add  x6, x15, x11\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lgruni_slow\n"
+    "  and  w10, w10, #0xFF\n"
+    "  orr  w10, w10, #0x80000000\n"
+    "  movz w0, #0x02C0\n"
+    "  movk w0, #0x000F, lsl #16\n"
+    "  stp  w10, w0, [x6]\n"
+    "  ldr  w1, [x9], #4\n"
+    "  orr  w0, w0, #1\n"
+    "  lsl  w2, w12, #22\n"
+    "  sub  w2, w2, #0x100, lsl #12\n"
+    "  orr  w0, w0, w2\n"
+    "  stp  w1, w0, [x6, #8]\n"
+    "  add  x7, x6, #16\n"
+    "  subs w12, w12, #1\n"
+    "  b.eq 87f\n"
+    "86:\n"
+    "  ldr  q0, [x9], #16\n"
+    "  str  q0, [x7], #16\n"
+    "  subs w12, w12, #1\n"
+    "  b.ne 86b\n"
+    "87:\n"
+    "  ldr  x0, [x9]\n"
+    "  ldr  w1, [x9, #8]\n"
+    "  str  x0, [x7]\n"
+    "  stp  w1, wzr, [x7, #8]\n"
+    "  add  w8, w8, w5\n"
+    "  str  w8, [x21]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lgruni_slow, sm3dl_native_gr_uniform_load_fast_c\n"
+    ".size sm3dl_fast_gr_uniform_load_entry, .-sm3dl_fast_gr_uniform_load_entry\n"
 );
 #endif

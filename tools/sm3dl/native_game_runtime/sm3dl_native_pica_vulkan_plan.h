@@ -1165,6 +1165,8 @@ struct Sm3dlPicaVulkanShaderSourceCache {
     bool MinimalPlan = false;
     std::unordered_map<uint64_t, Sm3dlPicaVulkanCachedUberFragment>
         UberFragmentsBySpecializedKey;
+    std::array<Sm3dlPicaParametricFragmentTemplate, 128>
+        ParametricFragmentTemplates{};
     std::unordered_map<uint64_t, Sm3dlPicaVulkanCachedShaderSource>
         VertexSources;
     std::unordered_map<uint64_t, Sm3dlPicaVulkanCachedShaderSource>
