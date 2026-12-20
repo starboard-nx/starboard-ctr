@@ -4624,7 +4624,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             if (top <= 75.0F && bottom <= 190.0F) {
                 mUpperTopDialogSeenThisPass = true;
             }
-            if (drawW >= 385.0F && (top >= 120.0F || bottom <= 120.0F)) {
+            const bool inDialogBand = (top >= 120.0F || bottom <= 120.0F);
+            const bool continuingBand =
+                mUpperBandDialogActive.load(std::memory_order_relaxed) &&
+                !mLowerMenuShown.load(std::memory_order_relaxed) &&
+                !mUpperCenterModalSeenThisPass;
+            const float bandMinWidth = continuingBand ? 240.0F : 320.0F;
+            if (inDialogBand && drawW >= bandMinWidth) {
                 mUpperBandDialogSeenThisPass = true;
             }
         }
@@ -4694,6 +4700,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             if (hideHud && r.HideWithHud && !(r.SuppressDuringWideOverlay && wideOverlayActive)) {
                 return {UpperHudMatchOutcome::Drop, &r, 0.0F, 0.0F, true};
             }
+            if (r.SuppressDuringWideOverlay && wideOverlayActive) {
+                continue;
+            }
             if (r.Action == UpperHudAction::Suppress) {
                 if (!r.RequiresLowerHudComposed || lowerComposed) {
                     return {UpperHudMatchOutcome::Drop, &r, 0.0F, 0.0F, false};
@@ -4701,9 +4710,6 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 continue;
             }
             if (!relocateEnabled) {
-                continue;
-            }
-            if (r.SuppressDuringWideOverlay && wideOverlayActive) {
                 continue;
             }
             float nudgeX = 0.0F;

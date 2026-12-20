@@ -91,10 +91,16 @@ int main() {
     sample.SwapMs = 30.0;
     sample.Refreshes = 6U;
     sample.SoundFrames = 19U;
+    sample.PlanConsumerBuildNanoseconds = 42500000U;
+    sample.PlanConsumerLockWaitNanoseconds = 11200000U;
+    sample.PlanConsumerBuilds = 35U;
+    sample.ShaderGenNanoseconds = 3400000U;
+    sample.ShaderCompileActive = true;
     auto line = recorder.Observe(0.1, 1, kTarget, sample);
-    Require(line && line->find("fs_bg_ms=0.0 rt_ms=21.5 gpu_ms=9.2 swap_ms=30.0 vblanks=6 snd=19") !=
+    Require(line && line->find("fs_bg_ms=0.0 rt_ms=21.5 gpu_ms=9.2 swap_ms=30.0 vblanks=6 snd=19 "
+                               "plan_ms=42.5 plan_w=11.2 plan_n=35 shgen_ms=3.4 uam=1") !=
                         std::string::npos,
-            "render, GPU and swap times of the picture, refreshes and sound frames since the last one");
+            "render, GPU, swap, plan, shader-gen and compile-active fields on hitch line");
   }
   {
     // One game frame with far fewer draws than its neighbours is noted once.

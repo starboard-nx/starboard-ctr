@@ -314,7 +314,7 @@ struct NativeA32CtrHostConfig {
     // main loop included, for as long as the card takes. Off: the read is
     // made in place, as before.
     bool AsyncBackgroundFileReads = false;
-    uint32_t AsyncBackgroundFileReadMinimumBytes = 64U * 1024U;
+    uint32_t AsyncBackgroundFileReadMinimumBytes = 1U;
     // Extra time per card read (diagnostics and tests: a slow card).
     uint32_t FileReadDelayMicroseconds = 0U;
     // IPC count per name without the rest of the runtime profile (the

@@ -96,6 +96,8 @@ class ShaderStore {
         return written;
     }
 
+    [[nodiscard]] bool CompileActive() const noexcept { return mCompileActive.load(std::memory_order_relaxed); }
+
     [[nodiscard]] const ShaderStoreStats& Stats() const noexcept {
         // The compile counters are updated on the worker thread too.
         mStats.Compiled = mCompiled.load(std::memory_order_relaxed);
@@ -173,6 +175,7 @@ class ShaderStore {
     std::atomic<uint64_t> mCompiled{0};
     std::atomic<uint64_t> mCompileFailures{0};
     std::atomic<uint64_t> mCompileNanoseconds{0};
+    std::atomic<bool> mCompileActive{false};
 };
 
 } // namespace Fast::Deko3d

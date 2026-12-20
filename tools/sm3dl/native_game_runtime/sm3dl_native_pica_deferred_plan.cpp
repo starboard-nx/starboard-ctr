@@ -483,7 +483,8 @@ void Sm3dlPicaDeferredPlanBuilder::EnsureBatchPlanStorageLocked(
 }
 
 bool Sm3dlPicaDeferredPlanBuilder::BuildSlotLockedUntimed(
-    Sm3dlPicaDeferredPlanBatch& batch, size_t index) {
+    Sm3dlPicaDeferredPlanBatch& batch, size_t index,
+    DiscardResourceList* discardResources) {
     using Status = Sm3dlPicaDeferredPlanBatch::SlotStatus;
     if (batch.Status[index] != Status::Pending) {
         return false;
@@ -508,7 +509,14 @@ bool Sm3dlPicaDeferredPlanBuilder::BuildSlotLockedUntimed(
     // shader stores (64 KiB per draw), the heap churn that made the console's
     // cost grow with play time. The packet's shared shader and LUT stores go
     // when the batch is recycled (or cleared below once every slot is built).
-    batch.Submissions[index].Resources.clear();
+    if (discardResources != nullptr) {
+        if (!batch.Submissions[index].Resources.empty()) {
+            discardResources->push_back(std::move(batch.Submissions[index].Resources));
+            batch.Submissions[index].Resources.clear();
+        }
+    } else {
+        batch.Submissions[index].Resources.clear();
+    }
     batch.Status[index] = built ? Status::Built : Status::Failed;
     return true;
 }
@@ -524,6 +532,8 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
     // Retains vector capacity across batches so finished submissions and
     // predecode job lists avoid per-batch heap allocation/destruction on hot paths.
     std::vector<Sm3dlPicaDrawSubmission> discardSubmissions;
+    DiscardResourceList discardChunkResources;
+    discardChunkResources.reserve(kWorkerChunkSize);
     std::vector<PredecodeJob> predecode;
     PredecodeRunner predecodeRunner(mStopRequested);
     for (;;) {
@@ -606,7 +616,7 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
             uint64_t chunkBuilds = 0U;
             size_t chunkCount = 0U;
             while (index < slotCount && chunkCount < kWorkerChunkSize) {
-                if (BuildSlotLockedUntimed(*batch, index)) {
+                if (BuildSlotLockedUntimed(*batch, index, &discardChunkResources)) {
                     ++chunkBuilds;
                     if (predecodeEnabled &&
                         batch->Status[index] ==
@@ -641,6 +651,9 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
                 nanoseconds += spent >= chunkBuilds ? spent : chunkBuilds;
             }
             buildLock.unlock();
+            if (!discardChunkResources.empty()) {
+                discardChunkResources.clear();
+            }
             // Dispatch newly discovered textures immediately after each chunk
             // so decoding starts promptly while remaining draws are still being
             // planned instead of waiting for the entire batch to complete.
@@ -723,7 +736,7 @@ class DeferredPlanResolver {
             return mBatch;
         }
         [[nodiscard]] uint32_t Resolved() const noexcept { return mResolved; }
-        [[nodiscard]] bool BuiltHere() const noexcept { return mBuiltHere; }
+        [[nodiscard]] uint32_t BuiltCount() const noexcept { return mBuiltHereCount; }
 
         void Begin(const std::shared_ptr<const Sm3dlPicaDeferredPlanSlot>& slot) {
             mBatch = slot->Batch;
@@ -734,12 +747,15 @@ class DeferredPlanResolver {
             mBuilder->LockBuild(mLock, mBuilder->mConsumerLockWaits,
                                 mBuilder->mConsumerLockWaitNanoseconds, true);
             mResolved = 0U;
-            mBuiltHere = false;
+            mBuiltHereCount = 0U;
         }
 
         void Close() {
             if (mLock.owns_lock()) {
                 mLock.unlock();
+            }
+            if (!mDiscardResources.empty()) {
+                mDiscardResources.clear();
             }
             if (mBuilder != nullptr) {
                 mBuilder->mConsumerLocks.fetch_add(1U, std::memory_order_relaxed);
@@ -788,11 +804,14 @@ class DeferredPlanResolver {
                 } catch (...) {
                     buildError = "native PICA deferred plan build threw";
                 }
-                batch.Submissions[index].Resources.clear();
+                if (!batch.Submissions[index].Resources.empty()) {
+                    mDiscardResources.push_back(std::move(batch.Submissions[index].Resources));
+                    batch.Submissions[index].Resources.clear();
+                }
                 const uint64_t spent = NanosecondsSince(started);
                 ++mBuilds;
                 mNanoseconds += spent != 0U ? spent : 1U;
-                mBuiltHere = true;
+                ++mBuiltHereCount;
                 if (built) {
                     if (strictIdentityOut != nullptr) {
                         *strictIdentityOut =
@@ -835,11 +854,12 @@ class DeferredPlanResolver {
         Sm3dlPicaDeferredPlanBuilder* mBuilder = nullptr;
         const Sm3dlPicaDeferredPlanBatch* mBatch = nullptr;
         std::shared_ptr<const Sm3dlPicaDeferredPlanSlot> mKeeper;
+        Sm3dlPicaDeferredPlanBuilder::DiscardResourceList mDiscardResources;
         uint32_t mResolved = 0U;
         uint64_t mBuilds = 0U;
         uint64_t mNanoseconds = 0U;
-        // True once this run built a slot itself (the worker had not).
-        bool mBuiltHere = false;
+        // Count of slots this run built itself (the worker had not).
+        uint32_t mBuiltHereCount = 0U;
     };
 
     // Fast path when the leading draws [0..prefixCount) of `frame` map 1:1 to
@@ -1007,8 +1027,12 @@ bool ResolveSm3dlPicaDeferredDrawPlan(Sm3dlPicaVulkanDrawPlan& plan,
 
 namespace {
 // Draws resolved under one acquisition of the build mutex, at most: bounds
-// how long the plan worker waits for the render thread.
+// how long the plan worker waits for the render thread. When the render thread
+// must build pending slots itself, chunk up to kLateResolveRunLength draws per
+// acquisition instead of releasing after every single draw to avoid lock
+// ping-pong with the worker during heavy spikes.
 constexpr uint32_t kResolveRunLength = 32U;
+constexpr uint32_t kLateResolveRunLength = 8U;
 } // namespace
 
 bool ResolveSm3dlPicaDeferredVisualFrame(Sm3dlPicaVisualFrame& frame,
@@ -1064,7 +1088,8 @@ bool ResolveSm3dlPicaDeferredVisualFrame(Sm3dlPicaVisualFrame& frame,
             }
             if (run.Open() &&
                 (run.Batch() != slot->Batch ||
-                 run.Resolved() >= kResolveRunLength || run.BuiltHere())) {
+                 run.Resolved() >= kResolveRunLength ||
+                 run.BuiltCount() >= kLateResolveRunLength)) {
                 run.Close();
                 if (DeferredPlanResolver::TryResolveCompletedSlot(
                         *slot, draw, error, identityOut, completedOk)) {

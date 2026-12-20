@@ -134,7 +134,20 @@ class Sm3dlPicaDeferredPlanBuilder final {
     // afterwards.
     void Publish(std::shared_ptr<Sm3dlPicaDeferredPlanBatch> batch);
 
+    struct ConsumerCounters {
+        uint64_t Builds = 0;
+        uint64_t BuildNanoseconds = 0;
+        uint64_t LockWaitNanoseconds = 0;
+    };
+
     [[nodiscard]] Sm3dlPicaDeferredPlanStats Stats() const noexcept;
+    [[nodiscard]] ConsumerCounters ConsumerSnapshot() const noexcept {
+        return {
+            mConsumerBuilds.load(std::memory_order_relaxed),
+            mConsumerNanoseconds.load(std::memory_order_relaxed),
+            mConsumerLockWaitNanoseconds.load(std::memory_order_relaxed),
+        };
+    }
 
   private:
     friend bool ResolveSm3dlPicaDeferredDrawPlan(Sm3dlPicaVulkanDrawPlan&,
@@ -155,9 +168,15 @@ class Sm3dlPicaDeferredPlanBuilder final {
     };
 
     static void EnsureBatchPlanStorageLocked(Sm3dlPicaDeferredPlanBatch& batch);
+    using DiscardResourceList = std::vector<decltype(Sm3dlPicaDrawSubmission::Resources)>;
+
     // Builds a pending slot without per-draw clock calls; returns true if the
     // slot was Pending and built/failed here, false if already handled.
-    bool BuildSlotLockedUntimed(Sm3dlPicaDeferredPlanBatch& batch, size_t index);
+    // When `discardResources` is provided, consumed submission resource vectors
+    // are moved into it so heap deallocation runs outside mBuildMutex.
+    bool BuildSlotLockedUntimed(
+        Sm3dlPicaDeferredPlanBatch& batch, size_t index,
+        DiscardResourceList* discardResources = nullptr);
     // Takes the build mutex, timing it only when it is contended.
     void LockBuild(std::unique_lock<std::mutex>& lock,
                    std::atomic<uint64_t>& waits,

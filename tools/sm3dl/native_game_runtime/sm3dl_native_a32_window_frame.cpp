@@ -852,6 +852,7 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                                 : std::max<uint32_t>(interpolationPacingRateHz, 1U);
     // The game never steps more often than 30 times a second.
     const auto &hitchFileReads = Sm3dlNativeGame::GetHitchFileReadCounters();
+    const auto planConsumer = picaPlanBuilder.ConsumerSnapshot();
     const Sm3dlNativeGame::HitchSample sample{hitchGuestMs,
                                               hitchGameBusyMs,
                                               gpu.TexturesCreated,
@@ -871,7 +872,12 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                                               spikeGpuMs,
                                               lastSwapMs,
                                               hitchRefreshes.load(std::memory_order_relaxed),
-                                              hitchSoundFrames.load(std::memory_order_relaxed)};
+                                              hitchSoundFrames.load(std::memory_order_relaxed),
+                                              planConsumer.BuildNanoseconds,
+                                              planConsumer.LockWaitNanoseconds,
+                                              planConsumer.Builds,
+                                              Sm3dlNativeGame::GetSm3dlPicaShaderGenNanoseconds(),
+                                              gpu.ShaderCompileActive};
     if (auto line = hitchRecorder.Observe(now, hitchPresents, 1000.0 / rateHz, sample)) {
       (void)hitchWriter->Push(std::move(*line));
       for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)

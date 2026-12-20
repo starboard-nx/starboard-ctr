@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,16 @@ uint64_t NextGlobalFragmentProgramRevision() noexcept {
         rev = counter.fetch_add(1U, std::memory_order_relaxed);
     }
     return rev;
+}
+
+std::atomic<uint64_t> gShaderGenNanoseconds{0U};
+
+void RecordShaderGenElapsed(std::chrono::steady_clock::time_point started) noexcept {
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    if (ns > 0) {
+        gShaderGenNanoseconds.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+    }
 }
 
 inline uint64_t MixPlanHash64(uint64_t x) noexcept {
@@ -1089,9 +1100,12 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             }
             ++shaderCache->VertexHits;
         } else {
-            if (!GenerateSm3dlPicaVertexShader(
-                    submission.Packet, submission.State, plan.VertexShader,
-                    error, parametricVertex)) {
+            const auto genStarted = std::chrono::steady_clock::now();
+            const bool vtxOk = GenerateSm3dlPicaVertexShader(
+                submission.Packet, submission.State, plan.VertexShader,
+                error, parametricVertex);
+            RecordShaderGenElapsed(genStarted);
+            if (!vtxOk) {
                 return false;
             }
             if constexpr (ConsumeResources) {
@@ -1403,11 +1417,14 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 submission.Packet, plan.FragmentShader.Uniforms);
             ++shaderCache->FragmentHits;
         } else {
-            if (!GenerateSm3dlPicaFragmentShader(
-                    submission.Packet, submission.State, plan.FragmentShader,
-                    error, Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
-                    shaderCache ? shaderCache->TevMode
-                                : Sm3dlPicaTevMode::Specialized)) {
+            const auto genStarted = std::chrono::steady_clock::now();
+            const bool fragOk = GenerateSm3dlPicaFragmentShader(
+                submission.Packet, submission.State, plan.FragmentShader,
+                error, Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                shaderCache ? shaderCache->TevMode
+                            : Sm3dlPicaTevMode::Specialized);
+            RecordShaderGenElapsed(genStarted);
+            if (!fragOk) {
                 return false;
             }
             if (shaderCache != nullptr) {
@@ -1440,10 +1457,12 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 // A draw the parametric program cannot express keeps only its
                 // specialized program; that is reported by the backend.
                 std::string uberError;
+                const auto uberGenStarted = std::chrono::steady_clock::now();
                 entry.Available = GenerateSm3dlPicaFragmentShader(
                     submission.Packet, submission.State, generated, &uberError,
                     Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
                     Sm3dlPicaTevMode::Parametric);
+                RecordShaderGenElapsed(uberGenStarted);
                 static const bool diagnostics = [] {
                     const char* value = std::getenv("SM3DL_UBER_DIAGNOSTICS");
                     return value != nullptr && value[0] == '1';
@@ -2014,6 +2033,10 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
 bool ResolveSm3dlPicaTextureContentIdentity(
     Sm3dlPicaVulkanTextureBinding& texture, std::string* error) {
     return ResolveTextureContentIdentity(texture, error);
+}
+
+uint64_t GetSm3dlPicaShaderGenNanoseconds() noexcept {
+    return gShaderGenNanoseconds.load(std::memory_order_relaxed);
 }
 
 bool BuildSm3dlPicaVulkanDrawPlan(

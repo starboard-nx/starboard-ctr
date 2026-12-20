@@ -78,6 +78,13 @@ struct HitchSample {
   // went on (about three sound frames a refresh) or waited for the game.
   uint64_t Refreshes = 0U;
   uint64_t SoundFrames = 0U;
+  // Deferred draw-plan consumer late builds and shader GLSL generation
+  // (running totals), plus whether an async console shader compile is active.
+  uint64_t PlanConsumerBuildNanoseconds = 0U;
+  uint64_t PlanConsumerLockWaitNanoseconds = 0U;
+  uint64_t PlanConsumerBuilds = 0U;
+  uint64_t ShaderGenNanoseconds = 0U;
+  bool ShaderCompileActive = false;
 };
 
 // A game frame with far fewer draws than the frames on either side of it:
@@ -161,18 +168,20 @@ public:
         ++mCounts[static_cast<size_t>(cause)];
         ++mTotal;
         const auto grown = [](uint64_t now, uint64_t before) { return now > before ? now - before : 0U; };
-        char text[512];
+        char text[640];
         const bool hasStage = sample.StageName != nullptr && sample.StageName[0] != '\0';
         std::snprintf(text, sizeof(text),
                       hasStage
                           ? "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
                             "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
                             "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f "
-                            "rt_ms=%.1f gpu_ms=%.1f swap_ms=%.1f vblanks=%llu snd=%llu stage=%s\n"
+                            "rt_ms=%.1f gpu_ms=%.1f swap_ms=%.1f vblanks=%llu snd=%llu "
+                            "plan_ms=%.1f plan_w=%.1f plan_n=%llu shgen_ms=%.1f uam=%u stage=%s\n"
                           : "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
                             "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
                             "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f "
-                            "rt_ms=%.1f gpu_ms=%.1f swap_ms=%.1f vblanks=%llu snd=%llu\n",
+                            "rt_ms=%.1f gpu_ms=%.1f swap_ms=%.1f vblanks=%llu snd=%llu "
+                            "plan_ms=%.1f plan_w=%.1f plan_n=%llu shgen_ms=%.1f uam=%u\n",
                       static_cast<unsigned long long>(hostFrame), nowSeconds, dtMs,
                       dtMs - targetMs, HitchCauseName(cause), sample.GuestMs,
                       sample.GameBusyMs, static_cast<unsigned long long>(textures),
@@ -192,6 +201,13 @@ public:
                       sample.RenderBusyMs, sample.GpuMs, sample.SwapMs,
                       static_cast<unsigned long long>(grown(sample.Refreshes, mPrevious.Refreshes)),
                       static_cast<unsigned long long>(grown(sample.SoundFrames, mPrevious.SoundFrames)),
+                      grown(sample.PlanConsumerBuildNanoseconds, mPrevious.PlanConsumerBuildNanoseconds) / 1.0e6,
+                      grown(sample.PlanConsumerLockWaitNanoseconds, mPrevious.PlanConsumerLockWaitNanoseconds) /
+                          1.0e6,
+                      static_cast<unsigned long long>(
+                          grown(sample.PlanConsumerBuilds, mPrevious.PlanConsumerBuilds)),
+                      grown(sample.ShaderGenNanoseconds, mPrevious.ShaderGenNanoseconds) / 1.0e6,
+                      sample.ShaderCompileActive ? 1U : 0U,
                       hasStage ? sample.StageName : "");
         line.emplace(text);
       }

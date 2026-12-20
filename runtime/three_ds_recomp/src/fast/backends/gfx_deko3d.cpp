@@ -533,6 +533,7 @@ GfxNativePicaBackendStats GfxRenderingAPIDeko3d::GetNativePicaBackendStats() con
         stats.PicaPresents = mCalls.Presents;
     }
     stats.SkippedDraws = mCounters.PicaDrawsSkipped;
+    stats.ShaderCompileActive = mShaders.CompileActive();
     return stats;
 }
 

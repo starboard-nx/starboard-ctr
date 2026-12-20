@@ -290,10 +290,12 @@ bool ShaderStore::Init(Device& device) {
         // Priority 0x3B (the game's threads run at 0x2B-0x2E and Horizon does
         // not time-slice between priorities): compiles use the time the game
         // leaves, except when a draw waits for one (a blocking lookup).
-        // Any of the three cores (the game thread holds one for long stretches,
-        // and a draw may be waiting for this compile).
-        if (R_SUCCEEDED(threadCreate(thread, &ShaderStore::CompileWorkerEntry, this, nullptr, 4U << 20, 0x3B, 2)) &&
-            R_SUCCEEDED(svcSetThreadCoreMask(thread->handle, -1, 0x7)) && R_SUCCEEDED(threadStart(thread))) {
+        // Cores 1 and 2 (ideal core 1, matching service threads): stays off
+        // core 0 so the game thread (0x2C) never preempts a compile while it
+        // holds newlib's global malloc lock, and prefers core 1 away from the
+        // render thread pinned on core 2.
+        if (R_SUCCEEDED(threadCreate(thread, &ShaderStore::CompileWorkerEntry, this, nullptr, 4U << 20, 0x3B, 1)) &&
+            R_SUCCEEDED(svcSetThreadCoreMask(thread->handle, 1, 0x6)) && R_SUCCEEDED(threadStart(thread))) {
             mWorkerThread = thread;
             mWorkerStarted = true;
         } else {
@@ -610,7 +612,9 @@ bool ShaderStore::CompileNow(ShaderStage stage, uint64_t key, std::string_view t
     int result = 0;
     {
         std::lock_guard lock(mUamMutex);
+        mCompileActive.store(true, std::memory_order_relaxed);
         result = uam_compile_dksh(stage == ShaderStage::Vertex ? 0 : 4, nulTerminated.c_str(), &dksh, &size);
+        mCompileActive.store(false, std::memory_order_relaxed);
     }
     const auto nanoseconds = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());

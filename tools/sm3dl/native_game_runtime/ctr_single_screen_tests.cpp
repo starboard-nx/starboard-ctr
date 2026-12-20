@@ -5412,6 +5412,50 @@ void TestCtrWidescreenFilter() {
                     !dlgTxFilter.UpperCenterModalActive(),
                 "a screen-wide dialogue box over a blended full-screen quad must still transform");
 
+        // Opening and closing fade animations narrow the band dialogue box
+        // below full screen width; it must keep transforming without tripping
+        // UpperCenterModalActive (which would hide composed lower HUD).
+        const uint64_t txCountBeforeAnim = dlgTxFilter.Stats().TransformedUpperDialogDraws;
+        for (const float halfSpan : {176.0F, 145.0F}) {
+            Require(dlgTxFilter.SubmitDrawPacket(makeDimScrim()), "anim dim quad");
+            Require(dlgTxFilter.SubmitDrawPacket(
+                        makeUpperPerspDepthless(200.0F - halfSpan, 162.0F, 200.0F + halfSpan, 236.0F)),
+                    "anim band box");
+            Require(dlgTxFilter.SubmitDrawPacket(makeUpperPerspDepthless(42.0F, 206.0F, 66.0F, 226.0F)),
+                    "anim band glyph");
+            Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "anim upper xfer");
+            Require(dlgTxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "anim lower xfer");
+            (void)queue.TakePendingBatch();
+            Require(!dlgTxFilter.UpperCenterModalActive(),
+                    "shrinking closing band dialogue must not trip pause dim");
+        }
+        Require(dlgTxFilter.Stats().TransformedUpperDialogDraws == txCountBeforeAnim + 4U,
+                "closing fade of band dialogue over dim quad must keep transforming");
+
+        // UpperHudAction::Suppress with SuppressDuringWideOverlay=true drops
+        // off-bottom sliding HUD draws during gameplay while yielding when a
+        // wide dialogue overlay is present.
+        {
+            CtrWidescreenFilter supFilter(queue, mem, kWide);
+            CtrTitleProfile::UpperHudRegion sup{};
+            sup.SrcLeft = 0.0F; sup.SrcTop = 204.0F; sup.SrcRight = 205.0F; sup.SrcBottom = 320.0F;
+            sup.MaxDrawWidth = 200.0F; sup.MaxDrawHeight = 46.0F;
+            sup.Action = UpperHudAction::Suppress;
+            sup.SuppressDuringWideOverlay = true;
+            supFilter.SetUpperHudRegions(&sup, 1U);
+            Require(supFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 224.0F, 180.0F, 256.0F)),
+                    "off-bottom sliding HUD draw");
+            Require(supFilter.Stats().SuppressedUpperHudDraws == 1U,
+                    "off-bottom sliding HUD draw must be suppressed during gameplay");
+            Require(supFilter.SubmitDrawPacket(makeUpperPerspDepthless(10.0F, 160.0F, 390.0F, 234.0F)),
+                    "wide dialogue box");
+            Require(supFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 206.0F, 180.0F, 228.0F)),
+                    "dialogue text inside suppress region");
+            Require(supFilter.Stats().SuppressedUpperHudDraws == 1U,
+                    "SuppressDuringWideOverlay=true must not drop draws during a wide overlay");
+            (void)queue.TakePendingBatch();
+        }
+
         // A bar that was held in place under a scrim does not shrink what
         // is drawn in its area the frame after it goes (a loading icon).
         Require(dlgTxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "held clear xfer");

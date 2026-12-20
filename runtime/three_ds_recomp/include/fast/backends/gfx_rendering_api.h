@@ -103,6 +103,7 @@ struct GfxNativePicaBackendStats {
     uint64_t StreamRingOrphans = 0;
     uint64_t OutOfMemoryEvents = 0;
     uint64_t SkippedDraws = 0;
+    bool ShaderCompileActive = false;
     // OpenGL PICA draw path (config/gl_state_cache, config/gl_stats):
     // totals published by the render thread at each presented frame.
     bool GlStateCacheEnabled = false;

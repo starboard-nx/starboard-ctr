@@ -4158,14 +4158,26 @@ void TestAsyncBackgroundFileReads() {
         Require(read(*f, 1U, true, 70'000U, kReadLen, kGuestBuf) == NativeA32HostAction::Resume &&
                     elapsedMs(start) < kDelayMs * 0.5 && replied(*f, 1U, kReadLen, 70'000U, kGuestBuf),
                 "a cached background read was parked or went to the card");
-        // In place: a small read, and a caller that cannot wait (native stack).
-        Require(read(*f, 1U, true, 900'000U, 4096U, kGuestBuf) == NativeA32HostAction::Resume &&
-                    replied(*f, 1U, 4096U, 900'000U, kGuestBuf) &&
-                    read(*f, 1U, false, 1'000'000U, kReadLen, kGuestBuf) ==
+        // Default threshold (1 byte) also offloads small cold background reads
+        // so streaming bursts of 1-32 KiB reads never block the game loop, while
+        // a follow-up read in the warmed block completes synchronously.
+        Require(read(*f, 1U, true, 900'000U, 4096U, kGuestBuf) == NativeA32HostAction::Wait &&
+                    f->Host.ParkedFileReadCount() == 1U,
+                "a small cold background read was not parked");
+        f->Host.DrainParkedFileReads();
+        Require(f->Host.ParkedFileReadCount() == 0U && replied(*f, 1U, 4096U, 900'000U, kGuestBuf),
+                "a small parked background read did not complete with exact bytes");
+        start = std::chrono::steady_clock::now();
+        Require(read(*f, 1U, true, 904'096U, 4096U, kGuestBuf) == NativeA32HostAction::Resume &&
+                    elapsedMs(start) < kDelayMs * 0.5 &&
+                    replied(*f, 1U, 4096U, 904'096U, kGuestBuf),
+                "a follow-up small read in the warmed block was parked or went to the card");
+        // In place: a caller that cannot wait (native stack).
+        Require(read(*f, 1U, false, 1'000'000U, kReadLen, kGuestBuf) ==
                         NativeA32HostAction::Resume &&
                     replied(*f, 1U, kReadLen, 1'000'000U, kGuestBuf) &&
                     f->Host.ParkedFileReadCount() == 0U,
-                "a small read or a caller that cannot wait was parked");
+                "a caller that cannot wait was parked");
         // A read across the end of the file parks and returns the short size.
         const uint64_t tailOffset = kTotalSize - 100'000U;
         Require(read(*f, 2U, true, tailOffset, kReadLen, kGuestBuf) == NativeA32HostAction::Wait,

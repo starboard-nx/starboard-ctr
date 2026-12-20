@@ -1234,6 +1234,10 @@ inline Sm3dlPicaVertexSemanticLocations ResolveSm3dlCmbVertexSemanticLocations(
     return result;
 }
 
+// Monotonic time spent generating vertex and fragment GLSL on shader cache
+// misses (0 on hits; sampled only when a hitch line is formatted).
+[[nodiscard]] uint64_t GetSm3dlPicaShaderGenNanoseconds() noexcept;
+
 bool BuildSm3dlPicaVulkanDrawPlan(
     const Sm3dlPicaDrawSubmission& submission,
     Sm3dlPicaVulkanDrawPlan& plan,
