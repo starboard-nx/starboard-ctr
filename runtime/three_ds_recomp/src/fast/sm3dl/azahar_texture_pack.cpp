@@ -63,6 +63,267 @@ void FlipRows(std::span<uint8_t> pixels, uint32_t width, uint32_t height, uint32
     }
 }
 
+bool IsAlphaAtlasNativeFormat(uint8_t nativeFormat) noexcept {
+    // PICA alpha / luminance-alpha formats commonly used for font and UI sheets:
+    // 5 = LA8, 8 = A8, 9 = LA4, 11 = A4.
+    return nativeFormat == 5U || nativeFormat == 8U || nativeFormat == 9U || nativeFormat == 11U;
+}
+
+bool DecodeNativeAlphaAtlas(uint8_t nativeFormat, uint16_t width, uint16_t height,
+                            std::span<const uint8_t> nativeBytes,
+                            std::vector<uint8_t>& outLum, std::vector<uint8_t>& outAlpha) noexcept {
+    if (width == 0U || height == 0U || !IsAlphaAtlasNativeFormat(nativeFormat)) {
+        return false;
+    }
+    const uint32_t alignedW = AlignedTextureDimension(width);
+    const uint32_t tilesX = alignedW / 8U;
+    const size_t pixelCount = static_cast<size_t>(width) * height;
+    const size_t minTiledPixels = static_cast<size_t>(AlignedTextureDimension(height)) * alignedW;
+    const size_t neededBytes = (nativeFormat == 5U)
+                                   ? (minTiledPixels * 2U)
+                                   : ((nativeFormat == 11U) ? ((minTiledPixels + 1U) / 2U) : minTiledPixels);
+    if (nativeBytes.size() < neededBytes) {
+        return false;
+    }
+    outLum.resize(pixelCount);
+    outAlpha.resize(pixelCount);
+    const auto expand4 = [](uint8_t v) noexcept -> uint8_t {
+        return static_cast<uint8_t>((v << 4U) | v);
+    };
+    for (uint32_t y = 0U; y < height; ++y) {
+        const uint32_t tileRow = (y / 8U) * tilesX;
+        const uint32_t fineY = y & 7U;
+        const size_t dstRow = static_cast<size_t>(y) * width;
+        for (uint32_t x = 0U; x < width; ++x) {
+            const uint32_t srcPixel = (tileRow + (x / 8U)) * 64U + Morton8(x & 7U, fineY);
+            uint8_t lum = 0U;
+            uint8_t alpha = 0U;
+            if (nativeFormat == 11U) {
+                const uint8_t byte = nativeBytes[srcPixel >> 1U];
+                const uint8_t nib = (srcPixel & 1U) != 0U ? static_cast<uint8_t>(byte >> 4U)
+                                                          : static_cast<uint8_t>(byte & 0x0FU);
+                alpha = expand4(nib);
+            } else if (nativeFormat == 9U) {
+                const uint8_t byte = nativeBytes[srcPixel];
+                lum = expand4(static_cast<uint8_t>(byte >> 4U));
+                alpha = expand4(static_cast<uint8_t>(byte & 0x0FU));
+            } else if (nativeFormat == 8U) {
+                alpha = nativeBytes[srcPixel];
+            } else {
+                const size_t off = static_cast<size_t>(srcPixel) * 2U;
+                alpha = nativeBytes[off];
+                lum = nativeBytes[off + 1U];
+            }
+            outLum[dstRow + x] = lum;
+            outAlpha[dstRow + x] = alpha;
+        }
+    }
+    return true;
+}
+
+// Restores any individual glyphs or symbols that exist in the native 3DS
+// alpha/LA atlas but were left blank in a custom HD texture pack. Operates
+// strictly in memory on the decoded RGBA8 replacement; never alters pack files.
+void PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
+                                  uint8_t nativeFormat, uint16_t nativeW, uint16_t nativeH,
+                                  std::span<const uint8_t> nativeBytes, bool flipPngFiles) {
+    if (hdRgba == nullptr || nativeW < 32U || nativeH < 32U || nativeBytes.empty() ||
+        !IsAlphaAtlasNativeFormat(nativeFormat) || hdW < static_cast<uint32_t>(nativeW) * 2U ||
+        hdH < static_cast<uint32_t>(nativeH) * 2U || (hdW % nativeW) != 0U || (hdH % nativeH) != 0U) {
+        return;
+    }
+    std::vector<uint8_t> nativeLum;
+    std::vector<uint8_t> nativeAlpha;
+    if (!DecodeNativeAlphaAtlas(nativeFormat, nativeW, nativeH, nativeBytes, nativeLum, nativeAlpha)) {
+        return;
+    }
+    const uint32_t sx = hdW / nativeW;
+    const uint32_t sy = hdH / nativeH;
+    const size_t nativePixels = static_cast<size_t>(nativeW) * nativeH;
+
+    // Detect the HD pack's opaque RGB convention (all-black A4/A8 vs all-white
+    // font PNGs) so patched glyphs preserve compact R8Alpha / R8WhiteAlpha storage.
+    bool sawOpaqueHd = false;
+    bool allOpaqueZero = true;
+    bool allOpaqueMax = true;
+    uint8_t fallbackRgb = 0U;
+    std::vector<uint8_t> hdHasAlpha(nativePixels, 0U);
+    for (uint32_t ny = 0U; ny < nativeH; ++ny) {
+        const uint32_t hdBlockY = (flipPngFiles ? ny : (nativeH - 1U - ny)) * sy;
+        const size_t nRow = static_cast<size_t>(ny) * nativeW;
+        for (uint32_t nx = 0U; nx < nativeW; ++nx) {
+            uint8_t maxA = 0U;
+            const uint32_t hdBlockX = nx * sx;
+            for (uint32_t dy = 0U; dy < sy; ++dy) {
+                const uint8_t* rowPtr = hdRgba + (static_cast<size_t>(hdBlockY + dy) * hdW + hdBlockX) * 4U;
+                for (uint32_t dx = 0U; dx < sx; ++dx) {
+                    const uint8_t a = rowPtr[dx * 4U + 3U];
+                    if (a > maxA) {
+                        maxA = a;
+                    }
+                    if (a > 32U) {
+                        const uint8_t r = rowPtr[dx * 4U + 0U];
+                        const uint8_t g = rowPtr[dx * 4U + 1U];
+                        const uint8_t b = rowPtr[dx * 4U + 2U];
+                        if (!sawOpaqueHd) {
+                            sawOpaqueHd = true;
+                            fallbackRgb = r;
+                        }
+                        if (r != 0U || g != 0U || b != 0U) {
+                            allOpaqueZero = false;
+                        }
+                        if (r != 255U || g != 255U || b != 255U) {
+                            allOpaqueMax = false;
+                        }
+                    }
+                }
+            }
+            if (maxA > 8U) {
+                hdHasAlpha[nRow + nx] = 1U;
+            }
+        }
+    }
+
+    // 8-connected components over native non-zero alpha pixels: any genuine
+    // glyph (>= 8 opaque pixels) with < 6% HD overlap was omitted by the pack.
+    std::vector<uint8_t> visited(nativePixels, 0U);
+    std::vector<uint8_t> patchMask(nativePixels, 0U);
+    std::vector<uint32_t> stack;
+    std::vector<uint32_t> component;
+    stack.reserve(512U);
+    component.reserve(512U);
+    bool anyMissing = false;
+
+    for (uint32_t y = 0U; y < nativeH; ++y) {
+        const size_t rowBase = static_cast<size_t>(y) * nativeW;
+        for (uint32_t x = 0U; x < nativeW; ++x) {
+            const uint32_t start = static_cast<uint32_t>(rowBase + x);
+            if (nativeAlpha[start] == 0U || visited[start] != 0U) {
+                continue;
+            }
+            stack.clear();
+            component.clear();
+            visited[start] = 1U;
+            stack.push_back(start);
+            uint32_t opaqueCount = 0U;
+            uint32_t hdOverlap = 0U;
+            while (!stack.empty()) {
+                const uint32_t idx = stack.back();
+                stack.pop_back();
+                component.push_back(idx);
+                if (nativeAlpha[idx] >= 64U) {
+                    ++opaqueCount;
+                    if (hdHasAlpha[idx] != 0U) {
+                        ++hdOverlap;
+                    }
+                }
+                const uint32_t cx = idx % nativeW;
+                const uint32_t cy = idx / nativeW;
+                const uint32_t yMin = cy > 0U ? cy - 1U : 0U;
+                const uint32_t yMax = std::min<uint32_t>(nativeH - 1U, cy + 1U);
+                const uint32_t xMin = cx > 0U ? cx - 1U : 0U;
+                const uint32_t xMax = std::min<uint32_t>(nativeW - 1U, cx + 1U);
+                for (uint32_t ny = yMin; ny <= yMax; ++ny) {
+                    const uint32_t nRow = ny * nativeW;
+                    for (uint32_t nx = xMin; nx <= xMax; ++nx) {
+                        const uint32_t ni = nRow + nx;
+                        if (nativeAlpha[ni] != 0U && visited[ni] == 0U) {
+                            visited[ni] = 1U;
+                            stack.push_back(ni);
+                        }
+                    }
+                }
+            }
+            if (opaqueCount >= 8U && hdOverlap * 16U < opaqueCount) {
+                anyMissing = true;
+                for (const uint32_t idx : component) {
+                    const uint32_t cx = idx % nativeW;
+                    const uint32_t cy = idx / nativeW;
+                    const uint32_t yMin = cy > 0U ? cy - 1U : 0U;
+                    const uint32_t yMax = std::min<uint32_t>(nativeH - 1U, cy + 1U);
+                    const uint32_t xMin = cx > 0U ? cx - 1U : 0U;
+                    const uint32_t xMax = std::min<uint32_t>(nativeW - 1U, cx + 1U);
+                    for (uint32_t ny = yMin; ny <= yMax; ++ny) {
+                        const uint32_t nRow = ny * nativeW;
+                        for (uint32_t nx = xMin; nx <= xMax; ++nx) {
+                            patchMask[nRow + nx] = 1U;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!anyMissing) {
+        return;
+    }
+
+    const bool alphaOnlyFormat = (nativeFormat == 8U || nativeFormat == 11U);
+    const uint8_t alphaOnlyRgb =
+        sawOpaqueHd ? (allOpaqueZero ? 0U : (allOpaqueMax ? 255U : fallbackRgb)) : 0U;
+    const float invSx = 1.0F / static_cast<float>(sx);
+    const float invSy = 1.0F / static_cast<float>(sy);
+    const auto sampleBilinear = [&](const std::vector<uint8_t>& plane, float fx, float fy) noexcept -> float {
+        const float cx = std::clamp(fx, 0.0F, static_cast<float>(nativeW - 1U));
+        const float cy = std::clamp(fy, 0.0F, static_cast<float>(nativeH - 1U));
+        const uint32_t x0 = static_cast<uint32_t>(cx);
+        const uint32_t y0 = static_cast<uint32_t>(cy);
+        const uint32_t x1 = std::min<uint32_t>(nativeW - 1U, x0 + 1U);
+        const uint32_t y1 = std::min<uint32_t>(nativeH - 1U, y0 + 1U);
+        const float tx = cx - static_cast<float>(x0);
+        const float ty = cy - static_cast<float>(y0);
+        const float v00 = static_cast<float>(plane[static_cast<size_t>(y0) * nativeW + x0]);
+        const float v10 = static_cast<float>(plane[static_cast<size_t>(y0) * nativeW + x1]);
+        const float v01 = static_cast<float>(plane[static_cast<size_t>(y1) * nativeW + x0]);
+        const float v11 = static_cast<float>(plane[static_cast<size_t>(y1) * nativeW + x1]);
+        const float top = v00 + (v10 - v00) * tx;
+        const float bot = v01 + (v11 - v01) * tx;
+        return top + (bot - top) * ty;
+    };
+
+    for (uint32_t ny = 0U; ny < nativeH; ++ny) {
+        const size_t nRow = static_cast<size_t>(ny) * nativeW;
+        const uint32_t hdBlockY = (flipPngFiles ? ny : (nativeH - 1U - ny)) * sy;
+        for (uint32_t nx = 0U; nx < nativeW; ++nx) {
+            if (patchMask[nRow + nx] == 0U) {
+                continue;
+            }
+            const uint32_t hdBlockX = nx * sx;
+            for (uint32_t dy = 0U; dy < sy; ++dy) {
+                const uint32_t hy = hdBlockY + dy;
+                const float rawFy = (static_cast<float>(hy) + 0.5F) * invSy - 0.5F;
+                const float fy = flipPngFiles ? rawFy : (static_cast<float>(nativeH - 1U) - rawFy);
+                uint8_t* dstRow = hdRgba + (static_cast<size_t>(hy) * hdW + hdBlockX) * 4U;
+                for (uint32_t dx = 0U; dx < sx; ++dx) {
+                    uint8_t* px = dstRow + dx * 4U;
+                    if (px[3] > 8U) {
+                        continue;
+                    }
+                    const uint32_t hx = hdBlockX + dx;
+                    const float fx = (static_cast<float>(hx) + 0.5F) * invSx - 0.5F;
+                    const float linA = sampleBilinear(nativeAlpha, fx, fy) * (1.0F / 255.0F);
+                    const float s = std::clamp((linA - 0.18F) / 0.64F, 0.0F, 1.0F);
+                    const float smooth = s * s * (3.0F - 2.0F * s);
+                    const float shapedA = std::clamp(linA * 0.30F + smooth * 0.70F, 0.0F, 1.0F);
+                    const uint8_t outA =
+                        static_cast<uint8_t>(std::clamp(static_cast<int>(shapedA * 255.0F + 0.5F), 0, 255));
+                    if (outA == 0U) {
+                        continue;
+                    }
+                    uint8_t rgb = alphaOnlyRgb;
+                    if (!alphaOnlyFormat) {
+                        const float linL = sampleBilinear(nativeLum, fx, fy);
+                        rgb = static_cast<uint8_t>(std::clamp(static_cast<int>(linL + 0.5F), 0, 255));
+                    }
+                    px[0] = rgb;
+                    px[1] = rgb;
+                    px[2] = rgb;
+                    px[3] = outA;
+                }
+            }
+        }
+    }
+}
+
 std::vector<uint8_t> MakeLegacyHashBytes(const AzaharTextureRequest& request) {
     if (request.Width == 0U || request.Height == 0U || request.NativeFormat > 13U) {
         throw std::runtime_error("legacy Azahar hash received invalid texture metadata");
@@ -1009,7 +1270,8 @@ struct StbiImageDeleter {
 std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false,
     uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U,
-    bool compactFormats = false, uint64_t sourceId = 0U) {
+    bool compactFormats = false, uint64_t sourceId = 0U, uint8_t nativeFormat = 0xFFU,
+    std::span<const uint8_t> nativeBytes = {}) {
     const auto input = ReadBinaryFile(indexed.Path);
     int width = 0;
     int height = 0;
@@ -1069,6 +1331,12 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         downscaleHalfOnce();
     }
 #endif
+
+    if (!nativeBytes.empty() && IsAlphaAtlasNativeFormat(nativeFormat)) {
+        uint8_t* hdPtr = decoded != nullptr ? decoded.get() : pixels->data();
+        PatchMissingAlphaAtlasGlyphs(hdPtr, curW, curH, nativeFormat, nativeWidth, nativeHeight,
+                                     nativeBytes, indexed.FlipPngFiles);
+    }
 
     AzaharTexturePixelFormat pixelFormat = AzaharTexturePixelFormat::Rgba8;
     std::shared_ptr<std::vector<uint8_t>> compactPixels;
@@ -1198,6 +1466,8 @@ struct LoadJob {
     uint8_t DownscaleShift = 0U;
     uint16_t NativeWidth = 0U;
     uint16_t NativeHeight = 0U;
+    uint8_t NativeFormat = 0xFFU;
+    std::vector<uint8_t> NativeBytes;
     uint64_t SourceId = 0U;
     IndexedTexture Texture;
     bool MaterialFlipPngFiles = true;
@@ -1930,6 +2200,12 @@ class AzaharTexturePackRuntime::Impl {
             job.DownscaleShift = mConfiguration.DownscaleShift;
             job.NativeWidth = request.Width;
             job.NativeHeight = request.Height;
+            job.NativeFormat = request.NativeFormat;
+            if (request.MipLevel == 0U && request.Width >= 32U && request.Height >= 32U &&
+                IsAlphaAtlasNativeFormat(request.NativeFormat) && !request.NativeBytes.empty() &&
+                request.NativeBytes.size() <= (2U << 20U)) {
+                job.NativeBytes.assign(request.NativeBytes.begin(), request.NativeBytes.end());
+            }
             job.SourceId = sourceId;
             job.Texture = chosenTexture;
             job.Texture.UseNewHash = chosenUseNewHash;
@@ -2397,7 +2673,8 @@ class AzaharTexturePackRuntime::Impl {
             } else {
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
                                                 job.DownscaleShift, job.NativeWidth, job.NativeHeight,
-                                                job.CompactFormats, job.SourceId);
+                                                job.CompactFormats, job.SourceId, job.NativeFormat,
+                                                job.NativeBytes);
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);

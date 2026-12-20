@@ -5473,6 +5473,50 @@ void TestCtrWidescreenFilter() {
             Require(signFilter.Stats().TransformedUpperDialogDraws == txBeforeModal &&
                         signFilter.UpperCenterModalActive(),
                     "centered modal over dim scrim must remain untransformed even with wide Src bounds");
+
+            // Frame-1 opening item-get / dialogue animation narrower than 320px
+            // (e.g. width=270, top=123, bottom=251) during gameplay (lower HUD
+            // active) over a blended full-screen quad must transform immediately
+            // on Frame 1 without tripping pause-dim or center-modal (avoiding a
+            // 1-frame full-size flash and lower-HUD drop), and a square/circular
+            // upper starburst (190x150, top=25..175) must not falsely latch
+            // UpperTopDialogActive.
+            CtrTitleProfile::LowerHudRegion hudAnchor{};
+            hudAnchor.SrcLeft = 250.0F;
+            hudAnchor.SrcTop = 0.0F;
+            hudAnchor.SrcRight = 320.0F;
+            hudAnchor.SrcBottom = 36.0F;
+            hudAnchor.MaxDrawWidth = 72.0F;
+            hudAnchor.MaxDrawHeight = 38.0F;
+            hudAnchor.AnchorX = 320.0F;
+            hudAnchor.AnchorY = 2.0F;
+            hudAnchor.TargetX = 384.0F;
+            hudAnchor.TargetY = 9.0F;
+            hudAnchor.Scale = 0.65F;
+            hudAnchor.WideSide = 1.0F;
+            signFilter.SetLowerHudRegions(&hudAnchor, 1U);
+            signFilter.SetLowerHudComposeEnabled(true);
+            Require(signFilter.SubmitDisplayTransfer(upperXfer, &deferred), "open clear upper");
+            Require(signFilter.SubmitMemoryFill(colorClear, &deferred), "open lower clear");
+            Require(signFilter.SubmitDrawPacket(makeLowerRect(256.0F, 4.0F, 316.0F, 28.0F)), "open lower hud anchor");
+            Require(signFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "open clear lower");
+            (void)queue.TakePendingBatch();
+            Require(signFilter.LowerHudPresent(), "gameplay lower HUD anchor must latch LowerHudPresent");
+            const uint64_t txBeforeOpen = signFilter.Stats().TransformedUpperDialogDraws;
+            Require(signFilter.SubmitDrawPacket(makeDimScrim()), "open dim scrim");
+            Require(signFilter.SubmitDrawPacket(makeUpperPerspDepthless(105.0F, 25.0F, 295.0F, 175.0F)),
+                    "open item starburst");
+            Require(signFilter.SubmitDrawPacket(makeUpperPerspDepthless(65.0F, 123.0F, 335.0F, 251.0F)),
+                    "open chest box frame 1");
+            Require(signFilter.SubmitDrawPacket(makeUpperPerspDepthless(80.0F, 150.0F, 320.0F, 210.0F)),
+                    "open chest text frame 1");
+            Require(signFilter.SubmitDisplayTransfer(upperXfer, &deferred), "open upper xfer");
+            Require(signFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "open lower xfer");
+            (void)queue.TakePendingBatch();
+            Require(signFilter.Stats().TransformedUpperDialogDraws == txBeforeOpen + 2U &&
+                        !signFilter.UpperCenterModalActive() && !signFilter.UpperTopDialogActive() &&
+                        signFilter.UpperBottomDialogActive(),
+                    "frame-1 opening chest box must transform without false center-modal or top-dialog trigger");
         }
 
         // UpperHudAction::Suppress with SuppressDuringWideOverlay=true drops

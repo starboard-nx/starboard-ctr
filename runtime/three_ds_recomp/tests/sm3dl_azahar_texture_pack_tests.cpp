@@ -1949,4 +1949,84 @@ TEST_F(Sm3dlAzaharTexturePackTest, CompactFormatClassificationDownscaleAndAsyncR
     EXPECT_TRUE(weakAlpha.expired());
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, RestoresOmittedGlyphsInCustomAlphaFontAtlasFromNativeBytes) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "alpha_glyph_fallback";
+    std::filesystem::create_directories(packDir);
+
+    // Build a 32x32 PICA A4 (format 11, 4bpp Morton 8x8 tiled) native texture
+    // containing two 6x6 solid glyphs:
+    //   Glyph A at [2..7, 2..7]   (present in HD pack with custom distinct alpha=200)
+    //   Glyph B at [18..23, 18..23] (100% blank in HD pack -> must be restored!)
+    constexpr uint16_t kW = 32U;
+    constexpr uint16_t kH = 32U;
+    std::vector<uint8_t> nativeA4((kW * kH) / 2U, 0U);
+    const auto morton8 = [](uint32_t x, uint32_t y) noexcept {
+        return ((x & 1U) << 0U) | ((y & 1U) << 1U) | ((x & 2U) << 1U) | ((y & 2U) << 2U) | ((x & 4U) << 2U) |
+               ((y & 4U) << 3U);
+    };
+    const auto setNativeA4 = [&](uint32_t x, uint32_t y, uint8_t nib) {
+        const uint32_t px = ((y / 8U) * (kW / 8U) + (x / 8U)) * 64U + morton8(x & 7U, y & 7U);
+        uint8_t& byte = nativeA4[px >> 1U];
+        if ((px & 1U) != 0U) {
+            byte = static_cast<uint8_t>((byte & 0x0FU) | ((nib & 0x0FU) << 4U));
+        } else {
+            byte = static_cast<uint8_t>((byte & 0xF0U) | (nib & 0x0FU));
+        }
+    };
+    for (uint32_t y = 2U; y < 8U; ++y) {
+        for (uint32_t x = 2U; x < 8U; ++x) {
+            setNativeA4(x, y, 0xFU);
+        }
+    }
+    for (uint32_t y = 18U; y < 24U; ++y) {
+        for (uint32_t x = 18U; x < 24U; ++x) {
+            setNativeA4(x, y, 0xFU);
+        }
+    }
+
+    // Build a 2x (64x64) HD R8Alpha-style PNG (RGB=0) containing ONLY Glyph A
+    // with alpha=200 and leaving Glyph B completely transparent (alpha=0).
+    constexpr uint32_t kHdW = 64U;
+    constexpr uint32_t kHdH = 64U;
+    std::vector<uint8_t> hdRgba(kHdW * kHdH * 4U, 0U);
+    for (uint32_t y = 4U; y < 16U; ++y) {
+        for (uint32_t x = 4U; x < 16U; ++x) {
+            hdRgba[(y * kHdW + x) * 4U + 3U] = 200U;
+        }
+    }
+
+    const uint64_t hash = AzaharCityHash64(nativeA4);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(kW, kH, hash, 11U, 0U), kHdW, kHdH, hdRgba);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = false,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    runtime.WaitForPendingLoads();
+
+    const auto repl = runtime.ResolveAndMaybeDump({kW, kH, 11U, 0U, nativeA4, {}});
+    ASSERT_NE(repl, nullptr);
+    // Compact format must stay R8Alpha (1 byte/pixel) after restoring Glyph B.
+    EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::R8Alpha);
+    EXPECT_EQ(repl->Width, kHdW);
+    EXPECT_EQ(repl->Height, kHdH);
+    const auto base = repl->BasePixelSpan();
+    ASSERT_EQ(base.size(), static_cast<size_t>(kHdW) * kHdH);
+    // Glyph A must remain untouched at its exact custom HD alpha=200.
+    EXPECT_EQ(base[10U * kHdW + 10U], 200U);
+    // Glyph B center (native 20,20 -> HD 40,40) must now be restored opaque!
+    EXPECT_GE(base[40U * kHdW + 40U], 240U);
+    // Empty background (native 2,28 -> HD 4,56) must stay completely transparent.
+    EXPECT_EQ(base[56U * kHdW + 4U], 0U);
+}
+
 } // namespace

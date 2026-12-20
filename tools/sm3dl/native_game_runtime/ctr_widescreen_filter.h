@@ -4974,28 +4974,34 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mUpperWideOverlaySeenThisPass = true;
         }
         if (mUpperTransfersThisFrame == 0U &&
-            drawW >= 180.0F && drawH >= 48.0F && drawH < 210.0F &&
-            top < 105.0F && bottom > 135.0F) {
+            drawW >= 210.0F && drawH >= 48.0F && drawH < 180.0F &&
+            drawW >= drawH * 1.4F &&
+            top < 105.0F && bottom > 135.0F && bottom < 220.0F) {
             mUpperCenterModalSeenThisPass = true;
         }
         // Standard dialogue boxes (>= 42 px tall) plus wide bottom-band stacked
         // planks (such as wooden signpost boards whose individual rows are ~34 px).
+        const bool gameplayLowerHudActive =
+            mLastLowerHudPresenceMask.load(std::memory_order_relaxed) != 0U;
         const bool isWideBottomBandPlank =
-            drawW >= 300.0F && drawH >= 24.0F && drawH < 42.0F && top >= 108.0F && bottom >= 165.0F;
+            drawW >= (gameplayLowerHudActive ? 240.0F : 300.0F) &&
+            drawH >= 24.0F && drawH < 42.0F && top >= 108.0F && bottom >= 165.0F;
         if (mUpperTransfersThisFrame == 0U &&
             ((drawW >= 180.0F && drawH >= 42.0F && drawH < 210.0F) || isWideBottomBandPlank)) {
             if (top >= 40.0F && bottom >= 165.0F) {
                 mUpperBottomDialogSeenThisPass = true;
             }
-            if (!isWideBottomBandPlank && top <= 75.0F && bottom <= 190.0F) {
+            if (!isWideBottomBandPlank && drawW >= 220.0F && drawW >= drawH * 1.4F &&
+                top <= 75.0F && bottom <= 155.0F) {
                 mUpperTopDialogSeenThisPass = true;
             }
             const bool inDialogBand = (top >= 108.0F || bottom <= 120.0F);
-            const bool continuingBand =
-                mUpperBandDialogActive.load(std::memory_order_relaxed) &&
+            const bool allowNarrowBand =
+                (gameplayLowerHudActive || mUpperBandDialogActive.load(std::memory_order_relaxed)) &&
                 !mLowerMenuShown.load(std::memory_order_relaxed) &&
-                !mUpperCenterModalSeenThisPass;
-            const float bandMinWidth = continuingBand ? 240.0F : 320.0F;
+                !mUpperCenterModalSeenThisPass &&
+                !mUpperCenterModalActive.load(std::memory_order_relaxed);
+            const float bandMinWidth = allowNarrowBand ? 240.0F : 320.0F;
             if (inDialogBand && (drawW >= bandMinWidth || isWideBottomBandPlank)) {
                 mUpperBandDialogSeenThisPass = true;
             }
