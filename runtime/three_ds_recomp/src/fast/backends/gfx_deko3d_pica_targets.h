@@ -49,6 +49,11 @@ struct PicaTarget {
     // Dynamic resolution: the top-screen scene target; FrameSerial its scale
     // was last looked at (gl_pica_dynamic_scale.h).
     bool DynamicEligible = false;
+    // Dedicated secondary lower-screen target (e.g. 240x320 transferred out of
+    // a 240x400 target): scaled down inside Alloc while shown only as a compact
+    // corner/PiP widget, and restored to full Alloc.Scale for full overlays.
+    bool SecondaryLowerScreen = false;
+    float SecondaryDesiredScale = 0.0F;
     uint32_t ScaleSerial = 0;
     // Unique per created target and bumped by every write to Color: the
     // identity of the content a display copy read (GL: Id/Version).
@@ -196,6 +201,7 @@ class PicaTargets {
     // black, not pixels at the other scale). True when the extent changed.
     bool ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& target);
     void ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, PicaTarget& target);
+    bool ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget& target);
     [[nodiscard]] float NamespaceScale(uint64_t targetNamespace) const noexcept;
     bool SetNamespaceScale(uint64_t targetNamespace, float scale);
     void ReconfigureScale(float scale, float widescreenFactor);

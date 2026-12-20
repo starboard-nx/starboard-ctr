@@ -582,11 +582,16 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
         options.DynamicResolutionText, drsConfig.MaxScale);
     drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
         options.DynamicResolutionText);
+    if (!visualInterpolationEnabled) {
+      drsConfig.HiddenGpuMs = 1.5;
+    }
     dynamicResolutionActive = options.DynamicResolution &&
                               backendScale.Supported &&
                               drsConfig.MinScale < drsConfig.MaxScale;
-    dynamicResolution.Configure(drsConfig,
-                                2000.0 / static_cast<double>(rateHz));
+    const double drsBudgetMs = visualInterpolationEnabled
+                                   ? (2000.0 / static_cast<double>(rateHz))
+                                   : (1000.0 / static_cast<double>(rateHz));
+    dynamicResolution.Configure(drsConfig, drsBudgetMs);
     backendScale.Requested = 0.0F;
     if (options.DynamicResolution)
       std::fprintf(stderr,
@@ -2863,7 +2868,7 @@ bool NativeA32WindowSession::RunFrame() {
     if (overlayResult.OpenSettingsMenu) {
       Sm3dlNativeGame::SettingsMenuRuntime::RequestOpen();
     }
-    titleOverlayHoldsGuest = overlayResult.HoldsGuest;
+    titleOverlayHoldsGuest = overlayResult.HoldsGuest || overlayResult.OpenSettingsMenu;
     titleOverlayToggleLowerScreen = overlayResult.ToggleLowerScreen;
     titleOverlaySwallowLatch.Release(overlayResult.ReleaseButtons);
     titleOverlaySwallowHidMask = StarboardCtr::GuestPadMaskFromTitleOverlayButtons(
@@ -2881,6 +2886,8 @@ bool NativeA32WindowSession::RunFrame() {
     physicalInputFrame.Hid.TouchX = overlayTouch.X;
     physicalInputFrame.Hid.TouchY = overlayTouch.Y;
     if (widescreenFilterStorage.has_value()) {
+      widescreenFilterStorage->SetLowerPopupTransformSuppressed(
+          overlayResult.SuppressLowerPopupTransform);
       widescreenFilterStorage->SetLastLowerTouch(
           physicalInputFrame.Hid.TouchPressed,
           static_cast<float>(physicalInputFrame.Hid.TouchX),

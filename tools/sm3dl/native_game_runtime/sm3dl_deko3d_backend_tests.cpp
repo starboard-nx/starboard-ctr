@@ -1029,8 +1029,15 @@ void TestTransferAndScanout() {
                 sub53.OutputWidth == 240U && sub53.OutputHeight == 320U &&
                 sub53.AllocHeight == 1440U,
             "sub-rect transfer (5:3 shared target) extracts exact 240x320 bottom screen");
-    Require(!CanDirectScanoutPicaTransfer(true, true, sub53, 1080, 1800),
-            "sub-rect transfer must copy into display image instead of direct scanout");
+    Require(CanDirectScanoutPicaTransfer(true, true, sub53, 1080, 1800),
+            "sub-rect transfer with SourceY==0 scans out directly from bottom-left of target");
+    Fast::Renderer3ds::PicaDisplayTransferView subOffset = sub;
+    subOffset.InputLineOffset = 0;
+    subOffset.InputHeight = 320;
+    const auto subNonZeroY = PlanPicaTransfer(subOffset, 240, 400, 4.5F, 4.5F, 1080, 1800);
+    Require(subNonZeroY.Valid && subNonZeroY.SourceY > 0U &&
+                !CanDirectScanoutPicaTransfer(true, true, subNonZeroY, 1080, 1800),
+            "sub-rect transfer with SourceY>0 falls back to display copy");
     const auto sub169 = PlanPicaTransfer(sub, 240, 400, 4.5F, 4.8F, 1080, 1920);
     Require(sub169.Valid && sub169.SourceY == 0U && sub169.SourceHeight == 1536U &&
                 sub169.OutputWidth == 240U && sub169.OutputHeight == 320U &&

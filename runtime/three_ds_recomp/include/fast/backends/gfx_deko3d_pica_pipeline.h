@@ -737,8 +737,9 @@ struct PicaScanoutPlacement {
 
 // Whether SubmitPicaDisplayTransfer can scan out `source->Color` directly
 // without copying into a separate PicaDisplay image (including when dynamic
-// resolution draws into a ContentWidth x ContentHeight sub-rectangle of the
-// AllocWidth x AllocHeight target; 2:1 box-filtered downsamples have
+// resolution or a sub-rectangle lower screen such as 240x320 inside a 240x400
+// target draws into a ContentWidth x ContentHeight bottom-left sub-rectangle
+// of the larger target allocation; 2:1 box-filtered downsamples have
 // SourceWidth > ContentWidth and keep the 2D-engine blit).
 [[nodiscard]] constexpr bool CanDirectScanoutPicaTransfer(
     bool directScanoutEnabled, bool hasValidSlot, const PicaTransferPlan& plan,
@@ -747,7 +748,7 @@ struct PicaScanoutPlacement {
            plan.ContentWidth > 0U && plan.ContentHeight > 0U &&
            plan.SourceWidth == plan.ContentWidth && plan.SourceHeight == plan.ContentHeight &&
            plan.ContentWidth <= plan.AllocWidth && plan.ContentHeight <= plan.AllocHeight &&
-           plan.AllocWidth == sourceAllocWidth && plan.AllocHeight == sourceAllocHeight;
+           plan.AllocWidth <= sourceAllocWidth && plan.AllocHeight <= sourceAllocHeight;
 }
 
 // How SubmitPicaDisplayTransfer handles a transfer when direct scanout is

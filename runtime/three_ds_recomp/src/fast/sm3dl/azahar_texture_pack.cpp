@@ -2262,9 +2262,40 @@ class AzaharTexturePackRuntime::Impl {
         return PollLocked(lookupHash);
     }
 
-    AzaharTextureResolveResult PollQueued(uint64_t hash) const {
-        std::scoped_lock lock(mMutex);
+    AzaharTextureResolveResult PollQueued(uint64_t hash, uint32_t syncWaitMs = 0U) const {
+        std::unique_lock lock(mMutex);
+        if (syncWaitMs > 0U && mPendingLoadGenerations.contains(hash)) {
+            const uint64_t generation = mGeneration;
+            for (auto it = mLoadJobs.begin(); it != mLoadJobs.end(); ++it) {
+                if (it->Hash == hash && it->Generation == generation) {
+                    if (it != mLoadJobs.begin()) {
+                        LoadJob prioritized = std::move(*it);
+                        mLoadJobs.erase(it);
+                        mLoadJobs.push_front(std::move(prioritized));
+                    }
+                    break;
+                }
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(syncWaitMs);
+            mIdle.wait_until(lock, deadline, [&] {
+                return mStopping || mGeneration != generation || !mPendingLoadGenerations.contains(hash);
+            });
+        }
         return PollLocked(hash);
+    }
+
+    bool WaitForIndexReady(uint32_t timeoutMs) const {
+        if (mIndexReadyAtomic.load(std::memory_order_acquire)) {
+            return true;
+        }
+        std::unique_lock lock(mMutex);
+        if (!mConfigured || !mConfiguration.LoadCustomTextures || mIndexReady) {
+            return mIndexReady;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        return mIdle.wait_until(lock, deadline, [&] {
+            return mStopping || !mConfigured || !mConfiguration.LoadCustomTextures || mIndexReady;
+        }) && mIndexReady;
     }
 
     void ReleaseCachedReplacement(uint64_t hash) {
@@ -2862,7 +2893,7 @@ class AzaharTexturePackRuntime::Impl {
     }
 
     mutable std::mutex mMutex;
-    std::condition_variable mWorkAvailable, mIdle;
+    mutable std::condition_variable mWorkAvailable, mIdle;
     std::thread mWorker;
     bool mStopping = false, mConfigured = false, mIndexReady = false;
     bool mRebuildRequested = false, mBuilding = false;
@@ -2904,7 +2935,7 @@ class AzaharTexturePackRuntime::Impl {
     std::unordered_map<uint64_t, uint64_t> mPendingMaterialGenerations;
     std::unordered_map<uint64_t, bool> mFailedLoadHashes;
     std::unordered_set<uint64_t> mFailedMaterialHashes, mDumpedHashes;
-    std::deque<LoadJob> mLoadJobs;
+    mutable std::deque<LoadJob> mLoadJobs;
     std::deque<DumpJob> mDumpJobs;
     size_t mPendingLoads = 0U, mPendingDumps = 0U, mDumpedCount = 0U, mUnsupportedFiles = 0U;
     std::string mLastError;
@@ -2978,8 +3009,12 @@ AzaharTexturePackRuntime::ResolveOrQueue(
 
 AzaharTextureResolveResult
 AzaharTexturePackRuntime::PollQueued(
-    uint64_t nativeHash) const {
-    return mImpl->PollQueued(nativeHash);
+    uint64_t nativeHash, uint32_t syncWaitMs) const {
+    return mImpl->PollQueued(nativeHash, syncWaitMs);
+}
+
+bool AzaharTexturePackRuntime::WaitForIndexReady(uint32_t timeoutMs) const {
+    return mImpl->WaitForIndexReady(timeoutMs);
 }
 
 void AzaharTexturePackRuntime::ReleaseCachedReplacement(uint64_t nativeHash) {

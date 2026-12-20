@@ -301,7 +301,10 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] AzaharTextureResolveResult
     ResolveOrQueue(const AzaharTextureRequest& request);
     [[nodiscard]] AzaharTextureResolveResult
-    PollQueued(uint64_t nativeHash) const;
+    PollQueued(uint64_t nativeHash, uint32_t syncWaitMs = 0U) const;
+    // Waits briefly for the initial pack index scan to finish during non-gameplay
+    // boot/title/file-select frames so first-frame HD UI renders without pop-in.
+    [[nodiscard]] bool WaitForIndexReady(uint32_t timeoutMs) const;
     // Releases the CPU pixel copy once the GPU backend has uploaded it so
     // memory-constrained targets (Switch) do not hold both CPU and GPU copies.
     void ReleaseCachedReplacement(uint64_t nativeHash);

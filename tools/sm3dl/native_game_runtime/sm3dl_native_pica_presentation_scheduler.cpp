@@ -543,6 +543,33 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
     if (transfer.AfterDrawSubmissionId >= planA.SubmissionId)
       limit = std::min<uint64_t>(limit, transfer.AfterDrawSubmissionId);
   }
+  // Advance past leading unconditional full-screen clear/sky draws (depth write
+  // with compare Always, and either no stencil or stencil compare Always) so
+  // titles that clear depth+stencil via a sky quad instead of a memory fill
+  // place the depth prepass right after the clear quad rather than aborting at
+  // draw 0.
+  while (first < draws.size()) {
+    if (skip(first) || draws[first].BasePlan == nullptr) {
+      ++first;
+      continue;
+    }
+    const auto &plan = *draws[first].BasePlan;
+    if (plan.SubmissionId >= limit) break;
+    const auto &fb = plan.State.Framebuffer;
+    const auto &merger = plan.State.OutputMerger;
+    if (fb.ColorPhysicalAddress != planA.State.Framebuffer.ColorPhysicalAddress ||
+        fb.DepthPhysicalAddress != planA.State.Framebuffer.DepthPhysicalAddress) {
+      ++first;
+      continue;
+    }
+    const bool unconditionalClear =
+        merger.Depth.WriteEnabled &&
+        (!merger.Depth.TestEnabled || merger.Depth.Compare == Sm3dlPicaCompareFunction::Always) &&
+        (!merger.Stencil.Enabled || merger.Stencil.Compare == Sm3dlPicaCompareFunction::Always);
+    if (!unconditionalClear) break;
+    ++first;
+  }
+  if (first >= draws.size()) return draws.size();
   for (size_t index = first; index < draws.size(); ++index) {
     if (draws[index].BasePlan == nullptr) break;
     const auto &plan = *draws[index].BasePlan;
@@ -1001,13 +1028,22 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
   } releaseFrameStableUniforms{backend};
 
-  // This execution list will draw and present a fresh TopTransfer at the end,
-  // superseding the previous frame's post-present primary snapshot on that
-  // colour target (avoiding a wasted CoW blit on the first draw/fill).
-  if (present && presentation && !mSkipBottomScreen &&
-      sample.TopTransfer.InputPhysicalAddress != 0U) {
-    backend.DiscardSupersededPrimarySnapshot(
-        renderTargetNamespace, sample.TopTransfer.InputPhysicalAddress);
+  // This execution list will draw and present fresh transfers at the end,
+  // superseding the previous frame's post-present direct snapshots on those
+  // colour targets (avoiding wasted CoW blits on the first draw/fill).
+  if (present && presentation && !mSkipBottomScreen) {
+    if (sample.TopTransfer.InputPhysicalAddress != 0U) {
+      backend.DiscardSupersededPrimarySnapshot(
+          renderTargetNamespace, sample.TopTransfer.InputPhysicalAddress);
+    }
+    for (const auto &xfer : transfers) {
+      if (xfer.Transfer.TextureCopyBytes == 0U &&
+          xfer.InputPhysicalAddress != 0U &&
+          xfer.InputPhysicalAddress != sample.TopTransfer.InputPhysicalAddress) {
+        backend.DiscardSupersededPrimarySnapshot(
+            renderTargetNamespace, xfer.InputPhysicalAddress);
+      }
+    }
   }
 
   for (size_t position = 0; position < sample.Draws.size(); ++position) {

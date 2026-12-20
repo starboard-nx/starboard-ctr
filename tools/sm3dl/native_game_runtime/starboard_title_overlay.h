@@ -134,6 +134,8 @@ struct TitleOverlayInputResult {
     uint16_t GuestTouchY = 0U;
     // Ask the runtime to open the host Settings menu on the next input sample.
     bool OpenSettingsMenu = false;
+    // Suppress LowerPopupTransform when the title knows no lower popup is open.
+    bool SuppressLowerPopupTransform = false;
 };
 
 // The left stick of a guest pad as TitleOverlayInput::StickX / StickY (the

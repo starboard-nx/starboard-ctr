@@ -373,6 +373,9 @@ struct CtrTitleProfile {
         }
     };
     UpperDialogTransform DialogTransform{};
+    // Optional centred scale (0 or >= 1 = disabled, e.g. 0.78F) for upper-screen
+    // confirmation / pause modals drawn over a full-screen dim scrim.
+    float UpperDimModalScale = 0.0F;
     // Optional extraction transform that relocates an upper-screen detail or
     // inspection card (which originally sat behind a centered lower-screen
     // modal) cleanly onto the side of the 16:9 frame while matching modal
@@ -495,6 +498,10 @@ struct CtrTitleProfile {
     // Minimum textured lower-screen draws required on a frame before lifting
     // HUD regions (avoids lifting stray splash/transition draws).
     uint32_t LowerHudMinLowerDraws = 0U;
+    // When true, gameplay lower-HUD lifting requires at least one 3D perspective
+    // draw on the upper pass so pure-black / 2D transition screens never show
+    // stale gameplay HUD overlays (subtitles still compose independently).
+    bool LowerHudRequiresUpper3dScene = false;
     [[nodiscard]] constexpr bool HasLowerHudRegions() const noexcept {
         return LowerHudRegionCount > 0U;
     }

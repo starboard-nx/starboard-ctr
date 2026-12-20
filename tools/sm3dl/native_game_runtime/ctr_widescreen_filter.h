@@ -3187,6 +3187,18 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mLowerPopupTransform = transform;
     }
 
+    void SetLowerPopupTransformSuppressed(bool suppressed) noexcept {
+        mLowerPopupTransformSuppressed.store(suppressed, std::memory_order_relaxed);
+    }
+
+    void SetLowerHudRequiresUpper3dScene(bool required) noexcept {
+        mLowerHudRequiresUpper3dScene = required;
+    }
+
+    void SetUpperDimModalScale(float scale) noexcept {
+        mUpperDimModalScale = (scale > 0.1F && scale < 0.999F) ? scale : 0.0F;
+    }
+
     struct LowerPopupBounds {
         bool Active = false;
         float SrcLeft = 0.0F;
@@ -3742,6 +3754,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
                 mUpperPauseDimStreak < 2U &&
                 mLowerHudRegionCount > 0U &&
+                (!mLowerHudRequiresUpper3dScene || mCurrentUpper3dSceneSeen) &&
                 (mLowerHudMinLowerDraws == 0U ||
                  mLastLowerTexturedDraws.load(std::memory_order_relaxed) >= mLowerHudMinLowerDraws);
             const bool subtitleComposeAllowed =
@@ -4488,15 +4501,18 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                             mLastLowerHudPresenceMask.load(std::memory_order_relaxed) == 0U) {
                             continue;
                         }
-                        const bool lowerSlidingOffscreen =
-                            r.OffscreenSlideMargin > 0.0F &&
-                            (left < 0.0F || top < 0.0F ||
-                             right > kCtrLowerScreenWidth || bottom > kCtrLowerScreenHeight);
-                        const float lowerSlidePad = lowerSlidingOffscreen ? r.OffscreenSlideMargin : 0.0F;
-                        if (left >= r.SrcLeft - kTol - lowerSlidePad &&
-                            right <= r.SrcRight + kTol + lowerSlidePad &&
-                            top >= r.SrcTop - kTol - lowerSlidePad &&
-                            bottom <= r.SrcBottom + kTol + lowerSlidePad &&
+                        const float padL = (r.OffscreenSlideMargin > 0.0F && left < 0.0F)
+                                               ? r.OffscreenSlideMargin : 0.0F;
+                        const float padT = (r.OffscreenSlideMargin > 0.0F && top < 0.0F)
+                                               ? r.OffscreenSlideMargin : 0.0F;
+                        const float padR = (r.OffscreenSlideMargin > 0.0F && right > kCtrLowerScreenWidth)
+                                               ? r.OffscreenSlideMargin : 0.0F;
+                        const float padB = (r.OffscreenSlideMargin > 0.0F && bottom > kCtrLowerScreenHeight)
+                                               ? r.OffscreenSlideMargin : 0.0F;
+                        if (left >= r.SrcLeft - kTol - padL &&
+                            right <= r.SrcRight + kTol + padR &&
+                            top >= r.SrcTop - kTol - padT &&
+                            bottom <= r.SrcBottom + kTol + padB &&
                             drawW <= r.MaxDrawWidth && drawH <= r.MaxDrawHeight &&
                             drawW >= r.MinDrawWidth && drawH >= r.MinDrawHeight) {
                             if (textured) {
@@ -4855,6 +4871,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                                      static_cast<uint8_t>(rows.FirstRow + 1U), true)) {
                         return true;
                     }
+                    if (TryApplyUpperDimModalTransform(registers, indexed, pagedRegisters,
+                                                       left, right, top, bottom,
+                                                       static_cast<uint8_t>(rows.FirstRow + 1U), true)) {
+                        return true;
+                    }
                     NoteUpperUiBounds(left, right, top, bottom, 0.0F);
                 }
             }
@@ -4920,13 +4941,19 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                                  left, right, top, bottom, 0U, false)) {
                     return true;
                 }
+                if (isDepthlessColorOverlay &&
+                    TryApplyUpperDimModalTransform(registers, indexed, pagedRegisters,
+                                                   left, right, top, bottom, 0U, false)) {
+                    return true;
+                }
+                const bool inUpperDimModal = isDepthlessColorOverlay && IsUpperDimModalActive();
                 float upperWideSide = 0.0F;
-                if (right <= 170.0F && left >= -20.0F) {
+                if (!inUpperDimModal && right <= 170.0F && left >= -20.0F) {
                     // High-Y end of rotated 240x400 target = presented left edge (+1).
                     upperWideSide = -1.0F;
                     mQueue.SetNextDrawWidescreen(2U, 1.0F);
                     ++mStats.UpperOrthoLeftDraws;
-                } else if (left >= 230.0F && right <= 420.0F) {
+                } else if (!inUpperDimModal && left >= 230.0F && right <= 420.0F) {
                     // Low-Y end of rotated 240x400 target = presented right edge (-1).
                     upperWideSide = 1.0F;
                     mQueue.SetNextDrawWidescreen(2U, -1.0F);
@@ -5096,7 +5123,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                      float vpHalfW, float vpHalfH,
                                      int32_t vpCornerX, int32_t vpCornerY,
                                      bool inCompose) noexcept {
-        if (!mLowerPopupTransform.Valid()) {
+        if (!mLowerPopupTransform.Valid() ||
+            mLowerPopupTransformSuppressed.load(std::memory_order_relaxed)) {
             return;
         }
         const auto& cfg = mLowerPopupTransform;
@@ -5244,16 +5272,19 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 lowerAbsentFrames > r.LowerHudGraceFrames) {
                 continue;
             }
-            const bool slidingOffscreen =
-                r.OffscreenSlideMargin > 0.0F &&
-                (left < 0.0F || top < 0.0F ||
-                 right > kCtrUpperScreenWidth || bottom > kCtrUpperScreenHeight);
-            const float slidePad = slidingOffscreen ? r.OffscreenSlideMargin : 0.0F;
+            const float padL = (r.OffscreenSlideMargin > 0.0F && left < 0.0F)
+                                   ? r.OffscreenSlideMargin : 0.0F;
+            const float padT = (r.OffscreenSlideMargin > 0.0F && top < 0.0F)
+                                   ? r.OffscreenSlideMargin : 0.0F;
+            const float padR = (r.OffscreenSlideMargin > 0.0F && right > kCtrUpperScreenWidth)
+                                   ? r.OffscreenSlideMargin : 0.0F;
+            const float padB = (r.OffscreenSlideMargin > 0.0F && bottom > kCtrUpperScreenHeight)
+                                   ? r.OffscreenSlideMargin : 0.0F;
             const float topLimit =
-                (modalHideHud && r.HideWithHud) ? (r.SrcTop - kModalShiftUpTol - kTol - slidePad)
-                                                : (r.SrcTop - kTol - slidePad);
-            if (left < r.SrcLeft - kTol - slidePad || right > r.SrcRight + kTol + slidePad ||
-                top < topLimit || bottom > r.SrcBottom + kTol + slidePad ||
+                (modalHideHud && r.HideWithHud) ? (r.SrcTop - kModalShiftUpTol - kTol - padT)
+                                                : (r.SrcTop - kTol - padT);
+            if (left < r.SrcLeft - kTol - padL || right > r.SrcRight + kTol + padR ||
+                top < topLimit || bottom > r.SrcBottom + kTol + padB ||
                 drawW > r.MaxDrawWidth || drawH > r.MaxDrawHeight ||
                 drawW < r.MinDrawWidth || drawH < r.MinDrawHeight) {
                 continue;
@@ -5539,6 +5570,66 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return true;
     }
 
+    [[nodiscard]] bool IsUpperDimModalActive() const noexcept {
+        if (mLowerMenuShown.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        const bool upperBandDialog =
+            mUpperBandDialogSeenThisPass || mUpperBandDialogActive.load(std::memory_order_relaxed);
+        return mUpperCenterModalSeenThisPass ||
+               mUpperCenterModalActive.load(std::memory_order_relaxed) ||
+               (!upperBandDialog &&
+                (mUpperDimScrimSeenThisPass || mUpperPauseDimActive.load(std::memory_order_relaxed)));
+    }
+
+    bool TryApplyUpperDimModalTransform(const std::array<uint32_t, 0x300>& registers,
+                                        bool indexed,
+                                        const Sm3dlPicaRegisterFile* pagedRegisters,
+                                        float left, float right, float top, float bottom,
+                                        uint8_t projWideRow, bool isPerspective) noexcept {
+        if (mUpperDimModalScale <= 0.0F || !IsUpperDimModalActive()) {
+            return false;
+        }
+        const float drawW = right - left;
+        const float drawH = bottom - top;
+        if (!(drawW > 0.0F && drawH > 0.0F) || (drawW >= 390.0F && drawH >= 230.0F)) {
+            return false;
+        }
+        const float s = mUpperDimModalScale;
+        const float cx = kCtrUpperScreenWidth * 0.5F;
+        const float cy = kCtrUpperScreenHeight * 0.5F;
+        CtrUpperScreenPlacement placement{};
+        placement.Moves = true;
+        placement.Scale = s;
+        placement.AnchorX = cx;
+        placement.AnchorY = cy;
+        placement.TargetX = cx;
+        placement.TargetY = cy;
+        placement.WideSide = 0.0F;
+        const auto placed = CtrUpperScreenViewportFor(
+            placement, isPerspective ? mWideFactor : 1.0F);
+        (void)EnsureScratchGroupsDecoded(
+            CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+            registers, indexed, pagedRegisters);
+        Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
+        viewport.CornerX = placed.CornerX;
+        viewport.CornerY = placed.CornerY;
+        viewport.HalfWidth = placed.HalfWidth;
+        viewport.HalfHeight = placed.HalfHeight;
+        mQueue.SetNextDrawViewport(viewport);
+        if (isPerspective) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
+            ++mStats.UpperPerspectiveDraws;
+        } else {
+            mQueue.SetNextDrawWidescreen(2U, 0.0F);
+            ++mStats.UpperOrthoCenteredDraws;
+        }
+        NoteUpperUiBounds(cx + (left - cx) * s, cx + (right - cx) * s,
+                          cy + (top - cy) * s, cy + (bottom - cy) * s, 0.0F);
+        return true;
+    }
+
     [[nodiscard]] float EffectiveLowerTargetY(const CtrTitleProfile::LowerHudRegion& r) const noexcept {
         if (r.AlignWhenGroupAbsent == 0U) {
             return r.TargetY;
@@ -5814,6 +5905,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::array<CtrTitleProfile::LowerHudRegion, CtrTitleProfile::kMaxLowerHudRegions> mLowerHudRegions{};
     uint8_t mLowerHudRegionCount = 0U;
     uint32_t mLowerHudMinLowerDraws = 0U;
+    bool mLowerHudRequiresUpper3dScene = false;
+    float mUpperDimModalScale = 0.0F;
+    std::atomic<bool> mLowerPopupTransformSuppressed{false};
     std::array<CtrTitleProfile::LowerDrawProbe, CtrTitleProfile::kMaxLowerDrawProbes> mLowerDrawProbes{};
     uint8_t mLowerDrawProbeCount = 0U;
     std::array<uint64_t, CtrTitleProfile::kMaxLowerProbeQuads> mCurrentLowerProbeQuads{};

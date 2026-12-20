@@ -766,6 +766,35 @@ void PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
     PicaGlDynamicScale::gState.Applied.fetch_add(1U, std::memory_order_relaxed);
 }
 
+bool PicaTargets::ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget& target) {
+    if (!target.SecondaryLowerScreen || !(target.SecondaryDesiredScale > 0.0F)) {
+        return false;
+    }
+    const float desired = std::clamp(std::round(target.SecondaryDesiredScale * 4.0F) / 4.0F, 1.0F, target.Alloc.Scale);
+    if (std::abs(desired - target.Extent.Scale) < 0.01F) {
+        return false;
+    }
+    if (desired >= target.Alloc.Scale - 0.01F) {
+        target.Extent = target.Alloc;
+    } else {
+        const auto extent = PicaGlScale::DynamicSubRectangle(key.Width, key.Height, desired, target.Alloc.Width,
+                                                             target.Alloc.Height, target.Alloc.Wide,
+                                                             target.Alloc.WideFactor);
+        target.Extent.Width = extent.Width;
+        target.Extent.Height = extent.Height;
+        target.Extent.Scale = desired;
+        target.Extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(key.Height);
+    }
+    DkCmdBuf cmd = mDevice->Cmd();
+    const DkImageView* colors[] = {&target.ColorView};
+    dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+    const DkScissor scissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
+    dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+    dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+    BumpTargetWrite(target);
+    return true;
+}
+
 PicaDisplay* PicaTargets::GetDisplay(uint64_t targetNamespace, uint32_t outputAddress, uint32_t width,
                                      uint32_t height, uint32_t allocWidth, uint32_t allocHeight) {
     auto [found, inserted] = mDisplays.try_emplace({targetNamespace, outputAddress});

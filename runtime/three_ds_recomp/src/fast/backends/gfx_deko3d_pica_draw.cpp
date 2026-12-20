@@ -654,6 +654,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             mBoundDepth = nullptr;
             mDrawState.ScissorValid = false;
         }
+    } else if (target->SecondaryLowerScreen) {
+        if (target->PendingDirectSnapshot.has_value()) [[unlikely]] {
+            PreservePicaDirectSnapshot(*target);
+        }
+        if (mTargets.ApplySecondaryScale(colorKey, *target)) {
+            mBoundTarget = target;
+            mBoundDepth = nullptr;
+            mDrawState.ScissorValid = false;
+        }
     }
     if (target->AppliedFillSerial < mNextFillSerial) [[unlikely]] {
         ApplyPendingPicaColorFills(colorKey, *target);
@@ -1006,8 +1015,17 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     DkCmdBuf cmd = mDevice.Cmd();
     FlushPicaInvalidations();
     mDevice.Checkpoint("draw.barrier");
-    BindPicaTarget(target, &depth);
-    depth.DepthClearValid = false;
+    const bool depthStencilInert =
+        !draw.DepthWriteEnabled && !draw.Stencil.Enabled &&
+        (!draw.DepthTestEnabled || draw.DepthCompare == Renderer3ds::PicaCompareFunction::Always);
+    if (depthStencilInert && (mBoundTarget != &target || mBoundDepth == nullptr)) {
+        BindPicaTarget(target, nullptr);
+    } else {
+        BindPicaTarget(target, &depth);
+        if (!depthStencilInert) {
+            depth.DepthClearValid = false;
+        }
+    }
     if (merger.ColorMask != 0U) {
         mTargets.BumpTargetWrite(target);
     }
@@ -1503,6 +1521,19 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // or draw (e.g. a shared colour VRAM clear) snapshots the target first.
     // When that snapshot already captured this exact CompletionId, reuse it.
     // config/deko3d_direct_scanout "0" forces copies on every transfer.
+    if (plan.OutputHeight <= 320U && key->Height > plan.OutputHeight &&
+        transfer.PresentationMode != GfxNativePicaPresentationMode::Replace) {
+        source->SecondaryLowerScreen = true;
+        source->DynamicEligible = false;
+    }
+    if (source->SecondaryLowerScreen && transfer.Present) {
+        const bool compactView =
+            transfer.PresentationMode != GfxNativePicaPresentationMode::CenteredOverlay &&
+            (!std::isfinite(transfer.PresentRectHeight) || transfer.PresentRectHeight <= 0.0F ||
+             transfer.PresentRectHeight < 0.45F);
+        source->SecondaryDesiredScale =
+            compactView ? std::min<float>(source->Alloc.Scale, 2.0F) : source->Alloc.Scale;
+    }
     const bool canDirect = CanDirectScanoutPicaTransfer(
         mDirectScanout, source->ColorSlot < PicaResources::kMaxImages, plan,
         source->Alloc.Width, source->Alloc.Height);
@@ -1569,8 +1600,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         view.ImageSlot = source->ColorSlot;
         view.Width = plan.OutputWidth;
         view.Height = plan.OutputHeight;
-        view.AllocWidth = plan.AllocWidth;
-        view.AllocHeight = plan.AllocHeight;
+        view.AllocWidth = source->Alloc.Width;
+        view.AllocHeight = source->Alloc.Height;
         view.ContentWidth = plan.ContentWidth;
         view.ContentHeight = plan.ContentHeight;
         view.Saw3dDraws = source->Saw3dDrawSinceClear;
@@ -1642,7 +1673,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 dkCmdBufBlitImage(cmd, &display->View, &from, &display->View, &to, DkBlitFlag_FilterNearest, 0);
             }
         }
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        dkCmdBufBarrier(cmd, mScanoutBarrier, DkInvalidateFlags_Image);
         display->LastCopy = copy;
         display->LastCompletionId = transfer.CompletionId;
         mDevice.Checkpoint("transfer", plan.SourceWidth, plan.SourceHeight);
@@ -1911,9 +1942,9 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
         hasCrop && plan.OutputHeight != 0U
             ? std::max<uint32_t>(
                   1U, static_cast<uint32_t>(std::llround(
-                          static_cast<double>(display.AllocHeight) * static_cast<double>(scanoutHeight) /
+                          static_cast<double>(plan.AllocHeight) * static_cast<double>(scanoutHeight) /
                           static_cast<double>(plan.OutputHeight))))
-            : display.AllocHeight;
+            : plan.AllocHeight;
     PicaScanoutPlacement placement =
         PlanPicaScanout(scanoutWidth, scanoutHeight, scanoutAllocHeight, allocScale, windowWidth, windowHeight);
     const bool hasPresentRect =
@@ -2070,7 +2101,8 @@ void GfxRenderingAPIDeko3d::DiscardSupersededPrimarySnapshot(uint64_t renderTarg
     }
     mTargets.ForEach([&](const PicaColorTargetKey& key, PicaTarget& target) {
         if (key.Namespace == renderTargetNamespace && key.ColorAddress == colorPhysicalAddress &&
-            target.PendingDirectSnapshot.has_value() && target.PendingDirectSnapshot->AfterPrimaryPresent) {
+            target.PendingDirectSnapshot.has_value() &&
+            (target.PendingDirectSnapshot->AfterPrimaryPresent || target.SecondaryLowerScreen)) {
             target.PendingDirectSnapshot.reset();
         }
     });
