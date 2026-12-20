@@ -17,6 +17,7 @@
 //    a clean 4:3 lower-screen display texture, while tracking whether the
 //    lower screen currently has visible content (used to auto-hide boot menus).
 
+#include "ctr_adaptive_cert_probe.h"
 #if defined(CTR_WIDESCREEN_FILTER_DETAIL_ONLY)
 #include "../native_pica_frontend/pica_vertex_program_cpu.h"
 #else
@@ -1864,7 +1865,11 @@ class NdcBoundsMemoCache {
         mDefaultAttrPool.clear();
         mProgramWordPool.clear();
         mSwizzleWordPool.clear();
+        mCertProbe.Reset();
+        mCertProbeFrame = ~uint64_t{0U};
     }
+
+    void BeginBatch() noexcept { mCertProbe.BeginBatch(); }
 
     [[nodiscard]] const MemoStats& Stats() const noexcept { return mStats; }
 
@@ -2137,9 +2142,13 @@ class NdcBoundsMemoCache {
                     if (!defaultsMatch) continue;
                 }
                 if (memo.ReadUniformCount != 0U && !readUniformsMatch(memo)) continue;
-                const uint64_t globalCert = memory.GlobalWriteCertificate();
+                if (mCertProbeFrame != currentFrame) {
+                    mCertProbeFrame = currentFrame;
+                    mCertProbe.BeginBatch();
+                }
+                const uint64_t globalCert = mCertProbe.TryPeekRelaxed(memory);
                 if (globalCert == 0U || memo.LastVerifiedGlobalCert != globalCert) {
-                    const uint64_t certBefore = memory.GlobalWriteCertificateAcquire();
+                    uint64_t certBefore = mCertProbe.TryAcquire(memory, /*detectMidBatchChange=*/true);
                     bool idxMatched = true;
                     std::optional<uint64_t> curIdxGen;
                     if (input.Indexed) {
@@ -2177,7 +2186,7 @@ class NdcBoundsMemoCache {
                         }
                         continue;
                     }
-                    if (certBefore != 0U && memory.GlobalWriteCertificateAcquire() == certBefore) {
+                    if (mCertProbe.Confirm(memory, certBefore)) {
                         memo.LastVerifiedGlobalCert = certBefore;
                     }
                 }
@@ -2252,11 +2261,9 @@ class NdcBoundsMemoCache {
                             for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
                                 cand.VersionLoaders[k].WriteGen = genMismatchLoaderGens[k];
                             }
+                            uint64_t confirmCert = genMismatchCert;
                             cand.LastVerifiedGlobalCert =
-                                (genMismatchCert != 0U &&
-                                 memory.GlobalWriteCertificateAcquire() == genMismatchCert)
-                                    ? genMismatchCert
-                                    : 0U;
+                                mCertProbe.Confirm(memory, confirmCert) ? confirmCert : 0U;
                         }
                     }
                     if (cand.FrameState != hitStamp) {
@@ -2293,9 +2300,14 @@ class NdcBoundsMemoCache {
 
         // Sample global certificate and index write generation strictly before
         // reading indices, then loader write generations before reading vertices.
-        const uint64_t sampledGlobalCert =
-            fetcherInitialized ? genMismatchCert
-                               : (versionEligible ? memory.GlobalWriteCertificateAcquire() : 0U);
+        if (mCertProbeFrame != currentFrame) {
+            mCertProbeFrame = currentFrame;
+            mCertProbe.BeginBatch();
+        }
+        uint64_t sampledGlobalCert =
+            fetcherInitialized
+                ? genMismatchCert
+                : (versionEligible ? mCertProbe.TryAcquire(memory, /*detectMidBatchChange=*/true) : 0U);
         std::optional<uint64_t> sampledIndexGen;
         if (versionEligible && input.Indexed) {
             if (fetcherInitialized) {
@@ -2369,11 +2381,9 @@ class NdcBoundsMemoCache {
             m.InputMapRegs = inputMapRegs;
             m.VersionIndexOrOffset = indexOrOffset;
             m.VersionIndexGen = input.Indexed ? *sampledIndexGen : 0U;
+            uint64_t confirmCert = sampledGlobalCert;
             m.LastVerifiedGlobalCert =
-                (sampledGlobalCert != 0U &&
-                 memory.GlobalWriteCertificateAcquire() == sampledGlobalCert)
-                    ? sampledGlobalCert
-                    : 0U;
+                mCertProbe.Confirm(memory, confirmCert) ? confirmCert : 0U;
             m.DefaultAttrMask = defaultAttrMask;
             m.VersionLoaderCount = activeLoaderCount;
             for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
@@ -2629,11 +2639,9 @@ class NdcBoundsMemoCache {
                     }
                     if (sameDefaults) {
                         memo.VersionIndexGen = input.Indexed ? *sampledIndexGen : 0U;
+                        uint64_t confirmCert = sampledGlobalCert;
                         memo.LastVerifiedGlobalCert =
-                            (sampledGlobalCert != 0U &&
-                             memory.GlobalWriteCertificateAcquire() == sampledGlobalCert)
-                                ? sampledGlobalCert
-                                : 0U;
+                            mCertProbe.Confirm(memory, confirmCert) ? confirmCert : 0U;
                         for (uint8_t k = 0U; k < activeLoaderCount; ++k) {
                             memo.VersionLoaders[k] = sampledLoaders[k];
                         }
@@ -2848,6 +2856,8 @@ class NdcBoundsMemoCache {
     size_t mProgramWordCompactLimit = 4096U;
     size_t mSwizzleWordCompactLimit = 2048U;
     std::vector<std::array<float, 4>> mScratchActiveInputs;
+    Sm3dlNativeGame::AdaptiveGlobalCertProbe mCertProbe;
+    uint64_t mCertProbeFrame = ~uint64_t{0U};
     MemoStats mStats{};
 };
 
@@ -3937,7 +3947,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return submitted;
     }
 
-    void BeginCommandListBatch() override { mQueue.BeginCommandListBatch(); }
+    void BeginCommandListBatch() override {
+        mMeasureMemo.BeginBatch();
+        mQueue.BeginCommandListBatch();
+    }
     void EndCommandListBatch() override { mQueue.EndCommandListBatch(); }
 
   private:

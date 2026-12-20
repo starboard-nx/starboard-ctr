@@ -1900,6 +1900,24 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
 
     if (!mDiagnosticHistoryEnabled && mInPlaceDrawPackets &&
         mPacketSink != nullptr) {
+        struct FastBatchGuard {
+            Sm3dlPicaPacketSink* Sink = nullptr;
+            Sm3dlNativePicaFrontend* Frontend = nullptr;
+            bool ClearSpans = false;
+            ~FastBatchGuard() {
+                if (Sink != nullptr) {
+                    Sink->EndCommandListBatch();
+                }
+                if (Frontend != nullptr) {
+                    Frontend->mCachedSpanLookup = nullptr;
+                    Frontend->mCachedSpanMetadata = nullptr;
+                    Frontend->mCachedSpanLightBinding.Reset();
+                    if (ClearSpans) {
+                        Frontend->mActiveCommandListCompositionSpans.clear();
+                    }
+                }
+            }
+        };
         if (mCompositionSpanCommandListAddress == commandListAddress &&
             mCompositionSpanCommandListSize == commandListSize) {
             mActiveCommandListCompositionSpans.swap(
@@ -1910,15 +1928,10 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
             mCachedSpanLookup = nullptr;
             mCachedSpanMetadata = nullptr;
             mPacketSink->BeginCommandListBatch();
-            const bool ok = ExecuteCommandListFast(
+            const FastBatchGuard guard{mPacketSink, this, true};
+            return ExecuteCommandListFast(
                 commandListAddress, commandListWords,
                 mActiveCommandListCompositionSpans, error);
-            mPacketSink->EndCommandListBatch();
-            mCachedSpanLookup = nullptr;
-            mCachedSpanMetadata = nullptr;
-            mCachedSpanLightBinding.Reset();
-            mActiveCommandListCompositionSpans.clear();
-            return ok;
         }
         if (mCompositionSpanCommandListAddress != 0U ||
             mCompositionSpanCommandListSize != 0U) {
@@ -1929,13 +1942,9 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
         mCachedSpanLookup = nullptr;
         mCachedSpanMetadata = nullptr;
         mPacketSink->BeginCommandListBatch();
-        const bool ok = ExecuteCommandListFast(
+        const FastBatchGuard guard{mPacketSink, this, false};
+        return ExecuteCommandListFast(
             commandListAddress, commandListWords, {}, error);
-        mPacketSink->EndCommandListBatch();
-        mCachedSpanLookup = nullptr;
-        mCachedSpanMetadata = nullptr;
-        mCachedSpanLightBinding.Reset();
-        return ok;
     }
 
     mActiveCommandListCompositionSpans.clear();

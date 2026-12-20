@@ -1988,9 +1988,9 @@ CtrSingleScreenComposer::NdcBounds CtrSingleScreenComposer::MeasureNdc(
                 if (!defaultsMatch) continue;
             }
             if (memo.ReadUniformCount != 0U && !readUniformsMatch(memo)) continue;
-            const uint64_t globalCert = mMemory.GlobalWriteCertificate();
+            const uint64_t globalCert = mMeasureCertProbe.TryPeekRelaxed(mMemory);
             if (globalCert == 0U || memo.LastVerifiedGlobalCert != globalCert) {
-                const uint64_t certBefore = mMemory.GlobalWriteCertificateAcquire();
+                uint64_t certBefore = mMeasureCertProbe.TryAcquire(mMemory, /*detectMidBatchChange=*/true);
                 if (input.Indexed) {
                     const auto curIdxGen = mMemory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
                     if (!curIdxGen.has_value() || *curIdxGen != memo.VersionIndexGen) continue;
@@ -2005,7 +2005,7 @@ CtrSingleScreenComposer::NdcBounds CtrSingleScreenComposer::MeasureNdc(
                     }
                 }
                 if (!gensMatch) continue;
-                if (certBefore != 0U && mMemory.GlobalWriteCertificateAcquire() == certBefore) {
+                if (mMeasureCertProbe.Confirm(mMemory, certBefore)) {
                     memo.LastVerifiedGlobalCert = certBefore;
                 }
             }
@@ -2025,7 +2025,7 @@ CtrSingleScreenComposer::NdcBounds CtrSingleScreenComposer::MeasureNdc(
     // reading vertex bytes so any concurrent CPU write strictly advances the
     // generation above the certified snapshot.
     const uint64_t sampledGlobalCert =
-        versionEligible ? mMemory.GlobalWriteCertificateAcquire() : 0U;
+        versionEligible ? mMeasureCertProbe.TryAcquire(mMemory, /*detectMidBatchChange=*/true) : 0U;
     std::optional<uint64_t> sampledIndexGen;
     if (versionEligible && input.Indexed) {
         sampledIndexGen = mMemory.RangeWriteGeneration(input.IndexPhysicalAddress, indexBytes);
@@ -2113,10 +2113,9 @@ CtrSingleScreenComposer::NdcBounds CtrSingleScreenComposer::MeasureNdc(
         m.VersionIndexOrOffset = indexOrOffset;
         m.VersionIndexBytes = indexBytes;
         m.VersionIndexGen = input.Indexed ? *sampledIndexGen : 0U;
+        uint64_t confirmCert = sampledGlobalCert;
         m.LastVerifiedGlobalCert =
-            (sampledGlobalCert != 0U && mMemory.GlobalWriteCertificateAcquire() == sampledGlobalCert)
-                ? sampledGlobalCert
-                : 0U;
+            mMeasureCertProbe.Confirm(mMemory, confirmCert) ? confirmCert : 0U;
         m.DefaultAttrMask = defaultAttrMask;
         m.VersionLoaderCount = activeLoaderCount;
         for (uint8_t k = 0U; k < activeLoaderCount; ++k) {

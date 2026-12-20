@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ctr_adaptive_cert_probe.h"
 #include "sm3dl_native_pica_draw_state.h"
 
 #include "fast/renderer3ds/pica_native_state.h"
@@ -578,6 +579,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     explicit Sm3dlNativePicaSubmissionQueue(
         Sm3dlPicaPhysicalMemoryView memory,
         bool deferGpuBackedDisplayTransfers = false);
+    ~Sm3dlNativePicaSubmissionQueue() override;
     void SetRuntimeProfilingEnabled(bool enabled);
     // config/offload_capture: texture hashes in one pass over the bytes,
     // geometry content hashes only when a savestate needs them, index
@@ -1237,15 +1239,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         RenderTargetStamp* Entry = nullptr;
     };
     uint32_t mCommandListBatchDepth = 0U;
-    // Adaptive global write certificate cooldown: under gx_worker=1, Core 0
-    // writes continuously so per-draw LDAR on mRangeGeneration bounces Core 0's
-    // cache line without hitting LastVerifiedGlobalCert. Once a mid-batch cert
-    // change is observed, skip GlobalWriteCertificateAcquire() for a cooldown
-    // window and verify directly via read-mostly per-page write generations.
-    static constexpr uint32_t kGlobalCertCooldownDraws = 64U;
-    uint64_t mLastDrawGlobalCert = 0U;
-    uint32_t mBatchDrawCount = 0U;
-    uint32_t mCertCooldownDraws = 0U;
+    const Sm3dlNativePicaSubmissionQueue* mPrevBatchLockedQueue = nullptr;
+    // Adaptive global write certificate cooldown (64 -> 1024 exponential backoff):
+    // under gx_worker=1, Core 0 writes continuously so per-draw LDAR on
+    // mRangeGeneration bounces Core 0's cache line without hitting
+    // LastVerifiedGlobalCert.
+    AdaptiveGlobalCertProbe mGlobalCertProbe;
     PendingRenderTargetStamp mPendingColorStamp{};
     PendingRenderTargetStamp mPendingDepthStamp{};
     bool mLastBatchStampedFbValid = false;

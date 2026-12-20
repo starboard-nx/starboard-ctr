@@ -1406,6 +1406,63 @@ int main() {
         Require(mem.WriteBytes(0x1401A000U, fbTouch), "write target B");
         Require(q.RenderTargetWrittenSinceDraw(0x2001A000U),
                 "target B write not detected after EndCommandListBatch");
+
+        // Re-entrant queue queries and nested batches must stay deadlock-free
+        // under the batch-scoped mQueueMutex lock.
+        q.BeginCommandListBatch();
+        q.BeginCommandListBatch();
+        Require(q.SubmitDrawPacket(pTargetA, &error), error);
+        (void)q.Counters();
+        (void)q.HasHeldColorFill();
+        Require(q.RenderTargetWrittenSinceDraw(0x2001A000U),
+                "re-entrant RenderTargetWrittenSinceDraw inside batch");
+        q.EndCommandListBatch();
+        q.EndCommandListBatch();
+        Require(q.TakePendingDraws().size() == 1U,
+                "nested batch flush count mismatch");
+
+        // AdaptiveGlobalCertProbe: exponential backoff (64 -> 128 -> ... -> 1024),
+        // zero memory reads while in cooldown, and immediate reset on confirm.
+        struct FakeCertMemory {
+            uint64_t Cert = 10U;
+            mutable uint32_t RelaxedReads = 0U;
+            mutable uint32_t AcquireReads = 0U;
+            uint64_t GlobalWriteCertificate() const noexcept {
+                ++RelaxedReads;
+                return Cert;
+            }
+            uint64_t GlobalWriteCertificateAcquire() const noexcept {
+                ++AcquireReads;
+                return Cert;
+            }
+        } fakeMem;
+        Sm3dlNativeGame::AdaptiveGlobalCertProbe probe;
+        probe.BeginBatch();
+        Require(probe.TryAcquire(fakeMem) == 10U, "first acquire returns cert");
+        fakeMem.Cert = 11U;
+        Require(probe.TryAcquire(fakeMem) == 0U, "mid-batch change triggers backoff");
+        Require(probe.CooldownRemaining() == 64U && probe.CurrentCooldownStep() == 128U,
+                "first backoff must be 64 with next step 128");
+        const uint32_t readsBefore = fakeMem.RelaxedReads + fakeMem.AcquireReads;
+        for (uint32_t i = 0U; i < 64U; ++i) {
+            Require(probe.TryPeekRelaxed(fakeMem) == 0U, "peek returns 0 in cooldown");
+            Require(probe.TryAcquire(fakeMem) == 0U, "acquire returns 0 in cooldown");
+        }
+        Require(fakeMem.RelaxedReads + fakeMem.AcquireReads == readsBefore,
+                "cooldown must perform zero reads on GlobalWriteCertificate");
+        fakeMem.Cert = 12U;
+        Require(probe.TryAcquire(fakeMem) == 0U, "second mid-batch change doubles backoff");
+        Require(probe.CooldownRemaining() == 128U && probe.CurrentCooldownStep() == 256U,
+                "second backoff must be 128 with next step 256");
+        for (uint32_t i = 0U; i < 128U; ++i) {
+            (void)probe.TryAcquire(fakeMem);
+        }
+        probe.BeginBatch();
+        uint64_t stableCert = probe.TryAcquire(fakeMem);
+        Require(stableCert == 12U && probe.Confirm(fakeMem, stableCert),
+                "stable probe confirms");
+        Require(probe.CurrentCooldownStep() == 64U && !probe.InCooldown(),
+                "confirmed probe resets backoff step to 64");
     }
 
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";

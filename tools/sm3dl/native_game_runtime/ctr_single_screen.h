@@ -391,7 +391,10 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
                                bool* cpuCopySuppressed = nullptr) override;
     bool SubmitMemoryFill(const Sm3dlPicaMemoryFillCommand& command, bool* deferredToGpu,
                           std::string* error = nullptr) override;
-    void BeginCommandListBatch() override { mQueue.BeginCommandListBatch(); }
+    void BeginCommandListBatch() override {
+        mMeasureCertProbe.BeginBatch();
+        mQueue.BeginCommandListBatch();
+    }
     void EndCommandListBatch() override { mQueue.EndCommandListBatch(); }
 
   private:
@@ -905,6 +908,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     mutable uint64_t mMeasureMemoHits = 0;
     mutable uint64_t mMeasureVersionHits = 0;
     mutable uint64_t mMeasureMemoMisses = 0;
+    mutable AdaptiveGlobalCertProbe mMeasureCertProbe;
     // Corner-only measurements (perspective draws of at most 12 vertices in
     // a widened picture): calls, and those that went past the memo.
     mutable uint64_t mMeasureCornerCalls = 0;

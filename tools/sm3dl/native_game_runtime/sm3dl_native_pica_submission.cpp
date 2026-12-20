@@ -33,6 +33,28 @@ namespace Sm3dlNativeGame {
 namespace {
 
 using RuntimeProfileClock = std::chrono::steady_clock;
+thread_local const Sm3dlNativePicaSubmissionQueue* gBatchLockedQueue = nullptr;
+
+class BatchAwareQueueLock {
+  public:
+    BatchAwareQueueLock(const Sm3dlNativePicaSubmissionQueue* self,
+                        std::mutex& mutex)
+        : mMutex(gBatchLockedQueue == self ? nullptr : &mutex) {
+        if (mMutex != nullptr) {
+            mMutex->lock();
+        }
+    }
+    ~BatchAwareQueueLock() {
+        if (mMutex != nullptr) {
+            mMutex->unlock();
+        }
+    }
+    BatchAwareQueueLock(const BatchAwareQueueLock&) = delete;
+    BatchAwareQueueLock& operator=(const BatchAwareQueueLock&) = delete;
+
+  private:
+    std::mutex* mMutex = nullptr;
+};
 constexpr size_t kGeometrySnapshotCacheLimit = 12288U;
 constexpr size_t kMaximumTextureSnapshotCacheEntries = 65536U;
 constexpr size_t kMaximumSnapshotResourceBytes = 64U << 20U;
@@ -464,15 +486,24 @@ Sm3dlNativePicaSubmissionQueue::Sm3dlNativePicaSubmissionQueue(
     : mMemory(std::move(memory)),
       mDeferGpuBackedDisplayTransfers(deferGpuBackedDisplayTransfers) {}
 
+Sm3dlNativePicaSubmissionQueue::~Sm3dlNativePicaSubmissionQueue() {
+    if (mCommandListBatchDepth > 0U && gBatchLockedQueue == this) {
+        mCommandListBatchDepth = 0U;
+        gBatchLockedQueue = mPrevBatchLockedQueue;
+        mPrevBatchLockedQueue = nullptr;
+        mQueueMutex.unlock();
+    }
+}
+
 void Sm3dlNativePicaSubmissionQueue::SetRuntimeProfilingEnabled(
     bool enabled) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     mRuntimeProfilingEnabled = enabled;
 }
 
 void Sm3dlNativePicaSubmissionQueue::SetTexturePayloadTransform(
     TexturePayloadTransform transform) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     mTexturePayloadTransform = std::move(transform);
     mTextureSnapshotCache.clear();
     mTextureSnapshotL1.clear();
@@ -480,7 +511,7 @@ void Sm3dlNativePicaSubmissionQueue::SetTexturePayloadTransform(
 
 Sm3dlNativePicaSubmissionQueue::CaptureCounters
 Sm3dlNativePicaSubmissionQueue::Counters() const noexcept {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     CaptureCounters counters = mCounters;
 #if defined(__SWITCH__)
     counters.Nanoseconds = armTicksToNs(mCountersTicks);
@@ -490,28 +521,20 @@ Sm3dlNativePicaSubmissionQueue::Counters() const noexcept {
 
 Sm3dlPicaSubmissionRuntimeProfile
 Sm3dlNativePicaSubmissionQueue::RuntimeProfile() const noexcept {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     return mRuntimeProfile;
 }
 
 bool Sm3dlNativePicaSubmissionQueue::SubmitHardwareRegisterWrite(
     const Sm3dlPicaHardwareRegisterWrite& write, std::string*) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     mHardwareWrites.push_back(write);
     return true;
 }
 
 bool Sm3dlNativePicaSubmissionQueue::ConfirmGlobalCert(
     uint64_t& drawGlobalCert) noexcept {
-  if (drawGlobalCert == 0U) {
-    return false;
-  }
-  if (mMemory.GlobalWriteCertificateAcquire() == drawGlobalCert) {
-    return true;
-  }
-  drawGlobalCert = 0U;
-  mCertCooldownDraws = kGlobalCertCooldownDraws;
-  return false;
+  return mGlobalCertProbe.Confirm(mMemory, drawGlobalCert);
 }
 
 void Sm3dlNativePicaSubmissionQueue::UnlinkGeometryLru(
@@ -907,13 +930,13 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureIndexAndVertexResources(
 
 void Sm3dlNativePicaSubmissionQueue::BindGuestWriteObservation(
     GuestWriteRegistrar registrar) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     mGuestWriteRegistrar = std::move(registrar);
     ResetSnapshotObservation();
 }
 
 bool Sm3dlNativePicaSubmissionQueue::HasGuestWriteObservation() const noexcept {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     return static_cast<bool>(mGuestWriteRegistrar);
 }
 
@@ -990,9 +1013,7 @@ void Sm3dlNativePicaSubmissionQueue::ResetSnapshotObservation() {
         entry.SourceWriteGeneration = 0;
         entry.LastVerifiedGlobalCert = 0;
     }
-    mLastDrawGlobalCert = 0U;
-    mBatchDrawCount = 0U;
-    mCertCooldownDraws = 0U;
+    mGlobalCertProbe.Reset();
 }
 
 std::optional<uint64_t> Sm3dlNativePicaSubmissionQueue::SnapshotWriteGeneration(
@@ -1550,7 +1571,7 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
 bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacket(
     const Sm3dlPicaDrawPacket& packet, std::string* error) {
     CpuPhaseProbe::Scope cpuLock(CpuPhaseProbe::Phase::QueueLock);
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     cpuLock.Stop();
 #if defined(__SWITCH__)
     const uint64_t countersStart = armGetSystemTick();
@@ -1606,7 +1627,7 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacket(
 bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacketSource(
     const Sm3dlPicaDrawPacketSource& source, std::string* error) {
     CpuPhaseProbe::Scope cpuLock(CpuPhaseProbe::Phase::QueueLock);
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     cpuLock.Stop();
 #if defined(__SWITCH__)
     const uint64_t countersStart = armGetSystemTick();
@@ -1660,7 +1681,10 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacketSource(
 
 void Sm3dlNativePicaSubmissionQueue::BeginCommandListBatch() {
     if (mCommandListBatchDepth == 0U) {
-        mBatchDrawCount = 0U;
+        mQueueMutex.lock();
+        mPrevBatchLockedQueue = gBatchLockedQueue;
+        gBatchLockedQueue = this;
+        mGlobalCertProbe.BeginBatch();
     }
     ++mCommandListBatchDepth;
 }
@@ -1671,15 +1695,15 @@ void Sm3dlNativePicaSubmissionQueue::EndCommandListBatch() {
     }
     --mCommandListBatchDepth;
     if (mCommandListBatchDepth == 0U) {
-        mBatchDrawCount = 0U;
-    }
-    if (mCommandListBatchDepth == 0U &&
-        (!mStagedDraws.empty() ||
-         mPendingColorStamp.Entry != nullptr ||
-         mPendingDepthStamp.Entry != nullptr)) {
-        std::lock_guard guard(mQueueMutex);
-        FlushPendingRenderTargetStampsLocked();
-        FlushStagedDrawsLocked();
+        if (!mStagedDraws.empty() ||
+            mPendingColorStamp.Entry != nullptr ||
+            mPendingDepthStamp.Entry != nullptr) {
+            FlushPendingRenderTargetStampsLocked();
+            FlushStagedDrawsLocked();
+        }
+        gBatchLockedQueue = mPrevBatchLockedQueue;
+        mPrevBatchLockedQueue = nullptr;
+        mQueueMutex.unlock();
     }
 }
 
@@ -1728,7 +1752,8 @@ void Sm3dlNativePicaSubmissionQueue::UpdatePendingFlagLocked() noexcept {
 std::optional<uint64_t>
 Sm3dlNativePicaSubmissionQueue::RenderTargetGenerationLocked(
     uint32_t address, size_t byteCount, RenderTargetGenerationMemo& memo) {
-    const uint64_t certificate = mMemory.GlobalWriteCertificateAcquire();
+    const uint64_t certificate =
+        mGlobalCertProbe.InCooldown() ? 0U : mMemory.GlobalWriteCertificateAcquire();
     if (certificate != 0U && memo.Certificate == certificate &&
         memo.Address == address && memo.ByteCount == byteCount) {
         return memo.Generation;
@@ -2103,23 +2128,8 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
             RuntimeProfileElapsedNanoseconds(phaseStart);
         phaseStart = RuntimeProfileClock::now();
     }
-    uint64_t drawGlobalCert = 0U;
-    if (mCertCooldownDraws > 0U) {
-        --mCertCooldownDraws;
-    } else {
-        drawGlobalCert = mMemory.GlobalWriteCertificateAcquire();
-        if (mCommandListBatchDepth > 0U) {
-            if (mBatchDrawCount > 0U && drawGlobalCert != 0U &&
-                drawGlobalCert != mLastDrawGlobalCert) {
-                mLastDrawGlobalCert = drawGlobalCert;
-                drawGlobalCert = 0U;
-                mCertCooldownDraws = kGlobalCertCooldownDraws;
-            } else {
-                mLastDrawGlobalCert = drawGlobalCert;
-            }
-            ++mBatchDrawCount;
-        }
-    }
+    uint64_t drawGlobalCert =
+        mGlobalCertProbe.TryAcquire(mMemory, mCommandListBatchDepth > 0U);
     const size_t l1SetMask = Fast::PicaAbCycle::UseNewCaches()
                                  ? (kSnapshotL1Sets - 1U)
                                  : (kSnapshotL1LegacySets - 1U);
@@ -2259,7 +2269,7 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
 bool Sm3dlNativePicaSubmissionQueue::SubmitDisplayTransfer(
     const Sm3dlPicaDisplayTransfer& transfer, bool* deferredToGpu,
     std::string* error, bool* cpuCopySuppressed) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     FlushPendingRenderTargetStampsLocked();
     if (deferredToGpu != nullptr) {
         *deferredToGpu = false;
@@ -2417,7 +2427,7 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDisplayTransfer(
 bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
     const Sm3dlPicaMemoryFillCommand& command, bool* deferredToGpu,
     std::string* error) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     FlushPendingRenderTargetStampsLocked();
     if (deferredToGpu != nullptr) {
         *deferredToGpu = false;
@@ -2504,17 +2514,17 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
 }
 
 bool Sm3dlNativePicaSubmissionQueue::HasHeldColorFill() const {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     return mHeldColorFill.has_value();
 }
 
 void Sm3dlNativePicaSubmissionQueue::DiscardHeldColorFill() {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     mHeldColorFill.reset();
 }
 
 void Sm3dlNativePicaSubmissionQueue::RestoreHeldColorFill() {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     if (!mHeldColorFill.has_value()) {
         return;
     }
@@ -2532,7 +2542,7 @@ void Sm3dlNativePicaSubmissionQueue::RestoreHeldColorFill() {
 
 void Sm3dlNativePicaSubmissionQueue::RedirectHeldColorFill(
     uint32_t newStartPhysicalAddress) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     if (!mHeldColorFill.has_value()) {
         return;
     }
@@ -2555,7 +2565,7 @@ void Sm3dlNativePicaSubmissionQueue::RedirectHeldColorFill(
 
 bool Sm3dlNativePicaSubmissionQueue::SubmitInterruptAfterGpuWork(
     Sm3dlPicaInterruptId interrupt, std::string* error) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     FlushPendingRenderTargetStampsLocked();
     if (mNextSubmissionId == 1U) {
         SetError(error, "PICA completion has no preceding draw submission");
@@ -2668,7 +2678,7 @@ Sm3dlNativePicaSubmissionQueue::TakePendingBatch() {
 }
 
 bool Sm3dlNativePicaSubmissionQueue::IsQuiescent() const noexcept {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     std::lock_guard pendingGuard(mPendingMutex);
     return mStagedDraws.empty() && mPendingDraws.empty() &&
            mPendingCompletions.empty() && mPendingDisplayTransfers.empty() &&
@@ -2677,7 +2687,7 @@ bool Sm3dlNativePicaSubmissionQueue::IsQuiescent() const noexcept {
 
 bool Sm3dlNativePicaSubmissionQueue::RenderTargetWrittenSinceDraw(
     uint32_t physicalAddress) const {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     const auto stamp = mRenderTargetStamps.find(physicalAddress);
     if (stamp == mRenderTargetStamps.end()) return false;
     const auto now = mMemory.RangeWriteGeneration(physicalAddress, stamp->second.ByteCount);
@@ -2686,7 +2696,7 @@ bool Sm3dlNativePicaSubmissionQueue::RenderTargetWrittenSinceDraw(
 
 void Sm3dlNativePicaSubmissionQueue::RestoreGpuColorRenderTargetOwnership(
     std::span<const uint32_t> colorPhysicalAddresses) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     for (const uint32_t address : colorPhysicalAddresses) {
         if (address == 0U ||
             !mInvalidatedColorRenderTargets.erase(address)) {
@@ -2703,7 +2713,7 @@ void Sm3dlNativePicaSubmissionQueue::RestoreGpuColorRenderTargetOwnership(
 
 nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
     bool includeSoftCaches) const {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     std::vector<uint32_t> knownColorRenderTargets(
         mKnownColorRenderTargets.begin(), mKnownColorRenderTargets.end());
     std::sort(knownColorRenderTargets.begin(),
@@ -2831,7 +2841,7 @@ nlohmann::json Sm3dlNativePicaSubmissionQueue::CaptureState(
 
 bool Sm3dlNativePicaSubmissionQueue::RestoreState(
     const nlohmann::json& state, std::string* error) {
-    std::lock_guard guard(mQueueMutex);
+    BatchAwareQueueLock guard(this, mQueueMutex);
     try {
         const std::string format = state.value("format", std::string{});
         const bool copyProducerState =

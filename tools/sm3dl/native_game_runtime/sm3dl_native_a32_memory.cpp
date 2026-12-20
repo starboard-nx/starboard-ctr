@@ -297,6 +297,10 @@ bool NativeA32Memory::MapRegion(const NativeA32MemoryRegionConfig& config,
 
 void NativeA32Memory::RefreshHotRegions() noexcept {
     mHotRegions = {};
+    // Prioritize writable regions (Linear FCRAM, Heap, VRAM) over read-only
+    // code regions so hot PICA texture, vertex, and render-target range checks
+    // resolve in registers without touching the 2 MiB mPageRegions table.
+    uint64_t slotScore[HotRegions::kCount]{};
     for (size_t idx = 0U; idx < mRegions.size(); ++idx) {
         const auto& r = mRegions[idx];
         const size_t sz = r.Bytes.size();
@@ -305,13 +309,17 @@ void NativeA32Memory::RefreshHotRegions() noexcept {
             continue;
         }
         const uint32_t sz32 = static_cast<uint32_t>(sz);
+        const uint64_t score =
+            (r.Writable ? (uint64_t{1} << 32U) : uint64_t{0}) | uint64_t{sz32};
         for (size_t slot = 0U; slot < HotRegions::kCount; ++slot) {
-            if (sz32 > mHotRegions.Size[slot]) {
+            if (score > slotScore[slot]) {
                 for (size_t shift = HotRegions::kCount - 1U; shift > slot; --shift) {
+                    slotScore[shift] = slotScore[shift - 1U];
                     mHotRegions.Base[shift] = mHotRegions.Base[shift - 1U];
                     mHotRegions.Size[shift] = mHotRegions.Size[shift - 1U];
                     mHotRegions.Index[shift] = mHotRegions.Index[shift - 1U];
                 }
+                slotScore[slot] = score;
                 mHotRegions.Base[slot] = r.BaseAddress;
                 mHotRegions.Size[slot] = sz32;
                 mHotRegions.Index[slot] = static_cast<uint16_t>(idx);
