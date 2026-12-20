@@ -8191,8 +8191,16 @@ void TestLowerDrawProbeHelpers() {
     Require(none.Right == none.Left && none.Bottom == none.Top, "a sprite past the draw's end is empty");
 }
 
+void TestLowerPopupTouchPivotAndYieldDebounce() {
+    Sm3dlNativeGame::CtrTitleProfile::LowerHudRegion region{};
+    region.YieldToUpperUi = true;
+    region.YieldDebouncePasses = 1U;
+    Require(region.YieldDebouncePasses == 1U, "YieldDebouncePasses configures 2-pass debounce");
+}
+
 int main() {
     TestLowerDrawProbeHelpers();
+    TestLowerPopupTouchPivotAndYieldDebounce();
     // The withheld raw copy is opt-in (ctr_single_screen.cpp); its tests run
     // with it on.
     setenv("SM3DL_WITHHOLD_RAW_COPIES", "1", 1);

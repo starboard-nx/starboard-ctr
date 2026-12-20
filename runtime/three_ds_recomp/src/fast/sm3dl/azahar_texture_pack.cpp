@@ -1635,6 +1635,15 @@ AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgb
     bool allRgbMax = true;
     bool allAlphaOpaque = true;
     bool sawVisiblePixel = false;
+    // Alpha-only native formats (A4 / A8) return RGB=(0,0,0) on hardware.
+    // Upscaled HD pack PNGs often carry faint upscaler chroma jitter on low-alpha
+    // fringe pixels (e.g. unpremultiply garbage at a<32) or near-black / near-white
+    // strokes; tolerate those small deviations so alpha font atlases compact to
+    // lossless 1-bpp R8Alpha / R8WhiteAlpha with clean mipmaps and zero RGB bleed.
+    constexpr uint8_t kAlphaFringeThreshold = 32U;
+    constexpr uint8_t kAlphaOnlyNearBlackMax = 32U;
+    constexpr uint8_t kAlphaOnlyNearWhiteMin = 224U;
+    constexpr uint8_t kAlphaOnlyChromaTolerance = 24U;
     for (size_t i = 0U; i < pixelCount; ++i) {
         const uint8_t r = ptr[0];
         const uint8_t g = ptr[1];
@@ -1644,7 +1653,25 @@ AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgb
         if (a != 255U) {
             allAlphaOpaque = false;
         }
-        if (alphaOnlyNative && a == 0U) {
+        if (alphaOnlyNative) {
+            if (a < kAlphaFringeThreshold) {
+                continue;
+            }
+            sawVisiblePixel = true;
+            const uint8_t maxC = std::max({r, g, b});
+            const uint8_t minC = std::min({r, g, b});
+            if (static_cast<uint8_t>(maxC - minC) > kAlphaOnlyChromaTolerance) {
+                return AzaharTexturePixelFormat::Rgba8;
+            }
+            if (maxC > kAlphaOnlyNearBlackMax) {
+                allRgbZero = false;
+            }
+            if (minC < kAlphaOnlyNearWhiteMin) {
+                allRgbMax = false;
+            }
+            if (!allRgbZero && !allRgbMax) {
+                return AzaharTexturePixelFormat::Rgba8;
+            }
             continue;
         }
         sawVisiblePixel = true;
@@ -2119,7 +2146,7 @@ class AzaharTexturePackRuntime::Impl {
             }
         }
 
-        std::scoped_lock lock(mMutex);
+        std::unique_lock lock(mMutex);
         if (generation != mGeneration || !mConfiguration.LoadCustomTextures) return {};
 
         struct LookupMatch {
@@ -2217,10 +2244,20 @@ class AzaharTexturePackRuntime::Impl {
             job.SourceId = sourceId;
             job.Texture = chosenTexture;
             job.Texture.UseNewHash = chosenUseNewHash;
-            mLoadJobs.push_back(std::move(job));
+            if (request.PrioritizeFront) {
+                mLoadJobs.push_front(std::move(job));
+            } else {
+                mLoadJobs.push_back(std::move(job));
+            }
             ++mPendingLoads;
             SyncPendingLoadsLocked();
             mWorkAvailable.notify_one();
+        }
+        if (request.SyncWaitMs > 0U && mPendingLoadGenerations.contains(lookupHash)) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(request.SyncWaitMs);
+            mIdle.wait_until(lock, deadline, [&] {
+                return mStopping || mGeneration != generation || !mPendingLoadGenerations.contains(lookupHash);
+            });
         }
         return PollLocked(lookupHash);
     }
@@ -2368,6 +2405,12 @@ class AzaharTexturePackRuntime::Impl {
     }
     uint64_t LoadedTexturesCount() const noexcept {
         return mLoadedTexturesAtomic.load(std::memory_order_acquire);
+    }
+    void SetPreferSyncUiPackDecode(bool enabled) noexcept {
+        mPreferSyncUiDecodeAtomic.store(enabled, std::memory_order_release);
+    }
+    bool PreferSyncUiPackDecode() const noexcept {
+        return mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
     }
     bool HasPendingLoads() const noexcept {
         return mHasPendingLoadsAtomic.load(std::memory_order_acquire);
@@ -2836,6 +2879,7 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<uint64_t> mGenerationAtomic{1U};
     std::atomic<uint64_t> mLoadedTexturesAtomic{0U};
     std::atomic<bool> mHasPendingLoadsAtomic{false};
+    std::atomic<bool> mPreferSyncUiDecodeAtomic{false};
     std::atomic<bool> mHasHashAliasesAtomic{false};
     std::vector<AzaharTextureHashAlias> mHashAliases;
     uint64_t mGeneration = 1U, mRebuildSerial = 0U;
@@ -2890,6 +2934,14 @@ void AzaharTexturePackRuntime::SetDownscaleShift(uint8_t shift) {
 
 uint8_t AzaharTexturePackRuntime::DownscaleShift() const {
     return mImpl->DownscaleShift();
+}
+
+void AzaharTexturePackRuntime::SetPreferSyncUiPackDecode(bool enabled) noexcept {
+    mImpl->SetPreferSyncUiPackDecode(enabled);
+}
+
+bool AzaharTexturePackRuntime::PreferSyncUiPackDecode() const noexcept {
+    return mImpl->PreferSyncUiPackDecode();
 }
 
 void AzaharTexturePackRuntime::SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {

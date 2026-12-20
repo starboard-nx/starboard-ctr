@@ -289,10 +289,11 @@ enum class VsyncClockSource : uint8_t { None = 0, DisplayEvent = 1, Acquire = 2 
 }
 
 // Detects a sustained 2-deep swapchain FIFO backlog while already anchored on
-// the Acquire vsync source (e.g. after a brief mid-gameplay hitch queues an
-// extra frame into a 3-image swapchain). When GPU acquire-fence waits stay
-// elevated for kConsecutiveFrames while GPU busy time is well within budget,
-// requests a single +1 period drain with a cooldown so FIFO depth returns to 1.
+// a hardware or acquire vsync source (e.g. after a brief mid-gameplay hitch
+// queues an extra frame into a 3-image swapchain). When GPU acquire-fence waits
+// stay elevated for kConsecutiveFrames while GPU busy time is well within
+// budget, requests a single +1 period drain with a cooldown so FIFO depth
+// returns to 1 instead of staying stuck with sustained late-scene jitter.
 class SwapchainBacklogDrainTracker {
 public:
   static constexpr double kMinAcquireWaitMs = 1.6;
@@ -305,7 +306,7 @@ public:
                              uint32_t swapchainImages,
                              double gpuAcquireWaitMs,
                              double gpuBusyMs) noexcept {
-    if (!anchored || source != VsyncClockSource::Acquire ||
+    if (!anchored || source == VsyncClockSource::None ||
         swapchainImages < 3U) {
       mStreak = 0U;
       mCooldown = 0U;

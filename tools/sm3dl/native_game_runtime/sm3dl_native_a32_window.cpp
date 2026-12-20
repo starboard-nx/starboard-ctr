@@ -552,6 +552,14 @@ void NativeA32WindowSession::Finish() {
 } // namespace Sm3dlA32Window
 
 void RunSm3dlNativeA32Window(const Sm3dlNativeGameLaunch &launch) {
+  struct OverlayShutdownGuard {
+    ~OverlayShutdownGuard() {
+      const auto &overlay = StarboardCtr::GetTitleHooks().NativeOverlay;
+      if (overlay.Shutdown != nullptr) {
+        overlay.Shutdown();
+      }
+    }
+  } overlayShutdownGuard;
   Sm3dlA32Window::NativeA32WindowSession session(launch);
   session.Run();
 }

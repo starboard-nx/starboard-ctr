@@ -2044,4 +2044,68 @@ TEST_F(Sm3dlAzaharTexturePackTest, RestoresOmittedGlyphsInCustomAlphaFontAtlasFr
     EXPECT_EQ(base[56U * kHdW + 4U], 0U);
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, AlphaOnlyCompactToleratesFringeAndChromaJitterAndSyncWaitResolves) {
+    using namespace Sm3dl::Renderer;
+    // Low-alpha unpremultiply magenta fringe (255,0,255,a=1) and slight near-black
+    // upscaler chroma jitter (12,13,12,a=212) must still compact to R8Alpha for
+    // alpha-only native formats (A4/A8), while preserving exact classification for
+    // non-alpha-only formats.
+    const std::vector<uint8_t> noisyAlphaFont = {
+        255U, 0U,   255U, 1U,   // low-alpha fringe garbage
+        255U, 255U, 255U, 0U,   // transparent white background
+        12U,  13U,  12U,  212U, // slight AI upscaler chroma jitter on dark stroke
+        0U,   0U,   0U,   255U, // pure black opaque glyph core
+    };
+    EXPECT_EQ(ClassifyRgba8CompactFormat(noisyAlphaFont, /*alphaOnlyNative=*/true),
+              AzaharTexturePixelFormat::R8Alpha);
+    EXPECT_EQ(ClassifyRgba8CompactFormat(noisyAlphaFont, /*alphaOnlyNative=*/false),
+              AzaharTexturePixelFormat::Rgba8);
+
+    // Near-white alpha-only strokes with tiny chroma noise compact to R8WhiteAlpha.
+    const std::vector<uint8_t> noisyWhiteFont = {
+        255U, 0U,   255U, 5U,
+        250U, 252U, 248U, 220U,
+        255U, 255U, 255U, 255U,
+    };
+    EXPECT_EQ(ClassifyRgba8CompactFormat(noisyWhiteFont, /*alphaOnlyNative=*/true),
+              AzaharTexturePixelFormat::R8WhiteAlpha);
+
+    // PrioritizeFront + SyncWaitMs must resolve an indexed UI replacement on the
+    // very first ResolveOrQueue call without returning Pending.
+    const auto packDir = Root / "sync_ui_pack";
+    std::filesystem::create_directories(packDir);
+    std::vector<uint8_t> nativeBytes(16U * 16U * 4U, 0x33U);
+    const uint64_t hash = AzaharCityHash64(nativeBytes);
+    std::vector<uint8_t> hdRgba(32U * 32U * 4U, 0xCCU);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hash, 0U, 0U), 32U, 32U, hdRgba);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    runtime.WaitForPendingLoads();
+    runtime.SetPreferSyncUiPackDecode(true);
+    EXPECT_TRUE(runtime.PreferSyncUiPackDecode());
+    const auto resolved = runtime.ResolveOrQueue({
+        .Width = 16U,
+        .Height = 16U,
+        .NativeFormat = 0U,
+        .MipLevel = 0U,
+        .NativeBytes = nativeBytes,
+        .PrioritizeFront = true,
+        .SyncWaitMs = 500U,
+    });
+    EXPECT_EQ(resolved.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(resolved.Replacement, nullptr);
+    EXPECT_EQ(resolved.Replacement->Width, 32U);
+    EXPECT_GE(resolved.Replacement->MipLevelCount(), 3U);
+}
+
 } // namespace

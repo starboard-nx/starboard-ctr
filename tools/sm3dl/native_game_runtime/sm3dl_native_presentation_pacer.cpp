@@ -173,7 +173,7 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
         mBacklogDrainPending = false;
         AddRelaxed(mVsyncLockDrains, 1U);
     } else if (anchored && mBacklogDrainPending &&
-               mVsyncSource == VsyncClockSource::Acquire &&
+               mVsyncSource != VsyncClockSource::None &&
                mSwapchainImages >= 3U) {
         effectivePeriods += 1U;
         mBacklogDrainPending = false;

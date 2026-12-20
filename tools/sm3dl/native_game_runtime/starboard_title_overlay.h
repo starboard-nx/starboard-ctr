@@ -132,8 +132,6 @@ struct TitleOverlayInputResult {
     bool GuestTouch = false;
     uint16_t GuestTouchX = 0U;
     uint16_t GuestTouchY = 0U;
-    // TitleOverlayButton bits injected as pressed into the guest pad this frame.
-    uint32_t PressButtons = 0U;
     // Ask the runtime to open the host Settings menu on the next input sample.
     bool OpenSettingsMenu = false;
 };
@@ -346,6 +344,10 @@ struct TitleNativeOverlayProvider {
     // What happens to the lower screen's picture this frame (null:
     // AsShown). See TitleOverlayLowerPicture.
     TitleOverlayLowerPicture (*LowerPicture)() noexcept = nullptr;
+
+    // Optional teardown hook called when the game window closes, before host
+    // context or filesystem shutdown (null: none).
+    void (*Shutdown)() noexcept = nullptr;
 
     [[nodiscard]] constexpr bool Enabled() const noexcept {
         return HandleInput != nullptr && Draw != nullptr;

@@ -2104,6 +2104,11 @@ bool NativeA32WindowSession::RunFrame() {
     }
     const bool inGameplayAutoPhase =
         !titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot;
+    // Allow 2D UI pack textures (intro logo, title, file select) to decode
+    // synchronously with front-of-queue priority before gameplay starts so they
+    // render HD from frame 1 instead of popping in after 30+ frames.
+    ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPreferSyncUiPackDecode(
+        !inGameplayAutoPhase);
     if (inGameplayAutoPhase && widescreenFilterStorage.has_value()) {
       const int autoIdx = widescreenFilterStorage->ActiveAutoModeIndex();
       if (autoIdx != static_cast<int>(bottomScreenOverlayTabs.ActiveAutoModeRule)) {
@@ -2864,10 +2869,6 @@ bool NativeA32WindowSession::RunFrame() {
     titleOverlaySwallowHidMask = StarboardCtr::GuestPadMaskFromTitleOverlayButtons(
         titleOverlaySwallowLatch.Update(overlayInput.Held | overlayGuestHeld, overlayResult.SwallowButtons));
     physicalInputFrame.Hid.Buttons &= ~titleOverlaySwallowHidMask;
-    if (overlayResult.PressButtons != 0U) {
-      physicalInputFrame.Hid.Buttons |=
-          StarboardCtr::GuestPadMaskFromTitleOverlayButtons(overlayResult.PressButtons);
-    }
     if (overlayResult.SwallowSticks) {
       physicalInputFrame.Hid.CirclePadX = 0;
       physicalInputFrame.Hid.CirclePadY = 0;
@@ -2879,12 +2880,22 @@ bool NativeA32WindowSession::RunFrame() {
     physicalInputFrame.Hid.TouchPressed = overlayTouch.Pressed;
     physicalInputFrame.Hid.TouchX = overlayTouch.X;
     physicalInputFrame.Hid.TouchY = overlayTouch.Y;
+    if (widescreenFilterStorage.has_value()) {
+      widescreenFilterStorage->SetLastLowerTouch(
+          physicalInputFrame.Hid.TouchPressed,
+          static_cast<float>(physicalInputFrame.Hid.TouchX),
+          static_cast<float>(physicalInputFrame.Hid.TouchY));
+    }
   } else {
     titleOverlayLastResult = {};
   }
   bottomScreenOverlayInputActive = false;
   bottomScreenOverlayConsumeB = false;
   bottomScreenOverlaySyntheticTouch = false;
+  if (hostGuiVisible || Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput() ||
+      dockedTouchNav.ShouldSuppressFileSelectCursor()) {
+    bottomScreenCursorActive = false;
+  }
   if (titleProfile.BottomScreenPictureInPicture &&
       titleProfile.BottomScreenCenteredOverlay &&
       !hostGuiVisible &&
@@ -2995,12 +3006,16 @@ bool NativeA32WindowSession::RunFrame() {
     const bool centeredOverlayInteractive = ovMidInput.ModalOpen;
     if (centeredOverlayInteractive) {
       // Real handheld touch/mouse immediately supersedes the virtual cursor.
-      if (physicalInputFrame.Hid.TouchPressed) {
+      if (physicalInputFrame.Hid.TouchPressed ||
+          dockedTouchNav.ShouldSuppressFileSelectCursor()) {
         bottomScreenCursorActive = false;
       } else {
         const float rx = nativeControlPollingState.DevPadRightStick[0];
         const float ry = nativeControlPollingState.DevPadRightStick[1];
-        if (std::fabs(rx) > 0.01F || std::fabs(ry) > 0.01F) {
+        // Require a clear deliberate deflection to wake the virtual cursor so
+        // slight Joy-Con stick drift never spawns a drifting ring at File Select.
+        const float wakeDeadzone = bottomScreenCursorActive ? 0.06F : 0.24F;
+        if (std::fabs(rx) > wakeDeadzone || std::fabs(ry) > wakeDeadzone) {
           bottomScreenCursorActive = true;
           const float dt = static_cast<float>(std::clamp(presentationElapsedSeconds, 0.0, 0.05));
           constexpr float kCursorSpeedPxPerSec = 280.0F;

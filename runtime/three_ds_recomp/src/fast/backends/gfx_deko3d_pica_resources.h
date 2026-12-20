@@ -578,6 +578,7 @@ class PicaResources {
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames
     uint64_t mUpscaleBytesThisFrame = 0;       // built-in 2D UI upscales are spread over frames
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
+    uint32_t mSyncPackWaitUsedMsThisFrame = 0; // bounded sync UI pack wait budget on non-gameplay screens
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::unordered_map<uint64_t, Texture> mLuts;
     std::array<TextureL1Set, kTextureL1Sets> mTextureL1{};

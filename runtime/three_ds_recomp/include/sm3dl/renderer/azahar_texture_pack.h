@@ -49,6 +49,11 @@ struct AzaharTextureRequest {
     // shows for this texture (0 = none). When the packs now choose that same
     // source, ResolveOrQueue answers Unchanged and decodes nothing.
     uint64_t LoadedSourceId = 0;
+    // Place newly queued loads ahead of background 3D textures (used for 2D UI).
+    bool PrioritizeFront = false;
+    // Optional bounded wait (ms) for a newly queued or pending decode to finish
+    // on the worker thread (used only on non-gameplay title/menu screens).
+    uint32_t SyncWaitMs = 0;
 };
 
 struct AzaharTextureReplacement {
@@ -268,6 +273,10 @@ class AzaharTexturePackRuntime final {
     // rescanning the pack directory; bumps generation and clears decoded caches.
     void SetDownscaleShift(uint8_t shift);
     [[nodiscard]] uint8_t DownscaleShift() const;
+    // Hints that non-gameplay title/menu screens are active so 2D UI pack
+    // textures may wait briefly for first-frame HD readiness.
+    void SetPreferSyncUiPackDecode(bool enabled) noexcept;
+    [[nodiscard]] bool PreferSyncUiPackDecode() const noexcept;
     // Sets preferred priority order (highest priority first) and per-pack
     // enabled/disabled flags by pack ID (as returned by DiscoveredPacks()).
     // Unlisted packs default to enabled and follow alphabetically.

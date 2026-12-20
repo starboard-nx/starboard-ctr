@@ -3307,6 +3307,19 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mHudScale.store(ClampCtrHudScale(scale), std::memory_order_relaxed);
     }
 
+    // Records the most recent active lower-screen touch coordinate (320x240)
+    // so shrunken lower-screen popups can scale around the exact clicked anchor
+    // point and keep directional callout tails aligned in all four directions.
+    void SetLastLowerTouch(bool pressed, float x, float y) noexcept {
+        if (!pressed) {
+            return;
+        }
+        const uint32_t qx = static_cast<uint32_t>(std::clamp(std::lround(x * 4.0F), 0L, 1280L));
+        const uint32_t qy = static_cast<uint32_t>(std::clamp(std::lround(y * 4.0F), 0L, 960L));
+        const uint64_t packed = (1ULL << 63U) | (static_cast<uint64_t>(qx) << 16U) | static_cast<uint64_t>(qy);
+        mLastLowerTouchPacked.store(packed, std::memory_order_relaxed);
+    }
+
     [[nodiscard]] float HudScale() const noexcept {
         return mHudScale.load(std::memory_order_relaxed);
     }
@@ -3405,9 +3418,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mUpperTopDialogActive.store(false, std::memory_order_relaxed);
         mUpperModalPanelActive.store(false, std::memory_order_relaxed);
         mUpperPauseDimActive.store(false, std::memory_order_relaxed);
+        mUpperPauseDimStreak = 0U;
         mUpperCenterModalActive.store(false, std::memory_order_relaxed);
         mCurrentUpperUiOverlapMask = 0U;
+        mPrevUpperUiOverlapMask = 0U;
         mComposedUpperUiOverlapMask = 0U;
+        mComposedUpperUiSustainedMask = 0U;
+        mLastLowerTouchPacked.store(0U, std::memory_order_relaxed);
         mUpperTransfersThisFrame = 0U;
         mUpperTransfersPerFrame = 0U;
         mLowerBaseCornerX = 0;
@@ -3674,6 +3691,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             if (isFirstUpperPass) {
                 ++mMemoFrameCounter;
                 mComposedUpperUiOverlapMask = mCurrentUpperUiOverlapMask;
+                mComposedUpperUiSustainedMask =
+                    static_cast<uint8_t>(mCurrentUpperUiOverlapMask & mPrevUpperUiOverlapMask);
+                mPrevUpperUiOverlapMask = mCurrentUpperUiOverlapMask;
                 mCurrentUpperUiOverlapMask = 0U;
                 mUpperBottomDialogActive.store(mUpperBottomDialogSeenThisPass,
                                                std::memory_order_relaxed);
@@ -3696,10 +3716,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 // A box as wide as the screen along its bottom or top is a
                 // dialogue, also over a blended full-screen quad (a title
                 // may draw one behind every dialogue): not the pause scrim.
-                mUpperPauseDimActive.store(
+                const bool pauseDimNow =
                     mUpperDimScrimSeenThisPass && mUpperPauseMenuSeenThisPass &&
-                        !mUpperBandDialogSeenThisPass,
-                    std::memory_order_relaxed);
+                    !mUpperBandDialogSeenThisPass;
+                mUpperPauseDimActive.store(pauseDimNow, std::memory_order_relaxed);
+                mUpperPauseDimStreak = pauseDimNow
+                    ? static_cast<uint8_t>(std::min<unsigned>(mUpperPauseDimStreak + 1U, 255U))
+                    : 0U;
                 mUpperBandDialogActive.store(mUpperBandDialogSeenThisPass, std::memory_order_relaxed);
                 mUpperBandDialogSeenThisPass = false;
                 mUpperDialogTransformHeldLastPass = mUpperDialogTransformHeldThisPass;
@@ -3717,7 +3740,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mUpperWideOverlaySeenThisPass = false;
             const bool hudComposeReady =
                 mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
-                !mUpperPauseDimActive.load(std::memory_order_relaxed) &&
+                mUpperPauseDimStreak < 2U &&
                 mLowerHudRegionCount > 0U &&
                 (mLowerHudMinLowerDraws == 0U ||
                  mLastLowerTexturedDraws.load(std::memory_order_relaxed) >= mLowerHudMinLowerDraws);
@@ -4484,7 +4507,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                 }
                             }
                             if ((r.YieldToUpperUi || r.YieldGroup != 0U) &&
-                                ((mComposedUpperUiOverlapMask & static_cast<uint8_t>(1U << ri)) != 0U)) {
+                                (((r.YieldDebouncePasses > 0U ? mComposedUpperUiSustainedMask
+                                                              : mComposedUpperUiOverlapMask) &
+                                  static_cast<uint8_t>(1U << ri)) != 0U)) {
                                 break;
                             }
                             if (!EvaluateDialogReaction(r.DialogReaction, r.DialogNudgeX, r.DialogNudgeY,
@@ -5108,8 +5133,23 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 const float cx = (left + right) * 0.5F;
                 const float maxDstLeft = std::max(cfg.ClampLeft, cfg.ClampRight - dstW);
                 const float maxDstTop = std::max(cfg.ClampTop, cfg.ClampBottom - dstH);
-                mCurrentLowerPopupDstLeft = std::clamp(cx - dstW * 0.5F, cfg.ClampLeft, maxDstLeft);
-                mCurrentLowerPopupDstTop = std::clamp(bottom - dstH, cfg.ClampTop, maxDstTop);
+                float targetLeft = cx - dstW * 0.5F;
+                float targetTop = bottom - dstH;
+                const uint64_t touchPacked = mLastLowerTouchPacked.load(std::memory_order_relaxed);
+                if ((touchPacked & (1ULL << 63U)) != 0U) {
+                    const float tx = static_cast<float>((touchPacked >> 16U) & 0xFFFFU) * 0.25F;
+                    const float ty = static_cast<float>(touchPacked & 0xFFFFU) * 0.25F;
+                    constexpr float kTouchProximity = 36.0F;
+                    if (tx >= left - kTouchProximity && tx <= right + kTouchProximity &&
+                        ty >= top - kTouchProximity && ty <= bottom + kTouchProximity) {
+                        const float pivotX = std::clamp(tx, left - 18.0F, right + 18.0F);
+                        const float pivotY = std::clamp(ty, top - 18.0F, bottom + 18.0F);
+                        targetLeft = pivotX + (left - pivotX) * cfg.Scale;
+                        targetTop = pivotY + (top - pivotY) * cfg.Scale;
+                    }
+                }
+                mCurrentLowerPopupDstLeft = std::clamp(targetLeft, cfg.ClampLeft, maxDstLeft);
+                mCurrentLowerPopupDstTop = std::clamp(targetTop, cfg.ClampTop, maxDstTop);
                 mCurrentLowerPopupDstRight = mCurrentLowerPopupDstLeft + dstW;
                 mCurrentLowerPopupDstBottom = mCurrentLowerPopupDstTop + dstH;
                 apply = true;
@@ -5237,6 +5277,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             }
             if (!relocateEnabled) {
                 continue;
+            }
+            if (r.SuppressBelowTop > 0.0F && top > r.SuppressBelowTop) {
+                return {UpperHudMatchOutcome::Drop, &r, 0.0F, 0.0F, false};
             }
             float nudgeX = 0.0F;
             float nudgeY = 0.0F;
@@ -5853,9 +5896,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mUpperTopDialogActive{false};
     std::atomic<bool> mUpperModalPanelActive{false};
     std::atomic<bool> mUpperPauseDimActive{false};
+    uint8_t mUpperPauseDimStreak = 0U;
     std::atomic<bool> mUpperCenterModalActive{false};
     uint8_t mCurrentUpperUiOverlapMask = 0U;
+    uint8_t mPrevUpperUiOverlapMask = 0U;
     uint8_t mComposedUpperUiOverlapMask = 0U;
+    uint8_t mComposedUpperUiSustainedMask = 0U;
+    std::atomic<uint64_t> mLastLowerTouchPacked{0U};
     uint32_t mCurrentLowerTexturedDraws = 0U;
     uint32_t mCurrentLowerNonBackdropDraws = 0U;
     uint8_t mCurrentLowerMatchedHudMask = 0U;

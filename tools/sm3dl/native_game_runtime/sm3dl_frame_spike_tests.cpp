@@ -573,15 +573,24 @@ void TestShouldDrainFullSwapchainOnLock() {
   // SwapchainBacklogDrainTracker policy checks.
   {
     SwapchainBacklogDrainTracker tracker;
-    // Ignored when unlocked, non-Acquire, or < 3 swapchain images.
+    // Ignored when unlocked, None source, or < 3 swapchain images.
     for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kConsecutiveFrames + 5U; ++i) {
       Require(!tracker.Observe(false, VsyncClockSource::Acquire, 3U, 6.7, 9.0),
               "backlog tracker must not fire when unlocked");
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 6.7, 9.0),
-              "backlog tracker must not fire on DisplayEvent source");
+      Require(!tracker.Observe(true, VsyncClockSource::None, 3U, 6.7, 9.0),
+              "backlog tracker must not fire on None source");
       Require(!tracker.Observe(true, VsyncClockSource::Acquire, 2U, 6.7, 9.0),
               "backlog tracker must not fire on <3 image swapchain");
     }
+    tracker.Reset();
+    // DisplayEvent source (hardware vsync) MUST also drain sustained 2-deep
+    // swapchain backlog after mid-gameplay hitches.
+    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kConsecutiveFrames; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 6.5, 8.3),
+              "DisplayEvent backlog tracker must wait for full streak");
+    }
+    Require(tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 6.5, 8.3),
+            "DisplayEvent sustained acquire wait must trigger backlog drain");
     tracker.Reset();
     // Overloaded GPU (>= 14 ms) or suspend stall (> 20 ms) never drains.
     for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kConsecutiveFrames + 5U; ++i) {

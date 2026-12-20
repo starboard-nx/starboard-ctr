@@ -281,6 +281,11 @@ struct CtrTitleProfile {
         // is sliding partly off the 400x240 screen edge (keeps relocated HUD
         // elements anchored throughout slide-in / slide-out animations).
         float OffscreenSlideMargin = 0.0F;
+        // Optional threshold in native upper-screen Y (0 = disabled): when a
+        // matching relocated draw's top edge exceeds this value (e.g. a
+        // bottom-anchored HUD widget starting a downward slide-out or upward
+        // slide-in), drop it cleanly instead of relocating it into the scene.
+        float SuppressBelowTop = 0.0F;
         // Optional bitmask of UpperDrawProbes (bit i = probe i observed on
         // the current or previous upper pass). RequireUpperProbeMask requires
         // all set bits to be present; ExcludeUpperProbeMask requires none of
@@ -458,6 +463,9 @@ struct CtrTitleProfile {
         bool YieldToUpperUi = false;
         // Non-zero group id: if any member overlaps upper UI, all members yield atomically.
         uint8_t YieldGroup = 0U;
+        // Consecutive overlapping upper passes required beyond the first before
+        // YieldToUpperUi hides this region (0 = immediate, 1 = require 2 passes).
+        uint8_t YieldDebouncePasses = 0U;
         // Automatic reaction while a top or bottom upper-screen dialogue box is active.
         HudDialogReaction DialogReaction = HudDialogReaction::None;
         float DialogNudgeX = 0.0F;
