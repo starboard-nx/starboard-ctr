@@ -3,6 +3,7 @@
 #include "sm3dl_native_a32_input.h"
 #include "sm3dl_native_input_frame_delay.h"
 #include "sm3dl_native_input_latency.h"
+#include "starboard_title_hooks.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2545,6 +2546,27 @@ int main(int argc, char** argv) {
                 Require(ReconcileLateCrouchJumpBuffer(late, cj, true) == 0U && late == aBtn,
                         "normal late jump without crouch must pass immediately");
             }
+        }
+
+        // 8. Title hook DefaultTriggersAsShoulders puts 3DS L/R on Switch ZL/ZR
+        //    and 3DS ZL/ZR on Switch L/R inside NativeControlPreset so Button
+        //    Mapping reflects and rebinds every button 1:1.
+        {
+            const auto savedHooks = StarboardCtr::GetTitleHooks();
+            auto customHooks = savedHooks;
+            customHooks.DefaultTriggersAsShoulders = true;
+            StarboardCtr::SetTitleHooks(customHooks);
+            const auto trigPreset = NativeControlPreset(NativeControlProfile::Controller);
+            Require(trigPreset.Bindings[static_cast<size_t>(NativeControlAction::L)].Gamepad ==
+                        NativeGamepadButton::LeftTrigger &&
+                        trigPreset.Bindings[static_cast<size_t>(NativeControlAction::R)].Gamepad ==
+                            NativeGamepadButton::RightTrigger &&
+                        trigPreset.Bindings[static_cast<size_t>(NativeControlAction::Zl)].Gamepad ==
+                            NativeGamepadButton::LeftShoulder &&
+                        trigPreset.Bindings[static_cast<size_t>(NativeControlAction::Zr)].Gamepad ==
+                            NativeGamepadButton::RightShoulder,
+                    "DefaultTriggersAsShoulders must bind L/R -> ZL/ZR and ZL/ZR -> L/R in default preset");
+            StarboardCtr::SetTitleHooks(savedHooks);
         }
     }
 

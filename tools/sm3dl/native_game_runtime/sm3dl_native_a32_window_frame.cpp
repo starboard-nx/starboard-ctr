@@ -2122,6 +2122,7 @@ bool NativeA32WindowSession::RunFrame() {
         bottomScreenOverlayTabs.ActiveAutoModeRule = static_cast<int8_t>(autoIdx);
       }
       const bool wantAutoModal =
+          !titleOverlayLastResult.SuppressAutoModal &&
           autoIdx >= 0 &&
           static_cast<size_t>(autoIdx) < titleProfile.LowerAutoModeRuleCount &&
           titleProfile.LowerAutoModeRules[static_cast<size_t>(autoIdx)].Action ==
@@ -2809,6 +2810,43 @@ bool NativeA32WindowSession::RunFrame() {
     // What the guest pad itself still holds (a tap can outlast the finger):
     // a swallowed button stays swallowed until both have let go.
     const uint32_t overlayGuestHeld = overlayInput.Held;
+    overlayInput.GuestPadValid = true;
+    overlayInput.GuestHeld = overlayGuestHeld;
+    overlayInput.GuestPressed = overlayGuestHeld & ~titleOverlayPrevGuestHeld;
+    if (controlConfigRuntime != nullptr) {
+      const auto& bindings = controlConfigRuntime->Snapshot().Config.Bindings;
+      const auto glyphFor = [&](Sm3dlNativeGame::NativeControlAction action,
+                                uint32_t fallback) noexcept -> uint32_t {
+        namespace B = StarboardCtr::TitleOverlayButton;
+        const size_t idx = static_cast<size_t>(action);
+        if (idx >= bindings.size()) {
+          return fallback;
+        }
+        switch (bindings[idx].Gamepad) {
+        case Sm3dlNativeGame::NativeGamepadButton::A: return B::A;
+        case Sm3dlNativeGame::NativeGamepadButton::B: return B::B;
+        case Sm3dlNativeGame::NativeGamepadButton::X: return B::X;
+        case Sm3dlNativeGame::NativeGamepadButton::Y: return B::Y;
+        case Sm3dlNativeGame::NativeGamepadButton::LeftShoulder: return B::L;
+        case Sm3dlNativeGame::NativeGamepadButton::RightShoulder: return B::R;
+        case Sm3dlNativeGame::NativeGamepadButton::LeftTrigger: return B::ZL;
+        case Sm3dlNativeGame::NativeGamepadButton::RightTrigger: return B::ZR;
+        case Sm3dlNativeGame::NativeGamepadButton::Start: return B::Plus;
+        case Sm3dlNativeGame::NativeGamepadButton::Back: return B::Minus;
+        case Sm3dlNativeGame::NativeGamepadButton::LeftStick: return B::L3;
+        case Sm3dlNativeGame::NativeGamepadButton::RightStick: return B::R3;
+        case Sm3dlNativeGame::NativeGamepadButton::DpadUp: return B::Up;
+        case Sm3dlNativeGame::NativeGamepadButton::DpadDown: return B::Down;
+        case Sm3dlNativeGame::NativeGamepadButton::DpadLeft: return B::Left;
+        case Sm3dlNativeGame::NativeGamepadButton::DpadRight: return B::Right;
+        default: return fallback;
+        }
+      };
+      overlayInput.GlyphForGuestL = glyphFor(Sm3dlNativeGame::NativeControlAction::L, StarboardCtr::TitleOverlayButton::L);
+      overlayInput.GlyphForGuestR = glyphFor(Sm3dlNativeGame::NativeControlAction::R, StarboardCtr::TitleOverlayButton::R);
+      overlayInput.GlyphForGuestZl = glyphFor(Sm3dlNativeGame::NativeControlAction::Zl, StarboardCtr::TitleOverlayButton::ZL);
+      overlayInput.GlyphForGuestZr = glyphFor(Sm3dlNativeGame::NativeControlAction::Zr, StarboardCtr::TitleOverlayButton::ZR);
+    }
     if (!inputTimeline.Enabled() && nativeControlPollingState.HostPadButtonsValid) {
       overlayInput.Held = StarboardCtr::TitleOverlayButtonsWithHostPad(
           overlayInput.Held, nativeControlPollingState.HostPadButtons);
@@ -2859,6 +2897,7 @@ bool NativeA32WindowSession::RunFrame() {
       overlayInput.PointerY = nativeControlPollingState.HostPointerY;
     }
     titleOverlayPrevHeld = overlayInput.Held;
+    titleOverlayPrevGuestHeld = overlayGuestHeld;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
     titleOverlayLastResult = overlayResult;
     if (!overlayResult.SettingKey.empty()) {
@@ -3013,7 +3052,8 @@ bool NativeA32WindowSession::RunFrame() {
     const bool centeredOverlayInteractive = ovMidInput.ModalOpen;
     if (centeredOverlayInteractive) {
       // Real handheld touch/mouse immediately supersedes the virtual cursor.
-      if (physicalInputFrame.Hid.TouchPressed ||
+      if (titleProfile.OverlayDisableVirtualCursor ||
+          physicalInputFrame.Hid.TouchPressed ||
           dockedTouchNav.ShouldSuppressFileSelectCursor()) {
         bottomScreenCursorActive = false;
       } else {
@@ -3313,9 +3353,26 @@ bool NativeA32WindowSession::RunFrame() {
     lastPresentationTime = std::chrono::steady_clock::now();
     return true;
   }
-  const auto preparationStatus = programPreparation != nullptr
+  auto preparationStatus = programPreparation != nullptr
       ? programPreparation->PreparationStatus()
       : Fast::Renderer3ds::PicaPreparationStatus{};
+  {
+    // Hold the boot loading screen briefly while installed HD texture packs
+    // finish indexing and decoding their initial boot/intro/title prewarm set
+    // on parallel workers (capped at 8 s so a slow card can never hang boot).
+    static const auto kPackPrewarmBootStart = std::chrono::steady_clock::now();
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - kPackPrewarmBootStart).count();
+    uint32_t packDone = 0U;
+    uint32_t packTotal = 0U;
+    if (elapsedMs < 8000 &&
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().BootPrewarmProgress(
+            packDone, packTotal)) {
+      preparationStatus.Parts += static_cast<size_t>(packTotal);
+      preparationStatus.PreparedParts += static_cast<size_t>(packDone);
+      preparationStatus.ProgramsReady = false;
+    }
+  }
   if (preparationScreen.HoldsGuest(preparationStatus,
                                    std::chrono::steady_clock::now())) {
     // The guest waits for the initial preparation: its clock does not run
@@ -3655,6 +3712,7 @@ bool NativeA32WindowSession::RunFrame() {
         bottomScreenOverlayTabs.AutoModalOpenedOverlay) {
       const int autoIdxPost = widescreenFilterStorage->ActiveAutoModeIndex();
       const bool wantAutoModalPost =
+          !titleOverlayLastResult.SuppressAutoModal &&
           autoIdxPost >= 0 &&
           static_cast<size_t>(autoIdxPost) < titleProfile.LowerAutoModeRuleCount &&
           titleProfile.LowerAutoModeRules[static_cast<size_t>(autoIdxPost)].Action ==

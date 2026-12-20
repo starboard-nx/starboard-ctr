@@ -138,6 +138,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
         ${GLAPI_LIBRARY}
         ${DRM_NOUVEAU_LIBRARY}
         ${DEKO3D_LIBRARY})
+    find_library(SWITCH_PNG_LIBRARY
+        NAMES png16 png
+        PATHS "${DEVKITPRO}/portlibs/switch/lib"
+        NO_DEFAULT_PATH)
+    if(SWITCH_PNG_LIBRARY)
+        target_compile_definitions(three_ds_recomp_runtime PRIVATE SM3DL_HAVE_LIBPNG=1)
+        target_link_libraries(three_ds_recomp_runtime PRIVATE ${SWITCH_PNG_LIBRARY} ZLIB::ZLIB)
+    endif()
     if(UAM_LIBRARY)
         target_include_directories(three_ds_recomp_runtime PRIVATE "${UAM_INCLUDE_DIR}")
         target_compile_definitions(three_ds_recomp_runtime PRIVATE SM3DL_HAVE_UAM=1)

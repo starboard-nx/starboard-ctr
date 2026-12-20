@@ -39,27 +39,56 @@ std::string FloatLiteral(float value) {
 }
 
 std::string LightingProgramLiteral(const Fast::Renderer3ds::PicaLightingProgram &program) {
-  std::ostringstream out;
-  const auto unsignedVector = [&out](const std::array<uint32_t, 4> &value) {
-    out << "uvec4(" << value[0] << "u, " << value[1] << "u, " << value[2] << "u, "
-        << value[3] << "u)";
+  std::string out;
+  out.reserve(512U);
+  const auto appendU32 = [&out](uint32_t v) {
+    char buf[16];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    out.append(buf, static_cast<size_t>(res.ptr - buf));
   };
-  out << "PicaLightingProgram(";
+  const auto appendFloat = [&out](float v) {
+    char buf[32];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    const std::string_view sv(buf, static_cast<size_t>(res.ptr - buf));
+    out.append(sv);
+    if (sv.find_first_of(".e") == std::string_view::npos) {
+      out.append(".0", 2U);
+    }
+  };
+  const auto unsignedVector = [&](const std::array<uint32_t, 4> &value) {
+    out.append("uvec4(");
+    appendU32(value[0]);
+    out.append("u, ");
+    appendU32(value[1]);
+    out.append("u, ");
+    appendU32(value[2]);
+    out.append("u, ");
+    appendU32(value[3]);
+    out.append("u)");
+  };
+  out.append("PicaLightingProgram(");
   unsignedVector(program.Control);
-  out << ", uvec4[8](";
+  out.append(", uvec4[8](");
   for (size_t i = 0; i < program.Lights.size(); ++i) {
-    if (i != 0) out << ", ";
+    if (i != 0) out.append(", ");
     unsignedVector(program.Lights[i]);
   }
-  out << "), vec4[7](";
+  out.append("), vec4[7](");
   for (size_t i = 0; i < program.Luts.size(); ++i) {
     const auto &lut = program.Luts[i];
-    out << (i != 0 ? ", " : "") << "vec4(" << FloatLiteral(lut[0]) << ", "
-        << FloatLiteral(lut[1]) << ", " << FloatLiteral(lut[2]) << ", "
-        << FloatLiteral(lut[3]) << ")";
+    if (i != 0) out.append(", ");
+    out.append("vec4(");
+    appendFloat(lut[0]);
+    out.append(", ");
+    appendFloat(lut[1]);
+    out.append(", ");
+    appendFloat(lut[2]);
+    out.append(", ");
+    appendFloat(lut[3]);
+    out.push_back(')');
   }
-  out << "))";
-  return out.str();
+  out.append("))");
+  return out;
 }
 
 uint8_t LutTable(Fast::Sm3dl::PicaLightingLutTable table) {

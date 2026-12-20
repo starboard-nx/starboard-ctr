@@ -40,6 +40,8 @@ inline constexpr uint32_t Down = 1U << 11U;
 inline constexpr uint32_t Left = 1U << 12U;
 inline constexpr uint32_t Right = 1U << 13U;
 inline constexpr uint32_t Directions = Up | Down | Left | Right;
+inline constexpr uint32_t L3 = 1U << 16U;
+inline constexpr uint32_t R3 = 1U << 17U;
 } // namespace TitleOverlayButton
 
 struct TitleOverlayInput {
@@ -48,6 +50,19 @@ struct TitleOverlayInput {
     uint32_t Pressed = 0U;
     // Rising edges plus auto-repeat while a direction stays held.
     uint32_t Repeated = 0U;
+    // Remapped 3DS guest-pad buttons after Starboard's Button Mapping.
+    // Overlays that attach extra Switch actions to spare 3DS buttons (such as
+    // ZL / ZR) read these when GuestPadValid is true so player rebinds work
+    // seamlessly across gameplay and overlay screens.
+    bool GuestPadValid = false;
+    uint32_t GuestHeld = 0U;
+    uint32_t GuestPressed = 0U;
+    // Physical host button glyphs (TitleOverlayButton bit) currently bound to
+    // 3DS L / R / ZL / ZR in Starboard's Button Mapping.
+    uint32_t GlyphForGuestL = TitleOverlayButton::L;
+    uint32_t GlyphForGuestR = TitleOverlayButton::R;
+    uint32_t GlyphForGuestZl = TitleOverlayButton::ZL;
+    uint32_t GlyphForGuestZr = TitleOverlayButton::ZR;
     // Monotonic host seconds.
     double Seconds = 0.0;
     // Another host interface (settings menu, picker) owns the pad this frame.
@@ -136,6 +151,9 @@ struct TitleOverlayInputResult {
     bool OpenSettingsMenu = false;
     // Suppress LowerPopupTransform when the title knows no lower popup is open.
     bool SuppressLowerPopupTransform = false;
+    // Suppress the runtime's automatic lower-screen modal while the title's
+    // native overlay is already presenting that lower-screen mode directly.
+    bool SuppressAutoModal = false;
 };
 
 // The left stick of a guest pad as TitleOverlayInput::StickX / StickY (the

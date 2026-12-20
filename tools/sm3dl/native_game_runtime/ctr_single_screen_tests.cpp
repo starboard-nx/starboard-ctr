@@ -8421,6 +8421,12 @@ void TestLowerPopupTouchPivotAndYieldDebounce() {
     region.YieldToUpperUi = true;
     region.YieldDebouncePasses = 1U;
     Require(region.YieldDebouncePasses == 1U, "YieldDebouncePasses configures 2-pass debounce");
+
+    // Verify OverlayDisableVirtualCursor defaults false and can be opted in.
+    Sm3dlNativeGame::CtrTitleProfile profile = Sm3dlNativeGame::GenericTitleProfile(std::nullopt);
+    Require(!profile.OverlayDisableVirtualCursor, "OverlayDisableVirtualCursor must default to false");
+    profile.OverlayDisableVirtualCursor = true;
+    Require(profile.OverlayDisableVirtualCursor, "OverlayDisableVirtualCursor opt-in must persist");
 }
 
 int main() {

@@ -242,6 +242,14 @@ struct AzaharTextureHashAlias {
     uint64_t CanonicalHash = 0;
 };
 
+struct AzaharBootPrewarmSeed {
+    uint64_t Hash = 0;
+    bool UseNewHash = true;
+    uint16_t Width = 0;
+    uint16_t Height = 0;
+    uint8_t NativeFormat = 0xFFU;
+};
+
 // Uses the same lossless PNG encoder as native texture dumps.
 void WriteAzaharTexturePng(const std::filesystem::path& path, uint32_t width,
                           uint32_t height, std::span<const uint8_t> rgba8);
@@ -291,6 +299,13 @@ class AzaharTexturePackRuntime final {
     // Exact pack entries always take precedence over aliases; dumps stay unaliased.
     void SetHashAliases(std::span<const AzaharTextureHashAlias> aliases);
     [[nodiscard]] uint64_t ResolveHashAlias(uint64_t hash) const noexcept;
+    // Registers built-in title-specific boot/intro/title/menu texture hashes
+    // to prewarm in parallel as soon as the pack index is ready (even on the
+    // very first launch before a persisted prewarm manifest exists).
+    void SetBootPrewarmSeeds(std::span<const AzaharBootPrewarmSeed> seeds);
+    // Returns true while an active texture pack is indexing or decoding its
+    // initial boot prewarm batch, reporting progress via outDone / outTotal.
+    [[nodiscard]] bool BootPrewarmProgress(uint32_t& outDone, uint32_t& outTotal) const noexcept;
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
     ResolveAndMaybeDump(const AzaharTextureRequest& request);

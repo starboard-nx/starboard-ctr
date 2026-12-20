@@ -5687,8 +5687,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             }
             return false;
         }
-        if (!bandDialog && (mUpperDimScrimSeenThisPass ||
-                            mUpperPauseDimActive.load(std::memory_order_relaxed))) {
+        // Keep bottom-band preview/status bars (top >= 150) compactly scaled
+        // through full-screen 3D flyover crossfades while a boot or file-select
+        // lower menu is active over a live 3D scene.
+        const bool keepLowerMenuBottomBar =
+            mLowerMenuShown.load(std::memory_order_relaxed) &&
+            (mCurrentUpper3dSceneSeen || mUpper3dSceneActive.load(std::memory_order_relaxed)) &&
+            top >= 150.0F;
+        if (!bandDialog && !keepLowerMenuBottomBar &&
+            (mUpperDimScrimSeenThisPass ||
+             mUpperPauseDimActive.load(std::memory_order_relaxed))) {
             mUpperDialogTransformHeldThisPass = true;
             return false;
         }

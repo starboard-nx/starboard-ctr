@@ -211,6 +211,10 @@ struct CtrTitleProfile {
     // Omit the "R-Stick + A Touch" legend section from the bottom overlay
     // footer pill for titles that rely primarily on controller navigation.
     bool OverlayHideTouchCursorHint = false;
+    // Disable the right-stick virtual touch cursor on centred overlays (such as
+    // File Select) for titles that navigate menus natively via D-Pad / L-Stick.
+    // Physical handheld touchscreen taps still work directly.
+    bool OverlayDisableVirtualCursor = false;
     // Compact cropped corner minimap configuration for dual-screen titles
     // when BottomScreenStyle == 1 ("Corner minimap" / "Corner").
     struct CornerMinimapSpec {

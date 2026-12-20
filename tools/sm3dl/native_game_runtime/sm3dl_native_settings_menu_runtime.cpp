@@ -149,6 +149,23 @@ constexpr std::array<ButtonMapEntry, 14> kButtonMapEntries{{
     {NativeControlAction::DpadRight, "D-Pad Right"},
 }};
 constexpr size_t kButtonMapEntryCount = kButtonMapEntries.size();
+
+ButtonMappingPreset DefaultTitleButtonMappingPreset() noexcept {
+    return StarboardCtr::GetTitleHooks().DefaultTriggersAsShoulders
+               ? ButtonMappingPreset::Switch3dWorld
+               : ButtonMappingPreset::Default;
+}
+
+const char* ButtonMapActionLabel(size_t idx) noexcept {
+    if (idx >= kButtonMapEntryCount) {
+        return "";
+    }
+    const auto& custom = StarboardCtr::GetTitleHooks().ButtonMapActionLabels;
+    if (idx < custom.size() && !custom[idx].empty()) {
+        return custom[idx].data();
+    }
+    return kButtonMapEntries[idx].Label;
+}
 constexpr float kButtonMapCaptureTimeoutSeconds = 5.0F;
 constexpr double kButtonMapCancelHoldSeconds = 0.45;
 constexpr float kButtonMapFeedbackDurationSeconds = 2.4F;
@@ -846,7 +863,7 @@ void CommitCapturedGamepadButton(State& state, NativeGamepadButton captured) {
     auto mapped = ExtractMappedButtons(cfg);
     if (mapped[targetIdx] == captured) {
         SetButtonMapFeedback(state,
-                             std::string(kButtonMapEntries[targetIdx].Label) + " already uses " +
+                             std::string(ButtonMapActionLabel(targetIdx)) + " already uses " +
                                  SwitchGamepadButtonLabel(captured),
                              false);
         return;
@@ -860,10 +877,10 @@ void CommitCapturedGamepadButton(State& state, NativeGamepadButton captured) {
     }
     StarboardCtr::HdRumble::TriggerPreset(
         StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
-    std::string feedback = std::string("Bound ") + kButtonMapEntries[targetIdx].Label + " -> " +
+    std::string feedback = std::string("Bound ") + ButtonMapActionLabel(targetIdx) + " -> " +
                            SwitchGamepadButtonLabel(captured);
     if (swappedWith.has_value() && *swappedWith < kButtonMapEntryCount) {
-        feedback += std::string(" (swapped with ") + kButtonMapEntries[*swappedWith].Label + ")";
+        feedback += std::string(" (swapped with ") + ButtonMapActionLabel(*swappedWith) + ")";
     }
     SetButtonMapFeedback(state, std::move(feedback));
     state.LogLines.push_back(
@@ -893,13 +910,13 @@ void ApplyButtonMappingPreset(State& state, ButtonMappingPreset preset, bool sho
 
 void ResetSingleButtonBinding(State& state, size_t entryIdx) {
     if (state.ControlConfig == nullptr || entryIdx >= kButtonMapEntryCount) return;
-    const auto defaults = PresetGamepadButtons(ButtonMappingPreset::Default);
+    const auto defaults = PresetGamepadButtons(DefaultTitleButtonMappingPreset());
     const NativeGamepadButton defBtn = defaults[entryIdx];
     auto cfg = state.ControlConfig->Snapshot().Config;
     auto mapped = ExtractMappedButtons(cfg);
     if (mapped[entryIdx] == defBtn) {
         SetButtonMapFeedback(state,
-                             std::string(kButtonMapEntries[entryIdx].Label) + " is already default",
+                             std::string(ButtonMapActionLabel(entryIdx)) + " is already default",
                              false);
         return;
     }
@@ -912,10 +929,10 @@ void ResetSingleButtonBinding(State& state, size_t entryIdx) {
     }
     StarboardCtr::HdRumble::TriggerPreset(
         StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
-    std::string msg = std::string("Reset ") + kButtonMapEntries[entryIdx].Label + " -> " +
+    std::string msg = std::string("Reset ") + ButtonMapActionLabel(entryIdx) + " -> " +
                       SwitchGamepadButtonLabel(defBtn);
     if (swappedWith.has_value() && *swappedWith < kButtonMapEntryCount) {
-        msg += std::string(" (swapped with ") + kButtonMapEntries[*swappedWith].Label + ")";
+        msg += std::string(" (swapped with ") + ButtonMapActionLabel(*swappedWith) + ")";
     }
     SetButtonMapFeedback(state, std::move(msg));
     state.LogLines.push_back(
@@ -5963,7 +5980,8 @@ void DrawMenu(State& state, float width, float height) {
     if (state.ButtonMapOpen && state.ControlConfig != nullptr) {
         const auto cfg = state.ControlConfig->Snapshot().Config;
         const auto mapped = ExtractMappedButtons(cfg);
-        const auto defaultMapped = PresetGamepadButtons(ButtonMappingPreset::Default);
+        const auto defaultPreset = DefaultTitleButtonMappingPreset();
+        const auto defaultMapped = PresetGamepadButtons(defaultPreset);
         const auto activePreset = DetectActiveButtonMappingPreset(cfg);
         const auto nowTp = std::chrono::steady_clock::now();
         const bool showFeedback = !state.ButtonMapFeedbackText.empty() && nowTp < state.ButtonMapFeedbackExpiresAt;
@@ -6000,7 +6018,7 @@ void DrawMenu(State& state, float width, float height) {
                             std::round(mMin.y + (modalHdrH - hdrTextSz) * 0.50F)),
                      kSelectedText, "Button mapping");
         {
-            const bool isCustom = !activePreset.has_value() || *activePreset != ButtonMappingPreset::Default;
+            const bool isCustom = !activePreset.has_value() || *activePreset != defaultPreset;
             if (showFeedback || isCustom) {
                 const std::string hdrBadge = showFeedback ? state.ButtonMapFeedbackText : std::string("Custom");
                 const float stSz = std::round(height * 0.0205F);
@@ -6095,9 +6113,9 @@ void DrawMenu(State& state, float width, float height) {
 
             std::string callout;
             if (state.ButtonMapCapturing) {
-                callout = std::string("Rebinding 3DS ") + kButtonMapEntries[static_cast<size_t>(cursor)].Label;
+                callout = std::string("Rebinding ") + ButtonMapActionLabel(static_cast<size_t>(cursor));
             } else {
-                callout = std::string("3DS ") + kButtonMapEntries[static_cast<size_t>(cursor)].Label +
+                callout = std::string(ButtonMapActionLabel(static_cast<size_t>(cursor))) +
                           "  ->  Switch " + SwitchGamepadButtonLabel(highlightedBound);
             }
             const float callSz = std::round(height * 0.0195F);
@@ -6212,7 +6230,7 @@ void DrawMenu(State& state, float width, float height) {
                              pInk, pillLabel);
 
                 // Left-side 3DS action label + subtle modified indicator dot.
-                const char* actionLabel = kButtonMapEntries[static_cast<size_t>(idx)].Label;
+                const char* actionLabel = ButtonMapActionLabel(static_cast<size_t>(idx));
                 const float lblX = std::round(iMin.x + itemH * 0.46F);
                 const float modSpace = isModified ? (itemH * 0.34F) : 0.0F;
                 const float maxLblW = std::max(40.0F, (pMin.x - itemH * 0.30F - modSpace) - lblX);
@@ -7529,7 +7547,7 @@ bool Sample(Buttons buttons) {
                 // Restore default controller button mapping alongside deadzones.
                 if (state.ControlConfig != nullptr) {
                     auto cfg = state.ControlConfig->Snapshot().Config;
-                    WriteMappedButtons(cfg, PresetGamepadButtons(ButtonMappingPreset::Default));
+                    WriteMappedButtons(cfg, PresetGamepadButtons(DefaultTitleButtonMappingPreset()));
                     cfg.MovementStickDeadZonePercent = kDeadzoneDefaultPercent;
                     cfg.LookStickDeadZonePercent = kDeadzoneDefaultPercent;
                     (void)ApplyControlConfig(state, cfg, "reset_all_controls");
@@ -7730,7 +7748,7 @@ bool Sample(Buttons buttons) {
             state.ButtonMapShow3dsDiagram = false;
 
             if (xEdge) {
-                ApplyButtonMappingPreset(state, ButtonMappingPreset::Default, true);
+                ApplyButtonMappingPreset(state, DefaultTitleButtonMappingPreset(), true);
             } else if (yEdge) {
                 const size_t idx = static_cast<size_t>(std::clamp(state.ButtonMapSelected, 0, entryCount - 1));
                 ResetSingleButtonBinding(state, idx);
@@ -8848,7 +8866,7 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
             return;
         }
         const char* cap = button == B::L ? "L" : button == B::R ? "R" : button == B::ZL ? "ZL"
-                          : button == B::ZR ? "ZR" : nullptr;
+                          : button == B::ZR ? "ZR" : button == B::L3 ? "L3" : button == B::R3 ? "R3" : nullptr;
         if (cap != nullptr) {
             DrawWideCapBadge(mList, mState.Fonts, centre, size, cap, bg, ink);
             return;

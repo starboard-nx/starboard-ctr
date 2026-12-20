@@ -1,5 +1,7 @@
 #include "sm3dl_native_control_config.h"
 
+#include "starboard_title_hooks.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -570,14 +572,20 @@ NativeControlConfig NativeControlPreset(NativeControlProfile profile) {
                     NativeGamepadButton::X);
   SetGamepadBinding(config, NativeControlAction::Y,
                     NativeGamepadButton::Y);
+  const bool triggersAsShoulders =
+      StarboardCtr::GetTitleHooks().DefaultTriggersAsShoulders;
   SetGamepadBinding(config, NativeControlAction::L,
-                    NativeGamepadButton::LeftShoulder);
+                    triggersAsShoulders ? NativeGamepadButton::LeftTrigger
+                                        : NativeGamepadButton::LeftShoulder);
   SetGamepadBinding(config, NativeControlAction::R,
-                    NativeGamepadButton::RightShoulder);
+                    triggersAsShoulders ? NativeGamepadButton::RightTrigger
+                                        : NativeGamepadButton::RightShoulder);
   SetGamepadBinding(config, NativeControlAction::Zl,
-                    NativeGamepadButton::LeftTrigger);
+                    triggersAsShoulders ? NativeGamepadButton::LeftShoulder
+                                        : NativeGamepadButton::LeftTrigger);
   SetGamepadBinding(config, NativeControlAction::Zr,
-                    NativeGamepadButton::RightTrigger);
+                    triggersAsShoulders ? NativeGamepadButton::RightShoulder
+                                        : NativeGamepadButton::RightTrigger);
   SetGamepadBinding(config, NativeControlAction::Select,
                     NativeGamepadButton::Back);
   SetGamepadBinding(config, NativeControlAction::Start,

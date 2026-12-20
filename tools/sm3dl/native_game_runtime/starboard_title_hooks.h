@@ -313,6 +313,14 @@ struct TextureHashAlias {
     uint64_t CanonicalHash = 0;
 };
 
+struct BootPrewarmTextureSeed {
+    uint64_t Hash = 0;
+    bool UseNewHash = true;
+    uint16_t Width = 0;
+    uint16_t Height = 0;
+    uint8_t NativeFormat = 0xFFU;
+};
+
 struct TextureColorTransformHooks {
     uint64_t (*Revision)() noexcept = nullptr;
     bool (*MatchesTexture)(uint64_t nativeHash, uint64_t legacyHash) noexcept = nullptr;
@@ -366,6 +374,15 @@ struct TitleHooks {
     // Off by default because titles using APT MiiSelector open the in-game Mii
     // Picker directly; titles that never invoke MiiSelector can opt in with true.
     bool ShowSystemMiiSettings = false;
+    // When true, default gamepad bindings place 3DS L/R on Switch ZL/ZR and
+    // 3DS ZL/ZR on Switch L/R without secretly crossing SDL2 buttons, so
+    // Settings -> Controls -> Button Mapping reflects and rebinds every
+    // physical button 1:1.
+    bool DefaultTriggersAsShoulders = false;
+    // Optional per-title friendly labels for the 14 Button Mapping rows
+    // (A, B, X, Y, L, R, ZL, ZR, Start, Select, D-Pad Up/Down/Left/Right).
+    // Empty entries keep Starboard's default 3DS button names.
+    std::array<std::string_view, 14U> ButtonMapActionLabels{};
     // Optional per-title settings rows and change callbacks.
     TitleSettingsProvider Settings{};
     // Optional game-specific cheat hooks registered by the individual game repo.
@@ -383,6 +400,9 @@ struct TitleHooks {
     std::span<const uint64_t> DspMusicWaveHashes{};
     // Optional alternate -> canonical 64-bit texture pack hash aliases.
     std::span<const TextureHashAlias> TextureHashAliases{};
+    // Optional built-in boot/intro/title/menu texture pack hashes to prewarm
+    // during the loading screen on the very first boot.
+    std::span<const BootPrewarmTextureSeed> BootPrewarmTextures{};
     // Optional upload-time RGBA8 colour transform hooks for matched textures.
     TextureColorTransformHooks TextureColorTransform{};
     // Optional native single-screen overlay (starboard_title_overlay.h).
