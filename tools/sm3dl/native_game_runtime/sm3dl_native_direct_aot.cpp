@@ -453,7 +453,7 @@ const Sm3dlRustAotDispatchEntryV1 *FindRustDispatchEntry(
   return entry;
 }
 
-constexpr size_t kMaxRustAotThumbFastEntries = 8U;
+constexpr size_t kMaxRustAotThumbFastEntries = 16U;
 std::array<RustAotThumbFastEntry, kMaxRustAotThumbFastEntries> gRustAotThumbFastEntries{};
 std::atomic<size_t> gRustAotThumbFastEntryCount{0U};
 thread_local bool gRustAotBlockHooksActive = false;

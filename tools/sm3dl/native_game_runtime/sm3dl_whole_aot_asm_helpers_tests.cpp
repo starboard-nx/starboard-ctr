@@ -1930,6 +1930,360 @@ void TestNativeFastLibcDiscoveryAndExecution() {
                         "aeabi_vec_ctor mid-loop svc stack frame");
                 Sm3dlNativeGame::SetCtrFastNestedLoopRunner(nullptr);
             }
+
+            // Wave 6A: VEC3DivScalar, VEC3MulAdd, VEC3Cross, MTX34Copy (A+B),
+            // CriticalSection::Enter+16 wrapper, and Thumb CRT helpers.
+            {
+                std::vector<uint8_t> code6a;
+                const auto pushW = [&](uint32_t w) {
+                    const size_t pos = code6a.size();
+                    code6a.resize(pos + 4U);
+                    std::memcpy(code6a.data() + pos, &w, 4U);
+                };
+                const auto pushH = [&](uint16_t h) {
+                    const size_t pos = code6a.size();
+                    code6a.resize(pos + 2U);
+                    std::memcpy(code6a.data() + pos, &h, 2U);
+                };
+                const uint32_t pDivS = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                for (uint32_t w : {0xEDDF0A06U, 0xEE801A80U, 0xECD11A03U, 0xEE213A81U,
+                                   0xEE623A01U, 0xEE224A81U, 0xEC803A03U, 0xE12FFF1EU,
+                                   0x3F800000U}) {
+                    pushW(w);
+                }
+                const uint32_t pMulAdd = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                for (uint32_t w : {0xECD10A03U, 0xEC922A03U, 0xEE002A80U, 0xEE412A00U,
+                                   0xEE013A80U, 0xEC802A03U, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pCross = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                for (uint32_t w : {0xEC910A03U, 0xECD21A03U, 0xEE203AA2U, 0xEE613A21U,
+                                   0xEE204A02U, 0xEE013A42U, 0xEE403A62U, 0xEE004AE1U,
+                                   0xEC803A03U, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pM34CopyA = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                for (uint32_t w : {0xEC910A0CU, 0xEC800A0CU, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pM34CopyB = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                for (uint32_t w : {0xE1510000U, 0x012FFF1EU, 0xECB10A06U, 0xE1A02000U,
+                                   0xEC913A06U, 0xECA20A06U, 0xEC823A06U, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pLock = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                for (uint32_t w : {0xE1902F9FU, 0xE3520000U, 0xDA000004U, 0xE2622000U,
+                                   0xE1801F92U, 0xE3510000U}) {
+                    pushW(w);
+                }
+                const uint32_t pCsOff16 = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                pushW(0xE2800010U); // add r0, r0, #16
+                pushW(0xE1A00000U); // nop
+                const uint32_t pCsEnter = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                const int32_t lockRel = (static_cast<int32_t>(pLock) - static_cast<int32_t>(pCsEnter + 28U + 8U)) >> 2;
+                const uint32_t blLock = 0xEB000000U | (static_cast<uint32_t>(lockRel) & 0x00FFFFFFU);
+                for (uint32_t w : {0xE92D4010U, 0xE1A04000U, 0xEE1D0F70U, 0xE5941004U,
+                                   0xE1500001U, 0x0A000003U, 0xE1A00004U, blLock,
+                                   0xEE1D0F70U, 0xE5840004U, 0xE5940008U, 0xE2800001U,
+                                   0xE5840008U, 0xE8BD8010U}) {
+                    pushW(w);
+                }
+                pushH(0x46C0U); // halfword-odd alignment
+                const uint32_t pThumbPtrNull = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                for (uint16_t h : {uint16_t{0x2800U}, uint16_t{0xD004U}, uint16_t{0x6800U},
+                                   uint16_t{0x2800U}, uint16_t{0xD001U}, uint16_t{0x2000U},
+                                   uint16_t{0x4770U}, uint16_t{0x2001U}, uint16_t{0x4770U}}) {
+                    pushH(h);
+                }
+                const uint32_t pThumbWcslen = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                for (uint16_t h : {uint16_t{0x2100U}, uint16_t{0xE001U}, uint16_t{0x1C49U},
+                                   uint16_t{0x1C80U}, uint16_t{0x8802U}, uint16_t{0x2A00U},
+                                   uint16_t{0xD1FAU}, uint16_t{0x0008U}, uint16_t{0x4770U}}) {
+                    pushH(h);
+                }
+                const uint32_t pThumbWcsncmp = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                for (uint16_t h : {uint16_t{0xB510U}, uint16_t{0xE002U}, uint16_t{0x1E52U},
+                                   uint16_t{0x1C80U}, uint16_t{0x1C89U}, uint16_t{0x2A00U},
+                                   uint16_t{0xD00AU}, uint16_t{0x8803U}, uint16_t{0x2B00U},
+                                   uint16_t{0xD002U}, uint16_t{0x880CU}, uint16_t{0x42A3U},
+                                   uint16_t{0xD0F4U}, uint16_t{0x8809U}, uint16_t{0x0418U},
+                                   uint16_t{0x0C00U}, uint16_t{0x1A40U}, uint16_t{0xBD10U},
+                                   uint16_t{0x2000U}, uint16_t{0xBD10U}}) {
+                    pushH(h);
+                }
+                const uint32_t pThumbMemcmp = 0x00100000U + static_cast<uint32_t>(code6a.size());
+                std::vector<uint16_t> memcmpBody(58U, 0x46C0U);
+                const std::pair<size_t, uint16_t> memcmpSig[] = {
+                    {0, 0x0003U},  {1, 0x430BU},  {2, 0xB510U},  {3, 0x079BU},
+                    {4, 0xD11CU},  {5, 0x2A04U},  {6, 0xD31AU},  {7, 0xC808U},
+                    {8, 0xC910U},  {9, 0x1F12U},  {10, 0x42A3U}, {11, 0xD0F8U},
+                    {12, 0x0618U}, {13, 0x0621U}, {14, 0x0E00U}, {15, 0x0E09U},
+                    {40, 0x2000U}, {41, 0xBD10U}, {56, 0x0018U}, {57, 0xBD10U},
+                };
+                for (const auto& kv : memcmpSig) {
+                    memcmpBody[kv.first] = kv.second;
+                }
+                for (uint16_t h : memcmpBody) {
+                    pushH(h);
+                }
+                pushW(0U);
+
+                Sm3dlNativeGame::CtrFastLibcFunctions d6a{};
+                Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, code6a, d6a);
+                Require(d6a.Vec3DivScalarPcs.First() == pDivS &&
+                            d6a.Vec3MulAddPcs.First() == pMulAdd &&
+                            d6a.Vec3CrossPcs.First() == pCross &&
+                            d6a.Mtx34CopyPcs.Count == 2U &&
+                            d6a.Mtx34CopyPcs.Pcs[0] == pM34CopyA &&
+                            d6a.Mtx34CopyPcs.Pcs[1] == pM34CopyB &&
+                            d6a.CritSecEnterPc == pCsEnter &&
+                            d6a.CritSecEnterOffset16Pc == pCsOff16 &&
+                            d6a.ThumbPtrNullOrZeroPc == pThumbPtrNull &&
+                            d6a.ThumbWcslenPc == pThumbWcslen &&
+                            d6a.ThumbWcsncmpPc == pThumbWcsncmp &&
+                            d6a.ThumbMemcmpPc == pThumbMemcmp,
+                        "discover Wave 6A math, critsec+16, and Thumb CRT routines");
+
+                // CritSecEnterOffset16 fast path (uncontended acquire + recursive enter).
+                {
+                    const uint32_t objAddr = kBase + 0x4A00U;
+                    const uint32_t initWords[3] = {1U, 0U, 0U};
+                    Require(mem.WriteBytes(objAddr + 16U, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(initWords), sizeof(initWords))),
+                            "init critsec+16");
+                    Sm3dlNativeGame::SetCtrFastCritSecTargets({pCsEnter, pLock, 0U, 0U});
+                    sm3dl::recomp::a32::GuestState gs{};
+                    gs.thread_pointer = 0x1FF80000U;
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    s.R[0] = objAddr;
+                    s.R[14] = kLr;
+                    uint32_t bud = 10U;
+                    uint64_t fl = callThumbLeaf(&sm3dl_fast_critsec_enter_off16_entry, gs, s, bud);
+                    uint32_t w0 = 0U, w1 = 0U, w2 = 0U;
+                    Require(mem.ReadFast<uint32_t>(objAddr + 16U, &w0) &&
+                                mem.ReadFast<uint32_t>(objAddr + 20U, &w1) &&
+                                mem.ReadFast<uint32_t>(objAddr + 24U, &w2),
+                            "read critsec+16 after acquire");
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                                w0 == 0xFFFFFFFFU && w1 == 0x1FF80000U && w2 == 1U && bud == 9U,
+                            "critsec_enter_off16 acquire");
+                    s.R[0] = objAddr;
+                    s.R[14] = kLr;
+                    fl = callThumbLeaf(&sm3dl_fast_critsec_enter_off16_entry, gs, s, bud);
+                    Require(mem.ReadFast<uint32_t>(objAddr + 24U, &w2), "read critsec+16 recursive");
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && w2 == 2U && bud == 8U,
+                            "critsec_enter_off16 recursive");
+                }
+
+                // VEC3DivScalar (single-page, cross-page, and in-place aliasing).
+                for (const uint32_t off : {0x4B00U, 0x0FF8U}) {
+                    const float inV[3] = {5.0F, -10.0F, 2.5F};
+                    const float div = 2.0F;
+                    uint32_t divBits = 0U;
+                    std::memcpy(&divBits, &div, sizeof(div));
+                    Require(mem.WriteBytes(kBase + off, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(inV), sizeof(inV))), "write v3divs");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    gs.vfp[0] = divBits;
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    s.R[0] = kBase + off;
+                    s.R[1] = kBase + off;
+                    s.R[14] = kLr;
+                    uint32_t bud = 10U;
+                    const uint64_t fl = callThumbLeaf(&sm3dl_fast_vec3_div_scalar_entry, gs, s, bud);
+                    float outV[3]{};
+                    Require(mem.ReadBytes(kBase + off, std::span<uint8_t>(
+                                reinterpret_cast<uint8_t*>(outV), sizeof(outV))), "read v3divs");
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U &&
+                                outV[0] == 2.5F && outV[1] == -5.0F && outV[2] == 1.25F,
+                            "vec3_div_scalar values");
+                }
+
+                // VEC3MulAdd (single-page + cross-page + non-fused rounding).
+                for (const uint32_t off : {0x4B40U, 0x0FF8U}) {
+                    const float aV[3] = {1.5F, -2.0F, 3.0F};
+                    const float bV[3] = {10.0F, 4.0F, -1.0F};
+                    const float sc = 2.0F;
+                    uint32_t scBits = 0U;
+                    std::memcpy(&scBits, &sc, sizeof(sc));
+                    Require(mem.WriteBytes(kBase + off, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(aV), sizeof(aV))) &&
+                                mem.WriteBytes(kBase + off + 0x20U, std::span<const uint8_t>(
+                                    reinterpret_cast<const uint8_t*>(bV), sizeof(bV))),
+                            "write v3madd");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    gs.vfp[0] = scBits;
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    s.R[0] = kBase + off + 0x20U; // alias out == b
+                    s.R[1] = kBase + off;
+                    s.R[2] = kBase + off + 0x20U;
+                    s.R[14] = kLr;
+                    uint32_t bud = 10U;
+                    const uint64_t fl = callThumbLeaf(&sm3dl_fast_vec3_mul_add_entry, gs, s, bud);
+                    float outV[3]{};
+                    Require(mem.ReadBytes(kBase + off + 0x20U, std::span<uint8_t>(
+                                reinterpret_cast<uint8_t*>(outV), sizeof(outV))), "read v3madd");
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U &&
+                                outV[0] == 13.0F && outV[1] == 0.0F && outV[2] == 5.0F,
+                            "vec3_mul_add values");
+                }
+
+                // VEC3Cross (single-page + cross-page + aliasing out == a).
+                for (const uint32_t off : {0x4B80U, 0x0FF8U}) {
+                    const float aV[3] = {1.0F, 2.0F, 3.0F};
+                    const float bV[3] = {4.0F, 5.0F, 6.0F};
+                    Require(mem.WriteBytes(kBase + off, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(aV), sizeof(aV))) &&
+                                mem.WriteBytes(kBase + off + 0x20U, std::span<const uint8_t>(
+                                    reinterpret_cast<const uint8_t*>(bV), sizeof(bV))),
+                            "write v3cross");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    s.R[0] = kBase + off; // alias out == a
+                    s.R[1] = kBase + off;
+                    s.R[2] = kBase + off + 0x20U;
+                    s.R[14] = kLr;
+                    uint32_t bud = 10U;
+                    const uint64_t fl = callThumbLeaf(&sm3dl_fast_vec3_cross_entry, gs, s, bud);
+                    float outV[3]{};
+                    Require(mem.ReadBytes(kBase + off, std::span<uint8_t>(
+                                reinterpret_cast<uint8_t*>(outV), sizeof(outV))), "read v3cross");
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U &&
+                                outV[0] == -3.0F && outV[1] == 6.0F && outV[2] == -3.0F,
+                            "vec3_cross values");
+                }
+
+                // MTX34Copy (single-page, cross-page, self-copy, and forward overlap dst=src+8).
+                for (const uint32_t srcOff : {0x4C00U, 0x0FE0U}) {
+                    uint32_t srcWords[12]{};
+                    for (uint32_t k = 0U; k < 12U; ++k) {
+                        srcWords[k] = 0x3F800000U + k * 0x10101U;
+                    }
+                    Require(mem.WriteBytes(kBase + srcOff, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(srcWords), sizeof(srcWords))),
+                            "write mtx34 src");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    const uint32_t dstAddr = kBase + srcOff + 8U; // forward overlap!
+                    s.R[0] = dstAddr;
+                    s.R[1] = kBase + srcOff;
+                    s.R[14] = kLr;
+                    uint32_t bud = 10U;
+                    const uint64_t fl = callThumbLeaf(&sm3dl_fast_mtx34_copy_entry, gs, s, bud);
+                    uint32_t outWords[12]{};
+                    Require(mem.ReadBytes(dstAddr, std::span<uint8_t>(
+                                reinterpret_cast<uint8_t*>(outWords), sizeof(outWords))),
+                            "read mtx34 dst");
+                    bool eq = true;
+                    for (uint32_t k = 0U; k < 12U; ++k) {
+                        eq = eq && (outWords[k] == srcWords[k]);
+                    }
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U && eq,
+                            "mtx34_copy overlap-safe");
+                }
+
+                // Thumb ptr_null_or_zero.
+                {
+                    const uint32_t zeroAddr = kBase + 0x4D00U;
+                    const uint32_t nonZeroAddr = kBase + 0x4D04U;
+                    const uint32_t w0 = 0U, w1 = 0xDEADBEEFU;
+                    Require(mem.WriteBytes(zeroAddr, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(&w0), 4U)) &&
+                                mem.WriteBytes(nonZeroAddr, std::span<const uint8_t>(
+                                    reinterpret_cast<const uint8_t*>(&w1), 4U)),
+                            "write tpnz");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    uint32_t bud = 10U;
+                    s.R[0] = 0U; s.R[14] = kLr;
+                    uint64_t fl = callThumbLeaf(&sm3dl_fast_thumb_ptr_null_or_zero_entry, gs, s, bud);
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && s.R[0] == 1U, "tpnz null");
+                    s.R[0] = zeroAddr; s.R[14] = kLr;
+                    fl = callThumbLeaf(&sm3dl_fast_thumb_ptr_null_or_zero_entry, gs, s, bud);
+                    Require((fl & 0xFFU) == 0U && s.R[0] == 1U, "tpnz zero");
+                    s.R[0] = nonZeroAddr; s.R[14] = kLr;
+                    fl = callThumbLeaf(&sm3dl_fast_thumb_ptr_null_or_zero_entry, gs, s, bud);
+                    Require((fl & 0xFFU) == 0U && s.R[0] == 0U, "tpnz nonzero");
+                }
+
+                // Thumb memcmp (n=0, >8B equal, high-bit unsigned diff, tail diff, cross-page).
+                {
+                    const uint8_t bufA[19] = {
+                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x80, 0x11, 0x22
+                    };
+                    const uint8_t bufB[19] = {
+                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x7F, 0x11, 0x22
+                    };
+                    const uint32_t aAddr = kBase + 0x4E00U;
+                    const uint32_t bAddr = kBase + 0x0FF4U; // crosses page at +12
+                    Require(mem.WriteBytes(aAddr, bufA) && mem.WriteBytes(bAddr, bufB), "write tmcmp");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    uint32_t bud = 20U;
+                    s.R[0] = aAddr; s.R[1] = bAddr; s.R[2] = 0U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_memcmp_entry, gs, s, bud);
+                    Require(s.R[0] == 0U, "tmcmp n=0");
+                    s.R[0] = aAddr; s.R[1] = aAddr; s.R[2] = 19U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_memcmp_entry, gs, s, bud);
+                    Require(s.R[0] == 0U, "tmcmp same");
+                    s.R[0] = aAddr; s.R[1] = bAddr; s.R[2] = 16U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_memcmp_entry, gs, s, bud);
+                    Require(s.R[0] == 0U, "tmcmp eq cross-page");
+                    s.R[0] = aAddr; s.R[1] = bAddr; s.R[2] = 19U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_memcmp_entry, gs, s, bud);
+                    Require(static_cast<int32_t>(s.R[0]) == 1, "tmcmp unsigned 0x80 > 0x7F");
+                    // Also test single-page fast path mismatch inside 8-byte loop & tail.
+                    const uint32_t bFast = kBase + 0x4E40U;
+                    Require(mem.WriteBytes(bFast, bufB), "write tmcmp fast");
+                    s.R[0] = aAddr; s.R[1] = bFast; s.R[2] = 19U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_memcmp_entry, gs, s, bud);
+                    Require(static_cast<int32_t>(s.R[0]) == 1, "tmcmp fast tail diff");
+                    s.R[0] = bFast; s.R[1] = aAddr; s.R[2] = 19U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_memcmp_entry, gs, s, bud);
+                    Require(static_cast<int32_t>(s.R[0]) == -1, "tmcmp fast tail diff neg");
+                }
+
+                // Thumb wcslen + wcsncmp (empty, normal, cross-page, UTF-16 >= 0x8000).
+                {
+                    const uint16_t s1[6] = {u'H', u'e', u'l', 0x8001U, u'!', 0U};
+                    const uint16_t s2[6] = {u'H', u'e', u'l', 0x7FFFU, u'!', 0U};
+                    const uint16_t emptyS[1] = {0U};
+                    const uint32_t p1 = kBase + 0x4F00U;
+                    const uint32_t p2 = kBase + 0x4F20U;
+                    const uint32_t pCross = kBase + 0x0FFAU; // crosses page after 3 halfwords
+                    const uint32_t pEmpty = kBase + 0x4F40U;
+                    Require(mem.WriteBytes(p1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s1), sizeof(s1))) &&
+                                mem.WriteBytes(p2, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s2), sizeof(s2))) &&
+                                mem.WriteBytes(pCross, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s1), sizeof(s1))) &&
+                                mem.WriteBytes(pEmpty, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(emptyS), sizeof(emptyS))),
+                            "write utf16 strings");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    uint32_t bud = 20U;
+                    s.R[0] = pEmpty; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_wcslen_entry, gs, s, bud);
+                    Require(s.R[0] == 0U, "twlen empty");
+                    s.R[0] = p1; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_wcslen_entry, gs, s, bud);
+                    Require(s.R[0] == 5U, "twlen fast");
+                    s.R[0] = pCross; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_wcslen_entry, gs, s, bud);
+                    Require(s.R[0] == 5U, "twlen cross-page");
+
+                    s.R[0] = p1; s.R[1] = p2; s.R[2] = 0U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_wcsncmp_entry, gs, s, bud);
+                    Require(s.R[0] == 0U, "twncmp n=0");
+                    s.R[0] = p1; s.R[1] = p2; s.R[2] = 3U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_wcsncmp_entry, gs, s, bud);
+                    Require(s.R[0] == 0U, "twncmp prefix eq");
+                    s.R[0] = p1; s.R[1] = p2; s.R[2] = 5U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_wcsncmp_entry, gs, s, bud);
+                    Require(static_cast<int32_t>(s.R[0]) == 2, "twncmp unsigned 0x8001 - 0x7FFF");
+                    s.R[0] = pCross; s.R[1] = p2; s.R[2] = 5U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_thumb_wcsncmp_entry, gs, s, bud);
+                    Require(static_cast<int32_t>(s.R[0]) == 2, "twncmp cross-page");
+                }
+            }
         }
     }
 #endif

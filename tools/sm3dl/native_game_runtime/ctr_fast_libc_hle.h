@@ -68,11 +68,15 @@ struct CtrFastLibcFunctions {
     CtrFastPcList Vec3MulPcs{};            // VEC3Mul(out, a, b)
     CtrFastPcList Vec3DivPcs{};            // VEC3Div(out, a, b)
     CtrFastPcList Vec3ScalePcs{};          // VEC3Scale(out, a, s0)
+    CtrFastPcList Vec3DivScalarPcs{};      // VEC3DivScalar(out, a, s0)
+    CtrFastPcList Vec3MulAddPcs{};         // VEC3MulAdd(out, a, b, s0)
+    CtrFastPcList Vec3CrossPcs{};          // VEC3Cross(out, a, b)
     CtrFastPcList Vec3NormalizePcs{};      // VEC3Normalize(v) -> s0=len
     CtrFastPcList Mtx34MultVecPcs{};       // MTX34MultVec(out, m, v)
     CtrFastPcList Mtx33MultVecPcs{};       // MTX33MultVec(out, m, v)
     CtrFastPcList Mtx34MultVecSrPcs{};     // MTX34MultVecSR(out, m, v)
     CtrFastPcList Mtx34MultPcs{};          // MTX34Mult(out, a, b)
+    CtrFastPcList Mtx34CopyPcs{};          // MTX34Copy(dst, src)
     CtrFastPcList Mtx44CopyPcs{};          // MTX44Copy(dst, src)
     CtrFastPcList SetMtx34Pcs{};           // PICA 3x4 uniform command writer (cmd, mtx, hdr)
     CtrFastPcList SetMtx44Pcs{};           // PICA 4x4 uniform command writer (cmd, mtx, hdr)
@@ -81,6 +85,7 @@ struct CtrFastLibcFunctions {
     CtrFastPcList GrJumpHelperPutPcs{};      // CTR graphics command-buffer jump helper Put
     CtrFastPcList GrUniformMakeLoadCmdPcs{}; // CTR graphics shader float-uniform burst writer
     uint32_t CritSecEnterPc = 0U;            // CTR OS CriticalSection::Enter(cs)
+    uint32_t CritSecEnterOffset16Pc = 0U;    // Wrapper adding +0x10 then falling into Enter
     uint32_t CritSecEnterLockTargetPc = 0U;  // SimpleLock::Lock called on Enter contention
     uint32_t CritSecLeavePc = 0U;            // CTR OS CriticalSection::Leave(cs)
     uint32_t CritSecLeaveUnlockTargetPc = 0U; // SimpleLock::Unlock tail-called on Leave contention
@@ -88,6 +93,10 @@ struct CtrFastLibcFunctions {
     uint32_t CxaGuardAcquirePc = 0U;            // __cxa_guard_acquire(uint32_t* guard)
     uint32_t AeabiVecCtorNoCookieNoDtorPc = 0U; // __aeabi_vec_ctor_nocookie_nodtor
     uint32_t AeabiVecDtorPc = 0U;               // __aeabi_vec_dtor
+    uint32_t ThumbMemcmpPc = 0U;                // Thumb memcmp(a, b, n)
+    uint32_t ThumbWcslenPc = 0U;                // Thumb wcslen(s) (UTF-16)
+    uint32_t ThumbWcsncmpPc = 0U;               // Thumb wcsncmp(a, b, n) (UTF-16)
+    uint32_t ThumbPtrNullOrZeroPc = 0U;         // Thumb null-or-zero pointer guard
 
     [[nodiscard]] bool Any() const noexcept {
         return MemcpyPc != 0U || MemcpyV6Pc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
@@ -97,14 +106,17 @@ struct CtrFastLibcFunctions {
                StrlenPc != 0U || StrcmpPc != 0U || StreqPc != 0U ||
                SeadRandomU32Pc != 0U || GetPhysicalAddressPcs.Any() ||
                Vec3AddPcs.Any() || Vec3SubPcs.Any() || Vec3MulPcs.Any() || Vec3DivPcs.Any() ||
-               Vec3ScalePcs.Any() || Vec3NormalizePcs.Any() ||
+               Vec3ScalePcs.Any() || Vec3DivScalarPcs.Any() || Vec3MulAddPcs.Any() ||
+               Vec3CrossPcs.Any() || Vec3NormalizePcs.Any() ||
                Mtx34MultVecPcs.Any() || Mtx33MultVecPcs.Any() || Mtx34MultVecSrPcs.Any() ||
-               Mtx34MultPcs.Any() || Mtx44CopyPcs.Any() || SetMtx34Pcs.Any() || SetMtx44Pcs.Any() ||
+               Mtx34MultPcs.Any() || Mtx34CopyPcs.Any() || Mtx44CopyPcs.Any() ||
+               SetMtx34Pcs.Any() || SetMtx44Pcs.Any() ||
                GrMakePaddingCmdPcs.Any() || GrMakeJumpCmdPcs.Any() ||
                GrJumpHelperPutPcs.Any() || GrUniformMakeLoadCmdPcs.Any() ||
-               CritSecEnterPc != 0U || CritSecLeavePc != 0U ||
+               CritSecEnterPc != 0U || CritSecEnterOffset16Pc != 0U || CritSecLeavePc != 0U ||
                CxaGuardAcquirePc != 0U || AeabiVecCtorNoCookieNoDtorPc != 0U ||
-               AeabiVecDtorPc != 0U;
+               AeabiVecDtorPc != 0U || ThumbMemcmpPc != 0U || ThumbWcslenPc != 0U ||
+               ThumbWcsncmpPc != 0U || ThumbPtrNullOrZeroPc != 0U;
     }
 
     [[nodiscard]] size_t Count() const noexcept {
@@ -133,11 +145,15 @@ struct CtrFastLibcFunctions {
         n += Vec3MulPcs.Count;
         n += Vec3DivPcs.Count;
         n += Vec3ScalePcs.Count;
+        n += Vec3DivScalarPcs.Count;
+        n += Vec3MulAddPcs.Count;
+        n += Vec3CrossPcs.Count;
         n += Vec3NormalizePcs.Count;
         n += Mtx34MultVecPcs.Count;
         n += Mtx33MultVecPcs.Count;
         n += Mtx34MultVecSrPcs.Count;
         n += Mtx34MultPcs.Count;
+        n += Mtx34CopyPcs.Count;
         n += Mtx44CopyPcs.Count;
         n += SetMtx34Pcs.Count;
         n += SetMtx44Pcs.Count;
@@ -146,10 +162,15 @@ struct CtrFastLibcFunctions {
         n += GrJumpHelperPutPcs.Count;
         n += GrUniformMakeLoadCmdPcs.Count;
         n += (CritSecEnterPc != 0U) ? 1U : 0U;
+        n += (CritSecEnterOffset16Pc != 0U) ? 1U : 0U;
         n += (CritSecLeavePc != 0U) ? 1U : 0U;
         n += (CxaGuardAcquirePc != 0U) ? 1U : 0U;
         n += (AeabiVecCtorNoCookieNoDtorPc != 0U) ? 1U : 0U;
         n += (AeabiVecDtorPc != 0U) ? 1U : 0U;
+        n += (ThumbMemcmpPc != 0U) ? 1U : 0U;
+        n += (ThumbWcslenPc != 0U) ? 1U : 0U;
+        n += (ThumbWcsncmpPc != 0U) ? 1U : 0U;
+        n += (ThumbPtrNullOrZeroPc != 0U) ? 1U : 0U;
         return n;
     }
 };
@@ -544,6 +565,36 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             continue;
         }
 
+        // Standard CTR SDK ARMv6 VEC3DivScalar(out, a, s0) (8 words + 1.0f literal).
+        if (w0 == 0xEDDF0A06U && i + 9U <= nWords &&
+            W(i + 1U) == 0xEE801A80U && W(i + 2U) == 0xECD11A03U &&
+            W(i + 3U) == 0xEE213A81U && W(i + 4U) == 0xEE623A01U &&
+            W(i + 5U) == 0xEE224A81U && W(i + 6U) == 0xEC803A03U &&
+            W(i + 7U) == 0xE12FFF1EU && W(i + 8U) == 0x3F800000U) {
+            out.Vec3DivScalarPcs.Add(pc);
+            continue;
+        }
+
+        // Standard CTR SDK ARMv6 VEC3MulAdd(out, a, b, s0) (7 words).
+        if (w0 == 0xECD10A03U && i + 7U <= nWords &&
+            W(i + 1U) == 0xEC922A03U && W(i + 2U) == 0xEE002A80U &&
+            W(i + 3U) == 0xEE412A00U && W(i + 4U) == 0xEE013A80U &&
+            W(i + 5U) == 0xEC802A03U && W(i + 6U) == 0xE12FFF1EU) {
+            out.Vec3MulAddPcs.Add(pc);
+            continue;
+        }
+
+        // Standard CTR SDK ARMv6 VEC3Cross(out, a, b) (10 words).
+        if (w0 == 0xEC910A03U && i + 10U <= nWords &&
+            W(i + 1U) == 0xECD21A03U && W(i + 2U) == 0xEE203AA2U &&
+            W(i + 3U) == 0xEE613A21U && W(i + 4U) == 0xEE204A02U &&
+            W(i + 5U) == 0xEE013A42U && W(i + 6U) == 0xEE403A62U &&
+            W(i + 7U) == 0xEE004AE1U && W(i + 8U) == 0xEC803A03U &&
+            W(i + 9U) == 0xE12FFF1EU) {
+            out.Vec3CrossPcs.Add(pc);
+            continue;
+        }
+
         // Standard CTR SDK ARMv6 VEC3Normalize(v) -> s0=len (16 words + 1.0f/0.0f literals).
         if (w0 == 0xEC901A03U && i + 18U <= nWords &&
             W(i + 1U) == 0xEE613A01U && W(i + 2U) == 0xEE413AA1U &&
@@ -556,6 +607,23 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             W(i + 15U) == 0xE12FFF1EU && W(i + 16U) == 0x3F800000U &&
             W(i + 17U) == 0x00000000U) {
             out.Vec3NormalizePcs.Add(pc);
+            continue;
+        }
+
+        // Standard CTR SDK ARMv6 MTX34Copy Variant A (3 words: vldmia/vstmia 12 floats).
+        if (w0 == 0xEC910A0CU && i + 3U <= nWords &&
+            W(i + 1U) == 0xEC800A0CU && W(i + 2U) == 0xE12FFF1EU) {
+            out.Mtx34CopyPcs.Add(pc);
+            continue;
+        }
+
+        // Standard CTR SDK ARMv6 MTX34Copy Variant B (8 words: self-copy guard + 2x6 floats).
+        if (w0 == 0xE1510000U && i + 8U <= nWords &&
+            W(i + 1U) == 0x012FFF1EU && W(i + 2U) == 0xECB10A06U &&
+            W(i + 3U) == 0xE1A02000U && W(i + 4U) == 0xEC913A06U &&
+            W(i + 5U) == 0xECA20A06U && W(i + 6U) == 0xEC823A06U &&
+            W(i + 7U) == 0xE12FFF1EU) {
+            out.Mtx34CopyPcs.Add(pc);
             continue;
         }
 
@@ -633,6 +701,11 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
                 if (matchLockA || matchLockB) {
                     out.CritSecEnterPc = pc;
                     out.CritSecEnterLockTargetPc = lockPc;
+                    if (i >= 2U && W(i - 2U) == 0xE2800010U && W(i - 1U) == 0xE1A00000U) {
+                        out.CritSecEnterOffset16Pc = pc - 8U;
+                    } else if (i >= 1U && W(i - 1U) == 0xE2800010U) {
+                        out.CritSecEnterOffset16Pc = pc - 4U;
+                    }
                     continue;
                 }
             }
@@ -815,6 +888,42 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
             H(h + 13U) == 0xD1FAU && H(h + 14U) == 0x0028U && H(h + 15U) == 0x3808U &&
             H(h + 16U) == 0xBDF8U) {
             out.AeabiVecDtorPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
+        }
+        if (out.ThumbPtrNullOrZeroPc == 0U && h0 == 0x2800U &&
+            H(h + 1U) == 0xD004U && H(h + 2U) == 0x6800U && H(h + 3U) == 0x2800U &&
+            H(h + 4U) == 0xD001U && H(h + 5U) == 0x2000U && H(h + 6U) == 0x4770U &&
+            H(h + 7U) == 0x2001U && H(h + 8U) == 0x4770U) {
+            out.ThumbPtrNullOrZeroPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
+        }
+        if (out.ThumbWcslenPc == 0U && h0 == 0x2100U &&
+            H(h + 1U) == 0xE001U && H(h + 2U) == 0x1C49U && H(h + 3U) == 0x1C80U &&
+            H(h + 4U) == 0x8802U && H(h + 5U) == 0x2A00U && H(h + 6U) == 0xD1FAU &&
+            H(h + 7U) == 0x0008U && H(h + 8U) == 0x4770U) {
+            out.ThumbWcslenPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
+        }
+        if (out.ThumbWcsncmpPc == 0U && h0 == 0xB510U && h + 20U <= nHalfs &&
+            H(h + 1U) == 0xE002U && H(h + 2U) == 0x1E52U && H(h + 3U) == 0x1C80U &&
+            H(h + 4U) == 0x1C89U && H(h + 5U) == 0x2A00U && H(h + 6U) == 0xD00AU &&
+            H(h + 7U) == 0x8803U && H(h + 8U) == 0x2B00U && H(h + 9U) == 0xD002U &&
+            H(h + 10U) == 0x880CU && H(h + 11U) == 0x42A3U && H(h + 12U) == 0xD0F4U &&
+            H(h + 13U) == 0x8809U && H(h + 14U) == 0x0418U && H(h + 15U) == 0x0C00U &&
+            H(h + 16U) == 0x1A40U && H(h + 17U) == 0xBD10U && H(h + 18U) == 0x2000U &&
+            H(h + 19U) == 0xBD10U) {
+            out.ThumbWcsncmpPc = baseAddress + static_cast<uint32_t>(h * 2U);
+            continue;
+        }
+        if (out.ThumbMemcmpPc == 0U && h0 == 0x0003U && h + 58U <= nHalfs &&
+            H(h + 1U) == 0x430BU && H(h + 2U) == 0xB510U && H(h + 3U) == 0x079BU &&
+            H(h + 4U) == 0xD11CU && H(h + 5U) == 0x2A04U && H(h + 6U) == 0xD31AU &&
+            H(h + 7U) == 0xC808U && H(h + 8U) == 0xC910U && H(h + 9U) == 0x1F12U &&
+            H(h + 10U) == 0x42A3U && H(h + 11U) == 0xD0F8U && H(h + 12U) == 0x0618U &&
+            H(h + 13U) == 0x0621U && H(h + 14U) == 0x0E00U && H(h + 15U) == 0x0E09U &&
+            H(h + 40U) == 0x2000U && H(h + 41U) == 0xBD10U &&
+            H(h + 56U) == 0x0018U && H(h + 57U) == 0xBD10U) {
+            out.ThumbMemcmpPc = baseAddress + static_cast<uint32_t>(h * 2U);
             continue;
         }
     }
@@ -1603,6 +1712,295 @@ inline void SetCtrFastNestedLoopRunner(CtrFastNestedLoopFn runner) noexcept {
                 return false;
             }
         }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastVec3DivScalar(NativeA32Memory& memory,
+                                                      uint32_t outAddr,
+                                                      uint32_t aAddr,
+                                                      uint32_t scaleBits,
+                                                      uint32_t& outFaultAddress) noexcept {
+    float a[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        uint32_t bits = 0U;
+        if (!memory.ReadFast<uint32_t>(aAddr + i * 4U, &bits)) {
+            outFaultAddress = aAddr + i * 4U;
+            return false;
+        }
+        std::memcpy(&a[i], &bits, sizeof(float));
+    }
+    float scale = 0.0F;
+    std::memcpy(&scale, &scaleBits, sizeof(float));
+    const float inv = 1.0F / scale;
+    uint32_t outWords[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        const float r = a[i] * inv;
+        std::memcpy(&outWords[i], &r, sizeof(float));
+    }
+    if (!memory.WriteWordsFast(outAddr, outWords, 3U)) {
+        for (uint32_t i = 0U; i < 3U; ++i) {
+            if (!memory.WriteFast<uint32_t>(outAddr + i * 4U, outWords[i])) {
+                outFaultAddress = outAddr + i * 4U;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastVec3MulAdd(NativeA32Memory& memory,
+                                                   uint32_t outAddr,
+                                                   uint32_t aAddr,
+                                                   uint32_t bAddr,
+                                                   uint32_t scaleBits,
+                                                   uint32_t& outFaultAddress) noexcept {
+    float a[3]{};
+    float b[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        uint32_t bits = 0U;
+        if (!memory.ReadFast<uint32_t>(aAddr + i * 4U, &bits)) {
+            outFaultAddress = aAddr + i * 4U;
+            return false;
+        }
+        std::memcpy(&a[i], &bits, sizeof(float));
+    }
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        uint32_t bits = 0U;
+        if (!memory.ReadFast<uint32_t>(bAddr + i * 4U, &bits)) {
+            outFaultAddress = bAddr + i * 4U;
+            return false;
+        }
+        std::memcpy(&b[i], &bits, sizeof(float));
+    }
+    float scale = 0.0F;
+    std::memcpy(&scale, &scaleBits, sizeof(float));
+    uint32_t outWords[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        const float prod = a[i] * scale;
+        const float r = b[i] + prod;
+        std::memcpy(&outWords[i], &r, sizeof(float));
+    }
+    if (!memory.WriteWordsFast(outAddr, outWords, 3U)) {
+        for (uint32_t i = 0U; i < 3U; ++i) {
+            if (!memory.WriteFast<uint32_t>(outAddr + i * 4U, outWords[i])) {
+                outFaultAddress = outAddr + i * 4U;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastVec3Cross(NativeA32Memory& memory,
+                                                  uint32_t outAddr,
+                                                  uint32_t aAddr,
+                                                  uint32_t bAddr,
+                                                  uint32_t& outFaultAddress) noexcept {
+    float a[3]{};
+    float b[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        uint32_t bits = 0U;
+        if (!memory.ReadFast<uint32_t>(aAddr + i * 4U, &bits)) {
+            outFaultAddress = aAddr + i * 4U;
+            return false;
+        }
+        std::memcpy(&a[i], &bits, sizeof(float));
+    }
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        uint32_t bits = 0U;
+        if (!memory.ReadFast<uint32_t>(bAddr + i * 4U, &bits)) {
+            outFaultAddress = bAddr + i * 4U;
+            return false;
+        }
+        std::memcpy(&b[i], &bits, sizeof(float));
+    }
+    const float p0 = a[1] * b[2];
+    const float p1 = a[2] * b[0];
+    const float p2 = a[0] * b[1];
+    const float q0 = a[2] * b[1];
+    const float q1 = a[0] * b[2];
+    const float q2 = a[1] * b[0];
+    const float out[3] = {p0 - q0, p1 - q1, p2 - q2};
+    uint32_t outWords[3]{};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        std::memcpy(&outWords[i], &out[i], sizeof(float));
+    }
+    if (!memory.WriteWordsFast(outAddr, outWords, 3U)) {
+        for (uint32_t i = 0U; i < 3U; ++i) {
+            if (!memory.WriteFast<uint32_t>(outAddr + i * 4U, outWords[i])) {
+                outFaultAddress = outAddr + i * 4U;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastMtx34Copy(NativeA32Memory& memory,
+                                                  uint32_t dstAddr,
+                                                  uint32_t srcAddr,
+                                                  uint32_t& outFaultAddress) noexcept {
+    if (dstAddr == srcAddr) {
+        return true;
+    }
+    return memory.CopyGuestBytes(dstAddr, srcAddr, 48U, true, &outFaultAddress);
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastMemcmp(const NativeA32Memory& memory,
+                                               uint32_t aAddr,
+                                               uint32_t bAddr,
+                                               uint32_t count,
+                                               int32_t& outCmp,
+                                               uint32_t& outFaultAddress) noexcept {
+    outCmp = 0;
+    if (count == 0U) {
+        return true;
+    }
+    uint32_t rem = count;
+    uint32_t pa = aAddr;
+    uint32_t pb = bAddr;
+    while (rem > 0U) {
+        const uint32_t aPageRem = 4096U - (pa & 4095U);
+        const uint32_t bPageRem = 4096U - (pb & 4095U);
+        const uint32_t chunk = std::min(rem, std::min(aPageRem, bPageRem));
+        if (chunk >= 2U && memory.SpanOnFastReadPage(pa, chunk) &&
+            memory.SpanOnFastReadPage(pb, chunk)) {
+            const auto va = memory.SynchronousReadView(pa, chunk);
+            const auto vb = memory.SynchronousReadView(pb, chunk);
+            if (va.size() == chunk && vb.size() == chunk) {
+                const uint8_t* da = va.data();
+                const uint8_t* db = vb.data();
+                if (std::memcmp(da, db, chunk) != 0) {
+                    for (uint32_t i = 0U; i < chunk; ++i) {
+                        if (da[i] != db[i]) {
+                            outCmp = static_cast<int32_t>(da[i]) - static_cast<int32_t>(db[i]);
+                            return true;
+                        }
+                    }
+                }
+                pa += chunk;
+                pb += chunk;
+                rem -= chunk;
+                continue;
+            }
+        }
+        uint8_t ba = 0U;
+        if (!memory.ReadFast<uint8_t>(pa, &ba)) {
+            outFaultAddress = pa;
+            return false;
+        }
+        uint8_t bb = 0U;
+        if (!memory.ReadFast<uint8_t>(pb, &bb)) {
+            outFaultAddress = pb;
+            return false;
+        }
+        if (ba != bb) {
+            outCmp = static_cast<int32_t>(ba) - static_cast<int32_t>(bb);
+            return true;
+        }
+        ++pa;
+        ++pb;
+        --rem;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastWcslen(const NativeA32Memory& memory,
+                                               uint32_t srcAddr,
+                                               uint32_t& outLen,
+                                               uint32_t& outFaultAddress) noexcept {
+    uint32_t len = 0U;
+    uint32_t p = srcAddr;
+    while (true) {
+        const uint32_t pageRem = 4096U - (p & 4095U);
+        if (pageRem >= 2U && memory.SpanOnFastReadPage(p, pageRem)) {
+            const auto view = memory.SynchronousReadView(p, pageRem);
+            if (view.size() == pageRem) {
+                const uint32_t units = pageRem / 2U;
+                const uint8_t* bytes = view.data();
+                for (uint32_t i = 0U; i < units; ++i) {
+                    uint16_t ch = 0U;
+                    std::memcpy(&ch, bytes + i * 2U, sizeof(ch));
+                    if (ch == 0U) {
+                        outLen = len + i;
+                        return true;
+                    }
+                }
+                len += units;
+                p += units * 2U;
+                continue;
+            }
+        }
+        uint16_t ch = 0U;
+        if (!memory.ReadFast<uint16_t>(p, &ch)) {
+            outFaultAddress = p;
+            return false;
+        }
+        if (ch == 0U) {
+            outLen = len;
+            return true;
+        }
+        ++len;
+        p += 2U;
+    }
+}
+
+[[nodiscard]] inline bool ExecuteCtrFastWcsncmp(const NativeA32Memory& memory,
+                                                uint32_t aAddr,
+                                                uint32_t bAddr,
+                                                uint32_t maxUnits,
+                                                int32_t& outCmp,
+                                                uint32_t& outFaultAddress) noexcept {
+    outCmp = 0;
+    uint32_t rem = maxUnits;
+    uint32_t pa = aAddr;
+    uint32_t pb = bAddr;
+    while (rem > 0U) {
+        const uint32_t aUnits = (4096U - (pa & 4095U)) / 2U;
+        const uint32_t bUnits = (4096U - (pb & 4095U)) / 2U;
+        const uint32_t chunkUnits = std::min(rem, std::min(aUnits, bUnits));
+        const uint32_t chunkBytes = chunkUnits * 2U;
+        if (chunkUnits >= 2U && memory.SpanOnFastReadPage(pa, chunkBytes) &&
+            memory.SpanOnFastReadPage(pb, chunkBytes)) {
+            const auto va = memory.SynchronousReadView(pa, chunkBytes);
+            const auto vb = memory.SynchronousReadView(pb, chunkBytes);
+            if (va.size() == chunkBytes && vb.size() == chunkBytes) {
+                const uint8_t* da = va.data();
+                const uint8_t* db = vb.data();
+                for (uint32_t i = 0U; i < chunkUnits; ++i) {
+                    uint16_t ca = 0U;
+                    uint16_t cb = 0U;
+                    std::memcpy(&ca, da + i * 2U, sizeof(ca));
+                    std::memcpy(&cb, db + i * 2U, sizeof(cb));
+                    if (ca == 0U || ca != cb) {
+                        outCmp = static_cast<int32_t>(ca) - static_cast<int32_t>(cb);
+                        return true;
+                    }
+                }
+                pa += chunkBytes;
+                pb += chunkBytes;
+                rem -= chunkUnits;
+                continue;
+            }
+        }
+        uint16_t ca = 0U;
+        if (!memory.ReadFast<uint16_t>(pa, &ca)) {
+            outFaultAddress = pa;
+            return false;
+        }
+        uint16_t cb = 0U;
+        if (!memory.ReadFast<uint16_t>(pb, &cb)) {
+            outFaultAddress = pb;
+            return false;
+        }
+        if (ca == 0U || ca != cb) {
+            outCmp = static_cast<int32_t>(ca) - static_cast<int32_t>(cb);
+            return true;
+        }
+        pa += 2U;
+        pb += 2U;
+        --rem;
     }
     return true;
 }
