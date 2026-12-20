@@ -2284,6 +2284,278 @@ void TestNativeFastLibcDiscoveryAndExecution() {
                     Require(static_cast<int32_t>(s.R[0]) == 2, "twncmp cross-page");
                 }
             }
+
+            // Wave 6B: MTX33Copy, MTX34FromMtx33Vec3, MTX33Mult, MTX44Copy B,
+            // intrusive ListNode insertFront/erase, PtrArray setBuffer,
+            // AtanIdxCore, and SinCosIdx.
+            {
+                std::vector<uint8_t> code6b;
+                const auto pushW = [&](uint32_t w) {
+                    const size_t pos = code6b.size();
+                    code6b.resize(pos + 4U);
+                    std::memcpy(code6b.data() + pos, &w, 4U);
+                };
+                const uint32_t pM44B = 0x00100000U + static_cast<uint32_t>(code6b.size());
+                for (uint32_t w : {0xECB10A0CU, 0xEC916A04U, 0xECA00A10U, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pM33Copy = 0x00100000U + static_cast<uint32_t>(code6b.size());
+                for (uint32_t w : {0xEC910A09U, 0xEC800A09U, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pM34From = 0x00100000U + static_cast<uint32_t>(code6b.size());
+                for (uint32_t w : {0xECB10A03U, 0xECB12A03U, 0xECB14A03U, 0xEDD21A00U,
+                                   0xEDD23A01U, 0xEDD25A02U, 0xEC800A0CU, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pM33Mult = 0x00100000U + static_cast<uint32_t>(code6b.size());
+                for (uint32_t w : {
+                         0xED2D8B02U, 0xECB25A06U, 0xED918A00U, 0xEDD18A03U,
+                         0xEE250A08U, 0xEE650A88U, 0xEE261A08U, 0xED918A06U,
+                         0xEE651A28U, 0xEE252AA8U, 0xEE662A28U, 0xEDD18A01U,
+                         0xEE253A08U, 0xEE653A88U, 0xEE264A08U, 0xED918A04U,
+                         0xEC925A03U, 0xEE060AA8U, 0xEE470A28U, 0xEE071AA8U,
+                         0xEDD18A07U, 0xEE461A88U, 0xEE072A08U, 0xEE472A88U,
+                         0xED918A02U, 0xEE063AA8U, 0xEE473A28U, 0xEE074AA8U,
+                         0xEDD18A05U, 0xEE050A08U, 0xEE450A88U, 0xEE061A08U,
+                         0xED918A08U, 0xEE451A28U, 0xEE052AA8U, 0xEE462A28U,
+                         0xEE053A08U, 0xEE453A88U, 0xEE064A08U, 0xECBD8B02U,
+                         0xEC800A09U, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pLnIf = 0x00100000U + static_cast<uint32_t>(code6b.size());
+                for (uint32_t w : {0xE5902000U, 0xE5801000U, 0xE5810004U, 0xE3520000U,
+                                   0xE5812000U, 0x15821004U, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pLnEr = 0x00100000U + static_cast<uint32_t>(code6b.size());
+                for (uint32_t w : {0xE5901000U, 0xE3510000U, 0x15902004U, 0x15812004U,
+                                   0xE5901004U, 0xE3510000U, 0x15902000U, 0x15812000U,
+                                   0xE3A01000U, 0xE5801004U, 0xE5801000U, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t pPasb = 0x00100000U + static_cast<uint32_t>(code6b.size());
+                for (uint32_t w : {0xE3510000U, 0xDA000004U, 0xE3520000U, 0x0A000002U,
+                                   0xE3A03000U, 0xE4803004U, 0xE8800006U, 0xE12FFF1EU}) {
+                    pushW(w);
+                }
+                const uint32_t kAtanTable = kBase + 0x5200U;
+                const uint32_t pAtan = 0x00100000U + static_cast<uint32_t>(code6b.size());
+                for (uint32_t w : {0xEDDF0A0EU, 0xE59F1038U, 0xEE600A20U, 0xEEBD0AE0U,
+                                   0xEE100A10U, 0xEE000A10U, 0xE0811180U, 0xED911A01U,
+                                   0xE5911000U, 0xEEB80AC0U, 0xEE300AC0U, 0xEE210A00U,
+                                   0xEEBC0AC0U, 0xEE100A10U, 0xE0800001U, 0xE12FFF1EU,
+                                   0x43000000U, kAtanTable}) {
+                    pushW(w);
+                }
+                const uint32_t kSinCosTable = kBase + 0x5400U;
+                const uint32_t pSinCos = 0x00100000U + static_cast<uint32_t>(code6b.size());
+                for (uint32_t w : {0xE3C234FFU, 0xEE023A10U, 0xE1A03C22U, 0xE59F2028U,
+                                   0xEEB82A42U, 0xE0822203U, 0xEDDF2A06U, 0xEE223A22U,
+                                   0xEC920A04U, 0xEE000A83U, 0xEE011A83U, 0xED800A00U,
+                                   0xED811A00U, 0xE12FFF1EU, 0x33800000U, kSinCosTable}) {
+                    pushW(w);
+                }
+
+                Sm3dlNativeGame::CtrFastLibcFunctions d6b{};
+                Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, code6b, d6b);
+                Require(d6b.Mtx44CopyPcs.First() == pM44B &&
+                            d6b.Mtx33CopyPcs.First() == pM33Copy &&
+                            d6b.Mtx34FromMtx33Vec3Pcs.First() == pM34From &&
+                            d6b.Mtx33MultPcs.First() == pM33Mult &&
+                            d6b.ListNodeInsertFrontPc == pLnIf &&
+                            d6b.ListNodeErasePc == pLnEr &&
+                            d6b.PtrArraySetBufferPc == pPasb &&
+                            d6b.AtanIdxCorePc == pAtan &&
+                            d6b.AtanIdxTableAddr == kAtanTable &&
+                            d6b.SinCosIdxPc == pSinCos &&
+                            d6b.SinCosTableAddr == kSinCosTable,
+                        "discover Wave 6B matrix, list, array, and math routines");
+
+                // MTX33Copy (single-page + cross-page + forward overlap).
+                for (const uint32_t srcOff : {0x5000U, 0x0FE8U}) {
+                    uint32_t srcW[9]{};
+                    for (uint32_t k = 0U; k < 9U; ++k) srcW[k] = 0x40000000U + k * 0x111U;
+                    Require(mem.WriteBytes(kBase + srcOff, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(srcW), sizeof(srcW))),
+                            "write mtx33 src");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    const uint32_t dstAddr = kBase + srcOff + 4U;
+                    s.R[0] = dstAddr; s.R[1] = kBase + srcOff; s.R[14] = kLr;
+                    uint32_t bud = 10U;
+                    const uint64_t fl = callThumbLeaf(&sm3dl_fast_mtx33_copy_entry, gs, s, bud);
+                    uint32_t outW[9]{};
+                    Require(mem.ReadBytes(dstAddr, std::span<uint8_t>(
+                                reinterpret_cast<uint8_t*>(outW), sizeof(outW))),
+                            "read mtx33 dst");
+                    bool eq = true;
+                    for (uint32_t k = 0U; k < 9U; ++k) eq = eq && (outW[k] == srcW[k]);
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U && eq,
+                            "mtx33_copy overlap-safe");
+                }
+
+                // MTX34FromMtx33AndVec3 (single-page + cross-page + alias out == m33).
+                for (const uint32_t mOff : {0x5060U, 0x0FE0U}) {
+                    const float m33[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+                    const float v3[3] = {10, 20, 30};
+                    const uint32_t vAddr = kBase + 0x50B0U;
+                    Require(mem.WriteBytes(kBase + mOff, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(m33), sizeof(m33))) &&
+                                mem.WriteBytes(vAddr, std::span<const uint8_t>(
+                                    reinterpret_cast<const uint8_t*>(v3), sizeof(v3))),
+                            "write mtx34_from");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    s.R[0] = kBase + mOff; s.R[1] = kBase + mOff; s.R[2] = vAddr; s.R[14] = kLr;
+                    uint32_t bud = 10U;
+                    const uint64_t fl = callThumbLeaf(&sm3dl_fast_mtx34_from_m33_v3_entry, gs, s, bud);
+                    float out[12]{};
+                    Require(mem.ReadBytes(kBase + mOff, std::span<uint8_t>(
+                                reinterpret_cast<uint8_t*>(out), sizeof(out))),
+                            "read mtx34_from");
+                    const float exp[12] = {1, 2, 3, 10, 4, 5, 6, 20, 7, 8, 9, 30};
+                    bool eq = true;
+                    for (uint32_t k = 0U; k < 12U; ++k) eq = eq && (out[k] == exp[k]);
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U && eq,
+                            "mtx34_from_m33_v3 alias");
+                }
+
+                // MTX33Mult (asymmetric 3x3, single-page + cross-page + alias out == a).
+                for (const uint32_t aOff : {0x5100U, 0x0FE8U}) {
+                    const float a[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+                    const float b[9] = {9, 8, 7, 6, 5, 4, 3, 2, 1};
+                    const uint32_t bAddr = kBase + 0x5140U;
+                    Require(mem.WriteBytes(kBase + aOff, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(a), sizeof(a))) &&
+                                mem.WriteBytes(bAddr, std::span<const uint8_t>(
+                                    reinterpret_cast<const uint8_t*>(b), sizeof(b))),
+                            "write mtx33_mult");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    s.R[0] = kBase + aOff; s.R[1] = kBase + aOff; s.R[2] = bAddr; s.R[14] = kLr;
+                    uint32_t bud = 10U;
+                    const uint64_t fl = callThumbLeaf(&sm3dl_fast_mtx33_mult_entry, gs, s, bud);
+                    float out[9]{};
+                    Require(mem.ReadBytes(kBase + aOff, std::span<uint8_t>(
+                                reinterpret_cast<uint8_t*>(out), sizeof(out))),
+                            "read mtx33_mult");
+                    const float exp[9] = {30, 24, 18, 84, 69, 54, 138, 114, 90};
+                    bool eq = true;
+                    for (uint32_t k = 0U; k < 9U; ++k) eq = eq && (out[k] == exp[k]);
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U && eq,
+                            "mtx33_mult values");
+                }
+
+                // ListNode insertFront + erase across distinct pages.
+                {
+                    const uint32_t nA = kBase + 0x5180U;
+                    const uint32_t nB = kBase + 0x6180U; // different page
+                    const uint32_t nC = kBase + 0x51A0U;
+                    const uint32_t zeros[2] = {0U, 0U};
+                    Require(mem.WriteBytes(nA, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(zeros), 8U)) &&
+                                mem.WriteBytes(nB, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(zeros), 8U)) &&
+                                mem.WriteBytes(nC, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(zeros), 8U)),
+                            "init list nodes");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    uint32_t bud = 20U;
+                    // Insert B in front of C -> B <-> C
+                    s.R[0] = nC; s.R[1] = nB; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_list_node_insert_front_entry, gs, s, bud);
+                    // Insert A in front of B -> A <-> B <-> C
+                    s.R[0] = nB; s.R[1] = nA; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_list_node_insert_front_entry, gs, s, bud);
+                    uint32_t aP = 0, aN = 0, bP = 0, bN = 0, cP = 0, cN = 0;
+                    Require(mem.ReadFast<uint32_t>(nA, &aP) && mem.ReadFast<uint32_t>(nA + 4U, &aN) &&
+                                mem.ReadFast<uint32_t>(nB, &bP) && mem.ReadFast<uint32_t>(nB + 4U, &bN) &&
+                                mem.ReadFast<uint32_t>(nC, &cP) && mem.ReadFast<uint32_t>(nC + 4U, &cN),
+                            "read list after insert");
+                    Require(aP == 0U && aN == nB && bP == nA && bN == nC && cP == nB && cN == 0U,
+                            "list insertFront topology");
+                    // Erase middle B -> A <-> C, B cleared
+                    s.R[0] = nB; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_list_node_erase_entry, gs, s, bud);
+                    Require(mem.ReadFast<uint32_t>(nA + 4U, &aN) &&
+                                mem.ReadFast<uint32_t>(nB, &bP) && mem.ReadFast<uint32_t>(nB + 4U, &bN) &&
+                                mem.ReadFast<uint32_t>(nC, &cP),
+                            "read list after erase");
+                    Require(aN == nC && cP == nA && bP == 0U && bN == 0U, "list erase middle");
+                }
+
+                // PtrArray setBuffer (max<=0 no-op, buf=0 no-op, valid write).
+                {
+                    const uint32_t arr = kBase + 0x51C0U;
+                    const uint32_t sentinel[3] = {7U, 8U, 9U};
+                    Require(mem.WriteBytes(arr, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(sentinel), sizeof(sentinel))),
+                            "init ptr_arr");
+                    sm3dl::recomp::a32::GuestState gs{};
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    uint32_t bud = 10U;
+                    s.R[0] = arr; s.R[1] = 0xFFFFFFFFU; s.R[2] = kBase; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_ptr_array_set_buffer_entry, gs, s, bud);
+                    uint32_t w[3]{};
+                    Require(mem.ReadBytes(arr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(w), 12U)) &&
+                                w[0] == 7U && w[1] == 8U && w[2] == 9U,
+                            "ptr_arr negative max noop");
+                    s.R[0] = arr; s.R[1] = 16U; s.R[2] = 0U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_ptr_array_set_buffer_entry, gs, s, bud);
+                    Require(mem.ReadBytes(arr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(w), 12U)) &&
+                                w[0] == 7U,
+                            "ptr_arr null buf noop");
+                    s.R[0] = arr; s.R[1] = 32U; s.R[2] = kBase + 0x100U; s.R[14] = kLr;
+                    (void)callThumbLeaf(&sm3dl_fast_ptr_array_set_buffer_entry, gs, s, bud);
+                    Require(mem.ReadBytes(arr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(w), 12U)) &&
+                                w[0] == 0U && w[1] == 32U && w[2] == kBase + 0x100U,
+                            "ptr_arr setBuffer valid");
+                }
+
+                // AtanIdxCore + SinCosIdx.
+                {
+                    struct AtanEntry { uint32_t Base; float Delta; };
+                    const AtanEntry atanRows[3] = {
+                        {1000U, 100.0F},
+                        {1100U, 200.0F},
+                        {1300U, 400.0F},
+                    };
+                    Require(mem.WriteBytes(kAtanTable, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(atanRows), sizeof(atanRows))),
+                            "write atan table");
+                    const float scRows[4] = {0.25F, 0.5F, 0.75F, -0.25F};
+                    // Put entry at index 2 (angle >> 24 == 2) -> offset 32.
+                    Require(mem.WriteBytes(kSinCosTable + 32U, std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(scRows), sizeof(scRows))),
+                            "write sincos table");
+                    Sm3dlNativeGame::SetCtrFastMathTables({kAtanTable, kSinCosTable});
+
+                    sm3dl::recomp::a32::GuestState gs{};
+                    const float xVal = 1.5F / 128.0F; // idx=1, frac=0.5 -> 1100 + 200*0.5 = 1200
+                    std::memcpy(&gs.vfp[0], &xVal, sizeof(float));
+                    Sm3dlNativeGame::Sm3dlAotArchitecturalState s(gs);
+                    s.R[14] = kLr;
+                    uint32_t bud = 10U;
+                    uint64_t fl = callThumbLeaf(&sm3dl_fast_atan_idx_core_entry, gs, s, bud);
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && s.R[0] == 1200U,
+                            "atan_idx_core fast");
+
+                    // SinCosIdx: same-page AND cross-page output pointers.
+                    for (const uint32_t cosAddr : {kBase + 0x51F4U, kBase + 0x61F4U}) {
+                        const uint32_t sinAddr = kBase + 0x51F0U;
+                        // angle: idx=2, low=0x800000 -> frac = 0.5 -> sin=0.5, cos=0.625
+                        s.R[0] = sinAddr; s.R[1] = cosAddr; s.R[2] = 0x02800000U; s.R[14] = kLr;
+                        fl = callThumbLeaf(&sm3dl_fast_sincos_idx_entry, gs, s, bud);
+                        float sOut = 0.0F, cOut = 0.0F;
+                        Require(mem.ReadBytes(sinAddr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(&sOut), 4U)) &&
+                                    mem.ReadBytes(cosAddr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(&cOut), 4U)),
+                                "read sincos out");
+                        Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr &&
+                                    sOut == 0.5F && cOut == 0.625F,
+                                "sincos_idx values");
+                    }
+                    Sm3dlNativeGame::SetCtrFastMathTables({});
+                }
+            }
         }
     }
 #endif

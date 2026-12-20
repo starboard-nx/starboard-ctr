@@ -13,6 +13,13 @@ struct Sm3dlAsmRead64Result {
 };
 static_assert(sizeof(Sm3dlAsmRead64Result) == 16U);
 
+struct CtrFastMathTables {
+    uint32_t AtanIdxTableAddr = 0U;
+    uint32_t SinCosTableAddr = 0U;
+};
+void SetCtrFastMathTables(const CtrFastMathTables& tables) noexcept;
+CtrFastMathTables GetCtrFastMathTables() noexcept;
+
 } // namespace Sm3dlNativeGame
 
 extern "C" {
@@ -235,6 +242,31 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_thumb_wcslen_fast_c(
 Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_thumb_wcsncmp_fast_c(
     Sm3dlNativeGame::Sm3dlWholeAotContext* context,
     Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_mtx33_copy_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_mtx34_from_m33_v3_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_mtx33_mult_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_list_node_insert_front_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_list_node_erase_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_ptr_array_set_buffer_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_atan_idx_core_fast_c(
+    sm3dl::recomp::a32::GuestState* guest,
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_sincos_idx_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
 
 #if defined(__aarch64__) && defined(__ELF__)
 void sm3dl_fast_yaz0_decomp_entry() noexcept;
@@ -285,6 +317,14 @@ void sm3dl_fast_thumb_ptr_null_or_zero_entry() noexcept;
 void sm3dl_fast_thumb_memcmp_entry() noexcept;
 void sm3dl_fast_thumb_wcslen_entry() noexcept;
 void sm3dl_fast_thumb_wcsncmp_entry() noexcept;
+void sm3dl_fast_mtx33_copy_entry() noexcept;
+void sm3dl_fast_mtx34_from_m33_v3_entry() noexcept;
+void sm3dl_fast_mtx33_mult_entry() noexcept;
+void sm3dl_fast_list_node_insert_front_entry() noexcept;
+void sm3dl_fast_list_node_erase_entry() noexcept;
+void sm3dl_fast_ptr_array_set_buffer_entry() noexcept;
+void sm3dl_fast_atan_idx_core_entry() noexcept;
+void sm3dl_fast_sincos_idx_entry() noexcept;
 #endif
 
 } // extern "C"

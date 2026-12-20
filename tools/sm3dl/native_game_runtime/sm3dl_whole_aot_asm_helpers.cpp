@@ -2210,7 +2210,151 @@ Sm3dlWholeAotFlow sm3dl_native_thumb_wcsncmp_fast_c(
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
+__attribute__((used, visibility("hidden"))) uint32_t gSm3dlFastAtanIdxTableAddr = 0U;
+__attribute__((used, visibility("hidden"))) uint32_t gSm3dlFastSinCosTableAddr = 0U;
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_mtx33_copy_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastMtx33Copy(context->Memory, state->R[0], state->R[1],
+                                 faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_mtx34_from_m33_v3_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastMtx34FromMtx33Vec3(context->Memory, state->R[0],
+                                          state->R[1], state->R[2],
+                                          faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_mtx33_mult_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastMtx33Mult(context->Memory, state->R[0], state->R[1],
+                                 state->R[2], faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_list_node_insert_front_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastListNodeInsertFront(context->Memory, state->R[0],
+                                           state->R[1], faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_list_node_erase_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastListNodeErase(context->Memory, state->R[0],
+                                     faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_ptr_array_set_buffer_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastPtrArraySetBuffer(context->Memory, state->R[0],
+                                         state->R[1], state->R[2],
+                                         faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_atan_idx_core_fast_c(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (guest == nullptr || context == nullptr || state == nullptr ||
+        gSm3dlFastAtanIdxTableAddr == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t angle = 0U;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastAtanIdxCore(context->Memory, gSm3dlFastAtanIdxTableAddr,
+                                   guest->vfp[0], angle, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = angle;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_sincos_idx_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr ||
+        gSm3dlFastSinCosTableAddr == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastSinCosIdx(context->Memory, gSm3dlFastSinCosTableAddr,
+                                 state->R[0], state->R[1], state->R[2],
+                                 faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
 } // extern "C"
+
+namespace Sm3dlNativeGame {
+
+void SetCtrFastMathTables(const CtrFastMathTables& tables) noexcept {
+    gSm3dlFastAtanIdxTableAddr = tables.AtanIdxTableAddr;
+    gSm3dlFastSinCosTableAddr = tables.SinCosTableAddr;
+}
+
+CtrFastMathTables GetCtrFastMathTables() noexcept {
+    return {gSm3dlFastAtanIdxTableAddr, gSm3dlFastSinCosTableAddr};
+}
+
+} // namespace Sm3dlNativeGame
 
 #if defined(__aarch64__) && defined(__ELF__)
 // Fast-ABI trampolines invoked from validated load-time patches placed right
@@ -4281,5 +4425,470 @@ __asm__(
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Ltwncmp_slow, sm3dl_native_thumb_wcsncmp_fast_c\n"
     ".size sm3dl_fast_thumb_wcsncmp_entry, .-sm3dl_fast_thumb_wcsncmp_entry\n"
+    // Pure-leaf single-page MTX33Copy (36 bytes, overlap-safe).
+    ".balign 16\n"
+    ".global sm3dl_fast_mtx33_copy_entry\n"
+    ".type sm3dl_fast_mtx33_copy_entry, %function\n"
+    "sm3dl_fast_mtx33_copy_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  cmp  w8, w9\n"
+    "  b.eq .Lfast_libc_leaf_ret\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4060\n"
+    "  b.hi .Lm33c_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4060\n"
+    "  b.hi .Lm33c_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm33c_slow\n"
+    "  add  x15, x15, x9\n"
+    "  lsr  x13, x8, #20\n"
+    "  ldr  x14, [x22, x13, lsl #3]\n"
+    "  cbz  x14, .Lm33c_slow\n"
+    "  ubfx x13, x8, #12, #8\n"
+    "  add  x14, x14, x13, lsl #5\n"
+    "  ldr  x13, [x14, #8]\n"
+    "  cbz  x13, .Lm33c_slow\n"
+    "  add  x8, x13, x11\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  adds x13, x3, #1\n"
+    "  b.eq .Lm33c_slow\n"
+    "  ldp  q0, q1, [x15]\n"
+    "  ldr  w10, [x15, #32]\n"
+    "  stp  q0, q1, [x8]\n"
+    "  str  w10, [x8, #32]\n"
+    "  mov  x3, x13\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lm33c_slow, sm3dl_native_mtx33_copy_fast_c\n"
+    ".size sm3dl_fast_mtx33_copy_entry, .-sm3dl_fast_mtx33_copy_entry\n"
+    // Pure-leaf single-page MTX34FromMtx33AndVec3 (R[0]=out, R[1]=m33, R[2]=v3, overlap-safe).
+    ".balign 16\n"
+    ".global sm3dl_fast_mtx34_from_m33_v3_entry\n"
+    ".type sm3dl_fast_mtx34_from_m33_v3_entry, %function\n"
+    "sm3dl_fast_mtx34_from_m33_v3_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4048\n"
+    "  b.hi .Lm34f_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4060\n"
+    "  b.hi .Lm34f_slow\n"
+    "  and  w12, w10, #4095\n"
+    "  cmp  w12, #4084\n"
+    "  b.hi .Lm34f_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm34f_slow\n"
+    "  add  x12, x15, x9\n"
+    "  lsr  x15, x10, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm34f_slow\n"
+    "  add  x15, x15, x10\n"
+    "  lsr  x13, x8, #20\n"
+    "  ldr  x14, [x22, x13, lsl #3]\n"
+    "  cbz  x14, .Lm34f_slow\n"
+    "  ubfx x13, x8, #12, #8\n"
+    "  add  x14, x14, x13, lsl #5\n"
+    "  ldr  x13, [x14, #8]\n"
+    "  cbz  x13, .Lm34f_slow\n"
+    "  add  x8, x13, x11\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  adds x13, x3, #1\n"
+    "  b.eq .Lm34f_slow\n"
+    "  ldp  s0, s1, [x12]\n"
+    "  ldp  s2, s3, [x12, #8]\n"
+    "  ldp  s4, s5, [x12, #16]\n"
+    "  ldp  s6, s7, [x12, #24]\n"
+    "  ldr  s16, [x12, #32]\n"
+    "  ldp  s17, s18, [x15]\n"
+    "  ldr  s19, [x15, #8]\n"
+    "  stp  s0, s1, [x8]\n"
+    "  stp  s2, s17, [x8, #8]\n"
+    "  stp  s3, s4, [x8, #16]\n"
+    "  stp  s5, s18, [x8, #24]\n"
+    "  stp  s6, s7, [x8, #32]\n"
+    "  stp  s16, s19, [x8, #40]\n"
+    "  mov  x3, x13\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lm34f_slow, sm3dl_native_mtx34_from_m33_v3_fast_c\n"
+    ".size sm3dl_fast_mtx34_from_m33_v3_entry, .-sm3dl_fast_mtx34_from_m33_v3_entry\n"
+    // Pure-leaf single-page MTX33Mult (R[0]=out, R[1]=a, R[2]=b, non-fused, overlap-safe).
+    ".balign 16\n"
+    ".global sm3dl_fast_mtx33_mult_entry\n"
+    ".type sm3dl_fast_mtx33_mult_entry, %function\n"
+    "sm3dl_fast_mtx33_mult_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4060\n"
+    "  b.hi .Lm33m_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4060\n"
+    "  b.hi .Lm33m_slow\n"
+    "  and  w12, w10, #4095\n"
+    "  cmp  w12, #4060\n"
+    "  b.hi .Lm33m_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x9, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm33m_slow\n"
+    "  add  x12, x15, x9\n"
+    "  lsr  x15, x10, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Lm33m_slow\n"
+    "  add  x15, x15, x10\n"
+    "  lsr  x13, x8, #20\n"
+    "  ldr  x14, [x22, x13, lsl #3]\n"
+    "  cbz  x14, .Lm33m_slow\n"
+    "  ubfx x13, x8, #12, #8\n"
+    "  add  x14, x14, x13, lsl #5\n"
+    "  ldr  x13, [x14, #8]\n"
+    "  cbz  x13, .Lm33m_slow\n"
+    "  add  x8, x13, x11\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  adds x13, x3, #1\n"
+    "  b.eq .Lm33m_slow\n"
+    "  ldr  d0, [x15]\n"
+    "  ldr  s6, [x15, #8]\n"
+    "  ins  v0.s[2], v6.s[0]\n"
+    "  ldr  d1, [x15, #12]\n"
+    "  ldr  s6, [x15, #20]\n"
+    "  ins  v1.s[2], v6.s[0]\n"
+    "  ldr  d2, [x15, #24]\n"
+    "  ldr  s6, [x15, #32]\n"
+    "  ins  v2.s[2], v6.s[0]\n"
+    "  ldr  d3, [x12]\n"
+    "  ldr  s6, [x12, #8]\n"
+    "  ins  v3.s[2], v6.s[0]\n"
+    "  ldr  d4, [x12, #12]\n"
+    "  ldr  s6, [x12, #20]\n"
+    "  ins  v4.s[2], v6.s[0]\n"
+    "  ldr  d5, [x12, #24]\n"
+    "  ldr  s6, [x12, #32]\n"
+    "  ins  v5.s[2], v6.s[0]\n"
+    "  fmul v16.4s, v0.4s, v3.s[0]\n"
+    "  fmul v6.4s, v1.4s, v3.s[1]\n"
+    "  fadd v16.4s, v16.4s, v6.4s\n"
+    "  fmul v7.4s, v2.4s, v3.s[2]\n"
+    "  fadd v16.4s, v16.4s, v7.4s\n"
+    "  fmul v17.4s, v0.4s, v4.s[0]\n"
+    "  fmul v6.4s, v1.4s, v4.s[1]\n"
+    "  fadd v17.4s, v17.4s, v6.4s\n"
+    "  fmul v7.4s, v2.4s, v4.s[2]\n"
+    "  fadd v17.4s, v17.4s, v7.4s\n"
+    "  fmul v18.4s, v0.4s, v5.s[0]\n"
+    "  fmul v6.4s, v1.4s, v5.s[1]\n"
+    "  fadd v18.4s, v18.4s, v6.4s\n"
+    "  fmul v7.4s, v2.4s, v5.s[2]\n"
+    "  fadd v18.4s, v18.4s, v7.4s\n"
+    "  str  d16, [x8]\n"
+    "  mov  w15, v16.s[2]\n"
+    "  str  w15, [x8, #8]\n"
+    "  str  d17, [x8, #12]\n"
+    "  mov  w15, v17.s[2]\n"
+    "  str  w15, [x8, #20]\n"
+    "  str  d18, [x8, #24]\n"
+    "  mov  w15, v18.s[2]\n"
+    "  str  w15, [x8, #32]\n"
+    "  mov  x3, x13\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lm33m_slow, sm3dl_native_mtx33_mult_fast_c\n"
+    ".size sm3dl_fast_mtx33_mult_entry, .-sm3dl_fast_mtx33_mult_entry\n"
+    // Pure-leaf intrusive doubly-linked list insertFront (R[0]=this, R[1]=node).
+    ".balign 16\n"
+    ".global sm3dl_fast_list_node_insert_front_entry\n"
+    ".type sm3dl_fast_list_node_insert_front_entry, %function\n"
+    "sm3dl_fast_list_node_insert_front_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  orr  w10, w8, w9\n"
+    "  tst  w10, #3\n"
+    "  b.ne .Llnif_slow\n"
+    "  and  w10, w8, #4095\n"
+    "  and  w11, w9, #4095\n"
+    "  cmp  w11, #4088\n"
+    "  b.hi .Llnif_slow\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Llnif_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Llnif_slow\n"
+    "  add  x10, x15, x10\n"
+    "  lsr  x15, x9, #20\n"
+    "  ldr  x13, [x22, x15, lsl #3]\n"
+    "  cbz  x13, .Llnif_slow\n"
+    "  ubfx x15, x9, #12, #8\n"
+    "  add  x13, x13, x15, lsl #5\n"
+    "  ldr  x15, [x13, #8]\n"
+    "  cbz  x15, .Llnif_slow\n"
+    "  add  x11, x15, x11\n"
+    "  ldr  w12, [x10]\n"
+    "  cbz  w12, .Llnif_noprev\n"
+    "  tst  w12, #3\n"
+    "  b.ne .Llnif_slow\n"
+    "  and  w17, w12, #4095\n"
+    "  cmp  w17, #4088\n"
+    "  b.hi .Llnif_slow\n"
+    "  lsr  x15, x12, #20\n"
+    "  ldr  x16, [x22, x15, lsl #3]\n"
+    "  cbz  x16, .Llnif_slow\n"
+    "  ubfx x15, x12, #12, #8\n"
+    "  add  x16, x16, x15, lsl #5\n"
+    "  ldr  x15, [x16, #8]\n"
+    "  cbz  x15, .Llnif_slow\n"
+    "  add  x17, x15, x17\n"
+    ".Llnif_noprev:\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Llnif_slow\n"
+    "  str  w9, [x10]\n"
+    "  str  w8, [x11, #4]\n"
+    "  str  w12, [x11]\n"
+    "  str  x15, [x14, #16]\n"
+    "  str  x15, [x13, #16]\n"
+    "  cbz  w12, .Llnif_done\n"
+    "  str  w9, [x17, #4]\n"
+    "  str  x15, [x16, #16]\n"
+    ".Llnif_done:\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Llnif_slow, sm3dl_native_list_node_insert_front_fast_c\n"
+    ".size sm3dl_fast_list_node_insert_front_entry, .-sm3dl_fast_list_node_insert_front_entry\n"
+    // Pure-leaf intrusive doubly-linked list erase (R[0]=this).
+    ".balign 16\n"
+    ".global sm3dl_fast_list_node_erase_entry\n"
+    ".type sm3dl_fast_list_node_erase_entry, %function\n"
+    "sm3dl_fast_list_node_erase_entry:\n"
+    "  ldr  w8, [x21]\n"
+    "  tst  w8, #3\n"
+    "  b.ne .Llner_slow\n"
+    "  and  w10, w8, #4095\n"
+    "  cmp  w10, #4088\n"
+    "  b.hi .Llner_slow\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Llner_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Llner_slow\n"
+    "  add  x10, x15, x10\n"
+    "  ldp  w9, w11, [x10]\n"
+    "  cmp  w9, w8\n"
+    "  b.eq .Llner_slow\n"
+    "  cmp  w11, w8\n"
+    "  b.eq .Llner_slow\n"
+    "  cbz  w9, .Llner_check_next\n"
+    "  tst  w9, #3\n"
+    "  b.ne .Llner_slow\n"
+    "  and  w12, w9, #4095\n"
+    "  cmp  w12, #4088\n"
+    "  b.hi .Llner_slow\n"
+    "  lsr  x15, x9, #20\n"
+    "  ldr  x13, [x22, x15, lsl #3]\n"
+    "  cbz  x13, .Llner_slow\n"
+    "  ubfx x15, x9, #12, #8\n"
+    "  add  x13, x13, x15, lsl #5\n"
+    "  ldr  x15, [x13, #8]\n"
+    "  cbz  x15, .Llner_slow\n"
+    "  add  x12, x15, x12\n"
+    ".Llner_check_next:\n"
+    "  cbz  w11, .Llner_write\n"
+    "  tst  w11, #3\n"
+    "  b.ne .Llner_slow\n"
+    "  and  w17, w11, #4095\n"
+    "  cmp  w17, #4088\n"
+    "  b.hi .Llner_slow\n"
+    "  lsr  x15, x11, #20\n"
+    "  ldr  x16, [x22, x15, lsl #3]\n"
+    "  cbz  x16, .Llner_slow\n"
+    "  ubfx x15, x11, #12, #8\n"
+    "  add  x16, x16, x15, lsl #5\n"
+    "  ldr  x15, [x16, #8]\n"
+    "  cbz  x15, .Llner_slow\n"
+    "  add  x17, x15, x17\n"
+    ".Llner_write:\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Llner_slow\n"
+    "  cbz  w9, .Llner_skip_prev\n"
+    "  str  w11, [x12, #4]\n"
+    "  str  x15, [x13, #16]\n"
+    ".Llner_skip_prev:\n"
+    "  cbz  w11, .Llner_skip_next\n"
+    "  str  w9, [x17]\n"
+    "  str  x15, [x16, #16]\n"
+    ".Llner_skip_next:\n"
+    "  stp  wzr, wzr, [x10]\n"
+    "  str  x15, [x14, #16]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Llner_slow, sm3dl_native_list_node_erase_fast_c\n"
+    ".size sm3dl_fast_list_node_erase_entry, .-sm3dl_fast_list_node_erase_entry\n"
+    // Pure-leaf pointer-array setBuffer (R[0]=this, R[1]=max, R[2]=buf).
+    ".balign 16\n"
+    ".global sm3dl_fast_ptr_array_set_buffer_entry\n"
+    ".type sm3dl_fast_ptr_array_set_buffer_entry, %function\n"
+    "sm3dl_fast_ptr_array_set_buffer_entry:\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  cmp  w9, #0\n"
+    "  b.le .Lfast_libc_leaf_ret\n"
+    "  cbz  w10, .Lfast_libc_leaf_ret\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4084\n"
+    "  b.hi .Lpasb_slow\n"
+    "  lsr  x15, x8, #20\n"
+    "  ldr  x14, [x22, x15, lsl #3]\n"
+    "  cbz  x14, .Lpasb_slow\n"
+    "  ubfx x15, x8, #12, #8\n"
+    "  add  x14, x14, x15, lsl #5\n"
+    "  ldr  x15, [x14, #8]\n"
+    "  cbz  x15, .Lpasb_slow\n"
+    "  add  x11, x15, x11\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  adds x15, x3, #1\n"
+    "  b.eq .Lpasb_slow\n"
+    "  stp  wzr, w9, [x11]\n"
+    "  str  w10, [x11, #8]\n"
+    "  mov  x3, x15\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lpasb_slow, sm3dl_native_ptr_array_set_buffer_fast_c\n"
+    ".size sm3dl_fast_ptr_array_set_buffer_entry, .-sm3dl_fast_ptr_array_set_buffer_entry\n"
+    // Pure-leaf CTR math atan table lookup (guest.vfp[0]=x -> R[0]=angle, read-only).
+    ".balign 16\n"
+    ".global sm3dl_fast_atan_idx_core_entry\n"
+    ".type sm3dl_fast_atan_idx_core_entry, %function\n"
+    "sm3dl_fast_atan_idx_core_entry:\n"
+    "  adrp x14, gSm3dlFastAtanIdxTableAddr\n"
+    "  ldr  w14, [x14, :lo12:gSm3dlFastAtanIdxTableAddr]\n"
+    "  cbz  w14, .Latan_slow\n"
+    "  ldr  s0, [x23, #76]\n"
+    "  movz w11, #0x4300, lsl #16\n"
+    "  fmov s1, w11\n"
+    "  fmul s1, s0, s1\n"
+    "  fcvtzu w9, s1\n"
+    "  add  w8, w14, w9, lsl #3\n"
+    "  and  w11, w8, #4095\n"
+    "  cmp  w11, #4088\n"
+    "  b.hi .Latan_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x15, x8, #12\n"
+    "  ldr  x15, [x16, x15, lsl #3]\n"
+    "  cbz  x15, .Latan_slow\n"
+    "  add  x15, x15, x8\n"
+    "  ldr  w10, [x15]\n"
+    "  ldr  s2, [x15, #4]\n"
+    "  ucvtf s0, w9\n"
+    "  fsub s0, s1, s0\n"
+    "  fmul s0, s2, s0\n"
+    "  fcvtzs w11, s0\n"
+    "  add  w10, w10, w11\n"
+    "  str  w10, [x21]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    ".Latan_slow:\n"
+    "  stp  x29, x30, [sp, #-32]!\n"
+    "  mov  x29, sp\n"
+    "  str  x4, [sp, #16]\n"
+    "  mov  x0, x23\n"
+    "  mov  x1, x20\n"
+    "  mov  x2, x21\n"
+    "  bl   sm3dl_native_atan_idx_core_fast_c\n"
+    "  ldr  x4, [sp, #16]\n"
+    "  cbz  w4, 96f\n"
+    "  sub  w4, w4, #1\n"
+    "96:\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp  x29, x30, [sp], #32\n"
+    "  ret\n"
+    ".size sm3dl_fast_atan_idx_core_entry, .-sm3dl_fast_atan_idx_core_entry\n"
+    // Pure-leaf CTR math SinCosIdx (R[0]=outSin, R[1]=outCos, R[2]=angle, non-fused).
+    ".balign 16\n"
+    ".global sm3dl_fast_sincos_idx_entry\n"
+    ".type sm3dl_fast_sincos_idx_entry, %function\n"
+    "sm3dl_fast_sincos_idx_entry:\n"
+    "  adrp x14, gSm3dlFastSinCosTableAddr\n"
+    "  ldr  w14, [x14, :lo12:gSm3dlFastSinCosTableAddr]\n"
+    "  cbz  w14, .Lsincos_slow\n"
+    "  ldp  w8, w9, [x21]\n"
+    "  ldr  w10, [x21, #8]\n"
+    "  and  w12, w8, #4095\n"
+    "  cmp  w12, #4092\n"
+    "  b.hi .Lsincos_slow\n"
+    "  and  w11, w9, #4095\n"
+    "  cmp  w11, #4092\n"
+    "  b.hi .Lsincos_slow\n"
+    "  lsr  w15, w10, #24\n"
+    "  add  w15, w14, w15, lsl #4\n"
+    "  and  w16, w15, #4095\n"
+    "  cmp  w16, #4080\n"
+    "  b.hi .Lsincos_slow\n"
+    "  ldur x16, [x22, #-8]\n"
+    "  lsr  x17, x15, #12\n"
+    "  ldr  x17, [x16, x17, lsl #3]\n"
+    "  cbz  x17, .Lsincos_slow\n"
+    "  add  x15, x17, x15\n"
+    "  lsr  x17, x8, #20\n"
+    "  ldr  x14, [x22, x17, lsl #3]\n"
+    "  cbz  x14, .Lsincos_slow\n"
+    "  ubfx x17, x8, #12, #8\n"
+    "  add  x14, x14, x17, lsl #5\n"
+    "  ldr  x17, [x14, #8]\n"
+    "  cbz  x17, .Lsincos_slow\n"
+    "  add  x12, x17, x12\n"
+    "  eor  w16, w8, w9\n"
+    "  lsr  w16, w16, #12\n"
+    "  cbnz w16, .Lsincos_diff_page\n"
+    "  mov  x13, x14\n"
+    "  add  x11, x17, x11\n"
+    "  b    .Lsincos_compute\n"
+    ".Lsincos_diff_page:\n"
+    "  lsr  x17, x9, #20\n"
+    "  ldr  x13, [x22, x17, lsl #3]\n"
+    "  cbz  x13, .Lsincos_slow\n"
+    "  ubfx x17, x9, #12, #8\n"
+    "  add  x13, x13, x17, lsl #5\n"
+    "  ldr  x17, [x13, #8]\n"
+    "  cbz  x17, .Lsincos_slow\n"
+    "  add  x11, x17, x11\n"
+    ".Lsincos_compute:\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  adds x16, x3, #1\n"
+    "  b.eq .Lsincos_slow\n"
+    "  ldp  s0, s1, [x15]\n"
+    "  ldp  s2, s3, [x15, #8]\n"
+    "  and  w17, w10, #0x00FFFFFF\n"
+    "  ucvtf s4, w17\n"
+    "  movz w17, #0x3380, lsl #16\n"
+    "  fmov s5, w17\n"
+    "  fmul s4, s4, s5\n"
+    "  fmul s1, s1, s4\n"
+    "  fadd s0, s0, s1\n"
+    "  fmul s3, s3, s4\n"
+    "  fadd s2, s2, s3\n"
+    "  str  s0, [x12]\n"
+    "  str  s2, [x11]\n"
+    "  mov  x3, x16\n"
+    "  stur x3, [x22, #-32]\n"
+    "  str  x3, [x14, #16]\n"
+    "  str  x3, [x13, #16]\n"
+    "  b    .Lfast_libc_leaf_ret\n"
+    "SM3DL_FAST_SLOW_TRAMP .Lsincos_slow, sm3dl_native_sincos_idx_fast_c\n"
+    ".size sm3dl_fast_sincos_idx_entry, .-sm3dl_fast_sincos_idx_entry\n"
 );
 #endif

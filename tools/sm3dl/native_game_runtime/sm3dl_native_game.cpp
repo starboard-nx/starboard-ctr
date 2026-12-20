@@ -713,7 +713,10 @@ int main(int argc, char** argv) {
                                     addList(libcFns.Mtx33MultVecPcs, &sm3dl_fast_mtx33_mult_vec_entry, "mtx33_mult_vec");
                                     addList(libcFns.Mtx34MultVecSrPcs, &sm3dl_fast_mtx34_mult_vec_sr_entry, "mtx34_mult_vec_sr");
                                     addList(libcFns.Mtx34MultPcs, &sm3dl_fast_mtx34_mult_entry, "mtx34_mult");
+                                    addList(libcFns.Mtx33MultPcs, &sm3dl_fast_mtx33_mult_entry, "mtx33_mult");
                                     addList(libcFns.Mtx34CopyPcs, &sm3dl_fast_mtx34_copy_entry, "mtx34_copy");
+                                    addList(libcFns.Mtx33CopyPcs, &sm3dl_fast_mtx33_copy_entry, "mtx33_copy");
+                                    addList(libcFns.Mtx34FromMtx33Vec3Pcs, &sm3dl_fast_mtx34_from_m33_v3_entry, "mtx34_from_m33v3");
                                     addList(libcFns.Mtx44CopyPcs, &sm3dl_fast_mtx44_copy_entry, "mtx44_copy");
                                     addList(libcFns.SetMtx34Pcs, &sm3dl_fast_set_mtx34_entry, "set_mtx34");
                                     addList(libcFns.SetMtx44Pcs, &sm3dl_fast_set_mtx44_entry, "set_mtx44");
@@ -721,6 +724,15 @@ int main(int argc, char** argv) {
                                     addList(libcFns.GrMakeJumpCmdPcs, &sm3dl_fast_gr_make_jump_entry, "gr_jmp");
                                     addList(libcFns.GrJumpHelperPutPcs, &sm3dl_fast_gr_jump_helper_put_entry, "gr_put");
                                     addList(libcFns.GrUniformMakeLoadCmdPcs, &sm3dl_fast_gr_uniform_load_entry, "gr_uni");
+                                    addEntry(libcFns.ListNodeInsertFrontPc, &sm3dl_fast_list_node_insert_front_entry, "list_ins_front");
+                                    addEntry(libcFns.ListNodeErasePc, &sm3dl_fast_list_node_erase_entry, "list_erase");
+                                    addEntry(libcFns.PtrArraySetBufferPc, &sm3dl_fast_ptr_array_set_buffer_entry, "ptr_arr_setbuf");
+                                    Sm3dlNativeGame::SetCtrFastMathTables({
+                                        libcFns.AtanIdxTableAddr,
+                                        libcFns.SinCosTableAddr,
+                                    });
+                                    addEntry(libcFns.AtanIdxCorePc, &sm3dl_fast_atan_idx_core_entry, "atan_idx_core");
+                                    addEntry(libcFns.SinCosIdxPc, &sm3dl_fast_sincos_idx_entry, "sincos_idx");
                                     Sm3dlNativeGame::SetCtrFastCritSecTargets({
                                         libcFns.CritSecEnterPc,
                                         libcFns.CritSecEnterLockTargetPc,
@@ -760,9 +772,10 @@ int main(int argc, char** argv) {
                                         "strlen=0x%08X strcmp=0x%08X streq=0x%08X rand32=0x%08X "
                                         "phys=0x%08X(%u) v3add=0x%08X v3sub=0x%08X v3mul=0x%08X v3div=0x%08X "
                                         "v3sc=0x%08X v3ds=0x%08X v3ma=0x%08X v3cr=0x%08X v3nm=0x%08X "
-                                        "m34v=0x%08X(%u) m33v=0x%08X m34sr=0x%08X m34m=0x%08X(%u) "
-                                        "m34c=0x%08X(%u) m44c=0x%08X sm34=0x%08X sm44=0x%08X "
+                                        "m34v=0x%08X(%u) m33v=0x%08X m34sr=0x%08X m34m=0x%08X(%u) m33m=0x%08X "
+                                        "m34c=0x%08X(%u) m33c=0x%08X m34f=0x%08X m44c=0x%08X(%u) sm34=0x%08X sm44=0x%08X "
                                         "grpad=0x%08X grjmp=0x%08X grput=0x%08X gruni=0x%08X "
+                                        "lnif=0x%08X lner=0x%08X pasb=0x%08X atan=0x%08X sc=0x%08X "
                                         "csent=0x%08X cs16=0x%08X cslev=0x%08X cxa=0x%08X vct=0x%08X vdt=0x%08X "
                                         "tpnz=0x%08X tmcmp=0x%08X twlen=0x%08X twncmp=0x%08X\n",
                                         libcFns.Count(), libcFns.MemcpyPc, libcFns.MemcpyV6Pc, libcFns.Memcpy4Pc,
@@ -780,11 +793,17 @@ int main(int argc, char** argv) {
                                         libcFns.Mtx34MultVecPcs.First(), libcFns.Mtx34MultVecPcs.Count,
                                         libcFns.Mtx33MultVecPcs.First(), libcFns.Mtx34MultVecSrPcs.First(),
                                         libcFns.Mtx34MultPcs.First(), libcFns.Mtx34MultPcs.Count,
+                                        libcFns.Mtx33MultPcs.First(),
                                         libcFns.Mtx34CopyPcs.First(), libcFns.Mtx34CopyPcs.Count,
-                                        libcFns.Mtx44CopyPcs.First(), libcFns.SetMtx34Pcs.First(),
-                                        libcFns.SetMtx44Pcs.First(), libcFns.GrMakePaddingCmdPcs.First(),
+                                        libcFns.Mtx33CopyPcs.First(), libcFns.Mtx34FromMtx33Vec3Pcs.First(),
+                                        libcFns.Mtx44CopyPcs.First(), libcFns.Mtx44CopyPcs.Count,
+                                        libcFns.SetMtx34Pcs.First(), libcFns.SetMtx44Pcs.First(),
+                                        libcFns.GrMakePaddingCmdPcs.First(),
                                         libcFns.GrMakeJumpCmdPcs.First(), libcFns.GrJumpHelperPutPcs.First(),
                                         libcFns.GrUniformMakeLoadCmdPcs.First(),
+                                        libcFns.ListNodeInsertFrontPc, libcFns.ListNodeErasePc,
+                                        libcFns.PtrArraySetBufferPc, libcFns.AtanIdxCorePc,
+                                        libcFns.SinCosIdxPc,
                                         libcFns.CritSecEnterPc, libcFns.CritSecEnterOffset16Pc,
                                         libcFns.CritSecLeavePc,
                                         libcFns.CxaGuardAcquirePc, libcFns.AeabiVecCtorNoCookieNoDtorPc,
