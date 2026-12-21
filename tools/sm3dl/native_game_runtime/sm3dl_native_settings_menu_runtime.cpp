@@ -1557,7 +1557,9 @@ std::vector<Row> MakeRows() {
         placements.push_back({"fps60", "Display", "Run at 60 FPS (next start)"});
     }
     placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
-    placements.push_back({"distance_fog", "Display", "Show in-game distance fog"});
+    if (titleHooks.ShowDistanceFogSetting) {
+        placements.push_back({"distance_fog", "Display", "Show in-game distance fog"});
+    }
     placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus and HUD artwork"});
     placements.push_back({"hd_textures", "Display", ""});
     if (hasHudOverlay) {

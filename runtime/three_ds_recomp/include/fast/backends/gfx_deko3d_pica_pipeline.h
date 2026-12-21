@@ -613,6 +613,12 @@ struct PicaTransferPlan {
     bool Flip = false;         // scanout reads the image upside down
 };
 
+[[nodiscard]] constexpr bool PicaTransferFlipFromFlags(uint32_t flags) noexcept {
+    const bool inputLinear = (flags & (1U << 1U)) != 0U;
+    const bool dontSwizzle = (flags & (1U << 5U)) != 0U;
+    return (!inputLinear != (inputLinear != dontSwizzle)) ^ ((flags & 1U) != 0U);
+}
+
 // SubmitPicaDisplayTransfer of the GL backend, minus dynamic resolution
 // (scale == allocation scale): the extents of the copy into the display
 // image (keyed by namespace and output address) and the scanout flip.
@@ -695,9 +701,7 @@ struct PicaTransferPlan {
     plan.SourceWidth = std::min<uint32_t>(ScaledExtent(plan.OutputWidth * horizontalSamples, scale), targetWidth);
     const uint32_t availHeight = targetHeight > plan.SourceY ? targetHeight - plan.SourceY : 0U;
     plan.SourceHeight = std::min<uint32_t>(scaledY(plan.OutputHeight * verticalSamples), availHeight);
-    const bool inputLinear = (transfer.Flags & (1U << 1U)) != 0U;
-    const bool dontSwizzle = (transfer.Flags & (1U << 5U)) != 0U;
-    plan.Flip = (!inputLinear != (inputLinear != dontSwizzle)) ^ ((transfer.Flags & 1U) != 0U);
+    plan.Flip = PicaTransferFlipFromFlags(transfer.Flags);
     plan.Valid = plan.SourceWidth > 0U && plan.SourceHeight > 0U;
     return plan;
 }

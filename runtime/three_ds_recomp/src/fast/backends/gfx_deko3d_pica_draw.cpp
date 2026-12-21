@@ -404,6 +404,65 @@ void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
     mDevice.Checkpoint("transfer.cow", snap.Plan.SourceWidth, snap.Plan.SourceHeight);
 }
 
+void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset() {
+    if (!mDeviceReady) {
+        return;
+    }
+    bool recordedAny = false;
+    const auto ensureAndRecord = [&]() {
+        if (!recordedAny) {
+            EnsureFrame();
+            recordedAny = true;
+        }
+    };
+    mTargets.ForEach([&](const PicaColorTargetKey&, PicaTarget& target) {
+        if (target.PendingDirectSnapshot.has_value()) {
+            ensureAndRecord();
+            PreservePicaDirectSnapshot(target);
+        }
+    });
+    const auto snapshotDirect = [&](const LastDirectPrimaryScanout& direct) {
+        if (!direct.Valid || !direct.Plan.Valid) {
+            return;
+        }
+        const auto [key, source] = mTargets.FindColor(
+            direct.TargetNamespace, direct.InputAddress,
+            direct.InputWidth, direct.InputHeight,
+            direct.InputLineOffset, direct.OutputHeight);
+        if (source == nullptr) {
+            return;
+        }
+        const PicaTransferPlan& plan = direct.Plan;
+        PicaDisplay* display = mTargets.GetDisplay(
+            direct.TargetNamespace, direct.OutputAddress,
+            plan.OutputWidth, plan.OutputHeight, plan.AllocWidth, plan.AllocHeight);
+        if (display == nullptr) {
+            return;
+        }
+        ensureAndRecord();
+        DkCmdBuf cmd = mDevice.Cmd();
+        MarkDrawRun();
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
+        const DkImageRect sourceRect = {0, plan.SourceY, 0, plan.SourceWidth, plan.SourceHeight, 1};
+        const DkImageRect destRect = {0, 0, 0, plan.ContentWidth, plan.ContentHeight, 1};
+        dkCmdBufBlitImage(cmd, &source->ColorView, &sourceRect, &display->View, &destRect,
+                          plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        display->LastCopy = {};
+        display->LastCompletionId = direct.CompletionId;
+        display->ContentWidth = plan.ContentWidth;
+        display->ContentHeight = plan.ContentHeight;
+        display->Saw3dDraws = source->Saw3dDrawSinceClear;
+        display->FxaaApplied = source->FxaaAppliedSinceClear;
+    };
+    snapshotDirect(mLastDirectPrimaryScanout);
+    snapshotDirect(mLastDirectOverlayScanout);
+    if (recordedAny || mDevice.FrameOpen()) {
+        mDevice.Submit();
+        mDevice.WaitIdle();
+    }
+}
+
 void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView& fill, const PicaColorTargetKey& key,
                                                PicaTarget& target) {
     if (target.PendingDirectSnapshot.has_value()) [[unlikely]] {
@@ -581,6 +640,7 @@ void LogFailedPicaDraw(const GfxNativePicaDrawView& draw, const Deko3d::PicaDraw
 } // namespace
 
 bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, std::string* error) {
+    mAllowMissingSourceAfterReset = false;
     const auto reject = [&](const char* why) {
         if (mCounters.PicaDrawsRejected++ < 10U) {
             Deko3d::Log("draw rejected: %s", why);
@@ -1493,7 +1553,33 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                            transfer.InputHeight, transfer.InputLineOffset, transfer.OutputHeight);
     if (source == nullptr) {
         if (transfer.Present) {
+            if (PicaDisplay* preserved = mTargets.FindDisplay(transfer.RenderTargetNamespace,
+                                                              transfer.OutputPhysicalAddress);
+                preserved != nullptr && preserved->ContentWidth > 0U && preserved->ContentHeight > 0U &&
+                preserved->AllocWidth > 0U && preserved->AllocHeight > 0U &&
+                preserved->Width > 0U && preserved->Height > 0U) {
+                PicaTransferPlan fallbackPlan{};
+                fallbackPlan.Valid = true;
+                fallbackPlan.OutputWidth = preserved->Width;
+                fallbackPlan.OutputHeight = preserved->Height;
+                fallbackPlan.AllocWidth = preserved->AllocWidth;
+                fallbackPlan.AllocHeight = preserved->AllocHeight;
+                fallbackPlan.ContentWidth = preserved->ContentWidth;
+                fallbackPlan.ContentHeight = preserved->ContentHeight;
+                fallbackPlan.Flip = PicaTransferFlipFromFlags(transfer.Flags);
+                const float preservedAllocScale =
+                    preserved->Width > 0U
+                        ? static_cast<float>(preserved->AllocWidth) / static_cast<float>(preserved->Width)
+                        : mTargets.Scale();
+                ++mCounters.PicaTransfersRepeated;
+                DrawPicaScanout(transfer, *preserved, fallbackPlan, preservedAllocScale);
+                mDevice.Checkpoint("scanout.preserved", transfer.OutputPhysicalAddress, 0);
+                return true;
+            }
             BindWindowTarget(); // the window still shows the clear
+        }
+        if (mAllowMissingSourceAfterReset) {
+            return true;
         }
         return reject("PICA display transfer source is missing");
     }
@@ -1563,6 +1649,16 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 static_cast<uint64_t>(std::lround(source->Extent.Scale * 1000.0F)), std::memory_order_relaxed);
         }
         DrawPicaScanout(transfer, *capturedDisplay, plan, source->Alloc.Scale);
+        if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
+            mLastDirectPrimaryScanout = {};
+            mPreservedTopScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.OutputPhysicalAddress,
+                transfer.Flags,
+                source->Alloc.Scale,
+            };
+        }
         mDevice.Checkpoint("scanout", transfer.OutputPhysicalAddress, 0);
         return true;
     }
@@ -1620,6 +1716,40 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         view.Saw3dDraws = source->Saw3dDrawSinceClear;
         view.FxaaApplied = source->FxaaAppliedSinceClear;
         DrawPicaScanout(transfer, view, plan, source->Alloc.Scale);
+        if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
+            mLastDirectPrimaryScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.InputPhysicalAddress,
+                transfer.InputWidth,
+                transfer.InputHeight,
+                transfer.InputLineOffset,
+                transfer.OutputPhysicalAddress,
+                transfer.OutputHeight,
+                transfer.CompletionId,
+                plan,
+            };
+            mPreservedTopScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.OutputPhysicalAddress,
+                transfer.Flags,
+                source->Alloc.Scale,
+            };
+        } else {
+            mLastDirectOverlayScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.InputPhysicalAddress,
+                transfer.InputWidth,
+                transfer.InputHeight,
+                transfer.InputLineOffset,
+                transfer.OutputPhysicalAddress,
+                transfer.OutputHeight,
+                transfer.CompletionId,
+                plan,
+            };
+        }
         if (ShouldKeepDirectSnapshotAfterPresent(sharedColorTarget, transfer.PresentationMode) &&
             transfer.CompletionId != 0U) {
             source->PendingDirectSnapshot = PicaPendingDirectSnapshot{
@@ -1711,6 +1841,16 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     if (transfer.Present) {
         DrawPicaScanout(transfer, *display, plan, source->Alloc.Scale);
+        if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
+            mLastDirectPrimaryScanout = {};
+            mPreservedTopScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.OutputPhysicalAddress,
+                transfer.Flags,
+                source->Alloc.Scale,
+            };
+        }
         mDevice.Checkpoint("scanout", transfer.OutputPhysicalAddress, 0);
     }
     return true;
@@ -2158,17 +2298,58 @@ bool GfxRenderingAPIDeko3d::SetPinnedPicaTextureCopies(
     return true;
 }
 
+bool GfxRenderingAPIDeko3d::PresentPreservedPicaScanout() {
+    if (!mDeviceReady || !mPreservedTopScanout.Valid) {
+        return false;
+    }
+    PicaDisplay* preserved =
+        mTargets.FindDisplay(mPreservedTopScanout.TargetNamespace, mPreservedTopScanout.OutputAddress);
+    if (preserved == nullptr || preserved->ContentWidth == 0U || preserved->ContentHeight == 0U ||
+        preserved->AllocWidth == 0U || preserved->AllocHeight == 0U ||
+        preserved->Width == 0U || preserved->Height == 0U) {
+        return false;
+    }
+    EnsureFrame();
+    GfxNativePicaDisplayTransferView view{};
+    view.RenderTargetNamespace = mPreservedTopScanout.TargetNamespace;
+    view.OutputPhysicalAddress = mPreservedTopScanout.OutputAddress;
+    view.OutputWidth = preserved->Width;
+    view.OutputHeight = preserved->Height;
+    view.Flags = mPreservedTopScanout.Flags;
+    view.Present = true;
+    view.PresentationMode = GfxNativePicaPresentationMode::Replace;
+    PicaTransferPlan plan{};
+    plan.Valid = true;
+    plan.OutputWidth = preserved->Width;
+    plan.OutputHeight = preserved->Height;
+    plan.AllocWidth = preserved->AllocWidth;
+    plan.AllocHeight = preserved->AllocHeight;
+    plan.ContentWidth = preserved->ContentWidth;
+    plan.ContentHeight = preserved->ContentHeight;
+    plan.Flip = PicaTransferFlipFromFlags(mPreservedTopScanout.Flags);
+    ++mCounters.PicaTransfersRepeated;
+    DrawPicaScanout(view, *preserved, plan, mPreservedTopScanout.AllocScale);
+    mDevice.Checkpoint("scanout.held", mPreservedTopScanout.OutputAddress, 0);
+    return true;
+}
+
 bool GfxRenderingAPIDeko3d::ResetPicaState(std::string*) {
     Deko3d::Log("pica: reset %llu", static_cast<unsigned long long>(++mCalls.Resets));
     if (!mDeviceReady) {
         return true;
     }
-    // Like the GL backend's re-init: targets and display images start over.
+    // Preserve the last presented display image across target teardown so
+    // savestate loads hold the previous scene cleanly instead of flashing black
+    // while the restored guest renders its first frame.
+    SnapshotDirectTargetsForReset();
     if (mDevice.FrameOpen()) {
         mDevice.Submit();
     }
     mDevice.WaitIdle();
-    mTargets.Reset();
+    mTargets.Reset(/*preserveDisplays=*/true);
+    mAllowMissingSourceAfterReset = true;
+    mLastDirectPrimaryScanout = {};
+    mLastDirectOverlayScanout = {};
     mResources.ClearExternalUniformPointers();
     mResources.ClearGeometryCache();
     mPendingFills.clear();

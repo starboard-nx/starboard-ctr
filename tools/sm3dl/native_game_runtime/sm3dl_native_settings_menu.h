@@ -810,7 +810,14 @@ struct TitleRowPlacement {
             opt.SwatchRgba32,
         });
     }
-    int value = 0;
+    int defaultIdx = 0;
+    for (size_t i = 0U; i < spec.Options.size(); ++i) {
+        if (!spec.Options[i].FileValue.has_value()) {
+            defaultIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    int value = defaultIdx;
     if (savedText.has_value() && !savedText->empty()) {
         std::string trimmed = *savedText;
         while (!trimmed.empty() && (trimmed.back() == '\r' || trimmed.back() == '\n' ||
@@ -840,7 +847,7 @@ struct TitleRowPlacement {
         }
     }
     row.Configured = row.Current = value;
-    row.DefaultValue = 0;
+    row.DefaultValue = defaultIdx;
     row.Resettable = row.Values.size() > 1U;
     return row;
 }

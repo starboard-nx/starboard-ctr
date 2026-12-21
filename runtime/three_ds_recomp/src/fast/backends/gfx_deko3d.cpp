@@ -180,6 +180,11 @@ void GfxRenderingAPIDeko3d::OnResize() {
     if (width == mDevice.Width() && height == mDevice.Height() && docked == mLastDocked) {
         return;
     }
+    // Preserve the last presented primary/direct scanout into mDisplays before
+    // tearing down render targets for the new dock scale, so repeated scanouts
+    // while paused (e.g. undocking inside a pause menu) keep the picture intact
+    // instead of failing with a missing source target.
+    SnapshotDirectTargetsForReset();
     std::string resizeError;
     if (!mDevice.Resize(width, height, &resizeError)) {
         Deko3d::Log("dock change: window resize to %ux%u failed: %s", width, height, resizeError.c_str());
@@ -207,8 +212,10 @@ void GfxRenderingAPIDeko3d::OnResize() {
             16384);
         const float widescreen =
             Sm3dl::GlWidescreenEnabled() ? Sm3dl::GlWidescreenFactor(width, height) : 1.0F;
-        mTargets.ReconfigureScale(newScale, widescreen);
+        mTargets.ReconfigureScale(newScale, widescreen, /*preserveDisplays=*/true);
         mTargets.SetDocked(docked);
+        mAllowMissingSourceAfterReset = true;
+        mLastDirectPrimaryScanout = {};
         Deko3d::Log("dock change at frame %llu: %s, window %ux%u, resolution scale %.2f, widescreen factor %.3f",
                     static_cast<unsigned long long>(mDevice.Frame()), docked ? "docked" : "handheld", width, height,
                     static_cast<double>(newScale), static_cast<double>(widescreen));

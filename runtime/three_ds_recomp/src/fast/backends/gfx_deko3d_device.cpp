@@ -1355,9 +1355,12 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
         const uint64_t effectiveT2Early = t[2] >= t[1] ? t[2] : t[1];
         const uint64_t gpuAcquireWaitNs = GpuTicksToNs(effectiveT2Early - t[1]);
         const uint64_t earlyTailNs = GpuTicksToNs(t[3] - effectiveT2Early);
+        const uint64_t sceneBusyNs = GpuTicksToNs(t[1] - t[0]);
+        const uint64_t totalBusyNs = sceneBusyNs + earlyTailNs;
         const bool late = slot.TailFenceArmed
                               ? Deko3dIsEarlyTailLate(slot.TailFinishedBeforeSwap,
-                                                      gpuAcquireWaitNs, earlyTailNs)
+                                                      gpuAcquireWaitNs, earlyTailNs,
+                                                      totalBusyNs)
                               : (t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks);
         tailLate = late;
         if (late) {

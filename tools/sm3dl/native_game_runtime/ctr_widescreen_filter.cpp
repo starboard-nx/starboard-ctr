@@ -73,6 +73,9 @@ void CtrWidescreenFilter::Reset() noexcept {
     mCurrentUpperProbeMask = 0U;
     mLastUpperProbeMask = 0U;
     mCurrentLowerPopupActive = false;
+    mLatchedLowerPopupAnchorValid = false;
+    mLatchedLowerPopupAnchorCx = 0.0F;
+    mLatchedLowerPopupAnchorCy = 0.0F;
     mLastLowerPopupSrcPacked.store(0U, std::memory_order_relaxed);
     mLastLowerPopupDstPacked.store(0U, std::memory_order_relaxed);
     mLowerHudAbsentFrames.store(255U, std::memory_order_relaxed);
@@ -149,11 +152,17 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
     const bool prevSameTarget = mSawLowerPassToSameTarget;
     const uint32_t prevLowerDraws = mLastLowerTexturedDraws.load(std::memory_order_relaxed);
     const uint8_t prevMatchedHud = mLastMatchedLowerHudMask.load(std::memory_order_relaxed);
+    const uint8_t prevPresenceHud = mLastLowerHudPresenceMask.load(std::memory_order_relaxed);
+    const uint8_t prevAbsentFrames = mLowerHudAbsentFrames.load(std::memory_order_relaxed);
+    const uint8_t prevUpperProbeMask = mLastUpperProbeMask;
     Reset();
     mUpperTransfersPerFrame = prevUpperTransfersPerFrame;
     mSawLowerPassToSameTarget = prevSameTarget;
     mLastLowerTexturedDraws.store(prevLowerDraws, std::memory_order_relaxed);
     mLastMatchedLowerHudMask.store(prevMatchedHud, std::memory_order_relaxed);
+    mLastLowerHudPresenceMask.store(prevPresenceHud, std::memory_order_relaxed);
+    mLowerHudAbsentFrames.store(prevAbsentFrames, std::memory_order_relaxed);
+    mLastUpperProbeMask = prevUpperProbeMask;
 }
 
 bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer, bool* deferredToGpu,
@@ -1577,6 +1586,7 @@ void CtrWidescreenFilter::TryApplyLowerPopupTransform(const std::array<uint32_t,
                                      bool inCompose) noexcept {
     if (!mLowerPopupTransform.Valid() ||
         mLowerPopupTransformSuppressed.load(std::memory_order_relaxed)) {
+        mLatchedLowerPopupAnchorValid = false;
         return;
     }
     const auto& cfg = mLowerPopupTransform;
@@ -1650,6 +1660,17 @@ void CtrWidescreenFilter::TryApplyLowerPopupTransform(const std::array<uint32_t,
                         anchorCy = qy;
                         foundAnchor = true;
                     }
+                }
+                if (foundAnchor) {
+                    mLatchedLowerPopupAnchorValid = true;
+                    mLatchedLowerPopupAnchorCx = anchorCx;
+                    mLatchedLowerPopupAnchorCy = anchorCy;
+                } else if (mLatchedLowerPopupAnchorValid) {
+                    // Reuse the active popup's latched anchor if the selected-element
+                    // probe briefly changes size or fades during open/close animations.
+                    anchorCx = mLatchedLowerPopupAnchorCx;
+                    anchorCy = mLatchedLowerPopupAnchorCy;
+                    foundAnchor = true;
                 }
                 if (foundAnchor) {
                     const float fixedX = std::clamp(anchorCx, left, right);

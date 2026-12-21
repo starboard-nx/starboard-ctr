@@ -162,6 +162,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool QueuePicaCompletion(uint64_t completionId, std::string* error = nullptr) override;
     std::vector<uint64_t> TakePicaCompletions() override;
     bool ResetPicaState(std::string* error = nullptr) override;
+    bool PresentPreservedPicaScanout() override;
     [[nodiscard]] bool PicaNativeNamespaceObservable() const override {
         return false;
     }
@@ -226,6 +227,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void ApplyPicaDepthFill(const GfxNativePicaMemoryFillView& fill, const Deko3d::PicaDepthTargetKey& key,
                             Deko3d::PicaDepthTarget& depth);
     void PreservePicaDirectSnapshot(Deko3d::PicaTarget& target);
+    void SnapshotDirectTargetsForReset();
     // Barriers before the next draw: uploads/descriptors/shader code.
     void FlushPicaInvalidations();
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
@@ -273,6 +275,29 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     uint64_t mResourcesFrame = ~0ULL;
     Deko3d::PicaDrawResources mDrawResources;
     Deko3d::PicaTargets mTargets;
+    struct LastDirectPrimaryScanout {
+        bool Valid = false;
+        uint64_t TargetNamespace = 0U;
+        uint32_t InputAddress = 0U;
+        uint32_t InputWidth = 0U;
+        uint32_t InputHeight = 0U;
+        uint32_t InputLineOffset = 0U;
+        uint32_t OutputAddress = 0U;
+        uint32_t OutputHeight = 0U;
+        uint64_t CompletionId = 0U;
+        Deko3d::PicaTransferPlan Plan{};
+    };
+    struct PreservedTopScanout {
+        bool Valid = false;
+        uint64_t TargetNamespace = 0U;
+        uint32_t OutputAddress = 0U;
+        uint32_t Flags = 0U;
+        float AllocScale = 1.0F;
+    };
+    LastDirectPrimaryScanout mLastDirectPrimaryScanout{};
+    LastDirectPrimaryScanout mLastDirectOverlayScanout{};
+    PreservedTopScanout mPreservedTopScanout{};
+    bool mAllowMissingSourceAfterReset = false;
     std::vector<Deko3d::PendingPicaFill> mPendingFills;
     uint64_t mNextFillSerial = 0U;
     // What dkCmdBufBindRenderTargets holds: a PICA colour/depth pair, the

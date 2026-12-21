@@ -395,6 +395,7 @@ private:
   bool publishedEmptySceneView = false;
   uint64_t lastPublishedSceneViewSettingsRevision = 0U;
   bool hasSubmittedSceneViewState = false;
+  bool holdPreservedTopAfterSavestateLoad = false;
   bool lastSubmittedHasSnapshot = false;
   uint64_t lastSubmittedSnapshotSerial = 0U;
   std::optional<uint16_t> lastSubmittedSceneId;

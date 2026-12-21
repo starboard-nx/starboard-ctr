@@ -1005,6 +1005,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     float mCurrentLowerPopupDstTop = 0.0F;
     float mCurrentLowerPopupDstRight = 0.0F;
     float mCurrentLowerPopupDstBottom = 0.0F;
+    bool mLatchedLowerPopupAnchorValid = false;
+    float mLatchedLowerPopupAnchorCx = 0.0F;
+    float mLatchedLowerPopupAnchorCy = 0.0F;
     std::atomic<uint64_t> mLastLowerPopupSrcPacked{0U};
     std::atomic<uint64_t> mLastLowerPopupDstPacked{0U};
     std::atomic<uint8_t> mLowerHudAbsentFrames{255U};

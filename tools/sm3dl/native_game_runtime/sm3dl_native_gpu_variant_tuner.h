@@ -45,10 +45,10 @@ namespace Sm3dlNativeGame {
 class GpuVariantTuner {
   public:
     struct Config {
-        double EnterMs = 8.5;
-        double ExitMs = 6.0;
+        double EnterMs = 12.5;
+        double ExitMs = 9.5;
         uint32_t BlockPictures = 4U;
-        uint32_t TrialPictures = 60U;
+        uint32_t TrialPictures = 24U;
         uint32_t HoldPictures = 1800U;
         double MinGain = 0.03;
         uint32_t EarlyPictures = 6U;
@@ -227,13 +227,15 @@ class GpuVariantTuner {
         }
     }
 
-    // Resets a stale light-stage Hold(off) or Check when entering a new stage
-    // so heavy open stages evaluate depth prepass immediately without waiting
-    // out the previous stage's hold window. Keeps Hold(on) active across heavy
-    // stage transitions so already-protected scenes never drop frames.
+    // Resets a stale Hold(off) or Check when entering a new stage only when
+    // GPU time is already near or above EnterMs; light/medium stages (e.g.
+    // seamless 9-11 ms overworld tiles) keep their Hold(off) instead of
+    // re-entering prepass trials on every tile boundary. Keeps Hold(on) active
+    // across heavy stage transitions so already-protected scenes never drop frames.
     void NotifySceneTransition() noexcept {
         mOverBudgetStreak = 0U;
-        if ((mState == State::Hold && !mChosenB) || mState == State::Check) {
+        if (mState == State::Check ||
+            (mState == State::Hold && !mChosenB && (!mHaveMean || mMeanMs >= mConfig.EnterMs))) {
             mState = State::Idle;
             mChosenB = false;
             mHeld = 0U;

@@ -2,6 +2,7 @@
 #include "sm3dl_vsync_clock.h"
 
 #include <chrono>
+#include <cstdio>
 #include <thread>
 
 #if defined(__SWITCH__)
@@ -15,12 +16,67 @@ namespace {
 
 struct SwitchVsyncImpl {
   ViDisplay Display{};
+  Service ViRoot{};
+  Service ViAppDisplay{};
+  uint64_t DirectDisplayId = 0U;
   Event Vsync{};
   bool ViInitialized = false;
   bool DisplayOpen = false;
+  bool DirectSessionOpen = false;
+  bool DirectDisplayOpen = false;
   bool EventOpen = false;
   std::thread Thread;
 };
+
+Result OpenIndependentViVsync(SwitchVsyncImpl *impl, uint32_t *stageOut) {
+  // libnx's default window (nwindowGetDefault) already opened "Default" on the
+  // global g_viIApplicationDisplayService session, so viOpenDefaultDisplay()
+  // returns 0x1272 (AlreadyOpen). Opening an independent vi:u ->
+  // IApplicationDisplayService session gives us our own display handle and
+  // hardware VSync event without touching libnx's default window session.
+  *stageOut = 4U;
+  Result rc = smGetService(&impl->ViRoot, "vi:u");
+  if (R_FAILED(rc)) return rc;
+  *stageOut = 5U;
+  const u32 policy = 0U; // ViServiceType_Application
+  rc = serviceDispatchIn(&impl->ViRoot, 0, policy,
+                         .out_num_objects = 1,
+                         .out_objects = &impl->ViAppDisplay);
+  if (R_FAILED(rc)) {
+    serviceClose(&impl->ViRoot);
+    return rc;
+  }
+  impl->DirectSessionOpen = true;
+  *stageOut = 6U;
+  struct {
+    char Name[0x40];
+  } displayName{};
+  std::snprintf(displayName.Name, sizeof(displayName.Name), "Default");
+  rc = serviceDispatchInOut(&impl->ViAppDisplay, 1010, displayName,
+                            impl->DirectDisplayId);
+  if (R_FAILED(rc)) {
+    serviceClose(&impl->ViAppDisplay);
+    serviceClose(&impl->ViRoot);
+    impl->DirectSessionOpen = false;
+    return rc;
+  }
+  impl->DirectDisplayOpen = true;
+  *stageOut = 7U;
+  Handle evtHandle = INVALID_HANDLE;
+  rc = serviceDispatchIn(&impl->ViAppDisplay, 5202, impl->DirectDisplayId,
+                         .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+                         .out_handles = &evtHandle);
+  if (R_FAILED(rc)) {
+    serviceDispatchIn(&impl->ViAppDisplay, 1020, impl->DirectDisplayId);
+    serviceClose(&impl->ViAppDisplay);
+    serviceClose(&impl->ViRoot);
+    impl->DirectDisplayOpen = false;
+    impl->DirectSessionOpen = false;
+    return rc;
+  }
+  eventLoadRemote(&impl->Vsync, evtHandle, false);
+  return 0;
+}
 
 int64_t SteadyNowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -51,11 +107,22 @@ bool SwitchVsyncClock::Start() {
     rc = viGetDisplayVsyncEvent(&impl->Display, &impl->Vsync);
   }
   if (R_FAILED(rc)) {
-    mStartResult = rc;
-    if (impl->DisplayOpen) viCloseDisplay(&impl->Display);
-    if (impl->ViInitialized) viExit();
-    delete impl;
-    return false;
+    if (impl->DisplayOpen) {
+      viCloseDisplay(&impl->Display);
+      impl->DisplayOpen = false;
+    }
+    if (impl->ViInitialized) {
+      viExit();
+      impl->ViInitialized = false;
+    }
+    uint32_t directStage = 4U;
+    const Result directRc = OpenIndependentViVsync(impl, &directStage);
+    if (R_FAILED(directRc)) {
+      mStartStage = directStage;
+      mStartResult = directRc;
+      delete impl;
+      return false;
+    }
   }
   impl->EventOpen = true;
   mStartStage = 0U;
@@ -95,6 +162,13 @@ void SwitchVsyncClock::Stop() {
   if (impl->EventOpen) eventClose(&impl->Vsync);
   if (impl->DisplayOpen) viCloseDisplay(&impl->Display);
   if (impl->ViInitialized) viExit();
+  if (impl->DirectDisplayOpen) {
+    serviceDispatchIn(&impl->ViAppDisplay, 1020, impl->DirectDisplayId);
+  }
+  if (impl->DirectSessionOpen) {
+    serviceClose(&impl->ViAppDisplay);
+    serviceClose(&impl->ViRoot);
+  }
   delete impl;
   mImpl = nullptr;
   mRunning.store(false, std::memory_order_release);

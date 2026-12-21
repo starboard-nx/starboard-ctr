@@ -101,6 +101,22 @@ int main() {
         Require(!plain.DefaultOn && BuildTitleSettingRow(plain, std::nullopt).Current == 0 &&
                     BuildTitleSettingRow(plain, std::nullopt).DefaultValue == 0,
                 "a plain title toggle stays off by default");
+        static constexpr std::array<StarboardCtr::TitleSettingOption, 5> kCenteredOpts{{
+            {"Very close", std::string_view("very_close")},
+            {"Close", std::string_view("close")},
+            {"Normal", std::nullopt},
+            {"Far", std::string_view("far")},
+            {"Very far", std::string_view("very_far")},
+        }};
+        const StarboardCtr::TitleSettingRowSpec centered{
+            "cam_dist", "cam_dist", "TEST_CAM_DIST", "Camera distance", "Adjust zoom", kCenteredOpts, "Camera"};
+        const Row centeredFresh = BuildTitleSettingRow(centered, std::nullopt);
+        Require(centeredFresh.Current == 2 && centeredFresh.Configured == 2 && centeredFresh.DefaultValue == 2,
+                "option list with nullopt FileValue at index 2 defaults to index 2");
+        Require(BuildTitleSettingRow(centered, std::string("close")).Current == 1 &&
+                    BuildTitleSettingRow(centered, std::string("very_far")).Current == 4 &&
+                    BuildTitleSettingRow(centered, std::string("very_close")).Current == 0,
+                "saved string FileValues map cleanly across reordered options");
 
         // A value set from outside the menu's own controls.
         std::vector<Row> rows;

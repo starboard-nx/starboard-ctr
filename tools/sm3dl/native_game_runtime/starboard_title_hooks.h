@@ -278,6 +278,9 @@ struct TitleHooks {
     bool UseNw4cViewMatrixUniforms = true;
     // Enable Switch -> 3DS Mii bridge refresh and Mii Picker support.
     bool ShowMiiSettings = true;
+    // Show "Distance fog" toggle in Settings -> Display (hide for titles whose
+    // PICA shaders never enable hardware distance fog).
+    bool ShowDistanceFogSetting = true;
     // Optional per-title save-file Mii slot layout (SlotCount == 0 disables save-slot scraping).
     MiiSaveSlotLayout MiiSaveSlots{};
     // Show "Active Mii" and "Switch Mii Editor" rows in Settings -> System.

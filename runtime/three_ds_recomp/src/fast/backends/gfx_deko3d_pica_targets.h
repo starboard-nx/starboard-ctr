@@ -164,8 +164,8 @@ class PicaTargets {
     // the top-screen target (config/widescreen and the window shape).
     bool Init(Device& device, PicaResources& resources, float scale, float widescreenFactor);
     void Shutdown() noexcept;
-    // Every target and display image (after the GPU is idle).
-    void Reset() noexcept;
+    // Every target (and display images unless preserveDisplays is true, after the GPU is idle).
+    void Reset(bool preserveDisplays = false) noexcept;
     // After Device::BeginFrame: destroys what the frames in flight released.
     void BeginFrame(uint64_t frame);
 
@@ -206,7 +206,7 @@ class PicaTargets {
     bool ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget& target);
     [[nodiscard]] float NamespaceScale(uint64_t targetNamespace) const noexcept;
     bool SetNamespaceScale(uint64_t targetNamespace, float scale);
-    void ReconfigureScale(float scale, float widescreenFactor);
+    void ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays = false);
     // The operation mode the targets are made for: without the file
     // config/deko3d_fb_compression, colour compression of the top-screen targets
     // is on when docked and off in the hand (the owner's docked console runs:

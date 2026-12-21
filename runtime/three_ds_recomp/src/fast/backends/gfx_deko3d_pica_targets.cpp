@@ -176,12 +176,12 @@ void PicaTargets::SetDocked(bool docked) {
     Log("targets: fb compression on by default (%s)", docked ? "docked" : "handheld");
 }
 
-void PicaTargets::ReconfigureScale(float scale, float widescreenFactor) {
+void PicaTargets::ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays) {
     mScale = std::max(scale, 1.0F);
     mWidescreenFactor = std::max(widescreenFactor, 1.0F);
     PicaGlDynamicScale::gState.MaxScale = mScale;
     PicaGlDynamicScale::gState.Supported = mScale > 1.0F;
-    Reset();
+    Reset(preserveDisplays);
 }
 
 void PicaTargets::DestroyTarget(PicaTarget& target) noexcept {
@@ -272,7 +272,7 @@ void PicaTargets::RetireCopySurface(uint64_t identity) {
     mCopySurfaces.erase(found);
 }
 
-void PicaTargets::Reset() noexcept {
+void PicaTargets::Reset(bool preserveDisplays) noexcept {
     for (auto& [key, target] : mTargets) {
         DestroyTarget(target);
     }
@@ -282,13 +282,19 @@ void PicaTargets::Reset() noexcept {
     }
     mDepthTargets.clear();
     InvalidateTargetL1();
-    for (auto& [key, display] : mDisplays) {
-        if (mResources != nullptr) {
-            mResources->FreeImageBlock(display.Allocation);
-            mResources->FreeImageSlot(display.ImageSlot);
+    if (preserveDisplays) {
+        for (auto& [key, display] : mDisplays) {
+            display.LastCopy = {};
         }
+    } else {
+        for (auto& [key, display] : mDisplays) {
+            if (mResources != nullptr) {
+                mResources->FreeImageBlock(display.Allocation);
+                mResources->FreeImageSlot(display.ImageSlot);
+            }
+        }
+        mDisplays.clear();
     }
-    mDisplays.clear();
     for (auto& [identity, surface] : mCopySurfaces) {
         if (mResources != nullptr) {
             mResources->FreeImageBlock(surface.Allocation);

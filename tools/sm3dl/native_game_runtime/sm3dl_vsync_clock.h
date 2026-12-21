@@ -57,7 +57,7 @@ struct VsyncClockSnapshot {
 
 class VsyncClockModel {
 public:
-  static constexpr uint32_t kMinimumSamples = 30U;
+  static constexpr uint32_t kMinimumSamples = 12U;
   static constexpr uint32_t kWindow = 1200U; // ~20 s: restarts the regression
   static constexpr uint32_t kOutlierResetStreak = 3U;
 
@@ -67,6 +67,17 @@ public:
   void Observe(int64_t vsyncNs) {
     ++mVsyncs;
     if (!mStarted) {
+      if (mValid) {
+        mStarted = true;
+        mPhaseNs = vsyncNs;
+        mIndex = 0;
+        mFitIndex0 = 0;
+        mFitT0 = vsyncNs;
+        mSx = mSy = mSxx = mSxy = 0.0;
+        mN = 0U;
+        mOutlierStreak = 0U;
+        return;
+      }
       Restart(vsyncNs);
       return;
     }
@@ -134,6 +145,25 @@ public:
       mSx = mSy = mSxx = mSxy = 0.0;
       mN = 0U;
     }
+  }
+
+  // Drops stale phase after an Album/HOME/Sleep/applet pause while keeping a
+  // previously learned panel refresh period intact so re-locking phase takes
+  // only a single valid acquire instead of 12+ blocked acquires.
+  void ResetPhaseKeepPeriod() noexcept {
+    if (!mValid) {
+      Reset();
+      return;
+    }
+    mStarted = false;
+    mPhaseNs = 0;
+    mIndex = 0;
+    mFitIndex0 = 0;
+    mFitT0 = 0;
+    mSx = mSy = mSxx = mSxy = 0.0;
+    mN = 0U;
+    mOutlierStreak = 0U;
+    ++mResets;
   }
 
   void Reset() noexcept {
@@ -294,6 +324,7 @@ public:
     return true;
   }
   void Reset() noexcept { mModel.Reset(); }
+  void ResetPhaseKeepPeriod() noexcept { mModel.ResetPhaseKeepPeriod(); }
   [[nodiscard]] VsyncClockSnapshot Snapshot() const { return mModel.Snapshot(); }
   [[nodiscard]] uint64_t Used() const { return mUsed; }
   [[nodiscard]] uint64_t Ignored() const { return mIgnored; }
@@ -421,7 +452,7 @@ public:
   void ResetAcquire() noexcept {
     if (mSource.load(std::memory_order_acquire) != VsyncClockSource::Acquire)
       return;
-    mAcquire.Reset();
+    mAcquire.ResetPhaseKeepPeriod();
     mPublisher.Publish(mAcquire.Snapshot());
   }
   [[nodiscard]] VsyncClockSource Source() const {

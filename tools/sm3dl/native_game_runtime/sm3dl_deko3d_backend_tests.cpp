@@ -911,8 +911,8 @@ void TestTransferAndScanout() {
   Fast::Deko3d::SetTexturePackLivePreviewBoost(true);
   Require(Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns on");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 16U, "boosted pack resolves/frame is 16");
-  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (8ULL << 20), "boosted replacement bytes/frame is 8 MiB");
-  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 5'000'000ULL, "boosted replacement time budget is 5 ms");
+  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (64ULL << 20), "boosted replacement bytes/frame is 64 MiB");
+  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 20'000'000ULL, "boosted replacement time budget is 20 ms");
   Fast::Deko3d::SetTexturePackLivePreviewBoost(false);
   Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns off cleanly");
   // Padded 256x416 transfer cropped to (0, 16, 240, 400) at 4x scale (1024x1664).
@@ -1774,6 +1774,10 @@ void TestDeko3dLatencyDefaults() {
           "pipelined display-release wait (>= 1.5 ms) with fast tail must not report gpu_late");
   Require(Deko3dIsEarlyTailLate(false, 2'000'000ULL, 9'000'000ULL),
           "abnormally slow scanout tail (>= 8 ms) after display-release wait must still report late");
+  Require(!Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 9'900'000ULL),
+          "light frame (< 11.5 ms total GPU busy) with normal tail must not false-trigger gpu_late");
+  Require(Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 13'000'000ULL),
+          "heavy frame (>= 11.5 ms total GPU busy) without display-release wait must report late");
 
   Require(ResolveDeko3dAlphaZeroDrop(false, ""),
           "alpha zero drop must default on");
@@ -2016,7 +2020,37 @@ void TestStageMetaCache() {
           "corrupted payload checksum rejects cache");
 }
 
+void TestPreservedScanoutFlipAndUploadBudget() {
+  using namespace Fast::Deko3d;
+  // Standard 3DS swizzled display transfer flags (e.g. 0x00002200) must invert
+  // Y on scanout so preserved displays never mirror left-to-right across
+  // savestate loads or dock transitions.
+  Require(PicaTransferFlipFromFlags(0x00002200U), "swizzled PICA transfer requires flip");
+  Require(!PicaTransferFlipFromFlags(0x00002201U), "bit 0 toggles swizzled PICA transfer flip");
+  Require(!PicaTransferFlipFromFlags(0x00002220U), "dont_swizzle without linear clears flip");
+  Require(!PicaTransferFlipFromFlags(0x00002222U), "linear + dont_swizzle clears flip");
+  Require(PicaTransferFlipFromFlags(0x00002223U), "linear + dont_swizzle + flip bit sets flip");
+  for (uint32_t flags : {0x00002200U, 0x00002201U, 0x00002202U, 0x00002220U, 0x00002222U, 0x00002223U}) {
+    Fast::Renderer3ds::PicaDisplayTransferView view{};
+    view.InputPhysicalAddress = 0x180bb880U;
+    view.OutputPhysicalAddress = 0x18300000U;
+    view.InputWidth = 240U;
+    view.InputHeight = 400U;
+    view.OutputWidth = 240U;
+    view.OutputHeight = 400U;
+    view.Flags = flags;
+    const PicaTransferPlan plan = PlanPicaTransfer(view, 240U, 400U, 1.0F, 1.0F, 240U, 400U);
+    Require(plan.Valid && plan.Flip == PicaTransferFlipFromFlags(flags),
+            "PicaTransferFlipFromFlags matches PlanPicaTransfer");
+  }
+  Require(EffectiveReplacementBytesPerFrame(true) >= (64ULL << 20),
+          "boosted UI replacement byte budget covers multi-part HD title logos on frame 1");
+  Require(EffectiveReplacementUploadBudgetNs(true) >= 20'000'000ULL,
+          "boosted UI replacement time budget covers multi-part HD title logos on frame 1");
+}
+
 int main() {
+  TestPreservedScanoutFlipAndUploadBudget();
   TestEarlySubmit();
   TestDeko3dLatencyDefaults();
   TestIs2dUiOrArtworkDrawPlan();

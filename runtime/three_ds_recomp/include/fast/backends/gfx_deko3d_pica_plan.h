@@ -830,14 +830,20 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
 // misclassified as GPU-late (which would spam hitches.txt and penalise DRS).
 constexpr uint64_t kEarlyTailDisplayReleaseWaitNs = 1'500'000ULL;
 constexpr uint64_t kEarlyTailNormalTailCeilingNs = 8'000'000ULL;
+constexpr uint64_t kEarlyTailLightFrameBusyCeilingNs = 11'500'000ULL;
 
 [[nodiscard]] constexpr bool Deko3dIsEarlyTailLate(bool tailFinishedBeforeSwap,
                                                    uint64_t gpuAcquireWaitNs,
-                                                   uint64_t tailNs) noexcept {
+                                                   uint64_t tailNs,
+                                                   uint64_t totalBusyNs = ~0ULL) noexcept {
     if (tailFinishedBeforeSwap) {
         return false;
     }
     if (gpuAcquireWaitNs >= kEarlyTailDisplayReleaseWaitNs &&
+        tailNs < kEarlyTailNormalTailCeilingNs) {
+        return false;
+    }
+    if (totalBusyNs < kEarlyTailLightFrameBusyCeilingNs &&
         tailNs < kEarlyTailNormalTailCeilingNs) {
         return false;
     }
@@ -1541,14 +1547,17 @@ constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
 constexpr uint32_t kUiMenuPackResolvesPerFrame = 8U;
 constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
 constexpr uint64_t kNormalReplacementBytesPerFrame = 2ULL << 20;
-constexpr uint64_t kBoostedReplacementBytesPerFrame = 8ULL << 20;
-// Live frames must never synchronously block waiting for texture-pack indexing
-// or PNG decoding (boot prewarm already warms initial title/menu textures).
+constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
+// Live gameplay frames must never synchronously block waiting for texture-pack
+// PNG decoding. During boot/title 2D UI transitions (preferSyncPack), allow a
+// short bounded sync wait so freshly-appeared title logos and prompt graphics
+// render HD on frame 1 instead of flashing native/placeholder textures.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
+constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 24U;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
-constexpr uint64_t kBoostedReplacementUploadBudgetNs = 5'000'000ULL;
+constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
     return boosted ? kBoostedPackResolvesPerFrame : kNormalPackResolvesPerFrame;

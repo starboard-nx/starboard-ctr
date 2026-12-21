@@ -1159,7 +1159,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             // background pack indexing never stalls rendering with a burst of
             // synchronous base-level decodes on one frame.
             const uint32_t maxPackResolvesPerFrame =
-                preferSyncPack ? kUiMenuPackResolvesPerFrame : EffectivePackResolvesPerFrame();
+                (preferSyncPack || packRuntime.PreferSyncUiPackDecode())
+                    ? kUiMenuPackResolvesPerFrame
+                    : EffectivePackResolvesPerFrame();
             if (mPackResolvesThisFrame >= maxPackResolvesPerFrame) {
                 return 0U;
             }
@@ -1180,8 +1182,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .NativeBytes = view.NativeBytes.first(baseBytes),
                     .NativeRgba8 = {},
                     .LoadedSourceId = entry.PackSourceId,
-                    .PrioritizeFront = allowUiUpscale || preferSyncPack,
-                    .SyncWaitMs = kLiveFrameSyncPackWaitBudgetMs,
+                    .PrioritizeFront = allowUiUpscale || packRuntime.PreferSyncUiPackDecode(),
+                    .SyncWaitMs = preferSyncPack ? kPreferSyncUiPackWaitBudgetMs : kLiveFrameSyncPackWaitBudgetMs,
                 });
             } else {
                 auto baseDecoded =
@@ -1195,8 +1197,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                         .NativeBytes = view.NativeBytes.first(baseBytes),
                         .NativeRgba8 = std::span<const uint8_t>(baseDecoded->Mips[0]),
                         .LoadedSourceId = entry.PackSourceId,
-                        .PrioritizeFront = allowUiUpscale || preferSyncPack,
-                        .SyncWaitMs = kLiveFrameSyncPackWaitBudgetMs,
+                        .PrioritizeFront = allowUiUpscale || packRuntime.PreferSyncUiPackDecode(),
+                        .SyncWaitMs = preferSyncPack ? kPreferSyncUiPackWaitBudgetMs : kLiveFrameSyncPackWaitBudgetMs,
                     });
                 }
             }
@@ -1225,7 +1227,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         // Keep all live-frame texture-pack polls strictly non-blocking so
         // menus, File Select, and gameplay never stall on PNG decoding.
         const bool alreadyHasReplacement = (entry.PackSourceId != 0U && entry.ReplacementWidth != 0U);
-        auto polled = packRuntime.PollQueued(entry.PackHash, kLiveFrameSyncPackWaitBudgetMs);
+        const uint32_t pollWaitMs =
+            (!alreadyHasReplacement && preferSyncPack) ? kPreferSyncUiPackWaitBudgetMs : kLiveFrameSyncPackWaitBudgetMs;
+        auto polled = packRuntime.PollQueued(entry.PackHash, pollWaitMs);
         if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && polled.Replacement != nullptr) {
             if (alreadyHasReplacement && polled.Replacement->PendingAlphaGlyphPatch) {
                 return replacementEntryHandle(entry);
@@ -1463,8 +1467,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .MipLevel = 0U,
                     .NativeBytes = view.NativeBytes.first(baseBytes),
                     .NativeRgba8 = {},
-                    .PrioritizeFront = allowUiUpscale || preferSyncPack,
-                    .SyncWaitMs = kLiveFrameSyncPackWaitBudgetMs,
+                    .PrioritizeFront = allowUiUpscale || packRuntime.PreferSyncUiPackDecode(),
+                    .SyncWaitMs = preferSyncPack ? kPreferSyncUiPackWaitBudgetMs : kLiveFrameSyncPackWaitBudgetMs,
                 });
                 packChecked = true;
                 if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
@@ -1550,7 +1554,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 .NativeBytes = view.NativeBytes.first(baseBytes),
                 .NativeRgba8 = std::span<const uint8_t>(decoded->Mips[0]),
                 .PrioritizeFront = allowUiUpscale || preferSyncPack,
-                .SyncWaitMs = kLiveFrameSyncPackWaitBudgetMs,
+                .SyncWaitMs = preferSyncPack ? kPreferSyncUiPackWaitBudgetMs : kLiveFrameSyncPackWaitBudgetMs,
             });
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending && !pack.NativeHashAvailable) {
                 packNeedsResolve = true;
@@ -1771,7 +1775,8 @@ DkResHandle PicaResources::UploadReplacement(
     }
     const bool boosted =
         TexturePackLivePreviewBoost() ||
-        (is2dUi && ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PreferSyncUiPackDecode());
+        ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PreferSyncUiPackDecode();
+    (void)is2dUi;
     const uint64_t replacementBytesPerFrame = EffectiveReplacementBytesPerFrame(boosted);
     const uint64_t replacementUploadBudgetNs = EffectiveReplacementUploadBudgetNs(boosted);
     const uint64_t usedBytesThisFrame =

@@ -571,6 +571,13 @@ class PicaRenderBackend {
         return false;
     }
 
+    // Re-presents the last preserved top-screen display image after a backend
+    // reset (e.g. while a savestate-restored guest renders its first frame) to
+    // avoid black flash frames. Returns false when no preserved image exists.
+    virtual bool PresentPreservedPicaScanout() {
+        return false;
+    }
+
     virtual bool PublishPicaFrameTemporalSample(
         const PicaFrameTemporalSample&) {
         return false;

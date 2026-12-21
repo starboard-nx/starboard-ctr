@@ -1825,7 +1825,9 @@ void DrawMenuImpl(State& state, float width, float height) {
         const std::string& cat = categories[activeCat];
         const char* catNote = "Press A or Right to adjust settings in this category";
         if (cat == "Display") {
-            catNote = "Resolution, fog, upscaling, texture packs, and overlays";
+            catNote = hooks.ShowDistanceFogSetting
+                          ? "Resolution, fog, upscaling, texture packs, and overlays"
+                          : "Resolution, upscaling, texture packs, and overlays";
         } else if (cat == "Appearance") {
             catNote = "Customise character and visual colour presets";
         } else if (cat == "Controls") {

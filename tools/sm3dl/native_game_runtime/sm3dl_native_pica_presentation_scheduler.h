@@ -136,6 +136,15 @@ public:
                        Sm3dl::Renderer::PicaPresentationMode mode =
                            Sm3dl::Renderer::PicaPresentationMode::Replace);
 
+  // Present from a preserved PICA display surface after a savestate/resize
+  // reset before the restored guest records new snapshot completions.
+  bool PresentPreservedExisting(
+      Sm3dl::Renderer::PicaRenderBackend &backend,
+      const Sm3dlPicaDisplayTransferSubmission &transfer,
+      uint64_t renderTargetNamespace, std::string *error = nullptr,
+      Sm3dl::Renderer::PicaPresentationMode mode =
+          Sm3dl::Renderer::PicaPresentationMode::Replace);
+
   bool HasSnapshot(const Sm3dlPicaDisplayTransferSubmission &transfer,
                    uint64_t renderTargetNamespace) const;
   // Completion id of the last snapshot executed into this transfer's output,

@@ -1251,6 +1251,21 @@ bool Sm3dlPicaPresentationScheduler::PresentExisting(
   return true;
 }
 
+bool Sm3dlPicaPresentationScheduler::PresentPreservedExisting(
+    Sm3dl::Renderer::PicaRenderBackend &backend,
+    const Sm3dlPicaDisplayTransferSubmission &transfer,
+    uint64_t renderTargetNamespace, std::string *error,
+    Sm3dl::Renderer::PicaPresentationMode mode) {
+  OptionalTimer timer(mTimings.Enabled, mTimings.PresentExistingSeconds);
+  if (!SubmitSm3dlPicaVulkanDisplayTransfer(backend, transfer, true, error,
+                                            renderTargetNamespace, false, mode)) {
+    return false;
+  }
+  ++mStats.PresentedTransfers;
+  ++mStats.ReusedSnapshots;
+  return true;
+}
+
 bool Sm3dlPicaPresentationScheduler::HasSnapshot(
     const Sm3dlPicaDisplayTransferSubmission &transfer,
     uint64_t renderTargetNamespace) const {

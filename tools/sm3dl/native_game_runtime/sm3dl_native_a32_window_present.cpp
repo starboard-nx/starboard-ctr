@@ -687,6 +687,7 @@ void NativeA32WindowSession::PresentVisualFrame(
         matchedTopAddress = topFramebuffer->AddressRight;
       }
       if (selected != displayTransfersByOutput.end()) {
+        holdPreservedTopAfterSavestateLoad = false;
         // Guest side: transfer selection, frame completion and the
         // guest-memory reads the renderer needs. The rest runs as one
         // render command, in renderer order.
@@ -1522,14 +1523,15 @@ void NativeA32WindowSession::PresentVisualFrame(
           }
         }
 
-        if (drainedCompletedFrame != nullptr ||
+        const bool holdPreservedTop = holdPreservedTopAfterSavestateLoad;
+        if (drainedCompletedFrame != nullptr || holdPreservedTop ||
             (cpuReadable && cpuTopHasCachedTexture)) {
           const uint32_t winWidth = guestFrameBeginWidth;
           const uint32_t winHeight = guestFrameBeginHeight;
-          const bool drawCpuTop = cpuReadable && cpuTopHasCachedTexture;
+          const bool drawCpuTop = !holdPreservedTop && cpuReadable && cpuTopHasCachedTexture;
           renderStream.Submit(
               [&, drainedCompletedFrame, drainedSupersededFrames,
-               cpuRgbaUpload, drawCpuTop, winWidth, winHeight,
+               cpuRgbaUpload, drawCpuTop, holdPreservedTop, winWidth, winHeight,
                presentationElapsedSeconds,
                guestReferences = CollectGuestCopyReferences()] {
                 if (rendererFrameSkipped) return;
@@ -1626,7 +1628,9 @@ void NativeA32WindowSession::PresentVisualFrame(
                   }
                 }
 
-                if (drawCpuTop && winWidth != 0U && winHeight != 0U) {
+                if (holdPreservedTop) {
+                  (void)api.PresentPreservedPicaScanout();
+                } else if (drawCpuTop && winWidth != 0U && winHeight != 0U) {
                   if (cpuTopShader == nullptr) {
                     constexpr uint64_t kHalf =
                         static_cast<uint64_t>(SHADER_TEXEL0) |
@@ -1740,7 +1744,8 @@ void NativeA32WindowSession::PresentVisualFrame(
           ApplyPresentRect(regionTransfer, regionRect);
           regionTransfer.PresentRoundMask = region.Round ? 1.0F : 0.0F;
           renderStream.Submit(
-              [&, regionSelection = std::move(regionTransfer)]() mutable {
+              [&, regionSelection = std::move(regionTransfer),
+               allowPreservedFallback = holdPreservedTopAfterSavestateLoad]() mutable {
                 if (rendererFrameSkipped) {
                   return;
                 }
@@ -1770,6 +1775,18 @@ void NativeA32WindowSession::PresentVisualFrame(
                   }
                 }
                 if (!executed.has_value()) {
+                  if (!allowPreservedFallback) {
+                    return;
+                  }
+                  regionSelection.CompletionId = 0U;
+                  if (!picaPresentationScheduler.PresentPreservedExisting(
+                          api, regionSelection,
+                          presentationRenderTargetNamespace, &renderError,
+                          Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay)) {
+                    throw std::runtime_error(
+                        "title overlay lower-screen preserved presentation "
+                        "failed: " + renderError);
+                  }
                   return;
                 }
                 regionSelection.CompletionId = *executed;

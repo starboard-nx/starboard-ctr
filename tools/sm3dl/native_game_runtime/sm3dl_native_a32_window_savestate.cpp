@@ -344,7 +344,7 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
       hostAudioStream->Pump();
       if (audioPlayer != nullptr && audioPlayer->IsInitialized() &&
           audioPlayer->Buffered() > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        std::this_thread::sleep_for(std::chrono::milliseconds(6));
       }
     }
   }
@@ -538,7 +538,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
       hostAudioStream->Pump();
       if (audioPlayer != nullptr && audioPlayer->IsInitialized() &&
           audioPlayer->Buffered() > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        std::this_thread::sleep_for(std::chrono::milliseconds(6));
       }
     }
   }
@@ -745,6 +745,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     lastSelectedTopTransferCompletionId = 0;
     ++visualContinuityEpoch;
     RestoreSavestatePicaVisualReplayState(runtime);
+    holdPreservedTopAfterSavestateLoad = displayTransfersByOutput.empty();
     pcmContinuityDiagnostics = {};
     realtimePacer.ResetDeadline();
     lastPresentationTime = std::chrono::steady_clock::now();
