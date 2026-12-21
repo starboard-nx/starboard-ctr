@@ -6,7 +6,10 @@
 #
 # Usage:
 #   starboard-dev.sh build <slug> [emu|console|both]      Build Switch NRO(s)
+#   starboard-dev.sh compile-check [slug|all] [emu|console]  Fast Switch-only object compile check (no link)
 #   starboard-dev.sh test [ctr|<slug>|recomp|kit|all]     Build & run host tests (+ privacy/ASCII kit)
+#   starboard-dev.sh analyze-logs <logs-dir> [--top N]    Triage Switch/Ryujinx logs into ranked root causes
+#   starboard-dev.sh verify [slug|all]                    Run hidden canonical savestate verification suite
 #   starboard-dev.sh check-elf <slug> [emu|console]       Check ELF hygiene (0 FEAT_GCS, 0 host paths)
 #   starboard-dev.sh bench-tu <slug> <tu-substr> [emu|console]  Cold compile & project-header benchmark
 #   starboard-dev.sh ccache                               Show shared ccache stats
@@ -143,6 +146,8 @@ run_tests() {
           sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
           starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
           sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
+          sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_pica_frontend_tests \
+          sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
           sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests
         for t in ctr_single_screen_layout_tests ctr_single_screen_tests ctr_docked_touch_nav_tests \
                  ctr_right_eye_skip_tests ctr_widescreen_frustum_tests ctr_gateway_cheats_tests \
@@ -153,6 +158,8 @@ run_tests() {
                  sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
                  starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
                  sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
+                 sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_pica_frontend_tests \
+                 sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
                  sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests; do
           echo "--- $t ---"
           "/devbuild/build-starboard-host/$t"
@@ -167,6 +174,8 @@ run_tests() {
       python3 "$ROOT/starboard-ctr/tools/ctr/test_ncch_extract.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_run_ryujinx_report.py"
       python3 "$ROOT/starboard-ctr/tools/dev/test_dev_layout_tools.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_analyze_hw_logs.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_verify_suite.py"
       python3 "$ROOT/starboard-ctr/tools/sm3dl/test_cgfx_tev_registers.py"
       python3 "$ROOT/starboard-ctr/tools/sm3dl_release/tests/test_translated_title_sources.py"
       python3 "$ROOT/starboard-ctr/tools/sm3dl/native_a32_runtime/test_aot_abi_offsets.py"
@@ -283,6 +292,148 @@ for t in matches[:8]:
 PY
 )
   podman exec "$BUILDER_CONTAINER" python3 -c "$py_script" "$bdir" "$substr"
+}
+
+compile_check_one() {
+  local game="$1"
+  local variant="${2:-emu}"
+  resolve_builder "$game"
+  local bdir
+  case "$variant" in
+    emu)     bdir="$BUILDER_EMU_DIR" ;;
+    console) bdir="$BUILDER_CON_DIR" ;;
+    *) echo "error: expected [emu|console]" >&2; exit 2 ;;
+  esac
+  local changed
+  changed=$(python3 - "$ROOT" "$game" <<'PY'
+import pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+slug = sys.argv[2]
+files = []
+for repo_name in ("starboard-ctr", f"{slug}-switch"):
+    repo = root / repo_name
+    if not (repo / ".git").exists():
+        continue
+    out = subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True)
+    local_files = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        p = line[3:].strip()
+        if " -> " in p:
+            p = p.split(" -> ", 1)[1]
+        if p.endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hxx")):
+            local_files.append(p)
+    if not local_files:
+        diff = subprocess.check_output(["git", "-C", str(repo), "diff", "--name-only", "HEAD~1..HEAD"], text=True)
+        for p in diff.splitlines():
+            p = p.strip()
+            if p.endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hxx")):
+                local_files.append(p)
+    files.extend(local_files)
+print("\n".join(sorted(set(files))))
+PY
+)
+  if [ -z "$changed" ]; then
+    echo "=== compile-check ($game/$variant): no changed C/C++ files ==="
+    return 0
+  fi
+  local jobs="${STARBOARD_JOBS:-4}"
+  local t0 t1 dt
+  t0=$(timer_now)
+  echo "=== compile-check ($game/$variant) in $BUILDER_CONTAINER (-j$jobs) ==="
+  local py_check
+  py_check=$(cat <<'PY'
+import os, pathlib, subprocess, sys
+bdir, jobs = sys.argv[1], sys.argv[2]
+changed = [l.strip() for l in sys.argv[3].splitlines() if l.strip()]
+os.chdir(bdir)
+targets_out = subprocess.check_output(["ninja", "-t", "targets", "all"], text=True)
+all_objs = [
+    line.split(":")[0]
+    for line in targets_out.splitlines()
+    if line.strip() and line.split(":")[0].endswith(".o") and "tests.dir" not in line
+]
+cpp_stems = {pathlib.Path(f).stem for f in changed if f.endswith((".c", ".cc", ".cpp", ".cxx"))}
+hdr_names = [f for f in changed if f.endswith((".h", ".hpp", ".hxx"))]
+hdr_basenames = {os.path.basename(h) for h in hdr_names}
+
+matched = set()
+for obj in all_objs:
+    stem = pathlib.Path(obj).stem
+    if stem in cpp_stems:
+        matched.add(obj)
+
+if hdr_basenames:
+    deps_out = subprocess.check_output(["ninja", "-t", "deps"] + all_objs, text=True)
+    cur_obj = None
+    for line in deps_out.splitlines():
+        if line and not line[0].isspace() and ":" in line:
+            cur_obj = line.split(":", 1)[0].strip()
+        elif cur_obj is not None and line.startswith("    "):
+            dep = line.strip()
+            if os.path.basename(dep) in hdr_basenames:
+                for h in hdr_names:
+                    if dep.endswith(h) or dep.endswith("/" + os.path.basename(h)):
+                        matched.add(cur_obj)
+                        break
+
+if not matched:
+    print(f"compile-check: 0 affected Switch object targets ({len(changed)} changed file(s))")
+    sys.exit(0)
+
+ordered = sorted(matched)
+print(f"compile-check: compiling {len(ordered)} Switch object(s) (skipping ELF/NRO link)...")
+env = dict(os.environ)
+env["CCACHE_DIR"] = "/devbuild/ccache"
+r = subprocess.run(["ninja", "-j", jobs] + ordered, env=env)
+sys.exit(r.returncode)
+PY
+)
+  podman exec "$BUILDER_CONTAINER" python3 -c "$py_check" "$bdir" "$jobs" "$changed"
+  t1=$(timer_now)
+  dt=$(timer_diff "$t0" "$t1")
+  echo "-> compile-check ($game/$variant) OK in ${dt}s"
+}
+
+compile_check() {
+  local target="${1:-all}"
+  local variant="${2:-emu}"
+  if [ "$target" = "all" ]; then
+    for d in "$ROOT"/*-switch; do
+      [ -d "$d/.git" ] || continue
+      local slug
+      slug="$(basename "$d" -switch)"
+      resolve_builder "$slug"
+      podman ps --format '{{.Names}}' | grep -qx "$BUILDER_CONTAINER" || continue
+      compile_check_one "$slug" "$variant"
+    done
+  else
+    compile_check_one "$target" "$variant"
+  fi
+}
+
+analyze_logs() {
+  python3 "$SCRIPT_DIR/analyze_hw_logs.py" "$@"
+}
+
+verify_port() {
+  local target="${1:-all}"
+  shift || true
+  if [ "$target" = "all" ]; then
+    local rc=0
+    for d in "$ROOT"/*-switch; do
+      [ -d "$d/.git" ] || continue
+      local slug
+      slug="$(basename "$d" -switch)"
+      if [ -f "$WORK/verify-states/$slug/manifest.json" ]; then
+        python3 "$SCRIPT_DIR/verify_suite.py" "$slug" --work-dir "$WORK" "$@" || rc=1
+      fi
+    done
+    return "$rc"
+  else
+    python3 "$SCRIPT_DIR/verify_suite.py" "$target" --work-dir "$WORK" "$@"
+  fi
 }
 
 doctor() {
@@ -427,15 +578,18 @@ PY
 }
 
 case "$cmd" in
-  build)     build_switch "$@" ;;
-  test)      run_tests "$@" ;;
-  check-elf) check_elf "$@" ;;
-  bench-tu)  bench_tu "$@" ;;
-  pch)       toggle_pch "$@" ;;
-  ccache)    podman exec starboard-dev-builder sh -c 'CCACHE_DIR=/devbuild/ccache ccache -s' ;;
-  doctor)    doctor ;;
-  hygiene)   hygiene ;;
+  build)         build_switch "$@" ;;
+  compile-check) compile_check "$@" ;;
+  test)          run_tests "$@" ;;
+  analyze-logs)  analyze_logs "$@" ;;
+  verify)        verify_port "$@" ;;
+  check-elf)     check_elf "$@" ;;
+  bench-tu)      bench_tu "$@" ;;
+  pch)           toggle_pch "$@" ;;
+  ccache)        podman exec starboard-dev-builder sh -c 'CCACHE_DIR=/devbuild/ccache ccache -s' ;;
+  doctor)        doctor ;;
+  hygiene)       hygiene ;;
   *)
-    sed -n '2,15p' "$0"
+    sed -n '2,18p' "$0"
     ;;
 esac

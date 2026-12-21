@@ -735,6 +735,7 @@ private:
   std::atomic<uint64_t> hitchRefreshes{0U};
   std::atomic<uint64_t> hitchSoundFrames{0U};
   double hitchGuestMs = 0.0;
+  Sm3dlNativeGame::NativeA32GuestSpikeProfile hitchGuestSpike;
   std::array<std::atomic<uint64_t>, static_cast<size_t>(Sm3dlNativeGame::HitchCause::Count)>
       hitchCounts{};
   std::array<std::atomic<uint64_t>, 4U> hitchMicroBuckets{};

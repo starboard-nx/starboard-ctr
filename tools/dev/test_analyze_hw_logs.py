@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/dev/analyze_hw_logs.py."""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import analyze_hw_logs as triage  # noqa: E402
+
+
+class AnalyzeHwLogsTest(unittest.TestCase):
+    def test_latest_session_slicing_and_ranking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            (logs / "hitches.txt").write_text(
+                "session_start program=old.nro\n"
+                "frame=10 dt_ms=99.0 cause=shader prog_ms=90.0\n"
+                "session_start program=new.nro\n"
+                "frame=100 dt_ms=38.0 cause=render guest_ms=7.0 game_ms=8.5 shgen_ms=37.9 prog_new=0\n"
+                "frame=1000 dt_ms=31.0 cause=render guest_ms=0.5 game_ms=1.4 fs_n=2 fs_kb=32 fs_ms=30.8\n"
+                "frame=1645 dt_ms=30.5 cause=render guest_ms=0.5 game_ms=1.4 fs_n=2 fs_kb=32 fs_ms=30.2\n"
+                "frame=2290 dt_ms=31.2 cause=render guest_ms=0.5 game_ms=1.4 fs_n=2 fs_kb=32 fs_ms=30.9\n"
+                "frame=2935 dt_ms=30.9 cause=render guest_ms=0.5 game_ms=1.4 fs_n=2 fs_kb=32 fs_ms=30.4\n"
+                "frame=3500 dt_ms=60.0 cause=logica guest_ms=5.0 game_ms=65.0\n"
+            )
+            (logs / "perf.txt").write_text(
+                "host_frames=150 fps=60.0 guest=5.0 rt_ms_step=1.5 plan_worker_ms=1.0 drs=1 drs_scale=4.5 drs_downs=0 drs_ups=0 vsync_clock=1 vsync_resets=0 pacer_vsync_snap_max_us=120 gx_holds=0 guest_wait_drain_n=0 predecode_hit=10 predecode_miss=0 micro_17=0 micro_18_5=0 micro_20=0 micro_25=0 perf_writer_ms=0\n"
+                "dkperf host_frames=150 gpu_ms=8.5 gpu_max_ms=10.2 busy_max_ms=10.1 late_scene_frames=0 early_tail_late=0\n"
+                "host_frames=300 fps=59.2 guest=6.5 rt_ms_step=2.5 plan_worker_ms=3.1 drs=1 drs_scale=4.0 drs_downs=1 drs_ups=0 vsync_clock=0 vsync_resets=1 pacer_vsync_snap_max_us=150 gx_holds=0 guest_wait_drain_n=0 predecode_hit=20 predecode_miss=0 micro_17=4 micro_18_5=3 micro_20=2 micro_25=1 perf_writer_ms=54.2\n"
+                "dkperf host_frames=300 gpu_ms=12.0 gpu_max_ms=17.4 busy_max_ms=17.3 late_scene_frames=5 early_tail_late=5\n"
+            )
+            (logs / "spikes.txt").write_text(
+                "session_start\n"
+                "spike t=1.0 host=200 guest=100 kind=step refreshes=4 expected=1 stage=guest guest_ms=72.0 game_ms=73.0 render_ms=2.0 gpu_ms=9.0 pacer_ms=0.0 top=- top_ms=0.0 ctx=load guest_top=00123456:68.2 svc_top=0x32:1.5\n"
+            )
+            (logs / "deko3d.txt").write_text(
+                "shaders: fragment arithmetic fast\n"
+                "programs (frame): stages vertex=12 fragment=80 loaded=100 missing=0\n"
+                "programs (frame): compiled on the console 0 (0 ms in all, 0 blocking / 0.0 ms wait / max 0.0 ms, 0 waits cut short, 0 failed), read from the card 5, draws skipped while compiling 0\n"
+                "resources (frame): textures created=50 evicted=0 live=20 MiB predecoded=50 etc2=0 replacements=0 failures=0\n"
+                "pica (frame): raw_copies=0 derived=0 scanouts=300 fills=0 depth_fills_repeated=0 alpha_zero_drop_draws=100 depth_only_draws=20 clears=0\n"
+            )
+
+            rep = triage.analyze_logs_dir(pathlib.Path(tmp))
+            self.assertEqual(rep["hitches"]["count"], 6)
+            buckets = {b["bucket"]: b["count"] for b in rep["hitches"]["ranked_causes"]}
+            self.assertEqual(buckets["fs_sync_read"], 4)
+            self.assertEqual(buckets["shader_gen_cpu"], 1)
+            self.assertEqual(buckets["host_core0_non_guest"], 1)
+            cadences = rep["hitches"]["periodic_cadences"]
+            self.assertEqual(len(cadences), 1)
+            self.assertAlmostEqual(cadences[0]["period_frames"], 645.0, delta=1.0)
+            self.assertEqual(rep["perf"]["vsync_unlocked_windows"], 1)
+            self.assertEqual(rep["perf"]["total_late_scenes"], 5)
+            self.assertEqual(rep["spikes"]["worst_events"][0]["guest_top"], "00123456:68.2")
+            self.assertEqual(rep["deko3d"]["raw_copies"], 0)
+            text = triage.format_report(rep)
+            self.assertIn("PERIODIC: fs_sync_read every ~645.0 frames", text)
+            self.assertIn("guest_top=00123456:68.2", text)
+
+    def test_single_window_perf_with_dkperf_not_truncated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            (logs / "perf.txt").write_text(
+                "host_frames=150 fps=60.0 drs=1 drs_scale=4.5 gx_holds=0 micro_17=0\n"
+                "dkperf host_frames=150 gpu_ms=4.0 gpu_max_ms=5.0 late_scene_frames=0 early_tail_late=0\n"
+            )
+            rep = triage.analyze_logs_dir(logs)
+            self.assertEqual(rep["perf"]["windows"], 1)
+            self.assertEqual(rep["perf"]["drs_enabled"], 1)
+            self.assertAlmostEqual(rep["perf"]["gpu_max_ms"], 5.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

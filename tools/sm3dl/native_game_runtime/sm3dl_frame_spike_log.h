@@ -97,6 +97,14 @@ struct FrameSpikeSample {
   float DkWaitPresentMs = 0.0F;
   float DkAcquireMs = 0.0F;
   float DkQueueBufferMs = 0.0F;
+  // Longest AOT dispatch & SVC inside this host frame (guest_spike_profile).
+  uint32_t GuestTopEntryPc = 0U;
+  uint32_t GuestTopExitPc = 0U;
+  uint32_t GuestTopThreadPc = 0U;
+  float GuestTopMs = 0.0F;
+  uint32_t SvcTopImm = 0U;
+  uint32_t SvcTopPc = 0U;
+  float SvcTopMs = 0.0F;
 };
 
 struct FrameSpikeRecord {
@@ -259,13 +267,36 @@ inline int FormatFrameSpike(const FrameSpikeRecord &record, char *out, size_t si
     if (wrote <= 0 || static_cast<size_t>(wrote) >= sizeof(context) - used) break;
     used += static_cast<size_t>(wrote);
   }
+  char guestExtra[128] = "";
+  size_t extraUsed = 0U;
+  if (s.GuestTopMs >= 0.5F) {
+    const int n = std::snprintf(
+        guestExtra + extraUsed, sizeof(guestExtra) - extraUsed,
+        " guest_top=%08x->%08x@%08x:%.2f",
+        static_cast<unsigned>(s.GuestTopEntryPc),
+        static_cast<unsigned>(s.GuestTopExitPc),
+        static_cast<unsigned>(s.GuestTopThreadPc), s.GuestTopMs);
+    if (n > 0 && static_cast<size_t>(n) < sizeof(guestExtra) - extraUsed) {
+      extraUsed += static_cast<size_t>(n);
+    }
+  }
+  if (s.SvcTopMs >= 0.5F) {
+    const int n = std::snprintf(
+        guestExtra + extraUsed, sizeof(guestExtra) - extraUsed,
+        " svc_top=0x%02x@%08x:%.2f",
+        static_cast<unsigned>(s.SvcTopImm),
+        static_cast<unsigned>(s.SvcTopPc), s.SvcTopMs);
+    if (n > 0 && static_cast<size_t>(n) < sizeof(guestExtra) - extraUsed) {
+      extraUsed += static_cast<size_t>(n);
+    }
+  }
   return std::snprintf(
       out, size,
       "spike t=%.3f host=%llu guest=%llu kind=%s refreshes=%u expected=%u stage=%s "
       "guest_ms=%.2f game_ms=%.2f render_ms=%.2f render_wait_ms=%.2f pacer_ms=%.2f "
       "swap_ms=%.2f gpu_ms=%.2f top=%s top_ms=%.2f ctx=%s tex_new=%u prog_new=%u "
       "shader_new=%u dk_finish_ms=%.2f dk_fence_ms=%.2f dk_submit_ms=%.2f dk_present_ms=%.2f "
-      "dk_wait_present_ms=%.2f dk_acquire_ms=%.2f dk_qb_ms=%.2f\n",
+      "dk_wait_present_ms=%.2f dk_acquire_ms=%.2f dk_qb_ms=%.2f%s\n",
       s.TimeSeconds, static_cast<unsigned long long>(s.HostFrame),
       static_cast<unsigned long long>(s.GuestFrame), SpikeFrameKindName(s.Kind),
       static_cast<unsigned>(s.Refreshes), static_cast<unsigned>(s.Expected),
@@ -273,7 +304,8 @@ inline int FormatFrameSpike(const FrameSpikeRecord &record, char *out, size_t si
       s.RenderWaitMs, s.PacerWaitMs, s.SwapMs, s.GpuMs, SpikeTopStageName(s.TopStage),
       s.TopStageMs, context, static_cast<unsigned>(s.TexturesNew),
       static_cast<unsigned>(s.ProgramsNew), static_cast<unsigned>(s.ShadersNew), s.DkFinishMs, s.DkFenceMs,
-      s.DkSubmitMs, s.DkPresentMs, s.DkWaitPresentMs, s.DkAcquireMs, s.DkQueueBufferMs);
+      s.DkSubmitMs, s.DkPresentMs, s.DkWaitPresentMs, s.DkAcquireMs, s.DkQueueBufferMs,
+      guestExtra);
 }
 
 } // namespace Sm3dlNativeGame

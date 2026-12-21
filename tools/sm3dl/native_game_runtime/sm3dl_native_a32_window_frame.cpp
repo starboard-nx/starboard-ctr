@@ -609,12 +609,16 @@ bool NativeA32WindowSession::RunFrame() {
       const double busyMs = std::max(0.0, frameMs - waitMs - inputDelayMs);
       const double guestMs =
           (phaseTiming.GuestSeconds - previous.GuestSeconds) * 1000.0;
-      renderStream.Submit([&, busyMs, guestMs,
+      const auto guestSpike = processStorage.has_value()
+                                  ? processStorage->TakeGuestSpikeProfile()
+                                  : Sm3dlNativeGame::NativeA32GuestSpikeProfile{};
+      renderStream.Submit([&, busyMs, guestMs, guestSpike,
                            refreshes = previous.Refreshes,
                            step = hostFrameCompletedStep] {
         cadenceGovernor.ObserveGameFrame(busyMs, guestMs, refreshes, step);
         hitchGameBusyMs = busyMs;
         hitchGuestMs = guestMs;
+        hitchGuestSpike = guestSpike;
       });
     }
     previous.Valid = true;

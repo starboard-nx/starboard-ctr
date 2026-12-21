@@ -124,6 +124,15 @@ class AsyncLineWriter final {
     AsyncLineWriter(const AsyncLineWriter&) = delete;
     AsyncLineWriter& operator=(const AsyncLineWriter&) = delete;
 
+    // Pre-starts the writer thread during setup so the first live Push() never
+    // pays threadCreate latency on the game or render thread.
+    void Start() {
+        std::lock_guard lock(mMutex);
+        if (!mThread.joinable() && !mStopped) {
+            mThread = std::thread([this] { Loop(); });
+        }
+    }
+
     // False when the line was dropped (queue full).
     bool Push(std::string text) {
         bool notify = false;

@@ -2377,6 +2377,8 @@ int main(int argc, char** argv) {
     // in PICA's shared 512-word program RAM must preserve StateKey, while changing
     // any reachable instruction or referenced swizzle must alter StateKey.
     {
+        using Sm3dlNativeGame::ComputeSm3dlPicaVertexShaderStateKey;
+        using Sm3dlNativeGame::Sm3dlPicaDrawPacket;
         auto pkt = std::make_unique<Sm3dlPicaDrawPacket>();
         pkt->VertexShader.ProgramWordCount = 32U;
         pkt->VertexShader.SwizzleWordCount = 16U;

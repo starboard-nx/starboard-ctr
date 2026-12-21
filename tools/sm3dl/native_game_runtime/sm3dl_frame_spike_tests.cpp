@@ -357,6 +357,29 @@ void TestClassificationRingAndFormat() {
   // Full ring buffer: drops and counts, without blocking.
   for (int index = 0; index < 10; ++index) (void)ring.Push({});
   Require(ring.Dropped() == 2U, "drops of the full ring buffer");
+  // Guest spike attribution formatting (guest_top and svc_top appended only when >= 0.5 ms).
+  {
+    FrameSpikeRecord profRec;
+    profRec.Stage = SpikeStage::Guest;
+    profRec.Sample.HostFrame = 77U;
+    profRec.Sample.GuestMs = 44.5F;
+    profRec.Sample.GameBusyMs = 45.0F;
+    profRec.Sample.GuestTopEntryPc = 0x001a4b20U;
+    profRec.Sample.GuestTopExitPc = 0x001a4e90U;
+    profRec.Sample.GuestTopThreadPc = 0x00100000U;
+    profRec.Sample.GuestTopMs = 38.25F;
+    profRec.Sample.SvcTopImm = 0x32U;
+    profRec.Sample.SvcTopPc = 0x0021c044U;
+    profRec.Sample.SvcTopMs = 1.75F;
+    char line[640];
+    const int n = FormatFrameSpike(profRec, line, sizeof(line));
+    Require(n > 0 && static_cast<size_t>(n) < sizeof(line), "guest spike line fits");
+    const std::string formatted(line, static_cast<size_t>(n));
+    Require(formatted.find("guest_top=001a4b20->001a4e90@00100000:38.25") != std::string::npos,
+            "guest_top formatted with entry, exit, thread, and ms");
+    Require(formatted.find("svc_top=0x32@0021c044:1.75") != std::string::npos,
+            "svc_top formatted with immediate, pc, and ms");
+  }
 }
 
 // Drift: display 0.2% slower than the pacer, everything fits in the budget

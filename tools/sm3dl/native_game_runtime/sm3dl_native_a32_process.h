@@ -126,6 +126,16 @@ struct NativeA32ThreadTime {
 };
 inline constexpr size_t kNativeA32ThreadTimeSlots = 16U;
 
+struct NativeA32GuestSpikeProfile {
+    uint64_t MaxAotNanoseconds = 0U;
+    uint32_t MaxAotEntryPc = 0U;
+    uint32_t MaxAotExitPc = 0U;
+    uint32_t MaxAotThreadEntryPc = 0U;
+    uint64_t MaxSvcNanoseconds = 0U;
+    uint32_t MaxSvcImmediate = 0U;
+    uint32_t MaxSvcPc = 0U;
+};
+
 class NativeA32Process {
   public:
     NativeA32Process(const sm3dl::recomp::a32::Registry& registry,
@@ -195,6 +205,11 @@ class NativeA32Process {
     NativeA32ProcessTimingStats TimingStats() const noexcept;
     void SetThreadTimingEnabled(bool enabled) noexcept;
     bool ThreadTimingEnabled() const noexcept { return mThreadTimingEnabled; }
+    void SetGuestSpikeProfileEnabled(bool enabled) noexcept;
+    bool GuestSpikeProfileEnabled() const noexcept {
+        return mGuestSpikeProfileEnabled;
+    }
+    NativeA32GuestSpikeProfile TakeGuestSpikeProfile() noexcept;
     void SetManualCompiledFunctionsEnabled(bool enabled) noexcept {
         mManualCompiledFunctions = enabled;
     }
@@ -315,6 +330,8 @@ class NativeA32Process {
     bool mTimingEnabled = false;
     NativeA32ProcessTimingStats mTimingStats;
     bool mThreadTimingEnabled = false;
+    bool mGuestSpikeProfileEnabled = false;
+    NativeA32GuestSpikeProfile mGuestSpikeProfile;
     bool mManualCompiledFunctions = false;
     std::array<NativeA32ThreadTime, kNativeA32ThreadTimeSlots> mThreadTimes{};
 };

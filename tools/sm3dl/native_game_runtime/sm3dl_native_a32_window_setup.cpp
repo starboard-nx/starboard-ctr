@@ -1426,6 +1426,7 @@ void NativeA32WindowSession::Setup() {
     constexpr uint64_t kLogRotateBytes = 8ULL << 20U;
     constexpr uint32_t kPerfGatherMs = 15000U;
     perfWriter.emplace(titleHooks.Identity.SwitchLogPath("perf.txt"), 32U, kPerfGatherMs, kLogRotateBytes);
+    perfWriter->Start();
     // One open of the file per second at most (a line per late picture came to 9 opens a second on the console).
     hitchWriter.emplace(titleHooks.Identity.SwitchLogPath("hitches.txt"), 256U, 1000U, kLogRotateBytes);
     if (std::ifstream hitchThrIn = OpenSwitchBootConfig("hitch_threshold_ms"); hitchThrIn) {
@@ -2147,6 +2148,13 @@ void NativeA32WindowSession::Setup() {
               static_cast<int64_t>(pacerVsyncOffsetMs * 1.0e6)));
     }
     if (frameSpikesEnabled) {
+      bool guestSpikeProfile = true;
+      if (std::ifstream profIn = OpenSwitchBootConfig("guest_spike_profile"); profIn) {
+        std::string word;
+        profIn >> word;
+        guestSpikeProfile = word != "0" && word != "off" && word != "false";
+      }
+      process.SetGuestSpikeProfileEnabled(guestSpikeProfile);
       spikeWriter.emplace(titleHooks.Identity.SwitchLogPath("spikes.txt"), 256U, 1000U, 8ULL << 20U);
       char header[256];
       std::snprintf(header, sizeof(header),

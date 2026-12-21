@@ -637,8 +637,10 @@ NativeA32ProcessRunResult NativeA32Process::Run(
         mPendingFallback = {};
         auto& state = CurrentThreadState();
         const uint32_t dispatchBudget = DispatchBlockBudget(blockLimitPerDispatch);
-        const bool timed = mTimingEnabled || mThreadTimingEnabled;
+        const bool timed =
+            mTimingEnabled || mThreadTimingEnabled || mGuestSpikeProfileEnabled;
         const uint32_t dispatchThreadId = mCurrentThreadId;
+        const uint32_t dispatchEntryPc = state.r[15];
         const auto dispatchStart = timed ? TimingClock::now()
                                          : TimingClock::time_point{};
         CpuPhaseProbe::Scope cpuDispatch(CpuPhaseProbe::Phase::Aot);
@@ -665,6 +667,14 @@ NativeA32ProcessRunResult NativeA32Process::Run(
         if (timed) {
             const uint64_t nanoseconds = ElapsedNanoseconds(dispatchStart);
             if (mThreadTimingEnabled) AddThreadTime(dispatchThreadId, nanoseconds);
+            if (mGuestSpikeProfileEnabled &&
+                nanoseconds > mGuestSpikeProfile.MaxAotNanoseconds) {
+                mGuestSpikeProfile.MaxAotNanoseconds = nanoseconds;
+                mGuestSpikeProfile.MaxAotEntryPc = dispatchEntryPc;
+                mGuestSpikeProfile.MaxAotExitPc = exit.pc;
+                mGuestSpikeProfile.MaxAotThreadEntryPc =
+                    ThreadEntryAddress(dispatchThreadId).value_or(0U);
+            }
             if (mTimingEnabled) {
                 ++mTimingStats.DispatchCalls;
                 mTimingStats.DispatchNanoseconds += nanoseconds;
@@ -719,6 +729,12 @@ NativeA32ProcessRunResult NativeA32Process::Run(
             const uint64_t svcNanoseconds =
                 timed ? ElapsedNanoseconds(svcStart) : 0U;
             if (mThreadTimingEnabled) AddThreadTime(dispatchThreadId, svcNanoseconds);
+            if (mGuestSpikeProfileEnabled &&
+                svcNanoseconds > mGuestSpikeProfile.MaxSvcNanoseconds) {
+                mGuestSpikeProfile.MaxSvcNanoseconds = svcNanoseconds;
+                mGuestSpikeProfile.MaxSvcImmediate = exit.detail;
+                mGuestSpikeProfile.MaxSvcPc = exit.pc;
+            }
             if (mTimingEnabled) {
                 ++mTimingStats.SvcCalls;
                 const uint64_t nanoseconds = svcNanoseconds;
@@ -1044,6 +1060,17 @@ NativeA32ProcessTimingStats NativeA32Process::TimingStats() const noexcept {
 void NativeA32Process::SetThreadTimingEnabled(bool enabled) noexcept {
     mThreadTimingEnabled = enabled;
     mThreadTimes = {};
+}
+
+void NativeA32Process::SetGuestSpikeProfileEnabled(bool enabled) noexcept {
+    mGuestSpikeProfileEnabled = enabled;
+    mGuestSpikeProfile = {};
+}
+
+NativeA32GuestSpikeProfile NativeA32Process::TakeGuestSpikeProfile() noexcept {
+    const NativeA32GuestSpikeProfile snapshot = mGuestSpikeProfile;
+    mGuestSpikeProfile = {};
+    return snapshot;
 }
 
 void NativeA32Process::AddThreadTime(uint32_t threadId,

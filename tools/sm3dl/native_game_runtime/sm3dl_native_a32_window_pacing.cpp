@@ -546,6 +546,15 @@ void NativeA32WindowSession::ObserveFrameSpike(uint8_t frameKind,
       return;
     spikePending->GuestMs = static_cast<float>(hitchGuestMs);
     spikePending->GameBusyMs = static_cast<float>(hitchGameBusyMs);
+    spikePending->GuestTopEntryPc = hitchGuestSpike.MaxAotEntryPc;
+    spikePending->GuestTopExitPc = hitchGuestSpike.MaxAotExitPc;
+    spikePending->GuestTopThreadPc = hitchGuestSpike.MaxAotThreadEntryPc;
+    spikePending->GuestTopMs =
+        static_cast<float>(hitchGuestSpike.MaxAotNanoseconds) / 1.0e6F;
+    spikePending->SvcTopImm = hitchGuestSpike.MaxSvcImmediate;
+    spikePending->SvcTopPc = hitchGuestSpike.MaxSvcPc;
+    spikePending->SvcTopMs =
+        static_cast<float>(hitchGuestSpike.MaxSvcNanoseconds) / 1.0e6F;
     (void)Sm3dlNativeGame::ObserveFrameSpike(*spikePending, spikePendingPeriodMs,
                                              spikeTotals, spikeRing);
     spikePending.reset();
@@ -643,7 +652,7 @@ void NativeA32WindowSession::DrainFrameSpikes() {
   if (!spikeWriter.has_value())
     return;
   std::string batch;
-  char line[512];
+  char line[640];
   (void)spikeRing.Drain([&](const Sm3dlNativeGame::FrameSpikeRecord &record) {
     const int size = Sm3dlNativeGame::FormatFrameSpike(record, line, sizeof(line));
     if (size > 0)
