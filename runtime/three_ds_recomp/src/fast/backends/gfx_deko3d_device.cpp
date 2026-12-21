@@ -1349,10 +1349,15 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     if (split && t[1] >= t[0] && t[3] >= t[1] && t[3] >= t[2]) {
         // When SubmitTail() ran before the pacer wait, t[2] is submitted while
         // the scene may still be running so t[2] - t[1] is naturally near zero;
-        // TailFence polled right before dkQueuePresentImage is the true signal
-        // of whether GPU work finished before the swap.
+        // TailFence polled right before dkQueuePresentImage signals completion,
+        // unless the GPU finished the scene early and sat on dkQueueAcquireImage's
+        // async display-release wait (gpuAcquireWaitNs >= 1.5 ms, normal tail).
+        const uint64_t effectiveT2Early = t[2] >= t[1] ? t[2] : t[1];
+        const uint64_t gpuAcquireWaitNs = GpuTicksToNs(effectiveT2Early - t[1]);
+        const uint64_t earlyTailNs = GpuTicksToNs(t[3] - effectiveT2Early);
         const bool late = slot.TailFenceArmed
-                              ? !slot.TailFinishedBeforeSwap
+                              ? Deko3dIsEarlyTailLate(slot.TailFinishedBeforeSwap,
+                                                      gpuAcquireWaitNs, earlyTailNs)
                               : (t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks);
         tailLate = late;
         if (late) {

@@ -149,9 +149,20 @@ class GpuVariantTuner {
                 mOverBudgetStreak = 0U;
             }
             if (mHeld >= mConfig.MinimumHoldPictures && mHoldMeanMs > 0.0 &&
-                std::abs(mMeanMs - mHoldMeanMs) >= mConfig.DriftRetrial * mHoldMeanMs && mMeanMs > mConfig.ExitMs) {
-                StartTrial();
-                break;
+                mMeanMs > mConfig.ExitMs) {
+                const bool driftedSlower =
+                    mMeanMs >= mHoldMeanMs * (1.0 + mConfig.DriftRetrial);
+                // Only re-probe on a faster-GPU drift when B (prepass) is active
+                // and GPU time is still heavy enough to matter; panning from an
+                // 11 ms angle to a light 8 ms angle must not start a mid-scene
+                // 120-picture prepass oscillation trial.
+                const bool driftedFasterHeavyB =
+                    mChosenB && mMeanMs > mConfig.EnterMs + 1.5 &&
+                    mMeanMs <= mHoldMeanMs * (1.0 - mConfig.DriftRetrial);
+                if (driftedSlower || driftedFasterHeavyB) {
+                    StartTrial();
+                    break;
+                }
             }
             if (mHeld >= mHoldTarget) {
                 if (mMeanMs < mConfig.ExitMs) {

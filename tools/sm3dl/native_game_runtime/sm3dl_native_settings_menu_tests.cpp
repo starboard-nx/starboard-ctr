@@ -1847,6 +1847,9 @@ int main() {
                 const char* controlsTr = TranslateUiText("Controls", lang);
                 Require(controlsTr != nullptr && controlsTr[0] != '\0',
                         "Controls translates for every supported language");
+                const char* dpadTr = TranslateUiText("D-Pad Up", lang);
+                Require(dpadTr != nullptr && dpadTr[0] != '\0',
+                        "D-Pad direction labels translate for every supported language");
             }
             Require(TranslateUiText("Settings", "en") == nullptr, "English returns nullptr (pass-through)");
             Require(std::string(TranslateUiCStr("Settings", "en")) == "Settings", "English CStr passes through");

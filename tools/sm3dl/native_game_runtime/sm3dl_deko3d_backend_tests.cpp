@@ -1766,6 +1766,15 @@ void TestDeko3dLatencyDefaults() {
   Require(!ResolveDeko3dEarlyTail(true, " 0\n"),
           "early tail 0 must disable");
 
+  Require(!Deko3dIsEarlyTailLate(true, 0ULL, 1'200'000ULL),
+          "on-time early tail must never report late");
+  Require(Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL),
+          "unfinished early tail without display-release wait must report late");
+  Require(!Deko3dIsEarlyTailLate(false, 12'200'000ULL, 1'300'000ULL),
+          "pipelined display-release wait (>= 1.5 ms) with fast tail must not report gpu_late");
+  Require(Deko3dIsEarlyTailLate(false, 2'000'000ULL, 9'000'000ULL),
+          "abnormally slow scanout tail (>= 8 ms) after display-release wait must still report late");
+
   Require(ResolveDeko3dAlphaZeroDrop(false, ""),
           "alpha zero drop must default on");
   Require(ResolveDeko3dAlphaZeroDrop(true, ""),

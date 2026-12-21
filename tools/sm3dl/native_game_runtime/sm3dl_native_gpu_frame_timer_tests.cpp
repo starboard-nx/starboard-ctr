@@ -225,6 +225,20 @@ void TestDepthPrepassDefaultTunerThresholds() {
     runWithLag(tuner, 13.0, 14.5, 200);
     CHECK(tuner.Trials() == trialsBefore);
   }
+
+  // Lightening drift guard: holding B at 11.5 ms and panning to a lighter 8.0 ms
+  // view (still above ExitMs) must NOT start a mid-scene oscillation trial.
+  {
+    GpuVariantTuner::Config cfg;
+    cfg.HoldPictures = 5000U;
+    cfg.MinimumHoldPictures = 50U;
+    GpuVariantTuner tuner(cfg);
+    runWithLag(tuner, 15.0, 11.5, 200);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+    const uint64_t trialsBefore = tuner.Trials();
+    runWithLag(tuner, 8.0, 8.0, 400);
+    CHECK(tuner.Trials() == trialsBefore);
+  }
 }
 
 } // namespace

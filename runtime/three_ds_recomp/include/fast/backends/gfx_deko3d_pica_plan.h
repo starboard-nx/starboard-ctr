@@ -821,6 +821,29 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
     return trimmed.empty() || trimmed.front() != '0';
 }
 
+// Whether an early-tail frame actually missed its GPU deadline before swap.
+// On triple-buffered Switch swapchains with SubmitTail() enabled, dkQueueAcquireImage
+// queues an async display-release wait on the GPU. When the scene finishes well
+// ahead of VSync and the GPU waits >= 1.5 ms for the display compositor to release
+// the next swapchain image before running a normal (< 8 ms) scanout tail, TailFence
+// naturally signals after EndFrame() even on light 4-7 ms frames and must not be
+// misclassified as GPU-late (which would spam hitches.txt and penalise DRS).
+constexpr uint64_t kEarlyTailDisplayReleaseWaitNs = 1'500'000ULL;
+constexpr uint64_t kEarlyTailNormalTailCeilingNs = 8'000'000ULL;
+
+[[nodiscard]] constexpr bool Deko3dIsEarlyTailLate(bool tailFinishedBeforeSwap,
+                                                   uint64_t gpuAcquireWaitNs,
+                                                   uint64_t tailNs) noexcept {
+    if (tailFinishedBeforeSwap) {
+        return false;
+    }
+    if (gpuAcquireWaitNs >= kEarlyTailDisplayReleaseWaitNs &&
+        tailNs < kEarlyTailNormalTailCeilingNs) {
+        return false;
+    }
+    return true;
+}
+
 // config/deko3d_alpha_zero_drop: on by default so alpha-blended draws that
 // write neither depth nor stencil drop alpha==0 fragments before blending;
 // "0" disables for A/B comparison.

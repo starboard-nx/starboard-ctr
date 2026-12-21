@@ -147,6 +147,17 @@ bool HasAllFontGlyphs(ImFont* font, std::string_view text) noexcept {
     return true;
 }
 
+const char* TranslateButtonMapActionLabel(const char* rawLabel, std::string_view uiLang) noexcept {
+    if (rawLabel == nullptr) return "";
+    // Keep 3DS hardware button names "Select" / "Start" verbatim instead of
+    // resolving "Select" to the localised menu footer verb ("Choose").
+    const std::string_view view(rawLabel);
+    if (view == "Select" || view == "Start") {
+        return rawLabel;
+    }
+    return TranslateUiCStr(rawLabel, uiLang);
+}
+
 const char* NativeLanguageDisplayName(ImFont* font, std::string_view code, const char* fallback) noexcept {
     const char* endonym = nullptr;
     if (code == "en") endonym = "English";
@@ -2450,9 +2461,12 @@ void DrawMenuImpl(State& state, float width, float height) {
             std::string callout;
             if (state.ButtonMapCapturing) {
                 callout = TranslateUiDynamic(
-                    std::string("Rebinding ") + ButtonMapActionLabel(static_cast<size_t>(cursor)), uiLang);
+                    std::string("Rebinding ") +
+                        TranslateButtonMapActionLabel(ButtonMapActionLabel(static_cast<size_t>(cursor)), uiLang),
+                    uiLang);
             } else {
-                callout = std::string(TranslateUiCStr(ButtonMapActionLabel(static_cast<size_t>(cursor)), uiLang)) +
+                callout = std::string(TranslateButtonMapActionLabel(
+                              ButtonMapActionLabel(static_cast<size_t>(cursor)), uiLang)) +
                           "  ->  Switch " + TranslateUiCStr(SwitchGamepadButtonLabel(highlightedBound), uiLang);
             }
             const float callSz = std::round(height * 0.0195F);
@@ -2543,8 +2557,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                     isCapturingRow ? "Press a button..." : SwitchGamepadButtonLabel(bound), uiLang);
                 const float pillTxtW = TextWidth(BodyFont(fonts, pillTextSz), pillTextSz, pillLabel);
                 const float minPillW = isCapturingRow ? ((iMax.x - iMin.x) * 0.44F) : (itemH * 1.75F);
-                const float pillW = std::min((iMax.x - iMin.x) * 0.58F,
-                                             std::max(minPillW, pillTxtW + pillH * 0.90F));
+                const float pillW = std::min((iMax.x - iMin.x) * 0.50F,
+                                             std::max(minPillW, pillTxtW + pillH * 1.05F));
                 const ImVec2 pMax(iMax.x - std::round(itemH * 0.24F), std::round(iMidY + pillH * 0.5F));
                 const ImVec2 pMin(pMax.x - pillW, std::round(iMidY - pillH * 0.5F));
                 const float pRad = pillH * 0.46F;
@@ -2558,7 +2572,7 @@ void DrawMenuImpl(State& state, float width, float height) {
                                        : (isFocused ? ContrastTextOn(kSelectRim) : kControlText);
                 list->AddRectFilled(pMin, pMax, pFill, pRad);
                 list->AddRect(pMin, pMax, pBorder, pRad, 0, (isFocused || isCapturingRow || liveDown) ? 1.5F : 1.0F);
-                const float maxPillTxtW = std::max(24.0F, pillW - pillH * 0.55F);
+                const float maxPillTxtW = std::max(24.0F, pillW - pillH * 0.85F);
                 const float drawPillSz =
                     pillTxtW > maxPillTxtW ? std::max(10.0F, pillTextSz * (maxPillTxtW / pillTxtW)) : pillTextSz;
                 const float drawnPillW = TextWidth(BodyFont(fonts, drawPillSz), drawPillSz, pillLabel);
@@ -2568,7 +2582,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                              pInk, pillLabel);
 
                 // Left-side 3DS action label + subtle modified indicator dot.
-                const char* actionLabel = TranslateUiCStr(ButtonMapActionLabel(static_cast<size_t>(idx)), uiLang);
+                const char* actionLabel = TranslateButtonMapActionLabel(
+                    ButtonMapActionLabel(static_cast<size_t>(idx)), uiLang);
                 const float lblX = std::round(iMin.x + itemH * 0.46F);
                 const float modSpace = isModified ? (itemH * 0.34F) : 0.0F;
                 const float maxLblW = std::max(40.0F, (pMin.x - itemH * 0.30F - modSpace) - lblX);

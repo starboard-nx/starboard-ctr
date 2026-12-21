@@ -481,6 +481,22 @@ bool NativeA32WindowSession::RunFrame() {
   bool resumeDiscontinuity = false;
   bool focusRestoredDiscontinuity = false;
 #if defined(__SWITCH__)
+  struct SwitchAppletResumeHook {
+    AppletHookCookie Cookie{};
+    std::atomic<bool> OsResumed{false};
+    static void Callback(AppletHookType hook, void *param) {
+      if (param == nullptr) return;
+      if (hook == AppletHookType_OnResume ||
+          hook == AppletHookType_OnFocusState ||
+          hook == AppletHookType_OnOperationMode) {
+        static_cast<SwitchAppletResumeHook *>(param)->OsResumed.store(
+            true, std::memory_order_release);
+      }
+    }
+    SwitchAppletResumeHook() { appletHook(&Cookie, &Callback, this); }
+    ~SwitchAppletResumeHook() { appletUnhook(&Cookie); }
+  };
+  static SwitchAppletResumeHook switchAppletResumeHook;
   static bool switchWasInFocus = true;
   const bool switchInFocus = (appletGetFocusState() == AppletFocusState_InFocus);
   if (!switchInFocus) {
@@ -517,7 +533,9 @@ bool NativeA32WindowSession::RunFrame() {
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
     return true;
   }
-  if (!switchWasInFocus) {
+  const bool osHookResumed =
+      switchAppletResumeHook.OsResumed.exchange(false, std::memory_order_acq_rel);
+  if (!switchWasInFocus || osHookResumed) {
     switchWasInFocus = true;
     resumeDiscontinuity = true;
     focusRestoredDiscontinuity = true;
@@ -570,6 +588,11 @@ bool NativeA32WindowSession::RunFrame() {
   if (hostArgs.FixedDeltaSeconds <= 0.0 && !hostArgs.ThroughputBenchmark &&
       preparationScreen.Done() && rawElapsedSeconds >= 0.25) {
     resumeDiscontinuity = true;
+    // A single-frame wall-clock gap >= 5 s cannot be a normal in-focus loading
+    // pause; treat it as an OS sleep/suspend so the VSync phase re-acquires cleanly.
+    if (rawElapsedSeconds >= 5.0) {
+      focusRestoredDiscontinuity = true;
+    }
   }
   static bool resetFpsCounterAfterResume = false;
   if (resumeDiscontinuity) {
@@ -588,6 +611,7 @@ bool NativeA32WindowSession::RunFrame() {
       // vsync_clock=0 for the rest of the session whenever acquire_wait=0.
       if (focusRestoredDiscontinuity) {
         vsyncClock.ResetAcquire();
+        Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
       }
       cadenceGovernor.ResetAfterDiscontinuity();
     });
