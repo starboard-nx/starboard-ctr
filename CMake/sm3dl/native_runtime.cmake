@@ -4,6 +4,7 @@
 
 add_library(sm3dl_switch_loading_screen STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_switch_loading_screen.cpp
+    tools/sm3dl/native_game_runtime/starboard_ui_i18n.cpp
 )
 target_include_directories(sm3dl_switch_loading_screen PUBLIC
     tools/sm3dl/native_game_runtime

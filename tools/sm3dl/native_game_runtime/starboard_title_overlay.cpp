@@ -49,7 +49,7 @@ std::optional<std::vector<uint8_t>> ReadTitleGameArchive(std::string_view path) 
 }
 
 std::string TitleActiveLanguageCode() {
-    return Sm3dlNativeGame::SettingsMenuRuntime::ActiveBootLanguageCode();
+    return Sm3dlNativeGame::SettingsMenuRuntime::ActiveUiLanguageCode();
 }
 
 uint64_t TitleOverlayAssetGeneration() noexcept {

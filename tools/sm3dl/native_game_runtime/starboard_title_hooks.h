@@ -169,6 +169,9 @@ struct TitleSettingsProvider {
     std::span<const TitleSettingRowSpec> Rows{};
     void (*OnSettingChanged)(std::string_view key, int valueIndex) noexcept = nullptr;
     std::span<const TitleSettingCategoryStyle> CategoryStyles{};
+    // Optional per-title UI string translator (English key + ISO language code ->
+    // UTF-8 translation, or nullptr to fall back to Starboard's shared table).
+    const char* (*TranslateText)(std::string_view enText, std::string_view langCode) noexcept = nullptr;
 };
 
 [[nodiscard]] constexpr const TitleSettingCategoryStyle* FindTitleSettingCategoryStyle(

@@ -1,5 +1,6 @@
 #include "sm3dl_switch_loading_screen.h"
 #include "starboard_title_identity.h"
+#include "starboard_ui_i18n.h"
 
 #include <algorithm>
 #include <array>
@@ -300,7 +301,77 @@ struct CachedFontSize {
     float Ascent = 0.0F;
     float Descent = 0.0F;
     std::array<CachedGlyph, 95> Ascii{};
+    std::unordered_map<int, CachedGlyph> Extra;
 };
+
+int DecodeUtf8Next(std::string_view text, size_t& pos) noexcept {
+    if (pos >= text.size()) return 0;
+    const unsigned char b0 = static_cast<unsigned char>(text[pos++]);
+    if (b0 < 0x80U) return static_cast<int>(b0);
+    if ((b0 & 0xE0U) == 0xC0U && pos < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[pos++]);
+        return ((static_cast<int>(b0 & 0x1FU)) << 6) | static_cast<int>(b1 & 0x3FU);
+    }
+    if ((b0 & 0xF0U) == 0xE0U && pos + 1U < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[pos++]);
+        const unsigned char b2 = static_cast<unsigned char>(text[pos++]);
+        return ((static_cast<int>(b0 & 0x0FU)) << 12) |
+               ((static_cast<int>(b1 & 0x3FU)) << 6) |
+               static_cast<int>(b2 & 0x3FU);
+    }
+    if ((b0 & 0xF8U) == 0xF0U && pos + 2U < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[pos++]);
+        const unsigned char b2 = static_cast<unsigned char>(text[pos++]);
+        const unsigned char b3 = static_cast<unsigned char>(text[pos++]);
+        return ((static_cast<int>(b0 & 0x07U)) << 18) |
+               ((static_cast<int>(b1 & 0x3FU)) << 12) |
+               ((static_cast<int>(b2 & 0x3FU)) << 6) |
+               static_cast<int>(b3 & 0x3FU);
+    }
+    return ' ';
+}
+
+#if defined(__SWITCH__)
+std::string DetectEarlySwitchUiLanguage() {
+    const auto& titleId = StarboardCtr::GetTitleIdentity();
+    if (std::FILE* f = std::fopen(titleId.SwitchConfigPath("language").c_str(), "rb")) {
+        char buf[16]{};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1U, f);
+        std::fclose(f);
+        std::string code(buf, n);
+        while (!code.empty() && (code.back() == '\r' || code.back() == '\n' || code.back() == ' ' || code.back() == '\t')) {
+            code.pop_back();
+        }
+        if (!code.empty() && code != "auto") {
+            return code;
+        }
+    }
+    if (R_SUCCEEDED(setInitialize())) {
+        u64 langCode = 0;
+        SetLanguage sysLang = SetLanguage_ENUS;
+        const bool ok = R_SUCCEEDED(setGetSystemLanguage(&langCode)) &&
+                        R_SUCCEEDED(setMakeLanguage(langCode, &sysLang));
+        setExit();
+        if (ok) {
+            switch (sysLang) {
+            case SetLanguage_JA: return "ja";
+            case SetLanguage_DE: return "de";
+            case SetLanguage_FR:
+            case SetLanguage_FRCA: return "fr";
+            case SetLanguage_ES:
+            case SetLanguage_ES419: return "es";
+            case SetLanguage_IT: return "it";
+            case SetLanguage_NL: return "nl";
+            case SetLanguage_PT:
+            case SetLanguage_PTBR: return "pt";
+            case SetLanguage_RU: return "ru";
+            default: break;
+            }
+        }
+    }
+    return "en";
+}
+#endif
 
 } // namespace
 
@@ -308,9 +379,29 @@ struct LoadingScreenSoftwareRenderer::Impl {
     std::vector<uint8_t> TtfData;
     stbtt_fontinfo FontInfo{};
     bool HasTtf = false;
+    std::string UiLang = "en";
     std::unordered_map<int, CachedFontSize> SizeCache;
 
-    const CachedFontSize* GetOrBuildSize(int pixelHeight) {
+    CachedGlyph BakeGlyph(int cp, float scale) const {
+        CachedGlyph glyph;
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&FontInfo, cp, &adv, &lsb);
+        glyph.Advance = static_cast<float>(adv) * scale;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        stbtt_GetCodepointBitmapBox(&FontInfo, cp, scale, scale, &x0, &y0, &x1, &y1);
+        glyph.OffsetX = x0;
+        glyph.OffsetY = y0;
+        glyph.Width = std::max(0, x1 - x0);
+        glyph.Height = std::max(0, y1 - y0);
+        if (glyph.Width > 0 && glyph.Height > 0) {
+            glyph.Alpha.assign(static_cast<size_t>(glyph.Width) * static_cast<size_t>(glyph.Height), 0U);
+            stbtt_MakeCodepointBitmap(&FontInfo, glyph.Alpha.data(), glyph.Width, glyph.Height,
+                                      glyph.Width, scale, scale, cp);
+        }
+        return glyph;
+    }
+
+    CachedFontSize* GetOrBuildSize(int pixelHeight) {
         if (!HasTtf || pixelHeight <= 0) return nullptr;
         if (const auto it = SizeCache.find(pixelHeight); it != SizeCache.end()) {
             return &it->second;
@@ -324,57 +415,57 @@ struct LoadingScreenSoftwareRenderer::Impl {
         baked.Descent = static_cast<float>(descent) * baked.Scale;
 
         for (int cp = 0x20; cp <= 0x7E; ++cp) {
-            CachedGlyph& glyph = baked.Ascii[static_cast<size_t>(cp - 0x20)];
-            int adv = 0, lsb = 0;
-            stbtt_GetCodepointHMetrics(&FontInfo, cp, &adv, &lsb);
-            glyph.Advance = static_cast<float>(adv) * baked.Scale;
-            int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-            stbtt_GetCodepointBitmapBox(&FontInfo, cp, baked.Scale, baked.Scale, &x0, &y0, &x1, &y1);
-            glyph.OffsetX = x0;
-            glyph.OffsetY = y0;
-            glyph.Width = std::max(0, x1 - x0);
-            glyph.Height = std::max(0, y1 - y0);
-            if (glyph.Width > 0 && glyph.Height > 0) {
-                glyph.Alpha.assign(static_cast<size_t>(glyph.Width) * static_cast<size_t>(glyph.Height), 0U);
-                stbtt_MakeCodepointBitmap(&FontInfo, glyph.Alpha.data(), glyph.Width, glyph.Height,
-                                          glyph.Width, baked.Scale, baked.Scale, cp);
-            }
+            baked.Ascii[static_cast<size_t>(cp - 0x20)] = BakeGlyph(cp, baked.Scale);
         }
         auto [inserted, _] = SizeCache.emplace(pixelHeight, std::move(baked));
         return &inserted->second;
+    }
+
+    const CachedGlyph& GetGlyph(CachedFontSize& font, int cp) {
+        if (cp >= 0x20 && cp <= 0x7E) {
+            return font.Ascii[static_cast<size_t>(cp - 0x20)];
+        }
+        if (const auto it = font.Extra.find(cp); it != font.Extra.end()) {
+            return it->second;
+        }
+        const int resolvedCp = stbtt_FindGlyphIndex(&FontInfo, cp) != 0 ? cp : ' ';
+        auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(resolvedCp, font.Scale));
+        return inserted->second;
     }
 
     bool DrawTtfTextCentered(uint8_t* pixels, uint32_t width, uint32_t height, uint32_t strideBytes,
                              std::string_view text, float centerX, float topY, int pixelHeight,
                              uint8_t r, uint8_t g, uint8_t b) {
         if (text.empty()) return true;
-        const CachedFontSize* font = GetOrBuildSize(pixelHeight);
+        CachedFontSize* font = GetOrBuildSize(pixelHeight);
         if (font == nullptr) return false;
+
+        std::vector<int> codepoints;
+        codepoints.reserve(text.size());
+        size_t pos = 0U;
+        while (pos < text.size()) {
+            const int cp = DecodeUtf8Next(text, pos);
+            codepoints.push_back(cp >= 0x20 ? cp : ' ');
+        }
 
         float totalWidth = 0.0F;
         int prevCp = 0;
-        for (char ch : text) {
-            const int cp = (static_cast<unsigned char>(ch) >= 0x20U && static_cast<unsigned char>(ch) <= 0x7EU)
-                               ? static_cast<int>(static_cast<unsigned char>(ch))
-                               : ' ';
+        for (const int cp : codepoints) {
             if (prevCp != 0) {
                 totalWidth += static_cast<float>(stbtt_GetCodepointKernAdvance(&FontInfo, prevCp, cp)) * font->Scale;
             }
-            totalWidth += font->Ascii[static_cast<size_t>(cp - 0x20)].Advance;
+            totalWidth += GetGlyph(*font, cp).Advance;
             prevCp = cp;
         }
 
         float cursorX = centerX - totalWidth * 0.5F;
         const float baselineY = topY + font->Ascent;
         prevCp = 0;
-        for (char ch : text) {
-            const int cp = (static_cast<unsigned char>(ch) >= 0x20U && static_cast<unsigned char>(ch) <= 0x7EU)
-                               ? static_cast<int>(static_cast<unsigned char>(ch))
-                               : ' ';
+        for (const int cp : codepoints) {
             if (prevCp != 0) {
                 cursorX += static_cast<float>(stbtt_GetCodepointKernAdvance(&FontInfo, prevCp, cp)) * font->Scale;
             }
-            const CachedGlyph& glyph = font->Ascii[static_cast<size_t>(cp - 0x20)];
+            const CachedGlyph& glyph = GetGlyph(*font, cp);
             const int gx0 = static_cast<int>(std::lround(cursorX)) + glyph.OffsetX;
             const int gy0 = static_cast<int>(std::lround(baselineY)) + glyph.OffsetY;
             for (int gy = 0; gy < glyph.Height; ++gy) {
@@ -507,6 +598,9 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
     if (!mImpl->HasTtf) {
         LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
     }
+    if (mImpl->HasTtf) {
+        mImpl->UiLang = DetectEarlySwitchUiLanguage();
+    }
 #endif
 }
 
@@ -527,9 +621,17 @@ void LoadingScreenSoftwareRenderer::RenderRgba8888(uint8_t* pixels, uint32_t wid
     const float centerX = static_cast<float>(width) * 0.5F;
     const float centerY = static_cast<float>(height) * 0.5F;
 
-    const std::string_view label = snapshot.Label.empty() ? std::string_view("Starting up")
-                                                          : std::string_view(snapshot.Label);
-    const std::string_view detail = snapshot.Detail;
+    const std::string_view rawLabel = snapshot.Label.empty() ? std::string_view("Starting up")
+                                                             : std::string_view(snapshot.Label);
+    const std::string_view rawDetail = snapshot.Detail;
+    const std::string translatedLabel = (mImpl->HasTtf && !mImpl->UiLang.empty() && mImpl->UiLang != "en")
+                                            ? std::string(TranslateUiView(rawLabel, mImpl->UiLang))
+                                            : std::string(rawLabel);
+    const std::string translatedDetail = (mImpl->HasTtf && !mImpl->UiLang.empty() && mImpl->UiLang != "en" && !rawDetail.empty())
+                                             ? TranslateUiDynamic(rawDetail, mImpl->UiLang)
+                                             : std::string(rawDetail);
+    const std::string_view label = translatedLabel;
+    const std::string_view detail = translatedDetail;
 
     const int titlePx = static_cast<int>(std::lround(32.0F * scale));
     const int detailPx = static_cast<int>(std::lround(20.0F * scale));

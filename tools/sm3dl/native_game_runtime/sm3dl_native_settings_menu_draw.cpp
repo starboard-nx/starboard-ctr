@@ -1,5 +1,6 @@
 #include "sm3dl_native_settings_menu_state_internal.h"
 #include "starboard_controller_diagram.h"
+#include "starboard_ui_i18n.h"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +19,8 @@ namespace {
 using namespace SettingsMenu;
 using namespace Detail;
 
-std::string FormatTexturePackMetaLine(const Sm3dl::Renderer::AzaharDiscoveredTexturePack& entry) {
+std::string FormatTexturePackMetaLine(const Sm3dl::Renderer::AzaharDiscoveredTexturePack& entry,
+                                      std::string_view uiLang) {
     std::string meta;
     if (!entry.Author.empty()) {
         meta += "by ";
@@ -39,7 +41,7 @@ std::string FormatTexturePackMetaLine(const Sm3dl::Renderer::AzaharDiscoveredTex
     }
     if (!entry.UseNewHash) {
         if (meta.empty()) {
-            meta = "Legacy hash";
+            meta = TranslateUiCStr("Legacy hash", uiLang);
         } else {
             meta += " (Legacy)";
         }
@@ -48,6 +50,39 @@ std::string FormatTexturePackMetaLine(const Sm3dl::Renderer::AzaharDiscoveredTex
         meta = entry.Id;
     }
     return meta;
+}
+
+bool FontHasAllUtf8Glyphs(ImFont* font, const char* text) noexcept {
+    if (font == nullptr || text == nullptr) return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(text);
+    while (*p != 0U) {
+        uint32_t cp = 0U;
+        if (*p < 0x80U) {
+            cp = *p++;
+        } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0U) {
+            cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) | (static_cast<uint32_t>(p[1]) & 0x3FU);
+            p += 2;
+        } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0U && p[2] != 0U) {
+            cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                 ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                 (static_cast<uint32_t>(p[2]) & 0x3FU);
+            p += 3;
+        } else if ((*p & 0xF8U) == 0xF0U && p[1] != 0U && p[2] != 0U && p[3] != 0U) {
+            cp = ((static_cast<uint32_t>(p[0]) & 0x07U) << 18U) |
+                 ((static_cast<uint32_t>(p[1]) & 0x3FU) << 12U) |
+                 ((static_cast<uint32_t>(p[2]) & 0x3FU) << 6U) |
+                 (static_cast<uint32_t>(p[3]) & 0x3FU);
+            p += 4;
+        } else {
+            ++p;
+            continue;
+        }
+        if (cp <= 0x20U) continue;
+        if (cp > 0xFFFFU || font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) == nullptr) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // --- Drawing ---------------------------------------------------------------
@@ -485,17 +520,19 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
                         ImVec2(mMax.x, mMax.y - modalFootH + 0.5F), kDivider);
 
     // Header: "Texture packs" on left, pack summary pill on right.
+    const std::string_view uiLang = state.SelectedUiLanguageCode;
     const float hdrTextSz = std::round(height * 0.0285F);
     DrawBodyText(list, fonts, hdrTextSz,
                  ImVec2(std::round(mMin.x + contentPadX),
                         std::round(mMin.y + (modalHdrH - hdrTextSz) * 0.50F)),
-                 kSelectedText, "Texture packs");
+                 kSelectedText, TranslateUiCStr("Texture packs", uiLang));
     {
         std::string summaryText;
         if (totalItems == 1 && enabledCount == 1) {
-            summaryText = "1 pack";
+            summaryText = TranslateUiCStr("1 pack", uiLang);
         } else {
-            summaryText = std::to_string(enabledCount) + " / " + std::to_string(totalItems) + " active";
+            summaryText = TranslateUiDynamic(
+                std::to_string(enabledCount) + " / " + std::to_string(totalItems) + " active", uiLang);
         }
         const bool showActiveDot = (!masterOff && enabledCount > 0);
         const float stSz = std::round(height * 0.0205F);
@@ -566,7 +603,7 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
             list->AddRectFilled(pMin, pMax, ScaleAlpha(pFill, barAlpha), pillRad);
             list->AddRect(pMin, pMax, ScaleAlpha(pBorder, barAlpha), pillRad, 0, isActive ? 2.0F : 1.0F);
 
-            const char* qLabel = kQualityLabels[qi];
+            const char* qLabel = TranslateUiCStr(kQualityLabels[qi], uiLang);
             const float dotSpace = isActive ? (pillH * 0.46F) : 0.0F;
             const float maxTxtW = std::max(36.0F, pillW - pillH * 0.65F - dotSpace);
             const float rawW = TextWidth(BodyFont(fonts, qualTxtSz), qualTxtSz, qLabel);
@@ -596,9 +633,10 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
         const float secSz = std::round(height * 0.0165F);
         DrawBodyText(list, fonts, secSz,
                      ImVec2(std::round(listLeft), std::round(secMidY - secSz * 0.50F)),
-                     ScaleAlpha(kNoteText, 0.80F), "INSTALLED PACKS");
+                     ScaleAlpha(kNoteText, 0.80F), TranslateUiCStr("INSTALLED PACKS", uiLang));
         if (totalItems >= 2) {
-            const char* rightHint = state.TexPackGrabbed ? "Reordering priority..." : "Highest priority at top";
+            const char* rightHint = TranslateUiCStr(
+                state.TexPackGrabbed ? "Reordering priority..." : "Highest priority at top", uiLang);
             const float rhW = TextWidth(BodyFont(fonts, secSz), secSz, rightHint);
             DrawBodyText(list, fonts, secSz,
                          ImVec2(std::round(listRight - rhW), std::round(secMidY - secSz * 0.50F)),
@@ -645,8 +683,8 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
     const float trackH = std::round(std::clamp(itemH * 0.36F, 18.0F, 30.0F));
     const float trackW = std::round(trackH * 1.88F);
     const float stateGap = std::round(trackH * 0.45F);
-    const float maxStateLblW = std::max(TextWidth(BodyFont(fonts, stateSz), stateSz, "On"),
-                                        TextWidth(BodyFont(fonts, stateSz), stateSz, "Off"));
+    const float maxStateLblW = std::max(TextWidth(BodyFont(fonts, stateSz), stateSz, TranslateUiCStr("On", uiLang)),
+                                        TextWidth(BodyFont(fonts, stateSz), stateSz, TranslateUiCStr("Off", uiLang)));
     const float rankColW = std::max(std::round(itemH * 0.72F),
                                     TextWidth(BodyFont(fonts, rankSz), rankSz, "#99") + std::round(itemH * 0.30F));
 
@@ -762,7 +800,7 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
                               ScaleAlpha(IM_COL32(0, 0, 0, 58), toggleAlpha), 24);
         list->AddCircleFilled(ImVec2(thumbX, iMidY), thumbR, ScaleAlpha(kThumbFill, toggleAlpha), 24);
 
-        const char* stateLabel = entry.Enabled ? "On" : "Off";
+        const char* stateLabel = TranslateUiCStr(entry.Enabled ? "On" : "Off", uiLang);
         const float stLblW = TextWidth(BodyFont(fonts, stateSz), stateSz, stateLabel);
         const ImU32 stCol = ScaleAlpha(entry.Enabled ? kOn : kNoteText, toggleAlpha);
         DrawBodyText(list, fonts, stateSz,
@@ -783,7 +821,7 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
                      ImVec2(textLeft, std::round(rowY + itemH * 0.31F - drawNameSz * 0.50F)),
                      nameCol, displayName.c_str());
 
-        const std::string metaLine = FormatTexturePackMetaLine(entry);
+        const std::string metaLine = FormatTexturePackMetaLine(entry, uiLang);
         const float rawMetaW = TextWidth(BodyFont(fonts, metaSz), metaSz, metaLine.c_str());
         const float drawMetaSz = rawMetaW > maxTextW ? std::max(10.0F, metaSz * (maxTextW / rawMetaW)) : metaSz;
         const float metaAlpha = entry.Enabled ? (masterOff ? 0.65F : 0.90F) : 0.48F;
@@ -817,11 +855,11 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
     {
         const char* descText = nullptr;
         if (state.TexPackGrabbed) {
-            descText = "Move pack up or down in priority, then press A to place";
+            descText = TranslateUiCStr("Move pack up or down in priority, then press A to place", uiLang);
         } else if (totalItems >= 2) {
-            descText = "Top pack overrides lower packs.";
+            descText = TranslateUiCStr("Top pack overrides lower packs.", uiLang);
         } else {
-            descText = "Add more packs as subfolders in textures/.";
+            descText = TranslateUiCStr("Add more packs as subfolders in textures/.", uiLang);
         }
         const float noteSz = std::round(height * 0.0205F);
         const float accentW = std::max(3.0F, std::round(height * 0.0032F));
@@ -852,19 +890,19 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
         std::array<TexPrompt, 5> prompts{};
         size_t promptCount = 0U;
         if (state.TexPackGrabbed) {
-            prompts[promptCount++] = {"", "Move", BadgeKind::VerticalStep};
-            prompts[promptCount++] = {"A", "Drop", BadgeKind::Circle};
-            prompts[promptCount++] = {"B", "Cancel", BadgeKind::Circle};
+            prompts[promptCount++] = {"", TranslateUiCStr("Move", uiLang), BadgeKind::VerticalStep};
+            prompts[promptCount++] = {"A", TranslateUiCStr("Drop", uiLang), BadgeKind::Circle};
+            prompts[promptCount++] = {"B", TranslateUiCStr("Cancel", uiLang), BadgeKind::Circle};
         } else if (totalItems >= 2) {
-            prompts[promptCount++] = {"A", "Toggle", BadgeKind::Circle};
-            prompts[promptCount++] = {"Y", "Reorder", BadgeKind::Circle};
-            prompts[promptCount++] = {"L/R", "Quality", BadgeKind::WideCap};
-            prompts[promptCount++] = {"X", "Reset", BadgeKind::Circle};
-            prompts[promptCount++] = {"B", "Back", BadgeKind::Circle};
+            prompts[promptCount++] = {"A", TranslateUiCStr("Toggle", uiLang), BadgeKind::Circle};
+            prompts[promptCount++] = {"Y", TranslateUiCStr("Reorder", uiLang), BadgeKind::Circle};
+            prompts[promptCount++] = {"L/R", TranslateUiCStr("Quality", uiLang), BadgeKind::WideCap};
+            prompts[promptCount++] = {"X", TranslateUiCStr("Reset", uiLang), BadgeKind::Circle};
+            prompts[promptCount++] = {"B", TranslateUiCStr("Back", uiLang), BadgeKind::Circle};
         } else {
-            prompts[promptCount++] = {"A", "Toggle", BadgeKind::Circle};
-            prompts[promptCount++] = {"L/R", "Quality", BadgeKind::WideCap};
-            prompts[promptCount++] = {"B", "Back", BadgeKind::Circle};
+            prompts[promptCount++] = {"A", TranslateUiCStr("Toggle", uiLang), BadgeKind::Circle};
+            prompts[promptCount++] = {"L/R", TranslateUiCStr("Quality", uiLang), BadgeKind::WideCap};
+            prompts[promptCount++] = {"B", TranslateUiCStr("Back", uiLang), BadgeKind::Circle};
         }
 
         float capSz = std::round(height * 0.0255F);
@@ -1051,11 +1089,13 @@ void DrawMenuImpl(State& state, float width, float height) {
                   IM_COL32(255, 255, 255, 34), std::max(1.0F, rounding - 1.0F), 0, 1.0F);
 
     // --- Left Navigation Rail ---
+    const std::string_view uiLang = state.SelectedUiLanguageCode;
     const float railPadX = std::round(sidebarW * 0.085F);
     if (hasTabs) {
         // Title ("Settings") centred cleanly inside the rail header.
-        const char* title = "Settings";
-        ImFont* titleFont = (theme.UseGameTitleFont && fonts.Title != nullptr)
+        const char* title = TranslateUiCStr("Settings", uiLang);
+        ImFont* titleFont = (theme.UseGameTitleFont && fonts.Title != nullptr &&
+                             FontHasAllUtf8Glyphs(fonts.Title, title))
                                 ? fonts.Title
                                 : (fonts.Body != nullptr ? fonts.Body : fonts.Title);
         const bool usingGameTitle = (titleFont != nullptr && titleFont == fonts.Title && fonts.Title != fonts.Body);
@@ -1152,7 +1192,7 @@ void DrawMenuImpl(State& state, float width, float height) {
 
             const std::string catLabelText(StarboardCtr::TitleSettingCategoryLabel(
                 StarboardCtr::GetTitleHooks().Settings, categories[c]));
-            const char* catLabel = catLabelText.c_str();
+            const char* catLabel = TranslateUiCStr(catLabelText.c_str(), uiLang);
             const float rawW = TextWidth(BodyFont(fonts, catTextSize), catTextSize, catLabel);
             const float drawSz = rawW > maxCatLabelW ? std::max(10.0F, catTextSize * (maxCatLabelW / rawW)) : catTextSize;
             DrawBodyText(list, fonts, drawSz, ImVec2(labelX, std::round(midY - drawSz * 0.50F)),
@@ -1214,15 +1254,18 @@ void DrawMenuImpl(State& state, float width, float height) {
             StarboardCtr::GetTitleHooks().Settings, categories[activeCat]));
         DrawBodyText(list, fonts, catHdrSz,
                      ImVec2(rowLeft, std::round(panelMin.y + (headerH - catHdrSz) * 0.50F)),
-                     kSelectedText, catHeader.c_str());
+                     kSelectedText, TranslateUiCStr(catHeader.c_str(), uiLang));
     } else {
-        const char* title = "SETTINGS";
+        const char* title = TranslateUiCStr("SETTINGS", uiLang);
+        ImFont* titleFont = (fonts.Title != nullptr && FontHasAllUtf8Glyphs(fonts.Title, title))
+                                ? fonts.Title
+                                : (fonts.Body != nullptr ? fonts.Body : fonts.Title);
         const float titleSize = std::round(height * 0.048F);
-        const float titleW = TextWidth(fonts.Title, titleSize, title);
-        DrawText(list, fonts.Title, titleSize,
+        const float titleW = TextWidth(titleFont, titleSize, title);
+        DrawText(list, titleFont, titleSize,
                  ImVec2(std::round(contentX + (contentW - titleW) * 0.5F),
                         std::round(panelMin.y + (headerH - titleSize) * 0.50F)),
-                 fonts.Title != nullptr ? kTitleText : kText, title);
+                 titleFont != nullptr ? kTitleText : kText, title);
     }
 
     // --- Smooth 60 FPS animation state & right-pane scrolling ---
@@ -1329,35 +1372,43 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
 
         // Row label (auto-fitted cleanly so it never collides with the control column).
+        const char* rowLabelText = TranslateUiCStr(row.Label.c_str(), uiLang);
         const float maxLabelW = std::max(60.0F, (controlRight - controlW - rowH * 0.40F) - labelX);
-        const float rawLblW = TextWidth(BodyFont(fonts, labelSize), labelSize, row.Label.c_str());
+        const float rawLblW = TextWidth(BodyFont(fonts, labelSize), labelSize, rowLabelText);
         const float drawLblSz =
             rawLblW > maxLabelW ? std::max(11.0F, labelSize * (maxLabelW / rawLblW)) : labelSize;
         DrawBodyText(list, fonts, drawLblSz, ImVec2(labelX, std::round(midY - drawLblSz * 0.50F)),
-                     selected ? kSelectedText : kText, row.Label.c_str());
+                     selected ? kSelectedText : kText, rowLabelText);
 
         // --- Purpose-Built Native Controls ---
         const Value& value = row.Values[static_cast<size_t>(row.Current)];
         std::string dynamicChipText;
         const char* chipText = value.Name.c_str();
+        if ((row.Key == "camera_zoom" || row.Key == "camera_distance") && value.Name == "Close") {
+            if (const char* distTr = TranslateUiText("Close (distance)", uiLang); distTr != nullptr) {
+                chipText = distTr;
+            }
+        } else if (!(row.Key == "language" && row.Current > 0)) {
+            chipText = TranslateUiCStr(value.Name.c_str(), uiLang);
+        }
         bool missingTexturePack = false;
         if (row.Key == "hd_textures") {
             if (!HasTexturePacksInstalled(discoveredTexturePacks)) {
                 missingTexturePack = true;
-                chipText = "No pack";
+                chipText = TranslateUiCStr("No pack", uiLang);
             } else {
-                chipText = "Open";
+                chipText = TranslateUiCStr("Open", uiLang);
             }
         }
         if (row.Key == "gw_cheat_mismatch") {
             missingTexturePack = true;
-            chipText = "Wrong region";
+            chipText = TranslateUiCStr("Wrong region", uiLang);
         } else if (row.Key.rfind("gw_cheat_", 0U) == 0U) {
             const size_t idx = static_cast<size_t>(std::strtoull(row.Key.c_str() + 9U, nullptr, 10));
             const auto& entries = state.GatewayCheats.Entries();
             if (idx < entries.size() && (entries[idx].StaticCodePatch || entries[idx].HitCodePatch)) {
                 missingTexturePack = true;
-                chipText = "Code patch";
+                chipText = TranslateUiCStr("Code patch", uiLang);
             }
         }
         bool isDownloading = false;
@@ -1365,7 +1416,7 @@ void DrawMenuImpl(State& state, float width, float height) {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (row.Key == "update_channel" && !state.DevModeUnlocked) {
             missingTexturePack = true;
-            chipText = "Stable";
+            chipText = TranslateUiCStr("Stable", uiLang);
         }
         if (row.Key == "update_version" && row.Values.size() <= 1U) {
             bool loading = false;
@@ -1375,10 +1426,10 @@ void DrawMenuImpl(State& state, float width, float height) {
                 loading = state.ReleaseListLoading;
                 hasErr = !state.ReleaseListError.empty();
             }
-            chipText = loading ? "Loading..." : (hasErr ? "Retry" : "Load list");
+            chipText = TranslateUiCStr(loading ? "Loading..." : (hasErr ? "Retry" : "Load list"), uiLang);
         }
         if (row.Key == "check_updates" && updaterSnap.has_value()) {
-            chipText = updaterSnap->ChipText.c_str();
+            chipText = TranslateUiCStr(updaterSnap->ChipText.c_str(), uiLang);
             if (updaterSnap->Phase == SwitchUpdaterUiPhase::Downloading &&
                 updaterSnap->ProgressPercent < 100U) {
                 isDownloading = true;
@@ -1473,7 +1524,7 @@ void DrawMenuImpl(State& state, float width, float height) {
             list->AddCircleFilled(ImVec2(thumbX, midY + 1.5F), thumbR, IM_COL32(0, 0, 0, 58), 24);
             list->AddCircleFilled(ImVec2(thumbX, midY), thumbR, kThumbFill, 24);
 
-            const char* stateLabel = isOn ? "On" : "Off";
+            const char* stateLabel = TranslateUiCStr(isOn ? "On" : "Off", uiLang);
             const float lblW = TextWidth(BodyFont(fonts, valueSize), valueSize, stateLabel);
             const float lblGap = std::round(trackH * 0.48F);
             DrawBodyText(list, fonts, valueSize,
@@ -1520,8 +1571,10 @@ void DrawMenuImpl(State& state, float width, float height) {
             const bool isOpenAction =
                 (row.Key == "edit_miis" || row.Key == "button_mapping" || hdTexturesSubmenu) && !miiOpening;
             const char* btnLabel =
-                miiOpening ? "Opening..."
-                           : ((row.Key == "edit_miis" || row.Key == "button_mapping") ? "Open" : chipText);
+                miiOpening ? TranslateUiCStr("Opening...", uiLang)
+                           : ((row.Key == "edit_miis" || row.Key == "button_mapping")
+                                  ? TranslateUiCStr("Open", uiLang)
+                                  : chipText);
             if (row.Key == "reset_all_settings") {
                 const ImU32 dangerCol = IM_COL32(214, 62, 62, 255);
                 btnFill = selected ? dangerCol : kControlSurface;
@@ -1530,7 +1583,7 @@ void DrawMenuImpl(State& state, float width, float height) {
             }
             if (const int slotIdx = SavestateSlotIndexFromKey(row.Key); slotIdx >= 0) {
                 const auto& slotInfo = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
-                btnLabel = slotInfo.StatusText.c_str();
+                btnLabel = TranslateUiCStr(slotInfo.StatusText.c_str(), uiLang);
                 if (slotInfo.Occupied) {
                     btnFill = selected ? kOn : kControlSurface;
                     btnBorder = selected ? kOn : WithAlpha(kOn, 165);
@@ -1703,7 +1756,8 @@ void DrawMenuImpl(State& state, float width, float height) {
         // A title may word the line for its own category.
         const std::string titleNote(StarboardCtr::TitleSettingCategoryNote(
             StarboardCtr::GetTitleHooks().Settings, cat, catNote));
-        catNote = titleNote.c_str();
+        const std::string translatedCatNote = TranslateUiDynamic(titleNote, uiLang);
+        catNote = translatedCatNote.c_str();
         const float rawNoteW = TextWidth(BodyFont(fonts, noteSize), noteSize, catNote);
         const float drawNoteSz = rawNoteW > maxNoteW ? std::max(10.0F, noteSize * (maxNoteW / rawNoteW)) : noteSize;
         DrawBodyText(list, fonts, drawNoteSz,
@@ -1818,6 +1872,8 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
 #endif
         if (note != nullptr) {
+            const std::string translatedNote = TranslateUiDynamic(note, uiLang);
+            const char* drawNote = translatedNote.c_str();
             const float accentW = std::max(3.0F, std::round(height * 0.0032F));
             const float accentH = std::round(noteSize * 0.92F);
             list->AddRectFilled(ImVec2(rowLeft, std::round(descMidY - accentH * 0.5F)),
@@ -1825,10 +1881,10 @@ void DrawMenuImpl(State& state, float width, float height) {
                                 kSelectRim, accentW * 0.5F);
             const float textStartX = rowLeft + accentW + std::round(noteSize * 0.55F);
             const float maxNoteW = std::max(40.0F, rowRight - textStartX);
-            const float rawNoteW = TextWidth(BodyFont(fonts, noteSize), noteSize, note);
+            const float rawNoteW = TextWidth(BodyFont(fonts, noteSize), noteSize, drawNote);
             const float drawNoteSz = rawNoteW > maxNoteW ? std::max(10.0F, noteSize * (maxNoteW / rawNoteW)) : noteSize;
             DrawBodyText(list, fonts, drawNoteSz,
-                         ImVec2(textStartX, std::round(descMidY - drawNoteSz * 0.50F)), kNoteText, note);
+                         ImVec2(textStartX, std::round(descMidY - drawNoteSz * 0.50F)), kNoteText, drawNote);
         }
     }
 
@@ -1929,6 +1985,10 @@ void DrawMenuImpl(State& state, float width, float height) {
         prompts[promptCount++] = {"B", close, false};
     }
 
+    for (size_t i = 0U; i < promptCount; ++i) {
+        prompts[i].Label = TranslateUiCStr(prompts[i].Label, uiLang);
+    }
+
     float capSize = std::round(height * 0.0285F);
     float footerTextSz = std::round(height * 0.0205F);
     float capGap = std::round(capSize * 0.34F);
@@ -2021,7 +2081,7 @@ void DrawMenuImpl(State& state, float width, float height) {
             DrawBodyText(list, fonts, hdrTextSz,
                          ImVec2(std::round(dMin.x + dropPad * 1.1F),
                                 std::round(dMin.y + (dropHeaderH - hdrTextSz) * 0.50F)),
-                         kSelectedText, "Target version");
+                         kSelectedText, TranslateUiCStr("Target version", uiLang));
 
             const int cursor = std::clamp(state.VersionDropdownCursor, 0, static_cast<int>(totalItems) - 1);
             int scrollTop = std::clamp(state.VersionDropdownScroll, 0,
@@ -2086,9 +2146,10 @@ void DrawMenuImpl(State& state, float width, float height) {
             }
 
             if (showStatusLine) {
-                const std::string statusMsg =
+                const std::string statusMsg = TranslateUiDynamic(
                     loadingNow ? std::string("Loading releases from GitHub...")
-                               : ("Could not load releases: " + loadErr);
+                               : ("Could not load releases: " + loadErr),
+                    uiLang);
                 const float stSz = std::round(height * 0.0195F);
                 const float stY = std::round(dMin.y + dropHeaderH + dropPad + listH + statusLineH * 0.5F - stSz * 0.5F);
                 const float maxStW = std::max(40.0F, dropW - dropPad * 2.0F);
@@ -2103,19 +2164,21 @@ void DrawMenuImpl(State& state, float width, float height) {
             const float dFootSz = std::round(height * 0.0195F);
             const float dCapGap = std::round(dCapSz * 0.34F);
             const float dGrpGap = std::round(dCapSz * 1.05F);
-            const float selW = TextWidth(BodyFont(fonts, dFootSz), dFootSz, "Select");
-            const float canW = TextWidth(BodyFont(fonts, dFootSz), dFootSz, "Cancel");
+            const char* selLbl = TranslateUiCStr("Select", uiLang);
+            const char* canLbl = TranslateUiCStr("Cancel", uiLang);
+            const float selW = TextWidth(BodyFont(fonts, dFootSz), dFootSz, selLbl);
+            const float canW = TextWidth(BodyFont(fonts, dFootSz), dFootSz, canLbl);
             const float dPromptW = dCapSz + dCapGap + selW + dGrpGap + dCapSz + dCapGap + canW;
             float dfx = std::round(dMax.x - dropPad - dPromptW);
             DrawButtonBadge(list, fonts, ImVec2(dfx + dCapSz * 0.5F, dFootMidY), dCapSz, "A", kBadgeBg, kBadgeBorder);
             dfx += dCapSz + dCapGap;
             DrawBodyText(list, fonts, dFootSz, ImVec2(dfx, std::round(dFootMidY - dFootSz * 0.50F)), kNoteText,
-                         "Select");
+                         selLbl);
             dfx += selW + dGrpGap;
             DrawButtonBadge(list, fonts, ImVec2(dfx + dCapSz * 0.5F, dFootMidY), dCapSz, "B", kBadgeBg, kBadgeBorder);
             dfx += dCapSz + dCapGap;
             DrawBodyText(list, fonts, dFootSz, ImVec2(dfx, std::round(dFootMidY - dFootSz * 0.50F)), kNoteText,
-                         "Cancel");
+                         canLbl);
         }
     }
 #endif
@@ -2160,11 +2223,13 @@ void DrawMenuImpl(State& state, float width, float height) {
         DrawBodyText(list, fonts, hdrTextSz,
                      ImVec2(std::round(mMin.x + modalPad * 1.15F),
                             std::round(mMin.y + (modalHdrH - hdrTextSz) * 0.50F)),
-                     kSelectedText, "Button mapping");
+                     kSelectedText, TranslateUiCStr("Button mapping", uiLang));
         {
             const bool isCustom = !activePreset.has_value() || *activePreset != defaultPreset;
             if (showFeedback || isCustom) {
-                const std::string hdrBadge = showFeedback ? state.ButtonMapFeedbackText : std::string("Custom");
+                const std::string hdrBadge = showFeedback
+                                                 ? TranslateUiDynamic(state.ButtonMapFeedbackText, uiLang)
+                                                 : std::string(TranslateUiCStr("Custom", uiLang));
                 const float stSz = std::round(height * 0.0205F);
                 const float pillH = std::round(modalHdrH * 0.58F);
                 const float maxStW = std::max(80.0F, modalW * 0.52F);
@@ -2219,7 +2284,7 @@ void DrawMenuImpl(State& state, float width, float height) {
                 const float pillH = std::round(cardTopHdrH * 0.64F);
                 const float pillMidY = cMin.y + cardTopHdrH * 0.54F;
                 const float lblSz = std::round(height * 0.0175F);
-                const char* viewLabel = ControllerDiagramStyleLabel(activeDiagramStyle);
+                const char* viewLabel = TranslateUiCStr(ControllerDiagramStyleLabel(activeDiagramStyle), uiLang);
                 const float maxTextW = std::max(60.0F, (cMax.x - cMin.x) - modalPad * 1.8F);
                 const float rawTW = TextWidth(BodyFont(fonts, lblSz), lblSz, viewLabel);
                 const float drawSz = rawTW > maxTextW ? std::max(10.0F, lblSz * (maxTextW / rawTW)) : lblSz;
@@ -2286,10 +2351,11 @@ void DrawMenuImpl(State& state, float width, float height) {
 
             std::string callout;
             if (state.ButtonMapCapturing) {
-                callout = std::string("Rebinding ") + ButtonMapActionLabel(static_cast<size_t>(cursor));
+                callout = TranslateUiDynamic(
+                    std::string("Rebinding ") + ButtonMapActionLabel(static_cast<size_t>(cursor)), uiLang);
             } else {
-                callout = std::string(ButtonMapActionLabel(static_cast<size_t>(cursor))) +
-                          "  ->  Switch " + SwitchGamepadButtonLabel(highlightedBound);
+                callout = std::string(TranslateUiCStr(ButtonMapActionLabel(static_cast<size_t>(cursor)), uiLang)) +
+                          "  ->  Switch " + TranslateUiCStr(SwitchGamepadButtonLabel(highlightedBound), uiLang);
             }
             const float callSz = std::round(height * 0.0195F);
             const float maxCallW = std::max(40.0F, (callMax.x - callMin.x) - 16.0F);
@@ -2323,8 +2389,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                 const float hdrMidY = bodyTop + colHdrH * 0.45F;
                 DrawBodyText(list, fonts, hdrSz,
                              ImVec2(std::round(itemLeft + 8.0F), std::round(hdrMidY - hdrSz * 0.50F)),
-                             ScaleAlpha(kNoteText, 0.80F), "3DS ACTION");
-                const char* rHdr = "SWITCH BUTTON";
+                             ScaleAlpha(kNoteText, 0.80F), TranslateUiCStr("3DS ACTION", uiLang));
+                const char* rHdr = TranslateUiCStr("SWITCH BUTTON", uiLang);
                 const float rhW = TextWidth(BodyFont(fonts, hdrSz), hdrSz, rHdr);
                 DrawBodyText(list, fonts, hdrSz,
                              ImVec2(std::round(itemRight - rhW - 8.0F), std::round(hdrMidY - hdrSz * 0.50F)),
@@ -2375,7 +2441,8 @@ void DrawMenuImpl(State& state, float width, float height) {
 
                 // Right-side Switch button pill badge (or glowing capture prompt).
                 const float pillH = std::round(itemH * 0.66F);
-                const char* pillLabel = isCapturingRow ? "Press a button..." : SwitchGamepadButtonLabel(bound);
+                const char* pillLabel = TranslateUiCStr(
+                    isCapturingRow ? "Press a button..." : SwitchGamepadButtonLabel(bound), uiLang);
                 const float pillTxtW = TextWidth(BodyFont(fonts, pillTextSz), pillTextSz, pillLabel);
                 const float minPillW = isCapturingRow ? ((iMax.x - iMin.x) * 0.44F) : (itemH * 1.75F);
                 const float pillW = std::min((iMax.x - iMin.x) * 0.58F,
@@ -2403,7 +2470,7 @@ void DrawMenuImpl(State& state, float width, float height) {
                              pInk, pillLabel);
 
                 // Left-side 3DS action label + subtle modified indicator dot.
-                const char* actionLabel = ButtonMapActionLabel(static_cast<size_t>(idx));
+                const char* actionLabel = TranslateUiCStr(ButtonMapActionLabel(static_cast<size_t>(idx)), uiLang);
                 const float lblX = std::round(iMin.x + itemH * 0.46F);
                 const float modSpace = isModified ? (itemH * 0.34F) : 0.0F;
                 const float maxLblW = std::max(40.0F, (pMin.x - itemH * 0.30F - modSpace) - lblX);
@@ -2460,9 +2527,10 @@ void DrawMenuImpl(State& state, float width, float height) {
                                         ImVec2(bMin.x + 5.0F + progW, bMax.y - 3.0F),
                                         bannerBorder, progH * 0.5F);
                 }
-                const char* capMsg = state.ButtonMapPendingB
-                                         ? "Keep holding B to cancel, or release to bind B"
-                                         : "Press a button... (hold B to cancel)";
+                const char* capMsg = TranslateUiCStr(
+                    state.ButtonMapPendingB ? "Keep holding B to cancel, or release to bind B"
+                                            : "Press a button... (hold B to cancel)",
+                    uiLang);
                 const float capSz = std::round(height * 0.0205F);
                 const float maxCapW = std::max(40.0F, (bMax.x - bMin.x) - modalPad);
                 const float rawCapW = TextWidth(BodyFont(fonts, capSz), capSz, capMsg);
@@ -2481,7 +2549,8 @@ void DrawMenuImpl(State& state, float width, float height) {
             float mCapSz = std::round(height * 0.0255F);
             float mFootSz = std::round(height * 0.0195F);
             if (state.ButtonMapCapturing) {
-                const char* waitTxt = "Press any Switch button to bind  |  Hold B to cancel";
+                const char* waitTxt = TranslateUiCStr(
+                    "Press any Switch button to bind  |  Hold B to cancel", uiLang);
                 const float wW = TextWidth(BodyFont(fonts, mFootSz), mFootSz, waitTxt);
                 DrawBodyText(list, fonts, mFootSz,
                              ImVec2(std::round((mMin.x + mMax.x - wW) * 0.5F),
@@ -2494,10 +2563,10 @@ void DrawMenuImpl(State& state, float width, float height) {
                 };
                 std::array<MapPrompt, 4> mPrompts{};
                 size_t mCount = 0U;
-                mPrompts[mCount++] = {"A", "Rebind"};
-                mPrompts[mCount++] = {"Y", "Reset button"};
-                mPrompts[mCount++] = {"X", "Reset all"};
-                mPrompts[mCount++] = {"B", "Done"};
+                mPrompts[mCount++] = {"A", TranslateUiCStr("Rebind", uiLang)};
+                mPrompts[mCount++] = {"Y", TranslateUiCStr("Reset button", uiLang)};
+                mPrompts[mCount++] = {"X", TranslateUiCStr("Reset all", uiLang)};
+                mPrompts[mCount++] = {"B", TranslateUiCStr("Done", uiLang)};
 
                 float mCapGap = std::round(mCapSz * 0.34F);
                 float mGrpGap = std::round(mCapSz * 1.05F);
@@ -2572,7 +2641,7 @@ void DrawMenuImpl(State& state, float width, float height) {
         DrawBodyText(list, fonts, hdrSz,
                      ImVec2(std::round(mMin.x + modalPad * 1.15F),
                             std::round(mMin.y + (modalHdrH - hdrSz) * 0.50F)),
-                     kSelectedText, "Copy Quick save to slot");
+                     kSelectedText, TranslateUiCStr("Copy Quick save to slot", uiLang));
 
         const float itemLeft = mMin.x + modalPad * 1.15F;
         const float itemRight = mMax.x - modalPad * 1.15F;
@@ -2593,8 +2662,9 @@ void DrawMenuImpl(State& state, float width, float height) {
             }
             DrawBodyText(list, fonts, itemTextSz,
                          ImVec2(std::round(rMin.x + slotRowH * 0.36F), std::round(rMidY - itemTextSz * 0.50F)),
-                         sel ? kSelectedText : kText, kSavestateSlotLabels[static_cast<size_t>(s)]);
-            const char* st = info.StatusText.c_str();
+                         sel ? kSelectedText : kText,
+                         TranslateUiCStr(kSavestateSlotLabels[static_cast<size_t>(s)], uiLang));
+            const char* st = TranslateUiCStr(info.StatusText.c_str(), uiLang);
             const float stW = TextWidth(BodyFont(fonts, statusSz), statusSz, st);
             DrawBodyText(list, fonts, statusSz,
                          ImVec2(std::round(rMax.x - stW - slotRowH * 0.36F), std::round(rMidY - statusSz * 0.50F)),
@@ -2607,16 +2677,18 @@ void DrawMenuImpl(State& state, float width, float height) {
         const float fTxt = std::round(height * 0.0195F);
         const float fGap = std::round(fCap * 0.34F);
         const float fGrp = std::round(fCap * 1.05F);
-        const float copyW = fCap + fGap + TextWidth(BodyFont(fonts, fTxt), fTxt, "Copy");
-        const float cancelW = fCap + fGap + TextWidth(BodyFont(fonts, fTxt), fTxt, "Cancel");
+        const char* copyLbl = TranslateUiCStr("Copy", uiLang);
+        const char* cancelLbl = TranslateUiCStr("Cancel", uiLang);
+        const float copyW = fCap + fGap + TextWidth(BodyFont(fonts, fTxt), fTxt, copyLbl);
+        const float cancelW = fCap + fGap + TextWidth(BodyFont(fonts, fTxt), fTxt, cancelLbl);
         float cx = std::round(mMax.x - modalPad * 1.15F - (copyW + fGrp + cancelW));
         DrawButtonBadge(list, fonts, ImVec2(cx + fCap * 0.5F, fMidY), fCap, "A", kBadgeBg, kBadgeBorder);
         cx += fCap + fGap;
-        DrawBodyText(list, fonts, fTxt, ImVec2(cx, std::round(fMidY - fTxt * 0.50F)), kNoteText, "Copy");
-        cx += TextWidth(BodyFont(fonts, fTxt), fTxt, "Copy") + fGrp;
+        DrawBodyText(list, fonts, fTxt, ImVec2(cx, std::round(fMidY - fTxt * 0.50F)), kNoteText, copyLbl);
+        cx += TextWidth(BodyFont(fonts, fTxt), fTxt, copyLbl) + fGrp;
         DrawButtonBadge(list, fonts, ImVec2(cx + fCap * 0.5F, fMidY), fCap, "B", kBadgeBg, kBadgeBorder);
         cx += fCap + fGap;
-        DrawBodyText(list, fonts, fTxt, ImVec2(cx, std::round(fMidY - fTxt * 0.50F)), kNoteText, "Cancel");
+        DrawBodyText(list, fonts, fTxt, ImVec2(cx, std::round(fMidY - fTxt * 0.50F)), kNoteText, cancelLbl);
     }
 
     // --- Centered Confirmation Modal (Reset / Reset All / Overwrite / Delete) ---
@@ -2650,29 +2722,33 @@ void DrawMenuImpl(State& state, float width, float height) {
         list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH - 1.0F),
                             ImVec2(mMax.x, mMax.y - modalFootH + 0.5F), kDivider);
 
+        const std::string modalTitle = TranslateUiDynamic(state.ConfirmModal.Title, uiLang);
+        const std::string modalBody = TranslateUiDynamic(state.ConfirmModal.Body, uiLang);
         const float hdrSz = std::round(height * 0.0255F);
         DrawBodyText(list, fonts, hdrSz,
                      ImVec2(std::round(mMin.x + modalPad),
                             std::round(mMin.y + (modalHdrH - hdrSz) * 0.50F)),
-                     kSelectedText, state.ConfirmModal.Title.c_str());
+                     kSelectedText, modalTitle.c_str());
 
         const float bodySz = std::round(height * 0.024F);
         const float maxBodyW = std::max(80.0F, modalW - modalPad * 2.0F);
-        const float rawBodyW = TextWidth(BodyFont(fonts, bodySz), bodySz, state.ConfirmModal.Body.c_str());
+        const float rawBodyW = TextWidth(BodyFont(fonts, bodySz), bodySz, modalBody.c_str());
         const float drawBodySz = rawBodyW > maxBodyW ? std::max(11.0F, bodySz * (maxBodyW / rawBodyW)) : bodySz;
-        const float drawnBodyW = TextWidth(BodyFont(fonts, drawBodySz), drawBodySz, state.ConfirmModal.Body.c_str());
+        const float drawnBodyW = TextWidth(BodyFont(fonts, drawBodySz), drawBodySz, modalBody.c_str());
         const float bodyCenterY = mMin.y + modalHdrH + modalPad + bodyH * 0.5F;
         DrawBodyText(list, fonts, drawBodySz,
                      ImVec2(std::round((mMin.x + mMax.x - drawnBodyW) * 0.5F),
                             std::round(bodyCenterY - drawBodySz * 0.50F)),
-                     kText, state.ConfirmModal.Body.c_str());
+                     kText, modalBody.c_str());
 
         const float btnGap = std::round(modalPad * 0.90F);
         const float btnW = std::floor((modalW - modalPad * 2.0F - btnGap) * 0.5F);
         const float btnTop = std::round(mMin.y + modalHdrH + modalPad + bodyH + modalPad * 0.75F);
         const float btnRad = std::round(btnH * 0.28F);
         const float btnTextSz = std::round(height * 0.0235F);
-        const std::array<const char*, 2> btnLabels = {"Cancel", state.ConfirmModal.ConfirmLabel.c_str()};
+        const std::array<const char*, 2> btnLabels = {
+            TranslateUiCStr("Cancel", uiLang),
+            TranslateUiCStr(state.ConfirmModal.ConfirmLabel.c_str(), uiLang)};
         for (int bi = 0; bi < 2; ++bi) {
             const bool focused = (state.ConfirmModal.FocusedButton == bi);
             const bool isConfirmDestructive = (bi == 1 && state.ConfirmModal.Destructive);
@@ -2699,17 +2775,19 @@ void DrawMenuImpl(State& state, float width, float height) {
         const float cFootSz = std::round(height * 0.0185F);
         const float cCapGap = std::round(cCapSz * 0.34F);
         const float cGrpGap = std::round(cCapSz * 1.0F);
-        const float selW = TextWidth(BodyFont(fonts, cFootSz), cFootSz, "Select");
-        const float canW = TextWidth(BodyFont(fonts, cFootSz), cFootSz, "Cancel");
+        const char* selLbl = TranslateUiCStr("Select", uiLang);
+        const char* canLbl = TranslateUiCStr("Cancel", uiLang);
+        const float selW = TextWidth(BodyFont(fonts, cFootSz), cFootSz, selLbl);
+        const float canW = TextWidth(BodyFont(fonts, cFootSz), cFootSz, canLbl);
         const float cPromptW = cCapSz + cCapGap + selW + cGrpGap + cCapSz + cCapGap + canW;
         float cfx = std::round(mMax.x - modalPad - cPromptW);
         DrawButtonBadge(list, fonts, ImVec2(cfx + cCapSz * 0.5F, cFootMidY), cCapSz, "A", kBadgeBg, kBadgeBorder);
         cfx += cCapSz + cCapGap;
-        DrawBodyText(list, fonts, cFootSz, ImVec2(cfx, std::round(cFootMidY - cFootSz * 0.50F)), kNoteText, "Select");
+        DrawBodyText(list, fonts, cFootSz, ImVec2(cfx, std::round(cFootMidY - cFootSz * 0.50F)), kNoteText, selLbl);
         cfx += selW + cGrpGap;
         DrawButtonBadge(list, fonts, ImVec2(cfx + cCapSz * 0.5F, cFootMidY), cCapSz, "B", kBadgeBg, kBadgeBorder);
         cfx += cCapSz + cCapGap;
-        DrawBodyText(list, fonts, cFootSz, ImVec2(cfx, std::round(cFootMidY - cFootSz * 0.50F)), kNoteText, "Cancel");
+        DrawBodyText(list, fonts, cFootSz, ImVec2(cfx, std::round(cFootMidY - cFootSz * 0.50F)), kNoteText, canLbl);
     }
 }
 
@@ -2894,9 +2972,10 @@ void DrawMiiPickerImpl(State& state, float width, float height) {
     state.MiiPickerScroll = scrollRow;
 
     // Header: clean Switch-style title only (no distracting item counter).
-    const std::string& title = state.MiiPickerTitle.empty()
-                                   ? std::string("Select a Mii")
-                                   : state.MiiPickerTitle;
+    const std::string_view uiLang = state.SelectedUiLanguageCode;
+    const std::string title = state.MiiPickerTitle.empty()
+                                  ? std::string(TranslateUiCStr("Select a Mii", uiLang))
+                                  : state.MiiPickerTitle;
     const float hdrSz = std::round(height * 0.0285F);
     const float maxTitleW = std::max(80.0F, modalW - modalPad * 2.2F);
     const float rawTitleW = TextWidth(BodyFont(fonts, hdrSz), hdrSz, title.c_str());
@@ -3034,7 +3113,7 @@ void DrawMiiPickerImpl(State& state, float width, float height) {
     {
         const float fMidY = mMax.y - modalFootH * 0.5F;
         if (openingEditor) {
-            const char* msg = "Opening Switch Mii Editor...";
+            const char* msg = TranslateUiCStr("Opening Switch Mii Editor...", uiLang);
             const float baseSz = std::round(height * 0.0205F);
             const float dotR = std::max(3.5F, std::round(modalFootH * 0.11F));
             const float dotGap = std::round(dotR * 2.2F);
@@ -3055,12 +3134,12 @@ void DrawMiiPickerImpl(State& state, float width, float height) {
             };
             std::array<PickerPrompt, 3> pList{};
             size_t pCount = 0U;
-            pList[pCount++] = {"A", "Select"};
+            pList[pCount++] = {"A", TranslateUiCStr("Select", uiLang)};
 #if defined(__SWITCH__)
-            pList[pCount++] = {"Y", "Mii Editor"};
+            pList[pCount++] = {"Y", TranslateUiCStr("Mii Editor", uiLang)};
 #endif
             if (state.MiiPickerEnableCancel) {
-                pList[pCount++] = {"B", "Cancel"};
+                pList[pCount++] = {"B", TranslateUiCStr("Cancel", uiLang)};
             }
             float capSz = std::round(height * 0.0255F);
             float txtSz = std::round(height * 0.0195F);
@@ -3175,6 +3254,7 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
         startedAt = state.StatusToastStartedAt;
         expiresAt = state.StatusToastExpiresAt;
     }
+    text = TranslateUiDynamic(text, state.SelectedUiLanguageCode);
     const auto now = std::chrono::steady_clock::now();
     const float remaining = std::chrono::duration<float>(expiresAt - now).count();
     if (remaining <= 0.0F) {

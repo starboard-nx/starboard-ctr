@@ -413,6 +413,8 @@ struct State {
     std::vector<GameLanguage> AvailableLanguages;
     std::string ActiveBootLanguageCode = "en";
     std::string ActiveBootLanguageLabel = "English";
+    std::string AutoLanguageCode = "en";
+    std::string SelectedUiLanguageCode = "en";
     bool PauseGame = true;
     bool MiiEditorRequested = false;
     int MiiEditorPendingFrames = 0;

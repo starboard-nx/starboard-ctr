@@ -295,6 +295,7 @@ void CloseMiiPicker();
 [[nodiscard]] bool GetTitleGameRomFsLocation(std::filesystem::path& image,
                                              uint64_t& offset, uint64_t& size);
 [[nodiscard]] std::string ActiveBootLanguageCode();
+[[nodiscard]] std::string ActiveUiLanguageCode();
 [[nodiscard]] float TitleOverlayVisualAlphaValue() noexcept;
 [[nodiscard]] ImFont* ResolveMenuBodyFont(float size);
 void DrawMenuBodyText(ImDrawList* list, float size, float x, float y,

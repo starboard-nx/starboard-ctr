@@ -1746,7 +1746,7 @@ ImFont* AddGameFont(const CtrFont& font, const CtrFont* fill, const char* name, 
     for (const auto& glyph : font.Glyphs) add(glyph);
     if (fill != nullptr && fill->CellHeight != 0U) {
         const float scale = static_cast<float>(font.CellHeight) / static_cast<float>(fill->CellHeight);
-        for (uint32_t code = 0x20; code < 0x7F; ++code) {
+        for (uint32_t code = 0x20; code <= 0xFF; ++code) {
             if (font.Find(code) != nullptr) continue;
             if (const auto* glyph = fill->Find(code); glyph != nullptr) add(Scaled(*glyph, scale));
         }
@@ -1834,23 +1834,44 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: none (the game's message font)\n");
         return;
     }
+    // Select glyph ranges matching the active and available RomFS languages:
+    // ImGui's default range (0x0020..0x00FF) already covers EN/DE/FR/ES/IT/NL/PT;
+    // include Cyrillic when Russian is available/active, and Japanese when
+    // Japanese is available/active (with 1x1 oversampling to keep atlas compact).
+    const auto& langState = Get();
+    bool needJapanese = (langState.ActiveBootLanguageCode == "ja" || langState.SelectedUiLanguageCode == "ja");
+    bool needCyrillic = (langState.ActiveBootLanguageCode == "ru" || langState.SelectedUiLanguageCode == "ru");
+    for (const auto& avail : langState.AvailableLanguages) {
+        if (avail.Code == "ja") needJapanese = true;
+        if (avail.Code == "ru") needCyrillic = true;
+    }
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    const ImWchar* glyphRanges = nullptr;
+    if (needJapanese) {
+        glyphRanges = atlas->GetGlyphRangesJapanese();
+    } else if (needCyrillic) {
+        glyphRanges = atlas->GetGlyphRangesCyrillic();
+    } else {
+        glyphRanges = atlas->GetGlyphRangesDefault();
+    }
+
     ImFontConfig largeConfig;
     largeConfig.FontDataOwnedByAtlas = false;
-    largeConfig.OversampleH = 2;
-    largeConfig.OversampleV = 2;
+    largeConfig.OversampleH = needJapanese ? 1 : 2;
+    largeConfig.OversampleV = needJapanese ? 1 : 2;
     largeConfig.PixelSnapH = true;
     std::snprintf(largeConfig.Name, sizeof(largeConfig.Name), "%s", "MenuBody");
-    fonts.Body = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
-                                                            kBodyFontLargePixels, &largeConfig);
+    fonts.Body = atlas->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
+                                             kBodyFontLargePixels, &largeConfig, glyphRanges);
 
     ImFontConfig smallConfig;
     smallConfig.FontDataOwnedByAtlas = false;
-    smallConfig.OversampleH = 3;
-    smallConfig.OversampleV = 2;
+    smallConfig.OversampleH = needJapanese ? 1 : 3;
+    smallConfig.OversampleV = needJapanese ? 1 : 2;
     smallConfig.PixelSnapH = true;
     std::snprintf(smallConfig.Name, sizeof(smallConfig.Name), "%s", "MenuBodySmall");
-    fonts.BodySmall = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
-                                                                 kBodyFontSmallPixels, &smallConfig);
+    fonts.BodySmall = atlas->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
+                                                  kBodyFontSmallPixels, &smallConfig, glyphRanges);
     std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: %s (%zu bytes, 32px+18px)%s\n", source, data.size(),
                  fonts.Body != nullptr ? "" : " not added");
 }
@@ -2320,6 +2341,16 @@ void Apply(State& state, const Change& change) {
         }
         return;
     }
+    if (row.Key == "language") {
+        const Value& chosen = row.Values[static_cast<size_t>(row.Current)];
+        if (row.Current == 0 || !chosen.FileText.has_value() || chosen.FileText->empty()) {
+            state.SelectedUiLanguageCode = state.AutoLanguageCode.empty()
+                                               ? state.ActiveBootLanguageCode
+                                               : state.AutoLanguageCode;
+        } else {
+            state.SelectedUiLanguageCode = *chosen.FileText;
+        }
+    }
     if (row.Key == "savestate_shortcuts") {
         state.SavestateShortcuts = (row.Current == 1);
     }
@@ -2648,6 +2679,10 @@ void SetGameLanguageContext(std::vector<GameLanguage> available,
     state.AvailableLanguages = std::move(available);
     state.ActiveBootLanguageCode = activeBootCode.empty() ? "en" : std::move(activeBootCode);
     state.ActiveBootLanguageLabel = activeBootLabel.empty() ? "English" : std::move(activeBootLabel);
+    const GameLanguage autoLang = ResolveGameLanguage(
+        state.AvailableLanguages, "", QuerySwitchSystemLanguageId());
+    state.AutoLanguageCode = autoLang.Code.empty() ? state.ActiveBootLanguageCode : autoLang.Code;
+    state.SelectedUiLanguageCode = state.ActiveBootLanguageCode;
 }
 
 void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart, uint32_t codeEnd) {
@@ -4157,6 +4192,14 @@ bool GetTitleGameRomFsLocation(std::filesystem::path& image, uint64_t& offset, u
 std::string ActiveBootLanguageCode() {
     const auto& state = Get();
     return state.ActiveBootLanguageCode.empty() ? std::string("en") : state.ActiveBootLanguageCode;
+}
+
+std::string ActiveUiLanguageCode() {
+    const auto& state = Get();
+    if (!state.SelectedUiLanguageCode.empty()) {
+        return state.SelectedUiLanguageCode;
+    }
+    return ActiveBootLanguageCode();
 }
 
 

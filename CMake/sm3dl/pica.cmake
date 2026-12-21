@@ -348,7 +348,8 @@ sm3dl_target_defaults(sm3dl_pica_ui_upscale_tests FOLDER Tests)
 
 # Debug menu (L3+R3) of the console build (debug_menu.h).
 add_executable(sm3dl_native_settings_menu_tests EXCLUDE_FROM_ALL
-    tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_tests.cpp)
+    tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_tests.cpp
+    tools/sm3dl/native_game_runtime/starboard_ui_i18n.cpp)
 sm3dl_target_defaults(sm3dl_native_settings_menu_tests FOLDER Tests)
 
 # The right-eye draw list switch (ctr_right_eye_skip.h).

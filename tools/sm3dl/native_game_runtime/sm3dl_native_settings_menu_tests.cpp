@@ -4,6 +4,7 @@
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_native_settings_menu.h"
 #include "starboard_title_hooks.h"
+#include "starboard_ui_i18n.h"
 #include "../../../runtime/three_ds_recomp/include/fast/backends/gfx_deko3d.h"
 
 #include <array>
@@ -1828,6 +1829,68 @@ int main() {
                 }
             }
             Require(!hasDuplicate, "RebindWithAutoSwap preserves zero-duplicate invariant");
+        }
+
+        // 5. Shared Starboard UI localisation (all 8 languages + title callback + dynamic patterns).
+        {
+            using Sm3dlNativeGame::TranslateUiCStr;
+            using Sm3dlNativeGame::TranslateUiDynamic;
+            using Sm3dlNativeGame::TranslateUiText;
+            const std::array<const char*, 8> langs = {"de", "fr", "es", "it", "nl", "pt", "ru", "ja"};
+            for (const char* lang : langs) {
+                const char* settingsTr = TranslateUiText("Settings", lang);
+                Require(settingsTr != nullptr && settingsTr[0] != '\0',
+                        "Settings translates for every supported language");
+                const char* displayTr = TranslateUiText("Display", lang);
+                Require(displayTr != nullptr && displayTr[0] != '\0',
+                        "Display translates for every supported language");
+                const char* controlsTr = TranslateUiText("Controls", lang);
+                Require(controlsTr != nullptr && controlsTr[0] != '\0',
+                        "Controls translates for every supported language");
+            }
+            Require(TranslateUiText("Settings", "en") == nullptr, "English returns nullptr (pass-through)");
+            Require(std::string(TranslateUiCStr("Settings", "en")) == "Settings", "English CStr passes through");
+            Require(std::string(TranslateUiCStr("Display", "de")) == "Anzeige", "German Display lookup");
+            Require(std::string(TranslateUiCStr("Controls", "fr")) == "Commandes", "French Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "es")) == "Controles", "Spanish Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "it")) == "Comandi", "Italian Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "nl")) == "Besturing", "Dutch Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "pt")) == "Controlos", "Portuguese Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "ru")) == "\xD0\xA3\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5", "Russian Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "ja")) == "\xE6\x93\x8D\xE4\xBD\x9C", "Japanese Controls lookup");
+            Require(std::string(TranslateUiCStr("Close", "fr")) == "Fermer", "French Close verb lookup");
+            Require(std::string(TranslateUiCStr("Close (distance)", "fr")) == "Proche", "French Close distance lookup");
+            Require(std::string(TranslateUiCStr("Close", "de")) == "Schlie\xC3\x9F""en", "German Close verb lookup");
+            Require(std::string(TranslateUiCStr("Close (distance)", "de")) == "Nah", "German Close distance lookup");
+            Require(TranslateUiDynamic("Follow Switch system language (active: Deutsch)", "de") ==
+                        "Switch-Systemsprache folgen (aktiv: Deutsch)",
+                    "Dynamic Follow Switch language translation");
+            Require(TranslateUiDynamic("Hold L3 + R3 for 0.5s to open or close Settings", "fr") ==
+                        "Maintenir L3 + R3 0,5 s pour ouvrir/fermer",
+                    "Dynamic Hold combo translation");
+            Require(TranslateUiDynamic("Overwrite Slot 2?", "de") ==
+                        "Platz 2 \xC3\xBC""berschreiben?",
+                    "Dynamic Overwrite slot translation");
+            Require(TranslateUiDynamic("Reset Display", "de") ==
+                        "Anzeige zur\xC3\xBC""cksetzen",
+                    "Dynamic Reset tab translation");
+
+            // TitleSettingsProvider::TranslateText takes precedence over shared table.
+            const auto savedHooks = StarboardCtr::GetTitleHooks();
+            auto custom = savedHooks;
+            custom.Settings.TranslateText = [](std::string_view key, std::string_view lang) noexcept -> const char* {
+                if (key == "Custom Title Row" && lang == "de") return "Eigene Zeile";
+                if (key == "Display" && lang == "de") return "Titel-Anzeige";
+                return nullptr;
+            };
+            StarboardCtr::SetTitleHooks(custom);
+            Require(std::string(TranslateUiCStr("Custom Title Row", "de")) == "Eigene Zeile",
+                    "Title TranslateText resolves title-specific string");
+            Require(std::string(TranslateUiCStr("Display", "de")) == "Titel-Anzeige",
+                    "Title TranslateText overrides shared table when non-null");
+            Require(std::string(TranslateUiCStr("Controls", "de")) == "Steuerung",
+                    "Null title TranslateText falls back to shared table");
+            StarboardCtr::SetTitleHooks(savedHooks);
         }
     }
 

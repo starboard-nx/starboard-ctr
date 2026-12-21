@@ -1,5 +1,7 @@
 #include "sm3dl_native_preparation_screen.h"
+#include "sm3dl_native_settings_menu_runtime.h"
 #include "sm3dl_switch_loading_screen.h"
+#include "starboard_ui_i18n.h"
 
 #include <imgui.h>
 
@@ -43,8 +45,13 @@ void DrawLoadingScreenImGui(const char* label, const char* detail, float fractio
     const float scale = std::max(1.0F, size.y / 720.0F);
     const float titleSize = 32.0F * scale;
     const float detailSize = 20.0F * scale;
-    const char* safeLabel = (label != nullptr && label[0] != '\0') ? label : "Starting up";
-    const char* safeDetail = detail != nullptr ? detail : "";
+    const std::string uiLang = SettingsMenuRuntime::ActiveUiLanguageCode();
+    const char* rawLabel = (label != nullptr && label[0] != '\0') ? label : "Starting up";
+    const char* safeLabel = TranslateUiCStr(rawLabel, uiLang);
+    const std::string translatedDetail = (detail != nullptr && detail[0] != '\0')
+                                             ? TranslateUiDynamic(detail, uiLang)
+                                             : std::string();
+    const char* safeDetail = translatedDetail.c_str();
 
     const float centerX = origin.x + size.x * 0.5F;
     const float centerY = origin.y + size.y * 0.5F;

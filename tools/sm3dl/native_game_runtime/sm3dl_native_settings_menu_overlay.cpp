@@ -6,6 +6,7 @@
 
 #include "ctr_single_screen.h"
 #include "starboard_title_hooks.h"
+#include "starboard_ui_i18n.h"
 
 #include <imgui.h>
 
@@ -258,7 +259,8 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
 
     const ShortcutCombo combo = snap.ActiveShortcutCombo;
     const bool isStickClick = (combo == ShortcutCombo::L3R3);
-    const char* settingsText = "Settings";
+    const std::string uiLang = ActiveUiLanguageCode();
+    const char* settingsText = TranslateUiCStr("Settings", uiLang);
     const ImVec2 settingsSz = font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, settingsText);
 
     const float plusSz = std::max(12.0F, std::round(hud.FontSize * 0.82F));
