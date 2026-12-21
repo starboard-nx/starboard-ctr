@@ -239,6 +239,7 @@ class TitleOverlaySwallowLatch {
 enum class TitleOverlayFont : uint8_t {
     Title,
     Text,
+    GameText,
 };
 
 struct TitleOverlayRect {

@@ -45,7 +45,8 @@ class NativeLoadBoost {
     // the 16.67 ms deadline while letting background streaming threads use
     // idle Core 0 time without adding render or input latency.
     static constexpr double kDefaultNative60HzPostPresentBudgetMilliseconds = 10.5;
-    static constexpr uint32_t kNative60HzActiveDrawBlockBudget = 4096U;
+    static constexpr uint32_t kNative60HzForegroundResumeBackgroundQuantum = 256U;
+    static constexpr uint32_t kNative60HzActiveDrawBlockBudget = 2048U;
     static constexpr uint32_t kDefaultBackgroundBlockQuantum = 10'000U;
     static constexpr uint32_t kZeroDrawLoadBackgroundBlockQuantum = 100'000U;
 

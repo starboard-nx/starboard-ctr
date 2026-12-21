@@ -580,6 +580,13 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
     drsConfig.MaxScale = backendScale.MaxScale;
     drsConfig.MinScale = Sm3dlNativeGame::ParseDynamicResolutionMinScale(
         options.DynamicResolutionText, drsConfig.MaxScale);
+    if (!visualInterpolationEnabled && options.DynamicResolutionText.empty() &&
+        drsConfig.MaxScale > 3.0F) {
+      // Allow high-scale 60 Hz docked output (e.g. 4.5x -> 3.0x) enough
+      // dynamic range to hold locked 60 FPS through heavy GPU flyovers while
+      // staying at full native MaxScale everywhere else.
+      drsConfig.MinScale = std::min(drsConfig.MinScale, 3.0F);
+    }
     drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
         options.DynamicResolutionText);
     if (!visualInterpolationEnabled) {
@@ -2595,7 +2602,7 @@ bool NativeA32WindowSession::RunFrame() {
           Sm3dlNativeGame::NativeA32ProcessRunResult idleResult{};
           {
             Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
-                Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum);
+                Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget);
             idleResult = RunUntilGuestWait(
                 process,
                 Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget,
@@ -3676,7 +3683,7 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::NativeA32ProcessRunResult postResult{};
       {
         Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
-            Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum);
+            Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget);
         postResult = RunUntilGuestWait(
             process,
             Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget,
@@ -6017,10 +6024,19 @@ void NativeA32WindowSession::RunGuestRefresh(
   // queue is first drained after the pause, so until then no draw of this
   // refresh has left it (the worker goes on with what it was given; the
   // completions it produces wait for the drain loop).
-  processResult = RunUntilGuestWait(
-      process, launch.WholeAotBlockBudget,
-      pauseRefreshAt.has_value() ? nullptr : gxAttention,
-      pauseRefreshAt.has_value() ? &*pauseRefreshAt : nullptr);
+  const bool native60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
+  const uint32_t foregroundResumeBackgroundQuantum =
+      native60Hz
+          ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
+          : Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum;
+  {
+    Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
+        foregroundResumeBackgroundQuantum);
+    processResult = RunUntilGuestWait(
+        process, launch.WholeAotBlockBudget,
+        pauseRefreshAt.has_value() ? nullptr : gxAttention,
+        pauseRefreshAt.has_value() ? &*pauseRefreshAt : nullptr);
+  }
   phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
   RequireRunnableGuest(processResult);
   if (pauseRefreshAt.has_value() && !guestAtWaitBoundary() &&
@@ -6048,7 +6064,6 @@ void NativeA32WindowSession::RunGuestRefresh(
   unsigned boostSlices = 0;
   const auto boostLowPriorityThreads = [&]() -> bool {
     constexpr unsigned kSlicesPerBatch = 8U;
-    const bool native60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
     bool ran = false;
     for (unsigned slice = 0; slice < kSlicesPerBatch; ++slice) {
       const bool lowPriorityReady =
@@ -6064,7 +6079,9 @@ void NativeA32WindowSession::RunGuestRefresh(
           launch.WholeAotBlockBudget, refreshHadNativeDraws, native60Hz);
       const uint32_t boostQuantum =
           refreshHadNativeDraws
-              ? Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum
+              ? (native60Hz
+                     ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget
+                     : Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum)
               : Sm3dlNativeGame::NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum;
       const auto sliceStart = FastClockNow();
       {
@@ -6086,8 +6103,12 @@ void NativeA32WindowSession::RunGuestRefresh(
   };
   const auto resumeGuestForGxWorker = [&] {
     const auto resumeStart = FastClockNow();
-    processResult =
-        RunUntilGuestWait(process, launch.WholeAotBlockBudget, gxAttention);
+    {
+      Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
+          foregroundResumeBackgroundQuantum);
+      processResult =
+          RunUntilGuestWait(process, launch.WholeAotBlockBudget, gxAttention);
+    }
     const double resumedGuestSeconds = FastSecondsSince(resumeStart);
     phaseTiming.GuestSeconds += resumedGuestSeconds;
     phaseTiming.GuestInsidePicaSubmitSeconds += resumedGuestSeconds;
@@ -6707,8 +6728,12 @@ void NativeA32WindowSession::RunGuestRefresh(
       break;
     }
     phaseStart = FastClockNow();
-    processResult =
-        RunUntilGuestWait(process, launch.WholeAotBlockBudget);
+    {
+      Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
+          foregroundResumeBackgroundQuantum);
+      processResult =
+          RunUntilGuestWait(process, launch.WholeAotBlockBudget);
+    }
     const double resumedGuestSeconds = FastSecondsSince(phaseStart);
     phaseTiming.GuestSeconds += resumedGuestSeconds;
     phaseTiming.GuestInsidePicaSubmitSeconds += resumedGuestSeconds;

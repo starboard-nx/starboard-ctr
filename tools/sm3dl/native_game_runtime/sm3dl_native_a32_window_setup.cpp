@@ -2458,12 +2458,21 @@ void NativeA32WindowSession::Setup() {
         transitionOptions.CarryUnmatched = trimmed(*text) != "0";
       preparedVisualTransition.SetOptions(transitionOptions);
     }
-    // config/dynamic_resolution (SM3DL_DYNAMIC_RESOLUTION): present = on;
-    // optional text = lowest scale (sm3dl_native_dynamic_resolution.h).
+    // config/dynamic_resolution (SM3DL_DYNAMIC_RESOLUTION): "0"/"off" disables;
+    // any other present value enables with optional lowest scale
+    // (sm3dl_native_dynamic_resolution.h). Native 60 Hz titles default to on so
+    // transient high-scale GPU peaks stay locked at 60 FPS.
     if (const auto text =
             readText("dynamic_resolution", "SM3DL_DYNAMIC_RESOLUTION")) {
+      const std::string value = trimmed(*text);
+      if (value == "0" || value == "off" || value == "false") {
+        options.DynamicResolution = false;
+      } else {
+        options.DynamicResolution = true;
+        options.DynamicResolutionText = value;
+      }
+    } else if (StarboardCtr::GetTitleHooks().Native60Hz) {
       options.DynamicResolution = true;
-      options.DynamicResolutionText = trimmed(*text);
     }
     // config/fps60_mode: legacy (default), adaptive, strict60 (A/B of the
     // presentation cadence, sm3dl_native_cadence_governor.h). Without it,

@@ -3453,7 +3453,6 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mCurrentUpperProbeMask = 0U;
         mLastUpperProbeMask = 0U;
         mCurrentLowerPopupActive = false;
-        mPrevLowerPopupActive = false;
         mLastLowerPopupSrcPacked.store(0U, std::memory_order_relaxed);
         mLastLowerPopupDstPacked.store(0U, std::memory_order_relaxed);
         mLowerHudAbsentFrames.store(255U, std::memory_order_relaxed);
@@ -3903,16 +3902,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                                 std::memory_order_relaxed);
                 }
             }
-            mPrevLowerPopupActive = mCurrentLowerPopupActive;
             if (mCurrentLowerPopupActive) {
-                mPrevLowerPopupSrcLeft = mCurrentLowerPopupSrcLeft;
-                mPrevLowerPopupSrcTop = mCurrentLowerPopupSrcTop;
-                mPrevLowerPopupSrcRight = mCurrentLowerPopupSrcRight;
-                mPrevLowerPopupSrcBottom = mCurrentLowerPopupSrcBottom;
-                mPrevLowerPopupDstLeft = mCurrentLowerPopupDstLeft;
-                mPrevLowerPopupDstTop = mCurrentLowerPopupDstTop;
-                mPrevLowerPopupDstRight = mCurrentLowerPopupDstRight;
-                mPrevLowerPopupDstBottom = mCurrentLowerPopupDstBottom;
                 const uint64_t packedDst = CtrTitleProfile::PackLowerProbeQuad(
                     {1U, mCurrentLowerPopupDstLeft, mCurrentLowerPopupDstTop,
                      mCurrentLowerPopupDstRight, mCurrentLowerPopupDstBottom});
@@ -5292,7 +5282,6 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                      bool inCompose) noexcept {
         if (!mLowerPopupTransform.Valid() ||
             mLowerPopupTransformSuppressed.load(std::memory_order_relaxed)) {
-            mPrevLowerPopupActive = false;
             return;
         }
         const auto& cfg = mLowerPopupTransform;
@@ -5343,18 +5332,6 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 refSrcTop = mCurrentLowerPopupSrcTop;
                 refDstLeft = mCurrentLowerPopupDstLeft;
                 refDstTop = mCurrentLowerPopupDstTop;
-                apply = true;
-            } else if (mPrevLowerPopupActive &&
-                       left >= mPrevLowerPopupSrcLeft - cfg.ChildPadLeft &&
-                       right <= mPrevLowerPopupSrcRight + cfg.ChildPadRight &&
-                       top >= mPrevLowerPopupSrcTop - cfg.ChildPadTop &&
-                       bottom <= mPrevLowerPopupSrcBottom + cfg.ChildPadBottom &&
-                       drawW <= cfg.ProbeMaxWidth + 16.0F &&
-                       drawH <= cfg.ProbeMaxHeight + 80.0F) {
-                refSrcLeft = mPrevLowerPopupSrcLeft;
-                refSrcTop = mPrevLowerPopupSrcTop;
-                refDstLeft = mPrevLowerPopupDstLeft;
-                refDstTop = mPrevLowerPopupDstTop;
                 apply = true;
             }
         } else {
@@ -6168,15 +6145,6 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     float mCurrentLowerPopupDstTop = 0.0F;
     float mCurrentLowerPopupDstRight = 0.0F;
     float mCurrentLowerPopupDstBottom = 0.0F;
-    bool mPrevLowerPopupActive = false;
-    float mPrevLowerPopupSrcLeft = 0.0F;
-    float mPrevLowerPopupSrcTop = 0.0F;
-    float mPrevLowerPopupSrcRight = 0.0F;
-    float mPrevLowerPopupSrcBottom = 0.0F;
-    float mPrevLowerPopupDstLeft = 0.0F;
-    float mPrevLowerPopupDstTop = 0.0F;
-    float mPrevLowerPopupDstRight = 0.0F;
-    float mPrevLowerPopupDstBottom = 0.0F;
     std::atomic<uint64_t> mLastLowerPopupSrcPacked{0U};
     std::atomic<uint64_t> mLastLowerPopupDstPacked{0U};
     std::atomic<uint8_t> mLowerHudAbsentFrames{255U};

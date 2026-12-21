@@ -8915,6 +8915,9 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
 
     [[nodiscard]] ImFont* Font(StarboardCtr::TitleOverlayFont font, float size) const {
         const GameFonts& fonts = mState.Fonts;
+        if (font == StarboardCtr::TitleOverlayFont::GameText) {
+            if (fonts.Text != nullptr) return fonts.Text;
+        }
         if (font == StarboardCtr::TitleOverlayFont::Title && !HeadingInBodyFont(font)) {
             if (fonts.Title != nullptr) return fonts.Title;
             if (fonts.Text != nullptr) return fonts.Text;

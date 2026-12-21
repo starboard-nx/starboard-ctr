@@ -107,7 +107,7 @@ int main() {
                 "60 Hz native draw budget default mismatch");
         Require(NativeLoadBoost::kDefaultNative60HzPostPresentBudgetMilliseconds == 10.5,
                 "60 Hz native post-present budget default mismatch");
-        Require(NativeLoadBoost::kNative60HzActiveDrawBlockBudget == 4096U,
+        Require(NativeLoadBoost::kNative60HzActiveDrawBlockBudget == 2048U,
                 "60 Hz native active draw block budget mismatch");
         Require(NativeLoadBoost::kDefaultBackgroundBlockQuantum == 10'000U &&
                     NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum == 100'000U,
@@ -150,11 +150,13 @@ int main() {
         Require(native60Boost.Allows(true, 0.010, false, /*hadDraws=*/false),
                 "60 Hz zero-draw loading screen was capped by draw budget");
 
-        // Slice block budget: capped at 4096 during active 60 Hz draws,
+        // Slice block budget: capped at 2048 during active 60 Hz draws,
         // preserved on 30 Hz draws, enlarged to 100,000 on zero-draw loads.
-        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/true) == 4096U,
-                "60 Hz active draw slice was not capped to 4096");
-        Require(native60Boost.SliceBlockBudget(2048U, /*hadDraws=*/true, /*native60Hz=*/true) == 2048U,
+        Require(NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum == 256U,
+                "60 Hz foreground resume background quantum mismatch");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/true) == 2048U,
+                "60 Hz active draw slice was not capped to 2048");
+        Require(native60Boost.SliceBlockBudget(1024U, /*hadDraws=*/true, /*native60Hz=*/true) == 1024U,
                 "60 Hz active draw slice enlarged smaller caller budget");
         Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false) == 16384U,
                 "30 Hz active draw slice changed requested budget");
