@@ -5716,6 +5716,22 @@ void TestCtrWidescreenFilter() {
                         modalBatch.Draws[2].State.Viewport.HalfWidth < 100.0F &&
                         modalBatch.Draws[3].State.Viewport.HalfWidth > 110.0F,
                     "UpperDimModalScale must scale centered confirmation modal while leaving top-edge timer unscaled");
+
+            // (6) UpperDimModalScale also matches the first 0.80x scale-in frame of a
+            //     centered confirmation modal (~205x44 over a dim scrim) with zero unscaled pop.
+            Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "rc4 3d reset");
+            Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 reset u");
+            Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 reset l");
+            (void)queue.TakePendingBatch();
+            Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "rc4 3d fadein");
+            Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "rc4 fadein dim");
+            Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(98.0F, 98.0F, 302.0F, 142.0F)),
+                    "rc4 fadein 0.8x modal");
+            Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "rc4 fadein u");
+            Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "rc4 fadein l");
+            const auto fadeInBatch = queue.TakePendingBatch();
+            Require(fadeInBatch.Draws.size() == 3U && fadeInBatch.Draws[2].State.Viewport.HalfWidth < 100.0F,
+                    "UpperDimModalScale must scale 0.80x opening modal frame immediately");
         }
     }
 

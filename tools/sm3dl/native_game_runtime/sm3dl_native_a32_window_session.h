@@ -887,7 +887,6 @@ private:
   bool bottomScreenAutoHiddenAfterBoot = false;
   bool bottomScreenBootMenuOpened = false;
   uint32_t bottomScreenBootMenuReadyFrames = 0U;
-  uint32_t bottomScreenNonSkippedWarmFrames = 0U;
   bool bottomScreenManualToggled = false;
   int bottomScreenStyleLast = -1;
   Sm3dlNativeGame::CtrCenteredOverlayTabController bottomScreenOverlayTabs{};

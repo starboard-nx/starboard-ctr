@@ -332,7 +332,10 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
 
 std::shared_ptr<AzaharTextureReplacement> ApplyDeferredAlphaAtlasPatch(
     const AzaharTextureReplacement& base, uint8_t nativeFormat, uint16_t nativeW, uint16_t nativeH,
-    std::span<const uint8_t> nativeBytes) {
+    std::span<const uint8_t> nativeBytes, bool* outPatched = nullptr) {
+    if (outPatched != nullptr) {
+        *outPatched = false;
+    }
     auto updated = std::make_shared<AzaharTextureReplacement>(base);
     updated->PendingAlphaGlyphPatch = false;
     if (base.Width == 0U || base.Height == 0U || nativeBytes.empty() ||
@@ -431,6 +434,10 @@ std::shared_ptr<AzaharTextureReplacement> ApplyDeferredAlphaAtlasPatch(
     updated->ExtraMipsRgba8 = std::move(extraMips);
     updated->CompactPixels = std::move(compactOut);
     updated->CompactExtraMips = std::move(compactExtraMips);
+    updated->SourceId ^= 0x9E3779B97F4A7C15ULL;
+    if (outPatched != nullptr) {
+        *outPatched = true;
+    }
     return updated;
 }
 
@@ -1697,6 +1704,7 @@ struct LoadJob {
     std::optional<IndexedAzaharPbrMaterial> Material;
     AzaharMaterialIdentity Identity;
     std::shared_ptr<std::promise<AzaharImageLoadResult>> EditorImage;
+    std::shared_ptr<const AzaharTextureReplacement> DeferredPatchBase;
     bool IsBootPrewarm = false;
 };
 
@@ -2193,6 +2201,7 @@ class AzaharTexturePackRuntime::Impl {
         SyncLoadedTexturesLocked();
         mMaterialCache.clear();
         mPendingLoadGenerations.clear();
+        mPendingAlphaPatchHashes.clear();
         mPendingMaterialGenerations.clear();
         mFailedLoadHashes.clear();
         mFailedMaterialHashes.clear();
@@ -2233,6 +2242,7 @@ class AzaharTexturePackRuntime::Impl {
         SyncLoadedTexturesLocked();
         mMaterialCache.clear();
         mPendingLoadGenerations.clear();
+        mPendingAlphaPatchHashes.clear();
         mPendingMaterialGenerations.clear();
         mFailedLoadHashes.clear();
         mFailedMaterialHashes.clear();
@@ -2267,6 +2277,7 @@ class AzaharTexturePackRuntime::Impl {
         SyncLoadedTexturesLocked();
         mMaterialCache.clear();
         mPendingLoadGenerations.clear();
+        mPendingAlphaPatchHashes.clear();
         mPendingMaterialGenerations.clear();
         mFailedLoadHashes.clear();
         mFailedMaterialHashes.clear();
@@ -2674,21 +2685,22 @@ class AzaharTexturePackRuntime::Impl {
         if (const auto readyIt = mReplacementCache.find(lookupHash);
             readyIt != mReplacementCache.end() && readyIt->second != nullptr &&
             readyIt->second->PendingAlphaGlyphPatch && request.MipLevel == 0U &&
-            !request.NativeBytes.empty() && IsAlphaAtlasNativeFormat(request.NativeFormat)) {
-            const auto base = readyIt->second;
-            const uint8_t nativeFmt = request.NativeFormat;
-            const uint16_t nativeW = request.Width;
-            const uint16_t nativeH = request.Height;
-            const std::vector<uint8_t> nativeCopy(request.NativeBytes.begin(), request.NativeBytes.end());
-            lock.unlock();
-            auto patched = ApplyDeferredAlphaAtlasPatch(*base, nativeFmt, nativeW, nativeH, nativeCopy);
-            lock.lock();
-            if (mGeneration == generation) {
-                if (const auto cur = mReplacementCache.find(lookupHash);
-                    cur != mReplacementCache.end() && cur->second == base) {
-                    cur->second = std::move(patched);
-                }
-            }
+            !request.NativeBytes.empty() && IsAlphaAtlasNativeFormat(request.NativeFormat) &&
+            !mPendingAlphaPatchHashes.contains(lookupHash)) {
+            mPendingAlphaPatchHashes.insert(lookupHash);
+            LoadJob patchJob;
+            patchJob.Hash = lookupHash;
+            patchJob.Generation = mGeneration;
+            patchJob.UseNewHash = chosenUseNewHash;
+            patchJob.NativeWidth = request.Width;
+            patchJob.NativeHeight = request.Height;
+            patchJob.NativeFormat = request.NativeFormat;
+            patchJob.NativeBytes.assign(request.NativeBytes.begin(), request.NativeBytes.end());
+            patchJob.DeferredPatchBase = readyIt->second;
+            mLoadJobs.push_front(std::move(patchJob));
+            ++mPendingLoads;
+            SyncPendingLoadsLocked();
+            mWorkAvailable.notify_all();
         }
         return PollLocked(lookupHash);
     }
@@ -3103,6 +3115,7 @@ class AzaharTexturePackRuntime::Impl {
                 mFailedLoadHashes.clear();
                 mFailedMaterialHashes.clear();
                 mPendingLoadGenerations.clear();
+                mPendingAlphaPatchHashes.clear();
                 mPendingMaterialGenerations.clear();
                 std::erase_if(mReplacementCache, [&](const auto& entry) {
                     const IndexedTexture* winner = nullptr;
@@ -3256,6 +3269,29 @@ class AzaharTexturePackRuntime::Impl {
             catch (const std::exception& exception) { result.Error = exception.what(); }
             job.EditorImage->set_value(std::move(result));
             std::scoped_lock lock(mMutex);
+            --mPendingLoads;
+            SyncPendingLoadsLocked();
+            mIdle.notify_all();
+            return;
+        }
+        if (job.DeferredPatchBase != nullptr) {
+            std::shared_ptr<const AzaharTextureReplacement> patched;
+            std::string failure;
+            try {
+                patched = ApplyDeferredAlphaAtlasPatch(
+                    *job.DeferredPatchBase, job.NativeFormat, job.NativeWidth, job.NativeHeight, job.NativeBytes);
+            } catch (const std::exception& exception) {
+                failure = exception.what();
+            }
+            std::scoped_lock lock(mMutex);
+            mPendingAlphaPatchHashes.erase(job.Hash);
+            if (job.Generation == mGeneration && mConfiguration.LoadCustomTextures && patched != nullptr) {
+                mReplacementCache.insert_or_assign(job.Hash, std::move(patched));
+                SyncLoadedTexturesLocked();
+            }
+            if (!failure.empty()) {
+                mLastError = std::move(failure);
+            }
             --mPendingLoads;
             SyncPendingLoadsLocked();
             mIdle.notify_all();
@@ -3572,6 +3608,7 @@ class AzaharTexturePackRuntime::Impl {
     std::vector<std::shared_ptr<const AzaharTextureReplacement>> mRetiredReplacements;
     std::unordered_map<uint64_t, std::shared_ptr<const AzaharPbrMaterial>> mMaterialCache;
     std::unordered_map<uint64_t, PendingLoadInfo> mPendingLoadGenerations;
+    mutable std::unordered_set<uint64_t> mPendingAlphaPatchHashes;
     std::unordered_map<uint64_t, uint64_t> mPendingMaterialGenerations;
     std::unordered_map<uint64_t, bool> mFailedLoadHashes;
     std::unordered_set<uint64_t> mFailedMaterialHashes, mDumpedHashes;

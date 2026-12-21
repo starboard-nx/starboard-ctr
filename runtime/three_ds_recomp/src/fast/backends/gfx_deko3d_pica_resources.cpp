@@ -1196,11 +1196,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             return 0U;
         }
         // During non-gameplay boot/title/file-select, wait for pending pack decodes
-        // so large 4K PNGs never pop in mid-animation; keep gameplay strictly non-blocking.
+        // so large 4K PNGs never pop in mid-animation; keep gameplay strictly non-blocking,
+        // and never block when an HD replacement is already uploaded (e.g. background alpha patch).
         constexpr uint32_t kSyncPackWaitFrameBudgetMs = 2500U;
         constexpr uint32_t kSyncPackWaitPerTexMs = 1500U;
+        const bool alreadyHasReplacement = (entry.PackSourceId != 0U && entry.ReplacementWidth != 0U);
         const uint32_t pollSyncWaitMs =
-            (preferSyncPack && mSyncPackWaitUsedMsThisFrame < kSyncPackWaitFrameBudgetMs)
+            (!alreadyHasReplacement && preferSyncPack && mSyncPackWaitUsedMsThisFrame < kSyncPackWaitFrameBudgetMs)
                 ? std::min<uint32_t>(kSyncPackWaitPerTexMs, kSyncPackWaitFrameBudgetMs - mSyncPackWaitUsedMsThisFrame)
                 : 0U;
         const auto pollWaitStart =
@@ -1212,14 +1214,29 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             mSyncPackWaitUsedMsThisFrame += waitedMs;
         }
         if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && polled.Replacement != nullptr) {
+            if (alreadyHasReplacement && polled.Replacement->PendingAlphaGlyphPatch) {
+                return replacementEntryHandle(entry);
+            }
+            if (alreadyHasReplacement && polled.Replacement->SourceId == entry.PackSourceId) {
+                entry.PackPending = false;
+                packRuntime.RetireReplacement(entry.PackHash, std::move(polled.Replacement));
+                return replacementEntryHandle(entry);
+            }
             const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
             if (const DkResHandle handle =
                     UploadReplacement(view, replacementKey, polled.Replacement, allowUiUpscale)) {
-                entry.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
+                if (!alreadyHasReplacement) {
+                    entry.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
+                }
                 return handle;
             }
         } else if (polled.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
             entry.PackPending = false;
+            if (alreadyHasReplacement) {
+                return replacementEntryHandle(entry);
+            }
+        } else if (alreadyHasReplacement) {
+            return replacementEntryHandle(entry);
         }
         return 0U;
     };
@@ -2017,6 +2034,10 @@ DkResHandle PicaResources::UploadReplacement(
     mStats.TextureReplacementBytes += stagingBytes;
     ++mStats.TextureReplacements;
     const uint64_t retiredHash = replacement.NativeHash;
+    const bool pendingAlphaPatch = replacement.PendingAlphaGlyphPatch;
+    texture.PackHash = retiredHash;
+    texture.PackNeedsResolve = false;
+    texture.PackPending = pendingAlphaPatch;
     uint32_t finalImageSlot = texture.ImageSlot;
     if (const auto existing = mTextures.find(key); existing != mTextures.end()) {
         mTextureBytes -= std::min(mTextureBytes, existing->second.Bytes);
@@ -2030,7 +2051,10 @@ DkResHandle PicaResources::UploadReplacement(
         finalImageSlot = inserted->second.ImageSlot;
     }
     InvalidateTextureL1();
-    ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().RetireReplacement(retiredHash, std::move(replacementPtr));
+    if (!pendingAlphaPatch) {
+        ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().RetireReplacement(
+            retiredHash, std::move(replacementPtr));
+    }
     return dkMakeTextureHandle(finalImageSlot, samplerSlot);
 }
 

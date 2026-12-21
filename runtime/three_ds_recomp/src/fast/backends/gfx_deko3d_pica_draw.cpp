@@ -1651,10 +1651,17 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     DkCmdBuf cmd = mDevice.Cmd();
     const bool reuseCapturedCompletion =
         transfer.Present && transfer.CompletionId != 0U && display->LastCompletionId == transfer.CompletionId;
-    if (reuseCapturedCompletion || (mPicaLean && display->LastCopy.Valid() && display->LastCopy == copy)) {
+    const bool preserveCapturedOverlayOnSharedPrimary =
+        transfer.Present && transfer.PresentationMode != GfxNativePicaPresentationMode::Replace &&
+        display->LastCompletionId != 0U && source->HasPrimaryTopTransfer;
+    if (reuseCapturedCompletion || preserveCapturedOverlayOnSharedPrimary ||
+        (mPicaLean && display->LastCopy.Valid() && display->LastCopy == copy)) {
         // PresentExisting re-presents the exact snapshot captured when this
         // transfer originally ran (before later draws overwrote the shared
         // VRAM source target), or a repeated identical transfer.
+        if (!transfer.Present && transfer.CompletionId != 0U) {
+            display->LastCompletionId = transfer.CompletionId;
+        }
         ++mCounters.PicaTransfersRepeated;
     } else {
         if (mBlitBarrier) {

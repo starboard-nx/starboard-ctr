@@ -910,6 +910,40 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   bool topSourceSkipped = false;
   const auto fills = sample.MemoryFills;
   const auto transfers = sample.DisplayTransfers;
+  struct ColorTargetScreenRole {
+    uint32_t Address = 0U;
+    bool UpperOnlySinceWrite = false;
+  };
+  std::array<ColorTargetScreenRole, 8> colorTargetRoles{};
+  size_t colorTargetRoleCount = 0U;
+  const auto setColorTargetUpperOnly = [&](uint32_t addr, bool upperOnly) noexcept {
+    if (addr == 0U) return;
+    for (size_t i = 0U; i < colorTargetRoleCount; ++i) {
+      if (colorTargetRoles[i].Address == addr) {
+        colorTargetRoles[i].UpperOnlySinceWrite = upperOnly;
+        return;
+      }
+    }
+    if (colorTargetRoleCount < colorTargetRoles.size()) {
+      colorTargetRoles[colorTargetRoleCount++] = {addr, upperOnly};
+    }
+  };
+  const auto clearColorTargetUpperOnlyInRange = [&](uint32_t startAddr, uint32_t endAddr) noexcept {
+    for (size_t i = 0U; i < colorTargetRoleCount; ++i) {
+      if (colorTargetRoles[i].Address >= startAddr && colorTargetRoles[i].Address < endAddr) {
+        colorTargetRoles[i].UpperOnlySinceWrite = false;
+      }
+    }
+  };
+  const auto isColorTargetUpperOnly = [&](uint32_t addr) noexcept -> bool {
+    if (addr == 0U) return false;
+    for (size_t i = 0U; i < colorTargetRoleCount; ++i) {
+      if (colorTargetRoles[i].Address == addr) {
+        return colorTargetRoles[i].UpperOnlySinceWrite;
+      }
+    }
+    return false;
+  };
   const auto submitFill = [&](const Sm3dlPicaMemoryFillSubmission &fill) {
     if (mBottomSkip.Active &&
         mBottomSkip.SkipFill[static_cast<size_t>(&fill - fills.data())] != 0U)
@@ -919,6 +953,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
                                          renderTargetNamespace)) {
       return false;
     }
+    clearColorTargetUpperOnlyInRange(fill.StartPhysicalAddress, fill.EndPhysicalAddress);
     ++mStats.MemoryFillsExecuted;
     return true;
   };
@@ -995,6 +1030,17 @@ bool Sm3dlPicaPresentationScheduler::Execute(
           ++it;
         }
       }
+      return true;
+    }
+    // Never overwrite a lower-screen display snapshot from a shared colour
+    // target that currently holds only an un-cleared primary upper-screen pass
+    // (e.g. a transient transition frame with zero lower draws or clears).
+    const uint32_t transferOutHeight = transfer.Transfer.OutputSize >> 16U;
+    if (presentation && transfer.Transfer.TextureCopyBytes == 0U &&
+        transferOutHeight > 0U && transferOutHeight <= 320U &&
+        !SameTransfer(transfer, sample.TopTransfer) &&
+        !TransferOutputRead(sample, transfer) &&
+        isColorTargetUpperOnly(transfer.InputPhysicalAddress)) {
       return true;
     }
     OptionalTimer timer(mTimings.Enabled, mTimings.SnapshotTransferSeconds);
@@ -1118,6 +1164,13 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       if (!submitted) {
         return false;
       }
+    }
+    if (draw.State.Framebuffer.ColorWriteEnabled && draw.State.Framebuffer.ColorPhysicalAddress != 0U) {
+      const float drawVpHeight = draw.State.Viewport.HalfHeight * 2.0F;
+      const bool upperOnlyDraw =
+          draw.State.Framebuffer.Width == 240U && draw.State.Framebuffer.Height == 400U &&
+          drawVpHeight > 322.0F;
+      setColorTargetUpperOnly(draw.State.Framebuffer.ColorPhysicalAddress, upperOnlyDraw);
     }
     ++mStats.ExecutedDraws;
     }

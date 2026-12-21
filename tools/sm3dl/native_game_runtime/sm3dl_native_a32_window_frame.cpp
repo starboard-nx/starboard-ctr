@@ -2513,6 +2513,7 @@ bool NativeA32WindowSession::RunFrame() {
   }
   inputFrameDelay.SetCrossBoundaryEnabled(
       inputFrameDelayCrossConfigured && !earlyFrameSlot &&
+      !StarboardCtr::GetTitleHooks().Native60Hz &&
       renderStream.CurrentMode() ==
           Sm3dlNativeGame::NativeRenderCommandStream::Mode::Worker &&
       renderStream.MaxFramesInFlight() == 1U);
@@ -3729,9 +3730,7 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
     const auto ovPost = computeOverlayVisibility();
-    const bool autoModalWarmPost =
-        !ovPost.AutoModalActive || bottomScreenNonSkippedWarmFrames >= 2U;
-    const bool modalChromeVisible = ovPost.ModalOpen && autoModalWarmPost;
+    const bool modalChromeVisible = ovPost.ModalOpen;
     const float animDt = static_cast<float>(std::clamp(presentationElapsedSeconds, 0.001, 0.05));
     if (modalChromeVisible && !settingsMenuOpen) {
       centeredOverlayOpenProgress =
@@ -7088,21 +7087,12 @@ void NativeA32WindowSession::PresentVisualFrame(
     const bool bottomDisplayNeeded =
         ovPresent.ModalOpen || ovPresent.CornerVisible || titleOverlayWantsLowerScreen ||
         lowerOverlayPrewarm;
-    if (bottomDisplayNeeded) {
-      if (bottomScreenNonSkippedWarmFrames < 4U) {
-        ++bottomScreenNonSkippedWarmFrames;
-      }
-    } else {
-      bottomScreenNonSkippedWarmFrames = 0U;
-    }
     const bool skipUnframedSwitchModalFrame =
         ovPresent.ModalOpen &&
         titleProfile.OverlayStyledModalChrome &&
         !guiFrameActiveThisFrame;
-    const bool autoModalWarmPresent =
-        !ovPresent.AutoModalActive || bottomScreenNonSkippedWarmFrames >= 2U;
     const bool presentModalNow =
-        ovPresent.ModalOpen && autoModalWarmPresent && !skipUnframedSwitchModalFrame;
+        ovPresent.ModalOpen && !skipUnframedSwitchModalFrame;
     // The title's overlay keeps the lower screen's last picture
     // (TitleOverlayLowerPicture::Held).
     const bool holdLowerPicture =

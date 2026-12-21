@@ -1742,6 +1742,49 @@ int main() {
                 "DependencyFlush must never discard a post-present primary snapshot");
         Require(skipScheduler.HasSnapshot(bottomTransfer, 11U),
                 "DependencyFlush must still execute non-primary transfers");
+
+        // 4) A lower transfer reading a shared 240x400 color target that received only
+        //    primary upper-screen draws (no lower draws or clears) must NOT overwrite
+        //    the lower display snapshot with the upper screen.
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler guardScheduler;
+        FakePicaRenderBackend guardBackend;
+        auto upperOnlyDraw = MakeDrawPlan(1001U, 0x18600000U);
+        upperOnlyDraw.State.Framebuffer.Width = 240U;
+        upperOnlyDraw.State.Framebuffer.Height = 400U;
+        upperOnlyDraw.State.Framebuffer.ColorWriteEnabled = true;
+        upperOnlyDraw.State.Viewport.HalfWidth = 120.0F;
+        upperOnlyDraw.State.Viewport.HalfHeight = 200.0F;
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission guardTop{};
+        guardTop.CompletionId = 1041U;
+        guardTop.AfterDrawSubmissionId = 1001U;
+        guardTop.InputPhysicalAddress = 0x18600000U;
+        guardTop.OutputPhysicalAddress = 0x18300000U;
+        guardTop.Transfer.InputSize = (400U << 16U) | 240U;
+        guardTop.Transfer.OutputSize = (400U << 16U) | 240U;
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission guardBottom{};
+        guardBottom.CompletionId = 1042U;
+        guardBottom.AfterDrawSubmissionId = 1001U;
+        guardBottom.InputPhysicalAddress = 0x18600000U;
+        guardBottom.OutputPhysicalAddress = 0x1835DC00U;
+        guardBottom.Transfer.InputSize = (320U << 16U) | 240U;
+        guardBottom.Transfer.OutputSize = (320U << 16U) | 240U;
+        guardScheduler.Capture(upperOnlyDraw);
+        guardScheduler.Capture(guardTop);
+        guardScheduler.Capture(guardBottom);
+        const auto guardFrame = guardScheduler.FinishFrame(guardTop);
+        Require(guardFrame.has_value(), "guard frame finished");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample guardSample;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*guardFrame, guardSample), "guard sample");
+        guardScheduler.SetBottomDisplayTransferNeeded(true);
+        guardScheduler.BeginPresentation(1000U);
+        Require(guardScheduler.Execute(
+                    guardBackend, guardSample, 12U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error),
+                error);
+        Require(guardScheduler.HasSnapshot(guardTop, 12U) &&
+                    !guardScheduler.HasSnapshot(guardBottom, 12U),
+                "lower transfer must not copy an un-cleared upper-only shared target into the lower display");
     }
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";
     return 0;

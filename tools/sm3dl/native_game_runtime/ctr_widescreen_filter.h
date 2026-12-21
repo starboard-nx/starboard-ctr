@@ -5201,9 +5201,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mUpperWideOverlaySeenThisPass = true;
         }
         if (mUpperTransfersThisFrame == 0U && mUpperDimScrimSeenThisPass &&
-            drawW >= 210.0F && drawH >= 48.0F && drawH < 180.0F &&
+            drawW >= 165.0F && drawH >= 32.0F && drawH < 180.0F &&
             drawW >= drawH * 1.4F &&
-            top >= 18.0F && top < 105.0F && bottom > 128.0F && bottom < 220.0F) {
+            top >= 18.0F && top < 112.0F && bottom > 116.0F && bottom < 220.0F) {
             mUpperCenterModalSeenThisPass = true;
         }
         // Standard dialogue boxes (>= 42 px tall) plus wide bottom-band stacked
@@ -5333,21 +5333,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 const float cx = (left + right) * 0.5F;
                 const float maxDstLeft = std::max(cfg.ClampLeft, cfg.ClampRight - dstW);
                 const float maxDstTop = std::max(cfg.ClampTop, cfg.ClampBottom - dstH);
-                float targetLeft = cx - dstW * 0.5F;
-                float targetTop = bottom - dstH;
-                const uint64_t touchPacked = mLastLowerTouchPacked.load(std::memory_order_relaxed);
-                if ((touchPacked & (1ULL << 63U)) != 0U) {
-                    const float tx = static_cast<float>((touchPacked >> 16U) & 0xFFFFU) * 0.25F;
-                    const float ty = static_cast<float>(touchPacked & 0xFFFFU) * 0.25F;
-                    constexpr float kTouchProximity = 36.0F;
-                    if (tx >= left - kTouchProximity && tx <= right + kTouchProximity &&
-                        ty >= top - kTouchProximity && ty <= bottom + kTouchProximity) {
-                        const float pivotX = std::clamp(tx, left - 18.0F, right + 18.0F);
-                        const float pivotY = std::clamp(ty, top - 18.0F, bottom + 18.0F);
-                        targetLeft = pivotX + (left - pivotX) * cfg.Scale;
-                        targetTop = pivotY + (top - pivotY) * cfg.Scale;
-                    }
-                }
+                const float targetLeft = cx - dstW * 0.5F;
+                const float targetTop = bottom - dstH;
                 mCurrentLowerPopupDstLeft = std::clamp(targetLeft, cfg.ClampLeft, maxDstLeft);
                 mCurrentLowerPopupDstTop = std::clamp(targetTop, cfg.ClampTop, maxDstTop);
                 mCurrentLowerPopupDstRight = mCurrentLowerPopupDstLeft + dstW;
