@@ -762,7 +762,7 @@ struct CtrRomFsBlockCache {
     static constexpr size_t kMinMissReadBlocks = 4U;  // 256 KiB cold read grabs sibling RomFS archives
     static constexpr size_t kMaxReadAheadBlocks = 8U; // up to 512 KiB sequential read-ahead
     static constexpr size_t kPrefetchLeadBlocks = 2U; // trigger background prefetch 128 KiB before frontier
-    static constexpr size_t kPrefetchRunBlocks = 4U;  // background prefetch 256 KiB per sequential stream
+    static constexpr size_t kPrefetchRunBlocks = 8U;  // background prefetch 512 KiB per sequential/cluster stream
 #else
     static constexpr size_t kMaxCachedBlocks = 64U; // 4 MiB cache on desktop/tests
     static constexpr size_t kMinMissReadBlocks = 1U;
@@ -962,6 +962,13 @@ struct CtrRomFsBlockCache {
             if (WarmBuffer.size() < readBytes) {
                 WarmBuffer.resize(readBytes);
             }
+            // Yield SDMMC bandwidth whenever a live synchronous guest read is
+            // active on the main thread (eliminates concurrent SD bus spikes).
+            for (uint32_t waitStep = 0U;
+                 waitStep < 50U && ActiveSyncReads.load(std::memory_order_acquire) != 0U;
+                 ++waitStep) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             DelayCardRead();
             WarmStream.clear();
             WarmStream.seekg(static_cast<std::streamoff>(runStart), std::ios::beg);
@@ -1085,8 +1092,10 @@ struct CtrRomFsBlockCache {
                     *hitDisk = true;
                 }
                 DelayCardRead();
+                ActiveSyncReads.fetch_add(1U, std::memory_order_acq_rel);
                 Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
                             static_cast<std::streamsize>(chunk));
+                ActiveSyncReads.fetch_sub(1U, std::memory_order_release);
                 const std::streamsize got = Stream.gcount();
                 {
                     std::scoped_lock lock(Mutex);
@@ -1203,8 +1212,10 @@ struct CtrRomFsBlockCache {
                 *hitDisk = true;
             }
             DelayCardRead();
+            ActiveSyncReads.fetch_add(1U, std::memory_order_acq_rel);
             Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
                         static_cast<std::streamsize>(readBytes));
+            ActiveSyncReads.fetch_sub(1U, std::memory_order_release);
             const std::streamsize got = Stream.gcount();
             if (Stream.bad() || got <= 0) {
                 StreamCursor = std::numeric_limits<uint64_t>::max();
@@ -1373,7 +1384,9 @@ struct CtrRomFsBlockCache {
             }
         }
         DelayCardRead();
+        ActiveSyncReads.fetch_add(1U, std::memory_order_acq_rel);
         Stream.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(size));
+        ActiveSyncReads.fetch_sub(1U, std::memory_order_release);
         const std::streamsize got = Stream.gcount();
         const bool ok = !Stream.bad() && static_cast<size_t>(got) == size;
         StreamCursor = ok ? (offset + size) : std::numeric_limits<uint64_t>::max();
@@ -1449,6 +1462,7 @@ struct CtrRomFsBlockCache {
     std::mutex WarmMutex;
     std::ifstream WarmStream;
     std::vector<uint8_t> WarmBuffer;
+    std::atomic<uint32_t> ActiveSyncReads{0U};
     std::atomic<int64_t> CardReadDelayMicroseconds{0};
 };
 

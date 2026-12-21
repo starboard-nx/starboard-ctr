@@ -134,25 +134,43 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
     drsConfig.MaxScale = backendScale.MaxScale;
     drsConfig.MinScale = Sm3dlNativeGame::ParseDynamicResolutionMinScale(
         options.DynamicResolutionText, drsConfig.MaxScale);
-    if (options.DynamicResolutionText.empty() && drsConfig.MaxScale > 3.0F) {
-      // Allow high-scale docked output (e.g. 4.5x -> 3.0x) enough dynamic
-      // range to hold locked 60 FPS through heavy GPU peaks while staying at
-      // full native MaxScale everywhere else.
-      drsConfig.MinScale = std::min(drsConfig.MinScale, 3.0F);
+    if (options.DynamicResolutionText.empty()) {
+      if (drsConfig.MaxScale > 3.0F) {
+        // Allow docked 1080p (4.5x) enough dynamic range down to 2.5x during
+        // extreme boss/cutscene particle storms while staying at full MaxScale
+        // everywhere else.
+        drsConfig.MinScale = std::min(drsConfig.MinScale, 2.50F);
+      } else if (drsConfig.MaxScale > 2.0F) {
+        // Handheld 720p (3.0x): allow emergency step-down to 2.0x on heavy
+        // overdraw peaks.
+        drsConfig.MinScale = std::min(drsConfig.MinScale, 2.00F);
+      }
     }
     drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
         options.DynamicResolutionText);
     if (!visualInterpolationEnabled) {
       drsConfig.HiddenGpuMs = 1.5;
-      // Native 60 Hz titles: allow GPU-bound late-tail feedback (early_tail_late)
-      // down to ~8.7 ms (52% of 16.67 ms) so guest + peak GPU stays inside 16.67 ms,
-      // while pure CPU stalls never drop scale.
+      // Native 60 Hz titles: leave ~4.8 ms headroom for guest + present by
+      // stepping down at 80% budget (13.33 ms incl. HiddenGpuMs = ~11.8 ms GPU)
+      // and reacting immediately to sudden boss/cutscene GPU spikes.
       drsConfig.GpuBoundFraction = 0.52;
+      drsConfig.DownFraction = 0.80;
+      drsConfig.UpFraction = 0.72;
+      drsConfig.DownAfter = 2U;
+      drsConfig.DownSettleSteps = 3U;
+      drsConfig.EmergencyDownFraction = 0.94;
+      drsConfig.SevereDownFraction = 1.05;
+      drsConfig.TailLateImmediateAboveDown = true;
     } else {
       // Interpolated 30->60 Hz titles: allow GPU-bound late-tail feedback down
-      // to ~10.0 ms/frame (60% of the 33.3 ms pair budget) so heavy stages step
-      // down cleanly before crossing 16.7 ms while pure CPU stalls stay at MaxScale.
+      // to ~10.0 ms/frame (60% of the 33.3 ms pair budget) and fast-attack peak
+      // protection so heavy stages step down cleanly before crossing 16.7 ms
+      // while pure CPU stalls stay at MaxScale.
       drsConfig.GpuBoundFraction = 0.60;
+      drsConfig.DownSettleSteps = 3U;
+      drsConfig.EmergencyDownFraction = 0.96;
+      drsConfig.SevereDownFraction = 1.08;
+      drsConfig.TailLateImmediateAboveDown = true;
     }
     dynamicResolutionActive = options.DynamicResolution &&
                               backendScale.Supported &&

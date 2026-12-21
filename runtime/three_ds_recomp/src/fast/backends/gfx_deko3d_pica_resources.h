@@ -288,6 +288,8 @@ class PicaResources {
     [[nodiscard]] DkGpuAddr ConstantAttribute() const noexcept { return mConstantGpu; }
 
     ImageSlabBlock AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what);
+    bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
+                             DkMemBlock& outBlock);
     void FreeImageBlock(const ImageSlabBlock& block) noexcept;
 
     // Image descriptors owned by others (display images of package 5).
@@ -450,7 +452,7 @@ class PicaResources {
         uint32_t Bytes = 0;
         uint64_t LastUsedFrame = 0;
     };
-    static constexpr size_t kMaxLargeStagingBlocks = kFramesInFlight;
+    static constexpr size_t kMaxLargeStagingBlocks = kFramesInFlight * 2U;
 
     void InvalidateGeometryL1() noexcept {
         mGeometryL1.fill({});
@@ -488,8 +490,6 @@ class PicaResources {
     void UploadLevel(const Texture& texture, uint32_t level, uint32_t width, uint32_t height, DkGpuAddr source);
     void Destroy(Texture& texture) noexcept;
     void RetireImage(Texture& texture, uint64_t retiredFrame);
-    bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
-                             DkMemBlock& outBlock);
     void CollectRetiredImages(uint64_t frame);
     bool TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
     bool PrepareCachedGeometry(const GfxNativePicaDrawView& draw, PicaDrawResources& out);

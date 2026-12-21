@@ -388,6 +388,63 @@ void TestNative60HzSporadicTailLate() {
   CHECK(Near(cpuOnly.Scale(), 4.5));
 }
 
+// Fast-attack peak protection: emergency 1-step, severe 2-step, faster
+// DownSettleSteps, and immediate tail-late drop when GPU-bound.
+void TestFastAttackEmergencyAndSevereDrops() {
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 4.5F;
+  cfg.MinScale = 2.5F;
+  cfg.HiddenGpuMs = 1.5;
+  cfg.GpuBoundFraction = 0.52;
+  cfg.DownFraction = 0.80;
+  cfg.UpFraction = 0.72;
+  cfg.DownAfter = 2U;
+  cfg.SettleSteps = 5U;
+  cfg.DownSettleSteps = 3U;
+  cfg.EmergencyDownFraction = 0.94;
+  cfg.SevereDownFraction = 1.05;
+  cfg.TailLateImmediateAboveDown = true;
+
+  // Emergency spike: 14.5 ms GPU (+ 1.5 = 16.0 >= 0.94 * 16.67) drops 1 step immediately.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, 1000.0 / 60.0);
+    for (int i = 0; i < 10; ++i)
+      (void)c.ObservePair(9.0);
+    CHECK(Near(c.Scale(), 4.5));
+    CHECK(c.ObservePair(14.5));
+    CHECK(Near(c.Scale(), 4.25));
+    // Faster DownSettleSteps = 3 ignores 3 stale timestamps, then reacts on the 4th.
+    for (int i = 0; i < 3; ++i)
+      CHECK(!c.ObservePair(14.5));
+    CHECK(c.ObservePair(14.5));
+    CHECK(Near(c.Scale(), 4.0));
+  }
+  // Severe spike: 16.5 ms GPU (+ 1.5 = 18.0 >= 1.05 * 16.67) drops 2 steps immediately.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, 1000.0 / 60.0);
+    CHECK(c.ObservePair(16.5));
+    CHECK(Near(c.Scale(), 4.0));
+  }
+  // Immediate GPU-bound tail-late above DownFraction drops on the 1st late frame.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, 1000.0 / 60.0);
+    for (int i = 0; i < 10; ++i)
+      (void)c.ObservePair(9.0);
+    // 12.2 ms + 1.5 = 13.7 >= 0.80 * 16.67 (13.33), GPU-bound (>= 8.67).
+    CHECK(c.ObservePair(12.2, false, true));
+    CHECK(Near(c.Scale(), 4.25));
+    // Pure CPU stall (4.0 ms + tailLate) never drops.
+    DynamicResolutionController cpuOnly;
+    cpuOnly.Configure(cfg, 1000.0 / 60.0);
+    for (int i = 0; i < 30; ++i)
+      CHECK(!cpuOnly.ObservePair(4.0, false, true));
+    CHECK(Near(cpuOnly.Scale(), 4.5));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -396,6 +453,7 @@ int main() {
   TestGovernorSheddingGoesDown();
   TestNoUpWhileShedding();
   TestNative60HzSporadicTailLate();
+  TestFastAttackEmergencyAndSevereDrops();
   TestBackendAppliesAtFirstDraw();
   TestParser();
   TestLevels();

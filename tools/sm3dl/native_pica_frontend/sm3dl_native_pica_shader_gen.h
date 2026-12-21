@@ -109,6 +109,7 @@ bool GenerateSm3dlPicaVertexShader(
     Sm3dlPicaGeneratedVertexShader& shader,
     std::string* error = nullptr,
     bool requireTranslatedProgram = false,
-    bool buildTemporalSources = true);
+    bool buildTemporalSources = true,
+    bool buildTemporalProgram = true);
 
 } // namespace Sm3dlNativeGame

@@ -31,9 +31,11 @@ namespace Fast::Deko3d {
 namespace {
 constexpr uint32_t kDescriptorBytes = 32U;
 constexpr uint32_t kStagingAlignment = 256U;
-// Temporary retired staging block threshold: uploads larger than 2 MiB allocate
-// a dedicated transient block instead of permanently growing per-slot Stream blocks.
-constexpr uint32_t kTempStagingThresholdBytes = 2U << 20;
+// Pooled CPU-cached staging threshold: uploads larger than 256 KiB (every
+// medium/large HD replacement and 4x UI font sheet) use AcquireLargeStaging's
+// warm CpuCached pool for full Cortex-A57 memcpy/expand bandwidth instead of
+// slow CpuUncached Stream writes or growing per-slot Stream blocks.
+constexpr uint32_t kTempStagingThresholdBytes = 256U << 10;
 // Pack images are big (4x a native one); upload budgets are paced by
 // EffectiveReplacementBytesPerFrame() (4 MiB/frame during gameplay, expanded
 // to 32 MiB/frame while Settings live preview boost is active; at least one
@@ -249,6 +251,19 @@ bool PicaResources::Init(Device& device) {
     WriteImageDescriptor(kFallbackIntegerImage, mFallbackInteger);
     if (SamplerSlot(NearestClampKey()) != kNearestSampler) {
         return false;
+    }
+    // Pre-warm two 4 MiB CPU-cached staging blocks at boot so the very first
+    // HD texture replacement or 2048x1024 UI atlas upload avoids a mid-frame
+    // Horizon dkMemBlockCreate kernel stall on the render thread.
+    constexpr uint32_t kPrewarmLargeStagingBytes = 4U << 20;
+    for (uint32_t i = 0U; i < kFramesInFlight; ++i) {
+        DkMemBlock block = device.MakeBlock(
+            kPrewarmLargeStagingBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
+            "prewarm large staging");
+        if (block == nullptr) {
+            break;
+        }
+        mLargeStagingPool.push_back({block, kPrewarmLargeStagingBytes, kLargeStagingNeverUsedFrame});
     }
 
     {

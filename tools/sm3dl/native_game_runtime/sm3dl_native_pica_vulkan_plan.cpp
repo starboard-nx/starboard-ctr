@@ -1101,9 +1101,11 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             ++shaderCache->VertexHits;
         } else {
             const auto genStarted = std::chrono::steady_clock::now();
+            const bool buildTemporalProgram =
+                !(shaderCache != nullptr && shaderCache->SkipTemporalProgram);
             const bool vtxOk = GenerateSm3dlPicaVertexShader(
                 submission.Packet, submission.State, plan.VertexShader,
-                error, parametricVertex, !minimalPlan);
+                error, parametricVertex, !minimalPlan, buildTemporalProgram);
             RecordShaderGenElapsed(genStarted);
             if (!vtxOk) {
                 return false;

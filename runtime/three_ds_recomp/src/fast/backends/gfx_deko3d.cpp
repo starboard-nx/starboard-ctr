@@ -969,6 +969,9 @@ void Deko3dRenderImGuiDrawData(const ImDrawData*) {
 uint32_t Deko3dRegisterImGuiRgba8Texture(uint32_t, const uint8_t*, uint32_t, uint32_t) {
     return 0U;
 }
+uint32_t Deko3dRegisterImGuiRgba8TextureMove(uint32_t, std::vector<uint8_t>&&, uint32_t, uint32_t) {
+    return 0U;
+}
 void Deko3dUnregisterImGuiTexture(uint32_t) {
 }
 bool Deko3dWindowDimensions(uint32_t*, uint32_t*) noexcept {

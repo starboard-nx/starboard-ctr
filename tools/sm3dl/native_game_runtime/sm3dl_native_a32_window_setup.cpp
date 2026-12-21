@@ -1851,6 +1851,9 @@ void NativeA32WindowSession::Setup() {
     shaderSourceCache.MinimalPlan =
         api.UsesMinimalPicaDrawView() && !stateIds &&
         launch.PicaSemanticTracePath.empty();
+    shaderSourceCache.SkipTemporalProgram =
+        shaderSourceCache.MinimalPlan &&
+        !Sm3dlNativeGame::ShouldUseNativeVisualInterpolation(frameRateContract, true);
   }
   auto &picaSemanticTrace = picaSemanticTraceStorage.emplace(
       launch.PicaSemanticTracePath);

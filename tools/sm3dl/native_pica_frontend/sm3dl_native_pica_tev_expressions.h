@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 #include "fast/backends/pica_ab_cycle.h"
 #if defined(__SWITCH__)
@@ -49,110 +50,125 @@ inline bool FragmentFastMathConfigured() {
 inline bool FragmentFastMath() {
     return FragmentFastMathConfigured() != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kShader);
 }
-inline std::string ColorModifier(const std::string& source, uint8_t modifier,
+inline std::string ConcatViews(std::string_view s0, std::string_view s1 = {},
+                               std::string_view s2 = {}, std::string_view s3 = {},
+                               std::string_view s4 = {}, std::string_view s5 = {},
+                               std::string_view s6 = {}) {
+    std::string out;
+    out.reserve(s0.size() + s1.size() + s2.size() + s3.size() + s4.size() + s5.size() + s6.size());
+    out.append(s0);
+    out.append(s1);
+    out.append(s2);
+    out.append(s3);
+    out.append(s4);
+    out.append(s5);
+    out.append(s6);
+    return out;
+}
+
+inline std::string ColorModifier(std::string_view source, uint8_t modifier,
                           bool& supported) {
     switch (modifier) {
     case 0x0:
-        return source + ".rgb";
+        return ConcatViews(source, ".rgb");
     case 0x1:
-        return "(vec3(1.0) - " + source + ".rgb)";
+        return ConcatViews("(vec3(1.0) - ", source, ".rgb)");
     case 0x2:
-        return source + ".aaa";
+        return ConcatViews(source, ".aaa");
     case 0x3:
-        return "(vec3(1.0) - " + source + ".aaa)";
+        return ConcatViews("(vec3(1.0) - ", source, ".aaa)");
     case 0x4:
-        return source + ".rrr";
+        return ConcatViews(source, ".rrr");
     case 0x5:
-        return "(vec3(1.0) - " + source + ".rrr)";
+        return ConcatViews("(vec3(1.0) - ", source, ".rrr)");
     case 0x8:
-        return source + ".ggg";
+        return ConcatViews(source, ".ggg");
     case 0x9:
-        return "(vec3(1.0) - " + source + ".ggg)";
+        return ConcatViews("(vec3(1.0) - ", source, ".ggg)");
     case 0xC:
-        return source + ".bbb";
+        return ConcatViews(source, ".bbb");
     case 0xD:
-        return "(vec3(1.0) - " + source + ".bbb)";
+        return ConcatViews("(vec3(1.0) - ", source, ".bbb)");
     default:
         supported = false;
         return "vec3(0.0)";
     }
 }
 
-inline std::string AlphaModifier(const std::string& source, uint8_t modifier,
+inline std::string AlphaModifier(std::string_view source, uint8_t modifier,
                           bool& supported) {
     switch (modifier) {
     case 0:
-        return source + ".a";
+        return ConcatViews(source, ".a");
     case 1:
-        return "(1.0 - " + source + ".a)";
+        return ConcatViews("(1.0 - ", source, ".a)");
     case 2:
-        return source + ".r";
+        return ConcatViews(source, ".r");
     case 3:
-        return "(1.0 - " + source + ".r)";
+        return ConcatViews("(1.0 - ", source, ".r)");
     case 4:
-        return source + ".g";
+        return ConcatViews(source, ".g");
     case 5:
-        return "(1.0 - " + source + ".g)";
+        return ConcatViews("(1.0 - ", source, ".g)");
     case 6:
-        return source + ".b";
+        return ConcatViews(source, ".b");
     case 7:
-        return "(1.0 - " + source + ".b)";
+        return ConcatViews("(1.0 - ", source, ".b)");
     default:
         supported = false;
         return "0.0";
     }
 }
 
-inline std::string ColorOperation(uint8_t operation, const std::string& a,
-                           const std::string& b, const std::string& c,
+inline std::string ColorOperation(uint8_t operation, std::string_view a,
+                           std::string_view b, std::string_view c,
                            bool& supported) {
     switch (operation) {
     case 0:
-        return a;
+        return std::string(a);
     case 1:
-        return a + " * " + b;
+        return ConcatViews(a, " * ", b);
     case 2:
-        return a + " + " + b;
+        return ConcatViews(a, " + ", b);
     case 3:
-        return a + " + " + b + " - vec3(0.5)";
+        return ConcatViews(a, " + ", b, " - vec3(0.5)");
     case 4:
-        return "mix(" + b + ", " + a + ", " + c + ")";
+        return ConcatViews("mix(", b, ", ", a, ", ", c, ")");
     case 5:
-        return a + " - " + b;
+        return ConcatViews(a, " - ", b);
     case 6:
     case 7:
-        return "vec3(dot(" + a + " - vec3(0.5), " + b +
-               " - vec3(0.5)) * 4.0)";
+        return ConcatViews("vec3(dot(", a, " - vec3(0.5), ", b, " - vec3(0.5)) * 4.0)");
     case 8:
-        return "fma(" + a + ", " + b + ", " + c + ")";
+        return ConcatViews("fma(", a, ", ", b, ", ", c, ")");
     case 9:
-        return "min(" + a + " + " + b + ", vec3(1.0)) * " + c;
+        return ConcatViews("min(", a, " + ", b, ", vec3(1.0)) * ", c);
     default:
         supported = false;
         return "vec3(0.0)";
     }
 }
 
-inline std::string AlphaOperation(uint8_t operation, const std::string& a,
-                           const std::string& b, const std::string& c,
+inline std::string AlphaOperation(uint8_t operation, std::string_view a,
+                           std::string_view b, std::string_view c,
                            bool& supported) {
     switch (operation) {
     case 0:
-        return a;
+        return std::string(a);
     case 1:
-        return a + " * " + b;
+        return ConcatViews(a, " * ", b);
     case 2:
-        return a + " + " + b;
+        return ConcatViews(a, " + ", b);
     case 3:
-        return a + " + " + b + " - 0.5";
+        return ConcatViews(a, " + ", b, " - 0.5");
     case 4:
-        return "mix(" + b + ", " + a + ", " + c + ")";
+        return ConcatViews("mix(", b, ", ", a, ", ", c, ")");
     case 5:
-        return a + " - " + b;
+        return ConcatViews(a, " - ", b);
     case 8:
-        return "fma(" + a + ", " + b + ", " + c + ")";
+        return ConcatViews("fma(", a, ", ", b, ", ", c, ")");
     case 9:
-        return "min(" + a + " + " + b + ", 1.0) * " + c;
+        return ConcatViews("min(", a, " + ", b, ", 1.0) * ", c);
     default:
         supported = false;
         return "0.0";

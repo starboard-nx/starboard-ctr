@@ -24,6 +24,14 @@ uint32_t RegisterTitleOverlayTexture(uint32_t existingKey, std::span<const uint8
     return Fast::Deko3dRegisterImGuiRgba8Texture(existingKey, rgba8.data(), width, height);
 }
 
+uint32_t RegisterTitleOverlayTextureMove(uint32_t existingKey, std::vector<uint8_t>&& rgba8, uint32_t width,
+                                         uint32_t height) {
+    if (width == 0U || height == 0U || rgba8.size() < static_cast<size_t>(width) * height * 4U) {
+        return 0U;
+    }
+    return Fast::Deko3dRegisterImGuiRgba8TextureMove(existingKey, std::move(rgba8), width, height);
+}
+
 void UnregisterTitleOverlayTexture(uint32_t key) {
     if (key != 0U) {
         Fast::Deko3dUnregisterImGuiTexture(key);

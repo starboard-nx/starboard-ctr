@@ -467,6 +467,8 @@ inline constexpr uint16_t Minus = 1U << 9U;
 // images (the provider then draws without them).
 [[nodiscard]] uint32_t RegisterTitleOverlayTexture(uint32_t existingKey, std::span<const uint8_t> rgba8,
                                                    uint32_t width, uint32_t height);
+[[nodiscard]] uint32_t RegisterTitleOverlayTextureMove(uint32_t existingKey, std::vector<uint8_t>&& rgba8,
+                                                       uint32_t width, uint32_t height);
 void UnregisterTitleOverlayTexture(uint32_t key);
 
 // A file of the running title's own game data ("Dir/name.ext"), read from

@@ -285,10 +285,18 @@ std::string TextureSampleExpression(
            "(vec2(" + texcoord + ".x, 1.0 - " + texcoord + ".y))";
 }
 
-std::string SourceExpression(uint8_t source, size_t stage,
-                             const Sm3dlPicaDecodedDrawState& state,
-                             bool procTexEnabled, bool& supported,
-                             bool hoistedSamples = false) {
+std::string_view HoistedSourceExpressionView(
+    uint8_t source, size_t stage, const Sm3dlPicaDecodedDrawState& state,
+    bool procTexEnabled) noexcept {
+    static constexpr std::array<std::string_view, 3> kHoistedTexNames{
+        "pica_tex_sample0", "pica_tex_sample1", "pica_tex_sample2"};
+    static constexpr std::array<std::string_view, 6> kTevConstNames{
+        "fragment_uniforms.tev_constants[0]",
+        "fragment_uniforms.tev_constants[1]",
+        "fragment_uniforms.tev_constants[2]",
+        "fragment_uniforms.tev_constants[3]",
+        "fragment_uniforms.tev_constants[4]",
+        "fragment_uniforms.tev_constants[5]"};
     switch (source) {
     case 0x0:
         return "rounded_primary_color";
@@ -300,37 +308,22 @@ std::string SourceExpression(uint8_t source, size_t stage,
     case 0x4:
     case 0x5: {
         const size_t texture = source - 0x3U;
-        if (hoistedSamples) {
-            if (texture >= state.Textures.size()) {
-                supported = false;
-                return "vec4(0.0)";
-            }
-            if (!state.Textures[texture].Enabled ||
-                (texture == 0U && state.Textures[0].Type >= 5U)) {
-                return "vec4(0.0)";
-            }
-            if (texture == 0U && state.Textures[0].Type != 0U &&
-                state.Textures[0].Type != 2U && state.Textures[0].Type != 3U) {
-                supported = false;
-                return "vec4(0.0)";
-            }
-            return "pica_tex_sample" + std::to_string(texture);
+        if (texture >= state.Textures.size() ||
+            !state.Textures[texture].Enabled ||
+            (texture == 0U && state.Textures[0].Type >= 5U)) {
+            return "vec4(0.0)";
         }
-        return TextureSampleExpression(texture, state, supported);
+        return kHoistedTexNames[texture];
     }
     case 0x6:
-        return procTexEnabled
-                   ? (hoistedSamples ? "pica_proctex_sample" : "pica_sample_proctex()")
-                   : "vec4(0.0)";
+        return procTexEnabled ? "pica_proctex_sample" : "vec4(0.0)";
     case 0xD:
         return "combiner_buffer";
     case 0xE:
-        return "fragment_uniforms.tev_constants[" +
-               std::to_string(stage) + "]";
+        return stage < kTevConstNames.size() ? kTevConstNames[stage] : "vec4(0.0)";
     case 0xF:
         return "combiner_output";
     default:
-        supported = false;
         return "vec4(0.0)";
     }
 }
@@ -818,6 +811,11 @@ bool GenerateSm3dlPicaFragmentShader(
                  "PICA fragment-lighting shadow texture type is not supported");
         return false;
     }
+    const bool fragmentLighting = Sm3dlPicaFragmentLightingEnabled(packet);
+    if (fragmentLighting &&
+        !Sm3dlPicaFragmentLightingConfigurationSupported(packet, error, purpose)) {
+        return false;
+    }
     std::string lightingDeclarations;
     std::string lightingMainBody;
     if (parametric) {
@@ -828,13 +826,18 @@ bool GenerateSm3dlPicaFragmentShader(
             "pica_native_texture((fragment_uniforms.lighting_program.control.w >> 11u) & 3u, "
             "pica_texcoord0, pica_texcoord1, pica_texcoord2) : vec4(1.0))";
     }
-    if (!GenerateSm3dlPicaFragmentLightingSource(
-            packet, bumpTextureSample, shadowTextureSample,
-            lightingDeclarations,
-            lightingMainBody, error, purpose, parametric)) {
+    if (fragmentLighting &&
+        lighting.BumpMode != Fast::Sm3dl::PicaLightingBumpMode::None &&
+        bumpTextureSample.empty()) {
+        SetError(error, "PICA fragment-lighting bump texture sample is unavailable");
         return false;
     }
-    const bool fragmentLighting = Sm3dlPicaFragmentLightingEnabled(packet);
+    if (fragmentLighting && lighting.ShadowFactorEnabled &&
+        shadowTextureSample.empty()) {
+        SetError(error,
+                 "PICA fragment-lighting shadow texture sample is unavailable");
+        return false;
+    }
     const uint32_t fogMode = packet.Registers[0x0E0U] & 7U;
     if (fogMode != 0U && fogMode != 5U) {
         SetError(error, fogMode == 7U
@@ -986,8 +989,6 @@ bool GenerateSm3dlPicaFragmentShader(
         bool WriteBufAlpha = false;
         bool AdvanceBufRgb = false;
         bool AdvanceBufAlpha = false;
-        std::string ColorResult;
-        std::string AlphaResult;
     };
 
     bool supported = true;
@@ -1069,23 +1070,17 @@ bool GenerateSm3dlPicaFragmentShader(
                     }
                 }
             }
-            std::array<std::string, 3> colorValues;
-            std::array<std::string, 3> alphaValues;
             for (size_t input = 0; input < 3U; ++input) {
                 sp.ColorModifiers[input] =
                     static_cast<uint8_t>((modifiers >> (input * 4U)) & 0xFU);
                 sp.AlphaModifiers[input] =
                     static_cast<uint8_t>((modifiers >> (12U + input * 4U)) & 7U);
-                const auto colorSource = SourceExpression(
-                    sp.ColorSources[input], stage, state, procTexEnabled,
-                    supported, true);
-                const auto alphaSource = SourceExpression(
-                    sp.AlphaSources[input], stage, state, procTexEnabled,
-                    supported, true);
-                colorValues[input] = ColorModifier(
-                    colorSource, sp.ColorModifiers[input], supported);
-                alphaValues[input] = AlphaModifier(
-                    alphaSource, sp.AlphaModifiers[input], supported);
+                if (!IsSourceSupported(sp.ColorSources[input], state) ||
+                    !IsSourceSupported(sp.AlphaSources[input], state) ||
+                    !IsColorModifierSupported(sp.ColorModifiers[input]) ||
+                    !IsAlphaModifierSupported(sp.AlphaModifiers[input])) {
+                    supported = false;
+                }
             }
             sp.ColorOperation = static_cast<uint8_t>(operations & 0xFU);
             sp.ColorInputMask = TevOperationInputMask(sp.ColorOperation);
@@ -1110,15 +1105,10 @@ bool GenerateSm3dlPicaFragmentShader(
                 hooks.Semantics |=
                     Sm3dl::Renderer::PicaShaderSemantic::SecondaryFragmentColorConsumed;
             }
-            sp.ColorResult = ColorOperation(
-                sp.ColorOperation, colorValues[0], colorValues[1], colorValues[2],
-                supported);
-            sp.AlphaResult =
-                sp.ColorOperation == 7U
-                    ? "color_output_" + std::to_string(stage) + ".r"
-                    : AlphaOperation(sp.AlphaOperation,
-                                     alphaValues[0], alphaValues[1], alphaValues[2],
-                                     supported);
+            if (!IsColorOperationSupported(sp.ColorOperation) ||
+                (sp.ColorOperation != 7U && !IsAlphaOperationSupported(sp.AlphaOperation))) {
+                supported = false;
+            }
             const uint32_t colorScaleBits = scales & 3U;
             const uint32_t alphaScaleBits = (scales >> 16U) & 3U;
             sp.ColorScale = colorScaleBits < 3U ? 1U << colorScaleBits : 1U;
@@ -1271,11 +1261,13 @@ bool GenerateSm3dlPicaFragmentShader(
     // for materials that never read it, and each light setup it carries gave
     // the same compiled program another text (another shader to compile).
     const bool materialLighting = fragmentLighting && liveFragmentLighting;
-    if (!materialLighting) {
-        lightingDeclarations.clear();
-        lightingMainBody.clear();
-    }
     if (materialLighting) {
+        if (!GenerateSm3dlPicaFragmentLightingSource(
+                packet, bumpTextureSample, shadowTextureSample,
+                lightingDeclarations,
+                lightingMainBody, error, purpose, parametric)) {
+            return false;
+        }
         hooks.Semantics |=
             Sm3dl::Renderer::PicaShaderSemantic::MaterialNormal;
         if (lighting.BumpMode !=
@@ -1351,42 +1343,79 @@ bool GenerateSm3dlPicaFragmentShader(
         if (liveProcTex && procTexEnabled) {
             source << "    vec4 pica_proctex_sample = pica_sample_proctex();\n";
         }
-        for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
-            const auto& sp = stages[stage];
-            std::string rgbExpr;
-            std::string alphaExpr;
-            if (sp.ComputeRgb) {
-                source << "    precise vec3 color_output_" << stage
-                       << " = byteround3(clamp(" << sp.ColorResult
-                       << ", vec3(0.0), vec3(1.0)));\n";
-                rgbExpr = sp.ColorScale == 1U
-                    ? ("color_output_" + std::to_string(stage))
-                    : ("clamp(color_output_" + std::to_string(stage) + " * " +
-                       std::to_string(sp.ColorScale) + ".0, vec3(0.0), vec3(1.0))");
+        const auto appendScaledRgb = [&](size_t stageIdx, uint32_t scale) {
+            if (scale == 1U) {
+                source << "color_output_" << stageIdx;
+            } else {
+                source << "clamp(color_output_" << stageIdx << " * " << scale
+                       << ".0, vec3(0.0), vec3(1.0))";
             }
-            if (sp.ComputeAlpha) {
-                if (sp.ColorOperation == 7U) {
-                    alphaExpr = sp.AlphaScale == 1U
-                        ? ("color_output_" + std::to_string(stage) + ".r")
-                        : ("clamp(color_output_" + std::to_string(stage) + ".r * " +
-                           std::to_string(sp.AlphaScale) + ".0, 0.0, 1.0)");
+        };
+        const auto appendScaledAlpha = [&](size_t stageIdx, uint32_t scale, bool fromDotRgba) {
+            if (fromDotRgba) {
+                if (scale == 1U) {
+                    source << "color_output_" << stageIdx << ".r";
                 } else {
-                    source << "    precise float alpha_output_" << stage
-                           << " = byteround1(clamp(" << sp.AlphaResult
-                           << ", 0.0, 1.0));\n";
-                    alphaExpr = sp.AlphaScale == 1U
-                        ? ("alpha_output_" + std::to_string(stage))
-                        : ("clamp(alpha_output_" + std::to_string(stage) + " * " +
-                           std::to_string(sp.AlphaScale) + ".0, 0.0, 1.0)");
+                    source << "clamp(color_output_" << stageIdx << ".r * " << scale
+                           << ".0, 0.0, 1.0)";
+                }
+            } else {
+                if (scale == 1U) {
+                    source << "alpha_output_" << stageIdx;
+                } else {
+                    source << "clamp(alpha_output_" << stageIdx << " * " << scale
+                           << ".0, 0.0, 1.0)";
                 }
             }
+        };
+        for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
+            const auto& sp = stages[stage];
+            if (sp.ComputeRgb) {
+                std::array<std::string, 3> colorValues;
+                for (size_t input = 0; input < 3U; ++input) {
+                    if ((sp.ColorInputMask & (1U << input)) == 0U) continue;
+                    bool modOk = true;
+                    const std::string_view srcExpr = HoistedSourceExpressionView(
+                        sp.ColorSources[input], stage, state, procTexEnabled);
+                    colorValues[input] = ColorModifier(srcExpr, sp.ColorModifiers[input], modOk);
+                }
+                bool opOk = true;
+                const std::string colorResult = ColorOperation(
+                    sp.ColorOperation, colorValues[0], colorValues[1], colorValues[2], opOk);
+                source << "    precise vec3 color_output_" << stage
+                       << " = byteround3(clamp(" << colorResult
+                       << ", vec3(0.0), vec3(1.0)));\n";
+            }
+            if (sp.ComputeAlpha && sp.ColorOperation != 7U) {
+                std::array<std::string, 3> alphaValues;
+                for (size_t input = 0; input < 3U; ++input) {
+                    if ((sp.AlphaInputMask & (1U << input)) == 0U) continue;
+                    bool modOk = true;
+                    const std::string_view srcExpr = HoistedSourceExpressionView(
+                        sp.AlphaSources[input], stage, state, procTexEnabled);
+                    alphaValues[input] = AlphaModifier(srcExpr, sp.AlphaModifiers[input], modOk);
+                }
+                bool opOk = true;
+                const std::string alphaResult = AlphaOperation(
+                    sp.AlphaOperation, alphaValues[0], alphaValues[1], alphaValues[2], opOk);
+                source << "    precise float alpha_output_" << stage
+                       << " = byteround1(clamp(" << alphaResult
+                       << ", 0.0, 1.0));\n";
+            }
             if (sp.ComputeRgb && sp.ComputeAlpha) {
-                source << "    combiner_output = vec4(" << rgbExpr << ", "
-                       << alphaExpr << ");\n";
+                source << "    combiner_output = vec4(";
+                appendScaledRgb(stage, sp.ColorScale);
+                source << ", ";
+                appendScaledAlpha(stage, sp.AlphaScale, sp.ColorOperation == 7U);
+                source << ");\n";
             } else if (sp.ComputeRgb) {
-                source << "    combiner_output.rgb = " << rgbExpr << ";\n";
+                source << "    combiner_output.rgb = ";
+                appendScaledRgb(stage, sp.ColorScale);
+                source << ";\n";
             } else if (sp.ComputeAlpha) {
-                source << "    combiner_output.a = " << alphaExpr << ";\n";
+                source << "    combiner_output.a = ";
+                appendScaledAlpha(stage, sp.AlphaScale, sp.ColorOperation == 7U);
+                source << ";\n";
             }
             if (sp.AdvanceBufRgb && sp.AdvanceBufAlpha) {
                 source << "    combiner_buffer = next_combiner_buffer;\n";

@@ -747,6 +747,38 @@ void TestGpuVariantTuner() {
     CHECK(sawCheck && tuner.Trials() == 1U);
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Trial);
   }
+  // Trial spike abort: when B regresses >= 12% over A, abort after 2 B samples
+  // instead of burning a full 6-24 picture trial of slow prepass frames.
+  {
+    GpuVariantTuner::Config abortCfg = config;
+    abortCfg.EarlyPictures = 16U;
+    abortCfg.TrialPictures = 24U;
+    abortCfg.TrialAbortRegressFraction = 0.12;
+    GpuVariantTuner tuner(abortCfg);
+    int drawnA = 0, drawnB = 0;
+    std::vector<bool> pending;
+    runCounting(13.0, 15.2, 40, tuner, drawnA, drawnB, pending);
+    CHECK(tuner.Trials() == 1U && !tuner.ChosenB());
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold);
+    CHECK(drawnB <= 8);
+  }
+  // Hold(B) spike escape: entering a vertex-heavy cutscene/boss while holding B
+  // reverts immediately to Idle (plain A) after 2 spikes >= HoldBSpikeMs instead
+  // of holding a hurting prepass for 600+ pictures.
+  {
+    GpuVariantTuner::Config escapeCfg = config;
+    escapeCfg.HoldPictures = 5000U;
+    escapeCfg.MinimumHoldPictures = 600U;
+    escapeCfg.HoldBSpikeMs = 14.5;
+    GpuVariantTuner tuner(escapeCfg);
+    run(15.0, 11.0, 120, tuner);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+    run(13.0, 11.0, 30, tuner); // advance mHeld >= 24
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+    tuner.Observe(true, 15.5);
+    tuner.Observe(true, 15.8);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle && !tuner.ChosenB());
+  }
 }
 
 int main() {

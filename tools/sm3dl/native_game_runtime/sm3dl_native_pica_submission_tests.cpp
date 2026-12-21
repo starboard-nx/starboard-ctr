@@ -1464,6 +1464,31 @@ int main() {
         Require(probe.CurrentCooldownStep() == 64U && !probe.InCooldown(),
                 "confirmed probe resets backoff step to 64");
     }
+    {
+        // Word-accelerated FNV-1a snapshot hash must match byte-by-byte FNV-1a
+        // across zero runs, non-zero patterns, unaligned tails, and split chunks.
+        const auto refFnv1a = [](std::span<const uint8_t> data) {
+            uint64_t h = 1469598103934665603ULL;
+            for (const uint8_t b : data) h = (h ^ b) * 1099511628211ULL;
+            return h;
+        };
+        for (size_t len = 0U; len <= 40U; ++len) {
+            std::vector<uint8_t> zeros(len, 0U);
+            Require(Sm3dlNativeGame::HashSm3dlPicaSnapshot(zeros) == refFnv1a(zeros),
+                    "zero buffer FNV-1a mismatch");
+            std::vector<uint8_t> mixed(len, 0U);
+            for (size_t i = 0U; i < len; ++i) {
+                mixed[i] = (i % 11U < 4U) ? 0U : static_cast<uint8_t>((i * 73U + 19U) & 0xFFU);
+            }
+            const uint64_t full = Sm3dlNativeGame::HashSm3dlPicaSnapshot(mixed);
+            Require(full == refFnv1a(mixed), "mixed buffer FNV-1a mismatch");
+            const size_t split = len / 3U;
+            const uint64_t continued = Sm3dlNativeGame::ContinueSm3dlPicaSnapshotHash(
+                Sm3dlNativeGame::HashSm3dlPicaSnapshot(std::span<const uint8_t>(mixed).first(split)),
+                std::span<const uint8_t>(mixed).subspan(split));
+            Require(continued == full, "continued FNV-1a mismatch");
+        }
+    }
 
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;

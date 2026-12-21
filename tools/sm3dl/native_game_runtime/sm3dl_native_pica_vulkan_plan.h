@@ -1163,6 +1163,9 @@ struct Sm3dlPicaVulkanShaderSourceCache {
     // Skip per-draw canonical raster/pipeline IDs and fragment hook layout
     // copies for backends that never read them (UsesMinimalPicaDrawView()).
     bool MinimalPlan = false;
+    // Skip TemporalProgram analysis (affine/CMB/reachability) for native 60 Hz
+    // titles where visual interpolation can never run.
+    bool SkipTemporalProgram = false;
     std::unordered_map<uint64_t, Sm3dlPicaVulkanCachedUberFragment>
         UberFragmentsBySpecializedKey;
     std::array<Sm3dlPicaParametricFragmentTemplate, 128>

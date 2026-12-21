@@ -229,6 +229,10 @@ uint32_t Deko3dRegisterImGuiRgba8Texture(uint32_t existingKey,
                                          const uint8_t* rgba8,
                                          uint32_t width,
                                          uint32_t height);
+uint32_t Deko3dRegisterImGuiRgba8TextureMove(uint32_t existingKey,
+                                             std::vector<uint8_t>&& rgba8,
+                                             uint32_t width,
+                                             uint32_t height);
 void Deko3dUnregisterImGuiTexture(uint32_t key);
 
 // Live deko3d swapchain dimensions (updated on Init and docked/handheld

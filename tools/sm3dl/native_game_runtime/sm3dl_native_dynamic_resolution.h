@@ -92,6 +92,18 @@ struct DynamicResolutionConfig {
   // Pin at MinScale inside the MaxScale allocation ("fixed=3" in config), for
   // deterministic sub-rectangle / direct-scanout verification on fast GPUs.
   bool PinMinScale = false;
+  // Fast-attack peak protection (0 / false disables, preserving legacy EMA):
+  // - EmergencyDownFraction: raw pairMs (with HiddenGpuMs) at or above this
+  //   fraction of budget steps down 1 level immediately when GPU-bound.
+  // - SevereDownFraction: raw pairMs at or above this fraction steps down 2
+  //   levels immediately when GPU-bound (e.g. sudden boss/cutscene particle storms).
+  // - DownSettleSteps: settle steps after a down-step (0 uses SettleSteps).
+  // - TailLateImmediateAboveDown: step down immediately on the first GPU-bound
+  //   late tail when raw pairMs >= DownFraction * budget.
+  double EmergencyDownFraction = 0.0;
+  double SevereDownFraction = 0.0;
+  uint32_t DownSettleSteps = 0U;
+  bool TailLateImmediateAboveDown = false;
 };
 
 // Default lowest scale: three steps below the configured one (3 -> 2.25).
@@ -275,12 +287,24 @@ public:
     const bool sporadicTailDown =
         tailLateOver && mConfig.TailLateDownCount > 0U &&
         mTailLateWindowCount >= mConfig.TailLateDownCount;
+    const bool severeDown =
+        gpuBound && mConfig.SevereDownFraction > 0.0 &&
+        pairMs >= mConfig.SevereDownFraction * mBudgetMs;
+    const bool emergencyDown =
+        gpuBound && mConfig.EmergencyDownFraction > 0.0 &&
+        pairMs >= mConfig.EmergencyDownFraction * mBudgetMs;
+    const bool tailLateImmediate =
+        mConfig.TailLateImmediateAboveDown && tailLateOver &&
+        pairMs >= mConfig.DownFraction * mBudgetMs;
     if (shedOver || tailLateOver)
       ++mStats.Shedding;
-    if (mAverageMs > mConfig.DownFraction * mBudgetMs || shedOver || sporadicTailDown) {
+    if (mAverageMs > mConfig.DownFraction * mBudgetMs || shedOver ||
+        sporadicTailDown || emergencyDown || severeDown || tailLateImmediate) {
       mUnder = 0U;
+      const bool immediateDown =
+          sporadicTailDown || emergencyDown || severeDown || tailLateImmediate;
       if (mLevel < mLevels &&
-          (sporadicTailDown || ++mOver >= std::max<uint32_t>(1U, mConfig.DownAfter))) {
+          (immediateDown || ++mOver >= std::max<uint32_t>(1U, mConfig.DownAfter))) {
         if (mLastWasUp && mSinceUp < mConfig.BounceWindow) {
           // The up step did not hold: wait longer before the next try.
           ++mStats.Bounces;
@@ -290,7 +314,8 @@ public:
         }
         mLastWasUp = false;
         ++mStats.Downs;
-        Change(mLevel + 1U);
+        const uint32_t dropSteps = severeDown ? 2U : 1U;
+        Change(std::min(mLevels, mLevel + dropSteps), true);
         return true;
       }
       return false;
@@ -328,11 +353,12 @@ public:
 private:
   static constexpr uint32_t kMaxLevels = 16U;
 
-  void Change(uint32_t level) noexcept {
+  void Change(uint32_t level, bool isDown = false) noexcept {
     mLevel = level;
     ++mStats.Changes;
     mAverageMs = 0.0;
-    mSettle = mConfig.SettleSteps;
+    mSettle = (isDown && mConfig.DownSettleSteps > 0U) ? mConfig.DownSettleSteps
+                                                     : mConfig.SettleSteps;
     mOver = 0U;
     mUnder = 0U;
     mTailLateWindowSteps = 0U;

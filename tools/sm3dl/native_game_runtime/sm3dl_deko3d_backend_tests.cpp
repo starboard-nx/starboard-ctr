@@ -746,6 +746,15 @@ void TestTargetsAndRects() {
   const auto bottom = PlanPicaTargetExtent(320, 240, 2.0F, 1.0666F, 480, 400);
   Require(bottom.Width == 640 && bottom.Height == 480 && !bottom.Wide, "other targets are not widened");
   Require(!PlanPicaTargetExtent(480, 400, 3.0F, 1.0F, 480, 400).Wide, "widescreen off");
+  // Small auxiliary offscreen targets (<= 128x128, e.g. dynamic shadow maps)
+  // are capped at 2.0x so docked 4.5x does not burn 20.25x fillrate/VRAM.
+  const auto shadowDocked = PlanPicaTargetExtent(128, 128, 4.5F, 1.0666F, 480, 400);
+  Require(shadowDocked.Width == 256 && shadowDocked.Height == 256 &&
+              shadowDocked.Scale == 2.0F && shadowDocked.ScaleY == 2.0F && !shadowDocked.Wide,
+          "small offscreen target capped at 2x");
+  const auto shadowLow = PlanPicaTargetExtent(128, 128, 1.5F, 1.0666F, 480, 400);
+  Require(shadowLow.Width == 192 && shadowLow.Height == 192 && shadowLow.Scale == 1.5F,
+          "small offscreen target keeps lower scale");
   Require(ScaledEdge(7, 1.5F) == 11 && ScaledExtent(0, 2.0F) == 0 && ScaledExtent(1, 0.1F) == 1,
           "edges equal to those of PicaGlScale");
   const PicaRect viewport = PlanPicaViewport(10.7F, 0.0F, 240.9F, 400.0F, 2.0F);
@@ -1968,6 +1977,10 @@ void TestCompactMipPlanAndLargeStagingPool() {
       {6U << 20, 100U},
       {12U << 20, 99U},
   }};
+  // Pre-warmed (never-used) slots are immediately GPU-free on frame 0 and not idle-expired.
+  Require(IsLargeStagingSlotGpuFree(kLargeStagingNeverUsedFrame, 0U, 2U) &&
+              !IsLargeStagingSlotIdleExpired(kLargeStagingNeverUsedFrame, 10000U),
+          "pre-warmed never-used staging slot is immediately usable on frame 0");
   // Frame 101 with 2 frames in flight: slot 0 (frame 100) still in flight; slot 1 (frame 99) free.
   Require(SelectReusableLargeStagingSlot(slots, 5U << 20, 101U, 2U) == 1U, "picks GPU-free 12 MiB slot");
   // Frame 102: both slots GPU-free; picks smallest fitting slot (6 MiB) for a 5 MiB upload.

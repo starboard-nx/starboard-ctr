@@ -194,8 +194,7 @@ uint64_t HashSnapshotBytes(std::span<const uint8_t> bytes) {
 // FNV-1a continued from `hash`: HashSm3dlPicaSnapshot(a ++ b) equals
 // ContinueSnapshotHash(HashSm3dlPicaSnapshot(a), b).
 uint64_t ContinueSnapshotHash(uint64_t hash, std::span<const uint8_t> bytes) {
-    for (const auto value : bytes) hash = (hash ^ value) * 1099511628211ULL;
-    return hash;
+    return ContinueSm3dlPicaSnapshotHash(hash, bytes);
 }
 
 inline uint64_t MixSnapshotKey64(uint64_t x) noexcept {

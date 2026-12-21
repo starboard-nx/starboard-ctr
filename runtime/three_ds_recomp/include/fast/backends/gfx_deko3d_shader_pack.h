@@ -270,6 +270,13 @@ class StageMetaCache {
     void Clear() noexcept { mEntries.clear(); }
     [[nodiscard]] size_t Count() const noexcept { return mEntries.size(); }
 
+    template <typename Fn>
+    void ForEachStageKey(Fn&& fn) const {
+        for (const auto& [k, v] : mEntries) {
+            fn(static_cast<ShaderStage>(k.Stage), v.DkshKey);
+        }
+    }
+
     [[nodiscard]] bool Find(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength, uint64_t& dkshKeyOut,
                             size_t& usedUniformBytesOut) const noexcept {
         if (canonicalHash == 0U || canonicalLength == 0U) {

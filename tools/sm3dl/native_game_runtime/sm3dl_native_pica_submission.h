@@ -26,10 +26,46 @@
 
 namespace Sm3dlNativeGame {
 
-inline uint64_t HashSm3dlPicaSnapshot(std::span<const uint8_t> bytes) {
-    uint64_t hash = 1469598103934665603ULL;
-    for (const auto value : bytes) hash = (hash ^ value) * 1099511628211ULL;
+// Exact FNV-1a 64-bit hash with 8-byte word loads and 8-byte zero-run collapse
+// (bit-identical to byte-by-byte FNV-1a; skips 7 multiplies per zero qword).
+inline uint64_t ContinueSm3dlPicaSnapshotHash(uint64_t hash, std::span<const uint8_t> bytes) noexcept {
+    constexpr uint64_t kPrime = 1099511628211ULL;
+    constexpr uint64_t kPrime2 = kPrime * kPrime;
+    constexpr uint64_t kPrime4 = kPrime2 * kPrime2;
+    constexpr uint64_t kPrime8 = kPrime4 * kPrime4;
+    const uint8_t* ptr = bytes.data();
+    size_t remaining = bytes.size();
+    while (remaining >= 8U) {
+        uint64_t word = 0U;
+        std::memcpy(&word, ptr, sizeof(word));
+        ptr += 8U;
+        remaining -= 8U;
+        if (word == 0U) {
+            hash *= kPrime8;
+            continue;
+        }
+        hash = (hash ^ (word & 0xFFU)) * kPrime;
+        hash = (hash ^ ((word >> 8U) & 0xFFU)) * kPrime;
+        hash = (hash ^ ((word >> 16U) & 0xFFU)) * kPrime;
+        hash = (hash ^ ((word >> 24U) & 0xFFU)) * kPrime;
+        const uint32_t hi = static_cast<uint32_t>(word >> 32U);
+        if (hi == 0U) {
+            hash *= kPrime4;
+        } else {
+            hash = (hash ^ (hi & 0xFFU)) * kPrime;
+            hash = (hash ^ ((hi >> 8U) & 0xFFU)) * kPrime;
+            hash = (hash ^ ((hi >> 16U) & 0xFFU)) * kPrime;
+            hash = (hash ^ ((hi >> 24U) & 0xFFU)) * kPrime;
+        }
+    }
+    while (remaining-- > 0U) {
+        hash = (hash ^ *ptr++) * kPrime;
+    }
     return hash;
+}
+
+inline uint64_t HashSm3dlPicaSnapshot(std::span<const uint8_t> bytes) noexcept {
+    return ContinueSm3dlPicaSnapshotHash(1469598103934665603ULL, bytes);
 }
 
 class NativeA32Memory;

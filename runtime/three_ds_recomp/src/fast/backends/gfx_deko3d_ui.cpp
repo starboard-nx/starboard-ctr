@@ -17,6 +17,7 @@
 #include <imgui.h>
 #include <switch.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <mutex>
@@ -50,6 +51,7 @@ struct CustomImGuiTexEntry {
 
 struct CustomImGuiTexStore {
     std::mutex Mutex;
+    std::atomic<uint64_t> DirtyGeneration{1U};
     uint32_t NextKey = 0x40000001U;
     std::unordered_map<uint32_t, CustomImGuiTexEntry> Entries;
 };
@@ -82,6 +84,32 @@ uint32_t Deko3dRegisterImGuiRgba8Texture(uint32_t existingKey,
     entry.PendingRgba8.assign(rgba8, rgba8 + bytes);
     entry.Dirty = true;
     entry.Deleted = false;
+    store.DirtyGeneration.fetch_add(1U, std::memory_order_release);
+    return key;
+}
+
+uint32_t Deko3dRegisterImGuiRgba8TextureMove(uint32_t existingKey,
+                                             std::vector<uint8_t>&& rgba8,
+                                             uint32_t width,
+                                             uint32_t height) {
+    const size_t bytes = static_cast<size_t>(width) * height * 4U;
+    if (width == 0U || height == 0U || width > 2048U || height > 2048U || rgba8.size() < bytes) {
+        return 0U;
+    }
+    auto& store = CustomImGuiTextures();
+    std::lock_guard<std::mutex> lock(store.Mutex);
+    uint32_t key = existingKey;
+    if (key == 0U || store.Entries.find(key) == store.Entries.end()) {
+        key = store.NextKey++;
+        if (key == 0U) key = store.NextKey++;
+    }
+    auto& entry = store.Entries[key];
+    entry.Width = width;
+    entry.Height = height;
+    entry.PendingRgba8 = std::move(rgba8);
+    entry.Dirty = true;
+    entry.Deleted = false;
+    store.DirtyGeneration.fetch_add(1U, std::memory_order_release);
     return key;
 }
 
@@ -93,6 +121,7 @@ void Deko3dUnregisterImGuiTexture(uint32_t key) {
         it->second.PendingRgba8.clear();
         it->second.Dirty = false;
         it->second.Deleted = true;
+        store.DirtyGeneration.fetch_add(1U, std::memory_order_release);
     }
 }
 
@@ -104,7 +133,13 @@ void Deko3dRenderImGuiDrawData(const ImDrawData* data) {
 
 void GfxRenderingAPIDeko3d::SyncCustomImGuiTextures() {
     auto& store = CustomImGuiTextures();
+    const uint64_t currentGen = store.DirtyGeneration.load(std::memory_order_acquire);
+    if (currentGen == mCustomImGuiSyncedGen) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(store.Mutex);
+    bool allUploaded = true;
+    mCustomImGuiHandles.clear();
     for (auto it = store.Entries.begin(); it != store.Entries.end();) {
         auto& entry = it->second;
         if (entry.Deleted) {
@@ -126,9 +161,21 @@ void GfxRenderingAPIDeko3d::SyncCustomImGuiTextures() {
                 entry.PendingRgba8.clear();
                 entry.PendingRgba8.shrink_to_fit();
                 entry.Dirty = false;
+            } else {
+                allUploaded = false;
+            }
+        }
+        if (entry.UiTexId != 0U) {
+            const auto texIt = mUiTextures.find(entry.UiTexId);
+            if (texIt != mUiTextures.end() && texIt->second.Memory != nullptr) {
+                mCustomImGuiHandles[it->first] =
+                    dkMakeTextureHandle(texIt->second.ImageSlot, mResources.SamplerSlot(texIt->second.Sampler));
             }
         }
         ++it;
+    }
+    if (allUploaded) {
+        mCustomImGuiSyncedGen = store.DirtyGeneration.load(std::memory_order_acquire);
     }
 }
 
@@ -164,6 +211,8 @@ void GfxRenderingAPIDeko3d::ShutdownUi() {
     mImGuiVertices.clear();
     mImGuiVertices.shrink_to_fit();
     mImGuiFontTexture = 0;
+    mCustomImGuiSyncedGen = 0U;
+    mCustomImGuiHandles.clear();
     {
         auto& store = CustomImGuiTextures();
         std::lock_guard<std::mutex> lock(store.Mutex);
@@ -171,6 +220,7 @@ void GfxRenderingAPIDeko3d::ShutdownUi() {
             entry.UiTexId = 0U;
             if (!entry.PendingRgba8.empty()) entry.Dirty = true;
         }
+        store.DirtyGeneration.fetch_add(1U, std::memory_order_release);
     }
 }
 
@@ -254,24 +304,51 @@ bool GfxRenderingAPIDeko3d::UploadUiTexture(UiTexture& texture, const uint8_t* r
         texture.Height = height;
         ++mCounters.UiTexturesCreated;
     }
-    // Own staging block: UI textures (and the ImGui atlas) can be larger
-    // than what a frame's stream should hold; freed after the frames in flight.
+    // Small UI textures (<= 512 KiB, icons/chrome/font atlas) stream directly
+    // through the per-frame ring buffer with zero dkMemBlockCreate syscalls.
+    // Large textures (> 512 KiB, e.g. 2048x1024 icon atlas) reuse PicaResources'
+    // CPU-cached large staging pool for full Cortex-A57 memcpy bandwidth.
     const uint32_t bytes = width * height * 4U;
-    DkMemBlock staging =
-        mDevice.MakeBlock(bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "ui texture staging");
-    if (staging == nullptr) {
-        ++mCounters.UiTextureFailures;
-        return false;
+    constexpr uint32_t kMaxStreamUiUploadBytes = 512U << 10;
+    DkGpuAddr srcGpu = DK_GPU_ADDR_INVALID;
+    DkMemBlock dedicatedStaging = nullptr;
+    if (bytes <= kMaxStreamUiUploadBytes) {
+        const StreamSpan stream = mDevice.Stream(bytes, 256U);
+        if (stream.Cpu != nullptr) {
+            std::memcpy(stream.Cpu, rgba8, bytes);
+            srcGpu = stream.Gpu;
+        }
     }
-    std::memcpy(dkMemBlockGetCpuAddr(staging), rgba8, bytes);
+    if (srcGpu == DK_GPU_ADDR_INVALID) {
+        void* stagingCpu = nullptr;
+        DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
+        DkMemBlock stagingBlock = nullptr;
+        if (mResources.AcquireLargeStaging(bytes, "ui texture staging", stagingCpu, stagingGpu, stagingBlock)) {
+            std::memcpy(stagingCpu, rgba8, bytes);
+            const uint32_t flushBytes = std::min<uint32_t>(AlignUp(bytes, 64U), dkMemBlockGetSize(stagingBlock));
+            dkMemBlockFlushCpuCache(stagingBlock, 0U, flushBytes);
+            srcGpu = stagingGpu;
+        } else {
+            dedicatedStaging =
+                mDevice.MakeBlock(bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "ui texture staging");
+            if (dedicatedStaging == nullptr) {
+                ++mCounters.UiTextureFailures;
+                return false;
+            }
+            std::memcpy(dkMemBlockGetCpuAddr(dedicatedStaging), rgba8, bytes);
+            srcGpu = dkMemBlockGetGpuAddr(dedicatedStaging);
+        }
+    }
     DkImageView view;
     dkImageViewDefaults(&view, &texture.Image);
-    const DkCopyBuf copy = {dkMemBlockGetGpuAddr(staging), 0U, 0U};
+    const DkCopyBuf copy = {srcGpu, 0U, 0U};
     const DkImageRect rect = {0U, 0U, 0U, width, height, 1U};
     dkCmdBufCopyBufferToImage(mDevice.Cmd(), &copy, &view, &rect, 0U);
     // Also asks for the barrier before the next draw samples it.
     mResources.WriteImageDescriptor(texture.ImageSlot, texture.Image);
-    RetireUi(staging, PicaResources::kMaxImages);
+    if (dedicatedStaging != nullptr) {
+        RetireUi(dedicatedStaging, PicaResources::kMaxImages);
+    }
     return true;
 }
 
@@ -519,27 +596,13 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
     }
     SyncCustomImGuiTextures();
 
-    // Snapshot key -> UiTexId map once for this frame's ImGui commands.
-    std::unordered_map<uint32_t, DkResHandle> customHandles;
-    {
-        auto& store = CustomImGuiTextures();
-        std::lock_guard<std::mutex> lock(store.Mutex);
-        for (const auto& [key, entry] : store.Entries) {
-            if (entry.Deleted || entry.UiTexId == 0U) continue;
-            const auto texIt = mUiTextures.find(entry.UiTexId);
-            if (texIt != mUiTextures.end() && texIt->second.Memory != nullptr) {
-                customHandles[key] =
-                    dkMakeTextureHandle(texIt->second.ImageSlot, mResources.SamplerSlot(texIt->second.Sampler));
-            }
-        }
-    }
     const auto resolveCmdHandle = [&](uintptr_t texture, DkResHandle defaultHandle) -> DkResHandle {
         if (texture == 0U || texture == mImGuiFontTexture) {
             return defaultHandle;
         }
         if (texture <= UINT32_MAX) {
-            if (const auto it = customHandles.find(static_cast<uint32_t>(texture));
-                it != customHandles.end()) {
+            if (const auto it = mCustomImGuiHandles.find(static_cast<uint32_t>(texture));
+                it != mCustomImGuiHandles.end()) {
                 return it->second;
             }
         }

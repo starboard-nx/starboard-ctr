@@ -350,15 +350,22 @@ struct PicaTargetExtent {
 
 // GetPicaGlTarget's extent: the native extent times the scale; a top-screen
 // target taller by the widescreen factor (> 1 only when enabled and the
-// window is wider than 5:3).
+// window is wider than 5:3). Small auxiliary offscreen targets (<= 128x128,
+// such as dynamic shadow/blur maps) are capped at 2.0x (still 4x native pixels)
+// so docked 4.5x does not burn 20.25x fillrate and VRAM on offscreen effects.
 [[nodiscard]] inline PicaTargetExtent PlanPicaTargetExtent(uint32_t width, uint32_t height, float scale,
                                                            float widescreenFactor, uint32_t topWidth,
                                                            uint32_t topHeight) noexcept {
+    constexpr float kMaxSmallOffscreenScale = 2.0F;
+    const float effectiveScale =
+        (width <= 128U && height <= 128U && !(width == topWidth && height == topHeight))
+            ? std::min(scale, kMaxSmallOffscreenScale)
+            : scale;
     PicaTargetExtent extent;
-    extent.Scale = scale;
-    extent.Width = ScaledExtent(width, scale);
-    extent.Height = ScaledExtent(height, scale);
-    extent.ScaleY = scale;
+    extent.Scale = effectiveScale;
+    extent.Width = ScaledExtent(width, effectiveScale);
+    extent.Height = ScaledExtent(height, effectiveScale);
+    extent.ScaleY = effectiveScale;
     if (width == topWidth && height == topHeight && widescreenFactor > 1.0F) {
         extent.Height = static_cast<uint32_t>(std::lround(static_cast<float>(extent.Height) * widescreenFactor));
         extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(height);

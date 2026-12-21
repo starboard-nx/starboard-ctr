@@ -300,6 +300,31 @@ bool ShaderStore::Init(Device& device) {
         if (!metaBytes.empty() &&
             mStageMetaCache.Deserialize(metaBytes, mFastConfigured, static_cast<uint32_t>(mPack.Count()))) {
             Log("shaders: loaded %zu cached stage metadata entries", mStageMetaCache.Count());
+            // Eagerly copy warm packed stages into GPU code memory at boot
+            // (capped at half the 4 MiB code heap) so first-frame and cutscene
+            // shader bursts hit mLoaded in O(1) without runtime prog_ms spikes.
+            const auto preloadStart = std::chrono::steady_clock::now();
+            size_t preloadedCount = 0U;
+            constexpr uint32_t kMaxPreloadCodeBytes = kCodeBytes / 2U;
+            mStageMetaCache.ForEachStageKey([&](ShaderStage stage, uint64_t dkshKey) {
+                if (mCodeUsed >= kMaxPreloadCodeBytes || mLoaded.count(dkshKey) != 0U) {
+                    return;
+                }
+                ShaderStage packedStage = stage;
+                const auto dksh = mPack.Find(dkshKey, &packedStage);
+                if (!dksh.empty() && packedStage == stage &&
+                    static_cast<uint64_t>(mCodeUsed) + dksh.size() <= kMaxPreloadCodeBytes) {
+                    if (Load(dkshKey, dksh) != nullptr) {
+                        ++preloadedCount;
+                    }
+                }
+            });
+            if (preloadedCount != 0U) {
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preloadStart).count();
+                Log("shaders: preloaded %zu warm pack stages into code memory (%u KiB) in %.2f ms",
+                    preloadedCount, mCodeUsed >> 10, ms);
+            }
         }
     }
 #if defined(SM3DL_HAVE_UAM)
@@ -478,7 +503,8 @@ void ShaderStore::RecordStageMeta(ShaderStage stage, uint64_t canonicalHash, uin
     ++mStageMetaUnsavedCount;
     // Periodically persist in the background on the compile worker so even a
     // HOME-menu exit retains warm stage metadata without blocking the render thread.
-    constexpr uint32_t kFlushBatch = 16U;
+    // Batch at 64 entries so new-area / cutscene bursts never serialize mid-frame.
+    constexpr uint32_t kFlushBatch = 64U;
     if (mWorkerStarted && mStageMetaUnsavedCount >= kFlushBatch) {
         auto serialized = mStageMetaCache.Serialize(mFastConfigured, static_cast<uint32_t>(mPack.Count()));
         mStageMetaDirty = false;

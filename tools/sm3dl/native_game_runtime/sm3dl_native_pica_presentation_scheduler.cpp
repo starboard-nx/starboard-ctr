@@ -454,7 +454,18 @@ DepthPrepassMode ConfiguredDepthPrepassMode() {
 }
 
 GpuVariantTuner &DepthPrepassTuner() {
-  static GpuVariantTuner tuner;
+  static GpuVariantTuner tuner([] {
+    GpuVariantTuner::Config cfg;
+    // Require a clear >= 6% GPU win before doubling vertex draws with a depth
+    // prepass (hardware logs showed 10.82 vs 10.72 ms noise trips causing
+    // 19-22 ms spikes), abort hurting trials in 2 frames, and drop a held
+    // prepass immediately if a vertex-heavy cutscene/boss spikes >= 14.5 ms.
+    cfg.MinGain = 0.06;
+    cfg.TrialPictures = 12U;
+    cfg.TrialAbortRegressFraction = 0.12;
+    cfg.HoldBSpikeMs = 14.5;
+    return cfg;
+  }());
   return tuner;
 }
 

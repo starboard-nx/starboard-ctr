@@ -1506,6 +1506,25 @@ int main() {
                     Sm3dlNativeGame::ComputeSm3dlPicaVisualDrawIdentity(minPlanWarm) ==
                         Sm3dlNativeGame::ComputeSm3dlPicaVisualDrawIdentity(fullPlan),
                 "MinimalPlan diverged in loader mask, features, or visual draw identity");
+
+        // SkipTemporalProgram (native 60 Hz titles) omits TemporalProgram
+        // construction while producing byte-identical vertex GLSL and keys.
+        Sm3dlNativeGame::Sm3dlPicaVulkanShaderSourceCache skipTempCache;
+        skipTempCache.MinimalPlan = true;
+        skipTempCache.SkipTemporalProgram = true;
+        auto skipTempSub = submission;
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan skipTempPlan(
+            Sm3dlNativeGame::Sm3dlPicaUninitializedTag{});
+        Require(Sm3dlNativeGame::BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(
+                    skipTempSub, skipTempPlan, &error, &skipTempCache),
+                error);
+        Require(skipTempPlan.VertexShader.TemporalProgram == nullptr &&
+                    skipTempPlan.VertexShader.StateKey == fullPlan.VertexShader.StateKey &&
+                    skipTempPlan.VertexShader.SourceIdentity == fullPlan.VertexShader.SourceIdentity &&
+                    skipTempPlan.SharedVertexShaderSource != nullptr &&
+                    fullPlan.SharedVertexShaderSource != nullptr &&
+                    *skipTempPlan.SharedVertexShaderSource == *fullPlan.SharedVertexShaderSource,
+                "SkipTemporalProgram diverged from full vertex shader output");
     }
 
     auto consumingSubmission = submission;

@@ -1641,13 +1641,21 @@ struct PicaLargeStagingSlotMeta {
     return alignedBytes;
 }
 
+constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
+
 [[nodiscard]] constexpr bool IsLargeStagingSlotGpuFree(uint64_t lastUsedFrame, uint64_t currentFrame,
                                                        uint64_t framesInFlight) noexcept {
+    if (lastUsedFrame == kLargeStagingNeverUsedFrame) {
+        return true;
+    }
     return currentFrame >= lastUsedFrame && (currentFrame - lastUsedFrame) >= framesInFlight;
 }
 
 [[nodiscard]] constexpr bool IsLargeStagingSlotIdleExpired(uint64_t lastUsedFrame, uint64_t currentFrame,
                                                            uint64_t idleFrames = kLargeStagingIdleFrames) noexcept {
+    if (lastUsedFrame == kLargeStagingNeverUsedFrame) {
+        return false;
+    }
     return currentFrame >= lastUsedFrame && (currentFrame - lastUsedFrame) >= idleFrames;
 }
 
