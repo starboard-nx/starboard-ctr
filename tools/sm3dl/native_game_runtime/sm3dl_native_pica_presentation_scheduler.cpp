@@ -3,7 +3,7 @@
 
 #include "sm3dl_native_pica_vulkan_bridge.h"
 #include "sm3dl_native_gpu_variant_tuner.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 #include <algorithm>
 #include <atomic>
@@ -281,7 +281,7 @@ namespace {
 bool SkyLastEnabled() {
   static const bool configured = [] {
 #if defined(__SWITCH__)
-    if (std::FILE *file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("sky_last").c_str(), "rb")) {
+    if (std::FILE *file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("sky_last").c_str(), "rb")) {
       const int first = std::fgetc(file);
       std::fclose(file);
       return first != '0';
@@ -428,7 +428,7 @@ enum class DepthPrepassMode : uint8_t { Off, On, Auto };
 DepthPrepassMode ConfiguredDepthPrepassMode() {
   static const DepthPrepassMode mode = [] {
 #if defined(__SWITCH__)
-    if (std::FILE *file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("depth_prepass").c_str(), "rb")) {
+    if (std::FILE *file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("depth_prepass").c_str(), "rb")) {
       const int first = std::fgetc(file);
       std::fclose(file);
       if (first == '0') return DepthPrepassMode::Off;

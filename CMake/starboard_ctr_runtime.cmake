@@ -147,12 +147,6 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -ffast-math -DNDEBUG")
 # (no .eh_frame_hdr), so the unwinder walks past the end and aborts on the
 # first C++ exception. Compilation keeps the flag; only the link drops it.
 add_link_options(-fno-fast-math)
-# Remap build/source roots in DWARF/file macros so ccache shares compiled
-# objects across emu/console build dirs and per-game port repos.
-add_compile_options(
-    "-ffile-prefix-map=${CMAKE_BINARY_DIR}=/build"
-    "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=/starboard-ctr"
-)
 else()
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")

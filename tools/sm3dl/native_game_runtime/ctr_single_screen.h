@@ -39,6 +39,7 @@
 // layout: which lower-screen region goes where (ctr_single_screen_layout.h).
 
 #include "ctr_single_screen_layout.h"
+#include "ctr_ui_draw_dumper.h"
 #include "sm3dl_native_pica_frontend.h"
 #include "sm3dl_native_pica_submission.h"
 
@@ -375,6 +376,9 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] std::vector<PlacedElement> LastPlacedElements() const;
     // The scene whose layout is in use. Safe to call from another thread.
     [[nodiscard]] CtrSingleScreenScene Scene() const noexcept { return mPublishedScene.load(std::memory_order_acquire); }
+    bool ConfigureUiDrawDump(std::string_view spec, const std::string& outputPath) {
+        return mUiDrawDumper.Configure(spec, outputPath);
+    }
 
     bool ShouldDropDrawEarly(const std::array<uint32_t, 0x300>& registers) noexcept override;
     bool SubmitHardwareRegisterWrite(const Sm3dlPicaHardwareRegisterWrite& write,
@@ -1115,6 +1119,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         bool PreserveC7 = false;
     };
     std::array<StaticFlatFactsEntry, kStaticFlatFactsSlots> mStaticFlatFactsCache{};
+    UiDrawDumper mUiDrawDumper{};
 };
 
 } // namespace Sm3dlNativeGame

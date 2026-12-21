@@ -11,7 +11,7 @@
 #include <thread>
 
 #include "sm3dl_switch_threads.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 #endif
 
 namespace Sm3dlNativeGame::HangWatch {
@@ -399,7 +399,7 @@ bool AppendToFile(const char* data, size_t size) noexcept {
     char path[FS_MAX_PATH] = {};
     // Build "/switch/<slug>/logs/hang.txt" on the stack with zero heap allocations
     // so ReportFault can safely run even during a heap-corruption crash.
-    std::string_view root = StarboardCtr::GetTitleHooks().Identity.SwitchRootDir;
+    std::string_view root = StarboardCtr::GetTitleIdentity().SwitchRootDir;
     if (root.starts_with("sdmc:")) {
         root.remove_prefix(5U);
     }
@@ -509,7 +509,7 @@ void WatchdogLoop() {
 
 bool DisabledByConfig() noexcept {
     const std::string disablePath =
-        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("no_hang_watchdog");
+        StarboardCtr::GetTitleIdentity().SwitchConfigPath("no_hang_watchdog");
     if (FILE* file = std::fopen(disablePath.c_str(), "rb")) {
         std::fclose(file);
         return true;

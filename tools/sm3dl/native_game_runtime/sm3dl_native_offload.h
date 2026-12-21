@@ -36,7 +36,7 @@
 #include <string_view>
 #include <thread>
 
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 namespace Sm3dlNativeGame {
 
@@ -67,7 +67,7 @@ inline NativeOffloadOptions ReadNativeOffloadOptions() {
 #if defined(__SWITCH__)
     const auto part = [](const char* name) {
         std::ifstream input(
-            StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(
+            StarboardCtr::GetTitleIdentity().SwitchConfigPath(
                 std::string("offload_") + name));
         if (!input) return true;
         std::string text;

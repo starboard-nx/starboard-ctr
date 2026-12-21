@@ -4,7 +4,7 @@
 #include "sm3dl_native_settings_menu_runtime.h"
 #include "sm3dl_native_controller_tap_latch.h"
 #include "sm3dl_native_hid_edge_capture.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 #if defined(__SWITCH__)
 #include "fast/sm3dl/debug_menu.h"
 #include "starboard_hd_rumble.h"
@@ -582,7 +582,7 @@ namespace {
 bool DirectPollEnabled() {
   static const bool directPoll = [] {
 #if defined(__SWITCH__)
-    std::ifstream file(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("input_direct_poll"));
+    std::ifstream file(StarboardCtr::GetTitleIdentity().SwitchConfigPath("input_direct_poll"));
     char first = '1';
     if (file) file.get(first);
     return first != '0';
@@ -602,7 +602,7 @@ bool DirectPollEnabled() {
 bool ControllerTapLatchEnabled() {
   static const bool enabled = [] {
 #if defined(__SWITCH__)
-    std::ifstream file(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("input_tap_latch"));
+    std::ifstream file(StarboardCtr::GetTitleIdentity().SwitchConfigPath("input_tap_latch"));
     if (!file) return false;
     char first = '1';
     file.get(first);

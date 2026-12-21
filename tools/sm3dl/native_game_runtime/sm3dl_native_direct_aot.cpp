@@ -7,7 +7,7 @@
 #include "recomp/a32_runtime.h"
 #include "sm3dl_title_whole_aot_abi.h"
 #include "sm3dl_title_plugin_loader.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 #include <stdexcept>
 #if defined(_WIN32)
 #include <windows.h>
@@ -57,7 +57,7 @@ HMODULE TitleModule() noexcept {
         wchar_t executable[32768];
         const DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
         if (length == 0 || length == 32768) return nullptr;
-        const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+        const auto& titleId = StarboardCtr::GetTitleIdentity();
         path = std::filesystem::path(executable).parent_path() /
                std::string(titleId.WindowsPluginFilename);
       }
@@ -77,7 +77,7 @@ void* TitleModule() noexcept {
     try {
       auto path = SelectedPlugin;
       if (path.empty()) {
-        const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+        const auto& titleId = StarboardCtr::GetTitleIdentity();
         path = std::filesystem::read_symlink("/proc/self/exe").parent_path() /
                std::string(titleId.PluginFilename);
       }
@@ -98,7 +98,7 @@ SwitchElfModule* TitleModule() noexcept {
     try {
       const std::string path =
           SelectedPlugin.empty()
-              ? StarboardCtr::GetTitleHooks().Identity.SwitchDefaultPluginPath()
+              ? StarboardCtr::GetTitleIdentity().SwitchDefaultPluginPath()
               : SelectedPlugin.string();
       auto* loaded = new (std::nothrow) SwitchElfModule();
       if (loaded == nullptr) {
@@ -197,7 +197,7 @@ const char *RustSampleLogPath() noexcept {
   }
 #if defined(__SWITCH__)
   static const std::string path =
-      StarboardCtr::GetTitleHooks().Identity.SwitchLogPath("aot_sample_profile.txt");
+      StarboardCtr::GetTitleIdentity().SwitchLogPath("aot_sample_profile.txt");
   return path.c_str();
 #else
   return "aot_sample_profile.txt";

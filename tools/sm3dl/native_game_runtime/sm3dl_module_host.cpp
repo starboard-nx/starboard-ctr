@@ -18,7 +18,7 @@
 #include "sm3dl_pica_host.h"
 #include "sm3dl_pica_renderer.h"
 #include "sm3dl_runtime_layout.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 #include <algorithm>
 #include <charconv>
@@ -120,8 +120,8 @@ bool ParseArguments(int argc, char **argv, ModuleHostArguments *arguments) {
   }
   arguments->ExecutablePath = argv[0];
   // Default window title (UTF-8).
-  arguments->Host.ApplicationName = std::string(StarboardCtr::GetTitleHooks().Identity.DisplayName);
-  arguments->Host.ApplicationId = std::string(StarboardCtr::GetTitleHooks().Identity.Slug);
+  arguments->Host.ApplicationName = std::string(StarboardCtr::GetTitleIdentity().DisplayName);
+  arguments->Host.ApplicationId = std::string(StarboardCtr::GetTitleIdentity().Slug);
   arguments->Host.Renderer = "nri";
   arguments->Host.BackendId = Fast::WindowBackend::FAST3D_SDL_SM3DL_VULKAN;
   arguments->Host.FixedDeltaSeconds = 1.0 / 60.0;

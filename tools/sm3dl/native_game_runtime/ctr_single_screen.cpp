@@ -6215,6 +6215,44 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
                          static_cast<double>(placed.Placement.Shift), placed.Moved ? 1 : 0);
         }
     }
+    if (mUiDrawDumper.Enabled()) {
+        mUiDrawDumper.BeginFrame(mStats.Frames);
+        if (mUiDrawDumper.FrameActive()) {
+            for (size_t index = 0; index < mUpperPlaced.size(); ++index) {
+                const auto& placed = mUpperPlaced[index];
+                UiDrawDumpRecord rec{};
+                rec.Frame = mStats.Frames;
+                rec.Pass = "upper";
+                rec.DrawIdx = static_cast<uint32_t>(index);
+                rec.Action = placed.Placement.Stretch ? "stretch" : (placed.Moved ? "shift" : "keep");
+                rec.Src = {placed.Left, placed.Top, placed.Right, placed.Bottom};
+                rec.WideSide = placed.Placement.Shift;
+                rec.VertexCount = placed.VertexCount;
+                mUiDrawDumper.Record(rec);
+            }
+            for (size_t index = 0; index < mElements.size(); ++index) {
+                const auto& element = mElements[index];
+                const auto placement = PlaceCtrLowerScreenElement(
+                    mScene, element, mCourseTimerHidden.load(std::memory_order_relaxed), HudScale());
+                UiDrawDumpRecord rec{};
+                rec.Frame = mStats.Frames;
+                rec.Pass = "lower";
+                rec.DrawIdx = static_cast<uint32_t>(index);
+                rec.Action = placement.Hidden ? "hide" : "relocate";
+                rec.Src = {element.Bounds.Left, element.Bounds.Top, element.Bounds.Right, element.Bounds.Bottom};
+                if (!placement.Hidden) {
+                    const auto upper = CtrLowerToUpper(CtrSingleScreenViewportFor(placement), element.Bounds);
+                    rec.HasDst = true;
+                    rec.Dst = {upper.Left, upper.Top, upper.Right, upper.Bottom};
+                }
+                rec.Tex0Width = element.TextureWidth;
+                rec.Tex0Height = element.TextureHeight;
+                rec.VertexCount = element.VertexCount;
+                mUiDrawDumper.Record(rec);
+            }
+            mUiDrawDumper.EndFrame();
+        }
+    }
     mUpperPlaced.clear();
     if (mDebug && (mStats.Frames % kDebugReportInterval) == 1U) {
         std::fprintf(stderr, "SM3DL_SINGLE_SCREEN frame=%llu submitted_draws=%llu\n",

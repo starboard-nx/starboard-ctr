@@ -1,5 +1,5 @@
 #include "starboard_mii_model_renderer.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 #include "astc.h"
 #include "bcn.h"
@@ -864,7 +864,7 @@ void EnsureInitialisedLocked(MiiModelArchiveState& st) {
     // 2. Respect config/menu_system_font == '0' or config/mii_system_model == '0'
     //    (used on firmwareless emulators where OpenDataStorageByDataId aborts).
     bool systemArchiveAllowed = true;
-    const auto& titleId = GetTitleHooks().Identity;
+    const auto& titleId = GetTitleIdentity();
     for (const char* cfgName : {"menu_system_font", "mii_system_model"}) {
         if (FILE* f = std::fopen(titleId.SwitchConfigPath(cfgName).c_str(), "rb")) {
             const int ch = std::fgetc(f);

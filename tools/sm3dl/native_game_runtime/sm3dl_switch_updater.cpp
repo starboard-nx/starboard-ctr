@@ -1,5 +1,5 @@
 #include "sm3dl_switch_updater.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 #include "sm3dl/sha256.h"
 
@@ -564,7 +564,7 @@ bool SwitchReleaseNroMatchesTitle(std::string_view nroUrl, std::string_view nroF
 SwitchUpdateEvaluation EvaluateSwitchUpdate(const SwitchInstalledVersion& installed,
                                             const SwitchReleaseManifest& manifest,
                                             bool allowDowngrade) {
-    const std::string_view nroFilename = StarboardCtr::GetTitleHooks().Identity.NroFilename;
+    const std::string_view nroFilename = StarboardCtr::GetTitleIdentity().NroFilename;
     if (!SwitchReleaseNroMatchesTitle(manifest.NroUrl, nroFilename)) {
         return {SwitchUpdateStatus::Invalid,
                 "This release is not for this game (expected " + std::string(nroFilename) + ")"};
@@ -584,7 +584,7 @@ SwitchUpdateEvaluation EvaluateSwitchUpdate(const SwitchInstalledVersion& instal
         return {
             SwitchUpdateStatus::RequiresPcRebuild,
             "Release " + manifest.Version + " changes the title plugin ABI and requires rebuilding " +
-                std::string(StarboardCtr::GetTitleHooks().Identity.PluginFilename) + " on PC."};
+                std::string(StarboardCtr::GetTitleIdentity().PluginFilename) + " on PC."};
     }
     if (cmp < 0) {
         return {
@@ -1095,7 +1095,7 @@ bool EndsWithNroInsensitive(std::string_view text) noexcept {
 
 std::string ResolveSwitchSelfNroPath(std::string_view argv0) {
     const std::string defaultNroPath =
-        StarboardCtr::GetTitleHooks().Identity.SwitchDefaultNroPath();
+        StarboardCtr::GetTitleIdentity().SwitchDefaultNroPath();
     if (argv0.empty() || argv0.size() > 512U || !EndsWithNroInsensitive(argv0)) {
         return defaultNroPath;
     }
@@ -1584,7 +1584,7 @@ SwitchUpdaterUiSnapshot SwitchUpdaterUiController::Snapshot() const {
         snap.ChipText = "PC setup";
         snap.NoteText =
             "Version " + mPendingManifest.Version + " needs " +
-            std::string(StarboardCtr::GetTitleHooks().Identity.PcSetupToolName) +
+            std::string(StarboardCtr::GetTitleIdentity().PcSetupToolName) +
             " on PC";
         break;
     case SwitchUpdaterUiPhase::Downloading:

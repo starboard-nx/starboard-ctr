@@ -5,7 +5,7 @@
 #include "fast/renderer3ds/pica_factored_interpolation.h"
 #include "sm3dl_native_pica_affine_layout.h"
 #include "pica_vertex_program_cpu.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 #include <atomic>
 #include <algorithm>
@@ -229,7 +229,7 @@ std::atomic<int> gWeakPairPolicyOverride{-1};
 int ConfiguredWeakPairPolicyValue() {
     static const int policy = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_weak_pairs").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_weak_pairs").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             if (first >= '0' && first <= '2') return first - '0';
@@ -262,7 +262,7 @@ int ConfiguredWeakPairPolicyValue() {
 int LeadConfiguredMode() {
     static const int mode = [] {
 #if defined(__SWITCH__)
-        const std::string leadPath = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("fps60_lead");
+        const std::string leadPath = StarboardCtr::GetTitleIdentity().SwitchConfigPath("fps60_lead");
         if (std::FILE* file = std::fopen(leadPath.c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
@@ -392,7 +392,7 @@ bool RecordArrayDraw(const Sm3dlPicaVulkanDrawPlan& current) {
 bool ParticleBlendConfigured() {
     static const bool enabled = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_particles").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_particles").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -506,7 +506,7 @@ bool WeakStencilDraw(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVul
 bool StencilBlendConfigured() {
     static const bool enabled = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_stencil").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_stencil").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -556,7 +556,7 @@ bool VertexUniformBlendAllowed(const Sm3dlPicaVulkanDrawPlan& current) {
 bool FlatPositionBlendConfigured() {
     static const bool configured = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_flat").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_flat").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -889,7 +889,7 @@ std::atomic<int> gCarryParticlesOverride{-1};
 bool RigidMatrixBlendConfigured() {
     static const bool configured = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_rigid").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_rigid").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -2476,7 +2476,7 @@ void CollectVisualKeys(size_t previousCount, size_t currentCount, const uint8_t*
 bool StencilPlacePairingEnabled() {
     static const bool enabled = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_stencil_place").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_stencil_place").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -2501,7 +2501,7 @@ bool StencilPlacePairingEnabled() {
 bool ModelPlacePairingEnabled() {
     static const bool enabled = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_place_models").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_place_models").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -2525,7 +2525,7 @@ constexpr size_t kPlacePairingMaxGroup = 128U;
 bool PlaceFinalPairingEnabled() {
     static const bool enabled = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_place_final").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_place_final").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -2549,7 +2549,7 @@ bool PlaceFinalPairingEnabled() {
 bool PlaceJumpRulesEnabled() {
     static const bool enabled = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_place_jump").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_place_jump").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -10008,7 +10008,7 @@ void InterpolateVisualVertexUniforms(
             // variant turn it from that configured state while the game runs.
             static const bool kGenericTexUnwrapConfigured = [] {
 #if defined(__SWITCH__)
-                if (std::FILE* f = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_tex_unwrap").c_str(), "rb")) {
+                if (std::FILE* f = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_tex_unwrap").c_str(), "rb")) {
                     const int ch = std::fgetc(f);
                     std::fclose(f);
                     return ch != '0';
@@ -11745,7 +11745,7 @@ const Fast::Renderer3ds::PicaVertexTransformLayout* CarryLayout(const Sm3dlPicaV
 bool CarryCameraRowsConfigured() {
     static const bool enabled = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_carry_rows").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_carry_rows").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -11772,7 +11772,7 @@ bool CarryCameraRowsEnabled() {
 bool CarryRowsProjectionConfigured() {
     static const bool enabled = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_carry_rows_proj").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_carry_rows_proj").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';
@@ -11795,7 +11795,7 @@ bool CarryRowsProjectionConfigured() {
 bool CarryParticlesConfigured() {
     static const bool enabled = [] {
 #if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_carry_particles").c_str(), "rb")) {
+        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_carry_particles").c_str(), "rb")) {
             const int first = std::fgetc(file);
             std::fclose(file);
             return first != '0';

@@ -30,7 +30,7 @@
 
 #include "sm3dl_switch_threads.h"
 #include "sm3dl_hang_watchdog.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 extern "C" int __real_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
                                      void* (*start)(void*), void* arg);
@@ -85,7 +85,7 @@ uint32_t ApplicationCoreMask() {
 SwitchThreadLayoutConfig ReadLayout() {
     char text[128] = {};
     const std::string layoutPath =
-        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("thread_layout");
+        StarboardCtr::GetTitleIdentity().SwitchConfigPath("thread_layout");
     if (FILE* file = std::fopen(layoutPath.c_str(), "rb")) {
         const size_t read = std::fread(text, 1, sizeof(text) - 1, file);
         std::fclose(file);

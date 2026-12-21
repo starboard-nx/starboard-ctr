@@ -24,7 +24,7 @@
 #include <unordered_set>
 
 #if defined(__SWITCH__)
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 #include <switch.h>
 #endif
 
@@ -2384,7 +2384,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const std::string expectedStamp = BuildShaderPrecompileStamp(
         uamIdentity, fastMath, romfsSize, codeSize);
     const uint32_t minCompatibleRecipe =
-        StarboardCtr::GetTitleHooks().Identity.MinCompatibleShaderRecipeVersion;
+        StarboardCtr::GetTitleIdentity().MinCompatibleShaderRecipeVersion;
 
     // Fast path: stamp matches (or is within the title's compatible recipe range)
     // and pack file exists with a valid DKP1 header.

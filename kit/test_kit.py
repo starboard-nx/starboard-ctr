@@ -166,6 +166,7 @@ class TitleIdentityBoundaryTests(unittest.TestCase):
     # before main() registers the hooks (#ifndef STARBOARD_SWITCH_ROOT_DIR
     # fallbacks and the deko3d default root), and SM3DL's save-folder guard.
     ALLOWED = {
+        "tools/sm3dl/native_game_runtime/starboard_title_identity.h",
         "tools/sm3dl/native_game_runtime/starboard_title_hooks.h",
         "tools/sm3dl/native_game_runtime/sm3dl_title_hooks.h",
         "tools/sm3dl/native_game_runtime/sm3dl_native_a32_ctr_save_safety.h",

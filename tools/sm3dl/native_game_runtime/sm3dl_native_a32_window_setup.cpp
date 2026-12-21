@@ -1068,6 +1068,25 @@ void NativeA32WindowSession::Setup() {
       composer.SetDebug(singleScreenDebug);
       composer.SetDebugUpperLayer(singleScreenDebugUpper);
       composer.SetDropRightEye(dropRightEye);
+      {
+        std::string dumpSpec;
+        std::string dumpOutPath;
+#if defined(__SWITCH__)
+        if (std::ifstream dumpIn = OpenSwitchBootConfig("dump_ui_draws"); dumpIn) {
+          std::getline(dumpIn, dumpSpec);
+        }
+        dumpOutPath = titleHooks.Identity.SwitchLogPath("ui_draws.jsonl");
+#else
+        if (const char* envSpec = std::getenv("STARBOARD_DUMP_UI_DRAWS")) {
+          dumpSpec = envSpec;
+          dumpOutPath = "ui_draws.jsonl";
+        }
+#endif
+        if (!dumpSpec.empty() && composer.ConfigureUiDrawDump(dumpSpec, dumpOutPath)) {
+          std::fprintf(stderr, "STARBOARD_UI_DRAW_DUMP spec=%s out=%s\n",
+                       dumpSpec.c_str(), dumpOutPath.c_str());
+        }
+      }
       if (Sm3dlNativeGame::CtrSingleScreenScene forcedScene{};
           Sm3dlNativeGame::ParseCtrSingleScreenScene(forcedSceneName, forcedScene)) {
         composer.SetForcedScene(forcedScene);

@@ -13,7 +13,7 @@
 #include "ship/Context.h"
 
 #include "sm3dl_native_frame_rate.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 namespace {
 
@@ -110,7 +110,7 @@ void PrintSm3dlNativeGameUsage() {
 
 bool ParseSm3dlNativeGameArgs(int argc, char** argv, Sm3dlNativeGameLaunch& launch) {
     // Default window title and identity from registered Starboard title hooks.
-    const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+    const auto& titleId = StarboardCtr::GetTitleIdentity();
     launch.Host.ApplicationName = std::string(titleId.DisplayName);
     launch.Host.ApplicationId = std::string(titleId.AppId);
     launch.Host.ConfigurationPath = std::string(titleId.ConfigFilename);
