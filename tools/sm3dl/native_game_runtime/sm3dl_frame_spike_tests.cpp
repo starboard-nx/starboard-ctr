@@ -151,9 +151,21 @@ void TestVsyncModelPreservesLockAcrossQuietGap() {
           "quiet gap must keep learned period");
   Require(postGap.LastVsyncNs == afterGap,
           "quiet gap must re-anchor phase to fresh vsync");
-  // Genuine mode-change phase jump immediately afterward still resets.
+  // A single isolated outlier sample while locked must NOT discard a valid
+  // lock (which would drop vsync_clock=0 for 30+ seconds).
   Require(filter.Observe(afterGap + static_cast<int64_t>(1.5 * kDisplayNs), 2.2),
-          "mode-change sample accepted");
+          "single outlier sample accepted");
+  const auto afterSingleOutlier = filter.Snapshot();
+  Require(afterSingleOutlier.Resets == 0U && afterSingleOutlier.Valid,
+          "single outlier residual must preserve vsync lock");
+  // An in-band sample clears the outlier streak.
+  Require(filter.Observe(afterGap + static_cast<int64_t>(2.0 * kDisplayNs), 2.2),
+          "in-band sample clears outlier streak");
+  // Genuine mode-change phase jump (3 consecutive out-of-band samples) resets.
+  for (int k = 0; k < 3; ++k) {
+    Require(filter.Observe(afterGap + static_cast<int64_t>((3.5 + k) * kDisplayNs), 2.2),
+            "mode-change sample accepted");
+  }
   const auto afterModeChange = filter.Snapshot();
   Require(afterModeChange.Resets == 1U && !afterModeChange.Valid,
           "genuine half-period phase jump must still reset lock");
@@ -180,6 +192,27 @@ void TestSnapDeadlineToNextVsync() {
               "following snapped deadline must advance by one full period");
     }
   }
+}
+
+void TestSlewDeadlineToVsync() {
+  const double p = kDisplayNs;
+  const int64_t base = 5'000'000'000LL;
+  // A +7.9 ms mid-gameplay phase shift must slew by at most 150 us per frame,
+  // never creating a >17.0 ms hitch, and converge onto the exact vsync grid.
+  int64_t deadline = base + static_cast<int64_t>(std::llround(p));
+  const int64_t shiftedVsync = base + 7'900'000LL;
+  for (int step = 0; step < 60; ++step) {
+    const int64_t unadjusted = deadline + static_cast<int64_t>(std::llround(p));
+    const int64_t slewed = SlewDeadlineToVsync(unadjusted, shiftedVsync, p, 0.0,
+                                               kDefaultMaxVsyncPhaseSlewNs);
+    const int64_t correction = std::llabs(slewed - unadjusted);
+    Require(correction <= kDefaultMaxVsyncPhaseSlewNs,
+            "SlewDeadlineToVsync must cap per-frame phase correction to 150 us");
+    deadline = slewed;
+  }
+  const int64_t exactGrid = SnapDeadlineToVsync(deadline, shiftedVsync, p, 0.0);
+  Require(std::llabs(deadline - exactGrid) <= 2,
+          "SlewDeadlineToVsync must converge smoothly within 60 frames");
 }
 
 void TestSnap() {
@@ -681,6 +714,7 @@ int main(int argc, char **argv) {
   Require(gAcquireVsyncClock.load() == nullptr,
           "destructor releases the fallback pointer");
   TestSnap();
+  TestSlewDeadlineToVsync();
   TestSnapDeadlineToNextVsync();
   TestShouldDrainFullSwapchainOnLock();
   TestRefreshCounterVsync();

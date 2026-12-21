@@ -274,6 +274,11 @@ struct NativeA32CtrHostConfig {
     // GX requests run by a worker thread (sm3dl_native_pica_gx_worker.h);
     // null: every request runs inside the guest's call.
     NativeA32CtrPicaAsync* PicaAsync = nullptr;
+    // Hold async GX submission on TextureCopy only when raw texture copies
+    // register deferred RAM writebacks into guest memory. Backends that keep
+    // raw copies GPU-resident without guest readbacks (deko3d) never install
+    // deferred guest-RAM ranges and need no 30-refresh synchronous hold.
+    bool HoldPicaAsyncOnTextureCopy = true;
     NativeA32CtrPicaBridge* PicaBridge = nullptr;
     const Sm3dlPicaCompositionDomain* PicaCompositionDomain = nullptr;
     Sm3dlPicaCommandListCompositionProvider* PicaCompositionProvider = nullptr;
@@ -339,6 +344,9 @@ struct NativeA32CtrHostConfig {
     // Make the session's verified save backup when the save archive opens
     // (or via PrepareSessionSaveBackup), instead of inside the first write (B35).
     bool BackupSaveDataOnOpen = false;
+    // Commit RAM-buffered save transactions on a serialized background service
+    // thread while keeping mRamCache authoritative (zero live-frame SD stalls).
+    bool AsyncSaveCommits = false;
 };
 
 // SVC trace rules from text: one rule per line or comma, blanks and '#'
@@ -370,6 +378,9 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     static constexpr uint64_t HidGyroscopeUpdateTicks = 268111856ULL / 101ULL;
 
     explicit NativeA32CtrHostServices(NativeA32CtrHostConfig config = {});
+    void SetHoldPicaAsyncOnTextureCopy(bool hold) noexcept {
+        mConfig.HoldPicaAsyncOnTextureCopy = hold;
+    }
     // Optional interactive software keyboard handler (e.g. native Switch swkbd).
     // When unset or returning Handled == false, falls back to kDefaultConsoleUsername.
     void SetSoftwareKeyboardHandler(CtrSoftwareKeyboardHandler handler) {

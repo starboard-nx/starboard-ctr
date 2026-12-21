@@ -1043,6 +1043,52 @@ int main() {
     Require(splitBackend.GuestCopyCompletions == 1U &&
                 splitScheduler.Stats().DuplicateDrawAttempts == 0U,
             "visual replay duplicated native execution side effects");
+
+    // Deferred GPU-resident raw copy completion (skipNativeReplay / deko3d):
+    // discharging PPF without a synchronous DependencyFlush must clear
+    // HasPendingRawCopyCompletion() while leaving DependencyExecutedThroughDraw
+    // unset so the complete frame (draws before copy + copy + draws after copy)
+    // executes once in the presentation namespace.
+    Sm3dlNativeGame::Sm3dlPicaPresentationScheduler deferredScheduler;
+    RecordingBackend deferredBackend;
+    deferredScheduler.BeginPresentation(201U);
+    deferredScheduler.Capture(firstPlan);
+    auto deferredCopy = copy;
+    deferredCopy.CompletionId = 61U;
+    deferredCopy.AfterDrawSubmissionId = firstPlan.SubmissionId;
+    deferredCopy.SignalInterrupt = true;
+    deferredScheduler.Capture(deferredCopy);
+    Require(deferredScheduler.HasPendingRawCopyCompletion() &&
+                deferredScheduler.ViewDependencyWork(dependencySample) &&
+                dependencySample.DisplayTransfers.size() == 1U,
+            "deferred raw copy should surface pending dependency work");
+    deferredScheduler.CompleteDeferredDependencyWork();
+    Require(!deferredScheduler.HasPendingRawCopyCompletion() &&
+                !deferredScheduler.ViewDependencyWork(dependencySample),
+            "CompleteDeferredDependencyWork must discharge PPF obligation");
+    deferredScheduler.Capture(secondPlan);
+    auto deferredTop = topTransfer;
+    deferredTop.CompletionId = 62U;
+    deferredScheduler.Capture(deferredTop);
+    auto deferredFrame = deferredScheduler.FinishFrame(deferredTop);
+    Require(deferredFrame &&
+                !deferredFrame->DependencyExecutedThroughDraw.has_value() &&
+                deferredFrame->DependencyExecutedTransfers == 0U &&
+                deferredFrame->Draws.size() == 2U,
+            "CompleteDeferredDependencyWork must not mark prefix executed on GPU");
+    Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample deferredPresentation;
+    Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                *deferredFrame, deferredPresentation, true) &&
+                deferredPresentation.Draws.size() == 2U &&
+                deferredPresentation.DisplayTransfers.size() == 2U,
+            "presentation view with skipCompletedDependencies must keep full frame");
+    Require(deferredScheduler.Execute(deferredBackend, deferredPresentation, 2U,
+                Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                true, &error), error);
+    Require(deferredBackend.GuestCopyCompletions == 0U &&
+                deferredScheduler.HasSnapshot(deferredCopy, 2U) &&
+                deferredScheduler.Stats().DuplicateDrawAttempts == 0U,
+            "single-pass presentation must capture raw copy in ns 2 without duplicate PPF");
     {
         // The guest ran one frame ahead and issued a raw copy in that next
         // frame: its dependency flush executed both frames' work up to the

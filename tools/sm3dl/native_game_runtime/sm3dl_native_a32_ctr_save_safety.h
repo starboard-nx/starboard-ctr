@@ -34,7 +34,9 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -44,6 +46,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace Sm3dlNativeGame {
@@ -232,6 +235,19 @@ class CtrSaveJournal {
                                 std::span<const uint8_t> chunk);
 
     explicit CtrSaveJournal(std::filesystem::path saveDirectory);
+    ~CtrSaveJournal();
+
+    // When enabled, Flush/Close/CommitAll of RAM-buffered transactions hand off
+    // the verified backup + atomic .tmp -> .new -> final disk swap to a
+    // serialized background service thread while keeping the latest bytes pinned
+    // in mRamCache (eliminating 50+ ms microSD save stalls on the game thread).
+    // Destructor, delete, format, spill, and savestate snapshot/restore drain
+    // all queued commits before touching disk.
+    void SetAsyncBufferedCommit(bool enabled) noexcept;
+    [[nodiscard]] bool AsyncBufferedCommitEnabled() const noexcept {
+        return mAsyncBufferedCommit.load(std::memory_order_acquire);
+    }
+    void DrainAsyncCommits() noexcept;
 
     const std::filesystem::path& Directory() const noexcept { return mDirectory; }
     // Is file a save file (and not from extdata/RomFS)?
@@ -329,8 +345,19 @@ class CtrSaveJournal {
     struct CachedFile {
         std::vector<uint8_t> Bytes;
         uint64_t LastAccess = 0U;
+        uint64_t AsyncCommitSeq = 0U;
         bool Dirty = false;
+        bool PinnedForAsync = false;
     };
+    struct AsyncCommitJob {
+        std::string Key;
+        std::filesystem::path File;
+        std::vector<uint8_t> Bytes;
+        uint64_t Seq = 0U;
+    };
+    void StopAsyncCommitWorker() noexcept;
+    void AsyncCommitWorkerLoop();
+    void ExecuteAsyncBufferedCommit(const AsyncCommitJob& job);
     std::string Key(const std::filesystem::path& file) const;
     std::filesystem::path DiskCommittedPathLocked(const std::filesystem::path& file) const;
     void EraseCacheEntryLocked(std::map<std::string, CachedFile>::iterator it);
@@ -365,6 +392,20 @@ class CtrSaveJournal {
     std::atomic<bool> mSessionBackupPrepared{false};
     std::filesystem::path mPreparedSaveRoot;
     std::atomic<uint64_t> mSessionBackupScans{0U};
+
+    // Background commit queue for RAM-buffered transactions. Lock ordering:
+    // mMutex -> mAsyncMutex (never reversed); DrainAsyncCommits() is always
+    // called without mMutex held.
+    std::atomic<bool> mAsyncBufferedCommit{false};
+    std::atomic<uint32_t> mAsyncPendingCount{0U};
+    uint64_t mAsyncSeq = 0U;
+    std::mutex mAsyncMutex;
+    std::condition_variable mAsyncCv;
+    std::condition_variable mAsyncDoneCv;
+    std::deque<AsyncCommitJob> mAsyncQueue;
+    bool mAsyncBusy = false;
+    bool mAsyncStop = false;
+    std::thread mAsyncThread;
 };
 
 } // namespace Sm3dlNativeGame

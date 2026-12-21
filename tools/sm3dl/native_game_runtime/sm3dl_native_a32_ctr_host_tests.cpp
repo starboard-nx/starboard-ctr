@@ -3263,6 +3263,38 @@ void TestRomFsCoalescedBlockReadsAndZeroCopy() {
                     std::equal(tailBuf.begin(), tailBuf.end(), image.begin() + tailOff),
                 "read up to exact partial-block EOF failed");
 
+        // Multi-stream sequential tracking + proactive sequential prefetch:
+        // interleaving a second stream must not break stream 1's sequential
+        // detection, and approaching the uncached frontier must plan one
+        // deduplicated prefetch range ahead of the miss.
+        CtrRomFsBlockCache prefetchCache(romfsPath);
+        std::vector<uint8_t> s1a(32U * 1024U), s1b(32U * 1024U), s2(8U * 1024U);
+        Require(prefetchCache.Read(0U, s1a), "stream 1 initial read failed");
+        Require(prefetchCache.Read(7U * CtrRomFsBlockCache::kBlockBytes, s2),
+                "interleaved stream 2 read failed");
+        Require(prefetchCache.Read(32U * 1024U, s1b),
+                "stream 1 sequential continuation after interleaved stream 2 failed");
+        uint64_t pfOff = 0U;
+        size_t pfSize = 0U;
+        Require(prefetchCache.PlanSequentialPrefetch(64U * 1024U, pfOff, pfSize) &&
+                    pfOff == CtrRomFsBlockCache::kBlockBytes &&
+                    pfSize == CtrRomFsBlockCache::kPrefetchRunBlocks * CtrRomFsBlockCache::kBlockBytes,
+                "proactive sequential prefetch did not plan next uncached blocks");
+        Require(!prefetchCache.PlanSequentialPrefetch(64U * 1024U, pfOff, pfSize),
+                "duplicate sequential prefetch for same start block was not deduplicated");
+        auto pfCachePtr = std::make_shared<CtrRomFsBlockCache>(romfsPath);
+        Require(pfCachePtr->Read(0U, s1a) && pfCachePtr->Read(32U * 1024U, s1b),
+                "worker prefetch fixture reads failed");
+        Require(pfCachePtr->PlanSequentialPrefetch(64U * 1024U, pfOff, pfSize),
+                "worker prefetch fixture did not plan prefetch");
+        {
+            CtrRomFsWarmWorker warmWorker;
+            warmWorker.SubmitPrefetch(pfCachePtr, pfOff, pfSize);
+            warmWorker.Drain();
+        }
+        Require(!pfCachePtr->NeedsWarm(pfOff, pfSize),
+                "SubmitPrefetch did not populate upcoming sequential blocks in RAM");
+
         // Past-EOF non-zero read must fail cleanly; zero-length reads at/past EOF succeed.
         std::array<uint8_t, 16> oobBuf{};
         Require(!cache.Read(kTotalSize - 4U, oobBuf),

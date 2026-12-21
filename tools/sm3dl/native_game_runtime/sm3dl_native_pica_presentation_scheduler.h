@@ -116,6 +116,10 @@ public:
   // GPU completion may precede scanout. Retain the native prefix in the complete
   // frame rather than consuming the only interpolation source.
   bool ViewDependencyWork(Sm3dlPicaVisualFrameViewSample& output);
+  // Discharges pending raw-copy PPF obligations without rendering a separate
+  // native-namespace dependency prefix (used when raw copies stay GPU-resident
+  // in the presentation namespace and guest memory never observes readbacks).
+  void CompleteDeferredDependencyWork();
 
   void BeginPresentation(uint64_t presentationSerial);
 

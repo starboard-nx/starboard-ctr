@@ -59,6 +59,7 @@ class VsyncClockModel {
 public:
   static constexpr uint32_t kMinimumSamples = 30U;
   static constexpr uint32_t kWindow = 1200U; // ~20 s: restarts the regression
+  static constexpr uint32_t kOutlierResetStreak = 3U;
 
   explicit VsyncClockModel(double nominalPeriodNs = 1.0e9 / 60.0)
       : mNominalNs(nominalPeriodNs), mPeriodNs(nominalPeriodNs) {}
@@ -89,6 +90,7 @@ public:
         mFitT0 = vsyncNs;
         mSx = mSy = mSxx = mSxy = 0.0;
         mN = 0U;
+        mOutlierStreak = 0U;
         return;
       }
       ++mResets;
@@ -96,10 +98,16 @@ public:
       return;
     }
     if (std::abs(residual) > 0.25 * mPeriodNs) {
+      if (mValid && ++mOutlierStreak < kOutlierResetStreak) {
+        // Reject isolated transient outlier acquires/wakeups while locked so
+        // a single hitch does not discard a valid vsync lock for 30+ seconds.
+        return;
+      }
       ++mResets;
       Restart(vsyncNs);
       return;
     }
+    mOutlierStreak = 0U;
     mIndex += static_cast<int64_t>(steps);
     const double base = static_cast<double>(mPhaseNs) + steps * mPeriodNs;
     mPhaseNs = static_cast<int64_t>(std::llround(
@@ -137,6 +145,7 @@ public:
     mFitT0 = 0;
     mSx = mSy = mSxx = mSxy = 0.0;
     mN = 0U;
+    mOutlierStreak = 0U;
     mPeriodNs = mNominalNs;
     ++mResets;
   }
@@ -161,6 +170,7 @@ private:
     mFitT0 = vsyncNs;
     mSx = mSy = mSxx = mSxy = 0.0;
     mN = 0U;
+    mOutlierStreak = 0U;
     mPeriodNs = mNominalNs;
   }
 
@@ -174,6 +184,7 @@ private:
   int64_t mFitT0 = 0;
   double mSx = 0.0, mSy = 0.0, mSxx = 0.0, mSxy = 0.0;
   uint32_t mN = 0U;
+  uint32_t mOutlierStreak = 0U;
   uint64_t mVsyncs = 0U;
   uint64_t mResets = 0U;
 };
@@ -188,6 +199,24 @@ private:
   const double delta = static_cast<double>(deadlineNs - lastVsyncNs) - offsetNs;
   const double k = std::round(delta / periodNs);
   return lastVsyncNs + static_cast<int64_t>(std::llround(offsetNs + k * periodNs));
+}
+
+// Per-frame phase slew cap (150 us = 0.15 ms): outpaces 0.2% panel clock drift
+// (~33 us/frame) by 4.5x while guaranteeing a phase shift or vsync re-lock
+// never injects a multi-millisecond single-frame hitch (stage=pacer refreshes=2).
+inline constexpr int64_t kDefaultMaxVsyncPhaseSlewNs = 150'000;
+
+[[nodiscard]] inline int64_t SlewDeadlineToVsync(
+    int64_t deadlineNs, int64_t lastVsyncNs, double periodNs, double offsetNs,
+    int64_t maxSlewNs = kDefaultMaxVsyncPhaseSlewNs) noexcept {
+  if (!(periodNs > 0.0)) return deadlineNs;
+  const int64_t targetNs =
+      SnapDeadlineToVsync(deadlineNs, lastVsyncNs, periodNs, offsetNs);
+  if (maxSlewNs <= 0) return targetNs;
+  const int64_t deltaNs = targetNs - deadlineNs;
+  if (deltaNs > maxSlewNs) return deadlineNs + maxSlewNs;
+  if (deltaNs < -maxSlewNs) return deadlineNs - maxSlewNs;
+  return targetNs;
 }
 
 // Earliest vsync grid point (lastVsync + k*period + offset) at or after nowNs.

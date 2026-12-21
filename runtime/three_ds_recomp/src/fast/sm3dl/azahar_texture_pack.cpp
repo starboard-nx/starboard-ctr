@@ -3377,11 +3377,11 @@ class AzaharTexturePackRuntime::Impl {
     }
 #if defined(__SWITCH__)
     void DecodeWorkerMain() {
-        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
-        // Dedicated secondary decode core (core 2) for parallel PNG/mipmap
-        // prewarming and streaming without contending with core 0.
-        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x6);
-        bool priorityBoosted = false;
+        int currentPriority = ResolveSwitchTexturePackWorkerPriority(false);
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, currentPriority);
+        // Prefer core 1 (mask 1|2) away from the pinned render thread on core 2
+        // and core 0 (game), and never raise priority to or above Render (0x2D).
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
         for (;;) {
             LoadJob load;
             {
@@ -3410,13 +3410,10 @@ class AzaharTexturePackRuntime::Impl {
             const bool bootActive =
                 mBootPrewarmTotal.load(std::memory_order_acquire) >
                 mBootPrewarmDone.load(std::memory_order_acquire);
-            const bool wantBoost =
-                bootActive ||
-                mSyncWaiters.load(std::memory_order_acquire) > 0U ||
-                mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
-            if (wantBoost != priorityBoosted) {
-                (void)svcSetThreadPriority(CUR_THREAD_HANDLE, wantBoost ? 0x2C : 0x3B);
-                priorityBoosted = wantBoost;
+            const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootActive);
+            if (targetPriority != currentPriority) {
+                (void)svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
+                currentPriority = targetPriority;
             }
             Load(load);
         }
@@ -3424,11 +3421,11 @@ class AzaharTexturePackRuntime::Impl {
 #endif
     void WorkerMain() {
 #if defined(__SWITCH__)
-        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+        int currentPriority = ResolveSwitchTexturePackWorkerPriority(false);
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, currentPriority);
         // Stay off core 0 so the game thread (0x2C) cannot preempt this worker
         // while it holds newlib's global malloc lock during PNG/BC3 decoding.
         (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
-        bool priorityBoosted = false;
 #endif
         for (;;) {
             LoadJob load;
@@ -3516,13 +3513,10 @@ class AzaharTexturePackRuntime::Impl {
                     mBootPrewarmPendingIndex.load(std::memory_order_acquire) ||
                     mBootPrewarmTotal.load(std::memory_order_acquire) >
                         mBootPrewarmDone.load(std::memory_order_acquire);
-                const bool wantBoost =
-                    bootActive ||
-                    mSyncWaiters.load(std::memory_order_acquire) > 0U ||
-                    mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
-                if (wantBoost != priorityBoosted) {
-                    (void)svcSetThreadPriority(CUR_THREAD_HANDLE, wantBoost ? 0x2C : 0x3B);
-                    priorityBoosted = wantBoost;
+                const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootActive);
+                if (targetPriority != currentPriority) {
+                    (void)svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
+                    currentPriority = targetPriority;
                 }
             }
 #endif

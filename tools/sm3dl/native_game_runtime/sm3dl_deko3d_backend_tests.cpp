@@ -904,12 +904,15 @@ void TestTransferAndScanout() {
   Fast::Deko3d::SetTexturePackDetected(false);
   Require(!Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(false) clears installed pack flag");
   Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost defaults to off");
+  Require(Fast::Deko3d::kLiveFrameSyncPackWaitBudgetMs == 0U, "live frames never block on texture-pack waits");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 2U, "normal pack resolves/frame is 2");
-  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (4ULL << 20), "normal replacement bytes/frame is 4 MiB");
+  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (2ULL << 20), "normal replacement bytes/frame is 2 MiB");
+  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'000'000ULL, "normal replacement time budget is 2 ms");
   Fast::Deko3d::SetTexturePackLivePreviewBoost(true);
   Require(Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns on");
-  Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 32U, "boosted pack resolves/frame is 32");
-  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (32ULL << 20), "boosted replacement bytes/frame is 32 MiB");
+  Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 16U, "boosted pack resolves/frame is 16");
+  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (8ULL << 20), "boosted replacement bytes/frame is 8 MiB");
+  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 5'000'000ULL, "boosted replacement time budget is 5 ms");
   Fast::Deko3d::SetTexturePackLivePreviewBoost(false);
   Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns off cleanly");
   // Padded 256x416 transfer cropped to (0, 16, 240, 400) at 4x scale (1024x1664).
@@ -1932,11 +1935,21 @@ void TestCompactMipPlanAndLargeStagingPool() {
   Require(AllowsLargeTextureUpload(0U, 10ULL << 20, 4ULL << 20), "first upload on empty frame always proceeds");
   Require(AllowsLargeTextureUpload(2ULL << 20, 2ULL << 20, 4ULL << 20), "combined upload within budget proceeds");
   Require(!AllowsLargeTextureUpload(2ULL << 20, 3ULL << 20, 4ULL << 20), "combined upload over budget defers");
+  Require(AllowsReplacementTextureUpload(0U, 16ULL << 20, 2ULL << 20, 0U, 2'000'000ULL),
+          "first replacement upload on empty frame always proceeds");
+  Require(AllowsReplacementTextureUpload(1ULL << 20, 1ULL << 20, 2ULL << 20, 1'000'000ULL, 2'000'000ULL),
+          "replacement upload within byte and time budgets proceeds");
+  Require(!AllowsReplacementTextureUpload(1ULL << 20, 1ULL << 20, 2ULL << 20, 2'000'000ULL, 2'000'000ULL),
+          "replacement upload defers once per-frame time budget is exhausted");
+  Require(!AllowsReplacementTextureUpload(1ULL << 20, 2ULL << 20, 2ULL << 20, 500'000ULL, 2'000'000ULL),
+          "replacement upload defers once per-frame byte budget is exhausted");
 
   Require(RoundLargeStagingAllocationBytes(3U << 20) == (4U << 20), "3 MiB rounds to 4 MiB tier");
   Require(RoundLargeStagingAllocationBytes(5U << 20) == (6U << 20), "5 MiB rounds to 6 MiB tier");
   Require(RoundLargeStagingAllocationBytes(10U << 20) == (12U << 20), "10 MiB rounds to 12 MiB tier");
-  Require(RoundLargeStagingAllocationBytes(16U << 20) == (16U << 20), "above 12 MiB preserves aligned size");
+  Require(RoundLargeStagingAllocationBytes(16U << 20) == (16U << 20), "16 MiB hits 16 MiB tier");
+  Require(RoundLargeStagingAllocationBytes(20U << 20) == (24U << 20), "20 MiB rounds to 24 MiB tier for 4K mips");
+  Require(RoundLargeStagingAllocationBytes(28U << 20) == (28U << 20), "above 24 MiB preserves aligned size");
 
   const std::array<PicaLargeStagingSlotMeta, 2> slots{{
       {6U << 20, 100U},

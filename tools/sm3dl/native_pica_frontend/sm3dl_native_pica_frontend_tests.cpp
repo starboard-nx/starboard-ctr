@@ -2373,6 +2373,44 @@ int main(int argc, char** argv) {
                 "distinct structural parametric variants must not alias templates");
     }
 
+    // Reachable-only vertex shader state key: modifying unrelated words/swizzles
+    // in PICA's shared 512-word program RAM must preserve StateKey, while changing
+    // any reachable instruction or referenced swizzle must alter StateKey.
+    {
+        auto pkt = std::make_unique<Sm3dlPicaDrawPacket>();
+        pkt->VertexShader.ProgramWordCount = 32U;
+        pkt->VertexShader.SwizzleWordCount = 16U;
+        pkt->Registers[0x2BAU] = 4U; // mainOffset = 4
+        // pc=4: MOV o0, v0 using swizzle 2 (opcode 0x13, dest=0, src1=0, desc=2)
+        const uint32_t movInstr = (0x13U << 26U) | (0U << 21U) | (0U << 12U) | 2U;
+        const uint32_t endInstr = (0x22U << 26U);
+        pkt->VertexShader.Program[4U] = movInstr;
+        pkt->VertexShader.Program[5U] = endInstr;
+        pkt->VertexShader.Swizzles[2U] = 0x000001B0U;
+        const uint64_t baseKey = ComputeSm3dlPicaVertexShaderStateKey(*pkt);
+
+        // Mutate unreachable instructions and unreferenced swizzles: key must stay identical.
+        pkt->VertexShader.Program[0U] = 0x12345678U;
+        pkt->VertexShader.Program[12U] = 0xDEADBEEFU;
+        pkt->VertexShader.Swizzles[0U] = 0x00001234U;
+        pkt->VertexShader.Swizzles[9U] = 0x00005678U;
+        Require(ComputeSm3dlPicaVertexShaderStateKey(*pkt) == baseKey,
+                "unreachable program/swizzle slots must not invalidate vertex shader StateKey");
+
+        // Mutate referenced swizzle: key must change.
+        pkt->VertexShader.Swizzles[2U] = 0x000001B1U;
+        Require(ComputeSm3dlPicaVertexShaderStateKey(*pkt) != baseKey,
+                "referenced swizzle change must invalidate vertex shader StateKey");
+        pkt->VertexShader.Swizzles[2U] = 0x000001B0U;
+        Require(ComputeSm3dlPicaVertexShaderStateKey(*pkt) == baseKey,
+                "restored swizzle must restore vertex shader StateKey");
+
+        // Mutate reachable instruction: key must change.
+        pkt->VertexShader.Program[4U] = movInstr | (1U << 12U);
+        Require(ComputeSm3dlPicaVertexShaderStateKey(*pkt) != baseKey,
+                "reachable instruction change must invalidate vertex shader StateKey");
+    }
+
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";
     return 0;
 }

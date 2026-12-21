@@ -1185,10 +1185,138 @@ std::optional<Fast::Renderer3ds::PicaVertexSurfaceLayout> DecodeCmbSurface(
 uint64_t ComputeSm3dlPicaVertexShaderStateKey(
     const Sm3dlPicaDrawPacket& packet) {
     constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
-    uint64_t key = HashWords(kFnvOffset, packet.VertexShader.Program.data(),
-                             packet.VertexShader.ProgramWordCount);
-    key = HashWords(key, packet.VertexShader.Swizzles.data(),
-                    packet.VertexShader.SwizzleWordCount);
+    const size_t progWords = packet.VertexShader.ProgramWordCount;
+    const size_t swizWords = packet.VertexShader.SwizzleWordCount;
+    const uint32_t mainOffset = packet.Registers[0x2BAU] & 0xFFFU;
+    uint64_t key = kFnvOffset;
+    // Hash only the instructions and swizzle descriptors reachable from
+    // VertexMainOffset when the entrypoint is valid. PICA program RAM holds
+    // multiple vertex shaders simultaneously; hashing unreachable slots caused
+    // full vertex shader cache invalidation storms (20-38 ms shgen_ms) when a
+    // game uploaded a new shader into an unrelated region of program memory.
+    if (progWords > 0U && progWords <= 512U && mainOffset < progWords) {
+        std::array<uint16_t, 512> maxLimit{};
+        std::array<uint64_t, 8> visitedBits{};
+        std::array<uint64_t, 2> swizzleBits{};
+        struct Range {
+            uint16_t Start;
+            uint16_t Limit;
+        };
+        std::array<Range, 256> stack{};
+        size_t sp = 0U;
+        const auto pushRange = [&](size_t start, size_t limit) noexcept {
+            if (start >= progWords) return;
+            const size_t clampedLimit = std::min(limit, progWords);
+            if (start >= clampedLimit) return;
+            if (maxLimit[start] >= clampedLimit) return;
+            if (sp < stack.size()) {
+                stack[sp++] = {static_cast<uint16_t>(start),
+                               static_cast<uint16_t>(clampedLimit)};
+            }
+        };
+        pushRange(mainOffset, progWords);
+        bool stackOverflow = false;
+        while (sp > 0U) {
+            const Range range = stack[--sp];
+            for (size_t pc = range.Start; pc < range.Limit; ++pc) {
+                if (maxLimit[pc] >= range.Limit) break;
+                maxLimit[pc] = range.Limit;
+                visitedBits[pc >> 6U] |= 1ULL << (pc & 63U);
+                const nihstro::Instruction instr{packet.VertexShader.Program[pc]};
+                const auto opcode = instr.opcode.Value();
+                const auto& info = opcode.GetInfo();
+                if (info.type == nihstro::OpCode::Type::Arithmetic) {
+                    const size_t swiz = instr.common.operand_desc_id.Value();
+                    if (swiz < swizWords && swiz < 128U) {
+                        swizzleBits[swiz >> 6U] |= 1ULL << (swiz & 63U);
+                    }
+                } else if (info.type == nihstro::OpCode::Type::MultiplyAdd) {
+                    const size_t swiz = instr.mad.operand_desc_id.Value();
+                    if (swiz < swizWords && swiz < 128U) {
+                        swizzleBits[swiz >> 6U] |= 1ULL << (swiz & 63U);
+                    }
+                }
+                const auto id = opcode.EffectiveOpCode();
+                if (id == nihstro::OpCode::Id::END) {
+                    break;
+                }
+                if (id == nihstro::OpCode::Id::JMPC ||
+                    id == nihstro::OpCode::Id::JMPU) {
+                    if (sp + 1U >= stack.size()) {
+                        stackOverflow = true;
+                        break;
+                    }
+                    pushRange(instr.flow_control.dest_offset.Value(), range.Limit);
+                } else if (id == nihstro::OpCode::Id::CALL ||
+                           id == nihstro::OpCode::Id::CALLC ||
+                           id == nihstro::OpCode::Id::CALLU) {
+                    if (sp + 1U >= stack.size()) {
+                        stackOverflow = true;
+                        break;
+                    }
+                    const size_t target = instr.flow_control.dest_offset.Value();
+                    const size_t count = instr.flow_control.num_instructions.Value();
+                    pushRange(target, target + count);
+                } else if (id == nihstro::OpCode::Id::LOOP) {
+                    if (sp + 2U >= stack.size()) {
+                        stackOverflow = true;
+                        break;
+                    }
+                    const size_t loopEnd =
+                        static_cast<size_t>(instr.flow_control.dest_offset.Value()) + 1U;
+                    pushRange(loopEnd, range.Limit);
+                    pushRange(pc + 1U, std::min(loopEnd, static_cast<size_t>(range.Limit)));
+                    break;
+                } else if (id == nihstro::OpCode::Id::IFU ||
+                           id == nihstro::OpCode::Id::IFC) {
+                    if (sp + 2U >= stack.size()) {
+                        stackOverflow = true;
+                        break;
+                    }
+                    const size_t elseStart = instr.flow_control.dest_offset.Value();
+                    const size_t elseCount = instr.flow_control.num_instructions.Value();
+                    const size_t afterElse = elseStart + elseCount;
+                    pushRange(afterElse, range.Limit);
+                    if (elseCount > 0U) {
+                        pushRange(elseStart, afterElse);
+                    }
+                    pushRange(pc + 1U, std::min(elseStart, static_cast<size_t>(range.Limit)));
+                    break;
+                }
+            }
+            if (stackOverflow) break;
+        }
+        if (!stackOverflow) {
+            constexpr uint32_t kReachableTag = 0x56535231U;
+            key = HashWords(key, &kReachableTag, 1U);
+            for (size_t wordIdx = 0U; wordIdx < visitedBits.size(); ++wordIdx) {
+                uint64_t bits = visitedBits[wordIdx];
+                while (bits != 0U) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                    bits &= bits - 1U;
+                    const uint32_t pc = static_cast<uint32_t>((wordIdx << 6U) | bit);
+                    const std::array<uint32_t, 2> pair{pc, packet.VertexShader.Program[pc]};
+                    key = HashWords(key, pair.data(), pair.size());
+                }
+            }
+            for (size_t wordIdx = 0U; wordIdx < swizzleBits.size(); ++wordIdx) {
+                uint64_t bits = swizzleBits[wordIdx];
+                while (bits != 0U) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                    bits &= bits - 1U;
+                    const uint32_t swiz = static_cast<uint32_t>((wordIdx << 6U) | bit);
+                    const std::array<uint32_t, 2> pair{swiz, packet.VertexShader.Swizzles[swiz]};
+                    key = HashWords(key, pair.data(), pair.size());
+                }
+            }
+        } else {
+            key = HashWords(kFnvOffset, packet.VertexShader.Program.data(), progWords);
+            key = HashWords(key, packet.VertexShader.Swizzles.data(), swizWords);
+        }
+    } else {
+        key = HashWords(kFnvOffset, packet.VertexShader.Program.data(), progWords);
+        key = HashWords(key, packet.VertexShader.Swizzles.data(), swizWords);
+    }
     const std::array<uint32_t, 11> interfaceWords{
         packet.Registers[0x4FU], packet.Registers[0x50U],
         packet.Registers[0x51U], packet.Registers[0x52U],
@@ -1312,7 +1440,7 @@ bool GenerateSm3dlPicaVertexShader(
     const Sm3dlPicaDrawPacket& packet,
     const Sm3dlPicaDecodedDrawState& state,
     Sm3dlPicaGeneratedVertexShader& shader, std::string* error,
-    bool requireTranslatedProgram) {
+    bool requireTranslatedProgram, bool buildTemporalSources) {
     shader.StateKey = 0U;
     shader.Source.clear();
     shader.SourceIdentity = {};
@@ -1554,18 +1682,20 @@ bool GenerateSm3dlPicaVertexShader(
         SetError(error, "generated PICA vertex hook layout is invalid");
         return false;
     }
-    const size_t registerStateEnd = hooks.Offset(
-        PicaVertexShaderHook::RegisterStateEnd);
-    const size_t mainBodyBegin = hooks.Offset(
-        PicaVertexShaderHook::MainBodyBegin);
-    const size_t mainBodyEnd = hooks.Offset(
-        PicaVertexShaderHook::MainBodyEnd);
-    temporalProgram->PreviousRegisterState = PreviousScopedSource(
-        sourceView.substr(registerStateBegin,
-                          registerStateEnd - registerStateBegin));
-    temporalProgram->PreviousMainBody = PreviousScopedSource(
-        sourceView.substr(mainBodyBegin,
-                          mainBodyEnd - mainBodyBegin));
+    if (buildTemporalSources) {
+        const size_t registerStateEnd = hooks.Offset(
+            PicaVertexShaderHook::RegisterStateEnd);
+        const size_t mainBodyBegin = hooks.Offset(
+            PicaVertexShaderHook::MainBodyBegin);
+        const size_t mainBodyEnd = hooks.Offset(
+            PicaVertexShaderHook::MainBodyEnd);
+        temporalProgram->PreviousRegisterState = PreviousScopedSource(
+            sourceView.substr(registerStateBegin,
+                              registerStateEnd - registerStateBegin));
+        temporalProgram->PreviousMainBody = PreviousScopedSource(
+            sourceView.substr(mainBodyBegin,
+                              mainBodyEnd - mainBodyBegin));
+    }
     shader.TemporalProgram = std::move(temporalProgram);
     PopulateSm3dlPicaVertexUniformState(
         packet, shader.Uniforms, state.Framebuffer.Flipped ? 1 : 0);

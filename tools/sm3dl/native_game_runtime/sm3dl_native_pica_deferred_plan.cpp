@@ -411,11 +411,11 @@ class PredecodeRunner {
   private:
     void WorkerMain() {
 #if defined(__SWITCH__)
-        // Prefer core 1 (mask 1|2) below Render (0x2D), Game (0x2C), and Audio
-        // (0x2B) so texture bursts decode promptly in parallel with plan builds
-        // and rendering without preempting latency-critical threads.
+        // Prefer core 1 (mask 1|2) at service priority (0x3B), strictly below
+        // PicaPlan (0x2E), Render (0x2D), Game (0x2C), and Audio (0x2B), so
+        // background texture predecodes never preempt plan builds or rendering.
         (void)svcSetThreadCoreMask(threadGetCurHandle(), 1, 0x6U);
-        (void)svcSetThreadPriority(threadGetCurHandle(), kSwitchPicaPlanPriority);
+        (void)svcSetThreadPriority(threadGetCurHandle(), kSwitchServicePriority);
 #endif
         for (;;) {
             PredecodeJob job;
@@ -452,9 +452,9 @@ class PredecodeRunner {
 };
 
 // Maximum consecutive slots the worker builds per mBuildMutex acquisition when
-// no consumer thread is waiting. Cuts lock/clock overhead while yielding after
-// the in-flight draw whenever the render or guest thread wants mBuildMutex.
-constexpr size_t kWorkerChunkSize = 8U;
+// no consumer thread is waiting. Keeps lock hold time short so Render or Guest
+// never waits behind a long chunk of draws.
+constexpr size_t kWorkerChunkSize = 4U;
 
 } // namespace
 
@@ -522,13 +522,11 @@ bool Sm3dlPicaDeferredPlanBuilder::BuildSlotLockedUntimed(
 }
 
 void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
-    // Switch: place on the PicaPlan core mask, then match render priority
-    // (0x2D, still below game 0x2C and audio 0x2B) so texture predecode bursts
-    // during scene/intro loads are not starved behind PicaFrontend/Render.
+    // Switch: stay at PicaPlan priority (0x2E), strictly below Render (0x2D)
+    // and GxWorker (0x2D). Horizon does not time-slice at 0x2D, so matching
+    // Render priority on core 2 caused Render wakeups to stall behind plan
+    // chunks. Lower further to 0x3B while stealing background predecode work.
     PlaceSwitchThread(SwitchThreadRole::PicaPlan);
-#if defined(__SWITCH__)
-    (void)svcSetThreadPriority(threadGetCurHandle(), 0x2D);
-#endif
     // Retains vector capacity across batches so finished submissions and
     // predecode job lists avoid per-batch heap allocation/destruction on hot paths.
     std::vector<Sm3dlPicaDrawSubmission> discardSubmissions;
@@ -555,7 +553,7 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
 #if defined(__SWITCH__)
             if (!loweredForSteal) {
                 (void)svcSetThreadPriority(threadGetCurHandle(),
-                                           kSwitchPicaPlanPriority);
+                                           kSwitchServicePriority);
                 loweredForSteal = true;
             }
 #else
@@ -566,7 +564,7 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
 #if defined(__SWITCH__)
         if (loweredForSteal) {
             (void)svcSetThreadPriority(threadGetCurHandle(),
-                                       kSwitchRenderPriority);
+                                       kSwitchPicaPlanPriority);
         }
 #endif
         std::shared_ptr<Sm3dlPicaDeferredPlanBatch> batch;

@@ -146,6 +146,15 @@ void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
             return memory.WriteBytes(read.Address + static_cast<uint32_t>(dstOffset), chunk);
         },
         nullptr, &targetWriteFailed);
+    if (success && mConfig.AsyncBackgroundFileReads && read.Requested != 0U) {
+        uint64_t prefetchOffset = 0U;
+        size_t prefetchSize = 0U;
+        if (read.Backing->PlanSequentialPrefetch(
+                read.BackingOffset + read.Requested, prefetchOffset, prefetchSize)) {
+            if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+            mRomFsWarmWorker->SubmitPrefetch(read.Backing, prefetchOffset, prefetchSize);
+        }
+    }
     auto& hitchReads = GetHitchFileReadCounters();
     hitchReads.Calls.fetch_add(1U, std::memory_order_relaxed);
     hitchReads.Bytes.fetch_add(success ? read.Requested : 0U, std::memory_order_relaxed);
@@ -199,6 +208,7 @@ CtrSaveJournal* NativeA32CtrHostServices::SaveJournal() {
     const auto lexicalRoot = CtrLexicalDirectory(mConfig.SaveDataDirectory);
     if (!mSaveJournal || mSaveJournal->Directory() != lexicalRoot) {
         mSaveJournal = std::make_shared<CtrSaveJournal>(mConfig.SaveDataDirectory);
+        mSaveJournal->SetAsyncBufferedCommit(mConfig.AsyncSaveCommits);
         // First access to the save in this run (OpenArchive, OpenFile, I/O,
         // GetFormatInfo, savestate restore): finishes an interrupted swap
         // before any read.
@@ -573,6 +583,16 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 },
                 &opened, &targetWriteFailed);
             returned = success ? requested : 0U;
+            if (success && mConfig.AsyncBackgroundFileReads && requested != 0U) {
+                uint64_t prefetchOffset = 0U;
+                size_t prefetchSize = 0U;
+                if (file.RomFsBacking->PlanSequentialPrefetch(
+                        file.FileOffset + offset + requested, prefetchOffset, prefetchSize)) {
+                    if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                    mRomFsWarmWorker->SubmitPrefetch(
+                        file.RomFsBacking, prefetchOffset, prefetchSize);
+                }
+            }
             if (mConfig.ProfileRuntime && opened) ++mRuntimeProfile.RomFsStreamOpenCalls;
         } else if (!file.FileBackend && journal != nullptr) {
             struct MemorySinkContext {

@@ -51,7 +51,11 @@ class NativeLoadBoost {
     static constexpr uint32_t kNative60HzActiveDrawBlockBudget = 2048U;
     static constexpr uint32_t kActiveDrawBlockBudget = 2048U;
     static constexpr uint32_t kDefaultBackgroundBlockQuantum = 10'000U;
-    static constexpr uint32_t kZeroDrawLoadBackgroundBlockQuantum = 100'000U;
+    // Bounded per-slice block quantum for zero-draw loading/transition frames:
+    // ~1.5-2.5 ms per slice on Switch Cortex-A57 so multi-slice loops still use
+    // the full 11 ms loading budget while checking the wall-clock deadline and
+    // never overrunning past 16.7 ms on room or world fades.
+    static constexpr uint32_t kZeroDrawLoadBackgroundBlockQuantum = 12'000U;
 
     // 0: off.
     void SetBudgetMilliseconds(double milliseconds) noexcept {
@@ -127,22 +131,20 @@ class NativeLoadBoost {
     }
 
     // Per-slice block budget for load-boost execution:
-    // - Zero-draw loading screens enlarge to kZeroDrawLoadBackgroundBlockQuantum
-    //   so compressed archive decompression avoids excessive BlockLimit exits.
-    // - Active gameplay draws on 60 Hz native titles cap to 4096 blocks so a
-    //   background worker slice cannot overrun a 16.67 ms frame.
-    // - Active gameplay draws on 30 Hz interpolated titles keep requested.
+    // - Zero-draw loading screens cap at kZeroDrawLoadBackgroundBlockQuantum
+    //   so each slice checks the wall-clock deadline cleanly inside 16.67 ms.
+    // - Active gameplay draws cap to 2048 blocks on both 60 Hz native and 30 Hz
+    //   interpolated titles so background worker slices never overrun a frame.
     [[nodiscard]] uint32_t SliceBlockBudget(uint32_t requested,
                                             bool hadDraws,
                                             bool native60Hz) const noexcept {
         if (requested == 0U) return 0U;
         if (!hadDraws) {
-            return std::max(requested, kZeroDrawLoadBackgroundBlockQuantum);
+            return std::min(requested, kZeroDrawLoadBackgroundBlockQuantum);
         }
-        if (native60Hz) {
-            return std::min(requested, kNative60HzActiveDrawBlockBudget);
-        }
-        return requested;
+        return std::min(requested,
+                        native60Hz ? kNative60HzActiveDrawBlockBudget
+                                   : kActiveDrawBlockBudget);
     }
 
     // Once at the end of every refresh. boosted: Allows was true at least

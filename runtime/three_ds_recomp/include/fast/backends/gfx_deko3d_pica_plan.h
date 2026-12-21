@@ -1515,9 +1515,17 @@ inline void SetTexturePackLivePreviewBoost(bool active) noexcept {
 }
 
 constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
-constexpr uint32_t kBoostedPackResolvesPerFrame = 32U;
-constexpr uint64_t kNormalReplacementBytesPerFrame = 4ULL << 20;
-constexpr uint64_t kBoostedReplacementBytesPerFrame = 32ULL << 20;
+constexpr uint32_t kUiMenuPackResolvesPerFrame = 8U;
+constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
+constexpr uint64_t kNormalReplacementBytesPerFrame = 2ULL << 20;
+constexpr uint64_t kBoostedReplacementBytesPerFrame = 8ULL << 20;
+// Live frames must never synchronously block waiting for texture-pack indexing
+// or PNG decoding (boot prewarm already warms initial title/menu textures).
+constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
+// Cap cumulative render-thread time spent uploading HD texture replacements
+// per frame so bursts of large textures spread cleanly across 60 Hz frames.
+constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
+constexpr uint64_t kBoostedReplacementUploadBudgetNs = 5'000'000ULL;
 
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
     return boosted ? kBoostedPackResolvesPerFrame : kNormalPackResolvesPerFrame;
@@ -1527,11 +1535,27 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 32ULL << 20;
     return boosted ? kBoostedReplacementBytesPerFrame : kNormalReplacementBytesPerFrame;
 }
 
+[[nodiscard]] inline uint64_t EffectiveReplacementUploadBudgetNs(bool boosted = TexturePackLivePreviewBoost()) noexcept {
+    return boosted ? kBoostedReplacementUploadBudgetNs : kNormalReplacementUploadBudgetNs;
+}
+
 // Combined per-frame byte budget gate for large HD texture uploads (always
 // permits at least one upload when nothing has uploaded on this frame yet).
 [[nodiscard]] constexpr bool AllowsLargeTextureUpload(uint64_t usedBytesThisFrame, uint64_t uploadBytes,
                                                       uint64_t budgetBytes) noexcept {
     return usedBytesThisFrame == 0U || usedBytesThisFrame + uploadBytes <= budgetBytes;
+}
+
+// Combined per-frame byte and render-thread time budget gate for HD uploads.
+// Permits at least one upload on an empty frame for forward progress, then
+// defers further uploads once either the byte or time budget is exhausted.
+[[nodiscard]] constexpr bool AllowsReplacementTextureUpload(uint64_t usedBytesThisFrame, uint64_t uploadBytes,
+                                                            uint64_t budgetBytes, uint64_t usedNsThisFrame,
+                                                            uint64_t budgetNs) noexcept {
+    if (usedBytesThisFrame == 0U && usedNsThisFrame == 0U) {
+        return true;
+    }
+    return usedBytesThisFrame + uploadBytes <= budgetBytes && usedNsThisFrame < budgetNs;
 }
 
 // ---- reusable large staging pool policy -----------------------------------
@@ -1557,6 +1581,12 @@ struct PicaLargeStagingSlotMeta {
     }
     if (alignedBytes <= (12U << 20)) {
         return 12U << 20;
+    }
+    if (alignedBytes <= (16U << 20)) {
+        return 16U << 20;
+    }
+    if (alignedBytes <= (24U << 20)) {
+        return 24U << 20;
     }
     return alignedBytes;
 }

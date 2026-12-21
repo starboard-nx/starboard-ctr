@@ -440,6 +440,51 @@ int main() {
                     backend.Transfers == std::vector<std::string>({"transfer:201", "transfer:202", "present:202"}),
                 "a held lower display with no snapshot still gets its first one");
         sched.SetBottomDisplayHeld(false);
+
+        // Verify CompleteDeferredDependencyWork discharges PPF obligations
+        // without marking DependencyExecutedThroughDraw so single-pass deko3d
+        // presentation executes the entire frame + raw copy once in ns 2.
+        Sm3dlPicaPresentationScheduler deferredSched;
+        auto rawCopyXfer = bottomXfer;
+        rawCopyXfer.CompletionId = 301U;
+        rawCopyXfer.AfterDrawSubmissionId = drawA.SubmissionId;
+        rawCopyXfer.Transfer.TextureCopyBytes = 768000U;
+        rawCopyXfer.SignalInterrupt = true;
+        deferredSched.Capture(drawA);
+        deferredSched.Capture(rawCopyXfer);
+        Sm3dlPicaVisualFrameViewSample depSample;
+        Require(deferredSched.HasPendingRawCopyCompletion() &&
+                    deferredSched.ViewDependencyWork(depSample) &&
+                    depSample.DisplayTransfers.size() == 1U,
+                "deferred raw copy must surface pending dependency work");
+        deferredSched.CompleteDeferredDependencyWork();
+        Require(!deferredSched.HasPendingRawCopyCompletion() &&
+                    !deferredSched.ViewDependencyWork(depSample),
+                "CompleteDeferredDependencyWork must discharge PPF obligation");
+        deferredSched.Capture(drawB);
+        auto topAfterCopy = topXfer;
+        topAfterCopy.CompletionId = 302U;
+        deferredSched.Capture(topAfterCopy);
+        auto deferredFrame = deferredSched.FinishFrame(topAfterCopy);
+        Require(deferredFrame.has_value() &&
+                    !deferredFrame->DependencyExecutedThroughDraw.has_value() &&
+                    deferredFrame->DependencyExecutedTransfers == 0U &&
+                    deferredFrame->Draws.size() == 2U,
+                "CompleteDeferredDependencyWork must leave full frame unskipped");
+        Sm3dlPicaVisualFrameViewSample presSample;
+        Require(ViewSm3dlPicaVisualFrame(*deferredFrame, presSample, true) &&
+                    presSample.Draws.size() == 2U &&
+                    presSample.DisplayTransfers.size() == 2U,
+                "skipCompletedDependencies view must retain full frame after deferred completion");
+        backend.Transfers.clear();
+        deferredSched.BeginPresentation(10U);
+        Require(deferredSched.Execute(backend, presSample, 2U,
+                    Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                error);
+        Require(deferredSched.HasSnapshot(rawCopyXfer, 2U) &&
+                    deferredSched.HasSnapshot(topAfterCopy, 2U) &&
+                    backend.Transfers == std::vector<std::string>({"transfer:301", "transfer:302", "present:302"}),
+                "single-pass presentation must capture raw copy once in ns 2");
     }
     std::cout << "sm3dl_native_pica_visual_savestate_tests: ok\n";
     return 0;

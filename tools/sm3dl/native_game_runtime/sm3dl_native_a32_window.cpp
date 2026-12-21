@@ -97,11 +97,6 @@ void WriteSwitchBootStage(const char* stage) {
     return;
   }
   const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
-  std::ofstream stream(titleId.SwitchPath("boot-status.txt"),
-                       std::ios::trunc);
-  if (!stream) {
-    return;
-  }
   static const std::string version = [&titleId] {
     std::ifstream file(titleId.SwitchPath("version.txt"));
     std::string line;
@@ -116,52 +111,131 @@ void WriteSwitchBootStage(const char* stage) {
 #endif
     return line;
   }();
-  stream << "status=launching\n";
+  std::ostringstream payload;
+  payload << "status=launching\n";
   if (!version.empty()) {
-    stream << "version=" << version << '\n';
+    payload << "version=" << version << '\n';
   }
-  stream << "stage=" << stage << '\n';
+  payload << "stage=" << (stage != nullptr ? stage : "") << '\n';
   char plugin[96];
   Sm3dlNativeGame::HangWatch::Text pluginText(plugin, sizeof(plugin));
   if (Sm3dlNativeGame::HangWatch::AppendTitlePluginRange(pluginText)) {
-    stream << "plugin=" << pluginText.Data() << '\n';
+    payload << "plugin=" << pluginText.Data() << '\n';
   }
-  stream << "timeline_ms=" << gSwitchBootTimeline << '\n'
-         << "whole_aot_functions="
+  payload << "timeline_ms=" << gSwitchBootTimeline << '\n'
+          << "whole_aot_functions="
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
-         << Sm3dlNativeGame::SwitchTitlePluginFunctionCount()
+          << Sm3dlNativeGame::SwitchTitlePluginFunctionCount()
 #else
-         << 12419
+          << 12419
 #endif
-         << '\n'
-         << "host_boundaries=3\n"
-         << "residual_a32=0\n"
-         << "block_hook_count=" << gSwitchBlockHookCount << '\n'
-         << "block_hooks_sorted=" << (gSwitchBlockHooksSorted ? 1 : 0)
-         << '\n'
-         << "block_hooks_contain_process_entry="
-         << (gSwitchBlockHooksContainProcessEntry ? 1 : 0) << '\n'
-         << "host_frames=" << gSwitchRuntimeHostFrames << '\n'
-         << "guest_frames=" << gSwitchRuntimeGuestFrames << '\n'
-         << "ui_profile=" << gSwitchUiProfile << '\n'
-         << "gameplay_timing=" << gSwitchGameplayTiming << '\n'
-         << "presentation_rate_hz=" << gSwitchPresentationRateHz << '\n'
-         << "visual_interpolation=" << (gSwitchVisualInterpolation ? 1 : 0)
-         << '\n'
-         << "control_profile=" << gSwitchControlProfile << '\n'
-         << "topscreen_211_assets=" << (gSwitchTopScreen211Assets ? 1 : 0)
-         << '\n'
-         << "whole_aot_block_budget=" << gSwitchWholeAotBlockBudget << '\n'
-         << "whole_aot_block_limit_exits="
-         << gSwitchWholeAotBlockLimitExits << '\n'
-         << "pica_geometry_cache_enabled="
-         << (gSwitchPicaGeometryCacheEnabled ? 1 : 0) << '\n'
-         << "pica_geometry_persistent_draws="
-         << gSwitchPicaGeometryPersistentDraws << '\n'
-         << "pica_geometry_persistent_uploads="
-         << gSwitchPicaGeometryPersistentUploads << '\n'
-         << "pica_geometry_registry_entries="
-         << gSwitchPicaGeometryRegistryEntries << '\n';
+          << '\n'
+          << "host_boundaries=3\n"
+          << "residual_a32=0\n"
+          << "block_hook_count=" << gSwitchBlockHookCount << '\n'
+          << "block_hooks_sorted=" << (gSwitchBlockHooksSorted ? 1 : 0)
+          << '\n'
+          << "block_hooks_contain_process_entry="
+          << (gSwitchBlockHooksContainProcessEntry ? 1 : 0) << '\n'
+          << "host_frames=" << gSwitchRuntimeHostFrames << '\n'
+          << "guest_frames=" << gSwitchRuntimeGuestFrames << '\n'
+          << "ui_profile=" << gSwitchUiProfile << '\n'
+          << "gameplay_timing=" << gSwitchGameplayTiming << '\n'
+          << "presentation_rate_hz=" << gSwitchPresentationRateHz << '\n'
+          << "visual_interpolation=" << (gSwitchVisualInterpolation ? 1 : 0)
+          << '\n'
+          << "control_profile=" << gSwitchControlProfile << '\n'
+          << "topscreen_211_assets=" << (gSwitchTopScreen211Assets ? 1 : 0)
+          << '\n'
+          << "whole_aot_block_budget=" << gSwitchWholeAotBlockBudget << '\n'
+          << "whole_aot_block_limit_exits="
+          << gSwitchWholeAotBlockLimitExits << '\n'
+          << "pica_geometry_cache_enabled="
+          << (gSwitchPicaGeometryCacheEnabled ? 1 : 0) << '\n'
+          << "pica_geometry_persistent_draws="
+          << gSwitchPicaGeometryPersistentDraws << '\n'
+          << "pica_geometry_persistent_uploads="
+          << gSwitchPicaGeometryPersistentUploads << '\n'
+          << "pica_geometry_registry_entries="
+          << gSwitchPicaGeometryRegistryEntries << '\n';
+
+  const std::string statusPath = titleId.SwitchPath("boot-status.txt");
+  std::string body = payload.str();
+  // Live-loop receipts ("runtime_running", "preparation_done") write off Core 0
+  // on a service-priority background thread so microSD truncates never spike a
+  // rendered frame; cold-boot and exit/error stages still flush synchronously.
+  struct BootStatusAsyncWriter {
+    std::mutex Mutex;
+    std::condition_variable Wake;
+    std::condition_variable Idle;
+    std::string PendingPath;
+    std::string PendingBody;
+    bool HasPending = false;
+    bool Busy = false;
+    bool Stop = false;
+    std::thread Thread;
+
+    ~BootStatusAsyncWriter() {
+      {
+        std::lock_guard lock(Mutex);
+        Stop = true;
+      }
+      Wake.notify_all();
+      if (Thread.joinable()) {
+        Thread.join();
+      }
+    }
+
+    void Enqueue(std::string path, std::string content) {
+      {
+        std::lock_guard lock(Mutex);
+        PendingPath = std::move(path);
+        PendingBody = std::move(content);
+        HasPending = true;
+        if (!Thread.joinable()) {
+          Thread = std::thread([this] { Loop(); });
+        }
+      }
+      Wake.notify_one();
+    }
+
+    void Drain() {
+      std::unique_lock lock(Mutex);
+      Idle.wait(lock, [this] { return !HasPending && !Busy; });
+    }
+
+    void Loop() {
+      std::unique_lock lock(Mutex);
+      for (;;) {
+        Wake.wait(lock, [this] { return Stop || HasPending; });
+        if (!HasPending) {
+          return;
+        }
+        std::string path = std::move(PendingPath);
+        std::string content = std::move(PendingBody);
+        HasPending = false;
+        Busy = true;
+        lock.unlock();
+        if (std::ofstream out(path, std::ios::trunc); out) {
+          out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
+        lock.lock();
+        Busy = false;
+        Idle.notify_all();
+      }
+    }
+  };
+  static BootStatusAsyncWriter asyncWriter;
+  const bool asyncStage =
+      stageView == "runtime_running" || stageView == "preparation_done";
+  if (asyncStage) {
+    asyncWriter.Enqueue(statusPath, std::move(body));
+    return;
+  }
+  asyncWriter.Drain();
+  if (std::ofstream stream(statusPath, std::ios::trunc); stream) {
+    stream.write(body.data(), static_cast<std::streamsize>(body.size()));
+  }
 }
 #endif
 

@@ -252,6 +252,10 @@ std::string SwitchClockPerfSummary() {
     return text + (busy ? " clk_busy=1" : " clk_busy=0");
 }
 
+void WarmSwitchClockReader() {
+    (void)SwitchClockPerfSummary();
+}
+
 void ShutdownSwitchClockReader() noexcept {
     ClockReader* reader = nullptr;
     {

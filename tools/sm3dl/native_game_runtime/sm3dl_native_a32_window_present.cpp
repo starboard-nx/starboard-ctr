@@ -459,17 +459,28 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
   const uint8_t presentedKind = renderFrameKind;
   FinishRenderFrameCost();
 #if defined(__SWITCH__)
-  if (Fast::Deko3dRendererSelected()) {
-    const uint32_t swapImages = Fast::Deko3dSwapchainImageCount();
-    realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), swapImages);
-    const auto vsyncSnap = vsyncClock.Read();
-    if (gSwapchainBacklogDrainTracker.Observe(
-            vsyncSnap.Valid, vsyncClock.Source(), swapImages,
-            Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs)) {
-      realtimePacer.RequestSwapchainBacklogDrain();
+  static const bool kSwitchVsyncLockDrainEnabled = [] {
+    const auto path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(
+        "vsync_lock_drain");
+    std::ifstream f(path);
+    if (!f.good()) return false;
+    std::string word;
+    f >> word;
+    return word != "0" && word != "off" && word != "false";
+  }();
+  if (kSwitchVsyncLockDrainEnabled) {
+    if (Fast::Deko3dRendererSelected()) {
+      const uint32_t swapImages = Fast::Deko3dSwapchainImageCount();
+      realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), swapImages);
+      const auto vsyncSnap = vsyncClock.Read();
+      if (gSwapchainBacklogDrainTracker.Observe(
+              vsyncSnap.Valid, vsyncClock.Source(), swapImages,
+              Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs)) {
+        realtimePacer.RequestSwapchainBacklogDrain();
+      }
+    } else {
+      realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), 3U);
     }
-  } else {
-    realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), 3U);
   }
 #endif
   const uint64_t deadlineMissesBefore = realtimePacer.Stats().DeadlineMisses;
@@ -833,10 +844,42 @@ void NativeA32WindowSession::PresentVisualFrame(
         bool presentedVisualSample = false;
         bool selectedNewVisualFrame = false;
         {
+          const auto frameHasUncapturedRawCopy =
+              [&](const Sm3dlNativeGame::Sm3dlPicaVisualFrame &frame) {
+                for (const auto &transfer : frame.DisplayTransfers) {
+                  if (transfer.Transfer.TextureCopyBytes != 0U &&
+                      !picaPresentationScheduler.HasSnapshot(
+                          transfer, presentationRenderTargetNamespace)) {
+                    return true;
+                  }
+                }
+                return false;
+              };
           if (completedFrame != nullptr && supersededFrames != nullptr) {
             for (auto &superseded : *supersededFrames) {
               if (skipNativeReplay) {
-                ++nativeReplaysSkippedThisFrame;
+                if (frameHasUncapturedRawCopy(superseded)) {
+                  auto &sample = visualFrameStepViewScratch;
+                  if (Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                          superseded, sample, false)) {
+                    const auto temporalSample =
+                        Fast::Sm3dl::BuildNativeFrameTemporalSample(
+                            frameCompositionPolicy,
+                            Fast::Sm3dl::NativeFrameTemporalSampleKind::
+                                Authoritative,
+                            superseded.Sequence, superseded.Sequence,
+                            visualContinuityEpoch, 1.0F,
+                            static_cast<float>(presentationElapsedSeconds));
+                    ExecuteVisualSample(
+                        sample,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::
+                            CurrentFrame,
+                        false, temporalSample,
+                        presentationRenderTargetNamespace);
+                  }
+                } else {
+                  ++nativeReplaysSkippedThisFrame;
+                }
               } else {
                 auto &sample = visualFrameStepViewScratch;
                 (void)Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
@@ -1117,6 +1160,26 @@ void NativeA32WindowSession::PresentVisualFrame(
                 }
               }
               if (resynchronizeVisualNamespace &&
+                  skipNativeReplay && latestVisualFrame != nullptr &&
+                  frameHasUncapturedRawCopy(*latestVisualFrame) &&
+                  Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                      *latestVisualFrame, sample, false)) {
+                const auto priorTemporalSample =
+                    Fast::Sm3dl::BuildNativeFrameTemporalSample(
+                        frameCompositionPolicy,
+                        Fast::Sm3dl::NativeFrameTemporalSampleKind::
+                            Authoritative,
+                        latestVisualFrame->Sequence,
+                        latestVisualFrame->Sequence, visualContinuityEpoch,
+                        1.0F, static_cast<float>(presentationElapsedSeconds));
+                ExecuteVisualSample(
+                    sample,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::
+                        CurrentFrame,
+                    false, priorTemporalSample,
+                    presentationRenderTargetNamespace);
+              }
+              if (resynchronizeVisualNamespace &&
                   Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
                       *currentVisualFrame, sample)) {
                 preparedVisualTransition.Reset();
@@ -1217,7 +1280,7 @@ void NativeA32WindowSession::PresentVisualFrame(
               std::fabs(liveHudScale - lastPresentedHudScale) > 1.0e-4F ||
               liveHideHud != lastPresentedHideHud;
           if (packStateChanged) {
-            livePreviewPackPumpFrames = 24U;
+            livePreviewPackPumpFrames = 1U;
           }
           bool packIndexPending = false;
           if (!packIndexReady) {
@@ -1228,10 +1291,15 @@ void NativeA32WindowSession::PresentVisualFrame(
           }
           const bool packAsyncInFlight =
               packIndexPending || packHasPendingLoads;
+          // Only re-render the full 3D scene behind the paused Settings menu
+          // when display/HUD/pack state actually changed (never spin 3D draws
+          // at 60 FPS waiting on background pack decode, which pushed paused
+          // menu GPU frames to 16-26 ms on Switch hardware).
           const bool shouldReplayLivePreview =
               livePreviewSettingsChanged || packStateChanged ||
-              packAsyncInFlight || livePreviewPackPumpFrames > 0U;
-          Fast::Deko3d::SetTexturePackLivePreviewBoost(shouldReplayLivePreview);
+              livePreviewPackPumpFrames > 0U;
+          Fast::Deko3d::SetTexturePackLivePreviewBoost(
+              shouldReplayLivePreview || packAsyncInFlight);
           if (shouldReplayLivePreview) {
             static std::vector<std::pair<Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan *,
                                          Sm3dlNativeGame::Sm3dlPicaScissorState>>
@@ -1302,6 +1370,8 @@ void NativeA32WindowSession::PresentVisualFrame(
                 renderError);
           }
           rendererTiming->VisualReplaySeconds += FastSecondsSince(started);
+          renderFrameKind = static_cast<uint8_t>(
+              Sm3dlNativeGame::RenderFrameKind::Other);
           ++visualStats.ReusedSnapshotPresentations;
           presentedVisualSample = true;
         }
@@ -1464,15 +1534,29 @@ void NativeA32WindowSession::PresentVisualFrame(
                 if (rendererFrameSkipped) return;
                 guestCopyReferences = guestReferences;
                 if (drainedCompletedFrame != nullptr) {
-                  if (drainedSupersededFrames != nullptr && !skipNativeReplay) {
+                  if (drainedSupersededFrames != nullptr) {
                     for (auto &superseded : *drainedSupersededFrames) {
+                      bool needsRawCopyInPresentation = false;
+                      if (skipNativeReplay) {
+                        for (const auto &transfer : superseded.DisplayTransfers) {
+                          if (transfer.Transfer.TextureCopyBytes != 0U &&
+                              !picaPresentationScheduler.HasSnapshot(
+                                  transfer, presentationRenderTargetNamespace)) {
+                            needsRawCopyInPresentation = true;
+                            break;
+                          }
+                        }
+                        if (!needsRawCopyInPresentation) {
+                          continue;
+                        }
+                      }
                       if (!Sm3dlNativeGame::ResolveSm3dlPicaDeferredVisualFrame(
                               superseded, &renderError)) {
                         throw std::runtime_error(renderError);
                       }
                       auto &sample = visualFrameStepViewScratch;
                       (void)Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
-                          superseded, sample, true);
+                          superseded, sample, !skipNativeReplay);
                       const auto temporal =
                           Fast::Sm3dl::BuildNativeFrameTemporalSample(
                               frameCompositionPolicy,
@@ -1483,10 +1567,17 @@ void NativeA32WindowSession::PresentVisualFrame(
                               static_cast<float>(presentationElapsedSeconds));
                       ExecuteVisualSample(
                           sample,
-                          Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::
-                              NativeFrame,
+                          skipNativeReplay
+                              ? Sm3dlNativeGame::
+                                    Sm3dlPicaPresentationExecutionKind::
+                                        CurrentFrame
+                              : Sm3dlNativeGame::
+                                    Sm3dlPicaPresentationExecutionKind::
+                                        NativeFrame,
                           false, temporal,
-                          kNativeDependencyRenderTargetNamespace);
+                          skipNativeReplay
+                              ? presentationRenderTargetNamespace
+                              : kNativeDependencyRenderTargetNamespace);
                     }
                   }
                   if (!Sm3dlNativeGame::ResolveSm3dlPicaDeferredVisualFrame(
@@ -1933,6 +2024,28 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
   // known here; only real work waits for the renderer.
   if (!picaPresentationScheduler.ViewDependencyWork(dependencySampleScratch))
     return false;
+  // When raw texture copies stay GPU-resident in the presentation namespace and
+  // guest memory never observes native-namespace readbacks (deko3d), signal PPF
+  // directly on the guest thread without draining the render stream or drawing
+  // a redundant ns 1 copy of the scene. The complete frame (including the raw
+  // copy) executes once in presentationRenderTargetNamespace during Present.
+  if (skipNativeReplay && !api.PicaNativeNamespaceObservable()) {
+    auto &hostServices = *hostServicesStorage;
+    auto &process = *processStorage;
+    for (const auto &transfer : dependencySampleScratch.DisplayTransfers) {
+      if (transfer.Transfer.TextureCopyBytes != 0U && transfer.SignalInterrupt) {
+        if (!hostServices.SignalPicaInterrupt(
+                process.Memory(), Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf)) {
+          throw std::runtime_error(
+              "deferred raw PICA copy PPF completion failed");
+        }
+        ++picaStats.CompletedPpfCount;
+        ++picaStats.RecordedCompletionCount;
+      }
+    }
+    picaPresentationScheduler.CompleteDeferredDependencyWork();
+    return true;
+  }
   // Synchronous: raw copies read and write guest memory and signal PPF
   // while the guest waits.
   bool flushed = false;

@@ -277,7 +277,8 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
     size_t executedTransfers = 0U;
     for (size_t index = 0U; index < mPendingDisplayTransfers.size(); ++index) {
         const auto& transfer = mPendingDisplayTransfers[index];
-        if (transfer.Transfer.TextureCopyBytes != 0U && !transfer.SignalInterrupt) {
+        if (transfer.Transfer.TextureCopyBytes != 0U && !transfer.SignalInterrupt &&
+            transfer.CompletionId <= mDependencyExecutedThroughCompletionId) {
             executedThroughDraw = transfer.AfterDrawSubmissionId;
             executedTransfers = index + 1U;
         }
@@ -578,10 +579,14 @@ bool Sm3dlPicaVisualFrameAccumulator::ResolveDeferredDraws(
     return true;
 }
 
-void Sm3dlPicaVisualFrameAccumulator::CompleteDependencyWork() {
+void Sm3dlPicaVisualFrameAccumulator::CompleteDependencyWork(bool executedOnGpu) {
     for (auto& transfer : mPendingDisplayTransfers) {
         if (transfer.Transfer.TextureCopyBytes != 0U) {
             transfer.SignalInterrupt = false;
+            if (executedOnGpu &&
+                transfer.CompletionId > mDependencyExecutedThroughCompletionId) {
+                mDependencyExecutedThroughCompletionId = transfer.CompletionId;
+            }
         }
     }
 }
@@ -589,7 +594,7 @@ void Sm3dlPicaVisualFrameAccumulator::CompleteDependencyWork() {
 Sm3dlPicaVisualFrameAccumulatorState
 Sm3dlPicaVisualFrameAccumulator::CaptureState() const {
     return {mNextSequence, mPendingDraws, mPendingMemoryFills,
-            mPendingDisplayTransfers};
+            mPendingDisplayTransfers, mDependencyExecutedThroughCompletionId};
 }
 
 bool Sm3dlPicaVisualFrameAccumulator::RestoreState(
@@ -601,6 +606,8 @@ bool Sm3dlPicaVisualFrameAccumulator::RestoreState(
     mPendingDraws = std::move(state.PendingDraws);
     mPendingMemoryFills = std::move(state.PendingMemoryFills);
     mPendingDisplayTransfers = std::move(state.PendingDisplayTransfers);
+    mDependencyExecutedThroughCompletionId =
+        state.DependencyExecutedThroughCompletionId;
     return true;
 }
 

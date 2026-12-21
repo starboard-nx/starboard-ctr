@@ -134,11 +134,10 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
     drsConfig.MaxScale = backendScale.MaxScale;
     drsConfig.MinScale = Sm3dlNativeGame::ParseDynamicResolutionMinScale(
         options.DynamicResolutionText, drsConfig.MaxScale);
-    if (!visualInterpolationEnabled && options.DynamicResolutionText.empty() &&
-        drsConfig.MaxScale > 3.0F) {
-      // Allow high-scale 60 Hz docked output (e.g. 4.5x -> 3.0x) enough
-      // dynamic range to hold locked 60 FPS through heavy GPU flyovers while
-      // staying at full native MaxScale everywhere else.
+    if (options.DynamicResolutionText.empty() && drsConfig.MaxScale > 3.0F) {
+      // Allow high-scale docked output (e.g. 4.5x -> 3.0x) enough dynamic
+      // range to hold locked 60 FPS through heavy GPU peaks while staying at
+      // full native MaxScale everywhere else.
       drsConfig.MinScale = std::min(drsConfig.MinScale, 3.0F);
     }
     drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
@@ -149,6 +148,11 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
       // down to ~8.7 ms (52% of 16.67 ms) so guest + peak GPU stays inside 16.67 ms,
       // while pure CPU stalls never drop scale.
       drsConfig.GpuBoundFraction = 0.52;
+    } else {
+      // Interpolated 30->60 Hz titles: allow GPU-bound late-tail feedback down
+      // to ~10.0 ms/frame (60% of the 33.3 ms pair budget) so heavy stages step
+      // down cleanly before crossing 16.7 ms while pure CPU stalls stay at MaxScale.
+      drsConfig.GpuBoundFraction = 0.60;
     }
     dynamicResolutionActive = options.DynamicResolution &&
                               backendScale.Supported &&
@@ -200,6 +204,9 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
 #endif
     skipNativeReplay =
         !options.ForceNativeReplay && !api.PicaNativeNamespaceObservable();
+    if (hostServicesStorage.has_value()) {
+      hostServicesStorage->SetHoldPicaAsyncOnTextureCopy(!skipNativeReplay);
+    }
     std::fprintf(stderr,
                  "SM3DL_INTERP_PACING keep_speed=%d reduced_scale=%.2f "
                  "reduced_available=%d mode=%s base_scale=%.2f "
@@ -214,9 +221,23 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
                  config.MarginMs);
   }
 #if defined(__SWITCH__)
-  realtimePacer.ConfigureVsyncLockDrain(
-      vsyncClock.Source(),
-      Fast::Deko3dRendererSelected() ? Fast::Deko3dSwapchainImageCount() : 3U);
+  // Explicit opt-in only (config/vsync_lock_drain): +1-period lock/backlog
+  // drains intentionally inject 33.3 ms (refreshes=2) frames; off by default
+  // so smooth phase slewing holds locked 16.67 ms without artificial drops.
+  static const bool kSwitchVsyncLockDrainEnabled = [] {
+    const auto path =
+        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("vsync_lock_drain");
+    std::ifstream f(path);
+    if (!f.good()) return false;
+    std::string word;
+    f >> word;
+    return word != "0" && word != "off" && word != "false";
+  }();
+  if (kSwitchVsyncLockDrainEnabled) {
+    realtimePacer.ConfigureVsyncLockDrain(
+        vsyncClock.Source(),
+        Fast::Deko3dRendererSelected() ? Fast::Deko3dSwapchainImageCount() : 3U);
+  }
 #endif
   std::lock_guard lock(interpolationPerfMutex);
   interpolationPerf.ReducedScale = reducedAvailable ? config.ReducedScale : 0.0F;
@@ -324,7 +345,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
           pairMs,
           shedding &&
               pairMs + dynamicResolution.Config().HiddenGpuMs >= busyPairMs,
-          !visualInterpolationEnabled && tailLate);
+          tailLate);
     }
     // Both sides of a frame overlap the neighbouring frames: the pair fits
     // only if each fits.

@@ -488,7 +488,8 @@ class PicaResources {
     void UploadLevel(const Texture& texture, uint32_t level, uint32_t width, uint32_t height, DkGpuAddr source);
     void Destroy(Texture& texture) noexcept;
     void RetireImage(Texture& texture, uint64_t retiredFrame);
-    bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu);
+    bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
+                             DkMemBlock& outBlock);
     void CollectRetiredImages(uint64_t frame);
     bool TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
     bool PrepareCachedGeometry(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
@@ -577,8 +578,8 @@ class PicaResources {
     bool mAnisotropic = true;                  // 4x AF default (config/deko3d_aniso "0" disables)
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames
     uint64_t mUpscaleBytesThisFrame = 0;       // built-in 2D UI upscales are spread over frames
+    uint64_t mReplacementUploadNsThisFrame = 0; // cumulative render-thread upload ns this frame
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
-    uint32_t mSyncPackWaitUsedMsThisFrame = 0; // bounded sync UI pack wait budget on non-gameplay screens
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::unordered_map<uint64_t, Texture> mLuts;
     std::array<TextureL1Set, kTextureL1Sets> mTextureL1{};

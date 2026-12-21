@@ -1390,7 +1390,7 @@ bool NativeA32WindowSession::RunFrame() {
             idleResult = RunUntilGuestWait(
                 process,
                 Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget,
-                idleGxAttention);
+                idleGxAttention, &boostStop);
           }
           const double sliceSec = FastSecondsSince(sliceStart);
           phaseTiming.GuestSeconds += sliceSec;
@@ -2463,6 +2463,12 @@ bool NativeA32WindowSession::RunFrame() {
             !submissionQueueStorage->PendingMemoryFills().empty()))) {
         break;
       }
+      const double remainingPostSec =
+          std::max(0.0, loadBoost.PostPresentBudgetSeconds() - totalElapsedSec);
+      const auto postBoostDeadline =
+          std::chrono::steady_clock::now() +
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<double>(remainingPostSec));
       const auto sliceStart = FastClockNow();
       Sm3dlNativeGame::NativeA32ProcessRunResult postResult{};
       {
@@ -2471,7 +2477,7 @@ bool NativeA32WindowSession::RunFrame() {
         postResult = RunUntilGuestWait(
             process,
             Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget,
-            postGxAttention);
+            postGxAttention, &postBoostDeadline);
       }
       const double sliceSec = FastSecondsSince(sliceStart);
       phaseTiming.GuestSeconds += sliceSec;
@@ -2827,18 +2833,31 @@ bool NativeA32WindowSession::RunFrame() {
         presentedKind ==
             static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step);
 #if defined(__SWITCH__)
-    if (Fast::Deko3dRendererSelected()) {
-      const uint32_t swapImages = Fast::Deko3dSwapchainImageCount();
-      realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), swapImages);
-      const auto vsyncSnap = vsyncClock.Read();
-      if (!thirtyStep &&
-          ThreadSwapchainBacklogDrainTracker().Observe(
-              vsyncSnap.Valid, vsyncClock.Source(), swapImages,
-              Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs)) {
-        realtimePacer.RequestSwapchainBacklogDrain();
+    // Opt-in only (config/vsync_lock_drain): avoid deliberate +1 period
+    // (33.3 ms) backlog drops mid-gameplay when phase slewing is active.
+    static const bool kSwitchVsyncLockDrainEnabled = [] {
+      const auto path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(
+          "vsync_lock_drain");
+      std::ifstream f(path);
+      if (!f.good()) return false;
+      std::string word;
+      f >> word;
+      return word != "0" && word != "off" && word != "false";
+    }();
+    if (kSwitchVsyncLockDrainEnabled) {
+      if (Fast::Deko3dRendererSelected()) {
+        const uint32_t swapImages = Fast::Deko3dSwapchainImageCount();
+        realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), swapImages);
+        const auto vsyncSnap = vsyncClock.Read();
+        if (!thirtyStep &&
+            ThreadSwapchainBacklogDrainTracker().Observe(
+                vsyncSnap.Valid, vsyncClock.Source(), swapImages,
+                Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs)) {
+          realtimePacer.RequestSwapchainBacklogDrain();
+        }
+      } else {
+        realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), 3U);
       }
-    } else {
-      realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), 3U);
     }
 #endif
     const uint64_t deadlineMissesBefore = realtimePacer.Stats().DeadlineMisses;

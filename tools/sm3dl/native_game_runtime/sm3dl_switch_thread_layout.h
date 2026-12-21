@@ -27,8 +27,8 @@
 //            game priority (0x2C), alternating cores 1/2; SDL audio
 //            on the core it started on; 500 us spin in the pacer.
 // Options after the mode: pacer_spin_us=N (busy wait before the pacer
-// deadline; default 0 in fixed/float — svcSleepThread wakes up at the deadline — and 500
-// in legacy).
+// deadline; default 350 in fixed/float/plan0 to absorb Horizon svcSleepThread
+// wake jitter without crossing 16.7 ms, and 500 in legacy).
 
 #include <cstdint>
 #include <string_view>
@@ -100,7 +100,7 @@ struct SwitchThreadLayoutConfig {
 
 [[nodiscard]] constexpr int DefaultSwitchPacerSpinMicroseconds(
     SwitchThreadLayout layout) noexcept {
-    return layout == SwitchThreadLayout::Legacy ? 500 : 0;
+    return layout == SwitchThreadLayout::Legacy ? 500 : 350;
 }
 
 // Content of the config/thread_layout file. Empty = fixed.
@@ -202,12 +202,12 @@ struct SwitchThreadLayoutConfig {
         break;
     case SwitchThreadRole::StepPrePrepare:
         // Async visual transition worker (Resolve + Prepare + Sample): prefers
-        // core 1 and can borrow core 0 while the game thread sleeps between
-        // 30 Hz steps, strictly below Game (0x2C) and Audio (0x2B), above
-        // PicaPlan (0x2E), and excluded from core 2 so it never contends with
-        // the non-timesliced render thread (0x2D) on core 2.
+        // core 0 (strictly below Game 0x2C so Game preempts it immediately,
+        // running in Core 0's 55-65% idle gaps without blocking behind
+        // non-timesliced GxWorker at 0x2D on core 1), can migrate to core 1,
+        // and stays excluded from Render core 2.
         placement = legacy ? SwitchThreadPlacement{kSwitchGamePriority, -2, 0U}
-                           : SwitchThreadPlacement{kSwitchRenderPriority, 1, 0x3U};
+                           : SwitchThreadPlacement{kSwitchRenderPriority, 0, 0x3U};
         break;
     case SwitchThreadRole::HostAudio:
         placement = {kSwitchAudioPriority, 1, 0x2U};

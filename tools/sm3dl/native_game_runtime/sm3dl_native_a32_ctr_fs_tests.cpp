@@ -2714,6 +2714,67 @@ void TestSaveDataRamCacheCoherenceAndInvalidation() {
     fs::remove_all(root);
 }
 
+void TestAsyncBufferedSaveCommit() {
+    const auto root = FreshRoot("async_buffered_commit");
+    const auto save = root / "savedata";
+    const auto backups = CtrSaveBackupRoot(save);
+    const auto initial = Pattern(kSlotSaveSize, 0x21U);
+    const auto middle = Pattern(kSlotSaveSize, 0x42U);
+    const auto latest = Pattern(kSlotSaveSize, 0x63U);
+    WriteAll(save / "save00.bin", initial);
+
+    SetCtrSaveRenameFailsOnExistingForTesting(true);
+    {
+        CtrSaveJournal journal(save);
+        journal.SetAsyncBufferedCommit(true);
+        Require(journal.AsyncBufferedCommitEnabled(), "SetAsyncBufferedCommit did not stick");
+        journal.RecoverOnce();
+
+        uint64_t writer1 = 0U;
+        uint64_t newSize = 0U;
+        Require(journal.WriteFile(save / "save00.bin", writer1, 0U, middle, &newSize) &&
+                    newSize == middle.size(),
+                "first async buffered WriteFile failed");
+        Require(journal.Close(save / "save00.bin", writer1), "first async buffered Close failed");
+
+        // Immediately overwrite before draining to verify coalescing + RAM readback.
+        uint64_t writer2 = 0U;
+        Require(journal.WriteFile(save / "save00.bin", writer2, 0U, latest, &newSize) &&
+                    newSize == latest.size(),
+                "second async buffered WriteFile failed");
+        Require(journal.Close(save / "save00.bin", writer2), "second async buffered Close failed");
+
+        std::vector<uint8_t> cached;
+        Require(journal.TryReadCachedBytes(save / "save00.bin", &cached) && cached == latest,
+                "RAM cache did not serve latest bytes immediately after async Close");
+
+        // Snapshot capture must drain cleanly and see the latest bytes + valid backup.
+        CtrSaveDataSnapshot snap;
+        std::string snapErr;
+        Require(CaptureCtrSaveDataSnapshot(save, &journal, &snap, &snapErr) &&
+                    snap.Files.size() == 1U && snap.Files[0].Bytes == latest,
+                "snapshot after async commit missed latest bytes: " + snapErr);
+
+        Require(ReadAll(save / "save00.bin") == latest,
+                "disk did not receive exact latest bytes after DrainAsyncCommits");
+        const auto gens = DirectoriesStartingWith(backups, "");
+        Require(!gens.empty() && ReadAll(gens.front() / "save00.bin") == initial,
+                "async commit did not preserve pre-session backup of initial save");
+
+        // Queue one more write and let ~CtrSaveJournal() flush it on destruction.
+        const auto finalBytes = Pattern(kSlotSaveSize, 0x84U);
+        uint64_t writer3 = 0U;
+        Require(journal.WriteFile(save / "save00.bin", writer3, 0U, finalBytes, &newSize),
+                "final async WriteFile failed");
+        Require(journal.Close(save / "save00.bin", writer3), "final async Close failed");
+    }
+    SetCtrSaveRenameFailsOnExistingForTesting(false);
+
+    Require(ReadAll(save / "save00.bin") == Pattern(kSlotSaveSize, 0x84U),
+            "CtrSaveJournal destructor did not drain final async commit to disk");
+    fs::remove_all(root);
+}
+
 int main(int argc, char** argv) {
     // No argument: all. With names: only those (to see one test fail alone).
     const std::vector<std::pair<std::string_view, void (*)()>> tests{
@@ -2754,6 +2815,7 @@ int main(int argc, char** argv) {
         {"TestSessionBackupRunsOncePerSaveRoot", TestSessionBackupRunsOncePerSaveRoot},
         {"TestHorizonReplaceSkipsInitialEexistRename", TestHorizonReplaceSkipsInitialEexistRename},
         {"TestSaveDataRamCacheCoherenceAndInvalidation", TestSaveDataRamCacheCoherenceAndInvalidation},
+        {"TestAsyncBufferedSaveCommit", TestAsyncBufferedSaveCommit},
     };
     for (const auto& [name, test] : tests) {
         bool selected = argc <= 1;

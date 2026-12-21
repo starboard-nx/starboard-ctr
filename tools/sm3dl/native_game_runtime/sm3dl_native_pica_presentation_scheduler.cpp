@@ -118,6 +118,11 @@ bool Sm3dlPicaPresentationScheduler::ViewDependencyWork(
   return mAccumulator.ViewDependencyWork(output);
 }
 
+void Sm3dlPicaPresentationScheduler::CompleteDeferredDependencyWork() {
+  mAccumulator.CompleteDependencyWork(/*executedOnGpu=*/false);
+  ++mStats.DependencyFlushes;
+}
+
 Sm3dlPicaPresentationSchedulerState
 Sm3dlPicaPresentationScheduler::CaptureState() const {
   return {mAccumulator.CaptureState(), mSnapshotCompletions};

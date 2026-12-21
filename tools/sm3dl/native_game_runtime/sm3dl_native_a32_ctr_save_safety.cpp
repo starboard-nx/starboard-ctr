@@ -799,6 +799,178 @@ void SetCtrSaveCopyFaultForTesting(std::function<void(const std::filesystem::pat
 CtrSaveJournal::CtrSaveJournal(std::filesystem::path saveDirectory)
     : mDirectory(CtrLexicalDirectory(saveDirectory)), mBackupRoot(CtrSaveBackupRoot(saveDirectory)) {}
 
+CtrSaveJournal::~CtrSaveJournal() {
+    StopAsyncCommitWorker();
+}
+
+void CtrSaveJournal::SetAsyncBufferedCommit(bool enabled) noexcept {
+    mAsyncBufferedCommit.store(enabled, std::memory_order_release);
+    if (!enabled) {
+        DrainAsyncCommits();
+    }
+}
+
+void CtrSaveJournal::DrainAsyncCommits() noexcept {
+    if (mAsyncPendingCount.load(std::memory_order_acquire) == 0U) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(mAsyncMutex);
+    mAsyncDoneCv.wait(lock, [this]() { return mAsyncQueue.empty() && !mAsyncBusy; });
+}
+
+void CtrSaveJournal::StopAsyncCommitWorker() noexcept {
+    DrainAsyncCommits();
+    {
+        std::lock_guard<std::mutex> lock(mAsyncMutex);
+        mAsyncStop = true;
+    }
+    mAsyncCv.notify_all();
+    if (mAsyncThread.joinable()) {
+        mAsyncThread.join();
+    }
+}
+
+void CtrSaveJournal::ExecuteAsyncBufferedCommit(const AsyncCommitJob& job) {
+    const std::filesystem::path& file = job.File;
+    const std::string& key = job.Key;
+    const auto temporary = WithSuffix(file, kCtrSaveJournalTemporarySuffix);
+    const auto committed = WithSuffix(file, kCtrSaveJournalCommittedSuffix);
+
+    // 1. Ensure session backup of the pre-session file before overwriting it.
+    //    Check/register under mMutex, but run the card copy off-lock.
+    bool needBackup = false;
+    std::filesystem::path backupSource;
+    std::filesystem::path backupDestination;
+    std::filesystem::path backupGeneration;
+    {
+        std::scoped_lock lock(mMutex);
+        if (!mBackedUp.contains(key)) {
+            needBackup = true;
+            backupGeneration = Generation();
+            backupDestination =
+                backupGeneration / file.lexically_normal().lexically_relative(mDirectory);
+            backupSource = DiskCommittedPathLocked(file);
+        }
+    }
+    if (needBackup) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(backupSource, error)) {
+            std::scoped_lock lock(mMutex);
+            mBackedUp.insert(key);
+        } else if (CopyBackup(backupSource, backupDestination)) {
+            bool needRegister = false;
+            std::filesystem::path regGen;
+            {
+                std::scoped_lock lock(mMutex);
+                mBackedUp.insert(key);
+                if (!mGenerationRegistered) {
+                    mGenerationRegistered = true;
+                    needRegister = true;
+                    regGen = mGeneration;
+                }
+            }
+            if (needRegister) {
+                AppendBackupOrder(mBackupRoot, regGen.filename().string());
+                PruneCtrSaveBackups(mBackupRoot, kCtrSaveBackupGenerations, regGen);
+            }
+        } else {
+            std::fprintf(stderr, "SM3DL_SAVE_BACKUP_FAILED %s -> %s\n",
+                         backupSource.string().c_str(), backupDestination.string().c_str());
+            std::error_code emptyErr;
+            if (std::filesystem::is_empty(backupGeneration, emptyErr) && !emptyErr) {
+                std::filesystem::remove(backupGeneration, emptyErr);
+            }
+        }
+    }
+
+    // 2. Atomic write: temporary -> fsync -> .sm3dl-new -> ReplaceCtrSaveFile.
+    if (!file.parent_path().empty() &&
+        CtrLexicalDirectory(file.parent_path()) != mDirectory) {
+        std::error_code dirError;
+        std::filesystem::create_directories(file.parent_path(), dirError);
+    }
+    bool writeOk = false;
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (output) {
+            if (!job.Bytes.empty()) {
+                output.write(reinterpret_cast<const char*>(job.Bytes.data()),
+                             static_cast<std::streamsize>(job.Bytes.size()));
+            }
+            output.flush();
+            const std::streampos endPos = output.tellp();
+            output.close();
+            writeOk = static_cast<bool>(output) && !output.fail() &&
+                      endPos == static_cast<std::streampos>(job.Bytes.size());
+        }
+    }
+    bool committedOk = false;
+    bool stranded = false;
+    if (!writeOk || !SyncToDisk(temporary, false)) {
+        std::error_code existsError;
+        if (std::filesystem::exists(temporary, existsError)) {
+            MoveAside(mDirectory, mBackupRoot, {temporary}, "transaction with a failed write");
+        }
+    } else {
+        std::error_code renameError;
+        RenamePath(temporary, committed, renameError);
+        if (renameError) {
+            std::error_code rmErr;
+            std::filesystem::remove(temporary, rmErr);
+        } else if (!ReplaceCtrSaveFile(committed, file)) {
+            stranded = true;
+            std::fprintf(stderr, "SM3DL_SAVE_COMMIT_FAILED %s (kept in %s until it is installed)\n",
+                         file.string().c_str(), committed.string().c_str());
+        } else {
+            committedOk = true;
+        }
+    }
+
+    // 3. Reconcile metadata under mMutex (never blocking disk I/O).
+    std::scoped_lock lock(mMutex);
+    if (stranded) {
+        mStranded.insert(key);
+    } else if (committedOk) {
+        mStranded.erase(key);
+    }
+    if (auto cacheIt = mRamCache.find(key);
+        cacheIt != mRamCache.end() && cacheIt->second.AsyncCommitSeq == job.Seq) {
+        cacheIt->second.PinnedForAsync = false;
+    }
+}
+
+void CtrSaveJournal::AsyncCommitWorkerLoop() {
+    std::unique_lock<std::mutex> lock(mAsyncMutex);
+    for (;;) {
+        mAsyncCv.wait(lock, [this]() { return mAsyncStop || !mAsyncQueue.empty(); });
+        if (mAsyncQueue.empty()) {
+            if (mAsyncStop) {
+                return;
+            }
+            continue;
+        }
+        AsyncCommitJob job = std::move(mAsyncQueue.front());
+        mAsyncQueue.pop_front();
+        mAsyncBusy = true;
+        lock.unlock();
+
+        try {
+            ExecuteAsyncBufferedCommit(job);
+        } catch (...) {
+        }
+
+        lock.lock();
+        mAsyncBusy = false;
+        const uint32_t prev = mAsyncPendingCount.fetch_sub(1U, std::memory_order_release);
+        if (prev == 0U) {
+            mAsyncPendingCount.store(0U, std::memory_order_release);
+        }
+        if (mAsyncQueue.empty()) {
+            mAsyncDoneCv.notify_all();
+        }
+    }
+}
+
 std::string CtrSaveJournal::Key(const std::filesystem::path& file) const {
     return file.lexically_normal().generic_string();
 }
@@ -853,6 +1025,7 @@ void CtrSaveJournal::PrepareSessionBackup() {
     if (mSessionBackupPrepared.load(std::memory_order_acquire)) {
         return;
     }
+    DrainAsyncCommits();
     std::scoped_lock lock(mMutex);
     if (mSessionBackupPrepared.load(std::memory_order_relaxed) &&
         mPreparedSaveRoot == mDirectory) {
@@ -921,7 +1094,7 @@ void CtrSaveJournal::EvictCleanCacheIfNeededLocked(size_t incomingBytes,
     while (mTotalCachedBytes + incomingBytes > kMaxTotalCachedSaveBytes) {
         auto victim = mRamCache.end();
         for (auto it = mRamCache.begin(); it != mRamCache.end(); ++it) {
-            if (it->second.Dirty || it->first == keepKey) continue;
+            if (it->second.Dirty || it->second.PinnedForAsync || it->first == keepKey) continue;
             if (victim == mRamCache.end() || it->second.LastAccess < victim->second.LastAccess) {
                 victim = it;
             }
@@ -934,7 +1107,7 @@ void CtrSaveJournal::EvictCleanCacheIfNeededLocked(size_t incomingBytes,
 void CtrSaveJournal::StoreCleanCacheLocked(const std::string& key, std::vector<uint8_t> bytes) {
     if (bytes.size() > kMaxCachedSaveFileBytes || mPending.contains(key)) return;
     if (auto existing = mRamCache.find(key); existing != mRamCache.end()) {
-        if (existing->second.Dirty) return;
+        if (existing->second.Dirty || existing->second.PinnedForAsync) return;
         EraseCacheEntryLocked(existing);
     }
     EvictCleanCacheIfNeededLocked(bytes.size(), key);
@@ -1161,7 +1334,11 @@ bool CtrSaveJournal::ReadFile(const std::filesystem::path& file, uint64_t offset
 bool CtrSaveJournal::WriteFile(const std::filesystem::path& file, uint64_t& writer,
                                uint64_t offset, std::span<const uint8_t> data,
                                uint64_t* outNewSize) {
-    std::scoped_lock lock(mMutex);
+    if (data.size() > kMaxCachedSaveFileBytes ||
+        offset > kMaxCachedSaveFileBytes - data.size()) {
+        DrainAsyncCommits();
+    }
+    std::unique_lock<std::recursive_mutex> lock(mMutex);
     RecoverOnce();
     if (writer == 0U) writer = mNextWriter++;
     const auto key = Key(file);
@@ -1210,7 +1387,14 @@ bool CtrSaveJournal::WriteFile(const std::filesystem::path& file, uint64_t& writ
     }
 
     // Starting a new transaction: install any stranded .sm3dl-new first.
-    if (mStranded.contains(key) && !InstallStranded(key)) return false;
+    if (mStranded.contains(key)) {
+        if (mAsyncPendingCount.load(std::memory_order_acquire) != 0U) {
+            lock.unlock();
+            DrainAsyncCommits();
+            lock.lock();
+        }
+        if (mStranded.contains(key) && !InstallStranded(key)) return false;
+    }
 
     auto cacheIt = mRamCache.find(key);
     bool haveInRam = (cacheIt != mRamCache.end());
@@ -1289,6 +1473,9 @@ bool CtrSaveJournal::WriteFile(const std::filesystem::path& file, uint64_t& writ
 
 bool CtrSaveJournal::ResizeFile(const std::filesystem::path& file, uint64_t& writer,
                                 uint64_t size) {
+    if (size > kMaxCachedSaveFileBytes) {
+        DrainAsyncCommits();
+    }
     std::scoped_lock lock(mMutex);
     RecoverOnce();
     if (writer == 0U) writer = mNextWriter++;
@@ -1424,6 +1611,7 @@ void CtrSaveJournal::NotifyFileCreated(const std::filesystem::path& file, uint64
 
 void CtrSaveJournal::NotifyFileRenamed(const std::filesystem::path& source,
                                        const std::filesystem::path& destination) {
+    DrainAsyncCommits();
     std::scoped_lock lock(mMutex);
     const auto srcKey = Key(source);
     const auto dstKey = Key(destination);
@@ -1438,9 +1626,11 @@ void CtrSaveJournal::NotifyFileRenamed(const std::filesystem::path& source,
 }
 
 void CtrSaveJournal::InvalidateUnder(const std::filesystem::path& directory) {
+    DrainAsyncCommits();
     std::scoped_lock lock(mMutex);
     for (auto it = mRamCache.begin(); it != mRamCache.end();) {
-        if (!it->second.Dirty && CtrPathWithin(directory, std::filesystem::path(it->first))) {
+        if (!it->second.Dirty && !it->second.PinnedForAsync &&
+            CtrPathWithin(directory, std::filesystem::path(it->first))) {
             auto next = std::next(it);
             EraseCacheEntryLocked(it);
             it = next;
@@ -1521,6 +1711,7 @@ bool CtrSaveJournal::BeginWrite(const std::filesystem::path& file, uint64_t& wri
                                 std::optional<uint64_t> coversFromStartTo,
                                 bool* truncateOnOpen,
                                 std::optional<uint64_t> knownExistingSize) {
+    DrainAsyncCommits();
     std::scoped_lock lock(mMutex);
     if (truncateOnOpen != nullptr) *truncateOnOpen = false;
     RecoverOnce();
@@ -1621,6 +1812,38 @@ bool CtrSaveJournal::CommitNow(const std::string& key) {
         if (cacheIt == mRamCache.end()) {
             mPending.erase(pending);
             return false;
+        }
+        if (mAsyncBufferedCommit.load(std::memory_order_acquire)) {
+            AsyncCommitJob job;
+            job.Key = key;
+            job.File = file;
+            job.Bytes = cacheIt->second.Bytes;
+            job.Seq = ++mAsyncSeq;
+            cacheIt->second.Dirty = false;
+            cacheIt->second.PinnedForAsync = true;
+            cacheIt->second.AsyncCommitSeq = job.Seq;
+            mPending.erase(pending);
+            {
+                std::lock_guard<std::mutex> asyncLock(mAsyncMutex);
+                bool coalesced = false;
+                for (auto& existing : mAsyncQueue) {
+                    if (existing.Key == key) {
+                        existing.Bytes = std::move(job.Bytes);
+                        existing.Seq = job.Seq;
+                        coalesced = true;
+                        break;
+                    }
+                }
+                if (!coalesced) {
+                    mAsyncPendingCount.fetch_add(1U, std::memory_order_release);
+                    mAsyncQueue.push_back(std::move(job));
+                }
+                if (!mAsyncThread.joinable() && !mAsyncStop) {
+                    mAsyncThread = std::thread([this]() { AsyncCommitWorkerLoop(); });
+                }
+            }
+            mAsyncCv.notify_one();
+            return true;
         }
         // Without a backup the save stays protected by the atomic swap: does not block.
         Backup(file, false);
@@ -1729,7 +1952,7 @@ void CtrSaveJournal::RetainWriters(const std::set<uint64_t>& writers) {
     // Drop clean RAM cache entries on savestate restore while retaining any
     // active dirty transactions.
     for (auto it = mRamCache.begin(); it != mRamCache.end();) {
-        if (!it->second.Dirty) {
+        if (!it->second.Dirty && !it->second.PinnedForAsync) {
             auto next = std::next(it);
             EraseCacheEntryLocked(it);
             it = next;
@@ -1740,6 +1963,7 @@ void CtrSaveJournal::RetainWriters(const std::set<uint64_t>& writers) {
 }
 
 bool CtrSaveJournal::PrepareDelete(const std::filesystem::path& file) {
+    DrainAsyncCommits();
     std::scoped_lock lock(mMutex);
     RecoverOnce();
     if (!Backup(file, true)) return false;
@@ -1756,9 +1980,14 @@ bool CtrSaveJournal::PrepareDelete(const std::filesystem::path& file) {
 }
 
 bool CtrSaveJournal::MoveSaveAsideForFormat() {
+    DrainAsyncCommits();
     std::scoped_lock lock(mMutex);
     RecoverOnce();
+    // Format moves the whole folder aside: finish any pending transactions
+    // synchronously on disk before renaming the folder.
+    const bool prevAsync = mAsyncBufferedCommit.exchange(false, std::memory_order_acq_rel);
     CommitAll();
+    mAsyncBufferedCommit.store(prevAsync, std::memory_order_release);
     std::error_code error;
     if (!std::filesystem::exists(mDirectory, error) || std::filesystem::is_empty(mDirectory, error)) {
         mPending.clear();
@@ -1818,6 +2047,7 @@ std::set<std::string> CtrSaveJournal::PendingAndStrandedRelativePaths() const {
 }
 
 void CtrSaveJournal::ResetAfterExternalRestore() {
+    DrainAsyncCommits();
     std::scoped_lock lock(mMutex);
     mPending.clear();
     mStranded.clear();
@@ -2041,6 +2271,7 @@ bool CaptureCtrSaveDataSnapshot(const std::filesystem::path& saveDir,
     }
     const auto root = CtrLexicalDirectory(saveDir);
     if (journal != nullptr) {
+        journal->DrainAsyncCommits();
         journal->RecoverOnce();
     }
     std::error_code fsError;
@@ -2225,6 +2456,9 @@ bool RestoreCtrSaveDataFromBackup(const std::filesystem::path& saveDir,
     }
     const auto root = CtrLexicalDirectory(saveDir);
     const auto backup = CtrLexicalDirectory(backupDir);
+    if (journal != nullptr) {
+        journal->DrainAsyncCommits();
+    }
     std::error_code fsError;
     if (!std::filesystem::is_directory(backup, fsError) || fsError) {
         SetSaveSafetyError(error, "backup directory does not exist: " + backup.string());
@@ -2407,6 +2641,9 @@ bool ApplyCtrSaveDataSnapshotAtomically(const std::filesystem::path& saveDir,
         return false;
     }
     const auto root = CtrLexicalDirectory(saveDir);
+    if (journal != nullptr) {
+        journal->DrainAsyncCommits();
+    }
     std::error_code checkError;
     const bool rootExisted = std::filesystem::exists(root, checkError);
     if (checkError) {

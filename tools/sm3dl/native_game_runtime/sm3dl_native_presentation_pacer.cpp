@@ -191,9 +191,20 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 mNextDeadline.time_since_epoch())
                 .count();
-        const int64_t snappedNs = SnapDeadlineToVsync(
-            deadlineNs, vsync.LastVsyncNs, vsync.PeriodNs,
-            static_cast<double>(mVsyncOffset.count()));
+        // Snap cleanly onto the vsync grid on the very first anchored wait
+        // after startup or ResetDeadline(), then smoothly slew at <= 150 us per
+        // frame so mid-gameplay vsync re-locks or phase shifts never inject a
+        // multi-millisecond single-frame hitch.
+        const int64_t snappedNs =
+            mVsyncGridLocked
+                ? SlewDeadlineToVsync(deadlineNs, vsync.LastVsyncNs,
+                                      vsync.PeriodNs,
+                                      static_cast<double>(mVsyncOffset.count()),
+                                      kDefaultMaxVsyncPhaseSlewNs)
+                : SnapDeadlineToVsync(deadlineNs, vsync.LastVsyncNs,
+                                      vsync.PeriodNs,
+                                      static_cast<double>(mVsyncOffset.count()));
+        mVsyncGridLocked = true;
         mNextDeadline = std::chrono::steady_clock::time_point(
             std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                 std::chrono::nanoseconds(snappedNs)));
@@ -272,7 +283,11 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
     const auto spinStart = now;
     if (spinDuration.count() > 0) {
         while ((now = std::chrono::steady_clock::now()) < mNextDeadline) {
+#if defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#else
             std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
         }
     }
     mStats.SpinSeconds +=
@@ -323,6 +338,7 @@ void NativeRealtimeRefreshPacer::ResetDeadline() noexcept {
     mNextDeadline = std::chrono::steady_clock::now();
     mNanosecondRemainder = 0;
     mVsyncWasValid = false;
+    mVsyncGridLocked = false;
     mDrainArmed = true;
     mBacklogDrainPending = false;
 }

@@ -21,6 +21,7 @@
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_guest_overrides.h"
 #include "sm3dl_hang_watchdog.h"
+#include "sm3dl_switch_clocks.h"
 #include "sm3dl_switch_threads.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
@@ -587,6 +588,9 @@ void NativeA32WindowSession::Setup() {
     hostConfig.FrameBoundary = frameBoundaryProvider.get();
   }
   hostConfig.BackupSaveDataOnOpen = true;
+#if defined(__SWITCH__)
+  hostConfig.AsyncSaveCommits = true;
+#endif
   auto &hostServices = hostServicesStorage.emplace(std::move(hostConfig));
   // Overlap the session's verified save backup on a background thread with
   // process mount, renderer, UI, and audio init; joined cleanly before any
@@ -2551,8 +2555,9 @@ void NativeA32WindowSession::Setup() {
     }
     // config/dynamic_resolution (SM3DL_DYNAMIC_RESOLUTION): "0"/"off" disables;
     // any other present value enables with optional lowest scale
-    // (sm3dl_native_dynamic_resolution.h). Native 60 Hz titles default to on so
-    // transient high-scale GPU peaks stay locked at 60 FPS.
+    // (sm3dl_native_dynamic_resolution.h). Default on for Switch titles (both
+    // native 60 Hz and 30->60 Hz interpolated) so heavy docked GPU peaks stay
+    // locked under 16.7 ms while light scenes remain at full native MaxScale.
     if (const auto text =
             readText("dynamic_resolution", "SM3DL_DYNAMIC_RESOLUTION")) {
       const std::string value = trimmed(*text);
@@ -2562,8 +2567,12 @@ void NativeA32WindowSession::Setup() {
         options.DynamicResolution = true;
         options.DynamicResolutionText = value;
       }
-    } else if (StarboardCtr::GetTitleHooks().Native60Hz) {
+    } else {
+#if defined(__SWITCH__)
       options.DynamicResolution = true;
+#else
+      options.DynamicResolution = StarboardCtr::GetTitleHooks().Native60Hz;
+#endif
     }
     // config/fps60_mode: legacy (default), adaptive, strict60 (A/B of the
     // presentation cadence, sm3dl_native_cadence_governor.h). Without it,
@@ -2577,6 +2586,7 @@ void NativeA32WindowSession::Setup() {
   }
 
 #if defined(__SWITCH__)
+  Sm3dlNativeGame::WarmSwitchClockReader();
   WriteSwitchBootStage("runtime_loop");
 #endif
 }

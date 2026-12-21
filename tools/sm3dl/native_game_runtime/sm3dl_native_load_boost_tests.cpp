@@ -110,7 +110,7 @@ int main() {
         Require(NativeLoadBoost::kNative60HzActiveDrawBlockBudget == 2048U,
                 "60 Hz native active draw block budget mismatch");
         Require(NativeLoadBoost::kDefaultBackgroundBlockQuantum == 10'000U &&
-                    NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum == 100'000U,
+                    NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum == 12'000U,
                 "background block quantum constants mismatch");
 
         NativeLoadBoost native60Boost;
@@ -150,20 +150,23 @@ int main() {
         Require(native60Boost.Allows(true, 0.010, false, /*hadDraws=*/false),
                 "60 Hz zero-draw loading screen was capped by draw budget");
 
-        // Slice block budget: capped at 2048 during active 60 Hz draws,
-        // preserved on 30 Hz draws, enlarged to 100,000 on zero-draw loads.
+        // Slice block budget: capped at 2048 during active draws on both 60 Hz
+        // and 30 Hz titles, and bounded to 12,000 on zero-draw loads so slices
+        // check the wall-clock deadline cleanly inside 16.67 ms.
         Require(NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum == 256U,
                 "60 Hz foreground resume background quantum mismatch");
         Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/true) == 2048U,
                 "60 Hz active draw slice was not capped to 2048");
         Require(native60Boost.SliceBlockBudget(1024U, /*hadDraws=*/true, /*native60Hz=*/true) == 1024U,
                 "60 Hz active draw slice enlarged smaller caller budget");
-        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false) == 16384U,
-                "30 Hz active draw slice changed requested budget");
-        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/true) == 100'000U,
-                "zero-draw loading slice did not raise block budget to 100,000");
-        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/false) == 100'000U,
-                "zero-draw loading slice on 30 Hz did not raise block budget to 100,000");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false) == 2048U,
+                "30 Hz active draw slice was not capped to 2048");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/true) == 12'000U,
+                "zero-draw loading slice was not bounded to 12,000");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/false) == 12'000U,
+                "zero-draw loading slice on 30 Hz was not bounded to 12,000");
+        Require(native60Boost.SliceBlockBudget(4096U, /*hadDraws=*/false, /*native60Hz=*/true) == 4096U,
+                "zero-draw loading slice enlarged smaller caller budget");
         Require(native60Boost.SliceBlockBudget(0U, /*hadDraws=*/false, /*native60Hz=*/false) == 0U,
                 "zero requested budget must remain zero");
 
@@ -173,14 +176,14 @@ int main() {
         {
             Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum loadScope(
                 NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum);
-            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 100'000U,
+            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 12'000U,
                     "scoped zero-draw quantum did not apply");
             {
                 Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum innerScope(4096U);
                 Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 4096U,
                         "nested quantum scope did not apply");
             }
-            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 100'000U,
+            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 12'000U,
                     "nested quantum scope did not restore outer quantum");
         }
         Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 10'000U,

@@ -23,11 +23,16 @@ namespace Sm3dlNativeGame {
 // sys-clk is opened the first time and kept. A field that could not be read
 // is -1 (clk_src=none when sys-clk is not running).
 std::string SwitchClockPerfSummary();
+// Spawns the background sys-clk reader thread and kicks off its first async
+// reading during startup setup so the first perf.txt window on live frames
+// never hits an 8 ms thread-creation spike.
+void WarmSwitchClockReader();
 // Stops and joins the background sys-clk reader thread and closes its IPC
 // session before returning to nx-hbloader. Safe to call even if never started.
 void ShutdownSwitchClockReader() noexcept;
 #else
 inline std::string SwitchClockPerfSummary() { return {}; }
+inline void WarmSwitchClockReader() {}
 inline void ShutdownSwitchClockReader() noexcept {}
 #endif
 

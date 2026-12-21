@@ -141,6 +141,7 @@ struct Sm3dlPicaVisualFrameAccumulatorState {
     std::vector<Sm3dlPicaVulkanDrawPlan> PendingDraws;
     std::vector<Sm3dlPicaMemoryFillSubmission> PendingMemoryFills;
     std::vector<Sm3dlPicaDisplayTransferSubmission> PendingDisplayTransfers;
+    uint64_t DependencyExecutedThroughCompletionId = 0;
 };
 
 struct Sm3dlPicaVisualContinuityTrackerState {
@@ -402,7 +403,7 @@ class Sm3dlPicaVisualFrameAccumulator final {
     // Views only the unexecuted native prefix. The owning plans remain available
     // for the complete visual frame and its subsequent interpolated samples.
     bool ViewDependencyWork(Sm3dlPicaVisualFrameViewSample& output);
-    void CompleteDependencyWork();
+    void CompleteDependencyWork(bool executedOnGpu = true);
     // Replaces deferred placeholders among the pending draws up to a
     // submission (sm3dl_native_pica_deferred_plan.h) before they execute.
     bool ResolveDeferredDraws(
@@ -414,6 +415,7 @@ class Sm3dlPicaVisualFrameAccumulator final {
 
   private:
     uint64_t mNextSequence = 1;
+    uint64_t mDependencyExecutedThroughCompletionId = 0;
     bool mMoveFreeFinish = true;
     std::vector<Sm3dlPicaVulkanDrawPlan> mPendingDraws;
     std::vector<Sm3dlPicaMemoryFillSubmission> mPendingMemoryFills;

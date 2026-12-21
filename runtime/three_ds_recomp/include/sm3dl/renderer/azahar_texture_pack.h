@@ -272,6 +272,13 @@ void DownscaleRg8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t*
 void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelFormat format,
                           std::vector<uint8_t>& out);
 
+[[nodiscard]] constexpr int ResolveSwitchTexturePackWorkerPriority(bool bootPrewarmActive) noexcept {
+    // Horizon OS does not time-slice below 0x3B. Render runs at 0x2D, so
+    // texture-pack workers must stay strictly below Render (>= 0x2E): 0x2E
+    // during boot prewarm only, and 0x3B during live menus and gameplay.
+    return bootPrewarmActive ? 0x2E : 0x3B;
+}
+
 class AzaharTexturePackRuntime final {
   public:
     AzaharTexturePackRuntime();

@@ -618,7 +618,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                     } else {
                         flushGxBatch();
                         SynchronizePicaAsync(memory);
-                        if (commandId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy)) {
+                        if (mConfig.HoldPicaAsyncOnTextureCopy &&
+                            commandId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy)) {
                             // Four seconds of refreshes: longer than a wipe.
                             mConfig.PicaAsync->HoldForRefreshes(240U);
                         }

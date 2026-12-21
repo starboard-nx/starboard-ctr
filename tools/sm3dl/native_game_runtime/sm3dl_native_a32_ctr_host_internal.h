@@ -761,12 +761,17 @@ struct CtrRomFsBlockCache {
     static constexpr size_t kMaxCachedBlocks = 2048U; // 128 MiB RAM read-ahead + reuse cache
     static constexpr size_t kMinMissReadBlocks = 4U;  // 256 KiB cold read grabs sibling RomFS archives
     static constexpr size_t kMaxReadAheadBlocks = 8U; // up to 512 KiB sequential read-ahead
+    static constexpr size_t kPrefetchLeadBlocks = 2U; // trigger background prefetch 128 KiB before frontier
+    static constexpr size_t kPrefetchRunBlocks = 4U;  // background prefetch 256 KiB per sequential stream
 #else
     static constexpr size_t kMaxCachedBlocks = 64U; // 4 MiB cache on desktop/tests
     static constexpr size_t kMinMissReadBlocks = 1U;
     static constexpr size_t kMaxReadAheadBlocks = 4U; // up to 256 KiB sequential read-ahead
+    static constexpr size_t kPrefetchLeadBlocks = 2U;
+    static constexpr size_t kPrefetchRunBlocks = 2U;
 #endif
     static constexpr size_t kMaxCoalescedBlocks = 16U; // up to 1 MiB per coalesced read
+    static constexpr size_t kSequentialStreamSlots = 16U;
 
     explicit CtrRomFsBlockCache(std::filesystem::path path)
         : Path(std::move(path)) {}
@@ -775,8 +780,14 @@ struct CtrRomFsBlockCache {
         if (openedStream != nullptr) {
             *openedStream = false;
         }
-        std::scoped_lock lock(Mutex);
-        return EnsureOpenLocked(openedStream);
+        {
+            std::scoped_lock lock(Mutex);
+            if (FileSizeReady) {
+                return true;
+            }
+        }
+        std::scoped_lock streamLock(StreamMutex);
+        return EnsureOpenStreamLocked(openedStream);
     }
 
     uint64_t FileSizeBytes() const {
@@ -808,8 +819,11 @@ struct CtrRomFsBlockCache {
     // Warm can fill it: the range is valid, small enough for the cache and
     // at least one of its blocks is missing.
     bool NeedsWarm(uint64_t offset, size_t size) {
+        if (!EnsureOpen()) {
+            return false;
+        }
         std::scoped_lock lock(Mutex);
-        if (size == 0U || !EnsureOpenLocked(nullptr) || offset > FileSize ||
+        if (size == 0U || offset > FileSize ||
             size > FileSize - offset || size > (kMaxCachedBlocks / 2U) * kBlockBytes) {
             return false;
         }
@@ -822,17 +836,63 @@ struct CtrRomFsBlockCache {
         return false;
     }
 
+    // Plans a proactive non-blocking sequential prefetch ahead of a completed
+    // sequential stream read (such as BGM .bcstm streaming) before the guest
+    // hits the uncached frontier. Returns true with a deduplicated byte range
+    // for CtrRomFsWarmWorker::SubmitPrefetch.
+    bool PlanSequentialPrefetch(uint64_t readEndOffset, uint64_t& outOffset,
+                                size_t& outSize) {
+        std::scoped_lock lock(Mutex);
+        if (!FileSizeReady || FileSize == 0U || readEndOffset == 0U ||
+            readEndOffset >= FileSize) {
+            return false;
+        }
+        SequentialStream* matchedCursor = nullptr;
+        for (auto& cursor : StreamCursors) {
+            if (cursor.EndOffset == readEndOffset && cursor.SequentialHits > 0U) {
+                matchedCursor = &cursor;
+                break;
+            }
+        }
+        if (matchedCursor == nullptr) {
+            return false;
+        }
+        const uint64_t totalFileBlocks = (FileSize + kBlockBytes - 1U) >> kBlockShift;
+        const uint64_t curBlock = (readEndOffset - 1U) >> kBlockShift;
+        uint64_t firstMissing = std::numeric_limits<uint64_t>::max();
+        for (uint64_t lead = 1U; lead <= kPrefetchLeadBlocks; ++lead) {
+            const uint64_t probe = curBlock + lead;
+            if (probe >= totalFileBlocks) {
+                break;
+            }
+            if (!BlockIndexToSlot.contains(probe)) {
+                firstMissing = probe;
+                break;
+            }
+        }
+        if (firstMissing == std::numeric_limits<uint64_t>::max() ||
+            firstMissing == matchedCursor->LastPrefetchStartBlock) {
+            return false;
+        }
+        matchedCursor->LastPrefetchStartBlock = firstMissing;
+        outOffset = firstMissing << kBlockShift;
+        outSize = static_cast<size_t>(std::min<uint64_t>(
+            static_cast<uint64_t>(kPrefetchRunBlocks) * kBlockBytes,
+            FileSize - outOffset));
+        return outSize != 0U;
+    }
+
     // Fills the missing blocks of [offset, offset + size) through a second
     // stream of the same file. The card read runs without the cache lock (a
     // reader of cached blocks on another thread is not held up); the lock is
     // taken only to copy the blocks in. One warm at a time.
     bool Warm(uint64_t offset, size_t size) {
+        if (!EnsureOpen()) {
+            return false;
+        }
         uint64_t fileSize = 0U;
         {
             std::scoped_lock lock(Mutex);
-            if (!EnsureOpenLocked(nullptr)) {
-                return false;
-            }
             fileSize = FileSize;
         }
         if (size == 0U || offset >= fileSize) {
@@ -953,20 +1013,31 @@ struct CtrRomFsBlockCache {
             return false;
         }
 
-        std::scoped_lock lock(Mutex);
-        if (!EnsureOpenLocked(openedStream)) {
+        if (!EnsureOpen(openedStream)) {
             return false;
         }
         if (size == 0U) {
             return true;
         }
-        if (offset > FileSize || size > FileSize - offset) {
-            return false;
+        uint64_t fileSize = 0U;
+        bool isSequential = false;
+        {
+            std::scoped_lock lock(Mutex);
+            fileSize = FileSize;
+            if (offset > fileSize || size > fileSize - offset) {
+                return false;
+            }
+            isSequential = ObserveSequentialReadLocked(offset, size);
         }
 
         // Very large single reads (> half cache capacity) stream directly to avoid
-        // thrashing the warm block cache while reusing CoalesceBuffer.
+        // thrashing the warm block cache while reusing CoalesceBuffer. Never hold
+        // Mutex across blocking card I/O.
         if (size > (kMaxCachedBlocks / 2U) * kBlockBytes) {
+            std::scoped_lock streamLock(StreamMutex);
+            if (!EnsureOpenStreamLocked(nullptr)) {
+                return false;
+            }
             constexpr size_t kDirectChunkBytes = 4U * kBlockBytes; // 256 KiB reusable scratch
             if (CoalesceBuffer.size() < kDirectChunkBytes) {
                 CoalesceBuffer.resize(kDirectChunkBytes);
@@ -983,10 +1054,13 @@ struct CtrRomFsBlockCache {
             while (copied < size) {
                 const size_t chunk = std::min(size - copied, kDirectChunkBytes);
                 DelayCardRead();
-                    Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
+                Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
                             static_cast<std::streamsize>(chunk));
                 const std::streamsize got = Stream.gcount();
-                ++StreamReadCalls;
+                {
+                    std::scoped_lock lock(Mutex);
+                    ++StreamReadCalls;
+                }
                 if (Stream.bad() || static_cast<size_t>(got) != chunk) {
                     StreamCursor = std::numeric_limits<uint64_t>::max();
                     return false;
@@ -1001,17 +1075,12 @@ struct CtrRomFsBlockCache {
                 copied += chunk;
             }
             StreamCursor = offset + size;
-            LastReadEnd = offset + size;
             return true;
         }
 
         const uint64_t firstBlock = offset >> kBlockShift;
         const uint64_t lastBlock = (offset + size - 1U) >> kBlockShift;
-        const uint64_t totalFileBlocks = (FileSize + kBlockBytes - 1U) >> kBlockShift;
-        const bool isSequential =
-            (LastReadEnd != std::numeric_limits<uint64_t>::max()) &&
-            (offset >= LastReadEnd) &&
-            ((offset - LastReadEnd) <= kBlockBytes);
+        const uint64_t totalFileBlocks = (fileSize + kBlockBytes - 1U) >> kBlockShift;
 
         size_t copied = 0U;
         uint64_t curOffset = offset;
@@ -1020,16 +1089,32 @@ struct CtrRomFsBlockCache {
             const size_t inBlockOffset = static_cast<size_t>(curOffset & (kBlockBytes - 1U));
             const size_t want = std::min(size - copied, kBlockBytes - inBlockOffset);
 
-            size_t slotIndex = 0U;
-            const auto found = BlockIndexToSlot.find(blockIndex);
-            if (found != BlockIndexToSlot.end()) {
-                slotIndex = found->second;
-                Slots[slotIndex].Referenced = true;
-            } else {
-                // Coalesce contiguous missing blocks for this request into one
-                // Stream.read(), plus optional sequential read-ahead up to
-                // kMaxReadAheadBlocks (256 KiB), capped to FileSize.
-                size_t runCount = 1U;
+            // Fast path: check RAM block cache under Mutex without touching StreamMutex.
+            size_t runCount = 0U;
+            {
+                std::scoped_lock lock(Mutex);
+                const auto found = BlockIndexToSlot.find(blockIndex);
+                if (found != BlockIndexToSlot.end()) {
+                    auto& slot = Slots[found->second];
+                    slot.Referenced = true;
+                    if (inBlockOffset >= slot.ValidBytes ||
+                        (slot.ValidBytes - inBlockOffset) < want) {
+                        return false;
+                    }
+                    if (!sink(copied,
+                              std::span<const uint8_t>(slot.Data.data() + inBlockOffset, want))) {
+                        if (sinkFailed != nullptr) {
+                            *sinkFailed = true;
+                        }
+                        return false;
+                    }
+                    copied += want;
+                    curOffset += want;
+                    continue;
+                }
+                // Miss: plan coalesced missing run + optional sequential read-ahead,
+                // then release Mutex before performing blocking SD card I/O.
+                runCount = 1U;
                 while (runCount < kMaxCoalescedBlocks &&
                        (blockIndex + runCount) <= lastBlock &&
                        !BlockIndexToSlot.contains(blockIndex + runCount)) {
@@ -1051,96 +1136,86 @@ struct CtrRomFsBlockCache {
                         ++readAhead;
                     }
                 }
-
-                const uint64_t runStartOffset = blockIndex << kBlockShift;
-                if (runStartOffset > maxOff || runStartOffset >= FileSize) {
-                    return false;
-                }
-                const uint64_t availableFromRun = FileSize - runStartOffset;
-                const size_t readBytes = static_cast<size_t>(std::min<uint64_t>(
-                    static_cast<uint64_t>(runCount) * kBlockBytes, availableFromRun));
-                const uint64_t protectStart = firstBlock;
-                const uint64_t protectEnd = std::max(lastBlock, blockIndex + runCount - 1U);
-
-                if (runCount == 1U) {
-                    slotIndex = AllocateSlotLocked(protectStart, protectEnd);
-                    auto& slot = Slots[slotIndex];
-                    Stream.clear();
-                    if (StreamCursor != runStartOffset) {
-                        Stream.seekg(static_cast<std::streamoff>(runStartOffset), std::ios::beg);
-                        if (!Stream) {
-                            StreamCursor = std::numeric_limits<uint64_t>::max();
-                            return false;
-                        }
-                    }
-                    DelayCardRead();
-                    Stream.read(reinterpret_cast<char*>(slot.Data.data()),
-                                static_cast<std::streamsize>(readBytes));
-                    const std::streamsize got = Stream.gcount();
-                    ++StreamReadCalls;
-                    if (Stream.bad() || got <= 0) {
-                        StreamCursor = std::numeric_limits<uint64_t>::max();
-                        slot.ValidBytes = 0U;
-                        slot.BlockIndex = std::numeric_limits<uint64_t>::max();
-                        return false;
-                    }
-                    slot.BlockIndex = blockIndex;
-                    slot.ValidBytes = static_cast<size_t>(got);
-                    slot.Referenced = true;
-                    StreamCursor = (!Stream.eof() && !Stream.fail())
-                                       ? (runStartOffset + slot.ValidBytes)
-                                       : std::numeric_limits<uint64_t>::max();
-                    BlockIndexToSlot.emplace(blockIndex, slotIndex);
-                } else {
-                    if (CoalesceBuffer.size() < readBytes) {
-                        CoalesceBuffer.resize(readBytes);
-                    }
-                    Stream.clear();
-                    if (StreamCursor != runStartOffset) {
-                        Stream.seekg(static_cast<std::streamoff>(runStartOffset), std::ios::beg);
-                        if (!Stream) {
-                            StreamCursor = std::numeric_limits<uint64_t>::max();
-                            return false;
-                        }
-                    }
-                    DelayCardRead();
-                    Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
-                                static_cast<std::streamsize>(readBytes));
-                    const std::streamsize got = Stream.gcount();
-                    ++StreamReadCalls;
-                    if (Stream.bad() || got <= 0) {
-                        StreamCursor = std::numeric_limits<uint64_t>::max();
-                        return false;
-                    }
-                    const size_t totalGot = static_cast<size_t>(got);
-                    StreamCursor = (!Stream.eof() && !Stream.fail())
-                                       ? (runStartOffset + totalGot)
-                                       : std::numeric_limits<uint64_t>::max();
-                    for (size_t b = 0U; b < runCount; ++b) {
-                        const size_t sliceStart = b * kBlockBytes;
-                        if (sliceStart >= totalGot) {
-                            break;
-                        }
-                        const size_t sliceLen = std::min(kBlockBytes, totalGot - sliceStart);
-                        const uint64_t curBlockIdx = blockIndex + b;
-                        const size_t dstSlotIdx = AllocateSlotLocked(protectStart, protectEnd);
-                        auto& dstSlot = Slots[dstSlotIdx];
-                        std::memcpy(dstSlot.Data.data(),
-                                    CoalesceBuffer.data() + sliceStart, sliceLen);
-                        dstSlot.BlockIndex = curBlockIdx;
-                        dstSlot.ValidBytes = sliceLen;
-                        dstSlot.Referenced = (curBlockIdx <= lastBlock);
-                        BlockIndexToSlot.emplace(curBlockIdx, dstSlotIdx);
-                        if (b == 0U) {
-                            slotIndex = dstSlotIdx;
-                        }
-                    }
-                    if (!BlockIndexToSlot.contains(blockIndex)) {
-                        return false;
-                    }
-                }
             }
 
+            const uint64_t runStartOffset = blockIndex << kBlockShift;
+            if (runStartOffset > maxOff || runStartOffset >= fileSize) {
+                return false;
+            }
+            const uint64_t availableFromRun = fileSize - runStartOffset;
+            const size_t readBytes = static_cast<size_t>(std::min<uint64_t>(
+                static_cast<uint64_t>(runCount) * kBlockBytes, availableFromRun));
+            const uint64_t protectStart = firstBlock;
+            const uint64_t protectEnd = std::max(lastBlock, blockIndex + runCount - 1U);
+
+            // Lock ordering: strictly StreamMutex -> Mutex (never reversed).
+            // Blocking Stream.read() runs while Mutex is unlocked so cached hits
+            // and Warm() never stall behind an in-flight SD read.
+            std::scoped_lock streamLock(StreamMutex);
+            if (!EnsureOpenStreamLocked(nullptr)) {
+                return false;
+            }
+            if (CoalesceBuffer.size() < readBytes) {
+                CoalesceBuffer.resize(readBytes);
+            }
+            Stream.clear();
+            if (StreamCursor != runStartOffset) {
+                Stream.seekg(static_cast<std::streamoff>(runStartOffset), std::ios::beg);
+                if (!Stream) {
+                    StreamCursor = std::numeric_limits<uint64_t>::max();
+                    return false;
+                }
+            }
+            DelayCardRead();
+            Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
+                        static_cast<std::streamsize>(readBytes));
+            const std::streamsize got = Stream.gcount();
+            if (Stream.bad() || got <= 0) {
+                StreamCursor = std::numeric_limits<uint64_t>::max();
+                std::scoped_lock lock(Mutex);
+                ++StreamReadCalls;
+                return false;
+            }
+            const size_t totalGot = static_cast<size_t>(got);
+            StreamCursor = (!Stream.eof() && !Stream.fail())
+                               ? (runStartOffset + totalGot)
+                               : std::numeric_limits<uint64_t>::max();
+
+            std::scoped_lock lock(Mutex);
+            ++StreamReadCalls;
+            size_t slotIndex = 0U;
+            bool haveSlot = false;
+            for (size_t b = 0U; b < runCount; ++b) {
+                const size_t sliceStart = b * kBlockBytes;
+                if (sliceStart >= totalGot) {
+                    break;
+                }
+                const uint64_t curBlockIdx = blockIndex + b;
+                const auto existing = BlockIndexToSlot.find(curBlockIdx);
+                if (existing != BlockIndexToSlot.end()) {
+                    if (b == 0U) {
+                        slotIndex = existing->second;
+                        haveSlot = true;
+                    }
+                    continue;
+                }
+                const size_t sliceLen = std::min(kBlockBytes, totalGot - sliceStart);
+                const size_t dstSlotIdx = AllocateSlotLocked(protectStart, protectEnd);
+                auto& dstSlot = Slots[dstSlotIdx];
+                std::memcpy(dstSlot.Data.data(),
+                            CoalesceBuffer.data() + sliceStart, sliceLen);
+                dstSlot.BlockIndex = curBlockIdx;
+                dstSlot.ValidBytes = sliceLen;
+                dstSlot.Referenced = (curBlockIdx <= lastBlock);
+                BlockIndexToSlot.emplace(curBlockIdx, dstSlotIdx);
+                if (b == 0U) {
+                    slotIndex = dstSlotIdx;
+                    haveSlot = true;
+                }
+            }
+            if (!haveSlot) {
+                return false;
+            }
             const auto& slot = Slots[slotIndex];
             if (inBlockOffset >= slot.ValidBytes || (slot.ValidBytes - inBlockOffset) < want) {
                 return false;
@@ -1155,7 +1230,6 @@ struct CtrRomFsBlockCache {
             copied += want;
             curOffset += want;
         }
-        LastReadEnd = offset + size;
         return true;
     }
 
@@ -1167,7 +1241,40 @@ struct CtrRomFsBlockCache {
         }
     }
 
-    bool EnsureOpenLocked(bool* openedStream) {
+    bool ObserveSequentialReadLocked(uint64_t offset, size_t size) noexcept {
+        const uint64_t endOffset = offset + size;
+        size_t bestIdx = kSequentialStreamSlots;
+        uint64_t bestGap = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0U; i < StreamCursors.size(); ++i) {
+            const auto& cursor = StreamCursors[i];
+            if (cursor.EndOffset != std::numeric_limits<uint64_t>::max() &&
+                offset >= cursor.EndOffset &&
+                (offset - cursor.EndOffset) <= kBlockBytes) {
+                const uint64_t gap = offset - cursor.EndOffset;
+                if (gap < bestGap) {
+                    bestGap = gap;
+                    bestIdx = i;
+                }
+            }
+        }
+        if (bestIdx < StreamCursors.size()) {
+            auto& cursor = StreamCursors[bestIdx];
+            cursor.EndOffset = endOffset;
+            ++cursor.SequentialHits;
+            cursor.Stamp = ++SequentialStamp;
+            return true;
+        }
+        size_t oldestIdx = 0U;
+        for (size_t i = 1U; i < StreamCursors.size(); ++i) {
+            if (StreamCursors[i].Stamp < StreamCursors[oldestIdx].Stamp) {
+                oldestIdx = i;
+            }
+        }
+        StreamCursors[oldestIdx] = {endOffset, 0U, ++SequentialStamp};
+        return false;
+    }
+
+    bool EnsureOpenStreamLocked(bool* openedStream) {
         if (Stream.is_open()) {
             return true;
         }
@@ -1181,8 +1288,13 @@ struct CtrRomFsBlockCache {
             Stream.close();
             return false;
         }
-        FileSize = static_cast<uint64_t>(endPos);
-        StreamCursor = FileSize;
+        const uint64_t measuredSize = static_cast<uint64_t>(endPos);
+        StreamCursor = measuredSize;
+        {
+            std::scoped_lock lock(Mutex);
+            FileSize = measuredSize;
+            FileSizeReady = true;
+        }
         if (openedStream != nullptr) {
             *openedStream = true;
         }
@@ -1201,14 +1313,19 @@ struct CtrRomFsBlockCache {
             size > maxOff - offset) {
             return false;
         }
-        std::scoped_lock lock(Mutex);
-        if (!EnsureOpenLocked(openedStream)) {
+        std::scoped_lock streamLock(StreamMutex);
+        if (!EnsureOpenStreamLocked(openedStream)) {
             return false;
         }
         if (size == 0U) {
             return true;
         }
-        if (offset > FileSize || size > FileSize - offset) {
+        uint64_t fileSize = 0U;
+        {
+            std::scoped_lock lock(Mutex);
+            fileSize = FileSize;
+        }
+        if (offset > fileSize || size > fileSize - offset) {
             return false;
         }
         Stream.clear();
@@ -1220,13 +1337,16 @@ struct CtrRomFsBlockCache {
             }
         }
         DelayCardRead();
-                    Stream.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(size));
+        Stream.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(size));
         const std::streamsize got = Stream.gcount();
-        ++StreamReadCalls;
         const bool ok = !Stream.bad() && static_cast<size_t>(got) == size;
         StreamCursor = ok ? (offset + size) : std::numeric_limits<uint64_t>::max();
-        if (ok) {
-            LastReadEnd = offset + size;
+        {
+            std::scoped_lock lock(Mutex);
+            ++StreamReadCalls;
+            if (ok) {
+                (void)ObserveSequentialReadLocked(offset, size);
+            }
         }
         return ok;
     }
@@ -1268,13 +1388,23 @@ struct CtrRomFsBlockCache {
         std::vector<uint8_t> Data;
     };
 
+    struct SequentialStream {
+        uint64_t EndOffset = std::numeric_limits<uint64_t>::max();
+        uint32_t SequentialHits = 0U;
+        uint64_t Stamp = 0U;
+        uint64_t LastPrefetchStartBlock = std::numeric_limits<uint64_t>::max();
+    };
+
     std::filesystem::path Path;
+    std::mutex StreamMutex;
     std::ifstream Stream;
-    uint64_t FileSize = 0U;
     uint64_t StreamCursor = std::numeric_limits<uint64_t>::max();
-    uint64_t LastReadEnd = std::numeric_limits<uint64_t>::max();
-    uint64_t StreamReadCalls = 0U;
     std::vector<uint8_t> CoalesceBuffer;
+    uint64_t FileSize = 0U;
+    bool FileSizeReady = false;
+    std::array<SequentialStream, kSequentialStreamSlots> StreamCursors{};
+    uint64_t SequentialStamp = 0U;
+    uint64_t StreamReadCalls = 0U;
     std::vector<CacheSlot> Slots;
     std::unordered_map<uint64_t, size_t> BlockIndexToSlot;
     size_t ClockHand = 0U;
@@ -1330,22 +1460,61 @@ class CtrRomFsWarmWorker {
         return job;
     }
 
+    // Best-effort low-priority background prefetch (drained after parked reads).
+    void SubmitPrefetch(std::shared_ptr<CtrRomFsBlockCache> cache,
+                        uint64_t offset, size_t size) {
+        if (!cache || size == 0U) {
+            return;
+        }
+        constexpr size_t kMaxQueuedPrefetches = 4U;
+        {
+            std::scoped_lock lock(mMutex);
+            if (mPrefetchJobs.size() >= kMaxQueuedPrefetches) {
+                return;
+            }
+            for (const auto& existing : mPrefetchJobs) {
+                if (existing->Cache == cache && existing->Offset == offset) {
+                    return;
+                }
+            }
+            auto job = std::make_shared<CtrRomFsWarmJob>();
+            job->Cache = std::move(cache);
+            job->Offset = offset;
+            job->Size = size;
+            mPrefetchJobs.push_back(std::move(job));
+            if (!mThread.joinable()) {
+                mThread = std::thread([this] { Loop(); });
+            }
+        }
+        mWake.notify_all();
+    }
+
     // Returns once no job is queued or running.
     void Drain() {
         std::unique_lock lock(mMutex);
-        mIdle.wait(lock, [this] { return mJobs.empty() && !mBusy; });
+        mIdle.wait(lock, [this] {
+            return mJobs.empty() && mPrefetchJobs.empty() && !mBusy;
+        });
     }
 
   private:
     void Loop() {
         std::unique_lock lock(mMutex);
         for (;;) {
-            mWake.wait(lock, [this] { return mStop || !mJobs.empty(); });
+            mWake.wait(lock, [this] {
+                return mStop || !mJobs.empty() || !mPrefetchJobs.empty();
+            });
             if (mStop) {
                 return;
             }
-            const auto job = std::move(mJobs.front());
-            mJobs.pop_front();
+            std::shared_ptr<CtrRomFsWarmJob> job;
+            if (!mJobs.empty()) {
+                job = std::move(mJobs.front());
+                mJobs.pop_front();
+            } else {
+                job = std::move(mPrefetchJobs.front());
+                mPrefetchJobs.pop_front();
+            }
             mBusy = true;
             lock.unlock();
             const auto start = std::chrono::steady_clock::now();
@@ -1368,6 +1537,7 @@ class CtrRomFsWarmWorker {
     std::condition_variable mWake;
     std::condition_variable mIdle;
     std::deque<std::shared_ptr<CtrRomFsWarmJob>> mJobs;
+    std::deque<std::shared_ptr<CtrRomFsWarmJob>> mPrefetchJobs;
     std::thread mThread;
     bool mBusy = false;
     bool mStop = false;

@@ -28,15 +28,17 @@ SwitchThreadPlacement Place(SwitchThreadLayout layout, SwitchThreadRole role,
 void TestParse() {
     auto config = ParseSwitchThreadLayoutConfig("");
     Require(config.Valid && config.Layout == SwitchThreadLayout::Fixed &&
-                config.PacerSpinMicroseconds == 0,
-            "empty file must be fixed with no pacer spin");
+                config.PacerSpinMicroseconds == 350,
+            "empty file must be fixed with 350 us pacer spin");
     config = ParseSwitchThreadLayoutConfig("float\n");
-    Require(config.Valid && config.Layout == SwitchThreadLayout::Float, "float");
+    Require(config.Valid && config.Layout == SwitchThreadLayout::Float &&
+                config.PacerSpinMicroseconds == 350,
+            "float");
     config = ParseSwitchThreadLayoutConfig("plan0\n");
     Require(config.Valid && config.Layout == SwitchThreadLayout::PlanCore0 &&
-                config.PacerSpinMicroseconds == 0 &&
+                config.PacerSpinMicroseconds == 350 &&
                 std::strcmp(SwitchThreadLayoutName(config.Layout), "plan0") == 0,
-            "plan0 layout must parse with zero pacer spin");
+            "plan0 layout must parse with 350 us pacer spin");
     config = ParseSwitchThreadLayoutConfig("plan0 pacer_spin_us=120");
     Require(config.Valid && config.Layout == SwitchThreadLayout::PlanCore0 &&
                 config.PacerSpinMicroseconds == 120,
@@ -60,10 +62,10 @@ void TestParse() {
     Require(!config.Valid && config.Layout == SwitchThreadLayout::Fixed,
             "unknown mode falls back to fixed, marked invalid");
     config = ParseSwitchThreadLayoutConfig("fixed pacer_spin_us=abc");
-    Require(!config.Valid && config.PacerSpinMicroseconds == 0,
+    Require(!config.Valid && config.PacerSpinMicroseconds == 350,
             "bad spin value is ignored");
     config = ParseSwitchThreadLayoutConfig("fixed pacer_spin_us=99999");
-    Require(!config.Valid && config.PacerSpinMicroseconds == 0,
+    Require(!config.Valid && config.PacerSpinMicroseconds == 350,
             "spin above 4 ms is refused");
 }
 
@@ -107,8 +109,8 @@ void TestInvariants() {
                         preprep.Priority > audio.Priority &&
                         preprep.Priority < plan.Priority,
                     "StepPrePrepare runs at render priority, below game/audio and above plan");
-            Require(preprep.CoreMask == 0x3U && preprep.IdealCore == 1,
-                    "StepPrePrepare prefers core 1, borrows idle core 0, and stays off render core 2");
+            Require(preprep.CoreMask == 0x3U && preprep.IdealCore == 0,
+                    "StepPrePrepare prefers idle core 0 below Game, can migrate to core 1, and stays off render core 2");
             Require(service.Priority == kSwitchServicePriority &&
                         service.Priority > plan.Priority,
                     "service threads below every thread that matters");

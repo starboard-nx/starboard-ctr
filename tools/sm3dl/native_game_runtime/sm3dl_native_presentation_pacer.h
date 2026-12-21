@@ -154,6 +154,7 @@ class NativeRealtimeRefreshPacer final {
     VsyncClockSource mVsyncSource = VsyncClockSource::None;
     uint32_t mSwapchainImages = 0U;
     bool mVsyncWasValid = false;
+    bool mVsyncGridLocked = false;
     bool mDrainArmed = true;
     bool mBacklogDrainPending = false;
     std::atomic<uint64_t> mVsyncLockDrains{0};
