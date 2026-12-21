@@ -1,10 +1,13 @@
 // Host tests for sm3dl_switch_elf_loader.{h,cpp}: AArch64 ELF64 ET_DYN
 // validation, materialization, relocation math, symbol lookup, and error paths.
+#include "sm3dl_boot_fast_cache.h"
+#include "sm3dl_session_log_rotation.h"
 #include "sm3dl_switch_elf_loader.h"
 
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -585,6 +588,119 @@ int main(int argc, char** argv) {
                         readU32(kFnBadOff + 4U) == 0xD61F0200U &&
                         readU64(kFnBadOff + 8U) == kSingleBlockTarget,
                     "16-byte AArch64 single-block entry trampoline mismatch");
+        }
+
+        // 8. Cold-boot prologue patch cache, code.bin single-read handoff, and
+        //    single-scan session log rotation.
+        {
+            const std::filesystem::path tmpDir =
+                std::filesystem::temp_directory_path() / "starboard_boot_fast_cache_test";
+            std::error_code ec;
+            std::filesystem::remove_all(tmpDir, ec);
+            std::filesystem::create_directories(tmpDir, ec);
+
+            // Build a 256 KiB synthetic code.bin (> 3x 64 KiB sample windows).
+            const std::filesystem::path codePath = tmpDir / "code.bin";
+            std::vector<uint8_t> rawCode(256U * 1024U, 0U);
+            for (size_t i = 0U; i < rawCode.size(); ++i) {
+                rawCode[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+            }
+            {
+                std::ofstream out(codePath, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(rawCode.data()),
+                          static_cast<std::streamsize>(rawCode.size()));
+            }
+            uint64_t diskSize = 0U;
+            uint64_t diskFp = 0U;
+            Require(ComputeFastCodeBinFingerprint(codePath, diskSize, diskFp),
+                    "ComputeFastCodeBinFingerprint failed");
+            Require(diskSize == rawCode.size(), "fingerprint size mismatch");
+            const uint64_t memFp =
+                ComputeFastCodeBinFingerprintFromBytes(rawCode.data(), rawCode.size());
+            Require(diskFp == memFp, "disk vs memory fingerprint mismatch");
+
+            CtrYaz0Functions yaz0{};
+            yaz0.DecompPc = 0x00123456U;
+            yaz0.StreamDecompPc = 0x00123490U;
+            CtrFastLibcFunctions libc{};
+            libc.MemcpyPc = 0x00200010U;
+            libc.StrlenPc = 0x00200080U;
+            libc.Vec3AddPcs.Pcs[0] = 0x00300100U;
+            libc.Vec3AddPcs.Count = 1U;
+
+            const std::filesystem::path cachePath = tmpDir / "aot_patches.v1.cache";
+            Require(SaveBootProloguePatchCache(cachePath, diskSize, diskFp, true, true, yaz0, libc),
+                    "SaveBootProloguePatchCache failed");
+
+            CtrYaz0Functions loadedYaz0{};
+            CtrFastLibcFunctions loadedLibc{};
+            Require(LoadBootProloguePatchCache(cachePath, diskSize, diskFp, true, true, loadedYaz0, loadedLibc),
+                    "LoadBootProloguePatchCache hit failed");
+            Require(loadedYaz0.DecompPc == yaz0.DecompPc &&
+                        loadedYaz0.StreamDecompPc == yaz0.StreamDecompPc &&
+                        loadedLibc.MemcpyPc == libc.MemcpyPc &&
+                        loadedLibc.StrlenPc == libc.StrlenPc &&
+                        loadedLibc.Vec3AddPcs.First() == 0x00300100U,
+                    "cached patch payload mismatch");
+
+            // Invalidate on wrong size, fingerprint, or toggle flags.
+            Require(!LoadBootProloguePatchCache(cachePath, diskSize + 4U, diskFp, true, true, loadedYaz0, loadedLibc),
+                    "size mismatch must invalidate cache");
+            Require(!LoadBootProloguePatchCache(cachePath, diskSize, diskFp ^ 1ULL, true, true, loadedYaz0, loadedLibc),
+                    "fingerprint mismatch must invalidate cache");
+            Require(!LoadBootProloguePatchCache(cachePath, diskSize, diskFp, false, true, loadedYaz0, loadedLibc),
+                    "yaz0 toggle mismatch must invalidate cache");
+
+            // Corrupt 1 byte inside payload and verify checksum rejects it.
+            {
+                std::fstream f(cachePath, std::ios::binary | std::ios::in | std::ios::out);
+                f.seekp(48);
+                char b = 0;
+                f.read(&b, 1);
+                b = static_cast<char>(b ^ 0x5AU);
+                f.seekp(48);
+                f.write(&b, 1);
+            }
+            Require(!LoadBootProloguePatchCache(cachePath, diskSize, diskFp, true, true, loadedYaz0, loadedLibc),
+                    "corrupted cache checksum must fail");
+
+            // Preloaded code.bin sync + async handoff and path-mismatch rejection.
+            SetPreloadedCodeBin(codePath, rawCode);
+            std::vector<uint8_t> taken;
+            Require(!TakePreloadedCodeBin(tmpDir / "other" / "code.bin", taken),
+                    "mismatched path must not take preloaded code.bin");
+            Require(TakePreloadedCodeBin(codePath, taken) && taken == rawCode,
+                    "sync TakePreloadedCodeBin failed");
+            Require(!TakePreloadedCodeBin(codePath, taken),
+                    "second TakePreloadedCodeBin must return false");
+
+            BeginAsyncPreloadCodeBin(codePath);
+            Require(TakePreloadedCodeBin(codePath, taken) && taken == rawCode,
+                    "async BeginAsyncPreloadCodeBin + TakePreloadedCodeBin failed");
+            ClearPreloadedCodeBin();
+
+            // Single-scan session log rotation (RotateSessionLogsAtStartup).
+            const std::filesystem::path logsDir = tmpDir / "logs";
+            std::filesystem::create_directories(logsDir, ec);
+            {
+                std::ofstream(logsDir / "stderr.log") << "run1";
+                std::ofstream(tmpDir / "boot-status.txt") << "status=completed\n";
+            }
+            RotateSessionLogsAtStartup(logsDir, tmpDir / "boot-status.txt", "app.log", 3U);
+            Require(!std::filesystem::exists(logsDir / "stderr.log"),
+                    "stderr.log should be rotated to stderr.1.log");
+            Require(std::filesystem::exists(logsDir / "stderr.1.log"),
+                    "stderr.1.log should exist after rotation");
+            Require(std::filesystem::exists(logsDir / "boot-status.1.txt"),
+                    "boot-status.1.txt should exist after rotation");
+            {
+                std::ofstream(logsDir / "stderr.log") << "run2";
+            }
+            RotateSessionLogsAtStartup(logsDir, tmpDir / "boot-status.txt", "app.log", 3U);
+            Require(std::filesystem::exists(logsDir / "stderr.1.log") &&
+                        std::filesystem::exists(logsDir / "stderr.2.log"),
+                    "second rotation should shift stderr.1.log -> stderr.2.log");
+            std::filesystem::remove_all(tmpDir, ec);
         }
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: " << ex.what() << '\n';

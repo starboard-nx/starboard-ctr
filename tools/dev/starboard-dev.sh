@@ -11,7 +11,7 @@
 #   starboard-dev.sh analyze-logs <logs-dir> [--top N] [--compare <base>]  Triage Switch/Ryujinx logs
 #   starboard-dev.sh push-hw <ip[:port]> [slug|all] [--clean-logs]         FTP upload console NRO(s) & telemetry config
 #   starboard-dev.sh pull-hw <ip[:port]> [slug|all] [--compare <base>]     FTP pull Switch logs, archive & auto-triage
-#   starboard-dev.sh verify [slug|all]                    Run hidden canonical savestate verification suite
+#   starboard-dev.sh verify [slug|all] [--hw-parity]      Run hidden Switch-parity savestate verification suite
 #   starboard-dev.sh check-elf <slug> [emu|console]       Check ELF hygiene (0 FEAT_GCS, 0 host paths)
 #   starboard-dev.sh bench-tu <slug> <tu-substr> [emu|console]  Cold compile & project-header benchmark
 #   starboard-dev.sh ccache                               Show shared ccache stats
@@ -617,7 +617,7 @@ PY
       cmp_args=(--compare "$compare_dir/$slug/logs")
     fi
     echo ""
-    python3 "$SCRIPT_DIR/analyze_hw_logs.py" "$slug_logs" "${cmp_args[@]}" | tee "$out_dir/$slug/triage.txt"
+    python3 "$SCRIPT_DIR/analyze_hw_logs.py" "$slug_logs" ${cmp_args[@]+"${cmp_args[@]}"} | tee "$out_dir/$slug/triage.txt"
   done
   echo ""
   echo "-> Archived hardware logs & triage in $out_dir"
@@ -685,7 +685,7 @@ PY
     local slug
     slug="$(basename "$d" -switch)"
     [ -d "$ryu_sd/$slug/config" ] || continue
-    for f in coop_probe settings_menu_script dump_ui_draws hud_tune.ini timeline.json extra_args.txt replay_in.state replay_out.state; do
+    for f in coop_probe settings_menu_script dump_ui_draws hud_tune.ini timeline.json extra_args.txt replay_in.state replay_out.state file_read_delay_ms use_system_language deko3d_swapchain_images; do
       if [ -e "$ryu_sd/$slug/config/$f" ]; then
         echo "  STALE: $ryu_sd/$slug/config/$f"
         stale=$((stale + 1))

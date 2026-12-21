@@ -290,7 +290,8 @@ private:
       Sm3dlNativeGame::NativeA32InputFrame &inputFrame);
   void DeliverDspAudioFrames(uint32_t dspAudioFrames);
   void RunGuestRefresh(FastClockStamp hostFrameGuestStart,
-                       bool loadBoostCatchingUp);
+                       bool loadBoostCatchingUp,
+                       bool pair30HzStep = false);
   void PresentVisualFrame(const double &presentationElapsedSeconds, const float &visualInterpolationAlpha);
 #if defined(__SWITCH__)
   void FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api);
@@ -781,6 +782,10 @@ private:
   bool switchHeapStatsEnabled = false;
   uint32_t switchHeapCheckWindows = 0U;
   bool switchRuntimeReceiptPostPrepWritten = false;
+  // Total synchronous RomFS read calls recorded at preparation_done so
+  // perf.txt can expose any live-gameplay main-thread SD I/O regression.
+  std::atomic<uint64_t> syncFsReadsAtPrepDone{0U};
+  std::atomic<bool> syncFsPrepDoneCaptured{false};
   // DSP HLE frames of one refresh: storage reused across refreshes.
   std::vector<int16_t> refreshAudioSamples;
   // config/audio_deferred (Switch, absent = on, "0" = off): DSP frames of

@@ -184,6 +184,7 @@ add_executable(sm3dl_switch_elf_loader_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(sm3dl_switch_elf_loader_tests PRIVATE
     tools/sm3dl/native_game_runtime
+    tools/sm3dl/native_a32_runtime/upstream
 )
 sm3dl_target_defaults(sm3dl_switch_elf_loader_tests NO_WARNING_OVERRIDE FOLDER Tests)
 

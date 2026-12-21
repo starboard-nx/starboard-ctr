@@ -306,4 +306,21 @@ Deko3dSwapTimes Deko3dLastSwapTimes();
 // logs/deko3d.txt; nothing is drawn yet.
 void Deko3dConfigureGrass(std::string_view graphicsJson);
 bool Deko3dTakeGpuFrame(Deko3dGpuFrame& frame);
+
+#if defined(__SWITCH__)
+// Cold-boot acceleration (Switch only):
+//   - BeginPrefetchShaderPack() starts reading deko3d[-fast].pack on a
+//     background worker thread early in main() so ShaderStore::Init() consumes
+//     the bytes immediately without blocking InitWindow().
+//   - ShutdownPrefetchShaderPack() joins any unclaimed prefetch thread on exit.
+//   - BeginEarlyTexturePackInit() starts HD texture pack indexing & boot
+//     prewarm in main() (~2 s earlier, overlapping plugin/context setup).
+void Deko3dBeginPrefetchShaderPack() noexcept;
+void Deko3dShutdownPrefetchShaderPack() noexcept;
+void Deko3dBeginEarlyTexturePackInit() noexcept;
+#else
+inline void Deko3dBeginPrefetchShaderPack() noexcept {}
+inline void Deko3dShutdownPrefetchShaderPack() noexcept {}
+inline void Deko3dBeginEarlyTexturePackInit() noexcept {}
+#endif
 } // namespace Fast

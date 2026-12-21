@@ -30,6 +30,7 @@
 #include "sm3dl_native_game_launch_profile.h"
 #include "sm3dl_product_info.h"
 #include "sm3dl_native_a32_window.h"
+#include "sm3dl_boot_fast_cache.h"
 #include "sm3dl_session_log_rotation.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_switch_loading_screen.h"
@@ -109,6 +110,8 @@ struct ScopedSwitchApm {
 
 struct ScopedSwitchExitTeardown {
     ~ScopedSwitchExitTeardown() {
+        Fast::Deko3dShutdownPrefetchShaderPack();
+        Sm3dlNativeGame::ClearPreloadedCodeBin();
         Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();
         Sm3dlNativeGame::ShutdownSwitchClockReader();
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
@@ -348,9 +351,19 @@ int main(int argc, char** argv) {
 #if defined(SM3DL_ENABLE_SWITCH_UPDATER)
         Sm3dlNativeGame::SettingsMenuRuntime::SetSelfNroPath(argc > 0 ? argv[0] : nullptr);
 #endif
-        for (const char* sub : {"logs", "config", "savedata", "shadercache"}) {
-            std::error_code dirError;
-            std::filesystem::create_directories(titleId.SwitchPath(sub), dirError);
+        {
+            std::unordered_set<std::string> rootEntries;
+            std::error_code scanError;
+            for (std::filesystem::directory_iterator it(std::filesystem::path(titleId.SwitchRootDir), scanError), end;
+                 !scanError && it != end; it.increment(scanError)) {
+                rootEntries.insert(it->path().filename().string());
+            }
+            for (const char* sub : {"logs", "config", "savedata", "shadercache"}) {
+                if (scanError || rootEntries.find(sub) == rootEntries.end()) {
+                    std::error_code dirError;
+                    std::filesystem::create_directories(titleId.SwitchPath(sub), dirError);
+                }
+            }
         }
         // Rotate previous session logs (stderr.log, deko3d.txt, glthread.txt,
         // <AppId>.log) and archive boot-status.txt before opening any log files.
@@ -439,6 +452,10 @@ int main(int argc, char** argv) {
             Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(titleId.SwitchConfigPath("cpu_boost_load"));
         Sm3dlNativeGame::ScopedSwitchBootFastLoad bootFastLoadGuard(switchBootFastLoad);
         Sm3dlNativeGame::SwitchLoadingScreen::Instance().Start();
+        // Overlap reading the precompiled shader pack and indexing any HD
+        // texture packs with title-plugin loading and host setup.
+        Fast::Deko3dBeginPrefetchShaderPack();
+        Fast::Deko3dBeginEarlyTexturePackInit();
         // config/exception_selftest (B46, off by default): throw and catch
         // once on the main thread and once on a worker thread and log one line
         // to stderr so the Switch build's unwinding can be verified on demand.
@@ -624,231 +641,264 @@ int main(int argc, char** argv) {
 #if defined(__SWITCH__)
         Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("loading_title_plugin");
 #if defined(__aarch64__) && defined(__ELF__)
+        const auto bootPatchStart = std::chrono::steady_clock::now();
+        bool bootPatchCacheHit = false;
         {
-            const auto readToggle = [&](const char* relPath) {
+            const auto readToggle = [&](const char* configName) {
                 bool enabled = true;
-                if (std::ifstream cfg(titleId.SwitchPath(relPath)); cfg) {
-                    std::string text;
-                    std::getline(cfg, text);
-                    if (!text.empty() && (text[0] == '0' || text[0] == 'n' || text[0] == 'N' ||
-                                          text[0] == 'f' || text[0] == 'F')) {
-                        enabled = false;
+                if (bootConfigCache.Contains(configName)) {
+                    if (std::ifstream cfg(titleId.SwitchConfigPath(configName)); cfg) {
+                        std::string text;
+                        std::getline(cfg, text);
+                        if (!text.empty() && (text[0] == '0' || text[0] == 'n' || text[0] == 'N' ||
+                                              text[0] == 'f' || text[0] == 'F')) {
+                            enabled = false;
+                        }
                     }
                 }
                 return enabled;
             };
-            const bool nativeYaz0Enabled = readToggle("config/native_yaz0");
-            const bool nativeLibcEnabled = readToggle("config/native_libc");
+            const bool nativeYaz0Enabled = readToggle("native_yaz0");
+            const bool nativeLibcEnabled = readToggle("native_libc");
             std::vector<Sm3dlNativeGame::SwitchElfAotProloguePatch> patches;
+            const std::filesystem::path gameDir =
+                launch.A32ProcessManifestPath.empty()
+                    ? std::filesystem::path(titleId.SwitchPath("game"))
+                    : launch.A32ProcessManifestPath.parent_path();
+            const std::filesystem::path codeBinPath = gameDir / "code.bin";
             if (nativeYaz0Enabled || nativeLibcEnabled) {
-                const std::filesystem::path gameDir =
-                    launch.A32ProcessManifestPath.empty()
-                        ? std::filesystem::path(titleId.SwitchPath("game"))
-                        : launch.A32ProcessManifestPath.parent_path();
-                const std::filesystem::path codeBinPath = gameDir / "code.bin";
-                std::ifstream codeFile(codeBinPath, std::ios::binary | std::ios::ate);
-                if (codeFile) {
-                    const std::streamoff sz = codeFile.tellg();
-                    if (sz > 0 && sz <= 32 * 1024 * 1024) {
-                        codeFile.seekg(0, std::ios::beg);
-                        std::vector<uint8_t> codeBytes(static_cast<size_t>(sz));
-                        if (codeFile.read(reinterpret_cast<char*>(codeBytes.data()), sz)) {
-                            if (nativeYaz0Enabled) {
-                                Sm3dlNativeGame::CtrYaz0Functions yaz0Fns{};
-                                Sm3dlNativeGame::FindCtrYaz0Functions(0x00100000U, codeBytes, yaz0Fns);
-                                if (yaz0Fns.Any()) {
-                                    if (yaz0Fns.DecompPc != 0U) {
-                                        patches.push_back({yaz0Fns.DecompPc,
-                                                           reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_decomp_entry),
-                                                           "yaz0_decomp", false});
-                                    }
-                                    if (yaz0Fns.StreamDecompPc != 0U) {
-                                        patches.push_back({yaz0Fns.StreamDecompPc,
-                                                           reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_stream_entry),
-                                                           "yaz0_stream_decomp", false});
-                                    }
-                                    std::fprintf(stderr,
-                                                 "SM3DL_NATIVE_YAZ0 discovered decomp=0x%08X streamDecomp=0x%08X\n",
-                                                 yaz0Fns.DecompPc, yaz0Fns.StreamDecompPc);
-                                }
-                            } else {
-                                std::fprintf(stderr, "SM3DL_NATIVE_YAZ0 disabled by config/native_yaz0\n");
-                            }
-                            if (nativeLibcEnabled) {
-                                Sm3dlNativeGame::CtrFastLibcFunctions libcFns{};
-                                Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, codeBytes, libcFns);
-                                if (libcFns.Any()) {
-                                    const auto addEntry = [&](uint32_t pc, void (*fn)() noexcept, const char* label) {
-                                        if (pc != 0U) {
-                                            patches.push_back({pc, reinterpret_cast<uintptr_t>(fn), label, true});
-                                        }
-                                    };
-                                    addEntry(libcFns.MemcpyPc, &sm3dl_fast_memcpy_entry, "aeabi_memcpy");
-                                    addEntry(libcFns.MemcpyV6Pc, &sm3dl_fast_memcpy_entry, "rt_memcpy_v6");
-                                    addEntry(libcFns.Memcpy4Pc, &sm3dl_fast_memcpy_entry, "aeabi_memcpy4");
-                                    addEntry(libcFns.MemmovePc, &sm3dl_fast_memmove_entry, "aeabi_memmove");
-                                    addEntry(libcFns.MemclrPc, &sm3dl_fast_memclr_entry, "aeabi_memclr");
-                                    addEntry(libcFns.Memclr4Pc, &sm3dl_fast_memclr_entry, "aeabi_memclr4");
-                                    addEntry(libcFns.MemsetPc, &sm3dl_fast_memset_entry, "aeabi_memset");
-                                    addEntry(libcFns.MemsetWordsPc, &sm3dl_fast_memset_entry, "memset_w");
-                                    addEntry(libcFns.IdivmodPc, &sm3dl_fast_aeabi_idivmod_entry, "aeabi_idivmod");
-                                    addEntry(libcFns.UidivmodPc, &sm3dl_fast_aeabi_uidivmod_entry, "aeabi_uidivmod");
-                                    addEntry(libcFns.LdivmodPc, &sm3dl_fast_aeabi_ldivmod_entry, "aeabi_ldivmod");
-                                    addEntry(libcFns.UldivmodPc, &sm3dl_fast_aeabi_uldivmod_entry, "aeabi_uldivmod");
-                                    addEntry(libcFns.F2lzPc, &sm3dl_fast_aeabi_f2lz_entry, "aeabi_f2lz");
-                                    addEntry(libcFns.F2ulzPc, &sm3dl_fast_aeabi_f2ulz_entry, "aeabi_f2ulz");
-                                    addEntry(libcFns.StrlenPc, &sm3dl_fast_strlen_entry, "strlen");
-                                    addEntry(libcFns.StrcmpPc, &sm3dl_fast_strcmp_entry, "strcmp");
-                                    addEntry(libcFns.StreqPc, &sm3dl_fast_streq_entry, "streq");
-                                    const auto addList = [&](const Sm3dlNativeGame::CtrFastPcList& list,
-                                                             void (*fn)() noexcept, const char* label) {
-                                        for (uint8_t idx = 0U; idx < list.Count; ++idx) {
-                                            addEntry(list.Pcs[idx], fn, label);
-                                        }
-                                    };
-                                    addEntry(libcFns.SeadRandomU32Pc, &sm3dl_fast_sead_random_u32_entry, "sead_rand_u32");
-                                    addList(libcFns.GetPhysicalAddressPcs, &sm3dl_fast_get_phys_addr_entry, "get_phys_addr");
-                                    addList(libcFns.Vec3AddPcs, &sm3dl_fast_vec3_add_entry, "vec3_add");
-                                    addList(libcFns.Vec3SubPcs, &sm3dl_fast_vec3_sub_entry, "vec3_sub");
-                                    addList(libcFns.Vec3MulPcs, &sm3dl_fast_vec3_mul_entry, "vec3_mul");
-                                    addList(libcFns.Vec3DivPcs, &sm3dl_fast_vec3_div_entry, "vec3_div");
-                                    addList(libcFns.Vec3ScalePcs, &sm3dl_fast_vec3_scale_entry, "vec3_scale");
-                                    addList(libcFns.Vec3DivScalarPcs, &sm3dl_fast_vec3_div_scalar_entry, "vec3_div_s");
-                                    addList(libcFns.Vec3MulAddPcs, &sm3dl_fast_vec3_mul_add_entry, "vec3_madd");
-                                    addList(libcFns.Vec3CrossPcs, &sm3dl_fast_vec3_cross_entry, "vec3_cross");
-                                    addList(libcFns.Vec3NormalizePcs, &sm3dl_fast_vec3_normalize_entry, "vec3_norm");
-                                    addList(libcFns.Mtx34MultVecPcs, &sm3dl_fast_mtx34_mult_vec_entry, "mtx34_mult_vec");
-                                    addList(libcFns.Mtx33MultVecPcs, &sm3dl_fast_mtx33_mult_vec_entry, "mtx33_mult_vec");
-                                    addList(libcFns.Mtx34MultVecSrPcs, &sm3dl_fast_mtx34_mult_vec_sr_entry, "mtx34_mult_vec_sr");
-                                    addList(libcFns.Mtx34MultPcs, &sm3dl_fast_mtx34_mult_entry, "mtx34_mult");
-                                    addList(libcFns.Mtx33MultPcs, &sm3dl_fast_mtx33_mult_entry, "mtx33_mult");
-                                    addList(libcFns.Mtx34CopyPcs, &sm3dl_fast_mtx34_copy_entry, "mtx34_copy");
-                                    addList(libcFns.Mtx33CopyPcs, &sm3dl_fast_mtx33_copy_entry, "mtx33_copy");
-                                    addList(libcFns.Mtx34FromMtx33Vec3Pcs, &sm3dl_fast_mtx34_from_m33_v3_entry, "mtx34_from_m33v3");
-                                    addList(libcFns.Mtx44CopyPcs, &sm3dl_fast_mtx44_copy_entry, "mtx44_copy");
-                                    addList(libcFns.SetMtx34Pcs, &sm3dl_fast_set_mtx34_entry, "set_mtx34");
-                                    addList(libcFns.SetMtx44Pcs, &sm3dl_fast_set_mtx44_entry, "set_mtx44");
-                                    addList(libcFns.GrMakePaddingCmdPcs, &sm3dl_fast_gr_make_padding_entry, "gr_pad");
-                                    addList(libcFns.GrMakeJumpCmdPcs, &sm3dl_fast_gr_make_jump_entry, "gr_jmp");
-                                    addList(libcFns.GrJumpHelperPutPcs, &sm3dl_fast_gr_jump_helper_put_entry, "gr_put");
-                                    addList(libcFns.GrUniformMakeLoadCmdPcs, &sm3dl_fast_gr_uniform_load_entry, "gr_uni");
-                                    addEntry(libcFns.ListNodeInsertFrontPc, &sm3dl_fast_list_node_insert_front_entry, "list_ins_front");
-                                    addEntry(libcFns.ListNodeErasePc, &sm3dl_fast_list_node_erase_entry, "list_erase");
-                                    addEntry(libcFns.PtrArraySetBufferPc, &sm3dl_fast_ptr_array_set_buffer_entry, "ptr_arr_setbuf");
-                                    Sm3dlNativeGame::SetCtrFastMathTables({
-                                        libcFns.AtanIdxTableAddr,
-                                        libcFns.SinCosTableAddr,
-                                    });
-                                    addEntry(libcFns.AtanIdxCorePc, &sm3dl_fast_atan_idx_core_entry, "atan_idx_core");
-                                    addEntry(libcFns.SinCosIdxPc, &sm3dl_fast_sincos_idx_entry, "sincos_idx");
-                                    Sm3dlNativeGame::SetCtrFastCritSecTargets({
-                                        libcFns.CritSecEnterPc,
-                                        libcFns.CritSecEnterLockTargetPc,
-                                        libcFns.CritSecLeavePc,
-                                        libcFns.CritSecLeaveUnlockTargetPc,
-                                    });
-                                    addEntry(libcFns.CritSecEnterPc, &sm3dl_fast_critsec_enter_entry, "critsec_enter");
-                                    addEntry(libcFns.CritSecEnterOffset16Pc, &sm3dl_fast_critsec_enter_off16_entry, "critsec_enter16");
-                                    addEntry(libcFns.CritSecLeavePc, &sm3dl_fast_critsec_leave_entry, "critsec_leave");
-                                    Sm3dlNativeGame::SetCtrFastThumbTargets({
-                                        libcFns.CxaGuardAcquirePc,
-                                        libcFns.AeabiVecCtorNoCookieNoDtorPc,
-                                        libcFns.AeabiVecDtorPc,
-                                        libcFns.ThumbVsnprintfPc,
-                                        libcFns.ThumbVswprintfPc,
-                                        libcFns.ThumbMbrlenPc,
-                                        libcFns.ThumbMbrtowcPc,
-                                        libcFns.ThumbLcCtypePtrAddr,
-                                    });
-                                    std::vector<Sm3dlNativeGame::RustAotThumbFastEntry> thumbFastEntries;
-                                    const auto addThumbEntry = [&](uint32_t pc, void (*fn)() noexcept) {
-                                        if (pc != 0U) {
-                                            thumbFastEntries.push_back({
-                                                pc | 1U,
-                                                reinterpret_cast<const void*>(fn),
-                                            });
-                                        }
-                                    };
-                                    addThumbEntry(libcFns.CxaGuardAcquirePc, &sm3dl_fast_cxa_guard_acquire_entry);
-                                    addThumbEntry(libcFns.AeabiVecCtorNoCookieNoDtorPc, &sm3dl_fast_aeabi_vec_ctor_entry);
-                                    if (libcFns.AeabiVecCtorNoCookieNoDtorPc != 0U) {
-                                        addThumbEntry(libcFns.AeabiVecCtorNoCookieNoDtorPc + 0x16U, &sm3dl_fast_aeabi_vec_ctor_resume_entry);
-                                        addThumbEntry(libcFns.AeabiVecCtorNoCookieNoDtorPc + 0x18U, &sm3dl_fast_aeabi_vec_ctor_resume_step_entry);
-                                    }
-                                    addThumbEntry(libcFns.AeabiVecDtorPc, &sm3dl_fast_aeabi_vec_dtor_entry);
-                                    if (libcFns.AeabiVecDtorPc != 0U) {
-                                        addThumbEntry(libcFns.AeabiVecDtorPc + 0x18U, &sm3dl_fast_aeabi_vec_dtor_resume_entry);
-                                        addThumbEntry(libcFns.AeabiVecDtorPc + 0x12U, &sm3dl_fast_aeabi_vec_dtor_resume_step_entry);
-                                    }
-                                    addThumbEntry(libcFns.ThumbPtrNullOrZeroPc, &sm3dl_fast_thumb_ptr_null_or_zero_entry);
-                                    addThumbEntry(libcFns.ThumbMemcmpPc, &sm3dl_fast_thumb_memcmp_entry);
-                                    addThumbEntry(libcFns.ThumbWcslenPc, &sm3dl_fast_thumb_wcslen_entry);
-                                    addThumbEntry(libcFns.ThumbWcsncmpPc, &sm3dl_fast_thumb_wcsncmp_entry);
-                                    addThumbEntry(libcFns.ThumbVsnprintfPc, &sm3dl_fast_thumb_vsnprintf_entry);
-                                    addThumbEntry(libcFns.ThumbVswprintfPc, &sm3dl_fast_thumb_vswprintf_entry);
-                                    if (libcFns.ThumbLcCtypePtrAddr != 0U) {
-                                        addThumbEntry(libcFns.ThumbMbrlenPc, &sm3dl_fast_thumb_mbrlen_entry);
-                                        addThumbEntry(libcFns.ThumbMbrtowcPc, &sm3dl_fast_thumb_mbrtowc_entry);
-                                    }
-                                    Sm3dlNativeGame::SetRustAotThumbFastEntries(thumbFastEntries);
-                                    std::fprintf(
-                                        stderr,
-                                        "SM3DL_NATIVE_LIBC discovered count=%zu memcpy=0x%08X memcpyv6=0x%08X memcpy4=0x%08X "
-                                        "memmove=0x%08X memclr=0x%08X memclr4=0x%08X memset=0x%08X "
-                                        "idiv=0x%08X uidiv=0x%08X ldiv=0x%08X uldiv=0x%08X f2lz=0x%08X f2ulz=0x%08X "
-                                        "strlen=0x%08X strcmp=0x%08X streq=0x%08X rand32=0x%08X "
-                                        "phys=0x%08X(%u) v3add=0x%08X v3sub=0x%08X v3mul=0x%08X v3div=0x%08X "
-                                        "v3sc=0x%08X v3ds=0x%08X v3ma=0x%08X v3cr=0x%08X v3nm=0x%08X "
-                                        "m34v=0x%08X(%u) m33v=0x%08X m34sr=0x%08X m34m=0x%08X(%u) m33m=0x%08X "
-                                        "m34c=0x%08X(%u) m33c=0x%08X m34f=0x%08X m44c=0x%08X(%u) sm34=0x%08X sm44=0x%08X "
-                                        "grpad=0x%08X grjmp=0x%08X grput=0x%08X gruni=0x%08X "
-                                        "lnif=0x%08X lner=0x%08X pasb=0x%08X atan=0x%08X sc=0x%08X "
-                                        "csent=0x%08X cs16=0x%08X cslev=0x%08X cxa=0x%08X vct=0x%08X vdt=0x%08X "
-                                        "tpnz=0x%08X tmcmp=0x%08X twlen=0x%08X twncmp=0x%08X\n",
-                                        libcFns.Count(), libcFns.MemcpyPc, libcFns.MemcpyV6Pc, libcFns.Memcpy4Pc,
-                                        libcFns.MemmovePc, libcFns.MemclrPc, libcFns.Memclr4Pc,
-                                        libcFns.MemsetPc, libcFns.IdivmodPc, libcFns.UidivmodPc,
-                                        libcFns.LdivmodPc, libcFns.UldivmodPc, libcFns.F2lzPc, libcFns.F2ulzPc,
-                                        libcFns.StrlenPc, libcFns.StrcmpPc, libcFns.StreqPc,
-                                        libcFns.SeadRandomU32Pc,
-                                        libcFns.GetPhysicalAddressPcs.First(), libcFns.GetPhysicalAddressPcs.Count,
-                                        libcFns.Vec3AddPcs.First(), libcFns.Vec3SubPcs.First(),
-                                        libcFns.Vec3MulPcs.First(), libcFns.Vec3DivPcs.First(),
-                                        libcFns.Vec3ScalePcs.First(), libcFns.Vec3DivScalarPcs.First(),
-                                        libcFns.Vec3MulAddPcs.First(), libcFns.Vec3CrossPcs.First(),
-                                        libcFns.Vec3NormalizePcs.First(),
-                                        libcFns.Mtx34MultVecPcs.First(), libcFns.Mtx34MultVecPcs.Count,
-                                        libcFns.Mtx33MultVecPcs.First(), libcFns.Mtx34MultVecSrPcs.First(),
-                                        libcFns.Mtx34MultPcs.First(), libcFns.Mtx34MultPcs.Count,
-                                        libcFns.Mtx33MultPcs.First(),
-                                        libcFns.Mtx34CopyPcs.First(), libcFns.Mtx34CopyPcs.Count,
-                                        libcFns.Mtx33CopyPcs.First(), libcFns.Mtx34FromMtx33Vec3Pcs.First(),
-                                        libcFns.Mtx44CopyPcs.First(), libcFns.Mtx44CopyPcs.Count,
-                                        libcFns.SetMtx34Pcs.First(), libcFns.SetMtx44Pcs.First(),
-                                        libcFns.GrMakePaddingCmdPcs.First(),
-                                        libcFns.GrMakeJumpCmdPcs.First(), libcFns.GrJumpHelperPutPcs.First(),
-                                        libcFns.GrUniformMakeLoadCmdPcs.First(),
-                                        libcFns.ListNodeInsertFrontPc, libcFns.ListNodeErasePc,
-                                        libcFns.PtrArraySetBufferPc, libcFns.AtanIdxCorePc,
-                                        libcFns.SinCosIdxPc,
-                                        libcFns.CritSecEnterPc, libcFns.CritSecEnterOffset16Pc,
-                                        libcFns.CritSecLeavePc,
-                                        libcFns.CxaGuardAcquirePc, libcFns.AeabiVecCtorNoCookieNoDtorPc,
-                                        libcFns.AeabiVecDtorPc, libcFns.ThumbPtrNullOrZeroPc,
-                                        libcFns.ThumbMemcmpPc, libcFns.ThumbWcslenPc,
-                                        libcFns.ThumbWcsncmpPc);
-                                }
-                            } else {
-                                std::fprintf(stderr, "SM3DL_NATIVE_LIBC disabled by config/native_libc\n");
-                            }
+                Sm3dlNativeGame::CtrYaz0Functions yaz0Fns{};
+                Sm3dlNativeGame::CtrFastLibcFunctions libcFns{};
+                bool haveDiscovery = false;
+                const std::filesystem::path patchCachePath(titleId.SwitchPath("shadercache/aot_patches.v1.cache"));
+                uint64_t codeSize = 0U;
+                uint64_t codeFingerprint = 0U;
+                if (Sm3dlNativeGame::ComputeFastCodeBinFingerprint(codeBinPath, codeSize, codeFingerprint) &&
+                    Sm3dlNativeGame::LoadBootProloguePatchCache(
+                        patchCachePath, codeSize, codeFingerprint,
+                        nativeYaz0Enabled, nativeLibcEnabled, yaz0Fns, libcFns)) {
+                    haveDiscovery = true;
+                    bootPatchCacheHit = true;
+                    // Overlap reading code.bin for Setup() with LoadTitlePlugin().
+                    Sm3dlNativeGame::BeginAsyncPreloadCodeBin(codeBinPath);
+                } else {
+                    std::vector<uint8_t> codeBytes;
+                    if (Sm3dlNativeGame::ReadFileBuffered512K(codeBinPath, codeBytes)) {
+                        if (nativeYaz0Enabled) {
+                            Sm3dlNativeGame::FindCtrYaz0Functions(0x00100000U, codeBytes, yaz0Fns);
                         }
+                        if (nativeLibcEnabled) {
+                            Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, codeBytes, libcFns);
+                        }
+                        haveDiscovery = true;
+                        const uint64_t memFingerprint =
+                            Sm3dlNativeGame::ComputeFastCodeBinFingerprintFromBytes(
+                                codeBytes.data(), codeBytes.size());
+                        (void)Sm3dlNativeGame::SaveBootProloguePatchCache(
+                            patchCachePath, static_cast<uint64_t>(codeBytes.size()),
+                            memFingerprint, nativeYaz0Enabled, nativeLibcEnabled,
+                            yaz0Fns, libcFns);
+                        // Hand code.bin directly to Setup() so it is never read twice.
+                        Sm3dlNativeGame::SetPreloadedCodeBin(codeBinPath, std::move(codeBytes));
+                    }
+                }
+                if (haveDiscovery) {
+                    if (nativeYaz0Enabled) {
+                        if (yaz0Fns.Any()) {
+                            if (yaz0Fns.DecompPc != 0U) {
+                                patches.push_back({yaz0Fns.DecompPc,
+                                                   reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_decomp_entry),
+                                                   "yaz0_decomp", false});
+                            }
+                            if (yaz0Fns.StreamDecompPc != 0U) {
+                                patches.push_back({yaz0Fns.StreamDecompPc,
+                                                   reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_stream_entry),
+                                                   "yaz0_stream_decomp", false});
+                            }
+                            std::fprintf(stderr,
+                                         "SM3DL_NATIVE_YAZ0 discovered decomp=0x%08X streamDecomp=0x%08X%s\n",
+                                         yaz0Fns.DecompPc, yaz0Fns.StreamDecompPc,
+                                         bootPatchCacheHit ? " (cached)" : "");
+                        }
+                    } else {
+                        std::fprintf(stderr, "SM3DL_NATIVE_YAZ0 disabled by config/native_yaz0\n");
+                    }
+                    if (nativeLibcEnabled) {
+                        if (libcFns.Any()) {
+                            const auto addEntry = [&](uint32_t pc, void (*fn)() noexcept, const char* label) {
+                                if (pc != 0U) {
+                                    patches.push_back({pc, reinterpret_cast<uintptr_t>(fn), label, true});
+                                }
+                            };
+                            addEntry(libcFns.MemcpyPc, &sm3dl_fast_memcpy_entry, "aeabi_memcpy");
+                            addEntry(libcFns.MemcpyV6Pc, &sm3dl_fast_memcpy_entry, "rt_memcpy_v6");
+                            addEntry(libcFns.Memcpy4Pc, &sm3dl_fast_memcpy_entry, "aeabi_memcpy4");
+                            addEntry(libcFns.MemmovePc, &sm3dl_fast_memmove_entry, "aeabi_memmove");
+                            addEntry(libcFns.MemclrPc, &sm3dl_fast_memclr_entry, "aeabi_memclr");
+                            addEntry(libcFns.Memclr4Pc, &sm3dl_fast_memclr_entry, "aeabi_memclr4");
+                            addEntry(libcFns.MemsetPc, &sm3dl_fast_memset_entry, "aeabi_memset");
+                            addEntry(libcFns.MemsetWordsPc, &sm3dl_fast_memset_entry, "memset_w");
+                            addEntry(libcFns.IdivmodPc, &sm3dl_fast_aeabi_idivmod_entry, "aeabi_idivmod");
+                            addEntry(libcFns.UidivmodPc, &sm3dl_fast_aeabi_uidivmod_entry, "aeabi_uidivmod");
+                            addEntry(libcFns.LdivmodPc, &sm3dl_fast_aeabi_ldivmod_entry, "aeabi_ldivmod");
+                            addEntry(libcFns.UldivmodPc, &sm3dl_fast_aeabi_uldivmod_entry, "aeabi_uldivmod");
+                            addEntry(libcFns.F2lzPc, &sm3dl_fast_aeabi_f2lz_entry, "aeabi_f2lz");
+                            addEntry(libcFns.F2ulzPc, &sm3dl_fast_aeabi_f2ulz_entry, "aeabi_f2ulz");
+                            addEntry(libcFns.StrlenPc, &sm3dl_fast_strlen_entry, "strlen");
+                            addEntry(libcFns.StrcmpPc, &sm3dl_fast_strcmp_entry, "strcmp");
+                            addEntry(libcFns.StreqPc, &sm3dl_fast_streq_entry, "streq");
+                            const auto addList = [&](const Sm3dlNativeGame::CtrFastPcList& list,
+                                                     void (*fn)() noexcept, const char* label) {
+                                for (uint8_t idx = 0U; idx < list.Count; ++idx) {
+                                    addEntry(list.Pcs[idx], fn, label);
+                                }
+                            };
+                            addEntry(libcFns.SeadRandomU32Pc, &sm3dl_fast_sead_random_u32_entry, "sead_rand_u32");
+                            addList(libcFns.GetPhysicalAddressPcs, &sm3dl_fast_get_phys_addr_entry, "get_phys_addr");
+                            addList(libcFns.Vec3AddPcs, &sm3dl_fast_vec3_add_entry, "vec3_add");
+                            addList(libcFns.Vec3SubPcs, &sm3dl_fast_vec3_sub_entry, "vec3_sub");
+                            addList(libcFns.Vec3MulPcs, &sm3dl_fast_vec3_mul_entry, "vec3_mul");
+                            addList(libcFns.Vec3DivPcs, &sm3dl_fast_vec3_div_entry, "vec3_div");
+                            addList(libcFns.Vec3ScalePcs, &sm3dl_fast_vec3_scale_entry, "vec3_scale");
+                            addList(libcFns.Vec3DivScalarPcs, &sm3dl_fast_vec3_div_scalar_entry, "vec3_div_s");
+                            addList(libcFns.Vec3MulAddPcs, &sm3dl_fast_vec3_mul_add_entry, "vec3_madd");
+                            addList(libcFns.Vec3CrossPcs, &sm3dl_fast_vec3_cross_entry, "vec3_cross");
+                            addList(libcFns.Vec3NormalizePcs, &sm3dl_fast_vec3_normalize_entry, "vec3_norm");
+                            addList(libcFns.Mtx34MultVecPcs, &sm3dl_fast_mtx34_mult_vec_entry, "mtx34_mult_vec");
+                            addList(libcFns.Mtx33MultVecPcs, &sm3dl_fast_mtx33_mult_vec_entry, "mtx33_mult_vec");
+                            addList(libcFns.Mtx34MultVecSrPcs, &sm3dl_fast_mtx34_mult_vec_sr_entry, "mtx34_mult_vec_sr");
+                            addList(libcFns.Mtx34MultPcs, &sm3dl_fast_mtx34_mult_entry, "mtx34_mult");
+                            addList(libcFns.Mtx33MultPcs, &sm3dl_fast_mtx33_mult_entry, "mtx33_mult");
+                            addList(libcFns.Mtx34CopyPcs, &sm3dl_fast_mtx34_copy_entry, "mtx34_copy");
+                            addList(libcFns.Mtx33CopyPcs, &sm3dl_fast_mtx33_copy_entry, "mtx33_copy");
+                            addList(libcFns.Mtx34FromMtx33Vec3Pcs, &sm3dl_fast_mtx34_from_m33_v3_entry, "mtx34_from_m33v3");
+                            addList(libcFns.Mtx44CopyPcs, &sm3dl_fast_mtx44_copy_entry, "mtx44_copy");
+                            addList(libcFns.SetMtx34Pcs, &sm3dl_fast_set_mtx34_entry, "set_mtx34");
+                            addList(libcFns.SetMtx44Pcs, &sm3dl_fast_set_mtx44_entry, "set_mtx44");
+                            addList(libcFns.GrMakePaddingCmdPcs, &sm3dl_fast_gr_make_padding_entry, "gr_pad");
+                            addList(libcFns.GrMakeJumpCmdPcs, &sm3dl_fast_gr_make_jump_entry, "gr_jmp");
+                            addList(libcFns.GrJumpHelperPutPcs, &sm3dl_fast_gr_jump_helper_put_entry, "gr_put");
+                            addList(libcFns.GrUniformMakeLoadCmdPcs, &sm3dl_fast_gr_uniform_load_entry, "gr_uni");
+                            addEntry(libcFns.ListNodeInsertFrontPc, &sm3dl_fast_list_node_insert_front_entry, "list_ins_front");
+                            addEntry(libcFns.ListNodeErasePc, &sm3dl_fast_list_node_erase_entry, "list_erase");
+                            addEntry(libcFns.PtrArraySetBufferPc, &sm3dl_fast_ptr_array_set_buffer_entry, "ptr_arr_setbuf");
+                            Sm3dlNativeGame::SetCtrFastMathTables({
+                                libcFns.AtanIdxTableAddr,
+                                libcFns.SinCosTableAddr,
+                            });
+                            addEntry(libcFns.AtanIdxCorePc, &sm3dl_fast_atan_idx_core_entry, "atan_idx_core");
+                            addEntry(libcFns.SinCosIdxPc, &sm3dl_fast_sincos_idx_entry, "sincos_idx");
+                            Sm3dlNativeGame::SetCtrFastCritSecTargets({
+                                libcFns.CritSecEnterPc,
+                                libcFns.CritSecEnterLockTargetPc,
+                                libcFns.CritSecLeavePc,
+                                libcFns.CritSecLeaveUnlockTargetPc,
+                            });
+                            addEntry(libcFns.CritSecEnterPc, &sm3dl_fast_critsec_enter_entry, "critsec_enter");
+                            addEntry(libcFns.CritSecEnterOffset16Pc, &sm3dl_fast_critsec_enter_off16_entry, "critsec_enter16");
+                            addEntry(libcFns.CritSecLeavePc, &sm3dl_fast_critsec_leave_entry, "critsec_leave");
+                            Sm3dlNativeGame::SetCtrFastThumbTargets({
+                                libcFns.CxaGuardAcquirePc,
+                                libcFns.AeabiVecCtorNoCookieNoDtorPc,
+                                libcFns.AeabiVecDtorPc,
+                                libcFns.ThumbVsnprintfPc,
+                                libcFns.ThumbVswprintfPc,
+                                libcFns.ThumbMbrlenPc,
+                                libcFns.ThumbMbrtowcPc,
+                                libcFns.ThumbLcCtypePtrAddr,
+                            });
+                            std::vector<Sm3dlNativeGame::RustAotThumbFastEntry> thumbFastEntries;
+                            const auto addThumbEntry = [&](uint32_t pc, void (*fn)() noexcept) {
+                                if (pc != 0U) {
+                                    thumbFastEntries.push_back({
+                                        pc | 1U,
+                                        reinterpret_cast<const void*>(fn),
+                                    });
+                                }
+                            };
+                            addThumbEntry(libcFns.CxaGuardAcquirePc, &sm3dl_fast_cxa_guard_acquire_entry);
+                            addThumbEntry(libcFns.AeabiVecCtorNoCookieNoDtorPc, &sm3dl_fast_aeabi_vec_ctor_entry);
+                            if (libcFns.AeabiVecCtorNoCookieNoDtorPc != 0U) {
+                                addThumbEntry(libcFns.AeabiVecCtorNoCookieNoDtorPc + 0x16U, &sm3dl_fast_aeabi_vec_ctor_resume_entry);
+                                addThumbEntry(libcFns.AeabiVecCtorNoCookieNoDtorPc + 0x18U, &sm3dl_fast_aeabi_vec_ctor_resume_step_entry);
+                            }
+                            addThumbEntry(libcFns.AeabiVecDtorPc, &sm3dl_fast_aeabi_vec_dtor_entry);
+                            if (libcFns.AeabiVecDtorPc != 0U) {
+                                addThumbEntry(libcFns.AeabiVecDtorPc + 0x18U, &sm3dl_fast_aeabi_vec_dtor_resume_entry);
+                                addThumbEntry(libcFns.AeabiVecDtorPc + 0x12U, &sm3dl_fast_aeabi_vec_dtor_resume_step_entry);
+                            }
+                            addThumbEntry(libcFns.ThumbPtrNullOrZeroPc, &sm3dl_fast_thumb_ptr_null_or_zero_entry);
+                            addThumbEntry(libcFns.ThumbMemcmpPc, &sm3dl_fast_thumb_memcmp_entry);
+                            addThumbEntry(libcFns.ThumbWcslenPc, &sm3dl_fast_thumb_wcslen_entry);
+                            addThumbEntry(libcFns.ThumbWcsncmpPc, &sm3dl_fast_thumb_wcsncmp_entry);
+                            addThumbEntry(libcFns.ThumbVsnprintfPc, &sm3dl_fast_thumb_vsnprintf_entry);
+                            addThumbEntry(libcFns.ThumbVswprintfPc, &sm3dl_fast_thumb_vswprintf_entry);
+                            if (libcFns.ThumbLcCtypePtrAddr != 0U) {
+                                addThumbEntry(libcFns.ThumbMbrlenPc, &sm3dl_fast_thumb_mbrlen_entry);
+                                addThumbEntry(libcFns.ThumbMbrtowcPc, &sm3dl_fast_thumb_mbrtowc_entry);
+                            }
+                            Sm3dlNativeGame::SetRustAotThumbFastEntries(thumbFastEntries);
+                            std::fprintf(
+                                stderr,
+                                "SM3DL_NATIVE_LIBC discovered count=%zu memcpy=0x%08X memcpyv6=0x%08X memcpy4=0x%08X "
+                                "memmove=0x%08X memclr=0x%08X memclr4=0x%08X memset=0x%08X "
+                                "idiv=0x%08X uidiv=0x%08X ldiv=0x%08X uldiv=0x%08X f2lz=0x%08X f2ulz=0x%08X "
+                                "strlen=0x%08X strcmp=0x%08X streq=0x%08X rand32=0x%08X "
+                                "phys=0x%08X(%u) v3add=0x%08X v3sub=0x%08X v3mul=0x%08X v3div=0x%08X "
+                                "v3sc=0x%08X v3ds=0x%08X v3ma=0x%08X v3cr=0x%08X v3nm=0x%08X "
+                                "m34v=0x%08X(%u) m33v=0x%08X m34sr=0x%08X m34m=0x%08X(%u) m33m=0x%08X "
+                                "m34c=0x%08X(%u) m33c=0x%08X m34f=0x%08X m44c=0x%08X(%u) sm34=0x%08X sm44=0x%08X "
+                                "grpad=0x%08X grjmp=0x%08X grput=0x%08X gruni=0x%08X "
+                                "lnif=0x%08X lner=0x%08X pasb=0x%08X atan=0x%08X sc=0x%08X "
+                                "csent=0x%08X cs16=0x%08X cslev=0x%08X cxa=0x%08X vct=0x%08X vdt=0x%08X "
+                                "tpnz=0x%08X tmcmp=0x%08X twlen=0x%08X twncmp=0x%08X%s\n",
+                                libcFns.Count(), libcFns.MemcpyPc, libcFns.MemcpyV6Pc, libcFns.Memcpy4Pc,
+                                libcFns.MemmovePc, libcFns.MemclrPc, libcFns.Memclr4Pc,
+                                libcFns.MemsetPc, libcFns.IdivmodPc, libcFns.UidivmodPc,
+                                libcFns.LdivmodPc, libcFns.UldivmodPc, libcFns.F2lzPc, libcFns.F2ulzPc,
+                                libcFns.StrlenPc, libcFns.StrcmpPc, libcFns.StreqPc,
+                                libcFns.SeadRandomU32Pc,
+                                libcFns.GetPhysicalAddressPcs.First(), libcFns.GetPhysicalAddressPcs.Count,
+                                libcFns.Vec3AddPcs.First(), libcFns.Vec3SubPcs.First(),
+                                libcFns.Vec3MulPcs.First(), libcFns.Vec3DivPcs.First(),
+                                libcFns.Vec3ScalePcs.First(), libcFns.Vec3DivScalarPcs.First(),
+                                libcFns.Vec3MulAddPcs.First(), libcFns.Vec3CrossPcs.First(),
+                                libcFns.Vec3NormalizePcs.First(),
+                                libcFns.Mtx34MultVecPcs.First(), libcFns.Mtx34MultVecPcs.Count,
+                                libcFns.Mtx33MultVecPcs.First(), libcFns.Mtx34MultVecSrPcs.First(),
+                                libcFns.Mtx34MultPcs.First(), libcFns.Mtx34MultPcs.Count,
+                                libcFns.Mtx33MultPcs.First(),
+                                libcFns.Mtx34CopyPcs.First(), libcFns.Mtx34CopyPcs.Count,
+                                libcFns.Mtx33CopyPcs.First(), libcFns.Mtx34FromMtx33Vec3Pcs.First(),
+                                libcFns.Mtx44CopyPcs.First(), libcFns.Mtx44CopyPcs.Count,
+                                libcFns.SetMtx34Pcs.First(), libcFns.SetMtx44Pcs.First(),
+                                libcFns.GrMakePaddingCmdPcs.First(),
+                                libcFns.GrMakeJumpCmdPcs.First(), libcFns.GrJumpHelperPutPcs.First(),
+                                libcFns.GrUniformMakeLoadCmdPcs.First(),
+                                libcFns.ListNodeInsertFrontPc, libcFns.ListNodeErasePc,
+                                libcFns.PtrArraySetBufferPc, libcFns.AtanIdxCorePc,
+                                libcFns.SinCosIdxPc,
+                                libcFns.CritSecEnterPc, libcFns.CritSecEnterOffset16Pc,
+                                libcFns.CritSecLeavePc,
+                                libcFns.CxaGuardAcquirePc, libcFns.AeabiVecCtorNoCookieNoDtorPc,
+                                libcFns.AeabiVecDtorPc, libcFns.ThumbPtrNullOrZeroPc,
+                                libcFns.ThumbMemcmpPc, libcFns.ThumbWcslenPc,
+                                libcFns.ThumbWcsncmpPc,
+                                bootPatchCacheHit ? " (cached)" : "");
+                        }
+                    } else {
+                        std::fprintf(stderr, "SM3DL_NATIVE_LIBC disabled by config/native_libc\n");
                     }
                 }
             } else {
+                Sm3dlNativeGame::BeginAsyncPreloadCodeBin(codeBinPath);
                 std::fprintf(stderr, "SM3DL_NATIVE_YAZ0 and SM3DL_NATIVE_LIBC disabled by config\n");
             }
             Sm3dlNativeGame::SetSwitchElfAotProloguePatches(patches);
         }
+        const double bootPatchMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bootPatchStart).count();
+        const auto bootPluginStart = std::chrono::steady_clock::now();
 #endif
 #endif
         if (!Sm3dlNativeGame::Sm3dlWholeAotPluginV2Available()) {
@@ -861,6 +911,12 @@ int main(int argc, char** argv) {
             }
             throw std::runtime_error(message);
         }
+#if defined(__SWITCH__) && defined(__aarch64__) && defined(__ELF__)
+        const double bootPluginMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bootPluginStart).count();
+        std::fprintf(stderr, "SM3DL_BOOT_MAIN patch_cache=%s patch_ms=%.1f plugin_ms=%.1f\n",
+                     bootPatchCacheHit ? "hit" : "miss", bootPatchMs, bootPluginMs);
+#endif
 #endif
 #if defined(__SWITCH__)
         {

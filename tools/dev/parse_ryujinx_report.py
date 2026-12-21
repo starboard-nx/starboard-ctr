@@ -15,6 +15,13 @@ from typing import Any
 
 _COOP_KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s,;]+)")
 _STAGE_RE = re.compile(r"\b[A-Z][A-Z0-9_]*_(?:STAGE|SCENE):.*")
+_BOOT_STAGE_RE = re.compile(r"\bSM3DL_BOOT\s+stage=([^\s]+)\s+ms=(\d+)")
+_BOOT_MAIN_RE = re.compile(
+    r"\bSM3DL_BOOT_MAIN\s+patch_cache=([^\s]+)\s+patch_ms=([0-9.]+)\s+plugin_ms=([0-9.]+)"
+)
+_LANG_RE = re.compile(
+    r"\bSM3DL_LANGUAGE\s+detected=(\d+)\s+configured=([^\s]+)\s+active=([^\s(]+)\((\d+)\)\s+switch_sys=(-?\d+)"
+)
 _FATAL_RE = re.compile(
     r"(SIGSEGV|SIGABRT|SIGBUS|FATAL|Assertion\s+.*failed|sm3dl_fatal|"
     r"GuestFault|Unhandled exception|std::terminate|abort\(\))",
@@ -74,6 +81,9 @@ def parse_telemetry(out_dir: str) -> dict[str, Any]:
     coop_last_raw: str | None = None
     coop_last: dict[str, Any] | None = None
     stage_transitions: list[str] = []
+    boot_stages: dict[str, int] = {}
+    boot_main: dict[str, Any] | None = None
+    language_info: dict[str, Any] | None = None
     fatal_samples: list[str] = []
     fatal_count = 0
 
@@ -89,6 +99,25 @@ def parse_telemetry(out_dir: str) -> dict[str, Any]:
                     coop_count += 1
                     coop_last_raw = line
                     coop_last = parse_coop_probe_line(line)
+                m_boot = _BOOT_STAGE_RE.search(line)
+                if m_boot:
+                    boot_stages[m_boot.group(1)] = int(m_boot.group(2))
+                m_bmain = _BOOT_MAIN_RE.search(line)
+                if m_bmain:
+                    boot_main = {
+                        "patch_cache": m_bmain.group(1),
+                        "patch_ms": float(m_bmain.group(2)),
+                        "plugin_ms": float(m_bmain.group(3)),
+                    }
+                m_lang = _LANG_RE.search(line)
+                if m_lang:
+                    language_info = {
+                        "detected": int(m_lang.group(1)),
+                        "configured": m_lang.group(2),
+                        "active": m_lang.group(3),
+                        "system_id": int(m_lang.group(4)),
+                        "switch_sys": int(m_lang.group(5)),
+                    }
                 m_stage = _STAGE_RE.search(line)
                 if m_stage:
                     entry = m_stage.group(0)
@@ -99,6 +128,23 @@ def parse_telemetry(out_dir: str) -> dict[str, Any]:
                     fatal_count += 1
                     if len(fatal_samples) < 10:
                         fatal_samples.append(line[:240])
+
+    # Fallback: parse boot-status.txt timeline_ms= if stderr_log was not present.
+    bp = os.path.join(out_dir, "boot-status.txt")
+    if os.path.exists(bp):
+        with open(bp, errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if line.startswith("timeline_ms="):
+                    for part in line.split("=", 1)[1].split():
+                        if "=" in part:
+                            st_k, st_v = part.split("=", 1)
+                            if st_v.isdigit():
+                                boot_stages.setdefault(st_k, int(st_v))
+
+    boot_ms = boot_stages.get("preparation_done")
+    if boot_ms is None:
+        boot_ms = boot_stages.get("runtime_loop")
 
     perf_tail: list[str] = []
     perf_path = os.path.join(out_dir, "logs", "perf.txt")
@@ -112,6 +158,10 @@ def parse_telemetry(out_dir: str) -> dict[str, Any]:
         "coop_probe_last": coop_last,
         "coop_probe_last_raw": coop_last_raw,
         "stage_transitions": stage_transitions,
+        "boot_ms": boot_ms,
+        "boot_stages": boot_stages,
+        "boot_main": boot_main,
+        "language": language_info,
         "fatal_or_error_count": fatal_count,
         "fatal_or_error_samples": fatal_samples,
         "perf_tail": perf_tail,

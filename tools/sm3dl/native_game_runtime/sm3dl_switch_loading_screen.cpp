@@ -899,12 +899,6 @@ bool SwitchLoadingScreen::Start() {
     mLastFrameHash.store(0U, std::memory_order_release);
     mDistinctFrameHashes.store(0U, std::memory_order_release);
 
-    mRenderer.LoadPlatformFont();
-    {
-        std::scoped_lock lock(mMutex);
-        mFontSource = mRenderer.FontSource();
-    }
-
     constexpr uint32_t kWidth = 1280U;
     constexpr uint32_t kHeight = 720U;
     NWindow* const win = nwindowGetDefault();
@@ -931,33 +925,9 @@ bool SwitchLoadingScreen::Start() {
     }
     mFramebufferActive.store(true, std::memory_order_release);
 
-    // Draw the initial frame immediately before returning so the display shows
-    // the loading screen right away while the main thread begins file I/O.
-    // Avoid hashing the full 3.7 MB linear framebuffer on cold boot; use the
-    // same lightweight snapshot hash as RenderThreadMain().
-    {
-        u32 stride = 0U;
-        if (void* raw = framebufferBegin(&mFramebuffer, &stride)) {
-            const auto snap = Snapshot();
-            auto* pixels = static_cast<uint8_t*>(raw);
-            mRenderer.RenderRgba8888(pixels, kWidth, kHeight, stride, snap);
-            framebufferEnd(&mFramebuffer);
-            uint64_t stateHash = 14695981039346656037ULL;
-            auto mix = [&stateHash](uint64_t v) {
-                stateHash ^= v;
-                stateHash *= 1099511628211ULL;
-            };
-            mix(static_cast<uint64_t>(std::lround(snap.ElapsedSeconds * 20.0)));
-            mix(static_cast<uint64_t>(std::lround(snap.Fraction * 1000.0F)));
-            mix(snap.StageKey.size());
-            mix(snap.Detail.size());
-            for (char c : snap.Detail) mix(static_cast<uint8_t>(c));
-            mFramesPresented.fetch_add(1U, std::memory_order_acq_rel);
-            mLastFrameHash.store(stateHash, std::memory_order_release);
-            mDistinctFrameHashes.store(1U, std::memory_order_release);
-        }
-    }
-
+    // Load the platform font and paint the first loading frame on the
+    // dedicated background thread so main() starts plugin/asset I/O
+    // immediately without waiting on pl:u IPC, TTF baking, or VSync.
     mRenderThread = std::thread([this] { RenderThreadMain(); });
     return true;
 #else
@@ -975,6 +945,11 @@ bool SwitchLoadingScreen::Start() {
 void SwitchLoadingScreen::RenderThreadMain() {
     constexpr uint32_t kWidth = 1280U;
     constexpr uint32_t kHeight = 720U;
+    mRenderer.LoadPlatformFont();
+    {
+        std::scoped_lock lock(mMutex);
+        mFontSource = mRenderer.FontSource();
+    }
     // Pace cleanly at 20 Hz and wake immediately on stop (never busy-redrawing on
     // rapid shader-precompile progress ticks or byte-hashing 3.7 MB of linear RAM
     // per frame, so UAM keeps full CPU cache and memory bandwidth).

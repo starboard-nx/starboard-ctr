@@ -22,7 +22,16 @@
 #   --keep-config            Leave --config overrides on Ryujinx SD after exit
 #   --crop-ui <name:x,y,w,h> Repeatable zoomed UI crop spec saved to <out-dir>/ui_crops/
 #   --out-dir <dir>          Output directory for shots, logs, crops, annotated PNGs, run_report.json
-#   --fast-forward           Pass --throughput-benchmark
+#   --switch-profile         Match shipping Switch VSync (60 Hz), 3-image swapchain, and 17.0 ms hitch/spike logs (default)
+#   --fast-vsync             Use Unbounded VSync instead of real 60 Hz Switch VSync
+#   --handheld               Run Ryujinx in 720p handheld Switch mode (--disable-docked-mode)
+#   --docked                 Run Ryujinx in 1080p docked Switch mode (default)
+#   --language <Lang>        Override Switch OS system language (e.g. German, French, Japanese)
+#   --region <Region>        Override Switch OS system region (e.g. Europe, USA, Japan)
+#   --sd-delay-ms <N>        Simulate Switch microSD read latency via config/file_read_delay_ms (hermetic)
+#   --drs-scale <S>          Exercise Switch DRS scale via config/resolution_scale[_docked] (hermetic)
+#   --prepass <auto|on|off>  Exercise depth prepass mode via config/depth_prepass (hermetic)
+#   --fast-forward           Pass --throughput-benchmark (implies --fast-vsync)
 set -euo pipefail
 
 GAME=""
@@ -39,6 +48,14 @@ DUMP_UI_DRAWS=""
 HUD_TUNE=""
 OUT_DIR=""
 FAST_FORWARD=0
+SWITCH_PROFILE=1
+HANDHELD=0
+DOCKED=0
+SYS_LANG=""
+SYS_REGION=""
+SD_DELAY_MS=""
+DRS_SCALE=""
+PREPASS_MODE=""
 KEEP_CONFIG=0
 CONFIG_OVERRIDES=()
 CROP_UI_SPECS=()
@@ -61,8 +78,17 @@ while [ $# -gt 0 ]; do
     --keep-config) KEEP_CONFIG=1; shift ;;
     --crop-ui) CROP_UI_SPECS+=("$2"); shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
-    --fast-forward) FAST_FORWARD=1; shift ;;
-    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --switch-profile) SWITCH_PROFILE=1; shift ;;
+    --fast-vsync) SWITCH_PROFILE=0; shift ;;
+    --handheld) HANDHELD=1; DOCKED=0; shift ;;
+    --docked) DOCKED=1; HANDHELD=0; shift ;;
+    --language) SYS_LANG="$2"; shift 2 ;;
+    --region) SYS_REGION="$2"; shift 2 ;;
+    --sd-delay-ms) SD_DELAY_MS="$2"; shift 2 ;;
+    --drs-scale) DRS_SCALE="$2"; shift 2 ;;
+    --prepass) PREPASS_MODE="$2"; shift 2 ;;
+    --fast-forward) FAST_FORWARD=1; SWITCH_PROFILE=0; shift ;;
+    -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "error: unknown option '$1'" >&2; exit 2 ;;
   esac
 done
@@ -135,10 +161,10 @@ rm -f "$SD_DST"/shots/* "$SD_DST/boot-status.txt" "$SD_DST/logs/"*.txt \
       "$SD_DST/config/dump_ui_draws" "$SD_DST/config/hud_tune.ini"
 rm -rf "$SD_DST/logs/deko3d_shaders" "$SD_DST/shadercache/failed"
 
-# Base deterministic bring-up config.
+# Base shipping Switch config (3-image swapchain, deko3d, fast shaders, GX worker).
 : > "$SD_DST/config/stderr_log"
 echo "deko3d" > "$SD_DST/config/renderer"
-echo 4 > "$SD_DST/config/deko3d_swapchain_images"
+rm -f "$SD_DST/config/deko3d_swapchain_images"
 echo 1 > "$SD_DST/config/shader_fast"
 echo 1 > "$SD_DST/config/gpu_raw_copies"
 echo 1 > "$SD_DST/config/gx_worker"
@@ -146,6 +172,27 @@ echo 3 > "$SD_DST/config/resolution_scale"
 echo 4.5 > "$SD_DST/config/resolution_scale_docked"
 [ -n "$DUMP_UI_DRAWS" ] && printf '%s\n' "$DUMP_UI_DRAWS" > "$SD_DST/config/dump_ui_draws"
 [ -n "$HUD_TUNE" ] && [ -f "$HUD_TUNE" ] && install -m 0644 "$HUD_TUNE" "$SD_DST/config/hud_tune.ini"
+
+# Convert Switch-parity flags into hermetic config overrides (backed up & restored on exit).
+if [ "$SWITCH_PROFILE" = "1" ]; then
+  CONFIG_OVERRIDES=("hitch_threshold_ms=17.0" "frame_spikes=1" "${CONFIG_OVERRIDES[@]:-}")
+fi
+if [ -n "$SYS_LANG" ]; then
+  CONFIG_OVERRIDES+=("use_system_language=1" "language=")
+fi
+if [ -n "$SD_DELAY_MS" ]; then
+  CONFIG_OVERRIDES+=("file_read_delay_ms=$SD_DELAY_MS")
+fi
+if [ -n "$DRS_SCALE" ]; then
+  if [ "$HANDHELD" = "1" ]; then
+    CONFIG_OVERRIDES+=("resolution_scale=$DRS_SCALE")
+  else
+    CONFIG_OVERRIDES+=("resolution_scale_docked=$DRS_SCALE")
+  fi
+fi
+if [ -n "$PREPASS_MODE" ]; then
+  CONFIG_OVERRIDES+=("depth_prepass=$PREPASS_MODE")
+fi
 CONFIG_BACKUP_DIR=""
 restore_hermetic_configs() {
   if [ "$KEEP_CONFIG" = "1" ]; then
@@ -227,10 +274,19 @@ LOG="$OUT_DIR/ryujinx.log"
 LOG_ERR="$OUT_DIR/ryujinx.err.log"
 : > "$LOG"
 : > "$LOG_ERR"
-echo "Launching hidden Ryujinx (${SECS}s max): $SD_DST/${GAME}.nro -> $OUT_DIR"
-open -g -j -n -W -a "$RYU_APP" --stdout "$LOG" --stderr "$LOG_ERR" --args \
-  --no-gui --graphics-backend Vulkan --audio-volume 0 --vsync-mode Unbounded \
-  "$SD_DST/${GAME}.nro" &
+RYU_ARGS=(--no-gui --graphics-backend Vulkan --audio-volume 0)
+if [ "$SWITCH_PROFILE" = "1" ]; then
+  RYU_ARGS+=(--vsync-mode Switch)
+else
+  RYU_ARGS+=(--vsync-mode Unbounded)
+fi
+[ "$HANDHELD" = "1" ] && RYU_ARGS+=(--disable-docked-mode)
+[ -n "$SYS_LANG" ] && RYU_ARGS+=(--system-language "$SYS_LANG")
+[ -n "$SYS_REGION" ] && RYU_ARGS+=(--system-region "$SYS_REGION")
+RYU_ARGS+=("$SD_DST/${GAME}.nro")
+
+echo "Launching hidden Ryujinx (${SECS}s max, vsync=$([ "$SWITCH_PROFILE" = "1" ] && echo Switch || echo Unbounded)$( [ "$HANDHELD" = "1" ] && echo ', handheld' || echo ', docked' )): $SD_DST/${GAME}.nro -> $OUT_DIR"
+open -g -j -n -W -a "$RYU_APP" --stdout "$LOG" --stderr "$LOG_ERR" --args "${RYU_ARGS[@]}" &
 OPEN_PID=$!
 
 RYU_PID=""

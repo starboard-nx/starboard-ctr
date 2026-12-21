@@ -42,11 +42,58 @@ using namespace SettingsMenu;
 using namespace Detail;
 namespace Ab = Fast::PicaAbCycle;
 
+#if defined(__SWITCH__)
+// Single-scan cache of sdmc:/switch/<slug>/config/ filenames so Init() skips
+// ~45 sequential missing-file SD open() syscalls (~100-200 ms on Switch FAT32).
+struct SwitchSettingsConfigDirIndex {
+    std::mutex Mutex;
+    std::unordered_set<std::string> Entries;
+    bool Populated = false;
+    bool Valid = false;
+
+    bool Contains(const char* filename) {
+        if (filename == nullptr || filename[0] == '\0') return false;
+        std::lock_guard<std::mutex> lock(Mutex);
+        if (!Populated) {
+            Populated = true;
+            std::error_code ec;
+            const std::filesystem::path dir(
+                StarboardCtr::GetTitleHooks().Identity.SwitchConfigDirNoSlash());
+            for (std::filesystem::directory_iterator it(dir, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                Entries.insert(it->path().filename().string());
+            }
+            Valid = !ec;
+        }
+        return !Valid || Entries.contains(std::string(filename));
+    }
+
+    void NotePathChange(const std::string& path, bool exists) {
+        std::lock_guard<std::mutex> lock(Mutex);
+        if (!Populated || !Valid) return;
+        const std::string name = std::filesystem::path(path).filename().string();
+        if (exists) {
+            Entries.insert(name);
+        } else {
+            Entries.erase(name);
+        }
+    }
+};
+
+SwitchSettingsConfigDirIndex& SettingsConfigDirIndex() noexcept {
+    static SwitchSettingsConfigDirIndex index;
+    return index;
+}
+#endif
+
 // What a switch's file (console) or environment variable (desktop) says:
 // the first line, or nullopt when there is none.
 std::optional<std::string> ReadSetting(const char* file, const char* env) {
 #if defined(__SWITCH__)
     (void)env;
+    if (!SettingsConfigDirIndex().Contains(file)) {
+        return std::nullopt;
+    }
     std::ifstream in(
         StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file),
         std::ios::binary);
@@ -65,6 +112,9 @@ std::optional<std::string> ReadSetting(const char* file, const char* env) {
 std::optional<std::string> ReadMultilineSetting(const char* file, const char* env) {
 #if defined(__SWITCH__)
     (void)env;
+    if (!SettingsConfigDirIndex().Contains(file)) {
+        return std::nullopt;
+    }
     std::ifstream in(
         StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(file),
         std::ios::binary);
@@ -170,6 +220,9 @@ void WriteSettingFile(const std::string& path, const std::optional<std::string>&
     } else {
         std::remove(path.c_str());
     }
+#if defined(__SWITCH__)
+    SettingsConfigDirIndex().NotePathChange(path, text.has_value());
+#endif
 }
 
 // Where the running title's game data is (Init), for ReadTitleGameFile.
@@ -2758,10 +2811,12 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         }
     }
     state.ConfigDirectory = titleId.SwitchConfigDir();
-    if (std::ifstream script(titleId.SwitchConfigPath("settings_menu_script")); script) {
-        std::stringstream text;
-        text << script.rdbuf();
-        state.Script = ParseScript(text.str());
+    if (SettingsConfigDirIndex().Contains("settings_menu_script")) {
+        if (std::ifstream script(titleId.SwitchConfigPath("settings_menu_script")); script) {
+            std::stringstream text;
+            text << script.rdbuf();
+            state.Script = ParseScript(text.str());
+        }
     }
 #if defined(SM3DL_ENABLE_SWITCH_UPDATER)
     {

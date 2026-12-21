@@ -20,6 +20,7 @@
 #include "sm3dl_video_settings_panel.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_guest_overrides.h"
+#include "sm3dl_boot_fast_cache.h"
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_switch_clocks.h"
 #include "sm3dl_switch_threads.h"
@@ -251,10 +252,9 @@ void NativeA32WindowSession::Setup() {
 #else
   Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("manifest_loaded");
 #endif
-  // Overlap reading code.bin once into memory on a worker thread with
-  // independent early init (language detection, mod scan, host config).
-  // Both FindCtrLibraryNatives and MountNativeA32ProcessImage consume slices
-  // of this single buffer instead of reading code.bin twice from SD.
+  // Consume the preloaded code.bin from main() (or wait for its async preload
+  // started during LoadTitlePlugin) without blocking early Setup() work. Falls
+  // back to a single 512 KiB buffered read if main() did not preload it.
   std::vector<uint8_t> codeBinBytes;
   bool codeBinReadOk = false;
   ScopedThreadJoin codeBinReadThread;
@@ -262,25 +262,12 @@ void NativeA32WindowSession::Setup() {
     const std::filesystem::path codeBinPath = manifest->CodeBinPath;
     codeBinReadThread.Thread = std::thread([codeBinPath, &codeBinBytes, &codeBinReadOk] {
       try {
-        std::vector<char> ioBuf(512U * 1024U);
-        std::ifstream file;
-        file.rdbuf()->pubsetbuf(ioBuf.data(), static_cast<std::streamsize>(ioBuf.size()));
-        file.open(codeBinPath, std::ios::binary | std::ios::ate);
-        if (!file) {
+        if (Sm3dlNativeGame::TakePreloadedCodeBin(codeBinPath, codeBinBytes)) {
+          codeBinReadOk = true;
           return;
         }
-        const std::streamoff fileSize = file.tellg();
-        if (fileSize <= 0) {
-          return;
-        }
-        file.seekg(0, std::ios::beg);
-        std::vector<uint8_t> bytes(static_cast<size_t>(fileSize));
-        if (!file.read(reinterpret_cast<char*>(bytes.data()),
-                       static_cast<std::streamsize>(bytes.size()))) {
-          return;
-        }
-        codeBinBytes = std::move(bytes);
-        codeBinReadOk = true;
+        codeBinReadOk = Sm3dlNativeGame::ReadFileBuffered512K(
+            codeBinPath, codeBinBytes, 64U * 1024U * 1024U);
       } catch (...) {
         codeBinReadOk = false;
       }
@@ -338,8 +325,15 @@ void NativeA32WindowSession::Setup() {
   if (detectedLanguages.empty()) {
     detectedLanguages.push_back({"en", "English", 1U});
   }
+  const bool forceSystemLanguage =
+#if defined(__SWITCH__)
+      HasSwitchBootConfig("use_system_language");
+#else
+      false;
+#endif
   const bool deterministicLangRun =
-      launch.Host.ThroughputBenchmark || !launch.Host.InputTimelinePath.empty();
+      !forceSystemLanguage &&
+      (launch.Host.ThroughputBenchmark || !launch.Host.InputTimelinePath.empty());
   const std::optional<uint8_t> switchSystemLang =
       deterministicLangRun ? std::nullopt
                            : Sm3dlNativeGame::QuerySwitchSystemLanguageId();
@@ -1225,7 +1219,9 @@ void NativeA32WindowSession::Setup() {
         {
           std::string tunePath;
 #if defined(__SWITCH__)
-          tunePath = titleHooks.Identity.SwitchConfigPath("hud_tune.ini");
+          if (SwitchConfigFilePresent("hud_tune.ini")) {
+            tunePath = titleHooks.Identity.SwitchConfigPath("hud_tune.ini");
+          }
 #else
           if (const char* envTune = std::getenv("STARBOARD_HUD_TUNE_INI")) {
             tunePath = envTune;
@@ -1514,6 +1510,21 @@ void NativeA32WindowSession::Setup() {
 #endif
   Fast::Sm3dl::InstallGraphicsSettingsPanelTabs(
       std::move(applicationSettingsTabs));
+#if defined(__SWITCH__)
+  // Overlap independent Switch IPC setup (sys-clk clock reader + Mii database/
+  // model archive mount) with Deko3D/SDL renderer creation and shader load.
+  ScopedThreadJoin earlySwitchIoThread;
+  {
+    const bool refreshMiiAsync =
+        titleHooks.ShowMiiSettings && !throughputRepeatable;
+    earlySwitchIoThread.Thread = std::thread([refreshMiiAsync] {
+      if (refreshMiiAsync) {
+        StarboardCtr::MiiBridge::Refresh();
+      }
+      Sm3dlNativeGame::WarmSwitchClockReader();
+    });
+  }
+#endif
   InitContextForDemo(hostArgs);
 #if defined(__SWITCH__)
   WriteSwitchBootStage("host_context_initialized");
@@ -1642,9 +1653,6 @@ void NativeA32WindowSession::Setup() {
   }
   if (StarboardCtr::GetTitleHooks().ShowMiiSettings) {
 #if defined(__SWITCH__)
-    if (!throughputRepeatable) {
-      StarboardCtr::MiiBridge::Refresh();
-    }
     Fast::Deko3d::SetDirectRttPortraitOverride(
         &StarboardCtr::MiiBridge::ResolveDirectRttPortrait);
 #else
@@ -1656,7 +1664,6 @@ void NativeA32WindowSession::Setup() {
 #else
   Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage("opengl_renderer_initialized");
 #endif
-  drawStartupLoadingFrame("opengl_renderer_initialized");
   window.SetTextureFilter(Fast::FILTER_LINEAR);
   inputTimeline = Sm3dlNativeGame::NativeA32InputTimeline::LoadFile(
       launch.Host.InputTimelinePath);
@@ -2594,7 +2601,7 @@ void NativeA32WindowSession::Setup() {
   }
 
 #if defined(__SWITCH__)
-  Sm3dlNativeGame::WarmSwitchClockReader();
+  earlySwitchIoThread.Join();
   WriteSwitchBootStage("runtime_loop");
 #endif
 }

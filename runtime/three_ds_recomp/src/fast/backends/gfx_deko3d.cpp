@@ -619,6 +619,23 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                         .count());
             }
         } loadTimer{mCounters.ProgramLoadNanoseconds};
+        // Fast path: warm metadata cache maps canonical PICA shader identity
+        // directly to the precompiled DKSH key + uniform trim size, skipping
+        // GLSL 4.3 translation, hashing, and uniform scanning on the render thread.
+        const uint64_t canonicalMetaHash =
+            identity.Available() ? (identity.Id ^ (identity.SecondaryHash * 0x9E3779B97F4A7C15ULL)) : 0U;
+        if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX) {
+            uint64_t cachedKey = 0U;
+            size_t cachedUsedBytes = 0U;
+            if (mShaders.LookupStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), cachedKey,
+                                         cachedUsedBytes) &&
+                mShaders.HasReadyKey(stage, cachedKey)) {
+                if (const DkShader* cachedShader =
+                        mShaders.FindKey(stage, cachedKey, {}, block, nullptr, waitLimitNs)) {
+                    return {cachedShader, cachedUsedBytes};
+                }
+            }
+        }
         // Same text as the GL backend's BuildPicaGlProgram, so the pack made
         // from its shadercache/*.src matches.
         std::string translated;
@@ -643,6 +660,9 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
         const size_t usedBytes = stage == Deko3d::ShaderStage::Vertex
                                      ? PicaGlUniformTrim::VertexUsedBytes(translated)
                                      : PicaGlUniformTrim::FragmentUsedBytes(translated);
+        if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX && key != 0U && (shader != nullptr || pending)) {
+            mShaders.RecordStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), key, usedBytes);
+        }
         if (pending) {
             pendingStages.insert_or_assign(identity, PendingStage{key, usedBytes});
             return {nullptr, usedBytes, true};

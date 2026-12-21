@@ -494,6 +494,42 @@ void PicaResources::EnsureTexturePackConfigured() {
     mLastTexturePackDownscaleShift = configuration.DownscaleShift;
 }
 
+namespace {
+bool DetectEarlyTexturePackDir(std::filesystem::path& packDirOut) {
+    packDirOut.clear();
+    if (std::ifstream pack(SwitchPath("config/texture_pack")); pack) {
+        std::string folder;
+        std::getline(pack, folder);
+        while (!folder.empty() && (folder.back() == '\r' || folder.back() == ' ' || folder.back() == '\t')) {
+            folder.pop_back();
+        }
+        size_t first = 0U;
+        while (first < folder.size() && (folder[first] == ' ' || folder[first] == '\t')) {
+            ++first;
+        }
+        folder.erase(0U, first);
+        if (!folder.empty() && folder[0] == '0') {
+            return false;
+        }
+        packDirOut = (folder.empty() || folder == "1") ? std::filesystem::path(SwitchPath("textures"))
+                                                       : std::filesystem::path(folder);
+        return true;
+    }
+    const std::filesystem::path defaultDir(SwitchPath("textures"));
+    std::error_code ec;
+    if (std::filesystem::is_directory(defaultDir, ec) && !ec) {
+        for (std::filesystem::directory_iterator it(defaultDir, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (!name.empty() && name[0] != '.' && name != "__MACOSX") {
+                packDirOut = defaultDir;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
 PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what) {
     if (mDevice == nullptr || bytes == 0U) {
         return {};
@@ -1733,7 +1769,9 @@ DkResHandle PicaResources::UploadReplacement(
     if (basePixels.empty() || basePixels.size() < srcBaseBytes || srcBaseBytes > UINT32_MAX) {
         return 0U;
     }
-    const bool boosted = TexturePackLivePreviewBoost();
+    const bool boosted =
+        TexturePackLivePreviewBoost() ||
+        (is2dUi && ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PreferSyncUiPackDecode());
     const uint64_t replacementBytesPerFrame = EffectiveReplacementBytesPerFrame(boosted);
     const uint64_t replacementUploadBudgetNs = EffectiveReplacementUploadBudgetNs(boosted);
     const uint64_t usedBytesThisFrame =
@@ -2777,4 +2815,45 @@ bool IsPica2dUiOrArtworkDraw(const GfxNativePicaDrawView& draw) noexcept {
 }
 
 } // namespace Fast::Deko3d
+
+namespace Fast {
+
+void Deko3dBeginEarlyTexturePackInit() noexcept {
+    if (!Deko3dRendererSelected()) {
+        return;
+    }
+    try {
+        std::filesystem::path packDir;
+        if (!Deko3d::DetectEarlyTexturePackDir(packDir)) {
+            return;
+        }
+        uint8_t downscaleShift = 0U;
+        if (std::ifstream scaleCfg(Deko3d::SwitchPath("config/hd_texture_scale")); scaleCfg) {
+            std::string line;
+            if (std::getline(scaleCfg, line)) {
+                downscaleShift = Deko3d::ParseTexturePackDownscaleShift(line);
+            }
+        } else if (const char* scaleEnv = std::getenv("SM3DL_HD_TEXTURE_SCALE");
+                   scaleEnv != nullptr && *scaleEnv != '\0') {
+            downscaleShift = Deko3d::ParseTexturePackDownscaleShift(scaleEnv);
+        }
+        Deko3d::SetTexturePackDownscaleShift(downscaleShift);
+        auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+        if (std::ifstream prefsFile(Deko3d::SwitchPath("config/texture_packs")); prefsFile) {
+            const std::string text((std::istreambuf_iterator<char>(prefsFile)), std::istreambuf_iterator<char>());
+            packRuntime.SetPackPreferences(::Sm3dl::Renderer::ParseTexturePackPreferences(text));
+        }
+        ::Sm3dl::Renderer::AzaharTexturePackConfiguration configuration;
+        configuration.LoadCustomTextures = true;
+        configuration.GenerateMipmaps = true;
+        configuration.CompactFormats = true;
+        configuration.DownscaleShift = Deko3d::TexturePackDownscaleShift();
+        configuration.LoadDirectory = std::move(packDir);
+        configuration.PrewarmCachePath = Deko3d::SwitchPath("shadercache/pack_boot_prewarm.txt");
+        packRuntime.Configure(configuration);
+    } catch (...) {
+    }
+}
+
+} // namespace Fast
 #endif

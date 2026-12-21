@@ -17,6 +17,9 @@ struct HitchFileReadCounters {
   // time the game loop did not wait for.
   std::atomic<uint64_t> BackgroundCalls{0U};
   std::atomic<uint64_t> BackgroundNanoseconds{0U};
+  // Synchronous microSD/host-disk reads performed directly on the guest thread
+  // (excluding RAM block-cache hits and async background warm worker reads).
+  std::atomic<uint64_t> SyncDiskCalls{0U};
 };
 
 inline HitchFileReadCounters &GetHitchFileReadCounters() noexcept {

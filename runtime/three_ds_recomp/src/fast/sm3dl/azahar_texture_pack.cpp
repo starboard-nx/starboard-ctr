@@ -1718,7 +1718,7 @@ struct BootPrewarmEntry {
     bool operator==(const BootPrewarmEntry&) const = default;
 };
 
-constexpr size_t kMaxBootPrewarmEntries = 96U;
+constexpr size_t kMaxBootPrewarmEntries = 160U;
 
 std::vector<BootPrewarmEntry> ReadBootPrewarmManifest(const std::filesystem::path& path) noexcept {
     std::vector<BootPrewarmEntry> entries;
@@ -2155,15 +2155,27 @@ class AzaharTexturePackRuntime::Impl {
 #endif
     }
     ~Impl() {
+        std::filesystem::path prewarmPathToFlush;
+        std::vector<BootPrewarmEntry> prewarmEntriesToFlush;
         {
             std::scoped_lock lock(mMutex);
             mStopping = true;
+            if (!mPrewarmCachePath.empty() && !mObservedBootPrewarm.empty() &&
+                mObservedBootPrewarm != mSavedBootPrewarm) {
+                prewarmPathToFlush = mPrewarmCachePath;
+                prewarmEntriesToFlush = mObservedBootPrewarm;
+                mSavedBootPrewarm = mObservedBootPrewarm;
+                mPrewarmWriteRequested = false;
+            }
         }
         mWorkAvailable.notify_all();
         if (mDecodeWorker.joinable()) {
             mDecodeWorker.join();
         }
         mWorker.join();
+        if (!prewarmPathToFlush.empty() && !prewarmEntriesToFlush.empty()) {
+            WriteBootPrewarmManifest(prewarmPathToFlush, prewarmEntriesToFlush);
+        }
     }
 
     void Configure(AzaharTexturePackConfiguration configuration) {

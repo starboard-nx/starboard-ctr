@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 
 namespace Sm3dlNativeGame {
 
@@ -69,24 +70,34 @@ inline bool IsNonEmptyRegularFile(const std::filesystem::path& path,
 
 inline bool RotateFileIntoRing(const std::filesystem::path& sourcePath,
                                const std::filesystem::path& ringBasePath,
-                               size_t keepBackups) {
+                               size_t keepBackups,
+                               const std::unordered_set<std::string>* ringDirEntries = nullptr) {
     if (keepBackups == 0U || ringBasePath.empty() ||
         !IsNonEmptyRegularFile(sourcePath)) {
         return false;
     }
     std::error_code ec;
-    if (!ringBasePath.parent_path().empty()) {
+    if (ringDirEntries == nullptr && !ringBasePath.parent_path().empty()) {
         std::filesystem::create_directories(ringBasePath.parent_path(), ec);
         if (ec) {
             return false;
         }
     }
-    RemoveFileQuietly(MakeRotatedLogPath(ringBasePath, keepBackups));
+    const auto hasRingEntry = [&](const std::filesystem::path& p) -> bool {
+        if (ringDirEntries != nullptr) {
+            return ringDirEntries->contains(p.filename().string());
+        }
+        std::error_code existsEc;
+        return std::filesystem::exists(p, existsEc) && !existsEc;
+    };
+    const auto oldest = MakeRotatedLogPath(ringBasePath, keepBackups);
+    if (hasRingEntry(oldest)) {
+        RemoveFileQuietly(oldest);
+    }
     for (size_t i = keepBackups; i >= 2U; --i) {
         const auto prev = MakeRotatedLogPath(ringBasePath, i - 1U);
-        const auto next = MakeRotatedLogPath(ringBasePath, i);
-        ec.clear();
-        if (std::filesystem::exists(prev, ec) && !ec) {
+        if (hasRingEntry(prev)) {
+            const auto next = MakeRotatedLogPath(ringBasePath, i);
             (void)HorizonSafeRenameFile(prev, next);
         }
     }
@@ -130,20 +141,37 @@ inline void RotateSessionLogsAtStartup(
     if (keepSessions == 0U) {
         return;
     }
+    std::unordered_set<std::string> logEntries;
+    bool haveLogEntries = false;
     if (!logsDir.empty()) {
         std::error_code ec;
-        std::filesystem::create_directories(logsDir, ec);
+        if (!std::filesystem::is_directory(logsDir, ec) || ec) {
+            ec.clear();
+            std::filesystem::create_directories(logsDir, ec);
+        } else {
+            for (std::filesystem::directory_iterator it(logsDir, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                logEntries.insert(it->path().filename().string());
+            }
+            haveLogEntries = !ec;
+        }
 
-        (void)RotateLogFileRing(logsDir / "stderr.log", keepSessions);
-        (void)RotateLogFileRing(logsDir / "deko3d.txt", keepSessions);
-        (void)RotateLogFileRing(logsDir / "glthread.txt", keepSessions);
+        const auto rotateIfPresent = [&](const std::string& name) {
+            if (haveLogEntries && !logEntries.contains(name)) {
+                return;
+            }
+            (void)detail::RotateFileIntoRing(logsDir / name, logsDir / name, keepSessions,
+                                             haveLogEntries ? &logEntries : nullptr);
+        };
+        rotateIfPresent("stderr.log");
+        rotateIfPresent("deko3d.txt");
+        rotateIfPresent("glthread.txt");
 
         if (!appLogFilename.empty() &&
             appLogFilename != "stderr.log" &&
             appLogFilename != "deko3d.txt" &&
             appLogFilename != "glthread.txt") {
-            (void)RotateLogFileRing(logsDir / std::filesystem::path(appLogFilename),
-                                    keepSessions);
+            rotateIfPresent(std::string(appLogFilename));
         }
     }
 
@@ -154,7 +182,8 @@ inline void RotateSessionLogsAtStartup(
                                   ? bootStatusPath.filename()
                                   : std::filesystem::path("boot-status.txt")))
                 : bootStatusPath;
-        (void)detail::RotateFileIntoRing(bootStatusPath, archiveBase, keepSessions);
+        (void)detail::RotateFileIntoRing(bootStatusPath, archiveBase, keepSessions,
+                                         (!logsDir.empty() && haveLogEntries) ? &logEntries : nullptr);
     }
 }
 

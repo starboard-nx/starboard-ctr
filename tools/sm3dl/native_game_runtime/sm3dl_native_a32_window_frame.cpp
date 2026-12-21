@@ -33,6 +33,7 @@
 #include "sm3dl_native_settings_menu_runtime.h"
 #include "starboard_coop_input.h"
 #include "starboard_hd_rumble.h"
+#include "starboard_hitch_counters.h"
 #include "starboard_mii_bridge.h"
 #include "starboard_title_hooks.h"
 #include "fast/backends/pica_ab_cycle.h"
@@ -478,6 +479,7 @@ bool NativeA32WindowSession::RunFrame() {
   // phase, cadence state, and FPS window so returning never locks into
   // alternating-frame jitter.
   bool resumeDiscontinuity = false;
+  bool focusRestoredDiscontinuity = false;
 #if defined(__SWITCH__)
   static bool switchWasInFocus = true;
   const bool switchInFocus = (appletGetFocusState() == AppletFocusState_InFocus);
@@ -518,6 +520,7 @@ bool NativeA32WindowSession::RunFrame() {
   if (!switchWasInFocus) {
     switchWasInFocus = true;
     resumeDiscontinuity = true;
+    focusRestoredDiscontinuity = true;
     const bool menuPaused = Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame();
     StarboardCtr::HdRumble::NotifySwitchResume();
     StarboardCtr::HdRumble::SetPaused(menuPaused);
@@ -576,10 +579,16 @@ bool NativeA32WindowSession::RunFrame() {
     Sm3dlNativeGame::SharedHidEdgeCaptureRuntime().Reset(0U);
     lastPresentationTime = presentationTime;
     resetFpsCounterAfterResume = true;
-    renderStream.Submit([&] {
+    renderStream.Submit([&, focusRestoredDiscontinuity] {
       realtimePacer.ResetDeadline();
       ResetRenderHeadroomTiming();
-      vsyncClock.ResetAcquire();
+      // Only reset the acquired VSync phase after an actual OS focus/sleep
+      // interruption. An in-focus >= 250 ms guest loading pause keeps the
+      // Switch's hardware VSync clock aligned, so resetting it would leave
+      // vsync_clock=0 for the rest of the session whenever acquire_wait=0.
+      if (focusRestoredDiscontinuity) {
+        vsyncClock.ResetAcquire();
+      }
       cadenceGovernor.ResetAfterDiscontinuity();
     });
   } else {
@@ -887,11 +896,22 @@ bool NativeA32WindowSession::RunFrame() {
     }
     const bool inGameplayAutoPhase =
         !titleProfile.BottomScreenAutoHideAfterBoot || bottomScreenAutoHiddenAfterBoot;
-    // Allow 2D UI pack textures (intro logo, title, file select) to decode
-    // synchronously with front-of-queue priority before gameplay starts so they
-    // render HD from frame 1 instead of popping in after 30+ frames.
+    // Allow 2D UI pack textures (intro logo, title, file select, loading cards)
+    // to prioritize front-of-queue decoding and persist into pack_boot_prewarm.txt
+    // so they render HD from frame 1 instead of flashing native textures.
+    bool preferSyncUiPackDecode = !inGameplayAutoPhase;
+    if (singleScreenComposerStorage.has_value()) {
+      const auto uiScene = singleScreenComposerStorage->Scene();
+      preferSyncUiPackDecode =
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::Unknown ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::Title ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::TitleMenu ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::FileInfo ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::Menu;
+    }
     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPreferSyncUiPackDecode(
-        !inGameplayAutoPhase);
+        preferSyncUiPackDecode);
     if (inGameplayAutoPhase && widescreenFilterStorage.has_value()) {
       const int autoIdx = widescreenFilterStorage->ActiveAutoModeIndex();
       if (autoIdx != static_cast<int>(bottomScreenOverlayTabs.ActiveAutoModeRule)) {
@@ -2240,8 +2260,12 @@ bool NativeA32WindowSession::RunFrame() {
   // Any refresh of such a pass may be paused: a pass often starts with the
   // short refresh that follows a step, and the step's refresh comes second.
   const bool halfStepPass = !continuedGuestRefresh && halfStepPresents.Active();
+  // Normal 30 Hz pair mode runs 2 guest refreshes per 33.33 ms step; only treat
+  // a pass as catching up when it exceeds its planned refresh count or resumes
+  // an interrupted half-step refresh.
+  const uint32_t expectedRefreshesThisPass = pairPlan.Active ? 2U : 1U;
   const bool loadBoostCatchingUp =
-      continuedGuestRefresh || guestRefreshesThisPass > 1U;
+      continuedGuestRefresh || guestRefreshesThisPass > expectedRefreshesThisPass;
   const uint32_t guestRefreshIterations =
       std::max<uint32_t>(1U, guestRefreshesThisPass);
   const bool edgeLatchActiveThisPass =
@@ -2299,7 +2323,7 @@ bool NativeA32WindowSession::RunFrame() {
       }
       Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::GuestRefresh);
       halfStepArmed = halfStepPass;
-      RunGuestRefresh(hostFrameGuestStart, loadBoostCatchingUp);
+      RunGuestRefresh(hostFrameGuestStart, loadBoostCatchingUp, pairPlan.Active);
       halfStepArmed = false;
       const uint64_t completionAfter = currentTopTransferCompletionId();
       lastRefreshCompletedStep = completionAfter != 0U && completionAfter != completionBefore;
@@ -2838,13 +2862,17 @@ bool NativeA32WindowSession::RunFrame() {
         presentedKind ==
             static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step);
 #if defined(__SWITCH__)
-    // Opt-in only (config/vsync_lock_drain): avoid deliberate +1 period
-    // (33.3 ms) backlog drops mid-gameplay when phase slewing is active.
+    // Enabled by default (opt-out via config/vsync_lock_drain containing 0):
+    // drains the 3-image NVFlinger swapchain from FIFO depth 2 -> 1 once on
+    // initial VSync lock / resume so acquire_wait_ms stays near 0 ms,
+    // InputFrameDelay stays active (-27 ms input lag), and DRS never sees
+    // false tail-late penalties. Mid-gameplay backlog checks use CPU
+    // acquire_wait_ms directly so phase slewing never false-triggers a drain.
     static const bool kSwitchVsyncLockDrainEnabled = [] {
       const auto path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(
           "vsync_lock_drain");
       std::ifstream f(path);
-      if (!f.good()) return false;
+      if (!f.good()) return true;
       std::string word;
       f >> word;
       return word != "0" && word != "off" && word != "false";
@@ -3191,6 +3219,11 @@ bool NativeA32WindowSession::RunFrame() {
         std::chrono::duration<double, std::milli>(completedFrameTime - lastCompletedFrameTime).count(),
         completedFrameTime);
     if (preparationScreen.Done()) {
+      const auto &fsCounters = Sm3dlNativeGame::GetHitchFileReadCounters();
+      syncFsReadsAtPrepDone.store(
+          fsCounters.SyncDiskCalls.load(std::memory_order_relaxed),
+          std::memory_order_relaxed);
+      syncFsPrepDoneCaptured.store(true, std::memory_order_relaxed);
 #if defined(__SWITCH__)
       Sm3dlNativeGame::EndSwitchBootFastLoad();
       WriteSwitchBootStage("preparation_done");

@@ -39,7 +39,18 @@ std::string ResolveHostResourcePath(const std::filesystem::path& path) {
 #if defined(__SWITCH__)
 void RecordSwitchHostInitStage(const char* stage) {
     Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stage != nullptr ? stage : "");
+    // Avoid 8 synchronous microSD truncates (~250-300 ms on FAT32) during
+    // InitContextForDemo() unless config/boot_trace is explicitly present for
+    // hang triage; WriteSwitchBootStage() still writes boot-status.txt at the
+    // key boot milestones with the full timeline_ms.
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+    static const bool bootTraceEnabled = [&titleId] {
+        std::error_code ec;
+        return std::filesystem::exists(titleId.SwitchConfigPath("boot_trace"), ec) && !ec;
+    }();
+    if (!bootTraceEnabled) {
+        return;
+    }
     std::ofstream stream(titleId.SwitchPath("boot-status.txt"), std::ios::trunc);
     if (!stream) {
         return;
@@ -127,12 +138,7 @@ void ClearLaunchMarkerForDemo() noexcept {
 void InitContextForDemo(const Args& args) {
     RecordSwitchHostInitStage("host_create_context");
     ArmLaunchMarker(args.ConfigurationPath);
-#if defined(__SWITCH__)
-    {
-        std::error_code dirError;
-        std::filesystem::create_directories(StarboardCtr::GetTitleHooks().Identity.SwitchPath("logs"), dirError);
-    }
-#else
+#if !defined(__SWITCH__)
     std::filesystem::create_directories("logs");
 #endif
     auto* context = Ship::Context::CreateUninitializedInstance(

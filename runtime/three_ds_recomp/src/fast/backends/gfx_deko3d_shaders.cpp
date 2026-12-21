@@ -15,6 +15,8 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(SM3DL_HAVE_UAM)
@@ -34,6 +36,7 @@ std::string FastSwitchPath() { return SwitchPath("config/shader_fast"); }
 // are generated from the game's shader programs.
 std::string MissingDirectory() { return SwitchPath("shadercache/failed"); }
 std::string CompiledDirectory() { return SwitchPath("shadercache/compiled"); }
+std::string StageMetaCachePath() { return SwitchPath("shadercache/stage_meta.v1.cache"); }
 std::string CompileSwitchPath() { return SwitchPath("config/shader_compile"); }
 std::string CompileOrderPath() { return SwitchPath("config/shader_compile_order"); }
 
@@ -71,17 +74,14 @@ std::vector<uint8_t> ReadWholeFile(const std::string& path) {
     return bytes;
 }
 
-// Written under a temporary name and renamed, so a stop while writing never
-// leaves a short file that would be read as a shader.
-bool WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
-    const std::string path = CompiledPath(key);
+bool WriteAtomicBytes(const std::string& path, std::span<const uint8_t> bytes) {
     const std::string temporary = path + ".tmp";
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         if (!file) return false;
-        file.write(reinterpret_cast<const char*>(dksh.data()), static_cast<std::streamsize>(dksh.size()));
-        // The last bytes reach the card at close: a full card fails there,
-        // and a short file must never be renamed into place.
+        if (!bytes.empty()) {
+            file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
         file.close();
         if (!file) {
             std::error_code removeError;
@@ -91,9 +91,6 @@ bool WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
     }
     std::error_code error;
     std::filesystem::rename(temporary, path, error);
-    // Horizon's FS cannot rename over an existing file (EEXIST). The file is
-    // there when the cached copy was refused (CompileOrQueue): replace it, or
-    // every boot compiles the stage again.
     if (error == std::errc::file_exists) {
         std::error_code removeError;
         std::filesystem::remove(path, removeError);
@@ -108,27 +105,106 @@ bool WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
     return true;
 }
 
-void LoadPack(const char* path, ShaderPackIndex& pack) {
-    const auto started = std::chrono::steady_clock::now();
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+// Written under a temporary name and renamed, so a stop while writing never
+// leaves a short file that would be read as a shader.
+bool WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
+    return WriteAtomicBytes(CompiledPath(key), dksh);
+}
+
+bool ReadPackBuffered(const std::string& path, std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
+    std::vector<char> ioBuf(1024U * 1024U);
+    std::ifstream file;
+    file.rdbuf()->pubsetbuf(ioBuf.data(), static_cast<std::streamsize>(ioBuf.size()));
+    file.open(path, std::ios::binary | std::ios::ate);
     if (!file) {
-        Log("shaders: %s not found (every program of it will be missing)", path);
-        return;
+        return false;
     }
-    // One read: the pack predicted from the CMB materials is several MiB, and a
-    // per-byte istreambuf_iterator copy over the SD card delays the boot.
-    std::vector<uint8_t> bytes(static_cast<size_t>(file.tellg()));
+    const std::streamoff sz = file.tellg();
+    if (sz <= 0) {
+        return false;
+    }
+    outBytes.resize(static_cast<size_t>(sz));
     file.seekg(0);
-    if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-        Log("shaders: %s could not be read", path);
-        return;
+    if (!file.read(reinterpret_cast<char*>(outBytes.data()), static_cast<std::streamsize>(outBytes.size()))) {
+        outBytes.clear();
+        return false;
+    }
+    return true;
+}
+
+struct ShaderPackPrefetchState {
+    std::mutex Mutex;
+    std::string Path;
+    std::vector<uint8_t> Bytes;
+    uintmax_t FileSize = 0U;
+    std::filesystem::file_time_type WriteTime{};
+    double ReadMs = 0.0;
+    bool Ready = false;
+    std::thread Worker;
+
+    ~ShaderPackPrefetchState() {
+        if (Worker.joinable()) {
+            Worker.join();
+        }
+    }
+};
+
+ShaderPackPrefetchState& PackPrefetch() noexcept {
+    static ShaderPackPrefetchState state;
+    return state;
+}
+
+bool TakePrefetchedPack(const std::string& path, std::vector<uint8_t>& outBytes, double& readMsOut) {
+    outBytes.clear();
+    readMsOut = 0.0;
+    auto& state = PackPrefetch();
+    std::thread worker;
+    {
+        std::lock_guard lock(state.Mutex);
+        worker = std::move(state.Worker);
+    }
+    if (worker.joinable()) {
+        worker.join();
+    }
+    std::lock_guard lock(state.Mutex);
+    if (!state.Ready || state.Path != path || state.Bytes.empty()) {
+        return false;
+    }
+    // Verify the pack file was not rebuilt after prefetch started (for example
+    // by RunSwitchShaderPrecompileIfNeeded on a recipe upgrade).
+    std::error_code ec;
+    const uintmax_t curSize = std::filesystem::file_size(path, ec);
+    const auto curTime = !ec ? std::filesystem::last_write_time(path, ec) : std::filesystem::file_time_type{};
+    if (ec || curSize != state.FileSize || curTime != state.WriteTime) {
+        state.Bytes.clear();
+        state.Ready = false;
+        return false;
+    }
+    outBytes = std::move(state.Bytes);
+    readMsOut = state.ReadMs;
+    state.Bytes.clear();
+    state.Ready = false;
+    return true;
+}
+
+void LoadPack(const char* path, ShaderPackIndex& pack) {
+    std::vector<uint8_t> bytes;
+    double readMs = 0.0;
+    bool prefetched = TakePrefetchedPack(path, bytes, readMs);
+    if (!prefetched) {
+        const auto started = std::chrono::steady_clock::now();
+        if (!ReadPackBuffered(path, bytes)) {
+            Log("shaders: %s not found or could not be read (every program of it will be missing)", path);
+            return;
+        }
+        readMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     }
     // The card's read speed (MiB/s) also tells how long the homebrew loader
     // took to read the program file before the program started.
-    const double readMs =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     const double mib = static_cast<double>(bytes.size()) / (1024.0 * 1024.0);
-    Log("shaders: read %.1f MiB in %.0f ms (%.1f MiB/s)", mib, readMs, readMs > 0.0 ? mib * 1000.0 / readMs : 0.0);
+    Log("shaders: read %.1f MiB in %.0f ms (%.1f MiB/s)%s", mib, readMs, readMs > 0.0 ? mib * 1000.0 / readMs : 0.0,
+        prefetched ? " [prefetched]" : "");
     std::string error;
     if (!pack.Parse(std::move(bytes), &error)) {
         Log("shaders: %s rejected: %s", path, error.c_str());
@@ -216,6 +292,16 @@ bool ShaderStore::Init(Device& device) {
     }
     mStats.PackEntries = mPack.Count();
     Log("shaders: %zu precompiled stages in the pack", mPack.Count());
+    mStageMetaCache.Clear();
+    mStageMetaUnsavedCount = 0U;
+    mStageMetaDirty = false;
+    {
+        const std::vector<uint8_t> metaBytes = ReadWholeFile(StageMetaCachePath());
+        if (!metaBytes.empty() &&
+            mStageMetaCache.Deserialize(metaBytes, mFastConfigured, static_cast<uint32_t>(mPack.Count()))) {
+            Log("shaders: loaded %zu cached stage metadata entries", mStageMetaCache.Count());
+        }
+    }
 #if defined(SM3DL_HAVE_UAM)
     mCompileEnabled = ShaderCompilerOnConsole();
     if (std::ifstream flag(CompileSwitchPath()); flag) {
@@ -240,9 +326,12 @@ bool ShaderStore::Init(Device& device) {
             Log("shaders: compiler %s: removed %zu stages another compiler made", SM3DL_UAM_IDENTITY, reset.Removed);
         }
 #endif
-        const auto preloadStart = std::chrono::steady_clock::now();
-        size_t preloadedCount = 0U;
-        size_t preloadedBytes = 0U;
+        mPendingPreloads.clear();
+        mPreloadTargetCount = 0U;
+        mPreloadDoneCount = 0U;
+        mPreloadDoneBytes = 0U;
+        mPreloadStart = std::chrono::steady_clock::now();
+        size_t plannedPreloadBytes = 0U;
         const size_t maxPreloadBytes = gCompiledRamCache.MaxBytes();
         std::vector<std::filesystem::path> leftovers;
         for (const auto& entry : std::filesystem::directory_iterator(compiledDir, error)) {
@@ -258,21 +347,20 @@ bool ShaderStore::Init(Device& device) {
             }
             const uint64_t key = std::strtoull(name.substr(0, 16).c_str(), nullptr, 16);
             mCachedKeys.insert(key);
-            if (preloadedBytes < maxPreloadBytes) {
+            if (plannedPreloadBytes < maxPreloadBytes) {
                 std::error_code sizeError;
                 const uintmax_t fileBytes = entry.file_size(sizeError);
                 const bool sizeFits =
-                    sizeError || (fileBytes > 0U && fileBytes <= maxPreloadBytes - preloadedBytes);
+                    sizeError || (fileBytes > 0U && fileBytes <= maxPreloadBytes - plannedPreloadBytes);
                 if (sizeFits) {
-                    std::vector<uint8_t> bytes = ReadWholeFile(entry.path().string());
-                    const size_t readBytes = bytes.size();
-                    if (!bytes.empty() && gCompiledRamCache.Put(key, std::move(bytes))) {
-                        ++preloadedCount;
-                        preloadedBytes += readBytes;
+                    mPendingPreloads.push_back({key, entry.path().string()});
+                    if (!sizeError) {
+                        plannedPreloadBytes += static_cast<size_t>(fileBytes);
                     }
                 }
             }
         }
+        mPreloadTargetCount = mPendingPreloads.size();
         for (const auto& leftover : leftovers) {
             std::error_code removeError;
             std::filesystem::remove(leftover, removeError);
@@ -280,11 +368,9 @@ bool ShaderStore::Init(Device& device) {
         if (!leftovers.empty()) {
             Log("shaders: removed %zu unfinished cache files", leftovers.size());
         }
-        if (preloadedCount != 0U) {
-            const double preloadMs =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preloadStart).count();
-            Log("shaders: preloaded %zu/%zu cached stages into RAM (%.2f MiB) in %.0f ms", preloadedCount,
-                mCachedKeys.size(), static_cast<double>(preloadedBytes) / (1024.0 * 1024.0), preloadMs);
+        if (mPreloadTargetCount != 0U) {
+            Log("shaders: queued %zu/%zu cached stages for background RAM preload", mPreloadTargetCount,
+                mCachedKeys.size());
         }
         auto* thread = new Thread{};
         // Priority 0x3B (the game's threads run at 0x2B-0x2E and Horizon does
@@ -327,6 +413,17 @@ void ShaderStore::BoostWorkerForWaitLocked(bool boost) noexcept {
 }
 
 void ShaderStore::Shutdown() noexcept {
+    if (mStageMetaDirty && mStageMetaCache.Count() != 0U) {
+        auto serialized = mStageMetaCache.Serialize(mFastConfigured, static_cast<uint32_t>(mPack.Count()));
+        mStageMetaDirty = false;
+        mStageMetaUnsavedCount = 0U;
+        if (mWorkerStarted) {
+            std::lock_guard lock(mJobMutex);
+            mPendingStageMetaWrite = std::move(serialized);
+        } else {
+            (void)WriteAtomicBytes(StageMetaCachePath(), serialized);
+        }
+    }
 #if defined(SM3DL_HAVE_UAM)
     if (mWorkerStarted) {
         {
@@ -343,6 +440,7 @@ void ShaderStore::Shutdown() noexcept {
         mWorkerStarted = false;
     }
 #endif
+    mStageMetaCache.Clear();
     gCompiledRamCache.Clear();
     mLoaded.clear();
     if (mCode != nullptr) {
@@ -350,6 +448,47 @@ void ShaderStore::Shutdown() noexcept {
         mCode = nullptr;
     }
     mCodeUsed = 0;
+}
+
+bool ShaderStore::LookupStageMeta(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength,
+                                  uint64_t& dkshKeyOut, size_t& usedUniformBytesOut) const noexcept {
+    return mStageMetaCache.Find(stage, canonicalHash, canonicalLength, dkshKeyOut, usedUniformBytesOut);
+}
+
+bool ShaderStore::HasReadyKey(ShaderStage stage, uint64_t key) const noexcept {
+    if (mLoaded.count(key) != 0U) {
+        return true;
+    }
+    ShaderStage packedStage = stage;
+    if (!mPack.Find(key, &packedStage).empty() && packedStage == stage) {
+        return true;
+    }
+    if (mPackOther.Count() != 0U && !mPackOther.Find(key, &packedStage).empty() && packedStage == stage) {
+        return true;
+    }
+    return mCompileEnabled && mCachedKeys.count(key) != 0U;
+}
+
+void ShaderStore::RecordStageMeta(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength,
+                                  uint64_t dkshKey, size_t usedUniformBytes) {
+    if (!mStageMetaCache.Insert(stage, canonicalHash, canonicalLength, dkshKey, usedUniformBytes)) {
+        return;
+    }
+    mStageMetaDirty = true;
+    ++mStageMetaUnsavedCount;
+    // Periodically persist in the background on the compile worker so even a
+    // HOME-menu exit retains warm stage metadata without blocking the render thread.
+    constexpr uint32_t kFlushBatch = 16U;
+    if (mWorkerStarted && mStageMetaUnsavedCount >= kFlushBatch) {
+        auto serialized = mStageMetaCache.Serialize(mFastConfigured, static_cast<uint32_t>(mPack.Count()));
+        mStageMetaDirty = false;
+        mStageMetaUnsavedCount = 0U;
+        {
+            std::lock_guard lock(mJobMutex);
+            mPendingStageMetaWrite = std::move(serialized);
+        }
+        mJobReady.notify_one();
+    }
 }
 
 const DkShader* ShaderStore::Find(ShaderStage stage, std::string_view text, bool block, bool* pending,
@@ -652,34 +791,81 @@ void ShaderStore::CompileWorker() {
     for (;;) {
         CompileJob job;
         PendingDiskWrite diskWrite;
+        PendingPreload preload;
+        std::vector<uint8_t> stageMetaWrite;
         bool doDiskWrite = false;
+        bool doPreload = false;
+        bool doStageMetaWrite = false;
+        bool preloadLast = false;
         {
             std::unique_lock lock(mJobMutex);
-            mJobReady.wait(lock, [this] { return mStopWorker || !mJobs.empty() || !mPendingDiskWrites.empty(); });
+            mJobReady.wait(lock, [this] {
+                return mStopWorker || !mJobs.empty() || !mPendingDiskWrites.empty() ||
+                       !mPendingStageMetaWrite.empty() || !mPendingPreloads.empty();
+            });
             const bool hasBlockingJob =
                 std::any_of(mJobs.begin(), mJobs.end(), [](const CompileJob& j) { return j.Blocking; });
             if (mStopWorker) {
-                if (mPendingDiskWrites.empty()) return;
-                diskWrite = std::move(mPendingDiskWrites.front());
-                mPendingDiskWrites.pop_front();
-                doDiskWrite = true;
+                if (!mPendingDiskWrites.empty()) {
+                    diskWrite = std::move(mPendingDiskWrites.front());
+                    mPendingDiskWrites.pop_front();
+                    doDiskWrite = true;
+                } else if (!mPendingStageMetaWrite.empty()) {
+                    stageMetaWrite = std::move(mPendingStageMetaWrite);
+                    mPendingStageMetaWrite.clear();
+                    doStageMetaWrite = true;
+                } else {
+                    return;
+                }
             } else if (ShouldDrainShaderDiskWrite(mJobs.size(), mPendingDiskWrites.size(), mBlockingWaiters,
                                                   hasBlockingJob, false)) {
                 diskWrite = std::move(mPendingDiskWrites.front());
                 mPendingDiskWrites.pop_front();
                 doDiskWrite = true;
-            } else {
+            } else if (!mJobs.empty()) {
                 const auto pick = PickCompileJob(mJobs, mAwaited, mCompileMostAwaitedFirst);
                 job = std::move(*pick);
                 mJobs.erase(pick);
                 mAwaited.erase(job.Key);
+            } else if (!mPendingStageMetaWrite.empty()) {
+                stageMetaWrite = std::move(mPendingStageMetaWrite);
+                mPendingStageMetaWrite.clear();
+                doStageMetaWrite = true;
+            } else {
+                preload = std::move(mPendingPreloads.front());
+                mPendingPreloads.pop_front();
+                doPreload = true;
+                preloadLast = mPendingPreloads.empty();
             }
+        }
+        if (doStageMetaWrite) {
+            std::error_code dirErr;
+            std::filesystem::create_directories(SwitchPath("shadercache"), dirErr);
+            (void)WriteAtomicBytes(StageMetaCachePath(), stageMetaWrite);
+            continue;
         }
         if (doDiskWrite) {
             if (WriteCompiled(diskWrite.Key, diskWrite.Dksh)) {
                 gCompiledRamCache.Put(diskWrite.Key, std::move(diskWrite.Dksh));
             } else {
                 gCompiledRamCache.Erase(diskWrite.Key);
+            }
+            continue;
+        }
+        if (doPreload) {
+            std::vector<uint8_t> bytes = ReadWholeFile(preload.Path);
+            const size_t readBytes = bytes.size();
+            if (!bytes.empty() && gCompiledRamCache.Put(preload.Key, std::move(bytes))) {
+                ++mPreloadDoneCount;
+                mPreloadDoneBytes += readBytes;
+            }
+            if (preloadLast && mPreloadTargetCount != 0U) {
+                const double preloadMs =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mPreloadStart)
+                        .count();
+                Log("shaders: background-preloaded %zu/%zu cached stages into RAM (%.2f MiB) in %.0f ms",
+                    mPreloadDoneCount, mPreloadTargetCount,
+                    static_cast<double>(mPreloadDoneBytes) / (1024.0 * 1024.0), preloadMs);
             }
             continue;
         }
@@ -775,4 +961,78 @@ void ShaderStore::RecordMissing(ShaderStage stage, uint64_t key, std::string_vie
 }
 
 } // namespace Fast::Deko3d
+
+namespace Fast {
+
+void Deko3dBeginPrefetchShaderPack() noexcept {
+    if (!Deko3dRendererSelected()) {
+        return;
+    }
+    try {
+        bool fast = true;
+        if (std::ifstream flag(Deko3d::FastSwitchPath()); flag) {
+            char first = '1';
+            flag.get(first);
+            fast = first != '0';
+        }
+        const std::string packPath = fast ? Deko3d::FastPackPath() : Deko3d::ExactPackPath();
+        std::error_code ec;
+        const uintmax_t fileSize = std::filesystem::file_size(packPath, ec);
+        if (ec || fileSize == 0U) {
+            return;
+        }
+        const auto writeTime = std::filesystem::last_write_time(packPath, ec);
+        if (ec) {
+            return;
+        }
+        auto& state = Deko3d::PackPrefetch();
+        std::thread prev;
+        {
+            std::lock_guard lock(state.Mutex);
+            prev = std::move(state.Worker);
+            state.Path = packPath;
+            state.Bytes.clear();
+            state.FileSize = fileSize;
+            state.WriteTime = writeTime;
+            state.ReadMs = 0.0;
+            state.Ready = false;
+        }
+        if (prev.joinable()) {
+            prev.join();
+        }
+        std::lock_guard lock(state.Mutex);
+        state.Worker = std::thread([&state, packPath] {
+            const auto started = std::chrono::steady_clock::now();
+            std::vector<uint8_t> bytes;
+            const bool ok = Deko3d::ReadPackBuffered(packPath, bytes);
+            const double readMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            std::lock_guard innerLock(state.Mutex);
+            if (ok) {
+                state.Bytes = std::move(bytes);
+                state.ReadMs = readMs;
+                state.Ready = true;
+            }
+        });
+    } catch (...) {
+    }
+}
+
+void Deko3dShutdownPrefetchShaderPack() noexcept {
+    auto& state = Deko3d::PackPrefetch();
+    std::thread worker;
+    {
+        std::lock_guard lock(state.Mutex);
+        worker = std::move(state.Worker);
+    }
+    if (worker.joinable()) {
+        worker.join();
+    }
+    std::lock_guard lock(state.Mutex);
+    state.Path.clear();
+    state.Bytes.clear();
+    state.Ready = false;
+}
+
+} // namespace Fast
 #endif

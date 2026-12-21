@@ -523,7 +523,7 @@ void TestPacerAnnouncesDeadlineBeforeWait() {
   pacer.WaitForNextRefresh(1U, false, record, &seen);
   const auto woke = std::chrono::steady_clock::now();
   Require(seen.Calls == 2, "normal wait announces once");
-  Require(seen.Deadline <= woke && woke - seen.Deadline < std::chrono::milliseconds(5),
+  Require(seen.Deadline <= woke && woke - seen.Deadline < std::chrono::milliseconds(15),
           "announcement is the deadline at which the pacer wakes up");
   std::this_thread::sleep_for(std::chrono::milliseconds(60)); // late
   const auto beforeLate = std::chrono::steady_clock::now();

@@ -573,6 +573,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
         }
         const auto start = romfs ? RuntimeProfileClock::now() : RuntimeProfileClock::time_point{};
         if (mConfig.ProfileRuntime && romfs) ++mRuntimeProfile.RomFsReadCalls;
+        bool syncDiskRead = false;
         if (!file.FileBackend && romfs) {
             if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
             bool opened = false;
@@ -581,7 +582,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 [&](size_t dstOffset, std::span<const uint8_t> chunk) {
                     return memory.WriteBytes(address + static_cast<uint32_t>(dstOffset), chunk);
                 },
-                &opened, &targetWriteFailed);
+                &opened, &targetWriteFailed, &syncDiskRead);
             returned = success ? requested : 0U;
             if (success && mConfig.AsyncBackgroundFileReads && requested != 0U) {
                 uint64_t prefetchOffset = 0U;
@@ -621,6 +622,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 success = file.FileBackend->Read(file.FileOffset + offset, readStorage, &returned) &&
                           returned <= requested;
             } else {
+                syncDiskRead = true;
                 std::ifstream stream(diskPath(), std::ios::binary);
                 stream.seekg(static_cast<std::streamoff>(file.FileOffset + offset));
                 success = static_cast<bool>(stream);
@@ -641,6 +643,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             const uint64_t readNanoseconds = RuntimeProfileElapsedNanoseconds(start);
             auto& hitchReads = GetHitchFileReadCounters();
             hitchReads.Calls.fetch_add(1U, std::memory_order_relaxed);
+            if (syncDiskRead) {
+                hitchReads.SyncDiskCalls.fetch_add(1U, std::memory_order_relaxed);
+            }
             hitchReads.Bytes.fetch_add(success ? returned : 0U, std::memory_order_relaxed);
             hitchReads.Nanoseconds.fetch_add(readNanoseconds, std::memory_order_relaxed);
             if (mConfig.ProfileRuntime) {

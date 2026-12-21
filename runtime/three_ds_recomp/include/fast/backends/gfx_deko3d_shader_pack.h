@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace Fast::Deko3d {
@@ -198,6 +199,181 @@ class ShaderPackIndex {
   private:
     std::vector<uint8_t> mBytes;
     std::vector<ShaderPackEntry> mEntries;
+};
+
+// Persistent mapping from canonical PICA shader identity (stage, hash, length)
+// to translated GLSL 4.3 DKSH key + trimmed uniform byte size. On warm Switch
+// launches this bypasses TranslatePicaShaderToOpenGl43 + ShaderTextKey +
+// PicaGlUniformTrim::*UsedBytes on every already-packed/cached stage
+// (~8 us vs ~230 us per stage, eliminating File Select and area-transition
+// prog_ms spikes).
+constexpr uint32_t kStageMetaCacheMagic = 0x314D5344U; // "DSM1"
+constexpr uint32_t kStageMetaCacheVersion = 1U;
+
+struct StageMetaCacheKey {
+    uint64_t CanonicalHash = 0U;
+    uint32_t CanonicalLength = 0U;
+    uint32_t Stage = 0U;
+
+    bool operator==(const StageMetaCacheKey&) const = default;
+};
+
+struct StageMetaCacheKeyHash {
+    size_t operator()(const StageMetaCacheKey& k) const noexcept {
+        uint64_t v = k.CanonicalHash ^ (static_cast<uint64_t>(k.CanonicalLength) << 1U) ^
+                     (static_cast<uint64_t>(k.Stage) << 63U);
+        v *= 0x9E3779B97F4A7C15ULL;
+        return static_cast<size_t>(v ^ (v >> 32U));
+    }
+};
+
+struct StageMetaCacheValue {
+    uint64_t DkshKey = 0U;
+    uint32_t UsedUniformBytes = 0U;
+    uint32_t Reserved = 0U;
+};
+
+struct StageMetaCacheDiskEntry {
+    uint64_t CanonicalHash = 0U;
+    uint32_t CanonicalLength = 0U;
+    uint32_t Stage = 0U;
+    uint64_t DkshKey = 0U;
+    uint32_t UsedUniformBytes = 0U;
+    uint32_t Reserved = 0U;
+};
+static_assert(sizeof(StageMetaCacheDiskEntry) == 32U);
+
+struct StageMetaCacheHeader {
+    uint32_t Magic = kStageMetaCacheMagic;
+    uint32_t Version = kStageMetaCacheVersion;
+    uint32_t FastMode = 0U;
+    uint32_t PackCount = 0U;
+    uint32_t EntryCount = 0U;
+    uint32_t Reserved = 0U;
+    uint64_t PayloadFnv1a64 = 0U;
+};
+static_assert(sizeof(StageMetaCacheHeader) == 32U);
+
+class StageMetaCache {
+  public:
+    static constexpr size_t kMaxEntries = 32768U;
+
+    static uint64_t HashPayload(std::span<const uint8_t> bytes) noexcept {
+        uint64_t h = 1469598103934665603ULL;
+        for (const uint8_t b : bytes) {
+            h ^= b;
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    void Clear() noexcept { mEntries.clear(); }
+    [[nodiscard]] size_t Count() const noexcept { return mEntries.size(); }
+
+    [[nodiscard]] bool Find(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength, uint64_t& dkshKeyOut,
+                            size_t& usedUniformBytesOut) const noexcept {
+        if (canonicalHash == 0U || canonicalLength == 0U) {
+            return false;
+        }
+        const StageMetaCacheKey key{canonicalHash, canonicalLength, static_cast<uint32_t>(stage)};
+        const auto it = mEntries.find(key);
+        if (it == mEntries.end()) {
+            return false;
+        }
+        dkshKeyOut = it->second.DkshKey;
+        usedUniformBytesOut = it->second.UsedUniformBytes;
+        return true;
+    }
+
+    bool Insert(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength, uint64_t dkshKey,
+                size_t usedUniformBytes) {
+        if (canonicalHash == 0U || canonicalLength == 0U || dkshKey == 0U ||
+            usedUniformBytes > UINT32_MAX) {
+            return false;
+        }
+        const StageMetaCacheKey key{canonicalHash, canonicalLength, static_cast<uint32_t>(stage)};
+        const uint32_t usedU32 = static_cast<uint32_t>(usedUniformBytes);
+        if (const auto it = mEntries.find(key); it != mEntries.end()) {
+            if (it->second.DkshKey == dkshKey && it->second.UsedUniformBytes == usedU32) {
+                return false;
+            }
+            it->second = {dkshKey, usedU32, 0U};
+            return true;
+        }
+        if (mEntries.size() >= kMaxEntries) {
+            return false;
+        }
+        mEntries.emplace(key, StageMetaCacheValue{dkshKey, usedU32, 0U});
+        return true;
+    }
+
+    [[nodiscard]] std::vector<uint8_t> Serialize(bool fastMode, uint32_t packCount) const {
+        std::vector<StageMetaCacheDiskEntry> rows;
+        rows.reserve(mEntries.size());
+        for (const auto& [k, v] : mEntries) {
+            rows.push_back({k.CanonicalHash, k.CanonicalLength, k.Stage, v.DkshKey, v.UsedUniformBytes, 0U});
+        }
+        std::sort(rows.begin(), rows.end(), [](const StageMetaCacheDiskEntry& a, const StageMetaCacheDiskEntry& b) {
+            if (a.Stage != b.Stage) return a.Stage < b.Stage;
+            if (a.CanonicalHash != b.CanonicalHash) return a.CanonicalHash < b.CanonicalHash;
+            return a.CanonicalLength < b.CanonicalLength;
+        });
+        const size_t payloadBytes = rows.size() * sizeof(StageMetaCacheDiskEntry);
+        std::vector<uint8_t> out(sizeof(StageMetaCacheHeader) + payloadBytes);
+        if (payloadBytes != 0U) {
+            std::memcpy(out.data() + sizeof(StageMetaCacheHeader), rows.data(), payloadBytes);
+        }
+        StageMetaCacheHeader hdr{};
+        hdr.Magic = kStageMetaCacheMagic;
+        hdr.Version = kStageMetaCacheVersion;
+        hdr.FastMode = fastMode ? 1U : 0U;
+        hdr.PackCount = packCount;
+        hdr.EntryCount = static_cast<uint32_t>(rows.size());
+        hdr.Reserved = 0U;
+        hdr.PayloadFnv1a64 =
+            HashPayload(std::span<const uint8_t>(out.data() + sizeof(StageMetaCacheHeader), payloadBytes));
+        std::memcpy(out.data(), &hdr, sizeof(hdr));
+        return out;
+    }
+
+    bool Deserialize(std::span<const uint8_t> bytes, bool expectedFastMode, uint32_t expectedPackCount) {
+        mEntries.clear();
+        if (bytes.size() < sizeof(StageMetaCacheHeader)) {
+            return false;
+        }
+        StageMetaCacheHeader hdr{};
+        std::memcpy(&hdr, bytes.data(), sizeof(hdr));
+        if (hdr.Magic != kStageMetaCacheMagic || hdr.Version != kStageMetaCacheVersion ||
+            hdr.FastMode != (expectedFastMode ? 1U : 0U) || hdr.PackCount != expectedPackCount ||
+            hdr.EntryCount > kMaxEntries) {
+            return false;
+        }
+        const size_t expectedSize =
+            sizeof(StageMetaCacheHeader) + static_cast<size_t>(hdr.EntryCount) * sizeof(StageMetaCacheDiskEntry);
+        if (bytes.size() != expectedSize) {
+            return false;
+        }
+        const auto payload = bytes.subspan(sizeof(StageMetaCacheHeader));
+        if (HashPayload(payload) != hdr.PayloadFnv1a64) {
+            return false;
+        }
+        mEntries.reserve(hdr.EntryCount);
+        for (uint32_t i = 0U; i < hdr.EntryCount; ++i) {
+            StageMetaCacheDiskEntry row{};
+            std::memcpy(&row, payload.data() + static_cast<size_t>(i) * sizeof(row), sizeof(row));
+            if (row.Stage > static_cast<uint32_t>(ShaderStage::Fragment) ||
+                row.CanonicalHash == 0U || row.CanonicalLength == 0U || row.DkshKey == 0U) {
+                mEntries.clear();
+                return false;
+            }
+            mEntries.emplace(StageMetaCacheKey{row.CanonicalHash, row.CanonicalLength, row.Stage},
+                             StageMetaCacheValue{row.DkshKey, row.UsedUniformBytes, 0U});
+        }
+        return true;
+    }
+
+  private:
+    std::unordered_map<StageMetaCacheKey, StageMetaCacheValue, StageMetaCacheKeyHash> mEntries;
 };
 
 } // namespace Fast::Deko3d

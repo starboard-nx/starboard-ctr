@@ -998,12 +998,16 @@ struct CtrRomFsBlockCache {
     template <typename Sink>
     bool ReadWithSink(uint64_t offset, size_t size, Sink&& sink,
                       bool* openedStream = nullptr,
-                      bool* sinkFailed = nullptr) {
+                      bool* sinkFailed = nullptr,
+                      bool* hitDisk = nullptr) {
         if (openedStream != nullptr) {
             *openedStream = false;
         }
         if (sinkFailed != nullptr) {
             *sinkFailed = false;
+        }
+        if (hitDisk != nullptr) {
+            *hitDisk = false;
         }
         const uint64_t maxOff =
             static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
@@ -1053,6 +1057,9 @@ struct CtrRomFsBlockCache {
             size_t copied = 0U;
             while (copied < size) {
                 const size_t chunk = std::min(size - copied, kDirectChunkBytes);
+                if (hitDisk != nullptr) {
+                    *hitDisk = true;
+                }
                 DelayCardRead();
                 Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),
                             static_cast<std::streamsize>(chunk));
@@ -1165,6 +1172,9 @@ struct CtrRomFsBlockCache {
                     StreamCursor = std::numeric_limits<uint64_t>::max();
                     return false;
                 }
+            }
+            if (hitDisk != nullptr) {
+                *hitDisk = true;
             }
             DelayCardRead();
             Stream.read(reinterpret_cast<char*>(CoalesceBuffer.data()),

@@ -45,11 +45,15 @@ class NativeLoadBoost {
     // the 16.67 ms deadline while letting background streaming threads use
     // idle Core 0 time without adding render or input latency.
     static constexpr double kDefaultNative60HzPostPresentBudgetMilliseconds = 10.5;
-    static constexpr double kDefaultActiveDrawBudgetMilliseconds = 5.5;
+    static constexpr double kDefaultActiveDrawBudgetMilliseconds = 9.0;
+    // 30 Hz pair-mode loading/transition budget (33.33 ms step window): lets
+    // light-draw loading cards and dark post-death screens drain background
+    // loaders rapidly while checking the wall-clock deadline each slice.
+    static constexpr double kDefault30HzLoadScreenBudgetMilliseconds = 20.0;
     static constexpr uint32_t kNative60HzForegroundResumeBackgroundQuantum = 256U;
-    static constexpr uint32_t kActiveDrawForegroundResumeBackgroundQuantum = 1024U;
+    static constexpr uint32_t kActiveDrawForegroundResumeBackgroundQuantum = 2048U;
     static constexpr uint32_t kNative60HzActiveDrawBlockBudget = 2048U;
-    static constexpr uint32_t kActiveDrawBlockBudget = 2048U;
+    static constexpr uint32_t kActiveDrawBlockBudget = 4096U;
     static constexpr uint32_t kDefaultBackgroundBlockQuantum = 10'000U;
     // Bounded per-slice block quantum for zero-draw loading/transition frames:
     // ~1.5-2.5 ms per slice on Switch Cortex-A57 so multi-slice loops still use
@@ -99,16 +103,28 @@ class NativeLoadBoost {
     }
     [[nodiscard]] bool Enabled() const noexcept { return mBudgetSeconds > 0.0; }
 
+    [[nodiscard]] double EffectiveBudgetSeconds(bool hadDraws,
+                                                bool pair30HzLightLoad = false) const noexcept {
+        if (!Enabled()) return 0.0;
+        if (pair30HzLightLoad) {
+            return std::max(mBudgetSeconds, kDefault30HzLoadScreenBudgetMilliseconds / 1000.0);
+        }
+        return hadDraws ? DrawBudgetSeconds() : mBudgetSeconds;
+    }
+
     // The refresh may give a low-priority thread another slice:
     // lowPriorityReady = the guest came back with only such threads ready,
     // elapsedSeconds = time used by this host frame's guest pass so far,
-    // catchingUp = this host frame is already running more than one refresh
-    //   (never burn extra time on background threads during catch-up),
-    // hadDraws = this refresh already submitted native PICA draws.
+    // catchingUp = this host frame is already running more than its expected
+    //   refresh count (never burn extra time on background threads during catch-up),
+    // hadDraws = this refresh already submitted native PICA draws,
+    // pair30HzLightLoad = 30 Hz pair-mode light/zero-draw loading screen inside
+    //   a 33.33 ms step window.
     [[nodiscard]] bool Allows(bool lowPriorityReady, double elapsedSeconds,
                               bool catchingUp = false,
-                              bool hadDraws = false) const noexcept {
-        const double limit = hadDraws ? DrawBudgetSeconds() : mBudgetSeconds;
+                              bool hadDraws = false,
+                              bool pair30HzLightLoad = false) const noexcept {
+        const double limit = EffectiveBudgetSeconds(hadDraws, pair30HzLightLoad);
         return Enabled() && lowPriorityReady && !mSuspended && !catchingUp && elapsedSeconds < limit;
     }
 
@@ -131,15 +147,17 @@ class NativeLoadBoost {
     }
 
     // Per-slice block budget for load-boost execution:
-    // - Zero-draw loading screens cap at kZeroDrawLoadBackgroundBlockQuantum
-    //   so each slice checks the wall-clock deadline cleanly inside 16.67 ms.
-    // - Active gameplay draws cap to 2048 blocks on both 60 Hz native and 30 Hz
-    //   interpolated titles so background worker slices never overrun a frame.
+    // - Zero-draw and 30 Hz pair-mode light-draw loading screens cap at
+    //   kZeroDrawLoadBackgroundBlockQuantum so each slice checks the wall-clock
+    //   deadline cleanly while sustaining full decompression throughput.
+    // - Active gameplay draws cap to 2048 blocks on 60 Hz native titles and
+    //   4096 blocks on 30 Hz interpolated titles.
     [[nodiscard]] uint32_t SliceBlockBudget(uint32_t requested,
                                             bool hadDraws,
-                                            bool native60Hz) const noexcept {
+                                            bool native60Hz,
+                                            bool pair30HzLightLoad = false) const noexcept {
         if (requested == 0U) return 0U;
-        if (!hadDraws) {
+        if (!hadDraws || pair30HzLightLoad) {
             return std::min(requested, kZeroDrawLoadBackgroundBlockQuantum);
         }
         return std::min(requested,

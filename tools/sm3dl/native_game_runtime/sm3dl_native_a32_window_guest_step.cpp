@@ -809,7 +809,8 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
 // Runs the guest until it waits and drains the PICA work it submitted during the refresh.
 void NativeA32WindowSession::RunGuestRefresh(
     FastClockStamp hostFrameGuestStart,
-    bool loadBoostCatchingUp) {
+    bool loadBoostCatchingUp,
+    bool pair30HzStep) {
   auto &hostServices = *hostServicesStorage;
   auto &process = *processStorage;
   const auto &picaMemoryView = *picaMemoryViewStorage;
@@ -928,27 +929,39 @@ void NativeA32WindowSession::RunGuestRefresh(
           processResult.Kind ==
               Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
           process.OnlyBackgroundThreadsReady();
+      // During cold boot before preparation_done, allow full load-boost
+      // decompression even if the game already draws a splash/loading frame.
+      const bool boostHasDraws =
+          refreshHadNativeDraws &&
+          (!preparationScreenStorage.has_value() || preparationScreenStorage->Done());
+      // On 30 Hz titles running a normal 2-refresh pair step (33.33 ms window),
+      // dark fades and light loading cards (<= 32 draws) can safely spend up to
+      // 20 ms draining background loader threads without risking a frame drop.
+      const bool pair30HzLightLoad =
+          !native60Hz && pair30HzStep &&
+          (!boostHasDraws || refreshTraceDraws <= 32U);
       const double elapsedSec = FastSecondsSince(hostFrameGuestStart);
       if (!loadBoost.Allows(lowPriorityReady, elapsedSec,
-                            loadBoostCatchingUp, refreshHadNativeDraws)) {
+                            loadBoostCatchingUp, boostHasDraws,
+                            pair30HzLightLoad)) {
         break;
       }
-      const double limitSec = refreshHadNativeDraws
-                                  ? loadBoost.DrawBudgetSeconds()
-                                  : loadBoost.BudgetSeconds();
+      const double limitSec =
+          loadBoost.EffectiveBudgetSeconds(boostHasDraws, pair30HzLightLoad);
       const double remainingSec = std::max(0.0, limitSec - elapsedSec);
       const auto boostDeadline =
           std::chrono::steady_clock::now() +
           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
               std::chrono::duration<double>(remainingSec));
       const uint32_t boostBlockBudget = loadBoost.SliceBlockBudget(
-          launch.WholeAotBlockBudget, refreshHadNativeDraws, native60Hz);
+          launch.WholeAotBlockBudget, boostHasDraws, native60Hz,
+          pair30HzLightLoad);
       const uint32_t boostQuantum =
-          refreshHadNativeDraws
-              ? (native60Hz
+          (!boostHasDraws || pair30HzLightLoad)
+              ? Sm3dlNativeGame::NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum
+              : (native60Hz
                      ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget
-                     : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawBlockBudget)
-              : Sm3dlNativeGame::NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum;
+                     : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawBlockBudget);
       const auto sliceStart = FastClockNow();
       {
         Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
@@ -1055,9 +1068,9 @@ void NativeA32WindowSession::RunGuestRefresh(
     refreshTraceTransfers += displayTransfers.size();
     refreshTraceFills += memoryFills.size();
 #if defined(__SWITCH__)
-    // Restore normal GPU clocks before submitting the first draw after a pure
-    // zero-draw loading screen so the returning scene never renders at 76.8 MHz.
-    if (loadCpuBoostApplied && refreshTraceDraws > 0U) {
+    // Restore normal GPU clocks before submitting a full scene after a pure
+    // dark loading screen (<= 2 clear/fade quads take < 0.5 ms even at 76.8 MHz).
+    if (loadCpuBoostApplied && refreshTraceDraws > 2U) {
       (void)loadCpuBoost.Observe(false);
       Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
       loadCpuBoostApplied = false;
@@ -1626,9 +1639,9 @@ void NativeA32WindowSession::RunGuestRefresh(
 #if defined(__SWITCH__)
   // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to
   // 76.8 MHz (10x slower when docked), so only activate it during genuinely
-  // dark zero-draw loading refreshes, never during frames with active draws.
+  // dark loading refreshes (<= 2 fade/clear draws), never during full scenes.
   if (const bool wanted = loadCpuBoost.ObserveRefresh(
-          refreshTraceDraws > 0U, refreshBoosted, lowPriorityStillReady,
+          refreshTraceDraws > 2U, refreshBoosted, lowPriorityStillReady,
           refreshTotalSeconds,
           loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0);
       wanted != loadCpuBoostApplied) {

@@ -1968,12 +1968,52 @@ void TestCompactMipPlanAndLargeStagingPool() {
   Require(IsLargeStagingSlotIdleExpired(100U, 400U, 300U), "slot expires at idle threshold");
 }
 
+void TestStageMetaCache() {
+  using Fast::Deko3d::ShaderStage;
+  using Fast::Deko3d::StageMetaCache;
+  StageMetaCache cache;
+  Require(cache.Count() == 0U, "stage meta cache starts empty");
+  Require(cache.Insert(ShaderStage::Vertex, 0x1111222233334444ULL, 512U, 0xAAAABBBBCCCCDDDDULL, 1024U),
+          "vertex stage meta inserts");
+  Require(cache.Insert(ShaderStage::Fragment, 0x5555666677778888ULL, 2048U, 0x123456789ABCDEF0ULL, 384U),
+          "fragment stage meta inserts");
+  Require(!cache.Insert(ShaderStage::Vertex, 0x1111222233334444ULL, 512U, 0xAAAABBBBCCCCDDDDULL, 1024U),
+          "identical stage meta insert is a no-op");
+  Require(!cache.Insert(ShaderStage::Vertex, 0U, 512U, 0x1234ULL, 64U),
+          "zero canonical hash is rejected");
+
+  const auto bytes = cache.Serialize(/*fastMode=*/true, /*packCount=*/5954U);
+  StageMetaCache loaded;
+  Require(loaded.Deserialize(bytes, /*expectedFastMode=*/true, /*expectedPackCount=*/5954U),
+          "valid stage meta cache deserializes");
+  Require(loaded.Count() == 2U, "deserialized stage meta count matches");
+  uint64_t dkshKey = 0U;
+  size_t usedBytes = 0U;
+  Require(loaded.Find(ShaderStage::Vertex, 0x1111222233334444ULL, 512U, dkshKey, usedBytes) &&
+              dkshKey == 0xAAAABBBBCCCCDDDDULL && usedBytes == 1024U,
+          "vertex stage meta round-trips");
+  Require(loaded.Find(ShaderStage::Fragment, 0x5555666677778888ULL, 2048U, dkshKey, usedBytes) &&
+              dkshKey == 0x123456789ABCDEF0ULL && usedBytes == 384U,
+          "fragment stage meta round-trips");
+  Require(!loaded.Find(ShaderStage::Fragment, 0x1111222233334444ULL, 512U, dkshKey, usedBytes),
+          "stage mismatch does not alias");
+  Require(!loaded.Deserialize(bytes, /*expectedFastMode=*/false, /*expectedPackCount=*/5954U),
+          "fast-mode mismatch rejects cache");
+  Require(!loaded.Deserialize(bytes, /*expectedFastMode=*/true, /*expectedPackCount=*/1617U),
+          "pack-count mismatch rejects cache");
+  auto corrupt = bytes;
+  corrupt.back() ^= 0xFFU;
+  Require(!loaded.Deserialize(corrupt, /*expectedFastMode=*/true, /*expectedPackCount=*/5954U),
+          "corrupted payload checksum rejects cache");
+}
+
 int main() {
   TestEarlySubmit();
   TestDeko3dLatencyDefaults();
   TestIs2dUiOrArtworkDrawPlan();
   TestCompiledDkshRamCache();
   TestCompactMipPlanAndLargeStagingPool();
+  TestStageMetaCache();
   TestCompileOrder();
   TestRendererConfigSelection();
   TestShaderPack();

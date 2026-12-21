@@ -10,6 +10,7 @@
 #include "sm3dl_switch_clocks.h"
 #include "sm3dl_switch_guard_alloc.h"
 #include "sm3dl_switch_threads.h"
+#include "starboard_hitch_counters.h"
 #include "starboard_title_hooks.h"
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
@@ -462,11 +463,21 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                << Sm3dlNativeGame::HitchCauseName(
                       static_cast<Sm3dlNativeGame::HitchCause>(cause))
                << '=' << hitchCounts[cause].load(std::memory_order_relaxed);
+        const uint64_t liveSyncFsReads = [&]() -> uint64_t {
+          if (!syncFsPrepDoneCaptured.load(std::memory_order_relaxed)) {
+            return 0U;
+          }
+          const auto &fsCounters = Sm3dlNativeGame::GetHitchFileReadCounters();
+          const uint64_t syncDisk = fsCounters.SyncDiskCalls.load(std::memory_order_relaxed);
+          const uint64_t atPrep = syncFsReadsAtPrepDone.load(std::memory_order_relaxed);
+          return syncDisk >= atPrep ? (syncDisk - atPrep) : 0U;
+        }();
         perf << " micro_17=" << hitchMicroBuckets[0].load(std::memory_order_relaxed)
              << " micro_18_5=" << hitchMicroBuckets[1].load(std::memory_order_relaxed)
              << " micro_20=" << hitchMicroBuckets[2].load(std::memory_order_relaxed)
              << " micro_25=" << hitchMicroBuckets[3].load(std::memory_order_relaxed)
-             << " gpu_late=" << hitchGpuLateEvents.load(std::memory_order_relaxed);
+             << " gpu_late=" << hitchGpuLateEvents.load(std::memory_order_relaxed)
+             << " sync_fs_reads_live=" << liveSyncFsReads;
         // Frames that lost their vsync in this window (logs/spikes.txt):
         // refreshes lost, by the stage that went over budget.
         if (frameSpikesEnabled) {

@@ -227,6 +227,7 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
         "micro_20": as_int(last, "micro_20"),
         "micro_25": as_int(last, "micro_25"),
         "gpu_late": as_int(last, "gpu_late"),
+        "sync_fs_reads_live": as_int(last, "sync_fs_reads_live"),
         "drs_enabled": as_int(last, "drs"),
         "drs_min_seen": min(drs_scales) if drs_scales else 0.0,
         "drs_max_seen": max(drs_scales) if drs_scales else 0.0,
@@ -619,11 +620,71 @@ def parse_coop_probe(logs_dir: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def parse_boot(logs_dir: pathlib.Path) -> dict[str, Any]:
+    stages: dict[str, int] = {}
+    patch_cache = ""
+    patch_ms = 0.0
+    plugin_ms = 0.0
+    shader_pack_ms = 0.0
+    shader_pack_prefetched = False
+
+    for bp in (logs_dir.parent / "boot-status.txt", logs_dir / "boot-status.txt"):
+        if not bp.is_file():
+            continue
+        for line in bp.read_text(errors="replace").splitlines():
+            if line.startswith("timeline_ms="):
+                for tok in line.split("=", 1)[1].split():
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        if v.isdigit():
+                            stages[k] = int(v)
+        if stages:
+            break
+
+    stderr_path = logs_dir / "stderr.log"
+    if stderr_path.is_file():
+        for line in stderr_path.read_text(errors="replace").splitlines():
+            m = re.search(r"\bSM3DL_BOOT\s+stage=([^\s]+)\s+ms=(\d+)", line)
+            if m:
+                stages[m.group(1)] = int(m.group(2))
+            m2 = re.search(
+                r"\bSM3DL_BOOT_MAIN\s+patch_cache=([^\s]+)\s+patch_ms=([0-9.]+)\s+plugin_ms=([0-9.]+)",
+                line,
+            )
+            if m2:
+                patch_cache = m2.group(1)
+                patch_ms = float(m2.group(2))
+                plugin_ms = float(m2.group(3))
+
+    dk_path = logs_dir / "deko3d.txt"
+    if dk_path.is_file():
+        for line in dk_path.read_text(errors="replace").splitlines():
+            m = re.search(r"shaders: read [0-9.]+ MiB in ([0-9.]+) ms[^\n]*", line)
+            if m:
+                shader_pack_ms = float(m.group(1))
+                shader_pack_prefetched = "[prefetched]" in line
+
+    boot_ms = stages.get("preparation_done", stages.get("runtime_loop", 0))
+    if not stages and not patch_cache and shader_pack_ms == 0.0:
+        return {"present": False}
+    return {
+        "present": True,
+        "boot_ms": int(boot_ms),
+        "stages": stages,
+        "patch_cache": patch_cache,
+        "patch_ms": round(patch_ms, 1),
+        "plugin_ms": round(plugin_ms, 1),
+        "shader_pack_ms": round(shader_pack_ms, 1),
+        "shader_pack_prefetched": shader_pack_prefetched,
+    }
+
+
 def analyze_logs_dir(logs_dir: pathlib.Path) -> dict[str, Any]:
     if (logs_dir / "logs").is_dir() and not (logs_dir / "perf.txt").is_file():
         logs_dir = logs_dir / "logs"
     return {
         "logs_dir": str(logs_dir),
+        "boot": parse_boot(logs_dir),
         "perf": parse_perf(logs_dir / "perf.txt"),
         "hitches": parse_hitches(logs_dir / "hitches.txt"),
         "spikes": parse_spikes(logs_dir / "spikes.txt"),
@@ -635,6 +696,15 @@ def analyze_logs_dir(logs_dir: pathlib.Path) -> dict[str, Any]:
 def format_report(report: dict[str, Any], top_n: int = 8) -> str:
     lines: list[str] = []
     lines.append(f"=== Starboard Hardware Log Triage: {report['logs_dir']} ===")
+    b = report.get("boot") or {}
+    if b.get("present"):
+        extra = ""
+        if b.get("patch_cache"):
+            extra += f" patch_cache={b['patch_cache']}({b['patch_ms']:.1f}ms) plugin={b['plugin_ms']:.1f}ms"
+        if b.get("shader_pack_ms", 0.0) > 0.0:
+            pf = " [prefetched]" if b.get("shader_pack_prefetched") else ""
+            extra += f" shader_pack={b['shader_pack_ms']:.0f}ms{pf}"
+        lines.append(f"boot: prep_done={b.get('boot_ms', 0)}ms{extra}")
     p = report["perf"]
     if p.get("present") and p.get("windows", 0) > 0:
         lines.append(
@@ -645,7 +715,8 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
         lines.append(
             f"state: drs={p['drs_enabled']} ({p['drs_min_seen']:.2f}..{p['drs_max_seen']:.2f} downs={p['drs_downs']} ups={p['drs_ups']}) | "
             f"vsync_last={p['vsync_clock_last']} resets={p['vsync_resets']} unlocked_win={p['vsync_unlocked_windows']} snap_max={p['vsync_snap_max_us']}us | "
-            f"gx_holds={p['gx_holds']} drain={p['guest_wait_drain_n']} plan_w_max={p['max_plan_worker_ms']:.2f}ms perf_w_max={p['max_perf_writer_ms']:.1f}ms"
+            f"gx_holds={p['gx_holds']} drain={p['guest_wait_drain_n']} sync_fs_live={p.get('sync_fs_reads_live', 0)} "
+            f"plan_w_max={p['max_plan_worker_ms']:.2f}ms perf_w_max={p['max_perf_writer_ms']:.1f}ms"
         )
     dk = report["deko3d"]
     if dk.get("present") and "loaded_stages" in dk:
@@ -790,6 +861,7 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
 
 def build_comparison(baseline: dict[str, Any], current: dict[str, Any]) -> list[dict[str, Any]]:
     def metric_val(rep: dict[str, Any], key: str) -> float:
+        b_info = rep.get("boot") or {}
         p = rep.get("perf") or {}
         h = rep.get("hitches") or {}
         sp = rep.get("spikes") or {}
@@ -798,6 +870,8 @@ def build_comparison(baseline: dict[str, Any], current: dict[str, Any]) -> list[
         cp = rep.get("coop_probe") or {}
         cc = p.get("coop_cam") or {}
         lookup = {
+            "boot_ms": b_info.get("boot_ms", 0),
+            "sync_fs_reads_live": p.get("sync_fs_reads_live", 0),
             "micro_17": p.get("micro_17", 0),
             "micro_18_5": p.get("micro_18_5", 0),
             "micro_20": p.get("micro_20", 0),
@@ -822,6 +896,8 @@ def build_comparison(baseline: dict[str, Any], current: dict[str, Any]) -> list[
         return float(lookup.get(key, 0.0))
 
     specs = [
+        ("boot_ms", "boot_prep_ms", False),
+        ("sync_fs_reads_live", "sync_fs_reads_live", False),
         ("micro_17", "micro>=17.0ms", False),
         ("micro_18_5", "micro>=18.5ms", False),
         ("micro_20", "micro>=20.0ms", False),
@@ -846,7 +922,7 @@ def build_comparison(baseline: dict[str, Any], current: dict[str, Any]) -> list[
     for key, label, is_float in specs:
         b = metric_val(baseline, key)
         c = metric_val(current, key)
-        if key.startswith("coop_") and b == 0.0 and c == 0.0:
+        if (key.startswith("coop_") or key in ("boot_ms", "sync_fs_reads_live")) and b == 0.0 and c == 0.0:
             continue
         delta = c - b
         status = "SAME" if abs(delta) < 1e-6 else ("BETTER" if delta < 0.0 else "WORSE")

@@ -44,6 +44,10 @@ class ParseRyujinxReportTests(unittest.TestCase):
                 fh.write("status=completed\nstage=runtime_window_closed\n")
             with open(os.path.join(tmp, "logs", "stderr.log"), "w") as fh:
                 fh.write(
+                    "SM3DL_BOOT_MAIN patch_cache=hit patch_ms=1.8 plugin_ms=94.2\n"
+                    "SM3DL_LANGUAGE detected=5 configured=auto active=de(3) switch_sys=3\n"
+                    "SM3DL_BOOT stage=runtime_loop ms=420\n"
+                    "SM3DL_BOOT stage=preparation_done ms=485\n"
                     "SM3DL_STAGE: enter stage=FirstStage (world=W1 idx=1 course=1)\n"
                     "SM3DL_STAGE: enter stage=FirstStage (world=W1 idx=1 course=1)\n"
                     "COOP_PROBE f=120 sp=1 rev=0 bnc=0 bmp=0 sf=0 cf=0\n"
@@ -67,6 +71,9 @@ class ParseRyujinxReportTests(unittest.TestCase):
             self.assertEqual(tel["coop_probe_last"]["bmp"], 1)
             self.assertEqual(tel["coop_probe_last"]["sf"], 0)
             self.assertEqual(len(tel["stage_transitions"]), 2)
+            self.assertEqual(tel["boot_ms"], 485)
+            self.assertEqual(tel["boot_main"]["patch_cache"], "hit")
+            self.assertEqual(tel["language"]["active"], "de")
             self.assertEqual(tel["fatal_or_error_count"], 0)
             self.assertEqual(tel["perf_tail"], ["fps=60.0 frame_ms=16.6"])
 

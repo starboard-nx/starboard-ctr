@@ -150,17 +150,35 @@ int main() {
         Require(native60Boost.Allows(true, 0.010, false, /*hadDraws=*/false),
                 "60 Hz zero-draw loading screen was capped by draw budget");
 
-        // Slice block budget: capped at 2048 during active draws on both 60 Hz
-        // and 30 Hz titles, and bounded to 12,000 on zero-draw loads so slices
-        // check the wall-clock deadline cleanly inside 16.67 ms.
+        // Slice block budget: capped at 2048 during active draws on 60 Hz
+        // native titles, 4096 on 30 Hz interpolated titles, and bounded to
+        // 12,000 on zero-draw and 30 Hz pair-mode light loading screens.
         Require(NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum == 256U,
                 "60 Hz foreground resume background quantum mismatch");
+        Require(NativeLoadBoost::kDefaultActiveDrawBudgetMilliseconds == 9.0,
+                "30 Hz active draw budget default mismatch");
+        Require(NativeLoadBoost::kDefault30HzLoadScreenBudgetMilliseconds == 20.0,
+                "30 Hz pair load-screen budget default mismatch");
+        Require(NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum == 2048U,
+                "30 Hz foreground resume background quantum mismatch");
         Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/true) == 2048U,
                 "60 Hz active draw slice was not capped to 2048");
         Require(native60Boost.SliceBlockBudget(1024U, /*hadDraws=*/true, /*native60Hz=*/true) == 1024U,
                 "60 Hz active draw slice enlarged smaller caller budget");
-        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false) == 2048U,
-                "30 Hz active draw slice was not capped to 2048");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false) == 4096U,
+                "30 Hz active draw slice was not capped to 4096");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false,
+                                               /*pair30HzLightLoad=*/true) == 12'000U,
+                "30 Hz pair light-load slice was not bounded to 12,000");
+        Require(native60Boost.Allows(true, 0.018, /*catchingUp=*/false, /*hadDraws=*/true,
+                                     /*pair30HzLightLoad=*/true),
+                "30 Hz pair light-load inside 20 ms budget was blocked");
+        Require(!native60Boost.Allows(true, 0.021, /*catchingUp=*/false, /*hadDraws=*/true,
+                                      /*pair30HzLightLoad=*/true),
+                "30 Hz pair light-load past 20 ms budget was allowed");
+        Require(!native60Boost.Allows(true, 0.005, /*catchingUp=*/true, /*hadDraws=*/true,
+                                      /*pair30HzLightLoad=*/true),
+                "30 Hz pair light-load was allowed during catch-up");
         Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/true) == 12'000U,
                 "zero-draw loading slice was not bounded to 12,000");
         Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/false) == 12'000U,

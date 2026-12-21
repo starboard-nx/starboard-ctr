@@ -108,10 +108,14 @@ class AnalyzeHwLogsTest(unittest.TestCase):
             base.mkdir(parents=True)
             curr.mkdir(parents=True)
             (base / "perf.txt").write_text(
-                "host_frames=300 fps=59.0 micro_17=12 micro_18_5=8 micro_20=5 micro_25=2 gpu_late=6 "
+                "host_frames=300 fps=59.0 micro_17=12 micro_18_5=8 micro_20=5 micro_25=2 gpu_late=6 sync_fs_reads_live=3 "
                 "step_frames=75 transitions=75 repeats=5 hold_2=4 interp_dropped=2 "
                 "coop=1 coop_cam_steps=180 coop_cam_max=160.0 coop_cam_jumps=3 coop_cam_flips=9\n"
                 "dkperf host_frames=300 gpu_ms=14.0 gpu_max_ms=18.2 late_scene_frames=10 early_tail_late=6\n"
+            )
+            (base / "stderr.log").write_text(
+                "SM3DL_BOOT_MAIN patch_cache=miss patch_ms=140.0 plugin_ms=110.0\n"
+                "SM3DL_BOOT stage=preparation_done ms=950\n"
             )
             (base / "hitches.txt").write_text(
                 "session_start\n"
@@ -121,10 +125,17 @@ class AnalyzeHwLogsTest(unittest.TestCase):
                 "frame=60 t=1.100 dt_ms=19.2 late_ms=2.5 cause=render guest_ms=2.0 game_ms=2.5 rt_ms=1.2 gpu_ms=4.0 swap_ms=0.2 pacer_ms=14.5 kind=other drs=3.50 prepass=0\n"
             )
             (curr / "perf.txt").write_text(
-                "host_frames=300 fps=60.0 micro_17=0 micro_18_5=0 micro_20=0 micro_25=0 gpu_late=0 "
+                "host_frames=300 fps=60.0 micro_17=0 micro_18_5=0 micro_20=0 micro_25=0 gpu_late=0 sync_fs_reads_live=0 "
                 "step_frames=75 transitions=75 repeats=0 hold_2=0 interp_dropped=0 "
                 "coop=1 coop_cam_steps=180 coop_cam_max=22.5 coop_cam_jumps=0 coop_cam_flips=0\n"
                 "dkperf host_frames=300 gpu_ms=9.5 gpu_max_ms=12.1 late_scene_frames=0 early_tail_late=0\n"
+            )
+            (curr / "stderr.log").write_text(
+                "SM3DL_BOOT_MAIN patch_cache=hit patch_ms=1.5 plugin_ms=98.0\n"
+                "SM3DL_BOOT stage=preparation_done ms=520\n"
+            )
+            (curr / "deko3d.txt").write_text(
+                "shaders: read 24.7 MiB in 180 ms (137.2 MiB/s) [prefetched]\n"
             )
             (curr / "hitches.txt").write_text("session_start\n")
 
@@ -132,6 +143,11 @@ class AnalyzeHwLogsTest(unittest.TestCase):
             rep_c = triage.analyze_logs_dir(curr)
             self.assertEqual(rep_b["hitches"]["gpu_late_count"], 1)
             self.assertEqual(rep_b["hitches"]["marker_count"], 2)
+            self.assertEqual(rep_b["boot"]["boot_ms"], 950)
+            self.assertEqual(rep_c["boot"]["boot_ms"], 520)
+            self.assertTrue(rep_c["boot"]["shader_pack_prefetched"])
+            self.assertEqual(rep_b["perf"]["sync_fs_reads_live"], 3)
+            self.assertEqual(rep_c["perf"]["sync_fs_reads_live"], 0)
             screens = {s["screen"]: s for s in rep_b["hitches"]["by_screen"]}
             self.assertEqual(screens["Field_A16"]["gpu_late"], 1)
             self.assertEqual(screens["Field_A16[settings_menu]"]["hitches"], 1)
@@ -139,12 +155,19 @@ class AnalyzeHwLogsTest(unittest.TestCase):
             self.assertEqual(rep_b["perf"]["coop_cam"]["jump_events"], 3)
             self.assertEqual(rep_b["perf"]["coop_cam"]["jitter_flips"], 9)
 
-            report_txt = triage.format_report(rep_b)
-            self.assertIn("Breakdown by Screen / Marker", report_txt)
-            self.assertIn("GPU-Late Frames", report_txt)
-            self.assertIn("coop_cam(perf):", report_txt)
+            report_txt = triage.format_report(rep_c)
+            self.assertIn("boot: prep_done=520ms", report_txt)
+            self.assertIn("[prefetched]", report_txt)
+            self.assertIn("sync_fs_live=0", report_txt)
+            report_b_txt = triage.format_report(rep_b)
+            self.assertIn("Breakdown by Screen / Marker", report_b_txt)
+            self.assertIn("GPU-Late Frames", report_b_txt)
+            self.assertIn("coop_cam(perf):", report_b_txt)
 
             cmp_rows = {r["metric"]: r for r in triage.build_comparison(rep_b, rep_c)}
+            self.assertEqual(cmp_rows["boot_ms"]["delta"], -430)
+            self.assertEqual(cmp_rows["boot_ms"]["status"], "BETTER")
+            self.assertEqual(cmp_rows["sync_fs_reads_live"]["delta"], -3)
             self.assertEqual(cmp_rows["micro_17"]["delta"], -12)
             self.assertEqual(cmp_rows["micro_17"]["status"], "BETTER")
             self.assertEqual(cmp_rows["gpu_late"]["delta"], -6)
