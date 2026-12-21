@@ -577,18 +577,23 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
         if (!file.FileBackend && romfs) {
             if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
             bool opened = false;
+            const bool skipSyncReadAhead = mConfig.AsyncBackgroundFileReads;
             success = file.RomFsBacking->ReadWithSink(
                 file.FileOffset + offset, requested,
                 [&](size_t dstOffset, std::span<const uint8_t> chunk) {
                     return memory.WriteBytes(address + static_cast<uint32_t>(dstOffset), chunk);
                 },
-                &opened, &targetWriteFailed, &syncDiskRead);
+                &opened, &targetWriteFailed, &syncDiskRead, skipSyncReadAhead);
             returned = success ? requested : 0U;
             if (success && mConfig.AsyncBackgroundFileReads && requested != 0U) {
                 uint64_t prefetchOffset = 0U;
                 size_t prefetchSize = 0U;
-                if (file.RomFsBacking->PlanSequentialPrefetch(
-                        file.FileOffset + offset + requested, prefetchOffset, prefetchSize)) {
+                const uint64_t readEnd = file.FileOffset + offset + requested;
+                const bool havePrefetch =
+                    file.RomFsBacking->PlanSequentialPrefetch(readEnd, prefetchOffset, prefetchSize) ||
+                    (syncDiskRead &&
+                     file.RomFsBacking->PlanPostMissPrefetch(readEnd, prefetchOffset, prefetchSize));
+                if (havePrefetch) {
                     if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
                     mRomFsWarmWorker->SubmitPrefetch(
                         file.RomFsBacking, prefetchOffset, prefetchSize);

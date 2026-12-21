@@ -3295,6 +3295,39 @@ void TestRomFsCoalescedBlockReadsAndZeroCopy() {
         Require(!pfCachePtr->NeedsWarm(pfOff, pfSize),
                 "SubmitPrefetch did not populate upcoming sequential blocks in RAM");
 
+        // Latency-sensitive sync cold miss (skipSyncReadAhead=true) must read only the
+        // requested block(s) without synchronous read-ahead, then PlanPostMissPrefetch
+        // queues the trailing blocks for background warming.
+        auto syncColdCache = std::make_shared<CtrRomFsBlockCache>(romfsPath);
+        std::vector<uint8_t> smallRead(16U * 1024U, 0U);
+        bool hitDisk = false;
+        Require(syncColdCache->ReadWithSink(
+                    0U, smallRead.size(),
+                    [&](size_t dstOff, std::span<const uint8_t> chunk) {
+                        std::memcpy(smallRead.data() + dstOff, chunk.data(), chunk.size());
+                        return true;
+                    },
+                    nullptr, nullptr, &hitDisk, /*skipSyncReadAhead=*/true),
+                "skipSyncReadAhead cold read failed");
+        Require(hitDisk && syncColdCache->CachedBlockCount() == 1U &&
+                    std::equal(smallRead.begin(), smallRead.end(), image.begin()),
+                "skipSyncReadAhead did not restrict sync miss to the single requested block");
+        uint64_t postOff = 0U;
+        size_t postSize = 0U;
+        Require(syncColdCache->PlanPostMissPrefetch(smallRead.size(), postOff, postSize) &&
+                    postOff == CtrRomFsBlockCache::kBlockBytes &&
+                    postSize == CtrRomFsBlockCache::kPrefetchRunBlocks * CtrRomFsBlockCache::kBlockBytes,
+                "PlanPostMissPrefetch did not queue trailing blocks after sync cold miss");
+        {
+            CtrRomFsWarmWorker warmWorker;
+            warmWorker.SubmitPrefetch(syncColdCache, postOff, postSize);
+            warmWorker.Drain();
+        }
+        Require(!syncColdCache->NeedsWarm(postOff, postSize),
+                "background warm worker did not populate post-miss prefetch range");
+        Require(!syncColdCache->PlanPostMissPrefetch(smallRead.size(), postOff, postSize),
+                "PlanPostMissPrefetch should return false once next block is already cached");
+
         // Past-EOF non-zero read must fail cleanly; zero-length reads at/past EOF succeed.
         std::array<uint8_t, 16> oobBuf{};
         Require(!cache.Read(kTotalSize - 4U, oobBuf),

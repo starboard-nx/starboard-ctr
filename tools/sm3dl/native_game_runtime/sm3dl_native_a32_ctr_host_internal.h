@@ -882,6 +882,29 @@ struct CtrRomFsBlockCache {
         return outSize != 0U;
     }
 
+    // Plans a proactive non-blocking prefetch immediately after a latency-sensitive
+    // synchronous cold miss (where synchronous read-ahead was skipped to keep the
+    // game thread under 16.6 ms). Returns true with a deduplicated range for
+    // CtrRomFsWarmWorker::SubmitPrefetch.
+    bool PlanPostMissPrefetch(uint64_t readEndOffset, uint64_t& outOffset,
+                              size_t& outSize) {
+        std::scoped_lock lock(Mutex);
+        if (!FileSizeReady || FileSize == 0U || readEndOffset == 0U ||
+            readEndOffset >= FileSize) {
+            return false;
+        }
+        const uint64_t totalFileBlocks = (FileSize + kBlockBytes - 1U) >> kBlockShift;
+        const uint64_t nextBlock = ((readEndOffset - 1U) >> kBlockShift) + 1U;
+        if (nextBlock >= totalFileBlocks || BlockIndexToSlot.contains(nextBlock)) {
+            return false;
+        }
+        outOffset = nextBlock << kBlockShift;
+        outSize = static_cast<size_t>(std::min<uint64_t>(
+            static_cast<uint64_t>(kPrefetchRunBlocks) * kBlockBytes,
+            FileSize - outOffset));
+        return outSize != 0U;
+    }
+
     // Fills the missing blocks of [offset, offset + size) through a second
     // stream of the same file. The card read runs without the cache lock (a
     // reader of cached blocks on another thread is not held up); the lock is
@@ -999,7 +1022,8 @@ struct CtrRomFsBlockCache {
     bool ReadWithSink(uint64_t offset, size_t size, Sink&& sink,
                       bool* openedStream = nullptr,
                       bool* sinkFailed = nullptr,
-                      bool* hitDisk = nullptr) {
+                      bool* hitDisk = nullptr,
+                      bool skipSyncReadAhead = false) {
         if (openedStream != nullptr) {
             *openedStream = false;
         }
@@ -1127,20 +1151,22 @@ struct CtrRomFsBlockCache {
                        !BlockIndexToSlot.contains(blockIndex + runCount)) {
                     ++runCount;
                 }
-                while (runCount < kMinMissReadBlocks &&
-                       runCount < kMaxCoalescedBlocks &&
-                       (blockIndex + runCount) < totalFileBlocks &&
-                       !BlockIndexToSlot.contains(blockIndex + runCount)) {
-                    ++runCount;
-                }
-                if (isSequential && (blockIndex + runCount) > lastBlock) {
-                    size_t readAhead = 0U;
-                    while (readAhead < kMaxReadAheadBlocks &&
+                if (!skipSyncReadAhead) {
+                    while (runCount < kMinMissReadBlocks &&
                            runCount < kMaxCoalescedBlocks &&
                            (blockIndex + runCount) < totalFileBlocks &&
                            !BlockIndexToSlot.contains(blockIndex + runCount)) {
                         ++runCount;
-                        ++readAhead;
+                    }
+                    if (isSequential && (blockIndex + runCount) > lastBlock) {
+                        size_t readAhead = 0U;
+                        while (readAhead < kMaxReadAheadBlocks &&
+                               runCount < kMaxCoalescedBlocks &&
+                               (blockIndex + runCount) < totalFileBlocks &&
+                               !BlockIndexToSlot.contains(blockIndex + runCount)) {
+                            ++runCount;
+                            ++readAhead;
+                        }
                     }
                 }
             }
