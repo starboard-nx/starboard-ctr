@@ -1009,6 +1009,13 @@ struct SharedCameraState {
 };
 static_assert(sizeof(SharedCameraState) == 4U + sizeof(Vec3) + 4U * kMaxPorts + 4U + 4U + sizeof(Vec3), "no padding");
 
+struct CameraJitterStats {
+    uint64_t Steps = 0U;
+    uint64_t JitterFlips = 0U;  // back-and-forth direction reversals (>3 units)
+    uint64_t JumpEvents = 0U;   // single-step eye snaps (>120 units)
+    float MaxStepDelta = 0.0F;
+};
+
 class SharedCamera {
   public:
     explicit SharedCamera(FramingParams params = {}) : mParams(params) {}
@@ -1020,6 +1027,19 @@ class SharedCamera {
         mStarted = false;
         mExtraVel = 0.0F;
         mOffsetVel = {};
+        mHasPrevOutput = false;
+        mHasPrevDelta = false;
+        mPrevOutputEye = {};
+        mPrevEyeDelta = {};
+    }
+
+    [[nodiscard]] const CameraJitterStats& JitterStats() const noexcept { return mJitterStats; }
+    void ResetJitterStats() noexcept {
+        mJitterStats = {};
+        mHasPrevOutput = false;
+        mHasPrevDelta = false;
+        mPrevOutputEye = {};
+        mPrevEyeDelta = {};
     }
 
     [[nodiscard]] SharedCameraState SaveState() const noexcept {
@@ -1034,6 +1054,10 @@ class SharedCamera {
         mStarted = s.Started;
         mExtraVel = s.ExtraVel;
         mOffsetVel = s.OffsetVel;
+        mHasPrevOutput = false;
+        mHasPrevDelta = false;
+        mPrevOutputEye = {};
+        mPrevEyeDelta = {};
     }
 
     // Shift stored offset when the underlying anchor player teleports (e.g. P1 popping
@@ -1113,6 +1137,29 @@ class SharedCamera {
         out.Pose.Eye = out.Pose.Target - viewDir * (gameDist + mExtra);
         out.View = BuildLookAt(out.Pose.Eye, out.Pose.Target, out.Pose.Up);
 
+        ++mJitterStats.Steps;
+        if (mHasPrevOutput) {
+            const Vec3 eyeDelta = out.Pose.Eye - mPrevOutputEye;
+            const float dist = Length(eyeDelta);
+            if (dist > mJitterStats.MaxStepDelta) {
+                mJitterStats.MaxStepDelta = dist;
+            }
+            if (dist > 120.0F) {
+                ++mJitterStats.JumpEvents;
+            }
+            if (mHasPrevDelta) {
+                const float prevDist = Length(mPrevEyeDelta);
+                if (dist > 3.0F && prevDist > 3.0F &&
+                    Dot(eyeDelta, mPrevEyeDelta) < -0.5F * dist * prevDist) {
+                    ++mJitterStats.JitterFlips;
+                }
+            }
+            mPrevEyeDelta = eyeDelta;
+            mHasPrevDelta = true;
+        }
+        mPrevOutputEye = out.Pose.Eye;
+        mHasPrevOutput = true;
+
         for (std::size_t i = 0; i < n; ++i) {
             if (!targets[i].Active) {
                 mOffscreen[i] = 0.0F;
@@ -1160,6 +1207,11 @@ class SharedCamera {
     bool mStarted = false;
     float mExtraVel = 0.0F;
     Vec3 mOffsetVel{};
+    CameraJitterStats mJitterStats{};
+    bool mHasPrevOutput = false;
+    bool mHasPrevDelta = false;
+    Vec3 mPrevOutputEye{};
+    Vec3 mPrevEyeDelta{};
 };
 
 // ---------------------------------------------------------------------------

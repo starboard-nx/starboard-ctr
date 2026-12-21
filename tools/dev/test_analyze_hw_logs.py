@@ -76,6 +76,31 @@ class AnalyzeHwLogsTest(unittest.TestCase):
             self.assertEqual(rep["perf"]["drs_enabled"], 1)
             self.assertAlmostEqual(rep["perf"]["gpu_max_ms"], 5.0)
 
+    def test_locked_60_visual_and_coop_jitter_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            (logs / "perf.txt").write_text(
+                "host_frames=150 fps=60.0 step_frames=0 repeats=150 hold_2=0 repeat_fallbacks=0 interp_dropped=0 discontinuities=0 superseded_frames=0 late_steps=0\n"
+                "host_frames=300 fps=60.0 step_frames=75 transitions=75 repeats=4 hold_2=3 repeat_fallbacks=2 interp_dropped=1 discontinuities=5 unmatched_no_camera=2 superseded_frames=1 late_steps=2 unmatched_cur=4.5\n"
+            )
+            (logs / "coop_probe.log").write_text(
+                "COOP_PROBE f=120 p1=00000001 p2=00000002 st=2 sf=0 cf=0 cmax=145.5 cjmp=2 cjit=6\n"
+            )
+            rep = triage.analyze_logs_dir(logs)
+            vj = rep["perf"]["visual_jitter"]
+            # Paused window (step_frames=0) repeats=150 must NOT inflate gameplay_repeats.
+            self.assertEqual(vj["gameplay_repeats"], 4)
+            self.assertEqual(vj["hold_2p"], 3)
+            self.assertEqual(vj["repeat_fallbacks"], 2)
+            self.assertEqual(vj["discontinuities"], 5)
+            self.assertAlmostEqual(vj["max_unmatched_cur"], 4.5)
+            self.assertEqual(rep["coop_probe"]["cam_jump_events"], 2)
+            self.assertEqual(rep["coop_probe"]["cam_jitter_flips"], 6)
+            text = triage.format_report(rep)
+            self.assertIn("Visual / Interpolation / Cadence Jitter", text)
+            self.assertIn("jitter_flips=6", text)
+
 
 if __name__ == "__main__":
     unittest.main()

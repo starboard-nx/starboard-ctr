@@ -860,6 +860,42 @@ void TestSharedCameraDeterminism() {
     }
 }
 
+void TestSharedCameraJitterTelemetry() {
+    SharedCamera cam;
+    CameraPose g = GameCamera();
+    std::array<CoopTarget, 2> t{};
+    t[0].Active = true;
+    t[1].Active = true;
+    // Smooth continuous walking produces zero jumps and zero reversal flips.
+    for (int i = 0; i < 60; ++i) {
+        const float x = static_cast<float>(i) * 0.5F;
+        g.Target.x = x;
+        g.Eye.x = x;
+        t[0].Position = {x, 0.0F, 0.0F};
+        t[1].Position = {x + 8.0F, 0.0F, 0.0F};
+        (void)cam.Update(1.0F / 30.0F, g, t);
+    }
+    CHECK(cam.JitterStats().JumpEvents == 0U);
+    CHECK(cam.JitterStats().JitterFlips == 0U);
+
+    // Sudden unshifted camera teleport triggers JumpEvents.
+    g.Target.x += 200.0F;
+    g.Eye.x += 200.0F;
+    (void)cam.Update(1.0F / 30.0F, g, t);
+    CHECK(cam.JitterStats().JumpEvents >= 1U);
+    CHECK(cam.JitterStats().MaxStepDelta > 120.0F);
+
+    // Back-and-forth game-camera oscillation triggers JitterFlips.
+    cam.ResetJitterStats();
+    for (int i = 0; i < 10; ++i) {
+        const float offset = (i % 2 == 0) ? 0.0F : 12.0F;
+        g.Target.x = offset;
+        g.Eye.x = offset;
+        (void)cam.Update(1.0F / 30.0F, g, t);
+    }
+    CHECK(cam.JitterStats().JitterFlips >= 4U);
+}
+
 // ---------------------------------------------------------------- checksums
 uint64_t Fnv(std::string_view s) {
     Fnv1a64 h;
@@ -1094,6 +1130,7 @@ int main() {
         {"shared camera, rescue", TestSharedCameraRescue},
         {"shared camera, equal anchor shift", TestSharedCameraEqualAndAnchorShift},
         {"shared camera, determinism", TestSharedCameraDeterminism},
+        {"shared camera, jitter telemetry", TestSharedCameraJitterTelemetry},
         {"checksums and desync monitor", TestChecksums},
         {"input ring window", TestInputRingWindow},
         {"packet validation", TestPacketValidation},

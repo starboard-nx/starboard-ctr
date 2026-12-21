@@ -81,6 +81,21 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
     max_plan_w = 0.0
     max_perf_w = 0.0
     drs_scales: list[float] = []
+    # Locked-60 visual / interpolation / cadence jitter accumulators.
+    jitter_totals = {
+        "gameplay_repeats": 0,
+        "hold_2p": 0,
+        "repeat_fallbacks": 0,
+        "interp_dropped": 0,
+        "interp_reduced": 0,
+        "discontinuities": 0,
+        "unmatched_no_camera": 0,
+        "superseded_frames": 0,
+        "late_steps": 0,
+        "cadence_switches": 0,
+    }
+    max_unmatched_cur = 0.0
+    worst_jitter_windows: list[dict[str, Any]] = []
 
     for row in perf_rows:
         hf = as_int(row, "host_frames")
@@ -101,6 +116,56 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
         perf_w = as_float(row, "perf_writer_ms")
         max_plan_w = max(max_plan_w, plan_w)
         max_perf_w = max(max_perf_w, perf_w)
+
+        step_frames = as_int(row, "step_frames")
+        other_frames = as_int(row, "other_frames")
+        transitions = as_int(row, "transitions")
+        active_gameplay = step_frames > 0 or transitions > 0
+        # Subtract intentional paused-menu reused scanouts (other_frames) so
+        # only genuine unexpected duplicate-frame repeats in gameplay count.
+        w_repeats = max(0, as_int(row, "repeats") - other_frames) if active_gameplay else 0
+        w_hold_2p = as_int(row, "hold_2") + as_int(row, "hold_3") + as_int(row, "hold_4p")
+        w_rfb = as_int(row, "repeat_fallbacks")
+        w_idrop = as_int(row, "interp_dropped")
+        w_ired = as_int(row, "interp_reduced")
+        w_disc = as_int(row, "discontinuities")
+        w_nocam = as_int(row, "unmatched_no_camera")
+        w_sup = as_int(row, "superseded_frames")
+        w_late_st = as_int(row, "late_steps")
+        w_csw = as_int(row, "cadence_switches")
+        w_unm_cur = as_float(row, "unmatched_cur") if transitions > 0 else 0.0
+        max_unmatched_cur = max(max_unmatched_cur, w_unm_cur)
+
+        jitter_totals["gameplay_repeats"] += w_repeats
+        jitter_totals["hold_2p"] += w_hold_2p
+        jitter_totals["repeat_fallbacks"] += w_rfb
+        jitter_totals["interp_dropped"] += w_idrop
+        jitter_totals["interp_reduced"] += w_ired
+        jitter_totals["discontinuities"] += w_disc
+        jitter_totals["unmatched_no_camera"] += w_nocam
+        jitter_totals["superseded_frames"] += w_sup
+        jitter_totals["late_steps"] += w_late_st
+        jitter_totals["cadence_switches"] += w_csw
+
+        jscore = (
+            w_hold_2p * 4 + w_rfb * 4 + w_idrop * 4 + w_disc * 3 +
+            w_repeats * 2 + w_sup * 3 + w_late_st * 2 + w_nocam * 2 + w_ired
+        )
+        if jscore > 0:
+            worst_jitter_windows.append({
+                "hf": hf,
+                "score": jscore,
+                "repeats": w_repeats,
+                "hold_2p": w_hold_2p,
+                "repeat_fallbacks": w_rfb,
+                "interp_dropped": w_idrop,
+                "discontinuities": w_disc,
+                "unmatched_no_camera": w_nocam,
+                "superseded_frames": w_sup,
+                "late_steps": w_late_st,
+                "unmatched_cur": round(w_unm_cur, 2),
+                "fps": as_float(row, "fps"),
+            })
 
         dk = dk_by_hf.get(hf, {})
         gmax = as_float(dk, "gpu_max_ms")
@@ -133,6 +198,7 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
             })
 
     worst_windows.sort(key=lambda w: (w["score"], w["gpu_max_ms"]), reverse=True)
+    worst_jitter_windows.sort(key=lambda w: (w["score"], w["hold_2p"]), reverse=True)
     return {
         "present": True,
         "windows": len(perf_rows),
@@ -159,6 +225,11 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
         "total_tail_late": total_tail_late,
         "max_plan_worker_ms": round(max_plan_w, 2),
         "max_perf_writer_ms": round(max_perf_w, 2),
+        "visual_jitter": {
+            **jitter_totals,
+            "max_unmatched_cur": round(max_unmatched_cur, 2),
+            "worst_windows": worst_jitter_windows,
+        },
         "worst_windows": worst_windows,
     }
 
@@ -375,6 +446,39 @@ def parse_deko3d(path: pathlib.Path) -> dict[str, Any]:
     return res
 
 
+def parse_coop_probe(logs_dir: pathlib.Path) -> dict[str, Any]:
+    candidates = [
+        logs_dir / "coop_probe.log",
+        logs_dir / "sm3dl_native_game.log",
+        logs_dir.parent / "ryujinx.log",
+    ]
+    probe_lines: list[str] = []
+    source = ""
+    for p in candidates:
+        if not p.is_file():
+            continue
+        for line in p.read_text(errors="replace").splitlines():
+            idx = line.find("COOP_PROBE ")
+            if idx >= 0:
+                probe_lines.append(line[idx:])
+        if probe_lines:
+            source = str(p)
+            break
+    if not probe_lines:
+        return {"present": False}
+    last = parse_kv_line(probe_lines[-1])
+    return {
+        "present": True,
+        "source": source,
+        "samples": len(probe_lines),
+        "cam_max_step_delta": as_float(last, "cmax"),
+        "cam_jump_events": as_int(last, "cjmp"),
+        "cam_jitter_flips": as_int(last, "cjit"),
+        "scope_faults": as_int(last, "sf"),
+        "chain_faults": as_int(last, "cf"),
+    }
+
+
 def analyze_logs_dir(logs_dir: pathlib.Path) -> dict[str, Any]:
     if (logs_dir / "logs").is_dir() and not (logs_dir / "perf.txt").is_file():
         logs_dir = logs_dir / "logs"
@@ -384,6 +488,7 @@ def analyze_logs_dir(logs_dir: pathlib.Path) -> dict[str, Any]:
         "hitches": parse_hitches(logs_dir / "hitches.txt"),
         "spikes": parse_spikes(logs_dir / "spikes.txt"),
         "deko3d": parse_deko3d(logs_dir / "deko3d.txt"),
+        "coop_probe": parse_coop_probe(logs_dir),
     }
 
 
@@ -460,6 +565,38 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
                 f"  hf={w['hf']:6d} +m17={w['dm17']:2d} +m20={w['dm20']:2d} +m25={w['dm25']:2d} "
                 f"fps={w['fps']:5.2f} gpu={w['gpu_avg_ms']:5.2f}/{w['gpu_max_ms']:5.2f}ms "
                 f"late_sc={w['late_sc']:3d} tail_late={w['tail_late']:3d} rt={w['rt_ms']:4.2f} plan_w={w['plan_w_ms']:4.2f} drs={w['drs']:.2f}"
+            )
+
+    vj = p.get("visual_jitter") if p.get("present") else None
+    cp = report.get("coop_probe") or {}
+    if vj and (
+        vj["hold_2p"] or vj["gameplay_repeats"] or vj["repeat_fallbacks"] or
+        vj["interp_dropped"] or vj["discontinuities"] or vj["superseded_frames"] or
+        vj["late_steps"] or vj["unmatched_no_camera"] or cp.get("present")
+    ):
+        lines.append(
+            "--- Visual / Interpolation / Cadence Jitter (locked-60 judder check) ---"
+        )
+        lines.append(
+            f"  totals: hold_2p={vj['hold_2p']} gp_repeats={vj['gameplay_repeats']} "
+            f"repeat_fb={vj['repeat_fallbacks']} interp_drop={vj['interp_dropped']} "
+            f"interp_red={vj['interp_reduced']} disc={vj['discontinuities']} "
+            f"unm_nocam={vj['unmatched_no_camera']} sup={vj['superseded_frames']} "
+            f"late_st={vj['late_steps']} cad_sw={vj['cadence_switches']} "
+            f"max_unm_cur={vj['max_unmatched_cur']:.2f}"
+        )
+        if cp.get("present"):
+            lines.append(
+                f"  coop_cam: samples={cp['samples']} max_step={cp['cam_max_step_delta']:.1f} "
+                f"jumps={cp['cam_jump_events']} jitter_flips={cp['cam_jitter_flips']} "
+                f"sf={cp['scope_faults']} cf={cp['chain_faults']}"
+            )
+        for jw in vj["worst_windows"][:top_n]:
+            lines.append(
+                f"  hf={jw['hf']:6d} fps={jw['fps']:5.2f} hold2p={jw['hold_2p']:3d} "
+                f"rep={jw['repeats']:3d} rfb={jw['repeat_fallbacks']:2d} drop={jw['interp_dropped']:2d} "
+                f"disc={jw['discontinuities']:2d} sup={jw['superseded_frames']:2d} "
+                f"late_st={jw['late_steps']:2d} unm_cur={jw['unmatched_cur']:.2f}"
             )
     return "\n".join(lines)
 
