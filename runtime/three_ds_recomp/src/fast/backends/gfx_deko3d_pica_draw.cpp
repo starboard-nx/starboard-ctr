@@ -292,6 +292,7 @@ void GfxRenderingAPIDeko3d::FlushPicaInvalidations() {
     const bool beginFrame = mResources.TakeBeginFrameInvalidate();
     const bool descWritten = mResources.TakeDescriptorWritten();
     const bool imageUploaded = mResources.TakeImageUploaded();
+    const bool geometryUploaded = mResources.TakeGeometryUploaded();
     if (!mLeanBarriers) {
         if (beginFrame || descWritten || imageUploaded) {
             mode = mImageBarrierMode;
@@ -308,6 +309,9 @@ void GfxRenderingAPIDeko3d::FlushPicaInvalidations() {
             mode = mImageBarrierMode;
             flags |= mImageBarrierFlags;
         }
+    }
+    if (geometryUploaded) {
+        flags |= DkInvalidateFlags_L2Cache;
     }
     if (mShaders.TakeCodeWritten()) {
         flags |= DkInvalidateFlags_Shader;

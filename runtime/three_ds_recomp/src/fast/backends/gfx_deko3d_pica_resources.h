@@ -227,7 +227,7 @@ class PicaResources {
 
     bool Init(Device& device);
     void Shutdown() noexcept;
-    void ClearGeometryCache() noexcept;
+    void ClearGeometryCache(bool keepWarmSlab = true) noexcept;
 
     // After Device::BeginFrame: binds the descriptor arrays for the frame's
     // commands and releases what the policy no longer keeps.
@@ -249,7 +249,7 @@ class PicaResources {
     // Separated invalidations so steady-state frames without copy-engine image
     // uploads never stall command-list prefetch behind DkBarrier_Full.
     [[nodiscard]] bool HasPendingInvalidation() const noexcept {
-        return mBeginFrameInvalidate || mImageUploaded || mDescriptorWritten;
+        return mBeginFrameInvalidate || mImageUploaded || mDescriptorWritten || mGeometryUploaded;
     }
     bool TakeBeginFrameInvalidate() noexcept {
         const bool pending = mBeginFrameInvalidate;
@@ -264,6 +264,11 @@ class PicaResources {
     bool TakeDescriptorWritten() noexcept {
         const bool pending = mDescriptorWritten;
         mDescriptorWritten = false;
+        return pending;
+    }
+    bool TakeGeometryUploaded() noexcept {
+        const bool pending = mGeometryUploaded;
+        mGeometryUploaded = false;
         return pending;
     }
 
@@ -593,6 +598,7 @@ class PicaResources {
     bool mBeginFrameInvalidate = false;
     bool mImageUploaded = false;
     bool mDescriptorWritten = false;
+    bool mGeometryUploaded = false;
     bool mFallbacksUploaded = false;
     PicaUniformDedupCache<64U, 1664U> mLastVertexUniforms;
     PicaUniformDedupCache<64U, 2560U, 6144U> mLastFragmentUniforms;

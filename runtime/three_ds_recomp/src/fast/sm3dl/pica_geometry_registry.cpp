@@ -53,22 +53,22 @@ template <typename Value> inline void HashValue(uint64_t& hash, const Value& val
     }
 }
 
-bool AlignPayload(std::vector<uint8_t>& payload, size_t alignment, uint64_t& offset) {
-    if (alignment == 0U || payload.size() > std::numeric_limits<size_t>::max() - (alignment - 1U)) {
+bool AlignCursor(size_t& cursor, size_t alignment, uint64_t& offset) noexcept {
+    if (alignment == 0U || cursor > std::numeric_limits<size_t>::max() - (alignment - 1U)) {
         return false;
     }
-    const size_t aligned = (payload.size() + alignment - 1U) & ~(alignment - 1U);
-    payload.resize(aligned);
+    const size_t aligned = (cursor + alignment - 1U) & ~(alignment - 1U);
+    cursor = aligned;
     offset = aligned;
     return true;
 }
 
-bool AppendPayload(std::vector<uint8_t>& payload, std::span<const uint8_t> bytes, size_t alignment, uint64_t& offset) {
-    if (!AlignPayload(payload, alignment, offset) ||
-        bytes.size() > std::numeric_limits<size_t>::max() - payload.size()) {
+bool AdvanceCursor(size_t& cursor, size_t bytes, size_t alignment, uint64_t& offset) noexcept {
+    if (!AlignCursor(cursor, alignment, offset) ||
+        bytes > std::numeric_limits<size_t>::max() - cursor) {
         return false;
     }
-    payload.insert(payload.end(), bytes.begin(), bytes.end());
+    cursor += bytes;
     return true;
 }
 
@@ -104,28 +104,30 @@ bool BuildPreparedGeometry(const PicaGeometryRequest& request, uint64_t structur
     prepared.LastUsedFrame = request.FrameId;
     prepared.Indexed = request.Indexed;
     prepared.VertexOrIndexCount = request.VertexCount;
+
+    size_t totalBytes = 0U;
     prepared.SourceBindings.reserve(request.VertexStreams.size());
     for (const auto& stream : request.VertexStreams) {
         if (stream.Binding.ByteStride == 0U || stream.Bytes.empty()) {
             return false;
         }
-        uint64_t offset = 0;
-        if (!AppendPayload(prepared.Payload, stream.Bytes, 16U, offset)) {
+        uint64_t offset = 0U;
+        if (!AdvanceCursor(totalBytes, stream.Bytes.size(), 16U, offset)) {
             return false;
         }
         prepared.SourceBindings.push_back(
             { stream.Binding.Binding, offset, stream.Bytes.size(), stream.Binding.ByteStride });
     }
 
+    std::vector<PicaNriPackedVertexStream> packedStreams;
     if (request.BuildPackedStreams) {
-        std::vector<PicaNriPackedVertexStream> packedStreams;
         prepared.PackedValid = BuildPicaNriPackedVertexStreams(request.VertexStreams, request.VertexAttributes,
                                                                packedStreams, &prepared.PackedError);
         if (prepared.PackedValid) {
             prepared.PackedBindings.reserve(packedStreams.size());
             for (const auto& stream : packedStreams) {
-                uint64_t offset = 0;
-                if (!AppendPayload(prepared.Payload, stream.Bytes, 16U, offset)) {
+                uint64_t offset = 0U;
+                if (!AdvanceCursor(totalBytes, stream.Bytes.size(), 16U, offset)) {
                     return false;
                 }
                 prepared.PackedBindings.push_back({ stream.Binding, offset, stream.Bytes.size(), stream.ByteStride });
@@ -134,38 +136,70 @@ bool BuildPreparedGeometry(const PicaGeometryRequest& request, uint64_t structur
     }
 
     if (!request.Indexed) {
-        return request.VertexCount != 0U;
-    }
-    const size_t indexSize = request.IndicesAre16Bit ? 2U : 1U;
-    if (request.IndexBytes.empty() || request.IndexBytes.size() % indexSize != 0U) {
-        return false;
-    }
-    if (!AlignPayload(prepared.Payload, 4U, prepared.IndexOffset)) {
-        return false;
-    }
-    if (request.IndicesAre16Bit) {
-        if (request.IndexBytes.size() > std::numeric_limits<size_t>::max() - prepared.Payload.size()) {
+        if (request.VertexCount == 0U) {
             return false;
         }
-        prepared.Payload.insert(prepared.Payload.end(), request.IndexBytes.begin(), request.IndexBytes.end());
     } else {
-        if (request.IndexBytes.size() >
-            (std::numeric_limits<size_t>::max() - prepared.Payload.size()) / sizeof(uint16_t)) {
+        const size_t indexSize = request.IndicesAre16Bit ? 2U : 1U;
+        if (request.IndexBytes.empty() || request.IndexBytes.size() % indexSize != 0U) {
             return false;
         }
-        const size_t byteOffset = prepared.Payload.size();
-        prepared.Payload.resize(byteOffset + request.IndexBytes.size() * sizeof(uint16_t));
-        for (size_t index = 0; index < request.IndexBytes.size(); ++index) {
-            const uint16_t expanded = request.IndexBytes[index];
-            std::memcpy(prepared.Payload.data() + byteOffset + index * sizeof(uint16_t), &expanded, sizeof(expanded));
+        if (!AlignCursor(totalBytes, 4U, prepared.IndexOffset)) {
+            return false;
+        }
+        if (request.IndicesAre16Bit) {
+            if (request.IndexBytes.size() > std::numeric_limits<size_t>::max() - totalBytes) {
+                return false;
+            }
+            totalBytes += request.IndexBytes.size();
+        } else {
+            if (request.IndexBytes.size() >
+                (std::numeric_limits<size_t>::max() - totalBytes) / sizeof(uint16_t)) {
+                return false;
+            }
+            totalBytes += request.IndexBytes.size() * sizeof(uint16_t);
+        }
+        const size_t indexCount = request.IndexBytes.size() / indexSize;
+        if (indexCount == 0U || indexCount > std::numeric_limits<uint32_t>::max()) {
+            return false;
+        }
+        prepared.VertexOrIndexCount = static_cast<uint32_t>(indexCount);
+    }
+
+    prepared.PayloadBytes = totalBytes;
+    if (request.SkipPayload && !request.BuildPackedStreams) {
+        return true;
+    }
+
+    // Single exact-sized allocation eliminates incremental vector reallocations
+    // across multi-stream meshes during region-crossing upload bursts.
+    prepared.Payload.resize(totalBytes);
+    uint8_t* const dst = prepared.Payload.data();
+    for (size_t i = 0U; i < request.VertexStreams.size(); ++i) {
+        const auto& bytes = request.VertexStreams[i].Bytes;
+        std::memcpy(dst + prepared.SourceBindings[i].Offset, bytes.data(), bytes.size());
+    }
+    if (request.BuildPackedStreams && prepared.PackedValid) {
+        for (size_t i = 0U; i < packedStreams.size(); ++i) {
+            const auto& bytes = packedStreams[i].Bytes;
+            if (!bytes.empty()) {
+                std::memcpy(dst + prepared.PackedBindings[i].Offset, bytes.data(), bytes.size());
+            }
         }
     }
-    const size_t indexCount = request.IndexBytes.size() / indexSize;
-    if (indexCount > std::numeric_limits<uint32_t>::max()) {
-        return false;
+    if (request.Indexed) {
+        if (request.IndicesAre16Bit) {
+            std::memcpy(dst + prepared.IndexOffset, request.IndexBytes.data(), request.IndexBytes.size());
+        } else {
+            auto* dstIndices = reinterpret_cast<uint16_t*>(dst + prepared.IndexOffset);
+            const uint8_t* srcIndices = request.IndexBytes.data();
+            const size_t count = request.IndexBytes.size();
+            for (size_t index = 0U; index < count; ++index) {
+                dstIndices[index] = srcIndices[index];
+            }
+        }
     }
-    prepared.VertexOrIndexCount = static_cast<uint32_t>(indexCount);
-    return prepared.VertexOrIndexCount != 0U;
+    return true;
 }
 
 } // namespace

@@ -261,4 +261,50 @@ TEST(Sm3dlPicaGeometryRegistry, ReleasePayloadFreesCpuBytesWhilePreservingMetada
     EXPECT_TRUE(registry.TouchHit(300U, 1U, 200U));
 }
 
+TEST(Sm3dlPicaGeometryRegistry, SkipPayloadMatchesFullLayoutWithoutHeapAllocation) {
+    const std::array<float, 6> posValues{ 0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F };
+    const std::array<uint8_t, 5> colorValues{ 10U, 20U, 30U, 40U, 50U };
+    const auto posBytes =
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(posValues.data()), sizeof(posValues));
+    const auto colorBytes = std::span<const uint8_t>(colorValues.data(), colorValues.size());
+    const std::array<uint8_t, 3> indices{ 0U, 1U, 2U };
+    const std::array<Fast::Sm3dl::PicaNriSourceVertexStream, 2> streams{ {
+        { { 0U, 3U * sizeof(float), false }, posBytes },
+        { { 1U, 1U, false }, colorBytes },
+    } };
+    const std::array<Fast::Sm3dl::PicaNriSourceVertexAttribute, 2> attributes{ {
+        { 0U, 0U, Fast::Sm3dl::PicaNriVertexScalar::Float, 3U, 0U },
+        { 1U, 1U, Fast::Sm3dl::PicaNriVertexScalar::UnsignedByte, 1U, 0U },
+    } };
+
+    Fast::Sm3dl::PicaGeometryRegistry fullReg;
+    auto fullReq = BuildRequest(77U, 1U, indices, streams, attributes);
+    fullReq.BuildPackedStreams = false;
+    fullReq.SkipPayload = false;
+    const auto fullRes = fullReg.Resolve(fullReq);
+    ASSERT_NE(fullRes.Geometry, nullptr);
+    EXPECT_EQ(fullRes.Geometry->PayloadBytes, fullRes.Geometry->Payload.size());
+    EXPECT_GT(fullRes.Geometry->PayloadBytes, 0U);
+
+    Fast::Sm3dl::PicaGeometryRegistry skipReg;
+    auto skipReq = fullReq;
+    skipReq.SkipPayload = true;
+    const auto skipRes = skipReg.Resolve(skipReq);
+    ASSERT_NE(skipRes.Geometry, nullptr);
+    EXPECT_TRUE(skipRes.Geometry->Payload.empty());
+    EXPECT_EQ(skipRes.Geometry->Payload.capacity(), 0U);
+    EXPECT_EQ(skipRes.Geometry->PayloadBytes, fullRes.Geometry->PayloadBytes);
+    EXPECT_EQ(skipRes.Geometry->IndexOffset, fullRes.Geometry->IndexOffset);
+    EXPECT_EQ(skipRes.Geometry->VertexOrIndexCount, fullRes.Geometry->VertexOrIndexCount);
+    ASSERT_EQ(skipRes.Geometry->SourceBindings.size(), fullRes.Geometry->SourceBindings.size());
+    for (size_t i = 0U; i < skipRes.Geometry->SourceBindings.size(); ++i) {
+        EXPECT_EQ(skipRes.Geometry->SourceBindings[i].Binding, fullRes.Geometry->SourceBindings[i].Binding);
+        EXPECT_EQ(skipRes.Geometry->SourceBindings[i].Offset, fullRes.Geometry->SourceBindings[i].Offset);
+        EXPECT_EQ(skipRes.Geometry->SourceBindings[i].Size, fullRes.Geometry->SourceBindings[i].Size);
+        EXPECT_EQ(skipRes.Geometry->SourceBindings[i].Stride, fullRes.Geometry->SourceBindings[i].Stride);
+    }
+    EXPECT_EQ(skipRes.Geometry->StructuralSignature, fullRes.Geometry->StructuralSignature);
+    EXPECT_TRUE(skipReg.TouchHit(77U, 1U, 8U));
+}
+
 } // namespace

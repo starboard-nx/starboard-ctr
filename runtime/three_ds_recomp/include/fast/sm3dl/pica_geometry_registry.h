@@ -24,6 +24,7 @@ struct PicaPreparedGeometry {
     uint64_t StructuralSignature = 0;
     uint64_t LastUsedFrame = 0;
     std::vector<uint8_t> Payload;
+    size_t PayloadBytes = 0;
     std::vector<PicaPreparedGeometryBinding> SourceBindings;
     std::vector<PicaPreparedGeometryBinding> PackedBindings;
     uint64_t IndexOffset = 0;
@@ -45,6 +46,10 @@ struct PicaGeometryRequest {
     bool IndicesAre16Bit = false;
     uint32_t VertexCount = 0;
     bool BuildPackedStreams = true;
+    // When true and BuildPackedStreams is false, computes all binding offsets
+    // and PayloadBytes without allocating or copying into prepared.Payload so
+    // callers (e.g. deko3d) can stream vertex/index bytes directly into VRAM.
+    bool SkipPayload = false;
 };
 
 struct PicaGeometryRegistryStats {
