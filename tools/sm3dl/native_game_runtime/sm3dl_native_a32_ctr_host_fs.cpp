@@ -1,6 +1,6 @@
 // CTR host services: the fs:USER session and RomFS files.
 #include "sm3dl_native_a32_ctr_host_internal.h"
-#include "sm3dl_hitch_recorder.h"
+#include "starboard_hitch_counters.h"
 #include "sm3dl_native_a32_ctr_system_archives.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "starboard_mii_bridge.h"

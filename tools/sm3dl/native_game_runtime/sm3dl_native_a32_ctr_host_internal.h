@@ -5,7 +5,7 @@
 #include "sm3dl_native_a32_ctr_host.h"
 #include "ctr_frame_boundary.h"
 #include "sm3dl_cpu_phase_probe.h"
-#include "sm3dl_hitch_recorder.h"
+#include "starboard_hitch_counters.h"
 
 #if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
 #include "sm3dl_native_pica_frontend.h"

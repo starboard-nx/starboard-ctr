@@ -865,6 +865,22 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
     // The game never steps more often than 30 times a second.
     const auto &hitchFileReads = Sm3dlNativeGame::GetHitchFileReadCounters();
     const auto planConsumer = picaPlanBuilder.ConsumerSnapshot();
+    double frameGxWorkMs = 0.0;
+    if (gxWorkerStorage.has_value() && gxWorkerStorage->Enabled()) {
+      const uint64_t curGxNs = gxWorkerStorage->Stats().WorkNanoseconds;
+      const uint64_t prevGxNs = hitchPrevGxWorkNs.exchange(curGxNs, std::memory_order_relaxed);
+      if (curGxNs > prevGxNs) {
+        frameGxWorkMs = static_cast<double>(curGxNs - prevGxNs) / 1.0e6;
+      }
+    }
+    double frameCapMs = 0.0;
+    if (submissionQueueStorage.has_value()) {
+      const uint64_t curCapNs = submissionQueueStorage->Counters().Nanoseconds;
+      const uint64_t prevCapNs = hitchPrevCaptureNs.exchange(curCapNs, std::memory_order_relaxed);
+      if (curCapNs > prevCapNs) {
+        frameCapMs = static_cast<double>(curCapNs - prevCapNs) / 1.0e6;
+      }
+    }
     const Sm3dlNativeGame::HitchSample sample{hitchGuestMs,
                                               hitchGameBusyMs,
                                               gpu.TexturesCreated,
@@ -889,13 +905,23 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                                               planConsumer.LockWaitNanoseconds,
                                               planConsumer.Builds,
                                               Sm3dlNativeGame::GetSm3dlPicaShaderGenNanoseconds(),
-                                              gpu.ShaderCompileActive};
+                                              gpu.ShaderCompileActive,
+                                              frameGxWorkMs,
+                                              frameCapMs,
+                                              hitchLastUiOverlayMs.load(std::memory_order_relaxed),
+                                              spikeRenderWaitMs};
     if (auto line = hitchRecorder.Observe(now, hitchPresents, 1000.0 / rateHz, sample)) {
       (void)hitchWriter->Push(std::move(*line));
       for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)
         hitchCounts[cause].store(
             hitchRecorder.Count(static_cast<Sm3dlNativeGame::HitchCause>(cause)),
             std::memory_order_relaxed);
+    }
+    {
+      const auto &buckets = hitchRecorder.MicroBuckets();
+      for (size_t b = 0U; b < hitchMicroBuckets.size(); ++b) {
+        hitchMicroBuckets[b].store(buckets[b], std::memory_order_relaxed);
+      }
     }
     ++hitchPresents;
   }
@@ -1987,6 +2013,14 @@ bool NativeA32WindowSession::RunFrame() {
   }
   if (widescreenFilterStorage.has_value()) {
     widescreenFilterStorage->SetHudScale(hudScaleNow);
+    if (hudTuneWatcher.Active()) {
+      size_t applied = 0U;
+      if (hudTuneWatcher.PollReload(runFrameCount, titleProfile, &applied, 30U)) {
+        widescreenFilterStorage->ApplyProfileLayout(titleProfile);
+        std::fprintf(stderr, "STARBOARD_HUD_TUNE reloaded fields=%zu frame=%llu\n",
+                     applied, static_cast<unsigned long long>(runFrameCount));
+      }
+    }
   }
   std::vector<Sm3dlNativeGame::CtrButtonHint> buttonHints;
   bool hasVisibleButtonHints = false;
@@ -2433,6 +2467,7 @@ bool NativeA32WindowSession::RunFrame() {
   // hint stood alone on the white screen when the map came back from a
   // level), at the strength the lower screen's fade leaves, and through the
   // map's fade at a world change.
+  const auto uiOverlayStart = FastClockNow();
   if (guiFrameActive && hasVisibleButtonHints) {
     const auto &composer = *singleScreenComposerStorage;
     Sm3dlNativeGame::SettingsMenuRuntime::DrawButtonHints(
@@ -2461,6 +2496,9 @@ bool NativeA32WindowSession::RunFrame() {
     Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
                                                titleProfile.FpsCounterTopLeft);
   }
+  hitchLastUiOverlayMs.store(
+      guiFrameActive ? FastSecondsSince(uiOverlayStart) * 1000.0 : 0.0,
+      std::memory_order_relaxed);
   renderStream.Submit([&] {
     window.StartFrame();
     // The window's events are pumped here, on the render thread: an exit
@@ -4760,12 +4798,16 @@ bool NativeA32WindowSession::RunFrame() {
                                    static_cast<double>(pairs)
                              : 0.0)
              << " game_pair_p90_ms=" << gameP90;
-        // Late presentations by cause since the start (logs/hitches.txt).
+        // Late presentations by cause since the start (logs/hitches.txt) + micro-hitch buckets.
         for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)
           perf << " hitch_"
                << Sm3dlNativeGame::HitchCauseName(
                       static_cast<Sm3dlNativeGame::HitchCause>(cause))
                << '=' << hitchCounts[cause].load(std::memory_order_relaxed);
+        perf << " micro_17=" << hitchMicroBuckets[0].load(std::memory_order_relaxed)
+             << " micro_18_5=" << hitchMicroBuckets[1].load(std::memory_order_relaxed)
+             << " micro_20=" << hitchMicroBuckets[2].load(std::memory_order_relaxed)
+             << " micro_25=" << hitchMicroBuckets[3].load(std::memory_order_relaxed);
         // Frames that lost their vsync in this window (logs/spikes.txt):
         // refreshes lost, by the stage that went over budget.
         if (frameSpikesEnabled) {

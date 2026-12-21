@@ -7,9 +7,12 @@
 // while preserving zero hot-path overhead and 100% ABI compatibility
 // (SM3DL_TITLE_WHOLE_AOT_ABI_VERSION = 2, WriteObservationAbiVersion = 3).
 
-#include "ctr_title_profile.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_title_overlay.h"
+
+namespace Sm3dlNativeGame {
+struct CtrTitleProfile;
+}
 
 #include <array>
 #include <cstdint>
@@ -358,11 +361,22 @@ struct TitleCheatsProvider {
     const char* (*CurrentStageName)() noexcept = nullptr;
 };
 
+// Optional save-file layout for titles that embed 3DS CFSD Mii structs inside
+// their save archive so Starboard's Mii bridge can prewarm real 3D portraits.
+struct MiiSaveSlotLayout {
+    size_t Slot0Offset = 0U;
+    size_t SlotStride = 0U;
+    size_t SlotCount = 0U;
+
+    [[nodiscard]] constexpr bool Enabled() const noexcept {
+        return SlotCount > 0U && SlotStride > 0U;
+    }
+};
+
 struct TitleHooks {
     TitleIdentity Identity{};
     SettingsMenuTheme MenuTheme{};
-    Sm3dlNativeGame::CtrTitleProfile (*SelectProfile)(std::optional<uint64_t>) =
-        &Sm3dlNativeGame::SelectCtrTitleProfile;
+    Sm3dlNativeGame::CtrTitleProfile (*SelectProfile)(std::optional<uint64_t>) = nullptr;
     void (*InstallGraphicsDefaults)() = nullptr;
     // Opt in to SM3DL's built-in deko3d/settings grass source rules when
     // Identity.Slug != "sm3dl". Ignored when InstallGraphicsDefaults is set.
@@ -373,6 +387,8 @@ struct TitleHooks {
     bool UseNw4cViewMatrixUniforms = true;
     // Enable Switch -> 3DS Mii bridge refresh and Mii Picker support.
     bool ShowMiiSettings = true;
+    // Optional per-title save-file Mii slot layout (SlotCount == 0 disables save-slot scraping).
+    MiiSaveSlotLayout MiiSaveSlots{};
     // Show "Active Mii" and "Switch Mii Editor" rows in Settings -> System.
     // Off by default because titles using APT MiiSelector open the in-game Mii
     // Picker directly; titles that never invoke MiiSelector can opt in with true.

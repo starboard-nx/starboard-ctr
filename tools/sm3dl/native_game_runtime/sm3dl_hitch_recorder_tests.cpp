@@ -133,6 +133,28 @@ int main() {
     Require(!quiet.Observe(frame(1, 30)) && !quiet.Observe(frame(2, 5)) && !quiet.Observe(frame(3, 30)),
             "small frames are ignored");
   }
+  {
+    // Absolute threshold (config/hitch_threshold_ms) catches 60 Hz 17.2 ms micro-hitches
+    // and populates per-frame phase breakdown fields + micro-hitch buckets.
+    constexpr double kTarget60 = 1000.0 / 60.0;
+    HitchRecorder recorder;
+    recorder.SetThresholdMs(17.0);
+    HitchSample sample;
+    recorder.Observe(0.0, 0, kTarget60, sample);
+    Require(!recorder.Observe(0.0167, 1, kTarget60, sample), "16.7 ms is below 17.0 ms");
+    sample.GxWorkMs = 2.45;
+    sample.CaptureMs = 0.68;
+    sample.UiOverlayMs = 0.35;
+    sample.AcquireWaitMs = 0.22;
+    sample.StageName = "FieldLight_05";
+    auto line = recorder.Observe(0.0167 + 0.0173, 2, kTarget60, sample);
+    Require(line && line->find("dt_ms=17.3") != std::string::npos, "17.3 ms micro-hitch logged");
+    Require(line->find("gx_ms=2.45 cap_ms=0.68 ui_ms=0.35 acq_ms=0.22") != std::string::npos,
+            "per-frame phase breakdown logged");
+    Require(line->find("stage=FieldLight_05") != std::string::npos, "stage preserved after phases");
+    Require(recorder.MicroBuckets()[0] == 1U && recorder.MicroBuckets()[1] == 0U,
+            "micro-hitch >17.0ms bucket incremented");
+  }
   std::puts("hitch recorder: PASS");
   return 0;
 }

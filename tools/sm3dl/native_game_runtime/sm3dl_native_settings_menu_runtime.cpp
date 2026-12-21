@@ -1565,8 +1565,9 @@ std::vector<Row> MakeRows() {
         // crop for the corner picture has no use for the row: the corner
         // picture would sit over that map. The layout stays at the default.
         const auto& hooks = StarboardCtr::GetTitleHooks();
-        const auto styleProfile =
-            hooks.SelectProfile != nullptr ? hooks.SelectProfile(std::nullopt) : CtrTitleProfile{};
+        const auto styleProfile = hooks.SelectProfile != nullptr
+                                      ? hooks.SelectProfile(std::nullopt)
+                                      : SelectCtrTitleProfile(std::nullopt);
         const bool nativeHud = styleProfile.HasLowerHudRegions();
         const bool nativeMapOnly = hooks.NativeOverlay.Enabled() && !styleProfile.CornerMinimap.HasCrop();
         Row row;
@@ -2010,8 +2011,9 @@ std::vector<Row> MakeRows() {
     const bool native60 = titleHooks.Native60Hz;
     const bool hasRumble = !titleHooks.DspHaptics.empty();
     const bool showMii = titleHooks.ShowMiiSettings && titleHooks.ShowSystemMiiSettings;
-    const auto profile =
-        titleHooks.SelectProfile != nullptr ? titleHooks.SelectProfile(std::nullopt) : CtrTitleProfile{};
+    const auto profile = titleHooks.SelectProfile != nullptr
+                             ? titleHooks.SelectProfile(std::nullopt)
+                             : SelectCtrTitleProfile(std::nullopt);
     const bool singleScreen = profile.SingleScreen;
     const bool hasLowerHud = profile.HasLowerHudRegions();
     const bool hasHudOverlay = profile.HasLowerHudRegions() || profile.HasUpperHudRegions();
@@ -2376,8 +2378,12 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     std::vector<std::vector<ImWchar>> fallbackRanges;
     fallbackRanges.reserve(2U);
     auto& fonts = Get().Fonts;
-    fonts.Title = AddGameFont(*title, nullptr, "MarioFont32", pending, fallbackRanges);
-    fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr, "MessageFont18", pending, fallbackRanges);
+    fonts.Title = AddGameFont(*title, nullptr,
+                              titleFontName.empty() ? "GameTitleFont" : titleFontName.c_str(),
+                              pending, fallbackRanges);
+    fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr,
+                             textFontName.empty() ? "GameTextFont" : textFontName.c_str(),
+                             pending, fallbackRanges);
     AddSystemBodyFonts(fonts);
     if (!io.Fonts->Build()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font atlas build failed\n");

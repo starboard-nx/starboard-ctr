@@ -14,6 +14,7 @@
 // layout, what to draw, how navigation works) lives in the title's own
 // repository; this header is title-agnostic.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -482,6 +483,47 @@ struct TitleOverlayPixels {
     uint32_t Height = 0U;
     std::vector<uint8_t> Rgba8; // Width * Height * 4, rows top to bottom
 };
+
+// Crops transparent margins from an RGBA8 image (leaving `padPixels` of transparent
+// border around the tight bounding box for clean bilinear filtering).
+inline void TrimRgba8AlphaBounds(std::vector<uint8_t>& rgba8, uint32_t& width, uint32_t& height,
+                                 uint8_t alphaThreshold = 16U, uint32_t padPixels = 1U) {
+    if (rgba8.empty() || width == 0U || height == 0U ||
+        rgba8.size() != static_cast<size_t>(width) * height * 4U) {
+        return;
+    }
+    uint32_t minX = width;
+    uint32_t minY = height;
+    uint32_t maxX = 0U;
+    uint32_t maxY = 0U;
+    for (uint32_t y = 0U; y < height; ++y) {
+        for (uint32_t x = 0U; x < width; ++x) {
+            const uint8_t a = rgba8[(static_cast<size_t>(y) * width + x) * 4U + 3U];
+            if (a >= alphaThreshold) {
+                minX = std::min(minX, x);
+                minY = std::min(minY, y);
+                maxX = std::max(maxX, x);
+                maxY = std::max(maxY, y);
+            }
+        }
+    }
+    if (minX > maxX || minY > maxY) {
+        return;
+    }
+    const uint32_t cropW = maxX - minX + 1U;
+    const uint32_t cropH = maxY - minY + 1U;
+    const uint32_t outW = cropW + padPixels * 2U;
+    const uint32_t outH = cropH + padPixels * 2U;
+    std::vector<uint8_t> trimmed(static_cast<size_t>(outW) * outH * 4U, 0U);
+    for (uint32_t y = 0U; y < cropH; ++y) {
+        const uint8_t* src = rgba8.data() + (static_cast<size_t>(minY + y) * width + minX) * 4U;
+        uint8_t* dst = trimmed.data() + (static_cast<size_t>(y + padPixels) * outW + padPixels) * 4U;
+        std::copy(src, src + static_cast<size_t>(cropW) * 4U, dst);
+    }
+    rgba8 = std::move(trimmed);
+    width = outW;
+    height = outH;
+}
 
 // One image ("timg/name.bflim") out of a layout archive ("Dir/name.arc",
 // compressed or not) of the title's game data, decoded. When `maxExtent > 0`,

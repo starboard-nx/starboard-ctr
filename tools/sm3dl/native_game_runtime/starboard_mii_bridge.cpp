@@ -947,9 +947,21 @@ bool LaunchSwitchMiiEditor() {
 
 namespace {
 
-constexpr size_t kSm3dlGameDataMiiSlot0Offset = 0x2B90U;
-constexpr size_t kSm3dlGameDataMiiSlotStride = 0x0983U;
+constexpr size_t kLegacySm3dlMiiSlot0Offset = 0x2B90U;
+constexpr size_t kLegacySm3dlMiiSlotStride = 0x0983U;
+constexpr size_t kLegacySm3dlMiiSlotCount = 3U;
 constexpr uint32_t kInGameMiiPortraitSize = 128U;
+
+StarboardCtr::MiiSaveSlotLayout ResolveMiiSaveSlotLayout() noexcept {
+    const auto& hooks = StarboardCtr::GetTitleHooks();
+    if (hooks.MiiSaveSlots.Enabled()) {
+        return hooks.MiiSaveSlots;
+    }
+    if (hooks.Identity.Slug == "sm3dl") {
+        return {kLegacySm3dlMiiSlot0Offset, kLegacySm3dlMiiSlotStride, kLegacySm3dlMiiSlotCount};
+    }
+    return {};
+}
 
 uint64_t CfsdPortraitKey(const std::array<uint8_t, kCtrMiiStoreSize>& cfsd) noexcept {
     // Hash facial feature bytes + shirt/gender + Mii ID + name (ignore slot byte 0x02).
@@ -1096,14 +1108,19 @@ size_t CachedPortraitCountForTesting() noexcept {
 }
 
 void SyncSaveSlotMiisFromBytes(std::span<const uint8_t> gameDataBytes) {
-    if (gameDataBytes.size() < kSm3dlGameDataMiiSlot0Offset + 2U * kSm3dlGameDataMiiSlotStride + kCtrMiiStoreSize) {
+    const auto layout = ResolveMiiSaveSlotLayout();
+    if (!layout.Enabled()) {
+        return;
+    }
+    const size_t slotCount = std::min<size_t>(layout.SlotCount, 3U);
+    if (gameDataBytes.size() < layout.Slot0Offset + (slotCount - 1U) * layout.SlotStride + kCtrMiiStoreSize) {
         return;
     }
     auto& st = State();
     {
         std::lock_guard lock(st.Mutex);
-        for (size_t slot = 0U; slot < 3U; ++slot) {
-            const size_t off = kSm3dlGameDataMiiSlot0Offset + slot * kSm3dlGameDataMiiSlotStride;
+        for (size_t slot = 0U; slot < slotCount; ++slot) {
+            const size_t off = layout.Slot0Offset + slot * layout.SlotStride;
             const auto slice = gameDataBytes.subspan(off, kCtrMiiStoreSize);
             if (ValidateCtrMiiStoreData(slice)) {
                 std::array<uint8_t, kCtrMiiStoreSize> cfsd{};
@@ -1124,9 +1141,12 @@ void SyncSaveSlotMiisFromBytes(std::span<const uint8_t> gameDataBytes) {
 
 void SyncSaveSlotMiisFromFile(const std::filesystem::path& gameDataPath) {
     if (gameDataPath.empty()) return;
+    const auto layout = ResolveMiiSaveSlotLayout();
+    if (!layout.Enabled()) return;
+    const size_t slotCount = std::min<size_t>(layout.SlotCount, 3U);
     std::error_code ec;
     const auto sz = std::filesystem::file_size(gameDataPath, ec);
-    if (ec || sz < kSm3dlGameDataMiiSlot0Offset + 2U * kSm3dlGameDataMiiSlotStride + kCtrMiiStoreSize ||
+    if (ec || sz < layout.Slot0Offset + (slotCount - 1U) * layout.SlotStride + kCtrMiiStoreSize ||
         sz > 262144U) {
         return;
     }

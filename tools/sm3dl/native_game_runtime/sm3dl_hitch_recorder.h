@@ -1,7 +1,8 @@
 #pragma once
 
+#include "starboard_hitch_counters.h"
+
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -24,25 +25,6 @@ inline const char *HitchCauseName(HitchCause cause) {
   case HitchCause::Render: return "render";
   default: return "?";
   }
-}
-
-// File reads the game made from its own data (the read-only file system),
-// running totals from whichever thread served them. Always on: two clock
-// reads per read. A hitch line gives their growth since the previous
-// picture, which tells a load that waits on storage from one that computes.
-struct HitchFileReadCounters {
-  std::atomic<uint64_t> Calls{0U};
-  std::atomic<uint64_t> Bytes{0U};
-  std::atomic<uint64_t> Nanoseconds{0U};
-  // Card reads made for a parked guest thread on the host's warm worker:
-  // time the game loop did not wait for.
-  std::atomic<uint64_t> BackgroundCalls{0U};
-  std::atomic<uint64_t> BackgroundNanoseconds{0U};
-};
-
-inline HitchFileReadCounters &GetHitchFileReadCounters() noexcept {
-  static HitchFileReadCounters counters;
-  return counters;
 }
 
 struct HitchSample {
@@ -85,6 +67,11 @@ struct HitchSample {
   uint64_t PlanConsumerBuilds = 0U;
   uint64_t ShaderGenNanoseconds = 0U;
   bool ShaderCompileActive = false;
+  // Optional per-frame phase breakdown (ms) for fast hardware micro-hitch triage.
+  double GxWorkMs = 0.0;
+  double CaptureMs = 0.0;
+  double UiOverlayMs = 0.0;
+  double AcquireWaitMs = 0.0;
 };
 
 // A game frame with far fewer draws than the frames on either side of it:
@@ -152,6 +139,18 @@ public:
 
   explicit HitchRecorder(double threshold = 1.5) : mThreshold(threshold) {}
 
+  // Optional absolute threshold in milliseconds (e.g. 17.0 for 60 Hz micro-hitch
+  // triage via config/hitch_threshold_ms). 0 restores the relative target*threshold rule.
+  void SetThresholdMs(double thresholdMs) noexcept {
+    mThresholdMs = thresholdMs > 0.0 ? thresholdMs : 0.0;
+  }
+  double ThresholdMs() const noexcept { return mThresholdMs; }
+
+  // Micro-hitch frame buckets (>17.0 ms, >18.5 ms, >20.0 ms, >25.0 ms) always
+  // tracked at O(1) cost per present so perf.txt exposes subtle 60 Hz blips.
+  static constexpr std::array<double, 4U> kMicroBucketThresholdsMs{17.0, 18.5, 20.0, 25.0};
+  const std::array<uint64_t, 4U> &MicroBuckets() const noexcept { return mMicroBuckets; }
+
   // A presentation at `nowSeconds`; targetMs = expected interval (33.3 at
   // 30 FPS). Returns the hitch line, if there was one.
   std::optional<std::string> Observe(double nowSeconds, uint64_t hostFrame,
@@ -159,56 +158,77 @@ public:
     std::optional<std::string> line;
     if (mHasPrevious && targetMs > 0.0) {
       const double dtMs = (nowSeconds - mPreviousSeconds) * 1000.0;
+      for (size_t i = 0U; i < kMicroBucketThresholdsMs.size(); ++i) {
+        if (dtMs > kMicroBucketThresholdsMs[i]) {
+          ++mMicroBuckets[i];
+        }
+      }
       const uint64_t textures = sample.TexturesCreated - mPrevious.TexturesCreated;
       const uint64_t programs = sample.ProgramsLive > mPrevious.ProgramsLive
                                     ? sample.ProgramsLive - mPrevious.ProgramsLive
                                     : 0U;
-      if (dtMs > targetMs * mThreshold) {
+      const double triggerMs = mThresholdMs > 0.0 ? mThresholdMs : (targetMs * mThreshold);
+      if (dtMs > triggerMs) {
         const HitchCause cause = Classify(targetMs, sample, textures, programs);
         ++mCounts[static_cast<size_t>(cause)];
         ++mTotal;
         const auto grown = [](uint64_t now, uint64_t before) { return now > before ? now - before : 0U; };
-        char text[640];
+        char text[768];
         const bool hasStage = sample.StageName != nullptr && sample.StageName[0] != '\0';
-        std::snprintf(text, sizeof(text),
-                      hasStage
-                          ? "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
-                            "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
-                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f "
-                            "rt_ms=%.1f gpu_ms=%.1f swap_ms=%.1f vblanks=%llu snd=%llu "
-                            "plan_ms=%.1f plan_w=%.1f plan_n=%llu shgen_ms=%.1f uam=%u stage=%s\n"
-                          : "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
-                            "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
-                            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f "
-                            "rt_ms=%.1f gpu_ms=%.1f swap_ms=%.1f vblanks=%llu snd=%llu "
-                            "plan_ms=%.1f plan_w=%.1f plan_n=%llu shgen_ms=%.1f uam=%u\n",
-                      static_cast<unsigned long long>(hostFrame), nowSeconds, dtMs,
-                      dtMs - targetMs, HitchCauseName(cause), sample.GuestMs,
-                      sample.GameBusyMs, static_cast<unsigned long long>(textures),
-                      static_cast<unsigned long long>(programs),
-                      grown(sample.TextureCreateNanoseconds, mPrevious.TextureCreateNanoseconds) / 1.0e6,
-                      grown(sample.ProgramLoadNanoseconds, mPrevious.ProgramLoadNanoseconds) / 1.0e6,
-                      static_cast<unsigned long long>(
-                          grown(sample.TexturesDecodedOnRenderThread, mPrevious.TexturesDecodedOnRenderThread)),
-                      static_cast<unsigned long long>(grown(sample.FileReadCalls, mPrevious.FileReadCalls)),
-                      static_cast<unsigned long long>(
-                          grown(sample.FileReadBytes, mPrevious.FileReadBytes) / 1024U),
-                      grown(sample.FileReadNanoseconds, mPrevious.FileReadNanoseconds) / 1.0e6,
-                      static_cast<unsigned long long>(
-                          grown(sample.BackgroundFileReadCalls, mPrevious.BackgroundFileReadCalls)),
-                      grown(sample.BackgroundFileReadNanoseconds, mPrevious.BackgroundFileReadNanoseconds) /
-                          1.0e6,
-                      sample.RenderBusyMs, sample.GpuMs, sample.SwapMs,
-                      static_cast<unsigned long long>(grown(sample.Refreshes, mPrevious.Refreshes)),
-                      static_cast<unsigned long long>(grown(sample.SoundFrames, mPrevious.SoundFrames)),
-                      grown(sample.PlanConsumerBuildNanoseconds, mPrevious.PlanConsumerBuildNanoseconds) / 1.0e6,
-                      grown(sample.PlanConsumerLockWaitNanoseconds, mPrevious.PlanConsumerLockWaitNanoseconds) /
-                          1.0e6,
-                      static_cast<unsigned long long>(
-                          grown(sample.PlanConsumerBuilds, mPrevious.PlanConsumerBuilds)),
-                      grown(sample.ShaderGenNanoseconds, mPrevious.ShaderGenNanoseconds) / 1.0e6,
-                      sample.ShaderCompileActive ? 1U : 0U,
-                      hasStage ? sample.StageName : "");
+        const bool hasPhases = sample.GxWorkMs > 0.0 || sample.CaptureMs > 0.0 ||
+                               sample.UiOverlayMs > 0.0 || sample.AcquireWaitMs > 0.0;
+        int n = std::snprintf(
+            text, sizeof(text),
+            "frame=%llu t=%.3f dt_ms=%.1f late_ms=%.1f cause=%s guest_ms=%.1f "
+            "game_ms=%.1f tex_new=%llu prog_new=%llu tex_ms=%.1f prog_ms=%.1f "
+            "tex_rt=%llu fs_n=%llu fs_kb=%llu fs_ms=%.1f fs_bg_n=%llu fs_bg_ms=%.1f "
+            "rt_ms=%.1f gpu_ms=%.1f swap_ms=%.1f vblanks=%llu snd=%llu "
+            "plan_ms=%.1f plan_w=%.1f plan_n=%llu shgen_ms=%.1f uam=%u",
+            static_cast<unsigned long long>(hostFrame), nowSeconds, dtMs,
+            dtMs - targetMs, HitchCauseName(cause), sample.GuestMs,
+            sample.GameBusyMs, static_cast<unsigned long long>(textures),
+            static_cast<unsigned long long>(programs),
+            grown(sample.TextureCreateNanoseconds, mPrevious.TextureCreateNanoseconds) / 1.0e6,
+            grown(sample.ProgramLoadNanoseconds, mPrevious.ProgramLoadNanoseconds) / 1.0e6,
+            static_cast<unsigned long long>(
+                grown(sample.TexturesDecodedOnRenderThread, mPrevious.TexturesDecodedOnRenderThread)),
+            static_cast<unsigned long long>(grown(sample.FileReadCalls, mPrevious.FileReadCalls)),
+            static_cast<unsigned long long>(
+                grown(sample.FileReadBytes, mPrevious.FileReadBytes) / 1024U),
+            grown(sample.FileReadNanoseconds, mPrevious.FileReadNanoseconds) / 1.0e6,
+            static_cast<unsigned long long>(
+                grown(sample.BackgroundFileReadCalls, mPrevious.BackgroundFileReadCalls)),
+            grown(sample.BackgroundFileReadNanoseconds, mPrevious.BackgroundFileReadNanoseconds) /
+                1.0e6,
+            sample.RenderBusyMs, sample.GpuMs, sample.SwapMs,
+            static_cast<unsigned long long>(grown(sample.Refreshes, mPrevious.Refreshes)),
+            static_cast<unsigned long long>(grown(sample.SoundFrames, mPrevious.SoundFrames)),
+            grown(sample.PlanConsumerBuildNanoseconds, mPrevious.PlanConsumerBuildNanoseconds) / 1.0e6,
+            grown(sample.PlanConsumerLockWaitNanoseconds, mPrevious.PlanConsumerLockWaitNanoseconds) /
+                1.0e6,
+            static_cast<unsigned long long>(
+                grown(sample.PlanConsumerBuilds, mPrevious.PlanConsumerBuilds)),
+            grown(sample.ShaderGenNanoseconds, mPrevious.ShaderGenNanoseconds) / 1.0e6,
+            sample.ShaderCompileActive ? 1U : 0U);
+        if (n > 0 && static_cast<size_t>(n) < sizeof(text)) {
+          if (hasPhases) {
+            const int added = std::snprintf(
+                text + n, sizeof(text) - static_cast<size_t>(n),
+                " gx_ms=%.2f cap_ms=%.2f ui_ms=%.2f acq_ms=%.2f",
+                sample.GxWorkMs, sample.CaptureMs, sample.UiOverlayMs, sample.AcquireWaitMs);
+            if (added > 0) n += added;
+          }
+          if (hasStage && static_cast<size_t>(n) < sizeof(text)) {
+            const int added = std::snprintf(
+                text + n, sizeof(text) - static_cast<size_t>(n),
+                " stage=%s", sample.StageName);
+            if (added > 0) n += added;
+          }
+          if (static_cast<size_t>(n) + 1U < sizeof(text)) {
+            text[n++] = '\n';
+            text[n] = '\0';
+          }
+        }
         line.emplace(text);
       }
     }
@@ -236,11 +256,13 @@ private:
   }
 
   double mThreshold;
+  double mThresholdMs = 0.0;
   bool mHasPrevious = false;
   double mPreviousSeconds = 0.0;
   HitchSample mPrevious;
   uint64_t mTotal = 0U;
   std::array<uint64_t, static_cast<size_t>(HitchCause::Count)> mCounts{};
+  std::array<uint64_t, 4U> mMicroBuckets{};
 };
 
 } // namespace Sm3dlNativeGame

@@ -390,7 +390,7 @@ NdcBoundsResult ReferenceMeasureDrawNdcBounds(
         const float w = outPos[posInfo.Component[3]];
         const float x = outPos[posInfo.Component[0]];
         const float y = outPos[posInfo.Component[1]];
-        if (!IsFiniteBits(w) || !IsFiniteBits(x) || !IsFiniteBits(y) || std::fabs(w) < 1.0e-6F) {
+        if (!IsFiniteBits(w) || !IsFiniteBits(x) || !IsFiniteBits(y) || !(w > 1.0e-6F)) {
             return empty;
         }
         const float ndcX = x / w;
@@ -547,9 +547,14 @@ void RunFastNdcEquivalenceTests() {
         uint32_t evals = 0U;
         const auto fast = MeasureNdcFastUncached(st, mem, sv, defaults, pos0,
                                                  nullptr, nullptr, nullptr, nullptr, &evals);
-        Require(ref.Valid && BitExactBounds(ref, fast),
-                "rotated 2D affine fast path must be bit-exact with reference");
-        Require(evals <= 16U, "rotated 2D affine shortcut must avoid evaluating all 48 vertices");
+        if (wScale > 0.0F) {
+            Require(ref.Valid && BitExactBounds(ref, fast),
+                    "rotated 2D affine fast path must be bit-exact with reference");
+            Require(evals <= 16U, "rotated 2D affine shortcut must avoid evaluating all 48 vertices");
+        } else {
+            Require(!ref.Valid && !fast.Valid,
+                    "behind-camera negative constant w must be rejected by both reference and fast path");
+        }
     }
 
     // 6c. Rigid 3D perspective DP4 (varying x, y, z AND varying clip.w, 120 vertices):

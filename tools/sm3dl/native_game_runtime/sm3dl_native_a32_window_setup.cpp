@@ -1168,6 +1168,43 @@ void NativeA32WindowSession::Setup() {
         if (hudDebug) {
           filter.SetDebugLog(true);
         }
+        {
+          std::string dumpSpec;
+          std::string dumpOutPath;
+#if defined(__SWITCH__)
+          if (std::ifstream dumpIn = OpenSwitchBootConfig("dump_ui_draws"); dumpIn) {
+            std::getline(dumpIn, dumpSpec);
+          }
+          dumpOutPath = titleHooks.Identity.SwitchLogPath("ui_draws.jsonl");
+#else
+          if (const char* envSpec = std::getenv("STARBOARD_DUMP_UI_DRAWS")) {
+            dumpSpec = envSpec;
+            dumpOutPath = "ui_draws.jsonl";
+          }
+#endif
+          if (!dumpSpec.empty() && filter.ConfigureUiDrawDump(dumpSpec, dumpOutPath)) {
+            std::fprintf(stderr, "STARBOARD_UI_DRAW_DUMP spec=%s out=%s\n",
+                         dumpSpec.c_str(), dumpOutPath.c_str());
+          }
+        }
+        {
+          std::string tunePath;
+#if defined(__SWITCH__)
+          tunePath = titleHooks.Identity.SwitchConfigPath("hud_tune.ini");
+#else
+          if (const char* envTune = std::getenv("STARBOARD_HUD_TUNE_INI")) {
+            tunePath = envTune;
+          }
+#endif
+          if (!tunePath.empty() && hudTuneWatcher.Init(tunePath, titleProfile)) {
+            size_t applied = 0U;
+            if (hudTuneWatcher.PollReload(0U, titleProfile, &applied, 1U)) {
+              filter.ApplyProfileLayout(titleProfile);
+              std::fprintf(stderr, "STARBOARD_HUD_TUNE loaded=%s fields=%zu\n",
+                           tunePath.c_str(), applied);
+            }
+          }
+        }
         picaFrontend.SetPacketSink(&filter);
         std::fprintf(stderr,
                      "SM3DL_WIDESCREEN_FILTER factor=%.4f lower_hud_regions=%u "
@@ -1350,6 +1387,12 @@ void NativeA32WindowSession::Setup() {
     perfWriter.emplace(titleHooks.Identity.SwitchLogPath("perf.txt"), 32U, kPerfGatherMs, kLogRotateBytes);
     // One open of the file per second at most (a line per late picture came to 9 opens a second on the console).
     hitchWriter.emplace(titleHooks.Identity.SwitchLogPath("hitches.txt"), 256U, 1000U, kLogRotateBytes);
+    if (std::ifstream hitchThrIn = OpenSwitchBootConfig("hitch_threshold_ms"); hitchThrIn) {
+      double thrMs = 0.0;
+      if ((hitchThrIn >> thrMs) && thrMs > 0.0) {
+        hitchRecorder.SetThresholdMs(thrMs);
+      }
+    }
     // Each run's first line names the program file that was started, so a console comparison with two programs
     // side by side in sdmc:/switch/sm3dl/ (the same version and logs folder) shows which run was which.
     std::string sessionStart = "session_start";

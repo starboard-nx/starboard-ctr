@@ -147,6 +147,12 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -ffast-math -DNDEBUG")
 # (no .eh_frame_hdr), so the unwinder walks past the end and aborts on the
 # first C++ exception. Compilation keeps the flag; only the link drops it.
 add_link_options(-fno-fast-math)
+# Remap build/source roots in DWARF/file macros so ccache shares compiled
+# objects across emu/console build dirs and per-game port repos.
+add_compile_options(
+    "-ffile-prefix-map=${CMAKE_BINARY_DIR}=/build"
+    "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=/starboard-ctr"
+)
 else()
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
@@ -245,4 +251,36 @@ include(CMake/sm3dl/host_services.cmake)
 include(CMake/sm3dl/game.cmake)
 
 include(CMake/sm3dl/tests.cmake)
+
+# Opt-in precompiled headers for rapid local iterative development. Kept OFF
+# by default so release CI stays deterministic and byte-identical; enable via
+# `-DSTARBOARD_ENABLE_PCH=ON` (or `tools/dev/starboard-dev.sh pch on`).
+option(STARBOARD_ENABLE_PCH
+    "Enable precompiled STL/common headers on heavy runtime targets for faster local builds" OFF)
+if(STARBOARD_ENABLE_PCH)
+    foreach(_sb_pch_target sm3dl_native_pica_submission sm3dl_native_pica_vulkan_plan sm3dl_native_game)
+        if(TARGET ${_sb_pch_target})
+            target_precompile_headers(${_sb_pch_target} PRIVATE
+                <algorithm>
+                <array>
+                <atomic>
+                <chrono>
+                <cmath>
+                <cstdint>
+                <cstdio>
+                <cstring>
+                <filesystem>
+                <memory>
+                <mutex>
+                <optional>
+                <span>
+                <string>
+                <string_view>
+                <unordered_map>
+                <vector>
+            )
+        endif()
+    endforeach()
+    unset(_sb_pch_target)
+endif()
 

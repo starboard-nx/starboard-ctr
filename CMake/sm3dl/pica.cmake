@@ -235,6 +235,7 @@ add_library(sm3dl_native_pica_submission STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_submission.cpp
     tools/sm3dl/native_game_runtime/ctr_single_screen.cpp
     tools/sm3dl/native_game_runtime/ctr_single_screen_layout.cpp
+    tools/sm3dl/native_game_runtime/ctr_widescreen_filter.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_a32_memory_view.cpp
 )
 target_include_directories(sm3dl_native_pica_submission PUBLIC
@@ -356,6 +357,9 @@ sm3dl_target_defaults(ctr_right_eye_skip_tests FOLDER Tests)
 add_executable(ctr_widescreen_frustum_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_widescreen_frustum_tests.cpp)
 target_compile_features(ctr_widescreen_frustum_tests PRIVATE cxx_std_20)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND NOT MSVC)
+    target_compile_options(ctr_widescreen_frustum_tests PRIVATE -ffp-contract=off)
+endif()
 sm3dl_target_defaults(ctr_widescreen_frustum_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
 add_executable(ctr_gateway_cheats_tests EXCLUDE_FROM_ALL
@@ -382,6 +386,15 @@ add_executable(starboard_title_overlay_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/starboard_title_overlay_tests.cpp)
 target_compile_features(starboard_title_overlay_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(starboard_title_overlay_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
+# Developer diagnostics: one-shot UI draw dumper (ctr_ui_draw_dumper.h) and
+# live HUD tuning INI overrides (ctr_hud_tune.h).
+add_executable(ctr_dev_diagnostics_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/ctr_dev_diagnostics_tests.cpp)
+target_compile_features(ctr_dev_diagnostics_tests PRIVATE cxx_std_20)
+target_include_directories(ctr_dev_diagnostics_tests PRIVATE
+    tools/sm3dl/native_game_runtime)
+sm3dl_target_defaults(ctr_dev_diagnostics_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
 add_executable(sm3dl_debug_menu_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_debug_menu_tests.cpp)

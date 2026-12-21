@@ -73,6 +73,7 @@
 #include "sm3dl_native_pica_submission.h"
 #include "ctr_single_screen.h"
 #include "ctr_docked_touch_nav.h"
+#include "ctr_hud_tune.h"
 #include "ctr_widescreen_filter.h"
 #include "sm3dl_native_pica_visual_frame.h"
 #include "sm3dl_native_pica_visual_savestate.h"
@@ -750,6 +751,11 @@ private:
   double hitchGuestMs = 0.0;
   std::array<std::atomic<uint64_t>, static_cast<size_t>(Sm3dlNativeGame::HitchCause::Count)>
       hitchCounts{};
+  std::array<std::atomic<uint64_t>, 4U> hitchMicroBuckets{};
+  std::atomic<uint64_t> hitchPrevGxWorkNs{0U};
+  std::atomic<uint64_t> hitchPrevCaptureNs{0U};
+  std::atomic<double> hitchLastUiOverlayMs{0.0};
+  Sm3dlNativeGame::HudTuneWatcher hudTuneWatcher{};
   // Frame spikes (sm3dl_frame_spike_log.h): config/frame_spikes or
   // config/gpu_timing. Render-thread scratch below is written by
   // FinishRenderFrameCost and the scene lambda, read at the present.

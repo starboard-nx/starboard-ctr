@@ -6062,7 +6062,7 @@ void TestCtrWidescreenFilter() {
                 "3D depthless VFX and additive blooms must never trip dialog/center-modal flags");
         Require(vfxFilter.Stats().RelocatedUpperHudDraws == 1U,
                 "upper HUD must remain relocated when 3D depthless VFX cover the upper screen");
-        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "lower rupees");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "lower currency");
         Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 108.0F, 316.0F, 168.0F)), "lower Y only");
         Require(vfxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "vfx lower1");
         (void)queue.TakePendingBatch();
@@ -6071,7 +6071,7 @@ void TestCtrWidescreenFilter() {
         Require(vfxFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "vfx f2 3d");
         Require(vfxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "vfx f2 upper");
         Require(vfxFilter.SubmitMemoryFill(colorClear, &deferred), "vfx f2 lower clear");
-        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f2 rupees");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f2 currency");
         Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 108.0F, 316.0F, 168.0F)), "vfx f2 Y absent-X");
         Require(vfxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "vfx f2 lower");
         const auto batchYOnly = queue.TakePendingBatch();
@@ -6082,7 +6082,7 @@ void TestCtrWidescreenFilter() {
         Require(vfxFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "vfx f3 3d");
         Require(vfxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "vfx f3 upper");
         Require(vfxFilter.SubmitMemoryFill(colorClear, &deferred), "vfx f3 lower clear");
-        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f3 rupees");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f3 currency");
         Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 42.0F, 316.0F, 102.0F)), "vfx f3 X present");
         Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 108.0F, 316.0F, 168.0F)), "vfx f3 Y with X");
         Require(vfxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "vfx f3 lower");
