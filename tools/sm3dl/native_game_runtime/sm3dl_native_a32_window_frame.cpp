@@ -1705,6 +1705,7 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::SettingsMenuRuntime::RequestOpen();
     }
     titleOverlayHoldsGuest = overlayResult.HoldsGuest || overlayResult.OpenSettingsMenu;
+    titleOverlayActiveForMarkers.store(titleOverlayHoldsGuest, std::memory_order_relaxed);
     titleOverlayToggleLowerScreen = overlayResult.ToggleLowerScreen;
     titleOverlaySwallowLatch.Release(overlayResult.ReleaseButtons);
     titleOverlaySwallowHidMask = StarboardCtr::GuestPadMaskFromTitleOverlayButtons(
@@ -2939,7 +2940,7 @@ bool NativeA32WindowSession::RunFrame() {
         lastSwapMs);
     PushPresentedTimestampNow();
     const uint64_t lateStepsBefore = cadenceGovernor.Stats().LateSteps;
-    ObservePresentCadence(presentedKind);
+    ObservePresentCadence(presentedKind, pacerWaitMs);
     const bool stepLate = cadenceGovernor.Stats().LateSteps != lateStepsBefore;
     const bool presentOrVsyncMissed = ObserveRenderHeadroomPresentMissed(
         vsyncClock.Read(), pacerVsyncConfigured,

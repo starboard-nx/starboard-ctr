@@ -8,7 +8,9 @@
 #   starboard-dev.sh build <slug> [emu|console|both]      Build Switch NRO(s)
 #   starboard-dev.sh compile-check [slug|all] [emu|console]  Fast Switch-only object compile check (no link)
 #   starboard-dev.sh test [ctr|<slug>|recomp|kit|all]     Build & run host tests (+ privacy/ASCII kit)
-#   starboard-dev.sh analyze-logs <logs-dir> [--top N]    Triage Switch/Ryujinx logs into ranked root causes
+#   starboard-dev.sh analyze-logs <logs-dir> [--top N] [--compare <base>]  Triage Switch/Ryujinx logs
+#   starboard-dev.sh push-hw <ip[:port]> [slug|all] [--clean-logs]         FTP upload console NRO(s) & telemetry config
+#   starboard-dev.sh pull-hw <ip[:port]> [slug|all] [--compare <base>]     FTP pull Switch logs, archive & auto-triage
 #   starboard-dev.sh verify [slug|all]                    Run hidden canonical savestate verification suite
 #   starboard-dev.sh check-elf <slug> [emu|console]       Check ELF hygiene (0 FEAT_GCS, 0 host paths)
 #   starboard-dev.sh bench-tu <slug> <tu-substr> [emu|console]  Cold compile & project-header benchmark
@@ -417,6 +419,210 @@ analyze_logs() {
   python3 "$SCRIPT_DIR/analyze_hw_logs.py" "$@"
 }
 
+collect_slugs_for_hw() {
+  local target="${1:-all}"
+  if [ "$target" = "all" ]; then
+    for d in "$ROOT"/*-switch; do
+      [ -d "$d/.git" ] || continue
+      basename "$d" -switch
+    done
+  else
+    echo "$target"
+  fi
+}
+
+push_hw() {
+  local endpoint="${1:?Usage: starboard-dev.sh push-hw <ip[:port]> [slug|all] [--clean-logs]}"
+  shift || true
+  local target="all"
+  local clean_logs="0"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --clean-logs) clean_logs="1" ;;
+      -*) echo "error: unknown flag '$1'" >&2; exit 2 ;;
+      *) target="$1" ;;
+    esac
+    shift
+  done
+  local pairs=()
+  while IFS= read -r slug; do
+    [ -n "$slug" ] || continue
+    resolve_builder "$slug"
+    if [ ! -f "$BUILDER_OUT_CON" ]; then
+      echo "error: staged console NRO missing for '$slug': $BUILDER_OUT_CON (run 'starboard-dev.sh build $slug console')" >&2
+      exit 2
+    fi
+    pairs+=("${slug}=${BUILDER_OUT_CON}")
+  done < <(collect_slugs_for_hw "$target")
+  if [ "${#pairs[@]}" -eq 0 ]; then
+    echo "error: no port repos matched '$target'" >&2
+    exit 2
+  fi
+  python3 - "$endpoint" "$clean_logs" "${pairs[@]}" <<'PY'
+import ftplib
+import io
+import os
+import pathlib
+import sys
+
+endpoint = sys.argv[1]
+clean_logs = sys.argv[2] == "1"
+pairs = [arg.split("=", 1) for arg in sys.argv[3:]]
+if ":" in endpoint:
+    host, port_s = endpoint.rsplit(":", 1)
+    port = int(port_s)
+else:
+    host, port = endpoint, 5000
+
+def ensure_dir(ftp: ftplib.FTP, remote_dir: str) -> None:
+    parts = [p for p in remote_dir.strip("/").split("/") if p]
+    cur = ""
+    for part in parts:
+        cur += "/" + part
+        try:
+            ftp.mkd(cur)
+        except ftplib.error_perm:
+            pass
+
+ftp = ftplib.FTP()
+ftp.connect(host, port, timeout=15)
+ftp.login()
+ftp.set_pasv(True)
+try:
+    for slug, local_path in pairs:
+        p = pathlib.Path(local_path)
+        size = p.stat().st_size
+        base = f"/switch/{slug}"
+        ensure_dir(ftp, base)
+        ensure_dir(ftp, f"{base}/config")
+        ensure_dir(ftp, f"{base}/logs")
+        remote_nro = f"{base}/{slug}.nro"
+        print(f"=== Uploading {slug} ({size:,} bytes) -> ftp://{host}:{port}{remote_nro} ===", flush=True)
+        with p.open("rb") as fh:
+            ftp.storbinary(f"STOR {remote_nro}", fh, blocksize=65536)
+        remote_size = ftp.size(remote_nro)
+        if remote_size != size:
+            raise RuntimeError(f"size mismatch for {remote_nro}: local={size} remote={remote_size}")
+        for cfg_name, cfg_val in (("hitch_threshold_ms", b"17.0\n"), ("frame_spikes", b"1\n")):
+            ftp.storbinary(f"STOR {base}/config/{cfg_name}", io.BytesIO(cfg_val))
+        if clean_logs:
+            for log_name in ("perf.txt", "hitches.txt", "spikes.txt", "deko3d.txt", "coop_probe.log"):
+                try:
+                    ftp.delete(f"{base}/logs/{log_name}")
+                except ftplib.error_perm:
+                    pass
+        print(f"-> OK {slug}: {remote_size:,} bytes verified, config hitch_threshold_ms=17.0 frame_spikes=1" + (" (logs cleaned)" if clean_logs else ""))
+finally:
+    try:
+        ftp.quit()
+    except Exception:
+        ftp.close()
+PY
+}
+
+pull_hw() {
+  local endpoint="${1:?Usage: starboard-dev.sh pull-hw <ip[:port]> [slug|all] [--out <dir>] [--compare <base-dir>] [--no-compare]}"
+  shift || true
+  local target="all"
+  local out_dir=""
+  local compare_dir=""
+  local no_compare="0"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --out) out_dir="${2:?missing value for --out}"; shift ;;
+      --compare) compare_dir="${2:?missing value for --compare}"; shift ;;
+      --no-compare) no_compare="1" ;;
+      -*) echo "error: unknown flag '$1'" >&2; exit 2 ;;
+      *) target="$1" ;;
+    esac
+    shift
+  done
+  if [ -z "$out_dir" ]; then
+    out_dir="$WORK/hw-archive-$(date -u +%Y%m%d-%H%M)"
+  fi
+  if [ "$no_compare" = "0" ] && [ -z "$compare_dir" ]; then
+    compare_dir="$(python3 - "$WORK" "$out_dir" <<'PY'
+import pathlib, sys
+work = pathlib.Path(sys.argv[1])
+cur = pathlib.Path(sys.argv[2]).resolve()
+cands = sorted(
+    (p for p in work.glob("hw-archive-*") if p.is_dir() and p.resolve() != cur),
+    key=lambda p: p.name,
+)
+print(str(cands[-1]) if cands else "")
+PY
+)"
+  fi
+  local slugs=()
+  while IFS= read -r slug; do
+    [ -n "$slug" ] && slugs+=("$slug")
+  done < <(collect_slugs_for_hw "$target")
+  mkdir -p "$out_dir"
+  echo "=== Pulling Switch logs from ftp://$endpoint -> $out_dir ==="
+  python3 - "$endpoint" "$out_dir" "${slugs[@]}" <<'PY'
+import ftplib
+import pathlib
+import sys
+
+endpoint = sys.argv[1]
+out_root = pathlib.Path(sys.argv[2])
+slugs = sys.argv[3:]
+if ":" in endpoint:
+    host, port_s = endpoint.rsplit(":", 1)
+    port = int(port_s)
+else:
+    host, port = endpoint, 5000
+
+ftp = ftplib.FTP()
+ftp.connect(host, port, timeout=15)
+ftp.login()
+ftp.set_pasv(True)
+try:
+    for slug in slugs:
+        dest_logs = out_root / slug / "logs"
+        dest_logs.mkdir(parents=True, exist_ok=True)
+        pulled = []
+        for name in ("perf.txt", "hitches.txt", "spikes.txt", "deko3d.txt", "coop_probe.log", "hang.txt"):
+            remote = f"/switch/{slug}/logs/{name}"
+            local = dest_logs / name
+            try:
+                with local.open("wb") as fh:
+                    ftp.retrbinary(f"RETR {remote}", fh.write, blocksize=65536)
+                pulled.append(f"{name}({local.stat().st_size}B)")
+            except ftplib.error_perm:
+                if local.exists() and local.stat().st_size == 0:
+                    local.unlink()
+        for root_file in ("boot-status.txt",):
+            remote = f"/switch/{slug}/{root_file}"
+            local = out_root / slug / root_file
+            try:
+                with local.open("wb") as fh:
+                    ftp.retrbinary(f"RETR {remote}", fh.write, blocksize=65536)
+                pulled.append(f"{root_file}({local.stat().st_size}B)")
+            except ftplib.error_perm:
+                if local.exists() and local.stat().st_size == 0:
+                    local.unlink()
+        print(f"  {slug}: " + (", ".join(pulled) if pulled else "(no logs found)"))
+finally:
+    try:
+        ftp.quit()
+    except Exception:
+        ftp.close()
+PY
+  for slug in "${slugs[@]}"; do
+    local slug_logs="$out_dir/$slug/logs"
+    [ -d "$slug_logs" ] || continue
+    local cmp_args=()
+    if [ -n "$compare_dir" ] && [ -d "$compare_dir/$slug/logs" ]; then
+      cmp_args=(--compare "$compare_dir/$slug/logs")
+    fi
+    echo ""
+    python3 "$SCRIPT_DIR/analyze_hw_logs.py" "$slug_logs" "${cmp_args[@]}" | tee "$out_dir/$slug/triage.txt"
+  done
+  echo ""
+  echo "-> Archived hardware logs & triage in $out_dir"
+}
+
 verify_port() {
   local target="${1:-all}"
   shift || true
@@ -582,6 +788,8 @@ case "$cmd" in
   compile-check) compile_check "$@" ;;
   test)          run_tests "$@" ;;
   analyze-logs)  analyze_logs "$@" ;;
+  push-hw)       push_hw "$@" ;;
+  pull-hw)       pull_hw "$@" ;;
   verify)        verify_port "$@" ;;
   check-elf)     check_elf "$@" ;;
   bench-tu)      bench_tu "$@" ;;

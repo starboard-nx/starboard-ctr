@@ -241,6 +241,12 @@ struct TitleCheatsProvider {
     uint64_t (*RepeatStarMedalEvent)() noexcept = nullptr;
     // Optional active stage/scene identifier for diagnostic logs (nullptr or "" when unknown).
     const char* (*CurrentStageName)() noexcept = nullptr;
+    // Optional short mode/UI tag for diagnostic timeline markers (e.g. menu, map, co-op state);
+    // kept separate from CurrentStageName so UI transitions do not reset scene tuners.
+    const char* (*CurrentModeMarker)() noexcept = nullptr;
+    // Optional title-specific key=value metrics appended to each periodic perf.txt window
+    // (returns bytes written, excluding NUL; 0 omits).
+    size_t (*FormatPerfMetrics)(char* out, size_t size) noexcept = nullptr;
 };
 
 // Optional save-file layout for titles that embed 3DS CFSD Mii structs inside

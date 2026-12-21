@@ -251,11 +251,17 @@ osascript -l JavaScript -e "ObjC.import('AppKit'); var a = \$.NSRunningApplicati
       osascript -l JavaScript -e "ObjC.import('AppKit'); var a = \$.NSRunningApplication.runningApplicationWithProcessIdentifier($RYU_PID); if (a && !a.isNil() && !a.isHidden) a.hide;" >/dev/null 2>&1 || true
     fi
     if grep -qE '^(status=(completed|failed|cancelled)|stage=runtime_window_closed)' "$SD_DST/boot-status.txt" 2>/dev/null; then
-      sleep 0.6
+      # Allow up to 6.0s for window/GPU teardown to write status=completed before terminating.
+      for _w in $(seq 1 30); do
+        grep -qE '^status=(completed|failed|cancelled)' "$SD_DST/boot-status.txt" 2>/dev/null && break
+        sleep 0.2
+      done
+      sleep 0.2
       kill -TERM "$RYU_PID" 2>/dev/null || true
       sleep 0.4
       kill -KILL "$RYU_PID" 2>/dev/null || true
       kill "$OPEN_PID" 2>/dev/null || true
+      sleep 0.3
       break
     fi
     if [ "$ticks" -ge "$max_ticks" ]; then

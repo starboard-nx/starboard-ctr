@@ -155,6 +155,66 @@ int main() {
     Require(recorder.MicroBuckets()[0] == 1U && recorder.MicroBuckets()[1] == 0U,
             "micro-hitch >17.0ms bucket incremented");
   }
+  {
+    // Extended hitch telemetry (pacer, kind, drs, prepass, tail_late, guest_top, svc_top),
+    // rate-limited gpu_late logging on locked-60 frames, and timeline markers.
+    constexpr double kTarget60 = 1000.0 / 60.0;
+    HitchRecorder recorder;
+    recorder.SetThresholdMs(17.0);
+    HitchSample sample;
+    sample.FrameKindName = "step";
+    sample.PacerWaitMs = 5.25;
+    sample.DrsScale = 3.75F;
+    sample.PrepassUsed = 1;
+    sample.StageName = "Overworld_A16";
+    double t = 0.0;
+    recorder.Observe(t, 0, kTarget60, sample);
+    // Locked 16.6 ms frame with TailLate=true emits a gpu_late line without
+    // incrementing hitch totals or micro-hitch buckets.
+    sample.TailLate = true;
+    sample.GpuMs = 17.8;
+    sample.RenderBusyMs = 4.2;
+    sample.SwapMs = 0.4;
+    t += 0.0166;
+    auto gpuLine = recorder.Observe(t, 1, kTarget60, sample);
+    Require(gpuLine && gpuLine->find("gpu_late frame=1 ") == 0U, "gpu_late prefix");
+    Require(gpuLine->find("gpu_ms=17.8") != std::string::npos &&
+                gpuLine->find("pacer_ms=5.25 kind=step drs=3.75 prepass=1") != std::string::npos &&
+                gpuLine->find("stage=Overworld_A16") != std::string::npos,
+            "gpu_late carries gpu, pacer, kind, drs, prepass, and stage");
+    Require(recorder.Total() == 0U && recorder.MicroBuckets()[0] == 0U &&
+                recorder.GpuLateTotal() == 1U,
+            "gpu_late does not inflate hitch counts or micro buckets");
+    // Rate-limited for frames 2..10, then emits again at frame 11.
+    for (uint64_t f = 2U; f <= 10U; ++f) {
+      t += 0.0166;
+      Require(!recorder.Observe(t, f, kTarget60, sample), "gpu_late rate-limited within 10 frames");
+    }
+    Require(recorder.GpuLateTotal() == 10U, "gpu_late counter tracks every late tail");
+    t += 0.0166;
+    auto gpuLine2 = recorder.Observe(t, 11, kTarget60, sample);
+    Require(gpuLine2 && gpuLine2->find("gpu_late frame=11 ") == 0U,
+            "gpu_late emits again after cooldown");
+    // Real >17.0 ms hitch carries extended guest_top, svc_top, and tail_late=1.
+    sample.GuestTopEntryPc = 0x00123456U;
+    sample.GuestTopExitPc = 0x00123490U;
+    sample.GuestTopThreadPc = 0x00100000U;
+    sample.GuestTopMs = 14.25F;
+    sample.SvcTopImm = 0x32U;
+    sample.SvcTopPc = 0x00234560U;
+    sample.SvcTopMs = 2.15F;
+    t += 0.0195;
+    auto hitchLine = recorder.Observe(t, 12, kTarget60, sample);
+    Require(hitchLine && hitchLine->find("pacer_ms=5.25 kind=step drs=3.75 prepass=1 tail_late=1") !=
+                             std::string::npos,
+            "extended hitch fields logged");
+    Require(hitchLine->find("guest_top=00123456->00123490@00100000:14.25") != std::string::npos &&
+                hitchLine->find("svc_top=0x32@00234560:2.15") != std::string::npos,
+            "guest_top and svc_top logged on hitch");
+    const std::string marker = FormatHitchMarker(42U, 1.25, "stage", "Overworld_A16");
+    Require(marker == "marker frame=42 t=1.250 event=stage detail=Overworld_A16\n",
+            "FormatHitchMarker format");
+  }
   std::puts("hitch recorder: PASS");
   return 0;
 }

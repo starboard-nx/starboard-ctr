@@ -367,6 +367,12 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     result.Kind = frame.Kind;
     result.Milliseconds = frame.Milliseconds;
     result.CpuMilliseconds = frame.CpuMilliseconds;
+    if (frame.TailLate) {
+      hitchPendingTailLate = true;
+      if (frame.Milliseconds > hitchPendingTailLateGpuMs) {
+        hitchPendingTailLateGpuMs = frame.Milliseconds;
+      }
+    }
     onGpuResult(result, frame.TailLate);
   }
   if (!gpuAvailable) {
@@ -404,7 +410,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   perf.Drs = dynamicResolution.Stats();
 }
 
-void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
+void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind, double pacerWaitMs) {
   if (!cadenceGovernorConfigured)
     return;
   using Kind = Sm3dlNativeGame::RenderFrameKind;
@@ -429,6 +435,17 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
       hitchTitleHooks.Cheats.CurrentStageName != nullptr
           ? hitchTitleHooks.Cheats.CurrentStageName()
           : nullptr;
+  const char *activeModeMarker =
+      hitchTitleHooks.Cheats.CurrentModeMarker != nullptr
+          ? hitchTitleHooks.Cheats.CurrentModeMarker()
+          : nullptr;
+  const bool settingsMenuOpen = Sm3dlNativeGame::SettingsMenuRuntime::IsOpen();
+  const bool titleOverlayOpen =
+      titleOverlayActiveForMarkers.load(std::memory_order_relaxed);
+  const float drsScaleNow =
+      dynamicResolutionActive ? dynamicResolution.Scale() : 0.0F;
+  const bool prepassUsedNow =
+      Sm3dlNativeGame::Sm3dlPicaLastPictureUsedDepthPrepass();
   {
     static thread_local std::string lastObservedStageName;
     const std::string_view currentStageView =
@@ -438,8 +455,73 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
       if (!currentStageView.empty()) {
         Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
       }
+      if (hitchWriter.has_value()) {
+        (void)hitchWriter->Push(Sm3dlNativeGame::FormatHitchMarker(
+            hitchPresents, now, "stage",
+            currentStageView.empty() ? "none" : lastObservedStageName.c_str()));
+      }
     }
   }
+  if (hitchWriter.has_value()) {
+    static thread_local std::string lastObservedModeMarker;
+    const std::string_view currentModeView =
+        activeModeMarker != nullptr ? std::string_view(activeModeMarker) : std::string_view{};
+    if (currentModeView != lastObservedModeMarker) {
+      lastObservedModeMarker.assign(currentModeView);
+      if (!currentModeView.empty()) {
+        (void)hitchWriter->Push(Sm3dlNativeGame::FormatHitchMarker(
+            hitchPresents, now, "mode", lastObservedModeMarker.c_str()));
+      }
+    }
+    static thread_local bool lastSettingsMenuOpen = false;
+    static thread_local bool hasSettingsMenuState = false;
+    if (!hasSettingsMenuState || settingsMenuOpen != lastSettingsMenuOpen) {
+      if (hasSettingsMenuState || settingsMenuOpen) {
+        (void)hitchWriter->Push(Sm3dlNativeGame::FormatHitchMarker(
+            hitchPresents, now, "settings_menu", settingsMenuOpen ? "open" : "closed"));
+      }
+      hasSettingsMenuState = true;
+      lastSettingsMenuOpen = settingsMenuOpen;
+    }
+    static thread_local bool lastTitleOverlayOpen = false;
+    static thread_local bool hasTitleOverlayState = false;
+    if (!hasTitleOverlayState || titleOverlayOpen != lastTitleOverlayOpen) {
+      if (hasTitleOverlayState || titleOverlayOpen) {
+        (void)hitchWriter->Push(Sm3dlNativeGame::FormatHitchMarker(
+            hitchPresents, now, "title_overlay", titleOverlayOpen ? "open" : "closed"));
+      }
+      hasTitleOverlayState = true;
+      lastTitleOverlayOpen = titleOverlayOpen;
+    }
+    if (dynamicResolutionActive) {
+      static thread_local int lastDrsScaleCenti = -1;
+      const int curDrsScaleCenti = static_cast<int>(std::lround(drsScaleNow * 100.0F));
+      if (curDrsScaleCenti != lastDrsScaleCenti) {
+        if (lastDrsScaleCenti >= 0) {
+          char detail[32];
+          std::snprintf(detail, sizeof(detail), "%.2f", static_cast<double>(drsScaleNow));
+          (void)hitchWriter->Push(
+              Sm3dlNativeGame::FormatHitchMarker(hitchPresents, now, "drs", detail));
+        }
+        lastDrsScaleCenti = curDrsScaleCenti;
+      }
+    }
+    if (kind == Kind::Step) {
+      static thread_local int lastPrepassState = -1;
+      const int curPrepassState = prepassUsedNow ? 1 : 0;
+      if (curPrepassState != lastPrepassState) {
+        if (lastPrepassState >= 0) {
+          (void)hitchWriter->Push(Sm3dlNativeGame::FormatHitchMarker(
+              hitchPresents, now, "prepass", prepassUsedNow ? "on" : "off"));
+        }
+        lastPrepassState = curPrepassState;
+      }
+    }
+  }
+  const bool tailLate = hitchPendingTailLate;
+  const double tailLateGpuMs = hitchPendingTailLateGpuMs;
+  hitchPendingTailLate = false;
+  hitchPendingTailLateGpuMs = 0.0;
   if (hitchWriter.has_value()) {
     const auto gpu = apiPointer->GetNativePicaBackendStats();
     const uint32_t rateHz = cadenceGovernor.DropsInBetween()
@@ -464,6 +546,10 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
         frameCapMs = static_cast<double>(curCapNs - prevCapNs) / 1.0e6;
       }
     }
+    const char *kindName =
+        frameKind < Sm3dlNativeGame::kRenderFrameKindCount
+            ? Sm3dlNativeGame::kRenderFrameKindNames[frameKind].data()
+            : "?";
     const Sm3dlNativeGame::HitchSample sample{hitchGuestMs,
                                               hitchGameBusyMs,
                                               gpu.TexturesCreated,
@@ -480,7 +566,7 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                                               hitchFileReads.BackgroundNanoseconds.load(
                                                   std::memory_order_relaxed),
                                               spikeRenderBusyMs,
-                                              spikeGpuMs,
+                                              (tailLate && tailLateGpuMs > 0.0) ? tailLateGpuMs : spikeGpuMs,
                                               lastSwapMs,
                                               hitchRefreshes.load(std::memory_order_relaxed),
                                               hitchSoundFrames.load(std::memory_order_relaxed),
@@ -492,7 +578,19 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
                                               frameGxWorkMs,
                                               frameCapMs,
                                               hitchLastUiOverlayMs.load(std::memory_order_relaxed),
-                                              spikeRenderWaitMs};
+                                              spikeRenderWaitMs,
+                                              pacerWaitMs,
+                                              drsScaleNow,
+                                              kindName,
+                                              tailLate,
+                                              static_cast<int8_t>(prepassUsedNow ? 1 : 0),
+                                              hitchGuestSpike.MaxAotEntryPc,
+                                              hitchGuestSpike.MaxAotExitPc,
+                                              hitchGuestSpike.MaxAotThreadEntryPc,
+                                              static_cast<float>(hitchGuestSpike.MaxAotNanoseconds) / 1.0e6F,
+                                              hitchGuestSpike.MaxSvcImmediate,
+                                              hitchGuestSpike.MaxSvcPc,
+                                              static_cast<float>(hitchGuestSpike.MaxSvcNanoseconds) / 1.0e6F};
     if (auto line = hitchRecorder.Observe(now, hitchPresents, 1000.0 / rateHz, sample)) {
       (void)hitchWriter->Push(std::move(*line));
       for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)
@@ -500,6 +598,7 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
             hitchRecorder.Count(static_cast<Sm3dlNativeGame::HitchCause>(cause)),
             std::memory_order_relaxed);
     }
+    hitchGpuLateEvents.store(hitchRecorder.GpuLateTotal(), std::memory_order_relaxed);
     {
       const auto &buckets = hitchRecorder.MicroBuckets();
       for (size_t b = 0U; b < hitchMicroBuckets.size(); ++b) {

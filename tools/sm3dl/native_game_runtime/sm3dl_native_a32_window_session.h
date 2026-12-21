@@ -327,7 +327,7 @@ private:
   void FinishRenderFrameCost();
   // Render thread, right after the swap: the presentation cadence
   // (sm3dl_native_cadence_governor.h) of the frame just presented.
-  void ObservePresentCadence(uint8_t renderFrameKind);
+  void ObservePresentCadence(uint8_t renderFrameKind, double pacerWaitMs = -1.0);
   // config/frame_spikes (or gpu_timing): one sample per presented frame
   // (render thread, after the swap); a frame that lost its vsync goes to
   // spikeRing (logs/spikes.txt). skipped: a renderer-skipped present (only
@@ -739,9 +739,13 @@ private:
   std::array<std::atomic<uint64_t>, static_cast<size_t>(Sm3dlNativeGame::HitchCause::Count)>
       hitchCounts{};
   std::array<std::atomic<uint64_t>, 4U> hitchMicroBuckets{};
+  std::atomic<uint64_t> hitchGpuLateEvents{0U};
+  bool hitchPendingTailLate = false;
+  double hitchPendingTailLateGpuMs = 0.0;
   std::atomic<uint64_t> hitchPrevGxWorkNs{0U};
   std::atomic<uint64_t> hitchPrevCaptureNs{0U};
   std::atomic<double> hitchLastUiOverlayMs{0.0};
+  std::atomic<bool> titleOverlayActiveForMarkers{false};
   Sm3dlNativeGame::HudTuneWatcher hudTuneWatcher{};
   // Frame spikes (sm3dl_frame_spike_log.h): config/frame_spikes or
   // config/gpu_timing. Render-thread scratch below is written by

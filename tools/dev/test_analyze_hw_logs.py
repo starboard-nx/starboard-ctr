@@ -101,6 +101,58 @@ class AnalyzeHwLogsTest(unittest.TestCase):
             self.assertIn("Visual / Interpolation / Cadence Jitter", text)
             self.assertIn("jitter_flips=6", text)
 
+    def test_markers_gpu_late_perf_coop_and_compare(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp) / "before" / "logs"
+            curr = pathlib.Path(tmp) / "after" / "logs"
+            base.mkdir(parents=True)
+            curr.mkdir(parents=True)
+            (base / "perf.txt").write_text(
+                "host_frames=300 fps=59.0 micro_17=12 micro_18_5=8 micro_20=5 micro_25=2 gpu_late=6 "
+                "step_frames=75 transitions=75 repeats=5 hold_2=4 interp_dropped=2 "
+                "coop=1 coop_cam_steps=180 coop_cam_max=160.0 coop_cam_jumps=3 coop_cam_flips=9\n"
+                "dkperf host_frames=300 gpu_ms=14.0 gpu_max_ms=18.2 late_scene_frames=10 early_tail_late=6\n"
+            )
+            (base / "hitches.txt").write_text(
+                "session_start\n"
+                "marker frame=10 t=0.200 event=stage detail=Field_A16\n"
+                "gpu_late frame=20 t=0.400 dt_ms=16.6 gpu_ms=17.9 rt_ms=3.1 swap_ms=0.3 gx_ms=1.1 pacer_ms=2.0 kind=step drs=3.50 prepass=1 stage=Field_A16\n"
+                "marker frame=50 t=0.900 event=settings_menu detail=open\n"
+                "frame=60 t=1.100 dt_ms=19.2 late_ms=2.5 cause=render guest_ms=2.0 game_ms=2.5 rt_ms=1.2 gpu_ms=4.0 swap_ms=0.2 pacer_ms=14.5 kind=other drs=3.50 prepass=0\n"
+            )
+            (curr / "perf.txt").write_text(
+                "host_frames=300 fps=60.0 micro_17=0 micro_18_5=0 micro_20=0 micro_25=0 gpu_late=0 "
+                "step_frames=75 transitions=75 repeats=0 hold_2=0 interp_dropped=0 "
+                "coop=1 coop_cam_steps=180 coop_cam_max=22.5 coop_cam_jumps=0 coop_cam_flips=0\n"
+                "dkperf host_frames=300 gpu_ms=9.5 gpu_max_ms=12.1 late_scene_frames=0 early_tail_late=0\n"
+            )
+            (curr / "hitches.txt").write_text("session_start\n")
+
+            rep_b = triage.analyze_logs_dir(base)
+            rep_c = triage.analyze_logs_dir(curr)
+            self.assertEqual(rep_b["hitches"]["gpu_late_count"], 1)
+            self.assertEqual(rep_b["hitches"]["marker_count"], 2)
+            screens = {s["screen"]: s for s in rep_b["hitches"]["by_screen"]}
+            self.assertEqual(screens["Field_A16"]["gpu_late"], 1)
+            self.assertEqual(screens["Field_A16[settings_menu]"]["hitches"], 1)
+            self.assertEqual(rep_b["hitches"]["worst_events"][0]["bucket"], "pacer_wait")
+            self.assertEqual(rep_b["perf"]["coop_cam"]["jump_events"], 3)
+            self.assertEqual(rep_b["perf"]["coop_cam"]["jitter_flips"], 9)
+
+            report_txt = triage.format_report(rep_b)
+            self.assertIn("Breakdown by Screen / Marker", report_txt)
+            self.assertIn("GPU-Late Frames", report_txt)
+            self.assertIn("coop_cam(perf):", report_txt)
+
+            cmp_rows = {r["metric"]: r for r in triage.build_comparison(rep_b, rep_c)}
+            self.assertEqual(cmp_rows["micro_17"]["delta"], -12)
+            self.assertEqual(cmp_rows["micro_17"]["status"], "BETTER")
+            self.assertEqual(cmp_rows["gpu_late"]["delta"], -6)
+            self.assertEqual(cmp_rows["coop_cam_flips"]["delta"], -9)
+            cmp_txt = triage.format_comparison(rep_b, rep_c)
+            self.assertIn("Before vs After Delta", cmp_txt)
+            self.assertIn("BETTER", cmp_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

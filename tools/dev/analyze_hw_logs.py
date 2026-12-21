@@ -96,6 +96,13 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
     }
     max_unmatched_cur = 0.0
     worst_jitter_windows: list[dict[str, Any]] = []
+    coop_cam = {
+        "present": False,
+        "steps": 0,
+        "max_step_delta": 0.0,
+        "jump_events": 0,
+        "jitter_flips": 0,
+    }
 
     for row in perf_rows:
         hf = as_int(row, "host_frames")
@@ -135,6 +142,18 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
         w_csw = as_int(row, "cadence_switches")
         w_unm_cur = as_float(row, "unmatched_cur") if transitions > 0 else 0.0
         max_unmatched_cur = max(max_unmatched_cur, w_unm_cur)
+        if "coop_cam_steps" in row or "coop_cam_max" in row:
+            coop_cam["present"] = True
+            coop_cam["steps"] = max(coop_cam["steps"], as_int(row, "coop_cam_steps"))
+            coop_cam["max_step_delta"] = max(
+                coop_cam["max_step_delta"], as_float(row, "coop_cam_max")
+            )
+            coop_cam["jump_events"] = max(
+                coop_cam["jump_events"], as_int(row, "coop_cam_jumps")
+            )
+            coop_cam["jitter_flips"] = max(
+                coop_cam["jitter_flips"], as_int(row, "coop_cam_flips")
+            )
 
         jitter_totals["gameplay_repeats"] += w_repeats
         jitter_totals["hold_2p"] += w_hold_2p
@@ -207,6 +226,7 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
         "micro_18_5": as_int(last, "micro_18_5"),
         "micro_20": as_int(last, "micro_20"),
         "micro_25": as_int(last, "micro_25"),
+        "gpu_late": as_int(last, "gpu_late"),
         "drs_enabled": as_int(last, "drs"),
         "drs_min_seen": min(drs_scales) if drs_scales else 0.0,
         "drs_max_seen": max(drs_scales) if drs_scales else 0.0,
@@ -230,6 +250,7 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
             "max_unmatched_cur": round(max_unmatched_cur, 2),
             "worst_windows": worst_jitter_windows,
         },
+        "coop_cam": coop_cam,
         "worst_windows": worst_windows,
     }
 
@@ -251,6 +272,8 @@ def classify_hitch(kv: dict[str, str]) -> tuple[str, float]:
     rt_ms = as_float(kv, "rt_ms")
     gpu_ms = as_float(kv, "gpu_ms")
     swap_ms = as_float(kv, "swap_ms")
+    pacer_ms = as_float(kv, "pacer_ms", -1.0)
+    tail_late = as_int(kv, "tail_late")
 
     candidates = [
         ("fs_sync_read", fs_ms),
@@ -262,9 +285,13 @@ def classify_hitch(kv: dict[str, str]) -> tuple[str, float]:
         ("swap_or_acquire", swap_ms if swap_ms >= 8.0 else 0.0),
         ("gx_frontend", gx_ms if gx_ms >= 8.0 else 0.0),
         ("guest_logic", guest if guest >= 16.0 else 0.0),
-        ("gpu_bound", gpu_ms if gpu_ms >= 14.5 else 0.0),
+        ("gpu_bound", gpu_ms if (gpu_ms >= 14.5 or (tail_late == 1 and gpu_ms >= 12.0)) else 0.0),
         ("render_thread", rt_ms if rt_ms >= 10.0 else 0.0),
         ("fs_bg_read", fs_bg if fs_bg >= 10.0 else 0.0),
+        (
+            "pacer_wait",
+            pacer_ms if (pacer_ms >= 12.0 and rt_ms < 5.0 and swap_ms < 5.0 and gpu_ms < 13.0) else 0.0,
+        ),
     ]
     best_name, best_val = max(candidates, key=lambda x: x[1])
     if best_val < 4.0:
@@ -304,19 +331,97 @@ def parse_hitches(path: pathlib.Path) -> dict[str, Any]:
     raw = path.read_text(errors="replace")
     session = slice_latest_session(raw, ("session_start",))
     events: list[dict[str, Any]] = []
+    gpu_late_events: list[dict[str, Any]] = []
+    markers: list[dict[str, Any]] = []
     thin_frames = 0
     buckets: dict[str, dict[str, Any]] = {}
     frames_by_bucket: dict[str, list[int]] = collections.defaultdict(list)
+    by_screen_map: dict[str, dict[str, Any]] = {}
+
+    cur_stage = "unknown"
+    cur_mode = ""
+    cur_settings = "closed"
+    cur_overlay = "closed"
+
+    def resolve_screen(kv_stage: str = "") -> str:
+        stage = kv_stage if kv_stage else cur_stage
+        if cur_settings == "open":
+            return f"{stage}[settings_menu]"
+        if cur_mode and cur_mode not in ("gameplay", "solo", "none"):
+            return f"{stage}[{cur_mode}]"
+        if cur_overlay == "open":
+            return f"{stage}[title_overlay]"
+        return stage
+
+    def touch_screen(screen: str) -> dict[str, Any]:
+        return by_screen_map.setdefault(
+            screen,
+            {
+                "screen": screen,
+                "hitches": 0,
+                "gpu_late": 0,
+                "max_dt_ms": 0.0,
+                "max_gpu_ms": 0.0,
+                "causes": collections.Counter(),
+            },
+        )
 
     for line in session.splitlines():
         if line.startswith("thin_frame "):
             thin_frames += 1
+            continue
+        if line.startswith("marker "):
+            kv = parse_kv_line(line)
+            ev = kv.get("event", "")
+            detail = kv.get("detail", "")
+            if ev == "stage":
+                cur_stage = detail if detail and detail != "none" else "unknown"
+            elif ev == "mode":
+                cur_mode = detail
+            elif ev == "settings_menu":
+                cur_settings = detail
+            elif ev == "title_overlay":
+                cur_overlay = detail
+            markers.append({
+                "frame": as_int(kv, "frame"),
+                "t": as_float(kv, "t"),
+                "event": ev,
+                "detail": detail,
+            })
+            continue
+        if line.startswith("gpu_late "):
+            kv = parse_kv_line(line)
+            frame = as_int(kv, "frame")
+            dt = as_float(kv, "dt_ms")
+            gpu_ms = as_float(kv, "gpu_ms")
+            stage = kv.get("stage", "")
+            screen = resolve_screen(stage)
+            sc = touch_screen(screen)
+            sc["gpu_late"] += 1
+            sc["max_gpu_ms"] = max(sc["max_gpu_ms"], gpu_ms)
+            gpu_late_events.append({
+                "frame": frame,
+                "t": as_float(kv, "t"),
+                "dt_ms": dt,
+                "gpu_ms": gpu_ms,
+                "rt_ms": as_float(kv, "rt_ms"),
+                "swap_ms": as_float(kv, "swap_ms"),
+                "pacer_ms": as_float(kv, "pacer_ms", -1.0),
+                "gx_ms": as_float(kv, "gx_ms"),
+                "drs": as_float(kv, "drs"),
+                "prepass": as_int(kv, "prepass", -1),
+                "kind": kv.get("kind", ""),
+                "stage": stage or cur_stage,
+                "screen": screen,
+            })
             continue
         if not line.startswith("frame="):
             continue
         kv = parse_kv_line(line)
         frame = as_int(kv, "frame")
         dt = as_float(kv, "dt_ms")
+        stage = kv.get("stage", "")
+        screen = resolve_screen(stage)
         bucket, phase_ms = classify_hitch(kv)
         frames_by_bucket[bucket].append(frame)
         b = buckets.setdefault(bucket, {
@@ -332,6 +437,11 @@ def parse_hitches(path: pathlib.Path) -> dict[str, Any]:
         b["max_phase_ms"] = max(b["max_phase_ms"], phase_ms)
         if len(b["sample_frames"]) < 5:
             b["sample_frames"].append(frame)
+        sc = touch_screen(screen)
+        sc["hitches"] += 1
+        sc["max_dt_ms"] = max(sc["max_dt_ms"], dt)
+        sc["max_gpu_ms"] = max(sc["max_gpu_ms"], as_float(kv, "gpu_ms"))
+        sc["causes"][bucket] += 1
         events.append({
             "frame": frame,
             "dt_ms": dt,
@@ -342,12 +452,21 @@ def parse_hitches(path: pathlib.Path) -> dict[str, Any]:
             "game_ms": as_float(kv, "game_ms"),
             "rt_ms": as_float(kv, "rt_ms"),
             "gpu_ms": as_float(kv, "gpu_ms"),
+            "pacer_ms": as_float(kv, "pacer_ms", -1.0),
             "fs_ms": as_float(kv, "fs_ms"),
             "fs_kb": as_int(kv, "fs_kb"),
             "shgen_ms": as_float(kv, "shgen_ms"),
             "gx_ms": as_float(kv, "gx_ms"),
             "plan_ms": as_float(kv, "plan_ms"),
             "prog_new": as_int(kv, "prog_new"),
+            "drs": as_float(kv, "drs"),
+            "prepass": as_int(kv, "prepass", -1),
+            "kind": kv.get("kind", ""),
+            "tail_late": as_int(kv, "tail_late"),
+            "stage": stage or cur_stage,
+            "screen": screen,
+            "guest_top": kv.get("guest_top", ""),
+            "svc_top": kv.get("svc_top", ""),
         })
 
     ranked = sorted(
@@ -355,14 +474,35 @@ def parse_hitches(path: pathlib.Path) -> dict[str, Any]:
         key=lambda x: (x["total_dt_ms"], x["max_dt_ms"]),
         reverse=True,
     )
+    by_screen = sorted(
+        (
+            {
+                "screen": item["screen"],
+                "hitches": item["hitches"],
+                "gpu_late": item["gpu_late"],
+                "max_dt_ms": round(item["max_dt_ms"], 1),
+                "max_gpu_ms": round(item["max_gpu_ms"], 1),
+                "top_causes": dict(item["causes"].most_common(3)),
+            }
+            for item in by_screen_map.values()
+        ),
+        key=lambda x: (x["hitches"] + x["gpu_late"], x["max_dt_ms"], x["max_gpu_ms"]),
+        reverse=True,
+    )
     events.sort(key=lambda e: e["dt_ms"], reverse=True)
+    gpu_late_events.sort(key=lambda e: e["gpu_ms"], reverse=True)
     return {
         "present": True,
         "count": len(events),
+        "gpu_late_count": len(gpu_late_events),
+        "marker_count": len(markers),
         "thin_frames": thin_frames,
         "ranked_causes": ranked,
+        "by_screen": by_screen,
+        "markers": markers,
         "periodic_cadences": detect_periodic_cadences(frames_by_bucket),
         "worst_events": events,
+        "worst_gpu_late": gpu_late_events,
     }
 
 
@@ -516,6 +656,33 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
         )
 
     h = report["hitches"]
+    if h.get("present") and h.get("by_screen"):
+        has_named_screens = any(s["screen"] != "unknown" for s in h["by_screen"])
+        if has_named_screens or h.get("gpu_late_count", 0) > 0:
+            lines.append(
+                f"--- Breakdown by Screen / Marker (markers={h.get('marker_count', 0)}, "
+                f"gpu_late={h.get('gpu_late_count', 0)}) ---"
+            )
+            for sc in h["by_screen"][:top_n]:
+                cause_str = ", ".join(f"{k}={v}" for k, v in sc["top_causes"].items()) or "-"
+                lines.append(
+                    f"  {sc['screen']:30s} hitches={sc['hitches']:3d} gpu_late={sc['gpu_late']:3d} "
+                    f"max_dt={sc['max_dt_ms']:5.1f}ms max_gpu={sc['max_gpu_ms']:5.1f}ms causes=[{cause_str}]"
+                )
+    if h.get("present") and h.get("gpu_late_count", 0) > 0:
+        lines.append(f"--- Top {min(top_n, len(h['worst_gpu_late']))} GPU-Late Frames (locked-60 visual lag) ---")
+        for gl in h["worst_gpu_late"][:top_n]:
+            extra = ""
+            if gl["drs"] > 0.0:
+                extra += f" drs={gl['drs']:.2f}"
+            if gl["prepass"] >= 0:
+                extra += f" prepass={gl['prepass']}"
+            if gl["kind"]:
+                extra += f" kind={gl['kind']}"
+            lines.append(
+                f"  f={gl['frame']:6d} dt={gl['dt_ms']:4.1f}ms gpu={gl['gpu_ms']:5.1f}ms "
+                f"rt={gl['rt_ms']:4.1f} swap={gl['swap_ms']:4.1f} gx={gl['gx_ms']:.1f}{extra} [{gl['screen']}]"
+            )
     if h.get("present") and h.get("count", 0) > 0:
         lines.append(f"--- Ranked Hitch Causes (n={h['count']}, thin_frames={h['thin_frames']}) ---")
         for item in h["ranked_causes"][:top_n]:
@@ -531,10 +698,23 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
             )
         lines.append(f"--- Top {min(top_n, len(h['worst_events']))} Individual Hitches ---")
         for ev in h["worst_events"][:top_n]:
+            extra = ""
+            if ev.get("pacer_ms", -1.0) >= 0.0:
+                extra += f" pacer={ev['pacer_ms']:.2f}"
+            if ev.get("kind"):
+                extra += f" kind={ev['kind']}"
+            if ev.get("drs", 0.0) > 0.0:
+                extra += f" drs={ev['drs']:.2f}"
+            if ev.get("screen") and ev["screen"] != "unknown":
+                extra += f" screen={ev['screen']}"
+            if ev.get("guest_top"):
+                extra += f" guest_top={ev['guest_top']}"
+            if ev.get("svc_top"):
+                extra += f" svc_top={ev['svc_top']}"
             lines.append(
                 f"  f={ev['frame']:6d} dt={ev['dt_ms']:5.1f}ms [{ev['bucket']}] "
                 f"guest={ev['guest_ms']:.1f} game={ev['game_ms']:.1f} rt={ev['rt_ms']:.1f} gpu={ev['gpu_ms']:.1f} "
-                f"fs={ev['fs_ms']:.1f}({ev['fs_kb']}k) shgen={ev['shgen_ms']:.1f} plan={ev['plan_ms']:.1f} gx={ev['gx_ms']:.1f}"
+                f"fs={ev['fs_ms']:.1f}({ev['fs_kb']}k) shgen={ev['shgen_ms']:.1f} plan={ev['plan_ms']:.1f} gx={ev['gx_ms']:.1f}{extra}"
             )
 
     sp = report["spikes"]
@@ -569,10 +749,12 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
 
     vj = p.get("visual_jitter") if p.get("present") else None
     cp = report.get("coop_probe") or {}
+    cc = p.get("coop_cam") if p.get("present") else None
+    has_coop = bool(cp.get("present") or (cc and cc.get("present")))
     if vj and (
         vj["hold_2p"] or vj["gameplay_repeats"] or vj["repeat_fallbacks"] or
         vj["interp_dropped"] or vj["discontinuities"] or vj["superseded_frames"] or
-        vj["late_steps"] or vj["unmatched_no_camera"] or cp.get("present")
+        vj["late_steps"] or vj["unmatched_no_camera"] or has_coop
     ):
         lines.append(
             "--- Visual / Interpolation / Cadence Jitter (locked-60 judder check) ---"
@@ -587,9 +769,14 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
         )
         if cp.get("present"):
             lines.append(
-                f"  coop_cam: samples={cp['samples']} max_step={cp['cam_max_step_delta']:.1f} "
+                f"  coop_cam(probe): samples={cp['samples']} max_step={cp['cam_max_step_delta']:.1f} "
                 f"jumps={cp['cam_jump_events']} jitter_flips={cp['cam_jitter_flips']} "
                 f"sf={cp['scope_faults']} cf={cp['chain_faults']}"
+            )
+        elif cc and cc.get("present"):
+            lines.append(
+                f"  coop_cam(perf): steps={cc['steps']} max_step={cc['max_step_delta']:.1f} "
+                f"jumps={cc['jump_events']} jitter_flips={cc['jitter_flips']}"
             )
         for jw in vj["worst_windows"][:top_n]:
             lines.append(
@@ -601,20 +788,125 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
     return "\n".join(lines)
 
 
+def build_comparison(baseline: dict[str, Any], current: dict[str, Any]) -> list[dict[str, Any]]:
+    def metric_val(rep: dict[str, Any], key: str) -> float:
+        p = rep.get("perf") or {}
+        h = rep.get("hitches") or {}
+        sp = rep.get("spikes") or {}
+        dk = rep.get("deko3d") or {}
+        vj = p.get("visual_jitter") or {}
+        cp = rep.get("coop_probe") or {}
+        cc = p.get("coop_cam") or {}
+        lookup = {
+            "micro_17": p.get("micro_17", 0),
+            "micro_18_5": p.get("micro_18_5", 0),
+            "micro_20": p.get("micro_20", 0),
+            "micro_25": p.get("micro_25", 0),
+            "hitches": h.get("count", 0),
+            "gpu_late": max(int(p.get("gpu_late", 0)), int(h.get("gpu_late_count", 0))),
+            "spikes": sp.get("count", 0),
+            "gpu_max_ms": p.get("gpu_max_ms", 0.0),
+            "late_scenes": p.get("total_late_scenes", 0),
+            "tail_late": p.get("total_tail_late", 0),
+            "vsync_resets": p.get("vsync_resets", 0),
+            "vsync_unlocked_win": p.get("vsync_unlocked_windows", 0),
+            "raw_copies": dk.get("raw_copies", 0),
+            "console_compiles": dk.get("console_compiles", 0),
+            "hold_2p": vj.get("hold_2p", 0),
+            "gp_repeats": vj.get("gameplay_repeats", 0),
+            "interp_drop": vj.get("interp_dropped", 0),
+            "discontinuities": vj.get("discontinuities", 0),
+            "coop_cam_jumps": cp.get("cam_jump_events", cc.get("jump_events", 0)),
+            "coop_cam_flips": cp.get("cam_jitter_flips", cc.get("jitter_flips", 0)),
+        }
+        return float(lookup.get(key, 0.0))
+
+    specs = [
+        ("micro_17", "micro>=17.0ms", False),
+        ("micro_18_5", "micro>=18.5ms", False),
+        ("micro_20", "micro>=20.0ms", False),
+        ("micro_25", "micro>=25.0ms", False),
+        ("hitches", "hitches_logged", False),
+        ("gpu_late", "gpu_late_events", False),
+        ("spikes", "frame_spikes", False),
+        ("gpu_max_ms", "gpu_max_ms", True),
+        ("late_scenes", "dk_late_scenes", False),
+        ("tail_late", "dk_tail_late", False),
+        ("vsync_resets", "vsync_resets", False),
+        ("raw_copies", "dk_raw_copies", False),
+        ("console_compiles", "console_compiles", False),
+        ("hold_2p", "jitter_hold_2p", False),
+        ("gp_repeats", "jitter_gp_repeats", False),
+        ("interp_drop", "jitter_interp_drop", False),
+        ("discontinuities", "jitter_disc", False),
+        ("coop_cam_jumps", "coop_cam_jumps", False),
+        ("coop_cam_flips", "coop_cam_flips", False),
+    ]
+    rows: list[dict[str, Any]] = []
+    for key, label, is_float in specs:
+        b = metric_val(baseline, key)
+        c = metric_val(current, key)
+        if key.startswith("coop_") and b == 0.0 and c == 0.0:
+            continue
+        delta = c - b
+        status = "SAME" if abs(delta) < 1e-6 else ("BETTER" if delta < 0.0 else "WORSE")
+        rows.append({
+            "metric": key,
+            "label": label,
+            "baseline": round(b, 2) if is_float else int(round(b)),
+            "current": round(c, 2) if is_float else int(round(c)),
+            "delta": round(delta, 2) if is_float else int(round(delta)),
+            "is_float": is_float,
+            "status": status,
+        })
+    return rows
+
+
+def format_comparison(baseline: dict[str, Any], current: dict[str, Any]) -> str:
+    rows = build_comparison(baseline, current)
+    lines = [
+        f"=== Before vs After Delta ({baseline['logs_dir']} -> {current['logs_dir']}) ==="
+    ]
+    for r in rows:
+        if r["is_float"]:
+            lines.append(
+                f"  {r['label']:20s} {r['baseline']:7.2f} -> {r['current']:7.2f}  "
+                f"({r['delta']:+7.2f})  [{r['status']}]"
+            )
+        else:
+            lines.append(
+                f"  {r['label']:20s} {r['baseline']:7d} -> {r['current']:7d}  "
+                f"({r['delta']:+7d})  [{r['status']}]"
+            )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Triage Starboard Switch/Ryujinx hardware logs.")
     ap.add_argument("logs_dir", type=pathlib.Path, help="Path to logs/ directory (or parent dir containing logs/)")
     ap.add_argument("--top", type=int, default=8, help="Max rows per ranked section (default: 8)")
+    ap.add_argument("--compare", type=pathlib.Path, default=None,
+                    help="Optional baseline logs/ directory for a before/after delta table")
     ap.add_argument("--json", action="store_true", help="Emit JSON instead of formatted text")
     args = ap.parse_args(argv)
     if not args.logs_dir.exists():
         print(f"error: path does not exist: {args.logs_dir}", file=sys.stderr)
         return 2
     report = analyze_logs_dir(args.logs_dir)
+    baseline = None
+    if args.compare is not None:
+        if not args.compare.exists():
+            print(f"error: baseline path does not exist: {args.compare}", file=sys.stderr)
+            return 2
+        baseline = analyze_logs_dir(args.compare)
+        report["comparison"] = build_comparison(baseline, report)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
         print(format_report(report, top_n=args.top))
+        if baseline is not None:
+            print()
+            print(format_comparison(baseline, report))
     return 0
 
 

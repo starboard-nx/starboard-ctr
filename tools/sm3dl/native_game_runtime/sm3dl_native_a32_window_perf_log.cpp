@@ -465,7 +465,8 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
         perf << " micro_17=" << hitchMicroBuckets[0].load(std::memory_order_relaxed)
              << " micro_18_5=" << hitchMicroBuckets[1].load(std::memory_order_relaxed)
              << " micro_20=" << hitchMicroBuckets[2].load(std::memory_order_relaxed)
-             << " micro_25=" << hitchMicroBuckets[3].load(std::memory_order_relaxed);
+             << " micro_25=" << hitchMicroBuckets[3].load(std::memory_order_relaxed)
+             << " gpu_late=" << hitchGpuLateEvents.load(std::memory_order_relaxed);
         // Frames that lost their vsync in this window (logs/spikes.txt):
         // refreshes lost, by the stage that went over budget.
         if (frameSpikesEnabled) {
@@ -773,6 +774,15 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
         }
         if (mesa_switch_shader_cache_status != nullptr) {
           perf << " cache_status=\"" << mesa_switch_shader_cache_status() << '"';
+        }
+      }
+      if (const auto formatTitlePerf = StarboardCtr::GetTitleHooks().Cheats.FormatPerfMetrics) {
+        char titlePerfBuf[256];
+        const size_t n = formatTitlePerf(titlePerfBuf, sizeof(titlePerfBuf));
+        if (n > 0U) {
+          const size_t clamped = std::min(n, sizeof(titlePerfBuf) - 1U);
+          titlePerfBuf[clamped] = '\0';
+          perf << ' ' << titlePerfBuf;
         }
       }
       perf << '\n';

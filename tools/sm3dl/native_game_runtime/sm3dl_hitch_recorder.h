@@ -72,7 +72,36 @@ struct HitchSample {
   double CaptureMs = 0.0;
   double UiOverlayMs = 0.0;
   double AcquireWaitMs = 0.0;
+  // Optional extended telemetry (appended only when populated so default callers
+  // and unit tests preserve exact legacy formatting).
+  double PacerWaitMs = -1.0;
+  float DrsScale = 0.0F;
+  const char *FrameKindName = nullptr;
+  bool TailLate = false;
+  int8_t PrepassUsed = -1;
+  uint32_t GuestTopEntryPc = 0U;
+  uint32_t GuestTopExitPc = 0U;
+  uint32_t GuestTopThreadPc = 0U;
+  float GuestTopMs = 0.0F;
+  uint32_t SvcTopImm = 0U;
+  uint32_t SvcTopPc = 0U;
+  float SvcTopMs = 0.0F;
 };
+
+// Format a timeline state-change marker for logs/hitches.txt so automated
+// log analysis can attribute hitches and GPU-late frames to exact screens/modes.
+[[nodiscard]] inline std::string FormatHitchMarker(uint64_t hostFrame,
+                                                   double nowSeconds,
+                                                   const char *event,
+                                                   const char *detail) {
+  char text[256];
+  std::snprintf(text, sizeof(text),
+                "marker frame=%llu t=%.3f event=%s detail=%s\n",
+                static_cast<unsigned long long>(hostFrame), nowSeconds,
+                (event != nullptr && event[0] != '\0') ? event : "?",
+                (detail != nullptr && detail[0] != '\0') ? detail : "none");
+  return std::string(text);
+}
 
 // A game frame with far fewer draws than the frames on either side of it:
 // one picture with part of the scene missing. The line tells a frame the
@@ -149,10 +178,14 @@ public:
   // Micro-hitch frame buckets (>17.0 ms, >18.5 ms, >20.0 ms, >25.0 ms) always
   // tracked at O(1) cost per present so perf.txt exposes subtle 60 Hz blips.
   static constexpr std::array<double, 4U> kMicroBucketThresholdsMs{17.0, 18.5, 20.0, 25.0};
+  // Rate-limit gpu_late lines when CPU dt_ms stays <= triggerMs so sustained
+  // GPU overruns capture burst starts and periodic samples without flooding SD.
+  static constexpr uint64_t kGpuLateMinIntervalFrames = 10U;
   const std::array<uint64_t, 4U> &MicroBuckets() const noexcept { return mMicroBuckets; }
+  uint64_t GpuLateTotal() const noexcept { return mGpuLateTotal; }
 
   // A presentation at `nowSeconds`; targetMs = expected interval (33.3 at
-  // 30 FPS). Returns the hitch line, if there was one.
+  // 30 FPS). Returns the hitch line (or rate-limited gpu_late line), if any.
   std::optional<std::string> Observe(double nowSeconds, uint64_t hostFrame,
                                      double targetMs, const HitchSample &sample) {
     std::optional<std::string> line;
@@ -168,13 +201,67 @@ public:
                                     ? sample.ProgramsLive - mPrevious.ProgramsLive
                                     : 0U;
       const double triggerMs = mThresholdMs > 0.0 ? mThresholdMs : (targetMs * mThreshold);
+      const bool hasStage = sample.StageName != nullptr && sample.StageName[0] != '\0';
+      const bool hasKind = sample.FrameKindName != nullptr && sample.FrameKindName[0] != '\0';
+      const auto appendExtended = [&](char *buf, size_t cap, int &n, bool includeGuestTop) {
+        if (sample.PacerWaitMs >= 0.0 && static_cast<size_t>(n) < cap) {
+          const int added = std::snprintf(
+              buf + n, cap - static_cast<size_t>(n), " pacer_ms=%.2f", sample.PacerWaitMs);
+          if (added > 0) n += added;
+        }
+        if (hasKind && static_cast<size_t>(n) < cap) {
+          const int added = std::snprintf(
+              buf + n, cap - static_cast<size_t>(n), " kind=%s", sample.FrameKindName);
+          if (added > 0) n += added;
+        }
+        if (sample.DrsScale > 0.0F && static_cast<size_t>(n) < cap) {
+          const int added = std::snprintf(
+              buf + n, cap - static_cast<size_t>(n), " drs=%.2f",
+              static_cast<double>(sample.DrsScale));
+          if (added > 0) n += added;
+        }
+        if (sample.PrepassUsed >= 0 && static_cast<size_t>(n) < cap) {
+          const int added = std::snprintf(
+              buf + n, cap - static_cast<size_t>(n), " prepass=%d",
+              static_cast<int>(sample.PrepassUsed));
+          if (added > 0) n += added;
+        }
+        if (includeGuestTop) {
+          if (sample.TailLate && static_cast<size_t>(n) < cap) {
+            const int added = std::snprintf(
+                buf + n, cap - static_cast<size_t>(n), " tail_late=1");
+            if (added > 0) n += added;
+          }
+          if (sample.GuestTopMs >= 0.5F && static_cast<size_t>(n) < cap) {
+            const int added = std::snprintf(
+                buf + n, cap - static_cast<size_t>(n),
+                " guest_top=%08x->%08x@%08x:%.2f",
+                static_cast<unsigned>(sample.GuestTopEntryPc),
+                static_cast<unsigned>(sample.GuestTopExitPc),
+                static_cast<unsigned>(sample.GuestTopThreadPc),
+                static_cast<double>(sample.GuestTopMs));
+            if (added > 0) n += added;
+          }
+          if (sample.SvcTopMs >= 0.5F && static_cast<size_t>(n) < cap) {
+            const int added = std::snprintf(
+                buf + n, cap - static_cast<size_t>(n),
+                " svc_top=0x%02x@%08x:%.2f",
+                static_cast<unsigned>(sample.SvcTopImm),
+                static_cast<unsigned>(sample.SvcTopPc),
+                static_cast<double>(sample.SvcTopMs));
+            if (added > 0) n += added;
+          }
+        }
+      };
       if (dtMs > triggerMs) {
+        if (sample.TailLate) {
+          ++mGpuLateTotal;
+        }
         const HitchCause cause = Classify(targetMs, sample, textures, programs);
         ++mCounts[static_cast<size_t>(cause)];
         ++mTotal;
         const auto grown = [](uint64_t now, uint64_t before) { return now > before ? now - before : 0U; };
-        char text[768];
-        const bool hasStage = sample.StageName != nullptr && sample.StageName[0] != '\0';
+        char text[1024];
         const bool hasPhases = sample.GxWorkMs > 0.0 || sample.CaptureMs > 0.0 ||
                                sample.UiOverlayMs > 0.0 || sample.AcquireWaitMs > 0.0;
         int n = std::snprintf(
@@ -224,12 +311,39 @@ public:
                 " stage=%s", sample.StageName);
             if (added > 0) n += added;
           }
+          appendExtended(text, sizeof(text), n, true);
           if (static_cast<size_t>(n) + 1U < sizeof(text)) {
             text[n++] = '\n';
             text[n] = '\0';
           }
         }
         line.emplace(text);
+      } else if (sample.TailLate) {
+        ++mGpuLateTotal;
+        if (!mHasGpuLate || hostFrame >= mLastGpuLateFrame + kGpuLateMinIntervalFrames) {
+          mHasGpuLate = true;
+          mLastGpuLateFrame = hostFrame;
+          char text[512];
+          int n = std::snprintf(
+              text, sizeof(text),
+              "gpu_late frame=%llu t=%.3f dt_ms=%.1f gpu_ms=%.1f rt_ms=%.1f swap_ms=%.1f gx_ms=%.2f",
+              static_cast<unsigned long long>(hostFrame), nowSeconds, dtMs,
+              sample.GpuMs, sample.RenderBusyMs, sample.SwapMs, sample.GxWorkMs);
+          if (n > 0 && static_cast<size_t>(n) < sizeof(text)) {
+            appendExtended(text, sizeof(text), n, false);
+            if (hasStage && static_cast<size_t>(n) < sizeof(text)) {
+              const int added = std::snprintf(
+                  text + n, sizeof(text) - static_cast<size_t>(n),
+                  " stage=%s", sample.StageName);
+              if (added > 0) n += added;
+            }
+            if (static_cast<size_t>(n) + 1U < sizeof(text)) {
+              text[n++] = '\n';
+              text[n] = '\0';
+            }
+          }
+          line.emplace(text);
+        }
       }
     }
     mHasPrevious = true;
@@ -261,6 +375,9 @@ private:
   double mPreviousSeconds = 0.0;
   HitchSample mPrevious;
   uint64_t mTotal = 0U;
+  uint64_t mGpuLateTotal = 0U;
+  bool mHasGpuLate = false;
+  uint64_t mLastGpuLateFrame = 0U;
   std::array<uint64_t, static_cast<size_t>(HitchCause::Count)> mCounts{};
   std::array<uint64_t, 4U> mMicroBuckets{};
 };

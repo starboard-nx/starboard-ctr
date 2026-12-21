@@ -516,6 +516,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
     window.EndFrame();
   }
   const double pairedSwapMs = FastSecondsSince(swapStart) * 1000.0;
+  lastSwapMs = pairedSwapMs;
   StarboardCtr::HdRumble::TickHostFrame(1.0F / 60.0F);
   (void)RenderWaitClock().Take();
 #if defined(__SWITCH__)
@@ -537,7 +538,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
   retiredVisualFrame.reset();
   gPresentedTimestamps.PushNow();
   const uint64_t pairedLateStepsBefore = cadenceGovernor.Stats().LateSteps;
-  ObservePresentCadence(presentedKind);
+  ObservePresentCadence(presentedKind, pacerWaitMs);
   const bool pairedStepLate =
       cadenceGovernor.Stats().LateSteps != pairedLateStepsBefore;
   const bool pairedPresentOrVsyncMissed = ObserveRenderHeadroomPresentMissed(
