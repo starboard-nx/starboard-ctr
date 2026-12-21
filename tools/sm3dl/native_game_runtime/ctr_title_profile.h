@@ -551,7 +551,7 @@ struct CtrTitleProfile {
             return width >= MinWidth && width <= MaxWidth && height >= MinHeight && height <= MaxHeight;
         }
     };
-    static constexpr size_t kMaxLowerDrawProbes = 4U;
+    static constexpr size_t kMaxLowerDrawProbes = 8U;
     std::array<LowerDrawProbe, kMaxLowerDrawProbes> LowerDrawProbes{};
     uint8_t LowerDrawProbeCount = 0U;
     constexpr void AddLowerDrawProbe(const LowerDrawProbe& probe) noexcept {
@@ -582,6 +582,15 @@ struct CtrTitleProfile {
         float ChildPadTop = 12.0F;
         float ChildPadBottom = 64.0F;
         float Scale = 0.62F;
+        // Vertical anchor inside the source box: 0.0 = top-anchored (keeps top
+        // pointer hugging the pin above), 1.0 = bottom-anchored (legacy default).
+        float AnchorY = 1.0F;
+        float OffsetY = 0.0F;
+        // Optional LowerDrawProbe index for the marker that spawned this popup.
+        // When present on the current lower pass, keeps the marker's horizontal
+        // position fixed under scaling and auto-anchors to bottom (popup above
+        // marker) or top (popup below marker) so the pointer tail never drifts.
+        int8_t AnchorProbeIndex = -1;
         float ClampLeft = 58.0F;
         float ClampTop = 10.0F;
         float ClampRight = 246.0F;

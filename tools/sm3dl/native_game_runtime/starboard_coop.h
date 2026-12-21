@@ -966,6 +966,10 @@ struct FramingParams {
     float TargetTime = 0.35F;
     float OffscreenGraceSeconds = 1.5F;
     float LeashDistance = 40.0F;
+    // When true, shift game.Target by (groupCentre - targets[0].Position) instead
+    // of pulling directly toward player feet, preserving native camera height/lead
+    // and smoothly framing lone active P2 when P1 is bubbled.
+    bool PreserveAnchorOffset = false;
 };
 
 enum class Rescue : uint8_t { None, Bubble, Warp };
@@ -1000,8 +1004,10 @@ struct SharedCameraState {
     std::array<float, kMaxPorts> Offscreen{};
     bool Started = false;
     std::array<uint8_t, 3> Reserved{};  // always zero: no padding, so equal states are equal bytes
+    float ExtraVel = 0.0F;
+    Vec3 OffsetVel{};
 };
-static_assert(sizeof(SharedCameraState) == 4U + sizeof(Vec3) + 4U * kMaxPorts + 4U, "no padding");
+static_assert(sizeof(SharedCameraState) == 4U + sizeof(Vec3) + 4U * kMaxPorts + 4U + 4U + sizeof(Vec3), "no padding");
 
 class SharedCamera {
   public:
@@ -1012,9 +1018,13 @@ class SharedCamera {
         mOffset = {};
         mOffscreen = {};
         mStarted = false;
+        mExtraVel = 0.0F;
+        mOffsetVel = {};
     }
 
-    [[nodiscard]] SharedCameraState SaveState() const noexcept { return {mExtra, mOffset, mOffscreen, mStarted}; }
+    [[nodiscard]] SharedCameraState SaveState() const noexcept {
+        return {mExtra, mOffset, mOffscreen, mStarted, {}, mExtraVel, mOffsetVel};
+    }
     // False after Reset until the next Update: no smoothing state is held.
     [[nodiscard]] bool Started() const noexcept { return mStarted; }
     void LoadState(const SharedCameraState& s) noexcept {
@@ -1022,6 +1032,16 @@ class SharedCamera {
         mOffset = s.Offset;
         mOffscreen = s.Offscreen;
         mStarted = s.Started;
+        mExtraVel = s.ExtraVel;
+        mOffsetVel = s.OffsetVel;
+    }
+
+    // Shift stored offset when the underlying anchor player teleports (e.g. P1 popping
+    // out of a bubble beside P2) so the live camera target stays continuous with zero jump.
+    void ShiftAnchor(Vec3 anchorDelta) noexcept {
+        if (mStarted) {
+            mOffset = mOffset - anchorDelta;
+        }
     }
 
     FramingResult Update(float dt, const CameraPose& game, std::span<const CoopTarget> targets) noexcept {
@@ -1049,27 +1069,42 @@ class SharedCamera {
         Vec3 wantOffset{};
         if (activeCount >= 2) {
             centre = centre * (1.0F / static_cast<float>(activeCount));
-            const Vec3 framedTarget = Lerp(game.Target, centre, mParams.FollowWeight);
+            Vec3 framedRef = centre;
+            if (mParams.PreserveAnchorOffset && n > 0U) {
+                wantOffset = (centre - targets[0].Position) * mParams.FollowWeight;
+            } else {
+                const Vec3 framedTarget = Lerp(game.Target, centre, mParams.FollowWeight);
+                framedRef = framedTarget;
+                wantOffset = framedTarget - game.Target;
+            }
             float radius = 0.0F;
             for (std::size_t i = 0; i < n; ++i) {
                 if (!targets[i].Active) continue;
-                radius = std::max(radius, Length(targets[i].Position - framedTarget) + targets[i].Radius);
+                radius = std::max(radius, Length(targets[i].Position - framedRef) + targets[i].Radius);
             }
             const float tanHalf = std::tan(game.FovY * 0.5F) * std::min(1.0F, game.Aspect);
             const float theta = std::atan(tanHalf * (1.0F - mParams.Margin));
             const float needed = radius / std::max(std::sin(theta), 1e-3F);
             wantExtra = std::clamp(needed - gameDist, 0.0F, mParams.MaxExtraDistance);
-            wantOffset = framedTarget - game.Target;
+        } else if (activeCount == 1 && mParams.PreserveAnchorOffset && leader > 0 && n > 0U) {
+            // Single active non-anchor player (e.g. P1 is bubbled while P2 plays):
+            // smoothly centre the shared camera on the sole active player.
+            wantOffset = (targets[static_cast<std::size_t>(leader)].Position - targets[0].Position) *
+                         mParams.FollowWeight;
         }
 
         if (!mStarted || !(dt > 0.0F)) {
             mExtra = wantExtra;
             mOffset = wantOffset;
+            mExtraVel = 0.0F;
+            mOffsetVel = {};
             mStarted = true;
         } else {
             const float tz = wantExtra > mExtra ? mParams.ZoomOutTime : mParams.ZoomInTime;
-            mExtra += (wantExtra - mExtra) * Blend(dt, tz);
-            mOffset = Lerp(mOffset, wantOffset, Blend(dt, mParams.TargetTime));
+            mExtra = SmoothDamp(mExtra, wantExtra, mExtraVel, tz, dt);
+            mOffset.x = SmoothDamp(mOffset.x, wantOffset.x, mOffsetVel.x, mParams.TargetTime, dt);
+            mOffset.y = SmoothDamp(mOffset.y, wantOffset.y, mOffsetVel.y, mParams.TargetTime, dt);
+            mOffset.z = SmoothDamp(mOffset.z, wantOffset.z, mOffsetVel.z, mParams.TargetTime, dt);
         }
 
         out.ExtraDistance = mExtra;
@@ -1103,9 +1138,19 @@ class SharedCamera {
     }
 
   private:
-    static float Blend(float dt, float timeConstant) noexcept {
-        if (!(timeConstant > 0.0F)) return 1.0F;
-        return 1.0F - std::exp(-dt / timeConstant);
+    // Critically-damped 2nd-order spring (C1 continuous velocity, zero overshoot).
+    static float SmoothDamp(float cur, float target, float& vel, float smoothTime, float dt) noexcept {
+        if (!(smoothTime > 1e-4F)) {
+            vel = 0.0F;
+            return target;
+        }
+        const float omega = 2.0F / smoothTime;
+        const float x = omega * dt;
+        const float expFactor = 1.0F / (1.0F + x + 0.48F * x * x + 0.235F * x * x * x);
+        const float change = cur - target;
+        const float temp = (vel + omega * change) * dt;
+        vel = (vel - omega * temp) * expFactor;
+        return target + (change + temp) * expFactor;
     }
 
     FramingParams mParams;
@@ -1113,6 +1158,8 @@ class SharedCamera {
     Vec3 mOffset{};
     std::array<float, kMaxPorts> mOffscreen{};
     bool mStarted = false;
+    float mExtraVel = 0.0F;
+    Vec3 mOffsetVel{};
 };
 
 // ---------------------------------------------------------------------------

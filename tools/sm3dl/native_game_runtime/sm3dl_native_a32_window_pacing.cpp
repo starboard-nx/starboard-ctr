@@ -145,6 +145,10 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
         options.DynamicResolutionText);
     if (!visualInterpolationEnabled) {
       drsConfig.HiddenGpuMs = 1.5;
+      // Native 60 Hz titles: allow GPU-bound late-tail feedback (early_tail_late)
+      // down to ~8.7 ms (52% of 16.67 ms) so guest + peak GPU stays inside 16.67 ms,
+      // while pure CPU stalls never drop scale.
+      drsConfig.GpuBoundFraction = 0.52;
     }
     dynamicResolutionActive = options.DynamicResolution &&
                               backendScale.Supported &&
@@ -293,7 +297,8 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     glFlush();
   }
 #endif
-  const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result) {
+  const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result,
+                               bool tailLate) {
     if (result.Kind >= gpuMs.size()) return;
     spikeGpuMs = result.Milliseconds; // newest GPU result (logs/spikes.txt)
     gpuMs[result.Kind] += result.Milliseconds;
@@ -316,15 +321,18 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
            cadenceGovernor.DropsInBetween());
       const double busyPairMs = 2.0 * drsRenderBusyAverageMs;
       (void)dynamicResolution.ObservePair(
-          pairMs, shedding &&
-                      pairMs + dynamicResolution.Config().HiddenGpuMs >=
-                          busyPairMs);
+          pairMs,
+          shedding &&
+              pairMs + dynamicResolution.Config().HiddenGpuMs >= busyPairMs,
+          !visualInterpolationEnabled && tailLate);
     }
     // Both sides of a frame overlap the neighbouring frames: the pair fits
     // only if each fits.
     observe(result.Kind, std::max(result.Milliseconds, result.CpuMilliseconds));
   };
-  timer.Poll(onGpuResult);
+  timer.Poll([&](const Sm3dlNativeGame::NativeGpuFrameTime &result) {
+    onGpuResult(result, false);
+  });
   for (Fast::Deko3dGpuFrame frame; deko3dTiming && Fast::Deko3dTakeGpuFrame(frame);) {
     // config/depth_prepass = auto: feed pure GPU time so step-frame
     // Prepare+Sample CPU time never masks a GPU depth-prepass win.
@@ -338,7 +346,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     result.Kind = frame.Kind;
     result.Milliseconds = frame.Milliseconds;
     result.CpuMilliseconds = frame.CpuMilliseconds;
-    onGpuResult(result);
+    onGpuResult(result, frame.TailLate);
   }
   if (!gpuAvailable) {
     // No GPU clock (yet): render-thread time only. The swap is left out:

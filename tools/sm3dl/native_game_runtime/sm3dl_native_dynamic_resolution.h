@@ -82,6 +82,13 @@ struct DynamicResolutionConfig {
   // Governor shedding counts as over only with a GPU pair at least this
   // fraction of the budget.
   double GpuBoundFraction = 0.65;
+  // Sporadic GPU tail misses (early_tail_late: GPU missed scanout deadline even
+  // when average GPU ms looks under budget because guest + peak GPU > 16.7 ms).
+  // Step down once TailLateDownCount GPU-bound late tails occur within
+  // TailLateWindowSteps, and hold up-steps for TailLateHoldUpSteps after any miss.
+  uint32_t TailLateWindowSteps = 150U;
+  uint32_t TailLateDownCount = 2U;
+  uint32_t TailLateHoldUpSteps = 180U;
   // Pin at MinScale inside the MaxScale allocation ("fixed=3" in config), for
   // deterministic sub-rectangle / direct-scanout verification on fast GPUs.
   bool PinMinScale = false;
@@ -169,6 +176,9 @@ public:
     mUnder = 0U;
     mSinceUp = 0U;
     mLastWasUp = false;
+    mTailLateWindowSteps = 0U;
+    mTailLateWindowCount = 0U;
+    mTailLateHoldUp = 0U;
     mBackoff.fill(1U);
   }
 
@@ -208,8 +218,10 @@ public:
   // One step frame's pair cost at the current scale (ms of GPU, as the
   // timer measures it; HiddenGpuMs is added here). governorShedding: the
   // interpolation/cadence governor is dropping in-between frames now.
+  // tailLate: the GPU missed the display swap deadline on this frame (early_tail_late).
   // Returns true when the scale changed.
-  bool ObservePair(double pairMs, bool governorShedding = false) noexcept {
+  bool ObservePair(double pairMs, bool governorShedding = false,
+                   bool tailLate = false) noexcept {
     // The exponent bits, not std::isfinite: the Switch build (GCC, -ffast-math, so
     // -ffinite-math-only) folds isfinite to true and `!(x > 0)` to `x <= 0`, which let a
     // NaN or infinite sample through (sm3dl_native_dynamic_resolution_tests, built the same way).
@@ -221,9 +233,9 @@ public:
       ++mStats.Steps;
       return false;
     }
-    const bool shedOver =
-        governorShedding &&
-        pairMs >= mConfig.GpuBoundFraction * mBudgetMs;
+    const bool gpuBound = pairMs >= mConfig.GpuBoundFraction * mBudgetMs;
+    const bool shedOver = governorShedding && gpuBound;
+    const bool tailLateOver = tailLate && gpuBound;
     pairMs += std::max(0.0, mConfig.HiddenGpuMs);
     ++mStats.Steps;
     if (mLastWasUp && mSinceUp < mConfig.BounceWindow &&
@@ -236,6 +248,22 @@ public:
       --mSettle;
       return false;
     }
+    if (mTailLateHoldUp > 0U) {
+      --mTailLateHoldUp;
+    }
+    if (mConfig.TailLateWindowSteps > 0U && mTailLateWindowCount > 0U) {
+      if (++mTailLateWindowSteps >= mConfig.TailLateWindowSteps) {
+        mTailLateWindowSteps = 0U;
+        mTailLateWindowCount = 0U;
+      }
+    }
+    if (tailLateOver) {
+      if (mTailLateWindowCount == 0U) {
+        mTailLateWindowSteps = 0U;
+      }
+      ++mTailLateWindowCount;
+      mTailLateHoldUp = mConfig.TailLateHoldUpSteps;
+    }
     if (mAverageMs <= 0.0) {
       mAverageMs = pairMs;
     } else {
@@ -244,11 +272,15 @@ public:
     }
     if (mLevels == 0U)
       return false;
-    if (shedOver)
+    const bool sporadicTailDown =
+        tailLateOver && mConfig.TailLateDownCount > 0U &&
+        mTailLateWindowCount >= mConfig.TailLateDownCount;
+    if (shedOver || tailLateOver)
       ++mStats.Shedding;
-    if (mAverageMs > mConfig.DownFraction * mBudgetMs || shedOver) {
+    if (mAverageMs > mConfig.DownFraction * mBudgetMs || shedOver || sporadicTailDown) {
       mUnder = 0U;
-      if (mLevel < mLevels && ++mOver >= std::max<uint32_t>(1U, mConfig.DownAfter)) {
+      if (mLevel < mLevels &&
+          (sporadicTailDown || ++mOver >= std::max<uint32_t>(1U, mConfig.DownAfter))) {
         if (mLastWasUp && mSinceUp < mConfig.BounceWindow) {
           // The up step did not hold: wait longer before the next try.
           ++mStats.Bounces;
@@ -268,7 +300,7 @@ public:
       mUnder = 0U;
       return false;
     }
-    if (!governorShedding &&
+    if (!governorShedding && mTailLateHoldUp == 0U &&
         PredictedUpPairMs() <= mConfig.UpFraction * mBudgetMs) {
       const uint32_t wait = std::max<uint32_t>(1U, mConfig.UpAfter) *
                             std::max<uint32_t>(1U, mBackoff[mLevel - 1U]);
@@ -303,6 +335,8 @@ private:
     mSettle = mConfig.SettleSteps;
     mOver = 0U;
     mUnder = 0U;
+    mTailLateWindowSteps = 0U;
+    mTailLateWindowCount = 0U;
   }
 
   DynamicResolutionConfig mConfig{};
@@ -315,6 +349,9 @@ private:
   uint32_t mUnder = 0U;
   uint32_t mSinceUp = 0U;
   bool mLastWasUp = false;
+  uint32_t mTailLateWindowSteps = 0U;
+  uint32_t mTailLateWindowCount = 0U;
+  uint32_t mTailLateHoldUp = 0U;
   std::array<uint32_t, kMaxLevels> mBackoff{};
   DynamicResolutionStats mStats{};
 };

@@ -352,6 +352,42 @@ void TestBackendAppliesAtFirstDraw() {
   CHECK(applied == 6);
 }
 
+// Native 60 Hz sporadic early_tail_late (e.g. 2-4 missed scanout deadlines per
+// 150 frames at ~11.4 ms GPU avg + ~7 ms guest): steps down cleanly and holds
+// until late tails stop, while fitting areas with 0 late tails stay at 4.5x.
+void TestNative60HzSporadicTailLate() {
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 4.5F;
+  cfg.MinScale = 3.0F;
+  cfg.HiddenGpuMs = 1.5;
+  cfg.GpuBoundFraction = 0.52;
+  DynamicResolutionController c;
+  c.Configure(cfg, 1000.0 / 60.0);
+  // Outside heavy area: 11.5 ms GPU with 0 late tails stays at crisp 4.5x.
+  for (int i = 0; i < 300; ++i)
+    (void)c.ObservePair(11.5, false, false);
+  CHECK(Near(c.Scale(), 4.5));
+  CHECK(c.Stats().Changes == 0U);
+  // Heavy area: 11.4 ms avg, but frames 30 and 75 miss early_tail_late -> steps down!
+  for (int i = 0; i < 90; ++i)
+    (void)c.ObservePair(11.4, false, i == 30 || i == 75);
+  CHECK(Near(c.Scale(), 4.25));
+  // Single sporadic late tail holds up-steps without bouncing back up to 4.5x.
+  for (int i = 0; i < 150; ++i)
+    (void)c.ObservePair(10.0, false, i == 50);
+  CHECK(Near(c.Scale(), 4.25));
+  // Leave heavy area (0 late tails, lower GPU cost): smoothly recovers to 4.5x.
+  for (int i = 0; i < 300; ++i)
+    (void)c.ObservePair(9.0, false, false);
+  CHECK(Near(c.Scale(), 4.5));
+  // Pure CPU stall (low GPU ms + tailLate) never drops resolution.
+  DynamicResolutionController cpuOnly;
+  cpuOnly.Configure(cfg, 1000.0 / 60.0);
+  for (int i = 0; i < 300; ++i)
+    (void)cpuOnly.ObservePair(4.0, false, (i % 10) == 0);
+  CHECK(Near(cpuOnly.Scale(), 4.5));
+}
+
 } // namespace
 
 int main() {
@@ -359,6 +395,7 @@ int main() {
   TestTour19FittingAreasStay();
   TestGovernorSheddingGoesDown();
   TestNoUpWhileShedding();
+  TestNative60HzSporadicTailLate();
   TestBackendAppliesAtFirstDraw();
   TestParser();
   TestLevels();

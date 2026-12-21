@@ -865,7 +865,7 @@ void NativeA32WindowSession::RunGuestRefresh(
   const uint32_t foregroundResumeBackgroundQuantum =
       native60Hz
           ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
-          : Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum;
+          : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
   {
     Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
         foregroundResumeBackgroundQuantum);
@@ -918,7 +918,7 @@ void NativeA32WindowSession::RunGuestRefresh(
           refreshHadNativeDraws
               ? (native60Hz
                      ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget
-                     : Sm3dlNativeGame::NativeLoadBoost::kDefaultBackgroundBlockQuantum)
+                     : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawBlockBudget)
               : Sm3dlNativeGame::NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum;
       const auto sliceStart = FastClockNow();
       {

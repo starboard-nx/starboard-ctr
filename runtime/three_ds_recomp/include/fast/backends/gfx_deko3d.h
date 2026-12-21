@@ -252,6 +252,8 @@ struct Deko3dGpuFrame {
     uint8_t Kind = 0;
     // How the frame was drawn (the caller's tag; 1 = with the depth-only pass).
     uint8_t Variant = 0;
+    // True when GPU work had not finished before dkQueuePresentImage (early_tail_late).
+    bool TailLate = false;
     double Milliseconds = 0.0;
     double CpuMilliseconds = 0.0;
 };

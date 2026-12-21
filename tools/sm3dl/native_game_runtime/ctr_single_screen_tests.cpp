@@ -5974,6 +5974,71 @@ void TestCtrWidescreenFilter() {
                     Near(popBatch.Draws[0].State.Viewport.HalfWidth, 120.0F * 0.60F, 0.5F) &&
                     Near(popBatch.Draws[1].State.Viewport.HalfWidth, 120.0F * 0.60F, 0.5F),
                 "LowerPopupTransform must scale container + child, clamp inside bounds, and export Src/Dst");
+
+        // 6b. LowerPopupTransform with AnchorY = 0.0 keeps DstTop locked to SrcTop
+        //     so a top-pointer popup stays directly beneath its pin instead of dropping away.
+        CtrWidescreenFilter topPopFilter(queue, mem, kWide);
+        popCfg.AnchorY = 0.0F;
+        topPopFilter.SetLowerPopupTransform(popCfg);
+        Require(topPopFilter.SubmitDrawPacket(makeLowerRect(110.0F, 80.0F, 300.0F, 130.0F)), "top popup bg");
+        Require(topPopFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "top popup xfer");
+        (void)queue.TakePendingBatch();
+        const auto topPopBounds = topPopFilter.LastLowerPopupBounds();
+        Require(topPopBounds.Active && Near(topPopBounds.DstTop, 80.0F, 0.2F) &&
+                    Near(topPopBounds.DstBottom, 80.0F + 50.0F * 0.60F, 0.3F),
+                "LowerPopupTransform with AnchorY=0 must anchor top edge to SrcTop");
+
+        // 6c. AnchorProbeIndex locks horizontal tail fixed-point to marker X and auto-picks
+        //     bottom-anchor when popup sits above marker, top-anchor when popup sits below marker.
+        {
+            auto makeLowerSprite = [&](float left, float top, float right, float bottom) {
+                auto pkt = makeLowerRect(left, top, right, bottom);
+                const float x0 = (240.0F - bottom) / 120.0F - 1.0F;
+                const float x1 = (240.0F - top) / 120.0F - 1.0F;
+                const float y0 = (320.0F - right) / 160.0F - 1.0F;
+                const float y1 = (320.0F - left) / 160.0F - 1.0F;
+                const float verts[24] = {
+                    x0, y0, 0.0F, 1.0F, x1, y0, 0.0F, 1.0F, x1, y1, 0.0F, 1.0F,
+                    x0, y0, 0.0F, 1.0F, x1, y1, 0.0F, 1.0F, x0, y1, 0.0F, 1.0F,
+                };
+                Require(memory.WriteBytes(
+                            kGuestBase + kVertexOffset,
+                            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts))),
+                        "write 6-vtx sprite");
+                pkt.Registers[0x228U] = 6U;
+                return pkt;
+            };
+            CtrWidescreenFilter pinFilter(queue, mem, kWide);
+            CtrTitleProfile::LowerDrawProbe markerProbe{};
+            markerProbe.MinWidth = 30.0F; markerProbe.MaxWidth = 42.0F;
+            markerProbe.MinHeight = 60.0F; markerProbe.MaxHeight = 80.0F;
+            pinFilter.SetLowerDrawProbes(&markerProbe, 1U);
+            CtrTitleProfile::LowerPopupTransform pinPopCfg = popCfg;
+            pinPopCfg.Scale = 0.56F;
+            pinPopCfg.ClampLeft = 10.0F; pinPopCfg.ClampRight = 248.0F;
+            pinPopCfg.AnchorProbeIndex = 0;
+            pinFilter.SetLowerPopupTransform(pinPopCfg);
+            // Popup ABOVE marker (marker at cx=192, cy=144; popup [69.5..242.5, 69..133]).
+            Require(pinFilter.SubmitDrawPacket(makeLowerSprite(174.4F, 108.5F, 209.6F, 178.9F)), "marker bottom");
+            Require(pinFilter.SubmitDrawPacket(makeLowerRect(69.5F, 69.0F, 242.5F, 133.0F)), "popup above");
+            Require(pinFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "xfer above");
+            (void)queue.TakePendingBatch();
+            const auto aboveB = pinFilter.LastLowerPopupBounds();
+            const float expectedLeft = 192.0F - (192.0F - 69.5F) * 0.56F;
+            Require(aboveB.Active && Near(aboveB.DstLeft, expectedLeft, 0.4F) &&
+                        Near(aboveB.DstBottom, 133.0F, 0.3F),
+                    "AnchorProbeIndex must bottom-anchor and pin-lock X when popup is above marker");
+
+            // Popup BELOW marker (marker at cx=192, cy=28; popup [69.5..242.5, 54..118]).
+            Require(pinFilter.SubmitDrawPacket(makeLowerSprite(174.4F, -6.5F, 209.6F, 63.9F)), "marker top");
+            Require(pinFilter.SubmitDrawPacket(makeLowerRect(69.5F, 54.0F, 242.5F, 118.0F)), "popup below");
+            Require(pinFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "xfer below");
+            (void)queue.TakePendingBatch();
+            const auto belowB = pinFilter.LastLowerPopupBounds();
+            Require(belowB.Active && Near(belowB.DstLeft, expectedLeft, 0.4F) &&
+                        Near(belowB.DstTop, 54.0F, 0.3F),
+                    "AnchorProbeIndex must top-anchor and pin-lock X when popup is below marker");
+        }
     }
 
     // 14. Starboard-wide 3D depthless VFX rejection & AlignXWhenRegionMask:

@@ -1345,6 +1345,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     const uint64_t ns = GpuTicksToNs(t[3] - t[0]);
     gPerfGpuNs.fetch_add(ns, std::memory_order_relaxed);
     StoreMax(gPerfGpuMaxNs, ns);
+    bool tailLate = false;
     if (split && t[1] >= t[0] && t[3] >= t[1] && t[3] >= t[2]) {
         // When SubmitTail() ran before the pacer wait, t[2] is submitted while
         // the scene may still be running so t[2] - t[1] is naturally near zero;
@@ -1353,6 +1354,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
         const bool late = slot.TailFenceArmed
                               ? !slot.TailFinishedBeforeSwap
                               : (t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks);
+        tailLate = late;
         if (late) {
             gPerfLateSceneFrames.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1403,6 +1405,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
         Fast::Deko3dGpuFrame frame;
         frame.Kind = slot.Tag.Kind;
         frame.Variant = slot.Tag.Variant;
+        frame.TailLate = tailLate;
         frame.Milliseconds = static_cast<double>(GpuTicksToNs(parts.Busy()) + tail) / 1.0e6;
         frame.CpuMilliseconds = slot.Tag.CpuMilliseconds;
         gGpuFrames[(gGpuFrameHead + gGpuFrameCount) % kGpuFrameRing] = frame;

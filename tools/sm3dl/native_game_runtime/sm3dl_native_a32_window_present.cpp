@@ -877,11 +877,18 @@ void NativeA32WindowSession::PresentVisualFrame(
             // Dynamic resolution moves with the step frame: the backend
             // applies it at the top-screen target's next colour clear (this
             // step's), and the in-between frame that follows keeps it.
-            Fast::PicaGlDynamicScale::gState.Requested =
-                dynamicResolutionActive ? dynamicResolution.Scale() : 0.0F;
-            // tour19: the scale applies at this frame's colour clear or, if
-            // none comes, at its first draw into the target.
-            ++Fast::PicaGlDynamicScale::gState.FrameSerial;
+            // If FlushNativeDependencies already drew this frame's prefix into
+            // presentationRenderTargetNamespace, keep the same scale for its suffix.
+            const bool splitDependencyPrefixInPresentation =
+                skipNativeReplay && !visualInterpolationEnabled &&
+                currentVisualFrame->DependencyExecutedThroughDraw.has_value();
+            if (!splitDependencyPrefixInPresentation) {
+              Fast::PicaGlDynamicScale::gState.Requested =
+                  dynamicResolutionActive ? dynamicResolution.Scale() : 0.0F;
+              // tour19: the scale applies at this frame's colour clear or, if
+              // none comes, at its first draw into the target.
+              ++Fast::PicaGlDynamicScale::gState.FrameSerial;
+            }
             auto &sample = visualFrameStepViewScratch;
             // The native namespace exists for read-backs into guest memory;
             // a backend that never reads it (GL/deko3d) skips the replay, a
@@ -911,7 +918,7 @@ void NativeA32WindowSession::PresentVisualFrame(
             }
             if (!visualInterpolationEnabled) {
               if (Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
-                      *currentVisualFrame, sample)) {
+                      *currentVisualFrame, sample, skipNativeReplay)) {
                 const auto temporalSample =
                     Fast::Sm3dl::BuildNativeFrameTemporalSample(
                         frameCompositionPolicy,
@@ -1209,7 +1216,7 @@ void NativeA32WindowSession::PresentVisualFrame(
               liveDisplayRev != lastPresentedLiveDisplayRev ||
               std::fabs(liveHudScale - lastPresentedHudScale) > 1.0e-4F ||
               liveHideHud != lastPresentedHideHud;
-          if (livePreviewSettingsChanged || packStateChanged) {
+          if (packStateChanged) {
             livePreviewPackPumpFrames = 24U;
           }
           bool packIndexPending = false;
@@ -1274,13 +1281,14 @@ void NativeA32WindowSession::PresentVisualFrame(
           }
         }
         if (!selectedNewVisualFrame && !presentedVisualSample &&
-            !livePreviewActiveOnCurrentFrame &&
+            !livePreviewActiveOnCurrentFrame && !livePreviewMenuPaused &&
             InBetweenVisualSampleReady()) {
           presentedVisualSample = PresentInBetweenVisualSample(
               presentationElapsedSeconds, visualInterpolationAlpha,
               reducedRefusedThisFrame);
         }
-        if (!presentedVisualSample && livePreviewActiveOnCurrentFrame &&
+        if (!presentedVisualSample &&
+            (livePreviewActiveOnCurrentFrame || livePreviewMenuPaused) &&
             lastPresentedVisual.has_value() &&
             picaPresentationScheduler.HasSnapshot(
                 lastPresentedVisual->first, lastPresentedVisual->second)) {
@@ -1506,7 +1514,8 @@ void NativeA32WindowSession::PresentVisualFrame(
                         kNativeDependencyRenderTargetNamespace);
                   }
                   if (Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
-                          *drainedCompletedFrame, sample)) {
+                          *drainedCompletedFrame, sample,
+                          skipNativeReplay && !visualInterpolationEnabled)) {
                     const auto visualTemporal =
                         Fast::Sm3dl::BuildNativeFrameTemporalSample(
                             frameCompositionPolicy,
@@ -1947,8 +1956,12 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
     }
     guestCopyReferences = CollectGuestCopyReferences();
     PinGpuCopyResources(dependencySampleScratch);
+    const uint64_t dependencyNamespace =
+        (skipNativeReplay && !visualInterpolationEnabled)
+            ? kVisualInterpolationRenderTargetNamespace
+            : kNativeDependencyRenderTargetNamespace;
     if (!picaPresentationScheduler.Execute(
-            api, dependencySampleScratch, kNativeDependencyRenderTargetNamespace,
+            api, dependencySampleScratch, dependencyNamespace,
             Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::DependencyFlush,
             false, &renderError)) {
       throw std::runtime_error("native PICA dependency flush failed: " + renderError);

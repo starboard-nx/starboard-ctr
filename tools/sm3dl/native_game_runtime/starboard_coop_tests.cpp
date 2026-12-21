@@ -786,6 +786,45 @@ void TestSharedCameraRescue() {
     CHECK(r.RescueFor[0] == Rescue::None && r.Leader == 1);
 }
 
+void TestSharedCameraEqualAndAnchorShift() {
+    FramingParams p;
+    p.FollowWeight = 1.0F;
+    p.PreserveAnchorOffset = true;
+    SharedCamera cam(p);
+    CameraPose g = GameCamera();
+    g.Target = {0.0F, 3.0F, 0.0F}; // native vertical lead above P1 feet
+    g.Eye = {0.0F, 9.0F, 20.0F};
+    std::array<CoopTarget, 2> t{};
+    t[0] = {{0.0F, 0.0F, 0.0F}, 1.0F, true, 0.0F};
+    t[1] = {{20.0F, 0.0F, 0.0F}, 1.0F, true, 0.0F};
+
+    FramingResult r{};
+    for (int i = 0; i < 90; ++i) {
+        r = cam.Update(1.0F / 30.0F, g, t);
+    }
+    // True 50/50 midpoint (x=10) AND preserves native y=3.0 elevation with zero dip!
+    CHECK(Near(r.Pose.Target.x, 10.0F, 0.1F));
+    CHECK(Near(r.Pose.Target.y, 3.0F, 0.05F));
+
+    // P1 bubbles -> sole active P2 (x=20) becomes the smooth camera centre.
+    t[0].Active = false;
+    for (int i = 0; i < 90; ++i) {
+        r = cam.Update(1.0F / 30.0F, g, t);
+    }
+    CHECK(Near(r.Pose.Target.x, 20.0F, 0.15F));
+    CHECK(Near(r.Pose.Target.y, 3.0F, 0.05F));
+
+    // P1 pops out beside P2 at x=18: ShiftAnchor(+18) keeps camera target continuous!
+    const float targetBefore = r.Pose.Target.x;
+    cam.ShiftAnchor({18.0F, 0.0F, 0.0F});
+    g.Target.x += 18.0F;
+    g.Eye.x += 18.0F;
+    t[0].Position = {18.0F, 0.0F, 0.0F};
+    t[0].Active = true;
+    const FramingResult after = cam.Update(1.0F / 30.0F, g, t);
+    CHECK(std::fabs(after.Pose.Target.x - targetBefore) < 0.25F);
+}
+
 void TestSharedCameraDeterminism() {
     SharedCamera a, b;
     const CameraPose g = GameCamera();
@@ -1053,6 +1092,7 @@ int main() {
         {"shared camera, one player", TestSharedCameraSingle},
         {"shared camera, framing", TestSharedCameraFraming},
         {"shared camera, rescue", TestSharedCameraRescue},
+        {"shared camera, equal anchor shift", TestSharedCameraEqualAndAnchorShift},
         {"shared camera, determinism", TestSharedCameraDeterminism},
         {"checksums and desync monitor", TestChecksums},
         {"input ring window", TestInputRingWindow},

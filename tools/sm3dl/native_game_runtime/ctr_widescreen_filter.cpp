@@ -1626,8 +1626,38 @@ void CtrWidescreenFilter::TryApplyLowerPopupTransform(const std::array<uint32_t,
             const float cx = (left + right) * 0.5F;
             const float maxDstLeft = std::max(cfg.ClampLeft, cfg.ClampRight - dstW);
             const float maxDstTop = std::max(cfg.ClampTop, cfg.ClampBottom - dstH);
-            const float targetLeft = cx - dstW * 0.5F;
-            const float targetTop = bottom - dstH;
+            float targetLeft = cx - dstW * 0.5F;
+            float anchorY = std::clamp(cfg.AnchorY, 0.0F, 1.0F);
+            if (cfg.AnchorProbeIndex >= 0) {
+                const float balloonCy = (top + bottom) * 0.5F;
+                float bestDistSq = 1.0e18F;
+                bool foundAnchor = false;
+                float anchorCx = cx;
+                float anchorCy = balloonCy;
+                for (size_t pi = 0U; pi < mCurrentLowerProbeQuadCount; ++pi) {
+                    const auto q = CtrTitleProfile::UnpackLowerProbeQuad(mCurrentLowerProbeQuads[pi]);
+                    if (static_cast<int>(q.Probe) != static_cast<int>(cfg.AnchorProbeIndex)) {
+                        continue;
+                    }
+                    const float qx = (q.Left + q.Right) * 0.5F;
+                    const float qy = (q.Top + q.Bottom) * 0.5F;
+                    const float dx = qx - cx;
+                    const float dy = qy - balloonCy;
+                    const float d2 = dx * dx + dy * dy;
+                    if (d2 < bestDistSq) {
+                        bestDistSq = d2;
+                        anchorCx = qx;
+                        anchorCy = qy;
+                        foundAnchor = true;
+                    }
+                }
+                if (foundAnchor) {
+                    const float fixedX = std::clamp(anchorCx, left, right);
+                    targetLeft = fixedX - (fixedX - left) * cfg.Scale;
+                    anchorY = (balloonCy < anchorCy) ? 1.0F : 0.0F;
+                }
+            }
+            const float targetTop = top + (drawH - dstH) * anchorY + cfg.OffsetY;
             mCurrentLowerPopupDstLeft = std::clamp(targetLeft, cfg.ClampLeft, maxDstLeft);
             mCurrentLowerPopupDstTop = std::clamp(targetTop, cfg.ClampTop, maxDstTop);
             mCurrentLowerPopupDstRight = mCurrentLowerPopupDstLeft + dstW;

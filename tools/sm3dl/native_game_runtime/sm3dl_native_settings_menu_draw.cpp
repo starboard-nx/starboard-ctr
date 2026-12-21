@@ -953,8 +953,20 @@ void DrawMenuImpl(State& state, float width, float height) {
     const GameFonts& fonts = state.Fonts;
     const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0F, 0.05F);
     const float smooth = dt > 0.0F ? (1.0F - std::exp(-24.0F * dt)) : 1.0F;
-    const auto discoveredTexturePacks =
-        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().DiscoveredPacks();
+    static uint64_t sCachedPackGen = UINT64_MAX;
+    static bool sCachedPackReady = false;
+    static std::vector<Sm3dl::Renderer::AzaharDiscoveredTexturePack> sCachedDiscoveredPacks;
+    {
+        const auto& packRt = Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+        const uint64_t curGen = packRt.PackGeneration();
+        const bool curReady = packRt.IsIndexReady();
+        if (curGen != sCachedPackGen || curReady != sCachedPackReady) {
+            sCachedDiscoveredPacks = packRt.DiscoveredPacks();
+            sCachedPackGen = curGen;
+            sCachedPackReady = curReady;
+        }
+    }
+    const auto& discoveredTexturePacks = sCachedDiscoveredPacks;
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     const std::optional<SwitchUpdaterUiSnapshot> updaterSnap =
@@ -995,40 +1007,24 @@ void DrawMenuImpl(State& state, float width, float height) {
     const float rounding = std::round(height * 0.022F);
     const float rim = std::max(2.5F, std::round(height * 0.0032F));
 
-    // --- Soft dimmed backdrop with subtle top/bottom edge vignette ---
+    // --- Soft dimmed backdrop (single full-screen pass) ---
     list->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(width, height), kDim);
-    {
-        const float vigH = std::round(height * 0.18F);
-        list->AddRectFilledMultiColor(ImVec2(0.0F, 0.0F), ImVec2(width, vigH),
-                                      IM_COL32(0, 0, 0, 62), IM_COL32(0, 0, 0, 62),
-                                      IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0));
-        list->AddRectFilledMultiColor(ImVec2(0.0F, height - vigH), ImVec2(width, height),
-                                      IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
-                                      IM_COL32(0, 0, 0, 74), IM_COL32(0, 0, 0, 74));
-    }
 
-    // --- Three-pass ambient elevation shadow behind the floating console card ---
-    const float s1 = std::round(height * 0.014F);
-    const float s2 = std::round(height * 0.007F);
-    const float s3 = std::round(height * 0.0025F);
+    // --- Single crisp ambient elevation shadow behind the floating console card ---
+    const float s1 = std::round(height * 0.011F);
+    const float s2 = std::round(height * 0.005F);
     list->AddRectFilled(ImVec2(panelMin.x - s2, panelMin.y + s1), ImVec2(panelMax.x + s2, panelMax.y + s1 + s2),
-                        ScaleAlpha(kShadow, 0.28F), rounding + rim + s2);
-    list->AddRectFilled(ImVec2(panelMin.x - s3, panelMin.y + s2), ImVec2(panelMax.x + s3, panelMax.y + s2 + s3),
-                        ScaleAlpha(kShadow, 0.48F), rounding + rim + s3);
-    list->AddRectFilled(ImVec2(panelMin.x, panelMin.y + s3), ImVec2(panelMax.x, panelMax.y + s3 * 1.6F),
-                        ScaleAlpha(kShadow, 0.68F), rounding + rim);
+                        ScaleAlpha(kShadow, 0.52F), rounding + rim + s2);
 
-    // --- Outer crisp frame + two-pane architectural surfaces ---
-    list->AddRectFilled(ImVec2(panelMin.x - rim, panelMin.y - rim), ImVec2(panelMax.x + rim, panelMax.y + rim),
-                        kRim, rounding + rim);
+    // --- Two-pane architectural surfaces (non-overlapping bands to minimize fillrate) ---
     if (hasTabs) {
         // Left navigation rail.
         list->AddRectFilled(panelMin, ImVec2(splitX, panelMax.y), kSidebar, rounding, ImDrawFlags_RoundCornersLeft);
-        // Right content sheet.
-        list->AddRectFilled(ImVec2(splitX, panelMin.y), panelMax, kPanel, rounding, ImDrawFlags_RoundCornersRight);
         // Right header band.
         list->AddRectFilled(ImVec2(splitX, panelMin.y), ImVec2(panelMax.x, headerEndY), kPanelLight, rounding,
                             ImDrawFlags_RoundCornersTopRight);
+        // Right content sheet (between header and footer: zero hidden overdraw).
+        list->AddRectFilled(ImVec2(splitX, headerEndY), ImVec2(panelMax.x, bottomBandTop), kPanel);
         // Right bottom description & action strip.
         list->AddRectFilled(ImVec2(splitX, bottomBandTop), panelMax, kFooterBg, rounding,
                             ImDrawFlags_RoundCornersBottomRight);
@@ -1038,16 +1034,19 @@ void DrawMenuImpl(State& state, float width, float height) {
         list->AddRectFilled(ImVec2(panelMin.x, bottomBandTop - 1.0F), ImVec2(panelMax.x, bottomBandTop + 0.5F),
                             kDivider);
     } else {
-        list->AddRectFilled(panelMin, panelMax, kPanel, rounding);
         list->AddRectFilled(panelMin, ImVec2(panelMax.x, headerEndY), kPanelLight, rounding,
                             ImDrawFlags_RoundCornersTop);
+        list->AddRectFilled(ImVec2(panelMin.x, headerEndY), ImVec2(panelMax.x, bottomBandTop), kPanel);
         list->AddRectFilled(ImVec2(panelMin.x, bottomBandTop), panelMax, kFooterBg, rounding,
                             ImDrawFlags_RoundCornersBottom);
         list->AddRectFilled(ImVec2(panelMin.x, headerEndY - 1.0F), ImVec2(panelMax.x, headerEndY + 0.5F), kDivider);
         list->AddRectFilled(ImVec2(panelMin.x, bottomBandTop - 1.0F), ImVec2(panelMax.x, bottomBandTop + 0.5F),
                             kDivider);
     }
-    // Delicate 1px inner bevel sheen.
+    // Outer crisp rim border (stroked, zero interior overdraw) + delicate 1px inner bevel sheen.
+    list->AddRect(ImVec2(panelMin.x - rim * 0.5F, panelMin.y - rim * 0.5F),
+                  ImVec2(panelMax.x + rim * 0.5F, panelMax.y + rim * 0.5F),
+                  kRim, rounding + rim * 0.5F, 0, rim);
     list->AddRect(ImVec2(panelMin.x + 1.0F, panelMin.y + 1.0F), ImVec2(panelMax.x - 1.0F, panelMax.y - 1.0F),
                   IM_COL32(255, 255, 255, 34), std::max(1.0F, rounding - 1.0F), 0, 1.0F);
 

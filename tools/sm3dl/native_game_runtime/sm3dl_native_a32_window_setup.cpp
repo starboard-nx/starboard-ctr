@@ -1387,6 +1387,12 @@ void NativeA32WindowSession::Setup() {
             Sm3dlNativeGame::NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds);
         loadBoost.SetPostPresentBudgetMilliseconds(
             Sm3dlNativeGame::NativeLoadBoost::kDefaultNative60HzPostPresentBudgetMilliseconds);
+      } else {
+        // 30 Hz interpolated titles still draw live world-map/UI transitions
+        // while background loader threads decompress archives; cap active-draw
+        // boost slices while zero-draw loading screens keep the full budget.
+        loadBoost.SetDrawBudgetMilliseconds(
+            Sm3dlNativeGame::NativeLoadBoost::kDefaultActiveDrawBudgetMilliseconds);
       }
     }
 #if defined(__SWITCH__)
