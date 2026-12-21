@@ -1287,7 +1287,25 @@ bool NativeA32WindowSession::RunFrame() {
     Sm3dlNativeGame::SettingsMenuRuntime::ClearTitleOverlayScreenRegions();
   }
   if (guiFrameActive) {
-    Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
+    float overlayBottomLeftLift = bottomHudLift;
+    if (!titleProfile.FpsCounterTopLeft) {
+      const auto hud = Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(
+          static_cast<float>(height));
+      const float frameW = static_cast<float>(width);
+      const float frameH = static_cast<float>(height);
+      const float rimPad = std::round(frameH * 0.016F);
+      for (const auto &region : Sm3dlNativeGame::SettingsMenuRuntime::TitleOverlayScreenRegions()) {
+        if (region.Target.W > 0.0F && region.Target.H > 0.0F &&
+            region.Target.X < frameW * 0.35F && region.Target.W < frameW * 0.45F &&
+            (region.Target.Y + region.Target.H) > frameH * 0.65F) {
+          const float lift = (frameH - region.Target.Y) - hud.MarginY + hud.Gap + rimPad;
+          if (lift > overlayBottomLeftLift) {
+            overlayBottomLeftLift = lift;
+          }
+        }
+      }
+    }
+    Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, overlayBottomLeftLift,
                                                titleProfile.FpsCounterTopLeft);
   }
   hitchLastUiOverlayMs.store(
