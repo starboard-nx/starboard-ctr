@@ -1979,6 +1979,17 @@ void TestCompactMipPlanAndLargeStagingPool() {
   Require(SelectReplaceableLargeStagingSlot(slots, 100U, 2U) == 2U, "replaces nothing when all slots in flight");
   Require(!IsLargeStagingSlotIdleExpired(100U, 399U, 300U), "slot stays warm before idle threshold");
   Require(IsLargeStagingSlotIdleExpired(100U, 400U, 300U), "slot expires at idle threshold");
+  Require(kLargeStagingIdleFrames >= 3600U, "default large staging idle window covers 60 seconds");
+  const std::array<PicaLargeStagingSlotMeta, 3> retainSlots{{
+      {4U << 20, 10U},
+      {12U << 20, 10U},
+      {24U << 20, 10U},
+  }};
+  Require(SelectRetainedWarmLargeStagingSlot(retainSlots) == 1U,
+          "retains largest warm staging block within permanent 16 MiB cap");
+  const std::array<PicaLargeStagingSlotMeta, 1> oversizedOnly{{{24U << 20, 10U}}};
+  Require(SelectRetainedWarmLargeStagingSlot(oversizedOnly) == 1U,
+          "does not permanently retain staging blocks above 16 MiB cap");
 }
 
 void TestStageMetaCache() {

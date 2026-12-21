@@ -3381,11 +3381,11 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
     }
     const float elapsed = std::chrono::duration<float>(now - startedAt).count();
     float alpha = 1.0F;
-    if (elapsed >= 0.0F && elapsed < 0.15F) {
-        alpha = std::clamp(elapsed / 0.15F, 0.0F, 1.0F);
+    if (elapsed >= 0.0F && elapsed < 0.06F) {
+        alpha = std::clamp(elapsed / 0.06F, 0.0F, 1.0F);
     }
-    if (remaining < 0.40F) {
-        alpha = std::min(alpha, std::clamp(remaining / 0.40F, 0.0F, 1.0F));
+    if (remaining < 0.35F) {
+        alpha = std::min(alpha, std::clamp(remaining / 0.35F, 0.0F, 1.0F));
     }
     const auto aByte = [alpha](int base) {
         return static_cast<int>(std::lround(static_cast<float>(base) * alpha));
@@ -3410,9 +3410,9 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
     const float radius = pillH * 0.5F;
     ImDrawList* list = ImGui::GetForegroundDrawList();
     list->AddRectFilled(ImVec2(pMin.x + 2.0F, pMin.y + 3.0F), ImVec2(pMax.x + 2.0F, pMax.y + 3.0F),
-                        IM_COL32(0, 0, 0, aByte(95)), radius);
-    list->AddRectFilled(pMin, pMax, IM_COL32(20, 26, 38, aByte(228)), radius);
-    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, aByte(185)), radius, 0, std::max(1.5F, height * 0.002F));
+                        IM_COL32(0, 0, 0, aByte(115)), radius);
+    list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, aByte(238)), radius);
+    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, aByte(205)), radius, 0, std::max(1.5F, height * 0.002F));
     const ImVec2 dotC(pMin.x + padX + dotR, (pMin.y + pMax.y) * 0.5F);
     const ImU32 accentDot = StarboardCtr::GetTitleHooks().MenuTheme.SelectRim;
     list->AddCircleFilled(dotC, dotR, ScaleAlpha(accentDot, alpha), 16);

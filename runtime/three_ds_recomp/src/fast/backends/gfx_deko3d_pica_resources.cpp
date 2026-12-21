@@ -773,15 +773,23 @@ void PicaResources::CollectRetiredImages(uint64_t frame) {
         }
     }
     mRetiredImages.erase(keep, mRetiredImages.end());
+    mLargeStagingMetaScratch.clear();
+    mLargeStagingMetaScratch.reserve(mLargeStagingPool.size());
+    for (const LargeStagingEntry& entry : mLargeStagingPool) {
+        mLargeStagingMetaScratch.push_back({entry.Bytes, entry.LastUsedFrame});
+    }
+    const size_t retainedWarmIdx = SelectRetainedWarmLargeStagingSlot(mLargeStagingMetaScratch);
     auto keepStaging = mLargeStagingPool.begin();
-    for (auto it = mLargeStagingPool.begin(); it != mLargeStagingPool.end(); ++it) {
-        if (IsLargeStagingSlotGpuFree(it->LastUsedFrame, frame, kFramesInFlight) &&
-            IsLargeStagingSlotIdleExpired(it->LastUsedFrame, frame, kLargeStagingIdleFrames)) {
-            if (it->Block != nullptr) {
-                dkMemBlockDestroy(it->Block);
+    for (size_t idx = 0U; idx < mLargeStagingPool.size(); ++idx) {
+        auto& entry = mLargeStagingPool[idx];
+        if (idx != retainedWarmIdx &&
+            IsLargeStagingSlotGpuFree(entry.LastUsedFrame, frame, kFramesInFlight) &&
+            IsLargeStagingSlotIdleExpired(entry.LastUsedFrame, frame, kLargeStagingIdleFrames)) {
+            if (entry.Block != nullptr) {
+                dkMemBlockDestroy(entry.Block);
             }
         } else {
-            *keepStaging++ = *it;
+            *keepStaging++ = entry;
         }
     }
     mLargeStagingPool.erase(keepStaging, mLargeStagingPool.end());

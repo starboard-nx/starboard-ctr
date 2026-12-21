@@ -1592,12 +1592,30 @@ constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 // ---- reusable large staging pool policy -----------------------------------
 
-constexpr uint64_t kLargeStagingIdleFrames = 300U;
+constexpr uint64_t kLargeStagingIdleFrames = 3600U;
+constexpr uint32_t kLargeStagingMaxPermanentWarmBytes = 16U << 20;
 
 struct PicaLargeStagingSlotMeta {
     uint32_t Bytes = 0;
     uint64_t LastUsedFrame = 0;
 };
+
+// Picks the single largest pooled staging slot within `maxBytes` to keep warm
+// across idle stretches so region-crossing HD texture uploads avoid repeat
+// dkMemBlockCreate kernel stalls on the render thread.
+[[nodiscard]] inline size_t SelectRetainedWarmLargeStagingSlot(
+    std::span<const PicaLargeStagingSlotMeta> slots,
+    uint32_t maxBytes = kLargeStagingMaxPermanentWarmBytes) noexcept {
+    size_t bestIdx = slots.size();
+    uint32_t bestBytes = 0U;
+    for (size_t i = 0U; i < slots.size(); ++i) {
+        if (slots[i].Bytes > bestBytes && slots[i].Bytes <= maxBytes) {
+            bestBytes = slots[i].Bytes;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
 
 // Rounds large staging block sizes into coarse tiers so slightly larger
 // uploads reuse a warm block instead of churning dkMemBlockCreate/Destroy.
