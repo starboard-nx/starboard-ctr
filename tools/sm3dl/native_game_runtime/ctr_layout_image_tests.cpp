@@ -195,6 +195,136 @@ void TestScaledStoredExtraction() {
     Require(capped.has_value() && capped->Width == 6U && capped->Height == 12U, "maxExtent downscale");
 }
 
+void TestClimRgb5A1() {
+    // 8 x 8 RGB5A1 CLIM: red pixel (31, 0, 0, 1) at (0, 0), transparent at (1, 0).
+    std::vector<uint8_t> d(64U * 2U, 0U);
+    // Morton index 0 -> (0, 0): R=31, G=0, B=0, A=1 => (31 << 11) | 1 = 0xF801.
+    d[0] = 0x01U;
+    d[1] = 0xF8U;
+    const uint32_t pixelBytes = static_cast<uint32_t>(d.size());
+    const auto le16 = [&d](uint16_t v) {
+        d.push_back(static_cast<uint8_t>(v & 0xFFU));
+        d.push_back(static_cast<uint8_t>(v >> 8U));
+    };
+    const auto le32 = [&d](uint32_t v) {
+        for (int i = 0; i < 4; ++i) d.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFU));
+    };
+    d.insert(d.end(), {'C', 'L', 'I', 'M'});
+    le16(0xFEFFU);
+    le16(0x14U);
+    le32(0x02020000U);
+    le32(pixelBytes + 0x28U);
+    le32(1U);
+    d.insert(d.end(), {'i', 'm', 'a', 'g'});
+    le32(0x10U);
+    le16(8U);
+    le16(8U);
+    le32(7U); // RGB5A1
+    le32(pixelBytes);
+    const auto header = Sm3dlNativeGame::ParseCtrLayoutImageHeader(d);
+    Require(header.has_value() && header->Width == 8U && header->Height == 8U &&
+                header->PicaFormat == 2U && header->Orientation == 0U,
+            "clim header parsed");
+    const auto image = Sm3dlNativeGame::DecodeCtrLayoutImage(d);
+    Require(image.has_value() && image->Width == 8U && image->Height == 8U, "clim decodes");
+    Require(image->Rgba8[0] == 255U && image->Rgba8[1] == 0U && image->Rgba8[2] == 0U && image->Rgba8[3] == 255U,
+            "clim pixel 0 red");
+    Require(image->Rgba8[4 + 3] == 0U, "clim pixel 1 transparent");
+}
+
+void TestBcfntColorGlyph() {
+    // Minimal CFNT with 1 RGBA4 sheet (16x16), 1x2 cells of 7x7 (stride 8x8),
+    // and scan CMAP mapping 'S' -> glyph 0, 'T' -> glyph 1.
+    // Pixel (0, 0) in glyph 0 is solid red (0xF00F); pixel (1, 0) in glyph 1 is solid green (0x0F0F).
+    std::vector<uint8_t> d;
+    const auto push16 = [&](uint16_t v) {
+        d.push_back(static_cast<uint8_t>(v & 0xFFU));
+        d.push_back(static_cast<uint8_t>(v >> 8U));
+    };
+    const auto push32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) d.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFU));
+    };
+    const uint32_t finfOff = 0x14U;
+    const uint32_t tglpOff = 0x34U;
+    const uint32_t sheetDataOff = 0x60U;
+    const uint32_t sheetBytes = 16U * 16U * 2U; // 512 bytes
+    const uint32_t cmapOff = sheetDataOff + sheetBytes;
+    const uint32_t cmapSize = 20U + 2U + 2U * 4U;
+    const uint32_t totalSize = cmapOff + cmapSize;
+
+    // CFNT header (0x14 bytes)
+    d.insert(d.end(), {'C', 'F', 'N', 'T'});
+    push16(0xFEFFU);
+    push16(static_cast<uint16_t>(finfOff));
+    push32(0x03000000U);
+    push32(totalSize);
+    push32(3U);
+
+    // FINF block (0x20 bytes at 0x14)
+    d.insert(d.end(), {'F', 'I', 'N', 'F'});
+    push32(0x20U);
+    d.push_back(0U); // fontType
+    d.push_back(8U); // lineFeed
+    push16(0U);      // alterCharIndex
+    d.push_back(0U); d.push_back(7U); d.push_back(8U); // default widths
+    d.push_back(1U); // encoding
+    push32(tglpOff + 8U); // TGLP body offset
+    push32(0U);           // CWDH (unused)
+    push32(cmapOff + 8U); // CMAP body offset
+    d.push_back(7U); d.push_back(7U); d.push_back(6U); d.push_back(0U);
+
+    // TGLP block (0x20 bytes at 0x34)
+    d.insert(d.end(), {'T', 'G', 'L', 'P'});
+    push32(0x20U);
+    d.push_back(7U); // cellWidth
+    d.push_back(7U); // cellHeight
+    d.push_back(6U); // baseline
+    d.push_back(7U); // maxCharWidth
+    push32(sheetBytes);
+    push16(1U);  // sheetCount
+    push16(4U);  // PICA RGBA4
+    push16(1U);  // columns
+    push16(2U);  // rows
+    push16(16U); // sheetWidth
+    push16(16U); // sheetHeight
+    push32(sheetDataOff);
+
+    // Pad to sheetDataOff
+    d.resize(sheetDataOff, 0U);
+    // Sheet pixels: 2x2 tiles of 8x8 RGBA4.
+    // Tile (0,0) starts at offset 0 -> glyph 0 cell (0,0): Morton 0 = (0,0) = 0xF00F (red).
+    // Tile (0,1) starts at tile index 2 -> offset 2*128 = 256 -> glyph 1 cell (0,8): Morton 1 = (1,0) = 0x0F0F (green).
+    std::vector<uint8_t> sheet(sheetBytes, 0U);
+    sheet[0] = 0x0FU;
+    sheet[1] = 0xF0U;
+    sheet[256 + 2] = 0x0FU;
+    sheet[256 + 3] = 0x0FU;
+    d.insert(d.end(), sheet.begin(), sheet.end());
+
+    // CMAP scan block (method=2)
+    d.insert(d.end(), {'C', 'M', 'A', 'P'});
+    push32(cmapSize);
+    push16(0x0000U);
+    push16(0xFFFFU);
+    push16(2U); // scan
+    push16(0U);
+    push32(0U); // next = null
+    push16(2U); // count
+    push16('S'); push16(0U);
+    push16('T'); push16(1U);
+
+    const auto mario = Sm3dlNativeGame::DecodeCtrFontGlyphRgba8(d, 'S');
+    Require(mario.has_value() && mario->Width == 7U && mario->Height == 7U, "bcfnt glyph S decoded");
+    Require(mario->Rgba8[0] == 255U && mario->Rgba8[1] == 0U && mario->Rgba8[2] == 0U && mario->Rgba8[3] == 255U,
+            "bcfnt glyph S red pixel");
+    const auto luigi = Sm3dlNativeGame::DecodeCtrFontGlyphRgba8(d, 'T');
+    Require(luigi.has_value() && luigi->Width == 7U && luigi->Height == 7U, "bcfnt glyph T decoded");
+    Require(luigi->Rgba8[4] == 0U && luigi->Rgba8[5] == 255U && luigi->Rgba8[6] == 0U && luigi->Rgba8[7] == 255U,
+            "bcfnt glyph T green pixel");
+    Require(!Sm3dlNativeGame::DecodeCtrFontGlyphRgba8(d, 'Z').has_value(), "bcfnt missing char rejected");
+    Require(!Sm3dlNativeGame::DecodeCtrFontGlyphRgba8({}, 'S').has_value(), "bcfnt empty rejected");
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +334,8 @@ int main() {
     TestFourBit();
     TestRejects();
     TestScaledStoredExtraction();
+    TestClimRgb5A1();
+    TestBcfntColorGlyph();
     std::cout << "ctr_layout_image_tests: all passed\n";
     return 0;
 }

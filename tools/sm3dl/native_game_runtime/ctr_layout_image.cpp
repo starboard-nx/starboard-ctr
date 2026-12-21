@@ -184,7 +184,9 @@ struct ParsedFlimInternal {
         return std::nullopt;
     }
     const uint8_t* footer = flim.data() + (flim.size() - kFooterSize);
-    if (footer[0] != 'F' || footer[1] != 'L' || footer[2] != 'I' || footer[3] != 'M') {
+    const bool isFlim = footer[0] == 'F' && footer[1] == 'L' && footer[2] == 'I' && footer[3] == 'M';
+    const bool isClim = footer[0] == 'C' && footer[1] == 'L' && footer[2] == 'I' && footer[3] == 'M';
+    if (!isFlim && !isClim) {
         return std::nullopt;
     }
     const bool little = footer[4] == 0xFFU && footer[5] == 0xFEU;
@@ -195,10 +197,27 @@ struct ParsedFlimInternal {
     const auto read16 = [little](const uint8_t* p) noexcept {
         return little ? static_cast<uint32_t>(p[0] | (p[1] << 8U)) : static_cast<uint32_t>(p[1] | (p[0] << 8U));
     };
+    const auto read32 = [little](const uint8_t* p) noexcept {
+        return little ? (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
+                         (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U))
+                      : (static_cast<uint32_t>(p[3]) | (static_cast<uint32_t>(p[2]) << 8U) |
+                         (static_cast<uint32_t>(p[1]) << 16U) | (static_cast<uint32_t>(p[0]) << 24U));
+    };
     const uint32_t width = read16(image + 8U);
     const uint32_t height = read16(image + 10U);
-    const uint8_t format = image[14U];
-    const uint8_t orientation = image[15U];
+    uint8_t format = 0xFFU;
+    uint8_t orientation = 0U;
+    if (isFlim) {
+        format = image[14U];
+        orientation = image[15U];
+    } else {
+        const uint32_t climFormat = read32(image + 12U);
+        if (climFormat > 0xFFU) {
+            return std::nullopt;
+        }
+        format = static_cast<uint8_t>(climFormat);
+        orientation = 0U;
+    }
     const uint32_t bits = BitsPerPixel(format);
     const uint8_t picaFormat = FlimFormatToPicaFormat(format);
     if (width == 0U || height == 0U || width > kMaxDimension || height > kMaxDimension || bits == 0U ||
@@ -262,25 +281,28 @@ void DownscaleHalfRgba8(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& h
     height = nextH;
 }
 
-} // namespace
-
-std::optional<CtrLayoutImageHeader> ParseCtrLayoutImageHeader(std::span<const uint8_t> flim) noexcept {
-    const auto parsed = ParseFlimInternal(flim);
-    if (!parsed.has_value()) {
-        return std::nullopt;
+[[nodiscard]] constexpr uint8_t PicaFormatToFlimFormat(uint32_t picaFormat) noexcept {
+    switch (picaFormat) {
+    case 0U: return kRgba8;
+    case 1U: return kRgb8;
+    case 2U: return kRgb5A1;
+    case 3U: return kRgb565;
+    case 4U: return kRgba4;
+    case 5U: return kLa8;
+    case 6U: return kHilo8;
+    case 7U: return kL8;
+    case 8U: return kA8;
+    case 9U: return kLa4;
+    case 10U: return kL4;
+    case 11U: return kA4;
+    case 12U: return kEtc1;
+    case 13U: return kEtc1A4;
+    default: return 0xFFU;
     }
-    return parsed->Header;
 }
 
-std::optional<CtrLayoutImage> DecodeCtrLayoutImageStored(std::span<const uint8_t> flim) {
-    const auto parsed = ParseFlimInternal(flim);
-    if (!parsed.has_value()) {
-        return std::nullopt;
-    }
-    const uint8_t format = parsed->FlimFormat;
-    const uint32_t storedWidth = parsed->Header.StoredWidth;
-    const uint32_t storedHeight = parsed->Header.StoredHeight;
-
+[[nodiscard]] CtrLayoutImage DecodeMortonTiledSurface(const uint8_t* p, uint32_t storedWidth,
+                                                      uint32_t storedHeight, uint8_t format) {
     CtrLayoutImage stored;
     stored.Width = storedWidth;
     stored.Height = storedHeight;
@@ -292,7 +314,6 @@ std::optional<CtrLayoutImage> DecodeCtrLayoutImageStored(std::span<const uint8_t
         dst[2] = pixel.B;
         dst[3] = pixel.A;
     };
-    const uint8_t* p = flim.data();
     std::array<Rgba, 16> block{};
     for (uint32_t tileY = 0U; tileY < storedHeight; tileY += 8U) {
         for (uint32_t tileX = 0U; tileX < storedWidth; tileX += 8U) {
@@ -386,6 +407,25 @@ std::optional<CtrLayoutImage> DecodeCtrLayoutImageStored(std::span<const uint8_t
     return stored;
 }
 
+} // namespace
+
+std::optional<CtrLayoutImageHeader> ParseCtrLayoutImageHeader(std::span<const uint8_t> flim) noexcept {
+    const auto parsed = ParseFlimInternal(flim);
+    if (!parsed.has_value()) {
+        return std::nullopt;
+    }
+    return parsed->Header;
+}
+
+std::optional<CtrLayoutImage> DecodeCtrLayoutImageStored(std::span<const uint8_t> flim) {
+    const auto parsed = ParseFlimInternal(flim);
+    if (!parsed.has_value()) {
+        return std::nullopt;
+    }
+    return DecodeMortonTiledSurface(flim.data(), parsed->Header.StoredWidth,
+                                    parsed->Header.StoredHeight, parsed->FlimFormat);
+}
+
 std::optional<CtrLayoutImage> ExtractCtrLayoutImageFromStoredRgba8(
     const CtrLayoutImageHeader& header, std::span<const uint8_t> storedRgba8,
     uint32_t storedWidth, uint32_t storedHeight, uint32_t maxExtent) {
@@ -451,6 +491,134 @@ std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim
         return std::nullopt;
     }
     return ExtractCtrLayoutImageFromStoredRgba8(*header, stored->Rgba8, stored->Width, stored->Height);
+}
+
+std::optional<CtrLayoutImage> DecodeCtrFontGlyphRgba8(std::span<const uint8_t> d, uint32_t charCode) {
+    const auto has = [&](size_t off, size_t n) noexcept {
+        return off <= d.size() && n <= d.size() - off;
+    };
+    const auto le16 = [&](size_t off) noexcept -> uint32_t {
+        return static_cast<uint32_t>(d[off]) | (static_cast<uint32_t>(d[off + 1U]) << 8U);
+    };
+    const auto le32 = [&](size_t off) noexcept -> uint32_t {
+        return static_cast<uint32_t>(d[off]) | (static_cast<uint32_t>(d[off + 1U]) << 8U) |
+               (static_cast<uint32_t>(d[off + 2U]) << 16U) | (static_cast<uint32_t>(d[off + 3U]) << 24U);
+    };
+    if (!has(0U, 0x14U)) {
+        return std::nullopt;
+    }
+    const bool isCfnt = d[0] == 'C' && d[1] == 'F' && d[2] == 'N' && d[3] == 'T';
+    const bool isFfnt = d[0] == 'F' && d[1] == 'F' && d[2] == 'N' && d[3] == 'T';
+    if (!isCfnt && !isFfnt) {
+        return std::nullopt;
+    }
+    const size_t finf = le16(6U);
+    if (!has(finf, 0x20U) || d[finf] != 'F' || d[finf + 1U] != 'I' || d[finf + 2U] != 'N' || d[finf + 3U] != 'F') {
+        return std::nullopt;
+    }
+    const uint32_t glyphBlock = isFfnt ? le32(finf + 20U) : le32(finf + 16U);
+    const uint32_t mapBlock = isFfnt ? le32(finf + 28U) : le32(finf + 24U);
+    if (glyphBlock < 8U) {
+        return std::nullopt;
+    }
+    const size_t tglp = static_cast<size_t>(glyphBlock) - 8U;
+    if (!has(tglp, 0x20U) || d[tglp] != 'T' || d[tglp + 1U] != 'G' || d[tglp + 2U] != 'L' || d[tglp + 3U] != 'P') {
+        return std::nullopt;
+    }
+    const uint32_t cellWidth = d[tglp + 8U];
+    const uint32_t cellHeight = d[tglp + 9U];
+    const uint32_t sheetBytes = le32(tglp + 12U);
+    const uint32_t sheetCount = isFfnt ? d[tglp + 10U] : le16(tglp + 16U);
+    const uint32_t picaFormat = le16(tglp + 18U);
+    const uint32_t columns = le16(tglp + 20U);
+    const uint32_t rows = le16(tglp + 22U);
+    const uint32_t sheetWidth = le16(tglp + 24U);
+    const uint32_t sheetHeight = le16(tglp + 26U);
+    const uint32_t sheetData = le32(tglp + 28U);
+    const uint8_t flimFormat = PicaFormatToFlimFormat(picaFormat);
+    const uint32_t bpp = BitsPerPixel(flimFormat);
+    if (flimFormat == 0xFFU || bpp == 0U || cellWidth == 0U || cellHeight == 0U ||
+        sheetWidth == 0U || sheetHeight == 0U || sheetWidth > kMaxDimension || sheetHeight > kMaxDimension ||
+        (sheetWidth % 8U) != 0U || (sheetHeight % 8U) != 0U || columns == 0U || rows == 0U || sheetCount == 0U) {
+        return std::nullopt;
+    }
+    const uint64_t requiredSheetBytes = (static_cast<uint64_t>(sheetWidth) * sheetHeight * bpp) / 8U;
+    if (requiredSheetBytes > sheetBytes ||
+        !has(sheetData, static_cast<size_t>(sheetBytes) * sheetCount)) {
+        return std::nullopt;
+    }
+
+    uint32_t glyphIndex = 0xFFFFFFFFU;
+    uint32_t visited = 0U;
+    for (uint32_t block = mapBlock; block >= 8U && visited < 64U; ++visited) {
+        const size_t at = static_cast<size_t>(block) - 8U;
+        if (!has(at, 20U) || d[at] != 'C' || d[at + 1U] != 'M' || d[at + 2U] != 'A' || d[at + 3U] != 'P') {
+            break;
+        }
+        const uint32_t first = le16(at + 8U);
+        const uint32_t last = le16(at + 10U);
+        const uint32_t method = le16(at + 12U);
+        const size_t body = at + 20U;
+        if (charCode >= first && charCode <= last) {
+            if (method == 0U && has(body, 2U)) {
+                glyphIndex = le16(body) + (charCode - first);
+                break;
+            }
+            if (method == 1U) {
+                const size_t entry = body + static_cast<size_t>(charCode - first) * 2U;
+                if (has(entry, 2U)) {
+                    const uint32_t idx = le16(entry);
+                    if (idx != 0xFFFFU) {
+                        glyphIndex = idx;
+                        break;
+                    }
+                }
+            } else if (method == 2U && has(body, 2U)) {
+                const uint32_t count = le16(body);
+                for (uint32_t k = 0U; k < count; ++k) {
+                    const size_t entry = body + 2U + static_cast<size_t>(k) * 4U;
+                    if (!has(entry, 4U)) {
+                        break;
+                    }
+                    if (le16(entry) == charCode) {
+                        glyphIndex = le16(entry + 2U);
+                        break;
+                    }
+                }
+                if (glyphIndex != 0xFFFFFFFFU) {
+                    break;
+                }
+            }
+        }
+        block = le32(at + 16U);
+    }
+    if (glyphIndex == 0xFFFFFFFFU) {
+        return std::nullopt;
+    }
+    const uint32_t cellsPerSheet = columns * rows;
+    const uint32_t sheet = glyphIndex / cellsPerSheet;
+    if (sheet >= sheetCount) {
+        return std::nullopt;
+    }
+    const uint32_t cell = glyphIndex % cellsPerSheet;
+    const uint32_t cellX = (cell % columns) * (cellWidth + 1U);
+    const uint32_t cellY = (cell / columns) * (cellHeight + 1U);
+    if (cellX + cellWidth > sheetWidth || cellY + cellHeight > sheetHeight) {
+        return std::nullopt;
+    }
+    const auto fullSheet = DecodeMortonTiledSurface(
+        d.data() + sheetData + static_cast<size_t>(sheet) * sheetBytes,
+        sheetWidth, sheetHeight, flimFormat);
+    CtrLayoutImage out;
+    out.Width = cellWidth;
+    out.Height = cellHeight;
+    out.Rgba8.resize(static_cast<size_t>(cellWidth) * cellHeight * 4U);
+    for (uint32_t y = 0U; y < cellHeight; ++y) {
+        const uint8_t* src = fullSheet.Rgba8.data() + (static_cast<size_t>(cellY + y) * sheetWidth + cellX) * 4U;
+        uint8_t* dst = out.Rgba8.data() + static_cast<size_t>(y) * cellWidth * 4U;
+        std::copy(src, src + static_cast<size_t>(cellWidth) * 4U, dst);
+    }
+    return out;
 }
 
 } // namespace Sm3dlNativeGame

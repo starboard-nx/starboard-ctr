@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include "sm3dl_native_pica_vulkan_bridge.h"
+#include "starboard_runtime_toggles.h"
 #include "sm3dl_native_vertex_binaries.h"
 
 #include "fast/backends/pica_ab_cycle.h"

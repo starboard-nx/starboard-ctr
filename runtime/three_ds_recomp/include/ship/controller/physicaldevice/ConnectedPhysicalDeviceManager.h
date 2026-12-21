@@ -43,6 +43,15 @@ class ConnectedPhysicalDeviceManager {
     std::unordered_map<int32_t, SDL_GameController*> GetConnectedSDLGamepadsForPort(uint8_t portIndex);
 
     /**
+     * @brief Returns every currently open SDL gamepad without per-port ignore filtering.
+     *
+     * Used by local co-op seat assignment (starboard_coop_input.h), which manages
+     * its own primary/extra-port controller ownership independently of legacy
+     * per-port ignore lists.
+     */
+    std::unordered_map<int32_t, SDL_GameController*> GetAllConnectedSDLGamepads();
+
+    /**
      * @brief Returns the display names of all connected SDL gamepads.
      * @return Map of SDL joystick instance ID to human-readable gamepad name.
      */

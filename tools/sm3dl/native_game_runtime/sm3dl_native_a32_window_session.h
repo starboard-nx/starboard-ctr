@@ -13,27 +13,21 @@
 #include "fast/renderer/frame_time_distribution.h"
 #include "fast/renderer/slow_frame_samples.h"
 #include "fast/renderer3ds/pica_program_preparation.h"
-#include "fast/renderer3ds/slow_step_trace.h"
 #include "sm3dl_native_preparation_screen.h"
 #include "sm3dl_input_bench.h"
-#include "sm3dl_game_language_panel.h"
 #include "sm3dl_graphics_settings_schedule.h"
 #include "sm3dl_scene_environment.h"
 #include "sm3dl_savestate_library.h"
-#include "sm3dl_savestate_panel.h"
 #include "sm3dl_savestate_settings.h"
 #include "sm3dl_native_settings_menu_runtime.h"
-#ifdef SM3DL_WHOLE_AOT_PRODUCT_MODE
-#include "sm3dl_native_crash_diagnostics.h"
-#endif
 
 #include "sm3dl_a32_provenance.h"
 #include "sm3dl_demo_host_context.h"
-#include "sm3dl_demo_host_io.h"
 #include "sm3dl_demo_host_screenshot.h"
 #include "sm3dl_demo_host_window_timing.h"
 #include "sm3dl_native_a32_ctr_host.h"
 #include "sm3dl_native_a32_guest_state_dump.h"
+#include "ctr_frame_boundary.h"
 #include "ctr_right_eye_skip.h"
 #include "ctr_widescreen_frustum.h"
 #include "ctr_title_profile.h"
@@ -42,14 +36,12 @@
 #include "sm3dl_host_audio_stream.h"
 #include "sm3dl_native_a32_dsp_memory_adapter.h"
 #include "sm3dl_native_a32_process_image.h"
-#include "sm3dl_native_a32_registry.h"
 #include "sm3dl_native_a32_savestate.h"
 #include "sm3dl_native_a32_scene_view.h"
 #include "fast/sm3dl/grass_interaction_bridge.h"
 #include "sm3dl_native_a32_timing_probe.h"
 #include "sm3dl_native_compiled_functions.h"
 #include "sm3dl_native_guest_profile.h"
-#include "sm3dl_native_controls_settings_panel.h"
 #include "sm3dl_native_frame_rate.h"
 #include "sm3dl_native_cadence_governor.h"
 
@@ -76,8 +68,6 @@
 #include "ctr_hud_tune.h"
 #include "ctr_widescreen_filter.h"
 #include "sm3dl_native_pica_visual_frame.h"
-#include "sm3dl_native_pica_visual_savestate.h"
-#include "sm3dl_native_pica_vulkan_bridge.h"
 #include "sm3dl_native_pica_vulkan_plan.h"
 #include "sm3dl_native_pica_deferred_plan.h"
 #include "sm3dl_native_half_step.h"
@@ -90,7 +80,6 @@
 #include "sm3dl_vsync_clock.h"
 #include "sm3dl_native_scenario_bootstrap.h"
 #include "sm3dl_native_temporal_event_ledger.h"
-#include "sm3dl_native_true_aot_blocks.h"
 #include "sm3dl_native_whole_aot_runtime.h"
 #ifdef SM3DL_NATIVE_DIRECT_AOT_PLUGIN
 #include "sm3dl_native_direct_aot.h"
@@ -98,19 +87,13 @@
 
 #include "fast/Fast3dGui.h"
 #include "fast/Fast3dWindow.h"
-#include "fast/sm3dl/graphics_settings_persistence.h"
 #include "fast/sm3dl/graphics_settings_runtime.h"
 #include "fast/sm3dl/graphics_settings_window.h"
-#include "fast/sm3dl/perspective_fov_policy.h"
 #include "fast/sm3dl/presentation_pacing_policy.h"
 #include "fast/sm3dl/title_render_backend.h"
 #include "ship/Context.h"
 #include "ship/audio/Audio.h"
 #include "ship/audio/AudioPlayer.h"
-#include "ship/controller/controldeck/ControlDeck.h"
-#include "ship/controller/controldevice/controller/mapping/keyboard/KeyboardScancodes.h"
-#include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
-#include "ship/controller/physicaldevice/GlobalSDLDeviceSettings.h"
 #include "ship/window/gui/Gui.h"
 
 #include <SDL2/SDL.h>
@@ -309,6 +292,9 @@ private:
   void RunGuestRefresh(FastClockStamp hostFrameGuestStart,
                        bool loadBoostCatchingUp);
   void PresentVisualFrame(const double &presentationElapsedSeconds, const float &visualInterpolationAlpha);
+#if defined(__SWITCH__)
+  void FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api);
+#endif
   // Render thread: the in-between picture (see the definitions).
   bool InBetweenVisualSampleReady() const;
   bool PresentInBetweenVisualSample(double presentationElapsedSeconds, float visualInterpolationAlpha, uint64_t &reducedRefusedThisFrame);

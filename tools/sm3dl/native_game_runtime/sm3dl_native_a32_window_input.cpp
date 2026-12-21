@@ -1,10 +1,28 @@
 // Host input polling of the A32 window and the TopScreen pause transitions it drives.
 #include "sm3dl_native_a32_window_shared.h"
+#include "ctr_title_profile.h"
+#include "fast/Fast3dWindow.h"
 #include "fast/sm3dl/gl_widescreen_menu_policy.h"
+#include "ship/Context.h"
+#include "ship/controller/controldeck/ControlDeck.h"
+#include "ship/controller/controldevice/controller/mapping/keyboard/KeyboardScancodes.h"
+#include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
+#include "ship/controller/physicaldevice/GlobalSDLDeviceSettings.h"
+#include "ship/window/gui/Gui.h"
 #include "sm3dl_native_settings_menu_runtime.h"
 #include "sm3dl_native_controller_tap_latch.h"
 #include "sm3dl_native_hid_edge_capture.h"
+#include "starboard_coop_input.h"
 #include "starboard_title_identity.h"
+#include <SDL2/SDL.h>
+#include <imgui.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
 #if defined(__SWITCH__)
 #include "fast/sm3dl/debug_menu.h"
 #include "starboard_hd_rumble.h"
@@ -715,6 +733,256 @@ BindingCaptureTimerState &BindingCaptureTimer() noexcept {
   static BindingCaptureTimerState state;
   return state;
 }
+
+// ---- Extra controller ports (starboard_coop_input.h) ----
+//
+// While a title asks for extra ports, every controller other than Player 1's
+// is offered one; the seat bookkeeping (join chord, leave hold, reconnect
+// grace) is StarboardCtr::CoopPortSeats. A seated controller goes through
+// Player 1's button mapping (MapNativeControlInput with the same bindings and
+// dead zones, controller only: no keyboard, mouse, motion or touch) and is
+// published once per poll for the title's game thread.
+struct CoopExtraPortsState {
+  StarboardCtr::CoopPortSeats Seats;
+  uint64_t DeviceRevision = ~uint64_t{0U};
+  std::vector<std::pair<int32_t, SDL_GameController *>> Pads;
+  std::array<Sm3dlNativeGame::NativeRightStickProfileState,
+             StarboardCtr::kCoopMaxExtraPorts + 1U>
+      RightStick{};
+  uint64_t Polls = 0U;
+  std::array<uint32_t, StarboardCtr::kCoopMaxExtraPorts + 1U> ToldJoins{};
+  std::array<uint32_t, StarboardCtr::kCoopMaxExtraPorts + 1U> ToldLeaves{};
+  std::array<bool, StarboardCtr::kCoopMaxExtraPorts + 1U> ToldConnected{};
+  bool ToldHowToJoin = false;
+  bool Initialized = false;
+};
+
+void CoopToast(uint32_t port, const char *what, float seconds = 3.0F) {
+  std::string text = "Player ";
+  text += std::to_string(port + 1U);
+  text += what;
+  Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(std::move(text), seconds);
+}
+
+void ToastCoopChanges(CoopExtraPortsState &state, uint32_t port,
+                      const StarboardCtr::CoopPortSeats::Seat &seat) {
+  const uint32_t joins = state.Seats.JoinsAt(port);
+  const uint32_t leaves = state.Seats.LeavesAt(port);
+  const bool joined = joins != state.ToldJoins[port];
+  const bool left = leaves != state.ToldLeaves[port];
+  if (joined && seat.Joined) {
+    CoopToast(port, " joined");
+  } else if (left && !seat.Joined) {
+    CoopToast(port, " left");
+  } else if (seat.Joined && state.ToldConnected[port] != seat.Connected) {
+    CoopToast(port, seat.Connected ? ": controller back" : ": controller disconnected");
+  }
+  state.ToldJoins[port] = joins;
+  state.ToldLeaves[port] = leaves;
+  state.ToldConnected[port] = seat.Connected;
+}
+
+CoopExtraPortsState &CoopExtraPorts() noexcept {
+  static CoopExtraPortsState state;
+  return state;
+}
+
+[[nodiscard]] int32_t CoopSeatedInstance(uint32_t port) noexcept {
+  const auto seat = CoopExtraPorts().Seats.SeatAt(port);
+  return seat.Joined ? static_cast<int32_t>(seat.DeviceId) : -1;
+}
+
+[[nodiscard]] uint32_t CoopRawButtons(SDL_GameController *pad,
+                                      int16_t triggerThreshold) noexcept {
+  namespace Btn = starboard::coop::Btn;
+  const auto held = [pad](SDL_GameControllerButton b) noexcept {
+    return SDL_GameControllerGetButton(pad, b) != 0;
+  };
+  const bool leftTrigger =
+      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > triggerThreshold;
+  const bool rightTrigger =
+      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > triggerThreshold;
+  const bool physL = held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+  const bool physR = held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+  const bool bothTriggers = leftTrigger && rightTrigger;
+  // Accept both physical L+R (including SL+SR on a single sideways Joy-Con) and
+  // ZL+ZR as the join chord, even on titles with crossed Switch shoulders.
+  const bool l = physL || bothTriggers;
+  const bool r = physR || bothTriggers;
+  const bool zl = leftTrigger;
+  const bool zr = rightTrigger;
+  uint32_t out = 0U;
+  if (held(SDL_CONTROLLER_BUTTON_A)) out |= Btn::FaceSouth;
+  if (held(SDL_CONTROLLER_BUTTON_B)) out |= Btn::FaceEast;
+  if (held(SDL_CONTROLLER_BUTTON_X)) out |= Btn::FaceWest;
+  if (held(SDL_CONTROLLER_BUTTON_Y)) out |= Btn::FaceNorth;
+  if (l) out |= Btn::L;
+  if (r) out |= Btn::R;
+  if (zl) out |= Btn::ZL;
+  if (zr) out |= Btn::ZR;
+  if (held(SDL_CONTROLLER_BUTTON_START)) out |= Btn::Plus;
+  // On Switch single sideways Joy-Cons, devkitPro SDL2 maps both Left (-) and
+  // Right (+) to SDL_CONTROLLER_BUTTON_BACK, so 1s hold cleanly leaves on both.
+  if (held(SDL_CONTROLLER_BUTTON_BACK)) out |= Btn::Minus;
+  if (held(SDL_CONTROLLER_BUTTON_LEFTSTICK)) out |= Btn::StickL;
+  if (held(SDL_CONTROLLER_BUTTON_RIGHTSTICK)) out |= Btn::StickR;
+  if (held(SDL_CONTROLLER_BUTTON_DPAD_UP)) out |= Btn::DUp;
+  if (held(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) out |= Btn::DDown;
+  if (held(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) out |= Btn::DLeft;
+  if (held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) out |= Btn::DRight;
+  return out;
+}
+
+[[nodiscard]] StarboardCtr::CoopPortInput
+MapCoopPad(SDL_GameController *pad,
+           const Sm3dlNativeGame::NativeControlConfig &baseConfig,
+           Sm3dlNativeGame::NativeRightStickProfileState &rightStick,
+           int16_t triggerThreshold, double samplePeriodSeconds) {
+  using namespace Sm3dlNativeGame;
+  class PadButtons final : public ThreeDsRecomp::Input::HostButtonSource {
+   public:
+    PadButtons(SDL_GameController *pad, int16_t threshold)
+        : mPad(pad), mThreshold(threshold) {}
+    bool IsKeyboardKeyHeld(NativeKeyboardKey) const noexcept override { return false; }
+    bool IsMouseButtonHeld(NativeMouseButton) const noexcept override { return false; }
+    bool IsGamepadButtonHeld(NativeGamepadButton binding) const noexcept override {
+      return ThreeDsRecomp::Input::IsSdlControllerButtonHeld(mPad, binding, mThreshold);
+    }
+
+   private:
+    SDL_GameController *mPad = nullptr;
+    int16_t mThreshold = 0;
+  };
+  NativeControlConfig config = baseConfig;
+  config.KeyboardEnabled = false;
+  config.MouseEnabled = false;
+  config.ControllerEnabled = true;
+  NativeControlHostInputState host;
+  host.SamplePeriodSeconds = samplePeriodSeconds;
+  const PadButtons source(pad, triggerThreshold);
+  const ThreeDsRecomp::Input::HostDeviceEnablement enabled{false, false, true};
+  for (size_t index = 0; index < kNativeControlActionCount; ++index) {
+    host.Actions[index] =
+        ThreeDsRecomp::Input::IsHostBindingHeld(config.Bindings[index], enabled, source);
+  }
+  const auto invertAxis = [](int16_t value) noexcept {
+    return static_cast<int16_t>(std::clamp(-static_cast<int32_t>(value), -32767, 32767));
+  };
+  host.LeftStickX = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
+  host.LeftStickY = invertAxis(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
+  host.RightStickX = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
+  host.RightStickY = invertAxis(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
+  const auto frame = MapNativeControlInput(config, host, {}, &rightStick, true, nullptr);
+  StarboardCtr::CoopPortInput out;
+  out.CirclePadX = frame.Hid.CirclePadX;
+  out.CirclePadY = frame.Hid.CirclePadY;
+  out.CStickX = frame.CStick.X;
+  out.CStickY = frame.CStick.Y;
+  out.GuestButtons = frame.Hid.Buttons |
+                     StarboardCtr::CoopCirclePadDirections(out.CirclePadX, out.CirclePadY);
+  return out;
+}
+
+void PollCoopExtraPorts(Ship::ConnectedPhysicalDeviceManager *devices,
+                        uint64_t deviceRevision, int32_t primaryInstance,
+                        const Sm3dlNativeGame::NativeControlConfig &baseConfig,
+                        bool hostGuiVisible, int16_t triggerThreshold,
+                        double samplePeriodSeconds) {
+  auto &state = CoopExtraPorts();
+  const uint32_t wanted = StarboardCtr::CoopExtraPorts();
+  const bool firstPoll = !state.Initialized;
+  state.Initialized = true;
+  if (firstPoll && wanted > 0U) {
+    // Co-op was already enabled in persisted config at boot; keep the title
+    // splash clean (the in-course HUD shows the native join prompt, and
+    // toggling Co-op ON in Settings during a session still shows the toast).
+    state.ToldHowToJoin = true;
+  }
+  const double now = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  if (wanted == 0U) {
+    if (state.Seats.Ports() != 0U) {
+      state.Seats.Update(0U, {}, now);
+      state.Pads.clear();
+      state.DeviceRevision = ~uint64_t{0U};
+      state.RightStick = {};
+    }
+    state.ToldHowToJoin = false;
+    return;
+  }
+  if (devices != nullptr && state.DeviceRevision != deviceRevision) {
+    state.Pads.clear();
+    // Query all open SDL gamepads without legacy port-1 ignore filtering (which
+    // ignores every connected device by default). primaryInstance is skipped below.
+    for (const auto &[id, pad] : devices->GetAllConnectedSDLGamepads()) {
+      state.Pads.emplace_back(id, pad);
+    }
+    std::sort(state.Pads.begin(), state.Pads.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    state.DeviceRevision = deviceRevision;
+  }
+  std::array<StarboardCtr::CoopPortSeats::Candidate,
+             StarboardCtr::CoopPortSeats::kMaxCandidates>
+      candidates{};
+  size_t count = 0U;
+  for (const auto &[id, pad] : state.Pads) {
+    if (count >= candidates.size()) break;
+    if (id < 0 || id == primaryInstance) continue;
+    auto &c = candidates[count++];
+    c.DeviceId = static_cast<uint32_t>(id);
+    bool attached = pad != nullptr && SDL_GameControllerGetAttached(pad) == SDL_TRUE;
+#if defined(__SWITCH__)
+    // devkitPro's Switch SDL2 driver opens all 8 Npad slots (instance IDs 0..7)
+    // permanently as attached joysticks. Query Horizon's live Npad style set so
+    // empty/disconnected slots accurately report Connected = false.
+    if (attached && id >= 0 && id <= 7) {
+      const auto npadId = static_cast<HidNpadIdType>(HidNpadIdType_No1 + id);
+      u32 style = hidGetNpadStyleSet(npadId);
+      if (style == 0U && id == 0) {
+        style = hidGetNpadStyleSet(HidNpadIdType_Handheld);
+      }
+      attached = (style != 0U);
+    }
+#endif
+    c.Connected = attached;
+    c.Buttons = c.Connected ? CoopRawButtons(pad, triggerThreshold) : 0U;
+  }
+  state.Seats.Update(wanted, std::span(candidates.data(), count), now);
+  ++state.Polls;
+  if (!state.ToldHowToJoin && !StarboardCtr::IsCoopPortScripted(1U)) {
+    state.ToldHowToJoin = true;
+    if (!state.Seats.SeatAt(1U).Joined) {
+      Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(
+          "Co-op: Player 2, press L+R (or SL+SR) to join", 5.0F);
+    }
+  }
+  for (uint32_t port = 1U; port <= wanted; ++port) {
+    if (StarboardCtr::IsCoopPortScripted(port)) {
+      continue;
+    }
+    const auto seat = state.Seats.SeatAt(port);
+    ToastCoopChanges(state, port, seat);
+    StarboardCtr::CoopPortInput out;
+    if (seat.Connected && !seat.Swallow && !hostGuiVisible) {
+      for (const auto &[id, pad] : state.Pads) {
+        if (static_cast<uint32_t>(id) == seat.DeviceId && pad != nullptr) {
+          out = MapCoopPad(pad, baseConfig, state.RightStick[port], triggerThreshold,
+                           samplePeriodSeconds);
+          break;
+        }
+      }
+    } else if (!seat.Connected) {
+      state.RightStick[port] = {};
+    }
+    out.Joined = seat.Joined;
+    out.Connected = seat.Connected;
+    out.Joins = state.Seats.JoinsAt(port);
+    out.Leaves = state.Seats.LeavesAt(port);
+    out.Polls = state.Polls;
+    StarboardCtr::PublishCoopPort(port, out);
+  }
+}
 } // namespace
 
 Sm3dlNativeGame::NativeA32InputFrame
@@ -782,7 +1050,13 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
   if (devicesChanged) {
     ThreeDsRecomp::Input::SdlControllerSelection selectedController;
     if (devices != nullptr) {
-      const auto connected = devices->GetConnectedSDLGamepadsForPort(0);
+      auto connected = devices->GetConnectedSDLGamepadsForPort(0);
+      // A controller Player 2 has taken stays Player 2's while another one
+      // is there for Player 1 (starboard_coop_input.h).
+      if (const int32_t seated = CoopSeatedInstance(1U);
+          seated >= 0 && connected.size() > 1U) {
+        connected.erase(seated);
+      }
       selectedController = ThreeDsRecomp::Input::ResolveSdlController(
           connected, pollingState.CachedBaseConfig.PreferredControllerGuid,
           pollingState.CachedBaseConfig.PreferredControllerSerial,
@@ -1543,6 +1817,9 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
       edgeRuntime.SubFrameCount = 0U;
     }
   }
+  PollCoopExtraPorts(devices.get(), sdlDeviceRev, selectedInstanceId,
+                     pollingState.CachedBaseConfig, hostGuiVisible,
+                     triggerThreshold, host.SamplePeriodSeconds);
   return frame;
 }
 

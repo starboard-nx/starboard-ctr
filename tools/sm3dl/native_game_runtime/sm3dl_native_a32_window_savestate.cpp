@@ -1,5 +1,6 @@
 // Native A32 window session: savestate save, load and the restore of renderer and title state.
 #include "sm3dl_native_a32_window_session.h"
+#include "sm3dl_native_pica_visual_savestate.h"
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_settings_menu_runtime.h"

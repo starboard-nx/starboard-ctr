@@ -1,5 +1,8 @@
 // Per-block native candidates of the A32 window.
 #include "sm3dl_native_a32_window_shared.h"
+#include "ctr_widescreen_frustum.h"
+#include "sm3dl_native_compiled_functions.h"
+#include "sm3dl_native_true_aot_blocks.h"
 
 namespace Sm3dlA32Window {
 

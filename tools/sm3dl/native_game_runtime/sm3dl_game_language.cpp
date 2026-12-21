@@ -259,6 +259,17 @@ MatchGenericRegionLanguage(std::string_view regionDir,
   return std::nullopt;
 }
 
+// Layout 2b: top-level <Region>_<Language> directories at the RomFS root
+// (e.g. EU_English, EU_French, EU_German, US_Spanish, JP_Japanese).
+std::optional<CanonicalLangIndex>
+MatchTopLevelRegionLanguage(std::string_view dirName) noexcept {
+  const size_t sep = dirName.find('_');
+  if (sep == std::string_view::npos || sep == 0U || sep + 1U >= dirName.size()) {
+    return std::nullopt;
+  }
+  return MatchGenericRegionLanguage(dirName.substr(0U, sep), dirName);
+}
+
 struct RomFsView {
   std::span<const uint8_t> DirTable;
   std::span<const uint8_t> FileTable;
@@ -422,15 +433,26 @@ DetectGenericRegionLayout(const RomFsView &romfs) noexcept {
   std::array<bool, kCanonicalLanguageCount> found{};
   ForEachChildDir(
       romfs, 0U,
-      [&](uint32_t regionDirOffset, std::string_view regionName) noexcept {
-        if (!IsKnownRegionDir(regionName)) {
+      [&](uint32_t rootChildOffset, std::string_view rootChildName) noexcept {
+        if (const auto topLang = MatchTopLevelRegionLanguage(rootChildName);
+            topLang.has_value()) {
+          size_t visitBudget =
+              std::min<size_t>(romfs.DirTable.size() / 24U + 1U, 4096U);
+          if (DirectoryHasMatchingFile(romfs, rootChildOffset,
+                                       /*requireSzs=*/false,
+                                       /*maxDepth=*/8U, visitBudget)) {
+            found[*topLang] = true;
+          }
+          return true;
+        }
+        if (!IsKnownRegionDir(rootChildName)) {
           return true;
         }
         ForEachChildDir(
-            romfs, regionDirOffset,
+            romfs, rootChildOffset,
             [&](uint32_t langDirOffset, std::string_view childName) noexcept {
               const auto lang =
-                  MatchGenericRegionLanguage(regionName, childName);
+                  MatchGenericRegionLanguage(rootChildName, childName);
               if (!lang.has_value()) {
                 return true;
               }

@@ -3,6 +3,7 @@
 #include "sm3dl_native_a32_ctr_pica_bridge.h"
 #include "sm3dl_native_a32_input.h"
 #include "sm3dl_native_a32_process.h"
+#include "starboard_mii_bridge.h"
 #include "../../ctr_services/y2r_service.h"
 
 #include <array>
@@ -55,13 +56,6 @@ struct CtrSoftwareKeyboardResponse {
 
 using CtrSoftwareKeyboardHandler =
     std::function<CtrSoftwareKeyboardResponse(const CtrSoftwareKeyboardRequest&)>;
-
-struct CtrMiiSelectorRequest {
-    bool EnableCancelButton = true;
-    bool EnableGuestMii = false;
-    std::string Title;
-    uint32_t InitialIndex = 0U;
-};
 
 namespace detail {
 

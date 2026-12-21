@@ -72,24 +72,6 @@ struct CtrProjectionRows {
 [[nodiscard]] CtrProjectionRows FindCtrProjectionRows(std::span<const uint32_t> program,
                                                       std::span<const uint32_t> swizzles, uint32_t positionRegister);
 
-enum class CtrTitleParallaxMode : uint8_t {
-    Off = 0,
-    RightStick = 1,
-    Sway = 2,
-};
-
-struct CtrTitleParallaxConfig {
-    CtrTitleParallaxMode Mode = CtrTitleParallaxMode::Off;
-    float Amplitude = 0.0F;
-};
-
-// Parse config/title_parallax (or SM3DL_TITLE_PARALLAX):
-//   "off" / "0" / ""   -> steady 2D camera (default)
-//   "stick" / "peek"   -> player-controlled right-stick diorama peek (0.65x)
-//   "sway" / "gentle"  -> gentle centered sway (0.35x, latched once per frame)
-//   "<positive float>" -> custom sway amplitude clamped to [0, 1.5]
-[[nodiscard]] CtrTitleParallaxConfig ParseCtrTitleParallaxConfig(std::string_view text) noexcept;
-
 inline constexpr float kStarMedalPulseDurationMs = 280.0F;
 inline constexpr float kStarMedalPulseAttackMs = 75.0F;
 

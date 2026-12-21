@@ -234,8 +234,10 @@ sm3dl_target_defaults(sm3dl_native_pica_transfer_tests FOLDER Tests)
 add_library(sm3dl_native_pica_submission STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_submission.cpp
     tools/sm3dl/native_game_runtime/ctr_single_screen.cpp
+    tools/sm3dl/native_game_runtime/ctr_single_screen_measure.cpp
     tools/sm3dl/native_game_runtime/ctr_single_screen_layout.cpp
     tools/sm3dl/native_game_runtime/ctr_widescreen_filter.cpp
+    tools/sm3dl/native_game_runtime/ctr_widescreen_measure.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_a32_memory_view.cpp
 )
 target_include_directories(sm3dl_native_pica_submission PUBLIC
@@ -305,6 +307,7 @@ sm3dl_target_defaults(sm3dl_native_pica_composition NO_WARNING_OVERRIDE FOLDER T
 add_library(sm3dl_native_pica_vulkan_plan STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_vulkan_plan.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_visual_frame.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_pica_visual_frame_accumulator.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_deferred_plan.cpp
 )
 target_include_directories(sm3dl_native_pica_vulkan_plan PUBLIC
@@ -366,6 +369,20 @@ add_executable(ctr_gateway_cheats_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_gateway_cheats_tests.cpp)
 target_compile_features(ctr_gateway_cheats_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(ctr_gateway_cheats_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
+# Co-op primitives (starboard_coop.h): ports, scopes, call chains, slot
+# patches, shared camera and lockstep. Header-only and game-free.
+add_executable(starboard_coop_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/starboard_coop_tests.cpp)
+target_compile_features(starboard_coop_tests PRIVATE cxx_std_20)
+sm3dl_target_defaults(starboard_coop_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
+# Extra controller ports for couch co-op (starboard_coop_input.h): seating,
+# circle pad direction bits and the state the title reads. SDL-free.
+add_executable(starboard_coop_input_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/starboard_coop_input_tests.cpp)
+target_compile_features(starboard_coop_input_tests PRIVATE cxx_std_20)
+sm3dl_target_defaults(starboard_coop_input_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
 # Game font decoder (BCFNT / BFFNT and hash-only SARC @largest-font lookup).
 add_executable(ctr_game_font_tests EXCLUDE_FROM_ALL

@@ -1,5 +1,0 @@
-{
-  "Graphics": {
-    "AA": { "Mode": "MSAA", "MsaaSamples": 4 }
-  }
-}

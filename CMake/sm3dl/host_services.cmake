@@ -499,6 +499,7 @@ target_link_libraries(sm3dl_native_audio_storage_tests PRIVATE sm3dl_zstd)
 
 add_library(sm3dl_native_a32_savestate STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_savestate.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_a32_savestate_load.cpp
     tools/sm3dl/native_game_runtime/sm3dl_savestate_library.cpp
 )
 target_include_directories(sm3dl_native_a32_savestate PUBLIC

@@ -371,6 +371,11 @@ struct TitleNativeOverlayProvider {
     // context or filesystem shutdown (null: none).
     void (*Shutdown)() noexcept = nullptr;
 
+    // Set to false when the overlay draws only over the top screen (never calls
+    // ScreenRegion or reads lower-screen content), avoiding unnecessary lower
+    // screen presentation work while the overlay is visible.
+    bool NeedsLowerScreen = true;
+
     [[nodiscard]] constexpr bool Enabled() const noexcept {
         return HandleInput != nullptr && Draw != nullptr;
     }
@@ -478,6 +483,11 @@ void UnregisterTitleOverlayTexture(uint32_t key);
 // settings change so cached overlay atlases can rebuild with HD replacements.
 [[nodiscard]] uint64_t TitleOverlayAssetGeneration() noexcept;
 
+// Interpolation fraction (0..1) of the 3D scene being presented on the current
+// host frame between the previous logical step (0) and the latest logical step (1).
+// Returns 1.0 when visual interpolation is inactive or on step boundaries.
+[[nodiscard]] float TitleOverlayVisualAlpha() noexcept;
+
 struct TitleOverlayPixels {
     uint32_t Width = 0U;
     uint32_t Height = 0U;
@@ -534,6 +544,14 @@ inline void TrimRgba8AlphaBounds(std::vector<uint8_t>& rgba8, uint32_t& width, u
 [[nodiscard]] std::optional<TitleOverlayPixels> ReadTitleLayoutImage(std::string_view archivePath,
                                                                      std::string_view imageName,
                                                                      uint32_t maxExtent = 0U);
+
+// One glyph (colour or greyscale, e.g. RGBA4 PictureFont icon) out of a BCFNT
+// or BFFNT font inside a title archive, decoded to RGBA8. When `maxExtent > 0`
+// and UI upscaling is active, upscales crisp 2x/4x up to `maxExtent` pixels.
+[[nodiscard]] std::optional<TitleOverlayPixels> ReadTitleFontGlyph(std::string_view archivePath,
+                                                                   std::string_view fontName,
+                                                                   uint32_t charCode,
+                                                                   uint32_t maxExtent = 0U);
 void ReleaseTitleLayoutArchive();
 
 } // namespace StarboardCtr

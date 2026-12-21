@@ -1,4 +1,5 @@
 #include "sm3dl_native_pica_presentation_scheduler.h"
+#include "starboard_runtime_toggles.h"
 #include "fast/backends/pica_ab_cycle.h"
 
 #include "sm3dl_native_pica_vulkan_bridge.h"

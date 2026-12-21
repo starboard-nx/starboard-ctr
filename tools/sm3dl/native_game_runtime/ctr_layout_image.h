@@ -45,4 +45,9 @@ struct CtrLayoutImage {
 // refused.
 [[nodiscard]] std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim);
 
+// Decodes a single glyph cell (colour or greyscale, e.g. RGBA4 PictureFont
+// icons or LA8/A4 glyphs) from a 3DS BCFNT (CFNT) or BFFNT (FFNT) file.
+[[nodiscard]] std::optional<CtrLayoutImage> DecodeCtrFontGlyphRgba8(std::span<const uint8_t> bcfnt,
+                                                                    uint32_t charCode);
+
 } // namespace Sm3dlNativeGame

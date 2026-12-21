@@ -517,15 +517,27 @@ enum class NativeA32InputTimelineFrameOrigin : uint8_t {
 const char* NativeA32InputTimelineFrameOriginName(
     NativeA32InputTimelineFrameOrigin origin) noexcept;
 
+struct NativeA32CoopTimelineSample {
+    bool Joined = false;
+    bool Connected = false;
+    uint32_t Buttons = 0U;
+    int16_t CirclePadX = 0;
+    int16_t CirclePadY = 0;
+    int16_t CStickX = 0;
+    int16_t CStickY = 0;
+};
+
 class NativeA32InputTimeline {
   public:
     static NativeA32InputTimeline LoadFile(const std::filesystem::path& path);
 
     bool Enabled() const;
+    bool HasCoopPort1() const;
     size_t SegmentCount() const;
     const std::filesystem::path& SourcePath() const;
     NativeA32InputTimelineFrameOrigin FrameOrigin() const;
     NativeA32InputFrame Sample(uint32_t guestFrame, uint32_t runFrame) const;
+    NativeA32CoopTimelineSample SampleCoopPort1(uint32_t guestFrame, uint32_t runFrame) const;
     // One past the last scripted frame (0 when empty).
     uint32_t EndFrame() const;
 
@@ -533,10 +545,13 @@ class NativeA32InputTimeline {
     struct Segment : ThreeDsRecomp::Input::InputFrame {
         uint32_t StartFrame = 0;
         uint32_t EndFrameExclusive = 0;
+        bool HasCoopPort1 = false;
+        NativeA32CoopTimelineSample CoopPort1{};
     };
 
     std::filesystem::path mSourcePath;
     std::vector<Segment> mSegments;
+    bool mHasCoopPort1 = false;
     NativeA32InputTimelineFrameOrigin mFrameOrigin =
         NativeA32InputTimelineFrameOrigin::Guest;
 };

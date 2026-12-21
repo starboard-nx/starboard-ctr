@@ -18,8 +18,10 @@
 #   --savedata <dir>         Copy savedata directory into Ryujinx SD before launch
 #   --dump-ui-draws <spec>   One-shot 2D UI draw dump spec (e.g. "120,240" or "every:60")
 #   --hud-tune <ini>         Live HUD tuning INI copied to config/hud_tune.ini
-#   --config <k=v>           Repeatable Switch config override (written to config/<k>)
-#   --out-dir <dir>          Output directory for shots, logs, annotated PNGs, run_report.json
+#   --config <k=v>           Repeatable Switch config override (hermetic: restored on exit unless --keep-config)
+#   --keep-config            Leave --config overrides on Ryujinx SD after exit
+#   --crop-ui <name:x,y,w,h> Repeatable zoomed UI crop spec saved to <out-dir>/ui_crops/
+#   --out-dir <dir>          Output directory for shots, logs, crops, annotated PNGs, run_report.json
 #   --fast-forward           Pass --throughput-benchmark
 set -euo pipefail
 
@@ -37,7 +39,9 @@ DUMP_UI_DRAWS=""
 HUD_TUNE=""
 OUT_DIR=""
 FAST_FORWARD=0
+KEEP_CONFIG=0
 CONFIG_OVERRIDES=()
+CROP_UI_SPECS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,18 +58,37 @@ while [ $# -gt 0 ]; do
     --dump-ui-draws) DUMP_UI_DRAWS="$2"; shift 2 ;;
     --hud-tune) HUD_TUNE="$2"; shift 2 ;;
     --config) CONFIG_OVERRIDES+=("$2"); shift 2 ;;
+    --keep-config) KEEP_CONFIG=1; shift ;;
+    --crop-ui) CROP_UI_SPECS+=("$2"); shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --fast-forward) FAST_FORWARD=1; shift ;;
+    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "error: unknown option '$1'" >&2; exit 2 ;;
   esac
 done
 
 [ -n "$GAME" ] || { echo "error: --game is required" >&2; exit 2; }
-[ -n "$NRO" ] && [ -f "$NRO" ] || { echo "error: missing --nro: $NRO" >&2; exit 2; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RYU_DIR="$HOME/Library/Application Support/Ryujinx"
 SD_DST="$RYU_DIR/sdcard/switch/$GAME"
+if [ -z "$NRO" ]; then
+  # Prefer freshly staged dev NRO from starboard-dev.sh build <game> emu so edits
+  # are never silently masked by an older copy sitting on Ryujinx's virtual SD.
+  WORKSPACE_PARENT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+  for cand in \
+    "$WORKSPACE_PARENT/${GAME}-switch/work/mac-ryujinx/${GAME}-emu-dev.nro" \
+    "$HOME/Projects/${GAME}-switch/work/mac-ryujinx/${GAME}-emu-dev.nro" \
+    "$WORKSPACE_PARENT/sm3dl-switch/work/${GAME}-bringup/${GAME}-emu-dev.nro" \
+    "$HOME/Projects/sm3dl-switch/work/${GAME}-bringup/${GAME}-emu-dev.nro" \
+    "$SD_DST/${GAME}.nro"; do
+    if [ -f "$cand" ]; then
+      NRO="$cand"
+      break
+    fi
+  done
+fi
+[ -f "$NRO" ] || { echo "error: missing --nro: $NRO" >&2; exit 2; }
 RYU_APP="/Applications/Ryujinx.app"
 
 if [ -z "$SD_SRC" ]; then
@@ -83,7 +106,9 @@ mkdir -p "$SD_DST/config" "$SD_DST/shots" "$SD_DST/logs" "$SD_DST/shadercache" \
          "$SD_DST/game/exefs" "$SD_DST/savedata" "$SD_DST/savestates" \
          "$OUT_DIR/shots" "$OUT_DIR/logs"
 
-install -m 0644 "$NRO" "$SD_DST/${GAME}.nro"
+if [ ! "$NRO" -ef "$SD_DST/${GAME}.nro" ]; then
+  install -m 0644 "$NRO" "$SD_DST/${GAME}.nro"
+fi
 
 if [ "$SD_SRC" != "$SD_DST" ] && [ -d "$SD_SRC/game" ]; then
   for f in "${GAME}_title_aot.so" sm3dl_title_aot.so code.bin exheader.bin romfs.bin \
@@ -121,10 +146,40 @@ echo 3 > "$SD_DST/config/resolution_scale"
 echo 4.5 > "$SD_DST/config/resolution_scale_docked"
 [ -n "$DUMP_UI_DRAWS" ] && printf '%s\n' "$DUMP_UI_DRAWS" > "$SD_DST/config/dump_ui_draws"
 [ -n "$HUD_TUNE" ] && [ -f "$HUD_TUNE" ] && install -m 0644 "$HUD_TUNE" "$SD_DST/config/hud_tune.ini"
+CONFIG_BACKUP_DIR=""
+restore_hermetic_configs() {
+  if [ "$KEEP_CONFIG" = "1" ]; then
+    return
+  fi
+  rm -f "$SD_DST/config/extra_args.txt" "$SD_DST/config/timeline.json" \
+        "$SD_DST/config/dump_ui_draws" "$SD_DST/config/hud_tune.ini" \
+        "$SD_DST/savestates/replay_in.state" "$SD_DST/savestates/replay_out.state"
+  if [ -z "$CONFIG_BACKUP_DIR" ]; then
+    return
+  fi
+  for pair in "${CONFIG_OVERRIDES[@]:-}"; do
+    [ -n "$pair" ] || continue
+    local key="${pair%%=*}"
+    if [ -f "$CONFIG_BACKUP_DIR/$key" ]; then
+      cp -f "$CONFIG_BACKUP_DIR/$key" "$SD_DST/config/$key"
+    else
+      rm -f "$SD_DST/config/$key"
+    fi
+  done
+  rm -rf "$CONFIG_BACKUP_DIR"
+}
+trap restore_hermetic_configs EXIT
+
+if [ "$KEEP_CONFIG" != "1" ] && [ "${#CONFIG_OVERRIDES[@]}" -gt 0 ]; then
+  CONFIG_BACKUP_DIR="$(mktemp -d /tmp/starboard-ryu-cfg.XXXXXX)"
+fi
 for pair in "${CONFIG_OVERRIDES[@]:-}"; do
   [ -n "$pair" ] || continue
   key="${pair%%=*}"
   val="${pair#*=}"
+  if [ -n "$CONFIG_BACKUP_DIR" ] && [ -f "$SD_DST/config/$key" ] && [ ! -f "$CONFIG_BACKUP_DIR/$key" ]; then
+    cp -f "$SD_DST/config/$key" "$CONFIG_BACKUP_DIR/$key"
+  fi
   printf '%s\n' "$val" > "$SD_DST/config/$key"
 done
 
@@ -150,10 +205,8 @@ SHOT_EVERY="${SHOT_EVERY:-60}"
   if [ -n "$SAVE_STATE_OUT" ]; then
     local_out="${SAVE_STATE_OUT%:*}"
     local_fr="${SAVE_STATE_OUT##*:}"
-    echo "--save-state"
-    echo "sdmc:/switch/$GAME/savestates/replay_out.state"
-    echo "--save-state-frame"
-    echo "${local_fr:-600}"
+    echo "--savestate-action"
+    echo "${local_fr:-600}:save:sdmc:/switch/$GAME/savestates/replay_out.state"
   fi
   [ "$FAST_FORWARD" = "1" ] && echo "--throughput-benchmark"
   [ -n "$FRAMES" ] && { echo "--frames"; echo "$FRAMES"; }
@@ -197,7 +250,8 @@ osascript -l JavaScript -e "ObjC.import('AppKit'); var a = \$.NSRunningApplicati
     if [ "$ticks" -le 30 ] && [ $((ticks % 5)) -eq 0 ]; then
       osascript -l JavaScript -e "ObjC.import('AppKit'); var a = \$.NSRunningApplication.runningApplicationWithProcessIdentifier($RYU_PID); if (a && !a.isNil() && !a.isHidden) a.hide;" >/dev/null 2>&1 || true
     fi
-    if grep -qE '^status=(completed|failed|cancelled)' "$SD_DST/boot-status.txt" 2>/dev/null; then
+    if grep -qE '^(status=(completed|failed|cancelled)|stage=runtime_window_closed)' "$SD_DST/boot-status.txt" 2>/dev/null; then
+      sleep 0.6
       kill -TERM "$RYU_PID" 2>/dev/null || true
       sleep 0.4
       kill -KILL "$RYU_PID" 2>/dev/null || true
@@ -241,33 +295,9 @@ if [ -f "$OUT_DIR/logs/ui_draws.jsonl" ] && [ -f "$SCRIPT_DIR/annotate_ui_draws.
   fi
 fi
 
-# Write structured run_report.json for fast automated inspection.
-python3 - "$OUT_DIR" "$GAME" "$NRO" <<'PYEOF'
-import glob, json, os, sys
-out_dir, game, nro = sys.argv[1], sys.argv[2], sys.argv[3]
-boot = {}
-bp = os.path.join(out_dir, "boot-status.txt")
-if os.path.exists(bp):
-    for line in open(bp, errors="replace"):
-        if "=" in line:
-            k, v = line.strip().split("=", 1)
-            boot[k] = v
-shots = sorted(glob.glob(os.path.join(out_dir, "shots", "*.png")))
-ui_draws = os.path.join(out_dir, "logs", "ui_draws.jsonl")
-hitches = os.path.join(out_dir, "logs", "hitches.txt")
-rep = {
-    "game": game,
-    "nro": nro,
-    "out_dir": out_dir,
-    "boot_status": boot,
-    "shot_count": len(shots),
-    "shots": shots,
-    "ui_draws_jsonl": ui_draws if os.path.exists(ui_draws) else None,
-    "annotated_png": os.path.join(out_dir, "annotated_ui_draws.png") if os.path.exists(os.path.join(out_dir, "annotated_ui_draws.png")) else None,
-    "hitch_lines": sum(1 for _ in open(hitches, errors="replace")) if os.path.exists(hitches) else 0,
-}
-rp = os.path.join(out_dir, "run_report.json")
-with open(rp, "w") as f:
-    json.dump(rep, f, indent=2)
-print(json.dumps(rep, indent=2))
-PYEOF
+# Write structured run_report.json (with telemetry + optional --crop-ui crops).
+REPORT_ARGS=(--out-dir "$OUT_DIR" --game "$GAME" --nro "$NRO")
+for spec in "${CROP_UI_SPECS[@]:-}"; do
+  [ -n "$spec" ] && REPORT_ARGS+=(--crop-ui "$spec")
+done
+python3 "$SCRIPT_DIR/parse_ryujinx_report.py" "${REPORT_ARGS[@]}"

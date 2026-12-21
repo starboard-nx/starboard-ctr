@@ -767,6 +767,20 @@ NativeA32InputTimeline NativeA32InputTimeline::LoadFile(
         ReadTouch(source, segment.Hid);
         segment.Hid.GyroscopeValid = ReadMotionVector(source, "gyroscope_dps", segment.Hid.GyroscopeDegreesPerSecond);
         segment.Hid.AccelerometerValid = ReadMotionVector(source, "accelerometer_g", segment.Hid.Accelerometer);
+        if (source.contains("p2") && source.at("p2").is_object()) {
+            const auto& p2 = source.at("p2");
+            segment.HasCoopPort1 = true;
+            segment.CoopPort1.Joined = ReadOptionalBool(p2, "joined");
+            segment.CoopPort1.Connected =
+                p2.contains("connected") ? ReadOptionalBool(p2, "connected")
+                                         : segment.CoopPort1.Joined;
+            segment.CoopPort1.Buttons = ReadButtons(p2);
+            segment.CoopPort1.CirclePadX = ReadCircleAxis(p2, "circle_x");
+            segment.CoopPort1.CirclePadY = ReadCircleAxis(p2, "circle_y");
+            segment.CoopPort1.CStickX = ReadCircleAxis(p2, "right_x");
+            segment.CoopPort1.CStickY = ReadCircleAxis(p2, "right_y");
+            timeline.mHasCoopPort1 = true;
+        }
         timeline.mSegments.push_back(segment);
         previousEnd = segment.EndFrameExclusive;
         first = false;
@@ -777,6 +791,10 @@ NativeA32InputTimeline NativeA32InputTimeline::LoadFile(
 
 bool NativeA32InputTimeline::Enabled() const {
     return !mSourcePath.empty();
+}
+
+bool NativeA32InputTimeline::HasCoopPort1() const {
+    return mHasCoopPort1;
 }
 
 size_t NativeA32InputTimeline::SegmentCount() const {
@@ -863,6 +881,30 @@ NativeA32InputFrame NativeA32InputTimeline::Sample(uint32_t guestFrame,
         static_cast<ThreeDsRecomp::Input::InputFrame&>(result) =
             static_cast<const ThreeDsRecomp::Input::InputFrame&>(segment);
         result.ScriptSegmentIndex = static_cast<int32_t>(index);
+        break;
+    }
+    return result;
+}
+
+NativeA32CoopTimelineSample NativeA32InputTimeline::SampleCoopPort1(
+    uint32_t guestFrame, uint32_t runFrame) const {
+    NativeA32CoopTimelineSample result{};
+    if (!mHasCoopPort1) {
+        return result;
+    }
+    const uint32_t frame =
+        mFrameOrigin == NativeA32InputTimelineFrameOrigin::Run ? runFrame
+                                                               : guestFrame;
+    for (const auto& segment : mSegments) {
+        if (frame < segment.StartFrame) {
+            break;
+        }
+        if (frame >= segment.EndFrameExclusive) {
+            continue;
+        }
+        if (segment.HasCoopPort1) {
+            result = segment.CoopPort1;
+        }
         break;
     }
     return result;

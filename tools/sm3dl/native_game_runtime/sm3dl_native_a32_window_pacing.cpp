@@ -1,0 +1,960 @@
+// Native A32 window session: frame pacing, present cadence, hitch diagnostics,
+// and async pre-prepare worker (extracted from sm3dl_native_a32_window_frame.cpp).
+#include "sm3dl_native_a32_window_frame_shared.h"
+#include "sm3dl_native_gpu_frame_timer.h"
+#include "sm3dl_native_a32_window_session.h"
+#include "sm3dl_switch_threads.h"
+#include "starboard_title_hooks.h"
+#include "fast/backends/gfx_deko3d.h"
+#include "fast/backends/gl_frame_profiler.h"
+#include "fast/backends/gl_pica_dynamic_scale.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string_view>
+#if defined(__SWITCH__)
+#include <switch.h>
+namespace Fast {
+using WindowAcquireHook = void (*)(bool after);
+void SetWindowAcquireHook(WindowAcquireHook hook);
+} // namespace Fast
+#endif
+
+extern "C" {
+unsigned mesa_switch_get_stats(uint64_t* out, unsigned count) __attribute__((weak));
+const char* mesa_switch_shader_cache_status(void) __attribute__((weak));
+}
+
+namespace Sm3dlA32Window {
+
+Sm3dlNativeGame::NativeGpuFrameTimer &GpuFrameTimer() {
+  static Sm3dlNativeGame::NativeGpuFrameTimer timer;
+  return timer;
+}
+
+Sm3dlNativeGame::NativeRenderWaitClock &RenderWaitClock() {
+  static Sm3dlNativeGame::NativeRenderWaitClock clock;
+  return clock;
+}
+
+namespace {
+// The governor's render-thread cost keeps the acquire wait (pgo5i, the
+// default again since pgo5l); config/interp_cpu_exclude_wait leaves it out
+// (994ccd7d, with config/interp_margin_ms 5 as in pgo5k).
+bool gCountRenderWait = true;
+// config/gl_pacing_flush: glFlush between the frame's last command and the
+// pacer's wait (994ccd7d). Off by default since pgo5l (pgo5i: scanout and UI
+// reach the GPU at the swap).
+bool gFlushBeforePacing = false;
+
+#if defined(__SWITCH__)
+void MarkGpuFrameAcquire(bool after) {
+  GpuFrameTimer().MarkAcquire(after);
+  // armGetSystemTick (cntpct_el0); cntvct_el0 faults on Horizon.
+  static uint64_t beginTick = 0U;
+  const uint64_t tick = armGetSystemTick();
+  if (after) {
+    RenderWaitClock().End(tick);
+    // tour19: without the display's vsync event, an acquire that blocked
+    // returned at a vsync (sm3dl_vsync_clock.h, AcquireVsyncFilter).
+    // On deko3d, Device::CollectTimestamps feeds both GPU-side acquire fence
+    // waits and CPU-blocked acquires in strict FIFO frame order, so skip the
+    // direct CPU observation here to avoid out-of-order timestamp mixing.
+    if (!Fast::Deko3dRendererSelected()) {
+      if (auto *clock =
+              Sm3dlNativeGame::gAcquireVsyncClock.load(std::memory_order_acquire);
+          clock != nullptr && beginTick != 0U && tick > beginTick) {
+        const double waitMs =
+            static_cast<double>(armTicksToNs(tick - beginTick)) / 1.0e6;
+        const int64_t nowNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        clock->ObserveAcquire(nowNs, waitMs);
+      }
+    }
+  } else {
+    RenderWaitClock().Begin(tick);
+    beginTick = tick;
+  }
+}
+#endif
+
+} // namespace
+
+void NativeA32WindowSession::EnsureInterpolationPacing() {
+  auto &api = *apiPointer;
+  auto &realtimePacer = *realtimePacerStorage;
+  const uint32_t rateHz = realtimePacer.TargetRateHz() != 0U
+                              ? realtimePacer.TargetRateHz()
+                              : 60U;
+  if (interpolationPacingConfigured && rateHz == interpolationPacingRateHz) {
+    // A backend reset (InitNativePica) forgets the namespace scale.
+    if (interpolationPacing.ReducedAvailable() &&
+        api.PicaNamespaceResolutionScale(kReducedVisualRenderTargetNamespace) !=
+            interpolationPacing.Config().ReducedScale) {
+      (void)api.SetPicaNamespaceResolutionScale(
+          kReducedVisualRenderTargetNamespace,
+          interpolationPacing.Config().ReducedScale);
+    }
+    return;
+  }
+  const bool firstConfiguration = !interpolationPacingConfigured;
+  interpolationPacingConfigured = true;
+  interpolationPacingRateHz = rateHz;
+  const auto &options = interpolationPacingOptions;
+  const float baseScale =
+      api.PicaNamespaceResolutionScale(kVisualInterpolationRenderTargetNamespace);
+  Sm3dlNativeGame::InterpolationPacingConfig config;
+  config.KeepGameSpeed = options.KeepGameSpeed;
+  config.ReducedScale = Sm3dlNativeGame::ParseInterpolationReducedScale(
+      options.ReducedScaleText, baseScale);
+  if (const auto margin =
+          Sm3dlNativeGame::ParseInterpolationMarginMs(options.MarginText))
+    config.MarginMs = *margin;
+  config.ReducedMode = options.ReducedAlways
+                           ? Sm3dlNativeGame::InterpolationReducedScaleMode::Always
+                           : Sm3dlNativeGame::InterpolationReducedScaleMode::Auto;
+  const bool reducedAvailable =
+      config.ReducedScale > 0.0F &&
+      api.SetPicaNamespaceResolutionScale(kReducedVisualRenderTargetNamespace,
+                                          config.ReducedScale);
+  // Two presentation periods: one step frame and one in-between frame.
+  interpolationPacing.Configure(config, 2000.0 / static_cast<double>(rateHz),
+                                baseScale, reducedAvailable);
+  // Dynamic resolution (config/dynamic_resolution, off by default): between
+  // the backend's scale and the configured lowest one, on the same pair
+  // budget (sm3dl_native_dynamic_resolution.h).
+  {
+    auto &backendScale = Fast::PicaGlDynamicScale::gState;
+    Sm3dlNativeGame::DynamicResolutionConfig drsConfig;
+    drsConfig.MaxScale = backendScale.MaxScale;
+    drsConfig.MinScale = Sm3dlNativeGame::ParseDynamicResolutionMinScale(
+        options.DynamicResolutionText, drsConfig.MaxScale);
+    if (!visualInterpolationEnabled && options.DynamicResolutionText.empty() &&
+        drsConfig.MaxScale > 3.0F) {
+      // Allow high-scale 60 Hz docked output (e.g. 4.5x -> 3.0x) enough
+      // dynamic range to hold locked 60 FPS through heavy GPU flyovers while
+      // staying at full native MaxScale everywhere else.
+      drsConfig.MinScale = std::min(drsConfig.MinScale, 3.0F);
+    }
+    drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
+        options.DynamicResolutionText);
+    if (!visualInterpolationEnabled) {
+      drsConfig.HiddenGpuMs = 1.5;
+    }
+    dynamicResolutionActive = options.DynamicResolution &&
+                              backendScale.Supported &&
+                              drsConfig.MinScale < drsConfig.MaxScale;
+    const double drsBudgetMs = visualInterpolationEnabled
+                                   ? (2000.0 / static_cast<double>(rateHz))
+                                   : (1000.0 / static_cast<double>(rateHz));
+    dynamicResolution.Configure(drsConfig, drsBudgetMs);
+    backendScale.Requested = 0.0F;
+    if (options.DynamicResolution)
+      std::fprintf(stderr,
+                   "SM3DL_DYNAMIC_RESOLUTION active=%d supported=%d "
+                   "max=%.2f min=%.2f\n",
+                   dynamicResolutionActive ? 1 : 0,
+                   backendScale.Supported ? 1 : 0, drsConfig.MaxScale,
+                   dynamicResolution.Config().MinScale);
+    std::lock_guard lock(interpolationPerfMutex);
+    interpolationPerf.DrsActive = dynamicResolutionActive;
+    interpolationPerf.DrsMinScale = dynamicResolution.Config().MinScale;
+  }
+  // Presentation cadence (config/fps60_mode): its lock only means something
+  // at 60 (at 30 every picture holds two refreshes by design).
+  auto cadenceConfig = options.Fps60Mode;
+  if (rateHz != 60U)
+    cadenceConfig.Mode = Sm3dlNativeGame::Fps60Mode::Legacy;
+  cadenceGovernor.Configure(cadenceConfig,
+                            1000.0 / static_cast<double>(rateHz));
+  cadenceGovernorConfigured = true;
+  cadenceLockedThirty.store(false, std::memory_order_relaxed);
+  // Single in-between frames are dropped only in legacy; adaptive drops
+  // them as a whole (the locked 30) and strict60 never.
+  interpolationPacing.SetDropAllowed(cadenceGovernor.PerFrameDropAllowed());
+  if (firstConfiguration) {
+#if defined(__SWITCH__)
+    // The window acquire's idle gap is not GPU work (gpu_frame_timer.h);
+    // config/interp_count_acquire_wait counts it as before.
+    const auto &titleId = StarboardCtr::GetTitleHooks().Identity;
+    const bool countAcquireWait =
+        std::ifstream(titleId.SwitchConfigPath("interp_count_acquire_wait"))
+            .good();
+    gCountRenderWait =
+        !std::ifstream(titleId.SwitchConfigPath("interp_cpu_exclude_wait"))
+             .good();
+    gFlushBeforePacing =
+        std::ifstream(titleId.SwitchConfigPath("gl_pacing_flush")).good();
+    GpuFrameTimer().SetExcludeAcquireWait(!countAcquireWait);
+    // The hook also times the render thread's wait (perf rt_wait_ms_*).
+    Fast::SetWindowAcquireHook(&MarkGpuFrameAcquire);
+#endif
+    skipNativeReplay =
+        !options.ForceNativeReplay && !api.PicaNativeNamespaceObservable();
+    std::fprintf(stderr,
+                 "SM3DL_INTERP_PACING keep_speed=%d reduced_scale=%.2f "
+                 "reduced_available=%d mode=%s base_scale=%.2f "
+                 "native_replay=%d fps60_mode=%s cpu_count_wait=%d "
+                 "flush_before_pacing=%d margin_ms=%.2f\n",
+                 config.KeepGameSpeed ? 1 : 0, config.ReducedScale,
+                 reducedAvailable ? 1 : 0,
+                 options.ReducedAlways ? "always" : "auto", baseScale,
+                 skipNativeReplay ? 0 : 1,
+                 Sm3dlNativeGame::Fps60ModeName(options.Fps60Mode.Mode).data(),
+                 gCountRenderWait ? 1 : 0, gFlushBeforePacing ? 1 : 0,
+                 config.MarginMs);
+  }
+#if defined(__SWITCH__)
+  realtimePacer.ConfigureVsyncLockDrain(
+      vsyncClock.Source(),
+      Fast::Deko3dRendererSelected() ? Fast::Deko3dSwapchainImageCount() : 3U);
+#endif
+  std::lock_guard lock(interpolationPerfMutex);
+  interpolationPerf.ReducedScale = reducedAvailable ? config.ReducedScale : 0.0F;
+}
+
+void NativeA32WindowSession::FinishRenderFrameCost() {
+  auto &timer = GpuFrameTimer();
+  const auto kind = renderFrameKind;
+  const double cpuMs = renderFrameCpuMs;
+  renderFrameKind = 0U;
+  renderFrameCpuMs = 0.0;
+  // Render-thread waits inside the frame (the window acquire) are not its
+  // work: the governor learns the busy part (gpu_frame_timer.h).
+  uint64_t waitTicks = RenderWaitClock().Take();
+#if defined(__SWITCH__)
+  const double waitMs = static_cast<double>(armTicksToNs(waitTicks)) / 1.0e6;
+#else
+  (void)waitTicks;
+  const double waitMs = 0.0;
+#endif
+  const double costCpuMs =
+      gCountRenderWait ? cpuMs
+                       : Sm3dlNativeGame::NativeRenderThreadBusyMs(cpuMs, waitMs);
+  // logs/spikes.txt: this frame's render-thread work and acquire wait.
+  spikeRenderBusyMs = Sm3dlNativeGame::NativeRenderThreadBusyMs(cpuMs, waitMs);
+  spikeRenderWaitMs = waitMs;
+  if (spikeRenderBusyMs > 0.0 && std::isfinite(spikeRenderBusyMs))
+    drsRenderBusyAverageMs =
+        drsRenderBusyAverageMs > 0.0
+            ? (7.0 * drsRenderBusyAverageMs +
+               std::min(spikeRenderBusyMs, 2.0 * drsRenderBusyAverageMs)) /
+                  8.0
+            : spikeRenderBusyMs;
+  const auto observe = [&](uint8_t frameKind, double costMs) {
+    switch (static_cast<Sm3dlNativeGame::RenderFrameKind>(frameKind)) {
+    case Sm3dlNativeGame::RenderFrameKind::Step:
+      interpolationPacing.ObserveStep(costMs);
+      break;
+    case Sm3dlNativeGame::RenderFrameKind::Full:
+      interpolationPacing.ObserveInterpolated(
+          Sm3dlNativeGame::InterpolatedSampleLevel::Full, costMs);
+      break;
+    case Sm3dlNativeGame::RenderFrameKind::Reduced:
+      interpolationPacing.ObserveInterpolated(
+          Sm3dlNativeGame::InterpolatedSampleLevel::Reduced, costMs);
+      break;
+    case Sm3dlNativeGame::RenderFrameKind::Dropped:
+      interpolationPacing.ObserveInterpolated(
+          Sm3dlNativeGame::InterpolatedSampleLevel::Dropped, costMs);
+      break;
+    case Sm3dlNativeGame::RenderFrameKind::Other:
+      break;
+    }
+  };
+  std::array<double, Sm3dlNativeGame::kRenderFrameKindCount> gpuMs{};
+  std::array<uint64_t, Sm3dlNativeGame::kRenderFrameKindCount> gpuFrames{};
+#if defined(__SWITCH__)
+  // deko3d: the device times its frames itself (gfx_deko3d_device.cpp, busy
+  // = scene + tail, the acquire wait left out like MarkAcquire does here).
+  const bool deko3dTiming = Fast::Deko3dRendererSelected();
+#else
+  const bool deko3dTiming = false;
+#endif
+  const bool gpuAvailable = timer.Available() || deko3dTiming;
+  if (deko3dTiming)
+    Fast::Deko3dTagFrame(kind, costCpuMs,
+                         Sm3dlNativeGame::Sm3dlPicaLastPictureUsedDepthPrepass() ? 1U : 0U);
+  timer.EndFrame(kind, costCpuMs);
+#if defined(__SWITCH__)
+  // The frame's last commands (scanout, UI) and its end timestamp / TailFence
+  // go to the GPU now, not at the swap after the pacer's wait: the GPU works
+  // while the render thread waits, and the end timestamp no longer lands after
+  // the wait (an idle gap counted as GPU work). On deko3d, EndFrame() calls
+  // Device::SubmitTail(), which is idempotent when window.EndFrame() runs next.
+  if (deko3dTiming) {
+    apiPointer->EndFrame();
+  } else if (gFlushBeforePacing) {
+    glFlush();
+  }
+#endif
+  const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result) {
+    if (result.Kind >= gpuMs.size()) return;
+    spikeGpuMs = result.Milliseconds; // newest GPU result (logs/spikes.txt)
+    gpuMs[result.Kind] += result.Milliseconds;
+    ++gpuFrames[result.Kind];
+    // Dynamic resolution learns the GPU side only (a smaller image saves
+    // no render-thread time): the step frame, twice while interpolating
+    // (the in-between frame is one more replay of the same scene).
+    // tour19: on the governor's terms (sm3dl_native_dynamic_resolution.h):
+    // its shedding of in-between frames counts when the GPU, not the render
+    // thread's own work, is the larger side of the pair.
+    if (dynamicResolutionActive &&
+        result.Kind ==
+            static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step)) {
+      const double pairMs = visualInterpolationEnabled
+                                ? 2.0 * result.Milliseconds
+                                : result.Milliseconds;
+      const bool shedding =
+          visualInterpolationEnabled &&
+          (interpolationPacing.Level() != interpolationPacing.PreferredLevel() ||
+           cadenceGovernor.DropsInBetween());
+      const double busyPairMs = 2.0 * drsRenderBusyAverageMs;
+      (void)dynamicResolution.ObservePair(
+          pairMs, shedding &&
+                      pairMs + dynamicResolution.Config().HiddenGpuMs >=
+                          busyPairMs);
+    }
+    // Both sides of a frame overlap the neighbouring frames: the pair fits
+    // only if each fits.
+    observe(result.Kind, std::max(result.Milliseconds, result.CpuMilliseconds));
+  };
+  timer.Poll(onGpuResult);
+  for (Fast::Deko3dGpuFrame frame; deko3dTiming && Fast::Deko3dTakeGpuFrame(frame);) {
+    // config/depth_prepass = auto: feed pure GPU time so step-frame
+    // Prepare+Sample CPU time never masks a GPU depth-prepass win.
+    if ((frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step) ||
+         frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full)) &&
+        frame.Milliseconds > 0.0) {
+      Sm3dlNativeGame::ObserveSm3dlPicaDepthPrepassGpuTime(
+          frame.Variant != 0U, frame.Milliseconds);
+    }
+    Sm3dlNativeGame::NativeGpuFrameTime result;
+    result.Kind = frame.Kind;
+    result.Milliseconds = frame.Milliseconds;
+    result.CpuMilliseconds = frame.CpuMilliseconds;
+    onGpuResult(result);
+  }
+  if (!gpuAvailable) {
+    // No GPU clock (yet): render-thread time only. The swap is left out:
+    // it includes the vsync wait, which made every pair look over budget
+    // in the first seconds and dropped in-between frames that fit.
+    observe(kind, costCpuMs);
+  }
+  std::lock_guard lock(interpolationPerfMutex);
+  auto &perf = interpolationPerf;
+  if (kind < perf.Frames.size()) {
+    ++perf.Frames[kind];
+    perf.CpuMs[kind] += cpuMs;
+    perf.WaitMs[kind] += waitMs;
+  }
+  for (size_t index = 0U; index < gpuMs.size(); ++index) {
+    perf.GpuMs[index] += gpuMs[index];
+    perf.GpuFrames[index] += gpuFrames[index];
+  }
+  const auto &stats = interpolationPacing.Stats();
+  perf.Probes = stats.Probes;
+  perf.LevelChanges = stats.LevelChanges;
+  perf.Level = static_cast<uint8_t>(interpolationPacing.Level());
+  perf.GpuTimer = gpuAvailable;
+  perf.GpuFactor = timer.NanosecondsPerTick();
+  perf.StepCostMs = interpolationPacing.StepCostMs();
+  perf.FullEstimateMs = interpolationPacing.Estimate(
+      Sm3dlNativeGame::InterpolatedSampleLevel::Full);
+  perf.ReducedEstimateMs = interpolationPacing.Estimate(
+      Sm3dlNativeGame::InterpolatedSampleLevel::Reduced);
+  perf.BudgetMs = interpolationPacing.PairBudgetMs();
+  perf.DecisionBudgetMs = interpolationPacing.DecisionBudgetMs();
+  perf.DrsScale = dynamicResolutionActive ? dynamicResolution.Scale() : 0.0F;
+  perf.DrsPairMs = dynamicResolution.AveragePairMs();
+  perf.Drs = dynamicResolution.Stats();
+}
+
+void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind) {
+  if (!cadenceGovernorConfigured)
+    return;
+  using Kind = Sm3dlNativeGame::RenderFrameKind;
+  using Picture = Sm3dlNativeGame::PresentedPicture;
+  const auto kind = static_cast<Kind>(frameKind);
+  const Picture picture = kind == Kind::Step ? Picture::Step
+                          : kind == Kind::Full || kind == Kind::Reduced
+                              ? Picture::InBetween
+                              : Picture::Repeat;
+  const double now = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  const double stepMs = interpolationPacing.StepCostMs();
+  const double gpuPairMs =
+      stepMs > 0.0
+          ? stepMs + interpolationPacing.Estimate(
+                         Sm3dlNativeGame::InterpolatedSampleLevel::Full)
+          : 0.0;
+  cadenceGovernor.ObservePresent(picture, now, gpuPairMs);
+  const auto &hitchTitleHooks = StarboardCtr::GetTitleHooks();
+  const char *activeStageName =
+      hitchTitleHooks.Cheats.CurrentStageName != nullptr
+          ? hitchTitleHooks.Cheats.CurrentStageName()
+          : nullptr;
+  {
+    static thread_local std::string lastObservedStageName;
+    const std::string_view currentStageView =
+        activeStageName != nullptr ? std::string_view(activeStageName) : std::string_view{};
+    if (currentStageView != lastObservedStageName) {
+      lastObservedStageName.assign(currentStageView);
+      if (!currentStageView.empty()) {
+        Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
+      }
+    }
+  }
+  if (hitchWriter.has_value()) {
+    const auto gpu = apiPointer->GetNativePicaBackendStats();
+    const uint32_t rateHz = cadenceGovernor.DropsInBetween()
+                                ? 30U
+                                : std::max<uint32_t>(interpolationPacingRateHz, 1U);
+    // The game never steps more often than 30 times a second.
+    const auto &hitchFileReads = Sm3dlNativeGame::GetHitchFileReadCounters();
+    const auto planConsumer = picaPlanBuilder.ConsumerSnapshot();
+    double frameGxWorkMs = 0.0;
+    if (gxWorkerStorage.has_value() && gxWorkerStorage->Enabled()) {
+      const uint64_t curGxNs = gxWorkerStorage->Stats().WorkNanoseconds;
+      const uint64_t prevGxNs = hitchPrevGxWorkNs.exchange(curGxNs, std::memory_order_relaxed);
+      if (curGxNs > prevGxNs) {
+        frameGxWorkMs = static_cast<double>(curGxNs - prevGxNs) / 1.0e6;
+      }
+    }
+    double frameCapMs = 0.0;
+    if (submissionQueueStorage.has_value()) {
+      const uint64_t curCapNs = submissionQueueStorage->Counters().Nanoseconds;
+      const uint64_t prevCapNs = hitchPrevCaptureNs.exchange(curCapNs, std::memory_order_relaxed);
+      if (curCapNs > prevCapNs) {
+        frameCapMs = static_cast<double>(curCapNs - prevCapNs) / 1.0e6;
+      }
+    }
+    const Sm3dlNativeGame::HitchSample sample{hitchGuestMs,
+                                              hitchGameBusyMs,
+                                              gpu.TexturesCreated,
+                                              gpu.ProgramsLive,
+                                              std::max(1000.0 / rateHz, 1000.0 / 30.0),
+                                              gpu.TextureCreateNanoseconds,
+                                              gpu.ProgramLoadNanoseconds,
+                                              gpu.TexturesDecodedOnRenderThread,
+                                              activeStageName,
+                                              hitchFileReads.Calls.load(std::memory_order_relaxed),
+                                              hitchFileReads.Bytes.load(std::memory_order_relaxed),
+                                              hitchFileReads.Nanoseconds.load(std::memory_order_relaxed),
+                                              hitchFileReads.BackgroundCalls.load(std::memory_order_relaxed),
+                                              hitchFileReads.BackgroundNanoseconds.load(
+                                                  std::memory_order_relaxed),
+                                              spikeRenderBusyMs,
+                                              spikeGpuMs,
+                                              lastSwapMs,
+                                              hitchRefreshes.load(std::memory_order_relaxed),
+                                              hitchSoundFrames.load(std::memory_order_relaxed),
+                                              planConsumer.BuildNanoseconds,
+                                              planConsumer.LockWaitNanoseconds,
+                                              planConsumer.Builds,
+                                              Sm3dlNativeGame::GetSm3dlPicaShaderGenNanoseconds(),
+                                              gpu.ShaderCompileActive,
+                                              frameGxWorkMs,
+                                              frameCapMs,
+                                              hitchLastUiOverlayMs.load(std::memory_order_relaxed),
+                                              spikeRenderWaitMs};
+    if (auto line = hitchRecorder.Observe(now, hitchPresents, 1000.0 / rateHz, sample)) {
+      (void)hitchWriter->Push(std::move(*line));
+      for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)
+        hitchCounts[cause].store(
+            hitchRecorder.Count(static_cast<Sm3dlNativeGame::HitchCause>(cause)),
+            std::memory_order_relaxed);
+    }
+    {
+      const auto &buckets = hitchRecorder.MicroBuckets();
+      for (size_t b = 0U; b < hitchMicroBuckets.size(); ++b) {
+        hitchMicroBuckets[b].store(buckets[b], std::memory_order_relaxed);
+      }
+    }
+    ++hitchPresents;
+  }
+  cadenceLockedThirty.store(cadenceGovernor.DropsInBetween(),
+                            std::memory_order_relaxed);
+  std::lock_guard lock(interpolationPerfMutex);
+  auto &perf = interpolationPerf;
+  perf.Cadence = cadenceGovernor.Stats();
+  perf.CadenceThirty = cadenceGovernor.DropsInBetween();
+  perf.CadenceHoldSeconds = cadenceGovernor.HoldSeconds();
+  perf.GamePairP90Ms = cadenceGovernor.GamePairP90Ms();
+}
+
+void NativeA32WindowSession::ObserveFrameSpike(uint8_t frameKind,
+                                               bool thirtyStep,
+                                               double pacerWaitMs,
+                                               uint64_t guestFrame,
+                                               bool skipped) {
+  if (!frameSpikesEnabled)
+    return;
+  using Kind = Sm3dlNativeGame::RenderFrameKind;
+  const int64_t nowNs =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  const auto vsync = vsyncClock.Read();
+  const auto &pacer = *realtimePacerStorage;
+  const uint32_t targetHz =
+      pacer.Enabled() && pacer.TargetRateHz() != 0U ? pacer.TargetRateHz() : 60U;
+  const double displayNs = vsync.Valid ? vsync.PeriodNs : 1.0e9 / 60.0;
+  const uint32_t refreshes = spikeRefreshCounter.Observe(
+      nowNs, vsync.Valid, vsync.LastVsyncNs, vsync.PeriodNs, 1.0e9 / 60.0);
+  ++spikePresents;
+  // The game thread's cost of the host frame that made the previous
+  // present arrives (render stream) just before this one: that sample is
+  // complete now. Classified and recorded one present late.
+  const auto flushPending = [&] {
+    if (!spikePending.has_value())
+      return;
+    spikePending->GuestMs = static_cast<float>(hitchGuestMs);
+    spikePending->GameBusyMs = static_cast<float>(hitchGameBusyMs);
+    (void)Sm3dlNativeGame::ObserveFrameSpike(*spikePending, spikePendingPeriodMs,
+                                             spikeTotals, spikeRing);
+    spikePending.reset();
+  };
+  flushPending();
+  if (skipped)
+    return;
+  const auto kind = static_cast<Kind>(frameKind);
+  if (kind == Kind::Other)
+    Sm3dlNativeGame::AddOwner(spikeHoldPresents, 1U);
+  // Context: what changed since the previous present (cumulative totals).
+  const auto gpu = apiPointer->GetNativePicaBackendStats();
+  uint64_t shaders = 0U;
+  if (mesa_switch_get_stats != nullptr) {
+    std::array<uint64_t, 9> mesa{};
+    if (mesa_switch_get_stats(mesa.data(), static_cast<unsigned>(mesa.size())) >= 9U)
+      shaders = mesa[0] + mesa[8]; // glsl_compiles + nvc0_translates
+  }
+  const uint64_t drsChanges = dynamicResolution.Stats().Changes;
+  const auto delta = [](uint64_t now, uint64_t before) {
+    return now > before ? now - before : uint64_t{0};
+  };
+  const auto clamp16 = [](uint64_t value) {
+    return static_cast<uint16_t>(std::min<uint64_t>(value, 0xFFFFU));
+  };
+  Sm3dlNativeGame::FrameSpikeSample sample;
+  if (spikeHasPrevious) {
+    sample.TexturesNew = clamp16(delta(gpu.TexturesCreated, spikePrevTextures));
+    sample.ProgramsNew = clamp16(delta(gpu.ProgramsLive, spikePrevPrograms));
+    sample.ShadersNew = clamp16(delta(shaders, spikePrevShaders));
+    if (sample.TexturesNew != 0U) sample.Context |= Sm3dlNativeGame::kSpikeTexUpload;
+    if (sample.ProgramsNew != 0U) sample.Context |= Sm3dlNativeGame::kSpikeProgram;
+    if (sample.ShadersNew != 0U) sample.Context |= Sm3dlNativeGame::kSpikeShader;
+    if (delta(gpu.OutOfMemoryEvents, spikePrevOom) != 0U)
+      sample.Context |= Sm3dlNativeGame::kSpikeGlOom;
+    if (delta(gpu.TexturesEvicted, spikePrevEvicted) != 0U)
+      sample.Context |= Sm3dlNativeGame::kSpikeEvict;
+    if (drsChanges != spikePrevDrsChanges)
+      sample.Context |= Sm3dlNativeGame::kSpikeDrs;
+  }
+  // A scene change in the last ~2 s (120 presents): warp/loading.
+  if (spikeSceneChangePresent != ~uint64_t{0} &&
+      spikePresents - spikeSceneChangePresent <= 120U)
+    sample.Context |= Sm3dlNativeGame::kSpikeLoad;
+  spikeHasPrevious = true;
+  spikePrevTextures = gpu.TexturesCreated;
+  spikePrevPrograms = gpu.ProgramsLive;
+  spikePrevShaders = shaders;
+  spikePrevOom = gpu.OutOfMemoryEvents;
+  spikePrevEvicted = gpu.TexturesEvicted;
+  spikePrevDrsChanges = drsChanges;
+
+  sample.HostFrame = spikePresents;
+  sample.GuestFrame = guestFrame;
+  sample.TimeSeconds = static_cast<double>(nowNs) / 1.0e9;
+  sample.Kind = kind == Kind::Step ? Sm3dlNativeGame::SpikeFrameKind::Step
+                : kind == Kind::Full || kind == Kind::Reduced
+                    ? Sm3dlNativeGame::SpikeFrameKind::Interp
+                    : Sm3dlNativeGame::SpikeFrameKind::Hold;
+  // 60 Hz display: a 30 Hz target shows each picture two refreshes, and so
+  // does a step of the locked 30.
+  const uint32_t perPicture = std::max<uint32_t>(
+      1U, static_cast<uint32_t>(std::lround(60.0 / static_cast<double>(targetHz))));
+  sample.Expected = static_cast<uint8_t>(std::min<uint32_t>(
+      perPicture * (thirtyStep ? 2U : 1U), 255U));
+  sample.Refreshes = static_cast<uint8_t>(std::min<uint32_t>(refreshes, 255U));
+  sample.RenderBusyMs = static_cast<float>(spikeRenderBusyMs);
+  sample.RenderWaitMs = static_cast<float>(spikeRenderWaitMs);
+  sample.PacerWaitMs = static_cast<float>(pacerWaitMs);
+  sample.GpuMs = static_cast<float>(spikeGpuMs);
+  sample.SwapMs = static_cast<float>(lastSwapMs);
+#if defined(__SWITCH__)
+  if (Fast::Deko3dRendererSelected()) {
+    const Fast::Deko3dSwapTimes swap = Fast::Deko3dLastSwapTimes();
+    sample.DkFinishMs = swap.FinishMs;
+    sample.DkFenceMs = swap.FenceMs;
+    sample.DkSubmitMs = swap.SubmitMs;
+    sample.DkPresentMs = swap.PresentMs;
+    sample.DkWaitPresentMs = swap.WaitPresentMs;
+    sample.DkAcquireMs = swap.AcquireMs;
+    sample.DkQueueBufferMs = swap.QueueBufferMs;
+  }
+#endif
+  float topMs = 0.0F;
+  uint8_t top = 0xFFU;
+  if (Fast::GlPerf::LastFrameTopStage(&top, &topMs)) {
+    sample.TopStage = top;
+    sample.TopStageMs = topMs;
+  }
+  spikePending = sample;
+  spikePendingPeriodMs = displayNs / 1.0e6;
+}
+
+void NativeA32WindowSession::DrainFrameSpikes() {
+  if (!spikeWriter.has_value())
+    return;
+  std::string batch;
+  char line[512];
+  (void)spikeRing.Drain([&](const Sm3dlNativeGame::FrameSpikeRecord &record) {
+    const int size = Sm3dlNativeGame::FormatFrameSpike(record, line, sizeof(line));
+    if (size > 0)
+      batch.append(line, std::min<size_t>(static_cast<size_t>(size), sizeof(line) - 1U));
+  });
+  if (!batch.empty())
+    (void)spikeWriter->Push(std::move(batch));
+}
+
+void NativeA32WindowSession::PublishPresentationDeadline(
+    uint64_t serial, std::chrono::steady_clock::time_point deadline) {
+  const size_t index = serial % earlySlotDeadlineSerial.size();
+  // Serial 0 marks an empty entry: store serial + 1.
+  earlySlotDeadlineSerial[index].store(0U, std::memory_order_relaxed);
+  earlySlotDeadlineNs[index].store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          deadline.time_since_epoch())
+          .count(),
+      std::memory_order_relaxed);
+  earlySlotDeadlineSerial[index].store(serial + 1U, std::memory_order_release);
+}
+
+std::optional<std::chrono::steady_clock::time_point>
+NativeA32WindowSession::PublishedPresentationDeadline(uint64_t serial) const {
+  const size_t index = serial % earlySlotDeadlineSerial.size();
+  if (earlySlotDeadlineSerial[index].load(std::memory_order_acquire) !=
+      serial + 1U) {
+    return std::nullopt;
+  }
+  const int64_t ns = earlySlotDeadlineNs[index].load(std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (earlySlotDeadlineSerial[index].load(std::memory_order_relaxed) !=
+      serial + 1U) {
+    return std::nullopt;
+  }
+  return std::chrono::steady_clock::time_point(
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::nanoseconds(ns)));
+}
+
+void NativeA32WindowSession::StartAsyncPrePrepareWorker() {
+  if (asyncPrePrepareThread.joinable()) return;
+  {
+    std::lock_guard lock(prePrepareMutex);
+    prePrepareClosed = false;
+  }
+  asyncPrePrepareThread = std::thread([this] { AsyncPrePrepareWorkerLoop(); });
+}
+
+void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
+  Sm3dlNativeGame::PlaceSwitchThread(
+      Sm3dlNativeGame::SwitchThreadRole::StepPrePrepare);
+  for (;;) {
+    std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame> prev;
+    std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> cur;
+    int leadMode = 0;
+    bool stage2 = false;
+    {
+      std::unique_lock lock(prePrepareMutex);
+      prePrepareCv.wait(lock, [&] {
+        return prePrepareClosed ||
+               (pendingPrePrepareFrame != nullptr &&
+                asyncPrePrepareLatestFrame != nullptr &&
+                Sm3dlNativeGame::Sm3dlPicaVisualLeadMode() <= 1 &&
+                pendingPrePrepareFrame->Sequence >
+                    asyncPrePrepareLatestFrame->Sequence &&
+                asyncCompletedStep.Frame.get() !=
+                    pendingPrePrepareFrame.get());
+      });
+      if (prePrepareClosed) break;
+      prev = asyncPrePrepareLatestFrame;
+      cur = std::move(pendingPrePrepareFrame);
+      leadMode = Sm3dlNativeGame::Sm3dlPicaVisualLeadMode();
+      stage2 = prePreparePolicy.Stage2SampleEnabled();
+      asyncCompletedStep = {};
+      asyncPrePrepareRunning = true;
+    }
+
+    Sm3dlNativeGame::NoteSwitchThreadCore();
+    asyncInterpolationTiming = {};
+    std::string prepError;
+    const auto prepStart = FastClockNow();
+    const bool resolvedOk =
+        Sm3dlNativeGame::ResolveSm3dlPicaDeferredVisualFrame(*cur, &prepError);
+    bool transitionPrepared = false;
+    bool sampled = false;
+    bool sampleReady = false;
+    double prepMs = 0.0;
+    double sampleMs = 0.0;
+    if (resolvedOk) {
+      transitionPrepared = asyncPreparedTransition.Prepare(
+          *prev, *cur, &asyncInterpolationTiming);
+      prepMs = FastSecondsSince(prepStart) * 1000.0;
+      if (stage2 && transitionPrepared &&
+          !asyncPreparedTransition.SampleViewsWholeFrame(0.0F)) {
+        const auto sampleStart = FastClockNow();
+        sampleReady = asyncPreparedTransition.Sample(
+            *prev, *cur, 0.0F, asyncSampleScratch, &asyncInterpolationTiming);
+        sampleMs = FastSecondsSince(sampleStart) * 1000.0;
+        sampled = true;
+      }
+    }
+    {
+      std::lock_guard lock(prePrepareMutex);
+      asyncPrePrepareRunning = false;
+      if (resolvedOk && !prePrepareClosed) {
+        prePreparePolicy.ObservePrepare(prepMs);
+        ++prePreparePolicy.Stats.Attempts;
+        ++prePreparePolicy.Stats.PrepareRuns;
+        if (sampled) {
+          prePreparePolicy.ObserveSample(sampleMs);
+          ++prePreparePolicy.Stats.SampleRuns;
+        }
+        asyncCompletedStep.Frame = std::move(cur);
+        asyncCompletedStep.SampleDrawsBase =
+            asyncCompletedStep.Frame->Draws.data();
+        asyncCompletedStep.LatestSequence = prev->Sequence;
+        asyncCompletedStep.LeadMode = leadMode;
+        asyncCompletedStep.TransitionPrepared = transitionPrepared;
+        asyncCompletedStep.Sampled = sampled;
+        asyncCompletedStep.SampleReady = sampleReady;
+        asyncCompletedStep.SampleAlpha = 0.0F;
+      }
+    }
+    prePrepareDoneCv.notify_all();
+  }
+}
+
+void NativeA32WindowSession::PublishAsyncLatestFrame(
+    const std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame) noexcept {
+  {
+    std::lock_guard lock(prePrepareMutex);
+    asyncPrePrepareLatestFrame = frame;
+  }
+  if (frame != nullptr && asyncPrePrepareThread.joinable()) {
+    prePrepareCv.notify_one();
+  }
+}
+
+void NativeA32WindowSession::PublishPendingPrePrepare(
+    const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame) {
+  if (!stepPrePrepareEnabled ||
+      renderStream.CurrentMode() !=
+          Sm3dlNativeGame::NativeRenderCommandStream::Mode::Worker) {
+    return;
+  }
+  {
+    std::lock_guard lock(prePrepareMutex);
+    if (prePrepareClosed) return;
+    pendingPrePrepareFrame = frame;
+  }
+  if (frame != nullptr) {
+    prePrepareCv.notify_one();
+  }
+}
+
+bool NativeA32WindowSession::ConsumeAsyncPrePreparedStep(
+    const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& completedFrame,
+    bool allowConsume,
+    PrePreparedStepState& outStep) noexcept {
+  if (!asyncPrePrepareThread.joinable()) return false;
+  std::unique_lock lock(prePrepareMutex);
+  // Wait for any in-flight Core-1 Resolve+Prepare+Sample to finish before Core 2
+  // accesses completedFrame, latestVisualFrame, or swaps transition scratch.
+  if (asyncPrePrepareRunning) {
+    prePrepareDoneCv.wait(lock, [&] {
+      return !asyncPrePrepareRunning || prePrepareClosed;
+    });
+  }
+  if (completedFrame != nullptr &&
+      pendingPrePrepareFrame != nullptr &&
+      pendingPrePrepareFrame->Sequence <= completedFrame->Sequence) {
+    pendingPrePrepareFrame.reset();
+  }
+  const int leadMode = Sm3dlNativeGame::Sm3dlPicaVisualLeadMode();
+  const bool hit =
+      allowConsume &&
+      completedFrame != nullptr &&
+      latestVisualFrame != nullptr &&
+      asyncCompletedStep.Frame != nullptr &&
+      asyncCompletedStep.Frame.get() == completedFrame.get() &&
+      asyncCompletedStep.LatestSequence == latestVisualFrame->Sequence &&
+      asyncCompletedStep.LeadMode == leadMode;
+  if (hit) {
+    outStep = std::move(asyncCompletedStep);
+    asyncCompletedStep = {};
+    outStep.Frame.reset();
+    std::swap(preparedVisualTransition, asyncPreparedTransition);
+    if (outStep.Sampled) {
+      std::swap(visualFrameSampleScratch, asyncSampleScratch);
+    }
+    visualInterpolationTiming.MatchingNanoseconds +=
+        asyncInterpolationTiming.MatchingNanoseconds;
+    visualInterpolationTiming.AnalysisNanoseconds +=
+        asyncInterpolationTiming.AnalysisNanoseconds;
+    visualInterpolationTiming.SamplingNanoseconds +=
+        asyncInterpolationTiming.SamplingNanoseconds;
+    asyncInterpolationTiming = {};
+    return true;
+  }
+  if (asyncCompletedStep.Frame != nullptr &&
+      completedFrame != nullptr &&
+      asyncCompletedStep.Frame->Sequence <= completedFrame->Sequence) {
+    ++prePreparePolicy.Stats.DiscardedMismatch;
+    asyncCompletedStep = {};
+    asyncPreparedTransition.Reset();
+  }
+  return false;
+}
+
+void NativeA32WindowSession::CancelPendingPrePrepare() noexcept {
+  {
+    std::lock_guard lock(prePrepareMutex);
+    prePrepareClosed = true;
+    pendingPrePrepareFrame.reset();
+    asyncPrePrepareLatestFrame.reset();
+  }
+  prePrepareCv.notify_all();
+  prePrepareDoneCv.notify_all();
+  if (asyncPrePrepareThread.joinable()) {
+    asyncPrePrepareThread.join();
+  }
+  asyncCompletedStep = {};
+  asyncPreparedTransition.Reset();
+}
+
+void NativeA32WindowSession::ClearPrePreparedStep() noexcept {
+  if (prePreparedStep.Frame != nullptr) {
+    preparedVisualTransition.Reset();
+  }
+  prePreparedStep = {};
+  std::unique_lock lock(prePrepareMutex);
+  pendingPrePrepareFrame.reset();
+  asyncPrePrepareLatestFrame.reset();
+  if (asyncPrePrepareRunning) {
+    prePrepareDoneCv.wait(lock, [&] {
+      return !asyncPrePrepareRunning || prePrepareClosed;
+    });
+  }
+  asyncCompletedStep = {};
+  asyncPreparedTransition.Reset();
+}
+
+void NativeA32WindowSession::TryPrePrepareNextStepDuringPacerWait(
+    std::chrono::steady_clock::time_point deadline) {
+  if (asyncPrePrepareThread.joinable()) {
+    // Async Core-1 Transition Worker runs Resolve+Prepare+Sample independently
+    // of Core 2's VSync pacer wait without any WakeCutoffMs / InputFrameDelay deadlock.
+    return;
+  }
+  if (!stepPrePrepareEnabled || !visualInterpolationEnabled ||
+      latestVisualFrame == nullptr || prePreparedStep.Frame != nullptr ||
+      renderStream.ShutdownRequested()) {
+    return;
+  }
+  const auto wakeCutoff = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double, std::milli>(prePreparePolicy.WakeCutoffMs()));
+  const auto now0 = std::chrono::steady_clock::now();
+  if (now0 + wakeCutoff >= deadline) {
+    ++prePreparePolicy.Stats.EarlyTightDeadline;
+    return;
+  }
+  std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> frame;
+  const uint64_t latestSeq = latestVisualFrame->Sequence;
+  {
+    std::unique_lock lock(prePrepareMutex);
+    if (pendingPrePrepareFrame != nullptr &&
+        pendingPrePrepareFrame->Sequence <= latestSeq) {
+      pendingPrePrepareFrame.reset();
+    }
+    const auto waitLimit = deadline - wakeCutoff;
+    prePrepareCv.wait_until(lock, waitLimit, [&] {
+      return (pendingPrePrepareFrame != nullptr &&
+              pendingPrePrepareFrame->Sequence > latestSeq) ||
+             prePrepareClosed || renderStream.ShutdownRequested();
+    });
+    if (prePrepareClosed || renderStream.ShutdownRequested()) {
+      return;
+    }
+    if (pendingPrePrepareFrame == nullptr ||
+        pendingPrePrepareFrame->Sequence <= latestSeq) {
+      ++prePreparePolicy.Stats.WaitTimedOut;
+      return;
+    }
+    frame = std::move(pendingPrePrepareFrame);
+  }
+  ++prePreparePolicy.Stats.Attempts;
+  const double remainingMs =
+      std::chrono::duration<double, std::milli>(
+          deadline - std::chrono::steady_clock::now())
+          .count();
+  if (!prePreparePolicy.CanStartPrepare(remainingMs)) {
+    ++prePreparePolicy.Stats.SkippedBudget;
+    return;
+  }
+  const auto prepStart = FastClockNow();
+  std::string prepError;
+  if (!Sm3dlNativeGame::ResolveSm3dlPicaDeferredVisualFrame(*frame, &prepError)) {
+    // Let the normal step frame command run resolution and surface the error.
+    return;
+  }
+  const bool transitionPrepared = preparedVisualTransition.Prepare(
+      *latestVisualFrame, *frame, &visualInterpolationTiming);
+  const double prepMs = FastSecondsSince(prepStart) * 1000.0;
+  prePreparePolicy.ObservePrepare(prepMs);
+  ++prePreparePolicy.Stats.PrepareRuns;
+
+  const int leadMode = Sm3dlNativeGame::Sm3dlPicaVisualLeadMode();
+  prePreparedStep.Frame = frame;
+  prePreparedStep.SampleDrawsBase = frame->Draws.data();
+  prePreparedStep.LatestSequence = latestVisualFrame->Sequence;
+  prePreparedStep.LeadMode = leadMode;
+  prePreparedStep.TransitionPrepared = transitionPrepared;
+  prePreparedStep.Sampled = false;
+  prePreparedStep.SampleReady = false;
+  prePreparedStep.SampleAlpha = 0.0F;
+
+  if (prePreparePolicy.Stage2SampleEnabled() && transitionPrepared &&
+      !renderStream.ShutdownRequested() &&
+      !preparedVisualTransition.SampleViewsWholeFrame(0.0F)) {
+    const double afterPrepRemainingMs =
+        std::chrono::duration<double, std::milli>(
+            deadline - std::chrono::steady_clock::now())
+            .count();
+    if (prePreparePolicy.CanStartSample(afterPrepRemainingMs)) {
+      const auto sampleStart = FastClockNow();
+      const bool sampleOk = preparedVisualTransition.Sample(
+          *latestVisualFrame, *frame, 0.0F, visualFrameSampleScratch,
+          &visualInterpolationTiming);
+      const double sampleMs = FastSecondsSince(sampleStart) * 1000.0;
+      prePreparePolicy.ObserveSample(sampleMs);
+      ++prePreparePolicy.Stats.SampleRuns;
+      prePreparedStep.Sampled = true;
+      prePreparedStep.SampleReady = sampleOk;
+      prePreparedStep.SampleAlpha = 0.0F;
+    } else {
+      ++prePreparePolicy.Stats.SkippedBudget;
+    }
+  }
+}
+
+
+} // namespace Sm3dlA32Window

@@ -109,6 +109,10 @@ ConnectedPhysicalDeviceManager::GetConnectedSDLGamepadsForPort(uint8_t portIndex
     return result;
 }
 
+std::unordered_map<int32_t, SDL_GameController*> ConnectedPhysicalDeviceManager::GetAllConnectedSDLGamepads() {
+    return mConnectedSDLGamepads;
+}
+
 std::unordered_map<int32_t, std::string> ConnectedPhysicalDeviceManager::GetConnectedSDLGamepadNames() {
     return mConnectedSDLGamepadNames;
 }

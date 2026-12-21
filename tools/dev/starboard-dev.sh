@@ -6,10 +6,13 @@
 #
 # Usage:
 #   starboard-dev.sh build <slug> [emu|console|both]      Build Switch NRO(s)
-#   starboard-dev.sh test [ctr|<slug>|recomp|all]         Build & run host tests
+#   starboard-dev.sh test [ctr|<slug>|recomp|kit|all]     Build & run host tests (+ privacy/ASCII kit)
 #   starboard-dev.sh check-elf <slug> [emu|console]       Check ELF hygiene (0 FEAT_GCS, 0 host paths)
+#   starboard-dev.sh bench-tu <slug> <tu-substr> [emu|console]  Cold compile & project-header benchmark
 #   starboard-dev.sh ccache                               Show shared ccache stats
 #   starboard-dev.sh pch <on|off>                         Toggle STARBOARD_ENABLE_PCH across Switch builders
+#   starboard-dev.sh doctor                               Workspace, container, fingerprint, NRO & SD health check
+#   starboard-dev.sh hygiene                              Full privacy, ASCII, fingerprint & SD hygiene gate
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -58,13 +61,14 @@ build_switch() {
     *)       echo "error: unknown variant '$variant' (expected emu, console, or both)" >&2; exit 2 ;;
   esac
 
+  local jobs="${STARBOARD_JOBS:-4}"
   for i in "${!dirs[@]}"; do
     local bdir="${dirs[$i]}"
     local dest="${outs[$i]}"
     local t0 t1 dt
     t0=$(timer_now)
-    echo "=== Building $game ($bdir) in $BUILDER_CONTAINER ==="
-    podman exec "$BUILDER_CONTAINER" sh -c "CCACHE_DIR=/devbuild/ccache ninja -C '$bdir' sm3dl_native_game_nro"
+    echo "=== Building $game ($bdir) in $BUILDER_CONTAINER (-j$jobs) ==="
+    podman exec "$BUILDER_CONTAINER" sh -c "CCACHE_DIR=/devbuild/ccache ninja -j '$jobs' -C '$bdir' sm3dl_native_game_nro"
     mkdir -p "$(dirname "$dest")"
     podman exec "$BUILDER_CONTAINER" cat "$bdir/starboard-ctr/sm3dl_native_game.nro" > "$dest"
     t1=$(timer_now)
@@ -92,10 +96,16 @@ run_port_tests() {
     local name
     name="$(basename "$tf" .cpp)"
     local link_srcs=()
-    # Link port src/*.cpp only for tests that include the main hooks/menu headers
-    # (standalone tests like *_cosmetics_tests.cpp do not define StarboardCtr stubs).
+    # Link port src/*.cpp only for tests that pull in out-of-line runtime/overlay TUs.
     if grep -q "RegisterTitleOverlayTexture\|TitleOverlay" "$tf" 2>/dev/null; then
       link_srcs=("${extra_srcs[@]:-}")
+    else
+      if grep -q 'include "sm3dl_coop\.h"' "$tf" 2>/dev/null && [ -f "$repo/src/sm3dl_coop_runtime.cpp" ]; then
+        link_srcs+=("$repo/src/sm3dl_coop_runtime.cpp")
+      fi
+      if grep -q "MakeSm3dlCheatsProvider\|CheatsState" "$tf" 2>/dev/null && [ -f "$repo/src/sm3dl_cheats_runtime.cpp" ]; then
+        link_srcs+=("$repo/src/sm3dl_cheats_runtime.cpp")
+      fi
     fi
     local cmd_args=(clang++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror
       -I"$repo/src"
@@ -126,14 +136,22 @@ run_tests() {
         CCACHE_DIR=/devbuild/ccache ninja -C /devbuild/build-starboard-host \
           ctr_single_screen_layout_tests ctr_single_screen_tests ctr_docked_touch_nav_tests \
           ctr_right_eye_skip_tests ctr_widescreen_frustum_tests ctr_gateway_cheats_tests \
+          starboard_coop_tests starboard_coop_input_tests \
           ctr_game_font_tests ctr_layout_image_tests starboard_title_overlay_tests \
-          ctr_dev_diagnostics_tests \
+          ctr_dev_diagnostics_tests sm3dl_game_language_tests sm3dl_native_a32_savestate_tests \
+          sm3dl_native_pica_visual_frame_equivalence_tests \
+          sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
+          starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
           sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
           sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests
         for t in ctr_single_screen_layout_tests ctr_single_screen_tests ctr_docked_touch_nav_tests \
                  ctr_right_eye_skip_tests ctr_widescreen_frustum_tests ctr_gateway_cheats_tests \
+                 starboard_coop_tests starboard_coop_input_tests \
                  ctr_game_font_tests ctr_layout_image_tests starboard_title_overlay_tests \
-                 ctr_dev_diagnostics_tests \
+                 ctr_dev_diagnostics_tests sm3dl_game_language_tests sm3dl_native_a32_savestate_tests \
+                 sm3dl_native_pica_visual_frame_equivalence_tests \
+                 sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
+                 starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
                  sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
                  sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests; do
           echo "--- $t ---"
@@ -144,6 +162,16 @@ run_tests() {
     recomp)
       (cd "$ROOT/starboard-recomp" && cargo test --workspace)
       ;;
+    kit)
+      python3 "$ROOT/starboard-ctr/kit/test_kit.py"
+      python3 "$ROOT/starboard-ctr/tools/ctr/test_ncch_extract.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_run_ryujinx_report.py"
+      python3 "$ROOT/starboard-ctr/tools/dev/test_dev_layout_tools.py"
+      python3 "$ROOT/starboard-ctr/tools/sm3dl/test_cgfx_tev_registers.py"
+      python3 "$ROOT/starboard-ctr/tools/sm3dl_release/tests/test_translated_title_sources.py"
+      python3 "$ROOT/starboard-ctr/tools/sm3dl/native_a32_runtime/test_aot_abi_offsets.py"
+      python3 "$ROOT/starboard-ctr/tools/sm3dl/native_a32_runtime/test_build_process_manifest.py"
+      ;;
     all)
       for d in "$ROOT"/*-switch; do
         [ -d "$d/tests" ] || continue
@@ -152,6 +180,7 @@ run_tests() {
         run_tests "$slug"
       done
       run_tests ctr
+      run_tests kit
       ;;
     *)
       if [ -d "$ROOT/${scope}-switch/tests" ]; then
@@ -171,14 +200,18 @@ toggle_pch() {
   local mode="${1:?Usage: starboard-dev.sh pch <on|off>}"
   local val="OFF"
   [ "$mode" = "on" ] || [ "$mode" = "ON" ] && val="ON"
-  while IFS= read -r c; do
-    [ -n "$c" ] || continue
-    while IFS= read -r d; do
-      [ -n "$d" ] || continue
-      echo "=== Setting STARBOARD_ENABLE_PCH=$val in $c:$d ==="
-      podman exec "$c" cmake -S /game -B "$d" -DSTARBOARD_ENABLE_PCH="$val" >/dev/null
-    done < <(podman exec "$c" sh -c 'ls -d /devbuild/build-*-emu-1g /devbuild/build-*-console-0 2>/dev/null || true')
-  done < <(podman ps --format '{{.Names}}' | grep -- '-dev-builder$' || true)
+  for repo_dir in "$ROOT"/*-switch; do
+    [ -d "$repo_dir" ] || continue
+    local slug
+    slug="$(basename "$repo_dir" -switch)"
+    resolve_builder "$slug"
+    podman ps --format '{{.Names}}' | grep -qx "$BUILDER_CONTAINER" || continue
+    for d in "$BUILDER_EMU_DIR" "$BUILDER_CON_DIR"; do
+      podman exec "$BUILDER_CONTAINER" test -f "$d/CMakeCache.txt" || continue
+      echo "=== Setting STARBOARD_ENABLE_PCH=$val in $BUILDER_CONTAINER:$d ==="
+      podman exec "$BUILDER_CONTAINER" cmake -S /game -B "$d" -DSTARBOARD_ENABLE_PCH="$val" >/dev/null
+    done
+  done
 }
 
 check_elf() {
@@ -200,13 +233,209 @@ check_elf() {
   "
 }
 
+bench_tu() {
+  local game="${1:?Usage: starboard-dev.sh bench-tu <slug> <tu-substr> [emu|console]}"
+  local substr="${2:?Usage: starboard-dev.sh bench-tu <slug> <tu-substr> [emu|console]}"
+  local variant="${3:-emu}"
+  resolve_builder "$game"
+  local bdir
+  case "$variant" in
+    emu)     bdir="$BUILDER_EMU_DIR" ;;
+    console) bdir="$BUILDER_CON_DIR" ;;
+    *) echo "error: expected [emu|console]" >&2; exit 2 ;;
+  esac
+  local py_script
+  py_script=$(cat <<'PY'
+import os, subprocess, sys, time
+bdir, substr = sys.argv[1], sys.argv[2]
+os.chdir(bdir)
+out = subprocess.check_output(["ninja", "-t", "targets", "all"], text=True)
+targets = [
+    line.split(":")[0]
+    for line in out.splitlines()
+    if line.strip() and (line.split(":")[0].endswith(".o") or line.split(":")[0].endswith(".obj"))
+]
+matches = [t for t in targets if substr in t and "tests.dir" not in t]
+if not matches:
+    print(f"error: no non-test object matching '{substr}' in {bdir}", file=sys.stderr)
+    sys.exit(2)
+env = dict(os.environ)
+env["CCACHE_DISABLE"] = "1"
+for t in matches[:8]:
+    # Warm prerequisites first (with ccache) so we measure ONLY this TU's cold compile.
+    pre = subprocess.run(["ninja", t], capture_output=True, text=True)
+    if pre.returncode != 0:
+        print(f"FAIL {t}:\n{pre.stdout[-1200:]}\n{pre.stderr[-1200:]}", file=sys.stderr)
+        sys.exit(1)
+    subprocess.run(["rm", "-f", t], check=True)
+    t0 = time.monotonic()
+    r = subprocess.run(["ninja", t], env=env, capture_output=True, text=True)
+    dt = time.monotonic() - t0
+    if r.returncode != 0:
+        print(f"FAIL {t}:\n{r.stdout[-1200:]}\n{r.stderr[-1200:]}", file=sys.stderr)
+        sys.exit(1)
+    deps = subprocess.check_output(["ninja", "-t", "deps", t], text=True)
+    proj_hdrs = sum(
+        1 for l in deps.splitlines()
+        if (".h" in l) and ("/opt/" not in l) and ("/usr/" not in l)
+    )
+    print(f"{os.path.basename(t):42s} cold={dt:5.2f}s  proj_hdrs={proj_hdrs:3d}  ({t})")
+PY
+)
+  podman exec "$BUILDER_CONTAINER" python3 -c "$py_script" "$bdir" "$substr"
+}
+
+doctor() {
+  echo "=== Starboard Workspace Doctor ==="
+  local repos=("starboard-recomp" "starboard-ctr")
+  for d in "$ROOT"/*-switch; do
+    [ -d "$d/.git" ] && repos+=("$(basename "$d")")
+  done
+  for repo in "${repos[@]}"; do
+    if [ -d "$ROOT/$repo/.git" ]; then
+      local br dirty
+      br="$(git -C "$ROOT/$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
+      dirty="$(git -C "$ROOT/$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+      printf "  repo %-18s branch=%-28s dirty=%s\n" "$repo" "$br" "$dirty"
+    fi
+  done
+  echo "--- Podman builders ---"
+  podman ps --format '  container {{.Names}}: {{.Status}}' 2>/dev/null | grep -- '-dev-builder' || echo "  (none running)"
+  echo "--- Runtime fingerprint parity (Python vs Rust) ---"
+  python3 - "$ROOT" << 'PY'
+import re, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+py_src = (root / "starboard-ctr/kit/runtime-fingerprint.py").read_text()
+rs_src = (root / "starboard-recomp/crates/starboard_kit_tools/src/fingerprint.rs").read_text()
+m_py = re.search(r"ROOTS\s*=\s*\((.*?)\)", py_src, re.S)
+m_rs = re.search(r"RUNTIME_FINGERPRINT_ROOTS:\s*&\[&str\]\s*=\s*&\[(.*?)\];", rs_src, re.S)
+py_paths = re.findall(r'"([^"]+)"', m_py.group(1)) if m_py else []
+rs_paths = re.findall(r'"([^"]+)"', m_rs.group(1)) if m_rs else []
+if py_paths == rs_paths and py_paths:
+    print(f"  OK: {len(py_paths)} tracked runtime paths identical")
+else:
+    print(f"  DRIFT: python={len(py_paths)} rust={len(rs_paths)}")
+    for p in set(py_paths) - set(rs_paths): print("    only in python:", p)
+    for p in set(rs_paths) - set(py_paths): print("    only in rust:  ", p)
+    sys.exit(1)
+PY
+  echo "--- Ryujinx SD stale dev overrides ---"
+  local ryu_sd="$HOME/Library/Application Support/Ryujinx/sdcard/switch"
+  local stale=0
+  for d in "$ROOT"/*-switch; do
+    [ -d "$d" ] || continue
+    local slug
+    slug="$(basename "$d" -switch)"
+    [ -d "$ryu_sd/$slug/config" ] || continue
+    for f in coop_probe settings_menu_script dump_ui_draws hud_tune.ini timeline.json extra_args.txt replay_in.state replay_out.state; do
+      if [ -e "$ryu_sd/$slug/config/$f" ]; then
+        echo "  STALE: $ryu_sd/$slug/config/$f"
+        stale=$((stale + 1))
+      fi
+    done
+  done
+  [ "$stale" -eq 0 ] && echo "  OK: no stale dev overrides on Ryujinx SD"
+  echo "--- Staged dev NRO freshness ---"
+  for d in "$ROOT"/*-switch; do
+    [ -d "$d" ] || continue
+    local slug
+    slug="$(basename "$d" -switch)"
+    resolve_builder "$slug"
+    local sd_nro="$ryu_sd/$slug/${slug}.nro"
+    if [ -f "$BUILDER_OUT_EMU" ] && [ -f "$sd_nro" ]; then
+      if [ "$BUILDER_OUT_EMU" -nt "$sd_nro" ]; then
+        echo "  NOTE: $slug staged dev NRO is newer than Ryujinx SD (run-ryujinx.sh will refresh automatically)"
+      else
+        echo "  OK: $slug Ryujinx SD NRO is up to date with staged dev NRO"
+      fi
+    elif [ -f "$BUILDER_OUT_EMU" ]; then
+      echo "  OK: $slug staged dev NRO present ($BUILDER_OUT_EMU)"
+    fi
+  done
+  echo "--- Shared ccache & PCH parity ---"
+  podman exec starboard-dev-builder sh -c 'CCACHE_DIR=/devbuild/ccache ccache -s | grep -E "Hits:|Cache size"' 2>/dev/null || true
+  local pch_vals=""
+  for repo_dir in "$ROOT"/*-switch; do
+    [ -d "$repo_dir" ] || continue
+    local slug
+    slug="$(basename "$repo_dir" -switch)"
+    resolve_builder "$slug"
+    podman ps --format '{{.Names}}' | grep -qx "$BUILDER_CONTAINER" || continue
+    for d in "$BUILDER_EMU_DIR" "$BUILDER_CON_DIR"; do
+      podman exec "$BUILDER_CONTAINER" test -f "$d/CMakeCache.txt" || continue
+      local v
+      v=$(podman exec "$BUILDER_CONTAINER" sh -c "sed -n 's/^STARBOARD_ENABLE_PCH:BOOL=//p' '$d/CMakeCache.txt' 2>/dev/null || echo UNSET")
+      printf "  pch %-22s %-32s %s\n" "$BUILDER_CONTAINER" "$d" "${v:-UNSET}"
+      pch_vals="${pch_vals}${v:-UNSET} "
+    done
+  done
+  local uniq_pch
+  uniq_pch=$(printf '%s\n' $pch_vals | sort -u | grep -v '^$' | wc -l | tr -d ' ')
+  if [ "${uniq_pch:-0}" -gt 1 ]; then
+    echo "  WARN: STARBOARD_ENABLE_PCH differs across Switch build dirs (hurts ccache sharing; run 'starboard-dev.sh pch on')"
+  fi
+}
+
+hygiene() {
+  echo "=== Starboard Cross-Repo Hygiene Gate ==="
+  doctor
+  echo "--- Kit & Python tests (privacy/ASCII/tooling) ---"
+  run_tests kit
+  echo "--- Tracked host-path leak scan ---"
+  local leaks=0
+  local repos=("starboard-recomp" "starboard-ctr")
+  for d in "$ROOT"/*-switch; do
+    [ -d "$d/.git" ] && repos+=("$(basename "$d")")
+  done
+  for repo in "${repos[@]}"; do
+    if [ -d "$ROOT/$repo/.git" ]; then
+      local hits
+      hits=$({ git -C "$ROOT/$repo" grep -I -n -E '(/Users/[A-Za-z0-9_.-]+|C:\\Users\\[A-Za-z0-9_.-]+)' -- . ':!tools/dev/starboard-dev.sh' ':!kit/test_kit.py' 2>/dev/null || true; } | wc -l | tr -d ' ')
+      printf "  repo %-18s host_path_hits=%s\n" "$repo" "$hits"
+      leaks=$((leaks + hits))
+    fi
+  done
+  if [ "$leaks" -gt 0 ]; then
+    echo "error: detected $leaks tracked host-path references" >&2
+    exit 1
+  fi
+  echo "--- Port C++ pure-ASCII source check ---"
+  python3 - "$ROOT" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+bad = []
+for repo in sorted(root.glob("*-switch")):
+    for sub in ("src", "tests"):
+        d = repo / sub
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if p.suffix not in (".h", ".hpp", ".cpp", ".c"):
+                continue
+            raw = p.read_bytes()
+            non_ascii = [i for i, b in enumerate(raw) if b >= 128]
+            if non_ascii:
+                bad.append((p.relative_to(root), len(non_ascii)))
+for rel, cnt in bad:
+    print(f"  NON-ASCII: {rel} ({cnt} byte(s))", file=sys.stderr)
+if bad:
+    sys.exit(1)
+print("  OK: all port src/ and tests/ C++ files are pure ASCII")
+PY
+  echo "=== Hygiene gate PASSED ==="
+}
+
 case "$cmd" in
   build)     build_switch "$@" ;;
   test)      run_tests "$@" ;;
   check-elf) check_elf "$@" ;;
+  bench-tu)  bench_tu "$@" ;;
   pch)       toggle_pch "$@" ;;
   ccache)    podman exec starboard-dev-builder sh -c 'CCACHE_DIR=/devbuild/ccache ccache -s' ;;
+  doctor)    doctor ;;
+  hygiene)   hygiene ;;
   *)
-    sed -n '2,12p' "$0"
+    sed -n '2,15p' "$0"
     ;;
 esac

@@ -2568,6 +2568,39 @@ int main(int argc, char** argv) {
                     "DefaultTriggersAsShoulders must bind L/R -> ZL/ZR and ZL/ZR -> L/R in default preset");
             StarboardCtr::SetTitleHooks(savedHooks);
         }
+
+        // 9. Automated co-op P2 timeline channel ("p2" object per segment)
+        //    parses joined/connected state, buttons, and circle pad axes cleanly.
+        {
+            const auto coopPath =
+                std::filesystem::temp_directory_path() / "sm3dl_coop_p2_timeline_test.json";
+            {
+                std::ofstream out(coopPath);
+                out << R"({
+                    "schema": "sm3dl.native_game.input_timeline.v1",
+                    "frame_origin": "run",
+                    "segments": [
+                        {"start_frame": 0, "end_frame_exclusive": 10, "p2": {"joined": true, "buttons": ["l", "r"], "circle_x": 0.5, "circle_y": -0.5}},
+                        {"start_frame": 10, "end_frame_exclusive": 20, "p2": {"joined": true, "connected": false}}
+                    ]
+                })";
+            }
+            const auto tl = NativeA32InputTimeline::LoadFile(coopPath);
+            Require(tl.Enabled() && tl.HasCoopPort1(), "co-op timeline must report HasCoopPort1");
+            const auto s0 = tl.SampleCoopPort1(0U, 5U);
+            Require(s0.Joined && s0.Connected &&
+                        s0.Buttons == (NativeA32HidButtonMask(ThreeDsRecomp::Input::Button::L) |
+                                       NativeA32HidButtonMask(ThreeDsRecomp::Input::Button::R)) &&
+                        s0.CirclePadX > 70 && s0.CirclePadY < -70,
+                    "co-op timeline segment 0 must decode joined, default connected, buttons, and stick");
+            const auto s1 = tl.SampleCoopPort1(0U, 15U);
+            Require(s1.Joined && !s1.Connected && s1.Buttons == 0U,
+                    "co-op timeline segment 1 must preserve explicit connected=false");
+            const auto s2 = tl.SampleCoopPort1(0U, 25U);
+            Require(!s2.Joined && !s2.Connected, "out-of-range co-op sample must read unjoined");
+            std::error_code ec;
+            std::filesystem::remove(coopPath, ec);
+        }
     }
 
     std::error_code ignored;

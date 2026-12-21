@@ -6,6 +6,18 @@
 #include "ctr_layered_romfs.h"
 #include "fast/sm3dl/gl_widescreen_menu_policy.h"
 #include "sm3dl_native_a32_window_session.h"
+#include "sm3dl_game_language_panel.h"
+#include "sm3dl_savestate_panel.h"
+#include "sm3dl_native_controls_settings_panel.h"
+#ifdef SM3DL_WHOLE_AOT_PRODUCT_MODE
+#include "sm3dl_native_crash_diagnostics.h"
+#endif
+#include "sm3dl_native_a32_registry.h"
+#include "sm3dl_native_pica_vulkan_bridge.h"
+#include "sm3dl_native_true_aot_blocks.h"
+#include "fast/sm3dl/graphics_settings_persistence.h"
+#include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
+#include "sm3dl_video_settings_panel.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_guest_overrides.h"
 #include "sm3dl_hang_watchdog.h"
@@ -1947,6 +1959,13 @@ void NativeA32WindowSession::Setup() {
     nativeControlPollingState.PendingInputSeconds = 0.0;
     picaCompositionTracker.Reset();
     frameCount = restoredRuntime.FrameCount;
+    rightEyeSkip.NoteStateRestored();
+    widescreenFrustum.NoteStateRestored();
+    if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+        cheats.NoteStateRestored != nullptr) {
+      cheats.NoteStateRestored();
+    }
+    UpdateTitleCheats(process.Memory());
     refreshTickRemainder = restoredRuntime.RefreshTickRemainder;
     nextVblankTick = restoredRuntime.NextVblankTick;
     processResult.Kind = static_cast<Sm3dlNativeGame::NativeA32ProcessRunKind>(

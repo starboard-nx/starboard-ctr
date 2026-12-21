@@ -415,6 +415,10 @@ add_library(sm3dl_native_game_window STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_window.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_setup.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_frame.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_pacing.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_guest_step.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_present.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_perf_log.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_gx_worker.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_guest_profile.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_savestate.cpp
@@ -422,8 +426,13 @@ add_library(sm3dl_native_game_window STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_projection_policy.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_input.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_runtime.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_draw.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_overlay.cpp
     tools/sm3dl/native_game_runtime/ctr_game_font.cpp
     tools/sm3dl/native_game_runtime/ctr_layout_image.cpp
+    tools/sm3dl/native_game_runtime/starboard_title_overlay.cpp
+    tools/sm3dl/native_game_runtime/starboard_single_screen_chrome.cpp
+    tools/sm3dl/native_game_runtime/starboard_controller_diagram.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_a32_window_summary.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_preparation_screen.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_render_command_stream.cpp
@@ -681,12 +690,14 @@ if (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
         set_property(SOURCE
             tools/sm3dl/native_game_runtime/sm3dl_native_a32_window.cpp
             tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_runtime.cpp
+            tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_overlay.cpp
             tools/sm3dl/native_demo_host/sm3dl_demo_host_context.cpp
             tools/sm3dl/native_game_runtime/sm3dl_native_game.cpp
             APPEND PROPERTY COMPILE_DEFINITIONS
                 "SM3DL_SWITCH_APP_VERSION=\"${SM3DL_SWITCH_NRO_VERSION}\"")
         set_property(SOURCE
             tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_runtime.cpp
+            tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_overlay.cpp
             APPEND PROPERTY COMPILE_DEFINITIONS
                 "SM3DL_SWITCH_UPDATE_MANIFEST_URL=\"${SM3DL_SWITCH_UPDATE_MANIFEST_URL}\"")
         if (SM3DL_SWITCH_UPDATER_LOCAL_TEST)

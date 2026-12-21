@@ -26,6 +26,7 @@
 #include <vector>
 
 struct ImDrawList;
+struct ImFont;
 
 namespace Sm3dlNativeGame {
 class NativeControlConfigRuntime;
@@ -242,7 +243,7 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);
 // The title's native overlay (starboard_title_overlay.h), drawn under the
 // rest of the host interface. The lower-screen regions it asked for stay
 // readable until the next call.
-void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds);
+void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds, float visualAlpha = 1.0F);
 void ClearTitleOverlayScreenRegions();
 [[nodiscard]] std::span<const StarboardCtr::TitleOverlayScreenRegion> TitleOverlayScreenRegions();
 void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha = 1.0F);
@@ -288,6 +289,16 @@ void CloseMiiPicker();
 // or physical L/R haven't been released after firing a shortcut, so only the
 // physical L/R shortcut buttons are suppressed (never ZL/ZR crouch).
 [[nodiscard]] bool SuppressesSavestateShortcutButtons();
+
+// Accessors used by starboard_title_overlay.cpp and starboard_single_screen_chrome.cpp
+// without coupling overlay asset decoding or modal chrome to the settings menu monolith.
+[[nodiscard]] bool GetTitleGameRomFsLocation(std::filesystem::path& image,
+                                             uint64_t& offset, uint64_t& size);
+[[nodiscard]] std::string ActiveBootLanguageCode();
+[[nodiscard]] float TitleOverlayVisualAlphaValue() noexcept;
+[[nodiscard]] ImFont* ResolveMenuBodyFont(float size);
+void DrawMenuBodyText(ImDrawList* list, float size, float x, float y,
+                      uint32_t colour, const char* text);
 
 // Joins any active background updater worker thread cleanly before exit.
 void Shutdown();

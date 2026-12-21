@@ -43,6 +43,8 @@
 # 0xE0 (bits 8..15), 0x80 (units 0..2 with a mapper; bit 13 when tex2 uses
 # coordinate 1; bit 10 + bits 8..9 for procedural texture) and 0x104 only when
 # alpha test is on. The constant color (+3) is left out as in the CMB.
+from __future__ import annotations
+
 import collections
 import os
 import struct

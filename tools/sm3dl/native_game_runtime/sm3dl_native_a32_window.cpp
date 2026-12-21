@@ -2,6 +2,7 @@
 #include "sm3dl_native_a32_window.h"
 #include "sm3dl_native_a32_savestate.h"
 #include "sm3dl_native_a32_window_session.h"
+#include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
 #include "sm3dl_native_a32_window_summary.h"
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_hang_guest_threads.h"

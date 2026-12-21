@@ -2643,7 +2643,7 @@ class PrivacyGuardTests(unittest.TestCase):
 
     def test_repo_contains_no_private_or_third_party_title_references(self):
         git_result = subprocess.run(
-            ["git", "-C", str(REPO_DIR), "ls-files"],
+            ["git", "-C", str(REPO_DIR), "ls-files", "--cached", "--others", "--exclude-standard"],
             capture_output=True,
             text=True,
             check=False,

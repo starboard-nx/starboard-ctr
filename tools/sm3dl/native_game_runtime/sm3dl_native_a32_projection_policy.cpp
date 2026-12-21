@@ -1,5 +1,7 @@
 // Block-entry policy of the A32 window: tracing, profiling, and frame boundaries.
 #include "sm3dl_native_a32_window_shared.h"
+#include "ctr_frame_boundary.h"
+#include "sm3dl_native_pica_composition.h"
 
 namespace Sm3dlA32Window {
 

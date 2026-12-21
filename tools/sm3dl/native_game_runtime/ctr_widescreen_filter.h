@@ -7,9 +7,30 @@
 // out-of-line filter logic lives in ctr_widescreen_filter.cpp so layout edits
 // recompile a single translation unit instead of all window TUs.
 
+#if defined(CTR_WIDESCREEN_FILTER_DETAIL_ONLY)
 #include "ctr_widescreen_measure.h"
-#if !defined(CTR_WIDESCREEN_FILTER_DETAIL_ONLY)
+#else
+#include "ctr_single_screen.h"
+#include "ctr_title_profile.h"
 #include "ctr_ui_draw_dumper.h"
+#include "ctr_widescreen_measure_types.h"
+#include "sm3dl_native_pica_draw_state.h"
+#include "sm3dl_native_pica_frontend.h"
+#include "sm3dl_native_pica_submission.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
 #endif
 
 namespace Sm3dlNativeGame {
@@ -66,17 +87,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
   public:
     CtrWidescreenFilter(Sm3dlNativePicaSubmissionQueue& queue,
                         const Sm3dlPicaPhysicalMemoryView& memory,
-                        float wideFactor) noexcept
-        : mQueue(queue), mMemory(memory), mWideFactor(wideFactor > 1.0F ? wideFactor : 1.0F) {
-        mCurrentSubtitleMinTop.fill(kCtrUpperScreenHeight);
-    }
+                        float wideFactor) noexcept;
 
-    ~CtrWidescreenFilter() override = default;
+    ~CtrWidescreenFilter() override;
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWideFactor; }
     [[nodiscard]] const CtrWidescreenFilterStats& Stats() const noexcept { return mStats; }
-    [[nodiscard]] const CtrWidescreenMeasureDetail::MemoStats& MeasureMemoStats() const noexcept {
-        return mMeasureMemo.Stats();
-    }
+    [[nodiscard]] const CtrWidescreenMeasureDetail::MemoStats& MeasureMemoStats() const noexcept;
 
     void SetLowerHudRegions(const CtrTitleProfile::LowerHudRegion* regions, size_t count,
                             uint32_t minLowerDraws = 0U) noexcept {
@@ -515,10 +531,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool SubmitMemoryFill(const Sm3dlPicaMemoryFillCommand& command, bool* deferredToGpu,
                           std::string* error = nullptr) override;
 
-    void BeginCommandListBatch() override {
-        mMeasureMemo.BeginBatch();
-        mQueue.BeginCommandListBatch();
-    }
+    void BeginCommandListBatch() override;
     void EndCommandListBatch() override { mQueue.EndCommandListBatch(); }
 
   private:
@@ -946,6 +959,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         float dstRight = 0.0F, float dstBottom = 0.0F,
                         float wideSide = 0.0F, bool wideStretch = false) noexcept;
 
+    void ClearMeasureMemo() noexcept;
+
     Sm3dlNativePicaSubmissionQueue& mQueue;
     const Sm3dlPicaPhysicalMemoryView& mMemory;
     float mWideFactor = 1.0F;
@@ -954,7 +969,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     size_t mLastProjectionIndex = 0U;
     size_t mProjectionCacheNext = 0U;
     CtrWidescreenMeasureDetail::DecodedStateTracker<Sm3dlPicaDecodedDrawState> mDecodedTracker{};
-    CtrWidescreenMeasureDetail::NdcBoundsMemoCache mMeasureMemo{};
+    std::unique_ptr<CtrWidescreenMeasureDetail::NdcBoundsMemoCache> mMeasureMemo;
     uint64_t mMemoFrameCounter = 0U;
     std::array<uint32_t, 0x300> mScratchRegisters{};
     std::array<std::array<float, 4>, 96> mScratchFloatUniforms{};

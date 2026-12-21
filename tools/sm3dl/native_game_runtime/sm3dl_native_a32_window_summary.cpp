@@ -1,4 +1,7 @@
 // Runtime summary of the A32 window (runtime.json), moved verbatim from RunSm3dlNativeA32Window.
+#include "sm3dl_native_a32_window_session.h"
+#include "sm3dl_demo_host_io.h"
+#include "sm3dl_native_true_aot_blocks.h"
 #include "sm3dl_native_a32_window_summary.h"
 
 namespace Sm3dlA32Window {

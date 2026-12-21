@@ -5,117 +5,56 @@
 
 #include "sm3dl_native_a32_window.h"
 #include "ctr_library_natives.h"
-#include "ctr_widescreen_frustum.h"
+#include "sm3dl_cpu_phase_probe.h"
+#include "sm3dl_native_a32_input.h"
+#include "sm3dl_native_a32_memory.h"
+#include "sm3dl_native_control_config.h"
+#include "sm3dl_native_frame_rate.h"
+#include "sm3dl_native_mass_aot.h"
 #include "starboard_title_hooks.h"
 #include "three_ds_sdl_controller.h"
-#include "sm3dl_prebackend_budget.h"
-#include "sm3dl_cpu_phase_probe.h"
+#include "fast/sm3dl/perspective_fov_policy.h"
 #if defined(__SWITCH__)
 #include "fast/sm3dl/debug_menu.h"
 #endif
-#include "fast/renderer/frame_time_distribution.h"
-#include "fast/renderer/slow_frame_samples.h"
-#include "fast/renderer3ds/pica_program_preparation.h"
-#include "fast/renderer3ds/slow_step_trace.h"
-#include "sm3dl_native_preparation_screen.h"
-#include "sm3dl_game_language_panel.h"
-#include "sm3dl_video_settings_panel.h"
-#include "sm3dl_graphics_settings_schedule.h"
-#include "sm3dl_scene_environment.h"
-#ifdef SM3DL_WHOLE_AOT_PRODUCT_MODE
-#include "sm3dl_native_crash_diagnostics.h"
-#endif
-
-#include "sm3dl_a32_provenance.h"
-#include "sm3dl_demo_host_context.h"
-#include "sm3dl_demo_host_io.h"
-#include "sm3dl_demo_host_screenshot.h"
-#include "sm3dl_demo_host_window_timing.h"
-#include "sm3dl_native_a32_ctr_host.h"
-#include "sm3dl_native_a32_dsp_hle.h"
-#include "sm3dl_native_a32_dsp_memory_adapter.h"
-#include "sm3dl_native_a32_process_image.h"
-#include "sm3dl_native_a32_registry.h"
-#include "sm3dl_native_a32_savestate.h"
-#include "sm3dl_native_a32_scene_view.h"
-#include "fast/sm3dl/grass_interaction_bridge.h"
-#include "sm3dl_native_a32_timing_probe.h"
-#include "sm3dl_native_compiled_functions.h"
-#include "sm3dl_native_controls_settings_panel.h"
-#include "ctr_frame_boundary.h"
-#include "sm3dl_native_frame_rate.h"
-#include "sm3dl_native_game_bootstrap.h"
-#include "sm3dl_native_mass_aot.h"
-#include "sm3dl_native_pcm_diagnostics.h"
-#include "sm3dl_native_presentation_pacer.h"
-#include "sm3dl_native_pica_frontend.h"
-#include "sm3dl_native_pica_composition.h"
-#include "sm3dl_native_pica_presentation_scheduler.h"
-#include "sm3dl_native_render_command_stream.h"
-#include "sm3dl_native_pica_semantic_trace.h"
-#include "sm3dl_native_pica_submission.h"
-#include "sm3dl_native_pica_visual_frame.h"
-#include "sm3dl_native_pica_visual_savestate.h"
-#include "sm3dl_native_pica_vulkan_bridge.h"
-#include "sm3dl_native_pica_vulkan_plan.h"
-#include "sm3dl_native_scenario_bootstrap.h"
-#include "sm3dl_native_temporal_event_ledger.h"
-#include "sm3dl_native_true_aot_blocks.h"
-#include "sm3dl_native_whole_aot_runtime.h"
-#ifdef SM3DL_NATIVE_DIRECT_AOT_PLUGIN
-#include "sm3dl_native_direct_aot.h"
-#endif
-
-#include "fast/Fast3dGui.h"
-#include "fast/Fast3dWindow.h"
-#include "fast/sm3dl/graphics_settings_persistence.h"
-#include "fast/sm3dl/graphics_settings_runtime.h"
-#include "fast/sm3dl/graphics_settings_window.h"
-#include "fast/sm3dl/perspective_fov_policy.h"
-#include "fast/sm3dl/presentation_pacing_policy.h"
-#include "fast/sm3dl/title_render_backend.h"
-#include "ship/Context.h"
-#include "ship/audio/Audio.h"
-#include "ship/audio/AudioPlayer.h"
-#include "ship/controller/controldeck/ControlDeck.h"
-#include "ship/controller/controldevice/controller/mapping/keyboard/KeyboardScancodes.h"
-#include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
-#include "ship/controller/physicaldevice/GlobalSDLDeviceSettings.h"
-#include "ship/window/gui/Gui.h"
-
-#include <SDL2/SDL.h>
-#include <imgui.h>
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <bit>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <deque>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <iterator>
 #include <map>
-#include <memory>
-#include <optional>
 #include <span>
-#include <stdexcept>
-#include <string>
-#include <thread>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
-#if defined(_WIN32)
-#include <Windows.h>
-#elif defined(__linux__)
-#include <unistd.h>
-#endif
+struct _SDL_GameController;
+typedef struct _SDL_GameController SDL_GameController;
+
+namespace Fast {
+class Fast3dWindow;
+} // namespace Fast
+
+namespace Sm3dl::Renderer {
+struct UiOverlayLayoutSpec;
+} // namespace Sm3dl::Renderer
+
+namespace Sm3dlNativeGame {
+class CtrWidescreenFrustum;
+class FrameBoundaryProvider;
+class NativeA32PlayerTimingProbe;
+class NativeA32SceneViewProbe;
+class NativeControlConfigRuntime;
+class NativeFrameRatePolicy;
+class NativeTemporalEventLedger;
+class Sm3dlNativePicaCompositionTracker;
+enum class Sm3dlPicaCompositionDomain : uint8_t;
+struct CtrTitleTouchShortcut;
+struct CtrTouchShortcutState;
+struct NativeAimProfileTransform;
+} // namespace Sm3dlNativeGame
 
 namespace Sm3dlA32Window {
 

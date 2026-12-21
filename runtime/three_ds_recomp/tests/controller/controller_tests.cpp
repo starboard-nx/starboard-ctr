@@ -66,6 +66,10 @@ int main(int argc, char** argv) {
         const auto id = SDL_JoystickGetDeviceInstanceID(index);
         auto controllers = manager.GetConnectedSDLGamepadsForPort(0);
         Require(controllers.contains(id), "new device appears on native port");
+        Require(manager.GetConnectedSDLGamepadsForPort(1).count(id) == 0,
+                "legacy port 1 ignores new device by default");
+        Require(manager.GetAllConnectedSDLGamepads().contains(id),
+                "co-op enumeration still sees all connected devices");
         auto* controller = controllers.at(id);
         CheckInput(controller);
         manager.IgnoreInstanceIdForPort(0, id);

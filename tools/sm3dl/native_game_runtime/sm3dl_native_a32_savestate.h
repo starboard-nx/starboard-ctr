@@ -1,5 +1,7 @@
 #pragma once
 
+#include "starboard_runtime_toggles.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -226,18 +228,13 @@ bool SaveNativeA32StateFastStreamingAsync(
 // Returns true while an async savestate background flush is still in flight.
 [[nodiscard]] bool IsAsyncSavestatePending() noexcept;
 
-// Waits for any in-flight async savestate background flush to finish.
-// Returns true if no save was pending or the save succeeded; returns false
-// and populates *error if the background flush failed. Idempotent.
-bool JoinPendingAsyncSavestate(std::string* error = nullptr) noexcept;
+// JoinPendingAsyncSavestate() and ClearHotSavestateCache() are declared in
+// starboard_runtime_toggles.h (included above).
 
 // Non-blocking completion poll for interactive UI refresh: returns true once
 // after a background async save finishes, optionally reporting its status.
 bool ConsumeAsyncSavestateCompleted(bool* outSuccess = nullptr,
                                     std::string* outError = nullptr) noexcept;
-
-// Clears the 1-slot in-memory compressed savestate cache (used by tests).
-void ClearHotSavestateCache() noexcept;
 
 // Test hook for the v4 capture's page packing: the page bitset and the packed
 // non-zero 4 KiB pages of `bytes`, by the serial pass or by the pass that

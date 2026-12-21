@@ -215,3 +215,14 @@ void ResetForTesting();
 } // namespace MiiBridge
 
 } // namespace StarboardCtr
+
+namespace Sm3dlNativeGame {
+
+struct CtrMiiSelectorRequest {
+    bool EnableCancelButton = true;
+    bool EnableGuestMii = false;
+    std::string Title;
+    uint32_t InitialIndex = 0U;
+};
+
+} // namespace Sm3dlNativeGame

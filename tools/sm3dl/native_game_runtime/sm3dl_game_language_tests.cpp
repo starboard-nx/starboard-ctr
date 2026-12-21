@@ -378,6 +378,33 @@ void TestRomFsDetection(const std::filesystem::path& root) {
         Require(MatchesExpectedLanguages(detected, expected), "Generic RomFS: detected languages mismatch");
     }
 
+    {  // Top-level <Region>_<Language> layout at the RomFS root (e.g. EU_English/, EU_German/).
+        SyntheticRomFsBuilder rom;
+        rom.AddFile("EU/Manual/manual.bcma", 32U);
+        rom.AddFile("EU_Common/shared.bin", 32U);
+        rom.AddFile("EU_Dutch/empty.bin", 0U);
+        rom.AddFile("EU_English/LanguageBoot.szs", 32U);
+        rom.AddFile("EU_French/LanguageBoot.szs", 32U);
+        rom.AddFile("EU_German/Layout/Hud.szs", 32U);
+        rom.AddFile("EU_Italian/LanguageBoot.szs", 32U);
+        rom.AddFile("EU_Spanish/LanguageBoot.szs", 32U);
+        const auto rootRegionPath = root / "root_region_romfs.bin";
+        WriteBytes(rootRegionPath, rom.Build(/*wrapIvfc=*/true));
+
+        std::string error;
+        const auto detected = TryDetectGameLanguages(rootRegionPath, 0U, 0U, &error);
+        const std::vector<GameLanguage> expected{
+            {"en", "English", 1U},
+            {"fr", "French", 2U},
+            {"de", "German", 3U},
+            {"it", "Italian", 4U},
+            {"es", "Spanish", 5U},
+        };
+        Require(error.empty(), "Root <Region>_<Language> RomFS: unexpected error");
+        Require(MatchesExpectedLanguages(detected, expected),
+                "Root <Region>_<Language> RomFS: detected languages mismatch");
+    }
+
     {  // Non-0x1000 IVFC Level-3 offsets (large masterHashSize, larger blockBits, and non-zero container offset).
         SyntheticRomFsBuilder rom;
         rom.AddFile("LocalizedData/EuGerman/LayoutData/Font.szs", 20U);
