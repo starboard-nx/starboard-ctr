@@ -345,7 +345,10 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperPauseMenuSeenThisPass = false;
         mUpperCenterModalSeenThisPass = false;
         if (mCurrentUpper3dSceneSeen) {
-            mUpper3dSceneGracePasses = 16U;
+            const bool lowerModalUp =
+                mLowerMenuShown.load(std::memory_order_relaxed) ||
+                mLowerAutoModalPending.load(std::memory_order_relaxed);
+            mUpper3dSceneGracePasses = lowerModalUp ? 120U : 16U;
         } else if (mUpper3dSceneGracePasses > 0U) {
             --mUpper3dSceneGracePasses;
         }
@@ -1599,7 +1602,16 @@ void CtrWidescreenFilter::TryApplyLowerPopupTransform(const std::array<uint32_t,
         const bool texOk =
             (cfg.ProbeTextureWidth == 0U || tex0W == cfg.ProbeTextureWidth) &&
             (cfg.ProbeTextureHeight == 0U || tex0H == cfg.ProbeTextureHeight);
-        if (texOk &&
+        bool vtxOk = true;
+        if (texOk && cfg.ProbeMinVertexCount > 0U &&
+            drawW >= cfg.ProbeMinWidth && drawW <= cfg.ProbeMaxWidth &&
+            drawH >= cfg.ProbeMinHeight && drawH <= cfg.ProbeMaxHeight) {
+            (void)EnsureScratchGroupsDecoded(
+                CtrWidescreenMeasureDetail::kDirtyVertexInput,
+                registers, indexed, pagedRegisters);
+            vtxOk = mDecodedTracker.State().VertexInput.VertexCount >= cfg.ProbeMinVertexCount;
+        }
+        if (texOk && vtxOk &&
             drawW >= cfg.ProbeMinWidth && drawW <= cfg.ProbeMaxWidth &&
             drawH >= cfg.ProbeMinHeight && drawH <= cfg.ProbeMaxHeight &&
             left >= cfg.ProbeMinLeft && right <= cfg.ProbeMaxRight &&
@@ -1917,37 +1929,43 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
     // blended full-screen quad.
     // While the lower screen is a menu of its own (a file list, a
     // save prompt), a bar along the bottom belongs to that menu.
-    const bool bandDialog = (mUpperBandDialogSeenThisPass ||
-                             mUpperBandDialogActive.load(std::memory_order_relaxed)) &&
-                            !mLowerMenuShown.load(std::memory_order_relaxed);
-    const bool centerModal = mUpperCenterModalSeenThisPass ||
-                             mUpperCenterModalActive.load(std::memory_order_relaxed);
-    // When a centre popup (such as a map-unlock card) opens above an active
-    // bottom dialogue banner, leave the centre card untransformed while
-    // keeping the bottom dialogue band (top >= 108) compactly scaled.
-    if (centerModal && !(bandDialog && top >= 108.0F)) {
-        if (!bandDialog) {
-            mUpperDialogTransformHeldThisPass = true;
-        }
-        return false;
-    }
-    // Keep bottom-band preview/status bars (top >= 120) compactly scaled
-    // through full-screen 3D flyover crossfades and fade-in/out gaps while
-    // a boot or file-select lower menu is active or warming up.
-    const bool lowerMenuOrBootActive =
+    const bool lowerModalActive =
         mLowerMenuShown.load(std::memory_order_relaxed) ||
-        mLowerAutoModalPending.load(std::memory_order_relaxed) ||
+        mLowerAutoModalPending.load(std::memory_order_relaxed);
+    const bool lowerMenuOrBootActive =
+        lowerModalActive ||
         mLastLowerTexturedDraws.load(std::memory_order_relaxed) >= 10U;
     const bool upper3dSceneRecent =
         mCurrentUpper3dSceneSeen ||
         mUpper3dSceneActive.load(std::memory_order_relaxed) ||
         mUpper3dSceneGracePasses > 0U;
+    const bool bandDialog = (mUpperBandDialogSeenThisPass ||
+                             mUpperBandDialogActive.load(std::memory_order_relaxed)) &&
+                            !mLowerMenuShown.load(std::memory_order_relaxed);
+    const bool centerModal = mUpperCenterModalSeenThisPass ||
+                             mUpperCenterModalActive.load(std::memory_order_relaxed);
+    // Keep bottom-band preview/status bars (top >= 120) compactly scaled
+    // through full-screen 3D flyover crossfades, fade-in/out gaps, and
+    // centered confirmation banners while a lower-screen menu with a live 3D
+    // backdrop (such as File Select) is active or warming up.
     const bool keepLowerMenuBottomBar =
         lowerMenuOrBootActive && upper3dSceneRecent && top >= 120.0F;
+    // When a centre popup (such as a map-unlock card) opens above an active
+    // bottom dialogue banner, leave the centre card untransformed while
+    // keeping the bottom dialogue band (top >= 108) compactly scaled.
+    if (centerModal && !(bandDialog && top >= 108.0F) &&
+        !(lowerModalActive && upper3dSceneRecent && top >= 150.0F)) {
+        if (!bandDialog && !(lowerModalActive && upper3dSceneRecent)) {
+            mUpperDialogTransformHeldThisPass = true;
+        }
+        return false;
+    }
     if (!bandDialog && !keepLowerMenuBottomBar &&
         (mUpperDimScrimSeenThisPass ||
          mUpperPauseDimActive.load(std::memory_order_relaxed))) {
-        mUpperDialogTransformHeldThisPass = true;
+        if (!(lowerModalActive && upper3dSceneRecent)) {
+            mUpperDialogTransformHeldThisPass = true;
+        }
         return false;
     }
     const float drawW = right - left;
@@ -1960,7 +1978,8 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
     // A box of the pass before counts only when that pass was free to
     // move it: a bar that was held in place (under a menu's scrim) must
     // not shrink whatever is drawn in its area the frame after it goes.
-    const bool carried = !mUpperDialogTransformHeldLastPass;
+    const bool carried =
+        !mUpperDialogTransformHeldLastPass || (lowerModalActive && upper3dSceneRecent && top >= 150.0F);
     const bool bottomActive =
         mUpperBottomDialogSeenThisPass ||
         (carried && (mUpperBottomDialogActive.load(std::memory_order_relaxed) ||

@@ -576,6 +576,7 @@ struct CtrTitleProfile {
         float ProbeMaxBottom = 220.0F;
         uint16_t ProbeTextureWidth = 0U;
         uint16_t ProbeTextureHeight = 0U;
+        uint16_t ProbeMinVertexCount = 0U;
         float ChildPadLeft = 8.0F;
         float ChildPadRight = 8.0F;
         float ChildPadTop = 12.0F;

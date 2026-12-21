@@ -39,6 +39,10 @@ inline std::atomic<double>& LastGpuAcquireWaitMsValue() noexcept {
     static std::atomic<double> waitMs{0.0};
     return waitMs;
 }
+inline std::atomic<double>& LastCpuAcquireWaitMsValue() noexcept {
+    static std::atomic<double> waitMs{0.0};
+    return waitMs;
+}
 using GpuAcquireVsyncCallbackFn = void (*)(int64_t vsyncSteadyNs, double waitMs) noexcept;
 inline std::atomic<GpuAcquireVsyncCallbackFn>& GpuAcquireVsyncCallbackSlot() noexcept {
     static std::atomic<GpuAcquireVsyncCallbackFn> fn{nullptr};
@@ -77,6 +81,10 @@ inline void SetLastTailFinishedBeforeSwap(bool finished) noexcept {
 
 inline void SetLastGpuAcquireWaitMs(double waitMs) noexcept {
     detail::LastGpuAcquireWaitMsValue().store(waitMs, std::memory_order_release);
+}
+
+inline void SetLastCpuAcquireWaitMs(double waitMs) noexcept {
+    detail::LastCpuAcquireWaitMsValue().store(waitMs, std::memory_order_release);
 }
 
 using GpuAcquireVsyncCallbackFn = detail::GpuAcquireVsyncCallbackFn;
@@ -276,6 +284,13 @@ Deko3dSwapTimes Deko3dLastSwapTimes();
 // frames only, 0.0 when no GPU acquire stall occurred or early-tail is off).
 [[nodiscard]] inline double Deko3dLastGpuAcquireWaitMs() noexcept {
     return Deko3d::detail::LastGpuAcquireWaitMsValue().load(std::memory_order_acquire);
+}
+
+// Most recent CPU-side dkQueueAcquireImage blocking wait in milliseconds.
+// Healthy 2-deep GPU pipelining reports ~0.2 ms CPU wait even when the async
+// GPU acquire fence waits 2-10 ms, so backlog draining watches this signal.
+[[nodiscard]] inline double Deko3dLastCpuAcquireWaitMs() noexcept {
+    return Deko3d::detail::LastCpuAcquireWaitMsValue().load(std::memory_order_acquire);
 }
 
 // Active deko3d swapchain image count (2-4; default 3). Lock-free.

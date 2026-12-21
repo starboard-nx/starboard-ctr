@@ -645,6 +645,7 @@ void Device::Destroy() noexcept {
     mLastTailFinishedBeforeSwap = false;
     SetLastTailFinishedBeforeSwap(false);
     SetLastGpuAcquireWaitMs(0.0);
+    SetLastCpuAcquireWaitMs(0.0);
     if (mDevice != nullptr) {
         dkDeviceDestroy(mDevice);
         mDevice = nullptr;
@@ -1280,6 +1281,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     const double cpuAcquireWaitMs = std::exchange(slot.CpuAcquireWaitMs, 0.0);
     const int64_t cpuAcquireReturnNs = std::exchange(slot.CpuAcquireReturnNs, 0);
     const uint64_t tailSubmitGpuTicks = std::exchange(slot.TailSubmitGpuTicks, 0ULL);
+    SetLastCpuAcquireWaitMs(cpuAcquireWaitMs);
     const auto feedCpuAcquireFallback = [&]() {
         if (gpuAcquireCb != nullptr && cpuAcquireWaitMs >= 1.5 &&
             cpuAcquireWaitMs <= 40.0 && cpuAcquireReturnNs > 0) {

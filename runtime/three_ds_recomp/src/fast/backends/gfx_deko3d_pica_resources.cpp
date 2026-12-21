@@ -1093,7 +1093,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             return 0U;
         }
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-        const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
+        const bool preferSyncPack = allowUiUpscale && packRuntime.PreferSyncUiPackDecode();
         if (entry.PackNeedsResolve) {
             if (!packRuntime.IsIndexReady()) {
                 constexpr uint32_t kSyncIndexBudgetMs = 2000U;
@@ -1431,7 +1431,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     bool packNeedsResolve = false;
     if (packActive && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-        const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
+        const bool preferSyncPack = allowUiUpscale && packRuntime.PreferSyncUiPackDecode();
         if (!packRuntime.IsIndexReady()) {
             constexpr uint32_t kSyncIndexBudgetMs = 2000U;
             if (preferSyncPack && mSyncPackWaitUsedMsThisFrame < kSyncIndexBudgetMs) {
@@ -1551,7 +1551,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
         if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
             auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-            const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
+            const bool preferSyncPack = allowUiUpscale && packRuntime.PreferSyncUiPackDecode();
             constexpr uint32_t kSyncPackWaitFrameBudgetMs = 2500U;
             constexpr uint32_t kSyncPackWaitPerTexMs = 1500U;
             const uint32_t syncWaitMs =
@@ -1792,7 +1792,8 @@ DkResHandle PicaResources::UploadReplacement(
     if (basePixels.empty() || basePixels.size() < srcBaseBytes || srcBaseBytes > UINT32_MAX) {
         return 0U;
     }
-    const bool preferSyncPack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PreferSyncUiPackDecode();
+    const bool preferSyncPack =
+        is2dUi && ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PreferSyncUiPackDecode();
     const bool boosted = TexturePackLivePreviewBoost() || preferSyncPack;
     const uint64_t replacementBytesPerFrame =
         preferSyncPack ? (32ULL << 20) : EffectiveReplacementBytesPerFrame(boosted);

@@ -465,7 +465,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
     const auto vsyncSnap = vsyncClock.Read();
     if (gSwapchainBacklogDrainTracker.Observe(
             vsyncSnap.Valid, vsyncClock.Source(), swapImages,
-            Fast::Deko3dLastGpuAcquireWaitMs(), spikeGpuMs)) {
+            Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs)) {
       realtimePacer.RequestSwapchainBacklogDrain();
     }
   } else {

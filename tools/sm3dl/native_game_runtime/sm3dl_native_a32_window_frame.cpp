@@ -2834,7 +2834,7 @@ bool NativeA32WindowSession::RunFrame() {
       if (!thirtyStep &&
           ThreadSwapchainBacklogDrainTracker().Observe(
               vsyncSnap.Valid, vsyncClock.Source(), swapImages,
-              Fast::Deko3dLastGpuAcquireWaitMs(), spikeGpuMs)) {
+              Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs)) {
         realtimePacer.RequestSwapchainBacklogDrain();
       }
     } else {
