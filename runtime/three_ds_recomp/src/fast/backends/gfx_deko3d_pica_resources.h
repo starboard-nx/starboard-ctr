@@ -584,6 +584,10 @@ class PicaResources {
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames
     uint64_t mUpscaleBytesThisFrame = 0;       // built-in 2D UI upscales are spread over frames
     uint64_t mReplacementUploadNsThisFrame = 0; // cumulative render-thread upload ns this frame
+    uint64_t mNativeTexCreateNsThisFrame = 0;  // mandatory native texture decode/create ns this frame
+    uint64_t mGeometryUploadBytesThisFrame = 0; // mandatory persistent geometry upload bytes this frame
+    uint32_t mConsecutiveOptionalDeferFrames = 0;
+    bool mOptionalUploadDeferredThisFrame = false;
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::unordered_map<uint64_t, Texture> mLuts;

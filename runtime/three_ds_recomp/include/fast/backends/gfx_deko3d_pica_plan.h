@@ -1590,6 +1590,25 @@ constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
     return usedBytesThisFrame + uploadBytes <= budgetBytes && usedNsThisFrame < budgetNs;
 }
 
+// Defer optional (non-boosted) HD replacement and UI-upscale uploads by one
+// frame whenever the current frame already spent significant budget on
+// mandatory native texture creation or large persistent geometry bursts (e.g.
+// region crossings). Native textures still draw immediately on that frame, and
+// a 2-frame consecutive cap guarantees forward progress under sustained loads.
+constexpr uint64_t kDeferOptionalUploadNativeTexNs = 1'500'000ULL;
+constexpr uint64_t kDeferOptionalUploadGeometryBytes = 512ULL << 10;
+constexpr uint32_t kMaxConsecutiveOptionalUploadDefers = 2U;
+
+[[nodiscard]] constexpr bool ShouldDeferOptionalTextureUpload(bool boosted, uint64_t nativeTexCreateNsThisFrame,
+                                                              uint64_t geometryUploadBytesThisFrame,
+                                                              uint32_t consecutiveDeferFrames) noexcept {
+    if (boosted || consecutiveDeferFrames >= kMaxConsecutiveOptionalUploadDefers) {
+        return false;
+    }
+    return nativeTexCreateNsThisFrame >= kDeferOptionalUploadNativeTexNs ||
+           geometryUploadBytesThisFrame >= kDeferOptionalUploadGeometryBytes;
+}
+
 // ---- reusable large staging pool policy -----------------------------------
 
 constexpr uint64_t kLargeStagingIdleFrames = 3600U;

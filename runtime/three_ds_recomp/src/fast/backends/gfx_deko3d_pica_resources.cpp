@@ -904,9 +904,17 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mFrame = frame;
     mLastVertexUniforms.ClearExternalPointers();
     mLastFragmentUniforms.ClearExternalPointers();
+    if (mOptionalUploadDeferredThisFrame) {
+        ++mConsecutiveOptionalDeferFrames;
+    } else {
+        mConsecutiveOptionalDeferFrames = 0U;
+    }
+    mOptionalUploadDeferredThisFrame = false;
     mReplacementBytesThisFrame = 0U;
     mUpscaleBytesThisFrame = 0U;
     mReplacementUploadNsThisFrame = 0U;
+    mNativeTexCreateNsThisFrame = 0U;
+    mGeometryUploadBytesThisFrame = 0U;
     mPackResolvesThisFrame = 0U;
     mFrameUseNewCaches = PicaAbCycle::UseNewCaches();
     mFrameUiUpscaleActive = UiUpscaleActive();
@@ -1399,6 +1407,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (readyBytes == 0U) {
             return 0U;
         }
+        if (ShouldDeferOptionalTextureUpload(/*boosted=*/false, mNativeTexCreateNsThisFrame,
+                                             mGeometryUploadBytesThisFrame, mConsecutiveOptionalDeferFrames)) {
+            mOptionalUploadDeferredThisFrame = true;
+            return 0U;
+        }
         if (!AllowsReplacementTextureUpload(mReplacementBytesThisFrame + mUpscaleBytesThisFrame, readyBytes,
                                             kUpscaleBytesPerFrame, mReplacementUploadNsThisFrame,
                                             EffectiveReplacementUploadBudgetNs(false))) {
@@ -1488,13 +1501,16 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     // Render-thread time of a new texture (the hitch log's tex_ms).
     struct CreateTimer {
         uint64_t& Total;
+        uint64_t& FrameNativeNs;
         std::chrono::steady_clock::time_point Start = std::chrono::steady_clock::now();
         ~CreateTimer() {
-            Total += static_cast<uint64_t>(
+            const uint64_t elapsed = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - Start)
                     .count());
+            Total += elapsed;
+            FrameNativeNs += elapsed;
         }
-    } createTimer{mStats.TextureCreateNanoseconds};
+    } createTimer{mStats.TextureCreateNanoseconds, mNativeTexCreateNsThisFrame};
     std::array<PicaMipPlan, kMaxPicaMipLevels> mips{};
     const uint32_t stagingBytes = PlanPicaRgba8Mips(view.Width, view.Height, levels, kStagingAlignment, mips);
     // A texture that cannot decode is remembered as the fallback (no new
@@ -1852,6 +1868,11 @@ DkResHandle PicaResources::UploadReplacement(
     const uint64_t replacementUploadBudgetNs = EffectiveReplacementUploadBudgetNs(boosted);
     const uint64_t usedBytesThisFrame =
         boosted ? mReplacementBytesThisFrame : (mReplacementBytesThisFrame + mUpscaleBytesThisFrame);
+    if (ShouldDeferOptionalTextureUpload(boosted, mNativeTexCreateNsThisFrame, mGeometryUploadBytesThisFrame,
+                                         mConsecutiveOptionalDeferFrames)) {
+        mOptionalUploadDeferredThisFrame = true;
+        return 0U; // defer optional HD upgrade by 1 frame during heavy native/geometry burst
+    }
     if (!AllowsReplacementTextureUpload(usedBytesThisFrame, srcBaseBytes, replacementBytesPerFrame,
                                         mReplacementUploadNsThisFrame, replacementUploadBudgetNs)) {
         return 0U; // the native texture is drawn this frame; the next frames upload it
@@ -2754,6 +2775,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
     ++mStats.GeometryPersistentDraws;
     ++mStats.GeometryPersistentUploads;
     mStats.GeometryPersistentUploadBytes += payloadBytes;
+    mGeometryUploadBytesThisFrame += payloadBytes;
     return true;
 }
 

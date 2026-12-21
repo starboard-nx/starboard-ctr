@@ -1965,6 +1965,19 @@ void TestCompactMipPlanAndLargeStagingPool() {
           "replacement upload defers once per-frame time budget is exhausted");
   Require(!AllowsReplacementTextureUpload(1ULL << 20, 2ULL << 20, 2ULL << 20, 500'000ULL, 2'000'000ULL),
           "replacement upload defers once per-frame byte budget is exhausted");
+  Require(!ShouldDeferOptionalTextureUpload(false, 500'000ULL, 128ULL << 10, 0U),
+          "quiet frame does not defer optional HD texture upgrades");
+  Require(ShouldDeferOptionalTextureUpload(false, kDeferOptionalUploadNativeTexNs, 0U, 0U),
+          "heavy native texture burst defers optional HD upgrade by one frame");
+  Require(ShouldDeferOptionalTextureUpload(false, 0U, kDeferOptionalUploadGeometryBytes, 1U),
+          "heavy geometry upload burst defers optional HD upgrade by one frame");
+  Require(!ShouldDeferOptionalTextureUpload(true, kDeferOptionalUploadNativeTexNs * 4U,
+                                            kDeferOptionalUploadGeometryBytes * 4U, 0U),
+          "boosted title/preview uploads never defer during bursts");
+  Require(!ShouldDeferOptionalTextureUpload(false, kDeferOptionalUploadNativeTexNs * 4U,
+                                            kDeferOptionalUploadGeometryBytes * 4U,
+                                            kMaxConsecutiveOptionalUploadDefers),
+          "consecutive deferral cap guarantees forward progress");
 
   Require(RoundLargeStagingAllocationBytes(3U << 20) == (4U << 20), "3 MiB rounds to 4 MiB tier");
   Require(RoundLargeStagingAllocationBytes(5U << 20) == (6U << 20), "5 MiB rounds to 6 MiB tier");
