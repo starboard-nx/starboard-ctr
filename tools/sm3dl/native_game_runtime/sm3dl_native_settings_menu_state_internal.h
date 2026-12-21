@@ -263,6 +263,9 @@ struct GameFonts {
     // Two baked sizes avoid heavy bilinear downsampling at 720p handheld.
     ImFont* Body = nullptr;      // baked at 32 px for 1080p rows and headers
     ImFont* BodySmall = nullptr; // baked at 18 px for 720p rows, notes and footers
+    // Sorted codepoints genuinely present in the game's title BCFNT/BFFNT
+    // (excluding ImGui ProggyClean ASCII fallbacks added by AddGameFont).
+    std::vector<uint32_t> TitleNativeGlyphs;
 };
 
 struct State {

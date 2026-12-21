@@ -1929,6 +1929,17 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     fonts.Title = AddGameFont(*title, nullptr,
                               titleFontName.empty() ? "GameTitleFont" : titleFontName.c_str(),
                               pending, fallbackRanges);
+    fonts.TitleNativeGlyphs.clear();
+    fonts.TitleNativeGlyphs.reserve(title->Glyphs.size());
+    for (const auto& glyph : title->Glyphs) {
+        if (glyph.Code <= 0xFFFFU) {
+            fonts.TitleNativeGlyphs.push_back(glyph.Code);
+        }
+    }
+    std::sort(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end());
+    fonts.TitleNativeGlyphs.erase(
+        std::unique(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end()),
+        fonts.TitleNativeGlyphs.end());
     fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr,
                              textFontName.empty() ? "GameTextFont" : textFontName.c_str(),
                              pending, fallbackRanges);

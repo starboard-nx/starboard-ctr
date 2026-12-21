@@ -52,22 +52,23 @@ std::string FormatTexturePackMetaLine(const Sm3dl::Renderer::AzaharDiscoveredTex
     return meta;
 }
 
-bool FontHasAllUtf8Glyphs(ImFont* font, const char* text) noexcept {
-    if (font == nullptr || text == nullptr) return false;
-    const auto* p = reinterpret_cast<const unsigned char*>(text);
-    while (*p != 0U) {
+bool HasAllNativeTitleGlyphs(const GameFonts& fonts, std::string_view text) noexcept {
+    if (fonts.Title == nullptr || fonts.TitleNativeGlyphs.empty() || text.empty()) return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+    const auto* end = p + text.size();
+    while (p < end) {
         uint32_t cp = 0U;
         if (*p < 0x80U) {
             cp = *p++;
-        } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0U) {
+        } else if ((*p & 0xE0U) == 0xC0U && p + 1 < end) {
             cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) | (static_cast<uint32_t>(p[1]) & 0x3FU);
             p += 2;
-        } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0U && p[2] != 0U) {
+        } else if ((*p & 0xF0U) == 0xE0U && p + 2 < end) {
             cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
                  ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
                  (static_cast<uint32_t>(p[2]) & 0x3FU);
             p += 3;
-        } else if ((*p & 0xF8U) == 0xF0U && p[1] != 0U && p[2] != 0U && p[3] != 0U) {
+        } else if ((*p & 0xF8U) == 0xF0U && p + 3 < end) {
             cp = ((static_cast<uint32_t>(p[0]) & 0x07U) << 18U) |
                  ((static_cast<uint32_t>(p[1]) & 0x3FU) << 12U) |
                  ((static_cast<uint32_t>(p[2]) & 0x3FU) << 6U) |
@@ -78,11 +79,39 @@ bool FontHasAllUtf8Glyphs(ImFont* font, const char* text) noexcept {
             continue;
         }
         if (cp <= 0x20U) continue;
-        if (cp > 0xFFFFU || font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) == nullptr) {
+        if (!std::binary_search(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end(), cp)) {
             return false;
         }
     }
     return true;
+}
+
+void ResolveSettingsTitleHeading(const GameFonts& fonts, bool wantGameTitleFont, std::string_view rawTitle,
+                                 std::string& outTitle, ImFont*& outFont) {
+    outTitle.assign(rawTitle);
+    if (wantGameTitleFont && fonts.Title != nullptr) {
+        if (HasAllNativeTitleGlyphs(fonts, rawTitle)) {
+            outFont = fonts.Title;
+            return;
+        }
+        // Uppercase-only game logo fonts (e.g. BCFNTs containing A-Z but only a
+        // subset of lowercase letters) can still render the full heading cleanly
+        // in uppercase instead of mixing in ProggyClean fallback letters.
+        std::string upper(rawTitle);
+        bool changed = false;
+        for (char& ch : upper) {
+            if (ch >= 'a' && ch <= 'z') {
+                ch = static_cast<char>(ch - 'a' + 'A');
+                changed = true;
+            }
+        }
+        if (changed && HasAllNativeTitleGlyphs(fonts, upper)) {
+            outTitle = std::move(upper);
+            outFont = fonts.Title;
+            return;
+        }
+    }
+    outFont = fonts.Body != nullptr ? fonts.Body : (fonts.Text != nullptr ? fonts.Text : fonts.Title);
 }
 
 // --- Drawing ---------------------------------------------------------------
@@ -1093,11 +1122,12 @@ void DrawMenuImpl(State& state, float width, float height) {
     const float railPadX = std::round(sidebarW * 0.085F);
     if (hasTabs) {
         // Title ("Settings") centred cleanly inside the rail header.
-        const char* title = TranslateUiCStr("Settings", uiLang);
-        ImFont* titleFont = (theme.UseGameTitleFont && fonts.Title != nullptr &&
-                             FontHasAllUtf8Glyphs(fonts.Title, title))
-                                ? fonts.Title
-                                : (fonts.Body != nullptr ? fonts.Body : fonts.Title);
+        std::string resolvedTitle;
+        ImFont* titleFont = nullptr;
+        ResolveSettingsTitleHeading(fonts, theme.UseGameTitleFont,
+                                    TranslateUiCStr("Settings", uiLang),
+                                    resolvedTitle, titleFont);
+        const char* title = resolvedTitle.c_str();
         const bool usingGameTitle = (titleFont != nullptr && titleFont == fonts.Title && fonts.Title != fonts.Body);
         const float baseTitleSz = std::round(height * (usingGameTitle ? 0.042F : 0.036F));
         const float maxTitleW = std::max(40.0F, sidebarW - railPadX * 2.2F);
@@ -1112,7 +1142,16 @@ void DrawMenuImpl(State& state, float width, float height) {
             DrawText(list, titleFont, titleSize, ImVec2(titlePos.x + drop, titlePos.y + drop),
                      IM_COL32(0, 0, 0, 175), title);
         }
-        DrawText(list, titleFont, titleSize, titlePos, titleFont != nullptr ? kTitleText : kSidebarText, title);
+        const ImU32 resolvedTitleCol =
+            usingGameTitle ? kTitleText
+                           : ((ContrastTextOn(kSidebar) == IM_COL32(28, 24, 16, 255) && !theme.TitleDropShadow)
+                                  ? kSidebarText
+                                  : (titleFont != nullptr ? kTitleText : kSidebarText));
+        if (!usingGameTitle && titleFont != nullptr) {
+            DrawBoldText(list, titleFont, titleSize, titlePos, resolvedTitleCol, title);
+        } else {
+            DrawText(list, titleFont, titleSize, titlePos, resolvedTitleCol, title);
+        }
         if (usingGameTitle) {
             // Subtle accent underline anchors the title lettering inside the rail header.
             const float ruleW = std::min(sidebarW - railPadX * 2.4F, titleW * 0.92F);
@@ -1256,10 +1295,11 @@ void DrawMenuImpl(State& state, float width, float height) {
                      ImVec2(rowLeft, std::round(panelMin.y + (headerH - catHdrSz) * 0.50F)),
                      kSelectedText, TranslateUiCStr(catHeader.c_str(), uiLang));
     } else {
-        const char* title = TranslateUiCStr("SETTINGS", uiLang);
-        ImFont* titleFont = (fonts.Title != nullptr && FontHasAllUtf8Glyphs(fonts.Title, title))
-                                ? fonts.Title
-                                : (fonts.Body != nullptr ? fonts.Body : fonts.Title);
+        std::string resolvedTitle;
+        ImFont* titleFont = nullptr;
+        ResolveSettingsTitleHeading(fonts, true, TranslateUiCStr("SETTINGS", uiLang),
+                                    resolvedTitle, titleFont);
+        const char* title = resolvedTitle.c_str();
         const float titleSize = std::round(height * 0.048F);
         const float titleW = TextWidth(titleFont, titleSize, title);
         DrawText(list, titleFont, titleSize,
