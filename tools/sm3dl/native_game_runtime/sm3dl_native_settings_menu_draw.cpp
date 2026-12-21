@@ -114,6 +114,56 @@ void ResolveSettingsTitleHeading(const GameFonts& fonts, bool wantGameTitleFont,
     outFont = fonts.Body != nullptr ? fonts.Body : (fonts.Text != nullptr ? fonts.Text : fonts.Title);
 }
 
+bool HasAllFontGlyphs(ImFont* font, std::string_view text) noexcept {
+    if (font == nullptr || text.empty()) return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+    const auto* end = p + text.size();
+    while (p < end) {
+        uint32_t cp = 0U;
+        if (*p < 0x80U) {
+            cp = *p++;
+        } else if ((*p & 0xE0U) == 0xC0U && p + 1 < end) {
+            cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) | (static_cast<uint32_t>(p[1]) & 0x3FU);
+            p += 2;
+        } else if ((*p & 0xF0U) == 0xE0U && p + 2 < end) {
+            cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                 ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                 (static_cast<uint32_t>(p[2]) & 0x3FU);
+            p += 3;
+        } else if ((*p & 0xF8U) == 0xF0U && p + 3 < end) {
+            cp = ((static_cast<uint32_t>(p[0]) & 0x07U) << 18U) |
+                 ((static_cast<uint32_t>(p[1]) & 0x3FU) << 12U) |
+                 ((static_cast<uint32_t>(p[2]) & 0x3FU) << 6U) |
+                 (static_cast<uint32_t>(p[3]) & 0x3FU);
+            p += 4;
+        } else {
+            return false;
+        }
+        if (cp <= 0x20U) continue;
+        if (cp > 0xFFFFU || font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const char* NativeLanguageDisplayName(ImFont* font, std::string_view code, const char* fallback) noexcept {
+    const char* endonym = nullptr;
+    if (code == "en") endonym = "English";
+    else if (code == "fr") endonym = "Fran\xC3\xA7""ais";
+    else if (code == "de") endonym = "Deutsch";
+    else if (code == "it") endonym = "Italiano";
+    else if (code == "es") endonym = "Espa\xC3\xB1""ol";
+    else if (code == "nl") endonym = "Nederlands";
+    else if (code == "pt") endonym = "Portugu\xC3\xAA""s";
+    else if (code == "ru") endonym = "\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9";
+    else if (code == "ja") endonym = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
+    if (endonym != nullptr && HasAllFontGlyphs(font, endonym)) {
+        return endonym;
+    }
+    return fallback;
+}
+
 // --- Drawing ---------------------------------------------------------------
 
 float TextWidth(ImFont* font, float size, const char* text) {
@@ -1428,7 +1478,12 @@ void DrawMenuImpl(State& state, float width, float height) {
             if (const char* distTr = TranslateUiText("Close (distance)", uiLang); distTr != nullptr) {
                 chipText = distTr;
             }
-        } else if (!(row.Key == "language" && row.Current > 0)) {
+        } else if (row.Key == "language" && row.Current > 0) {
+            if (value.FileText.has_value()) {
+                chipText = NativeLanguageDisplayName(BodyFont(fonts, labelSize), *value.FileText,
+                                                     value.Name.c_str());
+            }
+        } else {
             chipText = TranslateUiCStr(value.Name.c_str(), uiLang);
         }
         bool missingTexturePack = false;
@@ -1849,8 +1904,11 @@ void DrawMenuImpl(State& state, float width, float height) {
             if (rows[selected].Current != rows[selected].Configured) {
                 note = "Restart the game to apply the new language";
             } else if (rows[selected].Current == 0) {
-                dynamicNote = "Follow Switch system language (active: " +
-                              state.ActiveBootLanguageLabel + ")";
+                const char* activeLabel = NativeLanguageDisplayName(
+                    BodyFont(fonts, noteSize), state.ActiveBootLanguageCode,
+                    state.ActiveBootLanguageLabel.c_str());
+                dynamicNote = std::string("Follow Switch system language (active: ") +
+                              activeLabel + ")";
                 note = dynamicNote.c_str();
             } else {
                 note = "Game language (applies on next launch)";
