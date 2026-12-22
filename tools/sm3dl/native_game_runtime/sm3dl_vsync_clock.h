@@ -493,13 +493,14 @@ private:
   void *mImpl = nullptr;
 };
 
-// config/pacer_vsync: on by default on Switch (absent = on with -1.25 ms
+// config/pacer_vsync: on by default on Switch (absent = on with -2.75 ms
 // pre-vsync offset so completed frames queue just before scanout instead of
-// right after, while leaving enough acquire/submit margin under GPU spikes).
+// right after, leaving >1.2 ms headroom above p99 dk_present_ms ~1.5 ms so
+// easy frames never cross VSync into 17.0-17.9 ms micro-hitches).
 // "0", "off", or "false" disables for A/B comparison. A finite number in
-// [-8.0, 16.0] (e.g. "-1.25", "0.0", "1.0") enables with that offset in
+// [-8.0, 16.0] (e.g. "-2.75", "0.0", "1.0") enables with that offset in
 // milliseconds.
-inline constexpr double kDefaultPacerVsyncOffsetMs = -1.25;
+inline constexpr double kDefaultPacerVsyncOffsetMs = -2.75;
 inline constexpr double kMinPacerVsyncOffsetMs = -8.0;
 inline constexpr double kMaxPacerVsyncOffsetMs = 16.0;
 

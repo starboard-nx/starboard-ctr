@@ -2123,7 +2123,7 @@ void NativeA32WindowSession::Setup() {
   // config/pacer_vsync: the pacer follows the display's real vsync (phase
   // and period measured from viGetDisplayVsyncEvent, or the window acquire
   // fallback) instead of the CPU's 60.000 Hz clock, preventing drift from
-  // filling the 3-image swapchain FIFO. On by default on Switch (-1.25 ms
+  // filling the 3-image swapchain FIFO. On by default on Switch (-2.75 ms
   // pre-vsync offset); write "0" or "off" to config/pacer_vsync to disable
   // for A/B, or a number in [-8.0, 16.0] (e.g. "-1.0") to tune the offset in
   // milliseconds.

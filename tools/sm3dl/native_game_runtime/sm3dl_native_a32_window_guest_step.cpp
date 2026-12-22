@@ -984,10 +984,15 @@ void NativeA32WindowSession::RunGuestRefresh(
               Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
           (native60Hz ? process.OnlySecondaryThreadsReady()
                       : process.OnlyBackgroundThreadsReady());
-      // During cold boot before preparation_done, allow full load-boost
-      // decompression even if the game already draws a splash/loading frame.
+      // During cold boot before preparation_done, or on lightweight loading
+      // screens on native 60 Hz titles (<= 16 draws, e.g. animated boot/load
+      // emblems that take < 1.5 ms on GPU), allow the full load-boost budget
+      // and block quantum so boot and area-load screens finish rapidly.
+      constexpr size_t kNative60HzLightLoadMaxDraws = 16U;
+      const bool native60HzLightLoad =
+          native60Hz && refreshTraceDraws <= kNative60HzLightLoadMaxDraws;
       const bool boostHasDraws =
-          refreshHadNativeDraws &&
+          refreshHadNativeDraws && !native60HzLightLoad &&
           (!preparationScreenStorage.has_value() || preparationScreenStorage->Done());
       // On 30 Hz titles running a normal 2-refresh pair step (33.33 ms window),
       // dark fades and light loading cards (<= 32 draws) can safely spend up to
@@ -1039,10 +1044,12 @@ void NativeA32WindowSession::RunGuestRefresh(
   };
   const auto resumeGuestForGxWorker = [&] {
     const auto resumeStart = FastClockNow();
+    constexpr size_t kNative60HzLightLoadMaxDraws = 16U;
     const bool hasDrawsNow =
-        refreshHadNativeDraws ||
-        (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending())) ||
-        !submissionQueue.PendingDraws().empty();
+        (!native60Hz || refreshTraceDraws > kNative60HzLightLoadMaxDraws) &&
+        (refreshHadNativeDraws ||
+         (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending())) ||
+         !submissionQueue.PendingDraws().empty());
     const auto resumeSecondaryDeadline =
         capSecondaryThreads ? makeSecondaryDeadline(hasDrawsNow)
                             : std::chrono::steady_clock::time_point{};
@@ -1133,9 +1140,10 @@ void NativeA32WindowSession::RunGuestRefresh(
     refreshTraceTransfers += displayTransfers.size();
     refreshTraceFills += memoryFills.size();
 #if defined(__SWITCH__)
-    // Restore normal GPU clocks before submitting a full scene after a pure
-    // dark loading screen (<= 2 clear/fade quads take < 0.5 ms even at 76.8 MHz).
-    if (loadCpuBoostApplied && refreshTraceDraws > 2U) {
+    // Restore normal GPU clocks before submitting a full scene after a dark
+    // or lightweight loading screen (<= 8 simple fade/emblem draws take
+    // <= 1.5 ms even at 76.8 MHz while keeping the CPU at 1785 MHz).
+    if (loadCpuBoostApplied && refreshTraceDraws > 8U) {
       (void)loadCpuBoost.Observe(false);
       Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
       loadCpuBoostApplied = false;
@@ -1710,10 +1718,10 @@ void NativeA32WindowSession::RunGuestRefresh(
   loadBoost.FinishRefresh(refreshBoosted, lowPriorityStillReady);
 #if defined(__SWITCH__)
   // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to
-  // 76.8 MHz (10x slower when docked), so only activate it during genuinely
-  // dark loading refreshes (<= 2 fade/clear draws), never during full scenes.
+  // 76.8 MHz (10x slower when docked), so only activate it during dark or
+  // lightweight loading cards (<= 8 simple draws), never during full scenes.
   if (const bool wanted = loadCpuBoost.ObserveRefresh(
-          refreshTraceDraws > 2U, refreshBoosted, lowPriorityStillReady,
+          refreshTraceDraws > 8U, refreshBoosted, lowPriorityStillReady,
           refreshTotalSeconds,
           loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0);
       wanted != loadCpuBoostApplied) {
