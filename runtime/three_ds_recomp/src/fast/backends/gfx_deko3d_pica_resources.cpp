@@ -2847,11 +2847,25 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
         return false;
     }
 
+    // Defer retiring the previous entry until after the replacement acquires its
+    // shared backing references so a single-user draw whose index buffer changes
+    // keeps its shared vertex backing resident without a redundant re-upload.
+    std::optional<GeometryGpuEntry> previousEntry;
     if (gpuIt != mGeometryGpu.end()) {
         InvalidateGeometryL1Entry(draw.GeometryIdentity);
-        RetireGeometryEntry(gpuIt->second);
+        previousEntry = std::move(gpuIt->second);
         mGeometryGpu.erase(gpuIt);
     }
+    struct RetirePreviousGuard {
+        PicaResources* Self;
+        std::optional<GeometryGpuEntry>* Entry;
+        ~RetirePreviousGuard() {
+            if (Entry->has_value()) {
+                Self->RetireGeometryEntry(**Entry);
+                Entry->reset();
+            }
+        }
+    } retirePrevious{this, &previousEntry};
 
     const auto payloadBytes = static_cast<uint32_t>(prepared.PayloadBytes);
     GeometryGpuEntry entry;
@@ -2896,6 +2910,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
         if (b.BackingVersion == 0U || b.BackingBytes.empty() ||
             b.BackingBytes.size() > 0x7FFFFFFFULL ||
             b.Binding >= kPicaConstantVertexBinding ||
+            (b.BackingByteOffset & 3U) != 0U ||
             static_cast<uint64_t>(b.BackingByteOffset) + b.Bytes.size() > b.BackingBytes.size()) {
             continue;
         }

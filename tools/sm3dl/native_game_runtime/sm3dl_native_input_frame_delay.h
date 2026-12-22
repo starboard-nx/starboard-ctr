@@ -17,8 +17,8 @@
 //
 // Stage 2 (closed-loop cross-boundary):
 //   When the render thread and GPU have proven spare headroom inside frame K
-//   (TailFence signaled before swap, zero deadline misses, PacerWaitMs >= 2.0
-//   ms, and GpuWallSlackMs >= 2.0 ms across a full window), Stage 2 adds up to
+//   (TailFence signaled before swap, zero deadline misses, PacerWaitMs >= 1.0
+//   ms, and GpuWallSlackMs >= 1.0 ms across a full window), Stage 2 adds up to
 //   +6.0 ms (minus 2.5 ms render margin, total capped at 16.0 ms) so handoff
 //   intentionally crosses D_{K-1} and trims input-to-photon latency further.
 //   SingleNonStep never uses Stage 2 so interpolated in-between frames keep
@@ -157,6 +157,7 @@ class InputFrameDelay {
             // Proportional step-down: clamp every entry in the sliding window
             // to <= slack and cool Stage 2 so Stage 1 steps back smoothly
             // without oscillating to 0.0 ms.
+            if (state.Cooldown > 0U) --state.Cooldown;
             state.RenderCooldown = kRenderCooldownPasses;
             state.RenderCount = 0U;
             for (size_t index = 0U; index < state.Count; ++index) {
