@@ -74,7 +74,13 @@ class CachedRomFsCtrFile final : public NativeA32CtrFile {
             return true;
         }
         bool opened = false;
-        if (!mBacking->Read(offset, destination.first(toRead), &opened)) {
+        if (!mBacking->ReadWithSink(
+                offset, toRead,
+                [&](size_t dstOffset, std::span<const uint8_t> chunk) {
+                    std::memcpy(destination.data() + dstOffset, chunk.data(), chunk.size());
+                    return true;
+                },
+                &opened, nullptr, nullptr, /*skipSyncReadAhead=*/true)) {
             return false;
         }
         if (returnedSize != nullptr) {
@@ -94,6 +100,20 @@ class CachedRomFsCtrFile final : public NativeA32CtrFile {
     bool Resize(uint64_t) override { return false; }
 
     uint64_t Size() const noexcept override { return mSize; }
+
+    bool NeedsAsyncWarm(uint64_t offset, size_t size,
+                        size_t minAsyncBytes) const override {
+        return mBacking && size >= minAsyncBytes && mBacking->NeedsWarm(offset, size);
+    }
+
+    bool WarmRange(uint64_t offset, size_t size) override {
+        return mBacking && mBacking->Warm(offset, size);
+    }
+
+    bool PlanPostReadPrefetch(uint64_t readEnd, uint64_t& outOffset,
+                              size_t& outSize) const override {
+        return mBacking && mBacking->PlanSequentialPrefetch(readEnd, outOffset, outSize);
+    }
 
   private:
     std::shared_ptr<CtrRomFsBlockCache> mBacking;
@@ -140,24 +160,56 @@ void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
     auto& memory = read.Process->Memory();
     const auto start = RuntimeProfileClock::now();
     bool targetWriteFailed = false;
-    const bool success = read.Backing->ReadWithSink(
-        read.BackingOffset, read.Requested,
-        [&](size_t dstOffset, std::span<const uint8_t> chunk) {
-            return memory.WriteBytes(read.Address + static_cast<uint32_t>(dstOffset), chunk);
-        },
-        nullptr, &targetWriteFailed);
-    if (success && mConfig.AsyncBackgroundFileReads && read.Requested != 0U) {
-        uint64_t prefetchOffset = 0U;
-        size_t prefetchSize = 0U;
-        if (read.Backing->PlanSequentialPrefetch(
-                read.BackingOffset + read.Requested, prefetchOffset, prefetchSize)) {
-            if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
-            mRomFsWarmWorker->SubmitPrefetch(read.Backing, prefetchOffset, prefetchSize);
+    bool success = false;
+    uint32_t returned = 0U;
+    if (read.FileBackend != nullptr) {
+        std::array<uint8_t, 4096> stackReadBuf{};
+        std::vector<uint8_t> heapReadBuf;
+        std::span<uint8_t> readStorage;
+        if (read.Requested <= stackReadBuf.size()) {
+            readStorage = std::span<uint8_t>(stackReadBuf.data(), read.Requested);
+        } else {
+            heapReadBuf.resize(read.Requested);
+            readStorage = heapReadBuf;
+        }
+        success = read.FileBackend->Read(read.BackingOffset, readStorage, &returned) &&
+                  returned <= read.Requested;
+        if (success && returned != 0U &&
+            !memory.WriteBytes(read.Address, std::span<const uint8_t>(readStorage.data(), returned))) {
+            targetWriteFailed = true;
+            success = false;
+        }
+        if (success && mConfig.AsyncBackgroundFileReads && returned != 0U) {
+            uint64_t prefetchOffset = 0U;
+            size_t prefetchSize = 0U;
+            if (read.FileBackend->PlanPostReadPrefetch(
+                    read.BackingOffset + returned, prefetchOffset, prefetchSize)) {
+                if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                mRomFsWarmWorker->SubmitBackendPrefetch(
+                    read.FileBackend, prefetchOffset, prefetchSize);
+            }
+        }
+    } else {
+        success = read.Backing->ReadWithSink(
+            read.BackingOffset, read.Requested,
+            [&](size_t dstOffset, std::span<const uint8_t> chunk) {
+                return memory.WriteBytes(read.Address + static_cast<uint32_t>(dstOffset), chunk);
+            },
+            nullptr, &targetWriteFailed);
+        returned = success ? read.Requested : 0U;
+        if (success && mConfig.AsyncBackgroundFileReads && read.Requested != 0U) {
+            uint64_t prefetchOffset = 0U;
+            size_t prefetchSize = 0U;
+            if (read.Backing->PlanSequentialPrefetch(
+                    read.BackingOffset + read.Requested, prefetchOffset, prefetchSize)) {
+                if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                mRomFsWarmWorker->SubmitPrefetch(read.Backing, prefetchOffset, prefetchSize);
+            }
         }
     }
     auto& hitchReads = GetHitchFileReadCounters();
     hitchReads.Calls.fetch_add(1U, std::memory_order_relaxed);
-    hitchReads.Bytes.fetch_add(success ? read.Requested : 0U, std::memory_order_relaxed);
+    hitchReads.Bytes.fetch_add(success ? returned : 0U, std::memory_order_relaxed);
     hitchReads.Nanoseconds.fetch_add(RuntimeProfileElapsedNanoseconds(start),
                                      std::memory_order_relaxed);
     if (!success) {
@@ -168,7 +220,7 @@ void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
             read.FileOffset, read.Length));
     } else if (memory.Write32(read.CommandBuffer, kFileReadResponse) &&
                memory.Write32(read.CommandBuffer + 4U, kResultSuccess) &&
-               memory.Write32(read.CommandBuffer + 8U, read.Requested) &&
+               memory.Write32(read.CommandBuffer + 8U, returned) &&
                memory.Write32(read.CommandBuffer + 12U, read.Descriptor) &&
                memory.Write32(read.CommandBuffer + 16U, read.Address)) {
         state->r[0] = kResultSuccess;
@@ -535,40 +587,68 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
         uint32_t returned = 0U;
         bool success = false;
         bool targetWriteFailed = false;
-        // A large read of data that is still on the card, by a thread other
-        // than the main one: the worker reads it and only this thread waits
-        // (NativeA32CtrHostConfig::AsyncBackgroundFileReads). The reply is
-        // written by CompleteParkedFileRead; nothing of the guest changes
-        // here.
+        // A large read of data that is still on the card (or a cold lazy virtual
+        // RomFS synthesis), by a thread other than the main one: the worker warms
+        // it and only this thread waits (NativeA32CtrHostConfig::AsyncBackgroundFileReads).
+        // The reply is written by CompleteParkedFileRead; nothing of the guest
+        // changes here.
         if (mConfig.AsyncBackgroundFileReads && context.CanPark && context.ThreadId != 0U &&
-            romfs && !exefs && !file.FileBackend &&
-            requested >= mConfig.AsyncBackgroundFileReadMinimumBytes) {
-            if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
-            if (file.RomFsBacking->NeedsWarm(file.FileOffset + offset, requested)) {
-                if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
-                ParkedFileRead parked;
-                parked.Process = &context.Process;
-                parked.ThreadId = context.ThreadId;
-                parked.Backing = file.RomFsBacking;
-                parked.Job = mRomFsWarmWorker->Submit(file.RomFsBacking,
-                                                      file.FileOffset + offset, requested);
-                parked.BackingOffset = file.FileOffset + offset;
-                parked.FileOffset = offset;
-                parked.Requested = requested;
-                parked.Length = length;
-                parked.CommandBuffer = commandBuffer;
-                parked.Descriptor = descriptor;
-                parked.Address = address;
-                parked.SessionType = sessionType;
-                // The dispatcher lets a thread wait only for a request with a
-                // handled event of its own (not whatever came before it).
-                auto parkedEvent = event;
-                parkedEvent.Name += ":Read:parked";
-                parkedEvent.Handled = true;
-                mSvcEvents.push_back(std::move(parkedEvent));
-                parked.Event = std::move(event);
-                mParkedFileReads.push_back(std::move(parked));
-                return {NativeA32HostAction::Wait};
+            romfs && !exefs && requested != 0U) {
+            if (file.FileBackend != nullptr) {
+                if (file.FileBackend->NeedsAsyncWarm(
+                        file.FileOffset + offset, requested,
+                        mConfig.AsyncBackgroundFileReadMinimumBytes)) {
+                    if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                    ParkedFileRead parked;
+                    parked.Process = &context.Process;
+                    parked.ThreadId = context.ThreadId;
+                    parked.FileBackend = file.FileBackend;
+                    parked.Job = mRomFsWarmWorker->SubmitBackend(
+                        file.FileBackend, file.FileOffset + offset, requested);
+                    parked.BackingOffset = file.FileOffset + offset;
+                    parked.FileOffset = offset;
+                    parked.Requested = requested;
+                    parked.Length = length;
+                    parked.CommandBuffer = commandBuffer;
+                    parked.Descriptor = descriptor;
+                    parked.Address = address;
+                    parked.SessionType = sessionType;
+                    auto parkedEvent = event;
+                    parkedEvent.Name += ":Read:parked";
+                    parkedEvent.Handled = true;
+                    mSvcEvents.push_back(std::move(parkedEvent));
+                    parked.Event = std::move(event);
+                    mParkedFileReads.push_back(std::move(parked));
+                    return {NativeA32HostAction::Wait};
+                }
+            } else if (requested >= mConfig.AsyncBackgroundFileReadMinimumBytes) {
+                if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
+                if (file.RomFsBacking->NeedsWarm(file.FileOffset + offset, requested)) {
+                    if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                    ParkedFileRead parked;
+                    parked.Process = &context.Process;
+                    parked.ThreadId = context.ThreadId;
+                    parked.Backing = file.RomFsBacking;
+                    parked.Job = mRomFsWarmWorker->Submit(file.RomFsBacking,
+                                                          file.FileOffset + offset, requested);
+                    parked.BackingOffset = file.FileOffset + offset;
+                    parked.FileOffset = offset;
+                    parked.Requested = requested;
+                    parked.Length = length;
+                    parked.CommandBuffer = commandBuffer;
+                    parked.Descriptor = descriptor;
+                    parked.Address = address;
+                    parked.SessionType = sessionType;
+                    // The dispatcher lets a thread wait only for a request with a
+                    // handled event of its own (not whatever came before it).
+                    auto parkedEvent = event;
+                    parkedEvent.Name += ":Read:parked";
+                    parkedEvent.Handled = true;
+                    mSvcEvents.push_back(std::move(parkedEvent));
+                    parked.Event = std::move(event);
+                    mParkedFileReads.push_back(std::move(parked));
+                    return {NativeA32HostAction::Wait};
+                }
             }
         }
         const auto start = romfs ? RuntimeProfileClock::now() : RuntimeProfileClock::time_point{};
@@ -626,6 +706,16 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             if (file.FileBackend) {
                 success = file.FileBackend->Read(file.FileOffset + offset, readStorage, &returned) &&
                           returned <= requested;
+                if (success && romfs && mConfig.AsyncBackgroundFileReads && returned != 0U) {
+                    uint64_t prefetchOffset = 0U;
+                    size_t prefetchSize = 0U;
+                    if (file.FileBackend->PlanPostReadPrefetch(
+                            file.FileOffset + offset + returned, prefetchOffset, prefetchSize)) {
+                        if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                        mRomFsWarmWorker->SubmitBackendPrefetch(
+                            file.FileBackend, prefetchOffset, prefetchSize);
+                    }
+                }
             } else {
                 syncDiskRead = true;
                 std::ifstream stream(diskPath(), std::ios::binary);

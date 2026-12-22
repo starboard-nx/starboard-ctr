@@ -1125,6 +1125,115 @@ void TestBaseRomFsUsesCachedCoalescedBacking() {
             "Repeated base RomFS reads through CtrLayeredRomFs bypassed the block cache");
 }
 
+void TestLazyVirtualRomFsAsyncWarmAndCache() {
+    TempDirGuard tmp("lazy_async_warm");
+    const auto bigBase = MakePattern(192U * 1024U + 13U, 0x3AU);
+    const auto origTarget = MakePattern(128U, 0x11U);
+
+    SyntheticRomFsBuilder builder;
+    builder.AddFile("Assets/big_base.bin", bigBase);
+    builder.AddFile("Archive/area.szs", origTarget);
+    const auto romfsPath = tmp.Path / "base_lazy.romfs";
+    WriteBytes(romfsPath, builder.Build(/*wrapIvfc=*/true));
+
+    static std::atomic<int> gGenCalls{0};
+    gGenCalls.store(0);
+    static const auto kExpectedLazy = MakePattern(4096U, 0x7CU);
+
+    auto blockCache = std::make_shared<Sm3dlNativeGame::CtrRomFsBlockCache>(romfsPath);
+    Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts;
+    opts.BaseRomFsPath = romfsPath;
+    opts.BaseRomFsFile = Sm3dlNativeGame::WrapCtrRomFsBackingFile(blockCache);
+    opts.BuildVirtualFiles = [](const StarboardCtr::TitleRomFsReader& reader,
+                                std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles) {
+        uint64_t baseOff = 0U;
+        uint64_t baseSz = 0U;
+        Require(reader.LocateFile(reader.Context, "/Archive/area.szs", &baseOff, &baseSz) &&
+                    baseSz == 128U,
+                "Virtual RomFS builder locates base file");
+        StarboardCtr::TitleVirtualRomFsFile vf;
+        vf.Path = "/Archive/area.szs";
+        vf.VirtualSize = kExpectedLazy.size();
+        vf.LazyGenerator = [](const StarboardCtr::TitleRomFsReadRangeFn&,
+                              std::vector<uint8_t>& out) -> bool {
+            gGenCalls.fetch_add(1);
+            out = kExpectedLazy;
+            return true;
+        };
+        outFiles.push_back(std::move(vf));
+    };
+
+    std::string err;
+    auto layered = Sm3dlNativeGame::CtrLayeredRomFs::Build(opts, {}, &err);
+    Require(layered != nullptr && err.empty(), "Build layered RomFS with lazy virtual file");
+
+    // Locate the virtual extents for Archive/area.szs and Assets/big_base.bin via Level-3 metadata.
+    Level3RomFsVerifier verifier(*layered);
+    // Find exact virtual offsets from the Level-3 file table.
+    const uint64_t metaSize = layered->MetadataSize();
+    std::vector<uint8_t> hdr(0x28U);
+    uint32_t hdrGot = 0U;
+    Require(layered->Read(0U, hdr, &hdrGot) && hdrGot == hdr.size(), "Read Level-3 header");
+    const uint32_t fileMetaOff = Le32(hdr, 28U);
+    const uint32_t fileMetaLen = Le32(hdr, 32U);
+    const uint32_t fileDataOff = Le32(hdr, 36U);
+    Require(fileDataOff == metaSize, "FileDataOffset equals MetadataSize");
+
+    std::vector<uint8_t> fileMeta(fileMetaLen);
+    uint32_t fmGot = 0U;
+    Require(layered->Read(fileMetaOff, fileMeta, &fmGot) && fmGot == fileMetaLen,
+            "Read file metadata table");
+    uint64_t lazyVirtOff = 0U;
+    uint64_t bigBaseVirtOff = 0U;
+    size_t pos = 0U;
+    while (pos + 32U <= fileMeta.size()) {
+        const uint64_t dataRel = Le64(fileMeta, pos + 8U);
+        const uint64_t dataSz = Le64(fileMeta, pos + 16U);
+        const uint32_t nameBytes = Le32(fileMeta, pos + 28U);
+        std::string asciiName;
+        for (uint32_t i = 0U; i < nameBytes; i += 2U) {
+            asciiName.push_back(static_cast<char>(fileMeta[pos + 32U + i]));
+        }
+        if (asciiName == "area.szs" && dataSz == kExpectedLazy.size()) {
+            lazyVirtOff = fileDataOff + dataRel;
+        } else if (asciiName == "big_base.bin" && dataSz == bigBase.size()) {
+            bigBaseVirtOff = fileDataOff + dataRel;
+        }
+        pos += (32U + nameBytes + 3U) & ~size_t{3U};
+    }
+    Require(lazyVirtOff != 0U && bigBaseVirtOff != 0U,
+            "Located virtual offsets for lazy and base extents");
+
+    // 1. Cold lazy extent must request async warming EVEN for a tiny 16-byte header peek.
+    Require(layered->NeedsAsyncWarm(lazyVirtOff, 16U, 65536U),
+            "Cold lazy extent must request async warm even below minAsyncBytes");
+    Require(gGenCalls.load() == 0, "NeedsAsyncWarm must not run lazy generator");
+
+    // 2. WarmRange materializes and caches the lazy file off the game thread.
+    Require(layered->WarmRange(lazyVirtOff, 16U), "WarmRange on lazy extent succeeds");
+    Require(gGenCalls.load() == 1, "WarmRange invokes lazy generator once");
+    Require(!layered->NeedsAsyncWarm(lazyVirtOff, kExpectedLazy.size(), 65536U),
+            "Warm lazy extent no longer needs async warm");
+
+    // 3. Subsequent Read serves exact bytes directly from cache without re-generating.
+    const auto gotLazy = verifier.ReadVerified("Archive/area.szs");
+    Require(gotLazy.has_value() && *gotLazy == kExpectedLazy,
+            "Cached lazy virtual file bytes match");
+    Require(gGenCalls.load() == 1, "Hot Read must not re-invoke lazy generator");
+
+    // 4. Cold large base RomFS extent delegates async warm to CtrRomFsBlockCache.
+    Require(!layered->NeedsAsyncWarm(bigBaseVirtOff, 16U, 65536U),
+            "Small base RomFS read below minAsyncBytes stays synchronous");
+    Require(layered->NeedsAsyncWarm(bigBaseVirtOff, 128U * 1024U, 65536U),
+            "Large cold base RomFS read requests async warm");
+    Require(layered->WarmRange(bigBaseVirtOff, 128U * 1024U),
+            "WarmRange warms underlying base RomFS block cache");
+    Require(!layered->NeedsAsyncWarm(bigBaseVirtOff, 128U * 1024U, 65536U),
+            "Warmed base RomFS range no longer needs async warm");
+    const auto gotBase = verifier.ReadVerified("Assets/big_base.bin");
+    Require(gotBase.has_value() && *gotBase == bigBase, "Warmed base RomFS bytes match");
+}
+
 } // namespace
 
 int main() {
@@ -1136,6 +1245,7 @@ int main() {
     TestDeleteOnlyModDoesNotBypass();
     TestChainedPatchesAcrossModsAndBadConfig();
     TestBaseRomFsUsesCachedCoalescedBacking();
+    TestLazyVirtualRomFsAsyncWarmAndCache();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "ctr_layered_romfs_tests: %d failure(s)\n", gFailures);

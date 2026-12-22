@@ -242,6 +242,22 @@ class NativeA32CtrFile {
                        uint32_t* writtenSize) = 0;
     virtual bool Resize(uint64_t size) = 0;
     virtual uint64_t Size() const noexcept = 0;
+
+    // Optional async warming hooks for read-only layered/lazy backends so
+    // background guest loader threads park on the host warm worker instead of
+    // blocking the cooperative A32 game thread.
+    virtual bool NeedsAsyncWarm(uint64_t /*offset*/, size_t /*size*/,
+                                size_t /*minAsyncBytes*/) const {
+        return false;
+    }
+    virtual bool WarmRange(uint64_t /*offset*/, size_t /*size*/) {
+        return true;
+    }
+    virtual bool PlanPostReadPrefetch(uint64_t /*readEnd*/,
+                                      uint64_t& /*outOffset*/,
+                                      size_t& /*outSize*/) const {
+        return false;
+    }
 };
 
 class NativeA32CtrFilesystem {
@@ -531,6 +547,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         NativeA32Process* Process = nullptr;
         uint32_t ThreadId = 0U;
         std::shared_ptr<RomFsBackingFile> Backing;
+        std::shared_ptr<NativeA32CtrFile> FileBackend;
         std::shared_ptr<CtrRomFsWarmJob> Job;
         uint64_t BackingOffset = 0U;
         uint64_t FileOffset = 0U;

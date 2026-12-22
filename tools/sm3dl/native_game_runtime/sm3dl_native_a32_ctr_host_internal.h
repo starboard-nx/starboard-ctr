@@ -1469,6 +1469,7 @@ struct CtrRomFsBlockCache {
 // One job of the warm worker: fill a range of a backing file's cache.
 struct CtrRomFsWarmJob {
     std::shared_ptr<CtrRomFsBlockCache> Cache;
+    std::shared_ptr<NativeA32CtrFile> FileBackend;
     uint64_t Offset = 0U;
     size_t Size = 0U;
     std::atomic<bool> Done{false};
@@ -1497,6 +1498,23 @@ class CtrRomFsWarmWorker {
                                             uint64_t offset, size_t size) {
         auto job = std::make_shared<CtrRomFsWarmJob>();
         job->Cache = std::move(cache);
+        job->Offset = offset;
+        job->Size = size;
+        {
+            std::scoped_lock lock(mMutex);
+            mJobs.push_back(job);
+            if (!mThread.joinable()) {
+                mThread = std::thread([this] { Loop(); });
+            }
+        }
+        mWake.notify_all();
+        return job;
+    }
+
+    std::shared_ptr<CtrRomFsWarmJob> SubmitBackend(std::shared_ptr<NativeA32CtrFile> backend,
+                                                   uint64_t offset, size_t size) {
+        auto job = std::make_shared<CtrRomFsWarmJob>();
+        job->FileBackend = std::move(backend);
         job->Offset = offset;
         job->Size = size;
         {
@@ -1539,6 +1557,34 @@ class CtrRomFsWarmWorker {
         mWake.notify_all();
     }
 
+    void SubmitBackendPrefetch(std::shared_ptr<NativeA32CtrFile> backend,
+                               uint64_t offset, size_t size) {
+        if (!backend || size == 0U) {
+            return;
+        }
+        constexpr size_t kMaxQueuedPrefetches = 4U;
+        {
+            std::scoped_lock lock(mMutex);
+            if (mPrefetchJobs.size() >= kMaxQueuedPrefetches) {
+                return;
+            }
+            for (const auto& existing : mPrefetchJobs) {
+                if (existing->FileBackend == backend && existing->Offset == offset) {
+                    return;
+                }
+            }
+            auto job = std::make_shared<CtrRomFsWarmJob>();
+            job->FileBackend = std::move(backend);
+            job->Offset = offset;
+            job->Size = size;
+            mPrefetchJobs.push_back(std::move(job));
+            if (!mThread.joinable()) {
+                mThread = std::thread([this] { Loop(); });
+            }
+        }
+        mWake.notify_all();
+    }
+
     // Returns once no job is queued or running.
     void Drain() {
         std::unique_lock lock(mMutex);
@@ -1568,7 +1614,11 @@ class CtrRomFsWarmWorker {
             mBusy = true;
             lock.unlock();
             const auto start = std::chrono::steady_clock::now();
-            static_cast<void>(job->Cache->Warm(job->Offset, job->Size));
+            if (job->FileBackend != nullptr) {
+                static_cast<void>(job->FileBackend->WarmRange(job->Offset, job->Size));
+            } else if (job->Cache != nullptr) {
+                static_cast<void>(job->Cache->Warm(job->Offset, job->Size));
+            }
             auto& counters = GetHitchFileReadCounters();
             counters.BackgroundCalls.fetch_add(1U, std::memory_order_relaxed);
             counters.BackgroundNanoseconds.fetch_add(
