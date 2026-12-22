@@ -1154,7 +1154,7 @@ void RunNativeFrameRateTests() {
         }
 
         // Universal mid-bucket steady pacing (PlanSteadyPacedRefreshes):
-        // Covers Native60Hz titles (ALBW), 30 FPS mode, early_frame_slot, and desktop 60/30 Hz.
+        // Covers native 60 Hz titles, 30 FPS mode, early_frame_slot, and desktop 60/30 Hz.
         {
             // 1. Native 60 Hz across 10,000 frames on a 59.94 Hz docked TV:
             //    0 due=0 repeats and 0 due=2 superseded frames.
