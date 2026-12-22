@@ -6375,6 +6375,55 @@ int main() {
         Require(memory.Write8(0x10000001, gspInterruptCount),
                 "cannot restore GSP interrupt count after zero-length DMA test");
     }
+    // Large (> 4 KiB) disjoint FCRAM <-> VRAM RequestDma zero-copy fast path
+    // must transfer bytes accurately in both directions and advance generation.
+    {
+        constexpr uint32_t kLargeDmaSize = 8192U;
+        constexpr uint32_t kFcramSrc = 0x14080000U;
+        constexpr uint32_t kFcramDst = 0x14082000U;
+        constexpr uint32_t kVramBuf = 0x1F000000U;
+        if (!memory.IsMapped(kFcramSrc, kLargeDmaSize * 2U)) {
+            Require(memory.MapRegion({"fcram_dma_test", kFcramSrc, kLargeDmaSize * 2U, true, false}),
+                    "cannot map test FCRAM region for large GSP DMA");
+        }
+        if (!memory.IsMapped(kVramBuf, kLargeDmaSize)) {
+            Require(memory.MapRegion({"vram_dma_test", kVramBuf, kLargeDmaSize, true, false}),
+                    "cannot map test VRAM region for large GSP DMA");
+        }
+        std::vector<uint8_t> pattern(kLargeDmaSize);
+        for (size_t i = 0; i < pattern.size(); ++i) {
+            pattern[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+        }
+        std::vector<uint8_t> roundTrip(kLargeDmaSize, 0U);
+        const auto runLargeDma = [&](uint32_t src, uint32_t dst) {
+            Require(memory.Write32(gspCommandQueue, 0x00000100) &&
+                        memory.Write32(gspCommand, 0x01000100) &&
+                        memory.Write32(gspCommand + 4U, src) &&
+                        memory.Write32(gspCommand + 8U, dst) &&
+                        memory.Write32(gspCommand + 12U, kLargeDmaSize) &&
+                        memory.Write32(0x1FF82080, 0x000C0000),
+                    "cannot prepare large FCRAM<->VRAM GSP DMA command");
+            state.r[0] = gspSession;
+            Require(host.HandleSvc(0x32, state, memory, context).Action ==
+                        NativeA32HostAction::Resume,
+                    "large FCRAM<->VRAM GSP DMA did not resume");
+        };
+        Require(memory.WriteBytes(kFcramSrc, pattern) &&
+                    memory.Fill(kVramBuf, kLargeDmaSize, 0U) &&
+                    memory.Fill(kFcramDst, kLargeDmaSize, 0U),
+                "cannot seed large GSP DMA buffers");
+        const auto genBeforeVram = memory.RangeWriteGeneration(kVramBuf, kLargeDmaSize);
+        runLargeDma(kFcramSrc, kVramBuf);
+        const auto genAfterVram = memory.RangeWriteGeneration(kVramBuf, kLargeDmaSize);
+        runLargeDma(kVramBuf, kFcramDst);
+        Require(genBeforeVram.has_value() && genAfterVram.has_value() &&
+                    *genAfterVram != *genBeforeVram &&
+                    memory.ReadBytes(kFcramDst, roundTrip) &&
+                    roundTrip == pattern,
+                "large FCRAM<->VRAM zero-copy GSP DMA corrupted data or missed range stamp");
+        Require(memory.Write8(0x10000001, gspInterruptCount),
+                "cannot restore GSP interrupt count after large FCRAM<->VRAM DMA test");
+    }
 
     // GX worker (sm3dl_native_pica_gx_worker.h), host side. A memory fill is
     // queued; its guest memory is written at once, in the guest's order; its

@@ -1122,6 +1122,26 @@ void RunNativeFrameRateTests() {
                 }
             }
 
+            // Heavy single step refresh (1.0 + 15.0 = 16.0 ms total, but step
+            // refresh alone is 15.0 ms >= 14.5 ms) must proactively enter Pair
+            // mode after 2 consecutive steps before hitting the 16.67 ms window,
+            // while balanced medium steps (3.0 + 12.0 = 15.0 ms) stay Single.
+            Sm3dlNativeGame::NativePairCadenceController borderCtrl;
+            (void)borderCtrl.DecidePairPass(true, 1U, false, 0U, false, 3.0);
+            if (borderCtrl.DecidePairPass(true, 1U, true, 1U, true, 12.0) || borderCtrl.InPairMode() ||
+                borderCtrl.SlowStreak() != 0U) {
+                throw std::runtime_error("15.0 ms medium step must stay in single mode with zero slow streak");
+            }
+            (void)borderCtrl.DecidePairPass(true, 1U, false, 0U, false, 1.0);
+            if (borderCtrl.DecidePairPass(true, 1U, true, 1U, true, 15.0) || borderCtrl.InPairMode() ||
+                borderCtrl.SlowStreak() != 1U) {
+                throw std::runtime_error("first 15.0 ms step refresh should increment slow streak to 1");
+            }
+            (void)borderCtrl.DecidePairPass(true, 1U, false, 0U, false, 1.0);
+            if (!borderCtrl.DecidePairPass(true, 1U, true, 1U, true, 15.0) || !borderCtrl.InPairMode()) {
+                throw std::runtime_error("second 15.0 ms step refresh must proactively enter pair mode");
+            }
+
             // Loading stretch (2+ consecutive non-step refreshes) must clear slow accumulator.
             Sm3dlNativeGame::NativePairCadenceController loadCtrl;
             (void)loadCtrl.DecidePairPass(true, 1U, false, 0U, false, 4.0);

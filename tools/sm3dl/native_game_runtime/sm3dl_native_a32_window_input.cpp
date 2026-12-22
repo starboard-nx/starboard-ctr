@@ -458,15 +458,48 @@ void ObserveSwitchActiveNpadForRumble() noexcept {
   }
 }
 
+struct SwitchNpadDirectSticks {
+  bool Valid = false;
+  int16_t LeftX = 0;
+  int16_t LeftY = 0;
+  int16_t RightX = 0;
+  int16_t RightY = 0;
+};
+
+struct SwitchNpadFifoSample {
+  Sm3dlNativeGame::FifoEdgeExtractResult Edges{};
+  SwitchNpadDirectSticks Sticks{};
+};
+
 struct SwitchNpadFifoReader {
   Sm3dlNativeGame::FifoEdgeCursor HandheldCursor{};
   Sm3dlNativeGame::FifoEdgeCursor No1Cursor{};
   u32 LastNo1StyleKind = 0U;
+  SwitchNpadDirectSticks LastSticks{};
 
   void Reset() noexcept {
     HandheldCursor.Reset();
     No1Cursor.Reset();
     LastNo1StyleKind = 0U;
+    LastSticks = {};
+  }
+
+  template <typename NpadState>
+  static SwitchNpadDirectSticks ExtractUprightSticks(
+      const NpadState *states, size_t count, u32 connectedMask) noexcept {
+    if (count == 0U || (states[0].attributes & connectedMask) == 0U) {
+      return {};
+    }
+    const auto clampAxis = [](s32 v) noexcept -> int16_t {
+      return static_cast<int16_t>(std::clamp<s32>(v, -32767, 32767));
+    };
+    SwitchNpadDirectSticks out{};
+    out.Valid = true;
+    out.LeftX = clampAxis(states[0].analog_stick_l.x);
+    out.LeftY = clampAxis(states[0].analog_stick_l.y);
+    out.RightX = clampAxis(states[0].analog_stick_r.x);
+    out.RightY = clampAxis(states[0].analog_stick_r.y);
+    return out;
   }
 
   template <typename NpadState>
@@ -500,7 +533,7 @@ struct SwitchNpadFifoReader {
         cursor, true);
   }
 
-  Sm3dlNativeGame::FifoEdgeExtractResult Sample() noexcept {
+  SwitchNpadFifoSample SampleWithSticks() noexcept {
     constexpr u32 kConnectedMask = static_cast<u32>(HidNpadAttribute_IsConnected);
     constexpr u32 kJoyDualConnectedMask =
         static_cast<u32>(HidNpadAttribute_IsConnected) |
@@ -508,15 +541,18 @@ struct SwitchNpadFifoReader {
         static_cast<u32>(HidNpadAttribute_IsRightConnected);
 
     Sm3dlNativeGame::FifoEdgeExtractResult hhRes{};
+    SwitchNpadDirectSticks hhSticks{};
     if ((hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld) != 0U) {
       std::array<HidNpadHandheldState, 16> hh{};
       const size_t n = hidGetNpadStatesHandheld(HidNpadIdType_Handheld, hh.data(), hh.size());
       hhRes = ExtractStates(hh.data(), n, kConnectedMask, HandheldCursor);
+      hhSticks = ExtractUprightSticks(hh.data(), n, kConnectedMask);
     } else {
       HandheldCursor.Reset();
     }
 
     Sm3dlNativeGame::FifoEdgeExtractResult no1Res{};
+    SwitchNpadDirectSticks no1Sticks{};
     const u32 no1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
     u32 no1Kind = 0U;
     if ((no1Style & HidNpadStyleTag_NpadFullKey) != 0U) {
@@ -536,28 +572,63 @@ struct SwitchNpadFifoReader {
       std::array<HidNpadFullKeyState, 16> fk{};
       const size_t n = hidGetNpadStatesFullKey(HidNpadIdType_No1, fk.data(), fk.size());
       no1Res = ExtractStates(fk.data(), n, kConnectedMask, No1Cursor);
+      no1Sticks = ExtractUprightSticks(fk.data(), n, kConnectedMask);
     } else if (no1Kind == HidNpadStyleTag_NpadJoyDual) {
       std::array<HidNpadJoyDualState, 16> jd{};
       const size_t n = hidGetNpadStatesJoyDual(HidNpadIdType_No1, jd.data(), jd.size());
       no1Res = ExtractStates(jd.data(), n, kJoyDualConnectedMask, No1Cursor);
+      no1Sticks = ExtractUprightSticks(jd.data(), n, kJoyDualConnectedMask);
     } else if (no1Kind == HidNpadStyleTag_NpadJoyLeft) {
       std::array<HidNpadJoyLeftState, 16> jl{};
       const size_t n = hidGetNpadStatesJoyLeft(HidNpadIdType_No1, jl.data(), jl.size());
       no1Res = ExtractStates(jl.data(), n, kConnectedMask, No1Cursor);
+      // Single sideways Joy-Con uses rotated stick mapping in SDL2; keep Valid = false.
     } else if (no1Kind == HidNpadStyleTag_NpadJoyRight) {
       std::array<HidNpadJoyRightState, 16> jr{};
       const size_t n = hidGetNpadStatesJoyRight(HidNpadIdType_No1, jr.data(), jr.size());
       no1Res = ExtractStates(jr.data(), n, kConnectedMask, No1Cursor);
     }
 
+    SwitchNpadFifoSample out{};
+    if (no1Sticks.Valid && !hhSticks.Valid) {
+      out.Sticks = no1Sticks;
+    } else if (hhSticks.Valid && !no1Sticks.Valid) {
+      out.Sticks = hhSticks;
+    } else if (hhSticks.Valid && no1Sticks.Valid) {
+      const auto stickMag = [](const SwitchNpadDirectSticks &s) noexcept -> int32_t {
+        return std::abs(static_cast<int32_t>(s.LeftX)) +
+               std::abs(static_cast<int32_t>(s.LeftY)) +
+               std::abs(static_cast<int32_t>(s.RightX)) +
+               std::abs(static_cast<int32_t>(s.RightY));
+      };
+      const int32_t hhMag = stickMag(hhSticks);
+      const int32_t no1Mag = stickMag(no1Sticks);
+      if (no1Mag > hhMag + 2000) {
+        out.Sticks = no1Sticks;
+      } else if (hhMag > no1Mag + 2000) {
+        out.Sticks = hhSticks;
+      } else {
+        const int activeNpad =
+            gLastActiveSwitchNpadForSixAxis.load(std::memory_order_relaxed);
+        const bool preferHandheld =
+            (activeNpad == 1) ||
+            (activeNpad == 0 &&
+             appletGetOperationMode() == AppletOperationMode_Handheld);
+        out.Sticks = preferHandheld ? hhSticks : no1Sticks;
+      }
+    }
+    LastSticks = out.Sticks;
+
     if (no1Res.HasSamples && !hhRes.HasSamples) {
-      return no1Res;
+      out.Edges = no1Res;
+      return out;
     }
     if (hhRes.HasSamples && !no1Res.HasSamples) {
-      return hhRes;
+      out.Edges = hhRes;
+      return out;
     }
     if (!hhRes.HasSamples && !no1Res.HasSamples) {
-      return {};
+      return out;
     }
     Sm3dlNativeGame::FifoEdgeExtractResult merged{};
     merged.HasSamples = true;
@@ -584,7 +655,12 @@ struct SwitchNpadFifoReader {
         merged.SubFrameSamples[i] = primary.SubFrameSamples[i] | otherLatest;
       }
     }
-    return merged;
+    out.Edges = merged;
+    return out;
+  }
+
+  Sm3dlNativeGame::FifoEdgeExtractResult Sample() noexcept {
+    return SampleWithSticks().Edges;
   }
 };
 
@@ -1841,13 +1917,11 @@ bool RefreshLivePadButtonsForHid(
   if (!config.ControllerEnabled) {
     return false;
   }
-  if (DirectPollEnabled()) {
-    SDL_GameControllerUpdate();
-  }
   uint32_t freshPadGamepadMask = 0U;
   uint32_t freshRisingGamepad = 0U;
   uint32_t freshFallingGamepad = 0U;
   bool gotPadState = false;
+  bool needsSdlPoll = true;
   uint32_t savestateShortcutGamepadMask = 0U;
   if (Sm3dlNativeGame::SettingsMenuRuntime::SuppressesSavestateShortcutButtons()) {
 #if defined(__SWITCH__)
@@ -1867,28 +1941,41 @@ bool RefreshLivePadButtonsForHid(
     }
   }
 #if defined(__SWITCH__)
-  const auto switchFifo = SwitchNpadFifo().Sample();
-  if (switchFifo.HasSamples) {
-    gotPadState = true;
-    freshPadGamepadMask = switchFifo.LatestButtons & ~savestateShortcutGamepadMask;
-    freshRisingGamepad = switchFifo.RisingEdges & ~savestateShortcutGamepadMask;
-    freshFallingGamepad = switchFifo.FallingEdges & ~savestateShortcutGamepadMask;
-    if (switchFifo.SubFrameCount > 0U) {
-      for (size_t i = 0U; i < switchFifo.SubFrameCount; ++i) {
-        const uint32_t subHid =
-            (MapGamepadMaskToCtrHidButtons(
-                 switchFifo.SubFrameSamples[i] & ~savestateShortcutGamepadMask, config) &
-             eligibleMask) |
-            edgeRuntime.LastNonPadButtons;
-        if (edgeRuntime.SubFrameCount < edgeRuntime.SubFrameButtons.size()) {
-          edgeRuntime.SubFrameButtons[edgeRuntime.SubFrameCount++] = subHid;
-        } else {
-          edgeRuntime.SubFrameButtons[edgeRuntime.SubFrameButtons.size() - 1U] = subHid;
+  // Read Horizon's 200 Hz Npad shared-memory ring directly (lock-free, zero
+  // SDL joystick_lock contention with the render thread's SDL_PumpEvents) for
+  // Player 1 on Handheld / Pro Controller / Dual Joy-Con. Fall back to SDL2
+  // only for sideways single Joy-Con, non-slot-0 Player 1, or opt-in tap latch.
+  if (pollingState.CachedSdlInstanceId <= 0) {
+    const auto switchSample = SwitchNpadFifo().SampleWithSticks();
+    const auto &switchFifo = switchSample.Edges;
+    if (switchFifo.HasSamples) {
+      gotPadState = true;
+      freshPadGamepadMask = switchFifo.LatestButtons & ~savestateShortcutGamepadMask;
+      freshRisingGamepad = switchFifo.RisingEdges & ~savestateShortcutGamepadMask;
+      freshFallingGamepad = switchFifo.FallingEdges & ~savestateShortcutGamepadMask;
+      if (switchFifo.SubFrameCount > 0U) {
+        for (size_t i = 0U; i < switchFifo.SubFrameCount; ++i) {
+          const uint32_t subHid =
+              (MapGamepadMaskToCtrHidButtons(
+                   switchFifo.SubFrameSamples[i] & ~savestateShortcutGamepadMask, config) &
+               eligibleMask) |
+              edgeRuntime.LastNonPadButtons;
+          if (edgeRuntime.SubFrameCount < edgeRuntime.SubFrameButtons.size()) {
+            edgeRuntime.SubFrameButtons[edgeRuntime.SubFrameCount++] = subHid;
+          } else {
+            edgeRuntime.SubFrameButtons[edgeRuntime.SubFrameButtons.size() - 1U] = subHid;
+          }
         }
+      }
+      if (switchSample.Sticks.Valid && !ControllerTapLatchEnabled()) {
+        needsSdlPoll = false;
       }
     }
   }
 #endif
+  if (needsSdlPoll && DirectPollEnabled()) {
+    SDL_GameControllerUpdate();
+  }
   if (!gotPadState) {
     SDL_GameController *pad = pollingState.CachedSdlController;
     if (pad == nullptr || SDL_GameControllerGetAttached(pad) != SDL_TRUE) {
@@ -1947,24 +2034,41 @@ void RefreshLivePadSticksForHid(
     return;
   }
   const auto &config = pollingState.CachedEffectiveConfig;
-  SDL_GameController *pad = pollingState.CachedSdlController;
-  if (!config.ControllerEnabled || pad == nullptr ||
-      SDL_GameControllerGetAttached(pad) != SDL_TRUE) {
+  if (!config.ControllerEnabled) {
     return;
   }
-  const auto invertAxis = [](int16_t value) noexcept {
-    return static_cast<int16_t>(
-        std::clamp(-static_cast<int32_t>(value), -32767, 32767));
-  };
   Sm3dlNativeGame::NativeControlHostInputState stickHost{};
-  stickHost.LeftStickX =
-      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
-  stickHost.LeftStickY = invertAxis(
-      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
-  stickHost.RightStickX =
-      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
-  stickHost.RightStickY = invertAxis(
-      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
+  bool gotDirectSticks = false;
+#if defined(__SWITCH__)
+  if (pollingState.CachedSdlInstanceId <= 0) {
+    const auto directSticks = SwitchNpadFifo().LastSticks;
+    if (directSticks.Valid) {
+      stickHost.LeftStickX = directSticks.LeftX;
+      stickHost.LeftStickY = directSticks.LeftY;
+      stickHost.RightStickX = directSticks.RightX;
+      stickHost.RightStickY = directSticks.RightY;
+      gotDirectSticks = true;
+    }
+  }
+#endif
+  if (!gotDirectSticks) {
+    SDL_GameController *pad = pollingState.CachedSdlController;
+    if (pad == nullptr || SDL_GameControllerGetAttached(pad) != SDL_TRUE) {
+      return;
+    }
+    const auto invertAxis = [](int16_t value) noexcept {
+      return static_cast<int16_t>(
+          std::clamp(-static_cast<int32_t>(value), -32767, 32767));
+    };
+    stickHost.LeftStickX =
+        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
+    stickHost.LeftStickY = invertAxis(
+        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
+    stickHost.RightStickX =
+        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
+    stickHost.RightStickY = invertAxis(
+        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
+  }
   auto rightStickCopy = pollingState.RightStickProfile;
   const auto stickFrame = MapNativeControlInput(
       config, stickHost, aimTransform, &rightStickCopy, false, nullptr);

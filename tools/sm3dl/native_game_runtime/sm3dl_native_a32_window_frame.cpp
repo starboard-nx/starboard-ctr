@@ -1407,8 +1407,9 @@ bool NativeA32WindowSession::RunFrame() {
   if (delayEligible &&
       (inputFrameDelayConfigured != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kFrameDelay))) {
     plannedStage1DelayMs = inputFrameDelay.Stage1DelayMs(predictedDelayBucket);
-    plannedStage2DelayMs = inputFrameDelay.CrossBoundaryDelayMs(predictedDelayBucket);
     const double plannedTotalDelayMs = inputFrameDelay.DelayMs(predictedDelayBucket);
+    plannedStage2DelayMs =
+        std::max(0.0, plannedTotalDelayMs - plannedStage1DelayMs);
     // Subtract any cross-boundary offset this pass already inherited past D_{K-2}
     // so Stage 2 holds constant phase relative to the VSync grid with zero drift.
     const double targetSleepMs =

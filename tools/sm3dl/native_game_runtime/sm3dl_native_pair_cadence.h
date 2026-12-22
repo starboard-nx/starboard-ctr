@@ -31,6 +31,7 @@ public:
     static constexpr double kDefaultFastStepMs = 13.5;
     static constexpr uint32_t kDefaultFastStreakToExit = 15U;
     static constexpr double kDefaultSlowStepMs = 16.5;
+    static constexpr double kDefaultSlowSingleRefreshMs = 14.5;
     static constexpr uint32_t kDefaultSlowStreakToEnter = 2U;
     static constexpr double kMidBucketPhase = 0.5;
     static constexpr double kCatchUpThreshold = 1.85;
@@ -45,6 +46,7 @@ public:
         double FastStepMs = kDefaultFastStepMs;
         uint32_t FastStreakToExit = kDefaultFastStreakToExit;
         double SlowStepMs = kDefaultSlowStepMs;
+        double SlowSingleRefreshMs = kDefaultSlowSingleRefreshMs;
         uint32_t SlowStreakToEnter = kDefaultSlowStreakToEnter;
     };
 
@@ -170,9 +172,10 @@ public:
                 guestRefreshesRun == 1U && hostFrameCompletedStep &&
                 stepsCompletedThisPass == 1U && lastRefreshCompletedStep) {
                 if (hadPendingNonStep) {
-                    const double wholeStepMs =
-                        pendingNonStepMs + std::max(0.0, passStepWorkMs);
-                    if (wholeStepMs >= mConfig.SlowStepMs) {
+                    const double stepRefreshMs = std::max(0.0, passStepWorkMs);
+                    const double wholeStepMs = pendingNonStepMs + stepRefreshMs;
+                    if (wholeStepMs >= mConfig.SlowStepMs ||
+                        stepRefreshMs >= mConfig.SlowSingleRefreshMs) {
                         ++mSlowStreak;
                         if (mSlowStreak >= mConfig.SlowStreakToEnter) {
                             mInPairMode = true;

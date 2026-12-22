@@ -100,19 +100,33 @@ bool NativeA32CtrHostServices::FinishGspCommandPacket(
         } else if (!memory.IsMapped(source, size) ||
                    !memory.IsWritable(destination, size)) {
             submitted = false;
-        } else if (size <= 4096U) {
-            std::array<uint8_t, 4096U> stackBytes;
-            const std::span<uint8_t> dmaBytes(stackBytes.data(), size);
-            submitted =
-                memory.ReadBytes(source, dmaBytes) &&
-                memory.WriteBytes(destination, dmaBytes);
         } else {
-            mGspDmaScratch.resize(size);
-            submitted =
-                memory.ReadBytes(source, mGspDmaScratch) &&
-                memory.WriteBytes(destination, mGspDmaScratch);
-            if (mGspDmaScratch.capacity() > 262144U) {
-                std::vector<uint8_t>().swap(mGspDmaScratch);
+            const bool disjointFcramVram =
+                (source < 0x1F000000U &&
+                 static_cast<uint64_t>(source) + size <= 0x1F000000ULL &&
+                 destination >= 0x1F000000U) ||
+                (destination < 0x1F000000U &&
+                 static_cast<uint64_t>(destination) + size <= 0x1F000000ULL &&
+                 source >= 0x1F000000U);
+            const auto directSrc =
+                disjointFcramVram ? memory.SynchronousReadView(source, size)
+                                  : std::span<const uint8_t>{};
+            if (directSrc.size() == size) {
+                submitted = memory.WriteBytes(destination, directSrc);
+            } else if (size <= 4096U) {
+                std::array<uint8_t, 4096U> stackBytes;
+                const std::span<uint8_t> dmaBytes(stackBytes.data(), size);
+                submitted =
+                    memory.ReadBytes(source, dmaBytes) &&
+                    memory.WriteBytes(destination, dmaBytes);
+            } else {
+                mGspDmaScratch.resize(size);
+                submitted =
+                    memory.ReadBytes(source, mGspDmaScratch) &&
+                    memory.WriteBytes(destination, mGspDmaScratch);
+                if (mGspDmaScratch.capacity() > 262144U) {
+                    std::vector<uint8_t>().swap(mGspDmaScratch);
+                }
             }
         }
         if (submitted) {
