@@ -650,24 +650,27 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
                            cachedNode->second.ContentVersion);
     return true;
   }
+  uint32_t resolvedGuestAddr = 0U;
+  bool hasResolvedGuestAddr = false;
   std::optional<uint64_t> sourceWriteGeneration;
   if (byteCount > 0U && !mMemory.HasPhysicalAliases()) {
     if (cachedNode != nullptr && cachedNode->second.HasCachedGuestAddress) {
-      sourceWriteGeneration = mMemory.RangeWriteGenerationGuest(
-          cachedNode->second.CachedGuestAddress, byteCount);
-    } else {
-      uint32_t guestAddr = 0U;
-      if (mMemory.TranslateSingleGuest(physicalAddress, byteCount, guestAddr)) {
-        if (cachedNode != nullptr) {
-          cachedNode->second.CachedGuestAddress = guestAddr;
-          cachedNode->second.HasCachedGuestAddress = true;
-        }
-        sourceWriteGeneration =
-            mMemory.RangeWriteGenerationGuest(guestAddr, byteCount);
-      } else {
-        sourceWriteGeneration =
-            mMemory.RangeWriteGeneration(physicalAddress, byteCount);
+      resolvedGuestAddr = cachedNode->second.CachedGuestAddress;
+      hasResolvedGuestAddr = true;
+      sourceWriteGeneration =
+          mMemory.RangeWriteGenerationGuest(resolvedGuestAddr, byteCount);
+    } else if (mMemory.TranslateSingleGuest(physicalAddress, byteCount,
+                                            resolvedGuestAddr)) {
+      hasResolvedGuestAddr = true;
+      if (cachedNode != nullptr) {
+        cachedNode->second.CachedGuestAddress = resolvedGuestAddr;
+        cachedNode->second.HasCachedGuestAddress = true;
       }
+      sourceWriteGeneration =
+          mMemory.RangeWriteGenerationGuest(resolvedGuestAddr, byteCount);
+    } else {
+      sourceWriteGeneration =
+          mMemory.RangeWriteGeneration(physicalAddress, byteCount);
     }
   } else {
     sourceWriteGeneration = SnapshotWriteGeneration(physicalAddress, byteCount);
@@ -693,7 +696,16 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
     return true;
   }
 
-  const auto source = mMemory.View(physicalAddress, byteCount);
+  std::optional<std::span<const uint8_t>> source;
+  if (hasResolvedGuestAddr && byteCount > 0U && mMemory.HasNativeMemory() &&
+      !mMemory.HasPhysicalAliases()) {
+    const auto span = mMemory.ViewGuest(resolvedGuestAddr, byteCount);
+    if (span.size() == byteCount) {
+      source = span;
+    }
+  } else {
+    source = mMemory.View(physicalAddress, byteCount);
+  }
   if (!source.has_value()) {
     SetError(error, kind == Sm3dlPicaResourceKind::IndexBuffer
                         ? "PICA index buffer is outside mapped guest memory"
@@ -764,10 +776,15 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
     entry.ContentVersion = mNextGeometryContentVersion++;
     entry.SourceWriteGeneration = sourceWriteGeneration.value_or(0U);
     entry.LastVerifiedGlobalCert = 0U;
-    uint32_t guestAddr = 0U;
-    if (mMemory.TranslateSingleGuest(physicalAddress, byteCount, guestAddr)) {
-      entry.CachedGuestAddress = guestAddr;
+    if (hasResolvedGuestAddr) {
+      entry.CachedGuestAddress = resolvedGuestAddr;
       entry.HasCachedGuestAddress = true;
+    } else {
+      uint32_t guestAddr = 0U;
+      if (mMemory.TranslateSingleGuest(physicalAddress, byteCount, guestAddr)) {
+        entry.CachedGuestAddress = guestAddr;
+        entry.HasCachedGuestAddress = true;
+      }
     }
     if (mNextGeometryContentVersion == 0U) {
       mNextGeometryContentVersion = 1U;
@@ -1247,6 +1264,11 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
         const size_t l1Set = TextureSnapshotKeyHash{}(key) & l1SetMask;
         TextureSnapshotCacheMap::value_type* cachedNode = nullptr;
         bool lookedUpCache = false;
+        uint32_t resolvedGuestAddr = 0U;
+        bool hasResolvedGuestAddr = false;
+        std::optional<uint64_t> cachedWriteGen;
+        bool hasCachedWriteGen = false;
+        size_t cachedWriteGenBytes = 0U;
         if (mMemory.HasNativeMemory()) {
             cachedNode = mTextureSnapshotL1.Find(l1Set, key);
             if (cachedNode == nullptr) {
@@ -1273,33 +1295,36 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                         std::optional<uint64_t> sourceWriteGeneration;
                         if (!mMemory.HasPhysicalAliases()) {
                             if (cachedNode->second.HasCachedGuestAddress) {
+                                resolvedGuestAddr =
+                                    cachedNode->second.CachedGuestAddress;
+                                hasResolvedGuestAddr = true;
                                 sourceWriteGeneration =
                                     mMemory.RangeWriteGenerationGuest(
-                                        cachedNode->second.CachedGuestAddress,
-                                        cachedByteCount);
+                                        resolvedGuestAddr, cachedByteCount);
+                            } else if (mMemory.TranslateSingleGuest(
+                                           texture.PhysicalAddress,
+                                           cachedByteCount,
+                                           resolvedGuestAddr)) {
+                                hasResolvedGuestAddr = true;
+                                cachedNode->second.CachedGuestAddress =
+                                    resolvedGuestAddr;
+                                cachedNode->second.HasCachedGuestAddress = true;
+                                sourceWriteGeneration =
+                                    mMemory.RangeWriteGenerationGuest(
+                                        resolvedGuestAddr, cachedByteCount);
                             } else {
-                                uint32_t guestAddr = 0U;
-                                if (mMemory.TranslateSingleGuest(
+                                sourceWriteGeneration =
+                                    mMemory.RangeWriteGeneration(
                                         texture.PhysicalAddress,
-                                        cachedByteCount, guestAddr)) {
-                                    cachedNode->second.CachedGuestAddress =
-                                        guestAddr;
-                                    cachedNode->second.HasCachedGuestAddress =
-                                        true;
-                                    sourceWriteGeneration =
-                                        mMemory.RangeWriteGenerationGuest(
-                                            guestAddr, cachedByteCount);
-                                } else {
-                                    sourceWriteGeneration =
-                                        mMemory.RangeWriteGeneration(
-                                            texture.PhysicalAddress,
-                                            cachedByteCount);
-                                }
+                                        cachedByteCount);
                             }
                         } else {
                             sourceWriteGeneration = SnapshotWriteGeneration(
                                 texture.PhysicalAddress, cachedByteCount);
                         }
+                        cachedWriteGen = sourceWriteGeneration;
+                        hasCachedWriteGen = true;
+                        cachedWriteGenBytes = cachedByteCount;
                         if (sourceWriteGeneration.has_value() &&
                             cachedNode->second.SourceWriteGeneration ==
                                 *sourceWriteGeneration) {
@@ -1396,11 +1421,30 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
         }
         const uint64_t globalCertAfter =
             (*byteCount > 0U && drawGlobalCert != 0U) ? drawGlobalCert : 0U;
-        const auto sourceWriteGeneration =
-            (*byteCount > 0U && !mMemory.HasPhysicalAliases())
-                ? mMemory.RangeWriteGeneration(resource.PhysicalAddress,
-                                               *byteCount)
-                : SnapshotWriteGeneration(resource.PhysicalAddress, *byteCount);
+        if (hasCachedWriteGen && cachedWriteGenBytes != *byteCount) {
+            hasCachedWriteGen = false;
+            hasResolvedGuestAddr = false;
+        }
+        std::optional<uint64_t> sourceWriteGeneration;
+        if (hasCachedWriteGen) {
+            sourceWriteGeneration = cachedWriteGen;
+        } else if (*byteCount > 0U && !mMemory.HasPhysicalAliases()) {
+            if (!hasResolvedGuestAddr &&
+                mMemory.TranslateSingleGuest(resource.PhysicalAddress,
+                                             *byteCount, resolvedGuestAddr)) {
+                hasResolvedGuestAddr = true;
+            }
+            if (hasResolvedGuestAddr) {
+                sourceWriteGeneration = mMemory.RangeWriteGenerationGuest(
+                    resolvedGuestAddr, *byteCount);
+            } else {
+                sourceWriteGeneration = mMemory.RangeWriteGeneration(
+                    resource.PhysicalAddress, *byteCount);
+            }
+        } else {
+            sourceWriteGeneration =
+                SnapshotWriteGeneration(resource.PhysicalAddress, *byteCount);
+        }
         if (!lookedUpCache) {
             cachedNode = mTextureSnapshotL1.Find(l1Set, key);
             if (cachedNode == nullptr) {
@@ -1432,8 +1476,16 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
             submission.Resources.push_back(std::move(resource));
             continue;
         }
-        const auto source =
-            mMemory.View(resource.PhysicalAddress, *byteCount);
+        std::optional<std::span<const uint8_t>> source;
+        if (hasResolvedGuestAddr && *byteCount > 0U &&
+            mMemory.HasNativeMemory() && !mMemory.HasPhysicalAliases()) {
+            const auto span = mMemory.ViewGuest(resolvedGuestAddr, *byteCount);
+            if (span.size() == *byteCount) {
+                source = span;
+            }
+        } else {
+            source = mMemory.View(resource.PhysicalAddress, *byteCount);
+        }
         if (!source.has_value()) {
             // Texels outside mapped guest memory read as Azahar's null
             // surface too: the unit is drawn as disabled instead of failing
@@ -1549,11 +1601,16 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
             certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
         }
         if (!cachedNode->second.HasCachedGuestAddress) {
-            uint32_t guestAddr = 0U;
-            if (mMemory.TranslateSingleGuest(resource.PhysicalAddress,
-                                             *byteCount, guestAddr)) {
-                cachedNode->second.CachedGuestAddress = guestAddr;
+            if (hasResolvedGuestAddr) {
+                cachedNode->second.CachedGuestAddress = resolvedGuestAddr;
                 cachedNode->second.HasCachedGuestAddress = true;
+            } else {
+                uint32_t guestAddr = 0U;
+                if (mMemory.TranslateSingleGuest(resource.PhysicalAddress,
+                                                 *byteCount, guestAddr)) {
+                    cachedNode->second.CachedGuestAddress = guestAddr;
+                    cachedNode->second.HasCachedGuestAddress = true;
+                }
             }
         }
         resource.SharedBytes = cachedNode->second.ResolvedBytes;
