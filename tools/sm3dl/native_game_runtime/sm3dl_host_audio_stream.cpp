@@ -1,5 +1,6 @@
 #include "sm3dl_host_audio_stream.h"
 #include "sm3dl_switch_threads.h"
+#include "starboard_ui_sfx.h"
 
 #include <algorithm>
 #include <array>
@@ -20,7 +21,9 @@ namespace {
 std::atomic<int32_t> gTargetFramesOverride{0};
 std::atomic<int32_t> gDefaultTargetFrames{0};
 std::atomic<int32_t> gVolumePercent{100};
+std::atomic<int32_t> gSfxVolumePercent{100};
 std::atomic<bool> gMenuPaused{false};
+std::atomic<bool> gAudioSuspended{false};
 
 int16_t RoundToS16(float value) {
     const long rounded = std::lrintf(value);
@@ -383,11 +386,21 @@ HostAudioStream::HostAudioStream(Options options, Sink sink)
         mResampler.emplace(mOptions.InputRate, mOptions.OutputRate);
     }
     if (mOptions.Thread) {
+        StarboardCtr::SetUiSfxWakeCallback(this, [this]() {
+            {
+                std::lock_guard<std::mutex> lock(mInputMutex);
+                mSfxWakePending = true;
+            }
+            mWake.notify_one();
+        });
         mWorker = std::thread([this]() { WorkerMain(); });
     }
 }
 
 HostAudioStream::~HostAudioStream() {
+    if (mOptions.Thread) {
+        StarboardCtr::ClearUiSfxWakeCallback(this);
+    }
     {
         std::lock_guard<std::mutex> lock(mInputMutex);
         mStop = true;
@@ -431,6 +444,7 @@ void HostAudioStream::Flush() {
     mSlowGame = false;
     mMenuFadeProgress = mMenuPausedActive ? 0.0F : 1.0F;
     mMenuFadeOutDone = mMenuPausedActive;
+    StarboardCtr::ClearUiSfx();
     {
         std::lock_guard<std::mutex> stats(mStatsMutex);
         mLastQueuedAfter = -1;
@@ -553,7 +567,11 @@ void HostAudioStream::Pump() {
     }
     const int32_t queued = mSink.Buffered ? std::max<int32_t>(mSink.Buffered(), 0) : 0;
     const double target = static_cast<double>(TargetFrames());
-    const bool menuPaused = HostAudioMenuPaused();
+    const bool suspended = HostAudioSuspended();
+    if (suspended) {
+        StarboardCtr::ClearUiSfx();
+    }
+    const bool menuPaused = HostAudioMenuPaused() || suspended;
     if (menuPaused && !mMenuPausedActive) {
         mMenuPausedActive = true;
         mMenuFadeOutDone = (!mPrimed && mWork.empty() && mStretcher.PendingFrames() == 0U) ||
@@ -569,11 +587,34 @@ void HostAudioStream::Pump() {
         mSpeedWindowFrames = 0;
         mSpeedEstimate = 1.0;
         mSlowGame = false;
+        if (mOptions.KeepAliveOnMenuPause && queued >= CriticalFrames()) {
+            mPrimed = true;
+        }
     }
     if (mMenuPausedActive) {
         if (mMenuFadeOutDone) {
+            if (!suspended && mOptions.KeepAliveOnMenuPause && mSink.Play) {
+                const int32_t pauseFloor =
+                    std::max<int32_t>(CriticalFrames() + mOptions.DeviceFrames,
+                                      mOptions.DeviceFrames * 2);
+                const int32_t maxChunk = std::max<int32_t>(TargetFrames(), pauseFloor);
+                size_t emitFrames = 0U;
+                if (queued == 0 && StarboardCtr::HasActiveUiSfx()) {
+                    emitFrames = static_cast<size_t>(maxChunk);
+                } else if (queued < pauseFloor) {
+                    const int32_t minChunk = std::max<int32_t>(mOptions.DeviceFrames / 2, 128);
+                    emitFrames = static_cast<size_t>(
+                        std::clamp<int32_t>(pauseFloor - queued, minChunk, maxChunk));
+                }
+                if (emitFrames > 0U) {
+                    mPauseUiBuffer.assign(emitFrames * 2U, int16_t{0});
+                    StarboardCtr::MixUiSfx(mPauseUiBuffer.data(), emitFrames, mOptions.OutputRate,
+                                           HostAudioVolumePercent(), HostAudioSfxVolumePercent());
+                    mSink.Play(mPauseUiBuffer.data(), mPauseUiBuffer.size());
+                }
+            }
             std::lock_guard<std::mutex> stats(mStatsMutex);
-            mLastQueuedAfter = queued;
+            mLastQueuedAfter = mSink.Buffered ? std::max<int32_t>(mSink.Buffered(), 0) : queued;
             return;
         }
         const auto emitPaused = [&](std::vector<int16_t>& stretched) {
@@ -589,6 +630,10 @@ void HostAudioStream::Pump() {
             if (!output->empty() && mSink.Play) {
                 ApplyMenuFade(output->data(), output->size(), false);
                 ScaleHostAudioSamples(output->data(), output->size(), HostAudioVolumePercent());
+                if (!suspended) {
+                    StarboardCtr::MixUiSfx(output->data(), output->size() / 2U, mOptions.OutputRate,
+                                           HostAudioVolumePercent(), HostAudioSfxVolumePercent());
+                }
                 mSink.Play(output->data(), output->size());
             }
         };
@@ -678,6 +723,8 @@ void HostAudioStream::Pump() {
                 ApplyMenuFade(output->data(), output->size(), true);
             }
             ScaleHostAudioSamples(output->data(), output->size(), HostAudioVolumePercent());
+            StarboardCtr::MixUiSfx(output->data(), output->size() / 2U, mOptions.OutputRate,
+                                   HostAudioVolumePercent(), HostAudioSfxVolumePercent());
             mSink.Play(output->data(), output->size());
         }
     }
@@ -791,7 +838,9 @@ void HostAudioStream::WorkerMain() {
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(mInputMutex);
-            mWake.wait_for(lock, poll, [this]() { return mStop || !mInput.empty(); });
+            mWake.wait_for(lock, poll,
+                           [this]() { return mStop || !mInput.empty() || mSfxWakePending; });
+            mSfxWakePending = false;
             if (mStop) {
                 break;
             }
@@ -820,12 +869,31 @@ int32_t HostAudioVolumePercent() noexcept {
     return gVolumePercent.load(std::memory_order_relaxed);
 }
 
+void SetHostAudioSfxVolumePercent(int32_t percent) noexcept {
+    gSfxVolumePercent.store(std::clamp<int32_t>(percent, 0, 100), std::memory_order_relaxed);
+}
+
+int32_t HostAudioSfxVolumePercent() noexcept {
+    return gSfxVolumePercent.load(std::memory_order_relaxed);
+}
+
 void SetHostAudioMenuPaused(bool paused) noexcept {
     gMenuPaused.store(paused, std::memory_order_relaxed);
 }
 
 bool HostAudioMenuPaused() noexcept {
     return gMenuPaused.load(std::memory_order_relaxed);
+}
+
+void SetHostAudioSuspended(bool suspended) noexcept {
+    gAudioSuspended.store(suspended, std::memory_order_relaxed);
+    if (suspended) {
+        StarboardCtr::ClearUiSfx();
+    }
+}
+
+bool HostAudioSuspended() noexcept {
+    return gAudioSuspended.load(std::memory_order_relaxed);
 }
 
 void ScaleHostAudioSamples(int16_t* samples, size_t count, int32_t volumePercent) noexcept {

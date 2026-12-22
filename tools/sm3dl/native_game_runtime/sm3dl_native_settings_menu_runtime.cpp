@@ -14,6 +14,7 @@
 #include "starboard_hd_rumble.h"
 #include "starboard_runtime_toggles.h"
 #include "starboard_ui_i18n.h"
+#include "starboard_ui_sfx.h"
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -1615,9 +1616,11 @@ std::vector<Row> MakeRows() {
         placements.push_back({"camera_zoom", "Camera", "Adjust how far back the camera sits"});
         placements.push_back({"invert_camera", "Camera", "Flip the right-stick camera axes"});
     }
-    placements.push_back({"motion_controls", "Camera", "Use motion controls for aiming"});
-    placements.push_back({"gyro_sensitivity", "Camera", "Adjust motion aiming speed"});
-    placements.push_back({"invert_gyro", "Camera", "Flip the motion aiming axes"});
+    if (titleHooks.ShowMotionSettings) {
+        placements.push_back({"motion_controls", "Camera", "Use motion controls for aiming"});
+        placements.push_back({"gyro_sensitivity", "Camera", "Adjust motion aiming speed"});
+        placements.push_back({"invert_gyro", "Camera", "Flip the motion aiming axes"});
+    }
     pushTitleRowsForCategory("Camera");
 
     // --- Audio ---
@@ -2718,6 +2721,7 @@ void Apply(State& state, const Change& change) {
     }
     if (row.Key == "audio_sfx_volume") {
         SetDspSfxVolumePercent(row.Current * 10);
+        SetHostAudioSfxVolumePercent(row.Current * 10);
     }
     if (row.Key == "audio_target_frames") {
         SetHostAudioTargetFramesOverride(row.Current == 0   ? 4800
@@ -3076,6 +3080,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
     if (const Row* row = state.TheMenu.Find("audio_sfx_volume")) {
         SetDspSfxVolumePercent(row->Current * 10);
+        SetHostAudioSfxVolumePercent(row->Current * 10);
     }
     // Without this a saved "off" showed as off in the menu while the hints
     // were drawn until the row was turned twice.
@@ -3303,6 +3308,9 @@ bool Sample(Buttons buttons) {
                     nextSel = entryCount - 1;
                 }
             }
+            if (nextSel != state.MiiPickerSelected) {
+                StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
+            }
             state.MiiPickerSelected = nextSel;
         } else if (aEdge && entryCount > 0) {
             const size_t idx = static_cast<size_t>(std::clamp(state.MiiPickerSelected, 0, entryCount - 1));
@@ -3315,6 +3323,7 @@ bool Sample(Buttons buttons) {
             state.PendingMiiPickerResult = MiiPickerResult{false, entry.Cfsd};
             state.MiiPickerOpen = false;
             state.CloseWaitButtonRelease = true;
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
             StarboardCtr::HdRumble::TriggerPreset(
                 StarboardCtr::HdRumblePreset::SettingsConfirm, 0.80F, 0.80F, true);
             state.LogLines.push_back("mii_picker=select_" + entry.DisplayName);
@@ -3323,6 +3332,7 @@ bool Sample(Buttons buttons) {
             if (state.MiiEditorPendingFrames == 0 && !state.MiiEditorRequested) {
                 state.MiiEditorPendingFrames = 2;
                 state.MiiPickerWaitRelease = true;
+                StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
                 state.LogLines.push_back("mii_picker=edit_miis");
             }
 #endif
@@ -3330,6 +3340,7 @@ bool Sample(Buttons buttons) {
             state.PendingMiiPickerResult = MiiPickerResult{true, {}};
             state.MiiPickerOpen = false;
             state.CloseWaitButtonRelease = true;
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cancel);
             state.LogLines.push_back("mii_picker=cancel");
         }
         return true;
@@ -3345,9 +3356,11 @@ bool Sample(Buttons buttons) {
     if (wasOpen && state.ConfirmModal.Open()) {
         const auto action = state.ConfirmModal.Update(buttons);
         if (action == ConfirmModalState::Action::Cancelled) {
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cancel);
             state.ConfirmModal.Close();
             state.ConfirmWaitRelease = true;
         } else if (action == ConfirmModalState::Action::Confirmed) {
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
             const ConfirmKind kind = state.ConfirmModal.Kind;
             const size_t targetRow = state.ConfirmModal.TargetRowIndex;
             const int targetSlot = state.ConfirmModal.TargetSlotIndex;
@@ -3495,10 +3508,13 @@ bool Sample(Buttons buttons) {
         if (upEdge && !downEdge) {
             state.CopyQuickModalCursor =
                 (state.CopyQuickModalCursor <= 1) ? (kSavestateSlotCount - 1) : (state.CopyQuickModalCursor - 1);
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
         } else if (downEdge && !upEdge) {
             state.CopyQuickModalCursor =
                 (state.CopyQuickModalCursor >= kSavestateSlotCount - 1) ? 1 : (state.CopyQuickModalCursor + 1);
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
         } else if (aEdge) {
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
             const int targetSlot = std::clamp(state.CopyQuickModalCursor, 1, kSavestateSlotCount - 1);
             state.CopyQuickModalOpen = false;
             state.ConfirmWaitRelease = true;
@@ -3512,6 +3528,7 @@ bool Sample(Buttons buttons) {
                 (void)CopyQuickSavestateToSlot(state, targetSlot);
             }
         } else if (bEdge || buttons.Key) {
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cancel);
             state.CopyQuickModalOpen = false;
             state.ConfirmWaitRelease = true;
         }
@@ -3893,12 +3910,30 @@ bool Sample(Buttons buttons) {
         state.PrevMenuY = buttons.Y;
         state.PrevMenuR = buttons.R;
     }
+    const size_t prevCategory = state.TheMenu.ActiveCategory();
+    const bool prevSidebarFocused = state.TheMenu.SidebarFocused();
+    const size_t prevSelected = state.TheMenu.Selected();
     if (const auto change = state.TheMenu.Update(buttons, std::min(seconds, 0.25)); change.has_value()) {
         // The menu must never end the game: a failure is logged and ignored.
         try {
             Apply(state, *change);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "SM3DL_SETTINGS_MENU change failed: %s\n", error.what());
+        }
+        // Trigger SFX after Apply() so Volume / Sound effects sliders audition
+        // immediately at their newly selected level.
+        const bool isSlider = change->RowIndex < state.TheMenu.Rows().size() &&
+                              state.TheMenu.Rows()[change->RowIndex].IsSlider;
+        StarboardCtr::TriggerUiSfx(isSlider ? StarboardCtr::UiSfxEvent::Tick
+                                            : StarboardCtr::UiSfxEvent::Confirm);
+    } else if (wasOpen && state.TheMenu.Open()) {
+        if (state.TheMenu.ActiveCategory() != prevCategory) {
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Tab);
+        } else if (state.TheMenu.SidebarFocused() != prevSidebarFocused) {
+            StarboardCtr::TriggerUiSfx(prevSidebarFocused ? StarboardCtr::UiSfxEvent::Confirm
+                                                          : StarboardCtr::UiSfxEvent::Cancel);
+        } else if (state.TheMenu.Selected() != prevSelected) {
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
         }
     }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
@@ -3939,6 +3974,8 @@ bool Sample(Buttons buttons) {
 #endif
     if (wasOpen != state.TheMenu.Open()) {
         state.LogLines.push_back(std::string("open=") + (state.TheMenu.Open() ? "1" : "0"));
+        StarboardCtr::TriggerUiSfx(state.TheMenu.Open() ? StarboardCtr::UiSfxEvent::Open
+                                                        : StarboardCtr::UiSfxEvent::Close);
         if (state.TheMenu.Open()) {
             SyncControlRowsFromRuntime(state);
             RefreshSavestateSlotCache(state);

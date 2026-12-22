@@ -329,18 +329,18 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
 #endif
   struct ScopedAudioFadeGuard {
     bool Active = false;
-    bool WasPaused = false;
+    bool WasSuspended = false;
     ~ScopedAudioFadeGuard() {
       if (Active) {
-        Sm3dlNativeGame::SetHostAudioMenuPaused(WasPaused);
+        Sm3dlNativeGame::SetHostAudioSuspended(WasSuspended);
       }
     }
   } audioFadeGuard;
   if (willBlockForAudioFade && hostAudioStream != nullptr) {
     audioFadeGuard.Active = true;
-    audioFadeGuard.WasPaused = Sm3dlNativeGame::HostAudioMenuPaused();
-    if (!audioFadeGuard.WasPaused) {
-      Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+    audioFadeGuard.WasSuspended = Sm3dlNativeGame::HostAudioSuspended();
+    if (!audioFadeGuard.WasSuspended) {
+      Sm3dlNativeGame::SetHostAudioSuspended(true);
       hostAudioStream->Pump();
       if (audioPlayer != nullptr && audioPlayer->IsInitialized() &&
           audioPlayer->Buffered() > 0) {
@@ -533,18 +533,18 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
   // state glides back in cleanly over 100 ms.
   struct ScopedLoadAudioFade {
     bool Active = false;
-    bool WasPaused = false;
+    bool WasSuspended = false;
     ~ScopedLoadAudioFade() {
       if (Active) {
-        Sm3dlNativeGame::SetHostAudioMenuPaused(WasPaused);
+        Sm3dlNativeGame::SetHostAudioSuspended(WasSuspended);
       }
     }
   } loadAudioFade;
   if (hostAudioStream != nullptr) {
     loadAudioFade.Active = true;
-    loadAudioFade.WasPaused = Sm3dlNativeGame::HostAudioMenuPaused();
-    if (!loadAudioFade.WasPaused) {
-      Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+    loadAudioFade.WasSuspended = Sm3dlNativeGame::HostAudioSuspended();
+    if (!loadAudioFade.WasSuspended) {
+      Sm3dlNativeGame::SetHostAudioSuspended(true);
       hostAudioStream->Pump();
       if (audioPlayer != nullptr && audioPlayer->IsInitialized() &&
           audioPlayer->Buffered() > 0) {

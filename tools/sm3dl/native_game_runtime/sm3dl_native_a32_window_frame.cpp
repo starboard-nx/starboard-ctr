@@ -504,7 +504,7 @@ bool NativeA32WindowSession::RunFrame() {
       switchWasInFocus = false;
       StarboardCtr::HdRumble::SetPaused(true);
       StarboardCtr::HdRumble::TickHostFrame(0.0F);
-      Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+      Sm3dlNativeGame::SetHostAudioSuspended(true);
       pairCadence.Reset();
       previousHostFrameCost.Valid = false;
       gFrameDelayState.ResetDiscontinuity();
@@ -539,10 +539,12 @@ bool NativeA32WindowSession::RunFrame() {
     switchWasInFocus = true;
     resumeDiscontinuity = true;
     focusRestoredDiscontinuity = true;
-    const bool menuPaused = Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame();
+    const bool menuPaused =
+        Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() || titleOverlayHoldsGuest;
     StarboardCtr::HdRumble::NotifySwitchResume();
     StarboardCtr::HdRumble::SetPaused(menuPaused);
     Sm3dlNativeGame::SetHostAudioMenuPaused(menuPaused);
+    Sm3dlNativeGame::SetHostAudioSuspended(false);
   }
 #endif
   // config/early_frame_slot: this frame waited (at the previous frame's end
@@ -740,6 +742,19 @@ bool NativeA32WindowSession::RunFrame() {
         (Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() || titleOverlayHoldsGuest) &&
         !guestRefreshInterrupted;
     Sm3dlNativeGame::SetHostAudioMenuPaused(menuHoldsGame);
+    if (menuHoldsGame && hostAudioStream == nullptr && !launch.DisableAudio &&
+        audioPlayer != nullptr && audioPlayer->IsInitialized() &&
+        StarboardCtr::HasActiveUiSfx()) {
+      const uint32_t outRate = static_cast<uint32_t>(std::max(audioPlayer->GetSampleRate(), 1));
+      const size_t chunkFrames = std::max<size_t>(outRate / 60U, 256U);
+      static std::vector<int16_t> inlineUiBuf;
+      inlineUiBuf.assign(chunkFrames * 2U, int16_t{0});
+      StarboardCtr::MixUiSfx(inlineUiBuf.data(), chunkFrames, outRate,
+                             Sm3dlNativeGame::HostAudioVolumePercent(),
+                             Sm3dlNativeGame::HostAudioSfxVolumePercent());
+      audioPlayer->Play(reinterpret_cast<const uint8_t *>(inlineUiBuf.data()),
+                        inlineUiBuf.size() * sizeof(int16_t));
+    }
     if (menuHoldsGame) {
       std::string holdError;
       if (!presentationScheduler.Restore(presentationStateBeforeFrame, &holdError)) {
@@ -1653,8 +1668,8 @@ bool NativeA32WindowSession::RunFrame() {
   }
 #if defined(__SWITCH__)
   if (Sm3dlNativeGame::SettingsMenuRuntime::ConsumeMiiEditorRequest()) {
-    const bool wasAudioMenuPaused = Sm3dlNativeGame::HostAudioMenuPaused();
-    Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+    const bool wasAudioSuspended = Sm3dlNativeGame::HostAudioSuspended();
+    Sm3dlNativeGame::SetHostAudioSuspended(true);
     if (hostAudioStream != nullptr) {
       hostAudioStream->Pump();
     }
@@ -1681,7 +1696,7 @@ bool NativeA32WindowSession::RunFrame() {
     StarboardCtr::HdRumble::NotifySwitchResume();
     StarboardCtr::HdRumble::SetPaused(
         Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame());
-    Sm3dlNativeGame::SetHostAudioMenuPaused(wasAudioMenuPaused);
+    Sm3dlNativeGame::SetHostAudioSuspended(wasAudioSuspended);
     pairCadence.Reset();
     previousHostFrameCost.Valid = false;
     gFrameDelayState.ResetDiscontinuity();
@@ -1798,6 +1813,9 @@ bool NativeA32WindowSession::RunFrame() {
     titleOverlayPrevGuestHeld = overlayGuestHeld;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
     titleOverlayLastResult = overlayResult;
+    if (overlayResult.SoundEffect != StarboardCtr::UiSfxEvent::None) {
+      StarboardCtr::TriggerUiSfx(overlayResult.SoundEffect);
+    }
     if (!overlayResult.SettingKey.empty()) {
       (void)Sm3dlNativeGame::SettingsMenuRuntime::SetTitleSetting(
           overlayResult.SettingKey, overlayResult.SettingValue);

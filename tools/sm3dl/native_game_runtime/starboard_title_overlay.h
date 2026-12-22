@@ -14,6 +14,8 @@
 // layout, what to draw, how navigation works) lives in the title's own
 // repository; this header is title-agnostic.
 
+#include "starboard_ui_sfx.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -167,6 +169,9 @@ struct TitleOverlayInputResult {
     // the title draws a persistent bottom-left widget (e.g. minimap) so host
     // bottom-edge status toasts sit cleanly beside it without overlapping.
     float BottomLeftAvoidWidth = 0.0F;
+    // Optional host UI sound effect triggered by this overlay input step
+    // (e.g. Open, Close, Cursor, Tab, Confirm, Cancel, Equip).
+    UiSfxEvent SoundEffect = UiSfxEvent::None;
 };
 
 // The left stick of a guest pad as TitleOverlayInput::StickX / StickY (the

@@ -1,6 +1,8 @@
 #include "sm3dl_host_audio_stream.h"
+#include "starboard_ui_sfx.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -241,6 +243,128 @@ void RunSwitchAudioCadenceHeadroomTests() {
             "1920-frame Shortest Switch target must hold steady 60 FPS without concealment loops");
 }
 
+void RunUiSfxAndMenuPauseKeepAliveTests() {
+    using namespace Sm3dlNativeGame;
+    const auto require = [](bool cond, const char* msg) {
+        if (!cond) {
+            throw std::runtime_error(msg);
+        }
+    };
+
+    // 1. Pure UiSfxMixer: every event produces bounded, non-silent stereo audio
+    //    that decays back to inactive, and 0% master or 0% SFX is exact silence.
+    {
+        StarboardCtr::UiSfxMixer mixer;
+        require(!mixer.Active(), "fresh UiSfxMixer starts inactive");
+        const std::array<StarboardCtr::UiSfxEvent, 8> allEvents{{
+            StarboardCtr::UiSfxEvent::Open,
+            StarboardCtr::UiSfxEvent::Close,
+            StarboardCtr::UiSfxEvent::Cursor,
+            StarboardCtr::UiSfxEvent::Tab,
+            StarboardCtr::UiSfxEvent::Confirm,
+            StarboardCtr::UiSfxEvent::Cancel,
+            StarboardCtr::UiSfxEvent::Equip,
+            StarboardCtr::UiSfxEvent::Tick,
+        }};
+        for (const auto ev : allEvents) {
+            mixer.Clear();
+            mixer.Trigger(ev);
+            require(mixer.Active(), "triggered UI SFX event becomes active");
+            std::vector<int16_t> buf(12000U * 2U, 0);
+            mixer.Mix(buf.data(), 12000U, 48000U, 100, 100);
+            int32_t peak = 0;
+            for (int16_t s : buf) {
+                peak = std::max<int32_t>(peak, std::abs(static_cast<int32_t>(s)));
+            }
+            require(peak >= 1200 && peak <= 24000, "UI SFX peak stays audible and comfortably below clipping");
+            require(!mixer.Active(), "UI SFX event completes cleanly within 250 ms");
+        }
+
+        // 0% SFX or 0% Master produces exact digital silence.
+        mixer.Clear();
+        mixer.Trigger(StarboardCtr::UiSfxEvent::Confirm);
+        std::vector<int16_t> silent(4800U * 2U, 0);
+        mixer.Mix(silent.data(), 4800U, 48000U, 100, 0);
+        for (int16_t s : silent) {
+            require(s == 0, "0% SFX volume produces exact silence");
+        }
+        mixer.Clear();
+        mixer.Trigger(StarboardCtr::UiSfxEvent::Open);
+        mixer.Mix(silent.data(), 4800U, 48000U, 0, 100);
+        for (int16_t s : silent) {
+            require(s == 0, "0% Master volume produces exact silence");
+        }
+    }
+
+    // 2. HostAudioStream with KeepAliveOnMenuPause keeps queue alive during
+    //    interactive pause for immediate UI SFX, while SetHostAudioSuspended(true)
+    //    clears UI SFX and stops feeding the sink so blocking OS applets drain to 0.
+    {
+        StarboardCtr::ClearUiSfx();
+        SetHostAudioVolumePercent(100);
+        SetHostAudioSfxVolumePercent(100);
+        SetHostAudioSuspended(false);
+        SetHostAudioMenuPaused(false);
+
+        int32_t fakeBuffered = 2880;
+        std::vector<int16_t> played;
+        HostAudioStream::Options opts;
+        opts.InputRate = 48000;
+        opts.OutputRate = 48000;
+        opts.TargetFrames = 2880;
+        opts.DeviceFrames = 512;
+        opts.Thread = false;
+        opts.Stretch = true;
+        opts.KeepAliveOnMenuPause = true;
+
+        HostAudioStream::Sink sink;
+        sink.Buffered = [&fakeBuffered]() -> int32_t { return fakeBuffered; };
+        sink.Play = [&played, &fakeBuffered](const int16_t* data, size_t count) {
+            played.insert(played.end(), data, data + count);
+            fakeBuffered += static_cast<int32_t>(count / 2U);
+        };
+
+        HostAudioStream stream(opts, std::move(sink));
+        std::vector<int16_t> tone(2048U * 2U, 6000);
+        stream.Submit(tone);
+        played.clear();
+
+        // Enter interactive menu pause + trigger Open chime.
+        SetHostAudioMenuPaused(true);
+        StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Open);
+        fakeBuffered = 1024;
+        for (int i = 0; i < 6; ++i) {
+            stream.Pump();
+        }
+        played.clear();
+
+        // Once faded out, simulate device draining below pauseFloor and trigger Cursor.
+        fakeBuffered = 512;
+        StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
+        stream.Pump();
+        require(!played.empty(), "KeepAliveOnMenuPause emits audio while interactively paused");
+        int32_t peak = 0;
+        for (int16_t s : played) {
+            peak = std::max<int32_t>(peak, std::abs(static_cast<int32_t>(s)));
+        }
+        require(peak >= 800, "interactive pause keepalive mixes triggered UI SFX audibly");
+
+        // Hard OS suspend clears UI SFX and emits nothing so device drains to 0.
+        played.clear();
+        fakeBuffered = 0;
+        StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
+        SetHostAudioSuspended(true);
+        require(!StarboardCtr::HasActiveUiSfx(), "SetHostAudioSuspended(true) clears pending UI SFX");
+        stream.Pump();
+        stream.Pump();
+        require(played.empty(), "hard audio suspend emits zero samples so OS applets drain to 0");
+
+        SetHostAudioSuspended(false);
+        SetHostAudioMenuPaused(false);
+        StarboardCtr::ClearUiSfx();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -251,6 +375,7 @@ int main() {
         RunNativeTemporalEventLedgerTests();
         RunHostAudioVolumeTests();
         RunSwitchAudioCadenceHeadroomTests();
+        RunUiSfxAndMenuPauseKeepAliveTests();
         std::cout << "sm3dl native game runtime tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

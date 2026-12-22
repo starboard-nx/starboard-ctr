@@ -44,6 +44,7 @@ sm3dl_target_defaults(sm3dl_demo_host_png_tests NO_WARNING_OVERRIDE FOLDER Tests
 add_library(sm3dl_native_audio STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_host_audio_resampler.cpp
     tools/sm3dl/native_game_runtime/sm3dl_host_audio_stream.cpp
+    tools/sm3dl/native_game_runtime/starboard_ui_sfx.cpp
 )
 target_include_directories(sm3dl_native_audio PUBLIC
     tools/sm3dl/native_game_runtime

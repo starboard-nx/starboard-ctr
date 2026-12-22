@@ -1699,10 +1699,11 @@ int main() {
             Require(!m.HoldsInput(), "releasing ZR releases pad");
         }
 
-        // 2. TitleHooks::ShowSystemMiiSettings defaults to false while ShowMiiSettings stays true.
+        // 2. TitleHooks::ShowSystemMiiSettings defaults to false while ShowMiiSettings and ShowMotionSettings stay true.
         {
             const auto savedHooks = StarboardCtr::GetTitleHooks();
             Require(savedHooks.ShowMiiSettings, "ShowMiiSettings stays true by default for Mii Picker");
+            Require(savedHooks.ShowMotionSettings, "ShowMotionSettings stays true by default for gyro titles");
             Require(!savedHooks.ShowSystemMiiSettings,
                     "ShowSystemMiiSettings defaults to false to keep System tab uncluttered");
         }

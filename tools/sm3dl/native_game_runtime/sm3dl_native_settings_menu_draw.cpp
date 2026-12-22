@@ -1838,7 +1838,9 @@ void DrawMenuImpl(State& state, float width, float height) {
                           ? "Button mapping, menu shortcut, stick deadzones, and rumble"
                           : "Menu shortcut, button hints, and HD Rumble";
         } else if (cat == "Camera") {
-            catNote = "Camera distance, axis inversion, and motion aiming";
+            catNote = hooks.ShowMotionSettings
+                          ? "Camera distance, axis inversion, and motion aiming"
+                          : "Adjust how far back the camera sits";
         } else if (cat == "Audio") {
             catNote = "Adjust overall, music, and sound effect volume";
         } else if (cat == "Cheats") {

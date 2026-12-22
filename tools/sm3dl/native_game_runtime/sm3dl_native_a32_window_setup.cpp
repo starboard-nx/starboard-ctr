@@ -1780,8 +1780,8 @@ void NativeA32WindowSession::Setup() {
           if (!hintUtf8.empty()) {
             swkbdConfigSetGuideText(&kbd, hintUtf8.c_str());
           }
-          const bool wasAudioMenuPaused = Sm3dlNativeGame::HostAudioMenuPaused();
-          Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+          const bool wasAudioSuspended = Sm3dlNativeGame::HostAudioSuspended();
+          Sm3dlNativeGame::SetHostAudioSuspended(true);
           if (hostAudioStream != nullptr) {
             hostAudioStream->Pump();
           }
@@ -1807,7 +1807,7 @@ void NativeA32WindowSession::Setup() {
           const Result rc = swkbdShow(&kbd, outUtf8, sizeof(outUtf8));
           swkbdClose(&kbd);
           StarboardCtr::HdRumble::SetPaused(false);
-          Sm3dlNativeGame::SetHostAudioMenuPaused(wasAudioMenuPaused);
+          Sm3dlNativeGame::SetHostAudioSuspended(wasAudioSuspended);
           if (R_SUCCEEDED(rc)) {
             resp.Handled = true;
             resp.Cancelled = false;
@@ -1904,6 +1904,7 @@ void NativeA32WindowSession::Setup() {
       options.DeviceFrames = audioPlayer->GetSampleLength();
       options.Thread = audioThread;
       options.Stretch = audioStretch;
+      options.KeepAliveOnMenuPause = true;
       std::shared_ptr<Ship::AudioPlayer> player = audioPlayer;
       Sm3dlNativeGame::HostAudioStream::Sink sink;
       sink.Buffered = [player]() { return player->Buffered(); };

@@ -124,6 +124,9 @@ class HostAudioStream {
         int32_t DeviceFrames = 512;   // frames per device buffer
         bool Thread = true;
         bool Stretch = true;
+        // Keeps a short silent floor queued during interactive menu pause so
+        // host UI SFX play immediately without triggering audio underruns.
+        bool KeepAliveOnMenuPause = false;
         // Worker wake-up period while no input arrives.
         uint32_t PollMicroseconds = 4000;
         // Thread priority on the Switch (0 keeps the inherited one).
@@ -200,6 +203,7 @@ class HostAudioStream {
     std::vector<int16_t> mWork;
     std::vector<int16_t> mStretched;
     std::vector<int16_t> mResampled;
+    std::vector<int16_t> mPauseUiBuffer;
 
     mutable std::mutex mStatsMutex;
     Stats mStats;
@@ -218,6 +222,7 @@ class HostAudioStream {
     std::mutex mInputMutex;  // guards mInput and mStop
     std::condition_variable mWake;
     std::vector<int16_t> mInput;
+    bool mSfxWakePending = false;
     bool mStop = false;
     std::thread mWorker;
 };
@@ -238,6 +243,8 @@ void SetHostAudioDefaultTargetFrames(int32_t frames) noexcept;
 // worker or main thread.
 void SetHostAudioVolumePercent(int32_t percent) noexcept;
 [[nodiscard]] int32_t HostAudioVolumePercent() noexcept;
+void SetHostAudioSfxVolumePercent(int32_t percent) noexcept;
+[[nodiscard]] int32_t HostAudioSfxVolumePercent() noexcept;
 void ScaleHostAudioSamples(int16_t* samples, size_t count, int32_t volumePercent) noexcept;
 
 // Smooth menu pause fade state (any thread): when true, HostAudioStream fades
@@ -245,5 +252,11 @@ void ScaleHostAudioSamples(int16_t* samples, size_t count, int32_t volumePercent
 // concealment, then fades smoothly back in when resumed.
 void SetHostAudioMenuPaused(bool paused) noexcept;
 [[nodiscard]] bool HostAudioMenuPaused() noexcept;
+
+// Hard audio suspend for blocking OS applets (HOME, swkbd, Mii Editor),
+// blocking savestate I/O, or shutdown: clears host UI SFX and lets the device
+// queue drain completely to 0 frames.
+void SetHostAudioSuspended(bool suspended) noexcept;
+[[nodiscard]] bool HostAudioSuspended() noexcept;
 
 } // namespace Sm3dlNativeGame
