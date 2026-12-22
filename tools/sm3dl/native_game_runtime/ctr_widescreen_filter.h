@@ -245,6 +245,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                mUpperPauseDimActive.load(std::memory_order_relaxed);
     }
 
+    // An alpha-blended full-screen dim/fade quad was drawn on the upper screen
+    // in the most recent completed upper pass.
+    [[nodiscard]] bool UpperDimScrimActive() const noexcept {
+        return mUpperDimScrimActive.load(std::memory_order_relaxed);
+    }
+
     void SetLowerSubtitleComposeEnabled(bool enabled) noexcept {
         mLowerSubtitleComposeExplicit.store(true, std::memory_order_relaxed);
         mLowerSubtitleComposeEnabled.store(enabled, std::memory_order_relaxed);
@@ -284,6 +290,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mSubtitleLastRawBottomY.fill(0.0F);
         mActiveAutoModeIndex.store(-1, std::memory_order_relaxed);
         mLowerAutoModalPending.store(false, std::memory_order_relaxed);
+        mLowerSubtitleStripPending.store(false, std::memory_order_relaxed);
         mSubtitleStripHasContent.store(false, std::memory_order_relaxed);
         mSubtitleStripTopY.store(0.0F, std::memory_order_relaxed);
         mSubtitleStripBottomY.store(0.0F, std::memory_order_relaxed);
@@ -374,6 +381,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
 
     [[nodiscard]] bool LowerAutoModalPending() const noexcept {
         return mLowerAutoModalPending.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool LowerSubtitleStripPending() const noexcept {
+        return mLowerSubtitleStripPending.load(std::memory_order_relaxed);
     }
 
     [[nodiscard]] bool LowerHudPresent() const noexcept {
@@ -1076,6 +1087,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mUpperBottomDialogActive{false};
     std::atomic<bool> mUpperTopDialogActive{false};
     std::atomic<bool> mUpperModalPanelActive{false};
+    std::atomic<bool> mUpperDimScrimActive{false};
     std::atomic<bool> mUpperPauseDimActive{false};
     uint8_t mUpperPauseDimStreak = 0U;
     std::atomic<bool> mUpperCenterModalActive{false};
@@ -1100,6 +1112,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::array<float, CtrTitleProfile::kMaxLowerAutoModeRules> mCurrentSubtitleRawMaxBottom{};
     std::array<float, CtrTitleProfile::kMaxLowerAutoModeRules> mSubtitleLastRawBottomY{};
     std::atomic<bool> mLowerAutoModalPending{false};
+    std::atomic<bool> mLowerSubtitleStripPending{false};
     std::atomic<uint32_t> mLastLowerTexturedDraws{0U};
     std::atomic<uint32_t> mLastLowerNonBackdropDraws{0U};
     std::atomic<uint8_t> mLastMatchedLowerHudMask{0U};

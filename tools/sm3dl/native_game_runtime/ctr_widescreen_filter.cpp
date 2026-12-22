@@ -84,6 +84,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperBottomDialogActive.store(false, std::memory_order_relaxed);
     mUpperTopDialogActive.store(false, std::memory_order_relaxed);
     mUpperModalPanelActive.store(false, std::memory_order_relaxed);
+    mUpperDimScrimActive.store(false, std::memory_order_relaxed);
     mUpperPauseDimActive.store(false, std::memory_order_relaxed);
     mUpperPauseDimStreak = 0U;
     mUpperCenterModalActive.store(false, std::memory_order_relaxed);
@@ -124,6 +125,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mQuickTapExitStreaks = {};
     mActiveAutoModeIndex.store(-1, std::memory_order_relaxed);
     mLowerAutoModalPending.store(false, std::memory_order_relaxed);
+    mLowerSubtitleStripPending.store(false, std::memory_order_relaxed);
     mActiveQuickTapIndex.store(-1, std::memory_order_relaxed);
     mSubtitleStripHasContent.store(false, std::memory_order_relaxed);
     mSubtitleStripTopY.store(0.0F, std::memory_order_relaxed);
@@ -292,6 +294,8 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                                           std::memory_order_relaxed);
             mUpperCenterModalActive.store(mUpperCenterModalSeenThisPass,
                                           std::memory_order_relaxed);
+            mUpperDimScrimActive.store(mUpperDimScrimSeenThisPass,
+                                       std::memory_order_relaxed);
             mUpperDimScrimSeenThisPass = false;
             mUpperPauseMenuSeenThisPass = false;
             mUpperCenterModalSeenThisPass = false;
@@ -2293,14 +2297,19 @@ void CtrWidescreenFilter::UpdateLowerClassifiers(uint32_t draws, uint8_t matched
                    mLowerAutoModeRules[index].Action == LowerScreenAutoAction::AutoModal;
         };
         bool autoModalPending = false;
+        bool subtitleStripPending = false;
         for (uint8_t i = 0U; i < mLowerAutoModeRuleCount; ++i) {
-            if (mLowerAutoModeRules[i].Action == LowerScreenAutoAction::AutoModal &&
-                mAutoModeEnterStreaks[i] > 0U) {
+            if (mAutoModeEnterStreaks[i] == 0U) {
+                continue;
+            }
+            if (mLowerAutoModeRules[i].Action == LowerScreenAutoAction::AutoModal) {
                 autoModalPending = true;
-                break;
+            } else if (mLowerAutoModeRules[i].Action == LowerScreenAutoAction::SubtitleStrip) {
+                subtitleStripPending = true;
             }
         }
         mLowerAutoModalPending.store(autoModalPending, std::memory_order_relaxed);
+        mLowerSubtitleStripPending.store(subtitleStripPending, std::memory_order_relaxed);
         mLowerMenuShown.store(isModalRule(rawWinner) || isModalRule(active), std::memory_order_relaxed);
     }
 

@@ -1356,7 +1356,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     GeometrySnapshotCacheMap mGeometrySnapshotCache;
     static constexpr size_t kVertexSpanMergeGapBytes = 4096U;
     static constexpr size_t kMaxVertexSpanBytes = 2U << 20;
-    static constexpr size_t kMaxVertexSpanCacheBytes = 48U << 20;
+    static constexpr size_t kMaxVertexSpanCacheBytes = 16U << 20;
     static constexpr uint8_t kDynamicVertexBaseThreshold = 2U;
     std::unordered_map<uint32_t, std::vector<VertexSpanEntry>> mVertexSpanCache;
     std::unordered_map<uint32_t, uint8_t> mDynamicVertexBases;

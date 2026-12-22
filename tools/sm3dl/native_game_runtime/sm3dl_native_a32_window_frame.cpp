@@ -892,6 +892,7 @@ bool NativeA32WindowSession::RunFrame() {
         !bottomScreenBootMenuOpened &&
         widescreenFilterStorage.has_value() &&
         !widescreenFilterStorage->LowerSubtitleStripActive() &&
+        !widescreenFilterStorage->LowerSubtitleStripPending() &&
         widescreenFilterStorage->LastLowerTexturedDraws() >=
             titleProfile.BottomScreenOverlayMinBootDraws;
     bottomScreenBootMenuReadyFrames =
@@ -1077,6 +1078,7 @@ bool NativeA32WindowSession::RunFrame() {
           !bottomScreenAutoHiddenAfterBoot && !ovShortcut.ModalOpen &&
           widescreenFilterStorage->LastMatchedLowerHudMask() == 0U &&
           widescreenFilterStorage->Upper3dSceneActive() &&
+          !widescreenFilterStorage->UpperDimScrimActive() &&
           titleOverlayVisible;
       const bool onTitleOrBootMenu = onBootOrAutoModal || onLiveTitleScreen;
       const float dtShortcut =

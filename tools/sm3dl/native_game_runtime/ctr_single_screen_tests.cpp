@@ -5866,6 +5866,57 @@ void TestCtrWidescreenFilter() {
                 (void)queue.TakePendingBatch();
             }
             Require(!guardFilter.LowerSubtitleStripActive(), "SubtitleStrip must exit on empty lower frames");
+            Require(!guardFilter.LowerSubtitleStripPending(), "SubtitleStripPending must clear on empty lower frames");
+        }
+
+        // 0b. LowerSubtitleStripPending must engage on frame 1 even when EnterStreak
+        //     exceeds BottomScreenOverlayBootEnterFrames (e.g. EnterStreak=10 with 10+
+        //     lower glyph draws), preventing the boot overlay from flashing during intro captions,
+        //     and UpperDimScrimActive must reflect an upper full-screen fade/dim quad.
+        {
+            CtrTitleProfile::LowerScreenAutoModeRule longSub = subRule;
+            longSub.MinTexturedDraws = 2U;
+            longSub.MaxTexturedDraws = 16U;
+            longSub.EnterStreak = 10U;
+            guardFilter.SetLowerAutoModeRules(&longSub, 1U);
+            for (int f = 0; f < 9; ++f) {
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "pending sub upper");
+                for (int d = 0; d < 10; ++d) {
+                    Require(guardFilter.SubmitDrawPacket(makeLowerRect(40.0F, 118.0F, 250.0F, 134.0F)), "pending sub draw");
+                }
+                Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "pending sub lower");
+                (void)queue.TakePendingBatch();
+                Require(!guardFilter.LowerSubtitleStripActive(),
+                        "SubtitleStrip must stay inactive before EnterStreak=10");
+                Require(guardFilter.LowerSubtitleStripPending(),
+                        "LowerSubtitleStripPending must be true from frame 1 to hold off boot overlay");
+            }
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "active sub upper");
+            for (int d = 0; d < 10; ++d) {
+                Require(guardFilter.SubmitDrawPacket(makeLowerRect(40.0F, 118.0F, 250.0F, 134.0F)), "active sub draw");
+            }
+            Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "active sub lower");
+            (void)queue.TakePendingBatch();
+            Require(guardFilter.LowerSubtitleStripActive(),
+                    "SubtitleStrip must activate on frame 10");
+            Require(guardFilter.LowerSubtitleStripPending(),
+                    "LowerSubtitleStripPending remains true while matching");
+            // Upper full-screen alpha-blended dim quad sets UpperDimScrimActive for that pass.
+            auto titleFadeQuad = makeUpperPerspDepthless(0.0F, 0.0F, 400.0F, 240.0F);
+            titleFadeQuad.Registers[0x100U] = 0x100U;
+            titleFadeQuad.Registers[0x101U] = 0x00500000U;
+            Require(guardFilter.SubmitDrawPacket(titleFadeQuad), "title fade quad");
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "title fade upper");
+            Require(guardFilter.UpperDimScrimActive(),
+                    "UpperDimScrimActive must be true after an upper full-screen fade/dim quad");
+            Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "title fade lower");
+            (void)queue.TakePendingBatch();
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "clear fade upper");
+            Require(!guardFilter.UpperDimScrimActive(),
+                    "UpperDimScrimActive must clear on a pass without a full-screen dim quad");
+            Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "clear fade lower");
+            (void)queue.TakePendingBatch();
+            guardFilter.SetLowerAutoModeRules(&subRule, 1U);
         }
 
         // 1. Wide upper overlay active (e.g. title logo): SubtitleStrip with

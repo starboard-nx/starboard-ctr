@@ -191,7 +191,7 @@ uint64_t HashSnapshotBytes(std::span<const uint8_t> bytes) {
     return HashSm3dlPicaSnapshot(bytes);
 }
 
-// FNV-1a continued from `hash`: HashSm3dlPicaSnapshot(a ++ b) equals
+// CRC32 + CRC32C continued from `hash`: HashSm3dlPicaSnapshot(a ++ b) equals
 // ContinueSnapshotHash(HashSm3dlPicaSnapshot(a), b).
 uint64_t ContinueSnapshotHash(uint64_t hash, std::span<const uint8_t> bytes) {
     return ContinueSm3dlPicaSnapshotHash(hash, bytes);
