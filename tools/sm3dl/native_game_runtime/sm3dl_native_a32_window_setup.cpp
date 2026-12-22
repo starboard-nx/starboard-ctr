@@ -368,16 +368,23 @@ void NativeA32WindowSession::Setup() {
   const Sm3dlNativeGame::GameLanguage activeLanguage =
       Sm3dlNativeGame::ResolveGameLanguage(
           detectedLanguages, configuredLanguageCode, switchSystemLang);
+  const std::string autoUiLanguageCode =
+      Sm3dlNativeGame::ResolveUiLanguageCode(
+          activeLanguage, "", switchSystemLang);
+  const std::string activeUiLanguageCode =
+      Sm3dlNativeGame::ResolveUiLanguageCode(
+          activeLanguage, configuredLanguageCode, switchSystemLang);
   languageSettings = std::make_shared<Sm3dlNativeGame::GameLanguageSettings>(
       languageJsonPath, detectedLanguages, legacyLanguageJsonPath,
       activeLanguage.SystemId);
   hostConfig.SystemLanguage = activeLanguage.SystemId;
   std::fprintf(stderr,
-               "SM3DL_LANGUAGE detected=%zu configured=%s active=%s(%u) switch_sys=%d\n",
+               "SM3DL_LANGUAGE detected=%zu configured=%s active=%s(%u) ui=%s switch_sys=%d\n",
                detectedLanguages.size(),
                configuredLanguageCode.empty() ? "auto" : configuredLanguageCode.c_str(),
                activeLanguage.Code.c_str(),
                static_cast<unsigned>(activeLanguage.SystemId),
+               activeUiLanguageCode.c_str(),
                switchSystemLang.has_value() ? static_cast<int>(*switchSystemLang) : -1);
   hostConfig.ResourceLimitValues = manifest->ResourceLimitValues;
   hostConfig.TitleId = manifest->TitleId;
@@ -1592,7 +1599,8 @@ void NativeA32WindowSession::Setup() {
         manifest->TitleId, codeStart, codeEnd);
   }
   Sm3dlNativeGame::SettingsMenuRuntime::SetGameLanguageContext(
-      detectedLanguages, activeLanguage.Code, activeLanguage.Label);
+      detectedLanguages, activeLanguage.Code, activeLanguage.Label,
+      activeUiLanguageCode, autoUiLanguageCode);
   Sm3dlNativeGame::SettingsMenuRuntime::SetControlConfigRuntime(
       controlConfigRuntime);
   Sm3dlNativeGame::SettingsMenuRuntime::SetSavestateLibrary(savestateLibrary);

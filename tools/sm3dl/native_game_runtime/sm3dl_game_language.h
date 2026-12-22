@@ -33,6 +33,14 @@ DetectGameLanguages(const std::filesystem::path &romfs, uint64_t offset = 0,
 std::optional<uint8_t>
 MapSwitchSetLanguageToCtrSystemId(int32_t switchSetLanguage) noexcept;
 
+// Maps a 3DS CFG language ID (0..11) to its canonical BCP-47 code ("en",
+// "zh-Hans", "zh-Hant", "ko", etc.), or empty if out of range.
+std::string_view CtrLanguageCodeFromSystemId(uint8_t systemId) noexcept;
+
+// Normalizes a trimmed language code to one of the 12 canonical BCP-47 codes
+// (case-insensitive), or returns empty if unknown.
+std::string_view NormalizeSupportedLanguageCode(std::string_view code) noexcept;
+
 // Queries the Nintendo Switch console system language and maps it to a 3DS CFG
 // language ID (0..11). Returns std::nullopt on non-Switch builds or failure.
 std::optional<uint8_t> QuerySwitchSystemLanguageId() noexcept;
@@ -42,6 +50,14 @@ std::optional<uint8_t> QuerySwitchSystemLanguageId() noexcept;
 // an optional 3DS CFG system language ID.
 GameLanguage ResolveGameLanguage(
     const std::vector<GameLanguage> &available, std::string_view configuredCode,
+    std::optional<uint8_t> systemLanguageId) noexcept;
+
+// Resolves the active Starboard UI language code. Follows an explicit
+// configured language override when valid, otherwise follows the host console's
+// system language even when the mounted 3DS ROM lacks that game language, and
+// falls back to activeGameLanguage.Code.
+std::string ResolveUiLanguageCode(
+    const GameLanguage &activeGameLanguage, std::string_view configuredCode,
     std::optional<uint8_t> systemLanguageId) noexcept;
 
 nlohmann::json GameLanguageDocument(const std::vector<GameLanguage> &languages,

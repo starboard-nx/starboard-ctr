@@ -169,6 +169,9 @@ const char* NativeLanguageDisplayName(ImFont* font, std::string_view code, const
     else if (code == "pt") endonym = "Portugu\xC3\xAA""s";
     else if (code == "ru") endonym = "\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9";
     else if (code == "ja") endonym = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
+    else if (code == "ko") endonym = "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4";
+    else if (code == "zh-Hans") endonym = "\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87";
+    else if (code == "zh-Hant") endonym = "\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87";
     if (endonym != nullptr && HasAllFontGlyphs(font, endonym)) {
         return endonym;
     }

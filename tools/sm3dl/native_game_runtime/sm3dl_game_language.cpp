@@ -635,6 +635,28 @@ MapSwitchSetLanguageToCtrSystemId(int32_t switchSetLanguage) noexcept {
   }
 }
 
+std::string_view CtrLanguageCodeFromSystemId(uint8_t systemId) noexcept {
+  for (const auto &lang : kCanonicalLanguages) {
+    if (lang.SystemId == systemId) {
+      return lang.Code;
+    }
+  }
+  return {};
+}
+
+std::string_view NormalizeSupportedLanguageCode(std::string_view code) noexcept {
+  const std::string_view trimmed = TrimAsciiWhitespace(code);
+  if (trimmed.empty()) {
+    return {};
+  }
+  for (const auto &lang : kCanonicalLanguages) {
+    if (EqualsIgnoreCase(trimmed, lang.Code)) {
+      return lang.Code;
+    }
+  }
+  return {};
+}
+
 std::optional<uint8_t> QuerySwitchSystemLanguageId() noexcept {
 #if defined(__SWITCH__)
   if (R_FAILED(setInitialize())) {
@@ -682,6 +704,26 @@ GameLanguage ResolveGameLanguage(
     return available.front();
   }
   return GameLanguage{"en", "English", 1U};
+}
+
+std::string ResolveUiLanguageCode(
+    const GameLanguage &activeGameLanguage, std::string_view configuredCode,
+    std::optional<uint8_t> systemLanguageId) noexcept {
+  const std::string_view trimmed = TrimAsciiWhitespace(configuredCode);
+  if (!trimmed.empty() && !EqualsIgnoreCase(trimmed, "auto")) {
+    const std::string_view normalized = NormalizeSupportedLanguageCode(trimmed);
+    if (!normalized.empty()) {
+      return std::string(normalized);
+    }
+  }
+  if (systemLanguageId.has_value()) {
+    const std::string_view sysCode = CtrLanguageCodeFromSystemId(*systemLanguageId);
+    if (!sysCode.empty()) {
+      return std::string(sysCode);
+    }
+  }
+  return activeGameLanguage.Code.empty() ? std::string("en")
+                                         : activeGameLanguage.Code;
 }
 
 static std::string LegacyGameLanguageFormat() {

@@ -15,12 +15,15 @@
 #include <string_view>
 #include <vector>
 
+using Sm3dlNativeGame::CtrLanguageCodeFromSystemId;
 using Sm3dlNativeGame::DetectGameLanguages;
 using Sm3dlNativeGame::GameLanguage;
 using Sm3dlNativeGame::GameLanguageSettings;
 using Sm3dlNativeGame::MapSwitchSetLanguageToCtrSystemId;
+using Sm3dlNativeGame::NormalizeSupportedLanguageCode;
 using Sm3dlNativeGame::QuerySwitchSystemLanguageId;
 using Sm3dlNativeGame::ResolveGameLanguage;
+using Sm3dlNativeGame::ResolveUiLanguageCode;
 using Sm3dlNativeGame::TryDetectGameLanguages;
 
 namespace {
@@ -628,6 +631,47 @@ void TestResolveGameLanguage() {
     }
 }
 
+void TestResolveUiLanguage() {
+    // Every 3DS CFG system ID (0..11) maps to its canonical BCP-47 code.
+    Require(CtrLanguageCodeFromSystemId(0U) == "ja", "system id 0 -> ja");
+    Require(CtrLanguageCodeFromSystemId(1U) == "en", "system id 1 -> en");
+    Require(CtrLanguageCodeFromSystemId(6U) == "zh-Hans", "system id 6 -> zh-Hans");
+    Require(CtrLanguageCodeFromSystemId(7U) == "ko", "system id 7 -> ko");
+    Require(CtrLanguageCodeFromSystemId(10U) == "ru", "system id 10 -> ru");
+    Require(CtrLanguageCodeFromSystemId(11U) == "zh-Hant", "system id 11 -> zh-Hant");
+    Require(CtrLanguageCodeFromSystemId(12U).empty(), "out-of-range system id -> empty");
+
+    // Case-insensitive whitespace-trimmed normalization.
+    Require(NormalizeSupportedLanguageCode("  ZH-HANT\r\n") == "zh-Hant", "normalize zh-Hant");
+    Require(NormalizeSupportedLanguageCode("zh-hans") == "zh-Hans", "normalize zh-Hans");
+    Require(NormalizeSupportedLanguageCode("KO") == "ko", "normalize ko");
+    Require(NormalizeSupportedLanguageCode("xx").empty(), "unknown code -> empty");
+
+    // EU ROM falling back to English for the game still follows Switch CJK/RU UI language.
+    const GameLanguage euFallbackEn{"en", "English", 1U};
+    Require(ResolveUiLanguageCode(euFallbackEn, "", uint8_t{11U}) == "zh-Hant",
+            "auto UI follows zh-Hant console on EU ROM");
+    Require(ResolveUiLanguageCode(euFallbackEn, "auto", uint8_t{7U}) == "ko",
+            "auto UI follows Korean console on EU ROM");
+    Require(ResolveUiLanguageCode(euFallbackEn, "AUTO", uint8_t{6U}) == "zh-Hans",
+            "auto UI follows zh-Hans console on EU ROM");
+    Require(ResolveUiLanguageCode(euFallbackEn, "", uint8_t{10U}) == "ru",
+            "auto UI follows Russian console on EU ROM");
+
+    // Explicit config override wins over console language (even if ROM fell back to English).
+    Require(ResolveUiLanguageCode(euFallbackEn, "  ko\n", uint8_t{1U}) == "ko",
+            "explicit config UI override wins over console language");
+    Require(ResolveUiLanguageCode(euFallbackEn, "fr", uint8_t{11U}) == "fr",
+            "explicit fr UI override wins over zh-Hant console");
+
+    // Without system language (e.g. desktop / deterministic run), falls back to active game language.
+    const GameLanguage jpGame{"ja", "Japanese", 0U};
+    Require(ResolveUiLanguageCode(jpGame, "auto", std::nullopt) == "ja",
+            "nullopt system language falls back to active game language");
+    Require(ResolveUiLanguageCode(euFallbackEn, "invalid", uint8_t{7U}) == "ko",
+            "invalid override falls back to system language");
+}
+
 }  // namespace
 
 int main() {
@@ -792,6 +836,7 @@ int main() {
     TestRomFsDetection(root);
     TestSwitchLanguageMapping();
     TestResolveGameLanguage();
+    TestResolveUiLanguage();
 
     std::error_code error;
     std::filesystem::remove_all(root, error);

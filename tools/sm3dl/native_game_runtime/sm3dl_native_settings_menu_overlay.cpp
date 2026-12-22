@@ -545,18 +545,18 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
 
     [[nodiscard]] StarboardCtr::TitleOverlaySize MeasureText(StarboardCtr::TitleOverlayFont font, float size,
                                                              std::string_view text) override {
-        ImFont* used = Font(font, size);
+        ImFont* used = Font(font, size, text);
         if (used == nullptr || text.empty()) return {0.0F, size};
         const ImVec2 measured = used->CalcTextSizeA(size, 1.0e9F, 0.0F, text.data(), text.data() + text.size());
-        return {measured.x + (HeadingInBodyFont(font) ? HeadingShift(size) : 0.0F), measured.y};
+        return {measured.x + (HeadingInBodyFont(font, text) ? HeadingShift(size) : 0.0F), measured.y};
     }
     void Text(StarboardCtr::TitleOverlayFont font, float size, float x, float y, uint32_t colour,
               std::string_view text, float wrapWidth) override {
-        ImFont* used = Font(font, size);
+        ImFont* used = Font(font, size, text);
         if (used == nullptr || text.empty()) return;
         mList->AddText(used, size, ImVec2(std::round(x), std::round(y)), colour, text.data(),
                        text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
-        if (HeadingInBodyFont(font)) {
+        if (HeadingInBodyFont(font, text)) {
             // The body face has one weight: a second pass makes the heading.
             mList->AddText(used, size, ImVec2(std::round(x) + HeadingShift(size), std::round(y)), colour,
                            text.data(), text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
@@ -611,23 +611,65 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
     }
 
   private:
+    [[nodiscard]] static bool HasAllOverlayFontGlyphs(ImFont* font, std::string_view text) noexcept {
+        if (font == nullptr || text.empty()) return true;
+        const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+        const auto* end = p + text.size();
+        while (p < end) {
+            uint32_t cp = 0U;
+            if (*p < 0x80U) {
+                cp = *p++;
+            } else if ((*p & 0xE0U) == 0xC0U && p + 1 < end) {
+                cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) | (static_cast<uint32_t>(p[1]) & 0x3FU);
+                p += 2;
+            } else if ((*p & 0xF0U) == 0xE0U && p + 2 < end) {
+                cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                     ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                     (static_cast<uint32_t>(p[2]) & 0x3FU);
+                p += 3;
+            } else if ((*p & 0xF8U) == 0xF0U && p + 3 < end) {
+                cp = ((static_cast<uint32_t>(p[0]) & 0x07U) << 18U) |
+                     ((static_cast<uint32_t>(p[1]) & 0x3FU) << 12U) |
+                     ((static_cast<uint32_t>(p[2]) & 0x3FU) << 6U) |
+                     (static_cast<uint32_t>(p[3]) & 0x3FU);
+                p += 4;
+            } else {
+                return false;
+            }
+            if (cp <= 0x20U) continue;
+            if (cp > 0xFFFFU || font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) == nullptr) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Headings follow the menu theme, like the settings menu's own title:
-    // the game's big bitmap letters only where the theme asks for them, else
-    // the sharp body face drawn as a heading.
-    [[nodiscard]] bool HeadingInBodyFont(StarboardCtr::TitleOverlayFont font) const {
-        return font == StarboardCtr::TitleOverlayFont::Title && mSnap.Fonts.Body != nullptr &&
-               !StarboardCtr::GetTitleHooks().MenuTheme.UseGameOverlayTitleFont;
+    // the game's big bitmap letters only where the theme asks for them and the
+    // game font actually carries every glyph, else the sharp body face drawn
+    // as a heading.
+    [[nodiscard]] bool HeadingInBodyFont(StarboardCtr::TitleOverlayFont font, std::string_view text) const {
+        if (font != StarboardCtr::TitleOverlayFont::Title || mSnap.Fonts.Body == nullptr) return false;
+        if (!StarboardCtr::GetTitleHooks().MenuTheme.UseGameOverlayTitleFont) return true;
+        ImFont* titleFont = mSnap.Fonts.Title != nullptr ? mSnap.Fonts.Title : mSnap.Fonts.Text;
+        return titleFont != nullptr && !HasAllOverlayFontGlyphs(titleFont, text);
     }
     [[nodiscard]] static float HeadingShift(float size) { return std::max(1.0F, std::round(size * 0.04F)); }
 
-    [[nodiscard]] ImFont* Font(StarboardCtr::TitleOverlayFont font, float size) const {
+    [[nodiscard]] ImFont* Font(StarboardCtr::TitleOverlayFont font, float size, std::string_view text) const {
         const Detail::OverlayFonts& fonts = mSnap.Fonts;
         if (font == StarboardCtr::TitleOverlayFont::GameText) {
-            if (fonts.Text != nullptr) return fonts.Text;
+            if (fonts.Text != nullptr && (fonts.Body == nullptr || HasAllOverlayFontGlyphs(fonts.Text, text))) {
+                return fonts.Text;
+            }
         }
-        if (font == StarboardCtr::TitleOverlayFont::Title && !HeadingInBodyFont(font)) {
-            if (fonts.Title != nullptr) return fonts.Title;
-            if (fonts.Text != nullptr) return fonts.Text;
+        if (font == StarboardCtr::TitleOverlayFont::Title && !HeadingInBodyFont(font, text)) {
+            if (fonts.Title != nullptr && (fonts.Body == nullptr || HasAllOverlayFontGlyphs(fonts.Title, text))) {
+                return fonts.Title;
+            }
+            if (fonts.Text != nullptr && (fonts.Body == nullptr || HasAllOverlayFontGlyphs(fonts.Text, text))) {
+                return fonts.Text;
+            }
         }
         ImFont* body = Detail::ResolveBodyFont(fonts, size);
         return body != nullptr ? body : ImGui::GetFont();

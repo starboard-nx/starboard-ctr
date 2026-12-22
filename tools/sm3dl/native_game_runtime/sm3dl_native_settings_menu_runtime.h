@@ -190,11 +190,15 @@ void NotifyStatusToast(std::string message, float durationSeconds = 2.6F);
 // Syncs the active display mode (docked vs handheld) so HUD size tracks each
 // mode's saved preference live.
 void SetDockedMode(bool docked);
-// Configures detected RomFS languages and active boot language before Init()
-// so System -> Language displays only available languages (hidden on single-language dumps).
+// Configures detected RomFS languages and active boot/UI language before Init()
+// so System -> Language displays only available languages (hidden on
+// single-language dumps) while host UI and system fonts follow the console's
+// language even when the mounted 3DS ROM lacks that game language.
 void SetGameLanguageContext(std::vector<GameLanguage> available,
                             std::string activeBootCode,
-                            std::string activeBootLabel);
+                            std::string activeBootLabel,
+                            std::string activeUiCode = {},
+                            std::string autoUiCode = {});
 
 // Switch-themed modal chrome and corner minimap bezel for dual-screen titles
 // using CtrTitleProfile::OverlayStyledModalChrome.

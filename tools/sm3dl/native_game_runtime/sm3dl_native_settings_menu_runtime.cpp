@@ -1884,11 +1884,17 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     zhHansData.clear();
     zhHantData.clear();
     const char* source = "none";
+    const bool requireSystemScriptFont =
+        needKorean || needZhHans || needZhHant ||
+        (needCyrillic && langState.ActiveBootLanguageCode != "ru") ||
+        (needJapanese && langState.ActiveBootLanguageCode != "ja");
 #if defined(__SWITCH__)
     // config/menu_system_font containing 0 forces the game's font; 1 forces
-    // the Switch system font. When absent, follow the title theme preference.
+    // the Switch system font. When absent, follow the title theme preference,
+    // except when the active UI script requires Switch shared CJK/Cyrillic
+    // glyphs absent from Western game BCFNTs.
     const auto& hooks = StarboardCtr::GetTitleHooks();
-    bool wanted = !hooks.MenuTheme.PreferGameBodyFont;
+    bool wanted = !hooks.MenuTheme.PreferGameBodyFont || requireSystemScriptFont;
     const auto& titleId = hooks.Identity;
     if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_system_font").c_str(), "rb")) {
         wanted = std::fgetc(file) != '0';
@@ -1930,7 +1936,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         }
     }
 #else
-    bool wanted = !StarboardCtr::GetTitleHooks().MenuTheme.PreferGameBodyFont;
+    bool wanted = !StarboardCtr::GetTitleHooks().MenuTheme.PreferGameBodyFont || requireSystemScriptFont;
     const char* wantedText = std::getenv("SM3DL_MENU_SYSTEM_FONT");
     if (wantedText != nullptr && wantedText[0] != '\0') {
         wanted = wantedText[0] != '0';
@@ -1969,6 +1975,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         }
         if (needJapanese) {
             builder.AddRanges(atlas->GetGlyphRangesJapanese());
+            builder.AddText("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
             const std::string jaCorpus = CollectUiGlyphCorpus("ja");
             if (!jaCorpus.empty()) builder.AddText(jaCorpus.c_str());
             AddTitleTranslatedGlyphs(builder, "ja");
@@ -1983,6 +1990,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(atlas->GetGlyphRangesKorean());
         builder.AddRanges(kCjkPunctRanges);
+        builder.AddText("\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4");
         const std::string koCorpus = CollectUiGlyphCorpus("ko");
         if (!koCorpus.empty()) builder.AddText(koCorpus.c_str());
         AddTitleTranslatedGlyphs(builder, "ko");
@@ -1994,6 +2002,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(atlas->GetGlyphRangesChineseSimplifiedCommon());
         builder.AddRanges(kCjkPunctRanges);
+        builder.AddText("\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87");
         const std::string zhCorpus = CollectUiGlyphCorpus("zh-Hans");
         if (!zhCorpus.empty()) builder.AddText(zhCorpus.c_str());
         AddTitleTranslatedGlyphs(builder, "zh-Hans");
@@ -2004,6 +2013,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     if (!zhHantData.empty()) {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(kCjkPunctRanges);
+        builder.AddText("\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87");
         const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
         if (!twCorpus.empty()) builder.AddText(twCorpus.c_str());
         AddTitleTranslatedGlyphs(builder, "zh-Hant");
@@ -2865,15 +2875,24 @@ void UpdateTexturePacks(State& state, const Buttons& buttons, double seconds) {
 
 void SetGameLanguageContext(std::vector<GameLanguage> available,
                             std::string activeBootCode,
-                            std::string activeBootLabel) {
+                            std::string activeBootLabel,
+                            std::string activeUiCode,
+                            std::string autoUiCode) {
     State& state = Get();
     state.AvailableLanguages = std::move(available);
     state.ActiveBootLanguageCode = activeBootCode.empty() ? "en" : std::move(activeBootCode);
     state.ActiveBootLanguageLabel = activeBootLabel.empty() ? "English" : std::move(activeBootLabel);
-    const GameLanguage autoLang = ResolveGameLanguage(
-        state.AvailableLanguages, "", QuerySwitchSystemLanguageId());
-    state.AutoLanguageCode = autoLang.Code.empty() ? state.ActiveBootLanguageCode : autoLang.Code;
-    state.SelectedUiLanguageCode = state.ActiveBootLanguageCode;
+    if (!autoUiCode.empty()) {
+        state.AutoLanguageCode = std::move(autoUiCode);
+    } else {
+        const GameLanguage bootLang{state.ActiveBootLanguageCode, state.ActiveBootLanguageLabel, 1U};
+        state.AutoLanguageCode = ResolveUiLanguageCode(bootLang, "", QuerySwitchSystemLanguageId());
+    }
+    if (!activeUiCode.empty()) {
+        state.SelectedUiLanguageCode = std::move(activeUiCode);
+    } else {
+        state.SelectedUiLanguageCode = state.ActiveBootLanguageCode;
+    }
 }
 
 void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart, uint32_t codeEnd) {
