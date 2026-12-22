@@ -2091,6 +2091,24 @@ void AddSystemBodyFonts(GameFonts& fonts) {
                  fonts.Body != nullptr ? "" : " not added");
 }
 
+void ReleaseBodyFontTempData(ImFontAtlas* atlas) noexcept {
+    if (atlas != nullptr) {
+        for (ImFontConfig& src : atlas->Sources) {
+            if (!src.FontDataOwnedByAtlas) {
+                src.FontData = nullptr;
+                src.FontDataSize = 0;
+            }
+        }
+    }
+    auto release = [](std::vector<unsigned char>& buf) {
+        std::vector<unsigned char>().swap(buf);
+    };
+    release(BodyFontData());
+    release(BodyFontDataKo());
+    release(BodyFontDataZhHans());
+    release(BodyFontDataZhHant());
+}
+
 void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t size) {
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
     const std::vector<std::string_view> archives = titleId.GameFontArchives();
@@ -2098,7 +2116,13 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
         ImGuiIO& io = ImGui::GetIO();
         if (!io.Fonts->Locked) {
             AddSystemBodyFonts(Get().Fonts);
-            io.Fonts->Build();
+            if (io.Fonts->Build()) {
+                unsigned char* pixels = nullptr;
+                int w = 0;
+                int h = 0;
+                io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+            }
+            ReleaseBodyFontTempData(io.Fonts);
         }
         return;
     }
@@ -2161,6 +2185,7 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     AddSystemBodyFonts(fonts);
     if (!io.Fonts->Build()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font atlas build failed\n");
+        ReleaseBodyFontTempData(io.Fonts);
         fonts = {};
         return;
     }
@@ -2168,6 +2193,7 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     int atlasWidth = 0;
     int atlasHeight = 0;
     io.Fonts->GetTexDataAsRGBA32(&pixels, &atlasWidth, &atlasHeight);
+    ReleaseBodyFontTempData(io.Fonts);
     for (const auto& glyph : pending) {
         const ImFontAtlasCustomRect* rect = io.Fonts->GetCustomRectByIndex(glyph.RectId);
         if (rect == nullptr || !rect->IsPacked()) continue;

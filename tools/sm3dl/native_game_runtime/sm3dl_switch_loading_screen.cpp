@@ -677,6 +677,17 @@ bool LoadingScreenSoftwareRenderer::UsingTtfFont() const noexcept {
     return mImpl != nullptr && mImpl->HasTtf;
 }
 
+void LoadingScreenSoftwareRenderer::ReleaseFontResources() noexcept {
+    if (mImpl == nullptr) {
+        return;
+    }
+    std::vector<uint8_t>().swap(mImpl->TtfData);
+    std::vector<uint8_t>().swap(mImpl->FallbackTtfData);
+    mImpl->SizeCache.clear();
+    mImpl->HasTtf = false;
+    mImpl->HasFallbackTtf = false;
+}
+
 void LoadingScreenSoftwareRenderer::RenderRgba8888(uint8_t* pixels, uint32_t width, uint32_t height,
                                                    uint32_t strideBytes,
                                                    const LoadingScreenSnapshot& snapshot) {
@@ -1190,6 +1201,7 @@ void SwitchLoadingScreen::StopAndClose() noexcept {
     }
     if (shouldClose) {
         framebufferClose(&mFramebuffer);
+        mRenderer.ReleaseFontResources();
         {
             std::scoped_lock lock(mMutex);
             mFramebufferInitialized = false;

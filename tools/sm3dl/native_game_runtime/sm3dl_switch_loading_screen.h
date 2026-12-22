@@ -117,6 +117,9 @@ class LoadingScreenSoftwareRenderer {
     [[nodiscard]] bool UsingTtfFont() const noexcept;
     [[nodiscard]] const std::string& FontSource() const noexcept { return mFontSource; }
 
+    // Frees raw TTF bytes and baked glyph caches once the loading screen closes.
+    void ReleaseFontResources() noexcept;
+
     // Renders a full RGBA8888 frame (little-endian R,G,B,A bytes) into `pixels`.
     // `strideBytes` must be >= width * 4.
     void RenderRgba8888(uint8_t* pixels, uint32_t width, uint32_t height, uint32_t strideBytes,
