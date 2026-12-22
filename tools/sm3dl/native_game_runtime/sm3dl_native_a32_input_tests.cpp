@@ -318,7 +318,7 @@ void TestSingleScreenInput() {
         Require(std::fabs(delay.NextDelayMs() - (7.0 - InputFrameDelay::kMarginMs)) < 1e-9,
                 "frame delay counts the applied delay into the slack");
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) delay.Observe(true, 40.0, 0.0);
-        Require(delay.NextDelayMs() == InputFrameDelay::kCapMs, "frame delay is capped");
+        Require(delay.NextDelayMs() == InputFrameDelay::kPairCapMs, "pair frame delay is capped at 24.0 ms");
         delay.Observe(true, 0.2, 6.0);   // near miss
         Require(delay.NextDelayMs() == 0.0, "a near miss stops the frame delay");
         InputFrameDelay reset;
@@ -335,6 +335,8 @@ void TestSingleScreenInput() {
                     InputFrameDelay::kMarginMs == 2.0 &&
                     InputFrameDelay::kCapMs == 12.5 &&
                     InputFrameDelay::kSingleStepCapMs == 12.5 &&
+                    InputFrameDelay::kPairCapMs == 24.0 &&
+                    InputFrameDelay::kPairTotalDelayCapMs == 28.0 &&
                     InputFrameDelay::kHardNearMissMs == 0.25 &&
                     InputFrameDelay::kSoftNearMissMs == 1.50 &&
                     InputFrameDelay::kCooldownPasses == 16U &&
@@ -362,15 +364,15 @@ void TestSingleScreenInput() {
         Require(std::fabs(multi.DelayMs(Bucket::Native30) - 9.0) < 1e-9,
                 "Native30 bucket counts applied delay into its independent window");
 
-        // All four cadence buckets cap at 12.5 ms in Stage 1.
+        // Single-refresh buckets cap at 12.5 ms in Stage 1; Pair (33.33 ms) caps at 24.0 ms.
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
             multi.Observe(30.0, Bucket::Pair);
             multi.Observe(30.0, Bucket::SingleStep);
             multi.Observe(30.0, Bucket::SingleNonStep);
             multi.Observe(30.0, Bucket::Native30);
         }
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
-                "Pair bucket caps at 12.5 ms");
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kPairCapMs) < 1e-9,
+                "Pair bucket caps at 24.0 ms");
         Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
                           InputFrameDelay::kSingleStepCapMs) < 1e-9,
                 "SingleStep bucket caps at 12.5 ms");
@@ -384,7 +386,7 @@ void TestSingleScreenInput() {
         multi.Observe(Bucket::SingleStep, 0.60, 8.65); // slack = 9.25 -> delay steps down to 7.25 ms
         Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 7.25) < 1e-9,
                 "SingleStep soft near-miss must step down proportionally without dropping to zero");
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kPairCapMs) < 1e-9,
                 "SingleStep soft near-miss does not disturb other buckets");
 
         // Hard near-miss (< 0.25 ms) on SingleStep triggers instant drop to 0.0
@@ -392,7 +394,7 @@ void TestSingleScreenInput() {
         multi.Observe(0.20, Bucket::SingleStep);
         Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
                 "SingleStep hard near-miss immediately drops SingleStep delay to zero");
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9 &&
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kPairCapMs) < 1e-9 &&
                     std::fabs(multi.DelayMs(Bucket::SingleNonStep) - InputFrameDelay::kCapMs) < 1e-9 &&
                     std::fabs(multi.DelayMs(Bucket::Native30) - InputFrameDelay::kCapMs) < 1e-9,
                 "SingleStep hard backoff does not disturb Pair, SingleNonStep, or Native30");
@@ -446,6 +448,14 @@ void TestSingleScreenInput() {
                         std::fabs(capped.CrossBoundaryDelayMs(Bucket::Native30) - 6.0) < 1e-9 &&
                         std::fabs(capped.DelayMs(Bucket::Native30) - 16.0) < 1e-9,
                     "Stage 1 + Stage 2 total delay respects 16.0 ms ceiling");
+            for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+                capped.Observe(Bucket::Pair, 28.0, 0.0);
+                capped.ObserveRenderHeadroom(Bucket::Pair, healthy);
+            }
+            Require(std::fabs(capped.Stage1DelayMs(Bucket::Pair) - 24.0) < 1e-9 &&
+                        std::fabs(capped.CrossBoundaryDelayMs(Bucket::Pair) - 6.0) < 1e-9 &&
+                        std::fabs(capped.DelayMs(Bucket::Pair) - 28.0) < 1e-9,
+                    "Pair (33.33 ms) Stage 1 + Stage 2 total delay respects 28.0 ms ceiling");
 
             // During normal cross-boundary operation, submitWaitMs == 0.0 while
             // applied == 15.0, expectedCross == 6.0, renderIdleMs == 4.0:

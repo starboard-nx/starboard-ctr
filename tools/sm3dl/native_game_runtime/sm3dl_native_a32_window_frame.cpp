@@ -1392,7 +1392,7 @@ bool NativeA32WindowSession::RunFrame() {
   const DelayBucket predictedDelayBucket =
       !guestInterpolationEnabled
           ? DelayBucket::Native30
-          : (pairCadence.InPairMode() || guestRefreshesDue >= 2U)
+          : gFrameDelayState.LastSubmittedWasPair
                 ? DelayBucket::Pair
                 : gFrameDelayState.SingleStepParityNext
                       ? DelayBucket::SingleStep
@@ -3142,7 +3142,10 @@ bool NativeA32WindowSession::RunFrame() {
         }
       }
     }
-    if (delayEligible) {
+    const bool pairBoundaryMatches =
+        !guestInterpolationEnabled ||
+        (pairPass == gFrameDelayState.LastSubmittedWasPair);
+    if (delayEligible && pairBoundaryMatches) {
       inputFrameDelay.Observe(actualDelayBucket, submitWaitMs,
                               effectiveDelayFromBoundaryMs,
                               expectedCrossBoundaryMs,

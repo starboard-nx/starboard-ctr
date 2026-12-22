@@ -85,6 +85,7 @@ class InputFrameDelay {
     static constexpr double kMarginMs = 2.0;
     static constexpr double kCapMs = 12.5;
     static constexpr double kSingleStepCapMs = 12.5;
+    static constexpr double kPairCapMs = 24.0;
     static constexpr double kHardNearMissMs = 0.25;
     static constexpr double kSoftNearMissMs = 1.50;
     static constexpr double kNearMissMs = kHardNearMissMs;
@@ -94,13 +95,19 @@ class InputFrameDelay {
     static constexpr double kRenderMinSafeSlackMs = 1.0;
     static constexpr double kMaxCrossBoundaryMs = 6.0;
     static constexpr double kTotalDelayCapMs = 16.0;
+    static constexpr double kPairTotalDelayCapMs = 28.0;
     static constexpr uint32_t kRenderCooldownPasses = 30U;
     static constexpr double kStage1RenderStepDownMs = 1.0;
     static constexpr double kStage1RenderRecoveryStepMs = 0.5;
     static constexpr uint32_t kStage1RenderRecoveryPasses = 16U;
 
     [[nodiscard]] static constexpr double CapMsForBucket(CadenceBucket bucket) noexcept {
+        if (bucket == CadenceBucket::Pair) return kPairCapMs;
         return bucket == CadenceBucket::SingleStep ? kSingleStepCapMs : kCapMs;
+    }
+
+    [[nodiscard]] static constexpr double TotalCapMsForBucket(CadenceBucket bucket) noexcept {
+        return bucket == CadenceBucket::Pair ? kPairTotalDelayCapMs : kTotalDelayCapMs;
     }
 
     void SetCrossBoundaryEnabled(bool enabled) noexcept {
@@ -289,7 +296,7 @@ class InputFrameDelay {
     [[nodiscard]] double DelayMs(CadenceBucket bucket) const noexcept {
         const double stage1 = Stage1DelayMs(bucket);
         const double stage2 = CrossBoundaryDelayMs(bucket);
-        return std::clamp(stage1 + stage2, 0.0, kTotalDelayCapMs);
+        return std::clamp(stage1 + stage2, 0.0, TotalCapMsForBucket(bucket));
     }
 
     // Backwards-compatible query (defaults to CadenceBucket::Pair).
