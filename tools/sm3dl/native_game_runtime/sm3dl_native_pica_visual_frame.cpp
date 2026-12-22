@@ -994,11 +994,13 @@ bool EqualBytes(std::span<const uint8_t> left, std::span<const uint8_t> right) {
 bool EqualBindingBytes(const Sm3dlPicaVulkanVertexBinding &left,
                        const Sm3dlPicaVulkanVertexBinding &right) {
   if (left.SharedBytes != nullptr && left.SharedBytes == right.SharedBytes) {
-    return true;
+    return left.SharedByteOffset == right.SharedByteOffset &&
+           left.SharedByteSize == right.SharedByteSize;
   }
   if (left.ContentVersionAvailable && right.ContentVersionAvailable &&
       left.SourcePhysicalAddress == right.SourcePhysicalAddress &&
-      left.ContentVersion == right.ContentVersion) {
+      left.ContentVersion == right.ContentVersion &&
+      left.ResolvedBytes().size() == right.ResolvedBytes().size()) {
     return true;
   }
   return EqualBytes(left.ResolvedBytes(), right.ResolvedBytes());
@@ -5498,18 +5500,21 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
 // draw-index shifts and deduplicates repeated buffers within the same frame.
 struct CmbSlotsMemo {
     std::shared_ptr<const std::vector<uint8_t>> PreviousBytes, CurrentBytes, Indices;
-    std::array<uint64_t, 6> Layout{};
+    std::array<uint64_t, 8> Layout{};
     uint64_t Hash = 0U;
     uint64_t LastUsedGeneration = 0U;
     std::optional<uint32_t> Result;
 };
 
-std::array<uint64_t, 6> CmbSlotsLayout(
+std::array<uint64_t, 8> CmbSlotsLayout(
     const Sm3dlPicaVulkanVertexBinding& prevBinding, const Sm3dlPicaVulkanVertexAttribute& left,
     const Sm3dlPicaVulkanVertexBinding& curBinding, const Sm3dlPicaVulkanVertexAttribute& right,
     const Sm3dlPicaVulkanDrawPlan& current, size_t influences) noexcept {
     const auto bindingBits = [](const Sm3dlPicaVulkanVertexBinding& binding) noexcept {
         return (uint64_t(binding.ByteStride) << 8) | uint64_t(binding.InputRate == Sm3dlPicaVertexInputRate::PerInstance);
+    };
+    const auto sliceBits = [](const Sm3dlPicaVulkanVertexBinding& binding) noexcept {
+        return (uint64_t(binding.SharedByteOffset) << 32) | uint64_t(binding.SharedByteSize);
     };
     const auto attributeBits = [](const Sm3dlPicaVulkanVertexAttribute& attribute) noexcept {
         return (uint64_t(attribute.Binding) << 48) | (uint64_t(static_cast<uint8_t>(attribute.Format)) << 40) |
@@ -5517,13 +5522,14 @@ std::array<uint64_t, 6> CmbSlotsLayout(
     };
     return {bindingBits(prevBinding), bindingBits(curBinding), attributeBits(left), attributeBits(right),
             (uint64_t(current.VertexCount) << 8) | (current.Indexed ? 2U : 0U) | (current.IndicesAre16Bit ? 1U : 0U),
-            (uint64_t(uint32_t(current.BaseVertex)) << 8) | uint64_t(influences)};
+            (uint64_t(uint32_t(current.BaseVertex)) << 8) | uint64_t(influences),
+            sliceBits(prevBinding), sliceBits(curBinding)};
 }
 
 inline uint64_t HashCmbSlotsKey(const std::vector<uint8_t>* previousBytes,
                                 const std::vector<uint8_t>* currentBytes,
                                 const std::vector<uint8_t>* indices,
-                                const std::array<uint64_t, 6>& layout) noexcept {
+                                const std::array<uint64_t, 8>& layout) noexcept {
     auto mix = [](uint64_t x) noexcept {
         x ^= x >> 33U;
         x *= 0xFF51AFD7ED558CCDULL;
@@ -5573,7 +5579,7 @@ struct CmbSlotsCache {
                          const std::vector<uint8_t>* previousBytes,
                          const std::vector<uint8_t>* currentBytes,
                          const std::vector<uint8_t>* indices,
-                         const std::array<uint64_t, 6>& layout) noexcept {
+                         const std::array<uint64_t, 8>& layout) noexcept {
         if (Table.empty()) return nullptr;
         const size_t mask = Table.size() - 1U;
         size_t slot = static_cast<size_t>(hash) & mask;
@@ -11637,6 +11643,9 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                 d.ContentVersion = s.ContentVersion;
                 d.ContentVersionAvailable = s.ContentVersionAvailable;
                 d.SharedBytes = s.SharedBytes;
+                d.SharedBackingVersion = s.SharedBackingVersion;
+                d.SharedByteOffset = s.SharedByteOffset;
+                d.SharedByteSize = s.SharedByteSize;
                 if (s.SharedBytes == nullptr) {
                     d.Bytes.assign(s.Bytes.begin(), s.Bytes.end());
                 } else {

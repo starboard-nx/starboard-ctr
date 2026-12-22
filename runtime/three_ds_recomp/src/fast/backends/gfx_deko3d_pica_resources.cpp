@@ -477,6 +477,11 @@ void PicaResources::ClearGeometryCache(bool keepWarmSlab) noexcept {
             dkMemBlockDestroy(entry.DedicatedMemory);
         }
     }
+    for (auto& [version, shared] : mSharedVertexGpu) {
+        if (shared.DedicatedMemory != nullptr) {
+            dkMemBlockDestroy(shared.DedicatedMemory);
+        }
+    }
     for (const RetiredGeometry& retired : mRetiredGeometry) {
         if (retired.DedicatedMemory != nullptr) {
             dkMemBlockDestroy(retired.DedicatedMemory);
@@ -484,6 +489,7 @@ void PicaResources::ClearGeometryCache(bool keepWarmSlab) noexcept {
     }
     InvalidateGeometryL1();
     mGeometryGpu.clear();
+    mSharedVertexGpu.clear();
     mRetiredGeometry.clear();
     mGeometryRegistry.Clear();
     std::vector<GeometrySlabInfo> keptSlabs;
@@ -950,13 +956,109 @@ void PicaResources::CollectRetiredImages(uint64_t frame) {
     }
 }
 
+void PicaResources::ReleaseSharedVertexBackings(GeometryGpuEntry& entry) noexcept {
+    for (uint8_t i = 0U; i < entry.SharedVertexBackingCount; ++i) {
+        const uint64_t version = entry.SharedVertexBackings[i];
+        const auto it = mSharedVertexGpu.find(version);
+        if (it == mSharedVertexGpu.end()) {
+            continue;
+        }
+        if (it->second.RefCount > 1U) {
+            --it->second.RefCount;
+            continue;
+        }
+        if (it->second.Slab.Valid() || it->second.DedicatedMemory != nullptr) {
+            mRetiredGeometry.push_back(
+                {it->second.Slab, it->second.DedicatedMemory, it->second.DedicatedBytes, mFrame});
+        }
+        mSharedVertexGpu.erase(it);
+    }
+    entry.SharedVertexBackingCount = 0U;
+}
+
 void PicaResources::RetireGeometryEntry(GeometryGpuEntry& entry) {
+    ReleaseSharedVertexBackings(entry);
     if (entry.Slab.Valid() || entry.DedicatedMemory != nullptr) {
         mRetiredGeometry.push_back({entry.Slab, entry.DedicatedMemory, entry.DedicatedBytes, mFrame});
         entry.Slab = {};
         entry.DedicatedMemory = nullptr;
         entry.DedicatedBytes = 0U;
     }
+}
+
+bool PicaResources::AllocateGeometryStorage(uint32_t byteSize, SlabAllocation& slabOut, DkMemBlock& dedicatedOut,
+                                            uint32_t& dedicatedBytesOut, uint8_t*& cpuOut, DkGpuAddr& gpuOut,
+                                            DkMemBlock& blockOut, uint32_t& offsetOut, uint32_t& blockBytesOut) {
+    // 64-byte cache-line alignment isolates every mesh's CpuCached range from
+    // neighbouring live meshes in the same slab so dkMemBlockFlushCpuCache
+    // flushes only newly written lines with zero false sharing.
+    constexpr uint32_t kGeometryCacheLineAlign =
+        kPicaVertexStreamAlignment > 64U ? kPicaVertexStreamAlignment : 64U;
+    slabOut = {};
+    dedicatedOut = nullptr;
+    dedicatedBytesOut = 0U;
+    cpuOut = nullptr;
+    gpuOut = DK_GPU_ADDR_INVALID;
+    blockOut = nullptr;
+    offsetOut = 0U;
+    blockBytesOut = 0U;
+    if (byteSize <= kGeometrySlabMaxAlloc) {
+        slabOut = mGeometrySlabPool.TryAllocate(byteSize, kGeometryCacheLineAlign);
+        if (!slabOut.Valid()) {
+            DkMemBlock slab =
+                mDevice->MakeBlock(kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
+                                   "geometry slab");
+            if (slab != nullptr) {
+                const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
+                const GeometrySlabInfo info{
+                    slab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(slab)), dkMemBlockGetGpuAddr(slab), ~0ULL, {}};
+                if (slabIdx < mGeometrySlabs.size()) {
+                    mGeometrySlabs[slabIdx] = info;
+                } else {
+                    mGeometrySlabs.push_back(info);
+                }
+                slabOut = mGeometrySlabPool.TryAllocate(byteSize, kGeometryCacheLineAlign);
+            }
+        }
+        if (slabOut.Valid()) {
+            GeometrySlabInfo& slab = mGeometrySlabs[slabOut.SlabIndex];
+            slab.EmptySinceFrame = ~0ULL;
+            cpuOut = slab.Cpu + slabOut.Offset;
+            gpuOut = slab.Gpu + slabOut.Offset;
+            blockOut = slab.Block;
+            offsetOut = slabOut.Offset;
+            blockBytesOut = kGeometrySlabBytes;
+            return true;
+        }
+    }
+    dedicatedOut =
+        mDevice->MakeBlock(byteSize, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached, "geometry");
+    if (dedicatedOut == nullptr) {
+        return false;
+    }
+    dedicatedBytesOut = AlignUp(byteSize, DK_MEMBLOCK_ALIGNMENT);
+    mDedicatedGeometryBytes += dedicatedBytesOut;
+    cpuOut = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(dedicatedOut));
+    gpuOut = dkMemBlockGetGpuAddr(dedicatedOut);
+    blockOut = dedicatedOut;
+    offsetOut = 0U;
+    blockBytesOut = dedicatedBytesOut;
+    return true;
+}
+
+void PicaResources::FlushGeometryStorage(const SlabAllocation& slab, DkMemBlock block, uint32_t offset,
+                                         uint32_t blockBytes, uint32_t byteSize) noexcept {
+    const uint32_t flushOff = offset & ~63U;
+    const uint32_t flushEnd = std::min<uint32_t>(blockBytes, AlignUp(offset + byteSize, 64U));
+    if (flushEnd > flushOff) {
+        if (slab.Valid()) {
+            mGeometrySlabs[slab.SlabIndex].Dirty.Mark(flushOff, flushEnd);
+            mAnyGeometrySlabDirty = true;
+        } else {
+            dkMemBlockFlushCpuCache(block, flushOff, flushEnd - flushOff);
+        }
+    }
+    mGeometryUploaded = true;
 }
 
 void PicaResources::CollectRetiredGeometry(uint64_t frame) {
@@ -2781,116 +2883,172 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
             }
         }
     }
-    // 64-byte cache-line alignment isolates every mesh's CpuCached range from
-    // neighbouring live meshes in the same slab so dkMemBlockFlushCpuCache
-    // flushes only newly written lines with zero false sharing.
-    constexpr uint32_t kGeometryCacheLineAlign =
-        kPicaVertexStreamAlignment > 64U ? kPicaVertexStreamAlignment : 64U;
-    uint8_t* dstBytes = nullptr;
-    DkMemBlock targetBlock = nullptr;
-    uint32_t targetOffset = 0U;
-    uint32_t targetBlockBytes = 0U;
-    if (payloadBytes <= kGeometrySlabMaxAlloc) {
-        entry.Slab = mGeometrySlabPool.TryAllocate(payloadBytes, kGeometryCacheLineAlign);
-        if (!entry.Slab.Valid()) {
-            DkMemBlock slab =
-                mDevice->MakeBlock(kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
-                                   "geometry slab");
-            if (slab != nullptr) {
-                const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
-                const GeometrySlabInfo info{
-                    slab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(slab)), dkMemBlockGetGpuAddr(slab), ~0ULL, {}};
-                if (slabIdx < mGeometrySlabs.size()) {
-                    mGeometrySlabs[slabIdx] = info;
-                } else {
-                    mGeometrySlabs.push_back(info);
-                }
-                entry.Slab = mGeometrySlabPool.TryAllocate(payloadBytes, kGeometryCacheLineAlign);
+    // Resolve coalesced shared backing vertex buffers once per BackingVersion so
+    // hundreds of NW4C/BCH sub-meshes sharing one vertex buffer upload it a
+    // single time instead of duplicating overlapping slices into VRAM.
+    std::array<DkGpuAddr, 16> sharedBindingGpu{};
+    sharedBindingGpu.fill(DK_GPU_ADDR_INVALID);
+    uint64_t uploadedBytesThisCall = 0U;
+    bool hasAnySharedBinding = false;
+    DkGpuAddr firstSharedGpu = DK_GPU_ADDR_INVALID;
+    for (size_t i = 0U; i < draw.VertexBindings.size(); ++i) {
+        const auto& b = draw.VertexBindings[i];
+        if (b.BackingVersion == 0U || b.BackingBytes.empty() ||
+            b.BackingBytes.size() > 0x7FFFFFFFULL ||
+            b.Binding >= kPicaConstantVertexBinding ||
+            static_cast<uint64_t>(b.BackingByteOffset) + b.Bytes.size() > b.BackingBytes.size()) {
+            continue;
+        }
+        auto sharedIt = mSharedVertexGpu.find(b.BackingVersion);
+        if (sharedIt == mSharedVertexGpu.end()) {
+            SharedVertexGpuEntry shared{};
+            const auto backingBytes = static_cast<uint32_t>(b.BackingBytes.size());
+            uint8_t* sharedCpu = nullptr;
+            DkMemBlock sharedBlock = nullptr;
+            uint32_t sharedOff = 0U;
+            uint32_t sharedBlockBytes = 0U;
+            if (!AllocateGeometryStorage(backingBytes, shared.Slab, shared.DedicatedMemory, shared.DedicatedBytes,
+                                         sharedCpu, shared.BaseGpu, sharedBlock, sharedOff, sharedBlockBytes)) {
+                ReleaseSharedVertexBackings(entry);
+                return false;
+            }
+            std::memcpy(sharedCpu, b.BackingBytes.data(), backingBytes);
+            FlushGeometryStorage(shared.Slab, sharedBlock, sharedOff, sharedBlockBytes, backingBytes);
+            shared.ByteSize = backingBytes;
+            shared.RefCount = 0U;
+            sharedIt = mSharedVertexGpu.emplace(b.BackingVersion, shared).first;
+            uploadedBytesThisCall += backingBytes;
+        }
+        bool alreadyReferenced = false;
+        for (uint8_t r = 0U; r < entry.SharedVertexBackingCount; ++r) {
+            if (entry.SharedVertexBackings[r] == b.BackingVersion) {
+                alreadyReferenced = true;
+                break;
             }
         }
-        if (entry.Slab.Valid()) {
-            GeometrySlabInfo& slab = mGeometrySlabs[entry.Slab.SlabIndex];
-            slab.EmptySinceFrame = ~0ULL;
-            dstBytes = slab.Cpu + entry.Slab.Offset;
-            entry.BaseGpu = slab.Gpu + entry.Slab.Offset;
-            targetBlock = slab.Block;
-            targetOffset = entry.Slab.Offset;
-            targetBlockBytes = kGeometrySlabBytes;
+        if (!alreadyReferenced && entry.SharedVertexBackingCount < entry.SharedVertexBackings.size()) {
+            entry.SharedVertexBackings[entry.SharedVertexBackingCount++] = b.BackingVersion;
+            ++sharedIt->second.RefCount;
         }
+        const DkGpuAddr sliceGpu = sharedIt->second.BaseGpu + b.BackingByteOffset;
+        sharedBindingGpu[i] = sliceGpu;
+        if (firstSharedGpu == DK_GPU_ADDR_INVALID) {
+            firstSharedGpu = sliceGpu;
+        }
+        hasAnySharedBinding = true;
     }
-    if (dstBytes == nullptr) {
-        entry.DedicatedMemory =
-            mDevice->MakeBlock(payloadBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached, "geometry");
-        if (entry.DedicatedMemory == nullptr) {
+
+    // Compute per-draw local payload: when shared vertex backings are used,
+    // pack only non-shared vertex streams + the draw's own index buffer.
+    std::array<uint32_t, 16> localBindingOffsets{};
+    uint64_t localStreamCursor = 0U;
+    uint64_t localIndexOffset = 0U;
+    uint32_t localPayloadBytes = 0U;
+    if (!hasAnySharedBinding) {
+        localPayloadBytes = payloadBytes;
+        for (size_t i = 0U; i < draw.VertexBindings.size(); ++i) {
+            localBindingOffsets[i] = static_cast<uint32_t>(prepared.SourceBindings[i].Offset);
+        }
+        localIndexOffset = prepared.IndexOffset;
+    } else {
+        for (size_t i = 0U; i < draw.VertexBindings.size(); ++i) {
+            if (sharedBindingGpu[i] != DK_GPU_ADDR_INVALID) {
+                continue;
+            }
+            localStreamCursor = AlignUp(localStreamCursor, kPicaVertexStreamAlignment);
+            localBindingOffsets[i] = static_cast<uint32_t>(localStreamCursor);
+            localStreamCursor += draw.VertexBindings[i].Bytes.size();
+        }
+        if (prepared.Indexed) {
+            localStreamCursor = AlignUp(localStreamCursor, kPicaVertexStreamAlignment);
+            localIndexOffset = localStreamCursor;
+            localStreamCursor += static_cast<uint64_t>(prepared.VertexOrIndexCount) * sizeof(uint16_t);
+        }
+        if (localStreamCursor > 0x7FFFFFFFULL) {
+            ReleaseSharedVertexBackings(entry);
             return false;
         }
-        entry.DedicatedBytes = AlignUp(payloadBytes, DK_MEMBLOCK_ALIGNMENT);
-        mDedicatedGeometryBytes += entry.DedicatedBytes;
-        dstBytes = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(entry.DedicatedMemory));
-        entry.BaseGpu = dkMemBlockGetGpuAddr(entry.DedicatedMemory);
-        targetBlock = entry.DedicatedMemory;
-        targetOffset = 0U;
-        targetBlockBytes = entry.DedicatedBytes;
+        localPayloadBytes = static_cast<uint32_t>(localStreamCursor);
     }
-    // Single-pass direct copy into CpuCached VRAM (zero intermediate heap
-    // staging vector, zero double-copy, NEON-widened 8->16 bit index expand).
-    uint64_t writtenEnd = 0U;
-    for (size_t i = 0U; i < draw.VertexBindings.size(); ++i) {
-        const uint64_t offset = prepared.SourceBindings[i].Offset;
-        const auto& bytes = draw.VertexBindings[i].Bytes;
-        if (offset > writtenEnd) {
-            std::memset(dstBytes + writtenEnd, 0, static_cast<size_t>(offset - writtenEnd));
+
+    if (localPayloadBytes > 0U) {
+        uint8_t* dstBytes = nullptr;
+        DkMemBlock targetBlock = nullptr;
+        uint32_t targetOffset = 0U;
+        uint32_t targetBlockBytes = 0U;
+        if (!AllocateGeometryStorage(localPayloadBytes, entry.Slab, entry.DedicatedMemory, entry.DedicatedBytes,
+                                     dstBytes, entry.BaseGpu, targetBlock, targetOffset, targetBlockBytes)) {
+            ReleaseSharedVertexBackings(entry);
+            return false;
         }
-        std::memcpy(dstBytes + offset, bytes.data(), bytes.size());
-        writtenEnd = offset + bytes.size();
-    }
-    if (prepared.Indexed) {
-        if (prepared.IndexOffset > writtenEnd) {
-            std::memset(dstBytes + writtenEnd, 0, static_cast<size_t>(prepared.IndexOffset - writtenEnd));
+        // Single-pass direct copy into CpuCached VRAM (zero intermediate heap
+        // staging vector, zero double-copy, NEON-widened 8->16 bit index expand).
+        uint64_t writtenEnd = 0U;
+        for (size_t i = 0U; i < draw.VertexBindings.size(); ++i) {
+            if (sharedBindingGpu[i] != DK_GPU_ADDR_INVALID) {
+                continue;
+            }
+            const uint64_t offset = localBindingOffsets[i];
+            const auto& bytes = draw.VertexBindings[i].Bytes;
+            if (offset > writtenEnd) {
+                std::memset(dstBytes + writtenEnd, 0, static_cast<size_t>(offset - writtenEnd));
+            }
+            std::memcpy(dstBytes + offset, bytes.data(), bytes.size());
+            writtenEnd = offset + bytes.size();
         }
-        if (draw.IndicesAre16Bit) {
-            std::memcpy(dstBytes + prepared.IndexOffset, draw.IndexBytes.data(), draw.IndexBytes.size());
-        } else {
-            auto* dstIndices = reinterpret_cast<uint16_t*>(dstBytes + prepared.IndexOffset);
-            const uint8_t* srcIndices = draw.IndexBytes.data();
-            const size_t count = draw.IndexBytes.size();
-            size_t idx = 0U;
+        if (prepared.Indexed) {
+            if (localIndexOffset > writtenEnd) {
+                std::memset(dstBytes + writtenEnd, 0, static_cast<size_t>(localIndexOffset - writtenEnd));
+            }
+            if (draw.IndicesAre16Bit) {
+                std::memcpy(dstBytes + localIndexOffset, draw.IndexBytes.data(), draw.IndexBytes.size());
+            } else {
+                auto* dstIndices = reinterpret_cast<uint16_t*>(dstBytes + localIndexOffset);
+                const uint8_t* srcIndices = draw.IndexBytes.data();
+                const size_t count = draw.IndexBytes.size();
+                size_t idx = 0U;
 #if defined(__aarch64__) && defined(__ARM_NEON)
-            for (; idx + 16U <= count; idx += 16U) {
-                const uint8x16_t v = vld1q_u8(srcIndices + idx);
-                vst1q_u16(dstIndices + idx, vmovl_u8(vget_low_u8(v)));
-                vst1q_u16(dstIndices + idx + 8U, vmovl_high_u8(v));
-            }
+                for (; idx + 16U <= count; idx += 16U) {
+                    const uint8x16_t v = vld1q_u8(srcIndices + idx);
+                    vst1q_u16(dstIndices + idx, vmovl_u8(vget_low_u8(v)));
+                    vst1q_u16(dstIndices + idx + 8U, vmovl_high_u8(v));
+                }
 #endif
-            for (; idx < count; ++idx) {
-                dstIndices[idx] = srcIndices[idx];
+                for (; idx < count; ++idx) {
+                    dstIndices[idx] = srcIndices[idx];
+                }
             }
         }
+        FlushGeometryStorage(entry.Slab, targetBlock, targetOffset, targetBlockBytes, localPayloadBytes);
+        uploadedBytesThisCall += localPayloadBytes;
+    } else {
+        entry.BaseGpu = firstSharedGpu;
     }
-    const uint32_t flushOff = targetOffset & ~63U;
-    const uint32_t flushEnd = std::min<uint32_t>(targetBlockBytes, AlignUp(targetOffset + payloadBytes, 64U));
-    if (flushEnd > flushOff) {
-        if (entry.Slab.Valid()) {
-            mGeometrySlabs[entry.Slab.SlabIndex].Dirty.Mark(flushOff, flushEnd);
-            mAnyGeometrySlabDirty = true;
-        } else {
-            dkMemBlockFlushCpuCache(targetBlock, flushOff, flushEnd - flushOff);
-        }
-    }
-    mGeometryUploaded = true;
-    for (const auto& sourceBinding : prepared.SourceBindings) {
-        if (sourceBinding.Binding < kPicaConstantVertexBinding) {
-            entry.Vertices.BindingOffset[sourceBinding.Binding] = static_cast<uint32_t>(sourceBinding.Offset);
+    for (size_t i = 0U; i < draw.VertexBindings.size(); ++i) {
+        const uint8_t binding = draw.VertexBindings[i].Binding;
+        if (binding < kPicaConstantVertexBinding && sharedBindingGpu[i] == DK_GPU_ADDR_INVALID) {
+            entry.Vertices.BindingOffset[binding] = localBindingOffsets[i];
         }
     }
     entry.Vertices.StreamBytes =
-        prepared.Indexed ? static_cast<uint32_t>(prepared.IndexOffset) : payloadBytes;
+        prepared.Indexed ? static_cast<uint32_t>(localIndexOffset) : localPayloadBytes;
     if (prepared.Indexed) {
-        entry.IndexOffset = prepared.IndexOffset;
+        entry.IndexOffset = localIndexOffset;
         entry.IndexBytes = prepared.VertexOrIndexCount * sizeof(uint16_t);
     }
     entry.DkBufferCount = FillDkVertexInputState(entry.Vertices, entry.BaseGpu, mConstantGpu, entry.DkAttribs,
                                                  entry.DkBuffers, entry.DkExtents);
+    if (hasAnySharedBinding) {
+        for (size_t i = 0U; i < draw.VertexBindings.size(); ++i) {
+            if (sharedBindingGpu[i] != DK_GPU_ADDR_INVALID) {
+                const uint8_t binding = draw.VertexBindings[i].Binding;
+                if (binding < entry.DkBufferCount) {
+                    entry.DkExtents[binding] = {sharedBindingGpu[i],
+                                                static_cast<uint32_t>(draw.VertexBindings[i].Bytes.size())};
+                }
+            }
+        }
+    }
     entry.DkLayoutHash = ComputeDkVertexInputLayoutHash(entry.DkAttribs, entry.DkBuffers, entry.DkBufferCount);
     entry.DkLayoutId = InternVertexLayoutId(entry.DkLayoutHash, entry.DkAttribs, entry.DkBuffers, entry.DkBufferCount);
 
@@ -2905,8 +3063,8 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
     }
     ++mStats.GeometryPersistentDraws;
     ++mStats.GeometryPersistentUploads;
-    mStats.GeometryPersistentUploadBytes += payloadBytes;
-    mGeometryUploadBytesThisFrame += payloadBytes;
+    mStats.GeometryPersistentUploadBytes += uploadedBytesThisCall;
+    mGeometryUploadBytesThisFrame += uploadedBytesThisCall;
     return true;
 }
 

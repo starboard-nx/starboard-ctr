@@ -244,19 +244,32 @@ struct Sm3dlPicaVulkanVertexBinding {
         Sm3dlPicaVertexInputRate::PerVertex;
     std::vector<uint8_t> Bytes;
     std::shared_ptr<const std::vector<uint8_t>> SharedBytes;
+    uint64_t SharedBackingVersion = 0;
+    uint32_t SharedByteOffset = 0;
+    uint32_t SharedByteSize = 0;
     uint64_t ContentVersion = 0;
     uint32_t SourcePhysicalAddress = 0;
     bool ContentVersionAvailable = false;
 
-    [[nodiscard]] std::span<const uint8_t> ResolvedBytes() const {
-      return SharedBytes != nullptr ? std::span<const uint8_t>(*SharedBytes)
-                                    : std::span<const uint8_t>(Bytes);
+    [[nodiscard]] std::span<const uint8_t> ResolvedBytes() const noexcept {
+      if (SharedBytes != nullptr) {
+        if (SharedByteSize != 0U) {
+          return std::span<const uint8_t>(
+              SharedBytes->data() + SharedByteOffset, SharedByteSize);
+        }
+        return std::span<const uint8_t>(*SharedBytes);
+      }
+      return std::span<const uint8_t>(Bytes);
     }
 
     std::vector<uint8_t> &MutableBytes() {
       if (SharedBytes != nullptr) {
-        Bytes.assign(SharedBytes->begin(), SharedBytes->end());
+        const auto view = ResolvedBytes();
+        Bytes.assign(view.begin(), view.end());
         SharedBytes.reset();
+        SharedBackingVersion = 0;
+        SharedByteOffset = 0;
+        SharedByteSize = 0;
       }
       ContentVersion = 0;
       ContentVersionAvailable = false;

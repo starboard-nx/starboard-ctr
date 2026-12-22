@@ -1521,6 +1521,125 @@ int main() {
             }
         }
     }
+    {
+        // Batch-coalesced shared vertex buffer capture (NW4C/BCH sub-meshes sharing
+        // one base vertex buffer): overlapping & within-4KiB slices merge into ONE
+        // shared buffer copy with ONE SharedBackingVersion, >4KiB gaps stay split,
+        // newly-visible slices inside the cached span hit with 0 copied bytes, and
+        // dynamic mutations invalidate and auto-demote cleanly.
+        Sm3dlNativeGame::NativeA32Memory coalMem;
+        Require(coalMem.MapRegion({"fcram", 0x14000000U, 0x20000U, true, false}, &error), error);
+        std::vector<uint8_t> initBytes(0x20000U);
+        for (size_t i = 0U; i < initBytes.size(); ++i) {
+            initBytes[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+        }
+        Require(coalMem.WriteBytes(0x14000000U, initBytes), "fill coalescing buffer");
+        Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView coalView(
+            coalMem, {{0x20000000U, 0x14000000U, 0x20000U}});
+        Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue cq(coalView, true);
+        cq.SetLeanCapture(true);
+
+        // Loader 0 base = 0x20001000, stride = 16 bytes (4 floats).
+        auto makeSliceDraw = [&](uint32_t firstVertex, uint32_t vertexCount) {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket p;
+            p.Indexed = false;
+            p.Registers[0x11DU] = 0x2001C000U >> 3U;
+            p.Registers[0x11CU] = 0x2001E000U >> 3U;
+            p.Registers[0x11EU] = 16U | (15U << 12U);
+            p.Registers[0x200U] = 0x20000000U >> 3U;
+            p.Registers[0x201U] = 0x00000003U; // attr 0 = float4 (16 B)
+            p.Registers[0x202U] = 0U;
+            p.Registers[0x203U] = 0x1000U; // loader 0 base = 0x20001000
+            p.Registers[0x204U] = 0U;
+            p.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+            p.Registers[0x228U] = vertexCount;
+            p.Registers[0x22AU] = firstVertex;
+            return p;
+        };
+
+        // Batch 1: 4 overlapping/adjacent slices in cluster A ([0..400), [100..600),
+        // [550..900), [1000..1200) -> 100-vertex = 1600B <= 4KiB gap) + 1 far slice
+        // in cluster B ([2000..2200) -> 800-vertex = 12800B > 4KiB gap, stays split!).
+        cq.BeginCommandListBatch();
+        Require(cq.SubmitDrawPacket(makeSliceDraw(0U, 400U), &error), error);
+        Require(cq.SubmitDrawPacket(makeSliceDraw(100U, 500U), &error), error);
+        Require(cq.SubmitDrawPacket(makeSliceDraw(550U, 350U), &error), error);
+        Require(cq.SubmitDrawPacket(makeSliceDraw(1000U, 200U), &error), error);
+        Require(cq.SubmitDrawPacket(makeSliceDraw(2000U, 200U), &error), error);
+        cq.EndCommandListBatch();
+        const auto d1 = cq.TakePendingDraws();
+        Require(d1.size() == 5U, "coalesced batch draw count mismatch");
+
+        // All 4 cluster-A draws share ONE backing vector (1200 * 16 = 19200 B) and ONE
+        // non-zero SharedBackingVersion; far slice B (200 * 16 = 3200 B) stayed split.
+        const auto &r0 = d1[0].Resources[0];
+        const auto &r1 = d1[1].Resources[0];
+        const auto &r2 = d1[2].Resources[0];
+        const auto &r3 = d1[3].Resources[0];
+        const auto &r4 = d1[4].Resources[0];
+        Require(r0.SharedBytes != nullptr && r0.SharedBytes == r1.SharedBytes &&
+                    r0.SharedBytes == r2.SharedBytes && r0.SharedBytes == r3.SharedBytes,
+                "overlapping/adjacent slices did not share one coalesced backing buffer");
+        Require(r0.SharedBackingVersion != 0U &&
+                    r0.SharedBackingVersion == r1.SharedBackingVersion &&
+                    r0.SharedBackingVersion == r2.SharedBackingVersion &&
+                    r0.SharedBackingVersion == r3.SharedBackingVersion,
+                "coalesced cluster slices did not share one backing version");
+        Require(r0.SharedBytes->size() == 1200U * 16U,
+                "coalesced cluster backing size mismatch");
+        Require(r4.SharedBytes != r0.SharedBytes && r4.SharedBackingVersion == 0U &&
+                    r4.ResolvedBytes().size() == 200U * 16U,
+                "far slice past 4KiB gap must stay split");
+        // CopiedBytes must equal cluster A (19200 B) + isolated slice B (3200 B) = 22400 B,
+        // NOT the uncoalesced sum (400+500+350+200+200)*16 = 26400 B.
+        Require(cq.Counters().CopiedBytes == (1200U + 200U) * 16U,
+                "coalesced batch copied more bytes than merged span");
+
+        // Exact byte-for-byte check for every slice!
+        const std::array<std::pair<uint32_t, uint32_t>, 5> expectedSlices{{
+            {0U, 400U}, {100U, 500U}, {550U, 350U}, {1000U, 200U}, {2000U, 200U},
+        }};
+        for (size_t i = 0U; i < expectedSlices.size(); ++i) {
+            const auto [firstV, countV] = expectedSlices[i];
+            const auto got = d1[i].Resources[0].ResolvedBytes();
+            const size_t off = 0x1000U + static_cast<size_t>(firstV) * 16U;
+            const size_t len = static_cast<size_t>(countV) * 16U;
+            Require(got.size() == len &&
+                        std::memcmp(got.data(), initBytes.data() + off, len) == 0,
+                    "coalesced slice byte content mismatch");
+        }
+
+        // Batch 2: brand-new sub-mesh [250..450) strictly inside already-cached cluster A
+        // must hit the vertex span cache with ZERO bytes copied and the SAME backing version!
+        const uint64_t copiedBeforeNewSlice = cq.Counters().CopiedBytes;
+        Require(cq.SubmitDrawPacket(makeSliceDraw(250U, 200U), &error), error);
+        const auto d2 = cq.TakePendingDraws();
+        Require(d2.size() == 1U &&
+                    d2[0].Resources[0].SharedBytes == r0.SharedBytes &&
+                    d2[0].Resources[0].SharedBackingVersion == r0.SharedBackingVersion &&
+                    d2[0].Resources[0].SharedByteOffset == 250U * 16U &&
+                    d2[0].Resources[0].SharedByteSize == 200U * 16U &&
+                    cq.Counters().CopiedBytes == copiedBeforeNewSlice,
+                "newly-visible sub-mesh inside cached span did not zero-copy hit");
+
+        // Savestate CaptureState / RestoreState must work cleanly with coalesced spans.
+        const auto savedCoalesced = cq.CaptureState();
+        Require(cq.RestoreState(savedCoalesced, &error), error);
+
+        // Dynamic vertex buffer mutation: writing into slice [100..600) must return
+        // exact updated bytes and invalidate the coalesced span.
+        const std::array<uint8_t, 4> mutVtx{0xFEU, 0xEDU, 0xFAU, 0xCEU};
+        Require(coalMem.WriteBytes(0x14001000U + 100U * 16U, mutVtx), "mutate coalesced vertex");
+        cq.BeginCommandListBatch();
+        Require(cq.SubmitDrawPacket(makeSliceDraw(100U, 500U), &error), error);
+        cq.EndCommandListBatch();
+        const auto dMut = cq.TakePendingDraws();
+        Require(dMut.size() == 1U &&
+                    dMut[0].Resources[0].ResolvedBytes().size() == 500U * 16U &&
+                    dMut[0].Resources[0].ResolvedBytes()[0] == 0xFEU &&
+                    dMut[0].Resources[0].ResolvedBytes()[3] == 0xCEU,
+                "mutated coalesced vertex slice did not refresh bytes");
+    }
 
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;

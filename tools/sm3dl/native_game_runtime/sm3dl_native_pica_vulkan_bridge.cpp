@@ -633,10 +633,17 @@ bool WithSm3dlPicaVulkanDrawView(
     }
     size_t bindingCount = 0;
     for (const auto& binding : vertexBindings) {
-      bindings[bindingCount++] = {binding.Binding, binding.ByteStride,
-                                  binding.InputRate ==
-                                      Sm3dlPicaVertexInputRate::PerInstance,
-                                  binding.ResolvedBytes()};
+      const bool hasBacking =
+          binding.SharedBytes != nullptr && binding.SharedBackingVersion != 0U;
+      bindings[bindingCount++] = {
+          binding.Binding,
+          binding.ByteStride,
+          binding.InputRate == Sm3dlPicaVertexInputRate::PerInstance,
+          binding.ResolvedBytes(),
+          hasBacking ? binding.SharedBackingVersion : 0U,
+          hasBacking ? binding.SharedByteOffset : 0U,
+          hasBacking ? std::span<const uint8_t>(*binding.SharedBytes)
+                     : std::span<const uint8_t>{}};
     }
     auto& attributes = scratch.Attributes;
     const size_t attributeCount = plan.VertexAttributes.size();

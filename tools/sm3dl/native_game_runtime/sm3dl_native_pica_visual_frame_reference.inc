@@ -93,11 +93,13 @@ bool EqualBytes(std::span<const uint8_t> left, std::span<const uint8_t> right) {
 bool EqualBindingBytes(const Sm3dlPicaVulkanVertexBinding &left,
                        const Sm3dlPicaVulkanVertexBinding &right) {
   if (left.SharedBytes != nullptr && left.SharedBytes == right.SharedBytes) {
-    return true;
+    return left.SharedByteOffset == right.SharedByteOffset &&
+           left.SharedByteSize == right.SharedByteSize;
   }
   if (left.ContentVersionAvailable && right.ContentVersionAvailable &&
       left.SourcePhysicalAddress == right.SourcePhysicalAddress &&
-      left.ContentVersion == right.ContentVersion) {
+      left.ContentVersion == right.ContentVersion &&
+      left.ResolvedBytes().size() == right.ResolvedBytes().size()) {
     return true;
   }
   return EqualBytes(left.ResolvedBytes(), right.ResolvedBytes());

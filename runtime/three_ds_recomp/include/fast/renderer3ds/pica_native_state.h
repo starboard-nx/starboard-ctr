@@ -145,6 +145,10 @@ struct PicaVertexBindingView {
     uint16_t ByteStride = 0;
     bool PerInstance = false;
     std::span<const uint8_t> Bytes;
+    // Optional coalesced backing vertex buffer shared across sub-mesh draws.
+    uint64_t BackingVersion = 0;
+    uint32_t BackingByteOffset = 0;
+    std::span<const uint8_t> BackingBytes;
 };
 
 struct PicaVertexAttributeView {

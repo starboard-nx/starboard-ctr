@@ -577,8 +577,7 @@ void FinalizeGeometryContract(
     constexpr uint64_t kMul = 0x9E3779B97F4A7C15ULL;
     for (size_t i = 0; i < bcount; ++i) {
       const auto &b = plan.VertexBindings[i];
-      const size_t bsize =
-          b.SharedBytes != nullptr ? b.SharedBytes->size() : b.Bytes.size();
+      const size_t bsize = b.ResolvedBytes().size();
       bSizes[i] = bsize;
       if (b.ContentVersionAvailable) {
         bAvailMask |= static_cast<uint8_t>(1U << i);
@@ -1893,6 +1892,9 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             vertexBinding.ContentVersion = resource->ContentVersion;
             vertexBinding.ContentVersionAvailable = resource->ContentVersionAvailable;
             if (resource->SharedBytes != nullptr) {
+              vertexBinding.SharedBackingVersion = resource->SharedBackingVersion;
+              vertexBinding.SharedByteOffset = resource->SharedByteOffset;
+              vertexBinding.SharedByteSize = resource->SharedByteSize;
               if constexpr (ConsumeResources) {
                 vertexBinding.SharedBytes = std::move(resource->SharedBytes);
               } else {

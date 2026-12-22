@@ -178,6 +178,8 @@ struct PicaCachedGeometry {
     std::array<DkVtxBufferState, kPicaVertexAttributeCount> DkBuffers{};
     std::array<DkBufExtents, kPicaVertexAttributeCount> DkExtents{};
     uint32_t DkBufferCount = 1;
+    std::array<uint64_t, kPicaConstantVertexBinding> SharedVertexBackings{};
+    uint8_t SharedVertexBackingCount = 0;
 };
 
 static_assert(sizeof(Renderer3ds::PicaVertexAttributeView) == 6U &&
@@ -561,6 +563,21 @@ class PicaResources {
                                   const std::array<DkVtxBufferState, kPicaVertexAttributeCount>& buffers,
                                   uint32_t bufferCount);
     std::vector<VertexLayoutEntry> mVertexLayouts;
+    struct SharedVertexGpuEntry {
+        SlabAllocation Slab;
+        DkMemBlock DedicatedMemory = nullptr;
+        uint32_t DedicatedBytes = 0;
+        DkGpuAddr BaseGpu = DK_GPU_ADDR_INVALID;
+        uint32_t ByteSize = 0;
+        uint32_t RefCount = 0;
+    };
+    bool AllocateGeometryStorage(uint32_t byteSize, SlabAllocation& slabOut, DkMemBlock& dedicatedOut,
+                                 uint32_t& dedicatedBytesOut, uint8_t*& cpuOut, DkGpuAddr& gpuOut,
+                                 DkMemBlock& blockOut, uint32_t& offsetOut, uint32_t& blockBytesOut);
+    void FlushGeometryStorage(const SlabAllocation& slab, DkMemBlock block, uint32_t offset, uint32_t blockBytes,
+                              uint32_t byteSize) noexcept;
+    void ReleaseSharedVertexBackings(GeometryGpuEntry& entry) noexcept;
+    std::unordered_map<uint64_t, SharedVertexGpuEntry> mSharedVertexGpu;
     std::unordered_map<uint64_t, GeometryGpuEntry> mGeometryGpu;
     std::array<GeometryL1Set, kGeometryL1Sets> mGeometryL1{};
     uint64_t mNextGeometryRevision = 1U;
