@@ -1828,6 +1828,9 @@ bool NativeA32WindowSession::RunFrame() {
           overlayResult.SuppressLowerPopupTransform);
       widescreenFilterStorage->SetLowerHudSuppressed(
           overlayResult.SuppressLowerHud);
+      if (overlayResult.SuppressSubtitleStrip) {
+        widescreenFilterStorage->SetLowerSubtitleComposeEnabled(false);
+      }
       widescreenFilterStorage->SetLastLowerTouch(
           physicalInputFrame.Hid.TouchPressed,
           static_cast<float>(physicalInputFrame.Hid.TouchX),

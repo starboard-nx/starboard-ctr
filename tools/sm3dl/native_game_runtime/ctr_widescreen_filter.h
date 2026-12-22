@@ -841,6 +841,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                  float nudgeX = 0.0F,
                                  float nudgeY = 0.0F) noexcept;
 
+    [[nodiscard]] bool SubtitleComposeAllowed() const noexcept {
+        return mLowerSubtitleComposeExplicit.load(std::memory_order_relaxed)
+                   ? mLowerSubtitleComposeEnabled.load(std::memory_order_relaxed)
+                   : (mLowerHudRegionCount == 0U ||
+                      mLowerHudComposeEnabled.load(std::memory_order_relaxed));
+    }
+
     [[nodiscard]] const CtrTitleProfile::LowerScreenAutoModeRule* ActiveSubtitleStripRule() const noexcept {
         const int active = mActiveAutoModeIndex.load(std::memory_order_relaxed);
         if (active < 0 || active >= static_cast<int>(mLowerAutoModeRuleCount)) {

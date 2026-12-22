@@ -4996,6 +4996,30 @@ void TestCtrWidescreenFilter() {
                     !subFilter.LowerSubtitleHasContent(),
                 "blank frame between subtitle lines must keep SubtitleStrip active with LowerSubtitleHasContent=false");
 
+        // Explicit SetLowerSubtitleComposeEnabled(false) must block SubtitleStrip
+        // lifting even while LowerHudComposeEnabled is true during a 3D scene
+        // (e.g. suppressing duplicate lower-screen "Skip" text while a native Skip
+        // pill is shown).
+        CtrTitleProfile::LowerHudRegion dummyHud{};
+        dummyHud.SrcLeft = 250.0F; dummyHud.SrcTop = 0.0F;
+        dummyHud.SrcRight = 320.0F; dummyHud.SrcBottom = 36.0F;
+        dummyHud.MaxDrawWidth = 76.0F; dummyHud.MaxDrawHeight = 36.0F;
+        dummyHud.AnchorX = 320.0F; dummyHud.AnchorY = 2.0F;
+        dummyHud.TargetX = 384.0F; dummyHud.TargetY = 9.0F;
+        dummyHud.Scale = 0.65F;
+        subFilter.SetLowerHudRegions(&dummyHud, 1U, 1U);
+        subFilter.SetLowerHudComposeEnabled(true);
+        subFilter.SetLowerSubtitleComposeEnabled(false);
+        Require(subFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "sub sup 3d");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sub sup upper xfer");
+        Require(subFilter.SubmitMemoryFill(colorClear, &deferred), "sub sup lower clear");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(92.0F, 184.0F, 228.0F, 200.0F)), "sub sup skip text");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sub sup lower xfer");
+        const auto supBatch = queue.TakePendingBatch();
+        Require(supBatch.Draws.size() == 1U && subFilter.LowerSubtitleStripActive(),
+                "SetLowerSubtitleComposeEnabled(false) must suppress subtitle lift even when HUD compose is ready");
+        subFilter.SetLowerSubtitleComposeEnabled(true);
+
         subFilter.Reset();
         Require(!subFilter.LowerSubtitleStripActive() && !subFilter.LowerSubtitleHasContent(),
                 "Reset() must clear SubtitleStrip active and content flags");

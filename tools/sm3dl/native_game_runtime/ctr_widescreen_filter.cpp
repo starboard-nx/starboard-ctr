@@ -317,13 +317,8 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             (!mLowerHudRequiresUpper3dScene || mCurrentUpper3dSceneSeen) &&
             (mLowerHudMinLowerDraws == 0U ||
              mLastLowerTexturedDraws.load(std::memory_order_relaxed) >= mLowerHudMinLowerDraws);
-        const bool subtitleComposeAllowed =
-            mLowerSubtitleComposeExplicit.load(std::memory_order_relaxed)
-                ? mLowerSubtitleComposeEnabled.load(std::memory_order_relaxed)
-                : (mLowerHudRegionCount == 0U ||
-                   mLowerHudComposeEnabled.load(std::memory_order_relaxed));
         const bool subtitleComposeReady =
-            (ActiveSubtitleStripRule() != nullptr) && subtitleComposeAllowed;
+            (ActiveSubtitleStripRule() != nullptr) && SubtitleComposeAllowed();
         const bool wantCompose =
             isFirstUpperPass &&
             mUpperTransfersPerFrame > 0U &&
@@ -764,7 +759,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             mWithheldUpperTransfer.has_value() && colorPhys == mComposedColorPhys;
         if (composingThisDraw && mHeldFillActive) {
             if (mPreserveLowerScreenDuringCompose.load(std::memory_order_relaxed) &&
-                ActiveSubtitleStripRule() == nullptr) {
+                (!SubtitleComposeAllowed() || ActiveSubtitleStripRule() == nullptr)) {
                 mQueue.RedirectHeldColorFill(kComposedLowerScratchColorPhys);
                 mComposedLowerScratchDrawn = true;
             } else {
@@ -957,7 +952,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             }
 
             if (composingThisDraw) {
-                if (const auto* activeSubtitleRule = ActiveSubtitleStripRule()) {
+                if (const auto* activeSubtitleRule =
+                        SubtitleComposeAllowed() ? ActiveSubtitleStripRule() : nullptr) {
                     const auto& sub = activeSubtitleRule->SubtitleSpec;
                     const bool isFullscreenBackdrop =
                         measured && (left <= 4.0F && right >= 316.0F && top <= 4.0F && bottom >= 236.0F);
