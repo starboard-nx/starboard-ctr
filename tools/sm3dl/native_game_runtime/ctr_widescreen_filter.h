@@ -174,6 +174,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mLowerPopupTransformSuppressed.store(suppressed, std::memory_order_relaxed);
     }
 
+    void SetLowerHudSuppressed(bool suppressed) noexcept {
+        const bool prev = mLowerHudSuppressed.exchange(suppressed, std::memory_order_relaxed);
+        if (suppressed && !prev) {
+            mLastMatchedLowerHudMask.store(0U, std::memory_order_relaxed);
+            mLastLowerHudPresenceMask.store(0U, std::memory_order_relaxed);
+            mLowerHudAbsentFrames.store(255U, std::memory_order_relaxed);
+        }
+    }
+
     void SetLowerHudRequiresUpper3dScene(bool required) noexcept {
         mLowerHudRequiresUpper3dScene = required;
     }
@@ -368,7 +377,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     }
 
     [[nodiscard]] bool LowerHudPresent() const noexcept {
-        return mLastLowerHudPresenceMask.load(std::memory_order_relaxed) != 0U;
+        return !mLowerHudSuppressed.load(std::memory_order_relaxed) &&
+               mLastLowerHudPresenceMask.load(std::memory_order_relaxed) != 0U;
     }
 
     void SetDebugLog(bool enabled) noexcept { mDebugLog = enabled; }
@@ -979,6 +989,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mLowerHudRequiresUpper3dScene = false;
     float mUpperDimModalScale = 0.0F;
     std::atomic<bool> mLowerPopupTransformSuppressed{false};
+    std::atomic<bool> mLowerHudSuppressed{false};
     std::array<CtrTitleProfile::LowerDrawProbe, CtrTitleProfile::kMaxLowerDrawProbes> mLowerDrawProbes{};
     uint8_t mLowerDrawProbeCount = 0U;
     std::array<uint64_t, CtrTitleProfile::kMaxLowerProbeQuads> mCurrentLowerProbeQuads{};

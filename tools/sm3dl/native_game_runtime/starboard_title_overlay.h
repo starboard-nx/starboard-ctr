@@ -152,6 +152,10 @@ struct TitleOverlayInputResult {
     bool OpenSettingsMenu = false;
     // Suppress LowerPopupTransform when the title knows no lower popup is open.
     bool SuppressLowerPopupTransform = false;
+    // Suppress lower-screen HUD extraction and RequireLowerHudPresent upper HUD
+    // relocation during non-gameplay states where the lower HUD stays resident
+    // (such as a Game Over screen whose own buttons overlap upper HUD bounds).
+    bool SuppressLowerHud = false;
     // Suppress the runtime's automatic lower-screen modal while the title's
     // native overlay is already presenting that lower-screen mode directly.
     bool SuppressAutoModal = false;

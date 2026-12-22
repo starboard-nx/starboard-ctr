@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sm3dl_native_a32_ctr_host.h"
+#include "starboard_title_hooks.h"
 
 #include <array>
 #include <cstddef>
@@ -34,6 +35,9 @@ struct CtrLayeredRomFsBuildOptions {
     std::filesystem::path ModsConfigPath;  // Optional config/mods.json.
     // Optional pre-opened base RomFS file (takes precedence over BaseRomFsPath I/O).
     std::shared_ptr<NativeA32CtrFile> BaseRomFsFile;
+    // Optional title-provided virtual RomFS overlay builder (applied before user mods).
+    void (*BuildVirtualFiles)(const StarboardCtr::TitleRomFsReader& reader,
+                              std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles) = nullptr;
 };
 
 class CtrLayeredRomFs;
@@ -100,6 +104,7 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
         BaseRomFs,
         HostFile,
         MemoryBuffer,
+        LazyMemory,
     };
 
     struct RomFsExtent {
@@ -158,6 +163,8 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     bool ReadBaseRomFsBytes(uint64_t absoluteOffset, std::span<uint8_t> dst);
     bool ReadHostFileBytes(size_t pathIndex, uint64_t fileOffset,
                            std::span<uint8_t> dst);
+    bool ReadLazyMemoryBytes(size_t generatorIndex, uint64_t fileOffset,
+                             uint64_t expectedLength, std::span<uint8_t> dst);
 
     struct CachedHostStream {
         size_t PathIndex = static_cast<size_t>(-1);
@@ -165,6 +172,16 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
         std::ifstream Stream;
     };
     static constexpr size_t kHostStreamCacheSlots = 8U;
+
+    struct CachedLazyBuffer {
+        size_t GeneratorIndex = static_cast<size_t>(-1);
+        uint64_t LastUse = 0;
+        std::vector<uint8_t> Data;
+    };
+    static constexpr size_t kLazyBufferCacheSlots = 4U;
+
+    using LazyGeneratorFn = std::function<bool(const StarboardCtr::TitleRomFsReadRangeFn&,
+                                               std::vector<uint8_t>&)>;
 
     std::filesystem::path mBaseRomFsPath;
     std::shared_ptr<NativeA32CtrFile> mBaseRomFsFile;
@@ -177,10 +194,15 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
 
     std::vector<std::filesystem::path> mHostFilePaths;
     std::vector<std::vector<uint8_t>> mMemoryBuffers;
+    std::vector<LazyGeneratorFn> mLazyGenerators;
 
     std::array<CachedHostStream, kHostStreamCacheSlots> mHostStreamCache{};
     uint64_t mHostStreamUseCounter = 0;
     std::mutex mHostStreamMutex;
+
+    std::array<CachedLazyBuffer, kLazyBufferCacheSlots> mLazyBufferCache{};
+    uint64_t mLazyBufferUseCounter = 0;
+    std::mutex mLazyBufferMutex;
 
     std::vector<std::string> mActiveModNames;
     std::vector<std::filesystem::path> mExeFsOverrideDirectories;

@@ -435,6 +435,7 @@ void NativeA32WindowSession::Setup() {
     modOptions.BaseRomFsSize = hostConfig.RomFsImageSize;
     modOptions.ModsDirectory = modsRoot;
     modOptions.ModsConfigPath = modsConfigPath;
+    modOptions.BuildVirtualFiles = StarboardCtr::GetTitleHooks().BuildVirtualRomFsFiles;
     std::string modError;
     auto modResult = Sm3dlNativeGame::DiscoverAndBuildCtrMods(modOptions, &modError);
     if (!modError.empty()) {

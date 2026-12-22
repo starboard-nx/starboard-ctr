@@ -301,6 +301,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperWideOverlaySeenThisPass = false;
         const bool hudComposeReady =
             mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
+            !mLowerHudSuppressed.load(std::memory_order_relaxed) &&
             mUpperPauseDimStreak < 2U &&
             mLowerHudRegionCount > 0U &&
             (!mLowerHudRequiresUpper3dScene || mCurrentUpper3dSceneSeen) &&
@@ -876,7 +877,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             const CtrTitleProfile::LowerHudRegion* matched = nullptr;
             float lowerNudgeX = 0.0F;
             float lowerNudgeY = 0.0F;
-            if (measured && drawW > 0.0F && drawH > 0.0F) {
+            if (!mLowerHudSuppressed.load(std::memory_order_relaxed) &&
+                measured && drawW > 0.0F && drawH > 0.0F) {
                 const bool topDialog = mUpperTopDialogActive.load(std::memory_order_relaxed);
                 const bool bottomDialog = mUpperBottomDialogActive.load(std::memory_order_relaxed);
                 constexpr float kTol = 2.5F;
@@ -1775,8 +1777,9 @@ CtrWidescreenFilter::UpperHudMatch CtrWidescreenFilter::MatchUpperHudRegion(
             continue;
         }
         if (r.RequireLowerHudPresent &&
-            mLastLowerHudPresenceMask.load(std::memory_order_relaxed) == 0U &&
-            lowerAbsentFrames > r.LowerHudGraceFrames) {
+            (mLowerHudSuppressed.load(std::memory_order_relaxed) ||
+             (mLastLowerHudPresenceMask.load(std::memory_order_relaxed) == 0U &&
+              lowerAbsentFrames > r.LowerHudGraceFrames))) {
             continue;
         }
         const float padL = (r.OffscreenSlideMargin > 0.0F && left < 0.0F)

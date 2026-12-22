@@ -17,6 +17,7 @@ struct CtrTitleProfile;
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -264,6 +265,32 @@ struct MiiSaveSlotLayout {
     }
 };
 
+struct TitleRomFsReader {
+    void* Context = nullptr;
+    // Locates a file in the base RomFS image (path with or without leading '/'),
+    // returning its absolute offset and byte size inside the base RomFS backing file.
+    bool (*LocateFile)(void* ctx, std::string_view path,
+                       uint64_t* outAbsoluteOffset, uint64_t* outSize) = nullptr;
+    // Reads arbitrary bytes from the base RomFS backing file at absoluteOffset.
+    bool (*ReadRange)(void* ctx, uint64_t absoluteOffset,
+                      std::span<uint8_t> destination) = nullptr;
+    // Lists all base RomFS file paths (with leading '/') under dirPrefix.
+    void (*ListFiles)(void* ctx, std::string_view dirPrefix,
+                      std::vector<std::string>& outPaths) = nullptr;
+};
+
+using TitleRomFsReadRangeFn = std::function<bool(uint64_t absoluteOffset, std::span<uint8_t> dst)>;
+
+// Virtual RomFS file synthesized purely from the player's own base RomFS at boot
+// (either eager StaticData or on-demand LazyGenerator with exact VirtualSize).
+struct TitleVirtualRomFsFile {
+    std::string Path;
+    uint64_t VirtualSize = 0U;
+    std::vector<uint8_t> StaticData;
+    std::function<bool(const TitleRomFsReadRangeFn& readBaseRange,
+                       std::vector<uint8_t>& outBytes)> LazyGenerator;
+};
+
 struct TitleHooks {
     TitleIdentity Identity{};
     SettingsMenuTheme MenuTheme{};
@@ -325,6 +352,10 @@ struct TitleHooks {
     // whether any changed. For wording that names hardware the title no
     // longer runs on.
     bool (*PatchDecompressedData)(std::span<uint8_t> data) noexcept = nullptr;
+    // Optional virtual RomFS overlay builder invoked once at mount time with
+    // read-only access to the user's base RomFS image (user mods override these).
+    void (*BuildVirtualRomFsFiles)(const TitleRomFsReader& reader,
+                                   std::vector<TitleVirtualRomFsFile>& outFiles) = nullptr;
 };
 
 namespace detail {

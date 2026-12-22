@@ -529,15 +529,30 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
             object->FileClosed = encoded.value("file_closed", false);
             object->SaveJournalWriter = encoded.value("save_journal_writer", uint64_t{0});
             object->FilePriority = encoded.value("file_priority", uint32_t{0});
+            bool bindRomFsOverride = false;
             if (isRomFsFile) {
-                if (mConfig.RomFsOverride != nullptr) {
-                    if (object->FileOffset != 0U ||
-                        object->FileSize != mConfig.RomFsOverride->Size()) {
-                        throw std::runtime_error(
-                            "restored RomFS override view is incompatible");
-                    }
-                } else if (object->FileOffset != mConfig.RomFsImageOffset ||
-                           object->FileSize != mConfig.RomFsImageSize) {
+                if (mConfig.RomFsOverride != nullptr &&
+                    object->FileOffset == 0U &&
+                    object->FileSize == mConfig.RomFsOverride->Size()) {
+                    bindRomFsOverride = true;
+                } else if (object->FileOffset == mConfig.RomFsImageOffset &&
+                           object->FileSize == mConfig.RomFsImageSize &&
+                           (mConfig.Filesystem != nullptr ||
+                            !mConfig.RomFsImagePath.empty())) {
+                    // Pre-override savestates (for example from an earlier
+                    // version before built-in virtual RomFS overlays existed)
+                    // cache the base RomFS metadata table in guest RAM. Bind
+                    // their restored file handle to the unmodified base RomFS
+                    // so existing savestates continue to load cleanly.
+                    bindRomFsOverride = false;
+                    object->FilePath =
+                        mConfig.Filesystem != nullptr
+                            ? std::filesystem::path(mConfig.RomFsContentPath)
+                            : mConfig.RomFsImagePath;
+                } else if (mConfig.RomFsOverride != nullptr) {
+                    throw std::runtime_error(
+                        "restored RomFS override view is incompatible");
+                } else {
                     throw std::runtime_error(
                         "restored RomFS service view is incompatible");
                 }
@@ -558,7 +573,7 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                     object->FileBackend =
                         std::make_shared<NativeA32CtrMemoryFile>(systemArchive->RomFs);
                 }
-            } else if (isRomFsFile && mConfig.RomFsOverride != nullptr) {
+            } else if (isRomFsFile && bindRomFsOverride) {
                 const uint64_t overrideSize = mConfig.RomFsOverride->Size();
                 if (object->FileOffset > overrideSize ||
                     object->FileSize > overrideSize - object->FileOffset) {
