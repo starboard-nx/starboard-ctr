@@ -159,6 +159,10 @@ struct TitleOverlayInputResult {
     // Suppress the runtime's automatic lower-screen modal while the title's
     // native overlay is already presenting that lower-screen mode directly.
     bool SuppressAutoModal = false;
+    // Suppress automatic lower-screen SubtitleStrip lifting while the title's
+    // native overlay is presenting its own prompt (such as a cutscene skip pill)
+    // so raw lower-screen button text is not duplicated at bottom-center.
+    bool SuppressSubtitleStrip = false;
     // Optional bottom-left horizontal clearance (logical pixels at 720p) when
     // the title draws a persistent bottom-left widget (e.g. minimap) so host
     // bottom-edge status toasts sit cleanly beside it without overlapping.

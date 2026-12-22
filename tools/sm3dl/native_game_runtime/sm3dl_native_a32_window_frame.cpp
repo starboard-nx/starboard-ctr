@@ -1038,7 +1038,8 @@ bool NativeA32WindowSession::RunFrame() {
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
       widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
           titleNativeOverlay.Enabled());
-      widescreenFilterStorage->SetLowerSubtitleComposeEnabled(!ovPre.ModalOpen);
+      widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
+          !ovPre.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
     }
   }
   const bool hostGuiVisiblePre =
@@ -2034,7 +2035,8 @@ bool NativeA32WindowSession::RunFrame() {
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
       widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
           titleNativeOverlay.Enabled());
-      widescreenFilterStorage->SetLowerSubtitleComposeEnabled(!ovPostInput.ModalOpen);
+      widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
+          !ovPostInput.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
     }
     // Consume Minus/Select when overlay toggle is owned by BottomScreenCenteredOverlay.
     physicalInputFrame.Hid.Buttons &=
