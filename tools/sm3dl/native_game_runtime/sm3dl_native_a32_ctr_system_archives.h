@@ -41,6 +41,10 @@ constexpr uint32_t kCtrSharedFontTwnTitleLow = 0x00014302U;
 constexpr uint32_t kCtrSharedFontMemorySize = 0x332000U;
 constexpr uint32_t kCtrSharedFontHeaderSize = 0x80U;
 constexpr uint32_t kCtrSharedFontAddress = 0x18000000U;
+// Alternate shared font address used when a title expands its linear heap
+// beyond 64 MiB (0x18000000): remains inside the 128 MiB FCRAM linear window
+// (0x14000000..0x1C000000) so osConvertVirtToPhys and PICA address it normally.
+constexpr uint32_t kCtrExpandedSharedFontAddress = 0x1B000000U;
 constexpr uint32_t kAptGetSharedFontRequest = 0x00440000U;
 constexpr uint32_t kAptGetSharedFontResponse = 0x00440082U;
 

@@ -763,6 +763,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     NativeA32HostResult HandleResourceLimitValues(
         bool current, sm3dl::recomp::a32::GuestState& state,
         NativeA32Memory& memory, NativeA32CtrSvcEvent event);
+    [[nodiscard]] uint32_t SharedFontAddress() const noexcept;
     NativeA32HostResult
     HandleControlMemory(sm3dl::recomp::a32::GuestState& state,
                         NativeA32Memory& memory, NativeA32CtrSvcEvent event);

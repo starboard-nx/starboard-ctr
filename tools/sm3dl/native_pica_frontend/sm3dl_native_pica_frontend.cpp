@@ -38,7 +38,7 @@ constexpr uint16_t kPicaCommandBufferAddress0 = 0x23AU;
 constexpr uint16_t kPicaCommandBufferJump0 = 0x23CU;
 constexpr uint16_t kPicaCommandBufferJump1 = 0x23DU;
 // A list that jumps to itself must not trap the host.
-constexpr uint32_t kMaximumCommandBufferJumps = 4096U;
+constexpr uint32_t kMaximumCommandBufferJumps = 16384U;
 constexpr uint16_t kPicaGeometryShaderBase = 0x280U;
 constexpr uint16_t kPicaVertexShaderBase = 0x2B0U;
 constexpr uint16_t kPicaPipelineUseGeometryShader = 0x229U;
@@ -2023,10 +2023,6 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
         SetError(error, "PICA command buffer jump has no memory reader");
         return false;
     }
-    if (++jumpCount > kMaximumCommandBufferJumps) {
-        SetError(error, "PICA command buffer jump limit exceeded");
-        return false;
-    }
     const uint64_t jumpSize =
         uint64_t{mPicaRegisters[kPicaCommandBufferSize0 + channel] &
                  0x000FFFFFU} *
@@ -2034,6 +2030,13 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
     const uint32_t jumpAddress =
         (mPicaRegisters[kPicaCommandBufferAddress0 + channel] & 0x0FFFFFFFU) *
         8U;
+    if (++jumpCount > kMaximumCommandBufferJumps) {
+        std::fprintf(stderr, "SM3DL_PICA_JUMP_LIMIT count=%u ch=%u addr=0x%08x size=0x%llx from=0x%08x\n",
+                     jumpCount, channel, jumpAddress,
+                     static_cast<unsigned long long>(jumpSize), commandListAddress);
+        SetError(error, "PICA command buffer jump limit exceeded");
+        return false;
+    }
     uint32_t nextGuestAddress = 0;
     if (jumpSize == 0U || jumpSize > kMaximumCommandListBytes) {
         SetError(error, "PICA command buffer jump target is not readable");

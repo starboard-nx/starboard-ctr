@@ -1,6 +1,7 @@
 #include "sm3dl_native_a32_process.h"
 #include "sm3dl_native_a32_memory_region.h"
 #include "sm3dl_native_compiled_functions.h"
+#include "sm3dl_native_load_boost.h"
 #include "sm3dl_native_owner_call_adapter.h"
 #include "sm3dl_native_true_aot_blocks.h"
 
@@ -625,8 +626,20 @@ void TestPrioritySchedulerAndTls(bool testScheduler = true) {
         static_cast<uint32_t>(Sm3dlNativeGame::NativeA32ThreadStatus::Ready);
     Expect(process.RestoreState(background, &error) && !process.OnlyBackgroundThreadsReady(),
            "foreground-priority service work must complete before host yield");
+    Expect(process.PrimaryThreadWaiting() && process.OnlySecondaryThreadsReady(),
+           "OnlySecondaryThreadsReady must report ready near-primary secondary threads when primary waits");
     Expect(process.DispatchBlockBudget(1'000'000U) == 1'000'000U,
            "foreground service work must retain its full dispatch budget");
+    {
+        background["current_thread_id"] = 1U;
+        Expect(process.RestoreState(background, &error), error.c_str());
+        Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secScope(16'384U);
+        Expect(process.DispatchBlockBudget(1'000'000U) == 16'384U &&
+                   process.DispatchBlockBudget(4096U) == 4096U,
+               "scoped secondary block quantum must bound foreground-priority secondary threads");
+    }
+    Expect(process.DispatchBlockBudget(1'000'000U) == 1'000'000U,
+           "secondary block quantum must restore to unbounded on scope exit");
 
     // svcSleepThread(0) yields to the next ready thread of its own priority.
     const auto ready = static_cast<uint32_t>(Sm3dlNativeGame::NativeA32ThreadStatus::Ready);

@@ -895,6 +895,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "SM3DL_NATIVE_YAZ0 and SM3DL_NATIVE_LIBC disabled by config\n");
             }
             Sm3dlNativeGame::SetSwitchElfAotProloguePatches(patches);
+            std::vector<Sm3dlNativeGame::SwitchElfAotImm32Patch> imm32Patches;
+            for (const StarboardCtr::TitleAotImm32Patch& p : StarboardCtr::GetTitleHooks().AotImm32Patches) {
+                imm32Patches.push_back({p.OwnerGuestPc, p.OldImm32, p.NewImm32, p.MaxMatches});
+            }
+            Sm3dlNativeGame::SetSwitchElfAotImm32Patches(imm32Patches);
         }
         const double bootPatchMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bootPatchStart).count();

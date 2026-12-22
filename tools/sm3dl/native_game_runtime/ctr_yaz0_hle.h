@@ -787,6 +787,14 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
                 if (flagMask == 0U) {
                     flags = srcPtr[srcIdx++];
                     --remSrc;
+                    if (flags == 0xFFU && remSrc >= 8U && destCount >= 8) {
+                        std::memcpy(outData + outPos, srcPtr + srcIdx, 8U);
+                        outPos += 8U;
+                        srcIdx += 8U;
+                        remSrc -= 8U;
+                        destCount -= 8;
+                        continue;
+                    }
                     flagMask = 0x80U;
                     if (remSrc == 0U) {
                         break;
@@ -929,6 +937,15 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
             if (flagMask == 0U) {
                 flags = srcPtr[srcIdx++];
                 --remSrc;
+                if (flags == 0xFFU && remSrc >= 8U && destCount >= 8) {
+                    ensureOutSpace(8U);
+                    std::memcpy(outBuf.data() + outPos, srcPtr + srcIdx, 8U);
+                    outPos += 8U;
+                    srcIdx += 8U;
+                    remSrc -= 8U;
+                    destCount -= 8;
+                    continue;
+                }
                 flagMask = 0x80U;
                 if (remSrc == 0U) {
                     break;

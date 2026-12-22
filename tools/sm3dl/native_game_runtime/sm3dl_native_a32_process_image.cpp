@@ -360,6 +360,49 @@ LoadNativeA32ProcessImageManifest(std::span<const uint8_t> encodedManifest,
     }
 }
 
+bool ApplyMinAppMemoryBytes(NativeA32ProcessImageManifest& manifest,
+                            uint32_t minAppMemoryBytes) noexcept {
+    constexpr uint32_t kMaxExpandedLinearHeapBytes = 0x07000000U; // 112 MiB (leaves 0x1B000000..0x1C000000 free)
+    constexpr uint32_t kCtrConfigMemAddress = 0x1FF80000U;
+    constexpr size_t kConfigMemAppMemAllocOffset = 0x40U;
+    if (minAppMemoryBytes == 0U || manifest.PageSize == 0U) {
+        return false;
+    }
+    const uint32_t clamped = std::min(minAppMemoryBytes, kMaxExpandedLinearHeapBytes);
+    const uint32_t aligned = (clamped + (manifest.PageSize - 1U)) & ~(manifest.PageSize - 1U);
+    if (aligned == 0U || aligned > kMaxExpandedLinearHeapBytes) {
+        return false;
+    }
+    bool changed = false;
+    if (manifest.LinearHeapSize < aligned) {
+        manifest.LinearHeapSize = aligned;
+        changed = true;
+    }
+    if (manifest.ResourceLimitValues[1] < aligned) {
+        manifest.ResourceLimitValues[1] = aligned;
+        changed = true;
+    }
+    for (auto& region : manifest.SystemRegions) {
+        if (region.Address == kCtrConfigMemAddress &&
+            region.InitialBytes.size() >= kConfigMemAppMemAllocOffset + 4U) {
+            const uint32_t current =
+                static_cast<uint32_t>(region.InitialBytes[kConfigMemAppMemAllocOffset]) |
+                (static_cast<uint32_t>(region.InitialBytes[kConfigMemAppMemAllocOffset + 1U]) << 8U) |
+                (static_cast<uint32_t>(region.InitialBytes[kConfigMemAppMemAllocOffset + 2U]) << 16U) |
+                (static_cast<uint32_t>(region.InitialBytes[kConfigMemAppMemAllocOffset + 3U]) << 24U);
+            if (current < aligned) {
+                region.InitialBytes[kConfigMemAppMemAllocOffset] = static_cast<uint8_t>(aligned & 0xFFU);
+                region.InitialBytes[kConfigMemAppMemAllocOffset + 1U] = static_cast<uint8_t>((aligned >> 8U) & 0xFFU);
+                region.InitialBytes[kConfigMemAppMemAllocOffset + 2U] = static_cast<uint8_t>((aligned >> 16U) & 0xFFU);
+                region.InitialBytes[kConfigMemAppMemAllocOffset + 3U] = static_cast<uint8_t>((aligned >> 24U) & 0xFFU);
+                changed = true;
+            }
+            break;
+        }
+    }
+    return changed;
+}
+
 bool MountNativeA32ProcessImage(NativeA32Process& process,
                                 const NativeA32ProcessImageManifest& manifest,
                                 const std::filesystem::path& codeBinOverride,

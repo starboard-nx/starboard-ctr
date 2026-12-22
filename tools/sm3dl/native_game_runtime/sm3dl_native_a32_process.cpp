@@ -438,6 +438,17 @@ bool NativeA32Process::HasReadyThread() const {
     return false;
 }
 
+bool NativeA32Process::OnlySecondaryThreadsReady() const {
+    if (mPrimaryThreadStatus != NativeA32ThreadStatus::Waiting) return false;
+    for (const auto& thread : mSecondaryThreads) {
+        if (thread.Status == NativeA32ThreadStatus::Ready ||
+            thread.Status == NativeA32ThreadStatus::Running) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool NativeA32Process::OnlyBackgroundThreadsReady() const {
     if (mPrimaryThreadStatus != NativeA32ThreadStatus::Waiting) return false;
     for (const auto& thread : mSecondaryThreads) {
@@ -452,11 +463,17 @@ uint32_t NativeA32Process::DispatchBlockBudget(uint32_t requested) const {
     // Polling workers must not consume a foreground-sized quantum while all
     // foreground work waits on host events. Preserve their PC and resume them
     // after event delivery; this changes no guest clocks or thread priorities.
-    // Pure zero-draw loading slices temporarily raise the quantum to 100,000
+    // Pure zero-draw loading slices temporarily raise the quantum to 12,000
     // via ScopedNativeBackgroundBlockQuantum while gameplay draws keep 10,000.
     const uint32_t backgroundQuantum = NativeBackgroundBlockQuantum();
-    return OnlyBackgroundThreadsReady() ? std::min(requested, backgroundQuantum)
-                                       : requested;
+    if (OnlyBackgroundThreadsReady()) {
+        return std::min(requested, backgroundQuantum);
+    }
+    const uint32_t secondaryQuantum = NativeSecondaryBlockQuantum();
+    if (secondaryQuantum != 0U && mCurrentThreadId != 0U) {
+        return std::min(requested, secondaryQuantum);
+    }
+    return requested;
 }
 
 std::optional<uint32_t> NativeA32Process::NextReadyThreadId() const {

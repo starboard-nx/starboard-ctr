@@ -581,9 +581,10 @@ NativeA32HostResult NativeA32CtrHostServices::HandleAptRequest(
             font->FileSize = kCtrSharedFontMemorySize;
         }
         const uint32_t handle = CreateHandle(font);
+        const uint32_t sharedFontAddr = SharedFontAddress();
         if (memory.Write32(commandBuffer, kAptGetSharedFontResponse) &&
             memory.Write32(commandBuffer + 4U, kResultSuccess) &&
-            memory.Write32(commandBuffer + 8U, kCtrSharedFontAddress) &&
+            memory.Write32(commandBuffer + 8U, sharedFontAddr) &&
             memory.Write32(commandBuffer + 12U, kCopyHandleDescriptor) &&
             memory.Write32(commandBuffer + 16U, handle)) {
             state.r[0] = kResultSuccess;

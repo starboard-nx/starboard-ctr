@@ -142,6 +142,28 @@ struct SwitchElfAotProloguePatch {
 // is materialized (must be called before the title plugin is loaded).
 void SetSwitchElfAotProloguePatches(std::span<const SwitchElfAotProloguePatch> patches);
 
+// Load-time AArch64 AOT immediate-constant patch applied within a single
+// compiled guest function before RX code mapping (high-16 shifted `movz wRd`).
+struct SwitchElfAotImm32Patch {
+    uint32_t OwnerGuestPc = 0U;
+    uint32_t OldImm32 = 0U;
+    uint32_t NewImm32 = 0U;
+    uint32_t MaxMatches = 4U;
+};
+
+// Rewrites validated `movz wRd, #(OldImm32 >> 16), lsl #16` instructions inside
+// each patch's exact compiled guest function body before RX mapping.
+[[nodiscard]] size_t ApplySwitchElfAotImm32Patches(
+    std::span<uint8_t> materializedImage,
+    uintptr_t runtimeLoadBias,
+    uint64_t queryExportOffset,
+    std::span<const SwitchElfAotImm32Patch> patches,
+    size_t* outSitesPatched = nullptr) noexcept;
+
+// Registers load-time AOT immediate patches applied when the Switch title
+// plugin is materialized (must be called before the title plugin is loaded).
+void SetSwitchElfAotImm32Patches(std::span<const SwitchElfAotImm32Patch> patches);
+
 #if defined(__SWITCH__)
 // Default host C/C++ ABI import table for Switch AArch64 whole-AOT title plugins.
 [[nodiscard]] std::span<const SwitchElfImport> DefaultSwitchElfHostImports() noexcept;

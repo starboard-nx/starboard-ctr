@@ -2095,6 +2095,41 @@ void TestAptGetSharedFont() {
                 kernelHost.SvcEvents().back().Name == "MapMemoryBlock:kernel-chosen-address-unsupported",
             "MapMemoryBlock at address 0 of another object was not named: " +
                 kernelHost.SvcEvents().back().Name);
+
+    // Expanded 96 MiB linear heap (0x14000000..0x1A000000) automatically moves
+    // the shared font to 0x1B000000 so it never collides with linear allocations.
+    NativeA32CtrHostConfig expandedConfig = MakeConfig();
+    expandedConfig.LinearHeapSize = 0x06000000U;
+    expandedConfig.ResourceLimitValues[1] = 0x06000000U;
+    NativeA32CtrHostServices expandedHost(expandedConfig);
+    NativeA32Process expandedProcess(registry, expandedHost);
+    MakeGuestThreads(expandedProcess);
+    GuestThreads expandedGuest{expandedHost, expandedProcess};
+    const uint32_t expandedSrv = OpenSrv(expandedGuest);
+    uint32_t expandedApt = 0;
+    Require(GetServiceHandle(expandedGuest, expandedSrv, "APT:U", &expandedApt) == NativeA32HostAction::Resume,
+            "APT:U was not opened in expanded-memory process");
+    uint32_t expandedAddr = 0, expandedHandle = 0, expandedHeader = 0;
+    auto& expandedState = expandedGuest.State(0);
+    Require(expandedProcess.Memory().Write32(0x1FF82080, 0x00440000U), "cannot write expanded APT:GetSharedFont");
+    expandedState.r[0] = expandedApt;
+    Require(expandedGuest.Svc(0, 0x32) == NativeA32HostAction::Resume &&
+                expandedProcess.Memory().Read32(0x1FF82080, &expandedHeader) && expandedHeader == 0x00440082U &&
+                expandedProcess.Memory().Read32(0x1FF82088, &expandedAddr) && expandedAddr == 0x1B000000U &&
+                expandedProcess.Memory().Read32(0x1FF82090, &expandedHandle) && expandedHandle != 0U,
+            "expanded-memory APT:GetSharedFont did not relocate shared font to 0x1B000000");
+    expandedState.r[0] = expandedHandle;
+    expandedState.r[1] = 0U;
+    expandedState.r[2] = 1U;
+    expandedState.r[3] = 0x10000000U;
+    uint32_t expandedMagic = 0, expandedTglp = 0, expandedTglpMagic = 0;
+    Require(expandedGuest.Svc(0, 0x1F) == NativeA32HostAction::Resume && expandedState.r[0] == 0U &&
+                expandedProcess.Memory().Read32(0x1B000080U, &expandedMagic) && expandedMagic == 0x554E4643U &&
+                expandedProcess.Memory().Read32(0x1B000080U + 0x14U + 0x10U, &expandedTglp) &&
+                expandedTglp > 0x1B000000U && expandedTglp < 0x1B332000U &&
+                expandedProcess.Memory().Read32(expandedTglp - 8U, &expandedTglpMagic) &&
+                expandedTglpMagic == 0x504C4754U,
+            "expanded-memory MapMemoryBlock did not map and relocate shared font at 0x1B000000");
 }
 
 // --- Library applet in APT (Mii selector, 0x402) --------------------------

@@ -142,7 +142,7 @@ class CtrRightEyeSkip {
         Memory& memory, uint32_t framework, uint32_t& director,
         uint32_t& left, uint32_t& lower, uint32_t& right) {
         if (!memory.Read32(framework + kDirectorOffset, &director) ||
-            director < 0x08000000U || director >= 0x18000000U ||
+            director < 0x08000000U || director >= 0x1C000000U ||
             (director & 3U) != 0U) {
             return false;
         }
@@ -180,7 +180,7 @@ class CtrRightEyeSkip {
     [[nodiscard]] static bool LooksLikeSeadDirector(
         Memory& memory, uint32_t director,
         const SeadMethodTreeNames& names) {
-        if (!names.Valid() || director < 0x08000000U || director >= 0x18000000U ||
+        if (!names.Valid() || director < 0x08000000U || director >= 0x1C000000U ||
             (director & 3U) != 0U) {
             return false;
         }

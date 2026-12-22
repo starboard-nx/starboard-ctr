@@ -1208,6 +1208,13 @@ NativeA32HostResult NativeA32CtrHostServices::HandleControlMemory(
     return {NativeA32HostAction::Resume};
 }
 
+uint32_t NativeA32CtrHostServices::SharedFontAddress() const noexcept {
+    const uint64_t linearEnd =
+        static_cast<uint64_t>(mConfig.LinearHeapBaseAddress) + mConfig.LinearHeapSize;
+    return linearEnd > kCtrSharedFontAddress ? kCtrExpandedSharedFontAddress
+                                             : kCtrSharedFontAddress;
+}
+
 std::vector<std::string> ParseCtrSvcTraceRules(std::string_view text) {
     std::vector<std::string> rules;
     size_t start = 0;
@@ -1532,7 +1539,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
         // pointers are relocated there); some titles map it this way.
         const bool kernelAddress = state.r[1] == 0U;
         const bool fontBlock = memoryBlock != nullptr && memoryBlock->Object->Type == "shared_memory:apt_font";
-        const uint32_t address = kernelAddress && fontBlock ? kCtrSharedFontAddress : state.r[1];
+        const uint32_t sharedFontAddr = SharedFontAddress();
+        const uint32_t address = kernelAddress && fontBlock ? sharedFontAddr : state.r[1];
         const uint32_t permissions = state.r[2];
         const uint32_t otherPermissions = state.r[3];
         // Library applet block (APT): it comes from the heap, so Azahar
@@ -1569,7 +1577,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
         // relocated to the address that APT returned (as on the console).
         std::vector<uint8_t> initialBytes;
         if (memoryBlock->Object->Type == "shared_memory:apt_font" &&
-            !BuildCtrSharedFontMemory(kCtrSharedFontAddress, &initialBytes)) {
+            !BuildCtrSharedFontMemory(sharedFontAddr, &initialBytes)) {
             event.Name += ":shared-font-unavailable";
             mSvcEvents.push_back(std::move(event));
             return {NativeA32HostAction::Wait};

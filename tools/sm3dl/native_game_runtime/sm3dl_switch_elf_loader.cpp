@@ -854,24 +854,26 @@ inline void WritePatchLe64(uint8_t* p, uint64_t v) noexcept {
 
 std::mutex gPendingProloguePatchMutex;
 std::vector<SwitchElfAotProloguePatch> gPendingProloguePatches;
+std::vector<SwitchElfAotImm32Patch> gPendingImm32Patches;
 
-} // namespace
+struct ParsedRustAotDispatchTable {
+    uint32_t DispatchPageShift = 0U;
+    uint32_t DispatchBasePage = 0U;
+    uint32_t DispatchLastPage = 0U;
+    uint64_t DispOff = 0U;
+    uint64_t PageOff = 0U;
+    uint64_t PageCount = 0U;
+    uint32_t TotalEntries = 0U;
+};
 
-void SetSwitchElfAotProloguePatches(std::span<const SwitchElfAotProloguePatch> patches) {
-    std::lock_guard<std::mutex> lock(gPendingProloguePatchMutex);
-    gPendingProloguePatches.assign(patches.begin(), patches.end());
-}
-
-size_t ApplySwitchElfAotProloguePatches(
-    std::span<uint8_t> materializedImage,
-    uintptr_t runtimeLoadBias,
-    uint64_t queryExportOffset,
-    std::span<const SwitchElfAotProloguePatch> patches) noexcept {
+bool ParseRustAotDispatchTable(std::span<const uint8_t> materializedImage,
+                               uintptr_t runtimeLoadBias,
+                               uint64_t queryExportOffset,
+                               ParsedRustAotDispatchTable& out) noexcept {
     constexpr uint32_t kRustPluginAbiV1 = 1U;
     constexpr uint32_t kRustPluginStructSize = 160U;
-    if (patches.empty() || queryExportOffset + 32U > materializedImage.size() ||
-        (queryExportOffset & 3U) != 0U) {
-        return 0U;
+    if (queryExportOffset + 32U > materializedImage.size() || (queryExportOffset & 3U) != 0U) {
+        return false;
     }
 
     // Decode `adrp x0, ...; add x0, x0, ...` in `sm3dl_title_rust_aot_query`
@@ -902,7 +904,7 @@ size_t ApplySwitchElfAotProloguePatches(
         }
     }
     if (descOffset == 0U) {
-        return 0U;
+        return false;
     }
 
     const uint8_t* const desc = materializedImage.data() + descOffset;
@@ -917,57 +919,93 @@ size_t ApplySwitchElfAotProloguePatches(
 
     if (abiVersion != kRustPluginAbiV1 || structSize < kRustPluginStructSize ||
         dispatchPageShift >= 32U || pageCount < 2U) {
-        return 0U;
+        return false;
     }
     const uint64_t biasU64 = static_cast<uint64_t>(runtimeLoadBias);
     if (dispPtr < biasU64 || pagePtr < biasU64) {
-        return 0U;
+        return false;
     }
     const uint64_t dispOff = dispPtr - biasU64;
     const uint64_t pageOff = pagePtr - biasU64;
     const uint64_t pageBytes = pageCount * sizeof(uint32_t);
     if (pageOff > materializedImage.size() || pageBytes > materializedImage.size() - pageOff) {
-        return 0U;
+        return false;
     }
     const uint32_t totalEntries =
         ReadPatchLe32(materializedImage.data() + pageOff + (pageCount - 1U) * sizeof(uint32_t));
     const uint64_t dispBytes = static_cast<uint64_t>(totalEntries) * 12U;
     if (dispOff > materializedImage.size() || dispBytes > materializedImage.size() - dispOff) {
-        return 0U;
+        return false;
     }
 
-    const auto findDispatchEntry = [&](uint32_t pc, uint32_t& outOwner, uint32_t& outExecOff) noexcept -> bool {
-        const uint32_t page = pc >> dispatchPageShift;
-        if (page < dispatchBasePage || page > dispatchLastPage) {
-            return false;
-        }
-        const uint64_t pageIdx = static_cast<uint64_t>(page - dispatchBasePage);
-        if (pageIdx + 1U >= pageCount) {
-            return false;
-        }
-        const uint32_t lo = ReadPatchLe32(materializedImage.data() + pageOff + pageIdx * sizeof(uint32_t));
-        const uint32_t hi = ReadPatchLe32(materializedImage.data() + pageOff + (pageIdx + 1U) * sizeof(uint32_t));
-        if (lo > hi || hi > totalEntries) {
-            return false;
-        }
-        uint32_t l = lo;
-        uint32_t r = hi;
-        while (l < r) {
-            const uint32_t mid = l + ((r - l) >> 1U);
-            const uint8_t* const ep = materializedImage.data() + dispOff + static_cast<uint64_t>(mid) * 12U;
-            const uint32_t entryPc = ReadPatchLe32(ep + 0U);
-            if (entryPc < pc) {
-                l = mid + 1U;
-            } else if (entryPc > pc) {
-                r = mid;
-            } else {
-                outOwner = ReadPatchLe32(ep + 4U);
-                outExecOff = ReadPatchLe32(ep + 8U);
-                return true;
-            }
-        }
+    out.DispatchPageShift = dispatchPageShift;
+    out.DispatchBasePage = dispatchBasePage;
+    out.DispatchLastPage = dispatchLastPage;
+    out.DispOff = dispOff;
+    out.PageOff = pageOff;
+    out.PageCount = pageCount;
+    out.TotalEntries = totalEntries;
+    return true;
+}
+
+bool LookupRustAotDispatchEntry(std::span<const uint8_t> materializedImage,
+                                const ParsedRustAotDispatchTable& table,
+                                uint32_t pc,
+                                uint32_t& outOwner,
+                                uint32_t& outExecOff) noexcept {
+    const uint32_t page = pc >> table.DispatchPageShift;
+    if (page < table.DispatchBasePage || page > table.DispatchLastPage) {
         return false;
-    };
+    }
+    const uint64_t pageIdx = static_cast<uint64_t>(page - table.DispatchBasePage);
+    if (pageIdx + 1U >= table.PageCount) {
+        return false;
+    }
+    const uint32_t lo = ReadPatchLe32(materializedImage.data() + table.PageOff + pageIdx * sizeof(uint32_t));
+    const uint32_t hi = ReadPatchLe32(materializedImage.data() + table.PageOff + (pageIdx + 1U) * sizeof(uint32_t));
+    if (lo > hi || hi > table.TotalEntries) {
+        return false;
+    }
+    uint32_t l = lo;
+    uint32_t r = hi;
+    while (l < r) {
+        const uint32_t mid = l + ((r - l) >> 1U);
+        const uint8_t* const ep = materializedImage.data() + table.DispOff + static_cast<uint64_t>(mid) * 12U;
+        const uint32_t entryPc = ReadPatchLe32(ep + 0U);
+        if (entryPc < pc) {
+            l = mid + 1U;
+        } else if (entryPc > pc) {
+            r = mid;
+        } else {
+            outOwner = ReadPatchLe32(ep + 4U);
+            outExecOff = ReadPatchLe32(ep + 8U);
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+void SetSwitchElfAotProloguePatches(std::span<const SwitchElfAotProloguePatch> patches) {
+    std::lock_guard<std::mutex> lock(gPendingProloguePatchMutex);
+    gPendingProloguePatches.assign(patches.begin(), patches.end());
+}
+
+void SetSwitchElfAotImm32Patches(std::span<const SwitchElfAotImm32Patch> patches) {
+    std::lock_guard<std::mutex> lock(gPendingProloguePatchMutex);
+    gPendingImm32Patches.assign(patches.begin(), patches.end());
+}
+
+size_t ApplySwitchElfAotProloguePatches(
+    std::span<uint8_t> materializedImage,
+    uintptr_t runtimeLoadBias,
+    uint64_t queryExportOffset,
+    std::span<const SwitchElfAotProloguePatch> patches) noexcept {
+    ParsedRustAotDispatchTable table{};
+    if (patches.empty() || !ParseRustAotDispatchTable(materializedImage, runtimeLoadBias, queryExportOffset, table)) {
+        return 0U;
+    }
 
     size_t applied = 0U;
     for (const SwitchElfAotProloguePatch& patch : patches) {
@@ -976,7 +1014,8 @@ size_t ApplySwitchElfAotProloguePatches(
         }
         uint32_t ownerEntry = 0U;
         uint32_t execOff = 0U;
-        if (!findDispatchEntry(patch.GuestPc, ownerEntry, execOff) || ownerEntry != patch.GuestPc) {
+        if (!LookupRustAotDispatchEntry(materializedImage, table, patch.GuestPc, ownerEntry, execOff) ||
+            ownerEntry != patch.GuestPc) {
             continue;
         }
         const uint64_t fnOff = execOff;
@@ -1060,6 +1099,119 @@ size_t ApplySwitchElfAotProloguePatches(
         ++applied;
     }
     return applied;
+}
+
+size_t ApplySwitchElfAotImm32Patches(
+    std::span<uint8_t> materializedImage,
+    uintptr_t runtimeLoadBias,
+    uint64_t queryExportOffset,
+    std::span<const SwitchElfAotImm32Patch> patches,
+    size_t* outSitesPatched) noexcept {
+    if (outSitesPatched != nullptr) {
+        *outSitesPatched = 0U;
+    }
+    ParsedRustAotDispatchTable table{};
+    if (patches.empty() || !ParseRustAotDispatchTable(materializedImage, runtimeLoadBias, queryExportOffset, table)) {
+        return 0U;
+    }
+
+    // Single-instruction AArch64 `movz wRd, #imm16{, lsl #16}` encoder:
+    // accepts any 32-bit value expressible in one `movz` (either low-16 only
+    // or high-16 only; rejects values with both halves non-zero).
+    const auto encodeMovzW = [](uint32_t imm32, uint32_t& outOpcode, uint32_t& outImm16) noexcept -> bool {
+        if ((imm32 & 0xFFFF0000U) == 0U) {
+            outOpcode = 0x52800000U; // movz wRd, #imm16, lsl #0
+            outImm16 = imm32;
+            return true;
+        }
+        if ((imm32 & 0x0000FFFFU) == 0U) {
+            outOpcode = 0x52A00000U; // movz wRd, #imm16, lsl #16
+            outImm16 = imm32 >> 16U;
+            return true;
+        }
+        return false;
+    };
+
+    size_t appliedSpecs = 0U;
+    size_t totalSitesPatched = 0U;
+    for (const SwitchElfAotImm32Patch& patch : patches) {
+        uint32_t oldOpcode = 0U;
+        uint32_t oldImm16 = 0U;
+        uint32_t newOpcode = 0U;
+        uint32_t newImm16 = 0U;
+        if (patch.OwnerGuestPc == 0U || patch.MaxMatches == 0U ||
+            patch.OldImm32 == patch.NewImm32 ||
+            !encodeMovzW(patch.OldImm32, oldOpcode, oldImm16) ||
+            !encodeMovzW(patch.NewImm32, newOpcode, newImm16)) {
+            continue;
+        }
+        uint32_t ownerEntry = 0U;
+        uint32_t execOff = 0U;
+        if (!LookupRustAotDispatchEntry(materializedImage, table, patch.OwnerGuestPc, ownerEntry, execOff) ||
+            ownerEntry != patch.OwnerGuestPc) {
+            continue;
+        }
+        const uint64_t fnOff = execOff;
+        if ((fnOff & 3U) != 0U || fnOff + 4U > materializedImage.size()) {
+            continue;
+        }
+
+        // Determine the exact upper bound of this compiled function from the
+        // next higher function entry offset in the dispatch table.
+        uint64_t fnEnd = materializedImage.size();
+        if (table.DispOff > fnOff && table.DispOff < fnEnd) {
+            fnEnd = table.DispOff;
+        }
+        if (table.PageOff > fnOff && table.PageOff < fnEnd) {
+            fnEnd = table.PageOff;
+        }
+        for (uint32_t i = 0U; i < table.TotalEntries; ++i) {
+            const uint8_t* const ep =
+                materializedImage.data() + table.DispOff + static_cast<uint64_t>(i) * 12U;
+            const uint64_t entryExec = ReadPatchLe32(ep + 8U);
+            if (entryExec > fnOff && entryExec < fnEnd) {
+                fnEnd = entryExec;
+            }
+        }
+        fnEnd &= ~uint64_t{3U};
+        if (fnEnd <= fnOff) {
+            continue;
+        }
+
+        constexpr uint32_t kMovzWOpcodeMask = 0xFFE00000U;
+
+        // First pass: validate exact match count before mutating any instruction.
+        uint32_t matchCount = 0U;
+        for (uint64_t off = fnOff; off + 4U <= fnEnd; off += 4U) {
+            const uint32_t w = ReadPatchLe32(materializedImage.data() + off);
+            if ((w & kMovzWOpcodeMask) == oldOpcode &&
+                ((w >> 5U) & 0xFFFFU) == oldImm16) {
+                ++matchCount;
+                if (matchCount > patch.MaxMatches) {
+                    break;
+                }
+            }
+        }
+        if (matchCount == 0U || matchCount > patch.MaxMatches) {
+            continue;
+        }
+
+        // Second pass: rewrite opcode shift + 16-bit immediate while preserving Rd.
+        for (uint64_t off = fnOff; off + 4U <= fnEnd; off += 4U) {
+            const uint32_t w = ReadPatchLe32(materializedImage.data() + off);
+            if ((w & kMovzWOpcodeMask) == oldOpcode &&
+                ((w >> 5U) & 0xFFFFU) == oldImm16) {
+                const uint32_t patched = newOpcode | (newImm16 << 5U) | (w & 0x1FU);
+                WritePatchLe32(materializedImage.data() + off, patched);
+                ++totalSitesPatched;
+            }
+        }
+        ++appliedSpecs;
+    }
+    if (outSitesPatched != nullptr) {
+        *outSitesPatched = totalSitesPatched;
+    }
+    return appliedSpecs;
 }
 
 #if defined(__SWITCH__)
@@ -1692,19 +1844,30 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
 
     {
         std::vector<SwitchElfAotProloguePatch> pendingPatches;
+        std::vector<SwitchElfAotImm32Patch> pendingImm32Patches;
         {
             std::lock_guard<std::mutex> lock(gPendingProloguePatchMutex);
             pendingPatches = gPendingProloguePatches;
+            pendingImm32Patches = gPendingImm32Patches;
         }
-        if (!pendingPatches.empty()) {
+        if (!pendingPatches.empty() || !pendingImm32Patches.empty()) {
             const uintptr_t queryAddr =
                 LookupAArch64ElfExport(layout, backingSpan, loadBias, "sm3dl_title_rust_aot_query");
             if (queryAddr >= loadBias) {
                 const uint64_t queryOff = static_cast<uint64_t>(queryAddr - loadBias);
-                const size_t applied =
-                    ApplySwitchElfAotProloguePatches(backingSpan, loadBias, queryOff, pendingPatches);
-                std::fprintf(stderr, "SM3DL_SWITCH_ELF applied %zu/%zu native AOT prologue patches\n",
-                             applied, pendingPatches.size());
+                if (!pendingPatches.empty()) {
+                    const size_t applied =
+                        ApplySwitchElfAotProloguePatches(backingSpan, loadBias, queryOff, pendingPatches);
+                    std::fprintf(stderr, "SM3DL_SWITCH_ELF applied %zu/%zu native AOT prologue patches\n",
+                                 applied, pendingPatches.size());
+                }
+                if (!pendingImm32Patches.empty()) {
+                    size_t sitesPatched = 0U;
+                    const size_t appliedImm = ApplySwitchElfAotImm32Patches(
+                        backingSpan, loadBias, queryOff, pendingImm32Patches, &sitesPatched);
+                    std::fprintf(stderr, "SM3DL_SWITCH_ELF applied %zu/%zu native AOT imm32 patches (sites=%zu)\n",
+                                 appliedImm, pendingImm32Patches.size(), sitesPatched);
+                }
             }
         }
     }

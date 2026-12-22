@@ -237,6 +237,10 @@ class NativeA32Process {
     sm3dl::recomp::a32::GuestState& PrimaryThreadState();
     const sm3dl::recomp::a32::GuestState& PrimaryThreadState() const;
     NativeA32ThreadStatus PrimaryThreadStatus() const;
+    bool PrimaryThreadWaiting() const noexcept {
+        return mPrimaryThreadStatus == NativeA32ThreadStatus::Waiting;
+    }
+    bool OnlySecondaryThreadsReady() const;
     bool OnlyBackgroundThreadsReady() const;
     uint32_t DispatchBlockBudget(uint32_t requested) const;
     size_t ThreadCount() const;

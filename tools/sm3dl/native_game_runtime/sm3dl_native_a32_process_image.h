@@ -70,6 +70,13 @@ std::optional<NativeA32ProcessImageManifest>
 LoadNativeA32ProcessImageManifest(std::span<const uint8_t> encodedManifest,
                                   std::string* error = nullptr);
 
+// Expands a loaded manifest's application FCRAM allocation (LinearHeapSize,
+// ResourceLimitValues[1], and ConfigMem AppMemAlloc at 0x1FF80040) up to
+// minAppMemoryBytes (page-aligned, capped at 112 MiB so 0x1B000000 stays free
+// for the shared font). Returns true if any manifest field was raised.
+bool ApplyMinAppMemoryBytes(NativeA32ProcessImageManifest& manifest,
+                            uint32_t minAppMemoryBytes) noexcept;
+
 bool MountNativeA32ProcessImage(
     NativeA32Process& process, const NativeA32ProcessImageManifest& manifest,
     const std::filesystem::path& codeBinOverride = {},

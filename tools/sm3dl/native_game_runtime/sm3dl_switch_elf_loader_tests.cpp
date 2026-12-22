@@ -588,6 +588,58 @@ int main(int argc, char** argv) {
                         readU32(kFnBadOff + 4U) == 0xD61F0200U &&
                         readU64(kFnBadOff + 8U) == kSingleBlockTarget,
                     "16-byte AArch64 single-block entry trampoline mismatch");
+
+            // Load-time AOT immediate-constant patching (ApplySwitchElfAotImm32Patches):
+            // patches both fastpath and slowpath `movz wRd, #0x01A6, lsl #16` inside
+            // function 0x00100100 while leaving the same instruction in neighbouring
+            // function 0x00100200 untouched.
+            WriteU32(synth, kFnGoodOff + 40U, 0x52A034D9U); // movz w25, #0x1a6, lsl #16
+            WriteU32(synth, kFnGoodOff + 44U, 0x52A034CCU); // movz w12, #0x1a6, lsl #16
+            WriteU32(synth, kFnBadOff + 24U, 0x52A034D9U);  // movz w25, #0x1a6, lsl #16 in next fn
+
+            // Reject when match count exceeds MaxMatches (leaves image untouched).
+            size_t sitesPatched = 99U;
+            const std::array<SwitchElfAotImm32Patch, 1> tooStrict{{
+                {0x00100100U, 0x01A60000U, 0x02E60000U, 1U},
+            }};
+            Require(ApplySwitchElfAotImm32Patches(synth, kSynthBias, kQueryOff, tooStrict, &sitesPatched) == 0U &&
+                        sitesPatched == 0U &&
+                        readU32(kFnGoodOff + 40U) == 0x52A034D9U &&
+                        readU32(kFnGoodOff + 44U) == 0x52A034CCU,
+                    "imm32 patch exceeding MaxMatches must leave image untouched");
+
+            // Reject non-high-16 immediates (low 16 bits != 0).
+            const std::array<SwitchElfAotImm32Patch, 1> badLowBits{{
+                {0x00100100U, 0x01A60004U, 0x02E60000U, 4U},
+            }};
+            Require(ApplySwitchElfAotImm32Patches(synth, kSynthBias, kQueryOff, badLowBits, &sitesPatched) == 0U &&
+                        sitesPatched == 0U,
+                    "imm32 patch with nonzero low 16 bits must be rejected");
+
+            // Apply valid patch to 0x00100100 only.
+            const std::array<SwitchElfAotImm32Patch, 1> validImm{{
+                {0x00100100U, 0x01A60000U, 0x02E60000U, 4U},
+            }};
+            Require(ApplySwitchElfAotImm32Patches(synth, kSynthBias, kQueryOff, validImm, &sitesPatched) == 1U &&
+                        sitesPatched == 2U,
+                    "expected 1 imm32 patch spec applied across 2 sites");
+            Require(readU32(kFnGoodOff + 40U) == 0x52A05CD9U,
+                    "expected movz w25, #0x2e6, lsl #16 at site 1");
+            Require(readU32(kFnGoodOff + 44U) == 0x52A05CCCU,
+                    "expected movz w12, #0x2e6, lsl #16 at site 2 (Rd preserved)");
+            Require(readU32(kFnBadOff + 24U) == 0x52A034D9U,
+                    "neighbouring function movz must remain untouched");
+
+            // Cross-shift patch: movz w25, #0x8000 (lsl #0) -> movz w25, #0x1, lsl #16 (0x10000).
+            WriteU32(synth, kFnGoodOff + 48U, 0x52900019U); // movz w25, #0x8000
+            const std::array<SwitchElfAotImm32Patch, 1> shiftCrossImm{{
+                {0x00100100U, 0x00008000U, 0x00010000U, 2U},
+            }};
+            Require(ApplySwitchElfAotImm32Patches(synth, kSynthBias, kQueryOff, shiftCrossImm, &sitesPatched) == 1U &&
+                        sitesPatched == 1U,
+                    "expected 1 cross-shift imm32 patch spec applied at 1 site");
+            Require(readU32(kFnGoodOff + 48U) == 0x52A00039U,
+                    "expected movz w25, #1, lsl #16 (0x10000) preserving w25");
         }
 
         // 8. Cold-boot prologue patch cache, code.bin single-read handoff, and

@@ -291,6 +291,16 @@ struct TitleVirtualRomFsFile {
                        std::vector<uint8_t>& outBytes)> LazyGenerator;
 };
 
+// Load-time AArch64 AOT immediate-constant patch applied within a single
+// compiled guest function before RX code mapping. Supports shifted high-16-bit
+// immediates (`movz wRd, #(imm >> 16), lsl #16`, low 16 bits must be zero).
+struct TitleAotImm32Patch {
+    uint32_t OwnerGuestPc = 0U;
+    uint32_t OldImm32 = 0U;
+    uint32_t NewImm32 = 0U;
+    uint32_t MaxMatches = 4U;
+};
+
 struct TitleHooks {
     TitleIdentity Identity{};
     SettingsMenuTheme MenuTheme{};
@@ -356,6 +366,16 @@ struct TitleHooks {
     // read-only access to the user's base RomFS image (user mods override these).
     void (*BuildVirtualRomFsFiles)(const TitleRomFsReader& reader,
                                    std::vector<TitleVirtualRomFsFile>& outFiles) = nullptr;
+    // Optional minimum 3DS application FCRAM size in bytes (e.g. 96 MiB =
+    // 0x06000000U, standard CTR Memory Mode 2). When larger than the process
+    // manifest's default 64 MiB linear heap, Starboard expands LinearHeapSize,
+    // ResourceLimitValues[1], and ConfigMem[0x1FF80040] at boot and relocates
+    // the shared font to 0x1B000000 inside the 128 MiB FCRAM linear window.
+    // 0 leaves the title's manifest unchanged.
+    uint32_t MinAppMemoryBytes = 0U;
+    // Optional load-time AArch64 AOT immediate-constant patches applied to
+    // validated compiled guest functions before RX mapping.
+    std::span<const TitleAotImm32Patch> AotImm32Patches{};
 };
 
 namespace detail {
