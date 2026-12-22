@@ -24,10 +24,15 @@ namespace Sm3dlNativeGame {
         "https://github.com/starboard-nx/sm3dl-switch/releases/latest/download/sm3dl-switch-release.json";
     hooks.Identity.PcSetupToolName = "sm3dl-switch-setup";
     hooks.Identity.GameFontArchive = "LocalizedData/EuEnglish/LayoutData/Font.szs";
-    // North America (UsEnglish/UsFrench/UsSpanish) and Japan (JpJapanese) have
-    // the same font files under their own folders.
-    hooks.Identity.GameFontArchiveFallbacks = {"LocalizedData/UsEnglish/LayoutData/Font.szs",
-                                               "LocalizedData/JpJapanese/LayoutData/Font.szs", {}};
+    // North America, Japan, Korea, Taiwan, and China store the same font files
+    // under their own LocalizedData folders.
+    hooks.Identity.GameFontArchiveFallbacks = {
+        "LocalizedData/UsEnglish/LayoutData/Font.szs",
+        "LocalizedData/JpJapanese/LayoutData/Font.szs",
+        "LocalizedData/KrKorean/LayoutData/Font.szs",
+        "LocalizedData/TwTradChinese/LayoutData/Font.szs",
+        "LocalizedData/CnSimpChinese/LayoutData/Font.szs",
+        {}};
     hooks.Identity.TitleFontName = "MarioFont32.bcfnt";
     hooks.Identity.TextFontName = "MessageFont18.bcfnt";
     hooks.Identity.SmallFontName = "MessageFont14.bcfnt";

@@ -1847,12 +1847,14 @@ int main() {
             Require(!hasDuplicate, "RebindWithAutoSwap preserves zero-duplicate invariant");
         }
 
-        // 5. Shared Starboard UI localisation (all 8 languages + title callback + dynamic patterns).
+        // 5. Shared Starboard UI localisation (all 11 languages + title callback + dynamic patterns + glyph corpus).
         {
+            using Sm3dlNativeGame::CollectUiGlyphCorpus;
             using Sm3dlNativeGame::TranslateUiCStr;
             using Sm3dlNativeGame::TranslateUiDynamic;
             using Sm3dlNativeGame::TranslateUiText;
-            const std::array<const char*, 8> langs = {"de", "fr", "es", "it", "nl", "pt", "ru", "ja"};
+            const std::array<const char*, 11> langs = {
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant"};
             for (const char* lang : langs) {
                 const char* settingsTr = TranslateUiText("Settings", lang);
                 Require(settingsTr != nullptr && settingsTr[0] != '\0',
@@ -1866,6 +1868,12 @@ int main() {
                 const char* dpadTr = TranslateUiText("D-Pad Up", lang);
                 Require(dpadTr != nullptr && dpadTr[0] != '\0',
                         "D-Pad direction labels translate for every supported language");
+                const std::string dynFollow = TranslateUiDynamic("Follow Switch system language (active: English)", lang);
+                Require(dynFollow != "Follow Switch system language (active: English)",
+                        "Dynamic Follow Switch language translates for every supported language");
+                const std::string dynOvrQuick = TranslateUiDynamic("Overwrite Slot 1 with Quick save?", lang);
+                Require(dynOvrQuick.find("with Quick save") == std::string::npos,
+                        "Overwrite with Quick save pattern takes precedence over generic Overwrite");
             }
             Require(TranslateUiText("Settings", "en") == nullptr, "English returns nullptr (pass-through)");
             Require(std::string(TranslateUiCStr("Settings", "en")) == "Settings", "English CStr passes through");
@@ -1877,6 +1885,13 @@ int main() {
             Require(std::string(TranslateUiCStr("Controls", "pt")) == "Controlos", "Portuguese Controls lookup");
             Require(std::string(TranslateUiCStr("Controls", "ru")) == "\xD0\xA3\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5", "Russian Controls lookup");
             Require(std::string(TranslateUiCStr("Controls", "ja")) == "\xE6\x93\x8D\xE4\xBD\x9C", "Japanese Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "ko")) == "\xEC\xA1\xB0\xEC\x9E\x91", "Korean Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "zh-Hans")) == "\xE6\x8E\xA7\xE5\x88\xB6", "Simplified Chinese Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "zh-Hant")) == "\xE6\x93\x8D\xE4\xBD\x9C", "Traditional Chinese Controls lookup");
+            Require(!CollectUiGlyphCorpus("ko").empty() &&
+                        !CollectUiGlyphCorpus("zh-Hans").empty() &&
+                        !CollectUiGlyphCorpus("zh-Hant").empty(),
+                    "CollectUiGlyphCorpus supplies non-empty CJK glyph corpora");
             Require(std::string(TranslateUiCStr("Close", "fr")) == "Fermer", "French Close verb lookup");
             Require(std::string(TranslateUiCStr("Close (distance)", "fr")) == "Proche", "French Close distance lookup");
             Require(std::string(TranslateUiCStr("Close", "de")) == "Schlie\xC3\x9F""en", "German Close verb lookup");

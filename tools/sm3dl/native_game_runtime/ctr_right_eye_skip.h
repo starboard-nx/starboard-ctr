@@ -86,7 +86,7 @@ class CtrRightEyeSkip {
             {0x00221B18U, 0xE5950044U},
             {0x00221B1CU, 0xE1B00F00U},
         }},
-        // Korea (CTR-P-AREK) and Taiwan (CTR-P-AREW).
+        // Korea (CTR-P-AREK), Taiwan (CTR-P-AREW) and China (CTR-N-JREC).
         {{
             {0x001CFAF4U, 0xE1A00005U}, // mov r0, r5 (the director)
             {0x001CFAF8U, 0xEB0145F9U}, // bl 0x2212E4 (the right-eye list)

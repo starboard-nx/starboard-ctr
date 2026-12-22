@@ -225,7 +225,7 @@ class CtrWidescreenFrustum {
                 {0x001C59A4U, 0xE5943000U},
             }},
         },
-        // Korea (CTR-P-AREK) and Taiwan (CTR-P-AREW).
+        // Korea (CTR-P-AREK), Taiwan (CTR-P-AREW) and China (CTR-N-JREC).
         {
             0x001DCAD4U,
             0x003D5838U,

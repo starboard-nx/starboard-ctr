@@ -647,10 +647,13 @@ int main() {
         // 9b. Game font archives: the configured one first, then the other releases' folders.
         {
             const auto archives = MakeSm3dlTitleHooks().Identity.GameFontArchives();
-            Require(archives.size() == 3U && archives[0] == "LocalizedData/EuEnglish/LayoutData/Font.szs" &&
+            Require(archives.size() == 6U && archives[0] == "LocalizedData/EuEnglish/LayoutData/Font.szs" &&
                         archives[1] == "LocalizedData/UsEnglish/LayoutData/Font.szs" &&
-                        archives[2] == "LocalizedData/JpJapanese/LayoutData/Font.szs",
-                    "SM3DL font archives: Europe, then North America, then Japan");
+                        archives[2] == "LocalizedData/JpJapanese/LayoutData/Font.szs" &&
+                        archives[3] == "LocalizedData/KrKorean/LayoutData/Font.szs" &&
+                        archives[4] == "LocalizedData/TwTradChinese/LayoutData/Font.szs" &&
+                        archives[5] == "LocalizedData/CnSimpChinese/LayoutData/Font.szs",
+                    "SM3DL font archives: EU, US, JP, KR, TW, CN");
             Require(StarboardCtr::TitleIdentity{}.GameFontArchives() == archives,
                     "the default identity has the same font archives as the SM3DL hooks");
             StarboardCtr::TitleIdentity single{};

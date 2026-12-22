@@ -6,11 +6,17 @@
 namespace Sm3dlNativeGame {
 
 // Translates a shared Starboard UI string (English key) into the target ISO
-// language code ("de", "fr", "es", "it", "nl", "pt", "ru", "ja"). Checks the
-// active title's optional TitleSettingsProvider::TranslateText callback first,
-// then Starboard's shared lookup table. Returns nullptr for "en" or unknown keys.
+// language code ("de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko",
+// "zh-Hans", "zh-Hant"). Checks the active title's optional
+// TitleSettingsProvider::TranslateText callback first, then Starboard's shared
+// lookup table. Returns nullptr for "en" or unknown keys.
 [[nodiscard]] const char* TranslateUiText(std::string_view enText,
                                           std::string_view langCode) noexcept;
+
+// Returns all UTF-8 text from the shared localisation table (plus dynamic
+// phrases) for langCode so font atlas builders can include every needed glyph
+// compactly without rasterising tens of thousands of unused CJK codepoints.
+[[nodiscard]] std::string CollectUiGlyphCorpus(std::string_view langCode);
 
 // Returns the translated null-terminated UTF-8 string when available, else
 // returns enText unchanged (never null if enText is non-null).

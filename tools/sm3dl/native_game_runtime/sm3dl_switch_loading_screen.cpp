@@ -365,6 +365,11 @@ std::string DetectEarlySwitchUiLanguage() {
             case SetLanguage_PT:
             case SetLanguage_PTBR: return "pt";
             case SetLanguage_RU: return "ru";
+            case SetLanguage_KO: return "ko";
+            case SetLanguage_ZHCN:
+            case SetLanguage_ZHHANS: return "zh-Hans";
+            case SetLanguage_ZHTW:
+            case SetLanguage_ZHHANT: return "zh-Hant";
             default: break;
             }
         }
@@ -379,26 +384,33 @@ struct LoadingScreenSoftwareRenderer::Impl {
     std::vector<uint8_t> TtfData;
     stbtt_fontinfo FontInfo{};
     bool HasTtf = false;
+    std::vector<uint8_t> FallbackTtfData;
+    stbtt_fontinfo FallbackFontInfo{};
+    bool HasFallbackTtf = false;
     std::string UiLang = "en";
     std::unordered_map<int, CachedFontSize> SizeCache;
 
-    CachedGlyph BakeGlyph(int cp, float scale) const {
+    CachedGlyph BakeGlyphFrom(const stbtt_fontinfo& info, int cp, float scale) const {
         CachedGlyph glyph;
         int adv = 0, lsb = 0;
-        stbtt_GetCodepointHMetrics(&FontInfo, cp, &adv, &lsb);
+        stbtt_GetCodepointHMetrics(&info, cp, &adv, &lsb);
         glyph.Advance = static_cast<float>(adv) * scale;
         int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        stbtt_GetCodepointBitmapBox(&FontInfo, cp, scale, scale, &x0, &y0, &x1, &y1);
+        stbtt_GetCodepointBitmapBox(&info, cp, scale, scale, &x0, &y0, &x1, &y1);
         glyph.OffsetX = x0;
         glyph.OffsetY = y0;
         glyph.Width = std::max(0, x1 - x0);
         glyph.Height = std::max(0, y1 - y0);
         if (glyph.Width > 0 && glyph.Height > 0) {
             glyph.Alpha.assign(static_cast<size_t>(glyph.Width) * static_cast<size_t>(glyph.Height), 0U);
-            stbtt_MakeCodepointBitmap(&FontInfo, glyph.Alpha.data(), glyph.Width, glyph.Height,
+            stbtt_MakeCodepointBitmap(&info, glyph.Alpha.data(), glyph.Width, glyph.Height,
                                       glyph.Width, scale, scale, cp);
         }
         return glyph;
+    }
+
+    CachedGlyph BakeGlyph(int cp, float scale) const {
+        return BakeGlyphFrom(FontInfo, cp, scale);
     }
 
     CachedFontSize* GetOrBuildSize(int pixelHeight) {
@@ -428,8 +440,17 @@ struct LoadingScreenSoftwareRenderer::Impl {
         if (const auto it = font.Extra.find(cp); it != font.Extra.end()) {
             return it->second;
         }
-        const int resolvedCp = stbtt_FindGlyphIndex(&FontInfo, cp) != 0 ? cp : ' ';
-        auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(resolvedCp, font.Scale));
+        if (stbtt_FindGlyphIndex(&FontInfo, cp) != 0) {
+            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(cp, font.Scale));
+            return inserted->second;
+        }
+        if (HasFallbackTtf && stbtt_FindGlyphIndex(&FallbackFontInfo, cp) != 0) {
+            const float fbScale =
+                stbtt_ScaleForPixelHeight(&FallbackFontInfo, static_cast<float>(font.PixelHeight));
+            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyphFrom(FallbackFontInfo, cp, fbScale));
+            return inserted->second;
+        }
+        auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(' ', font.Scale));
         return inserted->second;
     }
 
@@ -585,6 +606,7 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
         systemFontWanted = std::fgetc(file) != '0';
         std::fclose(file);
     }
+    const std::string earlyLang = DetectEarlySwitchUiLanguage();
     if (systemFontWanted && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
         PlFontData font{};
         if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)) &&
@@ -593,13 +615,37 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
             std::vector<uint8_t> copy(raw, raw + font.size);
             LoadTtfFromMemory(std::move(copy), "system");
         }
+        std::optional<PlSharedFontType> cjkType;
+        if (earlyLang == "ko") {
+            cjkType = PlSharedFontType_KO;
+        } else if (earlyLang == "zh-Hans") {
+            cjkType = PlSharedFontType_ChineseSimplified;
+        } else if (earlyLang == "zh-Hant") {
+            cjkType = PlSharedFontType_ChineseTraditional;
+        }
+        if (cjkType.has_value()) {
+            PlFontData cjkFont{};
+            if (R_SUCCEEDED(plGetSharedFontByType(&cjkFont, *cjkType)) &&
+                cjkFont.address != nullptr && cjkFont.size >= 12U) {
+                const auto* raw = static_cast<const uint8_t*>(cjkFont.address);
+                std::vector<uint8_t> copy(raw, raw + cjkFont.size);
+                const int offset = stbtt_GetFontOffsetForIndex(copy.data(), 0);
+                if (offset >= 0) {
+                    mImpl->FallbackTtfData = std::move(copy);
+                    if (stbtt_InitFont(&mImpl->FallbackFontInfo, mImpl->FallbackTtfData.data(), offset)) {
+                        mImpl->HasFallbackTtf = true;
+                        mImpl->SizeCache.clear();
+                    }
+                }
+            }
+        }
         plExit();
     }
     if (!mImpl->HasTtf) {
         LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
     }
     if (mImpl->HasTtf) {
-        mImpl->UiLang = DetectEarlySwitchUiLanguage();
+        mImpl->UiLang = earlyLang;
     }
 #endif
 }

@@ -36,9 +36,12 @@ struct TitleIdentity {
     std::string_view GameFontArchive = "LocalizedData/EuEnglish/LayoutData/Font.szs";
     // The same archive in the title's other releases, tried in order when the
     // RomFS has no GameFontArchive (another region has other LocalizedData folders).
-    std::array<std::string_view, 3> GameFontArchiveFallbacks{
+    std::array<std::string_view, 6> GameFontArchiveFallbacks{
         "LocalizedData/UsEnglish/LayoutData/Font.szs",
         "LocalizedData/JpJapanese/LayoutData/Font.szs",
+        "LocalizedData/KrKorean/LayoutData/Font.szs",
+        "LocalizedData/TwTradChinese/LayoutData/Font.szs",
+        "LocalizedData/CnSimpChinese/LayoutData/Font.szs",
         {}};
     std::string_view TitleFontName = "MarioFont32.bcfnt";
     std::string_view TextFontName = "MessageFont18.bcfnt";
