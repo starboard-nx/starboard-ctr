@@ -125,6 +125,11 @@ struct NativeA32SavestateRuntimeState {
     // never depends on it.
     bool HostSettingsAvailable = false;
     std::string HostSettingsJson;
+    // Optional opaque title-hook state (for example a co-op persist block)
+    // saved alongside the game moment so loads restore hidden or bubbled state
+    // immediately on frame 0. Older savestates load cleanly with Available == false.
+    bool TitleCheatsStateAvailable = false;
+    std::vector<uint8_t> TitleCheatsState;
     // Optional snapshot of the SaveData directory (plus sibling .format) so
     // savestate loads keep guest RAM and on-disk save files consistent. Older
     // savestates without this section load cleanly with Present == false.

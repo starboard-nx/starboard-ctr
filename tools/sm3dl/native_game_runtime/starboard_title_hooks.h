@@ -237,6 +237,12 @@ struct TitleCheatsProvider {
     bool (*ShouldUpdate)() noexcept = nullptr;
     void (*ResetIdleState)() noexcept = nullptr;
     void (*NoteStateRestored)() noexcept = nullptr;
+    // Optional opaque title-hook state persisted inside savestates alongside guest RAM
+    // (returns byte count written into `out`, or 0 when nothing to persist).
+    size_t (*SaveStateBlob)(uint8_t* out, size_t capacity) noexcept = nullptr;
+    // Optional counterpart called on savestate load instead of NoteStateRestored when
+    // a matching blob was present in the savestate file.
+    void (*NoteStateRestoredWithBlob)(const uint8_t* data, size_t size) noexcept = nullptr;
     void (*Update)(const TitleCheatMemory& memory) noexcept = nullptr;
     bool (*HandlesPc)(uint32_t pc) noexcept = nullptr;
     bool (*ExecuteHook)(uint32_t pc, TitleCheatGuestState& state,

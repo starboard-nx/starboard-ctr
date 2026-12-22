@@ -1997,7 +1997,12 @@ void NativeA32WindowSession::Setup() {
     rightEyeSkip.NoteStateRestored();
     widescreenFrustum.NoteStateRestored();
     if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
-        cheats.NoteStateRestored != nullptr) {
+        restoredRuntime.TitleCheatsStateAvailable &&
+        !restoredRuntime.TitleCheatsState.empty() &&
+        cheats.NoteStateRestoredWithBlob != nullptr) {
+      cheats.NoteStateRestoredWithBlob(restoredRuntime.TitleCheatsState.data(),
+                                       restoredRuntime.TitleCheatsState.size());
+    } else if (cheats.NoteStateRestored != nullptr) {
       cheats.NoteStateRestored();
     }
     UpdateTitleCheats(process.Memory());

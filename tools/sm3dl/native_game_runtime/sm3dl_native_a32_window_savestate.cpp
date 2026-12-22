@@ -386,6 +386,16 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   runtime.FrameRatePolicyTemporalStateAvailable = true;
   runtime.FrameRatePolicyTemporalState =
       frameRatePolicy.CaptureTemporalState();
+  if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+      cheats.SaveStateBlob != nullptr) {
+    std::array<uint8_t, 512U> blob{};
+    const size_t n = cheats.SaveStateBlob(blob.data(), blob.size());
+    if (n > 0U && n <= blob.size()) {
+      runtime.TitleCheatsStateAvailable = true;
+      runtime.TitleCheatsState.assign(
+          blob.begin(), blob.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+  }
   // Presentation state (visual replay, interpolation targets, display
   // images) is not the game moment: the restoring session starts its
   // presentation afresh and the next guest frame rebuilds it.
@@ -665,7 +675,11 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     rightEyeSkip.NoteStateRestored();
     widescreenFrustum.NoteStateRestored();
     if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
-        cheats.NoteStateRestored != nullptr) {
+        runtime.TitleCheatsStateAvailable && !runtime.TitleCheatsState.empty() &&
+        cheats.NoteStateRestoredWithBlob != nullptr) {
+      cheats.NoteStateRestoredWithBlob(runtime.TitleCheatsState.data(),
+                                       runtime.TitleCheatsState.size());
+    } else if (cheats.NoteStateRestored != nullptr) {
       cheats.NoteStateRestored();
     }
     refreshTickRemainder = runtime.RefreshTickRemainder;

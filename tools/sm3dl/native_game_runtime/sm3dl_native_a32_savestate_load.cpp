@@ -1228,6 +1228,15 @@ bool DecodeAndValidateSavestateRuntime(
             restoredRuntime.HostSettingsAvailable = true;
             restoredRuntime.HostSettingsJson = settings->dump();
         }
+        if (const auto titleState = document.find("title_cheats_state");
+            titleState != document.end()) {
+            if (!titleState->is_binary() || titleState->get_binary().size() > 4096U) {
+                SetError(error, "savestate title_cheats_state is invalid");
+                return false;
+            }
+            restoredRuntime.TitleCheatsStateAvailable = true;
+            restoredRuntime.TitleCheatsState = titleState->get_binary();
+        }
         if (const auto saveData = document.find("savedata_snapshot");
             saveData != document.end()) {
             if (!DecodeSaveDataSnapshot(*saveData,

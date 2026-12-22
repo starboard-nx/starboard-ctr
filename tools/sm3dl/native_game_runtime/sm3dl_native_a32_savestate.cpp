@@ -920,6 +920,10 @@ bool BuildSavestateDocument(
             }
             document["host_settings"] = std::move(settings);
         }
+        if (runtime.TitleCheatsStateAvailable && !runtime.TitleCheatsState.empty()) {
+            document["title_cheats_state"] =
+                nlohmann::json::binary(runtime.TitleCheatsState);
+        }
         if (runtime.SaveDataSnapshot.Present) {
             document["savedata_snapshot"] = std::move(encodedSaveDataSnapshot);
         }

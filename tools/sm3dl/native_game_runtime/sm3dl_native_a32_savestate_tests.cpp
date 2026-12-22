@@ -681,6 +681,8 @@ int main() {
             Fast::Renderer3ds::kPicaGuestExtentRenderScalePermille;
         moment.HostSettingsAvailable = true;
         moment.HostSettingsJson = R"({"schema":1,"language":"it"})";
+        moment.TitleCheatsStateAvailable = true;
+        moment.TitleCheatsState = {0x43U, 0x4FU, 0x4FU, 0x50U, 0x01U, 0xAAU, 0x55U, 0xFFU};
         const auto momentPath = root / "moment.sm3dlsav";
         Require(SaveNativeA32State(momentPath, compatibility, moment, process,
                                    host, picaFrontend, submissionQueue, dspHle,
@@ -699,8 +701,10 @@ int main() {
                     restoredTarget.DepthValues == guestTarget.DepthValues &&
                     restored.HostSettingsAvailable &&
                     restored.HostSettingsJson ==
-                        R"({"language":"it","schema":1})",
-                "guest-extent state or host settings did not round-trip");
+                        R"({"language":"it","schema":1})" &&
+                    restored.TitleCheatsStateAvailable &&
+                    restored.TitleCheatsState == moment.TitleCheatsState,
+                "guest-extent state, host settings, or title cheats state did not round-trip");
 
         auto withGuides = moment;
         withGuides.PicaColorTargets[0].NormalGuideRgba8.assign(8U, 0x80U);
