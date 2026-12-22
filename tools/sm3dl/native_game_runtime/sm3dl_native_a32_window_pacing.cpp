@@ -239,14 +239,14 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
                  config.MarginMs);
   }
 #if defined(__SWITCH__)
-  // Explicit opt-in only (config/vsync_lock_drain): +1-period lock/backlog
-  // drains intentionally inject 33.3 ms (refreshes=2) frames; off by default
-  // so smooth phase slewing holds locked 16.67 ms without artificial drops.
+  // Enabled by default (opt-out via config/vsync_lock_drain containing 0):
+  // drains the 3-image NVFlinger swapchain from FIFO depth 2 -> 1 once when
+  // falling back to Acquire VSync (no-op under DisplayEvent hardware vsync).
   static const bool kSwitchVsyncLockDrainEnabled = [] {
     const auto path =
         StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("vsync_lock_drain");
     std::ifstream f(path);
-    if (!f.good()) return false;
+    if (!f.good()) return true;
     std::string word;
     f >> word;
     return word != "0" && word != "off" && word != "false";

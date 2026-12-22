@@ -31,6 +31,12 @@ bool SwitchConfigFilePresent(std::string_view name);
 bool RefreshLivePadButtonsForHid(
     NativeControlPollingState &pollingState,
     uint32_t *latestResolvedButtonsOut) noexcept;
+void RefreshLivePadSticksForHid(
+    NativeControlPollingState &pollingState,
+    const Sm3dlNativeGame::NativeAimProfileTransform &aimTransform,
+    bool allowLeftStick,
+    bool allowCStick,
+    Sm3dlNativeGame::NativeA32InputFrame &inputFrame) noexcept;
 bool RefreshLivePadInputForPairStep(
     NativeControlPollingState &pollingState,
     const Sm3dlNativeGame::NativeAimProfileTransform &aimTransform,
@@ -47,7 +53,10 @@ struct StepInputTransformTracking {
   bool Valid = false;
   bool MirrorZlZr = false;
   bool CrouchJumpBufferActive = false;
+  bool AllowLateLeftStick = false;
+  bool AllowLateCStick = false;
   uint32_t LockedBitsMask = 0U;
+  Sm3dlNativeGame::NativeAimProfileTransform AimTransform{};
 };
 
 StepInputTransformTracking gStepInputTransform{};
@@ -470,7 +479,15 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
         !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput();
     gStepInputTransform.MirrorZlZr = mirrorZlZr;
     gStepInputTransform.CrouchJumpBufferActive = crouchJumpCourseAllowed;
+    gStepInputTransform.AllowLateLeftStick = !titleOverlayLastResult.SwallowSticks;
+    gStepInputTransform.AllowLateCStick =
+        !titleOverlayLastResult.SwallowSticks && !bottomScreenCursorActive;
     gStepInputTransform.LockedBitsMask = lockedBits;
+    gStepInputTransform.AimTransform = {};
+    gStepInputTransform.AimTransform.RightStickInvertX =
+        Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraX();
+    gStepInputTransform.AimTransform.RightStickInvertY =
+        Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraY();
   }
   inputDiagnostics.Observe(inputFrame);
   if (inputFrame.Exit) {
@@ -534,7 +551,11 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput() &&
       (gui == nullptr ||
        (!gui->GetMenuOrMenubarVisible() && !gui->GetAnyGuiWindowVisible()));
-  if (liveInputActive && clockSeconds > 0.0004) {
+  const double elapsedSincePollSec =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                    CurrentStepPollTime())
+          .count();
+  if (liveInputActive && (clockSeconds > 0.00015 || elapsedSincePollSec > 0.00025)) {
     uint32_t freshResolved = 0U;
     if (RefreshLivePadButtonsForHid(nativeControlPollingState, &freshResolved)) {
       const uint32_t mutableMask =
@@ -559,8 +580,12 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
           }
         }
         inputFrame.Hid.Buttons = nextButtons;
-        CurrentStepPollTime() = std::chrono::steady_clock::now();
       }
+      RefreshLivePadSticksForHid(
+          nativeControlPollingState, gStepInputTransform.AimTransform,
+          gStepInputTransform.AllowLateLeftStick,
+          gStepInputTransform.AllowLateCStick, inputFrame);
+      CurrentStepPollTime() = std::chrono::steady_clock::now();
     }
   }
   uint32_t subStepRepressMask = 0U;

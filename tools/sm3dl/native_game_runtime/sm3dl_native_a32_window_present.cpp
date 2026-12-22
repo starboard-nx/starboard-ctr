@@ -463,7 +463,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
     const auto path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(
         "vsync_lock_drain");
     std::ifstream f(path);
-    if (!f.good()) return false;
+    if (!f.good()) return true;
     std::string word;
     f >> word;
     return word != "0" && word != "off" && word != "false";

@@ -117,11 +117,12 @@ void EmitMouseAimTimeline(const std::filesystem::path& path, std::string_view ax
         {"frame_origin", "run"}, {"segments", segments}}.dump(2));
 }
 
-// ForegroundSpinSlices: off for SM3DL (all five regions) and a run without a
+// ForegroundSpinSlices: off for SM3DL (all six regions) and a run without a
 // title id, on for any other title.
 void TestForegroundSpinSlices() {
     for (const uint64_t id : {0x0004000000053F00ULL, 0x0004000000054000ULL, 0x0004000000054100ULL,
-                              0x0004000000089D00ULL, 0x0004000000089E00ULL}) {
+                              0x0004000000089D00ULL, 0x0004000000089E00ULL,
+                              0x0004000000089F00ULL}) {
         Require(SelectCtrTitleProfile(id).ForegroundSpinSlices == 0U, "SM3DL must run until its threads wait");
         Require(SelectCtrTitleProfile(id).Name == "sm3dl", "SM3DL region title id must select sm3dl profile");
     }
@@ -326,19 +327,24 @@ void TestSingleScreenInput() {
         Require(reset.NextDelayMs() == 0.0, "a pass that is not a pair resets the frame delay");
 
         // Multi-bucket InputFrameDelay Stage 1: all 4 cadence buckets track
-        // independent sliding windows with 2.5 ms margin, 10.5 ms cap, soft
-        // vs hard two-tier backoff, and 30-pass cooldown isolation.
+        // independent sliding windows with 2.0 ms margin, 12.5 ms cap, soft
+        // vs hard two-tier backoff, and 16-pass cooldown isolation.
         using Bucket = InputFrameDelay::CadenceBucket;
         using Headroom = InputFrameDelay::RenderHeadroomSample;
-        Require(InputFrameDelay::kMarginMs == 2.5 &&
-                    InputFrameDelay::kCapMs == 10.5 &&
-                    InputFrameDelay::kSingleStepCapMs == 10.5 &&
-                    InputFrameDelay::kHardNearMissMs == 0.75 &&
-                    InputFrameDelay::kSoftNearMissMs == 1.75 &&
-                    InputFrameDelay::kCooldownPasses == 30U &&
-                    InputFrameDelay::kRenderMarginMs == 3.0 &&
-                    InputFrameDelay::kRenderMinSafeSlackMs == 2.5 &&
-                    InputFrameDelay::kMaxCrossBoundaryMs == 4.0,
+        Require(InputFrameDelay::kWindow == 24U &&
+                    InputFrameDelay::kMarginMs == 2.0 &&
+                    InputFrameDelay::kCapMs == 12.5 &&
+                    InputFrameDelay::kSingleStepCapMs == 12.5 &&
+                    InputFrameDelay::kHardNearMissMs == 0.25 &&
+                    InputFrameDelay::kSoftNearMissMs == 1.50 &&
+                    InputFrameDelay::kCooldownPasses == 16U &&
+                    InputFrameDelay::kRenderMarginMs == 2.5 &&
+                    InputFrameDelay::kRenderMinSafeSlackMs == 2.0 &&
+                    InputFrameDelay::kMaxCrossBoundaryMs == 6.0 &&
+                    InputFrameDelay::kRenderCooldownPasses == 30U &&
+                    InputFrameDelay::kStage1RenderStepDownMs == 1.0 &&
+                    InputFrameDelay::kStage1RenderRecoveryStepMs == 0.5 &&
+                    InputFrameDelay::kStage1RenderRecoveryPasses == 16U,
                 "InputFrameDelay Stage 1/2 constants mismatch");
         InputFrameDelay multi;
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
@@ -347,16 +353,16 @@ void TestSingleScreenInput() {
             multi.Observe(12.5, Bucket::SingleNonStep);
             multi.Observe(Bucket::Native30, 10.0, 1.0);
         }
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - 8.5) < 1e-9,
-                "Pair bucket reports independent slack minus 2.5 ms margin");
-        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 4.0) < 1e-9,
-                "SingleStep bucket reports slack minus 2.5 ms margin");
-        Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - 10.0) < 1e-9,
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - 9.0) < 1e-9,
+                "Pair bucket reports independent slack minus 2.0 ms margin");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 4.5) < 1e-9,
+                "SingleStep bucket reports slack minus 2.0 ms margin");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - 10.5) < 1e-9,
                 "SingleNonStep bucket tracks independent slack without resetting Pair");
-        Require(std::fabs(multi.DelayMs(Bucket::Native30) - 8.5) < 1e-9,
+        Require(std::fabs(multi.DelayMs(Bucket::Native30) - 9.0) < 1e-9,
                 "Native30 bucket counts applied delay into its independent window");
 
-        // All four cadence buckets cap at 10.5 ms in Stage 1.
+        // All four cadence buckets cap at 12.5 ms in Stage 1.
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
             multi.Observe(30.0, Bucket::Pair);
             multi.Observe(30.0, Bucket::SingleStep);
@@ -364,26 +370,26 @@ void TestSingleScreenInput() {
             multi.Observe(30.0, Bucket::Native30);
         }
         Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
-                "Pair bucket caps at 10.5 ms");
+                "Pair bucket caps at 12.5 ms");
         Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
                           InputFrameDelay::kSingleStepCapMs) < 1e-9,
-                "SingleStep bucket caps at 10.5 ms");
+                "SingleStep bucket caps at 12.5 ms");
         Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - InputFrameDelay::kCapMs) < 1e-9,
-                "SingleNonStep bucket caps at 10.5 ms");
+                "SingleNonStep bucket caps at 12.5 ms");
         Require(std::fabs(multi.DelayMs(Bucket::Native30) - InputFrameDelay::kCapMs) < 1e-9,
-                "Native30 bucket caps at 10.5 ms");
+                "Native30 bucket caps at 12.5 ms");
 
-        // Soft near-miss (0.75 <= wait < 1.75): proportional step-down clamping
+        // Soft near-miss (0.25 <= wait < 1.50): proportional step-down clamping
         // the window to observed slack without oscillating to 0.0 ms.
-        multi.Observe(Bucket::SingleStep, 1.25, 8.0); // slack = 9.25 -> delay steps down to 6.75 ms
-        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 6.75) < 1e-9,
+        multi.Observe(Bucket::SingleStep, 0.60, 8.65); // slack = 9.25 -> delay steps down to 7.25 ms
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 7.25) < 1e-9,
                 "SingleStep soft near-miss must step down proportionally without dropping to zero");
         Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
                 "SingleStep soft near-miss does not disturb other buckets");
 
-        // Hard near-miss (< 0.75 ms) on SingleStep triggers instant drop to 0.0
+        // Hard near-miss (< 0.25 ms) on SingleStep triggers instant drop to 0.0
         // and cooldown ONLY on SingleStep; all other buckets stay untouched.
-        multi.Observe(0.70, Bucket::SingleStep);
+        multi.Observe(0.20, Bucket::SingleStep);
         Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
                 "SingleStep hard near-miss immediately drops SingleStep delay to zero");
         Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9 &&
@@ -394,58 +400,74 @@ void TestSingleScreenInput() {
         const size_t recoveryPasses =
             std::max<size_t>(InputFrameDelay::kCooldownPasses, InputFrameDelay::kWindow);
         for (size_t pass = 0; pass + 1U < recoveryPasses; ++pass) {
-            multi.Observe(14.0, Bucket::SingleStep);
+            multi.Observe(16.0, Bucket::SingleStep);
             Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
                     "SingleStep remains at zero until cooldown and window recover");
         }
-        multi.Observe(14.0, Bucket::SingleStep);
+        multi.Observe(16.0, Bucket::SingleStep);
         Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
                           InputFrameDelay::kSingleStepCapMs) < 1e-9,
-                "SingleStep resumes cleanly once 30-pass cooldown and 32-pass window finish");
+                "SingleStep resumes cleanly once cooldown and window finish");
 
         // Stage 2 cross-boundary closed-loop controller:
-        // Ramps up to +4.0 ms when TailFence finishes before swap and render
-        // headroom exists, does not falsely trip Stage 1 hard-backoff when
-        // submitWaitMs == 0 during intentional crossing, and instantly zeroes
-        // Stage 2 in 1 frame on any unsafe render sample while keeping Stage 1 intact.
+        // Ramps up to +6.0 ms when TailFence finishes before swap and render
+        // headroom exists, never applies Stage 2 on SingleNonStep, does not
+        // falsely trip Stage 1 hard-backoff when submitWaitMs == 0 during
+        // intentional crossing, and instantly zeroes Stage 2 in 1 frame on any
+        // unsafe render sample while keeping Stage 1 intact.
         {
             InputFrameDelay cross;
             Require(cross.CrossBoundaryEnabled(), "Stage 2 cross-boundary enabled by default");
-            const Headroom healthy{0.0, 9.0, 8.0, true, false};
+            const Headroom healthy{0.0, 10.0, 9.5, true, false};
             for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
-                cross.Observe(Bucket::SingleStep, 11.5, 0.0); // Stage 1 = 9.0 ms
+                cross.Observe(Bucket::SingleStep, 11.0, 0.0); // Stage 1 = 9.0 ms
                 cross.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                cross.Observe(Bucket::SingleNonStep, 11.0, 0.0);
+                cross.ObserveRenderHeadroom(Bucket::SingleNonStep, healthy);
             }
             Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                     "Stage 1 reaches 9.0 ms");
-            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 4.0) < 1e-9,
-                    "Stage 2 ramps up to +4.0 ms cap when GPU and render headroom are healthy");
-            Require(std::fabs(cross.DelayMs(Bucket::SingleStep) - 13.0) < 1e-9,
+            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.0) < 1e-9,
+                    "Stage 2 ramps up to +6.0 ms cap when GPU and render headroom are healthy");
+            Require(std::fabs(cross.DelayMs(Bucket::SingleStep) - 15.0) < 1e-9,
                     "Total delay combines Stage 1 + Stage 2");
+            Require(cross.CrossBoundaryDelayMs(Bucket::SingleNonStep) == 0.0 &&
+                        std::fabs(cross.Stage1DelayMs(Bucket::SingleNonStep) - 9.0) < 1e-9,
+                    "SingleNonStep stays strictly pre-boundary so in-between frames keep full GPU budget");
 
-            // Total delay caps cleanly at Stage 1 (10.5) + Stage 2 (4.0) = 14.5 ms.
+            // Total delay caps cleanly at kTotalDelayCapMs (16.0 ms) even when
+            // Stage 1 (12.5) + Stage 2 (6.0) = 18.5 ms.
             InputFrameDelay capped;
             for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
-                capped.Observe(Bucket::Native30, 15.0, 0.0);
+                capped.Observe(Bucket::Native30, 16.0, 0.0);
                 capped.ObserveRenderHeadroom(Bucket::Native30, healthy);
             }
-            Require(std::fabs(capped.Stage1DelayMs(Bucket::Native30) - 10.5) < 1e-9 &&
-                        std::fabs(capped.CrossBoundaryDelayMs(Bucket::Native30) - 4.0) < 1e-9 &&
-                        std::fabs(capped.DelayMs(Bucket::Native30) - 14.5) < 1e-9,
-                    "Stage 1 + Stage 2 total delay respects 10.5 + 4.0 ms caps");
+            Require(std::fabs(capped.Stage1DelayMs(Bucket::Native30) - 12.5) < 1e-9 &&
+                        std::fabs(capped.CrossBoundaryDelayMs(Bucket::Native30) - 6.0) < 1e-9 &&
+                        std::fabs(capped.DelayMs(Bucket::Native30) - 16.0) < 1e-9,
+                    "Stage 1 + Stage 2 total delay respects 16.0 ms ceiling");
 
             // During normal cross-boundary operation, submitWaitMs == 0.0 while
-            // applied == 13.0, expectedCross == 4.0, renderIdleMs == 1.5:
-            // effectiveWait = 0 + 4.0 - 1.5 = 2.5 >= 1.75 (healthy) and
-            // slack = 0 + 13.0 - 1.5 = 11.5 (Stage 1 stays 9.0 ms, zero false backoff!).
+            // applied == 15.0, expectedCross == 6.0, renderIdleMs == 4.0:
+            // effectiveWait = 0 + 6.0 - 4.0 = 2.0 >= 1.50 (healthy) and
+            // slack = 0 + 15.0 - 4.0 = 11.0 (Stage 1 stays 9.0 ms, zero false backoff!).
             for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
-                cross.Observe(Bucket::SingleStep, 0.0, 13.0, 4.0, 1.5);
-                cross.ObserveRenderHeadroom(Bucket::SingleStep, {1.5, 6.5, 5.5, true, false});
+                cross.Observe(Bucket::SingleStep, 0.0, 15.0, 6.0, 4.0);
+                cross.ObserveRenderHeadroom(Bucket::SingleStep, {4.0, 6.0, 5.5, true, false});
             }
             Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
-                        std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 4.0) < 1e-9 &&
-                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 13.0) < 1e-9,
+                        std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.0) < 1e-9 &&
+                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 15.0) < 1e-9,
                     "Stage 2 crossing D_{K-1} must not falsely trigger Stage 1 hard-backoff");
+
+            // Soft near-miss cools Stage 2 while smoothly stepping Stage 1 down.
+            {
+                InputFrameDelay softTest = cross;
+                softTest.Observe(Bucket::SingleStep, 0.0, 15.0, 6.0, 5.2); // effectiveWait = 0.8 (soft)
+                Require(softTest.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(softTest.Stage1DelayMs(Bucket::SingleStep) - 7.8) < 1e-9,
+                        "soft near-miss cools Stage 2 while keeping Stage 1 smoothly stepped down");
+            }
 
             // Disabling cross-boundary zeroes Stage 2 immediately while preserving Stage 1.
             cross.SetCrossBoundaryEnabled(false);
@@ -453,7 +475,7 @@ void TestSingleScreenInput() {
                         std::fabs(cross.DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                     "SetCrossBoundaryEnabled(false) disables Stage 2 while keeping Stage 1");
             cross.SetCrossBoundaryEnabled(true);
-            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 4.0) < 1e-9,
+            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.0) < 1e-9,
                     "SetCrossBoundaryEnabled(true) restores Stage 2");
 
             // Each unsafe render condition must zero Stage 2 in 1 frame while
@@ -461,8 +483,8 @@ void TestSingleScreenInput() {
             const std::array<Headroom, 4> unsafeSamples{{
                 {1.5, 6.5, 5.5, false, false}, // TailFence late (!GpuFinishedBeforeSwap)
                 {1.5, 6.5, 5.5, true, true},   // DeadlineMissed
-                {1.5, 2.4, 5.5, true, false},  // PacerWaitMs < 2.5
-                {1.5, 6.5, 2.4, true, false},  // GpuWallSlackMs < 2.5
+                {1.5, 1.9, 5.5, true, false},  // PacerWaitMs < 2.0
+                {1.5, 6.5, 1.9, true, false},  // GpuWallSlackMs < 2.0
             }};
             for (const auto& bad : unsafeSamples) {
                 InputFrameDelay testCross = cross;
@@ -489,39 +511,45 @@ void TestSingleScreenInput() {
             Require(std::fabs(heavyCpuSlack - (16.67 - 13.5)) < 1e-6,
                     "heavy render CPU enforces renderBusy + 1.5 ms tail bound");
 
-            // Closed-loop Stage 1 render backoff: persistent late GPU tails
-            // AFTER Stage 2 is already cooling smoothly step Stage 1 down by
-            // kStage1RenderStepDownMs until frames finish on time, while tight
-            // slack alone leaves Stage 1 untouched, and clean streaks recover.
+            // Closed-loop Stage 1 render backoff:
+            // - Pure GPU-bound frames with RenderIdleMs == 0 and DeadlineMissed == false
+            //   zero Stage 2 but NEVER falsely lock out Stage 1 (Stage 1 finishes before D_{K-1}).
+            // - Genuine causal misses (DeadlineMissed or RenderIdleMs > 0.25 with late GPU)
+            //   while Stage 2 is already off step Stage 1 down smoothly and recover cleanly.
             {
                 InputFrameDelay backoff = cross;
-                const Headroom lateGpu{0.0, 5.0, 4.0, false, false};
-                const Headroom tightOnly{0.0, 2.0, 4.0, true, false};
-                // 1st late GPU sample: zeroes Stage 2, keeps Stage 1 at 9.0 ms.
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, lateGpu);
+                const Headroom gpuOnlyNoIdle{0.0, 5.0, 4.0, false, false};
+                const Headroom renderStarvedLateGpu{0.8, 5.0, 4.0, false, false};
+                const Headroom deadlineMiss{0.0, 0.0, 4.0, true, true};
+                const Headroom tightOnly{0.0, 1.5, 4.0, true, false};
+                // Repeated pure GPU-bound frames (RenderIdleMs=0, no deadline miss) cool Stage 2
+                // without falsely penalising Stage 1.
+                for (int i = 0; i < 5; ++i) {
+                    backoff.ObserveRenderHeadroom(Bucket::SingleStep, gpuOnlyNoIdle);
+                }
                 Require(backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
                             std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
-                        "first late GPU sample only zeroes Stage 2");
+                        "pure GPU-bound frames with zero render idle must not falsely lock out Stage 1");
                 // Tight slack alone while Stage 2 is cooling does NOT penalise Stage 1.
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, tightOnly);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                         "tight slack alone must not penalise Stage 1");
-                // 2nd & 3rd late GPU samples while Stage 2 is off step Stage 1 down by 1.5 ms each.
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, lateGpu);
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.5) < 1e-9,
-                        "persistent late GPU while Stage 2 is off steps Stage 1 down by 1.5 ms");
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, lateGpu);
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 6.0) < 1e-9,
-                        "continued late GPU keeps stepping Stage 1 down smoothly");
+                // Causal misses while Stage 2 is already off step Stage 1 down by 1.0 ms each.
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9,
+                        "render-starved late GPU while Stage 2 is off steps Stage 1 down by 1.0 ms");
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMiss);
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9,
+                        "deadline miss while Stage 2 is off keeps stepping Stage 1 down smoothly");
                 // Clean passes recover Stage 1 by 0.5 ms every kStage1RenderRecoveryPasses,
                 // keeping Stage 2 disabled until penalty fully clears.
                 for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
                     backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 6.5) < 1e-9 &&
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.5) < 1e-9 &&
                             backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
-                        "45 clean passes recover 0.5 ms of Stage 1 while keeping Stage 2 off");
-                for (uint32_t step = 0U; step < 5U; ++step) {
+                        "16 clean passes recover 0.5 ms of Stage 1 while keeping Stage 2 off");
+                for (uint32_t step = 0U; step < 3U; ++step) {
                     for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
                         backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                     }

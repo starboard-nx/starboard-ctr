@@ -1357,7 +1357,6 @@ bool NativeA32WindowSession::RunFrame() {
   }
   inputFrameDelay.SetCrossBoundaryEnabled(
       inputFrameDelayCrossConfigured && !earlyFrameSlot &&
-      !StarboardCtr::GetTitleHooks().Native60Hz &&
       renderStream.CurrentMode() ==
           Sm3dlNativeGame::NativeRenderCommandStream::Mode::Worker &&
       renderStream.MaxFramesInFlight() == 1U);

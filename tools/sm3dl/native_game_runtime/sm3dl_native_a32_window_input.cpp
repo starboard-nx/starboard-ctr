@@ -1934,6 +1934,67 @@ bool RefreshLivePadButtonsForHid(
   return true;
 }
 
+// Fast fresh analog stick refresh (left Circle Pad and right C-Stick) using the
+// already-updated SDL controller state, respecting digital keyboard overrides
+// and overlay stick-swallow permissions.
+void RefreshLivePadSticksForHid(
+    NativeControlPollingState &pollingState,
+    const Sm3dlNativeGame::NativeAimProfileTransform &aimTransform,
+    bool allowLeftStick,
+    bool allowCStick,
+    Sm3dlNativeGame::NativeA32InputFrame &inputFrame) noexcept {
+  if (!allowLeftStick && !allowCStick) {
+    return;
+  }
+  const auto &config = pollingState.CachedEffectiveConfig;
+  SDL_GameController *pad = pollingState.CachedSdlController;
+  if (!config.ControllerEnabled || pad == nullptr ||
+      SDL_GameControllerGetAttached(pad) != SDL_TRUE) {
+    return;
+  }
+  const auto invertAxis = [](int16_t value) noexcept {
+    return static_cast<int16_t>(
+        std::clamp(-static_cast<int32_t>(value), -32767, 32767));
+  };
+  Sm3dlNativeGame::NativeControlHostInputState stickHost{};
+  stickHost.LeftStickX =
+      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
+  stickHost.LeftStickY = invertAxis(
+      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
+  stickHost.RightStickX =
+      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
+  stickHost.RightStickY = invertAxis(
+      SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
+  auto rightStickCopy = pollingState.RightStickProfile;
+  const auto stickFrame = MapNativeControlInput(
+      config, stickHost, aimTransform, &rightStickCopy, false, nullptr);
+  const bool digitalCirclePadHeld =
+      pollingState.PhysicalActions[static_cast<size_t>(
+          Sm3dlNativeGame::NativeControlAction::MoveForward)] ||
+      pollingState.PhysicalActions[static_cast<size_t>(
+          Sm3dlNativeGame::NativeControlAction::MoveBackward)] ||
+      pollingState.PhysicalActions[static_cast<size_t>(
+          Sm3dlNativeGame::NativeControlAction::MoveLeft)] ||
+      pollingState.PhysicalActions[static_cast<size_t>(
+          Sm3dlNativeGame::NativeControlAction::MoveRight)];
+  if (allowLeftStick && !digitalCirclePadHeld) {
+    inputFrame.Hid.CirclePadX = stickFrame.Hid.CirclePadX;
+    inputFrame.Hid.CirclePadY = stickFrame.Hid.CirclePadY;
+  }
+  const bool digitalCStickHeld =
+      pollingState.PhysicalActions[static_cast<size_t>(
+          Sm3dlNativeGame::NativeControlAction::LookUp)] ||
+      pollingState.PhysicalActions[static_cast<size_t>(
+          Sm3dlNativeGame::NativeControlAction::LookDown)] ||
+      pollingState.PhysicalActions[static_cast<size_t>(
+          Sm3dlNativeGame::NativeControlAction::LookLeft)] ||
+      pollingState.PhysicalActions[static_cast<size_t>(
+          Sm3dlNativeGame::NativeControlAction::LookRight)];
+  if (allowCStick && !digitalCStickHeld) {
+    inputFrame.CStick = stickFrame.CStick;
+  }
+}
+
 // Fast fresh input poll right before the second refresh of a Pair pass:
 // updates physical buttons (including Switch 200 Hz FIFO + StepButtonEdgeLatch)
 // and analog sticks without re-entering SettingsMenuRuntime::Sample or touch
@@ -1952,52 +2013,8 @@ bool RefreshLivePadInputForPairStep(
   physicalInputFrame.Hid.Buttons =
       (physicalInputFrame.Hid.Buttons & ~eligibleMask) |
       (freshButtons & eligibleMask);
-  const auto &config = pollingState.CachedEffectiveConfig;
-  SDL_GameController *pad = pollingState.CachedSdlController;
-  if (config.ControllerEnabled && pad != nullptr &&
-      SDL_GameControllerGetAttached(pad) == SDL_TRUE) {
-    const auto invertAxis = [](int16_t value) noexcept {
-      return static_cast<int16_t>(
-          std::clamp(-static_cast<int32_t>(value), -32767, 32767));
-    };
-    Sm3dlNativeGame::NativeControlHostInputState stickHost{};
-    stickHost.LeftStickX =
-        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
-    stickHost.LeftStickY = invertAxis(
-        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
-    stickHost.RightStickX =
-        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
-    stickHost.RightStickY = invertAxis(
-        SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
-    auto rightStickCopy = pollingState.RightStickProfile;
-    const auto stickFrame = MapNativeControlInput(
-        config, stickHost, aimTransform, &rightStickCopy, false, nullptr);
-    const bool digitalCirclePadHeld =
-        pollingState.PhysicalActions[static_cast<size_t>(
-            Sm3dlNativeGame::NativeControlAction::MoveForward)] ||
-        pollingState.PhysicalActions[static_cast<size_t>(
-            Sm3dlNativeGame::NativeControlAction::MoveBackward)] ||
-        pollingState.PhysicalActions[static_cast<size_t>(
-            Sm3dlNativeGame::NativeControlAction::MoveLeft)] ||
-        pollingState.PhysicalActions[static_cast<size_t>(
-            Sm3dlNativeGame::NativeControlAction::MoveRight)];
-    if (!digitalCirclePadHeld) {
-      physicalInputFrame.Hid.CirclePadX = stickFrame.Hid.CirclePadX;
-      physicalInputFrame.Hid.CirclePadY = stickFrame.Hid.CirclePadY;
-    }
-    const bool digitalCStickHeld =
-        pollingState.PhysicalActions[static_cast<size_t>(
-            Sm3dlNativeGame::NativeControlAction::LookUp)] ||
-        pollingState.PhysicalActions[static_cast<size_t>(
-            Sm3dlNativeGame::NativeControlAction::LookDown)] ||
-        pollingState.PhysicalActions[static_cast<size_t>(
-            Sm3dlNativeGame::NativeControlAction::LookLeft)] ||
-        pollingState.PhysicalActions[static_cast<size_t>(
-            Sm3dlNativeGame::NativeControlAction::LookRight)];
-    if (allowCStick && !digitalCStickHeld) {
-      physicalInputFrame.CStick = stickFrame.CStick;
-    }
-  }
+  RefreshLivePadSticksForHid(pollingState, aimTransform, true, allowCStick,
+                             physicalInputFrame);
   return true;
 }
 

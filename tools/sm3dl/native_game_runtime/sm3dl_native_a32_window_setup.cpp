@@ -2379,11 +2379,13 @@ void NativeA32WindowSession::Setup() {
     }
 #endif
     // config/early_frame_slot: present = on, content "0" = off (A/B).
-    // Native 60 Hz titles default on so guest frame K+1 overlaps GPU work for
-    // frame K (+85% GPU headroom with MaxFramesInFlight=1); 30 Hz interpolated
-    // titles keep the default off to preserve cross-boundary InputFrameDelay.
+    // Default off for both 30 Hz interpolated and native 60 Hz titles: with
+    // MaxFramesInFlight=1 the game thread already overlaps frame K+1 with
+    // frame K's render/GPU work, while keeping early_frame_slot off eliminates
+    // a full extra frame (~12-16 ms) of input latency and enables Stage 2
+    // cross-boundary InputFrameDelay.
     {
-      earlyFrameSlot = titleHooks.Native60Hz;
+      earlyFrameSlot = false;
       std::ifstream earlySlotFile =
 #if defined(__SWITCH__)
           OpenSwitchBootConfig("early_frame_slot");
