@@ -1900,7 +1900,19 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         wanted = std::fgetc(file) != '0';
         std::fclose(file);
     }
-    if (wanted && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
+    // Prefer an explicit user/emulator TTF on the SD card (config/menu_font.ttf)
+    // before touching pl:u so custom fonts work on console and firmware-less
+    // emulators never fault on missing FontStandard archives.
+    if (wanted) {
+        if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_font.ttf").c_str(), "rb")) {
+            unsigned char buffer[16384];
+            size_t got = 0;
+            while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) data.insert(data.end(), buffer, buffer + got);
+            std::fclose(file);
+            if (!data.empty()) source = "config/menu_font.ttf";
+        }
+    }
+    if (wanted && data.empty() && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
         const auto fetchSharedFont = [](PlSharedFontType type, std::vector<unsigned char>& dst) {
             PlFontData font{};
             if (R_SUCCEEDED(plGetSharedFontByType(&font, type)) && font.address != nullptr && font.size != 0U) {
@@ -1923,17 +1935,6 @@ void AddSystemBodyFonts(GameFonts& fonts) {
             (void)fetchSharedFont(PlSharedFontType_ChineseTraditional, zhHantData);
         }
         plExit();
-    }
-    // Without the system font: a TTF file on the card, config/menu_font.ttf
-    // (how the emulator's runs check this path; the console has the system font).
-    if (wanted && data.empty()) {
-        if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_font.ttf").c_str(), "rb")) {
-            unsigned char buffer[16384];
-            size_t got = 0;
-            while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) data.insert(data.end(), buffer, buffer + got);
-            std::fclose(file);
-            if (!data.empty()) source = "config/menu_font.ttf";
-        }
     }
 #else
     bool wanted = !StarboardCtr::GetTitleHooks().MenuTheme.PreferGameBodyFont || requireSystemScriptFont;
@@ -1965,6 +1966,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     }
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
     const bool anyCjk = needJapanese || needKorean || needZhHans || needZhHant;
+    static constexpr ImWchar kCjkPunctRanges[] = {0x3000, 0x303F, 0xFF00, 0xFFEF, 0};
     auto& baseRanges = BaseGlyphRangesStorage();
     baseRanges.clear();
     {
@@ -1980,10 +1982,33 @@ void AddSystemBodyFonts(GameFonts& fonts) {
             if (!jaCorpus.empty()) builder.AddText(jaCorpus.c_str());
             AddTitleTranslatedGlyphs(builder, "ja");
         }
+        // When using a single unified TTF (desktop or config/menu_font.ttf)
+        // instead of Switch's split pl:u CJK shared fonts, pull the exact UI
+        // CJK glyph corpus into baseRanges so all 12 languages render cleanly.
+        if (needKorean && koData.empty()) {
+            builder.AddRanges(kCjkPunctRanges);
+            builder.AddText("\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4");
+            const std::string koCorpus = CollectUiGlyphCorpus("ko");
+            if (!koCorpus.empty()) builder.AddText(koCorpus.c_str());
+            AddTitleTranslatedGlyphs(builder, "ko");
+        }
+        if (needZhHans && zhHansData.empty()) {
+            builder.AddRanges(kCjkPunctRanges);
+            builder.AddText("\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87");
+            const std::string zhCorpus = CollectUiGlyphCorpus("zh-Hans");
+            if (!zhCorpus.empty()) builder.AddText(zhCorpus.c_str());
+            AddTitleTranslatedGlyphs(builder, "zh-Hans");
+        }
+        if (needZhHant && zhHantData.empty()) {
+            builder.AddRanges(kCjkPunctRanges);
+            builder.AddText("\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87");
+            const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
+            if (!twCorpus.empty()) builder.AddText(twCorpus.c_str());
+            AddTitleTranslatedGlyphs(builder, "zh-Hant");
+        }
         builder.BuildRanges(&baseRanges);
     }
 
-    static constexpr ImWchar kCjkPunctRanges[] = {0x3000, 0x303F, 0xFF00, 0xFFEF, 0};
     auto& koRanges = KoGlyphRangesStorage();
     koRanges.clear();
     if (!koData.empty()) {

@@ -19,6 +19,7 @@ using Sm3dlNativeGame::CtrLanguageCodeFromSystemId;
 using Sm3dlNativeGame::DetectGameLanguages;
 using Sm3dlNativeGame::GameLanguage;
 using Sm3dlNativeGame::GameLanguageSettings;
+using Sm3dlNativeGame::MapSwitchLanguageCodeToCtrSystemId;
 using Sm3dlNativeGame::MapSwitchSetLanguageToCtrSystemId;
 using Sm3dlNativeGame::NormalizeSupportedLanguageCode;
 using Sm3dlNativeGame::QuerySwitchSystemLanguageId;
@@ -632,6 +633,29 @@ void TestResolveGameLanguage() {
 }
 
 void TestResolveUiLanguage() {
+    // Direct 64-bit packed Horizon OS LanguageCode strings (including 4.0.0+/10.1.0+ codes).
+    const auto packCode = [](std::string_view s) {
+        uint64_t v = 0U;
+        for (size_t i = 0U; i < s.size() && i < 8U; ++i) {
+            v |= static_cast<uint64_t>(static_cast<unsigned char>(s[i])) << (i * 8U);
+        }
+        return v;
+    };
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("ja")) == uint8_t{0U}, "code ja -> 0");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("en-US")) == uint8_t{1U}, "code en-US -> 1");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("en-GB")) == uint8_t{1U}, "code en-GB -> 1");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("fr-CA")) == uint8_t{2U}, "code fr-CA -> 2");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("es-419")) == uint8_t{5U}, "code es-419 -> 5");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("zh-CN")) == uint8_t{6U}, "code zh-CN -> 6");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("zh-Hans")) == uint8_t{6U}, "code zh-Hans -> 6");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("ko")) == uint8_t{7U}, "code ko -> 7");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("pt-BR")) == uint8_t{9U}, "code pt-BR -> 9");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("ru")) == uint8_t{10U}, "code ru -> 10");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("zh-TW")) == uint8_t{11U}, "code zh-TW -> 11");
+    Require(MapSwitchLanguageCodeToCtrSystemId(packCode("zh-Hant")) == uint8_t{11U}, "code zh-Hant -> 11");
+    Require(!MapSwitchLanguageCodeToCtrSystemId(0U).has_value(), "code 0 -> nullopt");
+    Require(!MapSwitchLanguageCodeToCtrSystemId(packCode("xx-YY")).has_value(), "code unknown -> nullopt");
+
     // Every 3DS CFG system ID (0..11) maps to its canonical BCP-47 code.
     Require(CtrLanguageCodeFromSystemId(0U) == "ja", "system id 0 -> ja");
     Require(CtrLanguageCodeFromSystemId(1U) == "en", "system id 1 -> en");

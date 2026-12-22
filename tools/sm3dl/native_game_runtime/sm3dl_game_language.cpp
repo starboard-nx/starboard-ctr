@@ -635,6 +635,35 @@ MapSwitchSetLanguageToCtrSystemId(int32_t switchSetLanguage) noexcept {
   }
 }
 
+std::optional<uint8_t>
+MapSwitchLanguageCodeToCtrSystemId(uint64_t switchLanguageCode) noexcept {
+  char buf[9]{};
+  for (size_t i = 0U; i < 8U; ++i) {
+    buf[i] = static_cast<char>((switchLanguageCode >> (i * 8U)) & 0xFFU);
+    if (buf[i] == '\0') {
+      break;
+    }
+  }
+  const std::string_view code = TrimAsciiWhitespace(std::string_view(buf));
+  if (code.empty()) {
+    return std::nullopt;
+  }
+  if (EqualsIgnoreCase(code, "ja")) return 0U;
+  if (EqualsIgnoreCase(code, "en") || StartsWithIgnoreCase(code, "en-")) return 1U;
+  if (EqualsIgnoreCase(code, "fr") || StartsWithIgnoreCase(code, "fr-")) return 2U;
+  if (EqualsIgnoreCase(code, "de") || StartsWithIgnoreCase(code, "de-")) return 3U;
+  if (EqualsIgnoreCase(code, "it") || StartsWithIgnoreCase(code, "it-")) return 4U;
+  if (EqualsIgnoreCase(code, "es") || StartsWithIgnoreCase(code, "es-")) return 5U;
+  if (EqualsIgnoreCase(code, "zh-CN") || EqualsIgnoreCase(code, "zh-Hans")) return 6U;
+  if (EqualsIgnoreCase(code, "ko") || StartsWithIgnoreCase(code, "ko-")) return 7U;
+  if (EqualsIgnoreCase(code, "nl") || StartsWithIgnoreCase(code, "nl-")) return 8U;
+  if (EqualsIgnoreCase(code, "pt") || StartsWithIgnoreCase(code, "pt-")) return 9U;
+  if (EqualsIgnoreCase(code, "ru") || StartsWithIgnoreCase(code, "ru-")) return 10U;
+  if (EqualsIgnoreCase(code, "zh-TW") || EqualsIgnoreCase(code, "zh-Hant") ||
+      EqualsIgnoreCase(code, "zh-HK")) return 11U;
+  return std::nullopt;
+}
+
 std::string_view CtrLanguageCodeFromSystemId(uint8_t systemId) noexcept {
   for (const auto &lang : kCanonicalLanguages) {
     if (lang.SystemId == systemId) {
@@ -664,6 +693,13 @@ std::optional<uint8_t> QuerySwitchSystemLanguageId() noexcept {
   }
   u64 languageCode = 0;
   const Result getRc = setGetSystemLanguage(&languageCode);
+  if (R_SUCCEEDED(getRc)) {
+    if (const auto direct = MapSwitchLanguageCodeToCtrSystemId(languageCode);
+        direct.has_value()) {
+      setExit();
+      return direct;
+    }
+  }
   SetLanguage lang = SetLanguage_ENUS;
   const Result makeRc =
       R_SUCCEEDED(getRc) ? setMakeLanguage(languageCode, &lang) : getRc;

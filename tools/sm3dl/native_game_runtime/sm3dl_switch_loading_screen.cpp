@@ -348,8 +348,29 @@ std::string DetectEarlySwitchUiLanguage() {
     }
     if (R_SUCCEEDED(setInitialize())) {
         u64 langCode = 0;
+        const Result getRc = setGetSystemLanguage(&langCode);
+        if (R_SUCCEEDED(getRc)) {
+            char buf[9]{};
+            for (size_t i = 0U; i < 8U; ++i) {
+                buf[i] = static_cast<char>((langCode >> (i * 8U)) & 0xFFU);
+                if (buf[i] == '\0') break;
+            }
+            const std::string_view sv(buf);
+            if (sv == "ja") { setExit(); return "ja"; }
+            if (sv == "de" || sv.rfind("de-", 0U) == 0U) { setExit(); return "de"; }
+            if (sv == "fr" || sv.rfind("fr-", 0U) == 0U) { setExit(); return "fr"; }
+            if (sv == "es" || sv.rfind("es-", 0U) == 0U) { setExit(); return "es"; }
+            if (sv == "it" || sv.rfind("it-", 0U) == 0U) { setExit(); return "it"; }
+            if (sv == "nl" || sv.rfind("nl-", 0U) == 0U) { setExit(); return "nl"; }
+            if (sv == "pt" || sv.rfind("pt-", 0U) == 0U) { setExit(); return "pt"; }
+            if (sv == "ru" || sv.rfind("ru-", 0U) == 0U) { setExit(); return "ru"; }
+            if (sv == "ko" || sv.rfind("ko-", 0U) == 0U) { setExit(); return "ko"; }
+            if (sv == "zh-CN" || sv == "zh-Hans") { setExit(); return "zh-Hans"; }
+            if (sv == "zh-TW" || sv == "zh-Hant" || sv == "zh-HK") { setExit(); return "zh-Hant"; }
+            if (sv == "en" || sv.rfind("en-", 0U) == 0U) { setExit(); return "en"; }
+        }
         SetLanguage sysLang = SetLanguage_ENUS;
-        const bool ok = R_SUCCEEDED(setGetSystemLanguage(&langCode)) &&
+        const bool ok = R_SUCCEEDED(getRc) &&
                         R_SUCCEEDED(setMakeLanguage(langCode, &sysLang));
         setExit();
         if (ok) {
@@ -607,7 +628,12 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
         std::fclose(file);
     }
     const std::string earlyLang = DetectEarlySwitchUiLanguage();
-    if (systemFontWanted && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
+    // Prefer an explicit user/emulator TTF on the SD card before pl:u so
+    // custom fonts work and firmware-less emulators never fault on FontStandard.
+    if (systemFontWanted) {
+        LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
+    }
+    if (systemFontWanted && !mImpl->HasTtf && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
         PlFontData font{};
         if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)) &&
             font.address != nullptr && font.size != 0U) {
@@ -640,9 +666,6 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
             }
         }
         plExit();
-    }
-    if (!mImpl->HasTtf) {
-        LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
     }
     if (mImpl->HasTtf) {
         mImpl->UiLang = earlyLang;

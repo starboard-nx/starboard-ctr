@@ -33,6 +33,13 @@ DetectGameLanguages(const std::filesystem::path &romfs, uint64_t offset = 0,
 std::optional<uint8_t>
 MapSwitchSetLanguageToCtrSystemId(int32_t switchSetLanguage) noexcept;
 
+// Maps a raw Horizon OS 64-bit packed ASCII LanguageCode (from
+// setGetSystemLanguage, e.g. "zh-Hant", "zh-Hans", "pt-BR", "ko", "en-US")
+// directly to a 3DS CFG language ID (0..11), avoiding firmware-table limits in
+// setMakeLanguage for 4.0.0+/10.1.0+ language codes.
+std::optional<uint8_t>
+MapSwitchLanguageCodeToCtrSystemId(uint64_t switchLanguageCode) noexcept;
+
 // Maps a 3DS CFG language ID (0..11) to its canonical BCP-47 code ("en",
 // "zh-Hans", "zh-Hant", "ko", etc.), or empty if out of range.
 std::string_view CtrLanguageCodeFromSystemId(uint8_t systemId) noexcept;
