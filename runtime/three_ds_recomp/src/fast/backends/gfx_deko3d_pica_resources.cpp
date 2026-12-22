@@ -252,18 +252,19 @@ bool PicaResources::Init(Device& device) {
     if (SamplerSlot(NearestClampKey()) != kNearestSampler) {
         return false;
     }
-    // Pre-warm two 4 MiB CPU-cached staging blocks at boot so the very first
-    // HD texture replacement or 2048x1024 UI atlas upload avoids a mid-frame
-    // Horizon dkMemBlockCreate kernel stall on the render thread.
-    constexpr uint32_t kPrewarmLargeStagingBytes = 4U << 20;
-    for (uint32_t i = 0U; i < kFramesInFlight; ++i) {
+    // Pre-warm one 8 MiB + one 4 MiB CPU-cached staging block at boot (12 MiB
+    // total, within the 16 MiB permanent warm budget) so 2048x1024 UI icon
+    // atlases (8 MiB) and large HD texture replacements avoid mid-gameplay
+    // Horizon dkMemBlockCreate kernel stalls on the render thread.
+    constexpr std::array<uint32_t, 2> kPrewarmLargeStagingBytes = {8U << 20, 4U << 20};
+    for (const uint32_t blockBytes : kPrewarmLargeStagingBytes) {
         DkMemBlock block = device.MakeBlock(
-            kPrewarmLargeStagingBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
+            blockBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
             "prewarm large staging");
         if (block == nullptr) {
             break;
         }
-        mLargeStagingPool.push_back({block, kPrewarmLargeStagingBytes, kLargeStagingNeverUsedFrame});
+        mLargeStagingPool.push_back({block, blockBytes, kLargeStagingNeverUsedFrame});
     }
     // Pre-warm the steady-state warm reserve (2 image slabs + 1 CpuCached
     // geometry slab) at boot so initial gameplay and first region crossings

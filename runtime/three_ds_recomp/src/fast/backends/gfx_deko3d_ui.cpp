@@ -41,7 +41,6 @@ GfxRenderingAPIDeko3d* sImGuiBackend = nullptr;
 
 // Thread-safe custom ImGui RGBA8 texture staging (keys live in 0x40000001..).
 struct CustomImGuiTexEntry {
-    uint32_t UiTexId = 0U;
     uint32_t Width = 0U;
     uint32_t Height = 0U;
     std::vector<uint8_t> PendingRgba8;
@@ -137,45 +136,74 @@ void GfxRenderingAPIDeko3d::SyncCustomImGuiTextures() {
     if (currentGen == mCustomImGuiSyncedGen) {
         return;
     }
-    std::lock_guard<std::mutex> lock(store.Mutex);
-    bool allUploaded = true;
-    mCustomImGuiHandles.clear();
-    for (auto it = store.Entries.begin(); it != store.Entries.end();) {
-        auto& entry = it->second;
-        if (entry.Deleted) {
-            if (entry.UiTexId != 0U) {
-                DeleteTexture(entry.UiTexId);
-                entry.UiTexId = 0U;
+    struct PendingUpload {
+        uint32_t Key = 0U;
+        uint32_t Width = 0U;
+        uint32_t Height = 0U;
+        std::vector<uint8_t> Rgba8;
+    };
+    std::vector<uint32_t> deletedKeys;
+    std::vector<PendingUpload> uploads;
+    uint64_t snapshotGen = currentGen;
+    {
+        std::lock_guard<std::mutex> lock(store.Mutex);
+        snapshotGen = store.DirtyGeneration.load(std::memory_order_acquire);
+        for (auto it = store.Entries.begin(); it != store.Entries.end();) {
+            auto& entry = it->second;
+            if (entry.Deleted) {
+                deletedKeys.push_back(it->first);
+                it = store.Entries.erase(it);
+                continue;
             }
-            it = store.Entries.erase(it);
-            continue;
-        }
-        if (entry.Dirty && !entry.PendingRgba8.empty()) {
-            if (entry.UiTexId == 0U) {
-                entry.UiTexId = NewTexture();
-            }
-            UiTexture& tex = mUiTextures[entry.UiTexId];
-            tex.Sampler.MinLinear = true;
-            tex.Sampler.MagLinear = true;
-            if (UploadUiTexture(tex, entry.PendingRgba8.data(), entry.Width, entry.Height)) {
+            if (entry.Dirty && !entry.PendingRgba8.empty()) {
+                uploads.push_back({it->first, entry.Width, entry.Height, std::move(entry.PendingRgba8)});
                 entry.PendingRgba8.clear();
-                entry.PendingRgba8.shrink_to_fit();
                 entry.Dirty = false;
-            } else {
-                allUploaded = false;
             }
+            ++it;
         }
-        if (entry.UiTexId != 0U) {
-            const auto texIt = mUiTextures.find(entry.UiTexId);
-            if (texIt != mUiTextures.end() && texIt->second.Memory != nullptr) {
-                mCustomImGuiHandles[it->first] =
-                    dkMakeTextureHandle(texIt->second.ImageSlot, mResources.SamplerSlot(texIt->second.Sampler));
-            }
-        }
-        ++it;
     }
-    if (allUploaded) {
-        mCustomImGuiSyncedGen = store.DirtyGeneration.load(std::memory_order_acquire);
+    // Perform all GPU allocation, staging copy, and descriptor updates outside
+    // store.Mutex so Core 0 never blocks inside RegisterTitleOverlayTextureMove
+    // while large UI atlases upload on the render thread.
+    for (const uint32_t key : deletedKeys) {
+        mCustomImGuiHandles.erase(key);
+        if (const auto idIt = mCustomImGuiTexIds.find(key); idIt != mCustomImGuiTexIds.end()) {
+            DeleteTexture(idIt->second);
+            mCustomImGuiTexIds.erase(idIt);
+        }
+    }
+    bool allUploaded = true;
+    std::vector<PendingUpload> failedUploads;
+    for (auto& pending : uploads) {
+        uint32_t& uiTexId = mCustomImGuiTexIds[pending.Key];
+        if (uiTexId == 0U) {
+            uiTexId = NewTexture();
+        }
+        UiTexture& tex = mUiTextures[uiTexId];
+        tex.Sampler.MinLinear = true;
+        tex.Sampler.MagLinear = true;
+        if (UploadUiTexture(tex, pending.Rgba8.data(), pending.Width, pending.Height)) {
+            mCustomImGuiHandles[pending.Key] =
+                dkMakeTextureHandle(tex.ImageSlot, mResources.SamplerSlot(tex.Sampler));
+        } else {
+            allUploaded = false;
+            failedUploads.push_back(std::move(pending));
+        }
+    }
+    if (!failedUploads.empty()) {
+        std::lock_guard<std::mutex> lock(store.Mutex);
+        for (auto& failed : failedUploads) {
+            if (const auto it = store.Entries.find(failed.Key);
+                it != store.Entries.end() && !it->second.Deleted && !it->second.Dirty) {
+                it->second.PendingRgba8 = std::move(failed.Rgba8);
+                it->second.Width = failed.Width;
+                it->second.Height = failed.Height;
+                it->second.Dirty = true;
+            }
+        }
+    } else if (allUploaded) {
+        mCustomImGuiSyncedGen = snapshotGen;
     }
 }
 
@@ -197,14 +225,14 @@ void GfxRenderingAPIDeko3d::ShutdownUi() {
     }
     // After WaitIdle: nothing in flight.
     for (auto& [id, texture] : mUiTextures) {
-        if (texture.Memory != nullptr) {
-            dkMemBlockDestroy(texture.Memory);
+        if (texture.Allocation.Valid()) {
+            mResources.FreeImageBlock(texture.Allocation);
             mResources.FreeImageSlot(texture.ImageSlot);
         }
     }
     mUiTextures.clear();
     for (const UiRetired& retired : mUiRetired) {
-        dkMemBlockDestroy(retired.Memory);
+        mResources.FreeImageBlock(retired.Allocation);
         mResources.FreeImageSlot(retired.ImageSlot);
     }
     mUiRetired.clear();
@@ -212,21 +240,21 @@ void GfxRenderingAPIDeko3d::ShutdownUi() {
     mImGuiVertices.shrink_to_fit();
     mImGuiFontTexture = 0;
     mCustomImGuiSyncedGen = 0U;
+    mCustomImGuiTexIds.clear();
     mCustomImGuiHandles.clear();
     {
         auto& store = CustomImGuiTextures();
         std::lock_guard<std::mutex> lock(store.Mutex);
         for (auto& [key, entry] : store.Entries) {
-            entry.UiTexId = 0U;
             if (!entry.PendingRgba8.empty()) entry.Dirty = true;
         }
         store.DirtyGeneration.fetch_add(1U, std::memory_order_release);
     }
 }
 
-void GfxRenderingAPIDeko3d::RetireUi(DkMemBlock memory, uint32_t imageSlot) {
-    if (memory != nullptr) {
-        mUiRetired.push_back({memory, imageSlot, mDevice.Frame()});
+void GfxRenderingAPIDeko3d::RetireUi(const PicaResources::ImageSlabBlock& allocation, uint32_t imageSlot) {
+    if (allocation.Valid()) {
+        mUiRetired.push_back({allocation, imageSlot, mDevice.Frame()});
     }
 }
 
@@ -235,7 +263,7 @@ void GfxRenderingAPIDeko3d::CollectUiRetired() {
     auto keep = mUiRetired.begin();
     for (auto it = mUiRetired.begin(); it != mUiRetired.end(); ++it) {
         if (it->Frame + kFramesInFlight <= frame) {
-            dkMemBlockDestroy(it->Memory);
+            mResources.FreeImageBlock(it->Allocation);
             mResources.FreeImageSlot(it->ImageSlot);
         } else {
             *keep++ = *it;
@@ -269,10 +297,10 @@ bool GfxRenderingAPIDeko3d::UploadUiTexture(UiTexture& texture, const uint8_t* r
         return false;
     }
     EnsureFrame();
-    if (texture.Memory == nullptr || texture.Width != width || texture.Height != height) {
+    if (!texture.Allocation.Valid() || texture.Width != width || texture.Height != height) {
         // A new size: the old image may still be read by frames in flight.
-        RetireUi(texture.Memory, texture.ImageSlot);
-        texture.Memory = nullptr;
+        RetireUi(texture.Allocation, texture.ImageSlot);
+        texture.Allocation = {};
         texture.ImageSlot = PicaResources::kMaxImages;
         DkImageLayoutMaker maker;
         dkImageLayoutMakerDefaults(&maker, mDevice.Handle());
@@ -286,17 +314,20 @@ bool GfxRenderingAPIDeko3d::UploadUiTexture(UiTexture& texture, const uint8_t* r
         }
         DkImageLayout layout;
         dkImageLayoutInitialize(&layout, &maker);
-        texture.Memory = mDevice.MakeBlock(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)),
-                                           DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "ui texture");
-        if (texture.Memory == nullptr) {
+        // Sub-allocate from PicaResources' pre-warmed image slabs to eliminate
+        // mid-frame Horizon dkMemBlockCreate syscalls for UI/overlay atlases.
+        texture.Allocation = mResources.AllocateImageBlock(
+            static_cast<uint32_t>(dkImageLayoutGetSize(&layout)),
+            static_cast<uint32_t>(dkImageLayoutGetAlignment(&layout)), "ui texture");
+        if (!texture.Allocation.Valid()) {
             ++mCounters.UiTextureFailures;
             return false;
         }
-        dkImageInitialize(&texture.Image, &layout, texture.Memory, 0U);
+        dkImageInitialize(&texture.Image, &layout, texture.Allocation.Memory, texture.Allocation.Offset());
         texture.ImageSlot = mResources.AllocateImageSlot();
         if (texture.ImageSlot >= PicaResources::kMaxImages) {
-            dkMemBlockDestroy(texture.Memory);
-            texture.Memory = nullptr;
+            mResources.FreeImageBlock(texture.Allocation);
+            texture.Allocation = {};
             ++mCounters.UiTextureFailures;
             return false;
         }
@@ -347,7 +378,7 @@ bool GfxRenderingAPIDeko3d::UploadUiTexture(UiTexture& texture, const uint8_t* r
     // Also asks for the barrier before the next draw samples it.
     mResources.WriteImageDescriptor(texture.ImageSlot, texture.Image);
     if (dedicatedStaging != nullptr) {
-        RetireUi(dedicatedStaging, PicaResources::kMaxImages);
+        RetireUi({dedicatedStaging, {}}, PicaResources::kMaxImages);
     }
     return true;
 }
@@ -384,7 +415,7 @@ void GfxRenderingAPIDeko3d::DeleteTexture(uint32_t texId) {
     if (found == mUiTextures.end()) {
         return;
     }
-    RetireUi(found->second.Memory, found->second.ImageSlot);
+    RetireUi(found->second.Allocation, found->second.ImageSlot);
     mUiTextures.erase(found);
 }
 
@@ -430,7 +461,7 @@ void GfxRenderingAPIDeko3d::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, s
     const UiTexture* texture = nullptr;
     if (layout == UiVertexLayout::Textured) {
         const auto found = mUiTextures.find(mUiSelected[0]);
-        if (found == mUiTextures.end() || found->second.Memory == nullptr) {
+        if (found == mUiTextures.end() || !found->second.Allocation.Valid()) {
             ++mCounters.UiDrawsSkipped;
             return;
         }
@@ -591,7 +622,7 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
         Log("ui: imgui font atlas %dx%d", atlasWidth, atlasHeight);
     }
     const auto atlas = mUiTextures.find(mImGuiFontTexture);
-    if (atlas == mUiTextures.end() || atlas->second.Memory == nullptr) {
+    if (atlas == mUiTextures.end() || !atlas->second.Allocation.Valid()) {
         return;
     }
     SyncCustomImGuiTextures();

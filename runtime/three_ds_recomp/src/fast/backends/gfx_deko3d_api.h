@@ -243,7 +243,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void EnsureFrame();
     // Package 6 (gfx_deko3d_ui.cpp).
     struct UiTexture {
-        DkMemBlock Memory = nullptr;
+        Deko3d::PicaResources::ImageSlabBlock Allocation;
         DkImage Image{};
         uint32_t ImageSlot = Deko3d::PicaResources::kMaxImages;
         uint32_t Width = 0;
@@ -251,7 +251,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         Deko3d::PicaSamplerKey Sampler{};
     };
     struct UiRetired {
-        DkMemBlock Memory = nullptr;
+        Deko3d::PicaResources::ImageSlabBlock Allocation;
         uint32_t ImageSlot = Deko3d::PicaResources::kMaxImages;
         uint64_t Frame = 0;
     };
@@ -260,7 +260,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void SyncCustomImGuiTextures();
     // Frees what the GPU can no longer read (BeginFrame of a device frame).
     void CollectUiRetired();
-    void RetireUi(DkMemBlock memory, uint32_t imageSlot);
+    void RetireUi(const Deko3d::PicaResources::ImageSlabBlock& allocation, uint32_t imageSlot);
     UiTexture* SelectedUiTexture();
     bool UploadUiTexture(UiTexture& texture, const uint8_t* rgba8, uint32_t width, uint32_t height);
     // Records one triangle list on the window (vertices in the UI layout).
@@ -528,6 +528,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mUiTexturedFragment = nullptr;
     uint32_t mImGuiFontTexture = 0;
     uint64_t mCustomImGuiSyncedGen = 0U;
+    std::unordered_map<uint32_t, uint32_t> mCustomImGuiTexIds;
     std::unordered_map<uint32_t, DkResHandle> mCustomImGuiHandles;
     std::vector<float> mImGuiVertices;
     int mCurrentFramebuffer = 0;
