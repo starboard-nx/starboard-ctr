@@ -244,12 +244,12 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         now.time_since_epoch())
                         .count();
-                const int64_t nextGridNs = SnapDeadlineToNextVsync(
+                const int64_t resyncBaseNs = SnapResyncBaseToVsync(
                     nowNs, vsync.LastVsyncNs, vsync.PeriodNs,
                     static_cast<double>(mVsyncOffset.count()));
                 mNextDeadline = std::chrono::steady_clock::time_point(
                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                        std::chrono::nanoseconds(nextGridNs)));
+                        std::chrono::nanoseconds(resyncBaseNs)));
             } else {
                 mNextDeadline = now;
             }
@@ -257,7 +257,7 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
         } else {
             ++mStats.CarriedDeadlineDebt;
         }
-        announce(now);
+        announce(anchored ? mNextDeadline : now);
         return;
     }
     announce(mNextDeadline);

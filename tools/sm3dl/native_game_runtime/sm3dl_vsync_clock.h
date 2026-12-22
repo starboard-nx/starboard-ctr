@@ -260,6 +260,26 @@ inline constexpr int64_t kDefaultMaxVsyncPhaseSlewNs = 150'000;
   return lastVsyncNs + static_cast<int64_t>(std::llround(offsetNs + k * periodNs));
 }
 
+// Aligns the resync base deadline for a late frame onto the vsync grid so the
+// next frame (at base + period) targets the following hardware vsync without
+// skipping a scanout or swelling the swapchain FIFO.
+// When offsetNs < 0 (pre-vsync deadline) and nowNs still precedes the imminent
+// hardware vsync by at least swapMarginNs, the frame still beats that vsync,
+// so base stays on the current grid point instead of forcing a 32 ms wait.
+[[nodiscard]] inline int64_t SnapResyncBaseToVsync(
+    int64_t nowNs, int64_t lastVsyncNs, double periodNs, double offsetNs,
+    double swapMarginNs = 250'000.0) {
+  if (!(periodNs > 0.0)) return nowNs;
+  const double effectiveEdgeOffset =
+      offsetNs < 0.0
+          ? -std::min(std::abs(offsetNs), std::max(0.0, swapMarginNs))
+          : offsetNs;
+  const double delta =
+      static_cast<double>(nowNs - lastVsyncNs) - effectiveEdgeOffset;
+  const double k = std::ceil(delta / periodNs);
+  return lastVsyncNs + static_cast<int64_t>(std::llround(offsetNs + k * periodNs));
+}
+
 // Lock-free publication (seqlock) of the snapshot: written by one thread,
 // read by any thread.
 class VsyncClockPublisher {

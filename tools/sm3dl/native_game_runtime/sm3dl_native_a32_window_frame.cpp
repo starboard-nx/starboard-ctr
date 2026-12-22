@@ -684,16 +684,35 @@ bool NativeA32WindowSession::RunFrame() {
   // keeps the game speed. The scheduler plans as legacy in every mode.
   (void)cadenceThirty;
   const auto presentationStateBeforeFrame = presentationScheduler.CaptureState();
+  const double elapsedGuestRefreshes =
+      presentationElapsedSeconds *
+      static_cast<double>(Sm3dlNativeGame::kSm3dlNativeTimeUnitsPerSecond);
   const auto pairPlan = pairCadence.PlanRefresh(
       pairModeEligible && presentationStateBeforeFrame.Started,
-      presentationElapsedSeconds *
-          static_cast<double>(Sm3dlNativeGame::kSm3dlNativeTimeUnitsPerSecond),
+      elapsedGuestRefreshes,
       presentationStateBeforeFrame.GuestRefreshPhase);
+  const bool steadyPacedEligible =
+      !pairPlan.Active && presentationStateBeforeFrame.Started &&
+      presentationPacingPolicy.Enabled &&
+      (presentationPacingPolicy.TargetRateHz == 60U ||
+       presentationPacingPolicy.TargetRateHz == 30U) &&
+      !halfStepPresents.Active() && hostArgs.FixedDeltaSeconds <= 0.0 &&
+      !hostArgs.ThroughputBenchmark && !guestRefreshInterrupted;
+  const auto steadyPlan =
+      steadyPacedEligible
+          ? Sm3dlNativeGame::PlanSteadyPacedRefreshes(
+                presentationPacingPolicy.TargetRateHz, elapsedGuestRefreshes,
+                presentationStateBeforeFrame.GuestRefreshPhase)
+          : Sm3dlNativeGame::SteadyPacedRefreshPlan{};
   auto presentationStep =
       pairPlan.Active
           ? presentationScheduler.AdvanceWithDecision(
                 presentationElapsedSeconds,
                 {pairPlan.Due, 0U, pairPlan.NextPhase})
+      : steadyPlan.Active
+          ? presentationScheduler.AdvanceWithDecision(
+                presentationElapsedSeconds,
+                {steadyPlan.Due, steadyPlan.Dropped, steadyPlan.NextPhase})
           : presentationScheduler.Advance(presentationElapsedSeconds);
   // The settings menu holds the game (config/menu_pause, on): the game's
   // clock is put back, no refresh runs, and the frame shows the picture of

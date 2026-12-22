@@ -1132,5 +1132,100 @@ void RunNativeFrameRateTests() {
                 throw std::runtime_error("loading stretch falsely triggered proactive pair mode");
             }
         }
+
+        // Universal mid-bucket steady pacing (PlanSteadyPacedRefreshes):
+        // Covers Native60Hz titles (ALBW), 30 FPS mode, early_frame_slot, and desktop 60/30 Hz.
+        {
+            // 1. Native 60 Hz across 10,000 frames on a 59.94 Hz docked TV:
+            //    0 due=0 repeats and 0 due=2 superseded frames.
+            Sm3dlNativeGame::NativePresentationScheduler tvSched(60U);
+            (void)tvSched.Advance(0.0);
+            constexpr double kTvPeriodSec = 1001.0 / 60000.0;
+            for (int f = 0; f < 10000; ++f) {
+                const auto state = tvSched.CaptureState();
+                const auto plan = Sm3dlNativeGame::PlanSteadyPacedRefreshes(
+                    60U, kTvPeriodSec * 60.0, state.GuestRefreshPhase);
+                if (!plan.Active || plan.Due != 1U || plan.Dropped != 0U) {
+                    throw std::runtime_error("steady 60 Hz TV drifted into non-1 refresh at f=" +
+                                             std::to_string(f));
+                }
+                const auto step = tvSched.AdvanceWithDecision(
+                    kTvPeriodSec, {plan.Due, plan.Dropped, plan.NextPhase});
+                if (step.GuestRefreshesDue != 1U) {
+                    throw std::runtime_error("steady 60 Hz TV scheduler emitted non-1 refresh");
+                }
+            }
+
+            // 2. Native 60 Hz with handheld microsecond VSync slew jitter (16666.5..16666.8 us)
+            //    and +/- 1.5 ms host sleep jitter, plus recovery right after a 21 ms / 34 ms hitch:
+            //    reproduces the old 0-then-2 cliff oscillation and proves 0 repeats / 0 superseded.
+            Sm3dlNativeGame::NativePresentationScheduler jitterSched(60U);
+            (void)jitterSched.Advance(0.0);
+            uint32_t rng = 0x51A7BEEFU;
+            for (int f = 0; f < 10000; ++f) {
+                rng = rng * 1664525U + 1013904223U;
+                const double jitterMs =
+                    (f < 2000)
+                        ? ((static_cast<double>(rng & 0xFFFFU) / 65535.0 - 0.5) * 0.04) // +/- 20 us slew
+                        : ((static_cast<double>(rng & 0xFFFFU) / 65535.0 - 0.5) * 3.0); // +/- 1.5 ms jitter
+                const double elapsedSec = (1000.0 / 60.0 + jitterMs) / 1000.0;
+                const auto state = jitterSched.CaptureState();
+                const auto plan = Sm3dlNativeGame::PlanSteadyPacedRefreshes(
+                    60U, elapsedSec * 60.0, state.GuestRefreshPhase);
+                if (!plan.Active || plan.Due != 1U || plan.Dropped != 0U) {
+                    throw std::runtime_error("steady 60 Hz jitter produced non-1 refresh at f=" +
+                                             std::to_string(f));
+                }
+                (void)jitterSched.AdvanceWithDecision(
+                    elapsedSec, {plan.Due, plan.Dropped, plan.NextPhase});
+            }
+
+            // 3. Recovery from a genuine 34 ms stall (elapsed=2.04 refreshes) must catch up once
+            //    and immediately stay away from the 0.0 cliff (no subsequent 0-then-2 jitter).
+            const auto hitchState = jitterSched.CaptureState();
+            const auto hitchPlan = Sm3dlNativeGame::PlanSteadyPacedRefreshes(
+                60U, 2.04, hitchState.GuestRefreshPhase);
+            if (!hitchPlan.Active || hitchPlan.Due != 2U || hitchPlan.NextPhase < 0.0 ||
+                hitchPlan.NextPhase > 0.85) {
+                throw std::runtime_error("steady 60 Hz hitch catch-up returned invalid phase");
+            }
+            (void)jitterSched.AdvanceWithDecision(
+                2.04 / 60.0, {hitchPlan.Due, hitchPlan.Dropped, hitchPlan.NextPhase});
+            for (int f = 0; f < 200; ++f) {
+                const double shortTickSec = 16.665 / 1000.0;
+                const auto st = jitterSched.CaptureState();
+                const auto pl = Sm3dlNativeGame::PlanSteadyPacedRefreshes(
+                    60U, shortTickSec * 60.0, st.GuestRefreshPhase);
+                if (!pl.Active || pl.Due != 1U) {
+                    throw std::runtime_error("post-hitch 60 Hz recovery oscillated into non-1 refresh");
+                }
+                (void)jitterSched.AdvanceWithDecision(shortTickSec, {pl.Due, pl.Dropped, pl.NextPhase});
+            }
+
+            // 4. Paced 30 FPS mode (TargetRateHz == 30) across 5,000 frames on 59.94 Hz TV and
+            //    +/- 3 ms jitter must always emit exactly 2 guest refreshes (never splitting a 30 Hz step).
+            Sm3dlNativeGame::NativePresentationScheduler sched30(30U);
+            (void)sched30.Advance(0.0);
+            for (int f = 0; f < 5000; ++f) {
+                rng = rng * 1664525U + 1013904223U;
+                const double jitterMs =
+                    (static_cast<double>(rng & 0xFFFFU) / 65535.0 - 0.5) * 6.0; // +/- 3.0 ms
+                const double elapsedSec = (2002.0 / 60000.0) + jitterMs / 1000.0;
+                const auto st = sched30.CaptureState();
+                const auto pl = Sm3dlNativeGame::PlanSteadyPacedRefreshes(
+                    30U, elapsedSec * 60.0, st.GuestRefreshPhase);
+                if (!pl.Active || pl.Due != 2U || pl.Dropped != 0U) {
+                    throw std::runtime_error("steady 30 Hz mode split step into non-2 refreshes at f=" +
+                                             std::to_string(f));
+                }
+                (void)sched30.AdvanceWithDecision(elapsedSec, {pl.Due, pl.Dropped, pl.NextPhase});
+            }
+
+            // 5. Higher refresh rates (120 Hz) and unlimited (0 Hz) stay inactive so raw scheduler handles them.
+            if (Sm3dlNativeGame::PlanSteadyPacedRefreshes(120U, 0.5, 0.0).Active ||
+                Sm3dlNativeGame::PlanSteadyPacedRefreshes(0U, 1.0, 0.0).Active) {
+                throw std::runtime_error("PlanSteadyPacedRefreshes must only activate for 60/30 Hz");
+            }
+        }
     }
 }

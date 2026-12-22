@@ -194,6 +194,32 @@ void TestSnapDeadlineToNextVsync() {
   }
 }
 
+void TestSnapResyncBaseToVsync() {
+  const double periods[] = {1.0e9 / 60.0, 1.0e9 / 59.94005994};
+  const int64_t base = 5'000'000'000LL;
+  constexpr double kPreVsyncOffset = -1.25e6;
+  for (const double p : periods) {
+    const int64_t vsync10 = base + static_cast<int64_t>(std::llround(10.0 * p));
+    const int64_t grid10 = base + static_cast<int64_t>(std::llround(10.0 * p + kPreVsyncOffset));
+    const int64_t grid11 = base + static_cast<int64_t>(std::llround(11.0 * p + kPreVsyncOffset));
+    // Arriving 0.5 ms past grid10 is still 0.75 ms before hardware vsync10:
+    // the frame catches vsync10, so base stays on grid10 (next frame hits grid11,
+    // never forcing a phantom 32 ms wait to grid12).
+    const int64_t stillBeforeVsync = grid10 + 500'000LL;
+    const int64_t baseBefore =
+        SnapResyncBaseToVsync(stillBeforeVsync, base, p, kPreVsyncOffset);
+    Require(std::llabs(baseBefore - grid10) <= 2,
+            "late pre-vsync arrival before hardware vsync must keep current grid base");
+    // Arriving 2.0 ms after hardware vsync10 missed vsync10 and scans out on vsync11:
+    // base advances to grid11 so the next frame targets grid12 and keeps FIFO depth 1.
+    const int64_t afterVsync = vsync10 + 2'000'000LL;
+    const int64_t baseAfter =
+        SnapResyncBaseToVsync(afterVsync, base, p, kPreVsyncOffset);
+    Require(std::llabs(baseAfter - grid11) <= 2,
+            "arrival past hardware vsync must advance resync base to following grid point");
+  }
+}
+
 void TestSlewDeadlineToVsync() {
   const double p = kDisplayNs;
   const int64_t base = 5'000'000'000LL;
@@ -739,6 +765,7 @@ int main(int argc, char **argv) {
   TestSnap();
   TestSlewDeadlineToVsync();
   TestSnapDeadlineToNextVsync();
+  TestSnapResyncBaseToVsync();
   TestShouldDrainFullSwapchainOnLock();
   TestRefreshCounterVsync();
   TestRefreshCounterFallback();

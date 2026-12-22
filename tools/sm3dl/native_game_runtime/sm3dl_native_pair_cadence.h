@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace Sm3dlNativeGame {
@@ -241,5 +242,74 @@ private:
     bool mPendingSingleStepHasNonStep = false;
     double mPendingSingleStepWorkMs = 0.0;
 };
+
+struct SteadyPacedRefreshPlan {
+    bool Active = false;
+    uint32_t Due = 1U;
+    uint32_t Dropped = 0U;
+    double NextPhase = NativePairCadenceController::kMidBucketPhase;
+};
+
+// Universal mid-bucket phase deadband for paced 60 Hz and 30 Hz presentation
+// modes that do not run NativePairCadenceController (native 60 Hz titles,
+// 30 FPS mode, early_frame_slot, and desktop 60/30 Hz).
+// Holding guest-refresh phase centered at 0.5 within the normal refresh
+// deadband eliminates 0-then-2 (repeat + superseded frame) oscillation from
+// microsecond VSync slew jitter, 59.94 Hz TVs, and post-hitch recovery.
+[[nodiscard]] inline SteadyPacedRefreshPlan
+PlanSteadyPacedRefreshes(uint32_t targetRateHz, double elapsedRefreshes,
+                         double currentPhase) noexcept {
+    const double clampedElapsed = std::max(0.0, elapsedRefreshes);
+    const double clampedPhase = std::max(0.0, currentPhase);
+    constexpr double kMid = NativePairCadenceController::kMidBucketPhase;
+    constexpr double kDiscontinuity =
+        NativePairCadenceController::kDiscontinuityRefreshes;
+    if (targetRateHz == 60U) {
+        if (clampedElapsed >= kDiscontinuity) {
+            return {true, 1U, 0U, kMid};
+        }
+        const double total = clampedPhase + clampedElapsed;
+        if (total < 0.25) {
+            return {true, 0U, 0U, total};
+        }
+        if (total < NativePairCadenceController::kCatchUpThreshold) {
+            const double nextPhase =
+                (clampedElapsed >= NativePairCadenceController::kMinSteadyElapsed &&
+                 clampedElapsed <= NativePairCadenceController::kMaxSteadyElapsed)
+                    ? kMid
+                    : std::clamp(total - 1.0, 0.25, 0.85);
+            return {true, 1U, 0U, nextPhase};
+        }
+        const uint32_t owed =
+            static_cast<uint32_t>(std::floor(total + 1.0e-9));
+        const uint32_t consumed = std::max<uint32_t>(owed, 2U);
+        const uint32_t dropped = consumed > 2U ? (consumed - 2U) : 0U;
+        const double nextPhase =
+            std::clamp(total - static_cast<double>(consumed), 0.0, 0.85);
+        return {true, 2U, dropped, nextPhase};
+    }
+    if (targetRateHz == 30U) {
+        if (clampedElapsed >= kDiscontinuity) {
+            return {true, 2U, 0U, kMid};
+        }
+        const double total = clampedPhase + clampedElapsed;
+        if (total < 0.75) {
+            return {true, 0U, 0U, total};
+        }
+        if (total < 1.35) {
+            return {true, 1U, 0U, std::clamp(total - 1.0, 0.0, 0.85)};
+        }
+        const uint32_t owed =
+            static_cast<uint32_t>(std::floor(total + 1.0e-9));
+        const uint32_t consumed = std::max<uint32_t>(owed, 2U);
+        const uint32_t dropped = consumed > 2U ? (consumed - 2U) : 0U;
+        const double nextPhase =
+            (clampedElapsed >= 1.60 && clampedElapsed <= 2.40)
+                ? kMid
+                : std::clamp(total - static_cast<double>(consumed), 0.0, 0.85);
+        return {true, 2U, dropped, nextPhase};
+    }
+    return {};
+}
 
 } // namespace Sm3dlNativeGame

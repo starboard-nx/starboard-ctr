@@ -620,12 +620,8 @@ int main() {
                 "a heap not at 0x14000000 was widened to the linear window");
     }
 
-    const auto hashBytes = [](std::span<const uint8_t> bytes) {
-        uint64_t hash = 1469598103934665603ULL;
-        for (const auto byte : bytes) hash = (hash ^ byte) * 1099511628211ULL;
-        return hash == 0U ? 1U : hash;
-    };
-    const uint64_t baseHash = hashBytes(mipResource.ResolvedBytes().first(1024U));
+    const uint64_t baseHash =
+        Sm3dlNativeGame::HashSm3dlPicaSnapshot(mipResource.ResolvedBytes().first(1024U));
     Require(mipResource.BaseLevelContentHashAvailable &&
                 mipResource.BaseLevelContentHash == baseHash &&
                 mipResource.ContentHash != baseHash,
