@@ -621,22 +621,35 @@ void TestPrioritySchedulerAndTls(bool testScheduler = true) {
     Expect(process.DispatchBlockBudget(1'000'000U) == 10'000U &&
                process.DispatchBlockBudget(128U) == 128U,
            "background work uses a bounded quantum without enlarging a smaller caller budget");
+    background["primary_thread_priority"] = 48U;
     background["secondary_threads"][0]["priority"] = 24U;
     background["secondary_threads"][0]["status"] =
         static_cast<uint32_t>(Sm3dlNativeGame::NativeA32ThreadStatus::Ready);
     Expect(process.RestoreState(background, &error) && !process.OnlyBackgroundThreadsReady(),
            "foreground-priority service work must complete before host yield");
-    Expect(process.PrimaryThreadWaiting() && process.OnlySecondaryThreadsReady(),
-           "OnlySecondaryThreadsReady must report ready near-primary secondary threads when primary waits");
+    Expect(process.PrimaryThreadWaiting() && !process.OnlySecondaryThreadsReady(),
+           "elevated-priority interrupt/service threads (priority < primary) must never be throttled");
     Expect(process.DispatchBlockBudget(1'000'000U) == 1'000'000U,
            "foreground service work must retain its full dispatch budget");
     {
         background["current_thread_id"] = 1U;
         Expect(process.RestoreState(background, &error), error.c_str());
         Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secScope(16'384U);
+        Expect(process.DispatchBlockBudget(1'000'000U) == 1'000'000U,
+               "scoped secondary block quantum must NOT throttle elevated-priority system threads");
+    }
+    // Peer-priority secondary worker (priority == primary, e.g. area/asset loader)
+    // IS eligible for bounded secondary slices once primary & elevated threads wait.
+    background["secondary_threads"][0]["priority"] = 48U;
+    background["current_thread_id"] = 1U;
+    Expect(process.RestoreState(background, &error) && !process.OnlyBackgroundThreadsReady() &&
+               process.OnlySecondaryThreadsReady(),
+           "OnlySecondaryThreadsReady must report peer-priority workers when primary and elevated threads wait");
+    {
+        Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secScope(16'384U);
         Expect(process.DispatchBlockBudget(1'000'000U) == 16'384U &&
                    process.DispatchBlockBudget(4096U) == 4096U,
-               "scoped secondary block quantum must bound foreground-priority secondary threads");
+               "scoped secondary block quantum must bound peer-priority secondary workers");
     }
     Expect(process.DispatchBlockBudget(1'000'000U) == 1'000'000U,
            "secondary block quantum must restore to unbounded on scope exit");

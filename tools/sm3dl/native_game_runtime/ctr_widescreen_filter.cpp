@@ -214,8 +214,14 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             ReleaseWithheldUpperTransfer(error);
             mQueue.RestoreHeldColorFill();
             mHeldFillActive = false;
+            if (mUpperTransfersPerFrame > 0U && mUpperTransfersThisFrame >= mUpperTransfersPerFrame) {
+                mUpperTransfersThisFrame = 0U;
+            }
         } else if (mWithheldUpperTransfer.has_value()) {
             ReleaseWithheldUpperTransfer(error);
+            if (mUpperTransfersPerFrame > 0U && mUpperTransfersThisFrame >= mUpperTransfersPerFrame) {
+                mUpperTransfersThisFrame = 0U;
+            }
         }
         mComposingLowerPass = false;
         mComposedLowerScratchDrawn = false;
@@ -342,7 +348,10 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
 
     if (isLowerTransfer) {
         if (mUpperTransfersThisFrame > 0U) {
-            mUpperTransfersPerFrame = mUpperTransfersThisFrame;
+            // A 3DS upper screen submits at most two eye passes per frame
+            // (left, optional right). Clamping prevents an orphaned frame
+            // without a lower transfer from poisoning mUpperTransfersPerFrame.
+            mUpperTransfersPerFrame = std::min<uint32_t>(mUpperTransfersThisFrame, 2U);
             mUpperTransfersThisFrame = 0U;
         }
         mSkippingRightEye = false;
@@ -1166,6 +1175,10 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             mHeldFillActive = false;
         }
         mComposingLowerPass = false;
+        // A new upper-screen frame has begun after the previous frame ended
+        // without a lower display transfer; reset the per-frame upper pass
+        // counter so the new frame's first upper pass still composes cleanly.
+        mUpperTransfersThisFrame = 0U;
     }
 
     if (mWideFactor <= 1.0F || fbW != 240U || fbH != 400U) {

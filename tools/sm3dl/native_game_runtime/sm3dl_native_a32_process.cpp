@@ -440,13 +440,21 @@ bool NativeA32Process::HasReadyThread() const {
 
 bool NativeA32Process::OnlySecondaryThreadsReady() const {
     if (mPrimaryThreadStatus != NativeA32ThreadStatus::Waiting) return false;
+    bool hasPeerOrBackgroundReady = false;
     for (const auto& thread : mSecondaryThreads) {
-        if (thread.Status == NativeA32ThreadStatus::Ready ||
-            thread.Status == NativeA32ThreadStatus::Running) {
-            return true;
+        if (thread.Status != NativeA32ThreadStatus::Ready &&
+            thread.Status != NativeA32ThreadStatus::Running) {
+            continue;
         }
+        // Higher-priority system/interrupt threads (lower numeric priority than
+        // the primary thread, e.g. GSP interrupt dispatch and DSP audio) must
+        // never be treated as throttled background/secondary workers.
+        if (thread.Priority < mPrimaryThreadPriority) {
+            return false;
+        }
+        hasPeerOrBackgroundReady = true;
     }
-    return false;
+    return hasPeerOrBackgroundReady;
 }
 
 bool NativeA32Process::OnlyBackgroundThreadsReady() const {
@@ -470,7 +478,9 @@ uint32_t NativeA32Process::DispatchBlockBudget(uint32_t requested) const {
         return std::min(requested, backgroundQuantum);
     }
     const uint32_t secondaryQuantum = NativeSecondaryBlockQuantum();
-    if (secondaryQuantum != 0U && mCurrentThreadId != 0U) {
+    if (secondaryQuantum != 0U && mCurrentThreadId != 0U &&
+        mCurrentThreadId - 1U < mSecondaryThreads.size() &&
+        mSecondaryThreads[mCurrentThreadId - 1U].Priority >= mPrimaryThreadPriority) {
         return std::min(requested, secondaryQuantum);
     }
     return requested;

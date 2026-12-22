@@ -5820,6 +5820,45 @@ void TestCtrWidescreenFilter() {
             }
             Require(guardFilter.LowerSubtitleStripActive(),
                     "RequireUpperOverlay must allow SubtitleStrip while the wide upper overlay is active");
+            // Regression: if a stereo (2 upper transfers/frame) frame ends without a
+            // lower transfer while SubtitleStrip holds mWithheldUpperTransfer, the next
+            // frame must reset mUpperTransfersThisFrame on release so SubtitleStrip keeps
+            // lifting on the very next frame and mUpperTransfersPerFrame never exceeds 2.
+            {
+                // Establish stereo 2-upper-pass cadence (left + right + lower).
+                for (int f = 0; f < 2; ++f) {
+                    Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "stereo title logo");
+                    Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "stereo left xfer");
+                    Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "stereo right xfer");
+                    Require(guardFilter.SubmitDrawPacket(makeLowerRect(80.0F, 110.0F, 260.0F, 128.0F)), "stereo prompt");
+                    Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "stereo lower xfer");
+                    (void)queue.TakePendingBatch();
+                }
+                const uint64_t liftedBefore = guardFilter.Stats().LiftedSubtitleDraws;
+                // Frame A: submits left + right upper transfers, then skips its lower pass.
+                Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "orphan logo");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "orphan left xfer");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "orphan right xfer");
+                // Frame B: immediately starts a new upper draw into the same colour buffer,
+                // followed by left + right upper transfers and a normal lower prompt pass.
+                Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "recover logo");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "recover left xfer");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "recover right xfer");
+                Require(guardFilter.SubmitDrawPacket(makeLowerRect(80.0F, 110.0F, 260.0F, 128.0F)), "recover prompt");
+                Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "recover lower xfer");
+                (void)queue.TakePendingBatch();
+                Require(guardFilter.Stats().LiftedSubtitleDraws == liftedBefore + 1U,
+                        "SubtitleStrip must recover on the very next frame after a skipped lower pass");
+                // Frame C: verify mUpperTransfersPerFrame was not corrupted (>2) and still lifts.
+                Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "post logo");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "post left xfer");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "post right xfer");
+                Require(guardFilter.SubmitDrawPacket(makeLowerRect(80.0F, 110.0F, 260.0F, 128.0F)), "post prompt");
+                Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "post lower xfer");
+                (void)queue.TakePendingBatch();
+                Require(guardFilter.Stats().LiftedSubtitleDraws == liftedBefore + 2U,
+                        "SubtitleStrip must continue lifting cleanly on subsequent stereo frames");
+            }
             guardFilter.SetLowerAutoModeRules(&subRule, 1U);
             for (int f = 0; f < 8; ++f) {
                 Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "prompt reset upper");

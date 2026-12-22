@@ -350,11 +350,12 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
     // waiting, let the host deliver its timers, HID and GPU completions.
     // The worker stays Ready and resumes after those events, not next boot.
     if (process.OnlyBackgroundThreadsReady()) return result;
-    // Near-main-priority secondary workers (e.g. area/asset loaders at
-    // priority <= primary) also yield once the primary thread is waiting and
-    // this refresh's secondary wall-clock budget has elapsed, so the rendered
-    // frame presents on time and the worker resumes during idle headroom.
-    if (secondaryDeadline != nullptr && process.PrimaryThreadWaiting() &&
+    // Peer/lower-priority secondary workers (e.g. area/asset loaders at
+    // priority >= primary) yield once the primary thread and all elevated
+    // system/interrupt threads are waiting and this refresh's secondary
+    // wall-clock budget has elapsed, so the rendered frame presents on time
+    // and the worker resumes during idle headroom.
+    if (secondaryDeadline != nullptr && process.OnlySecondaryThreadsReady() &&
         std::chrono::steady_clock::now() >= *secondaryDeadline) {
       gForegroundSpinYielded = true;
       return result;

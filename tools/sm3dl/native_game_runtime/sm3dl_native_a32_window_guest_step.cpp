@@ -80,7 +80,8 @@ Sm3dlNativeGame::NativeGuestClockDeadlineResolution AdvanceGuestClockTo(
     Sm3dlNativeGame::NativeA32Process &process,
     Sm3dlNativeGame::NativeA32CtrHostServices &hostServices,
     Sm3dlNativeGame::NativeA32ProcessRunResult &processResult,
-    uint64_t deadline, uint32_t wholeAotBlockBudget) {
+    uint64_t deadline, uint32_t wholeAotBlockBudget,
+    const std::chrono::steady_clock::time_point *secondaryDeadline = nullptr) {
   auto resolution = Sm3dlNativeGame::ResolveNativeGuestClockDeadline(
       hostServices.SystemTicks(), deadline);
   if (resolution.OvershootTicks != 0U) {
@@ -101,7 +102,8 @@ Sm3dlNativeGame::NativeGuestClockDeadlineResolution AdvanceGuestClockTo(
             : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
     {
       Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(bgQuantum);
-      processResult = RunUntilGuestWait(process, wholeAotBlockBudget);
+      processResult = RunUntilGuestWait(
+          process, wholeAotBlockBudget, nullptr, nullptr, secondaryDeadline);
     }
     RequireRunnableGuest(processResult);
     resolution = Sm3dlNativeGame::ResolveNativeGuestClockDeadline(
@@ -508,10 +510,15 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
   refreshTickRemainder += kCtrArm11TicksPerSecond;
   nextVblankTick += refreshTickRemainder / kGuestDisplayRefreshRate;
   refreshTickRemainder %= kGuestDisplayRefreshRate;
+  const bool serviceNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
+  const bool capServiceSecondary = serviceNative60Hz && loadBoost.Enabled();
+  const auto serviceSecondaryDeadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
   const auto clockStart = FastClockNow();
   const auto clockResolution = AdvanceGuestClockTo(
       process, hostServices, processResult, nextVblankTick,
-      launch.WholeAotBlockBudget);
+      launch.WholeAotBlockBudget,
+      capServiceSecondary ? &serviceSecondaryDeadline : nullptr);
   const double clockSeconds = FastSecondsSince(clockStart);
   phaseTiming.GuestClockSeconds += clockSeconds;
   phaseTiming.GuestSeconds += clockSeconds;
@@ -632,18 +639,15 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       processResult.Kind !=
           Sm3dlNativeGame::NativeA32ProcessRunKind::Terminated) {
     phaseStart = FastClockNow();
-    const bool hidNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
     const uint32_t hidBgQuantum =
-        hidNative60Hz
+        serviceNative60Hz
             ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
             : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
-    const auto hidSecondaryDeadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
     {
       Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(hidBgQuantum);
       processResult = RunUntilGuestWait(
           process, launch.WholeAotBlockBudget, nullptr, nullptr,
-          (hidNative60Hz && loadBoost.Enabled()) ? &hidSecondaryDeadline : nullptr);
+          capServiceSecondary ? &serviceSecondaryDeadline : nullptr);
     }
     phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
     RequireRunnableGuest(processResult);
@@ -713,6 +717,14 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
   std::vector<int16_t> &audioSamples = refreshAudioSamples;
   audioSamples.clear();
   audioSamples.reserve(static_cast<size_t>(dspAudioFrames) * 320U);
+  const bool dspNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
+  const bool capDspSecondary = dspNative60Hz && loadBoost.Enabled();
+  const uint32_t dspBgQuantum =
+      dspNative60Hz
+          ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
+          : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
+  const auto dspSecondaryDeadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
   for (uint32_t audioFrame = 0; audioFrame < dspAudioFrames;
        ++audioFrame) {
     const size_t frameSampleOffset = audioSamples.size();
@@ -732,18 +744,11 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
       break;
     }
     phaseStart = FastClockNow();
-    const bool dspNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
-    const uint32_t dspBgQuantum =
-        dspNative60Hz
-            ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
-            : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
-    const auto dspSecondaryDeadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
     {
       Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(dspBgQuantum);
       processResult = RunUntilGuestWait(
           process, launch.WholeAotBlockBudget, nullptr, nullptr,
-          (dspNative60Hz && loadBoost.Enabled()) ? &dspSecondaryDeadline : nullptr);
+          capDspSecondary ? &dspSecondaryDeadline : nullptr);
     }
     phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
     RequireRunnableGuest(processResult);
