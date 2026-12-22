@@ -252,6 +252,17 @@ bool PicaResources::Init(Device& device) {
     if (SamplerSlot(NearestClampKey()) != kNearestSampler) {
         return false;
     }
+    // Query total process RAM once so full title-override sessions (~3.2 GiB)
+    // pre-warm and retain the full steady-state working reserve (3 image slabs
+    // = 48 MiB, 2 CpuCached geometry slabs = 32 MiB) while applet mode stays
+    // lean (2 image slabs, 1 geometry slab).
+    uint64_t totalProcessMemory = 0U;
+    const bool fullTitleOverrideRam =
+        R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
+        totalProcessMemory >= (2560ULL << 20);
+    mWarmImageSlabs = fullTitleOverrideRam ? 3U : 2U;
+    mWarmGeometrySlabs = fullTitleOverrideRam ? 2U : 1U;
+
     // Pre-warm one 8 MiB + one 4 MiB CPU-cached staging block at boot (12 MiB
     // total, within the 16 MiB permanent warm budget) so 2048x1024 UI icon
     // atlases (8 MiB) and large HD texture replacements avoid mid-gameplay
@@ -266,11 +277,10 @@ bool PicaResources::Init(Device& device) {
         }
         mLargeStagingPool.push_back({block, blockBytes, kLargeStagingNeverUsedFrame});
     }
-    // Pre-warm the steady-state warm reserve (2 image slabs + 1 CpuCached
-    // geometry slab) at boot so initial gameplay and first region crossings
-    // avoid mid-frame 16 MiB Horizon dkMemBlockCreate kernel stalls.
-    constexpr size_t kInitWarmImageSlabs = 2U;
-    for (size_t i = 0U; i < kInitWarmImageSlabs; ++i) {
+    // Pre-warm the steady-state image and geometry slab reserve at boot so
+    // initial gameplay, UI atlas uploads, and overworld region crossings avoid
+    // mid-frame 16 MiB Horizon dkMemBlockCreate kernel stalls.
+    for (size_t i = 0U; i < mWarmImageSlabs; ++i) {
         DkMemBlock slab = device.MakeBlock(kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
                                            "prewarm image slab");
         if (slab == nullptr) {
@@ -285,10 +295,13 @@ bool PicaResources::Init(Device& device) {
             mImageSlabEmptySince.push_back(~0ULL);
         }
     }
-    if (DkMemBlock geomSlab =
+    for (size_t i = 0U; i < mWarmGeometrySlabs; ++i) {
+        DkMemBlock geomSlab =
             device.MakeBlock(kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
                              "prewarm geometry slab");
-        geomSlab != nullptr) {
+        if (geomSlab == nullptr) {
+            break;
+        }
         const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
         const GeometrySlabInfo info{geomSlab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(geomSlab)),
                                     dkMemBlockGetGpuAddr(geomSlab), ~0ULL};
@@ -376,10 +389,7 @@ bool PicaResources::Init(Device& device) {
     std::ifstream budget(SwitchPath("config/gl_texture_budget_mb"));
     const std::string text((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
     uint64_t packDefaultBudgetBytes = 256ULL << 20;
-    uint64_t totalProcessMemory = 0U;
-    if (mTexturePack &&
-        R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
-        totalProcessMemory >= (2560ULL << 20)) {
+    if (mTexturePack && fullTitleOverrideRam) {
         // Full title-override RAM (~3.2 GiB): give HD texture packs a 512 MiB
         // residency budget so large overworld packs stay resident across area
         // transitions instead of evicting and re-uploading every region change.
@@ -419,26 +429,30 @@ void PicaResources::ClearGeometryCache(bool keepWarmSlab) noexcept {
     mGeometryGpu.clear();
     mRetiredGeometry.clear();
     mGeometryRegistry.Clear();
-    GeometrySlabInfo keptSlab{};
+    std::vector<GeometrySlabInfo> keptSlabs;
+    if (keepWarmSlab) {
+        keptSlabs.reserve(mWarmGeometrySlabs);
+    }
     for (const GeometrySlabInfo& slab : mGeometrySlabs) {
         if (slab.Block == nullptr) {
             continue;
         }
-        if (keepWarmSlab && keptSlab.Block == nullptr) {
-            keptSlab = slab;
-            keptSlab.EmptySinceFrame = ~0ULL;
+        if (keepWarmSlab && keptSlabs.size() < mWarmGeometrySlabs) {
+            GeometrySlabInfo kept = slab;
+            kept.EmptySinceFrame = ~0ULL;
+            keptSlabs.push_back(kept);
         } else {
             dkMemBlockDestroy(slab.Block);
         }
     }
     mGeometrySlabs.clear();
     mGeometrySlabPool.Clear();
-    if (keptSlab.Block != nullptr) {
+    for (const GeometrySlabInfo& kept : keptSlabs) {
         const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
         if (slabIdx < mGeometrySlabs.size()) {
-            mGeometrySlabs[slabIdx] = keptSlab;
+            mGeometrySlabs[slabIdx] = kept;
         } else {
-            mGeometrySlabs.push_back(keptSlab);
+            mGeometrySlabs.push_back(kept);
         }
         mGeometryUploaded = true;
     }
@@ -1119,12 +1133,10 @@ void PicaResources::Evict() {
         }
     }
     // Reclaim completely empty 16 MiB slabs after 60 frames (~1 s) hysteresis
-    // while keeping a warm reserve (2 image slabs, 1 geometry slab) so level
-    // transitions never churn dkMemBlockCreate/Destroy and long sessions never
-    // bloat Switch RAM past the eviction budget.
+    // while keeping the warm reserve (mWarmImageSlabs, mWarmGeometrySlabs) so
+    // level transitions never churn dkMemBlockCreate/Destroy and long sessions
+    // never bloat Switch RAM past the eviction budget.
     constexpr uint64_t kSlabReclaimIdleFrames = 60U;
-    constexpr size_t kWarmImageSlabs = 2U;
-    constexpr size_t kWarmGeometrySlabs = 1U;
     for (uint32_t i = 0U; i < mImageSlabs.size(); ++i) {
         if (mImageSlabs[i] == nullptr) {
             continue;
@@ -1137,7 +1149,7 @@ void PicaResources::Evict() {
             mImageSlabEmptySince[i] = mFrame;
             continue;
         }
-        if (mImageSlabPool.ActiveSlabCount() > kWarmImageSlabs &&
+        if (mImageSlabPool.ActiveSlabCount() > mWarmImageSlabs &&
             mFrame >= mImageSlabEmptySince[i] + kSlabReclaimIdleFrames) {
             bool inRetired = false;
             for (const RetiredImage& retired : mRetiredImages) {
@@ -1165,7 +1177,7 @@ void PicaResources::Evict() {
             mGeometrySlabs[i].EmptySinceFrame = mFrame;
             continue;
         }
-        if (mGeometrySlabPool.ActiveSlabCount() > kWarmGeometrySlabs &&
+        if (mGeometrySlabPool.ActiveSlabCount() > mWarmGeometrySlabs &&
             mFrame >= mGeometrySlabs[i].EmptySinceFrame + kSlabReclaimIdleFrames) {
             bool inRetired = false;
             for (const RetiredGeometry& retired : mRetiredGeometry) {

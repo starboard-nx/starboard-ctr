@@ -535,6 +535,7 @@ class PicaResources {
     std::vector<DkMemBlock> mImageSlabs;
     std::vector<uint64_t> mImageSlabEmptySince;
     SlabPool mImageSlabPool{kImageSlabBytes};
+    size_t mWarmImageSlabs = 2U;
     struct GeometrySlabInfo {
         DkMemBlock Block = nullptr;
         uint8_t* Cpu = nullptr;
@@ -543,6 +544,7 @@ class PicaResources {
     };
     std::vector<GeometrySlabInfo> mGeometrySlabs;
     SlabPool mGeometrySlabPool{kGeometrySlabBytes};
+    size_t mWarmGeometrySlabs = 1U;
     Sm3dl::PicaGeometryRegistry mGeometryRegistry{8192U};
     struct VertexLayoutEntry {
         uint64_t Hash = 0;
