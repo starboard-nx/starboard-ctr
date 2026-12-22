@@ -5583,6 +5583,41 @@ bool GfxRenderingAPIOGL::SubmitPicaRawTextureCopy(
                               static_cast<GLint>(surface.Meta.ImageWidth),
                               static_cast<GLint>(surface.Meta.ImageHeight),
                               GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+            for (const auto& update : plan.DestinationUpdates) {
+                auto dstEntry = iterators.at(update.TargetIndex);
+                ApplyPendingPicaFills(*mNativePica, dstEntry->first, dstEntry->second);
+                auto& dstTarget = dstEntry->second;
+                if (dstTarget.Framebuffer == 0U || dstTarget.Width == 0U || dstTarget.Height == 0U) {
+                    continue;
+                }
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, surface.Framebuffer);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dstTarget.Framebuffer);
+                glDrawBuffer(GL_COLOR_ATTACHMENT0);
+                glDisable(GL_SCISSOR_TEST);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                for (const auto& region : update.Regions) {
+                    const auto rect = PicaRawCopy::ScaleCopyRegionToRenderTarget(
+                        region, surface.Meta, dstEntry->first.Width, dstEntry->first.Height,
+                        dstTarget.Width, dstTarget.Height);
+                    if (rect.SourceX1 <= rect.SourceX0 || rect.SourceY1 <= rect.SourceY0 ||
+                        rect.DestinationX1 <= rect.DestinationX0 || rect.DestinationY1 <= rect.DestinationY0) {
+                        continue;
+                    }
+                    glBlitFramebuffer(static_cast<GLint>(rect.SourceX0), static_cast<GLint>(rect.SourceY0),
+                                      static_cast<GLint>(rect.SourceX1), static_cast<GLint>(rect.SourceY1),
+                                      static_cast<GLint>(rect.DestinationX0), static_cast<GLint>(rect.DestinationY1),
+                                      static_cast<GLint>(rect.DestinationX1), static_cast<GLint>(rect.DestinationY0),
+                                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                }
+                ++dstTarget.Version;
+                dstTarget.WriteSerial = NextPicaGlTargetWriteSerial();
+            }
+            for (const size_t retiredIndex : plan.RetiredTargetIndices) {
+                auto retiredEntry = iterators.at(retiredIndex);
+                DeletePicaTarget(retiredEntry->second);
+                mNativePica->Targets.erase(retiredEntry);
+            }
         } catch (...) {
             glDeleteFramebuffers(1, &surface.Framebuffer);
             glDeleteTextures(1, &surface.Texture);

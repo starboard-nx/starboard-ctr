@@ -2762,6 +2762,15 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         mLastKnownColorRenderTarget = colorTarget;
     }
     const auto& framebuffer = submission.State.Framebuffer;
+    if (mHasRawCopyProducers.load(std::memory_order_acquire)) [[unlikely]] {
+        const size_t colorBytes =
+            size_t{framebuffer.Width} * framebuffer.Height *
+            Fast::Renderer3ds::PicaColorFormatBytes(framebuffer.ColorFormat);
+        if (colorTarget != 0U && colorBytes != 0U &&
+            OverlapsAnyRawCopyProducer(colorTarget, colorBytes)) {
+            InvalidateRawCopyOwnership(colorTarget, colorBytes);
+        }
+    }
     const bool batchStamps = mCommandListBatchDepth > 0U;
     if (batchStamps && mLastBatchStampedFbValid &&
         mLastBatchStampedColor == colorTarget &&
@@ -3082,6 +3091,12 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
                 {completionId, mNextSubmissionId, item.Start, item.End,
                  fill.Value, fill.Control, interrupt});
             mHasPending.store(true, std::memory_order_release);
+            if (mHasRawCopyProducers.load(std::memory_order_acquire)) [[unlikely]] {
+                const size_t fillBytes = static_cast<size_t>(item.End - item.Start);
+                if (OverlapsAnyRawCopyProducer(item.Start, fillBytes)) {
+                    InvalidateRawCopyOwnership(item.Start, fillBytes);
+                }
+            }
         }
     }
     if (deferredToGpu != nullptr) {

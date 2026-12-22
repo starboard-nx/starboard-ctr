@@ -219,12 +219,19 @@ class PicaTargets {
     PicaDisplay* FindDisplay(uint64_t targetNamespace, uint32_t outputAddress) noexcept;
     [[nodiscard]] bool ColorAddressShared(uint64_t targetNamespace, uint32_t colorAddress) const noexcept;
 
+    struct PicaRawCopyTargets {
+        const PicaColorTargetKey* SourceKey = nullptr;
+        PicaTarget* SourceTarget = nullptr;
+        std::vector<std::pair<const PicaColorTargetKey*, PicaTarget*>> DestinationUpdates;
+        std::vector<std::pair<PicaColorTargetKey, PicaTarget*>> RetiredTargets;
+    };
+
     void SetPinnedCopies(std::span<const Renderer3ds::PicaTextureCopyReference> copies);
-    bool PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey*& sourceKey,
-                     PicaTarget*& sourceTarget, PicaRawCopy::RawCopyPlan& plan, bool& alreadyHandled,
-                     bool& needsGuestComplete, std::string* error);
-    bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey& sourceKey,
-                        const PicaTarget& sourceTarget, PicaRawCopy::RawCopyPlan&& plan, std::string* error);
+    bool PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, PicaRawCopyTargets& targets,
+                     PicaRawCopy::RawCopyPlan& plan, bool& alreadyHandled, bool& needsGuestComplete,
+                     std::string* error);
+    bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaRawCopyTargets& targets,
+                        PicaRawCopy::RawCopyPlan&& plan, std::string* error);
     DkResHandle ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
                                    bool* targetRebound);
     [[nodiscard]] bool MayHaveColorAddress(uint32_t colorAddress) const noexcept {

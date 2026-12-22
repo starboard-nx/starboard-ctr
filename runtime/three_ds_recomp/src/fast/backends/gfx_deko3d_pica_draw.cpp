@@ -1472,13 +1472,12 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
         return true;
     }
     EnsureFrame();
-    const PicaColorTargetKey* sourceKey = nullptr;
-    PicaTarget* sourceTarget = nullptr;
+    Deko3d::PicaTargets::PicaRawCopyTargets rawTargets;
     PicaRawCopy::RawCopyPlan plan;
     bool alreadyHandled = false;
     bool needsGuestComplete = false;
     std::string why;
-    if (!mTargets.PlanRawCopy(transfer, sourceKey, sourceTarget, plan, alreadyHandled, needsGuestComplete, &why)) {
+    if (!mTargets.PlanRawCopy(transfer, rawTargets, plan, alreadyHandled, needsGuestComplete, &why)) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
             Deko3d::Log("raw copy rejected: %s (ns %llu, %08x -> %08x, bytes %u, in %ux%u, out %ux%u)", why.c_str(),
                         static_cast<unsigned long long>(transfer.RenderTargetNamespace), transfer.InputPhysicalAddress,
@@ -1499,8 +1498,23 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
         }
         return true;
     }
-    ApplyPendingPicaColorFills(*sourceKey, *sourceTarget);
-    if (!mTargets.CaptureRawCopy(transfer, *sourceKey, *sourceTarget, std::move(plan), &why)) {
+    ApplyPendingPicaColorFills(*rawTargets.SourceKey, *rawTargets.SourceTarget);
+    for (const auto& [dstKey, dstTarget] : rawTargets.DestinationUpdates) {
+        if (dstKey == nullptr || dstTarget == nullptr) {
+            continue;
+        }
+        if (dstTarget->PendingDirectSnapshot.has_value()) [[unlikely]] {
+            PreservePicaDirectSnapshot(*dstTarget);
+        }
+        ApplyPendingPicaColorFills(*dstKey, *dstTarget);
+    }
+    for (const auto& [retiredKey, retiredTarget] : rawTargets.RetiredTargets) {
+        (void)retiredKey;
+        if (retiredTarget != nullptr && retiredTarget->PendingDirectSnapshot.has_value()) [[unlikely]] {
+            PreservePicaDirectSnapshot(*retiredTarget);
+        }
+    }
+    if (!mTargets.CaptureRawCopy(transfer, rawTargets, std::move(plan), &why)) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
             Deko3d::Log("raw copy failed: %s", why.c_str());
         }
@@ -1508,6 +1522,11 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
             *error = why;
         }
         return false;
+    }
+    if (!rawTargets.RetiredTargets.empty()) {
+        mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
+        mDrawState.ScissorValid = false;
     }
     if (transfer.MaterializeGuest && mPhysicalMemoryComplete && !mPhysicalMemoryComplete(transfer.CompletionId)) {
         if (error != nullptr) {

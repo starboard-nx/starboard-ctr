@@ -226,11 +226,19 @@ struct TargetCandidate {
     uint64_t Version = 0;
 };
 
+struct DestinationTargetUpdate {
+    size_t TargetIndex = 0;
+    std::vector<Renderer3ds::PicaTextureCopyRegion> Regions;
+    bool CoversWholeTarget = false;
+};
+
 struct RawCopyPlan {
     size_t SourceTargetIndex = 0;
     std::vector<Renderer3ds::PicaRawCopySpan> Spans;
     uint64_t InputEnd = 0;
     uint64_t OutputEnd = 0;
+    std::vector<DestinationTargetUpdate> DestinationUpdates;
+    std::vector<size_t> RetiredTargetIndices;
 };
 
 inline bool PlanRawTextureCopy(const Renderer3ds::PicaDisplayTransferView& transfer,
@@ -294,6 +302,13 @@ inline bool PlanRawTextureCopy(const Renderer3ds::PicaDisplayTransferView& trans
         return fail("raw PICA copy has no coherent GPU source");
     }
 
+    if (!CoversWholeSourceTiles(out.Spans, source->ColorAddress, source->Width, source->Height, source->ColorFormat)) {
+        return fail("raw PICA copy does not cover whole 8x8 tiles of its source target");
+    }
+
+    const Renderer3ds::PicaTiledCopySurface sourceSurface{
+        source->ColorAddress, source->Width, source->Height,
+        ColorBytesPerPixel(source->ColorFormat), source->ColorFormat};
     for (const auto& candidate : targets) {
         if (candidate.Namespace != transfer.RenderTargetNamespace || candidate.Width == 0U ||
             candidate.Height == 0U || candidate.ColorFormat > 4U) {
@@ -301,13 +316,36 @@ inline bool PlanRawTextureCopy(const Renderer3ds::PicaDisplayTransferView& trans
         }
         const uint64_t bpp = ColorBytesPerPixel(candidate.ColorFormat);
         const uint64_t end = uint64_t{candidate.ColorAddress} + uint64_t{candidate.Width} * candidate.Height * bpp;
-        if (candidate.ColorAddress < out.OutputEnd && end > transfer.OutputPhysicalAddress) {
-            return fail("raw PICA copy destination aliases an active GPU attachment");
+        if (candidate.ColorAddress >= out.OutputEnd || end <= transfer.OutputPhysicalAddress) {
+            continue;
         }
-    }
-
-    if (!CoversWholeSourceTiles(out.Spans, source->ColorAddress, source->Width, source->Height, source->ColorFormat)) {
-        return fail("raw PICA copy does not cover whole 8x8 tiles of its source target");
+        bool updatedInPlace = false;
+        if (candidate.ColorFormat == source->ColorFormat &&
+            transfer.OutputPhysicalAddress >= candidate.ColorAddress &&
+            out.OutputEnd <= end) {
+            const Renderer3ds::PicaTiledCopySurface destinationSurface{
+                candidate.ColorAddress, candidate.Width, candidate.Height,
+                static_cast<uint32_t>(bpp), candidate.ColorFormat};
+            std::vector<Renderer3ds::PicaTextureCopyRegion> regions;
+            std::string regionError;
+            if (Renderer3ds::BuildPicaTiledTextureCopyRegions(
+                    out.Spans, sourceSurface, destinationSurface, regions, &regionError) &&
+                !regions.empty()) {
+                uint64_t coveredTexels = 0U;
+                for (const auto& region : regions) {
+                    coveredTexels += uint64_t{region.Width} * region.Height;
+                }
+                out.DestinationUpdates.push_back({
+                    candidate.Index,
+                    std::move(regions),
+                    coveredTexels >= uint64_t{candidate.Width} * candidate.Height,
+                });
+                updatedInPlace = true;
+            }
+        }
+        if (!updatedInPlace) {
+            out.RetiredTargetIndices.push_back(candidate.Index);
+        }
     }
 
     out.SourceTargetIndex = source->Index;
@@ -452,6 +490,22 @@ struct ScaledBlitRect {
     rect.DestinationY0 = scaleEdge(region.DestinationY, destinationImageHeight, destinationNativeHeight);
     rect.DestinationX1 = scaleEdge(region.DestinationX + region.Width, destinationImageWidth, destinationNativeWidth);
     rect.DestinationY1 = scaleEdge(region.DestinationY + region.Height, destinationImageHeight, destinationNativeHeight);
+    return rect;
+}
+
+// Maps a native-memory region from a flipped copy surface (row 0 = native
+// memory row 0) back into a destination render target (render-target Y
+// orientation, row 0 = native memory row Height - 1). Caller blits with FlipY.
+[[nodiscard]] inline ScaledBlitRect ScaleCopyRegionToRenderTarget(
+    const Renderer3ds::PicaTextureCopyRegion& region, const CopySurfaceMeta& surface,
+    uint32_t destinationNativeWidth, uint32_t destinationNativeHeight, uint32_t destinationImageWidth,
+    uint32_t destinationImageHeight) noexcept {
+    ScaledBlitRect rect = ScaleCopyRegion(region, surface, destinationNativeWidth, destinationNativeHeight,
+                                          destinationImageWidth, destinationImageHeight);
+    const uint32_t rtY0 = destinationImageHeight - rect.DestinationY1;
+    const uint32_t rtY1 = destinationImageHeight - rect.DestinationY0;
+    rect.DestinationY0 = rtY0;
+    rect.DestinationY1 = rtY1;
     return rect;
 }
 

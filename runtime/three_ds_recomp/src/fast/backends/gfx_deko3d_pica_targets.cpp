@@ -870,11 +870,10 @@ void PicaTargets::SetPinnedCopies(std::span<const Renderer3ds::PicaTextureCopyRe
     mCopyPins.Declare(copies);
 }
 
-bool PicaTargets::PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey*& sourceKey,
-                              PicaTarget*& sourceTarget, PicaRawCopy::RawCopyPlan& plan, bool& alreadyHandled,
-                              bool& needsGuestComplete, std::string* error) {
-    sourceKey = nullptr;
-    sourceTarget = nullptr;
+bool PicaTargets::PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, PicaRawCopyTargets& targets,
+                              PicaRawCopy::RawCopyPlan& plan, bool& alreadyHandled, bool& needsGuestComplete,
+                              std::string* error) {
+    targets = {};
     alreadyHandled = false;
     needsGuestComplete = false;
 
@@ -919,21 +918,34 @@ bool PicaTargets::PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, 
         return false;
     }
     auto sourceEntry = iterators.at(plan.SourceTargetIndex);
-    sourceKey = &sourceEntry->first;
-    sourceTarget = &sourceEntry->second;
+    targets.SourceKey = &sourceEntry->first;
+    targets.SourceTarget = &sourceEntry->second;
     sourceEntry->second.LastUsedFrame = mFrame;
+    targets.DestinationUpdates.reserve(plan.DestinationUpdates.size());
+    for (const auto& update : plan.DestinationUpdates) {
+        auto dstEntry = iterators.at(update.TargetIndex);
+        targets.DestinationUpdates.emplace_back(&dstEntry->first, &dstEntry->second);
+    }
+    targets.RetiredTargets.reserve(plan.RetiredTargetIndices.size());
+    for (const size_t retiredIndex : plan.RetiredTargetIndices) {
+        auto retiredEntry = iterators.at(retiredIndex);
+        targets.RetiredTargets.emplace_back(retiredEntry->first, &retiredEntry->second);
+    }
     return true;
 }
 
-bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey& sourceKey,
-                                 const PicaTarget& sourceTarget, PicaRawCopy::RawCopyPlan&& plan,
-                                 std::string* error) {
-    if (sourceTarget.Extent.Width == 0U || sourceTarget.Extent.Height == 0U || sourceTarget.Memory == nullptr) {
+bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaRawCopyTargets& targets,
+                                 PicaRawCopy::RawCopyPlan&& plan, std::string* error) {
+    if (targets.SourceKey == nullptr || targets.SourceTarget == nullptr ||
+        targets.SourceTarget->Extent.Width == 0U || targets.SourceTarget->Extent.Height == 0U ||
+        targets.SourceTarget->Memory == nullptr) {
         if (error != nullptr) {
             *error = "raw PICA copy source target has no image";
         }
         return false;
     }
+    const PicaColorTargetKey& sourceKey = *targets.SourceKey;
+    const PicaTarget& sourceTarget = *targets.SourceTarget;
     const DkImageLayout layout =
         MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags, sourceTarget.Extent.Width,
                    sourceTarget.Extent.Height);
@@ -987,6 +999,61 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     dkCmdBufBlitImage(cmd, &sourceTarget.ColorView, &srcRect, &stored.View, &dstRect,
                       DkBlitFlag_FlipY | DkBlitFlag_FilterNearest, 0);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+
+    // If the raw TextureCopy writes into an existing compatible render target,
+    // update that GPU attachment in-place from the immutable snapshot so
+    // subsequent draws or transfers see the copied image (including self-copies).
+    bool updatedAnyDestination = false;
+    for (size_t i = 0U; i < plan.DestinationUpdates.size() && i < targets.DestinationUpdates.size(); ++i) {
+        const PicaColorTargetKey* dstKey = targets.DestinationUpdates[i].first;
+        PicaTarget* dstTarget = targets.DestinationUpdates[i].second;
+        if (dstKey == nullptr || dstTarget == nullptr || dstTarget->Extent.Width == 0U ||
+            dstTarget->Extent.Height == 0U || dstTarget->Memory == nullptr) {
+            continue;
+        }
+        for (const auto& region : plan.DestinationUpdates[i].Regions) {
+            const auto rect = PicaRawCopy::ScaleCopyRegionToRenderTarget(
+                region, stored.Meta, dstKey->Width, dstKey->Height, dstTarget->Extent.Width,
+                dstTarget->Extent.Height);
+            if (rect.SourceX1 <= rect.SourceX0 || rect.SourceY1 <= rect.SourceY0 ||
+                rect.DestinationX1 <= rect.DestinationX0 || rect.DestinationY1 <= rect.DestinationY0) {
+                continue;
+            }
+            const DkImageRect uSrcRect = {rect.SourceX0, rect.SourceY0, 0U, rect.SourceX1 - rect.SourceX0,
+                                          rect.SourceY1 - rect.SourceY0, 1U};
+            const DkImageRect uDstRect = {rect.DestinationX0, rect.DestinationY0, 0U,
+                                          rect.DestinationX1 - rect.DestinationX0,
+                                          rect.DestinationY1 - rect.DestinationY0, 1U};
+            dkCmdBufBlitImage(cmd, &stored.View, &uSrcRect, &dstTarget->ColorView, &uDstRect,
+                              DkBlitFlag_FlipY | DkBlitFlag_FilterNearest, 0);
+            updatedAnyDestination = true;
+        }
+        dstTarget->LastUsedFrame = mFrame;
+        dstTarget->FxaaAppliedSinceClear = false;
+        BumpTargetWrite(*dstTarget);
+    }
+    if (updatedAnyDestination) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    }
+    // Retire stale or layout-incompatible targets overwritten by this raw copy
+    // (for example an earlier offscreen RTT whose VRAM/FCRAM address was reused).
+    if (!targets.RetiredTargets.empty()) {
+        InvalidateTargetL1();
+        for (const auto& [retiredKey, _] : targets.RetiredTargets) {
+            if (const auto it = mTargets.find(retiredKey); it != mTargets.end()) {
+                (void)RetireTarget(it->second);
+                mTargets.erase(it);
+                ++mStats.TargetsEvicted;
+            }
+            if (const auto snap = mDirectRttSnapshots.find(retiredKey); snap != mDirectRttSnapshots.end()) {
+                if (snap->second.Allocation.Valid()) {
+                    mRetired.push_back({snap->second.Allocation, snap->second.ImageSlot, mFrame});
+                }
+                mDirectRttSnapshots.erase(snap);
+            }
+        }
+        RebuildColorAddressFilter();
+    }
     mDevice->Checkpoint("rawcopy", stored.Meta.ImageWidth, stored.Meta.ImageHeight);
 
     const PicaRawCopy::ProducerKey producerKey{
@@ -998,11 +1065,15 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     mHandledRawCopies.insert_or_assign({transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress},
                                        std::pair{transfer.CompletionId, transfer.MaterializeGuest});
     ++mStats.RawCopiesCaptured;
-    if (mStats.RawCopiesCaptured <= 8U) {
-        Log("targets: raw copy %llu (%ux%u, native %ux%u, ns %llu, %08x -> %08x)",
-            static_cast<unsigned long long>(transfer.CompletionId), stored.Meta.ImageWidth, stored.Meta.ImageHeight,
-            sourceKey.Width, sourceKey.Height, static_cast<unsigned long long>(transfer.RenderTargetNamespace),
-            transfer.InputPhysicalAddress, transfer.OutputPhysicalAddress);
+    if (mStats.RawCopiesCaptured <= 8U || !targets.DestinationUpdates.empty() || !targets.RetiredTargets.empty()) {
+        static uint32_t aliasLogs = 0U;
+        if (mStats.RawCopiesCaptured <= 8U || aliasLogs++ < 8U) {
+            Log("targets: raw copy %llu (%ux%u, native %ux%u, ns %llu, %08x -> %08x, dst_updates=%zu, retired=%zu)",
+                static_cast<unsigned long long>(transfer.CompletionId), stored.Meta.ImageWidth, stored.Meta.ImageHeight,
+                sourceKey.Width, sourceKey.Height, static_cast<unsigned long long>(transfer.RenderTargetNamespace),
+                transfer.InputPhysicalAddress, transfer.OutputPhysicalAddress, targets.DestinationUpdates.size(),
+                targets.RetiredTargets.size());
+        }
     }
     return true;
 }
