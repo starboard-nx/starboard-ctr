@@ -488,6 +488,7 @@ float DrawUpdateToast(State& state, float width, float height, float bottomHudLi
                       bool overlayTopLeft, float shortcutStackOffset = 0.0F);
 #endif
 void DrawStatusToast(State& state, float width, float height, float bottomHudLift,
-                     bool overlayTopLeft, float extraStackOffset = 0.0F);
+                     bool overlayTopLeft, float extraStackOffset = 0.0F,
+                     float offsetX = 0.0F);
 
 } // namespace Sm3dlNativeGame::SettingsMenuRuntime::Detail

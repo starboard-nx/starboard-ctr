@@ -60,6 +60,11 @@ class NativeLoadBoost {
     // the full 11 ms loading budget while checking the wall-clock deadline and
     // never overrunning past 16.7 ms on room or world fades.
     static constexpr uint32_t kZeroDrawLoadBackgroundBlockQuantum = 12'000U;
+    // Bounded per-dispatch block quantum for secondary threads running under a
+    // wall-clock yield deadline (e.g. near-main-priority streaming/loader
+    // threads on Native60Hz titles): ~0.75 ms per slice on Switch Cortex-A57 so
+    // frame pacing and GX attention are checked promptly without 45 ms stalls.
+    static constexpr uint32_t kSecondaryForegroundBlockQuantum = 16'384U;
 
     // 0: off.
     void SetBudgetMilliseconds(double milliseconds) noexcept {
@@ -227,6 +232,30 @@ class ScopedNativeBackgroundBlockQuantum final {
     }
     ScopedNativeBackgroundBlockQuantum(const ScopedNativeBackgroundBlockQuantum&) = delete;
     ScopedNativeBackgroundBlockQuantum& operator=(const ScopedNativeBackgroundBlockQuantum&) = delete;
+
+  private:
+    uint32_t mPrevious;
+};
+
+// Optional thread-local per-dispatch block cap for non-primary threads
+// (0 = unbounded, preserving default full-budget service dispatch).
+inline thread_local uint32_t gNativeSecondaryBlockQuantum = 0U;
+
+[[nodiscard]] inline uint32_t NativeSecondaryBlockQuantum() noexcept {
+    return gNativeSecondaryBlockQuantum;
+}
+
+class ScopedNativeSecondaryBlockQuantum final {
+  public:
+    explicit ScopedNativeSecondaryBlockQuantum(uint32_t quantum) noexcept
+        : mPrevious(gNativeSecondaryBlockQuantum) {
+        gNativeSecondaryBlockQuantum = quantum;
+    }
+    ~ScopedNativeSecondaryBlockQuantum() noexcept {
+        gNativeSecondaryBlockQuantum = mPrevious;
+    }
+    ScopedNativeSecondaryBlockQuantum(const ScopedNativeSecondaryBlockQuantum&) = delete;
+    ScopedNativeSecondaryBlockQuantum& operator=(const ScopedNativeSecondaryBlockQuantum&) = delete;
 
   private:
     uint32_t mPrevious;

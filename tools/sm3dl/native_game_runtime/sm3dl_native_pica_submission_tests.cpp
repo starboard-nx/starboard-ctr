@@ -1127,6 +1127,28 @@ int main() {
                     d2[0].Resources[2].SharedBytes == d1[0].Resources[2].SharedBytes,
                 "L1 snapshot cache did not reuse identical SharedBytes");
 
+        // Changing sampler-only fields (wrap, filter, LOD bias) without a
+        // payload transform still hits the same cached texture snapshot with
+        // zero extra copy or hash while preserving each draw's sampler state.
+        {
+            const auto beforeCounters = l1Queue.Counters();
+            auto p16Sampler = p16;
+            // Toggle Tex0 WrapS/WrapT/MinLinear/MagLinear bits in PICA reg 0x083
+            // and LOD bias in reg 0x084 while keeping address/dims/format/mips.
+            p16Sampler.Registers[0x083] ^= 0x00003303U;
+            p16Sampler.Registers[0x084] ^= 0x00000100U;
+            Require(l1Queue.SubmitDrawPacket(p16Sampler, &error), error);
+            const auto dSampler = l1Queue.TakePendingDraws();
+            const auto afterCounters = l1Queue.Counters();
+            Require(dSampler.size() == 1U &&
+                        dSampler[0].Resources[2].SharedBytes == d1[0].Resources[2].SharedBytes &&
+                        afterCounters.CopiedBytes == beforeCounters.CopiedBytes &&
+                        afterCounters.HashedBytes == beforeCounters.HashedBytes &&
+                        (dSampler[0].State.Textures[0].WrapS != d1[0].State.Textures[0].WrapS ||
+                         dSampler[0].State.Textures[0].MinLinear != d1[0].State.Textures[0].MinLinear),
+                    "sampler-only texture state change missed snapshot cache or lost sampler state");
+        }
+
         // Mutate vertex bytes in place -> write generation changes -> L1 updates in place!
         const std::array<uint8_t, 1> patched{99U};
         Require(memory.WriteBytes(0x14000100U + 300U * 4U, patched), "patch vertex byte");

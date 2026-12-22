@@ -159,6 +159,10 @@ struct TitleOverlayInputResult {
     // Suppress the runtime's automatic lower-screen modal while the title's
     // native overlay is already presenting that lower-screen mode directly.
     bool SuppressAutoModal = false;
+    // Optional bottom-left horizontal clearance (logical pixels at 720p) when
+    // the title draws a persistent bottom-left widget (e.g. minimap) so host
+    // bottom-edge status toasts sit cleanly beside it without overlapping.
+    float BottomLeftAvoidWidth = 0.0F;
 };
 
 // The left stick of a guest pad as TitleOverlayInput::StickX / StickY (the

@@ -815,7 +815,16 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
   const bool interactive = launch.SavestateActions.empty();
   const bool bannerAlreadyShown =
       Sm3dlNativeGame::SettingsMenuRuntime::ConsumeSavestateBannerShown();
-  if (interactive && !bannerAlreadyShown) {
+  const bool hotLoadReady =
+      request->Kind == Sm3dlNativeGame::SavestateRequestKind::Load &&
+      [&]() -> bool {
+        const auto candidate = request->Path.empty()
+                                   ? savestateLibrary->LastState()
+                                   : std::optional(request->Path);
+        return candidate.has_value() &&
+               Sm3dlNativeGame::HasHotSavestateCache(*candidate);
+      }();
+  if (interactive && !bannerAlreadyShown && !hotLoadReady) {
     // Present one visible "Saving state..." / "Loading state..." banner frame
     // before blocking on disk I/O so interactive savestate operations never
     // appear hung.
@@ -877,19 +886,22 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
     report(false, "No save state to load yet");
     return;
   }
-  // Ensure any in-flight async savestate background write has finalized on
-  // disk (and populated the hot RAM cache) before checking file existence.
-  (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
-  bool asyncOk = true;
-  std::string asyncError;
-  if (Sm3dlNativeGame::ConsumeAsyncSavestateCompleted(&asyncOk, &asyncError) && !asyncOk) {
-    report(false, "Save state failed: " + asyncError);
-    return;
-  }
-  std::error_code existsError;
-  if (!std::filesystem::is_regular_file(*path, existsError)) {
-    report(false, "Save state not found: " + fileName(*path));
-    return;
+  // When the requested slot is already in the hot RAM cache (including a
+  // pending async save snapshot), restore immediately without blocking on the
+  // background Zstd disk write or touching the SD card.
+  if (!Sm3dlNativeGame::HasHotSavestateCache(*path)) {
+    (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+    bool asyncOk = true;
+    std::string asyncError;
+    if (Sm3dlNativeGame::ConsumeAsyncSavestateCompleted(&asyncOk, &asyncError) && !asyncOk) {
+      report(false, "Save state failed: " + asyncError);
+      return;
+    }
+    std::error_code existsError;
+    if (!std::filesystem::is_regular_file(*path, existsError)) {
+      report(false, "Save state not found: " + fileName(*path));
+      return;
+    }
   }
   if (!LoadState(*path, request->WithSettings)) {
     report(false, "Load failed: " + lastSavestateMessage);

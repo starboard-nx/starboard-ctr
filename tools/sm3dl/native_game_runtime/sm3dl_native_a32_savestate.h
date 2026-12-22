@@ -228,6 +228,11 @@ bool SaveNativeA32StateFastStreamingAsync(
 // Returns true while an async savestate background flush is still in flight.
 [[nodiscard]] bool IsAsyncSavestatePending() noexcept;
 
+// Returns true when `path` is already present in the hot RAM savestate cache
+// (including a pending async save snapshot) and can be loaded immediately
+// without disk I/O or a blocking "Loading state..." banner frame.
+[[nodiscard]] bool HasHotSavestateCache(const std::filesystem::path& path) noexcept;
+
 // JoinPendingAsyncSavestate() and ClearHotSavestateCache() are declared in
 // starboard_runtime_toggles.h (included above).
 

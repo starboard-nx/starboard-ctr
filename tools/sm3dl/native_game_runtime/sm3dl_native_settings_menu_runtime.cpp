@@ -283,8 +283,12 @@ void SetStatusToast(State& state, std::string message, float durationSeconds) {
     }
     const auto now = std::chrono::steady_clock::now();
     const float clampedSec = std::clamp(durationSeconds, 0.25F, 30.0F);
+    const bool alreadyVisible =
+        !state.StatusToastText.empty() && now < state.StatusToastExpiresAt;
     state.StatusToastText = std::move(message);
-    state.StatusToastStartedAt = now;
+    if (!alreadyVisible) {
+        state.StatusToastStartedAt = now;
+    }
     state.StatusToastExpiresAt =
         now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                   std::chrono::duration<float>(clampedSec));
@@ -321,12 +325,20 @@ void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slot
     if (state.Savestates == nullptr) return;
     const int slot = std::clamp(slotIndex, 0, kSavestateSlotCount - 1);
     const auto path = SavestateSlotPath(*state.Savestates, slot);
-    SetStatusToast(state,
-                   kind == SavestateRequestKind::Save ? "Saving state..." : "Loading state...",
-                   10.0F);
-    state.PendingSavestateRequest = SavestateRequest{kind, false, path};
-    state.PendingSavestateFrames = 2;
-    state.SavestateBannerShown.store(true, std::memory_order_release);
+    const bool hotCacheLoad =
+        kind == SavestateRequestKind::Load && Sm3dlNativeGame::HasHotSavestateCache(path);
+    if (hotCacheLoad) {
+        state.PendingSavestateRequest = SavestateRequest{kind, false, path};
+        state.PendingSavestateFrames = 1;
+        state.SavestateBannerShown.store(false, std::memory_order_release);
+    } else {
+        SetStatusToast(state,
+                       kind == SavestateRequestKind::Save ? "Saving state..." : "Loading state...",
+                       10.0F);
+        state.PendingSavestateRequest = SavestateRequest{kind, false, path};
+        state.PendingSavestateFrames = 2;
+        state.SavestateBannerShown.store(true, std::memory_order_release);
+    }
     if (fromMenu) {
         state.TheMenu.SetOpen(false);
         state.CloseWaitButtonRelease = true;
@@ -2975,6 +2987,9 @@ bool Sample(Buttons buttons) {
         else if (action == "b") buttons.B = true;
         else if (action == "x") buttons.X = true;
         else if (action == "y") buttons.Y = true;
+        else if (action == "l3") buttons.L3 = true;
+        else if (action == "l3_l") { buttons.L3 = true; buttons.L = true; }
+        else if (action == "l3_r") { buttons.L3 = true; buttons.R = true; }
         ++state.ScriptIndex;
     }
     if (state.PendingSavestateFrames > 0) {
@@ -3757,13 +3772,17 @@ bool Sample(Buttons buttons) {
             QueueInteractiveSavestate(state, SavestateRequestKind::Save, 0, /*fromMenu=*/false);
         } else if (quickLoadHeld && !state.PrevQuickLoadCombo) {
             state.SavestateShortcutWaitRelease = true;
-            (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
             const auto quickPath = SavestateSlotPath(*state.Savestates, 0);
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(quickPath, ec) && !ec) {
+            if (Sm3dlNativeGame::HasHotSavestateCache(quickPath)) {
                 QueueInteractiveSavestate(state, SavestateRequestKind::Load, 0, /*fromMenu=*/false);
             } else {
-                SetStatusToast(state, "Quick slot is empty", 2.4F);
+                (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(quickPath, ec) && !ec) {
+                    QueueInteractiveSavestate(state, SavestateRequestKind::Load, 0, /*fromMenu=*/false);
+                } else {
+                    SetStatusToast(state, "Quick slot is empty", 2.4F);
+                }
             }
         }
     }
@@ -3806,7 +3825,7 @@ bool HoldsGame() {
 }
 
 void Draw(uint32_t width, uint32_t height, float bottomHudLift,
-          bool overlayTopLeft) {
+          bool overlayTopLeft, float statusToastOffsetX) {
     State& state = Get();
     if (!state.Initialised && !state.MiiPickerOpen) return;
     const float w = static_cast<float>(width);
@@ -3850,7 +3869,8 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
 #endif
     }
     if (state.Initialised) {
-        Detail::DrawStatusToast(state, w, h, bottomHudLift, overlayTopLeft, extraToastStack);
+        Detail::DrawStatusToast(state, w, h, bottomHudLift, overlayTopLeft,
+                                extraToastStack, statusToastOffsetX);
     }
     Detail::ShortcutHintBottomLeftStackRef() = 0.0F;
 }

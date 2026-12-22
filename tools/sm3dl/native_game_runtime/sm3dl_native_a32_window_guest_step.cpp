@@ -632,14 +632,18 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       processResult.Kind !=
           Sm3dlNativeGame::NativeA32ProcessRunKind::Terminated) {
     phaseStart = FastClockNow();
+    const bool hidNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
     const uint32_t hidBgQuantum =
-        StarboardCtr::GetTitleHooks().Native60Hz
+        hidNative60Hz
             ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
             : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
+    const auto hidSecondaryDeadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
     {
       Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(hidBgQuantum);
-      processResult =
-          RunUntilGuestWait(process, launch.WholeAotBlockBudget);
+      processResult = RunUntilGuestWait(
+          process, launch.WholeAotBlockBudget, nullptr, nullptr,
+          (hidNative60Hz && loadBoost.Enabled()) ? &hidSecondaryDeadline : nullptr);
     }
     phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
     RequireRunnableGuest(processResult);
@@ -728,14 +732,18 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
       break;
     }
     phaseStart = FastClockNow();
+    const bool dspNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
     const uint32_t dspBgQuantum =
-        StarboardCtr::GetTitleHooks().Native60Hz
+        dspNative60Hz
             ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
             : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
+    const auto dspSecondaryDeadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
     {
       Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(dspBgQuantum);
-      processResult =
-          RunUntilGuestWait(process, launch.WholeAotBlockBudget);
+      processResult = RunUntilGuestWait(
+          process, launch.WholeAotBlockBudget, nullptr, nullptr,
+          (dspNative60Hz && loadBoost.Enabled()) ? &dspSecondaryDeadline : nullptr);
     }
     phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
     RequireRunnableGuest(processResult);
@@ -884,17 +892,33 @@ void NativeA32WindowSession::RunGuestRefresh(
   // refresh has left it (the worker goes on with what it was given; the
   // completions it produces wait for the drain loop).
   const bool native60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
+  const bool capSecondaryThreads = native60Hz && loadBoost.Enabled();
+  const auto makeSecondaryDeadline = [&](bool hasDraws) -> std::chrono::steady_clock::time_point {
+    const double limitSec = loadBoost.EffectiveBudgetSeconds(hasDraws, false);
+    const double elapsedSec = FastSecondsSince(hostFrameGuestStart);
+    const double remainingSec = std::max(0.0, limitSec - elapsedSec);
+    return std::chrono::steady_clock::now() +
+           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+               std::chrono::duration<double>(remainingSec));
+  };
   const uint32_t foregroundResumeBackgroundQuantum =
       native60Hz
           ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
           : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
   {
+    const bool initialHasDraws =
+        (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending())) ||
+        !submissionQueue.PendingDraws().empty();
+    const auto initialSecondaryDeadline =
+        capSecondaryThreads ? makeSecondaryDeadline(initialHasDraws)
+                            : std::chrono::steady_clock::time_point{};
     Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
         foregroundResumeBackgroundQuantum);
     processResult = RunUntilGuestWait(
         process, launch.WholeAotBlockBudget,
         pauseRefreshAt.has_value() ? nullptr : gxAttention,
-        pauseRefreshAt.has_value() ? &*pauseRefreshAt : nullptr);
+        pauseRefreshAt.has_value() ? &*pauseRefreshAt : nullptr,
+        (capSecondaryThreads && !pauseRefreshAt.has_value()) ? &initialSecondaryDeadline : nullptr);
   }
   phaseTiming.GuestSeconds += FastSecondsSince(phaseStart);
   RequireRunnableGuest(processResult);
@@ -928,7 +952,8 @@ void NativeA32WindowSession::RunGuestRefresh(
       const bool lowPriorityReady =
           processResult.Kind ==
               Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
-          process.OnlyBackgroundThreadsReady();
+          (native60Hz ? process.OnlySecondaryThreadsReady()
+                      : process.OnlyBackgroundThreadsReady());
       // During cold boot before preparation_done, allow full load-boost
       // decompression even if the game already draws a splash/loading frame.
       const bool boostHasDraws =
@@ -966,6 +991,8 @@ void NativeA32WindowSession::RunGuestRefresh(
       {
         Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
             boostQuantum);
+        Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secondaryScope(
+            native60Hz ? boostQuantum : 0U);
         processResult = RunUntilGuestWait(
             process, boostBlockBudget, gxAttention, &boostDeadline);
       }
@@ -982,11 +1009,19 @@ void NativeA32WindowSession::RunGuestRefresh(
   };
   const auto resumeGuestForGxWorker = [&] {
     const auto resumeStart = FastClockNow();
+    const bool hasDrawsNow =
+        refreshHadNativeDraws ||
+        (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending())) ||
+        !submissionQueue.PendingDraws().empty();
+    const auto resumeSecondaryDeadline =
+        capSecondaryThreads ? makeSecondaryDeadline(hasDrawsNow)
+                            : std::chrono::steady_clock::time_point{};
     {
       Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
           foregroundResumeBackgroundQuantum);
-      processResult =
-          RunUntilGuestWait(process, launch.WholeAotBlockBudget, gxAttention);
+      processResult = RunUntilGuestWait(
+          process, launch.WholeAotBlockBudget, gxAttention, nullptr,
+          capSecondaryThreads ? &resumeSecondaryDeadline : nullptr);
     }
     const double resumedGuestSeconds = FastSecondsSince(resumeStart);
     phaseTiming.GuestSeconds += resumedGuestSeconds;
@@ -1607,11 +1642,17 @@ void NativeA32WindowSession::RunGuestRefresh(
       break;
     }
     phaseStart = FastClockNow();
+    const bool tailHasDraws =
+        refreshHadNativeDraws || !submissionQueue.PendingDraws().empty();
+    const auto tailSecondaryDeadline =
+        capSecondaryThreads ? makeSecondaryDeadline(tailHasDraws)
+                            : std::chrono::steady_clock::time_point{};
     {
       Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
           foregroundResumeBackgroundQuantum);
-      processResult =
-          RunUntilGuestWait(process, launch.WholeAotBlockBudget);
+      processResult = RunUntilGuestWait(
+          process, launch.WholeAotBlockBudget, nullptr, nullptr,
+          capSecondaryThreads ? &tailSecondaryDeadline : nullptr);
     }
     const double resumedGuestSeconds = FastSecondsSince(phaseStart);
     phaseTiming.GuestSeconds += resumedGuestSeconds;
@@ -1634,7 +1675,8 @@ void NativeA32WindowSession::RunGuestRefresh(
   halfStepPresents.ObserveRefresh(refreshTotalSeconds);
   const bool lowPriorityStillReady =
       processResult.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
-      process.OnlyBackgroundThreadsReady();
+      (native60Hz ? process.OnlySecondaryThreadsReady()
+                  : process.OnlyBackgroundThreadsReady());
   loadBoost.FinishRefresh(refreshBoosted, lowPriorityStillReady);
 #if defined(__SWITCH__)
   // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to

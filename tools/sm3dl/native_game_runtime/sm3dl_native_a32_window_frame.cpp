@@ -354,8 +354,8 @@ void NativeA32WindowSession::UpdateRightEyeSkip(Sm3dlNativeGame::NativeA32Memory
     constexpr uint32_t kRightNameFieldOffset =
         Sm3dlNativeGame::CtrRightEyeSkip::kRightListOffset +
         Sm3dlNativeGame::CtrRightEyeSkip::kNodeNameOffset;
-    // The linear heap and main heap (plus static data for legacy builds).
-    for (const auto [first, last] : {std::pair<uint32_t, uint32_t>{0x14000000U, 0x18000000U},
+    // The linear heap (up to 128 MiB FCRAM window) and main heap (plus static data for legacy builds).
+    for (const auto [first, last] : {std::pair<uint32_t, uint32_t>{0x14000000U, 0x1C000000U},
                                      std::pair<uint32_t, uint32_t>{0x08000000U, 0x10000000U},
                                      std::pair<uint32_t, uint32_t>{0x003E0000U, 0x00440000U}}) {
       for (uint32_t cursor = first; cursor < last;) {
@@ -1287,8 +1287,13 @@ bool NativeA32WindowSession::RunFrame() {
     Sm3dlNativeGame::SettingsMenuRuntime::ClearTitleOverlayScreenRegions();
   }
   if (guiFrameActive) {
+    const float statusToastOffsetX =
+        (titleOverlayVisible && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
+            ? (titleOverlayLastResult.BottomLeftAvoidWidth * (static_cast<float>(height) / 720.0F))
+            : 0.0F;
     Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
-                                               titleProfile.FpsCounterTopLeft);
+                                               titleProfile.FpsCounterTopLeft,
+                                               statusToastOffsetX);
   }
   hitchLastUiOverlayMs.store(
       guiFrameActive ? FastSecondsSince(uiOverlayStart) * 1000.0 : 0.0,
@@ -1397,9 +1402,14 @@ bool NativeA32WindowSession::RunFrame() {
       if (hostServicesStorage->ParkedFileReadCount() != 0U) {
         hostServicesStorage->CompleteParkedFileReads();
       }
+      const bool idleNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
+      const auto idleThreadsReady = [&]() noexcept {
+        return idleNative60Hz ? process.OnlySecondaryThreadsReady()
+                              : process.OnlyBackgroundThreadsReady();
+      };
       if (!guestRefreshInterrupted && guestRefreshesDue == 1U &&
           !hostGuiVisiblePre && loadBoost.HasPostPresentBudget() &&
-          targetSleepMs >= 1.5 && process.OnlyBackgroundThreadsReady()) {
+          targetSleepMs >= 1.5 && idleThreadsReady()) {
         auto *const idleGxWorker =
             gxWorkerStorage.has_value() ? &*gxWorkerStorage : nullptr;
         const std::atomic<bool> *const idleGxAttention =
@@ -1417,7 +1427,7 @@ bool NativeA32WindowSession::RunFrame() {
                    std::chrono::steady_clock::now() - sleepStart)
                    .count()) /
               1000.0;
-          if (!loadBoost.AllowsPostPresent(process.OnlyBackgroundThreadsReady(),
+          if (!loadBoost.AllowsPostPresent(idleThreadsReady(),
                                            elapsedFromBoundarySec, false)) {
             break;
           }
@@ -1435,6 +1445,10 @@ bool NativeA32WindowSession::RunFrame() {
           {
             Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
                 Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget);
+            Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secondaryScope(
+                idleNative60Hz
+                    ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget
+                    : 0U);
             idleResult = RunUntilGuestWait(
                 process,
                 Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget,
@@ -1447,14 +1461,14 @@ bool NativeA32WindowSession::RunFrame() {
           ranIdleBoost = true;
           if (idleResult.Kind !=
                   Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded ||
-              !process.OnlyBackgroundThreadsReady() ||
+              !idleThreadsReady() ||
               (idleGxAttention != nullptr &&
                idleGxAttention->load(std::memory_order_acquire))) {
             break;
           }
         }
         if (ranIdleBoost) {
-          loadBoost.RecordPostPresentBoost(process.OnlyBackgroundThreadsReady());
+          loadBoost.RecordPostPresentBoost(idleThreadsReady());
         }
       }
       const auto nowAfterBoost = std::chrono::steady_clock::now();
@@ -2492,9 +2506,14 @@ bool NativeA32WindowSession::RunFrame() {
   if (hostServicesStorage->ParkedFileReadCount() != 0U) {
     hostServicesStorage->CompleteParkedFileReads();
   }
+  const bool postNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
+  const auto postThreadsReady = [&]() noexcept {
+    return postNative60Hz ? process.OnlySecondaryThreadsReady()
+                          : process.OnlyBackgroundThreadsReady();
+  };
   if (guestRefreshesRunThisPass > 0U && !guestRefreshInterrupted &&
       !loadBoostCatchingUp && !hostGuiVisible &&
-      loadBoost.HasPostPresentBudget() && process.OnlyBackgroundThreadsReady()) {
+      loadBoost.HasPostPresentBudget() && postThreadsReady()) {
     auto *const postGxWorker =
         gxWorkerStorage.has_value() ? &*gxWorkerStorage : nullptr;
     const std::atomic<bool> *const postGxAttention =
@@ -2505,7 +2524,7 @@ bool NativeA32WindowSession::RunFrame() {
       const double totalElapsedSec =
           (effectiveDelayFromBoundaryMs / 1000.0) +
           FastSecondsSince(hostFrameGuestStart);
-      if (!loadBoost.AllowsPostPresent(process.OnlyBackgroundThreadsReady(),
+      if (!loadBoost.AllowsPostPresent(postThreadsReady(),
                                        totalElapsedSec, loadBoostCatchingUp)) {
         break;
       }
@@ -2529,6 +2548,10 @@ bool NativeA32WindowSession::RunFrame() {
       {
         Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum quantumScope(
             Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget);
+        Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secondaryScope(
+            postNative60Hz
+                ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget
+                : 0U);
         postResult = RunUntilGuestWait(
             process,
             Sm3dlNativeGame::NativeLoadBoost::kNative60HzActiveDrawBlockBudget,
@@ -2541,14 +2564,14 @@ bool NativeA32WindowSession::RunFrame() {
       ranPostBoost = true;
       if (postResult.Kind !=
               Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded ||
-          !process.OnlyBackgroundThreadsReady() ||
+          !postThreadsReady() ||
           (postGxAttention != nullptr &&
            postGxAttention->load(std::memory_order_acquire))) {
         break;
       }
     }
     if (ranPostBoost) {
-      loadBoost.RecordPostPresentBoost(process.OnlyBackgroundThreadsReady());
+      loadBoost.RecordPostPresentBoost(postThreadsReady());
     }
   }
 

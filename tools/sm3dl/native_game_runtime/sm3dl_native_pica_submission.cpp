@@ -1245,20 +1245,26 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
         if (!texture.Enabled) {
             continue;
         }
+        // Without a custom payload transform, the cached texel bytes and hashes
+        // depend strictly on (PhysicalAddress, Width, Height, Format, Type,
+        // MaxMipLevel). Zeroing sampler-only fields shares one snapshot across
+        // submeshes that bind the same texture with different wrap/filter/LOD
+        // state, avoiding redundant copies and FNV-1a passes on area loads.
+        const bool payloadTransformActive = static_cast<bool>(mTexturePayloadTransform);
         const TextureSnapshotKey key{
             texture.PhysicalAddress,
             texture.Width,
             texture.Height,
-            texture.LodBiasRaw,
+            payloadTransformActive ? texture.LodBiasRaw : int16_t{0},
             texture.Format,
             texture.Type,
-            texture.WrapS,
-            texture.WrapT,
-            texture.MinMipLevel,
+            payloadTransformActive ? texture.WrapS : uint8_t{0U},
+            payloadTransformActive ? texture.WrapT : uint8_t{0U},
+            payloadTransformActive ? texture.MinMipLevel : uint8_t{0U},
             texture.MaxMipLevel,
-            texture.MinLinear,
-            texture.MagLinear,
-            texture.MipLinear,
+            payloadTransformActive && texture.MinLinear,
+            payloadTransformActive && texture.MagLinear,
+            payloadTransformActive && texture.MipLinear,
             0U,
         };
         const size_t l1Set = TextureSnapshotKeyHash{}(key) & l1SetMask;

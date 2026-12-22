@@ -3358,7 +3358,7 @@ float DrawUpdateToastImpl(State& state, float width, float height, float bottomH
 #endif
 
 void DrawStatusToastImpl(State& state, float width, float height, float bottomHudLift,
-                         bool overlayTopLeft, float extraStackOffset) {
+                         bool overlayTopLeft, float extraStackOffset, float offsetX) {
     std::string text;
     std::chrono::steady_clock::time_point startedAt{};
     std::chrono::steady_clock::time_point expiresAt{};
@@ -3397,15 +3397,22 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
     const float dotR = textSize * 0.22F;
     const float dotGap = textSize * 0.46F;
     const float rawTextW = TextWidth(BodyFont(state.Fonts, textSize), textSize, text.c_str());
-    const float pillW = std::min(width - hud.MarginX * 2.0F, padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
+    const bool shiftRightOfBottomLeft = !overlayTopLeft && offsetX > hud.MarginX;
+    const float pMinX = shiftRightOfBottomLeft ? std::round(offsetX) : hud.MarginX;
+    const float pillW =
+        std::min(std::max(80.0F, width - pMinX - hud.MarginX),
+                 padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
     const float pillH = std::max(hud.PillHeight, textSize + padY * 2.0F);
-    float stack = (overlayTopLeft ? 0.0F : bottomHudLift) + extraStackOffset;
-    if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
-    if (!state.TheMenu.Open() && state.GpuTime) stack += hud.PillHeight + hud.Gap;
+    float stack = (overlayTopLeft ? 0.0F : bottomHudLift) +
+                  (shiftRightOfBottomLeft ? 0.0F : extraStackOffset);
+    if (!shiftRightOfBottomLeft) {
+        if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
+        if (!state.TheMenu.Open() && state.GpuTime) stack += hud.PillHeight + hud.Gap;
+    }
     const float pMinY = overlayTopLeft
         ? std::round(hud.MarginY + stack)
         : std::round(height - hud.MarginY - stack - pillH);
-    const ImVec2 pMin(hud.MarginX, pMinY);
+    const ImVec2 pMin(pMinX, pMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
     const float radius = pillH * 0.5F;
     ImDrawList* list = ImGui::GetForegroundDrawList();
@@ -3444,8 +3451,8 @@ float DrawUpdateToast(State& state, float width, float height, float bottomHudLi
 #endif
 
 void DrawStatusToast(State& state, float width, float height, float bottomHudLift,
-                     bool overlayTopLeft, float extraStackOffset) {
-    DrawStatusToastImpl(state, width, height, bottomHudLift, overlayTopLeft, extraStackOffset);
+                     bool overlayTopLeft, float extraStackOffset, float offsetX) {
+    DrawStatusToastImpl(state, width, height, bottomHudLift, overlayTopLeft, extraStackOffset, offsetX);
 }
 
 ImFont* ResolveBodyFont(const OverlayFonts& fonts, float size) noexcept {

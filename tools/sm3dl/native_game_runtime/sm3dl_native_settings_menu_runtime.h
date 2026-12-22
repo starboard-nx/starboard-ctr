@@ -87,7 +87,7 @@ void RequestOpen();
 // foreground list. bottomHudLift shifts bottom-left overlays upward to clear
 // bottom HUD bars; overlayTopLeft anchors corner pills at the top-left instead.
 void Draw(uint32_t width, uint32_t height, float bottomHudLift = 0.0F,
-          bool overlayTopLeft = false);
+          bool overlayTopLeft = false, float statusToastOffsetX = 0.0F);
 
 // Button hints (CtrSingleScreenButtonHints) over the presented picture
 // (presentedWidth: its width in upper-screen pixels, 400 times the

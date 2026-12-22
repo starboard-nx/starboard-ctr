@@ -194,7 +194,8 @@ Sm3dlNativeGame::NativeA32ProcessRunResult
 RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
                   uint32_t wholeAotBlockBudget,
                   const std::atomic<bool> *attention = nullptr,
-                  const std::chrono::steady_clock::time_point *deadline = nullptr);
+                  const std::chrono::steady_clock::time_point *deadline = nullptr,
+                  const std::chrono::steady_clock::time_point *secondaryDeadline = nullptr);
 
 void RequireRunnableGuest(
     const Sm3dlNativeGame::NativeA32ProcessRunResult &result);

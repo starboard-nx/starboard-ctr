@@ -247,6 +247,11 @@ void NativeA32WindowSession::Setup() {
   if (!manifest.has_value()) {
     throw std::runtime_error(error);
   }
+  if (Sm3dlNativeGame::ApplyMinAppMemoryBytes(*manifest,
+                                              titleHooks.MinAppMemoryBytes)) {
+    std::fprintf(stderr, "SM3DL_APPMEM expanded linear_heap=%zu MiB\n",
+                 manifest->LinearHeapSize >> 20U);
+  }
 #if defined(__SWITCH__)
   WriteSwitchBootStage("manifest_loaded");
 #else

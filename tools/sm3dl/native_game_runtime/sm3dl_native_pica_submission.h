@@ -44,10 +44,15 @@ inline uint64_t ContinueSm3dlPicaSnapshotHash(uint64_t hash, std::span<const uin
             hash *= kPrime8;
             continue;
         }
-        hash = (hash ^ (word & 0xFFU)) * kPrime;
-        hash = (hash ^ ((word >> 8U) & 0xFFU)) * kPrime;
-        hash = (hash ^ ((word >> 16U) & 0xFFU)) * kPrime;
-        hash = (hash ^ ((word >> 24U) & 0xFFU)) * kPrime;
+        const uint32_t lo = static_cast<uint32_t>(word);
+        if (lo == 0U) {
+            hash *= kPrime4;
+        } else {
+            hash = (hash ^ (lo & 0xFFU)) * kPrime;
+            hash = (hash ^ ((lo >> 8U) & 0xFFU)) * kPrime;
+            hash = (hash ^ ((lo >> 16U) & 0xFFU)) * kPrime;
+            hash = (hash ^ ((lo >> 24U) & 0xFFU)) * kPrime;
+        }
         const uint32_t hi = static_cast<uint32_t>(word >> 32U);
         if (hi == 0U) {
             hash *= kPrime4;

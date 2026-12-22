@@ -2701,6 +2701,19 @@ bool LoadNativeA32StateFromRawSnapshot(
 
 } // namespace
 
+bool HasHotSavestateCache(const std::filesystem::path& path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    if (GlobalHotRawSavestateCache().LookupPending(path) != nullptr) {
+        return true;
+    }
+    if (GlobalHotRawSavestateCache().Lookup(path) != nullptr) {
+        return true;
+    }
+    return GlobalHotSavestateCache().Lookup(path) != nullptr;
+}
+
 bool LoadNativeA32State(
     const std::filesystem::path& path,
     const NativeA32SavestateCompatibility& compatibility,

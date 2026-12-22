@@ -295,7 +295,8 @@ Sm3dlNativeGame::NativeA32ProcessRunResult
 RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
                   uint32_t wholeAotBlockBudget,
                   const std::atomic<bool> *attention,
-                  const std::chrono::steady_clock::time_point *deadline) {
+                  const std::chrono::steady_clock::time_point *deadline,
+                  const std::chrono::steady_clock::time_point *secondaryDeadline) {
   // With `attention` (GX worker): the run also returns, with threads still
   // ready, once the flag is set and a system call has been handled.
   struct AttentionScope {
@@ -337,6 +338,10 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
   const auto slowGuest = [] {};
 #endif
   gForegroundSpinYielded = false;
+  Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secondaryScope(
+      secondaryDeadline != nullptr
+          ? Sm3dlNativeGame::NativeLoadBoost::kSecondaryForegroundBlockQuantum
+          : 0U);
   auto result = process.Run(wholeAotBlockBudget);
   slowGuest();
   uint32_t foregroundSlices = 0U;
@@ -345,6 +350,15 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
     // waiting, let the host deliver its timers, HID and GPU completions.
     // The worker stays Ready and resumes after those events, not next boot.
     if (process.OnlyBackgroundThreadsReady()) return result;
+    // Near-main-priority secondary workers (e.g. area/asset loaders at
+    // priority <= primary) also yield once the primary thread is waiting and
+    // this refresh's secondary wall-clock budget has elapsed, so the rendered
+    // frame presents on time and the worker resumes during idle headroom.
+    if (secondaryDeadline != nullptr && process.PrimaryThreadWaiting() &&
+        std::chrono::steady_clock::now() >= *secondaryDeadline) {
+      gForegroundSpinYielded = true;
+      return result;
+    }
     // A spinning foreground thread (ForegroundSpinSlices, ctr_title_profile.h)
     // also lets the host deliver them; the next run starts with the
     // highest-priority ready thread.
