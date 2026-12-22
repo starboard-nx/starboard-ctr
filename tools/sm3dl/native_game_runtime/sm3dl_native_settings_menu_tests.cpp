@@ -1868,12 +1868,35 @@ int main() {
                 const char* dpadTr = TranslateUiText("D-Pad Up", lang);
                 Require(dpadTr != nullptr && dpadTr[0] != '\0',
                         "D-Pad direction labels translate for every supported language");
+                Require(TranslateUiText("Left stick deadzone", lang) != nullptr &&
+                            TranslateUiText("Right stick deadzone", lang) != nullptr,
+                        "Deadzone slider labels match shared table keys");
+                Require(TranslateUiText("Player 2 joined", lang) != nullptr &&
+                            TranslateUiText("Player 2 left", lang) != nullptr &&
+                            TranslateUiText("Saving state...", lang) != nullptr &&
+                            TranslateUiText("Loading state...", lang) != nullptr &&
+                            TranslateUiText("Button mapping reset", lang) != nullptr &&
+                            TranslateUiText("Rebind cancelled", lang) != nullptr,
+                        "Co-op, savestate, and button-mapping toasts translate in all 11 languages");
                 const std::string dynFollow = TranslateUiDynamic("Follow Switch system language (active: English)", lang);
                 Require(dynFollow != "Follow Switch system language (active: English)",
                         "Dynamic Follow Switch language translates for every supported language");
                 const std::string dynOvrQuick = TranslateUiDynamic("Overwrite Slot 1 with Quick save?", lang);
                 Require(dynOvrQuick.find("with Quick save") == std::string::npos,
                         "Overwrite with Quick save pattern takes precedence over generic Overwrite");
+                const std::string dynResetBind = TranslateUiDynamic("Reset Jump -> A", lang);
+                Require(dynResetBind != "Reset Jump -> A" &&
+                            dynResetBind.find(" -> ") != std::string::npos,
+                        "Reset action -> button uses its own result pattern instead of Reset <tab>");
+                const std::string dynBound = TranslateUiDynamic("Bound Jump -> B", lang);
+                Require(dynBound != "Bound Jump -> B",
+                        "Bound action -> button translates for every supported language");
+                const std::string dynCopied = TranslateUiDynamic("Copied Quick to Slot 1", lang);
+                Require(dynCopied != "Copied Quick to Slot 1",
+                        "Copied Quick to slot translates for every supported language");
+                const std::string dynPreset = TranslateUiDynamic("Preset: Classic", lang);
+                Require(dynPreset != "Preset: Classic",
+                        "Preset toast translates for every supported language");
             }
             Require(TranslateUiText("Settings", "en") == nullptr, "English returns nullptr (pass-through)");
             Require(std::string(TranslateUiCStr("Settings", "en")) == "Settings", "English CStr passes through");
@@ -1886,7 +1909,7 @@ int main() {
             Require(std::string(TranslateUiCStr("Controls", "ru")) == "\xD0\xA3\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5", "Russian Controls lookup");
             Require(std::string(TranslateUiCStr("Controls", "ja")) == "\xE6\x93\x8D\xE4\xBD\x9C", "Japanese Controls lookup");
             Require(std::string(TranslateUiCStr("Controls", "ko")) == "\xEC\xA1\xB0\xEC\x9E\x91", "Korean Controls lookup");
-            Require(std::string(TranslateUiCStr("Controls", "zh-Hans")) == "\xE6\x8E\xA7\xE5\x88\xB6", "Simplified Chinese Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "zh-Hans")) == "\xE6\x93\x8D\xE4\xBD\x9C", "Simplified Chinese Controls lookup");
             Require(std::string(TranslateUiCStr("Controls", "zh-Hant")) == "\xE6\x93\x8D\xE4\xBD\x9C", "Traditional Chinese Controls lookup");
             Require(!CollectUiGlyphCorpus("ko").empty() &&
                         !CollectUiGlyphCorpus("zh-Hans").empty() &&

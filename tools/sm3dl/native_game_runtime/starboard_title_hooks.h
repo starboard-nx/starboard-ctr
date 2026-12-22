@@ -173,6 +173,9 @@ struct TitleSettingsProvider {
     // Optional per-title UI string translator (English key + ISO language code ->
     // UTF-8 translation, or nullptr to fall back to Starboard's shared table).
     const char* (*TranslateText)(std::string_view enText, std::string_view langCode) noexcept = nullptr;
+    // Optional extra UTF-8 glyph corpus (e.g. title native-menu chrome labels)
+    // included when building the CJK / Cyrillic Switch font atlas.
+    const char* (*ExtraGlyphText)(std::string_view langCode) noexcept = nullptr;
 };
 
 [[nodiscard]] constexpr const TitleSettingCategoryStyle* FindTitleSettingCategoryStyle(

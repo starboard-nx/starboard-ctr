@@ -1845,6 +1845,12 @@ void AddTitleTranslatedGlyphs(ImFontGlyphRangesBuilder& builder, std::string_vie
     for (const auto& label : hooks.ButtonMapActionLabels) {
         addTranslated(label);
     }
+    if (hooks.Settings.ExtraGlyphText != nullptr) {
+        if (const char* extra = hooks.Settings.ExtraGlyphText(langCode);
+            extra != nullptr && extra[0] != '\0') {
+            builder.AddText(extra);
+        }
+    }
 }
 
 // The console's shared system font (pl:u, Standard plus KO / ChineseSimplified /
