@@ -2086,8 +2086,61 @@ void TestPreservedScanoutFlipAndUploadBudget() {
           "boosted UI replacement time budget covers multi-part HD title logos on frame 1");
 }
 
+void TestSlabDirtyTracker() {
+  using namespace Fast::Deko3d;
+  SlabDirtyTracker<16U << 20, 16U> tracker;
+  std::vector<std::pair<uint32_t, uint32_t>> spans;
+  const auto flush = [&]() {
+    spans.clear();
+    tracker.FlushAndReset([&](uint32_t offset, uint32_t size) { spans.emplace_back(offset, size); });
+  };
+  Require(!tracker.Dirty(), "fresh tracker is clean");
+  // Empty / degenerate / out-of-range marks stay clean.
+  tracker.Mark(0x100U, 0x100U);
+  tracker.Mark(0x200U, 0x100U);
+  tracker.Mark(16U << 20, (16U << 20) + 64U);
+  Require(!tracker.Dirty(), "degenerate marks stay clean");
+  flush();
+  Require(spans.empty(), "clean tracker emits no flushes");
+
+  // Single small write: exact byte span flushed (zero over-flush).
+  tracker.Mark(0x100U, 0x340U);
+  Require(tracker.Dirty(), "single mark sets dirty");
+  flush();
+  Require(spans.size() == 1U && spans[0].first == 0x100U && spans[0].second == 0x240U,
+          "single small write flushes exact clamped range");
+  Require(!tracker.Dirty(), "flush resets dirty state");
+
+  // 285 contiguous buffers spanning 12 MiB coalesce into 1 single flush.
+  uint32_t cursor = 0x00100000U;
+  for (uint32_t i = 0U; i < 285U; ++i) {
+    const uint32_t sz = 0x0000A800U; // ~42 KiB each -> ~11.7 MiB total
+    tracker.Mark(cursor, cursor + sz);
+    cursor += sz;
+  }
+  flush();
+  Require(spans.size() == 1U && spans[0].first == 0x00100000U && spans[0].second == cursor - 0x00100000U,
+          "285 contiguous geometry uploads coalesce into one flush");
+
+  // Disjoint allocations separated by an ~11.9 MiB clean gap emit 2 flushes.
+  tracker.Mark(0x00001000U, 0x00002000U);
+  tracker.Mark(0x00C01000U, 0x00C02000U);
+  flush();
+  Require(spans.size() == 2U &&
+              spans[0].first == 0x00001000U && spans[0].second == 0x0000F000U &&
+              spans[1].first == 0x00C00000U && spans[1].second == 0x00002000U,
+          "disjoint dirty allocations skip multi-MiB clean gap");
+
+  // Allocation touching the very end of the 16 MiB slab.
+  tracker.Mark(0x00FFF000U, 0x01000000U);
+  flush();
+  Require(spans.size() == 1U && spans[0].first == 0x00FFF000U && spans[0].second == 0x00001000U,
+          "end-of-slab dirty range flushes without overflow");
+}
+
 int main() {
   TestPreservedScanoutFlipAndUploadBudget();
+  TestSlabDirtyTracker();
   TestEarlySubmit();
   TestDeko3dLatencyDefaults();
   TestIs2dUiOrArtworkDrawPlan();

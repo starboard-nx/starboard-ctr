@@ -228,6 +228,7 @@ class PicaResources {
     bool Init(Device& device);
     void Shutdown() noexcept;
     void ClearGeometryCache(bool keepWarmSlab = true) noexcept;
+    void FlushDirtyGeometrySlabs() noexcept;
 
     // After Device::BeginFrame: binds the descriptor arrays for the frame's
     // commands and releases what the policy no longer keeps.
@@ -536,15 +537,18 @@ class PicaResources {
     std::vector<uint64_t> mImageSlabEmptySince;
     SlabPool mImageSlabPool{kImageSlabBytes};
     size_t mWarmImageSlabs = 2U;
+    static void PreSubmitFlushCallback(void* user) noexcept;
     struct GeometrySlabInfo {
         DkMemBlock Block = nullptr;
         uint8_t* Cpu = nullptr;
         DkGpuAddr Gpu = DK_GPU_ADDR_INVALID;
         uint64_t EmptySinceFrame = ~0ULL;
+        SlabDirtyTracker<kGeometrySlabBytes> Dirty{};
     };
     std::vector<GeometrySlabInfo> mGeometrySlabs;
     SlabPool mGeometrySlabPool{kGeometrySlabBytes};
     size_t mWarmGeometrySlabs = 1U;
+    bool mAnyGeometrySlabDirty = false;
     Sm3dl::PicaGeometryRegistry mGeometryRegistry{8192U};
     struct VertexLayoutEntry {
         uint64_t Hash = 0;

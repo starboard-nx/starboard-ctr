@@ -253,15 +253,15 @@ bool PicaResources::Init(Device& device) {
         return false;
     }
     // Query total process RAM once so full title-override sessions (~3.2 GiB)
-    // pre-warm and retain the full steady-state working reserve (3 image slabs
-    // = 48 MiB, 2 CpuCached geometry slabs = 32 MiB) while applet mode stays
+    // pre-warm and retain the full steady-state working reserve (4 image slabs
+    // = 64 MiB, 6 CpuCached geometry slabs = 96 MiB) while applet mode stays
     // lean (2 image slabs, 1 geometry slab).
     uint64_t totalProcessMemory = 0U;
     const bool fullTitleOverrideRam =
         R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
         totalProcessMemory >= (2560ULL << 20);
-    mWarmImageSlabs = fullTitleOverrideRam ? 3U : 2U;
-    mWarmGeometrySlabs = fullTitleOverrideRam ? 2U : 1U;
+    mWarmImageSlabs = fullTitleOverrideRam ? 4U : 2U;
+    mWarmGeometrySlabs = fullTitleOverrideRam ? 6U : 1U;
 
     // Pre-warm one 8 MiB + one 4 MiB CPU-cached staging block at boot (12 MiB
     // total, within the 16 MiB permanent warm budget) so 2048x1024 UI icon
@@ -304,7 +304,7 @@ bool PicaResources::Init(Device& device) {
         }
         const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
         const GeometrySlabInfo info{geomSlab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(geomSlab)),
-                                    dkMemBlockGetGpuAddr(geomSlab), ~0ULL};
+                                    dkMemBlockGetGpuAddr(geomSlab), ~0ULL, {}};
         if (slabIdx < mGeometrySlabs.size()) {
             mGeometrySlabs[slabIdx] = info;
         } else {
@@ -373,6 +373,38 @@ bool PicaResources::Init(Device& device) {
         mLastTexturePackDownscaleShift = TexturePackDownscaleShift();
         SetTexturePackDetected(mTexturePack);
         mLastTexturePackActive = TexturePackActive();
+        // HD texture packs commonly hold 80-140 MiB of live GPU textures across
+        // 6-10 image slabs. On full Title Override sessions (~3.2 GiB RAM),
+        // pre-warm the full 10-slab (160 MiB) image reserve plus an extra 8 MiB
+        // staging block during boot so mid-gameplay area loads never stall the
+        // render thread on 8-10 ms Horizon dkMemBlockCreate kernel ioctls.
+        if (fullTitleOverrideRam && mTexturePack && mTexturePackConfigured) {
+            constexpr size_t kHdPackWarmImageSlabs = 10U;
+            if (mWarmImageSlabs < kHdPackWarmImageSlabs) {
+                mWarmImageSlabs = kHdPackWarmImageSlabs;
+            }
+            while (mImageSlabs.size() < mWarmImageSlabs) {
+                DkMemBlock slab = device.MakeBlock(kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                                   "prewarm hd image slab");
+                if (slab == nullptr) {
+                    break;
+                }
+                const uint32_t slabIdx = mImageSlabPool.AddSlab(kImageSlabBytes);
+                if (slabIdx < mImageSlabs.size()) {
+                    mImageSlabs[slabIdx] = slab;
+                    mImageSlabEmptySince[slabIdx] = ~0ULL;
+                } else {
+                    mImageSlabs.push_back(slab);
+                    mImageSlabEmptySince.push_back(~0ULL);
+                }
+            }
+            if (DkMemBlock extraStaging = device.MakeBlock(
+                    8U << 20, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
+                    "prewarm hd large staging");
+                extraStaging != nullptr) {
+                mLargeStagingPool.push_back({extraStaging, 8U << 20, kLargeStagingNeverUsedFrame});
+            }
+        }
         if (mTexturePack) {
             // Always index discovered packs asynchronously on the pack worker
             // even when hd_textures starts Off so Settings > HD texture packs
@@ -408,10 +440,35 @@ bool PicaResources::Init(Device& device) {
         std::fclose(aniso);
         mAnisotropic = first != '0';
     }
+    device.SetPreSubmitCallback(&PicaResources::PreSubmitFlushCallback, this);
     Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB, uniform trim %d, aniso %s",
         kMaxImages, kMaxSamplers, static_cast<unsigned long long>(mBudgetBytes >> 20), mUniformTrim ? 1 : 0,
         mAnisotropic ? "4x" : "off");
     return true;
+}
+
+void PicaResources::PreSubmitFlushCallback(void* user) noexcept {
+    if (user != nullptr) {
+        static_cast<PicaResources*>(user)->FlushDirtyGeometrySlabs();
+    }
+}
+
+void PicaResources::FlushDirtyGeometrySlabs() noexcept {
+    if (!mAnyGeometrySlabDirty) [[likely]] {
+        return;
+    }
+    mAnyGeometrySlabDirty = false;
+    for (GeometrySlabInfo& slab : mGeometrySlabs) {
+        if (slab.Block == nullptr) {
+            slab.Dirty.Reset();
+            continue;
+        }
+        if (slab.Dirty.Dirty()) {
+            slab.Dirty.FlushAndReset([&](uint32_t offset, uint32_t size) noexcept {
+                dkMemBlockFlushCpuCache(slab.Block, offset, size);
+            });
+        }
+    }
 }
 
 void PicaResources::ClearGeometryCache(bool keepWarmSlab) noexcept {
@@ -440,11 +497,13 @@ void PicaResources::ClearGeometryCache(bool keepWarmSlab) noexcept {
         if (keepWarmSlab && keptSlabs.size() < mWarmGeometrySlabs) {
             GeometrySlabInfo kept = slab;
             kept.EmptySinceFrame = ~0ULL;
+            kept.Dirty.Reset();
             keptSlabs.push_back(kept);
         } else {
             dkMemBlockDestroy(slab.Block);
         }
     }
+    mAnyGeometrySlabDirty = false;
     mGeometrySlabs.clear();
     mGeometrySlabPool.Clear();
     for (const GeometrySlabInfo& kept : keptSlabs) {
@@ -486,6 +545,9 @@ uint32_t PicaResources::InternVertexLayoutId(
 }
 
 void PicaResources::Shutdown() noexcept {
+    if (mDevice != nullptr) {
+        mDevice->SetPreSubmitCallback(nullptr, nullptr);
+    }
     InvalidateL1Caches();
     mLastVertexUniforms.Reset();
     mLastFragmentUniforms.Reset();
@@ -1117,10 +1179,11 @@ void PicaResources::Evict() {
         mLuts.erase(found);
     }
     CollectRetiredImages(mFrame);
-    // Bound long-session GPU geometry residency (64 MiB soft cap, only evicting
-    // entries idle for >= 120 frames so active scene meshes never thrash).
-    constexpr uint64_t kGeometryLiveBudgetBytes = 64ULL << 20;
-    if (GeometryBufferBytes() > kGeometryLiveBudgetBytes) {
+    // Bound long-session GPU geometry residency (128 MiB soft cap on full
+    // Title Override sessions with 5 warm slabs, 64 MiB in applet mode; only
+    // evicting entries idle for >= 120 frames so active scene meshes never thrash).
+    const uint64_t geometryLiveBudgetBytes = (mWarmGeometrySlabs >= 5U ? 128ULL : 64ULL) << 20;
+    if (GeometryBufferBytes() > geometryLiveBudgetBytes) {
         if (mGeometryRegistry.EvictOldest(256U, mFrame, 120U) != 0U) {
             for (const uint64_t evictedId : mGeometryRegistry.TakeEvictedIdentities()) {
                 if (const auto it = mGeometryGpu.find(evictedId); it != mGeometryGpu.end()) {
@@ -2686,7 +2749,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
             if (slab != nullptr) {
                 const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
                 const GeometrySlabInfo info{
-                    slab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(slab)), dkMemBlockGetGpuAddr(slab), ~0ULL};
+                    slab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(slab)), dkMemBlockGetGpuAddr(slab), ~0ULL, {}};
                 if (slabIdx < mGeometrySlabs.size()) {
                     mGeometrySlabs[slabIdx] = info;
                 } else {
@@ -2757,7 +2820,12 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
     const uint32_t flushOff = targetOffset & ~63U;
     const uint32_t flushEnd = std::min<uint32_t>(targetBlockBytes, AlignUp(targetOffset + payloadBytes, 64U));
     if (flushEnd > flushOff) {
-        dkMemBlockFlushCpuCache(targetBlock, flushOff, flushEnd - flushOff);
+        if (entry.Slab.Valid()) {
+            mGeometrySlabs[entry.Slab.SlabIndex].Dirty.Mark(flushOff, flushEnd);
+            mAnyGeometrySlabDirty = true;
+        } else {
+            dkMemBlockFlushCpuCache(targetBlock, flushOff, flushEnd - flushOff);
+        }
     }
     mGeometryUploaded = true;
     for (const auto& sourceBinding : prepared.SourceBindings) {

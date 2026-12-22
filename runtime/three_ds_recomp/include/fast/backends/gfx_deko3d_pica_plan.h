@@ -601,6 +601,83 @@ class SlabPool {
     uint64_t mLiveBytes = 0U;
 };
 
+// Coalesces per-mesh CPU cache flushes within a CpuCached geometry slab into
+// one flush per contiguous dirty chunk run before queue submit, avoiding
+// hundreds of redundant full data synchronization barriers on area-load bursts
+// while still skipping large clean gaps between disjoint allocations.
+template <uint32_t kSlabBytes = 16U << 20, uint32_t kChunkShift = 16U>
+class SlabDirtyTracker {
+  public:
+    static constexpr uint32_t kChunkBytes = 1U << kChunkShift;
+    static constexpr uint32_t kChunkCount = kSlabBytes >> kChunkShift;
+    static constexpr size_t kWordCount = (kChunkCount + 63U) / 64U;
+    static_assert((kSlabBytes & (kChunkBytes - 1U)) == 0U && kChunkCount > 0U);
+
+    void Mark(uint32_t offset, uint32_t end) noexcept {
+        if (offset >= kSlabBytes) {
+            return;
+        }
+        const uint32_t clampedEnd = std::min<uint32_t>(end, kSlabBytes);
+        if (clampedEnd <= offset) {
+            return;
+        }
+        const uint32_t firstChunk = offset >> kChunkShift;
+        const uint32_t lastChunk = (clampedEnd - 1U) >> kChunkShift;
+        for (uint32_t chunk = firstChunk; chunk <= lastChunk; ++chunk) {
+            mChunkBits[chunk >> 6U] |= (1ULL << (chunk & 63U));
+        }
+        if (offset < mDirtyMin) {
+            mDirtyMin = offset;
+        }
+        if (clampedEnd > mDirtyMax) {
+            mDirtyMax = clampedEnd;
+        }
+    }
+
+    [[nodiscard]] bool Dirty() const noexcept { return mDirtyMin < mDirtyMax; }
+
+    void Reset() noexcept {
+        mChunkBits.fill(0U);
+        mDirtyMin = ~0U;
+        mDirtyMax = 0U;
+    }
+
+    template <typename FlushFn>
+    void FlushAndReset(FlushFn&& flushSpan) noexcept(noexcept(flushSpan(0U, 0U))) {
+        if (mDirtyMin >= mDirtyMax) {
+            Reset();
+            return;
+        }
+        const uint32_t dirtyMin = mDirtyMin;
+        const uint32_t dirtyMax = mDirtyMax;
+        uint32_t runStart = kChunkCount;
+        for (uint32_t chunk = 0U; chunk <= kChunkCount; ++chunk) {
+            const bool set =
+                chunk < kChunkCount && ((mChunkBits[chunk >> 6U] & (1ULL << (chunk & 63U))) != 0U);
+            if (set) {
+                if (runStart == kChunkCount) {
+                    runStart = chunk;
+                }
+            } else if (runStart < kChunkCount) {
+                const uint32_t rawStart = runStart * kChunkBytes;
+                const uint32_t rawEnd = chunk * kChunkBytes;
+                const uint32_t start = std::max(rawStart, dirtyMin);
+                const uint32_t end = std::min(rawEnd, dirtyMax);
+                if (end > start) {
+                    flushSpan(start, end - start);
+                }
+                runStart = kChunkCount;
+            }
+        }
+        Reset();
+    }
+
+  private:
+    std::array<uint64_t, kWordCount> mChunkBits{};
+    uint32_t mDirtyMin = ~0U;
+    uint32_t mDirtyMax = 0U;
+};
+
 // ---- vertices -------------------------------------------------------------
 
 constexpr uint32_t kPicaVertexAttributeCount = 16U;

@@ -90,6 +90,7 @@ struct DeviceStats {
 };
 
 using AcquireHook = void (*)(bool after);
+using PreSubmitCallback = void (*)(void* user);
 
 class Device {
   public:
@@ -132,6 +133,12 @@ class Device {
 
     // Hands the commands recorded so far to the GPU.
     void Submit();
+    // Optional hook invoked on the render thread immediately before finishing
+    // and submitting a command list (used to coalesce CpuCached slab flushes).
+    void SetPreSubmitCallback(PreSubmitCallback callback, void* user) noexcept {
+        mPreSubmitCallback = callback;
+        mPreSubmitUser = user;
+    }
     // Signals the slot's fence, submits and presents (a frame that never
     // used the window acquires it here).
     void EndFrame(AcquireHook hook);
@@ -339,6 +346,9 @@ class Device {
     std::array<bool, 2> mPresentCmdFenceSet{};
     uint32_t mPresentCmdHalf = 0;
     uint64_t mPreviousGpuEnd = 0; // GPU ticks: the last measured frame's end
+    uint32_t mStreamBlockBytes = kStreamBlockBytes;
+    PreSubmitCallback mPreSubmitCallback = nullptr;
+    void* mPreSubmitUser = nullptr;
     DeviceStats mStats{};
 };
 

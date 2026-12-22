@@ -436,6 +436,26 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     mTimestamps = MakeBlock(DK_MEMBLOCK_ALIGNMENT, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
                             "timestamps");
     mTimestampsGpu = mTimestamps != nullptr ? dkMemBlockGetGpuAddr(mTimestamps) : DK_GPU_ADDR_INVALID;
+    // Pre-allocate each frame slot's stream block at boot (10 MiB on full
+    // Title Override RAM, 4 MiB in applet mode) so heavy overworld burst frames
+    // never stall the render thread on a CpuUncached dkMemBlockCreate remap.
+    {
+        uint64_t totalProcessMemory = 0U;
+        const bool fullTitleOverrideRam =
+            R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
+            totalProcessMemory >= (2560ULL << 20);
+        mStreamBlockBytes = fullTitleOverrideRam ? (10U << 20) : kStreamBlockBytes;
+        for (FrameSlot& slot : mSlots) {
+            DkMemBlock block =
+                MakeBlock(mStreamBlockBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "prewarm stream");
+            if (block == nullptr) {
+                break;
+            }
+            slot.StreamBlocks.push_back({block, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(block)),
+                                         dkMemBlockGetGpuAddr(block), mStreamBlockBytes});
+            ++mStats.StreamBlocks;
+        }
+    }
     if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_sync_check").c_str(), "rb")) {
         char word[64];
         while (std::fscanf(file, "%63s", word) == 1) {
@@ -596,6 +616,8 @@ bool Device::ReadWindowRgb8(uint32_t width, uint32_t height, uint8_t* rgb) {
 }
 
 void Device::Destroy() noexcept {
+    mPreSubmitCallback = nullptr;
+    mPreSubmitUser = nullptr;
     StopPresentThread();
     FlushLog();
     if (mQueue != nullptr) {
@@ -781,6 +803,9 @@ void Device::MarkSlow(GpuMark phase) {
 void Device::Submit() {
     if (mDevice == nullptr) {
         return;
+    }
+    if (mPreSubmitCallback != nullptr) {
+        mPreSubmitCallback(mPreSubmitUser);
     }
     const DkCmdList list = dkCmdBufFinishList(mCmd);
     dkQueueSubmitCommands(mQueue, list);
@@ -1246,7 +1271,8 @@ StreamSpan Device::StreamSlow(uint32_t size, uint32_t alignment) {
             slot.StreamUsed = 0;
             continue;
         }
-        const uint32_t blockSize = std::max<uint32_t>(kStreamBlockBytes, AlignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
+        const uint32_t blockSize =
+            std::max<uint32_t>(mStreamBlockBytes, AlignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
         DkMemBlock block = MakeBlock(blockSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "stream");
         if (block == nullptr) {
             return {};
