@@ -933,6 +933,12 @@ bool NativeA32WindowSession::RunFrame() {
           uiScene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect ||
           uiScene == Sm3dlNativeGame::CtrSingleScreenScene::FileInfo ||
           uiScene == Sm3dlNativeGame::CtrSingleScreenScene::Menu;
+    } else if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+               cheats.CurrentModeMarker != nullptr) {
+      if (const char *mode = cheats.CurrentModeMarker();
+          mode != nullptr && std::string_view(mode) == "gameplay") {
+        preferSyncUiPackDecode = false;
+      }
     }
     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPreferSyncUiPackDecode(
         preferSyncUiPackDecode);
@@ -1472,7 +1478,22 @@ bool NativeA32WindowSession::RunFrame() {
       }
       const auto nowAfterBoost = std::chrono::steady_clock::now();
       if (nowAfterBoost < wakeDeadline) {
-        std::this_thread::sleep_until(wakeDeadline);
+#if defined(__SWITCH__)
+        constexpr auto kInputDelaySpinWindow = std::chrono::microseconds(250);
+#else
+        constexpr auto kInputDelaySpinWindow = std::chrono::microseconds(500);
+#endif
+        const auto sleepTarget = wakeDeadline - kInputDelaySpinWindow;
+        if (nowAfterBoost < sleepTarget) {
+          std::this_thread::sleep_until(sleepTarget);
+        }
+        while (std::chrono::steady_clock::now() < wakeDeadline) {
+#if defined(__aarch64__)
+          asm volatile("yield" ::: "memory");
+#else
+          std::this_thread::yield();
+#endif
+        }
       }
       actualSleptDelayMs = std::max(
           0.0,

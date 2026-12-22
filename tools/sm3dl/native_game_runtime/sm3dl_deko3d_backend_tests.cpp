@@ -914,6 +914,10 @@ void TestTransferAndScanout() {
   Require(!Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(false) clears installed pack flag");
   Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost defaults to off");
   Require(Fast::Deko3d::kLiveFrameSyncPackWaitBudgetMs == 0U, "live frames never block on texture-pack waits");
+  Require(Fast::Deko3d::RemainingSyncPackWaitBudgetMs(0ULL) == Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs &&
+              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(3'500'000ULL) == 3U &&
+              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U,
+          "cumulative per-frame sync pack wait budget decays monotonically to zero");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 2U, "normal pack resolves/frame is 2");
   Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (2ULL << 20), "normal replacement bytes/frame is 2 MiB");
   Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'000'000ULL, "normal replacement time budget is 2 ms");

@@ -91,7 +91,7 @@ class InputFrameDelay {
     static constexpr uint32_t kCooldownPasses = 16U;
 
     static constexpr double kRenderMarginMs = 2.5;
-    static constexpr double kRenderMinSafeSlackMs = 2.0;
+    static constexpr double kRenderMinSafeSlackMs = 1.0;
     static constexpr double kMaxCrossBoundaryMs = 6.0;
     static constexpr double kTotalDelayCapMs = 16.0;
     static constexpr uint32_t kRenderCooldownPasses = 30U;
@@ -220,8 +220,9 @@ class InputFrameDelay {
         const bool gpuOrDeadlineLate =
             invalid || !sample.GpuFinishedBeforeSwap || sample.DeadlineMissed;
         const bool stage1CausalLate =
-            invalid || sample.DeadlineMissed ||
-            (!sample.GpuFinishedBeforeSwap && sample.RenderIdleMs > 0.25);
+            invalid ||
+            ((sample.DeadlineMissed || !sample.GpuFinishedBeforeSwap) &&
+             sample.RenderIdleMs > 0.25);
         const bool tightSlack =
             !invalid && (sample.PacerWaitMs < kRenderMinSafeSlackMs ||
                          sample.GpuWallSlackMs < kRenderMinSafeSlackMs);

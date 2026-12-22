@@ -1487,28 +1487,42 @@ int main() {
                 "confirmed probe resets backoff step to 64");
     }
     {
-        // Word-accelerated FNV-1a snapshot hash must match byte-by-byte FNV-1a
-        // across zero runs, non-zero patterns, unaligned tails, and split chunks.
-        const auto refFnv1a = [](std::span<const uint8_t> data) {
-            uint64_t h = 1469598103934665603ULL;
-            for (const uint8_t b : data) h = (h ^ b) * 1099511628211ULL;
-            return h;
+        // Hardware/table dual-CRC64 snapshot hash must match bit-by-bit reflected
+        // IEEE CRC32 + Castagnoli CRC32C across zero runs, unaligned slices, and
+        // arbitrary split boundaries.
+        const auto refDualCrc64 = [](std::span<const uint8_t> data) {
+            uint32_t c1 = static_cast<uint32_t>(Sm3dlNativeGame::kSm3dlPicaSnapshotHashSeed);
+            uint32_t c2 = static_cast<uint32_t>(Sm3dlNativeGame::kSm3dlPicaSnapshotHashSeed >> 32U);
+            for (const uint8_t b : data) {
+                c1 ^= b;
+                c2 ^= b;
+                for (int bit = 0; bit < 8; ++bit) {
+                    c1 = (c1 >> 1U) ^ (0xEDB88320U & (0U - (c1 & 1U)));
+                    c2 = (c2 >> 1U) ^ (0x82F63B78U & (0U - (c2 & 1U)));
+                }
+            }
+            return (static_cast<uint64_t>(c2) << 32U) | static_cast<uint64_t>(c1);
         };
-        for (size_t len = 0U; len <= 40U; ++len) {
+        for (size_t len = 0U; len <= 65U; ++len) {
             std::vector<uint8_t> zeros(len, 0U);
-            Require(Sm3dlNativeGame::HashSm3dlPicaSnapshot(zeros) == refFnv1a(zeros),
-                    "zero buffer FNV-1a mismatch");
+            Require(Sm3dlNativeGame::HashSm3dlPicaSnapshot(zeros) == refDualCrc64(zeros),
+                    "zero buffer dual-CRC64 mismatch");
             std::vector<uint8_t> mixed(len, 0U);
             for (size_t i = 0U; i < len; ++i) {
                 mixed[i] = (i % 11U < 4U) ? 0U : static_cast<uint8_t>((i * 73U + 19U) & 0xFFU);
             }
             const uint64_t full = Sm3dlNativeGame::HashSm3dlPicaSnapshot(mixed);
-            Require(full == refFnv1a(mixed), "mixed buffer FNV-1a mismatch");
+            Require(full == refDualCrc64(mixed), "mixed buffer dual-CRC64 mismatch");
             const size_t split = len / 3U;
             const uint64_t continued = Sm3dlNativeGame::ContinueSm3dlPicaSnapshotHash(
                 Sm3dlNativeGame::HashSm3dlPicaSnapshot(std::span<const uint8_t>(mixed).first(split)),
                 std::span<const uint8_t>(mixed).subspan(split));
-            Require(continued == full, "continued FNV-1a mismatch");
+            Require(continued == full, "continued dual-CRC64 mismatch");
+            if (len > 3U) {
+                const auto unaligned = std::span<const uint8_t>(mixed).subspan(3U);
+                Require(Sm3dlNativeGame::HashSm3dlPicaSnapshot(unaligned) == refDualCrc64(unaligned),
+                        "unaligned slice dual-CRC64 mismatch");
+            }
         }
     }
 

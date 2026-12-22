@@ -1624,17 +1624,29 @@ constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
 constexpr uint32_t kUiMenuPackResolvesPerFrame = 8U;
 constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
 constexpr uint64_t kNormalReplacementBytesPerFrame = 2ULL << 20;
+constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live gameplay frames must never synchronously block waiting for texture-pack
-// PNG decoding. During boot/title 2D UI transitions (preferSyncPack), allow a
-// short bounded sync wait so freshly-appeared title logos and prompt graphics
-// render HD on frame 1 instead of flashing native/placeholder textures.
+// PNG decoding. During boot/title 2D UI transitions (preferSyncPack), cap the
+// cumulative wait across the entire frame so bursts of new UI textures stay
+// inside a 60 Hz frame budget instead of stalling 20+ ms on one frame.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
-constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 24U;
+constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 6U;
+constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 6'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
+constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 5'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
+
+[[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
+    if (usedWaitNsThisFrame >= kPreferSyncUiPackFrameWaitBudgetNs) {
+        return 0U;
+    }
+    const uint64_t remainingNs = kPreferSyncUiPackFrameWaitBudgetNs - usedWaitNsThisFrame;
+    const uint32_t remainingMs = static_cast<uint32_t>((remainingNs + 999'999ULL) / 1'000'000ULL);
+    return std::min(remainingMs, kPreferSyncUiPackWaitBudgetMs);
+}
 
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
     return boosted ? kBoostedPackResolvesPerFrame : kNormalPackResolvesPerFrame;

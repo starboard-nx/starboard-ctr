@@ -339,7 +339,7 @@ void TestSingleScreenInput() {
                     InputFrameDelay::kSoftNearMissMs == 1.50 &&
                     InputFrameDelay::kCooldownPasses == 16U &&
                     InputFrameDelay::kRenderMarginMs == 2.5 &&
-                    InputFrameDelay::kRenderMinSafeSlackMs == 2.0 &&
+                    InputFrameDelay::kRenderMinSafeSlackMs == 1.0 &&
                     InputFrameDelay::kMaxCrossBoundaryMs == 6.0 &&
                     InputFrameDelay::kRenderCooldownPasses == 30U &&
                     InputFrameDelay::kStage1RenderStepDownMs == 1.0 &&
@@ -483,8 +483,8 @@ void TestSingleScreenInput() {
             const std::array<Headroom, 4> unsafeSamples{{
                 {1.5, 6.5, 5.5, false, false}, // TailFence late (!GpuFinishedBeforeSwap)
                 {1.5, 6.5, 5.5, true, true},   // DeadlineMissed
-                {1.5, 1.9, 5.5, true, false},  // PacerWaitMs < 2.0
-                {1.5, 6.5, 1.9, true, false},  // GpuWallSlackMs < 2.0
+                {1.5, 0.9, 5.5, true, false},  // PacerWaitMs < 1.0
+                {1.5, 6.5, 0.9, true, false},  // GpuWallSlackMs < 1.0
             }};
             for (const auto& bad : unsafeSamples) {
                 InputFrameDelay testCross = cross;
@@ -520,27 +520,29 @@ void TestSingleScreenInput() {
                 InputFrameDelay backoff = cross;
                 const Headroom gpuOnlyNoIdle{0.0, 5.0, 4.0, false, false};
                 const Headroom renderStarvedLateGpu{0.8, 5.0, 4.0, false, false};
-                const Headroom deadlineMiss{0.0, 0.0, 4.0, true, true};
-                const Headroom tightOnly{0.0, 1.5, 4.0, true, false};
-                // Repeated pure GPU-bound frames (RenderIdleMs=0, no deadline miss) cool Stage 2
-                // without falsely penalising Stage 1.
+                const Headroom deadlineMissNoIdle{0.0, 0.0, 4.0, true, true};
+                const Headroom deadlineMissWithIdle{0.6, 0.0, 4.0, true, true};
+                const Headroom tightOnly{0.0, 0.5, 4.0, true, false};
+                // Repeated pure GPU-bound frames and non-causal deadline misses
+                // (RenderIdleMs == 0) cool Stage 2 without falsely locking out Stage 1.
                 for (int i = 0; i < 5; ++i) {
                     backoff.ObserveRenderHeadroom(Bucket::SingleStep, gpuOnlyNoIdle);
                 }
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissNoIdle);
                 Require(backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
                             std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
-                        "pure GPU-bound frames with zero render idle must not falsely lock out Stage 1");
+                        "non-causal GPU/deadline misses with zero render idle must not falsely lock out Stage 1");
                 // Tight slack alone while Stage 2 is cooling does NOT penalise Stage 1.
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, tightOnly);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                         "tight slack alone must not penalise Stage 1");
-                // Causal misses while Stage 2 is already off step Stage 1 down by 1.0 ms each.
+                // Causal misses (RenderIdleMs > 0.25) while Stage 2 is off step Stage 1 down by 1.0 ms each.
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9,
                         "render-starved late GPU while Stage 2 is off steps Stage 1 down by 1.0 ms");
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMiss);
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissWithIdle);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9,
-                        "deadline miss while Stage 2 is off keeps stepping Stage 1 down smoothly");
+                        "causal deadline miss with render idle while Stage 2 is off steps Stage 1 down smoothly");
                 // Clean passes recover Stage 1 by 0.5 ms every kStage1RenderRecoveryPasses,
                 // keeping Stage 2 disabled until penalty fully clears.
                 for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {

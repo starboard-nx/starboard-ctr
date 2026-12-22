@@ -154,10 +154,7 @@ template <typename Value>
 }
 
 uint64_t HashGeometryBytes(std::span<const uint8_t> bytes) {
-  uint64_t hash = kGeometryFnvOffset;
-  for (const uint8_t byte : bytes) {
-    hash = (hash ^ byte) * kGeometryFnvPrime;
-  }
+  const uint64_t hash = HashSm3dlPicaSnapshot(bytes);
   return hash == 0U ? 1U : hash;
 }
 
