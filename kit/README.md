@@ -31,7 +31,7 @@ override (hold **R** while starting a game).
   `.3ds`/`.cci` (for example [GodMode9](https://github.com/d0k3/GodMode9) on a 3DS: "Dump Cart (decrypted)"), `.cia` (a decrypted
   CIA) or `.cxi`; or a folder with `code.bin`, `exheader.bin`, `romfs.bin` and `exefs/`.
   Encrypted dumps are refused; this kit has no keys and no decryption. Supported versions: see
-  `supported.json` (Europe v0, Japan v0, and North America v0.3.0).
+  `supported.json`.
 - A computer with Linux, macOS, or Windows, about 15 GB of free disk space, and 8 GB of memory:
   - **Linux / macOS:** [Podman](https://podman.io) or [Docker](https://www.docker.com), and [Rust](https://rustup.rs) (`cargo`): the
     kit builds the port's translator from [`starboard-recomp`](https://github.com/starboard-nx/starboard-recomp) once, in under a minute.
