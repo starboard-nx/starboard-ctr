@@ -205,6 +205,10 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     }
     std::optional<uint64_t> RangeWriteGeneration(uint32_t address,
                                                  size_t size) const noexcept;
+    bool ReadRangePageWriteGenerations(uint32_t address, size_t size,
+                                       std::vector<uint64_t>& pageGenerations,
+                                       uint64_t& minGenerationOut,
+                                       uint64_t& maxGenerationOut) const;
     void EnableWriteTraceFingerprint(bool enabled) noexcept;
     uint64_t WriteTraceFingerprint() noexcept;
     uint64_t FastReadMismatchCount() const noexcept;

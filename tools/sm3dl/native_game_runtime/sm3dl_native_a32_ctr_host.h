@@ -284,17 +284,27 @@ struct NativeA32CtrHostConfig {
     // Optional virtual RomFS file (e.g. runtime LayeredFS); when set, title
     // RomFS opens serve offset 0..RomFsOverride->Size() from this backend.
     std::shared_ptr<NativeA32CtrFile> RomFsOverride;
+    // Optional on-demand resolver for legacy virtual RomFS layouts when loading
+    // a savestate whose virtual RomFS size predates the active overlay.
+    std::function<std::shared_ptr<NativeA32CtrFile>(uint64_t expectedRomFsSize)>
+        ResolveLegacyRomFsOverride;
     NativeA32CtrFilesystem* Filesystem = nullptr;
     std::string RomFsContentPath = "inputs/romfs";
     Sm3dlNativePicaFrontend* PicaFrontend = nullptr;
     // GX requests run by a worker thread (sm3dl_native_pica_gx_worker.h);
     // null: every request runs inside the guest's call.
     NativeA32CtrPicaAsync* PicaAsync = nullptr;
-    // Hold async GX submission on TextureCopy only when raw texture copies
-    // register deferred RAM writebacks into guest memory. Backends that keep
-    // raw copies GPU-resident without guest readbacks (deko3d) never install
-    // deferred guest-RAM ranges and need no 30-refresh synchronous hold.
+    // Hold async GX submission on TextureCopy whenever raw texture copies
+    // register deferred guest-RAM writebacks (including lazy GPU readbacks),
+    // so a subsequent DisplayTransfer cannot race ahead on the GX worker
+    // before DeferWrites is armed.
     bool HoldPicaAsyncOnTextureCopy = true;
+    // Optional callback invoked synchronously on the guest thread immediately
+    // after a GPU-deferred GSP TextureCopy finishes submission, so the host can
+    // drain pending PICA work and arm deferred guest-RAM readbacks before any
+    // following command in the same TriggerCmdReqQueue burst reads the copy
+    // destination.
+    std::function<bool(std::string* error)> OnDeferredRawTextureCopy;
     NativeA32CtrPicaBridge* PicaBridge = nullptr;
     const Sm3dlPicaCompositionDomain* PicaCompositionDomain = nullptr;
     Sm3dlPicaCommandListCompositionProvider* PicaCompositionProvider = nullptr;
@@ -509,6 +519,8 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     NativeA32CtrRuntimeProfile RuntimeProfile() const noexcept;
     void WriteFsRequestSummary() const;
     nlohmann::json CaptureState() const;
+    [[nodiscard]] bool ValidateSavestateCompatibility(
+        const nlohmann::json& state, std::string* error = nullptr) const;
     bool RestoreState(const nlohmann::json& state, NativeA32Process& process,
                       std::string* error = nullptr);
 
@@ -1004,6 +1016,30 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     CtrMiiSelectorRequest mPendingMiiSelectorRequest{};
     std::shared_ptr<RomFsBackingFile> SharedRomFsBacking(const std::filesystem::path& path);
     std::unordered_map<std::string, std::shared_ptr<RomFsBackingFile>> mSharedRomFsBackings;
+
+    // Thread-safe in-RAM cache for small ExtSaveData / SharedExtSaveData files
+    // (<= 512 KiB, such as CFL_DB.dat and gamecoin.dat) on the folder backend,
+    // eliminating repeated synchronous microSD stats and reads during gameplay.
+    struct ExtDataSmallFileCache;
+    [[nodiscard]] bool IsCacheableExtDataPath(const std::filesystem::path& path) const;
+    [[nodiscard]] bool TryGetExtDataCachedSize(const std::filesystem::path& path,
+                                               uint64_t* outSize) const;
+    [[nodiscard]] bool TryReadExtDataCached(const std::filesystem::path& path,
+                                            uint64_t offset,
+                                            std::span<uint8_t> dst,
+                                            uint32_t* returned) const;
+    void StoreExtDataCacheEntry(const std::filesystem::path& path,
+                                std::vector<uint8_t> bytes,
+                                uint64_t miiBridgeGen);
+    void UpdateExtDataCacheOnWrite(const std::filesystem::path& path,
+                                   uint64_t offset,
+                                   std::span<const uint8_t> bytes,
+                                   uint64_t newFileSize);
+    void UpdateExtDataCacheOnResize(const std::filesystem::path& path,
+                                    uint64_t newFileSize);
+    void InvalidateExtDataCachePath(const std::filesystem::path& path);
+    void InvalidateExtDataCacheDirectory(const std::filesystem::path& directory);
+    std::shared_ptr<ExtDataSmallFileCache> mExtDataFileCache;
 };
 
 // Commands of services without HLE that return an event handle; the stub

@@ -430,8 +430,13 @@ NativeA32HostResult NativeA32CtrHostServices::RenameFsFile(
             } else {
                 std::error_code renameError;
                 std::filesystem::rename(source, destination, renameError);
-                if (!renameError && journal != nullptr) {
-                    journal->NotifyFileRenamed(source, destination);
+                if (!renameError) {
+                    if (journal != nullptr) {
+                        journal->NotifyFileRenamed(source, destination);
+                    } else if (IsCtrExtDataArchiveId(archive->Id)) {
+                        InvalidateExtDataCachePath(source);
+                        InvalidateExtDataCachePath(destination);
+                    }
                 }
                 result = renameError ? kFsCommandNotAllowed : kResultSuccess;
             }

@@ -45,7 +45,7 @@ using namespace Sm3dlNativeGame;
 // list: what is queued, what the game thread still does itself, and when.
 class FakePicaAsync final : public NativeA32CtrPicaAsync {
   public:
-    [[nodiscard]] bool Accepts() const noexcept override { return Accept; }
+    [[nodiscard]] bool Accepts() const noexcept override { return Accept && Hold == 0U; }
     void Submit(NativePicaGxJob job) override { Jobs.push_back(std::move(job)); }
     void WaitIdle() override { ++WaitIdleCalls; }
     [[nodiscard]] bool Busy() const noexcept override { return false; }
@@ -1448,6 +1448,213 @@ void TestGspInterruptBeforeRelayQueue() {
     Require(host.SignalVBlank(memory) && frameBoundary.Stats().VBlanks == 1U &&
                 host.SignalPicaInterrupt(memory, Sm3dlPicaInterruptId::P3d),
             "an interrupt before the GSP relay queue failed instead of being dropped");
+}
+
+void TestDeferredRawTextureCopyBeforeDisplayTransfer() {
+    // Regression test: back-to-back TextureCopy (RT -> FCRAM scratch, deferred
+    // to GPU) followed immediately by DisplayTransfer (FCRAM scratch -> linear
+    // CPU dst) inside a single TriggerCmdReqQueue burst must fire
+    // OnDeferredRawTextureCopy and hold async GX before Cmd 2 reads scratch,
+    // so Cmd 2 observes the lazy GPU-materialized bytes instead of zeros.
+    constexpr uint32_t kRtAddr = 0x1F000000U;
+    constexpr uint32_t kScratchAddr = 0x14040000U;
+    constexpr uint32_t kScratch2Addr = 0x14041000U;
+    constexpr uint32_t kLinearDstAddr = 0x14050000U;
+    constexpr uint32_t kTileBytes = 8U * 8U * 4U; // 8x8 RGBA8 = 256 bytes
+
+    struct FakeRawCopySink final : Sm3dlPicaPacketSink {
+        uint32_t RenderTargetAddress = 0U;
+        std::vector<Sm3dlPicaDisplayTransfer> SeenTransfers;
+        bool SubmitDrawPacket(const Sm3dlPicaDrawPacket&, std::string*) override {
+            return true;
+        }
+        bool SubmitHardwareRegisterWrite(const Sm3dlPicaHardwareRegisterWrite&,
+                                         std::string*) override {
+            return true;
+        }
+        bool SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer,
+                                   bool* deferredToGpu, std::string*,
+                                   bool* cpuCopySuppressed) override {
+            SeenTransfers.push_back(transfer);
+            if (cpuCopySuppressed != nullptr) {
+                *cpuCopySuppressed = false;
+            }
+            if (deferredToGpu != nullptr) {
+                *deferredToGpu = (transfer.TextureCopyBytes != 0U &&
+                                  transfer.InputAddress == RenderTargetAddress);
+            }
+            return true;
+        }
+    };
+
+    FakeRawCopySink sink;
+    sink.RenderTargetAddress = kRtAddr;
+    Sm3dlNativePicaFrontend picaFrontend;
+    picaFrontend.SetPacketSink(&sink);
+
+    FakePicaAsync picaAsync;
+    picaAsync.Accept = true;
+
+    std::array<uint8_t, kTileBytes> gpuTiledBytes{};
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        // Unique non-zero RGBA8 pixel per Morton index so detiling is verified.
+        gpuTiledBytes[i * 4U + 0U] = static_cast<uint8_t>(0x10U + i);
+        gpuTiledBytes[i * 4U + 1U] = static_cast<uint8_t>(0x80U + i);
+        gpuTiledBytes[i * 4U + 2U] = static_cast<uint8_t>(0xC0U ^ i);
+        gpuTiledBytes[i * 4U + 3U] = 0xFFU;
+    }
+
+    NativeA32Memory* memoryPtr = nullptr;
+    uint32_t callbackCalls = 0U;
+    uint32_t readbackCalls = 0U;
+    bool callbackShouldFail = false;
+    bool sawCmd2BeforeCallback = false;
+
+    NativeA32CtrHostConfig config = MakeConfig();
+    config.PicaFrontend = &picaFrontend;
+    config.PicaAsync = &picaAsync;
+    config.HoldPicaAsyncOnTextureCopy = true;
+    config.OnDeferredRawTextureCopy = [&](std::string* errorOut) -> bool {
+        ++callbackCalls;
+        if (sink.SeenTransfers.size() != 1U) {
+            sawCmd2BeforeCallback = true;
+        }
+        if (callbackShouldFail) {
+            if (errorOut != nullptr) {
+                *errorOut = "forced deferred raw texture copy failure";
+            }
+            return false;
+        }
+        const uint32_t dstAddr = sink.SeenTransfers.back().OutputAddress;
+        const uint32_t bytes = sink.SeenTransfers.back().TextureCopyBytes;
+        const std::array<std::pair<uint32_t, size_t>, 1> ranges{{{dstAddr, bytes}}};
+        return memoryPtr->DeferWrites(
+            ranges, [dstAddr, &readbackCalls, &gpuTiledBytes](uint32_t address,
+                                                              std::span<uint8_t> out) -> bool {
+                ++readbackCalls;
+                if (address < dstAddr) {
+                    return false;
+                }
+                const uint32_t offset = address - dstAddr;
+                if (offset + out.size() > gpuTiledBytes.size()) {
+                    return false;
+                }
+                std::memcpy(out.data(), gpuTiledBytes.data() + offset, out.size());
+                return true;
+            });
+    };
+
+    NativeA32CtrHostServices host(std::move(config));
+    const sm3dl::recomp::a32::Registry registry{};
+    NativeA32Process process(registry, host);
+    MakeGuestThreads(process);
+    GuestThreads guest{host, process};
+    auto& memory = process.Memory();
+    memoryPtr = &memory;
+
+    std::string mapError;
+    Require(memory.MapRegion({"vram_rt", kRtAddr, 0x1000U, true, false, {}}, &mapError) &&
+                memory.MapRegion({"fcram_scratch", kScratchAddr, 0x2000U, true, false, {}}, &mapError) &&
+                memory.MapRegion({"fcram_linear", kLinearDstAddr, 0x1000U, true, false, {}}, &mapError),
+            mapError);
+
+    const uint32_t srv = OpenSrv(guest);
+    uint32_t gsp = 0U;
+    Require(GetServiceHandle(guest, srv, "gsp::Gpu", &gsp) == NativeA32HostAction::Resume && gsp != 0U,
+            "gsp::Gpu was not opened for deferred raw copy test");
+    guest.State(0).r[1] = 0U;
+    Require(guest.Svc(0, 0x17) == NativeA32HostAction::Resume, "cannot create GSP event");
+    const uint32_t interruptEvent = guest.State(0).r[1];
+    Require(memory.Write32(0x1FF82080U, 0x00130042U) &&
+                memory.Write32(0x1FF82084U, 1U) &&
+                memory.Write32(0x1FF82088U, 0U) &&
+                memory.Write32(0x1FF8208CU, interruptEvent),
+            "cannot write RegisterInterruptRelayQueue");
+    guest.State(0).r[0] = gsp;
+    uint32_t sharedMemory = 0U;
+    Require(guest.Svc(0, 0x32) == NativeA32HostAction::Resume &&
+                memory.Read32(0x1FF82090U, &sharedMemory) && sharedMemory != 0U,
+            "RegisterInterruptRelayQueue failed");
+    auto& state = guest.State(0);
+    state.r[0] = sharedMemory;
+    state.r[1] = 0x10000000U;
+    state.r[2] = 3U;
+    state.r[3] = 0x10000000U;
+    Require(guest.Svc(0, 0x1F) == NativeA32HostAction::Resume, "cannot map GSP shared memory");
+
+    constexpr uint32_t kQueueAddr = 0x10000800U;
+    const auto writePacket = [&](uint32_t slot, const std::array<uint32_t, 8>& words) {
+        const uint32_t addr = kQueueAddr + 0x20U + slot * 0x20U;
+        for (size_t i = 0U; i < words.size(); ++i) {
+            Require(memory.Write32(addr + static_cast<uint32_t>(i * 4U), words[i]),
+                    "cannot write GSP command packet");
+        }
+    };
+    const auto triggerQueue = [&](uint32_t count) {
+        Require(memory.Write32(kQueueAddr, count << 8U) &&
+                    memory.Write32(0x1FF82080U, 0x000C0000U),
+                "cannot write TriggerCmdReqQueue header");
+        state.r[0] = gsp;
+        return guest.Svc(0, 0x32);
+    };
+
+    // 1. Back-to-back TextureCopy(RT -> scratch) + DisplayTransfer(scratch -> linearDst)
+    //    in one TriggerCmdReqQueue burst.
+    Require(memory.Fill(kScratchAddr, kTileBytes, 0U) &&
+                memory.Fill(kLinearDstAddr, kTileBytes, 0U),
+            "cannot zero scratch and linearDst");
+    // Cmd 1: TextureCopy (id 4): p0=src, p1=dst, p2=size, p3=inDim(0), p4=outDim(0), p5=flags(8)
+    writePacket(0U, {4U, kRtAddr, kScratchAddr, kTileBytes, 0U, 0U, 8U, 0U});
+    // Cmd 2: DisplayTransfer (id 3): p0=src, p1=dst, p2=inSize(8x8), p3=outSize(8x8), p4=flags(0=tiled->linear RGBA8)
+    writePacket(1U, {3U, kScratchAddr, kLinearDstAddr, (8U << 16U) | 8U, (8U << 16U) | 8U, 0U, 0U, 0U});
+    // FakePicaAsync holds once HoldForRefreshes is called (mirroring NativePicaGxWorker).
+    picaAsync.Accept = true;
+    picaAsync.Hold = 0U;
+    // Wrap FakePicaAsync::Accepts behavior by disabling Accept once Hold is triggered?
+    // Verify HoldForRefreshes is called on Cmd 1 and Cmd 2 runs synchronously when Accepts() respects Hold.
+    Require(triggerQueue(2U) == NativeA32HostAction::Resume,
+            "back-to-back TextureCopy + DisplayTransfer burst failed");
+    Require(picaAsync.Hold == 240U && picaAsync.Jobs.empty(),
+            "TextureCopy must hold async GX so subsequent DisplayTransfer runs synchronously");
+    Require(callbackCalls == 1U && !sawCmd2BeforeCallback,
+            "OnDeferredRawTextureCopy must fire synchronously before Cmd 2 runs");
+    Require(readbackCalls >= 1U,
+            "Cmd 2 DisplayTransfer did not trigger lazy deferred readback on scratch");
+
+    std::array<uint8_t, kTileBytes> linearOut{};
+    Require(memory.ReadBytes(kLinearDstAddr, linearOut), "cannot read linearDst");
+    // Verify exact Morton->linear detiled pixels (Morton 0->(0,0), 1->(1,0), 2->(0,1), 3->(1,1)).
+    const auto expectPixel = [&](uint32_t x, uint32_t y, uint32_t mortonIndex) {
+        const size_t dstOff = (static_cast<size_t>(y) * 8U + x) * 4U;
+        const size_t srcOff = static_cast<size_t>(mortonIndex) * 4U;
+        return linearOut[dstOff + 0U] == gpuTiledBytes[srcOff + 0U] &&
+               linearOut[dstOff + 1U] == gpuTiledBytes[srcOff + 1U] &&
+               linearOut[dstOff + 2U] == gpuTiledBytes[srcOff + 2U] &&
+               linearOut[dstOff + 3U] == gpuTiledBytes[srcOff + 3U];
+    };
+    Require(expectPixel(0U, 0U, 0U) && expectPixel(1U, 0U, 1U) &&
+                expectPixel(0U, 1U, 2U) && expectPixel(1U, 1U, 3U),
+            "linearDst did not receive GPU-materialized detiled bytes from deferred TextureCopy");
+
+    // 2. GPU-only TextureCopy (no subsequent CPU read): callback arms DeferWrites
+    //    with zero GPU readback stall (readbackCalls must not increment).
+    sink.SeenTransfers.clear();
+    const uint32_t readbacksBeforeGpuOnly = readbackCalls;
+    writePacket(0U, {4U, kRtAddr, kScratch2Addr, kTileBytes, 0U, 0U, 8U, 0U});
+    Require(triggerQueue(1U) == NativeA32HostAction::Resume,
+            "GPU-only deferred TextureCopy failed");
+    Require(callbackCalls == 2U && readbackCalls == readbacksBeforeGpuOnly,
+            "GPU-only deferred TextureCopy must arm DeferWrites without triggering GPU readback");
+
+    // 3. Failure in OnDeferredRawTextureCopy must abort TriggerCmdReqQueue cleanly
+    //    before executing Cmd 2.
+    sink.SeenTransfers.clear();
+    callbackShouldFail = true;
+    writePacket(0U, {4U, kRtAddr, kScratchAddr, kTileBytes, 0U, 0U, 8U, 0U});
+    writePacket(1U, {3U, kScratchAddr, kLinearDstAddr, (8U << 16U) | 8U, (8U << 16U) | 8U, 0U, 0U, 0U});
+    Require(triggerQueue(2U) == NativeA32HostAction::Fault &&
+                sink.SeenTransfers.size() == 1U,
+            "failing OnDeferredRawTextureCopy must fault before executing Cmd 2");
 }
 
 void TestHostReportsGspFrameBoundaries() {
@@ -4328,6 +4535,7 @@ int main() {
     TestFrameBoundaryProviderSelection();
     TestGspFrameBoundaryProvider();
     TestHostReportsGspFrameBoundaries();
+    TestDeferredRawTextureCopyBeforeDisplayTransfer();
     TestGspInterruptBeforeRelayQueue();
     TestGspLibraryAppletCommands();
     TestGspReadHardwareRegisters();

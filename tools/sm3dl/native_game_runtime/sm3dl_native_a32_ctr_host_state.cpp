@@ -45,6 +45,136 @@ std::filesystem::path RebindCtrSavePath(const std::filesystem::path& saveDirecto
     return relative == "." ? root : root / relative;
 }
 
+constexpr const char* kIncompatibleRomFsSavestateMessage =
+    "RomFS layout changed (mods or update); savestate incompatible";
+
+struct ConciseRestoreError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+std::filesystem::path NormalizedAbsolutePath(const std::filesystem::path& path) {
+    return std::filesystem::absolute(path).lexically_normal();
+}
+
+bool PathIsWithinRoot(const std::filesystem::path& root,
+                      const std::filesystem::path& candidate) {
+    if (root.empty() || candidate.empty()) {
+        return false;
+    }
+    const auto normalizedRoot = NormalizedAbsolutePath(root);
+    const auto normalizedCandidate = NormalizedAbsolutePath(candidate);
+    if (normalizedRoot == normalizedCandidate) {
+        return true;
+    }
+    const auto relative =
+        normalizedCandidate.lexically_relative(normalizedRoot);
+    return !relative.empty() && !relative.is_absolute() &&
+           *relative.begin() != "..";
+}
+
+bool IsValidCtrKernelFilePath(const NativeA32CtrHostConfig& config,
+                              const std::filesystem::path& path) {
+    if (path.empty()) {
+        return true;
+    }
+    // Extdata (<save parent>/extdata) as well: with an extdata
+    // file open (Play Coins) the restore failed.
+    return (!config.RomFsImagePath.empty() &&
+            NormalizedAbsolutePath(path) ==
+                NormalizedAbsolutePath(config.RomFsImagePath)) ||
+           PathIsWithinRoot(config.SaveDataDirectory, path) ||
+           (!config.SaveDataDirectory.empty() &&
+            PathIsWithinRoot(CtrExtDataBaseDirectory(config.SaveDataDirectory),
+                             path));
+}
+
+uint64_t QueryBaseRomFsFileSize(const NativeA32CtrHostConfig& config) {
+    if (config.Filesystem != nullptr) {
+        std::shared_ptr<NativeA32CtrFile> baseFile;
+        if (config.Filesystem->Open(NativeA32CtrFilesystemRoot::Content,
+                                    config.RomFsContentPath,
+                                    NativeA32CtrFileOpenRead, &baseFile) &&
+            baseFile != nullptr) {
+            return baseFile->Size();
+        }
+        return 0U;
+    }
+    if (!config.RomFsImagePath.empty()) {
+        std::error_code ec;
+        const auto fileSize = std::filesystem::file_size(config.RomFsImagePath, ec);
+        if (!ec) {
+            return static_cast<uint64_t>(fileSize);
+        }
+    }
+    return 0U;
+}
+
+std::shared_ptr<NativeA32CtrFile> ResolveRestoredRomFsBinding(
+    const NativeA32CtrHostConfig& config, uint64_t fileOffset,
+    uint64_t fileSize, std::filesystem::path& filePath) {
+    if (config.RomFsOverride != nullptr && fileOffset == 0U &&
+        fileSize == config.RomFsOverride->Size()) {
+        return config.RomFsOverride;
+    }
+    const bool hasBaseRomFs =
+        config.Filesystem != nullptr || !config.RomFsImagePath.empty();
+    if (hasBaseRomFs) {
+        const bool matchesConfiguredImage =
+            fileOffset == config.RomFsImageOffset &&
+            fileSize == config.RomFsImageSize;
+        bool matchesBaseFileFallback = false;
+        if (!matchesConfiguredImage && config.RomFsImageOffset == 0U &&
+            fileOffset == 0U) {
+            const uint64_t baseRomFsFileSize = QueryBaseRomFsFileSize(config);
+            matchesBaseFileFallback =
+                baseRomFsFileSize != 0U && fileSize == baseRomFsFileSize;
+        }
+        if (matchesConfiguredImage || matchesBaseFileFallback) {
+            // Pre-override savestates (for example from an earlier version
+            // before built-in virtual RomFS overlays existed) cache the base
+            // RomFS metadata table in guest RAM. Bind their restored file
+            // handle to the unmodified base RomFS so existing savestates
+            // continue to load cleanly.
+            filePath = config.Filesystem != nullptr
+                           ? std::filesystem::path(config.RomFsContentPath)
+                           : config.RomFsImagePath;
+            return nullptr;
+        }
+    }
+    if (fileOffset == 0U && config.ResolveLegacyRomFsOverride != nullptr) {
+        if (auto legacy = config.ResolveLegacyRomFsOverride(fileSize);
+            legacy != nullptr && legacy->Size() == fileSize) {
+            return legacy;
+        }
+    }
+    throw ConciseRestoreError(kIncompatibleRomFsSavestateMessage);
+}
+
+void ValidateRestoredArchiveRoot(const NativeA32CtrHostConfig& config,
+                                 uint32_t archiveId,
+                                 const std::filesystem::path& archiveRoot) {
+    const auto expectedRoot = config.Filesystem != nullptr
+                                  ? std::filesystem::path("save")
+                                  : config.SaveDataDirectory;
+    // Extdata (folder backend): root <extdata>/<media>/<high id>/<low id>.
+    const auto extDataRelative =
+        archiveRoot.lexically_normal().lexically_relative(
+            CtrExtDataBaseDirectory(config.SaveDataDirectory));
+    const bool extDataRoot =
+        IsCtrExtDataArchiveId(archiveId) && config.Filesystem == nullptr &&
+        !config.SaveDataDirectory.empty() &&
+        std::distance(extDataRelative.begin(), extDataRelative.end()) == 3 &&
+        std::none_of(extDataRelative.begin(), extDataRelative.end(),
+                     [](const auto& part) { return part == ".." || part == "."; });
+    // SelfNCCH has no root on the host.
+    const bool selfNcch =
+        archiveId == kFsSelfNcchArchiveId && archiveRoot.empty();
+    if (!extDataRoot && !selfNcch &&
+        archiveRoot.lexically_normal() != expectedRoot.lexically_normal()) {
+        throw std::runtime_error("archive root is incompatible");
+    }
+}
+
 } // namespace
 
 nlohmann::json NativeA32CtrHostServices::CaptureState() const {
@@ -379,6 +509,201 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
     return encoded;
 }
 
+bool NativeA32CtrHostServices::ValidateSavestateCompatibility(
+    const nlohmann::json& state, std::string* error) const {
+    try {
+        if (!state.is_object() || state.value("format", std::string{}) !=
+                                      "sm3dl_native_a32_ctr_host_state_v1") {
+            if (error != nullptr) {
+                *error = "native CTR host state format is invalid";
+            }
+            return false;
+        }
+        const auto& encodedObjects = state.at("kernel_objects");
+        if (!encodedObjects.is_array()) {
+            throw std::runtime_error("kernel object list is invalid");
+        }
+        for (size_t index = 0U; index < encodedObjects.size(); ++index) {
+            const auto& encoded = encodedObjects[index];
+            if (encoded.at("id").get<size_t>() != index + 1U) {
+                throw std::runtime_error("kernel object ID is invalid");
+            }
+            const std::string type = encoded.at("type").get<std::string>();
+            if (type.empty()) {
+                throw std::runtime_error("kernel object type is empty");
+            }
+            std::filesystem::path filePath(
+                encoded.at("file_path").get<std::string>());
+            if (const auto base = encoded.value("file_path_base", std::string{});
+                !base.empty()) {
+                if (mConfig.Filesystem != nullptr) {
+                    throw std::runtime_error(
+                        "relative save path on a module backend");
+                }
+                filePath = RebindCtrSavePath(
+                    mConfig.SaveDataDirectory, base,
+                    encoded.at("file_path").get<std::string>());
+            }
+            const bool isRomFsFile = type == "client_session:file:romfs";
+            const bool isSaveFile = type == "client_session:file:savedata";
+            if (isRomFsFile) {
+                if (mConfig.RomFsOverride == nullptr &&
+                    mConfig.Filesystem == nullptr &&
+                    mConfig.RomFsImagePath.empty()) {
+                    throw std::runtime_error(
+                        "RomFS kernel object has no configured image");
+                }
+                if (mConfig.RomFsOverride != nullptr) {
+                    filePath =
+                        !mConfig.RomFsImagePath.empty()
+                            ? mConfig.RomFsImagePath
+                            : (!mConfig.RomFsContentPath.empty()
+                                   ? std::filesystem::path(
+                                         mConfig.RomFsContentPath)
+                                   : std::filesystem::path("layered_romfs"));
+                } else {
+                    filePath =
+                        mConfig.Filesystem != nullptr
+                            ? std::filesystem::path(mConfig.RomFsContentPath)
+                            : mConfig.RomFsImagePath;
+                }
+            }
+            std::optional<CtrSystemArchive> systemArchive;
+            if (type == kCtrSystemArchiveFileType) {
+                const auto titleId =
+                    ParseCtrSystemArchiveFilePath(filePath.generic_string());
+                systemArchive =
+                    titleId ? FindCtrSystemArchive(*titleId) : std::nullopt;
+                if (!systemArchive) {
+                    throw std::runtime_error(
+                        "system archive kernel object is unknown");
+                }
+            }
+            std::optional<std::vector<uint8_t>> exeFsSection;
+            if (type == kExeFsSectionFileType) {
+                const std::string path = filePath.generic_string();
+                const std::string name =
+                    path.starts_with("exefs/") ? path.substr(6) : "";
+                if (name == "icon" || name == "banner" || name == "logo") {
+                    exeFsSection = ReadCtrExeFsSection(name);
+                }
+                if (!exeFsSection) {
+                    throw std::runtime_error(
+                        "ExeFS section kernel object is unknown");
+                }
+            }
+            if (mConfig.Filesystem == nullptr && !systemArchive &&
+                !exeFsSection &&
+                !(isRomFsFile && mConfig.RomFsOverride != nullptr) &&
+                !IsValidCtrKernelFilePath(mConfig, filePath)) {
+                throw std::runtime_error(
+                    "kernel object file path is incompatible");
+            }
+            const uint64_t fileOffset = encoded.at("file_offset").get<uint64_t>();
+            const uint64_t fileSize = encoded.at("file_size").get<uint64_t>();
+            const uint32_t fileOpenMode =
+                encoded.at("file_open_mode").get<uint32_t>();
+            const bool fileClosed = encoded.value("file_closed", false);
+            std::shared_ptr<NativeA32CtrFile> romFsOverrideBackend;
+            if (isRomFsFile) {
+                romFsOverrideBackend = ResolveRestoredRomFsBinding(
+                    mConfig, fileOffset, fileSize, filePath);
+            }
+            if (exeFsSection) {
+                if (fileOffset != 0U || fileSize != exeFsSection->size()) {
+                    throw std::runtime_error(
+                        "restored ExeFS section is incompatible");
+                }
+            } else if (systemArchive) {
+                if (fileOffset != 0U ||
+                    fileSize != systemArchive->RomFs.size()) {
+                    throw std::runtime_error(
+                        "restored system archive view is incompatible");
+                }
+            } else if (isRomFsFile && romFsOverrideBackend != nullptr) {
+                const uint64_t overrideSize = romFsOverrideBackend->Size();
+                if (fileOffset > overrideSize ||
+                    fileSize > overrideSize - fileOffset) {
+                    throw std::runtime_error(
+                        "restored RomFS range exceeds its layered backing file");
+                }
+            } else if (!fileClosed && mConfig.Filesystem != nullptr &&
+                       (isRomFsFile || isSaveFile)) {
+                uint32_t openFlags = 0U;
+                if (isRomFsFile || (fileOpenMode & 1U) != 0U) {
+                    openFlags |= NativeA32CtrFileOpenRead;
+                }
+                if (isSaveFile && (fileOpenMode & 2U) != 0U) {
+                    openFlags |= NativeA32CtrFileOpenWrite;
+                }
+                std::shared_ptr<NativeA32CtrFile> backend;
+                if (!mConfig.Filesystem->Open(
+                        isRomFsFile ? NativeA32CtrFilesystemRoot::Content
+                                    : NativeA32CtrFilesystemRoot::Save,
+                        filePath.generic_string(), openFlags, &backend) ||
+                    backend == nullptr) {
+                    throw std::runtime_error(
+                        "kernel object backing file could not be restored");
+                }
+                if (isRomFsFile &&
+                    (fileOffset > backend->Size() ||
+                     fileSize > backend->Size() - fileOffset)) {
+                    throw std::runtime_error(
+                        "restored RomFS range exceeds its backing file");
+                }
+            }
+        }
+        const auto& encodedArchives = state.at("archives");
+        if (!encodedArchives.is_array()) {
+            throw std::runtime_error("archive list is invalid");
+        }
+        for (const auto& encoded : encodedArchives) {
+            const uint32_t archiveId = encoded.at("id").get<uint32_t>();
+            std::filesystem::path archiveRoot(
+                encoded.at("root").get<std::string>());
+            if (const auto base = encoded.value("root_base", std::string{});
+                !base.empty()) {
+                if (mConfig.Filesystem != nullptr) {
+                    throw std::runtime_error(
+                        "relative archive root on a module backend");
+                }
+                archiveRoot = RebindCtrSavePath(
+                    mConfig.SaveDataDirectory, base,
+                    encoded.at("root").get<std::string>());
+            }
+            ValidateRestoredArchiveRoot(mConfig, archiveId, archiveRoot);
+        }
+        const uint16_t nextGeneration =
+            state.at("next_generation").get<uint16_t>();
+        if (nextGeneration == 0U || nextGeneration >= (1U << 15U)) {
+            throw std::runtime_error("handle generation is invalid");
+        }
+        const uint32_t fallbackReason =
+            state.at("fallback_reason").get<uint32_t>();
+        if (fallbackReason >
+            static_cast<uint32_t>(
+                sm3dl::recomp::a32::FallbackReason::MissingBlock)) {
+            throw std::runtime_error("fallback reason is invalid");
+        }
+        const auto& screens = state.at("gsp_screens");
+        if (!screens.is_array() || screens.size() != mGspScreens.size()) {
+            throw std::runtime_error("GSP screen count is invalid");
+        }
+        return true;
+    } catch (const ConciseRestoreError& exception) {
+        if (error != nullptr) {
+            *error = exception.what();
+        }
+        return false;
+    } catch (const std::exception& exception) {
+        if (error != nullptr) {
+            *error = std::string("native CTR host state decode failed: ") +
+                     exception.what();
+        }
+        return false;
+    }
+}
+
 bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                                             NativeA32Process& process,
                                             std::string* error) {
@@ -399,37 +724,6 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
         // recovery (interrupted swap) runs before the files are rebound.
         SaveJournal();
         NativeA32CtrHostServices staged(mConfig);
-        const auto normalizedAbsolute = [](const std::filesystem::path& path) {
-            return std::filesystem::absolute(path).lexically_normal();
-        };
-        const auto pathIsWithin = [&](const std::filesystem::path& root,
-                                      const std::filesystem::path& candidate) {
-            if (root.empty() || candidate.empty()) {
-                return false;
-            }
-            const auto normalizedRoot = normalizedAbsolute(root);
-            const auto normalizedCandidate = normalizedAbsolute(candidate);
-            if (normalizedRoot == normalizedCandidate) {
-                return true;
-            }
-            const auto relative =
-                normalizedCandidate.lexically_relative(normalizedRoot);
-            return !relative.empty() && !relative.is_absolute() &&
-                   *relative.begin() != "..";
-        };
-        const auto validFilePath = [&](const std::filesystem::path& path) {
-            if (path.empty()) {
-                return true;
-            }
-            // Extdata (<save parent>/extdata) as well: with an extdata
-            // file open (Play Coins) the restore failed.
-            return (!mConfig.RomFsImagePath.empty() &&
-                    normalizedAbsolute(path) ==
-                        normalizedAbsolute(mConfig.RomFsImagePath)) ||
-                   pathIsWithin(mConfig.SaveDataDirectory, path) ||
-                   (!mConfig.SaveDataDirectory.empty() &&
-                    pathIsWithin(CtrExtDataBaseDirectory(mConfig.SaveDataDirectory), path));
-        };
         std::vector<std::shared_ptr<KernelObject>> objects;
         const auto& encodedObjects = state.at("kernel_objects");
         objects.reserve(encodedObjects.size());
@@ -519,7 +813,7 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
             }
             if (mConfig.Filesystem == nullptr && !systemArchive && !exeFsSection &&
                 !(isRomFsFile && mConfig.RomFsOverride != nullptr) &&
-                !validFilePath(object->FilePath)) {
+                !IsValidCtrKernelFilePath(mConfig, object->FilePath)) {
                 throw std::runtime_error(
                     "kernel object file path is incompatible");
             }
@@ -529,33 +823,11 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
             object->FileClosed = encoded.value("file_closed", false);
             object->SaveJournalWriter = encoded.value("save_journal_writer", uint64_t{0});
             object->FilePriority = encoded.value("file_priority", uint32_t{0});
-            bool bindRomFsOverride = false;
+            std::shared_ptr<NativeA32CtrFile> romFsOverrideBackend;
             if (isRomFsFile) {
-                if (mConfig.RomFsOverride != nullptr &&
-                    object->FileOffset == 0U &&
-                    object->FileSize == mConfig.RomFsOverride->Size()) {
-                    bindRomFsOverride = true;
-                } else if (object->FileOffset == mConfig.RomFsImageOffset &&
-                           object->FileSize == mConfig.RomFsImageSize &&
-                           (mConfig.Filesystem != nullptr ||
-                            !mConfig.RomFsImagePath.empty())) {
-                    // Pre-override savestates (for example from an earlier
-                    // version before built-in virtual RomFS overlays existed)
-                    // cache the base RomFS metadata table in guest RAM. Bind
-                    // their restored file handle to the unmodified base RomFS
-                    // so existing savestates continue to load cleanly.
-                    bindRomFsOverride = false;
-                    object->FilePath =
-                        mConfig.Filesystem != nullptr
-                            ? std::filesystem::path(mConfig.RomFsContentPath)
-                            : mConfig.RomFsImagePath;
-                } else if (mConfig.RomFsOverride != nullptr) {
-                    throw std::runtime_error(
-                        "restored RomFS override view is incompatible");
-                } else {
-                    throw std::runtime_error(
-                        "restored RomFS service view is incompatible");
-                }
+                romFsOverrideBackend = ResolveRestoredRomFsBinding(
+                    mConfig, object->FileOffset, object->FileSize,
+                    object->FilePath);
             }
             if (exeFsSection) {
                 if (object->FileOffset != 0U || object->FileSize != exeFsSection->size()) {
@@ -573,15 +845,15 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                     object->FileBackend =
                         std::make_shared<NativeA32CtrMemoryFile>(systemArchive->RomFs);
                 }
-            } else if (isRomFsFile && bindRomFsOverride) {
-                const uint64_t overrideSize = mConfig.RomFsOverride->Size();
+            } else if (isRomFsFile && romFsOverrideBackend != nullptr) {
+                const uint64_t overrideSize = romFsOverrideBackend->Size();
                 if (object->FileOffset > overrideSize ||
                     object->FileSize > overrideSize - object->FileOffset) {
                     throw std::runtime_error(
                         "restored RomFS range exceeds its layered backing file");
                 }
                 if (!object->FileClosed) {
-                    object->FileBackend = mConfig.RomFsOverride;
+                    object->FileBackend = std::move(romFsOverrideBackend);
                 }
             } else if (!object->FileClosed && mConfig.Filesystem != nullptr && (isRomFsFile || isSaveFile)) {
                 uint32_t openFlags = 0U;
@@ -699,26 +971,7 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                 archive.Root = RebindCtrSavePath(mConfig.SaveDataDirectory, base,
                                                  encoded.at("root").get<std::string>());
             }
-            const auto expectedRoot = mConfig.Filesystem != nullptr
-                                          ? std::filesystem::path("save")
-                                          : mConfig.SaveDataDirectory;
-            // Extdata (folder backend): root <extdata>/<media>/<high id>/<low id>.
-            const auto extDataRelative =
-                archive.Root.lexically_normal().lexically_relative(
-                    CtrExtDataBaseDirectory(mConfig.SaveDataDirectory));
-            const bool extDataRoot =
-                IsCtrExtDataArchiveId(archive.Id) && mConfig.Filesystem == nullptr &&
-                !mConfig.SaveDataDirectory.empty() &&
-                std::distance(extDataRelative.begin(), extDataRelative.end()) == 3 &&
-                std::none_of(extDataRelative.begin(), extDataRelative.end(),
-                             [](const auto& part) { return part == ".." || part == "."; });
-            // SelfNCCH has no root on the host.
-            const bool selfNcch =
-                archive.Id == kFsSelfNcchArchiveId && archive.Root.empty();
-            if (!extDataRoot && !selfNcch && archive.Root.lexically_normal() !=
-                expectedRoot.lexically_normal()) {
-                throw std::runtime_error("archive root is incompatible");
-            }
+            ValidateRestoredArchiveRoot(mConfig, archive.Id, archive.Root);
             staged.mArchives.push_back(std::move(archive));
         }
         staged.mNextSlot = state.at("next_slot").get<uint16_t>();
@@ -1018,6 +1271,11 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
         staged.mPendingMiiSelectorRequest = {};
         *this = std::move(staged);
         return true;
+    } catch (const ConciseRestoreError& exception) {
+        if (error != nullptr) {
+            *error = exception.what();
+        }
+        return false;
     } catch (const std::exception& exception) {
         if (error != nullptr) {
             *error = std::string("native CTR host state decode failed: ") +

@@ -160,6 +160,12 @@ bool NativeA32CtrHostServices::FinishGspCommandPacket(
                 memory, static_cast<uint8_t>(
                             Sm3dlPicaInterruptId::Ppf));
         }
+    } else if (submitted &&
+               (packet.Control & 0xFFU) ==
+                   static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy) &&
+               submissionResult.DisplayTransferDeferredToGpu &&
+               mConfig.OnDeferredRawTextureCopy) {
+        submitted = mConfig.OnDeferredRawTextureCopy(&picaError);
     }
     if (submitted) {
         if (!inlineInterrupts.empty()) {

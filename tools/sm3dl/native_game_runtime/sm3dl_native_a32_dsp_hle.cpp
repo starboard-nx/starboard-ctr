@@ -666,11 +666,12 @@ bool NativeA32DspHle::RestoreState(const nlohmann::json& state,
         for (size_t index = 0; index < regions.size(); ++index) {
             const auto& encoded = regions[index];
             const auto& expected = mImpl->PhysicalRegions[index];
+            const size_t encodedSize = encoded.at("size").get<size_t>();
             if (encoded.at("physical_address").get<uint32_t>() !=
                     expected.PhysicalAddress ||
                 encoded.at("virtual_address").get<uint32_t>() !=
                     expected.VirtualAddress ||
-                encoded.at("size").get<size_t>() != expected.Size) {
+                encodedSize == 0U || encodedSize > expected.Size) {
                 SetError(error,
                          "native DSP HLE physical-memory layout mismatch");
                 return false;

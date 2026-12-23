@@ -510,6 +510,160 @@ void TestNativeYaz0DiscoveryAndExecution() {
         Require(static_cast<int32_t>(st.R[0]) == -2,
                 "streamDecomp with >32 trailing bytes and forceDestSize==0 must return -2");
     }
+
+    // 6. Comprehensive fast-loop + backref edge cases:
+    //    - dist=1 (len 3..31 inline/wild-copy and 32..273 memset)
+    //    - overlapping dist=2..7 (len 3..273)
+    //    - dist=8, 9, 15, 16, 17, 64, 4096 (len 3..273)
+    //    - unaligned src/dst offsets (+1, +3, +5, +7)
+    //    - streaming chunk splits at every boundary 1..32 bytes + 128 + 4096
+    //    - both directDst and overlapping-region scratch fallback paths.
+    {
+        std::vector<uint8_t> edgeRaw;
+        std::vector<uint8_t> edgeYaz0;
+        edgeYaz0.insert(edgeYaz0.end(), {'Y', 'a', 'z', '0', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+
+        // Deterministic synthetic Yaz0 encoder with explicit backref control.
+        std::vector<std::pair<bool, std::pair<uint32_t, uint32_t>>> ops;
+        auto pushLit = [&](uint8_t b) {
+            ops.push_back({true, {b, 0U}});
+            edgeRaw.push_back(b);
+        };
+        auto pushRef = [&](uint32_t dist, uint32_t len) {
+            ops.push_back({false, {dist, len}});
+            for (uint32_t i = 0U; i < len; ++i) {
+                edgeRaw.push_back(edgeRaw[edgeRaw.size() - dist]);
+            }
+        };
+
+        // Seed 4096 pseudo-random bytes so all distances 1..4096 are valid.
+        for (uint32_t i = 0U; i < 4096U; ++i) {
+            pushLit(static_cast<uint8_t>((i * 73U + (i >> 3U) * 19U + 7U) & 0xFFU));
+        }
+        // Exercise dist=1..17 and far distances across lengths 3..273.
+        for (uint32_t dist : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 15U, 16U, 17U, 64U, 4096U}) {
+            for (uint32_t len : {3U, 4U, 7U, 8U, 9U, 15U, 16U, 17U, 18U, 31U, 32U, 33U, 65U, 273U}) {
+                pushRef(dist, len);
+                pushLit(static_cast<uint8_t>((dist * 13U + len) & 0xFFU));
+            }
+        }
+        // Finish with exact tail lengths right near the end of the output buffer.
+        pushRef(1U, 7U);
+        pushRef(3U, 11U);
+        pushRef(8U, 9U);
+        pushRef(12U, 5U);
+        pushLit(0xAAU);
+
+        // Emit Yaz0 stream groups from ops.
+        for (size_t idx = 0U; idx < ops.size();) {
+            const size_t flagIdx = edgeYaz0.size();
+            edgeYaz0.push_back(0U);
+            uint8_t flag = 0U;
+            for (int bit = 7; bit >= 0 && idx < ops.size(); --bit, ++idx) {
+                if (ops[idx].first) {
+                    flag |= static_cast<uint8_t>(1U << bit);
+                    edgeYaz0.push_back(static_cast<uint8_t>(ops[idx].second.first));
+                } else {
+                    const uint32_t distMinus1 = ops[idx].second.first - 1U;
+                    const uint32_t len = ops[idx].second.second;
+                    if (len >= 18U) {
+                        edgeYaz0.push_back(static_cast<uint8_t>((distMinus1 >> 8U) & 0x0FU));
+                        edgeYaz0.push_back(static_cast<uint8_t>(distMinus1 & 0xFFU));
+                        edgeYaz0.push_back(static_cast<uint8_t>(len - 18U));
+                    } else {
+                        const uint8_t hi = static_cast<uint8_t>(len - 2U);
+                        edgeYaz0.push_back(static_cast<uint8_t>((hi << 4U) | ((distMinus1 >> 8U) & 0x0FU)));
+                        edgeYaz0.push_back(static_cast<uint8_t>(distMinus1 & 0xFFU));
+                    }
+                }
+            }
+            edgeYaz0[flagIdx] = flag;
+        }
+        const uint32_t edgeSize = static_cast<uint32_t>(edgeRaw.size());
+        edgeYaz0[4] = static_cast<uint8_t>((edgeSize >> 24U) & 0xFFU);
+        edgeYaz0[5] = static_cast<uint8_t>((edgeSize >> 16U) & 0xFFU);
+        edgeYaz0[6] = static_cast<uint8_t>((edgeSize >> 8U) & 0xFFU);
+        edgeYaz0[7] = static_cast<uint8_t>(edgeSize & 0xFFU);
+
+        constexpr uint32_t kEdgeSrcBase = 0x09000000U;
+        constexpr uint32_t kEdgeDstBase = 0x09040000U;
+        Require(mem.MapRegion({"yaz0_edge", kEdgeSrcBase, 0xA0000U, true, false, {}}, &err), err.c_str());
+
+        std::vector<uint8_t> edgeActual(edgeRaw.size(), 0U);
+        for (const uint32_t alignOff : {0U, 1U, 3U, 5U, 7U}) {
+            const uint32_t sAddr = kEdgeSrcBase + alignOff;
+            const uint32_t dAddr = kEdgeDstBase + ((alignOff * 3U) & 7U);
+            Require(mem.WriteBytes(sAddr, edgeYaz0), "write unaligned edge Yaz0");
+            Require(mem.Fill(dAddr, edgeRaw.size() + 16U, 0xCDU), "fill edge dst");
+            st.R[0] = dAddr;
+            st.R[1] = sAddr;
+            st.R[14] = 0x00492F88U;
+            flow = sm3dl_native_yaz0_decomp_fast_c(&ctx, &st);
+            Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned &&
+                        st.R[0] == edgeRaw.size(),
+                    "edge ExecuteCtrYaz0Decomp failed");
+            Require(mem.ReadBytes(dAddr, edgeActual) && edgeActual == edgeRaw,
+                    "edge ExecuteCtrYaz0Decomp bit-for-bit mismatch");
+            // Verify guard bytes past decompSize were never overwritten by wild-copy.
+            std::array<uint8_t, 16U> guardTail{};
+            Require(mem.ReadBytes(dAddr + static_cast<uint32_t>(edgeRaw.size()), guardTail) &&
+                        std::all_of(guardTail.begin(), guardTail.end(),
+                                    [](uint8_t b) { return b == 0xCDU; }),
+                    "edge ExecuteCtrYaz0Decomp overwrote past decompSize");
+        }
+
+        // Streaming chunk splits at every boundary 1..32 + 128 + 4096 (directDst path).
+        Require(mem.WriteBytes(kEdgeSrcBase, edgeYaz0), "write stream edge Yaz0");
+        std::vector<size_t> chunkSizes;
+        for (size_t c = 1U; c <= 32U; ++c) chunkSizes.push_back(c);
+        chunkSizes.push_back(128U);
+        chunkSizes.push_back(4096U);
+        for (const size_t chunkSize : chunkSizes) {
+            Require(mem.Fill(kEdgeDstBase, edgeRaw.size() + 16U, 0xEEU), "clear stream edge dst");
+            initCtx(kEdgeDstBase, 0);
+            size_t off = 0U;
+            int32_t lastRet = -999;
+            while (off < edgeYaz0.size()) {
+                const size_t n = std::min(chunkSize, edgeYaz0.size() - off);
+                st.R[0] = kCtxBase;
+                st.R[1] = kEdgeSrcBase + static_cast<uint32_t>(off);
+                st.R[2] = static_cast<uint32_t>(n);
+                st.R[14] = 0x001E1648U;
+                flow = sm3dl_native_yaz0_stream_fast_c(&ctx, &st);
+                Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned,
+                        "edge streamDecomp flow mismatch");
+                lastRet = static_cast<int32_t>(st.R[0]);
+                off += n;
+            }
+            Require(lastRet == 0, "edge streamDecomp did not finish with 0 remaining");
+            Require(mem.ReadBytes(kEdgeDstBase, edgeActual) && edgeActual == edgeRaw,
+                    "edge streamDecomp output mismatch");
+            std::array<uint8_t, 16U> guardTail{};
+            Require(mem.ReadBytes(kEdgeDstBase + static_cast<uint32_t>(edgeRaw.size()), guardTail) &&
+                        std::all_of(guardTail.begin(), guardTail.end(),
+                                    [](uint8_t b) { return b == 0xEEU; }),
+                    "edge streamDecomp overwrote past decompSize");
+        }
+
+        // Overlapping src/dst region forces the outBuf scratch path in ExecuteCtrYaz0StreamDecomp.
+        {
+            const uint32_t overlapDst = kEdgeDstBase;
+            const uint32_t overlapSrc = overlapDst + static_cast<uint32_t>(edgeRaw.size()) -
+                                        static_cast<uint32_t>(edgeYaz0.size());
+            Require(mem.Fill(overlapDst, edgeRaw.size() + 16U, 0xDDU), "clear overlap dst");
+            Require(mem.WriteBytes(overlapSrc, edgeYaz0), "write overlap src");
+            initCtx(overlapDst, 0);
+            st.R[0] = kCtxBase;
+            st.R[1] = overlapSrc;
+            st.R[2] = static_cast<uint32_t>(edgeYaz0.size());
+            st.R[14] = 0x001E1648U;
+            flow = sm3dl_native_yaz0_stream_fast_c(&ctx, &st);
+            Require(flow.Kind == Sm3dlNativeGame::Sm3dlWholeAotFlowKind::Returned && st.R[0] == 0U,
+                    "overlap streamDecomp scratch path failed");
+            Require(mem.ReadBytes(overlapDst, edgeActual) && edgeActual == edgeRaw,
+                    "overlap streamDecomp scratch path output mismatch");
+        }
+    }
 }
 
 void TestNativeFastLibcDiscoveryAndExecution() {

@@ -2140,6 +2140,9 @@ bool LoadNativeA32StateStreaming(
                  "savestate stream size does not match memory region metadata");
         return false;
     }
+    if (!host.ValidateSavestateCompatibility(document.at("ctr_host"), error)) {
+        return false;
+    }
     const double decodeSeconds = SecondsSince(decodeStarted);
 
     // Pass 2 (Commit - ~1.5 MiB extra RAM, zero full-RAM duplicate).
@@ -2415,22 +2418,50 @@ bool LoadNativeA32StateFastStreaming(
                                       omittedReadOnly, readOnlyHashes, error)) {
         return false;
     }
+    if (!host.ValidateSavestateCompatibility(document.at("ctr_host"), error)) {
+        return false;
+    }
     const double decodeSeconds = SecondsSince(decodeStarted);
 
-    // Pass 2: Single-pass direct sparse RAM restore into process.Memory().
-    // Pass 1 already validated metadata, XXH64 checksums, subsystem sections,
-    // and read-only region hashes, so skip constructing four throwaway JSON
-    // rollback snapshots (~250-350 ms saved on Switch).
+    // Pass 2: Restore independent subsystems (PICA frontend and DSP HLE)
+    // before invoking BeforeRestore or touching live guest RAM so any
+    // frontend/DSP incompatibility rolls back cleanly without corrupting
+    // process.Memory() or on-disk savedata.
+    const auto restoreStarted = std::chrono::steady_clock::now();
+    HangWatch::Advance();
+    const auto rollbackFrontend = picaFrontend.CaptureState();
+    const auto rollbackDsp = dspHle.CaptureState(/*binaryCurrentBuffer=*/true);
+    if (!picaFrontend.RestoreState(document.at("pica_frontend"), error)) {
+        std::string ignored;
+        picaFrontend.RestoreState(rollbackFrontend, &ignored);
+        return false;
+    }
+    document.erase("pica_frontend");
+    if (!dspHle.RestoreState(document.at("dsp_hle"), error)) {
+        std::string ignored;
+        picaFrontend.RestoreState(rollbackFrontend, &ignored);
+        dspHle.RestoreState(rollbackDsp, &ignored);
+        return false;
+    }
+    document.erase("dsp_hle");
+    HangWatch::Advance();
+
+    const auto rollbackSubsystems = [&]() {
+        std::string ignored;
+        picaFrontend.RestoreState(rollbackFrontend, &ignored);
+        dspHle.RestoreState(rollbackDsp, &ignored);
+    };
+
     if (hooks != nullptr && hooks->BeforeRestore) {
         HangWatch::Advance();
         if (!hooks->BeforeRestore(restoredRuntime, error)) {
+            rollbackSubsystems();
             return false;
         }
     }
 
-    const auto restoreStarted = std::chrono::steady_clock::now();
-    HangWatch::Advance();
     if (!process.Memory().PrepareInPlaceRestore(memoryRegions, error)) {
+        rollbackSubsystems();
         return false;
     }
     if (const size_t resetErr =
@@ -2438,6 +2469,7 @@ bool LoadNativeA32StateFastStreaming(
         ZSTD_isError(resetErr) != 0U) {
         SetError(error, std::string("savestate decompression reset failed: ") +
                             ZSTD_getErrorName(resetErr));
+        rollbackSubsystems();
         return false;
     }
 
@@ -2459,37 +2491,33 @@ bool LoadNativeA32StateFastStreaming(
     std::vector<uint8_t>{}.swap(outStorage);
     dctx.reset();
     if (!ramOk) {
+        rollbackSubsystems();
         return false;
     }
 
     HangWatch::Advance();
     if (!process.Memory().FinishInPlaceRestore(writeGeneration, error) ||
         !process.RestoreStateWithoutMemory(document.at("process"), error)) {
+        rollbackSubsystems();
         return false;
     }
     document.erase("process");
     HangWatch::Advance();
-    if (!picaFrontend.RestoreState(document.at("pica_frontend"), error)) {
-        return false;
-    }
-    document.erase("pica_frontend");
-    if (!dspHle.RestoreState(document.at("dsp_hle"), error)) {
-        return false;
-    }
-    document.erase("dsp_hle");
-    HangWatch::Advance();
     if (!host.RestoreState(document.at("ctr_host"), process, error)) {
+        rollbackSubsystems();
         return false;
     }
     document.erase("ctr_host");
     HangWatch::Advance();
     if (!submissionQueue.RestoreState(document.at("pica_submission"), error)) {
+        rollbackSubsystems();
         return false;
     }
     document = nlohmann::json();
     HangWatch::Advance();
     if (hooks != nullptr && hooks->AfterRestore &&
         !hooks->AfterRestore(restoredRuntime, error)) {
+        rollbackSubsystems();
         return false;
     }
     runtime = std::move(restoredRuntime);
@@ -2597,18 +2625,48 @@ bool LoadNativeA32StateFromRawSnapshot(
                                       omittedReadOnly, readOnlyHashes, error)) {
         return false;
     }
+    if (!host.ValidateSavestateCompatibility(document.at("ctr_host"), error)) {
+        return false;
+    }
     const double decodeSeconds = SecondsSince(decodeStarted);
+
+    // Restore independent subsystems (PICA frontend and DSP HLE) before
+    // invoking BeforeRestore or touching live guest RAM so any frontend/DSP
+    // incompatibility rolls back cleanly without corrupting process.Memory()
+    // or on-disk savedata.
+    const auto restoreStarted = std::chrono::steady_clock::now();
+    HangWatch::Advance();
+    const auto rollbackFrontend = picaFrontend.CaptureState();
+    const auto rollbackDsp = dspHle.CaptureState(/*binaryCurrentBuffer=*/true);
+    if (!picaFrontend.RestoreState(document.at("pica_frontend"), error)) {
+        std::string ignored;
+        picaFrontend.RestoreState(rollbackFrontend, &ignored);
+        return false;
+    }
+    if (!dspHle.RestoreState(document.at("dsp_hle"), error)) {
+        std::string ignored;
+        picaFrontend.RestoreState(rollbackFrontend, &ignored);
+        dspHle.RestoreState(rollbackDsp, &ignored);
+        return false;
+    }
+    HangWatch::Advance();
+
+    const auto rollbackSubsystems = [&]() {
+        std::string ignored;
+        picaFrontend.RestoreState(rollbackFrontend, &ignored);
+        dspHle.RestoreState(rollbackDsp, &ignored);
+    };
 
     if (hooks != nullptr && hooks->BeforeRestore) {
         HangWatch::Advance();
         if (!hooks->BeforeRestore(restoredRuntime, error)) {
+            rollbackSubsystems();
             return false;
         }
     }
 
-    const auto restoreStarted = std::chrono::steady_clock::now();
-    HangWatch::Advance();
     if (!process.Memory().PrepareInPlaceRestore(memoryRegions, error)) {
+        rollbackSubsystems();
         return false;
     }
     const size_t pageSize = kStateV4PageSize;
@@ -2621,6 +2679,7 @@ bool LoadNativeA32StateFromRawSnapshot(
         const size_t expectedBitsetBytes = (pageCount + 7U) / 8U;
         if (regSnap.Bitset.size() != expectedBitsetBytes) {
             SetError(error, "cached savestate bitset size mismatch");
+            rollbackSubsystems();
             return false;
         }
         size_t srcCursor = 0U;
@@ -2646,11 +2705,13 @@ bool LoadNativeA32StateFromRawSnapshot(
             if (!isNonZero) {
                 if (!process.Memory().ZeroInPlaceRestoreSlice(
                         r, regionOffset, runBytes, error)) {
+                    rollbackSubsystems();
                     return false;
                 }
             } else {
                 if (runBytes > regSnap.NonZeroPageBytes.size() - srcCursor) {
                     SetError(error, "cached savestate page data truncated");
+                    rollbackSubsystems();
                     return false;
                 }
                 if (!process.Memory().WriteInPlaceRestoreSlice(
@@ -2659,6 +2720,7 @@ bool LoadNativeA32StateFromRawSnapshot(
                             regSnap.NonZeroPageBytes.data() + srcCursor,
                             runBytes),
                         error)) {
+                    rollbackSubsystems();
                     return false;
                 }
                 srcCursor += runBytes;
@@ -2666,6 +2728,7 @@ bool LoadNativeA32StateFromRawSnapshot(
         }
         if (srcCursor != regSnap.NonZeroPageBytes.size()) {
             SetError(error, "cached savestate page data length mismatch");
+            rollbackSubsystems();
             return false;
         }
     }
@@ -2673,26 +2736,23 @@ bool LoadNativeA32StateFromRawSnapshot(
     HangWatch::Advance();
     if (!process.Memory().FinishInPlaceRestore(writeGeneration, error) ||
         !process.RestoreStateWithoutMemory(document.at("process"), error)) {
-        return false;
-    }
-    HangWatch::Advance();
-    if (!picaFrontend.RestoreState(document.at("pica_frontend"), error)) {
-        return false;
-    }
-    if (!dspHle.RestoreState(document.at("dsp_hle"), error)) {
+        rollbackSubsystems();
         return false;
     }
     HangWatch::Advance();
     if (!host.RestoreState(document.at("ctr_host"), process, error)) {
+        rollbackSubsystems();
         return false;
     }
     HangWatch::Advance();
     if (!submissionQueue.RestoreState(document.at("pica_submission"), error)) {
+        rollbackSubsystems();
         return false;
     }
     HangWatch::Advance();
     if (hooks != nullptr && hooks->AfterRestore &&
         !hooks->AfterRestore(restoredRuntime, error)) {
+        rollbackSubsystems();
         return false;
     }
     runtime = std::move(restoredRuntime);
@@ -2855,6 +2915,9 @@ bool LoadNativeA32State(
         }
 
         if (!ValidateSavestateDocumentSections(document, error)) {
+            return false;
+        }
+        if (!host.ValidateSavestateCompatibility(document.at("ctr_host"), error)) {
             return false;
         }
         if (hooks != nullptr && hooks->BeforeRestore) {

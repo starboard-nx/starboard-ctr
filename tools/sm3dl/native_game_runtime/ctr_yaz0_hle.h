@@ -125,17 +125,41 @@ inline size_t ContiguousReadableLookback(const NativeA32Memory& memory,
     return std::min(avail, clampedMax);
 }
 
-inline void CopyOverlapBackref(uint8_t* dst, uint32_t dist, uint32_t count) noexcept {
+inline void CopyOverlapBackref(uint8_t* dst, uint32_t dist, uint32_t count,
+                               size_t dstSpace = 0U) noexcept {
     if (dist == 1U) {
-        std::memset(dst, dst[-1], count);
-    } else if (dist >= count) {
-        std::memcpy(dst, dst - dist, count);
-    } else {
+        const uint8_t v = dst[-1];
+        if (count >= 32U) {
+            std::memset(dst, v, count);
+        } else if (dstSpace >= static_cast<size_t>(count) + 8U) {
+            const uint64_t fill = static_cast<uint64_t>(v) * 0x0101010101010101ULL;
+            for (uint32_t off = 0U; off < count; off += 8U) {
+                std::memcpy(dst + off, &fill, sizeof(fill));
+            }
+        } else {
+            for (uint32_t i = 0U; i < count; ++i) {
+                dst[i] = v;
+            }
+        }
+        return;
+    }
+    if (dist >= 8U && dstSpace >= static_cast<size_t>(count) + 8U) {
+        const uint8_t* src = dst - dist;
+        for (uint32_t off = 0U; off < count; off += 8U) {
+            uint64_t chunk = 0U;
+            std::memcpy(&chunk, src + off, sizeof(chunk));
+            std::memcpy(dst + off, &chunk, sizeof(chunk));
+        }
+        return;
+    }
+    if (count <= 16U || dist < count) {
         const uint8_t* src = dst - dist;
         for (uint32_t i = 0U; i < count; ++i) {
             dst[i] = src[i];
         }
+        return;
     }
+    std::memcpy(dst, dst - dist, count);
 }
 
 inline bool FindFirstUnwritableAddress(NativeA32Memory& memory,
@@ -379,9 +403,18 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
     // Fast contiguous scratch path for normal archives (<= 32 MiB) where src and dst
     // do not overlap; falls back to exact byte-by-byte guest memory accesses otherwise.
     constexpr uint32_t kMaxFastScratchBytes = 32U * 1024U * 1024U;
-    const size_t maxSrcProbe =
+    size_t maxSrcProbe =
         std::min<size_t>(static_cast<size_t>(decompSize) + (static_cast<size_t>(decompSize) >> 3U) + 64U,
                          static_cast<size_t>(40U * 1024U * 1024U));
+    // sead::ExpHeap commonly places dstBuf right after srcBuf in guest RAM;
+    // clamp the speculative upper probe before dstAddr so an over-wide probe
+    // does not falsely flag src/dst overlap and force a 5+ MiB scratch copy.
+    if (dstAddr > dataStart) {
+        const size_t distToDst = static_cast<size_t>(dstAddr - dataStart);
+        if (distToDst < maxSrcProbe) {
+            maxSrcProbe = distToDst;
+        }
+    }
     const size_t srcContig = detail::ContiguousReadableBytes(memory, dataStart, maxSrcProbe);
     const std::span<const uint8_t> srcView =
         srcContig > 0U ? memory.SynchronousReadView(dataStart, srcContig) : std::span<const uint8_t>{};
@@ -427,11 +460,82 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
             return true;
         };
 
+        // Unchecked 8-flag group fast inner loop: 1 flag byte + at most 8*3=24
+        // source bytes produce at most 8*273=2184 destination bytes (+8 wild-copy
+        // slack = 2192), so zero per-item bounds checks are required until near
+        // the end of the source view or destination buffer.
+        constexpr size_t kFastGroupMaxSrcBytes = 25U;
+        constexpr uint32_t kFastGroupMaxDstBytes = 8U * 273U + 8U;
+        while (srcPos <= srcSize && (srcSize - srcPos) >= kFastGroupMaxSrcBytes &&
+               (decompSize - outPos) >= kFastGroupMaxDstBytes) {
+            const uint8_t grpFlags = srcPtr[srcPos++];
+            if (grpFlags == 0xFFU) {
+                std::memcpy(outData + outPos, srcPtr + srcPos, 8U);
+                srcPos += 8U;
+                outPos += 8U;
+                continue;
+            }
+            for (uint32_t bit = 0x80U; bit != 0U; bit >>= 1U) {
+                if ((grpFlags & bit) != 0U) {
+                    outData[outPos++] = srcPtr[srcPos++];
+                } else {
+                    const uint8_t b0 = srcPtr[srcPos];
+                    const uint8_t b1 = srcPtr[srcPos + 1U];
+                    srcPos += 2U;
+                    const uint32_t dist =
+                        ((static_cast<uint32_t>(b0 & 0x0FU) << 8U) | b1) + 1U;
+                    uint32_t len = static_cast<uint32_t>(b0 >> 4U);
+                    if (len == 0U) {
+                        len = static_cast<uint32_t>(srcPtr[srcPos++]) + 18U;
+                    } else {
+                        len += 2U;
+                    }
+                    if (dist <= outPos) [[likely]] {
+                        detail::CopyOverlapBackref(outData + outPos, dist, len,
+                                                   decompSize - outPos);
+                        outPos += len;
+                    } else {
+                        for (uint32_t k = 0U; k < len; ++k) {
+                            uint8_t v = 0U;
+                            if (dist <= outPos) {
+                                v = outData[outPos - dist];
+                            } else if (!memory.ReadFast<uint8_t>(dstAddr + outPos - dist, &v,
+                                                                 &outFaultAddress)) {
+                                return finishFault();
+                            }
+                            outData[outPos++] = v;
+                        }
+                    }
+                }
+            }
+        }
+
         while (outPos < decompSize) {
             mask >>= 1U;
             if (mask == 0U) {
+                // Fast path for literal-only Yaz0 groups (flags == 0xFF, including
+                // store-mode virtual SZS archives): bulk-copy 8 literal bytes per
+                // group instead of running 8 bit-test iterations + lambda calls.
+                while (srcPos + 9U <= srcSize && outPos + 8U <= decompSize &&
+                       srcPtr[srcPos] == 0xFFU) {
+                    std::memcpy(outData + outPos, srcPtr + srcPos + 1U, 8U);
+                    srcPos += 9U;
+                    outPos += 8U;
+                }
+                if (outPos >= decompSize) {
+                    break;
+                }
                 if (!readSrcByte(flags)) {
                     return finishFault();
+                }
+                if (flags == 0xFFU) {
+                    const uint32_t chunk = std::min<uint32_t>(8U, decompSize - outPos);
+                    if (srcPos + chunk <= srcSize) [[likely]] {
+                        std::memcpy(outData + outPos, srcPtr + srcPos, chunk);
+                        srcPos += chunk;
+                        outPos += chunk;
+                        continue;
+                    }
                 }
                 mask = 0x80U;
             }
@@ -464,7 +568,7 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
                     len = remaining;
                 }
                 if (dist <= outPos) [[likely]] {
-                    detail::CopyOverlapBackref(outData + outPos, dist, len);
+                    detail::CopyOverlapBackref(outData + outPos, dist, len, remaining);
                     outPos += len;
                 } else {
                     for (uint32_t k = 0U; k < len; ++k) {
@@ -715,7 +819,8 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         size_t outPos = 0U;
         const auto emitDirectBackref = [&](uint32_t dist, uint32_t count) noexcept -> bool {
             if (dist <= outPos + directLookback) [[likely]] {
-                detail::CopyOverlapBackref(outData + outPos, dist, count);
+                detail::CopyOverlapBackref(outData + outPos, dist, count,
+                                           static_cast<size_t>(destCount));
                 outPos += count;
                 return true;
             }
@@ -735,7 +840,70 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
             return true;
         };
 
+        constexpr uint32_t kStreamFastGroupMaxSrc = 25U;
+        constexpr int32_t kStreamFastGroupMaxDst = 8 * 273 + 8;
         while (remSrc > 0U && destCount > 0) {
+            if (step == 0U && flagMask == 0U &&
+                remSrc >= kStreamFastGroupMaxSrc && destCount >= kStreamFastGroupMaxDst) {
+                size_t s = srcIdx;
+                uint32_t rSrc = remSrc;
+                int32_t dCnt = destCount;
+                size_t oPos = outPos;
+                uint8_t lastFlags = flags;
+                while (rSrc >= kStreamFastGroupMaxSrc && dCnt >= kStreamFastGroupMaxDst) {
+                    const uint8_t grpFlags = srcPtr[s++];
+                    --rSrc;
+                    lastFlags = grpFlags;
+                    if (grpFlags == 0xFFU) {
+                        std::memcpy(outData + oPos, srcPtr + s, 8U);
+                        oPos += 8U;
+                        s += 8U;
+                        rSrc -= 8U;
+                        dCnt -= 8;
+                        continue;
+                    }
+                    for (uint32_t bit = 0x80U; bit != 0U; bit >>= 1U) {
+                        if ((grpFlags & bit) != 0U) {
+                            outData[oPos++] = srcPtr[s++];
+                            --rSrc;
+                            --dCnt;
+                        } else {
+                            const uint8_t b0 = srcPtr[s];
+                            const uint8_t b1 = srcPtr[s + 1U];
+                            s += 2U;
+                            rSrc -= 2U;
+                            const uint32_t dist =
+                                ((static_cast<uint32_t>(b0 & 0x0FU) << 8U) | b1) + 1U;
+                            uint32_t len = static_cast<uint32_t>(b0 >> 4U);
+                            if (len == 0U) {
+                                len = static_cast<uint32_t>(srcPtr[s++]) + 18U;
+                                --rSrc;
+                            } else {
+                                len += 2U;
+                            }
+                            if (dist <= oPos + directLookback) [[likely]] {
+                                detail::CopyOverlapBackref(outData + oPos, dist, len,
+                                                           static_cast<size_t>(dCnt));
+                                oPos += len;
+                            } else {
+                                outPos = oPos;
+                                destCount = dCnt;
+                                if (!emitDirectBackref(dist, len)) {
+                                    return false;
+                                }
+                                oPos = outPos;
+                            }
+                            dCnt -= static_cast<int32_t>(len);
+                        }
+                    }
+                }
+                srcIdx = s;
+                remSrc = rSrc;
+                destCount = dCnt;
+                outPos = oPos;
+                flags = lastFlags;
+                continue;
+            }
             if (step == 2U) {
                 const uint8_t b = srcPtr[srcIdx++];
                 --remSrc;
@@ -872,7 +1040,7 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         ensureOutSpace(count);
         uint8_t* const outData = outBuf.data();
         if (dist <= outPos) [[likely]] {
-            detail::CopyOverlapBackref(outData + outPos, dist, count);
+            detail::CopyOverlapBackref(outData + outPos, dist, count, outBuf.size() - outPos);
             outPos += count;
             return true;
         }
@@ -891,7 +1059,57 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         return true;
     };
 
+    constexpr uint32_t kScratchFastGroupMaxSrc = 25U;
+    constexpr int32_t kScratchFastGroupMaxDst = 8 * 273 + 8;
     while (remSrc > 0U && destCount > 0) {
+        if (step == 0U && flagMask == 0U &&
+            remSrc >= kScratchFastGroupMaxSrc && destCount >= kScratchFastGroupMaxDst) {
+            while (remSrc >= kScratchFastGroupMaxSrc && destCount >= kScratchFastGroupMaxDst) {
+                ensureOutSpace(static_cast<size_t>(kScratchFastGroupMaxDst));
+                uint8_t* const outData = outBuf.data();
+                const uint8_t grpFlags = srcPtr[srcIdx++];
+                --remSrc;
+                flags = grpFlags;
+                if (grpFlags == 0xFFU) {
+                    std::memcpy(outData + outPos, srcPtr + srcIdx, 8U);
+                    outPos += 8U;
+                    srcIdx += 8U;
+                    remSrc -= 8U;
+                    destCount -= 8;
+                    continue;
+                }
+                for (uint32_t bit = 0x80U; bit != 0U; bit >>= 1U) {
+                    if ((grpFlags & bit) != 0U) {
+                        outData[outPos++] = srcPtr[srcIdx++];
+                        --remSrc;
+                        --destCount;
+                    } else {
+                        const uint8_t b0 = srcPtr[srcIdx];
+                        const uint8_t b1 = srcPtr[srcIdx + 1U];
+                        srcIdx += 2U;
+                        remSrc -= 2U;
+                        const uint32_t dist =
+                            ((static_cast<uint32_t>(b0 & 0x0FU) << 8U) | b1) + 1U;
+                        uint32_t len = static_cast<uint32_t>(b0 >> 4U);
+                        if (len == 0U) {
+                            len = static_cast<uint32_t>(srcPtr[srcIdx++]) + 18U;
+                            --remSrc;
+                        } else {
+                            len += 2U;
+                        }
+                        if (dist <= outPos) [[likely]] {
+                            detail::CopyOverlapBackref(outData + outPos, dist, len,
+                                                       outBuf.size() - outPos);
+                            outPos += len;
+                        } else if (!emitBackref(dist, len)) {
+                            return false;
+                        }
+                        destCount -= static_cast<int32_t>(len);
+                    }
+                }
+            }
+            continue;
+        }
         if (step == 2U) {
             const uint8_t b = srcPtr[srcIdx++];
             --remSrc;

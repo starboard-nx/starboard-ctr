@@ -631,6 +631,53 @@ NativeA32Memory::RangeWriteGeneration(uint32_t address,
   return generation;
 }
 
+bool NativeA32Memory::ReadRangePageWriteGenerations(
+    uint32_t address, size_t size, std::vector<uint64_t>& pageGenerations,
+    uint64_t& minGenerationOut, uint64_t& maxGenerationOut) const {
+  pageGenerations.clear();
+  minGenerationOut = 0U;
+  maxGenerationOut = 0U;
+  if (!mRangeVersionsValid || !RangeFits(address, size)) [[unlikely]] {
+      return false;
+  }
+  if (FindRegionFast(mRegions, mHotRegions, mPageRegions, address, size,
+                     PageShift, AmbiguousPage) == nullptr ||
+      (!mEscapedWritePointers.empty() && HasEscapedWritePointer(address, size))) {
+      return false;
+  }
+  const size_t firstPage = address >> PageShift;
+  const size_t lastPage = (uint64_t{address} + size - 1U) >> PageShift;
+  const size_t pageCount = lastPage - firstPage + 1U;
+  pageGenerations.resize(pageCount);
+  uint64_t minGen = std::numeric_limits<uint64_t>::max();
+  uint64_t maxGen = 0U;
+  size_t outIndex = 0U;
+  const size_t firstGroup = firstPage >> (FastGroupShift - PageShift);
+  const size_t lastGroup = lastPage >> (FastGroupShift - PageShift);
+  for (size_t groupIndex = firstGroup; groupIndex <= lastGroup; ++groupIndex) {
+      const FastPage* pages = mFastPageGroups[groupIndex].get();
+      if (pages == nullptr) [[unlikely]] {
+          pageGenerations.clear();
+          return false;
+      }
+      const size_t start = groupIndex == firstGroup ? (firstPage & FastGroupPageMask) : 0U;
+      const size_t end = groupIndex == lastGroup ? (lastPage & FastGroupPageMask) : FastGroupPageMask;
+      for (size_t p = start; p <= end; ++p) {
+          const uint64_t w = pages[p].WriteGeneration;
+          if (w == 0U) [[unlikely]] {
+              pageGenerations.clear();
+              return false;
+          }
+          pageGenerations[outIndex++] = w;
+          if (w < minGen) minGen = w;
+          if (w > maxGen) maxGen = w;
+      }
+  }
+  minGenerationOut = minGen;
+  maxGenerationOut = maxGen;
+  return true;
+}
+
 void NativeA32Memory::EnableWriteTraceFingerprint(bool enabled) noexcept {
     const bool changed = mTraceWriteFingerprint != enabled;
     mTraceWriteFingerprint = enabled;

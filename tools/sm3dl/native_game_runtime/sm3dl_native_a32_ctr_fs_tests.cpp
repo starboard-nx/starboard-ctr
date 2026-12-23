@@ -2,6 +2,7 @@
 #include "sm3dl_native_a32_ctr_system_archives.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "ctr_title_profile.h"
+#include "starboard_mii_bridge.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -2775,6 +2776,235 @@ void TestAsyncBufferedSaveCommit() {
     fs::remove_all(root);
 }
 
+void TestExtDataRamCacheAndInvalidation() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "sm3dl_fs_extdata_ram_cache_test";
+    const auto directory = root / "save";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    StarboardCtr::MiiBridge::ResetForTesting();
+    auto makeMii = [](std::string_view name, uint8_t seed) {
+        StarboardCtr::SwitchCharInfoRaw raw{};
+        for (size_t i = 0U; i < raw.CreateId.size(); ++i) {
+            raw.CreateId[i] = static_cast<uint8_t>(seed + i * 5U);
+        }
+        for (size_t i = 0U; i < name.size() && i < 10U; ++i) {
+            raw.Name[i] = static_cast<uint16_t>(static_cast<unsigned char>(name[i]));
+        }
+        StarboardCtr::StarboardMiiEntry entry;
+        entry.DisplayName = std::string(name);
+        entry.SourceTag = "switch";
+        entry.StableId = std::string("id_") + std::string(name);
+        entry.Cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(raw, 0U);
+        entry.SwitchInfo = raw;
+        return entry;
+    };
+    StarboardCtr::MiiBridge::SetEntriesForTesting({makeMii("Alpha", 0x11U), makeMii("Beta", 0x22U)}, 0U);
+
+    auto config = MakeConfig();
+    config.SaveDataDirectory = directory;
+    NativeA32CtrHostServices host(config);
+    const sm3dl::recomp::a32::Registry registry{};
+    NativeA32Process process(registry, host);
+    NativeA32Memory memory;
+    GuestState state{};
+    constexpr uint32_t tls = FsFixture::Tls;
+    constexpr uint32_t cmd = FsFixture::Cmd;
+    constexpr uint32_t pathBuf = FsFixture::Buffer;
+    constexpr uint32_t pathBuf2 = FsFixture::Buffer + 0x80U;
+    constexpr uint32_t dataBuf = 0x08000000U;
+    std::string error;
+    Require(memory.MapRegion({"tls", tls, 0x1000U, true, false, {}}, &error), error);
+    Require(memory.MapRegion({"data", dataBuf, 0x100000U, true, false, {}}, &error), error);
+    state.thread_pointer = tls;
+    NativeA32HostContext context{process, 0U};
+
+    const auto call = [&](uint32_t handle, std::initializer_list<uint32_t> words) {
+        uint32_t address = cmd;
+        for (const uint32_t w : words) {
+            Require(memory.Write32(address, w), "ipc word");
+            address += 4U;
+        }
+        state.r[0] = handle;
+        Require(host.HandleSvc(0x32U, state, memory, context).Action == NativeA32HostAction::Resume,
+                "FS IPC resume");
+    };
+    const auto word = [&](unsigned index) {
+        uint32_t v = 0U;
+        Require(memory.Read32(cmd + index * 4U, &v), "ipc reply word");
+        return v;
+    };
+    const auto writeAsciiPath = [&](uint32_t addr, std::string_view p) -> uint32_t {
+        std::vector<uint8_t> bytes(p.begin(), p.end());
+        bytes.push_back(0U);
+        Require(memory.WriteBytes(addr, bytes), "path write");
+        return static_cast<uint32_t>(bytes.size());
+    };
+
+    const std::array<uint8_t, 5> port{'s', 'r', 'v', ':', 0};
+    Require(memory.WriteBytes(pathBuf, port), "srv port");
+    state.r[1] = pathBuf;
+    Require(host.HandleSvc(0x2DU, state, memory, context).Action == NativeA32HostAction::Resume, "srv");
+    call(state.r[1], {0x00050100U, 0x553A7366U, 0x00524553U, 7U});
+    const uint32_t fsHandle = word(3);
+    Require(fsHandle != 0U, "fs:USER handle");
+
+    // Open SharedExtSaveData 0xF000000B (creates gamecoin.dat and syncs CFL_DB.dat).
+    Require(memory.Write32(pathBuf, 0U) && memory.Write32(pathBuf + 4U, 0xF000000BU) &&
+                memory.Write32(pathBuf + 8U, 0U),
+            "extdata lowpath");
+    call(fsHandle, {0x080C00C2U, 7U, 2U, 12U, (12U << 14U) | 2U, pathBuf});
+    const uint32_t archive = word(2);
+    Require(word(1) == 0U && archive != 0U, "open shared extdata");
+    const fs::path extDir = root / "extdata" / "0" / "00000000" / "f000000b";
+    const fs::path cflPath = extDir / "CFL_DB.dat";
+    Require(fs::file_size(cflPath, ec) == StarboardCtr::kCflDatabaseFileSize, "CFL_DB.dat synced");
+
+    const auto openExtFile = [&](std::string_view rel, uint32_t mode) -> std::pair<uint32_t, uint32_t> {
+        const uint32_t sz = writeAsciiPath(pathBuf, rel);
+        call(fsHandle, {0x080201C2U, 0U, archive, 0U, 3U, sz, mode, 0U, (sz << 14U) | 2U, pathBuf});
+        return {word(1), word(3)};
+    };
+    const auto getSize = [&](uint32_t h) -> uint64_t {
+        call(h, {0x08040000U});
+        Require(word(1) == 0U, "GetSize ok");
+        return static_cast<uint64_t>(word(2)) | (static_cast<uint64_t>(word(3)) << 32U);
+    };
+    const auto readFile = [&](uint32_t h, uint64_t off, uint32_t len) -> std::vector<uint8_t> {
+        call(h, {0x080200C2U, static_cast<uint32_t>(off), static_cast<uint32_t>(off >> 32U),
+                 len, (len << 4U) | 0xCU, dataBuf});
+        Require(word(1) == 0U, "Read ok");
+        std::vector<uint8_t> out(word(2), 0U);
+        if (!out.empty()) Require(memory.ReadBytes(dataBuf, out), "read guest buffer");
+        return out;
+    };
+    const auto writeFile = [&](uint32_t h, uint64_t off, std::span<const uint8_t> bytes) {
+        if (!bytes.empty()) Require(memory.WriteBytes(dataBuf, bytes), "write guest buffer");
+        const uint32_t len = static_cast<uint32_t>(bytes.size());
+        call(h, {0x08030102U, static_cast<uint32_t>(off), static_cast<uint32_t>(off >> 32U),
+                 len, 1U, (len << 4U) | 0xAU, dataBuf});
+        Require(word(1) == 0U && word(2) == len, "Write ok");
+    };
+    const auto closeFile = [&](uint32_t h) {
+        call(h, {0x08080000U});
+        Require(word(1) == 0U, "Close ok");
+    };
+
+    // 1. Open and read CFL_DB.dat (310,560 B <= 512 KiB): populates in-RAM cache.
+    auto [res0, cfl0] = openExtFile("/CFL_DB.dat", 1U);
+    Require(res0 == 0U && cfl0 != 0U, "open CFL_DB.dat #1");
+    Require(getSize(cfl0) == StarboardCtr::kCflDatabaseFileSize, "CFL_DB.dat size #1");
+    const auto cflBytes0 = readFile(cfl0, 0U, static_cast<uint32_t>(StarboardCtr::kCflDatabaseFileSize));
+    Require(cflBytes0.size() == StarboardCtr::kCflDatabaseFileSize, "CFL_DB.dat read #1");
+    const auto parsed0 = StarboardCtr::LoadMiisFromBytes(cflBytes0, "file");
+    Require(!parsed0.empty() && parsed0[0].DisplayName == "Alpha", "CFL_DB.dat slot 0 is Alpha");
+    closeFile(cfl0);
+
+    // 2. Remove CFL_DB.dat behind the host's back: OpenFile + GetSize + Read MUST hit RAM
+    //    without touching disk (zero SD stat/read syscalls!).
+    fs::remove(cflPath, ec);
+    Require(!fs::exists(cflPath, ec), "deleted CFL_DB.dat behind host");
+    auto [res1, cfl1] = openExtFile("/CFL_DB.dat", 1U);
+    Require(res1 == 0U && cfl1 != 0U, "cached CFL_DB.dat open served from RAM");
+    Require(getSize(cfl1) == StarboardCtr::kCflDatabaseFileSize, "cached CFL_DB.dat GetSize served from RAM");
+    const auto cflBytes1 = readFile(cfl1, 0U, static_cast<uint32_t>(StarboardCtr::kCflDatabaseFileSize));
+    Require(cflBytes1 == cflBytes0, "cached CFL_DB.dat Read served identical bytes from RAM");
+    closeFile(cfl1);
+
+    // 3. MiiBridge selection change + SyncKnownDatabaseFile rewrites CFL_DB.dat and
+    //    invalidates the RAM cache via DatabaseWriteGeneration().
+    StarboardCtr::MiiBridge::SelectByIndex(1U);
+    Require(StarboardCtr::MiiBridge::SyncKnownDatabaseFile(), "MiiBridge SyncKnownDatabaseFile");
+    auto [res2, cfl2] = openExtFile("/CFL_DB.dat", 1U);
+    Require(res2 == 0U && cfl2 != 0U, "open CFL_DB.dat after MiiBridge switch");
+    const auto cflBytes2 = readFile(cfl2, 0U, static_cast<uint32_t>(StarboardCtr::kCflDatabaseFileSize));
+    const auto parsed2 = StarboardCtr::LoadMiisFromBytes(cflBytes2, "file");
+    Require(!parsed2.empty() && parsed2[0].DisplayName == "Beta",
+            "RAM cache invalidated cleanly on MiiBridge selection change");
+    closeFile(cfl2);
+
+    // 4. Write, SetSize, Rename, and Delete coherence on a small extdata file.
+    {
+        const uint32_t sz = writeAsciiPath(pathBuf, "/small.bin");
+        call(fsHandle, {0x08080202U, 0U, archive, 0U, 3U, sz, 0U, 8U, 0U, (sz << 14U) | 2U, pathBuf});
+        Require(word(1) == 0U, "CreateFile small.bin");
+        auto [r, h] = openExtFile("/small.bin", 3U);
+        Require(r == 0U && h != 0U, "open small.bin");
+        const std::array<uint8_t, 8> initBytes{10, 20, 30, 40, 50, 60, 70, 80};
+        writeFile(h, 0U, initBytes);
+        // First read populates RAM cache.
+        Require(readFile(h, 0U, 8U) == std::vector<uint8_t>(initBytes.begin(), initBytes.end()),
+                "initial small.bin read");
+        // Write updates both disk and RAM cache.
+        const std::array<uint8_t, 4> patch{99, 98, 97, 96};
+        writeFile(h, 2U, patch);
+        const auto afterWrite = readFile(h, 0U, 8U);
+        const std::vector<uint8_t> expectedWrite{10, 20, 99, 98, 97, 96, 70, 80};
+        Require(afterWrite == expectedWrite, "RAM cache reflects guest Write immediately");
+
+        // SetSize grow zero-extends both disk and RAM cache; SetSize shrink truncates.
+        call(h, {0x08050080U, 12U, 0U});
+        Require(word(1) == 0U && getSize(h) == 12U, "SetSize grow to 12");
+        const auto afterGrow = readFile(h, 0U, 12U);
+        Require(afterGrow.size() == 12U && afterGrow[7] == 80U && afterGrow[8] == 0U && afterGrow[11] == 0U,
+                "RAM cache reflects SetSize zero-extension");
+        call(h, {0x08050080U, 4U, 0U});
+        Require(word(1) == 0U && getSize(h) == 4U, "SetSize shrink to 4");
+        const auto afterShrink = readFile(h, 0U, 8U);
+        Require(afterShrink == std::vector<uint8_t>({10, 20, 99, 98}),
+                "RAM cache reflects SetSize truncation");
+        closeFile(h);
+
+        // RenameFile invalidates source so old path is NotFound and new path reads new content.
+        const uint32_t srcSz = writeAsciiPath(pathBuf, "/small.bin");
+        const uint32_t dstSz = writeAsciiPath(pathBuf2, "/renamed.bin");
+        call(fsHandle, {0x08050244U, 0U, archive, 0U, 3U, srcSz, archive, 0U, 3U, dstSz,
+                        (srcSz << 14U) | 2U, pathBuf, (dstSz << 14U) | 2U, pathBuf2});
+        Require(word(1) == 0U, "RenameFile small.bin -> renamed.bin");
+        auto [oldRes, oldH] = openExtFile("/small.bin", 1U);
+        Require(oldRes == 0xC8804470U && oldH == 0U, "renamed source path invalidated from RAM cache");
+        auto [newRes, newH] = openExtFile("/renamed.bin", 1U);
+        Require(newRes == 0U && newH != 0U, "renamed destination opens");
+        Require(readFile(newH, 0U, 4U) == std::vector<uint8_t>({10, 20, 99, 98}),
+                "renamed destination reads exact bytes");
+        closeFile(newH);
+
+        // DeleteFile invalidates RAM cache so subsequent OpenFile returns FileNotFound.
+        const uint32_t delSz = writeAsciiPath(pathBuf, "/renamed.bin");
+        call(fsHandle, {0x08040142U, 0U, archive, 0U, 3U, delSz, (delSz << 14U) | 2U, pathBuf});
+        Require(word(1) == 0U, "DeleteFile renamed.bin");
+        auto [delRes, delH] = openExtFile("/renamed.bin", 1U);
+        Require(delRes == 0xC8804470U && delH == 0U, "deleted file invalidated from RAM cache");
+    }
+
+    // 5. Large extdata file (> 512 KiB) bypasses the small-file RAM cache.
+    {
+        const fs::path bigPath = extDir / "large.bin";
+        std::vector<uint8_t> bigData(520U * 1024U, 0x3AU);
+        {
+            std::ofstream out(bigPath, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bigData.data()),
+                      static_cast<std::streamsize>(bigData.size()));
+        }
+        auto [r, h] = openExtFile("/large.bin", 1U);
+        Require(r == 0U && h != 0U, "open large.bin");
+        Require(readFile(h, 0U, 4U) == std::vector<uint8_t>({0x3AU, 0x3AU, 0x3AU, 0x3AU}),
+                "large.bin initial read");
+        {
+            std::fstream rw(bigPath, std::ios::binary | std::ios::in | std::ios::out);
+            const std::array<char, 4> mod{'Z', 'Z', 'Z', 'Z'};
+            rw.write(mod.data(), 4);
+        }
+        Require(readFile(h, 0U, 4U) == std::vector<uint8_t>({'Z', 'Z', 'Z', 'Z'}),
+                "large.bin (> 512 KiB) is not cached in RAM");
+        closeFile(h);
+    }
+
+    StarboardCtr::MiiBridge::ResetForTesting();
+    fs::remove_all(root, ec);
+}
+
 int main(int argc, char** argv) {
     // No argument: all. With names: only those (to see one test fail alone).
     const std::vector<std::pair<std::string_view, void (*)()>> tests{
@@ -2816,6 +3046,7 @@ int main(int argc, char** argv) {
         {"TestHorizonReplaceSkipsInitialEexistRename", TestHorizonReplaceSkipsInitialEexistRename},
         {"TestSaveDataRamCacheCoherenceAndInvalidation", TestSaveDataRamCacheCoherenceAndInvalidation},
         {"TestAsyncBufferedSaveCommit", TestAsyncBufferedSaveCommit},
+        {"TestExtDataRamCacheAndInvalidation", TestExtDataRamCacheAndInvalidation},
     };
     for (const auto& [name, test] : tests) {
         bool selected = argc <= 1;

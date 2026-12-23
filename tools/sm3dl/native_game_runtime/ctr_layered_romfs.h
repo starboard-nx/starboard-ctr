@@ -36,8 +36,9 @@ struct CtrLayeredRomFsBuildOptions {
     // Optional pre-opened base RomFS file (takes precedence over BaseRomFsPath I/O).
     std::shared_ptr<NativeA32CtrFile> BaseRomFsFile;
     // Optional title-provided virtual RomFS overlay builder (applied before user mods).
-    void (*BuildVirtualFiles)(const StarboardCtr::TitleRomFsReader& reader,
-                              std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles) = nullptr;
+    std::function<void(const StarboardCtr::TitleRomFsReader& reader,
+                       std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles)>
+        BuildVirtualFiles;
 };
 
 class CtrLayeredRomFs;

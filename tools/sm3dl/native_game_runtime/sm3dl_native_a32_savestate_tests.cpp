@@ -228,10 +228,643 @@ void TestSaveStateWithParkedFileRead() {
     std::filesystem::remove_all(root, ignored);
 }
 
+void TestDspRegionExpansionAndV4AtomicRollback() {
+    const auto root = std::filesystem::temp_directory_path() /
+                      "sm3dl_native_a32_savestate_test_dsp_region_v4";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root, ignored);
+    ClearHotSavestateCache();
+
+    constexpr uint32_t kLinearPhys = 0x20000000U;
+    constexpr uint32_t kLinearVirt = 0x14000000U;
+    constexpr uint32_t kVramPhys = 0x18000000U;
+    constexpr uint32_t kVramVirt = 0x1F000000U;
+    constexpr size_t kSmallLinearSize = 0x10000U;
+    constexpr size_t kExpandedLinearSize = 0x20000U;
+    constexpr size_t kLargerLinearSize = 0x30000U;
+    constexpr size_t kVramSize = 0x2000U;
+    constexpr uint32_t kTestHwRegOffset = 0x40U;
+
+    std::string error;
+
+    // 1. Direct DSP HLE RestoreState: allow smaller non-zero saved region size
+    //    into a larger current region (same physical/virtual base), preserve
+    //    current PhysicalRegions size, and reject zero, larger, or base mismatch.
+    {
+        NativeA32DspHle smallDsp(
+            {{kLinearPhys, kLinearVirt, kSmallLinearSize},
+             {kVramPhys, kVramVirt, kVramSize}});
+        const auto smallSnapshot = smallDsp.CaptureState(/*binaryCurrentBuffer=*/true);
+
+        NativeA32DspHle expandedDsp(
+            {{kLinearPhys, kLinearVirt, kExpandedLinearSize},
+             {kVramPhys, kVramVirt, kVramSize}});
+        Require(expandedDsp.RestoreState(smallSnapshot, &error),
+                "DSP HLE rejected smaller saved physical region: " + error);
+        Require(expandedDsp.PhysicalRegions().size() == 2U &&
+                    expandedDsp.PhysicalRegions()[0].PhysicalAddress == kLinearPhys &&
+                    expandedDsp.PhysicalRegions()[0].VirtualAddress == kLinearVirt &&
+                    expandedDsp.PhysicalRegions()[0].Size == kExpandedLinearSize,
+                "DSP HLE did not keep expanded live physical region size after restore");
+
+        auto zeroSizeSnapshot = smallSnapshot;
+        zeroSizeSnapshot["physical_regions"][0]["size"] = 0U;
+        error.clear();
+        Require(!expandedDsp.RestoreState(zeroSizeSnapshot, &error) && !error.empty(),
+                "DSP HLE accepted zero-sized saved physical region");
+
+        const auto expandedSnapshot =
+            expandedDsp.CaptureState(/*binaryCurrentBuffer=*/true);
+        error.clear();
+        Require(!smallDsp.RestoreState(expandedSnapshot, &error) && !error.empty(),
+                "DSP HLE accepted saved physical region larger than current");
+
+        auto badPhysSnapshot = smallSnapshot;
+        badPhysSnapshot["physical_regions"][0]["physical_address"] = kLinearPhys + 0x1000U;
+        error.clear();
+        Require(!expandedDsp.RestoreState(badPhysSnapshot, &error) && !error.empty(),
+                "DSP HLE accepted mismatched physical_address");
+
+        auto badVirtSnapshot = smallSnapshot;
+        badVirtSnapshot["physical_regions"][0]["virtual_address"] = kLinearVirt + 0x1000U;
+        error.clear();
+        Require(!expandedDsp.RestoreState(badVirtSnapshot, &error) && !error.empty(),
+                "DSP HLE accepted mismatched virtual_address");
+    }
+
+    const NativeA32SavestateCompatibility compatibility{
+        "dsp-region-code-sha", "sm3dl", "dsp-region-snapshot"};
+    const sm3dl::recomp::a32::Registry registry{};
+
+    struct Fixture {
+        Sm3dlNativePicaFrontend Frontend;
+        NativeA32CtrHostConfig HostConfig;
+        std::unique_ptr<NativeA32CtrHostServices> Host;
+        std::unique_ptr<NativeA32Process> Process;
+        std::unique_ptr<Sm3dlPicaPhysicalMemoryView> PicaMemory;
+        std::unique_ptr<Sm3dlNativePicaSubmissionQueue> Submission;
+        std::unique_ptr<NativeA32DspHle> Dsp;
+    };
+
+    const auto buildFixture = [&](size_t mappedLinearSize,
+                                  uint32_t dspPhysBase,
+                                  uint32_t dspVirtBase,
+                                  size_t dspLinearSize,
+                                  uint32_t hwRegValue,
+                                  uint32_t r6Value,
+                                  uint32_t linearWord,
+                                  uint32_t vramWord) {
+        auto f = std::make_unique<Fixture>();
+        f->HostConfig.LinearHeapBaseAddress = kLinearVirt;
+        f->HostConfig.LinearHeapSize = mappedLinearSize;
+        f->HostConfig.HeapBaseAddress = 0x08000000U;
+        f->HostConfig.HeapSize = 0x1000U;
+        f->HostConfig.PicaFrontend = &f->Frontend;
+        f->Host = std::make_unique<NativeA32CtrHostServices>(f->HostConfig);
+        f->Process = std::make_unique<NativeA32Process>(registry, *f->Host);
+
+        std::string mapErr;
+        Require(f->Process->MapRegion(
+                    {"code", 0x00100000U, 0x2000U, true, true, {}}, &mapErr) &&
+                    f->Process->MapRegion(
+                        {"ctr_linear_heap_0", kLinearVirt, mappedLinearSize, true,
+                         false, {}},
+                        &mapErr) &&
+                    f->Process->MapRegion(
+                        {"ctr_vram", kVramVirt, kVramSize, true, false, {}},
+                        &mapErr),
+                "fixture region map failed: " + mapErr);
+
+        NativeA32PrimaryThreadConfig primary;
+        primary.EntryAddress = 0x00100000U;
+        primary.StackBaseAddress = 0x0FF00000U;
+        primary.StackSize = 0x2000U;
+        primary.TlsBaseAddress = 0x1FF82000U;
+        primary.TlsSize = 0x1000U;
+        primary.ThreadPointer = 0x1FF82000U;
+        primary.InitialCpsr = 0x10U;
+        primary.Priority = 0x30U;
+        Require(f->Process->CreatePrimaryThread(primary, &mapErr), mapErr);
+        f->Process->PrimaryThreadState().r[6] = r6Value;
+        Require(f->Process->Memory().Write32(kLinearVirt + 0x100U, linearWord) &&
+                    f->Process->Memory().Write32(kVramVirt + 0x40U, vramWord),
+                "fixture RAM seed failed");
+        const std::array<uint32_t, 1> regVals{hwRegValue};
+        Require(f->Frontend.WriteHardwareRegisters(kTestHwRegOffset, regVals, &mapErr),
+                "fixture PICA register write failed: " + mapErr);
+
+        f->PicaMemory = std::make_unique<Sm3dlPicaPhysicalMemoryView>(
+            f->Process->Memory(),
+            std::vector<Sm3dlPicaPhysicalMemoryRegion>{
+                {kLinearPhys, kLinearVirt, mappedLinearSize},
+                {kVramPhys, kVramVirt, kVramSize}});
+        f->Submission =
+            std::make_unique<Sm3dlNativePicaSubmissionQueue>(*f->PicaMemory, true);
+        f->Dsp = std::make_unique<NativeA32DspHle>(
+            std::vector<NativeA32DspPhysicalRegion>{
+                {dspPhysBase, dspVirtBase, dspLinearSize},
+                {kVramPhys, kVramVirt, kVramSize}});
+        return f;
+    };
+
+    // 2. Save a V4 savestate with smaller linear heap (64 KiB) and load it into
+    //    an expanded runtime (128 KiB) via cold V4 streaming.
+    const auto smallPath = root / "v4-small-linear.sm3dlsav";
+    {
+        auto small = buildFixture(kSmallLinearSize, kLinearPhys, kLinearVirt,
+                                  kSmallLinearSize, 0x11223344U, 0xA1A2A3A4U,
+                                  0x12345678U, 0x87654321U);
+        NativeA32SavestateRuntimeState rt;
+        rt.FrameCount = 404U;
+        rt.GameplayClockAvailable = true;
+        rt.GameplayTiming = GameplayTimingMode::Native30Interpolated;
+        rt.GameplayClock = {12U, 6.0, 7.0};
+        Require(SaveNativeA32StateFastStreaming(
+                    smallPath, compatibility, rt, *small->Process, *small->Host,
+                    small->Frontend, *small->Submission, *small->Dsp, nullptr,
+                    &error),
+                "save small-linear v4 failed: " + error);
+    }
+
+    ClearHotSavestateCache();
+    {
+        auto expanded = buildFixture(kExpandedLinearSize, kLinearPhys, kLinearVirt,
+                                     kExpandedLinearSize, 0x99887766U, 0xDEADBEEFU,
+                                     0xCAFEBABEU, 0x0BADF00DU);
+        NativeA32SavestateRuntimeState loadedRt;
+        NativeA32SavestateIoResult loadIo;
+        Require(LoadNativeA32State(
+                    smallPath, compatibility, loadedRt, *expanded->Process,
+                    *expanded->Host, expanded->Frontend, *expanded->Submission,
+                    *expanded->Dsp, &loadIo, &error),
+                "cold v4 load of smaller DSP region into expanded runtime failed: " +
+                    error);
+        uint32_t gotLinear = 0U;
+        uint32_t gotVram = 0U;
+        Require(!loadIo.HotCacheHit && loadedRt.FrameCount == 404U &&
+                    expanded->Process->Memory().Read32(kLinearVirt + 0x100U,
+                                                       &gotLinear) &&
+                    gotLinear == 0x12345678U &&
+                    expanded->Process->Memory().Read32(kVramVirt + 0x40U,
+                                                       &gotVram) &&
+                    gotVram == 0x87654321U &&
+                    expanded->Process->PrimaryThreadState().r[6] == 0xA1A2A3A4U &&
+                    expanded->Frontend.ReadHardwareRegister(kTestHwRegOffset) ==
+                        std::optional<uint32_t>(0x11223344U) &&
+                    expanded->Dsp->PhysicalRegions()[0].Size ==
+                        kExpandedLinearSize,
+                "cold v4 expanded-region load did not restore expected state");
+    }
+
+    // 3. Save a V4 savestate with expanded linear heap (128 KiB) for both cold
+    //    streaming AND raw hot-cache paths, and verify:
+    //    (a) loading into an even larger runtime (192 KiB) via raw hot cache
+    //        succeeds cleanly with HotCacheHit == true;
+    //    (b) loading into a smaller DSP region (64 KiB) or mismatched phys/virt
+    //        base FAILS cleanly AND leaves live guest RAM, thread state, PICA
+    //        frontend, DSP state, and BeforeRestore completely untouched in
+    //        BOTH V4 streaming and V4 raw cached paths!
+    const auto expandedStreamPath = root / "v4-expanded-stream.sm3dlsav";
+    const auto expandedCachedPath = root / "v4-expanded-cached.sm3dlsav";
+    {
+        auto expanded = buildFixture(kExpandedLinearSize, kLinearPhys, kLinearVirt,
+                                     kExpandedLinearSize, 0x44556677U, 0xB1B2B3B4U,
+                                     0xABCDEF01U, 0x10FEDCBAU);
+        NativeA32SavestateRuntimeState rt;
+        rt.FrameCount = 505U;
+        rt.GameplayClockAvailable = true;
+        rt.GameplayTiming = GameplayTimingMode::Native30Interpolated;
+        rt.GameplayClock = {20U, 10.0, 11.0};
+        Require(SaveNativeA32StateFastStreaming(
+                    expandedStreamPath, compatibility, rt, *expanded->Process,
+                    *expanded->Host, expanded->Frontend, *expanded->Submission,
+                    *expanded->Dsp, nullptr, &error),
+                "save expanded-linear v4 streaming failed: " + error);
+    }
+
+    const auto checkAtomicRejection =
+        [&](const std::filesystem::path& statePath, bool expectCached,
+            size_t targetMappedLinear, uint32_t targetDspPhys,
+            uint32_t targetDspVirt, size_t targetDspSize,
+            std::string_view label) {
+            if (!expectCached) {
+                ClearHotSavestateCache();
+            } else {
+                Require(HasHotSavestateCache(statePath),
+                        std::string("expected hot savestate cache for ") +
+                            std::string(label));
+            }
+            constexpr uint32_t kLiveHwReg = 0x5A5A5A5AU;
+            constexpr uint32_t kLiveR6 = 0xB16B00B5U;
+            constexpr uint32_t kLiveLinearWord = 0xFEEDFACEU;
+            constexpr uint32_t kLiveVramWord = 0xC0FFEE42U;
+            auto target = buildFixture(targetMappedLinear, targetDspPhys,
+                                       targetDspVirt, targetDspSize, kLiveHwReg,
+                                       kLiveR6, kLiveLinearWord, kLiveVramWord);
+            const auto dspBefore =
+                target->Dsp->CaptureState(/*binaryCurrentBuffer=*/true);
+            bool beforeCalled = false;
+            NativeA32SavestateLoadHooks guardHooks;
+            guardHooks.BeforeRestore =
+                [&](const NativeA32SavestateRuntimeState&, std::string*) {
+                    beforeCalled = true;
+                    return true;
+                };
+            NativeA32SavestateRuntimeState rejectedRt;
+            std::string rejectErr;
+            const bool loaded = LoadNativeA32State(
+                statePath, compatibility, rejectedRt, *target->Process,
+                *target->Host, target->Frontend, *target->Submission,
+                *target->Dsp, nullptr, &rejectErr, &guardHooks);
+            uint32_t gotLinear = 0U;
+            uint32_t gotVram = 0U;
+            Require(!loaded && !rejectErr.empty() && !beforeCalled &&
+                        target->Process->Memory().Read32(kLinearVirt + 0x100U,
+                                                         &gotLinear) &&
+                        gotLinear == kLiveLinearWord &&
+                        target->Process->Memory().Read32(kVramVirt + 0x40U,
+                                                         &gotVram) &&
+                        gotVram == kLiveVramWord &&
+                        target->Process->PrimaryThreadState().r[6] == kLiveR6 &&
+                        target->Frontend.ReadHardwareRegister(kTestHwRegOffset) ==
+                            std::optional<uint32_t>(kLiveHwReg) &&
+                        target->Dsp->CaptureState(/*binaryCurrentBuffer=*/true) ==
+                            dspBefore,
+                    std::string("v4 atomic rollback failed for ") +
+                        std::string(label) + ": " + rejectErr);
+        };
+
+    // Cold V4 streaming path rejections (both matching and differing RAM layout).
+    checkAtomicRejection(expandedStreamPath, false, kSmallLinearSize,
+                         kLinearPhys, kLinearVirt, kSmallLinearSize,
+                         "v4 streaming encodedSize > expectedSize (smaller RAM)");
+    checkAtomicRejection(expandedStreamPath, false, kExpandedLinearSize,
+                         kLinearPhys, kLinearVirt, kSmallLinearSize,
+                         "v4 streaming encodedSize > expectedSize (matching RAM)");
+    checkAtomicRejection(expandedStreamPath, false, kExpandedLinearSize,
+                         kLinearPhys + 0x01000000U, kLinearVirt,
+                         kExpandedLinearSize,
+                         "v4 streaming physical_address mismatch");
+    checkAtomicRejection(expandedStreamPath, false, kExpandedLinearSize,
+                         kLinearPhys, kLinearVirt + 0x01000000U,
+                         kExpandedLinearSize,
+                         "v4 streaming virtual_address mismatch");
+
+    // Raw hot-cache V4 path (SaveNativeA32StateFastStreamingAsync populates
+    // GlobalHotRawSavestateCache).
+    {
+        auto expanded = buildFixture(kExpandedLinearSize, kLinearPhys, kLinearVirt,
+                                     kExpandedLinearSize, 0x44556677U, 0xB1B2B3B4U,
+                                     0xABCDEF01U, 0x10FEDCBAU);
+        NativeA32SavestateRuntimeState rt;
+        rt.FrameCount = 606U;
+        rt.GameplayClockAvailable = true;
+        rt.GameplayTiming = GameplayTimingMode::Native30Interpolated;
+        rt.GameplayClock = {24U, 12.0, 13.0};
+        Require(SaveNativeA32StateFastStreamingAsync(
+                    expandedCachedPath, compatibility, rt, *expanded->Process,
+                    *expanded->Host, expanded->Frontend, *expanded->Submission,
+                    *expanded->Dsp, nullptr, &error),
+                "async save expanded-linear v4 failed: " + error);
+        std::string joinErr;
+        Require(JoinPendingAsyncSavestate(&joinErr),
+                "async flush for cached v4 test failed: " + joinErr);
+        (void)ConsumeAsyncSavestateCompleted();
+    }
+
+    // Raw cached path rejections must leave live RAM, frontend, DSP, and
+    // BeforeRestore untouched.
+    checkAtomicRejection(expandedCachedPath, true, kSmallLinearSize,
+                         kLinearPhys, kLinearVirt, kSmallLinearSize,
+                         "v4 raw-cached encodedSize > expectedSize");
+    checkAtomicRejection(expandedCachedPath, true, kExpandedLinearSize,
+                         kLinearPhys + 0x01000000U, kLinearVirt,
+                         kExpandedLinearSize,
+                         "v4 raw-cached physical_address mismatch");
+    checkAtomicRejection(expandedCachedPath, true, kExpandedLinearSize,
+                         kLinearPhys, kLinearVirt + 0x01000000U,
+                         kExpandedLinearSize,
+                         "v4 raw-cached virtual_address mismatch");
+
+    // Raw cached path into an even larger runtime (192 KiB) must succeed!
+    {
+        auto larger = buildFixture(kLargerLinearSize, kLinearPhys, kLinearVirt,
+                                   kLargerLinearSize, 0x77777777U, 0x0U,
+                                   0x0U, 0x0U);
+        NativeA32SavestateRuntimeState loadedRt;
+        NativeA32SavestateIoResult loadIo;
+        Require(LoadNativeA32State(
+                    expandedCachedPath, compatibility, loadedRt,
+                    *larger->Process, *larger->Host, larger->Frontend,
+                    *larger->Submission, *larger->Dsp, &loadIo, &error),
+                "v4 raw-cached load of smaller DSP region into larger runtime failed: " +
+                    error);
+        uint32_t gotLinear = 0U;
+        Require(loadIo.HotCacheHit && loadedRt.FrameCount == 606U &&
+                    larger->Process->Memory().Read32(kLinearVirt + 0x100U,
+                                                     &gotLinear) &&
+                    gotLinear == 0xABCDEF01U &&
+                    larger->Process->PrimaryThreadState().r[6] == 0xB1B2B3B4U &&
+                    larger->Frontend.ReadHardwareRegister(kTestHwRegOffset) ==
+                        std::optional<uint32_t>(0x44556677U) &&
+                    larger->Dsp->PhysicalRegions()[0].Size == kLargerLinearSize,
+                "v4 raw-cached expanded-region load did not restore expected state");
+    }
+
+    ClearHotSavestateCache();
+    std::filesystem::remove_all(root, ignored);
+}
+
+void TestRomFsOverridePreValidationIsAtomic() {
+    const auto root = std::filesystem::temp_directory_path() /
+                      "sm3dl_native_a32_savestate_test_romfs_prevalidate";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root, ignored);
+    ClearHotSavestateCache();
+
+    class FakeRomFsFile final : public NativeA32CtrFile {
+      public:
+        explicit FakeRomFsFile(std::vector<uint8_t> bytes)
+            : mBytes(std::move(bytes)) {}
+        bool Read(uint64_t offset, std::span<uint8_t> dst,
+                  uint32_t* returnedSize) override {
+            if (returnedSize != nullptr) {
+                *returnedSize = 0U;
+            }
+            if (offset >= mBytes.size()) {
+                return true;
+            }
+            const size_t n = static_cast<size_t>(
+                std::min<uint64_t>(dst.size(), mBytes.size() - offset));
+            std::copy_n(mBytes.data() + offset, n, dst.data());
+            if (returnedSize != nullptr) {
+                *returnedSize = static_cast<uint32_t>(n);
+            }
+            return true;
+        }
+        bool Write(uint64_t, std::span<const uint8_t>, uint32_t*) override {
+            return false;
+        }
+        bool Resize(uint64_t) override { return false; }
+        uint64_t Size() const noexcept override { return mBytes.size(); }
+
+      private:
+        std::vector<uint8_t> mBytes;
+    };
+
+    const auto baseRomFsPath = root / "base.romfs";
+    constexpr size_t kBaseRomFsSize = 4096U;
+    std::vector<uint8_t> baseRomFsBytes(kBaseRomFsSize, 0x22U);
+    {
+        std::ofstream out(baseRomFsPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(baseRomFsBytes.data()),
+                  static_cast<std::streamsize>(baseRomFsBytes.size()));
+        Require(out.good(), "write base.romfs fixture");
+    }
+
+    auto buildHostProcess = [&](std::shared_ptr<NativeA32CtrFile> romFsOverride,
+                                uint64_t configuredBaseSize,
+                                uint32_t heapWord,
+                                uint32_t regWord) {
+        struct Bundle {
+            Sm3dlNativePicaFrontend Frontend;
+            std::unique_ptr<NativeA32CtrHostServices> Host;
+            sm3dl::recomp::a32::Registry Registry;
+            std::unique_ptr<NativeA32Process> Process;
+            std::unique_ptr<Sm3dlPicaPhysicalMemoryView> PicaMem;
+            std::unique_ptr<Sm3dlNativePicaSubmissionQueue> Submission;
+            std::unique_ptr<NativeA32DspHle> Dsp;
+        };
+        auto bundle = std::make_unique<Bundle>();
+        NativeA32CtrHostConfig cfg;
+        cfg.LinearHeapBaseAddress = 0x14000000U;
+        cfg.LinearHeapSize = 0x10000U;
+        cfg.HeapBaseAddress = 0x08000000U;
+        cfg.HeapSize = 0x10000U;
+        cfg.PicaFrontend = &bundle->Frontend;
+        cfg.SaveDataDirectory = root / "savedata";
+        cfg.RomFsImagePath = baseRomFsPath;
+        cfg.RomFsImageOffset = 0U;
+        cfg.RomFsImageSize = configuredBaseSize;
+        cfg.RomFsOverride = std::move(romFsOverride);
+        bundle->Host = std::make_unique<NativeA32CtrHostServices>(cfg);
+        bundle->Process =
+            std::make_unique<NativeA32Process>(bundle->Registry, *bundle->Host);
+        std::string err;
+        Require(bundle->Process->MapRegion(
+                    {"text", 0x00100000U, 0x1000U, true, true, {}}, &err) &&
+                    bundle->Process->MapRegion(
+                        {"heap", 0x14000000U, 0x10000U, true, false, {}}, &err),
+                "map regions for romfs pre-validation test: " + err);
+        NativeA32PrimaryThreadConfig primary;
+        primary.EntryAddress = 0x00100000U;
+        primary.StackBaseAddress = 0x0FF00000U;
+        primary.StackSize = 0x4000U;
+        primary.TlsBaseAddress = 0x1FF82000U;
+        primary.TlsSize = 0x1000U;
+        primary.ThreadPointer = 0x1FF82000U;
+        primary.InitialCpsr = 0x10U;
+        primary.Priority = 0x30U;
+        Require(bundle->Process->CreatePrimaryThread(primary, &err), err);
+        Require(bundle->Process->Memory().Write32(0x14000100U, heapWord),
+                "write heap sentinel");
+        bundle->Process->PrimaryThreadState().r[5] = regWord;
+        bundle->PicaMem = std::make_unique<Sm3dlPicaPhysicalMemoryView>(
+            bundle->Process->Memory(),
+            std::vector<Sm3dlPicaPhysicalMemoryRegion>{{0x20000000U, 0x14000000U, 0x10000U}});
+        bundle->Submission = std::make_unique<Sm3dlNativePicaSubmissionQueue>(
+            *bundle->PicaMem, true);
+        bundle->Dsp = std::make_unique<NativeA32DspHle>(
+            std::vector<NativeA32DspPhysicalRegion>{{0x20000000U, 0x14000000U, 0x10000U}});
+
+        // Open RomFS handle via srv: -> fs:USER -> OpenFileDirectly(RomFS).
+        auto& memory = bundle->Process->Memory();
+        auto& st = bundle->Process->PrimaryThreadState();
+        const auto svc = [&](uint32_t imm) {
+            NativeA32HostContext ctx{*bundle->Process, 0U, false};
+            return bundle->Host->HandleSvc(imm, st, memory, ctx).Action;
+        };
+        constexpr std::array<uint8_t, 5> kSrvPort{'s', 'r', 'v', ':', 0};
+        Require(memory.WriteBytes(0x0FF00100U, kSrvPort), "write srv:");
+        st.r[1] = 0x0FF00100U;
+        Require(svc(0x2D) == NativeA32HostAction::Resume, "ConnectToPort");
+        const uint32_t srv = st.r[1];
+        constexpr uint32_t kCmd = 0x1FF82080U;
+        uint32_t addr = kCmd;
+        for (const uint32_t w :
+             {0x00050100U, 0x553A7366U, 0x00524553U, 7U}) {
+            Require(memory.Write32(addr, w), "write GetServiceHandle");
+            addr += 4U;
+        }
+        st.r[0] = srv;
+        uint32_t fs = 0U;
+        Require(svc(0x32) == NativeA32HostAction::Resume &&
+                    memory.Read32(kCmd + 12U, &fs) && fs != 0U,
+                "open fs:USER");
+        constexpr uint32_t kPathBuf = 0x0FF00200U;
+        Require(memory.Fill(kPathBuf, 16U, 0U), "clear path");
+        addr = kCmd;
+        for (const uint32_t w :
+             {0x08030204U, 0U, 3U, 1U, 1U, 2U, 12U, 1U, 0U, (1U << 14U) | 2U,
+              kPathBuf, (12U << 14U) | 2U, kPathBuf}) {
+            Require(memory.Write32(addr, w), "write OpenFileDirectly");
+            addr += 4U;
+        }
+        st.r[0] = fs;
+        uint32_t res = 1U;
+        uint32_t rom = 0U;
+        Require(svc(0x32) == NativeA32HostAction::Resume &&
+                    memory.Read32(kCmd + 4U, &res) && res == 0U &&
+                    memory.Read32(kCmd + 12U, &rom) && rom != 0U,
+                "open RomFS handle");
+        return bundle;
+    };
+
+    const NativeA32SavestateCompatibility compatibility{
+        "code-sha", "romfs-prevalidate", "source-snapshot"};
+    const NativeA32SavestateRuntimeState savedRt{
+        123U, 4U, 5678ULL, static_cast<uint32_t>(NativeA32ProcessRunKind::Yielded)};
+
+    // 1. Save V4 state with override size 8192 bytes, then try loading into a
+    //    live session with override size 12288 bytes (both raw hot-cache and
+    //    cold disk V4). Live RAM & registers must remain 100% untouched and
+    //    BeforeRestore must never fire.
+    const auto overridePath = root / "override_v4.sm3dlsav";
+    {
+        auto overrideA =
+            std::make_shared<FakeRomFsFile>(std::vector<uint8_t>(8192U, 0x41U));
+        auto src = buildHostProcess(overrideA, kBaseRomFsSize, 0x11112222U,
+                                    0x33334444U);
+        std::string err;
+        Require(SaveNativeA32StateFastStreaming(
+                    overridePath, compatibility, savedRt, *src->Process,
+                    *src->Host, src->Frontend, *src->Submission, *src->Dsp,
+                    nullptr, &err),
+                "save override V4 state: " + err);
+    }
+    auto checkAtomicRomFsReject = [&](bool clearCacheFirst,
+                                      std::string_view label) {
+        if (clearCacheFirst) {
+            ClearHotSavestateCache();
+        }
+        auto overrideB = std::make_shared<FakeRomFsFile>(
+            std::vector<uint8_t>(12288U, 0x42U));
+        auto dst = buildHostProcess(overrideB, kBaseRomFsSize, 0xDEADBEEFU,
+                                    0xCAFEBABEU);
+        bool beforeRestoreCalled = false;
+        NativeA32SavestateLoadHooks hooks;
+        hooks.BeforeRestore = [&](const NativeA32SavestateRuntimeState&,
+                                  std::string*) {
+            beforeRestoreCalled = true;
+            return true;
+        };
+        NativeA32SavestateRuntimeState loadedRt;
+        std::string err;
+        const bool ok = LoadNativeA32State(
+            overridePath, compatibility, loadedRt, *dst->Process, *dst->Host,
+            dst->Frontend, *dst->Submission, *dst->Dsp, nullptr, &err, &hooks);
+        uint32_t liveWord = 0U;
+        Require(!ok, std::string(label) + ": mismatched RomFS override loaded");
+        Require(!beforeRestoreCalled,
+                std::string(label) + ": BeforeRestore fired before RomFS check");
+        Require(err == "RomFS layout changed (mods or update); savestate incompatible",
+                std::string(label) + ": unexpected error text: " + err);
+        Require(dst->Process->Memory().Read32(0x14000100U, &liveWord) &&
+                    liveWord == 0xDEADBEEFU &&
+                    dst->Process->PrimaryThreadState().r[5] == 0xCAFEBABEU,
+                std::string(label) + ": live guest RAM/regs mutated on failed load");
+    };
+    checkAtomicRomFsReject(false, "raw hot-cache V4");
+    checkAtomicRomFsReject(true, "cold disk V4");
+
+    // 2. Pre-override savestate captured against base.romfs (file_offset == 0,
+    //    file_size == baseRomFsFileSize) must still load cleanly via base RomFS
+    //    fallback even when RomFsOverride is active and RomFsImageSize == 0.
+    const auto baseStatePath = root / "base_v4.sm3dlsav";
+    {
+        auto src = buildHostProcess(nullptr, kBaseRomFsSize, 0x55667788U,
+                                    0x99AABBCCU);
+        std::string err;
+        Require(SaveNativeA32StateFastStreaming(
+                    baseStatePath, compatibility, savedRt, *src->Process,
+                    *src->Host, src->Frontend, *src->Submission, *src->Dsp,
+                    nullptr, &err),
+                "save base RomFS V4 state: " + err);
+    }
+    ClearHotSavestateCache();
+    {
+        auto overrideActive = std::make_shared<FakeRomFsFile>(
+            std::vector<uint8_t>(12288U, 0x43U));
+        auto dst = buildHostProcess(overrideActive, /*configuredBaseSize=*/0U,
+                                    0x01020304U, 0x05060708U);
+        NativeA32SavestateRuntimeState loadedRt;
+        std::string err;
+        Require(LoadNativeA32State(
+                    baseStatePath, compatibility, loadedRt, *dst->Process,
+                    *dst->Host, dst->Frontend, *dst->Submission, *dst->Dsp,
+                    nullptr, &err),
+                "base RomFS fallback failed with active override: " + err);
+        uint32_t restoredWord = 0U;
+        Require(dst->Process->Memory().Read32(0x14000100U, &restoredWord) &&
+                    restoredWord == 0x55667788U &&
+                    dst->Process->PrimaryThreadState().r[5] == 0x99AABBCCU,
+                "base RomFS fallback did not restore guest RAM/regs");
+    }
+
+    // 3. Legacy virtual RomFS fallback (ResolveLegacyRomFsOverride) rescues
+    //    savestates created under an earlier virtual RomFS layout size.
+    ClearHotSavestateCache();
+    {
+        auto overrideB = std::make_shared<FakeRomFsFile>(
+            std::vector<uint8_t>(12288U, 0x42U));
+        auto legacyA = std::make_shared<FakeRomFsFile>(
+            std::vector<uint8_t>(8192U, 0x41U));
+        size_t resolverCalls = 0U;
+        auto dst = buildHostProcess(overrideB, kBaseRomFsSize, 0xDEADBEEFU,
+                                    0xCAFEBABEU);
+        NativeA32CtrHostConfig legacyCfg;
+        legacyCfg.LinearHeapBaseAddress = 0x14000000U;
+        legacyCfg.LinearHeapSize = 0x4000U;
+        legacyCfg.HeapBaseAddress = 0x08000000U;
+        legacyCfg.HeapSize = 0x1000U;
+        legacyCfg.PicaFrontend = &dst->Frontend;
+        legacyCfg.RomFsImagePath = baseRomFsPath;
+        legacyCfg.RomFsImageOffset = 0U;
+        legacyCfg.RomFsImageSize = kBaseRomFsSize;
+        legacyCfg.RomFsOverride = overrideB;
+        legacyCfg.ResolveLegacyRomFsOverride =
+            [&](uint64_t expectedSize) -> std::shared_ptr<NativeA32CtrFile> {
+            ++resolverCalls;
+            return expectedSize == legacyA->Size() ? legacyA : nullptr;
+        };
+        NativeA32CtrHostServices legacyHost(std::move(legacyCfg));
+        NativeA32SavestateRuntimeState loadedRt;
+        std::string err;
+        Require(LoadNativeA32State(
+                    overridePath, compatibility, loadedRt, *dst->Process,
+                    legacyHost, dst->Frontend, *dst->Submission, *dst->Dsp,
+                    nullptr, &err),
+                "legacy virtual RomFS fallback failed: " + err);
+        uint32_t restoredWord = 0U;
+        Require(resolverCalls >= 1U &&
+                    dst->Process->Memory().Read32(0x14000100U, &restoredWord) &&
+                    restoredWord == 0x11112222U &&
+                    dst->Process->PrimaryThreadState().r[5] == 0x33334444U,
+                "legacy virtual RomFS fallback did not restore guest RAM/regs");
+    }
+
+    ClearHotSavestateCache();
+    std::filesystem::remove_all(root, ignored);
+}
+
 } // namespace
 
 int main() {
     TestSaveStateWithParkedFileRead();
+    TestDspRegionExpansionAndV4AtomicRollback();
+    TestRomFsOverridePreValidationIsAtomic();
     Require(!ShouldCaptureNativeA32AutomatedState(false, false, 100U, 0U),
             "automated capture ignored an unavailable frame contract");
     Require(!ShouldCaptureNativeA32AutomatedState(true, true, 100U, 0U),
