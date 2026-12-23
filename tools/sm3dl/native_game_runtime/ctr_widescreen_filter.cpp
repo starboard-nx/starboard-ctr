@@ -62,6 +62,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperModalPanelSeenThisPass = false;
     mUpperModalSuppressGracePasses = 0U;
     mUpperDimScrimSeenThisPass = false;
+    mUpperFullscreenFadeCoverSeenThisPass = false;
     mUpperPauseMenuSeenThisPass = false;
     mUpperCenterModalSeenThisPass = false;
     mUpperBandDialogSeenThisPass = false;
@@ -309,9 +310,12 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             }
         }
         mUpperWideOverlaySeenThisPass = false;
+        const bool upperFullscreenFadeCover = mUpperFullscreenFadeCoverSeenThisPass;
+        mUpperFullscreenFadeCoverSeenThisPass = false;
         const bool hudComposeReady =
             mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
             !mLowerHudSuppressed.load(std::memory_order_relaxed) &&
+            !upperFullscreenFadeCover &&
             mUpperPauseDimStreak < 2U &&
             mLowerHudRegionCount > 0U &&
             (!mLowerHudRequiresUpper3dScene || mCurrentUpper3dSceneSeen) &&
@@ -360,6 +364,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperTopDialogSeenThisPass = false;
         mUpperModalPanelSeenThisPass = false;
         mUpperDimScrimSeenThisPass = false;
+        mUpperFullscreenFadeCoverSeenThisPass = false;
         mUpperPauseMenuSeenThisPass = false;
         mUpperCenterModalSeenThisPass = false;
         if (mCurrentUpper3dSceneSeen) {
@@ -980,6 +985,13 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         (activeIdx >= 0 && activeIdx < static_cast<int>(mSubtitleLastRawBottomY.size()))
                             ? mSubtitleLastRawBottomY[static_cast<size_t>(activeIdx)]
                             : 0.0F;
+                    if (sub.AlignBottomToContent && rawAnchor <= sub.SrcTop) {
+                        // Frame 1 of a new caption block has recorded its raw bottom Y above
+                        // (mCurrentSubtitleRawMaxBottom); skip emitting this unmeasured frame
+                        // so Frame 2 appears immediately at its final resting Y without jumping.
+                        ++mStats.DroppedLowerHudDraws;
+                        return false;
+                    }
                     CtrSingleScreenPlacement placement{};
                     placement.Scale = sub.Scale;
                     placement.AnchorX = (sub.SrcLeft + sub.SrcRight) * 0.5F;
@@ -1227,6 +1239,20 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     if (mUpperTransfersThisFrame == 0U && IsAlphaBlendedDimQuad(registers)) {
                         mUpperDimScrimSeenThisPass = true;
                     }
+                    if (mUpperTransfersThisFrame == 0U && !IsAdditiveBlendQuad(registers)) {
+                        const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
+                        const uint32_t tex0Dim = registers[0x082U];
+                        const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
+                        const uint32_t tex0H = tex0Dim & 0x7FFU;
+                        const bool isCaptureFadeQuad =
+                            texEnabled &&
+                            ((tex0W == 256U && tex0H == 512U) || (tex0W == 512U && tex0H == 256U));
+                        const bool isOpaquePost3dFade =
+                            mCurrentUpper3dSceneSeen && !texEnabled && ((registers[0x100U] & 0x100U) == 0U);
+                        if (isCaptureFadeQuad || isOpaquePost3dFade) {
+                            mUpperFullscreenFadeCoverSeenThisPass = true;
+                        }
+                    }
                     mQueue.SetNextDrawWidescreen(1U, 0.0F);
                     ++mStats.UpperOrthoStretchedDraws;
                     return true;
@@ -1360,6 +1386,24 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             if (mUpperTransfersThisFrame == 0U && isDepthlessColorOverlay &&
                 IsAlphaBlendedDimQuad(registers)) {
                 mUpperDimScrimSeenThisPass = true;
+            }
+            if (mUpperTransfersThisFrame == 0U && isDepthlessColorOverlay &&
+                !IsAdditiveBlendQuad(registers)) {
+                const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
+                const uint32_t tex0Dim = registers[0x082U];
+                const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
+                const uint32_t tex0H = tex0Dim & 0x7FFU;
+                const bool isCaptureFadeQuad =
+                    texEnabled &&
+                    ((tex0W == 256U && tex0H == 512U) || (tex0W == 512U && tex0H == 256U));
+                const bool isPost3dFade =
+                    !texEnabled && !mUpperPauseMenuSeenThisPass &&
+                    !mUpperBandDialogSeenThisPass &&
+                    (((registers[0x100U] & 0x100U) == 0U && mCurrentUpper3dSceneSeen) ||
+                     IsAlphaBlendedDimQuad(registers));
+                if (isCaptureFadeQuad || isPost3dFade) {
+                    mUpperFullscreenFadeCoverSeenThisPass = true;
+                }
             }
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
             ++mStats.UpperOrthoStretchedDraws;
@@ -2047,15 +2091,21 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
     // not shrink whatever is drawn in its area the frame after it goes.
     const bool carried =
         !mUpperDialogTransformHeldLastPass || (lowerModalActive && upper3dSceneRecent && top >= 150.0F);
+    const bool isAdditiveDialogGlow =
+        IsAdditiveBlendQuad(registers) && ((registers[0x080U] & 0x07U) != 0U) &&
+        std::fabs((left + right) * 0.5F - 200.0F) <= 12.0F &&
+        drawW >= 300.0F && drawH >= 52.0F && drawH <= 115.0F;
     const bool bottomActive =
         mUpperBottomDialogSeenThisPass ||
         (carried && (mUpperBottomDialogActive.load(std::memory_order_relaxed) ||
-                     mUpperBottomDialogGracePasses > 0U));
+                     mUpperBottomDialogGracePasses > 0U)) ||
+        (isAdditiveDialogGlow && top >= 120.0F && bottom <= cfg.SrcBottom + kTol);
     const bool topActive =
         cfg.ApplyToTopDialog && cfg.TopSrcBottom > cfg.TopSrcTop &&
         (mUpperTopDialogSeenThisPass ||
          (carried && (mUpperTopDialogActive.load(std::memory_order_relaxed) ||
-                      mUpperTopDialogGracePasses > 0U)));
+                      mUpperTopDialogGracePasses > 0U)) ||
+         (isAdditiveDialogGlow && top >= cfg.TopSrcTop - kTol && bottom <= 110.0F));
     float anchorY = 0.0F;
     float targetY = 0.0F;
     bool matched = false;

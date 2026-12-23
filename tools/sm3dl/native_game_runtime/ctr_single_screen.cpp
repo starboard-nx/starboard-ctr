@@ -362,10 +362,20 @@ void CtrSingleScreenComposer::ResetPrediction() {
     mLowerFadeAppliedAtEnd = false;
     mLowerFadeMeasuredWhite = false;
     mLowerFadeAppliedWhite = false;
+    mUpperWhiteFadeMeasured = 0.0F;
+    mUpperWhiteFadeApplied = 0.0F;
+    mPublishedUpperFadeAlpha.store(0.0F, std::memory_order_relaxed);
     mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
     mMapWorldLabelMinLeftThisFrame = kCtrUpperScreenWidth;
     mMapLivesMinLeftThisFrame = kCtrUpperScreenWidth;
     mMapLivesMaxRightThisFrame = 0.0F;
+    mPublishedLivesIconValid.store(mLivesIconThisFrame.Valid, std::memory_order_relaxed);
+    if (mLivesIconThisFrame.Valid) {
+        mPublishedLivesIconRightFrac.store(mLivesIconThisFrame.RightFrac, std::memory_order_relaxed);
+        mPublishedLivesIconCenterYFrac.store(mLivesIconThisFrame.CenterYFrac, std::memory_order_relaxed);
+        mPublishedLivesIconHeightFrac.store(mLivesIconThisFrame.HeightFrac, std::memory_order_relaxed);
+    }
+    mLivesIconThisFrame = {};
     mMapMedalTotalMinLeftThisFrame = kCtrUpperScreenWidth;
     mMapMedalTotalMaxRightThisFrame = 0.0F;
     mMapMedalTotalMinTopThisFrame = kCtrUpperScreenHeight;
@@ -441,6 +451,8 @@ void CtrSingleScreenComposer::Reset() {
     mResultTransitionFromCourse = false;
     mUpperIris = {};
     mPrevUpperIris = {};
+    mUpperPhotoFrameSeenThisFrame = false;
+    mPrevUpperPhotoFrameActive = false;
     mUpperCurtain = {};
     mStarMedalPulseActive.fill(false);
     mStarMedalPulseStart = {};
@@ -458,6 +470,13 @@ void CtrSingleScreenComposer::Reset() {
     mMapWorldLabelAnchorX = 11.0F;
     mMapLivesMinLeftThisFrame = kCtrUpperScreenWidth;
     mMapLivesMaxRightThisFrame = 0.0F;
+    mPublishedLivesIconValid.store(mLivesIconThisFrame.Valid, std::memory_order_relaxed);
+    if (mLivesIconThisFrame.Valid) {
+        mPublishedLivesIconRightFrac.store(mLivesIconThisFrame.RightFrac, std::memory_order_relaxed);
+        mPublishedLivesIconCenterYFrac.store(mLivesIconThisFrame.CenterYFrac, std::memory_order_relaxed);
+        mPublishedLivesIconHeightFrac.store(mLivesIconThisFrame.HeightFrac, std::memory_order_relaxed);
+    }
+    mLivesIconThisFrame = {};
     mMapLivesMinLeft = 340.0F;
     mMapLivesMaxRight = 394.6F;
     mMapMedalTotalMinLeftThisFrame = kCtrUpperScreenWidth;
@@ -496,6 +515,9 @@ void CtrSingleScreenComposer::Reset() {
     mLowerFadeAppliedAtEnd = false;
     mLowerFadeMeasuredWhite = false;
     mLowerFadeAppliedWhite = false;
+    mUpperWhiteFadeMeasured = 0.0F;
+    mUpperWhiteFadeApplied = 0.0F;
+    mPublishedUpperFadeAlpha.store(0.0F, std::memory_order_relaxed);
     mPieceThisFrame = false;
     mLastLowerFadedOut.store(false, std::memory_order_relaxed);
     mHintStrength.store(1.0F, std::memory_order_relaxed);
@@ -511,6 +533,8 @@ void CtrSingleScreenComposer::Reset() {
     mMapFadeArmed = false;
     mMapFadeThisFrame = false;
     mMapFadeOtherPiece = false;
+    mMapCurtainWipeThisFrame = false;
+    mMapFadePatchesUncoveredThisFrame = false;
     mMapFadeAlpha = 0.0F;
     mMapRevealLayerMeasured = false;
     mMapRevealLayerApplied = false;
@@ -529,6 +553,8 @@ void CtrSingleScreenComposer::Reset() {
         mLastPlaced.clear();
         mLastPlacedScene = initialScene;
         mLastPlacedHudScale = HudScale();
+        mPublishedUpperCurtain = {};
+        mPublishedUpperCurtainActive.store(false, std::memory_order_relaxed);
         mPublishedScene.store(initialScene, std::memory_order_release);
     }
 
@@ -1010,10 +1036,14 @@ void CtrSingleScreenComposer::NoteUpperCurtain(const Sm3dlPicaDecodedDrawState& 
     // the full screen height with top near 0 and bottom near 240.
     if (width < 740.0F || width > 860.0F || height < 230.0F || height > 254.0F) return;
     if (upper.Top < -14.0F || upper.Top > 14.0F || upper.Bottom < 226.0F || upper.Bottom > 254.0F) return;
-    if (upper.Right <= 1.0F || upper.Left >= kCtrUpperScreenWidth - 1.0F) return;
+    if (upper.Right <= 0.0F || upper.Left >= kCtrUpperScreenWidth) return;
     const float wideFactor = std::max(mWideFactor, 1.0F);
-    const float presentedLeft = upper.Left * wideFactor;
-    const float presentedRight = upper.Right * wideFactor;
+    const float centred = (wideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F;
+    const bool fillsView =
+        (upper.Left <= 1.0F && upper.Right >= kCtrUpperScreenWidth - 1.0F) ||
+        upper.Right <= 0.0F || upper.Left >= kCtrUpperScreenWidth;
+    const float presentedLeft = fillsView ? upper.Left * wideFactor : upper.Left + centred;
+    const float presentedRight = fillsView ? upper.Right * wideFactor : upper.Right + centred;
     if (!mUpperCurtain.Active) {
         mUpperCurtain.Active = true;
         mUpperCurtain.Left = presentedLeft;
@@ -1028,6 +1058,29 @@ bool CtrSingleScreenComposer::CoveredByUpperCurtain(float presentedX) const noex
     return mUpperCurtain.Active && presentedX >= mUpperCurtain.Left && presentedX <= mUpperCurtain.Right;
 }
 
+void CtrSingleScreenComposer::NoteUpperFade(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state,
+                                            const CtrLowerScreenRect& upper) {
+    if (mUpperScene != CtrSingleScreenScene::Course || !upper.Valid() ||
+        state.VertexInput.VertexCount == 0U || state.VertexInput.VertexCount > 12U) {
+        return;
+    }
+    if (upper.Left > 4.0F || upper.Top > 4.0F ||
+        upper.Right < kCtrUpperScreenWidth - 4.0F || upper.Bottom < kCtrUpperScreenHeight - 4.0F) {
+        return;
+    }
+    if (state.Textures[0].Enabled &&
+        (state.Textures[0].Width > 16U || state.Textures[0].Height > 16U)) {
+        return;
+    }
+    if (const auto color = MeasureVertexColor(draw, state)) {
+        const bool isWhite = (*color)[0] > 0.95F && (*color)[1] > 0.95F && (*color)[2] > 0.95F;
+        const float alpha = std::clamp((*color)[3], 0.0F, 1.0F);
+        if (isWhite && alpha > 0.001F) {
+            mUpperWhiteFadeMeasured = std::max(mUpperWhiteFadeMeasured, alpha);
+        }
+    }
+}
+
 // The world map's own fade layer: a white quad over the whole lower screen
 // with an 8x64 texture (a vertical gradient). At a world change its vertex
 // alpha rises from 0 to 1 over the copy of the picture; on the new map it is
@@ -1040,6 +1093,20 @@ static bool IsMapFadeLayer(const CtrLowerScreenElement& element) noexcept {
            element.Bounds.Right >= kCtrLowerScreenWidth - kTolerance &&
            element.Bounds.Bottom >= kCtrLowerScreenHeight - kTolerance && element.Color[0] >= 0.99F &&
            element.Color[1] >= 0.99F && element.Color[2] >= 0.99F;
+}
+
+static bool IsLowerCurtainWipe(const CtrLowerScreenElement& element) noexcept {
+    if (!element.AfterFrameCapture || !element.BoundsKnown ||
+        element.TextureWidth != 32U || element.TextureHeight != 32U ||
+        element.VertexCount == 0U || element.VertexCount > 12U) {
+        return false;
+    }
+    const float width = element.Bounds.Right - element.Bounds.Left;
+    const float height = element.Bounds.Bottom - element.Bounds.Top;
+    return width >= 740.0F && width <= 860.0F &&
+           height >= 230.0F && height <= 254.0F &&
+           element.Bounds.Top >= -14.0F && element.Bounds.Top <= 14.0F &&
+           element.Bounds.Bottom >= 226.0F && element.Bounds.Bottom <= 254.0F;
 }
 
 // The fade a placed piece takes: last frame's fade layer, in the same scene.
@@ -1060,9 +1127,13 @@ float CtrSingleScreenComposer::LowerFadeFor(const CtrLowerScreenElement& element
     // menu populates still inherit the fade) or FileSelect's white fade layer
     // (which is drawn before the back button and cursor corner brackets).
     const bool coversElement = mLowerFadeAppliedAtEnd || mElements.size() <= mLowerFadeAppliedIndex ||
-                               (mScene == CtrSingleScreenScene::FileSelect && mLowerFadeAppliedWhite);
+                               ((mScene == CtrSingleScreenScene::FileSelect || mScene == CtrSingleScreenScene::Course) &&
+                                mLowerFadeAppliedWhite);
     if (mLowerFadeApplied > 0.001F && sameScene(mLowerFadeScene) && coversElement) {
         fade = mLowerFadeApplied;
+    }
+    if (mScene == CtrSingleScreenScene::Course && mUpperWhiteFadeApplied > 0.001F) {
+        fade = std::max(fade, mUpperWhiteFadeApplied);
     }
     // While the new world map's 8x64 vertical white wipe layer is still active
     // on the lower screen, keep relocated map pieces hidden so they do not
@@ -1334,8 +1405,10 @@ void CtrSingleScreenComposer::RefineUpperPlacement(const Sm3dlPicaDecodedDrawSta
             const float medalTotalHeight = std::max(1.0F, mMapMedalTotalMaxBottom - mMapMedalTotalMinTop);
             const float medalTotalNorm = std::clamp(kMapMedalTotalNormalHeight / medalTotalHeight, 0.45F, 1.15F);
             const float effectiveMedalScale = kMapMedalTotalScale * medalTotalNorm * hudScale;
+            const float hudScaleClamped = ClampCtrHudScale(hudScale);
+            const float mapLivesShift = LivesSecondaryIconShift() * hudScaleClamped;
             const float statColWidth = std::max(
-                std::max(0.0F, mMapLivesMaxRight - mMapLivesMinLeft) * (kMapLivesScale * hudScale),
+                std::max(0.0F, mMapLivesMaxRight - mMapLivesMinLeft) * (kMapLivesScale * hudScale) + mapLivesShift,
                 std::max(0.0F, mMapMedalTotalMaxRight - mMapMedalTotalMinLeft) * effectiveMedalScale);
             const float statColLeft = kMapHudRightEdge - statColWidth;
             if (upper.Top >= -4.0F && upper.Bottom <= 44.0F && upper.Left >= -4.0F && upper.Right <= 122.0F) {
@@ -1350,6 +1423,24 @@ void CtrSingleScreenComposer::RefineUpperPlacement(const Sm3dlPicaDecodedDrawSta
                 }
                 placement.AnchorX = mMapLivesMinLeft;
                 placement.TargetX = statColLeft;
+                const float livesIconLeft = std::min(mMapLivesMinLeft, mMapLivesMinLeftThisFrame);
+                const bool isMapLivesValue = upper.Left >= livesIconLeft + 12.0F;
+                if (mapLivesShift > 0.0F && isMapLivesValue) {
+                    placement.TargetX += mapLivesShift;
+                } else if (recordStats && !isMapLivesValue && upper.Width() >= 10.0F && upper.Height() >= 10.0F) {
+                    const float wf = std::max(mWideFactor, 1.0F);
+                    const float targetRight =
+                        placement.TargetX + (upper.Right - placement.AnchorX) * placement.Scale;
+                    const float presentedRight = (wf - 1.0F) * kCtrUpperScreenWidth + targetRight;
+                    const float targetCenterY =
+                        placement.TargetY + (upper.CenterY() - placement.AnchorY) * placement.Scale;
+                    mLivesIconThisFrame = {
+                        true,
+                        presentedRight / (kCtrUpperScreenWidth * wf),
+                        targetCenterY / kCtrUpperScreenHeight,
+                        (upper.Height() * placement.Scale) / kCtrUpperScreenHeight,
+                    };
+                }
             } else if (upper.Top >= 170.0F && upper.Bottom <= 256.0F && upper.Left >= 90.0F && upper.Right <= 310.0F) {
                 if (recordStats) {
                     mMapMedalTotalMinLeftThisFrame = std::min(mMapMedalTotalMinLeftThisFrame, upper.Left);
@@ -1402,6 +1493,7 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
     if (isLayoutRow) {
         NoteUpperIris(draw, state, upper);
         NoteUpperCurtain(state, upper);
+        NoteUpperFade(draw, state, upper);
     }
     const bool coveredByWindow =
         (mScene == CtrSingleScreenScene::Window || mScene == CtrSingleScreenScene::Dialog);
@@ -1709,26 +1801,79 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             // aligned with the scene (the last castle has 12-vertex quads of
             // full height beside the view).
             constexpr uint32_t kMaximumScreenQuadVertices = 12U;
+            constexpr uint32_t kScreenWindowFrameVertices = 24U;
             bool fillsView = false;
-            if (!coinShinePiece && registers[kVertexCountRegister] <= kMaximumScreenQuadVertices) {
+            const uint32_t vertexCount = registers[kVertexCountRegister];
+            const bool isLayoutProj = CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow);
+            const bool irisActive =
+                mUpperIris.RadiusY > 0.0F ||
+                (mPrevUpperIris.RadiusY > 0.0F && mPrevUpperIris.RadiusY <= 260.0F);
+            const bool photoCardScene =
+                wide && isLayoutProj && !coinShinePiece &&
+                (mUpperScene == CtrSingleScreenScene::PhotoAlbumMenu ||
+                 mUpperPhotoFrameSeenThisFrame || mPrevUpperPhotoFrameActive);
+            if (!coinShinePiece &&
+                (vertexCount <= kMaximumScreenQuadVertices ||
+                 (vertexCount == kScreenWindowFrameVertices && isLayoutProj))) {
                 if (EnsureScratchDecoded(draw)) {
                     const auto& st = mScratchDecodedState;
-                    const bool irisActive =
-                        mUpperIris.RadiusY > 0.0F ||
-                        (mPrevUpperIris.RadiusY > 0.0F && mPrevUpperIris.RadiusY <= 260.0F);
-                    if (irisActive && CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) &&
-                        st.Textures[0].Enabled && st.Textures[0].Width == 128U &&
-                        st.Textures[0].Height == 128U) {
+                    if (vertexCount == kScreenWindowFrameVertices) {
+                        // A 1-frame nw::lyt::Window border matching the exact 400x240
+                        // native screen (e.g. cutscene photo white WinFrame: 24 vertices,
+                        // hollow 4-bar border whose inner vertices sit inside the screen,
+                        // so cornersOnly MUST be false). Stretching it (and all sibling
+                        // photo layers) to 16:9 keeps characters, parallax backgrounds,
+                        // and the white frame locked in exact registration with zero
+                        // sidebars or sliced sprites. Oversized WinWipeRing iris frames
+                        // exceed +/-1.05 NDC and stay excluded.
+                        const bool frameTexOk =
+                            !st.Textures[0].Enabled ||
+                            (st.Textures[0].Width <= 32U && st.Textures[0].Height <= 32U);
+                        if (frameTexOk) {
+                            const NdcBounds bounds = MeasureNdc(draw, st, /*cornersOnly=*/false);
+                            const bool isExactPhotoFrame =
+                                bounds.Known &&
+                                bounds.MinY <= -0.99F && bounds.MinY >= -1.03F &&
+                                bounds.MaxY >= 0.99F && bounds.MaxY <= 1.03F &&
+                                bounds.MinX <= -0.99F && bounds.MinX >= -1.03F &&
+                                bounds.MaxX >= 0.99F && bounds.MaxX <= 1.03F;
+                            if (isExactPhotoFrame) {
+                                mUpperPhotoFrameSeenThisFrame = true;
+                                fillsView = true;
+                            }
+                        }
+                    } else if (irisActive && isLayoutProj &&
+                               st.Textures[0].Enabled && st.Textures[0].Width == 128U &&
+                               st.Textures[0].Height == 128U) {
                         // Keep the 128x128 iris ring center unstretched so it matches
                         // the 24-vertex outer black frame (which always takes 1/mWideFactor)
                         // at every radius without horizontal overlap bars or ovalizing.
                         fillsView = false;
+                    } else if (photoCardScene) {
+                        // Photo Album & story cutscene photo cards: stretch every layout
+                        // layer (PicBG, PicBody, PicKuribo, PicPeach, PicLeaf, WinFrame,
+                        // PicFlash) together by the same 16:9 factor so parallax artwork
+                        // and foreground sprites stay aligned cleanly inside WinFrame.
+                        fillsView = true;
                     } else {
                         const NdcBounds bounds = MeasureNdc(draw, st, true);
-                        fillsView = bounds.Known && ((bounds.MinY <= -0.995F && bounds.MaxY >= 0.995F) ||
-                                                     (bounds.MinX <= -0.995F && bounds.MaxX >= 0.995F &&
-                                                      (bounds.MinY >= 1.0F || bounds.MaxY <= -1.0F)));
+                        fillsView = bounds.Known &&
+                                    ((bounds.MinY <= -0.995F && bounds.MaxY >= 0.995F) ||
+                                     (bounds.MinX <= -0.995F && bounds.MaxX >= 0.995F &&
+                                      (bounds.MinY >= 1.0F || bounds.MaxY <= -1.0F)) ||
+                                     (isLayoutProj && !irisActive &&
+                                      (bounds.MinY >= 0.995F || bounds.MaxY <= -0.995F)));
                     }
+                }
+            } else if (photoCardScene && !irisActive) {
+                fillsView = true;
+            }
+            if (!fillsView && wide && isLayoutProj && !coinShinePiece && !irisActive &&
+                vertexCount > kMaximumScreenQuadVertices && vertexCount <= 256U &&
+                EnsureScratchDecoded(draw)) {
+                const NdcBounds bounds = MeasureNdc(draw, mScratchDecodedState, /*cornersOnly=*/false);
+                if (bounds.Known && (bounds.MinY >= 0.995F || bounds.MaxY <= -0.995F)) {
+                    fillsView = true;
                 }
             }
             if (fillsView) {
@@ -1979,6 +2124,8 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     const auto* rule = FindCtrSingleScreenRegionRule(mScene, element);
     auto placement = PlaceCtrLowerScreenElement(
         mScene, element, mCourseTimerHidden.load(std::memory_order_relaxed), hudScale);
+    const float livesBaseTargetX = placement.TargetX;
+    const float livesShift = LivesSecondaryIconShift();
     if ((mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Pause ||
          mScene == CtrSingleScreenScene::TitleMenu) &&
         rule != nullptr && rule->Name == "lives" && !placement.Hidden && element.BoundsKnown) {
@@ -1986,6 +2133,23 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
             mCourseLivesMinLeftThisFrame = std::min(mCourseLivesMinLeftThisFrame, element.Bounds.Left);
         }
         placement.AnchorX = mCourseLivesAnchorX;
+        const float livesIconLeft = std::min(mCourseLivesAnchorX, mCourseLivesMinLeftThisFrame);
+        const bool isLivesValue = IsCtrCourseLivesValueElement(element, livesIconLeft);
+        if (livesShift > 0.0F && isLivesValue) {
+            placement.TargetX += livesShift * ClampCtrHudScale(hudScale);
+        } else if (!isLivesValue && element.Bounds.Width() >= 10.0F && element.Bounds.Height() >= 10.0F) {
+            const float wf = std::max(mWideFactor, 1.0F);
+            const float targetRight =
+                placement.TargetX + (element.Bounds.Right - placement.AnchorX) * placement.Scale;
+            const float targetCenterY =
+                placement.TargetY + (element.Bounds.CenterY() - placement.AnchorY) * placement.Scale;
+            mLivesIconThisFrame = {
+                true,
+                targetRight / (kCtrUpperScreenWidth * wf),
+                targetCenterY / kCtrUpperScreenHeight,
+                (element.Bounds.Height() * placement.Scale) / kCtrUpperScreenHeight,
+            };
+        }
     }
     if (mScene == CtrSingleScreenScene::Map && rule != nullptr && !placement.Hidden && element.BoundsKnown) {
         // A world chosen with L and R and not tapped yet: the arrow and the
@@ -2018,10 +2182,10 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
             return DrawMapFadePatches(draw, state, placement, true, submit, error);
         }
         if (mMapFadeThisFrame) {
-            // Only the world change's own layer. The Mario/Luigi switch
-            // draws the copy and then a black 8x8 layer while the upper
-            // screen closes a circle: patches under that layer stood as
-            // bright rectangles in the dark picture.
+            // Only the world change's own layer, or a level-entry wipe curtain
+            // sweeping across the upper screen while the lower pass draws the
+            // captured picture + matching curtain. A black/white 8x8 fade layer
+            // (character switch under the closing circle) still disarms patches.
             if (element.AfterFrameCapture && IsMapFadeLayer(element)) {
                 mMapFadeAlpha = std::clamp(element.Color[3], 0.0F, 1.0F);
                 if (mMapFadeAlpha <= 0.001F) {
@@ -2029,6 +2193,12 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
                     return true;
                 }
                 return DrawMapFadePatches(draw, state, placement, false, submit, error);
+            }
+            if ((mUpperCurtain.Active || IsLowerCurtainWipe(element)) &&
+                element.AfterFrameCapture && !IsCtrLowerScreenFadeLayer(element)) {
+                mMapCurtainWipeThisFrame = true;
+                ++mStats.HiddenDraws;
+                return true;
             }
             mMapFadeOtherPiece = true;
             if (mDebug) {
@@ -2142,7 +2312,7 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
         float testX = upper.CenterX() + shift;
         float testY = upper.CenterY();
         if (rule != nullptr && rule->Name == "lives") {
-            testX = placement.TargetX + 20.0F * hudScale + shift;
+            testX = livesBaseTargetX + (20.0F + livesShift * 0.5F) * hudScale + shift;
             testY = placement.TargetY;
         } else if (rule != nullptr && rule->Name == "star_medals") {
             testX = placement.TargetX - 22.0F * hudScale + shift;
@@ -2211,6 +2381,10 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
                  mScene == CtrSingleScreenScene::TitleMenu) &&
                 rule->Name == "lives" && !ref.Hidden && element.BoundsKnown) {
                 ref.AnchorX = mCourseLivesAnchorX;
+                const float livesIconLeft = std::min(mCourseLivesAnchorX, mCourseLivesMinLeftThisFrame);
+                if (livesShift > 0.0F && IsCtrCourseLivesValueElement(element, livesIconLeft)) {
+                    ref.TargetX += livesShift * ClampCtrHudScale(refScale);
+                }
             }
             if (mScene == CtrSingleScreenScene::Map && !ref.Hidden && element.BoundsKnown) {
                 const int preview = mMapTabPreview.load(std::memory_order_relaxed);
@@ -2414,7 +2588,37 @@ bool CtrSingleScreenComposer::DrawMapFadePatches(const DrawView& draw, const Sm3
         std::fprintf(stderr, "SM3DL_MAP_FADE copy without its clip row frame=%llu\n",
                      static_cast<unsigned long long>(mStats.Frames));
     }
+    bool anyDrawn = false;
     for (const auto& patch : mMapFadePatches) {
+        float clippedLeft = patch.Left;
+        float clippedRight = patch.Right;
+        if (mUpperCurtain.Active) {
+            if (mUpperCurtain.Left <= clippedLeft && mUpperCurtain.Right >= clippedRight) {
+                clippedRight = clippedLeft;
+            } else if (mUpperCurtain.Left > clippedLeft && mUpperCurtain.Left < clippedRight) {
+                clippedRight = std::min(clippedRight, mUpperCurtain.Left);
+            } else if (mUpperCurtain.Left <= clippedLeft && mUpperCurtain.Right > clippedLeft) {
+                clippedLeft = std::max(clippedLeft, mUpperCurtain.Right);
+            }
+        }
+        if (clippedRight - clippedLeft <= 0.5F) {
+            continue;
+        }
+        // The patch on the target: presented (x right, y down) is target
+        // pixel (240 - y, 400 - x); a stretched draw's 400 target lines span
+        // the widened picture.
+        const auto line = [](float value, float last) {
+            return static_cast<uint16_t>(std::clamp(value, 0.0F, last));
+        };
+        Sm3dlPicaScissorState clip;
+        clip.Mode = Sm3dlPicaScissorMode::Include;
+        clip.X1 = line(std::floor(kCtrUpperScreenHeight - patch.Bottom), kCtrUpperScreenHeight - 1.0F);
+        clip.X2 = line(std::ceil(kCtrUpperScreenHeight - patch.Top) - 1.0F, kCtrUpperScreenHeight - 1.0F);
+        clip.Y1 = line(std::floor(kCtrUpperScreenWidth - clippedRight / wide), kCtrUpperScreenWidth - 1.0F);
+        clip.Y2 = line(std::ceil(kCtrUpperScreenWidth - clippedLeft / wide) - 1.0F, kCtrUpperScreenWidth - 1.0F);
+        if (clip.X2 < clip.X1 || clip.Y2 < clip.Y1) {
+            continue;
+        }
         Sm3dlPicaViewportState viewport = state.Viewport;
         if (copy) {
             viewport.HalfWidth = placed.HalfWidth;
@@ -2441,22 +2645,17 @@ bool CtrSingleScreenComposer::DrawMapFadePatches(const DrawView& draw, const Sm3
         }
         mQueue.SetNextDrawViewport(viewport);
         if (mWideFactor > 1.0F) mQueue.SetNextDrawWidescreen(1U, 0.0F);
-        // The patch on the target: presented (x right, y down) is target
-        // pixel (240 - y, 400 - x); a stretched draw's 400 target lines span
-        // the widened picture.
-        const auto line = [](float value, float last) {
-            return static_cast<uint16_t>(std::clamp(value, 0.0F, last));
-        };
-        Sm3dlPicaScissorState clip;
-        clip.Mode = Sm3dlPicaScissorMode::Include;
-        clip.X1 = line(std::floor(kCtrUpperScreenHeight - patch.Bottom), kCtrUpperScreenHeight - 1.0F);
-        clip.X2 = line(std::ceil(kCtrUpperScreenHeight - patch.Top) - 1.0F, kCtrUpperScreenHeight - 1.0F);
-        clip.Y1 = line(std::floor(kCtrUpperScreenWidth - patch.Right / wide), kCtrUpperScreenWidth - 1.0F);
-        clip.Y2 = line(std::ceil(kCtrUpperScreenWidth - patch.Left / wide) - 1.0F, kCtrUpperScreenWidth - 1.0F);
         mQueue.SetNextDrawTargetClip(clip);
         mQueue.SetNextDrawDecodedState(&state);
         if (!submit(error)) return false;
         ++mStats.RelocatedDraws;
+        anyDrawn = true;
+    }
+    if (copy) {
+        mMapFadePatchesUncoveredThisFrame = anyDrawn;
+    }
+    if (!anyDrawn) {
+        ++mStats.HiddenDraws;
     }
     return true;
 }
@@ -2737,8 +2936,14 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     ++mStats.Frames;
     mLastLowerFadedOut.store(mLowerFadeMeasured > 0.5F, std::memory_order_relaxed);
     {
-        // The world map's fade: this frame drew patches and nothing else.
-        const bool mapFade = mMapFadeArmed && mMapFadeThisFrame && !mMapFadeOtherPiece;
+        // The world map's fade (or an active level-entry wipe curtain while at
+        // least one map patch remains uncovered): this frame drew patches and
+        // nothing unexpected.
+        const bool mapCurtainWipe =
+            mMapFadeArmed && mMapFadeThisFrame && mMapCurtainWipeThisFrame && !mMapFadeOtherPiece;
+        const bool mapFade =
+            mMapFadeArmed && mMapFadeThisFrame && !mMapFadeOtherPiece &&
+            (!mUpperCurtain.Active || mMapFadePatchesUncoveredThisFrame);
         if (mScene == CtrSingleScreenScene::Map && !mPlaced.empty() && !mMapFadeThisFrame) {
             // The map's pieces, gathered into the strip's and the track's
             // rectangle on the presented picture.
@@ -2778,9 +2983,29 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         const bool cutsceneHidden = mCutsceneBarsThisFrame && CtrSingleScreenSceneHidesUnderCutsceneBars(mScene);
         const bool mapRevealWipe = mScene == CtrSingleScreenScene::Map && mMapRevealLayerMeasured && MapFadeEnabled();
         const bool mapHudWaiting =
-            mScene == CtrSingleScreenScene::Map &&
+            mScene == CtrSingleScreenScene::Map && !mapFade &&
             (!mMapTabsVisibleLastFrame || (mMapUpperHudEverSeen && !mMapUpperHudSeenThisFrame));
-        mMapFadeHints.store(mapFade, std::memory_order_relaxed);
+        bool mapFadeHints = mapFade;
+        if (mapFade && mapCurtainWipe) {
+            const int tab = mSelectedWorldTab.load(std::memory_order_relaxed);
+            const uint8_t mask = mUnlockedWorldTabMask.load(std::memory_order_relaxed);
+            const bool charBtn = mCharacterButtonShown.load(std::memory_order_relaxed);
+            const float wide = std::max(mWideFactor, 1.0F);
+            const float hudScale = HudScale();
+            auto hints = CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, tab, charBtn, wide, mask, hudScale);
+            if (hints.empty()) {
+                // Fallback to the L-hint X position when tab metadata was not populated.
+                hints = CtrSingleScreenButtonHints(CtrSingleScreenScene::Map, 1, false, wide, 0x03U, hudScale);
+            }
+            mapFadeHints = false;
+            for (const auto& hint : hints) {
+                if (!CoveredByUpperCurtain(hint.Center.X)) {
+                    mapFadeHints = true;
+                    break;
+                }
+            }
+        }
+        mMapFadeHints.store(mapFadeHints, std::memory_order_relaxed);
         const float scopeProgressThisFrame = EffectiveScopeHudHideProgress();
         // A full-screen 8x8 backdrop/dim layer drawn BEFORE active UI (e.g.
         // Title's backdrop before "Press A" or Pause's scrim before menu rows)
@@ -2818,6 +3043,8 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         mLastPiecesPlaced.store(mapFade || !mPlaced.empty(), std::memory_order_relaxed);
         mMapFadeThisFrame = false;
         mMapFadeOtherPiece = false;
+        mMapCurtainWipeThisFrame = false;
+        mMapFadePatchesUncoveredThisFrame = false;
         mMapFadeAlpha = 0.0F;
         mMapRevealLayerApplied = mMapRevealLayerMeasured;
         mMapRevealLayerMeasured = false;
@@ -2841,6 +3068,9 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     mLowerFadeAppliedIndex = mLowerFadeMeasuredIndex;
     mLowerFadeAppliedAtEnd = mLowerFadeMeasuredAtEnd;
     mLowerFadeAppliedWhite = mLowerFadeMeasuredWhite;
+    mUpperWhiteFadeApplied = mUpperWhiteFadeMeasured;
+    mPublishedUpperFadeAlpha.store(mUpperWhiteFadeApplied, std::memory_order_relaxed);
+    mUpperWhiteFadeMeasured = 0.0F;
     mLowerFadeScene = mForcedScene.value_or(shown);
     mLowerFadeMeasured = 0.0F;
     mLowerFadeMeasuredIndex = 0U;
@@ -2890,6 +3120,13 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     }
     mMapLivesMinLeftThisFrame = kCtrUpperScreenWidth;
     mMapLivesMaxRightThisFrame = 0.0F;
+    mPublishedLivesIconValid.store(mLivesIconThisFrame.Valid, std::memory_order_relaxed);
+    if (mLivesIconThisFrame.Valid) {
+        mPublishedLivesIconRightFrac.store(mLivesIconThisFrame.RightFrac, std::memory_order_relaxed);
+        mPublishedLivesIconCenterYFrac.store(mLivesIconThisFrame.CenterYFrac, std::memory_order_relaxed);
+        mPublishedLivesIconHeightFrac.store(mLivesIconThisFrame.HeightFrac, std::memory_order_relaxed);
+    }
+    mLivesIconThisFrame = {};
     if (mMapMedalTotalMinLeftThisFrame < mMapMedalTotalMaxRightThisFrame &&
         mMapMedalTotalMinLeftThisFrame >= 90.0F && mMapMedalTotalMaxRightThisFrame <= 310.0F) {
         mMapMedalTotalMinLeft = mMapMedalTotalMinLeftThisFrame;
@@ -2943,6 +3180,9 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     mPauseScrimAlphaThisFrame = 0.0F;
     mPrevUpperIris = mUpperIris;
     mUpperIris = {};
+    mPrevUpperPhotoFrameActive = mUpperPhotoFrameSeenThisFrame;
+    mUpperPhotoFrameSeenThisFrame = false;
+    const UpperCurtain publishedUpperCurtain = mUpperCurtain;
     mUpperCurtain = {};
     if (mDebug && (mWideFactor > 1.0F || !mUpperPlaced.empty()) && (mStats.Frames % kDebugReportInterval) == 1U) {
         std::fprintf(stderr,
@@ -3195,9 +3435,17 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         }
         mLastPlacedScene = mScene;
         mLastPlacedHudScale = HudScale();
+        mPublishedUpperCurtain = publishedUpperCurtain;
+        mPublishedUpperCurtainActive.store(publishedUpperCurtain.Active, std::memory_order_relaxed);
         mPublishedScene.store(mScene, std::memory_order_release);
     }
     mPlaced.clear();
+}
+
+bool CtrSingleScreenComposer::UpperCurtainCovers(float presentedX) const {
+    std::lock_guard guard(mPlacedMutex);
+    return mPublishedUpperCurtain.Active && presentedX >= mPublishedUpperCurtain.Left &&
+           presentedX <= mPublishedUpperCurtain.Right;
 }
 
 std::vector<CtrSingleScreenComposer::PlacedElement> CtrSingleScreenComposer::LastPlacedElements() const {

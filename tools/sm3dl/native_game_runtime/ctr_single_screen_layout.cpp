@@ -84,7 +84,7 @@ constexpr float kPauseLevelLabelScale = 0.60F;
 // 0.58x optical scale across all HUD scale presets.
 constexpr CtrLowerScreenRect kCourseCoinsUpperRegion{-24.0F, -28.0F, 122.0F, 54.0F};
 constexpr CtrScreenPoint kCourseCoinsAnchor{3.0F, 16.5F};
-constexpr CtrLowerScreenRect kCourseTimerUpperRegion{272.0F, -24.0F, 416.0F, 50.0F};
+constexpr CtrLowerScreenRect kCourseTimerUpperRegion{264.0F, -32.0F, 416.0F, 64.0F};
 constexpr CtrScreenPoint kCourseTimerAnchor{397.2F, 16.5F};
 // Course Clear -> yellow wipe & tally glide (Unknown right after Course):
 // keep Coins and Timer pinned to their compact Course HUD spots while resting
@@ -294,9 +294,9 @@ constexpr CtrLowerScreenRect kAlbumPageRegion{126.0F, 82.0F, 194.0F, 130.0F};
 constexpr CtrLowerScreenRect kAlbumSaveRegion{42.0F, 188.0F, 328.0F, 244.0F};
 constexpr float kAlbumArrowScale = 0.5F;
 constexpr CtrScreenPoint kAlbumPrevLowerCenter{86.0F, 110.0F};
-constexpr CtrScreenPoint kAlbumPrevUpperCenter{24.0F, 120.0F};
+constexpr CtrScreenPoint kAlbumPrevUpperCenter{30.0F, 120.0F};
 constexpr CtrScreenPoint kAlbumNextLowerCenter{234.0F, 110.0F};
-constexpr CtrScreenPoint kAlbumNextUpperCenter{376.0F, 120.0F};
+constexpr CtrScreenPoint kAlbumNextUpperCenter{370.0F, 120.0F};
 constexpr float kAlbumPageScale = 0.55F;
 constexpr CtrScreenPoint kAlbumPageLowerCenter{160.0F, 106.0F};
 constexpr CtrScreenPoint kAlbumPageUpperCenter{200.0F, 222.0F};
@@ -418,7 +418,7 @@ constexpr CtrScreenPoint kMapReserveSlotTarget{kHudMarginX, 212.0F};
 // Total Star Medal count moved from the bottom strip up beneath Lives at
 // top-right, matched to Lives' icon/digit scale (0.80) and dynamically
 // left-aligned to a shared right-docked stat rail in ctr_single_screen.cpp so
-// Mario sits directly above the Star Medal and × sits directly above ×.
+// Mario sits directly above the Star Medal and x sits directly above x.
 // Expanded vertically (y 170..256) and horizontally (x 90..310) to catch
 // 3-digit enlarged/lifted counters shown on Star-Medal-locked stages;
 // texture filtering rejects MessageFont notices.
@@ -1087,18 +1087,20 @@ std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene
                              {right + gap + iconHeight * 0.5F, middleY}, iconHeight});
         }
     } else if (scene == CtrSingleScreenScene::Course) {
-        // Bottom-right rim of the compact bottom-left item ring, matching
-        // Super Mario 3D World's button badge. The ring stays anchored to the
-        // left edge in widescreen (x offset = 0) and clears y = 226 at all scales.
-        constexpr float kBadgeHeight = 7.5F;
+        // Bottom-right rim of the compact bottom-left reserve-item shortcut ring.
+        // Sized ~28% larger than v0.3 for crisp handheld readability at default
+        // HUD scale while hugging the outer rim without overlapping the item
+        // frame or crossing y = 226 at any HUD scale.
+        constexpr float kBadgeHeight = 9.6F;
         const float reserveScale = kCourseReserveItemScale * s;
         const float radius = kCourseReserveRingRadius * reserveScale;
         const float centerX = kHudMarginX + radius;
         const float centerY = kCtrUpperScreenHeight - kCourseReserveItemBottomMargin - radius;
         const float badgeHeight = kBadgeHeight * s;
-        const float offset = radius * 0.74F;
+        const float offsetX = radius * 0.80F;
+        const float offsetY = radius * 0.62F;
         hints.push_back({CtrButtonHintKind::DpadUp,
-                         {centerX + offset, centerY + offset},
+                         {centerX + offsetX, centerY + offsetY},
                          badgeHeight});
     }
     return hints;
@@ -1373,8 +1375,14 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         // including its slide-in animation before the scope mask finishes appearing.
         placement.Hidden = true;
     } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
-               !scopeActive && kCourseCoinsUpperRegion.Contains(upperBounds, 0.0F) &&
-               (!textureKnown || coinEffectTexture)) {
+               !scopeActive &&
+               (((!textureKnown || hudFontTexture) &&
+                 upperBounds.Left >= 2.0F && upperBounds.Right <= 116.0F &&
+                 upperBounds.Top >= -6.0F && upperBounds.Top <= 11.0F &&
+                 upperBounds.Bottom >= 24.0F && upperBounds.Bottom <= 41.0F &&
+                 upperBounds.Height() >= 22.0F && upperBounds.Height() <= 39.0F) ||
+                (textureKnown && !hudFontTexture && coinEffectTexture &&
+                 kCourseCoinsUpperRegion.Contains(upperBounds, 0.0F)))) {
         if (hideUpperHud && scene == CtrSingleScreenScene::Course) {
             placement.Hidden = true;
         } else {
@@ -1613,6 +1621,11 @@ CtrWidescreenPlacement PlaceCtrWidescreenElement(bool known, float left, float r
     if (centre < kCtrUpperScreenWidth / 3.0F) placement.Shift = -1.0F;
     else if (centre > kCtrUpperScreenWidth * 2.0F / 3.0F) placement.Shift = 1.0F;
     return placement;
+}
+
+bool IsCtrCourseLivesValueElement(const CtrLowerScreenElement& element,
+                                  float livesAnchorLeftX) noexcept {
+    return element.BoundsKnown && element.Bounds.Left >= livesAnchorLeftX + 12.0F;
 }
 
 } // namespace Sm3dlNativeGame

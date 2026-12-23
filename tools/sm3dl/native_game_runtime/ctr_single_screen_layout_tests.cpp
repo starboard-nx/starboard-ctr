@@ -440,6 +440,48 @@ void TestCourseLayout() {
     const auto timerPlacement = PlaceCtrUpperScreenElement(scene, kUpperTimer, 32U, 256U);
     Require(coinsPlacement.Moves && coinsPlacement.Scale < 0.8F && coinsPlacement.WideSide < 0.0F,
             "Coins counter does not move/scale to the left edge");
+    // Individual Coin glyphs across all 4 PictureFont20 sheets (resting y=2..31
+    // and Flash animation y=6..35, Left=5.5, 20, 36, 52) must all relocate
+    // identically to Row 2 alongside the Coin icon.
+    for (const auto& piece : {CtrLowerScreenRect{5.5F, 2.0F, 29.5F, 31.0F},
+                              CtrLowerScreenRect{20.0F, 2.0F, 36.0F, 31.0F},
+                              CtrLowerScreenRect{36.0F, 2.0F, 66.0F, 31.0F},
+                              CtrLowerScreenRect{52.0F, 2.0F, 84.0F, 31.0F},
+                              CtrLowerScreenRect{5.5F, 6.0F, 29.5F, 35.0F},
+                              CtrLowerScreenRect{20.0F, 6.0F, 36.0F, 35.0F},
+                              CtrLowerScreenRect{36.0F, 6.0F, 66.0F, 35.0F},
+                              CtrLowerScreenRect{52.0F, 6.0F, 84.0F, 35.0F}}) {
+        const auto p = PlaceCtrUpperScreenElement(scene, piece, 32U, 256U);
+        Require(p.Moves && Near(p.Scale, coinsPlacement.Scale, 1e-4F) &&
+                    Near(p.AnchorX, coinsPlacement.AnchorX, 1e-4F) &&
+                    Near(p.AnchorY, coinsPlacement.AnchorY, 1e-4F) &&
+                    Near(p.TargetX, coinsPlacement.TargetX, 1e-4F) &&
+                    Near(p.TargetY, coinsPlacement.TargetY, 1e-4F) &&
+                    Near(p.WideSide, coinsPlacement.WideSide, 1e-4F),
+                "Separate Coin digit or glyph draw failed to relocate to Row 2 with Coin icon");
+        const auto hidden = PlaceCtrUpperScreenElement(scene, piece, 32U, 256U, false, false, false, 1.0F, true);
+        Require(hidden.Hidden && !hidden.Moves, "Separate Coin digit draw was not hidden by HideHud");
+    }
+    // GameCountUp popups (exiting clock bonus at x<=0 and Star Medal coin
+    // popup at y=32..55) must NOT match CounterCoin bounds.
+    Require(!PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{-10.0F, 8.0F, 42.0F, 28.0F}, 32U, 256U).Moves &&
+                !PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{22.0F, 32.0F, 77.0F, 55.0F}, 32U, 256U).Moves,
+            "GameCountUp popup draw was falsely relocated as CounterCoin");
+    {
+        CtrLowerScreenElement faceIcon{};
+        faceIcon.Bounds = {220.0F, 6.5F, 248.0F, 35.5F};
+        faceIcon.BoundsKnown = true;
+        CtrLowerScreenElement crossGlyph{};
+        crossGlyph.Bounds = {244.0F, 6.5F, 272.0F, 35.5F};
+        crossGlyph.BoundsKnown = true;
+        CtrLowerScreenElement digits{};
+        digits.Bounds = {268.0F, 6.5F, 310.0F, 35.5F};
+        digits.BoundsKnown = true;
+        Require(!IsCtrCourseLivesValueElement(faceIcon, 220.0F) &&
+                    IsCtrCourseLivesValueElement(crossGlyph, 220.0F) &&
+                    IsCtrCourseLivesValueElement(digits, 220.0F),
+                "IsCtrCourseLivesValueElement failed to separate primary face icon from value glyphs");
+    }
     Require(timerPlacement.Moves && timerPlacement.Scale < 0.85F && timerPlacement.WideSide > 0.0F,
             "Timer counter does not move/scale to the right edge");
     const auto coins = MovedUpperRect(scene, kUpperCoins);
@@ -1706,13 +1748,18 @@ void TestHudScale() {
                     !PlaceCtrReserveItem(CtrSingleScreenScene::Map, rawScale).has_value(),
                 "non-Course scenes must not return a reserve item placement");
 
-        // Course D-pad Up hint scales with ring and strictly clears bottom <= 226.0F.
+        // Course D-pad Up hint scales with ring (~30% larger handheld badge) and
+        // strictly clears bottom <= 226.0F without overlapping the reserve item center.
         const auto courseHints =
             CtrSingleScreenButtonHints(CtrSingleScreenScene::Course, -1, false, 1.0F, 0xFFU, rawScale);
+        const float hintDx = courseHints[0].Center.X - reserveOpt->TargetX;
+        const float hintDy = courseHints[0].Center.Y - reserveOpt->TargetY;
+        const float hintDistFromCenter = std::hypot(hintDx, hintDy);
         Require(courseHints.size() == 1U && courseHints[0].Kind == CtrButtonHintKind::DpadUp &&
-                    Near(courseHints[0].Height, 7.5F * s, 1e-3F) &&
-                    courseHints[0].Center.Y + courseHints[0].Height * 0.5F <= 226.0F,
-                "Course D-pad Up hint did not scale cleanly or crossed y = 226");
+                    Near(courseHints[0].Height, 9.6F * s, 1e-3F) &&
+                    courseHints[0].Center.Y + courseHints[0].Height * 0.5F <= 226.0F &&
+                    hintDistFromCenter >= expectedReserveRadius,
+                "Course D-pad Up hint did not scale cleanly, overlapped item interior, or crossed y = 226");
 
         // Course Clear smoothstep eases from scaled HUD to native 1.0x.
         const auto clearTopCoins = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, kUpperCoins, 32U, 256U,

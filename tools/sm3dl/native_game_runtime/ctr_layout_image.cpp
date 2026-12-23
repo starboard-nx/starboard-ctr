@@ -493,7 +493,8 @@ std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim
     return ExtractCtrLayoutImageFromStoredRgba8(*header, stored->Rgba8, stored->Width, stored->Height);
 }
 
-std::optional<CtrLayoutImage> DecodeCtrFontGlyphRgba8(std::span<const uint8_t> d, uint32_t charCode) {
+std::optional<CtrFontGlyphSheetInfo> ParseCtrFontGlyphSheet(std::span<const uint8_t> d,
+                                                            uint32_t charCode) noexcept {
     const auto has = [&](size_t off, size_t n) noexcept {
         return off <= d.size() && n <= d.size() - off;
     };
@@ -606,19 +607,61 @@ std::optional<CtrLayoutImage> DecodeCtrFontGlyphRgba8(std::span<const uint8_t> d
     if (cellX + cellWidth > sheetWidth || cellY + cellHeight > sheetHeight) {
         return std::nullopt;
     }
-    const auto fullSheet = DecodeMortonTiledSurface(
-        d.data() + sheetData + static_cast<size_t>(sheet) * sheetBytes,
-        sheetWidth, sheetHeight, flimFormat);
+    CtrFontGlyphSheetInfo info{};
+    info.PicaFormat = picaFormat;
+    info.FlimFormat = flimFormat;
+    info.SheetWidth = sheetWidth;
+    info.SheetHeight = sheetHeight;
+    info.SheetDataOffset = static_cast<size_t>(sheetData) + static_cast<size_t>(sheet) * sheetBytes;
+    info.SheetByteSize = static_cast<size_t>(requiredSheetBytes);
+    info.CellX = cellX;
+    info.CellY = cellY;
+    info.CellWidth = cellWidth;
+    info.CellHeight = cellHeight;
+    return info;
+}
+
+std::optional<CtrLayoutImage> ExtractCtrFontGlyphFromSheetRgba8(const CtrFontGlyphSheetInfo& info,
+                                                                std::span<const uint8_t> sheetRgba8,
+                                                                uint32_t rgbaWidth,
+                                                                uint32_t rgbaHeight) {
+    if (info.SheetWidth == 0U || info.SheetHeight == 0U || rgbaWidth == 0U || rgbaHeight == 0U ||
+        rgbaWidth < info.SheetWidth || rgbaHeight < info.SheetHeight ||
+        (rgbaWidth % info.SheetWidth) != 0U || (rgbaHeight % info.SheetHeight) != 0U) {
+        return std::nullopt;
+    }
+    if (sheetRgba8.size() < static_cast<size_t>(rgbaWidth) * rgbaHeight * 4U) {
+        return std::nullopt;
+    }
+    const uint32_t sx = rgbaWidth / info.SheetWidth;
+    const uint32_t sy = rgbaHeight / info.SheetHeight;
+    const uint32_t outX = info.CellX * sx;
+    const uint32_t outY = info.CellY * sy;
+    const uint32_t outW = info.CellWidth * sx;
+    const uint32_t outH = info.CellHeight * sy;
+    if (outX + outW > rgbaWidth || outY + outH > rgbaHeight || outW == 0U || outH == 0U) {
+        return std::nullopt;
+    }
     CtrLayoutImage out;
-    out.Width = cellWidth;
-    out.Height = cellHeight;
-    out.Rgba8.resize(static_cast<size_t>(cellWidth) * cellHeight * 4U);
-    for (uint32_t y = 0U; y < cellHeight; ++y) {
-        const uint8_t* src = fullSheet.Rgba8.data() + (static_cast<size_t>(cellY + y) * sheetWidth + cellX) * 4U;
-        uint8_t* dst = out.Rgba8.data() + static_cast<size_t>(y) * cellWidth * 4U;
-        std::copy(src, src + static_cast<size_t>(cellWidth) * 4U, dst);
+    out.Width = outW;
+    out.Height = outH;
+    out.Rgba8.resize(static_cast<size_t>(outW) * outH * 4U);
+    for (uint32_t y = 0U; y < outH; ++y) {
+        const uint8_t* src = sheetRgba8.data() + (static_cast<size_t>(outY + y) * rgbaWidth + outX) * 4U;
+        uint8_t* dst = out.Rgba8.data() + static_cast<size_t>(y) * outW * 4U;
+        std::copy(src, src + static_cast<size_t>(outW) * 4U, dst);
     }
     return out;
+}
+
+std::optional<CtrLayoutImage> DecodeCtrFontGlyphRgba8(std::span<const uint8_t> d, uint32_t charCode) {
+    const auto info = ParseCtrFontGlyphSheet(d, charCode);
+    if (!info.has_value()) {
+        return std::nullopt;
+    }
+    const auto fullSheet = DecodeMortonTiledSurface(
+        d.data() + info->SheetDataOffset, info->SheetWidth, info->SheetHeight, info->FlimFormat);
+    return ExtractCtrFontGlyphFromSheetRgba8(*info, fullSheet.Rgba8, fullSheet.Width, fullSheet.Height);
 }
 
 } // namespace Sm3dlNativeGame

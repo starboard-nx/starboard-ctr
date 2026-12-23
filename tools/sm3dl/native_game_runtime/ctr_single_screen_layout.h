@@ -572,6 +572,10 @@ struct CtrWidescreenPlacement {
 
 // Lower-screen point a tap must hit to take the reserve item out in a level.
 [[nodiscard]] CtrScreenPoint CtrCourseReserveItemTouchPoint() noexcept;
+// True for the value glyph draws ('x' and digits) of the Course Lives counter,
+// drawn to the right of the primary character face icon at livesAnchorLeftX.
+[[nodiscard]] bool IsCtrCourseLivesValueElement(const CtrLowerScreenElement& element,
+                                                float livesAnchorLeftX) noexcept;
 
 // Button hints for what the 3DS did by touch (drawn as an overlay in the
 // style of the Switch's own Mario games): on the world map L before the

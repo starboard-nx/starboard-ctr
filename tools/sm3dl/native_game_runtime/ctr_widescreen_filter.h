@@ -1080,6 +1080,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperModalPanelSeenThisPass = false;
     uint8_t mUpperModalSuppressGracePasses = 0U;
     bool mUpperDimScrimSeenThisPass = false;
+    bool mUpperFullscreenFadeCoverSeenThisPass = false;
     bool mUpperPauseMenuSeenThisPass = false;
     bool mUpperCenterModalSeenThisPass = false;
     bool mUpperBandDialogSeenThisPass = false;

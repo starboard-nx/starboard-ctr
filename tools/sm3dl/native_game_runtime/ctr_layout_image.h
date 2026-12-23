@@ -45,6 +45,28 @@ struct CtrLayoutImage {
 // refused.
 [[nodiscard]] std::optional<CtrLayoutImage> DecodeCtrLayoutImage(std::span<const uint8_t> flim);
 
+// Metadata locating a single glyph cell inside a 3DS BCFNT/BFFNT TGLP sheet so
+// callers can query an HD texture pack replacement for the sheet before cropping.
+struct CtrFontGlyphSheetInfo {
+    uint32_t PicaFormat = 0U;
+    uint8_t FlimFormat = 0U;
+    uint32_t SheetWidth = 0U;
+    uint32_t SheetHeight = 0U;
+    size_t SheetDataOffset = 0U;
+    size_t SheetByteSize = 0U;
+    uint32_t CellX = 0U;
+    uint32_t CellY = 0U;
+    uint32_t CellWidth = 0U;
+    uint32_t CellHeight = 0U;
+};
+
+[[nodiscard]] std::optional<CtrFontGlyphSheetInfo> ParseCtrFontGlyphSheet(
+    std::span<const uint8_t> bcfnt, uint32_t charCode) noexcept;
+
+[[nodiscard]] std::optional<CtrLayoutImage> ExtractCtrFontGlyphFromSheetRgba8(
+    const CtrFontGlyphSheetInfo& info, std::span<const uint8_t> sheetRgba8,
+    uint32_t rgbaWidth, uint32_t rgbaHeight);
+
 // Decodes a single glyph cell (colour or greyscale, e.g. RGBA4 PictureFont
 // icons or LA8/A4 glyphs) from a 3DS BCFNT (CFNT) or BFFNT (FFNT) file.
 [[nodiscard]] std::optional<CtrLayoutImage> DecodeCtrFontGlyphRgba8(std::span<const uint8_t> bcfnt,

@@ -249,6 +249,31 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool HideHud() const noexcept {
         return mHideHud.load(std::memory_order_relaxed);
     }
+    // Optional horizontal shift (in 3DS upper-screen pixels, >= 0) applied only
+    // to the value glyphs ('x' + digits) of the Course Lives counter so the
+    // primary character icon stays pinned on the left while leaving room for a
+    // second badge alongside it.
+    void SetLivesSecondaryIconShift(float shiftPx) noexcept {
+        mLivesSecondaryIconShift.store(std::clamp(shiftPx, 0.0F, 64.0F),
+                                       std::memory_order_relaxed);
+    }
+    [[nodiscard]] float LivesSecondaryIconShift() const noexcept {
+        return mLivesSecondaryIconShift.load(std::memory_order_relaxed);
+    }
+    struct LivesPrimaryIconSlot {
+        bool Valid = false;
+        float RightFrac = 0.0F;
+        float CenterYFrac = 0.0F;
+        float HeightFrac = 0.0F;
+    };
+    [[nodiscard]] LivesPrimaryIconSlot PublishedLivesPrimaryIconSlot() const noexcept {
+        return {
+            mPublishedLivesIconValid.load(std::memory_order_relaxed),
+            mPublishedLivesIconRightFrac.load(std::memory_order_relaxed),
+            mPublishedLivesIconCenterYFrac.load(std::memory_order_relaxed),
+            mPublishedLivesIconHeightFrac.load(std::memory_order_relaxed),
+        };
+    }
     // Suppresses FileSelect's native animated cursor brackets on Layer >= 2
     // while docked controller navigation owns focus on a file details button.
     void SetSuppressFileSelectCursor(bool suppress) noexcept {
@@ -325,6 +350,9 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] float ScopeHudHideProgress() const noexcept {
         return mPublishedScopeHudProgress.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] float UpperFadeAlpha() const noexcept {
+        return mPublishedUpperFadeAlpha.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] float ScopeHudSlideEase() const noexcept {
         return ScopeHudSlideEaseFor(ScopeHudHideProgress());
     }
@@ -348,6 +376,12 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     // The last frame was the world map's fade at a world change: the hints
     // of the map stay, at HintStrength.
     [[nodiscard]] bool MapFadeActive() const noexcept { return mMapFadeHints.load(std::memory_order_relaxed); }
+    // True when an active fullscreen upper wipe curtain was present in the last frame.
+    [[nodiscard]] bool UpperCurtainActive() const noexcept {
+        return mPublishedUpperCurtainActive.load(std::memory_order_relaxed);
+    }
+    // True when an active fullscreen upper wipe curtain covers presented X.
+    [[nodiscard]] bool UpperCurtainCovers(float presentedX) const;
     // The world map shows one world at rest: no world change's fade, and the
     // new map's pieces have come in. The L/R world shortcut taps a tab only
     // then (one world per press; the game takes a new tap while it still
@@ -442,6 +476,10 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         const uint32_t dimensions = registers[kTexture0DimensionsRegister];
         const uint16_t texW = static_cast<uint16_t>((dimensions >> 16U) & 0x7FFU);
         const uint16_t texH = static_cast<uint16_t>(dimensions & 0x7FFU);
+        if (mUpperScene == CtrSingleScreenScene::Unknown && mMapFadeArmed &&
+            texW == 32U && texH == 32U) {
+            return true;
+        }
         if (mUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse) {
             return (texW == 32U && texH == 256U) || (texW == 256U && texH == 32U);
         }
@@ -473,7 +511,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     float mCourseLivesAnchorX = 220.0F;
     // Live horizontal edge anchors (upper pixels) for World Map HUD counters so
     // W1-1 aligns flush-left with the course track, and Lives + Total Star
-    // Medals share one right-docked left rail (Mario directly above ★, × above ×).
+    // Medals share one right-docked left rail (Mario directly above Star, x above x).
     float mMapWorldLabelMinLeftThisFrame = kCtrUpperScreenWidth;
     float mMapWorldLabelAnchorX = 11.0F;
     float mMapLivesMinLeftThisFrame = kCtrUpperScreenWidth;
@@ -536,6 +574,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     };
     UpperIris mUpperIris;
     UpperIris mPrevUpperIris;
+    bool mUpperPhotoFrameSeenThisFrame = false;
+    bool mPrevUpperPhotoFrameActive = false;
     [[nodiscard]] bool OutsideUpperIris(float presentedX, float presentedY) const noexcept;
     void NoteUpperIris(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper);
     // Horizontal span of an active fullscreen WipeCurtain (yellow level-card /
@@ -548,8 +588,11 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         float Right = 0.0F;
     };
     UpperCurtain mUpperCurtain;
+    UpperCurtain mPublishedUpperCurtain;
     std::vector<std::array<float, 2>> mUpperIrisPoints;
     void NoteUpperCurtain(const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper) noexcept;
+    void NoteUpperFade(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state,
+                       const CtrLowerScreenRect& upper);
     [[nodiscard]] bool CoveredByUpperCurtain(float presentedX) const noexcept;
     // A frame copy was seen in a file select (or its dialog) frame: the fade
     // after a file is chosen (config/fade_capture). Cleared in any other scene.
@@ -990,6 +1033,10 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mLowerFadeAppliedAtEnd = false;
     bool mLowerFadeMeasuredWhite = false;
     bool mLowerFadeAppliedWhite = false;
+    // Full-screen upper-screen white fade (e.g. WipeFadeWhite when exiting a
+    // cloud bonus room) so relocated lower-screen HUD and overlays fade with it.
+    float mUpperWhiteFadeMeasured = 0.0F;
+    float mUpperWhiteFadeApplied = 0.0F;
     // Some piece (not a backdrop) came before in this frame, placed or not.
     bool mPieceThisFrame = false;
     // What the lower pass has drawn so far in this frame (HandleLowerDraw).
@@ -1019,6 +1066,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mLastCutsceneBars{false};
     std::atomic<bool> mLastScopeOverlay{false};
     std::atomic<float> mPublishedScopeHudProgress{0.0F};
+    std::atomic<float> mPublishedUpperFadeAlpha{0.0F};
     std::atomic<uint64_t> mHudTagEpoch{1U};
     uint64_t mSubmittedDrawOrdinal = 0U;
     std::optional<CtrHudViewportTag> mStagedHudViewportTag;
@@ -1028,7 +1076,14 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     std::atomic<float> mHintStrength{1.0F};
     std::atomic<bool> mLastPiecesPlaced{false};
     std::atomic<bool> mMapFadeHints{false};
+    std::atomic<bool> mPublishedUpperCurtainActive{false};
     std::atomic<bool> mMapSettled{false};
+    std::atomic<float> mLivesSecondaryIconShift{0.0F};
+    LivesPrimaryIconSlot mLivesIconThisFrame{};
+    std::atomic<bool> mPublishedLivesIconValid{false};
+    std::atomic<float> mPublishedLivesIconRightFrac{0.0F};
+    std::atomic<float> mPublishedLivesIconCenterYFrac{0.0F};
+    std::atomic<float> mPublishedLivesIconHeightFrac{0.0F};
     // World map, world change (config/map_fade, on; desktop SM3DL_MAP_FADE):
     // the lower screen then draws a copy of the last picture and over it a
     // white layer whose alpha rises to 1 in 20 game steps, while the upper
@@ -1043,6 +1098,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mMapFadeArmed = false;      // the last frame was the map, or such a fade
     bool mMapFadeThisFrame = false;  // this frame's lower pass began with the copy
     bool mMapFadeOtherPiece = false; // and then drew something else than the layer
+    bool mMapCurtainWipeThisFrame = false; // level-entry curtain wipe over the copy
+    bool mMapFadePatchesUncoveredThisFrame = false; // at least one patch remained uncovered
     float mMapFadeAlpha = 0.0F;      // the layer's alpha in this frame
     // World map reveal wipe: on the first frames of a newly loaded world, the
     // lower screen draws its pieces and then the 8x64 vertical white gradient
