@@ -134,6 +134,14 @@ class RecordingBackend final : public Sm3dl::Renderer::PicaRenderBackend {
         LastDiscardAddress = colorPhysicalAddress;
     }
 
+    void InvalidateNonPrimaryPicaDisplaySnapshots(
+        uint64_t renderTargetNamespace,
+        uint32_t primaryOutputAddress) noexcept override {
+        ++InvalidateNonPrimaryCalls;
+        LastInvalidateNamespace = renderTargetNamespace;
+        LastInvalidatePrimaryOutput = primaryOutputAddress;
+    }
+
     bool SubmitPicaMemoryFill(
         const Sm3dl::Renderer::PicaMemoryFillView& fill,
         std::string*) override {
@@ -188,6 +196,9 @@ class RecordingBackend final : public Sm3dl::Renderer::PicaRenderBackend {
     uint64_t DiscardSupersededCalls = 0;
     uint64_t LastDiscardNamespace = 0;
     uint32_t LastDiscardAddress = 0;
+    uint64_t InvalidateNonPrimaryCalls = 0;
+    uint64_t LastInvalidateNamespace = 0;
+    uint32_t LastInvalidatePrimaryOutput = 0;
     bool FillCalled = false;
     Sm3dl::Renderer::PicaMemoryFillView Fill;
     std::vector<std::string> Operations;
@@ -1906,8 +1917,11 @@ int main() {
                 error);
         Require(!skipScheduler.HasSnapshot(bottomTransfer, 11U) &&
                     !skipScheduler.LatestSnapshotCompletion(bottomTransfer, 11U).has_value() &&
-                    skipScheduler.HasSnapshot(topOnlyTr, 11U),
-                "top-only frame with unneeded bottom display must still purge stale lower snapshots");
+                    skipScheduler.HasSnapshot(topOnlyTr, 11U) &&
+                    skipBackend.InvalidateNonPrimaryCalls >= 1U &&
+                    skipBackend.LastInvalidateNamespace == 11U &&
+                    skipBackend.LastInvalidatePrimaryOutput == topOnlyTr.OutputPhysicalAddress,
+                "top-only frame with unneeded bottom display must still purge stale lower snapshots and invalidate backend non-primary displays");
 
         // 4) A lower transfer reading a shared 240x400 color target that received only
         //    primary upper-screen draws (no lower draws or clears) must NOT overwrite

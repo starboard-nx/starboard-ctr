@@ -1993,6 +1993,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     DkCmdBuf cmd = mDevice.Cmd();
     const bool reuseCapturedCompletion =
         transfer.Present && transfer.CompletionId != 0U && display->LastCompletionId == transfer.CompletionId;
+    if (transfer.Present && transfer.PresentationMode != GfxNativePicaPresentationMode::Replace &&
+        source->HasPrimaryTopTransfer && display->LastCompletionId == 0U) {
+        // An invalidated non-primary display must wait for a fresh off-screen
+        // snapshot blit rather than presenting stale pixels or blitting the
+        // live top-screen primary target into the overlay box.
+        return true;
+    }
     const bool preserveCapturedOverlayOnSharedPrimary =
         transfer.Present && transfer.PresentationMode != GfxNativePicaPresentationMode::Replace &&
         display->LastCompletionId != 0U && source->HasPrimaryTopTransfer;
@@ -2478,6 +2485,14 @@ void GfxRenderingAPIDeko3d::DiscardSupersededPrimarySnapshot(uint64_t renderTarg
             target.PendingDirectSnapshot.reset();
         }
     });
+}
+
+void GfxRenderingAPIDeko3d::InvalidateNonPrimaryPicaDisplaySnapshots(uint64_t renderTargetNamespace,
+                                                                   uint32_t primaryOutputAddress) noexcept {
+    if (!mDeviceReady) {
+        return;
+    }
+    mTargets.InvalidateNonPrimaryDisplays(renderTargetNamespace, primaryOutputAddress);
 }
 
 bool GfxRenderingAPIDeko3d::SubmitPicaMemoryFill(const GfxNativePicaMemoryFillView& fill, std::string* error) {

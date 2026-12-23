@@ -248,6 +248,7 @@ private:
   bool mSkipBottomScreen = false;
   bool mBottomDisplayTransferNeeded = true;
   bool mBottomDisplayHeld = false;
+  bool mNonPrimarySnapshotsInvalidated = false;
   std::vector<BottomSkipDraw> mBottomSkipDraws;
   std::vector<BottomSkipRange> mBottomSkipFills;
   std::vector<BottomSkipTransfer> mBottomSkipTransfers;

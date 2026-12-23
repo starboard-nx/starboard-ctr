@@ -472,6 +472,11 @@ class PicaRenderBackend {
     // on that colour target can be discarded without blitting.
     virtual void DiscardSupersededPrimarySnapshot(
         uint64_t, uint32_t) noexcept {}
+    // Clears cached completion/copy metadata on non-primary display snapshots
+    // in the given namespace when no lower-screen overlay or modal is active,
+    // preventing stale lower-screen buffers from flashing when a menu reopens.
+    virtual void InvalidateNonPrimaryPicaDisplaySnapshots(
+        uint64_t, uint32_t) noexcept {}
     virtual bool SubmitPicaMemoryFill(
         const PicaMemoryFillView& fill, std::string* error = nullptr) = 0;
     // Copy versions a retained plan can still replay. The backend keeps those

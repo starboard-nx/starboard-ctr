@@ -156,6 +156,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                                std::string* error = nullptr) override;
     void DiscardSupersededPrimarySnapshot(uint64_t renderTargetNamespace,
                                           uint32_t colorPhysicalAddress) noexcept override;
+    void InvalidateNonPrimaryPicaDisplaySnapshots(uint64_t renderTargetNamespace,
+                                                  uint32_t primaryOutputAddress) noexcept override;
     bool SubmitPicaMemoryFill(const GfxNativePicaMemoryFillView& fill, std::string* error = nullptr) override;
     bool SetPinnedPicaTextureCopies(std::span<const Renderer3ds::PicaTextureCopyReference> copies,
                                     std::string* error = nullptr) override;

@@ -217,6 +217,20 @@ class PicaTargets {
     PicaDisplay* GetDisplay(uint64_t targetNamespace, uint32_t outputAddress, uint32_t width, uint32_t height,
                             uint32_t allocWidth, uint32_t allocHeight);
     PicaDisplay* FindDisplay(uint64_t targetNamespace, uint32_t outputAddress) noexcept;
+    void InvalidateNonPrimaryDisplays(uint64_t targetNamespace, uint32_t primaryOutputAddress) noexcept {
+        for (auto& [key, display] : mDisplays) {
+            if (key.first == targetNamespace && key.second != primaryOutputAddress) {
+                display.LastCompletionId = 0U;
+                display.LastCopy = {};
+            }
+        }
+        for (auto& [key, target] : mTargets) {
+            if (key.Namespace == targetNamespace && target.PendingDirectSnapshot.has_value() &&
+                target.PendingDirectSnapshot->OutputAddress != primaryOutputAddress) {
+                target.PendingDirectSnapshot.reset();
+            }
+        }
+    }
     [[nodiscard]] bool ColorAddressShared(uint64_t targetNamespace, uint32_t colorAddress) const noexcept;
 
     struct PicaRawCopyTargets {

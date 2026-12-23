@@ -943,13 +943,20 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   if (presentation && !mBottomDisplayTransferNeeded) {
     const SnapshotTarget topTarget =
         MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace);
+    bool erasedAny = false;
     for (auto it = mSnapshotCompletions.begin();
          it != mSnapshotCompletions.end();) {
       if (it->first.first == renderTargetNamespace && it->first != topTarget) {
         it = mSnapshotCompletions.erase(it);
+        erasedAny = true;
       } else {
         ++it;
       }
+    }
+    if (erasedAny || !mNonPrimarySnapshotsInvalidated) {
+      backend.InvalidateNonPrimaryPicaDisplaySnapshots(
+          renderTargetNamespace, sample.TopTransfer.OutputPhysicalAddress);
+      mNonPrimarySnapshotsInvalidated = true;
     }
   }
   struct ColorTargetScreenRole {
@@ -1103,6 +1110,9 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
     mSnapshotCompletions[MakeSnapshotTarget(transfer, renderTargetNamespace)] =
         transfer.CompletionId;
+    if (!SameTransfer(transfer, sample.TopTransfer)) {
+      mNonPrimarySnapshotsInvalidated = false;
+    }
     ++mStats.DisplaySnapshotsExecuted;
     topSnapshotExecuted =
         topSnapshotExecuted || SameTransfer(transfer, sample.TopTransfer);
@@ -1346,6 +1356,7 @@ void Sm3dlPicaPresentationScheduler::Reset() {
   mExecutedDrawsThisPresentation.clear();
   mCompositionDrawScratch.clear();
   mSnapshotCompletions.clear();
+  mNonPrimarySnapshotsInvalidated = false;
   mBottomSkipTracker.Reset();
   mBottomSkipMenuGate.Reset();
   mDepthPrepassPlainFragmentL1 = {};
