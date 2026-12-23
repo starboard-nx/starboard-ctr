@@ -37,9 +37,10 @@ class NativeLoadBoost {
     static constexpr double kDefaultBudgetMilliseconds = 11.0;
     static constexpr double kMaximumBudgetMilliseconds = 15.0;
     // Tighter draw-refresh cap for 60 Hz native titles so active gameplay
-    // frames stay inside 16.67 ms while zero-draw black loading screens keep
-    // the full budget.
-    static constexpr double kDefaultNative60HzDrawBudgetMilliseconds = 4.5;
+    // frames stay inside 16.67 ms (secondary loaders still receive the full
+    // 10.5 ms post-present idle Core 0 window) while zero-draw black loading
+    // screens keep the full 11 ms budget.
+    static constexpr double kDefaultNative60HzDrawBudgetMilliseconds = 2.0;
     // Post-present / input-delay idle window ceiling (total frame wall time
     // from the VSync boundary) for 60 Hz native titles: leaves >6 ms before
     // the 16.67 ms deadline while letting background streaming threads use
@@ -64,9 +65,10 @@ class NativeLoadBoost {
     static constexpr uint32_t kZeroDrawLoadBackgroundBlockQuantum = 12'000U;
     // Bounded per-dispatch block quantum for secondary threads running under a
     // wall-clock yield deadline (e.g. near-main-priority streaming/loader
-    // threads on Native60Hz titles): ~0.75 ms per slice on Switch Cortex-A57 so
-    // frame pacing and GX attention are checked promptly without 45 ms stalls.
-    static constexpr uint32_t kSecondaryForegroundBlockQuantum = 16'384U;
+    // threads on Native60Hz titles): ~0.35 ms per slice on Switch Cortex-A57 so
+    // frame pacing and GX attention are checked promptly without blowing past
+    // the 16.67 ms refresh deadline.
+    static constexpr uint32_t kSecondaryForegroundBlockQuantum = 4'096U;
 
     // 0: off.
     void SetBudgetMilliseconds(double milliseconds) noexcept {

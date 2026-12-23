@@ -891,6 +891,7 @@ private:
   bool activeGuestRefreshDrainTracking = false;
   size_t activeRefreshDrainPasses = 0;
   bool activeRefreshHadNativeDraws = false;
+  bool previousRefreshHadHeavyDraws = false;
   size_t activeRefreshTraceDraws = 0;
   size_t activeRefreshTraceTransfers = 0;
   size_t activeRefreshTraceFills = 0;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render numbered bounding boxes from logs/ui_draws.jsonl onto a PNG screenshot
-and print a compact LLM-readable table of every 2D draw in that frame.
+and print a compact table of every 2D draw in that frame.
 
 Zero external dependencies (pure Python 3 stdlib PNG codec + 5x7 bitmap font).
 """

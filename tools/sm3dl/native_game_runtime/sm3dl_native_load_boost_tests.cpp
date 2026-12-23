@@ -103,7 +103,7 @@ int main() {
 
     // Native60Hz draw budget & block-slice budget + zero-draw background quantum.
     {
-        Require(NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds == 4.5,
+        Require(NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds == 2.0,
                 "60 Hz native draw budget default mismatch");
         Require(NativeLoadBoost::kDefaultNative60HzPostPresentBudgetMilliseconds == 10.5,
                 "60 Hz native post-present budget default mismatch");
@@ -125,10 +125,10 @@ int main() {
         Require(native60Boost.HasPostPresentBudget() &&
                     native60Boost.PostPresentBudgetSeconds() == 0.0105,
                 "post-present budget not stored");
-        Require(native60Boost.Allows(true, 0.004, false, /*hadDraws=*/true),
-                "60 Hz draw refresh inside 4.5 ms budget was blocked");
-        Require(!native60Boost.Allows(true, 0.0046, false, /*hadDraws=*/true),
-                "60 Hz draw refresh past 4.5 ms budget was boosted");
+        Require(native60Boost.Allows(true, 0.0018, false, /*hadDraws=*/true),
+                "60 Hz draw refresh inside 2.0 ms budget was blocked");
+        Require(!native60Boost.Allows(true, 0.0021, false, /*hadDraws=*/true),
+                "60 Hz draw refresh past 2.0 ms budget was boosted");
         Require(native60Boost.AllowsPostPresent(true, 0.007, false),
                 "60 Hz post-present boost inside 10.5 ms budget was blocked");
         Require(!native60Boost.AllowsPostPresent(true, 0.0106, false),

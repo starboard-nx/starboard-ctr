@@ -533,7 +533,9 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
   const bool serviceNative60Hz = StarboardCtr::GetTitleHooks().Native60Hz;
   const bool capServiceSecondary = serviceNative60Hz && loadBoost.Enabled();
   const auto serviceSecondaryDeadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+      std::chrono::steady_clock::now() +
+      (previousRefreshHadHeavyDraws ? std::chrono::microseconds(500)
+                                    : std::chrono::microseconds(2000));
   const auto clockStart = FastClockNow();
   const auto clockResolution = AdvanceGuestClockTo(
       process, hostServices, processResult, nextVblankTick,
@@ -752,7 +754,9 @@ void NativeA32WindowSession::DeliverDspAudioFrames(uint32_t dspAudioFrames) {
           ? Sm3dlNativeGame::NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum
           : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
   const auto dspSecondaryDeadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+      std::chrono::steady_clock::now() +
+      (previousRefreshHadHeavyDraws ? std::chrono::microseconds(500)
+                                    : std::chrono::microseconds(2000));
   for (uint32_t audioFrame = 0; audioFrame < dspAudioFrames;
        ++audioFrame) {
     const size_t frameSampleOffset = audioSamples.size();
@@ -1481,12 +1485,23 @@ void NativeA32WindowSession::RunGuestRefresh(
   activeRefreshTraceFills = 0;
   struct ScopedRefreshDrainTracking {
     bool &Active;
-    explicit ScopedRefreshDrainTracking(bool &active) noexcept
-        : Active(active) {
+    bool &PrevHeavy;
+    bool &CurHadDraws;
+    size_t &CurTraceDraws;
+    ScopedRefreshDrainTracking(bool &active, bool &prevHeavy, bool &curHadDraws,
+                               size_t &curTraceDraws) noexcept
+        : Active(active), PrevHeavy(prevHeavy), CurHadDraws(curHadDraws),
+          CurTraceDraws(curTraceDraws) {
       Active = true;
     }
-    ~ScopedRefreshDrainTracking() noexcept { Active = false; }
-  } refreshDrainTracking(activeGuestRefreshDrainTracking);
+    ~ScopedRefreshDrainTracking() noexcept {
+      Active = false;
+      PrevHeavy = CurHadDraws && CurTraceDraws > 16U;
+    }
+  } refreshDrainTracking(activeGuestRefreshDrainTracking,
+                         previousRefreshHadHeavyDraws,
+                         activeRefreshHadNativeDraws,
+                         activeRefreshTraceDraws);
   // GX worker: the guest run also comes back when the worker has finished a
   // request, so that its completion reaches the guest while other guest
   // threads still have work, and the drain loop below goes on until the
@@ -1558,6 +1573,7 @@ void NativeA32WindowSession::RunGuestRefresh(
           : Sm3dlNativeGame::NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum;
   {
     const bool initialHasDraws =
+        previousRefreshHadHeavyDraws ||
         (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending())) ||
         !submissionQueue.PendingDraws().empty();
     const auto initialSecondaryDeadline =

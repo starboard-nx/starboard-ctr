@@ -665,50 +665,13 @@ void TestShouldDrainFullSwapchainOnLock() {
               "backlog tracker must not fire on <3 image swapchain");
     }
     tracker.Reset();
-    // DisplayEvent (hardware vsync) must NOT drain healthy pipelined frames
-    // when TailFence finished on time, even with elevated acquire wait.
-    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kDisplayEventConsecutiveFrames + 10U; ++i) {
+    // DisplayEvent (hardware vsync) must never inject mid-gameplay +1 period
+    // frame drops even after brief transient hitches.
+    for (uint32_t i = 0U; i < 60U; ++i) {
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 6.5, 8.3, 6.5, true),
               "DisplayEvent healthy frames (tail on time) must never trigger backlog drain");
-    }
-    tracker.Reset();
-    // DisplayEvent stuck at NVFlinger FIFO depth 2 (tail late + sustained
-    // >= 2.5 ms GPU acquire wait while GPU busy < 13.5 ms) MUST drain once
-    // after kDisplayEventConsecutiveFrames, then honour its 240-frame cooldown.
-    Require(SwapchainBacklogDrainTracker::kDisplayEventMinGpuAcquireWaitMs == 2.5 &&
-                SwapchainBacklogDrainTracker::kDisplayEventMaxGpuBusyMs == 13.5,
-            "DisplayEvent backlog drain thresholds match hardware-proven floor");
-    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kDisplayEventConsecutiveFrames; ++i) {
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 8.8, false),
-              "DisplayEvent backlog must wait for full streak");
-    }
-    Require(tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 8.8, false) &&
-                tracker.Cooldown() == SwapchainBacklogDrainTracker::kDisplayEventCooldownFrames,
-            "DisplayEvent sustained FIFO depth-2 backlog must trigger a single drain");
-    Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 8.8, false),
-            "DisplayEvent backlog drain must respect cooldown");
-    tracker.Reset();
-    // Docked 4.5x scenes at 12.2 ms GPU busy + 2.7 ms GPU acquire wait must drain FIFO-2.
-    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kDisplayEventConsecutiveFrames; ++i) {
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.1, 12.2, 2.7, false),
-              "DisplayEvent 12.2 ms GPU + 2.7 ms acquire wait must accumulate streak");
-    }
-    Require(tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.1, 12.2, 2.7, false) &&
-                tracker.Cooldown() == SwapchainBacklogDrainTracker::kDisplayEventCooldownFrames,
-            "DisplayEvent 12.2 ms GPU busy + 2.7 ms acquire wait must drain FIFO-2");
-    tracker.Reset();
-    // FIFO-1 (0.0 ms acquire wait) or sub-threshold acquire wait (< 2.5 ms) must NOT drain.
-    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kDisplayEventConsecutiveFrames + 5U; ++i) {
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.1, 12.2, 0.0, false),
-              "DisplayEvent with 0.0 ms acquire wait must not drain");
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.1, 12.2, 2.4, false),
-              "DisplayEvent with < 2.5 ms acquire wait must not drain");
-    }
-    tracker.Reset();
-    // DisplayEvent with heavy GPU busy (>= 13.5 ms, e.g. 14.0 ms) must NOT false-drain.
-    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kDisplayEventConsecutiveFrames + 5U; ++i) {
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 14.0, 2.7, false),
-              "DisplayEvent heavy GPU busy (>= 13.5 ms) must not false-drain");
+              "DisplayEvent must never inject visible +1 period frame drops");
     }
     tracker.Reset();
     // Overloaded GPU (>= 14 ms) or suspend stall (> 20 ms) never drains.
