@@ -169,10 +169,19 @@ void SelectByStableId(std::string_view stableId);
 
 // Syncs an on-disk `CFL_DB.dat` path with all currently loaded bridge Miis
 // (no-op returning false if `HasBridgeMiis()` is false). Also remembers the
-// path so later selection/editor updates can re-sync automatically.
-[[nodiscard]] bool SyncActiveDatabaseFile(const std::filesystem::path& cflDbPath);
+// path so later selection/editor updates can re-sync automatically. Once synced
+// in-process for the current Mii selection, repeated calls skip disk stat I/O
+// until MiiBridge state changes or `InvalidateDatabaseSyncCache` is called.
+[[nodiscard]] bool SyncActiveDatabaseFile(const std::filesystem::path& cflDbPath,
+                                          CflDatabaseSyncAction* outAction = nullptr);
 void SetDatabasePath(const std::filesystem::path& cflDbPath);
 [[nodiscard]] bool SyncKnownDatabaseFile();
+// Monotonic generation incremented whenever `CFL_DB.dat` is rewritten by the
+// bridge so in-RAM extdata caches can invalidate immediately.
+[[nodiscard]] uint64_t DatabaseWriteGeneration() noexcept;
+// Clears in-process sync memos for `cflDbPath` (or all paths when empty),
+// e.g. when the guest writes, resizes, deletes, or renames `CFL_DB.dat`.
+void InvalidateDatabaseSyncCache(const std::filesystem::path& cflDbPath = {});
 
 // Launches Nintendo Switch's built-in Mii Editor LibraryApplet (`miiLaShowMiiEdit`)
 // and refreshes the Mii list upon return. Returns false on non-Switch hosts or if

@@ -604,6 +604,77 @@ void TestMonotonicDspClockAndGameplaySuppression() {
     }
 }
 
+void TestPerPlayerRoutingAndDspScopeMask() {
+    static constexpr std::array<DspHapticRule, 1> kTestTable{{
+        {0x0123456789ABCDEFULL, HdRumblePreset::HeavyThud, 1.0F, 10U},
+    }};
+    const TitleHooks previous = GetTitleHooks();
+    TitleHooks hooks = previous;
+    hooks.DspHaptics = kTestTable;
+    hooks.IsGameplayHapticsSuppressed = nullptr;
+    SetTitleHooks(hooks);
+
+    HdRumble::Shutdown();
+    HdRumble::SetStrength(RumbleStrength::Normal);
+    HdRumble::SetPaused(false);
+    HdRumble::SetGameplaySuppressed(false);
+    HdRumble::SetActiveHapticPlayerMask(kHapticPlayer1);
+    Require(HdRumble::ActiveHapticPlayerMask() == kHapticPlayer1,
+            "default active haptic player mask is P1");
+
+    // Direct explicit TriggerPresetForPlayer routes cleanly to P1, P2, or both.
+    HdRumble::TriggerPresetForPlayer(kHapticPlayer2, HdRumblePreset::MediumImpact, 0.8F, 0.8F);
+    Require(HdRumble::ActiveVoiceCountForPlayer(0U) == 0U &&
+                HdRumble::ActiveVoiceCountForPlayer(1U) == 1U,
+            "TriggerPresetForPlayer(P2) activates only P2 mixer");
+    HdRumble::SilenceForBlockingIo();
+    Require(HdRumble::ActiveVoiceCountForPlayer(0U) == 0U &&
+                HdRumble::ActiveVoiceCountForPlayer(1U) == 0U,
+            "SilenceForBlockingIo stops both P1 and P2 mixers");
+
+    HdRumble::TriggerPresetForPlayer(kHapticAllPlayers, HdRumblePreset::Explosion, 0.9F, 0.9F);
+    Require(HdRumble::ActiveVoiceCountForPlayer(0U) == 1U &&
+                HdRumble::ActiveVoiceCountForPlayer(1U) == 1U,
+            "TriggerPresetForPlayer(both) activates P1 and P2 mixers");
+    HdRumble::SilenceForBlockingIo();
+
+    // Scoped DSP voice batch captures ActiveHapticPlayerMask at event time so
+    // P2 voice events route strictly to P2 even after mask restores to P1 before FlushDspTick.
+    DspVoiceStartInfo info{};
+    info.WaveformHash = 0x0123456789ABCDEFULL;
+    info.Format = 2U;
+    info.SampleLength = 2048U;
+    info.GainLeft = 0.5F;
+    info.GainRight = 0.5F;
+    HdRumble::SetActiveHapticPlayerMask(kHapticPlayer2);
+    HdRumble::OnDspVoiceEvent(info);
+    HdRumble::SetActiveHapticPlayerMask(kHapticPlayer1);
+    HdRumble::FlushDspTick();
+    Require(HdRumble::ActiveVoiceCountForPlayer(0U) == 0U &&
+                HdRumble::ActiveVoiceCountForPlayer(1U) == 1U,
+            "DSP batch routes P2-scoped voice strictly to P2 mixer");
+
+    // Advance host frame past HeavyThud duration -> both channels decay to 0.
+    for (int i = 0; i < 12; ++i) {
+        HdRumble::TickHostFrame(0.016F);
+    }
+    Require(HdRumble::ActiveVoiceCountForPlayer(0U) == 0U &&
+                HdRumble::ActiveVoiceCountForPlayer(1U) == 0U,
+            "TickHostFrame advances and decays P2 mixer cleanly");
+
+    // OnDspVoiceStart with both players mask triggers both channels.
+    HdRumble::SetActiveHapticPlayerMask(kHapticAllPlayers);
+    HdRumble::OnDspVoiceStart(info);
+    Require(HdRumble::ActiveVoiceCountForPlayer(0U) == 1U &&
+                HdRumble::ActiveVoiceCountForPlayer(1U) == 1U,
+            "OnDspVoiceStart with P1|P2 mask activates both mixers");
+
+    HdRumble::SetActiveHapticPlayerMask(kHapticPlayer1);
+    HdRumble::SetPlayer2NpadSlot(1U);
+    HdRumble::Shutdown();
+    SetTitleHooks(previous);
+}
+
 int main() {
     TestWaveformHashing();
     TestParseAndLookup();
@@ -615,6 +686,7 @@ int main() {
     TestLandingLatchAndFootstepSuppression();
     TestMonotonicDspClockAndGameplaySuppression();
     TestRuntimeRoutingWithTitleHooks();
+    TestPerPlayerRoutingAndDspScopeMask();
     if (gFailures != 0) {
         std::fprintf(stderr, "starboard_hd_rumble_tests: %d failure(s)\n", gFailures);
         return EXIT_FAILURE;

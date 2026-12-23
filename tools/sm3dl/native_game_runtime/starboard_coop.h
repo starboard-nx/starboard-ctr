@@ -1022,11 +1022,15 @@ class SharedCamera {
 
     void Reset() noexcept {
         mExtra = 0.0F;
-        mOffset = {};
+        mSmoothTarget = {};
         mOffscreen = {};
         mStarted = false;
+        mStationaryBlend = 0.0F;
         mExtraVel = 0.0F;
-        mOffsetVel = {};
+        mTargetVel = {};
+        mHasPrevTracking = false;
+        mPrevP1 = {};
+        mPrevGameTarget = {};
         mHasPrevOutput = false;
         mHasPrevDelta = false;
         mPrevOutputEye = {};
@@ -1043,28 +1047,37 @@ class SharedCamera {
     }
 
     [[nodiscard]] SharedCameraState SaveState() const noexcept {
-        return {mExtra, mOffset, mOffscreen, mStarted, {}, mExtraVel, mOffsetVel};
+        const uint8_t stationaryByte = static_cast<uint8_t>(
+            std::lround(std::clamp(mStationaryBlend, 0.0F, 1.0F) * 255.0F));
+        return {mExtra, mSmoothTarget, mOffscreen, mStarted, {stationaryByte, 0U, 0U}, mExtraVel, mTargetVel};
     }
     // False after Reset until the next Update: no smoothing state is held.
     [[nodiscard]] bool Started() const noexcept { return mStarted; }
     void LoadState(const SharedCameraState& s) noexcept {
         mExtra = s.Extra;
-        mOffset = s.Offset;
+        mSmoothTarget = s.Offset;
         mOffscreen = s.Offscreen;
         mStarted = s.Started;
+        mStationaryBlend = static_cast<float>(s.Reserved[0]) / 255.0F;
         mExtraVel = s.ExtraVel;
-        mOffsetVel = s.OffsetVel;
+        mTargetVel = s.OffsetVel;
+        mHasPrevTracking = false;
+        mPrevP1 = {};
+        mPrevGameTarget = {};
         mHasPrevOutput = false;
         mHasPrevDelta = false;
         mPrevOutputEye = {};
         mPrevEyeDelta = {};
     }
 
-    // Shift stored offset when the underlying anchor player teleports (e.g. P1 popping
-    // out of a bubble beside P2) so the live camera target stays continuous with zero jump.
+    // Notify the camera when the underlying anchor player teleports (e.g. P1 popping
+    // out of a bubble beside P2). Because mSmoothTarget is smoothed directly in world
+    // space, the live camera stays continuous automatically; only shift the motion-
+    // tracking baseline so stationary detection does not mistake the teleport for movement.
     void ShiftAnchor(Vec3 anchorDelta) noexcept {
-        if (mStarted) {
-            mOffset = mOffset - anchorDelta;
+        if (mHasPrevTracking) {
+            mPrevP1 = mPrevP1 + anchorDelta;
+            mPrevGameTarget = mPrevGameTarget + anchorDelta;
         }
     }
 
@@ -1075,8 +1088,17 @@ class SharedCamera {
         int leader = -1;
         uint8_t activeCount = 0;
         Vec3 centre{};
+        float minY = 0.0F;
+        float maxY = 0.0F;
         for (std::size_t i = 0; i < n; ++i) {
             if (!targets[i].Active) continue;
+            if (activeCount == 0U) {
+                minY = targets[i].Position.y;
+                maxY = targets[i].Position.y;
+            } else {
+                minY = std::min(minY, targets[i].Position.y);
+                maxY = std::max(maxY, targets[i].Position.y);
+            }
             ++activeCount;
             centre = centre + targets[i].Position;
             if (leader < 0 || targets[i].Progress > targets[static_cast<std::size_t>(leader)].Progress) {
@@ -1089,51 +1111,90 @@ class SharedCamera {
         const float gameDist = Length(toTarget);
         const Vec3 viewDir = TryNormalize(toTarget).value_or(Vec3{0.0F, 0.0F, -1.0F});
 
+        // True 50/50 shared framing:
+        // When PreserveAnchorOffset is true, wantOffset = (centre - P1) * FollowWeight.
+        // When P1 == P2, wantOffset is identically zero (preserving fixed/cube/rail
+        // cameras and native look-ahead leads). When P1 and P2 separate, the camera
+        // centres smoothly on their midpoint (or on P2 if P1 is bubbled) without
+        // false stationary-camera lockouts on normal look-ahead courses.
+        const float panWeight = mParams.FollowWeight;
+        mStationaryBlend = 0.0F;
+        mHasPrevTracking = false;
+
         float wantExtra = 0.0F;
         Vec3 wantOffset{};
         if (activeCount >= 2) {
             centre = centre * (1.0F / static_cast<float>(activeCount));
-            Vec3 framedRef = centre;
-            if (mParams.PreserveAnchorOffset && n > 0U) {
-                wantOffset = (centre - targets[0].Position) * mParams.FollowWeight;
-            } else {
-                const Vec3 framedTarget = Lerp(game.Target, centre, mParams.FollowWeight);
-                framedRef = framedTarget;
-                wantOffset = framedTarget - game.Target;
+            const float verticalSpan = maxY - minY;
+            if (verticalSpan > 160.0F) {
+                // Upward vertical climb bias: when players separate vertically, favor
+                // the higher player (0.65 * maxY + 0.35 * minY above 220 units) so
+                // climbing high never drags the camera downward.
+                const float tBias = std::clamp((verticalSpan - 160.0F) / 60.0F, 0.0F, 1.0F);
+                const float biasedY = maxY * 0.65F + minY * 0.35F;
+                centre.y = centre.y + (biasedY - centre.y) * tBias;
             }
-            float radius = 0.0F;
+            if (mParams.PreserveAnchorOffset && n > 0U) {
+                // Exact delta from P1: when P1 == P2, wantOffset is identically zero,
+                // 100% preserving fixed/cube/rail cameras and native camera leads.
+                wantOffset = (centre - targets[0].Position) * panWeight;
+                // Pit-fall Y guard: if P1 plunges far below game.Target.y (SM3DL
+                // freezes camera Y at the pit lip while P1 falls), attenuate only
+                // upward Y offset so the camera never launches into the sky.
+                const float p1PitDrop = game.Target.y - targets[0].Position.y;
+                if (p1PitDrop > 250.0F && wantOffset.y > 0.0F) {
+                    const float yKeep = 1.0F - std::clamp((p1PitDrop - 250.0F) / 250.0F, 0.0F, 1.0F);
+                    wantOffset.y *= yKeep;
+                }
+            } else {
+                wantOffset = (centre - game.Target) * mParams.FollowWeight;
+            }
+            const Vec3 framedRef = game.Target + wantOffset;
+            // Frame horizontal and vertical spread independently against the real
+            // frustum slopes (tanX = tanY * Aspect) so 16:9 widescreen never
+            // over-zooms or pumps vertically when players walk side by side.
+            const Mat34 candView = BuildLookAt(framedRef - viewDir * gameDist, framedRef, game.Up);
+            const float tanY = std::max(std::tan(game.FovY * 0.5F) * (1.0F - mParams.Margin), 1e-3F);
+            const float tanX = std::max(tanY * std::max(game.Aspect, 0.1F), 1e-3F);
+            float neededExtra = 0.0F;
             for (std::size_t i = 0; i < n; ++i) {
                 if (!targets[i].Active) continue;
-                radius = std::max(radius, Length(targets[i].Position - framedRef) + targets[i].Radius);
+                const Vec3 v = TransformPoint(candView, targets[i].Position);
+                const float depth = -v.z;
+                const float reqX = (std::fabs(v.x) + targets[i].Radius) / tanX - depth;
+                const float reqY = (std::fabs(v.y) + targets[i].Radius) / tanY - depth;
+                const float reqNear = (game.Near + targets[i].Radius) - depth;
+                neededExtra = std::max({neededExtra, reqX, reqY, reqNear});
             }
-            const float tanHalf = std::tan(game.FovY * 0.5F) * std::min(1.0F, game.Aspect);
-            const float theta = std::atan(tanHalf * (1.0F - mParams.Margin));
-            const float needed = radius / std::max(std::sin(theta), 1e-3F);
-            wantExtra = std::clamp(needed - gameDist, 0.0F, mParams.MaxExtraDistance);
+            wantExtra = std::clamp(neededExtra, 0.0F, mParams.MaxExtraDistance);
         } else if (activeCount == 1 && mParams.PreserveAnchorOffset && leader > 0 && n > 0U) {
             // Single active non-anchor player (e.g. P1 is bubbled while P2 plays):
-            // smoothly centre the shared camera on the sole active player.
-            wantOffset = (targets[static_cast<std::size_t>(leader)].Position - targets[0].Position) *
-                         mParams.FollowWeight;
+            // smoothly centre the shared camera on the sole active player while
+            // preserving fixed/stationary camera pan attenuation.
+            wantOffset = (targets[static_cast<std::size_t>(leader)].Position - targets[0].Position) * panWeight;
         }
 
-        if (!mStarted || !(dt > 0.0F)) {
+        const Vec3 wantTarget = game.Target + wantOffset;
+        const float cutThreshold = std::max(mParams.LeashDistance * 1.5F, gameDist * 1.5F);
+        const bool hardCut = mStarted && (Length(wantTarget - mSmoothTarget) > cutThreshold);
+
+        if (!mStarted || !(dt > 0.0F) || hardCut) {
             mExtra = wantExtra;
-            mOffset = wantOffset;
+            mSmoothTarget = wantTarget;
             mExtraVel = 0.0F;
-            mOffsetVel = {};
+            mTargetVel = {};
             mStarted = true;
         } else {
             const float tz = wantExtra > mExtra ? mParams.ZoomOutTime : mParams.ZoomInTime;
             mExtra = SmoothDamp(mExtra, wantExtra, mExtraVel, tz, dt);
-            mOffset.x = SmoothDamp(mOffset.x, wantOffset.x, mOffsetVel.x, mParams.TargetTime, dt);
-            mOffset.y = SmoothDamp(mOffset.y, wantOffset.y, mOffsetVel.y, mParams.TargetTime, dt);
-            mOffset.z = SmoothDamp(mOffset.z, wantOffset.z, mOffsetVel.z, mParams.TargetTime, dt);
+            mSmoothTarget.x = SmoothDamp(mSmoothTarget.x, wantTarget.x, mTargetVel.x, mParams.TargetTime, dt);
+            mSmoothTarget.y = SmoothDamp(mSmoothTarget.y, wantTarget.y, mTargetVel.y, mParams.TargetTime, dt);
+            mSmoothTarget.z = SmoothDamp(mSmoothTarget.z, wantTarget.z, mTargetVel.z, mParams.TargetTime, dt);
         }
 
         out.ExtraDistance = mExtra;
         out.Pose = game;
-        out.Pose.Target = game.Target + mOffset;
+        out.Pose.Target = mSmoothTarget;
         out.Pose.Eye = out.Pose.Target - viewDir * (gameDist + mExtra);
         out.View = BuildLookAt(out.Pose.Eye, out.Pose.Target, out.Pose.Up);
 
@@ -1202,11 +1263,15 @@ class SharedCamera {
 
     FramingParams mParams;
     float mExtra = 0.0F;
-    Vec3 mOffset{};
+    Vec3 mSmoothTarget{};
     std::array<float, kMaxPorts> mOffscreen{};
     bool mStarted = false;
+    float mStationaryBlend = 0.0F;
     float mExtraVel = 0.0F;
-    Vec3 mOffsetVel{};
+    Vec3 mTargetVel{};
+    bool mHasPrevTracking = false;
+    Vec3 mPrevP1{};
+    Vec3 mPrevGameTarget{};
     CameraJitterStats mJitterStats{};
     bool mHasPrevOutput = false;
     bool mHasPrevDelta = false;

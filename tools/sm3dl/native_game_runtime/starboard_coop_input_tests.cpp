@@ -246,6 +246,57 @@ void TestSharedPorts() {
     CHECK(!ReadCoopPort(0U).Joined);
 }
 
+// P2 pause parity (upright Start + sideways Select/+/- + 200 Hz TapLatchedButtons)
+// and P2 reserve-item trigger (DpadUp + sideways Select/Minus + 200 Hz tap latch).
+void TestPauseAndReserveItemParity() {
+    using namespace StarboardCtr;
+    constexpr uint32_t kSelect = 1U << 2U;
+    constexpr uint32_t kStart = 1U << 3U;
+    constexpr uint32_t kDpadUp = 1U << 6U;
+
+    SetCoopExtraPorts(1U);
+
+    // Upright P2: Start triggers pause (even via TapLatchedButtons), Select does not.
+    CoopPortInput upright{};
+    upright.Joined = true;
+    upright.Connected = true;
+    upright.GuestButtons = kSelect;
+    CHECK(!CoopPortTriggersPause(upright));
+    CHECK(!CoopPortTriggersReserveItem(upright));
+    upright.GuestButtons = 0U;
+    upright.TapLatchedButtons = kStart;
+    CHECK(CoopPortTriggersPause(upright));
+    PublishCoopPort(1U, upright);
+    CHECK(AnyJoinedCoopPortTriggersPause());
+
+    // Upright P2: 200 Hz latched DpadUp triggers reserve item without pausing.
+    upright.TapLatchedButtons = kDpadUp;
+    CHECK(!CoopPortTriggersPause(upright));
+    CHECK(CoopPortTriggersReserveItem(upright));
+    PublishCoopPort(1U, upright);
+    CHECK(!AnyJoinedCoopPortTriggersPause());
+
+    // Single sideways Joy-Con: Select (Left '-') and Start (Right '+') trigger pause,
+    // and Select / DpadUp trigger reserve item cleanly.
+    CoopPortInput sideways{};
+    sideways.Joined = true;
+    sideways.Connected = true;
+    sideways.Sideways = true;
+    sideways.TapLatchedButtons = kSelect;
+    CHECK(CoopPortTriggersPause(sideways));
+    CHECK(CoopPortTriggersReserveItem(sideways));
+    PublishCoopPort(1U, sideways);
+    CHECK(AnyJoinedCoopPortTriggersPause());
+
+    // Disconnected or unjoined port never triggers pause or reserve item.
+    sideways.Connected = false;
+    CHECK(!CoopPortTriggersPause(sideways));
+    CHECK(!CoopPortTriggersReserveItem(sideways));
+
+    SetCoopExtraPorts(0U);
+    CHECK(!AnyJoinedCoopPortTriggersPause());
+}
+
 } // namespace
 
 int main() {
@@ -265,6 +316,7 @@ int main() {
         {"three ports", TestThreePorts},
         {"circle pad directions", TestCirclePadDirections},
         {"shared ports", TestSharedPorts},
+        {"pause and reserve item parity", TestPauseAndReserveItemParity},
     };
     for (const Case& c : cases) {
         const int before = gFailures;

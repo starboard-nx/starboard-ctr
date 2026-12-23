@@ -230,19 +230,35 @@ struct PresetSample {
 struct RuntimeState {
     static constexpr size_t kMaxDspBatchEvents = 48U;
 
+    struct PendingDspEvent {
+        DspVoiceStartInfo Info{};
+        uint8_t PlayerMask = kHapticPlayer1;
+    };
+
     std::mutex Mutex;
     HdRumbleMixer Mixer;
+    HdRumbleMixer MixerP2;
     std::atomic<uint8_t> StrengthAtomic{static_cast<uint8_t>(RumbleStrength::Normal)};
     std::atomic<int> DebugLevelAtomic{0};
     std::atomic<bool> GameplaySuppressedAtomic{false};
     std::atomic<uint64_t> DspFrameCounterAtomic{0U};
+    // Atomic active player mask for DSP voice haptics (1 = P1, 2 = P2, 3 = both).
+    std::atomic<uint8_t> ActiveHapticPlayerMaskAtomic{kHapticPlayer1};
+    // Switch Npad slot offsets (0..7 -> HidNpadIdType_No1..No8).
+    std::atomic<uint32_t> Player1NpadSlotAtomic{0U};
+    std::atomic<uint32_t> Player2NpadSlotAtomic{1U};
     // -1 = unknown, 0 = external No1 controller, 1 = handheld rails.
     std::atomic<int> PreferHandheldAtomic{-1};
     std::mutex DspBatchMutex;
-    std::array<DspVoiceStartInfo, kMaxDspBatchEvents> PendingDspEvents{};
+    std::array<PendingDspEvent, kMaxDspBatchEvents> PendingDspEvents{};
     std::atomic<size_t> PendingDspCount{0U};
     bool Configured = false;
     bool NeedsReinit = false;
+
+    static uint8_t SanitizePlayerMask(uint8_t mask) noexcept {
+        const uint8_t masked = mask & kHapticAllPlayers;
+        return masked != 0U ? masked : kHapticPlayer1;
+    }
 
 #if defined(__SWITCH__)
     static constexpr uint32_t kReinitThrottleTicks = 30U;
@@ -258,13 +274,37 @@ struct RuntimeState {
     };
 
     uint32_t SwitchTickCount = 0U;
+    uint32_t LastPermittedCheckTick = 0U;
+    bool HasPermittedCheck = false;
+    bool CachedVibrationPermitted = true;
     int LastOperationMode = -1;
+
+    bool IsVibrationPermittedCachedLocked() noexcept {
+        if (!HasPermittedCheck ||
+            (SwitchTickCount - LastPermittedCheckTick) >= 60U) {
+            bool permitted = true;
+            if (R_SUCCEEDED(hidIsVibrationPermitted(&permitted))) {
+                CachedVibrationPermitted = permitted;
+            }
+            HasPermittedCheck = true;
+            LastPermittedCheckTick = SwitchTickCount;
+        }
+        return CachedVibrationPermitted;
+    }
     DeviceGroup Handheld{};
     DeviceGroup FullKey{};
     DeviceGroup JoyDual{};
     DeviceGroup JoyLeft{};
     DeviceGroup JoyRight{};
     int LastActiveGroup = -1;
+
+    DeviceGroup P2FullKey{};
+    DeviceGroup P2JoyDual{};
+    DeviceGroup P2JoyLeft{};
+    DeviceGroup P2JoyRight{};
+    int LastActiveGroupP2 = -1;
+    uint32_t LastP1NpadSlot = 0U;
+    uint32_t LastP2NpadSlot = 1U;
 
     static void ResetGroupState(DeviceGroup& group) noexcept {
         group.Count = 0;
@@ -284,19 +324,17 @@ struct RuntimeState {
                (state.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U;
     }
 
-    static bool IsFullKeyConnected() noexcept {
-        if ((hidGetNpadStyleSet(HidNpadIdType_No1) &
-             HidNpadStyleTag_NpadFullKey) == 0U) {
+    static bool IsFullKeyConnected(HidNpadIdType id = HidNpadIdType_No1) noexcept {
+        if ((hidGetNpadStyleSet(id) & HidNpadStyleTag_NpadFullKey) == 0U) {
             return false;
         }
         HidNpadFullKeyState state{};
-        return hidGetNpadStatesFullKey(HidNpadIdType_No1, &state, 1U) > 0U &&
+        return hidGetNpadStatesFullKey(id, &state, 1U) > 0U &&
                (state.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U;
     }
 
-    static bool IsJoyDualConnected() noexcept {
-        if ((hidGetNpadStyleSet(HidNpadIdType_No1) &
-             HidNpadStyleTag_NpadJoyDual) == 0U) {
+    static bool IsJoyDualConnected(HidNpadIdType id = HidNpadIdType_No1) noexcept {
+        if ((hidGetNpadStyleSet(id) & HidNpadStyleTag_NpadJoyDual) == 0U) {
             return false;
         }
         HidNpadJoyDualState state{};
@@ -304,27 +342,25 @@ struct RuntimeState {
             static_cast<u32>(HidNpadAttribute_IsConnected) |
             static_cast<u32>(HidNpadAttribute_IsLeftConnected) |
             static_cast<u32>(HidNpadAttribute_IsRightConnected);
-        return hidGetNpadStatesJoyDual(HidNpadIdType_No1, &state, 1U) > 0U &&
+        return hidGetNpadStatesJoyDual(id, &state, 1U) > 0U &&
                (state.attributes & kJoyDualConnectedMask) != 0U;
     }
 
-    static bool IsJoyLeftConnected() noexcept {
-        if ((hidGetNpadStyleSet(HidNpadIdType_No1) &
-             HidNpadStyleTag_NpadJoyLeft) == 0U) {
+    static bool IsJoyLeftConnected(HidNpadIdType id = HidNpadIdType_No1) noexcept {
+        if ((hidGetNpadStyleSet(id) & HidNpadStyleTag_NpadJoyLeft) == 0U) {
             return false;
         }
         HidNpadJoyLeftState state{};
-        return hidGetNpadStatesJoyLeft(HidNpadIdType_No1, &state, 1U) > 0U &&
+        return hidGetNpadStatesJoyLeft(id, &state, 1U) > 0U &&
                (state.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U;
     }
 
-    static bool IsJoyRightConnected() noexcept {
-        if ((hidGetNpadStyleSet(HidNpadIdType_No1) &
-             HidNpadStyleTag_NpadJoyRight) == 0U) {
+    static bool IsJoyRightConnected(HidNpadIdType id = HidNpadIdType_No1) noexcept {
+        if ((hidGetNpadStyleSet(id) & HidNpadStyleTag_NpadJoyRight) == 0U) {
             return false;
         }
         HidNpadJoyRightState state{};
-        return hidGetNpadStatesJoyRight(HidNpadIdType_No1, &state, 1U) > 0U &&
+        return hidGetNpadStatesJoyRight(id, &state, 1U) > 0U &&
                (state.attributes & static_cast<u32>(HidNpadAttribute_IsConnected)) != 0U;
     }
 
@@ -398,7 +434,7 @@ struct RuntimeState {
         }
     }
 
-    void ZeroAllGroupsLocked(bool force) noexcept {
+    void ZeroP1GroupsLocked(bool force) noexcept {
         ZeroGroup(Handheld, force);
         ZeroGroup(FullKey, force);
         ZeroGroup(JoyDual, force);
@@ -407,7 +443,117 @@ struct RuntimeState {
         LastActiveGroup = -1;
     }
 
-    void SendToSwitchLocked(const HdRumbleFrame& frame) noexcept {
+    void ZeroP2GroupsLocked(bool force) noexcept {
+        ZeroGroup(P2FullKey, force);
+        ZeroGroup(P2JoyDual, force);
+        ZeroGroup(P2JoyLeft, force);
+        ZeroGroup(P2JoyRight, force);
+        LastActiveGroupP2 = -1;
+    }
+
+    void ResetP2GroupsLocked() noexcept {
+        ResetGroupState(P2FullKey);
+        ResetGroupState(P2JoyDual);
+        ResetGroupState(P2JoyLeft);
+        ResetGroupState(P2JoyRight);
+        LastActiveGroupP2 = -1;
+    }
+
+    void ZeroAllGroupsLocked(bool force) noexcept {
+        ZeroP1GroupsLocked(force);
+        ZeroP2GroupsLocked(force);
+    }
+
+    static Result SendFrameToGroup(DeviceGroup& target,
+                                   const HdRumbleFrame& frame) noexcept {
+        if (target.Count == 2) {
+            const std::array<HidVibrationValue, 2> vals{
+                ToLibnx(frame.Left), ToLibnx(frame.Right)};
+            return hidSendVibrationValues(target.Handles.data(), vals.data(), 2);
+        }
+        // Single Joy-Con: merge L/R magnitudes cleanly.
+        HdRumbleMotorValues mono{};
+        mono.AmpLow = std::max(frame.Left.AmpLow, frame.Right.AmpLow);
+        mono.FreqLow = (frame.Left.AmpLow >= frame.Right.AmpLow)
+                           ? frame.Left.FreqLow
+                           : frame.Right.FreqLow;
+        mono.AmpHigh = std::max(frame.Left.AmpHigh, frame.Right.AmpHigh);
+        mono.FreqHigh = (frame.Left.AmpHigh >= frame.Right.AmpHigh)
+                            ? frame.Left.FreqHigh
+                            : frame.Right.FreqHigh;
+        const HidVibrationValue val = ToLibnx(SanitizeMotor(mono));
+        return hidSendVibrationValue(target.Handles[0], &val);
+    }
+
+    void SendP2ToSwitchLocked(const HdRumbleFrame& frame) noexcept {
+        const uint32_t slot =
+            std::clamp(Player2NpadSlotAtomic.load(std::memory_order_relaxed), 0U, 7U);
+        if (slot != LastP2NpadSlot) {
+            ZeroP2GroupsLocked(false);
+            ResetP2GroupsLocked();
+            LastP2NpadSlot = slot;
+        }
+        if (frame.IsSilent()) {
+            if (LastActiveGroupP2 != -1) {
+                ZeroP2GroupsLocked(false);
+            }
+            return;
+        }
+        if (!IsVibrationPermittedCachedLocked()) {
+            ZeroP2GroupsLocked(false);
+            return;
+        }
+        const auto p2Id = static_cast<HidNpadIdType>(HidNpadIdType_No1 + slot);
+        const bool fullKeyConn = IsFullKeyConnected(p2Id);
+        const bool joyDualConn = IsJoyDualConnected(p2Id);
+        const bool joyLeftConn = IsJoyLeftConnected(p2Id);
+        const bool joyRightConn = IsJoyRightConnected(p2Id);
+
+        if (!fullKeyConn && !P2FullKey.Active) ResetGroupState(P2FullKey);
+        if (!joyDualConn && !P2JoyDual.Active) ResetGroupState(P2JoyDual);
+        if (!joyLeftConn && !P2JoyLeft.Active) ResetGroupState(P2JoyLeft);
+        if (!joyRightConn && !P2JoyRight.Active) ResetGroupState(P2JoyRight);
+
+        int groupIdx = -1;
+        DeviceGroup* target = nullptr;
+        if (fullKeyConn &&
+            EnsureGroupReadyLocked(P2FullKey, 2, p2Id, HidNpadStyleTag_NpadFullKey)) {
+            groupIdx = 1;
+            target = &P2FullKey;
+        } else if (joyDualConn &&
+                   EnsureGroupReadyLocked(P2JoyDual, 2, p2Id, HidNpadStyleTag_NpadJoyDual)) {
+            groupIdx = 2;
+            target = &P2JoyDual;
+        } else if (joyLeftConn &&
+                   EnsureGroupReadyLocked(P2JoyLeft, 1, p2Id, HidNpadStyleTag_NpadJoyLeft)) {
+            groupIdx = 3;
+            target = &P2JoyLeft;
+        } else if (joyRightConn &&
+                   EnsureGroupReadyLocked(P2JoyRight, 1, p2Id, HidNpadStyleTag_NpadJoyRight)) {
+            groupIdx = 4;
+            target = &P2JoyRight;
+        }
+
+        if (LastActiveGroupP2 != -1 && LastActiveGroupP2 != groupIdx) {
+            ZeroP2GroupsLocked(false);
+        }
+        if (target == nullptr) {
+            return;
+        }
+        const Result sendRc = SendFrameToGroup(*target, frame);
+        if (R_FAILED(sendRc)) {
+            target->Initialized = false;
+            target->HasMotor = false;
+            target->Active = false;
+            LastActiveGroupP2 = -1;
+            return;
+        }
+        target->Active = true;
+        LastActiveGroupP2 = groupIdx;
+    }
+
+    void SendToSwitchLocked(const HdRumbleFrame& frame,
+                            const HdRumbleFrame& frameP2) noexcept {
         ++SwitchTickCount;
         const int opMode = static_cast<int>(appletGetOperationMode());
         if (LastOperationMode == static_cast<int>(AppletOperationMode_Console) &&
@@ -420,32 +566,48 @@ struct RuntimeState {
 
         if (NeedsReinit) {
             NeedsReinit = false;
+            HasPermittedCheck = false;
             ResetGroupState(Handheld);
             ResetGroupState(FullKey);
             ResetGroupState(JoyDual);
             ResetGroupState(JoyLeft);
             ResetGroupState(JoyRight);
             LastActiveGroup = -1;
+            ResetP2GroupsLocked();
         }
+
+        SendP2ToSwitchLocked(frameP2);
 
         if (frame.IsSilent()) {
             if (LastActiveGroup != -1) {
-                ZeroAllGroupsLocked(false);
+                ZeroP1GroupsLocked(false);
             }
             return;
         }
 
-        bool permitted = true;
-        if (R_SUCCEEDED(hidIsVibrationPermitted(&permitted)) && !permitted) {
-            ZeroAllGroupsLocked(false);
+        if (!IsVibrationPermittedCachedLocked()) {
+            ZeroP1GroupsLocked(false);
             return;
         }
 
+        const uint32_t p1Slot =
+            std::clamp(Player1NpadSlotAtomic.load(std::memory_order_relaxed), 0U, 7U);
+        if (p1Slot != LastP1NpadSlot) {
+            ZeroP1GroupsLocked(false);
+            ResetGroupState(FullKey);
+            ResetGroupState(JoyDual);
+            ResetGroupState(JoyLeft);
+            ResetGroupState(JoyRight);
+            LastActiveGroup = -1;
+            LastP1NpadSlot = p1Slot;
+        }
+        const auto p1Id = static_cast<HidNpadIdType>(HidNpadIdType_No1 + p1Slot);
+
         const bool hhConn = IsHandheldConnected();
-        const bool fullKeyConn = IsFullKeyConnected();
-        const bool joyDualConn = IsJoyDualConnected();
-        const bool joyLeftConn = IsJoyLeftConnected();
-        const bool joyRightConn = IsJoyRightConnected();
+        const bool fullKeyConn = IsFullKeyConnected(p1Id);
+        const bool joyDualConn = IsJoyDualConnected(p1Id);
+        const bool joyLeftConn = IsJoyLeftConnected(p1Id);
+        const bool joyRightConn = IsJoyRightConnected(p1Id);
 
         // Clear cached handles for disconnected inactive controllers so
         // reattaching or re-pairing re-initializes cleanly on next active cue.
@@ -469,28 +631,28 @@ struct RuntimeState {
         };
         const auto tryNo1 = [&]() noexcept -> bool {
             if (fullKeyConn &&
-                EnsureGroupReadyLocked(FullKey, 2, HidNpadIdType_No1,
+                EnsureGroupReadyLocked(FullKey, 2, p1Id,
                                        HidNpadStyleTag_NpadFullKey)) {
                 groupIdx = 1;
                 target = &FullKey;
                 return true;
             }
             if (joyDualConn &&
-                EnsureGroupReadyLocked(JoyDual, 2, HidNpadIdType_No1,
+                EnsureGroupReadyLocked(JoyDual, 2, p1Id,
                                        HidNpadStyleTag_NpadJoyDual)) {
                 groupIdx = 2;
                 target = &JoyDual;
                 return true;
             }
             if (joyLeftConn &&
-                EnsureGroupReadyLocked(JoyLeft, 1, HidNpadIdType_No1,
+                EnsureGroupReadyLocked(JoyLeft, 1, p1Id,
                                        HidNpadStyleTag_NpadJoyLeft)) {
                 groupIdx = 3;
                 target = &JoyLeft;
                 return true;
             }
             if (joyRightConn &&
-                EnsureGroupReadyLocked(JoyRight, 1, HidNpadIdType_No1,
+                EnsureGroupReadyLocked(JoyRight, 1, p1Id,
                                        HidNpadStyleTag_NpadJoyRight)) {
                 groupIdx = 4;
                 target = &JoyRight;
@@ -522,31 +684,13 @@ struct RuntimeState {
         }
 
         if (LastActiveGroup != -1 && LastActiveGroup != groupIdx) {
-            ZeroAllGroupsLocked(false);
+            ZeroP1GroupsLocked(false);
         }
         if (target == nullptr) {
             return;
         }
 
-        Result sendRc = 0;
-        if (target->Count == 2) {
-            const std::array<HidVibrationValue, 2> vals{
-                ToLibnx(frame.Left), ToLibnx(frame.Right)};
-            sendRc = hidSendVibrationValues(target->Handles.data(), vals.data(), 2);
-        } else {
-            // Single Joy-Con: merge L/R magnitudes cleanly.
-            HdRumbleMotorValues mono{};
-            mono.AmpLow = std::max(frame.Left.AmpLow, frame.Right.AmpLow);
-            mono.FreqLow = (frame.Left.AmpLow >= frame.Right.AmpLow)
-                               ? frame.Left.FreqLow
-                               : frame.Right.FreqLow;
-            mono.AmpHigh = std::max(frame.Left.AmpHigh, frame.Right.AmpHigh);
-            mono.FreqHigh = (frame.Left.AmpHigh >= frame.Right.AmpHigh)
-                                ? frame.Left.FreqHigh
-                                : frame.Right.FreqHigh;
-            const HidVibrationValue val = ToLibnx(SanitizeMotor(mono));
-            sendRc = hidSendVibrationValue(target->Handles[0], &val);
-        }
+        const Result sendRc = SendFrameToGroup(*target, frame);
         if (R_FAILED(sendRc)) {
             target->Initialized = false;
             target->HasMotor = false;
@@ -1030,6 +1174,7 @@ void SetStrength(RumbleStrength strength) noexcept {
     std::lock_guard lock(st.Mutex);
     st.Configured = true;
     st.Mixer.SetStrength(strength);
+    st.MixerP2.SetStrength(strength);
     st.StrengthAtomic.store(static_cast<uint8_t>(strength), std::memory_order_relaxed);
 #if defined(__SWITCH__)
     if (strength == RumbleStrength::Off) {
@@ -1046,8 +1191,10 @@ void SetPaused(bool paused) noexcept {
     auto& st = State();
     std::lock_guard lock(st.Mutex);
     st.Mixer.SetPaused(paused);
+    st.MixerP2.SetPaused(paused);
 #if defined(__SWITCH__)
-    if (paused && st.Mixer.ActiveVoiceCount() == 0U) {
+    if (paused && st.Mixer.ActiveVoiceCount() == 0U &&
+        st.MixerP2.ActiveVoiceCount() == 0U) {
         st.ZeroAllGroupsLocked(false);
     }
 #endif
@@ -1064,6 +1211,7 @@ void SetGameplaySuppressed(bool suppressed) noexcept {
         }
         std::lock_guard lock(st.Mutex);
         st.Mixer.DisarmLanding();
+        st.MixerP2.DisarmLanding();
     }
 }
 
@@ -1120,11 +1268,19 @@ void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
         return;
     }
 
+    const uint8_t playerMask = RuntimeState::SanitizePlayerMask(
+        State().ActiveHapticPlayerMaskAtomic.load(std::memory_order_relaxed));
+
     if (rule->Preset == HdRumblePreset::None) {
         if ((rule->Flags & (kDspHapticFlagDisarmLanding | kDspHapticFlagArmLanding)) != 0U) {
             auto& st = State();
             std::lock_guard lock(st.Mutex);
-            (void)st.Mixer.TriggerDspRule(*rule, 0.0F, 0.0F, info.DspTimestampSec);
+            if ((playerMask & kHapticPlayer1) != 0U) {
+                (void)st.Mixer.TriggerDspRule(*rule, 0.0F, 0.0F, info.DspTimestampSec);
+            }
+            if ((playerMask & kHapticPlayer2) != 0U) {
+                (void)st.MixerP2.TriggerDspRule(*rule, 0.0F, 0.0F, info.DspTimestampSec);
+            }
         }
         return;
     }
@@ -1138,7 +1294,12 @@ void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
         if ((rule->Flags & kDspHapticFlagArmLanding) != 0U) {
             auto& st = State();
             std::lock_guard lock(st.Mutex);
-            (void)st.Mixer.TriggerDspRule(*rule, 0.0F, 0.0F, info.DspTimestampSec);
+            if ((playerMask & kHapticPlayer1) != 0U) {
+                (void)st.Mixer.TriggerDspRule(*rule, 0.0F, 0.0F, info.DspTimestampSec);
+            }
+            if ((playerMask & kHapticPlayer2) != 0U) {
+                (void)st.MixerP2.TriggerDspRule(*rule, 0.0F, 0.0F, info.DspTimestampSec);
+            }
         }
         return;
     }
@@ -1147,12 +1308,18 @@ void OnDspVoiceStart(const DspVoiceStartInfo& info) noexcept {
     bool triggered = false;
     {
         std::lock_guard lock(st.Mutex);
-        triggered = st.Mixer.TriggerDspRule(*rule, leftGain, rightGain, info.DspTimestampSec);
+        if ((playerMask & kHapticPlayer1) != 0U) {
+            triggered |= st.Mixer.TriggerDspRule(*rule, leftGain, rightGain, info.DspTimestampSec);
+        }
+        if ((playerMask & kHapticPlayer2) != 0U) {
+            triggered |= st.MixerP2.TriggerDspRule(*rule, leftGain, rightGain, info.DspTimestampSec);
+        }
     }
     if (debugLevel >= 1 && triggered) {
         std::fprintf(stderr,
-                     "[hd_rumble] cue=%s hash=0x%016llx L=%.2f R=%.2f (gL=%.2f gR=%.2f len=%u)\n",
+                     "[hd_rumble] cue=%s mask=%u hash=0x%016llx L=%.2f R=%.2f (gL=%.2f gR=%.2f len=%u)\n",
                      HdRumblePresetName(rule->Preset),
+                     static_cast<unsigned>(playerMask),
                      static_cast<unsigned long long>(info.WaveformHash),
                      leftGain, rightGain, info.GainLeft, info.GainRight,
                      static_cast<unsigned>(info.SampleLength));
@@ -1164,10 +1331,12 @@ void OnDspVoiceEvent(const DspVoiceStartInfo& info) noexcept {
     if (GameplaySuppressed() && st.DebugLevelAtomic.load(std::memory_order_relaxed) == 0) {
         return;
     }
+    const uint8_t playerMask = RuntimeState::SanitizePlayerMask(
+        st.ActiveHapticPlayerMaskAtomic.load(std::memory_order_relaxed));
     std::lock_guard lock(st.DspBatchMutex);
     const size_t idx = st.PendingDspCount.load(std::memory_order_relaxed);
     if (idx < st.PendingDspEvents.size()) {
-        st.PendingDspEvents[idx] = info;
+        st.PendingDspEvents[idx] = {info, playerMask};
         st.PendingDspCount.store(idx + 1U, std::memory_order_release);
     }
 }
@@ -1180,7 +1349,7 @@ void FlushDspTick() noexcept {
         return;
     }
 
-    std::array<DspVoiceStartInfo, RuntimeState::kMaxDspBatchEvents> localEvents{};
+    std::array<RuntimeState::PendingDspEvent, RuntimeState::kMaxDspBatchEvents> localEvents{};
     size_t localCount = 0U;
     {
         std::lock_guard batchLock(st.DspBatchMutex);
@@ -1198,17 +1367,35 @@ void FlushDspTick() noexcept {
     if (GameplaySuppressed()) {
         std::lock_guard lock(st.Mutex);
         st.Mixer.DisarmLanding();
+        st.MixerP2.DisarmLanding();
         return;
     }
 
     const int debugLevel = st.DebugLevelAtomic.load(std::memory_order_relaxed);
     const auto rules = GetTitleHooks().DspHaptics;
-    std::array<DspTickRuleEvent, RuntimeState::kMaxDspBatchEvents> matched{};
-    std::array<size_t, RuntimeState::kMaxDspBatchEvents> matchedSourceIdx{};
-    size_t matchedCount = 0U;
+    std::array<DspTickRuleEvent, RuntimeState::kMaxDspBatchEvents> matchedP1{};
+    std::array<size_t, RuntimeState::kMaxDspBatchEvents> matchedSourceP1{};
+    size_t matchedCountP1 = 0U;
+    std::array<DspTickRuleEvent, RuntimeState::kMaxDspBatchEvents> matchedP2{};
+    std::array<size_t, RuntimeState::kMaxDspBatchEvents> matchedSourceP2{};
+    size_t matchedCountP2 = 0U;
+
+    const auto appendMatched = [&](const DspTickRuleEvent& ev, size_t srcIdx, uint8_t mask) noexcept {
+        if ((mask & kHapticPlayer1) != 0U && matchedCountP1 < matchedP1.size()) {
+            matchedP1[matchedCountP1] = ev;
+            matchedSourceP1[matchedCountP1] = srcIdx;
+            ++matchedCountP1;
+        }
+        if ((mask & kHapticPlayer2) != 0U && matchedCountP2 < matchedP2.size()) {
+            matchedP2[matchedCountP2] = ev;
+            matchedSourceP2[matchedCountP2] = srcIdx;
+            ++matchedCountP2;
+        }
+    };
 
     for (size_t i = 0U; i < localCount; ++i) {
-        const auto& info = localEvents[i];
+        const auto& info = localEvents[i].Info;
+        const uint8_t mask = localEvents[i].PlayerMask;
         const DspHapticRule* rule = LookupDspHapticRule(rules, info.WaveformHash);
         if (rule == nullptr) {
             if (debugLevel >= 2 && info.SampleLength > 0U && info.SampleLength <= 262144U) {
@@ -1224,9 +1411,7 @@ void FlushDspTick() noexcept {
         }
         if (rule->Preset == HdRumblePreset::None) {
             if ((rule->Flags & (kDspHapticFlagDisarmLanding | kDspHapticFlagArmLanding)) != 0U) {
-                matched[matchedCount] = {*rule, 0.0F, 0.0F};
-                matchedSourceIdx[matchedCount] = i;
-                ++matchedCount;
+                appendMatched({*rule, 0.0F, 0.0F}, i, mask);
             }
             continue;
         }
@@ -1234,45 +1419,58 @@ void FlushDspTick() noexcept {
         float rightGain = 0.0F;
         if (ComputeStereoHapticGains(info.GainLeft, info.GainRight, rule->GainScale,
                                      &leftGain, &rightGain)) {
-            matched[matchedCount] = {*rule, leftGain, rightGain};
-            matchedSourceIdx[matchedCount] = i;
-            ++matchedCount;
+            appendMatched({*rule, leftGain, rightGain}, i, mask);
         } else if ((rule->Flags & kDspHapticFlagArmLanding) != 0U) {
             // Always arm landing even if jump voice gain is below audible threshold.
-            matched[matchedCount] = {*rule, 0.0F, 0.0F};
-            matchedSourceIdx[matchedCount] = i;
-            ++matchedCount;
+            appendMatched({*rule, 0.0F, 0.0F}, i, mask);
         }
     }
 
-    if (matchedCount == 0U) {
+    if (matchedCountP1 == 0U && matchedCountP2 == 0U) {
         return;
     }
 
     const double dspTimestampSec =
         static_cast<double>(frameIndex) * HdRumbleMixer::kDspFrameSeconds;
-    uint64_t triggeredMask = 0ULL;
+    uint64_t triggeredMaskP1 = 0ULL;
+    uint64_t triggeredMaskP2 = 0ULL;
     {
         std::lock_guard lock(st.Mutex);
-        (void)st.Mixer.ProcessDspTickBatch(
-            std::span<const DspTickRuleEvent>(matched.data(), matchedCount),
-            dspTimestampSec, &triggeredMask);
+        if (matchedCountP1 > 0U) {
+            (void)st.Mixer.ProcessDspTickBatch(
+                std::span<const DspTickRuleEvent>(matchedP1.data(), matchedCountP1),
+                dspTimestampSec, &triggeredMaskP1);
+        }
+        if (matchedCountP2 > 0U) {
+            (void)st.MixerP2.ProcessDspTickBatch(
+                std::span<const DspTickRuleEvent>(matchedP2.data(), matchedCountP2),
+                dspTimestampSec, &triggeredMaskP2);
+        }
     }
 
-    if (debugLevel >= 1 && triggeredMask != 0ULL) {
-        for (size_t i = 0U; i < matchedCount && i < 64U; ++i) {
-            if ((triggeredMask & (uint64_t{1U} << i)) == 0ULL) {
-                continue;
+    if (debugLevel >= 1 && (triggeredMaskP1 != 0ULL || triggeredMaskP2 != 0ULL)) {
+        const auto logChannel = [&](const char* tag,
+                                    const auto& matched,
+                                    const auto& matchedSource,
+                                    size_t count,
+                                    uint64_t trigMask) {
+            for (size_t i = 0U; i < count && i < 64U; ++i) {
+                if ((trigMask & (uint64_t{1U} << i)) == 0ULL) {
+                    continue;
+                }
+                const auto& ev = matched[i];
+                const auto& info = localEvents[matchedSource[i]].Info;
+                std::fprintf(stderr,
+                             "[hd_rumble] %s cue=%s hash=0x%016llx L=%.2f R=%.2f (gL=%.2f gR=%.2f len=%u)\n",
+                             tag,
+                             HdRumblePresetName(ev.Rule.Preset),
+                             static_cast<unsigned long long>(info.WaveformHash),
+                             ev.LeftGain, ev.RightGain, info.GainLeft, info.GainRight,
+                             static_cast<unsigned>(info.SampleLength));
             }
-            const auto& ev = matched[i];
-            const auto& info = localEvents[matchedSourceIdx[i]];
-            std::fprintf(stderr,
-                         "[hd_rumble] cue=%s hash=0x%016llx L=%.2f R=%.2f (gL=%.2f gR=%.2f len=%u)\n",
-                         HdRumblePresetName(ev.Rule.Preset),
-                         static_cast<unsigned long long>(info.WaveformHash),
-                         ev.LeftGain, ev.RightGain, info.GainLeft, info.GainRight,
-                         static_cast<unsigned>(info.SampleLength));
-        }
+        };
+        logChannel("p1", matchedP1, matchedSourceP1, matchedCountP1, triggeredMaskP1);
+        logChannel("p2", matchedP2, matchedSourceP2, matchedCountP2, triggeredMaskP2);
     }
 }
 
@@ -1282,13 +1480,62 @@ double CurrentDspTimestampSeconds() noexcept {
            HdRumbleMixer::kDspFrameSeconds;
 }
 
+void TriggerPresetForPlayer(uint8_t playerMask,
+                            HdRumblePreset preset,
+                            float leftGain,
+                            float rightGain,
+                            bool allowWhilePaused) noexcept {
+    const uint8_t mask = playerMask & kHapticAllPlayers;
+    if (mask == 0U) {
+        return;
+    }
+    auto& st = State();
+    std::lock_guard lock(st.Mutex);
+    if ((mask & kHapticPlayer1) != 0U) {
+        (void)st.Mixer.Trigger(preset, leftGain, rightGain, 0U, 0U, allowWhilePaused);
+    }
+    if ((mask & kHapticPlayer2) != 0U) {
+        (void)st.MixerP2.Trigger(preset, leftGain, rightGain, 0U, 0U, allowWhilePaused);
+    }
+}
+
 void TriggerPreset(HdRumblePreset preset,
                    float leftGain,
                    float rightGain,
                    bool allowWhilePaused) noexcept {
+    TriggerPresetForPlayer(kHapticPlayer1, preset, leftGain, rightGain, allowWhilePaused);
+}
+
+void SetActiveHapticPlayerMask(uint8_t mask) noexcept {
+    State().ActiveHapticPlayerMaskAtomic.store(
+        RuntimeState::SanitizePlayerMask(mask), std::memory_order_relaxed);
+}
+
+uint8_t ActiveHapticPlayerMask() noexcept {
+    return RuntimeState::SanitizePlayerMask(
+        State().ActiveHapticPlayerMaskAtomic.load(std::memory_order_relaxed));
+}
+
+void SetPlayer1NpadSlot(uint32_t slotIndex) noexcept {
+    const uint32_t clamped = std::clamp(slotIndex, 0U, 7U);
+    State().Player1NpadSlotAtomic.store(clamped, std::memory_order_relaxed);
+}
+
+void SetPlayer2NpadSlot(uint32_t slotIndex) noexcept {
+    const uint32_t clamped = std::clamp(slotIndex, 0U, 7U);
+    State().Player2NpadSlotAtomic.store(clamped, std::memory_order_relaxed);
+}
+
+size_t ActiveVoiceCountForPlayer(uint8_t playerIndex) noexcept {
     auto& st = State();
     std::lock_guard lock(st.Mutex);
-    (void)st.Mixer.Trigger(preset, leftGain, rightGain, 0U, 0U, allowWhilePaused);
+    if (playerIndex == 0U) {
+        return st.Mixer.ActiveVoiceCount();
+    }
+    if (playerIndex == 1U) {
+        return st.MixerP2.ActiveVoiceCount();
+    }
+    return 0U;
 }
 
 void NotifyActiveInputHandheld(bool isHandheld) noexcept {
@@ -1305,10 +1552,12 @@ void TickHostFrame(float dtSeconds) noexcept {
     auto& st = State();
     std::lock_guard lock(st.Mutex);
     const HdRumbleFrame frame = st.Mixer.Advance(dtSeconds);
+    const HdRumbleFrame frameP2 = st.MixerP2.Advance(dtSeconds);
 #if defined(__SWITCH__)
-    st.SendToSwitchLocked(frame);
+    st.SendToSwitchLocked(frame, frameP2);
 #else
     (void)frame;
+    (void)frameP2;
 #endif
 }
 
@@ -1320,6 +1569,7 @@ void SilenceForBlockingIo() noexcept {
     }
     std::lock_guard lock(st.Mutex);
     st.Mixer.StopAll();
+    st.MixerP2.StopAll();
 #if defined(__SWITCH__)
     st.ZeroAllGroupsLocked(true);
 #endif

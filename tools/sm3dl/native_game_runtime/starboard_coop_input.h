@@ -20,6 +20,7 @@
 #include "starboard_coop.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <span>
@@ -44,11 +45,48 @@ struct CoopPortInput {
     int16_t CirclePadY = 0;
     int16_t CStickX = 0;
     int16_t CStickY = 0;
+    // True when this port is driven by a single sideways Joy-Con.
+    bool Sideways = false;
+    // True when this port triggered the reserve-item action (D-pad Up, or
+    // Minus/Select / stick click on a single sideways Joy-Con), including
+    // 200 Hz latched taps between 30 Hz guest steps.
+    bool ReserveItemTriggered = false;
+    // Rising-edge HID button taps latched at 200 Hz since the previous guest
+    // step commit (including Start, Select, D-pad Up, and gameplay buttons).
+    uint32_t TapLatchedButtons = 0U;
     // Counters a title can watch for changes ("Player 2 joined").
     uint32_t Joins = 0U;
     uint32_t Leaves = 0U;
     uint64_t Polls = 0U;
 };
+
+// True when a joined, connected co-op port is triggering Pause (Start on
+// upright controllers, or Start/Select/+/- on a single sideways Joy-Con),
+// including 200 Hz latched taps.
+[[nodiscard]] constexpr bool CoopPortTriggersPause(const CoopPortInput& cp) noexcept {
+    if (!cp.Joined || !cp.Connected) {
+        return false;
+    }
+    constexpr uint32_t kHidSelectBit = 1U << 2U;
+    constexpr uint32_t kHidStartBit = 1U << 3U;
+    const uint32_t buttons = cp.GuestButtons | cp.TapLatchedButtons;
+    return ((buttons & kHidStartBit) != 0U) ||
+           (cp.Sideways && (buttons & kHidSelectBit) != 0U);
+}
+
+// True when a joined, connected co-op port is triggering the reserve-item
+// action (D-pad Up, or Select/Minus on a single sideways Joy-Con), including
+// 200 Hz latched taps.
+[[nodiscard]] constexpr bool CoopPortTriggersReserveItem(const CoopPortInput& cp) noexcept {
+    if (!cp.Joined || !cp.Connected) {
+        return false;
+    }
+    constexpr uint32_t kHidSelectBit = 1U << 2U;
+    constexpr uint32_t kHidDpadUpBit = 1U << 6U;
+    const uint32_t buttons = cp.GuestButtons | cp.TapLatchedButtons;
+    return cp.ReserveItemTriggered || ((buttons & kHidDpadUpBit) != 0U) ||
+           (cp.Sideways && (buttons & kHidSelectBit) != 0U);
+}
 
 namespace detail {
 struct CoopPortsShared {
@@ -56,12 +94,24 @@ struct CoopPortsShared {
     uint32_t Wanted = 0U;
     std::array<CoopPortInput, kCoopMaxExtraPorts + 1U> Ports{};
     std::array<bool, kCoopMaxExtraPorts + 1U> Scripted{};
+    std::atomic<uint32_t> MotionOwnerPort{0U};
 };
 inline CoopPortsShared& CoopPorts() noexcept {
     static CoopPortsShared shared;
     return shared;
 }
 } // namespace detail
+
+// Selects which player port currently owns physical SixAxis gyro aiming
+// (0 = Player 1 default, 1 = Player 2 e.g. binoculars/cannon).
+inline void SetCoopMotionOwnerPort(uint32_t port) noexcept {
+    detail::CoopPorts().MotionOwnerPort.store(
+        port <= kCoopMaxExtraPorts ? port : 0U, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline uint32_t CoopMotionOwnerPort() noexcept {
+    return detail::CoopPorts().MotionOwnerPort.load(std::memory_order_relaxed);
+}
 
 // Marks an extra port as driven by an automated test timeline so physical
 // controller polling does not overwrite scripted port samples.
@@ -130,6 +180,33 @@ inline void PublishCoopPort(uint32_t port, const CoopPortInput& input) noexcept 
         return;
     }
     s.Ports[port] = input;
+}
+
+// True when any joined, connected extra port is triggering Pause this frame.
+[[nodiscard]] inline bool AnyJoinedCoopPortTriggersPause() noexcept {
+    const uint32_t wanted = CoopExtraPorts();
+    for (uint32_t port = 1U; port <= wanted; ++port) {
+        if (CoopPortTriggersPause(ReadCoopPort(port))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace detail {
+inline std::atomic<uint8_t>& ReserveItemRequesterSlot() noexcept {
+    static std::atomic<uint8_t> slot{0U};
+    return slot;
+}
+} // namespace detail
+
+// Records which player (1 = P1, 2 = P2, 0 = unset) triggered the course
+// reserve-item touch shortcut so title hooks can drop the item onto that player.
+inline void SetCoopReserveItemRequester(uint8_t player) noexcept {
+    detail::ReserveItemRequesterSlot().store(player, std::memory_order_release);
+}
+[[nodiscard]] inline uint8_t CoopReserveItemRequester() noexcept {
+    return detail::ReserveItemRequesterSlot().load(std::memory_order_acquire);
 }
 
 // The circle pad direction bits the HID service sets for a circle pad

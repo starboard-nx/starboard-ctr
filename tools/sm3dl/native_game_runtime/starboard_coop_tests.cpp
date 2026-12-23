@@ -823,6 +823,120 @@ void TestSharedCameraEqualAndAnchorShift() {
     t[0].Active = true;
     const FramingResult after = cam.Update(1.0F / 30.0F, g, t);
     CHECK(std::fabs(after.Pose.Target.x - targetBefore) < 0.25F);
+
+    // Fixed cube-room camera check:
+    // 1. When P1 == P2, fixed/cube camera target is 100% preserved (wantOffset == 0)
+    //    even when |game.Target - P1| is large.
+    // 2. When P1 moves while game.Target stays stationary, pan weight attenuates to 0
+    //    and SharedCamera frames both players via zoom-only ExtraDistance.
+    {
+        FramingParams cp = p;
+        cp.MaxExtraDistance = 600.0F;
+        cp.LeashDistance = 2000.0F;
+        SharedCamera cubeCam(cp);
+        CameraPose cg{};
+        cg.Eye = {0.0F, 600.0F, 1800.0F};
+        cg.Target = {0.0F, 0.0F, 0.0F};
+        cg.Up = {0.0F, 1.0F, 0.0F};
+        cg.FovY = 0.70F;
+        cg.Aspect = 16.0F / 9.0F;
+        std::array<CoopTarget, 2> ct{};
+        ct[0] = {{0.0F, 600.0F, 0.0F}, 60.0F, true, 0.0F};
+        ct[1] = {{0.0F, 600.0F, 0.0F}, 60.0F, true, 0.0F};
+        FramingResult cr{};
+        for (int i = 0; i < 30; ++i) {
+            cr = cubeCam.Update(1.0F / 30.0F, cg, ct);
+        }
+        CHECK(Near(cr.Pose.Target, cg.Target, 1e-4F));
+
+        // Now P1 walks across the room while P2 stands at the opposite corner:
+        // pure 50/50 midpoint tracks smoothly between both brothers while
+        // ExtraDistance frames both within the viewport.
+        ct[1].Position = {-550.0F, 300.0F, 0.0F};
+        for (int i = 0; i < 60; ++i) {
+            ct[0].Position.x = static_cast<float>(i) * 10.0F;
+            cr = cubeCam.Update(1.0F / 30.0F, cg, ct);
+        }
+        // Midpoint of P1 (~590) and P2 (-550) is +20, so wantOffset = -570;
+        // camera tracks cleanly toward the pair midpoint and zooms out to fit both.
+        CHECK(cr.Pose.Target.x < cg.Target.x - 100.0F);
+        CHECK(cr.ExtraDistance > 0.0F);
+    }
+
+    // Upward vertical climb bias: when players separate vertically by > 220 units,
+    // centre.y biases upward to maxY * 0.65 + minY * 0.35 so climbing high never
+    // drags the camera down.
+    {
+        FramingParams climbParams = p;
+        climbParams.LeashDistance = 2000.0F;
+        climbParams.MaxExtraDistance = 600.0F;
+        SharedCamera climbCam(climbParams);
+        CameraPose cg{};
+        cg.Target = {0.0F, 430.0F, 0.0F};
+        cg.Eye = {0.0F, 930.0F, 1800.0F};
+        cg.Up = {0.0F, 1.0F, 0.0F};
+        cg.FovY = 0.70F;
+        cg.Aspect = 16.0F / 9.0F;
+        std::array<CoopTarget, 2> ct{};
+        ct[0] = {{0.0F, 400.0F, 0.0F}, 50.0F, true, 1.0F}; // climber up high
+        ct[1] = {{0.0F, 0.0F, 0.0F}, 50.0F, true, 0.0F};   // partner 400 units below
+        FramingResult cr{};
+        for (int i = 0; i < 120; ++i) {
+            cr = climbCam.Update(1.0F / 30.0F, cg, ct);
+        }
+        // Expected biased centre.y = 400 * 0.65 + 0 * 0.35 = 260;
+        // with native lead +30 above P1 (430 - 400), target.y converges to 290 (vs 230 midpoint).
+        CHECK(Near(cr.Pose.Target.y, 290.0F, 1.0F));
+    }
+
+    // Smooth world-space tracking with zero overshoot on step response.
+    {
+        FramingParams sp = p;
+        sp.LeashDistance = 500.0F;
+        SharedCamera smoothCam(sp);
+        CameraPose sg{};
+        sg.Target = {0.0F, 0.0F, 0.0F};
+        sg.Eye = {0.0F, 30.0F, 100.0F};
+        sg.Up = {0.0F, 1.0F, 0.0F};
+        std::array<CoopTarget, 2> st{};
+        st[0] = {{0.0F, 0.0F, 0.0F}, 1.0F, true, 0.0F};
+        st[1] = {{0.0F, 0.0F, 0.0F}, 1.0F, true, 0.0F};
+        (void)smoothCam.Update(1.0F / 30.0F, sg, st);
+        // Step target & players to x=100 (within cut threshold): must converge
+        // monotonically from 0 to 100 with zero overshoot.
+        sg.Target.x = 100.0F;
+        sg.Eye.x = 100.0F;
+        st[0].Position.x = 100.0F;
+        st[1].Position.x = 100.0F;
+        float prevX = 0.0F;
+        for (int i = 0; i < 120; ++i) {
+            const FramingResult sr = smoothCam.Update(1.0F / 30.0F, sg, st);
+            CHECK(sr.Pose.Target.x + 1e-4F >= prevX);
+            CHECK(sr.Pose.Target.x <= 100.001F);
+            prevX = sr.Pose.Target.x;
+        }
+        CHECK(Near(prevX, 100.0F, 0.25F));
+    }
+
+    // Pit-fall clamp check: if P1 plunges far below game.Target (rawLead.y = +900),
+    // bounded lead prevents the camera from launching into the sky.
+    {
+        SharedCamera pitCam(p);
+        CameraPose pg{};
+        pg.Eye = {0.0F, 600.0F, 1800.0F};
+        pg.Target = {0.0F, 0.0F, 0.0F};
+        pg.Up = {0.0F, 1.0F, 0.0F};
+        pg.FovY = 0.70F;
+        pg.Aspect = 16.0F / 9.0F;
+        std::array<CoopTarget, 2> pt{};
+        pt[0] = {{0.0F, -900.0F, 0.0F}, 60.0F, true, 0.0F};
+        pt[1] = {{0.0F, 0.0F, 0.0F}, 60.0F, true, 0.0F};
+        FramingResult pr{};
+        for (int i = 0; i < 90; ++i) {
+            pr = pitCam.Update(1.0F / 30.0F, pg, pt);
+        }
+        CHECK(pr.Pose.Target.y < 100.0F);
+    }
 }
 
 void TestSharedCameraDeterminism() {
@@ -878,14 +992,18 @@ void TestSharedCameraJitterTelemetry() {
     CHECK(cam.JitterStats().JumpEvents == 0U);
     CHECK(cam.JitterStats().JitterFlips == 0U);
 
-    // Sudden unshifted camera teleport triggers JumpEvents.
+    // Sudden unshifted camera+player teleport triggers JumpEvents.
     g.Target.x += 200.0F;
     g.Eye.x += 200.0F;
+    t[0].Position.x += 200.0F;
+    t[1].Position.x += 200.0F;
     (void)cam.Update(1.0F / 30.0F, g, t);
     CHECK(cam.JitterStats().JumpEvents >= 1U);
     CHECK(cam.JitterStats().MaxStepDelta > 120.0F);
 
-    // Back-and-forth game-camera oscillation triggers JitterFlips.
+    // Back-and-forth game-camera oscillation is cleanly damped by world-space
+    // target smoothing (zero jitter reversals), while unsmoothed TargetTime=0
+    // still triggers JitterFlips telemetry.
     cam.ResetJitterStats();
     for (int i = 0; i < 10; ++i) {
         const float offset = (i % 2 == 0) ? 0.0F : 12.0F;
@@ -893,7 +1011,20 @@ void TestSharedCameraJitterTelemetry() {
         g.Eye.x = offset;
         (void)cam.Update(1.0F / 30.0F, g, t);
     }
-    CHECK(cam.JitterStats().JitterFlips >= 4U);
+    CHECK(cam.JitterStats().JitterFlips == 0U);
+
+    FramingParams rawParams{};
+    rawParams.TargetTime = 0.0F;
+    SharedCamera rawCam(rawParams);
+    t[0].Position = {0.0F, 0.0F, 0.0F};
+    t[1].Position = {8.0F, 0.0F, 0.0F};
+    for (int i = 0; i < 10; ++i) {
+        const float offset = (i % 2 == 0) ? 0.0F : 12.0F;
+        g.Target.x = offset;
+        g.Eye.x = offset;
+        (void)rawCam.Update(1.0F / 30.0F, g, t);
+    }
+    CHECK(rawCam.JitterStats().JitterFlips >= 4U);
 }
 
 // ---------------------------------------------------------------- checksums

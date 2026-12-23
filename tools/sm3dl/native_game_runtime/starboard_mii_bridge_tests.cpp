@@ -296,9 +296,50 @@ void TestDirectoryLoadingAndHostIntegration() {
             "CtrStandardMiiData reflects active bridged Mii");
 
     const auto dbPath = tmpDir / "extdata" / "CFL_DB.dat";
-    Require(StarboardCtr::MiiBridge::SyncActiveDatabaseFile(dbPath), "SyncActiveDatabaseFile writes CFL_DB.dat");
+    const uint64_t genBefore = StarboardCtr::MiiBridge::DatabaseWriteGeneration();
+    StarboardCtr::CflDatabaseSyncAction syncAction = StarboardCtr::CflDatabaseSyncAction::Failed;
+    Require(StarboardCtr::MiiBridge::SyncActiveDatabaseFile(dbPath, &syncAction) &&
+                syncAction == StarboardCtr::CflDatabaseSyncAction::Written,
+            "SyncActiveDatabaseFile writes CFL_DB.dat");
+    Require(StarboardCtr::MiiBridge::DatabaseWriteGeneration() > genBefore,
+            "SyncActiveDatabaseFile bumps DatabaseWriteGeneration on write");
     Require(std::filesystem::file_size(dbPath, ec) == StarboardCtr::kCflDatabaseFileSize,
             "written CFL_DB.dat has expected size");
+
+    // Once synced in-process for the current selection, repeated SyncActiveDatabaseFile
+    // calls must skip SD stat I/O completely (even if the backing file were removed).
+    std::filesystem::remove(dbPath, ec);
+    Require(!std::filesystem::exists(dbPath, ec), "removed CFL_DB.dat to verify zero-stat cache");
+    const uint64_t genAfterFirst = StarboardCtr::MiiBridge::DatabaseWriteGeneration();
+    Require(StarboardCtr::MiiBridge::SyncActiveDatabaseFile(dbPath, &syncAction) &&
+                syncAction == StarboardCtr::CflDatabaseSyncAction::UnchangedCached &&
+                !std::filesystem::exists(dbPath, ec) &&
+                StarboardCtr::MiiBridge::DatabaseWriteGeneration() == genAfterFirst,
+            "repeated SyncActiveDatabaseFile uses in-process memo without SD stats");
+
+    // InvalidateDatabaseSyncCache forces a fresh sync to disk.
+    StarboardCtr::MiiBridge::InvalidateDatabaseSyncCache(dbPath);
+    Require(StarboardCtr::MiiBridge::SyncActiveDatabaseFile(dbPath, &syncAction) &&
+                syncAction == StarboardCtr::CflDatabaseSyncAction::Written &&
+                std::filesystem::exists(dbPath, ec) &&
+                StarboardCtr::MiiBridge::DatabaseWriteGeneration() > genAfterFirst,
+            "InvalidateDatabaseSyncCache forces re-sync to disk");
+
+    // Selection change invalidates in-process memo and rewrites CFL_DB.dat with the new active Mii.
+    const uint64_t genBeforeSelect = StarboardCtr::MiiBridge::DatabaseWriteGeneration();
+    StarboardCtr::MiiBridge::SelectByIndex(0U);
+    Require(StarboardCtr::MiiBridge::SyncActiveDatabaseFile(dbPath, &syncAction) &&
+                syncAction == StarboardCtr::CflDatabaseSyncAction::Written &&
+                StarboardCtr::MiiBridge::DatabaseWriteGeneration() > genBeforeSelect,
+            "SelectByIndex invalidates in-process sync cache and rewrites CFL_DB.dat");
+    {
+        std::ifstream in(dbPath, std::ios::binary);
+        std::vector<uint8_t> dbBytes((std::istreambuf_iterator<char>(in)),
+                                     std::istreambuf_iterator<char>());
+        const auto parsed = StarboardCtr::LoadMiisFromBytes(dbBytes, "file");
+        Require(!parsed.empty() && parsed[0].DisplayName == "Captain",
+                "rewritten CFL_DB.dat promotes newly selected Mii to slot 0");
+    }
 
     StarboardCtr::MiiBridge::ResetForTesting();
     std::filesystem::remove_all(tmpDir, ec);

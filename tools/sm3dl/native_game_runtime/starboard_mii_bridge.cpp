@@ -239,6 +239,10 @@ struct MiiRuntimeState {
     std::mutex Mutex;
     std::vector<StarboardMiiEntry> Entries;
     size_t ActiveIndex = 0U;
+    uint64_t EntriesRevision = 1U;
+    bool InProcessSyncValid = false;
+    std::filesystem::path InProcessSyncedPath;
+    uint64_t InProcessSyncedRevision = 0U;
     std::filesystem::path KnownCflDbPath;
     bool Refreshed = false;
     bool TestingOverride = false;
@@ -672,6 +676,12 @@ CflSyncMemo& SyncMemo() noexcept {
     return memo;
 }
 
+std::atomic<uint64_t> gCflDatabaseWriteGeneration{0ULL};
+
+std::string NormalizedPathKey(const std::filesystem::path& path) {
+    return path.lexically_normal().generic_string();
+}
+
 // Identifies the slots a sync would write: the Miis in slot order.
 uint64_t CflSyncSignature(std::span<const StarboardMiiEntry> miis, size_t activeIndex) noexcept {
     const size_t primary = activeIndex < miis.size() ? activeIndex : 0U;
@@ -761,6 +771,7 @@ bool SyncCtrCflDatabaseFile(const std::filesystem::path& cflDbPath,
         if (!out) return finish(CflDatabaseSyncAction::Failed);
     }
     RememberCflSync(cflDbPath, signature);
+    gCflDatabaseWriteGeneration.fetch_add(1ULL, std::memory_order_release);
     return finish(CflDatabaseSyncAction::Written);
 }
 
@@ -814,6 +825,8 @@ void Refresh() {
                 }
             }
         }
+        ++st.EntriesRevision;
+        st.InProcessSyncValid = false;
         st.Refreshed = true;
         // Pre-mount Horizon OS's MiiModel archive on the main thread so the first
         // File Select / Mii Picker portrait renders without mounting on the render thread.
@@ -873,7 +886,12 @@ void SelectByIndex(size_t index) {
         st.ActiveIndex = 0U;
         return;
     }
-    st.ActiveIndex = index < st.Entries.size() ? index : 0U;
+    const size_t next = index < st.Entries.size() ? index : 0U;
+    if (next != st.ActiveIndex) {
+        st.ActiveIndex = next;
+        ++st.EntriesRevision;
+        st.InProcessSyncValid = false;
+    }
 }
 
 void SelectByStableId(std::string_view stableId) {
@@ -882,7 +900,11 @@ void SelectByStableId(std::string_view stableId) {
     for (size_t i = 0U; i < st.Entries.size(); ++i) {
         if (st.Entries[i].StableId == stableId ||
             st.Entries[i].DisplayName == stableId) {
-            st.ActiveIndex = i;
+            if (st.ActiveIndex != i) {
+                st.ActiveIndex = i;
+                ++st.EntriesRevision;
+                st.InProcessSyncValid = false;
+            }
             return;
         }
     }
@@ -900,20 +922,75 @@ std::optional<std::array<uint8_t, kCtrMiiStoreSize>> ActiveMiiStoreData() {
     return std::nullopt;
 }
 
-bool SyncActiveDatabaseFile(const std::filesystem::path& cflDbPath) {
+bool SyncActiveDatabaseFile(const std::filesystem::path& cflDbPath,
+                            CflDatabaseSyncAction* outAction) {
     std::vector<StarboardMiiEntry> entries;
     size_t active = 0U;
+    uint64_t revision = 0U;
+    const std::string normPath = cflDbPath.empty() ? std::string{} : NormalizedPathKey(cflDbPath);
     {
         auto& st = State();
         std::lock_guard lock(st.Mutex);
         if (!cflDbPath.empty()) {
             st.KnownCflDbPath = cflDbPath;
         }
-        if (st.Entries.empty()) return false;
+        if (cflDbPath.empty() || st.Entries.empty()) {
+            if (outAction != nullptr) *outAction = CflDatabaseSyncAction::Failed;
+            return false;
+        }
+        if (st.InProcessSyncValid &&
+            st.InProcessSyncedRevision == st.EntriesRevision &&
+            NormalizedPathKey(st.InProcessSyncedPath) == normPath) {
+            if (outAction != nullptr) *outAction = CflDatabaseSyncAction::UnchangedCached;
+            return true;
+        }
         entries = st.Entries;
         active = st.ActiveIndex;
+        revision = st.EntriesRevision;
     }
-    return SyncCtrCflDatabaseFile(cflDbPath, entries, active);
+    CflDatabaseSyncAction action = CflDatabaseSyncAction::Failed;
+    const bool ok = SyncCtrCflDatabaseFile(cflDbPath, entries, active, &action);
+    if (outAction != nullptr) *outAction = action;
+    if (ok) {
+        auto& st = State();
+        std::lock_guard lock(st.Mutex);
+        if (st.EntriesRevision == revision) {
+            st.InProcessSyncValid = true;
+            st.InProcessSyncedPath = cflDbPath;
+            st.InProcessSyncedRevision = revision;
+        }
+    }
+    return ok;
+}
+
+uint64_t DatabaseWriteGeneration() noexcept {
+    return gCflDatabaseWriteGeneration.load(std::memory_order_acquire);
+}
+
+void InvalidateDatabaseSyncCache(const std::filesystem::path& cflDbPath) {
+    const std::string targetKey =
+        cflDbPath.empty() ? std::string{} : NormalizedPathKey(cflDbPath);
+    {
+        auto& st = State();
+        std::lock_guard lock(st.Mutex);
+        if (targetKey.empty() ||
+            (st.InProcessSyncValid &&
+             NormalizedPathKey(st.InProcessSyncedPath) == targetKey)) {
+            st.InProcessSyncValid = false;
+            st.InProcessSyncedPath.clear();
+            st.InProcessSyncedRevision = 0U;
+        }
+    }
+    {
+        auto& memo = SyncMemo();
+        std::lock_guard lock(memo.Mutex);
+        if (targetKey.empty() ||
+            (memo.Valid && NormalizedPathKey(memo.Path) == targetKey)) {
+            memo.Valid = false;
+            memo.Path.clear();
+            memo.Signature = 0U;
+        }
+    }
 }
 
 void SetDatabasePath(const std::filesystem::path& cflDbPath) {
@@ -1255,6 +1332,10 @@ void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeI
     (void)MiiModelRenderer::IsAvailable();
     st.Entries = std::move(entries);
     st.ActiveIndex = (!st.Entries.empty() && activeIndex < st.Entries.size()) ? activeIndex : 0U;
+    ++st.EntriesRevision;
+    st.InProcessSyncValid = false;
+    st.InProcessSyncedPath.clear();
+    st.InProcessSyncedRevision = 0U;
 }
 
 void ResetForTesting() {
@@ -1266,17 +1347,30 @@ void ResetForTesting() {
             st.PrewarmThread.join();
         }
     }
-    std::lock_guard lock(st.Mutex);
-    st.TestingOverride = false;
-    st.Refreshed = false;
-    st.Entries.clear();
-    st.ActiveIndex = 0U;
-    st.KnownCflDbPath.clear();
-    st.SaveSlots = {};
-    st.HasPendingSelectorPick = false;
-    st.LastTargetWriteSerial.clear();
-    st.DirectTargetOverride.clear();
-    st.RenderedPortraitCache.clear();
+    {
+        std::lock_guard lock(st.Mutex);
+        st.TestingOverride = false;
+        st.Refreshed = false;
+        st.Entries.clear();
+        st.ActiveIndex = 0U;
+        ++st.EntriesRevision;
+        st.InProcessSyncValid = false;
+        st.InProcessSyncedPath.clear();
+        st.InProcessSyncedRevision = 0U;
+        st.KnownCflDbPath.clear();
+        st.SaveSlots = {};
+        st.HasPendingSelectorPick = false;
+        st.LastTargetWriteSerial.clear();
+        st.DirectTargetOverride.clear();
+        st.RenderedPortraitCache.clear();
+    }
+    {
+        auto& memo = SyncMemo();
+        std::lock_guard lock(memo.Mutex);
+        memo.Valid = false;
+        memo.Path.clear();
+        memo.Signature = 0U;
+    }
 }
 
 } // namespace MiiBridge

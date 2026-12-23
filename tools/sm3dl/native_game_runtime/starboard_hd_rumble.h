@@ -46,6 +46,11 @@ enum class HdRumblePreset : uint8_t {
     SoftLand,
 };
 
+// Player routing bitmasks for multi-player HD Rumble (1 = P1, 2 = P2, 3 = both).
+inline constexpr uint8_t kHapticPlayer1 = 1U << 0U;
+inline constexpr uint8_t kHapticPlayer2 = 1U << 1U;
+inline constexpr uint8_t kHapticAllPlayers = kHapticPlayer1 | kHapticPlayer2;
+
 // Optional behaviour flags on DspHapticRule for distinguishing grounded
 // landings that share a waveform with footsteps from ordinary walking steps.
 inline constexpr uint8_t kDspHapticFlagNone = 0U;
@@ -283,6 +288,32 @@ void TriggerPreset(HdRumblePreset preset,
                    float leftGain = 1.0F,
                    float rightGain = 1.0F,
                    bool allowWhilePaused = false) noexcept;
+
+// Explicit per-player tactile trigger (bit 0 = P1, bit 1 = P2, 3 = both).
+void TriggerPresetForPlayer(uint8_t playerMask,
+                            HdRumblePreset preset,
+                            float leftGain = 1.0F,
+                            float rightGain = 1.0F,
+                            bool allowWhilePaused = false) noexcept;
+
+// Atomic active haptic routing mask for DSP voice haptics (1 = P1, 2 = P2,
+// 3 = both; default 1 in 1P). Setting this around a player's update scope
+// routes DSP voice haptics triggered in that scope to the acting player.
+void SetActiveHapticPlayerMask(uint8_t mask) noexcept;
+[[nodiscard]] uint8_t ActiveHapticPlayerMask() noexcept;
+
+// Configures the Switch Npad slot index (0..7 -> HidNpadIdType_No1..No8;
+// default 0 = HidNpadIdType_No1) targeted by Player 1's external HD Rumble.
+void SetPlayer1NpadSlot(uint32_t slotIndex) noexcept;
+
+// Configures the Switch Npad slot index (0..7 -> HidNpadIdType_No1..No8;
+// default 1 = HidNpadIdType_No2; 0 is valid when P1 uses Handheld rails or
+// another slot) targeted by Player 2's HD Rumble channel.
+void SetPlayer2NpadSlot(uint32_t slotIndex) noexcept;
+
+// Host-testable inspection of active voice count per player channel
+// (playerIndex: 0 = P1, 1 = P2).
+[[nodiscard]] size_t ActiveVoiceCountForPlayer(uint8_t playerIndex) noexcept;
 
 // Records whether the player's most recent button/stick input came from Switch
 // Handheld rails (true) or an external Player 1 controller (false), so HD
