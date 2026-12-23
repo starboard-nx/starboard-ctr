@@ -1918,11 +1918,57 @@ int main() {
         Require(!skipScheduler.HasSnapshot(bottomTransfer, 11U) &&
                     !skipScheduler.LatestSnapshotCompletion(bottomTransfer, 11U).has_value() &&
                     !skipScheduler.HasFreshNonPrimaryOutput(bottomTransfer.OutputPhysicalAddress) &&
+                    skipScheduler.FreshNonPrimaryTransferCount() == 0U &&
                     skipScheduler.HasSnapshot(topOnlyTr, 11U) &&
                     skipBackend.InvalidateNonPrimaryCalls >= 1U &&
                     skipBackend.LastInvalidateNamespace == 11U &&
                     skipBackend.LastInvalidatePrimaryOutput == topOnlyTr.OutputPhysicalAddress,
                 "top-only frame with unneeded bottom display must still purge stale lower snapshots and invalidate backend non-primary displays");
+
+        // 3c) Raw texture copies must not count as fresh non-primary display snapshots,
+        //     whereas real non-primary display blits across triple-buffered physical
+        //     outputs must populate HasFreshNonPrimaryOutput and FreshNonPrimaryTransferCount.
+        skipScheduler.SetBottomDisplayTransferNeeded(true);
+        const std::array<uint32_t, 3> tripleLowerOutputs{
+            0x183A8C00U, 0x18383400U, 0x1835DC00U};
+        for (size_t i = 0; i < tripleLowerOutputs.size(); ++i) {
+            const uint64_t subId = 910U + i;
+            auto drawI = MakeDrawPlan(subId, 0x18000000U);
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission rawTr{};
+            rawTr.CompletionId = 950U + i * 3U;
+            rawTr.AfterDrawSubmissionId = subId;
+            rawTr.InputPhysicalAddress = 0x18000000U;
+            rawTr.OutputPhysicalAddress = 0x23EB7000U;
+            rawTr.Transfer.TextureCopyBytes = 4096U;
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission lowerTr = bottomTransfer;
+            lowerTr.CompletionId = 951U + i * 3U;
+            lowerTr.AfterDrawSubmissionId = subId;
+            lowerTr.OutputPhysicalAddress = tripleLowerOutputs[i];
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission topI = topTr;
+            topI.CompletionId = 952U + i * 3U;
+            topI.AfterDrawSubmissionId = subId;
+            skipScheduler.Capture(drawI);
+            skipScheduler.Capture(rawTr);
+            skipScheduler.Capture(lowerTr);
+            skipScheduler.Capture(topI);
+            auto frameI = skipScheduler.FinishFrame(topI);
+            Require(frameI.has_value(), "triple-buffer frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sampleI;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*frameI, sampleI),
+                    "triple-buffer sample missing");
+            skipScheduler.BeginPresentation(910U + i);
+            Require(skipScheduler.Execute(
+                        skipBackend, sampleI, 11U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+        }
+        Require(!skipScheduler.HasFreshNonPrimaryOutput(0x23EB7000U) &&
+                    skipScheduler.HasFreshNonPrimaryOutput(0x183A8C00U) &&
+                    skipScheduler.HasFreshNonPrimaryOutput(0x18383400U) &&
+                    skipScheduler.HasFreshNonPrimaryOutput(0x1835DC00U) &&
+                    skipScheduler.FreshNonPrimaryTransferCount() == 3U,
+                "fresh non-primary display tracking must ignore raw texture copies and record triple-buffered lower outputs");
 
         // 4) A lower transfer reading a shared 240x400 color target that received only
         //    primary upper-screen draws (no lower draws or clears) must NOT overwrite

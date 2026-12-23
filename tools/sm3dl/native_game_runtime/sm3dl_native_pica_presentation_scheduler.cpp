@@ -959,6 +959,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       for (auto &slot : mFreshNonPrimaryOutputs) {
         slot.store(0U, std::memory_order_release);
       }
+      mFreshNonPrimaryNextSlot = 0U;
+      mFreshNonPrimaryTransferCount.store(0U, std::memory_order_release);
       mNonPrimarySnapshotsInvalidated = true;
     }
   }
@@ -1113,7 +1115,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
     mSnapshotCompletions[MakeSnapshotTarget(transfer, renderTargetNamespace)] =
         transfer.CompletionId;
-    if (!SameTransfer(transfer, sample.TopTransfer)) {
+    if (presentation && !SameTransfer(transfer, sample.TopTransfer) &&
+        transfer.Transfer.TextureCopyBytes == 0U) {
       mNonPrimarySnapshotsInvalidated = false;
       const uint32_t outAddr = transfer.OutputPhysicalAddress;
       if (outAddr != 0U) {
@@ -1133,9 +1136,13 @@ bool Sm3dlPicaPresentationScheduler::Execute(
             }
           }
           if (!found) {
-            mFreshNonPrimaryOutputs[0].store(outAddr, std::memory_order_release);
+            mFreshNonPrimaryOutputs[mFreshNonPrimaryNextSlot].store(
+                outAddr, std::memory_order_release);
+            mFreshNonPrimaryNextSlot =
+                (mFreshNonPrimaryNextSlot + 1U) % mFreshNonPrimaryOutputs.size();
           }
         }
+        mFreshNonPrimaryTransferCount.fetch_add(1U, std::memory_order_release);
       }
     }
     ++mStats.DisplaySnapshotsExecuted;
@@ -1385,6 +1392,8 @@ void Sm3dlPicaPresentationScheduler::Reset() {
   for (auto &slot : mFreshNonPrimaryOutputs) {
     slot.store(0U, std::memory_order_release);
   }
+  mFreshNonPrimaryNextSlot = 0U;
+  mFreshNonPrimaryTransferCount.store(0U, std::memory_order_release);
   mBottomSkipTracker.Reset();
   mBottomSkipMenuGate.Reset();
   mDepthPrepassPlainFragmentL1 = {};

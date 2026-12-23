@@ -630,20 +630,51 @@ void NativeA32WindowSession::PresentVisualFrame(
         titleProfile.OverlayStyledModalChrome &&
         !guiFrameActiveThisFrame;
     const auto bottomFramebuffer = hostServices.BottomFramebuffer();
-    static bool autoModalPresentSnapshotLatched = false;
+    const auto findBottomTransfer = [&](uint32_t *matchedAddress = nullptr) {
+      auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
+          displayTransfersByOutput, bottomFramebuffer->AddressLeft);
+      uint32_t address = bottomFramebuffer->AddressLeft;
+      if (selected == displayTransfersByOutput.end() &&
+          bottomFramebuffer->AddressRight != 0U &&
+          bottomFramebuffer->AddressRight !=
+              bottomFramebuffer->AddressLeft) {
+        selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
+            displayTransfersByOutput, bottomFramebuffer->AddressRight);
+        address = bottomFramebuffer->AddressRight;
+      }
+      if (matchedAddress != nullptr &&
+          selected != displayTransfersByOutput.end()) {
+        *matchedAddress = address;
+      }
+      return selected;
+    };
     if (!ovPresent.AutoModalActive) {
-      autoModalPresentSnapshotLatched = false;
-    } else if (!autoModalPresentSnapshotLatched) {
-      if (!bottomFramebuffer.has_value() ||
-          picaPresentationScheduler.HasFreshNonPrimaryOutput(bottomFramebuffer->AddressLeft) ||
-          (bottomFramebuffer->AddressRight != 0U &&
-           picaPresentationScheduler.HasFreshNonPrimaryOutput(bottomFramebuffer->AddressRight))) {
-        autoModalPresentSnapshotLatched = true;
+      autoModalSnapshotLatched = false;
+      autoModalSnapshotWaitFrames = 0U;
+    } else if (!autoModalSnapshotLatched) {
+      if (!bottomFramebuffer.has_value()) {
+        autoModalSnapshotLatched = true;
+      } else {
+        const auto selectedBottomGate = findBottomTransfer();
+        if (selectedBottomGate != displayTransfersByOutput.end()) {
+          const uint32_t bottomPhys =
+              selectedBottomGate->second.OutputPhysicalAddress;
+          const bool outputFresh =
+              picaPresentationScheduler.HasFreshNonPrimaryOutput(bottomPhys);
+          const uint32_t freshCount =
+              picaPresentationScheduler.FreshNonPrimaryTransferCount();
+          if (outputFresh &&
+              (freshCount >= 3U || autoModalSnapshotWaitFrames >= 4U)) {
+            autoModalSnapshotLatched = true;
+          } else if (autoModalSnapshotWaitFrames < 255U) {
+            ++autoModalSnapshotWaitFrames;
+          }
+        }
       }
     }
     const bool presentModalNow =
         ovPresent.ModalOpen && !skipUnframedSwitchModalFrame &&
-        (!ovPresent.AutoModalActive || autoModalPresentSnapshotLatched);
+        (!ovPresent.AutoModalActive || autoModalSnapshotLatched);
     // The title's overlay keeps the lower screen's last picture
     // (TitleOverlayLowerPicture::Held).
     const bool holdLowerPicture =
@@ -677,24 +708,6 @@ void NativeA32WindowSession::PresentVisualFrame(
             splitPresent.LowerRect, guestFrameBeginWidth, guestFrameBeginHeight);
       }
     }
-    const auto findBottomTransfer = [&](uint32_t *matchedAddress = nullptr) {
-      auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
-          displayTransfersByOutput, bottomFramebuffer->AddressLeft);
-      uint32_t address = bottomFramebuffer->AddressLeft;
-      if (selected == displayTransfersByOutput.end() &&
-          bottomFramebuffer->AddressRight != 0U &&
-          bottomFramebuffer->AddressRight !=
-              bottomFramebuffer->AddressLeft) {
-        selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
-            displayTransfersByOutput, bottomFramebuffer->AddressRight);
-        address = bottomFramebuffer->AddressRight;
-      }
-      if (matchedAddress != nullptr &&
-          selected != displayTransfersByOutput.end()) {
-        *matchedAddress = address;
-      }
-      return selected;
-    };
     if (topFramebuffer.has_value()) {
       auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
           displayTransfersByOutput, topFramebuffer->AddressLeft);

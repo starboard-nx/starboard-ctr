@@ -938,6 +938,8 @@ private:
   bool centeredOverlayWasAutoModal = false;
   Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenModalChromeSpec lastAutoModalChromeSpec{};
   bool guiFrameActiveThisFrame = false;
+  bool autoModalSnapshotLatched = false;
+  uint8_t autoModalSnapshotWaitFrames = 0U;
   bool automatedStateSaved = false;
   bool automatedStateSaveFailed = false;
   // The settings block of the --load-state file, for --convert-state.

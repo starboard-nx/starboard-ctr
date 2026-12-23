@@ -2744,19 +2744,9 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
     const auto ovPost = computeOverlayVisibility();
-    static bool autoModalSnapshotLatched = false;
     if (!ovPost.AutoModalActive) {
       autoModalSnapshotLatched = false;
-    } else if (!autoModalSnapshotLatched) {
-      const auto bottomFbPost = hostServicesStorage.has_value()
-                                    ? hostServicesStorage->BottomFramebuffer()
-                                    : std::nullopt;
-      if (!bottomFbPost.has_value() ||
-          picaPresentationScheduler.HasFreshNonPrimaryOutput(bottomFbPost->AddressLeft) ||
-          (bottomFbPost->AddressRight != 0U &&
-           picaPresentationScheduler.HasFreshNonPrimaryOutput(bottomFbPost->AddressRight))) {
-        autoModalSnapshotLatched = true;
-      }
+      autoModalSnapshotWaitFrames = 0U;
     }
     const bool modalChromeVisible =
         ovPost.ModalOpen && (!ovPost.AutoModalActive || autoModalSnapshotLatched);

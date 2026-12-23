@@ -391,6 +391,8 @@ int main() {
         Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
                 error);
         Require(sched.HasSnapshot(bottomXfer, 2U) && sched.HasSnapshot(topXfer, 2U) &&
+                    sched.HasFreshNonPrimaryOutput(bottomXfer.OutputPhysicalAddress) &&
+                    sched.FreshNonPrimaryTransferCount() == 1U &&
                     backend.Transfers == std::vector<std::string>({"transfer:201", "transfer:202", "present:202"}) &&
                     backend.DiscardCalls == 1U && backend.LastDiscardNs == 2U &&
                     backend.LastDiscardAddr == 0x18000000U,
@@ -402,6 +404,8 @@ int main() {
         Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
                 error);
         Require(!sched.HasSnapshot(bottomXfer, 2U) && !sched.LatestSnapshotCompletion(bottomXfer, 2U).has_value() &&
+                    !sched.HasFreshNonPrimaryOutput(bottomXfer.OutputPhysicalAddress) &&
+                    sched.FreshNonPrimaryTransferCount() == 0U &&
                     sched.HasSnapshot(topXfer, 2U) &&
                     backend.Transfers == std::vector<std::string>({"transfer:202", "present:202"}) &&
                     backend.DiscardCalls == 2U,
@@ -411,8 +415,11 @@ int main() {
         sched.BeginPresentation(3U);
         Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::DependencyFlush, false, &error),
                 error);
-        Require(sched.HasSnapshot(bottomXfer, 2U) && backend.DiscardCalls == 2U,
-                "DependencyFlush must still run secondary transfers and never discard primary snapshots");
+        Require(sched.HasSnapshot(bottomXfer, 2U) &&
+                    !sched.HasFreshNonPrimaryOutput(bottomXfer.OutputPhysicalAddress) &&
+                    sched.FreshNonPrimaryTransferCount() == 0U &&
+                    backend.DiscardCalls == 2U,
+                "DependencyFlush must still run secondary transfers without marking presentation freshness or discarding primary snapshots");
 
         // Held (SetBottomDisplayHeld): the secondary transfer is left out and
         // the snapshot it already has stays; with none yet it runs once.
@@ -437,6 +444,8 @@ int main() {
         Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
                 error);
         Require(sched.HasSnapshot(bottomXfer, 2U) &&
+                    sched.HasFreshNonPrimaryOutput(bottomXfer.OutputPhysicalAddress) &&
+                    sched.FreshNonPrimaryTransferCount() == 1U &&
                     backend.Transfers == std::vector<std::string>({"transfer:201", "transfer:202", "present:202"}),
                 "a held lower display with no snapshot still gets its first one");
         sched.SetBottomDisplayHeld(false);

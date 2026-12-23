@@ -195,6 +195,9 @@ public:
     }
     return false;
   }
+  [[nodiscard]] uint32_t FreshNonPrimaryTransferCount() const noexcept {
+    return mFreshNonPrimaryTransferCount.load(std::memory_order_acquire);
+  }
   // Cumulative, readable from any thread (perf.txt bottom_skip:): samples by
   // BottomSkipReason, lower draws skipped, transfers left out for a
   // missing source.
@@ -264,7 +267,9 @@ private:
   bool mBottomDisplayTransferNeeded = true;
   bool mBottomDisplayHeld = false;
   bool mNonPrimarySnapshotsInvalidated = false;
-  std::array<std::atomic<uint32_t>, 4U> mFreshNonPrimaryOutputs{};
+  std::array<std::atomic<uint32_t>, 8U> mFreshNonPrimaryOutputs{};
+  size_t mFreshNonPrimaryNextSlot = 0U;
+  std::atomic<uint32_t> mFreshNonPrimaryTransferCount{0U};
   std::vector<BottomSkipDraw> mBottomSkipDraws;
   std::vector<BottomSkipRange> mBottomSkipFills;
   std::vector<BottomSkipTransfer> mBottomSkipTransfers;
