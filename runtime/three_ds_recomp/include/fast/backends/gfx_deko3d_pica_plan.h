@@ -907,7 +907,11 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
 // misclassified as GPU-late (which would spam hitches.txt and penalise DRS).
 constexpr uint64_t kEarlyTailDisplayReleaseWaitNs = 1'500'000ULL;
 constexpr uint64_t kEarlyTailNormalTailCeilingNs = 8'000'000ULL;
-constexpr uint64_t kEarlyTailLightFrameBusyCeilingNs = 11'500'000ULL;
+// Any frame whose total GPU busy work finishes under 14.0 ms with a normal scanout
+// tail fits comfortably inside a 16.67 ms refresh and must not be misclassified as
+// GPU-late (which caused single 13 ms transition frames to panic-drop handheld 720p
+// to blurry 660p for several seconds despite 0 dropped frames).
+constexpr uint64_t kEarlyTailLightFrameBusyCeilingNs = 14'000'000ULL;
 
 [[nodiscard]] constexpr bool Deko3dIsEarlyTailLate(bool tailFinishedBeforeSwap,
                                                    uint64_t gpuAcquireWaitNs,
@@ -1621,22 +1625,22 @@ inline void SetTexturePackLivePreviewBoost(bool active) noexcept {
 }
 
 constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
-constexpr uint32_t kUiMenuPackResolvesPerFrame = 8U;
+constexpr uint32_t kUiMenuPackResolvesPerFrame = 24U;
 constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
 constexpr uint64_t kNormalReplacementBytesPerFrame = 2ULL << 20;
-constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 8ULL << 20;
+constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 32ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live gameplay frames must never synchronously block waiting for texture-pack
-// PNG decoding. During boot/title 2D UI transitions (preferSyncPack), cap the
-// cumulative wait across the entire frame so bursts of new UI textures stay
-// inside a 60 Hz frame budget instead of stalling 20+ ms on one frame.
+// PNG decoding. During boot/title/file-select transitions (preferSyncPack), allow
+// a generous per-frame wait so high-res logos and intro sheets land on their first
+// frame instead of flashing the native 3DS texture.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
-constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 6U;
-constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 6'000'000ULL;
+constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 45U;
+constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 60'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
-constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 5'000'000ULL;
+constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 32'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
@@ -1806,8 +1810,11 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
 // Pure classification shared between 3D-only FXAA boundary detection and built-in
 // 2D UI texture upscaling. WidescreenPlacement == 2 always marks a native-aspect
 // 2D UI canvas; WidescreenPlacement == 1 stretches across the widened axis for
-// both perspective 3D world draws and full-width 2D artwork/text, so placement 1
-// counts as 2D only when both depth testing and depth writing are disabled.
+// both perspective 3D world draws and full-width 2D artwork/text. PICA register
+// 0x0107 with depth_test=0 and leftover depth_write=1 (0x1F40) is decoded as
+// DepthTestEnabled=true with DepthCompare=Always, so only an active depth
+// comparison (DepthTestEnabled && DepthCompare != Always) indicates 3D depth
+// testing.
 [[nodiscard]] inline bool IsPica2dUiOrArtworkDrawPlan(const Renderer3ds::PicaDrawView& draw) noexcept {
     if (draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Ui ||
         draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Screen ||
@@ -1822,11 +1829,13 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     if (draw.FramebufferWidth < 240U || draw.FramebufferHeight < 320U) {
         return false;
     }
+    const bool effectiveDepthTest =
+        draw.DepthTestEnabled && draw.DepthCompare != Renderer3ds::PicaCompareFunction::Always;
     if (draw.WidescreenPlacement == 2U) {
         return true;
     }
     if (draw.WidescreenPlacement == 1U) {
-        return !draw.DepthTestEnabled && !draw.DepthWriteEnabled;
+        return !effectiveDepthTest;
     }
     const auto hasOrthoAt = [&](size_t rowOffset) noexcept -> bool {
         const size_t byteOffset = Sm3dl::kPicaPackedVertexFloatOffset + rowOffset * Sm3dl::kPicaPackedVec4Bytes;
@@ -1854,7 +1863,23 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     if (draw.Stencil.Enabled) {
         return false;
     }
-    return !draw.DepthTestEnabled && !draw.DepthWriteEnabled;
+    return !effectiveDepthTest;
+}
+
+// Pure 3D-world draw detector for 3D-only FXAA triggering. Never marks 2D UI
+// draws, framebuffer-copy wipe quads (anyCopyReference), or DepthCompare::Always
+// draws (such as 0x1F40 layout panes) as 3D world geometry.
+[[nodiscard]] inline bool IsPica3dWorldDrawForFxaa(const Renderer3ds::PicaDrawView& draw, bool is2dUi,
+                                                   bool anyCopyReference) noexcept {
+    if (is2dUi || anyCopyReference) {
+        return false;
+    }
+    const bool effectiveDepthTest =
+        draw.DepthTestEnabled && draw.DepthCompare != Renderer3ds::PicaCompareFunction::Always;
+    return draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::OpaqueWorld ||
+           draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::TransparentWorld ||
+           draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Atmosphere ||
+           effectiveDepthTest;
 }
 
 // ---- compiled DKSH RAM preload cache --------------------------------------

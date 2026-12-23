@@ -191,13 +191,22 @@ static PicaRigidMotionShaderVariant BuildTemporalVertexVariantImpl(
                           surfaceProgram.Declarations.size() + surfaceProgram.MainBody.size());
     result.Source.append(prefix);
     result.Source.append(surfaceProgram.Declarations);
-    if (temporal) result.Source.append(
-        "layout(location=7) out vec4 sm3dl_current_clip;\n"
-        "layout(location=8) out vec4 sm3dl_previous_clip;\n"
-        "layout(set=0,binding=6,std140) uniform PicaPreviousVertexUniforms {\n"
-        "    uint b; int flip_viewport; uvec4 i[4]; vec4 f[96];\n"
-        "} uniforms_previous;\n"
-        "layout(push_constant) uniform Sm3dlDrawState { vec4 rigid_motion; vec4 jitter; } sm3dl_draw;\n");
+    if (temporal) {
+        result.Source.append(
+            "layout(location=7) out vec4 sm3dl_current_clip;\n"
+            "layout(location=8) out vec4 sm3dl_previous_clip;\n"
+            "layout(set=0,binding=6,std140) uniform PicaPreviousVertexUniforms {\n");
+        if (prefix.find("canonicalize_normquat") != std::string_view::npos) {
+            result.Source.append(
+                "    uint b; int flip_viewport; int canonicalize_normquat; uvec4 i[4]; vec4 f[96];\n");
+        } else {
+            result.Source.append(
+                "    uint b; int flip_viewport; uvec4 i[4]; vec4 f[96];\n");
+        }
+        result.Source.append(
+            "} uniforms_previous;\n"
+            "layout(push_constant) uniform Sm3dlDrawState { vec4 rigid_motion; vec4 jitter; } sm3dl_draw;\n");
+    }
     result.Source.append(currentState);
     if (temporal) result.Source.append(previousState);
     result.Source.append("void main() {\n");

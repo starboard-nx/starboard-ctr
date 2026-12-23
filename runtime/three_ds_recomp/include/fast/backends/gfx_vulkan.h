@@ -1618,10 +1618,12 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI,
         mNativePicaRenderTargets;
     std::map<std::pair<uint64_t, uint32_t>, NativePicaDisplayImage>
         mNativePicaDisplayImages;
-    // A display image resized while frames are in flight stays alive until
-    // the frame slot that last recorded it completes.
+    // A display image or aliased render target retired while frames are in
+    // flight stays alive until the frame slot that last recorded it completes.
     std::array<std::vector<NativePicaDisplayImage>, kFramesInFlight>
         mRetiredNativePicaDisplayImages;
+    std::array<std::vector<NativePicaRenderTarget>, kFramesInFlight>
+        mRetiredNativePicaRenderTargets;
     // The scene before native UI a target's boundary before UI kept for an
     // upscaler (by colour target), and its transfer for each display.
     std::map<std::pair<uint64_t, uint32_t>, NativePicaDisplayImage>

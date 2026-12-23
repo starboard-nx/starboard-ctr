@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <span>
@@ -389,25 +390,66 @@ struct CopySurfaceMeta {
 // superseded 30 fps frame ran DependencyFlush in namespace 1 without replaying
 // in the visual namespace.
 template <typename ProducerMap, typename SurfaceMap>
-[[nodiscard]] inline const CopySurfaceMeta* FindCopyProducerSurface(const ProducerMap& producers,
-                                                                    const SurfaceMap& surfaces,
-                                                                    const ProducerKey& key) {
+[[nodiscard]] inline std::optional<uint64_t> FindCopyProducerIdentity(const ProducerMap& producers,
+                                                                      const SurfaceMap& surfaces,
+                                                                      const ProducerKey& key) {
     if (const auto exact = producers.find(key); exact != producers.end()) {
-        const auto surface = surfaces.find(exact->second);
-        if (surface != surfaces.end()) {
-            return &surface->second.Meta;
+        if (surfaces.find(exact->second) != surfaces.end()) {
+            return exact->second;
         }
     }
     for (const auto& [candidateKey, identity] : producers) {
         if (candidateKey.CompletionId == key.CompletionId &&
-            candidateKey.AfterDrawSubmissionId == key.AfterDrawSubmissionId) {
-            const auto surface = surfaces.find(identity);
-            if (surface != surfaces.end()) {
-                return &surface->second.Meta;
-            }
+            candidateKey.AfterDrawSubmissionId == key.AfterDrawSubmissionId &&
+            surfaces.find(identity) != surfaces.end()) {
+            return identity;
         }
     }
-    return nullptr;
+    return std::nullopt;
+}
+
+template <typename ProducerMap, typename SurfaceMap>
+[[nodiscard]] inline const CopySurfaceMeta* FindCopyProducerSurface(const ProducerMap& producers,
+                                                                    const SurfaceMap& surfaces,
+                                                                    const ProducerKey& key) {
+    const auto identity = FindCopyProducerIdentity(producers, surfaces, key);
+    if (!identity.has_value()) {
+        return nullptr;
+    }
+    const auto surface = surfaces.find(*identity);
+    return surface != surfaces.end() ? &surface->second.Meta : nullptr;
+}
+
+// Copies destination physical bytes from a materialized native-tiled copy
+// surface buffer across its recorded raw-copy destination spans.
+[[nodiscard]] inline bool ReadMaterializedCopySpanBytes(const CopySurfaceMeta& meta,
+                                                        std::span<const uint8_t> materializedNativeBytes,
+                                                        uint32_t physicalAddress,
+                                                        std::span<uint8_t> destination) noexcept {
+    size_t done = 0U;
+    while (done < destination.size()) {
+        const uint64_t current = uint64_t{physicalAddress} + done;
+        const auto span = std::find_if(meta.Spans.begin(), meta.Spans.end(), [&](const auto& item) {
+            return current >= item.DestinationAddress &&
+                   current < uint64_t{item.DestinationAddress} + item.ByteCount;
+        });
+        if (span == meta.Spans.end()) {
+            return false;
+        }
+        const size_t count = std::min(destination.size() - done,
+                                      static_cast<size_t>(uint64_t{span->DestinationAddress} + span->ByteCount - current));
+        if (span->SourceAddress < meta.SourceAddress) {
+            return false;
+        }
+        const uint64_t offset =
+            uint64_t{span->SourceAddress} - meta.SourceAddress + (current - span->DestinationAddress);
+        if (offset + count > materializedNativeBytes.size()) {
+            return false;
+        }
+        std::memcpy(destination.data() + done, materializedNativeBytes.data() + offset, count);
+        done += count;
+    }
+    return true;
 }
 
 [[nodiscard]] inline uint64_t ComputeCopyReferenceIdentity(const Renderer3ds::PicaTextureView& texture,

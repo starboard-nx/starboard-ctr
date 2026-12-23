@@ -1058,12 +1058,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         PreservePicaDirectSnapshot(target);
     }
     if (needFxaaClass && merger.ColorMask != 0U) {
-        const bool is3dWorld =
-            !is2dUi &&
-            (draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::OpaqueWorld ||
-             draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::TransparentWorld ||
-             draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Atmosphere ||
-             draw.DepthTestEnabled);
+        const bool is3dWorld = Deko3d::IsPica3dWorldDrawForFxaa(draw, is2dUi, anyCopyReference);
         if (is3dWorld) {
             target.Saw3dDrawSinceClear = true;
         } else if (is2dUi && target.Saw3dDrawSinceClear && !target.FxaaAppliedSinceClear &&
@@ -1365,11 +1360,17 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             dkCmdBufDraw(cmd, primitive, draw.VertexCount, 1, 0, 0);
         }
     };
-    if (draw.GlyphOutline > 0.0F && merger.BlendEnable && merger.ColorMask != 0U && !draw.DepthOnly) [[unlikely]] {
-        // Two-tier feathered outline: gather an outer 16-point halo at softer
-        // opacity and an inner 8-point core at higher opacity into target alpha
-        // (via Max blend), then darken target RGB once by (1 - gathered alpha)
-        // before drawing the glyph itself on top.
+    const PicaGlyphOutlinePlan outlinePlan =
+        PlanPicaGlyphOutline(draw.GlyphOutline, scale, merger, draw.Blend, draw.DepthOnly);
+    if (outlinePlan.Active) [[unlikely]] {
+        // Two-tier feathered outline: DkBlendOp_Max ignores ConstAlpha blend
+        // factors on Maxwell hardware, so gather outer coverage (max_outer)
+        // into target alpha, scale target alpha once by OuterWeight/InnerWeight
+        // using a single clip-space triangle, gather inner coverage via Max
+        // (max(OuterWeight/InnerWeight * outer, inner)), scale target alpha
+        // once by InnerWeight (= max(OuterWeight * outer, InnerWeight * inner)),
+        // then darken target RGB once by (1 - dstA) and clear dstA before
+        // drawing the glyph itself on top.
         static constexpr std::array<std::array<float, 2>, 16> kOuterRing{{
             {1.0000F, 0.0000F},  {0.9239F, 0.3827F},  {0.7071F, 0.7071F},  {0.3827F, 0.9239F},
             {0.0000F, 1.0000F},  {-0.3827F, 0.9239F}, {-0.7071F, 0.7071F}, {-0.9239F, 0.3827F},
@@ -1380,56 +1381,221 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             {0.5000F, 0.0000F},  {0.3536F, 0.3536F},  {0.0000F, 0.5000F},  {-0.3536F, 0.3536F},
             {-0.5000F, 0.0000F}, {-0.3536F, -0.3536F}, {0.0000F, -0.5000F}, {0.3536F, -0.3536F},
         }};
-        const float reach = std::max(1.0F, draw.GlyphOutline * scale);
+        const float reach = outlinePlan.ReachPixels;
         const auto drawAt = [&](float dx, float dy) {
             ApplyDkViewport(cmd, static_cast<float>(viewport.X) + dx * reach,
                             static_cast<float>(viewport.Y) + dy * reach,
                             static_cast<float>(viewport.Width), static_cast<float>(viewport.Height));
             issueDraw();
         };
+
         DkColorState outlineColor;
         dkColorStateDefaults(&outlineColor);
         dkColorStateSetBlendEnable(&outlineColor, 0, true);
         dkCmdBufBindColorState(cmd, &outlineColor);
+
         DkColorWriteState alphaOnly;
         dkColorWriteStateDefaults(&alphaOnly);
         dkColorWriteStateSetMask(&alphaOnly, 0, DkColorMask_A);
-        dkCmdBufBindColorWriteState(cmd, &alphaOnly);
-        DkBlendState outline{};
-        dkBlendStateDefaults(&outline);
-        outline.colorBlendOp = DkBlendOp_Add;
-        outline.srcColorBlendFactor = DkBlendFactor_Zero;
-        outline.dstColorBlendFactor = DkBlendFactor_One;
-        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_A, 0.0F, 0.0F, 0.0F, 0.0F);
-        outline.alphaBlendOp = DkBlendOp_Max;
-        outline.srcAlphaBlendFactor = DkBlendFactor_ConstAlpha;
-        outline.dstAlphaBlendFactor = DkBlendFactor_One;
-        dkCmdBufBindBlendState(cmd, 0, &outline);
-        dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, 0.48F);
-        for (const auto& pt : kOuterRing) {
-            drawAt(pt[0], pt[1]);
-        }
-        dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, 0.88F);
-        for (const auto& pt : kInnerRing) {
-            drawAt(pt[0], pt[1]);
-        }
-        mDrawState.BlendConstValid = false;
         DkColorWriteState allChannels;
         dkColorWriteStateDefaults(&allChannels);
         dkColorWriteStateSetMask(&allChannels, 0, DkColorMask_RGBA);
-        dkCmdBufBindColorWriteState(cmd, &allChannels);
-        outline.dstColorBlendFactor = DkBlendFactor_InvDstAlpha;
-        outline.alphaBlendOp = DkBlendOp_Add;
-        outline.srcAlphaBlendFactor = DkBlendFactor_Zero;
-        outline.dstAlphaBlendFactor = DkBlendFactor_Zero;
-        dkCmdBufBindBlendState(cmd, 0, &outline);
-        drawAt(0.0F, 0.0F);
-        for (const auto& pt : kInnerRing) {
-            drawAt(pt[0], pt[1]);
+
+        DkBlendState gatherMax{};
+        dkBlendStateDefaults(&gatherMax);
+        gatherMax.colorBlendOp = DkBlendOp_Add;
+        gatherMax.srcColorBlendFactor = DkBlendFactor_Zero;
+        gatherMax.dstColorBlendFactor = DkBlendFactor_One;
+        gatherMax.alphaBlendOp = DkBlendOp_Max;
+        gatherMax.srcAlphaBlendFactor = DkBlendFactor_One;
+        gatherMax.dstAlphaBlendFactor = DkBlendFactor_One;
+
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_A, 0.0F, 0.0F, 0.0F, 0.0F);
+        dkCmdBufBindColorWriteState(cmd, &alphaOnly);
+        dkCmdBufBindBlendState(cmd, 0, &gatherMax);
+
+        constexpr uint32_t kSolidParamsBytes = AlignUp(20U * sizeof(float), DK_UNIFORM_BUF_ALIGNMENT);
+        constexpr float kSolidTri[3 * 8] = {
+            -1.0F, -1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F,
+             3.0F, -1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F,
+            -1.0F,  3.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F,
+        };
+        StreamSpan solidParams{};
+        StreamSpan solidVerts{};
+        bool useTwoTierScale = mUiSolidVertex != nullptr && mUiSolidFragment != nullptr &&
+                               target.Extent.Width != 0U && target.Extent.Height != 0U;
+        if (useTwoTierScale) {
+            solidParams = mDevice.Stream(kSolidParamsBytes, DK_UNIFORM_BUF_ALIGNMENT);
+            solidVerts = mDevice.Stream(sizeof(kSolidTri), 16U);
+            if (solidParams.Cpu == nullptr || solidVerts.Cpu == nullptr) {
+                useTwoTierScale = false;
+            } else {
+                static constexpr float kIdentityParams[20] = {
+                    1.0F, 0.0F, 0.0F, 0.0F,
+                    0.0F, 1.0F, 0.0F, 0.0F,
+                    0.0F, 0.0F, 1.0F, 0.0F,
+                    0.0F, 0.0F, 0.0F, 1.0F,
+                    1.0F, 0.0F, 0.0F, 0.0F,
+                };
+                std::memcpy(solidParams.Cpu, kIdentityParams, sizeof(kIdentityParams));
+                std::memcpy(solidVerts.Cpu, kSolidTri, sizeof(kSolidTri));
+            }
         }
-        for (const auto& pt : kOuterRing) {
-            drawAt(pt[0], pt[1]);
+
+        if (useTwoTierScale) {
+            const auto bindSolidPipeline = [&]() {
+                DkRasterizerState quadRaster;
+                dkRasterizerStateDefaults(&quadRaster);
+                quadRaster.cullMode = DkFace_None;
+                dkCmdBufBindRasterizerState(cmd, &quadRaster);
+                DkDepthStencilState quadDepth;
+                dkDepthStencilStateDefaults(&quadDepth);
+                quadDepth.depthTestEnable = 0;
+                quadDepth.depthWriteEnable = 0;
+                quadDepth.stencilTestEnable = 0;
+                dkCmdBufBindDepthStencilState(cmd, &quadDepth);
+                ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(target.Extent.Width),
+                                static_cast<float>(target.Extent.Height));
+                DkVtxAttribState attributes[2] = {};
+                attributes[0].bufferId = 0;
+                attributes[0].offset = 0;
+                attributes[0].size = DkVtxAttribSize_4x32;
+                attributes[0].type = DkVtxAttribType_Float;
+                attributes[1].bufferId = 0;
+                attributes[1].offset = 16;
+                attributes[1].size = DkVtxAttribSize_4x32;
+                attributes[1].type = DkVtxAttribType_Float;
+                const DkVtxBufferState buffer = {8U * sizeof(float), 0U};
+                const DkBufExtents extent = {solidVerts.Gpu, sizeof(kSolidTri)};
+                dkCmdBufBindVtxAttribState(cmd, attributes, 2);
+                dkCmdBufBindVtxBufferState(cmd, &buffer, 1);
+                dkCmdBufBindVtxBuffers(cmd, 0, &extent, 1);
+                const DkShader* uiShaders[] = {mUiSolidVertex, mUiSolidFragment};
+                dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, uiShaders, 2);
+                dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, solidParams.Gpu, kSolidParamsBytes);
+            };
+            const auto rebindPicaPipeline = [&]() {
+                const DkShader* picaShaders[] = {program.Vertex, program.Fragment};
+                dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, picaShaders, 2);
+                if (res.VertexUniforms != DK_GPU_ADDR_INVALID) {
+                    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, res.VertexUniforms, res.VertexUniformBytes);
+                }
+                if (res.CachedGeometry != nullptr) {
+                    const PicaCachedGeometry& cached = *res.CachedGeometry;
+                    dkCmdBufBindVtxAttribState(cmd, cached.DkAttribs.data(),
+                                               static_cast<uint32_t>(cached.DkAttribs.size()));
+                    dkCmdBufBindVtxBufferState(cmd, cached.DkBuffers.data(), cached.DkBufferCount);
+                    dkCmdBufBindVtxBuffers(cmd, 0, cached.DkExtents.data(), cached.DkBufferCount);
+                } else {
+                    std::array<DkVtxAttribState, kPicaVertexAttributeCount> attributes;
+                    std::array<DkVtxBufferState, kPicaVertexAttributeCount> buffers;
+                    std::array<DkBufExtents, kPicaVertexAttributeCount> extents;
+                    const uint32_t bufferCount = FillDkVertexInputState(
+                        res.Vertices, res.VertexStream, mResources.ConstantAttribute(), attributes, buffers, extents);
+                    dkCmdBufBindVtxAttribState(cmd, attributes.data(), static_cast<uint32_t>(attributes.size()));
+                    dkCmdBufBindVtxBufferState(cmd, buffers.data(), bufferCount);
+                    dkCmdBufBindVtxBuffers(cmd, 0, extents.data(), bufferCount);
+                }
+                DkDepthStencilState picaDepth;
+                dkDepthStencilStateDefaults(&picaDepth);
+                picaDepth.depthTestEnable = depthTestEnable;
+                picaDepth.depthWriteEnable = draw.DepthWriteEnabled;
+                picaDepth.depthCompareOp = static_cast<DkCompareOp>(depthCompare);
+                picaDepth.stencilTestEnable = draw.Stencil.Enabled;
+                if (draw.Stencil.Enabled) {
+                    const auto fail = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.Fail));
+                    const auto depthFail = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.DepthFail));
+                    const auto pass = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.Pass));
+                    const auto compare = static_cast<DkCompareOp>(DekoCompareOp(draw.Stencil.Compare));
+                    picaDepth.stencilFrontFailOp = fail;
+                    picaDepth.stencilFrontDepthFailOp = depthFail;
+                    picaDepth.stencilFrontPassOp = pass;
+                    picaDepth.stencilFrontCompareOp = compare;
+                    picaDepth.stencilBackFailOp = fail;
+                    picaDepth.stencilBackDepthFailOp = depthFail;
+                    picaDepth.stencilBackPassOp = pass;
+                    picaDepth.stencilBackCompareOp = compare;
+                }
+                dkCmdBufBindDepthStencilState(cmd, &picaDepth);
+                DkRasterizerState picaRaster;
+                dkRasterizerStateDefaults(&picaRaster);
+                picaRaster.depthClampEnable = 0;
+                picaRaster.cullMode = dkCull;
+                picaRaster.frontFace = dkFront;
+                picaRaster.depthBiasEnableMask = draw.DepthOnly ? DkPolygonFlag_All : 0U;
+                dkCmdBufBindRasterizerState(cmd, &picaRaster);
+            };
+
+            // 1) Gather outer 16-tap halo into target alpha, then scale once by OuterWeight/InnerWeight.
+            for (const auto& pt : kOuterRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            DkBlendState scaleAlpha{};
+            dkBlendStateDefaults(&scaleAlpha);
+            scaleAlpha.colorBlendOp = DkBlendOp_Add;
+            scaleAlpha.srcColorBlendFactor = DkBlendFactor_Zero;
+            scaleAlpha.dstColorBlendFactor = DkBlendFactor_One;
+            scaleAlpha.alphaBlendOp = DkBlendOp_Add;
+            scaleAlpha.srcAlphaBlendFactor = DkBlendFactor_Zero;
+            scaleAlpha.dstAlphaBlendFactor = DkBlendFactor_ConstAlpha;
+            bindSolidPipeline();
+            dkCmdBufBindColorWriteState(cmd, &alphaOnly);
+            dkCmdBufBindBlendState(cmd, 0, &scaleAlpha);
+            dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, outlinePlan.OuterToInnerRatio);
+            dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+
+            // 2) Gather inner 8-tap core via Max, then scale combined alpha once by InnerWeight.
+            rebindPicaPipeline();
+            dkCmdBufBindBlendState(cmd, 0, &gatherMax);
+            for (const auto& pt : kInnerRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            bindSolidPipeline();
+            dkCmdBufBindColorWriteState(cmd, &alphaOnly);
+            dkCmdBufBindBlendState(cmd, 0, &scaleAlpha);
+            dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, outlinePlan.InnerWeight);
+            dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+
+            // 3) Darken target RGB once by (1 - dstAlpha) and clear target alpha.
+            DkBlendState darkenRgb{};
+            dkBlendStateDefaults(&darkenRgb);
+            darkenRgb.colorBlendOp = DkBlendOp_Add;
+            darkenRgb.srcColorBlendFactor = DkBlendFactor_Zero;
+            darkenRgb.dstColorBlendFactor = DkBlendFactor_InvDstAlpha;
+            darkenRgb.alphaBlendOp = DkBlendOp_Add;
+            darkenRgb.srcAlphaBlendFactor = DkBlendFactor_Zero;
+            darkenRgb.dstAlphaBlendFactor = DkBlendFactor_Zero;
+            dkCmdBufBindColorWriteState(cmd, &allChannels);
+            dkCmdBufBindBlendState(cmd, 0, &darkenRgb);
+            dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+
+            rebindPicaPipeline();
+        } else {
+            for (const auto& pt : kOuterRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            for (const auto& pt : kInnerRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            dkCmdBufBindColorWriteState(cmd, &allChannels);
+            DkBlendState darkenRgb{};
+            dkBlendStateDefaults(&darkenRgb);
+            darkenRgb.colorBlendOp = DkBlendOp_Add;
+            darkenRgb.srcColorBlendFactor = DkBlendFactor_Zero;
+            darkenRgb.dstColorBlendFactor = DkBlendFactor_InvDstAlpha;
+            darkenRgb.alphaBlendOp = DkBlendOp_Add;
+            darkenRgb.srcAlphaBlendFactor = DkBlendFactor_Zero;
+            darkenRgb.dstAlphaBlendFactor = DkBlendFactor_Zero;
+            dkCmdBufBindBlendState(cmd, 0, &darkenRgb);
+            drawAt(0.0F, 0.0F);
+            for (const auto& pt : kInnerRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            for (const auto& pt : kOuterRing) {
+                drawAt(pt[0], pt[1]);
+            }
         }
+
         DkColorWriteState writeState;
         dkColorWriteStateDefaults(&writeState);
         dkColorWriteStateSetMask(&writeState, 0, merger.ColorMask);
@@ -1445,6 +1611,15 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         blend.srcAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.SourceAlpha));
         blend.dstAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.DestAlpha));
         dkCmdBufBindBlendState(cmd, 0, &blend);
+        if (merger.UsesConstantColor) {
+            dkCmdBufSetBlendConst(cmd, draw.Blend.ConstantColor[0], draw.Blend.ConstantColor[1],
+                                  draw.Blend.ConstantColor[2], draw.Blend.ConstantColor[3]);
+            mDrawState.BlendConstValid = true;
+            std::memcpy(mDrawState.BlendConst.data(), draw.Blend.ConstantColor,
+                        sizeof(draw.Blend.ConstantColor));
+        } else {
+            mDrawState.BlendConstValid = false;
+        }
         DkColorState colorState;
         dkColorStateDefaults(&colorState);
         dkColorStateSetBlendEnable(&colorState, 0, true);
@@ -1536,6 +1711,20 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
     }
     ++mCounters.PicaTransfers;
     return true;
+}
+
+bool GfxRenderingAPIDeko3d::ReadPicaRawTextureCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId,
+                                                        uint64_t afterDrawSubmissionId, uint32_t physicalAddress,
+                                                        std::span<uint8_t> bytes, std::string* error) {
+    if (!mDeviceReady) {
+        if (error != nullptr) {
+            *error = "deko3d device not ready for raw copy readback";
+        }
+        return false;
+    }
+    EnsureFrame();
+    return mTargets.ReadRawCopyBytes(renderTargetNamespace, completionId, afterDrawSubmissionId,
+                                     physicalAddress, bytes, error);
 }
 
 bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer,

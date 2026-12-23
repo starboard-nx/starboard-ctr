@@ -6,6 +6,7 @@
 #include "fast/renderer3ds/pica_framebuffer_encode.h"
 #include "fast/renderer3ds/pica_framebuffer_encode_gpu.h"
 #include "fast/renderer3ds/pica_texture_copy_plan.h"
+#include "fast/backends/gfx_pica_raw_texture_copy.h"
 #include "fast/renderer/spirv_cache.h"
 #include <algorithm>
 #include <cstdio>
@@ -1342,15 +1343,6 @@ bool GfxRenderingAPIVulkan::SubmitNativePicaTextureCopy(
             }
         }
         if (!source) throw std::runtime_error("raw PICA copy has no coherent GPU source");
-        // Writing an existing attachment needs an upload as well as guest-memory
-        // writeback. Never claim completion for that not-yet-supported case.
-        for (const auto& [key, target] : mNativePicaRenderTargets) {
-            const uint32_t bpp = key.ColorFormat == 0 ? 4 : key.ColorFormat == 1 ? 3 : 2;
-            const uint64_t end = uint64_t{key.ColorPhysicalAddress} + uint64_t{key.Width} * key.Height * bpp;
-            if (key.RenderTargetNamespace == transfer.RenderTargetNamespace &&
-                key.ColorPhysicalAddress < outputEnd && end > transfer.OutputPhysicalAddress)
-                throw std::runtime_error("raw PICA copy destination aliases an active GPU attachment");
-        }
         const uint32_t copyBpp = source->Key.ColorFormat == 0U   ? 4U
                                  : source->Key.ColorFormat == 1U ? 3U
                                                                  : 2U;
@@ -1372,6 +1364,45 @@ bool GfxRenderingAPIVulkan::SubmitNativePicaTextureCopy(
                 input += count; output += count;
                 if (!inputLeft) { input += inputGap; inputLeft = inputWidth; }
                 if (!outputLeft) { output += outputGap; outputLeft = outputWidth; }
+            }
+        }
+        // Classify any existing render targets aliased by the raw copy destination:
+        // layout-compatible whole-destination targets are updated in-place from the
+        // immutable capture below; stale or layout-incompatible targets (e.g. VRAM
+        // reuse across effects) are retired cleanly after capturing the source.
+        struct AliasedDestinationUpdate {
+            NativePicaRenderTarget* Target = nullptr;
+            std::vector<Renderer3ds::PicaTextureCopyRegion> Regions;
+        };
+        std::vector<AliasedDestinationUpdate> destinationUpdates;
+        std::vector<NativePicaRenderTargetKey> retiredTargetKeys;
+        const Renderer3ds::PicaTiledCopySurface sourceTileSurface{
+            source->Key.ColorPhysicalAddress, source->Key.Width, source->Key.Height,
+            copyBpp, source->Key.ColorFormat};
+        for (auto& [key, target] : mNativePicaRenderTargets) {
+            const uint32_t bpp = key.ColorFormat == 0 ? 4 : key.ColorFormat == 1 ? 3 : 2;
+            const uint64_t end = uint64_t{key.ColorPhysicalAddress} + uint64_t{key.Width} * key.Height * bpp;
+            if (key.RenderTargetNamespace != transfer.RenderTargetNamespace ||
+                key.ColorPhysicalAddress >= outputEnd || end <= transfer.OutputPhysicalAddress) {
+                continue;
+            }
+            bool updatedInPlace = false;
+            if (key.ColorFormat == source->Key.ColorFormat &&
+                transfer.OutputPhysicalAddress >= key.ColorPhysicalAddress &&
+                outputEnd <= end) {
+                const Renderer3ds::PicaTiledCopySurface dstTileSurface{
+                    key.ColorPhysicalAddress, key.Width, key.Height, bpp, key.ColorFormat};
+                std::vector<Renderer3ds::PicaTextureCopyRegion> regions;
+                std::string regionError;
+                if (Renderer3ds::BuildPicaTiledTextureCopyRegions(
+                        spans, sourceTileSurface, dstTileSurface, regions, &regionError) &&
+                    !regions.empty()) {
+                    destinationUpdates.push_back({&target, std::move(regions)});
+                    updatedInPlace = true;
+                }
+            }
+            if (!updatedInPlace) {
+                retiredTargetKeys.push_back(key);
             }
         }
         // The immutable capture of the whole source is taken whenever the NRI
@@ -1459,6 +1490,114 @@ bool GfxRenderingAPIVulkan::SubmitNativePicaTextureCopy(
             }
         }
         PublishGpuTextureCopySurface(surface);
+        // Apply in-place updates to layout-compatible aliased render targets from
+        // the immutable capture, or retire them if capture was unavailable.
+        if (!destinationUpdates.empty()) {
+            if (surface.Image != VK_NULL_HANDLE) {
+                PicaRawCopy::CopySurfaceMeta meta{};
+                meta.SourceWidth = source->Key.Width;
+                meta.SourceHeight = source->Key.Height;
+                meta.ImageWidth = surface.ImageWidth;
+                meta.ImageHeight = surface.ImageHeight;
+                VkImageMemoryBarrier srcToTransfer{};
+                srcToTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                srcToTransfer.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                srcToTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                srcToTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                srcToTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                srcToTransfer.image = surface.Image;
+                srcToTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                srcToTransfer.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                srcToTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                                     nullptr, 1, &srcToTransfer);
+                for (const auto& update : destinationUpdates) {
+                    NativePicaRenderTarget* dstTarget = update.Target;
+                    if (dstTarget == nullptr || dstTarget->ColorImage == VK_NULL_HANDLE ||
+                        dstTarget->Width == 0U || dstTarget->Height == 0U) {
+                        continue;
+                    }
+                    VkImageMemoryBarrier dstToTransfer{};
+                    dstToTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    dstToTransfer.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    dstToTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    dstToTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    dstToTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    dstToTransfer.image = dstTarget->ColorImage;
+                    dstToTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    dstToTransfer.srcAccessMask =
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                    dstToTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                                         nullptr, 1, &dstToTransfer);
+                    for (const auto& region : update.Regions) {
+                        const auto rect = PicaRawCopy::ScaleCopyRegion(
+                            region, meta, dstTarget->Key.Width, dstTarget->Key.Height,
+                            dstTarget->Width, dstTarget->Height);
+                        const uint32_t srcY0 = surface.ImageHeight - rect.SourceY1;
+                        const uint32_t srcY1 = surface.ImageHeight - rect.SourceY0;
+                        const uint32_t dstY0 = dstTarget->Height - rect.DestinationY1;
+                        const uint32_t dstY1 = dstTarget->Height - rect.DestinationY0;
+                        if (rect.SourceX1 <= rect.SourceX0 || srcY1 <= srcY0 ||
+                            rect.DestinationX1 <= rect.DestinationX0 || dstY1 <= dstY0) {
+                            continue;
+                        }
+                        VkImageBlit blit{};
+                        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        blit.srcOffsets[0] = {static_cast<int32_t>(rect.SourceX0),
+                                              static_cast<int32_t>(srcY0), 0};
+                        blit.srcOffsets[1] = {static_cast<int32_t>(rect.SourceX1),
+                                              static_cast<int32_t>(srcY1), 1};
+                        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        blit.dstOffsets[0] = {static_cast<int32_t>(rect.DestinationX0),
+                                              static_cast<int32_t>(dstY0), 0};
+                        blit.dstOffsets[1] = {static_cast<int32_t>(rect.DestinationX1),
+                                              static_cast<int32_t>(dstY1), 1};
+                        vkCmdBlitImage(command, surface.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       dstTarget->ColorImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &blit, VK_FILTER_NEAREST);
+                    }
+                    VkImageMemoryBarrier dstFromTransfer = dstToTransfer;
+                    dstFromTransfer.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    dstFromTransfer.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    dstFromTransfer.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    dstFromTransfer.dstAccessMask =
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr,
+                                         0, nullptr, 1, &dstFromTransfer);
+                }
+                VkImageMemoryBarrier srcFromTransfer = srcToTransfer;
+                srcFromTransfer.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                srcFromTransfer.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                srcFromTransfer.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                srcFromTransfer.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                                     nullptr, 1, &srcFromTransfer);
+            } else {
+                for (const auto& update : destinationUpdates) {
+                    if (update.Target != nullptr) {
+                        retiredTargetKeys.push_back(update.Target->Key);
+                    }
+                }
+            }
+        }
+        if (!retiredTargetKeys.empty()) {
+            const uint32_t retireSlot = mCurrentFrame % kFramesInFlight;
+            for (const auto& retiredKey : retiredTargetKeys) {
+                if (const auto it = mNativePicaRenderTargets.find(retiredKey);
+                    it != mNativePicaRenderTargets.end()) {
+                    if (mActiveNativePicaRenderTarget == &it->second) {
+                        mActiveNativePicaRenderTarget = nullptr;
+                    }
+                    mRetiredNativePicaRenderTargets[retireSlot].push_back(std::move(it->second));
+                    mNativePicaRenderTargets.erase(it);
+                }
+            }
+        }
         static const bool encodeVerify =
             std::getenv("SM3DL_RAW_COPY_ENCODE_VERIFY") != nullptr;
         mRawCopyEncodeVerify = encodeVerify;

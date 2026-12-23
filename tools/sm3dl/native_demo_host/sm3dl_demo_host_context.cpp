@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -38,13 +39,20 @@ std::string ResolveHostResourcePath(const std::filesystem::path& path) {
 
 #if defined(__SWITCH__)
 void RecordSwitchHostInitStage(const char* stage) {
-    Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stage != nullptr ? stage : "");
+    const std::string_view stageView = stage != nullptr ? std::string_view(stage) : std::string_view{};
+    Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stageView);
+    // Always append host-init sub-stages to the in-memory boot timeline (zero SD
+    // cost) so boot-status.txt captures exact sub-stage timings on the next boot.
+    (void)Sm3dlNativeGame::RecordBootTimelineStage(stageView);
     // Avoid 8 synchronous microSD truncates (~250-300 ms on FAT32) during
     // InitContextForDemo() unless config/boot_trace is explicitly present for
     // hang triage; WriteSwitchBootStage() still writes boot-status.txt at the
     // key boot milestones with the full timeline_ms.
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
     static const bool bootTraceEnabled = [&titleId] {
+        if (!Sm3dlNativeGame::SwitchBootConfigFilePresent("boot_trace")) {
+            return false;
+        }
         std::error_code ec;
         return std::filesystem::exists(titleId.SwitchConfigPath("boot_trace"), ec) && !ec;
     }();
@@ -55,29 +63,24 @@ void RecordSwitchHostInitStage(const char* stage) {
     if (!stream) {
         return;
     }
-    static const std::string version = [&titleId] {
-        std::ifstream file(titleId.SwitchPath("version.txt"));
-        std::string line;
-        std::getline(file, line);
-        while (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
+    const std::string version = Sm3dlNativeGame::ReadCachedSwitchAppVersion(
 #if defined(SM3DL_SWITCH_APP_VERSION)
-        if (line.empty()) {
-            line = SM3DL_SWITCH_APP_VERSION;
-        }
+        SM3DL_SWITCH_APP_VERSION
 #endif
-        return line;
-    }();
+    );
     stream << "status=launching\n";
     if (!version.empty()) {
         stream << "version=" << version << '\n';
     }
-    stream << "stage=" << stage << '\n';
+    stream << "stage=" << stageView << '\n';
     char plugin[96];
     Sm3dlNativeGame::HangWatch::Text pluginText(plugin, sizeof(plugin));
     if (Sm3dlNativeGame::HangWatch::AppendTitlePluginRange(pluginText)) {
         stream << "plugin=" << pluginText.Data() << '\n';
+    }
+    const std::string timeline = Sm3dlNativeGame::SnapshotBootTimeline();
+    if (!timeline.empty()) {
+        stream << "timeline_ms=" << timeline << '\n';
     }
     stream << "whole_aot_functions=12419\n"
            << "host_boundaries=3\n"
@@ -85,7 +88,9 @@ void RecordSwitchHostInitStage(const char* stage) {
 }
 #else
 void RecordSwitchHostInitStage(const char* stage) {
-    Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stage != nullptr ? stage : "");
+    const std::string_view stageView = stage != nullptr ? std::string_view(stage) : std::string_view{};
+    Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stageView);
+    (void)Sm3dlNativeGame::RecordBootTimelineStage(stageView);
 }
 #endif
 

@@ -558,29 +558,18 @@ void GfxRenderingAPIDeko3d::PrepareNativePicaPrograms(std::span<const Renderer3d
 }
 
 void GfxRenderingAPIDeko3d::DrainCompletedPendingStages() {
-    auto drain = [&](auto& pendingMap, auto& stageCache) {
-        for (auto it = pendingMap.begin(); it != pendingMap.end();) {
-            bool failed = false;
-            const DkShader* shader = mShaders.TakeCompiled(it->second.Key, &failed);
-            if (shader != nullptr || failed) {
-                stageCache.Insert(it->first, {shader, it->second.UsedUniformBytes, false});
-                it = pendingMap.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    };
+    auto takeCompiled = [&](uint64_t key, bool* failed) { return mShaders.TakeCompiled(key, failed); };
     if (!mPendingVertexStages.empty()) {
-        drain(mPendingVertexStages, mVertexStages);
+        Deko3d::DrainPendingPicaStages(mVertexStages, mPendingVertexStages, takeCompiled);
     }
     if (!mPendingFragmentStages.empty()) {
-        drain(mPendingFragmentStages, mFragmentStages);
+        Deko3d::DrainPendingPicaStages(mFragmentStages, mPendingFragmentStages, takeCompiled);
     }
 }
 
 Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
     Deko3d::ShaderStage stage, std::string_view canonical, Renderer3ds::PicaShaderSourceIdentity identity,
-    bool block, uint64_t waitLimitNs) {
+    bool block, uint64_t waitLimitNs, std::string_view fallbackCanonical) {
     if (canonical.empty()) {
         return {};
     }
@@ -588,106 +577,119 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
         identity = Renderer3ds::IdentifyPicaShaderSource(canonical);
     }
     auto& cache = stage == Deko3d::ShaderStage::Vertex ? mVertexStages : mFragmentStages;
-    // A stage the console compiler is working on: taken when ready, pending until
-    // then (a fragment stage always; a vertex stage with config/shader_compile_vertex).
     auto& pendingStages = stage == Deko3d::ShaderStage::Vertex ? mPendingVertexStages : mPendingFragmentStages;
-    if (!pendingStages.empty()) {
-        if (const auto pending = pendingStages.find(identity); pending != pendingStages.end()) {
+    return Deko3d::ResolvePicaStageWithFallback(
+        cache, pendingStages, identity, block, waitLimitNs,
+        [&](uint64_t key, bool pollBlock, uint64_t pollWaitLimitNs, bool* failed) -> const DkShader* {
             gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
-            bool failed = false;
-            const DkShader* shader = nullptr;
-            if (block) {
+            if (pollBlock) {
                 const auto waitStart = std::chrono::steady_clock::now();
-                shader = mShaders.WaitCompiled(pending->second.Key, &failed, waitLimitNs);
+                const DkShader* shader = mShaders.WaitCompiled(key, failed, pollWaitLimitNs);
                 mCounters.ProgramLoadNanoseconds += static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - waitStart)
                         .count());
-            } else {
-                shader = mShaders.TakeCompiled(pending->second.Key, &failed);
+                return shader;
             }
-            if (shader == nullptr && !failed) {
-                return {nullptr, pending->second.UsedUniformBytes, true};
-            }
-            const Deko3d::PicaStageEntry<DkShader> entry{shader, pending->second.UsedUniformBytes, false};
-            cache.Insert(identity, entry);
-            pendingStages.erase(pending);
-            return entry;
-        }
-    }
-    return cache.GetEntry(identity, [&]() -> Deko3d::PicaStageEntry<DkShader> {
-        // Render-thread time of a stage's first use (the hitch log's prog_ms).
-        struct LoadTimer {
-            uint64_t& Total;
-            std::chrono::steady_clock::time_point Start = std::chrono::steady_clock::now();
-            ~LoadTimer() {
-                Total += static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - Start)
-                        .count());
-            }
-        } loadTimer{mCounters.ProgramLoadNanoseconds};
-        // Fast path: warm metadata cache maps canonical PICA shader identity
-        // directly to the precompiled DKSH key + uniform trim size, skipping
-        // GLSL 4.3 translation, hashing, and uniform scanning on the render thread.
-        const uint64_t canonicalMetaHash =
-            identity.Available() ? (identity.Id ^ (identity.SecondaryHash * 0x9E3779B97F4A7C15ULL)) : 0U;
-        if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX) {
-            uint64_t cachedKey = 0U;
-            size_t cachedUsedBytes = 0U;
-            if (mShaders.LookupStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), cachedKey,
-                                         cachedUsedBytes) &&
-                mShaders.HasReadyKey(stage, cachedKey)) {
-                if (const DkShader* cachedShader =
-                        mShaders.FindKey(stage, cachedKey, {}, block, nullptr, waitLimitNs)) {
-                    return {cachedShader, cachedUsedBytes};
+            return mShaders.TakeCompiled(key, failed);
+        },
+        [&](Deko3d::PicaPendingStage<DkShader>& pendingInfo) -> Deko3d::PicaStageEntry<DkShader> {
+            // Render-thread time of a stage's first use (the hitch log's prog_ms).
+            struct LoadTimer {
+                uint64_t& Total;
+                std::chrono::steady_clock::time_point Start = std::chrono::steady_clock::now();
+                ~LoadTimer() {
+                    Total += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - Start)
+                            .count());
+                }
+            } loadTimer{mCounters.ProgramLoadNanoseconds};
+            // Fast path: warm metadata cache maps canonical PICA shader identity
+            // directly to the precompiled DKSH key + uniform trim size, skipping
+            // GLSL 4.3 translation, hashing, and uniform scanning on the render thread.
+            const uint64_t canonicalMetaHash =
+                identity.Available() ? (identity.Id ^ (identity.SecondaryHash * 0x9E3779B97F4A7C15ULL)) : 0U;
+            if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX) {
+                uint64_t cachedKey = 0U;
+                size_t cachedUsedBytes = 0U;
+                if (mShaders.LookupStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), cachedKey,
+                                             cachedUsedBytes) &&
+                    mShaders.HasReadyKey(stage, cachedKey)) {
+                    if (const DkShader* cachedShader =
+                            mShaders.FindKey(stage, cachedKey, {}, block, nullptr, waitLimitNs)) {
+                        return {cachedShader, cachedUsedBytes};
+                    }
                 }
             }
-        }
-        // Same text as the GL backend's BuildPicaGlProgram, so the pack made
-        // from its shadercache/*.src matches.
-        std::string translated;
-        std::string error;
-        if (!Renderer3ds::TranslatePicaShaderToOpenGl43(canonical, translated, &error)) {
-            if (mTranslationFailures++ < 10U) {
-                Deko3d::Log("programs: %s translation failed: %s",
-                            stage == Deko3d::ShaderStage::Vertex ? "vertex" : "fragment", error.c_str());
+            // Same text as the GL backend's BuildPicaGlProgram, so the pack made
+            // from its shadercache/*.src matches.
+            std::string translated;
+            std::string error;
+            if (!Renderer3ds::TranslatePicaShaderToOpenGl43(canonical, translated, &error)) {
+                if (mTranslationFailures++ < 10U) {
+                    Deko3d::Log("programs: %s translation failed: %s",
+                                stage == Deko3d::ShaderStage::Vertex ? "vertex" : "fragment", error.c_str());
+                }
+                return {};
             }
-            return {};
-        }
-        const auto& beforeStats = mShaders.Stats();
-        const uint64_t compiledBefore = beforeStats.Compiled;
-        const uint64_t failuresBefore = beforeStats.CompileFailures;
-        bool pending = false;
-        uint64_t key = 0;
-        const DkShader* shader = mShaders.Find(stage, translated, block, &pending, &key, waitLimitNs);
-        const auto& afterStats = mShaders.Stats();
-        if (pending || afterStats.Compiled != compiledBefore || afterStats.CompileFailures != failuresBefore) {
-            gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
-        }
-        const size_t usedBytes = stage == Deko3d::ShaderStage::Vertex
-                                     ? PicaGlUniformTrim::VertexUsedBytes(translated)
-                                     : PicaGlUniformTrim::FragmentUsedBytes(translated);
-        if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX && key != 0U && (shader != nullptr || pending)) {
-            mShaders.RecordStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), key, usedBytes);
-        }
-        if (pending) {
-            pendingStages.insert_or_assign(identity, PendingStage{key, usedBytes});
-            return {nullptr, usedBytes, true};
-        }
-        return {shader, usedBytes};
-    });
+            uint64_t fallbackKey = 0U;
+            size_t fallbackUsedBytes = static_cast<size_t>(-1);
+            if (!fallbackCanonical.empty() && stage == Deko3d::ShaderStage::Vertex) {
+                const uint64_t primaryKey = Deko3d::ShaderTextKey(stage, translated);
+                if (!mShaders.HasReadyKey(stage, primaryKey)) {
+                    std::string translatedFallback;
+                    std::string fallbackError;
+                    if (Renderer3ds::TranslatePicaShaderToOpenGl43(fallbackCanonical, translatedFallback,
+                                                                   &fallbackError)) {
+                        const uint64_t candidateKey = Deko3d::ShaderTextKey(stage, translatedFallback);
+                        if (mShaders.HasReadyKey(stage, candidateKey)) {
+                            fallbackKey = candidateKey;
+                            fallbackUsedBytes = PicaGlUniformTrim::VertexUsedBytes(translatedFallback);
+                        }
+                    }
+                }
+            }
+            const auto& beforeStats = mShaders.Stats();
+            const uint64_t compiledBefore = beforeStats.Compiled;
+            const uint64_t failuresBefore = beforeStats.CompileFailures;
+            bool pending = false;
+            bool usedFallback = false;
+            uint64_t key = 0;
+            const DkShader* shader = fallbackKey != 0U
+                                         ? mShaders.FindWithFallback(stage, translated, fallbackKey, block, &pending,
+                                                                     &key, waitLimitNs, &usedFallback)
+                                         : mShaders.Find(stage, translated, block, &pending, &key, waitLimitNs);
+            const auto& afterStats = mShaders.Stats();
+            if (pending || afterStats.Compiled != compiledBefore || afterStats.CompileFailures != failuresBefore) {
+                gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
+            }
+            const size_t usedBytes = stage == Deko3d::ShaderStage::Vertex
+                                         ? PicaGlUniformTrim::VertexUsedBytes(translated)
+                                         : PicaGlUniformTrim::FragmentUsedBytes(translated);
+            if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX && key != 0U &&
+                ((shader != nullptr && !usedFallback) || pending)) {
+                mShaders.RecordStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), key, usedBytes);
+            }
+            if (pending) {
+                pendingInfo = {key, usedBytes, usedFallback ? shader : nullptr,
+                               usedFallback ? fallbackUsedBytes : static_cast<size_t>(-1)};
+                return {usedFallback ? shader : nullptr, usedFallback ? fallbackUsedBytes : usedBytes, true};
+            }
+            return {shader, usedFallback ? fallbackUsedBytes : usedBytes};
+        });
 }
 
 Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaVertexStage(const GfxNativePicaDrawView& draw) {
     const uint64_t allowanceNs = Deko3d::VertexWaitAllowanceNs(mVertexCompile, mVertexWaitSpentNs);
     if (mVertexCompile.Mode != Deko3d::VertexCompileMode::Wait) {
         return ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource, draw.VertexShaderSourceIdentity,
-                                allowanceNs != 0U, allowanceNs);
+                                allowanceNs != 0U, allowanceNs, draw.FallbackVertexShaderSource);
     }
     const auto start = std::chrono::steady_clock::now();
     const auto entry = ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
-                                        draw.VertexShaderSourceIdentity, allowanceNs != 0U, allowanceNs);
-    if (allowanceNs != 0U) {
+                                        draw.VertexShaderSourceIdentity, allowanceNs != 0U, allowanceNs,
+                                        draw.FallbackVertexShaderSource);
+    if (allowanceNs != 0U && !(entry.Pending && entry.Shader != nullptr)) {
         mVertexWaitSpentNs += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     }
@@ -751,9 +753,10 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         const auto vertex =
             mustComplete
                 ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
-                                   draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs)
+                                   draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs,
+                                   draw.FallbackVertexShaderSource)
                 : ResolvePicaVertexStage(draw);
-        if (vertex.Pending) {
+        if (vertex.Pending && vertex.Shader == nullptr) {
             ++mCounters.PicaDrawsSkippedCompiling;
             gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
         }
@@ -793,11 +796,13 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     const auto vertex =
         mustComplete
             ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
-                               draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs)
+                               draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs,
+                               draw.FallbackVertexShaderSource)
             : (blockVertex ? ResolvePicaVertexStage(draw)
                            : ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
-                                              draw.VertexShaderSourceIdentity, false));
-    if (vertex.Pending) {
+                                              draw.VertexShaderSourceIdentity, false, Deko3d::kUnlimitedWaitNs,
+                                              draw.FallbackVertexShaderSource));
+    if (vertex.Pending && vertex.Shader == nullptr) {
         if (!specializedResolved) {
             // config/shader_compile_vertex: the vertex stage is compiling; the draw is skipped, and its
             // fragment stage is looked up now so both compile in the same round.

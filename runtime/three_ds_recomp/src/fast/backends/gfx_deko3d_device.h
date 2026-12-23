@@ -3,7 +3,7 @@
 // (command memory + stream memory + fence), the window image acquire and the
 // present. The rendering API (gfx_deko3d.cpp) records into Cmd().
 //
-// Conventions (docs/DEKO3D_PROGRESSO.md, "Decisões"): DepthMinusOneToOne and
+// Conventions (docs/DEKO3D_PROGRESSO.md, "Decisions"): DepthMinusOneToOne and
 // OriginUpperLeft, so offscreen images have the GL framebuffer layout (row 0 =
 // y 0) and the GL 4.3 shader texts run unchanged; only drawing into the
 // window flips Y.
@@ -127,6 +127,10 @@ class Device {
     // from the top, width x height (cut or padded with black). Submits what
     // was recorded and waits for the GPU; false if no window image was drawn.
     bool ReadWindowRgb8(uint32_t width, uint32_t height, uint8_t* rgb);
+    // Synchronous GPU->CPU RGBA8 readback of an uncompressed 2D image view
+    // (used lazily for CPU-read raw PICA copies). Submits pending commands and
+    // waits for the queue to become idle while keeping the current frame open.
+    bool ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t height, std::vector<uint8_t>& outRgba);
     [[nodiscard]] bool Mailbox() const noexcept { return mMailbox; }
     // FinishRender acquired it (no draw reached the window before the pacer).
     void CountSwapAcquire();
@@ -293,6 +297,8 @@ class Device {
     DkMemBlock mTimestamps = nullptr; // two reports per slot
     DkGpuAddr mTimestampsGpu = DK_GPU_ADDR_INVALID;
     DkMemBlock mReadback = nullptr;   // screenshots (ReadWindowRgb8), made at the first one
+    DkMemBlock mRawReadback = nullptr; // lazy raw PICA copy GPU->CPU staging buffer
+    uint64_t mRawReadbackBytes = 0;
     DkSwapchain mSwapchain = nullptr;
     std::array<DkImage, kMaxSwapchainImages> mSwapchainImages{};
     std::array<DkImageView, kMaxSwapchainImages> mSwapchainViews{};

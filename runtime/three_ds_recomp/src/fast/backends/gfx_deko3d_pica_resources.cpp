@@ -254,14 +254,15 @@ bool PicaResources::Init(Device& device) {
     }
     // Query total process RAM once so full title-override sessions (~3.2 GiB)
     // pre-warm and retain the full steady-state working reserve (4 image slabs
-    // = 64 MiB, 6 CpuCached geometry slabs = 96 MiB) while applet mode stays
-    // lean (2 image slabs, 1 geometry slab).
+    // = 64 MiB, 9 CpuCached geometry slabs = 144 MiB, covering the 128 MiB live
+    // budget with headroom so overworld transitions never trigger mid-frame
+    // 16 MiB dkMemBlockCreate kernel stalls) while applet mode stays lean.
     uint64_t totalProcessMemory = 0U;
     const bool fullTitleOverrideRam =
         R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
         totalProcessMemory >= (2560ULL << 20);
     mWarmImageSlabs = fullTitleOverrideRam ? 4U : 2U;
-    mWarmGeometrySlabs = fullTitleOverrideRam ? 6U : 1U;
+    mWarmGeometrySlabs = fullTitleOverrideRam ? 9U : 1U;
 
     // Pre-warm one 8 MiB + one 4 MiB CPU-cached staging block at boot (12 MiB
     // total, within the 16 MiB permanent warm budget) so 2048x1024 UI icon
@@ -1365,7 +1366,10 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const DkResHandle fallback = dkMakeTextureHandle(kFallbackColorImage, kNearestSampler);
     const uint64_t contentHash = view.NativeContentHashAvailable ? view.NativeContentHash : HashBytes(view.NativeBytes);
     const uint32_t levels = Sm3dl::PicaTextureMipCount(view.Width, view.Height, view.MaxMipLevel);
-    const uint32_t upscaleFactor = (allowUiUpscale && mFrameUiUpscaleActive)
+    const bool mirroredWrap =
+        MapPicaWrap(view.NativeWrapS) == PicaWrap::MirroredRepeat ||
+        MapPicaWrap(view.NativeWrapT) == PicaWrap::MirroredRepeat;
+    const uint32_t upscaleFactor = (allowUiUpscale && mFrameUiUpscaleActive && !mirroredWrap)
                                        ? Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat)
                                        : 1U;
     const bool wantUpscale = upscaleFactor > 1U;
@@ -1403,7 +1407,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             return 0U;
         }
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-        const bool preferSyncPack = allowUiUpscale && packRuntime.PreferSyncUiPackDecode();
+        const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
+        const bool syncWaitBootPrewarmOnly = preferSyncPack && !allowUiUpscale;
         if (entry.PackNeedsResolve) {
             if (!packRuntime.IsIndexReady()) {
                 return 0U;
@@ -1447,6 +1452,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .LoadedSourceId = entry.PackSourceId,
                     .PrioritizeFront = allowUiUpscale || packRuntime.PreferSyncUiPackDecode(),
                     .SyncWaitMs = syncWaitMs,
+                    .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
                 });
             } else {
                 auto baseDecoded =
@@ -1462,6 +1468,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                         .LoadedSourceId = entry.PackSourceId,
                         .PrioritizeFront = allowUiUpscale || packRuntime.PreferSyncUiPackDecode(),
                         .SyncWaitMs = syncWaitMs,
+                        .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
                     });
                 }
             }
@@ -1496,8 +1503,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         // Keep all live-frame texture-pack polls strictly non-blocking so
         // menus, File Select, and gameplay never stall on PNG decoding.
         const bool alreadyHasReplacement = (entry.PackSourceId != 0U && entry.ReplacementWidth != 0U);
+        const bool allowSyncPoll =
+            !alreadyHasReplacement && preferSyncPack &&
+            (allowUiUpscale || packRuntime.IsBootPrewarmHash(entry.PackHash));
         const uint32_t pollWaitMs =
-            (!alreadyHasReplacement && preferSyncPack)
+            allowSyncPoll
                 ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
                 : kLiveFrameSyncPackWaitBudgetMs;
         const auto pollWaitStart =
@@ -1607,7 +1617,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (readyBytes == 0U) {
             return 0U;
         }
-        if (ShouldDeferOptionalTextureUpload(/*boosted=*/false, mNativeTexCreateNsThisFrame,
+        const bool uiSyncTransition =
+            ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PreferSyncUiPackDecode();
+        if (ShouldDeferOptionalTextureUpload(/*boosted=*/uiSyncTransition, mNativeTexCreateNsThisFrame,
                                              mGeometryUploadBytesThisFrame, mConsecutiveOptionalDeferFrames)) {
             mOptionalUploadDeferredThisFrame = true;
             return 0U;
@@ -1736,7 +1748,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     bool packNeedsResolve = false;
     if (packActive && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-        const bool preferSyncPack = allowUiUpscale && packRuntime.PreferSyncUiPackDecode();
+        const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
+        const bool syncWaitBootPrewarmOnly = preferSyncPack && !allowUiUpscale;
         if (!packRuntime.IsIndexReady()) {
             pack.State = ::Sm3dl::Renderer::AzaharTextureResolveState::Pending;
             packChecked = true;
@@ -1761,6 +1774,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .NativeRgba8 = {},
                     .PrioritizeFront = allowUiUpscale || packRuntime.PreferSyncUiPackDecode(),
                     .SyncWaitMs = syncWaitMs,
+                    .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
                 });
                 if (syncWaitMs != 0U) {
                     mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
@@ -1843,7 +1857,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
         if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
             auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-            const bool preferSyncPack = allowUiUpscale && packRuntime.PreferSyncUiPackDecode();
+            const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
+            const bool syncWaitBootPrewarmOnly = preferSyncPack && !allowUiUpscale;
             const uint32_t syncWaitMs =
                 preferSyncPack ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
                                : kLiveFrameSyncPackWaitBudgetMs;
@@ -1858,6 +1873,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 .NativeRgba8 = std::span<const uint8_t>(decoded->Mips[0]),
                 .PrioritizeFront = allowUiUpscale || preferSyncPack,
                 .SyncWaitMs = syncWaitMs,
+                .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
             });
             if (syncWaitMs != 0U) {
                 mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
@@ -2083,20 +2099,22 @@ DkResHandle PicaResources::UploadReplacement(
         return 0U;
     }
     const bool livePreviewBoosted = TexturePackLivePreviewBoost();
+    auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool uiSyncTransition =
-        !livePreviewBoosted &&
-        ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().PreferSyncUiPackDecode();
-    const bool boosted = livePreviewBoosted || uiSyncTransition;
-    (void)is2dUi;
+        !livePreviewBoosted && packRuntime.PreferSyncUiPackDecode();
+    const bool isBootPrewarm =
+        uiSyncTransition && !is2dUi && packRuntime.IsBootPrewarmHash(replacement.NativeHash);
+    const bool uiSyncBoosted = uiSyncTransition && (is2dUi || isBootPrewarm);
+    const bool boosted = livePreviewBoosted || uiSyncBoosted;
     const uint64_t replacementBytesPerFrame =
         livePreviewBoosted ? kBoostedReplacementBytesPerFrame
-                           : (uiSyncTransition ? kPreferSyncUiPackBytesPerFrame : kNormalReplacementBytesPerFrame);
+                           : (uiSyncBoosted ? kPreferSyncUiPackBytesPerFrame : kNormalReplacementBytesPerFrame);
     const uint64_t replacementUploadBudgetNs =
         livePreviewBoosted ? kBoostedReplacementUploadBudgetNs
-                           : (uiSyncTransition ? kPreferSyncUiPackUploadBudgetNs : kNormalReplacementUploadBudgetNs);
+                           : (uiSyncBoosted ? kPreferSyncUiPackUploadBudgetNs : kNormalReplacementUploadBudgetNs);
     const uint64_t usedBytesThisFrame =
         boosted ? mReplacementBytesThisFrame : (mReplacementBytesThisFrame + mUpscaleBytesThisFrame);
-    if (ShouldDeferOptionalTextureUpload(boosted, mNativeTexCreateNsThisFrame, mGeometryUploadBytesThisFrame,
+    if (ShouldDeferOptionalTextureUpload(boosted || is2dUi, mNativeTexCreateNsThisFrame, mGeometryUploadBytesThisFrame,
                                          mConsecutiveOptionalDeferFrames)) {
         mOptionalUploadDeferredThisFrame = true;
         return 0U; // defer optional HD upgrade by 1 frame during heavy native/geometry burst
@@ -2758,7 +2776,7 @@ bool PicaResources::TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& dr
     // window while cutting per-frame registry hash/LRU traffic by ~94%.
     const bool needRegistryTouch =
         cached.LastTouchedFrame == 0U || mFrame < cached.LastTouchedFrame ||
-        (mFrame - cached.LastTouchedFrame) >= 16U || mGeometryGpu.size() >= 1536U;
+        (mFrame - cached.LastTouchedFrame) >= 16U || mGeometryGpu.size() >= 4096U;
     if (needRegistryTouch) {
         if (!mGeometryRegistry.TouchHit(draw.GeometryIdentity, draw.GeometryContentVersion, mFrame)) {
             return false;

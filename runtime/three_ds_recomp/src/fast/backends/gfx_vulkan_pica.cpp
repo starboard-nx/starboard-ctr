@@ -1525,11 +1525,17 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaDisplayImage(
 }
 
 void GfxRenderingAPIVulkan::ReleaseRetiredNativePicaDisplayImages(uint32_t frameIndex) {
-    auto& retired = mRetiredNativePicaDisplayImages[frameIndex % kFramesInFlight];
+    const uint32_t slot = frameIndex % kFramesInFlight;
+    auto& retired = mRetiredNativePicaDisplayImages[slot];
     for (auto& image : retired) {
         DestroyNativePicaDisplayImage(image);
     }
     retired.clear();
+    auto& retiredTargets = mRetiredNativePicaRenderTargets[slot];
+    for (auto& target : retiredTargets) {
+        DestroyNativePicaRenderTarget(target);
+    }
+    retiredTargets.clear();
 }
 
 void GfxRenderingAPIVulkan::DestroyNativePicaDisplayImage(

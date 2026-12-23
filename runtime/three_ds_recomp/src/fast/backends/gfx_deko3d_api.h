@@ -166,6 +166,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     [[nodiscard]] bool PicaNativeNamespaceObservable() const override {
         return false;
     }
+    [[nodiscard]] bool SupportsPicaRawCopyReadback() const override {
+        return true;
+    }
+    bool ReadPicaRawTextureCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId,
+                                     uint64_t afterDrawSubmissionId, uint32_t physicalAddress,
+                                     std::span<uint8_t> bytes, std::string* error = nullptr) override;
     [[nodiscard]] float PicaNamespaceResolutionScale(uint64_t targetNamespace) const noexcept override;
     bool SetPicaNamespaceResolutionScale(uint64_t targetNamespace, float scale) override;
 
@@ -213,7 +219,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     [[nodiscard]] bool IsPlainNoSideEffectFragment(const GfxNativePicaDrawView& draw) noexcept;
     Deko3d::PicaStageEntry<DkShader> ResolvePicaStage(Deko3d::ShaderStage stage, std::string_view canonical,
                                                       Renderer3ds::PicaShaderSourceIdentity identity, bool block = true,
-                                                      uint64_t waitLimitNs = Deko3d::kUnlimitedWaitNs);
+                                                      uint64_t waitLimitNs = Deko3d::kUnlimitedWaitNs,
+                                                      std::string_view fallbackCanonical = {});
     void LogPicaProgramCounters(const char* when);
     // Package 5 (gfx_deko3d_pica_draw.cpp).
     void InitPica();
@@ -484,12 +491,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mPicaLean = true;       // config/gl_lean (identical display copies skipped)
     Deko3d::PicaStageCache<DkShader> mVertexStages;
     Deko3d::PicaStageCache<DkShader> mFragmentStages;
-    // Fragment stages the console compiler is working on (identity -> key and
-    // used uniform bytes): looked at before the stage cache.
-    struct PendingStage {
-        uint64_t Key = 0;
-        size_t UsedUniformBytes = static_cast<size_t>(-1);
-    };
+    // Stages the console compiler is working on (identity -> key, used uniform
+    // bytes, and optional ready fallback shader): looked at before the stage cache.
+    using PendingStage = Deko3d::PicaPendingStage<DkShader>;
     std::unordered_map<Renderer3ds::PicaShaderSourceIdentity, PendingStage, Deko3d::PicaShaderIdentityHash>
         mPendingFragmentStages;
     // config/shader_compile_vertex (B50, Deko3d::ParseVertexCompilePolicy):

@@ -4,6 +4,7 @@
 
 #include "sm3dl_native_pica_vulkan_bridge.h"
 #include "sm3dl_native_gpu_variant_tuner.h"
+#include "starboard_title_hooks.h"
 #include "starboard_title_identity.h"
 
 #include <algorithm>
@@ -116,6 +117,12 @@ void Sm3dlPicaPresentationScheduler::BeginPresentation(
 bool Sm3dlPicaPresentationScheduler::ViewDependencyWork(
     Sm3dlPicaVisualFrameViewSample& output) {
   return mAccumulator.ViewDependencyWork(output);
+}
+
+bool Sm3dlPicaPresentationScheduler::ViewUnexecutedRawCopyWork(
+    uint64_t targetCompletionId,
+    Sm3dlPicaVisualFrameViewSample& output) {
+  return mAccumulator.ViewUnexecutedRawCopyWork(targetCompletionId, output);
 }
 
 void Sm3dlPicaPresentationScheduler::CompleteDeferredDependencyWork() {
@@ -441,7 +448,9 @@ DepthPrepassMode ConfiguredDepthPrepassMode() {
       if (first == 'a' || first == 'A') return DepthPrepassMode::Auto;
       return DepthPrepassMode::On;
     }
-    return DepthPrepassMode::Auto;
+    return StarboardCtr::GetTitleHooks().DefaultDepthPrepassOff
+               ? DepthPrepassMode::Off
+               : DepthPrepassMode::Auto;
 #else
     const char *value = std::getenv("SM3DL_DEPTH_PREPASS");
     if (value == nullptr) return DepthPrepassMode::Off;
@@ -1215,7 +1224,16 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       SetError(error, "PICA dependency flush cannot present a scanout");
       return false;
     }
-    mAccumulator.CompleteDependencyWork();
+    uint64_t maxRawCompletionId = 0U;
+    for (const auto& t : transfers) {
+      if (t.Transfer.TextureCopyBytes != 0U && t.CompletionId > maxRawCompletionId) {
+        maxRawCompletionId = t.CompletionId;
+      }
+    }
+    mAccumulator.CompleteDependencyWork(
+        /*executedOnGpu=*/true,
+        maxRawCompletionId != 0U ? std::optional<uint64_t>(maxRawCompletionId)
+                                 : std::nullopt);
     return true;
   }
   if (!topSnapshotExecuted) {

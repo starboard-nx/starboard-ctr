@@ -709,9 +709,7 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
   if (cachedNode == nullptr && kind == Sm3dlPicaResourceKind::VertexLoader &&
       byteCount > 0U && byteCount <= kMaxVertexSpanBytes &&
       vertexBaseAddress != 0U) {
-    const auto dynIt = mDynamicVertexBases.find(vertexBaseAddress);
-    const bool isDynamic = dynIt != mDynamicVertexBases.end() &&
-                           dynIt->second >= kDynamicVertexBaseThreshold;
+    const bool isDynamic = IsDynamicVertexBaseLocked(vertexBaseAddress);
     if (!isDynamic) {
       if (TryHitVertexSpanCacheLocked(vertexBaseAddress, slot, physicalAddress,
                                       firstElement, byteCount, l1SetMask,
@@ -802,26 +800,44 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
     }
     if (cacheHit) {
       ++mRuntimeProfile.GeometrySnapshotCacheHits;
-    } else {
-      ++mRuntimeProfile.GeometrySnapshotCacheMisses;
-      mRuntimeProfile.GeometrySnapshotCopiedBytes += source->size();
     }
   }
   if (!cacheHit) {
-    // A previously cached VertexLoader whose bytes actually mutated indicates a
-    // dynamic streaming vertex buffer: invalidate any overlapping coalesced
-    // span and auto-demote this base address out of future coalescing.
+    // A previously cached VertexLoader whose bytes actually mutated indicates
+    // either an occasional area-swap heap reuse (re-coalesce cleanly) or a
+    // per-frame streaming vertex buffer (demote while mutating frequently).
     if (cacheEntryAvailable && kind == Sm3dlPicaResourceKind::VertexLoader) {
       const uint32_t dynBase = vertexBaseAddress != 0U
                                    ? vertexBaseAddress
                                    : cachedNode->second.VertexBaseAddress;
       if (dynBase != 0U) {
-        auto &count = mDynamicVertexBases[dynBase];
-        if (count < kDynamicVertexBaseThreshold) {
-          ++count;
-        }
+        RecordVertexBaseMutationLocked(dynBase);
         InvalidateVertexSpanForRangeLocked(dynBase, physicalAddress, byteCount);
+        if (allowDefer && entryOut == nullptr && vertexBaseAddress != 0U &&
+            byteCount > 0U && byteCount <= kMaxVertexSpanBytes &&
+            !IsDynamicVertexBaseLocked(dynBase)) {
+          const size_t resourceIndex = resources.size();
+          auto &placeholder = resources.emplace_back();
+          placeholder.Kind = kind;
+          placeholder.Slot = slot;
+          placeholder.PhysicalAddress = physicalAddress;
+          placeholder.FirstElement = firstElement;
+          mDeferredVertexCaptures.push_back(DeferredVertexCapture{
+              stagedDrawIndex,
+              resourceIndex,
+              vertexBaseAddress,
+              physicalAddress,
+              static_cast<uint32_t>(byteCount),
+              firstElement,
+              slot,
+          });
+          return true;
+        }
       }
+    }
+    if (mRuntimeProfilingEnabled) {
+      ++mRuntimeProfile.GeometrySnapshotCacheMisses;
+      mRuntimeProfile.GeometrySnapshotCopiedBytes += source->size();
     }
     if (cachedNode == nullptr &&
         mGeometrySnapshotCache.size() >= kGeometrySnapshotCacheLimit) {
@@ -914,6 +930,45 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
                          cachedNode->second.SharedByteSize,
                          cachedNode->second.SharedBackingVersion);
   return true;
+}
+
+bool Sm3dlNativePicaSubmissionQueue::IsDynamicVertexBaseLocked(
+    uint32_t baseAddress) noexcept {
+  const auto it = mDynamicVertexBases.find(baseAddress);
+  if (it == mDynamicVertexBases.end()) {
+    return false;
+  }
+  const uint64_t elapsed = mSubmitEpoch >= it->second.LastMutationEpoch
+                               ? (mSubmitEpoch - it->second.LastMutationEpoch)
+                               : 0U;
+  if (elapsed > kDynamicVertexRecoveryEpochs) {
+    mDynamicVertexBases.erase(it);
+    return false;
+  }
+  return it->second.RecentMutations >= kDynamicVertexBaseThreshold;
+}
+
+void Sm3dlNativePicaSubmissionQueue::RecordVertexBaseMutationLocked(
+    uint32_t baseAddress) {
+  mSeenStaticVertexBounds.erase(baseAddress);
+  auto &state = mDynamicVertexBases[baseAddress];
+  if (state.RecentMutations == 0U) {
+    state.LastMutationEpoch = mSubmitEpoch;
+    state.RecentMutations = 1U;
+    return;
+  }
+  if (mSubmitEpoch == state.LastMutationEpoch) {
+    return;
+  }
+  const uint64_t elapsed = mSubmitEpoch > state.LastMutationEpoch
+                               ? (mSubmitEpoch - state.LastMutationEpoch)
+                               : 0U;
+  if (elapsed > kDynamicVertexMutationWindowEpochs) {
+    state.RecentMutations = 1U;
+  } else if (state.RecentMutations < kDynamicVertexBaseThreshold) {
+    ++state.RecentMutations;
+  }
+  state.LastMutationEpoch = mSubmitEpoch;
 }
 
 void Sm3dlNativePicaSubmissionQueue::InvalidateVertexSpanForRangeLocked(
@@ -1082,10 +1137,7 @@ bool Sm3dlNativePicaSubmissionQueue::TryHitVertexSpanCacheLocked(
       }
     }
     if (!bytesFresh) {
-      auto &dynCount = mDynamicVertexBases[baseAddress];
-      if (dynCount < kDynamicVertexBaseThreshold) {
-        ++dynCount;
-      }
+      RecordVertexBaseMutationLocked(baseAddress);
       InvalidateVertexSpanForRangeLocked(baseAddress, physicalAddress,
                                          byteCount);
       return false;
@@ -1118,6 +1170,36 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
   if (mDeferredVertexCaptures.empty()) {
     return;
   }
+  struct ScopedCaptureTimer {
+    Sm3dlNativePicaSubmissionQueue *Queue = nullptr;
+    bool Active = false;
+#if defined(__SWITCH__)
+    uint64_t Start = 0U;
+#else
+    RuntimeProfileClock::time_point Start{};
+#endif
+    explicit ScopedCaptureTimer(Sm3dlNativePicaSubmissionQueue *q) noexcept
+        : Queue(q), Active(!q->mTimingCaptureActive) {
+      if (Active) {
+        Queue->mTimingCaptureActive = true;
+#if defined(__SWITCH__)
+        Start = armGetSystemTick();
+#else
+        Start = RuntimeProfileClock::now();
+#endif
+      }
+    }
+    ~ScopedCaptureTimer() noexcept {
+      if (Active) {
+#if defined(__SWITCH__)
+        Queue->mCountersTicks += armGetSystemTick() - Start;
+#else
+        Queue->mCounters.Nanoseconds += RuntimeProfileElapsedNanoseconds(Start);
+#endif
+        Queue->mTimingCaptureActive = false;
+      }
+    }
+  } captureTimer(this);
   const size_t l1SetMask =
       (Fast::PicaAbCycle::UseNewCaches() ? kSnapshotL1Sets
                                          : kSnapshotL1LegacySets) -
@@ -1178,10 +1260,90 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
       }
 
       const size_t clusterCount = clusterEndIdx - clusterBegin;
+      bool promoteToSpanCache = (clusterCount > 1U);
+      const bool isDynamicBase = IsDynamicVertexBaseLocked(baseAddr);
+      if (!isDynamicBase && clusterCount == 1U) {
+        // Static VBOs whose frustum-culled sub-range shifts across frames
+        // (e.g. L3 BVH chunk culling on a fixed H3D mesh) hit clusterCount==1
+        // on every frame. Once a second distinct sub-range is observed on the
+        // same static baseAddress, coalesce the union into mVertexSpanCache so
+        // subsequent panning frames reuse one shared GPU backing.
+        constexpr uint64_t kMaxPanningCoalesceSpanBytes = 512ULL << 10;
+        constexpr uint64_t kMaxAnchorToBaseBytes = 256ULL << 10;
+        uint64_t mergedStart = clusterStart;
+        uint64_t mergedEnd = clusterEnd;
+        bool panDetected = false;
+        if (const auto spanIt = mVertexSpanCache.find(baseAddr);
+            spanIt != mVertexSpanCache.end()) {
+          for (const auto &existingSpan : spanIt->second) {
+            const uint64_t exStart = existingSpan.StartAddress;
+            const uint64_t exEnd = exStart + existingSpan.ByteSize;
+            const uint64_t candStart = std::min(mergedStart, exStart);
+            const uint64_t candEnd = std::max(mergedEnd, exEnd);
+            if (candEnd - candStart <= kMaxPanningCoalesceSpanBytes) {
+              mergedStart = candStart;
+              mergedEnd = candEnd;
+              panDetected = true;
+            }
+          }
+        }
+        auto seenIt = mSeenStaticVertexBounds.find(baseAddr);
+        if (seenIt != mSeenStaticVertexBounds.end()) {
+          const uint64_t prevMin = seenIt->second.MinAddress;
+          const uint64_t prevMax = seenIt->second.MaxAddress;
+          if (clusterStart != prevMin || clusterEnd != prevMax) {
+            const uint64_t candStart = std::min(mergedStart, prevMin);
+            const uint64_t candEnd = std::max(mergedEnd, prevMax);
+            if (candEnd - candStart <= kMaxPanningCoalesceSpanBytes) {
+              mergedStart = candStart;
+              mergedEnd = candEnd;
+              panDetected = true;
+            }
+          }
+          seenIt->second.MinAddress =
+              static_cast<uint32_t>(std::min<uint64_t>(prevMin, clusterStart));
+          seenIt->second.MaxAddress =
+              static_cast<uint32_t>(std::max<uint64_t>(prevMax, clusterEnd));
+        } else {
+          if (mSeenStaticVertexBounds.size() >= kSeenStaticVertexBoundsLimit) {
+            mSeenStaticVertexBounds.clear();
+          }
+          mSeenStaticVertexBounds.emplace(
+              baseAddr,
+              SeenStaticVertexRange{static_cast<uint32_t>(clusterStart),
+                                    static_cast<uint32_t>(clusterEnd)});
+        }
+        if (panDetected) {
+          if (mergedStart > baseAddr &&
+              mergedEnd - baseAddr <= kMaxAnchorToBaseBytes) {
+            mergedStart = baseAddr;
+          }
+          // Pad end only to the current 4 KiB page boundary so we never cross
+          // into an unrelated neighbouring page's write-generation tracker.
+          const uint64_t pagePaddedEnd = (mergedEnd + 4095ULL) & ~4095ULL;
+          if (pagePaddedEnd > mergedEnd &&
+              pagePaddedEnd - mergedStart <= kMaxPanningCoalesceSpanBytes &&
+              mMemory
+                  .View(static_cast<uint32_t>(mergedStart),
+                        static_cast<size_t>(pagePaddedEnd - mergedStart))
+                  .has_value()) {
+            mergedEnd = pagePaddedEnd;
+          }
+          if (mMemory
+                  .View(static_cast<uint32_t>(mergedStart),
+                        static_cast<size_t>(mergedEnd - mergedStart))
+                  .has_value()) {
+            clusterStart = mergedStart;
+            clusterEnd = mergedEnd;
+            promoteToSpanCache = true;
+          }
+        }
+      }
+
       const uint32_t spanStart = static_cast<uint32_t>(clusterStart);
       const size_t spanSize = static_cast<size_t>(clusterEnd - clusterStart);
 
-      if (clusterCount == 1U) {
+      if (!promoteToSpanCache) {
         const auto &item = mDeferredVertexCaptures[clusterBegin];
         const auto source = mMemory.View(item.PhysicalAddress, item.ByteSize);
         if (source.has_value()) {
@@ -1274,12 +1436,24 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
         if (mNextGeometryContentVersion == 0U) {
           mNextGeometryContentVersion = 1U;
         }
-        newSpan.SourceWriteGeneration =
-            writeGenOf(spanStart, spanSize).value_or(0U);
-        newSpan.LastUsedSequence = ++mVertexSpanSequence;
         uint32_t spanGuestAddr = 0U;
-        if (!mMemory.HasPhysicalAliases() &&
-            mMemory.TranslateSingleGuest(spanStart, spanSize, spanGuestAddr)) {
+        const bool hasSpanGuestAddr =
+            !mMemory.HasPhysicalAliases() &&
+            mMemory.TranslateSingleGuest(spanStart, spanSize, spanGuestAddr);
+        uint64_t spanMinGen = 0U;
+        uint64_t spanMaxGen = 0U;
+        const bool haveSpanPageGens =
+            hasSpanGuestAddr &&
+            mMemory.ReadRangePageWriteGenerationsGuest(
+                spanGuestAddr, spanSize, mSpanPageWriteGenerations, spanMinGen,
+                spanMaxGen);
+        const size_t spanFirstPage =
+            hasSpanGuestAddr ? static_cast<size_t>(spanGuestAddr >> 12U) : 0U;
+        newSpan.SourceWriteGeneration =
+            haveSpanPageGens ? spanMaxGen
+                             : writeGenOf(spanStart, spanSize).value_or(0U);
+        newSpan.LastUsedSequence = ++mVertexSpanSequence;
+        if (hasSpanGuestAddr) {
           newSpan.CachedGuestAddress = spanGuestAddr;
           newSpan.HasCachedGuestAddress = true;
         }
@@ -1312,10 +1486,35 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
               mDeferredVertexCaptures[idx - 1U].ByteSize == item.ByteSize &&
               mDeferredVertexCaptures[idx - 1U].Slot == item.Slot;
           if (!sameAsPrev) {
-            const auto sliceGen =
-                (item.PhysicalAddress == spanStart && item.ByteSize == spanSize)
-                    ? std::optional<uint64_t>(storedSpan.SourceWriteGeneration)
-                    : writeGenOf(item.PhysicalAddress, item.ByteSize);
+            std::optional<uint64_t> sliceGen;
+            if (haveSpanPageGens) {
+              if (spanMinGen == spanMaxGen) {
+                sliceGen = spanMaxGen;
+              } else {
+                const uint32_t itemGuestAddr = spanGuestAddr + offset;
+                const size_t relFirst =
+                    static_cast<size_t>(itemGuestAddr >> 12U) - spanFirstPage;
+                const size_t relLast =
+                    static_cast<size_t>(
+                        (uint64_t{itemGuestAddr} + item.ByteSize - 1U) >> 12U) -
+                    spanFirstPage;
+                uint64_t sliceMax = mSpanPageWriteGenerations[relFirst];
+                for (size_t pageIdx = relFirst + 1U; pageIdx <= relLast;
+                     ++pageIdx) {
+                  if (mSpanPageWriteGenerations[pageIdx] > sliceMax) {
+                    sliceMax = mSpanPageWriteGenerations[pageIdx];
+                  }
+                }
+                sliceGen = sliceMax;
+              }
+            } else {
+              sliceGen =
+                  (item.PhysicalAddress == spanStart &&
+                   item.ByteSize == spanSize)
+                      ? std::optional<uint64_t>(
+                            storedSpan.SourceWriteGeneration)
+                      : writeGenOf(item.PhysicalAddress, item.ByteSize);
+            }
             InsertGeometrySnapshotFromSpanLocked(
                 item.Slot, baseAddr, item.PhysicalAddress, item.ByteSize,
                 storedSpan, offset, sliceGen, l1SetMask);
@@ -1535,6 +1734,7 @@ void Sm3dlNativePicaSubmissionQueue::ResetSnapshotObservation() {
     mVertexSpanCache.clear();
     mVertexSpanCacheBytes = 0U;
     mDynamicVertexBases.clear();
+    mSeenStaticVertexBounds.clear();
     mGlobalCertProbe.Reset();
 }
 
@@ -2174,11 +2374,15 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacket(
         mRuntimeProfile.PacketCopyNanoseconds +=
             RuntimeProfileElapsedNanoseconds(phaseStart);
     }
+    const bool prevTimingCapture = mTimingCaptureActive;
+    mTimingCaptureActive = true;
     const bool submitted = SubmitDrawLocked(
         mStagedDraws.back(), predecoded != nullptr, nullptr, error);
     if (submitted && mCommandListBatchDepth == 0U) {
         FlushStagedDrawsLocked();
+        ++mSubmitEpoch;
     }
+    mTimingCaptureActive = prevTimingCapture;
     if (mRuntimeProfilingEnabled) {
         mRuntimeProfile.TotalNanoseconds +=
             RuntimeProfileElapsedNanoseconds(totalStart);
@@ -2229,11 +2433,15 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacketSource(
         mRuntimeProfile.PacketCopyNanoseconds +=
             RuntimeProfileElapsedNanoseconds(phaseStart);
     }
+    const bool prevTimingCapture = mTimingCaptureActive;
+    mTimingCaptureActive = true;
     const bool submitted = SubmitDrawLocked(
         mStagedDraws.back(), predecoded != nullptr, source.Registers, error);
     if (submitted && mCommandListBatchDepth == 0U) {
         FlushStagedDrawsLocked();
+        ++mSubmitEpoch;
     }
+    mTimingCaptureActive = prevTimingCapture;
     if (mRuntimeProfilingEnabled) {
         mRuntimeProfile.TotalNanoseconds +=
             RuntimeProfileElapsedNanoseconds(totalStart);
@@ -2269,6 +2477,7 @@ void Sm3dlNativePicaSubmissionQueue::EndCommandListBatch() {
             FlushPendingRenderTargetStampsLocked();
             FlushStagedDrawsLocked();
         }
+        ++mSubmitEpoch;
         gBatchLockedQueue = mPrevBatchLockedQueue;
         mPrevBatchLockedQueue = nullptr;
         mQueueMutex.unlock();
@@ -2697,6 +2906,10 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
             submission.State.Framebuffer.ColorPhysicalAddress = mNextDrawColorTarget;
         }
     }
+    if (submission.State.VertexInput.VertexCount == 0U) {
+        mStagedDraws.pop_back();
+        return true;
+    }
     if (mRuntimeProfilingEnabled) {
         mRuntimeProfile.DecodeNanoseconds +=
             RuntimeProfileElapsedNanoseconds(phaseStart);
@@ -2762,7 +2975,8 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         mLastKnownColorRenderTarget = colorTarget;
     }
     const auto& framebuffer = submission.State.Framebuffer;
-    if (mHasRawCopyProducers.load(std::memory_order_acquire)) [[unlikely]] {
+    if (mHasRawCopyProducers.load(std::memory_order_acquire) &&
+        submission.State.OutputMerger.ColorWriteMask != 0U) [[unlikely]] {
         const size_t colorBytes =
             size_t{framebuffer.Width} * framebuffer.Height *
             Fast::Renderer3ds::PicaColorFormatBytes(framebuffer.ColorFormat);

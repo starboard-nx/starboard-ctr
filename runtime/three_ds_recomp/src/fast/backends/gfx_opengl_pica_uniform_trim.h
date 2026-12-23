@@ -4,7 +4,7 @@
 // default; a file with "0" turns it off; desktop: SM3DL_GL_UNIFORM_TRIM).
 //
 // Each draw sends two std140 blocks to the uniform ring buffer: the vertex block
-// (1616 bytes: b, flip_viewport, i[4], f[96]) and the fragment block (6112 bytes,
+// (1616 bytes: b, flip_viewport, canonicalize_normquat, i[4], f[96]) and the fragment block (6112 bytes,
 // pica_uniform_layout.h). Many programs only read the start of the block (a
 // fragment shader without lighting or a parametric program stops at
 // texture_lod_bias, byte 1184). When the program is created, the final GLSL
@@ -59,9 +59,10 @@ namespace detail {
 
 constexpr size_t kVec4 = Sm3dl::kPicaPackedVec4Bytes;
 
-inline constexpr std::array<Member, 4> kVertexMembers{{
+inline constexpr std::array<Member, 5> kVertexMembers{{
     {"b", Sm3dl::kPicaPackedVertexBooleanMaskOffset, 4U, 0U},
     {"flip_viewport", Sm3dl::kPicaPackedVertexFlipViewportOffset, 4U, 0U},
+    {"canonicalize_normquat", Sm3dl::kPicaPackedVertexCanonicalizeNormquatOffset, 4U, 0U},
     {"i", Sm3dl::kPicaPackedVertexIntegerOffset, kVec4, 4U},
     {"f", Sm3dl::kPicaPackedVertexFloatOffset, kVec4, 96U},
 }};

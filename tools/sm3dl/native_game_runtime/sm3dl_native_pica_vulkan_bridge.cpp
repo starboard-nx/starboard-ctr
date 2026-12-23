@@ -1,6 +1,7 @@
 #include <cstdlib>
 #include "sm3dl_native_pica_vulkan_bridge.h"
 #include "starboard_runtime_toggles.h"
+#include "starboard_title_identity.h"
 #include "sm3dl_native_vertex_binaries.h"
 
 #include "fast/backends/pica_ab_cycle.h"
@@ -48,6 +49,11 @@ static_assert(offsetof(Sm3dlPicaVertexUniformState, BooleanMask) ==
               Fast::Sm3dl::kPicaPackedVertexBooleanMaskOffset);
 static_assert(offsetof(Sm3dlPicaVertexUniformState, FlipViewport) ==
               Fast::Sm3dl::kPicaPackedVertexFlipViewportOffset);
+static_assert(offsetof(Sm3dlPicaVertexUniformState, CanonicalizeNormquat) ==
+              Fast::Sm3dl::kPicaPackedVertexCanonicalizeNormquatOffset);
+static_assert(offsetof(Sm3dlPicaVertexUniformState, PaddingZero) ==
+              Fast::Sm3dl::kPicaPackedVertexCanonicalizeNormquatOffset +
+                  sizeof(int32_t));
 static_assert(offsetof(Sm3dlPicaVertexUniformState, Integers) ==
               Fast::Sm3dl::kPicaPackedVertexIntegerOffset);
 static_assert(offsetof(Sm3dlPicaVertexUniformState, Floats) ==
@@ -112,7 +118,7 @@ static_assert(offsetof(Sm3dlPicaFragmentUniformState, FragmentControl) -
 
 void PackVertexUniformsInto(
     const Sm3dlPicaVertexUniformState& uniforms, bool flipViewport,
-    uint8_t* bytes) {
+    bool canonicalizeNormquat, uint8_t* bytes) {
     std::memcpy(bytes +
                     Fast::Sm3dl::kPicaPackedVertexBooleanMaskOffset,
                 &uniforms.BooleanMask,
@@ -121,8 +127,15 @@ void PackVertexUniformsInto(
     std::memcpy(bytes +
                     Fast::Sm3dl::kPicaPackedVertexFlipViewportOffset,
                 &flip, sizeof(flip));
-    const uint64_t paddingZero = 0U;
-    std::memcpy(bytes + 8U, &paddingZero, sizeof(paddingZero));
+    const int32_t canon = canonicalizeNormquat ? 1 : 0;
+    std::memcpy(bytes +
+                    Fast::Sm3dl::kPicaPackedVertexCanonicalizeNormquatOffset,
+                &canon, sizeof(canon));
+    const uint32_t paddingZero = 0U;
+    std::memcpy(bytes +
+                    Fast::Sm3dl::kPicaPackedVertexCanonicalizeNormquatOffset +
+                    sizeof(canon),
+                &paddingZero, sizeof(paddingZero));
     std::memcpy(bytes + Fast::Sm3dl::kPicaPackedVertexIntegerOffset,
                 uniforms.Integers.data(),
                 sizeof(uniforms.Integers));
@@ -457,8 +470,14 @@ bool WithSm3dlPicaVulkanDrawView(
     }
     PackedUniformScratch& scratch = useTls ? tlsScratch : *fallbackScratch;
     const int32_t flip = plan.State.Framebuffer.Flipped ? 1 : 0;
+    const bool canonicalizeNormquat =
+        ShouldCanonicalizePicaVertexNormalQuaternion(
+            StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion,
+            plan.FragmentFeatures, fragmentUniformState);
+    const int32_t canon = canonicalizeNormquat ? 1 : 0;
     std::span<const uint8_t> vertexUniforms;
     if (vertexUniformState.FlipViewport == flip &&
+        vertexUniformState.CanonicalizeNormquat == canon &&
         vertexUniformState.PaddingZero == 0U) {
         vertexUniforms = std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(&vertexUniformState),
@@ -466,7 +485,8 @@ bool WithSm3dlPicaVulkanDrawView(
     } else {
         uint8_t* vertexPtr = scratch.Vertex.data();
         PackVertexUniformsInto(vertexUniformState,
-                               plan.State.Framebuffer.Flipped, vertexPtr);
+                               plan.State.Framebuffer.Flipped,
+                               canonicalizeNormquat, vertexPtr);
         vertexUniforms = std::span<const uint8_t>(
             vertexPtr, Fast::Sm3dl::kPicaPackedVertexUniformSize);
     }
@@ -782,6 +802,7 @@ bool WithSm3dlPicaVulkanDrawView(
     draw.VertexShaderKey = plan.VertexShader.StateKey;
     draw.VertexShaderSource = plan.ResolvedVertexShaderSource();
     draw.VertexShaderSourceIdentity = plan.VertexShader.SourceIdentity;
+    draw.FallbackVertexShaderSource = plan.ResolvedFallbackVertexShaderSource();
     if (!minimalView) {
         // Immutable title-owned family: the backend selects the effective program
         // after applying typed instrumentation, never by a scene/material identity.

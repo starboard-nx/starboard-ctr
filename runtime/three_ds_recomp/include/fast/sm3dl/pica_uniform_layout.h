@@ -10,6 +10,8 @@ inline constexpr std::size_t kPicaPackedVec4Bytes = 4U * sizeof(float);
 inline constexpr std::size_t kPicaPackedVertexBooleanMaskOffset = 0U;
 inline constexpr std::size_t kPicaPackedVertexFlipViewportOffset =
     sizeof(std::uint32_t);
+inline constexpr std::size_t kPicaPackedVertexCanonicalizeNormquatOffset =
+    kPicaPackedVertexFlipViewportOffset + sizeof(std::int32_t);
 inline constexpr std::size_t kPicaPackedVertexIntegerOffset = 16U;
 inline constexpr std::size_t kPicaPackedVertexFloatOffset =
     kPicaPackedVertexIntegerOffset + 4U * kPicaPackedVec4Bytes;
@@ -76,6 +78,7 @@ inline constexpr std::size_t kPicaPackedFragmentControlOffset = kPicaPackedFragm
 inline constexpr std::size_t kPicaPackedFragmentProcTexOffset = kPicaPackedFragmentControlOffset + 16U;
 inline constexpr std::size_t kPicaPackedFragmentUniformSize = kPicaPackedFragmentProcTexOffset + 3616U;
 
+static_assert(kPicaPackedVertexCanonicalizeNormquatOffset == 8U);
 static_assert(kPicaPackedVertexFloatOffset == 80U);
 static_assert(kPicaPackedFragmentFogColorOffset == 128U);
 static_assert(kPicaPackedFragmentFogLutOffset == 144U);

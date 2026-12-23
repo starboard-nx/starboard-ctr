@@ -232,6 +232,8 @@ class PicaTargets {
                      std::string* error);
     bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaRawCopyTargets& targets,
                         PicaRawCopy::RawCopyPlan&& plan, std::string* error);
+    bool ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId, uint64_t afterDrawSubmissionId,
+                          uint32_t physicalAddress, std::span<uint8_t> bytes, std::string* error);
     DkResHandle ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
                                    bool* targetRebound);
     [[nodiscard]] bool MayHaveColorAddress(uint32_t colorAddress) const noexcept {
@@ -261,6 +263,7 @@ class PicaTargets {
         DkImageView View{};
         uint32_t ImageSlot = PicaResources::kMaxImages;
         PicaRawCopy::CopySurfaceMeta Meta;
+        std::vector<uint8_t> MaterializedNativeBytes;
     };
     struct PicaDerivedCopy {
         PicaResources::ImageSlabBlock Allocation;

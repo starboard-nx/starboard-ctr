@@ -195,6 +195,69 @@ struct PicaOutputMergerPlan {
     return plan;
 }
 
+// ---- synthetic glyph outline (lifted lower-screen captions) -----------------
+
+struct PicaGlyphOutlinePlan {
+    bool Active = false;
+    float ReachPixels = 0.0F;
+    // Two-tier opacity weights: outer 16-tap halo scaled by OuterToInnerRatio
+    // before gathering the inner 8-tap core via Max blend, then scaled by
+    // InnerWeight before darkening target RGB by (1 - dstAlpha). This achieves
+    // max(OuterWeight * outerAlpha, InnerWeight * innerAlpha) on Maxwell/Vulkan
+    // hardware where Max blend ignores ConstAlpha blend factors.
+    float OuterWeight = 0.0F;
+    float InnerWeight = 0.0F;
+    float OuterToInnerRatio = 0.0F;
+};
+
+[[nodiscard]] constexpr float PicaBlendConstantFadeFactor(
+    const Renderer3ds::NativeBlendState& blend) noexcept {
+    using F = Renderer3ds::NativeBlendFactor;
+    switch (blend.SourceRgb) {
+        case F::ConstantAlpha:
+            return std::clamp(blend.ConstantColor[3], 0.0F, 1.0F);
+        case F::OneMinusConstantAlpha:
+            return std::clamp(1.0F - blend.ConstantColor[3], 0.0F, 1.0F);
+        case F::ConstantColor:
+            return std::clamp(
+                std::max(blend.ConstantColor[0],
+                         std::max(blend.ConstantColor[1], blend.ConstantColor[2])),
+                0.0F, 1.0F);
+        case F::OneMinusConstantColor:
+            return std::clamp(
+                1.0F - std::min(blend.ConstantColor[0],
+                                std::min(blend.ConstantColor[1], blend.ConstantColor[2])),
+                0.0F, 1.0F);
+        default:
+            return 1.0F;
+    }
+}
+
+[[nodiscard]] constexpr PicaGlyphOutlinePlan PlanPicaGlyphOutline(
+    float glyphOutlineGuestPixels, float targetScale,
+    const PicaOutputMergerPlan& merger,
+    const Renderer3ds::NativeBlendState& blend, bool depthOnly) noexcept {
+    PicaGlyphOutlinePlan plan;
+    if (!(glyphOutlineGuestPixels > 0.0F) || !merger.BlendEnable ||
+        merger.ColorMask == 0U || depthOnly) {
+        return plan;
+    }
+    constexpr float kBaseOuterWeight = 0.48F;
+    constexpr float kBaseInnerWeight = 0.88F;
+    const float constFade = PicaBlendConstantFadeFactor(blend);
+    const float outerWeight = kBaseOuterWeight * constFade;
+    const float innerWeight = kBaseInnerWeight * constFade;
+    if (innerWeight <= 0.005F) {
+        return plan;
+    }
+    plan.Active = true;
+    plan.ReachPixels = std::max(1.0F, glyphOutlineGuestPixels * targetScale);
+    plan.OuterWeight = outerWeight;
+    plan.InnerWeight = innerWeight;
+    plan.OuterToInnerRatio = outerWeight / innerWeight;
+    return plan;
+}
+
 // ---- cull -----------------------------------------------------------------
 
 struct PicaCullPlan {

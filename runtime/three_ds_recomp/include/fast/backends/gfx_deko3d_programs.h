@@ -147,4 +147,75 @@ template <typename T> class PicaStageCache {
     uint64_t mResolutions = 0;
 };
 
+template <typename T> struct PicaPendingStage {
+    uint64_t Key = 0;
+    size_t UsedUniformBytes = static_cast<size_t>(-1);
+    const T* FallbackShader = nullptr;
+    size_t FallbackUsedUniformBytes = static_cast<size_t>(-1);
+};
+
+// Resolves a stage through `cache` and `pendingStages`, returning a ready
+// FallbackShader immediately (never blocking, never skipping draws) while the
+// primary stage compiles asynchronously in the background, and hot-swapping to
+// the primary shader as soon as it completes.
+template <typename T, typename PendingMap, typename PollPending, typename ResolveFresh>
+PicaStageEntry<T> ResolvePicaStageWithFallback(
+    PicaStageCache<T>& cache, PendingMap& pendingStages,
+    const Renderer3ds::PicaShaderSourceIdentity& identity,
+    bool block, uint64_t waitLimitNs,
+    PollPending&& pollPending, ResolveFresh&& resolveFresh) {
+    if (!pendingStages.empty()) {
+        if (const auto pending = pendingStages.find(identity); pending != pendingStages.end()) {
+            const bool hasFallback = pending->second.FallbackShader != nullptr;
+            bool failed = false;
+            const T* shader = pollPending(
+                pending->second.Key,
+                hasFallback ? false : block,
+                hasFallback ? uint64_t{0U} : waitLimitNs,
+                &failed);
+            if (shader == nullptr && !failed) {
+                if (hasFallback) {
+                    return {pending->second.FallbackShader, pending->second.FallbackUsedUniformBytes, true};
+                }
+                return {nullptr, pending->second.UsedUniformBytes, true};
+            }
+            const T* resolved = shader != nullptr ? shader : pending->second.FallbackShader;
+            const size_t usedBytes = shader != nullptr
+                                         ? pending->second.UsedUniformBytes
+                                         : pending->second.FallbackUsedUniformBytes;
+            const PicaStageEntry<T> entry{resolved, usedBytes, false};
+            cache.Insert(identity, entry);
+            pendingStages.erase(pending);
+            return entry;
+        }
+    }
+    return cache.GetEntry(identity, [&]() -> PicaStageEntry<T> {
+        PicaPendingStage<T> pendingInfo{};
+        const PicaStageEntry<T> entry = resolveFresh(pendingInfo);
+        if (entry.Pending && pendingInfo.Key != 0U) {
+            pendingStages.insert_or_assign(identity, pendingInfo);
+        }
+        return entry;
+    });
+}
+
+template <typename T, typename PendingMap, typename TakeCompiledFn>
+void DrainPendingPicaStages(PicaStageCache<T>& cache, PendingMap& pendingStages,
+                            TakeCompiledFn&& takeCompiled) {
+    for (auto it = pendingStages.begin(); it != pendingStages.end();) {
+        bool failed = false;
+        const T* shader = takeCompiled(it->second.Key, &failed);
+        if (shader != nullptr || failed) {
+            const T* resolved = shader != nullptr ? shader : it->second.FallbackShader;
+            const size_t usedBytes = shader != nullptr
+                                         ? it->second.UsedUniformBytes
+                                         : it->second.FallbackUsedUniformBytes;
+            cache.Insert(it->first, {resolved, usedBytes, false});
+            it = pendingStages.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 } // namespace Fast::Deko3d

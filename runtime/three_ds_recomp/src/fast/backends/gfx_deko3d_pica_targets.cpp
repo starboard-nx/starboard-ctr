@@ -4,6 +4,7 @@
 #include "gfx_deko3d_pica_targets.h"
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/pica_ab_cycle.h"
+#include "fast/renderer3ds/pica_framebuffer_encode.h"
 
 #include "fast/backends/gl_pica_dynamic_scale.h"
 #include "fast/sm3dl/scene_presentation_policy.h"
@@ -1074,6 +1075,85 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
                 transfer.InputPhysicalAddress, transfer.OutputPhysicalAddress, targets.DestinationUpdates.size(),
                 targets.RetiredTargets.size());
         }
+    }
+    return true;
+}
+
+bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId,
+                                   uint64_t afterDrawSubmissionId, uint32_t physicalAddress,
+                                   std::span<uint8_t> bytes, std::string* error) {
+    if (bytes.empty()) {
+        return true;
+    }
+    const PicaRawCopy::ProducerKey key{renderTargetNamespace, completionId, afterDrawSubmissionId};
+    const auto identity = PicaRawCopy::FindCopyProducerIdentity(mCopyProducers, mCopySurfaces, key);
+    if (!identity.has_value()) {
+        if (error != nullptr) {
+            *error = "raw PICA copy surface not found for readback";
+        }
+        return false;
+    }
+    auto& surface = mCopySurfaces.at(*identity);
+    surface.Meta.LastUsedFrame = mFrame;
+    if (surface.MaterializedNativeBytes.empty()) {
+        const auto& meta = surface.Meta;
+        if (meta.SourceWidth == 0U || meta.SourceHeight == 0U || meta.ImageWidth == 0U || meta.ImageHeight == 0U) {
+            if (error != nullptr) {
+                *error = "raw PICA copy surface has zero extent";
+            }
+            return false;
+        }
+        // Downscale and decompress on the GPU 2D engine to native SourceWidth x SourceHeight
+        // with FlipY so rows match attachment order expected by EncodePicaFramebuffer.
+        const DkImageLayout scratchLayout =
+            MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, DkImageFlags_Usage2DEngine,
+                       meta.SourceWidth, meta.SourceHeight);
+        const uint64_t scratchBytes = dkImageLayoutGetSize(&scratchLayout);
+        const uint32_t scratchAlign = dkImageLayoutGetAlignment(&scratchLayout);
+        if (scratchBytes > 0x7FFFFFFFULL) {
+            if (error != nullptr) {
+                *error = "raw PICA copy readback scratch exceeds slab limit";
+            }
+            return false;
+        }
+        const auto scratchAlloc =
+            mResources->AllocateImageBlock(static_cast<uint32_t>(scratchBytes), scratchAlign, "raw copy readback");
+        if (!scratchAlloc.Valid()) {
+            ++mStats.Failures;
+            if (error != nullptr) {
+                *error = "deko3d raw copy readback scratch memory";
+            }
+            return false;
+        }
+        DkImage scratchImage{};
+        DkImageView scratchView{};
+        dkImageInitialize(&scratchImage, &scratchLayout, scratchAlloc.Memory, scratchAlloc.Offset());
+        dkImageViewDefaults(&scratchView, &scratchImage);
+
+        DkCmdBuf cmd = mDevice->Cmd();
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+        const DkImageRect srcRect = {0U, 0U, 0U, meta.ImageWidth, meta.ImageHeight, 1U};
+        const DkImageRect dstRect = {0U, 0U, 0U, meta.SourceWidth, meta.SourceHeight, 1U};
+        dkCmdBufBlitImage(cmd, &surface.View, &srcRect, &scratchView, &dstRect,
+                          DkBlitFlag_FlipY | DkBlitFlag_FilterLinear, 0);
+        std::vector<uint8_t> rgba;
+        const bool readOk = mDevice->ReadImageRgba8(scratchView, meta.SourceWidth, meta.SourceHeight, rgba);
+        mRetired.push_back({scratchAlloc, PicaResources::kMaxImages, mFrame});
+        if (!readOk) {
+            if (error != nullptr) {
+                *error = "deko3d raw copy GPU->CPU image readback failed";
+            }
+            return false;
+        }
+        surface.MaterializedNativeBytes = Fast::Renderer3ds::EncodePicaFramebuffer(
+            rgba, meta.SourceWidth, meta.SourceHeight, meta.SourceWidth, meta.SourceHeight, meta.SourceFormat);
+    }
+    if (!PicaRawCopy::ReadMaterializedCopySpanBytes(surface.Meta, surface.MaterializedNativeBytes,
+                                                    physicalAddress, bytes)) {
+        if (error != nullptr) {
+            *error = "raw PICA copy readback address outside producer spans";
+        }
+        return false;
     }
     return true;
 }

@@ -524,6 +524,92 @@ const DkShader* ShaderStore::Find(ShaderStage stage, std::string_view text, bool
     return FindKey(stage, key, text, block, pending, waitLimitNs);
 }
 
+const DkShader* ShaderStore::FindReadyKey(ShaderStage stage, uint64_t key) {
+    if (key == 0U) {
+        return nullptr;
+    }
+    if (const auto found = mLoaded.find(key); found != mLoaded.end()) {
+        return found->second.get();
+    }
+    ShaderStage packedStage = stage;
+    auto dksh = mPack.Find(key, &packedStage);
+    if (dksh.empty() && !mPackOtherTried &&
+        (PicaAbCycle::gState.MenuTouched.load(std::memory_order_relaxed) & PicaAbCycle::kShader) != 0U) {
+        mPackOtherTried = true;
+        const std::string otherPath = mFastConfigured ? ExactPackPath() : FastPackPath();
+        LoadPack(otherPath.c_str(), mPackOther);
+        Log("shaders: settings menu, second pack %s with %zu stages", otherPath.c_str(), mPackOther.Count());
+    }
+    if (dksh.empty() && mPackOther.Count() != 0U) {
+        dksh = mPackOther.Find(key, &packedStage);
+    }
+    if (!dksh.empty() && packedStage == stage) {
+        return Load(key, dksh);
+    }
+    if (mCompileEnabled && mCachedKeys.count(key) != 0U) {
+        std::vector<uint8_t> cached;
+        if (!gCompiledRamCache.Take(key, cached)) {
+            cached = ReadWholeFile(CompiledPath(key));
+        }
+        if (const DkShader* shader = cached.empty() ? nullptr : Load(key, cached); shader != nullptr) {
+            ++mStats.CachedLoads;
+            return shader;
+        }
+        mCachedKeys.erase(key);
+    }
+    return nullptr;
+}
+
+const DkShader* ShaderStore::FindWithFallback(ShaderStage stage, std::string_view text, uint64_t fallbackKey,
+                                              bool block, bool* pending, uint64_t* keyOut, uint64_t waitLimitNs,
+                                              bool* usedFallbackOut) {
+    if (pending != nullptr) *pending = false;
+    if (usedFallbackOut != nullptr) *usedFallbackOut = false;
+    const uint64_t key = ShaderTextKey(stage, text);
+    if (keyOut != nullptr) *keyOut = key;
+    if (const DkShader* primary = FindReadyKey(stage, key); primary != nullptr) {
+        return primary;
+    }
+    if (fallbackKey != 0U && fallbackKey != key) {
+        if (const DkShader* fallback = FindReadyKey(stage, fallbackKey); fallback != nullptr) {
+            if (mCompileEnabled && !text.empty()) {
+                std::vector<uint8_t> doneDksh;
+                bool compileFailed = false;
+                {
+                    std::lock_guard lock(mJobMutex);
+                    if (const auto done = mCompiledDone.find(key); done != mCompiledDone.end()) {
+                        doneDksh = std::move(done->second);
+                        mCompiledDone.erase(done);
+                        mQueued.erase(key);
+                    } else if (mCompileFailed.count(key) != 0U) {
+                        compileFailed = true;
+                    } else if (mQueued.insert(key).second) {
+                        mJobs.push_back({stage, key, std::string(text), false, stage == ShaderStage::Vertex});
+                        mJobReady.notify_one();
+                    }
+                }
+                if (!doneDksh.empty()) {
+                    if (const DkShader* compiled = Load(key, doneDksh); compiled != nullptr) {
+                        mCachedKeys.insert(key);
+                        return compiled;
+                    }
+                }
+                if (usedFallbackOut != nullptr) *usedFallbackOut = true;
+                if (compileFailed) {
+                    RecordMissing(stage, key, text);
+                    return fallback;
+                }
+                if (pending != nullptr) *pending = true;
+                return fallback;
+            }
+            RecordMissing(stage, key, text);
+            if (usedFallbackOut != nullptr) *usedFallbackOut = true;
+            return fallback;
+        }
+    }
+    return FindKey(stage, key, text, block, pending, waitLimitNs);
+}
+
 const DkShader* ShaderStore::FindKey(ShaderStage stage, uint64_t key, std::string_view textForRecord, bool block,
                                      bool* pending, uint64_t waitLimitNs) {
     if (pending != nullptr) *pending = false;

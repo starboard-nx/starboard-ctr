@@ -2114,4 +2114,113 @@ TEST_F(Sm3dlAzaharTexturePackTest, AlphaOnlyCompactToleratesFringeAndChromaJitte
     EXPECT_EQ(ResolveSwitchTexturePackWorkerPriority(false), 0x3B);
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmSyncWaitGatingAndManifestUnionPersistence) {
+    using namespace Sm3dl::Renderer;
+
+    const auto packDir = Root / "prewarm_union_pack";
+    const auto manifestPath = Root / "pack_boot_prewarm.txt";
+    std::filesystem::create_directories(packDir);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    const std::vector<uint8_t> nativeA(16U * 16U * 4U, 0x41U);
+    const std::vector<uint8_t> nativeB(16U * 16U * 4U, 0x42U);
+    const std::vector<uint8_t> nativeC(16U * 16U * 4U, 0x43U);
+    const uint64_t hashA = AzaharCityHash64(nativeA);
+    const uint64_t hashB = AzaharCityHash64(nativeB);
+    const uint64_t hashC = AzaharCityHash64(nativeC);
+    const std::vector<uint8_t> hdRgba(32U * 32U * 4U, 0xEEU);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashA, 0U, 0U), 32U, 32U, hdRgba);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashB, 0U, 0U), 32U, 32U, hdRgba);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashC, 0U, 0U), 32U, 32U, hdRgba);
+
+    // Session 1: observe hashA (e.g. intro mural) during PreferSyncUiPackDecode,
+    // then transition to gameplay to flush the boot-prewarm manifest.
+    {
+        AzaharTexturePackRuntime rt1;
+        rt1.SetBootPrewarmSeeds({{AzaharBootPrewarmSeed{hashC, true, 16U, 16U, 0U}}});
+        EXPECT_TRUE(rt1.IsBootPrewarmHash(hashC));
+        EXPECT_FALSE(rt1.IsBootPrewarmHash(hashA));
+        EXPECT_FALSE(rt1.IsBootPrewarmHash(hashB));
+        rt1.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = manifestPath,
+        });
+        rt1.WaitForPendingLoads();
+        rt1.SetPreferSyncUiPackDecode(true);
+        // Seeded hashC must resolve Ready under SyncWaitBootPrewarmOnly=true.
+        const auto resC = rt1.ResolveOrQueue({
+            .Width = 16U,
+            .Height = 16U,
+            .NativeFormat = 0U,
+            .MipLevel = 0U,
+            .NativeBytes = nativeC,
+            .PrioritizeFront = true,
+            .SyncWaitMs = 500U,
+            .SyncWaitBootPrewarmOnly = true,
+        });
+        EXPECT_EQ(resC.State, AzaharTextureResolveState::Ready);
+        // Observe hashA (unseeded on boot 1) with normal UI sync wait.
+        const auto resA = rt1.ResolveOrQueue({
+            .Width = 16U,
+            .Height = 16U,
+            .NativeFormat = 0U,
+            .MipLevel = 0U,
+            .NativeBytes = nativeA,
+            .PrioritizeFront = true,
+            .SyncWaitMs = 500U,
+        });
+        EXPECT_EQ(resA.State, AzaharTextureResolveState::Ready);
+        rt1.SetPreferSyncUiPackDecode(false);
+        rt1.WaitForPendingLoads();
+    }
+    ASSERT_TRUE(std::filesystem::exists(manifestPath));
+
+    // Session 2: skip hashA (simulating skipped intro), observe only hashB.
+    // Manifest must still recognize hashA as boot-prewarmed AND persist the union {A, B}.
+    {
+        AzaharTexturePackRuntime rt2;
+        rt2.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = manifestPath,
+        });
+        rt2.WaitForPendingLoads();
+        EXPECT_TRUE(rt2.IsBootPrewarmHash(hashA));
+        EXPECT_FALSE(rt2.IsBootPrewarmHash(hashB));
+        rt2.SetPreferSyncUiPackDecode(true);
+        const auto resB = rt2.ResolveOrQueue({
+            .Width = 16U,
+            .Height = 16U,
+            .NativeFormat = 0U,
+            .MipLevel = 0U,
+            .NativeBytes = nativeB,
+            .PrioritizeFront = true,
+            .SyncWaitMs = 500U,
+        });
+        EXPECT_EQ(resB.State, AzaharTextureResolveState::Ready);
+        rt2.SetPreferSyncUiPackDecode(false);
+        rt2.WaitForPendingLoads();
+    }
+
+    // Session 3: both hashA (from session 1) and hashB (from session 2) are in the manifest.
+    {
+        AzaharTexturePackRuntime rt3;
+        rt3.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = manifestPath,
+        });
+        rt3.WaitForPendingLoads();
+        EXPECT_TRUE(rt3.IsBootPrewarmHash(hashA));
+        EXPECT_TRUE(rt3.IsBootPrewarmHash(hashB));
+    }
+}
+
 } // namespace

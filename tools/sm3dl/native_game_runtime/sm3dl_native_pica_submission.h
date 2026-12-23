@@ -202,6 +202,11 @@ class Sm3dlPicaPhysicalMemoryView {
                    ? NativeRangeWriteGeneration(guestAddress, size)
                    : std::nullopt;
     }
+    [[nodiscard]] bool ReadRangePageWriteGenerationsGuest(
+        uint32_t guestAddress, size_t size,
+        std::vector<uint64_t>& pageGenerations,
+        uint64_t& minGenerationOut,
+        uint64_t& maxGenerationOut) const;
     uint64_t GlobalWriteCertificate() const noexcept;
     uint64_t GlobalWriteCertificateAcquire() const noexcept;
     bool Read(uint32_t physicalAddress, std::span<uint8_t> output) const;
@@ -1152,6 +1157,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint32_t firstElement, size_t byteCount, size_t l1SetMask,
         Sm3dlPicaSmallVector<Sm3dlPicaResourceSnapshot, 5> &resources);
     void ResolveDeferredVertexCapturesLocked();
+    [[nodiscard]] bool IsDynamicVertexBaseLocked(uint32_t baseAddress) noexcept;
+    void RecordVertexBaseMutationLocked(uint32_t baseAddress);
     void InvalidateVertexSpanForRangeLocked(uint32_t baseAddress,
                                             uint32_t physicalAddress,
                                             size_t byteCount) noexcept;
@@ -1265,6 +1272,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool mLeanCapture = false;
     CaptureCounters mCounters;
     uint64_t mCountersTicks = 0;
+    bool mTimingCaptureActive = false;
     TexturePayloadTransform mTexturePayloadTransform;
     TextureSnapshotTransform mTextureSnapshotTransform;
     static constexpr size_t kSnapshotL1Sets = 256U;
@@ -1355,14 +1363,28 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     TextureSnapshotCacheMap mTextureSnapshotCache;
     GeometrySnapshotCacheMap mGeometrySnapshotCache;
     static constexpr size_t kVertexSpanMergeGapBytes = 4096U;
-    static constexpr size_t kMaxVertexSpanBytes = 2U << 20;
-    static constexpr size_t kMaxVertexSpanCacheBytes = 16U << 20;
-    static constexpr uint8_t kDynamicVertexBaseThreshold = 2U;
+    static constexpr size_t kMaxVertexSpanBytes = 6U << 20;
+    static constexpr size_t kMaxVertexSpanCacheBytes = 32U << 20;
+    static constexpr uint32_t kDynamicVertexBaseThreshold = 3U;
+    static constexpr uint64_t kDynamicVertexMutationWindowEpochs = 8U;
+    static constexpr uint64_t kDynamicVertexRecoveryEpochs = 16U;
+    static constexpr size_t kSeenStaticVertexBoundsLimit = 4096U;
+    struct DynamicVertexBaseState {
+        uint64_t LastMutationEpoch = 0U;
+        uint32_t RecentMutations = 0U;
+    };
+    struct SeenStaticVertexRange {
+        uint32_t MinAddress = 0U;
+        uint32_t MaxAddress = 0U;
+    };
     std::unordered_map<uint32_t, std::vector<VertexSpanEntry>> mVertexSpanCache;
-    std::unordered_map<uint32_t, uint8_t> mDynamicVertexBases;
+    std::unordered_map<uint32_t, DynamicVertexBaseState> mDynamicVertexBases;
+    std::unordered_map<uint32_t, SeenStaticVertexRange> mSeenStaticVertexBounds;
     std::vector<DeferredVertexCapture> mDeferredVertexCaptures;
+    std::vector<uint64_t> mSpanPageWriteGenerations;
     size_t mVertexSpanCacheBytes = 0U;
     uint64_t mVertexSpanSequence = 0U;
+    uint64_t mSubmitEpoch = 0U;
     GeometrySnapshotCacheMap::value_type* mGeometryLruHead = nullptr;
     GeometrySnapshotCacheMap::value_type* mGeometryLruTail = nullptr;
     bool mGeometryLruDirty = false;

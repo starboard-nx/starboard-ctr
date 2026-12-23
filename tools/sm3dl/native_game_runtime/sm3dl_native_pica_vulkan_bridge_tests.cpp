@@ -1,6 +1,7 @@
 #include "sm3dl_native_pica_vulkan_bridge.h"
 #include "sm3dl_native_pica_framebuffer_transfer.h"
 #include "sm3dl_native_pica_presentation_scheduler.h"
+#include "starboard_title_identity.h"
 
 #include "fast/sm3dl/pica_uniform_layout.h"
 #include "fast/renderer3ds/pica_texture_copy_pins.h"
@@ -1089,6 +1090,56 @@ int main() {
                 deferredScheduler.HasSnapshot(deferredCopy, 2U) &&
                 deferredScheduler.Stats().DuplicateDrawAttempts == 0U,
             "single-pass presentation must capture raw copy in ns 2 without duplicate PPF");
+
+    // Lazy CPU readback after CompleteDeferredDependencyWork:
+    // ViewUnexecutedRawCopyWork executes only the unexecuted prefix through the
+    // requested raw copy (with no duplicate PPF), and Present skips that prefix
+    // without executing any draw twice.
+    {
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler lazyScheduler;
+        RecordingBackend lazyBackend;
+        lazyScheduler.BeginPresentation(202U);
+        lazyScheduler.Capture(firstPlan);
+        auto lazyCopy = copy;
+        lazyCopy.CompletionId = 63U;
+        lazyCopy.AfterDrawSubmissionId = firstPlan.SubmissionId;
+        lazyCopy.SignalInterrupt = true;
+        lazyScheduler.Capture(lazyCopy);
+        lazyScheduler.CompleteDeferredDependencyWork();
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample lazyDep;
+        Require(lazyScheduler.ViewUnexecutedRawCopyWork(63U, lazyDep) &&
+                    lazyDep.Draws.size() == 1U &&
+                    lazyDep.DisplayTransfers.size() == 1U &&
+                    !lazyDep.DisplayTransfers[0].SignalInterrupt,
+                "ViewUnexecutedRawCopyWork exposes deferred raw copy prefix for lazy readback");
+        Require(lazyScheduler.Execute(lazyBackend, lazyDep, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::DependencyFlush,
+                    false, &error), error);
+        Require(!lazyScheduler.ViewUnexecutedRawCopyWork(63U, lazyDep) &&
+                    lazyBackend.GuestCopyCompletions == 0U &&
+                    lazyScheduler.HasSnapshot(lazyCopy, 2U),
+                "lazy dependency flush captures raw copy once without duplicate PPF");
+        lazyScheduler.Capture(secondPlan);
+        auto lazyTop = topTransfer;
+        lazyTop.CompletionId = 64U;
+        lazyScheduler.Capture(lazyTop);
+        auto lazyFrame = lazyScheduler.FinishFrame(lazyTop);
+        Require(lazyFrame &&
+                    lazyFrame->DependencyExecutedThroughDraw == firstPlan.SubmissionId &&
+                    lazyFrame->DependencyExecutedTransfers == 1U,
+                "FinishFrame records lazy dependency flush boundary");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample lazyPresent;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*lazyFrame, lazyPresent, true) &&
+                    lazyPresent.Draws.size() == 1U &&
+                    lazyPresent.Draws[0].BasePlan->SubmissionId == secondPlan.SubmissionId &&
+                    lazyPresent.DisplayTransfers.size() == 1U,
+                "Present after lazy readback executes only the suffix draws");
+        Require(lazyScheduler.Execute(lazyBackend, lazyPresent, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error), error);
+        Require(lazyScheduler.Stats().DuplicateDrawAttempts == 0U,
+                "Present after lazy readback must never re-execute prefix draws");
+    }
     {
         // The guest ran one frame ahead and issued a raw copy in that next
         // frame: its dependency flush executed both frames' work up to the
@@ -1832,6 +1883,165 @@ int main() {
                     !guardScheduler.HasSnapshot(guardBottom, 12U),
                 "lower transfer must not copy an un-cleared upper-only shared target into the lower display");
     }
+
+    // Bridge packing and zero-copy fast path for canonicalize_normquat (offset 8).
+    {
+        struct RestoreTitleIdentity {
+            StarboardCtr::TitleIdentity Saved = StarboardCtr::GetTitleIdentity();
+            ~RestoreTitleIdentity() { StarboardCtr::SetTitleIdentity(Saved); }
+        } restoreTitleIdentity;
+
+        struct CaptureVertexUniformBackend final : Sm3dl::Renderer::PicaRenderBackend {
+            std::vector<uint8_t> Vertex;
+            const uint8_t* VertexPtr = nullptr;
+            bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView& draw,
+                                std::string*) override {
+                VertexPtr = draw.VertexUniformBytes.data();
+                Vertex.assign(draw.VertexUniformBytes.begin(),
+                              draw.VertexUniformBytes.end());
+                return true;
+            }
+            bool ClearPicaRenderTarget(uint64_t, uint32_t, std::string*) override { return true; }
+            bool SubmitPicaMemoryFill(const Sm3dl::Renderer::PicaMemoryFillView&,
+                                      std::string*) override { return true; }
+            bool SubmitPicaDisplayTransfer(const Sm3dl::Renderer::PicaDisplayTransferView&,
+                                           std::string*) override { return true; }
+        } cap;
+
+        const auto readPackedCanon = [&]() -> int32_t {
+            int32_t val = -1;
+            std::memcpy(&val,
+                        cap.Vertex.data() +
+                            Fast::Sm3dl::kPicaPackedVertexCanonicalizeNormquatOffset,
+                        sizeof(val));
+            return val;
+        };
+        const auto readPackedPad = [&]() -> uint32_t {
+            uint32_t val = 0xDEADBEEFU;
+            std::memcpy(&val,
+                        cap.Vertex.data() +
+                            Fast::Sm3dl::kPicaPackedVertexCanonicalizeNormquatOffset +
+                            sizeof(int32_t),
+                        sizeof(val));
+            return val;
+        };
+
+        auto litPlan = firstPlan;
+        litPlan.State.Framebuffer.Flipped = true;
+        litPlan.VertexShader.Uniforms.FlipViewport = 1;
+        litPlan.VertexShader.Uniforms.CanonicalizeNormquat = 0;
+        litPlan.VertexShader.Uniforms.PaddingZero = 0U;
+        litPlan.FragmentFeatures.FragmentLightingEnabled = true;
+        litPlan.FragmentFeatures.FragmentLighting.SchemaVersion =
+            Sm3dl::Renderer::kPicaFragmentLightingLayoutSchemaVersion;
+        litPlan.FragmentFeatures.FragmentLighting.BumpMode =
+            Sm3dl::Renderer::PicaFragmentLightingBumpMode::None;
+        litPlan.FragmentFeatures.FragmentLighting.ActiveLightCount = 1U;
+        litPlan.FragmentFeatures.FragmentLighting.EnvironmentConfiguration = 0U;
+        litPlan.FragmentShader.Uniforms.ProgramRevision = 1U;
+        litPlan.FragmentShader.Uniforms.LightingProgram = {};
+        litPlan.FragmentShader.Uniforms.LightingProgram.Control = {1U, 0U, 0U, 0U};
+
+        // 1. Title flag OFF -> packed word is 0 even for lit non-bump non-tangent draw.
+        {
+            auto id = restoreTitleIdentity.Saved;
+            id.CanonicalizeVertexNormalQuaternion = false;
+            StarboardCtr::SetTitleIdentity(id);
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, litPlan, &error), error);
+            Require(readPackedCanon() == 0 && readPackedPad() == 0U,
+                    "title flag off must pack canonicalize_normquat=0");
+            Require(cap.VertexPtr == reinterpret_cast<const uint8_t*>(&litPlan.VertexShader.Uniforms),
+                    "title flag off with matching header must hit zero-copy path");
+        }
+
+        // 2. Title flag ON:
+        {
+            auto id = restoreTitleIdentity.Saved;
+            id.CanonicalizeVertexNormalQuaternion = true;
+            StarboardCtr::SetTitleIdentity(id);
+
+            // 2a. Lit non-bump non-tangent draw -> 1 (falls back to scratch when state had 0).
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, litPlan, &error), error);
+            Require(readPackedCanon() == 1 && readPackedPad() == 0U,
+                    "lit non-bump non-tangent draw must pack canonicalize_normquat=1");
+            Require(cap.VertexPtr != reinterpret_cast<const uint8_t*>(&litPlan.VertexShader.Uniforms),
+                    "mismatched CanonicalizeNormquat=0 vs canon=1 must pack into scratch");
+
+            // 2b. Pre-populated CanonicalizeNormquat=1 hits zero-copy fast path.
+            litPlan.VertexShader.Uniforms.CanonicalizeNormquat = 1;
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, litPlan, &error), error);
+            Require(readPackedCanon() == 1 && readPackedPad() == 0U,
+                    "zero-copy lit draw must expose canonicalize_normquat=1");
+            Require(cap.VertexPtr == reinterpret_cast<const uint8_t*>(&litPlan.VertexShader.Uniforms),
+                    "matching FlipViewport + CanonicalizeNormquat=1 must hit zero-copy fast path");
+
+            // 2c. Unlit draw -> 0.
+            auto unlitPlan = litPlan;
+            unlitPlan.FragmentFeatures.FragmentLightingEnabled = false;
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, unlitPlan, &error), error);
+            Require(readPackedCanon() == 0,
+                    "unlit draw must pack canonicalize_normquat=0");
+
+            // 2d. Bump-mapped draws (NormalMap=1 and TangentMap=2) -> 0.
+            auto bumpNormalPlan = litPlan;
+            bumpNormalPlan.FragmentShader.Uniforms.LightingProgram.Control[3] = (1U << 4U);
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, bumpNormalPlan, &error), error);
+            Require(readPackedCanon() == 0,
+                    "bumpMode=1 (NormalMap) must pack canonicalize_normquat=0");
+
+            auto bumpTangentPlan = litPlan;
+            bumpTangentPlan.FragmentShader.Uniforms.LightingProgram.Control[3] = (2U << 4U);
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, bumpTangentPlan, &error), error);
+            Require(readPackedCanon() == 0,
+                    "bumpMode=2 (TangentMap) must pack canonicalize_normquat=0");
+
+            auto bumpFeaturePlan = litPlan;
+            bumpFeaturePlan.FragmentFeatures.FragmentLighting.BumpMode =
+                Sm3dl::Renderer::PicaFragmentLightingBumpMode::NormalMap;
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, bumpFeaturePlan, &error), error);
+            Require(readPackedCanon() == 0,
+                    "FragmentFeatures BumpMode!=None must pack canonicalize_normquat=0");
+
+            // 2e. Anisotropic envConfig=8 with enabled CosinePhi (input 5) LUT -> 0.
+            auto anisoPlan = litPlan;
+            anisoPlan.FragmentShader.Uniforms.LightingProgram.Control = {1U, 8U, 0U, 0U};
+            anisoPlan.FragmentShader.Uniforms.LightingProgram.Luts[0] = {5.0F, 1.0F, 1.0F, 1.0F};
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, anisoPlan, &error), error);
+            Require(readPackedCanon() == 0,
+                    "envConfig=8 with enabled CosinePhi LUT must pack canonicalize_normquat=0");
+
+            // 2f. envConfig=8 where the CosinePhi LUT is disabled (Luts[0][3] == 0) -> 1.
+            anisoPlan.FragmentShader.Uniforms.LightingProgram.Luts[0] = {5.0F, 1.0F, 1.0F, 0.0F};
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, anisoPlan, &error), error);
+            Require(readPackedCanon() == 1,
+                    "envConfig=8 with disabled CosinePhi LUT must pack canonicalize_normquat=1");
+
+            // 2g. envConfig=8 with spot light (Lights[0][1] & 32) and spot LUT input 5 -> 0.
+            auto spotAnisoPlan = litPlan;
+            spotAnisoPlan.FragmentShader.Uniforms.LightingProgram.Control = {1U, 8U, 0U, 0U};
+            spotAnisoPlan.FragmentShader.Uniforms.LightingProgram.Lights[0] = {0U, 32U, 0U, 0U};
+            spotAnisoPlan.FragmentShader.Uniforms.LightingProgram.Luts[2] = {5.0F, 1.0F, 1.0F, 1.0F};
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, spotAnisoPlan, &error), error);
+            Require(readPackedCanon() == 0,
+                    "envConfig=8 with spot light CosinePhi LUT must pack canonicalize_normquat=0");
+
+            // 2h. Minimal-plan (ProgramRevision == kSm3dlPicaProgramUnusedRevision) fallback.
+            auto minimalLitPlan = litPlan;
+            minimalLitPlan.FragmentShader.Uniforms.ProgramRevision =
+                Sm3dlNativeGame::kSm3dlPicaProgramUnusedRevision;
+            minimalLitPlan.FragmentShader.Uniforms.LightingProgram.Control = {99U, 8U, 3U, (1U << 4U)}; // stale
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, minimalLitPlan, &error), error);
+            Require(readPackedCanon() == 1,
+                    "minimal-plan lit non-bump draw must ignore stale LightingProgram and pack 1");
+            minimalLitPlan.FragmentFeatures.FragmentLighting.EnvironmentConfiguration = 8U;
+            minimalLitPlan.FragmentFeatures.FragmentLighting.LutSamplers[0].Input =
+                Sm3dl::Renderer::PicaFragmentLightingLutInput::CosinePhi;
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, minimalLitPlan, &error), error);
+            Require(readPackedCanon() == 0,
+                    "minimal-plan envConfig=8 CosinePhi draw must conservatively pack 0");
+        }
+    }
+
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";
     return 0;
 }

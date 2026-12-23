@@ -915,7 +915,8 @@ void TestTransferAndScanout() {
   Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost defaults to off");
   Require(Fast::Deko3d::kLiveFrameSyncPackWaitBudgetMs == 0U, "live frames never block on texture-pack waits");
   Require(Fast::Deko3d::RemainingSyncPackWaitBudgetMs(0ULL) == Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs &&
-              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(3'500'000ULL) == 3U &&
+              Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs -
+                                                          2'500'000ULL) == 3U &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U,
           "cumulative per-frame sync pack wait budget decays monotonically to zero");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 2U, "normal pack resolves/frame is 2");
@@ -1787,10 +1788,10 @@ void TestDeko3dLatencyDefaults() {
           "pipelined display-release wait (>= 1.5 ms) with fast tail must not report gpu_late");
   Require(Deko3dIsEarlyTailLate(false, 2'000'000ULL, 9'000'000ULL),
           "abnormally slow scanout tail (>= 8 ms) after display-release wait must still report late");
-  Require(!Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 9'900'000ULL),
-          "light frame (< 11.5 ms total GPU busy) with normal tail must not false-trigger gpu_late");
-  Require(Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 13'000'000ULL),
-          "heavy frame (>= 11.5 ms total GPU busy) without display-release wait must report late");
+  Require(!Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 13'000'000ULL),
+          "light frame (< 14.0 ms total GPU busy) with normal tail must not false-trigger gpu_late");
+  Require(Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 14'500'000ULL),
+          "heavy frame (>= 14.0 ms total GPU busy) without display-release wait must report late");
 
   Require(ResolveDeko3dAlphaZeroDrop(false, ""),
           "alpha zero drop must default on");
@@ -1806,6 +1807,7 @@ void TestIs2dUiOrArtworkDrawPlan() {
   using namespace Fast::Deko3d;
   using Domain = Fast::Renderer3ds::PicaCompositionDomain;
   using Layer = Fast::Renderer3ds::PicaCompositionLayer;
+  using Compare = Fast::Renderer3ds::PicaCompareFunction;
 
   auto makeDraw = []() {
     Fast::Renderer3ds::PicaDrawView draw{};
@@ -1822,24 +1824,33 @@ void TestIs2dUiOrArtworkDrawPlan() {
     d.WidescreenPlacement = 2U;
     d.DepthTestEnabled = true;
     d.DepthWriteEnabled = true;
+    d.DepthCompare = Compare::LessOrEqual;
     Require(IsPica2dUiOrArtworkDrawPlan(d), "placement 2 with depth enabled is 2D UI");
   }
 
-  // WidescreenPlacement == 1: 3D world draws have depth test or write enabled
-  // and must classify as 3D (false), while depthless 2D text/logos/fades with
-  // placement 1 remain 2D (true).
+  // WidescreenPlacement == 1: 3D world draws have an effective depth compare
+  // (DepthTestEnabled && DepthCompare != Always) and must classify as 3D
+  // (false), while depthless 2D layouts including 0x1F40 folded writes
+  // (DepthTestEnabled=true, DepthWriteEnabled=true, DepthCompare=Always)
+  // classify as 2D UI/artwork (true).
   {
     auto d = makeDraw();
     d.WidescreenPlacement = 1U;
     d.DepthTestEnabled = true;
     d.DepthWriteEnabled = true;
+    d.DepthCompare = Compare::LessOrEqual;
     Require(!IsPica2dUiOrArtworkDrawPlan(d),
-            "placement 1 with DepthTestEnabled and DepthWriteEnabled is 3D");
+            "placement 1 with effective DepthTestEnabled and DepthWriteEnabled is 3D");
+    Require(IsPica3dWorldDrawForFxaa(d, false, false),
+            "placement 1 real 3D draw triggers FXAA Saw3dDrawSinceClear");
+    Require(!IsPica3dWorldDrawForFxaa(d, false, true),
+            "wipe-capture copy reference never triggers FXAA Saw3dDrawSinceClear");
+
     d.DepthWriteEnabled = false;
     Require(!IsPica2dUiOrArtworkDrawPlan(d),
-            "placement 1 with DepthTestEnabled only is 3D");
+            "placement 1 with effective DepthTestEnabled only is 3D");
     // Even if c4-c7 carries an affine 4x4 modelview matrix (w-row 0,0,0,1),
-    // placement 1 with depth test enabled must still classify as 3D.
+    // placement 1 with effective depth test enabled must still classify as 3D.
     std::array<uint8_t, Fast::Sm3dl::kPicaPackedVertexFloatOffset + 8U * Fast::Sm3dl::kPicaPackedVec4Bytes> vtxUbo{};
     const std::array<float, 16> affineRows = {
         1.0F, 0.0F, 0.0F, 0.0F,
@@ -1851,12 +1862,23 @@ void TestIs2dUiOrArtworkDrawPlan() {
                 affineRows.data(), sizeof(affineRows));
     d.VertexUniformBytes = vtxUbo;
     Require(!IsPica2dUiOrArtworkDrawPlan(d),
-            "placement 1 with DepthTestEnabled stays 3D even with affine c4-c7");
+            "placement 1 with effective DepthTestEnabled stays 3D even with affine c4-c7");
+
+    // PICA 0x1F40 layout draws (requestedDepthTest=false, requestedDepthWrite=true)
+    // decode as DepthTestEnabled=true, DepthWriteEnabled=true, DepthCompare=Always.
+    d.DepthTestEnabled = true;
+    d.DepthWriteEnabled = true;
+    d.DepthCompare = Compare::Always;
+    Require(IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 1 with DepthTestEnabled=true, DepthWriteEnabled=true, DepthCompare=Always is 2D UI");
+    Require(!IsPica3dWorldDrawForFxaa(d, true, false) && !IsPica3dWorldDrawForFxaa(d, false, false),
+            "DepthCompare=Always layout draw never triggers FXAA Saw3dDrawSinceClear");
 
     d.DepthTestEnabled = false;
     d.DepthWriteEnabled = true;
-    Require(!IsPica2dUiOrArtworkDrawPlan(d),
-            "placement 1 with DepthWriteEnabled only is 3D");
+    d.DepthCompare = Compare::Less;
+    Require(IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 1 with DepthTestEnabled=false has no effective depth test and is 2D UI");
 
     d.DepthTestEnabled = false;
     d.DepthWriteEnabled = false;
@@ -1870,9 +1892,12 @@ void TestIs2dUiOrArtworkDrawPlan() {
     d.Composition.Layer = Layer::OpaqueWorld;
     d.WidescreenPlacement = 2U;
     Require(!IsPica2dUiOrArtworkDrawPlan(d), "explicit OpaqueWorld layer is never 2D UI");
+    Require(IsPica3dWorldDrawForFxaa(d, false, false), "explicit OpaqueWorld layer triggers FXAA");
+    Require(!IsPica3dWorldDrawForFxaa(d, false, true), "copy reference suppresses explicit layer FXAA");
 
     d.Composition.Layer = Layer::Ui;
     d.DepthTestEnabled = true;
+    d.DepthCompare = Compare::Less;
     Require(IsPica2dUiOrArtworkDrawPlan(d), "explicit Ui layer is always 2D UI");
 
     auto small = makeDraw();
@@ -1888,7 +1913,11 @@ void TestIs2dUiOrArtworkDrawPlan() {
     d.WidescreenPlacement = 0U;
     d.DepthTestEnabled = true;
     d.DepthWriteEnabled = true;
-    Require(!IsPica2dUiOrArtworkDrawPlan(d), "placement 0 with depth enabled and no ortho is 3D");
+    d.DepthCompare = Compare::Less;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d), "placement 0 with effective depth test and no ortho is 3D");
+    d.DepthCompare = Compare::Always;
+    Require(IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 0 with 0x1F40 DepthCompare=Always and no stencil is 2D UI");
     d.DepthTestEnabled = false;
     d.DepthWriteEnabled = false;
     d.Stencil.Enabled = true;
@@ -2142,7 +2171,170 @@ void TestSlabDirtyTracker() {
           "end-of-slab dirty range flushes without overflow");
 }
 
+void TestStageFallbackWhilePrimaryCompiles() {
+  using namespace Fast::Deko3d;
+  using Fast::Renderer3ds::PicaShaderSourceIdentity;
+
+  int fallbackShader = 6;
+  int primaryShader = 7;
+  constexpr uint64_t kPrimaryKey = 0x7777777777777777ULL;
+  constexpr size_t kFallbackBytes = 320U;
+  constexpr size_t kPrimaryBytes = 336U;
+  const PicaShaderSourceIdentity id{0x1234ULL, 0x5678ULL, 512U};
+
+  PicaStageCache<int> cache;
+  std::unordered_map<PicaShaderSourceIdentity, PicaPendingStage<int>, PicaShaderIdentityHash> pending;
+
+  bool primaryReady = false;
+  bool primaryFailed = false;
+  int blockingPollCalls = 0;
+  int nonBlockingPollCalls = 0;
+  int freshResolveCalls = 0;
+
+  auto pollPending = [&](uint64_t key, bool block, uint64_t waitLimitNs, bool *failed) -> const int * {
+    Require(key == kPrimaryKey, "fallback poll received wrong primary key");
+    if (block || waitLimitNs != 0U) {
+      ++blockingPollCalls;
+    } else {
+      ++nonBlockingPollCalls;
+    }
+    if (failed != nullptr) *failed = primaryFailed;
+    return primaryReady ? &primaryShader : nullptr;
+  };
+  auto resolveFresh = [&](PicaPendingStage<int> &pendingInfo) -> PicaStageEntry<int> {
+    ++freshResolveCalls;
+    pendingInfo = {kPrimaryKey, kPrimaryBytes, &fallbackShader, kFallbackBytes};
+    return {&fallbackShader, kFallbackBytes, true};
+  };
+
+  // 1. First acquire while primary is compiling and fallback is ready: returns
+  //    fallback immediately (non-null -> draw NOT skipped), zero blocking,
+  //    primary stays queued in pending map.
+  const auto first = ResolvePicaStageWithFallback(cache, pending, id, /*block=*/true, kUnlimitedWaitNs,
+                                                  pollPending, resolveFresh);
+  Require(first.Shader == &fallbackShader && first.UsedUniformBytes == kFallbackBytes && first.Pending &&
+              freshResolveCalls == 1 && blockingPollCalls == 0 && pending.size() == 1U && cache.Size() == 0U,
+          "first acquire with ready fallback must return fallback without blocking or caching");
+
+  // 2. Subsequent acquire while primary still compiling (even with block=true):
+  //    must poll non-blocking and keep returning fallback without skipping draws.
+  const auto second = ResolvePicaStageWithFallback(cache, pending, id, /*block=*/true, kUnlimitedWaitNs,
+                                                   pollPending, resolveFresh);
+  Require(second.Shader == &fallbackShader && second.UsedUniformBytes == kFallbackBytes && second.Pending &&
+              blockingPollCalls == 0 && nonBlockingPollCalls == 1 && freshResolveCalls == 1 &&
+              pending.size() == 1U && cache.Size() == 0U,
+          "pending acquire with ready fallback must never block and must return fallback");
+
+  // 3. Background compile finishes: next acquire hot-swaps to primary, caches
+  //    it permanently, and removes it from pending map.
+  primaryReady = true;
+  const auto third = ResolvePicaStageWithFallback(cache, pending, id, /*block=*/true, kUnlimitedWaitNs,
+                                                  pollPending, resolveFresh);
+  Require(third.Shader == &primaryShader && third.UsedUniformBytes == kPrimaryBytes && !third.Pending &&
+              blockingPollCalls == 0 && pending.empty() && cache.Size() == 1U,
+          "completed primary shader did not hot-swap seamlessly from fallback");
+
+  // 4. Subsequent acquire hits PicaStageCache directly without polling or resolving.
+  const int pollsBefore = nonBlockingPollCalls;
+  const auto fourth = ResolvePicaStageWithFallback(cache, pending, id, /*block=*/true, kUnlimitedWaitNs,
+                                                   pollPending, resolveFresh);
+  Require(fourth.Shader == &primaryShader && fourth.UsedUniformBytes == kPrimaryBytes && !fourth.Pending &&
+              nonBlockingPollCalls == pollsBefore && freshResolveCalls == 1,
+          "warm acquire after hot-swap did not hit stage cache");
+
+  // 5. Compile failure with ready fallback: DrainPendingPicaStages pins fallback
+  //    into cache instead of nullptr so draws still never skip.
+  const PicaShaderSourceIdentity failId{0x9999ULL, 0xAAAAULL, 256U};
+  pending.emplace(failId, PicaPendingStage<int>{kPrimaryKey + 1U, kPrimaryBytes, &fallbackShader, kFallbackBytes});
+  DrainPendingPicaStages(cache, pending, [](uint64_t, bool *failed) -> const int * {
+    if (failed != nullptr) *failed = true;
+    return nullptr;
+  });
+  Require(pending.empty(), "DrainPendingPicaStages did not clear failed pending stage");
+  const auto pinned = cache.GetEntry(failId, []() -> PicaStageEntry<int> { return {}; });
+  Require(pinned.Shader == &fallbackShader && pinned.UsedUniformBytes == kFallbackBytes && !pinned.Pending,
+          "failed primary compile did not retain ready fallback shader");
+}
+
+void TestGlyphOutlinePlan() {
+  using namespace Fast::Deko3d;
+  using E = Fast::Renderer3ds::NativeBlendEquation;
+  using F = Fast::Renderer3ds::NativeBlendFactor;
+
+  Fast::Renderer3ds::NativeBlendState alphaBlend{};
+  alphaBlend.Enabled = true;
+  alphaBlend.EquationRgb = E::Add;
+  alphaBlend.EquationAlpha = E::Add;
+  alphaBlend.SourceRgb = F::SourceAlpha;
+  alphaBlend.DestRgb = F::OneMinusSourceAlpha;
+  alphaBlend.SourceAlpha = F::One;
+  alphaBlend.DestAlpha = F::OneMinusSourceAlpha;
+  const auto merger = PlanPicaOutputMerger(alphaBlend, Fast::Renderer3ds::PicaLogicOperation::Copy, 0xFU);
+
+  const auto normal = PlanPicaGlyphOutline(1.5F, 3.0F, merger, alphaBlend, false);
+  Require(normal.Active && std::fabs(normal.ReachPixels - 4.5F) < 1e-4F &&
+              std::fabs(normal.OuterWeight - 0.48F) < 1e-4F &&
+              std::fabs(normal.InnerWeight - 0.88F) < 1e-4F &&
+              std::fabs(normal.OuterToInnerRatio - (0.48F / 0.88F)) < 1e-4F,
+          "glyph outline plan: default SrcAlpha weights and reach");
+
+  // Verify the exact two-step GPU blend math:
+  // innerWeight * max((outerWeight / innerWeight) * outerAlpha, innerAlpha)
+  // == max(outerWeight * outerAlpha, innerWeight * innerAlpha) without
+  // relying on DkBlendOp_Max honouring ConstAlpha blend factors.
+  for (const float outerA : {0.0F, 0.25F, 0.5F, 1.0F}) {
+    for (const float innerA : {0.0F, 0.25F, 0.5F, 1.0F}) {
+      const float step1 = outerA * normal.OuterToInnerRatio;
+      const float step2 = std::max(step1, innerA);
+      const float combined = step2 * normal.InnerWeight;
+      const float expected = std::max(normal.OuterWeight * outerA, normal.InnerWeight * innerA);
+      Require(std::fabs(combined - expected) < 1e-5F,
+              "glyph outline two-step scale-and-max math mismatch");
+    }
+  }
+
+  // ConstantAlpha fade scales outline weights cleanly and skips when faded to zero.
+  auto constFadeBlend = alphaBlend;
+  constFadeBlend.SourceRgb = F::ConstantAlpha;
+  constFadeBlend.DestRgb = F::OneMinusConstantAlpha;
+  constFadeBlend.ConstantColor[3] = 0.5F;
+  const auto constMerger = PlanPicaOutputMerger(constFadeBlend, Fast::Renderer3ds::PicaLogicOperation::Copy, 0xFU);
+  const auto halfFade = PlanPicaGlyphOutline(1.0F, 2.0F, constMerger, constFadeBlend, false);
+  Require(halfFade.Active && std::fabs(halfFade.OuterWeight - 0.24F) < 1e-4F &&
+              std::fabs(halfFade.InnerWeight - 0.44F) < 1e-4F &&
+              std::fabs(halfFade.OuterToInnerRatio - (0.48F / 0.88F)) < 1e-4F,
+          "glyph outline plan: ConstantAlpha=0.5 scales outline weights");
+  constFadeBlend.ConstantColor[3] = 0.0F;
+  Require(!PlanPicaGlyphOutline(1.0F, 2.0F, constMerger, constFadeBlend, false).Active,
+          "glyph outline plan: ConstantAlpha=0 skips outline pass");
+
+  // ConstantColor fade scales by max RGB channel.
+  auto constColorBlend = alphaBlend;
+  constColorBlend.SourceRgb = F::ConstantColor;
+  constColorBlend.ConstantColor[0] = 0.2F;
+  constColorBlend.ConstantColor[1] = 0.4F;
+  constColorBlend.ConstantColor[2] = 0.1F;
+  constColorBlend.ConstantColor[3] = 1.0F;
+  const auto colorFade = PlanPicaGlyphOutline(1.0F, 2.0F, constMerger, constColorBlend, false);
+  Require(colorFade.Active && std::fabs(colorFade.InnerWeight - 0.88F * 0.4F) < 1e-4F,
+          "glyph outline plan: ConstantColor scales by peak RGB");
+
+  // Inactive on zero outline, depth-only, disabled blend, or empty write mask.
+  Require(!PlanPicaGlyphOutline(0.0F, 2.0F, merger, alphaBlend, false).Active &&
+              !PlanPicaGlyphOutline(1.0F, 2.0F, merger, alphaBlend, true).Active,
+          "glyph outline plan: disabled on zero reach or depth-only");
+  auto noMaskMerger = merger;
+  noMaskMerger.ColorMask = 0U;
+  auto noBlendMerger = merger;
+  noBlendMerger.BlendEnable = false;
+  Require(!PlanPicaGlyphOutline(1.0F, 2.0F, noMaskMerger, alphaBlend, false).Active &&
+              !PlanPicaGlyphOutline(1.0F, 2.0F, noBlendMerger, alphaBlend, false).Active,
+          "glyph outline plan: disabled without blend or colour write mask");
+}
+
 int main() {
+  TestGlyphOutlinePlan();
+  TestStageFallbackWhilePrimaryCompiles();
   TestPreservedScanoutFlipAndUploadBudget();
   TestSlabDirtyTracker();
   TestEarlySubmit();

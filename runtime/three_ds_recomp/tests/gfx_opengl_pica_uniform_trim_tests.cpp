@@ -46,6 +46,8 @@ TEST(PicaGlUniformTrim, VertexLiteralRegistersGiveTheHighestOneRead) {
 TEST(PicaGlUniformTrim, VertexHeaderOnly) {
     EXPECT_EQ(VertexUsedBytes(kVertexHead + kVertexMain), 8U);
     EXPECT_EQ(VertexUsedBytes(kVertexHead + "bool x = (uniforms.b & 1u) != 0u;\n"), 4U);
+    EXPECT_EQ(VertexUsedBytes(kVertexHead + "if (uniforms.canonicalize_normquat != 0) {}\n"), 12U);
+    EXPECT_EQ(PicaGlUniformTrim::SendBytes(true, 12U, kVertexBlock), 16U);
     EXPECT_EQ(VertexUsedBytes(kVertexHead + "uvec4 l = uniforms.i[2];\n"), 16U + 3U * 16U);
     // i[] with a non-literal index: the whole array, not the block.
     EXPECT_EQ(VertexUsedBytes(kVertexHead + "uvec4 l = uniforms.i[n];\n"), 80U);

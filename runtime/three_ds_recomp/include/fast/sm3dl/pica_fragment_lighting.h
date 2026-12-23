@@ -184,4 +184,34 @@ inline void PopulatePicaLightingProgram(
     return p;
 }
 
+// True when a packed PicaLightingProgram consumes the interpolated tangent
+// vector (environment config 8 and at least one enabled LUT sampler reads
+// CosinePhi / input 5). Matches sm3dl_native_pica_fragment_lighting_gen.cpp.
+[[nodiscard]] inline bool PicaLightingProgramNeedsTangent(
+    const Renderer3ds::PicaLightingProgram& prog) noexcept {
+    const uint32_t lightCount = prog.Control[0] < 8U ? prog.Control[0] : 8U;
+    const uint32_t envConfig = prog.Control[1];
+    if (envConfig != 8U || lightCount == 0U) {
+        return false;
+    }
+    const uint32_t fresnelSel = prog.Control[2];
+    bool anySpot = false;
+    for (uint32_t slot = 0U; slot < lightCount; ++slot) {
+        if ((prog.Lights[slot][1] & 32U) != 0U) {
+            anySpot = true;
+            break;
+        }
+    }
+    const auto usesInput5 = [&](size_t sampler, bool enabled) noexcept {
+        return enabled && prog.Luts[sampler][0] == 5.0F;
+    };
+    return usesInput5(0U, prog.Luts[0][3] != 0.0F) ||
+           usesInput5(1U, prog.Luts[1][3] != 0.0F) ||
+           usesInput5(2U, anySpot) ||
+           usesInput5(3U, prog.Luts[3][3] != 0.0F && (fresnelSel & 3U) != 0U) ||
+           usesInput5(4U, prog.Luts[4][3] != 0.0F) ||
+           usesInput5(5U, prog.Luts[5][3] != 0.0F) ||
+           usesInput5(6U, prog.Luts[6][3] != 0.0F);
+}
+
 } // namespace Fast::Sm3dl

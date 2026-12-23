@@ -1,4 +1,5 @@
 #include "sm3dl_native_pica_vulkan_plan.h"
+#include "starboard_title_identity.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "sm3dl_cpu_phase_probe.h"
 #include "sm3dl_native_pica_geometry_shader.h"
@@ -858,9 +859,12 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     const bool parametricVertex =
         shaderCache != nullptr &&
         shaderCache->TevMode == Sm3dlPicaTevMode::Parametric;
+    const bool canonicalizeNormquat =
+        StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
     Sm3dlPicaVulkanCachedVertexStructuralState* vertexEntry = nullptr;
     if (geometryShaderEnabled) {
-        vertexShaderKey = ComputeSm3dlPicaGeometryPassthroughVertexKey(gsConfig);
+        vertexShaderKey = ComputeSm3dlPicaGeometryPassthroughVertexKey(
+            gsConfig, canonicalizeNormquat);
         canonicalVertexProgramId = vertexShaderKey;
         const auto cachedVertex =
             shaderCache != nullptr
@@ -871,6 +875,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             plan.VertexShader.StateKey = vertexShaderKey;
             AssignSharedPtr(plan.SharedVertexShaderSource,
                             cachedVertex->second.Source);
+            AssignSharedPtr(plan.SharedFallbackVertexShaderSource,
+                            cachedVertex->second.FallbackSource);
             plan.VertexShader.SourceIdentity = cachedVertex->second.Identity;
             const auto cachedTemporal =
                 shaderCache->VertexTemporalPrograms.find(vertexShaderKey);
@@ -888,23 +894,38 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         } else {
             GenerateSm3dlPicaGeometryPassthroughVertexShader(
                 gsConfig, submission.State.Framebuffer.Flipped,
-                plan.VertexShader);
+                plan.VertexShader, canonicalizeNormquat);
             plan.VertexFloatUniformNonZeroPageMask = 0U;
+            std::shared_ptr<const std::string> fallbackSource;
+            if (canonicalizeNormquat) {
+                std::string fallbackGlsl =
+                    BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(
+                        plan.VertexShader.Source);
+                if (!fallbackGlsl.empty()) {
+                    fallbackSource = std::make_shared<const std::string>(
+                        std::move(fallbackGlsl));
+                }
+            }
             if (shaderCache != nullptr) {
                 plan.SharedVertexShaderSource =
                     std::make_shared<const std::string>(
                         std::move(plan.VertexShader.Source));
+                plan.SharedFallbackVertexShaderSource = fallbackSource;
                 shaderCache->VertexSources.emplace(
                     plan.VertexShader.StateKey,
                     Sm3dlPicaVulkanCachedShaderSource{
                         plan.SharedVertexShaderSource,
-                        plan.VertexShader.SourceIdentity});
+                        plan.VertexShader.SourceIdentity,
+                        fallbackSource});
                 shaderCache->VertexTemporalPrograms.emplace(
                     plan.VertexShader.StateKey,
                     plan.VertexShader.TemporalProgram);
                 ++shaderCache->VertexMisses;
-            } else if (plan.SharedVertexShaderSource != nullptr) {
-                plan.SharedVertexShaderSource.reset();
+            } else {
+                if (plan.SharedVertexShaderSource != nullptr) {
+                    plan.SharedVertexShaderSource.reset();
+                }
+                plan.SharedFallbackVertexShaderSource = std::move(fallbackSource);
             }
         }
     } else {
@@ -1009,10 +1030,12 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 if (cached == shaderCache->VertexStructuralStates.end()) {
                     Sm3dlPicaVulkanCachedVertexStructuralState cachedState;
                     cachedState.ShaderStateKey =
-                        ComputeSm3dlPicaVertexShaderStateKey(submission.Packet);
+                        ComputeSm3dlPicaVertexShaderStateKey(
+                            submission.Packet, canonicalizeNormquat);
                     cachedState.CanonicalProgramId =
                         BuildSm3dlPicaCanonicalVertexProgramId(
                             submission.Packet, submission.State);
+                    cachedState.CanonicalizeNormquat = canonicalizeNormquat;
                     cached = shaderCache->VertexStructuralStates.emplace(
                         std::move(structuralKey), std::move(cachedState)).first;
                 }
@@ -1028,11 +1051,17 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             }
         }
         vertexEntry = &vNode->second;
+        if (vertexEntry->CanonicalizeNormquat != canonicalizeNormquat) {
+            vertexEntry->ShaderStateKey = ComputeSm3dlPicaVertexShaderStateKey(
+                submission.Packet, canonicalizeNormquat);
+            vertexEntry->HasSource = false;
+            vertexEntry->CanonicalizeNormquat = canonicalizeNormquat;
+        }
         vertexShaderKey = vertexEntry->ShaderStateKey;
         canonicalVertexProgramId = vertexEntry->CanonicalProgramId;
     } else {
-        vertexShaderKey =
-            ComputeSm3dlPicaVertexShaderStateKey(submission.Packet);
+        vertexShaderKey = ComputeSm3dlPicaVertexShaderStateKey(
+            submission.Packet, canonicalizeNormquat);
     }
 
     const bool prevFloatPageMaskValid =
@@ -1041,6 +1070,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         vertexEntry->ParametricVertex == parametricVertex) {
         plan.VertexShader.StateKey = vertexShaderKey;
         AssignSharedPtr(plan.SharedVertexShaderSource, vertexEntry->Source);
+        AssignSharedPtr(plan.SharedFallbackVertexShaderSource,
+                        vertexEntry->FallbackSource);
         plan.VertexShader.SourceIdentity = vertexEntry->Identity;
         AssignSharedPtr(plan.VertexShader.TemporalProgram,
                         vertexEntry->TemporalProgram);
@@ -1066,6 +1097,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             plan.VertexShader.StateKey = vertexShaderKey;
             AssignSharedPtr(plan.SharedVertexShaderSource,
                             cachedVertex->second.Source);
+            AssignSharedPtr(plan.SharedFallbackVertexShaderSource,
+                            cachedVertex->second.FallbackSource);
             plan.VertexShader.SourceIdentity = cachedVertex->second.Identity;
             const auto cachedTemporalProgram =
                 shaderCache->VertexTemporalPrograms.find(vertexShaderKey);
@@ -1080,6 +1113,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 vertexEntry->HasSource = true;
                 vertexEntry->ParametricVertex = parametricVertex;
                 vertexEntry->Source = plan.SharedVertexShaderSource;
+                vertexEntry->FallbackSource = plan.SharedFallbackVertexShaderSource;
                 vertexEntry->Identity = plan.VertexShader.SourceIdentity;
                 vertexEntry->TemporalProgram = plan.VertexShader.TemporalProgram;
             }
@@ -1101,7 +1135,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 !(shaderCache != nullptr && shaderCache->SkipTemporalProgram);
             const bool vtxOk = GenerateSm3dlPicaVertexShader(
                 submission.Packet, submission.State, plan.VertexShader,
-                error, parametricVertex, !minimalPlan, buildTemporalProgram);
+                error, parametricVertex, !minimalPlan, buildTemporalProgram,
+                canonicalizeNormquat);
             RecordShaderGenElapsed(genStarted);
             if (!vtxOk) {
                 return false;
@@ -1111,15 +1146,27 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     submission.Packet.VertexShader.FloatUniforms
                         .NonZeroPageMask();
             }
+            std::shared_ptr<const std::string> fallbackSource;
+            if (canonicalizeNormquat) {
+                std::string fallbackGlsl =
+                    BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(
+                        plan.VertexShader.Source);
+                if (!fallbackGlsl.empty()) {
+                    fallbackSource = std::make_shared<const std::string>(
+                        std::move(fallbackGlsl));
+                }
+            }
             if (shaderCache != nullptr) {
                 plan.SharedVertexShaderSource =
                     std::make_shared<const std::string>(
                         std::move(plan.VertexShader.Source));
+                plan.SharedFallbackVertexShaderSource = fallbackSource;
                 shaderCache->VertexSources.emplace(
                     plan.VertexShader.StateKey,
                     Sm3dlPicaVulkanCachedShaderSource{
                         plan.SharedVertexShaderSource,
-                        plan.VertexShader.SourceIdentity});
+                        plan.VertexShader.SourceIdentity,
+                        fallbackSource});
                 shaderCache->VertexTemporalPrograms.emplace(
                     plan.VertexShader.StateKey,
                     plan.VertexShader.TemporalProgram);
@@ -1127,13 +1174,17 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     vertexEntry->HasSource = true;
                     vertexEntry->ParametricVertex = parametricVertex;
                     vertexEntry->Source = plan.SharedVertexShaderSource;
+                    vertexEntry->FallbackSource = fallbackSource;
                     vertexEntry->Identity = plan.VertexShader.SourceIdentity;
                     vertexEntry->TemporalProgram =
                         plan.VertexShader.TemporalProgram;
                 }
                 ++shaderCache->VertexMisses;
-            } else if (plan.SharedVertexShaderSource != nullptr) {
-                plan.SharedVertexShaderSource.reset();
+            } else {
+                if (plan.SharedVertexShaderSource != nullptr) {
+                    plan.SharedVertexShaderSource.reset();
+                }
+                plan.SharedFallbackVertexShaderSource = std::move(fallbackSource);
             }
         }
     }
@@ -1589,6 +1640,13 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         }
     }
 
+    plan.VertexShader.Uniforms.CanonicalizeNormquat =
+        ShouldCanonicalizePicaVertexNormalQuaternion(
+            canonicalizeNormquat, plan.FragmentFeatures,
+            plan.FragmentShader.Uniforms)
+            ? 1
+            : 0;
+
     if (minimalPlan) {
         if (plan.HasUninitializedLightBinding() ||
             plan.CanonicalIdentity.PipelineId != 0U ||
@@ -1668,6 +1726,24 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     plan.IndicesAre16Bit =
         submission.State.VertexInput.IndicesAre16Bit;
     plan.VertexCount = submission.State.VertexInput.VertexCount;
+    if (plan.VertexCount == 0U) {
+        plan.Indexed = false;
+        plan.IndicesAre16Bit = false;
+        plan.BaseVertex = 0;
+        plan.IndexPhysicalAddress = 0U;
+        plan.IndexContentVersion = 0U;
+        plan.IndexContentVersionAvailable = false;
+        if (plan.SharedIndexBytes != nullptr) {
+            plan.SharedIndexBytes.reset();
+        }
+        plan.VertexBindings.clear();
+        plan.VertexAttributes.clear();
+        plan.GeometryIdentity = 0U;
+        plan.GeometryContentVersion = 0U;
+        plan.GeometryIdentityAvailable = false;
+        failureGuard.Succeeded = true;
+        return true;
+    }
     if (submission.MinimumVertexIndex >
         static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
         SetError(error, "native PICA Vulkan base vertex exceeds signed range");

@@ -513,6 +513,11 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         dkMemBlockDestroy(mReadback);
         mReadback = nullptr;
     }
+    if (mRawReadback != nullptr) {
+        dkMemBlockDestroy(mRawReadback);
+        mRawReadback = nullptr;
+        mRawReadbackBytes = 0U;
+    }
     DestroyMailbox();
     if (mSwapchain != nullptr) {
         dkSwapchainDestroy(mSwapchain);
@@ -615,6 +620,41 @@ bool Device::ReadWindowRgb8(uint32_t width, uint32_t height, uint8_t* rgb) {
     return true;
 }
 
+bool Device::ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t height, std::vector<uint8_t>& outRgba) {
+    if (mDevice == nullptr || mCmd == nullptr || mQueue == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    const uint64_t bytes = uint64_t{width} * height * 4U;
+    if (bytes > 0x7FFFFFFFULL) {
+        return false;
+    }
+    if (mRawReadback == nullptr || mRawReadbackBytes < bytes) {
+        if (mRawReadback != nullptr) {
+            dkQueueWaitIdle(mQueue);
+            dkMemBlockDestroy(mRawReadback);
+            mRawReadback = nullptr;
+            mRawReadbackBytes = 0U;
+        }
+        const uint64_t allocBytes = AlignUp(bytes, DK_MEMBLOCK_ALIGNMENT);
+        mRawReadback = MakeBlock(allocBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                 "raw copy readback");
+        if (mRawReadback == nullptr) {
+            return false;
+        }
+        mRawReadbackBytes = allocBytes;
+    }
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, 0);
+    const DkImageRect rect{0U, 0U, 0U, width, height, 1U};
+    const DkCopyBuf destination{dkMemBlockGetGpuAddr(mRawReadback), 0U, 0U};
+    dkCmdBufCopyImageToBuffer(mCmd, &view, &rect, &destination, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    Submit();
+    dkQueueWaitIdle(mQueue);
+    outRgba.resize(static_cast<size_t>(bytes));
+    std::memcpy(outRgba.data(), dkMemBlockGetCpuAddr(mRawReadback), static_cast<size_t>(bytes));
+    return true;
+}
+
 void Device::Destroy() noexcept {
     mPreSubmitCallback = nullptr;
     mPreSubmitUser = nullptr;
@@ -626,6 +666,11 @@ void Device::Destroy() noexcept {
     if (mReadback != nullptr) {
         dkMemBlockDestroy(mReadback);
         mReadback = nullptr;
+    }
+    if (mRawReadback != nullptr) {
+        dkMemBlockDestroy(mRawReadback);
+        mRawReadback = nullptr;
+        mRawReadbackBytes = 0U;
     }
     DestroyMailbox();
     if (mCmd != nullptr) {

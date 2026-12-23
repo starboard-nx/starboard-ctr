@@ -43,6 +43,10 @@ struct PicaDrawView {
     std::string_view FragmentShaderSource;
     PicaShaderSourceIdentity VertexShaderSourceIdentity;
     PicaShaderSourceIdentity FragmentShaderSourceIdentity;
+    // Optional pre-canonicalization (v6) vertex shader GLSL used as a zero-wait
+    // fallback while the primary canonicalized vertex shader compiles in the
+    // background on an OTA upgrade.
+    std::string_view FallbackVertexShaderSource;
     PicaTemporalVertexProgramView TemporalVertexProgram;
     PicaShaderHookLayout FragmentShaderHooks;
     // The always-available program of the same draw (hybrid preparation):
@@ -588,6 +592,19 @@ class PicaRenderBackend {
     // savestate capture): its replay can then be skipped.
     [[nodiscard]] virtual bool PicaNativeNamespaceObservable() const {
         return true;
+    }
+    // True when the backend can lazily read back a GPU-captured raw PICA
+    // texture copy into guest RAM on demand without disabling skipNativeReplay.
+    [[nodiscard]] virtual bool SupportsPicaRawCopyReadback() const {
+        return false;
+    }
+    virtual bool ReadPicaRawTextureCopyBytes(
+        uint64_t, uint64_t, uint64_t, uint32_t, std::span<uint8_t>,
+        std::string* error = nullptr) {
+        if (error != nullptr) {
+            *error = "rendering backend does not support raw PICA copy readback";
+        }
+        return false;
     }
     // Host pixels per native pixel of a namespace's images. A namespace can
     // be given a lower scale than the backend's (a cheaper in-between frame);

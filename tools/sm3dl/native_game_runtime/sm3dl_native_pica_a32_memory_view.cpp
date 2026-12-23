@@ -34,6 +34,21 @@ Sm3dlPicaPhysicalMemoryView::NativeRangeWriteGeneration(
     return mNativeMemory->RangeWriteGeneration(guestAddress, size);
 }
 
+bool Sm3dlPicaPhysicalMemoryView::ReadRangePageWriteGenerationsGuest(
+    uint32_t guestAddress, size_t size,
+    std::vector<uint64_t>& pageGenerations,
+    uint64_t& minGenerationOut,
+    uint64_t& maxGenerationOut) const {
+    if (mNativeMemory == nullptr || mHasPhysicalAliases || size == 0U) {
+        pageGenerations.clear();
+        minGenerationOut = 0U;
+        maxGenerationOut = 0U;
+        return false;
+    }
+    return mNativeMemory->ReadRangePageWriteGenerations(
+        guestAddress, size, pageGenerations, minGenerationOut, maxGenerationOut);
+}
+
 uint64_t Sm3dlPicaPhysicalMemoryView::GlobalWriteCertificate() const noexcept {
     if (mNativeMemory == nullptr || mHasPhysicalAliases) {
         return 0U;

@@ -1639,6 +1639,110 @@ int main() {
                     dMut[0].Resources[0].ResolvedBytes()[0] == 0xFEU &&
                     dMut[0].Resources[0].ResolvedBytes()[3] == 0xCEU,
                 "mutated coalesced vertex slice did not refresh bytes");
+
+        // Sliding-window dynamic vertex base demotion & recovery:
+        // 1. Area-swap heap reuse: mutating the base once every 20 frames (across
+        //    5 swaps > old eternal threshold of 2) must keep re-coalescing with
+        //    SharedBackingVersion != 0 on every swap.
+        {
+            Sm3dlNativeGame::NativeA32Memory winMem;
+            Require(winMem.MapRegion({"fcram", 0x14000000U, 0x20000U, true, false}, &error), error);
+            std::vector<uint8_t> buf(0x20000U, 0x11U);
+            Require(winMem.WriteBytes(0x14000000U, buf), "fill sliding window test buffer");
+            Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView winView(
+                winMem, {{0x20000000U, 0x14000000U, 0x20000U}});
+            Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue wq(winView, true);
+            wq.SetLeanCapture(true);
+
+            auto submitPair = [&](uint32_t firstA, uint32_t countA, uint32_t firstB, uint32_t countB) {
+                wq.BeginCommandListBatch();
+                Require(wq.SubmitDrawPacket(makeSliceDraw(firstA, countA), &error), error);
+                Require(wq.SubmitDrawPacket(makeSliceDraw(firstB, countB), &error), error);
+                wq.EndCommandListBatch();
+                return wq.TakePendingDraws();
+            };
+
+            // Initial coalesced area.
+            const auto initial = submitPair(0U, 300U, 200U, 300U);
+            uint64_t prevBacking = initial[0].Resources[0].SharedBackingVersion;
+            Require(prevBacking != 0U && prevBacking == initial[1].Resources[0].SharedBackingVersion,
+                    "sliding window initial pair did not coalesce");
+
+            // 4 area swaps spaced 20 frames apart: each must re-coalesce cleanly.
+            for (uint32_t swap = 1U; swap <= 4U; ++swap) {
+                for (uint32_t quiet = 0U; quiet < 20U; ++quiet) {
+                    (void)submitPair(0U, 300U, 200U, 300U);
+                }
+                const std::array<uint8_t, 4> tag{
+                    static_cast<uint8_t>(0xA0U + swap), 0x55U, 0xAAU, static_cast<uint8_t>(swap)};
+                Require(winMem.WriteBytes(0x14001000U, tag), "write area swap tag A");
+                Require(winMem.WriteBytes(0x14001000U + 200U * 16U, tag), "write area swap tag B");
+                const auto swapped = submitPair(0U, 300U, 200U, 300U);
+                const uint64_t nextBacking = swapped[0].Resources[0].SharedBackingVersion;
+                Require(nextBacking != 0U && nextBacking != prevBacking &&
+                            nextBacking == swapped[1].Resources[0].SharedBackingVersion &&
+                            swapped[0].Resources[0].SharedBytes == swapped[1].Resources[0].SharedBytes,
+                        "area-swap mutation every 20 frames permanently disabled coalescing");
+                prevBacking = nextBacking;
+            }
+
+            // 2. Streaming dynamic vertex buffer: mutating on 4 consecutive frames
+            //    must demote the base to dynamic (SharedBackingVersion == 0).
+            std::vector<Sm3dlNativeGame::Sm3dlPicaDrawSubmission> lastDyn;
+            for (uint32_t f = 1U; f <= 4U; ++f) {
+                const std::array<uint8_t, 4> dynTag{
+                    static_cast<uint8_t>(0xC0U + f), 0x12U, 0x34U, static_cast<uint8_t>(f)};
+                Require(winMem.WriteBytes(0x14001000U, dynTag), "write consecutive dynamic tag A");
+                Require(winMem.WriteBytes(0x14001000U + 200U * 16U, dynTag), "write consecutive dynamic tag B");
+                lastDyn = submitPair(0U, 300U, 200U, 300U);
+            }
+            Require(lastDyn.size() == 2U &&
+                        lastDyn[0].Resources[0].SharedBackingVersion == 0U &&
+                        lastDyn[1].Resources[0].SharedBackingVersion == 0U,
+                    "4 consecutive frame mutations did not demote vertex base to dynamic");
+
+            // 3. Recovery after 20 quiet frames: a formerly dynamic base expires back
+            //    to static and coalesces fresh slices with SharedBackingVersion != 0.
+            for (uint32_t quiet = 0U; quiet < 20U; ++quiet) {
+                (void)submitPair(0U, 300U, 200U, 300U);
+            }
+            const auto recovered = submitPair(600U, 300U, 800U, 300U);
+            Require(recovered.size() == 2U &&
+                        recovered[0].Resources[0].SharedBackingVersion != 0U &&
+                        recovered[0].Resources[0].SharedBackingVersion ==
+                            recovered[1].Resources[0].SharedBackingVersion &&
+                        recovered[0].Resources[0].SharedBytes ==
+                            recovered[1].Resources[0].SharedBytes,
+                    "demoted vertex base did not recover coalescing after 20 quiet frames");
+
+            // 4. Cross-frame panning single-draw frustum-culled mesh: frame 1
+            //    draws one isolated slice (stays exact, SharedBackingVersion == 0);
+            //    frame 2 pans to a second sub-range on the same static base and
+            //    coalesces into one shared backing instead of creating endless
+            //    per-slice GPU buffers across overworld region transitions.
+            {
+                Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue panQ(winView, true);
+                panQ.SetLeanCapture(true);
+                auto submitSingle = [&](uint32_t first, uint32_t count) {
+                    panQ.BeginCommandListBatch();
+                    Require(panQ.SubmitDrawPacket(makeSliceDraw(first, count), &error), error);
+                    panQ.EndCommandListBatch();
+                    return panQ.TakePendingDraws();
+                };
+                const auto f1 = submitSingle(100U, 200U);
+                Require(f1.size() == 1U && f1[0].Resources[0].SharedBackingVersion == 0U,
+                        "first isolated slice should not speculate a coalesced backing");
+                const auto f2 = submitSingle(350U, 200U);
+                Require(f2.size() == 1U && f2[0].Resources[0].SharedBackingVersion != 0U,
+                        "second panning slice on same static base did not coalesce");
+                const auto f3 = submitSingle(150U, 200U);
+                Require(f3.size() == 1U &&
+                            f3[0].Resources[0].SharedBackingVersion ==
+                                f2[0].Resources[0].SharedBackingVersion &&
+                            f3[0].Resources[0].SharedBytes == f2[0].Resources[0].SharedBytes,
+                        "subsequent panning slice within coalesced span did not reuse backing");
+            }
+        }
     }
 
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";

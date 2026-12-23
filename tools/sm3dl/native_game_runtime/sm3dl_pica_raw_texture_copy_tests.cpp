@@ -242,7 +242,7 @@ void TestTargetSelection() {
 
     // Destination matches a compatible colour attachment (same format, copy
     // enclosed and tile-aligned): plans an in-place GPU attachment update with
-    // zero retirements (e.g. dungeon warp-tile capture into a live RTT).
+    // zero retirements (e.g. screen capture copied into a live RTT).
     const std::vector<TargetCandidate> compatTargets{
         {0U, 2U, 0x18000080U, 240U, 400U, 0U, 9U},
         {1U, 2U, 0x18200000U, 240U, 400U, 0U, 5U},
@@ -804,6 +804,74 @@ void TestPinAndRetireRules() {
     Require((retired == std::vector<uint64_t>{3U, 4U}), "both unpinned surfaces retire once frame 11 completes");
 }
 
+void TestMaterializedSpanReadback() {
+    // Strided 240x400 RGB565 copy into a 256x512 destination (outWidth=240*16, outGap=16*16):
+    // matches a screen-fade TextureCopy -> B2L DisplayTransfer layout.
+    PicaDisplayTransferView xfer{};
+    xfer.RenderTargetNamespace = 2U;
+    xfer.CompletionId = 500U;
+    xfer.AfterDrawSubmissionId = 900U;
+    xfer.InputPhysicalAddress = 0x180BB880U;
+    xfer.OutputPhysicalAddress = 0x18200000U;
+    xfer.InputWidth = 0U;
+    xfer.InputHeight = 0U;
+    xfer.OutputWidth = 240U;
+    xfer.OutputHeight = 16U;
+    xfer.TextureCopyBytes = 240U * 400U * 2U;
+    std::vector<PicaRawCopySpan> spans;
+    uint64_t inEnd = 0U, outEnd = 0U;
+    Require(WalkRawCopySpans(xfer, spans, inEnd, outEnd), "walk strided 240x400->256x512 spans");
+    Require(spans.size() == 50U, "240x400 RGB565 splits into 50 tile-row spans of 3840 bytes");
+
+    CopySurfaceMeta meta{};
+    meta.Identity = 77U;
+    meta.Namespace = 2U;
+    meta.CompletionId = 500U;
+    meta.AfterDrawSubmissionId = 900U;
+    meta.DestinationAddress = 0x18200000U;
+    meta.SourceAddress = 0x180BB880U;
+    meta.SourceWidth = 240U;
+    meta.SourceHeight = 400U;
+    meta.SourceFormat = 3U; // RGB565
+    meta.Spans = spans;
+
+    std::vector<uint8_t> materialized(240U * 400U * 2U);
+    for (size_t i = 0U; i < materialized.size(); ++i) {
+        materialized[i] = static_cast<uint8_t>((i * 131U + 17U) & 0xFFU);
+    }
+
+    // Read row 0 and row 19 (strided by 3840 + 256 = 4096 bytes each).
+    std::vector<uint8_t> row0(3840U, 0U);
+    Require(ReadMaterializedCopySpanBytes(meta, materialized, 0x18200000U, row0) &&
+                std::equal(row0.begin(), row0.end(), materialized.begin()),
+            "row 0 readback matches materialized bytes");
+
+    std::vector<uint8_t> row19(3840U, 0U);
+    Require(ReadMaterializedCopySpanBytes(meta, materialized, 0x18200000U + 19U * 4096U, row19) &&
+                std::equal(row19.begin(), row19.end(), materialized.begin() + 19 * 3840),
+            "strided row 19 readback maps across output gaps accurately");
+
+    // Address inside the 256-byte output gap between rows fails cleanly.
+    std::array<uint8_t, 16> gapBytes{};
+    Require(!ReadMaterializedCopySpanBytes(meta, materialized, 0x18200000U + 3840U, gapBytes),
+            "out-of-span gap address is rejected cleanly");
+
+    // FindCopyProducerIdentity prefers exact namespace and falls back across namespaces.
+    struct DummySurface {
+        CopySurfaceMeta Meta;
+    };
+    std::map<ProducerKey, uint64_t> producers;
+    std::map<uint64_t, DummySurface> surfaces;
+    producers[{2U, 500U, 900U}] = 77U;
+    surfaces[77U] = {meta};
+    Require(FindCopyProducerIdentity(producers, surfaces, ProducerKey{2U, 500U, 900U}) == 77U,
+            "exact namespace lookup finds producer identity");
+    Require(FindCopyProducerIdentity(producers, surfaces, ProducerKey{1U, 500U, 900U}) == 77U,
+            "cross-namespace fallback finds producer identity");
+    Require(!FindCopyProducerIdentity(producers, surfaces, ProducerKey{2U, 501U, 900U}).has_value(),
+            "unknown completion returns nullopt");
+}
+
 } // namespace
 
 int main() {
@@ -813,6 +881,7 @@ int main() {
     TestConsumerResolutionAndScaling();
     TestRowOrientationAgainstNativeOracle();
     TestPinAndRetireRules();
+    TestMaterializedSpanReadback();
     std::puts("sm3dl_pica_raw_texture_copy_tests: ok");
     return 0;
 }
