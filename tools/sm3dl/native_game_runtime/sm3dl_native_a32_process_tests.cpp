@@ -654,6 +654,31 @@ void TestPrioritySchedulerAndTls(bool testScheduler = true) {
     Expect(process.DispatchBlockBudget(1'000'000U) == 1'000'000U,
            "secondary block quantum must restore to unbounded on scope exit");
 
+    // Near-peer async loader (priority == primary - 1, e.g. sead ResourceMgr at
+    // 47 when primary is 48) is also treated as a cooperatively sliced secondary
+    // worker, and SetDeferSecondaryWorkers lets primary run ahead of it when
+    // the refresh's secondary wall-clock budget has expired.
+    background["secondary_threads"][0]["priority"] = 47U;
+    background["current_thread_id"] = 1U;
+    Expect(process.RestoreState(background, &error) && !process.OnlyBackgroundThreadsReady() &&
+               process.OnlySecondaryThreadsReady(),
+           "OnlySecondaryThreadsReady must include near-peer loaders at primary - 1");
+    {
+        Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secScope(4096U);
+        Expect(process.DispatchBlockBudget(1'000'000U) == 4096U,
+               "scoped secondary block quantum must bound near-peer loaders at primary - 1");
+    }
+    background["primary_thread_status"] =
+        static_cast<uint32_t>(Sm3dlNativeGame::NativeA32ThreadStatus::Ready);
+    Expect(process.RestoreState(background, &error) && process.NextReadyThreadId() == 1U,
+           "without deferral, priority 47 loader runs ahead of priority 48 primary");
+    process.SetDeferSecondaryWorkers(true);
+    Expect(process.NextReadyThreadId() == 0U,
+           "with SetDeferSecondaryWorkers(true), primary runs ahead of priority 47 loader");
+    process.SetDeferSecondaryWorkers(false);
+    Expect(process.NextReadyThreadId() == 1U,
+           "clearing SetDeferSecondaryWorkers restores priority 47 ahead of primary");
+
     // svcSleepThread(0) yields to the next ready thread of its own priority.
     const auto ready = static_cast<uint32_t>(Sm3dlNativeGame::NativeA32ThreadStatus::Ready);
     const auto waiting = static_cast<uint32_t>(Sm3dlNativeGame::NativeA32ThreadStatus::Waiting);

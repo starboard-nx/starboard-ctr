@@ -334,6 +334,37 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
   }
   Sm3dlNativeGame::ScopedNativeSecondaryYieldDeadline secondaryYieldScope(
       activeSecondaryYieldDeadlineNs);
+  struct DeferSecondaryScope {
+    Sm3dlNativeGame::NativeA32Process &Process;
+    bool Previous = false;
+    explicit DeferSecondaryScope(Sm3dlNativeGame::NativeA32Process &p) noexcept
+        : Process(p), Previous(p.DeferSecondaryWorkers()) {}
+    ~DeferSecondaryScope() noexcept {
+      Process.SetDeferSecondaryWorkers(Previous);
+    }
+  } deferSecondaryScope{process};
+  const auto applySecondaryDeadline = [&]() noexcept -> bool {
+    if (secondaryDeadline == nullptr ||
+        std::chrono::steady_clock::now() < *secondaryDeadline) {
+      return false;
+    }
+    // Once this refresh's secondary-worker budget has elapsed:
+    // - If primary & elevated threads are waiting, yield back so the frame
+    //   presents on time and workers resume during post-present idle headroom.
+    // - If primary (or an elevated thread) is Ready while a near-peer worker
+    //   (priority == primary - 1, e.g. sead ResourceMgr at 47) is also Ready,
+    //   defer secondary workers for the remainder of this run so primary runs
+    //   immediately instead of being starved by the yielded loader.
+    if (process.OnlySecondaryThreadsReady()) {
+      gForegroundSpinYielded = true;
+      return true;
+    }
+    process.SetDeferSecondaryWorkers(true);
+    return false;
+  };
+  if (applySecondaryDeadline()) {
+    return {Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded, {}, 0U, {}};
+  }
   auto result = process.Run(wholeAotBlockBudget);
   slowGuest();
   uint32_t foregroundSlices = 0U;
@@ -342,16 +373,7 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
     // waiting, let the host deliver its timers, HID and GPU completions.
     // The worker stays Ready and resumes after those events, not next boot.
     if (process.OnlyBackgroundThreadsReady()) return result;
-    // Peer/lower-priority secondary workers (e.g. area/asset loaders at
-    // priority >= primary) yield once the primary thread and all elevated
-    // system/interrupt threads are waiting and this refresh's secondary
-    // wall-clock budget has elapsed, so the rendered frame presents on time
-    // and the worker resumes during idle headroom.
-    if (secondaryDeadline != nullptr && process.OnlySecondaryThreadsReady() &&
-        std::chrono::steady_clock::now() >= *secondaryDeadline) {
-      gForegroundSpinYielded = true;
-      return result;
-    }
+    if (applySecondaryDeadline()) return result;
     // A spinning foreground thread (ForegroundSpinSlices, ctr_title_profile.h)
     // also lets the host deliver them; the next run starts with the
     // highest-priority ready thread.

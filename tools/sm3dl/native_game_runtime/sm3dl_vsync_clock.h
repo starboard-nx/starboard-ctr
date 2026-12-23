@@ -369,12 +369,14 @@ enum class VsyncClockSource : uint8_t { None = 0, DisplayEvent = 1, Acquire = 2 
 }
 
 // Detects a sustained 2-deep swapchain FIFO backlog while already anchored on
-// an Acquire vsync source (e.g. after a brief mid-gameplay hitch queues an
-// extra frame into a 3-image swapchain).
-// Only drains Acquire-clock backlogs: DisplayEvent hardware vsync already locks
-// presentation to the display refresh, and firing a +1 period drain on
-// DisplayEvent injects a visible 33.3 ms dropped frame ~30 frames after every
-// brief hitch.
+// a VSync source (e.g. after a boot/load stall or brief mid-gameplay hitch
+// queues an extra frame into a 3-image swapchain).
+// - Acquire source: drains after 16 consecutive frames of CPU acquire wait
+//   (1.6..20.0 ms) with GPU busy < 14.0 ms.
+// - DisplayEvent source: uses strict steady-backlog thresholds (60 consecutive
+//   frames = 1.0 s of unbroken !tailFinishedBeforeSwap with GPU acquire wait
+//   6.0..20.0 ms and GPU busy < 13.5 ms, 240-frame cooldown) so a boot/load
+//   2-deep FIFO backlog drains once while transient hitches never false-fire.
 class SwapchainBacklogDrainTracker {
 public:
   static constexpr double kMinAcquireWaitMs = 1.6;
@@ -383,15 +385,19 @@ public:
   static constexpr uint32_t kConsecutiveFrames = 16U;
   static constexpr uint32_t kCooldownFrames = 120U;
 
+  static constexpr double kDisplayEventMinGpuAcquireWaitMs = 6.0;
+  static constexpr double kDisplayEventMaxGpuAcquireWaitMs = 20.0;
+  static constexpr double kDisplayEventMaxGpuBusyMs = 13.5;
+  static constexpr uint32_t kDisplayEventConsecutiveFrames = 60U;
+  static constexpr uint32_t kDisplayEventCooldownFrames = 240U;
+
   [[nodiscard]] bool Observe(bool anchored, VsyncClockSource source,
                              uint32_t swapchainImages,
                              double cpuAcquireWaitMs,
                              double gpuBusyMs,
                              double gpuAcquireWaitMs = 0.0,
                              bool tailFinishedBeforeSwap = true) noexcept {
-    (void)gpuAcquireWaitMs;
-    (void)tailFinishedBeforeSwap;
-    if (!anchored || source != VsyncClockSource::Acquire ||
+    if (!anchored || source == VsyncClockSource::None ||
         swapchainImages < 3U) {
       mStreak = 0U;
       mCooldown = 0U;
@@ -402,18 +408,42 @@ public:
       mStreak = 0U;
       return false;
     }
-    const bool validAcquire =
-        std::isfinite(cpuAcquireWaitMs) &&
-        cpuAcquireWaitMs >= kMinAcquireWaitMs &&
-        cpuAcquireWaitMs <= kMaxAcquireWaitMs;
+    if (source == VsyncClockSource::Acquire) {
+      const bool validAcquire =
+          std::isfinite(cpuAcquireWaitMs) &&
+          cpuAcquireWaitMs >= kMinAcquireWaitMs &&
+          cpuAcquireWaitMs <= kMaxAcquireWaitMs;
+      const bool gpuWithinBudget =
+          std::isfinite(gpuBusyMs) && gpuBusyMs >= 0.0 &&
+          gpuBusyMs < kMaxGpuBusyMs;
+      if (validAcquire && gpuWithinBudget) {
+        ++mStreak;
+        if (mStreak >= kConsecutiveFrames) {
+          mStreak = 0U;
+          mCooldown = kCooldownFrames;
+          return true;
+        }
+        return false;
+      }
+      mStreak = 0U;
+      return false;
+    }
+    // DisplayEvent (hardware VSync): only drain a genuinely stuck 2-deep FIFO
+    // where the tail consistently finishes after swap while the GPU is well
+    // within frame budget.
+    const bool validGpuAcquire =
+        !tailFinishedBeforeSwap &&
+        std::isfinite(gpuAcquireWaitMs) &&
+        gpuAcquireWaitMs >= kDisplayEventMinGpuAcquireWaitMs &&
+        gpuAcquireWaitMs <= kDisplayEventMaxGpuAcquireWaitMs;
     const bool gpuWithinBudget =
         std::isfinite(gpuBusyMs) && gpuBusyMs >= 0.0 &&
-        gpuBusyMs < kMaxGpuBusyMs;
-    if (validAcquire && gpuWithinBudget) {
+        gpuBusyMs < kDisplayEventMaxGpuBusyMs;
+    if (validGpuAcquire && gpuWithinBudget) {
       ++mStreak;
-      if (mStreak >= kConsecutiveFrames) {
+      if (mStreak >= kDisplayEventConsecutiveFrames) {
         mStreak = 0U;
-        mCooldown = kCooldownFrames;
+        mCooldown = kDisplayEventCooldownFrames;
         return true;
       }
       return false;

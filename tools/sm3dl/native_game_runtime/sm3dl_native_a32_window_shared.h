@@ -365,6 +365,7 @@ struct NativeControlPollingState {
   Sm3dlNativeGame::NativeRightStickProfileState RightStickProfile;
   ThreeDsRecomp::Input::VirtualMotionState VirtualMotion;
   bool PreviousMotionControlsOn = true;
+  bool ScopeAimActive = false;
   uint32_t PreviousControllerButtons = 0;
   uint32_t PendingControllerButtons = 0;
   bool ActiveSingleScreenTouch = false;

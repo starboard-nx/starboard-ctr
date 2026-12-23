@@ -378,6 +378,10 @@ struct TitleHooks {
     // whether any changed. For wording that names hardware the title no
     // longer runs on.
     bool (*PatchDecompressedData)(std::span<uint8_t> data) noexcept = nullptr;
+    // Optional callback returning true during known heavy primary-thread bursts
+    // (such as overworld region-crossing swaps) to temporarily bypass the
+    // pre-step input-frame-delay sleep and give the guest the full VSync budget.
+    bool (*SuppressInputFrameDelay)() noexcept = nullptr;
     // Optional virtual RomFS overlay builder invoked once at mount time with
     // read-only access to the user's base RomFS image (user mods override these).
     void (*BuildVirtualRomFsFiles)(const TitleRomFsReader& reader,

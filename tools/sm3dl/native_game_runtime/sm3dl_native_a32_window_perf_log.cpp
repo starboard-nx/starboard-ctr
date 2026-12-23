@@ -505,7 +505,8 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                << " pacer_vsync=" << (pacerVsyncConfigured ? 1 : 0)
                << " pacer_vsync_waits=" << tail.VsyncAnchoredWaits
                << " pacer_vsync_snap_max_us="
-               << (tail.MaximumVsyncSnapNanoseconds / 1000U);
+               << (tail.MaximumVsyncSnapNanoseconds / 1000U)
+               << " vsync_lock_drains=" << realtimePacer.VsyncLockDrainCount();
           previousSpikes = spikes;
           previousHolds = holds;
           DrainFrameSpikes();

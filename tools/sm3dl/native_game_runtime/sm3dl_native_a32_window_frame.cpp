@@ -1444,10 +1444,13 @@ bool NativeA32WindowSession::RunFrame() {
                 : gFrameDelayState.SingleStepParityNext
                       ? DelayBucket::SingleStep
                       : DelayBucket::SingleNonStep;
+  const auto suppressFrameDelayFn =
+      StarboardCtr::GetTitleHooks().SuppressInputFrameDelay;
   const bool delayEligible =
       !Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() &&
       !resumeDiscontinuity && guestRefreshesDue > 0U &&
-      hostArgs.FixedDeltaSeconds <= 0.0 && !hostArgs.ThroughputBenchmark;
+      hostArgs.FixedDeltaSeconds <= 0.0 && !hostArgs.ThroughputBenchmark &&
+      (suppressFrameDelayFn == nullptr || !suppressFrameDelayFn());
   const double startOffsetPastBoundaryMs =
       (delayEligible && !earlyFrameSlot) ? gFrameDelayState.PrevPassRenderIdleMs : 0.0;
   double plannedStage1DelayMs = 0.0;
@@ -1649,6 +1652,9 @@ bool NativeA32WindowSession::RunFrame() {
   // invert horizontal gyro upon entering binoculars.
   const bool scopeOverlayActive =
       !singleScreenComposerStorage.has_value() ||
+      singleScreenComposerStorage->ScopeOverlayShown();
+  nativeControlPollingState.ScopeAimActive =
+      singleScreenComposerStorage.has_value() &&
       singleScreenComposerStorage->ScopeOverlayShown();
   const bool guestMotionActive =
       !resetFpsCounterAfterResume && scopeOverlayActive &&

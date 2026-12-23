@@ -448,10 +448,12 @@ bool NativeA32Process::OnlySecondaryThreadsReady() const {
             thread.Status != NativeA32ThreadStatus::Running) {
             continue;
         }
-        // Higher-priority system/interrupt threads (lower numeric priority than
-        // the primary thread, e.g. GSP interrupt dispatch and DSP audio) must
-        // never be treated as throttled background/secondary workers.
-        if (thread.Priority < mPrimaryThreadPriority) {
+        // Higher-priority system/interrupt threads (e.g. GSP interrupt dispatch
+        // and DSP audio at priority <= primary - 2) must never be treated as
+        // throttled secondary workers, whereas near-peer async asset/SZS
+        // loaders (priority >= primary - 1, such as sead ResourceMgr at 47 when
+        // primary is 48) are cooperatively budget-sliced.
+        if (!IsSecondaryWorkerPriority(thread.Priority)) {
             return false;
         }
         hasPeerOrBackgroundReady = true;
@@ -482,7 +484,7 @@ uint32_t NativeA32Process::DispatchBlockBudget(uint32_t requested) const {
     const uint32_t secondaryQuantum = NativeSecondaryBlockQuantum();
     if (secondaryQuantum != 0U && mCurrentThreadId != 0U &&
         mCurrentThreadId - 1U < mSecondaryThreads.size() &&
-        mSecondaryThreads[mCurrentThreadId - 1U].Priority >= mPrimaryThreadPriority) {
+        IsSecondaryWorkerPriority(mSecondaryThreads[mCurrentThreadId - 1U].Priority)) {
         return std::min(requested, secondaryQuantum);
     }
     return requested;
@@ -492,43 +494,67 @@ std::optional<uint32_t> NativeA32Process::NextReadyThreadId() const {
     if (!HasReadyThread()) {
         return std::nullopt;
     }
-    uint32_t selectedId = 0;
-    uint32_t selectedPriority = std::numeric_limits<uint32_t>::max();
-    if (mPrimaryThreadStatus == NativeA32ThreadStatus::Ready) {
-        selectedPriority = mPrimaryThreadPriority;
-    }
-    for (const auto& thread : mSecondaryThreads) {
-        if (thread.Status == NativeA32ThreadStatus::Ready &&
-            thread.Priority < selectedPriority) {
-            selectedId = thread.Id;
-            selectedPriority = thread.Priority;
+    const auto selectAmong = [&](bool skipDeferredSecondary) -> std::optional<uint32_t> {
+        bool found = false;
+        uint32_t selectedId = 0;
+        uint32_t selectedPriority = std::numeric_limits<uint32_t>::max();
+        if (mPrimaryThreadStatus == NativeA32ThreadStatus::Ready) {
+            found = true;
+            selectedId = 0;
+            selectedPriority = mPrimaryThreadPriority;
         }
-    }
-    if (mYieldingThread == selectedId) {
-        // svcSleepThread(0) of the selected thread: the next ready thread of
-        // the same priority after it (by id, wrapping) runs instead. Without
-        // this a thread that polls with SleepThread(0) kept a woken thread of
-        // its own priority from ever running (for example, a main thread
-        // polling on a loader thread of the same priority).
-        const auto after = [&](uint32_t id) {
-            return id - selectedId - 1U;  // 0 for the id right after selectedId
-        };
-        std::optional<uint32_t> next;
-        const auto consider = [&](uint32_t id, NativeA32ThreadStatus status,
-                                  uint32_t priority) {
-            if (id != selectedId && status == NativeA32ThreadStatus::Ready &&
-                priority == selectedPriority &&
-                (!next || after(id) < after(*next))) {
-                next = id;
-            }
-        };
-        consider(0U, mPrimaryThreadStatus, mPrimaryThreadPriority);
         for (const auto& thread : mSecondaryThreads) {
-            consider(thread.Id, thread.Status, thread.Priority);
+            if (thread.Status != NativeA32ThreadStatus::Ready) {
+                continue;
+            }
+            if (skipDeferredSecondary && IsSecondaryWorkerPriority(thread.Priority)) {
+                continue;
+            }
+            if (!found || thread.Priority < selectedPriority) {
+                found = true;
+                selectedId = thread.Id;
+                selectedPriority = thread.Priority;
+            }
         }
-        if (next) selectedId = *next;
+        if (!found) {
+            return std::nullopt;
+        }
+        if (mYieldingThread == selectedId) {
+            // svcSleepThread(0) of the selected thread: the next ready thread of
+            // the same priority after it (by id, wrapping) runs instead. Without
+            // this a thread that polls with SleepThread(0) kept a woken thread of
+            // its own priority from ever running (for example, a main thread
+            // polling on a loader thread of the same priority).
+            const auto after = [&](uint32_t id) {
+                return id - selectedId - 1U;  // 0 for the id right after selectedId
+            };
+            std::optional<uint32_t> next;
+            const auto consider = [&](uint32_t id, NativeA32ThreadStatus status,
+                                      uint32_t priority, bool isSecondary) {
+                if (skipDeferredSecondary && isSecondary &&
+                    IsSecondaryWorkerPriority(priority)) {
+                    return;
+                }
+                if (id != selectedId && status == NativeA32ThreadStatus::Ready &&
+                    priority == selectedPriority &&
+                    (!next || after(id) < after(*next))) {
+                    next = id;
+                }
+            };
+            consider(0U, mPrimaryThreadStatus, mPrimaryThreadPriority, false);
+            for (const auto& thread : mSecondaryThreads) {
+                consider(thread.Id, thread.Status, thread.Priority, true);
+            }
+            if (next) selectedId = *next;
+        }
+        return selectedId;
+    };
+    if (mDeferSecondaryWorkers) {
+        if (const auto nonDeferred = selectAmong(true)) {
+            return nonDeferred;
+        }
     }
-    return selectedId;
+    return selectAmong(false);
 }
 
 bool NativeA32Process::SelectReadyThread() {
@@ -663,6 +689,10 @@ NativeA32ProcessRunResult NativeA32Process::Run(
     }
     for (uint32_t transitions = 0; transitions < maxHostTransitions;
          ++transitions) {
+        if (mDeferSecondaryWorkers && OnlySecondaryThreadsReady()) {
+            CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
+            return {NativeA32ProcessRunKind::Yielded, {}, transitions, {}};
+        }
         mPendingFallback = {};
         auto& state = CurrentThreadState();
         const uint32_t dispatchBudget = DispatchBlockBudget(blockLimitPerDispatch);
@@ -672,7 +702,7 @@ NativeA32ProcessRunResult NativeA32Process::Run(
         const bool isSecondaryWorker =
             dispatchThreadId != 0U &&
             (dispatchThreadId - 1U) < mSecondaryThreads.size() &&
-            mSecondaryThreads[dispatchThreadId - 1U].Priority >= mPrimaryThreadPriority;
+            IsSecondaryWorkerPriority(mSecondaryThreads[dispatchThreadId - 1U].Priority);
         ScopedNativeCurrentThreadSecondary secondaryThreadScope(isSecondaryWorker);
         const uint32_t dispatchEntryPc = state.r[15];
         const auto dispatchStart = timed ? TimingClock::now()
