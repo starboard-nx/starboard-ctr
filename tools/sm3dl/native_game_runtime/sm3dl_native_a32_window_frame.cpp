@@ -2744,7 +2744,22 @@ bool NativeA32WindowSession::RunFrame() {
       }
     }
     const auto ovPost = computeOverlayVisibility();
-    const bool modalChromeVisible = ovPost.ModalOpen;
+    static bool autoModalSnapshotLatched = false;
+    if (!ovPost.AutoModalActive) {
+      autoModalSnapshotLatched = false;
+    } else if (!autoModalSnapshotLatched) {
+      const auto bottomFbPost = hostServicesStorage.has_value()
+                                    ? hostServicesStorage->BottomFramebuffer()
+                                    : std::nullopt;
+      if (!bottomFbPost.has_value() ||
+          picaPresentationScheduler.HasFreshNonPrimaryOutput(bottomFbPost->AddressLeft) ||
+          (bottomFbPost->AddressRight != 0U &&
+           picaPresentationScheduler.HasFreshNonPrimaryOutput(bottomFbPost->AddressRight))) {
+        autoModalSnapshotLatched = true;
+      }
+    }
+    const bool modalChromeVisible =
+        ovPost.ModalOpen && (!ovPost.AutoModalActive || autoModalSnapshotLatched);
     const float animDt = static_cast<float>(std::clamp(presentationElapsedSeconds, 0.001, 0.05));
     if (modalChromeVisible && !settingsMenuOpen) {
       centeredOverlayOpenProgress =

@@ -956,6 +956,9 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (erasedAny || !mNonPrimarySnapshotsInvalidated) {
       backend.InvalidateNonPrimaryPicaDisplaySnapshots(
           renderTargetNamespace, sample.TopTransfer.OutputPhysicalAddress);
+      for (auto &slot : mFreshNonPrimaryOutputs) {
+        slot.store(0U, std::memory_order_release);
+      }
       mNonPrimarySnapshotsInvalidated = true;
     }
   }
@@ -1112,6 +1115,28 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         transfer.CompletionId;
     if (!SameTransfer(transfer, sample.TopTransfer)) {
       mNonPrimarySnapshotsInvalidated = false;
+      const uint32_t outAddr = transfer.OutputPhysicalAddress;
+      if (outAddr != 0U) {
+        bool found = false;
+        for (const auto &slot : mFreshNonPrimaryOutputs) {
+          if (slot.load(std::memory_order_relaxed) == outAddr) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          for (auto &slot : mFreshNonPrimaryOutputs) {
+            if (slot.load(std::memory_order_relaxed) == 0U) {
+              slot.store(outAddr, std::memory_order_release);
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            mFreshNonPrimaryOutputs[0].store(outAddr, std::memory_order_release);
+          }
+        }
+      }
     }
     ++mStats.DisplaySnapshotsExecuted;
     topSnapshotExecuted =
@@ -1357,6 +1382,9 @@ void Sm3dlPicaPresentationScheduler::Reset() {
   mCompositionDrawScratch.clear();
   mSnapshotCompletions.clear();
   mNonPrimarySnapshotsInvalidated = false;
+  for (auto &slot : mFreshNonPrimaryOutputs) {
+    slot.store(0U, std::memory_order_release);
+  }
   mBottomSkipTracker.Reset();
   mBottomSkipMenuGate.Reset();
   mDepthPrepassPlainFragmentL1 = {};

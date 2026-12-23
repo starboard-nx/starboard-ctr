@@ -629,8 +629,21 @@ void NativeA32WindowSession::PresentVisualFrame(
         ovPresent.ModalOpen &&
         titleProfile.OverlayStyledModalChrome &&
         !guiFrameActiveThisFrame;
+    const auto bottomFramebuffer = hostServices.BottomFramebuffer();
+    static bool autoModalPresentSnapshotLatched = false;
+    if (!ovPresent.AutoModalActive) {
+      autoModalPresentSnapshotLatched = false;
+    } else if (!autoModalPresentSnapshotLatched) {
+      if (!bottomFramebuffer.has_value() ||
+          picaPresentationScheduler.HasFreshNonPrimaryOutput(bottomFramebuffer->AddressLeft) ||
+          (bottomFramebuffer->AddressRight != 0U &&
+           picaPresentationScheduler.HasFreshNonPrimaryOutput(bottomFramebuffer->AddressRight))) {
+        autoModalPresentSnapshotLatched = true;
+      }
+    }
     const bool presentModalNow =
-        ovPresent.ModalOpen && !skipUnframedSwitchModalFrame;
+        ovPresent.ModalOpen && !skipUnframedSwitchModalFrame &&
+        (!ovPresent.AutoModalActive || autoModalPresentSnapshotLatched);
     // The title's overlay keeps the lower screen's last picture
     // (TitleOverlayLowerPicture::Held).
     const bool holdLowerPicture =
@@ -664,7 +677,6 @@ void NativeA32WindowSession::PresentVisualFrame(
             splitPresent.LowerRect, guestFrameBeginWidth, guestFrameBeginHeight);
       }
     }
-    const auto bottomFramebuffer = hostServices.BottomFramebuffer();
     const auto findBottomTransfer = [&](uint32_t *matchedAddress = nullptr) {
       auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
           displayTransfersByOutput, bottomFramebuffer->AddressLeft);

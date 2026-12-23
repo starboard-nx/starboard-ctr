@@ -180,6 +180,21 @@ public:
   // presented (an output with no snapshot yet still gets its first).
   void SetBottomDisplayHeld(bool held) noexcept { mBottomDisplayHeld = held; }
   [[nodiscard]] bool BottomDisplayHeld() const noexcept { return mBottomDisplayHeld; }
+  // Thread-safe check for whether the render thread has executed a fresh
+  // non-primary display transfer into `outputPhysicalAddress` since the last
+  // non-primary snapshot purge (prevents modal chrome from flashing an empty
+  // frame before the first File Select / menu lower blit lands).
+  [[nodiscard]] bool HasFreshNonPrimaryOutput(uint32_t outputPhysicalAddress) const noexcept {
+    if (outputPhysicalAddress == 0U) {
+      return false;
+    }
+    for (const auto &slot : mFreshNonPrimaryOutputs) {
+      if (slot.load(std::memory_order_acquire) == outputPhysicalAddress) {
+        return true;
+      }
+    }
+    return false;
+  }
   // Cumulative, readable from any thread (perf.txt bottom_skip:): samples by
   // BottomSkipReason, lower draws skipped, transfers left out for a
   // missing source.
@@ -249,6 +264,7 @@ private:
   bool mBottomDisplayTransferNeeded = true;
   bool mBottomDisplayHeld = false;
   bool mNonPrimarySnapshotsInvalidated = false;
+  std::array<std::atomic<uint32_t>, 4U> mFreshNonPrimaryOutputs{};
   std::vector<BottomSkipDraw> mBottomSkipDraws;
   std::vector<BottomSkipRange> mBottomSkipFills;
   std::vector<BottomSkipTransfer> mBottomSkipTransfers;

@@ -1917,6 +1917,7 @@ int main() {
                 error);
         Require(!skipScheduler.HasSnapshot(bottomTransfer, 11U) &&
                     !skipScheduler.LatestSnapshotCompletion(bottomTransfer, 11U).has_value() &&
+                    !skipScheduler.HasFreshNonPrimaryOutput(bottomTransfer.OutputPhysicalAddress) &&
                     skipScheduler.HasSnapshot(topOnlyTr, 11U) &&
                     skipBackend.InvalidateNonPrimaryCalls >= 1U &&
                     skipBackend.LastInvalidateNamespace == 11U &&
