@@ -489,6 +489,7 @@ bool ReadVertexUniforms(Reader& reader,
                         Sm3dlPicaVertexUniformState& value) {
     if (!reader.U32(value.BooleanMask)) return false;
     value.FlipViewport = -1;
+    value.CanonicalizeNormquat = 0;
     value.PaddingZero = 0U;
     for (auto& vector : value.Integers) {
         for (auto& component : vector) {

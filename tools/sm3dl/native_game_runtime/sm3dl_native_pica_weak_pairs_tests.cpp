@@ -4531,6 +4531,267 @@ int main() {
               "v0.3.1 Course Clear: PictureFont20 per-vertex position shift is rejected and snaps");
     }
 
+    // Velocity-predicted Pass 2 outlier pairing:
+    // 1. Multi-step cubic ramp (5 -> 33 -> 63 -> 69 -> 95 -> 112.5 units/tick)
+    //    alongside 3+ stationary siblings for BOTH model draws and stencil
+    //    shadow draws, including async StepPrePrepare <-> Render transition
+    //    handoffs via SyncTemporalHistoryFrom.
+    // 2. Cold-start frustum pop-in confirmation: frame k+1 does NOT blend
+    //    (zero 1-frame cross-pair risk), while frame k+2 collinear continuation
+    //    locks on and blends smoothly at alpha = 0.5.
+    {
+        const auto makePlacedDraw = [&](const Kind& kind, uint64_t submission, float x, float y, float z) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(submission, 31U, kind, 0.0F, 0.0F, 0.0F);
+            auto& u = plan.VertexShader.Uniforms;
+            u.Floats[kOwnRow] = {0.0F, 0.0F, 0.0F, 1.0F};
+            u.Floats[3] = {1.0F, 0.0F, 0.0F, x};
+            u.Floats[4] = {0.0F, 1.0F, 0.0F, y};
+            u.Floats[5] = {0.0F, 0.0F, 1.0F, z};
+            u.Floats[0x5A] = {1.0F, 0.0F, 0.0F, 0.0F};
+            u.Floats[0x5B] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u.Floats[0x5C] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return plan;
+        };
+        const auto drawX = [](const Sm3dlPicaVisualFrameViewSample& sample, size_t index) {
+            const auto& view = sample.Draws[index];
+            const auto& floats =
+                view.VertexUniforms ? view.VertexUniforms->Floats : view.BasePlan->VertexShader.Uniforms.Floats;
+            return floats[3][3];
+        };
+
+        // 1. Cubic ramp for both model and stencil shadow draws, alternating
+        //    two Sm3dlPicaPreparedVisualTransition instances across threads
+        //    to simulate StepPrePrepare <-> Render handoffs.
+        const std::array<float, 6> rampDeltas{{5.0F, 33.0F, 63.0F, 69.0F, 95.0F, 112.5F}};
+        for (const bool testStencil : {false, true}) {
+            const Kind& activeKind = testStencil ? stencil : model;
+            const std::string label = testStencil ? "stencil shadow" : "model";
+            Sm3dlPicaPreparedVisualTransition renderTr;
+            Sm3dlPicaPreparedVisualTransition asyncTr;
+            std::vector<Sm3dlPicaVisualFrame> frames;
+            float actorX = 50.0F;
+            uint64_t seq = testStencil ? 12000U : 11000U;
+            auto pushFrame = [&](float x) {
+                Sm3dlPicaVisualFrame frame;
+                frame.Sequence = seq++;
+                for (int s = 0; s < 4; ++s) {
+                    const float sx = 1000.0F + 200.0F * static_cast<float>(s);
+                    frame.Draws.push_back(makePlacedDraw(
+                        activeKind, frame.Sequence * 100U + static_cast<uint64_t>(s + 1), sx, 0.0F, 0.0F));
+                }
+                frame.Draws.push_back(makePlacedDraw(activeKind, frame.Sequence * 100U + 9U, x, 0.0F, 0.0F));
+                frames.push_back(std::move(frame));
+            };
+            pushFrame(actorX);
+            for (const float delta : rampDeltas) {
+                actorX += delta;
+                pushFrame(actorX);
+            }
+            for (size_t step = 0; step < rampDeltas.size(); ++step) {
+                const auto& prev = frames[step];
+                const auto& cur = frames[step + 1U];
+                bool prepared = false;
+                if (step % 2U == 0U) {
+                    // Simulate async worker thread preparing the transition, then handoff swap.
+                    std::thread worker([&] { prepared = asyncTr.Prepare(prev, cur); });
+                    worker.join();
+                    std::swap(renderTr, asyncTr);
+                    asyncTr.SyncTemporalHistoryFrom(renderTr);
+                } else {
+                    // Simulate synchronous Render-thread fallback preparing the transition.
+                    prepared = renderTr.Prepare(prev, cur);
+                    asyncTr.SyncTemporalHistoryFrom(renderTr);
+                }
+                Sm3dlPicaVisualFrameViewSample sample;
+                const bool sampled = prepared && renderTr.Sample(prev, cur, 0.5F, sample) &&
+                                     sample.Draws.size() == 5U;
+                uint8_t matchKind = 255U;
+                const int64_t prevIdx = renderTr.PreviousIndexOf(4U, &matchKind);
+                const float prevX = prev.Draws[4].VertexShader.Uniforms.Floats[3][3];
+                const float curX = cur.Draws[4].VertexShader.Uniforms.Floats[3][3];
+                const float expectedMid = 0.5F * (prevX + curX);
+                Check(sampled && prevIdx == 4 && matchKind == 1U && Near(drawX(sample, 4U), expectedMid),
+                      "velocity-predicted Pass 2 (" + label + " step " + std::to_string(step) +
+                          ", delta=" + std::to_string(rampDeltas[step]) +
+                          ") pairs strictly and blends to midpoint across thread handoff");
+            }
+        }
+
+        // 2. Cold-start frustum pop-in bootstrap (1-frame confirmation):
+        //    Fast actor enters already moving +100 units/tick alongside 4
+        //    stationary siblings. Frame k+1 must NOT blend (zero 1-frame
+        //    cross-pair risk), while frame k+2 collinear continuation locks on
+        //    and blends cleanly at alpha = 0.5.
+        for (const bool testStencil : {false, true}) {
+            const Kind& activeKind = testStencil ? stencil : model;
+            const std::string label = testStencil ? "stencil shadow" : "model";
+            Sm3dlPicaPreparedVisualTransition tr;
+            const auto buildFrame = [&](uint64_t seq, float actorX) {
+                Sm3dlPicaVisualFrame frame;
+                frame.Sequence = seq;
+                for (int s = 0; s < 4; ++s) {
+                    const float sx = 1000.0F + 200.0F * static_cast<float>(s);
+                    frame.Draws.push_back(makePlacedDraw(
+                        activeKind, seq * 100U + static_cast<uint64_t>(s + 1), sx, 0.0F, 0.0F));
+                }
+                frame.Draws.push_back(makePlacedDraw(activeKind, seq * 100U + 9U, actorX, 0.0F, 0.0F));
+                return frame;
+            };
+            const uint64_t baseSeq = testStencil ? 14000U : 13000U;
+            const Sm3dlPicaVisualFrame f0 = buildFrame(baseSeq, 100.0F);
+            const Sm3dlPicaVisualFrame f1 = buildFrame(baseSeq + 1U, 200.0F);
+            const Sm3dlPicaVisualFrame f2 = buildFrame(baseSeq + 2U, 300.0F);
+
+            Sm3dlPicaVisualFrameViewSample s1;
+            const bool ok1 = tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, s1) && s1.Draws.size() == 5U;
+            Check(ok1 && tr.PreviousIndexOf(4U) < 0 && Near(drawX(s1, 4U), 200.0F),
+                  "cold-start pop-in (" + label + ") does NOT cross-pair or blend frame k+1");
+
+            Sm3dlPicaVisualFrameViewSample s2;
+            const bool ok2 = tr.Prepare(f1, f2) && tr.Sample(f1, f2, 0.5F, s2) && s2.Draws.size() == 5U;
+            uint8_t kind2 = 255U;
+            const int64_t prev2 = tr.PreviousIndexOf(4U, &kind2);
+            Check(ok2 && prev2 == 4 && kind2 == 1U && Near(drawX(s2, 4U), 250.0F),
+                  "cold-start pop-in (" + label + ") locks on frame k+2 collinear continuation and blends to midpoint");
+        }
+    }
+
+    // Equal-cardinality sliding 2D UI panes (StageStartInfo / FileSelect / Pause /
+    // PhotoAlbum): both uniform-moved and per-vertex-moved dynamic-VBO quads
+    // interpolate at alpha = 0.5 while UV swaps remain rejected.
+    {
+        struct UiVert {
+            float Pos[3];
+            float Uv[2];
+        };
+        const auto makeUiQuad = [&](uint64_t sub, uint64_t key, uint32_t vtxOffset,
+                                    uint32_t dataOffset, uint32_t physBase,
+                                    uint32_t texW, uint32_t texH, uint32_t texAddr,
+                                    float vertPosX, float uvShift, float uniformTx) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 700U;
+            plan.VertexCount = 6U;
+            plan.BaseVertex = 0U;
+            plan.Indexed = false;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.Viewport.WideCanvasShift = 0.0F;
+            plan.State.VertexInput.PhysicalBaseAddress = physBase;
+            plan.State.VertexInput.VertexOffset = vtxOffset;
+            plan.State.VertexInput.AttributeCount = 2U;
+            plan.State.VertexInput.Loaders[0].PhysicalAddress = physBase + dataOffset;
+            plan.State.VertexInput.Loaders[0].DataOffset = dataOffset;
+            plan.State.VertexInput.Loaders[0].ByteStride = sizeof(UiVert);
+            plan.State.VertexInput.Loaders[0].ComponentCount = 2U;
+            Sm3dlPicaVulkanVertexBinding vb;
+            vb.Binding = 0U;
+            vb.ByteStride = sizeof(UiVert);
+            vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+            vb.Bytes.resize(6U * sizeof(UiVert));
+            for (size_t i = 0U; i < 6U; ++i) {
+                UiVert v{};
+                v.Pos[0] = vertPosX + static_cast<float>(i % 2U) * 16.0F;
+                v.Pos[1] = static_cast<float>(i / 2U) * 16.0F;
+                v.Pos[2] = 0.0F;
+                v.Uv[0] = uvShift + static_cast<float>(i % 2U);
+                v.Uv[1] = static_cast<float>(i / 2U) * 0.5F;
+                std::memcpy(vb.Bytes.data() + i * sizeof(UiVert), &v, sizeof(UiVert));
+            }
+            plan.VertexBindings.push_back(std::move(vb));
+            plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+            plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 12U});
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = texW;
+            tex.State.Height = texH;
+            tex.State.PhysicalAddress = texAddr;
+            plan.Textures.push_back(tex);
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {1.0F, 0.0F, 0.0F, uniformTx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+            return plan;
+        };
+
+        // Two equal-cardinality uniform-moved panes (same geometry, dynamic VBO).
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 15000U;
+            f1.Sequence = 15001U;
+            for (uint32_t i = 0U; i < 2U; ++i) {
+                f0.Draws.push_back(makeUiQuad(1U + i, 12001U, i * 6U, i * 0x100U, 0x14100000U,
+                                              256U, 128U, 0x18900000U, 0.0F, 0.0F, 20.0F + 10.0F * float(i)));
+                f1.Draws.push_back(makeUiQuad(11U + i, 12001U, 24U + i * 6U, 0x400U + i * 0x100U, 0x14104000U,
+                                              256U, 128U, 0x18900000U, 0.0F, 0.0F, 70.0F + 10.0F * float(i)));
+            }
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 2U;
+            const auto txAt = [&](size_t idx) {
+                return sample.Draws[idx].VertexUniforms.has_value()
+                           ? sample.Draws[idx].VertexUniforms->Floats[4][3]
+                           : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[4][3];
+            };
+            Check(ok && stats.StructuralOrdinalMatchedDraws == 2U && stats.PipelineOrdinalMatchedDraws == 0U &&
+                      Near(txAt(0U), 45.0F) && Near(txAt(1U), 55.0F),
+                  "equal-cardinality dynamic-VBO uniform-moved 2D UI panes interpolate at alpha=0.5");
+        }
+
+        // Two equal-cardinality per-vertex-moved panes (Location 0 moves, UVs identical, dynamic VBO).
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 15002U;
+            f1.Sequence = 15003U;
+            for (uint32_t i = 0U; i < 2U; ++i) {
+                f0.Draws.push_back(makeUiQuad(1U + i, 12002U, i * 6U, i * 0x100U, 0x14110000U,
+                                              256U, 128U, 0x18910000U, 10.0F + 40.0F * float(i), 0.0F, 0.0F));
+                f1.Draws.push_back(makeUiQuad(11U + i, 12002U, 24U + i * 6U, 0x400U + i * 0x100U, 0x14114000U,
+                                              256U, 128U, 0x18910000U, 30.0F + 40.0F * float(i), 0.0F, 0.0F));
+            }
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 2U;
+            const auto posXAt = [&](size_t idx) -> float {
+                if (!sample.Draws[idx].HasVertexBindingOverrides || sample.Draws[idx].VertexBindings.empty()) {
+                    return -1.0F;
+                }
+                const auto bytes = sample.Draws[idx].VertexBindings[0].ResolvedBytes();
+                UiVert v{};
+                if (bytes.size() < sizeof(v)) return -1.0F;
+                std::memcpy(&v, bytes.data(), sizeof(v));
+                return v.Pos[0];
+            };
+            Check(ok && stats.StructuralOrdinalMatchedDraws == 2U && stats.PipelineOrdinalMatchedDraws == 0U &&
+                      Near(posXAt(0U), 20.0F) && Near(posXAt(1U), 60.0F),
+                  "equal-cardinality dynamic-VBO per-vertex-moved 2D UI panes interpolate at alpha=0.5");
+        }
+
+        // Two equal-cardinality panes whose UVs changed (glyph swap) stay excluded.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 15004U;
+            f1.Sequence = 15005U;
+            for (uint32_t i = 0U; i < 2U; ++i) {
+                f0.Draws.push_back(makeUiQuad(1U + i, 12003U, i * 6U, i * 0x100U, 0x14120000U,
+                                              256U, 128U, 0x18920000U, 10.0F, 0.0F, 0.0F));
+                f1.Draws.push_back(makeUiQuad(11U + i, 12003U, 24U + i * 6U, 0x400U + i * 0x100U, 0x14124000U,
+                                              256U, 128U, 0x18920000U, 30.0F, 0.25F, 0.0F));
+            }
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 2U;
+            Check(ok && stats.PipelineOrdinalMatchedDraws == 2U &&
+                      !sample.Draws[0].HasVertexBindingOverrides &&
+                      !sample.Draws[1].HasVertexBindingOverrides,
+                  "equal-cardinality dynamic-VBO 2D UI panes with UV swaps stay excluded");
+        }
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

@@ -568,6 +568,58 @@ bool Sm3dlPicaVisualFrameAccumulator::ViewDependencyWork(
     return true;
 }
 
+bool Sm3dlPicaVisualFrameAccumulator::ViewUnexecutedRawCopyWork(
+    uint64_t targetCompletionId,
+    Sm3dlPicaVisualFrameViewSample& output) {
+    if (targetCompletionId == 0U ||
+        targetCompletionId <= mDependencyExecutedThroughCompletionId) {
+        return false;
+    }
+    size_t firstTransfer = 0U;
+    std::optional<uint64_t> executedDraw;
+    std::optional<size_t> targetIndex;
+    for (size_t index = 0U; index < mPendingDisplayTransfers.size(); ++index) {
+        const auto& transfer = mPendingDisplayTransfers[index];
+        if (transfer.Transfer.TextureCopyBytes == 0U) continue;
+        if (transfer.CompletionId <= mDependencyExecutedThroughCompletionId) {
+            firstTransfer = index + 1U;
+            executedDraw = transfer.AfterDrawSubmissionId;
+        }
+        if (transfer.CompletionId == targetCompletionId) {
+            targetIndex = index;
+            break;
+        }
+    }
+    if (!targetIndex.has_value() || *targetIndex < firstTransfer) {
+        return false;
+    }
+    const uint64_t lastDraw = mPendingDisplayTransfers[*targetIndex].AfterDrawSubmissionId;
+    output.TopTransfer = {};
+    output.Draws.clear();
+    for (const auto& draw : mPendingDraws) {
+        if ((!executedDraw || draw.SubmissionId > *executedDraw) &&
+            draw.SubmissionId <= lastDraw) {
+            output.Draws.push_back({.BasePlan = &draw});
+        }
+    }
+    const auto firstFill = std::find_if(
+        mPendingMemoryFills.begin(), mPendingMemoryFills.end(),
+        [executedDraw](const auto& fill) {
+            return !executedDraw || fill.BeforeDrawSubmissionId > *executedDraw;
+        });
+    const auto endFill = std::find_if(
+        firstFill, mPendingMemoryFills.end(),
+        [lastDraw](const auto& fill) {
+            return fill.BeforeDrawSubmissionId > lastDraw;
+        });
+    output.MemoryFills = {firstFill, endFill};
+    output.DisplayTransfers =
+        std::span<const Sm3dlPicaDisplayTransferSubmission>(
+            mPendingDisplayTransfers).subspan(
+                firstTransfer, (*targetIndex + 1U) - firstTransfer);
+    return true;
+}
+
 bool Sm3dlPicaVisualFrameAccumulator::ResolveDeferredDraws(
     uint64_t throughSubmissionId,
     const std::function<bool(Sm3dlPicaVulkanDrawPlan&)>& resolve) {
@@ -579,9 +631,13 @@ bool Sm3dlPicaVisualFrameAccumulator::ResolveDeferredDraws(
     return true;
 }
 
-void Sm3dlPicaVisualFrameAccumulator::CompleteDependencyWork(bool executedOnGpu) {
+void Sm3dlPicaVisualFrameAccumulator::CompleteDependencyWork(
+    bool executedOnGpu,
+    std::optional<uint64_t> throughCompletionId) {
     for (auto& transfer : mPendingDisplayTransfers) {
-        if (transfer.Transfer.TextureCopyBytes != 0U) {
+        if (transfer.Transfer.TextureCopyBytes != 0U &&
+            (!throughCompletionId.has_value() ||
+             transfer.CompletionId <= *throughCompletionId)) {
             transfer.SignalInterrupt = false;
             if (executedOnGpu &&
                 transfer.CompletionId > mDependencyExecutedThroughCompletionId) {

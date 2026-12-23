@@ -696,6 +696,74 @@ void Bench(size_t targetDraws, size_t frames) {
                 static_cast<double>(timing.SamplingNanoseconds) / 1e6 / transitions);
 }
 
+void TestSyntheticLightingRevisionMemo() {
+    Rng rng(0x4C1647ULL);
+    Scene scene(rng, 8U);
+    auto prev = scene.Next(1U, rng, false);
+    auto cur = scene.Next(2U, rng, false);
+    Require(prev.Draws.size() >= 4U && cur.Draws.size() >= 4U, "lighting memo test needs >= 4 draws");
+    // Ensure draws 0..2 share identical non-zero (prevRev, curRev) lighting pairs
+    // with differing lighting values, while draw 3 has lighting disabled.
+    const uint64_t kPrevRev = 10001ULL | kSm3dlPicaLightingRevisionCleanBit;
+    const uint64_t kCurRev = 10002ULL | kSm3dlPicaLightingRevisionCleanBit;
+    for (size_t i = 0; i < 3U; ++i) {
+        auto& pL = prev.Draws[i].FragmentShader.Uniforms;
+        auto& cL = cur.Draws[i].FragmentShader.Uniforms;
+        pL.Lighting = {};
+        cL.Lighting = {};
+        pL.Lighting.GlobalAmbient = {0.2F, 0.4F, 0.6F, 1.0F};
+        cL.Lighting.GlobalAmbient = {0.8F, 0.6F, 0.2F, 1.0F};
+        pL.Lighting.Diffuse[0] = {0.1F, 0.2F, 0.3F, 1.0F};
+        cL.Lighting.Diffuse[0] = {0.9F, 0.8F, 0.7F, 1.0F};
+        pL.LightingRevision = kPrevRev;
+        cL.LightingRevision = kCurRev;
+    }
+    prev.Draws[3].FragmentShader.Uniforms.LightingRevision = kSm3dlPicaLightingDisabledRevision;
+    cur.Draws[3].FragmentShader.Uniforms.LightingRevision = kSm3dlPicaLightingDisabledRevision;
+    cur.Draws[3].FragmentShader.Uniforms.FogColor = {0.9F, 0.1F, 0.2F, 1.0F};
+    prev.Draws[3].FragmentShader.Uniforms.FogColor = {0.1F, 0.9F, 0.8F, 1.0F};
+
+    Sm3dlPicaPreparedVisualTransition tr;
+    Require(tr.Prepare(prev, cur), "lighting memo Prepare failed");
+    Sm3dlPicaVisualFrameViewSample sampleA, sampleB;
+    Require(tr.Sample(prev, cur, 0.5F, sampleA), "lighting memo Sample A failed");
+    Require(tr.Sample(prev, cur, 0.25F, sampleB), "lighting memo Sample B failed");
+
+    uint64_t sharedRevA = 0U;
+    uint64_t sharedRevB = 0U;
+    size_t checkedShared = 0U;
+    for (size_t i = 0; i < 3U && i < sampleA.Draws.size(); ++i) {
+        if (!sampleA.Draws[i].FragmentUniforms.has_value()) continue;
+        const auto& fA = *sampleA.Draws[i].FragmentUniforms;
+        const auto& fB = *sampleB.Draws[i].FragmentUniforms;
+        Require(fA.LightingRevision != 0U &&
+                    fA.LightingRevision != kSm3dlPicaLightingDisabledRevision &&
+                    (fA.LightingRevision & kSm3dlPicaLightingRevisionCleanBit) == 0U,
+                "synthetic LightingRevision must be non-zero, non-disabled, non-clean-bit");
+        Require(std::fabs(fA.Lighting.GlobalAmbient[0] - 0.5F) < 1.0e-5F &&
+                    std::fabs(fB.Lighting.GlobalAmbient[0] - 0.35F) < 1.0e-5F,
+                "interpolated lighting values mismatch");
+        if (sharedRevA == 0U) {
+            sharedRevA = fA.LightingRevision;
+            sharedRevB = fB.LightingRevision;
+        } else {
+            Require(fA.LightingRevision == sharedRevA,
+                    "draws sharing (prevRev, curRev) in one sample must share synthetic LightingRevision");
+            Require(fB.LightingRevision == sharedRevB,
+                    "draws sharing (prevRev, curRev) in second sample must share synthetic LightingRevision");
+        }
+        ++checkedShared;
+    }
+    Require(checkedShared >= 2U, "expected >= 2 shared-lighting draws in sample");
+    Require(sharedRevA != sharedRevB && sharedRevB > sharedRevA,
+            "separate Sample calls must mint distinct monotonic synthetic LightingRevisions");
+    if (sampleA.Draws.size() > 3U && sampleA.Draws[3].FragmentUniforms.has_value()) {
+        Require(sampleA.Draws[3].FragmentUniforms->LightingRevision ==
+                    kSm3dlPicaLightingDisabledRevision,
+                "disabled lighting draw must retain kSm3dlPicaLightingDisabledRevision");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -758,6 +826,7 @@ int main(int argc, char** argv) {
     Require(coverage.StrictUnique && coverage.StrictOrdinal && coverage.Structural && coverage.Pipeline &&
                 coverage.Ambiguous && coverage.PerVertex && coverage.PerInstance && coverage.Carried,
             "a matching or sampling path was never exercised");
+    TestSyntheticLightingRevisionMemo();
     std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: ok");
     return 0;
 }
