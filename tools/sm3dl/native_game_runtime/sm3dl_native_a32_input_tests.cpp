@@ -2782,6 +2782,28 @@ int main(int argc, char** argv) {
                         spXform.RightStickInvertX && spXform.RightStickInvertY &&
                         spInv.Hid.GyroscopeDegreesPerSecond[0] * spBase.Hid.GyroscopeDegreesPerSecond[0] < 0.0F,
                     "Southpaw right-stick movement must stay un-inverted while virtual aim inverts");
+
+            // Binoculars / Cannon scope overlay active: CirclePad X/Y inverts cleanly
+            // (for both normal and Southpaw configs) without double-inverting or
+            // affecting regular non-scope movement.
+            auto normalOut = MapNativeControlInput(cfg, baseHost);
+            const int16_t origCpX = normalOut.Hid.CirclePadX;
+            const int16_t origCpY = normalOut.Hid.CirclePadY;
+            Require(origCpX != 0 && origCpY != 0, "base host left stick should drive non-zero CirclePad");
+            ApplyNativeScopeCirclePadAimInvert(false, true, true, normalOut);
+            Require(normalOut.Hid.CirclePadX == origCpX && normalOut.Hid.CirclePadY == origCpY,
+                    "CirclePad must stay un-inverted outside scope overlays");
+            ApplyNativeScopeCirclePadAimInvert(true, true, false, normalOut);
+            Require(normalOut.Hid.CirclePadX == -origCpX && normalOut.Hid.CirclePadY == origCpY,
+                    "Scope Invert Aim X must flip CirclePadX only");
+            ApplyNativeScopeCirclePadAimInvert(true, false, true, normalOut);
+            Require(normalOut.Hid.CirclePadX == -origCpX && normalOut.Hid.CirclePadY == -origCpY,
+                    "Scope Invert Aim Y must flip CirclePadY only");
+            auto spScope = spInv;
+            ApplyNativeScopeCirclePadAimInvert(true, true, true, spScope);
+            Require(spScope.Hid.CirclePadX == -spBase.Hid.CirclePadX &&
+                        spScope.Hid.CirclePadY == -spBase.Hid.CirclePadY,
+                    "Southpaw CirclePad must invert once (not double-invert) inside scope overlays");
         }
     }
 

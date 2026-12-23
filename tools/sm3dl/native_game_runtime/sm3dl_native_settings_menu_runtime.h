@@ -162,8 +162,9 @@ void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart,
 // title's OnSettingChanged runs, as for a change made in the menu. Returns
 // false for an unknown key, a value out of range or no change.
 bool SetTitleSetting(std::string_view key, int valueIndex);
-// Live toggle for in-game PICA distance fog (on by default).
+// Live strength slider for in-game PICA distance fog (0..100%, default 100%).
 [[nodiscard]] bool DistanceFogOn();
+[[nodiscard]] uint32_t DistanceFogPercent();
 // Live HD texture pack decode downscale shift (0 = Full, 1 = Half, 2 = Quarter).
 [[nodiscard]] uint8_t HdTextureScaleShift();
 // Quick savestate controller shortcuts (L3 + L save / L3 + R load). Off by default.

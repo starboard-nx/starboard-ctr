@@ -778,6 +778,20 @@ int main(int argc, char** argv) {
                             addEntry(libcFns.NwStrPairFindNeg1Pc, &sm3dl_fast_nw_strpair_neg1_entry, "nw_strpair_neg1");
                             addEntry(libcFns.NwStrPairFindU16MaxPc, &sm3dl_fast_nw_strpair_u16max_entry, "nw_strpair_u16max");
                             addEntry(libcFns.ResTableFindPc, &sm3dl_fast_res_table_find_entry, "res_table_find");
+                            Sm3dlNativeGame::SetCtrFastRuntimeExtraConfig({
+                                libcFns.SeadSlotArrayDefaultSlotOff,
+                                libcFns.NwBchVramFlagAddr,
+                                libcFns.KclCollisionInitPc,
+                                libcFns.KclCollisionInitNewPc,
+                                libcFns.KclCollisionInitGlobAddr,
+                            });
+                            addEntry(libcFns.SeadSlotArrayFindPc, &sm3dl_fast_sead_slot_array_find_entry, "sead_slot_find");
+                            addEntry(libcFns.NwBchRelocatePc, &sm3dl_fast_nw_bch_relocate_entry, "nw_bch_reloc");
+                            if (libcFns.KclCollisionInitPc != 0U) {
+                                patches.push_back({libcFns.KclCollisionInitPc,
+                                                   reinterpret_cast<uintptr_t>(&sm3dl_fast_kcl_init_entry),
+                                                   "kcl_init", false});
+                            }
                             Sm3dlNativeGame::SetCtrFastThumbTargets({
                                 libcFns.CxaGuardAcquirePc,
                                 libcFns.AeabiVecCtorNoCookieNoDtorPc,
@@ -833,7 +847,8 @@ int main(int argc, char** argv) {
                                 "lnif=0x%08X lner=0x%08X pasb=0x%08X atan=0x%08X sc=0x%08X "
                                 "csent=0x%08X cs16=0x%08X cslev=0x%08X cxa=0x%08X vct=0x%08X vdt=0x%08X "
                                 "tpnz=0x%08X tmcmp=0x%08X twlen=0x%08X twncmp=0x%08X "
-                                "eflk=0x%08X slnk=0x%08X epair=0x%08X spair=0x%08X rtab=0x%08X%s\n",
+                                "eflk=0x%08X slnk=0x%08X epair=0x%08X spair=0x%08X rtab=0x%08X "
+                                "ssaf=0x%08X bchr=0x%08X kcl=0x%08X%s\n",
                                 libcFns.Count(), libcFns.MemcpyPc, libcFns.MemcpyV6Pc, libcFns.Memcpy4Pc,
                                 libcFns.MemmovePc, libcFns.MemclrPc, libcFns.Memclr4Pc,
                                 libcFns.MemsetPc, libcFns.IdivmodPc, libcFns.UidivmodPc,
@@ -869,6 +884,9 @@ int main(int argc, char** argv) {
                                 libcFns.NwEflkFindPc, libcFns.NwSlnkFindPc,
                                 libcFns.NwStrPairFindNeg1Pc, libcFns.NwStrPairFindU16MaxPc,
                                 libcFns.ResTableFindPc,
+                                libcFns.SeadSlotArrayFindPc,
+                                libcFns.NwBchRelocatePc,
+                                libcFns.KclCollisionInitPc,
                                 bootPatchCacheHit ? " (cached)" : "");
                         }
                     } else {

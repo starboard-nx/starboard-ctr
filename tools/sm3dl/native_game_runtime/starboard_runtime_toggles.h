@@ -17,6 +17,8 @@ void ClearHotSavestateCache() noexcept;
 
 // PICA runtime switches (defined in sm3dl_native_pica_vulkan_bridge.cpp,
 // sm3dl_native_pica_presentation_scheduler.cpp, sm3dl_native_pica_visual_frame.cpp).
+void SetPicaDistanceFogStrengthPercent(uint32_t percent) noexcept;
+[[nodiscard]] uint32_t PicaDistanceFogStrengthPercent() noexcept;
 void SetPicaDistanceFogEnabled(bool enabled) noexcept;
 [[nodiscard]] int Sm3dlPicaConfiguredDepthPrepassMenuValue();
 void SetSm3dlPicaDepthPrepassMenuValue(int value);

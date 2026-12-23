@@ -657,8 +657,16 @@ int main() {
             r.Label = "Distance fog";
             r.Category = "Display";
             r.When = Applies::Now;
-            r.Values = {{"off", std::string("0"), 0U}, {"on", std::string("1"), 0U}};
-            r.Configured = r.Current = 1;
+            r.Values = {
+                {"0%", std::string("0"), 0U},   {"10%", std::string("10"), 0U},
+                {"20%", std::string("20"), 0U}, {"30%", std::string("30"), 0U},
+                {"40%", std::string("40"), 0U}, {"50%", std::string("50"), 0U},
+                {"60%", std::string("60"), 0U}, {"70%", std::string("70"), 0U},
+                {"80%", std::string("80"), 0U}, {"90%", std::string("90"), 0U},
+                {"100%", std::string("100"), 0U},
+            };
+            r.Configured = r.Current = 10;
+            r.IsSlider = true;
             rows.push_back(std::move(r));
         }
         {
@@ -697,18 +705,24 @@ int main() {
         Require(ch.has_value() && display.Find("hide_hud")->Current == 0 && !display.FileText(0U).has_value(),
                 "hide_hud toggles back off and deletes file");
 
-        // distance_fog: default on -> off ("0") -> on ("1").
+        // distance_fog: slider 0%..100% (default 100%, clamps without wrapping).
         Step(display, down); Step(display, none);
-        Require(display.Selected() == 1U && display.Find("distance_fog")->Current == 1,
-                "distance_fog defaults to on");
+        Require(display.Selected() == 1U && display.Find("distance_fog")->Current == 10 &&
+                    display.Find("distance_fog")->IsSlider,
+                "distance_fog defaults to 100% slider");
         Step(display, left, &ch); Step(display, none);
-        Require(ch.has_value() && display.Find("distance_fog")->Current == 0 &&
-                    display.FileText(1U) == std::optional<std::string>("0"),
-                "distance_fog off writes 0 so disabled state persists");
+        Require(ch.has_value() && display.Find("distance_fog")->Current == 9 &&
+                    display.FileText(1U) == std::optional<std::string>("90"),
+                "distance_fog Left steps down from 100% to 90% and writes 90");
         Step(display, right, &ch); Step(display, none);
-        Require(ch.has_value() && display.Find("distance_fog")->Current == 1 &&
-                    display.FileText(1U) == std::optional<std::string>("1"),
-                "distance_fog on writes 1");
+        Require(ch.has_value() && display.Find("distance_fog")->Current == 10 &&
+                    display.FileText(1U) == std::optional<std::string>("100"),
+                "distance_fog Right steps back up to 100% and writes 100");
+        // Slider clamps at 100% rather than wrapping to 0%.
+        ch.reset();
+        Step(display, right, &ch); Step(display, none);
+        Require(!ch.has_value() && display.Find("distance_fog")->Current == 10,
+                "distance_fog slider clamps at 100%");
 
         // hd_texture_scale: Full (nullopt) -> Half ("half") -> Quarter ("quarter"), wraps on Left/Right.
         Step(display, down); Step(display, none);

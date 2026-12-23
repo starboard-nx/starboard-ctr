@@ -26,9 +26,12 @@ struct Sm3dlPicaAlphaTest {
 };
 Sm3dlPicaAlphaTest DecodeSm3dlPicaAlphaTest(uint32_t alphaTestRegister);
 
-// Live distance-fog toggle (default enabled). Disabling substitutes an
-// identity fog LUT and clears the parametric fog mode bit so precompiled
-// shader packs remain 100% cache-hit with zero recompilation.
+// Live distance-fog strength slider (0..100%, default 100%). Disabling (0%)
+// substitutes an identity fog LUT and clears the parametric fog mode bit;
+// intermediate strengths (1..99%) scale the fog LUT smoothly toward identity
+// so precompiled shader packs remain 100% cache-hit with zero recompilation.
+void SetPicaDistanceFogStrengthPercent(uint32_t percent) noexcept;
+[[nodiscard]] uint32_t PicaDistanceFogStrengthPercent() noexcept;
 void SetPicaDistanceFogEnabled(bool enabled) noexcept;
 [[nodiscard]] bool PicaDistanceFogDisabled() noexcept;
 

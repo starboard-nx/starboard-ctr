@@ -2471,6 +2471,8 @@ PollNativeA32Input(Fast::Fast3dWindow &window,
                                      &pollingState.RightStickProfile,
                                      guestRefreshWillConsume,
                                      guestMotionActive ? &pollingState.VirtualMotion : nullptr);
+  Sm3dlNativeGame::ApplyNativeScopeCirclePadAimInvert(
+      pollingState.ScopeAimActive, aimInvX, aimInvY, frame);
 #if defined(__SWITCH__)
   // Sampled every poll so a press latched outside a touch-enabled page is
   // consumed (and so never replayed when one opens).
@@ -2827,14 +2829,15 @@ void RefreshLivePadSticksForHid(
         SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
   }
   Sm3dlNativeGame::NativeAimProfileTransform effectiveAimTransform = aimTransform;
+  const bool liveAimInvX = Sm3dlNativeGame::SettingsMenuRuntime::InvertAimX();
+  const bool liveAimInvY = Sm3dlNativeGame::SettingsMenuRuntime::InvertAimY();
   Sm3dlNativeGame::ApplyNativeRightStickAimInvert(
-      config,
-      Sm3dlNativeGame::SettingsMenuRuntime::InvertAimX(),
-      Sm3dlNativeGame::SettingsMenuRuntime::InvertAimY(),
-      stickHost, effectiveAimTransform);
+      config, liveAimInvX, liveAimInvY, stickHost, effectiveAimTransform);
   auto rightStickCopy = pollingState.RightStickProfile;
-  const auto stickFrame = MapNativeControlInput(
+  auto stickFrame = MapNativeControlInput(
       config, stickHost, effectiveAimTransform, &rightStickCopy, false, nullptr);
+  Sm3dlNativeGame::ApplyNativeScopeCirclePadAimInvert(
+      pollingState.ScopeAimActive, liveAimInvX, liveAimInvY, stickFrame);
   const bool digitalCirclePadHeld =
       pollingState.PhysicalActions[static_cast<size_t>(
           Sm3dlNativeGame::NativeControlAction::MoveForward)] ||

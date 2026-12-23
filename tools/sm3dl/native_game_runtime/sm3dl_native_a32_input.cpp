@@ -370,6 +370,26 @@ void ApplyNativeRightStickAimInvert(
     }
 }
 
+void ApplyNativeScopeCirclePadAimInvert(
+    bool scopeAimActive,
+    bool invertAimX,
+    bool invertAimY,
+    NativeA32InputFrame& frame) noexcept {
+    if (!scopeAimActive || (!invertAimX && !invertAimY)) {
+        return;
+    }
+    const auto negateCircle = [](int16_t value) noexcept {
+        return static_cast<int16_t>(
+            std::clamp(-static_cast<int32_t>(value), -32767, 32767));
+    };
+    if (invertAimX) {
+        frame.Hid.CirclePadX = negateCircle(frame.Hid.CirclePadX);
+    }
+    if (invertAimY) {
+        frame.Hid.CirclePadY = negateCircle(frame.Hid.CirclePadY);
+    }
+}
+
 NativeA32TouchMapping MapHostPointerToNativeA32Touch(
     int32_t pointerX, int32_t pointerY, uint32_t hostWidth,
     uint32_t hostHeight, bool pointerPressed,

@@ -298,7 +298,7 @@ struct State {
     int BottomScreenStyle = 0; // 0 = centred overlay / modal only, 1 = corner PiP / minimap
     bool HudOverlay = true;
     bool HideHud = false;
-    bool DistanceFog = true;
+    uint32_t DistanceFogPercent = 100U;
     uint8_t HdTextureScaleShift = 0U;
     bool DockedMode = true;
     int HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);

@@ -773,10 +773,45 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
     {
-        // In-game PICA distance fog (on by default; "0"/"off"/"false" disables).
+        // In-game PICA distance fog strength slider (Off / 10%..100% in 10%
+        // steps; 100% default with no file; backward-compatible with legacy
+        // "0"/"off"/"false" -> Off and "1"/"on"/"true" -> 100%).
+        Row row;
+        row.Key = row.File = "distance_fog";
+        row.Label = "Distance fog";
+        row.When = Applies::Now;
+        row.IsSlider = true;
+        row.Values = {
+            {"Off", std::string("0"), 0U},   {"10%", std::string("10"), 0U},
+            {"20%", std::string("20"), 0U},  {"30%", std::string("30"), 0U},
+            {"40%", std::string("40"), 0U},  {"50%", std::string("50"), 0U},
+            {"60%", std::string("60"), 0U},  {"70%", std::string("70"), 0U},
+            {"80%", std::string("80"), 0U},  {"90%", std::string("90"), 0U},
+            {"100%", std::nullopt, 0U},
+        };
         const auto text = ReadSetting("distance_fog", "SM3DL_DISTANCE_FOG");
-        const bool on = !IsExplicitOff(text);
-        rows.push_back(OnOff("distance_fog", "Distance fog", Applies::Now, on, 0U, std::string("0")));
+        int value = 10;
+        if (text.has_value() && !text->empty()) {
+            if (IsExplicitOff(text)) {
+                value = 0;
+            } else {
+                char* end = nullptr;
+                const long parsed = std::strtol(text->c_str(), &end, 10);
+                if (end != text->c_str()) {
+                    // Legacy "1" (On) maps to 100%; percentage values 2..100
+                    // round to the nearest 10% slider step.
+                    if (parsed == 1L) {
+                        value = 10;
+                    } else {
+                        const long clamped = std::clamp<long>(parsed, 0L, 100L);
+                        value = static_cast<int>((clamped + 5L) / 10L);
+                    }
+                }
+            }
+        }
+        row.Configured = row.Current = value;
+        row.DefaultValue = 10;
+        rows.push_back(std::move(row));
     }
     {
         // Hide in-game HUD during gameplay (default off; shown when paused).
@@ -2719,8 +2754,9 @@ void Apply(State& state, const Change& change) {
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "distance_fog") {
-        state.DistanceFog = row.Current == 1;
-        Sm3dlNativeGame::SetPicaDistanceFogEnabled(state.DistanceFog);
+        const uint32_t pct = static_cast<uint32_t>(std::clamp(row.Current, 0, 10) * 10);
+        state.DistanceFogPercent = pct;
+        Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(pct);
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "fxaa" || row.Key == "ui_upscale") {
@@ -3181,12 +3217,13 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     if (const Row* row = state.TheMenu.Find("hide_hud")) state.HideHud = row->Current == 1;
     if (titleHooks.ShowDistanceFogSetting) {
         if (const Row* row = state.TheMenu.Find("distance_fog")) {
-            state.DistanceFog = row->Current == 1;
-            Sm3dlNativeGame::SetPicaDistanceFogEnabled(state.DistanceFog);
+            const uint32_t pct = static_cast<uint32_t>(std::clamp(row->Current, 0, 10) * 10);
+            state.DistanceFogPercent = pct;
+            Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(pct);
         }
     } else {
-        state.DistanceFog = true;
-        Sm3dlNativeGame::SetPicaDistanceFogEnabled(true);
+        state.DistanceFogPercent = 100U;
+        Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(100U);
     }
     if (const Row* row = state.TheMenu.Find("hd_textures")) {
         const uint8_t shift = (row->Current == 1) ? 1U : 0U;
@@ -4313,7 +4350,8 @@ bool SetTitleSetting(std::string_view key, int valueIndex) {
     Apply(state, *change);
     return true;
 }
-bool DistanceFogOn() { return Get().DistanceFog; }
+bool DistanceFogOn() { return Get().DistanceFogPercent > 0U; }
+uint32_t DistanceFogPercent() { return Get().DistanceFogPercent; }
 uint8_t HdTextureScaleShift() { return Get().HdTextureScaleShift; }
 void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime) {
     State& state = Get();

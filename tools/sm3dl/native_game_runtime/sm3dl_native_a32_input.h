@@ -98,6 +98,15 @@ void ApplyNativeRightStickAimInvert(
     NativeControlHostInputState& host,
     NativeAimProfileTransform& aimTransform) noexcept;
 
+// Applies Invert Aim X/Y to the mapped 3DS Circle Pad ONLY while a first-person
+// scope/aim overlay (Binoculars or Cannon) is active, leaving regular character
+// movement untouched.
+void ApplyNativeScopeCirclePadAimInvert(
+    bool scopeAimActive,
+    bool invertAimX,
+    bool invertAimY,
+    NativeA32InputFrame& frame) noexcept;
+
 using NativeA32TouchMapping = ThreeDsRecomp::Input::TouchMapping;
 
 enum class NativeA32TouchPresentation : uint8_t {

@@ -1693,6 +1693,49 @@ int main() {
         Require(minCap.FsUboGeneration == genZeroAgain,
                 "repeated zero LUTs must reuse generation without clearing");
 
+        // Distance fog strength slider (0%..100%): scales Fog LUT factor toward 1.0
+        // (and slope toward 0.0) without changing shader keys or leaving stale UBO bytes.
+        {
+            auto fogPlan = lightPlanA;
+            fogPlan.FragmentShader.Uniforms.FogLut.Mutable()[0] = {0.20F, -0.40F};
+            fogPlan.FragmentShader.Uniforms.FogLut.Mutable()[1] = {0.60F, 0.20F};
+            const auto readFogEntry = [&](size_t idx) {
+                std::array<float, 2> out{};
+                const size_t off = Fast::Sm3dl::kPicaPackedFragmentFogLutOffset + idx * 8U;
+                std::memcpy(out.data(), minCap.FsUbo.data() + off, sizeof(out));
+                return out;
+            };
+            Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(100U);
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, fogPlan, &error), error);
+            const uint64_t genFog100 = minCap.FsUboGeneration;
+            const auto e0_100 = readFogEntry(0U);
+            const auto e1_100 = readFogEntry(1U);
+            Require(std::fabs(e0_100[0] - 0.20F) < 1e-5F && std::fabs(e0_100[1] - (-0.40F)) < 1e-5F &&
+                        std::fabs(e1_100[0] - 0.60F) < 1e-5F && std::fabs(e1_100[1] - 0.20F) < 1e-5F,
+                    "100% distance fog must preserve original Fog LUT entries");
+
+            Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(50U);
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, fogPlan, &error), error);
+            const uint64_t genFog50 = minCap.FsUboGeneration;
+            const auto e0_50 = readFogEntry(0U);
+            const auto e1_50 = readFogEntry(1U);
+            Require(genFog50 != genFog100 &&
+                        std::fabs(e0_50[0] - 0.60F) < 1e-5F && std::fabs(e0_50[1] - (-0.20F)) < 1e-5F &&
+                        std::fabs(e1_50[0] - 0.80F) < 1e-5F && std::fabs(e1_50[1] - 0.10F) < 1e-5F,
+                    "50% distance fog must lerp LUT values halfway toward identity (1.0) and halve slopes");
+
+            Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(0U);
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, fogPlan, &error), error);
+            const uint64_t genFog0 = minCap.FsUboGeneration;
+            const auto e0_0 = readFogEntry(0U);
+            Require(genFog0 != genFog50 &&
+                        std::fabs(e0_0[0] - 1.0F) < 1e-5F && std::fabs(e0_0[1]) < 1e-5F,
+                    "0% distance fog must pack identity Fog LUT (1.0, 0.0)");
+
+            Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(100U);
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(minCap, lightPlanA, &error), error);
+        }
+
         // Dead fragment uniform sentinels (kSm3dlPicaProgramUnusedRevision and
         // kSm3dlPicaLightingDisabledRevision): specialized draws across distinct
         // shaders share a single FragmentUniformGeneration while preserving

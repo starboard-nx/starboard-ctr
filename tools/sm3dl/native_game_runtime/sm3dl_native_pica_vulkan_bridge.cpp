@@ -24,7 +24,7 @@ std::span<const Fast::Renderer::PassShaderArtifact> NativePicaTitlePassPrograms(
 }
 namespace {
 
-std::atomic<bool> gDistanceFogEnabled{true};
+std::atomic<uint32_t> gDistanceFogStrengthPercent{100U};
 
 constexpr uint64_t kIdentityFogLutIdentity =
     std::numeric_limits<uint64_t>::max();
@@ -228,6 +228,7 @@ bool PackFragmentUniformsInto(
     const std::array<uint32_t, 4>& effectiveFragmentControl,
     const PackedViewportFogBlock& vf,
     uint64_t fogIdentity,
+    uint32_t fogStrengthPercent,
     uint64_t procTexIdentity,
     uint8_t* bytes,
     bool slotInitialized,
@@ -262,6 +263,16 @@ bool PackFragmentUniformsInto(
         } else if (fogIdentity == kIdentityFogLutIdentity) {
             std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset,
                         IdentityFogLut().data(), kFogLutBytes);
+        } else if (fogStrengthPercent < 100U) {
+            const float s = static_cast<float>(fogStrengthPercent) * 0.01F;
+            const float invS = 1.0F - s;
+            Sm3dlPicaFragmentUniformState::FogLutArray scaledLut{};
+            for (size_t i = 0U; i < scaledLut.size(); ++i) {
+                scaledLut[i][0] = invS + uniforms.FogLut[i][0] * s;
+                scaledLut[i][1] = uniforms.FogLut[i][1] * s;
+            }
+            std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset,
+                        scaledLut.data(), kFogLutBytes);
         } else {
             std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset,
                         uniforms.FogLut.data(), kFogLutBytes);
@@ -490,7 +501,8 @@ bool WithSm3dlPicaVulkanDrawView(
         vertexUniforms = std::span<const uint8_t>(
             vertexPtr, Fast::Sm3dl::kPicaPackedVertexUniformSize);
     }
-    const bool fogDisabled = PicaDistanceFogDisabled();
+    const uint32_t fogStrengthPercent = PicaDistanceFogStrengthPercent();
+    const bool fogDisabled = (fogStrengthPercent == 0U);
     const bool needFragmentUniforms = fragmentState && !plainDepthOnly;
     std::span<const uint8_t> fragmentUniforms;
     uint64_t fragmentUniformGeneration = 0U;
@@ -510,9 +522,19 @@ bool WithSm3dlPicaVulkanDrawView(
         const bool progUnused = (progRev == kSm3dlPicaProgramUnusedRevision);
         const bool lightDisabled =
             (lightRev == kSm3dlPicaLightingDisabledRevision);
-        const uint64_t fogId =
-            fogDisabled ? kIdentityFogLutIdentity
-                        : fragmentUniformState.FogLut.MutationIdentity();
+        const uint64_t rawFogId = fragmentUniformState.FogLut.MutationIdentity();
+        uint64_t fogId = kIdentityFogLutIdentity;
+        if (!fogDisabled) {
+            if (fogStrengthPercent >= 100U || rawFogId == 0U) {
+                fogId = rawFogId;
+            } else {
+                fogId = (rawFogId ^ (static_cast<uint64_t>(fogStrengthPercent) *
+                                     0x9E3779B97F4A7C15ULL)) | 1ULL;
+                if (fogId == kIdentityFogLutIdentity) {
+                    fogId ^= 2ULL;
+                }
+            }
+        }
         const uint64_t procTexId =
             progUnused
                 ? 0U
@@ -615,7 +637,7 @@ bool WithSm3dlPicaVulkanDrawView(
                 fragmentSlot.Generation != 0U && fragmentSlot.LastSlotKey == slotKey;
             const bool slotChanged = PackFragmentUniformsInto(
                 fragmentUniformState, effectiveFragmentControl, vf, fogId,
-                procTexId, fragmentPtr, slotMayMatch,
+                fogStrengthPercent, procTexId, fragmentPtr, slotMayMatch,
                 fragmentSlot.LastProcTexLutIdentity,
                 fragmentSlot.LastFogLutIdentity,
                 fragmentSlot.LastLightingRevision,
@@ -1064,15 +1086,26 @@ Sm3dlPicaAlphaTest DecodeSm3dlPicaAlphaTest(uint32_t alphaTestRegister) {
     };
 }
 
+void SetPicaDistanceFogStrengthPercent(uint32_t percent) noexcept {
+    gDistanceFogStrengthPercent.store(std::min<uint32_t>(percent, 100U),
+                                      std::memory_order_relaxed);
+}
+
+uint32_t PicaDistanceFogStrengthPercent() noexcept {
+    const uint32_t configured =
+        gDistanceFogStrengthPercent.load(std::memory_order_relaxed);
+    if (Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kDisableFog)) {
+        return configured == 0U ? 100U : 0U;
+    }
+    return configured;
+}
+
 void SetPicaDistanceFogEnabled(bool enabled) noexcept {
-    gDistanceFogEnabled.store(enabled, std::memory_order_relaxed);
+    SetPicaDistanceFogStrengthPercent(enabled ? 100U : 0U);
 }
 
 bool PicaDistanceFogDisabled() noexcept {
-    const bool configuredDisabled =
-        !gDistanceFogEnabled.load(std::memory_order_relaxed);
-    return configuredDisabled !=
-           Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kDisableFog);
+    return PicaDistanceFogStrengthPercent() == 0U;
 }
 
 bool SubmitSm3dlPicaVulkanDrawPlan(
