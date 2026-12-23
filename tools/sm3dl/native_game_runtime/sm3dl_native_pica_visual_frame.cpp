@@ -814,9 +814,13 @@ bool HasFlatBasisScaleChange(const Sm3dlPicaVulkanDrawPlan& previous,
         if ((after.Read[word] & bit) == 0U) continue;
         if ((before.PositionOnly[word] & after.PositionOnly[word] & bit) == 0U) continue;
         if (std::memcmp(from[row].data(), to[row].data(), sizeof(to[row])) == 0) continue;
+        const bool wzyxLayoutRow =
+            row >= 32U && ((before.IndexedRead[word] & after.IndexedRead[word] & bit) != 0U);
+        const size_t transComp = wzyxLayoutRow ? 0U : 3U;
         float sqFrom = 0.0F;
         float sqTo = 0.0F;
-        for (size_t c = 0U; c < 3U; ++c) {
+        for (size_t c = 0U; c < 4U; ++c) {
+            if (c == transComp) continue;
             if (!isFiniteBits(from[row][c]) || !isFiniteBits(to[row][c])) continue;
             sqFrom += from[row][c] * from[row][c];
             sqTo += to[row][c] * to[row][c];
@@ -894,11 +898,24 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     const bool allowWideStepRelaxation =
         current.Textures.empty() || !isHudFontSheet || is128x128Wipe;
     const float strictBaseStep = isHudFontSheet ? 24.0F : 48.0F;
+    // Full-screen MOVA-indexed layout slides (e.g. StageStartInfo Mario x N,
+    // Star Medals, WORLD 1-1 banner, FileSelect, Pause) move up to ~110 native
+    // px/step at peak ease velocity while keeping identical cardinality/UVs and
+    // zero basis distortion; relocated HUD counters (WidePlacement=2) keep the
+    // strict 24 px guard.
+    const bool fullScreenLayoutSlide =
+        equalCardinality && wideStretch &&
+        (before.IndexedRead[0] != 0U || before.IndexedRead[1] != 0U) &&
+        before.IndexedRead == after.IndexedRead;
     const float maxFlatStep =
         (strictUnique && allowWideStepRelaxation && (wideStretch || centeredScalingOrPerVertex))
             ? 260.0F
-            : ((equalCardinality && !isPictureFont20) ? 72.0F : strictBaseStep);
+            : (fullScreenLayoutSlide
+                   ? 140.0F
+                   : ((equalCardinality && !isPictureFont20) ? 72.0F : strictBaseStep));
     float transJumpSq = 0.0F;
+    float wzyxMaxStepXSq = 0.0F;
+    float wzyxMaxStepYSq = 0.0F;
     bool otherRowsChanged = false;
     bool pictureFontBasisChanged = false;
     for (size_t row = 0; row < 96U && row < to.size(); ++row) {
@@ -907,12 +924,52 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         if ((after.Read[word] & bit) == 0U) continue;
         if (std::memcmp(from[row].data(), to[row].data(), sizeof(to[row])) == 0) continue;
         if (((before.Discrete[word] | after.Discrete[word]) & bit) != 0U) {
+            if (before.ComponentMasksKnown && after.ComponentMasksKnown) {
+                const uint8_t dMask = static_cast<uint8_t>(
+                    (before.DiscreteComponentMasks[row] | after.DiscreteComponentMasks[row]) & 0x0FU);
+                const uint8_t cMask = static_cast<uint8_t>(
+                    (before.DiscreteComponentMasks[row] & after.DiscreteComponentMasks[row]) >> 4U);
+                bool anyDiscreteChanged = false;
+                bool allChangedAreColor = true;
+                for (size_t c = 0U; c < 4U; ++c) {
+                    uint32_t lb = 0U, rb = 0U;
+                    std::memcpy(&lb, &from[row][c], 4U);
+                    std::memcpy(&rb, &to[row][c], 4U);
+                    if (lb == rb) continue;
+                    if (!std::isfinite(from[row][c]) || !std::isfinite(to[row][c])) {
+                        return reject();
+                    }
+                    if ((dMask & (1U << c)) != 0U) {
+                        anyDiscreteChanged = true;
+                        break;
+                    }
+                    if ((cMask & (1U << c)) == 0U ||
+                        from[row][c] < 0.0F || from[row][c] > 1.0F ||
+                        to[row][c] < 0.0F || to[row][c] > 1.0F) {
+                        allChangedAreColor = false;
+                    }
+                }
+                if (anyDiscreteChanged) {
+                    return reject();
+                }
+                if (allChangedAreColor) {
+                    rows[word] |= bit;
+                    continue;
+                }
+                otherRowsChanged = true;
+                continue;
+            }
             return reject();
         }
         if ((before.PositionOnly[word] & after.PositionOnly[word] & bit) != 0U) {
             // Guard against large single-step jumps on 2D position rows when
             // identical layout/font quads (such as timer and coin counter
             // digits) shift ordinals and cross-pair across separate HUD pieces.
+            // MOVA-indexed nw::lyt pane rows (c32..c95) store PICA WZYX order
+            // [t, m2, m1, m0] with translation in component 0 and basis in 1..3.
+            const bool wzyxLayoutRow =
+                row >= 32U && ((before.IndexedRead[word] & after.IndexedRead[word] & bit) != 0U);
+            const size_t transComp = wzyxLayoutRow ? 0U : 3U;
             float basisSqFrom = 0.0F;
             float basisSqTo = 0.0F;
             float basisDeltaSq = 0.0F;
@@ -920,7 +977,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
                 if (!std::isfinite(from[row][c]) || !std::isfinite(to[row][c])) {
                     return reject();
                 }
-                if (c < 3U) {
+                if (c != transComp) {
                     basisSqFrom += from[row][c] * from[row][c];
                     basisSqTo += to[row][c] * to[row][c];
                     const float bd = to[row][c] - from[row][c];
@@ -939,11 +996,11 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             const bool clipScaled = basis > 1.0e-5F && basis < 0.05F;
             const bool ndcUnitQuad =
                 !clipScaled && basis >= 0.05F && basis < 0.25F &&
-                std::fabs(from[row][3]) <= 2.5F && std::fabs(to[row][3]) <= 2.5F;
+                std::fabs(from[row][transComp]) <= 2.5F && std::fabs(to[row][transComp]) <= 2.5F;
             // When a wipe/iris scales toward zero, prevent dividing clip-space
             // translation deltas by a tiny shrinking scale factor.
             const float denom = (clipScaled && anyBasisChange) ? std::max(basis, 0.004F) : basis;
-            const float dTrans = std::fabs(to[row][3] - from[row][3]);
+            const float dTrans = std::fabs(to[row][transComp] - from[row][transComp]);
             const float stepUnits =
                 clipScaled
                     ? (isHudFontSheet ? std::max(dTrans / denom, dTrans * 200.0F) : (dTrans / denom))
@@ -951,7 +1008,17 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             if (stepUnits > maxFlatStep) {
                 return reject();
             }
-            transJumpSq += stepUnits * stepUnits;
+            if (wzyxLayoutRow) {
+                const size_t paneRow = (row - 32U) % 3U;
+                const float sq = stepUnits * stepUnits;
+                if (paneRow == 0U) {
+                    if (sq > wzyxMaxStepXSq) wzyxMaxStepXSq = sq;
+                } else {
+                    if (sq > wzyxMaxStepYSq) wzyxMaxStepYSq = sq;
+                }
+            } else {
+                transJumpSq += stepUnits * stepUnits;
+            }
             rows[word] |= bit;
         } else if ((before.ColorOnly[word] & after.ColorOnly[word] & bit) != 0U) {
             for (size_t c = 0U; c < 4U; ++c) {
@@ -964,6 +1031,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             otherRowsChanged = true;
         }
     }
+    transJumpSq += wzyxMaxStepXSq + wzyxMaxStepYSq;
     if (transJumpSq > maxFlatStep * maxFlatStep) {
         return reject();
     }

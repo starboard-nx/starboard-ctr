@@ -2993,9 +2993,25 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                     for (uint64_t bits = m.FlatFacts.Discrete[half]; bits != 0U; bits &= bits - 1U) {
                         const size_t row = half * 64U + static_cast<size_t>(std::countr_zero(bits));
                         if (row < draw.FloatUniforms.size()) {
-                            if (!SameBytes16(&stored[next++], &draw.FloatUniforms[row])) {
-                                same = false;
-                                break;
+                            const auto& prevVal = stored[next++];
+                            const auto& curVal = draw.FloatUniforms[row];
+                            const uint8_t dMask = m.FlatFacts.ComponentMasksKnown
+                                                      ? static_cast<uint8_t>(m.FlatFacts.DiscreteComponentMasks[row] & 0x0FU)
+                                                      : 0x0FU;
+                            if (dMask == 0x0FU || dMask == 0U) {
+                                if (!SameBytes16(&prevVal, &curVal)) {
+                                    same = false;
+                                    break;
+                                }
+                            } else {
+                                for (size_t c = 0U; c < 4U; ++c) {
+                                    if ((dMask & (1U << c)) == 0U) continue;
+                                    if (std::memcmp(&prevVal[c], &curVal[c], 4U) != 0) {
+                                        same = false;
+                                        break;
+                                    }
+                                }
+                                if (!same) break;
                             }
                         }
                     }
@@ -3116,9 +3132,25 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             for (uint64_t bits = memo.Facts.Discrete[half]; bits != 0U; bits &= bits - 1U) {
                 const size_t row = half * 64U + static_cast<size_t>(std::countr_zero(bits));
                 if (row < draw.FloatUniforms.size()) {
-                    if (!SameBytes16(&memo.DiscreteValues[next++], &draw.FloatUniforms[row])) {
-                        same = false;
-                        break;
+                    const auto& prevVal = memo.DiscreteValues[next++];
+                    const auto& curVal = draw.FloatUniforms[row];
+                    const uint8_t dMask = memo.Facts.ComponentMasksKnown
+                                              ? static_cast<uint8_t>(memo.Facts.DiscreteComponentMasks[row] & 0x0FU)
+                                              : 0x0FU;
+                    if (dMask == 0x0FU || dMask == 0U) {
+                        if (!SameBytes16(&prevVal, &curVal)) {
+                            same = false;
+                            break;
+                        }
+                    } else {
+                        for (size_t c = 0U; c < 4U; ++c) {
+                            if ((dMask & (1U << c)) == 0U) continue;
+                            if (std::memcmp(&prevVal[c], &curVal[c], 4U) != 0) {
+                                same = false;
+                                break;
+                            }
+                        }
+                        if (!same) break;
                     }
                 }
             }
@@ -3143,16 +3175,47 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     program.EntryPoint = entryPoint;
     PicaVertexProgramCpuTaint taint;
     program.Taint = &taint;
+    uint64_t posOutputCompMask = 0ULL;
+    uint64_t colorOutputCompMask = 0ULL;
+    uint64_t nonColorOutputCompMask = 0ULL;
+    for (uint32_t outMask = state.ShaderInterface.OutputMask & 0xFFFFU;
+         outMask != 0U; outMask &= outMask - 1U) {
+        const unsigned reg = static_cast<unsigned>(std::countr_zero(outMask));
+        for (unsigned component = 0; component < 4U; ++component) {
+            const uint64_t bit = uint64_t{1} << (reg * 4U + component);
+            const bool isPosition = reg == position.Register && (positionComponents & (1U << component)) != 0U;
+            if (isPosition) {
+                posOutputCompMask |= bit;
+                nonColorOutputCompMask |= bit;
+            } else if (isColorComponent(reg, component)) {
+                colorOutputCompMask |= bit;
+            } else {
+                nonColorOutputCompMask |= bit;
+            }
+        }
+    }
+    program.PositionOutputComponentMask = posOutputCompMask;
+    program.ColorOutputComponentMask = colorOutputCompMask;
+    program.NonColorOutputComponentMask = nonColorOutputCompMask;
+    program.TrackComponentMasks = true;
 
     using Rows = std::array<uint64_t, 2>;
     // Rows that feed the position of every vertex (the draw's transform: the
-    // pane's matrix, the projection), not those of one glyph or corner.
+    // pane's matrix, the projection), plus MOVA-indexed per-quad pane rows
+    // that feed only clip position.
     Rows positionRows{~uint64_t{0}, ~uint64_t{0}};
     Rows positionAny{};
     Rows colorRows{};
     Rows otherRows{};
     Rows discrete{};
+    Rows movaDiscrete{};
     Rows read{};
+    Rows indexedRead{};
+    std::array<uint8_t, 96> discreteComp{};
+    std::array<uint8_t, 96> posComp{};
+    std::array<uint8_t, 96> colorComp{};
+    std::array<uint8_t, 96> nonColorComp{};
+    bool componentMasksKnown = true;
     const auto add = [](Rows& to, const Rows& from) {
         to[0] |= from[0];
         to[1] |= from[1];
@@ -3192,11 +3255,41 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
         positionRows[1] &= vertexPosition[1];
         add(positionAny, vertexPosition);
         add(discrete, taint.Discrete);
+        add(movaDiscrete, taint.MovaDiscrete);
         add(read, taint.Read);
+        add(indexedRead, taint.IndexedRead);
+        if (taint.ComponentMasksKnown) {
+            for (size_t r = 0U; r < 96U; ++r) {
+                discreteComp[r] |= taint.DiscreteComponents[r];
+                posComp[r] |= taint.PositionComponents[r];
+                colorComp[r] |= taint.ColorComponents[r];
+                nonColorComp[r] |= taint.NonColorComponents[r];
+            }
+        } else {
+            componentMasksKnown = false;
+        }
+    }
+    // MOVA-indexed pane transform rows (c32..c95, e.g. nw::lyt Z-row c34 used
+    // in a non-MOVA stereo-depth CMP/IFC guard) whose pure data flow feeds only
+    // clip position and never feeds MOVA, colour, or UVs stay PositionOnly.
+    if (componentMasksKnown) {
+        for (size_t r = 32U; r < 96U; ++r) {
+            const uint64_t bit = uint64_t{1} << (r & 63U);
+            const size_t word = r >> 6U;
+            if ((indexedRead[word] & bit) == 0U) continue;
+            if ((discrete[word] & bit) == 0U || (movaDiscrete[word] & bit) != 0U) continue;
+            if (discreteComp[r] == 0U && posComp[r] != 0U &&
+                colorComp[r] == 0U && (nonColorComp[r] & ~posComp[r]) == 0U) {
+                discrete[word] &= ~bit;
+                otherRows[word] &= ~bit;
+                colorRows[word] &= ~bit;
+            }
+        }
     }
     Sm3dlPicaFlatRowFacts facts;
     for (size_t word = 0; word < 2U; ++word) {
-        facts.PositionOnly[word] = positionRows[word] & ~colorRows[word] & ~otherRows[word] & ~discrete[word];
+        const uint64_t posMask = positionRows[word] | (positionAny[word] & indexedRead[word]);
+        facts.PositionOnly[word] = posMask & ~colorRows[word] & ~otherRows[word] & ~discrete[word];
         facts.ColorOnly[word] = colorRows[word] & ~positionAny[word] & ~otherRows[word] & ~discrete[word];
     }
     if (preserveWindowBorderC7 &&
@@ -3208,6 +3301,15 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     }
     facts.Read = read;
     facts.Discrete = discrete;
+    facts.IndexedRead = indexedRead;
+    if (componentMasksKnown && (discrete[0] != 0U || discrete[1] != 0U)) {
+        for (size_t r = 0U; r < 96U; ++r) {
+            const uint8_t d4 = static_cast<uint8_t>(discreteComp[r] & 0x0FU);
+            const uint8_t c4 = static_cast<uint8_t>((colorComp[r] & ~nonColorComp[r] & ~d4) & 0x0FU);
+            facts.DiscreteComponentMasks[r] = static_cast<uint8_t>((c4 << 4U) | d4);
+        }
+        facts.ComponentMasksKnown = true;
+    }
     facts.Known = true;
     attachFlatFactsToMeasureSlot(facts);
     mQueue.SetNextDrawFlatRows(facts);

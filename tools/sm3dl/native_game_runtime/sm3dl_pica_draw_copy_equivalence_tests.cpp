@@ -544,6 +544,10 @@ bool SameDrawState(const Sm3dlPicaDecodedDrawState& a,
         a.FlatRows.ColorOnly != b.FlatRows.ColorOnly ||
         a.FlatRows.Read != b.FlatRows.Read ||
         a.FlatRows.Discrete != b.FlatRows.Discrete ||
+        a.FlatRows.IndexedRead != b.FlatRows.IndexedRead ||
+        a.FlatRows.ComponentMasksKnown != b.FlatRows.ComponentMasksKnown ||
+        (a.FlatRows.ComponentMasksKnown &&
+         a.FlatRows.DiscreteComponentMasks != b.FlatRows.DiscreteComponentMasks) ||
         a.FlatRows.Known != b.FlatRows.Known)
         return false;
     return true;
@@ -1716,7 +1720,7 @@ void TestPagedStateAndSubmissionEquivalence() {
         compMask[2][0] = uint64_t{1} << 10U;
         queue.ScaleNextDrawVertexUniformComponents(compMask, 3.0F);
         runQueueCmd(drawOnly);
-        // Draw 3: unscaled draw — must still see original {2, 4, 6, 8} and {1, 2, 3, 4}!
+        // Draw 3: unscaled draw - must still see original {2, 4, 6, 8} and {1, 2, 3, 4}!
         runQueueCmd(drawOnly);
 
         std::vector<Sm3dlPicaDrawSubmission> subs;

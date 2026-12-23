@@ -4792,6 +4792,141 @@ int main() {
         }
     }
 
+    // nw::lyt WZYX MOVA-indexed layout rows (c32..c95) and mixed alpha+MOVA
+    // discrete rows (c6..c9):
+    //  1. PictureFont20 StageStartInfo slide (r32 = [610,0,0,1] -> [503.4,0,0,1])
+    //     on WidePlacement=1 interpolates smoothly to 556.7 without being falsely
+    //     rejected as a basis jump, while a >12% basis jump on [1..3] still snaps.
+    //  2. Mixed alpha+MOVA row r6 ([0.2, 0, 1, 0] -> [0.4, 0, 1, 0], dm=0xe, cm=0x1)
+    //     interpolates alpha to 0.3 while keeping MOVA indices exact and allowing
+    //     r33 to slide; changing a MOVA index component or exceeding [0,1] snaps.
+    {
+        const auto makeLytDraw = [&](uint64_t sub, uint64_t key, uint32_t texW, uint32_t texH,
+                                     std::array<float, 4> r6, std::array<float, 4> r32,
+                                     std::array<float, 4> r33) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 900U;
+            plan.State.Viewport.WidePlacement = 1U;
+            plan.State.Viewport.WideCanvasShift = 0.0F;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = texW;
+            tex.State.Height = texH;
+            tex.State.PhysicalAddress = 0x21908c80U;
+            plan.Textures.push_back(tex);
+            const uint64_t bit6 = uint64_t{1} << 6U;
+            const uint64_t bit32 = uint64_t{1} << 32U;
+            const uint64_t bit33 = uint64_t{1} << 33U;
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {bit6 | bit32 | bit33, 0ULL};
+            plan.State.FlatRows.PositionOnly = {bit32 | bit33, 0ULL};
+            plan.State.FlatRows.Discrete = {bit6, 0ULL};
+            plan.State.FlatRows.IndexedRead = {bit32 | bit33, 0ULL};
+            plan.State.FlatRows.ComponentMasksKnown = true;
+            plan.State.FlatRows.DiscreteComponentMasks[6] = 0x1EU; // dm=0xE (.yzw MOVA), cm=0x1 (.x alpha)
+            plan.VertexShader.Uniforms.Floats[6] = r6;
+            plan.VertexShader.Uniforms.Floats[32] = r32;
+            plan.VertexShader.Uniforms.Floats[33] = r33;
+            return plan;
+        };
+
+        const auto rowAt = [](const Sm3dlPicaVisualFrameViewSample& s, size_t idx, size_t r, size_t c) {
+            return s.Draws[idx].VertexUniforms.has_value()
+                       ? s.Draws[idx].VertexUniforms->Floats[r][c]
+                       : s.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[r][c];
+        };
+
+        // 1A: PictureFont20 StageStartInfo 106.6px WZYX slide -> interpolates cleanly.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 16000U;
+            f1.Sequence = 16001U;
+            for (uint32_t i = 0U; i < 2U; ++i) {
+                f0.Draws.push_back(makeLytDraw(1U + i, 13001U, 32U, 256U,
+                                               {1.0F, 0.0F, 1.0F, 0.0F},
+                                               {610.0F, 0.0F, 0.0F, 1.0F},
+                                               {0.0F, 0.0F, 1.0F, 0.0F}));
+                f1.Draws.push_back(makeLytDraw(11U + i, 13001U, 32U, 256U,
+                                               {1.0F, 0.0F, 1.0F, 0.0F},
+                                               {503.4F, 0.0F, 0.0F, 1.0F},
+                                               {0.0F, 0.0F, 1.0F, 0.0F}));
+            }
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 2U;
+            Check(ok && Near(rowAt(sample, 0U, 32U, 0U), 556.7F) && Near(rowAt(sample, 1U, 32U, 0U), 556.7F),
+                  "nw::lyt WZYX PictureFont20 full-screen slide interpolates at alpha=0.5");
+        }
+
+        // 1B: PictureFont20 WZYX >12% scale/basis jump on [1..3] still snaps.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 16002U;
+            f1.Sequence = 16003U;
+            f0.Draws.push_back(makeLytDraw(1U, 13002U, 32U, 256U,
+                                           {1.0F, 0.0F, 1.0F, 0.0F},
+                                           {100.0F, 0.0F, 0.0F, 0.75F},
+                                           {0.0F, 0.0F, 0.75F, 0.0F}));
+            f1.Draws.push_back(makeLytDraw(11U, 13002U, 32U, 256U,
+                                           {1.0F, 0.0F, 1.0F, 0.0F},
+                                           {110.0F, 0.0F, 0.0F, 1.0F},
+                                           {0.0F, 0.0F, 1.0F, 0.0F}));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            Check(ok && Near(rowAt(sample, 0U, 32U, 0U), 110.0F) && Near(rowAt(sample, 0U, 32U, 3U), 1.0F),
+                  "nw::lyt WZYX PictureFont20 >12% basis jump on [1..3] still snaps");
+        }
+
+        // 2A: Mixed alpha+MOVA row r6 fades smoothly while sliding r33; MOVA indices stay exact.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 16004U;
+            f1.Sequence = 16005U;
+            f0.Draws.push_back(makeLytDraw(1U, 13003U, 32U, 32U,
+                                           {0.20F, 0.0F, 1.0F, 0.0F},
+                                           {0.0F, 0.0F, 0.0F, 1.0F},
+                                           {-56.0F, 0.0F, 1.0F, 0.0F}));
+            f1.Draws.push_back(makeLytDraw(11U, 13003U, 32U, 32U,
+                                           {0.40F, 0.0F, 1.0F, 0.0F},
+                                           {0.0F, 0.0F, 0.0F, 1.0F},
+                                           {-50.0F, 0.0F, 1.0F, 0.0F}));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            Check(ok && Near(rowAt(sample, 0U, 6U, 0U), 0.30F) &&
+                      Near(rowAt(sample, 0U, 6U, 2U), 1.0F) &&
+                      Near(rowAt(sample, 0U, 33U, 0U), -53.0F),
+                  "nw::lyt mixed alpha+MOVA row fades and slides smoothly at alpha=0.5");
+        }
+
+        // 2B: Changing a MOVA index component (.z) on r6 snaps the entire draw.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 16006U;
+            f1.Sequence = 16007U;
+            f0.Draws.push_back(makeLytDraw(1U, 13004U, 32U, 32U,
+                                           {0.20F, 0.0F, 1.0F, 0.0F},
+                                           {0.0F, 0.0F, 0.0F, 1.0F},
+                                           {-56.0F, 0.0F, 1.0F, 0.0F}));
+            f1.Draws.push_back(makeLytDraw(11U, 13004U, 32U, 32U,
+                                           {0.40F, 0.0F, 2.0F, 0.0F},
+                                           {0.0F, 0.0F, 0.0F, 1.0F},
+                                           {-50.0F, 0.0F, 1.0F, 0.0F}));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            Check(ok && Near(rowAt(sample, 0U, 6U, 0U), 0.40F) && Near(rowAt(sample, 0U, 33U, 0U), -50.0F),
+                  "nw::lyt MOVA index component change on r6 still snaps");
+        }
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

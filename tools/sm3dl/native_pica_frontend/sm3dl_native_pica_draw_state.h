@@ -430,7 +430,14 @@ struct Sm3dlPicaShaderInterfaceState {
 // (PicaVertexProgramCpuTaint). Bit n of word n / 64 = float uniform row n.
 struct Sm3dlPicaFlatRowFacts {
     Sm3dlPicaFlatRowFacts() noexcept
-        : PositionOnly{}, ColorOnly{}, Read{}, Discrete{}, Known(false) {}
+        : PositionOnly{},
+          ColorOnly{},
+          Read{},
+          Discrete{},
+          IndexedRead{},
+          DiscreteComponentMasks{},
+          ComponentMasksKnown(false),
+          Known(false) {}
     explicit Sm3dlPicaFlatRowFacts(Sm3dlPicaUninitializedTag) noexcept {}
 
     // Rows the clip position of every vertex is computed from (the draw's
@@ -444,6 +451,13 @@ struct Sm3dlPicaFlatRowFacts {
     std::array<uint64_t, 2> Read;
     // Rows that reached an address register or a branch condition.
     std::array<uint64_t, 2> Discrete;
+    // Rows read through an address register (MOVA-indexed 2D pane transform
+    // table such as nw::lyt c32..c95 in PICA WZYX [t, m2, m1, m0] order).
+    std::array<uint64_t, 2> IndexedRead;
+    // Optional per-component masks for rows in Discrete (low nibble = discrete
+    // components 0..3, high nibble = color-only components 0..3).
+    std::array<uint8_t, 96> DiscreteComponentMasks;
+    bool ComponentMasksKnown;
     bool Known;
 };
 
