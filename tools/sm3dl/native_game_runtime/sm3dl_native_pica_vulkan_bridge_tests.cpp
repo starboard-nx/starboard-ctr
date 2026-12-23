@@ -1883,6 +1883,32 @@ int main() {
         Require(skipScheduler.HasSnapshot(bottomTransfer, 11U),
                 "DependencyFlush must still execute non-primary transfers");
 
+        // 3b) Needed=false on a top-only sample (with zero lower display transfers)
+        //     must still purge stale non-primary snapshots so a prior gameplay
+        //     lower framebuffer can never flash after returning to Title.
+        auto topOnlyDraw = MakeDrawPlan(903U, 0x18000000U);
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission topOnlyTr = topTr;
+        topOnlyTr.CompletionId = 942U;
+        topOnlyTr.AfterDrawSubmissionId = 903U;
+        skipScheduler.Capture(topOnlyDraw);
+        skipScheduler.Capture(topOnlyTr);
+        auto topOnlyFrame = skipScheduler.FinishFrame(topOnlyTr);
+        Require(topOnlyFrame.has_value(), "top-only frame missing");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample topOnlySample;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*topOnlyFrame, topOnlySample),
+                "top-only sample missing");
+        skipScheduler.SetBottomDisplayTransferNeeded(false);
+        skipScheduler.BeginPresentation(903U);
+        Require(skipScheduler.Execute(
+                    skipBackend, topOnlySample, 11U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error),
+                error);
+        Require(!skipScheduler.HasSnapshot(bottomTransfer, 11U) &&
+                    !skipScheduler.LatestSnapshotCompletion(bottomTransfer, 11U).has_value() &&
+                    skipScheduler.HasSnapshot(topOnlyTr, 11U),
+                "top-only frame with unneeded bottom display must still purge stale lower snapshots");
+
         // 4) A lower transfer reading a shared 240x400 color target that received only
         //    primary upper-screen draws (no lower draws or clears) must NOT overwrite
         //    the lower display snapshot with the upper screen.

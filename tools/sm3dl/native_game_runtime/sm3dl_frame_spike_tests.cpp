@@ -665,37 +665,17 @@ void TestShouldDrainFullSwapchainOnLock() {
               "backlog tracker must not fire on <3 image swapchain");
     }
     tracker.Reset();
-    // DisplayEvent (hardware vsync): healthy frames and brief transient hitches
-    // never trigger a drain, while a sustained 60-frame 2-deep FIFO backlog
-    // (!tailFinishedBeforeSwap, GPU acquire wait >= 6 ms, GPU busy < 13.5 ms)
-    // drains once and honours the 240-frame cooldown.
-    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kDisplayEventConsecutiveFrames + 5U; ++i) {
+    // DisplayEvent (hardware vsync) must never trigger +1 period drains even
+    // when pipelined GPU frames finish after swap (prevents periodic 33.3 ms
+    // / 17.2 ms pill spikes on Switch hardware VSync).
+    for (uint32_t i = 0U; i < 120U; ++i) {
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 6.5, 8.3, 9.5, true),
-              "DisplayEvent healthy frames (tail on time) must never trigger backlog drain");
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 13.8, 9.5, false),
-              "DisplayEvent overloaded GPU (>= 13.5 ms) must never trigger backlog drain");
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 5.5, false),
-              "DisplayEvent low GPU acquire wait (< 6.0 ms) must never trigger backlog drain");
-    }
-    tracker.Reset();
-    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kDisplayEventConsecutiveFrames; ++i) {
+              "DisplayEvent healthy frames must never trigger backlog drain");
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 9.2, false),
-              "DisplayEvent transient backlog (< 60 frames) must not trigger drain");
+              "DisplayEvent pipelined frames must never trigger +1 period backlog drain");
     }
-    Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 0.0, true) &&
-                tracker.Streak() == 0U,
-            "DisplayEvent clean frame must reset backlog streak");
-    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kDisplayEventConsecutiveFrames; ++i) {
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 9.2, false),
-              "DisplayEvent streak must reach 60 consecutive frames before draining");
-    }
-    Require(tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 9.2, false) &&
-                tracker.Cooldown() == SwapchainBacklogDrainTracker::kDisplayEventCooldownFrames,
-            "DisplayEvent 60-frame sustained 2-deep FIFO backlog must trigger drain once");
-    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kDisplayEventCooldownFrames; ++i) {
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 9.2, false),
-              "DisplayEvent backlog tracker must stay quiet during 240-frame cooldown");
-    }
+    Require(tracker.Streak() == 0U && tracker.Cooldown() == 0U,
+            "DisplayEvent must keep backlog drain tracker idle");
     tracker.Reset();
     // Overloaded GPU (>= 14 ms) or suspend stall (> 20 ms) never drains.
     for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kConsecutiveFrames + 5U; ++i) {

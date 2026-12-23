@@ -936,6 +936,22 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   bool topSourceSkipped = false;
   const auto fills = sample.MemoryFills;
   const auto transfers = sample.DisplayTransfers;
+  // When no lower-screen overlay/modal/minimap is needed during presentation,
+  // proactively purge all non-primary snapshots in this namespace even on
+  // top-only frames with zero lower display transfers so stale gameplay lower
+  // buffers can never flash when a menu or File Select opens later.
+  if (presentation && !mBottomDisplayTransferNeeded) {
+    const SnapshotTarget topTarget =
+        MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace);
+    for (auto it = mSnapshotCompletions.begin();
+         it != mSnapshotCompletions.end();) {
+      if (it->first.first == renderTargetNamespace && it->first != topTarget) {
+        it = mSnapshotCompletions.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   struct ColorTargetScreenRole {
     uint32_t Address = 0U;
     bool UpperOnlySinceWrite = false;

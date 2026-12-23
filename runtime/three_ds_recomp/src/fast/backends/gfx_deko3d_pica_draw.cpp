@@ -2038,13 +2038,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         dkCmdBufBarrier(cmd, mScanoutBarrier, DkInvalidateFlags_Image);
         display->LastCopy = copy;
         display->LastCompletionId = transfer.CompletionId;
+        display->ContentWidth = plan.ContentWidth;
+        display->ContentHeight = plan.ContentHeight;
+        display->Saw3dDraws = source->Saw3dDrawSinceClear;
+        display->FxaaApplied = source->FxaaAppliedSinceClear;
         mDevice.Checkpoint("transfer", plan.SourceWidth, plan.SourceHeight);
         ++mCounters.PicaTransfers;
     }
-    display->ContentWidth = plan.ContentWidth;
-    display->ContentHeight = plan.ContentHeight;
-    display->Saw3dDraws = source->Saw3dDrawSinceClear;
-    display->FxaaApplied = source->FxaaAppliedSinceClear;
     if (transfer.Present && source->DynamicEligible) {
         auto& dynamic = PicaGlDynamicScale::gState;
         dynamic.PresentedFrames.fetch_add(1U, std::memory_order_relaxed);
