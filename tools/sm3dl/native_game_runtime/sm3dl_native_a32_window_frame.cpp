@@ -1342,36 +1342,49 @@ bool NativeA32WindowSession::RunFrame() {
         dockedFocusVisual->Rect, composer.HintStrength(),
         dockedFocusVisual->InsetBrackets);
   }
-  if (guiFrameActive && titleOverlayVisible) {
-    float titleOverlayVisualAlpha = 1.0F;
-    if (visualInterpolationEnabled && InBetweenVisualSampleReady()) {
-      const uint8_t mult = visualSampleCadence.FixedSampleMultiplier();
-      if (mult >= 2U) {
-        const uint8_t nextOrdinal = visualSampleCadence.Stats().SampleOrdinal + 1U;
-        if (nextOrdinal < mult) {
-          titleOverlayVisualAlpha = static_cast<float>(nextOrdinal) / static_cast<float>(mult);
-        }
-      } else if (guestRefreshesDue == 0U) {
-        titleOverlayVisualAlpha = visualInterpolationAlpha;
-      }
+  bool drewTitleAndSettingsOverlay = false;
+  const auto drawTitleAndSettingsOverlay = [&](double postOverlayStartSeconds) {
+    if (drewTitleAndSettingsOverlay) {
+      return;
     }
-    Sm3dlNativeGame::SettingsMenuRuntime::DrawTitleOverlay(
-        width, height, titleOverlaySeconds, titleOverlayVisualAlpha);
-  } else {
-    Sm3dlNativeGame::SettingsMenuRuntime::ClearTitleOverlayScreenRegions();
-  }
-  if (guiFrameActive) {
-    const float statusToastOffsetX =
-        (titleOverlayVisible && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
-            ? (titleOverlayLastResult.BottomLeftAvoidWidth * (static_cast<float>(height) / 720.0F))
-            : 0.0F;
-    Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
-                                               titleProfile.FpsCounterTopLeft,
-                                               statusToastOffsetX);
-  }
-  hitchLastUiOverlayMs.store(
-      guiFrameActive ? FastSecondsSince(uiOverlayStart) * 1000.0 : 0.0,
-      std::memory_order_relaxed);
+    drewTitleAndSettingsOverlay = true;
+    const auto overlayStart = FastClockNow();
+    const bool titleOverlayVisibleNow =
+        titleNativeOverlay.Enabled() && preparationScreen.Done() &&
+        (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible());
+    if (guiFrameActive && titleOverlayVisibleNow) {
+      float titleOverlayVisualAlpha = 1.0F;
+      if (visualInterpolationEnabled && InBetweenVisualSampleReady()) {
+        const uint8_t mult = visualSampleCadence.FixedSampleMultiplier();
+        if (mult >= 2U) {
+          const uint8_t nextOrdinal = visualSampleCadence.Stats().SampleOrdinal + 1U;
+          if (nextOrdinal < mult) {
+            titleOverlayVisualAlpha = static_cast<float>(nextOrdinal) / static_cast<float>(mult);
+          }
+        } else if (guestRefreshesDue == 0U) {
+          titleOverlayVisualAlpha = visualInterpolationAlpha;
+        }
+      }
+      Sm3dlNativeGame::SettingsMenuRuntime::DrawTitleOverlay(
+          width, height, titleOverlaySeconds, titleOverlayVisualAlpha);
+    } else {
+      Sm3dlNativeGame::SettingsMenuRuntime::ClearTitleOverlayScreenRegions();
+    }
+    if (guiFrameActive) {
+      const float statusToastOffsetX =
+          (titleOverlayVisibleNow && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
+              ? (titleOverlayLastResult.BottomLeftAvoidWidth * (static_cast<float>(height) / 720.0F))
+              : 0.0F;
+      Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
+                                                 titleProfile.FpsCounterTopLeft,
+                                                 statusToastOffsetX);
+    }
+    hitchLastUiOverlayMs.store(
+        guiFrameActive ? (postOverlayStartSeconds + FastSecondsSince(overlayStart)) * 1000.0 : 0.0,
+        std::memory_order_relaxed);
+  };
+  const double preTitleUiOverlaySeconds =
+      guiFrameActive ? FastSecondsSince(uiOverlayStart) : 0.0;
   renderStream.Submit([&] {
     window.StartFrame();
     // The window's events are pumped here, on the render thread: an exit
@@ -2544,12 +2557,19 @@ bool NativeA32WindowSession::RunFrame() {
       ++dspAudioInRenderWait;
       DeliverDspAudioFrames(std::exchange(deferredDspAudioFrames, 0U));
     }
+    // A paused refresh is counted by the pass that finishes it.
+    const bool refreshPaused = advanceGuest && guestRefreshInterrupted;
+    // Sync title hooks/overlay state right after the guest finishes rendering
+    // this frame and before PresentVisualFrame crops its lower framebuffer so
+    // minimap/overlay ScreenRegions match this exact frame with zero 1-frame lag.
+    if (advanceGuest && !refreshPaused) {
+      UpdateTitleCheats(process.Memory());
+    }
     if (presentHostFrame) {
+      drawTitleAndSettingsOverlay(preTitleUiOverlaySeconds);
       Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::PresentVisual);
       PresentVisualFrame(presentationElapsedSeconds, visualInterpolationAlpha);
     }
-    // A paused refresh is counted by the pass that finishes it.
-    const bool refreshPaused = advanceGuest && guestRefreshInterrupted;
     frameCount += advanceGuest && !refreshPaused ? 1U : 0U;
     if (refreshPaused) break;
     // The game's right-eye draw list (ctr_right_eye_skip.h): switched off
@@ -2559,7 +2579,6 @@ bool NativeA32WindowSession::RunFrame() {
     if (advanceGuest) {
       UpdateRightEyeSkip(process.Memory(), frameCount);
       UpdateWidescreenFrustum(process.Memory());
-      UpdateTitleCheats(process.Memory());
       auto& gatewayCheats = Sm3dlNativeGame::SettingsMenuRuntime::GatewayCheats();
       if (gatewayCheats.AnyEnabled()) {
         const uint32_t cheatHidButtons =
@@ -2957,6 +2976,8 @@ bool NativeA32WindowSession::RunFrame() {
       hideHudPostInput, Sm3dlNativeGame::SettingsMenuRuntime::IsOpen(),
       Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen(),
       Sm3dlNativeGame::SettingsMenuRuntime::HudScale());
+  // Ensure title/settings overlay still draws if no host frame presented.
+  drawTitleAndSettingsOverlay(preTitleUiOverlaySeconds);
   // The first frames render under the preparation screen.
   if (guiFrameActive) {
     if (postButtonHints.HasVisible) {

@@ -1843,12 +1843,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     const bool allowSubRectDirect =
         source->SecondaryLowerScreen && !source->HasPrimaryTopTransfer;
+    PicaDisplay* capturedDisplay = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
+    const bool displayInvalidated =
+        capturedDisplay != nullptr && capturedDisplay->LastCompletionId == 0U;
     const bool canDirect =
+        !(!transfer.Present && displayInvalidated) &&
         CanDirectScanoutPicaTransfer(mDirectScanout, source->ColorSlot < PicaResources::kMaxImages, plan,
                                      source->Alloc.Width, source->Alloc.Height) &&
         (allowSubRectDirect ||
          (plan.AllocWidth == source->Alloc.Width && plan.AllocHeight == source->Alloc.Height));
-    PicaDisplay* capturedDisplay = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
     const PicaDirectSnapshotAction action = PlanPicaDirectSnapshot(
         canDirect, transfer.Present, transfer.CompletionId,
         capturedDisplay != nullptr, capturedDisplay != nullptr ? capturedDisplay->LastCompletionId : 0U);
@@ -1998,6 +2001,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         // An invalidated non-primary display must wait for a fresh off-screen
         // snapshot blit rather than presenting stale pixels or blitting the
         // live top-screen primary target into the overlay box.
+        static uint32_t invalidatedOverlaySkipLogs = 0U;
+        if (invalidatedOverlaySkipLogs++ < 4U) {
+            Deko3d::Log("pica: skipped invalidated overlay present (ns %llu, src %08x -> out %08x, cid %llu)",
+                        static_cast<unsigned long long>(transfer.RenderTargetNamespace),
+                        transfer.InputPhysicalAddress, transfer.OutputPhysicalAddress,
+                        static_cast<unsigned long long>(transfer.CompletionId));
+        }
         return true;
     }
     const bool preserveCapturedOverlayOnSharedPrimary =
