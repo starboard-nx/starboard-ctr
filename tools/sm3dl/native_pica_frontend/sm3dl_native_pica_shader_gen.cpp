@@ -1183,7 +1183,8 @@ std::optional<Fast::Renderer3ds::PicaVertexSurfaceLayout> DecodeCmbSurface(
 } // namespace
 
 uint64_t ComputeSm3dlPicaVertexShaderStateKey(
-    const Sm3dlPicaDrawPacket& packet) {
+    const Sm3dlPicaDrawPacket& packet,
+    bool canonicalizeNormalQuaternion) {
     constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
     const size_t progWords = packet.VertexShader.ProgramWordCount;
     const size_t swizWords = packet.VertexShader.SwizzleWordCount;
@@ -1327,7 +1328,12 @@ uint64_t ComputeSm3dlPicaVertexShaderStateKey(
     key = HashWords(key, interfaceWords.data(), interfaceWords.size());
     const uint32_t arithmeticSemantics =
         kAccuratePicaMultiplication ? 1U : 0U;
-    return HashWords(key, &arithmeticSemantics, 1U);
+    key = HashWords(key, &arithmeticSemantics, 1U);
+    if (canonicalizeNormalQuaternion) {
+        constexpr uint32_t kCanonicalizeNormquatTag = 0x434E5131U; // "CNQ1"
+        key = HashWords(key, &kCanonicalizeNormquatTag, 1U);
+    }
+    return key;
 }
 
 void PopulateSm3dlPicaVertexUniformState(
@@ -1353,6 +1359,7 @@ void PopulateSm3dlPicaVertexUniformState(
     const uint32_t hiMask = vaddv_u8(vget_high_u8(weightedBools));
     uniforms.BooleanMask = loMask | (hiMask << 8U);
     uniforms.FlipViewport = flipViewport;
+    uniforms.CanonicalizeNormquat = 0;
     uniforms.PaddingZero = 0U;
 
     const uint8x16_t rawInts = vld1q_u8(
@@ -1373,6 +1380,7 @@ void PopulateSm3dlPicaVertexUniformState(
     const int zeroMask = _mm_movemask_epi8(_mm_cmpeq_epi8(rawBools, zero));
     uniforms.BooleanMask = static_cast<uint32_t>(zeroMask ^ 0xFFFF);
     uniforms.FlipViewport = flipViewport;
+    uniforms.CanonicalizeNormquat = 0;
     uniforms.PaddingZero = 0U;
 
     const __m128i rawInts = _mm_loadu_si128(
@@ -1401,6 +1409,7 @@ void PopulateSm3dlPicaVertexUniformState(
     }
     uniforms.BooleanMask = booleanMask;
     uniforms.FlipViewport = flipViewport;
+    uniforms.CanonicalizeNormquat = 0;
     uniforms.PaddingZero = 0U;
     uint64_t intLo = 0U;
     uint64_t intHi = 0U;
@@ -1441,7 +1450,7 @@ bool GenerateSm3dlPicaVertexShader(
     const Sm3dlPicaDecodedDrawState& state,
     Sm3dlPicaGeneratedVertexShader& shader, std::string* error,
     bool requireTranslatedProgram, bool buildTemporalSources,
-    bool buildTemporalProgram) {
+    bool buildTemporalProgram, bool canonicalizeNormalQuaternion) {
     shader.StateKey = 0U;
     shader.Source.clear();
     shader.SourceIdentity = {};
@@ -1598,6 +1607,11 @@ bool GenerateSm3dlPicaVertexShader(
         }
     };
 
+    const bool emitCanonicalizeNormquat =
+        canonicalizeNormalQuaternion &&
+        (semantics[4].Present || semantics[5].Present ||
+         semantics[6].Present || semantics[7].Present);
+
     PicaShaderSourceBuilder source(body.size() + 4096U);
     source << "#version 450\n";
     for (size_t index = 0; index < 16U; ++index) {
@@ -1613,8 +1627,11 @@ bool GenerateSm3dlPicaVertexShader(
               "layout(location=6) out vec3 pica_view;\n"
               "layout(set=0,binding=0,std140) uniform PicaVertexUniforms {\n"
               "    uint b;\n"
-              "    int flip_viewport;\n"
-              "    uvec4 i[4];\n"
+              "    int flip_viewport;\n";
+    if (emitCanonicalizeNormquat) {
+        source << "    int canonicalize_normquat;\n";
+    }
+    source << "    uvec4 i[4];\n"
               "    vec4 f[96];\n"
               "} uniforms;\n";
     const size_t registerStateBegin = StreamOffset(source);
@@ -1656,8 +1673,20 @@ bool GenerateSm3dlPicaVertexShader(
               "-pica_position.z, pica_position.w);\n"
            << "    pica_normquat = vec4(" << component(4, "1.0") << ", "
            << component(5, "1.0") << ", " << component(6, "1.0") << ", "
-           << component(7, "1.0") << ");\n"
-           << "    vec4 pica_raw_primary_color = vec4(" << component(8, "1.0") << ", "
+           << component(7, "1.0") << ");\n";
+    if (emitCanonicalizeNormquat) {
+        source << "    if (uniforms.canonicalize_normquat != 0) {\n"
+                  "        float pica_nq_len2 = dot(pica_normquat, pica_normquat);\n"
+                  "        vec4 pica_nq = (pica_nq_len2 > 1.0e-12) ? (pica_normquat * inversesqrt(pica_nq_len2)) : vec4(0.0, 0.0, 0.0, 1.0);\n"
+                  "        vec3 pica_n = vec3(\n"
+                  "            2.0 * (pica_nq.x * pica_nq.z + pica_nq.w * pica_nq.y),\n"
+                  "            2.0 * (pica_nq.y * pica_nq.z - pica_nq.w * pica_nq.x),\n"
+                  "            1.0 - 2.0 * (pica_nq.x * pica_nq.x + pica_nq.y * pica_nq.y));\n"
+                  "        float pica_nz = max(pica_n.z, -0.999);\n"
+                  "        pica_normquat = normalize(vec4(-pica_n.y, pica_n.x, 0.0, 1.0 + pica_nz));\n"
+                  "    }\n";
+    }
+    source << "    vec4 pica_raw_primary_color = vec4(" << component(8, "1.0") << ", "
            << component(9, "1.0") << ", " << component(10, "1.0") << ", "
            << component(11, "1.0") << ");\n"
               "    pica_primary_color = min(abs(pica_raw_primary_color), "
@@ -1675,7 +1704,8 @@ bool GenerateSm3dlPicaVertexShader(
             StreamOffset(source));
     source << "}\n";
 
-    shader.StateKey = ComputeSm3dlPicaVertexShaderStateKey(packet);
+    shader.StateKey = ComputeSm3dlPicaVertexShaderStateKey(
+        packet, canonicalizeNormalQuaternion);
     shader.Source = source.Take();
     shader.SourceIdentity =
         Sm3dl::Renderer::IdentifyPicaShaderSource(shader.Source);

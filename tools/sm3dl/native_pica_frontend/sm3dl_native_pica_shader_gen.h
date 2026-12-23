@@ -16,13 +16,20 @@ namespace Sm3dlNativeGame {
 
 struct Sm3dlPicaVertexUniformState {
     Sm3dlPicaVertexUniformState()
-        : BooleanMask(0), FlipViewport(-1), PaddingZero(0), Integers{}, Floats{} {}
+        : BooleanMask(0),
+          FlipViewport(-1),
+          CanonicalizeNormquat(0),
+          PaddingZero(0),
+          Integers{},
+          Floats{} {}
     explicit Sm3dlPicaVertexUniformState(Sm3dlPicaUninitializedTag) noexcept {}
     uint32_t BooleanMask;
     // Matches Fast::Sm3dl::kPicaPackedVertexFlipViewportOffset when 0 or 1;
     // -1 marks an unset/custom state so WithSm3dlPicaVulkanDrawView packs it.
     int32_t FlipViewport;
-    uint64_t PaddingZero;
+    // Matches Fast::Sm3dl::kPicaPackedVertexCanonicalizeNormquatOffset when 0 or 1.
+    int32_t CanonicalizeNormquat;
+    uint32_t PaddingZero;
     std::array<std::array<uint32_t, 4>, 4> Integers;
     std::array<std::array<float, 4>, 96> Floats;
 };
@@ -91,7 +98,8 @@ struct Sm3dlPicaGeneratedVertexShader {
 };
 
 uint64_t ComputeSm3dlPicaVertexShaderStateKey(
-    const Sm3dlPicaDrawPacket& packet);
+    const Sm3dlPicaDrawPacket& packet,
+    bool canonicalizeNormalQuaternion = false);
 
 void PopulateSm3dlPicaVertexUniformState(
     const Sm3dlPicaDrawPacket& packet,
@@ -110,6 +118,43 @@ bool GenerateSm3dlPicaVertexShader(
     std::string* error = nullptr,
     bool requireTranslatedProgram = false,
     bool buildTemporalSources = true,
-    bool buildTemporalProgram = true);
+    bool buildTemporalProgram = true,
+    bool canonicalizeNormalQuaternion = false);
+
+// Strips the optional normal-quaternion canonicalization uniform and block
+// from a generated canonical GLSL 4.50 vertex shader to recover the exact
+// pre-canonicalization vertex shader source (used as a zero-wait OTA fallback
+// when an older precompiled shader pack only holds non-canonicalized shaders).
+// Returns an empty string when the shader did not emit canonicalize_normquat.
+[[nodiscard]] inline std::string BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(
+    std::string_view canonicalizedGlsl) {
+    constexpr std::string_view kUniformDecl = "    int canonicalize_normquat;\n";
+    constexpr std::string_view kBlock =
+        "    if (uniforms.canonicalize_normquat != 0) {\n"
+        "        float pica_nq_len2 = dot(pica_normquat, pica_normquat);\n"
+        "        vec4 pica_nq = (pica_nq_len2 > 1.0e-12) ? (pica_normquat * inversesqrt(pica_nq_len2)) : vec4(0.0, 0.0, 0.0, 1.0);\n"
+        "        vec3 pica_n = vec3(\n"
+        "            2.0 * (pica_nq.x * pica_nq.z + pica_nq.w * pica_nq.y),\n"
+        "            2.0 * (pica_nq.y * pica_nq.z - pica_nq.w * pica_nq.x),\n"
+        "            1.0 - 2.0 * (pica_nq.x * pica_nq.x + pica_nq.y * pica_nq.y));\n"
+        "        float pica_nz = max(pica_n.z, -0.999);\n"
+        "        pica_normquat = normalize(vec4(-pica_n.y, pica_n.x, 0.0, 1.0 + pica_nz));\n"
+        "    }\n";
+    const size_t declPos = canonicalizedGlsl.find(kUniformDecl);
+    if (declPos == std::string_view::npos) {
+        return {};
+    }
+    const size_t blockPos = canonicalizedGlsl.find(kBlock, declPos + kUniformDecl.size());
+    if (blockPos == std::string_view::npos) {
+        return {};
+    }
+    std::string fallback;
+    fallback.reserve(canonicalizedGlsl.size() - kUniformDecl.size() - kBlock.size());
+    fallback.append(canonicalizedGlsl.substr(0U, declPos));
+    fallback.append(canonicalizedGlsl.substr(declPos + kUniformDecl.size(),
+                                             blockPos - (declPos + kUniformDecl.size())));
+    fallback.append(canonicalizedGlsl.substr(blockPos + kBlock.size()));
+    return fallback;
+}
 
 } // namespace Sm3dlNativeGame

@@ -459,10 +459,28 @@ bool ExecuteSm3dlPicaDisplayTransfer(
         SetError(error, "PICA display transfer memory read failed");
         return false;
     }
+    // Titles performing CPU post-processing (e.g. mosaic fades) on 240x400
+    // captures often allocate the 256x512 RGB565 POT work buffer unzeroed and
+    // only write [0..240) x [0..400). At high Switch render scale, bilinear
+    // filtering along the outermost edges samples padding texels 240/255 and
+    // 400/511; replicating the nearest active border texel into that 1-px
+    // padding ring prevents random heap-garbage fringes without altering any
+    // active screen pixel.
+    const bool clampPaddedUpperCaptureBorder =
+        inputLinear && !dontSwizzle && scaling == 0U &&
+        inputFormat == 2U && outputFormat == 2U &&
+        inputWidth == 256U && inputHeight == 512U &&
+        outputWidth == 256U && outputHeight == 512U;
     for (uint32_t y = 0; y < outputHeight; ++y) {
         for (uint32_t x = 0; x < outputWidth; ++x) {
-            const uint32_t inputX = x << horizontalScale;
-            const uint32_t inputY = y << verticalScale;
+            uint32_t inputX = x << horizontalScale;
+            uint32_t inputY = y << verticalScale;
+            if (clampPaddedUpperCaptureBorder) {
+                if (inputX == 240U) inputX = 239U;
+                else if (inputX == 255U) inputX = 0U;
+                if (inputY == 400U) inputY = 399U;
+                else if (inputY == 511U) inputY = 0U;
+            }
             const uint32_t outputY =
                 flipVertically ? outputHeight - y - 1U : y;
             uint32_t sourceOffset = 0;

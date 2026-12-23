@@ -98,7 +98,8 @@ struct Sm3dlPicaGeometryLoaderSlice {
 }
 
 [[nodiscard]] inline uint64_t ComputeSm3dlPicaGeometryPassthroughVertexKey(
-    const Sm3dlPicaGeometryPipelineConfig& cfg) noexcept {
+    const Sm3dlPicaGeometryPipelineConfig& cfg,
+    bool canonicalizeNormalQuaternion = false) noexcept {
     constexpr uint64_t kFnvPrime = 1099511628211ULL;
     uint64_t hash = 0x6773506173733031ULL; // distinct passthrough domain
     const auto mix32 = [&](uint32_t v) noexcept {
@@ -112,6 +113,9 @@ struct Sm3dlPicaGeometryLoaderSlice {
     for (uint32_t i = 0U; i < compactCount; ++i) {
         mix32(cfg.OutmapRegs[i]);
     }
+    if (canonicalizeNormalQuaternion) {
+        mix32(0x434E5131U); // "CNQ1"
+    }
     return hash;
 }
 
@@ -121,7 +125,8 @@ struct Sm3dlPicaGeometryLoaderSlice {
 inline bool GenerateSm3dlPicaGeometryPassthroughVertexShader(
     const Sm3dlPicaGeometryPipelineConfig& cfg,
     bool framebufferFlipped,
-    Sm3dlPicaGeneratedVertexShader& shader) {
+    Sm3dlPicaGeneratedVertexShader& shader,
+    bool canonicalizeNormalQuaternion = false) {
     struct SemanticSlot {
         bool Present = false;
         uint8_t InputIndex = 0;
@@ -152,6 +157,11 @@ inline bool GenerateSm3dlPicaGeometryPassthroughVertexShader(
                "xyzw"[semantics[semantic].Component];
     };
 
+    const bool emitCanonicalizeNormquat =
+        canonicalizeNormalQuaternion &&
+        (semantics[4].Present || semantics[5].Present ||
+         semantics[6].Present || semantics[7].Present);
+
     std::ostringstream source;
     source << "#version 450\n";
     for (size_t i = 0U; i < 16U; ++i) {
@@ -166,8 +176,11 @@ inline bool GenerateSm3dlPicaGeometryPassthroughVertexShader(
               "layout(location=6) out vec3 pica_view;\n"
               "layout(set=0,binding=0,std140) uniform PicaVertexUniforms {\n"
               "    uint b;\n"
-              "    int flip_viewport;\n"
-              "    uvec4 i[4];\n"
+              "    int flip_viewport;\n";
+    if (emitCanonicalizeNormquat) {
+        source << "    int canonicalize_normquat;\n";
+    }
+    source << "    uvec4 i[4];\n"
               "    vec4 f[96];\n"
               "} uniforms;\n"
               "void main() {\n"
@@ -181,8 +194,20 @@ inline bool GenerateSm3dlPicaGeometryPassthroughVertexShader(
               "    gl_Position = vec4(pica_position.x, pica_position.y, -pica_position.z, pica_position.w);\n"
            << "    pica_normquat = vec4(" << componentExpr(4, "1.0") << ", "
            << componentExpr(5, "1.0") << ", " << componentExpr(6, "1.0") << ", "
-           << componentExpr(7, "1.0") << ");\n"
-           << "    vec4 pica_raw_primary_color = vec4(" << componentExpr(8, "1.0") << ", "
+           << componentExpr(7, "1.0") << ");\n";
+    if (emitCanonicalizeNormquat) {
+        source << "    if (uniforms.canonicalize_normquat != 0) {\n"
+                  "        float pica_nq_len2 = dot(pica_normquat, pica_normquat);\n"
+                  "        vec4 pica_nq = (pica_nq_len2 > 1.0e-12) ? (pica_normquat * inversesqrt(pica_nq_len2)) : vec4(0.0, 0.0, 0.0, 1.0);\n"
+                  "        vec3 pica_n = vec3(\n"
+                  "            2.0 * (pica_nq.x * pica_nq.z + pica_nq.w * pica_nq.y),\n"
+                  "            2.0 * (pica_nq.y * pica_nq.z - pica_nq.w * pica_nq.x),\n"
+                  "            1.0 - 2.0 * (pica_nq.x * pica_nq.x + pica_nq.y * pica_nq.y));\n"
+                  "        float pica_nz = max(pica_n.z, -0.999);\n"
+                  "        pica_normquat = normalize(vec4(-pica_n.y, pica_n.x, 0.0, 1.0 + pica_nz));\n"
+                  "    }\n";
+    }
+    source << "    vec4 pica_raw_primary_color = vec4(" << componentExpr(8, "1.0") << ", "
            << componentExpr(9, "1.0") << ", " << componentExpr(10, "1.0") << ", "
            << componentExpr(11, "1.0") << ");\n"
               "    pica_primary_color = min(abs(pica_raw_primary_color), vec4(1.0));\n"
@@ -197,7 +222,8 @@ inline bool GenerateSm3dlPicaGeometryPassthroughVertexShader(
            << componentExpr(23, "1.0") << ");\n"
               "}\n";
 
-    shader.StateKey = ComputeSm3dlPicaGeometryPassthroughVertexKey(cfg);
+    shader.StateKey = ComputeSm3dlPicaGeometryPassthroughVertexKey(
+        cfg, canonicalizeNormalQuaternion);
     shader.Source = source.str();
     shader.SourceIdentity = Sm3dl::Renderer::IdentifyPicaShaderSource(shader.Source);
     shader.TemporalProgram = std::move(temporalProgram);

@@ -4,12 +4,14 @@
 #include "sm3dl_native_pica_frontend.h"
 #include "sm3dl_native_pica_program_descriptor.h"
 #include "sm3dl_native_pica_shader_gen.h"
+#include "sm3dl_native_pica_geometry_shader.h"
 #include "sm3dl_native_pica_affine_layout.h"
 #include "pica_dvlb_extract.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -2411,6 +2413,226 @@ int main(int argc, char** argv) {
         pkt->VertexShader.Program[4U] = movInstr | (1U << 12U);
         Require(ComputeSm3dlPicaVertexShaderStateKey(*pkt) != baseKey,
                 "reachable instruction change must invalidate vertex shader StateKey");
+    }
+
+    // Vertex-only canonical normal quaternion math & GLSL generation tests.
+    {
+        // 1. Mathematical invariants: q and -q map to the exact same canonical
+        // quaternion with q_canon.w > 0, and rotating (0,0,1) by q_canon
+        // recovers rotate(q, (0,0,1)) to < 1e-5 without antipodal mid-triangle
+        // cancellation.
+        const auto rotateZ = [](const std::array<float, 4>& q) -> std::array<float, 3> {
+            const float len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            const float inv = len2 > 1.0e-12F ? (1.0F / std::sqrt(len2)) : 1.0F;
+            const float x = len2 > 1.0e-12F ? q[0] * inv : 0.0F;
+            const float y = len2 > 1.0e-12F ? q[1] * inv : 0.0F;
+            const float z = len2 > 1.0e-12F ? q[2] * inv : 0.0F;
+            const float w = len2 > 1.0e-12F ? q[3] * inv : 1.0F;
+            return {
+                2.0F * (x * z + w * y),
+                2.0F * (y * z - w * x),
+                1.0F - 2.0F * (x * x + y * y),
+            };
+        };
+        const auto canonicalize = [&](const std::array<float, 4>& q) -> std::array<float, 4> {
+            const float len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            std::array<float, 4> nq = {0.0F, 0.0F, 0.0F, 1.0F};
+            if (len2 > 1.0e-12F) {
+                const float inv = 1.0F / std::sqrt(len2);
+                nq = {q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv};
+            }
+            const float nx = 2.0F * (nq[0] * nq[2] + nq[3] * nq[1]);
+            const float ny = 2.0F * (nq[1] * nq[2] - nq[3] * nq[0]);
+            const float nzRaw = 1.0F - 2.0F * (nq[0] * nq[0] + nq[1] * nq[1]);
+            const float nz = nzRaw > -0.999F ? nzRaw : -0.999F;
+            const std::array<float, 4> raw = {-ny, nx, 0.0F, 1.0F + nz};
+            const float rlen = std::sqrt(raw[0] * raw[0] + raw[1] * raw[1] +
+                                         raw[2] * raw[2] + raw[3] * raw[3]);
+            return {raw[0] / rlen, raw[1] / rlen, raw[2] / rlen, raw[3] / rlen};
+        };
+
+        const std::vector<std::array<float, 4>> sampleQuats = {
+            {0.0F, 0.0F, 0.0F, 1.0F},
+            {0.70710678F, 0.0F, 0.70710678F, 0.0F},       // w == 0 seam
+            {0.5F, 0.5F, 0.70710678F, 1.0e-5F},           // azimuth ~90 deg, w ~= 0
+            {0.5F, -0.5F, 0.70710678F, -1.0e-5F},         // opposite sign near w ~= 0
+            {0.31F, -0.42F, 0.67F, 0.5276362F},           // arbitrary rotation
+            {-0.63F, 0.28F, -0.51F, 0.5144900F},          // arbitrary rotation 2
+            {0.18F, 0.89F, -0.22F, 0.3563706F},           // steep tilt
+            {2.5F * 0.31F, -2.5F * 0.42F, 2.5F * 0.67F, 2.5F * 0.5276362F}, // non-unit
+        };
+        for (const auto& q : sampleQuats) {
+            const std::array<float, 4> negQ = {-q[0], -q[1], -q[2], -q[3]};
+            const auto qc = canonicalize(q);
+            const auto qnc = canonicalize(negQ);
+            Require(qc[3] > 0.0F && qnc[3] > 0.0F,
+                    "canonical normal quaternion must have strictly positive w");
+            const float cLen = std::sqrt(qc[0] * qc[0] + qc[1] * qc[1] +
+                                         qc[2] * qc[2] + qc[3] * qc[3]);
+            Require(std::fabs(cLen - 1.0F) < 1.0e-5F,
+                    "canonical normal quaternion must be unit length");
+            for (size_t k = 0U; k < 4U; ++k) {
+                Require(std::fabs(qc[k] - qnc[k]) < 1.0e-6F,
+                        "canonicalize(q) and canonicalize(-q) must match identically");
+            }
+            const auto nOrig = rotateZ(q);
+            const auto nCanon = rotateZ(qc);
+            for (size_t k = 0U; k < 3U; ++k) {
+                Require(std::fabs(nOrig[k] - nCanon[k]) < 1.0e-5F,
+                        "canonical normal quaternion must preserve rotated +Z normal");
+            }
+        }
+        // Degenerate zero quaternion and back-facing n.z == -1 must stay finite.
+        const auto qZero = canonicalize({0.0F, 0.0F, 0.0F, 0.0F});
+        Require(qZero[3] > 0.999F && std::isfinite(qZero[0]) && std::isfinite(qZero[3]),
+                "zero quaternion fallback must produce identity canonical quaternion");
+        const auto qFlip = canonicalize({1.0F, 0.0F, 0.0F, 0.0F}); // n = (0, 0, -1)
+        Require(qFlip[3] > 0.0F && std::isfinite(qFlip[0]) && std::isfinite(qFlip[3]),
+                "n.z == -1 must remain clamped and finite");
+
+        // Adjacent vertices across the Shepperd sign-flip seam (q1 vs -q2):
+        // linear interpolation of canonicalized quaternions stays near unit length.
+        const std::array<float, 4> seamA = {0.5F, 0.5F, 0.70710678F, 1.0e-4F};
+        const std::array<float, 4> seamB = {-0.502F, -0.498F, -0.70710678F, 1.0e-4F};
+        const auto cA = canonicalize(seamA);
+        const auto cB = canonicalize(seamB);
+        const std::array<float, 4> mid = {
+            0.5F * (cA[0] + cB[0]), 0.5F * (cA[1] + cB[1]),
+            0.5F * (cA[2] + cB[2]), 0.5F * (cA[3] + cB[3])};
+        const float midLen = std::sqrt(mid[0] * mid[0] + mid[1] * mid[1] +
+                                       mid[2] * mid[2] + mid[3] * mid[3]);
+        Require(midLen > 0.99F,
+                "midpoint of canonicalized seam-crossing quaternions must not collapse");
+
+        // 2. GLSL generation invariants:
+        //    - canonicalize=false -> exact v6 GLSL (no canonicalize_normquat)
+        //    - canonicalize=true without normquat semantics -> bit-for-bit identical v6 GLSL
+        //    - canonicalize=true with normquat semantics -> uniform + canonicalization block
+        //    - fragment shaders remain 100% unchanged
+        auto makeTestPacket = [](bool withNormquat) {
+            auto pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>();
+            pkt->VertexShader.ProgramWordCount = 2U;
+            pkt->VertexShader.SwizzleWordCount = 1U;
+            // pc=0: MOV o0, v0; pc=1: END
+            pkt->VertexShader.Program[0U] = (0x13U << 26U) | (0U << 21U) | (0U << 12U) | 0U;
+            pkt->VertexShader.Program[1U] = (0x22U << 26U);
+            pkt->VertexShader.Swizzles[0U] = 0x000001B0U;
+            pkt->Registers[0x2BAU] = 0U;
+            pkt->Registers[0x2BDU] = withNormquat ? 0x3U : 0x1U;
+            pkt->Registers[0x4FU] = withNormquat ? 2U : 1U;
+            pkt->Registers[0x50U] = 0x03020100U; // o0 -> position xyzw (semantics 0..3)
+            pkt->Registers[0x51U] = withNormquat ? 0x07060504U : 0x1F1F1F1FU; // o1 -> normquat (4..7)
+            return pkt;
+        };
+        auto makeTestState = [](bool withNormquat) {
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState st{};
+            st.ShaderInterface.VertexMainOffset = 0U;
+            st.ShaderInterface.OutputMask = withNormquat ? 0x3U : 0x1U;
+            return st;
+        };
+
+        // 2a. VS WITHOUT normquat semantics: canonicalize=true MUST match v6 bit-for-bit.
+        {
+            const auto pkt = makeTestPacket(false);
+            const auto st = makeTestState(false);
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader vsOff, vsOn;
+            std::string err;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(
+                        *pkt, st, vsOff, &err, false, true, true, false),
+                    err);
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(
+                        *pkt, st, vsOn, &err, false, true, true, true),
+                    err);
+            Require(vsOff.Source == vsOn.Source &&
+                        vsOff.SourceIdentity == vsOn.SourceIdentity,
+                    "VS without normquat semantics must emit bit-for-bit identical v6 GLSL");
+            Require(vsOn.Source.find("canonicalize_normquat") == std::string::npos,
+                    "VS without normquat semantics must not declare canonicalize_normquat");
+            Require(vsOff.StateKey != vsOn.StateKey,
+                    "StateKey must distinguish canonicalizeNormalQuaternion flag to prevent cache mixing");
+            Require(Sm3dlNativeGame::BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(vsOn.Source).empty(),
+                    "VS without normquat semantics must produce empty OTA fallback source");
+        }
+
+        // 2b. VS WITH normquat semantics: false -> exact v6; true -> uniform + canonicalization.
+        {
+            const auto pkt = makeTestPacket(true);
+            const auto st = makeTestState(true);
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader vsOff, vsOn;
+            std::string err;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(
+                        *pkt, st, vsOff, &err, false, true, true, false),
+                    err);
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(
+                        *pkt, st, vsOn, &err, false, true, true, true),
+                    err);
+            Require(vsOff.Source.find("canonicalize_normquat") == std::string::npos,
+                    "canonicalize=false VS must not contain canonicalize_normquat");
+            const size_t flipDecl = vsOn.Source.find("    int flip_viewport;\n");
+            const size_t canonDecl = vsOn.Source.find("    int canonicalize_normquat;\n");
+            const size_t iDecl = vsOn.Source.find("    uvec4 i[4];\n");
+            Require(flipDecl != std::string::npos &&
+                        canonDecl != std::string::npos &&
+                        iDecl != std::string::npos &&
+                        flipDecl < canonDecl && canonDecl < iDecl,
+                    "canonicalize_normquat must appear between flip_viewport and i[4] at std140 offset 8");
+            const size_t nqAssign = vsOn.Source.find("    pica_normquat = vec4(");
+            const size_t canonBlock = vsOn.Source.find("    if (uniforms.canonicalize_normquat != 0) {\n");
+            Require(nqAssign != std::string::npos &&
+                        canonBlock != std::string::npos &&
+                        nqAssign < canonBlock,
+                    "canonicalization block must appear right after pica_normquat assignment");
+            Require(vsOn.Source.find("pica_normquat = normalize(vec4(-pica_n.y, pica_n.x, 0.0, 1.0 + pica_nz));") !=
+                        std::string::npos,
+                    "canonicalization block must emit single-hemisphere normal quaternion formula");
+            Require(vsOff.StateKey != vsOn.StateKey &&
+                        vsOff.SourceIdentity != vsOn.SourceIdentity,
+                    "canonicalized normquat VS must have distinct StateKey and SourceIdentity");
+            Require(Sm3dlNativeGame::BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(vsOn.Source) == vsOff.Source,
+                    "canonicalized VS OTA fallback helper must recover byte-identical v6 GLSL");
+
+            // Fragment shader remains 100% untouched (reads pica_normquat at location=5 as in v6).
+            pkt->Registers[0x08FU] = 1U; // enable lighting
+            pkt->Registers[0x1C2U] = 0U; // 1 light
+            pkt->Registers[0x1C4U] = 0xFFFFFFFFU; // no LUTs needed
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fs;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fs, &err), err);
+            Require(fs.Source.find("layout(location=5) in vec4 pica_normquat;\n") != std::string::npos &&
+                        fs.Source.find("canonicalize_normquat") == std::string::npos,
+                    "fragment shader must remain exact v6 GLSL");
+        }
+
+        // 2c. Geometry passthrough vertex shader respects canonicalizeNormalQuaternion identically.
+        {
+            Sm3dlNativeGame::Sm3dlPicaGeometryPipelineConfig gsNoNq{};
+            gsNoNq.GsOutputMask = 0x1U;
+            gsNoNq.OutmapTotal = 1U;
+            gsNoNq.OutmapRegs[0] = 0x03020100U;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader gsOff, gsOn;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaGeometryPassthroughVertexShader(
+                        gsNoNq, false, gsOff, false) &&
+                        Sm3dlNativeGame::GenerateSm3dlPicaGeometryPassthroughVertexShader(
+                            gsNoNq, false, gsOn, true),
+                    "geometry passthrough VS generation failed");
+            Require(gsOff.Source == gsOn.Source,
+                    "geometry passthrough VS without normquat must emit identical v6 GLSL");
+
+            Sm3dlNativeGame::Sm3dlPicaGeometryPipelineConfig gsWithNq = gsNoNq;
+            gsWithNq.GsOutputMask = 0x3U;
+            gsWithNq.OutmapTotal = 2U;
+            gsWithNq.OutmapRegs[1] = 0x07060504U;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaGeometryPassthroughVertexShader(
+                        gsWithNq, false, gsOff, false) &&
+                        Sm3dlNativeGame::GenerateSm3dlPicaGeometryPassthroughVertexShader(
+                            gsWithNq, false, gsOn, true),
+                    "geometry passthrough VS with normquat generation failed");
+            Require(gsOff.Source.find("canonicalize_normquat") == std::string::npos &&
+                        gsOn.Source.find("    int canonicalize_normquat;\n") != std::string::npos &&
+                        gsOn.Source.find("if (uniforms.canonicalize_normquat != 0)") != std::string::npos,
+                    "geometry passthrough VS with normquat must honor canonicalizeNormalQuaternion");
+            Require(Sm3dlNativeGame::BuildSm3dlPicaNonCanonicalizedVertexFallbackSource(gsOn.Source) == gsOff.Source,
+                    "geometry passthrough VS OTA fallback helper must recover byte-identical v6 GLSL");
+        }
     }
 
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";
