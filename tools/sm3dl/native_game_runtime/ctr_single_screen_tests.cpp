@@ -9179,17 +9179,38 @@ void TestOffscreenParkedLayoutBookCoverStaysStretched() {
     // 3: 12-vertex non-layout 3D world partial-height quad beside view -> stays widened 1:1.
     const auto worldSide = makeQuad(false, -0.8F, -2.2F, 0.8F, -1.0F, 12U, 256U, 256U);
 
+    // 4: WipeBook PicBookCover (16x16, y=-30..270 => NDC X [-1.25, +1.25]) sliding
+    //    into view, followed by sibling PicStar and PicLine (12 vertices). All three
+    //    must stretch together in 16:9 lockstep without snapping at PhotoAlbumMenu.
+    const auto bookCover = makeQuad(true, -1.25F, -1.4F, 1.25F, 0.2F, 6U, 16U, 16U);
+    const auto bookStar = makeQuad(true, -0.95F, -0.6F, 0.25F, 0.1F, 6U, 128U, 128U);
+    const auto bookLine = makeQuad(true, -1.1F, -1.0F, 0.85F, 0.3F, 12U, 128U, 128U);
+
     FeedCustomLowerFrame(stream, courseLower, 2U, {cover6, cover24, slidingIn, worldSide});
-    const auto batch = fixture.Queue->TakePendingBatch();
-    Require(batch.Draws.size() >= 6U, "expected 2 base + 4 parked book cover test draws");
-    Require(Near(batch.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
-            "parked 6-vertex partial-height layout cover must stay stretched off-screen");
-    Require(Near(batch.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
-            "parked 24-vertex textured layout cover must stay stretched off-screen");
-    Require(Near(batch.Draws[4].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
-            "partially visible layout draw sliding into view must stay widened 1:1");
-    Require(Near(batch.Draws[5].Packet.VertexShader.FloatUniforms[87][1], 1.0F / kWide, 1e-4F),
-            "non-layout 3D world partial-height quad beside view must stay widened 1:1");
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() >= 6U, "expected 2 base + 4 parked book cover test draws");
+        Require(Near(batch.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "parked 6-vertex partial-height layout cover must stay stretched off-screen");
+        Require(Near(batch.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "parked 24-vertex textured layout cover must stay stretched off-screen");
+        Require(Near(batch.Draws[4].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                "partially visible layout draw sliding into view must stay widened 1:1");
+        Require(Near(batch.Draws[5].Packet.VertexShader.FloatUniforms[87][1], 1.0F / kWide, 1e-4F),
+                "non-layout 3D world partial-height quad beside view must stay widened 1:1");
+    }
+
+    FeedCustomLowerFrame(stream, courseLower, 3U, {bookCover, bookStar, bookLine});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() >= 5U, "expected 2 base + 3 WipeBook draws");
+        Require(Near(batch.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "WipeBook PicBookCover must stretch to 16:9 while sliding in");
+        Require(Near(batch.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "WipeBook PicStar must stretch in lockstep with PicBookCover");
+        Require(Near(batch.Draws[4].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "WipeBook PicLine must stretch in lockstep with PicBookCover");
+    }
 }
 
 int main() {

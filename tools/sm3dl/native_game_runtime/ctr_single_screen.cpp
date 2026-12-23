@@ -453,6 +453,7 @@ void CtrSingleScreenComposer::Reset() {
     mPrevUpperIris = {};
     mUpperPhotoFrameSeenThisFrame = false;
     mPrevUpperPhotoFrameActive = false;
+    mUpperBookWipeSeenThisFrame = false;
     mUpperCurtain = {};
     mStarMedalPulseActive.fill(false);
     mStarMedalPulseStart = {};
@@ -1811,7 +1812,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             const bool photoCardScene =
                 wide && isLayoutProj && !coinShinePiece &&
                 (mUpperScene == CtrSingleScreenScene::PhotoAlbumMenu ||
-                 mUpperPhotoFrameSeenThisFrame || mPrevUpperPhotoFrameActive);
+                 mUpperPhotoFrameSeenThisFrame || mPrevUpperPhotoFrameActive ||
+                 mUpperBookWipeSeenThisFrame);
             if (!coinShinePiece &&
                 (vertexCount <= kMaximumScreenQuadVertices ||
                  (vertexCount == kScreenWindowFrameVertices && isLayoutProj))) {
@@ -1856,13 +1858,30 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                         // and foreground sprites stay aligned cleanly inside WinFrame.
                         fillsView = true;
                     } else {
-                        const NdcBounds bounds = MeasureNdc(draw, st, true);
-                        fillsView = bounds.Known &&
-                                    ((bounds.MinY <= -0.995F && bounds.MaxY >= 0.995F) ||
-                                     (bounds.MinX <= -0.995F && bounds.MaxX >= 0.995F &&
-                                      (bounds.MinY >= 1.0F || bounds.MaxY <= -1.0F)) ||
-                                     (isLayoutProj && !irisActive &&
-                                      (bounds.MinY >= 0.995F || bounds.MaxY <= -0.995F)));
+                        // WipeBook's PicBookCover is a 16x16 textured 6-vertex quad
+                        // spanning y=-30..270 (NDC X +/-1.25) drawn before its sibling
+                        // emblem/border/corner panes. Measure with cornersOnly=false
+                        // because while sliding in horizontally its leading edge sits
+                        // inside (-1, +1) NDC Y, where cornersOnly bails out early.
+                        const bool mayBeBookCover =
+                            wide && isLayoutProj && !irisActive && vertexCount <= 6U &&
+                            st.Textures[0].Enabled && st.Textures[0].Width == 16U &&
+                            st.Textures[0].Height == 16U;
+                        const NdcBounds bounds = MeasureNdc(draw, st, /*cornersOnly=*/!mayBeBookCover);
+                        const bool isBookCoverWipe =
+                            mayBeBookCover && bounds.Known &&
+                            bounds.MinX <= -1.20F && bounds.MaxX >= 1.20F;
+                        if (isBookCoverWipe) {
+                            mUpperBookWipeSeenThisFrame = true;
+                            fillsView = true;
+                        } else {
+                            fillsView = bounds.Known &&
+                                        ((bounds.MinY <= -0.995F && bounds.MaxY >= 0.995F) ||
+                                         (bounds.MinX <= -0.995F && bounds.MaxX >= 0.995F &&
+                                          (bounds.MinY >= 1.0F || bounds.MaxY <= -1.0F)) ||
+                                         (isLayoutProj && !irisActive &&
+                                          (bounds.MinY >= 0.995F || bounds.MaxY <= -0.995F)));
+                        }
                     }
                 }
             } else if (photoCardScene && !irisActive) {
@@ -2070,19 +2089,19 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     element.InWindow = mPassWindowPiece;
     element.AfterFrameCapture = mPassFrameCapture;
     const bool backdrop = IsCtrLowerScreenBackdrop(element);
-    if (backdrop) ++mPassBackdrops;
-    if (IsCtrLowerScreenDimOverlay(element)) mPassDimOverlay = true;
-    if (IsCtrLowerScreenFrameCapture(element)) mPassFrameCapture = true;
-    if (IsCtrLowerScreenWindowPiece(element)) {
-        element.InWindow = true;
-        mPassWindowPiece = true;
-    }
     if (backdrop) {
+        ++mPassBackdrops;
         element.Layer = static_cast<uint8_t>(std::min<uint32_t>(element.Layer + 1U, 255U));
         if (const auto color = MeasureVertexColor(draw, state)) {
             element.Color = *color;
             element.ColorKnown = true;
         }
+    }
+    if (IsCtrLowerScreenDimOverlay(element)) mPassDimOverlay = true;
+    if (IsCtrLowerScreenFrameCapture(element)) mPassFrameCapture = true;
+    if (IsCtrLowerScreenWindowPiece(element)) {
+        element.InWindow = true;
+        mPassWindowPiece = true;
     }
     mElements.push_back(element);
     if (!compose) {
@@ -3182,6 +3201,7 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     mUpperIris = {};
     mPrevUpperPhotoFrameActive = mUpperPhotoFrameSeenThisFrame;
     mUpperPhotoFrameSeenThisFrame = false;
+    mUpperBookWipeSeenThisFrame = false;
     const UpperCurtain publishedUpperCurtain = mUpperCurtain;
     mUpperCurtain = {};
     if (mDebug && (mWideFactor > 1.0F || !mUpperPlaced.empty()) && (mStats.Frames % kDebugReportInterval) == 1U) {

@@ -1253,6 +1253,25 @@ void TestDialogLayout() {
     const std::vector<CtrLowerScreenElement> transitionWithCapture{capture, kLives};
     Require(ClassifyCtrSingleScreenScene(transitionWithCapture) != CtrSingleScreenScene::Dialog,
             "frame capture plus a stray HUD element was misclassified as Dialog");
+    // WipeBookD's PicBookCover ([-15.2..464.8, -30..270], 16x16) drawn after a
+    // frame capture OR on its own handoff frame must NEVER classify as a Dialog
+    // dim overlay (which would latch mFileSelectFade and slap the frozen frame
+    // capture over the sliding Photo Album book cover).
+    auto wipeBookCoverAfterCapture = Layered(Element(-15.2F, -30.0F, 464.8F, 270.0F), 2);
+    wipeBookCoverAfterCapture.TextureWidth = 16U;
+    wipeBookCoverAfterCapture.TextureHeight = 16U;
+    wipeBookCoverAfterCapture.AfterFrameCapture = true;
+    Require(!IsCtrLowerScreenDimOverlay(wipeBookCoverAfterCapture),
+            "WipeBookD cover after frame capture was mistaken for a dim overlay");
+    auto wipeBookCoverStandalone = Layered(Element(-78.6F, -30.0F, 401.4F, 270.0F), 2);
+    wipeBookCoverStandalone.TextureWidth = 16U;
+    wipeBookCoverStandalone.TextureHeight = 16U;
+    Require(!IsCtrLowerScreenDimOverlay(wipeBookCoverStandalone),
+            "vertically oversized WipeBookD cover was mistaken for a dim overlay");
+    auto wipeBookEdge = Element(-20.0F, 180.8F, 464.0F, 264.0F);
+    const std::vector<CtrLowerScreenElement> wipeBookTransition{capture, wipeBookCoverAfterCapture, wipeBookEdge};
+    Require(ClassifyCtrSingleScreenScene(wipeBookTransition) != CtrSingleScreenScene::Dialog,
+            "WipeBookD opening transition was misclassified as Dialog");
 }
 
 void TestEveryRuleStaysOnScreen() {

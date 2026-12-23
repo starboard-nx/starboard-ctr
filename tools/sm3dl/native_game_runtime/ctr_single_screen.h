@@ -576,6 +576,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     UpperIris mPrevUpperIris;
     bool mUpperPhotoFrameSeenThisFrame = false;
     bool mPrevUpperPhotoFrameActive = false;
+    bool mUpperBookWipeSeenThisFrame = false;
     [[nodiscard]] bool OutsideUpperIris(float presentedX, float presentedY) const noexcept;
     void NoteUpperIris(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper);
     // Horizontal span of an active fullscreen WipeCurtain (yellow level-card /

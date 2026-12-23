@@ -855,7 +855,13 @@ bool IsCtrLowerScreenDimOverlay(const CtrLowerScreenElement& element) noexcept {
     // so level-entry / death wipe captures are never mistaken for a dark Dialog
     // scrim (which would latch mFileSelectFade across Unknown and hide upper
     // 2D cards like StageStartInfo and CounterMarioInfo).
-    if (IsCtrLowerScreenFrameCapture(element)) return false;
+    if (IsCtrLowerScreenFrameCapture(element) || element.AfterFrameCapture) return false;
+    // A real dialog dim overlay covers the native 240 px screen height
+    // (Top ~0, Bottom ~240); vertically oversized transition covers such as
+    // WipeBookD (Top -30, Bottom 270) are not modal dim scrims.
+    if (element.Bounds.Top < -8.0F || element.Bounds.Bottom > kCtrLowerScreenHeight + 8.0F) {
+        return false;
+    }
     if (element.ColorKnown &&
         (element.Color[0] > 0.5F || element.Color[1] > 0.5F || element.Color[2] > 0.5F)) {
         return false;
