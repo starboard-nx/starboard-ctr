@@ -2919,12 +2919,192 @@ void TestCooperativeYaz0AndStringTableCaches() {
             "strpair find cached hit");
     writeStr(keyAddr, "PtclNone");
     Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0xFFFFFFFFU, res, fault) && res == 0xFFFFFFFFU,
+            "strpair find -1 miss");
+    Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0x0000FFFFU, res, fault) && res == 0x0000FFFFU,
+            "strpair find 0xFFFF miss");
+
+    // 7-slot sead::PtrArray SafeString lookup (direct, cached, invalidation, slot 7, fallback chain, default -1)
+    const uint32_t ssMgr = kBase + 0x170000U;
+    const uint32_t ssKeyObj = kBase + 0x174000U;
+    const uint32_t ssKeyStr = kBase + 0x174040U;
+    writeU32(ssKeyObj + 4U, ssKeyStr);
+    const uint32_t ssSlot0Arr = kBase + 0x174100U;
+    const uint32_t ssSlot1Arr = kBase + 0x174140U;
+    const uint32_t ssSlot4Arr = kBase + 0x174180U;
+    const uint32_t ssObj0 = kBase + 0x174200U;
+    const uint32_t ssObj1 = kBase + 0x174280U;
+    const uint32_t ssObj4 = kBase + 0x174300U;
+    const uint32_t ssName0 = kBase + 0x174400U;
+    const uint32_t ssName1 = kBase + 0x174440U;
+    const uint32_t ssName4 = kBase + 0x174480U;
+    writeStr(ssName0, "CommonHero");
+    writeStr(ssName1, "StageShared");
+    writeStr(ssName4, "VillageNpc");
+    writeU32(ssObj0 + 0x28U, ssName0);
+    writeU32(ssObj1 + 0x28U, ssName1);
+    writeU32(ssObj4 + 0x28U, ssName4);
+    writeU32(ssSlot0Arr, ssObj0);
+    writeU32(ssSlot1Arr, ssObj1);
+    writeU32(ssSlot4Arr, ssObj4);
+    auto setSeadSlot = [&](uint32_t s, uint32_t cnt, uint32_t arr) {
+        const uint32_t p = ssMgr + 0x10U + s * (101U * 8U) + 0x0CU;
+        writeU32(p + 0U, cnt);
+        writeU32(p + 8U, arr);
+    };
+    setSeadSlot(0U, 1U, ssSlot0Arr);
+    setSeadSlot(1U, 1U, ssSlot1Arr);
+    setSeadSlot(2U, 0U, 0U);
+    setSeadSlot(4U, 1U, ssSlot4Arr);
+    const uint32_t defaultOff = 0x1FA4U;
+    Require(mem.WriteFast<uint8_t>(ssMgr + defaultOff, 4U), "write default slot");
+    writeStr(ssKeyStr, "VillageNpc");
+    Require(ExecuteCtrFastSeadSlotArrayFind(mem, ssMgr, ssKeyObj, -1, defaultOff, res, fault) && res == ssObj4,
+            "sead slot find default slot hit");
+    Require(ExecuteCtrFastSeadSlotArrayFind(mem, ssMgr, ssKeyObj, 4, defaultOff, res, fault) && res == ssObj4,
+            "sead slot find cached hit");
+    // Fallback chain: slot 4 -> (slot 2 empty) -> slot 1 -> slot 0
+    writeStr(ssKeyStr, "StageShared");
+    Require(ExecuteCtrFastSeadSlotArrayFind(mem, ssMgr, ssKeyObj, 4, defaultOff, res, fault) && res == ssObj1,
+            "sead slot find fallback 4 -> 1");
+    writeStr(ssKeyStr, "CommonHero");
+    Require(ExecuteCtrFastSeadSlotArrayFind(mem, ssMgr, ssKeyObj, 4, defaultOff, res, fault) && res == ssObj0,
+            "sead slot find fallback 4 -> 1 -> 0");
+    // Slot 7 scans all slots 0..6
+    writeStr(ssKeyStr, "VillageNpc");
+    Require(ExecuteCtrFastSeadSlotArrayFind(mem, ssMgr, ssKeyObj, 7, defaultOff, res, fault) && res == ssObj4,
+            "sead slot find slot 7 scans all slots");
+    // Mutating object name string invalidates cache cleanly
+    writeStr(ssName4, "VillageGuard");
+    writeStr(ssKeyStr, "VillageGuard");
+    Require(ExecuteCtrFastSeadSlotArrayFind(mem, ssMgr, ssKeyObj, 4, defaultOff, res, fault) && res == ssObj4,
+            "sead slot find cache invalidates on string mutation");
+
+    // NintendoWare BCH relocation HLE (bit-exact across pointer, VRAM/phys, addr-list, and error cases)
+    const uint32_t bchOut = kBase + 0x180000U;
+    const uint32_t bchSp = kBase + 0x180040U;
+    const uint32_t bchSecs = kBase + 0x180080U;
+    const uint32_t bchHdr = kBase + 0x180100U;
+    const uint32_t bchCurPtr = kBase + 0x180180U;
+    const uint32_t bchAddrList = kBase + 0x180200U;
+    const uint32_t bchRelocTbl = kBase + 0x180300U;
+    const uint32_t bchVramFlag = kBase + 0x1803F0U;
+    // Use linear FCRAM-range block inside the already-mapped 0x14000000 region.
+    const uint32_t fcBase = kBase + 0x190000U;
+    const uint32_t secMain = fcBase + 0x0000U;
+    const uint32_t secStr = fcBase + 0x1000U;
+    const uint32_t secGpu = fcBase + 0x2000U;
+    const uint32_t secData = fcBase + 0x3000U;
+    const uint32_t secExt = fcBase + 0x4000U;
+    writeU32(bchSecs + 0U, secMain);
+    writeU32(bchSecs + 4U, secStr);
+    writeU32(bchSecs + 8U, secGpu);
+    writeU32(bchSecs + 12U, secData);
+    writeU32(bchSecs + 16U, secExt);
+    writeU32(bchSecs + 32U, 0U);
+    writeU32(bchSp + 0U, bchSecs);
+    writeU32(bchSp + 4U, bchHdr);
+    writeU32(bchSp + 8U, bchCurPtr);
+    writeU32(bchCurPtr, bchAddrList);
+    Require(mem.WriteFast<uint8_t>(bchVramFlag, 0U), "clear alt-VRAM flag");
+    Require(mem.WriteFast<uint8_t>(bchHdr + 64U, 0U), "enable addr-list recording");
+    Require(mem.WriteFast<uint16_t>(bchHdr + 66U, 3U), "expect 3 recorded physical addrs");
+    // Entry 0: src=0 (main), tgt=0 (main ptr), off=0 -> [secMain+0] = secMain + 0x40
+    // Entry 1: src=0, tgt=1 (str byte-off), off=4 -> [secMain+4] = secStr + 0x12
+    // Entry 2: src=2 (gpu), tgt=5 (data phys>>3 + record), off=0 -> [secGpu+0] = phys(secData+0x80)>>3
+    // Entry 3: src=2, tgt=7 (data phys-vram | 0x80000000 + record), off=1 -> [secGpu+4]
+    // Entry 4: src=2, tgt=11 (ext phys-vram + record), off=2 -> [secGpu+8]
+    // Entry 5: src=2, tgt=14 (vramPhys>>3), off=3 -> [secGpu+12] = 0x18000000>>3
+    writeU32(secMain + 0U, 0x40U);
+    writeU32(secMain + 4U, 0x12U);
+    writeU32(secGpu + 0U, 0x80U);
+    writeU32(secGpu + 4U, 0x100U);
+    writeU32(secGpu + 8U, 0x20U);
+    writeU32(secGpu + 12U, 0U);
+    writeU32(bchRelocTbl + 0U, (0U << 29U) | (0U << 25U) | 0U);
+    writeU32(bchRelocTbl + 4U, (0U << 29U) | (1U << 25U) | 4U);
+    writeU32(bchRelocTbl + 8U, (2U << 29U) | (5U << 25U) | 0U);
+    writeU32(bchRelocTbl + 12U, (2U << 29U) | (7U << 25U) | 1U);
+    writeU32(bchRelocTbl + 16U, (2U << 29U) | (11U << 25U) | 2U);
+    writeU32(bchRelocTbl + 20U, (2U << 29U) | (14U << 25U) | 3U);
+    Require(ExecuteCtrFastNwBchRelocate(mem, bchOut, bchRelocTbl, 6U, bchSp, bchVramFlag, fault),
+            "bch relocate succeeds");
+    uint32_t v0 = 0U, v1 = 0U, v2 = 0U, v3 = 0U, v4 = 0U, v5 = 0U, outCur = 0U, outSt = 0U, rec0 = 0U;
+    Require(mem.ReadFast<uint32_t>(secMain + 0U, &v0) && v0 == secMain + 0x40U &&
+                mem.ReadFast<uint32_t>(secMain + 4U, &v1) && v1 == secStr + 0x12U &&
+                mem.ReadFast<uint32_t>(secGpu + 0U, &v2) && v2 == ((secData + 0x80U + 0x0C000000U) >> 3U) &&
+                mem.ReadFast<uint32_t>(secGpu + 4U, &v3) && v3 == (((secData + 0x100U + 0x0C000000U) - 0x18000000U) | 0x80000000U) &&
+                mem.ReadFast<uint32_t>(secGpu + 8U, &v4) && v4 == ((secExt + 0x20U + 0x0C000000U) - 0x18000000U) &&
+                mem.ReadFast<uint32_t>(secGpu + 12U, &v5) && v5 == (0x18000000U >> 3U) &&
+                mem.ReadFast<uint32_t>(bchOut + 0U, &outCur) && outCur == bchAddrList &&
+                mem.ReadFast<uint32_t>(bchOut + 4U, &outSt) && outSt == 0U &&
+                mem.ReadFast<uint32_t>(bchAddrList + 0U, &rec0) && rec0 == secData + 0x80U,
+            "bch relocate bit-exact outputs and address list");
+
+    writeStr(keyAddr, "PtclNone");
+    Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0xFFFFFFFFU, res, fault) && res == 0xFFFFFFFFU,
             "strpair neg1 miss");
     Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0x0000FFFFU, res, fault) && res == 0x0000FFFFU,
             "strpair u16max miss");
     writeStr(pairStr0, "PtclNone");
     Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0xFFFFFFFFU, res, fault) && res == 42U,
             "strpair cache invalidates on guest string mutation");
+
+    // KCL collision triangle AABB + min-radius epilogue HLE test.
+    const uint32_t kclThis = kBase + 0x1A0000U;
+    const uint32_t kclData = kBase + 0x1A1000U;
+    const uint32_t kclPos = kclData + 0x100U;
+    const uint32_t kclNrm = kclData + 0x200U;
+    const uint32_t kclTri = kclData + 0x300U;
+    const uint32_t kclGlob = kBase + 0x1A2000U;
+    const auto writeF32 = [&](uint32_t addr, float v) {
+        uint32_t bits = 0U;
+        std::memcpy(&bits, &v, sizeof(bits));
+        writeU32(addr, bits);
+    };
+    const auto readF32 = [&](uint32_t addr) -> float {
+        uint32_t bits = 0U;
+        Require(mem.ReadFast<uint32_t>(addr, &bits), "read kcl f32");
+        float v = 0.0F;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+    };
+    writeU32(kclThis + 180U, kclData);
+    writeU32(kclThis + 200U, 3U); // tri 1 (valid right triangle) + tri 2 (degenerate denom<=0)
+    writeU32(kclData + 0U, kclPos);
+    writeU32(kclData + 4U, kclNrm);
+    writeU32(kclData + 8U, kclTri);
+    writeF32(kclData + 16U, 12.5F);
+    writeF32(kclData + 56U, 4.0F);
+    // v0 = (1, 2, 3) at pos[0]; v1 = (5, -1, 0) at pos[1]
+    writeF32(kclPos + 0U, 1.0F); writeF32(kclPos + 4U, 2.0F); writeF32(kclPos + 8U, 3.0F);
+    writeF32(kclPos + 12U, 5.0F); writeF32(kclPos + 16U, -1.0F); writeF32(kclPos + 20U, 0.0F);
+    // nrm[0]=(0,1,0) fn, nrm[1]=(0,0,-1) e1, nrm[2]=(-1,0,0) e2, nrm[3]=(1,0,1) e3
+    // cross(e1, fn) = (-1,0,0)? Wait: c1 = (fn.z*e1.y - fn.y*e1.z, ...) = (+1, 0, 0), d1 = 1 -> p1 = (3, 2, 3) for len=2
+    // cross(fn, e2) = (e2.z*fn.y - e2.y*fn.z, e2.x*fn.z - e2.z*fn.x, e2.y*fn.x - e2.x*fn.y) = (0, 0, +1), d2 = 1 -> p2 = (1, 2, 5)
+    writeF32(kclNrm + 0U, 0.0F); writeF32(kclNrm + 4U, 1.0F); writeF32(kclNrm + 8U, 0.0F);
+    writeF32(kclNrm + 12U, 0.0F); writeF32(kclNrm + 16U, 0.0F); writeF32(kclNrm + 20U, -1.0F);
+    writeF32(kclNrm + 24U, -1.0F); writeF32(kclNrm + 28U, 0.0F); writeF32(kclNrm + 32U, 0.0F);
+    writeF32(kclNrm + 36U, 1.0F); writeF32(kclNrm + 40U, 0.0F); writeF32(kclNrm + 44U, 1.0F);
+    // tri[1]: len=2.0, pos=0, fn=0, e1=1, e2=2, e3=3
+    writeF32(kclTri + 16U, 2.0F);
+    writeU32(kclTri + 20U, 0U | (0U << 16U));
+    writeU32(kclTri + 24U, 1U | (2U << 16U));
+    writeU32(kclTri + 28U, 3U);
+    // tri[2]: degenerate (e3=0 -> denom=0 -> falls back to v0=pos[1]=(5,-1,0))
+    writeF32(kclTri + 32U, 2.0F);
+    writeU32(kclTri + 36U, 1U | (0U << 16U));
+    writeU32(kclTri + 40U, 1U | (2U << 16U));
+    writeU32(kclTri + 44U, 0U);
+    writeF32(kclGlob + 0U, 10.0F);
+    writeF32(kclGlob + 4U, 10.0F);
+    Require(ExecuteCtrFastKclCollisionFinish(mem, kclThis, kclData, kclGlob, fault),
+            "kcl collision finish succeeds");
+    Require(readF32(kclThis + 208U) == 1.0F && readF32(kclThis + 212U) == -1.0F &&
+                readF32(kclThis + 216U) == 0.0F && readF32(kclThis + 220U) == 5.0F &&
+                readF32(kclThis + 224U) == 2.0F && readF32(kclThis + 228U) == 5.0F &&
+                readF32(kclThis + 232U) == 16.0F &&
+                readF32(kclGlob + 0U) == 4.0F && readF32(kclGlob + 4U) == 10.0F,
+            "kcl collision finish computes exact AABB, radius squared, and global min trackers");
 
     ResetCtrYaz0ResumableState();
     ResetCtrFastTableLookupCaches();

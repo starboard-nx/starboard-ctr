@@ -31,7 +31,7 @@ namespace Sm3dlNativeGame {
 namespace detail {
 
 inline constexpr uint32_t kBootPatchCacheMagic = 0x43504253U; // "SBPC"
-inline constexpr uint32_t kBootPatchCacheVersion = 3U;
+inline constexpr uint32_t kBootPatchCacheVersion = 5U;
 inline constexpr size_t kFingerprintSampleChunkBytes = 64U * 1024U;
 
 inline uint64_t Fnv1a64Update(uint64_t hash, const uint8_t* data, size_t size) noexcept {
