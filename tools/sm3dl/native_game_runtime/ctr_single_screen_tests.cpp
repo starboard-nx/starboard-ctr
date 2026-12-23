@@ -1934,6 +1934,58 @@ void FeedCustomLowerFrame(Stream& stream, const std::vector<Sm3dlPicaDrawPacket>
     stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
 }
 
+void TestWindowSavingTevBackdrop() {
+    gSection = "WindowSaving TEV-tinted backdrop dim overlay";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    auto configureTevTint = [](Sm3dlPicaDrawPacket& pkt, uint32_t stage0ConstRgba) {
+        // Stage 0: primary (0) * stage constant (14), RGB & Alpha multiply (1).
+        pkt.Registers[0x0C0U] = 0x00E000E0U;
+        pkt.Registers[0x0C1U] = 0x00000000U;
+        pkt.Registers[0x0C2U] = 0x00010001U;
+        pkt.Registers[0x0C3U] = stage0ConstRgba;
+        pkt.Registers[0x0C4U] = 0x00000000U;
+        // Stages 1..5: pass-through previous (15) with REPLACE (0).
+        constexpr std::array<uint16_t, 5> kPassStages{0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+        for (const uint16_t base : kPassStages) {
+            pkt.Registers[base + 0U] = 0x000F000FU;
+            pkt.Registers[base + 1U] = 0x00000000U;
+            pkt.Registers[base + 2U] = 0x00000000U;
+            pkt.Registers[base + 3U] = 0xFFFFFFFFU;
+            pkt.Registers[base + 4U] = 0x00000000U;
+        }
+    };
+
+    // Frame 1: FileSelect backdrop + rows + DialogDimOverlay with white vertex
+    // color (1,1,1,1) and dark semi-transparent TEV constant (0x80000000, as
+    // NW4C WindowSaving PicBG draws). EvaluateBackdropTevColor must evaluate
+    // the TEV dark tint so IsCtrLowerScreenDimOverlay classifies Dialog.
+    std::vector<Sm3dlPicaDrawPacket> darkTevDialog;
+    for (const uint32_t sprite : {Backdrop, FileRowA, FileRowB, FileRowC, Backdrop, FileBackButton}) {
+        darkTevDialog.push_back(MakeDraw(sprite, Pass::Lower));
+    }
+    auto darkScrim = MakeColoredDraw(DialogDimOverlay, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F});
+    configureTevTint(darkScrim, 0x80000000U);
+    darkTevDialog.push_back(darkScrim);
+    darkTevDialog.push_back(MakeDraw(DialogStrip, Pass::Lower));
+
+    FeedCustomLowerFrame(stream, darkTevDialog, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Dialog,
+            "white-vertex backdrop with black TEV constant must classify as Dialog");
+
+    // Frame 2: same pass with white TEV constant (0xFFFFFFFF, bright fade) must
+    // NOT be treated as a dark dim overlay (falls back to FileSelect).
+    std::vector<Sm3dlPicaDrawPacket> brightTevFade = darkTevDialog;
+    configureTevTint(brightTevFade[6], 0xFFFFFFFFU);
+    FeedCustomLowerFrame(stream, brightTevFade, 1U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() != CtrSingleScreenScene::Dialog,
+            "white-vertex backdrop with white TEV constant must not classify as Dialog");
+}
+
 void TestMapFadePatchesAndWorldWipe() {
     gSection = "map fade patches and non-map wipe";
     Fixture fixture;
@@ -7468,6 +7520,37 @@ void TestHideHudComposer() {
         Require(composer.SelectedWorldTab() == 3 && composer.UnlockedWorldTabMask() == 0x0FU &&
                     composer.CharacterButtonShown(),
                 "HideHud on Map must preserve SelectedWorldTab, UnlockedWorldTabMask, and CharacterButtonShown");
+    }
+    // Regression: switching worlds on the World Map passes through a solid-white
+    // wipe frame where the lower screen has no countable elements (Unknown), then
+    // the first reveal frame draws top-corner Map HUD (W2-arrow, Lives) on the
+    // upper pass BEFORE the lower pass restores Map. Keeping Map HUD placement
+    // across Map -> Unknown eliminates the 1-frame unscaled big-text flicker,
+    // while leaving centered Course Start banners unmoved.
+    composer.SetHideHud(false);
+    FeedCustomLowerFrame(stream, mapLower, 8U, {upperMapWorld, upperMapLives});
+    const auto steadyMapBatch = fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Map && steadyMapBatch.Draws.size() == 4U,
+            "Map steady baseline before world-change wipe");
+    const auto steadyWorldVp = steadyMapBatch.Draws[2].Packet.Registers[0x041U];
+    const auto steadyLivesVp = steadyMapBatch.Draws[3].Packet.Registers[0x041U];
+    // Solid white wipe frame: lower screen only draws backdrop -> scene drops to Unknown.
+    FeedCustomLowerFrame(stream, {MakeDraw(Backdrop, Pass::Lower)}, 9U, {});
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Unknown,
+            "solid white world-change wipe classifies lower pass as Unknown");
+    // First reveal frame out of white wipe: upper draws W2-arrow & Lives while
+    // mUpperScene is still Unknown, and lower restores Map at end of frame.
+    FeedCustomLowerFrame(stream, mapLower, 10U, {upperMapWorld, upperMapLives});
+    {
+        const auto revealBatch = fixture.Queue->TakePendingBatch();
+        Require(revealBatch.Draws.size() == 4U &&
+                    revealBatch.Draws[2].Packet.Registers[0x041U] == steadyWorldVp &&
+                    revealBatch.Draws[3].Packet.Registers[0x041U] == steadyLivesVp,
+                "first reveal frame after Map world-change white wipe keeps exact Map HUD scale/position");
+    }
+    composer.SetHideHud(true);
+    {
         Require(!composer.MapTouch(200.0F, 230.0F).has_value(),
                 "MapTouch must return nullopt on Map when HideHud is enabled");
     }
@@ -9254,6 +9337,7 @@ int main() {
     TestMeasureNdcMemoEquivalence();
     TestMovingSpriteMissEquivalence();
     TestDialogScene();
+    TestWindowSavingTevBackdrop();
     TestWithheldRawCopyCapturesComposedFrame();
     TestForcedScene();
     TestKeepRightEye();

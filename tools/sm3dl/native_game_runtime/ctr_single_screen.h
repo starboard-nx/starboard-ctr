@@ -472,16 +472,26 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
              mScopeHudHideProgress > 0.001F)) {
             return true;
         }
+        if (mUpperModalWindowActive) {
+            return true;
+        }
         constexpr uint16_t kTexture0DimensionsRegister = 0x082U;
+        constexpr uint16_t kVertexCountRegister = 0x228U;
         const uint32_t dimensions = registers[kTexture0DimensionsRegister];
         const uint16_t texW = static_cast<uint16_t>((dimensions >> 16U) & 0x7FFU);
         const uint16_t texH = static_cast<uint16_t>(dimensions & 0x7FFU);
+        if (texW == 16U && texH == 16U && registers[kVertexCountRegister] == 24U) {
+            return true;
+        }
         if (mUpperScene == CtrSingleScreenScene::Unknown && mMapFadeArmed &&
             texW == 32U && texH == 32U) {
             return true;
         }
         if (mUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse) {
-            return (texW == 32U && texH == 256U) || (texW == 256U && texH == 32U);
+            return texW == 32U && texH == 256U;
+        }
+        if (mUpperScene == CtrSingleScreenScene::Unknown && mMapUpperHudTransition) {
+            return true;
         }
         return CtrSingleScreenUpperRuleMayApply(mUpperScene, texW, texH);
     }
@@ -577,6 +587,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mUpperPhotoFrameSeenThisFrame = false;
     bool mPrevUpperPhotoFrameActive = false;
     bool mUpperBookWipeSeenThisFrame = false;
+    bool mUpperModalWindowActive = false;
+    CtrLowerScreenRect mUpperModalWindowBounds{};
     [[nodiscard]] bool OutsideUpperIris(float presentedX, float presentedY) const noexcept;
     void NoteUpperIris(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper);
     // Horizontal span of an active fullscreen WipeCurtain (yellow level-card /
@@ -601,6 +613,10 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     // Set when mUpperScene leaves Course for Unknown (COURSE CLEAR! -> yellow
     // wipe and tally glide) and cleared once any non-Unknown scene resumes.
     bool mResultTransitionFromCourse = false;
+    // Set when mUpperScene leaves Map/MapPause for Unknown (world-change white
+    // wipe where the first reveal frame draws top-corner Map HUD before the
+    // lower screen draws the Map panel) and cleared once any non-Unknown scene resumes.
+    bool mMapUpperHudTransition = false;
     bool mMeasureEveryUpperLayoutDraw = false;  // SetDebugUpperLayer
     // config/interp_flat: draws of the 2D layer carry row facts to the queue
     // (Sm3dlPicaDecodedDrawState::FlatRows) for the in-between sampler.

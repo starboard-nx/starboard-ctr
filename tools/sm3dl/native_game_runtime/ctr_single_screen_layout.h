@@ -477,6 +477,27 @@ struct CtrUpperScreenPlacement {
                                                 uint16_t textureWidth, uint16_t textureHeight,
                                                 bool textureEnabled = true) noexcept;
 
+// Localized MessageFont14 / MessageFont18 glyph-sheet dimensions across all
+// supported languages (including 256x32 French MessageFont18 and 256x64
+// FR/DE/PT/ES MessageFont14/18), distinct from 32x256 PictureFont20 HUD digits.
+[[nodiscard]] bool IsCtrMessageFontSheet(uint16_t textureWidth, uint16_t textureHeight) noexcept;
+
+// Upper-screen modal pop-up window frame or shadow (WindowSave, WindowInterval,
+// WindowMessage: 16x16 MyWindow/MyWindowShadow 24-vertex 4-quadrant border).
+[[nodiscard]] bool IsCtrUpperScreenModalWindowFrame(const CtrLowerScreenRect& upperBounds,
+                                                    uint16_t textureWidth, uint16_t textureHeight,
+                                                    bool textureEnabled, uint32_t vertexCount) noexcept;
+
+// Centered compact placement (0.60x around (200, 120), matching top-screen HUD
+// scaling) for an upper-screen modal pop-up frame and its child icons/text/Mii
+// balloon, while leaving fullscreen scrims, bottom-right (A) prompts, and
+// WindowSaving's bottom strip untouched.
+[[nodiscard]] CtrUpperScreenPlacement PlaceCtrUpperScreenModalElement(
+    const CtrLowerScreenRect& upperBounds,
+    const CtrLowerScreenRect& modalFrameBounds,
+    uint16_t textureWidth, uint16_t textureHeight,
+    bool textureEnabled, uint32_t vertexCount) noexcept;
+
 // The game's cutscene frame (CinemaFrame: black bars along the top and the
 // bottom edge of the upper screen, one draw of two quads), from a piece's
 // bounds and vertex count.

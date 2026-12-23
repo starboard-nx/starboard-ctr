@@ -249,6 +249,17 @@ void TestClassification() {
     }
     Require(ClassifyCtrSingleScreenScene(MapElements()) == CtrSingleScreenScene::Map, "the world map is not Map");
     {
+        // Touch-selecting a course node on the World Map draws a temporary
+        // ring-sized highlight (~154x154) over the map panel; the panel must
+        // keep the scene classified as Map instead of flipping to Course.
+        auto mapWithTouchRing = MapElements();
+        mapWithTouchRing.push_back(kReserveRing);
+        mapWithTouchRing.push_back(kStarMedals);
+        mapWithTouchRing.push_back(kLives);
+        Require(ClassifyCtrSingleScreenScene(mapWithTouchRing) == CtrSingleScreenScene::Map,
+                "a touch highlight ring over the map panel must stay classified as Map");
+    }
+    {
         // The panel alone, and a panel-sized element placed too high.
         const std::vector<CtrLowerScreenElement> alone{kMapPanel};
         Require(ClassifyCtrSingleScreenScene(alone) == CtrSingleScreenScene::Map, "the map panel alone is not Map");
@@ -911,8 +922,46 @@ void TestWindowLayout() {
     // own arrangement.
     const auto frame = UpperRect(scene, InWindow(kWindowFrame));
     Require(Near(frame.CenterX(), 200.0F, 1.0F) && Near(frame.CenterY(), 120.0F, 1.0F), "the window is not centred");
-    Require(frame.Width() < kWindowFrame.Bounds.Width() && frame.Width() >= 200.0F,
-            "the window is not a smaller box of a readable size");
+    Require(frame.Width() < kWindowFrame.Bounds.Width() && frame.Width() >= 180.0F && frame.Width() <= 210.0F,
+            "the window is not scaled to compact HUD-matched size (~0.60x)");
+    // Upper-screen modal pop-ups (WindowSave, WindowInterval, WindowMessage):
+    // recognized across their full appear/end slide & scale animations, scaled
+    // uniformly to 0.60x around (200, 120), while leaving fullscreen scrims,
+    // bottom-right (A) prompts, exact 400x240 photo borders, and WindowSaving
+    // untouched.
+    {
+        const CtrLowerScreenRect winSaveFrame{-11.2F, 14.4F, 411.2F, 225.6F};
+        const CtrLowerScreenRect winSaveAppearFrame{-11.2F, 224.4F, 411.2F, 435.6F};
+        const CtrLowerScreenRect winIntervalFrame{8.0F, 24.0F, 392.0F, 216.0F};
+        const CtrLowerScreenRect winMessageFrame{8.0F, -8.0F, 392.0F, 152.0F};
+        const CtrLowerScreenRect photoBorder{0.0F, 0.0F, 400.0F, 240.0F};
+        Require(IsCtrUpperScreenModalWindowFrame(winSaveFrame, 16U, 16U, true, 24U) &&
+                    IsCtrUpperScreenModalWindowFrame(winSaveAppearFrame, 16U, 16U, true, 24U) &&
+                    IsCtrUpperScreenModalWindowFrame(winIntervalFrame, 16U, 16U, true, 24U) &&
+                    IsCtrUpperScreenModalWindowFrame(winMessageFrame, 16U, 16U, true, 24U),
+                "upper-screen WindowSave/Interval/Message frames must be recognized across animations");
+        Require(!IsCtrUpperScreenModalWindowFrame(photoBorder, 16U, 16U, true, 24U) &&
+                    !IsCtrUpperScreenModalWindowFrame(winSaveFrame, 16U, 16U, true, 6U) &&
+                    !IsCtrUpperScreenModalWindowFrame(winSaveFrame, 32U, 32U, true, 24U),
+                "exact 400x240 photo borders and non-window draws must not match modal window frames");
+        const auto savePlace = PlaceCtrUpperScreenModalElement(winSaveFrame, winSaveFrame, 16U, 16U, true, 24U);
+        const CtrLowerScreenRect saveText{53.7F, 95.0F, 346.3F, 145.0F};
+        const auto saveTextPlace = PlaceCtrUpperScreenModalElement(saveText, winSaveFrame, 256U, 32U, true, 60U);
+        const CtrLowerScreenRect miiBalloon{164.8F, 146.8F, 235.2F, 217.2F};
+        const auto miiPlace = PlaceCtrUpperScreenModalElement(miiBalloon, winMessageFrame, 64U, 64U, true, 6U);
+        const CtrLowerScreenRect scrim{-86.0F, -51.6F, 486.0F, 291.6F};
+        const CtrLowerScreenRect aPrompt{349.0F, 191.0F, 393.0F, 235.0F};
+        const CtrLowerScreenRect savingText{110.0F, 220.0F, 290.0F, 238.0F};
+        Require(savePlace.Moves && Near(savePlace.Scale, 0.60F, 1e-4F) &&
+                    Near(savePlace.TargetX, 200.0F, 1e-4F) && Near(savePlace.TargetY, 120.0F, 1e-4F) &&
+                    saveTextPlace.Moves && Near(saveTextPlace.Scale, 0.60F, 1e-4F) &&
+                    miiPlace.Moves && Near(miiPlace.Scale, 0.60F, 1e-4F),
+                "upper-screen modal frame, text, and Mii balloon must scale uniformly to 0.60x centered");
+        Require(!PlaceCtrUpperScreenModalElement(scrim, winSaveFrame, 8U, 8U, true, 6U).Moves &&
+                    !PlaceCtrUpperScreenModalElement(aPrompt, winIntervalFrame, 32U, 32U, true, 6U).Moves &&
+                    !PlaceCtrUpperScreenModalElement(savingText, winSaveFrame, 256U, 64U, true, 60U).Moves,
+                "fullscreen scrim, bottom-right (A) prompt, and WindowSaving text must stay unscaled");
+    }
     Require(frame.Top >= 0.0F && frame.Bottom <= kCtrUpperScreenHeight, "the window leaves the picture");
     for (const auto& piece : {kWindowMessage, kWindowButtonLeft, kWindowButtonRight}) {
         const auto upper = UpperRect(scene, InWindow(piece));
@@ -2022,10 +2071,11 @@ void TestHardwarePolishLayout() {
     }
 
     // 3. #10 "Saving..." / "Save complete" MessageFont text stays centered and is never stolen by Medal Total.
-    //    Includes 64x64 (MessageFont18) and 64x128 (MessageFont14) sheets.
+    //    Includes 64x64/64x128 (EN/IT/NL/RU), 256x32 (FR MessageFont18), and 256x64 (FR/DE/ES/PT MessageFont14/18).
     {
         const CtrLowerScreenRect savingRect{148.0F, 220.0F, 252.0F, 238.0F};
         for (const auto [tw, th] : {std::pair<uint16_t, uint16_t>{64U, 64U}, {64U, 128U}, {128U, 64U},
+                                    {256U, 32U}, {256U, 64U}, {64U, 256U},
                                     {128U, 128U}, {256U, 256U}, {512U, 256U}}) {
             const auto normal = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, savingRect, tw, th);
             const auto hiddenHud = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, savingRect, tw, th,
@@ -2034,12 +2084,13 @@ void TestHardwarePolishLayout() {
                     "MessageFont Saving.../Save complete text must stay untouched at bottom-centre");
         }
         Require(PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 32U, 256U).Moves &&
-                    PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 256U, 32U).Moves &&
+                    !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 256U, 32U).Moves &&
+                    !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 256U, 64U).Moves &&
                     PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 32U, 32U).Moves &&
                     PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 16U, 16U).Moves &&
                     !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 64U, 64U).Moves &&
                     !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 64U, 128U).Moves,
-                "PictureFont20 and <=32x32 Star Medal Total draws must relocate while 64x64/64x128 MessageFont stays out");
+                "PictureFont20 (32x256) and <=32x32 Star Medal Total draws must relocate while localized MessageFont sheets stay out");
     }
 
     // 4. #21 Enlarged & lifted Star Medal Total on locked stages stays normalized in top-right Row 2.
