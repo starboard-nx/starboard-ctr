@@ -2715,6 +2715,221 @@ void TestNativeFastLibcDiscoveryAndExecution() {
 #endif
 }
 
+void TestCooperativeYaz0AndStringTableCaches() {
+    using namespace Sm3dlNativeGame;
+    NativeA32Memory mem;
+    constexpr uint32_t kBase = 0x14000000U;
+    constexpr uint32_t kSize = 2U * 1024U * 1024U;
+    std::string mapErr;
+    Require(mem.MapRegion({"coop_yaz0_ram", kBase, kSize, true, false, {}}, &mapErr), mapErr.c_str());
+
+    // 1. Build a 256 KiB store-mode Yaz0 stream (flags = 0xFF every 8 bytes).
+    constexpr uint32_t kDecompSize = 256U * 1024U;
+    std::vector<uint8_t> expected(kDecompSize);
+    for (uint32_t i = 0U; i < kDecompSize; ++i) {
+        expected[i] = static_cast<uint8_t>((i * 37U + (i >> 8U) * 13U) & 0xFFU);
+    }
+    std::vector<uint8_t> yaz0;
+    yaz0.reserve(16U + kDecompSize + kDecompSize / 8U);
+    yaz0.push_back('Y'); yaz0.push_back('a'); yaz0.push_back('z'); yaz0.push_back('0');
+    yaz0.push_back(static_cast<uint8_t>((kDecompSize >> 24U) & 0xFFU));
+    yaz0.push_back(static_cast<uint8_t>((kDecompSize >> 16U) & 0xFFU));
+    yaz0.push_back(static_cast<uint8_t>((kDecompSize >> 8U) & 0xFFU));
+    yaz0.push_back(static_cast<uint8_t>(kDecompSize & 0xFFU));
+    for (int z = 0; z < 8; ++z) yaz0.push_back(0U);
+    for (uint32_t i = 0U; i < kDecompSize; i += 8U) {
+        yaz0.push_back(0xFFU);
+        for (uint32_t b = 0U; b < 8U; ++b) {
+            yaz0.push_back(expected[i + b]);
+        }
+    }
+
+    const uint32_t srcAddr = kBase + 0x1000U;
+    const uint32_t dstAddr = kBase + 0x80000U;
+    Require(mem.WriteBytes(srcAddr, yaz0), "write yaz0 src");
+    ResetCtrYaz0RuntimeStats();
+    ResetCtrYaz0ResumableState();
+
+    // Force cooperative yielding after every 64 KiB chunk (deadlineNs = 1 is in the past).
+    uint32_t ret = 0U;
+    uint32_t fault = 0U;
+    uint32_t yieldCount = 0U;
+    CtrYaz0ExecStatus st = CtrYaz0ExecStatus::Yielded;
+    while (st == CtrYaz0ExecStatus::Yielded) {
+        st = ExecuteCtrYaz0DecompEx(mem, dstAddr, srcAddr, 1, ret, fault);
+        if (st == CtrYaz0ExecStatus::Yielded) {
+            ++yieldCount;
+            Require(yieldCount < 32U, "cooperative yaz0 must finish in bounded slices");
+        }
+    }
+    Require(st == CtrYaz0ExecStatus::Completed && ret == kDecompSize && yieldCount >= 3U,
+            "cooperative yaz0 decomp must yield multiple times and complete cleanly");
+    std::vector<uint8_t> got(kDecompSize);
+    Require(mem.ReadBytes(dstAddr, got) && got == expected,
+            "cooperative yaz0 output must match bit-for-bit");
+
+    // Second call with same payload must hit the 24 MiB decompressed-SZS LRU cache.
+    const uint32_t dst2Addr = kBase + 0xC8000U;
+    const auto beforeCache = GetCtrYaz0RuntimeStats();
+    st = ExecuteCtrYaz0DecompEx(mem, dst2Addr, srcAddr, 0, ret, fault);
+    const auto afterCache = GetCtrYaz0RuntimeStats();
+    Require(st == CtrYaz0ExecStatus::Completed && ret == kDecompSize &&
+                afterCache.CacheHits == beforeCache.CacheHits + 1U,
+            "repeated yaz0 decomp must hit LRU cache");
+    Require(mem.ReadBytes(dst2Addr, got) && got == expected,
+            "cached yaz0 output must match bit-for-bit");
+
+    // Streaming Yaz0 cooperative preemption must advance srcAddr/srcLen cleanly.
+    const uint32_t ctxAddr = kBase + 0x100U;
+    const uint32_t streamDst = kBase + 0x110000U;
+    std::array<uint8_t, 19U> ctxBytes{};
+    std::memcpy(ctxBytes.data() + 0U, &streamDst, 4U);
+    ctxBytes[18U] = 16U;
+    Require(mem.WriteBytes(ctxAddr, ctxBytes), "write stream ctx");
+    uint32_t curSrc = srcAddr;
+    uint32_t remLen = static_cast<uint32_t>(yaz0.size());
+    uint32_t streamYields = 0U;
+    st = CtrYaz0ExecStatus::Yielded;
+    while (st == CtrYaz0ExecStatus::Yielded) {
+        uint32_t consumed = 0U;
+        st = ExecuteCtrYaz0StreamDecompEx(mem, ctxAddr, curSrc, remLen, 1, ret, fault, consumed);
+        if (st == CtrYaz0ExecStatus::Yielded) {
+            Require(consumed > 0U && consumed < remLen, "stream yield must report partial consumed bytes");
+            curSrc += consumed;
+            remLen -= consumed;
+            ++streamYields;
+            Require(streamYields < 32U, "stream yaz0 must finish in bounded slices");
+        }
+    }
+    Require(st == CtrYaz0ExecStatus::Completed && ret == 0U && streamYields >= 3U,
+            "cooperative stream yaz0 must yield and finish");
+    Require(mem.ReadBytes(streamDst, got) && got == expected,
+            "cooperative stream yaz0 output must match bit-for-bit");
+
+    // 2. Test O(1) hash-cached eflk / SLNK / ResTable lookups + RangeWriteGeneration invalidation.
+    ResetCtrFastTableLookupCaches();
+    const auto writeU32 = [&](uint32_t a, uint32_t v) {
+        Require(mem.WriteFast<uint32_t>(a, v), "writeU32");
+    };
+    const auto writeStr = [&](uint32_t a, const char* s) {
+        Require(mem.WriteBytes(a, std::span<const uint8_t>(
+                                      reinterpret_cast<const uint8_t*>(s), std::strlen(s) + 1U)),
+                "writeStr");
+    };
+
+    // 'eflk' table
+    const uint32_t eflkMgr = kBase + 0x160000U;
+    const uint32_t eflkArr = kBase + 0x160040U;
+    const uint32_t eflkTbl = kBase + 0x161000U;
+    const uint32_t keyAddr = kBase + 0x160200U;
+    writeU32(eflkMgr + 4U, 1U);
+    writeU32(eflkMgr + 8U, eflkArr);
+    writeU32(eflkArr + 0U, eflkTbl);
+    writeU32(eflkTbl + 0U, 0x6B6C6665U); // "eflk"
+    writeU32(eflkTbl + 4U, 9U);
+    writeU32(eflkTbl + 8U, 2U);
+    writeU32(eflkTbl + 12U, 0x100U); // strTabOff
+    writeU32(eflkTbl + 16U, 0x200U); writeU32(eflkTbl + 20U, 0U);
+    writeU32(eflkTbl + 24U, 0x280U); writeU32(eflkTbl + 28U, 16U);
+    writeStr(eflkTbl + 0x100U + 0U, "VillagerA");
+    writeStr(eflkTbl + 0x100U + 16U, "Cucco");
+    writeStr(keyAddr, "Cucco");
+    uint32_t res = 0U;
+    Require(ExecuteCtrFastNwEflkFind(mem, eflkMgr, keyAddr, res, fault) && res == eflkTbl + 0x280U,
+            "eflk find initial hit");
+    Require(ExecuteCtrFastNwEflkFind(mem, eflkMgr, keyAddr, res, fault) && res == eflkTbl + 0x280U,
+            "eflk find cached hit");
+    writeStr(keyAddr, "MissingActor");
+    Require(ExecuteCtrFastNwEflkFind(mem, eflkMgr, keyAddr, res, fault) && res == 0U,
+            "eflk find cached miss");
+    // Mutate string table in place and verify cache invalidates via RangeWriteGeneration.
+    writeStr(eflkTbl + 0x100U + 16U, "MissingActor");
+    Require(ExecuteCtrFastNwEflkFind(mem, eflkMgr, keyAddr, res, fault) && res == eflkTbl + 0x280U,
+            "eflk cache must invalidate when guest string table is mutated");
+
+    // 'SLNK' table (verifies [entry + 0x1C] == strTab side effect)
+    const uint32_t slnkMgr = kBase + 0x164000U;
+    const uint32_t slnkArr = kBase + 0x164040U;
+    const uint32_t slnkTbl = kBase + 0x165000U;
+    const uint32_t slnkStrTab = slnkTbl + 16U + 2U * 4U;
+    writeU32(slnkMgr + 4U, 1U);
+    writeU32(slnkMgr + 8U, slnkArr);
+    writeU32(slnkArr + 0U, slnkTbl);
+    writeU32(slnkTbl + 0U, 0x4B4E4C53U); // "SLNK"
+    writeU32(slnkTbl + 8U, 50U);
+    writeU32(slnkTbl + 12U, 2U);
+    writeU32(slnkTbl + 16U, 0x100U);
+    writeU32(slnkTbl + 20U, 0x140U);
+    writeU32(slnkTbl + 0x100U + 8U, 0U);
+    writeU32(slnkTbl + 0x140U + 8U, 16U);
+    writeStr(slnkStrTab + 0U, "SndDoor");
+    writeStr(slnkStrTab + 16U, "SndBell");
+    writeStr(keyAddr, "SndBell");
+    Require(ExecuteCtrFastNwSlnkFind(mem, slnkMgr, keyAddr, res, fault) && res == slnkTbl + 0x140U,
+            "slnk find hit");
+    uint32_t stampedStrTab = 0U;
+    Require(mem.ReadFast<uint32_t>(slnkTbl + 0x140U + 0x1CU, &stampedStrTab) &&
+                stampedStrTab == slnkStrTab,
+            "slnk find must stamp [entry + 0x1C] = strTab");
+
+    // Stride-60 resource table find
+    const uint32_t contAddr = kBase + 0x168000U;
+    const uint32_t slotsArr = kBase + 0x168040U;
+    const uint32_t rTbl = kBase + 0x168100U;
+    const uint32_t rHdr = kBase + 0x168140U;
+    const uint32_t rArr = kBase + 0x169000U;
+    const uint32_t rStr = kBase + 0x16A000U;
+    const uint32_t obj0 = kBase + 0x168200U;
+    const uint32_t obj1 = kBase + 0x168240U;
+    writeU32(contAddr + 0x0CU, slotsArr);
+    writeU32(slotsArr + 4U, rTbl); // slot 1
+    writeU32(rTbl + 0x0CU, rHdr);
+    writeU32(rHdr + 0x08U, 2U);
+    writeU32(rTbl + 0x10U, rStr);
+    writeU32(rTbl + 0x18U, rArr);
+    writeU32(rArr + 0U, obj0);
+    writeU32(rArr + 60U, obj1);
+    writeU32(obj0 + 8U, 0U);
+    writeU32(obj1 + 8U, 16U);
+    writeStr(rStr + 0U, "ObjPot");
+    writeStr(rStr + 16U, "ObjSign");
+    writeStr(keyAddr, "ObjSign");
+    Require(ExecuteCtrFastResTableFind(mem, contAddr, keyAddr, 1U, res, fault) && res == 1U,
+            "res table find hit");
+    Require(ExecuteCtrFastResTableFind(mem, contAddr, keyAddr, 0U, res, fault) && res == 0xFFFFFFFFU,
+            "res table find null slot returns -1");
+
+    // Stride-8 (namePtr, u32 val) pair table find (-1 and 0xFFFF miss variants)
+    const uint32_t pairTbl = kBase + 0x16B000U;
+    const uint32_t pairArr = kBase + 0x16B040U;
+    const uint32_t pairStr0 = kBase + 0x16B100U;
+    const uint32_t pairStr1 = kBase + 0x16B120U;
+    writeU32(pairTbl + 4U, 2U);
+    writeU32(pairTbl + 8U, pairArr);
+    writeU32(pairArr + 0U, pairStr0);
+    writeU32(pairArr + 4U, 42U);
+    writeU32(pairArr + 8U, pairStr1);
+    writeU32(pairArr + 12U, 77U);
+    writeStr(pairStr0, "PtclSpark");
+    writeStr(pairStr1, "PtclSplash");
+    writeStr(keyAddr, "PtclSplash");
+    Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0xFFFFFFFFU, res, fault) && res == 77U,
+            "strpair find hit");
+    Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0x0000FFFFU, res, fault) && res == 77U,
+            "strpair find cached hit");
+    writeStr(keyAddr, "PtclNone");
+    Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0xFFFFFFFFU, res, fault) && res == 0xFFFFFFFFU,
+            "strpair neg1 miss");
+    Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0x0000FFFFU, res, fault) && res == 0x0000FFFFU,
+            "strpair u16max miss");
+    writeStr(pairStr0, "PtclNone");
+    Require(ExecuteCtrFastNwStrPairFind(mem, pairTbl, keyAddr, 0xFFFFFFFFU, res, fault) && res == 42U,
+            "strpair cache invalidates on guest string mutation");
+
+    ResetCtrYaz0ResumableState();
+    ResetCtrFastTableLookupCaches();
+}
+
 } // namespace
 
 int main() {
@@ -2723,6 +2938,7 @@ int main() {
     TestExternalCallPreservesFullStateForGenericTitles();
     TestNativeYaz0DiscoveryAndExecution();
     TestNativeFastLibcDiscoveryAndExecution();
+    TestCooperativeYaz0AndStringTableCaches();
     std::cout << "sm3dl_whole_aot_asm_helpers_tests: ok\n";
     return 0;
 }

@@ -2,6 +2,7 @@
 #include "ctr_fast_libc_hle.h"
 #include "ctr_yaz0_hle.h"
 #include "sm3dl_native_a32_memory.h"
+#include "sm3dl_native_load_boost.h"
 
 #include <atomic>
 #include <bit>
@@ -1256,9 +1257,19 @@ Sm3dlWholeAotFlow sm3dl_native_yaz0_decomp_fast_c(
     if (context == nullptr || state == nullptr) {
         return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
     }
+    const uint32_t decompPc = GetCtrYaz0DecompPc();
+    const int64_t yieldDeadlineNs =
+        (decompPc != 0U && NativeCurrentThreadIsSecondary())
+            ? NativeSecondaryYieldDeadlineNs()
+            : 0;
     uint32_t retVal = 0U;
     uint32_t faultAddr = 0U;
-    if (!ExecuteCtrYaz0Decomp(context->Memory, state->R[0], state->R[1], retVal, faultAddr)) {
+    const CtrYaz0ExecStatus status = ExecuteCtrYaz0DecompEx(
+        context->Memory, state->R[0], state->R[1], yieldDeadlineNs, retVal, faultAddr);
+    if (status == CtrYaz0ExecStatus::Yielded) {
+        return Sm3dlAotBlockLimit(*context, decompPc);
+    }
+    if (status == CtrYaz0ExecStatus::Faulted) {
         return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
     }
     state->R[0] = retVal;
@@ -1272,9 +1283,23 @@ Sm3dlWholeAotFlow sm3dl_native_yaz0_stream_fast_c(
     if (context == nullptr || state == nullptr) {
         return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
     }
+    const uint32_t streamPc = GetCtrYaz0StreamDecompPc();
+    const int64_t yieldDeadlineNs =
+        (streamPc != 0U && NativeCurrentThreadIsSecondary())
+            ? NativeSecondaryYieldDeadlineNs()
+            : 0;
     uint32_t retVal = 0U;
     uint32_t faultAddr = 0U;
-    if (!ExecuteCtrYaz0StreamDecomp(context->Memory, state->R[0], state->R[1], state->R[2], retVal, faultAddr)) {
+    uint32_t consumedSrc = 0U;
+    const CtrYaz0ExecStatus status = ExecuteCtrYaz0StreamDecompEx(
+        context->Memory, state->R[0], state->R[1], state->R[2],
+        yieldDeadlineNs, retVal, faultAddr, consumedSrc);
+    if (status == CtrYaz0ExecStatus::Yielded) {
+        state->R[1] += consumedSrc;
+        state->R[2] -= consumedSrc;
+        return Sm3dlAotBlockLimit(*context, streamPc);
+    }
+    if (status == CtrYaz0ExecStatus::Faulted) {
         return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
     }
     state->R[0] = retVal;
@@ -2610,6 +2635,91 @@ Sm3dlWholeAotFlow sm3dl_native_sincos_idx_fast_c(
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_eflk_find_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0U;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwEflkFind(context->Memory, state->R[0], state->R[1],
+                                  result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_slnk_find_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0U;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwSlnkFind(context->Memory, state->R[0], state->R[1],
+                                  result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_res_table_find_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0xFFFFFFFFU;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastResTableFind(context->Memory, state->R[0], state->R[1],
+                                    state->R[2], result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_strpair_neg1_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0xFFFFFFFFU;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwStrPairFind(context->Memory, state->R[0], state->R[1],
+                                     0xFFFFFFFFU, result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_strpair_u16max_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0x0000FFFFU;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwStrPairFind(context->Memory, state->R[0], state->R[1],
+                                     0x0000FFFFU, result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
 } // extern "C"
 
 namespace Sm3dlNativeGame {
@@ -3020,6 +3130,13 @@ __asm__(
     "  cbz  x11, .Lsc_slow\n"
     "  add  x10, x10, x8\n"
     "  add  x11, x11, x9\n"
+    // Fast byte-0 check avoids ~25 cycles of NEON uminv/umaxv/fmov stalls on
+    // the >95% of linear-search misses that differ in their first character.
+    "  ldrb w13, [x10]\n"
+    "  ldrb w14, [x11]\n"
+    "  cmp  w13, w14\n"
+    "  b.ne .Lsc_diff\n"
+    "  cbz  w13, .Lsc_eq\n"
     "  and  w12, w8, #4095\n"
     "  and  w13, w9, #4095\n"
     "  cmp  w12, w13\n"
@@ -3076,6 +3193,11 @@ __asm__(
     "  cbz  x11, .Lse_slow\n"
     "  add  x10, x10, x8\n"
     "  add  x11, x11, x9\n"
+    "  ldrb w13, [x10]\n"
+    "  ldrb w14, [x11]\n"
+    "  cmp  w13, w14\n"
+    "  b.ne .Lse_ne\n"
+    "  cbz  w13, .Lse_eq\n"
     "  and  w12, w8, #4095\n"
     "  and  w13, w9, #4095\n"
     "  cmp  w12, w13\n"
@@ -5268,5 +5390,31 @@ __asm__(
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lsincos_slow, sm3dl_native_sincos_idx_fast_c\n"
     ".size sm3dl_fast_sincos_idx_entry, .-sm3dl_fast_sincos_idx_entry\n"
+    // O(1) hash-cached NintendoWare/CTR linear string-table search entries.
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_eflk_find_entry\n"
+    ".type sm3dl_fast_nw_eflk_find_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_eflk_find_entry, sm3dl_native_nw_eflk_find_fast_c\n"
+    ".size sm3dl_fast_nw_eflk_find_entry, .-sm3dl_fast_nw_eflk_find_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_slnk_find_entry\n"
+    ".type sm3dl_fast_nw_slnk_find_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_slnk_find_entry, sm3dl_native_nw_slnk_find_fast_c\n"
+    ".size sm3dl_fast_nw_slnk_find_entry, .-sm3dl_fast_nw_slnk_find_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_strpair_neg1_entry\n"
+    ".type sm3dl_fast_nw_strpair_neg1_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_strpair_neg1_entry, sm3dl_native_nw_strpair_neg1_fast_c\n"
+    ".size sm3dl_fast_nw_strpair_neg1_entry, .-sm3dl_fast_nw_strpair_neg1_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_strpair_u16max_entry\n"
+    ".type sm3dl_fast_nw_strpair_u16max_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_strpair_u16max_entry, sm3dl_native_nw_strpair_u16max_fast_c\n"
+    ".size sm3dl_fast_nw_strpair_u16max_entry, .-sm3dl_fast_nw_strpair_u16max_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_res_table_find_entry\n"
+    ".type sm3dl_fast_res_table_find_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_res_table_find_entry, sm3dl_native_res_table_find_fast_c\n"
+    ".size sm3dl_fast_res_table_find_entry, .-sm3dl_fast_res_table_find_entry\n"
 );
 #endif

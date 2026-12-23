@@ -269,4 +269,53 @@ class ScopedNativeSecondaryBlockQuantum final {
     uint32_t mPrevious;
 };
 
+// Thread-local flag indicating whether the currently executing guest thread is
+// a peer/lower-priority secondary worker (id != 0 && Priority >= primary).
+inline thread_local bool gNativeCurrentThreadIsSecondary = false;
+
+[[nodiscard]] inline bool NativeCurrentThreadIsSecondary() noexcept {
+    return gNativeCurrentThreadIsSecondary;
+}
+
+class ScopedNativeCurrentThreadSecondary final {
+  public:
+    explicit ScopedNativeCurrentThreadSecondary(bool isSecondary) noexcept
+        : mPrevious(gNativeCurrentThreadIsSecondary) {
+        gNativeCurrentThreadIsSecondary = isSecondary;
+    }
+    ~ScopedNativeCurrentThreadSecondary() noexcept {
+        gNativeCurrentThreadIsSecondary = mPrevious;
+    }
+    ScopedNativeCurrentThreadSecondary(const ScopedNativeCurrentThreadSecondary&) = delete;
+    ScopedNativeCurrentThreadSecondary& operator=(const ScopedNativeCurrentThreadSecondary&) = delete;
+
+  private:
+    bool mPrevious;
+};
+
+// Optional steady_clock nanosecond deadline for cooperatively preempting long
+// native HLE loops (such as multi-MiB Yaz0 decompression) running on a
+// secondary guest thread during active 60 Hz gameplay (0 = disabled).
+inline thread_local int64_t gNativeSecondaryYieldDeadlineNs = 0;
+
+[[nodiscard]] inline int64_t NativeSecondaryYieldDeadlineNs() noexcept {
+    return gNativeSecondaryYieldDeadlineNs;
+}
+
+class ScopedNativeSecondaryYieldDeadline final {
+  public:
+    explicit ScopedNativeSecondaryYieldDeadline(int64_t deadlineNs) noexcept
+        : mPrevious(gNativeSecondaryYieldDeadlineNs) {
+        gNativeSecondaryYieldDeadlineNs = deadlineNs;
+    }
+    ~ScopedNativeSecondaryYieldDeadline() noexcept {
+        gNativeSecondaryYieldDeadlineNs = mPrevious;
+    }
+    ScopedNativeSecondaryYieldDeadline(const ScopedNativeSecondaryYieldDeadline&) = delete;
+    ScopedNativeSecondaryYieldDeadline& operator=(const ScopedNativeSecondaryYieldDeadline&) = delete;
+
+  private:
+    int64_t mPrevious;
+};
+
 } // namespace Sm3dlNativeGame

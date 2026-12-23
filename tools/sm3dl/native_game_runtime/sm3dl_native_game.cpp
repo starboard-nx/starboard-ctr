@@ -680,6 +680,7 @@ int main(int argc, char** argv) {
                 if (haveDiscovery) {
                     if (nativeYaz0Enabled) {
                         if (yaz0Fns.Any()) {
+                            Sm3dlNativeGame::SetCtrYaz0FunctionPcs(yaz0Fns);
                             if (yaz0Fns.DecompPc != 0U) {
                                 patches.push_back({yaz0Fns.DecompPc,
                                                    reinterpret_cast<uintptr_t>(&sm3dl_fast_yaz0_decomp_entry),
@@ -772,6 +773,11 @@ int main(int argc, char** argv) {
                             addEntry(libcFns.CritSecEnterPc, &sm3dl_fast_critsec_enter_entry, "critsec_enter");
                             addEntry(libcFns.CritSecEnterOffset16Pc, &sm3dl_fast_critsec_enter_off16_entry, "critsec_enter16");
                             addEntry(libcFns.CritSecLeavePc, &sm3dl_fast_critsec_leave_entry, "critsec_leave");
+                            addEntry(libcFns.NwEflkFindPc, &sm3dl_fast_nw_eflk_find_entry, "nw_eflk_find");
+                            addEntry(libcFns.NwSlnkFindPc, &sm3dl_fast_nw_slnk_find_entry, "nw_slnk_find");
+                            addEntry(libcFns.NwStrPairFindNeg1Pc, &sm3dl_fast_nw_strpair_neg1_entry, "nw_strpair_neg1");
+                            addEntry(libcFns.NwStrPairFindU16MaxPc, &sm3dl_fast_nw_strpair_u16max_entry, "nw_strpair_u16max");
+                            addEntry(libcFns.ResTableFindPc, &sm3dl_fast_res_table_find_entry, "res_table_find");
                             Sm3dlNativeGame::SetCtrFastThumbTargets({
                                 libcFns.CxaGuardAcquirePc,
                                 libcFns.AeabiVecCtorNoCookieNoDtorPc,
@@ -826,7 +832,8 @@ int main(int argc, char** argv) {
                                 "grpad=0x%08X grjmp=0x%08X grput=0x%08X gruni=0x%08X "
                                 "lnif=0x%08X lner=0x%08X pasb=0x%08X atan=0x%08X sc=0x%08X "
                                 "csent=0x%08X cs16=0x%08X cslev=0x%08X cxa=0x%08X vct=0x%08X vdt=0x%08X "
-                                "tpnz=0x%08X tmcmp=0x%08X twlen=0x%08X twncmp=0x%08X%s\n",
+                                "tpnz=0x%08X tmcmp=0x%08X twlen=0x%08X twncmp=0x%08X "
+                                "eflk=0x%08X slnk=0x%08X epair=0x%08X spair=0x%08X rtab=0x%08X%s\n",
                                 libcFns.Count(), libcFns.MemcpyPc, libcFns.MemcpyV6Pc, libcFns.Memcpy4Pc,
                                 libcFns.MemmovePc, libcFns.MemclrPc, libcFns.Memclr4Pc,
                                 libcFns.MemsetPc, libcFns.IdivmodPc, libcFns.UidivmodPc,
@@ -859,6 +866,9 @@ int main(int argc, char** argv) {
                                 libcFns.AeabiVecDtorPc, libcFns.ThumbPtrNullOrZeroPc,
                                 libcFns.ThumbMemcmpPc, libcFns.ThumbWcslenPc,
                                 libcFns.ThumbWcsncmpPc,
+                                libcFns.NwEflkFindPc, libcFns.NwSlnkFindPc,
+                                libcFns.NwStrPairFindNeg1Pc, libcFns.NwStrPairFindU16MaxPc,
+                                libcFns.ResTableFindPc,
                                 bootPatchCacheHit ? " (cached)" : "");
                         }
                     } else {

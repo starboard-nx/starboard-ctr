@@ -310,10 +310,30 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
   const auto slowGuest = [] {};
 #endif
   gForegroundSpinYielded = false;
-  Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secondaryScope(
-      secondaryDeadline != nullptr
+  const uint32_t inheritedSecondaryQuantum =
+      Sm3dlNativeGame::NativeSecondaryBlockQuantum();
+  const uint32_t activeSecondaryQuantum =
+      (secondaryDeadline != nullptr)
           ? Sm3dlNativeGame::NativeLoadBoost::kSecondaryForegroundBlockQuantum
-          : 0U);
+          : inheritedSecondaryQuantum;
+  Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secondaryScope(
+      activeSecondaryQuantum);
+  int64_t activeSecondaryYieldDeadlineNs = 0;
+  const auto updateEarliestDeadline = [&](const std::chrono::steady_clock::time_point* tp) {
+    if (tp == nullptr) return;
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           tp->time_since_epoch())
+                           .count();
+    if (ns > 0 && (activeSecondaryYieldDeadlineNs == 0 || ns < activeSecondaryYieldDeadlineNs)) {
+      activeSecondaryYieldDeadlineNs = ns;
+    }
+  };
+  updateEarliestDeadline(secondaryDeadline);
+  if (activeSecondaryQuantum != 0U) {
+    updateEarliestDeadline(deadline);
+  }
+  Sm3dlNativeGame::ScopedNativeSecondaryYieldDeadline secondaryYieldScope(
+      activeSecondaryYieldDeadlineNs);
   auto result = process.Run(wholeAotBlockBudget);
   slowGuest();
   uint32_t foregroundSlices = 0U;

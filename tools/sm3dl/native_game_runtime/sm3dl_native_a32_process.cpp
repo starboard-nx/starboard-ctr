@@ -1,5 +1,7 @@
 #include "sm3dl_native_a32_process.h"
+#include "ctr_fast_libc_hle.h"
 #include "ctr_thumb_interpreter.h"
+#include "ctr_yaz0_hle.h"
 #include "sm3dl_cpu_phase_probe.h"
 #include "sm3dl_native_load_boost.h"
 
@@ -667,6 +669,11 @@ NativeA32ProcessRunResult NativeA32Process::Run(
         const bool timed =
             mTimingEnabled || mThreadTimingEnabled || mGuestSpikeProfileEnabled;
         const uint32_t dispatchThreadId = mCurrentThreadId;
+        const bool isSecondaryWorker =
+            dispatchThreadId != 0U &&
+            (dispatchThreadId - 1U) < mSecondaryThreads.size() &&
+            mSecondaryThreads[dispatchThreadId - 1U].Priority >= mPrimaryThreadPriority;
+        ScopedNativeCurrentThreadSecondary secondaryThreadScope(isSecondaryWorker);
         const uint32_t dispatchEntryPc = state.r[15];
         const auto dispatchStart = timed ? TimingClock::now()
                                          : TimingClock::time_point{};
@@ -1414,6 +1421,8 @@ bool NativeA32Process::RestoreStateWithoutMemory(const nlohmann::json& state,
     mSecondaryThreads = std::move(decoded.SecondaryThreads);
     mPendingFallback = std::move(decoded.Fallback);
     mTimingStats = {};
+    ResetCtrYaz0ResumableState();
+    ResetCtrFastTableLookupCaches();
     return true;
 }
 
@@ -1453,6 +1462,8 @@ bool NativeA32Process::RestoreState(const nlohmann::json& state,
         mSecondaryThreads = std::move(decoded.SecondaryThreads);
         mPendingFallback = std::move(decoded.Fallback);
         mTimingStats = {};
+        ResetCtrYaz0ResumableState();
+        ResetCtrFastTableLookupCaches();
         return true;
     } catch (const std::exception& exception) {
         if (error != nullptr) {
