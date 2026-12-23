@@ -370,18 +370,24 @@ bool FlatLayerDraw(const Sm3dlPicaVulkanDrawPlan& current) {
            !current.VertexShader.TemporalProgram->UsesWorldProjectionRows;
 }
 
+bool DrawExecutesIndexedReads(const Sm3dlPicaVulkanDrawPlan& draw);
+
 // A draw of the 3D scene whose vertices carry almost nothing themselves (at
 // most three inputs) and read their data from uniform rows through an index:
 // the effect system's particle program (2 inputs: every particle of a batch
 // has its rows of position, size and colour in the uniform array). Which
 // particle a row belongs to changes whenever a particle starts or ends, also
 // when the draw itself is the same one in both steps, so its rows are never
-// blended (model programs here have 12 inputs; their indexed rows are bones).
+// blended. Narrow to draws whose reachable shader path under the current
+// BooleanMask actually executes indexed uniform reads so untextured/flat
+// rigid models on the shared NW4C uber-shader (<=3 attrs, skinning off) are
+// not mistaken for particle batches and stepped at 30 FPS.
 bool RecordArrayDraw(const Sm3dlPicaVulkanDrawPlan& current) {
     const auto& program = current.VertexShader.TemporalProgram;
     return gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) && program &&
            program->UsesWorldProjectionRows && program->UsesAddressRegister &&
-           current.State.VertexInput.AttributeCount <= 3U;
+           current.State.VertexInput.AttributeCount <= 3U &&
+           DrawExecutesIndexedReads(current);
 }
 
 // config/interp_particles (SM3DL_INTERP_PARTICLES=1 on the desktop): a
@@ -759,7 +765,7 @@ bool IsPictureFont20Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
         if (!tex.State.Enabled) continue;
         const uint32_t w = tex.State.Width;
         const uint32_t h = tex.State.Height;
-        if ((w == 32U && h == 256U) || (w == 256U && h == 32U)) {
+        if (w == 32U && h == 256U) {
             return true;
         }
     }
@@ -773,7 +779,8 @@ bool IsHudFontSheetTexture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
         const uint32_t h = tex.State.Height;
         if ((w == 32U && h == 256U) || (w == 256U && h == 32U) ||
             (w == 64U && h == 64U) || (w == 64U && h == 128U) ||
-            (w == 128U && h == 64U) || (w == 128U && h == 128U) ||
+            (w == 128U && h == 64U) || (w == 256U && h == 64U) ||
+            (w == 64U && h == 256U) || (w == 128U && h == 128U) ||
             (w == 256U && h == 128U) || (w == 128U && h == 256U) ||
             (w == 256U && h == 256U)) {
             return true;
@@ -3358,6 +3365,13 @@ RowMask RowsReadByDraw(const Sm3dlPicaVulkanDrawPlan& draw) {
     return UniformReadsByDraw(draw).Direct;
 }
 
+bool DrawExecutesIndexedReads(const Sm3dlPicaVulkanDrawPlan& draw) {
+    const DrawUniformReads reads = UniformReadsByDraw(draw);
+    const bool known = (reads.Direct[0] | reads.Direct[1] |
+                        reads.Indexed[0] | reads.Indexed[1]) != 0ULL;
+    return !known || (reads.Indexed[0] | reads.Indexed[1]) != 0ULL;
+}
+
 size_t gLastJumpRow = 0;   // diagnostics (SM3DL_INTERP_JUMP_LOG)
 float gLastJumpCost = 0.0F;
 // How far a paired draw's place moved between the two steps: the cost
@@ -3461,58 +3475,77 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
         const uint64_t bit = uint64_t{1} << (row & 63U);
         return ((afterReads.Direct[row >> 6U] & bit) != 0ULL) || row >= minIndexedRow;
     };
-    for (size_t row = 0; row < kRows;) {
+    const auto measureStart = [&](size_t start) noexcept -> bool {
+        if (!reads(start) || !reads(start + 1U) || !reads(start + 2U)) return false;
+        if (!transform(a, start) || !transform(b, start)) return false;
+        float cost = std::numeric_limits<float>::max();
+        float bestTransDist = 0.0F;
+        float bestScaleCost = 0.0F;
+        std::array<float, 3> delta{};
+        for (size_t reading = 0; reading < 2U; ++reading) {
+            DrawPlace from;
+            DrawPlace to;
+            const bool ok = reading == 0U
+                                ? (MatrixPlaceWorld(&a[start], from) && MatrixPlaceWorld(&b[start], to))
+                                : (MatrixPlace(&a[start], *previousView, from) &&
+                                   MatrixPlace(&b[start], *currentView, to));
+            if (ok) {
+                float transDist = 0.0F;
+                float scaleCost = 0.0F;
+                const float value = PlaceCostParts(from, to, &transDist, &scaleCost);
+                if (value < cost) {
+                    cost = value;
+                    bestTransDist = transDist;
+                    bestScaleCost = scaleCost;
+                    for (size_t k = 0; k < 3U; ++k) delta[k] = to.Translation[k] - from.Translation[k];
+                }
+            }
+        }
+        if (cost != std::numeric_limits<float>::max() && (!move.Known || cost > move.Cost)) {
+            move.Known = true;
+            move.Cost = cost;
+            move.TranslationDistance = bestTransDist;
+            move.ScaleCost = bestScaleCost;
+            move.Delta = delta;
+            gLastJumpRow = start;
+            gLastJumpCost = cost;
+        }
+        return cost != std::numeric_limits<float>::max();
+    };
+    // For NW4C indexed bone-palette shaders (minIndexedRow == 25), bone 0
+    // (c25..c27) is the model's own root transform while trailing slots
+    // (c28..c85) frequently retain stale matrices from previously drawn
+    // skinned actors. Measure bone 0 directly and stop the contiguous-run scan
+    // before c25 so stale trailing slots or X-axis turns (unchanged c25) never
+    // trigger false jump/camera-only demotions to 30 FPS.
+    const bool hasNw4cPaletteRoot =
+        gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
+        minIndexedRow == 25U &&
+        reads(25U) && reads(26U) && reads(27U) &&
+        transform(a, 25U) && transform(b, 25U);
+    const size_t scanLimit = hasNw4cPaletteRoot ? 25U : kRows;
+    for (size_t row = 0; row < scanLimit;) {
         if (!changed(row)) {
             ++row;
             continue;
         }
         size_t end = row;
-        while (end < kRows && changed(end)) ++end;
+        while (end < scanLimit && changed(end)) ++end;
         // Every matrix of the run (three rows each from its first row), or,
         // for a run of one or two rows, the three rows around it.
         const size_t first = end - row >= 3U ? row : (row >= 3U - (end - row) ? row - (3U - (end - row)) : 0U);
-        for (size_t start = first; start + 3U <= kRows && start < end; start += end - row >= 3U ? 3U : 1U) {
+        for (size_t start = first; start + 3U <= scanLimit && start < end; start += end - row >= 3U ? 3U : 1U) {
             if (end - row < 3U && start > row) break;
-            if (!reads(start) || !reads(start + 1U) || !reads(start + 2U)) continue;
-            if (!transform(a, start) || !transform(b, start)) continue;
-            float cost = std::numeric_limits<float>::max();
-            float bestTransDist = 0.0F;
-            float bestScaleCost = 0.0F;
-            std::array<float, 3> delta{};
-            for (size_t reading = 0; reading < 2U; ++reading) {
-                DrawPlace from;
-                DrawPlace to;
-                const bool ok = reading == 0U
-                                    ? (MatrixPlaceWorld(&a[start], from) && MatrixPlaceWorld(&b[start], to))
-                                    : (MatrixPlace(&a[start], *previousView, from) &&
-                                       MatrixPlace(&b[start], *currentView, to));
-                if (ok) {
-                    float transDist = 0.0F;
-                    float scaleCost = 0.0F;
-                    const float value = PlaceCostParts(from, to, &transDist, &scaleCost);
-                    if (value < cost) {
-                        cost = value;
-                        bestTransDist = transDist;
-                        bestScaleCost = scaleCost;
-                        for (size_t k = 0; k < 3U; ++k) delta[k] = to.Translation[k] - from.Translation[k];
-                    }
-                }
-            }
-            if (cost != std::numeric_limits<float>::max() && (!move.Known || cost > move.Cost)) {
-                move.Known = true;
-                move.Cost = cost;
-                move.TranslationDistance = bestTransDist;
-                move.ScaleCost = bestScaleCost;
-                move.Delta = delta;
-                gLastJumpRow = start;
-                gLastJumpCost = cost;
-            }
+            if (!measureStart(start)) continue;
             // The first matrix of a bone palette (c25+) is the model's own;
             // the ones behind it move with it. Before c25, keep checking so
             // c3..c5 is still measured when c0..c5 forms one contiguous run.
             if (end - row >= 3U && start >= 25U) break;
         }
         row = end;
+    }
+    if (hasNw4cPaletteRoot) {
+        measureStart(25U);
     }
     return move;
 }
@@ -3964,7 +3997,11 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
         }
     }
     const size_t pairable = std::min(currentCount, previousCount);
-    const size_t medianIdx = pairable / 2U;
+    // For a 2-draw group, picking index 1 selects the outlier instead of the
+    // quiet member (e.g. two identical stacked actors where one blinks into
+    // another key and the remaining outlier sits 130 units away), inflating
+    // threshold to kPlaceMaxThreshold and forcing a cross-actor blend.
+    const size_t medianIdx = pairable == 2U ? 0U : pairable / 2U;
     std::nth_element(closest.begin(), closest.begin() + static_cast<std::ptrdiff_t>(medianIdx), closest.end());
     const float threshold =
         pairable <= 1U ? kPlaceMinThreshold
@@ -5502,6 +5539,32 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                         float change = 0.0F;
                         for (size_t k = 0; k < 3U; ++k) change += (move.Delta[k] - before[k]) * (move.Delta[k] - before[k]);
                         jumps = change > kPlaceMaxThreshold * kPlaceMaxThreshold;
+                    }
+                    // Guard against simultaneous opposite texture swaps across
+                    // identical stacked/adjacent actors (e.g. two Paragoombas
+                    // swapping open/closed eye textures on the same step so a
+                    // 1<->1 StrictUnique group cross-pairs across ~130 units):
+                    // reject unconfirmed >95u StrictUnique jumps without
+                    // collinear velocity.
+                    const auto& strictMatch = *matching.PreviousByCurrent[currentIndex];
+                    const bool hasEnabledTexture = std::any_of(
+                        currentDraw.Textures.begin(), currentDraw.Textures.end(),
+                        [](const auto& tex) noexcept { return tex.State.Enabled; });
+                    if (!jumps && moveHistory && strictMatch.EqualCardinality &&
+                        kind == VisualDrawMatchKind::StrictUnique && !StencilDraw(currentDraw) &&
+                        hasEnabledTexture && move.TranslationDistance > 95.0F) {
+                        const size_t prev = strictMatch.PreviousIndex;
+                        bool along = false;
+                        if (prev < moveHistoryStore.Known.size() &&
+                            moveHistoryStore.Known[prev] == 1U) {
+                            const auto& v = moveHistoryStore.Delta[prev];
+                            float err = 0.0F;
+                            for (size_t k = 0; k < 3U; ++k) {
+                                err += (move.Delta[k] - v[k]) * (move.Delta[k] - v[k]);
+                            }
+                            along = err <= 40.0F * 40.0F;
+                        }
+                        jumps = !along;
                     }
                 }
             }
@@ -8242,6 +8305,7 @@ struct PaletteMemoEntry {
     uint8_t PendingCount = 0U;
     uint8_t PaletteSlotCount = 0U;
     uint8_t Flags = 0U;  // bit0=Used, bit1=SawAnyValidBone, bit2=PaletteFailed, bit3=StoppedEarly, bit4=UsedCam
+    uint32_t ReferencedSlotMask = 0U;
     std::array<uint8_t, kMaxSlots> PaletteSlots{};
     std::array<uint8_t, kMaxSlots> PendingStarts{};
     std::array<std::array<float, 4>, 3> CamBefore{};
@@ -8312,12 +8376,13 @@ inline bool RowsRangeEqual(
 }
 
 [[gnu::always_inline]] inline uint64_t HashPaletteRootTag(
-    size_t base, uint32_t alphaBits,
+    size_t base, uint32_t alphaBits, uint32_t referencedSlotMask,
     const std::array<float, 4>* beforeBase,
     const std::array<float, 4>* afterBase) noexcept {
     uint64_t h0 = (static_cast<uint64_t>(base) |
                    (static_cast<uint64_t>(alphaBits) << 8U)) *
                   0x9e3779b97f4a7c15ULL;
+    h0 ^= static_cast<uint64_t>(referencedSlotMask) * 0xbf58476d1ce4e5b9ULL;
     uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
     const auto* pb = reinterpret_cast<const uint8_t*>(beforeBase);
     const auto* pa = reinterpret_cast<const uint8_t*>(afterBase);
@@ -8895,6 +8960,229 @@ bool ResolveConstantIndexedUniformReads(
     return true;
 }
 
+// Exact bitmask of 3-row bone palette slots actually referenced by the draw's
+// vertices when the vertex program exposes typed Hooks.Skeleton + Surface
+// BoneIndexScale metadata. Returns 0 when unavailable or inconsistent so the
+// caller falls back to full contiguous palette scanning.
+// Prevents stale bone matrices left behind in unused trailing slots by prior
+// draws (e.g. stacked Paragoombas sharing an NW4C palette) from poisoning the
+// consensus root vote or forcing an entire valid palette back to linear lerp.
+struct SkeletonSlotsMemoEntry {
+    std::shared_ptr<const std::vector<uint8_t>> PrevBytes;
+    std::shared_ptr<const std::vector<uint8_t>> CurBytes;
+    std::shared_ptr<const std::vector<uint8_t>> Indices;
+    std::array<uint64_t, 8> Layout{};
+    uint32_t ScaleBits = 0U;
+    uint16_t BaseAndMask = 0U;
+    uint32_t Result = 0U;
+    bool Valid = false;
+};
+
+uint32_t ComputeSkeletonPaletteVertexSlots(
+    const Sm3dlPicaVulkanDrawPlan& previous,
+    const Sm3dlPicaVulkanDrawPlan& current,
+    const Sm3dlPicaVulkanVertexAttribute& left,
+    const Sm3dlPicaVulkanVertexAttribute& right,
+    size_t base, float indexScale, uint8_t activeMask) noexcept {
+    VisualAttributeReader from, to;
+    if (!from.Bind(previous, left) || !to.Bind(current, right) || current.VertexCount == 0U) return 0U;
+    const size_t indexSize = current.IndicesAre16Bit ? 2U : 1U;
+    const uint8_t* indexBytes = nullptr;
+    if (current.Indexed) {
+        const auto indices = current.ResolvedIndexBytes();
+        if (indices.size() < size_t(current.VertexCount) * indexSize) return 0U;
+        indexBytes = indices.data();
+    }
+    const bool indexed = current.Indexed;
+    const int64_t baseVertex = current.BaseVertex;
+    const size_t vertexCount = current.VertexCount;
+    uint32_t mask = 0U;
+    const auto recordBone = [&](float rawIdx) noexcept -> bool {
+        const float off = rawIdx * indexScale;
+        if (!std::isfinite(off) || off < 0.0F || off > 95.0F) return false;
+        const size_t offInt = static_cast<size_t>(off);
+        if (static_cast<float>(offInt) != off || (offInt % 3U) != 0U) return false;
+        const size_t slot = offInt / 3U;
+        if (slot >= 32U || base + offInt + 3U > 0x56U) return false;
+        mask |= uint32_t{1U} << slot;
+        return true;
+    };
+    if (!from.PerInstance && !to.PerInstance && from.Format == to.Format &&
+        (from.Format == Sm3dlPicaVertexFormat::UnsignedByte ||
+         from.Format == Sm3dlPicaVertexFormat::SignedByte)) {
+        const size_t minRecords = std::min(from.Records, to.Records);
+        const uint8_t* const fromBase = from.Bytes + from.Offset;
+        const uint8_t* const toBase = to.Bytes + to.Offset;
+        const size_t fromStride = from.Stride;
+        const size_t toStride = to.Stride;
+        const bool sameStream = (fromBase == toBase && fromStride == toStride);
+        const bool isSigned = (from.Format == Sm3dlPicaVertexFormat::SignedByte);
+        auto checkVertex = [&](size_t v) noexcept -> bool {
+            const uint8_t* tp = toBase + v * toStride;
+            const uint8_t* fp = sameStream ? tp : (fromBase + v * fromStride);
+            for (uint8_t bits = activeMask; bits != 0U; bits &= bits - 1U) {
+                const size_t c = static_cast<size_t>(std::countr_zero(bits));
+                if (!sameStream && fp[c] != tp[c]) return false;
+                const float val = isSigned ? static_cast<float>(static_cast<int8_t>(tp[c]))
+                                           : static_cast<float>(tp[c]);
+                if (!recordBone(val)) return false;
+            }
+            return true;
+        };
+        if (!indexed) {
+            if (vertexCount > minRecords) return 0U;
+            for (size_t i = 0U; i < vertexCount; ++i) {
+                if (!checkVertex(i)) return 0U;
+            }
+        } else if (indexSize == 2U) {
+            for (size_t i = 0U; i < vertexCount; ++i) {
+                uint16_t raw = 0U;
+                std::memcpy(&raw, indexBytes + i * 2U, 2U);
+                const int64_t v = static_cast<int64_t>(raw) + baseVertex;
+                if (v < 0 || static_cast<size_t>(v) >= minRecords ||
+                    !checkVertex(static_cast<size_t>(v))) {
+                    return 0U;
+                }
+            }
+        } else {
+            for (size_t i = 0U; i < vertexCount; ++i) {
+                const int64_t v = static_cast<int64_t>(indexBytes[i]) + baseVertex;
+                if (v < 0 || static_cast<size_t>(v) >= minRecords ||
+                    !checkVertex(static_cast<size_t>(v))) {
+                    return 0U;
+                }
+            }
+        }
+        return mask;
+    }
+    for (size_t i = 0U; i < vertexCount; ++i) {
+        int64_t v = static_cast<int64_t>(i);
+        if (indexed) {
+            v = indexBytes[i * indexSize];
+            if (indexSize == 2U) v |= int64_t(indexBytes[i * indexSize + 1U]) << 8;
+            v += baseVertex;
+        }
+        if (v < 0) return 0U;
+        for (uint8_t bits = activeMask; bits != 0U; bits &= bits - 1U) {
+            const size_t c = static_cast<size_t>(std::countr_zero(bits));
+            float a = 0.0F, b = 0.0F;
+            if (!from.Read(size_t(v), c, a) || !to.Read(size_t(v), c, b) || a != b ||
+                !recordBone(b)) {
+                return 0U;
+            }
+        }
+    }
+    return mask;
+}
+
+uint32_t SkeletonPaletteVertexSlots(
+    const Sm3dlPicaVulkanDrawPlan& previous,
+    const Sm3dlPicaVulkanDrawPlan& current,
+    size_t base) noexcept {
+    const auto& prevProg = previous.VertexShader.TemporalProgram;
+    const auto& curProg = current.VertexShader.TemporalProgram;
+    if (!prevProg || !curProg) return 0U;
+    const auto& skel = curProg->Hooks.Skeleton;
+    const auto& surf = curProg->Hooks.Surface;
+    if (!skel.Available() || prevProg->Hooks.Skeleton != skel ||
+        skel.EnableBooleanUniform >= 16U ||
+        !surf.BoneIndexScale.Available() ||
+        prevProg->Hooks.Surface.BoneIndexScale != surf.BoneIndexScale ||
+        skel.PaletteFirstUniform != base) {
+        return 0U;
+    }
+    const auto& prevU = previous.VertexShader.Uniforms;
+    const auto& curU = current.VertexShader.Uniforms;
+    const uint32_t enableBit = 1U << skel.EnableBooleanUniform;
+    if ((prevU.BooleanMask & enableBit) == 0U || (curU.BooleanMask & enableBit) == 0U) {
+        return 0U;
+    }
+    const bool multiPrev = skel.MultipleInfluenceBooleanUniform < 16U &&
+                           (prevU.BooleanMask & (1U << skel.MultipleInfluenceBooleanUniform)) != 0U;
+    const bool multiCur = skel.MultipleInfluenceBooleanUniform < 16U &&
+                          (curU.BooleanMask & (1U << skel.MultipleInfluenceBooleanUniform)) != 0U;
+    if (multiPrev != multiCur) return 0U;
+    const float prevScale = prevU.Floats[surf.BoneIndexScale.Uniform][surf.BoneIndexScale.Component];
+    const float curScale = curU.Floats[surf.BoneIndexScale.Uniform][surf.BoneIndexScale.Component];
+    if (!std::isfinite(curScale) || !(curScale > 0.0F) || prevScale != curScale) return 0U;
+
+    uint8_t activeMask = 1U;
+    if (multiCur) {
+        const uint8_t maxInf = std::min<uint8_t>(4U, skel.MaximumInfluences);
+        if (maxInf >= 2U) activeMask |= 2U;
+        for (uint8_t i = 2U; i < maxInf; ++i) {
+            if (surf.InfluenceCount.Available() &&
+                surf.AdditionalInfluenceThresholds[i - 2U].Available()) {
+                const float cPrev = prevU.Floats[surf.InfluenceCount.Uniform][surf.InfluenceCount.Component];
+                const float cCur = curU.Floats[surf.InfluenceCount.Uniform][surf.InfluenceCount.Component];
+                const auto& thr = surf.AdditionalInfluenceThresholds[i - 2U];
+                const float tPrev = prevU.Floats[thr.Uniform][thr.Component];
+                const float tCur = curU.Floats[thr.Uniform][thr.Component];
+                if (!std::isfinite(cCur) || !std::isfinite(tCur) || cPrev != cCur || tPrev != tCur) {
+                    return 0U;
+                }
+                if (tCur <= cCur) activeMask |= static_cast<uint8_t>(1U << i);
+            } else {
+                activeMask |= static_cast<uint8_t>(1U << i);
+            }
+        }
+    }
+    const auto findAttr = [](const Sm3dlPicaVulkanDrawPlan& plan, uint8_t loc) noexcept
+        -> const Sm3dlPicaVulkanVertexAttribute* {
+        for (const auto& a : plan.VertexAttributes) {
+            if (a.Location == loc) return &a;
+        }
+        return nullptr;
+    };
+    const auto* left = findAttr(previous, skel.BoneIndexInputRegister);
+    const auto* right = findAttr(current, skel.BoneIndexInputRegister);
+    const uint8_t maxBit = static_cast<uint8_t>(32U - std::countl_zero(uint32_t{activeMask}));
+    if (left == nullptr || right == nullptr ||
+        left->ComponentCount < maxBit || right->ComponentCount < maxBit ||
+        current.VertexCount == 0U || previous.VertexCount != current.VertexCount ||
+        previous.Indexed != current.Indexed || previous.BaseVertex != current.BaseVertex ||
+        previous.IndicesAre16Bit != current.IndicesAre16Bit || !EqualIndexBytes(previous, current)) {
+        return 0U;
+    }
+
+    const auto* prevBinding = FindVertexBinding(previous, left->Binding);
+    const auto* curBinding = FindVertexBinding(current, right->Binding);
+    const bool canMemo = prevBinding != nullptr && curBinding != nullptr &&
+                         prevBinding->SharedBytes != nullptr && curBinding->SharedBytes != nullptr &&
+                         (!current.Indexed || current.SharedIndexBytes != nullptr);
+    if (!canMemo) {
+        return ComputeSkeletonPaletteVertexSlots(previous, current, *left, *right, base, curScale, activeMask);
+    }
+    const auto layout = CmbSlotsLayout(*prevBinding, *left, *curBinding, *right, current, maxBit);
+    const uint32_t scaleBits = std::bit_cast<uint32_t>(curScale);
+    const uint16_t baseAndMask = static_cast<uint16_t>((base << 8U) | activeMask);
+    const auto* prevPtr = prevBinding->SharedBytes.get();
+    const auto* curPtr = curBinding->SharedBytes.get();
+    const auto* idxPtr = current.Indexed ? current.SharedIndexBytes.get() : nullptr;
+    uint64_t hash = HashCmbSlotsKey(prevPtr, curPtr, idxPtr, layout);
+    hash ^= (uint64_t{scaleBits} << 16U) | uint64_t{baseAndMask};
+    hash *= 0x9E3779B97F4A7C15ULL;
+    constexpr size_t kCacheSize = 64U;
+    thread_local std::array<SkeletonSlotsMemoEntry, kCacheSize> cache{};
+    auto& slot = cache[(hash >> 32U) & (kCacheSize - 1U)];
+    if (slot.Valid && slot.PrevBytes.get() == prevPtr && slot.CurBytes.get() == curPtr &&
+        slot.Indices.get() == idxPtr && slot.Layout == layout &&
+        slot.ScaleBits == scaleBits && slot.BaseAndMask == baseAndMask) {
+        return slot.Result;
+    }
+    const uint32_t result =
+        ComputeSkeletonPaletteVertexSlots(previous, current, *left, *right, base, curScale, activeMask);
+    slot.PrevBytes = prevBinding->SharedBytes;
+    slot.CurBytes = curBinding->SharedBytes;
+    slot.Indices = current.Indexed ? current.SharedIndexBytes : nullptr;
+    slot.Layout = layout;
+    slot.ScaleBits = scaleBits;
+    slot.BaseAndMask = baseAndMask;
+    slot.Result = result;
+    slot.Valid = true;
+    return result;
+}
+
 void ApplyRigidUniformMatrixGroups(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current, float alpha,
@@ -9000,6 +9288,7 @@ void ApplyRigidUniformMatrixGroups(
         std::array<std::array<float, 4>, 3> Rows;
     };
     enum class PreScanSlotKind : uint8_t {
+        Unreferenced,
         UnchangedValid,
         UnchangedGap,
         UnchangedStopEarly,
@@ -9041,6 +9330,7 @@ void ApplyRigidUniformMatrixGroups(
         return InterpolatePolarTransform3x4(a, b, alpha, out, absQuatDotOut);
     };
     const auto runPaletteScan = [&](size_t base, size_t limitEnd, bool allowRootRelative,
+                                    uint32_t referencedSlotMask,
                                     std::array<PreScanSlot, 32>& preSlots,
                                     size_t& preScannedCount,
                                     std::array<PendingBoneWrite, 32>& pendingWrites,
@@ -9105,10 +9395,15 @@ void ApplyRigidUniformMatrixGroups(
             bool preEverSawGap = false;
             bool preFailed = false;
 
-            for (size_t start = base; start + 3U <= limitEnd; start += 3U) {
+            for (size_t start = base, slotIdx = 0U; start + 3U <= limitEnd; start += 3U, ++slotIdx) {
                 if (start + 3U > inspectedEndOut) inspectedEndOut = start + 3U;
                 const size_t psIdx = preScannedCount++;
                 PreScanSlot& ps = preSlots[psIdx];
+                if (referencedSlotMask != 0U &&
+                    (slotIdx >= 32U || (referencedSlotMask & (uint32_t{1U} << slotIdx)) == 0U)) {
+                    ps.Kind = PreScanSlotKind::Unreferenced;
+                    continue;
+                }
                 const bool changed = !Rows3Equal(&before[start], &after[start]);
                 if (!changed) {
                     if (!HasZeroRow3x3(&before[start]) && IsValidTransform3x4(&before[start])) {
@@ -9321,8 +9616,15 @@ void ApplyRigidUniformMatrixGroups(
 
         for (size_t start = base, slotIdx = 0U; start + 3U <= limitEnd; start += 3U, ++slotIdx) {
             if (start + 3U > inspectedEndOut) inspectedEndOut = start + 3U;
+            if (referencedSlotMask != 0U &&
+                (slotIdx >= 32U || (referencedSlotMask & (uint32_t{1U} << slotIdx)) == 0U)) {
+                continue;
+            }
             const PreScanSlot* cached = (slotIdx < preScannedCount) ? &preSlots[slotIdx] : nullptr;
             if (cached != nullptr) {
+                if (cached->Kind == PreScanSlotKind::Unreferenced) {
+                    continue;
+                }
                 if (cached->Kind == PreScanSlotKind::UnchangedValid) {
                     paletteSlots[paletteSlotCount++] = start;
                     sawAnyValidBone = true;
@@ -9486,12 +9788,27 @@ void ApplyRigidUniformMatrixGroups(
             }
             scanEnd = leadEnd;
         }
+        const uint32_t referencedSlotMask = SkeletonPaletteVertexSlots(previous, current, base);
         // Trim trailing unchanged zero-row slots (unused palette tail like
-        // c73..c84): if any valid bone precedes them runPaletteScan skips them
-        // as gaps, and if none precedes them it stops before reaching them.
+        // c73..c84), and when vertex bone indices are known, clamp scanEnd to
+        // the highest referenced bone slot so trailing stale slots from earlier
+        // draws never enter scanning or memoization.
         size_t trimmedEnd = scanEnd;
+        if (referencedSlotMask != 0U) {
+            const size_t highestSlotCount = static_cast<size_t>(32U - std::countl_zero(referencedSlotMask));
+            const size_t refEnd = base + highestSlotCount * 3U;
+            if (refEnd < trimmedEnd) {
+                trimmedEnd = refEnd;
+            }
+        }
         while (trimmedEnd >= base + 3U) {
             const size_t slotStart = trimmedEnd - 3U;
+            const size_t slotIdx = (slotStart - base) / 3U;
+            if (referencedSlotMask != 0U &&
+                (slotIdx >= 32U || (referencedSlotMask & (uint32_t{1U} << slotIdx)) == 0U)) {
+                trimmedEnd = slotStart;
+                continue;
+            }
             if (Rows3Equal(&before[slotStart], &after[slotStart]) &&
                 HasZeroRow3x3(&before[slotStart])) {
                 trimmedEnd = slotStart;
@@ -9511,10 +9828,11 @@ void ApplyRigidUniformMatrixGroups(
             thread_local std::unique_ptr<PaletteMemoTable> paletteMemo;
             if (!paletteMemo) [[unlikely]] paletteMemo = std::make_unique<PaletteMemoTable>();
             memoTable = paletteMemo.get();
-            rootTag = HashPaletteRootTag(base, alphaBits, &before[base], &after[base]);
+            rootTag = HashPaletteRootTag(base, alphaBits, referencedSlotMask, &before[base], &after[base]);
 
             const auto matchesEntry = [&](const PaletteMemoEntry& e) noexcept -> bool {
-                if ((e.Flags & 1U) == 0U || e.Base != base || e.AlphaBits != alphaBits) return false;
+                if ((e.Flags & 1U) == 0U || e.Base != base || e.AlphaBits != alphaBits ||
+                    e.ReferencedSlotMask != referencedSlotMask) return false;
                 const bool stoppedEarly = (e.Flags & 8U) != 0U;
                 if (e.TrimmedEnd != trimmedEnd &&
                     !(stoppedEarly && trimmedEnd >= base + static_cast<size_t>(e.InspectedRows))) {
@@ -9594,7 +9912,7 @@ void ApplyRigidUniformMatrixGroups(
         bool stoppedEarly1 = false;
         bool usedCameraView = false;
 
-        runPaletteScan(base, trimmedEnd, true, preSlots, preScannedCount, pendingWrites, pendingCount, paletteSlots, paletteSlotCount,
+        runPaletteScan(base, trimmedEnd, true, referencedSlotMask, preSlots, preScannedCount, pendingWrites, pendingCount, paletteSlots, paletteSlotCount,
                        sawAnyValidBone, paletteFailed, rootRelativeRejected,
                        inspectedEnd1, stoppedEarly1, usedCameraView);
         size_t inspectedEnd = inspectedEnd1;
@@ -9602,7 +9920,7 @@ void ApplyRigidUniformMatrixGroups(
         if (rootRelativeRejected) {
             size_t inspectedEnd2 = base;
             bool stoppedEarly2 = false;
-            runPaletteScan(base, trimmedEnd, false, preSlots, preScannedCount, pendingWrites, pendingCount, paletteSlots, paletteSlotCount,
+            runPaletteScan(base, trimmedEnd, false, referencedSlotMask, preSlots, preScannedCount, pendingWrites, pendingCount, paletteSlots, paletteSlotCount,
                            sawAnyValidBone, paletteFailed, rootRelativeRejected,
                            inspectedEnd2, stoppedEarly2, usedCameraView);
             inspectedEnd = std::max(inspectedEnd1, inspectedEnd2);
@@ -9633,6 +9951,7 @@ void ApplyRigidUniformMatrixGroups(
             dst.Flags = static_cast<uint8_t>(
                 1U | (sawAnyValidBone ? 2U : 0U) | (paletteFailed ? 4U : 0U) |
                 (stoppedEarly ? 8U : 0U) | (usedCameraView ? 16U : 0U));
+            dst.ReferencedSlotMask = referencedSlotMask;
             std::memcpy(dst.BeforeRows.data(), &before[base], inspectedRows * 16U);
             std::memcpy(dst.AfterRows.data(), &after[base], inspectedRows * 16U);
             if (usedCameraView) {
@@ -13932,9 +14251,22 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
     // of game frames, the draws of the newer frame that found no partner
     // (drawn in the in-between picture without their own motion: they move
     // 30 times a second; owner, 2026-12-06: "sometimes a jittery 60").
-    static std::FILE* const unmatchedDump = [] {
+    static std::FILE* const unmatchedDump = []() -> std::FILE* {
+#if defined(__SWITCH__)
+        if (std::FILE* cfg = std::fopen(
+                StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_unmatched_dump").c_str(), "rb")) {
+            const int first = std::fgetc(cfg);
+            std::fclose(cfg);
+            if (first == '1') {
+                return std::fopen(
+                    StarboardCtr::GetTitleIdentity().SwitchLogPath("interp_unmatched_dump.txt").c_str(), "w");
+            }
+        }
+        return nullptr;
+#else
         const char* path = std::getenv("SM3DL_INTERP_UNMATCHED_DUMP");
         return path != nullptr ? std::fopen(path, "w") : nullptr;
+#endif
     }();
     if (unmatchedDump != nullptr) {
         size_t unmatched = 0;
@@ -14120,9 +14452,22 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
     // Desktop diagnostics: SM3DL_INTERP_MATCH_DUMP=<file> lists, per pair
     // of game frames, the paired draws whose vertex uniforms change by more
     // than 0.2 (normalized), with the row that changes most.
-    static std::FILE* const matchDump = [] {
+    static std::FILE* const matchDump = []() -> std::FILE* {
+#if defined(__SWITCH__)
+        if (std::FILE* cfg = std::fopen(
+                StarboardCtr::GetTitleIdentity().SwitchConfigPath("interp_match_dump").c_str(), "rb")) {
+            const int first = std::fgetc(cfg);
+            std::fclose(cfg);
+            if (first == '1') {
+                return std::fopen(
+                    StarboardCtr::GetTitleIdentity().SwitchLogPath("interp_match_dump.txt").c_str(), "w");
+            }
+        }
+        return nullptr;
+#else
         const char* path = std::getenv("SM3DL_INTERP_MATCH_DUMP");
         return path != nullptr ? std::fopen(path, "w") : nullptr;
+#endif
     }();
     if (matchDump != nullptr) {
         for (size_t currentIndex = 0; currentIndex < current.Draws.size(); ++currentIndex) {

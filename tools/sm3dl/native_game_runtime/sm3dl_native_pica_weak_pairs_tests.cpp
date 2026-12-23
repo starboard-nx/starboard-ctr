@@ -2168,6 +2168,80 @@ int main() {
                   "B37 concurrency: 4 concurrent threads produce bit-identical results across all draws");
         }
 
+        // 6. Vertex-referenced skeleton slot filtering: stale trailing bones from
+        //    an earlier draw (e.g. stacked Paragoombas) must not poison consensus
+        //    root selection or force a valid draw's referenced bones back to linear lerp.
+        {
+            auto skelProg = makeSkinnedProg(25U);
+            skelProg->Hooks.Skeleton.Operation = Fast::Renderer3ds::PicaVertexSkeletonOperation::MatrixPalette3x4;
+            skelProg->Hooks.Skeleton.EnableBooleanUniform = 0U;
+            skelProg->Hooks.Skeleton.MultipleInfluenceBooleanUniform = 1U;
+            skelProg->Hooks.Skeleton.PaletteFirstUniform = 25U;
+            skelProg->Hooks.Skeleton.RowsPerMatrix = 3U;
+            skelProg->Hooks.Skeleton.BoneIndexInputRegister = 4U;
+            skelProg->Hooks.Skeleton.BoneWeightInputRegister = 5U;
+            skelProg->Hooks.Skeleton.MaximumInfluences = 2U;
+            skelProg->Hooks.Surface.BoneIndexScale = {93U, 0U};
+
+            auto addBoneAttr = [](Sm3dlPicaVulkanDrawPlan& plan) {
+                plan.VertexShader.Uniforms.BooleanMask = 1U; // skinned, single-influence
+                plan.VertexShader.Uniforms.Floats[93][0] = 3.0F; // slot * 3 rows
+                plan.VertexCount = 4U;
+                Sm3dlPicaVulkanVertexBinding vb;
+                vb.Binding = 0U;
+                vb.ByteStride = 4U;
+                vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                // Only slots 0 and 1 are referenced by the mesh's vertices.
+                vb.SharedBytes = std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>{
+                    0U, 0U, 0U, 0U,
+                    0U, 0U, 0U, 0U,
+                    1U, 0U, 0U, 0U,
+                    1U, 0U, 0U, 0U,
+                });
+                plan.VertexBindings.push_back(std::move(vb));
+                plan.VertexAttributes.push_back({4U, 0U, Sm3dlPicaVertexFormat::UnsignedByte, 4U, 0U});
+            };
+
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 750U;
+            f1.Sequence = 751U;
+            auto p0 = makeBasePlan(skelProg, 1U, 0xB37500ULL);
+            auto p1 = makeBasePlan(skelProg, 101U, 0xB37500ULL);
+            addBoneAttr(p0);
+            addBoneAttr(p1);
+            // Active bones 0 and 1 rotate cleanly by 150 deg around Y (arc length = 4.0).
+            writeBone(p0, 25U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}));
+            writeBone(p1, 25U, makeTrs({0.0F, 1.0F, 0.0F}, 150.0F, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}));
+            writeBone(p0, 28U, makeTrs({0.0F, 1.0F, 0.0F}, 0.0F, {1.0F, 1.0F, 1.0F}, {4.0F, 0.0F, 0.0F}));
+            writeBone(p1, 28U, makeTrs({0.0F, 1.0F, 0.0F}, 150.0F, {1.0F, 1.0F, 1.0F},
+                                       {4.0F * std::cos(150.0F * 3.14159265F / 180.0F),
+                                        0.0F, -4.0F * std::sin(150.0F * 3.14159265F / 180.0F)}));
+            // Stale unreferenced slot 2 (c31..c33) is a singular/reflected junk transform
+            // that would have caused paletteFailed=true and forced slots 0..1 to linear lerp!
+            writeBone(p0, 31U, {{{1.0F, 0.0F, 0.0F, 0.0F},
+                                 {0.0F, 1.0F, 0.0F, 0.0F},
+                                 {0.0F, 0.0F, 1.0F, 0.0F}}});
+            writeBone(p1, 31U, {{{0.0F, 0.0F, 0.0F, 500.0F},
+                                 {0.0F, 0.0F, 0.0F, 500.0F},
+                                 {0.0F, 0.0F, 0.0F, 500.0F}}});
+            f0.Draws.push_back(std::move(p0));
+            f1.Draws.push_back(std::move(p1));
+
+            Sm3dlPicaVisualTransitionStats st;
+            Sm3dlPicaVisualFrameViewSample sample;
+            Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, st, sample) &&
+                      sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value(),
+                  "Skeleton slot filter: draw with stale trailing junk bone samples");
+            const auto& u = sample.Draws[0].VertexUniforms->Floats;
+            const float dx = u[28][3] - u[25][3];
+            const float dy = u[29][3] - u[26][3];
+            const float dz = u[30][3] - u[27][3];
+            const float armLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+            // SLERP + root-relative keeps arm length ~4.0; linear fallback would collapse it to ~1.035!
+            Check(std::fabs(armLen - 4.0F) < 0.05F,
+                  "Skeleton slot filter: stale unreferenced trailing bone must not poison active bone rigid blend");
+        }
+
         SetSm3dlPicaVisualRigidMatrixBlendOverride(-1);
     }
 
@@ -4925,6 +4999,277 @@ int main() {
             Check(ok && Near(rowAt(sample, 0U, 6U, 0U), 0.40F) && Near(rowAt(sample, 0U, 33U, 0U), -50.0F),
                   "nw::lyt MOVA index component change on r6 still snaps");
         }
+    }
+
+    // 1. S3-2 stacked Paragoombas simultaneous opposite eye-blink swap:
+    //    Three identical textured bodies stacked 130 units apart (Top=260, Mid=130, Bot=0).
+    //    On step 2, Middle opens its eyes while Bottom closes its eyes on the exact same
+    //    step: open group goes 2->2 {Top, Bottom} -> {Top, Middle} and closed group goes
+    //    1->1 {Middle} -> {Bottom}. Neither Middle nor Bottom may blend to the ~65u midpoint.
+    {
+        auto f1 = [](uint32_t op, uint32_t dst, uint32_t addr, uint32_t src1, uint32_t src2, uint32_t desc) {
+            return (op << 26U) | (dst << 21U) | (addr << 19U) | (src1 << 12U) | (src2 << 7U) | desc;
+        };
+        auto swiz = [](uint32_t mask) { return (mask & 0xFU) | (0x1BU << 4U) | (0x1BU << 13U) | (0x1BU << 22U); };
+        auto progWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            f1(0x01U, 16U, 0U, 32U + 25U, 0U, 1U),    // dp4 r0.x, c25, v0
+            f1(0x01U, 16U, 0U, 32U + 26U, 0U, 2U),    // dp4 r0.y, c26, v0
+            f1(0x01U, 16U, 0U, 32U + 27U, 0U, 3U),    // dp4 r0.z, c27, v0
+            f1(0x01U, 17U, 0U, 32U + 0x5AU, 16U, 1U), // dp4 r1.x, c90, r0
+            f1(0x01U, 17U, 0U, 32U + 0x5BU, 16U, 2U), // dp4 r1.y, c91, r0
+            f1(0x01U, 17U, 0U, 32U + 0x5CU, 16U, 3U), // dp4 r1.z, c92, r0
+            f1(0x01U, 0U, 0U, 32U + 0x56U, 17U, 1U),  // dp4 o0.x, c86, r1
+            f1(0x01U, 0U, 0U, 32U + 0x57U, 17U, 2U),  // dp4 o0.y, c87, r1
+            f1(0x01U, 0U, 0U, 32U + 0x58U, 17U, 3U),  // dp4 o0.z, c88, r1
+            f1(0x01U, 0U, 0U, 32U + 0x59U, 17U, 4U),  // dp4 o0.w, c89, r1
+            0x22U << 26U,
+        });
+        auto progSwiz = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            swiz(0xFU), swiz(0x8U), swiz(0x4U), swiz(0x2U), swiz(0x1U),
+        });
+        auto goombaProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        goombaProg->UsesWorldProjectionRows = true;
+        goombaProg->UsesViewRows = true;
+        goombaProg->ProgramWords = progWords;
+        goombaProg->SwizzleWords = progSwiz;
+
+        const auto makeBody = [&](uint64_t sub, float posY, uint32_t eyeTexAddr) {
+            Sm3dlPicaVulkanDrawPlan plan;
+            plan.SubmissionId = sub;
+            plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+            plan.VertexShader.StateKey = 0x53200001ULL;
+            plan.FragmentShader.StateKey = 0x53200002ULL;
+            plan.VertexShader.TemporalProgram = goombaProg;
+            plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            plan.State.Framebuffer.Width = 240U;
+            plan.State.Framebuffer.Height = 400U;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = 200.0F;
+            plan.State.Viewport.DepthRange = 1.0F;
+            plan.State.VertexInput.AttributeCount = 12U;
+            plan.State.VertexInput.PhysicalBaseAddress = 0x20100000U;
+            plan.VertexCount = 120U;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 64U;
+            tex.State.Height = 64U;
+            tex.State.PhysicalAddress = eyeTexAddr;
+            plan.Textures.push_back(tex);
+            auto& u = plan.VertexShader.Uniforms.Floats;
+            u[25] = {1.0F, 0.0F, 0.0F, 0.0F};
+            u[26] = {0.0F, 1.0F, 0.0F, posY};
+            u[27] = {0.0F, 0.0F, 1.0F, 0.0F};
+            u[0x56] = {1.0F, 0.0F, 0.0F, 0.0F};
+            u[0x57] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u[0x58] = {0.0F, 0.0F, -1.0F, -2.0F};
+            u[0x59] = {0.0F, 0.0F, -1.0F, 0.0F};
+            u[0x5A] = {1.0F, 0.0F, 0.0F, 0.0F};
+            u[0x5B] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u[0x5C] = {0.0F, 0.0F, 1.0F, -400.0F};
+            return plan;
+        };
+
+        constexpr uint32_t kEyeOpen = 0x22100000U;
+        constexpr uint32_t kEyeClosed = 0x22200000U;
+        Sm3dlPicaVisualFrame f0, f1, f2;
+        f0.Sequence = 17000U;
+        f1.Sequence = 17001U;
+        f2.Sequence = 17002U;
+        f0.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1.TopTransfer.InputPhysicalAddress = kTopColor;
+        f2.TopTransfer.InputPhysicalAddress = kTopColor;
+
+        // Warmup f0 -> f1 (hovering +0.5u): Top=open, Mid=closed, Bot=open.
+        f0.Draws.push_back(makeBody(1U, 260.0F, kEyeOpen));
+        f0.Draws.push_back(makeBody(2U, 130.0F, kEyeClosed));
+        f0.Draws.push_back(makeBody(3U, 0.0F, kEyeOpen));
+
+        f1.Draws.push_back(makeBody(11U, 260.5F, kEyeOpen));
+        f1.Draws.push_back(makeBody(12U, 130.5F, kEyeClosed));
+        f1.Draws.push_back(makeBody(13U, 0.5F, kEyeOpen));
+
+        // Simultaneous blink swap on f2: Mid opens while Bot closes.
+        f2.Draws.push_back(makeBody(21U, 261.0F, kEyeOpen));
+        f2.Draws.push_back(makeBody(22U, 131.0F, kEyeOpen));
+        f2.Draws.push_back(makeBody(23U, 1.0F, kEyeClosed));
+
+        Sm3dlPicaVisualTransitionStats warmStats, swapStats;
+        Sm3dlPicaVisualFrameViewSample warmSample, swapSample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, warmStats, warmSample),
+              "stacked Paragoomba warmup transition prepares");
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f1, f2, 0.5F, swapStats, swapSample) &&
+                  swapSample.Draws.size() == 3U,
+              "stacked Paragoomba simultaneous blink swap prepares");
+        const auto posYOf = [&](size_t idx) {
+            return swapSample.Draws[idx].VertexUniforms.has_value()
+                       ? swapSample.Draws[idx].VertexUniforms->Floats[26][3]
+                       : swapSample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[26][3];
+        };
+        Check(Near(posYOf(0U), 260.75F, 0.1F),
+              "Top Paragoomba stays smoothly interpolated during lower stack blink swap");
+        Check(std::abs(posYOf(1U) - 131.0F) <= 1.0F,
+              "Middle Paragoomba does not teleport to midpoint on simultaneous eye-blink swap");
+        Check(std::abs(posYOf(2U) - 1.0F) <= 1.0F,
+              "Bottom Paragoomba does not teleport to midpoint on simultaneous eye-blink swap");
+    }
+
+    // 2. RecordArrayDraw uber-shader narrowing:
+    //    An untextured/flat rigid model (<=3 attributes) sharing an NW4C uber-shader
+    //    whose dead skinned branch contains MOVA (BooleanMask bit 0 = 0) must blend
+    //    its own rows at 60 FPS, while a draw executing the indexed branch (bit 0 = 1)
+    //    keeps the weak particle camera-only rule.
+    {
+        auto f1 = [](uint32_t op, uint32_t dst, uint32_t addr, uint32_t src1, uint32_t src2, uint32_t desc) {
+            return (op << 26U) | (dst << 21U) | (addr << 19U) | (src1 << 12U) | (src2 << 7U) | desc;
+        };
+        auto swiz = [](uint32_t mask) { return (mask & 0xFU) | (0x1BU << 4U) | (0x1BU << 13U) | (0x1BU << 22U); };
+        // IFU b0 (opcode 0x27): if b0==1 run [1..4) (MOVA + indexed c25[a0.x]);
+        // else run [4..7) (direct c25..c27). Then transform by camera c86..c92.
+        const uint32_t ifuB0 = (0x27U << 26U) | (0U << 22U) | (4U << 10U) | 3U;
+        auto uberWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            ifuB0,                                    // 0: ifu b0 -> else=4, else_len=3
+            f1(0x12U, 0U, 0U, 0U, 0U, 0U),            // 1: mova a0, v0
+            f1(0x01U, 16U, 1U, 32U + 25U, 0U, 1U),    // 2: dp4 r0.x, c25[a0.x], v0
+            f1(0x01U, 16U, 1U, 32U + 26U, 0U, 2U),    // 3: dp4 r0.y, c26[a0.x], v0
+            f1(0x01U, 16U, 0U, 32U + 25U, 0U, 1U),    // 4: dp4 r0.x, c25, v0 (rigid)
+            f1(0x01U, 16U, 0U, 32U + 26U, 0U, 2U),    // 5: dp4 r0.y, c26, v0 (rigid)
+            f1(0x01U, 16U, 0U, 32U + 27U, 0U, 3U),    // 6: dp4 r0.z, c27, v0 (rigid)
+            f1(0x01U, 0U, 0U, 32U + 0x56U, 16U, 1U),  // 7: dp4 o0.x, c86, r0
+            0x22U << 26U,                             // 8: end
+        });
+        auto uberSwiz = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            swiz(0xFU), swiz(0x8U), swiz(0x4U), swiz(0x2U), swiz(0x1U),
+        });
+        auto uberProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        uberProg->UsesWorldProjectionRows = true;
+        uberProg->UsesAddressRegister = true;
+        uberProg->ProgramWords = uberWords;
+        uberProg->SwizzleWords = uberSwiz;
+
+        const Kind rigid3Attr{"rigid3Attr", uberProg, 3U, false};
+        Sm3dlPicaVisualFrame f0, f1Frame;
+        f0.Sequence = 17100U;
+        f1Frame.Sequence = 17101U;
+        // Draw 0: rigid model with <=3 attributes and b0=0 (no reachable MOVA/indexed read).
+        auto d0Prev = Draw(1U, 14001U, rigid3Attr, 1.0F, 1.0F, 1.0F);
+        auto d0Cur = Draw(11U, 14001U, rigid3Attr, 3.0F, 3.0F, 3.0F);
+        d0Prev.VertexShader.Uniforms.BooleanMask = 0U;
+        d0Cur.VertexShader.Uniforms.BooleanMask = 0U;
+        // Draw 1: indexed particle batch with <=3 attributes and b0=1 (executes MOVA/indexed read).
+        auto d1Prev = Draw(2U, 14002U, rigid3Attr, 1.0F, 1.0F, 1.0F);
+        auto d1Cur = Draw(12U, 14002U, rigid3Attr, 3.0F, 3.0F, 3.0F);
+        d1Prev.VertexShader.Uniforms.BooleanMask = 1U;
+        d1Cur.VertexShader.Uniforms.BooleanMask = 1U;
+        f0.Draws.push_back(d0Prev);
+        f0.Draws.push_back(d1Prev);
+        f1Frame.Draws.push_back(d0Cur);
+        f1Frame.Draws.push_back(d1Cur);
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1Frame, 0.5F, stats, sample) &&
+                  sample.Draws.size() == 2U,
+              "uber-shader 3-attr rigid vs indexed particle test prepares");
+        Check(Near(Row(sample, 0U, kOwnRow), 2.0F) && Near(Row(sample, 0U, kCameraRow), 2.0F),
+              "rigid 3-attr model on NW4C uber-shader (b0=0, no indexed reads) interpolates at 60 FPS");
+        Check(Near(Row(sample, 1U, kOwnRow), 3.0F) && Near(Row(sample, 1U, kCameraRow), 2.0F),
+              "indexed 3-attr particle batch (b0=1, executes MOVA) keeps camera-only weak rule");
+    }
+
+    // 3. MeasurePairMove stale bone-palette guard:
+    //    An NW4C rigid 1-bone model (MOVA indexed c25[a0.x]) whose bone 0
+    //    (c25..c27) spins around X (leaving c25 unchanged) or translates
+    //    smoothly while stale trailing palette slots (c28..c30, c50..c52)
+    //    jump by >1000 units from prior skinned draws must NOT trigger a false
+    //    jump / camera-only demotion to 30 FPS.
+    {
+        auto f1 = [](uint32_t op, uint32_t dst, uint32_t addr, uint32_t src1, uint32_t src2, uint32_t desc) {
+            return (op << 26U) | (dst << 21U) | (addr << 19U) | (src1 << 12U) | (src2 << 7U) | desc;
+        };
+        auto swiz = [](uint32_t mask) { return (mask & 0xFU) | (0x1BU << 4U) | (0x1BU << 13U) | (0x1BU << 22U); };
+        auto paletteProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        paletteProg->UsesWorldProjectionRows = true;
+        paletteProg->UsesAddressRegister = true;
+        paletteProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            f1(0x12U, 0U, 0U, 0U, 0U, 0U),
+            f1(0x01U, 16U, 1U, 32U + 25U, 0U, 1U),
+            f1(0x01U, 16U, 1U, 32U + 26U, 0U, 2U),
+            f1(0x01U, 16U, 1U, 32U + 27U, 0U, 3U),
+            f1(0x01U, 0U, 0U, 32U + 0x56U, 16U, 1U),
+            0x22U << 26U,
+        });
+        paletteProg->SwizzleWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            swiz(0xFU), swiz(0x8U), swiz(0x4U), swiz(0x2U), swiz(0x1U),
+        });
+
+        auto makeRoller = [&](uint64_t subId, float rotDeg, float tx, float ty, float staleX) {
+            Sm3dlPicaVulkanDrawPlan plan;
+            plan.SubmissionId = subId;
+            plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+            plan.VertexShader.StateKey = 0x51C001ULL;
+            plan.FragmentShader.StateKey = 0x51C002ULL;
+            plan.VertexShader.TemporalProgram = paletteProg;
+            plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            plan.State.Framebuffer.Width = 240U;
+            plan.State.Framebuffer.Height = 400U;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = 200.0F;
+            plan.State.Viewport.DepthRange = 1.0F;
+            plan.State.VertexInput.AttributeCount = 12U;
+            plan.VertexCount = 240U;
+            auto& u = plan.VertexShader.Uniforms.Floats;
+            const float rad = rotDeg * 3.14159265358979323846F / 180.0F;
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            // Bone 0 (c25..c27): pure X-axis rotation (c25 unchanged!) + smooth translation in ty.
+            u[25] = {1.0F, 0.0F, 0.0F, tx};
+            u[26] = {0.0F, c, -s, ty};
+            u[27] = {0.0F, s, c, 0.0F};
+            // Stale trailing bone slots (c28..c30 and c50..c52) left by unrelated skinned actors.
+            u[28] = {1.0F, 0.0F, 0.0F, staleX};
+            u[29] = {0.0F, 1.0F, 0.0F, 10.0F};
+            u[30] = {0.0F, 0.0F, 1.0F, 0.0F};
+            u[50] = {1.0F, 0.0F, 0.0F, staleX * 2.0F};
+            u[51] = {0.0F, 1.0F, 0.0F, 20.0F};
+            u[52] = {0.0F, 0.0F, 1.0F, 0.0F};
+            // Camera rows c86..c92.
+            u[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+            u[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+            u[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+            u[90] = {1.0F, 0.0F, 0.0F, 0.0F};
+            u[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u[92] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return plan;
+        };
+
+        Sm3dlPicaVisualFrame f0, f1Frame, f2Frame;
+        f0.Sequence = 17200U;
+        f1Frame.Sequence = 17201U;
+        f2Frame.Sequence = 17202U;
+        f0.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1Frame.TopTransfer.InputPhysicalAddress = kTopColor;
+        f2Frame.TopTransfer.InputPhysicalAddress = kTopColor;
+        f0.Draws.push_back(makeRoller(1U, 0.0F, 100.0F, 10.0F, 0.0F));
+        f1Frame.Draws.push_back(makeRoller(2U, 10.0F, 100.0F, 14.0F, 5.0F));
+        // On f2, bone 0 advances smoothly (+10 deg, +4u in ty, c25 unchanged!) while stale c28/c50 jump 5000u.
+        f2Frame.Draws.push_back(makeRoller(3U, 20.0F, 100.0F, 18.0F, 5000.0F));
+
+        Sm3dlPicaVisualTransitionStats warmStats, staleStats;
+        Sm3dlPicaVisualFrameViewSample warmSample, staleSample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1Frame, 0.5F, warmStats, warmSample),
+              "stale palette warmup prepares");
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f1Frame, f2Frame, 0.5F, staleStats, staleSample) &&
+                  staleSample.Draws.size() == 1U && staleSample.Draws[0].VertexUniforms.has_value(),
+              "stale palette jump transition prepares");
+        // If falsely demoted to camera_only, ty would snap to 18.0 instead of interpolating to 16.0.
+        Check(Near(staleSample.Draws[0].VertexUniforms->Floats[26][3], 16.0F, 0.05F),
+              "rigid NW4C model spinning around X stays 60 FPS interpolated despite 5000u stale c28/c50 jump");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
